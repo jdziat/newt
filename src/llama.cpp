@@ -1,4 +1,6 @@
 #include "llama.h"
+#include "llama-ep.h"
+#include "llama-tp-ops.h"
 
 #include "llama-impl.h"
 
@@ -72,7 +74,7 @@ static std::vector<llama_device_memory_data> llama_get_device_memory_data(
 
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
-    mparams_copy.use_mmap  = false;
+    mparams_copy.use_mmap  = LLAMA_MMAP_OFF; // probe path: never mmap (was `false`; same meaning)
     mparams_copy.use_mlock = false;
 
     llama_model * model = llama_model_load_from_file(path_model, mparams_copy);
@@ -834,7 +836,9 @@ static int llama_model_load(const std::string & fname, std::vector<std::string> 
     model.t_start_us = tm.t_start_us;
 
     try {
-        llama_model_loader ml(fname, splits, params.use_mmap, params.use_direct_io, params.check_tensors, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides);
+        const tp_model_config * tpc_cfg = (const tp_model_config *) params.tp;
+        llama_model_loader ml(fname, splits, params.use_mmap, params.use_direct_io, params.check_tensors, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides,
+                                   tpc_cfg ? tpc_cfg->meta_blob : nullptr, tpc_cfg ? tpc_cfg->meta_size : 0);
 
         ml.print_info();
 
@@ -850,6 +854,18 @@ static int llama_model_load(const std::string & fname, std::vector<std::string> 
             model.load_hparams(ml);
         } catch(const std::exception & e) {
             throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
+        }
+        tp_shard_context tp_ctx; // lives through load_tensors; the loader only reads it while loading
+        if (params.tp && params.ep) {
+            throw std::runtime_error("expert parallelism and tensor parallelism cannot be combined (see docs/expert-parallel-training.md)");
+        }
+        if (params.tp) {
+            model.tp_setup(*(const tp_model_config *) params.tp, tp_ctx);
+            ml.tp = &tp_ctx;
+        }
+        if (params.ep && ((const ep_model_config *) params.ep)->n_ranks > 1) {
+            model.ep_setup(*(const ep_model_config *) params.ep, tp_ctx);
+            ml.tp = &tp_ctx;
         }
         if (model.arch == LLM_ARCH_CLIP) {
             throw std::runtime_error("CLIP cannot be used as main model, use it with --mmproj instead");
@@ -961,7 +977,12 @@ static struct llama_model * llama_model_load_from_file_impl(
                 }
 
                 case GGML_BACKEND_DEVICE_TYPE_IGPU:
-                    igpus.push_back(dev);
+                    // one physical iGPU can be exposed by multiple backends (Vulkan + HIP on gfx1151);
+                    // keep only the first backend's iGPU devices, but allow multiple devices of the
+                    // SAME backend (virtual/partitioned iGPUs). Upstream refs: PR #23897, #26953.
+                    if (igpus.empty() || ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(igpus.back())) {
+                        igpus.push_back(dev);
+                    }
                     break;
             }
         }

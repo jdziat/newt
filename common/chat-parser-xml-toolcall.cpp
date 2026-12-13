@@ -6,6 +6,8 @@
 #include "log.h"
 #include "regex-partial.h"
 
+#include <cmath>
+
 using json = nlohmann::ordered_json;
 
 class xml_toolcall_syntax_exception : public std::runtime_error {
@@ -165,7 +167,7 @@ std::string make_gbnf_excluding(std::vector<std::string> forbids) {
  * form.scope_start and form.scope_end can be empty.
  * Requires data.format for model-specific hacks.
  */
-void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, const struct xml_tool_call_format & form) {
+void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, const struct xml_tool_call_format & form, bool parallel) {
     GGML_ASSERT(!form.tool_start.empty());
     GGML_ASSERT(!form.tool_sep.empty());
     GGML_ASSERT(!form.key_start.empty());
@@ -278,11 +280,21 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
             auto tool_call_more = builder.add_rule("root-tool-call-more", gbnf_format_literal(form.tool_end) + " " + tool_call_once);
             auto call_end = builder.add_rule("root-call-end", form.last_tool_end ? gbnf_format_literal(*form.last_tool_end) : gbnf_format_literal(form.tool_end));
             auto tool_call_multiple_with_end = builder.add_rule("root-tool-call-multiple-with-end", tool_call_once + " " + tool_call_more + "* " + call_end);
-            builder.add_rule("root",
+            auto single_scope =
                 (form.scope_start.empty() ? "" : gbnf_format_literal(form.scope_start) + " ") +
-                tool_call_multiple_with_end  + "?" +
-                (form.scope_end.empty() ? "" : " " + gbnf_format_literal(form.scope_end))
-            );
+                tool_call_multiple_with_end  +
+                // tool_choice "required" (a grammar that is not lazy) must produce a call: with the call optional, "<tool_call>\n</tool_call>" satisfied it
+                // (the random Qwen4 test model wrote exactly that and the reply carried no tool call). A lazy grammar starts at the trigger, after the scope opens.
+                (data.grammar_lazy ? "?" : "") +
+                (form.scope_end.empty() ? "" : " " + gbnf_format_literal(form.scope_end));
+            if (parallel && !form.scope_start.empty() && !form.scope_end.empty()) {
+                // Allow multiple scope blocks for parallel tool calls
+                // e.g. <tool_call>...<function=A>...</function>...</tool_call>\n<tool_call>...<function=B>...</function>...</tool_call>
+                auto scope_rule = builder.add_rule("root-scope", single_scope);
+                builder.add_rule("root", "(" + scope_rule + " space)+");
+            } else {
+                builder.add_rule("root", single_scope);
+            }
         });
 
         // grammar trigger for tool call
@@ -295,6 +307,29 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
  * Throws xml_toolcall_syntax_exception if there is invalid syntax and cannot recover the original status for common_chat_msg_parser.
  * form.scope_start, form.tool_sep and form.scope_end can be empty.
  */
+// A value that is valid JSON, read as the tool schema says (the Qwen4 reference, qwen4_detector._decode_value): when the value is not of the
+// declared type it stays the raw text, so a client sees what the model wrote and can reject it. No type = the value as JSON.
+static json typed_arg_value(const std::string * type, const json & parsed, const std::string & raw) {
+    if (!type || type->empty()) {
+        return parsed;
+    }
+    if (*type == "integer") {
+        if (parsed.is_number_integer()) {
+            return parsed;
+        }
+        if (parsed.is_number_float() && std::floor(parsed.get<double>()) == parsed.get<double>() && std::isfinite(parsed.get<double>())) {
+            return (long long) parsed.get<double>();
+        }
+        return raw;
+    }
+    if (*type == "number")  { return parsed.is_number()  ? parsed : json(raw); }
+    if (*type == "boolean") { return parsed.is_boolean() ? parsed : json(raw); }
+    if (*type == "object")  { return parsed.is_object()  ? parsed : json(raw); }
+    if (*type == "array")   { return parsed.is_array()   ? parsed : json(raw); }
+    if (*type == "null")    { return parsed.is_null()    ? parsed : json(raw); }
+    return parsed;
+}
+
 inline bool parse_xml_tool_calls(common_chat_msg_parser & builder, const struct xml_tool_call_format & form) {
     GGML_ASSERT(!form.tool_start.empty());
     GGML_ASSERT(!form.key_start.empty());
@@ -498,9 +533,23 @@ inline bool parse_xml_tool_calls(common_chat_msg_parser & builder, const struct 
             }
             auto val_start = builder.pos();
 
-            // Test if arg_val is a partial JSON
+            // the tool schema's type of this argument, when the request carried one
+            const std::string * arg_type = nullptr;
+            if (const auto f = builder.syntax().arg_types.find(function_name); f != builder.syntax().arg_types.end()) {
+                if (const auto k = f->second.find(key); k != f->second.end()) {
+                    arg_type = &k->second;
+                }
+            }
+
+            // Test if arg_val is a partial JSON. A string parameter is never read as JSON: "75001" stays the text the model wrote, and the
+            // text streams as it arrives.
             std::optional<common_json> value_json = std::nullopt;
-            if (!form.raw_argval || !*form.raw_argval) {
+            // Qwen4 (QWEN4_XML): the reference reads the finished text of each value (json.loads, typed by the schema), so a value that is not a
+            // string parameter is held back until its closing tag arrives, and the text streams only for string parameters. That keeps every
+            // streamed argument string a prefix of the final one ("k":5 never follows "k":"5).
+            const bool string_typed = arg_type && *arg_type == "string";
+            const bool decode_whole = builder.syntax().format == COMMON_CHAT_FORMAT_QWEN4_XML && !string_typed;
+            if ((!form.raw_argval || !*form.raw_argval) && !string_typed && !decode_whole) {
                 try { value_json = builder.try_consume_json(); }
                 catch (const std::runtime_error&) { builder.move_to(val_start); }
                 // TODO: Delete this when json_partial adds top-level support for null/true/false
@@ -550,7 +599,7 @@ inline bool parse_xml_tool_calls(common_chat_msg_parser & builder, const struct 
                         gen_partial_args([&](auto &, auto &needle) {arguments[key] = needle;});
                         LOG_DBG("Possible terminated JSON arg_value: %s\n", value_json->json.dump().c_str());
                         throw common_chat_msg_partial_exception("Partial literal: " + gbnf_format_literal(form.val_end) + (form.last_val_end ? gbnf_format_literal(*form.last_val_end) : ""));
-                    } else arguments[key] = value_json->json;
+                    } else arguments[key] = typed_arg_value(arg_type, value_json->json, builder.input().substr(val_start, tc->groups[0].begin - val_start)) /* tc = the value's closing tag: its begin is the end of the value text */;
                 } else builder.move_to(val_start);
             }
 
@@ -560,16 +609,24 @@ inline bool parse_xml_tool_calls(common_chat_msg_parser & builder, const struct 
                     auto &value_str = value_plain->prelude;
                     if (form.trim_raw_argval) value_str = string_strip(value_str);
                     if (value_plain->groups[0].end - value_plain->groups[0].begin != val_end_size) {
-                        gen_partial_args([&](auto &, auto &needle) {arguments[key] = value_str + needle;});
+                        gen_partial_args([&](auto &, auto &needle) {arguments[key] = decode_whole ? needle : value_str + needle;});
                         throw common_chat_msg_partial_exception(
                                 "Expected " + gbnf_format_literal(form.val_end) +
                                 " after " + gbnf_format_literal(form.key_val_sep) +
                                 (form.key_val_sep2 ? " " + gbnf_format_literal(*form.key_val_sep2) : "")
                         );
                     }
-                    arguments[key] = value_str;
+                    if (decode_whole) {
+                        // json.loads on the whole value; text that is not JSON stays text; a value of the wrong type stays text
+                        const json parsed = json::parse(value_str, nullptr, /* allow_exceptions= */ false);
+                        arguments[key] = parsed.is_discarded() ? json(value_str) : typed_arg_value(arg_type, parsed, value_str);
+                    } else {
+                        arguments[key] = value_str;
+                    }
                 } else {
-                    if (form.trim_raw_argval) {
+                    if (decode_whole) {
+                        gen_partial_args([&](auto &, auto &needle) {arguments[key] = needle;});
+                    } else if (form.trim_raw_argval) {
                         gen_partial_args([&](auto &rest, auto &needle) {arguments[key] = string_strip(rest) + needle;});
                     } else {
                         gen_partial_args([&](auto &rest, auto &needle) {arguments[key] = rest + needle;});

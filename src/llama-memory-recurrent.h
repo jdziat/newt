@@ -23,7 +23,8 @@ public:
                          bool   offload,
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
-        const layer_filter_cb & filter);
+        const layer_filter_cb & filter,
+                     uint32_t   n_spec = 0);
 
     ~llama_memory_recurrent() = default;
 
@@ -103,11 +104,48 @@ public:
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
 
+    // speculative decoding: checkpoint/restore for rollback
+    struct state_checkpoint {
+        int32_t cell_id = -1;
+        llama_pos pos = -1;
+        std::set<llama_seq_id> seq_ids;
+        std::vector<std::vector<uint8_t>> r_data; // per-layer conv state
+        std::vector<std::vector<uint8_t>> s_data; // per-layer SSM state
+    };
+
+    state_checkpoint checkpoint_cell(llama_seq_id seq_id) const;
+    void restore_cell(const state_checkpoint & cp);
+
+    bool supports_checkpoint_rollback() const override { return true; }
+
+    // Speculative-decoding rollback without re-decoding (glm-dsa). The r_l / s_l tensors hold n_spec extra rows after the
+    // `size` cell rows. A graph that processes a ubatch of 2 <= n <= n_spec + 1 tokens of ONE sequence (spec_rows_active)
+    // writes the state after each of its first n - 1 tokens into rows size + 0 .. size + n - 2. seq_rm(seq, p0, -1) that cuts
+    // into that last ubatch then succeeds: the cell keeps position p0 - 1 and its src points at snapshot row size + (p0 - 1 - pos0),
+    // so the next graph gathers the state from there (the s_copy input; no copy, no re-decode, same graph). The snapshot rows
+    // are overwritten by the next such ubatch; anything that reads the cell rows directly first materializes the redirect.
+    uint32_t get_n_spec() const { return n_spec; }
+    // the graph writes snapshot rows for this ubatch shape (must match find_slot's rule)
+    bool spec_rows_active(const llama_ubatch & ubatch) const {
+        return n_spec > 0 && ubatch.n_seqs == 1 && ubatch.n_seq_tokens >= 2 && ubatch.n_seq_tokens <= n_spec + 1;
+    }
+    // copy pending snapshot redirects into the cell rows (host round trip; rare paths only)
+    void spec_materialize();
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
 
     const uint32_t n_seq_max = 1;
+
+    const uint32_t n_spec = 0; // snapshot rows after the cell rows (0 = no rollback without re-decode)
+    struct spec_info {
+        bool           valid = false;
+        int32_t        cell  = -1;  // cell the last spec-shaped ubatch was placed in
+        llama_pos pos0  = -1;  // position of its first token
+        uint32_t       n     = 0;   // its token count
+    };
+    spec_info spec;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
@@ -158,6 +196,10 @@ public:
     uint32_t get_head() const;
     int32_t  get_rs_z() const;
     uint32_t get_size() const;
+    // speculative snapshot rows after the get_size() cell rows (the r_l / s_l tensors have get_size() + get_n_spec() rows)
+    uint32_t get_n_spec() const;
+    // whether the graph of ubatch writes the snapshot rows (llama_memory_recurrent::spec_rows_active)
+    bool spec_rows_active(const llama_ubatch & ubatch) const;
 
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;

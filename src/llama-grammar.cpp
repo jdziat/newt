@@ -2,7 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
-#include "llama-sampling.h"
+#include "llama-sampler.h"
 
 #include <cmath>
 #include <algorithm>
@@ -462,6 +462,9 @@ const char * llama_grammar_parser::parse_sequence(
         if (last_sym_start == rule.size()) {
             throw std::runtime_error(std::string("expecting preceding item to */+/?/{ at ") + pos);
         }
+        if (!no_max && max_times < min_times) {
+            throw std::runtime_error(std::string("invalid repetition range {min,max} with max < min at ") + pos);
+        }
 
         // apply transformation to previous symbol (last_sym_start to end) according to
         // the following rewrite rules:
@@ -491,7 +494,7 @@ const char * llama_grammar_parser::parse_sequence(
         }
 
         uint32_t last_rec_rule_id = 0;
-        auto n_opt = no_max ? 1 : max_times - min_times;
+        auto n_opt = no_max ? 1 : (max_times > min_times ? max_times - min_times : 0);
 
         llama_grammar_rule rec_rule(prev_rule);
         for (uint64_t i = 0; i < n_opt; i++) {
@@ -1461,4 +1464,3 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
         throw std::runtime_error("Unexpected empty grammar stack after accepting piece: " + piece + " (" + std::to_string(token) + ")");
     }
 }
-

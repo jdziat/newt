@@ -274,6 +274,92 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::strin
     throw std::invalid_argument("Invalid tool_choice: " + tool_choice);
 }
 
+// The JSON-schema type of a parameter, inferred as Qwen4's reference parser does (qwen4_detector._schema_type): "" when it cannot be told.
+static std::string schema_type_of(const json & schema) {
+    if (!schema.is_object()) {
+        return "";
+    }
+    auto lower = [](std::string v) { for (auto & c : v) { c = (char) std::tolower((unsigned char) c); } return v; };
+    if (schema.contains("type")) {
+        const auto & t = schema.at("type");
+        if (t.is_string()) {
+            return lower(t.get<std::string>());
+        }
+        if (t.is_array()) {
+            for (const auto & item : t) {
+                if (!(item.is_string() && item.get<std::string>() == "null")) {
+                    return lower(item.is_string() ? item.get<std::string>() : item.dump());
+                }
+            }
+            return "null";
+        }
+    }
+    for (const char * key : { "anyOf", "oneOf" }) {
+        if (schema.contains(key) && schema.at(key).is_array()) {
+            for (const auto & choice : schema.at(key)) {
+                const std::string k = schema_type_of(choice);
+                if (!k.empty() && k != "null") {
+                    return k;
+                }
+            }
+            return "";
+        }
+    }
+    if (schema.contains("properties")) {
+        return "object";
+    }
+    if (schema.contains("items")) {
+        return "array";
+    }
+    if (schema.contains("enum") && schema.at("enum").is_array()) {
+        bool any = false, all_str = true, all_bool = true, all_int = true, all_num = true;
+        for (const auto & v : schema.at("enum")) {
+            if (v.is_null()) {
+                continue;
+            }
+            any = true;
+            all_str  = all_str  && v.is_string();
+            all_bool = all_bool && v.is_boolean();
+            all_int  = all_int  && v.is_number_integer();
+            all_num  = all_num  && v.is_number();
+        }
+        if (!any)      return "null";
+        if (all_str)   return "string";
+        if (all_bool)  return "boolean";
+        if (all_int)   return "integer";
+        if (all_num)   return "number";
+    }
+    return "";
+}
+
+common_chat_arg_types common_chat_arg_types_from_tools(const json & tools) {
+    common_chat_arg_types out;
+    if (!tools.is_array()) {
+        return out;
+    }
+    for (const auto & tool : tools) {
+        if (!tool.is_object()) {
+            continue;
+        }
+        const json & fn = tool.contains("function") && tool.at("function").is_object() ? tool.at("function") : tool;
+        if (!fn.contains("name") || !fn.at("name").is_string() || !fn.contains("parameters") || !fn.at("parameters").is_object()) {
+            continue;
+        }
+        const auto & params = fn.at("parameters");
+        if (!params.contains("properties") || !params.at("properties").is_object()) {
+            continue;
+        }
+        auto & types = out[fn.at("name").get<std::string>()];
+        for (const auto & [key, schema] : params.at("properties").items()) {
+            const std::string type = schema_type_of(schema);
+            if (!type.empty()) {
+                types[key] = type;
+            }
+        }
+    }
+    return out;
+}
+
 bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates) {
     common_chat_templates_inputs dummy_inputs;
     common_chat_msg msg;
@@ -380,13 +466,44 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
     return msgs;
 }
 
-json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msgs, bool concat_typed_text) {
+static json render_message_to_json(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
+    if (!c.supports_string_content && !c.supports_typed_content) {
+        LOG_WRN("%s: Neither string content nor typed content is supported by the template. This is unexpected and may lead to issues.\n", __func__);
+    }
+
+    bool only_string_accepted =  c.supports_string_content && !c.supports_typed_content;
+    bool only_typed_accepted  = !c.supports_string_content &&  c.supports_typed_content;
+
     json messages = json::array();
     for (const auto & msg : msgs) {
-        json jmsg = msg.to_json_oaicompat(concat_typed_text);
-        messages.push_back(jmsg);
+        if (only_string_accepted) {
+            json jmsg = msg.to_json_oaicompat(/* concat_typed_text= */ true);
+            messages.push_back(jmsg);
+        } else if (only_typed_accepted) {
+            json jmsg = msg.to_json_oaicompat(/* concat_typed_text= */ false);
+            if (jmsg.at("content").is_string()) {
+                jmsg["content"] = json::array({
+                    json{
+                        {"type", "text"},
+                        {"text", jmsg.at("content").get<std::string>()},
+                    }
+                });
+            }
+            messages.push_back(jmsg);
+        } else {
+            json jmsg = msg.to_json_oaicompat(/* concat_typed_text= */ false);
+            messages.push_back(jmsg);
+        }
     }
     return messages;
+}
+
+// DEPRECATED: only used in tests
+json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msgs, bool concat_typed_text) {
+    jinja::caps c;
+    c.supports_string_content = true;
+    c.supports_typed_content = !concat_typed_text;
+    return render_message_to_json(msgs, c);
 }
 
 std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const json & tools) {
@@ -699,6 +816,9 @@ const char * common_chat_format_name(common_chat_format format) {
         case COMMON_CHAT_FORMAT_XIAOMI_MIMO: return "Xiaomi MiMo";
         case COMMON_CHAT_FORMAT_SOLAR_OPEN: return "Solar Open";
         case COMMON_CHAT_FORMAT_EXAONE_MOE: return "EXAONE MoE";
+        case COMMON_CHAT_FORMAT_GEMMA4: return "Gemma 4";
+        case COMMON_CHAT_FORMAT_DEEPSEEK_V4: return "DeepSeek V4";
+        case COMMON_CHAT_FORMAT_QWEN4_XML: return "Qwen4 XML";
         case COMMON_CHAT_FORMAT_PEG_SIMPLE: return "peg-simple";
         case COMMON_CHAT_FORMAT_PEG_NATIVE: return "peg-native";
         case COMMON_CHAT_FORMAT_PEG_CONSTRUCTED: return "peg-constructed";
@@ -1851,9 +1971,42 @@ static common_chat_params common_chat_params_init_qwen3_coder_xml(const common_c
     data.grammar_lazy = params.tools.is_array() && !params.tools.empty() && params.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
 
     data.prompt = apply(tmpl, params);
-    data.format = COMMON_CHAT_FORMAT_QWEN3_CODER_XML;
+    // Qwen4-35B-A3B (tool results in their own <|im_start|>tool turn, "Reasoning effort is set to" in the system block): the same call syntax, but
+    // the reference keeps parameter text exactly (no trimming) and types each value by the tool schema
+    const auto & q_src = tmpl.source();
+    const bool is_qwen4 = q_src.find("<|im_start|>tool") != std::string::npos && q_src.find("Reasoning effort is set to") != std::string::npos;
+    data.format = is_qwen4 ? COMMON_CHAT_FORMAT_QWEN4_XML : COMMON_CHAT_FORMAT_QWEN3_CODER_XML;
+
+    // Qwen4-35B-A3B: the template reads the VARIABLE enable_thinking (undefined = thinking on, effort high) and the generation prompt ends in
+    // "<think>" (open) or "<think></think>" (closed), with no newline. The server and the CLI pass enable_thinking as the flag (the support probe, the
+    // default, --reasoning-budget 0) and only a client's chat_template_kwargs reach the template, so without the variable a flag of false changed
+    // nothing, the probe saw two equal prompts and the server defaulted thinking off, with the reasoning of an open block returned as the reply.
+    // The flag becomes the variable unless the client set it, or set a reasoning_effort (the template would reject enable_thinking=true with
+    // effort "off" and enable_thinking=false with any other effort: the explicit effort wins).
+    if ((string_ends_with(data.prompt, "<think>") || string_ends_with(data.prompt, "<think></think>")) &&
+            !params.extra_context.contains("enable_thinking") && !params.extra_context.contains("reasoning_effort")) {
+        data.prompt = apply(tmpl, params, std::nullopt, std::nullopt, json{{"enable_thinking", params.enable_thinking}});
+    }
+
+    // A THINKING TEMPLATE WITH THIS TOOL FORMAT. Community Qwen3.8 XML-tool templates
+    // ends its generation prompt with "<think>\n", so the block is already open
+    // when the model starts; the same handling MiniMax-M2 has right above.
+    if (string_ends_with(data.prompt, "<think>\n")) {
+        if (!params.enable_thinking) {
+            data.prompt += "</think>\n\n";
+        } else {
+            data.thinking_forced_open = true;
+        }
+    } else if (string_ends_with(data.prompt, "<think>")) {
+        // Qwen4-35B-A3B ends the generation prompt with "<think>" and no newline (and writes "<think></think>" itself when thinking is
+        // off, so an open block here is always a thinking one). The block is open when the model starts: the parser follows the prompt
+        // the template produced, not the flag (an explicit reasoning_effort keeps the block open whatever the flag says).
+        data.thinking_forced_open = true;
+    }
 
     data.preserved_tokens = {
+        "<think>",
+        "</think>",
         "<tool_call>",
         "</tool_call>",
         "<function=",
@@ -1873,7 +2026,7 @@ static common_chat_params common_chat_params_init_qwen3_coder_xml(const common_c
         /* form.tool_end    = */ "</function>\n",
         /* form.scope_end   = */ "</tool_call>",
     };
-    build_grammar_xml_tool_call(data, params.tools, form);
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
     return data;
 }
@@ -2734,6 +2887,172 @@ static common_chat_params common_chat_params_init_solar_open(const common_chat_t
     return data;
 }
 
+static common_chat_params common_chat_params_init_gemma4(const common_chat_template & tmpl, const struct templates_params & inputs) {
+    common_chat_params data;
+
+    // Gemma-4 supports a system role and may carry reasoning_content; mirror
+    // solar_open's remap of reasoning_content -> reasoning before rendering.
+    auto adjusted_messages = json::array();
+    for (const auto & msg : inputs.messages) {
+        if (msg.contains("reasoning_content") && msg.at("reasoning_content").is_string()) {
+            auto adjusted_message = msg;
+            adjusted_message["reasoning"] = msg.at("reasoning_content");
+            adjusted_message.erase("reasoning_content");
+            adjusted_messages.push_back(adjusted_message);
+        } else {
+            adjusted_messages.push_back(msg);
+        }
+    }
+
+    data.prompt = apply(tmpl, inputs, /* messages_override= */ adjusted_messages);
+    data.format = COMMON_CHAT_FORMAT_GEMMA4;
+
+    auto has_tools = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_json_schema = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    auto include_grammar = true;
+
+    // Plain chat (no tools, no response format): behave like the without-tools
+    // handler so output is fully unconstrained and parsed as content-only.
+    if (!has_tools && !has_json_schema) {
+        data.format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
+        data.grammar = inputs.grammar;
+        return data;
+    }
+
+    // All markers below are single reserved vocab tokens (ids 46-106). The
+    // detection / grammar trigger key is "<|tool_call>call:".
+    data.preserved_tokens = {
+        "<|tool_call>",
+        "<tool_call|>",
+        "<|channel>",
+        "<channel|>",
+        "<|\"|>",  // string-value delimiter (token 52)
+        "<|tool_response>",
+        "<tool_response|>",
+    };
+
+    auto parser = build_chat_peg_gemma4_parser([&](common_chat_peg_gemma4_builder & p) {
+        // Reasoning channel: "<|channel>thought\n" CONTENT "<channel|>" (CONTENT may be empty).
+        // The model opens this channel at the start of a model turn. The template
+        // pre-fills and closes an empty one for plain turns, but NOT after a tool
+        // result -- there the model emits the wrapper itself. So ALWAYS consume the
+        // wrapper (independent of enable_thinking), or its control tokens leak into
+        // content; surface the body as reasoning_content only when reasoning
+        // extraction was requested, otherwise consume-and-discard it.
+        auto open_thought  = p.atomic(p.literal("<|channel>thought\n"));
+        auto close_thought = p.literal("<channel|>") | p.end();
+        auto reasoning = extract_reasoning
+            ? p.optional(open_thought + p.reasoning(p.until("<channel|>")) + close_thought)
+            : p.optional(open_thought + p.until("<channel|>") + close_thought);
+
+        // Response format (json schema) path: schema-constrained content, no tool grammar.
+        if (inputs.json_schema.is_object() && !inputs.json_schema.empty()) {
+            return reasoning << p.content(p.schema(p.json(), "response-format", inputs.json_schema));
+        }
+
+        // Tool call path.
+        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            auto tool_choice = p.choice();
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto & function = tool.at("function");
+                std::string name = function.at("name");
+
+                // tool-NAME <- "<|tool_call>call:" name "{" ARGS "}<tool_call|>"
+                // ARGS is captured WHOLE via until("}<tool_call|>") -- the <|"|>
+                // dialect, converted to JSON in the mapper. until() never brace-
+                // balances, so braces inside <|"|> strings stay literal (#21384).
+                auto opener = p.tool_open(p.literal("<|tool_call>call:") + p.tool_name(p.literal(name)) + p.literal("{"));
+                auto body   = p.tool_args(p.until("}<tool_call|>"));
+                auto closer = p.literal("}<tool_call|>");
+                tool_choice |= p.rule("tool-" + name, opener + body + closer);
+            });
+
+            auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+            auto max_calls = inputs.parallel_tool_calls ? -1 : 1;
+
+            // NO outer wrapper in Gemma-4 -- each call self-opens with "<|tool_call>call:".
+            auto tool_calls = p.trigger_rule("gemma4-tool-calls",
+                p.repeat(tool_choice, /* min = */ min_calls, /* max = */ max_calls));
+
+            if (min_calls == 1) {
+                return p.choice({
+                    reasoning + p.content(p.until("<|tool_call>call:")) + tool_calls,
+                    reasoning + tool_calls,
+                });
+            }
+            return reasoning << p.content(p.until("<|tool_call>call:")) << tool_calls;
+        }
+
+        // ── tool_choice = NONE, WITH TOOLS STILL IN THE PROMPT ─────────────
+        //
+        // This is not the same as "no tools". The web UI sends the tool
+        // DEFINITIONS with `tool_choice: "none"` on the follow-up turn -- gemma-4
+        // needs them present in the turn it is shown a tool result, and `none`
+        // is what bounds the turn at one render. So the definitions ARE in the
+        // prompt, the model can and does emit another call, and the plain
+        // content-only parser below hands its control markup to the user as
+        // text. Observed in production: a user's chat window showed
+        // `<|tool_call>call:generate_video{prompt:<|"|>A cute, fluffy brown
+        // rabbit ...<|"|>,seconds:10}<tool_call|>` verbatim.
+        //
+        // CONSUMED, NOT SURFACED. Returning it as a tool_call would contradict
+        // the `none` the caller sent and would run a second render in a turn
+        // that asked for none. The model's own prose on either side survives;
+        // only the call is dropped.
+        //
+        // Untagged parsers consume without capturing (the same trick the
+        // discarded thought channel uses above), and the body is taken with
+        // until() rather than brace-balancing, exactly as the real tool rule
+        // does, so braces inside <|"|> strings cannot end it early.
+        if (has_tools) {
+            auto swallow_call = p.atomic(
+                p.literal("<|tool_call>call:") + p.until("}<tool_call|>") + p.literal("}<tool_call|>"));
+            include_grammar = false;
+            // ONE content tag, because the mapper ASSIGNS rather than appends
+            // (chat-peg-parser.cpp: `result.content = ...`), so a second one
+            // silently replaces the first. Hence two shapes rather than one:
+            // the model writes its prose before the call, or after it. Tried in
+            // that order; the first alternative needs at least one call, so a
+            // message that opens with prose falls through to the second.
+            return p.choice({
+                reasoning + p.repeat(swallow_call, /* min = */ 1, /* max = */ -1) + p.content(p.rest()),
+                reasoning + p.content(p.until("<|tool_call>call:"))
+                          + p.repeat(swallow_call, /* min = */ 0, /* max = */ -1) + p.rest(),
+            });
+        }
+
+        // Content only parser.
+        include_grammar = false;
+        return reasoning << p.content(p.rest());
+    });
+
+    data.parser = parser.save();
+
+    if (include_grammar) {
+        // Same policy as solar_open: lazy iff tools are present and tool_choice == AUTO.
+        data.grammar_lazy = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto & function = tool.at("function");
+                auto schema = function.at("parameters");
+                builder.resolve_refs(schema);
+            });
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+
+        data.grammar_triggers = {
+            {COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<|tool_call>call:"}
+        };
+    }
+
+    // Halt before a tool-response turn (mirrors upstream #21418).
+    data.additional_stops.push_back("<|tool_response>");
+
+    return data;
+}
+
 static common_chat_params common_chat_params_init_exaone_moe(const common_chat_template & tmpl, const struct templates_params & inputs) {
     common_chat_params data;
 
@@ -2838,11 +3157,61 @@ static common_chat_params common_chat_params_init_translate_gemma(const common_c
     return data;
 }
 
+// DeepSeek V4 (DSML tool calls): the template is a port of encoding/encoding_dsv4.py (models/templates/deepseek-ai-DeepSeek-V4-Flash.jinja).
+// The model writes `<｜DSML｜tool_calls><｜DSML｜invoke name="f"><｜DSML｜parameter name="k" string="true|false">v</｜DSML｜parameter>...`, which
+// common_chat_parse_deepseek_v4 turns into tool calls. There is no grammar: the server refuses tool_choice "required" / a named function for it.
+static common_chat_params common_chat_params_init_deepseek_v4(const common_chat_template & tmpl, const struct templates_params & params) {
+    common_chat_params data;
+    // `enable_thinking` and `reasoning_effort` reach the template only as chat_template_kwargs (the server always passes enable_thinking explicitly, its
+    // default is the server's); an undefined enable_thinking renders chat mode. Deliberately NOT injected from params.enable_thinking: the server's
+    // "does this template support thinking" probe would then see two different prompts and turn thinking on by default for every deepseek4 client.
+    data.prompt = apply(tmpl, params);
+    data.format = COMMON_CHAT_FORMAT_DEEPSEEK_V4;
+    data.grammar_lazy = false;
+
+    // thinking on: the generation prompt ends in an OPEN <think>, the reply continues inside the reasoning and ends it with a literal </think>
+    {
+        size_t end = data.prompt.size();
+        while (end > 0 && std::isspace((unsigned char) data.prompt[end - 1])) {
+            --end;
+        }
+        static const std::string open_tag = "<think>";
+        if (end >= open_tag.size() && data.prompt.compare(end - open_tag.size(), open_tag.size(), open_tag) == 0) {
+            data.thinking_forced_open = true;
+        }
+    }
+
+    if (!params.json_schema.is_null()) {
+        if (params.tools.is_array() && !params.tools.empty()) {
+            throw std::runtime_error("DeepSeek V4: tools cannot be combined with a JSON schema / response_format");
+        }
+        if (!params.grammar.empty()) {
+            throw std::runtime_error("Either \"json_schema\" or \"grammar\" can be specified, but not both");
+        }
+        data.grammar = json_schema_to_grammar(params.json_schema);
+    } else {
+        data.grammar = params.grammar;
+    }
+    return data;
+}
+
 static common_chat_params common_chat_params_init_without_tools(const common_chat_template & tmpl, const struct templates_params & inputs) {
     common_chat_params data;
     data.prompt = apply(tmpl, inputs);
     data.format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
     data.grammar_lazy = false;
+    // a template that leaves the reasoning OPEN at the end of the generation prompt (deepseek4 with thinking on: `<｜Assistant｜><think>`): the reply continues inside
+    // the reasoning and ends it with a literal </think>, so the parser has to start in the reasoning (reasoning_content), not read everything as content
+    if (inputs.enable_thinking) {
+        size_t end = data.prompt.size();
+        while (end > 0 && std::isspace((unsigned char) data.prompt[end - 1])) {
+            --end;
+        }
+        static const std::string open_tag = "<think>";
+        if (end >= open_tag.size() && data.prompt.compare(end - open_tag.size(), open_tag.size(), open_tag) == 0) {
+            data.thinking_forced_open = true;
+        }
+    }
     if (!inputs.json_schema.is_null()) {
         if (!inputs.grammar.empty()) {
             throw std::runtime_error("Either \"json_schema\" or \"grammar\" can be specified, but not both");
@@ -2949,6 +3318,36 @@ static void func_args_not_string(json & messages) {
     }
 }
 
+// DeepSeek V4: the template renders `arguments` as DSML parameters, so it needs the parsed object. Unlike func_args_not_string this never throws: an empty
+// string becomes {}, and a string that is not a JSON object stays a string (the template then renders the reference encoder's {"arguments": raw}).
+static void func_args_object_lenient(json & messages) {
+    GGML_ASSERT(messages.is_array());
+    for (auto & message : messages) {
+        if (!message.contains("tool_calls") || !message["tool_calls"].is_array()) {
+            continue;
+        }
+        for (auto & tool_call : message["tool_calls"]) {
+            if (!tool_call.contains("function") || !tool_call["function"].contains("arguments")) {
+                continue;
+            }
+            auto & args = tool_call["function"]["arguments"];
+            if (args.is_null()) {
+                args = json::object();
+            } else if (args.is_string()) {
+                const std::string raw = args.get<std::string>();
+                if (string_strip(raw).empty()) {
+                    args = json::object();
+                    continue;
+                }
+                auto parsed = json::parse(raw, /* cb= */ nullptr, /* allow_exceptions= */ false);
+                if (parsed.is_object()) {
+                    args = std::move(parsed);
+                }
+            }
+        }
+    }
+}
+
 static void move_tool_calls_to_content(json & messages, int indent_spaces = 2) {
     GGML_ASSERT(messages.is_array());
     for (auto & message : messages) {
@@ -3020,7 +3419,7 @@ static common_chat_params common_chat_templates_apply_jinja(
         : *tmpls->template_default;
     const auto & src = tmpl.source();
     const auto & caps = tmpl.original_caps();
-    params.messages = common_chat_msgs_to_json_oaicompat(inputs.messages, /* concat_text= */ !tmpl.original_caps().requires_typed_content);
+    params.messages = render_message_to_json(inputs.messages, tmpl.original_caps());
     params.add_generation_prompt = inputs.add_generation_prompt;
     params.tool_choice = inputs.tool_choice;
     params.reasoning_format = inputs.reasoning_format;
@@ -3057,6 +3456,12 @@ static common_chat_params common_chat_templates_apply_jinja(
         if (caps.supports_tool_calls && !caps.supports_tools) {
             LOG_WRN("Template supports tool calls but does not natively describe tools. The fallback behaviour used may produce bad results, inspect prompt w/ --verbose & consider overriding the template.\n");
         }
+    }
+
+    // DeepSeek V4 (DSML): the marker is the tool-call block the template teaches the model. Checked before V3.1 / R1 (none of their markers occur in it).
+    if (src.find("<｜DSML｜tool_calls>") != std::string::npos) {
+        workaround::func_args_object_lenient(params.messages);
+        return common_chat_params_init_deepseek_v4(tmpl, params);
     }
 
     // DeepSeek V3.1: detect based on specific patterns in the template
@@ -3098,16 +3503,38 @@ static common_chat_params common_chat_templates_apply_jinja(
     }
 
     // Qwen3-Coder XML format detection (must come before Hermes 2 Pro)
-    // Detect via explicit XML markers unique to Qwen3-Coder to avoid false positives in other templates.
-    // Require presence of <tool_call>, <function=...>, and <parameter=...> blocks.
+    //
+    // THE DISCRIMINATING TRIO IS <tool_call> + <function= + <parameter=.
+    //
+    // This used to also require the bare <function> and <parameters> tags, and
+    // that broke tool parsing: a community Qwen3.8 XML-tool template
+    // carries <tool_call>, <function= and <parameter= but neither bare tag, so
+    // it fell through to Hermes 2 Pro, which expects JSON inside <tool_call>.
+    // The model then emitted XML that nothing parsed, and the call surfaced in
+    // the reply as visible text instead of running. It is not a cosmetic leak:
+    // an unparsed call is a call that never happened.
+    //
+    // The trio cannot occur in a Hermes template (its <tool_call> holds JSON,
+    // so it has no <function= at all). The two later handlers that do use
+    // <function= are excluded explicitly rather than by ordering: Functionary
+    // v3.1 is a Llama 3 template (<|start_header_id|>) and Seed-OSS opens with
+    // <seed:tool_call>.
     if (src.find("<tool_call>") != std::string::npos &&
-        src.find("<function>") != std::string::npos &&
         src.find("<function=") != std::string::npos &&
-        src.find("<parameters>") != std::string::npos &&
-        src.find("<parameter=") != std::string::npos) {
+        src.find("<parameter=") != std::string::npos &&
+        src.find("<|start_header_id|>") == std::string::npos &&
+        src.find("<seed:tool_call>") == std::string::npos) {
         workaround::func_args_not_string(params.messages);
-        // Nemotron 3 Nano 30B A3B
-        if (src.find("<think>") != std::string::npos) {
+        // Nemotron 3 Nano 30B A3B.
+        //
+        // <think> ALONE IS NOT THE DISCRIMINATOR. It used to be, which was safe
+        // only because the gate above already demanded the bare <function> and
+        // <parameters> tags; with the gate widened, every thinking Qwen would
+        // land here too and be parsed as a Nemotron. The bare tags ARE the
+        // Nemotron marker: its template carries them and Qwen3-Coder's does not.
+        if (src.find("<think>") != std::string::npos &&
+            src.find("<function>") != std::string::npos &&
+            src.find("<parameters>") != std::string::npos) {
             return common_chat_params_init_nemotron_v3(tmpl, params);
         }
         return common_chat_params_init_qwen3_coder_xml(tmpl, params);
@@ -3132,6 +3559,12 @@ static common_chat_params common_chat_templates_apply_jinja(
 
     // Hermes 2/3 Pro, Qwen 2.5 Instruct (w/ tools)
     if (src.find("<tool_call>") != std::string::npos && params.json_schema.is_null()) {
+        // Convert string tool-call arguments to JSON objects so templates that
+        // render arguments structurally (e.g. Qwen3.x's <parameter=...> blocks,
+        // gated on `arguments is mapping`) don't silently drop them on multi-turn
+        // history. Without this, a prior assistant tool call renders with no
+        // parameters and the model loses the arguments it previously passed.
+        workaround::func_args_not_string(params.messages);
         return common_chat_params_init_hermes_2_pro(tmpl, params);
     }
 
@@ -3184,6 +3617,14 @@ static common_chat_params common_chat_templates_apply_jinja(
         src.find("<tool_calls>[") != std::string::npos &&
         src.find("]</tool_calls>") != std::string::npos) {
         return common_chat_params_init_apriel_1_5(tmpl, params);
+    }
+
+    // Gemma-4 native tool calling (NOT Gemma-3 pythonic tool_code). Detect by the exact
+    // tool-call opener the model emits. '<|tool_call>' is a single vocab token (id 48).
+    // Placed before Solar Open / the tools+json_schema generic fallback so the gemma4
+    // handler owns both the json_schema path and the no-tools path itself.
+    if (src.find("<|tool_call>call:") != std::string::npos) {
+        return common_chat_params_init_gemma4(tmpl, params);
     }
 
     // Solar Open

@@ -39,7 +39,7 @@ generates the get_vocab_base_pre() function for convert_hf_to_gguf.py
 /!\\ It is intended to be used by contributors and is not meant to be run by end users
 
 This is necessary in order to analyze the type of pre-tokenizer used by the model and
-provide the necessary information to llama.cpp via the GGUF header in order to implement
+provide the necessary information to llama via the GGUF header in order to implement
 the same pre-tokenizer.
 
 ref: https://github.com/ggml-org/llama.cpp/pull/6920
@@ -50,9 +50,9 @@ Instructions:
 - Run the script with your huggingface token
     By default, token will be read from ~/.cache/huggingface/token
 - The convert_hf_to_gguf.py script will have had its get_vocab_base_pre() function updated
-- Update llama.cpp with the new pre-tokenizer if necessary
+- Update llama with the new pre-tokenizer if necessary
 """
-# TODO: generate tokenizer tests for llama.cpp
+# TODO: generate tokenizer tests for llama
 
 parser = argparse.ArgumentParser(description=DOC_STRING, formatter_class=argparse.RawTextHelpFormatter)
 parser.add_argument(
@@ -148,6 +148,7 @@ models = [
     {"name": "youtu",            "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/tencent/Youtu-LLM-2B", },
     {"name": "solar-open",       "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/upstage/Solar-Open-100B", },
     {"name": "exaone-moe",       "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/LGAI-EXAONE/K-EXAONE-236B-A23B", },
+    {"name": "qwen35",           "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/Qwen/Qwen3.5-9B-Instruct", }
 ]
 
 # some models are known to be broken upstream, so we will skip them as exceptions
@@ -318,7 +319,7 @@ src_func = f"""
         # encoding this string and hashing the resulting tokens would (hopefully) give us a unique identifier that
         # is specific for the BPE pre-tokenizer used by the model
         # we will use this unique identifier to write a "tokenizer.ggml.pre" entry in the GGUF file which we can
-        # use in llama.cpp to implement the same pre-tokenizer
+        # use in llama to implement the same pre-tokenizer
 
         chktxt = {repr(CHK_TXT)}
 

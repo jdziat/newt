@@ -123,6 +123,26 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+        } else {
+            // Host-pinned KV fallback: when offload is disabled, prefer the
+            // target device's pinned-host buffer type over the generic CPU
+            // buffer type so GPU attention kernels can DMA K/V directly
+            // over PCIe instead of paying for a pageable-memory staging
+            // copy.  Drop back to cpu_buffer_type() if the backend does
+            // not expose a host buffer type.
+            //
+            // This is the ~2M-context path for Gemma-4: the KV grows past
+            // VRAM, lives in pinned host RAM (~120 GB on a typical
+            // workstation), and per-token PCIe reads are ≤ a few GB until
+            // we land sparse attention.
+            auto * dev = model.dev_layer(il);
+            if (dev) {
+                auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+                if (host_buft) {
+                    buft = host_buft;
+                    dev_name = "host-pinned";
+                }
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -149,9 +169,27 @@ llama_kv_cache::llama_kv_cache(
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
+        // Allocate optional sketch-K-projection cache for layers whose model
+        // entry has sketch_wk set. Stored as F32 in the same backend as K so
+        // sched can keep set_rows + sketch_topk on-device.
+        ggml_tensor * sk = nullptr;
+        int d_sketch = 0;
+        std::vector<ggml_tensor *> sk_stream;
+        if (model.layers[il].sketch_wk != nullptr) {
+            const ggml_tensor * wk = model.layers[il].sketch_wk;
+            // sketch_wk is [n_embd_head_k, d_sketch, n_head_kv]; sk_n_embd_gqa = d_sketch * n_head_kv.
+            d_sketch = (int) wk->ne[1];
+            const uint32_t sk_n_embd_gqa = (uint32_t) (d_sketch * wk->ne[2]);
+            sk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, sk_n_embd_gqa, kv_size, n_stream);
+            ggml_format_name(sk, "cache_sk_l%d", il);
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                sk_stream.push_back(ggml_view_2d(ctx, sk, sk_n_embd_gqa, kv_size, sk->nb[1], s*sk->nb[2]));
+            }
+        }
+
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, k_stream, v_stream, });
+        layers.push_back({ il, k, v, sk, d_sketch, k_stream, v_stream, sk_stream, });
     }
 
     if (reuse) {
@@ -931,11 +969,15 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             cells.pos_set(idx, ubatch.pos[i]);
 
-            if (ubatch.is_pos_2d()) {
-                llama_kv_cell_ext ext {
-                    /*.x =*/ ubatch.pos[i + ubatch.n_tokens*2],
-                    /*.y =*/ ubatch.pos[i + ubatch.n_tokens],
-                };
+            {
+                llama_kv_cell_ext ext {};
+                if (ubatch.is_pos_2d()) {
+                    ext.x = ubatch.pos[i + ubatch.n_tokens*2];
+                    ext.y = ubatch.pos[i + ubatch.n_tokens];
+                }
+                // an embeddings-only batch (an image or a video group) stores the placeholder id: the reference hashes <|image_pad|> / <|video_pad|> there, for the
+                // tokens' own n-gram and for the n-gram context of the text after them (the kind is the 4th position dim, see LLAMA_POS_KIND_*)
+                ext.tok1 = ubatch.token ? ubatch.token[i] + 1 : (hparams.q4x_ple_layer >= 0 ? q4x_embd_placeholder(hparams, ubatch, i) + 1 : 0);
                 cells.ext_set(idx, ext);
             }
 
@@ -974,6 +1016,15 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
+    if (model.arch == LLM_ARCH_STEP35) {
+        return false;
+    }
+    // glm-dsa: NoPE, and the DSA layers read cell index as token position (seq_add would break that); a K-shift would also
+    // run RoPE over the latent ckv cache
+    if (model.arch == LLM_ARCH_GLM_DSA) {
+        return false;
+    }
     return true;
 }
 
@@ -987,6 +1038,32 @@ uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
 }
 
+bool llama_kv_cache::is_dense_prefix(llama_seq_id seq_id, llama_pos n) const {
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    if (n < 0 || cells.get_used() != (uint32_t) n || (uint32_t) n > cells.size()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < (uint32_t) n; ++i) {
+        if (cells.is_empty(i) || !cells.seq_has(i, seq_id) || cells.pos_get(i) != (llama_pos) i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ggml_tensor * llama_kv_cache::get_layer_k(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return it == map_layer_ids.end() ? nullptr : layers[it->second].k;
+}
+
+ggml_tensor * llama_kv_cache::get_layer_v(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return it == map_layer_ids.end() ? nullptr : layers[it->second].v;
+}
+
 bool llama_kv_cache::get_has_shift() const {
     bool result = false;
 
@@ -998,6 +1075,15 @@ bool llama_kv_cache::get_has_shift() const {
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+    // see set_pin_n_kv: training graph reuse across multiple ubatches sharing
+    // this cache requires a constant n_kv across the period.  Pin to the full
+    // cache size — empty cells beyond used_max_p1 get -inf via the
+    // cells.is_empty(j) branch in set_input_kq_mask_impl, so attention output
+    // is mathematically equivalent to the unpinned (smaller) shape.
+    if (n_kv_pinned_to_full) {
+        return get_size();
+    }
+
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
@@ -1013,7 +1099,8 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
-ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo,
+                                         ggml_tensor * src_override) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
@@ -1021,19 +1108,30 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
+    // Take the view of the write result instead of the raw cache tensor, so the
+    // read depends on the write in the graph and gradients reach the K
+    // projection. Same buffer, so the ne/nb/offset computed from `k` below stay
+    // correct; only src[0] of the resulting view changes.
+    if (src_override) {
+        k = src_override;
+    }
+
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
+    const uint32_t n_embd_head_k_l = hparams.n_embd_head_k_l(il);
+
     return ggml_view_4d(ctx, k,
-            hparams.n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
-            ggml_row_size(k->type, hparams.n_embd_head_k),
+            n_embd_head_k_l, hparams.n_head_kv(il), n_kv, ns,
+            ggml_row_size(k->type, n_embd_head_k_l),
             ggml_row_size(k->type, n_embd_k_gqa),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
 }
 
-ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo,
+                                         ggml_tensor * src_override) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -1044,13 +1142,21 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     // [TAG_V_CACHE_VARIABLE]
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
 
+    const uint32_t n_embd_head_v_l = hparams.n_embd_head_v_l(il);
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+
+    // See get_k: view the write result so the read depends on it in the graph.
+    // Sizes/strides above were computed from the cache tensor and remain valid
+    // because src_override aliases the same buffer.
+    if (src_override) {
+        v = src_override;
+    }
 
     if (!v_trans) {
         // note: v->nb[1] <= v->nb[2]
         return ggml_view_4d(ctx, v,
-                hparams.n_embd_head_v, hparams.n_head_kv(il), n_kv, ns,
-                ggml_row_size(v->type, hparams.n_embd_head_v),          // v->nb[1]
+                n_embd_head_v_l, hparams.n_head_kv(il), n_kv, ns,
+                ggml_row_size(v->type, n_embd_head_v_l),               // v->nb[1]
                 ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
@@ -1058,11 +1164,95 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     // note: v->nb[1] > v->nb[2]
     return ggml_view_4d(ctx, v,
-            n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v, ns,
-            ggml_row_size(v->type, kv_size*hparams.n_embd_head_v),  // v->nb[1]
+            n_kv, hparams.n_head_kv(il), n_embd_head_v_l, ns,
+            ggml_row_size(v->type, kv_size*n_embd_head_v_l),       // v->nb[1]
             ggml_row_size(v->type, kv_size),                        // v->nb[2]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa),           // v->nb[3]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
+}
+
+ggml_tensor * llama_kv_cache::get_sk(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    auto * sk = layers[ikv].sk;
+    if (!sk) {
+        return nullptr;
+    }
+
+    // Layers that REUSE another layer's KV (e.g. Gemma-4 Q-only layers
+    // 29/35/41 → 23) must not read the owner's sk cache: each reusing layer
+    // has its own sketch_wk projection so the sketch values differ even
+    // though K is shared. Fall through to the recompute path for them.
+    if (layers[ikv].il != (uint32_t) il) {
+        return nullptr;
+    }
+
+    const int64_t  d_sketch    = layers[ikv].d_sketch;
+    const uint64_t kv_size     = get_size();
+    const uint64_t sk_n_embd_gqa = sk->ne[0];
+    const uint32_t n_head_kv   = hparams.n_head_kv(il);
+    const uint32_t ns          = sinfo.s1 - sinfo.s0 + 1;
+
+    GGML_ASSERT(sk_n_embd_gqa == (uint64_t) (d_sketch * n_head_kv));
+
+    // sk is stored 3D [d_sketch * n_head_kv, kv_size, n_stream] with d_sketch
+    // innermost. View it as 4D [d_sketch, n_head_kv, n_kv, ns] mirroring the
+    // layout that get_k returns, so build_attn_mha can permute(0,2,1,3) to
+    // [d_sketch, n_kv, n_head_kv, ns] for the sketch_topk consumer.
+    return ggml_view_4d(ctx, sk,
+            d_sketch, n_head_kv, n_kv, ns,
+            ggml_row_size(sk->type, d_sketch),                     // sk->nb[1]
+            ggml_row_size(sk->type, sk_n_embd_gqa),                // sk->nb[2]
+            ggml_row_size(sk->type, sk_n_embd_gqa*kv_size),        // sk->nb[3]
+            ggml_row_size(sk->type, sk_n_embd_gqa*kv_size)*sinfo.s0);
+}
+
+int llama_kv_cache::get_d_sketch(int32_t il) const {
+    auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return 0;
+    }
+    return layers[it->second].d_sketch;
+}
+
+ggml_tensor * llama_kv_cache::cpy_sk(ggml_context * ctx, ggml_tensor * sk_cur, ggml_tensor * idxs, int32_t il, const slot_info & sinfo) const {
+    GGML_UNUSED(sinfo);
+
+    const int32_t ikv = map_layer_ids.at(il);
+    auto * sk = layers[ikv].sk;
+    if (!sk) {
+        return nullptr;
+    }
+    // See get_sk: don't write a reusing layer's sk into another owner's slot.
+    if (layers[ikv].il != (uint32_t) il) {
+        return nullptr;
+    }
+
+    // sk_cur arrives shaped [d_sketch, n_tokens, n_head_kv] (the result of
+    // sketch_wk^T @ k_cur on the new tokens for this ubatch). We need
+    // [d_sketch * n_head_kv, n_tokens] to drop into the 3D cache via
+    // ggml_set_rows, mirroring cpy_k.
+    const int64_t d_sketch = sk_cur->ne[0];
+    const int64_t n_tokens = sk_cur->ne[1];
+    const int64_t n_head   = sk_cur->ne[2];
+    const int64_t sk_n_embd_gqa = d_sketch * n_head;
+
+    GGML_ASSERT(ggml_row_size(sk_cur->type, d_sketch) == sk_cur->nb[1]);
+
+    // Reorder the head and token axes so that head ends up as the inner part
+    // of the flattened "n_embd_gqa" axis (matching the cache layout).
+    sk_cur = ggml_permute(ctx, sk_cur, 0, 2, 1, 3);
+    sk_cur = ggml_cont   (ctx, sk_cur);
+    sk_cur = ggml_view_2d(ctx, sk_cur, sk_n_embd_gqa, n_tokens, sk_cur->nb[2], 0);
+
+    const int64_t n_stream = sk->ne[2];
+    ggml_tensor * sk_dst = sk;
+    if (n_stream > 1) {
+        const int64_t kv_size = get_size();
+        sk_dst = ggml_reshape_2d(ctx, sk_dst, sk_n_embd_gqa, kv_size*n_stream);
+    }
+
+    return ggml_set_rows(ctx, sk_dst, sk_cur, idxs);
 }
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
@@ -1156,28 +1346,65 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     return ggml_set_rows(ctx, v_view, v_cur, v_idxs);
 }
 
-ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
+// Writes KV-cache slot indices into either an I32 or an I64 tensor. Training
+// emits I32 (see build_input_k_idxs) while inference keeps I64, and both writers
+// below are shared, so the store has to follow the tensor's dtype.
+struct kv_idx_writer {
+    void * data;
+    bool   i32;
+
+    explicit kv_idx_writer(ggml_tensor * dst) : data(dst->data), i32(dst->type == GGML_TYPE_I32) {
+        GGML_ASSERT(dst->type == GGML_TYPE_I32 || dst->type == GGML_TYPE_I64);
+    }
+
+    void set(int64_t at, int64_t value) const {
+        if (i32) {
+            GGML_ASSERT(value >= INT32_MIN && value <= INT32_MAX);
+            ((int32_t *) data)[at] = (int32_t) value;
+        } else {
+            ((int64_t *) data)[at] = value;
+        }
+    }
+};
+
+ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch,
+                                                      bool idx_i32) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
-    ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+    // I32 for training: ggml's SET_ROWS backward reaches its indices via
+    // ggml_cast(I64 -> I32), and the dup kernel has no I64 source case, so that
+    // path aborts ("fatal error", ggml-cpu/ops.cpp). set_rows takes I32 natively
+    // on CPU and CUDA/HIP, so emitting I32 up front skips the cast entirely.
+    const ggml_type idx_type = idx_i32 ? GGML_TYPE_I32 : GGML_TYPE_I64;
+
+    ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, idx_type, n_tokens);
 
     ggml_set_input(k_idxs);
+    ggml_set_output(k_idxs); // prevent allocator from reusing buffer (needed for backward pass)
 
     return k_idxs;
 }
 
-ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
+ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch,
+                                                      bool idx_i32) const {
     const uint32_t n_tokens = ubatch.n_tokens;
+
+    // I32 for training: ggml's SET_ROWS backward reaches its indices via
+    // ggml_cast(I64 -> I32), and the dup kernel has no I64 source case, so that
+    // path aborts ("fatal error", ggml-cpu/ops.cpp). set_rows takes I32 natively
+    // on CPU and CUDA/HIP, so emitting I32 up front skips the cast entirely.
+    const ggml_type idx_type = idx_i32 ? GGML_TYPE_I32 : GGML_TYPE_I64;
 
     ggml_tensor * v_idxs;
 
     if (!v_trans) {
-        v_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+        v_idxs = ggml_new_tensor_1d(ctx, idx_type, n_tokens);
     } else {
-        v_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens*hparams.n_embd_v_gqa_max());
+        v_idxs = ggml_new_tensor_1d(ctx, idx_type, n_tokens*hparams.n_embd_v_gqa_max());
     }
 
     ggml_set_input(v_idxs);
+    ggml_set_output(v_idxs); // prevent allocator from reusing buffer (needed for backward pass)
 
     return v_idxs;
 }
@@ -1187,15 +1414,17 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-    int64_t * data = (int64_t *) dst->data;
+    // dst may be I32 (training) or I64 (inference) -- see build_input_k_idxs.
+    kv_idx_writer data(dst);
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const int64_t offs = sinfo.strm[s]*get_size();
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            data.set(s*sinfo.size() + i, offs + sinfo.idxs[s][i]);
         }
     }
+
 }
 
 void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
@@ -1203,14 +1432,14 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-    int64_t * data = (int64_t *) dst->data;
+    kv_idx_writer data(dst);
 
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = sinfo.strm[s]*get_size();
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+                data.set(s*sinfo.size() + i, offs + sinfo.idxs[s][i]);
             }
         }
     } else {
@@ -1224,7 +1453,8 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                    data[s*sinfo.size()*n_embd_v_gqa + i*n_embd_v_gqa + j] = offs + j*kv_size + sinfo.idxs[s][i];
+                    data.set(s*sinfo.size()*n_embd_v_gqa + i*n_embd_v_gqa + j,
+                             offs + j*kv_size + sinfo.idxs[s][i]);
                 }
             }
         }
@@ -1475,6 +1705,172 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
 }
 
+ggml_tensor * llama_kv_cache::get_k_cols(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, int64_t col0, int64_t ncols) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    auto * k = layers[ikv].k;
+    const uint64_t kv_size = get_size();
+    const int64_t  row     = k->ne[0];
+    GGML_ASSERT(col0 >= 0 && ncols > 0 && col0 + ncols <= row);
+    GGML_ASSERT(ggml_blck_size(k->type) == 1 || (col0 % ggml_blck_size(k->type) == 0 && ncols % ggml_blck_size(k->type) == 0));
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    return ggml_view_3d(ctx, k, ncols, n_kv, ns,
+            ggml_row_size(k->type, row),
+            ggml_row_size(k->type, row*kv_size),
+            ggml_row_size(k->type, row*kv_size)*sinfo.s0 + ggml_row_size(k->type, col0));
+}
+
+// TEST HOOK (test-qwen4exp-multiseq RED halves): LLAMA_Q4X_TEST_MS_RED = 2 builds every stream's QSA block map from the first stream of the
+// ubatch, 3 looks the n-gram predecessors up by position only (another sequence's token); never set in production
+static int q4x_test_ms_red() {
+    static const int v = getenv("LLAMA_Q4X_TEST_MS_RED") ? atoi(getenv("LLAMA_Q4X_TEST_MS_RED")) : 0;
+    return v;
+}
+
+// The cells of one sequence in SEQUENCE order. A sequence index is not a position: after an image the next text token's position jumps by
+// max(h, w) while the image's tokens share one temporal position, so QSA blocks (4 consecutive tokens of the sequence) and n-gram predecessors must be
+// ranked by the M-RoPE triple (t, y, x), which is unique per token and increases along the sequence (text tokens are (p, p, p)). transformers builds
+// both from the token index. A cell's key is read from its ext (the x / y of a non-2D batch are 0, which keeps the order by position).
+struct q4x_seq_cell {
+    llama_pos t, y, x;
+    uint32_t       cell;
+    bool operator<(const q4x_seq_cell & o) const {
+        return t != o.t ? t < o.t : (y != o.y ? y < o.y : x < o.x);
+    }
+};
+
+static std::vector<q4x_seq_cell> q4x_seq_order(const llama_kv_cells & cells, llama_seq_id seq) {
+    std::vector<q4x_seq_cell> v;
+    for (uint32_t j = 0; j < cells.size(); ++j) {
+        if (cells.is_empty(j) || !cells.seq_has(j, seq)) {
+            continue;
+        }
+        const auto & e = cells.ext_get(j);
+        v.push_back({ cells.pos_get(j), e.y, e.x, j });
+    }
+    if (!std::is_sorted(v.begin(), v.end())) {
+        std::stable_sort(v.begin(), v.end());
+    }
+    return v;
+}
+
+// the rank of the token `i` of the ubatch in the sequence order `v` (its cell is already stored); -1 when it is not there
+static int64_t q4x_token_rank(const std::vector<q4x_seq_cell> & v, const llama_ubatch * ubatch, uint32_t i) {
+    const bool is_2d = ubatch->is_pos_2d();
+    const q4x_seq_cell key { ubatch->pos[i], is_2d ? ubatch->pos[i + ubatch->n_tokens] : 0, is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0, 0 };
+    const auto it = std::lower_bound(v.begin(), v.end(), key);
+    if (it == v.end() || key < *it) {
+        return -1;
+    }
+    return it - v.begin();
+}
+
+void llama_kv_cache::set_input_q4x_qsa(int32_t * blk_cells, int32_t * cell_blk, float * blk_valid, int32_t * tail, int32_t * blk_pos,
+        const llama_ubatch * ubatch, uint32_t n_kv, uint32_t n_stream, uint32_t ratio, uint32_t n_blocks) const {
+    GGML_ASSERT(ratio > 0 && n_stream > 0 && ubatch->n_tokens % n_stream == 0);
+    const uint32_t n_tps = ubatch->n_tokens / n_stream;
+    const int64_t  r     = ratio;
+
+    std::vector<int32_t> filled(n_blocks);
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const llama_seq_id seq = ubatch->seq_id[(q4x_test_ms_red() == 2 ? 0 : s)*n_tps][0];
+        const auto & cells = v_cells[seq_to_stream[seq]];
+
+        int32_t * bc = blk_cells + (size_t) s*r*n_blocks;
+        int32_t * cb = cell_blk  + (size_t) s*n_kv;
+        std::fill(bc, bc + r*n_blocks, 0);
+        std::fill(filled.begin(), filled.end(), 0);
+
+        // block b = the sequence's tokens [b*r, b*r + r), whatever their positions are
+        const std::vector<q4x_seq_cell> order = q4x_seq_order(cells, seq);
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            cb[j] = (int32_t) n_blocks;   // the dummy block: no selection ever reaches it
+            if (cells.is_empty(j)) {
+                continue;
+            }
+            // blocks are tokens of ONE sequence: another sequence in the same stream would share block slots
+            if (cells.seq_count(j) != 1 || !cells.seq_has(j, seq)) {
+                throw std::runtime_error("qwen4exp QSA: a KV stream holds more than one sequence; run with kv_unified = false "
+                                         "(one stream per sequence) or a single sequence");
+            }
+        }
+        if (order.size() > (size_t) n_blocks*r) {
+            throw std::runtime_error("qwen4exp QSA: a sequence runs past the block window of the cache");
+        }
+        // the rope position of a block is its first token's (t, y, x) (transformers keeps the group-start cos / sin); non-2D batches have y = x = 0
+        const bool is_2d = ubatch->is_pos_2d();
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            const size_t first = (size_t) b*r;
+            const llama_pos t = first < order.size() ? order[first].t : (llama_pos) first;
+            const llama_pos y = first < order.size() && is_2d ? order[first].y : t;
+            const llama_pos x = first < order.size() && is_2d ? order[first].x : t;
+            blk_pos[(0*n_stream + s)*n_blocks + b] = t;
+            blk_pos[(1*n_stream + s)*n_blocks + b] = y;
+            blk_pos[(2*n_stream + s)*n_blocks + b] = x;
+            blk_pos[(3*n_stream + s)*n_blocks + b] = t;
+        }
+        for (size_t k = 0; k < order.size(); ++k) {
+            const int64_t b = (int64_t) k / r;
+            bc[b*r + (int64_t) k % r] = (int32_t) order[k].cell;
+            filled[b]++;
+            cb[order[k].cell] = (int32_t) b;
+        }
+
+        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = s*n_tps + ii;
+            const int64_t q = q4x_token_rank(order, ubatch, i);
+            if (q < 0) {
+                throw std::runtime_error("qwen4exp QSA: a token of the ubatch is not in the KV cache");
+            }
+            float * bv = blk_valid + (size_t) i*n_blocks;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                // a complete block whose last token is visible to the query (the reference scores only fully observed blocks)
+                bv[b] = (filled[b] == r && (int64_t) b*r + r - 1 <= q) ? 0.0f : -INFINITY;
+            }
+            const int64_t tb = (q + 1) / r;   // the block holding (q+1)//r*r .. q, empty when q+1 is a multiple of r
+            tail[i] = ((q + 1) % r == 0 || tb >= (int64_t) n_blocks) ? (int32_t) n_blocks : (int32_t) tb;
+        }
+    }
+}
+
+int32_t q4x_embd_placeholder(const llama_hparams & hp, const llama_ubatch & ubatch, uint32_t i) {
+    GGML_ASSERT(ubatch.token == nullptr);
+    // the 4th position dim exists for M-RoPE batches (n_pos == 4); a 1-dim batch of embeddings is an image
+    const bool video = ubatch.n_pos >= 4 && hp.q4x_ple_video_token >= 0 && ubatch.pos[i + (size_t) ubatch.n_tokens*3] == LLAMA_POS_KIND_VIDEO;
+    return video ? hp.q4x_ple_video_token : hp.q4x_ple_image_token;
+}
+
+void llama_kv_cache::get_q4x_prev_tokens(const llama_ubatch * ubatch, int32_t n_prev, std::vector<int32_t> & out) const {
+    const uint32_t n_tokens = ubatch->n_tokens;
+    out.assign((size_t) n_tokens*n_prev, -1);
+    // the sequence order of each sequence of the ubatch, built once: (rank -> token id, -1 where unknown)
+    std::map<llama_seq_id, std::pair<std::vector<q4x_seq_cell>, std::vector<int32_t>>> orders;
+    const llama_seq_id last_seq = ubatch->seq_id[n_tokens - 1][0];
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        if (ubatch->n_seq_id[i] != 1) {
+            throw std::runtime_error("qwen4exp PLE: a token shared by several sequences has no single n-gram context");
+        }
+        // RED hook 3: every token reads the predecessors of the last token's sequence (another sequence's tokens)
+        const llama_seq_id seq = q4x_test_ms_red() == 3 ? last_seq : ubatch->seq_id[i][0];
+        auto it = orders.find(seq);
+        if (it == orders.end()) {
+            const auto & cells = v_cells[seq_to_stream[seq]];
+            auto v = q4x_seq_order(cells, seq);
+            std::vector<int32_t> toks(v.size());
+            for (size_t k = 0; k < v.size(); ++k) {
+                toks[k] = cells.ext_get(v[k].cell).tok1 - 1;   // tok1 == 0 (unknown) reads as -1
+            }
+            it = orders.emplace(seq, std::make_pair(std::move(v), std::move(toks))).first;
+        }
+        const int64_t rank = q4x_token_rank(it->second.first, ubatch, i);
+        if (rank < 0) {
+            continue;
+        }
+        for (int32_t s = 1; s <= n_prev; ++s) {
+            out[(size_t) i*n_prev + (n_prev - s)] = rank - s >= 0 ? it->second.second[rank - s] : -1;
+        }
+    }
+}
+
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -1599,13 +1995,6 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     auto * ctx = res->get_ctx();
     auto * gf  = res->get_gf();
 
-    const auto & n_embd_head_k = hparams.n_embd_head_k;
-  //const auto & n_embd_head_v = hparams.n_embd_head_v;
-
-    const auto & n_rot = hparams.n_rot;
-
-    const auto n_embd_nope = hparams.n_lora_kv > 0 ? n_embd_head_k - n_rot : 0;
-
     auto inp = std::make_unique<llm_graph_input_k_shift>(this);
 
     inp->k_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) get_size()*n_stream);
@@ -1619,6 +2008,10 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
         const int64_t n_head_kv    = hparams.n_head_kv(il);
         const int64_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
+        const uint32_t n_embd_head_k_l = hparams.n_embd_head_k_l(il);
+        const uint32_t n_rot_l = (hparams.is_swa(il) && hparams.n_rot_swa > 0) ? hparams.n_rot_swa : hparams.n_rot;
+        const auto n_embd_nope = hparams.n_lora_kv > 0 ? n_embd_head_k_l - n_rot_l : 0;
+
         const float freq_base_l  = model.get_rope_freq_base (cparams, il);
         const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
 
@@ -1626,8 +2019,8 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
         ggml_tensor * k =
             ggml_view_3d(ctx, layer.k,
-                n_rot, n_head_kv, get_size()*n_stream,
-                ggml_row_size(layer.k->type, n_embd_head_k),
+                n_rot_l, n_head_kv, get_size()*n_stream,
+                ggml_row_size(layer.k->type, n_embd_head_k_l),
                 ggml_row_size(layer.k->type, n_embd_k_gqa),
                 ggml_row_size(layer.k->type, n_embd_nope));
 
@@ -1641,10 +2034,16 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
+// qwen4exp saves the (y, x) M-RoPE position of every cell next to its token id (the image-cell state format, W8). The state blobs carry no version of their own, and
+// LLAMA_STATE_SEQ_VERSION / LLAMA_SESSION_VERSION are shared by every architecture, so the qwen4exp kv stream count is tagged in its high bit instead: a blob
+// written before the change reads as an untagged count and is refused with a message instead of being parsed one field out of step.
+static constexpr uint32_t Q4X_STATE_XY_TAG = 0x40000000u;
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
 
-    io.write(&n_stream, sizeof(n_stream));
+    const uint32_t n_stream_tagged = hparams.q4x_ple_layer >= 0 ? (n_stream | Q4X_STATE_XY_TAG) : n_stream;
+    io.write(&n_stream_tagged, sizeof(n_stream_tagged));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         cell_ranges_t cr { s, {} };
@@ -1701,6 +2100,14 @@ void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama
 
     uint32_t n_stream_cur;
     io.read_to(&n_stream_cur, sizeof(n_stream_cur));
+    if (hparams.q4x_ple_layer >= 0) {
+        if (!(n_stream_cur & Q4X_STATE_XY_TAG)) {
+            throw std::runtime_error("qwen4exp state was saved by a build before the image-cell format (cells without their (y, x) positions): it cannot be restored, regenerate it");
+        }
+        n_stream_cur &= ~Q4X_STATE_XY_TAG;
+    } else if (n_stream_cur & Q4X_STATE_XY_TAG) {
+        throw std::runtime_error("state was saved by a qwen4exp model and cannot be restored into another architecture");
+    }
     if (n_stream_cur != n_stream) {
         throw std::runtime_error("n_stream mismatch");
     }
@@ -1758,6 +2165,15 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 
             for (const auto & seq_id : seq_ids) {
                 io.write(&seq_id, sizeof(seq_id));
+            }
+
+            if (hparams.q4x_ple_layer >= 0) {
+                // the token id of the n-gram context and the (y, x) M-RoPE position of an image token: QSA blocks and rope positions of block starts read them
+                const auto & e = cells.ext_get(i);
+                const int32_t tok1 = e.tok1;
+                const int32_t xy[2] = { (int32_t) e.x, (int32_t) e.y };
+                io.write(&tok1, sizeof(tok1));
+                io.write(xy, sizeof(xy));
             }
         }
     }
@@ -1876,6 +2292,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
         ubatch.seq_id_unq[0] = dest_seq_id;
 
+        std::vector<int32_t> tok1s(hparams.q4x_ple_layer >= 0 ? cell_count : 0, 0);
+        std::vector<int32_t> xys(hparams.q4x_ple_layer >= 0 ? 2*cell_count : 0, 0);
+
         for (uint32_t i = 0; i < cell_count; ++i) {
             llama_pos pos;
             uint32_t n_seq_id;
@@ -1894,6 +2313,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 io.read_to(&seq_id, sizeof(seq_id));
             }
 
+            if (!tok1s.empty()) {
+                io.read_to(&tok1s[i], sizeof(int32_t));
+                io.read_to(&xys[2*i], 2*sizeof(int32_t));
+            }
+
             ubatch.pos[i]      = pos;
             ubatch.n_seq_id[i] = n_seq_id;
             ubatch.seq_id[i]   = &dest_seq_id;
@@ -1908,6 +2332,16 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         // TODO: we cannot yet restore llama_kv_cell_ext as the apply_ubatch() does not support it yet
         //       see: https://github.com/ggml-org/llama.cpp/pull/16825#issuecomment-3460868350
         apply_ubatch(sinfo, ubatch);
+
+        // qwen4exp: the restored token ids (apply_ubatch had none: the reserve ubatch carries positions only)
+        for (uint32_t i = 0; i < (uint32_t) tok1s.size(); ++i) {
+            const uint32_t idx = sinfo.idxs[0][i];
+            llama_kv_cell_ext ext = cells.ext_get(idx);
+            ext.tok1 = tok1s[i];
+            ext.x    = xys[2*i];
+            ext.y    = xys[2*i + 1];
+            cells.ext_set(idx, ext);
+        }
 
         LLAMA_LOG_DEBUG("%s: cell_count = %d, dest_seq_id = %d\n", __func__, cell_count, dest_seq_id);
 
@@ -1948,6 +2382,19 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 }
 
                 cells.seq_add(i, seq_id);
+            }
+
+            if (hparams.q4x_ple_layer >= 0) {
+                int32_t tok1 = 0, xy[2] = { 0, 0 };
+                io.read_to(&tok1, sizeof(tok1));
+                io.read_to(xy, sizeof(xy));
+                if (n_seq_id > 0) {
+                    llama_kv_cell_ext ext = cells.ext_get(i);
+                    ext.tok1 = tok1;
+                    ext.x    = xy[0];
+                    ext.y    = xy[1];
+                    cells.ext_set(i, ext);
+                }
             }
         }
 
@@ -2219,12 +2666,12 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
-ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
-    return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il, ggml_tensor * src_override) const {
+    return kv->get_k(ctx, il, n_kv, sinfos[i_cur], src_override);
 }
 
-ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
-    return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il, ggml_tensor * src_override) const {
+    return kv->get_v(ctx, il, n_kv, sinfos[i_cur], src_override);
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
@@ -2235,12 +2682,26 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
     return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
 }
 
-ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
-    return kv->build_input_k_idxs(ctx, ubatch);
+ggml_tensor * llama_kv_cache_context::get_sk(ggml_context * ctx, int32_t il) const {
+    return kv->get_sk(ctx, il, n_kv, sinfos[i_cur]);
 }
 
-ggml_tensor * llama_kv_cache_context::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
-    return kv->build_input_v_idxs(ctx, ubatch);
+int llama_kv_cache_context::get_d_sketch(int32_t il) const {
+    return kv->get_d_sketch(il);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_sk(ggml_context * ctx, ggml_tensor * sk_cur, ggml_tensor * idxs, int32_t il) const {
+    return kv->cpy_sk(ctx, sk_cur, idxs, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch,
+                                                              bool idx_i32) const {
+    return kv->build_input_k_idxs(ctx, ubatch, idx_i32);
+}
+
+ggml_tensor * llama_kv_cache_context::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch,
+                                                              bool idx_i32) const {
+    return kv->build_input_v_idxs(ctx, ubatch, idx_i32);
 }
 
 void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
@@ -2261,4 +2722,17 @@ void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ub
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_pos_bucket(dst, ubatch);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_cols(ggml_context * ctx, int32_t il, int64_t col0, int64_t ncols) const {
+    return kv->get_k_cols(ctx, il, n_kv, sinfos[i_cur], col0, ncols);
+}
+
+void llama_kv_cache_context::set_input_q4x_qsa(int32_t * blk_cells, int32_t * cell_blk, float * blk_valid, int32_t * tail,
+        int32_t * blk_pos, const llama_ubatch * ubatch, uint32_t n_stream, uint32_t ratio, uint32_t n_blocks) const {
+    kv->set_input_q4x_qsa(blk_cells, cell_blk, blk_valid, tail, blk_pos, ubatch, n_kv, n_stream, ratio, n_blocks);
+}
+
+void llama_kv_cache_context::get_q4x_prev_tokens(const llama_ubatch * ubatch, int32_t n_prev, std::vector<int32_t> & out) const {
+    kv->get_q4x_prev_tokens(ubatch, n_prev, out);
 }

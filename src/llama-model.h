@@ -7,6 +7,8 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include "ggml-cpp.h"
+
 #include <map>
 #include <memory>
 #include <string>
@@ -83,6 +85,7 @@ enum llm_type {
     LLM_TYPE_26B,
     LLM_TYPE_27B,
     LLM_TYPE_30B,
+    LLM_TYPE_31B,
     LLM_TYPE_32B,
     LLM_TYPE_34B,
     LLM_TYPE_35B,
@@ -118,10 +121,13 @@ enum llm_type {
     LLM_TYPE_21B_A3B, // Ernie MoE small
     LLM_TYPE_30B_A3B,
     LLM_TYPE_31B_A3_5B,
+    LLM_TYPE_35B_A3B, // Qwen3.5
+    LLM_TYPE_48B_A3B, // Kimi Linear
     LLM_TYPE_80B_A3B, // Qwen3 Next
     LLM_TYPE_100B_A6B,
     LLM_TYPE_102B_A12B, // Solar-Open
     LLM_TYPE_106B_A12B, // GLM-4.5-Air
+    LLM_TYPE_196B_A11B, // Step3.5-Flash
     LLM_TYPE_230B_A10B, // Minimax M2
     LLM_TYPE_235B_A22B,
     LLM_TYPE_300B_A47B, // Ernie MoE big
@@ -197,6 +203,36 @@ struct llama_layer_nextn {
     struct ggml_tensor * hnorm            = nullptr;
     struct ggml_tensor * shared_head_head = nullptr;
     struct ggml_tensor * shared_head_norm = nullptr;
+    // qwen4exp: the head's own hyper-connection output mixer
+    struct ggml_tensor * hc_head_norm     = nullptr;
+    struct ggml_tensor * hc_head_down     = nullptr;
+    struct ggml_tensor * hc_head_up       = nullptr;
+};
+
+// DeepSeek V4 Flash (deepseek4): every per-block tensor of a main layer (blk.0..n_layer-1) or an mtp / DSpark stage block
+// (model.layers[n_layer + k], k < hparams.dsv4_n_mtp). Which tensors exist follows hparams.compress_ratio(il) (compressor: ratio > 0,
+// indexer: ratio 4) and hparams.dsv4_is_hash_layer(il) (tid2eid xor exp_probs_b). Shapes are ggml order (ne[0] = input dim).
+struct dsv4_layer_weights {
+    struct ggml_tensor * attn_norm = nullptr, * ffn_norm = nullptr;
+    struct ggml_tensor * hc_attn_fn = nullptr, * hc_attn_base = nullptr, * hc_attn_scale = nullptr;   // fn [hc*n_embd, (2+hc)*hc]
+    struct ggml_tensor * hc_ffn_fn  = nullptr, * hc_ffn_base  = nullptr, * hc_ffn_scale  = nullptr;
+    // attention (1 KV head, head_dim = n_embd_head_k)
+    struct ggml_tensor * wq_a = nullptr, * q_a_norm = nullptr, * wq_b = nullptr;   // [n_embd, q_lora] / [q_lora] / [q_lora, n_head*head_dim]
+    struct ggml_tensor * wkv = nullptr, * kv_norm = nullptr, * attn_sink = nullptr; // [n_embd, head_dim] / [head_dim] / [n_head]
+    struct ggml_tensor * wo_a = nullptr, * wo_b = nullptr;                          // [n_head*head_dim/o_groups, o_groups*o_lora] / [o_groups*o_lora, n_embd]
+    // compressor (ratio > 0): coff = 2 for ratio 4 (overlap), else 1
+    struct ggml_tensor * comp_wkv = nullptr, * comp_wgate = nullptr, * comp_ape = nullptr, * comp_norm = nullptr; // [n_embd, coff*hd] x2 / [coff*hd, ratio] / [hd]
+    // indexer (ratio 4) and its own compressor (head dim index_head_dim, coff 2)
+    struct ggml_tensor * idx_wq_b = nullptr, * idx_weights_proj = nullptr;          // [q_lora, idx_heads*idx_dim] / [n_embd, idx_heads]
+    struct ggml_tensor * idx_wkv = nullptr, * idx_wgate = nullptr, * idx_ape = nullptr, * idx_norm = nullptr;
+    // router: hash layers carry tid2eid [n_expert_used, n_vocab] (I32) and no bias; the others carry exp_probs_b [n_expert]
+    struct ggml_tensor * gate_inp = nullptr, * gate_tid2eid = nullptr, * exp_probs_b = nullptr;
+    struct ggml_tensor * ffn_gate_exps = nullptr, * ffn_down_exps = nullptr, * ffn_up_exps = nullptr;   // experts: MXFP4 in the converter output
+    struct ggml_tensor * ffn_gate_shexp = nullptr, * ffn_down_shexp = nullptr, * ffn_up_shexp = nullptr;
+    // mtp / DSpark stage extras (optional per stage)
+    struct ggml_tensor * dspark_main_proj = nullptr, * dspark_main_norm = nullptr, * dspark_norm = nullptr;
+    struct ggml_tensor * dspark_hc_head_fn = nullptr, * dspark_hc_head_base = nullptr, * dspark_hc_head_scale = nullptr;
+    struct ggml_tensor * dspark_markov_w1 = nullptr, * dspark_markov_w2 = nullptr, * dspark_confidence_proj = nullptr;
 };
 
 struct llama_layer {
@@ -261,6 +297,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_norm         = nullptr;
     struct ggml_tensor * ffn_norm_b       = nullptr;
     struct ggml_tensor * ffn_post_norm    = nullptr;
+    struct ggml_tensor * ffn_pre_norm_2   = nullptr;
+    struct ggml_tensor * ffn_post_norm_1  = nullptr;
+    struct ggml_tensor * ffn_post_norm_2  = nullptr;
     struct ggml_tensor * layer_out_norm   = nullptr;
     struct ggml_tensor * layer_out_norm_b = nullptr;
     struct ggml_tensor * ffn_norm_exps    = nullptr;
@@ -275,14 +314,17 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_enc   = nullptr;
 
     // ff MoE
-    struct ggml_tensor * ffn_gate_inp    = nullptr;
-    struct ggml_tensor * ffn_gate_exps   = nullptr;
-    struct ggml_tensor * ffn_down_exps   = nullptr;
-    struct ggml_tensor * ffn_up_exps     = nullptr;
+    struct ggml_tensor * ffn_gate_inp     = nullptr;
+    struct ggml_tensor * ffn_gate_exps    = nullptr;
+    struct ggml_tensor * ffn_down_exps    = nullptr;
+    struct ggml_tensor * ffn_up_exps      = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps = nullptr; // fused gate+up expert weights (gemma4)
     struct ggml_tensor * ffn_gate_inp_b  = nullptr;
     struct ggml_tensor * ffn_gate_exps_b = nullptr;
     struct ggml_tensor * ffn_down_exps_b = nullptr;
     struct ggml_tensor * ffn_up_exps_b   = nullptr;
+    struct ggml_tensor * ffn_gate_inp_s  = nullptr;
+    struct ggml_tensor * ffn_down_exps_s = nullptr;
 
     // ff shared expert (shexp)
     struct ggml_tensor * ffn_gate_inp_shexp = nullptr;
@@ -294,6 +336,10 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_chexps     = nullptr;
     struct ggml_tensor * ffn_down_chexps     = nullptr;
     struct ggml_tensor * ffn_up_chexps       = nullptr;
+
+    // ff LatentMoE projections
+    struct ggml_tensor * ffn_latent_up   = nullptr; // hidden→latent before expert computation
+    struct ggml_tensor * ffn_latent_down = nullptr; // latent→hidden after expert computation
 
     // ff bias
     struct ggml_tensor * ffn_gate_b = nullptr;
@@ -319,6 +365,9 @@ struct llama_layer {
 
     // qwen3next
     struct ggml_tensor * ssm_beta_alpha = nullptr;
+
+    // qwen3.5
+    struct ggml_tensor * ssm_alpha = nullptr;
 
     // rwkv
     struct ggml_tensor * time_mix_w1         = nullptr;
@@ -382,6 +431,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_scale   = nullptr;
     struct ggml_tensor * ffn_down_scale = nullptr;
 
+    // per-layer output scale (gemma4)
+    struct ggml_tensor * layer_out_scale = nullptr;
+
     // altup & laurel
     struct ggml_tensor * per_layer_inp_gate   = nullptr;
     struct ggml_tensor * per_layer_proj       = nullptr;
@@ -411,6 +463,56 @@ struct llama_layer {
     struct ggml_tensor * ffn_act_beta    = nullptr;
     struct ggml_tensor * ffn_act_eps     = nullptr;
 
+    // Kimi Linear KDA (using ssm_ prefix for consistency)
+    // Note: ssm_dt_b already exists above (mamba bias), reused for Kimi dt_bias
+    struct ggml_tensor * ssm_q_conv = nullptr;
+    struct ggml_tensor * ssm_k_conv = nullptr;
+    struct ggml_tensor * ssm_v_conv = nullptr;
+    struct ggml_tensor * ssm_f_a    = nullptr;
+    struct ggml_tensor * ssm_f_b    = nullptr;
+    struct ggml_tensor * ssm_beta   = nullptr;
+    struct ggml_tensor * ssm_g_a    = nullptr;
+    struct ggml_tensor * ssm_g_b    = nullptr;
+    struct ggml_tensor * ssm_o_norm = nullptr;
+
+    // GLM-5.3 (glm-dsa) mHC hyper-connections (every layer) and DSA indexer (DSA layers)
+    struct ggml_tensor * hc_attn_fn    = nullptr;
+    struct ggml_tensor * hc_attn_base  = nullptr;
+    struct ggml_tensor * hc_attn_scale = nullptr;
+    struct ggml_tensor * hc_ffn_fn     = nullptr;
+    // derived at load (not in the GGUF): the same fn weights chunk-major [K/n_split, M, n_split] for the split-K decode mat-vec; null = off
+    struct ggml_tensor * hc_attn_fn_split = nullptr;
+    struct ggml_tensor * ffn_gate_inp_f16 = nullptr; // glm-dsa: derived F16 copy of the F32 router matrix (LLAMA_GLM_ROUTER_F16=1), see build_glm_router_f16_weights
+    struct ggml_tensor * hc_ffn_fn_split  = nullptr;
+    struct ggml_tensor * hc_ffn_base   = nullptr;
+    struct ggml_tensor * hc_ffn_scale  = nullptr;
+    struct ggml_tensor * indexer_attn_q_b   = nullptr;
+    struct ggml_tensor * indexer_attn_k     = nullptr;
+    struct ggml_tensor * indexer_k_norm     = nullptr;
+    struct ggml_tensor * indexer_k_norm_b   = nullptr;
+    struct ggml_tensor * indexer_proj       = nullptr;
+    struct ggml_tensor * indexer_kpool_ape  = nullptr;
+    struct ggml_tensor * indexer_kpool_gate = nullptr;
+
+    // Qwen3.8-Flash-Next (qwen4exp): gated residual before the token mixer and before the MoE, the QSA indexer (QSA layers; its
+    // k norm is indexer_k_norm) and the n-gram (PLE) layer
+    struct ggml_tensor * q4x_hc_attn_norm = nullptr, * q4x_hc_attn_down = nullptr, * q4x_hc_attn_up = nullptr, * q4x_hc_attn_inject = nullptr;
+    struct ggml_tensor * q4x_hc_ffn_norm  = nullptr, * q4x_hc_ffn_down  = nullptr, * q4x_hc_ffn_up  = nullptr, * q4x_hc_ffn_inject  = nullptr;
+    struct ggml_tensor * q4x_idx_q_proj = nullptr, * q4x_idx_k_proj = nullptr, * q4x_idx_q_norm = nullptr;
+    struct ggml_tensor * q4x_ple_key = nullptr, * q4x_ple_value = nullptr;
+    struct ggml_tensor * q4x_ple_norm_key = nullptr, * q4x_ple_norm_query = nullptr, * q4x_ple_norm_conv = nullptr, * q4x_ple_conv1d = nullptr;
+
+    // sketch attention projections (Phase 2 — learned top-K retrieval)
+    struct ggml_tensor * sketch_wq = nullptr; // [n_embd_head_k, d_sketch, n_head]
+    struct ggml_tensor * sketch_wk = nullptr; // [n_embd_head_k, d_sketch, n_head_kv]
+    // sk_cache stores sketched K projections updated incrementally as the KV
+    // cache fills, so the graph never recomputes sketch_wk^T @ K_full per
+    // ubatch (which scales O(n_kv * D_k * d_sketch) and dominates 5M wall time).
+    // Layout: 3D contiguous [d_sketch * n_head_kv, kv_size_max, n_stream] —
+    // identical pattern to the K cache. Viewed as 4D [d_sketch, kv_size, n_head_kv,
+    // n_stream] for sketch_topk consumption.
+    struct ggml_tensor * sk_cache = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -418,9 +520,34 @@ struct llama_layer {
     struct llama_layer_shortconv shortconv;
 
     struct llama_layer_nextn nextn;
+
+    struct dsv4_layer_weights dsv4;
 };
 
+struct tp_graph_state;
+struct tp_model_config;
+struct tp_shard_context;
+
 struct llama_model {
+    // Every weight slot a graph builder reads through the model struct (the top-level tensors and every pointer of every layer), in a fixed order. ONE enumeration serves
+    // the trainable-parameter marking, the snapshot and the base-weight ZeRO-3 handle (docs/multi-gpu-training.md, "Base-weight ZeRO-3"): a graph that reads a weight
+    // from anywhere else is not covered by it.
+    template <class F> void for_each_weight_slot(F && f) {
+        f(tok_embd); f(type_embd); f(pos_embd); f(tok_norm); f(tok_norm_b); f(output_norm); f(output_norm_b); f(output); f(output_b);
+        f(output_norm_enc); f(cls); f(cls_b); f(cls_out); f(cls_out_b);
+        f(q4x_hc_head_norm); f(q4x_hc_head_down); f(q4x_hc_head_up);   // qwen4exp's final hyper-connection mixer (null elsewhere)
+        for (auto & layer : layers) {
+            auto * ptrs = reinterpret_cast<struct ggml_tensor **>(&layer);
+            for (size_t i = 0; i < sizeof(layer) / sizeof(struct ggml_tensor *); ++i) { f(ptrs[i]); }
+        }
+    }
+
+    // base-weight ZeRO-3 shard-at-load (params.zero3_shard_load): the weights kept as a host mapping, and the device each of them would have been uploaded to
+    std::map<const struct ggml_tensor *, ggml_backend_dev_t> zero3_dev;
+    // Drops the resident pages of [off, off+len) bytes of `t` when `t` lives in a read-only file mapping (the page cache keeps the file; a later read faults it back in). Anything else
+    // (a heap or device tensor, a writable copy) is left alone: returns false.
+    bool release_host_pages(const struct ggml_tensor * t, size_t off, size_t len) const;
+
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -428,6 +555,23 @@ struct llama_model {
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
+
+    // Tensor parallelism: null = off. Owned by the model; the custom-op userdata of every graph points into it, so it
+    // lives exactly as long as the model (graphs and contexts never outlive their model).
+    std::shared_ptr<tp_graph_state> tp_state;
+    // expert parallelism (training): the loaded shard layout (set by ep_setup while loading) and the live state (set by llama_ep_attach once the group is connected)
+    std::shared_ptr<struct ep_state> ep;
+    int  ep_rank = 0, ep_n_ranks = 1;
+    bool ep_interleaved = false;
+    // what this process's load of the model cost (filled by load_tensors, read by the W13 shard-load test and the finetune log):
+    // file_bytes_read = bytes read from the GGUF through the read path, resident_bytes = tensor bytes in anonymous / backend buffers, mapped_bytes = tensor bytes
+    // backed by a read-only file mapping (only the pages a step touches become resident: the frozen PLE table under EP)
+    struct load_stats_t { uint64_t file_bytes_read = 0; uint64_t resident_bytes = 0; uint64_t mapped_bytes = 0; };
+    load_stats_t shard_load;
+    void ep_setup(const struct ep_model_config & cfg, tp_shard_context & tpc);
+    // Called by the loader after load_hparams: validates the config, fills `tpc` for the tensor loader and sets
+    // hparams.tp_n_head_local / creates tp_state.
+    void tp_setup(const tp_model_config & cfg, tp_shard_context & tpc);
 
     // for classifier models
     std::vector<std::string> classifier_labels;
@@ -443,6 +587,12 @@ struct llama_model {
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
+
+    // qwen4exp final gated-residual mixer (it is the output norm; the n-gram table is tok_embd_per_layer)
+    struct ggml_tensor * q4x_hc_head_norm = nullptr, * q4x_hc_head_down = nullptr, * q4x_hc_head_up = nullptr;
+
+    // deepseek4 head mHC mix (final hc_head: [hc*n_embd, hc] / [hc] / [1])
+    struct ggml_tensor * dsv4_hc_head_fn = nullptr, * dsv4_hc_head_base = nullptr, * dsv4_hc_head_scale = nullptr;
 
     // classifier
     struct ggml_tensor * cls       = nullptr;
@@ -462,11 +612,29 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    // LittleBit linears (loader: blk.N.<linear>.weight.lb.* tensors in the GGUF). The key is the shape-only placeholder
+    // that sits in the layer struct where the dense weight would be; build_lora_mm swaps the matmul for the factored op.
+    llama_littlebit_map littlebit;
+    // owns the placeholders; no_alloc, never given a backend buffer
+    ggml_context_ptr littlebit_ctx;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
     struct ggml_tensor * dense_2_out_layers = nullptr;
     struct ggml_tensor * dense_3_out_layers = nullptr;
+
+    // Shortcut head weights (loaded via llama_model_load_shortcut from a
+    // medusa GGUF).  When present, the graph builder adds MLP branches at
+    // each head's layer that compute draft logits inside the target graph.
+    static constexpr int LLAMA_MAX_SHORTCUT_HEADS = 8;
+    struct ggml_tensor * shortcut_up  [LLAMA_MAX_SHORTCUT_HEADS] = {};
+    struct ggml_tensor * shortcut_down[LLAMA_MAX_SHORTCUT_HEADS] = {};
+    int32_t              shortcut_layers[LLAMA_MAX_SHORTCUT_HEADS] = {};
+    int32_t              n_shortcut_heads = 0;
+    int32_t              shortcut_primary_head = -1; // -1 = last head (deepest layer)
+    ggml_context       * ctx_shortcut = nullptr;
+    ggml_backend_buffer_t buf_shortcut = nullptr;
 
     // gguf metadata
     std::unordered_map<std::string, std::string> gguf_kv;
@@ -490,6 +658,9 @@ struct llama_model {
     void load_arch   (llama_model_loader & ml);
     void load_hparams(llama_model_loader & ml);
     void load_vocab  (llama_model_loader & ml);
+    void build_glm_router_f16_weights(); // per MoE layer: F16 copy of the F32 router (layer.ffn_gate_inp_f16), opt-in
+    void build_glm_mhc_splitk_weights(); // per layer: chunk-major copies of the mHC fn weights (layer.hc_*_fn_split), see llama-model.cpp
+    void build_glm_dsa_absorb_weights(); // per DSA layer: F32 W_k^T from wkv_b into layer.wk_b (see llama-model.cpp)
     bool load_tensors(llama_model_loader & ml); // returns false if cancelled by progress_callback
 
     std::string arch_name() const;

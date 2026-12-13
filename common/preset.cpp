@@ -3,7 +3,9 @@
 #include "peg-parser.h"
 #include "log.h"
 #include "download.h"
+#include "gguf.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
@@ -373,10 +375,125 @@ common_presets common_preset_context::load_from_cache() const {
     return out;
 }
 
+// Model type detection from GGUF metadata
+enum class gguf_model_type {
+    LLM,           // Language model (default)
+    DIFFUSION,     // Image diffusion model
+    VIDEO,         // Video diffusion model
+    LORA_ADAPTER,  // LoRA adapter (skip as standalone model)
+    COMPONENT,     // Diffusion component (text encoder, VAE, ControlNet, etc.) — not standalone
+};
+
+static gguf_model_type detect_gguf_model_type(const std::string & path) {
+    struct gguf_init_params params = {
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ nullptr,
+    };
+
+    struct gguf_context * ctx = gguf_init_from_file(path.c_str(), params);
+    if (!ctx) {
+        return gguf_model_type::LLM; // Default to LLM if can't read
+    }
+
+    gguf_model_type type = gguf_model_type::LLM;
+
+    // Check for LoRA adapter format
+    int adapter_type_key = gguf_find_key(ctx, "adapter.type");
+    if (adapter_type_key >= 0) {
+        gguf_free(ctx);
+        return gguf_model_type::LORA_ADAPTER;
+    }
+
+    // Check for Llama unified diffusion format
+    int diffusion_type_key = gguf_find_key(ctx, "diffusion.type");
+    if (diffusion_type_key >= 0) {
+        type = gguf_model_type::DIFFUSION;
+        gguf_free(ctx);
+        return type;
+    }
+
+    // Check general.architecture for known diffusion architectures
+    int arch_key = gguf_find_key(ctx, "general.architecture");
+    if (arch_key >= 0) {
+        const char * arch = gguf_get_val_str(ctx, arch_key);
+        if (arch) {
+            std::string arch_str(arch);
+            std::transform(arch_str.begin(), arch_str.end(), arch_str.begin(), ::tolower);
+            // Known diffusion architectures
+            if (arch_str == "qwen_image" ||
+                arch_str == "stable-diffusion" || arch_str == "stable_diffusion" ||
+                arch_str == "sd" || arch_str == "sd1" || arch_str == "sd15" || arch_str == "sdv1" ||
+                arch_str == "sdxl" || arch_str == "sd_xl" || arch_str == "sdxl_base" ||
+                arch_str == "flux" || arch_str == "flux1" || arch_str == "flux_dev" || arch_str == "flux_schnell" ||
+                arch_str == "sd3" || arch_str == "sd35" || arch_str == "sd3.5" ||
+                arch_str == "pixart" || arch_str == "pixart_sigma" || arch_str == "pixart_alpha" ||
+                arch_str == "chroma" || arch_str == "z_image" ||
+                arch_str == "auraflow" || arch_str == "kolors" || arch_str == "lumina2" ||
+                arch_str == "sana" || arch_str == "hunyuan_dit" || arch_str == "hunyuan-dit" ||
+                arch_str == "diffusion" || arch_str == "diffusion-dit" || arch_str == "diffusion-unet") {
+                type = gguf_model_type::DIFFUSION;
+            }
+            // Known video architectures
+            else if (arch_str == "svd" ||
+                     arch_str == "cogvideo" || arch_str == "cogvideox" ||
+                     arch_str == "wan" || arch_str == "wan_moe" || arch_str == "wan2" ||
+                     arch_str == "animatediff" ||
+                     arch_str == "hunyuan_video" || arch_str == "hunyuan-video" || arch_str == "hunyuanvideo" ||
+                     arch_str == "ltx_video" || arch_str == "ltxvideo" ||
+                     arch_str == "mochi" || arch_str == "mochi1") {
+                type = gguf_model_type::VIDEO;
+            }
+            // Known component architectures (not standalone models)
+            else if (arch_str == "clip" || arch_str == "clip_l" || arch_str == "clip_g" || arch_str == "clip_h" ||
+                     arch_str == "t5" || arch_str == "t5xxl" || arch_str == "t5-xxl" ||
+                     arch_str == "t5encoder" || arch_str == "umt5encoder" ||
+                     arch_str == "umt5" || arch_str == "umt5-xxl" ||
+                     arch_str == "vae" || arch_str == "diffusion-vae" || arch_str == "sdxl_vae" || arch_str == "sd_vae" ||
+                     arch_str == "controlnet" ||
+                     arch_str == "ip_adapter" || arch_str == "ipadapter" ||
+                     arch_str == "taesd" ||
+                     arch_str == "esrgan") {
+                type = gguf_model_type::COMPONENT;
+            }
+        }
+    }
+
+    // Fallback: detect sd.cpp format GGUFs by tensor names (0 KV metadata pairs)
+    // sd.cpp stores all components in a single GGUF with no metadata but with
+    // distinctive tensor name prefixes like "model.diffusion_model.*"
+    if (type == gguf_model_type::LLM) {
+        int64_t n_tensors = gguf_get_n_tensors(ctx);
+        if (n_tensors > 0) {
+            bool has_diffusion_tensors = false;
+            // Check first few tensor names for sd.cpp patterns
+            int64_t check_count = std::min(n_tensors, (int64_t)10);
+            for (int64_t i = 0; i < check_count; i++) {
+                const char * name = gguf_get_tensor_name(ctx, i);
+                if (!name) continue;
+                std::string tname(name);
+                if (tname.find("model.diffusion_model.") == 0 ||
+                    tname.find("first_stage_model.") == 0 ||
+                    tname.find("cond_stage_model.") == 0 ||
+                    tname.find("conditioner.") == 0) {
+                    has_diffusion_tensors = true;
+                    break;
+                }
+            }
+            if (has_diffusion_tensors) {
+                type = gguf_model_type::DIFFUSION;
+            }
+        }
+    }
+
+    gguf_free(ctx);
+    return type;
+}
+
 struct local_model {
     std::string name;
     std::string path;
     std::string path_mmproj;
+    gguf_model_type type = gguf_model_type::LLM;
 };
 
 common_presets common_preset_context::load_from_models_dir(const std::string & models_dir) const {
@@ -402,10 +519,12 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
             }
         }
         // single file model
+        std::string model_path = first_shard_file.path.empty() ? model_file.path : first_shard_file.path;
         local_model model{
             /* name        */ name,
-            /* path        */ first_shard_file.path.empty() ? model_file.path : first_shard_file.path,
-            /* path_mmproj */ mmproj_file.path // can be empty
+            /* path        */ model_path,
+            /* path_mmproj */ mmproj_file.path, // can be empty
+            /* type        */ model_path.empty() ? gguf_model_type::LLM : detect_gguf_model_type(model_path)
         };
         if (!model.path.empty()) {
             models.push_back(model);
@@ -423,7 +542,8 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
             local_model model{
                 /* name        */ name,
                 /* path        */ file.path,
-                /* path_mmproj */ ""
+                /* path_mmproj */ "",
+                /* type        */ detect_gguf_model_type(file.path)
             };
             models.push_back(model);
         }
@@ -432,9 +552,46 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
     // convert local models to presets
     common_presets out;
     for (const auto & model : models) {
+        // Skip LoRA adapters — they are managed via presets (base model + --lora), not standalone
+        if (model.type == gguf_model_type::LORA_ADAPTER) {
+            LOG_INF("skipping LoRA adapter in models dir: %s\n", model.name.c_str());
+            continue;
+        }
+
+        // Skip diffusion components (text encoders, VAEs, ControlNet, etc.)
+        // These are loaded as part of diffusion model pipelines, not as standalone server instances
+        if (model.type == gguf_model_type::COMPONENT) {
+            LOG_INF("skipping diffusion component in models dir: %s\n", model.name.c_str());
+            continue;
+        }
+
+        // Skip auto-conversion cache files (.llama.gguf, .t5.gguf)
+        // These are generated from sd.cpp format GGUFs and should not appear as separate models
+        if (model.name.find(".llama") != std::string::npos ||
+            model.name.find(".t5") != std::string::npos) {
+            LOG_INF("skipping cache file in models dir: %s\n", model.name.c_str());
+            continue;
+        }
+
         common_preset preset;
         preset.name = model.name;
-        preset.set_option(*this, "LLAMA_ARG_MODEL", model.path);
+
+        // Set appropriate model argument based on detected type
+        switch (model.type) {
+            case gguf_model_type::DIFFUSION:
+                preset.set_option(*this, "LLAMA_ARG_DIFFUSION_MODEL", model.path);
+                LOG_INF("detected diffusion model: %s\n", model.name.c_str());
+                break;
+            case gguf_model_type::VIDEO:
+                preset.set_option(*this, "LLAMA_ARG_VIDEO_MODEL", model.path);
+                LOG_INF("detected video model: %s\n", model.name.c_str());
+                break;
+            case gguf_model_type::LLM:
+            default:
+                preset.set_option(*this, "LLAMA_ARG_MODEL", model.path);
+                break;
+        }
+
         if (!model.path_mmproj.empty()) {
             preset.set_option(*this, "LLAMA_ARG_MMPROJ", model.path_mmproj);
         }

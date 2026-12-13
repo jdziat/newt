@@ -117,30 +117,75 @@ ggml_tensor * llm_build_nemotron_h::build_ffn_layer(ggml_tensor * cur, const lla
         cb(cur, "ffn_out", il);
     } else {
         ggml_tensor * ffn_inp = cur;
-        ggml_tensor * moe_out =
-            build_moe_ffn(ffn_inp,
-                    model.layers[il].ffn_gate_inp,
-                    model.layers[il].ffn_up_exps,
-                    nullptr, // no gate
-                    model.layers[il].ffn_down_exps,
-                    model.layers[il].ffn_exp_probs_b,
-                    n_expert, n_expert_used,
-                    LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
-                    true, hparams.expert_weights_scale,
-                    LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
-                    il);
-        cb(moe_out, "ffn_moe_out", il);
 
-        ggml_tensor * ffn_shexp = build_ffn(ffn_inp,
-                    model.layers[il].ffn_up_shexp,  NULL, NULL,
-                    NULL /* no gate */           ,  NULL, NULL,
-                    model.layers[il].ffn_down_shexp, NULL, NULL,
-                    NULL,
-                    LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        if (model.layers[il].ffn_latent_up) {
+            // LatentMoE: gate operates on full hidden input, experts operate in latent space
+            // Compute gate logits on full hidden input, then pass as probs_in
+            ggml_tensor * gate_logits = build_lora_mm(model.layers[il].ffn_gate_inp, ffn_inp);
+            cb(gate_logits, "ffn_moe_logits", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
-        cb(cur, "ffn_out", il);
+            // Project to latent space for expert computation
+            ggml_tensor * latent_inp = build_lora_mm(model.layers[il].ffn_latent_up, ffn_inp);
+            cb(latent_inp, "ffn_latent_up", il);
+
+            // MoE experts operate in latent space; gate_inp is unused (probs_in provides routing)
+            ggml_tensor * moe_out =
+                build_moe_ffn(latent_inp,
+                        model.layers[il].ffn_gate_inp,
+                        model.layers[il].ffn_up_exps,
+                        nullptr, // no gate
+                        model.layers[il].ffn_down_exps,
+                        model.layers[il].ffn_exp_probs_b,
+                        n_expert, n_expert_used,
+                        LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+                        true, hparams.expert_weights_scale,
+                        LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
+                        il,
+                        gate_logits);
+            cb(moe_out, "ffn_moe_out", il);
+
+            // Project back from latent space to hidden space
+            moe_out = build_lora_mm(model.layers[il].ffn_latent_down, moe_out);
+            cb(moe_out, "ffn_latent_down", il);
+
+            // Shared expert operates in full hidden space
+            ggml_tensor * ffn_shexp = build_ffn(ffn_inp,
+                        model.layers[il].ffn_up_shexp,  NULL, NULL,
+                        NULL /* no gate */           ,  NULL, NULL,
+                        model.layers[il].ffn_down_shexp, NULL, NULL,
+                        NULL,
+                        LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            cb(cur, "ffn_out", il);
+        } else {
+            // Standard MoE (no latent projections)
+            ggml_tensor * moe_out =
+                build_moe_ffn(ffn_inp,
+                        model.layers[il].ffn_gate_inp,
+                        model.layers[il].ffn_up_exps,
+                        nullptr, // no gate
+                        model.layers[il].ffn_down_exps,
+                        model.layers[il].ffn_exp_probs_b,
+                        n_expert, n_expert_used,
+                        LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+                        true, hparams.expert_weights_scale,
+                        LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
+                        il);
+            cb(moe_out, "ffn_moe_out", il);
+
+            ggml_tensor * ffn_shexp = build_ffn(ffn_inp,
+                        model.layers[il].ffn_up_shexp,  NULL, NULL,
+                        NULL /* no gate */           ,  NULL, NULL,
+                        model.layers[il].ffn_down_shexp, NULL, NULL,
+                        NULL,
+                        LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            cb(cur, "ffn_out", il);
+        }
     }
 
     cur = build_cvec(cur, il);

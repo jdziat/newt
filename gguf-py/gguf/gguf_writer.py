@@ -708,6 +708,9 @@ class GGUFWriter:
     def add_leading_dense_block_count(self, length: int) -> None:
         self.add_uint32(Keys.LLM.LEADING_DENSE_BLOCK_COUNT.format(arch=self.arch), length)
 
+    def add_full_attention_interval(self, interval: int) -> None:
+        self.add_uint32(Keys.LLM.FULL_ATTENTION_INTERVAL.format(arch=self.arch), interval)
+
     def add_feed_forward_length(self, length: int | Sequence[int]) -> None:
         if isinstance(length, int):
             self.add_uint32(Keys.LLM.FEED_FORWARD_LENGTH.format(arch=self.arch), length)
@@ -768,6 +771,12 @@ class GGUFWriter:
     def add_value_length_mla(self, length: int) -> None:
         self.add_uint32(Keys.Attention.VALUE_LENGTH_MLA.format(arch=self.arch), length)
 
+    def add_key_length_swa(self, length: int) -> None:
+        self.add_uint32(Keys.Attention.KEY_LENGTH_SWA.format(arch=self.arch), length)
+
+    def add_value_length_swa(self, length: int) -> None:
+        self.add_uint32(Keys.Attention.VALUE_LENGTH_SWA.format(arch=self.arch), length)
+
     def add_max_alibi_bias(self, bias: float) -> None:
         self.add_float32(Keys.Attention.MAX_ALIBI_BIAS.format(arch=self.arch), bias)
 
@@ -823,6 +832,12 @@ class GGUFWriter:
 
     def add_expert_gating_func(self, value: ExpertGatingFuncType) -> None:
         self.add_uint32(Keys.LLM.EXPERT_GATING_FUNC.format(arch=self.arch), value.value)
+
+    def add_swiglu_clamp_exp(self, values: Sequence[float]) -> None:
+        self.add_array(Keys.LLM.SWIGLU_CLAMP_EXP.format(arch=self.arch), values)
+
+    def add_swiglu_clamp_shexp(self, values: Sequence[float]) -> None:
+        self.add_array(Keys.LLM.SWIGLU_CLAMP_SHEXP.format(arch=self.arch), values)
 
     def add_expert_group_scale(self, value: float) -> None:
         self.add_float32(Keys.LLM.EXPERT_GROUP_SCALE.format(arch=self.arch), value)
@@ -926,6 +941,9 @@ class GGUFWriter:
     def add_rope_dimension_count(self, count: int) -> None:
         self.add_uint32(Keys.Rope.DIMENSION_COUNT.format(arch=self.arch), count)
 
+    def add_rope_dimension_count_swa(self, count: int) -> None:
+        self.add_uint32(Keys.Rope.DIMENSION_COUNT_SWA.format(arch=self.arch), count)
+
     def add_rope_dimension_sections(self, dims: Sequence[int]) -> None:
         self.add_array(Keys.Rope.DIMENSION_SECTIONS.format(arch=self.arch), dims)
 
@@ -979,6 +997,64 @@ class GGUFWriter:
 
     def add_ssm_dt_b_c_rms(self, value: bool) -> None:
         self.add_bool(Keys.SSM.DT_B_C_RMS.format(arch=self.arch), value)
+
+    def add_kda_head_dim(self, value: int) -> None:
+        self.add_uint32(Keys.KDA.HEAD_DIM.format(arch=self.arch), value)
+
+    def add_index_topk(self, value: int) -> None:
+        self.add_uint32(Keys.Attention.INDEX_TOPK.format(arch=self.arch), value)
+
+    def add_layer_types(self, types: Sequence[str]) -> None:
+        self.add_array(Keys.Attention.LAYER_TYPES.format(arch=self.arch), list(types))
+
+    def add_indexer_head_count(self, value: int) -> None:
+        self.add_uint32(Keys.Attention.INDEXER_HEAD_COUNT.format(arch=self.arch), value)
+
+    def add_indexer_key_length(self, value: int) -> None:
+        self.add_uint32(Keys.Attention.INDEXER_KEY_LENGTH.format(arch=self.arch), value)
+
+    def add_indexer_pool_size(self, value: int) -> None:
+        self.add_uint32(Keys.Attention.INDEXER_POOL_SIZE.format(arch=self.arch), value)
+
+    # qwen4exp (Qwen3.8-Flash-Next)
+    def add_qwen4exp_hc_count(self, value: int) -> None:
+        self.add_uint32(Keys.Qwen4Exp.HC_COUNT.format(arch=self.arch), value)
+
+    def add_qwen4exp_hc_low_rank(self, value: int) -> None:
+        self.add_uint32(Keys.Qwen4Exp.HC_LOW_RANK.format(arch=self.arch), value)
+
+    def add_qwen4exp_indexer_top_k(self, value: int) -> None:
+        self.add_uint32(Keys.Qwen4Exp.INDEXER_TOP_K.format(arch=self.arch), value)
+
+    def add_qwen4exp_compress_ratios(self, values: Sequence[int]) -> None:
+        self.add_array(Keys.Qwen4Exp.COMPRESS_RATIOS.format(arch=self.arch), list(values))
+
+    def add_qwen4exp_ple(self, layers: Sequence[int], ngram_size: int, heads_per_ngram: int, conv_kernel: int,
+                         eos_token_id: int, multipliers: Sequence[int], head_offsets: Sequence[int],
+                         head_vocab_sizes: Sequence[int], image_token_id: int | None = None, video_token_id: int | None = None) -> None:
+        K = Keys.Qwen4Exp
+        self.add_array(K.PLE_LAYERS.format(arch=self.arch), list(layers))
+        self.add_uint32(K.PLE_NGRAM_SIZE.format(arch=self.arch), ngram_size)
+        self.add_uint32(K.PLE_HEADS_PER_NGRAM.format(arch=self.arch), heads_per_ngram)
+        self.add_uint32(K.PLE_CONV_KERNEL.format(arch=self.arch), conv_kernel)
+        self.add_uint32(K.PLE_EOS_TOKEN_ID.format(arch=self.arch), eos_token_id)
+        if image_token_id is not None:
+            self.add_uint32(K.PLE_IMAGE_TOKEN_ID.format(arch=self.arch), image_token_id)
+        if video_token_id is not None:
+            self.add_uint32(K.PLE_VIDEO_TOKEN_ID.format(arch=self.arch), video_token_id)
+        # the multipliers reach ~2.4e13: the default int32 array inference would truncate them
+        for key, vals in ((K.PLE_LAYER_MULTIPLIERS, multipliers), (K.PLE_HEAD_OFFSETS, head_offsets),
+                          (K.PLE_HEAD_VOCAB_SIZES, head_vocab_sizes)):
+            self.add_key_value(key.format(arch=self.arch), [int(v) for v in vals], GGUFValueType.ARRAY, GGUFValueType.UINT64)
+
+    def add_mhc_hc_mult(self, value: int) -> None:
+        self.add_uint32(Keys.MHC.HC_MULT.format(arch=self.arch), value)
+
+    def add_mhc_sinkhorn_iters(self, value: int) -> None:
+        self.add_uint32(Keys.MHC.SINKHORN_ITERS.format(arch=self.arch), value)
+
+    def add_mhc_eps(self, value: float) -> None:
+        self.add_float32(Keys.MHC.EPS.format(arch=self.arch), value)
 
     def add_tokenizer_model(self, model: str) -> None:
         self.add_string(Keys.Tokenizer.MODEL, model)
@@ -1125,6 +1201,18 @@ class GGUFWriter:
     def add_vision_spatial_merge_size(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.SPATIAL_MERGE_SIZE, value)
 
+    def add_vision_min_pixels(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.IMAGE_MIN_PIXELS, value)
+
+    def add_vision_max_pixels(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.IMAGE_MAX_PIXELS, value)
+
+    def add_vision_video_min_pixels(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.VIDEO_MIN_PIXELS, value)
+
+    def add_vision_video_max_pixels(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.VIDEO_MAX_PIXELS, value)
+
     def add_vision_use_gelu(self, value: bool) -> None:
         self.add_bool(Keys.ClipVision.USE_GELU, value)
 
@@ -1210,10 +1298,197 @@ class GGUFWriter:
     def add_xielu_eps(self, values: Sequence[float]):
         self.add_array(Keys.xIELU.EPS, values)
 
-    # diffusion models
+    # diffusion models (text-diffusion like LLaDA, Dream)
 
     def add_diffusion_shift_logits(self, value: bool) -> None:
         self.add_bool(Keys.Diffusion.SHIFT_LOGITS, value)
+
+    # diffusion models (image/video generation - Stable Diffusion, FLUX, etc.)
+
+    def add_diffusion_model_type(self, value: str) -> None:
+        self.add_string(Keys.Diffusion.MODEL_TYPE, value)
+
+    def add_diffusion_in_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.IN_CHANNELS, value)
+
+    def add_diffusion_out_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.OUT_CHANNELS, value)
+
+    def add_diffusion_latent_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.LATENT_CHANNELS, value)
+
+    def add_diffusion_prediction_type(self, value: str) -> None:
+        self.add_string(Keys.Diffusion.PREDICTION_TYPE, value)
+
+    def add_diffusion_image_size(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.IMAGE_SIZE, value)
+
+    def add_diffusion_sample_size(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.SAMPLE_SIZE, value)
+
+    # Scheduler parameters
+    def add_diffusion_scheduler_type(self, value: str) -> None:
+        self.add_string(Keys.Diffusion.Scheduler.TYPE, value)
+
+    def add_diffusion_scheduler_timesteps(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.Scheduler.TIMESTEPS, value)
+
+    def add_diffusion_scheduler_beta_start(self, value: float) -> None:
+        self.add_float32(Keys.Diffusion.Scheduler.BETA_START, value)
+
+    def add_diffusion_scheduler_beta_end(self, value: float) -> None:
+        self.add_float32(Keys.Diffusion.Scheduler.BETA_END, value)
+
+    def add_diffusion_scheduler_beta_schedule(self, value: str) -> None:
+        self.add_string(Keys.Diffusion.Scheduler.BETA_SCHEDULE, value)
+
+    # VAE parameters
+    def add_diffusion_vae_scaling_factor(self, value: float) -> None:
+        self.add_float32(Keys.Diffusion.VAE.SCALING_FACTOR, value)
+
+    def add_diffusion_vae_shift_factor(self, value: float) -> None:
+        self.add_float32(Keys.Diffusion.VAE.SHIFT_FACTOR, value)
+
+    def add_diffusion_vae_encoder_in_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Encoder.IN_CHANNELS, value)
+
+    def add_diffusion_vae_encoder_out_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Encoder.OUT_CHANNELS, value)
+
+    def add_diffusion_vae_encoder_block_count(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Encoder.BLOCK_COUNT, value)
+
+    def add_diffusion_vae_encoder_embedding_length(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Encoder.EMBEDDING_LENGTH, value)
+
+    def add_diffusion_vae_decoder_in_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Decoder.IN_CHANNELS, value)
+
+    def add_diffusion_vae_decoder_out_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Decoder.OUT_CHANNELS, value)
+
+    def add_diffusion_vae_decoder_block_count(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Decoder.BLOCK_COUNT, value)
+
+    def add_diffusion_vae_decoder_embedding_length(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Decoder.EMBEDDING_LENGTH, value)
+
+    # U-Net parameters
+    def add_diffusion_unet_in_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.UNet.IN_CHANNELS, value)
+
+    def add_diffusion_unet_out_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.UNet.OUT_CHANNELS, value)
+
+    def add_diffusion_unet_block_count(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.UNet.BLOCK_COUNT, value)
+
+    def add_diffusion_unet_context_dim(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.UNet.CONTEXT_DIM, value)
+
+    def add_diffusion_unet_model_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.UNet.MODEL_CHANNELS, value)
+
+    def add_diffusion_unet_attention_head_count(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.UNet.ATTENTION_HEAD_COUNT, value)
+
+    # DiT parameters
+    def add_diffusion_dit_in_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.DiT.IN_CHANNELS, value)
+
+    def add_diffusion_dit_out_channels(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.DiT.OUT_CHANNELS, value)
+
+    def add_diffusion_dit_hidden_size(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.DiT.HIDDEN_SIZE, value)
+
+    def add_diffusion_dit_depth(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.DiT.DEPTH, value)
+
+    def add_diffusion_dit_num_heads(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.DiT.NUM_HEADS, value)
+
+    def add_diffusion_dit_patch_size(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.DiT.PATCH_SIZE, value)
+
+    # Text encoder parameters
+    def add_diffusion_text_encoder_count(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.TextEncoder.COUNT, value)
+
+    def add_diffusion_text_encoder_type(self, value: str) -> None:
+        self.add_string(Keys.Diffusion.TextEncoder.TYPE, value)
+
+    def add_diffusion_text_encoder_hidden_size(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.TextEncoder.HIDDEN_SIZE, value)
+
+    def add_diffusion_text_encoder_num_layers(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.TextEncoder.NUM_LAYERS, value)
+
+    # Temporal/video parameters
+    def add_diffusion_temporal_block_count(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.Temporal.BLOCK_COUNT, value)
+
+    def add_diffusion_temporal_max_frames(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.Temporal.MAX_FRAMES, value)
+
+    def add_diffusion_temporal_attention_head_count(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.Temporal.ATTENTION_HEAD_COUNT, value)
+
+    def add_diffusion_temporal_compression_ratio(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.Temporal.COMPRESSION_RATIO, value)
+
+    # Additional VAE Encoder parameters
+    def add_diffusion_vae_encoder_double_z(self, value: bool) -> None:
+        self.add_bool(Keys.Diffusion.VAE.Encoder.DOUBLE_Z, value)
+
+    def add_diffusion_vae_encoder_channel_mult(self, values: Sequence[int]) -> None:
+        self.add_array(Keys.Diffusion.VAE.Encoder.CHANNEL_MULT, values)
+
+    def add_diffusion_vae_encoder_resnet_groups(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Encoder.RESNET_GROUPS, value)
+
+    # Additional VAE Decoder parameters
+    def add_diffusion_vae_decoder_channel_mult(self, values: Sequence[int]) -> None:
+        self.add_array(Keys.Diffusion.VAE.Decoder.CHANNEL_MULT, values)
+
+    def add_diffusion_vae_decoder_resnet_groups(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.VAE.Decoder.RESNET_GROUPS, value)
+
+    # Additional U-Net parameters
+    def add_diffusion_unet_transformer_depth(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.UNet.TRANSFORMER_DEPTH, value)
+
+    def add_diffusion_unet_channel_mult(self, values: Sequence[int]) -> None:
+        self.add_array(Keys.Diffusion.UNet.CHANNEL_MULT, values)
+
+    def add_diffusion_unet_use_linear_projection(self, value: bool) -> None:
+        self.add_bool(Keys.Diffusion.UNet.USE_LINEAR_PROJECTION, value)
+
+    def add_diffusion_unet_time_embedding_dim(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.UNet.TIME_EMBEDDING_DIM, value)
+
+    # Additional DiT parameters
+    def add_diffusion_dit_mlp_ratio(self, value: float) -> None:
+        self.add_float32(Keys.Diffusion.DiT.MLP_RATIO, value)
+
+    def add_diffusion_dit_joint_attention_dim(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.DiT.JOINT_ATTENTION_DIM, value)
+
+    def add_diffusion_dit_pooled_projection_dim(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.DiT.POOLED_PROJECTION_DIM, value)
+
+    # Additional Text Encoder parameters
+    def add_diffusion_text_encoder_intermediate_size(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.TextEncoder.INTERMEDIATE_SIZE, value)
+
+    def add_diffusion_text_encoder_num_heads(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.TextEncoder.NUM_HEADS, value)
+
+    def add_diffusion_text_encoder_max_position(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.TextEncoder.MAX_POSITION, value)
+
+    def add_diffusion_text_encoder_projection_dim(self, value: int) -> None:
+        self.add_uint32(Keys.Diffusion.TextEncoder.PROJECTION_DIM, value)
 
     def _pack(self, fmt: str, value: Any, skip_pack_prefix: bool = False) -> bytes:
         pack_prefix = ''

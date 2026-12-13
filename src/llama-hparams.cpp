@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 
 void llama_hparams::set_swa_pattern(uint32_t n_pattern, bool dense_first) {
     if (dense_first) {
@@ -76,16 +78,42 @@ uint32_t llama_hparams::n_embd_out() const {
     return n_embd_out_impl > 0 ? n_embd_out_impl : n_embd;
 }
 
-uint32_t llama_hparams::n_embd_k_gqa(uint32_t il) const {
-    const uint32_t n_head_kv = this->n_head_kv(il);
+uint32_t llama_hparams::n_embd_head_k_l(uint32_t il) const {
+    return (is_swa(il) && n_embd_head_k_swa > 0) ? n_embd_head_k_swa : n_embd_head_k;
+}
 
-    return n_embd_head_k * n_head_kv;
+uint32_t llama_hparams::n_embd_head_v_l(uint32_t il) const {
+    return (is_swa(il) && n_embd_head_v_swa > 0) ? n_embd_head_v_swa : n_embd_head_v;
+}
+
+uint32_t llama_hparams::n_embd_k_gqa(uint32_t il) const {
+    // glm-dsa DSA layers cache the MLA latent ckv (not per-head keys): n_lora_kv floats per token
+    if (il < n_layer && dsa_layer_arr[il]) {
+        return n_lora_kv;
+    }
+    // qwen4exp QSA layers: the raw indexer key rides behind the attention keys of the same cell
+    if (is_q4x_qsa(il)) {
+        return n_embd_head_k_l(il) * n_head_kv(il) + indexer_head_dim;
+    }
+    return n_embd_head_k_l(il) * n_head_kv(il);
+}
+
+static int g_glm_pool_cache = -1;
+void glm_dsa_set_pool_cache(int mode) { g_glm_pool_cache = mode; }
+bool glm_dsa_pool_cache_enabled() {
+    if (g_glm_pool_cache >= 0) {
+        return g_glm_pool_cache != 0;
+    }
+    const char * v = getenv("LLAMA_GLM_POOL_KEY_CACHE");
+    return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
 }
 
 uint32_t llama_hparams::n_embd_v_gqa(uint32_t il) const {
-    const uint32_t n_head_kv = this->n_head_kv(il);
-
-    return n_embd_head_v * n_head_kv;
+    // glm-dsa DSA layers: the "V" cache holds the indexer's per-token pack [ik | gate | valid (| pk)] (see glm-dsa.cpp)
+    if (il < n_layer && dsa_layer_arr[il]) {
+        return (glm_dsa_pool_cache_enabled() ? 3 : 2) * indexer_head_dim + 1;
+    }
+    return n_embd_head_v_l(il) * n_head_kv(il);
 }
 
 bool llama_hparams::is_n_embd_k_gqa_variable() const {
@@ -139,10 +167,20 @@ uint32_t llama_hparams::n_embd_r() const {
         return n_embd * (n_shortconv_l_cache - 1);
     }
 
+    if (n_embd_head_kda != 0) {
+        // for Kimi KDA layers
+        // Conv state for Q, K, V: 3 * (d_conv - 1) * n_head * head_dim
+        const uint32_t d_inner = tp_n_head_kda() * n_embd_head_kda;  // 32 * 128 = 4096 (this rank's heads under TP)
+        return 3 * (ssm_d_conv > 0 ? ssm_d_conv - 1 : 3) * d_inner;
+    }
+
     // TODO: maybe support other convolution strides than 1
     // NOTE: since the first column of the conv_state is shifted out each time, it's not actually needed
     // Corresponds to Mamba's conv_states size
-    return (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * (ssm_d_inner + 2*ssm_n_group*ssm_d_state);
+    // qwen4exp: the PLE layer's dilated-conv history follows the GDN conv state in the same row (every layer carries the
+    // room, a few MB per sequence; one row layout keeps the recurrent memory unchanged)
+    // (the tp_q4x_* accessors return ssm_d_inner / ssm_n_group unless qwen4exp runs tensor-parallel: then this rank's GDN heads)
+    return (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * (tp_q4x_gdn_d_inner() + 2*tp_q4x_gdn_k_heads()*ssm_d_state) + q4x_ple_conv_state();
 }
 
 uint32_t llama_hparams::n_embd_s() const {
@@ -151,8 +189,15 @@ uint32_t llama_hparams::n_embd_s() const {
         return n_embd * wkv_head_size;
     }
 
-    // corresponds to Mamba's ssm_states size
-    return ssm_d_state * ssm_d_inner;
+    if (n_embd_head_kda != 0) {
+        // for Kimi KDA layers
+        // Full recurrent state: head_dim * head_dim * n_head
+        // h tensor shape for delta attention: [head_dim, head_dim, n_head]
+        return n_embd_head_kda * n_embd_head_kda * tp_n_head_kda();  // 128 * 128 * 32 = 524288 (this rank's heads under TP)
+    }
+
+    // corresponds to Mamba's ssm_states size (qwen4exp under TP: this rank's value heads)
+    return ssm_d_state * tp_q4x_gdn_d_inner();
 }
 
 bool llama_hparams::is_recurrent(uint32_t il) const {

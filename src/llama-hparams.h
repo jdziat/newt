@@ -42,12 +42,14 @@ struct llama_hparams {
 
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
-    uint32_t n_embd_features = 0;
     uint32_t n_layer;
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
     uint32_t n_rot;
     uint32_t n_embd_head_k; // dimension of keys (d_k). d_q is assumed to be the same, but there are n_head q heads, and only n_head_kv k-v heads
     uint32_t n_embd_head_v; // dimension of values (d_v) aka n_embd_head
+    uint32_t n_embd_head_k_swa = 0; // key head dim for SWA layers (0 = use n_embd_head_k)
+    uint32_t n_embd_head_v_swa = 0; // value head dim for SWA layers
+    uint32_t n_rot_swa = 0;         // RoPE dimension count for SWA layers (0 = use n_rot)
     uint32_t n_expert = 0;
     uint32_t n_expert_used = 0;
     uint32_t n_rel_attn_bkts = 0;
@@ -137,6 +139,74 @@ struct llama_hparams {
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
 
+    // for Kimi Linear KDA
+    uint32_t n_embd_head_kda = 0;
+
+    // for GLM-5.3 (glm-dsa): mHC hyper-connections and the DSA indexer
+    uint32_t hc_mult           = 0;
+    uint32_t hc_sinkhorn_iters = 0;
+    float    hc_eps            = 0.0f;
+    uint32_t index_topk        = 0;
+    uint32_t indexer_n_head    = 0;
+    uint32_t indexer_head_dim  = 0;
+    uint32_t indexer_pool_size = 0;
+    uint32_t n_embd_head_qk_nope_dsa = 0; // MLA nope dim (qk_rope is 0, so this is the whole q/k head)
+    // per-layer type for glm-dsa: true = DSA (MLA + indexer), false = KDA (recurrent, n_head_kv == 0)
+    std::array<bool, LLAMA_MAX_LAYERS> dsa_layer_arr{};
+    // glm-dsa: the GGUF holds only the MTP / NextN layer(s) (+ token_embd / output): an MTP draft model. Its graph is the
+    // MTP head (models/glm-dsa.cpp), its memory a DSA cache of the NextN layer(s) only
+    bool nextn_only = false;
+
+    // Qwen3.8-Flash-Next (qwen4exp), see models/qwen4exp.cpp. hc_mult = the residual stream count (hyper_connection.count),
+    // indexer_n_head / indexer_head_dim are shared with glm-dsa; q4x_ratio[il] > 0 marks a QSA layer (block size), whose K
+    // cache row also carries the raw indexer key: n_embd_k_gqa(il) = n_head_kv * head_dim + indexer_head_dim.
+    uint32_t q4x_hc_low_rank = 0;
+    uint32_t q4x_idx_top_k   = 0;   // token budget; the selection keeps q4x_idx_top_k / ratio whole blocks + the tail
+    std::array<uint32_t, LLAMA_MAX_LAYERS> q4x_ratio{};
+    // n-gram hash embedding (PLE) on one layer: rows = (mix_n mod vocab[h]) + offset[h], mix_n = XOR_j t_{i-j} * mult[j]
+    int32_t  q4x_ple_layer        = -1;
+    uint32_t q4x_ple_ngram        = 0;
+    uint32_t q4x_ple_heads_per_ngram = 0;
+    uint32_t q4x_ple_n_heads      = 0;   // (ngram - 1) * heads_per_ngram
+    uint32_t q4x_ple_head_dim     = 0;   // embedding_length_per_layer_input
+    uint32_t q4x_ple_conv_kernel  = 0;   // dilation = ngram
+    int32_t  q4x_ple_eos          = -1;
+    int32_t  q4x_ple_image_token  = -1;  // -1: absent from the file (embeddings-only batches then hash as EOS)
+    int32_t  q4x_ple_video_token  = -1;  // <|video_pad|>: the key, else the vocab entry of that name (filled after the vocab is loaded); -1: none, a video batch hashes as an image
+    std::array<uint64_t, 8>  q4x_ple_mult{};
+    std::array<uint32_t, 64> q4x_ple_offset{};
+    std::array<uint32_t, 64> q4x_ple_vocab{};
+    bool     is_q4x_qsa(uint32_t il) const { return il < LLAMA_MAX_LAYERS && q4x_ratio[il] > 0; }
+    // PLE dilated-conv history kept per sequence in the recurrent row behind the GDN conv state: (kernel - 1) * ngram rows of hc * n_embd
+    uint32_t q4x_ple_conv_state() const { return q4x_ple_layer < 0 ? 0 : (q4x_ple_conv_kernel - 1) * q4x_ple_ngram * hc_mult * n_embd; }
+
+    // DeepSeek V4 Flash (deepseek4). hc_mult / hc_sinkhorn_iters / hc_eps, index_topk, indexer_n_head / indexer_head_dim,
+    // n_lora_q and expert_weights_scale (route_scale) are shared with glm-dsa.
+    // Per-layer compression ratio of the main layers (0 = window attention only, 4 = overlap compressor + indexer, 128 = compressor only);
+    // the GGUF array also carries the DSpark / mtp stage entries (blk.n_layer + k), see dsv4_mtp_ratio.
+    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratio{};
+    std::array<uint32_t, 8> dsv4_mtp_ratio{};
+    uint32_t dsv4_n_mtp           = 0;   // mtp / DSpark stage blocks present in the file (blk.n_layer .. n_layer + dsv4_n_mtp - 1)
+    bool     dsv4_dspark_only     = false;   // deepseek4.dspark.only: a stage-only draft GGUF (convert --mtp-only): stages + embed + head, the main layers 0..n_layer-1 are NOT in the file
+    uint32_t dsv4_window          = 0;   // sliding_window
+    uint32_t dsv4_o_groups        = 0;
+    uint32_t dsv4_o_lora_rank     = 0;
+    uint32_t dsv4_n_hash_layers   = 0;   // layers [0, n) route by tid2eid, the rest by gate.bias (a --layers subset: n counts the kept layers of the original hash prefix)
+    // layer subset (converter --layers): the checkpoint layer each loaded layer came from (identity when the GGUF has no original_layer_ids)
+    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_orig_layer{};
+    bool     dsv4_is_subset       = false;
+    float    dsv4_swiglu_limit    = 0.0f;
+    float    dsv4_compress_rope_theta = 0.0f;
+    uint32_t dsv4_dspark_block_size  = 0;
+    uint32_t dsv4_dspark_noise_token = 0;
+    uint32_t dsv4_dspark_markov_rank = 0;
+    uint32_t dsv4_dspark_n_target = 0;
+    std::array<uint32_t, 8> dsv4_dspark_target_layers{};   // layers whose output feeds the DSpark stages (40,41,42 in the real model)
+
+    uint32_t compress_ratio(uint32_t il) const { return il < LLAMA_MAX_LAYERS ? dsv4_compress_ratio[il] : 0; }
+    bool     dsv4_is_hash_layer(uint32_t il) const { return il < dsv4_n_hash_layers; }
+    uint32_t dsv4_original_layer(uint32_t il) const { return il < LLAMA_MAX_LAYERS ? dsv4_orig_layer[il] : il; }
+
     // for hybrid state space models
     std::array<bool, LLAMA_MAX_LAYERS> recurrent_layer_arr;
 
@@ -157,6 +227,7 @@ struct llama_hparams {
 
     bool causal_attn   = true;
     bool use_alibi     = false;
+    bool hadamard      = false; // TurboQuant: weights use Hadamard rotation
     bool attn_soft_cap = false;
     bool use_kq_norm   = false;
 
@@ -203,6 +274,11 @@ struct llama_hparams {
     enum llama_rope_type         rope_type               = LLAMA_ROPE_TYPE_NONE;
     enum llama_rope_scaling_type rope_scaling_type_train = LLAMA_ROPE_SCALING_TYPE_NONE;
 
+
+    // Step35: optional per-layer clamps for (Swi)GLU
+    std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp_exp; // clamping for expert FFN
+    std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp_shexp; // shared expert
+
     // this value n_pattern means that every nth layer is dense (i.e. non-SWA)
     // dense_first means whether the pattern is start with a dense layer
     // note that if n_pattern == 0, all layers are SWA
@@ -229,6 +305,32 @@ struct llama_hparams {
 
     uint32_t n_head(uint32_t il = 0) const;
 
+    // Tensor parallelism (glm-dsa): the attention heads THIS rank computes. n_head_arr always keeps the FULL counts (tensor
+    // creation, n_embd_head_v and every size derived at load time read them), so nothing is overridden after loading: the graph
+    // builders and the recurrent-state sizing call these accessors instead. 0 = TP off (they return the full count, so the
+    // single-process path is unchanged).
+    uint32_t tp_n_head_local = 0;
+    uint32_t tp_n_head_kda(uint32_t il = 0) const { return tp_n_head_local ? tp_n_head_local : n_head(il); }
+    uint32_t tp_n_head_dsa(uint32_t il = 0) const { return tp_n_head_local ? tp_n_head_local : n_head(il); }
+
+    // Tensor parallelism (deepseek4): this rank's slice of the grouped attention and of the FFN intermediate. tp_n_head_local above
+    // is the head count (a whole number of o-groups); these come from tp_group_counts / tp_ff_counts, the functions tp_plan_shard
+    // cuts the tensors with, so a graph built from them matches the loaded shard shapes. 0 = TP off (full counts).
+    uint32_t tp_n_group_local     = 0; // o-groups of wo_a / wo_b
+    uint32_t tp_n_ff_exp_local    = 0; // routed-expert intermediate (ffn_{gate,up}_exps rows / ffn_down_exps columns)
+    uint32_t tp_n_ff_shexp_local  = 0; // shared-expert intermediate
+    uint32_t tp_dsv4_o_groups() const { return tp_n_group_local ? tp_n_group_local : dsv4_o_groups; }
+    uint32_t tp_dsv4_ff_exp() const { return tp_n_ff_exp_local ? tp_n_ff_exp_local : n_ff_exp; }
+    uint32_t tp_dsv4_ff_shexp() const { return tp_n_ff_shexp_local ? tp_n_ff_shexp_local : n_ff_exp * n_expert_shared; }
+
+    // Tensor parallelism (qwen4exp): this rank's GDN key heads (ssm_n_group is the full count; value heads = key heads * ssm_dt_rank /
+    // ssm_n_group in the converter's tiled order, see tp_q4x_geom). tp_n_head_local holds the attention heads (a whole number per kv
+    // group). 0 = TP off. The GDN graph, n_embd_r() and n_embd_s() read these accessors.
+    uint32_t tp_q4x_gdn_k_local = 0;
+    uint32_t tp_q4x_gdn_k_heads() const { return tp_q4x_gdn_k_local ? tp_q4x_gdn_k_local : ssm_n_group; }
+    uint32_t tp_q4x_gdn_v_heads() const { return ssm_n_group ? tp_q4x_gdn_k_heads() * (ssm_dt_rank / ssm_n_group) : ssm_dt_rank; }
+    uint32_t tp_q4x_gdn_d_inner() const { return tp_q4x_gdn_k_local ? ssm_d_state * tp_q4x_gdn_v_heads() : ssm_d_inner; }
+
     uint32_t n_head_kv(uint32_t il = 0) const;
 
     uint32_t n_ff(uint32_t il = 0) const;
@@ -240,6 +342,10 @@ struct llama_hparams {
 
     // dimension of output embeddings
     uint32_t n_embd_out() const;
+
+    // per-layer head dimensions (accounts for SWA per-layer head dims)
+    uint32_t n_embd_head_k_l(uint32_t il = 0) const;
+    uint32_t n_embd_head_v_l(uint32_t il = 0) const;
 
     // dimension of key embeddings across all k-v heads
     uint32_t n_embd_k_gqa(uint32_t il = 0) const;
@@ -325,3 +431,10 @@ struct llama_hparams {
 };
 
 static_assert(std::is_trivially_copyable<llama_hparams>::value, "llama_hparams must be trivially copyable");
+
+// glm-dsa: cache the DSA indexer's pool keys in the pack row ([ik | gate | valid | pk], 3 * indexer_head_dim + 1 floats) instead of
+// recomputing them over every cached cell each step. On by default; LLAMA_GLM_POOL_KEY_CACHE=0 restores the 2 * D + 1 row and the
+// recompute path. The cache width (n_embd_v_gqa) and the graph builder both follow this one predicate, so it must not change while a
+// context lives. glm_dsa_set_pool_cache is a TEST HOOK: -1 = environment default, 0 = off, 1 = on.
+bool glm_dsa_pool_cache_enabled();
+void glm_dsa_set_pool_cache(int mode);

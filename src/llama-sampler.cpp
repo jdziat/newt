@@ -1,4 +1,4 @@
-#include "llama-sampling.h"
+#include "llama-sampler.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -18,6 +18,7 @@
 #include <numeric>
 #include <random>
 #include <unordered_map>
+#include <unordered_set>
 #include <stdexcept>
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
@@ -2298,7 +2299,7 @@ static struct llama_sampler * llama_sampler_mirostat_clone(const struct llama_sa
 
     // copy the state
     {
-        auto * result_ctx = (llama_sampler_mirostat *) smpl->ctx;
+        auto * result_ctx = (llama_sampler_mirostat *) result->ctx;
 
         result_ctx->mu  = ctx->mu;
         result_ctx->rng = ctx->rng;
@@ -2744,7 +2745,15 @@ static struct llama_sampler * llama_sampler_penalties_clone(const struct llama_s
     {
         auto * result_ctx = (llama_sampler_penalties *) result->ctx;
 
-        result_ctx->prev = ctx->prev;
+        // BOTH containers must be copied. `prev` is the sliding window and
+        // `token_count` is the frequency tally over that window; accept()
+        // increments the new token and decrements the token leaving the
+        // window. Copying only `prev` leaves the clone with an empty tally, so
+        // the first accept decrements an absent key to -1 (tripping the debug
+        // count assert) and, in release, the surviving window tokens lose
+        // their frequency/presence penalty entirely.
+        result_ctx->prev        = ctx->prev;
+        result_ctx->token_count = ctx->token_count;
     }
 
     return result;
@@ -3284,6 +3293,358 @@ struct llama_sampler * llama_sampler_init_dry_testing(int32_t context_size, floa
     }
 
     return result;
+}
+
+// no-repeat-ngram sampler
+//
+// hard-bans any token that would complete a previously-seen n-gram sequence
+// within a sliding window. designed to prevent DeepSeek-OCR-2 style repetition loops.
+
+struct llama_sampler_no_repeat_ngram {
+    const int32_t ngram_size;
+    const int32_t window_size;
+    std::unordered_set<llama_token> whitelist;
+    ring_buffer<llama_token> last_tokens;
+};
+
+static const char * llama_sampler_no_repeat_ngram_name(const struct llama_sampler * /*smpl*/) {
+    return "no-repeat-ngram";
+}
+
+static void llama_sampler_no_repeat_ngram_accept(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (llama_sampler_no_repeat_ngram *) smpl->ctx;
+    ctx->last_tokens.push_back(token);
+}
+
+static void llama_sampler_no_repeat_ngram_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * ctx = (llama_sampler_no_repeat_ngram *) smpl->ctx;
+
+    const int prefix_len = ctx->ngram_size - 1;
+    const int n_generated = (int) ctx->last_tokens.size();
+
+    // need at least ngram_size tokens to have a complete n-gram to compare against
+    if (n_generated < ctx->ngram_size) {
+        return;
+    }
+
+    // convert ring buffer to vector for simpler indexing
+    std::vector<llama_token> tokens(n_generated);
+    for (int i = 0; i < n_generated; i++) {
+        tokens[i] = ctx->last_tokens.rat(n_generated - 1 - i);
+    }
+    // tokens[0] is the oldest, tokens[n_generated-1] is the newest
+
+    // the current prefix is the last (ngram_size - 1) tokens
+    const int prefix_start = n_generated - prefix_len;
+
+    // determine the scan window
+    const int window_start = std::max(0, n_generated - ctx->window_size);
+
+    // collect tokens to ban: scan through the window looking for matching prefixes
+    std::unordered_set<llama_token> banned;
+
+    // scan_end: we need prefix_len tokens for the prefix + 1 for the completing token,
+    // and we can't overlap with the current prefix at the end
+    const int scan_end = n_generated - prefix_len; // exclusive: last valid start of a complete n-gram
+
+    for (int i = window_start; i < scan_end; i++) {
+        // check if tokens[i .. i+prefix_len-1] matches the current prefix
+        bool match = true;
+        for (int j = 0; j < prefix_len; j++) {
+            if (tokens[i + j] != tokens[prefix_start + j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            // the token that completed this n-gram the first time
+            llama_token completing_token = tokens[i + prefix_len];
+            if (ctx->whitelist.find(completing_token) == ctx->whitelist.end()) {
+                banned.insert(completing_token);
+            }
+        }
+    }
+
+    if (banned.empty()) {
+        return;
+    }
+
+    // apply bans
+    for (size_t i = 0; i < cur_p->size; i++) {
+        if (banned.find(cur_p->data[i].id) != banned.end()) {
+            cur_p->data[i].logit = -INFINITY;
+        }
+    }
+
+    cur_p->sorted = false;
+}
+
+static void llama_sampler_no_repeat_ngram_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_no_repeat_ngram *) smpl->ctx;
+    ctx->last_tokens.clear();
+}
+
+static struct llama_sampler * llama_sampler_no_repeat_ngram_clone(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_no_repeat_ngram *) smpl->ctx;
+    auto * result = llama_sampler_init_no_repeat_ngram(
+            ctx->ngram_size,
+            ctx->window_size,
+            nullptr, 0);
+
+    // copy the state
+    {
+        auto * result_ctx = (llama_sampler_no_repeat_ngram *) result->ctx;
+        result_ctx->last_tokens = ctx->last_tokens;
+        result_ctx->whitelist   = ctx->whitelist;
+    }
+
+    return result;
+}
+
+static void llama_sampler_no_repeat_ngram_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_no_repeat_ngram *) smpl->ctx;
+}
+
+static struct llama_sampler_i llama_sampler_no_repeat_ngram_i = {
+    /* .name              = */ llama_sampler_no_repeat_ngram_name,
+    /* .accept            = */ llama_sampler_no_repeat_ngram_accept,
+    /* .apply             = */ llama_sampler_no_repeat_ngram_apply,
+    /* .reset             = */ llama_sampler_no_repeat_ngram_reset,
+    /* .clone             = */ llama_sampler_no_repeat_ngram_clone,
+    /* .free              = */ llama_sampler_no_repeat_ngram_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+};
+
+struct llama_sampler * llama_sampler_init_no_repeat_ngram(
+        int32_t ngram_size,
+        int32_t window_size,
+        const llama_token * whitelist,
+        size_t n_whitelist) {
+    if (ngram_size < 2 || window_size < ngram_size) {
+        return llama_sampler_init_empty("?no-repeat-ngram");
+    }
+
+    std::unordered_set<llama_token> whitelist_set;
+    if (whitelist != nullptr && n_whitelist > 0) {
+        for (size_t i = 0; i < n_whitelist; i++) {
+            whitelist_set.insert(whitelist[i]);
+        }
+    }
+
+    return llama_sampler_init(
+        /* .iface = */ &llama_sampler_no_repeat_ngram_i,
+        /* .ctx   = */ new llama_sampler_no_repeat_ngram {
+            /* .ngram_size  = */ ngram_size,
+            /* .window_size = */ window_size,
+            /* .whitelist   = */ std::move(whitelist_set),
+            /* .last_tokens = */ ring_buffer<llama_token>(window_size),
+        }
+    );
+}
+
+//
+// eos-ramp sampler
+//
+// gradually boosts the EOS token logit as generation progresses,
+// preventing models from filling the max_tokens budget with hallucinated content.
+
+struct llama_sampler_eos_ramp {
+    const llama_token eos_token;
+    const int32_t strategy;           // 0=FRACTION, 1=ENTROPY, 2=HYBRID
+    const int32_t max_tokens;         // 0 = disabled
+    const float   threshold;          // 0.0-1.0 (position threshold for FRACTION/HYBRID)
+    const float   max_boost;
+    const float   entropy_threshold;  // entropy below which boosting activates (ENTROPY/HYBRID)
+    const float   entropy_smoothing;  // EMA decay factor (0.0-1.0)
+    int32_t       n_generated;        // count of tokens accepted
+    float         smoothed_entropy;   // EMA of entropy values
+    bool          entropy_initialized; // whether smoothed_entropy has been seeded
+};
+
+static const char * llama_sampler_eos_ramp_name(const struct llama_sampler * /*smpl*/) {
+    return "eos-ramp";
+}
+
+static void llama_sampler_eos_ramp_accept(struct llama_sampler * smpl, llama_token /*token*/) {
+    auto * ctx = (llama_sampler_eos_ramp *) smpl->ctx;
+    ctx->n_generated++;
+}
+
+static float llama_sampler_eos_ramp_compute_entropy(llama_token_data_array * cur_p) {
+    float entropy = 0.0f;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        float p = cur_p->data[i].p;
+        if (p > 0.0f) {
+            entropy -= p * logf(p);
+        }
+    }
+    return entropy;
+}
+
+static void llama_sampler_eos_ramp_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * ctx = (llama_sampler_eos_ramp *) smpl->ctx;
+
+    if (ctx->max_tokens <= 0) {
+        return; // disabled
+    }
+
+    float boost = 0.0f;
+
+    switch (ctx->strategy) {
+        case 0: // EOS_RAMP_STRATEGY_FRACTION
+        {
+            const float progress = (float) ctx->n_generated / (float) ctx->max_tokens;
+            if (progress < ctx->threshold) {
+                return; // below threshold, no boost
+            }
+            const float ramp = (progress - ctx->threshold) / (1.0f - ctx->threshold);
+            boost = ctx->max_boost * std::min(ramp, 1.0f);
+            break;
+        }
+        case 1: // EOS_RAMP_STRATEGY_ENTROPY
+        {
+            llama_sampler_softmax_impl(cur_p, false);
+            float current_entropy = llama_sampler_eos_ramp_compute_entropy(cur_p);
+
+            if (!ctx->entropy_initialized) {
+                ctx->smoothed_entropy = current_entropy;
+                ctx->entropy_initialized = true;
+            } else {
+                float alpha = 1.0f - ctx->entropy_smoothing;
+                ctx->smoothed_entropy = alpha * current_entropy + ctx->entropy_smoothing * ctx->smoothed_entropy;
+            }
+
+            if (ctx->smoothed_entropy >= ctx->entropy_threshold) {
+                break; // high entropy = diverse content, no boost
+            }
+
+            float entropy_factor = 1.0f - (ctx->smoothed_entropy / ctx->entropy_threshold);
+            entropy_factor = std::clamp(entropy_factor, 0.0f, 1.0f);
+            boost = ctx->max_boost * entropy_factor;
+            break;
+        }
+        case 2: // EOS_RAMP_STRATEGY_HYBRID
+        {
+            const float progress = (float) ctx->n_generated / (float) ctx->max_tokens;
+
+            // Always compute entropy to keep EMA warm
+            llama_sampler_softmax_impl(cur_p, false);
+            float current_entropy = llama_sampler_eos_ramp_compute_entropy(cur_p);
+
+            if (!ctx->entropy_initialized) {
+                ctx->smoothed_entropy = current_entropy;
+                ctx->entropy_initialized = true;
+            } else {
+                float alpha = 1.0f - ctx->entropy_smoothing;
+                ctx->smoothed_entropy = alpha * current_entropy + ctx->entropy_smoothing * ctx->smoothed_entropy;
+            }
+
+            // Position gate
+            if (progress < ctx->threshold) {
+                return; // below position threshold, no boost yet
+            }
+
+            // Position ramp (same as FRACTION)
+            const float ramp = (progress - ctx->threshold) / (1.0f - ctx->threshold);
+            float progress_factor = std::min(ramp, 1.0f);
+
+            // Entropy modulation
+            float entropy_factor = 0.0f;
+            if (ctx->entropy_threshold > 0.0f && ctx->smoothed_entropy < ctx->entropy_threshold) {
+                entropy_factor = 1.0f - (ctx->smoothed_entropy / ctx->entropy_threshold);
+            }
+            entropy_factor = std::clamp(entropy_factor, 0.0f, 1.0f);
+
+            boost = progress_factor * entropy_factor * ctx->max_boost;
+            break;
+        }
+        default:
+            return; // unknown strategy, do nothing
+    }
+
+    if (boost <= 0.0f) {
+        return;
+    }
+
+    // find and boost the EOS token logit
+    for (size_t i = 0; i < cur_p->size; i++) {
+        if (cur_p->data[i].id == ctx->eos_token) {
+            cur_p->data[i].logit += boost;
+            break;
+        }
+    }
+
+    cur_p->sorted = false;
+}
+
+static void llama_sampler_eos_ramp_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_eos_ramp *) smpl->ctx;
+    ctx->n_generated = 0;
+    ctx->smoothed_entropy = 0.0f;
+    ctx->entropy_initialized = false;
+}
+
+static struct llama_sampler * llama_sampler_eos_ramp_clone(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_eos_ramp *) smpl->ctx;
+    auto * result = llama_sampler_init_eos_ramp(
+            ctx->eos_token,
+            ctx->strategy,
+            ctx->max_tokens,
+            ctx->threshold,
+            ctx->max_boost,
+            ctx->entropy_threshold,
+            ctx->entropy_smoothing);
+
+    // copy the mutable state
+    auto * result_ctx = (llama_sampler_eos_ramp *) result->ctx;
+    result_ctx->n_generated         = ctx->n_generated;
+    result_ctx->smoothed_entropy    = ctx->smoothed_entropy;
+    result_ctx->entropy_initialized = ctx->entropy_initialized;
+
+    return result;
+}
+
+static void llama_sampler_eos_ramp_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_eos_ramp *) smpl->ctx;
+}
+
+static struct llama_sampler_i llama_sampler_eos_ramp_i = {
+    /* .name              = */ llama_sampler_eos_ramp_name,
+    /* .accept            = */ llama_sampler_eos_ramp_accept,
+    /* .apply             = */ llama_sampler_eos_ramp_apply,
+    /* .reset             = */ llama_sampler_eos_ramp_reset,
+    /* .clone             = */ llama_sampler_eos_ramp_clone,
+    /* .free              = */ llama_sampler_eos_ramp_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+};
+
+struct llama_sampler * llama_sampler_init_eos_ramp(
+        llama_token eos_token,
+        int32_t          strategy,
+        int32_t          max_tokens,
+        float            threshold,
+        float            max_boost,
+        float            entropy_threshold,
+        float            entropy_smoothing) {
+    auto ctx = new llama_sampler_eos_ramp{
+        /* .eos_token            = */ eos_token,
+        /* .strategy             = */ strategy,
+        /* .max_tokens           = */ max_tokens,
+        /* .threshold            = */ threshold,
+        /* .max_boost            = */ max_boost,
+        /* .entropy_threshold    = */ entropy_threshold,
+        /* .entropy_smoothing    = */ entropy_smoothing,
+        /* .n_generated          = */ 0,
+        /* .smoothed_entropy     = */ 0.0f,
+        /* .entropy_initialized  = */ false,
+    };
+    return llama_sampler_init(&llama_sampler_eos_ramp_i, ctx);
 }
 
 // adaptive-p sampler state

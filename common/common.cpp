@@ -1,7 +1,7 @@
-#if defined(_MSC_VER)
-#define _SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING
-#endif
-
+#include "../src/llama-ep.h"
+#include "../src/llama-lr-sched.h"
+#include "../src/llama-tp-cmd.h"
+#include "../src/llama-tp-ops.h"
 #include "ggml.h"
 #include "gguf.h"
 
@@ -9,12 +9,12 @@
 #include "log.h"
 #include "llama.h"
 #include "sampling.h"
+#include "unicode.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
-#include <codecvt>
 #include <chrono>
 #include <cstdarg>
 #include <cstring>
@@ -706,45 +706,28 @@ bool fs_validate_filename(const std::string & filename, bool allow_subdirs) {
         return false;
     }
 
-    std::u32string filename_utf32;
-    try {
-#if defined(__clang__)
-        // disable C++17 deprecation warning for std::codecvt_utf8
-#    pragma clang diagnostic push
-#    pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#elif defined(__GNUC__)
-#    pragma GCC diagnostic push
-#    pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
+    size_t offset = 0;
+    while (offset < filename.size()) {
+        utf8_parse_result result = parse_utf8_codepoint(filename, offset);
 
-        std::wstring_convert<std::codecvt_utf8<char32_t>, char32_t> converter;
-
-#if defined(__clang__)
-#    pragma clang diagnostic pop
-#elif defined(__GNUC__)
-#    pragma GCC diagnostic pop
-#endif
-
-        filename_utf32 = converter.from_bytes(filename);
-
-        // If the reverse conversion mismatches, it means overlong UTF-8 sequences were used,
-        // or invalid encodings were encountered. Reject such attempts
-        std::string filename_reencoded = converter.to_bytes(filename_utf32);
-        if (filename_reencoded != filename) {
+        if (result.status != utf8_parse_result::SUCCESS) {
             return false;
         }
-    } catch (const std::exception &) {
-        return false;
-    }
+        uint32_t c = result.codepoint;
 
-    // Check for forbidden codepoints:
-    // - Control characters
-    // - Unicode equivalents of illegal characters
-    // - UTF-16 surrogate pairs
-    // - UTF-8 replacement character
-    // - Byte order mark (BOM)
-    // - Illegal characters: / \ : * ? " < > |
-    for (char32_t c : filename_utf32) {
+        if ((result.bytes_consumed == 2 && c < 0x80) ||
+            (result.bytes_consumed == 3 && c < 0x800) ||
+            (result.bytes_consumed == 4 && c < 0x10000)) {
+            return false;
+        }
+
+        // Check for forbidden codepoints:
+        // - Control characters
+        // - Unicode equivalents of illegal characters
+        // - UTF-16 surrogate pairs
+        // - UTF-8 replacement character
+        // - Byte order mark (BOM)
+        // - Illegal characters: / \ : * ? " < > |
         if (c <= 0x1F // Control characters (C0)
             || c == 0x7F // Control characters (DEL)
             || (c >= 0x80 && c <= 0x9F) // Control characters (C1)
@@ -752,6 +735,7 @@ bool fs_validate_filename(const std::string & filename, bool allow_subdirs) {
             || c == 0x2215 // Division Slash (forward slash equivalent)
             || c == 0x2216 // Set Minus (backslash equivalent)
             || (c >= 0xD800 && c <= 0xDFFF) // UTF-16 surrogate pairs
+            || c > 0x10FFFF // Max Unicode limit
             || c == 0xFFFD // Replacement Character (UTF-8)
             || c == 0xFEFF // Byte Order Mark (BOM)
             || c == ':' || c == '*' // Illegal characters
@@ -762,6 +746,7 @@ bool fs_validate_filename(const std::string & filename, bool allow_subdirs) {
             // Subdirectories not allowed, reject path separators
             return false;
         }
+        offset += result.bytes_consumed;
     }
 
     // Reject any leading or trailing ' ', or any trailing '.', these are stripped on Windows and will cause a different filename
@@ -1074,12 +1059,382 @@ static void common_init_sampler_from_model(
     get_float(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_ETA),    sparams.mirostat_eta,    common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_ETA);
 }
 
+struct common_sketch_weights {
+    ggml_context        * ctx      = nullptr; // combined 3D tensors
+    ggml_context        * ctx_gguf = nullptr; // GGUF-loaded per-head tensors
+    ggml_backend_buffer_t buf      = nullptr; // backend buffer for combined tensors
+
+    ~common_sketch_weights() {
+        if (buf)      { ggml_backend_buffer_free(buf); }
+        if (ctx)      { ggml_free(ctx); }
+        if (ctx_gguf) { ggml_free(ctx_gguf); }
+    }
+};
+
+// Load sketch attention projection weights from a GGUF sidecar file and
+// place the combined per-layer 3D tensors into model.layers[il].sketch_wq/wk.
+static std::unique_ptr<common_sketch_weights> load_sketch_weights(
+        llama_model * model,
+        const std::string & path) {
+
+    auto sw = std::make_unique<common_sketch_weights>();
+
+    // --- 1. Open GGUF and load tensor data ---
+    struct ggml_context * gguf_data_ctx = nullptr;
+    struct gguf_init_params gguf_params = { /*.no_alloc =*/ false, /*.ctx =*/ &gguf_data_ctx };
+    struct gguf_context * gctx = gguf_init_from_file(path.c_str(), gguf_params);
+    if (!gctx) {
+        LOG_ERR("%s: failed to open sketch weights '%s'\n", __func__, path.c_str());
+        return nullptr;
+    }
+    sw->ctx_gguf = gguf_data_ctx; // take ownership of the ggml context with loaded data
+
+    // --- 2. Read metadata ---
+    auto read_u32 = [&](const char * key, uint32_t def) -> uint32_t {
+        int64_t id = gguf_find_key(gctx, key);
+        return id >= 0 ? gguf_get_val_u32(gctx, id) : def;
+    };
+
+    const int32_t d_sketch      = (int32_t)read_u32("sketch.d_sketch",       0);
+    const int32_t n_embd_head_k = (int32_t)read_u32("sketch.n_embd_head_k",  0);
+    const int32_t n_head        = (int32_t)read_u32("sketch.n_head",         0);
+    const int32_t n_head_kv     = (int32_t)read_u32("sketch.n_head_kv",      0);
+    const int32_t n_layers      = (int32_t)read_u32("sketch.n_layers",       0);
+
+    if (d_sketch <= 0 || n_embd_head_k <= 0 || n_head <= 0 || n_head_kv <= 0 || n_layers <= 0) {
+        LOG_ERR("%s: invalid sketch metadata (d_sketch=%d, n_embd_head_k=%d, n_head=%d, n_head_kv=%d, n_layers=%d)\n",
+                __func__, d_sketch, n_embd_head_k, n_head, n_head_kv, n_layers);
+        gguf_free(gctx);
+        return nullptr;
+    }
+
+    // Read layer IDs
+    int64_t lid = gguf_find_key(gctx, "sketch.layer_ids");
+    if (lid < 0) {
+        LOG_ERR("%s: missing sketch.layer_ids\n", __func__);
+        gguf_free(gctx);
+        return nullptr;
+    }
+    const int32_t * layer_ids = (const int32_t *)gguf_get_arr_data(gctx, lid);
+
+    LOG_INF("%s: loading sketch weights: d_sketch=%d, %d layers, %d+%d heads\n",
+            __func__, d_sketch, n_layers, n_head, n_head_kv);
+
+    // --- 3. Create combined 3D tensors (one wq + one wk per layer) ---
+    // Per layer: wq [n_embd_head_k, d_sketch, n_head] + wk [n_embd_head_k, d_sketch, n_head_kv]
+    const size_t n_tensors = (size_t)n_layers * 2;
+    struct ggml_init_params ctx_params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * n_tensors + 1024,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    sw->ctx = ggml_init(ctx_params);
+    if (!sw->ctx) {
+        LOG_ERR("%s: failed to create ggml context for sketch weights\n", __func__);
+        gguf_free(gctx);
+        return nullptr;
+    }
+
+    // Create tensor descriptors
+    struct layer_tensors {
+        int32_t       il;
+        ggml_tensor * wq;
+        ggml_tensor * wk;
+    };
+    std::vector<layer_tensors> lt(n_layers);
+
+    for (int i = 0; i < n_layers; i++) {
+        lt[i].il = layer_ids[i];
+
+        // Validate layer index early
+        if (lt[i].il < 0 || lt[i].il >= (int)llama_model_n_layer(model)) {
+            LOG_ERR("%s: layer index %d out of range (n_layer=%d)\n",
+                    __func__, lt[i].il, (int)llama_model_n_layer(model));
+            gguf_free(gctx);
+            return nullptr;
+        }
+
+        char name[128];
+        snprintf(name, sizeof(name), "sketch.blk.%d.wq", layer_ids[i]);
+        lt[i].wq = ggml_new_tensor_3d(sw->ctx, GGML_TYPE_F32, n_embd_head_k, d_sketch, n_head);
+        ggml_set_name(lt[i].wq, name);
+
+        snprintf(name, sizeof(name), "sketch.blk.%d.wk", layer_ids[i]);
+        lt[i].wk = ggml_new_tensor_3d(sw->ctx, GGML_TYPE_F32, n_embd_head_k, d_sketch, n_head_kv);
+        ggml_set_name(lt[i].wk, name);
+    }
+
+    // Allocate backend buffer.
+    //
+    // Historically these stayed on CPU because ggml_top_k on HIP/ROCm capped
+    // at ne[0] <= 1024. That constraint was lifted by (a) the radix top-k
+    // kernel (top-k.cu k_top_k_radix_f32) and (b) GGML_OP_SKETCH_TOPK, which
+    // does the dot-product + selection fused on the device. Living on GPU
+    // now avoids forcing a graph split on every per-ubatch sketch mul_mat
+    // (which becomes the dominant per-ubatch cost once the sk cache makes
+    // the projections incremental).
+    //
+    // Pick the buffer type the model already uses for its layer-0 weights;
+    // that's the right device + layout for the sketch projections too.
+    // Falls back to plain CPU when select_buft is not available.
+    ggml_backend_buffer_type_t sketch_buft = llama_model_select_buft(model, 0);
+    if (!sketch_buft) {
+        sketch_buft = ggml_backend_cpu_buffer_type();
+    }
+    sw->buf = ggml_backend_alloc_ctx_tensors_from_buft(sw->ctx, sketch_buft);
+
+    // --- 4. Copy per-head GGUF tensors into combined 3D tensors ---
+    const size_t head_bytes = (size_t)n_embd_head_k * d_sketch * sizeof(float);
+
+    for (int i = 0; i < n_layers; i++) {
+        const int32_t il = lt[i].il;
+
+        // Copy wq heads
+        for (int h = 0; h < n_head; h++) {
+            char tname[128];
+            snprintf(tname, sizeof(tname), "sketch.blk.%d.wq.%d.weight", il, h);
+            struct ggml_tensor * src = ggml_get_tensor(gguf_data_ctx, tname);
+            if (!src) {
+                LOG_ERR("%s: missing tensor '%s'\n", __func__, tname);
+                gguf_free(gctx);
+                return nullptr;
+            }
+            // Copy into slice [*, *, h] of the 3D tensor
+            ggml_backend_tensor_set(lt[i].wq, src->data, h * head_bytes, head_bytes);
+        }
+
+        // Copy wk heads
+        for (int h = 0; h < n_head_kv; h++) {
+            char tname[128];
+            snprintf(tname, sizeof(tname), "sketch.blk.%d.wk.%d.weight", il, h);
+            struct ggml_tensor * src = ggml_get_tensor(gguf_data_ctx, tname);
+            if (!src) {
+                LOG_ERR("%s: missing tensor '%s'\n", __func__, tname);
+                gguf_free(gctx);
+                return nullptr;
+            }
+            ggml_backend_tensor_set(lt[i].wk, src->data, h * head_bytes, head_bytes);
+        }
+    }
+
+    gguf_free(gctx);
+
+    // --- 5. Set layer pointers via C API (data lives in sw->ctx buffer) ---
+    for (int i = 0; i < n_layers; i++) {
+        llama_model_set_sketch_attn(model, lt[i].il, lt[i].wq, lt[i].wk);
+        LOG_INF("%s:   layer %d: wq[%lld,%lld,%lld] wk[%lld,%lld,%lld]\n",
+                __func__, lt[i].il,
+                (long long)lt[i].wq->ne[0], (long long)lt[i].wq->ne[1], (long long)lt[i].wq->ne[2],
+                (long long)lt[i].wk->ne[0], (long long)lt[i].wk->ne[1], (long long)lt[i].wk->ne[2]);
+    }
+
+    LOG_INF("%s: loaded %d sketch layer projections from '%s'\n",
+            __func__, n_layers, path.c_str());
+
+    return sw;
+}
+
+
+//
+// Tensor parallelism helpers
+//
+
+std::string common_tp_build_hash() {
+    // same tree = same hash on every host (the date/time of a compile must not be part of it); the wire struct size guards the layout
+    return "tp2/" + build_info + "/ctx" + std::to_string(sizeof(tp_ctx_wire));
+}
+
+std::string tp_refusal(const common_params & params, const char * feature) {
+    if (!params.tp_enabled() || !feature) {
+        return "";
+    }
+    const std::string f = feature;
+    if (f == "backend_sampling") return "backend sampling is not supported under tensor parallelism";
+    if (f == "lora_adapters")    return "LoRA adapters are not supported under tensor parallelism";
+    if (f == "slot_save")        return "slot save is not supported under tensor parallelism";
+    if (f == "slot_restore")     return "slot restore is not supported under tensor parallelism";
+    if (f == "training")         return "fine-tuning is not supported under tensor parallelism";
+    if (f == "expert_profile")   return "expert profiling is not supported under tensor parallelism";
+    return "";
+}
+
+void common_tp_exit_on_group_failure(llama_model * model, int grace_ms) {
+    tp_cmd_set_failure_callback(model, [grace_ms](const std::string & why) {
+        // runs on the thread that detected the failure with the command lock held: only log and hand over to a detached thread
+        LOG_ERR("tensor-parallel group failed: %s; exiting\n", why.c_str());
+        std::thread([grace_ms]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(grace_ms));
+            fflush(nullptr);
+            _exit(1);
+        }).detach();
+    });
+}
+
+bool tp_parse_wire(const std::string & s, bool * ok) {
+    if (ok) {
+        *ok = true;
+    }
+    // "q8" = F16 decode wire (what MTP needs) + 8-bit prefill wire; "q8f32" = F32 decode wire + 8-bit prefill wire
+    if (s == "f32" || s == "q8f32") {
+        return true;
+    }
+    if (s == "f16" || s == "q8") {
+        return false;
+    }
+    if (ok) {
+        *ok = false;
+    }
+    return false;
+}
+
+bool tp_wire_is_q8(const std::string & s) {
+    return s == "q8" || s == "q8f32";
+}
+
+std::vector<double> tp_parse_shares(const std::string & s) {
+    std::vector<double> out;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t e = s.find(',', pos);
+        if (e == std::string::npos) {
+            e = s.size();
+        }
+        const std::string tok = s.substr(pos, e - pos);
+        char * end = nullptr;
+        const double v = strtod(tok.c_str(), &end);
+        if (tok.empty() || end == tok.c_str() || *end != 0 || !(v > 0.0)) {
+            return {};
+        }
+        out.push_back(v);
+        pos = e + 1;
+    }
+    return out;
+}
+
+static int tp_off(bool changed, const char * what) {
+    if (changed) {
+        LOG_WRN("tensor parallelism: %s is disabled under tensor parallelism\n", what);
+    }
+    return changed ? 1 : 0;
+}
+
+int tp_apply_common_guards(common_params & params) {
+    if (!params.tp_enabled()) {
+        return 0;
+    }
+    int n = 0;
+    // anything that changes the graph or the memory on rank 0 only would desync the workers. The one speculative mode that is safe is
+    // the MTP head (--spec-type mtp --model-draft <MTP-only GGUF>): the draft model and its context live on rank 0 only and are never
+    // part of the TP group, while the verify batch goes through the TP graph and the rollback (seq_rm) runs on every rank.
+    if (params.speculative.type == COMMON_SPECULATIVE_TYPE_MTP) {
+        const char * why = nullptr;
+        if (params.tp_wire != "f16" && params.tp_wire != "q8") {
+            // q8f32 is refused on purpose: its DECODE wire is F32 (only prefill is 8-bit), and the 2-token verify is a decode payload
+            // a 2-token verify doubles the all-reduce payload: 32 KB on the F32 wire is past the 8-16 KB -> 32 KB latency cliff
+            why = "needs --tp-wire f16 or q8 (the 2-token verify doubles the all-reduce payload; F32 crosses the latency cliff)";
+        } else if (!params.speculative.has_dft()) {
+            why = "needs --model-draft with the MTP-only GGUF (the target's NextN layer is not loaded under tensor parallelism)";
+        }
+        if (why) {
+            params.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+            n += tp_off(true, (std::string("MTP speculative decoding (") + why + ")").c_str());
+        } else if (params.speculative.n_max < 1 || params.speculative.n_max > 3) {
+            // the GPU all-reduce bridge handles up to 8 tokens and the KDA snapshot rows are sized for <= 3 drafts
+            params.speculative.n_max = std::clamp(params.speculative.n_max, 1, 3);
+            n += tp_off(true, "--draft-max outside 1..3");
+        }
+    } else if (params.speculative.type == COMMON_SPECULATIVE_TYPE_DSPARK) {
+        // DeepSeek V4 Flash DSpark (Task 16D): the draft (stage-only GGUF via --model-draft) and its rings live on rank 0 only; the verify batch is the ordinary lockstep DECODE
+        // of k + 1 <= 6 rows and the rollback is MEM_SEQ_RM on every rank, exactly as for the MTP head. The workers need no stage weights and no new command.
+        const char * why = nullptr;
+        if (!params.speculative.has_dft()) {
+            why = "needs --model-draft with the stage-only GGUF (convert_hf_to_gguf.py --mtp-only): the stages are not loaded under tensor parallelism";
+        }
+        if (why) {
+            params.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+            n += tp_off(true, (std::string("DSpark speculative decoding (") + why + ")").c_str());
+        } else if (params.speculative.n_max < 1 || params.speculative.n_max > 7) {
+            // TP_DECODE_MAX_TOKENS = 8 rows per DECODE on the all-reduce bridge: anchor + at most 7 drafts (the shipped block is 5)
+            params.speculative.n_max = std::clamp(params.speculative.n_max, 1, 7);
+            n += tp_off(true, "--draft-max outside 1..7");
+        }
+    } else if (params.speculative.type != COMMON_SPECULATIVE_TYPE_NONE) {
+        params.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+        n += tp_off(true, "speculative decoding other than --spec-type mtp / dspark (the draft runs on rank 0 only)");
+    }
+    n += tp_off(params.warmup, "the warmup run (warmup routes through every expert, a different graph on rank 0 only)");
+    params.warmup = false;
+    n += tp_off(params.embedding, "embedding mode");
+    params.embedding = false;
+    n += tp_off(params.sampling.backend_sampling, "backend sampling (its graph nodes exist on rank 0 only)");
+    params.sampling.backend_sampling = false;
+    n += tp_off(params.fit_params, "automatic parameter fitting (every rank must use the parameters rank 0 sends)");
+    params.fit_params = false;
+    n += tp_off(!params.lora_adapters.empty(), "LoRA adapters");
+    params.lora_adapters.clear();
+    n += tp_off(!params.control_vectors.empty(), "control vectors");
+    params.control_vectors.clear();
+    return n;
+}
+
+int tp_apply_server_guards(common_params & params) {
+    if (!params.tp_enabled()) {
+        return 0;
+    }
+    int n = tp_apply_common_guards(params);
+    n += tp_off(params.cache_ram_mib != 0, "the prompt cache (--cache-ram): saved sequence state would be shard-partial");
+    params.cache_ram_mib = 0;
+    // prefix reuse (Task 19): tensor parallelism supports glm-dsa only, whose recurrent (KDA) state is sharded by head. A context checkpoint
+    // is a gather of the shards to rank 0 (restore = scatter), the attention cache is position-indexed and truncated on every rank, so
+    // cache_prompt and the checkpoints work. By default (variable unset) nothing is forced off here; only LLAMA_TP_CKPT=0 (or false / off / no)
+    // brings the old guards back, which then force cache_prompt and the context checkpoints off.
+    // tp_ckpt_enabled() is declared in src/llama-tp-cmd.h (included above) and reads LLAMA_TP_CKPT from the process environment (fixed for the life
+    // of the server, so every call agrees); workers never consult it (rank 0 decides whether checkpoints are used and the collectives then run on every rank)
+    if (!tp_ckpt_enabled()) {
+        n += tp_off(params.cache_prompt, "prompt reuse (cache_prompt; LLAMA_TP_CKPT=0)");
+        params.cache_prompt = false;
+        n += tp_off(params.n_ctx_checkpoints != 0, "context checkpoints (LLAMA_TP_CKPT=0: the recurrent state is sharded)");
+        params.n_ctx_checkpoints = 0;
+    } else {
+        LOG_INF("%s: tensor parallelism: prefix reuse through rank-0 KDA checkpoints is on (LLAMA_TP_CKPT=0 turns it off)\n", __func__);
+    }
+    n += tp_off(params.ctx_shift, "context shift");
+    params.ctx_shift = false;
+    n += tp_off(params.n_cache_reuse != 0, "KV cache reuse (--cache-reuse)");
+    params.n_cache_reuse = 0;
+    // Task 25B: LLAMA_TP_PARALLEL=1 keeps --parallel (up to 32) for deepseek4, whose V4 memory holds one slot per sequence on every rank (the server refuses any other
+    // architecture with several slots under TP); without it the slots stay forced to 1 as before
+    const char * tpp = getenv("LLAMA_TP_PARALLEL");
+    const bool multi = tpp && (strcmp(tpp, "1") == 0 || strcmp(tpp, "on") == 0 || strcmp(tpp, "true") == 0);
+    if (multi && params.n_parallel > 1) {
+        if (params.n_parallel > 32) {
+            n += tp_off(true, "parallel slots above 32 (LLAMA_TP_PARALLEL: at most 32 sequences per lockstep command)");
+            params.n_parallel = 32;
+        }
+        LOG_INF("%s: tensor parallelism: %d parallel slots (LLAMA_TP_PARALLEL; deepseek4 and qwen4exp only, the server refuses other architectures)\n", __func__, params.n_parallel);
+    } else {
+        n += tp_off(params.n_parallel != 1, "parallel slots: --parallel forced to 1 (the model holds one sequence; LLAMA_TP_PARALLEL=1 keeps it for deepseek4 / qwen4exp)");
+        params.n_parallel = 1;
+    }
+    params.kv_unified = false;
+    return n;
+}
+
 struct common_init_result::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() {
+        // tensor parallelism: tell the workers to leave their loops while rank 0's context and model still exist; the members below
+        // are then destroyed bottom-to-top (context, model, comm)
+        if (model) {
+            tp_cmd_shutdown(model.get());
+        }
+    }
 
     // note: the order in which model, context, etc. are declared matters because their destructors will be called bottom-to-top
 
+    std::unique_ptr<tp_comm> tp_hub_comm; // tensor parallelism, rank 0: must outlive the model (declared first, destroyed last)
+    tp_model_config          tp_cfg;
+    ep_model_config          ep_cfg;   // expert parallelism: read while the model loads
     llama_model_ptr   model;
     llama_context_ptr context;
 
@@ -1087,14 +1442,96 @@ struct common_init_result::impl {
 
     std::vector<common_sampler_ptr> samplers;
     std::vector<llama_sampler_seq_config> samplers_seq_config;
+
+    std::unique_ptr<common_sketch_weights> sketch; // sketch attention sidecar weights
 };
 
 common_init_result::common_init_result(common_params & params) :
     pimpl(new impl{}) {
+    if (params.tp_enabled()) {
+        tp_apply_common_guards(params);
+    }
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    if (params.fit_params) {
+    if (params.tp_enabled()) {
+        // rank 0: wait for the workers, tell them the context parameters + send the GGUF header; the model load below then
+        // streams the shards to them. Everything the context depends on is final here (no fit, no later changes).
+        if (params.tp_rank != 0) {
+            LOG_ERR("%s: tensor-parallel rank %d cannot load a model through this program: only rank 0 does; start ranks > 0 with llama-tp-worker\n", __func__, params.tp_rank);
+            return;
+        }
+        if (params.model.path.empty()) {
+            LOG_ERR("%s: tensor parallelism needs a local GGUF path (-m)\n", __func__);
+            return;
+        }
+        if (params.tp_listen_port == 0) {
+            LOG_ERR("%s: tensor parallelism: set --tp-listen-port (the workers need a known port to connect to)\n", __func__);
+            return;
+        }
+        bool wire_ok = true;
+        tp_config tc;
+        tc.rank = 0;
+        tc.n_ranks = params.tp_n_ranks;
+        tc.shares = params.tp_shares;
+        tc.listen_port = (uint16_t) params.tp_listen_port;
+        tc.wire_f32 = tp_parse_wire(params.tp_wire, &wire_ok);
+        if (!wire_ok) {
+            // the CLI rejects this at parse time; params set in code bypass it, and (false, false) would silently mean f16
+            LOG_ERR("%s: --tp-wire must be f16, f32, q8 or q8f32 (got '%s')\n", __func__, params.tp_wire.c_str());
+            return;
+        }
+        tc.wire_q8  = tp_wire_is_q8(params.tp_wire);
+        tc.build_hash = common_tp_build_hash();
+        tc.connect_timeout_ms = params.tp_timeout_ms;
+        if (!tc.shares.empty() && (int) tc.shares.size() != tc.n_ranks) {
+            LOG_ERR("%s: --tp-shares has %zu entries for --tp %d\n", __func__, tc.shares.size(), tc.n_ranks);
+            return;
+        }
+        {
+            std::string why;
+            if (!tp_mesh_apply_env(tc, &why)) {
+                LOG_ERR("%s: tensor parallelism: %s\n", __func__, why.c_str());
+                return;
+            }
+        }
+        LOG_INF("%s: tensor parallelism: rank 0 of %d, waiting up to %d ms for %d worker(s) on port %d (wire %s, %s all-reduce)\n", __func__, tc.n_ranks,
+                params.tp_timeout_ms, tc.n_ranks - 1, params.tp_listen_port, params.tp_wire.c_str(), tc.mesh ? "mesh" : "hub");
+        pimpl->tp_hub_comm = tp_comm::create(tc);
+        if (!pimpl->tp_hub_comm) {
+            LOG_ERR("%s: tensor parallelism: the workers did not connect (see the message above)\n", __func__);
+            return;
+        }
+        pimpl->tp_hub_comm->set_timeout_ms(params.tp_collective_timeout_ms);
+        std::string err;
+        if (!tp_hub_send_bringup(*pimpl->tp_hub_comm, params.model.path, cparams, &err)) {
+            LOG_ERR("%s: tensor parallelism: bring-up failed: %s\n", __func__, err.c_str());
+            return;
+        }
+        pimpl->tp_cfg.comm              = pimpl->tp_hub_comm.get();
+        pimpl->tp_cfg.rank              = 0;
+        pimpl->tp_cfg.n_ranks           = tc.n_ranks;
+        pimpl->tp_cfg.shares            = params.tp_shares;
+        pimpl->tp_cfg.stream_to_workers = true;
+        mparams.tp                      = &pimpl->tp_cfg;
+        mparams.use_mmap                = false; // shards are read through the read path
+        // MTP: the workers size the same KDA snapshot rows (n_spec_rollback travels in the bring-up params); any other
+        // speculative type was switched off by the guards, which leaves cparams.n_spec_rollback at 0
+    }
+
+    if (params.ep_enabled()) {
+        if (params.tp_enabled()) {
+            LOG_ERR("%s: expert parallelism (--ep) and tensor parallelism (--tp) cannot be combined\n", __func__);
+            return;
+        }
+        pimpl->ep_cfg.rank        = params.ep_rank;
+        pimpl->ep_cfg.n_ranks     = params.ep_n_ranks;
+        pimpl->ep_cfg.interleaved = params.ep_interleaved;
+        mparams.ep                = &pimpl->ep_cfg;
+        mparams.use_mmap          = false; // the expert shards are read through the read path
+    }
+
+    if (params.fit_params && !params.tp_enabled() && !params.ep_enabled()) {
         LOG_INF("%s: fitting params to device memory, for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on\n", __func__);
         llama_params_fit(params.model.path.c_str(), &mparams, &cparams,
             params.tensor_split,
@@ -1111,6 +1548,15 @@ common_init_result::common_init_result(common_params & params) :
 
     pimpl->model.reset(model);
 
+    // load sketch attention sidecar weights (Phase 2) — before context creation
+    if (!params.sketch_weights.empty()) {
+        pimpl->sketch = load_sketch_weights(model, params.sketch_weights);
+        if (!pimpl->sketch) {
+            LOG_ERR("%s: failed to load sketch weights from '%s'\n", __func__, params.sketch_weights.c_str());
+            return;
+        }
+    }
+
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     // load and optionally apply lora adapters (must be loaded before context creation)
@@ -1119,7 +1565,6 @@ common_init_result::common_init_result(common_params & params) :
         lora.reset(llama_adapter_lora_init(model, la.path.c_str()));
         if (lora == nullptr) {
             LOG_ERR("%s: failed to load lora adapter '%s'\n", __func__, la.path.c_str());
-            pimpl->model.reset(model);
             return;
         }
 
@@ -1187,6 +1632,17 @@ common_init_result::common_init_result(common_params & params) :
     }
 
     pimpl->context.reset(lctx);
+
+    if (params.tp_enabled()) {
+        std::string err;
+        if (!tp_hub_finish_bringup(*pimpl->tp_hub_comm, model, params.tp_timeout_ms, &err)) {
+            LOG_ERR("%s: tensor parallelism: %s\n", __func__, err.c_str());
+            pimpl->tp_hub_comm->abort("rank 0 bring-up failed");
+            pimpl->context.reset();
+        } else {
+            common_tp_exit_on_group_failure(model, 2000);
+        }
+    }
 }
 
 llama_model * common_init_result::model() {
@@ -1282,7 +1738,7 @@ common_init_result_ptr common_init_from_params(common_params & params) {
         common_set_adapter_lora(lctx, params.lora_adapters);
     }
 
-    if (params.warmup) {
+    if (params.warmup && !params.ep_enabled()) {   // an expert shard cannot run the decode graph: only the training graph carries the all-to-all
         LOG_WRN("%s: warming up the model with an empty run - please wait ... (--no-warmup to disable)\n", __func__);
 
         llama_set_warmup(lctx, true);
@@ -1365,6 +1821,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.tensor_split    = params.tensor_split;
     mparams.use_mmap        = params.use_mmap;
     mparams.use_direct_io   = params.use_direct_io;
+    mparams.zero3_shard_load = params.zero3_shard_load;
+    mparams.mmap_lazy       = params.zero3_shard_load;   // a lazy mapping: only the pages of the owned slice are ever read
     mparams.use_mlock       = params.use_mlock;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
@@ -1395,6 +1853,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
+    if (params.n_seq_pool > 0) {
+        // the pool sequences get the same per-sequence context as the slots: -c stays "the context of the n_parallel slots"
+        cparams.n_seq_max = params.n_parallel + params.n_seq_pool;
+        if (params.n_ctx > 0 && !params.kv_unified) {
+            cparams.n_ctx = (uint32_t) ((int64_t) params.n_ctx / params.n_parallel * cparams.n_seq_max);
+        }
+    }
     cparams.n_batch           = params.n_batch;
     cparams.n_ubatch          = params.n_ubatch;
     cparams.n_threads         = params.cpuparams.n_threads;
@@ -1419,6 +1884,27 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.attn_topk_global  = params.attn_topk_global;
+    cparams.attn_topk_ratio   = params.attn_topk_ratio;
+    // tensor parallelism: overlap the all-reduces of two half-batches in prefill ubatches. Off unless LLAMA_TP_SPLIT_UBATCH=1 on
+    // rank 0 (measured: the half-batches re-read every expert's weights, which costs more than the network time it hides; see
+    // multi-host GLM-DSA cluster). Rank 0's value is carried to the workers in the bring-up parameters, never read there.
+    if (params.tp_enabled()) {
+        const char * e = getenv("LLAMA_TP_SPLIT_UBATCH");
+        cparams.tp_split_ubatch = e && strcmp(e, "1") == 0;
+    }
+    // speculative decoding: let the target memory roll back up to n_max drafts without re-decoding (glm-dsa snapshot rows)
+    if (params.speculative.type == COMMON_SPECULATIVE_TYPE_DSPARK) {
+        // DeepSeek V4 Flash DSpark: n_spec_rollback stays 0 = the memory's default R (64: a 5-draft verify block fits with room), and the target exports the DSpark hidden rows
+        // of its output rows (read when the graph is built, so before the context is created)
+#ifdef _WIN32
+        _putenv_s("LLAMA_DSV4_DSPARK_HIDDEN", "1");
+#else
+        setenv("LLAMA_DSV4_DSPARK_HIDDEN", "1", 0);
+#endif
+    } else if (params.speculative.type != COMMON_SPECULATIVE_TYPE_NONE) {
+        cparams.n_spec_rollback = (uint32_t) std::clamp(params.speculative.n_max, 0, 3);
+    }
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
@@ -1467,66 +1953,6 @@ void common_batch_add(
     batch.logits  [batch.n_tokens] = logits;
 
     batch.n_tokens++;
-}
-
-//
-// Token utils
-//
-
-size_t common_lcp(const llama_tokens & a, const llama_tokens & b) {
-    size_t i;
-    for (i = 0; i < a.size() && i < b.size() && a[i] == b[i]; i++) {}
-
-    return i;
-}
-
-size_t common_lcs(const llama_tokens & a, const llama_tokens & b) {
-    // check for empty sequences
-    if (a.empty() || b.empty()) {
-        return 0;
-    }
-
-    // get the lengths of the input sequences
-    size_t a_len = a.size();
-    size_t b_len = b.size();
-
-    // initialize the maximum length of the longest common subsequence (LCS)
-    size_t max_length = 0;
-
-    // use two rows instead of a 2D matrix to optimize space
-    std::vector<size_t> prev_row(b_len + 1, 0);
-    std::vector<size_t> curr_row(b_len + 1, 0);
-
-    // iterate through the elements of a
-    for (size_t i = 1; i <= a_len; i++) {
-        // iterate through the elements of b
-        for (size_t j = 1; j <= b_len; j++) {
-            // if elements at the current positions match
-            if (a[i - 1] == b[j - 1]) {
-                // if it's the first element of either sequences, set LCS length to 1
-                if (i == 1 || j == 1) {
-                    curr_row[j] = 1;
-                } else {
-                    // increment LCS length by 1 compared to the previous element
-                    curr_row[j] = prev_row[j - 1] + 1;
-                }
-
-                // update max_length if necessary
-                if (curr_row[j] > max_length) {
-                    max_length = curr_row[j];
-                }
-            } else {
-                // reset LCS length if elements don't match
-                curr_row[j] = 0;
-            }
-        }
-
-        // update the previous row for the next iteration
-        prev_row = curr_row;
-    }
-
-    // return the maximum length of the LCS
-    return max_length;
 }
 
 //
@@ -1811,11 +2237,400 @@ ggml_opt_dataset_t common_opt_dataset_init(struct llama_context * ctx, const std
     return result;
 }
 
+ggml_opt_dataset_t common_opt_dataset_init_sharded(struct llama_context * ctx, const std::vector<llama_token> & tokens, int64_t stride, int rank, int world) {
+    GGML_ASSERT(world >= 1 && rank >= 0 && rank < world);
+    const int64_t ne_datapoint = llama_n_ctx(ctx);
+    const int64_t ndata_all    = (int64_t) tokens.size() > ne_datapoint + 1 ? ((int64_t) tokens.size() - ne_datapoint - 1) / stride : 0;   // same count as common_opt_dataset_init, no size_t underflow
+    const int64_t ndata        = ndata_all / world;
+    GGML_ASSERT(ndata > 0 && "data parallel: fewer windows than ranks");
+    ggml_opt_dataset_t result = ggml_opt_dataset_init(
+        GGML_TYPE_I32, GGML_TYPE_I32, ne_datapoint, ne_datapoint, ndata, /*ndata_shard =*/ 1);
+
+    llama_token * data   = (llama_token *) ggml_opt_dataset_data(result)->data;
+    llama_token * labels = (llama_token *) ggml_opt_dataset_labels(result)->data;
+
+    for (int64_t idata = 0; idata < ndata; ++idata) {
+        const int64_t k = idata * world + rank;
+        memcpy(data   + idata*ne_datapoint, tokens.data() + k*stride + 0, ne_datapoint*sizeof(llama_token));
+        memcpy(labels + idata*ne_datapoint, tokens.data() + k*stride + 1, ne_datapoint*sizeof(llama_token));
+    }
+
+    return result;
+}
+
+ggml_opt_dataset_t common_opt_dataset_init_packed(
+        struct llama_context * ctx,
+        const std::vector<std::vector<llama_token>> & sequences,
+        llama_token pad_token,
+        bool completion_only,
+        int64_t n_ctx_override) {
+
+    const int64_t n_ctx = (n_ctx_override > 0) ? n_ctx_override : llama_n_ctx(ctx);
+
+    // Sort sequence indices by length descending (best-fit-decreasing)
+    std::vector<size_t> indices(sequences.size());
+    for (size_t i = 0; i < indices.size(); i++) {
+        indices[i] = i;
+    }
+    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        return sequences[a].size() > sequences[b].size();
+    });
+
+    // Bin-packing state
+    struct packed_bin {
+        std::vector<llama_token>   tokens;
+        std::vector<int32_t>            seq_ids;
+        std::vector<int32_t>            positions;
+        std::vector<llama_token>   labels;
+        int64_t remaining;
+        int32_t n_seqs = 0;  // per-bin sequence counter (used as local seq_id)
+    };
+
+    std::vector<packed_bin> bins;
+
+    for (size_t idx : indices) {
+        const auto & seq = sequences[idx];
+        int64_t seq_len = (int64_t)seq.size();
+
+        if (seq_len == 0) {
+            continue;
+        }
+
+        // Truncate sequences longer than n_ctx
+        if (seq_len > n_ctx) {
+            seq_len = n_ctx;
+        }
+
+        // Find best-fit bin (smallest remaining capacity that still fits)
+        int best_bin = -1;
+        int64_t best_remaining = INT64_MAX;
+        for (size_t i = 0; i < bins.size(); i++) {
+            if (bins[i].remaining >= seq_len && bins[i].remaining < best_remaining) {
+                best_bin = (int)i;
+                best_remaining = bins[i].remaining;
+            }
+        }
+
+        packed_bin * bin;
+        if (best_bin >= 0) {
+            bin = &bins[best_bin];
+        } else {
+            bins.emplace_back();
+            bin = &bins.back();
+            bin->remaining = n_ctx;
+        }
+
+        // Append sequence tokens to the bin with per-bin local seq_id
+        // (seq_ids must be < LLAMA_MAX_SEQ=256 for batch validation)
+        int32_t sid = bin->n_seqs++;
+        for (int64_t i = 0; i < seq_len; i++) {
+            bin->tokens.push_back(seq[i]);
+            bin->seq_ids.push_back(sid);
+            bin->positions.push_back((int32_t)i);
+
+            // Label = next token in this sequence, or IGNORE if last token
+            if (i + 1 < (int64_t)seq.size()) {
+                bin->labels.push_back(seq[i + 1]);
+            } else {
+                bin->labels.push_back(COMMON_PACKED_LABEL_IGNORE);
+            }
+        }
+        bin->remaining -= seq_len;
+    }
+
+    if (bins.empty()) {
+        return nullptr;
+    }
+
+    // Completion-only masking: mask non-assistant-response labels
+    if (completion_only) {
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+        int64_t total_valid = 0, total_real = 0;
+        bool template_found = true;
+        for (auto & bin : bins) {
+            int64_t n = common_opt_mask_completions(
+                vocab,
+                bin.tokens.data(),
+                bin.labels.data(),
+                (int64_t)bin.tokens.size());
+            if (n < 0 && &bin == &bins[0]) {
+                LOG_WRN("training: no chat template detected, completion_only masking disabled\n");
+                template_found = false;
+                break;
+            }
+            total_valid += (n > 0 ? n : 0);
+            total_real += (int64_t)bin.tokens.size();
+        }
+        if (total_real > 0 && total_valid > 0) {
+            LOG_INF("training: completion masking (packed): %lld valid / %lld total (%.1f%% trained)\n",
+                (long long)total_valid, (long long)total_real,
+                100.0 * total_valid / total_real);
+        }
+
+        // Remove bins where ALL labels are masked (no trainable tokens)
+        if (template_found) {
+            const size_t orig_bins = bins.size();
+            bins.erase(std::remove_if(bins.begin(), bins.end(), [](const packed_bin & b) {
+                for (const auto & l : b.labels) {
+                    if (l != COMMON_PACKED_LABEL_IGNORE) {
+                        return false; // has valid labels, keep
+                    }
+                }
+                return true; // all masked, remove
+            }), bins.end());
+
+            if (bins.size() < orig_bins) {
+                LOG_INF("training: skipped %zu/%zu all-masked bins (%.0f%% compute saved)\n",
+                    orig_bins - bins.size(), orig_bins,
+                    100.0 * (orig_bins - bins.size()) / orig_bins);
+            }
+
+            if (bins.empty()) {
+                LOG_WRN("training: all bins fully masked — no trainable data (packed)\n");
+                return nullptr;
+            }
+        }
+    }
+
+    // Pad all bins to n_ctx
+    for (auto & bin : bins) {
+        // Use n_seqs as padding seq_id (distinct from all real seq_ids 0..n_seqs-1)
+        const int32_t pad_seq_id = bin.n_seqs;
+        while ((int64_t)bin.tokens.size() < n_ctx) {
+            bin.tokens.push_back(pad_token);
+            bin.seq_ids.push_back(pad_seq_id);
+            bin.positions.push_back(0);
+            bin.labels.push_back(COMMON_PACKED_LABEL_IGNORE);
+        }
+    }
+
+    // Create dataset with ne_datapoint = 3*n_ctx to hold [tokens, seq_ids, positions]
+    const int64_t ndata = (int64_t)bins.size();
+    ggml_opt_dataset_t result = ggml_opt_dataset_init(
+        GGML_TYPE_I32, GGML_TYPE_I32, 3*n_ctx, n_ctx, ndata, /*ndata_shard =*/ 1);
+
+    int32_t * data   = (int32_t *) ggml_opt_dataset_data(result)->data;
+    int32_t * labels = (int32_t *) ggml_opt_dataset_labels(result)->data;
+
+    for (int64_t i = 0; i < ndata; i++) {
+        const int64_t data_offset = i * 3 * n_ctx;
+        memcpy(data + data_offset + 0*n_ctx, bins[i].tokens.data(),    n_ctx * sizeof(int32_t));
+        memcpy(data + data_offset + 1*n_ctx, bins[i].seq_ids.data(),   n_ctx * sizeof(int32_t));
+        memcpy(data + data_offset + 2*n_ctx, bins[i].positions.data(), n_ctx * sizeof(int32_t));
+        memcpy(labels + i * n_ctx,           bins[i].labels.data(),    n_ctx * sizeof(int32_t));
+    }
+
+    int64_t total_tokens = 0;
+    int64_t packed_tokens = 0;
+    for (const auto & seq : sequences) {
+        total_tokens += (int64_t)seq.size();
+    }
+    packed_tokens = ndata * n_ctx;
+
+    LOG_INF("training: packed %zu sequences (%lld tokens) into %lld bins of %lld "
+            "(%.1f%% utilization)\n",
+            sequences.size(), (long long)total_tokens,
+            (long long)ndata, (long long)n_ctx,
+            total_tokens > 0 ? 100.0 * total_tokens / packed_tokens : 0.0);
+
+    return result;
+}
+
+int64_t common_opt_mask_completions(
+        const struct llama_vocab * vocab,
+        const llama_token * tokens,
+        llama_token * labels,
+        int64_t n_tokens) {
+
+    // Helper: tokenize a string, optionally parsing special tokens
+    auto tok_str = [&](const char * text, bool special) -> std::vector<llama_token> {
+        std::vector<llama_token> buf(32);
+        int n = llama_tokenize(vocab, text, (int32_t)strlen(text),
+                                    buf.data(), (int32_t)buf.size(), false, special);
+        if (n < 0) {
+            buf.resize((size_t)(-n));
+            n = llama_tokenize(vocab, text, (int32_t)strlen(text),
+                                    buf.data(), (int32_t)buf.size(), false, special);
+        }
+        buf.resize(n > 0 ? (size_t)n : 0);
+        return buf;
+    };
+
+    // Probe for ChatML markers
+    auto im_start_tok   = tok_str("<|im_start|>", true);
+    auto im_end_tok     = tok_str("<|im_end|>", true);
+    // Probe for Llama-3 markers
+    auto header_start   = tok_str("<|start_header_id|>", true);
+    auto header_end     = tok_str("<|end_header_id|>", true);
+    auto eot_tok        = tok_str("<|eot_id|>", true);
+
+    // For role detection, tokenize the full "<|im_start|>assistant" or
+    // "<|start_header_id|>assistant" to get the correct in-context tokens
+    // for "assistant" (avoids BPE word boundary issues with standalone tokenization)
+    std::vector<llama_token> assistant_toks;
+    if (im_start_tok.size() == 1) {
+        auto full = tok_str("<|im_start|>assistant", true);
+        if (full.size() > 1) {
+            assistant_toks.assign(full.begin() + 1, full.end());
+        }
+    } else if (header_start.size() == 1) {
+        auto full = tok_str("<|start_header_id|>assistant", true);
+        if (full.size() > 1) {
+            assistant_toks.assign(full.begin() + 1, full.end());
+        }
+    }
+    if (assistant_toks.empty()) {
+        assistant_toks = tok_str("assistant", false);
+    }
+
+    // Determine template type
+    enum { TMPL_NONE, TMPL_CHATML, TMPL_LLAMA3, TMPL_GENERIC } tmpl = TMPL_NONE;
+
+    if (im_start_tok.size() == 1 && im_end_tok.size() == 1) {
+        tmpl = TMPL_CHATML;
+    } else if (header_start.size() == 1 && header_end.size() == 1) {
+        tmpl = TMPL_LLAMA3;
+    } else if (!assistant_toks.empty()) {
+        tmpl = TMPL_GENERIC;
+    }
+
+    if (tmpl == TMPL_NONE) {
+        return -1;
+    }
+
+    // Helper: match token subsequence at position pos
+    auto match_seq = [&](int64_t pos, const std::vector<llama_token> & seq) -> bool {
+        if (seq.empty() || pos + (int64_t)seq.size() > n_tokens) {
+            return false;
+        }
+        for (size_t j = 0; j < seq.size(); j++) {
+            if (tokens[pos + (int64_t)j] != seq[j]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Tokenize the newline character for header-end detection
+    const llama_token nl_tok = llama_vocab_nl(vocab);
+
+    // For ChatML, tokenize the full assistant header to know how many tokens to skip
+    // "<|im_start|>assistant\n" — everything up to and including \n is header
+    std::vector<llama_token> chatml_asst_header;
+    if (tmpl == TMPL_CHATML) {
+        chatml_asst_header = tok_str("<|im_start|>assistant\n", true);
+    }
+    // For Llama-3: "<|start_header_id|>assistant<|end_header_id|>\n\n"
+    std::vector<llama_token> llama3_asst_header;
+    if (tmpl == TMPL_LLAMA3) {
+        llama3_asst_header = tok_str("<|start_header_id|>assistant<|end_header_id|>\n\n", true);
+    }
+
+    int64_t n_valid = 0;
+    bool in_assistant = false;
+
+    for (int64_t i = 0; i < n_tokens; i++) {
+        switch (tmpl) {
+        case TMPL_CHATML:
+            // Check for full assistant header match: "<|im_start|>assistant\n"
+            if (tokens[i] == im_start_tok[0] && !chatml_asst_header.empty()
+                    && match_seq(i, chatml_asst_header)) {
+                // Mask the entire header, then start assistant content after it
+                for (int64_t k = i; k < i + (int64_t)chatml_asst_header.size() && k < n_tokens; k++) {
+                    if (labels[k] != COMMON_PACKED_LABEL_IGNORE) {
+                        labels[k] = COMMON_PACKED_LABEL_IGNORE;
+                    }
+                }
+                i += (int64_t)chatml_asst_header.size() - 1;  // -1 because loop increments
+                in_assistant = true;
+                continue;
+            }
+            // Non-assistant <|im_start|> turns
+            if (tokens[i] == im_start_tok[0]) {
+                in_assistant = false;
+            }
+            // <|im_end|> ends assistant region (but keep the token for loss)
+            if (tokens[i] == im_end_tok[0] && in_assistant) {
+                // Keep <|im_end|> as valid — model must learn to produce it
+                if (labels[i] != COMMON_PACKED_LABEL_IGNORE) {
+                    n_valid++;
+                }
+                in_assistant = false;
+                continue;
+            }
+            break;
+        case TMPL_LLAMA3:
+            if (tokens[i] == header_start[0] && !llama3_asst_header.empty()
+                    && match_seq(i, llama3_asst_header)) {
+                for (int64_t k = i; k < i + (int64_t)llama3_asst_header.size() && k < n_tokens; k++) {
+                    if (labels[k] != COMMON_PACKED_LABEL_IGNORE) {
+                        labels[k] = COMMON_PACKED_LABEL_IGNORE;
+                    }
+                }
+                i += (int64_t)llama3_asst_header.size() - 1;
+                in_assistant = true;
+                continue;
+            }
+            if (tokens[i] == header_start[0]) {
+                in_assistant = false;
+            }
+            if (!eot_tok.empty() && tokens[i] == eot_tok[0] && in_assistant) {
+                if (labels[i] != COMMON_PACKED_LABEL_IGNORE) {
+                    n_valid++;
+                }
+                in_assistant = false;
+                continue;
+            }
+            break;
+        case TMPL_GENERIC:
+            if (i > 0 && llama_vocab_is_control(vocab, tokens[i - 1])
+                      && match_seq(i, assistant_toks)) {
+                // Skip past the "assistant" tokens + newline
+                i += (int64_t)assistant_toks.size();
+                // Skip newline if present
+                if (i < n_tokens && tokens[i] == nl_tok) {
+                    i++;
+                }
+                i--;  // loop increments
+                in_assistant = true;
+                continue;
+            }
+            if (llama_vocab_is_eog(vocab, tokens[i])) {
+                if (in_assistant && labels[i] != COMMON_PACKED_LABEL_IGNORE) {
+                    n_valid++;
+                    in_assistant = false;
+                    continue;
+                }
+                in_assistant = false;
+            }
+            break;
+        default:
+            break;
+        }
+
+        if (!in_assistant) {
+            if (labels[i] != COMMON_PACKED_LABEL_IGNORE) {
+                labels[i] = COMMON_PACKED_LABEL_IGNORE;
+            }
+        } else {
+            if (labels[i] != COMMON_PACKED_LABEL_IGNORE) {
+                n_valid++;
+            }
+        }
+    }
+
+    return n_valid;
+}
+
 ggml_opt_optimizer_params common_opt_lr_pars(void * userdata) {
     ggml_opt_optimizer_params result = ggml_opt_get_default_optimizer_params(nullptr);
-    const lr_opt &            d      = *(lr_opt *) userdata;
-    result.adamw.alpha = result.sgd.alpha = d.get_lr(d.epoch);
+    lr_opt & d = *(lr_opt *) userdata;
+    const float lr = d.get_lr_at(d.step, d.epoch);
+
+    result.adamw.alpha = result.sgd.alpha = lr;
     result.sgd.wd = result.adamw.wd = d.wd;
+    result.lion.alpha = result.adafactor.alpha = result.adamw8bit.alpha = result.adamw4bit.alpha = result.lion8bit.alpha = result.lion4bit.alpha = result.sgdm.alpha = lr;
+    result.lion.wd = result.adafactor.wd = result.adamw8bit.wd = result.adamw4bit.wd = result.lion8bit.wd = result.lion4bit.wd = result.sgdm.wd = d.wd;
     return result;
 }
 
@@ -1837,6 +2652,27 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char * n) {
     if (eq_case_insensitive("sgd", n)) {
         return GGML_OPT_OPTIMIZER_TYPE_SGD;
     }
+    if (eq_case_insensitive("lion", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_LION;
+    }
+    if (eq_case_insensitive("adafactor", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR;
+    }
+    if (eq_case_insensitive("adamw8bit", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_ADAMW8BIT;
+    }
+    if (eq_case_insensitive("adamw4bit", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT;
+    }
+    if (eq_case_insensitive("lion8bit", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_LION8BIT;
+    }
+    if (eq_case_insensitive("lion4bit", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_LION4BIT;
+    }
+    if (eq_case_insensitive("sgdm", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_SGDM;
+    }
     return GGML_OPT_OPTIMIZER_TYPE_COUNT;
 }
 
@@ -1856,10 +2692,13 @@ void lr_opt::init() {
     }
 }
 
+float lr_opt::get_lr_at(int64_t step, float epoch) const {
+    return llama_lr_at_step(use_cosine ? lr0 : get_lr(epoch), lr_min, step, warmup_steps, total_steps, use_cosine);
+}
+
 float lr_opt::get_lr(float epoch) const {
     float r = lr_min <= 0 ? lr0 :
         epoch >= decay_epochs ? lr_min :
         lr0 * std::pow(0.5f, epoch * scale_epoch);
-    LOG_INF("epoch %.2g lr=%.2g\n", epoch, r);
     return r;
 }

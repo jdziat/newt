@@ -38,7 +38,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* speculative rollback rows of the recurrent state (see llama_memory_recurrent::get_n_spec) */
+                 uint32_t   n_spec      = 0);
 
     ~llama_memory_hybrid() = default;
 
@@ -61,6 +63,10 @@ public:
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+    // The recurrent part holds the state after the LAST token only, so the one prefix that can be copied exactly is the whole sequence:
+    // p == the number of positions of src (which starts at 0), dst empty. Anything else is refused and nothing changes. Under tensor
+    // parallelism it runs as MEM_SEQ_CP_PREFIX (every rank copies its own KV / recurrent shard locally): the server's n_cmpl > 1 copy.
+    bool seq_cp_prefix(llama_seq_id src, llama_seq_id dst, llama_pos p) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
@@ -75,12 +81,25 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    bool supports_checkpoint_rollback() const override { return true; }
+
     //
     // llama_memory_hybrid specific API
     //
 
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
+
+    // speculative decoding: checkpoint/restore for rollback
+    struct state_checkpoint {
+        llama_memory_recurrent::state_checkpoint recr_cp;
+    };
+
+    state_checkpoint checkpoint_seq(llama_seq_id seq_id) const;
+    void restore_seq(const state_checkpoint & cp);
+
+    // rollback KV cache layers only (recurrent state handled via checkpoint/restore)
+    bool seq_rm_attn_only(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
 private:
     const llama_hparams & hparams;

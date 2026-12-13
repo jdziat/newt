@@ -501,6 +501,36 @@ class Q4_K(__Quant, qtype=GGMLQuantizationType.Q4_K):
         return (sc.reshape((n_blocks, 8)), min.reshape((n_blocks, 8)))
 
     @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        # Plain min/max encoder (no iterative scale search): 8 sub-blocks of 32, value = d*sc*q - dmin*m, q in [0, 15],
+        # 6-bit sc / m packed as in get_scale_min above. Valid Q4_K, slightly less accurate than ggml's make_qkx2_quants.
+        n_blocks = blocks.shape[0]
+        x = blocks.reshape((n_blocks, 8, 32)).astype(np.float32)
+        mn = np.minimum(x.min(axis=-1), 0.0)
+        mx = x.max(axis=-1)
+        scale = (mx - mn) / 15.0
+        m = -mn
+        d = scale.max(axis=-1, keepdims=True) / 63.0
+        dmin = m.max(axis=-1, keepdims=True) / 63.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sc = np.where(d > 0, np.rint(scale / d), 0).clip(0, 63).astype(np.uint8)
+            mm = np.where(dmin > 0, np.rint(m / dmin), 0).clip(0, 63).astype(np.uint8)
+        d16, dmin16 = d.astype(np.float16), dmin.astype(np.float16)
+        dl = d16.astype(np.float32) * sc.astype(np.float32)
+        dm = dmin16.astype(np.float32) * mm.astype(np.float32)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            q = np.where(dl[..., None] > 0, np.rint((x + dm[..., None]) / dl[..., None]), 0).clip(0, 15).astype(np.uint8)
+
+        packed = np.empty((n_blocks, 12), dtype=np.uint8)
+        packed[:, 0:4] = (sc[:, 0:4] & 0x3F) | ((sc[:, 4:8] >> 4) << 6)
+        packed[:, 4:8] = (mm[:, 0:4] & 0x3F) | ((mm[:, 4:8] >> 4) << 6)
+        packed[:, 8:12] = (sc[:, 4:8] & 0x0F) | ((mm[:, 4:8] & 0x0F) << 4)
+
+        q = q.reshape((n_blocks, 4, 2, 32))
+        qs = (q[:, :, 0] | (q[:, :, 1] << np.uint8(4))).reshape((n_blocks, 128))
+        return np.concatenate([d16.view(np.uint8), dmin16.view(np.uint8), packed, qs], axis=-1)
+
+    @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n_blocks = blocks.shape[0]
 
@@ -550,6 +580,27 @@ class Q5_K(__Quant, qtype=GGMLQuantizationType.Q5_K):
 
 
 class Q6_K(__Quant, qtype=GGMLQuantizationType.Q6_K):
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        # Plain max-abs encoder (no iterative scale search): 16 sub-blocks of 16, value = d*sc*(q-32), q in [0, 63], int8 sc.
+        n_blocks = blocks.shape[0]
+        x = blocks.reshape((n_blocks, 16, 16)).astype(np.float32)
+        sub = np.abs(x).max(axis=-1) / 31.0
+        d = sub.max(axis=-1, keepdims=True) / 127.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sc = np.where(d > 0, np.rint(sub / d), 0).clip(0, 127).astype(np.int8)
+        d16 = d.astype(np.float16)
+        dl = d16.astype(np.float32) * sc.astype(np.float32)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            q = np.where(dl[..., None] > 0, np.rint(x / dl[..., None]), 0).clip(-32, 31).astype(np.int8)
+        q = (q + np.int8(32)).astype(np.uint8).reshape((n_blocks, 2, 4, 32))  # [half, j, l], j = nibble*2 + sub
+
+        q4 = (q & np.uint8(0x0F)).reshape((n_blocks, 2, 2, 2, 32))            # [half, nibble, sub, l]
+        ql = (q4[:, :, 0] | (q4[:, :, 1] << np.uint8(4))).reshape((n_blocks, 128))
+        hi = (q >> np.uint8(4)) & np.uint8(3)
+        qh = (hi[:, :, 0] | (hi[:, :, 1] << np.uint8(2)) | (hi[:, :, 2] << np.uint8(4)) | (hi[:, :, 3] << np.uint8(6))).reshape((n_blocks, 64))
+        return np.concatenate([ql, qh, sc.view(np.uint8), d16.view(np.uint8)], axis=-1)
+
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n_blocks = blocks.shape[0]
@@ -702,6 +753,95 @@ class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):
         qs = np.take_along_axis(kvalues, qs, axis=-1).reshape((n_blocks, cls.block_size))
 
         return (d * qs.astype(np.float32))
+
+
+class NVFP4(__Quant, qtype=GGMLQuantizationType.NVFP4):
+    # FP4 E2M1 dequantization lookup table (same nibble values as MXFP4 but float-valued)
+    # ref: https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/
+    kvalues = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+               0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+    # UE4M3 (unsigned E4M3) scale lookup table (128 entries for 7-bit values)
+    # exp(4 bits, bias=7), mantissa(3 bits)
+    ue4m3_lut = (
+        0.0, 0.001953125, 0.00390625, 0.005859375, 0.0078125, 0.009765625, 0.01171875, 0.013671875,
+        0.015625, 0.017578125, 0.01953125, 0.021484375, 0.0234375, 0.025390625, 0.02734375, 0.029296875,
+        0.03125, 0.03515625, 0.0390625, 0.04296875, 0.046875, 0.05078125, 0.0546875, 0.05859375,
+        0.0625, 0.0703125, 0.078125, 0.0859375, 0.09375, 0.1015625, 0.109375, 0.1171875,
+        0.125, 0.140625, 0.15625, 0.171875, 0.1875, 0.203125, 0.21875, 0.234375,
+        0.25, 0.28125, 0.3125, 0.34375, 0.375, 0.40625, 0.4375, 0.46875,
+        0.5, 0.5625, 0.625, 0.6875, 0.75, 0.8125, 0.875, 0.9375,
+        1.0, 1.125, 1.25, 1.375, 1.5, 1.625, 1.75, 1.875,
+        2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5, 3.75,
+        4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5,
+        8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 30.0,
+        32.0, 36.0, 40.0, 44.0, 48.0, 52.0, 56.0, 60.0,
+        64.0, 72.0, 80.0, 88.0, 96.0, 104.0, 112.0, 120.0,
+        128.0, 144.0, 160.0, 176.0, 192.0, 208.0, 224.0, 240.0,
+        448.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    )
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        # QK_NVFP4 = 64, 4 sub-blocks of 16 elements each
+        sub_blocks = blocks.reshape((n_blocks, 4, 16))
+
+        # Build LUTs as arrays
+        ue4m3_lut = np.array(cls.ue4m3_lut, dtype=np.float32)
+        kvalues = np.array(cls.kvalues, dtype=np.float32).reshape((1, 1, 1, 16))
+
+        # Find best UE4M3 scale for each sub-block
+        d_max = np.abs(sub_blocks).max(axis=-1)  # (n_blocks, 4)
+        # Max representable value with E2M1 is 6.0, so scale = d_max / 6.0
+        target_scale = np.where(d_max > 0, d_max / 6.0, 0.0)
+        # Find closest UE4M3 value (>= target to avoid clipping)
+        ue4m3_vals = ue4m3_lut.reshape((1, 1, 128))
+        target_scale_3d = target_scale.reshape((n_blocks, 4, 1))
+        # Pick the smallest UE4M3 value >= target_scale
+        candidates = np.where(ue4m3_vals >= target_scale_3d, ue4m3_vals, np.float32(np.inf))
+        e = np.argmin(candidates, axis=-1).astype(np.uint8)  # (n_blocks, 4)
+
+        # Get actual scale values
+        d = ue4m3_lut[e]  # (n_blocks, 4)
+
+        # Quantize: find closest FP4 value for each element
+        d_expanded = d.reshape((n_blocks, 4, 1, 1))
+        sub_expanded = sub_blocks.reshape((n_blocks, 4, 16, 1))
+        errs = np.abs(d_expanded * kvalues - sub_expanded)
+        best = np.argmin(errs, axis=-1).astype(np.uint8)  # (n_blocks, 4, 16)
+
+        # Pack nibbles: pairs of elements into bytes
+        qs = best.reshape((n_blocks, 4, 8, 2))
+        qs = qs[..., 0] | (qs[..., 1] << np.uint8(4))
+        qs = qs.reshape((n_blocks, 32))
+
+        return np.concatenate([e, qs], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        # Split: 4 bytes UE4M3 scales + 32 bytes packed nibbles
+        e, qs = np.hsplit(blocks, [4])
+
+        # Convert UE4M3 scale indices to float (mask to 7 bits: UE4M3 is unsigned E4M3)
+        ue4m3_lut = np.array(cls.ue4m3_lut, dtype=np.float32)
+        d = ue4m3_lut[e.ravel() & 0x7F].reshape((n_blocks, 4, 1))  # (n_blocks, 4, 1) for broadcasting
+
+        # Unpack nibbles: each byte contains 2 FP4 values
+        qs = qs.reshape((n_blocks, 4, 8, 1))
+        qs = qs >> np.array([0, 4], dtype=np.uint8).reshape((1, 1, 1, 2))
+        qs = (qs & np.uint8(0x0F)).reshape((n_blocks, 4, 16))
+
+        # Look up FP4 values
+        kvalues = np.array(cls.kvalues, dtype=np.float32).reshape((1, 1, 16))
+        fp4_vals = np.take_along_axis(kvalues, qs.astype(np.intp), axis=-1)  # (n_blocks, 4, 16)
+
+        # Scale and reshape
+        result = (d * fp4_vals).reshape((n_blocks, cls.block_size))
+        return result
 
 
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):

@@ -1,0 +1,6 @@
+chronos-forecasting>=2.0
+torch>=2.2
+numpy
+safetensors
+huggingface_hub
+pytest

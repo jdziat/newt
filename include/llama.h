@@ -152,6 +152,14 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_TQ1_0         = 36, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_TQ2_0         = 37, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_MXFP4_MOE     = 38, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_NF4           = 39, // except 1d tensors (QLoRA NormalFloat4)
+        LLAMA_FTYPE_MOSTLY_MXFP4         = 40, // all weights to MXFP4 (native Blackwell FP4)
+        LLAMA_FTYPE_MOSTLY_TQ3_0         = 41, // except 1d tensors (TurboQuant 3-bit, 3.5 bpw)
+        LLAMA_FTYPE_MOSTLY_TQ4_0         = 42, // except 1d tensors (TurboQuant 4-bit + Hadamard)
+        LLAMA_FTYPE_MOSTLY_PQ5_0         = 43, // except 1d tensors (PolarQuant 5-bit, 5.25 bpw)
+        LLAMA_FTYPE_MOSTLY_PQ3_0         = 44, // except 1d tensors (PolarQuant 3-bit, 3.25 bpw)
+        LLAMA_FTYPE_MOSTLY_PQ4_0         = 45, // except 1d tensors (PolarQuant 4-bit, 4.25 bpw)
+        LLAMA_FTYPE_MOSTLY_PQ4_1         = 46, // except 1d tensors (PolarQuant 4-bit, 4.125 bpw, QK=128)
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -228,6 +236,13 @@ extern "C" {
     //               - if not:        only the last token is output
     //            )
     //
+    //
+    // Embeddings batches with M-RoPE positions (n_pos_per_embd = 4, the layout of tools/mtmd/mtmd-helper.cpp): the 4th position dimension is unused by
+    // the rotary embedding of every model that has one (the mrope sections end in 0 or the model ignores it). qwen4exp gives it a meaning: the kind of
+    // placeholder token its n-gram layer hashes for these embeddings, as the reference hashes <|image_pad|> or <|video_pad|> there.
+    //
+    enum { LLAMA_POS_KIND_IMAGE = 0, LLAMA_POS_KIND_VIDEO = 1 };
+
     typedef struct llama_batch {
         int32_t n_tokens;
 
@@ -279,6 +294,17 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    // Memory-mapped model loading mode. Values are chosen so that legacy callers
+    // passing a plain bool still compile and keep their meaning: false -> OFF,
+    // true -> ON. AUTO is the new default: mmap unless a device in the model's
+    // device list reports no mmap_support (e.g. an integrated GPU, where mmap
+    // duplicates the model in unified memory).
+    enum llama_mmap_mode {
+        LLAMA_MMAP_AUTO = -1, // mmap unless a device lacks mmap_support
+        LLAMA_MMAP_OFF  =  0, // never mmap (== old `use_mmap = false`)
+        LLAMA_MMAP_ON   =  1, // always mmap (== old `use_mmap = true`)
+    };
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -308,13 +334,23 @@ extern "C" {
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
-        bool use_mmap;        // use mmap if possible
+        int8_t use_mmap;      // llama_mmap_mode: AUTO(-1)/OFF(0)/ON(1); legacy bool false/true still means OFF/ON
         bool use_direct_io;   // use direct io, takes precedence over use_mmap when supported
         bool use_mlock;       // force system to keep model in RAM
         bool check_tensors;   // validate model tensor data
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
+        bool mmap_lazy;       // mmap without prefetch: a page of a weight is read only when something touches it (base-weight ZeRO-3 touches only the slice of each weight a rank owns)
+        bool zero3_shard_load; // base-weight ZeRO-3 on a device (n_gpu_layers > 0): the weights the trainer trains stay a host mapping instead of being uploaded whole; llama_opt_set_zero then uploads only this rank's slice of each (needs use_mmap on, llama and granite only)
+
+        // Tensor parallelism (glm-dsa only): NULL = off. Points at a tp_model_config (src/llama-tp-ops.h); only read
+        // while the model loads, except for the tp_comm it names, which must outlive the model.
+        void * tp;
+
+        // Expert parallelism (training only, see docs/expert-parallel-training.md): NULL = off. Points at an ep_model_config (src/llama-ep.h); only read while the
+        // model loads. The routed expert stacks of this rank are loaded, every other tensor is replicated. Mutually exclusive with `tp`.
+        void * ep;
     };
 
     struct llama_sampler_seq_config {
@@ -359,6 +395,14 @@ extern "C" {
         ggml_abort_callback abort_callback;
         void *              abort_callback_data;
 
+        // Phase 0 oracle retrieval: when > 0, replace full attention with
+        // top-k attention on global (non-SWA) layers - keep only the K key
+        // positions with the largest pre-softmax scores per query, mask the
+        // rest to -inf. Forces explicit (non-FA) softmax path on global
+        // layers. 0 = disabled (default).
+        int32_t attn_topk_global;
+        float   attn_topk_ratio; // adaptive top-K: K_eff = max(attn_topk_global, n_kv * ratio). 0 = disabled.
+
         // Keep the booleans together and at the end of the struct to avoid misalignment during copy-by-value.
         bool embeddings;  // if true, extract embeddings (together with logits)
         bool offload_kqv; // offload the KQV ops (including the KV cache) to GPU
@@ -376,6 +420,16 @@ extern "C" {
         // note: the samplers must be sampler chains (i.e. use llama_sampler_chain_init)
         struct llama_sampler_seq_config * samplers;
         size_t                            n_samplers;
+
+        // speculative decoding: number of draft tokens the memory can roll back with seq_rm without re-decoding (recurrent
+        // state snapshot rows; currently glm-dsa only, ignored elsewhere). 0 = disabled (default).
+        // (kept at the end of the struct so earlier fields keep their ABI offsets)
+        uint32_t n_spec_rollback;
+        // tensor parallelism (glm-dsa): build prefill ubatches (>= 128 tokens) as two half-batches whose all-reduces overlap the
+        // other half's compute. Rank 0's value is authoritative (it travels in the bring-up parameters). Default off.
+        // (appended after n_spec_rollback like it: callers get the struct from llama_context_default_params() of the library they link,
+        // which returns the full size by value; mixing a header and a library of different versions is not supported, as for every field added so far)
+        bool tp_split_ubatch;
     };
 
     // model quantization parameters
@@ -389,6 +443,7 @@ extern "C" {
         bool only_copy;                       // only copy tensors - ftype, allow_requantize and quantize_output_tensor are ignored
         bool pure;                            // quantize all tensors to the default type
         bool keep_split;                      // quantize to the same number of shards
+        bool hadamard;                        // apply Hadamard rotation before quantization (TurboQuant)
         void * imatrix;                       // pointer to importance matrix data
         void * kv_overrides;                  // pointer to vector containing overrides
         void * tensor_types;                  // pointer to vector containing tensor types
@@ -482,7 +537,7 @@ extern "C" {
     enum llama_params_fit_status {
         LLAMA_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
         LLAMA_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit
-        LLAMA_PARAMS_FIT_STATUS_ERROR   = 2, // a hard error occured, e.g. because no model could be found at the specified path
+        LLAMA_PARAMS_FIT_STATUS_ERROR   = 2, // a hard error occurred, e.g. because no model could be found at the specified path
     };
 
     // fits mparams and cparams to free device memory (assumes system memory is unlimited)
@@ -542,6 +597,25 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head     (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa      (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_embd_head_k(const struct llama_model * model);
+    LLAMA_API bool    llama_model_is_swa    (const struct llama_model * model, int32_t il);
+    LLAMA_API bool    llama_model_has_kv    (const struct llama_model * model, int32_t il);
+
+    // Set sketch attention projection weights on a model layer (Phase 2 learned top-K).
+    // wq: [n_embd_head_k, d_sketch, n_head],  wk: [n_embd_head_k, d_sketch, n_head_kv]
+    // The tensors must outlive the model. Pass nullptr to clear.
+    LLAMA_API void llama_model_set_sketch_attn(
+            struct llama_model * model,
+            int32_t il,
+            struct ggml_tensor * wq,
+            struct ggml_tensor * wk);
+
+    // Returns the buffer type the model uses for layer `il`'s weights, or
+    // NULL if it can't be determined. Used by sidecars (e.g. the sketch
+    // attention weights) to allocate parallel tensors on the same device
+    // so the scheduler doesn't split the graph at every per-ubatch use.
+    LLAMA_API ggml_backend_buffer_type_t llama_model_select_buft(
+            const struct llama_model * model, int32_t il);
 
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
@@ -610,6 +684,9 @@ extern "C" {
     // Returns true if the model is diffusion-based (like LLaDA, Dream, etc.)
     LLAMA_API bool llama_model_is_diffusion(const struct llama_model * model);
 
+    // Returns true if the model is a glm-dsa MTP-only model (NextN layer(s) only, no trunk; convert_hf_to_gguf.py --mtp-only)
+    LLAMA_API bool llama_model_is_mtp_only(const struct llama_model * model);
+
     // Returns 0 on success
     LLAMA_API uint32_t llama_model_quantize(
             const char * fname_inp,
@@ -626,6 +703,50 @@ extern "C" {
     LLAMA_API struct llama_adapter_lora * llama_adapter_lora_init(
             struct llama_model * model,
             const char * path_lora);
+
+    // Create new LoRA adapter with random initialization for training
+    // target_modules: list of module name patterns to create LoRA for (NULL = all linear layers)
+    // rank: LoRA rank (dimension of low-rank decomposition)
+    // alpha: LoRA alpha scaling factor (if <= 0, defaults to rank)
+    // buft: buffer type for LoRA tensor allocation (NULL = CPU). For training on GPU, pass the
+    //        GPU buffer type to keep LoRA tensors on device and avoid CPU↔GPU graph splits.
+    // dtype of the A / B tensors of adapters created from now on (training): GGML_TYPE_F32 (default), GGML_TYPE_BF16 or GGML_TYPE_F16.
+    // Pair with llama_opt_params::train_low_precision and master_weights (docs/training-optimizers.md).
+    LLAMA_API void llama_adapter_lora_set_train_dtype(enum ggml_type type);
+    LLAMA_API enum ggml_type llama_adapter_lora_get_train_dtype(void);
+
+    LLAMA_API struct llama_adapter_lora * llama_adapter_lora_create(
+            struct llama_model * model,
+            int rank,
+            float alpha,
+            const char ** target_modules,
+            int n_target_modules,
+            ggml_backend_buffer_type_t buft);
+
+    // Same, with every A/B pair placed in the buffer type of its base tensor: on a model split over several devices (layers on different GPUs) each pair sits on the
+    // device of its layer, so no LoRA input crosses devices and the optimizer state of the pair lives there too.
+    LLAMA_API struct llama_adapter_lora * llama_adapter_lora_create_on_devices(
+            struct llama_model * model,
+            int rank,
+            float alpha,
+            const char ** target_modules,
+            int n_target_modules);
+
+    // CRC32C of the adapter's A / B bytes in name order (a fingerprint to compare adapters across processes and runs)
+    LLAMA_API uint32_t llama_adapter_lora_crc32c(const struct llama_adapter_lora * adapter);
+
+    // Save trained LoRA adapter weights to GGUF file
+    // model is needed to write general.architecture metadata required for loading
+    // Returns true on success, false on failure
+    LLAMA_API bool llama_adapter_lora_save(
+            const struct llama_adapter_lora * adapter,
+            const struct llama_model * model,
+            const char * path);
+
+    // Copy the values of a FULL adapter file (a plain LoRA GGUF written by llama_adapter_lora_save or by the tensor-parallel trainer) into an adapter made by
+    // llama_adapter_lora_create*: every A / B pair of `adapter` must be in the file with the same shape (the same model, rank and targets). On failure returns
+    // false and writes the reason to err. Used to start two runs (single process and tensor parallel) from the same initial adapter.
+    LLAMA_API bool llama_adapter_lora_load_values(struct llama_adapter_lora * adapter, const char * path, char * err, size_t err_size);
 
     // Functions to access the adapter's GGUF metadata scalar values
     // - The functions return the length of the string on success, or -1 on failure
@@ -707,6 +828,17 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // Several tail removals in ONE call: entry i is llama_memory_seq_rm(mem, seq[i], p0[i], p1[i]), n <= 32 entries applied in order. Returns a bit mask, bit i set when
+    // entry i was accepted. Under tensor parallelism this is ONE lockstep command (one round trip for any number of sequences, for the per-step rollbacks of a batch of
+    // sequences); the command's result carries the per-entry verdicts AND the position range every listed sequence ends up with on each rank, so a rank whose state
+    // diverged (even with the same verdicts) is named and the group aborts. 0 and a dead group when the group fails.
+    LLAMA_API uint32_t llama_memory_seq_rm_multi(
+            llama_memory_t mem,
+      const llama_seq_id * seq_id,
+         const llama_pos * p0,
+         const llama_pos * p1,
+                      uint32_t   n);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
@@ -716,6 +848,16 @@ extern "C" {
               llama_seq_id seq_id_dst,
                  llama_pos p0,
                  llama_pos p1);
+
+    // The shared-prefix pool's restore (Task 28, deepseek4): the prefix [0, p) of src becomes the state of the EMPTY sequence dst, so a new request whose prompt starts with
+    // those p tokens prefills only the rest. Never aborts: false (nothing changed) when the memory cannot do it exactly (see llama-memory-dsv4.h: dst not empty, p above the
+    // live tokens of src or below llama_memory_seq_min_truncate_pos(src), a poisoned slot) or the memory has no such restore. Under tensor parallelism it is ONE
+    // lockstep command (a few bytes on the wire): every rank copies its own replicated state locally, no state crosses the network; a rank that disagrees is fatal.
+    LLAMA_API bool llama_memory_seq_cp_prefix(
+            llama_memory_t mem,
+              llama_seq_id seq_id_src,
+              llama_seq_id seq_id_dst,
+                 llama_pos p);
 
     // Removes all tokens that do not belong to the specified sequence
     LLAMA_API void llama_memory_seq_keep(
@@ -750,6 +892,13 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Returns the lowest position p0 for which llama_memory_seq_rm(mem, seq_id, p0, -1) is exact now (every position at or above it is exact too).
+    // 0 for an ordinary KV cache (any truncation is exact). deepseek4: its rings only roll back by the rollback capacity (see llama-memory-dsv4.h): a prefix
+    // reuse that diverges below this position must restore a state checkpoint or reprocess.
+    LLAMA_API llama_pos llama_memory_seq_min_truncate_pos(
+            llama_memory_t mem,
+              llama_seq_id seq_id);
+
     // Returns the largest position present in the memory for the specified sequence
     // Note that all positions in the range [pos_min, pos_max] are guaranteed to be present in the memory
     // Return -1 if the sequence is empty
@@ -759,6 +908,39 @@ extern "C" {
 
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
+
+    // Check if the memory supports checkpoint-based rollback for speculative decoding
+    // This is used by recurrent/hybrid models that cannot do partial seq_rm
+    LLAMA_API bool llama_memory_supports_checkpoint(llama_memory_t mem);
+
+    // Number of trailing tokens of the last decoded ubatch that llama_memory_seq_rm(mem, seq, p0, -1) can roll back without a
+    // checkpoint or re-decode (recurrent state snapshot rows, llama_context_params::n_spec_rollback; glm-dsa). 0 = none.
+    LLAMA_API int32_t llama_memory_spec_rollback_max(llama_memory_t mem);
+
+    // true when that rollback is limited to a verify batch that is ALONE in its ubatch (recurrent snapshot rows: one sequence, 2 <= T <= n_spec + 1), so a caller
+    // must not verify drafts of several slots in one batch (hybrid / recurrent memory)
+    LLAMA_API bool llama_memory_spec_rollback_single_seq(llama_memory_t mem);
+
+    // Save a checkpoint of the recurrent state for the given sequence
+    // Returns an opaque handle that must be freed with llama_memory_checkpoint_free
+    // Returns nullptr on failure
+    LLAMA_API void * llama_memory_checkpoint_save(llama_memory_t mem, llama_seq_id seq_id);
+
+    // Restore the recurrent state from a previously saved checkpoint
+    // The checkpoint is consumed and freed by this call
+    LLAMA_API void llama_memory_checkpoint_restore(llama_memory_t mem, void * checkpoint);
+
+    // Free a checkpoint without restoring it
+    LLAMA_API void llama_memory_checkpoint_free(void * checkpoint);
+
+    // Remove tokens from attention (KV cache) layers only, without touching recurrent state
+    // Used after checkpoint restore to roll back KV cache for hybrid models
+    // Returns false if the memory type does not support this operation
+    LLAMA_API bool llama_memory_seq_rm_attn_only(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos p0,
+                 llama_pos p1);
 
     //
     // State / sessions
@@ -963,8 +1145,33 @@ extern "C" {
     // If true, all model tensors are activated during llama_decode() to load and cache their weights.
     LLAMA_API void llama_set_warmup(struct llama_context * ctx, bool warmup);
 
+    // MoE expert usage tracking
+    // Enable/disable tracking of which MoE experts are selected during inference.
+    // When enabled, each call to decode() accumulates per-layer expert hit counts.
+    // Zero overhead when disabled (default).
+    LLAMA_API void llama_set_expert_tracking(struct llama_context * ctx, bool enable);
+
+    // Get accumulated expert usage as a flat array.
+    // Returns the number of MoE layers written. For each layer, n_expert counts are written.
+    // layer_ids: output array of layer indices (caller allocates, size >= n_layers)
+    // counts:    output array of per-expert counts (caller allocates, size >= n_layers * n_expert)
+    // n_expert:  output, number of experts per layer
+    // Returns 0 if no tracking data available.
+    LLAMA_API int32_t llama_get_expert_usage(
+            struct llama_context * ctx,
+            int32_t * layer_ids,
+            int64_t * counts,
+            int32_t * n_expert);
+
+    // Clear accumulated expert usage counts
+    LLAMA_API void llama_clear_expert_usage(struct llama_context * ctx);
+
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
+
+    // Set eval callback (called for each tensor during graph compute)
+    // This can be set after context creation to intercept intermediate tensor data
+    LLAMA_API void llama_set_eval_callback(struct llama_context * ctx, ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
 
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results
@@ -1006,6 +1213,127 @@ extern "C" {
     // when pooling_type == LLAMA_POOLING_TYPE_RANK, returns float[n_cls_out] with the rank(s) of the sequence
     // otherwise: float[n_embd] (1-dimensional)
     LLAMA_API float * llama_get_embeddings_seq(struct llama_context * ctx, llama_seq_id seq_id);
+
+    // Get the pre-norm hidden state for the last evaluated token.
+    // This is the hidden state BEFORE output_norm, used by MTP.
+    // Returns pointer to float array of size n_embd, or nullptr if not available.
+    // The pointer is valid until the next llama_decode call.
+    LLAMA_API float * llama_get_embeddings_last(struct llama_context * ctx);
+
+    // Per-position access to t_embd_raw (pre-norm hidden state). Valid when
+    // the target arch exports t_embd_raw as a graph-output tensor (Qwen3-Next,
+    // Gemma-4 at layer n_layer/4). Returns nullptr on out-of-range i or when
+    // t_embd_raw is unpopulated. Used by Medusa to read the hidden at the
+    // last-accepted draft position without needing the eval-callback-based
+    // layer_output capture (which disables CUDA graph replay).
+    LLAMA_API float * llama_get_embeddings_raw_ith(struct llama_context * ctx, int32_t i);
+    LLAMA_API int32_t llama_get_embeddings_raw_n_tokens(struct llama_context * ctx);
+
+    // Draft heads that take a hidden state next to each token (GLM-5.3 MTP: the main model's pre-norm hidden h_i with the token
+    // t_{i+1}): data is [n_embd * n_tokens] F32, row j for the j-th token of the NEXT llama_decode batch (which must fit one ubatch).
+    LLAMA_API void llama_set_input_hidden(struct llama_context * ctx, const float * data, int32_t n_tokens);
+
+    // EAGLE3: Configure layer indices whose hidden states should be captured during decode.
+    // Must be called before the first decode. layer_indices is an array of n_layers layer numbers.
+    // Returns 0 on success, -1 on error.
+    LLAMA_API int32_t llama_set_layer_output_indices(
+        struct llama_context * ctx,
+        const int32_t * layer_indices,
+        int32_t n_layers);
+
+    // EAGLE3: Get the hidden state from a specific layer after the last decode.
+    // layer_idx must be one of the layers set via llama_set_layer_output_indices.
+    // Returns float pointer [n_embd] for the last token, or [n_embd * n_tokens] if all_tokens mode.
+    // Returns nullptr if layer not configured.
+    LLAMA_API float * llama_get_layer_output(
+        struct llama_context * ctx,
+        int32_t layer_idx);
+
+    // Returns the number of tokens in the layer output buffer.
+    // In all_tokens mode, this may differ from the batch size (e.g. for hybrid models).
+    LLAMA_API int32_t llama_get_layer_output_n_tokens(
+        struct llama_context * ctx,
+        int32_t layer_idx);
+
+    // Early-exit FFN skip: when set to a non-negative layer index, FFN
+    // computation is skipped for all layers ABOVE that index.  Attention
+    // always runs for KV cache validity.  Set to -1 to disable (full
+    // forward).  Changes trigger a graph rebuild on next decode().
+    LLAMA_API void llama_set_skip_ffn_above(
+        struct llama_context * ctx,
+        int32_t layer);
+
+    // Set whether to capture layer outputs for ALL tokens or just the last one.
+    // When true, layer_output_bufs will be [n_embd * n_tokens] after decode.
+    // Default is false (last token only, for speculative decoding).
+    // Set to true for feature extraction.
+    LLAMA_API void llama_set_layer_output_all_tokens(
+        struct llama_context * ctx,
+        bool all_tokens);
+
+    // Load a shortcut head from a medusa GGUF into the target model.
+    // The shortcut MLP is then computed as a branch in the target graph,
+    // producing draft logits at zero additional overhead per step.
+    // Returns 0 on success, -1 on error.
+    LLAMA_API int32_t llama_model_load_shortcut(
+        struct llama_model * model,
+        const char * shortcut_gguf_path);
+
+    // Get shortcut head 0's logits after decode (shorthand for _ith(ctx, 0)).
+    LLAMA_API float * llama_get_shortcut_logits(
+        struct llama_context * ctx);
+
+    // Get the ith shortcut head's logits after decode.  Returns a pointer to
+    // [n_vocab] floats, or nullptr if head_idx is out of range or head is
+    // not the primary (only the primary head computes lm_head).
+    LLAMA_API float * llama_get_shortcut_logits_ith(
+        struct llama_context * ctx,
+        int32_t head_idx);
+
+    // Get the ith shortcut head's hidden state after decode.  Returns a
+    // pointer to [n_embd] floats.  Available for ALL heads (not just primary).
+    LLAMA_API float * llama_get_shortcut_hidden_ith(
+        struct llama_context * ctx,
+        int32_t head_idx);
+
+    // In-graph shortcut predictions (avoids fetching full logits to CPU).
+    // Token: argmax of softmax(logits). Returns -1 if head has no logits.
+    LLAMA_API int32_t llama_get_shortcut_token_ith(
+        struct llama_context * ctx,
+        int32_t head_idx);
+
+    // Confidence: Herfindahl index sum(p_i^2) of softmax probabilities.
+    // 1.0 = maximally confident (delta), ~0 = uniform. Returns 0 if unavailable.
+    LLAMA_API float llama_get_shortcut_confidence_ith(
+        struct llama_context * ctx,
+        int32_t head_idx);
+
+    // Get the number of integrated shortcut heads loaded into the model.
+    LLAMA_API int32_t llama_get_n_shortcut_heads(
+        const struct llama_model * model);
+
+    // Force the context to rebuild its compute graph on the next decode.
+    // Must be called after llama_model_load_shortcut() if the context
+    // was already created, so the new shortcut branches are included.
+    LLAMA_API void llama_context_invalidate_graph(
+        struct llama_context * ctx);
+
+    // Get the target layer index for shortcut head 0 (shorthand for _ith(model, 0)).
+    LLAMA_API int32_t llama_get_shortcut_layer(
+        const struct llama_model * model);
+
+    // Get the target layer index for the ith shortcut head, or -1 if out of range.
+    LLAMA_API int32_t llama_get_shortcut_layer_ith(
+        const struct llama_model * model,
+        int32_t head_idx);
+
+    // Set which shortcut head computes full lm_head logits.
+    //   >= 0: specific head index
+    //   -1: last head (default, deepest layer = most accurate)
+    //   -2: ALL heads compute logits (for cascaded early-exit)
+    LLAMA_API void llama_set_shortcut_primary_head(
+        struct llama_model * model,
+        int32_t head_idx);
 
     //
     // backend sampling API [EXPERIMENTAL]
@@ -1150,9 +1478,9 @@ extern "C" {
     //
 
     /// Apply chat template. Inspired by hf apply_chat_template() on python.
-    /// Both "model" and "custom_template" are optional, but at least one is required. "custom_template" has higher precedence than "model"
+    ///
     /// NOTE: This function does not use a jinja parser. It only support a pre-defined list of template. See more: https://github.com/ggml-org/llama.cpp/wiki/Templates-supported-by-llama_chat_apply_template
-    /// @param tmpl A Jinja template to use for this chat. If this is nullptr, the model’s default chat template will be used instead.
+    /// @param tmpl A Jinja template to use for this chat. If this is nullptr, the model's default chat template will be used instead.
     /// @param chat Pointer to a list of multiple llama_chat_message
     /// @param n_msg Number of llama_chat_message in this chat
     /// @param add_ass Whether to end the prompt with the token(s) that indicate the start of an assistant message.
@@ -1385,6 +1713,34 @@ extern "C" {
                                float   penalty_freq,     // 0.0 = disabled
                                float   penalty_present); // 0.0 = disabled
 
+    /// @details No-repeat n-gram sampler. Hard-bans any token that would complete a
+    /// previously-seen n-gram sequence within the window. Designed to prevent
+    /// DeepSeek-OCR-2 style repetition loops.
+    LLAMA_API struct llama_sampler * llama_sampler_init_no_repeat_ngram(
+                             int32_t   ngram_size,
+                             int32_t   window_size,
+              const llama_token * whitelist,
+                              size_t   n_whitelist);
+
+    /// @details EOS ramp sampler. Gradually boosts the EOS token logit as generation
+    /// progresses, creating soft pressure to stop. Prevents models from filling the
+    /// max_tokens budget with hallucinated content.
+    /// @param eos_token The EOS token ID to boost
+    /// @param strategy  Ramp strategy (0=FRACTION, 1=ENTROPY, 2=HYBRID)
+    /// @param max_tokens Total token budget (0 = disabled)
+    /// @param threshold When to start ramping (0.0-1.0, fraction of max_tokens; used by FRACTION and HYBRID)
+    /// @param max_boost Maximum logit boost
+    /// @param entropy_threshold Entropy below which boosting activates (used by ENTROPY and HYBRID)
+    /// @param entropy_smoothing EMA smoothing factor (0.0=no smoothing, 0.9=heavy; used by ENTROPY and HYBRID)
+    LLAMA_API struct llama_sampler * llama_sampler_init_eos_ramp(
+                         llama_token   eos_token,
+                             int32_t        strategy,
+                             int32_t        max_tokens,
+                               float        threshold,
+                               float        max_boost,
+                               float        entropy_threshold,
+                               float        entropy_smoothing);
+
     ///  @details DRY sampler, designed by p-e-w, as described in: https://github.com/oobabooga/text-generation-webui/pull/5677, porting Koboldcpp implementation authored by pi6am: https://github.com/LostRuins/koboldcpp/pull/982
     LLAMA_API struct llama_sampler * llama_sampler_init_dry(
             const struct llama_vocab *  vocab,
@@ -1548,9 +1904,142 @@ extern "C" {
         void * get_opt_pars_ud;                     // userdata for calculating optimizer parameters
 
         enum ggml_opt_optimizer_type optimizer_type;
+
+        bool gradient_checkpointing; // recompute intermediate activations during backward to save memory
+
+        float max_grad_norm; // global gradient norm clipping threshold (0.0 = disabled, 1.0 = standard)
+
+        uint32_t n_batch_attn; // batch-parallel attention: number of equal-length windows
+                               // in ne[3] for independent attention computation (0 = disabled)
+
+        // low precision trainable parameters (docs/training-optimizers.md). Zero = the defaults: F32 parameters only, no master copy.
+        enum ggml_opt_master_weights master_weights; // BF16 / F16 parameters: NONE = stochastic rounding, FP32 = an F32 master copy (+4 B/param)
+        uint32_t sr_seed;                            // seed of the stochastic rounding RNG (identical on every data parallel rank)
+        int32_t  q8_block;                           // adamw8bit quantisation block (0 = 256)
+        bool     train_low_precision;                // also mark BF16 / F16 tensors accepted by param_filter as trainable (the LoRA adapter dtype is set at creation)
+        bool     round_nearest;                      // BF16 / F16 without master: round to nearest instead of stochastically (comparison only)
+        bool     cautious;                           // Cautious sign-alignment update mask (arXiv 2411.16085): mask = (u*g > 0), rescaled by 1/mean(mask)
     };
 
+    // llama_opt_init throws std::runtime_error for a model / configuration it cannot train (today: arch deepseek4 outside its LoRA-only single-process
+    // configuration). This asks the same question beforehand, without building anything: returns false and writes the reason (null terminated, truncated to buf_size) when
+    // the training would be refused, true when it is supported. use_lora: an adapter is attached or about to be. n_ctx_train 0: the context size.
+    LLAMA_API bool llama_opt_supported(const struct llama_context * lctx, uint32_t n_ctx_train, bool use_lora, char * reason, size_t reason_size);
+
     LLAMA_API void llama_opt_init(struct llama_context * lctx, struct llama_model * model, struct llama_opt_params lopt_params);
+
+    // Free training optimizer state and restore the backend scheduler to inference capacity.
+    // Call after training is done (or failed) to release gradient/momentum memory.
+    LLAMA_API void llama_opt_cleanup(struct llama_context * lctx);
+
+    // Get the optimizer context for direct manipulation (e.g. ggml_opt_reset after LR finder).
+    LLAMA_API ggml_opt_context_t llama_opt_get_context(struct llama_context * lctx);
+
+    // Snapshot/restore trainable parameter data (for LR finder probe-then-discard).
+    // Copies all PARAM-flagged tensor data to/from CPU memory.
+    // The trainable tensors (model tensors and LoRA A / B flagged as parameters), for checkpoints: writes at most `cap` pointers, returns how many exist.
+    LLAMA_API int  llama_opt_trainables(struct llama_context * lctx, struct ggml_tensor ** out, int cap);
+    // The next llama_opt_epoch starts at training window `idata` (one-shot): the resume point of a checkpoint taken part-way through an epoch.
+    LLAMA_API void llama_opt_set_epoch_start(struct llama_context * lctx, int64_t idata);
+    // The next llama_opt_epoch trains up to (not including) window `idata` only (one-shot): a part of an epoch, so that the caller can evaluate between two parts. The held-out loop (the
+    // windows from idata_split on) is skipped whenever an end is set; -1 (the default) trains to idata_split and then runs the held-out windows as before.
+    LLAMA_API void llama_opt_set_epoch_end(struct llama_context * lctx, int64_t idata);
+
+    struct llama_opt_param_snapshot;
+    LLAMA_API struct llama_opt_param_snapshot * llama_opt_snapshot_params(struct llama_context * lctx);
+    LLAMA_API void llama_opt_restore_params(struct llama_opt_param_snapshot * snapshot);
+    LLAMA_API void llama_opt_free_snapshot(struct llama_opt_param_snapshot * snapshot);
+
+    //
+    // data-parallel training across processes (see src/llama-dp.h)
+    //
+    // N ranks run the same model on different batches; at the end of every accumulation period their gradients are averaged over the ranks (all-reduce on the
+    // tensor-parallel transport, F32 wire) before the optimizer step, so every rank applies the same step. rank 0 listens on listen_port, the other ranks
+    // connect to hub ("host:port" of rank 0). llama_dp_init blocks until the whole group is connected.
+    struct llama_dp;
+    struct llama_dp_params {
+        int32_t      rank;               // 0 .. world-1
+        int32_t      world;              // number of ranks (1 = a no-op group)
+        const char * hub;                // rank > 0: "host:port" of rank 0
+        uint16_t     listen_port;        // rank 0: port to accept the other ranks on
+        int32_t      timeout_ms;         // per collective (0 = 600000): a rank may be minutes behind
+        int32_t      connect_timeout_ms; // 0 = 120000
+        int32_t      param_sync;         // -1 default (verify), 0 none, 1 verify: compare a checksum of every trainable parameter across the ranks after each step, 2 broadcast rank 0's parameters
+        uint64_t     generation;         // the training generation (0 = none): part of the handshake, a rank of another generation cannot join
+    };
+    LLAMA_API struct llama_dp * llama_dp_init(const struct llama_dp_params * params);
+    LLAMA_API void                   llama_dp_free(struct llama_dp * dp);
+    // Routes the ZeRO collectives (all-gather, reduce-scatter) of this group through the NCCL provider on this rank's GPU (`device` = index among the GPU devices, < 0 = the first).
+    // Needs a build with LLAMA_NCCL=ON. Collective: every rank calls it. With allow_tcp_fallback an NCCL that cannot start on some rank leaves every rank on the TCP star;
+    // without it that is an error (false, reason in `why`). Call before llama_opt_set_zero. See docs/multi-gpu-training.md, "Base-weight stage 3".
+    LLAMA_API bool                   llama_dp_set_zero_nccl(struct llama_dp * dp, int32_t device, bool allow_tcp_fallback, char * why, size_t why_size);
+    // After llama_opt_init and before the first epoch: gradients are reduced over the group. Every rank must run the same number of optimizer steps.
+    LLAMA_API void llama_opt_set_dp(struct llama_context * lctx, struct llama_dp * dp);
+    // ZeRO sharding on top of the data-parallel group (docs/multi-gpu-training.md, "ZeRO sharding"). Instead of llama_opt_set_dp: stage 1 shards the AdamW state,
+    // stage 2 also the gradient; every rank steps only its own range of the trainable parameters and the updated parameters are all-gathered.
+    // Stage 3 (FSDP) also shards the TRAINABLE parameters (the adapter tensors): they enter every graph through an in-graph all-gather and are
+    // released after use. False with a reason in `why` for anything it cannot do (view / non-contiguous parameters, ...).
+    LLAMA_API bool llama_opt_set_zero(struct llama_context * lctx, struct llama_dp * dp, int32_t stage, int64_t window_floats, char * why, size_t why_size);
+    // optimizer-state checkpoints (collective). sharded: <path>.rank<R>of<W> per rank; else one full file written by rank 0 that any world size can load.
+    LLAMA_API bool llama_opt_zero_save(struct llama_context * lctx, struct llama_dp * dp, const char * path, bool sharded, char * why, size_t why_size);
+    LLAMA_API bool llama_opt_zero_load(struct llama_context * lctx, struct llama_dp * dp, const char * path, char * why, size_t why_size);
+    struct llama_zero_stats {
+        int32_t stage, rank, world;
+        int64_t total_elems, lo, hi;
+        uint64_t state_bytes, grad_persistent_bytes, grad_step_bytes;
+        uint64_t param_bytes;   // trainable-parameter bytes this rank keeps resident: all (stage 1 / 2), its shards (stage 3)
+        uint64_t param_bytes_device;   // of param_bytes, the bytes that sit in a device (non-host) buffer
+        int64_t iter;
+    };
+    // Bytes this context holds, by where they live (what the context's own buffers measure: the model, the KV cache / recurrent state, the scheduler's compute buffers; the
+    // optimizer's shards, state and gradients are in llama_zero_stats). Not process totals: a CUDA context, the driver's reservations and the allocator's slack are not counted.
+    struct llama_device_memory {
+        uint64_t device_model, device_context, device_compute;
+        uint64_t host_model, host_context, host_compute;
+    };
+    LLAMA_API bool llama_memory_device_bytes(const struct llama_context * lctx, struct llama_device_memory * out);
+    LLAMA_API bool llama_opt_zero_stats(struct llama_context * lctx, struct llama_zero_stats * out);
+    // Stage 3 (collective): write the full current value of every trainable tensor back into the model's own tensors, so that saving the adapter, the checksum
+    // check and any later read see the trained values. A no-op for stages 0..2.
+    LLAMA_API bool llama_opt_zero_materialize(struct llama_context * lctx, struct llama_dp * dp);
+    // Base-weight stage 3 (a full fine-tune whose trainable base weights are sharded, no adapter): collective. Rank 0 writes the trained model as one GGUF at `path`,
+    // one tensor at a time (every trained weight is all-gathered into a buffer of its own size; the model's own tensors are never written). The other ranks write nothing.
+    LLAMA_API bool llama_opt_zero_export_base(struct llama_context * lctx, struct llama_dp * dp, const char * path, char * why, size_t why_size);
+    // Stage 3 prefetch (call after llama_opt_set_zero): a worker runs the graph's collectives in graph order so the gather of the next parameters overlaps the compute of
+    // the current one; at most `depth` gathered parameters (and `max_staged_bytes` bytes, 0 = no byte limit) wait in staging. depth 0 = off. Same numbers either way.
+    LLAMA_API void llama_opt_zero_set_prefetch(struct llama_context * lctx, int32_t depth, uint64_t max_staged_bytes);
+    struct llama_zero_prefetch_stats { int64_t gathers, prefetched, wait_ns, comm_ns, staged_peak_bytes, overlap_ns; };
+    LLAMA_API bool llama_opt_zero_prefetch_stats(struct llama_context * lctx, struct llama_zero_prefetch_stats * out);
+    // True when this context's stage 3 shards the trainable BASE weights (no adapter): the model's own tensors are then stale after training (use the export above).
+    LLAMA_API bool llama_opt_zero_base(struct llama_context * lctx);
+    // True when every rank holds bit-identical trainable parameters (collective: all ranks call it). On false, why holds the reason.
+    LLAMA_API bool llama_dp_check_params(struct llama_context * lctx, struct llama_dp * dp, char * why, size_t why_size);
+
+    //
+    // expert-parallel training (see src/llama-ep.h, docs/expert-parallel-training.md)
+    //
+    // The model was loaded with llama_model_params::ep (its routed expert stacks are this rank's shard). Attach turns the connected data-parallel group `group` into the expert-parallel
+    // group (its rank and size must be the loaded EP rank and size); the training graph then sends every (token, expert) pair to the rank that owns the expert and back.
+    // mode: 0 = all-to-all, 1 = all-gather + all-reduce. cap_rows: all-to-all receive capacity in rows per rank (0 = the worst case, nothing can overflow).
+    // Call after llama_dp_init and before llama_opt_init builds the first graph.
+    LLAMA_API bool llama_ep_attach(struct llama_model * model, struct llama_dp * group, int32_t mode, int64_t cap_rows, char * why, size_t why_size);
+    // After llama_opt_init: gradients of replicated parameters are all-reduced over the group, expert-local ones are not; verify_params compares a checksum of the replicated parameters every step.
+    LLAMA_API void llama_opt_set_ep(struct llama_context * lctx, bool verify_params);
+    // Writes the trained model as ONE file with the full expert stacks: every rank's expert shard is gathered tensor by tensor (collective: every rank calls it, only rank 0 writes `path`,
+    // peak memory is the largest single tensor). The replicated tensors come from rank 0. False with a reason when the group or the write fails.
+    LLAMA_API bool llama_ep_export_model(struct llama_context * lctx, struct llama_dp * group, const char * path, char * why, size_t why_size);
+    // Rows received by every EP rank since the last call, summed over the MoE layers (the load balance). Writes at most n values and returns how many it wrote (min(n, ranks)).
+    LLAMA_API int32_t llama_ep_take_rows(struct llama_model * model, int64_t * rows, int32_t n);
+    // Expert-kernel rows of THIS rank since the last call, summed over the MoE layers: `live` carried a real (token, slot) pair, `processed` is what the expert kernels ran over
+    // (live + padding); the padded fraction is 1 - live / processed. Call before the first graph is built to select the dispatch layout: block_rows > 0 = sort-and-compact with
+    // that block size (default 8, env LLAMA_EP_BLOCK_ROWS), 0 = the legacy worst-case-capacity layout.
+    LLAMA_API void llama_ep_take_pad_stats(struct llama_model * model, int64_t * live, int64_t * processed);
+    LLAMA_API void llama_ep_set_block_rows(struct llama_model * model, int32_t block_rows);
+    // What loading this model cost this process (W13 M2/M3): bytes read from the GGUF through the read path, tensor bytes held in buffers, tensor bytes that are a read-only file mapping
+    // (the frozen PLE table under EP). Any of the out pointers may be null.
+    LLAMA_API void llama_model_load_cost(const struct llama_model * model, uint64_t * file_bytes_read, uint64_t * resident_bytes, uint64_t * mapped_bytes);
+    // True once a collective of the expert-parallel group failed (the group is then unusable: stop and exit non-zero).
+    LLAMA_API bool llama_ep_failed(const struct llama_model * model);
 
     LLAMA_API void llama_opt_epoch(
             struct llama_context    * lctx,
@@ -1560,6 +2049,55 @@ extern "C" {
             int64_t                   idata_split,
             ggml_opt_epoch_callback   callback_train,
             ggml_opt_epoch_callback   callback_eval);
+
+    //
+    // embedding fine-tuning (InfoNCE on packed triplet bins)
+    //
+
+    struct llama_opt_embd_params {
+        float   temperature;      // InfoNCE temperature (tau)
+        int32_t n_seq_max_bin;    // padded per-bin sequence count (max over all bins)
+        int32_t n_q_max;          // padded per-bin query count
+        int32_t n_c_max;          // padded per-bin candidate count
+    };
+
+    // One padded bin, host memory. Array lengths are fixed by the params above;
+    // tokens/seq_ids/positions have length n_ctx (the training bin size).
+    struct llama_opt_embd_bin {
+        const llama_token * tokens;
+        const int32_t          * seq_ids;
+        const int32_t          * positions;
+        const int32_t          * pool_idx;    // [n_seq_max_bin]
+        const int32_t          * query_idx;   // [n_q_max]
+        const int32_t          * cand_idx;    // [n_c_max]
+        const float            * labels;      // [n_c_max * n_q_max]
+        const float            * sim_mask;    // [n_c_max * n_q_max]
+        int32_t                  n_real_q;    // unpadded query count (for loss normalization)
+    };
+
+    // Initialize embedding training. `lopt_params` follows llama_opt_init
+    // (params filter selects trainable tensors / LoRA); loss type is forced to SUM.
+    LLAMA_API void llama_opt_embd_init(
+        struct llama_context         * ctx,
+        struct llama_model           * model,
+        struct llama_opt_params        lopt_params,
+        struct llama_opt_embd_params   embd_params);
+
+    // Run one bin: forward + (train ? backward + optimizer step : nothing).
+    // Returns loss summed over real queries in *out_loss_sum (divide by n_real_q for mean).
+    // Returns false on non-finite loss or allocation failure.
+    LLAMA_API bool llama_opt_embd_step(
+        struct llama_context            * ctx,
+        const struct llama_opt_embd_bin * bin,
+        bool                                   train,
+        float                                * out_loss_sum);
+
+    // Forward-only: compute pooled, rms-normalized embeddings for every sequence in
+    // the bin. out has room for n_seq_max_bin * n_embd floats (padded slots garbage).
+    LLAMA_API bool llama_opt_embd_encode(
+        struct llama_context            * ctx,
+        const struct llama_opt_embd_bin * bin,
+        float                                * out);
 
 #ifdef __cplusplus
 }

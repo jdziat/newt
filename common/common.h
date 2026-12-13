@@ -122,6 +122,8 @@ enum common_sampler_type {
     COMMON_SAMPLER_TYPE_PENALTIES   = 10,
     COMMON_SAMPLER_TYPE_TOP_N_SIGMA = 11,
     COMMON_SAMPLER_TYPE_ADAPTIVE_P  = 12,
+    COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM = 13,
+    COMMON_SAMPLER_TYPE_EOS_RAMP = 14,
 };
 
 // dimensionality reduction methods, used by cvector-generator
@@ -173,6 +175,11 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_MTP,           // MTP (multi-token prediction) using model's built-in MTP layers
+    COMMON_SPECULATIVE_TYPE_MEDUSA,        // Medusa-style heads (classic/hydra/eagle_lite)
+    COMMON_SPECULATIVE_TYPE_DFLASH,        // DFlash block diffusion speculative decoding
+    COMMON_SPECULATIVE_TYPE_DEAGLE,        // DEagle hybrid (EAGLE3 features + DFlash block decoder)
+    COMMON_SPECULATIVE_TYPE_DSPARK,        // DeepSeek V4 Flash DSpark module (stages in the main GGUF), greedy Markov-chain block draft
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -200,6 +207,14 @@ struct common_params_sampling {
     float   dry_base           = 1.75f;  // 0.0 = disabled;      multiplier * base ^ (length of sequence before token - allowed length)
     int32_t dry_allowed_length = 2;      // tokens extending repetitions beyond this receive penalty
     int32_t dry_penalty_last_n = -1;     // how many tokens to scan for repetitions (0 = disable penalty, -1 = context size)
+    int32_t no_repeat_ngram_size   = 0;   // 0 = disabled; n-gram size for hard repeat ban
+    int32_t no_repeat_ngram_window = 90;  // lookback window for n-gram scanning
+    float   eos_ramp_threshold  = 0.75f;  // when to start ramping (fraction of max_tokens)
+    float   eos_ramp_boost      = 3.0f;   // maximum logit boost at end of ramp
+    int32_t eos_ramp_max_tokens = 0;      // 0 = disabled; total token budget for ramp
+    int32_t eos_ramp_strategy          = 0;      // 0=FRACTION, 1=ENTROPY, 2=HYBRID
+    float   eos_ramp_entropy_threshold = 3.0f;   // entropy (nats) below which boosting activates (post-top_k)
+    float   eos_ramp_entropy_smoothing = 0.8f;   // EMA smoothing factor (0.0=none, 0.9=heavy)
     float   adaptive_target    = -1.0f;  // select tokens near this probability (valid range 0.0 to 1.0; negative = disabled)
     float   adaptive_decay     = 0.90f;  // EMA decay for adaptation; history ≈ 1/(1-decay) tokens (0.0 - 0.99)
     int32_t mirostat           = 0;      // 0 = disabled, 1 = mirostat, 2 = mirostat 2.0
@@ -216,6 +231,7 @@ struct common_params_sampling {
 
     std::vector<enum common_sampler_type> samplers = {
         COMMON_SAMPLER_TYPE_PENALTIES,
+        COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM,
         COMMON_SAMPLER_TYPE_DRY,
         COMMON_SAMPLER_TYPE_TOP_N_SIGMA,
         COMMON_SAMPLER_TYPE_TOP_K,
@@ -269,7 +285,6 @@ struct common_params_speculative {
 
     uint16_t ngram_size_n     = 12; // ngram size for lookup
     uint16_t ngram_size_m     = 48; // mgram size for speculative tokens
-    uint16_t ngram_check_rate =  1; // check rate for ngram lookup
     uint16_t ngram_min_hits   =  1; // minimum hits at ngram/mgram lookup for mgram to be proposed
 
     std::shared_ptr<common_ngram_mod> ngram_mod;
@@ -299,6 +314,23 @@ struct common_params_speculative {
     std::vector<std::pair<std::string, std::string>> replacements; // main to speculative model replacements
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 
+    // EAGLE3 model paths (multiple for cascade multi-head)
+    std::vector<std::string> eagle3_model_paths;
+    float eagle3_cascade_p = 0.5f; // step-0 confidence threshold for cascade head selection
+
+    // Medusa model path
+    std::string medusa_model_path;
+
+    // DFlash model path
+    std::string dflash_model_path;
+    int32_t dflash_n_steps = 1;  // diffusion steps (1-3)
+
+    // DEagle model path (hybrid EAGLE3 features + block-parallel decoder)
+    std::string deagle_model_path;
+
+    // LoRA adapters for draft model
+    std::vector<common_adapter_lora_info> lora_adapters_dft;
+
     bool has_dft() const {
         return !mparams_dft.path.empty() || !mparams_dft.hf_repo.empty();
     }
@@ -326,6 +358,17 @@ struct common_params_diffusion {
     bool    add_gumbel_noise = false; // add gumbel noise to the logits if temp > 0.0
 };
 
+struct common_params_s3 {
+    std::string endpoint;      // S3 endpoint URL
+    std::string region = "garage"; // S3 region
+    std::string bucket;        // S3 bucket name
+    std::string access_key;    // S3 access key
+    std::string secret_key;    // S3 secret key
+    std::string key_prefix;    // optional key prefix within bucket
+    std::string cache_dir;     // local cache directory
+    int64_t cache_max_bytes = 50LL * 1024 * 1024 * 1024; // 50GB default
+};
+
 // reasoning API response format (not to be confused as chat template's reasoning format)
 // only used by server
 enum common_reasoning_format {
@@ -348,9 +391,18 @@ struct lr_opt {
     unsigned epochs       = 2;
 
     unsigned epoch; // set by optimizer outer (epochs) loop
-    // learning rate decay - constant LR per epoch only for now
+
+    // Step-level scheduling (applied on top of epoch-level LR)
+    int      warmup_steps    = 0;     // linear warmup from 0 to lr0 over N steps
+    int      total_steps     = 0;     // total training steps for cosine decay (0 = no cosine)
+    int      step            = 0;     // current optimizer step (set by the training loop, NOT by get_opt_pars: that fires once per ubatch and on evaluation passes too)
+    bool     use_cosine      = false; // cosine decay from lr0 to lr_min (or lr0 / 10) over total_steps, after the warmup; replaces the epoch-level exponential decay
+
+    // learning rate: epoch-level decay with optional step-level warmup + cosine
     float get_lr(float e) const;
     float get_lr() const { return get_lr(epoch); }
+    // the rate of optimizer step `step` in epoch `epoch`: the epoch-level rate (or lr0 under cosine) with the step-level warmup / cosine on top (src/llama-lr-sched.h)
+    float get_lr_at(int64_t step, float epoch) const;
     // must call after arg parse, before get_lr
     void init();
 };
@@ -365,6 +417,7 @@ struct common_params {
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
+    int32_t n_seq_pool            =     0; // memory sequences beyond the n_parallel slots, each with a slot's own context (the deepseek4 shared-prefix pool, Task 28; set by the server)
     int32_t n_sequences           =     1; // number of sequences to decode
     int32_t grp_attn_n            =     1; // group-attention factor
     int32_t grp_attn_w            =   512; // group-attention width
@@ -436,6 +489,8 @@ struct common_params {
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
+    std::string sketch_weights; // sketch attention projection weights (GGUF sidecar)
+
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
@@ -475,8 +530,15 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 
+    int32_t attn_topk_global = 0; // Phase 0 oracle: top-k retrieval for global attention layers
+                                  // (0 = disabled). Forces explicit (non-FA) softmax path on
+                                  // global layers; SWA layers are unaffected.
+    float attn_topk_ratio    = 0.0f; // adaptive top-K: K_eff = max(attn_topk_global, n_kv * ratio)
+                                     // 0 = disabled (fixed K). E.g. 0.125 keeps 12.5% of KV.
+
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
-    bool use_mmap          = true;  // enable mmap to use filesystem cache
+    int8_t use_mmap        = LLAMA_MMAP_AUTO; // llama_mmap_mode: AUTO/OFF/ON. AUTO = mmap unless a device (e.g. iGPU) lacks mmap support
+    bool   zero3_shard_load = false;                   // base-weight ZeRO-3 on a device: trainable weights stay a lazy host mapping, each rank uploads only its slice (llama_model_params::zero3_shard_load)
     bool use_direct_io     = false; // read from disk without buffering
     bool use_mlock         = false; // use mlock to keep model in memory
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -502,11 +564,20 @@ struct common_params {
     std::vector<std::string> image; // path to image file(s)
     int image_min_tokens = -1;
     int image_max_tokens = -1;
+    std::string vision_lora;        // path to vision LoRA adapter GGUF
 
     // finetune
     struct lr_opt lr;
     enum ggml_opt_optimizer_type optimizer = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+    bool cautious = false; // Cautious sign-alignment update mask (arXiv 2411.16085)
     float val_split = 0.05f; // fraction of the data used for the validation set
+    bool gradient_checkpointing = false; // recompute intermediate activations during backward to save memory
+
+    // S3 storage
+    struct common_params_s3 s3;
+
+    // Database persistence (PostgreSQL)
+    std::string db_connection; // postgresql:// connection URI (empty = disabled, in-memory only)
 
     // embedding
     bool embedding         = false; // get only sentence embedding
@@ -562,6 +633,33 @@ struct common_params {
 
     std::string slot_save_path;
     std::string media_path; // path to directory for loading media files
+    std::string image_artifacts_dir; // durable image outputs; default: cache/images/<port>
+    std::string diffusion_model; // path to diffusion model for image generation endpoints
+    std::string chronos_model;  // path to Chronos-2 model (GGUF) for /v1/forecast endpoints
+    std::string chronos_backend = "cpu";  // backend for Chronos-2 engine: cpu|auto|vulkan|cuda|rocm
+    std::string diffusion_vocab;  // path to vocab.json for CLIP tokenization
+    std::string diffusion_merges; // path to merges.txt for CLIP tokenization
+    std::string video_model; // path to video diffusion model for video generation endpoints
+    std::string taesd_model; // path to TAESD model for fast preview decode during generation
+
+    // LTX-2.5 prompt enhancer: a SECOND model (Gemma-4 E2B instruct) that expands a
+    // short user request into the 150-220 word caption LTX-2.5 was trained on. Empty
+    // path = no enhancer, and generation runs on the raw prompt exactly as before.
+    std::string video_prompt_enhancer_model;
+    int  video_prompt_enhancer_ngl = 99; // GPU layers for the enhancer
+    bool video_prompt_enhancer_default = true; // default for a request that omits `enhance_prompt`
+    // The caption word band the enhancer is asked for and judged against. 0
+    // leaves the enhancer's own default (the reference's 150-220). A `max`
+    // above what the loaded model's text-conditioning sequence holds is
+    // clamped at load, with a line saying so: see
+    // common_prompt_enhancer_max_words_for_rows.
+    int  video_prompt_enhancer_min_words = 0;
+    int  video_prompt_enhancer_max_words = 0;
+
+    // Diffusion memory optimization parameters
+    int  diffusion_vae_tile_size = 0;    // VAE tile size in pixels (0 = disabled)
+    int  diffusion_denoise_tile_size = 0; // MultiDiffusion tile size in pixels (0 = disabled)
+    bool diffusion_cpu_offload   = false; // offload components to CPU when not in use
 
     float slot_prompt_similarity = 0.1f;
 
@@ -581,8 +679,9 @@ struct common_params {
     std::string chunk_separator = "\n"; // chunk separator for context embedding
 
     // passkey params
-    int32_t n_junk = 250; // number of times to repeat the junk text
-    int32_t i_pos  = -1;  // position of the passkey in the junk text
+    int32_t n_junk    = 250; // number of times to repeat the junk text
+    int32_t i_pos     = -1;  // position of the passkey in the junk text
+    int32_t n_needles = 1;   // number of passkeys to insert (multi-needle)
 
     // imatrix params
     int32_t n_out_freq  = 10; // output the imatrix every n_out_freq iterations
@@ -614,6 +713,28 @@ struct common_params {
     // return false from callback to abort model loading or true to continue
     llama_progress_callback load_progress_callback = NULL;
     void *                  load_progress_callback_user_data = NULL;
+
+    // tensor parallelism (glm-dsa over several hosts)
+    // --tp N: N ranks (1 = off). Rank 0 is the hub (llama-server or any common_init_from_params tool): it listens on
+    // --tp-listen-port and waits for the workers; ranks 1..N-1 are llama-tp-worker processes started with --tp-rank R and
+    // --tp-hub HOST:PORT. Rank 0 streams the model (GGUF header + shards) to them; workers never open the GGUF.
+    int32_t             tp_n_ranks         = 1;
+    int32_t             tp_rank            = 0;
+    std::string         tp_hub;                       // leaves: hub address HOST:PORT
+    int32_t             tp_listen_port     = 0;       // hub: port to listen on
+    std::vector<double> tp_shares;                    // per-rank work shares (empty = equal), hub value wins
+    std::string         tp_wire            = "f32";   // all-reduce payload: f32 (default), f16, q8 (f16 decode + 8-bit prefill) or q8f32; must match on every rank
+    int32_t             tp_timeout_ms      = 600000;  // startup: how long the hub waits for workers to connect and come up
+    int32_t             tp_collective_timeout_ms = 30000; // deadline of one collective / command reply once running
+
+    bool tp_enabled() const { return tp_n_ranks > 1; }
+
+    // expert parallelism (training, llama-finetune --ep N; docs/expert-parallel-training.md): this process holds the expert shard of ep_rank of ep_n_ranks. The loader cuts
+    // the routed expert stacks; everything else is replicated. A training layout only: servers and every other tool refuse it.
+    int32_t             ep_n_ranks         = 1;
+    int32_t             ep_rank            = 0;
+    bool                ep_interleaved     = false;
+    bool ep_enabled() const { return ep_n_ranks > 1; }
 };
 
 // call once at the start of a program if it uses libcommon
@@ -758,6 +879,34 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params);
 
+// Tensor parallelism: the restrictions rank 0 of a server needs (no-op unless params.tp_enabled()). Each one that changes a
+// setting logs "<feature> is disabled under tensor parallelism". The model is one-sequence, every rank must run identical
+// calls, and full-state save/restore would be shard-partial, so: --cache-ram off, speculative decoding off (except MTP), context shift and
+// cache reuse off, one slot, no warmup, no embeddings, no backend sampling. Prompt reuse (cache_prompt) and context checkpoints stay on:
+// a checkpoint is the recurrent state gathered from every rank (Task 19); LLAMA_TP_CKPT=0 switches both off again.
+// Returns the number of settings it changed.
+int tp_apply_server_guards(common_params & params);
+// Same restrictions for tools that do not have a slot loop (perplexity, cli): warmup, speculation, embeddings, backend sampling.
+// (tp_apply_server_guards calls it.)
+int tp_apply_common_guards(common_params & params);
+// The explicit list of server features that cannot work under tensor parallelism: "backend_sampling" (a request that asks for it),
+// "lora_adapters" (/lora-adapters POST), "slot_save", "slot_restore", "training" (fine-tuning jobs and sweeps), "expert_profile".
+// Returns the client-facing message, or "" when the feature is allowed (always "" without --tp, and for every other feature: completions,
+// slot erase, tokenize, props, the routes that load other models in their own contexts ...).
+std::string tp_refusal(const common_params & params, const char * feature);
+// Rank 0 under TP: terminate the process (nonzero exit) when the group fails, after `grace_ms` so in-flight requests get their error
+// responses out; a supervisor (systemd Restart=always) then restarts the server. Installed by common_init_from_params.
+struct llama_model;
+void common_tp_exit_on_group_failure(llama_model * model, int grace_ms);
+// build identity checked in the tensor-parallel handshake: every rank must be the same build
+std::string common_tp_build_hash();
+// "f32" / "q8f32" -> true (F32 decode wire); "f16" / "q8" -> false (F16 decode wire); anything else -> false and *ok = false
+bool tp_parse_wire(const std::string & s, bool * ok);
+// --tp-wire q8 / q8f32: the prefill all-reduces use the 8-bit wire (the decode wire is f16 / f32)
+bool tp_wire_is_q8(const std::string & s);
+// "0.4,0.3,0.3" -> shares; empty on a malformed list
+std::vector<double> tp_parse_shares(const std::string & s);
+
 struct llama_model_params     common_model_params_to_llama  (      common_params & params);
 struct llama_context_params   common_context_params_to_llama(const common_params & params);
 struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const cpu_params & params);
@@ -779,16 +928,6 @@ void common_batch_add(
                           llama_pos   pos,
     const std::vector<llama_seq_id> & seq_ids,
                                bool   logits);
-
-//
-// Token utils
-//
-
-// longest common prefix
-size_t common_lcp(const llama_tokens & a, const llama_tokens & b);
-
-// longet common subsequence
-size_t common_lcs(const llama_tokens & a, const llama_tokens & b);
 
 //
 // Vocab utils
@@ -894,6 +1033,36 @@ static llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
 //
 
 ggml_opt_dataset_t common_opt_dataset_init(struct llama_context * ctx, const std::vector<llama_token> & tokens, int64_t stride);
+
+// Data-parallel shard of the same windows: window k (the one common_opt_dataset_init would make) goes to rank k % world; every rank gets floor(ndata / world)
+// windows, so all ranks run the same number of optimizer steps. Window j of rank r is window j*world + r, i.e. one optimizer step of the whole group covers
+// `world` consecutive windows.
+ggml_opt_dataset_t common_opt_dataset_init_sharded(struct llama_context * ctx, const std::vector<llama_token> & tokens, int64_t stride, int rank, int world);
+
+// Sentinel label value for packed dataset padding positions (skips loss computation)
+static const llama_token COMMON_PACKED_LABEL_IGNORE = -1;
+
+// Initialize a packed dataset from multiple sequences using best-fit-decreasing bin packing.
+// Multiple short sequences are packed into single n_ctx-length samples to eliminate padding waste.
+// Each sample stores [tokens... seq_ids... positions...] (3*n_ctx int32 values in the data tensor).
+// Padding positions use seq_id=INT32_MAX and label=COMMON_PACKED_LABEL_IGNORE.
+// Returns nullptr if no valid sequences are provided.
+ggml_opt_dataset_t common_opt_dataset_init_packed(
+    struct llama_context * ctx,
+    const std::vector<std::vector<llama_token>> & sequences,
+    llama_token pad_token,
+    bool completion_only = false,
+    int64_t n_ctx_override = 0);
+
+// Mask non-assistant-response labels to COMMON_PACKED_LABEL_IGNORE.
+// Detects chat template boundaries (ChatML, Llama-3, Gemma, etc.) and only
+// keeps labels for tokens within assistant response regions.
+// Returns number of valid (non-masked) labels, or -1 if no template detected.
+int64_t common_opt_mask_completions(
+    const struct llama_vocab * vocab,
+    const llama_token * tokens,
+    llama_token * labels,
+    int64_t n_tokens);
 
 // "adamw" or "sgd" (case insensitive)
 enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);

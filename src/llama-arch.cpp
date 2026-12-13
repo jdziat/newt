@@ -2,6 +2,8 @@
 
 #include "llama-impl.h"
 
+#include "gguf.h"
+
 #include <map>
 #include <set>
 
@@ -37,6 +39,8 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_QWEN3NEXT,        "qwen3next"        },
     { LLM_ARCH_QWEN3VL,          "qwen3vl"          },
     { LLM_ARCH_QWEN3VLMOE,       "qwen3vlmoe"       },
+    { LLM_ARCH_QWEN35,           "qwen35"           },
+    { LLM_ARCH_QWEN35MOE,        "qwen35moe"        },
     { LLM_ARCH_PHI2,             "phi2"             },
     { LLM_ARCH_PHI3,             "phi3"             },
     { LLM_ARCH_PHIMOE,           "phimoe"           },
@@ -52,6 +56,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_GEMMA2,           "gemma2"           },
     { LLM_ARCH_GEMMA3,           "gemma3"           },
     { LLM_ARCH_GEMMA3N,          "gemma3n"          },
+    { LLM_ARCH_GEMMA4,           "gemma4"           },
     { LLM_ARCH_GEMMA_EMBEDDING,  "gemma-embedding"  },
     { LLM_ARCH_STARCODER2,       "starcoder2"       },
     { LLM_ARCH_MAMBA,            "mamba"            },
@@ -117,9 +122,15 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_RND1,             "rnd1"             },
     { LLM_ARCH_PANGU_EMBED,      "pangu-embedded"   },
     { LLM_ARCH_MISTRAL3,         "mistral3"         },
-    { LLM_ARCH_MIMO2,            "mimo2"           },
+    { LLM_ARCH_MIMO2,            "mimo2"            },
+    { LLM_ARCH_STEP35,           "step35"           },
     { LLM_ARCH_LLAMA_EMBED,      "llama-embed"      },
     { LLM_ARCH_MAINCODER,        "maincoder"        },
+    { LLM_ARCH_KIMI_LINEAR,      "kimi-linear"      },
+    { LLM_ARCH_GLM_DSA,          "glm-dsa"          },
+    { LLM_ARCH_DEEPSEEK4,        "deepseek4"        },
+    { LLM_ARCH_QWEN4EXP,         "qwen4exp"         },
+    { LLM_ARCH_PADDLEOCR,        "paddleocr"        },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 
@@ -154,6 +165,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_CONTEXT_LENGTH,                    "%s.context_length"                    },
     { LLM_KV_EMBEDDING_LENGTH,                  "%s.embedding_length"                  },
     { LLM_KV_EMBEDDING_LENGTH_OUT,              "%s.embedding_length_out"              },
+    { LLM_KV_EMBEDDING_LENGTH_PER_LAYER_INP,   "%s.embedding_length_per_layer_input"  },
     { LLM_KV_FEATURES_LENGTH,                   "%s.features_length"                   },
     { LLM_KV_BLOCK_COUNT,                       "%s.block_count"                       },
     { LLM_KV_LEADING_DENSE_BLOCK_COUNT,         "%s.leading_dense_block_count"         },
@@ -161,6 +173,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        "%s.expert_feed_forward_length"        },
     { LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, "%s.expert_shared_feed_forward_length" },
     { LLM_KV_EXPERT_CHUNK_FEED_FORWARD_LENGTH,  "%s.expert_chunk_feed_forward_length"  },
+    { LLM_KV_SWIGLU_CLAMP_EXP,                  "%s.swiglu_clamp_exp"                  },
+    { LLM_KV_SWIGLU_CLAMP_SHEXP,                "%s.swiglu_clamp_shexp"                },
     { LLM_KV_USE_PARALLEL_RESIDUAL,             "%s.use_parallel_residual"             },
     { LLM_KV_TENSOR_DATA_LAYOUT,                "%s.tensor_data_layout"                },
     { LLM_KV_EXPERT_COUNT,                      "%s.expert_count"                      },
@@ -175,6 +189,10 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_EXPERTS_PER_GROUP,                 "%s.experts_per_group"                 },
     { LLM_KV_MOE_EVERY_N_LAYERS,                "%s.moe_every_n_layers"                },
     { LLM_KV_NEXTN_PREDICT_LAYERS,              "%s.nextn_predict_layers"              },
+    { LLM_KV_EAGLE3_LAYER_INDICES,              "%s.eagle3.layer_indices"               },
+    { LLM_KV_EAGLE3_HIDDEN_SIZE,                "%s.eagle3.hidden_size"                 },
+    { LLM_KV_EAGLE3_N_HEAD,                     "%s.eagle3.n_head"                      },
+    { LLM_KV_EAGLE3_N_HEAD_KV,                  "%s.eagle3.n_head_kv"                   },
     { LLM_KV_NUM_DEEPSTACK_LAYERS,              "%s.n_deepstack_layers"                },
     { LLM_KV_POOLING_TYPE,                      "%s.pooling_type"                      },
     { LLM_KV_LOGIT_SCALE,                       "%s.logit_scale"                       },
@@ -191,6 +209,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_EMBEDDING_SCALE,                   "%s.embedding_scale"                   },
     { LLM_KV_TOKEN_SHIFT_COUNT,                 "%s.token_shift_count"                 },
     { LLM_KV_INTERLEAVE_MOE_LAYER_STEP,         "%s.interleave_moe_layer_step"         },
+    { LLM_KV_FULL_ATTENTION_INTERVAL,           "%s.full_attention_interval"           },
 
     { LLM_KV_ATTENTION_HEAD_COUNT,                   "%s.attention.head_count"                   },
     { LLM_KV_ATTENTION_HEAD_COUNT_KV,                "%s.attention.head_count_kv"                },
@@ -212,28 +231,32 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT,       "%s.attention.relative_buckets_count"       },
     { LLM_KV_ATTENTION_SLIDING_WINDOW,               "%s.attention.sliding_window"               },
     { LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,       "%s.attention.sliding_window_pattern"       },
+    { LLM_KV_ATTENTION_SHARED_KV_LAYERS,             "%s.attention.shared_kv_layers"             },
     { LLM_KV_ATTENTION_SCALE,                        "%s.attention.scale"                        },
     { LLM_KV_ATTENTION_OUTPUT_SCALE,                 "%s.attention.output_scale"                 },
     { LLM_KV_ATTENTION_TEMPERATURE_LENGTH,           "%s.attention.temperature_length"           },
     { LLM_KV_ATTENTION_TEMPERATURE_SCALE,            "%s.attention.temperature_scale"            },
     { LLM_KV_ATTENTION_KEY_LENGTH_MLA,               "%s.attention.key_length_mla"               },
     { LLM_KV_ATTENTION_VALUE_LENGTH_MLA,             "%s.attention.value_length_mla"             },
+    { LLM_KV_ATTENTION_KEY_LENGTH_SWA,               "%s.attention.key_length_swa"               },
+    { LLM_KV_ATTENTION_VALUE_LENGTH_SWA,             "%s.attention.value_length_swa"             },
 
-    { LLM_KV_ROPE_DIMENSION_COUNT,          "%s.rope.dimension_count"                 },
-    { LLM_KV_ROPE_DIMENSION_SECTIONS,       "%s.rope.dimension_sections"              },
-    { LLM_KV_ROPE_FREQ_BASE,                "%s.rope.freq_base"                       },
-    { LLM_KV_ROPE_FREQ_BASE_SWA,            "%s.rope.freq_base_swa"                   },
-    { LLM_KV_ROPE_SCALE_LINEAR,             "%s.rope.scale_linear"                    },
-    { LLM_KV_ROPE_SCALING_TYPE,             "%s.rope.scaling.type"                    },
-    { LLM_KV_ROPE_SCALING_FACTOR,           "%s.rope.scaling.factor"                  },
-    { LLM_KV_ROPE_SCALING_ATTN_FACTOR,      "%s.rope.scaling.attn_factor"             },
-    { LLM_KV_ROPE_SCALING_ORIG_CTX_LEN,     "%s.rope.scaling.original_context_length" },
-    { LLM_KV_ROPE_SCALING_FINETUNED,        "%s.rope.scaling.finetuned"               },
-    { LLM_KV_ROPE_SCALING_YARN_LOG_MUL,     "%s.rope.scaling.yarn_log_multiplier"     },
-    { LLM_KV_ROPE_SCALING_YARN_EXT_FACTOR,  "%s.rope.scaling.yarn_ext_factor"         },
-    { LLM_KV_ROPE_SCALING_YARN_ATTN_FACTOR, "%s.rope.scaling.yarn_attn_factor"        },
-    { LLM_KV_ROPE_SCALING_YARN_BETA_FAST,   "%s.rope.scaling.yarn_beta_fast"          },
-    { LLM_KV_ROPE_SCALING_YARN_BETA_SLOW,   "%s.rope.scaling.yarn_beta_slow"          },
+    { LLM_KV_ROPE_DIMENSION_COUNT,           "%s.rope.dimension_count"                 },
+    { LLM_KV_ROPE_DIMENSION_COUNT_SWA,       "%s.rope.dimension_count_swa"             },
+    { LLM_KV_ROPE_DIMENSION_SECTIONS,        "%s.rope.dimension_sections"              },
+    { LLM_KV_ROPE_FREQ_BASE,                 "%s.rope.freq_base"                       },
+    { LLM_KV_ROPE_FREQ_BASE_SWA,             "%s.rope.freq_base_swa"                   },
+    { LLM_KV_ROPE_SCALE_LINEAR,              "%s.rope.scale_linear"                    },
+    { LLM_KV_ROPE_SCALING_TYPE,              "%s.rope.scaling.type"                    },
+    { LLM_KV_ROPE_SCALING_FACTOR,            "%s.rope.scaling.factor"                  },
+    { LLM_KV_ROPE_SCALING_ATTN_FACTOR,       "%s.rope.scaling.attn_factor"             },
+    { LLM_KV_ROPE_SCALING_ORIG_CTX_LEN,      "%s.rope.scaling.original_context_length" },
+    { LLM_KV_ROPE_SCALING_FINETUNED,         "%s.rope.scaling.finetuned"               },
+    { LLM_KV_ROPE_SCALING_YARN_LOG_MUL,      "%s.rope.scaling.yarn_log_multiplier"     },
+    { LLM_KV_ROPE_SCALING_YARN_EXT_FACTOR,   "%s.rope.scaling.yarn_ext_factor"         },
+    { LLM_KV_ROPE_SCALING_YARN_ATTN_FACTOR,  "%s.rope.scaling.yarn_attn_factor"        },
+    { LLM_KV_ROPE_SCALING_YARN_BETA_FAST,    "%s.rope.scaling.yarn_beta_fast"          },
+    { LLM_KV_ROPE_SCALING_YARN_BETA_SLOW,    "%s.rope.scaling.yarn_beta_slow"          },
 
     { LLM_KV_SPLIT_NO,            "split.no"            },
     { LLM_KV_SPLIT_COUNT,         "split.count"         },
@@ -245,6 +268,53 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_SSM_TIME_STEP_RANK, "%s.ssm.time_step_rank" },
     { LLM_KV_SSM_GROUP_COUNT,    "%s.ssm.group_count"    },
     { LLM_KV_SSM_DT_B_C_RMS,     "%s.ssm.dt_b_c_rms"     },
+
+    { LLM_KV_KDA_HEAD_DIM, "%s.kda.head_dim" },
+
+    { LLM_KV_ATTENTION_INDEX_TOPK,           "%s.attention.index_topk"           },
+    { LLM_KV_ATTENTION_LAYER_TYPES,          "%s.attention.layer_types"          },
+    { LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   "%s.attention.indexer.head_count"   },
+    { LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   "%s.attention.indexer.key_length"   },
+    { LLM_KV_ATTENTION_INDEXER_POOL_SIZE,    "%s.attention.indexer.pool_size"    },
+    { LLM_KV_MHC_HC_MULT,                    "%s.mhc.hc_mult"                    },
+    { LLM_KV_MHC_SINKHORN_ITERS,             "%s.mhc.sinkhorn_iters"             },
+    { LLM_KV_MHC_EPS,                        "%s.mhc.eps"                        },
+
+    { LLM_KV_DSV4_COMPRESS_RATIOS,           "%s.compress_ratios"                },
+    { LLM_KV_DSV4_HC_MULT,                   "%s.hc_mult"                        },
+    { LLM_KV_DSV4_HC_SINKHORN_ITERS,         "%s.hc_sinkhorn_iters"              },
+    { LLM_KV_DSV4_HC_EPS,                    "%s.hc_eps"                         },
+    { LLM_KV_DSV4_SLIDING_WINDOW,            "%s.sliding_window"                 },
+    { LLM_KV_DSV4_O_GROUPS,                  "%s.o_groups"                       },
+    { LLM_KV_DSV4_O_LORA_RANK,               "%s.o_lora_rank"                    },
+    { LLM_KV_DSV4_Q_LORA_RANK,               "%s.q_lora_rank"                    },
+    { LLM_KV_DSV4_N_HASH_LAYERS,             "%s.n_hash_layers"                  },
+    { LLM_KV_DSV4_ORIGINAL_LAYER_IDS,        "%s.original_layer_ids"             },
+    { LLM_KV_DSV4_SWIGLU_LIMIT,              "%s.swiglu_limit"                   },
+    { LLM_KV_DSV4_ROUTE_SCALE,               "%s.route_scale"                    },
+    { LLM_KV_DSV4_COMPRESS_ROPE_THETA,       "%s.compress_rope_theta"            },
+    { LLM_KV_DSV4_INDEXER_N_HEAD,            "%s.indexer.n_head"                 },
+    { LLM_KV_DSV4_INDEXER_HEAD_DIM,          "%s.indexer.head_dim"               },
+    { LLM_KV_DSV4_INDEXER_TOP_K,             "%s.indexer.top_k"                  },
+    { LLM_KV_DSV4_DSPARK_BLOCK_SIZE,         "%s.dspark.block_size"              },
+    { LLM_KV_DSV4_DSPARK_NOISE_TOKEN_ID,     "%s.dspark.noise_token_id"          },
+    { LLM_KV_DSV4_DSPARK_TARGET_LAYER_IDS,   "%s.dspark.target_layer_ids"        },
+    { LLM_KV_DSV4_DSPARK_MARKOV_RANK,        "%s.dspark.markov_rank"             },
+    { LLM_KV_DSV4_DSPARK_ONLY,               "%s.dspark.only"                    },
+    { LLM_KV_Q4X_HC_COUNT, "%s.hyper_connection.count" },
+    { LLM_KV_Q4X_HC_LOW_RANK, "%s.hyper_connection.low_rank" },
+    { LLM_KV_Q4X_INDEXER_TOP_K, "%s.attention.indexer.top_k" },
+    { LLM_KV_Q4X_COMPRESS_RATIOS, "%s.attention.compress_ratios" },
+    { LLM_KV_Q4X_PLE_LAYERS, "%s.ple.layers" },
+    { LLM_KV_Q4X_PLE_NGRAM_SIZE, "%s.ple.ngram_size" },
+    { LLM_KV_Q4X_PLE_HEADS_PER_NGRAM, "%s.ple.heads_per_ngram" },
+    { LLM_KV_Q4X_PLE_CONV_KERNEL, "%s.ple.conv_kernel" },
+    { LLM_KV_Q4X_PLE_LAYER_MULTIPLIERS, "%s.ple.layer_multipliers" },
+    { LLM_KV_Q4X_PLE_HEAD_OFFSETS, "%s.ple.head_offsets" },
+    { LLM_KV_Q4X_PLE_HEAD_VOCAB_SIZES, "%s.ple.head_vocab_sizes" },
+    { LLM_KV_Q4X_PLE_EOS_TOKEN_ID, "%s.ple.eos_token_id" },
+    { LLM_KV_Q4X_PLE_IMAGE_TOKEN_ID, "%s.ple.image_token_id" },
+    { LLM_KV_Q4X_PLE_VIDEO_TOKEN_ID, "%s.ple.video_token_id" },
 
     { LLM_KV_WKV_HEAD_SIZE, "%s.wkv.head_size" },
 
@@ -310,6 +380,88 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_TOKENIZER_PREFIX_ID, "tokenizer.ggml.prefix_token_id" },
     { LLM_KV_TOKENIZER_SUFFIX_ID, "tokenizer.ggml.suffix_token_id" },
     { LLM_KV_TOKENIZER_MIDDLE_ID, "tokenizer.ggml.middle_token_id" },
+
+    // Diffusion model metadata keys (image/video generation)
+    // General diffusion parameters
+    { LLM_KV_DIFFUSION_MODEL_TYPE,                      "diffusion.model_type"                      },
+    { LLM_KV_DIFFUSION_IN_CHANNELS,                     "diffusion.in_channels"                     },
+    { LLM_KV_DIFFUSION_OUT_CHANNELS,                    "diffusion.out_channels"                    },
+    { LLM_KV_DIFFUSION_LATENT_CHANNELS,                 "diffusion.latent_channels"                 },
+    { LLM_KV_DIFFUSION_PREDICTION_TYPE,                 "diffusion.prediction_type"                 },
+
+    // Scheduler parameters
+    { LLM_KV_DIFFUSION_SCHEDULER_TYPE,                  "diffusion.scheduler.type"                  },
+    { LLM_KV_DIFFUSION_SCHEDULER_TIMESTEPS,             "diffusion.scheduler.timesteps"             },
+    { LLM_KV_DIFFUSION_SCHEDULER_BETA_START,            "diffusion.scheduler.beta_start"            },
+    { LLM_KV_DIFFUSION_SCHEDULER_BETA_END,              "diffusion.scheduler.beta_end"              },
+    { LLM_KV_DIFFUSION_SCHEDULER_BETA_SCHEDULE,         "diffusion.scheduler.beta_schedule"         },
+
+    // VAE encoder parameters
+    { LLM_KV_DIFFUSION_VAE_ENCODER_IN_CHANNELS,         "diffusion.vae.encoder.in_channels"         },
+    { LLM_KV_DIFFUSION_VAE_ENCODER_OUT_CHANNELS,        "diffusion.vae.encoder.out_channels"        },
+    { LLM_KV_DIFFUSION_VAE_ENCODER_BLOCK_COUNT,         "diffusion.vae.encoder.block_count"         },
+    { LLM_KV_DIFFUSION_VAE_ENCODER_EMBEDDING_LENGTH,    "diffusion.vae.encoder.embedding_length"    },
+    { LLM_KV_DIFFUSION_VAE_ENCODER_DOUBLE_Z,            "diffusion.vae.encoder.double_z"            },
+    { LLM_KV_DIFFUSION_VAE_ENCODER_CHANNEL_MULT,        "diffusion.vae.encoder.channel_mult"        },
+    { LLM_KV_DIFFUSION_VAE_ENCODER_RESNET_GROUPS,       "diffusion.vae.encoder.resnet_groups"       },
+
+    // VAE decoder parameters
+    { LLM_KV_DIFFUSION_VAE_DECODER_IN_CHANNELS,         "diffusion.vae.decoder.in_channels"         },
+    { LLM_KV_DIFFUSION_VAE_DECODER_OUT_CHANNELS,        "diffusion.vae.decoder.out_channels"        },
+    { LLM_KV_DIFFUSION_VAE_DECODER_BLOCK_COUNT,         "diffusion.vae.decoder.block_count"         },
+    { LLM_KV_DIFFUSION_VAE_DECODER_EMBEDDING_LENGTH,    "diffusion.vae.decoder.embedding_length"    },
+    { LLM_KV_DIFFUSION_VAE_DECODER_CHANNEL_MULT,        "diffusion.vae.decoder.channel_mult"        },
+    { LLM_KV_DIFFUSION_VAE_DECODER_RESNET_GROUPS,       "diffusion.vae.decoder.resnet_groups"       },
+
+    // VAE scaling factors
+    { LLM_KV_DIFFUSION_VAE_SCALING_FACTOR,              "diffusion.vae.scaling_factor"              },
+    { LLM_KV_DIFFUSION_VAE_SHIFT_FACTOR,                "diffusion.vae.shift_factor"                },
+
+    // U-Net parameters (SD1.5, SDXL)
+    { LLM_KV_DIFFUSION_UNET_IN_CHANNELS,                "diffusion.unet.in_channels"                },
+    { LLM_KV_DIFFUSION_UNET_OUT_CHANNELS,               "diffusion.unet.out_channels"               },
+    { LLM_KV_DIFFUSION_UNET_BLOCK_COUNT,                "diffusion.unet.block_count"                },
+    { LLM_KV_DIFFUSION_UNET_CONTEXT_DIM,                "diffusion.unet.context_dim"                },
+    { LLM_KV_DIFFUSION_UNET_MODEL_CHANNELS,             "diffusion.unet.model_channels"             },
+    { LLM_KV_DIFFUSION_UNET_ATTENTION_HEAD_COUNT,       "diffusion.unet.attention.head_count"       },
+    { LLM_KV_DIFFUSION_UNET_TRANSFORMER_DEPTH,          "diffusion.unet.transformer_depth"          },
+    { LLM_KV_DIFFUSION_UNET_CHANNEL_MULT,               "diffusion.unet.channel_mult"               },
+    { LLM_KV_DIFFUSION_UNET_USE_LINEAR_PROJECTION,      "diffusion.unet.use_linear_projection"      },
+    { LLM_KV_DIFFUSION_UNET_TIME_EMBEDDING_DIM,         "diffusion.unet.time_embedding_dim"         },
+
+    // DiT/MMDiT parameters (FLUX, SD3)
+    { LLM_KV_DIFFUSION_DIT_IN_CHANNELS,                 "diffusion.dit.in_channels"                 },
+    { LLM_KV_DIFFUSION_DIT_OUT_CHANNELS,                "diffusion.dit.out_channels"                },
+    { LLM_KV_DIFFUSION_DIT_HIDDEN_SIZE,                 "diffusion.dit.hidden_size"                 },
+    { LLM_KV_DIFFUSION_DIT_DEPTH,                       "diffusion.dit.depth"                       },
+    { LLM_KV_DIFFUSION_DIT_NUM_HEADS,                   "diffusion.dit.num_heads"                   },
+    { LLM_KV_DIFFUSION_DIT_PATCH_SIZE,                  "diffusion.dit.patch_size"                  },
+    { LLM_KV_DIFFUSION_DIT_MLP_RATIO,                   "diffusion.dit.mlp_ratio"                   },
+    { LLM_KV_DIFFUSION_DIT_JOINT_ATTENTION_DIM,         "diffusion.dit.joint_attention_dim"         },
+    { LLM_KV_DIFFUSION_DIT_POOLED_PROJECTION_DIM,       "diffusion.dit.pooled_projection_dim"       },
+
+    // Text encoder parameters
+    { LLM_KV_DIFFUSION_TEXT_ENCODER_COUNT,              "diffusion.text_encoder.count"              },
+    { LLM_KV_DIFFUSION_TEXT_ENCODER_TYPE,               "diffusion.text_encoder.type"               },
+    { LLM_KV_DIFFUSION_TEXT_ENCODER_HIDDEN_SIZE,        "diffusion.text_encoder.hidden_size"        },
+    { LLM_KV_DIFFUSION_TEXT_ENCODER_INTERMEDIATE_SIZE,  "diffusion.text_encoder.intermediate_size"  },
+    { LLM_KV_DIFFUSION_TEXT_ENCODER_NUM_HEADS,          "diffusion.text_encoder.num_heads"          },
+    { LLM_KV_DIFFUSION_TEXT_ENCODER_NUM_LAYERS,         "diffusion.text_encoder.num_layers"         },
+    { LLM_KV_DIFFUSION_TEXT_ENCODER_MAX_POSITION,       "diffusion.text_encoder.max_position"       },
+    { LLM_KV_DIFFUSION_TEXT_ENCODER_PROJECTION_DIM,     "diffusion.text_encoder.projection_dim"     },
+
+    // Temporal/video parameters
+    { LLM_KV_DIFFUSION_TEMPORAL_BLOCK_COUNT,            "diffusion.temporal.block_count"            },
+    { LLM_KV_DIFFUSION_TEMPORAL_ATTENTION_HEAD_COUNT,   "diffusion.temporal.attention.head_count"   },
+    { LLM_KV_DIFFUSION_TEMPORAL_MAX_FRAMES,             "diffusion.temporal.max_frames"             },
+    { LLM_KV_DIFFUSION_TEMPORAL_COMPRESSION_RATIO,      "diffusion.temporal.compression_ratio"      },
+
+    // Image size parameters
+    { LLM_KV_DIFFUSION_IMAGE_SIZE,                      "diffusion.image_size"                      },
+    { LLM_KV_DIFFUSION_SAMPLE_SIZE,                     "diffusion.sample_size"                     },
+
+    // Existing text-diffusion parameter
+    { LLM_KV_DIFFUSION_SHIFT_LOGITS,                    "diffusion.shift_logits"                    },
 };
 
 static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
@@ -329,24 +481,31 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FFN_GATE,                               "blk.%d.ffn_gate" },
     { LLM_TENSOR_FFN_DOWN,                               "blk.%d.ffn_down" },
     { LLM_TENSOR_FFN_UP,                                 "blk.%d.ffn_up" },
+    { LLM_TENSOR_FFN_PRE_NORM_2,                         "blk.%d.pre_ffw_norm_2" },
     { LLM_TENSOR_FFN_GATE_EXP,                           "blk.%d.ffn_gate.%d" },
     { LLM_TENSOR_FFN_DOWN_EXP,                           "blk.%d.ffn_down.%d" },
     { LLM_TENSOR_FFN_UP_EXP,                             "blk.%d.ffn_up.%d" },
     { LLM_TENSOR_FFN_GATE_EXPS,                          "blk.%d.ffn_gate_exps" },
     { LLM_TENSOR_FFN_DOWN_EXPS,                          "blk.%d.ffn_down_exps" },
+    { LLM_TENSOR_FFN_GATE_UP_EXPS,                      "blk.%d.ffn_gate_up_exps" },
     { LLM_TENSOR_FFN_UP_EXPS,                            "blk.%d.ffn_up_exps" },
     { LLM_TENSOR_ATTN_POST_NORM,                         "blk.%d.post_attention_norm" },
     { LLM_TENSOR_ATTN_Q_NORM,                            "blk.%d.attn_q_norm" },
     { LLM_TENSOR_ATTN_K_NORM,                            "blk.%d.attn_k_norm" },
     { LLM_TENSOR_ATTN_GATE,                              "blk.%d.attn_gate" },
     { LLM_TENSOR_FFN_POST_NORM,                          "blk.%d.post_ffw_norm" },
+    { LLM_TENSOR_FFN_POST_NORM_1,                        "blk.%d.post_ffw_norm_1" },
+    { LLM_TENSOR_FFN_POST_NORM_2,                        "blk.%d.post_ffw_norm_2" },
     { LLM_TENSOR_FFN_GATE_SHEXP,                         "blk.%d.ffn_gate_shexp" },
     { LLM_TENSOR_FFN_UP_SHEXP,                           "blk.%d.ffn_up_shexp" },
     { LLM_TENSOR_FFN_DOWN_SHEXP,                         "blk.%d.ffn_down_shexp" },
     { LLM_TENSOR_FFN_EXP_PROBS_B,                        "blk.%d.exp_probs_b" },
+    { LLM_TENSOR_FFN_LATENT_UP,                          "blk.%d.ffn_latent_up" },
+    { LLM_TENSOR_FFN_LATENT_DOWN,                        "blk.%d.ffn_latent_down" },
     { LLM_TENSOR_ATTN_NORM_2,                            "blk.%d.attn_norm_2" },
     { LLM_TENSOR_ATTN_QKV,                               "blk.%d.attn_qkv" },
     { LLM_TENSOR_LAYER_OUT_NORM,                         "blk.%d.layer_output_norm" },
+    { LLM_TENSOR_LAYER_OUT_SCALE,                        "blk.%d.layer_output_scale" },
     { LLM_TENSOR_ATTN_OUT_NORM,                          "blk.%d.attn_output_norm" },
     { LLM_TENSOR_POS_EMBD,                               "position_embd" },
     { LLM_TENSOR_FFN_ACT,                                "blk.%d.ffn.act" },
@@ -360,6 +519,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_SSM_CONV1D,                             "blk.%d.ssm_conv1d" },
     { LLM_TENSOR_SSM_DT,                                 "blk.%d.ssm_dt" },
     { LLM_TENSOR_SSM_BETA_ALPHA,                         "blk.%d.ssm_ba" },
+    { LLM_TENSOR_SSM_ALPHA,                              "blk.%d.ssm_alpha" },
     { LLM_TENSOR_SSM_IN,                                 "blk.%d.ssm_in" },
     { LLM_TENSOR_SSM_NORM,                               "blk.%d.ssm_norm" },
     { LLM_TENSOR_SSM_OUT,                                "blk.%d.ssm_out" },
@@ -371,6 +531,15 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_SSM_DT_NORM,                            "blk.%d.ssm_dt_norm" },
     { LLM_TENSOR_SSM_B_NORM,                             "blk.%d.ssm_b_norm" },
     { LLM_TENSOR_SSM_C_NORM,                             "blk.%d.ssm_c_norm" },
+    { LLM_TENSOR_SSM_CONV1D_Q,                           "blk.%d.ssm_conv1d_q" },
+    { LLM_TENSOR_SSM_CONV1D_K,                           "blk.%d.ssm_conv1d_k" },
+    { LLM_TENSOR_SSM_CONV1D_V,                           "blk.%d.ssm_conv1d_v" },
+    { LLM_TENSOR_SSM_F_A,                                "blk.%d.ssm_f_a" },
+    { LLM_TENSOR_SSM_F_B,                                "blk.%d.ssm_f_b" },
+    { LLM_TENSOR_SSM_BETA,                               "blk.%d.ssm_beta" },
+    { LLM_TENSOR_SSM_G_A,                                "blk.%d.ssm_g_a" },
+    { LLM_TENSOR_SSM_G_B,                                "blk.%d.ssm_g_b" },
+    { LLM_TENSOR_SSM_NORM,                               "blk.%d.ssm_norm" },
     { LLM_TENSOR_ATTN_Q_A_NORM,                          "blk.%d.attn_q_a_norm" },
     { LLM_TENSOR_ATTN_KV_A_NORM,                         "blk.%d.attn_kv_a_norm" },
     { LLM_TENSOR_ATTN_Q_A,                               "blk.%d.attn_q_a" },
@@ -404,6 +573,85 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_NEXTN_HNORM,                            "blk.%d.nextn.hnorm" },
     { LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,                 "blk.%d.nextn.shared_head_head" },
     { LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,                 "blk.%d.nextn.shared_head_norm" },
+    { LLM_TENSOR_NEXTN_HC_HEAD_NORM,                     "blk.%d.nextn.hc_head_norm" },
+    { LLM_TENSOR_NEXTN_HC_HEAD_DOWN,                     "blk.%d.nextn.hc_head_down" },
+    { LLM_TENSOR_NEXTN_HC_HEAD_UP,                       "blk.%d.nextn.hc_head_up" },
+    { LLM_TENSOR_HC_ATTN_FN,                             "blk.%d.hc_attn_fn" },
+    { LLM_TENSOR_HC_ATTN_BASE,                           "blk.%d.hc_attn_base" },
+    { LLM_TENSOR_HC_ATTN_SCALE,                          "blk.%d.hc_attn_scale" },
+    { LLM_TENSOR_HC_FFN_FN,                              "blk.%d.hc_ffn_fn" },
+    { LLM_TENSOR_HC_FFN_BASE,                            "blk.%d.hc_ffn_base" },
+    { LLM_TENSOR_HC_FFN_SCALE,                           "blk.%d.hc_ffn_scale" },
+    { LLM_TENSOR_INDEXER_ATTN_Q_B,                       "blk.%d.indexer.attn_q_b" },
+    { LLM_TENSOR_INDEXER_ATTN_K,                         "blk.%d.indexer.attn_k" },
+    { LLM_TENSOR_INDEXER_K_NORM,                         "blk.%d.indexer.k_norm" },
+    { LLM_TENSOR_INDEXER_PROJ,                           "blk.%d.indexer.proj" },
+    { LLM_TENSOR_INDEXER_KPOOL_APE,                      "blk.%d.indexer.kpool_ape" },
+    { LLM_TENSOR_INDEXER_KPOOL_GATE,                     "blk.%d.indexer.kpool_gate" },
+    { LLM_TENSOR_DSV4_ATTN_KV, "blk.%d.attn_kv" },
+    { LLM_TENSOR_DSV4_ATTN_KV_NORM, "blk.%d.attn_kv_norm" },
+    { LLM_TENSOR_DSV4_ATTN_SINK, "blk.%d.attn_sink" },
+    { LLM_TENSOR_DSV4_ATTN_O_A, "blk.%d.attn_o_a" },
+    { LLM_TENSOR_DSV4_ATTN_O_B, "blk.%d.attn_o_b" },
+    { LLM_TENSOR_DSV4_FFN_GATE_TID2EID, "blk.%d.ffn_gate_tid2eid" },
+    { LLM_TENSOR_DSV4_COMP_WKV, "blk.%d.compressor.wkv" },
+    { LLM_TENSOR_DSV4_COMP_WGATE, "blk.%d.compressor.wgate" },
+    { LLM_TENSOR_DSV4_COMP_APE, "blk.%d.compressor.ape" },
+    { LLM_TENSOR_DSV4_COMP_NORM, "blk.%d.compressor.norm" },
+    { LLM_TENSOR_DSV4_IDX_WQ_B, "blk.%d.indexer.wq_b" },
+    { LLM_TENSOR_DSV4_IDX_WEIGHTS_PROJ, "blk.%d.indexer.weights_proj" },
+    { LLM_TENSOR_DSV4_IDX_WKV, "blk.%d.indexer.wkv" },
+    { LLM_TENSOR_DSV4_IDX_WGATE, "blk.%d.indexer.wgate" },
+    { LLM_TENSOR_DSV4_IDX_APE, "blk.%d.indexer.ape" },
+    { LLM_TENSOR_DSV4_IDX_NORM, "blk.%d.indexer.norm" },
+    { LLM_TENSOR_DSV4_HC_HEAD_FN, "hc_head_fn" },
+    { LLM_TENSOR_DSV4_HC_HEAD_BASE, "hc_head_base" },
+    { LLM_TENSOR_DSV4_HC_HEAD_SCALE, "hc_head_scale" },
+    { LLM_TENSOR_DSV4_DSPARK_MAIN_PROJ, "blk.%d.dspark.main_proj" },
+    { LLM_TENSOR_DSV4_DSPARK_MAIN_NORM, "blk.%d.dspark.main_norm" },
+    { LLM_TENSOR_DSV4_DSPARK_NORM, "blk.%d.dspark.norm" },
+    { LLM_TENSOR_DSV4_DSPARK_HC_HEAD_FN, "blk.%d.dspark.hc_head_fn" },
+    { LLM_TENSOR_DSV4_DSPARK_HC_HEAD_BASE, "blk.%d.dspark.hc_head_base" },
+    { LLM_TENSOR_DSV4_DSPARK_HC_HEAD_SCALE, "blk.%d.dspark.hc_head_scale" },
+    { LLM_TENSOR_DSV4_DSPARK_MARKOV_W1, "blk.%d.dspark.markov_w1" },
+    { LLM_TENSOR_DSV4_DSPARK_MARKOV_W2, "blk.%d.dspark.markov_w2" },
+    { LLM_TENSOR_DSV4_DSPARK_CONF_PROJ, "blk.%d.dspark.confidence_proj" },
+    { LLM_TENSOR_Q4X_HC_HEAD_NORM, "output_hc_norm" },
+    { LLM_TENSOR_Q4X_HC_HEAD_DOWN, "output_hc_down" },
+    { LLM_TENSOR_Q4X_HC_HEAD_UP, "output_hc_up" },
+    { LLM_TENSOR_Q4X_HC_ATTN_NORM, "blk.%d.hc_attn_norm" },
+    { LLM_TENSOR_Q4X_HC_ATTN_DOWN, "blk.%d.hc_attn_down" },
+    { LLM_TENSOR_Q4X_HC_ATTN_UP, "blk.%d.hc_attn_up" },
+    { LLM_TENSOR_Q4X_HC_ATTN_INJECT, "blk.%d.hc_attn_inject" },
+    { LLM_TENSOR_Q4X_HC_FFN_NORM, "blk.%d.hc_ffn_norm" },
+    { LLM_TENSOR_Q4X_HC_FFN_DOWN, "blk.%d.hc_ffn_down" },
+    { LLM_TENSOR_Q4X_HC_FFN_UP, "blk.%d.hc_ffn_up" },
+    { LLM_TENSOR_Q4X_HC_FFN_INJECT, "blk.%d.hc_ffn_inject" },
+    { LLM_TENSOR_Q4X_ATTN_QKV_GATE, "blk.%d.attn_qkv_gate" },
+    { LLM_TENSOR_Q4X_SSM_BETA_ALPHA, "blk.%d.ssm_beta_alpha" },
+    { LLM_TENSOR_Q4X_HC_ATTN_DOWN_INJECT, "blk.%d.hc_attn_down_inject" },
+    { LLM_TENSOR_Q4X_HC_FFN_DOWN_INJECT, "blk.%d.hc_ffn_down_inject" },
+    { LLM_TENSOR_Q4X_IDX_Q_PROJ, "blk.%d.indexer.q_proj" },
+    { LLM_TENSOR_Q4X_IDX_K_PROJ, "blk.%d.indexer.k_proj" },
+    { LLM_TENSOR_Q4X_IDX_Q_NORM, "blk.%d.indexer.q_norm" },
+    { LLM_TENSOR_Q4X_PLE_KEY, "blk.%d.ple_key" },
+    { LLM_TENSOR_Q4X_PLE_VALUE, "blk.%d.ple_value" },
+    { LLM_TENSOR_Q4X_PLE_NORM_KEY, "blk.%d.ple_norm_key" },
+    { LLM_TENSOR_Q4X_PLE_NORM_QUERY, "blk.%d.ple_norm_query" },
+    { LLM_TENSOR_Q4X_PLE_NORM_CONV, "blk.%d.ple_norm_conv" },
+    { LLM_TENSOR_Q4X_PLE_CONV1D, "blk.%d.ple_conv1d" },
+    { LLM_TENSOR_EAGLE3_FC,                              "eagle3.fc" },
+    { LLM_TENSOR_EAGLE3_ATTN_NORM,                       "eagle3.decoder.blk.0.attn_norm" },
+    { LLM_TENSOR_EAGLE3_ATTN_Q,                          "eagle3.decoder.blk.0.attn_q" },
+    { LLM_TENSOR_EAGLE3_ATTN_K,                          "eagle3.decoder.blk.0.attn_k" },
+    { LLM_TENSOR_EAGLE3_ATTN_V,                          "eagle3.decoder.blk.0.attn_v" },
+    { LLM_TENSOR_EAGLE3_ATTN_OUTPUT,                     "eagle3.decoder.blk.0.attn_output" },
+    { LLM_TENSOR_EAGLE3_FFN_NORM,                        "eagle3.decoder.blk.0.ffn_norm" },
+    { LLM_TENSOR_EAGLE3_FFN_GATE,                        "eagle3.decoder.blk.0.ffn_gate" },
+    { LLM_TENSOR_EAGLE3_FFN_UP,                          "eagle3.decoder.blk.0.ffn_up" },
+    { LLM_TENSOR_EAGLE3_FFN_DOWN,                        "eagle3.decoder.blk.0.ffn_down" },
+    { LLM_TENSOR_EAGLE3_LM_HEAD,                         "eagle3.lm_head" },
+    { LLM_TENSOR_EAGLE3_D2T,                             "eagle3.d2t" },
     { LLM_TENSOR_ATTN_SUB_NORM,                          "blk.%d.attn_sub_norm" },
     { LLM_TENSOR_FFN_SUB_NORM,                           "blk.%d.ffn_sub_norm" },
     { LLM_TENSOR_DEC_OUTPUT_NORM,                        "dec.output_norm" },
@@ -497,6 +745,85 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_VISEXP_FFN_GATE,                        "blk.%d.vis_gate" },
     { LLM_TENSOR_VISEXP_FFN_DOWN,                        "blk.%d.vis_down" },
     { LLM_TENSOR_VISEXP_FFN_UP,                          "blk.%d.vis_up" },
+
+    // Diffusion model tensors (image/video generation)
+    // VAE encoder tensors
+    { LLM_TENSOR_DIFFUSION_VAE_ENC_CONV_IN,              "diffusion.vae.encoder.conv_in" },
+    { LLM_TENSOR_DIFFUSION_VAE_ENC_CONV_OUT,             "diffusion.vae.encoder.conv_out" },
+    { LLM_TENSOR_DIFFUSION_VAE_ENC_NORM_OUT,             "diffusion.vae.encoder.norm_out" },
+    { LLM_TENSOR_DIFFUSION_VAE_ENC_DOWN_BLOCK,           "diffusion.vae.encoder.down.%d" },
+    { LLM_TENSOR_DIFFUSION_VAE_ENC_DOWN_RESNET,          "diffusion.vae.encoder.down.%d.resnet.%d" },
+    { LLM_TENSOR_DIFFUSION_VAE_ENC_DOWN_SAMPLE,          "diffusion.vae.encoder.down.%d.downsample" },
+    { LLM_TENSOR_DIFFUSION_VAE_ENC_MID_BLOCK,            "diffusion.vae.encoder.mid" },
+    { LLM_TENSOR_DIFFUSION_VAE_ENC_MID_ATTN,             "diffusion.vae.encoder.mid.attn" },
+    { LLM_TENSOR_DIFFUSION_VAE_QUANT_CONV,               "diffusion.vae.quant_conv" },
+
+    // VAE decoder tensors
+    { LLM_TENSOR_DIFFUSION_VAE_DEC_CONV_IN,              "diffusion.vae.decoder.conv_in" },
+    { LLM_TENSOR_DIFFUSION_VAE_DEC_CONV_OUT,             "diffusion.vae.decoder.conv_out" },
+    { LLM_TENSOR_DIFFUSION_VAE_DEC_NORM_OUT,             "diffusion.vae.decoder.norm_out" },
+    { LLM_TENSOR_DIFFUSION_VAE_DEC_UP_BLOCK,             "diffusion.vae.decoder.up.%d" },
+    { LLM_TENSOR_DIFFUSION_VAE_DEC_UP_RESNET,            "diffusion.vae.decoder.up.%d.resnet.%d" },
+    { LLM_TENSOR_DIFFUSION_VAE_DEC_UP_SAMPLE,            "diffusion.vae.decoder.up.%d.upsample" },
+    { LLM_TENSOR_DIFFUSION_VAE_DEC_MID_BLOCK,            "diffusion.vae.decoder.mid" },
+    { LLM_TENSOR_DIFFUSION_VAE_DEC_MID_ATTN,             "diffusion.vae.decoder.mid.attn" },
+    { LLM_TENSOR_DIFFUSION_VAE_POST_QUANT_CONV,          "diffusion.vae.post_quant_conv" },
+
+    // U-Net tensors (SD1.5, SDXL)
+    { LLM_TENSOR_DIFFUSION_UNET_TIME_EMBED,              "diffusion.unet.time_embed" },
+    { LLM_TENSOR_DIFFUSION_UNET_LABEL_EMBED,             "diffusion.unet.label_embed" },
+    { LLM_TENSOR_DIFFUSION_UNET_CONV_IN,                 "diffusion.unet.conv_in" },
+    { LLM_TENSOR_DIFFUSION_UNET_CONV_OUT,                "diffusion.unet.conv_out" },
+    { LLM_TENSOR_DIFFUSION_UNET_DOWN_BLOCK,              "diffusion.unet.down.%d" },
+    { LLM_TENSOR_DIFFUSION_UNET_DOWN_RESNET,             "diffusion.unet.down.%d.resnet.%d" },
+    { LLM_TENSOR_DIFFUSION_UNET_DOWN_ATTN,               "diffusion.unet.down.%d.attn.%d" },
+    { LLM_TENSOR_DIFFUSION_UNET_DOWN_SAMPLE,             "diffusion.unet.down.%d.downsample" },
+    { LLM_TENSOR_DIFFUSION_UNET_MID_BLOCK,               "diffusion.unet.mid" },
+    { LLM_TENSOR_DIFFUSION_UNET_MID_RESNET,              "diffusion.unet.mid.resnet.%d" },
+    { LLM_TENSOR_DIFFUSION_UNET_MID_ATTN,                "diffusion.unet.mid.attn" },
+    { LLM_TENSOR_DIFFUSION_UNET_UP_BLOCK,                "diffusion.unet.up.%d" },
+    { LLM_TENSOR_DIFFUSION_UNET_UP_RESNET,               "diffusion.unet.up.%d.resnet.%d" },
+    { LLM_TENSOR_DIFFUSION_UNET_UP_ATTN,                 "diffusion.unet.up.%d.attn.%d" },
+    { LLM_TENSOR_DIFFUSION_UNET_UP_SAMPLE,               "diffusion.unet.up.%d.upsample" },
+
+    // DiT/MMDiT tensors (FLUX, SD3)
+    { LLM_TENSOR_DIFFUSION_DIT_PATCH_EMBED,              "diffusion.dit.patch_embed" },
+    { LLM_TENSOR_DIFFUSION_DIT_POS_EMBED,                "diffusion.dit.pos_embed" },
+    { LLM_TENSOR_DIFFUSION_DIT_TIME_EMBED,               "diffusion.dit.time_embed" },
+    { LLM_TENSOR_DIFFUSION_DIT_VEC_EMBED,                "diffusion.dit.vec_embed" },
+    { LLM_TENSOR_DIFFUSION_DIT_GUIDANCE_EMBED,           "diffusion.dit.guidance_embed" },
+    { LLM_TENSOR_DIFFUSION_DIT_CONTEXT_EMBED,            "diffusion.dit.context_embed" },
+    { LLM_TENSOR_DIFFUSION_DIT_BLOCK,                    "diffusion.dit.blk.%d" },
+    { LLM_TENSOR_DIFFUSION_DIT_BLOCK_NORM1,              "diffusion.dit.blk.%d.norm1" },
+    { LLM_TENSOR_DIFFUSION_DIT_BLOCK_NORM2,              "diffusion.dit.blk.%d.norm2" },
+    { LLM_TENSOR_DIFFUSION_DIT_BLOCK_ATTN_QKV,           "diffusion.dit.blk.%d.attn_qkv" },
+    { LLM_TENSOR_DIFFUSION_DIT_BLOCK_ATTN_PROJ,          "diffusion.dit.blk.%d.attn_proj" },
+    { LLM_TENSOR_DIFFUSION_DIT_BLOCK_MLP,                "diffusion.dit.blk.%d.mlp" },
+    { LLM_TENSOR_DIFFUSION_DIT_BLOCK_ADALN,              "diffusion.dit.blk.%d.adaln" },
+    { LLM_TENSOR_DIFFUSION_DIT_JOINT_BLOCK,              "diffusion.dit.joint_blk.%d" },
+    { LLM_TENSOR_DIFFUSION_DIT_SINGLE_BLOCK,             "diffusion.dit.single_blk.%d" },
+    { LLM_TENSOR_DIFFUSION_DIT_FINAL_NORM,               "diffusion.dit.final_norm" },
+    { LLM_TENSOR_DIFFUSION_DIT_FINAL_LINEAR,             "diffusion.dit.final_linear" },
+
+    // Text encoder tensors (CLIP, T5)
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_TOKEN_EMBD,          "diffusion.text_enc.token_embd" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_POS_EMBD,            "diffusion.text_enc.pos_embd" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK,               "diffusion.text_enc.blk.%d" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_NORM1,         "diffusion.text_enc.blk.%d.norm1" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_NORM2,         "diffusion.text_enc.blk.%d.norm2" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_ATTN_Q,        "diffusion.text_enc.blk.%d.attn_q" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_ATTN_K,        "diffusion.text_enc.blk.%d.attn_k" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_ATTN_V,        "diffusion.text_enc.blk.%d.attn_v" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_ATTN_PROJ,     "diffusion.text_enc.blk.%d.attn_proj" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_MLP,           "diffusion.text_enc.blk.%d.mlp" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_FINAL_NORM,          "diffusion.text_enc.final_norm" },
+    { LLM_TENSOR_DIFFUSION_TEXT_ENC_TEXT_PROJECTION,     "diffusion.text_enc.text_projection" },
+
+    // Temporal/video tensors
+    { LLM_TENSOR_DIFFUSION_TEMPORAL_BLOCK,               "diffusion.temporal.blk.%d" },
+    { LLM_TENSOR_DIFFUSION_TEMPORAL_ATTN,                "diffusion.temporal.blk.%d.attn" },
+    { LLM_TENSOR_DIFFUSION_TEMPORAL_CONV,                "diffusion.temporal.blk.%d.conv" },
+    { LLM_TENSOR_DIFFUSION_TEMPORAL_NORM,                "diffusion.temporal.blk.%d.norm" },
 };
 
 static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
@@ -710,6 +1037,7 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
         case LLM_ARCH_INTERNLM2:
         case LLM_ARCH_GRANITE:
         case LLM_ARCH_ERNIE4_5:
+        case LLM_ARCH_PADDLEOCR:
         case LLM_ARCH_SMOLLM3:
         case LLM_ARCH_DREAM:
         case LLM_ARCH_LLADA:
@@ -953,7 +1281,6 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_ATTN_OUT,
                 LLM_TENSOR_ATTN_QKV,
                 LLM_TENSOR_ATTN_GATE,
-                LLM_TENSOR_FFN_NORM,
                 LLM_TENSOR_FFN_GATE_INP,
                 LLM_TENSOR_FFN_GATE_EXPS,
                 LLM_TENSOR_FFN_DOWN_EXPS,
@@ -969,6 +1296,75 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_SSM_IN,
                 LLM_TENSOR_SSM_NORM,
                 LLM_TENSOR_SSM_OUT,
+            };
+        case LLM_ARCH_QWEN35:
+            return {
+                LLM_TENSOR_TOKEN_EMBD,
+                LLM_TENSOR_OUTPUT_NORM,
+                LLM_TENSOR_OUTPUT,
+                LLM_TENSOR_ATTN_NORM,
+                LLM_TENSOR_ATTN_POST_NORM,
+                LLM_TENSOR_ATTN_Q,
+                LLM_TENSOR_ATTN_Q_NORM,
+                LLM_TENSOR_ATTN_K,
+                LLM_TENSOR_ATTN_K_NORM,
+                LLM_TENSOR_ATTN_V,
+                LLM_TENSOR_ATTN_OUT,
+                LLM_TENSOR_ATTN_QKV,
+                LLM_TENSOR_ATTN_GATE,
+                LLM_TENSOR_FFN_GATE,
+                LLM_TENSOR_FFN_DOWN,
+                LLM_TENSOR_FFN_UP,
+                LLM_TENSOR_SSM_A_NOSCAN,
+                LLM_TENSOR_SSM_CONV1D,
+                LLM_TENSOR_SSM_DT,
+                LLM_TENSOR_SSM_BETA,
+                LLM_TENSOR_SSM_ALPHA,
+                LLM_TENSOR_SSM_NORM,
+                LLM_TENSOR_SSM_OUT,
+                LLM_TENSOR_NEXTN_EH_PROJ,
+                LLM_TENSOR_NEXTN_EMBED_TOKENS,
+                LLM_TENSOR_NEXTN_ENORM,
+                LLM_TENSOR_NEXTN_HNORM,
+                LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,
+                LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,
+            };
+        case LLM_ARCH_QWEN35MOE:
+            return {
+                LLM_TENSOR_TOKEN_EMBD,
+                LLM_TENSOR_OUTPUT_NORM,
+                LLM_TENSOR_OUTPUT,
+                LLM_TENSOR_ATTN_NORM,
+                LLM_TENSOR_ATTN_POST_NORM,
+                LLM_TENSOR_ATTN_Q,
+                LLM_TENSOR_ATTN_Q_NORM,
+                LLM_TENSOR_ATTN_K,
+                LLM_TENSOR_ATTN_K_NORM,
+                LLM_TENSOR_ATTN_V,
+                LLM_TENSOR_ATTN_OUT,
+                LLM_TENSOR_ATTN_QKV,
+                LLM_TENSOR_ATTN_GATE,
+                LLM_TENSOR_FFN_GATE_INP,
+                LLM_TENSOR_FFN_GATE_EXPS,
+                LLM_TENSOR_FFN_DOWN_EXPS,
+                LLM_TENSOR_FFN_UP_EXPS,
+                LLM_TENSOR_FFN_GATE_INP_SHEXP,
+                LLM_TENSOR_FFN_GATE_SHEXP,
+                LLM_TENSOR_FFN_DOWN_SHEXP,
+                LLM_TENSOR_FFN_UP_SHEXP,
+                LLM_TENSOR_SSM_A_NOSCAN,
+                LLM_TENSOR_SSM_CONV1D,
+                LLM_TENSOR_SSM_DT,
+                LLM_TENSOR_SSM_BETA,
+                LLM_TENSOR_SSM_ALPHA,
+                LLM_TENSOR_SSM_NORM,
+                LLM_TENSOR_SSM_OUT,
+                LLM_TENSOR_NEXTN_EH_PROJ,
+                LLM_TENSOR_NEXTN_EMBED_TOKENS,
+                LLM_TENSOR_NEXTN_ENORM,
+                LLM_TENSOR_NEXTN_HNORM,
+                LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,
+                LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,
             };
         case LLM_ARCH_QWEN3VL:
         case LLM_ARCH_CHAMELEON:
@@ -1244,6 +1640,40 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_LAUREL_R,
                 LLM_TENSOR_LAUREL_POST_NORM,
             };
+        case LLM_ARCH_GEMMA4:
+            return {
+                LLM_TENSOR_TOKEN_EMBD,
+                LLM_TENSOR_OUTPUT_NORM,
+                LLM_TENSOR_OUTPUT,
+                LLM_TENSOR_ATTN_NORM,
+                LLM_TENSOR_ATTN_Q,
+                LLM_TENSOR_ATTN_Q_NORM,
+                LLM_TENSOR_ATTN_K,
+                LLM_TENSOR_ATTN_K_NORM,
+                LLM_TENSOR_ATTN_V,
+                LLM_TENSOR_ATTN_OUT,
+                LLM_TENSOR_ATTN_POST_NORM,
+                LLM_TENSOR_FFN_NORM,
+                LLM_TENSOR_FFN_GATE,
+                LLM_TENSOR_FFN_DOWN,
+                LLM_TENSOR_FFN_UP,
+                LLM_TENSOR_FFN_POST_NORM,
+                LLM_TENSOR_PER_LAYER_TOKEN_EMBD,
+                LLM_TENSOR_PER_LAYER_MODEL_PROJ,
+                LLM_TENSOR_PER_LAYER_PROJ_NORM,
+                LLM_TENSOR_PER_LAYER_INP_GATE,
+                LLM_TENSOR_PER_LAYER_PROJ,
+                LLM_TENSOR_PER_LAYER_POST_NORM,
+                LLM_TENSOR_ROPE_FREQS,
+                LLM_TENSOR_LAYER_OUT_SCALE,
+                // MoE (for 26B variant)
+                LLM_TENSOR_FFN_GATE_INP,
+                LLM_TENSOR_FFN_GATE_UP_EXPS,
+                LLM_TENSOR_FFN_DOWN_EXPS,
+                LLM_TENSOR_FFN_PRE_NORM_2,
+                LLM_TENSOR_FFN_POST_NORM_1,
+                LLM_TENSOR_FFN_POST_NORM_2,
+            };
         case LLM_ARCH_GEMMA_EMBEDDING:
             return {
                 LLM_TENSOR_TOKEN_EMBD,
@@ -1483,6 +1913,8 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_ATTN_Q_A_NORM,
                 LLM_TENSOR_ATTN_KV_A_NORM,
                 LLM_TENSOR_ATTN_Q,
+                LLM_TENSOR_ATTN_K,
+                LLM_TENSOR_ATTN_V,
                 LLM_TENSOR_ATTN_Q_A,
                 LLM_TENSOR_ATTN_Q_B,
                 LLM_TENSOR_ATTN_KV_A_MQA,
@@ -1550,6 +1982,12 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_FFN_DOWN,
                 LLM_TENSOR_ATTN_POST_NORM,
                 LLM_TENSOR_FFN_POST_NORM,
+                LLM_TENSOR_NEXTN_EH_PROJ,
+                LLM_TENSOR_NEXTN_EMBED_TOKENS,
+                LLM_TENSOR_NEXTN_ENORM,
+                LLM_TENSOR_NEXTN_HNORM,
+                LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,
+                LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,
             };
         case LLM_ARCH_GLM4_MOE:
             return {
@@ -1710,6 +2148,9 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 // MoE shared expert layer
                 LLM_TENSOR_FFN_DOWN_SHEXP,
                 LLM_TENSOR_FFN_UP_SHEXP,
+                // LatentMoE projections
+                LLM_TENSOR_FFN_LATENT_UP,
+                LLM_TENSOR_FFN_LATENT_DOWN,
             };
         case LLM_ARCH_EXAONE4:
             return {
@@ -2267,6 +2708,35 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_FFN_UP_EXPS,
                 LLM_TENSOR_FFN_EXP_PROBS_B,
             };
+        case LLM_ARCH_STEP35:
+            return {
+                LLM_TENSOR_TOKEN_EMBD,
+                LLM_TENSOR_OUTPUT_NORM,
+                LLM_TENSOR_OUTPUT,
+                LLM_TENSOR_ROPE_FREQS,
+                LLM_TENSOR_ROPE_FACTORS_LONG,
+                LLM_TENSOR_ROPE_FACTORS_SHORT,
+                LLM_TENSOR_ATTN_NORM,
+                LLM_TENSOR_ATTN_Q,
+                LLM_TENSOR_ATTN_Q_NORM,
+                LLM_TENSOR_ATTN_K,
+                LLM_TENSOR_ATTN_K_NORM,
+                LLM_TENSOR_ATTN_V,
+                LLM_TENSOR_ATTN_GATE,
+                LLM_TENSOR_ATTN_OUT,
+                LLM_TENSOR_FFN_NORM,
+                LLM_TENSOR_FFN_GATE,
+                LLM_TENSOR_FFN_DOWN,
+                LLM_TENSOR_FFN_UP,
+                LLM_TENSOR_FFN_GATE_INP,
+                LLM_TENSOR_FFN_GATE_EXPS,
+                LLM_TENSOR_FFN_DOWN_EXPS,
+                LLM_TENSOR_FFN_UP_EXPS,
+                LLM_TENSOR_FFN_GATE_SHEXP,
+                LLM_TENSOR_FFN_UP_SHEXP,
+                LLM_TENSOR_FFN_DOWN_SHEXP,
+                LLM_TENSOR_FFN_EXP_PROBS_B,
+            };
         case LLM_ARCH_GPTJ:
         case LLM_ARCH_UNKNOWN:
             return {
@@ -2288,6 +2758,233 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_FFN_GATE,
                 LLM_TENSOR_FFN_DOWN,
                 LLM_TENSOR_FFN_UP,
+            };
+        case LLM_ARCH_KIMI_LINEAR:
+            return {
+                LLM_TENSOR_TOKEN_EMBD,
+                LLM_TENSOR_OUTPUT_NORM,
+                LLM_TENSOR_OUTPUT,
+                LLM_TENSOR_ROPE_FREQS,
+                LLM_TENSOR_ATTN_NORM,
+                LLM_TENSOR_ATTN_Q,
+                LLM_TENSOR_ATTN_K,
+                LLM_TENSOR_ATTN_V,
+                LLM_TENSOR_ATTN_OUT,
+                LLM_TENSOR_FFN_NORM,
+                // Dense FFN (layer 0 only)
+                LLM_TENSOR_FFN_GATE,
+                LLM_TENSOR_FFN_DOWN,
+                LLM_TENSOR_FFN_UP,
+                // MoE FFN (layers 1+)
+                LLM_TENSOR_FFN_GATE_INP,
+                LLM_TENSOR_FFN_GATE_EXPS,
+                LLM_TENSOR_FFN_DOWN_EXPS,
+                LLM_TENSOR_FFN_UP_EXPS,
+                LLM_TENSOR_FFN_EXP_PROBS_B,
+                // Shared experts
+                LLM_TENSOR_FFN_GATE_SHEXP,
+                LLM_TENSOR_FFN_DOWN_SHEXP,
+                LLM_TENSOR_FFN_UP_SHEXP,
+                // KDA (using SSM_ enum prefix, keeping GGUF names for backward compat)
+                LLM_TENSOR_SSM_CONV1D_Q,
+                LLM_TENSOR_SSM_CONV1D_K,
+                LLM_TENSOR_SSM_CONV1D_V,
+                LLM_TENSOR_SSM_F_A,
+                LLM_TENSOR_SSM_F_B,
+                LLM_TENSOR_SSM_BETA,
+                LLM_TENSOR_SSM_A,
+                LLM_TENSOR_SSM_G_A,
+                LLM_TENSOR_SSM_G_B,
+                LLM_TENSOR_SSM_DT,
+                LLM_TENSOR_SSM_NORM,
+                // MLA
+                LLM_TENSOR_ATTN_Q_A,
+                LLM_TENSOR_ATTN_Q_B,
+                LLM_TENSOR_ATTN_Q_A_NORM,
+                LLM_TENSOR_ATTN_KV_A_MQA,
+                LLM_TENSOR_ATTN_KV_B,
+                LLM_TENSOR_ATTN_K_B,
+                LLM_TENSOR_ATTN_V_B,
+                LLM_TENSOR_ATTN_KV_A_NORM,
+            };
+        case LLM_ARCH_GLM_DSA:
+            return {
+                LLM_TENSOR_TOKEN_EMBD,
+                LLM_TENSOR_OUTPUT_NORM,
+                LLM_TENSOR_OUTPUT,
+                LLM_TENSOR_ATTN_NORM,
+                LLM_TENSOR_FFN_NORM,
+                // mHC (every layer)
+                LLM_TENSOR_HC_ATTN_FN,
+                LLM_TENSOR_HC_ATTN_BASE,
+                LLM_TENSOR_HC_ATTN_SCALE,
+                LLM_TENSOR_HC_FFN_FN,
+                LLM_TENSOR_HC_FFN_BASE,
+                LLM_TENSOR_HC_FFN_SCALE,
+                // KDA layers (names shared with kimi-linear)
+                LLM_TENSOR_ATTN_Q,
+                LLM_TENSOR_ATTN_K,
+                LLM_TENSOR_ATTN_V,
+                LLM_TENSOR_ATTN_OUT,
+                LLM_TENSOR_SSM_CONV1D_Q,
+                LLM_TENSOR_SSM_CONV1D_K,
+                LLM_TENSOR_SSM_CONV1D_V,
+                LLM_TENSOR_SSM_F_A,
+                LLM_TENSOR_SSM_F_B,
+                LLM_TENSOR_SSM_BETA,
+                LLM_TENSOR_SSM_A,
+                LLM_TENSOR_SSM_G_A,
+                LLM_TENSOR_SSM_G_B,
+                LLM_TENSOR_SSM_DT,
+                LLM_TENSOR_SSM_NORM,
+                // DSA layers: MLA
+                LLM_TENSOR_ATTN_Q_A,
+                LLM_TENSOR_ATTN_Q_B,
+                LLM_TENSOR_ATTN_Q_A_NORM,
+                LLM_TENSOR_ATTN_KV_A_MQA,
+                LLM_TENSOR_ATTN_KV_B,
+                LLM_TENSOR_ATTN_KV_A_NORM,
+                // DSA layers: indexer
+                LLM_TENSOR_INDEXER_ATTN_Q_B,
+                LLM_TENSOR_INDEXER_ATTN_K,
+                LLM_TENSOR_INDEXER_K_NORM,
+                LLM_TENSOR_INDEXER_PROJ,
+                LLM_TENSOR_INDEXER_KPOOL_APE,
+                LLM_TENSOR_INDEXER_KPOOL_GATE,
+                // dense FFN (layers 0-2)
+                LLM_TENSOR_FFN_GATE,
+                LLM_TENSOR_FFN_DOWN,
+                LLM_TENSOR_FFN_UP,
+                // MoE FFN (layers 3+)
+                LLM_TENSOR_FFN_GATE_INP,
+                LLM_TENSOR_FFN_GATE_EXPS,
+                LLM_TENSOR_FFN_DOWN_EXPS,
+                LLM_TENSOR_FFN_UP_EXPS,
+                LLM_TENSOR_FFN_EXP_PROBS_B,
+                LLM_TENSOR_FFN_GATE_SHEXP,
+                LLM_TENSOR_FFN_DOWN_SHEXP,
+                LLM_TENSOR_FFN_UP_SHEXP,
+                // MTP / NextN layer (blk.<n_layer - nextn>.*: a DSA block without mHC + these four)
+                LLM_TENSOR_NEXTN_EH_PROJ,
+                LLM_TENSOR_NEXTN_ENORM,
+                LLM_TENSOR_NEXTN_HNORM,
+                LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,
+            };
+        case LLM_ARCH_DEEPSEEK4:
+            return {
+                LLM_TENSOR_TOKEN_EMBD,
+                LLM_TENSOR_OUTPUT_NORM,
+                LLM_TENSOR_OUTPUT,
+                LLM_TENSOR_ATTN_NORM,
+                LLM_TENSOR_FFN_NORM,
+                LLM_TENSOR_HC_ATTN_FN,
+                LLM_TENSOR_HC_ATTN_BASE,
+                LLM_TENSOR_HC_ATTN_SCALE,
+                LLM_TENSOR_HC_FFN_FN,
+                LLM_TENSOR_HC_FFN_BASE,
+                LLM_TENSOR_HC_FFN_SCALE,
+                LLM_TENSOR_ATTN_Q_A,
+                LLM_TENSOR_ATTN_Q_A_NORM,
+                LLM_TENSOR_ATTN_Q_B,
+                LLM_TENSOR_FFN_GATE_INP,
+                LLM_TENSOR_FFN_EXP_PROBS_B,
+                LLM_TENSOR_FFN_GATE_EXPS,
+                LLM_TENSOR_FFN_DOWN_EXPS,
+                LLM_TENSOR_FFN_UP_EXPS,
+                LLM_TENSOR_FFN_GATE_SHEXP,
+                LLM_TENSOR_FFN_DOWN_SHEXP,
+                LLM_TENSOR_FFN_UP_SHEXP,
+                LLM_TENSOR_DSV4_ATTN_KV,
+                LLM_TENSOR_DSV4_ATTN_KV_NORM,
+                LLM_TENSOR_DSV4_ATTN_SINK,
+                LLM_TENSOR_DSV4_ATTN_O_A,
+                LLM_TENSOR_DSV4_ATTN_O_B,
+                LLM_TENSOR_DSV4_FFN_GATE_TID2EID,
+                LLM_TENSOR_DSV4_COMP_WKV,
+                LLM_TENSOR_DSV4_COMP_WGATE,
+                LLM_TENSOR_DSV4_COMP_APE,
+                LLM_TENSOR_DSV4_COMP_NORM,
+                LLM_TENSOR_DSV4_IDX_WQ_B,
+                LLM_TENSOR_DSV4_IDX_WEIGHTS_PROJ,
+                LLM_TENSOR_DSV4_IDX_WKV,
+                LLM_TENSOR_DSV4_IDX_WGATE,
+                LLM_TENSOR_DSV4_IDX_APE,
+                LLM_TENSOR_DSV4_IDX_NORM,
+                LLM_TENSOR_DSV4_HC_HEAD_FN,
+                LLM_TENSOR_DSV4_HC_HEAD_BASE,
+                LLM_TENSOR_DSV4_HC_HEAD_SCALE,
+                LLM_TENSOR_DSV4_DSPARK_MAIN_PROJ,
+                LLM_TENSOR_DSV4_DSPARK_MAIN_NORM,
+                LLM_TENSOR_DSV4_DSPARK_NORM,
+                LLM_TENSOR_DSV4_DSPARK_HC_HEAD_FN,
+                LLM_TENSOR_DSV4_DSPARK_HC_HEAD_BASE,
+                LLM_TENSOR_DSV4_DSPARK_HC_HEAD_SCALE,
+                LLM_TENSOR_DSV4_DSPARK_MARKOV_W1,
+                LLM_TENSOR_DSV4_DSPARK_MARKOV_W2,
+                LLM_TENSOR_DSV4_DSPARK_CONF_PROJ,
+            };
+        case LLM_ARCH_QWEN4EXP:
+            return {
+                // no OUTPUT_NORM / ATTN_NORM / ATTN_POST_NORM: the gated-residual blocks replace every layer norm
+                LLM_TENSOR_TOKEN_EMBD,
+                LLM_TENSOR_OUTPUT,
+                LLM_TENSOR_Q4X_HC_HEAD_NORM,
+                LLM_TENSOR_Q4X_HC_HEAD_DOWN,
+                LLM_TENSOR_Q4X_HC_HEAD_UP,
+                LLM_TENSOR_Q4X_HC_ATTN_NORM,
+                LLM_TENSOR_Q4X_HC_ATTN_DOWN,
+                LLM_TENSOR_Q4X_HC_ATTN_UP,
+                LLM_TENSOR_Q4X_HC_ATTN_INJECT,
+                LLM_TENSOR_Q4X_HC_FFN_NORM,
+                LLM_TENSOR_Q4X_HC_FFN_DOWN,
+                LLM_TENSOR_Q4X_HC_FFN_UP,
+                LLM_TENSOR_Q4X_HC_FFN_INJECT,
+                LLM_TENSOR_Q4X_ATTN_QKV_GATE,
+                LLM_TENSOR_Q4X_SSM_BETA_ALPHA,
+                LLM_TENSOR_Q4X_HC_ATTN_DOWN_INJECT,
+                LLM_TENSOR_Q4X_HC_FFN_DOWN_INJECT,
+                LLM_TENSOR_Q4X_IDX_Q_PROJ,
+                LLM_TENSOR_Q4X_IDX_K_PROJ,
+                LLM_TENSOR_Q4X_IDX_Q_NORM,
+                LLM_TENSOR_Q4X_PLE_KEY,
+                LLM_TENSOR_Q4X_PLE_VALUE,
+                LLM_TENSOR_Q4X_PLE_NORM_KEY,
+                LLM_TENSOR_Q4X_PLE_NORM_QUERY,
+                LLM_TENSOR_Q4X_PLE_NORM_CONV,
+                LLM_TENSOR_Q4X_PLE_CONV1D,
+                LLM_TENSOR_ATTN_Q,
+                LLM_TENSOR_ATTN_Q_NORM,
+                LLM_TENSOR_ATTN_K,
+                LLM_TENSOR_ATTN_K_NORM,
+                LLM_TENSOR_ATTN_V,
+                LLM_TENSOR_ATTN_OUT,
+                LLM_TENSOR_INDEXER_K_NORM,
+                LLM_TENSOR_ATTN_QKV,
+                LLM_TENSOR_ATTN_GATE,
+                LLM_TENSOR_SSM_A_NOSCAN,
+                LLM_TENSOR_SSM_CONV1D,
+                LLM_TENSOR_SSM_DT,
+                LLM_TENSOR_SSM_BETA,
+                LLM_TENSOR_SSM_ALPHA,
+                LLM_TENSOR_SSM_NORM,
+                LLM_TENSOR_SSM_OUT,
+                LLM_TENSOR_FFN_GATE_INP,
+                LLM_TENSOR_FFN_GATE_EXPS,
+                LLM_TENSOR_FFN_DOWN_EXPS,
+                LLM_TENSOR_FFN_UP_EXPS,
+                LLM_TENSOR_FFN_GATE_INP_SHEXP,
+                LLM_TENSOR_FFN_GATE_SHEXP,
+                LLM_TENSOR_FFN_DOWN_SHEXP,
+                LLM_TENSOR_FFN_UP_SHEXP,
+                LLM_TENSOR_PER_LAYER_TOKEN_EMBD,
+                LLM_TENSOR_NEXTN_EH_PROJ,
+                LLM_TENSOR_NEXTN_EMBED_TOKENS,
+                LLM_TENSOR_NEXTN_ENORM,
+                LLM_TENSOR_NEXTN_HNORM,
+                LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,
+                LLM_TENSOR_NEXTN_HC_HEAD_NORM,
+                LLM_TENSOR_NEXTN_HC_HEAD_DOWN,
+                LLM_TENSOR_NEXTN_HC_HEAD_UP,
             };
         default:
             GGML_ABORT("unknown architecture for tensor mapping");
@@ -2333,6 +3030,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_FFN_DOWN_SHEXP,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_GATE_SHEXP,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_UP_SHEXP,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_FFN_LATENT_UP,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_FFN_LATENT_DOWN,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_Q_A,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_Q_B,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_KV_A_MQA,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
@@ -2364,6 +3063,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_SSM_X,                      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_SSM_DT,                     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_SSM_OUT,                    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_SSM_ALPHA,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_SSM_BETA_ALPHA,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_TIME_MIX_W1,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_TIME_MIX_W2,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
@@ -2392,6 +3092,15 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_SSM_C_NORM,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_SSM_D,                      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_SSM_NORM,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    // Kimi KDA - Conv tensors are 4D [d_conv, 1, d_inner, 1], reshaped to 2D at runtime
+    {LLM_TENSOR_SSM_CONV1D_Q,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_SSM_CONV1D_K,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_SSM_CONV1D_V,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_SSM_F_A,                    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_SSM_F_B,                    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_SSM_BETA,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_SSM_G_A,                    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_SSM_G_B,                    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_TIME_MIX_LERP_X,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_TIME_MIX_LN,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_CHANNEL_MIX_LERP_K,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
@@ -2415,11 +3124,15 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_ATTN_OUT_NORM,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_ATTN_POST_NORM,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_FFN_NORM,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_FFN_PRE_NORM_2,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_FFN_POST_NORM_1,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_FFN_POST_NORM_2,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_FFN_POST_NORM,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_FFN_NORM_EXPS,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_ATTN_Q_NORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_ATTN_K_NORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_LAYER_OUT_NORM,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_LAYER_OUT_SCALE,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_ATTN_Q_A_NORM,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_ATTN_KV_A_NORM,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_ATTN_SUB_NORM,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
@@ -2433,6 +3146,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_ENC_ATTN_REL_B,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
     {LLM_TENSOR_FFN_DOWN_EXPS,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_FFN_GATE_EXPS,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+    {LLM_TENSOR_FFN_GATE_UP_EXPS,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_FFN_UP_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_FFN_DOWN_CHEXPS,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_FFN_GATE_CHEXPS,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
@@ -2481,14 +3195,91 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_VISEXP_FFN_GATE,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_VISEXP_FFN_DOWN,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_VISEXP_FFN_UP,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
-    // NextN/MTP tensors are currently ignored (reserved for future MTP support)
-    // These tensors only exist in the last layer(s) and are treated as output tensors
-    {LLM_TENSOR_NEXTN_EH_PROJ,              {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
-    {LLM_TENSOR_NEXTN_EMBED_TOKENS,         {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_GET_ROWS}},
-    {LLM_TENSOR_NEXTN_ENORM,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_GET_ROWS}},
-    {LLM_TENSOR_NEXTN_HNORM,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
-    {LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,     {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
-    {LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,     {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
+    {LLM_TENSOR_NEXTN_EH_PROJ,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_NEXTN_EMBED_TOKENS,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_NEXTN_ENORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_NEXTN_HNORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_NEXTN_HC_HEAD_NORM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_NEXTN_HC_HEAD_DOWN,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_NEXTN_HC_HEAD_UP,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_ATTN_FN,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_ATTN_BASE,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_HC_ATTN_SCALE,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_HC_FFN_FN,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_FFN_BASE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_HC_FFN_SCALE,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_INDEXER_ATTN_Q_B,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_INDEXER_ATTN_K,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_INDEXER_K_NORM,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_INDEXER_PROJ,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_INDEXER_KPOOL_APE,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_INDEXER_KPOOL_GATE,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_ATTN_KV, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_ATTN_KV_NORM, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_DSV4_ATTN_SINK, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_DSV4_ATTN_O_A, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_ATTN_O_B, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_FFN_GATE_TID2EID, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_DSV4_COMP_WKV, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_COMP_WGATE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_COMP_APE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_DSV4_COMP_NORM, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_DSV4_IDX_WQ_B, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_IDX_WEIGHTS_PROJ, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_IDX_WKV, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_IDX_WGATE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_IDX_APE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_DSV4_IDX_NORM, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_DSV4_HC_HEAD_FN, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_HC_HEAD_BASE, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_ADD}},
+    {LLM_TENSOR_DSV4_HC_HEAD_SCALE, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
+    {LLM_TENSOR_DSV4_DSPARK_MAIN_PROJ, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_DSPARK_MAIN_NORM, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_DSV4_DSPARK_NORM, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_DSV4_DSPARK_HC_HEAD_FN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_DSPARK_HC_HEAD_BASE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_DSV4_DSPARK_HC_HEAD_SCALE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_DSV4_DSPARK_MARKOV_W1, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_DSPARK_MARKOV_W2, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DSV4_DSPARK_CONF_PROJ, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_HEAD_NORM, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
+    {LLM_TENSOR_Q4X_HC_HEAD_DOWN, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_HEAD_UP, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_ATTN_NORM, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_Q4X_HC_ATTN_DOWN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_ATTN_QKV_GATE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_SSM_BETA_ALPHA, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_ATTN_DOWN_INJECT, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_FFN_DOWN_INJECT, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_ATTN_UP, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_ATTN_INJECT, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_FFN_NORM, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_Q4X_HC_FFN_DOWN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_FFN_UP, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_HC_FFN_INJECT, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_IDX_Q_PROJ, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_IDX_K_PROJ, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_IDX_Q_NORM, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_Q4X_PLE_KEY, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_PLE_VALUE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_PLE_NORM_KEY, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_PLE_NORM_QUERY, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_Q4X_PLE_NORM_CONV, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_Q4X_PLE_CONV1D, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_EAGLE3_FC,                  {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_EAGLE3_ATTN_Q,              {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_EAGLE3_ATTN_K,              {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_EAGLE3_ATTN_V,              {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_EAGLE3_ATTN_OUTPUT,         {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_EAGLE3_FFN_GATE,            {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_EAGLE3_FFN_UP,              {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_EAGLE3_FFN_DOWN,            {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_EAGLE3_LM_HEAD,             {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_EAGLE3_ATTN_NORM,           {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
+    {LLM_TENSOR_EAGLE3_FFN_NORM,            {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
+    {LLM_TENSOR_EAGLE3_D2T,                 {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_GET_ROWS}},
 };
 
 LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
@@ -2562,6 +3353,10 @@ bool llm_arch_is_recurrent(const llm_arch & arch) {
     }
 }
 
+bool llm_arch_needs_exact_matmul(const llm_arch & arch) {
+    return arch == LLM_ARCH_QWEN4EXP;
+}
+
 bool llm_arch_is_hybrid(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_JAMBA:
@@ -2573,6 +3368,11 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
             return true;
         default:
             return false;
@@ -2589,4 +3389,123 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
         default:
             return false;
     }
+}
+
+bool llm_glm_dsa_layer_type_from_label(const std::string & label, llm_glm_dsa_layer_type & type) {
+    if (label == "deepseek_sparse_attention" || label == "indexed_attention") {
+        type = GLM_DSA_LAYER_DSA;
+        return true;
+    }
+    if (label == "linear_attention") {
+        type = GLM_DSA_LAYER_KDA;
+        return true;
+    }
+    return false;
+}
+
+bool llm_glm_dsa_hparams_from_gguf(const gguf_context * ctx, llm_glm_dsa_hparams & hp, std::string & err) {
+    const LLM_KV kv(LLM_ARCH_GLM_DSA);
+
+    auto get_u32 = [&](llm_kv key, uint32_t & out, bool required) {
+        const std::string name = kv(key);
+        const int64_t id = gguf_find_key(ctx, name.c_str());
+        if (id < 0) {
+            if (required) {
+                err = "missing required key " + name;
+            }
+            return !required;
+        }
+        if (gguf_get_kv_type(ctx, id) != GGUF_TYPE_UINT32) {
+            err = "key " + name + " must be uint32";
+            return false;
+        }
+        out = gguf_get_val_u32(ctx, id);
+        return true;
+    };
+    auto get_f32 = [&](llm_kv key, float & out) {
+        const std::string name = kv(key);
+        const int64_t id = gguf_find_key(ctx, name.c_str());
+        if (id < 0) {
+            err = "missing required key " + name;
+            return false;
+        }
+        if (gguf_get_kv_type(ctx, id) != GGUF_TYPE_FLOAT32) {
+            err = "key " + name + " must be float32";
+            return false;
+        }
+        out = gguf_get_val_f32(ctx, id);
+        return true;
+    };
+
+    if (!get_u32(LLM_KV_BLOCK_COUNT,                 hp.n_layer,             true) ||
+        !get_u32(LLM_KV_EMBEDDING_LENGTH,            hp.n_embd,              true) ||
+        !get_u32(LLM_KV_ATTENTION_HEAD_COUNT,        hp.n_head,              true) ||
+        !get_u32(LLM_KV_KDA_HEAD_DIM,                hp.n_embd_head_kda,     true) ||
+        !get_u32(LLM_KV_ATTENTION_INDEX_TOPK,        hp.index_topk,          true) ||
+        !get_u32(LLM_KV_MHC_HC_MULT,                 hp.hc_mult,             true) ||
+        !get_u32(LLM_KV_MHC_SINKHORN_ITERS,          hp.hc_sinkhorn_iters,   true) ||
+        !get_f32(LLM_KV_MHC_EPS,                     hp.hc_eps)                    ||
+        !get_u32(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hp.indexer_n_head,     true) ||
+        !get_u32(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hp.indexer_head_dim,   true) ||
+        !get_u32(LLM_KV_ATTENTION_INDEXER_POOL_SIZE, hp.indexer_pool_size,   true) ||
+        !get_u32(LLM_KV_EXPERT_COUNT,                hp.n_expert,            true) ||
+        !get_u32(LLM_KV_EXPERT_USED_COUNT,           hp.n_expert_used,       true) ||
+        !get_u32(LLM_KV_EXPERT_SHARED_COUNT,         hp.n_expert_shared,     true) ||
+        !get_f32(LLM_KV_EXPERT_WEIGHTS_SCALE,        hp.expert_weights_scale)      ||
+        !get_u32(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hp.n_layer_dense_lead,  true) ||
+        !get_u32(LLM_KV_ATTENTION_KV_LORA_RANK,      hp.n_lora_kv,           true) ||
+        !get_u32(LLM_KV_ATTENTION_Q_LORA_RANK,       hp.n_lora_q,            true) ||
+        !get_u32(LLM_KV_ATTENTION_KEY_LENGTH,        hp.n_embd_head_qk_nope, true) ||
+        !get_u32(LLM_KV_ATTENTION_VALUE_LENGTH,      hp.n_embd_head_v,       true) ||
+        !get_u32(LLM_KV_ROPE_DIMENSION_COUNT,        hp.n_embd_head_qk_rope, false)) {
+        return false;
+    }
+
+    hp.layer_types.assign(hp.n_layer, GLM_DSA_LAYER_KDA);
+
+    const std::string types_key = kv(LLM_KV_ATTENTION_LAYER_TYPES);
+    const int64_t types_id = gguf_find_key(ctx, types_key.c_str());
+    if (types_id >= 0) {
+        if (gguf_get_kv_type(ctx, types_id) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx, types_id) != GGUF_TYPE_STRING) {
+            err = types_key + " must be a string array";
+            return false;
+        }
+        const size_t n = gguf_get_arr_n(ctx, types_id);
+        if (n != hp.n_layer) {
+            err = types_key + " has " + std::to_string(n) + " entries, expected " + std::to_string(hp.n_layer);
+            return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const std::string label = gguf_get_arr_str(ctx, types_id, i);
+            if (!llm_glm_dsa_layer_type_from_label(label, hp.layer_types[i])) {
+                err = types_key + "[" + std::to_string(i) + "] has unknown layer type '" + label + "'";
+                return false;
+            }
+        }
+    } else {
+        // no key list: explicit stride rule, DSA where idx % 4 == 3 (3,7,...,43 for the released model),
+        // independent of leading_dense_block_count
+        for (uint32_t i = 3; i < hp.n_layer; i += 4) {
+            hp.layer_types[i] = GLM_DSA_LAYER_DSA;
+        }
+    }
+
+    // MTP / NextN layers (the last nextn_predict_layers of block_count): always a DSA attention block
+    if (!get_u32(LLM_KV_NEXTN_PREDICT_LAYERS, hp.n_nextn, false)) {
+        return false;
+    }
+    if (hp.n_nextn >= hp.n_layer) {
+        err = kv(LLM_KV_NEXTN_PREDICT_LAYERS) + " = " + std::to_string(hp.n_nextn) + " leaves no trunk layer (block_count " +
+            std::to_string(hp.n_layer) + ")";
+        return false;
+    }
+    for (uint32_t i = hp.n_layer - hp.n_nextn; i < hp.n_layer; ++i) {
+        hp.layer_types[i] = GLM_DSA_LAYER_DSA;
+    }
+
+    return true;
+}
+
+const char * llm_glm_dsa_graph_error() {
+    return "glm-dsa graph not implemented (DSA attention and mHC: Tasks 4-5)";
 }

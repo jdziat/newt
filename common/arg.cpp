@@ -58,6 +58,7 @@ static std::initializer_list<enum llama_example> mmproj_examples = {
     LLAMA_EXAMPLE_MTMD,
     LLAMA_EXAMPLE_SERVER,
     LLAMA_EXAMPLE_CLI,
+    LLAMA_EXAMPLE_FINETUNE,
 };
 
 static std::string read_file(const std::string & fname) {
@@ -398,6 +399,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
+    GGML_TYPE_TQ3_0,
 };
 
 static ggml_type kv_cache_type_from_str(const std::string & s) {
@@ -1301,7 +1303,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.kv_unified = value;
         }
-    ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH}));
+    ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL}));
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
@@ -1332,6 +1334,58 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                                    string_format("error: unknown value for --flash-attn: '%s'\n", value.c_str()));
                            }
                        }).set_env("LLAMA_ARG_FLASH_ATTN"));
+    add_opt(common_arg(
+        {"--attn-topk-global"}, "K",
+        string_format(
+            "Phase 0 oracle: top-k for global (non-SWA) attention layers (default: %d, 0 = disabled). "
+            "When K > 0, the global-layer attention path masks all but the K largest pre-softmax scores "
+            "per query to -inf before softmax. Forces explicit (non-FA) softmax on global layers; SWA "
+            "layers are unaffected. Top-K mask runs on CPU (Phase 0 only).",
+            params.attn_topk_global),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::runtime_error("error: --attn-topk-global must be >= 0\n");
+            }
+            params.attn_topk_global = value;
+        }
+    ).set_env("LLAMA_ARG_ATTN_TOPK_GLOBAL").set_examples({
+        LLAMA_EXAMPLE_CLI,
+        LLAMA_EXAMPLE_PERPLEXITY,
+        LLAMA_EXAMPLE_PASSKEY,
+        LLAMA_EXAMPLE_SERVER,
+    }));
+    add_opt(common_arg(
+        {"--attn-topk-ratio"}, "R",
+        string_format(
+            "adaptive top-K: K_eff = max(attn_topk_global, n_kv * R). "
+            "E.g. 0.125 keeps 12.5%%%% of KV at any context length (default: %.3f, 0 = disabled).",
+            params.attn_topk_ratio),
+        [](common_params & params, const std::string & value) {
+            params.attn_topk_ratio = std::stof(value);
+            if (params.attn_topk_ratio < 0.0f || params.attn_topk_ratio > 1.0f) {
+                throw std::runtime_error("error: --attn-topk-ratio must be in [0, 1]\n");
+            }
+        }
+    ).set_env("LLAMA_ARG_ATTN_TOPK_RATIO").set_examples({
+        LLAMA_EXAMPLE_CLI,
+        LLAMA_EXAMPLE_PERPLEXITY,
+        LLAMA_EXAMPLE_PASSKEY,
+        LLAMA_EXAMPLE_SERVER,
+    }));
+    add_opt(common_arg(
+        {"--sketch-weights"}, "FNAME",
+        "path to sketch attention projection weights (GGUF sidecar from sketch-train). "
+        "When provided with --attn-topk-global, uses learned sketch projections to select "
+        "top-K positions instead of the oracle (full KQ) approach.",
+        [](common_params & params, const std::string & value) {
+            params.sketch_weights = value;
+        }
+    ).set_examples({
+        LLAMA_EXAMPLE_CLI,
+        LLAMA_EXAMPLE_PERPLEXITY,
+        LLAMA_EXAMPLE_PASSKEY,
+        LLAMA_EXAMPLE_SERVER,
+    }));
     add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
@@ -1733,6 +1787,90 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else {
                 params.sampling.dry_sequence_breakers.emplace_back(value);
             }
+        }
+    ).set_sparam());
+    add_opt(common_arg(
+        {"--no-repeat-ngram-size"}, "N",
+        string_format("set n-gram size for hard repeat ban (default: %d, 0 = disabled)", params.sampling.no_repeat_ngram_size),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::runtime_error(string_format("error: invalid no-repeat-ngram-size = %d\n", value));
+            }
+            params.sampling.no_repeat_ngram_size = value;
+        }
+    ).set_sparam());
+    add_opt(common_arg(
+        {"--no-repeat-ngram-window"}, "N",
+        string_format("set lookback window for n-gram repeat ban (default: %d)", params.sampling.no_repeat_ngram_window),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::runtime_error(string_format("error: invalid no-repeat-ngram-window = %d\n", value));
+            }
+            params.sampling.no_repeat_ngram_window = value;
+        }
+    ).set_sparam());
+    add_opt(common_arg(
+        {"--eos-ramp-max-tokens"}, "N",
+        string_format("set token budget for EOS ramp sampler (default: %d, 0 = disabled)", params.sampling.eos_ramp_max_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::runtime_error(string_format("error: invalid eos-ramp-max-tokens = %d\n", value));
+            }
+            params.sampling.eos_ramp_max_tokens = value;
+        }
+    ).set_sparam());
+    add_opt(common_arg(
+        {"--eos-ramp-threshold"}, "N",
+        string_format("set EOS ramp start threshold as fraction of max tokens (default: %.2f)", (double)params.sampling.eos_ramp_threshold),
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v < 0.0f || v >= 1.0f) {
+                throw std::runtime_error(string_format("error: eos-ramp-threshold must be in [0.0, 1.0), got %.2f\n", v));
+            }
+            params.sampling.eos_ramp_threshold = v;
+        }
+    ).set_sparam());
+    add_opt(common_arg(
+        {"--eos-ramp-boost"}, "N",
+        string_format("set maximum EOS logit boost (default: %.1f)", (double)params.sampling.eos_ramp_boost),
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v < 0.0f) {
+                throw std::runtime_error(string_format("error: eos-ramp-boost must be >= 0.0, got %.2f\n", v));
+            }
+            params.sampling.eos_ramp_boost = v;
+        }
+    ).set_sparam());
+    add_opt(common_arg(
+        {"--eos-ramp-strategy"}, "N",
+        string_format("set EOS ramp strategy (0=FRACTION, 1=ENTROPY, 2=HYBRID; default: %d)", params.sampling.eos_ramp_strategy),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 2) {
+                throw std::runtime_error(string_format("error: eos-ramp-strategy must be 0, 1, or 2, got %d\n", value));
+            }
+            params.sampling.eos_ramp_strategy = value;
+        }
+    ).set_sparam());
+    add_opt(common_arg(
+        {"--eos-ramp-entropy-threshold"}, "N",
+        string_format("set entropy threshold for EOS ramp ENTROPY/HYBRID strategies (default: %.1f nats)", (double)params.sampling.eos_ramp_entropy_threshold),
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v <= 0.0f) {
+                throw std::runtime_error(string_format("error: eos-ramp-entropy-threshold must be > 0.0, got %.2f\n", v));
+            }
+            params.sampling.eos_ramp_entropy_threshold = v;
+        }
+    ).set_sparam());
+    add_opt(common_arg(
+        {"--eos-ramp-entropy-smoothing"}, "N",
+        string_format("set EMA smoothing factor for EOS ramp entropy (0.0=none, 0.9=heavy; default: %.1f)", (double)params.sampling.eos_ramp_entropy_smoothing),
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v < 0.0f || v > 0.99f) {
+                throw std::runtime_error(string_format("error: eos-ramp-entropy-smoothing must be in [0.0, 0.99], got %.2f\n", v));
+            }
+            params.sampling.eos_ramp_entropy_smoothing = v;
         }
     ).set_sparam());
     add_opt(common_arg(
@@ -2180,6 +2318,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.image_max_tokens = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_IMAGE_MAX_TOKENS"));
+    add_opt(common_arg(
+        {"--vision-lora"}, "FNAME",
+        "path to a vision LoRA adapter (GGUF file) for the multimodal projector",
+        [](common_params & params, const std::string & value) {
+            params.vision_lora = value;
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_VISION_LORA"));
     if (llama_supports_rpc()) {
         add_opt(common_arg(
             {"--rpc"}, "SERVERS",
@@ -2190,6 +2335,96 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         ).set_env("LLAMA_ARG_RPC"));
     }
+    // expert parallelism is a TRAINING layout (llama-finetune --ep): a server that loaded only a shard of the experts would route tokens to experts it does not hold
+    add_opt(common_arg(
+        {"--ep"}, "N",
+        "not supported by this program: expert parallelism is a training layout, use llama-finetune --ep N (docs/expert-parallel-training.md)",
+        [](common_params &, int) {
+            throw std::invalid_argument("--ep: expert parallelism is a training layout (llama-finetune --ep N); this program serves full models and refuses it");
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}));
+    // tensor parallelism
+    add_opt(common_arg(
+        {"--tp"}, "N",
+        "tensor parallelism over N ranks (glm-dsa, deepseek4; 1 = off). Rank 0 (this process) listens on --tp-listen-port; ranks 1..N-1 are llama-tp-worker processes",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 16) {
+                throw std::invalid_argument("--tp must be between 1 and 16");
+            }
+            params.tp_n_ranks = value;
+        }
+    ).set_env("LLAMA_ARG_TP"));
+    add_opt(common_arg(
+        {"--tp-rank"}, "R",
+        "this process's tensor-parallel rank (0 = hub / server)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--tp-rank must be >= 0");
+            }
+            params.tp_rank = value;
+        }
+    ).set_env("LLAMA_ARG_TP_RANK"));
+    add_opt(common_arg(
+        {"--tp-hub"}, "HOST:PORT",
+        "tensor-parallel workers: address of rank 0 (the hub)",
+        [](common_params & params, const std::string & value) {
+            params.tp_hub = value;
+        }
+    ).set_env("LLAMA_ARG_TP_HUB"));
+    add_opt(common_arg(
+        {"--tp-listen-port"}, "PORT",
+        "tensor-parallel hub: TCP port the workers connect to",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 65535) {
+                throw std::invalid_argument("--tp-listen-port must be 0..65535");
+            }
+            params.tp_listen_port = value;
+        }
+    ).set_env("LLAMA_ARG_TP_LISTEN_PORT"));
+    add_opt(common_arg(
+        {"--tp-shares"}, "a,b,c",
+        "tensor-parallel work share per rank, e.g. 0.4,0.3,0.3 (default: equal; give the slowest host the smallest share). Rank 0's value wins",
+        [](common_params & params, const std::string & value) {
+            params.tp_shares = tp_parse_shares(value);
+            if (params.tp_shares.empty()) {
+                throw std::invalid_argument("--tp-shares: expected a comma-separated list of positive numbers");
+            }
+        }
+    ).set_env("LLAMA_ARG_TP_SHARES"));
+    add_opt(common_arg(
+        {"--tp-wire"}, "f16|f32|q8|q8f32",
+        "tensor-parallel all-reduce payload: f32 (default, matches the single process at F32 noise), f16 (half the bytes), q8 (f16 for decode, "
+        "int8 + one F16 scale per 32 values from the leaves to the hub for prefill reductions of more than 8 tokens; the hub sums in F32 and "
+        "returns F16) or q8f32 (the same with the F32 decode wire). Must match on every rank",
+        [](common_params & params, const std::string & value) {
+            bool ok = false;
+            tp_parse_wire(value, &ok);
+            if (!ok) {
+                throw std::invalid_argument("--tp-wire must be f16, f32, q8 or q8f32");
+            }
+            params.tp_wire = value;
+        }
+    ).set_env("LLAMA_ARG_TP_WIRE"));
+    add_opt(common_arg(
+        {"--tp-timeout-ms"}, "N",
+        "tensor-parallel startup: how long to wait for the peers to connect and come up (default: 600000)",
+        [](common_params & params, int value) {
+            if (value < 1000) {
+                throw std::invalid_argument("--tp-timeout-ms must be at least 1000");
+            }
+            params.tp_timeout_ms = value;
+        }
+    ).set_env("LLAMA_ARG_TP_TIMEOUT_MS"));
+    add_opt(common_arg(
+        {"--tp-collective-timeout-ms"}, "N",
+        "tensor-parallel deadline of one all-reduce / command reply once running; a peer that stalls longer fails the whole group (default: 30000)",
+        [](common_params & params, int value) {
+            if (value < 100) {
+                throw std::invalid_argument("--tp-collective-timeout-ms must be at least 100");
+            }
+            params.tp_collective_timeout_ms = value;
+        }
+    ).set_env("LLAMA_ARG_TP_COLLECTIVE_TIMEOUT_MS"));
     add_opt(common_arg(
         {"--mlock"},
         "force system to keep model in RAM rather than swapping or compressing",
@@ -2200,9 +2435,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--mmap"},
         {"--no-mmap"},
-        string_format("whether to memory-map model. (if mmap disabled, slower load but may reduce pageouts if not using mlock) (default: %s)", params.use_mmap ? "enabled" : "disabled"),
+        string_format("whether to memory-map model. --mmap forces mmap on, --no-mmap forces it off; "
+                      "the default is auto (mmap unless a device such as an integrated GPU does not "
+                      "support it, where mmap would duplicate the model in unified memory) (default: %s)",
+                      params.use_mmap == LLAMA_MMAP_ON ? "on" : (params.use_mmap == LLAMA_MMAP_OFF ? "off" : "auto")),
         [](common_params & params, bool value) {
-            params.use_mmap = value;
+            // --mmap -> ON (force), --no-mmap -> OFF (force). Absent -> AUTO default kept.
+            params.use_mmap = value ? LLAMA_MMAP_ON : LLAMA_MMAP_OFF;
         }
     ).set_env("LLAMA_ARG_MMAP"));
     add_opt(common_arg(
@@ -2637,6 +2876,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_PASSKEY}));
     add_opt(common_arg(
+        {"--n-needles"}, "N",
+        string_format("number of passkeys to insert for multi-needle test (default: %d)", params.n_needles),
+        [](common_params & params, int value) {
+            params.n_needles = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PASSKEY}));
+    add_opt(common_arg(
         {"-o", "--output", "--output-file"}, "FNAME",
         string_format("output file (default: '%s')", params.out_file.c_str()),
         [](common_params & params, const std::string & value) {
@@ -2969,6 +3215,132 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--chronos-model"}, "PATH",
+        "path to Chronos-2 model (GGUF) for /v1/forecast time-series forecasting endpoints (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.chronos_model = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHRONOS_MODEL"));
+    add_opt(common_arg(
+        {"--chronos-backend"}, "NAME",
+        "compute backend for the Chronos-2 engine: cpu (default), auto, vulkan, cuda, rocm",
+        [](common_params & params, const std::string & value) {
+            params.chronos_backend = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHRONOS_BACKEND"));
+    add_opt(common_arg(
+        {"--db-connection"}, "URI",
+        "postgresql:// connection URI for the Chronos collections database (default: disabled, in-memory only)",
+        [](common_params & params, const std::string & value) {
+            params.db_connection = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_DB_CONNECTION"));
+    add_opt(common_arg(
+        {"--diffusion-model"}, "PATH",
+        "path to diffusion model (GGUF) for image generation endpoints (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.diffusion_model = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DIFFUSION_MODEL"));
+    add_opt(common_arg(
+        {"--video-model"}, "PATH",
+        "path to video diffusion model (GGUF) for video generation endpoints (default: uses --diffusion-model if not set)",
+        [](common_params & params, const std::string & value) {
+            params.video_model = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VIDEO_MODEL"));
+    add_opt(common_arg(
+        {"--video-prompt-enhancer-model"}, "PATH",
+        "path to the LTX-2.5 prompt-enhancer model (Gemma-4 E2B instruct GGUF). LTX-2.5 was trained on "
+        "150-220 word captions and ships a dedicated enhancer to produce them; without this the raw "
+        "prompt reaches the text encoder (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.video_prompt_enhancer_model = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VIDEO_PROMPT_ENHANCER_MODEL"));
+    add_opt(common_arg(
+        {"--video-prompt-enhancer-ngl"}, "N",
+        "number of layers of the prompt enhancer to offload to the GPU (default: 99)",
+        [](common_params & params, int value) {
+            params.video_prompt_enhancer_ngl = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VIDEO_PROMPT_ENHANCER_NGL"));
+    add_opt(common_arg(
+        {"--video-prompt-enhancer-words"}, "MIN:MAX",
+        "the caption word band the prompt enhancer is asked for and judged against, e.g. 150:220 "
+        "(the reference default) or 300:500. The upper bound is clamped to what the loaded video "
+        "model's text conditioning can carry, which is reported at load; measured on LTX-2.5, its "
+        "1024-row connector sequence holds about 900 words",
+        [](common_params & params, const std::string & value) {
+            const auto colon = value.find(':');
+            if (colon == std::string::npos) {
+                throw std::invalid_argument("expected MIN:MAX, e.g. 150:220");
+            }
+            const int lo = std::stoi(value.substr(0, colon));
+            const int hi = std::stoi(value.substr(colon + 1));
+            if (lo <= 0 || hi <= 0 || hi < lo) {
+                throw std::invalid_argument("expected MIN:MAX with 0 < MIN <= MAX");
+            }
+            params.video_prompt_enhancer_min_words = lo;
+            params.video_prompt_enhancer_max_words = hi;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VIDEO_PROMPT_ENHANCER_WORDS"));
+    add_opt(common_arg(
+        {"--no-video-prompt-enhance"},
+        "do not enhance prompts unless a request asks for it explicitly with \"enhance_prompt\": true "
+        "(default: enhance whenever --video-prompt-enhancer-model is configured)",
+        [](common_params & params) {
+            params.video_prompt_enhancer_default = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_NO_VIDEO_PROMPT_ENHANCE"));
+    add_opt(common_arg(
+        {"--image-artifacts-dir"}, "PATH",
+        "directory for durable generated images (default: cache/images/<port>; one server per directory)",
+        [](common_params & params, const std::string & value) { params.image_artifacts_dir = value; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_IMAGE_ARTIFACTS_DIR"));
+    add_opt(common_arg(
+        {"--diffusion-vocab"}, "PATH",
+        "path to vocab.json for CLIP tokenization in diffusion models (default: disabled, uses random embeddings)",
+        [](common_params & params, const std::string & value) {
+            params.diffusion_vocab = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DIFFUSION_VOCAB"));
+    add_opt(common_arg(
+        {"--diffusion-merges"}, "PATH",
+        "path to merges.txt for CLIP tokenization in diffusion models (default: disabled, uses random embeddings)",
+        [](common_params & params, const std::string & value) {
+            params.diffusion_merges = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DIFFUSION_MERGES"));
+    add_opt(common_arg(
+        {"--taesd-model"}, "PATH",
+        "path to TAESD model (GGUF) for fast preview decode during streaming generation (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.taesd_model = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TAESD_MODEL"));
+    add_opt(common_arg(
+        {"--vae-tiling"}, "N",
+        "enable VAE tiling with tile size N pixels for lower VRAM usage (default: 0 = disabled)",
+        [](common_params & params, int value) {
+            params.diffusion_vae_tile_size = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VAE_TILING"));
+    add_opt(common_arg(
+        {"--denoise-tiling"}, "N",
+        "enable MultiDiffusion tiled denoising with tile size N pixels (0 = disabled, 512 for SD1.5, 1024 for SDXL)",
+        [](common_params & params, int value) {
+            params.diffusion_denoise_tile_size = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DENOISE_TILING"));
+    add_opt(common_arg(
+        {"--cpu-offload"},
+        "offload diffusion components to CPU when not in use to reduce VRAM",
+        [](common_params & params) {
+            params.diffusion_cpu_offload = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CPU_OFFLOAD"));
+    add_opt(common_arg(
         {"--models-dir"}, "PATH",
         "directory containing models for the router server (default: disabled)",
         [](common_params & params, const std::string & value) {
@@ -2997,6 +3369,75 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.models_autoload = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_AUTOLOAD"));
+
+    // S3 storage configuration
+    add_opt(common_arg(
+        {"--s3-endpoint"}, "URL",
+        "S3-compatible endpoint URL (env: LLAMA_S3_ENDPOINT)",
+        [](common_params & params, const std::string & value) {
+            params.s3.endpoint = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_S3_ENDPOINT"));
+    add_opt(common_arg(
+        {"--s3-region"}, "REGION",
+        "S3 region (env: LLAMA_S3_REGION, default: garage)",
+        [](common_params & params, const std::string & value) {
+            params.s3.region = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_S3_REGION"));
+    add_opt(common_arg(
+        {"--s3-bucket"}, "BUCKET",
+        "S3 bucket name (env: LLAMA_S3_BUCKET)",
+        [](common_params & params, const std::string & value) {
+            params.s3.bucket = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_S3_BUCKET"));
+    add_opt(common_arg(
+        {"--s3-access-key"}, "KEY",
+        "S3 access key ID (env: LLAMA_S3_ACCESS_KEY)",
+        [](common_params & params, const std::string & value) {
+            params.s3.access_key = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_S3_ACCESS_KEY"));
+    add_opt(common_arg(
+        {"--s3-secret-key"}, "KEY",
+        "S3 secret access key (env: LLAMA_S3_SECRET_KEY)",
+        [](common_params & params, const std::string & value) {
+            params.s3.secret_key = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_S3_SECRET_KEY"));
+    add_opt(common_arg(
+        {"--s3-key-prefix"}, "PREFIX",
+        "S3 object key prefix (env: LLAMA_S3_KEY_PREFIX)",
+        [](common_params & params, const std::string & value) {
+            params.s3.key_prefix = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_S3_KEY_PREFIX"));
+    add_opt(common_arg(
+        {"--s3-cache-dir"}, "DIR",
+        "local S3 model cache directory (env: LLAMA_S3_CACHE_DIR)",
+        [](common_params & params, const std::string & value) {
+            params.s3.cache_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_S3_CACHE_DIR"));
+    add_opt(common_arg(
+        {"--s3-cache-size"}, "SIZE",
+        "max S3 cache size, e.g. 50G, 100M, 1T (env: LLAMA_S3_CACHE_SIZE, default: 50G)",
+        [](common_params & params, const std::string & value) {
+            std::string size_str = value;
+            int64_t multiplier = 1;
+            if (!size_str.empty()) {
+                char suffix = toupper(size_str.back());
+                if (suffix == 'T') multiplier = 1LL << 40;
+                else if (suffix == 'G') multiplier = 1LL << 30;
+                else if (suffix == 'M') multiplier = 1LL << 20;
+                else if (suffix == 'K') multiplier = 1LL << 10;
+                if (multiplier > 1) size_str.pop_back();
+            }
+            params.s3.cache_max_bytes = std::stoll(size_str) * multiplier;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_S3_CACHE_SIZE"));
+
     add_opt(common_arg(
         {"--jinja"},
         {"--no-jinja"},
@@ -3338,7 +3779,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.speculative.p_split = std::stof(value);
         }
-    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE}).set_env("LLAMA_ARG_DRAFT_P_SPLIT"));
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_DRAFT_P_SPLIT"));
     add_opt(common_arg(
         {"--draft-p-min"}, "P",
         string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.p_min),
@@ -3389,6 +3830,61 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MODEL_DRAFT"));
     add_opt(common_arg(
+        {"--lora-draft"}, "FNAME",
+        "path to LoRA adapter for draft model (can be specified multiple times)",
+        [](common_params & params, const std::string & value) {
+            for (const auto & item : parse_csv_row(value)) {
+                params.speculative.lora_adapters_dft.push_back({ item, 1.0, "", "", nullptr });
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--eagle3-model", "--model-eagle3"}, "FNAME",
+        "EAGLE3 speculative decoding head model, can be specified multiple times for cascade (default: unused)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.eagle3_model_paths.push_back(value);
+            params.speculative.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_EAGLE3_MODEL"));
+    add_opt(common_arg(
+        {"--eagle3-cascade-p"}, "P",
+        "minimum step-0 confidence to accept a cascade EAGLE3 head (default: 0.50)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.eagle3_cascade_p = std::stof(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--medusa-model", "--model-medusa"}, "FNAME",
+        "Medusa speculative decoding head model (default: unused)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.medusa_model_path = value;
+            params.speculative.type = COMMON_SPECULATIVE_TYPE_MEDUSA;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MEDUSA_MODEL"));
+    add_opt(common_arg(
+        {"--dflash-model", "--model-dflash"}, "FNAME",
+        "DFlash block diffusion speculative decoding model (default: unused)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.dflash_model_path = value;
+            params.speculative.type = COMMON_SPECULATIVE_TYPE_DFLASH;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_DFLASH_MODEL"));
+    add_opt(common_arg(
+        {"--dflash-steps"}, "N",
+        "DFlash diffusion steps per block (default: 1)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.dflash_n_steps = std::stoi(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--deagle-model", "--model-deagle"}, "FNAME",
+        "DEagle hybrid speculative decoding model (EAGLE3 features + block decoder) (default: unused)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.deagle_model_path = value;
+            params.speculative.type = COMMON_SPECULATIVE_TYPE_DEAGLE;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_DEAGLE_MODEL"));
+    add_opt(common_arg(
         {"--spec-replace"}, "TARGET", "DRAFT",
         "translate the string in TARGET into DRAFT if the draft model and main model are not compatible",
         [](common_params & params, const std::string & tgt, const std::string & dft) {
@@ -3396,7 +3892,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
-        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]",
+        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|eagle3|medusa|dflash|mtp|dspark]",
         string_format("type of speculative decoding to use when no draft model is provided (default: %s)\n",
             common_speculative_type_to_str(params.speculative.type).c_str()),
         [](common_params & params, const std::string & value) {
@@ -3412,11 +3908,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V;
             } else if (value == "ngram-mod") {
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
+            } else if (value == "eagle3") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
+            } else if (value == "medusa") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_MEDUSA;
+            } else if (value == "dflash") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DFLASH;
+            } else if (value == "dspark") {
+                // DeepSeek V4 Flash: the DSpark draft stages: --model-draft <stage-only GGUF (converter --mtp-only)> (required under --tp), or inside the main GGUF (converter --include-mtp)
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DSPARK;
+            } else if (value == "mtp") {
+                // built-in multi-token prediction; GLM-5.3: pass the MTP-only GGUF (convert_hf_to_gguf.py --mtp-only) with --model-draft
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_MTP;
             } else {
                 throw std::invalid_argument("unknown speculative decoding type without draft model");
             }
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--spec-ngram-size-n"}, "N",
         string_format("ngram size N for ngram-simple/ngram-map speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_size_n),
@@ -3435,16 +3943,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("ngram size M must be between 1 and 1024 inclusive");
             }
             params.speculative.ngram_size_m = value;
-        }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--spec-ngram-check-rate"}, "N",
-        string_format("ngram check rate for ngram-simple/ngram-map speculative decoding (default: %d)", params.speculative.ngram_check_rate),
-        [](common_params & params, int value) {
-            if (value < 1) {
-                throw std::invalid_argument("ngram check rate must be at least 1");
-            }
-            params.speculative.ngram_check_rate = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
@@ -3577,12 +4075,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int epochs) { params.lr.epochs = epochs; }
     ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
     add_opt(common_arg(
-        {"-opt", "--optimizer"}, "sgd|adamw", "adamw or sgd",
+        {"-opt", "--optimizer"}, "NAME", "adamw (default), sgd, sgdm, lion, adafactor, adamw8bit, adamw4bit, lion8bit or lion4bit (see docs/training-optimizers.md)",
         [](common_params & params, const std::string & name) {
             params.optimizer = common_opt_get_optimizer(name.c_str());
             if (params.optimizer == GGML_OPT_OPTIMIZER_TYPE_COUNT) {
-                throw std::invalid_argument("invalid --optimizer, valid options: adamw, sgd");
+                throw std::invalid_argument("invalid --optimizer, valid options: adamw, sgd, sgdm, lion, adafactor, adamw8bit, adamw4bit, lion8bit, lion4bit");
             }
+        }
+    ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
+    add_opt(common_arg(
+        {"--cautious"}, "enable cautious sign-alignment update masking (arXiv 2411.16085, 0 extra state bytes)",
+        [](common_params & params) { params.cautious = true; }
+    ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
+    add_opt(common_arg(
+        {"--gradient-checkpointing"},
+        "recompute intermediate activations during backward to save memory (default: false)",
+        [](common_params & params) {
+            params.gradient_checkpointing = true;
         }
     ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
     add_opt(common_arg(
@@ -3800,6 +4309,18 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "in server router mode, force-kill model instance after this many seconds of graceful shutdown",
         [](common_params &, int) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_STOP_TIMEOUT).set_preset_only());
+
+    args.push_back(common_arg(
+        {"auto-restart"},
+        "in server router mode, automatically restart model instance if it crashes",
+        [](common_params &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_AUTO_RESTART).set_preset_only());
+
+    args.push_back(common_arg(
+        {"max-restarts"}, "N",
+        "in server router mode, maximum number of consecutive auto-restarts before giving up (default: 3)",
+        [](common_params &, int) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_MAX_RESTARTS).set_preset_only());
 
     // args.push_back(common_arg(
     //     {"pin"},

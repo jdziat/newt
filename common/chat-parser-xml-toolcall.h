@@ -42,4 +42,4 @@ std::string make_gbnf_excluding(std::vector<std::string> forbids);
  * form.scope_start and form.scope_end can be empty.
  * Requires data.format for model-specific hacks.
  */
-void build_grammar_xml_tool_call(common_chat_params & data, const nlohmann::ordered_json & tools, const struct xml_tool_call_format & form);
+void build_grammar_xml_tool_call(common_chat_params & data, const nlohmann::ordered_json & tools, const struct xml_tool_call_format & form, bool parallel = false);

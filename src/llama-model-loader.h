@@ -5,6 +5,7 @@
 #include "llama-impl.h"
 #include "llama-arch.h"
 #include "llama-mmap.h"
+#include "llama-tp-shard.h"
 
 #include "ggml-cpp.h"
 
@@ -31,6 +32,7 @@ struct llama_model_loader {
 
         ggml_tensor * tensor;
 
+        // file == nullptr: metadata-only (tensor-parallel worker), no bounds check against a file
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
             if (tensor_idx < 0) {
@@ -38,7 +40,7 @@ struct llama_model_loader {
             }
 
             offs = gguf_get_data_offset(gguf_ctx) + gguf_get_tensor_offset(gguf_ctx, tensor_idx);
-            if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size()) {
+            if (offs + ggml_nbytes(tensor) < offs || (file && offs + ggml_nbytes(tensor) > file->size())) {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
         }
@@ -69,7 +71,8 @@ struct llama_model_loader {
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
 
-    bool use_mmap = false;
+    bool use_mmap = false;      // resolved: whether mmap is actually used for this load
+    int8_t mmap_mode = LLAMA_MMAP_OFF; // requested llama_mmap_mode (AUTO/OFF/ON); load_tensors resolves AUTO
     bool use_direct_io = false;
     bool check_tensors;
     bool no_alloc;
@@ -90,6 +93,25 @@ struct llama_model_loader {
     std::string arch_name;
     LLM_KV      llm_kv    = LLM_KV(LLM_ARCH_UNKNOWN);
 
+    // Tensor parallelism (null = single process, byte-identical to the unsharded loader). Set BEFORE the
+    // first create_tensor. With TP on, create_tensor still validates against the FULL shape but creates the
+    // rank's SHARD; load_all_data/load_data_for read only the shard through the read path (never mmap
+    // direct-map); with tp->comm and tp->stream_to_workers (rank 0) every other rank's shard is streamed to
+    // that rank as it is read. Callers must also keep use_mmap off (load_tensors does).
+    tp_shard_context * tp = nullptr;
+    struct tp_entry {
+        std::string plan_name; // name the shard was planned under (a duplicated token_embd plans as output.weight)
+        tp_shard    shard;
+    };
+    std::unordered_map<const ggml_tensor *, tp_entry> tp_tensors; // created tensor -> its shard
+    bool tp_active() const { return tp && tp->enabled; }
+    // Sends the end-of-stream marker to every worker (no-op unless streaming). False on a comm failure.
+    bool tp_stream_done();
+    // Worker (tp->recv_from_hub): receives every tensor rank 0 streams, by name, straight into this rank's tensors; validates the
+    // name and the byte count against the shard plan, requires the end marker and that nothing is missing. Throws with a message
+    // naming tensor and rank. Call once, after all load_all_data calls (the creation order of the contexts differs per rank).
+    void tp_recv_all();
+
     size_t size_done = 0;
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
@@ -97,12 +119,16 @@ struct llama_model_loader {
     llama_model_loader(
         const std::string & fname,
         std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
-        bool use_mmap,
+        int8_t mmap_mode,                  // llama_mmap_mode: AUTO/OFF/ON (legacy bool false/true == OFF/ON)
         bool use_direct_io,
         bool check_tensors,
         bool no_alloc,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        // Tensor-parallel worker (R7): the GGUF header [0, data_offset) held in memory replaces the file. No file is opened
+        // (files holds one null entry so tensor indices keep their meaning), the tensors are filled from rank 0 over the tp comm.
+        const void * meta_blob = nullptr,
+        size_t       meta_size = 0);
 
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type
@@ -151,6 +177,8 @@ struct llama_model_loader {
 
     struct ggml_tensor * create_tensor(struct ggml_context * ctx, const std::string & name, const std::initializer_list<int64_t> & ne, int flags = 0);
 
+    // a row slice [row0, row0 + n_rows) of a fused weight already created with create_tensor (not a file tensor, so not counted)
+    struct ggml_tensor * create_row_view(struct ggml_context * ctx, struct ggml_tensor * fused, const std::string & name, int64_t row0, int64_t n_rows);
     struct ggml_tensor * create_tensor_as_view(struct ggml_context * ctx, struct ggml_tensor * base, const std::string & name, const std::initializer_list<int64_t> & ne, size_t offset, bool required = true);
 
     void done_getting_tensors() const;
@@ -173,4 +201,9 @@ struct llama_model_loader {
     std::string ftype_name() const;
 
     void print_info() const;
+
+private:
+    const tp_entry * tp_entry_of(const ggml_tensor * cur) const;
+    void load_tp_shard(ggml_tensor * cur, const llama_tensor_weight & w, const tp_shard & sh, std::vector<uint8_t> & scratch) const;
+    void tp_stream_one(const ggml_tensor * cur, const llama_tensor_weight & w) const;
 };

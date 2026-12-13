@@ -305,7 +305,10 @@ static bool common_pull_file(httplib::Client & cli,
     );
 
     if (!res) {
-        LOG_ERR("%s: error during download. Status: %d\n", __func__, res ? res->status : -1);
+        LOG_ERR("%s: download failed: %s (status: %d)\n",
+                __func__,
+                httplib::to_string(res.error()).c_str(),
+                res ? res->status : -1);
         return false;
     }
 
@@ -353,7 +356,7 @@ static int common_download_file_single_online(const std::string        & url,
                 LOG_INF("%s: Using cached file (HEAD failed): %s\n", __func__, path.c_str());
                 return 304; // 304 Not Modified - fake cached response
             }
-            return head->status; // cannot use cached file, return raw status code
+            return head ? head->status : -1; // cannot use cached file, return raw status code
             // TODO: maybe retry only on certain codes
         }
 

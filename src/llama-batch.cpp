@@ -1,5 +1,7 @@
 #include "llama-batch.h"
 
+#include <cstdlib>
+
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-memory.h"
@@ -514,10 +516,18 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential)
 
     llama_seq_id last_seq_id = -1;
 
+    // BISECTION KNOB (multi-slot debugging): LLAMA_UBATCH_MAX_SEQS = N caps the sequences of an equal-split ubatch (1 = every ubatch is one sequence,
+    // the graph of a solo run, while the server keeps its slots, cells, checkpoints and timing). Unset / 0 = no cap (production).
+    static const uint32_t max_seqs = getenv("LLAMA_UBATCH_MAX_SEQS") ? (uint32_t) atoi(getenv("LLAMA_UBATCH_MAX_SEQS")) : 0;
+
     // determine the non-overlapping sequence sets participating in this ubatch
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
         if (used[i]) {
             continue;
+        }
+
+        if (max_seqs > 0 && cur_seq_set.size() >= max_seqs) {
+            break;
         }
 
         bool add = true;
@@ -606,6 +616,55 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential)
     }
 
     return ubatch_add(idxs, n_seqs, true);
+}
+
+llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t max_seqs) {
+    // the unused tokens of each sequence in batch order, sequences in the order of their first unused token
+    std::vector<llama_seq_id> order;
+    std::unordered_map<llama_seq_id, idx_vec_t> per_seq;
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (used[i]) {
+            continue;
+        }
+        if (batch.n_seq_id[i] != 1) {
+            LLAMA_LOG_ERROR("%s: the ragged split needs exactly one sequence id per token (token %d has %d)\n", __func__, i, batch.n_seq_id[i]);
+            return {};
+        }
+        const llama_seq_id s = batch.seq_id[i][0];
+        auto it = per_seq.find(s);
+        if (it == per_seq.end()) {
+            order.push_back(s);
+            it = per_seq.emplace(s, idx_vec_t()).first;
+        }
+        it->second.push_back(i);
+    }
+
+    if (order.empty()) {
+        return {};
+    }
+
+    std::vector<int32_t> idxs;
+    uint32_t budget = n_ubatch;
+    uint32_t n_seqs = 0;
+
+    for (const llama_seq_id s : order) {
+        if (budget == 0 || n_seqs >= max_seqs) {
+            break;
+        }
+        const auto & v = per_seq[s];
+        const uint32_t take = std::min<uint32_t>(budget, (uint32_t) v.size());
+        for (uint32_t k = 0; k < take; ++k) {
+            idxs.push_back(v[k]);
+            used[v[k]] = true;
+            ++n_used;
+        }
+        budget -= take;
+        ++n_seqs;
+    }
+
+    // like split_simple: nothing is equal-sized, so every token counts as its own sequence set (ubatch_add needs n_tokens % n_seqs == 0); consumers read the per-token seq ids
+    return ubatch_add(idxs, idxs.size(), false);
 }
 
 llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {

@@ -15,6 +15,10 @@ struct llama_kv_cell_ext {
     llama_pos x = 0;
     llama_pos y = 0;
 
+    // token id + 1 of the cell (0 = unknown: an embeddings-only batch, or a cell restored from a state file); the qwen4exp n-gram
+    // hash reads the predecessors of a token from here
+    int32_t tok1 = 0;
+
     // return true if the current 2D spatial position is greater than other
     bool is_2d_gt(llama_pos ox, llama_pos oy) const {
         return (y > oy) || (y == oy && x > ox);

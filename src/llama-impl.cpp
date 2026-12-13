@@ -40,12 +40,13 @@ static void llama_log_internal_v(ggml_log_level level, const char * format, va_l
     va_copy(args_copy, args);
     char buffer[128];
     int len = vsnprintf(buffer, 128, format, args);
-    if (len < 128) {
+    if (len >= 0 && len < 128) {
         g_logger_state.log_callback(level, buffer, g_logger_state.log_callback_user_data);
     } else {
-        char * buffer2 = new char[len + 1];
-        vsnprintf(buffer2, len + 1, format, args_copy);
-        buffer2[len] = 0;
+        const int needed = len >= 0 ? len : 255;
+        char * buffer2 = new char[needed + 1];
+        vsnprintf(buffer2, needed + 1, format, args_copy);
+        buffer2[needed] = 0;
         g_logger_state.log_callback(level, buffer2, g_logger_state.log_callback_user_data);
         delete[] buffer2;
     }

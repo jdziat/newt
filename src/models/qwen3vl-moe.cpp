@@ -122,6 +122,11 @@ llm_build_qwen3vlmoe::llm_build_qwen3vlmoe(const llama_model & model, const llm_
 
     cur = inpL;
 
+    // Save the pre-norm last hidden state (see qwen3vl.cpp: Qwen-Image-2.1
+    // consumes the final-norm INPUT, not its output).
+    cb(cur, "result_embd_raw", -1);
+    res->t_embd_raw = cur;
+
     cur = build_norm(cur,
             model.output_norm, NULL,
             LLM_NORM_RMS, -1);
@@ -137,4 +142,3 @@ llm_build_qwen3vlmoe::llm_build_qwen3vlmoe(const llama_model & model, const llm_
 
     ggml_build_forward_expand(gf, cur);
 }
-

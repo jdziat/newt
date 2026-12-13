@@ -1,4 +1,13 @@
 #include "llama-model.h"
+#ifdef __linux__
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+#endif
+#include "llama-ep.h"
+#include "llama-tp-ops.h"
+#include "llama-tp-cmd.h"
 
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -8,6 +17,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-dsv4.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
@@ -125,10 +135,13 @@ const char * llm_type_name(llm_type type) {
         case LLM_TYPE_21B_A3B:       return "21B.A3B";
         case LLM_TYPE_30B_A3B:       return "30B.A3B";
         case LLM_TYPE_31B_A3_5B:     return "31B.A3.5B";
+        case LLM_TYPE_35B_A3B:       return "35B.A3B";
+        case LLM_TYPE_48B_A3B:       return "48B.A3B";
         case LLM_TYPE_80B_A3B:       return "80B.A3B";
         case LLM_TYPE_100B_A6B:      return "100B.A6B";
         case LLM_TYPE_102B_A12B:     return "102B.A12B";
         case LLM_TYPE_106B_A12B:     return "106B.A12B";
+        case LLM_TYPE_196B_A11B:     return "196B.A11B";
         case LLM_TYPE_230B_A10B:     return "230B.A10B";
         case LLM_TYPE_235B_A22B:     return "235B.A22B";
         case LLM_TYPE_300B_A47B:     return "300B.A47B";
@@ -473,6 +486,12 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+    if (buf_shortcut) {
+        ggml_backend_buffer_free(buf_shortcut);
+    }
+    if (ctx_shortcut) {
+        ggml_free(ctx_shortcut);
+    }
 }
 
 void llama_model::load_stats(llama_model_loader & ml) {
@@ -510,6 +529,16 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         return;
     }
 
+    // glm-dsa: validate its keys first so a missing key is reported by name, before the generic
+    // expert-count asserts below can abort
+    llm_glm_dsa_hparams dsa;
+    if (arch == LLM_ARCH_GLM_DSA) {
+        std::string err;
+        if (!llm_glm_dsa_hparams_from_gguf(ctx, dsa, err)) {
+            throw std::runtime_error("glm-dsa: " + err);
+        }
+    }
+
     ml.get_key(LLM_KV_CONTEXT_LENGTH,          hparams.n_ctx_train);
     ml.get_key(LLM_KV_EMBEDDING_LENGTH,        hparams.n_embd);
     ml.get_key(LLM_KV_EMBEDDING_LENGTH_OUT,    hparams.n_embd_out_impl, false);
@@ -520,13 +549,23 @@ void llama_model::load_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_GROUP_USED_COUNT, hparams.n_group_used,    false);
 
     if (arch == LLM_ARCH_WAVTOKENIZER_DEC) {
-        ml.get_key(LLM_KV_FEATURES_LENGTH, hparams.n_embd_features);
+        ml.get_key(LLM_KV_FEATURES_LENGTH,  hparams.n_embd);
+        ml.get_key(LLM_KV_EMBEDDING_LENGTH, hparams.n_embd_out_impl);
 
         ml.get_key(LLM_KV_POSNET_EMBEDDING_LENGTH, hparams.posnet.n_embd);
         ml.get_key(LLM_KV_POSNET_BLOCK_COUNT,      hparams.posnet.n_layer);
 
         ml.get_key(LLM_KV_CONVNEXT_EMBEDDING_LENGTH, hparams.convnext.n_embd);
         ml.get_key(LLM_KV_CONVNEXT_BLOCK_COUNT,      hparams.convnext.n_layer);
+    }
+
+    // TurboQuant: check for Hadamard rotation flag in quantization metadata
+    {
+        const int kid = gguf_find_key(ml.meta.get(), "general.quantization.hadamard");
+        if (kid >= 0 && gguf_get_val_bool(ml.meta.get(), kid)) {
+            hparams.hadamard = true;
+            LLAMA_LOG_INFO("%s: Hadamard rotation enabled (TurboQuant)\n", __func__);
+        }
     }
 
     GGML_ASSERT(hparams.n_expert <= LLAMA_MAX_EXPERTS);
@@ -551,6 +590,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         hparams.recurrent_layer_arr.begin(),
         hparams.recurrent_layer_arr.end(),
         llm_arch_is_recurrent(ml.get_arch()));
+    std::fill(hparams.dsa_layer_arr.begin(), hparams.dsa_layer_arr.end(), false);
 
     std::fill(hparams.rope_sections.begin(), hparams.rope_sections.end(), 0);
     std::fill(hparams.swa_layers.begin(), hparams.swa_layers.end(), 0);
@@ -559,6 +599,8 @@ void llama_model::load_hparams(llama_model_loader & ml) {
     std::fill(hparams.xielu_alpha_p.begin(), hparams.xielu_alpha_p.end(), 0.0f);
     std::fill(hparams.xielu_beta.begin(), hparams.xielu_beta.end(), 0.0f);
     std::fill(hparams.xielu_eps.begin(), hparams.xielu_eps.end(), 0.0f);
+    std::fill(hparams.swiglu_clamp_exp.begin(),   hparams.swiglu_clamp_exp.end(),   0.0f);
+    std::fill(hparams.swiglu_clamp_shexp.begin(), hparams.swiglu_clamp_shexp.end(), 0.0f);
 
     ml.get_key_or_arr(LLM_KV_FEED_FORWARD_LENGTH,  hparams.n_ff_arr,   hparams.n_layer, false);
     ml.get_key_or_arr(LLM_KV_ATTENTION_HEAD_COUNT, hparams.n_head_arr, hparams.n_layer, false);
@@ -1389,6 +1431,64 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_GEMMA4:
+            {
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+
+                // load SWA pattern from GGUF (per-layer array)
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+
+                // shared KV layers
+                {
+                    uint32_t shared_kv = 0;
+                    ml.get_key(LLM_KV_ATTENTION_SHARED_KV_LAYERS, shared_kv, false);
+                    if (shared_kv > 0) {
+                        hparams.n_layer_kv_from_start = (int32_t)hparams.n_layer - (int32_t)shared_kv;
+                    }
+                }
+
+                // SWA head dimensions (different from global attention layers)
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_SWA,   hparams.n_embd_head_k_swa, false);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, hparams.n_embd_head_v_swa, false);
+                ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT_SWA,  hparams.n_rot_swa, false);
+
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA,          hparams.rope_freq_base_train_swa, false);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+
+                // PLE embedding dimension
+                ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER_INP, hparams.n_embd_altup, false);
+
+                // MoE (for 26B variant)
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp, false);
+                ml.get_key(LLM_KV_EXPERT_COUNT,               hparams.n_expert, false);
+                ml.get_key(LLM_KV_EXPERT_USED_COUNT,          hparams.n_expert_used, false);
+
+                hparams.f_final_logit_softcapping = 0.0f;
+                ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
+
+                // attention scale: Gemma4 uses self.scaling = 1.0 (no pre-attn scaling)
+                hparams.f_attention_scale = 1.0f;
+
+                // NOTE: partial_rotary_factor=0.25 on global attention layers (128 of
+                // 512 dims rotated) is part of the HF Gemma-4 spec — see the
+                // rope_parameters.full_attention block in google/gemma-4-31B/config.json
+                // and TW-Eagle3's serving-stack audit.  Our converter currently writes
+                // rope.dimension_count = head_dim_k (the full 512), which is wrong.
+                // The rope_freqs tensor stored in the GGUF is sized for whatever the
+                // converter picked, so a pure runtime override here trips a tensor-shape
+                // assertion downstream.  Fix path: update convert_hf_to_gguf.py
+                // Gemma4Model.set_gguf_parameters to honour partial_rotary_factor and
+                // re-convert affected models.  See memory/gemma4-partial-rope-fix.md.
+
+                switch (hparams.n_layer) {
+                    case 35: type = LLM_TYPE_E2B; break;  // Gemma4 E2B
+                    case 42: type = LLM_TYPE_E4B; break;  // Gemma4 E4B
+                    case 30: type = LLM_TYPE_26B; break;  // Gemma4 26B MoE
+                    case 60: type = LLM_TYPE_31B; break;  // Gemma4 31B Dense
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_GEMMA_EMBEDDING:
             {
                 hparams.swa_type = LLAMA_SWA_TYPE_SYMMETRIC;
@@ -1696,15 +1796,11 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             } break;
         case LLM_ARCH_DEEPSEEK2:
             {
-                // lite variants include DeepSeek-V2-Lite, GigaChat3-10B-A1.8B
-                const bool is_lite = (hparams.n_layer == 27 || hparams.n_layer == 26);
-
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
                 ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead);
-                if (!is_lite) {
-                    ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK, hparams.n_lora_q);
-                }
-                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,     hparams.n_lora_kv);
+                // q_lora_rank and kv_lora_rank are optional: 0 = standard MHA (e.g. DeepSeek-OCR-2)
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,      hparams.n_lora_q,  false);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,     hparams.n_lora_kv, false);
                 ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   hparams.n_embd_head_k_mla_impl, false);
                 ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.n_embd_head_v_mla_impl, false);
                 ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
@@ -1777,7 +1873,13 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,    hparams.f_norm_rms_eps);
                 ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,           hparams.nextn_predict_layers, false);
+                if (hparams.nextn_predict_layers > 0) {
+                    hparams.n_layer_kv_from_start = hparams.n_layer - hparams.nextn_predict_layers;
+                }
                 switch (hparams.n_layer) {
+                    case 16: type = LLM_TYPE_0_5B; break;
+                    case 17: type = LLM_TYPE_0_5B; break;
                     case 40: type = LLM_TYPE_9B; break;
                     case 61: type = LLM_TYPE_32B; break;
                     default: type = LLM_TYPE_UNKNOWN;
@@ -2175,7 +2277,11 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             } break;
         case LLM_ARCH_ERNIE4_5:
         case LLM_ARCH_ERNIE4_5_MOE:
+        case LLM_ARCH_PADDLEOCR:
             {
+                // paddleocr need mrope_section
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
+
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
                 if (arch == LLM_ARCH_ERNIE4_5_MOE) {
                     ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp);
@@ -2399,12 +2505,228 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
 
                 // Mark recurrent layers (linear attention layers)
-                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
-                    hparams.recurrent_layer_arr[i] = ((i + 1) % 4 != 0); // TODO: extract the magic 4 from "full_attention_interval"
+                {
+                    uint32_t full_attn_interval = 4;
+                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = ((i + 1) % full_attn_interval != 0);
+                    }
                 }
 
                 switch (hparams.n_layer) {
                     case 48: type = LLM_TYPE_80B_A3B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_QWEN35:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+
+                // Load linear attention (gated delta net) parameters
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                GGML_ASSERT(hparams.nextn_predict_layers < hparams.n_layer && "nextn_predict_layers must be < n_layer");
+
+                const uint32_t n_main = hparams.n_layer - hparams.nextn_predict_layers;
+
+                // Mark recurrent layers (linear attention layers). NextN/MTP layers
+                // are appended after the main stack and are full-attention blocks.
+                {
+                    uint32_t full_attn_interval = 4;
+                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = (i < n_main) && ((i + 1) % full_attn_interval != 0);
+                    }
+                }
+
+                switch (n_main) {
+                    case 24: type = hparams.n_embd == 1024 ? LLM_TYPE_LARGE : LLM_TYPE_2B; break;
+                    case 32: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_9B; break;
+                    case 64: type = LLM_TYPE_27B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_QWEN35MOE:
+            {
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+
+                // Load linear attention (gated delta net) parameters
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                GGML_ASSERT(hparams.nextn_predict_layers < hparams.n_layer && "nextn_predict_layers must be < n_layer");
+
+                const uint32_t n_main = hparams.n_layer - hparams.nextn_predict_layers;
+
+                // Mark recurrent layers (linear attention layers). NextN/MTP layers
+                // are appended after the main stack and are full-attention blocks.
+                {
+                    uint32_t full_attn_interval = 4;
+                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = (i < n_main) && ((i + 1) % full_attn_interval != 0);
+                    }
+                }
+
+                switch (n_main) {
+                    case 28: type = LLM_TYPE_35B_A3B; break;
+                    case 40: type = LLM_TYPE_35B_A3B; break;
+                    case 48: type = LLM_TYPE_80B_A3B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_QWEN4EXP:
+            {
+                // Qwen3.8-Flash-Next, the keys written by llama.cpp PR #27742 (models/qwen4exp.cpp has the architecture)
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+                if (hparams.ssm_d_conv == 0 || hparams.ssm_d_state == 0 || hparams.ssm_dt_rank == 0 || hparams.ssm_n_group == 0 ||
+                    hparams.ssm_dt_rank % hparams.ssm_n_group != 0 || hparams.ssm_d_inner != hparams.ssm_d_state * hparams.ssm_dt_rank) {
+                    throw std::runtime_error("qwen4exp: inconsistent gated delta net sizes (ssm.*)");
+                }
+
+                ml.get_key(LLM_KV_Q4X_HC_COUNT,    hparams.hc_mult);
+                ml.get_key(LLM_KV_Q4X_HC_LOW_RANK, hparams.q4x_hc_low_rank);
+                if (hparams.hc_mult == 0 || hparams.q4x_hc_low_rank == 0) {
+                    throw std::runtime_error("qwen4exp: hyper_connection.count and hyper_connection.low_rank must be > 0");
+                }
+
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_dim);
+                ml.get_key(LLM_KV_Q4X_INDEXER_TOP_K,            hparams.q4x_idx_top_k);
+                std::fill(hparams.q4x_ratio.begin(), hparams.q4x_ratio.end(), 0u);
+                ml.get_key_or_arr(LLM_KV_Q4X_COMPRESS_RATIOS, hparams.q4x_ratio, hparams.n_layer, true);
+
+                {
+                    uint32_t full_attn_interval = 4;
+                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+                    if (full_attn_interval == 0) {
+                        throw std::runtime_error("qwen4exp: full_attention_interval must be > 0");
+                    }
+                    // NextN/MTP block(s) trail the trunk (block_count counts them): always full attention, dense (ratio 0)
+                    ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                    if (hparams.nextn_predict_layers >= hparams.n_layer) {
+                        throw std::runtime_error("qwen4exp: nextn_predict_layers must be less than block_count");
+                    }
+                    const uint32_t n_trunk = hparams.n_layer - hparams.nextn_predict_layers;
+                    // an MTP-only GGUF (the unsloth MTP head, or one from convert_hf_to_gguf.py --mtp-only): NextN block(s) present, trunk absent
+                    hparams.nextn_only = hparams.nextn_predict_layers > 0 && ml.get_weight("blk.0.hc_attn_norm.weight") == nullptr &&
+                        ml.get_weight(format("blk.%u.nextn.eh_proj.weight", hparams.n_layer - 1).c_str()) != nullptr;
+                    if (hparams.nextn_only) {
+                        // the head consumes and exports the wide hyper-connection residual: hc * n_embd floats per position
+                        hparams.n_embd_out_impl = hparams.hc_mult * hparams.n_embd;
+                    }
+                    // a GGUF holding the trunk and the NextN block (unsloth's): the trunk loads, the head is ignored (load it with --model-draft)
+                    if (hparams.nextn_predict_layers > 0 && !hparams.nextn_only) {
+                        LLAMA_LOG_WARN("%s: qwen4exp: the file also holds %u NextN block(s); they are ignored (load the head with --model-draft)\n", __func__, hparams.nextn_predict_layers);
+                        // the head's tensors are never created: take them out of the count the loader expects
+                        for (uint32_t k = n_trunk; k < hparams.n_layer; ++k) {
+                            const std::string pre = format("blk.%u.", k);
+                            for (auto & kv : ml.weights_map) {
+                                if (kv.first.compare(0, pre.size(), pre) == 0) { ml.n_tensors--; ml.size_data -= ggml_nbytes(kv.second.tensor); }
+                            }
+                        }
+                        hparams.n_layer -= hparams.nextn_predict_layers;
+                        hparams.nextn_predict_layers = 0;
+                    }
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = i < n_trunk && (i + 1) % full_attn_interval != 0;
+                        if (hparams.recurrent_layer_arr[i] && hparams.q4x_ratio[i] != 0) {
+                            throw std::runtime_error(format("qwen4exp: layer %u is a linear-attention layer but has compress ratio %u", i, hparams.q4x_ratio[i]));
+                        }
+                    }
+                }
+                if (hparams.indexer_n_head == 0 || hparams.indexer_head_dim == 0 || hparams.q4x_idx_top_k == 0) {
+                    throw std::runtime_error("qwen4exp: the QSA indexer keys (head_count, key_length, top_k) must be > 0");
+                }
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    // the selection keeps top_k / ratio whole blocks: a ratio above the budget would select none (a zero-width top-k)
+                    if (hparams.q4x_ratio[i] != 0 && hparams.q4x_idx_top_k / hparams.q4x_ratio[i] == 0) {
+                        throw std::runtime_error(format("qwen4exp: layer %u has compress ratio %u above the indexer top_k %u (no block would be selected)", i, hparams.q4x_ratio[i], hparams.q4x_idx_top_k));
+                    }
+                }
+
+                // PLE n-gram hash embedding: one layer, the 64-bit hash constants as uint64 arrays (read here: the generic array reader
+                // has no uint64 case)
+                hparams.q4x_ple_layer = -1;
+                const int kid_layers = gguf_find_key(ml.meta.get(), ml.llm_kv(LLM_KV_Q4X_PLE_LAYERS).c_str());
+                if (kid_layers >= 0) {
+                    std::vector<uint32_t> ple_layers;
+                    ml.get_arr(LLM_KV_Q4X_PLE_LAYERS, ple_layers, true);
+                    if (ple_layers.size() != 1 || ple_layers[0] >= hparams.n_layer || !hparams.recurrent_layer_arr[ple_layers[0]]) {
+                        throw std::runtime_error("qwen4exp: ple.layers must name exactly one linear-attention layer");
+                    }
+                    hparams.q4x_ple_layer = (int32_t) ple_layers[0];
+                    uint32_t eos = 0;
+                    ml.get_key(LLM_KV_Q4X_PLE_NGRAM_SIZE,         hparams.q4x_ple_ngram);
+                    ml.get_key(LLM_KV_Q4X_PLE_HEADS_PER_NGRAM,    hparams.q4x_ple_heads_per_ngram);
+                    ml.get_key(LLM_KV_Q4X_PLE_CONV_KERNEL,        hparams.q4x_ple_conv_kernel);
+                    ml.get_key(LLM_KV_Q4X_PLE_EOS_TOKEN_ID,       eos);
+                    ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER_INP, hparams.q4x_ple_head_dim);
+                    hparams.q4x_ple_eos = (int32_t) eos;
+                    uint32_t img = 0;
+                    hparams.q4x_ple_image_token = ml.get_key(LLM_KV_Q4X_PLE_IMAGE_TOKEN_ID, img, false) ? (int32_t) img : -1;
+                    uint32_t vid = 0;
+                    hparams.q4x_ple_video_token = ml.get_key(LLM_KV_Q4X_PLE_VIDEO_TOKEN_ID, vid, false) ? (int32_t) vid : -1;
+                    hparams.q4x_ple_n_heads = (hparams.q4x_ple_ngram - 1) * hparams.q4x_ple_heads_per_ngram;
+                    if (hparams.q4x_ple_ngram < 2 || hparams.q4x_ple_ngram > hparams.q4x_ple_mult.size() ||
+                        hparams.q4x_ple_n_heads == 0 || hparams.q4x_ple_n_heads > hparams.q4x_ple_offset.size() ||
+                        hparams.q4x_ple_head_dim == 0 || hparams.q4x_ple_conv_kernel == 0 ||
+                        hparams.q4x_ple_n_heads * hparams.q4x_ple_head_dim != hparams.n_embd) {
+                        throw std::runtime_error("qwen4exp: inconsistent PLE sizes (ple.ngram_size / heads_per_ngram / conv_kernel / "
+                                                 "embedding_length_per_layer_input)");
+                    }
+                    auto read_u64 = [&](enum llm_kv k, size_t n_expected) {
+                        const std::string key = ml.llm_kv(k);
+                        const int kid = gguf_find_key(ml.meta.get(), key.c_str());
+                        if (kid < 0 || gguf_get_kv_type(ml.meta.get(), kid) != GGUF_TYPE_ARRAY ||
+                            gguf_get_arr_type(ml.meta.get(), kid) != GGUF_TYPE_UINT64 || gguf_get_arr_n(ml.meta.get(), kid) != n_expected) {
+                            throw std::runtime_error(format("qwen4exp: %s must be a uint64 array of %zu values", key.c_str(), n_expected));
+                        }
+                        const uint64_t * d = (const uint64_t *) gguf_get_arr_data(ml.meta.get(), kid);
+                        return std::vector<uint64_t>(d, d + n_expected);
+                    };
+                    const auto mult  = read_u64(LLM_KV_Q4X_PLE_LAYER_MULTIPLIERS, hparams.q4x_ple_ngram);
+                    const auto offs  = read_u64(LLM_KV_Q4X_PLE_HEAD_OFFSETS,      hparams.q4x_ple_n_heads);
+                    const auto sizes = read_u64(LLM_KV_Q4X_PLE_HEAD_VOCAB_SIZES,  hparams.q4x_ple_n_heads);
+                    for (size_t j = 0; j < mult.size(); ++j) {
+                        hparams.q4x_ple_mult[j] = mult[j];
+                    }
+                    for (size_t h = 0; h < offs.size(); ++h) {
+                        // the row index of the gather is int32
+                        if (sizes[h] == 0 || offs[h] + sizes[h] > (uint64_t) INT32_MAX) {
+                            throw std::runtime_error(format("qwen4exp: PLE head %zu row range does not fit int32", h));
+                        }
+                        hparams.q4x_ple_offset[h] = (uint32_t) offs[h];
+                        hparams.q4x_ple_vocab[h]  = (uint32_t) sizes[h];
+                    }
+                }
+
+                switch (hparams.n_layer) {
+                    case 48: type = LLM_TYPE_80B_A3B; break; // closest existing label; the model is 180B total, about 3B active
+                    case 40: type = LLM_TYPE_35B_A3B; break; // Qwen4-35B-A3B (the n-gram table adds ~20B parameters on top)
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
@@ -2450,6 +2772,271 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_KIMI_LINEAR:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,    hparams.n_embd_head_k_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,  hparams.n_embd_head_v_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,      hparams.n_lora_kv);
+                ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT,        hparams.n_rot);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,             hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_KDA_HEAD_DIM,                hparams.n_embd_head_kda);
+
+                // MLA qk_rope_head_dim (for reference)
+                // qk_rope_head_dim = 64, qk_nope_head_dim = 128, qk_head_dim = 192
+
+                // Mark KDA layers as recurrent using n_head_kv pattern (like Jamba)
+                // Set n_head_kv = 0 for KDA layers (recurrent), n_head_kv = n_head for MLA layers (attention)
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = hparams.n_head_kv(i) == 0;  // KDA layers are recurrent
+                }
+
+                // MoE parameters - Kimi uses moe_intermediate_size = 1024
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func);
+
+                switch (hparams.n_layer) {
+                    case 27: type = LLM_TYPE_48B_A3B; break; // Kimi-Linear-48B-A3B
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_GLM_DSA:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,             hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,  hparams.n_ff_exp);
+
+                hparams.n_embd_head_kda    = dsa.n_embd_head_kda;
+                hparams.n_lora_kv          = dsa.n_lora_kv;
+                hparams.n_lora_q           = dsa.n_lora_q;
+                hparams.n_expert_shared    = dsa.n_expert_shared;
+                hparams.n_layer_dense_lead = dsa.n_layer_dense_lead;
+                hparams.expert_weights_scale = dsa.expert_weights_scale;
+                hparams.hc_mult            = dsa.hc_mult;
+                hparams.hc_sinkhorn_iters  = dsa.hc_sinkhorn_iters;
+                hparams.hc_eps             = dsa.hc_eps;
+                hparams.index_topk         = dsa.index_topk;
+                hparams.indexer_n_head     = dsa.indexer_n_head;
+                hparams.indexer_head_dim   = dsa.indexer_head_dim;
+                hparams.indexer_pool_size  = dsa.indexer_pool_size;
+                hparams.n_embd_head_qk_nope_dsa = dsa.n_embd_head_qk_nope;
+                hparams.nextn_predict_layers = dsa.n_nextn;
+                // MTP-only GGUF (convert_hf_to_gguf.py --mtp-only): NextN layer(s) present, trunk absent
+                hparams.nextn_only = dsa.n_nextn > 0 && ml.get_weight("blk.0.attn_norm.weight") == nullptr &&
+                    ml.get_weight(format("blk.%u.nextn.eh_proj.weight", hparams.n_layer - 1).c_str()) != nullptr;
+
+                // same convention as kimi-linear: KDA layers have n_head_kv == 0 and are recurrent
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    const bool is_dsa = dsa.layer_types[i] == GLM_DSA_LAYER_DSA;
+                    hparams.dsa_layer_arr[i]       = is_dsa;
+                    hparams.n_head_kv_arr[i]       = is_dsa ? hparams.n_head(i) : 0;
+                    hparams.recurrent_layer_arr[i] = !is_dsa;
+                }
+
+                type = LLM_TYPE_UNKNOWN;
+            } break;
+        case LLM_ARCH_DEEPSEEK4:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,  hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm);   // required: model.py always renormalises for sqrtsoftplus, a missing key must not silently mean "no"
+
+                ml.get_key(LLM_KV_DSV4_HC_MULT,             hparams.hc_mult);
+                ml.get_key(LLM_KV_DSV4_HC_SINKHORN_ITERS,   hparams.hc_sinkhorn_iters);
+                ml.get_key(LLM_KV_DSV4_HC_EPS,              hparams.hc_eps);
+                ml.get_key(LLM_KV_DSV4_SLIDING_WINDOW,      hparams.dsv4_window);
+                ml.get_key(LLM_KV_DSV4_O_GROUPS,            hparams.dsv4_o_groups);
+                ml.get_key(LLM_KV_DSV4_O_LORA_RANK,         hparams.dsv4_o_lora_rank);
+                ml.get_key(LLM_KV_DSV4_Q_LORA_RANK,         hparams.n_lora_q);
+                ml.get_key(LLM_KV_DSV4_N_HASH_LAYERS,       hparams.dsv4_n_hash_layers);
+                ml.get_key(LLM_KV_DSV4_SWIGLU_LIMIT,        hparams.dsv4_swiglu_limit);
+                ml.get_key(LLM_KV_DSV4_ROUTE_SCALE,         hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_DSV4_COMPRESS_ROPE_THETA, hparams.dsv4_compress_rope_theta);
+                ml.get_key(LLM_KV_DSV4_INDEXER_N_HEAD,      hparams.indexer_n_head);
+                ml.get_key(LLM_KV_DSV4_INDEXER_HEAD_DIM,    hparams.indexer_head_dim);
+                ml.get_key(LLM_KV_DSV4_INDEXER_TOP_K,       hparams.index_topk);
+                // head_dim and the RoPE width have NO usable default: n_embd / n_head is not the V4 head_dim (512 vs 64) and the generic
+                // n_rot default is the whole head. rope.dimension_count is qk_rope_head_dim (64), the rotated tail of every head.
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH,     hparams.n_embd_head_k);
+                ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT,     hparams.n_rot);
+                if (hparams.n_rot == 0 || hparams.n_rot >= hparams.n_embd_head_k || hparams.n_rot % 2 != 0) {
+                    throw std::runtime_error(format("deepseek4: rope.dimension_count %u must be even and smaller than the head dim %u",
+                        hparams.n_rot, hparams.n_embd_head_k));
+                }
+                // DSpark keys are optional (a GGUF converted from a checkpoint without the stages has none)
+                ml.get_key(LLM_KV_DSV4_DSPARK_BLOCK_SIZE,     hparams.dsv4_dspark_block_size,  false);
+                ml.get_key(LLM_KV_DSV4_DSPARK_NOISE_TOKEN_ID, hparams.dsv4_dspark_noise_token, false);
+                ml.get_key(LLM_KV_DSV4_DSPARK_MARKOV_RANK,    hparams.dsv4_dspark_markov_rank, false);
+                // `convert --mtp-only`: a stage-only draft GGUF. block_count is still the MAIN layer count (the stages are blk.<block_count + k>, the target ids are main
+                // layer ids) but the main layers 0..block_count-1, output_norm and the main hc_head are NOT in the file; the draft owns its norm / hc_head and shares the
+                // main model's embedding and head, which the file carries. Such a model drafts only: the main graph builders and the context refuse it.
+                ml.get_key(LLM_KV_DSV4_DSPARK_ONLY, hparams.dsv4_dspark_only, false);
+                {
+                    std::vector<uint32_t> targets;
+                    ml.get_arr(LLM_KV_DSV4_DSPARK_TARGET_LAYER_IDS, targets, false);
+                    if (targets.size() > hparams.dsv4_dspark_target_layers.size()) {
+                        throw std::runtime_error(format("deepseek4: dspark.target_layer_ids has %zu entries (max %zu)", targets.size(), hparams.dsv4_dspark_target_layers.size()));
+                    }
+                    hparams.dsv4_dspark_n_target = (uint32_t) targets.size();
+                    std::copy(targets.begin(), targets.end(), hparams.dsv4_dspark_target_layers.begin());
+                }
+
+                if (hparams.n_layer > LLAMA_MAX_LAYERS) {
+                    throw std::runtime_error(format("deepseek4: block_count %u exceeds the layer limit %d", hparams.n_layer, LLAMA_MAX_LAYERS));
+                }
+                if (hparams.n_expert == 0 || hparams.n_expert_used == 0) {
+                    throw std::runtime_error("deepseek4: expert_count and expert_used_count are required");
+                }
+                if (hparams.dsv4_o_groups == 0 || hparams.n_head() % hparams.dsv4_o_groups != 0) {
+                    throw std::runtime_error(format("deepseek4: o_groups %u must divide head_count %u", hparams.dsv4_o_groups, hparams.n_head()));
+                }
+                if (hparams.dsv4_n_hash_layers > hparams.n_layer) {
+                    throw std::runtime_error(format("deepseek4: n_hash_layers %u exceeds block_count %u", hparams.dsv4_n_hash_layers, hparams.n_layer));
+                }
+
+                // compress_ratios: one entry per main layer, then one per mtp / DSpark stage (46 entries for the 43-layer model)
+                std::vector<uint32_t> ratios;
+                ml.get_arr(LLM_KV_DSV4_COMPRESS_RATIOS, ratios);
+                if (ratios.size() < hparams.n_layer) {
+                    throw std::runtime_error(format("deepseek4: compress_ratios has %zu entries, need at least block_count = %u",
+                        ratios.size(), hparams.n_layer));
+                }
+                auto check_ratio = [&](size_t idx) {
+                    if (ratios[idx] != 0 && ratios[idx] != 4 && ratios[idx] != 128) {
+                        throw std::runtime_error(format("deepseek4: unsupported compress ratio %u at index %zu (expected 0, 4 or 128)", ratios[idx], idx));
+                    }
+                };
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    check_ratio(i);
+                    hparams.dsv4_compress_ratio[i] = ratios[i];
+                }
+
+                // layer subset written by `convert --layers`: which checkpoint layer each loaded layer is (diagnostics and the dump manifest only; the
+                // per-layer behaviour already follows compress_ratios and n_hash_layers, which the converter wrote for the subset)
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.dsv4_orig_layer[i] = i;
+                }
+                {
+                    std::vector<uint32_t> orig;
+                    if (ml.get_arr(LLM_KV_DSV4_ORIGINAL_LAYER_IDS, orig, false)) {
+                        if (orig.size() != hparams.n_layer) {
+                            throw std::runtime_error(format("deepseek4: original_layer_ids has %zu entries, block_count is %u", orig.size(), hparams.n_layer));
+                        }
+                        for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                            if (i > 0 && orig[i] <= orig[i - 1]) {
+                                throw std::runtime_error("deepseek4: original_layer_ids must be strictly ascending");
+                            }
+                            hparams.dsv4_orig_layer[i] = orig[i];
+                        }
+                        hparams.dsv4_is_subset = true;
+                    }
+                }
+
+                // YaRN of the compressed layers (model.py:482: factor 16, original context 65536, betas 32 / 1). The generic loader defaults
+                // (no scaling, n_ctx_orig = n_ctx_train, betas) would switch YaRN off silently, so a GGUF with compressed layers must carry the keys.
+                bool any_compressed = false;
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    any_compressed = any_compressed || hparams.dsv4_compress_ratio[i] != 0;
+                }
+                if (any_compressed) {
+                    float factor = 0.0f;
+                    if (!ml.get_key(LLM_KV_ROPE_SCALING_FACTOR, factor, false) || !(factor > 1.0f)) {
+                        throw std::runtime_error("deepseek4: compressed layers need the YaRN key deepseek4.rope.scaling.factor (> 1; 16 in the real model)");
+                    }
+                    uint32_t orig_ctx = 0;
+                    if (!ml.get_key(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN, orig_ctx, false) || orig_ctx == 0) {
+                        throw std::runtime_error("deepseek4: compressed layers need the YaRN key deepseek4.rope.scaling.original_context_length");
+                    }
+                    if (hparams.rope_scaling_type_train != LLAMA_ROPE_SCALING_TYPE_YARN) {
+                        throw std::runtime_error("deepseek4: deepseek4.rope.scaling.type must be yarn");
+                    }
+                    hparams.rope_freq_scale_train = 1.0f / factor;
+                    hparams.n_ctx_orig_yarn       = orig_ctx;
+                    ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, hparams.yarn_beta_fast);
+                    ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW, hparams.yarn_beta_slow);
+                }
+
+                // mtp / DSpark stage blocks blk.<n_layer + k> are loaded when present (as extra layers past n_layer), never required
+                hparams.dsv4_n_mtp = 0;
+                while (hparams.dsv4_n_mtp < hparams.dsv4_mtp_ratio.size() &&
+                        ml.get_weight(format("blk.%u.attn_norm.weight", hparams.n_layer + hparams.dsv4_n_mtp).c_str()) != nullptr) {
+                    const size_t idx = (size_t) hparams.n_layer + hparams.dsv4_n_mtp;
+                    if (idx >= ratios.size()) {
+                        throw std::runtime_error(format("deepseek4: blk.%zu is present but compress_ratios has only %zu entries", idx, ratios.size()));
+                    }
+                    check_ratio(idx);
+                    if (ratios[idx] != 0) {
+                        // model.py DSparkAttention: `assert self.compress_ratio == 0`; the stages attend to a sliding window of main KV rows plus their own block
+                        throw std::runtime_error(format("deepseek4: DSpark stage %u (blk.%zu) has compress ratio %u in compress_ratios[%zu]: the stages are window-only (ratio 0)",
+                            hparams.dsv4_n_mtp, idx, ratios[idx], idx));
+                    }
+                    hparams.dsv4_mtp_ratio[hparams.dsv4_n_mtp] = ratios[idx];
+                    hparams.dsv4_n_mtp++;
+                }
+                if (hparams.dsv4_dspark_only && hparams.dsv4_n_mtp == 0) {
+                    throw std::runtime_error(format("deepseek4: deepseek4.dspark.only is set but the GGUF has no DSpark stage block (blk.%u.attn_norm.weight)", hparams.n_layer));
+                }
+                if (hparams.dsv4_n_mtp > 0) {
+                    // the stage blocks are only meaningful together with the DSpark metadata they were trained with (model.py DSparkBlock): refuse a half-described draft
+                    const uint32_t n_t = hparams.dsv4_dspark_n_target;
+                    if (hparams.dsv4_dspark_block_size == 0) {
+                        throw std::runtime_error(format("deepseek4: the GGUF has %u DSpark stage block(s) but no deepseek4.dspark.block_size (> 0)", hparams.dsv4_n_mtp));
+                    }
+                    if (n_t == 0) {
+                        throw std::runtime_error(format("deepseek4: the GGUF has %u DSpark stage block(s) but no deepseek4.dspark.target_layer_ids", hparams.dsv4_n_mtp));
+                    }
+                    if (hparams.dsv4_dspark_markov_rank == 0) {
+                        throw std::runtime_error(format("deepseek4: the GGUF has %u DSpark stage block(s) but no deepseek4.dspark.markov_rank (> 0)", hparams.dsv4_n_mtp));
+                    }
+                    for (uint32_t i = 0; i < n_t; ++i) {
+                        const uint32_t t = hparams.dsv4_dspark_target_layers[i];
+                        if (t >= hparams.n_layer || (i > 0 && t <= hparams.dsv4_dspark_target_layers[i - 1])) {
+                            throw std::runtime_error(format("deepseek4: deepseek4.dspark.target_layer_ids[%u] = %u must be a main layer (< block_count %u) and the list strictly ascending",
+                                i, t, hparams.n_layer));
+                        }
+                    }
+                }
+
+                // one KV head of head_dim, no per-layer attention cache layout differences at the hparams level
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.n_head_kv_arr[i] = 1;
+                }
+
+                type = LLM_TYPE_UNKNOWN;
+            } break;
+        case LLM_ARCH_STEP35:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+
+                // MoE + SWA parameters
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
+
+                // Step35 uses sigmoid gating by default (if not set in GGUF)
+                if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+                }
+
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,  hparams.n_swa);
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA,        hparams.rope_freq_base_train_swa);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP,   hparams.swiglu_clamp_exp,   hparams.n_layer, false);
+                ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_SHEXP, hparams.swiglu_clamp_shexp, hparams.n_layer, false);
+
+                switch (hparams.n_layer) {
+                    case 45: type = LLM_TYPE_196B_A11B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
         default: throw std::runtime_error("unsupported model architecture");
     }
 
@@ -2468,6 +3055,108 @@ void llama_model::load_vocab(llama_model_loader & ml) {
     const auto kv = LLM_KV(arch);
 
     vocab.load(ml, kv);
+
+    // GGUFs written before the video key existed: the placeholder is the vocab entry of that name
+    if (arch == LLM_ARCH_QWEN4EXP && hparams.q4x_ple_layer >= 0 && hparams.q4x_ple_video_token < 0) {
+        const llama_token t = vocab.text_to_token("<|video_pad|>");
+        hparams.q4x_ple_video_token = t == LLAMA_TOKEN_NULL ? -1 : (int32_t) t;
+    }
+}
+
+void llama_model::tp_setup(const tp_model_config & cfg, tp_shard_context & tpc) {
+    if (arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP) {
+        throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4 and qwen4exp only (got ") + llm_arch_name(arch) + ")");
+    }
+    if (cfg.n_ranks < 1 || cfg.rank < 0 || cfg.rank >= cfg.n_ranks) {
+        throw std::runtime_error("tp: bad rank " + std::to_string(cfg.rank) + " of " + std::to_string(cfg.n_ranks));
+    }
+    if (cfg.n_ranks > 1 && (!cfg.comm || cfg.comm->rank() != cfg.rank || cfg.comm->n_ranks() != cfg.n_ranks)) {
+        throw std::runtime_error("tp: the communicator does not match rank " + std::to_string(cfg.rank) + " of " + std::to_string(cfg.n_ranks));
+    }
+    std::vector<double> shares = cfg.shares.empty() ? std::vector<double>((size_t) cfg.n_ranks, 1.0) : cfg.shares;
+    if ((int) shares.size() != cfg.n_ranks) {
+        throw std::runtime_error("tp: " + std::to_string(shares.size()) + " shares for " + std::to_string(cfg.n_ranks) + " ranks");
+    }
+    tpc.enabled = true;
+    tpc.rank    = cfg.rank;
+    tpc.n_ranks = cfg.n_ranks;
+    tpc.shares  = shares;
+    tpc.n_head  = (int) hparams.n_head();
+    // the graph's local head count comes from the same function the loader's shard plan uses
+    if (arch == LLM_ARCH_DEEPSEEK4) {
+        // grouped attention: heads are cut in whole o-groups, so the head, group and FF slices all come from the plan's own functions
+        tpc.n_group        = (int) hparams.dsv4_o_groups;
+        tpc.n_main_layers  = (int) hparams.n_layer; // the mtp / DSpark stages (blk.n_layer+) are not part of the TP trunk (v1)
+        if (cfg.n_ranks > 1) {
+            hparams.tp_n_head_local    = (uint32_t) tp_head_counts(tpc.n_head, cfg.n_ranks, shares, tpc.n_group)[cfg.rank];
+            hparams.tp_n_group_local   = (uint32_t) tp_group_counts(tpc.n_group, cfg.n_ranks, shares)[cfg.rank];
+            hparams.tp_n_ff_exp_local  = (uint32_t) tp_ff_counts(hparams.n_ff_exp, cfg.n_ranks, shares)[cfg.rank];
+            hparams.tp_n_ff_shexp_local = (uint32_t) tp_ff_counts((int64_t) hparams.n_ff_exp * hparams.n_expert_shared, cfg.n_ranks, shares)[cfg.rank];
+        }
+    } else if (arch == LLM_ARCH_QWEN4EXP) {
+        // the plan's geometry (llama-tp-shard.h, tp_q4x_geom): attention heads in kv groups, GDN by key head in the tiled v order,
+        // FF on the expert dim, vocab rows; the n-gram table and token_embd on rank 0
+        tp_q4x_geom & g = tpc.q4x;
+        g.n_head       = (int) hparams.n_head();
+        g.n_head_kv    = (int) hparams.n_head_kv();
+        g.head_dim     = (int) hparams.n_embd_head_k;
+        g.gdn_k_heads  = (int) hparams.ssm_n_group;
+        g.gdn_v_per_k  = hparams.ssm_n_group ? (int) (hparams.ssm_dt_rank / hparams.ssm_n_group) : 0;
+        g.gdn_head_dim = (int) hparams.ssm_d_state;
+        // TEST HOOK (test-qwen4exp-tp RED half): LLAMA_TP_TEST_Q4X_SHIFT=<k> shifts every rank's GDN key-head range; never set in production
+        if (const char * e = getenv("LLAMA_TP_TEST_Q4X_SHIFT")) {
+            g.test_shift_gdn = atoi(e);
+        }
+        tpc.has_q4x = true;
+        if (cfg.n_ranks > 1) {
+            hparams.tp_n_head_local     = (uint32_t) (tp_q4x_heads_per_group(g, cfg.n_ranks, shares)[cfg.rank] * g.n_head_kv);
+            hparams.tp_q4x_gdn_k_local  = (uint32_t) tp_q4x_gdn_k_counts(g, cfg.n_ranks, shares)[cfg.rank];
+            hparams.tp_n_ff_exp_local   = (uint32_t) tp_q4x_ff_counts(hparams.n_ff_exp, cfg.n_ranks, shares)[cfg.rank];
+            hparams.tp_n_ff_shexp_local = (uint32_t) tp_q4x_ff_counts(hparams.n_ff_shexp, cfg.n_ranks, shares)[cfg.rank];
+        }
+    } else {
+        hparams.tp_n_head_local = cfg.n_ranks > 1 ? (uint32_t) tp_head_counts(tpc.n_head, cfg.n_ranks, shares)[cfg.rank] : 0;
+    }
+    tp_state = std::make_shared<tp_graph_state>(cfg.comm, cfg.rank, cfg.n_ranks, shares, tpc.n_head);
+    tp_state->n_group = tpc.n_group; // every consumer of tp_head_counts (ckpt_heads) must pass it: deepseek4 counts are group-aligned
+    tp_state->has_q4x = tpc.has_q4x;
+    tp_state->q4x     = tpc.q4x;
+    if (cfg.n_ranks > 1) {
+        tp_state->cmd          = std::make_shared<tp_cmd_layer>();
+        tp_state->cmd->comm    = cfg.comm;
+        tp_state->cmd->rank    = cfg.rank;
+        tp_state->cmd->n_ranks = cfg.n_ranks;
+        tpc.comm               = cfg.comm;
+        tpc.stream_to_workers  = cfg.stream_to_workers && cfg.rank == 0;
+        tpc.recv_from_hub      = cfg.meta_blob != nullptr && cfg.rank != 0;
+        if (cfg.rank == 0 && cfg.meta_blob != nullptr) {
+            throw std::runtime_error("tp: rank 0 reads the GGUF itself (meta_blob is for workers)");
+        }
+    }
+}
+
+void llama_model::ep_setup(const ep_model_config & cfg, tp_shard_context & tpc) {
+    // deepseek4 builds its own MoE block (dsv4_moe), qwen4exp goes through llm_graph_context::build_moe_ffn (the model's ep state routes it to ep_moe_ffn)
+    if (arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP) {
+        throw std::runtime_error(std::string("expert parallelism supports deepseek4 and qwen4exp only (got ") + llm_arch_name(arch) + ")");
+    }
+    if (cfg.n_ranks < 1 || cfg.rank < 0 || cfg.rank >= cfg.n_ranks) {
+        throw std::runtime_error("ep: bad rank " + std::to_string(cfg.rank) + " of " + std::to_string(cfg.n_ranks));
+    }
+    if (hparams.n_expert < (uint32_t) cfg.n_ranks) {
+        throw std::runtime_error("ep: " + std::to_string(hparams.n_expert) + " experts cannot be split over " + std::to_string(cfg.n_ranks) + " ranks");
+    }
+    tpc.enabled        = true;
+    tpc.ep             = true;
+    tpc.ep_interleaved = cfg.interleaved;
+    tpc.map_frozen     = cfg.map_ple && arch == LLM_ARCH_QWEN4EXP;
+    tpc.rank           = cfg.rank;
+    tpc.n_ranks        = cfg.n_ranks;
+    ep_rank        = cfg.rank;
+    ep_n_ranks     = cfg.n_ranks;
+    ep_interleaved = cfg.interleaved;
+    // the state exists from the load on, UNATTACHED (no group yet): the context's scheduler reserve builds a graph before llama_ep_attach connects the group
+    ep = std::make_shared<ep_state>(ep_layout{ (int64_t) hparams.n_expert, cfg.n_ranks, cfg.rank, cfg.interleaved }, nullptr);
 }
 
 bool llama_model::load_tensors(llama_model_loader & ml) {
@@ -2480,8 +3169,48 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
     const bool use_mmap_buffer = true;
 
+    // Tensor parallelism: shards are read through the read path, so the file is never mapped
+    if (ml.tp_active()) {
+        if (!ml.tp->ep && arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP) {
+            throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4 and qwen4exp only (got ") + llm_arch_name(arch) + ")");
+        }
+        ml.use_mmap = false;
+        if (ml.tp->n_head <= 0) {
+            ml.tp->n_head = (int) hparams.n_head();
+        }
+        if (hparams.nextn_only) {
+            throw std::runtime_error("tensor parallelism cannot load an MTP-only GGUF (no trunk layers)");
+        }
+        if (arch == LLM_ARCH_GLM_DSA && hparams.nextn_predict_layers > 0) { // deepseek4: n_main_layers = n_layer was set by tp_setup (its stages are blk.n_layer+)
+            // v1 has no MTP under TP: the NextN layer(s) are excluded from the plan, never created, read or streamed
+            ml.tp->n_main_layers = (int) (hparams.n_layer - hparams.nextn_predict_layers);
+            LLAMA_LOG_WARN("%s: MTP head ignored under tensor parallelism (%u NextN layer(s) from blk.%d are not loaded)\n",
+                __func__, hparams.nextn_predict_layers, ml.tp->n_main_layers);
+        }
+    }
+
+    // Resolve AUTO load mode: keep mmap unless a device in the model's device list reports
+    // no mmap_support (integrated GPUs, where mmap merely duplicates the model in unified
+    // memory). This MUST run before the buft lists and init_mappings below — both read
+    // ml.use_mmap (the pinned-host-buffer avoidance at the tensor-placement step and the
+    // file mapping/prefetch). Explicit ON/OFF are never touched here.
+    if (ml.use_mmap && ml.mmap_mode == LLAMA_MMAP_AUTO) {
+        for (auto * dev : devices) {
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            if (!props.caps.mmap_support) {
+                ml.use_mmap = false;
+                break;
+            }
+        }
+    }
+
+    const char * mmap_status = ml.use_mmap ? "true" : "false";
+    if (ml.mmap_mode == LLAMA_MMAP_AUTO) {
+        mmap_status = ml.use_mmap ? "true (auto)" : "false (auto: device lacks mmap support)";
+    }
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s)\n",
-        __func__, ml.use_mmap ? "true" : "false", ml.use_direct_io ? "true" : "false");
+        __func__, mmap_status, ml.use_direct_io ? "true" : "false");
 
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
@@ -2553,6 +3282,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     for (int il = 0; il < n_layer; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
+    // deepseek4 mtp / DSpark stage blocks (blk.n_layer + k) share the device of the last main layer
+    for (uint32_t k = 0; k < hparams.dsv4_n_mtp; ++k) {
+        pimpl->dev_layer.push_back(pimpl->dev_layer[n_layer - 1]);
+    }
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer);
@@ -2561,6 +3294,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     int max_n_tensors = ml.n_tensors;
     max_n_tensors += 1;         // duplicated output tensor
     max_n_tensors += n_layer*2; // duplicated rope freq tensors
+    max_n_tensors += n_layer*8; // row views of unsloth's fused weights (qwen4exp: 4 fused tensors, 2 views each)
     const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
@@ -2570,6 +3304,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+    ggml_context_ptr mapped_ctx;   // EP: the frozen PLE table (see tp_shard_context::map_frozen); empty otherwise
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
@@ -2624,10 +3359,149 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         ggml_backend_buffer_type_t first_moved_from_buft = nullptr;
         ggml_backend_buffer_type_t first_moved_to_buft = nullptr;
 
+        // Buffer type for the factors of a LittleBit linear: the first buffer type of the layer's list that takes a plain
+        // F16 vector (the scales are consumed by GGML_OP_MUL-like ops). The CPU "extra" types (repack) only accept
+        // MUL_MAT weights and would corrupt the load, so the dense weight's own selection must not be used.
+        auto littlebit_buft = [&](const LLM_TN_IMPL & tn, ggml_tensor * l_meta) -> ggml_backend_buffer_type_t {
+            llm_tensor_info info;
+            try {
+                info = llm_tensor_info_for(tn.tensor);
+            } catch (const std::out_of_range &) {
+                throw std::runtime_error(format("missing tensor info mapping for %s", tn.str().c_str()));
+            }
+            buft_list_t * buft_list = nullptr;
+            switch (info.layer) {
+                case LLM_TENSOR_LAYER_INPUT:     buft_list = pimpl->dev_input.buft_list;             break;
+                case LLM_TENSOR_LAYER_OUTPUT:    buft_list = pimpl->dev_output.buft_list;            break;
+                case LLM_TENSOR_LAYER_REPEATING: buft_list = pimpl->dev_layer.at(tn.bid).buft_list;  break;
+                default: GGML_ABORT("invalid layer %d for tensor %s", info.layer, tn.str().c_str());
+            }
+            ggml_backend_buffer_type_t buft = select_weight_buft(hparams, l_meta, GGML_OP_MUL, *buft_list);
+            if (!buft) {
+                throw std::runtime_error(format("littlebit: no compatible buffer type for the factors of %s", tn.str().c_str()));
+            }
+            auto * buft_dev = ggml_backend_buft_get_device(buft);
+            if (ml.use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+                auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (!cpu_dev) {
+                    throw std::runtime_error("no CPU backend found");
+                }
+                buft = ggml_backend_dev_buffer_type(cpu_dev);
+            }
+            return buft;
+        };
+
+        // Creates the factor tensors of one LittleBit linear and returns the shape-only placeholder for the dense weight
+        // (null when the file has no factors for it). The placeholder lives in littlebit_ctx, which is never allocated:
+        // the graph builder only uses it as the key of the factor table (build_lora_mm), so the dense matrix costs nothing.
+        auto create_littlebit_linear = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) -> ggml_tensor * {
+            const std::string base = tn.str();
+            ggml_tensor * l_meta = ml.get_tensor_meta((base + ".lb.l").c_str());
+            if (!l_meta) {
+                return nullptr;
+            }
+            if (ne.size() != 2 && ne.size() != 3) {
+                throw std::runtime_error(format("littlebit: '%s' is neither a 2D linear nor a 3D expert stack", base.c_str()));
+            }
+            // expert stack (MoE): every factor tensor gets a trailing expert dimension, the placeholder is [d_in, d_out, n_expert]
+            const bool    stack    = ne.size() == 3;
+            const int64_t d_in     = *ne.begin(), d_out = *(ne.begin() + 1);
+            const int64_t n_expert = stack ? *(ne.begin() + 2) : 1;
+            ggml_backend_buffer_type_t buft = littlebit_buft(tn, l_meta);
+            ggml_context * ctx = ctx_for_buft(buft);
+
+            auto make_path = [&](const std::string & prefix, bool required, bool is_stack, llama_littlebit_path & p) {
+                const ggml_tensor * lm = ml.get_tensor_meta((prefix + ".l").c_str());
+                if (!lm) {
+                    if (required) {
+                        throw std::runtime_error(format("littlebit: missing tensor '%s.l'", prefix.c_str()));
+                    }
+                    return;
+                }
+                const int64_t r  = lm->ne[0];
+                const int64_t rb = (r + 7) / 8;
+                if (is_stack) {
+                    if (lm->ne[1] != n_expert || lm->ne[2] != 1) {
+                        throw std::runtime_error(format("littlebit: '%s.l' has %lld expert slices, the model has %lld experts",
+                                prefix.c_str(), (long long) lm->ne[1], (long long) n_expert));
+                    }
+                    p.u = ml.create_tensor(ctx, prefix + ".u_sign", { rb, d_out, n_expert }, 0);
+                    p.v = ml.create_tensor(ctx, prefix + ".v_sign", { rb, d_in,  n_expert }, 0);
+                    p.h = ml.create_tensor(ctx, prefix + ".h",      { d_out,     n_expert }, 0);
+                    p.g = ml.create_tensor(ctx, prefix + ".g",      { d_in,      n_expert }, 0);
+                    p.l = ml.create_tensor(ctx, prefix + ".l",      { r,         n_expert }, 0);
+                } else {
+                    p.u = ml.create_tensor(ctx, prefix + ".u_sign", { rb, d_out }, 0);
+                    p.v = ml.create_tensor(ctx, prefix + ".v_sign", { rb, d_in  }, 0);
+                    p.h = ml.create_tensor(ctx, prefix + ".h",      { d_out    }, 0);
+                    p.g = ml.create_tensor(ctx, prefix + ".g",      { d_in     }, 0);
+                    p.l = ml.create_tensor(ctx, prefix + ".l",      { r        }, 0);
+                }
+                if (p.u->type != GGML_TYPE_I8 || p.v->type != GGML_TYPE_I8 ||
+                    p.h->type != GGML_TYPE_F16 || p.g->type != GGML_TYPE_F16 || p.l->type != GGML_TYPE_F16) {
+                    throw std::runtime_error(format("littlebit: '%s' factors have the wrong types (want I8 signs, F16 scales)", prefix.c_str()));
+                }
+            };
+            llama_littlebit_linear lb;
+            make_path(base + ".lb", true, stack, lb.primary);
+            make_path(base + ".lb_res", false, stack, lb.residual);
+            if (stack) {
+                make_path(base + ".lb_shared", false, false, lb.shared);
+                if (lb.shared.u) {
+                    lb.shared_alpha = ml.create_tensor(ctx, base + ".lb_shared.alpha", { n_expert }, 0);
+                    if (lb.shared_alpha->type != GGML_TYPE_F32 && lb.shared_alpha->type != GGML_TYPE_F16) {
+                        throw std::runtime_error(format("littlebit: '%s.lb_shared.alpha' must be F32 or F16", base.c_str()));
+                    }
+                }
+            }
+            // activation precision of the student (W1Ax): optional key, absent = 16 (format.md, "Activation bits")
+            if (const int kid = gguf_find_key(ml.meta.get(), "littlebit.act_bits"); kid >= 0) {
+                const uint32_t ab = gguf_get_val_u32(ml.meta.get(), kid);
+                if (ab != 16 && ab != 8 && ab != 6 && ab != 4) {
+                    throw std::runtime_error(format("littlebit: littlebit.act_bits = %u is not one of 16, 8, 6, 4", ab));
+                }
+                if (stack && ab != 16) {
+                    throw std::runtime_error("littlebit: littlebit.act_bits < 16 is not supported for expert stacks (MoE)");
+                }
+                lb.act_bits = (int) ab;
+                // R1: int32 accumulation must not overflow for this linear (rows x max|q| < 2^31)
+                for (const auto * path : { &lb.primary, &lb.residual }) {
+                    if (path->u && path->v && !ggml_littlebit_act_overflow_ok(path->u->ne[0], path->v->ne[1], (int) ab)) {
+                        throw std::runtime_error(format("littlebit: '%s' is too large for the int32 accumulators at act bits %u", base.c_str(), ab));
+                    }
+                }
+            }
+
+            if (!littlebit_ctx) {
+                // room for every linear of every layer (attention, FFN and the MoE / shared-expert variants), no data
+                ggml_init_params ip = { ggml_tensor_overhead() * (size_t) (hparams.n_layer * 32 + 64), nullptr, /*no_alloc =*/ true };
+                littlebit_ctx.reset(ggml_init(ip));
+                GGML_ASSERT(littlebit_ctx);
+            }
+            ggml_tensor * ph = stack ? ggml_new_tensor_3d(littlebit_ctx.get(), GGML_TYPE_F16, d_in, d_out, n_expert)
+                                     : ggml_new_tensor_2d(littlebit_ctx.get(), GGML_TYPE_F16, d_in, d_out);
+            ggml_set_name(ph, base.c_str());
+            littlebit.emplace(ph, lb);
+            return ph;
+        };
+
+        // Which tensors base-weight ZeRO-3 may keep as a host mapping: the weights a full fine-tune trains (not the token embedding or the rope tables, which the trainer never
+        // trains), and only in the architectures whose graph builders read them through the model slots. Quantized tensors are frozen and stay on the device.
+        auto zero3_shard_eligible = [&](llm_tensor which, const ggml_tensor * t_meta, int duplicated) {
+            if (duplicated || (arch != LLM_ARCH_LLAMA && arch != LLM_ARCH_GRANITE)) { return false; }
+            if (which == LLM_TENSOR_TOKEN_EMBD || which == LLM_TENSOR_ROPE_FREQS || which == LLM_TENSOR_ROPE_FACTORS_LONG || which == LLM_TENSOR_ROPE_FACTORS_SHORT) { return false; }
+            return t_meta->type == GGML_TYPE_F32 || t_meta->type == GGML_TYPE_BF16 || t_meta->type == GGML_TYPE_F16;
+        };
+
+        ggml_context * last_ctx = nullptr;   // the context the latest create_tensor placed its tensor in (row views of a fused weight go there)
         auto create_tensor = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) -> ggml_tensor * {
             ggml_tensor * t_meta = ml.get_tensor_meta(tn.str().c_str());
 
             if (!t_meta) {
+                // LittleBit: the linear is stored as factors, "<name>.lb.*" (and "<name>.lb_res.*" for the residual path)
+                if (ggml_tensor * ph = create_littlebit_linear(tn, ne)) {
+                    return ph;
+                }
                 if (flags & TENSOR_NOT_REQUIRED) {
                     return nullptr;
                 }
@@ -2741,6 +3615,21 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 buft = ggml_backend_dev_buffer_type(cpu_dev);
             }
 
+            // shard-at-load (base-weight ZeRO-3, params.zero3_shard_load): a weight the trainer can train and that would live on a device stays a host mapping instead of
+            // being uploaded whole; the device that would have held it is remembered, and ggml_opt_zero_param uploads only this rank's slice of it there
+            ggml_backend_dev_t zero3_dev_of = nullptr;
+            if (params.zero3_shard_load && zero3_shard_eligible(tn_tensor, t_meta, flags & TENSOR_DUPLICATED)) {
+                ggml_backend_dev_t d = ggml_backend_buft_get_device(buft);
+                if (d && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    zero3_dev_of = d;
+                    auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                    if (!cpu_dev) {
+                        throw std::runtime_error("no CPU backend found");
+                    }
+                    buft = ggml_backend_dev_buffer_type(cpu_dev);
+                }
+            }
+
             if (buft != buft_list->front().second) {
                 n_moved_tensors++;
                 if (!first_moved_tensor) {
@@ -2751,6 +3640,14 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             }
 
             ggml_context * ctx = ctx_for_buft(buft);
+            // EP: the frozen PLE table lives in its own context that is never allocated: after the load its data is a view of a read-only file mapping
+            if (ml.tp_active() && ml.tp->map_frozen && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) {
+                if (!mapped_ctx) {
+                    ggml_init_params ip = { ggml_tensor_overhead() * 4 + 1024, nullptr, true };
+                    mapped_ctx.reset(ggml_init(ip));
+                }
+                ctx = mapped_ctx.get();
+            }
 
             // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
             if (flags & TENSOR_DUPLICATED) {
@@ -2759,10 +3656,15 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     return t;
                 }
             }
-            return ml.create_tensor(ctx, tn, ne, flags);
+            last_ctx = ctx;
+            ggml_tensor * created = ml.create_tensor(ctx, tn, ne, flags);
+            if (created && zero3_dev_of) {
+                zero3_dev[created] = zero3_dev_of;
+            }
+            return created;
         };
 
-        layers.resize(n_layer);
+        layers.resize(n_layer + (arch == LLM_ARCH_DEEPSEEK4 ? hparams.dsv4_n_mtp : 0));
 
         // TODO: move to a separate function
         const auto tn = LLM_TN(arch);
@@ -4246,6 +5148,94 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.laurel_post_norm     = create_tensor(tn(LLM_TENSOR_LAUREL_POST_NORM,    "weight", i), {n_embd}, 0);
                     }
                 } break;
+            case LLM_ARCH_GEMMA4:
+                {
+                    const int64_t n_embd_ple = hparams.n_embd_altup; // PLE dimension
+
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    // output
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (output == NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    // PLE (per-layer embeddings)
+                    if (n_embd_ple > 0) {
+                        tok_embd_per_layer = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), {n_embd_ple * n_layer, n_vocab}, TENSOR_NOT_REQUIRED);
+                        per_layer_model_proj = create_tensor(tn(LLM_TENSOR_PER_LAYER_MODEL_PROJ, "weight"), {n_embd, n_embd_ple * n_layer}, TENSOR_NOT_REQUIRED);
+                        per_layer_proj_norm  = create_tensor(tn(LLM_TENSOR_PER_LAYER_PROJ_NORM,  "weight"), {n_embd_ple}, TENSOR_NOT_REQUIRED);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+                        // use SWA head dims if this is a SWA layer and SWA dims are set
+                        const uint32_t hk = (hparams.is_swa(i) && hparams.n_embd_head_k_swa > 0) ? hparams.n_embd_head_k_swa : n_embd_head_k;
+                        const uint32_t hv = (hparams.is_swa(i) && hparams.n_embd_head_v_swa > 0) ? hparams.n_embd_head_v_swa : n_embd_head_v;
+
+                        // Q is always present
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, hk * n_head}, 0);
+
+                        // K/V projections. Own-KV layers (has_kv) require them. The
+                        // shared-KV layers (gemma4 shared_kv_layers — e.g. E4B layers
+                        // 24-41) reuse an earlier layer's KV in the graph (build_attn
+                        // branches on has_kv(i)), but some checkpoints (stock Gemma-4 E4B)
+                        // still carry per-layer wk/wv for those layers. Load them as
+                        // optional so the tensor count matches; they stay unused. Matches
+                        // upstream gemma4 (kv_flags = has_kv ? 0 : TENSOR_NOT_REQUIRED).
+                        const int kv_flags = hparams.has_kv(i) ? 0 : TENSOR_NOT_REQUIRED;
+                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, hk * hparams.n_head_kv(i)}, kv_flags);
+                        // V is optional — global layers may use tied K/V (V=K)
+                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, hv * hparams.n_head_kv(i)}, TENSOR_NOT_REQUIRED);
+
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {hk * n_head, n_embd}, 0);
+
+                        layer.attn_q_norm    = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM,    "weight", i), {hk}, TENSOR_NOT_REQUIRED);
+                        layer.attn_k_norm    = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM,    "weight", i), {hk}, TENSOR_NOT_REQUIRED);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, 0);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+                        // dense FFN (always present). Use per-layer n_ff: gemma4 E2B uses
+                        // a double-width MLP where later layers have 2x feed_forward_length
+                        // (n_ff_arr is non-uniform), so the scalar n_ff would mis-size them.
+                        const int64_t n_ff_i = hparams.n_ff(i);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff_i}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff_i}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_i,   n_embd}, TENSOR_NOT_REQUIRED);
+
+                        // MoE (for 26B variant)
+                        if (hparams.n_expert > 0) {
+                            layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, hparams.n_expert}, 0);
+                            layer.ffn_gate_inp_s   = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "scale",  i), {n_embd}, 0);
+                            layer.ffn_pre_norm_2   = create_tensor(tn(LLM_TENSOR_FFN_PRE_NORM_2,   "weight", i), {n_embd}, 0);
+                            layer.ffn_post_norm_1  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM_1,  "weight", i), {n_embd}, 0);
+                            layer.ffn_post_norm_2  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM_2,  "weight", i), {n_embd}, 0);
+                            layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2 * hparams.n_ff_exp, hparams.n_expert}, 0);
+                            layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {hparams.n_ff_exp, n_embd, hparams.n_expert}, 0);
+                            layer.ffn_down_exps_s  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "scale",  i), {hparams.n_expert}, 0);
+                        }
+
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
+
+                        // PLE per-layer tensors
+                        if (n_embd_ple > 0) {
+                            layer.per_layer_inp_gate  = create_tensor(tn(LLM_TENSOR_PER_LAYER_INP_GATE,  "weight", i), {n_embd, n_embd_ple}, TENSOR_NOT_REQUIRED);
+                            layer.per_layer_proj      = create_tensor(tn(LLM_TENSOR_PER_LAYER_PROJ,      "weight", i), {n_embd_ple, n_embd}, TENSOR_NOT_REQUIRED);
+                            layer.per_layer_post_norm = create_tensor(tn(LLM_TENSOR_PER_LAYER_POST_NORM, "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
+                        }
+
+                        // RoPE freq factors (global tensor shared by all layers)
+                        layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+
+                        // per-layer output scale
+                        layer.layer_out_scale = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), {1}, TENSOR_NOT_REQUIRED);
+                    }
+                } break;
             case LLM_ARCH_STARCODER2:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -4940,30 +5930,40 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         auto & layer = layers[i];
 
                         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
-                        if (q_lora_rank > 0) {
-                            layer.attn_q_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_A_NORM, "weight", i), {q_lora_rank}, 0);
-                        }
 
-                        layer.attn_kv_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), {kv_lora_rank}, 0);
+                        if (kv_lora_rank > 0) {
+                            // MLA attention path (DeepSeek-V2/V3)
+                            if (q_lora_rank > 0) {
+                                layer.attn_q_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_A_NORM, "weight", i), {q_lora_rank}, 0);
+                            }
 
-                        if (q_lora_rank > 0) {
-                            layer.wq_a = create_tensor(tn(LLM_TENSOR_ATTN_Q_A, "weight", i), {n_embd, q_lora_rank}, 0);
-                            layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q_B, "weight", i), {q_lora_rank, n_head * n_embd_head_k_mla}, 0);
+                            layer.attn_kv_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), {kv_lora_rank}, 0);
+
+                            if (q_lora_rank > 0) {
+                                layer.wq_a = create_tensor(tn(LLM_TENSOR_ATTN_Q_A, "weight", i), {n_embd, q_lora_rank}, 0);
+                                layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q_B, "weight", i), {q_lora_rank, n_head * n_embd_head_k_mla}, 0);
+                            } else {
+                                layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, n_head * n_embd_head_k_mla}, 0);
+                            }
+
+                            layer.wkv_a_mqa = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_MQA, "weight", i), {n_embd, kv_lora_rank + n_embd_head_qk_rope}, 0);
+
+                            // note: only old legacy GGUF files will have the unsplit wkv_b tensor in
+                            if (is_mla) {
+                                layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K_B, "weight", i), {n_embd_head_qk_nope, kv_lora_rank, n_head}, 0);
+                                layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V_B, "weight", i), {kv_lora_rank, n_embd_head_v_mla, n_head}, 0);
+                            } else {
+                                layer.wkv_b = create_tensor(tn(LLM_TENSOR_ATTN_KV_B, "weight", i), {kv_lora_rank, n_head * (n_embd_head_qk_nope + n_embd_head_v_mla)}, 0);
+                            }
+
+                            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * n_embd_head_v_mla, n_embd}, 0);
                         } else {
-                            layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, n_head * n_embd_head_k_mla}, 0);
+                            // Standard MHA path (DeepSeek-OCR-2 with use_mla=false)
+                            layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_head_kv * n_embd_head_k}, 0);
+                            layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_head_kv * n_embd_head_k}, 0);
+                            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_head_kv * n_embd_head_v}, 0);
+                            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head    * n_embd_head_v, n_embd}, 0);
                         }
-
-                        layer.wkv_a_mqa = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_MQA, "weight", i), {n_embd, kv_lora_rank + n_embd_head_qk_rope}, 0);
-
-                        // note: only old legacy GGUF files will have the unsplit wkv_b tensor in
-                        if (is_mla) {
-                            layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K_B, "weight", i), {n_embd_head_qk_nope, kv_lora_rank, n_head}, 0);
-                            layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V_B, "weight", i), {kv_lora_rank, n_embd_head_v_mla, n_head}, 0);
-                        } else {
-                            layer.wkv_b = create_tensor(tn(LLM_TENSOR_ATTN_KV_B, "weight", i), {kv_lora_rank, n_head * (n_embd_head_qk_nope + n_embd_head_v_mla)}, 0);
-                        }
-
-                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * n_embd_head_v_mla, n_embd}, 0);
 
                         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
 
@@ -5239,30 +6239,47 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     }
 
                     for (int i = 0; i < n_layer; ++i) {
-                        auto & layer = layers[i];
-
-                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
-                        layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", i), {n_embd, n_embd + 2*n_embd_gqa}, TENSOR_NOT_REQUIRED);
-                        layer.bqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "bias", i),   {n_embd + 2*n_embd_gqa}, TENSOR_NOT_REQUIRED);
-
-                        if (layer.wqkv == nullptr) {
-                            layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_k * n_head}, 0);
-                            layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd_k_gqa}, 0);
-                            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd_v_gqa}, 0);
-                            layer.bq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
-                            layer.bk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "bias", i), {n_embd_gqa}, TENSOR_NOT_REQUIRED);
-                            layer.bv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "bias", i), {n_embd_gqa}, TENSOR_NOT_REQUIRED);
+                        int flags = 0;
+                        if (hparams.nextn_predict_layers > 0
+                                && static_cast<uint32_t>(i) >= n_layer - hparams.nextn_predict_layers) {
+                            flags |= TENSOR_SKIP;
                         }
 
-                        layer.wo   = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+                        auto & layer = layers[i];
 
-                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, 0);
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, flags);
+                        layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", i), {n_embd, n_embd + 2*n_embd_gqa}, TENSOR_NOT_REQUIRED | flags);
+                        layer.bqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "bias", i),   {n_embd + 2*n_embd_gqa}, TENSOR_NOT_REQUIRED | flags);
 
-                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
-                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
-                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff * 2}, 0);
+                        if (layer.wqkv == nullptr) {
+                            layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_k * n_head}, flags);
+                            layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd_k_gqa}, flags);
+                            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd_v_gqa}, flags);
+                            layer.bq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "bias", i), {n_embd_head_k * n_head}, TENSOR_NOT_REQUIRED | flags);
+                            layer.bk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "bias", i), {n_embd_k_gqa}, TENSOR_NOT_REQUIRED | flags);
+                            layer.bv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "bias", i), {n_embd_v_gqa}, TENSOR_NOT_REQUIRED | flags);
+                        }
 
-                        layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
+                        layer.wo   = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, flags);
+
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, flags);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, flags);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, flags);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff * 2}, flags);
+
+                        layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, flags);
+
+                        // NextN/MTP tensors - conditionally load for last nextn_predict_layers
+                        if (hparams.nextn_predict_layers > 0
+                                && static_cast<uint32_t>(i) >= n_layer - hparams.nextn_predict_layers) {
+                            layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2*n_embd, n_embd}, flags);
+                            layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd},           flags);
+                            layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd},           flags);
+                            layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", i), {n_embd, n_vocab},  TENSOR_NOT_REQUIRED | flags);
+                            layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), {n_embd, n_vocab},  TENSOR_NOT_REQUIRED | flags);
+                            layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd},           TENSOR_NOT_REQUIRED | flags);
+                        }
                     }
                 } break;
             case LLM_ARCH_GLM4_MOE:
@@ -5472,11 +6489,23 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                                 layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), { n_embd, n_expert}, 0);
                                 layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert         }, 0);
 
-                                // MoE branch
-                                layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   n_embd, n_expert}, 0);
-                                layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {  n_embd, n_ff_exp, n_expert}, 0);
+                                // LatentMoE projections (optional: hidden→latent and latent→hidden)
+                                // Probe for latent projection tensor to discover latent_size
+                                const auto tn_latent_up = tn(LLM_TENSOR_FFN_LATENT_UP, "weight", i);
+                                ggml_tensor * t_latent_up_meta = ml.get_tensor_meta(tn_latent_up.str().c_str());
+                                int64_t n_embd_exp = n_embd;
+                                if (t_latent_up_meta) {
+                                    const int64_t n_latent = t_latent_up_meta->ne[1];
+                                    layer.ffn_latent_up   = create_tensor(tn_latent_up, {n_embd, n_latent}, 0);
+                                    layer.ffn_latent_down = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), {n_latent, n_embd}, 0);
+                                    n_embd_exp = n_latent;
+                                }
 
-                                // Shared expert branch
+                                // MoE branch (uses latent_size if LatentMoE, otherwise n_embd)
+                                layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd_exp, n_expert}, 0);
+                                layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd_exp, n_ff_exp, n_expert}, 0);
+
+                                // Shared expert branch (always operates in full hidden space)
                                 layer.ffn_down_shexp  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
                                 layer.ffn_up_shexp    = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0);
 
@@ -5921,9 +6950,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 } break;
             case LLM_ARCH_WAVTOKENIZER_DEC:
                 {
-                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {hparams.n_embd_features, n_vocab}, 0);
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {hparams.n_embd, n_vocab}, 0);
 
-                    conv1d   = create_tensor(tn(LLM_TENSOR_CONV1D, "weight"), {7, hparams.n_embd_features, hparams.posnet.n_embd}, 0);
+                    conv1d   = create_tensor(tn(LLM_TENSOR_CONV1D, "weight"), {7, hparams.n_embd, hparams.posnet.n_embd}, 0);
                     conv1d_b = create_tensor(tn(LLM_TENSOR_CONV1D, "bias"),   {1, hparams.posnet.n_embd}, 0);
 
                     // posnet
@@ -6019,8 +7048,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         output_norm_b = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "bias"),   {n_embd}, 0);
                     }
 
-                    output   = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {hparams.convnext.n_embd, n_embd}, 0);
-                    output_b = create_tensor(tn(LLM_TENSOR_OUTPUT, "bias"),   {n_embd}, 0);
+                    output   = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {hparams.convnext.n_embd, hparams.n_embd_out()}, 0);
+                    output_b = create_tensor(tn(LLM_TENSOR_OUTPUT, "bias"),   {hparams.n_embd_out()}, 0);
                 } break;
             case LLM_ARCH_BAILINGMOE:
                 {
@@ -6276,6 +7305,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 } break;
             case LLM_ARCH_ERNIE4_5:
             case LLM_ARCH_ERNIE4_5_MOE:
+            case LLM_ARCH_PADDLEOCR:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
@@ -6752,6 +7782,141 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0);
                     }
                 } break;
+            case LLM_ARCH_KIMI_LINEAR:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    // output
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+                        // Check for KDA specific tensors to determine layer type or if it's a mixed model
+                        // Assuming KDA layer if KDA tensors are present
+
+                        // KDA uses head_dim = 128 (from linear_attn_config.head_dim)
+                        const int64_t n_embd_head_k_kda = hparams.n_embd_head_kda;
+                        const int64_t n_embd_head_v_kda = hparams.n_embd_head_kda;
+                        const int64_t ssm_d_conv = hparams.ssm_d_conv;
+
+                        // Try loading KDA specific tensors (using SSM_ prefix)
+                        // Conv1d weights: try 4D first, then 3D (quantization may remove trailing 1)
+                        // 4D: [d_conv, 1, d_inner, 1], 3D: [d_conv, 1, d_inner]
+                        layer.ssm_q_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_Q, "weight", i), {ssm_d_conv, 1, n_embd_head_k_kda * n_head, 1}, TENSOR_NOT_REQUIRED);
+                        if (!layer.ssm_q_conv) {
+                            layer.ssm_q_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_Q, "weight", i), {ssm_d_conv, 1, n_embd_head_k_kda * n_head}, TENSOR_NOT_REQUIRED);
+                        }
+
+                        if (layer.ssm_q_conv) {
+                             // KDA Layer - Conv1d weights may be 3D or 4D
+                             layer.ssm_k_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_K, "weight", i), {ssm_d_conv, 1, n_embd_head_k_kda * n_head, 1}, TENSOR_NOT_REQUIRED);
+                             if (!layer.ssm_k_conv) {
+                                 layer.ssm_k_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_K, "weight", i), {ssm_d_conv, 1, n_embd_head_k_kda * n_head}, 0);
+                             }
+                             layer.ssm_v_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_V, "weight", i), {ssm_d_conv, 1, n_embd_head_v_kda * n_head, 1}, TENSOR_NOT_REQUIRED);
+                             if (!layer.ssm_v_conv) {
+                                 layer.ssm_v_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_V, "weight", i), {ssm_d_conv, 1, n_embd_head_v_kda * n_head}, 0);
+                             }
+
+                             // q, k, v projections
+                             // Python: q_proj, k_proj, v_proj
+                             layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, n_embd_head_k_kda * n_head}, 0);
+                             layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, n_embd_head_k_kda * n_head}, 0);
+                             layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, n_embd_head_v_kda * n_head}, 0);
+
+                             // KDA specific projections
+                             // f_a_proj, f_b_proj
+                             layer.ssm_f_a = create_tensor(tn(LLM_TENSOR_SSM_F_A, "weight", i), {n_embd, n_embd_head_k_kda}, 0); // head_dim
+                             layer.ssm_f_b = create_tensor(tn(LLM_TENSOR_SSM_F_B, "weight", i), {n_embd_head_k_kda, n_embd_head_k_kda * n_head}, 0); // projection_size
+
+                             // b_proj (beta mixing coefficient)
+                             layer.ssm_beta = create_tensor(tn(LLM_TENSOR_SSM_BETA, "weight", i), {n_embd, n_head}, 0);
+
+                             // A_log - Shape in GGUF: [1, num_heads, 1, 1] (4D) or [1, num_heads] (2D after quantization) Note: -exp(A_log) is applied in convert_hf_to_gguf.py
+                             layer.ssm_a = create_tensor(tn(LLM_TENSOR_SSM_A, i), {1, n_head, 1, 1}, TENSOR_NOT_REQUIRED);
+                             if (!layer.ssm_a) {
+                                 layer.ssm_a = create_tensor(tn(LLM_TENSOR_SSM_A, i), {1, n_head}, 0);
+                             }
+
+                             // dt_bias - shape [n_embd_head_k_kda * n_head] = [4096]
+                             layer.ssm_dt_b = create_tensor(tn(LLM_TENSOR_SSM_DT, "bias", i), {n_embd_head_k_kda * n_head}, 0);
+
+                             // g_a_proj, g_b_proj (output gate)
+                             layer.ssm_g_a = create_tensor(tn(LLM_TENSOR_SSM_G_A, "weight", i), {n_embd, n_embd_head_k_kda}, 0);
+                             layer.ssm_g_b = create_tensor(tn(LLM_TENSOR_SSM_G_B, "weight", i), {n_embd_head_k_kda, n_embd_head_k_kda * n_head}, 0);
+
+                             // o_norm (reusing SSM_NORM)
+                             layer.ssm_o_norm = create_tensor(tn(LLM_TENSOR_SSM_NORM, "weight", i), {n_embd_head_k_kda}, 0); // FusedRMSNormGated
+
+                             // o_proj
+                             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_v_kda * n_head, n_embd}, 0);
+
+                        } else {
+                             // MLA Layer - use MLA-specific head dimensions
+                             const int64_t q_lora_rank  = hparams.n_lora_q;
+                             const int64_t kv_lora_rank = hparams.n_lora_kv;
+                             const int64_t n_embd_head_k_mla = hparams.n_embd_head_k_mla();
+                             const int64_t n_embd_head_v_mla = hparams.n_embd_head_v_mla();
+
+                             layer.attn_q_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_A_NORM, "weight", i), {q_lora_rank}, TENSOR_NOT_REQUIRED);
+                             layer.attn_kv_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), {kv_lora_rank}, 0);
+
+                             if (layer.attn_q_a_norm) {
+                                 layer.wq_a = create_tensor(tn(LLM_TENSOR_ATTN_Q_A, "weight", i), {n_embd, q_lora_rank}, 0);
+                                 layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q_B, "weight", i), {q_lora_rank, n_head * n_embd_head_k_mla}, 0);
+                             } else {
+                                 // Kimi MLA without Q compression: wq = [n_embd, n_head * n_embd_head_k_mla]
+                                 layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, n_head * n_embd_head_k_mla}, 0);
+                             }
+
+                             // Kimi: qk_rope_head_dim = 64 (actual RoPE dimension for MLA)
+                             // Note: hparams.n_rot may be 72 (from conversion) but actual is 64
+                             const int64_t qk_rope_head_dim = hparams.n_rot;  // From config: qk_rope_head_dim
+                             layer.wkv_a_mqa = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_MQA, "weight", i), {n_embd, kv_lora_rank + qk_rope_head_dim}, 0);
+                             // Support Legacy GGUFs that don't split wkv_b (MLA KV cache disabled)
+                             layer.wkv_b = create_tensor(tn(LLM_TENSOR_ATTN_KV_B, "weight", i), {kv_lora_rank, n_head * (n_embd_head_k_mla - qk_rope_head_dim + n_embd_head_v_mla)}, TENSOR_NOT_REQUIRED);
+                             if (!layer.wkv_b) { // MLA KV cache enabled
+                                 layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K_B, "weight", i), {n_embd_head_k_mla - qk_rope_head_dim, kv_lora_rank, n_head}, 0);
+                                 layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V_B, "weight", i), {kv_lora_rank, n_embd_head_v_mla, n_head}, 0);
+                             }
+                             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * n_embd_head_v_mla, n_embd}, 0);
+                        }
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+                        // MoE intermediate size (different from dense FFN)
+                        const int64_t n_ff_exp = hparams.n_ff_exp;
+
+                        // Kimi uses n_layer_dense_lead to determine which layers use dense FFN vs MoE
+                        // first_k_dense_replace = 1 means layer 0 uses dense FFN, layers 1+ use MoE
+                        if (i < (int) hparams.n_layer_dense_lead) {
+                            // Dense FFN layer - use normal n_ff
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+                        } else {
+                            // MoE layer - use n_ff_exp (1024) instead of n_ff (9216)
+                            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+                            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+
+                            // Shared experts use moe_intermediate_size * num_shared_experts
+                            // Kimi: shared_expert_intermediate_size = 1024 * 1 = 1024
+                            // Tensors are 2D: [n_embd, n_ff_shexp] or [n_ff_shexp, n_embd]
+                            const int64_t n_ff_shexp_actual = n_ff_exp * (hparams.n_expert_shared > 0 ? hparams.n_expert_shared : 1);
+                            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp_actual}, TENSOR_NOT_REQUIRED);
+                            layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp_actual, n_embd}, TENSOR_NOT_REQUIRED);
+                            layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp_actual}, TENSOR_NOT_REQUIRED);
+
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_COGVLM:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -6902,6 +8067,338 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", i), { hparams.n_ff_shexp, n_embd }, 0);
                     }
                 } break;
+            case LLM_ARCH_QWEN35MOE:
+                {
+                    const uint32_t n_main = n_layer - hparams.nextn_predict_layers;
+                    const bool mtp_only   = hparams.nextn_predict_layers > 0 &&
+                                            ml.get_weight("blk.0.attn_norm.weight") == nullptr;
+                    const int trunk_flags = mtp_only ? TENSOR_NOT_REQUIRED : 0;
+
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+
+                    // output
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+
+                    // if output is NULL, init from the input tok embed
+                    if (output == NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+                    }
+
+                    const int64_t n_ff_exp   = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
+                    const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
+
+                    // Calculate dimensions from hyperparameters
+                    const int64_t head_k_dim = hparams.ssm_d_state;
+                    const int64_t head_v_dim = hparams.ssm_d_state;
+                    const int64_t n_k_heads  = hparams.ssm_n_group;
+                    const int64_t n_v_heads  = hparams.ssm_dt_rank;
+                    const int64_t key_dim    = head_k_dim * n_k_heads;
+                    const int64_t value_dim  = head_v_dim * n_v_heads;
+                    const int64_t conv_dim   = key_dim * 2 + value_dim;
+
+                    for (int i = 0; i < (int) n_main; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), { n_embd }, trunk_flags);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, trunk_flags);
+
+                        if (!hparams.is_recurrent(i)) {
+                            // Attention layers
+                            layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * n_head * 2 }, trunk_flags);
+                            layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_embd_k_gqa }, trunk_flags);
+                            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, trunk_flags);
+                            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, trunk_flags);
+
+                            // Q/K normalization for attention layers
+                            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, trunk_flags);
+                            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, trunk_flags);
+                        } else {
+                            // Linear attention (gated delta net) specific tensors
+                            // Create tensors with calculated dimensions
+                            layer.wqkv           = create_tensor(tn(LLM_TENSOR_ATTN_QKV,       "weight", i), { n_embd, key_dim * 2 + value_dim }, TENSOR_NOT_REQUIRED);
+                            layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", i), { n_embd, value_dim }, TENSOR_NOT_REQUIRED);
+                            layer.ssm_conv1d     = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,     "weight", i), { hparams.ssm_d_conv, conv_dim }, trunk_flags);
+                            layer.ssm_dt         = create_tensor(tn(LLM_TENSOR_SSM_DT,         "bias",   i), { hparams.ssm_dt_rank }, trunk_flags);
+                            layer.ssm_a          = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,             i), { hparams.ssm_dt_rank }, trunk_flags);
+                            layer.ssm_beta       = create_tensor(tn(LLM_TENSOR_SSM_BETA,       "weight", i), { n_embd, n_v_heads }, trunk_flags);
+                            layer.ssm_alpha      = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,      "weight", i), { n_embd, n_v_heads }, trunk_flags);
+                            layer.ssm_norm       = create_tensor(tn(LLM_TENSOR_SSM_NORM,       "weight", i), { head_v_dim }, trunk_flags);
+                            layer.ssm_out        = create_tensor(tn(LLM_TENSOR_SSM_OUT,        "weight", i), { value_dim, n_embd }, trunk_flags);
+                        }
+
+                        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), { n_embd, n_expert }, trunk_flags);
+                        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), { n_embd, n_ff_exp, n_expert }, trunk_flags);
+                        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), { n_ff_exp, n_embd, n_expert }, trunk_flags);
+                        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), { n_embd, n_ff_exp, n_expert }, trunk_flags);
+
+                        // Shared experts
+                        layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", i), { n_embd }, trunk_flags);
+                        layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", i), { n_embd, n_ff_shexp }, trunk_flags);
+                        layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", i), { n_embd, n_ff_shexp }, trunk_flags);
+                        layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", i), { n_ff_shexp, n_embd }, trunk_flags);
+                    }
+
+                    for (int i = (int) n_main; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), { n_embd }, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, 0);
+
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * n_head * 2 }, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_embd_k_gqa }, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
+
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
+
+                        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), { n_embd, n_expert }, 0);
+                        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), { n_embd, n_ff_exp, n_expert }, 0);
+                        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), { n_ff_exp, n_embd, n_expert }, 0);
+                        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), { n_embd, n_ff_exp, n_expert }, 0);
+
+                        // Shared experts
+                        layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", i), { n_embd }, 0);
+                        layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", i), { n_embd, n_ff_shexp }, 0);
+                        layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", i), { n_embd, n_ff_shexp }, 0);
+                        layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", i), { n_ff_shexp, n_embd }, 0);
+
+                        layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), { 2 * n_embd, n_embd }, 0);
+                        layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), { n_embd },          0);
+                        layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), { n_embd },          0);
+                        layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", i), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+                        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+                        layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), { n_embd },          TENSOR_NOT_REQUIRED);
+                    }
+                } break;
+            case LLM_ARCH_QWEN4EXP:
+                {
+                    const int64_t hc     = hparams.hc_mult;
+                    const int64_t hc_dim = hc * n_embd;
+                    const int64_t hc_lr  = hparams.q4x_hc_low_rank;
+
+                    const int n_trunk = (int) (hparams.n_layer - hparams.nextn_predict_layers);
+                    // an MTP-only model has no trunk tensors; the self-contained head file carries its own token_embd / output
+                    const int trunk_flags = hparams.nextn_only ? TENSOR_NOT_REQUIRED : 0;
+
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, hparams.nextn_only ? TENSOR_NOT_REQUIRED : 0);
+                    output   = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+                    if (output == NULL && tok_embd != NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+                    }
+                    // there is no output_norm: the final gated-residual mixer carries it
+                    q4x_hc_head_norm = create_tensor(tn(LLM_TENSOR_Q4X_HC_HEAD_NORM, "weight"), { hc_dim }, trunk_flags);
+                    q4x_hc_head_down = create_tensor(tn(LLM_TENSOR_Q4X_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
+                    q4x_hc_head_up   = create_tensor(tn(LLM_TENSOR_Q4X_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
+
+                    if (hparams.q4x_ple_layer >= 0) {
+                        // the n-gram table: [head_dim, rows]; the row count is padded by the converter, so read it from the file and
+                        // check that every head range fits
+                        const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+                        const ggml_tensor * meta_t = ml.get_tensor_meta(ple_name.c_str());
+                        if (meta_t == nullptr) {
+                            throw std::runtime_error("qwen4exp: the GGUF has ple.* keys but no " + ple_name);
+                        }
+                        const int64_t ple_rows = meta_t->ne[1];
+                        for (uint32_t h = 0; h < hparams.q4x_ple_n_heads; ++h) {
+                            if ((int64_t) hparams.q4x_ple_offset[h] + hparams.q4x_ple_vocab[h] > ple_rows) {
+                                throw std::runtime_error(format("qwen4exp: PLE head %u range exceeds the %lld table rows", h, (long long) ple_rows));
+                            }
+                        }
+                        tok_embd_per_layer = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), { hparams.q4x_ple_head_dim, ple_rows }, 0);
+                    }
+
+                    const int64_t n_ff_exp   = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
+                    const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
+                    const int64_t head_k_dim = hparams.ssm_d_state;
+                    const int64_t head_v_dim = hparams.ssm_d_state;
+                    const int64_t n_k_heads  = hparams.ssm_n_group;
+                    const int64_t n_v_heads  = hparams.ssm_dt_rank;
+                    const int64_t key_dim    = head_k_dim * n_k_heads;
+                    const int64_t value_dim  = head_v_dim * n_v_heads;
+                    const int64_t conv_dim   = key_dim * 2 + value_dim;
+                    const int64_t idx_dim    = hparams.indexer_head_dim;
+                    const int64_t n_kv_attn  = n_embd_head_k * hparams.n_head_kv(); // the K cache row of a QSA layer is wider (indexer key)
+
+                    for (int i = hparams.nextn_only ? n_trunk : 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        // unsloth's layout fuses some weights (rows concatenated in the order of the name); view them as the separate tensors the graph uses
+                        auto fused_rows = [&](llm_tensor fused_t, std::initializer_list<int64_t> ne_fused,
+                                              struct ggml_tensor ** a, llm_tensor a_t, int64_t a_rows,
+                                              struct ggml_tensor ** b, llm_tensor b_t, int64_t b_rows) {
+                            struct ggml_tensor * f = create_tensor(tn(fused_t, "weight", i), ne_fused, TENSOR_NOT_REQUIRED);
+                            if (f == nullptr) return false;
+                            *a = ml.create_row_view(last_ctx, f, tn(a_t, "weight", i).str(), 0, a_rows);
+                            *b = ml.create_row_view(last_ctx, f, tn(b_t, "weight", i).str(), a_rows, b_rows);
+                            return true;
+                        };
+
+                        layer.q4x_hc_attn_norm   = create_tensor(tn(LLM_TENSOR_Q4X_HC_ATTN_NORM,   "weight", i), { hc_dim }, 0);
+                        if (!fused_rows(LLM_TENSOR_Q4X_HC_ATTN_DOWN_INJECT, { hc_dim, hc_lr + hc }, &layer.q4x_hc_attn_down, LLM_TENSOR_Q4X_HC_ATTN_DOWN, hc_lr, &layer.q4x_hc_attn_inject, LLM_TENSOR_Q4X_HC_ATTN_INJECT, hc)) {
+                            layer.q4x_hc_attn_down   = create_tensor(tn(LLM_TENSOR_Q4X_HC_ATTN_DOWN,   "weight", i), { hc_dim, hc_lr }, 0);
+                            layer.q4x_hc_attn_inject = create_tensor(tn(LLM_TENSOR_Q4X_HC_ATTN_INJECT, "weight", i), { hc_dim, hc }, 0);
+                        }
+                        layer.q4x_hc_attn_up     = create_tensor(tn(LLM_TENSOR_Q4X_HC_ATTN_UP,     "weight", i), { hc_lr, hc_dim }, 0);
+                        layer.q4x_hc_ffn_norm    = create_tensor(tn(LLM_TENSOR_Q4X_HC_FFN_NORM,    "weight", i), { hc_dim }, 0);
+                        if (!fused_rows(LLM_TENSOR_Q4X_HC_FFN_DOWN_INJECT, { hc_dim, hc_lr + hc }, &layer.q4x_hc_ffn_down, LLM_TENSOR_Q4X_HC_FFN_DOWN, hc_lr, &layer.q4x_hc_ffn_inject, LLM_TENSOR_Q4X_HC_FFN_INJECT, hc)) {
+                            layer.q4x_hc_ffn_down    = create_tensor(tn(LLM_TENSOR_Q4X_HC_FFN_DOWN,    "weight", i), { hc_dim, hc_lr }, 0);
+                            layer.q4x_hc_ffn_inject  = create_tensor(tn(LLM_TENSOR_Q4X_HC_FFN_INJECT,  "weight", i), { hc_dim, hc }, 0);
+                        }
+                        layer.q4x_hc_ffn_up      = create_tensor(tn(LLM_TENSOR_Q4X_HC_FFN_UP,      "weight", i), { hc_lr, hc_dim }, 0);
+
+                        if (!hparams.is_recurrent(i)) {
+                            // full attention: wq holds [q | gate] per head
+                            layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * n_head * 2 }, 0);
+                            layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_kv_attn }, 0);
+                            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, 0);
+                            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
+                            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
+                            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
+                            if (hparams.is_q4x_qsa(i) || i >= n_trunk) { // the MTP block's indexer is stored but never used (it attends densely)
+                                layer.q4x_idx_q_proj = create_tensor(tn(LLM_TENSOR_Q4X_IDX_Q_PROJ, "weight", i), { n_embd, hparams.indexer_n_head * idx_dim }, 0);
+                                layer.q4x_idx_k_proj = create_tensor(tn(LLM_TENSOR_Q4X_IDX_K_PROJ, "weight", i), { n_embd, idx_dim }, 0);
+                                layer.q4x_idx_q_norm = create_tensor(tn(LLM_TENSOR_Q4X_IDX_Q_NORM, "weight", i), { idx_dim }, 0);
+                                layer.indexer_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), { idx_dim }, 0);
+                            }
+                        } else {
+                            if (!fused_rows(LLM_TENSOR_Q4X_ATTN_QKV_GATE, { n_embd, conv_dim + value_dim }, &layer.wqkv, LLM_TENSOR_ATTN_QKV, conv_dim, &layer.wqkv_gate, LLM_TENSOR_ATTN_GATE, value_dim)) {
+                                layer.wqkv       = create_tensor(tn(LLM_TENSOR_ATTN_QKV,       "weight", i), { n_embd, conv_dim }, 0);
+                                layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", i), { n_embd, value_dim }, 0);
+                            }
+                            layer.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,     "weight", i), { hparams.ssm_d_conv, conv_dim }, 0);
+                            layer.ssm_dt     = create_tensor(tn(LLM_TENSOR_SSM_DT,         "bias",   i), { hparams.ssm_dt_rank }, 0);
+                            layer.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,             i), { hparams.ssm_dt_rank }, 0);
+                            if (!fused_rows(LLM_TENSOR_Q4X_SSM_BETA_ALPHA, { n_embd, 2 * n_v_heads }, &layer.ssm_beta, LLM_TENSOR_SSM_BETA, n_v_heads, &layer.ssm_alpha, LLM_TENSOR_SSM_ALPHA, n_v_heads)) {
+                                layer.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,       "weight", i), { n_embd, n_v_heads }, 0);
+                                layer.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,      "weight", i), { n_embd, n_v_heads }, 0);
+                            }
+                            layer.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,       "weight", i), { head_v_dim }, 0);
+                            layer.ssm_out    = create_tensor(tn(LLM_TENSOR_SSM_OUT,        "weight", i), { value_dim, n_embd }, 0);
+                        }
+
+                        if (i == hparams.q4x_ple_layer) {
+                            layer.q4x_ple_key        = create_tensor(tn(LLM_TENSOR_Q4X_PLE_KEY,        "weight", i), { n_embd, hc_dim }, 0);
+                            layer.q4x_ple_value      = create_tensor(tn(LLM_TENSOR_Q4X_PLE_VALUE,      "weight", i), { n_embd, n_embd }, 0);
+                            layer.q4x_ple_norm_key   = create_tensor(tn(LLM_TENSOR_Q4X_PLE_NORM_KEY,   "weight", i), { hc_dim }, 0);
+                            layer.q4x_ple_norm_query = create_tensor(tn(LLM_TENSOR_Q4X_PLE_NORM_QUERY, "weight", i), { hc_dim }, 0);
+                            layer.q4x_ple_norm_conv  = create_tensor(tn(LLM_TENSOR_Q4X_PLE_NORM_CONV,  "weight", i), { hc_dim }, 0);
+                            layer.q4x_ple_conv1d     = create_tensor(tn(LLM_TENSOR_Q4X_PLE_CONV1D,     "weight", i), { hparams.q4x_ple_conv_kernel, hc_dim }, 0);
+                        }
+
+                        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), { n_embd, n_expert }, 0);
+                        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), { n_embd, n_ff_exp, n_expert }, 0);
+                        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), { n_ff_exp, n_embd, n_expert }, 0);
+                        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), { n_embd, n_ff_exp, n_expert }, 0);
+                        layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", i), { n_embd }, 0);
+                        layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", i), { n_embd, n_ff_shexp }, 0);
+                        layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", i), { n_embd, n_ff_shexp }, 0);
+                        layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", i), { n_ff_shexp, n_embd }, 0);
+
+                        if (i >= n_trunk) {
+                            // NextN / MTP head: enorm gates the token embedding (n_embd), hnorm the WIDE residual (hc * n_embd); eh_proj is
+                            // [fc_embedding | fc_hidden] fused, applied to every hyper-connection stream; hc_head_* is the head's own output mixer
+                            layer.nextn.enorm   = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,   "weight", i), { n_embd }, 0);
+                            layer.nextn.hnorm   = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,   "weight", i), { hc_dim }, 0);
+                            layer.nextn.eh_proj = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", i), { 2*n_embd, n_embd }, 0);
+                            layer.nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", i), { hc_dim }, 0);
+                            layer.nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", i), { hc_dim, hc_lr }, 0);
+                            layer.nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", i), { hc_lr, hc_dim }, 0);
+                            // the "shared" unsloth heads borrow token_embd / output from the target: unsupported, use the self-contained file
+                            layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", i), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+                            layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+                        }
+                    }
+                } break;
+            case LLM_ARCH_QWEN35:
+                {
+                    const uint32_t n_main = n_layer - hparams.nextn_predict_layers;
+                    const bool mtp_only   = hparams.nextn_predict_layers > 0 &&
+                                            ml.get_weight("blk.0.attn_norm.weight") == nullptr;
+                    const int trunk_flags = mtp_only ? TENSOR_NOT_REQUIRED : 0;
+
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+
+                    // output
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+
+                    // if output is NULL, init from the input tok embed
+                    if (output == NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+                    }
+
+                    // Calculate dimensions from hyperparameters
+                    const int64_t head_k_dim = hparams.ssm_d_state;
+                    const int64_t head_v_dim = hparams.ssm_d_state;
+                    const int64_t n_k_heads  = hparams.ssm_n_group;
+                    const int64_t n_v_heads  = hparams.ssm_dt_rank;
+                    const int64_t key_dim    = head_k_dim * n_k_heads;
+                    const int64_t value_dim  = head_v_dim * n_v_heads;
+                    const int64_t conv_dim   = key_dim * 2 + value_dim;
+
+                    for (int i = 0; i < (int) n_main; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), { n_embd }, trunk_flags);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, trunk_flags);
+
+                        if (!hparams.is_recurrent(i)) {
+                            // Attention layers
+                            layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * n_head * 2 }, trunk_flags);
+                            layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_embd_k_gqa }, trunk_flags);
+                            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, trunk_flags);
+                            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, trunk_flags);
+
+                            // Q/K normalization for attention layers
+                            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, trunk_flags);
+                            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, trunk_flags);
+                        } else {
+                            // Linear attention (gated delta net) specific tensors
+                            // Create tensors with calculated dimensions
+                            layer.wqkv           = create_tensor(tn(LLM_TENSOR_ATTN_QKV,       "weight", i), { n_embd, key_dim * 2 + value_dim }, TENSOR_NOT_REQUIRED);
+                            layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", i), { n_embd, value_dim }, TENSOR_NOT_REQUIRED);
+                            layer.ssm_conv1d     = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,     "weight", i), { hparams.ssm_d_conv, conv_dim }, trunk_flags);
+                            layer.ssm_dt         = create_tensor(tn(LLM_TENSOR_SSM_DT,         "bias",   i), { hparams.ssm_dt_rank }, trunk_flags);
+                            layer.ssm_a          = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,             i), { hparams.ssm_dt_rank }, trunk_flags);
+                            layer.ssm_beta       = create_tensor(tn(LLM_TENSOR_SSM_BETA,       "weight", i), { n_embd, n_v_heads }, trunk_flags);
+                            layer.ssm_alpha      = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,      "weight", i), { n_embd, n_v_heads }, trunk_flags);
+                            layer.ssm_norm       = create_tensor(tn(LLM_TENSOR_SSM_NORM,       "weight", i), { head_v_dim }, trunk_flags);
+                            layer.ssm_out        = create_tensor(tn(LLM_TENSOR_SSM_OUT,        "weight", i), { value_dim, n_embd }, trunk_flags);
+                        }
+
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, trunk_flags);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, trunk_flags);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, trunk_flags);
+                    }
+
+                    for (int i = (int) n_main; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), { n_embd }, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, 0);
+
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * n_head * 2 }, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_embd_k_gqa }, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
+
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
+
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+
+                        layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), { 2 * n_embd, n_embd }, 0);
+                        layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), { n_embd },          0);
+                        layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), { n_embd },          0);
+                        layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", i), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+                        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+                        layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), { n_embd },          TENSOR_NOT_REQUIRED);
+                    }
+                } break;
             case LLM_ARCH_MIMO2:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -6940,6 +8437,72 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
                     }
                 } break;
+            case LLM_ARCH_STEP35:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    // output
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+                    // STEP35 supports per-layer partial RoPE dims; rope factors are stored as a single shared tensor
+                    // ("rope_freqs.weight") and ggml uses only the first (n_rot_l/2) entries per layer.
+                    uint32_t n_rot_max = 0;
+                    for (int i = 0; i < n_layer; ++i) {
+                        n_rot_max = std::max(n_rot_max, hparams.n_rot);
+                    }
+                    if (n_rot_max == 0) {
+                        n_rot_max = n_rot;
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        const uint32_t n_head_l      = hparams.n_head(i);
+                        const uint32_t n_embd_k_gqa  = hparams.n_embd_k_gqa(i);
+                        const uint32_t n_embd_v_gqa  = hparams.n_embd_v_gqa(i);
+
+                        layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, TENSOR_NOT_REQUIRED);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, TENSOR_NOT_REQUIRED);
+
+                        // optional rope factors (llama3) / longrope tensors
+                        if (hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_LONGROPE) {
+                            layer.rope_long  = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_LONG,  "weight", i), {n_rot_max/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+                            layer.rope_short = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_SHORT, "weight", i), {n_rot_max/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+                        } else {
+                            layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_rot_max/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+                        }
+
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_k * n_head_l}, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd_k_gqa}, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd_v_gqa}, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_v * n_head_l, n_embd}, 0);
+
+                        // head-wise attention gate (Step35 self_attn.g_proj)
+                        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+                        // dense MLP (leading dense blocks)
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, TENSOR_NOT_REQUIRED);
+
+                        // MoE routed experts + selection bias (router_bias)
+                        const int64_t n_ff_exp = hparams.n_ff_exp;
+                        layer.ffn_gate_inp      = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), {n_embd, n_expert}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_gate_exps     = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp,   n_expert}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_down_exps     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   n_embd, n_expert}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_up_exps       = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp,   n_expert}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_exp_probs_b   = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
+
+                        // shared expert MLP
+                        layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, hparams.n_ff_shexp}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, hparams.n_ff_shexp}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {hparams.n_ff_shexp, n_embd}, TENSOR_NOT_REQUIRED);
+                    }
+                } break;
             case LLM_ARCH_MAINCODER:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -6971,6 +8534,273 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
                     }
                 } break;
+            case LLM_ARCH_GLM_DSA:
+                {
+                    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+                    const int64_t d_conv      = hparams.ssm_d_conv;
+                    const int64_t head_kda    = hparams.n_embd_head_kda;
+                    const int64_t d_inner     = head_kda * n_head;          // 64 * 128 = 8192
+                    const int64_t n_lora_q    = hparams.n_lora_q;
+                    const int64_t n_lora_kv   = hparams.n_lora_kv;
+                    const int64_t head_k      = hparams.n_embd_head_qk_nope_dsa; // NoPE: qk_rope is 0
+                    const int64_t head_v      = n_embd_head_v;
+                    const int64_t hc_mult     = hparams.hc_mult;
+                    const int64_t hc_mix      = (2 + hc_mult) * hc_mult;    // pre + post + comb logits
+                    const int64_t idx_dim     = hparams.indexer_head_dim;
+                    const int64_t idx_heads   = hparams.indexer_n_head;
+                    const int64_t n_ff_exp    = hparams.n_ff_exp;
+                    const int64_t n_ff_shexp  = n_ff_exp * std::max<uint32_t>(hparams.n_expert_shared, 1);
+
+                    // MTP / NextN layers (the last nextn_predict_layers): optional in a full GGUF (a GGUF converted without them,
+                    // or with them stripped, still loads), required in an MTP-only GGUF, whose trunk layers are absent instead
+                    const int n_main = n_layer - (int) hparams.nextn_predict_layers;
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const bool nextn = i >= n_main;
+                        if (nextn && !hparams.nextn_only && ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", i).str().c_str()) == nullptr) {
+                            continue; // full GGUF without its MTP layer
+                        }
+                        if (!nextn && hparams.nextn_only) {
+                            continue; // MTP-only GGUF: no trunk tensors
+                        }
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        layer.ffn_norm  = create_tensor(tn(LLM_TENSOR_FFN_NORM,  "weight", i), {n_embd}, 0);
+
+                        if (nextn) {
+                            // the NextN block has no hyper-connections (plain pre-norm residual), see models/glm-dsa.cpp
+                            layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2 * n_embd, n_embd}, 0);
+                            layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, 0);
+                            layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, 0);
+                            layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, 0);
+                        } else {
+                        // mHC: written without a weight suffix
+                        layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    i), {hc_mult * n_embd, hc_mix}, 0);
+                        layer.hc_attn_base  = create_tensor(tn(LLM_TENSOR_HC_ATTN_BASE,  i), {hc_mix}, 0);
+                        layer.hc_attn_scale = create_tensor(tn(LLM_TENSOR_HC_ATTN_SCALE, i), {3}, 0);
+                        layer.hc_ffn_fn     = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,     i), {hc_mult * n_embd, hc_mix}, 0);
+                        layer.hc_ffn_base   = create_tensor(tn(LLM_TENSOR_HC_FFN_BASE,   i), {hc_mix}, 0);
+                        layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  i), {3}, 0);
+                        }
+
+                        if (hparams.dsa_layer_arr[i]) {
+                            // DSA layer: MLA (NoPE, q/kv low-rank) + sparse indexer
+                            layer.wq_a          = create_tensor(tn(LLM_TENSOR_ATTN_Q_A,        "weight", i), {n_embd, n_lora_q}, 0);
+                            layer.attn_q_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_A_NORM,   "weight", i), {n_lora_q}, 0);
+                            layer.wq_b          = create_tensor(tn(LLM_TENSOR_ATTN_Q_B,        "weight", i), {n_lora_q, n_head * head_k}, 0);
+                            layer.wkv_a_mqa     = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_MQA,   "weight", i), {n_embd, n_lora_kv}, 0);
+                            layer.attn_kv_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), {n_lora_kv}, 0);
+                            layer.wkv_b         = create_tensor(tn(LLM_TENSOR_ATTN_KV_B,       "weight", i), {n_lora_kv, n_head * (head_k + head_v)}, 0);
+                            layer.wo            = create_tensor(tn(LLM_TENSOR_ATTN_OUT,        "weight", i), {n_head * head_v, n_embd}, 0);
+
+                            layer.indexer_attn_q_b   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {n_lora_q, idx_heads * idx_dim}, 0);
+                            layer.indexer_attn_k     = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd, idx_dim}, 0);
+                            layer.indexer_k_norm     = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {idx_dim}, 0);
+                            layer.indexer_k_norm_b   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {idx_dim}, 0);
+                            layer.indexer_proj       = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, idx_heads}, 0);
+                            layer.indexer_kpool_ape  = create_tensor(tn(LLM_TENSOR_INDEXER_KPOOL_APE,  i), {idx_dim, (int64_t) hparams.indexer_pool_size}, 0);
+                            layer.indexer_kpool_gate = create_tensor(tn(LLM_TENSOR_INDEXER_KPOOL_GATE, i), {n_embd, idx_dim}, 0);
+                        } else {
+                            // KDA layer: tensor names shared with kimi-linear
+                            layer.ssm_q_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_Q, "weight", i), {d_conv, 1, d_inner, 1}, 0);
+                            layer.ssm_k_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_K, "weight", i), {d_conv, 1, d_inner, 1}, 0);
+                            layer.ssm_v_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_V, "weight", i), {d_conv, 1, d_inner, 1}, 0);
+
+                            layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, d_inner}, 0);
+                            layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, d_inner}, 0);
+                            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, d_inner}, 0);
+
+                            layer.ssm_f_a  = create_tensor(tn(LLM_TENSOR_SSM_F_A,  "weight", i), {n_embd, head_kda}, 0);
+                            layer.ssm_f_b  = create_tensor(tn(LLM_TENSOR_SSM_F_B,  "weight", i), {head_kda, d_inner}, 0);
+                            layer.ssm_beta = create_tensor(tn(LLM_TENSOR_SSM_BETA, "weight", i), {n_embd, n_head}, 0);
+                            layer.ssm_a    = create_tensor(tn(LLM_TENSOR_SSM_A, i), {1, n_head, 1, 1}, 0); // -exp(A_log), converted
+                            layer.ssm_dt_b = create_tensor(tn(LLM_TENSOR_SSM_DT, "bias", i), {d_inner}, 0);
+                            layer.ssm_g_a  = create_tensor(tn(LLM_TENSOR_SSM_G_A,  "weight", i), {n_embd, head_kda}, 0);
+                            layer.ssm_g_b  = create_tensor(tn(LLM_TENSOR_SSM_G_B,  "weight", i), {head_kda, d_inner}, 0);
+                            layer.ssm_o_norm = create_tensor(tn(LLM_TENSOR_SSM_NORM, "weight", i), {head_kda}, 0);
+                            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {d_inner, n_embd}, 0);
+                        }
+
+                        if (i < (int) hparams.n_layer_dense_lead) {
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+                        } else {
+                            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
+                            layer.ffn_gate_exps   = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                            layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,   "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+                            layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,     "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+
+                            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, 0);
+                            layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
+                            layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0);
+                        }
+                    }
+                } break;
+            case LLM_ARCH_DEEPSEEK4:
+                {
+                    const bool dspark_only = hparams.dsv4_dspark_only;   // stage-only draft GGUF: no main layer, no output_norm, no main hc_head (see load_hparams)
+                    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+                    if (!dspark_only) {
+                        output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    }
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+                    const int64_t hc_mult  = hparams.hc_mult;
+                    const int64_t hc_mix   = (2 + hc_mult) * hc_mult;   // pre (hc) + post (hc) + comb (hc*hc) logits
+                    const int64_t hd       = n_embd_head_k;             // head_dim (1 KV head)
+                    const int64_t n_lora_q = hparams.n_lora_q;
+                    const int64_t og       = hparams.dsv4_o_groups;
+                    const int64_t olr      = hparams.dsv4_o_lora_rank;
+                    const int64_t idx_dim  = hparams.indexer_head_dim;
+                    const int64_t idx_heads = hparams.indexer_n_head;
+                    const int64_t n_ff_exp = hparams.n_ff_exp;
+                    const int64_t n_ff_shexp = n_ff_exp * std::max<uint32_t>(hparams.n_expert_shared, 1);
+
+                    // final head mHC mix
+                    if (!dspark_only) {
+                        dsv4_hc_head_fn    = create_tensor(tn(LLM_TENSOR_DSV4_HC_HEAD_FN,    "weight"), {hc_mult * n_embd, hc_mult}, 0);
+                        dsv4_hc_head_base  = create_tensor(tn(LLM_TENSOR_DSV4_HC_HEAD_BASE,  "weight"), {hc_mult}, 0);
+                        dsv4_hc_head_scale = create_tensor(tn(LLM_TENSOR_DSV4_HC_HEAD_SCALE, "weight"), {1}, 0);
+                    } else {
+                        // a stage-only file must not carry any main-model tensor: it would be silently ignored, and a file with main layers is not stage-only
+                        for (int i = 0; i < n_layer; ++i) {
+                            const std::string nm = tn(LLM_TENSOR_ATTN_NORM, "weight", i).str();
+                            if (ml.get_weight(nm.c_str()) != nullptr) {
+                                throw std::runtime_error(format("deepseek4: %s: a GGUF with deepseek4.dspark.only carries no main layer tensors (the main layers are not part of a stage-only draft); "
+                                    "drop the flag or convert with --mtp-only", nm.c_str()));
+                            }
+                        }
+                        for (llm_tensor t : { LLM_TENSOR_OUTPUT_NORM, LLM_TENSOR_DSV4_HC_HEAD_FN, LLM_TENSOR_DSV4_HC_HEAD_BASE, LLM_TENSOR_DSV4_HC_HEAD_SCALE }) {
+                            const std::string nm = tn(t, "weight").str();
+                            if (ml.get_weight(nm.c_str()) != nullptr) {
+                                throw std::runtime_error(format("deepseek4: %s: a GGUF with deepseek4.dspark.only carries no main-model output tensors (the draft has its own norm / hc_head)", nm.c_str()));
+                            }
+                        }
+                    }
+
+                    // DSpark stage blocks (blk.n_layer + k) are full V4 blocks: they are validated STRICTLY, exactly like the main layers (the shapes of
+                    // checked against the real checkpoint headers in tests/deepseek4/data/mtp_headers.json)
+                    auto mk = [&](const LLM_TN_IMPL & t, const std::initializer_list<int64_t> & ne, int flags, bool /*stage*/) -> ggml_tensor * {
+                        return create_tensor(t, ne, flags);
+                    };
+                    if (hparams.dsv4_n_mtp > 0) {
+                        if (hparams.dsv4_dspark_block_size == 0 || hparams.dsv4_dspark_noise_token >= (uint32_t) n_vocab) {
+                            throw std::runtime_error(format("deepseek4: deepseek4.dspark.noise_token_id = %u is not a token of the %lld-token vocabulary",
+                                hparams.dsv4_dspark_noise_token, (long long) n_vocab));
+                        }
+                    }
+                    // main layers 0..n_layer-1, then the optional mtp / DSpark stage blocks n_layer..n_layer+dsv4_n_mtp-1.
+                    // Tensor types are not constrained here: the converter mixes Q8_0 / Q4_K / Q6_K / F16 / F32 per tensor and MXFP4 experts.
+                    for (int i = dspark_only ? n_layer : 0; i < n_layer + (int) hparams.dsv4_n_mtp; ++i) {
+                        auto & layer = layers[i];
+                        auto & w     = layer.dsv4;
+                        const bool     mtp   = i >= n_layer;
+                        const uint32_t ratio = mtp ? hparams.dsv4_mtp_ratio[i - n_layer] : hparams.compress_ratio(i);
+                        const bool     hash  = !mtp && hparams.dsv4_is_hash_layer(i);
+
+                        w.attn_norm = mk(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0, mtp);
+                        w.ffn_norm  = mk(tn(LLM_TENSOR_FFN_NORM,  "weight", i), {n_embd}, 0, mtp);
+                        w.hc_attn_fn    = mk(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc_mult * n_embd, hc_mix}, 0, mtp);
+                        w.hc_attn_base  = mk(tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", i), {hc_mix}, 0, mtp);
+                        w.hc_attn_scale = mk(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), {3}, 0, mtp);
+                        w.hc_ffn_fn     = mk(tn(LLM_TENSOR_HC_FFN_FN,     "weight", i), {hc_mult * n_embd, hc_mix}, 0, mtp);
+                        w.hc_ffn_base   = mk(tn(LLM_TENSOR_HC_FFN_BASE,   "weight", i), {hc_mix}, 0, mtp);
+                        w.hc_ffn_scale  = mk(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {3}, 0, mtp);
+
+                        w.wq_a      = mk(tn(LLM_TENSOR_ATTN_Q_A,      "weight", i), {n_embd, n_lora_q}, 0, mtp);
+                        w.q_a_norm  = mk(tn(LLM_TENSOR_ATTN_Q_A_NORM, "weight", i), {n_lora_q}, 0, mtp);
+                        w.wq_b      = mk(tn(LLM_TENSOR_ATTN_Q_B,      "weight", i), {n_lora_q, n_head * hd}, 0, mtp);
+                        w.wkv       = mk(tn(LLM_TENSOR_DSV4_ATTN_KV,      "weight", i), {n_embd, hd}, 0, mtp);
+                        w.kv_norm   = mk(tn(LLM_TENSOR_DSV4_ATTN_KV_NORM, "weight", i), {hd}, 0, mtp);
+                        w.attn_sink = mk(tn(LLM_TENSOR_DSV4_ATTN_SINK,    "weight", i), {n_head}, 0, mtp);
+                        w.wo_a      = mk(tn(LLM_TENSOR_DSV4_ATTN_O_A,     "weight", i), {n_head * hd / og, og * olr}, 0, mtp);
+                        w.wo_b      = mk(tn(LLM_TENSOR_DSV4_ATTN_O_B,     "weight", i), {og * olr, n_embd}, 0, mtp);
+
+                        if (ratio != 0) {
+                            const int64_t coff = ratio == 4 ? 2 : 1;   // ratio 4 pools overlapping blocks
+                            w.comp_wkv   = mk(tn(LLM_TENSOR_DSV4_COMP_WKV,   "weight", i), {n_embd, coff * hd}, 0, mtp);
+                            w.comp_wgate = mk(tn(LLM_TENSOR_DSV4_COMP_WGATE, "weight", i), {n_embd, coff * hd}, 0, mtp);
+                            w.comp_ape   = mk(tn(LLM_TENSOR_DSV4_COMP_APE,   "weight", i), {coff * hd, (int64_t) ratio}, 0, mtp);
+                            w.comp_norm  = mk(tn(LLM_TENSOR_DSV4_COMP_NORM,  "weight", i), {hd}, 0, mtp);
+                        }
+                        if (ratio == 4) {
+                            w.idx_wq_b         = mk(tn(LLM_TENSOR_DSV4_IDX_WQ_B,         "weight", i), {n_lora_q, idx_heads * idx_dim}, 0, mtp);
+                            w.idx_weights_proj = mk(tn(LLM_TENSOR_DSV4_IDX_WEIGHTS_PROJ, "weight", i), {n_embd, idx_heads}, 0, mtp);
+                            w.idx_wkv          = mk(tn(LLM_TENSOR_DSV4_IDX_WKV,          "weight", i), {n_embd, 2 * idx_dim}, 0, mtp);
+                            w.idx_wgate        = mk(tn(LLM_TENSOR_DSV4_IDX_WGATE,        "weight", i), {n_embd, 2 * idx_dim}, 0, mtp);
+                            w.idx_ape          = mk(tn(LLM_TENSOR_DSV4_IDX_APE,          "weight", i), {2 * idx_dim, 4}, 0, mtp);
+                            w.idx_norm         = mk(tn(LLM_TENSOR_DSV4_IDX_NORM,         "weight", i), {idx_dim}, 0, mtp);
+                        }
+
+                        // router: hash layers look the experts up by token id and carry no score bias; the others carry the bias
+                        w.gate_inp = mk(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0, mtp);
+                        if (hash) {
+                            if (ml.get_weight(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i).str().c_str()) != nullptr) {
+                                throw std::runtime_error(format("deepseek4: hash-routed layer %d (n_hash_layers = %u) must not carry exp_probs_b",
+                                    i, hparams.dsv4_n_hash_layers));
+                            }
+                            w.gate_tid2eid = mk(tn(LLM_TENSOR_DSV4_FFN_GATE_TID2EID, "weight", i), {n_expert_used, n_vocab}, 0, mtp);
+                        } else {
+                            if (ml.get_weight(tn(LLM_TENSOR_DSV4_FFN_GATE_TID2EID, "weight", i).str().c_str()) != nullptr) {
+                                throw std::runtime_error(format("deepseek4: layer %d is not hash-routed (n_hash_layers = %u) but carries ffn_gate_tid2eid",
+                                    i, hparams.dsv4_n_hash_layers));
+                            }
+                            w.exp_probs_b = mk(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0, mtp);
+                        }
+                        w.ffn_gate_exps = mk(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0, mtp);
+                        w.ffn_down_exps = mk(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0, mtp);
+                        w.ffn_up_exps   = mk(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0, mtp);
+                        w.ffn_gate_shexp = mk(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, 0, mtp);
+                        w.ffn_down_shexp = mk(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0, mtp);
+                        w.ffn_up_shexp   = mk(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0, mtp);
+
+                        if (mtp) {
+                            // per-stage extras (model.py DSparkBlock.__init__): stage 0 owns main_proj / main_norm, the LAST stage owns the output side (norm, hc_head,
+                            // both Markov matrices, the confidence head); a one-stage draft owns both. Everything else carries none, and a stray extra is an error.
+                            const int      k      = i - n_layer;
+                            const bool     first  = k == 0, last = k == (int) hparams.dsv4_n_mtp - 1;
+                            const int64_t  rank   = hparams.dsv4_dspark_markov_rank;
+                            const int64_t  n_tgt  = hparams.dsv4_dspark_n_target;
+                            auto stray = [&](llm_tensor t, bool of_first) {
+                                const std::string nm = tn(t, "weight", i).str();
+                                if (ml.get_weight(nm.c_str()) != nullptr) {
+                                    throw std::runtime_error(format("deepseek4: %s: this DSpark extra tensor exists only on the %s stage (blk.%d)", nm.c_str(),
+                                        of_first ? "first" : "last", of_first ? n_layer : n_layer + (int) hparams.dsv4_n_mtp - 1));
+                                }
+                            };
+                            if (first) {
+                                w.dspark_main_proj = mk(tn(LLM_TENSOR_DSV4_DSPARK_MAIN_PROJ, "weight", i), {n_tgt * n_embd, n_embd}, 0, true);   // [dim, n_target * dim]
+                                w.dspark_main_norm = mk(tn(LLM_TENSOR_DSV4_DSPARK_MAIN_NORM, "weight", i), {n_embd}, 0, true);
+                            } else {
+                                stray(LLM_TENSOR_DSV4_DSPARK_MAIN_PROJ, true);
+                                stray(LLM_TENSOR_DSV4_DSPARK_MAIN_NORM, true);
+                            }
+                            if (last) {
+                                w.dspark_norm          = mk(tn(LLM_TENSOR_DSV4_DSPARK_NORM,          "weight", i), {n_embd}, 0, true);
+                                w.dspark_hc_head_fn    = mk(tn(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_FN,    "weight", i), {hc_mult * n_embd, hc_mult}, 0, true);
+                                w.dspark_hc_head_base  = mk(tn(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_BASE,  "weight", i), {hc_mult}, 0, true);
+                                w.dspark_hc_head_scale = mk(tn(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_SCALE, "weight", i), {1}, 0, true);
+                                w.dspark_markov_w1     = mk(tn(LLM_TENSOR_DSV4_DSPARK_MARKOV_W1,     "weight", i), {rank, n_vocab}, 0, true);          // [vocab, rank]
+                                w.dspark_markov_w2     = mk(tn(LLM_TENSOR_DSV4_DSPARK_MARKOV_W2,     "weight", i), {rank, n_vocab}, 0, true);
+                                w.dspark_confidence_proj = mk(tn(LLM_TENSOR_DSV4_DSPARK_CONF_PROJ,   "weight", i), {n_embd + rank, 1}, 0, true);        // [1, dim + rank]
+                            } else {
+                                stray(LLM_TENSOR_DSV4_DSPARK_NORM, false);
+                                stray(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_FN, false);
+                                stray(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_BASE, false);
+                                stray(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_SCALE, false);
+                                stray(LLM_TENSOR_DSV4_DSPARK_MARKOV_W1, false);
+                                stray(LLM_TENSOR_DSV4_DSPARK_MARKOV_W2, false);
+                                stray(LLM_TENSOR_DSV4_DSPARK_CONF_PROJ, false);
+                            }
+                        }
+                    }
+                } break;
             default:
                 throw std::runtime_error("unknown architecture");
         }
@@ -6984,7 +8814,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    ml.init_mappings(!params.mmap_lazy, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -7119,13 +8949,225 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (!ml.tp_stream_done()) {
+        throw std::runtime_error("tp: failed to finish streaming shards to the workers");
+    }
+    ml.tp_recv_all(); // worker: receive this rank's tensors from rank 0 (no-op elsewhere)
+
+    // EP: map the frozen PLE table. A read-only MAP_SHARED mapping with random-access advice: nothing is read until the lookup touches a row, and the pages are clean file cache the kernel can drop
+    if (mapped_ctx) {
+        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        for (ggml_tensor * t = ggml_get_first_tensor(mapped_ctx.get()); t != nullptr; t = ggml_get_next_tensor(mapped_ctx.get(), t)) {
+            const auto & w = ml.require_weight(ggml_get_name(t));
+            std::unique_ptr<llama_mmap> mm = std::make_unique<llama_mmap>(ml.files.at(w.idx).get(), 0, false);
+#ifdef MADV_RANDOM
+            if (madvise(mm->addr(), mm->size(), MADV_RANDOM) != 0) {
+                LLAMA_LOG_WARN("%s: madvise(MADV_RANDOM) on the mapped '%s' failed\n", __func__, ggml_get_name(t));
+            }
+#endif
+            uint8_t * data = (uint8_t *) mm->addr() + w.offs;
+            ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(cpu_dev, data, ggml_nbytes(t), ggml_nbytes(t));
+            if (buf == nullptr) {
+                throw std::runtime_error(format("%s: cannot map '%s'", __func__, ggml_get_name(t)));
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_alloc(buf, t, data);
+            shard_load.mapped_bytes += ggml_nbytes(t);
+            bufs.emplace_back(buf);
+            pimpl->mappings.emplace_back(std::move(mm));
+            tensors_by_name.emplace_back(ggml_get_name(t), t);
+        }
+        pimpl->ctxs_bufs.emplace_back(std::move(mapped_ctx), std::move(bufs));
+    }
+
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
     }
 
+    // what this process paid for the load (the W13 shard-load test, the finetune log): bytes read from the file, tensor bytes held in buffers, tensor bytes that are a file mapping
+    shard_load.file_bytes_read = 0;
+    for (const auto & f : ml.files) {
+        shard_load.file_bytes_read += f ? f->bytes_read() : 0;
+    }
+    shard_load.resident_bytes = 0;
+    for (const auto & cb : pimpl->ctxs_bufs) {
+        for (auto * t = ggml_get_first_tensor(cb.first.get()); t != nullptr; t = ggml_get_next_tensor(cb.first.get(), t)) {
+            shard_load.resident_bytes += ggml_nbytes(t);
+        }
+    }
+    shard_load.resident_bytes -= std::min<uint64_t>(shard_load.resident_bytes, shard_load.mapped_bytes);
+
+    if (arch == LLM_ARCH_GLM_DSA) {
+        build_glm_dsa_absorb_weights();
+        build_glm_mhc_splitk_weights();
+        build_glm_router_f16_weights();
+    }
+
     return true;
+}
+
+// mHC fn mat-vec (m = 24, k = hc * n_embd = 16384, one token): 24 rows give a handful of workgroups on a 40-CU GPU (14 us, 75 GB/s in the graph).
+// The same bytes as n_split chunks of the contraction run as a batched mat-vec (4 chunks: 3 us in test-backend-ops) and GGML_OP_MHC_PRE adds the
+// partial sums. That needs the weights chunk-major [k / n_split, m, n_split] (row m of chunk c = old row m, columns c*kc ..), which a view of the
+// stored [k, m] cannot express (the mat-vec wants dims 0/1 contiguous), so it is built ONCE here as a derived per-layer tensor in the same buffer
+// type (+1.57 MB per site, 141 MB per rank). LLAMA_GLM_MHC_SPLITK=<n> picks the chunk count (default 4; 0/1 = off; must divide k).
+int glm_mhc_splitk_chunks() {
+    const char * v = getenv("LLAMA_GLM_MHC_SPLITK");
+    return v == nullptr || v[0] == '\0' ? 4 : atoi(v);
+}
+
+void llama_model::build_glm_mhc_splitk_weights() {
+    const int n_split = glm_mhc_splitk_chunks();
+    if (n_split <= 1) {
+        return;
+    }
+    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+        auto & layer = layers[il];
+        for (int which = 0; which < 2; ++which) {
+            ggml_tensor *  w   = which == 0 ? layer.hc_attn_fn : layer.hc_ffn_fn;
+            ggml_tensor *& out = which == 0 ? layer.hc_attn_fn_split : layer.hc_ffn_fn_split;
+            if (!w || !w->buffer || w->type != GGML_TYPE_F32 || w->ne[2] != 1 || w->ne[0] % n_split != 0) {
+                continue;
+            }
+            const int64_t K = w->ne[0], M = w->ne[1], kc = K / n_split;
+            ggml_init_params ip = { ggml_tensor_overhead() * 2 + 1024, nullptr, true };
+            ggml_context_ptr ctx_ptr(ggml_init(ip));
+            ggml_tensor * t = ggml_new_tensor_3d(ctx_ptr.get(), GGML_TYPE_F32, kc, M, n_split);
+            ggml_set_name(t, format("blk.%u.%s_split.weight", il, which == 0 ? "hc_attn_fn" : "hc_ffn_fn").c_str());
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), ggml_backend_buffer_get_type(w->buffer));
+            if (!buf) {
+                LLAMA_LOG_WARN("%s: layer %u: no memory for the split-K mHC weights, decode keeps the single mat-vec\n", __func__, il);
+                continue;
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            std::vector<float> src((size_t) K * M), dst((size_t) K * M);
+            ggml_backend_tensor_get(w, src.data(), 0, src.size() * sizeof(float));
+            for (int64_t c = 0; c < n_split; ++c) {
+                for (int64_t m = 0; m < M; ++m) {
+                    memcpy(dst.data() + (size_t) (c * M + m) * kc, src.data() + (size_t) m * K + c * kc, (size_t) kc * sizeof(float));
+                }
+            }
+            ggml_backend_tensor_set(t, dst.data(), 0, dst.size() * sizeof(float));
+            out = t;
+            std::vector<ggml_backend_buffer_ptr> bufs;
+            bufs.emplace_back(buf);
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+        }
+    }
+}
+
+// MoE router [n_embd, n_expert = 288] is F32 and read every token by a mat-vec of 4.7 MB (30 us, 46 per token, 1.4 ms). An F16 copy halves the
+// bytes (~15 us). The copy is derived at load (not in the GGUF), the F32 original stays for the CPU / fallbacks, and the rounding (2^-11 relative per
+// weight) can flip near-tied top-8 selections, so it is OPT-IN: LLAMA_GLM_ROUTER_F16=1. Gate it on perplexity (+-0.01) and the TP replicated-choice
+// check before turning it on for a model.
+bool glm_router_f16_enabled() {
+    const char * v = getenv("LLAMA_GLM_ROUTER_F16");
+    return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+void llama_model::build_glm_router_f16_weights() {
+    if (!glm_router_f16_enabled()) {
+        return;
+    }
+    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+        auto & layer = layers[il];
+        ggml_tensor * w = layer.ffn_gate_inp;
+        if (!w || !w->buffer || w->type != GGML_TYPE_F32 || w->ne[2] != 1 || w->ne[3] != 1 || strstr(ggml_backend_buffer_name(w->buffer), "REPACK") != nullptr) {
+            continue;
+        }
+        const int64_t K = w->ne[0], M = w->ne[1];
+        ggml_init_params ip = { ggml_tensor_overhead() * 2 + 1024, nullptr, true };
+        ggml_context_ptr ctx_ptr(ggml_init(ip));
+        ggml_tensor * t = ggml_new_tensor_2d(ctx_ptr.get(), GGML_TYPE_F16, K, M);
+        ggml_set_name(t, format("blk.%u.ffn_gate_inp_f16.weight", il).c_str());
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), ggml_backend_buffer_get_type(w->buffer));
+        if (!buf) {
+            LLAMA_LOG_WARN("%s: layer %u: no memory for the F16 router, keeping F32\n", __func__, il);
+            continue;
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<float> src((size_t) K * M);
+        std::vector<ggml_fp16_t> dst((size_t) K * M);
+        ggml_backend_tensor_get(w, src.data(), 0, src.size() * sizeof(float));
+        ggml_fp32_to_fp16_row(src.data(), dst.data(), (int64_t) src.size());
+        ggml_backend_tensor_set(t, dst.data(), 0, dst.size() * sizeof(ggml_fp16_t));
+        layer.ffn_gate_inp_f16 = t;
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        bufs.emplace_back(buf);
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+    }
+}
+
+// Absorbed-MLA decode (src/models/glm-dsa.cpp) needs W_k^T per head: [hk, n_lora_kv, n_head_local] with the contraction (hk) contiguous.
+// wkv_b is [n_lora_kv, n_head_local * (hk + hv)] in whatever type the GGUF has (Q4_K, Q6_K, ...); the transpose of its K rows is built ONCE
+// here, dequantized to F32 (exact; a few MB per layer), as an extra per-layer tensor (layer.wk_b, unused by glm-dsa otherwise) in the same
+// buffer type as wkv_b. It is not in the GGUF, and it is built from the rank's own wkv_b shard so it is TP-aware. The V side keeps using
+// wkv_b through strided views.
+void llama_model::build_glm_dsa_absorb_weights() {
+    const int64_t hk = hparams.n_embd_head_qk_nope_dsa, hv = hparams.n_embd_head_v;
+    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+        auto & layer = layers[il];
+        ggml_tensor * w = layer.wkv_b;
+        if (!w || !w->buffer || (w->ne[1] % (hk + hv)) != 0) {
+            continue;
+        }
+        if (strstr(ggml_backend_buffer_name(w->buffer), "REPACK") != nullptr) {
+            continue; // CPU repacked weights cannot be read back in their original layout: decode keeps the expand path
+        }
+        const ggml_type_traits * tr = ggml_get_type_traits(w->type);
+        if (w->type != GGML_TYPE_F32 && !(tr && tr->to_float)) {
+            continue;
+        }
+        const int64_t lora = w->ne[0], nh = w->ne[1] / (hk + hv);
+
+        const bool need_v = w->type != GGML_TYPE_F32; // F32 wkv_b: the V side uses views of it directly
+        ggml_init_params ip = { ggml_tensor_overhead() * 3 + 1024, nullptr, true };
+        ggml_context_ptr ctx_ptr(ggml_init(ip));
+        ggml_tensor * t  = ggml_new_tensor_3d(ctx_ptr.get(), GGML_TYPE_F32, hk, lora, nh);
+        ggml_tensor * tv = need_v ? ggml_new_tensor_3d(ctx_ptr.get(), GGML_TYPE_F32, lora, hv, nh) : nullptr;
+        ggml_set_name(t, format("blk.%u.attn_k_b_absorb.weight", il).c_str());
+        if (tv) ggml_set_name(tv, format("blk.%u.attn_v_b_absorb.weight", il).c_str());
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), ggml_backend_buffer_get_type(w->buffer));
+        if (!buf) {
+            LLAMA_LOG_WARN("%s: layer %u: no memory for the absorbed K weights, decode keeps the expand path\n", __func__, il);
+            continue;
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        const size_t row_bytes = ggml_row_size(w->type, lora);
+        std::vector<uint8_t> raw(row_bytes);
+        std::vector<float>   row((size_t) lora);
+        std::vector<float>   out((size_t) hk * lora * nh), outv(need_v ? (size_t) lora * hv * nh : 0);
+        for (int64_t h = 0; h < nh; ++h) {
+            for (int64_t d = 0; d < hk + hv; ++d) {
+                ggml_backend_tensor_get(w, raw.data(), (size_t) (h * (hk + hv) + d) * row_bytes, row_bytes);
+                if (w->type == GGML_TYPE_F32) {
+                    memcpy(row.data(), raw.data(), row_bytes);
+                } else {
+                    tr->to_float(raw.data(), row.data(), lora);
+                }
+                if (d >= hk) { // V rows are already [lora] contiguous: [lora, hv, n_head]
+                    if (need_v) memcpy(outv.data() + (size_t) (h * hv + (d - hk)) * lora, row.data(), (size_t) lora * sizeof(float));
+                    continue;
+                }
+                for (int64_t l = 0; l < lora; ++l) {
+                    out[(size_t) (h * lora + l) * hk + d] = row[l];
+                }
+            }
+        }
+        ggml_backend_tensor_set(t, out.data(), 0, out.size() * sizeof(float));
+        if (tv) {
+            ggml_backend_tensor_set(tv, outv.data(), 0, outv.size() * sizeof(float));
+            layer.wv_b = tv;
+        }
+        layer.wk_b = t;
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        bufs.emplace_back(buf);
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+    }
 }
 
 std::string llama_model::arch_name() const {
@@ -7150,6 +9192,25 @@ size_t llama_model::n_tensors() const {
 
 size_t llama_model::n_devices() const {
     return devices.size();
+}
+
+bool llama_model::release_host_pages(const struct ggml_tensor * t, size_t off, size_t len) const {
+#ifdef __linux__
+    // Best-effort by design: a slice smaller than a page frees nothing (the page is shared with a neighbour);
+    // such tensors are negligible against the large matrices this exists for, and the caller ignores the result.
+    if (!t || !t->data || len == 0) { return false; }
+    const uintptr_t lo = (uintptr_t) t->data + off, hi = lo + len;
+    for (const auto & m : pimpl->mappings) {
+        const uintptr_t base = (uintptr_t) m->addr();
+        if (lo < base || hi > base + m->size()) { continue; }
+        const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+        const uintptr_t a = (lo + page - 1) & ~(page - 1), b = hi & ~(page - 1);   // whole pages inside the range only: a boundary page is shared with the neighbouring tensor
+        return b > a && madvise((void *) a, b - a, MADV_DONTNEED) == 0;
+    }
+#else
+    (void) t; (void) off; (void) len;
+#endif
+    return false;
 }
 
 uint32_t llama_model::n_gpu_layers() const {
@@ -7280,6 +9341,8 @@ void llama_model::print_info() const {
         arch == LLM_ARCH_PLAMO2 ||
         arch == LLM_ARCH_GRANITE_HYBRID ||
         arch == LLM_ARCH_QWEN3NEXT ||
+        arch == LLM_ARCH_QWEN35 ||
+        arch == LLM_ARCH_QWEN35MOE ||
         arch == LLM_ARCH_NEMOTRON_H ||
         arch == LLM_ARCH_NEMOTRON_H_MOE) {
         LLAMA_LOG_INFO("%s: ssm_d_conv            = %u\n",     __func__, hparams.ssm_d_conv);
@@ -7481,6 +9544,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     switch (arch) {
         // Models that need specific instantiation should be handled in the
         // switch statement
+        case LLM_ARCH_DEEPSEEK4:
+            // one slot per sequence (n_seq_max, up to 32): window ring + Compressor / Indexer state with n_spec_rollback (default 64) rollback slots and n_ctx_seq positions each,
+            // see llama-memory-dsv4.h. n_ctx_seq == n_ctx for one sequence.
+            res = new llama_memory_dsv4(*this, cparams.n_ctx_seq, cparams.n_spec_rollback, cparams.n_seq_max, cparams.offload_kqv);
+            break;
         case LLM_ARCH_BERT:
         case LLM_ARCH_JINA_BERT_V2:
         case LLM_ARCH_JINA_BERT_V3:
@@ -7497,6 +9565,39 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             {
                 res = nullptr;
             } break;
+        case LLM_ARCH_QWEN4EXP:
+            if (hparams.nextn_only) {
+                // MTP draft head (models/qwen4exp.cpp, build_mtp): one dense full-attention layer, cell index == position of the draft window
+                const uint32_t n_main = hparams.n_layer - hparams.nextn_predict_layers;
+                res = new llama_kv_cache(
+                        *this, params.type_k, params.type_v, !cparams.flash_attn, cparams.offload_kqv, cparams.kv_unified,
+                        cparams.n_ctx, cparams.n_seq_max, 1, 0, LLAMA_SWA_TYPE_NONE,
+                        [n_main](int32_t il) { return il >= (int32_t) n_main; }, nullptr);
+                break;
+            }
+            [[fallthrough]];
+        case LLM_ARCH_GLM_DSA:
+            if (hparams.nextn_only) {
+                // MTP draft model (models/glm-dsa.cpp, llm_build_glm_dsa MTP head): only the NextN layer(s) hold a DSA cache
+                // (ckv / indexer pack, F32, cell index == position relative to the draft window), no recurrent state
+                const uint32_t n_main = hparams.n_layer - hparams.nextn_predict_layers;
+                res = new llama_kv_cache(
+                        *this,
+                        GGML_TYPE_F32,
+                        GGML_TYPE_F32,
+                        false,
+                        cparams.offload_kqv,
+                        true,
+                        cparams.n_ctx,
+                        cparams.n_seq_max,
+                        1,
+                        0,
+                        LLAMA_SWA_TYPE_NONE,
+                        [n_main](int32_t il) { return il >= (int32_t) n_main; },
+                        nullptr);
+                break;
+            }
+            [[fallthrough]];
         // Models that need standard caching should rely on recurrent/hybrid
         // checks
         default:
@@ -7536,7 +9637,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
                             /* attn_swa_full     */ params.swa_full,
-                            /* attn_kv_size      */ cparams.n_ctx,
+                            /* attn_kv_size      */ cparams.n_ctx_seq, // cells PER STREAM: n_ctx / n_seq_max with one stream per sequence (kv_unified = false), n_ctx when unified
                             /* attn_n_ubatch     */ cparams.n_ubatch,
                             /* attn_n_pad        */ 1,
                             /* recurrent_type_r  */ GGML_TYPE_F32,
@@ -7547,13 +9648,38 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
+                    } else if (arch == LLM_ARCH_GLM_DSA) {
+                        // glm-dsa: KDA layers -> recurrent state; DSA layers -> a small F32 cache of the MLA latent (K) and the indexer's
+                        // per-token pack (V), see models/glm-dsa.cpp. Never quantized (the cache is 33.8 KB/token over 11 layers and its
+                        // values feed the top-k selection), V never transposed (rows are read back whole).
+                        res = new llama_memory_hybrid(
+                            /* model             */ *this,
+                            /* attn_type_k       */ GGML_TYPE_F32,
+                            /* attn_type_v       */ GGML_TYPE_F32,
+                            /* attn_v_trans      */ false,
+                            /* attn_kv_size      */ cparams.n_ctx,
+                            /* attn_n_pad        */ 1,
+                            /* attn_n_swa        */ 0,
+                            /* attn_swa_type     */ LLAMA_SWA_TYPE_NONE,
+                            /* recurrent_type_k  */ GGML_TYPE_F32,
+                            /* recurrent_type_v  */ GGML_TYPE_F32,
+                            /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                            /* n_seq_max         */ cparams.n_seq_max,
+                            /* offload           */ cparams.offload_kqv,
+                            /* unified           */ cparams.kv_unified,
+                            /* filter_attn       */ [&](int32_t il) {
+                                // DSA trunk layers only: a NextN (MTP) layer in the GGUF is run by a separate draft context
+                                return !hparams.is_recurrent(il) && il < (int32_t) (hparams.n_layer - hparams.nextn_predict_layers);
+                            },
+                            /* filter_recr       */ nullptr,
+                            /* n_spec            */ cparams.n_spec_rollback);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx,
+                            /* attn_kv_size      */ cparams.n_ctx_seq, // cells PER STREAM (n_ctx / n_seq_max when not unified; n_ctx gave every one of the N streams the whole context)
                             /* attn_n_pad        */ 1,
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
@@ -7564,12 +9690,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* n_spec            */ arch == LLM_ARCH_QWEN4EXP ? cparams.n_spec_rollback : 0); // qwen4exp: snapshot rows of the GDN / PLE state (MTP drafts)
                     }
                 } else {
                     llama_memory_i::layer_reuse_cb reuse = nullptr;
 
-                    if (arch == LLM_ARCH_GEMMA3N) {
+                    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4) {
                         reuse = [&](int32_t il) {
                             if (il >= (int32_t) hparams.n_layer_kv_from_start) {
                                 return (int32_t) hparams.n_layer_kv_from_start - (hparams.is_swa(il) ? 2 : 1);
@@ -7818,6 +9945,20 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_gemma3n_iswa>(*this, params);
             } break;
+        case LLM_ARCH_GEMMA4:
+            {
+                static const bool use_landmark = (getenv("LLAMA_LANDMARK_ATTN") != nullptr);
+                if (hparams.n_expert > 0) {
+                    // MoE checkpoint (e.g. 26B-A4B) — landmark is only meaningful
+                    // for the dense ISWA variant; warn if the env var is set on a
+                    // MoE model rather than silently choose between them.
+                    llm = std::make_unique<llm_build_gemma4_moe>(*this, params);
+                } else if (use_landmark) {
+                    llm = std::make_unique<llm_build_gemma4_iswa_landmark>(*this, params);
+                } else {
+                    llm = std::make_unique<llm_build_gemma4_iswa>(*this, params);
+                }
+            } break;
         case LLM_ARCH_GEMMA_EMBEDDING:
             {
                 llm = std::make_unique<llm_build_gemma_embedding>(*this, params);
@@ -8021,6 +10162,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_ernie4_5_moe>(*this, params);
             } break;
+        case LLM_ARCH_PADDLEOCR:
+            {
+                llm = std::make_unique<llm_build_paddleocr>(*this, params);
+            } break;
         case LLM_ARCH_HUNYUAN_MOE:
             {
                 llm = std::make_unique<llm_build_hunyuan_moe>(*this, params);
@@ -8078,6 +10223,18 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_qwen3next>(*this, params);
             } break;
+        case LLM_ARCH_QWEN35:
+            {
+                llm = std::make_unique<llm_build_qwen35>(*this, params);
+            } break;
+        case LLM_ARCH_QWEN35MOE:
+            {
+                llm = std::make_unique<llm_build_qwen35moe>(*this, params);
+            } break;
+        case LLM_ARCH_QWEN4EXP:
+            {
+                llm = std::make_unique<llm_build_qwen4exp>(*this, params);
+            } break;
         case LLM_ARCH_MISTRAL3:
             {
                 llm = std::make_unique<llm_build_mistral3>(*this, params);
@@ -8085,6 +10242,22 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
         case LLM_ARCH_MIMO2:
             {
                 llm = std::make_unique<llm_build_mimo2_iswa>(*this, params);
+            } break;
+        case LLM_ARCH_KIMI_LINEAR:
+            {
+                llm = std::make_unique<llm_build_kimi_linear>(*this, params);
+            } break;
+        case LLM_ARCH_STEP35:
+            {
+                llm = std::make_unique<llm_build_step35_iswa>(*this, params);
+            } break;
+        case LLM_ARCH_GLM_DSA:
+            {
+                llm = std::make_unique<llm_build_glm_dsa>(*this, params);
+            } break;
+        case LLM_ARCH_DEEPSEEK4:
+            {
+                llm = std::make_unique<llm_build_deepseek4>(*this, params);
             } break;
         default:
             GGML_ABORT("fatal error");
@@ -8104,7 +10277,21 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     llm->res->set_outputs();
 
-    return llm->res->get_gf();
+    ggml_cgraph * gf = llm->res->get_gf();
+
+    // One place decides the matmul precision of the whole graph: every MUL_MAT / MUL_MAT_ID node, however it was created (shared helpers, the TP
+    // split ops), is flagged for an architecture that needs chunk-size-invariant results, and none is for any other (the default Vulkan kernels,
+    // bit-identical to the code before the qwen3.8 diagnosis). The graph is built the same way on every TP rank, so every rank picks the same kernels.
+    if (llm_arch_needs_exact_matmul(arch)) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_MUL_MAT_LORA) {
+                ggml_mul_mat_set_exact(node, true);
+            }
+        }
+    }
+
+    return gf;
 }
 
 
@@ -8124,13 +10311,17 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.vocab_only                  =*/ false,
-        /*.use_mmap                    =*/ true,
+        /*.use_mmap                    =*/ LLAMA_MMAP_AUTO,
         /*.use_direct_io               =*/ false,
         /*.use_mlock                   =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
+        /*.mmap_lazy                   =*/ false,
+        /*.zero3_shard_load            =*/ false,
+        /*.tp                          =*/ nullptr,
+        /*.ep                          =*/ nullptr,
     };
 
     return result;
@@ -8178,6 +10369,35 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
 
 int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
+}
+
+int32_t llama_model_n_embd_head_k(const llama_model * model) {
+    return model->hparams.n_embd_head_k;
+}
+
+bool llama_model_is_swa(const llama_model * model, int32_t il) {
+    return model->hparams.is_swa(il);
+}
+
+bool llama_model_has_kv(const llama_model * model, int32_t il) {
+    return model->hparams.has_kv(il);
+}
+
+void llama_model_set_sketch_attn(
+        llama_model * model,
+        int32_t il,
+        struct ggml_tensor * wq,
+        struct ggml_tensor * wk) {
+    GGML_ASSERT(il >= 0 && il < (int32_t)model->layers.size());
+    model->layers[il].sketch_wq = wq;
+    model->layers[il].sketch_wk = wk;
+}
+
+ggml_backend_buffer_type_t llama_model_select_buft(const llama_model * model, int32_t il) {
+    if (!model || il < 0 || (size_t) il >= model->layers.size()) {
+        return nullptr;
+    }
+    return model->select_buft(il);
 }
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
@@ -8235,8 +10455,12 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_WAVTOKENIZER_DEC:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
+        case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_GLM_DSA:
             return LLAMA_ROPE_TYPE_NONE;
 
+        // deepseek4: the reference rotates interleaved (complex) pairs of the last rope_head_dim values -> NORM
+        case LLM_ARCH_DEEPSEEK4:
         // use what we call a normal RoPE, operating on pairs of consecutive head values
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_LLADA:
@@ -8302,6 +10526,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_GEMMA2:
         case LLM_ARCH_GEMMA3:
         case LLM_ARCH_GEMMA3N:
+        case LLM_ARCH_GEMMA4:
         case LLM_ARCH_GEMMA_EMBEDDING:
         case LLM_ARCH_STARCODER2:
         case LLM_ARCH_OPENELM:
@@ -8330,12 +10555,17 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_AFMOE:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_MIMO2:
+        case LLM_ARCH_STEP35:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:
+        case LLM_ARCH_PADDLEOCR:
             return LLAMA_ROPE_TYPE_MROPE;
         case LLM_ARCH_QWEN3VL:
         case LLM_ARCH_QWEN3VLMOE:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
             return LLAMA_ROPE_TYPE_IMROPE;
 
         case LLM_ARCH_GLM4:
@@ -8474,6 +10704,263 @@ bool llama_model_is_diffusion(const llama_model * model) {
     return llm_arch_is_diffusion(model->arch);
 }
 
+bool llama_model_is_mtp_only(const llama_model * model) {
+    return (model->arch == LLM_ARCH_GLM_DSA || model->arch == LLM_ARCH_QWEN4EXP) && model->hparams.nextn_only;
+}
+
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model) {
     return model->tensors_by_name;
+}
+
+// ---------------------------------------------------------------------------
+// Load shortcut head weights from a medusa GGUF into the target model.
+// The GGUF must contain medusa.head.0.up.weight and medusa.head.0.down.weight
+// (both [n_embd, n_embd]) and optionally medusa.layer_indices.
+// ---------------------------------------------------------------------------
+int32_t llama_model_load_shortcut(llama_model * model, const char * path) {
+    if (!model || !path) {
+        return -1;
+    }
+
+    // Free previous shortcut resources (safe to call multiple times)
+    if (model->buf_shortcut) {
+        ggml_backend_buffer_free(model->buf_shortcut);
+        model->buf_shortcut = nullptr;
+    }
+    if (model->ctx_shortcut) {
+        ggml_free(model->ctx_shortcut);
+        model->ctx_shortcut = nullptr;
+    }
+    for (int k = 0; k < llama_model::LLAMA_MAX_SHORTCUT_HEADS; ++k) {
+        model->shortcut_up[k]     = nullptr;
+        model->shortcut_down[k]   = nullptr;
+        model->shortcut_layers[k] = 0;
+    }
+    model->n_shortcut_heads = 0;
+
+    // Open GGUF
+    gguf_init_params gguf_params = { /*.no_alloc =*/ false, /*.ctx =*/ nullptr };
+    ggml_context * gguf_meta_ctx = nullptr;
+    gguf_params.ctx = &gguf_meta_ctx;
+
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path, gguf_params));
+    if (!gguf_ctx) {
+        fprintf(stderr, "%s: failed to open %s\n", __func__, path);
+        return -1;
+    }
+
+    // Read layer_indices array
+    std::vector<int32_t> layer_indices;
+    {
+        int key_id = gguf_find_key(gguf_ctx.get(), "medusa.layer_indices");
+        if (key_id >= 0) {
+            const int n_arr = (int) gguf_get_arr_n(gguf_ctx.get(), key_id);
+            const int32_t * data = (const int32_t *) gguf_get_arr_data(gguf_ctx.get(), key_id);
+            for (int i = 0; i < n_arr && i < llama_model::LLAMA_MAX_SHORTCUT_HEADS; ++i) {
+                layer_indices.push_back(data[i]);
+            }
+        }
+    }
+    // LLAMA_SHORTCUT_LAYER overrides layer_indices from GGUF
+    const char * layer_env = getenv("LLAMA_SHORTCUT_LAYER");
+    if (layer_env) {
+        layer_indices.clear();
+        layer_indices.push_back((int32_t) atoi(layer_env));
+        fprintf(stderr, "%s: LLAMA_SHORTCUT_LAYER=%d override\n", __func__, layer_indices[0]);
+    } else if (layer_indices.empty()) {
+        layer_indices.push_back((int32_t)(model->hparams.n_layer / 4));
+        fprintf(stderr, "%s: no medusa.layer_indices, defaulting to layer %d\n",
+                __func__, layer_indices[0]);
+    }
+
+    // Validate layer indices
+    for (int k = 0; k < (int) layer_indices.size(); ++k) {
+        if (layer_indices[k] >= (int) model->hparams.n_layer) {
+            fprintf(stderr, "%s: layer_indices[%d]=%d >= n_layer %d\n",
+                    __func__, k, layer_indices[k], (int) model->hparams.n_layer);
+            ggml_free(gguf_meta_ctx);
+            return -1;
+        }
+    }
+
+    const int64_t n_embd = model->hparams.n_embd;
+
+    // Probe for head weight tensors — load as many as available.
+    // For hydra: layer_indices may have fewer entries than heads (e.g., 1 index for 4 heads).
+    // Probe up to MAX_SHORTCUT_HEADS regardless of layer_indices count.
+    struct src_pair { ggml_tensor * up; ggml_tensor * down; };
+    std::vector<src_pair> srcs;
+    for (int k = 0; k < llama_model::LLAMA_MAX_SHORTCUT_HEADS; ++k) {
+        char name_up[64], name_down[64];
+        snprintf(name_up,   sizeof(name_up),   "medusa.head.%d.up.weight",   k);
+        snprintf(name_down, sizeof(name_down), "medusa.head.%d.down.weight", k);
+
+        ggml_tensor * su = ggml_get_tensor(gguf_meta_ctx, name_up);
+        ggml_tensor * sd = ggml_get_tensor(gguf_meta_ctx, name_down);
+        if (!su || !sd) {
+            fprintf(stderr, "%s: head %d missing, stopping at %d heads\n", __func__, k, (int) srcs.size());
+            break;
+        }
+        if (su->ne[0] != n_embd || su->ne[1] != n_embd ||
+            sd->ne[0] != n_embd || sd->ne[1] != n_embd) {
+            fprintf(stderr, "%s: head %d shape mismatch (expected [%lld, %lld])\n",
+                    __func__, k, (long long) n_embd, (long long) n_embd);
+            ggml_free(gguf_meta_ctx);
+            return -1;
+        }
+        srcs.push_back({su, sd});
+    }
+
+    if (srcs.empty()) {
+        fprintf(stderr, "%s: no head weights found in %s\n", __func__, path);
+        ggml_free(gguf_meta_ctx);
+        return -1;
+    }
+
+    int n_heads = (int) srcs.size();
+    {
+        const char * max_env = getenv("LLAMA_SHORTCUT_MAX_HEADS");
+        if (max_env) {
+            n_heads = std::min(n_heads, atoi(max_env));
+        }
+    }
+
+    // Create ggml context for all weight tensors (2 per head)
+    const size_t ctx_size = 2 * n_heads * ggml_tensor_overhead();
+    struct ggml_init_params ctx_params = {
+        /*.mem_size   =*/ ctx_size,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx_sc = ggml_init(ctx_params);
+    if (!ctx_sc) {
+        ggml_free(gguf_meta_ctx);
+        return -1;
+    }
+
+    // Determine storage type: convert F32 → F16 to halve memory/bandwidth.
+    // LLAMA_SHORTCUT_F32=1 keeps original type (for debugging).
+    const bool keep_f32 = getenv("LLAMA_SHORTCUT_F32") &&
+                          atoi(getenv("LLAMA_SHORTCUT_F32")) != 0;
+    const ggml_type dst_type = (keep_f32 || srcs[0].up->type == GGML_TYPE_F16)
+        ? srcs[0].up->type : GGML_TYPE_F16;
+
+    // Create tensor metadata for all heads
+    struct dst_pair { ggml_tensor * up; ggml_tensor * down; };
+    std::vector<dst_pair> dsts;
+    for (int k = 0; k < n_heads; ++k) {
+        char name_up[64], name_down[64];
+        snprintf(name_up,   sizeof(name_up),   "shortcut_up.%d",   k);
+        snprintf(name_down, sizeof(name_down), "shortcut_down.%d", k);
+
+        ggml_tensor * up   = ggml_new_tensor_2d(ctx_sc, dst_type, n_embd, n_embd);
+        ggml_tensor * down = ggml_new_tensor_2d(ctx_sc, dst_type, n_embd, n_embd);
+        ggml_set_name(up,   name_up);
+        ggml_set_name(down, name_down);
+        dsts.push_back({up, down});
+    }
+
+    // Allocate single GPU buffer for all tensors
+    ggml_backend_buffer_type_t buft = nullptr;
+    if (!model->devices.empty()) {
+        buft = ggml_backend_dev_buffer_type(model->devices[0]);
+    }
+    if (!buft) {
+        buft = ggml_backend_cpu_buffer_type();
+    }
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_sc, buft);
+    if (!buf) {
+        fprintf(stderr, "%s: failed to allocate shortcut buffer\n", __func__);
+        ggml_free(ctx_sc);
+        ggml_free(gguf_meta_ctx);
+        return -1;
+    }
+
+    // Copy data from GGUF to GPU, converting F32 → F16 if needed
+    const bool needs_convert = (dst_type != srcs[0].up->type);
+    std::vector<ggml_fp16_t> conv_buf;
+    if (needs_convert) {
+        conv_buf.resize(n_embd * n_embd);
+    }
+
+    for (int k = 0; k < n_heads; ++k) {
+        if (needs_convert) {
+            // Convert F32 → F16 on CPU, then upload
+            const float * src_f32;
+
+            src_f32 = (const float *) srcs[k].up->data;
+            for (int64_t i = 0; i < n_embd * n_embd; ++i) {
+                conv_buf[i] = ggml_fp32_to_fp16(src_f32[i]);
+            }
+            ggml_backend_tensor_set(dsts[k].up, conv_buf.data(), 0, ggml_nbytes(dsts[k].up));
+
+            src_f32 = (const float *) srcs[k].down->data;
+            for (int64_t i = 0; i < n_embd * n_embd; ++i) {
+                conv_buf[i] = ggml_fp32_to_fp16(src_f32[i]);
+            }
+            ggml_backend_tensor_set(dsts[k].down, conv_buf.data(), 0, ggml_nbytes(dsts[k].down));
+        } else {
+            // Same type — direct copy
+            ggml_backend_tensor_set(dsts[k].up,   srcs[k].up->data,   0, ggml_nbytes(srcs[k].up));
+            ggml_backend_tensor_set(dsts[k].down, srcs[k].down->data, 0, ggml_nbytes(srcs[k].down));
+        }
+    }
+
+    ggml_free(gguf_meta_ctx);
+
+    // Store in model
+    for (int k = 0; k < n_heads; ++k) {
+        model->shortcut_up[k]     = dsts[k].up;
+        model->shortcut_down[k]   = dsts[k].down;
+        // For hydra: replicate last layer index if fewer indices than heads
+        model->shortcut_layers[k] = layer_indices[std::min(k, (int) layer_indices.size() - 1)];
+    }
+    model->n_shortcut_heads = n_heads;
+    model->ctx_shortcut     = ctx_sc;
+    model->buf_shortcut     = buf;
+
+    const size_t buf_size_mb = ggml_backend_buffer_get_size(buf) / (1024 * 1024);
+    fprintf(stderr, "%s: loaded %d shortcut heads from %s (layers=[", __func__, n_heads, path);
+    for (int k = 0; k < n_heads; ++k) {
+        fprintf(stderr, "%s%d", k ? "," : "", model->shortcut_layers[k]);
+    }
+    fprintf(stderr, "], type=%s%s, n_embd=%lld, %zu MiB)\n",
+            ggml_type_name(dsts[0].up->type),
+            needs_convert ? " (converted from f32)" : "",
+            (long long) n_embd, buf_size_mb);
+
+    return 0;
+}
+
+int32_t llama_get_shortcut_layer(const llama_model * model) {
+    if (!model || model->n_shortcut_heads == 0) {
+        return -1;
+    }
+    return model->shortcut_layers[0];
+}
+
+int32_t llama_get_shortcut_layer_ith(const llama_model * model, int32_t head_idx) {
+    if (!model || head_idx < 0 || head_idx >= model->n_shortcut_heads) {
+        return -1;
+    }
+    return model->shortcut_layers[head_idx];
+}
+
+int32_t llama_get_n_shortcut_heads(const llama_model * model) {
+    if (!model) {
+        return 0;
+    }
+    return model->n_shortcut_heads;
+}
+
+void llama_set_shortcut_primary_head(llama_model * model, int32_t head_idx) {
+    if (!model) {
+        return;
+    }
+    model->shortcut_primary_head = head_idx;
+}
+
+tp_graph_state * llama_model_tp_state(const llama_model * model) {
+    return model->tp_state.get();
 }

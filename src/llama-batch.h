@@ -12,6 +12,8 @@
 #include <unordered_map>
 
 // keep this struct lightweight
+struct llama_hparams;
+
 struct llama_ubatch {
     bool equal_seqs() const {
         return b_equal_seqs != 0;
@@ -68,6 +70,11 @@ struct llama_ubatch {
     std::shared_ptr<data_t> data;
 };
 
+// qwen4exp: the placeholder id the n-gram layer hashes for token i of an EMBEDDINGS batch (ubatch.token == nullptr): <|image_pad|>, or <|video_pad|> when the
+// 4th position dimension of the embeddings carries LLAMA_POS_KIND_VIDEO (and the model knows that id). -1: none known.
+// Defined in llama-kv-cache.cpp, which sees the hparams.
+int32_t q4x_embd_placeholder(const llama_hparams & hp, const llama_ubatch & ubatch, uint32_t i);
+
 // a helper for sanitizing, fulfilling and splitting a batch
 class llama_batch_allocr {
 public:
@@ -108,6 +115,12 @@ public:
 
     // sequence-set-wise split - each ubatch contains a single sequence-set
     llama_ubatch split_seq(uint32_t n_ubatch);
+
+    // ragged multi-sequence split (DeepSeek V4 decode): up to max_seqs sequences, each contributing its next unused tokens, the tokens of one sequence contiguous and in batch
+    // (= position) order inside the ubatch, sequences in the order of their first unused token, n_ubatch rows in all (the last sequence may be cut short; its rest goes to the
+    // next ubatch). Unlike split_equal the sequences need not have the same number of tokens, so a decode batch of N sequences with different row counts is ONE ubatch.
+    // Every token must carry exactly one sequence id (an empty ubatch + an error log otherwise). ubatch.n_seqs is the token count (nothing is equal-sized).
+    llama_ubatch split_ragged(uint32_t n_ubatch, uint32_t max_seqs);
 
     // a helper method for creating a well-defined ubatch of tokens
     // TODO: support embeddings if needed in the future

@@ -53,7 +53,40 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
         cb(cur, "attn_norm", il);
 
         // self_attention
-        {
+        if (kv_lora_rank == 0) {
+            // Standard MHA path (DeepSeek-OCR-2 with use_mla=false)
+            // Q/K weights are not permuted during GGUF conversion, so we must use
+            // NEOX rope type to match HuggingFace's rotate_half implementation.
+            // Use plain RoPE parameters (no YaRN) to avoid contamination from
+            // DeepSeek-V2/V3 YaRN config that may leak into cparams.
+            const int mha_rope_type = GGML_ROPE_TYPE_NEOX;
+            const float mha_kq_scale = 1.0f / sqrtf(float(n_embd_head_k));
+
+            ggml_tensor * Qcur = ggml_mul_mat(ctx0, model.layers[il].wq, cur);
+            cb(Qcur, "Qcur", il);
+
+            ggml_tensor * Kcur = ggml_mul_mat(ctx0, model.layers[il].wk, cur);
+            cb(Kcur, "Kcur", il);
+
+            ggml_tensor * Vcur = ggml_mul_mat(ctx0, model.layers[il].wv, cur);
+            cb(Vcur, "Vcur", il);
+
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_k, n_head, n_tokens);
+            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head_k, n_head_kv, n_tokens);
+            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head_v, n_head_kv, n_tokens);
+
+            Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
+                n_embd_head_k, mha_rope_type, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr,
+                n_embd_head_k, mha_rope_type, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            cb(Qcur, "Qcur", il);
+            cb(Kcur, "Kcur", il);
+
+            cur = build_attn(inp_attn_kv,
+                    model.layers[il].wo, NULL,
+                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, mha_kq_scale, il);
+        } else {
             ggml_tensor * q = NULL;
 
             const bool is_lite = model.layers[il].wq;
@@ -195,6 +228,11 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
 
+        // Debug: mark ffn_inp as output so we can read it after compute
+        if (getenv("LLAMA_DEBUG_LAYERS")) {
+            ggml_set_output(ffn_inp);
+        }
+
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
@@ -239,7 +277,11 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
-        // input for next layer
+        // Debug: mark l_out as output so we can read it after compute
+        if (getenv("LLAMA_DEBUG_LAYERS")) {
+            ggml_set_output(cur);
+        }
+
         inpL = cur;
     }
     cur = inpL;

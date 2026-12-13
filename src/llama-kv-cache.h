@@ -150,7 +150,23 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_stream() const;
 
+    // glm-dsa: the DSA layers read cell i as position i, so the cache must hold exactly positions 0..n-1 of seq_id in cells 0..n-1
+    // and no other sequence's cells (one live sequence at a time). decode() checks this before every batch.
+    bool is_dense_prefix(llama_seq_id seq_id, llama_pos n) const;
+
+    // raw per-layer cache tensors [n_embd_k_gqa(il) | n_embd_v_gqa(il), kv_size, n_stream]; nullptr if the layer has no cache (TEST HOOK)
+    ggml_tensor * get_layer_k(int32_t il) const;
+    ggml_tensor * get_layer_v(int32_t il) const;
+
     bool get_has_shift() const;
+
+    // When training reuses the same gb_opt graph across multiple ubatches that
+    // share this KV cache, get_n_kv()'s natural growth from ubatch to ubatch
+    // would mismatch the cached graph's K view + KQ mask shapes (frozen at
+    // ubatch 0).  Pin n_kv to the full cache size so the cached graph covers
+    // every ubatch in the period; empty cells get -inf in set_input_kq_mask
+    // so attention math stays correct.
+    void set_pin_n_kv(bool pin) const { n_kv_pinned_to_full = pin; }
 
     //
     // graph_build API
@@ -159,12 +175,31 @@ public:
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
     // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    //
+    // `src_override`, when non-null, is used as the tensor the view is taken of,
+    // instead of the raw cache tensor. It must alias the same buffer (in practice
+    // it is the result of cpy_k / cpy_v for this layer, which ggml_set_rows
+    // returns as the written-into destination), so every ne/nb/offset below stays
+    // valid. Training passes it so that the attention read DEPENDS on the cache
+    // write in the graph; otherwise the two are disconnected nodes and the
+    // backward pass cannot reach the K/V projections at all. See
+    // llama_cparams::kv_grad_passthrough.
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo,
+                        ggml_tensor * src_override = nullptr) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo,
+                        ggml_tensor * src_override = nullptr) const;
+    // returns nullptr if the layer has no sketch cache
+    ggml_tensor * get_sk(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+    // store sk_cur (the sketched projection of k_cur) into the sk cache slot.
+    // Returns nullptr if this layer has no sketch cache.
+    ggml_tensor * cpy_sk(ggml_context * ctx, ggml_tensor * sk_cur, ggml_tensor * idxs, int32_t il, const slot_info & sinfo) const;
+
+    // exposes the per-layer sketch dimension; 0 if not allocated.
+    int get_d_sketch(int32_t il) const;
 
     //
     // preparation API
@@ -188,8 +223,15 @@ public:
     // input API
     //
 
-    ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
-    ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    // `idx_i32` builds the index tensor as I32 instead of I64. Training needs
+    // this: ggml's SET_ROWS backward reaches its indices via
+    // ggml_cast(I64 -> I32), and the dup kernel has no I64 source case, so that
+    // path aborts. set_rows accepts I32 natively on CPU and CUDA/HIP, so
+    // emitting I32 up front skips the cast entirely. Inference keeps I64.
+    ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch,
+                                     bool idx_i32 = false) const;
+    ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch,
+                                     bool idx_i32 = false) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -198,6 +240,20 @@ public:
 
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    // qwen4exp (models/qwen4exp.cpp)
+    // columns [col0, col0 + ncols) of every K row of layer il: [ncols, n_kv, n_stream]
+    ggml_tensor * get_k_cols(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, int64_t col0, int64_t ncols) const;
+    // QSA block maps of the streams of this ubatch (one sequence per stream). Blocks cut the position line: block b = positions
+    // [b*ratio, (b+1)*ratio). Per stream: blk_cells I32 [ratio*n_blocks] (the cell of each position slot, 0 where empty),
+    // cell_blk I32 [n_kv] (the block of each cell; n_blocks = the dummy block for an empty cell), per token: blk_valid F32
+    // [n_blocks] (0 for a complete block entirely at or before the query, else -inf) and tail I32 [1] (the query's incomplete
+    // block, n_blocks when there is none); blk_pos I32 [n_blocks] repeated over 4 rope rows and the streams
+    void set_input_q4x_qsa(int32_t * blk_cells, int32_t * cell_blk, float * blk_valid, int32_t * tail, int32_t * blk_pos,
+                           const llama_ubatch * ubatch, uint32_t n_kv, uint32_t n_stream, uint32_t ratio, uint32_t n_blocks) const;
+    // the n_prev tokens before every ubatch token in its own sequence, oldest first ([n_tokens, n_prev]); -1 where the position is
+    // before the sequence start or the cell holds no token id. Reads the cells, so call it after apply_ubatch().
+    void get_q4x_prev_tokens(const llama_ubatch * ubatch, int32_t n_prev, std::vector<int32_t> & out) const;
 
 private:
     const llama_model & model;
@@ -211,8 +267,19 @@ private:
         ggml_tensor * k;
         ggml_tensor * v;
 
+        // Sketch K-projection cache: stores `sketch_wk^T @ K` for the layer,
+        // updated incrementally on each ubatch instead of being recomputed
+        // over the full n_kv. Allocated only for layers whose model entry has
+        // sketch_wk set (i.e. global non-SWA layers in Gemma-4 with a loaded
+        // sketch sidecar). Layout mirrors `k`: 3D [d_sketch * n_head_kv,
+        // kv_size, n_stream] F32, viewed as 4D [d_sketch, n_head_kv, n_kv,
+        // n_stream] for sketch_topk.
+        ggml_tensor * sk = nullptr;
+        int           d_sketch = 0;
+
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
+        std::vector<ggml_tensor *> sk_stream;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -228,6 +295,10 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // see set_pin_n_kv() — flips on for the duration of training opt_epoch_iter
+    // so the cached graph's KV shapes cover the worst-case extent of the period.
+    mutable bool n_kv_pinned_to_full = false;
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
@@ -328,8 +399,12 @@ public:
     uint32_t get_n_kv() const;
 
     // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    // `src_override`: see llama_kv_cache::get_k (training gradient path)
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, ggml_tensor * src_override = nullptr) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, ggml_tensor * src_override = nullptr) const;
+    // returns nullptr when the layer has no sketch cache
+    ggml_tensor * get_sk(ggml_context * ctx, int32_t il) const;
+    int           get_d_sketch(int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be layed out contiguously in memory
@@ -339,12 +414,22 @@ public:
     //   - v_idxs [n_tokens] or [n_tokens*n_embd_v_gqa] depending if V cache is transposed
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
+    // sk_cur shape: [d_sketch, n_tokens, n_head_kv] (sketch_wk^T @ k_cur).
+    // returns nullptr when the layer has no sketch cache.
+    ggml_tensor * cpy_sk(ggml_context * ctx, ggml_tensor * sk_cur, ggml_tensor * idxs, int32_t il) const;
 
     // create destination indices for each head of the current batch for where it would be written in the KV cache
     // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but
     //   helps understand the implementation logic of cpy_k and cpy_v
-    ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
-    ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    // `idx_i32` builds the index tensor as I32 instead of I64. Training needs
+    // this: ggml's SET_ROWS backward reaches its indices via
+    // ggml_cast(I64 -> I32), and the dup kernel has no I64 source case, so that
+    // path aborts. set_rows accepts I32 natively on CPU and CUDA/HIP, so
+    // emitting I32 up front skips the cast entirely. Inference keeps I64.
+    ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch,
+                                     bool idx_i32 = false) const;
+    ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch,
+                                     bool idx_i32 = false) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
@@ -352,6 +437,12 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    // qwen4exp, see llama_kv_cache
+    ggml_tensor * get_k_cols(ggml_context * ctx, int32_t il, int64_t col0, int64_t ncols) const;
+    void set_input_q4x_qsa(int32_t * blk_cells, int32_t * cell_blk, float * blk_valid, int32_t * tail, int32_t * blk_pos,
+                           const llama_ubatch * ubatch, uint32_t n_stream, uint32_t ratio, uint32_t n_blocks) const;
+    void get_q4x_prev_tokens(const llama_ubatch * ubatch, int32_t n_prev, std::vector<int32_t> & out) const;
 
 private:
     llama_memory_status status;

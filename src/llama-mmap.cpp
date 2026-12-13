@@ -191,6 +191,10 @@ struct llama_file::impl {
 
             off_t ret = lseek(fd, 0, SEEK_SET);
             if (ret == -1) {
+                const int err = errno;
+                close(fd);  // the constructor is throwing: the destructor will not run
+                fd = -1;
+                errno = err;
                 throw std::runtime_error(format("seek error: %s", strerror(errno)));
             }
             return true;
@@ -204,9 +208,16 @@ struct llama_file::impl {
         if (fp == NULL) {
             throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
         }
-        seek(0, SEEK_END);
-        size = tell();
-        seek(0, SEEK_SET);
+        try {
+            seek(0, SEEK_END);
+            size = tell();
+            seek(0, SEEK_SET);
+        } catch (...) {
+            // from the constructor the destructor will not run; from the O_DIRECT fallback fp must stay null
+            std::fclose(fp);
+            fp = nullptr;
+            throw;
+        }
     }
 
     size_t tell() const {
@@ -353,7 +364,7 @@ struct llama_file::impl {
     ~impl() {
         if (fd != -1) {
             close(fd);
-        } else {
+        } else if (fp) {  // null after a failed buffered-I/O fallback
             std::fclose(fp);
         }
     }
@@ -397,11 +408,11 @@ int llama_file::file_id() const {
 }
 
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
-void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
+void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); bytes_read_ += len; }
 #ifdef _WIN32
-void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
+void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw(ptr, len); bytes_read_ += len; }
 #else
-void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
+void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); bytes_read_ += len; }
 #endif
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }

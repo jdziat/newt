@@ -910,6 +910,25 @@ static void common_chat_parse_qwen3_coder_xml(common_chat_msg_parser & builder) 
     builder.consume_reasoning_with_xml_tool_calls(form);
 }
 
+// Qwen4-35B-A3B: <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>. The reference parser
+// (qwen4_detector.py, encoding_qwen4.py) takes VALUE exactly as written between ">\n" and "\n</parameter>" (no trimming), so the form
+// carries the newlines and trim_raw_argval stays off; typed arguments come from common_chat_parser_params::arg_types.
+static void common_chat_parse_qwen4_xml(common_chat_msg_parser & builder) {
+    static const xml_tool_call_format form = ([]() {
+        xml_tool_call_format form {};
+        form.scope_start = "<tool_call>";
+        form.tool_start  = "<function=";
+        form.tool_sep    = ">\n";
+        form.key_start   = "<parameter=";
+        form.key_val_sep = ">\n";
+        form.val_end     = "\n</parameter>";
+        form.tool_end    = "</function>";
+        form.scope_end   = "</tool_call>";
+        return form;
+    })();
+    builder.consume_reasoning_with_xml_tool_calls(form);
+}
+
 static void common_chat_parse_kimi_k2(common_chat_msg_parser & builder) {
     static const xml_tool_call_format form = ([]() {
         xml_tool_call_format form {};
@@ -1520,6 +1539,298 @@ static void common_chat_parse_content_only(common_chat_msg_parser & builder) {
     builder.add_content(builder.consume_rest());
 }
 
+// ---- DeepSeek V4: DSML tool calls (models/templates/deepseek-ai-DeepSeek-V4-Flash.jinja, reference: encoding_dsv4.py parse_tool_calls) -------------------------
+//
+//   [reasoning</think>][content]\n\n<｜DSML｜tool_calls>\n
+//   <｜DSML｜invoke name="NAME">\n<｜DSML｜parameter name="KEY" string="true|false">VALUE</｜DSML｜parameter>\n...</｜DSML｜invoke>\n
+//   ...</｜DSML｜tool_calls>
+//
+// string="true": VALUE is the raw string; string="false": VALUE is JSON. Arguments are rebuilt as one JSON object, in the order written.
+// Streaming: a tool call is visible once its name is complete; its arguments grow only by appending (a string value streams as an unclosed JSON string, a
+// JSON value appears when its closing tag has arrived, the closing "}" with the invoke's end tag). A malformed block in a complete (non partial) message makes
+// the whole message plain content (the caller falls back to content only), it is never half executed.
+namespace dsv4 {
+
+static const std::string TC_OPEN    = "<｜DSML｜tool_calls>";
+static const std::string TC_CLOSE   = "</｜DSML｜tool_calls>";
+static const std::string INV_OPEN   = "<｜DSML｜invoke name=\"";
+static const std::string INV_CLOSE  = "</｜DSML｜invoke>";
+static const std::string PAR_OPEN   = "<｜DSML｜parameter name=\"";
+static const std::string PAR_CLOSE  = "</｜DSML｜parameter>";
+static const std::string ATTR_TRUE  = "\" string=\"true\">";
+static const std::string ATTR_FALSE = "\" string=\"false\">";
+static const std::string ATTR_NONE  = "\">";
+
+enum class match { no, partial, full };   // partial: the input ends inside `lit`
+
+static match match_at(const std::string & s, size_t pos, const std::string & lit) {
+    const size_t n = std::min(lit.size(), s.size() - std::min(pos, s.size()));
+    if (pos > s.size() || s.compare(pos, n, lit, 0, n) != 0) {
+        return match::no;
+    }
+    return n == lit.size() ? match::full : match::partial;
+}
+
+static size_t skip_ws(const std::string & s, size_t pos) {
+    while (pos < s.size() && std::isspace((unsigned char) s[pos])) {
+        ++pos;
+    }
+    return pos;
+}
+
+// longest prefix of s that does not end inside a UTF-8 sequence
+static size_t utf8_complete_len(const std::string & s, size_t len) {
+    size_t i = len;
+    for (size_t back = 0; back < 4 && i > 0; ++back) {
+        --i;
+        const unsigned char c = (unsigned char) s[i];
+        if ((c & 0x80) == 0) {
+            return len;
+        }
+        if ((c & 0xC0) == 0xC0) {
+            const size_t need = (c & 0xF8) == 0xF0 ? 4 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xE0) == 0xC0 ? 2 : 1;
+            return len - i >= need ? len : i;
+        }
+    }
+    return len;
+}
+
+static std::string json_str(const std::string & s) {
+    return json(s).dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+struct call {
+    std::string name;
+    std::vector<std::string> members;   // `"key": value` fragments of the finished parameters
+    std::string open_member;            // a string parameter still being written (leading `"key": "` + escaped text so far), else empty
+    bool        done = false;
+    std::string arguments() const {
+        if (members.empty() && open_member.empty()) {
+            return done ? "{}" : "";
+        }
+        std::string out = "{";
+        for (size_t i = 0; i < members.size(); ++i) {
+            out += (i ? ", " : "") + members[i];
+        }
+        if (!open_member.empty()) {
+            out += (members.empty() ? "" : ", ") + open_member;
+        }
+        return done ? out + "}" : out;
+    }
+};
+
+enum class state { done, need_more, malformed };
+
+// Parses the invoke blocks after TC_OPEN. `pos` ends after TC_CLOSE when the result is `done`.
+static state parse_block(const std::string & s, size_t & pos, bool is_partial, std::vector<call> & calls) {
+    const auto incomplete = [&]() { return is_partial ? state::need_more : state::malformed; };
+    while (true) {
+        pos = skip_ws(s, pos);
+        if (const auto m = match_at(s, pos, INV_OPEN); m == match::partial) {
+            return incomplete();
+        } else if (m == match::no) {
+            if (pos >= s.size()) {
+                return incomplete();
+            }
+            const auto c = match_at(s, pos, TC_CLOSE);
+            if (c == match::full) {
+                pos += TC_CLOSE.size();
+                return state::done;
+            }
+            return c == match::partial ? incomplete() : state::malformed;
+        }
+        pos += INV_OPEN.size();
+
+        // invoke name: up to `">`
+        const size_t q = s.find('"', pos);
+        if (q == std::string::npos || q + 1 >= s.size()) {
+            return incomplete();
+        }
+        if (s[q + 1] != '>' || q == pos) {
+            return state::malformed;
+        }
+        calls.emplace_back();
+        call & c = calls.back();
+        c.name = s.substr(pos, q - pos);
+        pos = q + 2;
+
+        while (true) {
+            pos = skip_ws(s, pos);
+            if (pos >= s.size()) {
+                return incomplete();
+            }
+            const auto ic = match_at(s, pos, INV_CLOSE);
+            if (ic == match::full) {
+                pos += INV_CLOSE.size();
+                c.done = true;
+                break;
+            }
+            const auto po = match_at(s, pos, PAR_OPEN);
+            if (po == match::partial || (ic == match::partial && po == match::no)) {
+                return incomplete();
+            }
+            if (po == match::no) {
+                return state::malformed;
+            }
+            pos += PAR_OPEN.size();
+            const size_t kq = s.find('"', pos);
+            if (kq == std::string::npos) {
+                return incomplete();
+            }
+            const std::string key = s.substr(pos, kq - pos);
+            if (key.empty()) {
+                return state::malformed;
+            }
+            bool is_str = true;
+            const auto mt = match_at(s, kq, ATTR_TRUE);
+            const auto mf = match_at(s, kq, ATTR_FALSE);
+            const auto mn = match_at(s, kq, ATTR_NONE);   // attribute missing: a string, as the reference's default reading of untyped text
+            if (mt == match::full) {
+                pos = kq + ATTR_TRUE.size();
+            } else if (mf == match::full) {
+                is_str = false;
+                pos = kq + ATTR_FALSE.size();
+            } else if (mn == match::full) {
+                pos = kq + ATTR_NONE.size();
+            } else if (mt == match::partial || mf == match::partial || mn == match::partial) {
+                return incomplete();
+            } else {
+                return state::malformed;
+            }
+            const std::string member_head = json_str(key) + ": ";
+            for (const auto & m : c.members) {
+                if (m.compare(0, member_head.size(), member_head) == 0) {
+                    return state::malformed;   // duplicate parameter name
+                }
+            }
+
+            const size_t close = s.find(PAR_CLOSE, pos);
+            if (close == std::string::npos) {
+                if (is_partial && is_str) {
+                    // stream the string: hold back a possible start of the closing tag and an unfinished UTF-8 sequence
+                    std::string rest = s.substr(pos);
+                    const size_t hold = string_find_partial_stop(rest, PAR_CLOSE);
+                    if (hold != std::string::npos) {
+                        rest.resize(hold);
+                    }
+                    rest.resize(utf8_complete_len(rest, rest.size()));
+                    const std::string quoted = json_str(rest);
+                    c.open_member = member_head + quoted.substr(0, quoted.size() - 1);   // drop the closing quote: the string is still open
+                }
+                return incomplete();
+            }
+            const std::string value = s.substr(pos, close - pos);
+            pos = close + PAR_CLOSE.size();
+            c.open_member.clear();
+            if (is_str) {
+                c.members.push_back(member_head + json_str(value));
+            } else {
+                auto parsed = json::parse(value, nullptr, /* allow_exceptions= */ false);
+                // string="false" must hold JSON; anything else is the model's slip, read it as the string it plainly is
+                c.members.push_back(member_head + (parsed.is_discarded() ? json_str(value) : value));
+            }
+        }
+    }
+}
+
+struct parsed {
+    std::string content;                // text before the first tool block, plus any text after / between blocks
+    std::vector<call> calls;
+    state st = state::done;
+};
+
+// `text` is everything after the reasoning
+static parsed parse_tools(const std::string & text, bool is_partial) {
+    parsed out;
+    size_t pos = 0;
+    const size_t open = text.find(TC_OPEN);
+    std::string before;
+    if (open == std::string::npos) {
+        size_t end = text.size();
+        if (is_partial) {
+            if (const size_t hold = string_find_partial_stop(text, TC_OPEN); hold != std::string::npos) {
+                end = hold;
+            }
+        }
+        before = text.substr(0, end);
+        // the blank line before a tool block is not content; while streaming it may be the start of one
+        if (is_partial) {
+            for (int n = 0; n < 2 && !before.empty() && before.back() == '\n'; ++n) {
+                before.pop_back();
+            }
+        }
+        out.content = before;
+        return out;
+    }
+    before = text.substr(0, open);
+    for (int n = 0; n < 2 && !before.empty() && before.back() == '\n'; ++n) {
+        before.pop_back();
+    }
+    out.content = before;
+    pos = open + TC_OPEN.size();
+    while (true) {
+        out.st = parse_block(text, pos, is_partial, out.calls);
+        if (out.st != state::done) {
+            return out;
+        }
+        // another block, or text after the last one
+        const size_t next = skip_ws(text, pos);
+        const auto m = match_at(text, next, TC_OPEN);
+        if (m == match::full) {
+            pos = next + TC_OPEN.size();
+            continue;
+        }
+        if (m == match::partial && is_partial) {
+            out.st = state::need_more;
+            return out;
+        }
+        std::string after = text.substr(next);
+        if (!after.empty()) {
+            out.content += (out.content.empty() ? "" : "\n\n") + after;
+        }
+        return out;
+    }
+}
+
+static void parse(common_chat_msg_parser & builder) {
+    const auto & syn = builder.syntax();
+    // a reasoning block still open when a complete message ends: the model never wrote </think>, so what it wrote is the reply (it may hold the tool calls)
+    const bool no_close = syn.thinking_forced_open && !builder.is_partial() && builder.input().find("</think>", builder.pos()) == std::string::npos;
+    if (!no_close) {
+        builder.try_parse_reasoning("<think>", "</think>");
+    }
+    const std::string text = builder.consume_rest();
+    if (!syn.parse_tool_calls) {
+        builder.add_content(text);
+        return;
+    }
+    const auto p = parse_tools(text, builder.is_partial());
+    if (p.st == state::malformed) {
+        throw common_chat_msg_partial_exception("malformed DSML tool call block");
+    }
+    builder.add_content(p.content);
+    for (const auto & c : p.calls) {
+        builder.add_tool_call(c.name, "", c.arguments());
+    }
+}
+
+} // namespace dsv4
+
+static void common_chat_parse_deepseek_v4(common_chat_msg_parser & builder) {
+    // Parse into a scratch parser: a malformed block throws before `builder` holds anything, so the caller's fallback (the whole message as content) cannot
+    // double up on reasoning / content that this function already added.
+    common_chat_msg_parser scratch(builder.input(), builder.is_partial(), builder.syntax());
+    scratch.move_to(builder.pos());
+    dsv4::parse(scratch);
+    const auto & r = scratch.result();
+    builder.add_reasoning_content(r.reasoning_content);
+    builder.add_content(r.content);
+    for (const auto & tc : r.tool_calls) {
+        builder.add_tool_call(tc.name, tc.id, tc.arguments);
+    }
+    builder.move_to(builder.input().size());
+}
+
 static void common_chat_parse(common_chat_msg_parser & builder) {
     LOG_DBG("Parsing input with format %s: %s\n", common_chat_format_name(builder.syntax().format), builder.input().c_str());
 
@@ -1593,6 +1904,9 @@ static void common_chat_parse(common_chat_msg_parser & builder) {
         case COMMON_CHAT_FORMAT_QWEN3_CODER_XML:
             common_chat_parse_qwen3_coder_xml(builder);
             break;
+        case COMMON_CHAT_FORMAT_QWEN4_XML:
+            common_chat_parse_qwen4_xml(builder);
+            break;
         case COMMON_CHAT_FORMAT_APRIEL_1_5:
             common_chat_parse_apriel_1_5(builder);
             break;
@@ -1605,6 +1919,9 @@ static void common_chat_parse(common_chat_msg_parser & builder) {
         case COMMON_CHAT_FORMAT_EXAONE_MOE:
             common_chat_parse_exaone_moe(builder);
             break;
+        case COMMON_CHAT_FORMAT_DEEPSEEK_V4:
+            common_chat_parse_deepseek_v4(builder);
+            break;
         default:
             throw std::runtime_error(std::string("Unsupported format: ") + common_chat_format_name(builder.syntax().format));
     }
@@ -1614,7 +1931,8 @@ static void common_chat_parse(common_chat_msg_parser & builder) {
 common_chat_msg common_chat_parse(const std::string & input, bool is_partial, const common_chat_parser_params & syntax) {
     if (syntax.format == COMMON_CHAT_FORMAT_PEG_SIMPLE ||
         syntax.format == COMMON_CHAT_FORMAT_PEG_NATIVE ||
-        syntax.format == COMMON_CHAT_FORMAT_PEG_CONSTRUCTED) {
+        syntax.format == COMMON_CHAT_FORMAT_PEG_CONSTRUCTED ||
+        syntax.format == COMMON_CHAT_FORMAT_GEMMA4) {
         return common_chat_peg_parse(syntax.parser, input, is_partial, syntax);
     }
     common_chat_msg_parser builder(input, is_partial, syntax);
@@ -1653,6 +1971,9 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena & parser, const std
 
     if (syntax.format == COMMON_CHAT_FORMAT_PEG_NATIVE) {
         auto mapper = common_chat_peg_native_mapper(msg);
+        mapper.from_ast(ctx.ast, result);
+    } else if (syntax.format == COMMON_CHAT_FORMAT_GEMMA4) {
+        auto mapper = common_chat_peg_gemma4_mapper(msg, is_partial);
         mapper.from_ast(ctx.ast, result);
     } else if (syntax.format == COMMON_CHAT_FORMAT_PEG_CONSTRUCTED) {
         auto mapper = common_chat_peg_constructed_mapper(msg);

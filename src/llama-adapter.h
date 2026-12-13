@@ -83,4 +83,41 @@ struct llama_adapter_lora {
     }
 };
 
+// Create new LoRA adapter with random initialization for training
+// target_modules: list of module name patterns to create LoRA for (null = all linear layers)
+// buft: buffer type for LoRA tensor allocation (null = CPU). For training, pass the GPU buffer type
+//        to avoid expensive CPU↔GPU transfers during forward/backward pass.
+llama_adapter_lora * llama_adapter_lora_create(
+        llama_model * model,
+        int rank,
+        float alpha,
+        const char ** target_modules,
+        int n_target_modules,
+        ggml_backend_buffer_type_t buft = nullptr);
+
+// Save trained LoRA adapter weights to GGUF file
+// model is needed to write general.architecture metadata required for loading
+bool llama_adapter_lora_save(
+        const llama_adapter_lora * adapter,
+        const llama_model * model,
+        const char * path);
+
 using llama_adapter_loras = std::unordered_map<llama_adapter_lora *, float>;
+
+// DeepSeek V4 Flash (arch deepseek4): which weights its graph runs through build_lora_mm (so an adapter on them has an effect and a gradient). A LoRA on any other tensor would be
+// silently ignored by the graph: the dense attention projections wq_a / wq_b / wkv / wo_b, the shared expert, the MAIN compressor's wkv / wgate, and the routed experts
+// ffn_{gate,up,down}_exps (ONE adapter pair shared by all experts of the tensor: A [K, r], B [r, ff], build_lora_mm_id). NOT: the grouped wo_a, the indexer (its selection is
+// discrete, no gradient reaches it), the router and the embeddings.
+bool llama_dsv4_lora_target_supported(const std::string & tensor_name);
+
+// qwen4exp: tensors a default LoRA skips (indexer, PLE conv kernel, router, NextN head); an explicit target list can still name them
+bool llama_q4x_lora_default_skip(const std::string & tensor_name);
+
+// How a supported DeepSeek V4 LoRA target sits in a tensor-parallel group (see src/llama-tp-shard.cpp: the weight is cut by the shard plan):
+//   REPLICATED  the weight is replicated (attn_q_a, attn_kv, compressor.*): A and B are replicated and their gradients are whole on every rank
+//   COL         the weight is cut on its OUTPUT dim (attn_q_b, ffn_{gate,up}_{shexp,exps}): A [in, r] is replicated but its gradient is a per-rank part (all-reduced);
+//               B [r, out_local] is this rank's slice
+//   ROW         the weight is cut on its INPUT dim (attn_o_b, ffn_down_{shexp,exps}): A [in_local, r] is this rank's slice; B [r, out] is replicated and its
+//               gradient is a per-rank part (all-reduced)
+enum llama_dsv4_lora_tp_kind { LLAMA_DSV4_LORA_TP_REPLICATED, LLAMA_DSV4_LORA_TP_COL, LLAMA_DSV4_LORA_TP_ROW };
+llama_dsv4_lora_tp_kind llama_dsv4_lora_tp_kind_of(const std::string & tensor_name);   // names that are not supported targets count as REPLICATED (the training gate refuses them)

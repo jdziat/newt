@@ -142,10 +142,13 @@ class Keys:
         EMBEDDING_SCALE                   = "{arch}.embedding_scale"
         TOKEN_SHIFT_COUNT                 = "{arch}.token_shift_count"
         INTERLEAVE_MOE_LAYER_STEP         = "{arch}.interleave_moe_layer_step"
+        FULL_ATTENTION_INTERVAL           = "{arch}.full_attention_interval"
         ACTIVATION_SPARSITY_SCALE         = "{arch}.activation_sparsity_scale"
         ALTUP_ACTIVE_IDX                  = "{arch}.altup.active_idx"
         ALTUP_NUM_INPUTS                  = "{arch}.altup.num_inputs"
         EMBD_LENGTH_PER_LAYER_INP         = "{arch}.embedding_length_per_layer_input"
+        SWIGLU_CLAMP_EXP                  = "{arch}.swiglu_clamp_exp"
+        SWIGLU_CLAMP_SHEXP                = "{arch}.swiglu_clamp_shexp"
         DENSE_FEAT_IN_SIZE                = "{arch}.{dense}_feat_in"
         DENSE_FEAT_OUT_SIZE               = "{arch}.{dense}_feat_out"
 
@@ -174,25 +177,33 @@ class Keys:
         TEMPERATURE_LENGTH           = "{arch}.attention.temperature_length"
         KEY_LENGTH_MLA               = "{arch}.attention.key_length_mla"
         VALUE_LENGTH_MLA             = "{arch}.attention.value_length_mla"
+        KEY_LENGTH_SWA               = "{arch}.attention.key_length_swa"
+        VALUE_LENGTH_SWA             = "{arch}.attention.value_length_swa"
         SHARED_KV_LAYERS             = "{arch}.attention.shared_kv_layers"
         SLIDING_WINDOW_PATTERN       = "{arch}.attention.sliding_window_pattern"
         TEMPERATURE_SCALE            = "{arch}.attention.temperature_scale"
+        INDEX_TOPK                   = "{arch}.attention.index_topk"
+        LAYER_TYPES                  = "{arch}.attention.layer_types"
+        INDEXER_HEAD_COUNT           = "{arch}.attention.indexer.head_count"
+        INDEXER_KEY_LENGTH           = "{arch}.attention.indexer.key_length"
+        INDEXER_POOL_SIZE            = "{arch}.attention.indexer.pool_size"
 
     class Rope:
-        DIMENSION_COUNT          = "{arch}.rope.dimension_count"
-        DIMENSION_SECTIONS       = "{arch}.rope.dimension_sections"
-        FREQ_BASE                = "{arch}.rope.freq_base"
-        FREQ_BASE_SWA            = "{arch}.rope.freq_base_swa"
-        SCALING_TYPE             = "{arch}.rope.scaling.type"
-        SCALING_FACTOR           = "{arch}.rope.scaling.factor"
-        SCALING_ATTN_FACTOR      = "{arch}.rope.scaling.attn_factor"
-        SCALING_ORIG_CTX_LEN     = "{arch}.rope.scaling.original_context_length"
-        SCALING_FINETUNED        = "{arch}.rope.scaling.finetuned"
-        SCALING_YARN_LOG_MUL     = "{arch}.rope.scaling.yarn_log_multiplier"
-        SCALING_YARN_EXT_FACTOR  = "{arch}.rope.scaling.yarn_ext_factor"
-        SCALING_YARN_ATTN_FACTOR = "{arch}.rope.scaling.yarn_attn_factor"
-        SCALING_YARN_BETA_FAST   = "{arch}.rope.scaling.yarn_beta_fast"
-        SCALING_YARN_BETA_SLOW   = "{arch}.rope.scaling.yarn_beta_slow"
+        DIMENSION_COUNT           = "{arch}.rope.dimension_count"
+        DIMENSION_COUNT_SWA       = "{arch}.rope.dimension_count_swa"
+        DIMENSION_SECTIONS        = "{arch}.rope.dimension_sections"
+        FREQ_BASE                 = "{arch}.rope.freq_base"
+        FREQ_BASE_SWA             = "{arch}.rope.freq_base_swa"
+        SCALING_TYPE              = "{arch}.rope.scaling.type"
+        SCALING_FACTOR            = "{arch}.rope.scaling.factor"
+        SCALING_ATTN_FACTOR       = "{arch}.rope.scaling.attn_factor"
+        SCALING_ORIG_CTX_LEN      = "{arch}.rope.scaling.original_context_length"
+        SCALING_FINETUNED         = "{arch}.rope.scaling.finetuned"
+        SCALING_YARN_LOG_MUL      = "{arch}.rope.scaling.yarn_log_multiplier"
+        SCALING_YARN_EXT_FACTOR   = "{arch}.rope.scaling.yarn_ext_factor"
+        SCALING_YARN_ATTN_FACTOR  = "{arch}.rope.scaling.yarn_attn_factor"
+        SCALING_YARN_BETA_FAST    = "{arch}.rope.scaling.yarn_beta_fast"
+        SCALING_YARN_BETA_SLOW    = "{arch}.rope.scaling.yarn_beta_slow"
 
     class Split:
         LLM_KV_SPLIT_NO            = "split.no"
@@ -206,6 +217,55 @@ class Keys:
         TIME_STEP_RANK = "{arch}.ssm.time_step_rank"
         GROUP_COUNT    = "{arch}.ssm.group_count"
         DT_B_C_RMS     = "{arch}.ssm.dt_b_c_rms"
+
+    class KDA:
+        HEAD_DIM = "{arch}.kda.head_dim"
+
+    class MHC:
+        HC_MULT       = "{arch}.mhc.hc_mult"
+        SINKHORN_ITERS = "{arch}.mhc.sinkhorn_iters"
+        EPS           = "{arch}.mhc.eps"
+
+    class DSV4:
+        COMPRESS_RATIOS      = "{arch}.compress_ratios"
+        HC_MULT              = "{arch}.hc_mult"
+        HC_SINKHORN_ITERS    = "{arch}.hc_sinkhorn_iters"
+        HC_EPS               = "{arch}.hc_eps"
+        SLIDING_WINDOW       = "{arch}.sliding_window"
+        O_GROUPS             = "{arch}.o_groups"
+        O_LORA_RANK          = "{arch}.o_lora_rank"
+        Q_LORA_RANK          = "{arch}.q_lora_rank"
+        N_HASH_LAYERS        = "{arch}.n_hash_layers"
+        ORIGINAL_LAYER_IDS   = "{arch}.original_layer_ids"
+        SWIGLU_LIMIT         = "{arch}.swiglu_limit"
+        ROUTE_SCALE          = "{arch}.route_scale"
+        COMPRESS_ROPE_THETA  = "{arch}.compress_rope_theta"
+        INDEXER_N_HEAD       = "{arch}.indexer.n_head"
+        INDEXER_HEAD_DIM     = "{arch}.indexer.head_dim"
+        INDEXER_TOP_K        = "{arch}.indexer.top_k"
+        # DSpark / mtp stages (provisional until the DSpark milestone)
+        DSPARK_BLOCK_SIZE    = "{arch}.dspark.block_size"
+        DSPARK_NOISE_TOKEN_ID = "{arch}.dspark.noise_token_id"
+        DSPARK_TARGET_LAYER_IDS = "{arch}.dspark.target_layer_ids"
+        DSPARK_MARKOV_RANK   = "{arch}.dspark.markov_rank"
+        DSPARK_ONLY          = "{arch}.dspark.only"
+
+    class Qwen4Exp:
+        # qwen4exp (Qwen3.8-Flash-Next); names as written by llama.cpp PR #27742 and the public GGUFs
+        HC_COUNT           = "{arch}.hyper_connection.count"
+        HC_LOW_RANK        = "{arch}.hyper_connection.low_rank"
+        INDEXER_TOP_K      = "{arch}.attention.indexer.top_k"
+        COMPRESS_RATIOS    = "{arch}.attention.compress_ratios"
+        PLE_LAYERS         = "{arch}.ple.layers"
+        PLE_NGRAM_SIZE     = "{arch}.ple.ngram_size"
+        PLE_HEADS_PER_NGRAM = "{arch}.ple.heads_per_ngram"
+        PLE_CONV_KERNEL    = "{arch}.ple.conv_kernel"
+        PLE_LAYER_MULTIPLIERS = "{arch}.ple.layer_multipliers"
+        PLE_HEAD_OFFSETS   = "{arch}.ple.head_offsets"
+        PLE_HEAD_VOCAB_SIZES = "{arch}.ple.head_vocab_sizes"
+        PLE_EOS_TOKEN_ID   = "{arch}.ple.eos_token_id"
+        PLE_IMAGE_TOKEN_ID = "{arch}.ple.image_token_id"
+        PLE_VIDEO_TOKEN_ID = "{arch}.ple.video_token_id"
 
     class WKV:
         HEAD_SIZE = "{arch}.wkv.head_size"
@@ -293,6 +353,10 @@ class Keys:
         IMAGE_MEAN          = "clip.vision.image_mean"
         IMAGE_STD           = "clip.vision.image_std"
         SPATIAL_MERGE_SIZE  = "clip.vision.spatial_merge_size"
+        IMAGE_MIN_PIXELS    = "clip.vision.image_min_pixels"
+        IMAGE_MAX_PIXELS    = "clip.vision.image_max_pixels"
+        VIDEO_MIN_PIXELS    = "clip.vision.video_min_pixels"
+        VIDEO_MAX_PIXELS    = "clip.vision.video_max_pixels"
         USE_GELU            = "clip.use_gelu"
         USE_SILU            = "clip.use_silu"
         N_WA_PATTERN        = "clip.vision.n_wa_pattern" # used by qwen2.5vl
@@ -323,7 +387,86 @@ class Keys:
             STACK_FACTOR    = "clip.audio.projector.stack_factor"
 
     class Diffusion:
-        SHIFT_LOGITS        = "diffusion.shift_logits"
+        # Text-diffusion parameter (LLaDA, Dream, etc.)
+        SHIFT_LOGITS                    = "diffusion.shift_logits"
+
+        # General diffusion parameters (image/video generation)
+        MODEL_TYPE                      = "diffusion.model_type"
+        IN_CHANNELS                     = "diffusion.in_channels"
+        OUT_CHANNELS                    = "diffusion.out_channels"
+        LATENT_CHANNELS                 = "diffusion.latent_channels"
+        PREDICTION_TYPE                 = "diffusion.prediction_type"
+
+        # Image size parameters
+        IMAGE_SIZE                      = "diffusion.image_size"
+        SAMPLE_SIZE                     = "diffusion.sample_size"
+
+        class Scheduler:
+            TYPE                        = "diffusion.scheduler.type"
+            TIMESTEPS                   = "diffusion.scheduler.timesteps"
+            BETA_START                  = "diffusion.scheduler.beta_start"
+            BETA_END                    = "diffusion.scheduler.beta_end"
+            BETA_SCHEDULE               = "diffusion.scheduler.beta_schedule"
+
+        class VAE:
+            SCALING_FACTOR              = "diffusion.vae.scaling_factor"
+            SHIFT_FACTOR                = "diffusion.vae.shift_factor"
+
+            class Encoder:
+                IN_CHANNELS             = "diffusion.vae.encoder.in_channels"
+                OUT_CHANNELS            = "diffusion.vae.encoder.out_channels"
+                BLOCK_COUNT             = "diffusion.vae.encoder.block_count"
+                EMBEDDING_LENGTH        = "diffusion.vae.encoder.embedding_length"
+                DOUBLE_Z                = "diffusion.vae.encoder.double_z"
+                CHANNEL_MULT            = "diffusion.vae.encoder.channel_mult"
+                RESNET_GROUPS           = "diffusion.vae.encoder.resnet_groups"
+
+            class Decoder:
+                IN_CHANNELS             = "diffusion.vae.decoder.in_channels"
+                OUT_CHANNELS            = "diffusion.vae.decoder.out_channels"
+                BLOCK_COUNT             = "diffusion.vae.decoder.block_count"
+                EMBEDDING_LENGTH        = "diffusion.vae.decoder.embedding_length"
+                CHANNEL_MULT            = "diffusion.vae.decoder.channel_mult"
+                RESNET_GROUPS           = "diffusion.vae.decoder.resnet_groups"
+
+        class UNet:
+            IN_CHANNELS                 = "diffusion.unet.in_channels"
+            OUT_CHANNELS                = "diffusion.unet.out_channels"
+            BLOCK_COUNT                 = "diffusion.unet.block_count"
+            CONTEXT_DIM                 = "diffusion.unet.context_dim"
+            MODEL_CHANNELS              = "diffusion.unet.model_channels"
+            ATTENTION_HEAD_COUNT        = "diffusion.unet.attention.head_count"
+            TRANSFORMER_DEPTH           = "diffusion.unet.transformer_depth"
+            CHANNEL_MULT                = "diffusion.unet.channel_mult"
+            USE_LINEAR_PROJECTION       = "diffusion.unet.use_linear_projection"
+            TIME_EMBEDDING_DIM          = "diffusion.unet.time_embedding_dim"
+
+        class DiT:
+            IN_CHANNELS                 = "diffusion.dit.in_channels"
+            OUT_CHANNELS                = "diffusion.dit.out_channels"
+            HIDDEN_SIZE                 = "diffusion.dit.hidden_size"
+            DEPTH                       = "diffusion.dit.depth"
+            NUM_HEADS                   = "diffusion.dit.num_heads"
+            PATCH_SIZE                  = "diffusion.dit.patch_size"
+            MLP_RATIO                   = "diffusion.dit.mlp_ratio"
+            JOINT_ATTENTION_DIM         = "diffusion.dit.joint_attention_dim"
+            POOLED_PROJECTION_DIM       = "diffusion.dit.pooled_projection_dim"
+
+        class TextEncoder:
+            COUNT                       = "diffusion.text_encoder.count"
+            TYPE                        = "diffusion.text_encoder.type"
+            HIDDEN_SIZE                 = "diffusion.text_encoder.hidden_size"
+            INTERMEDIATE_SIZE           = "diffusion.text_encoder.intermediate_size"
+            NUM_HEADS                   = "diffusion.text_encoder.num_heads"
+            NUM_LAYERS                  = "diffusion.text_encoder.num_layers"
+            MAX_POSITION                = "diffusion.text_encoder.max_position"
+            PROJECTION_DIM              = "diffusion.text_encoder.projection_dim"
+
+        class Temporal:
+            BLOCK_COUNT                 = "diffusion.temporal.block_count"
+            ATTENTION_HEAD_COUNT        = "diffusion.temporal.attention.head_count"
+            MAX_FRAMES                  = "diffusion.temporal.max_frames"
+            COMPRESSION_RATIO           = "diffusion.temporal.compression_ratio"
 
     class xIELU:
         ALPHA_P             = "xielu.alpha_p"
@@ -377,6 +520,8 @@ class MODEL_ARCH(IntEnum):
     QWEN3NEXT        = auto()
     QWEN3VL          = auto()
     QWEN3VLMOE       = auto()
+    QWEN35           = auto()
+    QWEN35MOE        = auto()
     PHI2             = auto()
     PHI3             = auto()
     PHIMOE           = auto()
@@ -392,6 +537,7 @@ class MODEL_ARCH(IntEnum):
     GEMMA2           = auto()
     GEMMA3           = auto()
     GEMMA3N          = auto()
+    GEMMA4           = auto()
     GEMMA_EMBEDDING  = auto()
     STARCODER2       = auto()
     RWKV6            = auto()
@@ -456,9 +602,15 @@ class MODEL_ARCH(IntEnum):
     RND1             = auto()
     PANGU_EMBED      = auto()
     MISTRAL3         = auto()
+    PADDLEOCR        = auto()
     MIMO2            = auto()
+    STEP35           = auto()
     LLAMA_EMBED      = auto()
     MAINCODER        = auto()
+    KIMI_LINEAR      = auto()
+    GLM_DSA          = auto()
+    DEEPSEEK4        = auto()
+    QWEN4EXP         = auto()
 
 
 class VISION_PROJECTOR_TYPE(IntEnum):
@@ -511,6 +663,7 @@ class MODEL_TENSOR(IntEnum):
     FFN_GATE_EXP         = auto()
     FFN_DOWN_EXP         = auto()
     FFN_UP_EXP           = auto()
+    FFN_GATE_UP_EXPS     = auto()
     FFN_GATE_SHEXP       = auto()
     FFN_DOWN_SHEXP       = auto()
     FFN_UP_SHEXP         = auto()
@@ -518,9 +671,12 @@ class MODEL_TENSOR(IntEnum):
     FFN_DOWN_CHEXP       = auto()
     FFN_UP_CHEXP         = auto()
     FFN_EXP_PROBS_B      = auto()
+    FFN_LATENT_UP        = auto()
+    FFN_LATENT_DOWN      = auto()
     ATTN_Q_NORM          = auto()
     ATTN_K_NORM          = auto()
     LAYER_OUT_NORM       = auto()
+    LAYER_OUT_SCALE      = auto() # gemma4
     PER_LAYER_TOKEN_EMBD = auto() # gemma3n
     PER_LAYER_MODEL_PROJ = auto() # gemma3n
     PER_LAYER_INP_GATE   = auto() # gemma3n
@@ -548,7 +704,80 @@ class MODEL_TENSOR(IntEnum):
     SSM_D                = auto()
     SSM_NORM             = auto()
     SSM_OUT              = auto()
+    SSM_ALPHA            = auto() # qwen3.5
     SSM_BETA_ALPHA       = auto() # qwen3next
+    SSM_CONV1D_Q         = auto() # Kimi Linear
+    SSM_CONV1D_K         = auto() # Kimi Linear
+    SSM_CONV1D_V         = auto() # Kimi Linear
+    SSM_F_A              = auto() # Kimi Linear
+    SSM_F_B              = auto() # Kimi Linear
+    SSM_BETA             = auto() # Kimi Linear qwen3.5
+    SSM_G_A              = auto() # Kimi Linear
+    SSM_G_B              = auto() # Kimi Linear
+    HC_ATTN_FN           = auto() # glm-dsa mHC
+    HC_ATTN_BASE         = auto()
+    HC_ATTN_SCALE        = auto()
+    HC_FFN_FN            = auto()
+    HC_FFN_BASE          = auto()
+    HC_FFN_SCALE         = auto()
+    INDEXER_ATTN_Q_B     = auto() # glm-dsa DSA indexer
+    INDEXER_ATTN_K       = auto()
+    INDEXER_K_NORM       = auto()
+    INDEXER_PROJ         = auto()
+    INDEXER_KPOOL_APE    = auto()
+    INDEXER_KPOOL_GATE   = auto()
+    # deepseek4
+    DSV4_ATTN_KV = auto()
+    DSV4_ATTN_KV_NORM = auto()
+    DSV4_ATTN_SINK = auto()
+    DSV4_ATTN_O_A = auto()
+    DSV4_ATTN_O_B = auto()
+    DSV4_FFN_GATE_TID2EID = auto()
+    DSV4_COMP_WKV = auto()
+    DSV4_COMP_WGATE = auto()
+    DSV4_COMP_APE = auto()
+    DSV4_COMP_NORM = auto()
+    DSV4_IDX_WQ_B = auto()
+    DSV4_IDX_WEIGHTS_PROJ = auto()
+    DSV4_IDX_WKV = auto()
+    DSV4_IDX_WGATE = auto()
+    DSV4_IDX_APE = auto()
+    DSV4_IDX_NORM = auto()
+    Q4X_HC_HEAD_NORM = auto()   # qwen4exp gated residual (hyper-connections)
+    Q4X_HC_HEAD_DOWN = auto()
+    Q4X_HC_HEAD_UP = auto()
+    Q4X_NEXTN_HC_HEAD_NORM = auto()   # the MTP head's own output mixer (blk.N.nextn.hc_head_*)
+    Q4X_NEXTN_HC_HEAD_DOWN = auto()
+    Q4X_NEXTN_HC_HEAD_UP = auto()
+    Q4X_HC_ATTN_NORM = auto()
+    Q4X_HC_ATTN_DOWN = auto()
+    Q4X_HC_ATTN_UP = auto()
+    Q4X_HC_ATTN_INJECT = auto()
+    Q4X_HC_FFN_NORM = auto()
+    Q4X_HC_FFN_DOWN = auto()
+    Q4X_HC_FFN_UP = auto()
+    Q4X_HC_FFN_INJECT = auto()
+    Q4X_IDX_Q_PROJ = auto()     # qwen4exp QSA indexer
+    Q4X_IDX_K_PROJ = auto()
+    Q4X_IDX_Q_NORM = auto()
+    Q4X_PLE_KEY = auto()        # qwen4exp n-gram embedding layer
+    Q4X_PLE_VALUE = auto()
+    Q4X_PLE_NORM_KEY = auto()
+    Q4X_PLE_NORM_QUERY = auto()
+    Q4X_PLE_NORM_CONV = auto()
+    Q4X_PLE_CONV1D = auto()
+    DSV4_HC_HEAD_FN = auto()
+    DSV4_HC_HEAD_BASE = auto()
+    DSV4_HC_HEAD_SCALE = auto()
+    DSV4_DSPARK_MAIN_PROJ = auto()
+    DSV4_DSPARK_MAIN_NORM = auto()
+    DSV4_DSPARK_NORM = auto()
+    DSV4_DSPARK_HC_HEAD_FN = auto()
+    DSV4_DSPARK_HC_HEAD_BASE = auto()
+    DSV4_DSPARK_HC_HEAD_SCALE = auto()
+    DSV4_DSPARK_MARKOV_W1 = auto()
+    DSV4_DSPARK_MARKOV_W2 = auto()
+    DSV4_DSPARK_CONF_PROJ = auto()
     TIME_MIX_W0          = auto()
     TIME_MIX_W1          = auto()
     TIME_MIX_W2          = auto()
@@ -710,6 +939,28 @@ class MODEL_TENSOR(IntEnum):
     V_MM_GATE            = auto() # cogvlm
     V_TOK_BOI            = auto() # cogvlm
     V_TOK_EOI            = auto() # cogvlm
+    # SAM relative position (deepseek-ocr-2)
+    V_ENC_REL_POS_H       = auto()
+    V_ENC_REL_POS_W       = auto()
+    # secondary vision encoder (deepseek-ocr-2)
+    V_ENC2_EMBD_PATCH     = auto()
+    V_ENC2_EMBD_POS       = auto()
+    V_ENC2_INPUT_NORM     = auto()
+    V_ENC2_ATTN_Q         = auto()
+    V_ENC2_ATTN_K         = auto()
+    V_ENC2_ATTN_V         = auto()
+    V_ENC2_ATTN_O         = auto()
+    V_ENC2_POST_ATTN_NORM = auto()
+    V_ENC2_FFN_GATE       = auto()
+    V_ENC2_FFN_UP         = auto()
+    V_ENC2_FFN_DOWN       = auto()
+    V_ENC2_MERGER_FC1     = auto()
+    V_ENC2_MERGER_FC2     = auto()
+    V_ENC2_MERGER_LN      = auto()
+    V_NECK_CONV1          = auto()
+    V_NECK_CONV2          = auto()
+    V_NECK_LN1            = auto()
+    V_NECK_LN2            = auto()
     # audio (mtmd)
     A_ENC_EMBD_POS        = auto()
     A_ENC_EMBD_NORM       = auto()
@@ -797,6 +1048,8 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.QWEN3NEXT:        "qwen3next",
     MODEL_ARCH.QWEN3VL:          "qwen3vl",
     MODEL_ARCH.QWEN3VLMOE:       "qwen3vlmoe",
+    MODEL_ARCH.QWEN35:           "qwen35",
+    MODEL_ARCH.QWEN35MOE:        "qwen35moe",
     MODEL_ARCH.PHI2:             "phi2",
     MODEL_ARCH.PHI3:             "phi3",
     MODEL_ARCH.PHIMOE:           "phimoe",
@@ -812,6 +1065,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.GEMMA2:           "gemma2",
     MODEL_ARCH.GEMMA3:           "gemma3",
     MODEL_ARCH.GEMMA3N:          "gemma3n",
+    MODEL_ARCH.GEMMA4:           "gemma4",
     MODEL_ARCH.GEMMA_EMBEDDING:  "gemma-embedding",
     MODEL_ARCH.STARCODER2:       "starcoder2",
     MODEL_ARCH.RWKV6:            "rwkv6",
@@ -877,9 +1131,15 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.RND1:             "rnd1",
     MODEL_ARCH.PANGU_EMBED:      "pangu-embedded",
     MODEL_ARCH.MISTRAL3:         "mistral3",
+    MODEL_ARCH.PADDLEOCR:        "paddleocr",
     MODEL_ARCH.MIMO2:            "mimo2",
+    MODEL_ARCH.STEP35:           "step35",
     MODEL_ARCH.LLAMA_EMBED:      "llama-embed",
     MODEL_ARCH.MAINCODER:        "maincoder",
+    MODEL_ARCH.KIMI_LINEAR:      "kimi-linear",
+    MODEL_ARCH.GLM_DSA:          "glm-dsa",
+    MODEL_ARCH.DEEPSEEK4:        "deepseek4",
+    MODEL_ARCH.QWEN4EXP:         "qwen4exp",
 }
 
 VISION_PROJECTOR_TYPE_NAMES: dict[VISION_PROJECTOR_TYPE, str] = {
@@ -937,8 +1197,12 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.FFN_GATE_EXP:              "blk.{bid}.ffn_gate_exps",
     MODEL_TENSOR.FFN_DOWN_EXP:              "blk.{bid}.ffn_down_exps",
     MODEL_TENSOR.FFN_UP_EXP:                "blk.{bid}.ffn_up_exps",
+    MODEL_TENSOR.FFN_GATE_UP_EXPS:          "blk.{bid}.ffn_gate_up_exps",
     MODEL_TENSOR.FFN_EXP_PROBS_B:           "blk.{bid}.exp_probs_b",
+    MODEL_TENSOR.FFN_LATENT_UP:             "blk.{bid}.ffn_latent_up",
+    MODEL_TENSOR.FFN_LATENT_DOWN:           "blk.{bid}.ffn_latent_down",
     MODEL_TENSOR.LAYER_OUT_NORM:            "blk.{bid}.layer_output_norm",
+    MODEL_TENSOR.LAYER_OUT_SCALE:           "blk.{bid}.layer_output_scale",
     MODEL_TENSOR.PER_LAYER_TOKEN_EMBD:      "per_layer_token_embd",           # gemma3n
     MODEL_TENSOR.PER_LAYER_MODEL_PROJ:      "per_layer_model_proj",           # gemma3n
     MODEL_TENSOR.PER_LAYER_PROJ_NORM:       "per_layer_proj_norm",            # gemma3n
@@ -966,7 +1230,79 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.SSM_D:                     "blk.{bid}.ssm_d",
     MODEL_TENSOR.SSM_NORM:                  "blk.{bid}.ssm_norm",
     MODEL_TENSOR.SSM_OUT:                   "blk.{bid}.ssm_out",
+    MODEL_TENSOR.SSM_ALPHA:                 "blk.{bid}.ssm_alpha",            # qwen3.5
     MODEL_TENSOR.SSM_BETA_ALPHA:            "blk.{bid}.ssm_ba",
+    MODEL_TENSOR.SSM_CONV1D_Q:              "blk.{bid}.ssm_conv1d_q",         # Kimi Linear
+    MODEL_TENSOR.SSM_CONV1D_K:              "blk.{bid}.ssm_conv1d_k",         # Kimi Linear
+    MODEL_TENSOR.SSM_CONV1D_V:              "blk.{bid}.ssm_conv1d_v",         # Kimi Linear
+    MODEL_TENSOR.SSM_F_A:                   "blk.{bid}.ssm_f_a",              # Kimi Linear
+    MODEL_TENSOR.SSM_F_B:                   "blk.{bid}.ssm_f_b",              # Kimi Linear
+    MODEL_TENSOR.SSM_BETA:                  "blk.{bid}.ssm_beta",             # Kimi Linear qwen3.5
+    MODEL_TENSOR.SSM_G_A:                   "blk.{bid}.ssm_g_a",              # Kimi Linear
+    MODEL_TENSOR.SSM_G_B:                   "blk.{bid}.ssm_g_b",              # Kimi Linear
+    MODEL_TENSOR.HC_ATTN_FN:                "blk.{bid}.hc_attn_fn",
+    MODEL_TENSOR.HC_ATTN_BASE:              "blk.{bid}.hc_attn_base",
+    MODEL_TENSOR.HC_ATTN_SCALE:             "blk.{bid}.hc_attn_scale",
+    MODEL_TENSOR.HC_FFN_FN:                 "blk.{bid}.hc_ffn_fn",
+    MODEL_TENSOR.HC_FFN_BASE:               "blk.{bid}.hc_ffn_base",
+    MODEL_TENSOR.HC_FFN_SCALE:              "blk.{bid}.hc_ffn_scale",
+    MODEL_TENSOR.INDEXER_ATTN_Q_B:          "blk.{bid}.indexer.attn_q_b",
+    MODEL_TENSOR.INDEXER_ATTN_K:            "blk.{bid}.indexer.attn_k",
+    MODEL_TENSOR.INDEXER_K_NORM:            "blk.{bid}.indexer.k_norm",
+    MODEL_TENSOR.INDEXER_PROJ:              "blk.{bid}.indexer.proj",
+    MODEL_TENSOR.INDEXER_KPOOL_APE:         "blk.{bid}.indexer.kpool_ape",
+    MODEL_TENSOR.INDEXER_KPOOL_GATE:        "blk.{bid}.indexer.kpool_gate",
+    MODEL_TENSOR.DSV4_ATTN_KV: "blk.{bid}.attn_kv",
+    MODEL_TENSOR.DSV4_ATTN_KV_NORM: "blk.{bid}.attn_kv_norm",
+    MODEL_TENSOR.DSV4_ATTN_SINK: "blk.{bid}.attn_sink",
+    MODEL_TENSOR.DSV4_ATTN_O_A: "blk.{bid}.attn_o_a",
+    MODEL_TENSOR.DSV4_ATTN_O_B: "blk.{bid}.attn_o_b",
+    MODEL_TENSOR.DSV4_FFN_GATE_TID2EID: "blk.{bid}.ffn_gate_tid2eid",
+    MODEL_TENSOR.DSV4_COMP_WKV: "blk.{bid}.compressor.wkv",
+    MODEL_TENSOR.DSV4_COMP_WGATE: "blk.{bid}.compressor.wgate",
+    MODEL_TENSOR.DSV4_COMP_APE: "blk.{bid}.compressor.ape",
+    MODEL_TENSOR.DSV4_COMP_NORM: "blk.{bid}.compressor.norm",
+    MODEL_TENSOR.DSV4_IDX_WQ_B: "blk.{bid}.indexer.wq_b",
+    MODEL_TENSOR.DSV4_IDX_WEIGHTS_PROJ: "blk.{bid}.indexer.weights_proj",
+    MODEL_TENSOR.DSV4_IDX_WKV: "blk.{bid}.indexer.wkv",
+    MODEL_TENSOR.DSV4_IDX_WGATE: "blk.{bid}.indexer.wgate",
+    MODEL_TENSOR.DSV4_IDX_APE: "blk.{bid}.indexer.ape",
+    MODEL_TENSOR.DSV4_IDX_NORM: "blk.{bid}.indexer.norm",
+    MODEL_TENSOR.Q4X_HC_HEAD_NORM: "output_hc_norm",
+    MODEL_TENSOR.Q4X_HC_HEAD_DOWN: "output_hc_down",
+    MODEL_TENSOR.Q4X_HC_HEAD_UP: "output_hc_up",
+    MODEL_TENSOR.Q4X_NEXTN_HC_HEAD_NORM: "blk.{bid}.nextn.hc_head_norm",
+    MODEL_TENSOR.Q4X_NEXTN_HC_HEAD_DOWN: "blk.{bid}.nextn.hc_head_down",
+    MODEL_TENSOR.Q4X_NEXTN_HC_HEAD_UP: "blk.{bid}.nextn.hc_head_up",
+    MODEL_TENSOR.Q4X_HC_ATTN_NORM: "blk.{bid}.hc_attn_norm",
+    MODEL_TENSOR.Q4X_HC_ATTN_DOWN: "blk.{bid}.hc_attn_down",
+    MODEL_TENSOR.Q4X_HC_ATTN_UP: "blk.{bid}.hc_attn_up",
+    MODEL_TENSOR.Q4X_HC_ATTN_INJECT: "blk.{bid}.hc_attn_inject",
+    MODEL_TENSOR.Q4X_HC_FFN_NORM: "blk.{bid}.hc_ffn_norm",
+    MODEL_TENSOR.Q4X_HC_FFN_DOWN: "blk.{bid}.hc_ffn_down",
+    MODEL_TENSOR.Q4X_HC_FFN_UP: "blk.{bid}.hc_ffn_up",
+    MODEL_TENSOR.Q4X_HC_FFN_INJECT: "blk.{bid}.hc_ffn_inject",
+    MODEL_TENSOR.Q4X_IDX_Q_PROJ: "blk.{bid}.indexer.q_proj",
+    MODEL_TENSOR.Q4X_IDX_K_PROJ: "blk.{bid}.indexer.k_proj",
+    MODEL_TENSOR.Q4X_IDX_Q_NORM: "blk.{bid}.indexer.q_norm",
+    MODEL_TENSOR.Q4X_PLE_KEY: "blk.{bid}.ple_key",
+    MODEL_TENSOR.Q4X_PLE_VALUE: "blk.{bid}.ple_value",
+    MODEL_TENSOR.Q4X_PLE_NORM_KEY: "blk.{bid}.ple_norm_key",
+    MODEL_TENSOR.Q4X_PLE_NORM_QUERY: "blk.{bid}.ple_norm_query",
+    MODEL_TENSOR.Q4X_PLE_NORM_CONV: "blk.{bid}.ple_norm_conv",
+    MODEL_TENSOR.Q4X_PLE_CONV1D: "blk.{bid}.ple_conv1d",
+    MODEL_TENSOR.DSV4_HC_HEAD_FN: "hc_head_fn",
+    MODEL_TENSOR.DSV4_HC_HEAD_BASE: "hc_head_base",
+    MODEL_TENSOR.DSV4_HC_HEAD_SCALE: "hc_head_scale",
+    MODEL_TENSOR.DSV4_DSPARK_MAIN_PROJ: "blk.{bid}.dspark.main_proj",
+    MODEL_TENSOR.DSV4_DSPARK_MAIN_NORM: "blk.{bid}.dspark.main_norm",
+    MODEL_TENSOR.DSV4_DSPARK_NORM: "blk.{bid}.dspark.norm",
+    MODEL_TENSOR.DSV4_DSPARK_HC_HEAD_FN: "blk.{bid}.dspark.hc_head_fn",
+    MODEL_TENSOR.DSV4_DSPARK_HC_HEAD_BASE: "blk.{bid}.dspark.hc_head_base",
+    MODEL_TENSOR.DSV4_DSPARK_HC_HEAD_SCALE: "blk.{bid}.dspark.hc_head_scale",
+    MODEL_TENSOR.DSV4_DSPARK_MARKOV_W1: "blk.{bid}.dspark.markov_w1",
+    MODEL_TENSOR.DSV4_DSPARK_MARKOV_W2: "blk.{bid}.dspark.markov_w2",
+    MODEL_TENSOR.DSV4_DSPARK_CONF_PROJ: "blk.{bid}.dspark.confidence_proj",
     MODEL_TENSOR.TIME_MIX_W0:               "blk.{bid}.time_mix_w0",
     MODEL_TENSOR.TIME_MIX_W1:               "blk.{bid}.time_mix_w1",
     MODEL_TENSOR.TIME_MIX_W2:               "blk.{bid}.time_mix_w2",
@@ -1128,6 +1464,28 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.V_MM_GATE:                 "mm.gate",
     MODEL_TENSOR.V_TOK_BOI:                 "v.boi",
     MODEL_TENSOR.V_TOK_EOI:                 "v.eoi",
+    # SAM relative position (deepseek-ocr-2)
+    MODEL_TENSOR.V_ENC_REL_POS_H:           "v.blk.{bid}.rel_pos_h",
+    MODEL_TENSOR.V_ENC_REL_POS_W:           "v.blk.{bid}.rel_pos_w",
+    # secondary vision encoder (deepseek-ocr-2)
+    MODEL_TENSOR.V_ENC2_EMBD_PATCH:         "v2.patch_embd",
+    MODEL_TENSOR.V_ENC2_EMBD_POS:           "v2.position_embd",
+    MODEL_TENSOR.V_ENC2_INPUT_NORM:         "v2.blk.{bid}.ln1",
+    MODEL_TENSOR.V_ENC2_ATTN_Q:             "v2.blk.{bid}.attn_q",
+    MODEL_TENSOR.V_ENC2_ATTN_K:             "v2.blk.{bid}.attn_k",
+    MODEL_TENSOR.V_ENC2_ATTN_V:             "v2.blk.{bid}.attn_v",
+    MODEL_TENSOR.V_ENC2_ATTN_O:             "v2.blk.{bid}.attn_out",
+    MODEL_TENSOR.V_ENC2_POST_ATTN_NORM:     "v2.blk.{bid}.ln2",
+    MODEL_TENSOR.V_ENC2_FFN_GATE:           "v2.blk.{bid}.ffn_gate",
+    MODEL_TENSOR.V_ENC2_FFN_UP:             "v2.blk.{bid}.ffn_up",
+    MODEL_TENSOR.V_ENC2_FFN_DOWN:           "v2.blk.{bid}.ffn_down",
+    MODEL_TENSOR.V_ENC2_MERGER_FC1:         "v2.merger.fc1",
+    MODEL_TENSOR.V_ENC2_MERGER_FC2:         "v2.merger.fc2",
+    MODEL_TENSOR.V_ENC2_MERGER_LN:          "v2.merger.ln",
+    MODEL_TENSOR.V_NECK_CONV1:              "v.neck.conv1",
+    MODEL_TENSOR.V_NECK_CONV2:              "v.neck.conv2",
+    MODEL_TENSOR.V_NECK_LN1:               "v.neck.ln1",
+    MODEL_TENSOR.V_NECK_LN2:               "v.neck.ln2",
     # audio (mtmd)
     # note: all audio tensor names must use prefix "a." or "mm.a."
     MODEL_TENSOR.A_ENC_EMBD_POS:            "a.position_embd",
@@ -1246,6 +1604,28 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.V_MM_GATE,
         MODEL_TENSOR.V_TOK_BOI,
         MODEL_TENSOR.V_TOK_EOI,
+        # SAM relative position (deepseek-ocr-2)
+        MODEL_TENSOR.V_ENC_REL_POS_H,
+        MODEL_TENSOR.V_ENC_REL_POS_W,
+        # secondary vision encoder (deepseek-ocr-2)
+        MODEL_TENSOR.V_ENC2_EMBD_PATCH,
+        MODEL_TENSOR.V_ENC2_EMBD_POS,
+        MODEL_TENSOR.V_ENC2_INPUT_NORM,
+        MODEL_TENSOR.V_ENC2_ATTN_Q,
+        MODEL_TENSOR.V_ENC2_ATTN_K,
+        MODEL_TENSOR.V_ENC2_ATTN_V,
+        MODEL_TENSOR.V_ENC2_ATTN_O,
+        MODEL_TENSOR.V_ENC2_POST_ATTN_NORM,
+        MODEL_TENSOR.V_ENC2_FFN_GATE,
+        MODEL_TENSOR.V_ENC2_FFN_UP,
+        MODEL_TENSOR.V_ENC2_FFN_DOWN,
+        MODEL_TENSOR.V_ENC2_MERGER_FC1,
+        MODEL_TENSOR.V_ENC2_MERGER_FC2,
+        MODEL_TENSOR.V_ENC2_MERGER_LN,
+        MODEL_TENSOR.V_NECK_CONV1,
+        MODEL_TENSOR.V_NECK_CONV2,
+        MODEL_TENSOR.V_NECK_LN1,
+        MODEL_TENSOR.V_NECK_LN2,
         # audio
         MODEL_TENSOR.A_ENC_EMBD_POS,
         MODEL_TENSOR.A_ENC_EMBD_NORM,
@@ -1791,6 +2171,117 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN_EXP,
         MODEL_TENSOR.FFN_UP_EXP,
     ],
+    MODEL_ARCH.QWEN35: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_QKV,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.SSM_A,
+        MODEL_TENSOR.SSM_CONV1D,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_NORM,
+        MODEL_TENSOR.SSM_BETA,
+        MODEL_TENSOR.SSM_ALPHA,
+        MODEL_TENSOR.SSM_OUT
+    ],
+    MODEL_ARCH.QWEN35MOE: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_QKV,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_GATE_INP_SHEXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.SSM_A,
+        MODEL_TENSOR.SSM_CONV1D,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_NORM,
+        MODEL_TENSOR.SSM_BETA,
+        MODEL_TENSOR.SSM_ALPHA,
+        MODEL_TENSOR.SSM_OUT
+    ],
+    MODEL_ARCH.QWEN4EXP: [
+        # no OUTPUT_NORM / ATTN_NORM / ATTN_POST_NORM: the gated-residual blocks replace every layer norm
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.Q4X_HC_HEAD_NORM,
+        MODEL_TENSOR.Q4X_HC_HEAD_DOWN,
+        MODEL_TENSOR.Q4X_NEXTN_HC_HEAD_NORM,
+        MODEL_TENSOR.Q4X_NEXTN_HC_HEAD_DOWN,
+        MODEL_TENSOR.Q4X_NEXTN_HC_HEAD_UP,
+        MODEL_TENSOR.NEXTN_EH_PROJ,
+        MODEL_TENSOR.NEXTN_ENORM,
+        MODEL_TENSOR.NEXTN_HNORM,
+        MODEL_TENSOR.Q4X_HC_HEAD_UP,
+        MODEL_TENSOR.Q4X_HC_ATTN_NORM,
+        MODEL_TENSOR.Q4X_HC_ATTN_DOWN,
+        MODEL_TENSOR.Q4X_HC_ATTN_UP,
+        MODEL_TENSOR.Q4X_HC_ATTN_INJECT,
+        MODEL_TENSOR.Q4X_HC_FFN_NORM,
+        MODEL_TENSOR.Q4X_HC_FFN_DOWN,
+        MODEL_TENSOR.Q4X_HC_FFN_UP,
+        MODEL_TENSOR.Q4X_HC_FFN_INJECT,
+        MODEL_TENSOR.ATTN_Q,            # [q | gate] interleaved per head
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.Q4X_IDX_Q_PROJ,
+        MODEL_TENSOR.Q4X_IDX_K_PROJ,
+        MODEL_TENSOR.Q4X_IDX_Q_NORM,
+        MODEL_TENSOR.INDEXER_K_NORM,
+        MODEL_TENSOR.ATTN_QKV,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.SSM_A,
+        MODEL_TENSOR.SSM_CONV1D,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_NORM,
+        MODEL_TENSOR.SSM_BETA,
+        MODEL_TENSOR.SSM_ALPHA,
+        MODEL_TENSOR.SSM_OUT,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_GATE_INP_SHEXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.PER_LAYER_TOKEN_EMBD,
+        MODEL_TENSOR.Q4X_PLE_KEY,
+        MODEL_TENSOR.Q4X_PLE_VALUE,
+        MODEL_TENSOR.Q4X_PLE_NORM_KEY,
+        MODEL_TENSOR.Q4X_PLE_NORM_QUERY,
+        MODEL_TENSOR.Q4X_PLE_NORM_CONV,
+        MODEL_TENSOR.Q4X_PLE_CONV1D,
+    ],
     MODEL_ARCH.PLAMO: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
@@ -2076,6 +2567,37 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.LAUREL_L,
         MODEL_TENSOR.LAUREL_R,
         MODEL_TENSOR.LAUREL_POST_NORM,
+    ],
+    MODEL_ARCH.GEMMA4: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_POST_NORM,
+        # PLE (per-layer embeddings)
+        MODEL_TENSOR.PER_LAYER_TOKEN_EMBD,
+        MODEL_TENSOR.PER_LAYER_MODEL_PROJ,
+        MODEL_TENSOR.PER_LAYER_INP_GATE,
+        MODEL_TENSOR.PER_LAYER_PROJ,
+        MODEL_TENSOR.PER_LAYER_PROJ_NORM,
+        MODEL_TENSOR.PER_LAYER_POST_NORM,
+        # MoE (26B only)
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_GATE_UP_EXPS,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.ROPE_FREQS,
+        MODEL_TENSOR.LAYER_OUT_SCALE,
     ],
     MODEL_ARCH.GEMMA_EMBEDDING: [
         MODEL_TENSOR.TOKEN_EMBD,
@@ -2466,6 +2988,8 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.ROPE_FREQS,
         MODEL_TENSOR.ATTN_NORM,
         MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
         MODEL_TENSOR.ATTN_Q_A,
         MODEL_TENSOR.ATTN_Q_B,
         MODEL_TENSOR.ATTN_KV_A_MQA,
@@ -2556,6 +3080,13 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_UP,
         MODEL_TENSOR.ATTN_POST_NORM,
         MODEL_TENSOR.FFN_POST_NORM,
+        # NextN/MTP tensors - preserved but unused
+        MODEL_TENSOR.NEXTN_EH_PROJ,
+        MODEL_TENSOR.NEXTN_EMBED_TOKENS,
+        MODEL_TENSOR.NEXTN_ENORM,
+        MODEL_TENSOR.NEXTN_HNORM,
+        MODEL_TENSOR.NEXTN_SHARED_HEAD_HEAD,
+        MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
     ],
     MODEL_ARCH.GLM4_MOE: [
         MODEL_TENSOR.TOKEN_EMBD,
@@ -2722,6 +3253,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN_SHEXP,
         MODEL_TENSOR.FFN_UP_SHEXP,
         MODEL_TENSOR.FFN_EXP_PROBS_B,
+        # LatentMoE projections
+        MODEL_TENSOR.FFN_LATENT_UP,
+        MODEL_TENSOR.FFN_LATENT_DOWN,
     ],
     MODEL_ARCH.EXAONE: [
         MODEL_TENSOR.TOKEN_EMBD,
@@ -3321,6 +3855,20 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN_EXP,
         MODEL_TENSOR.FFN_UP_EXP,
     ],
+    MODEL_ARCH.PADDLEOCR: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+    ],
     MODEL_ARCH.MIMO2: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
@@ -3339,6 +3887,32 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_GATE_EXP,
         MODEL_TENSOR.FFN_DOWN_EXP,
         MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+    ],
+    MODEL_ARCH.STEP35: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ROPE_FREQS,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
         MODEL_TENSOR.FFN_EXP_PROBS_B,
     ],
     MODEL_ARCH.LLAMA_EMBED: [
@@ -3376,6 +3950,154 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_GATE,
         MODEL_TENSOR.FFN_DOWN,
         MODEL_TENSOR.FFN_UP,
+    ],
+    MODEL_ARCH.KIMI_LINEAR: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_Q_A,
+        MODEL_TENSOR.ATTN_Q_B,
+        MODEL_TENSOR.ATTN_KV_A_MQA,
+        MODEL_TENSOR.ATTN_KV_B,
+        MODEL_TENSOR.ATTN_K_B,
+        MODEL_TENSOR.ATTN_V_B,
+        MODEL_TENSOR.ATTN_Q_A_NORM,
+        MODEL_TENSOR.ATTN_KV_A_NORM,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.SSM_CONV1D_Q,
+        MODEL_TENSOR.SSM_CONV1D_K,
+        MODEL_TENSOR.SSM_CONV1D_V,
+        MODEL_TENSOR.SSM_F_A,
+        MODEL_TENSOR.SSM_F_B,
+        MODEL_TENSOR.SSM_BETA,
+        MODEL_TENSOR.SSM_A,
+        MODEL_TENSOR.SSM_G_A,
+        MODEL_TENSOR.SSM_G_B,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_NORM,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+    ],
+    MODEL_ARCH.GLM_DSA: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.HC_ATTN_FN,
+        MODEL_TENSOR.HC_ATTN_BASE,
+        MODEL_TENSOR.HC_ATTN_SCALE,
+        MODEL_TENSOR.HC_FFN_FN,
+        MODEL_TENSOR.HC_FFN_BASE,
+        MODEL_TENSOR.HC_FFN_SCALE,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.SSM_CONV1D_Q,
+        MODEL_TENSOR.SSM_CONV1D_K,
+        MODEL_TENSOR.SSM_CONV1D_V,
+        MODEL_TENSOR.SSM_F_A,
+        MODEL_TENSOR.SSM_F_B,
+        MODEL_TENSOR.SSM_BETA,
+        MODEL_TENSOR.SSM_A,
+        MODEL_TENSOR.SSM_G_A,
+        MODEL_TENSOR.SSM_G_B,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_NORM,
+        MODEL_TENSOR.ATTN_Q_A,
+        MODEL_TENSOR.ATTN_Q_B,
+        MODEL_TENSOR.ATTN_Q_A_NORM,
+        MODEL_TENSOR.ATTN_KV_A_MQA,
+        MODEL_TENSOR.ATTN_KV_B,
+        MODEL_TENSOR.ATTN_KV_A_NORM,
+        MODEL_TENSOR.INDEXER_ATTN_Q_B,
+        MODEL_TENSOR.INDEXER_ATTN_K,
+        MODEL_TENSOR.INDEXER_K_NORM,
+        MODEL_TENSOR.INDEXER_PROJ,
+        MODEL_TENSOR.INDEXER_KPOOL_APE,
+        MODEL_TENSOR.INDEXER_KPOOL_GATE,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.NEXTN_EH_PROJ,
+        MODEL_TENSOR.NEXTN_ENORM,
+        MODEL_TENSOR.NEXTN_HNORM,
+        MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
+    ],
+    MODEL_ARCH.DEEPSEEK4: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.HC_ATTN_FN,
+        MODEL_TENSOR.HC_ATTN_BASE,
+        MODEL_TENSOR.HC_ATTN_SCALE,
+        MODEL_TENSOR.HC_FFN_FN,
+        MODEL_TENSOR.HC_FFN_BASE,
+        MODEL_TENSOR.HC_FFN_SCALE,
+        MODEL_TENSOR.ATTN_Q_A,
+        MODEL_TENSOR.ATTN_Q_A_NORM,
+        MODEL_TENSOR.ATTN_Q_B,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.DSV4_ATTN_KV,
+        MODEL_TENSOR.DSV4_ATTN_KV_NORM,
+        MODEL_TENSOR.DSV4_ATTN_SINK,
+        MODEL_TENSOR.DSV4_ATTN_O_A,
+        MODEL_TENSOR.DSV4_ATTN_O_B,
+        MODEL_TENSOR.DSV4_FFN_GATE_TID2EID,
+        MODEL_TENSOR.DSV4_COMP_WKV,
+        MODEL_TENSOR.DSV4_COMP_WGATE,
+        MODEL_TENSOR.DSV4_COMP_APE,
+        MODEL_TENSOR.DSV4_COMP_NORM,
+        MODEL_TENSOR.DSV4_IDX_WQ_B,
+        MODEL_TENSOR.DSV4_IDX_WEIGHTS_PROJ,
+        MODEL_TENSOR.DSV4_IDX_WKV,
+        MODEL_TENSOR.DSV4_IDX_WGATE,
+        MODEL_TENSOR.DSV4_IDX_APE,
+        MODEL_TENSOR.DSV4_IDX_NORM,
+        MODEL_TENSOR.DSV4_HC_HEAD_FN,
+        MODEL_TENSOR.DSV4_HC_HEAD_BASE,
+        MODEL_TENSOR.DSV4_HC_HEAD_SCALE,
+        MODEL_TENSOR.DSV4_DSPARK_MAIN_PROJ,
+        MODEL_TENSOR.DSV4_DSPARK_MAIN_NORM,
+        MODEL_TENSOR.DSV4_DSPARK_NORM,
+        MODEL_TENSOR.DSV4_DSPARK_HC_HEAD_FN,
+        MODEL_TENSOR.DSV4_DSPARK_HC_HEAD_BASE,
+        MODEL_TENSOR.DSV4_DSPARK_HC_HEAD_SCALE,
+        MODEL_TENSOR.DSV4_DSPARK_MARKOV_W1,
+        MODEL_TENSOR.DSV4_DSPARK_MARKOV_W2,
+        MODEL_TENSOR.DSV4_DSPARK_CONF_PROJ,
     ],
     # TODO
 }
@@ -3500,6 +4222,14 @@ class GGMLQuantizationType(IntEnum):
     TQ1_0   = 34
     TQ2_0   = 35
     MXFP4   = 39
+    NVFP4   = 40
+    NF4     = 41
+    TQ3_0   = 42
+    TQ4_0   = 43
+    PQ5_0   = 44
+    PQ3_0   = 45
+    PQ4_0   = 46
+    PQ4_1   = 47
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -3551,6 +4281,7 @@ class LlamaFileType(IntEnum):
     # MOSTLY_Q4_0_8_8      = 35  # removed from gguf files, use Q4_0 and runtime repack
     MOSTLY_TQ1_0         = 36  # except 1d tensors
     MOSTLY_TQ2_0         = 37  # except 1d tensors
+    MOSTLY_NVFP4         = 38  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -3602,6 +4333,7 @@ class VisionProjectorType:
     QWEN2VL = "qwen2vl_merger"
     QWEN25VL = "qwen2.5vl_merger"
     QWEN3VL = "qwen3vl_merger"
+    QWEN4VL = "qwen4vl_merger"
     ULTRAVOX = "ultravox"
     INTERNVL = "internvl"
     QWEN2A = "qwen2a" # audio
@@ -3610,13 +4342,18 @@ class VisionProjectorType:
     VOXTRAL = "voxtral"
     LFM2 = "lfm2"
     KIMIVL = "kimivl"
+    PADDLEOCR = "paddleocr"
+    KIMIK25 = "kimik25"
     LIGHTONOCR = "lightonocr"
     COGVLM = "cogvlm"
     JANUS_PRO = "janus_pro"
     LFM2A = "lfm2a" # audio
     MUSIC_FLAMINGO = "musicflamingo" # audio
     GLM4V = "glm4v"
+    GLM_OCR  = "glm_ocr"
     YOUTUVL = "youtuvl"
+    DEEPSEEK_OCR2 = "deepseek_ocr2"
+    DOTS_OCR = "dots_ocr"
 
 
 # Items here are (block size, type size)
@@ -3654,6 +4391,14 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.TQ1_0:   (256, 2 + 4 * 13),
     GGMLQuantizationType.TQ2_0:   (256, 2 + 64),
     GGMLQuantizationType.MXFP4:   (32, 1 + 16),
+    GGMLQuantizationType.NVFP4:   (64, 4 + 32),
+    GGMLQuantizationType.NF4:     (64, 2 + 32),
+    GGMLQuantizationType.TQ3_0:   (32, 16),  # ggml_half d + qs[8] + qh[4] + pad[2] = 16 bytes
+    GGMLQuantizationType.TQ4_0:   (32, 18),  # same as Q4_0: ggml_half d + qs[16] = 18 bytes
+    GGMLQuantizationType.PQ5_0:   (128, 132), # PolarQuant: d(2) + r(2) + qs[128] = 132 bytes
+    GGMLQuantizationType.PQ3_0:   (128, 52),  # PolarQuant: d(2) + r(2) + qs[32] + qh[16] = 52 bytes
+    GGMLQuantizationType.PQ4_0:   (32, 18),   # PolarQuant QK=32: dr(2) + qs[16] = 18 bytes (same as TQ4_0)
+    GGMLQuantizationType.PQ4_1:   (128, 66),  # PolarQuant QK=128: dr(2) + qs[64] = 66 bytes (4.125 bpw)
 }
 
 
@@ -3689,12 +4434,12 @@ KEY_ATTENTION_LAYERNORM_EPS     = Keys.Attention.LAYERNORM_EPS
 KEY_ATTENTION_LAYERNORM_RMS_EPS = Keys.Attention.LAYERNORM_RMS_EPS
 
 # RoPE
-KEY_ROPE_DIMENSION_COUNT      = Keys.Rope.DIMENSION_COUNT
-KEY_ROPE_FREQ_BASE            = Keys.Rope.FREQ_BASE
-KEY_ROPE_SCALING_TYPE         = Keys.Rope.SCALING_TYPE
-KEY_ROPE_SCALING_FACTOR       = Keys.Rope.SCALING_FACTOR
-KEY_ROPE_SCALING_ORIG_CTX_LEN = Keys.Rope.SCALING_ORIG_CTX_LEN
-KEY_ROPE_SCALING_FINETUNED    = Keys.Rope.SCALING_FINETUNED
+KEY_ROPE_DIMENSION_COUNT           = Keys.Rope.DIMENSION_COUNT
+KEY_ROPE_FREQ_BASE                 = Keys.Rope.FREQ_BASE
+KEY_ROPE_SCALING_TYPE              = Keys.Rope.SCALING_TYPE
+KEY_ROPE_SCALING_FACTOR            = Keys.Rope.SCALING_FACTOR
+KEY_ROPE_SCALING_ORIG_CTX_LEN      = Keys.Rope.SCALING_ORIG_CTX_LEN
+KEY_ROPE_SCALING_FINETUNED         = Keys.Rope.SCALING_FINETUNED
 
 # SSM
 KEY_SSM_CONV_KERNEL    = Keys.SSM.CONV_KERNEL
@@ -3703,6 +4448,9 @@ KEY_SSM_STATE_SIZE     = Keys.SSM.STATE_SIZE
 KEY_SSM_TIME_STEP_RANK = Keys.SSM.TIME_STEP_RANK
 KEY_SSM_GROUP_COUNT    = Keys.SSM.GROUP_COUNT
 KEY_SSM_DT_B_C_RMS     = Keys.SSM.DT_B_C_RMS
+
+# KDA
+KEY_KDA_HEAD_DIM       = Keys.KDA.HEAD_DIM
 
 # tokenization
 KEY_TOKENIZER_MODEL      = Keys.Tokenizer.MODEL

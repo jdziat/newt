@@ -1,0 +1,2319 @@
+// DeepSeek V4 Flash block builders: mHC residual (hc_pre / hc_post / hc_head) and norms.
+// Reference: HF inference/model.py Block.hc_pre / hc_post / hc_head and kernel.py hc_split_sinkhorn.
+#include "models.h"
+
+#include "llama-model.h"
+#include "llama-memory-dsv4.h"
+#include "llama-graph.h"
+#include "llama-tp-ops.h"
+#include "llama-ep.h"
+
+#include "ggml.h"
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+// ggml's [hc, hc, T] transpose of the two matrix dims, contiguous
+static ggml_tensor * dsv4_mat_t(ggml_context * ctx0, ggml_tensor * m) {
+    return ggml_cont(ctx0, ggml_permute(ctx0, m, 1, 0, 2, 3));
+}
+
+// y = W x of one dense projection: the graph context's build_lora_mm when an adapter is attached (inference and training alike), else a plain mul_mat.
+// The routed experts go through lora_mm_id (MUL_MAT_ID); the grouped wo_a is not a projection of this kind and stays plain: see llama_dsv4_lora_target_supported.
+static ggml_tensor * dsv4_mm(const dsv4_graph_ctx & g, ggml_tensor * w, ggml_tensor * x) {
+    return g.lora_mm ? g.lora_mm(w, x) : ggml_mul_mat(g.ctx0, w, x);
+}
+
+// TENSOR-PARALLEL TRAINING (see "training" in src/llama-tp-ops.h): a REPLICATED activation that is about to feed SHARDED compute goes through tp_enter, whose backward
+// all-reduces the gradient (each rank's gradient only holds the part that flows through its slice). Exactly one tp_enter per replicated tensor that feeds sharded
+// compute, and none in front of its replicated consumers (the router, the indexer, the residual). One call site per (layer, kind); kind 0..4, layer n_layer = the head.
+static ggml_tensor * dsv4_tp_enter(const dsv4_graph_ctx & g, ggml_tensor * x, int il, int kind) {
+    if (!g.training || !g.tp || !x) {
+        return x;
+    }
+    const int site = il * 8 + kind;
+    GGML_ASSERT(kind >= 0 && kind < 8 && site < TP_MAX_LAYERS);
+    return tp_enter(g.ctx0, x, g.tp, site);
+}
+
+// the compressor projections: the main compressor's feed the attention keys (hooked); the indexer's only feed a discrete top-k selection, no gradient reaches them (plain)
+static ggml_tensor * dsv4_proj(const dsv4_graph_ctx & g, ggml_tensor * w, ggml_tensor * x, bool indexer_branch) {
+    return indexer_branch ? ggml_mul_mat(g.ctx0, w, x) : dsv4_mm(g, w, x);
+}
+
+// m / (sum over ne0 + eps)
+static ggml_tensor * dsv4_norm_ne0(ggml_context * ctx0, ggml_tensor * m, float eps) {
+    return ggml_div(ctx0, m, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, m), 1.0f, eps));
+}
+
+ggml_tensor * build_dsv4_norm(const dsv4_graph_ctx & g, ggml_tensor * x, ggml_tensor * weight) {
+    return ggml_mul(g.ctx0, ggml_rms_norm(g.ctx0, x, g.model.hparams.f_norm_rms_eps), weight);
+}
+
+// V4 and GLM-5.3 share the Sinkhorn: softmax over j + eps, then a column step, then iters-1 (row, column) rounds, every division by
+// (sum + eps); the LAST op is a column step. The only difference between the plain and the fused form is the node count.
+static dsv4_hc build_dsv4_hc_pre_plain(const dsv4_graph_ctx & g, ggml_tensor * X, const dsv4_hc_weights & w) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    const int64_t hc       = hp.hc_mult;
+    const int64_t n_embd   = X->ne[0];
+    const int64_t n_tokens = X->ne[2];
+
+    ggml_tensor * flat = ggml_reshape_2d(ctx0, X, hc * n_embd, n_tokens);
+    // mixes = linear(x, fn) * rsqrt(mean(x^2) + norm_eps) == linear(rms_norm(x), fn)
+    ggml_tensor * z = ggml_mul_mat(ctx0, w.fn, ggml_rms_norm(ctx0, flat, hp.f_norm_rms_eps)); // [(2+hc)*hc, n_tokens]
+
+    auto zs = [&](int64_t off, int64_t n) { return ggml_view_2d(ctx0, z, n, n_tokens, z->nb[1], off * sizeof(float)); };
+    auto bs = [&](int64_t off, int64_t n) { return ggml_view_1d(ctx0, w.base, n, off * ggml_element_size(w.base)); };
+    auto ss = [&](int64_t i) { return ggml_view_1d(ctx0, w.scale, 1, i * ggml_element_size(w.scale)); };
+
+    ggml_tensor * pre  = ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_mul(ctx0, zs(0, hc), ss(0)), bs(0, hc))), 1.0f, hp.hc_eps);
+    ggml_tensor * post = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_mul(ctx0, zs(hc, hc), ss(1)), bs(hc, hc))), 2.0f);
+
+    // comb logits [hc (j), hc (i), n_tokens]: the reference's view(hc, hc) puts column j fastest
+    ggml_tensor * zc = ggml_reshape_3d(ctx0, ggml_cont(ctx0, zs(2 * hc, hc * hc)), hc, hc, n_tokens);
+    ggml_tensor * bc = ggml_reshape_2d(ctx0, ggml_cont(ctx0, bs(2 * hc, hc * hc)), hc, hc);
+    ggml_tensor * C  = ggml_add(ctx0, ggml_mul(ctx0, zc, ss(2)), bc);
+    C = ggml_scale_bias(ctx0, ggml_soft_max(ctx0, C), 1.0f, hp.hc_eps); // softmax over j (ne0)
+
+    // sum over i (dim -2) = ne0 of the transposed matrix; the matrix alternates layout, an even number of transposes in total
+    C = dsv4_mat_t(ctx0, C);
+    C = dsv4_norm_ne0(ctx0, C, hp.hc_eps);          // column normalisation
+    for (uint32_t it = 1; it < hp.hc_sinkhorn_iters; ++it) {
+        C = dsv4_mat_t(ctx0, C);
+        C = dsv4_norm_ne0(ctx0, C, hp.hc_eps);      // row normalisation
+        C = dsv4_mat_t(ctx0, C);
+        C = dsv4_norm_ne0(ctx0, C, hp.hc_eps);      // column normalisation
+    }
+    C = dsv4_mat_t(ctx0, C);
+
+    // x[h, t] = sum_n pre[n, t] * X[h, n, t]
+    ggml_tensor * Xs = ggml_cont(ctx0, ggml_permute(ctx0, X, 1, 0, 2, 3));                       // [hc, n_embd, n_tokens]
+    ggml_tensor * u  = ggml_mul_mat(ctx0, Xs, ggml_reshape_3d(ctx0, pre, hc, 1, n_tokens));      // [n_embd, 1, n_tokens]
+    dsv4_hc r;
+    r.x    = ggml_reshape_2d(ctx0, u, n_embd, n_tokens);
+    r.post = post;
+    r.comb = C;
+    return r;
+}
+
+// z = fn @ X_flat stays a regular mul_mat; the RMS scale, sigmoid / softmax / Sinkhorn and the collapse are ONE GGML_OP_MHC_PRE node.
+static dsv4_hc build_dsv4_hc_pre_fused(const dsv4_graph_ctx & g, ggml_tensor * X, const dsv4_hc_weights & w) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    const int64_t hc       = hp.hc_mult;
+    const int64_t n_embd   = X->ne[0];
+    const int64_t n_tokens = X->ne[2];
+    const int64_t M        = (2 + hc) * hc;
+
+    ggml_tensor * z = ggml_mul_mat(ctx0, w.fn, ggml_reshape_2d(ctx0, X, hc * n_embd, n_tokens)); // unnormalised
+    ggml_tensor * p = ggml_mhc_pre(ctx0, X, z, w.base, w.scale, hp.f_norm_rms_eps, hp.hc_eps, (int) hp.hc_sinkhorn_iters);
+
+    const size_t fs  = sizeof(float);
+    const size_t off = (size_t) n_embd * n_tokens * fs;
+    dsv4_hc r;
+    r.x      = ggml_view_2d(ctx0, p, n_embd, n_tokens, n_embd * fs, 0);
+    r.post   = ggml_cont(ctx0, ggml_view_2d(ctx0, p, hc, n_tokens, M * fs, off + hc * fs));
+    r.comb   = ggml_cont(ctx0, ggml_view_3d(ctx0, p, hc, hc, n_tokens, hc * fs, M * fs, off + 2 * hc * fs));
+    r.packed = p;
+    return r;
+}
+
+dsv4_hc build_dsv4_hc_pre(const dsv4_graph_ctx & g, int il, ggml_tensor * X, const dsv4_hc_weights & w) {
+    const auto & hp = g.model.hparams;
+    const int64_t hc = hp.hc_mult;
+    GGML_ASSERT(il >= 0);
+    GGML_ASSERT(X->ne[1] == hc && ggml_is_contiguous(X));
+    GGML_ASSERT(w.fn && w.base && w.scale);
+    GGML_ASSERT(w.fn->ne[0] == hc * X->ne[0] && w.fn->ne[1] == (2 + hc) * hc);
+    GGML_ASSERT(hp.hc_sinkhorn_iters >= 1);
+    return g.fused_mhc ? build_dsv4_hc_pre_fused(g, X, w) : build_dsv4_hc_pre_plain(g, X, w);
+}
+
+ggml_tensor * build_dsv4_hc_post(const dsv4_graph_ctx & g, ggml_tensor * sub_out, ggml_tensor * X, const dsv4_hc & h) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t hc       = X->ne[1];
+    const int64_t n_embd   = X->ne[0];
+    const int64_t n_tokens = X->ne[2];
+    GGML_ASSERT(sub_out->ne[0] == n_embd && sub_out->ne[1] == n_tokens);
+    if (h.packed) {
+        GGML_ASSERT(ggml_is_contiguous(X));
+        // the fused op reads post / comb out of h.packed: h.post and h.comb (what the plain path would use) must be the views build_dsv4_hc_pre_fused
+        // cut from it, otherwise a caller that edited one of them would be silently ignored here
+        GGML_ASSERT(h.post && h.comb && h.post->src[0] && h.comb->src[0]);
+        GGML_ASSERT(h.post->src[0]->view_src == h.packed && h.comb->src[0]->view_src == h.packed);
+        GGML_ASSERT(h.post->ne[0] == hc && h.post->ne[1] == n_tokens && h.comb->ne[0] == hc && h.comb->ne[1] == hc && h.comb->ne[2] == n_tokens);
+        return ggml_mhc_post(ctx0, X, sub_out, h.packed);
+    }
+    GGML_ASSERT(h.comb->ne[0] == hc && h.comb->ne[1] == hc);
+    // sum_i comb[i, j] X[:, i]: contract over i, which must be ne0 of both operands
+    ggml_tensor * Xs  = ggml_cont(ctx0, ggml_permute(ctx0, X, 1, 0, 2, 3));                // [i, n_embd, n_tokens]
+    ggml_tensor * mix = ggml_mul_mat(ctx0, Xs, dsv4_mat_t(ctx0, h.comb));                  // [n_embd, j, n_tokens]
+    ggml_tensor * out = ggml_mul(ctx0, ggml_repeat(ctx0, ggml_reshape_3d(ctx0, sub_out, n_embd, 1, n_tokens), X),
+                                 ggml_reshape_3d(ctx0, h.post, 1, hc, n_tokens));
+    return ggml_add(ctx0, out, mix);
+}
+
+ggml_tensor * build_dsv4_hc_head(const dsv4_graph_ctx & g, ggml_tensor * X, const dsv4_hc_weights & w) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    const int64_t hc       = hp.hc_mult;
+    const int64_t n_embd   = X->ne[0];
+    const int64_t n_tokens = X->ne[2];
+    GGML_ASSERT(X->ne[1] == hc && ggml_is_contiguous(X));
+    GGML_ASSERT(w.fn->ne[0] == hc * n_embd && w.fn->ne[1] == hc);
+
+    ggml_tensor * flat = ggml_reshape_2d(ctx0, X, hc * n_embd, n_tokens);
+    ggml_tensor * m    = ggml_mul_mat(ctx0, w.fn, ggml_rms_norm(ctx0, flat, hp.f_norm_rms_eps));  // [hc, n_tokens]
+    ggml_tensor * pre  = ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_mul(ctx0, m, w.scale), w.base)), 1.0f, hp.hc_eps);
+
+    ggml_tensor * Xs = ggml_cont(ctx0, ggml_permute(ctx0, X, 1, 0, 2, 3));                        // [hc, n_embd, n_tokens]
+    ggml_tensor * u  = ggml_mul_mat(ctx0, Xs, ggml_reshape_3d(ctx0, pre, hc, 1, n_tokens));       // [n_embd, 1, n_tokens]
+    return ggml_reshape_2d(ctx0, u, n_embd, n_tokens);
+}
+
+dsv4_attn_host_inputs dsv4_attn_make_inputs(int64_t win, int64_t pos0, int64_t n, int64_t cap) {
+    if (cap == 0) {
+        cap = win;
+    }
+    GGML_ASSERT(win > 0 && cap >= win && pos0 >= 0 && n > 0);
+    dsv4_attn_host_inputs r;
+    const int64_t S = cap + n;
+    r.pos.resize(n);
+    r.neg_pos.resize(n);
+    r.mask.assign((size_t) S * n, -INFINITY);
+    for (int64_t t = 0; t < n; ++t) {
+        const int64_t q = pos0 + t;
+        r.pos[t]     = (int32_t) q;
+        r.neg_pos[t] = (int32_t) -q;
+        float * row = r.mask.data() + (size_t) t * S;
+        for (int64_t s = 0; s < cap; ++s) {
+            // newest position p < pos0 with p % cap == s; absent while the ring is still filling
+            const int64_t p = pos0 - 1 - (((pos0 - 1 - s) % cap) + cap) % cap;
+            if (pos0 > 0 && p >= 0 && p > q - win) {
+                row[s] = 0.0f;
+            }
+        }
+        for (int64_t j = 0; j <= t; ++j) {
+            if (t - j < win) {
+                row[cap + j] = 0.0f;
+            }
+        }
+    }
+    const int64_t nw = std::min(n, cap);
+    for (int64_t j = 0; j < nw; ++j) {
+        r.ring_idx.push_back((pos0 + n - nw + j) % cap);
+    }
+    return r;
+}
+
+// RoPE of one layer type. Ratio-0 layers: rope_theta, no YaRN. Compressed layers: compress_rope_theta + YaRN (model.py:482-485, 205-235), used for
+// q, the window kv, the compressed entries and the inverse RoPE of the output alike. ggml's YaRN scales cos / sin by
+// attn_factor * (1 + 0.1 ln(1 / freq_scale)); the reference's polar() has magnitude 1, so attn_factor cancels that factor.
+struct dsv4_rope {
+    float theta = 10000.0f, freq_scale = 1.0f, ext = 0.0f, attn = 1.0f, beta_fast = 32.0f, beta_slow = 1.0f;
+    int   n_ctx_orig = 0;
+};
+
+static dsv4_rope dsv4_rope_for(const llama_hparams & hp, uint32_t ratio) {
+    dsv4_rope r;
+    if (ratio == 0) {
+        r.theta = hp.rope_freq_base_train;
+        return r;
+    }
+    r.theta = hp.dsv4_compress_rope_theta;
+    if (hp.rope_freq_scale_train != 1.0f) {
+        r.freq_scale = hp.rope_freq_scale_train;
+        r.ext        = 1.0f;
+        r.attn       = 1.0f / (1.0f + 0.1f * std::log(1.0f / r.freq_scale));
+        r.beta_fast  = hp.yarn_beta_fast;
+        r.beta_slow  = hp.yarn_beta_slow;
+        r.n_ctx_orig = (int) hp.n_ctx_orig_yarn;
+    }
+    return r;
+}
+
+int dsv4_act_sim_parse(const char * value) {
+    const std::string v = value ? value : "";
+    if (v.empty() || v == "fp8+fp4") return DSV4_ACT_SIM_FP8 | DSV4_ACT_SIM_FP4;
+    if (v == "none") return 0;
+    if (v == "fp8")  return DSV4_ACT_SIM_FP8;
+    if (v == "fp4")  return DSV4_ACT_SIM_FP4;
+    throw std::runtime_error("LLAMA_DSV4_ACT_SIM=" + v + ": expected none, fp8, fp4 or fp8+fp4");
+}
+
+int dsv4_test_skip_ar_parse(const char * skip, const char * test_only) {
+    const std::string v = skip ? skip : "";
+    if (v.empty() || v == "0") return 0;
+    if (v != "1" && v != "2") {
+        throw std::runtime_error("LLAMA_DSV4_TEST_SKIP_AR=" + v + ": expected 0, 1 or 2");
+    }
+    if (!test_only || !*test_only) {
+        throw std::runtime_error("LLAMA_DSV4_TEST_SKIP_AR=" + v + " is a test-only mutation hook: it is refused unless LLAMA_DSV4_TEST_ONLY is set");
+    }
+    return v == "1" ? 1 : 2;
+}
+
+int dsv4_test_skip_ar_resolved() {
+    return dsv4_test_skip_ar_parse(getenv("LLAMA_DSV4_TEST_SKIP_AR"), getenv("LLAMA_DSV4_TEST_ONLY"));
+}
+
+const char * dsv4_act_sim_name(int mode) {
+    switch (mode & (DSV4_ACT_SIM_FP8 | DSV4_ACT_SIM_FP4)) {
+        case 0:  return "none";
+        case DSV4_ACT_SIM_FP8: return "fp8";
+        case DSV4_ACT_SIM_FP4: return "fp4";
+        default: return "fp8+fp4";
+    }
+}
+
+int dsv4_act_sim_mode(const dsv4_graph_ctx & g) {
+    return g.act_sim >= 0 ? g.act_sim : dsv4_act_sim_parse(getenv("LLAMA_DSV4_ACT_SIM"));
+}
+
+// act_quant(x[..., :-rd], 64, ue8m0, ..., inplace) of model.py: the model's block is 64 (the nope width 448 = 7 x 64); a tiny test model whose width is not a multiple
+// of 64 uses the gcd (the same rule as ref_layers.act_quant_sim)
+int dsv4_fp8_block(int64_t nope_width) {
+    return (int) std::gcd<int64_t, int64_t>(nope_width, 64);
+}
+
+static int dsv4_fuse_mode(const dsv4_graph_ctx & g);
+
+// last rd dims of x [hd, n_head, n_tokens] rotated (adjacent pairs, GGML_ROPE_TYPE_NORMAL == the reference's complex pairs), the rest kept.
+// fp8_sim: the fp8 e4m3 simulation of the nope dims (model.py:512 / 378: after the RoPE, rope dims stay untouched), applied to the strided nope view directly
+// (it takes the place of the contiguous copy the concat needed anyway).
+static ggml_tensor * dsv4_rope_tail(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * pos, int rd, const dsv4_rope & r, bool fp8_sim = false, bool strided = false) {
+    const int64_t hd = x->ne[0];
+    const size_t  es = ggml_element_size(x);
+    ggml_tensor * nope = ggml_view_3d(ctx0, x, hd - rd, x->ne[1], x->ne[2], x->nb[1], x->nb[2], 0);
+    ggml_tensor * tail = ggml_view_3d(ctx0, x, rd,      x->ne[1], x->ne[2], x->nb[1], x->nb[2], (hd - rd) * es);
+    // strided: ROPE and CONCAT read the strided rows of the views directly (both backends take rows with a stride), so the two contiguous copies disappear
+    tail = ggml_rope_ext(ctx0, strided ? tail : ggml_cont(ctx0, tail), pos, nullptr, rd, GGML_ROPE_TYPE_NORMAL, r.n_ctx_orig, r.theta, r.freq_scale, r.ext, r.attn, r.beta_fast, r.beta_slow);
+    nope = fp8_sim ? ggml_dsv4_actq(ctx0, nope, GGML_DSV4_ACTQ_FP8_E4M3, dsv4_fp8_block(hd - rd), true) : (strided ? nope : ggml_cont(ctx0, nope));
+    return ggml_concat(ctx0, nope, tail, 0);
+}
+
+// The rotation the graph applies for one layer class, on a bare [rd, n_head, n_tokens] tensor (tests/test-deepseek4-yarn.cpp compares it with the reference table): the same
+// dsv4_rope_for parameters and the same ggml_rope_ext call as dsv4_rope_tail, without the nope split.
+ggml_tensor * dsv4_rope_probe(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * pos, const llama_hparams & hp, uint32_t ratio) {
+    const dsv4_rope r = dsv4_rope_for(hp, ratio);
+    return ggml_rope_ext(ctx0, x, pos, nullptr, (int) hp.n_rot, GGML_ROPE_TYPE_NORMAL, r.n_ctx_orig, r.theta, r.freq_scale, r.ext, r.attn, r.beta_fast, r.beta_slow);
+}
+
+// ---- Compressor / Indexer / sparse attention (compressed layers) ---------------------------------------------------------------------
+
+// ---- graph-shape contract (see models.h) ----
+static bool g_dsv4_vis_padding = true;
+void dsv4_set_vis_padding(bool on) { g_dsv4_vis_padding = on; }
+bool dsv4_vis_padding() { return g_dsv4_vis_padding; }
+
+static int64_t dsv4_next_pow2(int64_t v) {
+    int64_t p = 1;
+    while (p < v) {
+        p <<= 1;
+    }
+    return p;
+}
+
+int64_t dsv4_vis_min_bucket(uint32_t ratio, int64_t n_topk) {
+    return ratio == 4 ? dsv4_next_pow2(std::max<int64_t>(n_topk, 1)) : DSV4_VIS_MIN_BUCKET;
+}
+
+int64_t dsv4_vis_pad(int64_t n_vis, int64_t n_comp_max, int64_t min_bucket) {
+    GGML_ASSERT(n_vis >= 0 && n_comp_max > 0 && min_bucket > 0 && n_vis <= n_comp_max);
+    // bucket 0: nothing complete yet, the graph has no compressed branch at all (also exactly the legacy graph, bit for bit)
+    if (!g_dsv4_vis_padding || n_vis == 0) {
+        return n_vis;
+    }
+    return std::min(n_comp_max, std::max(min_bucket, dsv4_next_pow2(n_vis)));
+}
+
+dsv4_graph_key dsv4_graph_key_of(int64_t pos0, int64_t n, int64_t comp_max4, int64_t comp_max128, int64_t n_topk) {
+    GGML_ASSERT(pos0 >= 0 && n > 0);
+    dsv4_graph_key k;
+    k.n = n;
+    if (comp_max4 > 0) {
+        k.pad[0] = dsv4_vis_pad((pos0 + n) / 4, comp_max4, dsv4_vis_min_bucket(4, n_topk));
+    }
+    if (comp_max128 > 0) {
+        k.pad[1] = dsv4_vis_pad((pos0 + n) / 128, comp_max128, dsv4_vis_min_bucket(128, n_topk));
+    }
+    return k;
+}
+
+dsv4_comp_host_inputs dsv4_comp_make_inputs(int64_t ratio, int64_t n_comp_max, int64_t pos0, int64_t n, int64_t ring_cap, int64_t n_pad) {
+    GGML_ASSERT((ratio == 4 || ratio == 128) && n_comp_max > 0 && pos0 >= 0 && n > 0);
+    dsv4_comp_host_inputs r;
+    const int64_t rows = (ratio == 4 ? 2 : 1) * ratio;
+    if (ring_cap == 0) {
+        ring_cap = rows;
+    }
+    GGML_ASSERT(ring_cap >= rows);
+    r.rows  = rows;
+    r.ring_cap = ring_cap;
+    r.nb    = (n + ratio - 1) / ratio;
+    r.n_vis = (pos0 + n) / ratio;
+    GGML_ASSERT(r.n_vis <= n_comp_max && "context exceeds the compressed-entry capacity");
+    GGML_ASSERT(n_pad == 0 || (n_pad >= r.n_vis && n_pad <= n_comp_max));
+    r.n_pad = n_pad > 0 ? n_pad : r.n_vis;
+    r.ape_idx.resize(n);
+    for (int64_t t = 0; t < n; ++t) {
+        r.ape_idx[t] = (int32_t) ((pos0 + t) % ratio);
+    }
+    r.gather_idx.assign((size_t) rows * r.nb, 0);
+    r.pool_mask.assign((size_t) rows * r.nb, 0.0f);
+    r.comp_pos.assign(r.nb, 0);
+    r.write_idx.assign(r.nb, n_comp_max);   // the scratch column
+    // block b ends at position e = b*ratio + ratio - 1; the first end at or after pos0, then every `ratio` tokens
+    const int64_t e0 = pos0 + (ratio - 1 - pos0 % ratio);
+    for (int64_t j = 0; j < r.nb; ++j) {
+        const int64_t e = e0 + j * ratio;
+        if (e > pos0 + n - 1) {
+            continue;   // unused slot: finite gather of ring slot 0, written to the scratch column
+        }
+        const int64_t b = e / ratio;
+        r.write_idx[j] = b;
+        r.comp_pos[j]  = (int32_t) (b * ratio);
+        for (int64_t k = 0; k < rows; ++k) {
+            const int64_t p = e - rows + 1 + k;   // the position held by row k of this block's pooling window
+            const size_t  o = (size_t) j * rows + k;
+            if (p < 0) {
+                r.pool_mask[o]  = -INFINITY;      // block 0 has no previous block (overlap_transform: zeros / -inf)
+                r.gather_idx[o] = 0;
+            } else if (p >= pos0) {
+                r.gather_idx[o] = (int32_t) (ring_cap + (p - pos0));   // a token of this ubatch
+            } else {
+                r.gather_idx[o] = (int32_t) (p % ring_cap);            // carried in the ring
+            }
+        }
+    }
+    const int64_t nw = std::min(n, ring_cap);
+    for (int64_t j = 0; j < nw; ++j) {
+        r.ring_idx.push_back((pos0 + n - nw + j) % ring_cap);
+    }
+    if (r.n_pad > 0) {
+        r.vis_mask.assign((size_t) r.n_pad * n, -INFINITY);   // columns >= n_vis (the bucket padding) stay -inf
+        for (int64_t t = 0; t < n; ++t) {
+            const int64_t vis = (pos0 + t + 1) / ratio;   // entries s < vis are complete at position pos0 + t
+            for (int64_t s2 = 0; s2 < vis; ++s2) {
+                r.vis_mask[(size_t) t * r.n_pad + s2] = 0.0f;
+            }
+        }
+    }
+    return r;
+}
+
+int dsv4_fuse_parse(const char * fused_env, const char * const * item_env) {
+    int mask = DSV4_FUSE_ALL;
+    if (fused_env && std::string(fused_env) == "0") {
+        return 0;
+    }
+    for (int i = 0; i < DSV4_FUSE_COUNT; ++i) {
+        if (item_env && item_env[i] && std::string(item_env[i]) == "0") {
+            mask &= ~(1 << i);
+        }
+    }
+    return mask;
+}
+
+int dsv4_fuse_from_env() {
+    const char * items[DSV4_FUSE_COUNT];
+    for (int i = 0; i < DSV4_FUSE_COUNT; ++i) {
+        items[i] = getenv((std::string("LLAMA_DSV4_FUSE_") + DSV4_FUSE_NAMES[i]).c_str());
+    }
+    return dsv4_fuse_parse(getenv("LLAMA_DSV4_FUSED"), items);
+}
+
+static int dsv4_fuse_mode(const dsv4_graph_ctx & g) {
+    return g.fuse >= 0 ? g.fuse : dsv4_fuse_from_env();
+}
+
+// x [d, M] (any leading shape flattened): the orthonormal Walsh-Hadamard transform over ne0 (Sylvester order, scale d^-0.5), as log2(d) butterfly
+// stages: pairs (i, i + h) become (a + b, a - b). model.py:253-257 rotate_activation.
+static ggml_tensor * dsv4_hadamard(ggml_context * ctx0, ggml_tensor * x) {
+    const int64_t d = x->ne[0];
+    GGML_ASSERT(d > 1 && (d & (d - 1)) == 0);
+    const int64_t M = ggml_nelements(x) / d;
+    ggml_tensor * cur = ggml_reshape_2d(ctx0, ggml_cont(ctx0, x), d, M);
+    for (int64_t h = 1; h < d; h *= 2) {
+        const int64_t G = d / (2 * h);
+        ggml_tensor * x4 = ggml_reshape_4d(ctx0, cur, h, 2, G, M);
+        ggml_tensor * a = ggml_cont(ctx0, ggml_view_4d(ctx0, x4, h, 1, G, M, x4->nb[1], x4->nb[2], x4->nb[3], 0));
+        ggml_tensor * b = ggml_cont(ctx0, ggml_view_4d(ctx0, x4, h, 1, G, M, x4->nb[1], x4->nb[2], x4->nb[3], x4->nb[1]));
+        cur = ggml_reshape_2d(ctx0, ggml_concat(ctx0, ggml_add(ctx0, a, b), ggml_sub(ctx0, a, b), 1), d, M);
+    }
+    ggml_tensor * out = ggml_scale(ctx0, cur, 1.0f / std::sqrt((float) d));
+    return ggml_reshape_3d(ctx0, out, x->ne[0], x->ne[1], x->ne[2]);
+}
+
+// the same transform as ONE GGML_OP_FWHT node (CPU kernel and Vulkan shader run the butterfly above in the same order, so the result is bit-identical); the butterfly
+// stays the plain form (kill switch LLAMA_DSV4_FUSE_HADAMARD=0, or a width the op does not take: it needs a power of two >= 32)
+static ggml_tensor * dsv4_hadamard(const dsv4_graph_ctx & g, ggml_tensor * x) {
+    const int64_t d = x->ne[0];
+    if (!(dsv4_fuse_mode(g) & DSV4_FUSE_HADAMARD) || d < 32 || d > 1024 || (d & (d - 1)) != 0) {
+        return dsv4_hadamard(g.ctx0, x);
+    }
+    return ggml_fwht_block(g.ctx0, ggml_cont(g.ctx0, x), (int) d);
+}
+
+ggml_tensor * dsv4_hadamard_probe(const dsv4_graph_ctx & g, ggml_tensor * x) {
+    return dsv4_hadamard(g, x);
+}
+
+// the pooling of the gathered block windows G [2cd, rows, nb] into nb entries [d, nb]: softmax over the rows of each channel (+ pool_mask), weighted sum, RMS norm,
+// RoPE of the tail at comp_pos (+ fp8 simulation of the nope dims), and for the indexer branch the Hadamard rotation (+ fp4 simulation). Row-wise in the blocks.
+static ggml_tensor * dsv4_comp_pool(const dsv4_graph_ctx & g, ggml_tensor * G, int64_t ratio, int64_t d, int64_t nb, ggml_tensor * pool_mask, ggml_tensor * comp_pos,
+                                    ggml_tensor * norm, bool indexer_branch) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    const bool    overlap = ratio == 4;
+    const int64_t coff = overlap ? 2 : 1, rows = coff * ratio, cd = coff * d;
+    GGML_ASSERT(G->ne[0] == 2 * cd && G->ne[1] == rows && G->ne[2] == nb);
+    const int64_t rd = hp.n_rot;
+    const size_t es = sizeof(float);
+    auto part = [&](int64_t row0, int64_t ch0) {   // [d, ratio, nb] slice of G
+        return ggml_cont(ctx0, ggml_view_3d(ctx0, G, d, ratio, nb, G->nb[1], G->nb[2], row0 * G->nb[1] + ch0 * es));
+    };
+    ggml_tensor * kvp, * scp;
+    if (overlap) {
+        // rows [0, ratio): the previous block, first d channels; rows [ratio, 2 ratio): this block, last d channels (overlap_transform)
+        kvp = ggml_concat(ctx0, part(0, 0), part(ratio, d), 1);
+        scp = ggml_concat(ctx0, part(0, cd), part(ratio, cd + d), 1);
+    } else {
+        kvp = part(0, 0);
+        scp = part(0, cd);
+    }
+    // softmax over the rows of each channel, additive -inf mask for positions before 0
+    scp = ggml_add(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, scp, 1, 0, 2, 3)), ggml_reshape_3d(ctx0, pool_mask, rows, 1, nb));  // [rows, d, nb]
+    kvp = ggml_cont(ctx0, ggml_permute(ctx0, kvp, 1, 0, 2, 3));                                                                    // [rows, d, nb]
+    ggml_tensor * pooled = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, kvp, ggml_soft_max(ctx0, scp))), d, nb);       // [d, nb]
+
+    ggml_tensor * ent = ggml_mul(ctx0, ggml_rms_norm(ctx0, pooled, hp.f_norm_rms_eps), norm);
+    const int sim = dsv4_act_sim_mode(g);
+    // model.py:371-378: the main compressor's entries get the fp8 simulation of their nope dims (after the RoPE); the indexer's entries are Hadamard rotated, then fp4
+    ent = ggml_reshape_2d(ctx0, dsv4_rope_tail(ctx0, ggml_reshape_3d(ctx0, ent, d, 1, nb), comp_pos, (int) rd, dsv4_rope_for(hp, (uint32_t) ratio),
+                                               !indexer_branch && (sim & DSV4_ACT_SIM_FP8), (dsv4_fuse_mode(g) & DSV4_FUSE_VIEWS) != 0), d, nb);
+    if (indexer_branch) {
+        ent = ggml_reshape_2d(ctx0, dsv4_hadamard(g, ent), d, nb);
+        if (sim & DSV4_ACT_SIM_FP4) {
+            ent = ggml_dsv4_actq(ctx0, ent, GGML_DSV4_ACTQ_FP4_E2M1, DSV4_FP4_BLOCK, true);
+        }
+    }
+    return ent;
+}
+
+ggml_tensor * build_dsv4_compressor(const dsv4_graph_ctx & g, int il, ggml_tensor * u, dsv4_comp_state * st, const dsv4_comp_inputs & in, bool indexer_branch) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hp.n_layer + hp.dsv4_n_mtp);
+    GGML_ASSERT(st && st->ring && st->out && in.gather_idx && in.pool_mask && in.comp_pos && in.write_idx && in.ring_idx && in.ape_idx);
+    const dsv4_layer_weights & w = g.model.layers[il].dsv4;
+    ggml_tensor * wkv   = indexer_branch ? w.idx_wkv   : w.comp_wkv;
+    ggml_tensor * wgate = indexer_branch ? w.idx_wgate : w.comp_wgate;
+    ggml_tensor * ape   = indexer_branch ? w.idx_ape   : w.comp_ape;
+    ggml_tensor * norm  = indexer_branch ? w.idx_norm  : w.comp_norm;
+    GGML_ASSERT(wkv && wgate && ape && norm);
+
+    const int64_t ratio = st->ratio, d = st->head_dim, n = u->ne[1];
+    const bool    overlap = ratio == 4;
+    GGML_ASSERT(ratio == 4 || ratio == 128);
+    const int64_t coff = overlap ? 2 : 1, rows = coff * ratio, cd = coff * d, nb = (n + ratio - 1) / ratio;
+    const int64_t rd = hp.n_rot;
+    GGML_ASSERT(wkv->ne[1] == cd && wgate->ne[1] == cd && ape->ne[0] == cd && ape->ne[1] == ratio && norm->ne[0] == d);
+    const int64_t cap = st->ring->ne[1];   // ring capacity: rows + rollback slots (positions p live at slot p % cap)
+    GGML_ASSERT(st->ring->ne[0] == 2 * cd && cap >= rows && st->ring->type == GGML_TYPE_F32);
+    GGML_ASSERT(st->out->ne[0] == d && st->out->ne[1] == st->n_comp_max + 1 && st->out->type == GGML_TYPE_F32);
+    GGML_ASSERT(in.gather_idx->ne[0] == rows * nb && in.pool_mask->ne[0] == rows && in.pool_mask->ne[1] == nb && in.comp_pos->ne[0] == nb && in.write_idx->ne[0] == nb);
+    GGML_ASSERT(in.ring_idx->ne[0] == std::min(n, cap) && in.ape_idx->ne[0] == n);
+    GGML_ASSERT(rd > 0 && rd < d && rd % 2 == 0);
+
+    // rows of the new tokens: kv and (gate logit + ape[p % ratio]); the pooling window of a block is gathered from [ring ; these]
+    ggml_tensor * kv    = dsv4_proj(g, wkv, u, indexer_branch);                                                 // [cd, n]
+    ggml_tensor * score = ggml_add(ctx0, dsv4_proj(g, wgate, u, indexer_branch), ggml_get_rows(ctx0, ape, in.ape_idx));   // [cd, n]
+    ggml_tensor * X     = ggml_concat(ctx0, st->ring, ggml_concat(ctx0, kv, score, 0), 1);                              // [2cd, cap + n]
+    ggml_tensor * G     = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, X, in.gather_idx), 2 * cd, rows, nb);               // [2cd, rows, nb]
+
+    ggml_tensor * ent = dsv4_comp_pool(g, G, ratio, d, nb, in.pool_mask, in.comp_pos, norm, indexer_branch);
+
+    // entry write: position addressed (column b), unused block slots land in the scratch column
+    st->written = ggml_set_rows(ctx0, st->out, ent, in.write_idx);
+    ggml_build_forward_expand(g.gf, st->written);
+    // ring write of the last min(n, cap) tokens; its source is cut from X, the only ring reader, so it runs after every read of the ring
+    const int64_t nw = std::min(n, cap);
+    ggml_tensor * src = ggml_cont(ctx0, ggml_view_2d(ctx0, X, 2 * cd, nw, X->nb[1], (cap + n - nw) * X->nb[1]));
+    ggml_build_forward_expand(g.gf, ggml_set_rows(ctx0, st->ring, src, in.ring_idx));
+    return st->written;
+}
+
+
+// The compressor of the TRAINING graph: the same pooling as build_dsv4_compressor (dsv4_comp_pool), but the windows are gathered from the ubatch's own rows (the sequence starts at
+// position 0, there is no ring) and the entries are returned as a tensor [d, n_vis] instead of being scattered into a persistent array (a set_rows into persistent state has no
+// gradient path to its source's readers). in.gather_idx indexes the rows of X = [kv ; score] [2cd, n]; only the n_vis complete blocks are pooled.
+static ggml_tensor * build_dsv4_compressor_train(const dsv4_graph_ctx & g, int il, ggml_tensor * u, int64_t ratio, const dsv4_comp_inputs & in, bool indexer_branch) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hp.n_layer + hp.dsv4_n_mtp && (ratio == 4 || ratio == 128));
+    const dsv4_layer_weights & w = g.model.layers[il].dsv4;
+    ggml_tensor * wkv   = indexer_branch ? w.idx_wkv   : w.comp_wkv;
+    ggml_tensor * wgate = indexer_branch ? w.idx_wgate : w.comp_wgate;
+    ggml_tensor * ape   = indexer_branch ? w.idx_ape   : w.comp_ape;
+    ggml_tensor * norm  = indexer_branch ? w.idx_norm  : w.comp_norm;
+    GGML_ASSERT(wkv && wgate && ape && norm && in.ape_idx && in.gather_idx && in.pool_mask && in.comp_pos && in.n_vis > 0);
+    const int64_t d = norm->ne[0], n = u->ne[1], nb = in.n_vis;
+    const bool    overlap = ratio == 4;
+    const int64_t coff = overlap ? 2 : 1, rows = coff * ratio, cd = coff * d;
+    GGML_ASSERT(wkv->ne[1] == cd && wgate->ne[1] == cd && ape->ne[0] == cd && ape->ne[1] == ratio);
+    GGML_ASSERT(in.ape_idx->ne[0] == n && in.gather_idx->ne[0] == rows * nb && in.pool_mask->ne[0] == rows && in.pool_mask->ne[1] == nb && in.comp_pos->ne[0] == nb);
+    ggml_tensor * kv    = dsv4_proj(g, wkv, u, indexer_branch);                                                          // [cd, n]
+    ggml_tensor * score = ggml_add(ctx0, dsv4_proj(g, wgate, u, indexer_branch), ggml_get_rows(ctx0, ape, in.ape_idx));   // [cd, n]
+    ggml_tensor * X     = ggml_concat(ctx0, kv, score, 0);                                                               // [2cd, n]
+    ggml_tensor * G     = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, X, in.gather_idx), 2 * cd, rows, nb);                // [2cd, rows, nb]
+    return dsv4_comp_pool(g, G, ratio, d, nb, in.pool_mask, in.comp_pos, norm, indexer_branch);                          // [d, nb]
+}
+
+// the part of the indexer after its keys exist: K [dh, >= n_vis] are the indexer compressor's entries (the inference graph reads them through the set_rows result of its own
+// write; the training graph passes the compressor output itself)
+static ggml_tensor * dsv4_indexer_select(const dsv4_graph_ctx & g, int il, ggml_tensor * u, ggml_tensor * qr, ggml_tensor * K, const dsv4_comp_inputs & in,
+                                         int64_t n_topk, ggml_tensor ** valid_mask, ggml_tensor ** scores_out) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hp.n_layer + hp.dsv4_n_mtp);
+    const dsv4_layer_weights & w = g.model.layers[il].dsv4;
+    GGML_ASSERT(w.idx_wq_b && w.idx_weights_proj && in.pos && in.vis_mask && valid_mask);
+    GGML_ASSERT(in.n_vis > 0 && n_topk > 0);
+    const int64_t T = u->ne[1], nh = hp.indexer_n_head, dh = hp.indexer_head_dim, n_vis = in.n_vis;
+    GGML_ASSERT(w.idx_wq_b->ne[1] == nh * dh && w.idx_weights_proj->ne[1] == nh && K->ne[0] == dh && K->ne[1] == n_vis);
+    GGML_ASSERT(in.vis_mask->ne[0] == n_vis && in.vis_mask->ne[1] == T);
+
+    // q: wq_b(q_lora), RoPE of the last rd dims, Hadamard (model.py:419-422; the fp4 simulation of the reference is not applied)
+    ggml_tensor * q = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, w.idx_wq_b, qr), dh, nh, T);
+    q = dsv4_rope_tail(ctx0, q, in.pos, (int) hp.n_rot, dsv4_rope_for(hp, 4), false, (dsv4_fuse_mode(g) & DSV4_FUSE_VIEWS) != 0);
+    q = dsv4_hadamard(g, q);
+    if (dsv4_act_sim_mode(g) & DSV4_ACT_SIM_FP4) {
+        q = ggml_dsv4_actq(ctx0, q, GGML_DSV4_ACTQ_FP4_E2M1, DSV4_FP4_BLOCK, true);   // model.py:420-422: rotate_activation, then fp4_act_quant in place
+    }
+
+    // score[s, t] = sum_h relu(q[h, t] . k[s]) * w[h, t],  w = weights_proj(u) * (dh^-0.5 * nh^-0.5)
+    ggml_tensor * wgt = ggml_scale(ctx0, ggml_mul_mat(ctx0, w.idx_weights_proj, u), 1.0f / std::sqrt((float) dh * (float) nh));   // [nh, T]
+    ggml_tensor * sc;
+    if (dsv4_fuse_mode(g) & DSV4_FUSE_IDXSCORE) {
+        // one node, never the [n_vis, nh, T] matrix (Task 15B): the plain chain below is its definition
+        sc = ggml_dsv4_idx_score(ctx0, K, ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q), wgt, in.vis_mask);                         // [n_vis, T]
+    } else {
+        sc = ggml_relu(ctx0, ggml_mul_mat(ctx0, K, ggml_reshape_2d(ctx0, q, dh, nh * T)));                                           // [n_vis, nh*T]
+        sc = ggml_mul(ctx0, ggml_reshape_3d(ctx0, sc, n_vis, nh, T), ggml_reshape_3d(ctx0, wgt, 1, nh, T));
+        sc = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, sc, 1, 0, 2, 3)));                                              // [1, n_vis, T]
+        sc = ggml_add(ctx0, ggml_reshape_2d(ctx0, sc, n_vis, T), in.vis_mask);
+    }
+    if (scores_out) {
+        *scores_out = sc;
+    }
+
+    // k is min(topk, width) where width is the bucket of the graph-shape contract: with the model graph's min bucket (>= topk) that is the constant
+    // min(topk, n_comp_max), whatever the position. A row with fewer than k complete entries selects masked slots too (in-range indices, flagged by valid_mask).
+    // Ties between equal scores resolve to the LOWEST index (ARGSORT is a deterministic total order in ggml-cpu, ties lowest index; contract doc, "tie-break"), the same on every rank.
+    const int64_t k = std::min<int64_t>(n_topk, n_vis);
+    ggml_tensor * idx = (dsv4_fuse_mode(g) & DSV4_FUSE_TOPK) ? ggml_dsv4_topk(ctx0, sc, (int) k)                                     // I32 [k, T], best first, one node
+                                                             : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, sc, (int) k));
+    *valid_mask = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, in.vis_mask, 1, n_vis, T), idx), k, T);
+    return idx;
+}
+
+ggml_tensor * build_dsv4_indexer(const dsv4_graph_ctx & g, int il, ggml_tensor * u, ggml_tensor * qr, dsv4_comp_state * st, const dsv4_comp_inputs & in,
+                                 int64_t n_topk, ggml_tensor ** valid_mask, ggml_tensor ** scores_out) {
+    const auto & hp = g.model.hparams;
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hp.n_layer + hp.dsv4_n_mtp);
+    GGML_ASSERT(in.n_vis > 0 && st->head_dim == (int64_t) hp.indexer_head_dim);
+    // keys: the indexer's own compressor (Hadamard rotated entries); read through the set_rows result
+    ggml_tensor * written = build_dsv4_compressor(g, il, u, st, in, true);
+    ggml_tensor * K = ggml_view_2d(g.ctx0, written, hp.indexer_head_dim, in.n_vis, written->nb[1], 0);
+    return dsv4_indexer_select(g, il, u, qr, K, in, n_topk, valid_mask, scores_out);
+}
+
+ggml_tensor * build_dsv4_sparse_attn(const dsv4_graph_ctx & g, ggml_tensor * q, ggml_tensor * Kwin, ggml_tensor * win_mask, ggml_tensor * Kc,
+                                     ggml_tensor * c_idx, ggml_tensor * c_mask, ggml_tensor * sink, float scale) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t hd = q->ne[0], H = q->ne[1], T = q->ne[2], S = Kwin->ne[1];
+    GGML_ASSERT(Kwin->ne[0] == hd && win_mask->ne[0] == S && win_mask->ne[1] == T && sink->ne[0] == H);
+    GGML_ASSERT((Kc == nullptr) == (c_mask == nullptr) && (c_idx == nullptr || Kc != nullptr));
+
+    ggml_tensor * q2 = ggml_reshape_2d(ctx0, q, hd, H * T);
+    auto masked = [&](ggml_tensor * sc, ggml_tensor * mask, int64_t n) {   // sc [n, H*T] or [n, H, T] -> scaled + additive mask [n, 1, T]
+        return ggml_add(ctx0, ggml_reshape_3d(ctx0, ggml_scale(ctx0, sc, scale), n, H, T), ggml_reshape_3d(ctx0, mask, n, 1, T));
+    };
+    ggml_tensor * sw = masked(ggml_mul_mat(ctx0, Kwin, q2), win_mask, S);        // [S, H, T]
+
+    ggml_tensor * Kg = nullptr, * sc_c = nullptr;
+    int64_t nc = 0;
+    if (Kc) {
+        GGML_ASSERT(Kc->ne[0] == hd);
+        if (c_idx) {
+            // per-query gather of the selected entries: O(k) keys per query, never the whole compressed array
+            nc = c_idx->ne[0];
+            GGML_ASSERT(c_idx->ne[1] == T && c_mask->ne[0] == nc && c_mask->ne[1] == T && c_idx->type == GGML_TYPE_I32);
+            Kg = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, Kc, ggml_reshape_1d(ctx0, ggml_cont(ctx0, c_idx), nc * T)), hd, nc, T);
+            sc_c = masked(ggml_mul_mat(ctx0, Kg, q), c_mask, nc);                  // [nc, H, T]
+        } else {
+            nc = Kc->ne[1];
+            GGML_ASSERT(c_mask->ne[0] == nc && c_mask->ne[1] == T);
+            sc_c = masked(ggml_mul_mat(ctx0, Kc, q2), c_mask, nc);                 // [nc, H, T]
+        }
+    }
+
+    ggml_tensor * all = Kc ? ggml_concat(ctx0, sw, sc_c, 0) : sw;
+    ggml_tensor * snk = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, sink, 1, H, 1), 1, H, T, 1);
+    ggml_tensor * p = ggml_soft_max(ctx0, ggml_concat(ctx0, all, snk, 0));                                  // [S + nc + 1, H, T]; the sink has no value
+    auto slice = [&](int64_t off, int64_t n) { return ggml_cont(ctx0, ggml_view_3d(ctx0, p, n, H, T, p->nb[1], p->nb[2], off * sizeof(float))); };
+
+    ggml_tensor * o = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, Kwin)), ggml_reshape_2d(ctx0, slice(0, S), S, H * T));   // [hd, H*T]
+    if (Kc) {
+        ggml_tensor * pc = slice(S, nc);
+        ggml_tensor * oc;
+        if (c_idx) {
+            oc = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, Kg, 1, 0, 2, 3)), pc);                                            // [hd, H, T]
+        } else {
+            oc = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, Kc)), ggml_reshape_2d(ctx0, pc, nc, H * T));
+        }
+        o = ggml_add(ctx0, o, ggml_reshape_2d(ctx0, oc, hd, H * T));
+    }
+    return ggml_reshape_3d(ctx0, o, hd, H, T);
+}
+
+// ---- batched attention core for several sequences (Task 25B, design B3 / B4) ------------------------------------------------------------
+
+bool dsv4_ms_unrolled_from_env() {
+    const char * e = getenv("LLAMA_DSV4_MS_UNROLLED");
+    return e && *e && std::string(e) != "0";
+}
+
+dsv4_batch_host_inputs dsv4_batch_make_inputs(const std::vector<dsv4_seq_group> & groups, int64_t win, int64_t cap, const std::vector<dsv4_batch_class_geo> & classes) {
+    GGML_ASSERT(!groups.empty() && win > 0 && cap >= win);
+    dsv4_batch_host_inputs r;
+    const int64_t B = (int64_t) groups.size();
+    r.B = B;
+    for (const auto & g : groups) {
+        GGML_ASSERT(g.row0 == r.T && g.n > 0 && g.pos0 >= 0 && "dsv4_batch_make_inputs: the sequences must be contiguous row ranges in row order");
+        r.T += g.n;
+        r.Tmax = std::max(r.Tmax, g.n);
+    }
+    const int64_t Tmax = r.Tmax, TB = Tmax * B, S = cap + Tmax, nwp = std::min(Tmax, cap);
+    r.pack_idx.assign((size_t) TB, 0);
+    r.unpack_idx.assign((size_t) r.T, 0);
+    r.win_gather.resize((size_t) (cap * B));
+    r.win_mask.assign((size_t) (S * TB), -INFINITY);
+    for (int64_t b = 0; b < B; ++b) {
+        const auto & g = groups[b];
+        for (int64_t t = 0; t < Tmax; ++t) {
+            r.pack_idx[b * Tmax + t] = (int32_t) (g.row0 + std::min(t, g.n - 1));   // padded rows repeat the sequence's last row
+        }
+        for (int64_t t = 0; t < g.n; ++t) {
+            r.unpack_idx[g.row0 + t] = (int32_t) (b * Tmax + t);
+        }
+        for (int64_t i = 0; i < cap; ++i) {
+            r.win_gather[b * cap + i] = (int32_t) (g.slot * cap + i);
+        }
+        const auto hi = dsv4_attn_make_inputs(win, g.pos0, g.n, cap);
+        r.pos.insert(r.pos.end(), hi.pos.begin(), hi.pos.end());
+        r.neg_pos.insert(r.neg_pos.end(), hi.neg_pos.begin(), hi.neg_pos.end());
+        for (int64_t t = 0; t < g.n; ++t) {
+            float * row = r.win_mask.data() + (size_t) ((b * Tmax + t) * S);
+            const float * src = hi.mask.data() + (size_t) (t * (cap + g.n));
+            std::copy(src, src + cap + g.n, row);   // ring columns, then this sequence's rows (the columns up to cap + Tmax stay -inf)
+        }
+        for (int64_t t = g.n; t < Tmax; ++t) {
+            r.win_mask[(size_t) ((b * Tmax + t) * S + cap)] = 0.0f;   // a padded row attends one finite key, its sequence's first row
+        }
+        const int64_t nw = (int64_t) hi.ring_idx.size();
+        for (int64_t j = 0; j < nwp; ++j) {
+            const int64_t jj = j < nw ? j : 0;   // missing writes repeat the first one (the same value to the same row)
+            r.win_src.push_back((int32_t) (b * S + cap + (g.n - nw + jj)));
+            r.win_dst.push_back(g.slot * cap + hi.ring_idx[jj]);
+        }
+    }
+    for (const auto & c : classes) {
+        dsv4_batch_host_class h;
+        const int64_t ratio = c.ratio, ncm = c.n_comp_max, rc = c.ring_cap, rows = (ratio == 4 ? 2 : 1) * ratio;
+        const int64_t nbm = (Tmax + ratio - 1) / ratio, nbT = B * nbm, nwr = std::min(Tmax, rc);
+        const int64_t min_bucket = dsv4_vis_min_bucket((uint32_t) ratio, c.n_topk);
+        std::vector<int64_t> pad_b(B);
+        for (int64_t b = 0; b < B; ++b) {
+            pad_b[b] = dsv4_vis_pad((groups[b].pos0 + groups[b].n) / ratio, ncm, min_bucket);
+            h.n_pad = std::max(h.n_pad, pad_b[b]);
+        }
+        h.nb = nbT;
+        h.rows = rows;
+        h.ring_gather.resize((size_t) (rc * B));
+        h.gather_idx.assign((size_t) (rows * nbT), 0);
+        h.pool_mask.assign((size_t) (rows * nbT), 0.0f);
+        h.comp_pos.assign((size_t) nbT, 0);
+        h.write_idx.assign((size_t) nbT, 0);
+        h.slots.resize((size_t) B);
+        h.ent_off.resize((size_t) TB);
+        if (h.n_pad > 0) {
+            h.vis_mask.assign((size_t) (h.n_pad * TB), -INFINITY);
+            h.ent_gather.resize((size_t) (h.n_pad * B));
+        }
+        for (int64_t b = 0; b < B; ++b) {
+            const auto & g = groups[b];
+            const int64_t eb = g.slot * (ncm + 1);   // first row of this slot in the flat entry slab
+            h.slots[b] = g.slot;
+            for (int64_t i = 0; i < rc; ++i) {
+                h.ring_gather[b * rc + i] = (int32_t) (g.slot * rc + i);
+            }
+            for (int64_t t = 0; t < Tmax; ++t) {
+                h.ent_off[b * Tmax + t] = (float) eb;
+            }
+            for (int64_t j = 0; j < h.n_pad; ++j) {
+                h.ent_gather[b * h.n_pad + j] = (int32_t) (eb + j);
+            }
+            const auto ci = dsv4_comp_make_inputs(ratio, ncm, g.pos0, g.n, rc, pad_b[b]);
+            GGML_ASSERT(ci.nb <= nbm);
+            for (int64_t j = 0; j < nbm; ++j) {
+                const int64_t jj = b * nbm + j;
+                if (j >= ci.nb) {
+                    h.write_idx[jj] = eb + ncm;                // the slot's scratch column
+                    for (int64_t k = 0; k < rows; ++k) {
+                        h.gather_idx[jj * rows + k] = (int32_t) (b * rc);   // finite, unmasked, written nowhere
+                    }
+                    continue;
+                }
+                h.write_idx[jj] = eb + ci.write_idx[j];
+                h.comp_pos[jj]  = ci.comp_pos[j];
+                for (int64_t k = 0; k < rows; ++k) {
+                    const int32_t g0 = ci.gather_idx[j * rows + k];
+                    h.pool_mask[jj * rows + k]  = ci.pool_mask[j * rows + k];
+                    h.gather_idx[jj * rows + k] = g0 < rc ? (int32_t) (b * rc + g0) : (int32_t) (rc * B + g.row0 + (g0 - rc));
+                }
+            }
+            h.ape_idx.insert(h.ape_idx.end(), ci.ape_idx.begin(), ci.ape_idx.end());
+            const int64_t nw = (int64_t) ci.ring_idx.size();
+            for (int64_t j = 0; j < nwr; ++j) {
+                const int64_t jj = j < nw ? j : 0;
+                h.ring_src.push_back((int32_t) (rc * B + g.row0 + (g.n - nw + jj)));
+                h.ring_dst.push_back(g.slot * rc + ci.ring_idx[jj]);
+            }
+            if (pad_b[b] > 0) {
+                for (int64_t t = 0; t < g.n; ++t) {
+                    std::copy(ci.vis_mask.begin() + t * pad_b[b], ci.vis_mask.begin() + (t + 1) * pad_b[b], h.vis_mask.begin() + (b * Tmax + t) * h.n_pad);
+                }
+            }
+        }
+        r.cls.push_back(std::move(h));
+    }
+    return r;
+}
+
+// pack the rows of all sequences into the padded layout: x [c, T] -> [c, len(idx)]
+static ggml_tensor * dsv4_pack_rows(ggml_context * ctx0, ggml_tensor * x2d, ggml_tensor * idx) {
+    return ggml_get_rows(ctx0, ggml_is_contiguous(x2d) ? x2d : ggml_cont(ctx0, x2d), idx);
+}
+
+// the compressor of the batched core: every sequence's pooling windows come from [its ring ; the packed rows of the ubatch]; the entry / ring writes go to the flat slabs of the
+// slots through host-built row indices. Returns the set_rows result: a flat view [d, (n_comp_max + 1) * n_seq_max] of the entry slab.
+static ggml_tensor * build_dsv4_compressor_batched(const dsv4_graph_ctx & g, int il, ggml_tensor * u, dsv4_comp_state * st, const dsv4_batch_class_inputs & ci, bool indexer_branch) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hp.n_layer + hp.dsv4_n_mtp);
+    GGML_ASSERT(st && st->ring && st->out && ci.gather_idx && ci.pool_mask && ci.comp_pos && ci.write_idx && ci.ring_gather && ci.ring_src && ci.ring_dst && ci.ape_idx);
+    const dsv4_layer_weights & w = g.model.layers[il].dsv4;
+    ggml_tensor * wkv   = indexer_branch ? w.idx_wkv   : w.comp_wkv;
+    ggml_tensor * wgate = indexer_branch ? w.idx_wgate : w.comp_wgate;
+    ggml_tensor * ape   = indexer_branch ? w.idx_ape   : w.comp_ape;
+    ggml_tensor * norm  = indexer_branch ? w.idx_norm  : w.comp_norm;
+    GGML_ASSERT(wkv && wgate && ape && norm);
+    const int64_t ratio = st->ratio, d = st->head_dim;
+    GGML_ASSERT(ratio == 4 || ratio == 128);
+    const int64_t coff = ratio == 4 ? 2 : 1, rows = coff * ratio, cd = coff * d;
+    const int64_t cap = st->ring->ne[1], S = st->ring->ne[2], nbT = ci.nb;
+    GGML_ASSERT(wkv->ne[1] == cd && wgate->ne[1] == cd && ape->ne[0] == cd && ape->ne[1] == ratio && norm->ne[0] == d);
+    GGML_ASSERT(st->ring->ne[0] == 2 * cd && cap >= rows && S > 1 && st->out->ne[2] == S && st->out->ne[0] == d && st->out->ne[1] == st->n_comp_max + 1);
+    GGML_ASSERT(ci.gather_idx->ne[0] == rows * nbT && ci.pool_mask->ne[0] == rows && ci.pool_mask->ne[1] == nbT && ci.comp_pos->ne[0] == nbT && ci.write_idx->ne[0] == nbT);
+
+    ggml_tensor * ring_flat = ggml_reshape_2d(ctx0, st->ring, 2 * cd, cap * S);
+    ggml_tensor * out_flat  = ggml_reshape_2d(ctx0, st->out, d, (st->n_comp_max + 1) * S);
+    ggml_tensor * kv    = dsv4_proj(g, wkv, u, indexer_branch);                                                     // [cd, T]
+    ggml_tensor * score = ggml_add(ctx0, dsv4_proj(g, wgate, u, indexer_branch), ggml_get_rows(ctx0, ape, ci.ape_idx));   // [cd, T]
+    ggml_tensor * X     = ggml_concat(ctx0, ggml_get_rows(ctx0, ring_flat, ci.ring_gather), ggml_concat(ctx0, kv, score, 0), 1);   // [2cd, cap * B + T]
+    ggml_tensor * G     = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, X, ci.gather_idx), 2 * cd, rows, nbT);
+    ggml_tensor * ent   = dsv4_comp_pool(g, G, ratio, d, nbT, ci.pool_mask, ci.comp_pos, norm, indexer_branch);
+    st->written = ggml_set_rows(ctx0, out_flat, ent, ci.write_idx);
+    ggml_build_forward_expand(g.gf, st->written);
+    ggml_build_forward_expand(g.gf, ggml_set_rows(ctx0, ring_flat, ggml_get_rows(ctx0, X, ci.ring_src), ci.ring_dst));   // ordered after every ring read through X
+    return st->written;
+}
+
+// the indexer of the batched core: scores [n_pad, Tmax * B] (one batched op, or the plain chain batched over ne2), top-k per padded row (indices local to the sequence)
+static ggml_tensor * build_dsv4_indexer_batched(const dsv4_graph_ctx & g, int il, ggml_tensor * u, ggml_tensor * qr, dsv4_comp_state * st, ggml_tensor * pos,
+                                                const dsv4_batch_inputs & bi, const dsv4_batch_class_inputs & ci, int64_t n_topk, ggml_tensor ** valid_mask) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    const dsv4_layer_weights & w = g.model.layers[il].dsv4;
+    GGML_ASSERT(w.idx_wq_b && w.idx_weights_proj && ci.vis_mask && ci.slots && valid_mask && ci.n_pad > 0 && n_topk > 0);
+    const int64_t T = u->ne[1], nh = hp.indexer_n_head, dh = hp.indexer_head_dim, n_pad = ci.n_pad, B = bi.B, Tmax = bi.Tmax, TB = B * Tmax;
+    GGML_ASSERT(w.idx_wq_b->ne[1] == nh * dh && w.idx_weights_proj->ne[1] == nh && st->head_dim == dh);
+
+    ggml_tensor * written = build_dsv4_compressor_batched(g, il, u, st, ci, true);
+
+    ggml_tensor * q = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, w.idx_wq_b, qr), dh, nh, T);
+    q = dsv4_rope_tail(ctx0, q, pos, (int) hp.n_rot, dsv4_rope_for(hp, 4), false, (dsv4_fuse_mode(g) & DSV4_FUSE_VIEWS) != 0);
+    q = dsv4_hadamard(g, q);
+    if (dsv4_act_sim_mode(g) & DSV4_ACT_SIM_FP4) {
+        q = ggml_dsv4_actq(ctx0, q, GGML_DSV4_ACTQ_FP4_E2M1, DSV4_FP4_BLOCK, true);
+    }
+    ggml_tensor * wgt = ggml_scale(ctx0, ggml_mul_mat(ctx0, w.idx_weights_proj, u), 1.0f / std::sqrt((float) dh * (float) nh));   // [nh, T]
+    ggml_tensor * qp  = ggml_reshape_4d(ctx0, dsv4_pack_rows(ctx0, ggml_reshape_2d(ctx0, ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q), dh * nh, T), bi.pack_idx), dh, nh, Tmax, B);
+    ggml_tensor * wp  = ggml_reshape_3d(ctx0, dsv4_pack_rows(ctx0, wgt, bi.pack_idx), nh, Tmax, B);
+
+    ggml_tensor * sc;
+    if (dsv4_fuse_mode(g) & DSV4_FUSE_IDXSCORE) {
+        const size_t slab = (size_t) (st->n_comp_max + 1) * written->nb[1];
+        ggml_tensor * K = ggml_view_3d(ctx0, written, dh, n_pad, st->out->ne[2], written->nb[1], slab, 0);       // [dh, n_pad, n_seq_max]: the slot's slab, rows from entry 0
+        sc = ggml_reshape_2d(ctx0, ggml_dsv4_idx_score_batched(ctx0, K, qp, wp, ggml_reshape_3d(ctx0, ci.vis_mask, n_pad, Tmax, B), ci.slots), n_pad, TB);
+    } else {
+        ggml_tensor * Kg = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, written, ci.ent_gather), dh, n_pad, B);       // each sequence's entries [dh, n_pad, B]
+        sc = ggml_relu(ctx0, ggml_mul_mat(ctx0, Kg, ggml_reshape_3d(ctx0, qp, dh, nh * Tmax, B)));                  // [n_pad, nh * Tmax, B]
+        sc = ggml_mul(ctx0, ggml_reshape_4d(ctx0, sc, n_pad, nh, Tmax, B), ggml_reshape_4d(ctx0, wp, 1, nh, Tmax, B));
+        sc = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, sc, 1, 0, 2, 3)));                              // [1, n_pad, Tmax, B]
+        sc = ggml_add(ctx0, ggml_reshape_2d(ctx0, sc, n_pad, TB), ci.vis_mask);
+    }
+    const int64_t k = std::min<int64_t>(n_topk, n_pad);
+    ggml_tensor * idx = (dsv4_fuse_mode(g) & DSV4_FUSE_TOPK) ? ggml_dsv4_topk(ctx0, sc, (int) k) : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, sc, (int) k));
+    *valid_mask = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ci.vis_mask, 1, n_pad, TB), idx), k, TB);
+    return idx;
+}
+
+// sparse attention of the batched core. qp [hd, H, Tmax * B] (sequence-major rows), Kwin [hd, S, B], win_mask [S, Tmax * B]; the compressed part is either dense per sequence
+// (Kc [hd, nc, B] with c_mask [nc, Tmax * B]) or gathered per query (Kg [hd, k, Tmax * B] with c_mask [k, Tmax * B]), or absent. Returns [hd, H, Tmax * B].
+static ggml_tensor * build_dsv4_sparse_attn_batched(const dsv4_graph_ctx & g, ggml_tensor * qp, ggml_tensor * Kwin, ggml_tensor * win_mask, ggml_tensor * Kc, ggml_tensor * Kg,
+                                                    ggml_tensor * c_mask, ggml_tensor * sink, float scale, int64_t Tmax, int64_t B) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t hd = qp->ne[0], H = qp->ne[1], TB = qp->ne[2], S = Kwin->ne[1];
+    GGML_ASSERT(TB == Tmax * B && Kwin->ne[0] == hd && Kwin->ne[2] == B && win_mask->ne[0] == S && win_mask->ne[1] == TB && sink->ne[0] == H && !(Kc && Kg));
+    ggml_tensor * q3 = ggml_reshape_3d(ctx0, qp, hd, H * Tmax, B);
+    auto masked = [&](ggml_tensor * sc, ggml_tensor * mask, int64_t n) {   // sc [n, H * Tmax, B] or [n, H, TB] -> scaled + additive mask, [n, H, Tmax, B]
+        return ggml_add(ctx0, ggml_reshape_4d(ctx0, ggml_scale(ctx0, sc, scale), n, H, Tmax, B), ggml_reshape_4d(ctx0, mask, n, 1, Tmax, B));
+    };
+    ggml_tensor * sw = masked(ggml_mul_mat(ctx0, Kwin, q3), win_mask, S);
+    int64_t nc = 0;
+    ggml_tensor * sc_c = nullptr;
+    if (Kc) {
+        nc = Kc->ne[1];
+        GGML_ASSERT(c_mask && c_mask->ne[0] == nc && Kc->ne[2] == B);
+        sc_c = masked(ggml_mul_mat(ctx0, Kc, q3), c_mask, nc);
+    } else if (Kg) {
+        nc = Kg->ne[1];
+        GGML_ASSERT(c_mask && c_mask->ne[0] == nc && Kg->ne[2] == TB);
+        sc_c = masked(ggml_mul_mat(ctx0, Kg, qp), c_mask, nc);
+    }
+    ggml_tensor * all = sc_c ? ggml_concat(ctx0, sw, sc_c, 0) : sw;
+    ggml_tensor * snk = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, sink, 1, H, 1), 1, H, Tmax, B);
+    ggml_tensor * p = ggml_soft_max(ctx0, ggml_concat(ctx0, all, snk, 0));                                  // [S + nc + 1, H, Tmax, B]; the sink has no value
+    auto slice = [&](int64_t off, int64_t n) { return ggml_cont(ctx0, ggml_view_4d(ctx0, p, n, H, Tmax, B, p->nb[1], p->nb[2], p->nb[3], off * sizeof(float))); };
+    ggml_tensor * o = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, Kwin)), ggml_reshape_3d(ctx0, slice(0, S), S, H * Tmax, B));   // [hd, H * Tmax, B]
+    if (Kc) {
+        o = ggml_add(ctx0, o, ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, Kc)), ggml_reshape_3d(ctx0, slice(S, nc), nc, H * Tmax, B)));
+    } else if (Kg) {
+        ggml_tensor * oc = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, Kg, 1, 0, 2, 3)), ggml_reshape_3d(ctx0, slice(S, nc), nc, H, TB));   // [hd, H, TB]
+        o = ggml_add(ctx0, o, ggml_reshape_3d(ctx0, oc, hd, H * Tmax, B));
+    }
+    return ggml_reshape_3d(ctx0, o, hd, H, TB);
+}
+
+// The whole attention core of a layer for the batched ubatch: q [hd, H, T] and kv [hd, T] (RoPE applied, packed rows), u [n_embd, T], qr [q_lora, T]. Returns o [hd, H, T] in
+// packed row order. Window keys, compressor, indexer and sparse attention run on the padded [.., Tmax, B] layout; everything is read / written through host-built row indices of the
+// flat slot slabs, so the node count is the same for any number of sequences.
+static ggml_tensor * build_dsv4_attn_core_batched(const dsv4_graph_ctx & g, int il, uint32_t ratio, ggml_tensor * u, ggml_tensor * qr, ggml_tensor * q, ggml_tensor * kv,
+                                                  dsv4_attn_state * st, const dsv4_layer_weights & w, int64_t hd, int64_t H) {
+    ggml_context * ctx0 = g.ctx0;
+    const dsv4_batch_inputs & bi = *st->batch;
+    const int64_t T = u->ne[1], B = bi.B, Tmax = bi.Tmax, TB = B * Tmax, W = st->n_window, S = st->win_kv->ne[2];
+    GGML_ASSERT(S > 1 && st->win_kv->ne[1] == W && bi.pack_idx->ne[0] == TB && bi.unpack_idx->ne[0] == T);
+    ggml_tensor * qp   = ggml_reshape_3d(ctx0, dsv4_pack_rows(ctx0, ggml_reshape_2d(ctx0, ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q), hd * H, T), bi.pack_idx), hd, H, TB);
+    ggml_tensor * kv_p = ggml_reshape_3d(ctx0, dsv4_pack_rows(ctx0, kv, bi.pack_idx), hd, Tmax, B);
+    ggml_tensor * win_flat = ggml_reshape_2d(ctx0, st->win_kv, hd, W * S);
+    ggml_tensor * ring_g   = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, win_flat, bi.win_gather), hd, W, B);
+    ggml_tensor * K = ggml_concat(ctx0, ring_g, kv_p, 1);                                                    // [hd, W + Tmax, B]
+
+    ggml_tensor * Kc = nullptr, * Kg = nullptr, * c_mask = nullptr;
+    if (ratio != 0) {
+        const dsv4_batch_class_inputs & ci = bi.cls[ratio == 4 ? 0 : 1];
+        GGML_ASSERT(st->comp.ratio == (int64_t) ratio);
+        ggml_tensor * written = build_dsv4_compressor_batched(g, il, u, &st->comp, ci, false);
+        if (ratio == 4 && ci.n_pad == 0) {
+            build_dsv4_compressor_batched(g, il, u, &st->idx, ci, true);   // nothing complete yet: the indexer's compressor still takes these tokens
+        }
+        if (ci.n_pad > 0) {
+            if (ratio == 4) {
+                GGML_ASSERT(st->n_topk > 0);
+                ggml_tensor * idx = build_dsv4_indexer_batched(g, il, u, qr, &st->idx, st->pos, bi, ci, st->n_topk, &c_mask);   // I32 [k, TB], local to the sequence
+                const int64_t k = idx->ne[0];
+                // slab row = slot * (n_comp_max + 1) + local entry; the add runs in float32 (exact for the row counts here), the graph has no integer add
+                ggml_tensor * idx_f = ggml_add(ctx0, ggml_cast(ctx0, idx, GGML_TYPE_F32), ci.ent_off);
+                ggml_tensor * flat  = ggml_reshape_1d(ctx0, ggml_cast(ctx0, idx_f, GGML_TYPE_I32), k * TB);
+                Kg = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, written, flat), hd, k, TB);
+            } else {
+                Kc = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, written, ci.ent_gather), hd, ci.n_pad, B);
+                c_mask = ci.vis_mask;
+            }
+        }
+    }
+    ggml_tensor * o = build_dsv4_sparse_attn_batched(g, qp, K, bi.win_mask, Kc, Kg, c_mask, w.attn_sink, 1.0f / std::sqrt((float) hd), Tmax, B);   // [hd, H, TB]
+    // the ring write of every sequence's last min(Tmax, W) rows into ITS slot; its source is cut from K (the only reader of the rings)
+    ggml_tensor * K_flat = ggml_reshape_2d(ctx0, K, hd, (W + Tmax) * B);
+    ggml_build_forward_expand(g.gf, ggml_set_rows(ctx0, win_flat, ggml_get_rows(ctx0, K_flat, bi.win_src), bi.win_dst));
+    return ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, o, hd * H, TB), bi.unpack_idx), hd, H, T);
+}
+
+// Several sequences in one ubatch (Task 25A, design build task B3): q / kv / the projections run on the packed rows of all sequences; the attention core (window keys, compressor,
+// indexer, sparse attention, ring writes) is unrolled per sequence on its row slice and its slot of the persistent tensors, and the per-sequence outputs are concatenated back
+// along the row axis before the (row-wise) inverse RoPE, wo_a and wo_b. A sequence never reads another sequence's rows, entries or ring, so its output is independent of the
+// others (the leak test); with one group covering all rows this builds the same nodes as the single-sequence builder.
+static ggml_tensor * build_dsv4_attn_layer_groups(const dsv4_graph_ctx & g, int il, ggml_tensor * u, dsv4_attn_state * st) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hp.n_layer + hp.dsv4_n_mtp);
+    const uint32_t ratio = (uint32_t) il < hp.n_layer ? hp.compress_ratio(il) : hp.dsv4_mtp_ratio[il - hp.n_layer];
+    GGML_ASSERT(ratio == 0 || ratio == 4 || ratio == 128);
+    GGML_ASSERT(st && st->win_kv && st->pos && st->neg_pos && (!st->groups.empty() || st->batch));
+    const dsv4_layer_weights & w = g.model.layers[il].dsv4;
+    st->dbg_topk = nullptr;
+    GGML_ASSERT(w.wq_a && w.q_a_norm && w.wq_b && w.wkv && w.kv_norm && w.attn_sink && w.wo_a && w.wo_b);
+
+    const int64_t hd = w.wkv->ne[1];
+    const int64_t H  = w.attn_sink->ne[0];
+    const int64_t T  = u->ne[1];
+    const int64_t G  = hp.tp_dsv4_o_groups();
+    GGML_ASSERT((hp.tp_n_head_local == 0 || (int64_t) hp.tp_n_head_local == H) && "deepseek4 TP: attn_sink slice != hparams.tp_n_head_local");
+    GGML_ASSERT((hp.tp_n_group_local == 0 || H * (int64_t) hp.dsv4_o_groups == (int64_t) hp.n_head() * G) && "deepseek4 TP: heads per o-group differ from the full model");
+    const int64_t rd = hp.n_rot;
+    const int64_t W  = st->n_window;
+    const int64_t olr = w.wo_a->ne[1] / G;
+    GGML_ASSERT(G > 0 && H % G == 0 && rd > 0 && rd < hd && rd % 2 == 0);
+    GGML_ASSERT(w.wq_b->ne[1] == H * hd && w.wo_a->ne[0] == hd * (H / G) && w.wo_a->ne[1] == G * olr);
+    GGML_ASSERT(st->win_kv->ne[0] == hd && st->win_kv->ne[1] == W && st->win_kv->type == GGML_TYPE_F32 && st->pos->ne[0] == T);
+    const dsv4_rope rope = dsv4_rope_for(hp, ratio);
+
+    ggml_tensor * qr = build_dsv4_norm(g, dsv4_mm(g, w.wq_a, u), w.q_a_norm);
+    ggml_tensor * q = ggml_reshape_3d(ctx0, dsv4_mm(g, w.wq_b, qr), hd, H, T);
+    q = ggml_rms_norm(ctx0, q, hp.f_norm_rms_eps);
+    const bool strided_views = (dsv4_fuse_mode(g) & DSV4_FUSE_VIEWS) != 0;
+    q = dsv4_rope_tail(ctx0, q, st->pos, (int) rd, rope, false, strided_views);
+    ggml_tensor * kv = build_dsv4_norm(g, dsv4_mm(g, w.wkv, u), w.kv_norm);
+    kv = ggml_reshape_2d(ctx0, dsv4_rope_tail(ctx0, ggml_reshape_3d(ctx0, kv, hd, 1, T), st->pos, (int) rd, rope, (dsv4_act_sim_mode(g) & DSV4_ACT_SIM_FP8) != 0, strided_views), hd, T);
+
+    // the rows [row0, row0 + n) of a tensor whose dimension `dim` (0..2) is the row axis (the tensor itself when they are all of it)
+    auto rows_of = [&](ggml_tensor * t, int dim, int64_t row0, int64_t n) -> ggml_tensor * {
+        GGML_ASSERT(t->ne[dim] == T && dim <= 2);
+        if (row0 == 0 && n == T) {
+            return t;
+        }
+        switch (dim) {
+            case 0:  return ggml_view_1d(ctx0, t, n, row0 * t->nb[0]);
+            case 1:  return ggml_view_2d(ctx0, t, t->ne[0], n, t->nb[1], row0 * t->nb[1]);
+            default: return ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], n, t->nb[1], t->nb[2], row0 * t->nb[2]);
+        }
+    };
+    // the slab of one slot of a persistent tensor (the tensor itself for a one-slot memory)
+    auto slot_of = [&](ggml_tensor * t, int32_t slot) -> ggml_tensor * {
+        if (t->ne[2] > 1) {
+            return ggml_view_2d(ctx0, t, t->ne[0], t->ne[1], t->nb[1], (size_t) slot * t->nb[2]);
+        }
+        GGML_ASSERT(slot == 0);
+        return t;
+    };
+    auto slot_comp = [&](const dsv4_comp_state & c, int32_t slot) {
+        dsv4_comp_state r = c;
+        r.ring = slot_of(c.ring, slot);
+        r.out  = slot_of(c.out, slot);
+        r.written = nullptr;
+        return r;
+    };
+
+    ggml_tensor * o = nullptr;
+    if (st->batch) {
+        o = build_dsv4_attn_core_batched(g, il, ratio, u, qr, q, kv, st, w, hd, H);
+    }
+    for (const auto & gr : st->groups) {
+        ggml_tensor * q_g  = rows_of(q, 2, gr.row0, gr.n);
+        ggml_tensor * kv_g = rows_of(kv, 1, gr.row0, gr.n);
+        ggml_tensor * u_g  = rows_of(u, 1, gr.row0, gr.n);
+        ggml_tensor * win  = slot_of(st->win_kv, gr.slot);
+        GGML_ASSERT(gr.mask->ne[0] == W + gr.n && gr.mask->ne[1] == gr.n && gr.ring_idx->ne[0] == std::min(gr.n, W));
+        ggml_tensor * K_g = ggml_concat(ctx0, win, kv_g, 1);                                       // [hd, W + n]
+        ggml_tensor * Kc = nullptr, * c_idx = nullptr, * c_mask = nullptr;
+        if (ratio != 0) {
+            dsv4_comp_state comp = slot_comp(st->comp, gr.slot), idx = st->idx.ring ? slot_comp(st->idx, gr.slot) : st->idx;   // ratio 128 has no indexer
+            dsv4_comp_inputs in = gr.comp_in;
+            in.pos = rows_of(st->pos, 0, gr.row0, gr.n);
+            GGML_ASSERT(comp.ratio == (int64_t) ratio && ((in.vis_mask != nullptr) == (in.n_vis > 0)));
+            ggml_tensor * written = build_dsv4_compressor(g, il, u_g, &comp, in, false);
+            if (ratio == 4 && in.n_vis == 0) {
+                build_dsv4_compressor(g, il, u_g, &idx, in, true);
+            }
+            if (in.n_vis > 0) {
+                Kc = ggml_view_2d(ctx0, written, hd, in.n_vis, written->nb[1], 0);
+                if (ratio == 4) {
+                    GGML_ASSERT(st->n_topk > 0);
+                    c_idx = build_dsv4_indexer(g, il, u_g, rows_of(qr, 1, gr.row0, gr.n), &idx, in, st->n_topk, &c_mask);
+                    if (st->groups.size() == 1) {
+                        st->dbg_topk = c_idx;
+                    }
+                } else {
+                    c_mask = in.vis_mask;
+                }
+            }
+        }
+        ggml_tensor * o_g = build_dsv4_sparse_attn(g, q_g, K_g, gr.mask, Kc, c_idx, c_mask, w.attn_sink, 1.0f / std::sqrt((float) hd));   // [hd, H, n]
+        o = o ? ggml_concat(ctx0, o, o_g, 2) : o_g;
+        // the ring write of this sequence's last min(n, W) tokens into ITS slot; its source is cut from K_g (the only reader of the slot's ring)
+        const int64_t nw = std::min(gr.n, W);
+        ggml_tensor * src = ggml_cont(ctx0, ggml_view_2d(ctx0, K_g, hd, nw, K_g->nb[1], (W + gr.n - nw) * K_g->nb[1]));
+        ggml_build_forward_expand(g.gf, ggml_set_rows(ctx0, win, src, gr.ring_idx));
+    }
+    o = dsv4_rope_tail(ctx0, o, st->neg_pos, (int) rd, rope, false, strided_views);                                                           // inverse RoPE
+
+    ggml_tensor * og = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, o, hd * (H / G), G, T), 0, 2, 1, 3));      // [in, T, G]
+    ggml_tensor * wa = ggml_view_3d(ctx0, w.wo_a, w.wo_a->ne[0], olr, G, w.wo_a->nb[1], w.wo_a->nb[1] * olr, 0);          // [in, olr, G]
+    ggml_tensor * oa = ggml_cont(ctx0, ggml_permute(ctx0, build_dsv4_grouped_wo_a(g, wa, og), 0, 2, 1, 3));              // [olr, G, T]
+    ggml_tensor * out = dsv4_mm(g, w.wo_b, ggml_reshape_2d(ctx0, oa, G * olr, T));
+    ggml_build_forward_expand(g.gf, out);
+    return out;
+}
+
+ggml_tensor * build_dsv4_attn_layer(const dsv4_graph_ctx & g, int il, ggml_tensor * u, dsv4_attn_state * st) {
+    if (st && (!st->groups.empty() || st->batch)) {
+        return build_dsv4_attn_layer_groups(g, il, u, st);
+    }
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    // stage blocks (mtp / DSpark, Task 16) live at il >= n_layer and reuse this builder
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hp.n_layer + hp.dsv4_n_mtp);
+    const uint32_t ratio = (uint32_t) il < hp.n_layer ? hp.compress_ratio(il) : hp.dsv4_mtp_ratio[il - hp.n_layer];
+    GGML_ASSERT(ratio == 0 || ratio == 4 || ratio == 128);
+    const bool train = g.training;   // stateless: no ring, the keys are the ubatch's own rows
+    GGML_ASSERT(st && st->pos && st->neg_pos && st->mask && (train || (st->win_kv && st->ring_idx)));
+    GGML_ASSERT(!train || (st->groups.empty() && !st->batch && !st->win_kv));
+    const dsv4_layer_weights & w = g.model.layers[il].dsv4;
+    st->dbg_topk = nullptr;
+    GGML_ASSERT(w.wq_a && w.q_a_norm && w.wq_b && w.wkv && w.kv_norm && w.attn_sink && w.wo_a && w.wo_b);
+
+    const int64_t hd = w.wkv->ne[1];
+    const int64_t H  = w.attn_sink->ne[0];
+    const int64_t T  = u->ne[1];
+    // TP: H (attn_sink / wq_b), G (wo_a / wo_b) are this rank's slice; the head -> group map (H / G heads per group) is the full model's
+    const int64_t G  = hp.tp_dsv4_o_groups();
+    GGML_ASSERT((hp.tp_n_head_local == 0 || (int64_t) hp.tp_n_head_local == H) && "deepseek4 TP: attn_sink slice != hparams.tp_n_head_local");
+    GGML_ASSERT((hp.tp_n_group_local == 0 || H * (int64_t) hp.dsv4_o_groups == (int64_t) hp.n_head() * G) && "deepseek4 TP: heads per o-group differ from the full model");
+    const int64_t rd = hp.n_rot;
+    const int64_t W  = train ? 0 : st->n_window;
+    const int64_t S  = W + T;
+    const int64_t olr = w.wo_a->ne[1] / G;
+    GGML_ASSERT(G > 0 && H % G == 0 && rd > 0 && rd < hd && rd % 2 == 0);
+    GGML_ASSERT(w.wq_b->ne[1] == H * hd && w.wo_a->ne[0] == hd * (H / G) && w.wo_a->ne[1] == G * olr);
+    GGML_ASSERT(train || (st->win_kv->ne[0] == hd && st->win_kv->ne[1] == W && st->win_kv->type == GGML_TYPE_F32));
+    GGML_ASSERT(st->mask->ne[0] == S && st->mask->ne[1] == T && st->pos->ne[0] == T);
+    GGML_ASSERT(train || st->ring_idx->ne[0] == std::min(T, W));
+    const dsv4_rope rope = dsv4_rope_for(hp, ratio);
+
+    // q: wq_b(q_norm(wq_a u)), per-head RMS without weight, RoPE on the last rd dims. qr (the normed q-lora) also feeds the Indexer
+    // (replicated, discrete): only the wq_b read (sharded by heads) goes through tp_enter
+    ggml_tensor * qr = build_dsv4_norm(g, dsv4_mm(g, w.wq_a, u), w.q_a_norm);
+    ggml_tensor * q = ggml_reshape_3d(ctx0, dsv4_mm(g, w.wq_b, dsv4_tp_enter(g, qr, il, 0)), hd, H, T);
+    q = ggml_rms_norm(ctx0, q, hp.f_norm_rms_eps);
+    const bool strided_views = (dsv4_fuse_mode(g) & DSV4_FUSE_VIEWS) != 0;
+    q = dsv4_rope_tail(ctx0, q, st->pos, (int) rd, rope, false, strided_views);
+
+    // the single KV head: kv_norm(wkv u), RoPE on the last rd dims; K == V
+    ggml_tensor * kv = build_dsv4_norm(g, dsv4_mm(g, w.wkv, u), w.kv_norm);
+    // model.py:508-512: the nope dims get the fp8 simulation before the entry enters the window cache and the attention (the ring then holds quantized rows)
+    kv = ggml_reshape_2d(ctx0, dsv4_rope_tail(ctx0, ggml_reshape_3d(ctx0, kv, hd, 1, T), st->pos, (int) rd, rope, (dsv4_act_sim_mode(g) & DSV4_ACT_SIM_FP8) != 0, strided_views), hd, T);
+
+    // window keys: [ring ; ubatch] (training: the ubatch's rows alone, the sequence starts at position 0)
+    ggml_tensor * K = train ? kv : ggml_concat(ctx0, st->win_kv, kv, 1);                       // [hd, S]
+    K = dsv4_tp_enter(g, K, il, 1);   // the single KV head is replicated, every rank's heads read it
+
+    // compressed entries (ratio 4 / 128). Both paths read the entries through the set_rows result of this graph's own write, so the read
+    // is ordered after the write by data dependency (entries completed inside this ubatch are visible to the queries after them).
+    ggml_tensor * Kc = nullptr, * c_idx = nullptr, * c_mask = nullptr;
+    if (train) {
+        // the entries are tensors of this graph (no persistent array): the n / ratio complete blocks, pooled straight from the rows of u
+        if (ratio != 0 && st->comp_in.n_vis > 0) {
+            st->comp_in.pos = st->pos;
+            Kc = build_dsv4_compressor_train(g, il, u, ratio, st->comp_in, false);                // [hd, n_vis]
+            if (ratio == 4) {
+                GGML_ASSERT(st->n_topk > 0);
+                // the indexer's selection is discrete: no gradient flows through it (its scores are built the same way, they are just never differentiated into)
+                ggml_tensor * ik = build_dsv4_compressor_train(g, il, u, 4, st->comp_in, true);   // [index_head_dim, n_vis]
+                c_idx = dsv4_indexer_select(g, il, u, qr, ik, st->comp_in, st->n_topk, &c_mask, nullptr);
+            } else {
+                c_mask = st->comp_in.vis_mask;
+            }
+        }
+    } else if (ratio != 0) {
+        GGML_ASSERT(st->comp.ratio == (int64_t) ratio && ((st->comp_in.vis_mask != nullptr) == (st->comp_in.n_vis > 0)));
+        st->comp_in.pos = st->pos;
+        ggml_tensor * written = build_dsv4_compressor(g, il, u, &st->comp, st->comp_in, false);
+        if (ratio == 4 && st->comp_in.n_vis == 0) {
+            // nothing complete yet: the indexer's compressor still has to take these tokens into its state
+            build_dsv4_compressor(g, il, u, &st->idx, st->comp_in, true);
+        }
+        if (st->comp_in.n_vis > 0) {
+            Kc = ggml_view_2d(ctx0, written, hd, st->comp_in.n_vis, written->nb[1], 0);
+            if (ratio == 4) {
+                GGML_ASSERT(st->n_topk > 0);
+                c_idx = build_dsv4_indexer(g, il, u, qr, &st->idx, st->comp_in, st->n_topk, &c_mask);
+                st->dbg_topk = c_idx;
+            } else {
+                c_mask = st->comp_in.vis_mask;   // every complete entry is visible
+            }
+        }
+    }
+
+    Kc = dsv4_tp_enter(g, Kc, il, 2);   // the compressed entries too (replicated, read by every rank's heads); c_idx / c_mask are discrete
+    ggml_tensor * o = build_dsv4_sparse_attn(g, q, K, st->mask, Kc, c_idx, c_mask, w.attn_sink, 1.0f / std::sqrt((float) hd));    // [hd, H, T]
+    o = dsv4_rope_tail(ctx0, o, st->neg_pos, (int) rd, rope, false, strided_views);                                                                      // inverse RoPE
+
+    // grouped wo_a: head h belongs to group h / (H / G), group g uses rows [g * olr, (g + 1) * olr) of wo_a; then wo_b
+    ggml_tensor * og = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, o, hd * (H / G), G, T), 0, 2, 1, 3));      // [in, T, G]
+    ggml_tensor * wa = ggml_view_3d(ctx0, w.wo_a, w.wo_a->ne[0], olr, G, w.wo_a->nb[1], w.wo_a->nb[1] * olr, 0);          // [in, olr, G]
+    ggml_tensor * oa = ggml_cont(ctx0, ggml_permute(ctx0, build_dsv4_grouped_wo_a(g, wa, og), 0, 2, 1, 3));              // [olr, G, T]
+    ggml_tensor * out = dsv4_mm(g, w.wo_b, ggml_reshape_2d(ctx0, oa, G * olr, T));
+
+    // ring write: the last min(T, W) tokens go to their slots (ordered after the reads through its data dependency on K)
+    ggml_build_forward_expand(g.gf, out);
+    if (train) {
+        return out;   // nothing persists between training steps
+    }
+    const int64_t nw = std::min(T, W);
+    // the write source is cut from K (= concat(ring, kv)), the only ring reader: the write cannot be scheduled before every ring read,
+    // whatever order a backend (graph_optimize, scheduler splits) runs the nodes in. The last nw columns of K are the last nw tokens of kv.
+    ggml_tensor * src = ggml_cont(ctx0, ggml_view_2d(ctx0, K, hd, nw, K->nb[1], (S - nw) * K->nb[1]));
+    ggml_build_forward_expand(g.gf, ggml_set_rows(ctx0, st->win_kv, src, st->ring_idx));
+    return out;
+}
+
+// ---- MoE and the full model graph --------------------------------------------------------------------------------------------------------
+
+ggml_tensor * build_dsv4_grouped_wo_a(const dsv4_graph_ctx & g, ggml_tensor * wa, ggml_tensor * og) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t G = wa->ne[2], T = og->ne[1];
+    GGML_ASSERT(og->ne[2] == G && wa->ne[0] == og->ne[0]);
+    static const bool split_enabled = []() { const char * e = getenv("LLAMA_DSV4_WOA_SPLIT"); return !(e && std::string(e) == "0"); }();
+    if (!split_enabled || G < 2 || T < 2 || T > 8) {
+        return ggml_mul_mat(ctx0, wa, og);                                                                  // [olr, T, G]
+    }
+    ggml_tensor * out = nullptr;
+    for (int64_t gi = 0; gi < G; ++gi) {
+        ggml_tensor * wg = ggml_view_2d(ctx0, wa, wa->ne[0], wa->ne[1], wa->nb[1], gi * wa->nb[2]);         // [in, olr]
+        ggml_tensor * xg = ggml_view_2d(ctx0, og, og->ne[0], T, og->nb[1], gi * og->nb[2]);                 // [in, T]
+        ggml_tensor * yg = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, wg, xg), wa->ne[1], T, 1);              // [olr, T, 1]
+        out = out ? ggml_concat(ctx0, out, yg, 2) : yg;
+    }
+    return out;
+}
+
+// silu(min(gate, limit)) * clamp(up, -limit, limit) in float32 (model.py:605-609): the clamps apply to the routed AND the shared expert, the gate only
+// from above. limit <= 0 is plain SwiGLU.
+static ggml_tensor * dsv4_swiglu(const dsv4_graph_ctx & g, ggml_tensor * gate, ggml_tensor * up, float limit) {
+    ggml_context * ctx0 = g.ctx0;
+    if (limit > 0.0f && (dsv4_fuse_mode(g) & DSV4_FUSE_SWIGLU)) {
+        // ONE GLU node: silu(min(gate, limit)) * clamp(up, -limit, limit), the same function in the same float32 order as the plain chain below
+        return ggml_swiglu_limit(ctx0, gate, up, limit);
+    }
+    if (limit > 0.0f) {
+        up   = ggml_clamp(ctx0, up, -limit, limit);
+        gate = ggml_clamp(ctx0, gate, -FLT_MAX, limit);
+    }
+    return ggml_mul(ctx0, ggml_silu(ctx0, gate), up);
+}
+
+namespace { ggml_tensor * dsv4_probe(ggml_context * ctx0, ggml_cgraph * gf, ggml_tensor * t, int il, const char * label, int rank); }
+
+// weights[i, t] = scores[idx[i, t], t] for scores [n_expert, T] and idx [n_used, T] (I32). Inference: a GET_ROWS. Training: see below.
+ggml_tensor * dsv4_router_pick(ggml_context * ctx0, ggml_tensor * scores, ggml_tensor * idx, bool training) {
+    const int64_t n_expert = scores->ne[0], T = scores->ne[1], n_used = idx->ne[0];
+    if (!training) {
+        return ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, scores, 1, n_expert, T), idx), n_used, T);
+    }
+    // GET_ROWS of a 3-D source has NO gradient in ggml_compute_backward (it sets a zero one): the router weights multiply every expert output, so the gradient of every
+    // layer below this one would silently miss the router path. The same gather as a one-hot contraction: onehot[e, i, t] = relu(1 - |e - idx[i, t]|) is exactly 1 at the
+    // selected expert and exactly 0 elsewhere (integer distances), so the forward value is bit-identical and every op has a backward.
+    ggml_tensor * e_pos = ggml_reshape_3d(ctx0, ggml_arange(ctx0, 0.0f, (float) n_expert, 1.0f), n_expert, 1, 1);
+    ggml_tensor * shape = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_expert, n_used, T);
+    ggml_tensor * idx_f = ggml_reshape_3d(ctx0, ggml_cast(ctx0, ggml_cont(ctx0, idx), GGML_TYPE_F32), 1, n_used, T);
+    ggml_tensor * dist  = ggml_abs(ctx0, ggml_sub(ctx0, ggml_repeat(ctx0, e_pos, shape), ggml_repeat(ctx0, idx_f, shape)));
+    ggml_tensor * onehot = ggml_relu(ctx0, ggml_scale_bias(ctx0, dist, -1.0f, 1.0f));
+    ggml_tensor * picked = ggml_mul(ctx0, onehot, ggml_repeat(ctx0, ggml_reshape_3d(ctx0, scores, n_expert, 1, T), shape));   // [n_expert, n_used, T]
+    return ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, picked), n_used, T);
+}
+
+ggml_tensor * build_dsv4_moe(const dsv4_graph_ctx & g, int il, ggml_tensor * u, ggml_tensor * tok_ids, dsv4_moe_debug * dbg) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto & hp = g.model.hparams;
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hp.n_layer + hp.dsv4_n_mtp);
+    const dsv4_layer_weights & w = g.model.layers[il].dsv4;
+    GGML_ASSERT(w.gate_inp && w.ffn_gate_exps && w.ffn_up_exps && w.ffn_down_exps && w.ffn_gate_shexp && w.ffn_up_shexp && w.ffn_down_shexp);
+    const int64_t n_embd = u->ne[0], T = u->ne[1];
+    const int64_t n_expert = hp.n_expert, n_used = hp.n_expert_used;
+    GGML_ASSERT(w.gate_inp->ne[0] == n_embd && w.gate_inp->ne[1] == n_expert && n_used <= n_expert);
+    // TP: the experts and the shared expert are cut on ff; the router (gate_inp, bias, tid2eid) is replicated, so every rank picks the same experts
+    GGML_ASSERT(w.ffn_up_exps->ne[1] == (int64_t) hp.tp_dsv4_ff_exp() && w.ffn_gate_exps->ne[1] == (int64_t) hp.tp_dsv4_ff_exp() &&
+                w.ffn_down_exps->ne[0] == (int64_t) hp.tp_dsv4_ff_exp() && "deepseek4 TP: routed-expert ff slice != hparams.tp_n_ff_exp_local");
+    GGML_ASSERT(w.ffn_up_shexp->ne[1] == (int64_t) hp.tp_dsv4_ff_shexp() && w.ffn_gate_shexp->ne[1] == (int64_t) hp.tp_dsv4_ff_shexp() &&
+                w.ffn_down_shexp->ne[0] == (int64_t) hp.tp_dsv4_ff_shexp() && "deepseek4 TP: shared-expert ff slice != hparams.tp_n_ff_shexp_local");
+
+    // scores = sqrt(softplus(x @ gate^T)) (model.py:576); the router stays in F32
+    ggml_tensor * logits = ggml_mul_mat(ctx0, w.gate_inp, u);                              // [n_expert, T]
+    ggml_tensor * scores = ggml_sqrt(ctx0, ggml_softplus(ctx0, logits));
+    const int prank = g.tp ? g.tp->rank : 0;
+    dsv4_probe(ctx0, g.gf, u, il, "moe_u", prank);
+    dsv4_probe(ctx0, g.gf, scores, il, "moe_scores", prank);
+    dsv4_probe(ctx0, g.gf, logits, il, "moe_logits", prank);
+
+    ggml_tensor * idx;
+    const bool hash = (uint32_t) il < hp.n_layer && hp.dsv4_is_hash_layer((uint32_t) il);
+    if (hash) {
+        // hash layers: the experts are a function of the token id (model.py:581-582); the weights still come from the scores
+        GGML_ASSERT(w.gate_tid2eid && !w.exp_probs_b && tok_ids && tok_ids->ne[0] == T);
+        GGML_ASSERT(w.gate_tid2eid->type == GGML_TYPE_I32 && w.gate_tid2eid->ne[0] == n_used);
+        idx = ggml_get_rows(ctx0, w.gate_tid2eid, tok_ids);                                // I32 [n_used, T]
+    } else {
+        // the bias shifts the SELECTION only (model.py:577-580); the weights below are gathered from the unbiased scores
+        GGML_ASSERT(w.exp_probs_b && !w.gate_tid2eid && w.exp_probs_b->ne[0] == n_expert);
+        idx = ggml_argsort_top_k(ctx0, ggml_add(ctx0, scores, w.exp_probs_b), (int) n_used);   // I32 [n_used, T], best first
+    }
+
+    dsv4_probe(ctx0, g.gf, idx, il, "moe_idx", prank);
+    if (g.moe_idx) {
+        ggml_tensor * ids = ggml_cont(ctx0, idx);
+        ggml_build_forward_expand(g.gf, ids);
+        g.moe_idx->emplace_back(il, ids);
+    }
+
+    // weights = scores[idx], renormalised over the selected experts, then * route_scale (model.py:583-588)
+    ggml_tensor * weights = dsv4_router_pick(ctx0, scores, idx, g.training);
+    dsv4_probe(ctx0, g.gf, weights, il, "moe_wraw", prank);
+    if (hp.expert_weights_norm) {
+        weights = ggml_div(ctx0, weights, ggml_sum_rows(ctx0, weights));
+    }
+    weights = ggml_reshape_3d(ctx0, ggml_scale(ctx0, weights, hp.expert_weights_scale), 1, n_used, T);
+    weights = dsv4_tp_enter(g, weights, il, 4);   // replicated routing weights multiply this rank's (partial) expert outputs
+    // the router above reads the raw u (replicated); the experts, routed and shared, read it through tp_enter (sharded on the ff dim)
+    ggml_tensor * u_exp = dsv4_tp_enter(g, u, il, 3);
+
+    // routed experts, merged tensors [n_embd (K), n_ff, n_expert] (MXFP4); the routing weight multiplies the expert output (linear in w2)
+    ggml_tensor * cur  = ggml_reshape_3d(ctx0, u_exp, n_embd, 1, T);
+    // EXPERT PARALLELISM: the expert tensors of this model are the rank's shard (n_local of n_expert). A sharded model with no ep state would read expert ids past the shard.
+    GGML_ASSERT((g.ep != nullptr) == (w.ffn_up_exps->ne[2] != n_expert) && "deepseek4: expert tensors are sharded but the graph has no expert-parallel state (or the reverse)");
+    ggml_tensor * routed = nullptr;
+    if (g.ep) {
+        GGML_ASSERT(!g.tp && "expert parallelism excludes tensor parallelism");   // the non-training builder only reserves the context's scheduler for an EP model: nothing runs it, the training graph does
+        // the weights and ids live on this rank; the rows travel to the owners and come back (ep_moe_ffn does the weighting and the slot sum on the origin rank)
+        ep_moe_args a;
+        a.u = u_exp; a.ids = idx; a.weights = weights;
+        a.gate = w.ffn_gate_exps; a.up = w.ffn_up_exps; a.down = w.ffn_down_exps; a.layer = il;
+        a.mm_id = [&](ggml_tensor * we, ggml_tensor * x, ggml_tensor * ids) { return g.lora_mm_id ? g.lora_mm_id(we, x, ids) : ggml_mul_mat_id(ctx0, we, x, ids); };
+        a.act   = [&](ggml_tensor * gt, ggml_tensor * up_) { return dsv4_swiglu(g, gt, up_, hp.dsv4_swiglu_limit); };
+        routed = ep_moe_ffn(ctx0, g.ep, a);
+    } else {
+    // LoRA on the routed experts (adapter shared by all experts, build_lora_mm_id); no adapter: the plain mul_mat_id
+    auto mm_id = [&](ggml_tensor * we, ggml_tensor * x) { return g.lora_mm_id ? g.lora_mm_id(we, x, idx) : ggml_mul_mat_id(ctx0, we, x, idx); };
+    ggml_tensor * up   = mm_id(w.ffn_up_exps, cur);                                        // [n_ff, n_used, T]
+    ggml_tensor * gate = mm_id(w.ffn_gate_exps, cur);
+    dsv4_probe(ctx0, g.gf, up, il, "moe_up", prank);
+    dsv4_probe(ctx0, g.gf, gate, il, "moe_gate", prank);
+    ggml_tensor * down = mm_id(w.ffn_down_exps, dsv4_swiglu(g, gate, up, hp.dsv4_swiglu_limit));   // [n_embd, n_used, T]
+    dsv4_probe(ctx0, g.gf, down, il, "moe_down", prank);
+    dsv4_probe(ctx0, g.gf, weights, il, "moe_weights", prank);
+    if (dsv4_fuse_mode(g) & DSV4_FUSE_MOESUM) {
+        routed = ggml_dsv4_moe_wsum(ctx0, down, weights);   // one node: sum_i down[:, i] * weights[i], the same order and rounding as the loop below
+    } else {
+        down = ggml_mul(ctx0, down, weights);
+        for (int64_t i = 0; i < n_used; ++i) {
+            ggml_tensor * e = ggml_view_2d(ctx0, down, n_embd, T, down->nb[2], (size_t) i * down->nb[1]);
+            routed = routed ? ggml_add(ctx0, routed, e) : e;
+        }
+    }
+    }   // g.ep
+
+    // the shared expert (one, width n_ff_exp * n_shared), added unscaled, same clamped SwiGLU
+    ggml_tensor * sgate  = dsv4_mm(g, w.ffn_gate_shexp, u_exp);
+    ggml_tensor * sup    = dsv4_mm(g, w.ffn_up_shexp, u_exp);
+    ggml_tensor * shared = dsv4_mm(g, w.ffn_down_shexp, dsv4_swiglu(g, sgate, sup, hp.dsv4_swiglu_limit));
+    dsv4_probe(ctx0, g.gf, shared, il, "moe_shared", prank);
+    dsv4_probe(ctx0, g.gf, routed, il, "moe_routed", prank);
+
+    if (dbg) {
+        dbg->idx     = ggml_cont(ctx0, idx);
+        dbg->weights = ggml_cont(ctx0, weights);
+        dbg->routed  = ggml_cont(ctx0, routed);
+        dbg->shared  = shared;
+    }
+    return ggml_add(ctx0, routed, shared);
+}
+
+// LLAMA_DSV4_FINITE_PROBE=1 (debug only, Task 24): a CPU custom node after chosen tensors that logs, per graph execution, the largest |value| and the first
+// non-finite value of the tensor (stderr line "DSV4_PROBE"). Off (no node at all) unless the variable is set when the graph is built.
+namespace {
+struct dsv4_probe_site { int il; const char * label; int rank; uint64_t calls; float thr; };
+
+void dsv4_probe_cb(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
+    if (ith != 0) {
+        return;
+    }
+    dsv4_probe_site * s = (dsv4_probe_site *) userdata;
+    ((float *) dst->data)[0] = 0.0f;
+    const ggml_tensor * src = dst->src[0];
+    const int64_t row = src->ne[0], rows = ggml_nelements(src) / row;
+    if (src->type == GGML_TYPE_I32) {
+        // expert ids: every id in [0, thr) and no id twice in a row (thr = n_expert for these sites)
+        const int32_t * ids = (const int32_t *) src->data;
+        int64_t n_bad = 0, bad_row = -1;
+        for (int64_t r = 0; r < rows; ++r) {
+            bool bad = false;
+            for (int64_t c = 0; c < row; ++c) {
+                const int32_t v = ids[r * row + c];
+                if (v < 0 || v >= (int32_t) s->thr) { bad = true; }
+                for (int64_t c2 = 0; c2 < c; ++c2) { if (ids[r * row + c2] == v) { bad = true; } }
+            }
+            if (bad) { if (bad_row < 0) { bad_row = r; } n_bad++; }
+        }
+        s->calls++;
+        if (n_bad > 0) {
+            fprintf(stderr, "DSV4_PROBE rank %d layer %d %s call %llu BAD EXPERT IDS in %lld of %lld rows, first row %lld:", s->rank, s->il, s->label, (unsigned long long) s->calls,
+                    (long long) n_bad, (long long) rows, (long long) bad_row);
+            for (int64_t c = 0; c < row; ++c) { fprintf(stderr, " %d", ids[bad_row * row + c]); }
+            fprintf(stderr, "\n");
+        }
+        return;
+    }
+    const float * d = (const float *) src->data;
+    float mx = 0.0f;
+    int64_t mxr = 0, bad_row = -1, bad_col = -1, n_bad = 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t c = 0; c < row; ++c) {
+            const float v = d[r * row + c];
+            if (!std::isfinite(v)) {
+                if (bad_row < 0) { bad_row = r; bad_col = c; }
+                n_bad++;
+            } else if (std::fabs(v) > mx) {
+                mx = std::fabs(v);
+                mxr = r;
+            }
+        }
+    }
+    const uint64_t call = s->calls++;
+    if (!strcmp(s->label, "moe_logits")) {
+        // rows whose largest router logit is below -16.6: log(1 + exp(x)) is exactly 0 in float for every expert of the row
+        int64_t n_low = 0, first_low = -1;
+        float   best = -1e30f;
+        for (int64_t r = 0; r < rows; ++r) {
+            float m = -1e30f;
+            for (int64_t c = 0; c < row; ++c) { m = std::max(m, d[r * row + c]); }
+            if (m < -16.6f) { if (first_low < 0) { first_low = r; best = m; } n_low++; }
+        }
+        if (n_low > 0) {
+            fprintf(stderr, "DSV4_PROBE rank %d layer %d %s call %llu ROWS WITH EVERY LOGIT < -16.6: %lld of %lld, first row %lld (its max logit %g)\n", s->rank, s->il, s->label,
+                    (unsigned long long) call, (long long) n_low, (long long) rows, (long long) first_low, (double) best);
+        }
+    }
+    if (!strcmp(s->label, "moe_wraw")) {
+        // rows whose selected scores are ALL zero: the renormalisation divides 0 by 0
+        int64_t n_zero = 0, first_zero = -1;
+        for (int64_t r = 0; r < rows; ++r) {
+            bool z = true;
+            for (int64_t c = 0; c < row; ++c) { if (d[r * row + c] != 0.0f) { z = false; } }
+            if (z) { if (first_zero < 0) { first_zero = r; } n_zero++; }
+        }
+        if (n_zero > 0) {
+            fprintf(stderr, "DSV4_PROBE rank %d layer %d %s call %llu ALL-ZERO selected scores in %lld of %lld rows, first row %lld\n", s->rank, s->il, s->label,
+                    (unsigned long long) call, (long long) n_zero, (long long) rows, (long long) first_zero);
+        }
+    }
+    if (n_bad > 0 || mx > s->thr) {
+        fprintf(stderr, "DSV4_PROBE rank %d layer %d %s call %llu rows %lld maxabs %g (row %lld) nonfinite %lld first (row %lld col %lld)\n", s->rank, s->il, s->label,
+                (unsigned long long) call, (long long) rows, (double) mx, (long long) mxr, (long long) n_bad, (long long) bad_row, (long long) bad_col);
+    }
+}
+
+ggml_tensor * dsv4_probe(ggml_context * ctx0, ggml_cgraph * gf, ggml_tensor * t, int il, const char * label, int rank) {
+    static const bool on = getenv("LLAMA_DSV4_FINITE_PROBE") && *getenv("LLAMA_DSV4_FINITE_PROBE") != '0';
+    static const int from = getenv("LLAMA_DSV4_FINITE_PROBE_FROM") ? atoi(getenv("LLAMA_DSV4_FINITE_PROBE_FROM")) : 0;
+    static const char * only = getenv("LLAMA_DSV4_FINITE_PROBE_ONLY");   // a label, e.g. ffn_partial
+    if (!on || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_I32) || il < from || (only && strcmp(only, label) != 0)) {
+        return t;
+    }
+    static const float thr = getenv("LLAMA_DSV4_FINITE_PROBE_THR") ? (float) atof(getenv("LLAMA_DSV4_FINITE_PROBE_THR")) : 3.0e4f;
+    dsv4_probe_site * s = new dsv4_probe_site{ il, label, rank, 0, t->type == GGML_TYPE_I32 ? 256.0f : thr };   // lives as long as the process (debug only)
+    ggml_tensor * c = ggml_is_contiguous(t) ? t : ggml_cont(ctx0, t);
+    ggml_tensor * args[1] = { c };
+    ggml_tensor * r = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, args, 1, dsv4_probe_cb, 1, s);
+    ggml_build_forward_expand(gf, r);
+    return t;
+}
+}  // namespace
+
+ggml_tensor * build_dsv4_model_graph(const dsv4_graph_ctx & g_in, ggml_tensor * tok_ids, ggml_tensor * inp_embd, ggml_tensor * out_ids,
+                                     dsv4_attn_state * states, std::vector<ggml_tensor *> * layer_out,
+                                     const dsv4_dump_cfg * dump_cfg, std::vector<dsv4_dump_tensor> * dump_out,
+                                     std::vector<ggml_tensor *> * dspark_taps) {
+    if (g_in.model.hparams.dsv4_dspark_only) {
+        throw std::runtime_error("deepseek4: build_dsv4_model_graph: a stage-only DSpark GGUF has no main layers");
+    }
+    // the activation simulation mode is resolved ONCE per graph build (not once per site: one getenv instead of ~100)
+    dsv4_graph_ctx g = g_in;
+    g.act_sim = dsv4_act_sim_mode(g_in);
+    g.fuse = dsv4_fuse_mode(g_in);
+    if (g.training) {
+        // the plain graph: every fused op (MHC_PRE / MHC_POST, FWHT, DSV4_IDX_SCORE / TOPK, MOE_WSUM, SWIGLU_LIMIT, the strided views) has no backward, and each has its plain
+        // equivalent in this file. The environment (LLAMA_DSV4_FUSED...) must not be able to switch one back on under a backward pass. DSV4_ACTQ stays (straight-through backward).
+        g.fuse       = 0;
+        g.fused_mhc  = false;
+        if (g.tp) {
+            const std::string why = tp_training_refusal(g.tp);
+            if (!why.empty()) {
+                throw std::runtime_error("deepseek4 training: " + why);
+            }
+        }
+    }
+    ggml_context * ctx0 = g.ctx0;
+    const auto & m  = g.model;
+    const auto & hp = m.hparams;
+    GGML_ASSERT(tok_ids && tok_ids->type == GGML_TYPE_I32 && states);
+    GGML_ASSERT(m.tok_embd && m.output && m.output_norm && m.dsv4_hc_head_fn && m.dsv4_hc_head_base && m.dsv4_hc_head_scale);
+    const int64_t T = tok_ids->ne[0], n_embd = hp.n_embd, hc = hp.hc_mult;
+
+    // embedding, then hc_mult identical copies of the stream (Transformer.forward: h.unsqueeze(2).repeat(1, 1, hc_mult, 1))
+    ggml_tensor * emb = inp_embd ? inp_embd : ggml_get_rows(ctx0, m.tok_embd, tok_ids);
+    GGML_ASSERT(emb->ne[0] == n_embd && emb->ne[1] == T);
+    ggml_tensor * X = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, emb, n_embd, 1, T), n_embd, hc, T, 1);
+
+    // Never size anything from model.layers.size(): the loader appends the mtp / DSpark stage blocks after n_layer
+    for (int il = 0; il < (int) hp.n_layer; ++il) {
+        const dsv4_layer_weights & w = m.layers[il].dsv4;
+        // attention half
+        const int prank = g.tp ? g.tp->rank : 0;
+        dsv4_probe(ctx0, g.gf, X, il, "X_in", prank);
+        dsv4_hc h = build_dsv4_hc_pre(g, il, X, { w.hc_attn_fn, w.hc_attn_base, w.hc_attn_scale });
+        ggml_tensor * a = build_dsv4_attn_layer(g, il, build_dsv4_norm(g, h.x, w.attn_norm), &states[il]);
+        dsv4_probe(ctx0, g.gf, a, il, "attn_partial", prank);
+        if (g.tp && g.test_skip_ar != 1) {
+            // all-reduce #1: wo_b is row-parallel over this rank's o-groups, so `a` is a partial [n_embd, T]; the mHC expand needs the full sum
+            a = tp_allreduce(ctx0, a, g.tp, il, TP_SITE_ATTN);
+        }
+        dsv4_probe(ctx0, g.gf, a, il, "attn_sum", prank);
+        X = build_dsv4_hc_post(g, a, X, h);
+        dsv4_probe(ctx0, g.gf, X, il, "X_mid", prank);
+        // MoE half
+        h = build_dsv4_hc_pre(g, il, X, { w.hc_ffn_fn, w.hc_ffn_base, w.hc_ffn_scale });
+        dsv4_probe(ctx0, g.gf, h.x, il, "ffn_in", prank);
+        const bool dump_il = dump_cfg && dump_out && !g.tp && dump_cfg->selected(il);
+        dsv4_moe_debug moe_dbg;
+        ggml_tensor * f = build_dsv4_moe(g, il, build_dsv4_norm(g, h.x, w.ffn_norm), tok_ids, dump_il ? &moe_dbg : nullptr);
+        dsv4_probe(ctx0, g.gf, f, il, "ffn_partial", prank);
+        if (g.tp && g.test_skip_ar != 2) {
+            // all-reduce #2: routed + shared expert outputs (already summed, ONE reduce) are partial over this rank's ff slice
+            f = tp_allreduce(ctx0, f, g.tp, il, TP_SITE_FFN);
+        }
+        X = build_dsv4_hc_post(g, f, X, h);
+        if (g.tp && g.tp->check_every > 0 && (g.tp->check_all_layers || il == (int) hp.n_layer - 1)) {
+            ggml_build_forward_expand(g.gf, tp_hash_check(ctx0, X, g.tp, TP_SITE_CHECK_HIDDEN, il));
+        }
+        if (layer_out) {
+            layer_out->push_back(X);   // always the residual stream [n_embd, hc, T] (the documented contract; the taps below have their own vector)
+        }
+        if (dspark_taps) {
+            // DSpark tap (Task 16D): realize the mean over the hc streams of a TARGET layer right here and keep it as a graph OUTPUT. A late read of X (after layer 42, as the
+            // first version did) raced with the allocator reusing / the Vulkan backend reordering around that buffer on the real model: the same token's hidden row differed by
+            // up to 74x between two identical requests (measured on the cluster), which the CPU tiny tests could not show. An output tensor is never reused.
+            // Task 16F: the taps go to their own vector, indexed by target; 16D stored them IN layer_out, which broke every caller reading the residual of a target layer.
+            dspark_taps->resize(hp.dsv4_dspark_n_target, nullptr);
+            for (uint32_t ti = 0; ti < hp.dsv4_dspark_n_target; ++ti) {
+                if ((int) hp.dsv4_dspark_target_layers[ti] == il) {
+                    ggml_tensor * mm = ggml_mean(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, X, 1, 0, 2, 3)));   // [1, n_embd, T]
+                    mm = ggml_reshape_2d(ctx0, mm, n_embd, T);
+                    ggml_set_name(mm, "dsv4_tap_mean");
+                    ggml_set_output(mm);
+                    ggml_build_forward_expand(g.gf, mm);
+                    (*dspark_taps)[ti] = mm;
+                }
+            }
+        }
+        if (dump_il) {
+            GGML_ASSERT(ggml_is_contiguous(X) && X->type == GGML_TYPE_F32 && moe_dbg.idx);
+            ggml_set_output(X);
+            ggml_set_output(moe_dbg.idx);
+            ggml_build_forward_expand(g.gf, X);
+            ggml_build_forward_expand(g.gf, moe_dbg.idx);
+            dump_out->push_back({ il, 0, X });
+            dump_out->push_back({ il, 1, moe_dbg.idx });
+            if (hp.compress_ratio((uint32_t) il) == 4) {
+                // the build's own indexer selection (kind 2), so real_layer_diff can compare it with the reference's. A ubatch without complete entries has no
+                // selection: the item has no tensor and the writer fills -1 rows. The row width is the constant min(index_topk, entry capacity).
+                ggml_tensor * tk = states[il].dbg_topk;
+                if (tk) {
+                    GGML_ASSERT(tk->type == GGML_TYPE_I32 && ggml_is_contiguous(tk));
+                    ggml_set_output(tk);
+                    ggml_build_forward_expand(g.gf, tk);
+                }
+                dump_out->push_back({ il, 2, tk, std::min<int64_t>((int64_t) hp.index_topk, states[il].idx.n_comp_max) });
+            }
+        }
+    }
+
+    // hc_head (model.py:709-716), output norm, head; only the wanted rows when out_ids is given
+    ggml_tensor * cur = build_dsv4_hc_head(g, X, { m.dsv4_hc_head_fn, m.dsv4_hc_head_base, m.dsv4_hc_head_scale });   // [n_embd, T]
+    if (out_ids) {
+        cur = ggml_get_rows(ctx0, cur, out_ids);
+    }
+    ggml_tensor * head_in = dsv4_tp_enter(g, build_dsv4_norm(g, cur, m.output_norm), (int) hp.n_layer, 0);   // the head is cut by vocab rows
+    ggml_tensor * logits = ggml_mul_mat(ctx0, m.output, head_in);                                                // [n_vocab, n_out] F32
+    if (g.tp) {
+        // output.weight is cut by vocab rows (tp_plan_shard VOCAB): this rank's logits are its slice; rank 0 gets the full row in vocab order. Training: EVERY rank needs the
+        // full logits (the loss is replicated), and the backward of the gather hands each rank its rows.
+        logits = g.training ? tp_logits_all(ctx0, logits, (int64_t) m.vocab.n_tokens(), g.tp) : tp_allgather_logits(ctx0, logits, (int64_t) m.vocab.n_tokens(), g.tp);
+    }
+    return logits;
+}
+
+// ---- graph inputs fed from the V4 memory ----------------------------------------------------------------------------------------------------
+//
+// Every layer of one ubatch needs the SAME host inputs apart from the persistent tensors: the window inputs (pos, neg_pos, mask, ring_idx) are one set for
+// all layers, the compressor inputs one set per ratio class (4, 128). So the graph has 4 + 2 * 8 input tensors instead of that times 43, and one upload.
+// The graph SHAPE depends on the padded entry width of each class (dsv4_vis_pad: a bucket of n_vis, so it changes only at bucket boundaries) and on n; the
+// key is dsv4_graph_key_of and can_reuse compares it.
+namespace {
+
+struct dsv4_class_inputs {
+    int64_t ratio = 0, n_comp_max = 0, ring_cap = 0;
+    int64_t n_pad = 0;                       // padded entry width of the graph the tensors belong to (the class's part of dsv4_graph_key)
+    int64_t n_topk = 0;
+    dsv4_comp_inputs in;
+};
+
+class llm_graph_input_dsv4 : public llm_graph_input_i {
+public:
+    llm_graph_input_dsv4(int64_t win, int64_t win_cap) : win(win), win_cap(win_cap) {}
+
+    // one sequence of a multi-sequence ubatch (n_seq_max > 1): its row range, its slot, and its own window / compressor inputs (one set per ratio class, like `classes`)
+    struct group_in {
+        int32_t slot = 0;
+        int64_t row0 = 0, n = 0;
+        ggml_tensor * mask = nullptr, * ring_idx = nullptr;
+        std::vector<dsv4_class_inputs> classes;
+        dsv4_graph_key key;   // the shape key of this sequence (the padded widths of its classes)
+    };
+    std::vector<group_in> gins;   // empty: the one-sequence graph (n_seq_max == 1), everything below the group code is its input
+
+    // the shape key of a sequence at pos0 with n rows, from the class capacities of this graph
+    dsv4_graph_key group_key(int64_t pos0, int64_t n) const {
+        int64_t cm[2] = { 0, 0 }, topk = 0;
+        for (const auto & c : classes_proto) {
+            cm[c.ratio == 4 ? 0 : 1] = c.n_comp_max;
+            topk = std::max(topk, c.n_topk);
+        }
+        return dsv4_graph_key_of(pos0, n, cm[0], cm[1], topk);
+    }
+    std::vector<dsv4_class_inputs> classes_proto;   // the classes' static part (ratio, n_comp_max, ring_cap, n_topk) for group_key
+
+    void set_input_groups(const llama_ubatch * ubatch) {
+        std::vector<dsv4_seq_group> groups;
+        std::string why;
+        const bool groups_ok = dsv4_ubatch_groups(*ubatch, groups, &why);
+        GGML_ASSERT(groups_ok && "deepseek4: the ubatch is not a set of sequences at consecutive positions");
+        GGML_ASSERT(groups.size() == gins.size() && "deepseek4: graph reused for a ubatch with another set of sequences");
+        const int64_t n = ubatch->n_tokens;
+        if (tokens) {
+            GGML_ASSERT(ubatch->token && "deepseek4 TP worker: the ubatch carries no token ids");
+            up(tokens, ubatch->token, (size_t) n * sizeof(int32_t));
+        }
+        std::vector<int32_t> pos_all, neg_all;
+        pos_all.reserve(n); neg_all.reserve(n);
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            const auto & g = groups[gi];
+            auto & in = gins[gi];
+            GGML_ASSERT(g.slot == in.slot && g.row0 == in.row0 && g.n == in.n && "deepseek4: graph reused for another sequence layout");
+            const auto hi = dsv4_attn_make_inputs(win, g.pos0, g.n, win_cap);
+            pos_all.insert(pos_all.end(), hi.pos.begin(), hi.pos.end());
+            neg_all.insert(neg_all.end(), hi.neg_pos.begin(), hi.neg_pos.end());
+            up(in.mask, hi.mask.data(), hi.mask.size() * 4);
+            up(in.ring_idx, hi.ring_idx.data(), hi.ring_idx.size() * 8);
+            for (auto & c : in.classes) {
+                const auto ci = dsv4_comp_make_inputs(c.ratio, c.n_comp_max, g.pos0, g.n, c.ring_cap,
+                                                      dsv4_vis_pad((g.pos0 + g.n) / c.ratio, c.n_comp_max, dsv4_vis_min_bucket((uint32_t) c.ratio, c.n_topk)));
+                GGML_ASSERT(ci.n_pad == c.n_pad && "deepseek4: graph reused across a different entry bucket");
+                up(c.in.ape_idx, ci.ape_idx.data(), ci.ape_idx.size() * 4);
+                up(c.in.gather_idx, ci.gather_idx.data(), ci.gather_idx.size() * 4);
+                up(c.in.pool_mask, ci.pool_mask.data(), ci.pool_mask.size() * 4);
+                up(c.in.comp_pos, ci.comp_pos.data(), ci.comp_pos.size() * 4);
+                up(c.in.write_idx, ci.write_idx.data(), ci.write_idx.size() * 8);
+                up(c.in.ring_idx, ci.ring_idx.data(), ci.ring_idx.size() * 8);
+                if (c.in.vis_mask) {
+                    up(c.in.vis_mask, ci.vis_mask.data(), ci.vis_mask.size() * 4);
+                }
+            }
+        }
+        up(pos, pos_all.data(), pos_all.size() * 4);
+        up(neg_pos, neg_all.data(), neg_all.size() * 4);
+    }
+
+    // ---- batched core (Task 25B): one set of index inputs for all sequences, shapes a function of (T, B, Tmax, pads) only ----
+    bool batched = false;
+    dsv4_batch_inputs bin;                       // the graph's input tensors
+    std::vector<dsv4_batch_class_geo> bgeo;      // class geometry, bin.cls order (ratio 4, then 128, only the classes the model has)
+    std::vector<int> bcls;                       // bin.cls slot (0: ratio 4, 1: ratio 128) of each bgeo entry
+    int64_t bT = 0;                              // rows of the graph
+    int64_t bpad[2] = { 0, 0 };                  // class pads of the graph (index 0: ratio 4, 1: ratio 128)
+
+    // the key of the batched graph for these sequences
+    bool batch_key_matches(const std::vector<dsv4_seq_group> & groups) const {
+        if ((int64_t) groups.size() != bin.B) {
+            return false;
+        }
+        int64_t T = 0, Tmax = 0, pad[2] = { 0, 0 };
+        for (const auto & g : groups) {
+            T += g.n;
+            Tmax = std::max(Tmax, g.n);
+        }
+        for (const auto & c : bgeo) {
+            const int64_t mb = dsv4_vis_min_bucket((uint32_t) c.ratio, c.n_topk);
+            for (const auto & g : groups) {
+                pad[c.ratio == 4 ? 0 : 1] = std::max(pad[c.ratio == 4 ? 0 : 1], dsv4_vis_pad((g.pos0 + g.n) / c.ratio, c.n_comp_max, mb));
+            }
+        }
+        return T == bT && Tmax == bin.Tmax && pad[0] == bpad[0] && pad[1] == bpad[1];
+    }
+
+    void set_input_batched(const llama_ubatch * ubatch) {
+        std::vector<dsv4_seq_group> groups;
+        std::string why;
+        const bool ok = dsv4_ubatch_groups(*ubatch, groups, &why);
+        GGML_ASSERT(ok && "deepseek4: the ubatch is not a set of sequences at consecutive positions");
+        GGML_ASSERT(batch_key_matches(groups) && "deepseek4: graph reused for a ubatch of another shape");
+        if (tokens) {
+            GGML_ASSERT(ubatch->token && "deepseek4 TP worker: the ubatch carries no token ids");
+            up(tokens, ubatch->token, (size_t) ubatch->n_tokens * sizeof(int32_t));
+        }
+        const auto h = dsv4_batch_make_inputs(groups, win, win_cap, bgeo);
+        up(pos, h.pos.data(), h.pos.size() * 4);
+        up(neg_pos, h.neg_pos.data(), h.neg_pos.size() * 4);
+        up(bin.pack_idx, h.pack_idx.data(), h.pack_idx.size() * 4);
+        up(bin.unpack_idx, h.unpack_idx.data(), h.unpack_idx.size() * 4);
+        up(bin.win_gather, h.win_gather.data(), h.win_gather.size() * 4);
+        up(bin.win_mask, h.win_mask.data(), h.win_mask.size() * 4);
+        up(bin.win_src, h.win_src.data(), h.win_src.size() * 4);
+        up(bin.win_dst, h.win_dst.data(), h.win_dst.size() * 8);
+        for (size_t i = 0; i < bgeo.size(); ++i) {
+            const auto & hc = h.cls[i];
+            auto & c = bin.cls[bcls[i]];
+            up(c.ape_idx, hc.ape_idx.data(), hc.ape_idx.size() * 4);
+            up(c.ring_gather, hc.ring_gather.data(), hc.ring_gather.size() * 4);
+            up(c.gather_idx, hc.gather_idx.data(), hc.gather_idx.size() * 4);
+            up(c.pool_mask, hc.pool_mask.data(), hc.pool_mask.size() * 4);
+            up(c.comp_pos, hc.comp_pos.data(), hc.comp_pos.size() * 4);
+            up(c.write_idx, hc.write_idx.data(), hc.write_idx.size() * 8);
+            up(c.ring_src, hc.ring_src.data(), hc.ring_src.size() * 4);
+            up(c.ring_dst, hc.ring_dst.data(), hc.ring_dst.size() * 8);
+            up(c.ent_off, hc.ent_off.data(), hc.ent_off.size() * 4);
+            up(c.slots, hc.slots.data(), hc.slots.size() * 4);
+            if (c.vis_mask) {
+                up(c.vis_mask, hc.vis_mask.data(), hc.vis_mask.size() * 4);
+                up(c.ent_gather, hc.ent_gather.data(), hc.ent_gather.size() * 4);
+            }
+        }
+    }
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (batched) {
+            set_input_batched(ubatch);
+            return;
+        }
+        if (!gins.empty()) {
+            set_input_groups(ubatch);
+            return;
+        }
+        const int64_t n = ubatch->n_tokens, pos0 = ubatch->pos[0];
+        for (int64_t i = 0; i < n; ++i) {
+            GGML_ASSERT(ubatch->pos[i] == pos0 + i && "deepseek4: a ubatch is one sequence at consecutive positions");
+        }
+        if (tokens) {
+            GGML_ASSERT(ubatch->token && "deepseek4 TP worker: the ubatch carries no token ids");
+            up(tokens, ubatch->token, (size_t) n * sizeof(int32_t));
+        }
+        const auto hi = dsv4_attn_make_inputs(win, pos0, n, win_cap);
+        up(pos, hi.pos.data(), hi.pos.size() * 4);
+        up(neg_pos, hi.neg_pos.data(), hi.neg_pos.size() * 4);
+        up(mask, hi.mask.data(), hi.mask.size() * 4);
+        up(ring_idx, hi.ring_idx.data(), hi.ring_idx.size() * 8);
+        for (auto & c : classes) {
+            const auto ci = dsv4_comp_make_inputs(c.ratio, c.n_comp_max, pos0, n, c.ring_cap,
+                                                  dsv4_vis_pad((pos0 + n) / c.ratio, c.n_comp_max, dsv4_vis_min_bucket((uint32_t) c.ratio, c.n_topk)));
+            GGML_ASSERT(ci.n_pad == c.n_pad && "deepseek4: graph reused across a different entry bucket");
+            up(c.in.ape_idx, ci.ape_idx.data(), ci.ape_idx.size() * 4);
+            up(c.in.gather_idx, ci.gather_idx.data(), ci.gather_idx.size() * 4);
+            up(c.in.pool_mask, ci.pool_mask.data(), ci.pool_mask.size() * 4);
+            up(c.in.comp_pos, ci.comp_pos.data(), ci.comp_pos.size() * 4);
+            up(c.in.write_idx, ci.write_idx.data(), ci.write_idx.size() * 8);
+            up(c.in.ring_idx, ci.ring_idx.data(), ci.ring_idx.size() * 8);
+            if (c.in.vis_mask) {
+                up(c.in.vis_mask, ci.vis_mask.data(), ci.vis_mask.size() * 4);
+            }
+        }
+    }
+
+    // the graph is reusable iff every shape that depends on the position is unchanged: the number of complete entries of each ratio class
+    // (everything else depends on the ubatch size, which allow_reuse compares)
+    bool can_reuse(const llm_graph_params & params) override {
+        const int64_t n = params.ubatch.n_tokens;
+        if (n != pos->ne[0] || params.ubatch.pos == nullptr) {
+            return false;
+        }
+        const auto * mc = dynamic_cast<const llama_memory_dsv4_context *>(params.mctx);
+        if (!mc || mc->is_full()) {
+            return false;
+        }
+        if (batched) {
+            std::vector<dsv4_seq_group> groups;
+            return dsv4_ubatch_groups(params.ubatch, groups) && batch_key_matches(groups);
+        }
+        if (!gins.empty()) {
+            // several sequences: reusable iff the same slots with the same row counts and the same padded entry widths, in the same order
+            std::vector<dsv4_seq_group> groups;
+            if (!dsv4_ubatch_groups(params.ubatch, groups) || groups.size() != gins.size()) {
+                return false;
+            }
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                if (groups[gi].slot != gins[gi].slot || groups[gi].row0 != gins[gi].row0 || groups[gi].n != gins[gi].n ||
+                    group_key(groups[gi].pos0, groups[gi].n) != gins[gi].key) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        const int64_t pos0 = mc->graph_pos0(params.ubatch);
+        // the same key function the builder used (a function of (pos0, n) and the model alone, identical on every TP rank)
+        int64_t cm[2] = { 0, 0 }, topk = 0;
+        for (const auto & c : classes) {
+            cm[c.ratio == 4 ? 0 : 1] = c.n_comp_max;
+            topk = std::max(topk, c.n_topk);
+        }
+        const dsv4_graph_key k = dsv4_graph_key_of(pos0, n, cm[0], cm[1], topk);
+        for (const auto & c : classes) {
+            if (k.pad[c.ratio == 4 ? 0 : 1] != c.n_pad) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    int64_t win, win_cap;
+    ggml_tensor * pos = nullptr, * neg_pos = nullptr, * mask = nullptr, * ring_idx = nullptr;
+    ggml_tensor * tokens = nullptr;   // TP workers only: I32 [n] token ids (the hash-routed layers read them; rank 0's come from build_inp_embd)
+    std::vector<dsv4_class_inputs> classes;
+
+private:
+    static void up(ggml_tensor * t, const void * d, size_t bytes) {
+        if (t) {
+            GGML_ASSERT(ggml_nbytes(t) == bytes);
+            // the batched core creates a few inputs only some graph variants read (slots: the fused indexer score; ent_off: ratio 4; ent_gather: the plain indexer and
+            // ratio 128); an input no node reads has no buffer and nothing to fill
+            if (t->buffer) {
+                ggml_backend_tensor_set(t, d, 0, bytes);
+            }
+        }
+    }
+};
+
+} // namespace
+
+const dsv4_attn_state * dsv4_graph_states(const llm_graph_params & params) {
+    const auto * mc = dynamic_cast<const llama_memory_dsv4_context *>(params.mctx);
+    return mc ? mc->mem()->layer_states() : nullptr;
+}
+
+// ---- training graph inputs --------------------------------------------------------------------------------------------------------------------
+
+dsv4_train_host_inputs dsv4_train_make_host_inputs(const llama_hparams & hp, int64_t n) {
+    GGML_ASSERT(n > 0);
+    dsv4_train_host_inputs r;
+    // window keys are the ubatch's own rows: the ring columns of dsv4_attn_make_inputs(pos0 = 0) are all -inf, so the mask is its ubatch half
+    const int64_t win = hp.dsv4_window;
+    const dsv4_attn_host_inputs hi = dsv4_attn_make_inputs(win, 0, n, win);
+    r.pos = hi.pos;
+    r.neg_pos = hi.neg_pos;
+    r.mask.resize((size_t) n * n);
+    for (int64_t t = 0; t < n; ++t) {
+        std::copy(hi.mask.begin() + (size_t) t * (win + n) + win, hi.mask.begin() + (size_t) (t + 1) * (win + n), r.mask.begin() + (size_t) t * n);
+    }
+    for (int c = 0; c < 2; ++c) {
+        const int64_t ratio = c == 0 ? 4 : 128;
+        const int64_t n_vis = n / ratio;
+        if (n_vis == 0) {
+            continue;
+        }
+        // the exact (unpadded) shapes: n_vis complete blocks; ring_cap = rows, so the gather index of position p is rows + p -> p in the ubatch's own rows
+        const dsv4_comp_host_inputs ci = dsv4_comp_make_inputs(ratio, n_vis, 0, n, 0, n_vis);
+        auto & o = r.cls[c];
+        o.n_vis = n_vis;
+        o.ape_idx = ci.ape_idx;
+        o.comp_pos.assign(ci.comp_pos.begin(), ci.comp_pos.begin() + n_vis);
+        o.gather_idx.resize((size_t) ci.rows * n_vis);
+        o.pool_mask.assign(ci.pool_mask.begin(), ci.pool_mask.begin() + (size_t) ci.rows * n_vis);
+        for (size_t k = 0; k < o.gather_idx.size(); ++k) {
+            const int32_t g = ci.gather_idx[k];
+            o.gather_idx[k] = g >= ci.rows ? (int32_t) (g - ci.rows) : 0;   // slot < rows: the masked "before position 0" rows (finite, weight exactly 0)
+        }
+        o.vis_mask = ci.vis_mask;   // [n_vis, n]
+        GGML_ASSERT((int64_t) o.vis_mask.size() == n_vis * n);
+    }
+    return r;
+}
+
+dsv4_train_inputs dsv4_train_make_inputs(ggml_context * ctx0, const llama_hparams & hp, int64_t n, dsv4_attn_state * states) {
+    GGML_ASSERT(n > 0 && states);
+    auto new_in = [&](ggml_type type, int64_t ne0, int64_t ne1 = 1) {
+        ggml_tensor * t = ne1 == 1 ? ggml_new_tensor_1d(ctx0, type, ne0) : ggml_new_tensor_2d(ctx0, type, ne0, ne1);
+        ggml_set_input(t);
+        return t;
+    };
+    dsv4_train_inputs in;
+    in.pos     = new_in(GGML_TYPE_I32, n);
+    in.neg_pos = new_in(GGML_TYPE_I32, n);
+    in.mask    = new_in(GGML_TYPE_F32, n, n);
+    for (int c = 0; c < 2; ++c) {
+        const int64_t ratio = c == 0 ? 4 : 128, n_vis = n / ratio;
+        bool used = false;
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            used = used || hp.compress_ratio(il) == (uint32_t) ratio;
+        }
+        if (!used || n_vis == 0) {
+            continue;
+        }
+        const int64_t rows = (ratio == 4 ? 2 : 1) * ratio;
+        auto & o = in.cls[c];
+        o.ratio      = ratio;
+        o.n_vis      = n_vis;
+        o.ape_idx    = new_in(GGML_TYPE_I32, n);
+        o.gather_idx = new_in(GGML_TYPE_I32, rows * n_vis);
+        o.pool_mask  = new_in(GGML_TYPE_F32, rows, n_vis);
+        o.comp_pos   = new_in(GGML_TYPE_I32, n_vis);
+        o.vis_mask   = new_in(GGML_TYPE_F32, n_vis, n);
+    }
+    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        auto & s = states[il];
+        s = dsv4_attn_state();
+        s.pos = in.pos; s.neg_pos = in.neg_pos; s.mask = in.mask;
+        s.n_topk = (int64_t) hp.index_topk;
+        if (const uint32_t ratio = hp.compress_ratio(il)) {
+            const auto & o = in.cls[ratio == 4 ? 0 : 1];
+            s.comp.ratio = ratio;
+            if (o.n_vis > 0) {
+                s.comp_in.ape_idx = o.ape_idx; s.comp_in.gather_idx = o.gather_idx; s.comp_in.pool_mask = o.pool_mask;
+                s.comp_in.comp_pos = o.comp_pos; s.comp_in.vis_mask = o.vis_mask; s.comp_in.n_vis = o.n_vis;
+            }
+        }
+    }
+    return in;
+}
+
+void dsv4_train_upload(const dsv4_train_inputs & in, const llama_hparams & hp, int64_t n) {
+    const dsv4_train_host_inputs h = dsv4_train_make_host_inputs(hp, n);
+    auto up = [](ggml_tensor * t, const void * d, size_t bytes) {
+        if (t && t->buffer) {   // an input no node reads has no buffer
+            GGML_ASSERT(ggml_nbytes(t) == bytes);
+            ggml_backend_tensor_set(t, d, 0, bytes);
+        }
+    };
+    up(in.pos, h.pos.data(), h.pos.size() * 4);
+    up(in.neg_pos, h.neg_pos.data(), h.neg_pos.size() * 4);
+    up(in.mask, h.mask.data(), h.mask.size() * 4);
+    for (int c = 0; c < 2; ++c) {
+        const auto & o = in.cls[c];
+        if (o.n_vis == 0) {
+            continue;
+        }
+        const auto & x = h.cls[c];
+        GGML_ASSERT(x.n_vis == o.n_vis);
+        up(o.ape_idx, x.ape_idx.data(), x.ape_idx.size() * 4);
+        up(o.gather_idx, x.gather_idx.data(), x.gather_idx.size() * 4);
+        up(o.pool_mask, x.pool_mask.data(), x.pool_mask.size() * 4);
+        up(o.comp_pos, x.comp_pos.data(), x.comp_pos.size() * 4);
+        up(o.vis_mask, x.vis_mask.data(), x.vis_mask.size() * 4);
+    }
+}
+
+namespace {
+
+// graph input of the training graph: the per-ubatch tensors of dsv4_train_make_inputs, filled from the ubatch (one sequence, positions 0 .. n - 1)
+class llm_graph_input_dsv4_train : public llm_graph_input_i {
+public:
+    llm_graph_input_dsv4_train(const llama_hparams & hp) : hp(hp) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        check(*ubatch);
+        dsv4_train_upload(in, hp, ubatch->n_tokens);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.ubatch.n_tokens == in.pos->ne[0] && params.ubatch.pos != nullptr;
+    }
+
+    // the training graph has no ring: the ubatch must be the whole sequence, from position 0, one sequence (a packed bin of several sequences is another graph)
+    static void check(const llama_ubatch & ub) {
+        for (int64_t i = 0; i < (int64_t) ub.n_tokens; ++i) {
+            if (ub.pos[i] != (int32_t) i) {
+                throw std::runtime_error("deepseek4 training: a training ubatch is one sequence at positions 0 .. n - 1 (got position " + std::to_string(ub.pos[i]) + " at row " +
+                                         std::to_string(i) + "); packed bins and ubatches smaller than the training context are not supported");
+            }
+        }
+        if (ub.n_seqs_unq > 1) {
+            throw std::runtime_error("deepseek4 training: a training ubatch is ONE sequence (sequence packing is not supported)");
+        }
+    }
+
+    dsv4_train_inputs in;
+    const llama_hparams & hp;
+};
+
+// TP worker, training: the token ids of the ubatch (the hash-routed layers read them; rank 0's come from build_inp_embd)
+class llm_graph_input_dsv4_tokens : public llm_graph_input_i {
+public:
+    void set_input(const llama_ubatch * ubatch) override {
+        if (tokens && tokens->buffer) {
+            GGML_ASSERT(ubatch->token && ggml_nelements(tokens) == (int64_t) ubatch->n_tokens);
+            ggml_backend_tensor_set(tokens, ubatch->token, 0, (size_t) ubatch->n_tokens * sizeof(int32_t));
+        }
+    }
+    bool can_reuse(const llm_graph_params & params) override { return tokens && params.ubatch.n_tokens == tokens->ne[0]; }
+    ggml_tensor * tokens = nullptr;
+};
+
+} // namespace
+
+llm_build_deepseek4::llm_build_deepseek4(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+    if (model.hparams.dsv4_dspark_only) {
+        throw std::runtime_error("deepseek4: the main graph cannot be built from a stage-only DSpark GGUF (deepseek4.dspark.only: no main layers)");
+    }
+    if (cparams.training) {
+        // LoRA training: the stateless plain graph; no memory object is read (the context still owns one for inference, it is not touched)
+        const auto & hp = model.hparams;
+        tp_graph_state * tp = model.tp_state && model.tp_state->active() ? model.tp_state.get() : nullptr;
+        const int64_t n = ubatch.n_tokens;
+        GGML_ASSERT(n > 0);
+        llm_graph_input_dsv4_train::check(ubatch);
+        std::vector<dsv4_attn_state> st(hp.n_layer);
+        auto inp = std::make_unique<llm_graph_input_dsv4_train>(hp);
+        inp->in = dsv4_train_make_inputs(ctx0, hp, n, st.data());
+        res->add_input(std::move(inp));
+        ggml_tensor * inpL;
+        if (tp) {
+            // as the inference graph: rank 0 looks the embedding up (the workers hold a one-row stub) and broadcasts the block; the hash-routed layers read the token ids on EVERY
+            // rank, so a worker gets a plain token input (filled from the ubatch). No gradient reaches the embedding (it is not trained), so the broadcast has no backward.
+            if (tp->rank == 0) {
+                inpL = build_inp_embd(model.tok_embd);
+            } else {
+                auto tk = std::make_unique<llm_graph_input_dsv4_tokens>();
+                tk->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n);
+                ggml_set_input(tk->tokens);
+                res->t_inp_tokens = tk->tokens;
+                res->add_input(std::move(tk));
+                inpL = nullptr;
+            }
+            inpL = tp_embed_broadcast(ctx0, inpL, hp.n_embd, n, tp);
+            ggml_build_forward_expand(gf, inpL);
+        } else {
+            inpL = build_inp_embd(model.tok_embd);
+        }
+        cb(inpL, "model.embed_tokens", -1);
+        dsv4_graph_ctx g{ model, ctx0, gf };
+        g.training = true;
+        g.tp = tp;
+        g.ep = model.ep ? model.ep.get() : nullptr;
+        if (g.ep && !g.ep->active()) {
+            throw std::runtime_error("deepseek4 training: the model holds an expert shard but no expert-parallel group is attached (call llama_ep_attach before the first training graph)");
+        }
+        g.test_skip_ar = 0;   // never perturbed by LLAMA_DSV4_TEST_SKIP_AR
+        if (!loras->empty()) {
+            g.lora_mm = [this](ggml_tensor * w, ggml_tensor * x) { return build_lora_mm(w, x); };
+            g.lora_mm_id = [this](ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids) { return build_lora_mm_id(w, x, ids); };
+        }
+        g.act_sim = dsv4_act_sim_mode(g);
+        res->dsv4_act_sim = dsv4_act_sim_name(g.act_sim);
+        ggml_tensor * out_ids = build_inp_out_ids();
+        ggml_tensor * logits = build_dsv4_model_graph(g, res->t_inp_tokens, inpL, out_ids, st.data(), nullptr, nullptr, nullptr, nullptr);
+        cb(logits, "result_output", -1);
+        res->t_logits = logits;
+        ggml_build_forward_expand(gf, logits);
+        return;
+    }
+    const auto * mc = dynamic_cast<const llama_memory_dsv4_context *>(params.mctx);
+    if (!mc || !dsv4_graph_states(params)) {
+        throw std::runtime_error("deepseek4: the graph needs the V4 memory (llama_memory_dsv4); the context has none");
+    }
+    const auto & hp = model.hparams;
+    std::vector<dsv4_attn_state> st(dsv4_graph_states(params), dsv4_graph_states(params) + hp.n_layer);
+    const int64_t n = ubatch.n_tokens, pos0 = mc->graph_pos0(ubatch);
+    GGML_ASSERT(n > 0 && pos0 >= 0);
+
+    // per-ubatch inputs, shared by all layers (see above)
+    auto inp = std::make_unique<llm_graph_input_dsv4>((int64_t) hp.dsv4_window, mc->mem()->window_ring_cap());
+    auto new_in = [&](ggml_type type, int64_t ne0, int64_t ne1 = 1) {
+        ggml_tensor * t = ne1 == 1 ? ggml_new_tensor_1d(ctx0, type, ne0) : ggml_new_tensor_2d(ctx0, type, ne0, ne1);
+        ggml_set_input(t);
+        return t;
+    };
+    const int64_t cap_w = mc->mem()->window_ring_cap();
+    if (mc->mem()->n_seq_max() > 1) {
+        // Several sequence slots (Task 25A): the ubatch is a set of sequences (row ranges); per-row inputs are [T] over all rows, every sequence has its own window and compressor
+        // inputs (shapes from ITS position and row count: the padded entry widths of the graph-shape contract per sequence), and the layers unroll the attention core per sequence.
+        const std::vector<dsv4_seq_group> groups = mc->graph_groups(ubatch);
+        inp->pos     = new_in(GGML_TYPE_I32, n);
+        inp->neg_pos = new_in(GGML_TYPE_I32, n);
+        if (groups.size() >= 2 && !dsv4_ms_unrolled_from_env()) {
+            // Task 25B: the batched core (several sequences in ONE set of padded batched nodes; the node count does not depend on the number of sequences)
+            inp->batched = true;
+            for (uint32_t ratio : { 4u, 128u }) {
+                for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                    if (hp.compress_ratio(il) == ratio) {
+                        dsv4_batch_class_geo c;
+                        c.ratio = ratio;
+                        c.ring_cap = mc->mem()->comp_ring_cap(ratio);
+                        c.n_comp_max = st[il].comp.n_comp_max;
+                        c.n_topk = ratio == 4 ? (int64_t) hp.index_topk : 0;
+                        inp->bgeo.push_back(c);
+                        inp->bcls.push_back(ratio == 4 ? 0 : 1);
+                        break;
+                    }
+                }
+            }
+            const auto h = dsv4_batch_make_inputs(groups, (int64_t) hp.dsv4_window, cap_w, inp->bgeo);
+            auto & bn = inp->bin;
+            bn.B = h.B; bn.Tmax = h.Tmax;
+            inp->bT = h.T;
+            GGML_ASSERT(h.T == n);
+            bn.pack_idx   = new_in(GGML_TYPE_I32, (int64_t) h.pack_idx.size());
+            bn.unpack_idx = new_in(GGML_TYPE_I32, (int64_t) h.unpack_idx.size());
+            bn.win_gather = new_in(GGML_TYPE_I32, (int64_t) h.win_gather.size());
+            bn.win_mask   = new_in(GGML_TYPE_F32, cap_w + h.Tmax, h.Tmax * h.B);
+            bn.win_src    = new_in(GGML_TYPE_I32, (int64_t) h.win_src.size());
+            bn.win_dst    = new_in(GGML_TYPE_I64, (int64_t) h.win_dst.size());
+            for (size_t i = 0; i < inp->bgeo.size(); ++i) {
+                const auto & hc = h.cls[i];
+                auto & c = bn.cls[inp->bcls[i]];
+                c.ratio = inp->bgeo[i].ratio; c.n_pad = hc.n_pad; c.nb = hc.nb;
+                inp->bpad[inp->bcls[i]] = hc.n_pad;
+                c.ape_idx     = new_in(GGML_TYPE_I32, (int64_t) hc.ape_idx.size());
+                c.ring_gather = new_in(GGML_TYPE_I32, (int64_t) hc.ring_gather.size());
+                c.gather_idx  = new_in(GGML_TYPE_I32, (int64_t) hc.gather_idx.size());
+                c.pool_mask   = new_in(GGML_TYPE_F32, hc.rows, hc.nb);
+                c.comp_pos    = new_in(GGML_TYPE_I32, (int64_t) hc.comp_pos.size());
+                c.write_idx   = new_in(GGML_TYPE_I64, (int64_t) hc.write_idx.size());
+                c.ring_src    = new_in(GGML_TYPE_I32, (int64_t) hc.ring_src.size());
+                c.ring_dst    = new_in(GGML_TYPE_I64, (int64_t) hc.ring_dst.size());
+                c.ent_off     = new_in(GGML_TYPE_F32, 1, h.Tmax * h.B);
+                c.slots       = new_in(GGML_TYPE_I32, h.B);
+                if (hc.n_pad > 0) {
+                    c.vis_mask   = new_in(GGML_TYPE_F32, hc.n_pad, h.Tmax * h.B);
+                    c.ent_gather = new_in(GGML_TYPE_I32, hc.n_pad * h.B);
+                }
+            }
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                auto & s = st[il];
+                s.pos = inp->pos; s.neg_pos = inp->neg_pos;
+                s.batch = &inp->bin;
+            }
+        } else {
+        std::vector<dsv4_class_inputs> protos;   // ratio classes present in the model: (ratio, n_comp_max, ring_cap, n_topk)
+        for (uint32_t ratio : { 4u, 128u }) {
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                if (hp.compress_ratio(il) == ratio) {
+                    dsv4_class_inputs c;
+                    c.ratio = ratio;
+                    c.ring_cap = mc->mem()->comp_ring_cap(ratio);
+                    c.n_comp_max = st[il].comp.n_comp_max;
+                    c.n_topk = ratio == 4 ? (int64_t) hp.index_topk : 0;
+                    protos.push_back(c);
+                    break;
+                }
+            }
+        }
+        inp->classes_proto = protos;
+        int64_t rows = 0;
+        for (const auto & g : groups) {
+            GGML_ASSERT(g.row0 == rows && g.n > 0 && g.pos0 >= 0 && g.slot >= 0 && (uint32_t) g.slot < mc->mem()->n_seq_max());
+            rows += g.n;
+            llm_graph_input_dsv4::group_in gi;
+            gi.slot = g.slot; gi.row0 = g.row0; gi.n = g.n;
+            gi.mask     = new_in(GGML_TYPE_F32, cap_w + g.n, g.n);
+            gi.ring_idx = new_in(GGML_TYPE_I64, std::min(g.n, cap_w));
+            for (auto c : protos) {
+                const auto ci = dsv4_comp_make_inputs(c.ratio, c.n_comp_max, g.pos0, g.n, c.ring_cap,
+                                                      dsv4_vis_pad((g.pos0 + g.n) / c.ratio, c.n_comp_max, dsv4_vis_min_bucket((uint32_t) c.ratio, c.n_topk)));
+                c.n_pad = ci.n_pad;
+                auto & in = c.in;
+                in.ape_idx    = new_in(GGML_TYPE_I32, g.n);
+                in.gather_idx = new_in(GGML_TYPE_I32, ci.rows * ci.nb);
+                in.pool_mask  = new_in(GGML_TYPE_F32, ci.rows, ci.nb);
+                in.comp_pos   = new_in(GGML_TYPE_I32, ci.nb);
+                in.write_idx  = new_in(GGML_TYPE_I64, ci.nb);
+                in.ring_idx   = new_in(GGML_TYPE_I64, std::min(g.n, c.ring_cap));
+                in.n_vis      = ci.n_pad;
+                if (ci.n_pad > 0) {
+                    in.vis_mask = new_in(GGML_TYPE_F32, ci.n_pad, g.n);
+                }
+                gi.classes.push_back(c);
+            }
+            gi.key = inp->group_key(g.pos0, g.n);
+            inp->gins.push_back(gi);
+        }
+        GGML_ASSERT(rows == n);
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            auto & s = st[il];
+            s.pos = inp->pos; s.neg_pos = inp->neg_pos;
+            const uint32_t r = hp.compress_ratio(il);
+            for (const auto & gi : inp->gins) {
+                dsv4_attn_state::group_t gr;
+                gr.slot = gi.slot; gr.row0 = gi.row0; gr.n = gi.n; gr.mask = gi.mask; gr.ring_idx = gi.ring_idx;
+                if (r) {
+                    for (const auto & c : gi.classes) {
+                        if ((uint32_t) c.ratio == r) {
+                            gr.comp_in = c.in;
+                        }
+                    }
+                }
+                s.groups.push_back(gr);
+            }
+        }
+        }   // unrolled (Task 25A) core
+    } else {
+        const int64_t cap_w = mc->mem()->window_ring_cap();
+        inp->pos      = new_in(GGML_TYPE_I32, n);
+        inp->neg_pos  = new_in(GGML_TYPE_I32, n);
+        inp->mask     = new_in(GGML_TYPE_F32, cap_w + n, n);
+        inp->ring_idx = new_in(GGML_TYPE_I64, std::min(n, cap_w));
+        for (uint32_t ratio : { 4u, 128u }) {
+            bool used = false;
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                used = used || hp.compress_ratio(il) == ratio;
+            }
+            if (!used) {
+                continue;
+            }
+            dsv4_class_inputs c;
+            c.ratio = ratio;
+            c.ring_cap = mc->mem()->comp_ring_cap(ratio);
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                if (hp.compress_ratio(il) == ratio) {
+                    c.n_comp_max = st[il].comp.n_comp_max;
+                    break;
+                }
+            }
+            c.n_topk = ratio == 4 ? (int64_t) hp.index_topk : 0;
+            // shapes only (the values are set per ubatch); the entry width is the bucket of the contract, not the number of complete entries
+            const auto ci = dsv4_comp_make_inputs(ratio, c.n_comp_max, pos0, n, c.ring_cap,
+                                                  dsv4_vis_pad((pos0 + n) / ratio, c.n_comp_max, dsv4_vis_min_bucket(ratio, (int64_t) hp.index_topk)));
+            c.n_pad = ci.n_pad;
+            auto & in = c.in;
+            in.ape_idx    = new_in(GGML_TYPE_I32, n);
+            in.gather_idx = new_in(GGML_TYPE_I32, ci.rows * ci.nb);
+            in.pool_mask  = new_in(GGML_TYPE_F32, ci.rows, ci.nb);
+            in.comp_pos   = new_in(GGML_TYPE_I32, ci.nb);
+            in.write_idx  = new_in(GGML_TYPE_I64, ci.nb);
+            in.ring_idx   = new_in(GGML_TYPE_I64, std::min(n, c.ring_cap));
+            in.n_vis      = ci.n_pad;   // the width of the entry view / vis_mask (>= the complete entries: the padding is masked)
+            in.pos        = inp->pos;
+            if (ci.n_pad > 0) {
+                in.vis_mask = new_in(GGML_TYPE_F32, ci.n_pad, n);
+            }
+            inp->classes.push_back(c);
+        }
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            auto & s = st[il];
+            s.pos = inp->pos; s.neg_pos = inp->neg_pos; s.mask = inp->mask; s.ring_idx = inp->ring_idx;
+            if (const uint32_t r = hp.compress_ratio(il)) {
+                for (const auto & c : inp->classes) {
+                    if ((uint32_t) c.ratio == r) {
+                        s.comp_in = c.in;
+                    }
+                }
+            }
+        }
+    }
+    llm_graph_input_dsv4 * inp_tokens = inp.get();
+    res->add_input(std::move(inp));
+
+    tp_graph_state * tp = model.tp_state && model.tp_state->active() ? model.tp_state.get() : nullptr;
+    ggml_tensor * inpL;
+    if (tp) {
+        // rank 0 looks the embedding up (workers hold a one-row stub) and broadcasts the block. The hash-routed layers need the token ids on EVERY rank
+        // (tid2eid is replicated), so a worker gets a plain token input instead of build_inp_embd's embedding lookup.
+        if (tp->rank == 0) {
+            inpL = build_inp_embd(model.tok_embd);
+        } else {
+            inp_tokens->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n);
+            ggml_set_input(inp_tokens->tokens);
+            res->t_inp_tokens = inp_tokens->tokens;
+            inpL = nullptr;
+        }
+        inpL = tp_embed_broadcast(ctx0, inpL, hp.n_embd, n, tp);
+        ggml_build_forward_expand(gf, inpL);
+    } else {
+        inpL = build_inp_embd(model.tok_embd);
+    }
+    cb(inpL, "model.embed_tokens", -1);
+    dsv4_graph_ctx g{ model, ctx0, gf };
+    g.tp = tp;
+    g.ep = model.ep ? model.ep.get() : nullptr;
+    if (!loras->empty()) {
+        g.lora_mm = [this](ggml_tensor * w, ggml_tensor * x) { return build_lora_mm(w, x); };   // the same adapters as the training graph (an attached adapter used to be ignored here)
+        g.lora_mm_id = [this](ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids) { return build_lora_mm_id(w, x, ids); };
+    }
+    g.act_sim = dsv4_act_sim_mode(g);   // resolved once for the whole graph (throws on a bad LLAMA_DSV4_ACT_SIM)
+    g.fuse = dsv4_fuse_mode(g);
+    g.test_skip_ar = tp ? dsv4_test_skip_ar_resolved() : 0;   // throws when LLAMA_DSV4_TEST_SKIP_AR is set without LLAMA_DSV4_TEST_ONLY
+    res->dsv4_act_sim = dsv4_act_sim_name(g.act_sim);
+    // LLAMA_DSV4_DUMP_LAYERS is read here, once per graph build (never per token); unset = no extra work at all
+    const dsv4_dump_cfg dump_cfg = dsv4_dump_config_from_env();
+    res->dsv4_dump_dir = dump_cfg.dir;
+    // DSpark (Task 16A): LLAMA_DSV4_DSPARK_HIDDEN=1 exports the target layers' hidden rows (mean over the hc streams, concatenated, one row per OUTPUT row) as
+    // t_embd_raw (llama_get_embeddings_raw_ith); unset = no extra node. Needs a GGUF with the DSpark stages and no TP.
+    // Task 16D: the tap needs only the dspark KEYS of the GGUF (target layer ids), not the stage tensors: the production main GGUF has none (the stages live in a rank-0-only draft
+    // file), and under TP the tap is built on rank 0 alone: it is local arithmetic on the replicated hc streams (no collective), so the workers' graphs stay as they are.
+    const bool want_dspark = (!tp || tp->rank == 0) && hp.dsv4_dspark_n_target > 0 && hp.dsv4_dspark_block_size > 0
+        && getenv("LLAMA_DSV4_DSPARK_HIDDEN") && *getenv("LLAMA_DSV4_DSPARK_HIDDEN") == '1';
+    // Task 23A measurement: LLAMA_DSV4_EXPERT_LOG=1 makes rank 0 read every layer's expert ids back after each ubatch (llama-context.cpp logs
+    // DSV4_EXPERTS lines). It adds 43 small graph outputs and a read-back per ubatch, so it is for counting runs only, never for timing.
+    static const bool expert_log = getenv("LLAMA_DSV4_EXPERT_LOG") && *getenv("LLAMA_DSV4_EXPERT_LOG") == '1';
+    std::vector<std::pair<int, ggml_tensor *>> moe_idx;
+    if (expert_log && (!tp || tp->rank == 0)) {
+        g.moe_idx = &moe_idx;
+    }
+    std::vector<ggml_tensor *> layer_out, taps;
+    ggml_tensor * out_ids = build_inp_out_ids();
+    ggml_tensor * logits = build_dsv4_model_graph(g, res->t_inp_tokens, inpL, out_ids, st.data(), want_dspark ? &layer_out : nullptr,
+                                                  dump_cfg.on ? &dump_cfg : nullptr, dump_cfg.on ? &res->t_dsv4_dump : nullptr,
+                                                  want_dspark ? &taps : nullptr);
+    for (const auto & [il, ids] : moe_idx) {
+        res->t_moe_topk[il] = ids;   // marked as outputs by set_outputs(); read back in llama_context::process_ubatch
+    }
+    cb(logits, "result_output", -1);
+    res->t_logits = logits;
+    ggml_build_forward_expand(gf, logits);
+    if (want_dspark) {
+        ggml_tensor * hid = build_dsv4_dspark_hidden(g, layer_out, {}, &taps);
+        res->t_embd_raw = out_ids ? ggml_get_rows(ctx0, hid, out_ids) : hid;
+        res->t_dsv4_hid = hid;
+        cb(res->t_embd_raw, "result_embd_raw", -1);
+        ggml_build_forward_expand(gf, res->t_embd_raw);
+        ggml_build_forward_expand(gf, hid);
+    }
+}

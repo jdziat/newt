@@ -70,6 +70,9 @@ public:
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
 
+    // Forward to both base and swa caches.  See llama_kv_cache::set_pin_n_kv.
+    void set_pin_n_kv(bool pin) const;
+
 private:
     const llama_hparams & hparams;
 

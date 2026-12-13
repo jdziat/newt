@@ -64,6 +64,10 @@ add_library(${TARGET} STATIC
     debug.h
     download.cpp
     download.h
+    embed-eval.cpp
+    embed-eval.h
+    embed-train-data.cpp
+    embed-train-data.h
     http.h
     json-partial.cpp
     json-partial.h
@@ -81,8 +85,16 @@ add_library(${TARGET} STATIC
     peg-parser.h
     preset.cpp
     preset.h
+    prompt-enhancer.cpp
+    prompt-enhancer.h
     regex-partial.cpp
     regex-partial.h
+    s3-backup.cpp
+    s3-backup.h
+    s3-client.cpp
+    s3-client.h
+    s3-model-cache.cpp
+    s3-model-cache.h
     sampling.cpp
     sampling.h
     speculative.cpp
@@ -104,6 +116,7 @@ add_library(${TARGET} STATIC
     )
 
 target_include_directories(${TARGET} PUBLIC . ../vendor)
+target_include_directories(${TARGET} PRIVATE ../src)   # the checkpoint format (src/llama-ckpt.h, llama-hash.h) for the S3 backup
 target_compile_features   (${TARGET} PUBLIC cxx_std_17)
 
 if (BUILD_SHARED_LIBS)
@@ -162,4 +175,4 @@ if (LLAMA_LLGUIDANCE)
     set(LLAMA_COMMON_EXTRA_LIBS ${LLAMA_COMMON_EXTRA_LIBS} llguidance ${LLGUIDANCE_PLATFORM_LIBS})
 endif ()
 
-target_link_libraries(${TARGET} PRIVATE ${LLAMA_COMMON_EXTRA_LIBS} PUBLIC llama Threads::Threads)
+target_link_libraries(${TARGET} PRIVATE ${LLAMA_COMMON_EXTRA_LIBS} PUBLIC llama llama-mtp llama-eagle3 llama-medusa llama-dflash llama-deagle Threads::Threads)

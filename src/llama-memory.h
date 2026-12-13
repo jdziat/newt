@@ -102,12 +102,18 @@ struct llama_memory_i {
 
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
+    // Restore the prefix [0, p) of src into the EMPTY sequence dst (Task 28, the shared-prefix pool): like seq_cp(src, dst, 0, p) but it never aborts, it answers false with
+    // nothing changed when the memory cannot do it exactly (the default: any memory without an exact prefix restore). deepseek4: llama-memory-dsv4.h.
+    virtual bool seq_cp_prefix(llama_seq_id /*src*/, llama_seq_id /*dst*/, llama_pos /*p*/) { return false; }
     virtual void seq_keep(llama_seq_id seq_id) = 0;
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
+    // the lowest position p0 for which seq_rm(seq, p0, -1) is EXACT now (the state after p0 tokens is what a prefix of p0 tokens would give); every position at or above
+    // it works. 0 (the default) = any truncation is exact (an ordinary KV cache). deepseek4: hw - R (ring capacity beyond the window), see llama-memory-dsv4.h.
+    virtual llama_pos seq_min_truncate_pos(llama_seq_id /*seq_id*/) const { return 0; }
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
@@ -117,6 +123,14 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    //
+    // speculative decoding support
+    //
+
+    // returns true if the memory supports checkpoint-based rollback for speculative decoding
+    // (used by recurrent/hybrid models that can't do partial seq_rm)
+    virtual bool supports_checkpoint_rollback() const { return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

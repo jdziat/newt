@@ -3,9 +3,18 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-tp-ops.h"
+#include "llama-tp.h"
 
+#include <algorithm>
+#include <cmath>
+#include <functional>
 #include <map>
+#include <atomic>
+#include <cstring>
+#include <memory>
 #include <cassert>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 
@@ -430,6 +439,403 @@ llama_adapter_lora * llama_adapter_lora_init(llama_model * model, const char * p
     }
 
     return nullptr;
+}
+
+// qwen4exp tensors a default (target-less) LoRA must not cover: see the call site in llama_adapter_lora_create_impl
+bool llama_q4x_lora_default_skip(const std::string & name) {
+    return name.find(".indexer.") != std::string::npos || name.find("ple_conv1d") != std::string::npos ||
+           name.find(".ffn_gate_inp.") != std::string::npos || name.find("nextn") != std::string::npos;
+}
+
+bool llama_dsv4_lora_target_supported(const std::string & name) {
+    static const char * const ok[] = { ".attn_q_a.", ".attn_q_b.", ".attn_kv.", ".attn_o_b.", ".ffn_gate_shexp.", ".ffn_up_shexp.", ".ffn_down_shexp.", ".compressor.wkv.", ".compressor.wgate.", ".ffn_gate_exps.", ".ffn_up_exps.", ".ffn_down_exps." };
+    if (name.compare(0, 4, "blk.") != 0) {
+        return false;
+    }
+    for (const char * s : ok) {
+        if (name.find(s) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+llama_dsv4_lora_tp_kind llama_dsv4_lora_tp_kind_of(const std::string & name) {
+    // total on purpose: an unsupported target (an adapter the training gate refuses anyway) is "replicated" here
+    static const char * const col[] = { ".attn_q_b.", ".ffn_gate_shexp.", ".ffn_up_shexp.", ".ffn_gate_exps.", ".ffn_up_exps." };
+    static const char * const row[] = { ".attn_o_b.", ".ffn_down_shexp.", ".ffn_down_exps." };
+    for (const char * s : col) { if (name.find(s) != std::string::npos) { return LLAMA_DSV4_LORA_TP_COL; } }
+    for (const char * s : row) { if (name.find(s) != std::string::npos) { return LLAMA_DSV4_LORA_TP_ROW; } }
+    return LLAMA_DSV4_LORA_TP_REPLICATED;
+}
+
+
+// per_tensor_buft: every A / B pair goes into the buffer type its base tensor lives in (a layer-split model: the adapter of a layer sits on the layer's device,
+// so no LoRA input is a cross-device copy and the optimizer state of the pair lands on that device); buft is ignored then
+// dtype of the A / B tensors a NEW adapter is created with (training). F32 (default), BF16 or F16: a low precision adapter is stepped by GGML_OP_OPT_STEP_EX
+// (stochastic rounding or an F32 master copy, see docs/training-optimizers.md).
+static std::atomic<ggml_type> g_lora_train_dtype{GGML_TYPE_F32};
+
+void llama_adapter_lora_set_train_dtype(enum ggml_type type) {
+    if (type != GGML_TYPE_F32 && type != GGML_TYPE_BF16 && type != GGML_TYPE_F16) {
+        LLAMA_LOG_ERROR("%s: adapter dtype must be f32, bf16 or f16 (got %s); keeping %s\n", __func__, ggml_type_name(type), ggml_type_name(g_lora_train_dtype.load()));
+        return;
+    }
+    g_lora_train_dtype.store(type);
+}
+
+enum ggml_type llama_adapter_lora_get_train_dtype(void) {
+    return g_lora_train_dtype.load();
+}
+
+static void lora_tensor_set_f32(ggml_tensor * t, const std::vector<float> & data) {
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    if (t->type == GGML_TYPE_F32) {
+        memcpy(raw.data(), data.data(), raw.size());
+    } else if (t->type == GGML_TYPE_BF16) {
+        ggml_fp32_to_bf16_row(data.data(), (ggml_bf16_t *) raw.data(), (int64_t) data.size());
+    } else {
+        ggml_fp32_to_fp16_row(data.data(), (ggml_fp16_t *) raw.data(), (int64_t) data.size());
+    }
+    ggml_backend_tensor_set(t, raw.data(), 0, raw.size());
+}
+
+static llama_adapter_lora * llama_adapter_lora_create_impl(
+        llama_model * model,
+        int rank,
+        float alpha,
+        const char ** target_modules,
+        int n_target_modules,
+        ggml_backend_buffer_type_t buft,
+        bool per_tensor_buft) {
+    LLAMA_LOG_INFO("%s: creating lora adapter with rank=%d, alpha=%.1f\n", __func__, rank, alpha);
+
+    if (rank <= 0) {
+        LLAMA_LOG_ERROR("%s: rank must be positive, got %d\n", __func__, rank);
+        return nullptr;
+    }
+
+    llama_adapter_lora * adapter = new llama_adapter_lora();
+    adapter->alpha = (alpha <= 0.0f) ? (float) rank : alpha;
+
+    // Use provided buffer type, or fall back to CPU
+    ggml_backend_buffer_type_t alloc_buft = buft;
+    if (!alloc_buft) {
+        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!cpu_dev) {
+            LLAMA_LOG_ERROR("%s: no CPU backend found\n", __func__);
+            delete adapter;
+            return nullptr;
+        }
+        alloc_buft = ggml_backend_dev_buffer_type(cpu_dev);
+    }
+
+    // iterate all model tensors and find targets for LoRA
+    const auto & all_tensors = llama_internal_get_tensor_map(model);
+
+    // count matching tensors first so we can size the ggml context
+    std::vector<std::pair<std::string, ggml_tensor *>> targets;
+    for (const auto & it : all_tensors) {
+        const std::string & name = it.first;
+        ggml_tensor * tensor = it.second;
+
+        // only target 2D weight tensors (linear layers)
+        if (ggml_n_dims(tensor) < 2) {
+            continue;
+        }
+
+        if (target_modules == nullptr || n_target_modules <= 0) {
+            // deepseek4: its graph hooks a fixed set of projections, anything else would be an adapter that does nothing
+            if (model->arch == LLM_ARCH_DEEPSEEK4) {
+                if (!llama_dsv4_lora_target_supported(name)) {
+                    continue;
+                }
+                targets.push_back({name, tensor});
+                continue;
+            }
+            // granitemoe: the router is opt-in (--lora-targets ffn_gate_inp). An adapter on it shifts the discrete top-k choice, which the finite-difference view of the loss does
+            // not see through; the default set is the attention, the routed experts and the shared expert (tests/test-granitemoe-train.cpp)
+            if (model->arch == LLM_ARCH_GRANITE_MOE && name.find("ffn_gate_inp") != std::string::npos) {
+                continue;
+            }
+            // qwen4exp: the QSA indexer only chooses which blocks are attended (a fixed, non-differentiable selection, the reference's definition) and the PLE conv kernel is a plain
+            // elementwise weight: neither runs through a LoRA hook, so an adapter on them would train nothing. The router is opt-in as for granitemoe, the NextN head is not
+            // part of the trunk's training graph.
+            if (model->arch == LLM_ARCH_QWEN4EXP && llama_q4x_lora_default_skip(name)) {
+                continue;
+            }
+            // default: all linear layers -- tensors with ne[1] > 1 that have "weight" but not "norm" or "embd"
+            if (tensor->ne[1] <= 1) {
+                continue;
+            }
+            if (name.find("weight") == std::string::npos) {
+                continue;
+            }
+            if (name.find("norm") != std::string::npos) {
+                continue;
+            }
+            if (name.find("embd") != std::string::npos) {
+                continue;
+            }
+        } else {
+            // check if tensor name matches any target module pattern
+            bool matched = false;
+            for (int i = 0; i < n_target_modules; i++) {
+                if (name.find(target_modules[i]) != std::string::npos) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                continue;
+            }
+        }
+
+        targets.push_back({name, tensor});
+    }
+
+    if (targets.empty()) {
+        LLAMA_LOG_WARN("%s: no matching tensors found for LoRA\n", __func__);
+        delete adapter;
+        return nullptr;
+    }
+
+    // one ggml context + buffer per buffer type (a single one unless per_tensor_buft spreads the pairs over several devices)
+    std::map<ggml_backend_buffer_type_t, std::vector<size_t>> by_buft;   // buft -> indices into targets
+    for (size_t i = 0; i < targets.size(); ++i) {
+        ggml_backend_buffer_type_t bt = alloc_buft;
+        if (per_tensor_buft) {
+            ggml_tensor * base = targets[i].second;
+            ggml_backend_buffer_t bb = base->view_src ? base->view_src->buffer : base->buffer;
+            if (bb) {
+                bt = ggml_backend_buffer_get_type(bb);
+                // a host-pointer buffer (CPU, mmap, host-pinned) takes the plain CPU type: LoRA tensors are written through ggml_backend_tensor_set
+                if (ggml_backend_buft_is_host(bt)) {
+                    bt = alloc_buft;
+                }
+            }
+        }
+        by_buft[bt].push_back(i);
+    }
+
+    for (const auto & grp : by_buft) {
+        // 2 tensors per target: A and B
+        ggml_init_params params = {
+            /*.mem_size   =*/ grp.second.size() * 2 * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate ggml context for LoRA tensors\n", __func__);
+            delete adapter;
+            return nullptr;
+        }
+        adapter->ctxs.emplace_back(ctx);
+
+        // create A/B tensor pairs
+        for (size_t ti : grp.second) {
+            const std::string & name = targets[ti].first;
+            ggml_tensor * base_tensor = targets[ti].second;
+
+            // A shape: [ne[0], rank] -- matches model weight input dim
+            ggml_tensor * tensor_a = ggml_new_tensor_2d(ctx, g_lora_train_dtype.load(), base_tensor->ne[0], rank);
+            std::string name_a = name + ".lora_a";
+            ggml_set_name(tensor_a, name_a.c_str());
+
+            // B shape: [rank, ne[1]] -- matches model weight output dim
+            ggml_tensor * tensor_b = ggml_new_tensor_2d(ctx, g_lora_train_dtype.load(), rank, base_tensor->ne[1]);
+            std::string name_b = name + ".lora_b";
+            ggml_set_name(tensor_b, name_b.c_str());
+
+            adapter->ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
+        }
+
+        // allocate tensors on the group's buffer type
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, grp.first);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for LoRA tensors\n", __func__);
+            delete adapter;
+            return nullptr;
+        }
+        adapter->bufs.emplace_back(buf);
+    }
+
+    // initialize tensor data: A with Kaiming uniform, B with zeros
+    {
+        std::mt19937 rng(42); // fixed seed for reproducibility
+        const float bound = 1.0f / sqrtf((float) rank);
+        std::uniform_real_distribution<float> dist(-bound, bound);
+        // Tensor-parallel DeepSeek V4: one stream shared by all tensors would hand a REPLICATED A a different draw sequence on each rank (the A of a row-parallel target has a
+        // different number of elements per rank, which shifts every later draw), and the replicas must start bit-identical. Every A gets its own stream seeded by the tensor name; the
+        // A of a row-parallel target is a SLICE and its stream also folds in the rank (each rank draws its own slice). Without TP the original single stream is kept.
+        const bool tp_seeded = model->arch == LLM_ARCH_DEEPSEEK4 && model->tp_state && model->tp_state->active();
+
+        for (const auto & it : adapter->ab_map) {
+            ggml_tensor * a = it.second.a;
+            ggml_tensor * b = it.second.b;
+            if (tp_seeded) {
+                const bool slice = llama_dsv4_lora_tp_kind_of(it.first) == LLAMA_DSV4_LORA_TP_ROW;
+                // LLAMA_LORA_INIT_SEED=N (the same on every rank) draws a different, still replica-identical A; unset or 0 keeps the historical streams
+                static const uint32_t init_seed = []() { const char * e = getenv("LLAMA_LORA_INIT_SEED"); return e ? (uint32_t) strtoul(e, nullptr, 10) : 0u; }();
+                rng.seed((uint32_t) (std::hash<std::string>()(it.first) ^ (slice ? 0x9E3779B9u * (uint32_t) (model->tp_state->rank + 1) : 0u) ^ (init_seed * 0x85EBCA6Bu)));
+            }
+
+            // initialize A with Kaiming uniform
+            {
+                const size_t n_elem = ggml_nelements(a);
+                std::vector<float> data(n_elem);
+                for (size_t i = 0; i < n_elem; i++) {
+                    data[i] = dist(rng);
+                }
+                lora_tensor_set_f32(a, data);
+            }
+
+            // initialize B with zeros
+            {
+                const size_t n_elem = ggml_nelements(b);
+                std::vector<float> data(n_elem, 0.0f);
+                lora_tensor_set_f32(b, data);
+            }
+        }
+    }
+
+    // register adapter with model
+    model->loras.insert(adapter);
+
+    LLAMA_LOG_INFO("%s: created %zu LoRA pairs (rank=%d, alpha=%.1f)\n",
+            __func__, adapter->ab_map.size(), rank, adapter->alpha);
+
+    return adapter;
+}
+
+llama_adapter_lora * llama_adapter_lora_create(
+        llama_model * model,
+        int rank,
+        float alpha,
+        const char ** target_modules,
+        int n_target_modules,
+        ggml_backend_buffer_type_t buft) {
+    return llama_adapter_lora_create_impl(model, rank, alpha, target_modules, n_target_modules, buft, false);
+}
+
+uint32_t llama_adapter_lora_crc32c(const llama_adapter_lora * adapter) {
+    std::vector<std::string> names;
+    for (const auto & kv : adapter->ab_map) {
+        names.push_back(kv.first);
+    }
+    std::sort(names.begin(), names.end());
+    uint32_t crc = 0;
+    std::vector<uint8_t> buf;
+    for (const auto & n : names) {
+        const auto & w = adapter->ab_map.at(n);
+        for (const ggml_tensor * t : { w.a, w.b }) {
+            buf.resize(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, buf.data(), 0, buf.size());
+            crc = tp_crc32c(crc, buf.data(), buf.size());
+        }
+    }
+    return crc;
+}
+
+llama_adapter_lora * llama_adapter_lora_create_on_devices(
+        llama_model * model,
+        int rank,
+        float alpha,
+        const char ** target_modules,
+        int n_target_modules) {
+    return llama_adapter_lora_create_impl(model, rank, alpha, target_modules, n_target_modules, nullptr, true);
+}
+
+bool llama_adapter_lora_save(
+        const llama_adapter_lora * adapter,
+        const llama_model * model,
+        const char * path) {
+    if (!adapter || !model || !path) {
+        LLAMA_LOG_ERROR("%s: invalid arguments\n", __func__);
+        return false;
+    }
+
+    LLAMA_LOG_INFO("%s: saving lora adapter to '%s' ...\n", __func__, path);
+
+    // create GGUF context
+    gguf_context * ctx_gguf = gguf_init_empty();
+    if (!ctx_gguf) {
+        LLAMA_LOG_ERROR("%s: failed to create GGUF context\n", __func__);
+        return false;
+    }
+
+    // add required metadata for loading
+    gguf_set_val_str(ctx_gguf, "general.type", "adapter");
+    gguf_set_val_str(ctx_gguf, "general.architecture", model->arch_name().c_str());
+    gguf_set_val_str(ctx_gguf, "adapter.type", "lora");
+    gguf_set_val_f32(ctx_gguf, "adapter.lora.alpha", adapter->alpha);
+
+    // create a ggml context for tensor metadata (no_alloc -- tensors already have data)
+    const size_t n_tensors = adapter->ab_map.size() * 2;
+    ggml_init_params params = {
+        /*.mem_size   =*/ n_tensors * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        LLAMA_LOG_ERROR("%s: failed to allocate ggml context\n", __func__);
+        gguf_free(ctx_gguf);
+        return false;
+    }
+
+    // add tensors and their data
+    std::vector<std::vector<uint8_t>> tensor_data_bufs;
+    tensor_data_bufs.reserve(n_tensors);
+
+    for (const auto & it : adapter->ab_map) {
+        const std::string & base_name = it.first;
+        const llama_adapter_lora_weight & w = it.second;
+
+        // process both A and B tensors
+        ggml_tensor * tensors[2] = { w.a, w.b };
+        const char * suffixes[2] = { ".lora_a", ".lora_b" };
+
+        for (int i = 0; i < 2; i++) {
+            ggml_tensor * src = tensors[i];
+            if (!src) {
+                LLAMA_LOG_ERROR("%s: missing lora_%c tensor for '%s'\n", __func__, (i == 0 ? 'a' : 'b'), base_name.c_str());
+                ggml_free(ctx);
+                gguf_free(ctx_gguf);
+                return false;
+            }
+
+            // create a tensor in our context with the proper name
+            ggml_tensor * t = ggml_dup_tensor(ctx, src);
+            std::string tensor_name = base_name + suffixes[i];
+            ggml_set_name(t, tensor_name.c_str());
+
+            // read tensor data from backend
+            const size_t nbytes = ggml_nbytes(src);
+            tensor_data_bufs.emplace_back(nbytes);
+            ggml_backend_tensor_get(src, tensor_data_bufs.back().data(), 0, nbytes);
+
+            // add tensor to GGUF and set its data
+            gguf_add_tensor(ctx_gguf, t);
+            gguf_set_tensor_data(ctx_gguf, tensor_name.c_str(), tensor_data_bufs.back().data());
+        }
+    }
+
+    // write GGUF file
+    bool ok = gguf_write_to_file(ctx_gguf, path, false);
+
+    // cleanup
+    ggml_free(ctx);
+    gguf_free(ctx_gguf);
+
+    if (ok) {
+        LLAMA_LOG_INFO("%s: saved %zu LoRA tensors to '%s'\n", __func__, n_tensors, path);
+    } else {
+        LLAMA_LOG_ERROR("%s: failed to write GGUF file '%s'\n", __func__, path);
+    }
+
+    return ok;
 }
 
 int32_t llama_adapter_meta_val_str(const llama_adapter_lora * adapter, const char * key, char * buf, size_t buf_size) {

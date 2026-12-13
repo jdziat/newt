@@ -62,6 +62,29 @@ inline common_peg_arena build_chat_peg_native_parser(const std::function<common_
     return builder.build();
 }
 
+// Gemma-4 reuses the native builder's TOOL_OPEN/TOOL_NAME/TOOL_ARGS combinators.
+// The only difference vs the native format is the argument dialect (the <|"|>
+// delimited body), which the gemma4 mapper converts to JSON. See
+// common_chat_peg_gemma4_mapper::map below.
+class common_chat_peg_gemma4_builder : public common_chat_peg_native_builder {};
+
+class common_chat_peg_gemma4_mapper : public common_chat_peg_mapper {
+    common_chat_tool_call * current_tool = nullptr;
+    bool message_is_partial = false;
+
+  public:
+    common_chat_peg_gemma4_mapper(common_chat_msg & msg, bool is_partial = false)
+        : common_chat_peg_mapper(msg), message_is_partial(is_partial) {}
+
+    void map(const common_peg_ast_node & node) override;
+};
+
+inline common_peg_arena build_chat_peg_gemma4_parser(const std::function<common_peg_parser(common_chat_peg_gemma4_builder & builder)> & fn) {
+    common_chat_peg_gemma4_builder builder;
+    builder.set_root(fn(builder));
+    return builder.build();
+}
+
 class common_chat_peg_constructed_builder : public common_chat_peg_builder {
   public:
     static constexpr const char * TOOL = "tool";

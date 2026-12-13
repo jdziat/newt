@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-dsv4-dump.h"
 
 #include <cstdint>
 #include <vector>
@@ -11,12 +12,14 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <unordered_map>
 
 struct ggml_cgraph;
 struct ggml_context;
 struct ggml_tensor;
 
 struct llama_cparams;
+struct llama_layer;
 
 struct llama_memory_context_i;
 
@@ -70,6 +73,10 @@ struct llama_cross {
 
     // needed to construct the cross-attention mask in the decoder
     std::vector<std::set<llama_seq_id>> seq_ids_enc;
+
+    // not cross-attention: the per-token hidden input [n_embd * n_tokens] of a draft head (GLM-5.3 MTP), set by
+    // llama_set_input_hidden() for the next decode (llm_graph_input_hidden)
+    std::vector<float> v_hidden;
 };
 
 struct llm_graph_params;
@@ -117,6 +124,21 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
 
     const int64_t n_embd = 0;
+};
+
+// per-token hidden state fed to a draft head next to the token ids (GLM-5.3 MTP: the main model's last hidden), F32 [n_embd, n_tokens]
+class llm_graph_input_hidden : public llm_graph_input_i {
+public:
+    llm_graph_input_hidden(const llama_cross * cross) : cross(cross) {}
+    virtual ~llm_graph_input_hidden() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * hidden = nullptr; // F32 [n_embd, n_tokens]
+
+    const llama_cross * cross;
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -433,6 +455,34 @@ public:
     const llama_memory_hybrid_context * mctx;
 };
 
+class llm_graph_input_mem_hybrid_k : public llm_graph_input_i {
+public:
+    llm_graph_input_mem_hybrid_k(
+            const llama_cparams & cparams,
+            std::unique_ptr<llm_graph_input_attn_k> inp_attn,
+            std::unique_ptr<llm_graph_input_rs>      inp_rs,
+            const llama_memory_hybrid_context *      mctx) :
+        inp_attn(std::move(inp_attn)),
+        inp_rs(std::move(inp_rs)),
+        cparams(cparams),
+        mctx(mctx) { }
+    virtual ~llm_graph_input_mem_hybrid_k() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    std::unique_ptr<llm_graph_input_attn_k> inp_attn;
+    std::unique_ptr<llm_graph_input_rs>      inp_rs;
+
+    llm_graph_input_attn_k * get_attn() const { return inp_attn.get(); }
+    llm_graph_input_rs      * get_recr() const { return inp_rs.get(); }
+
+    const llama_cparams cparams;
+
+    const llama_memory_hybrid_context * mctx;
+};
+
 class llm_graph_input_mem_hybrid_iswa : public llm_graph_input_i {
 public:
     llm_graph_input_mem_hybrid_iswa(
@@ -488,6 +538,27 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// LittleBit (docs/littlebit/format.md): a linear stored as binary factors instead of a dense matrix. One path is
+// W = diag(h) U_sign diag(l) V_sign^T diag(g); a layer with a residual path has a second one that is summed.
+struct llama_littlebit_path {
+    struct ggml_tensor * u = nullptr; // I8 [ceil(r/8), d_out], packed signs
+    struct ggml_tensor * v = nullptr; // I8 [ceil(r/8), d_in]
+    struct ggml_tensor * h = nullptr; // F16 [d_out]
+    struct ggml_tensor * g = nullptr; // F16 [d_in]
+    struct ggml_tensor * l = nullptr; // F16 [r]
+};
+
+struct llama_littlebit_linear {
+    llama_littlebit_path primary;
+    llama_littlebit_path residual; // residual.u == nullptr when the layer has no residual path
+    llama_littlebit_path shared;   // optional cross-expert shared 2D basis (BitsMoE/MoE-SVD; shared.u == nullptr if absent)
+    struct ggml_tensor * shared_alpha = nullptr; // optional per-expert scalar gate [n_expert] for shared basis
+    int act_bits = 16;                  // activation precision (GGUF key littlebit.act_bits; 16: none), plain linears only
+};
+
+// weight tensor as the layer structs hold it (a shape-only placeholder, never allocated) -> its factors
+using llama_littlebit_map = std::unordered_map<const struct ggml_tensor *, llama_littlebit_linear>;
+
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -505,6 +576,10 @@ struct llm_graph_params {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
+
+    const std::vector<llama_layer> * layers = nullptr; // for sketch attention weights
+
+    const llama_littlebit_map * littlebit = nullptr; // null or empty: every linear is dense
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -529,6 +604,12 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // ZeRO stage 3: the optimizer context whose parameter shards the trainable adapter tensors are read through (ggml_opt_zero_param); null = read them directly
+    struct ggml_opt_context * zero3_opt = nullptr;
+    // base-weight ZeRO stage 3 (full fine-tune): the model whose trainable weight slots are replaced by their gather nodes for the lifetime of the graph context (null = the
+    // base weights are read directly). Needs zero3_opt. The model is modified in place and restored by ~llm_graph_context, under one process-wide lock.
+    struct llama_model * zero3_base_model = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -547,7 +628,7 @@ struct llm_graph_params {
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
         if (can_reuse_ubatch && ubatch.equal_seqs()) {
-            if (!ubatch.data) {
+            if (!ubatch.data || !other.ubatch.data) {
                 // if the old ubatch does not own it's data, then we cannot guarantee that it is still alive, and
                 //   therefore we cannot perform the sequence id check. normally should never happen
                 can_reuse_ubatch = false;
@@ -585,8 +666,9 @@ struct llm_graph_params {
         }
 
         return
-            cparams.embeddings  == other.cparams.embeddings  &&
-            cparams.causal_attn == other.cparams.causal_attn &&
+            cparams.embeddings      == other.cparams.embeddings      &&
+            cparams.causal_attn     == other.cparams.causal_attn     &&
+            cparams.skip_ffn_above  == other.cparams.skip_ffn_above  &&
             arch  == other.arch  &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -604,6 +686,7 @@ public:
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
     ggml_tensor * get_embd()        const { return t_embd; }
+    ggml_tensor * get_embd_raw()    const { return t_embd_raw; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
 
     ggml_cgraph  * get_gf()  const { return gf; }
@@ -632,12 +715,39 @@ public:
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
+    ggml_tensor * t_embd_raw    = nullptr; // pre-norm hidden state (before output_norm), used by MTP
+    ggml_tensor * t_dsv4_hid    = nullptr; // deepseek4 DSpark tap over EVERY ubatch row [n_target * n_embd, n_tokens] (host ring, llama_dsv4_hidden_row)
     ggml_tensor * t_embd_pooled = nullptr;
 
     std::map<llama_seq_id, ggml_tensor*> t_sampled_logits;
     std::map<llama_seq_id, ggml_tensor*> t_candidates;
     std::map<llama_seq_id, ggml_tensor*> t_sampled;
     std::map<llama_seq_id, ggml_tensor*> t_sampled_probs;
+
+    // MoE expert tracking: layer index -> selected_experts tensor [n_expert_used, n_tokens] I32
+    std::map<int, ggml_tensor*> t_moe_topk;
+
+    // Shortcut head hidden states: head_index → [n_embd, n_outputs] tensor.
+    // Always populated for every loaded shortcut head.
+    std::map<int, ggml_tensor*> t_shortcut_hidden;
+
+    // Shortcut head logits: head_index → [n_vocab, n_outputs] tensor.
+    // Only populated for the primary head (lm_head computed).
+    std::map<int, ggml_tensor*> t_shortcut_logits;
+
+    // In-graph shortcut predictions (primary head only):
+    // argmax token [n_outputs] I32, Herfindahl confidence [1, n_outputs] F32.
+    std::map<int, ggml_tensor*> t_shortcut_token;
+    std::map<int, ggml_tensor*> t_shortcut_confidence;
+
+    // EAGLE3: layer output tensors for intermediate hidden state extraction
+    // layer_idx -> l_out tensor [n_embd, n_tokens]
+    std::map<int32_t, ggml_tensor*> t_layer_outputs;
+
+    // deepseek4 debug dump (LLAMA_DSV4_DUMP_LAYERS, src/llama-dsv4-dump.h): graph outputs read after compute, and the target directory
+    std::vector<dsv4_dump_tensor> t_dsv4_dump;
+    std::string dsv4_dump_dir;
+    std::string dsv4_act_sim;   // the resolved activation-simulation mode the graph was built with (dump manifest)
 
     std::vector<llm_graph_input_ptr> inputs;
 
@@ -671,6 +781,10 @@ using llm_graph_get_rows_fn = std::function<ggml_tensor * (ggml_context *, ggml_
 
 struct llm_graph_context {
     const llm_arch arch;
+
+    // expert parallelism (src/llama-ep.h): set by an architecture builder that supports it (qwen4exp) to the model's EP state; build_moe_ffn then sends the (token, slot) rows
+    // to the ranks that own their experts. Null (the default): the plain single-process MoE block.
+    struct ep_state * ep = nullptr;
 
     const llama_hparams & hparams;
     const llama_cparams & cparams;
@@ -714,6 +828,19 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
 
+    const std::vector<llama_layer> * layers; // for sketch attention weights
+
+    const llama_littlebit_map * littlebit; // see llm_graph_params::littlebit
+
+    struct ggml_opt_context * zero3_opt; // see llm_graph_params::zero3_opt
+    // the tensor a trainable adapter factor is read through: itself, or (ZeRO stage 3) the gathered full tensor of its shard
+    ggml_tensor * lora_w(ggml_tensor * t) const;
+
+    // base-weight ZeRO-3: slots of the model replaced by gather nodes, with the tensor each held before (restored by the destructor)
+    std::vector<std::pair<struct ggml_tensor **, struct ggml_tensor *>> zero3_base_saved;
+    bool zero3_base_locked = false;
+    void zero3_base_swap(struct llama_model * model);
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;
@@ -724,7 +851,7 @@ struct llm_graph_context {
     ggml_cgraph  * gf   = nullptr;
 
     llm_graph_context(const llm_graph_params & params);
-    virtual ~llm_graph_context() = default;
+    virtual ~llm_graph_context();
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
 
@@ -736,7 +863,19 @@ struct llm_graph_context {
              ggml_tensor * cur,
                      int   il) const;
 
+    // y = W x for a LittleBit expert stack: ggml_littlebit_mul_mat_id per path, residual path added
+    ggml_tensor * build_littlebit_mm_id(
+            const llama_littlebit_linear & lb,
+            ggml_tensor * cur,
+            ggml_tensor * ids) const;
+
+    // y = W x for a LittleBit linear: ggml_littlebit_mul_mat per path, residual path added
+    ggml_tensor * build_littlebit_mm(
+            const llama_littlebit_linear & lb,
+            ggml_tensor * cur) const;
+
     // do mat_mul, while optionally apply lora
+
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur) const;
@@ -960,6 +1099,7 @@ struct llm_graph_context {
     //
 
     llm_graph_input_mem_hybrid * build_inp_mem_hybrid() const;
+    llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
 
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
 

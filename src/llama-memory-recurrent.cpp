@@ -23,7 +23,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                      bool   offload,
                  uint32_t   mem_size,
                  uint32_t   n_seq_max,
-    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max) {
+    const layer_filter_cb & filter,
+                 uint32_t   n_spec) : hparams(model.hparams), n_seq_max(n_seq_max), n_spec(n_spec) {
     const int32_t n_layer = hparams.n_layer;
 
     head = 0;
@@ -91,8 +92,9 @@ llama_memory_recurrent::llama_memory_recurrent(
             throw std::runtime_error("failed to create ggml context for rs cache");
         }
 
-        ggml_tensor * r = ggml_new_tensor_1d(ctx, type_r, hparams.n_embd_r()*mem_size);
-        ggml_tensor * s = ggml_new_tensor_1d(ctx, type_s, hparams.n_embd_s()*mem_size);
+        // n_spec snapshot rows follow the mem_size cell rows (see get_n_spec)
+        ggml_tensor * r = ggml_new_tensor_1d(ctx, type_r, hparams.n_embd_r()*(mem_size + n_spec));
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, type_s, hparams.n_embd_s()*(mem_size + n_spec));
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
@@ -131,6 +133,7 @@ void llama_memory_recurrent::clear(bool data) {
 
     head = 0;
     used = 0;
+    spec = {};
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
@@ -160,9 +163,18 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     if (0 <= seq_id) {
         int32_t & tail_id = cells[seq_id].tail;
         if (tail_id >= 0) {
-            const auto & cell = cells[tail_id];
+            auto & cell = cells[tail_id];
             // partial intersection is invalid if it includes the final pos
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
+                // ... unless the state after token p0 - 1 is in a snapshot row of the last ubatch (speculative rollback)
+                const llama_pos keep = p0 - 1;
+                if (spec.valid && spec.cell == tail_id && cell.seq_id.size() == 1 &&
+                        cell.pos == spec.pos0 + (llama_pos) spec.n - 1 && keep >= spec.pos0 && keep < cell.pos) {
+                    cell.pos = keep;
+                    cell.src = (int32_t) size + (keep - spec.pos0); // gathered by the next graph (s_copy)
+                    spec.valid = false;
+                    return true;
+                }
                 //printf("[DEBUG] inside `llama_memory_recurrent::seq_rm`: partial intersection is invalid, so returning false\n");
                 return false;
             }
@@ -431,6 +443,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     auto org_cells = cells;
     auto org_used = used;
     auto org_head = head;
+    auto org_spec = spec;
 
     bool success = true;
 
@@ -445,6 +458,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     cells = std::move(org_cells);
     used = org_used;
     head = org_head;
+    spec = org_spec;
 
     return success;
 }
@@ -624,7 +638,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         std::vector<int32_t> refcounts(size, 0);
         for (size_t i = 0; i < size; ++i) {
             const int32_t src = cells[i].src;
-            if (src >= 0) {
+            if (src >= 0 && src < (int32_t) size) { // src >= size: a speculative snapshot row (see seq_rm)
                 refcounts[src] += 1;
             }
         }
@@ -648,6 +662,16 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             }
             cells[i].src = i; // avoid moving or clearing twice
         }
+    }
+
+    // speculative snapshot rows: the graph of this ubatch writes them iff spec_rows_active (one sequence, one cell)
+    if (spec_rows_active(ubatch)) {
+        spec.valid = true;
+        spec.cell  = min;
+        spec.pos0  = ubatch.pos[0];
+        spec.n     = n_seq_tokens;
+    } else {
+        spec.valid = false;
     }
 
     // allow getting the range of used cells, from head to head + n
@@ -700,6 +724,9 @@ size_t llama_memory_recurrent::size_s_bytes() const {
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
+
+    // the cell rows must hold the state (a pending speculative rollback redirects to a snapshot row)
+    const_cast<llama_memory_recurrent *>(this)->spec_materialize();
 
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     uint32_t cell_count = 0;
@@ -757,6 +784,10 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         }
         throw std::runtime_error("failed to restore kv cache");
     }
+
+    // a restore replaces the state: a snapshot-row redirect (spec.cell / pos0) left by the pre-restore last ubatch, or re-armed by find_slot while the
+    // restored cells were allocated above, must not survive, or a later seq_rm could pick a snapshot row that does not hold the restored state
+    spec = {};
 }
 
 void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
@@ -1152,6 +1183,15 @@ uint32_t llama_memory_recurrent_context::get_size() const {
     return mem->size;
 }
 
+uint32_t llama_memory_recurrent_context::get_n_spec() const {
+    return mem->get_n_spec();
+}
+
+bool llama_memory_recurrent_context::spec_rows_active(const llama_ubatch & ubatch) const {
+    // reserve graphs (is_full) use the worst-case decode shape and must not write snapshots
+    return !is_full && mem->spec_rows_active(ubatch);
+}
+
 ggml_tensor * llama_memory_recurrent_context::get_r_l(int32_t il) const {
     return mem->r_l[il];
 }
@@ -1162,4 +1202,122 @@ ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
     return  mem->cells[i + mem->head].src0;
+}
+
+//
+// speculative decoding: snapshot rows (rollback without re-decode)
+//
+
+void llama_memory_recurrent::spec_materialize() {
+    if (n_spec == 0) {
+        return;
+    }
+    std::vector<uint8_t> buf;
+    for (uint32_t i = 0; i < size; ++i) {
+        auto & cell = cells[i];
+        if (cell.src < (int32_t) size) {
+            continue;
+        }
+        const int32_t row = cell.src;
+        for (size_t il = 0; il < r_l.size(); ++il) {
+            for (ggml_tensor * t : { r_l[il], s_l[il] }) {
+                if (t == nullptr) {
+                    continue;
+                }
+                const size_t row_size = ggml_row_size(t->type, t == r_l[il] ? hparams.n_embd_r() : hparams.n_embd_s());
+                buf.resize(row_size);
+                ggml_backend_tensor_get(t, buf.data(), (size_t) row * row_size, row_size);
+                ggml_backend_tensor_set(t, buf.data(), (size_t) i * row_size, row_size);
+            }
+        }
+        cell.src  = i;
+        cell.src0 = i;
+    }
+}
+
+//
+// speculative decoding: checkpoint/restore
+//
+
+llama_memory_recurrent::state_checkpoint
+llama_memory_recurrent::checkpoint_cell(llama_seq_id seq_id) const {
+    const_cast<llama_memory_recurrent *>(this)->spec_materialize();
+
+    state_checkpoint cp;
+
+    // find the cell for this sequence
+    if (seq_id < 0 || seq_id >= (int64_t) cells.size()) {
+        LLAMA_LOG_WARN("%s: invalid seq_id %d\n", __func__, seq_id);
+        return cp;
+    }
+
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id < 0) {
+        LLAMA_LOG_WARN("%s: seq_id %d has no active cell\n", __func__, seq_id);
+        return cp;
+    }
+
+    const auto & cell = cells[tail_id];
+    cp.cell_id = tail_id;
+    cp.pos     = cell.pos;
+    cp.seq_ids = cell.seq_id;
+
+    const uint32_t n_layer = hparams.n_layer;
+    cp.r_data.resize(n_layer);
+    cp.s_data.resize(n_layer);
+
+    for (uint32_t il = 0; il < n_layer; il++) {
+        if (r_l[il] == nullptr) {
+            continue;
+        }
+
+        // R tensor: row at cell_id
+        const size_t r_row_size = ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+        cp.r_data[il].resize(r_row_size);
+        ggml_backend_tensor_get(r_l[il], cp.r_data[il].data(), tail_id * r_row_size, r_row_size);
+
+        // S tensor: row at cell_id
+        const size_t s_row_size = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+        cp.s_data[il].resize(s_row_size);
+        ggml_backend_tensor_get(s_l[il], cp.s_data[il].data(), tail_id * s_row_size, s_row_size);
+    }
+
+    return cp;
+}
+
+void llama_memory_recurrent::restore_cell(const state_checkpoint & cp) {
+    if (cp.cell_id < 0 || cp.cell_id >= (int32_t) cells.size()) {
+        LLAMA_LOG_ERROR("%s: invalid checkpoint cell_id %d\n", __func__, cp.cell_id);
+        return;
+    }
+
+    // restore cell metadata
+    auto & cell = cells[cp.cell_id];
+    cell.pos    = cp.pos;
+    cell.seq_id = cp.seq_ids;
+    cell.src    = cp.cell_id; // mark as self-sourced (state is valid in-place)
+    cell.src0   = cp.cell_id;
+
+    // restore tail pointers for all seq_ids in this cell
+    for (const auto & sid : cp.seq_ids) {
+        if (sid >= 0 && sid < (int64_t) cells.size()) {
+            cells[sid].tail = cp.cell_id;
+        }
+    }
+
+    const uint32_t n_layer = hparams.n_layer;
+
+    for (uint32_t il = 0; il < n_layer; il++) {
+        if (r_l[il] == nullptr || cp.r_data[il].empty()) {
+            continue;
+        }
+
+        // R tensor
+        const size_t r_row_size = ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+        ggml_backend_tensor_set(r_l[il], cp.r_data[il].data(), cp.cell_id * r_row_size, r_row_size);
+
+        // S tensor
+        const size_t s_row_size = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+        ggml_backend_tensor_set(s_l[il], cp.s_data[il].data(), cp.cell_id * s_row_size, s_row_size);
+    }
 }

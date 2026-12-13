@@ -133,6 +133,9 @@ enum common_chat_format {
     COMMON_CHAT_FORMAT_XIAOMI_MIMO,
     COMMON_CHAT_FORMAT_SOLAR_OPEN,
     COMMON_CHAT_FORMAT_EXAONE_MOE,
+    COMMON_CHAT_FORMAT_GEMMA4,
+    COMMON_CHAT_FORMAT_DEEPSEEK_V4, // DSML tool calls (<｜DSML｜tool_calls>), parsed by common_chat_parse_deepseek_v4
+    COMMON_CHAT_FORMAT_QWEN4_XML,   // Qwen4-35B-A3B: Qwen3-Coder XML calls with exact parameter text (no trimming), typed by the tool schemas
 
     // These are intended to be parsed by the PEG parser
     COMMON_CHAT_FORMAT_PEG_SIMPLE,
@@ -172,6 +175,11 @@ struct common_chat_params {
     std::string                         parser;
 };
 
+// function name -> parameter name -> JSON-schema type of the parameter ("string", "integer", ...), for the parameters whose type can be
+// inferred like Qwen4's reference parser does (qwen4_detector._schema_type: type, type list, anyOf / oneOf, properties, items, enum)
+using common_chat_arg_types = std::map<std::string, std::map<std::string, std::string>>;
+common_chat_arg_types common_chat_arg_types_from_tools(const nlohmann::ordered_json & tools);
+
 // per-message parsing syntax
 // should be derived from common_chat_params
 struct common_chat_parser_params {
@@ -181,6 +189,9 @@ struct common_chat_parser_params {
     bool                     reasoning_in_content  = false;
     bool                     thinking_forced_open  = false;
     bool                     parse_tool_calls      = true;
+    // XML tool-call formats: how to read each argument (a "string" parameter keeps its text, "integer" turns digits into a number, ...).
+    // Empty = every value that is valid JSON is decoded (the behaviour without tool schemas)
+    common_chat_arg_types    arg_types             = {};
     common_peg_arena         parser                = {};
     common_chat_parser_params() = default;
     common_chat_parser_params(const common_chat_params & chat_params) {
@@ -240,6 +251,8 @@ bool common_chat_templates_support_enable_thinking(const common_chat_templates *
 
 // Parses a JSON array of messages in OpenAI's chat completion API format.
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const nlohmann::ordered_json & messages);
+
+// DEPRECATED: only used in tests
 nlohmann::ordered_json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msgs, bool concat_typed_text = false);
 
 std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const nlohmann::ordered_json & tools);

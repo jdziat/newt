@@ -2,8 +2,12 @@
 
 #include "ggml.h" // ggml_op
 
+#include <cstdint>
 #include <string>
 #include <set>
+#include <vector>
+
+struct gguf_context;
 
 //
 // gguf constants (sync with gguf.py)
@@ -41,6 +45,8 @@ enum llm_arch {
     LLM_ARCH_QWEN3NEXT,
     LLM_ARCH_QWEN3VL,
     LLM_ARCH_QWEN3VLMOE,
+    LLM_ARCH_QWEN35,
+    LLM_ARCH_QWEN35MOE,
     LLM_ARCH_PHI2,
     LLM_ARCH_PHI3,
     LLM_ARCH_PHIMOE,
@@ -56,6 +62,7 @@ enum llm_arch {
     LLM_ARCH_GEMMA2,
     LLM_ARCH_GEMMA3,
     LLM_ARCH_GEMMA3N,
+    LLM_ARCH_GEMMA4,
     LLM_ARCH_GEMMA_EMBEDDING,
     LLM_ARCH_STARCODER2,
     LLM_ARCH_MAMBA,
@@ -122,8 +129,14 @@ enum llm_arch {
     LLM_ARCH_PANGU_EMBED,
     LLM_ARCH_MISTRAL3,
     LLM_ARCH_MIMO2,
+    LLM_ARCH_STEP35,
     LLM_ARCH_LLAMA_EMBED,
     LLM_ARCH_MAINCODER,
+    LLM_ARCH_KIMI_LINEAR,
+    LLM_ARCH_GLM_DSA,
+    LLM_ARCH_DEEPSEEK4,
+    LLM_ARCH_QWEN4EXP,     // Qwen3.8-Flash-Next (HF qwen4_exp)
+    LLM_ARCH_PADDLEOCR,
     LLM_ARCH_UNKNOWN,
 };
 
@@ -158,6 +171,7 @@ enum llm_kv {
     LLM_KV_CONTEXT_LENGTH,
     LLM_KV_EMBEDDING_LENGTH,
     LLM_KV_EMBEDDING_LENGTH_OUT,
+    LLM_KV_EMBEDDING_LENGTH_PER_LAYER_INP,
     LLM_KV_FEATURES_LENGTH,
     LLM_KV_BLOCK_COUNT,
     LLM_KV_LEADING_DENSE_BLOCK_COUNT,
@@ -165,6 +179,8 @@ enum llm_kv {
     LLM_KV_EXPERT_FEED_FORWARD_LENGTH,
     LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH,
     LLM_KV_EXPERT_CHUNK_FEED_FORWARD_LENGTH,
+    LLM_KV_SWIGLU_CLAMP_EXP,
+    LLM_KV_SWIGLU_CLAMP_SHEXP,
     LLM_KV_USE_PARALLEL_RESIDUAL,
     LLM_KV_TENSOR_DATA_LAYOUT,
     LLM_KV_EXPERT_COUNT,
@@ -179,6 +195,12 @@ enum llm_kv {
     LLM_KV_EXPERTS_PER_GROUP,
     LLM_KV_MOE_EVERY_N_LAYERS,
     LLM_KV_NEXTN_PREDICT_LAYERS,
+
+    LLM_KV_EAGLE3_LAYER_INDICES,
+    LLM_KV_EAGLE3_HIDDEN_SIZE,
+    LLM_KV_EAGLE3_N_HEAD,
+    LLM_KV_EAGLE3_N_HEAD_KV,
+
     LLM_KV_NUM_DEEPSTACK_LAYERS,
     LLM_KV_POOLING_TYPE,
     LLM_KV_LOGIT_SCALE,
@@ -195,6 +217,7 @@ enum llm_kv {
     LLM_KV_EMBEDDING_SCALE,
     LLM_KV_TOKEN_SHIFT_COUNT,
     LLM_KV_INTERLEAVE_MOE_LAYER_STEP,
+    LLM_KV_FULL_ATTENTION_INTERVAL,
 
     LLM_KV_ATTENTION_HEAD_COUNT,
     LLM_KV_ATTENTION_HEAD_COUNT_KV,
@@ -216,14 +239,18 @@ enum llm_kv {
     LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT,
     LLM_KV_ATTENTION_SLIDING_WINDOW,
     LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
+    LLM_KV_ATTENTION_SHARED_KV_LAYERS,
     LLM_KV_ATTENTION_SCALE,
     LLM_KV_ATTENTION_OUTPUT_SCALE,
     LLM_KV_ATTENTION_TEMPERATURE_LENGTH,
     LLM_KV_ATTENTION_TEMPERATURE_SCALE,
     LLM_KV_ATTENTION_KEY_LENGTH_MLA,
     LLM_KV_ATTENTION_VALUE_LENGTH_MLA,
+    LLM_KV_ATTENTION_KEY_LENGTH_SWA,
+    LLM_KV_ATTENTION_VALUE_LENGTH_SWA,
 
     LLM_KV_ROPE_DIMENSION_COUNT,
+    LLM_KV_ROPE_DIMENSION_COUNT_SWA,
     LLM_KV_ROPE_DIMENSION_SECTIONS,
     LLM_KV_ROPE_FREQ_BASE,
     LLM_KV_ROPE_FREQ_BASE_SWA,
@@ -249,6 +276,58 @@ enum llm_kv {
     LLM_KV_SSM_TIME_STEP_RANK,
     LLM_KV_SSM_GROUP_COUNT,
     LLM_KV_SSM_DT_B_C_RMS,
+
+    LLM_KV_KDA_HEAD_DIM,
+
+    // GLM-5.3 (glm-dsa)
+    LLM_KV_ATTENTION_INDEX_TOPK,
+    LLM_KV_ATTENTION_LAYER_TYPES,
+    LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,
+    LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
+    LLM_KV_ATTENTION_INDEXER_POOL_SIZE,
+    LLM_KV_MHC_HC_MULT,
+    LLM_KV_MHC_SINKHORN_ITERS,
+    LLM_KV_MHC_EPS,
+
+    // DeepSeek V4 Flash (deepseek4)
+    LLM_KV_DSV4_COMPRESS_RATIOS,
+    LLM_KV_DSV4_HC_MULT,
+    LLM_KV_DSV4_HC_SINKHORN_ITERS,
+    LLM_KV_DSV4_HC_EPS,
+    LLM_KV_DSV4_SLIDING_WINDOW,
+    LLM_KV_DSV4_O_GROUPS,
+    LLM_KV_DSV4_O_LORA_RANK,
+    LLM_KV_DSV4_Q_LORA_RANK,
+    LLM_KV_DSV4_N_HASH_LAYERS,
+    LLM_KV_DSV4_ORIGINAL_LAYER_IDS,
+    LLM_KV_DSV4_SWIGLU_LIMIT,
+    LLM_KV_DSV4_ROUTE_SCALE,
+    LLM_KV_DSV4_COMPRESS_ROPE_THETA,
+    LLM_KV_DSV4_INDEXER_N_HEAD,
+    LLM_KV_DSV4_INDEXER_HEAD_DIM,
+    LLM_KV_DSV4_INDEXER_TOP_K,
+    // DSpark / mtp stages (provisional until the DSpark milestone)
+    LLM_KV_DSV4_DSPARK_BLOCK_SIZE,
+    LLM_KV_DSV4_DSPARK_NOISE_TOKEN_ID,
+    LLM_KV_DSV4_DSPARK_TARGET_LAYER_IDS,
+    LLM_KV_DSV4_DSPARK_MARKOV_RANK,
+    LLM_KV_DSV4_DSPARK_ONLY,
+
+    // Qwen3.8-Flash-Next (qwen4exp); key names as written by llama.cpp PR #27742
+    LLM_KV_Q4X_HC_COUNT,
+    LLM_KV_Q4X_HC_LOW_RANK,
+    LLM_KV_Q4X_INDEXER_TOP_K,
+    LLM_KV_Q4X_COMPRESS_RATIOS,
+    LLM_KV_Q4X_PLE_LAYERS,
+    LLM_KV_Q4X_PLE_NGRAM_SIZE,
+    LLM_KV_Q4X_PLE_HEADS_PER_NGRAM,
+    LLM_KV_Q4X_PLE_CONV_KERNEL,
+    LLM_KV_Q4X_PLE_LAYER_MULTIPLIERS,
+    LLM_KV_Q4X_PLE_HEAD_OFFSETS,
+    LLM_KV_Q4X_PLE_HEAD_VOCAB_SIZES,
+    LLM_KV_Q4X_PLE_EOS_TOKEN_ID,
+    LLM_KV_Q4X_PLE_IMAGE_TOKEN_ID,
+    LLM_KV_Q4X_PLE_VIDEO_TOKEN_ID,
 
     LLM_KV_WKV_HEAD_SIZE,
 
@@ -315,6 +394,88 @@ enum llm_kv {
     LLM_KV_DENSE_2_FEAT_OUT,
     LLM_KV_DENSE_3_FEAT_IN,
     LLM_KV_DENSE_3_FEAT_OUT,
+
+    // Diffusion model metadata keys (image/video generation)
+    // General diffusion parameters
+    LLM_KV_DIFFUSION_MODEL_TYPE,           // "sd15", "sdxl", "flux", "sd3", "video"
+    LLM_KV_DIFFUSION_IN_CHANNELS,
+    LLM_KV_DIFFUSION_OUT_CHANNELS,
+    LLM_KV_DIFFUSION_LATENT_CHANNELS,
+    LLM_KV_DIFFUSION_PREDICTION_TYPE,      // "epsilon", "v_prediction", "sample"
+
+    // Scheduler parameters
+    LLM_KV_DIFFUSION_SCHEDULER_TYPE,       // "ddpm", "ddim", "euler", "euler_a", "dpm", "flow_match"
+    LLM_KV_DIFFUSION_SCHEDULER_TIMESTEPS,
+    LLM_KV_DIFFUSION_SCHEDULER_BETA_START,
+    LLM_KV_DIFFUSION_SCHEDULER_BETA_END,
+    LLM_KV_DIFFUSION_SCHEDULER_BETA_SCHEDULE, // "linear", "scaled_linear", "squaredcos_cap_v2"
+
+    // VAE encoder parameters
+    LLM_KV_DIFFUSION_VAE_ENCODER_IN_CHANNELS,
+    LLM_KV_DIFFUSION_VAE_ENCODER_OUT_CHANNELS,
+    LLM_KV_DIFFUSION_VAE_ENCODER_BLOCK_COUNT,
+    LLM_KV_DIFFUSION_VAE_ENCODER_EMBEDDING_LENGTH,
+    LLM_KV_DIFFUSION_VAE_ENCODER_DOUBLE_Z,
+    LLM_KV_DIFFUSION_VAE_ENCODER_CHANNEL_MULT,
+    LLM_KV_DIFFUSION_VAE_ENCODER_RESNET_GROUPS,
+
+    // VAE decoder parameters
+    LLM_KV_DIFFUSION_VAE_DECODER_IN_CHANNELS,
+    LLM_KV_DIFFUSION_VAE_DECODER_OUT_CHANNELS,
+    LLM_KV_DIFFUSION_VAE_DECODER_BLOCK_COUNT,
+    LLM_KV_DIFFUSION_VAE_DECODER_EMBEDDING_LENGTH,
+    LLM_KV_DIFFUSION_VAE_DECODER_CHANNEL_MULT,
+    LLM_KV_DIFFUSION_VAE_DECODER_RESNET_GROUPS,
+
+    // VAE scaling factor
+    LLM_KV_DIFFUSION_VAE_SCALING_FACTOR,
+    LLM_KV_DIFFUSION_VAE_SHIFT_FACTOR,     // for FLUX/SD3
+
+    // U-Net parameters (SD1.5, SDXL)
+    LLM_KV_DIFFUSION_UNET_IN_CHANNELS,
+    LLM_KV_DIFFUSION_UNET_OUT_CHANNELS,
+    LLM_KV_DIFFUSION_UNET_BLOCK_COUNT,
+    LLM_KV_DIFFUSION_UNET_CONTEXT_DIM,
+    LLM_KV_DIFFUSION_UNET_MODEL_CHANNELS,
+    LLM_KV_DIFFUSION_UNET_ATTENTION_HEAD_COUNT,
+    LLM_KV_DIFFUSION_UNET_TRANSFORMER_DEPTH,
+    LLM_KV_DIFFUSION_UNET_CHANNEL_MULT,
+    LLM_KV_DIFFUSION_UNET_USE_LINEAR_PROJECTION,
+    LLM_KV_DIFFUSION_UNET_TIME_EMBEDDING_DIM,
+
+    // DiT/MMDiT parameters (FLUX, SD3)
+    LLM_KV_DIFFUSION_DIT_IN_CHANNELS,
+    LLM_KV_DIFFUSION_DIT_OUT_CHANNELS,
+    LLM_KV_DIFFUSION_DIT_HIDDEN_SIZE,
+    LLM_KV_DIFFUSION_DIT_DEPTH,
+    LLM_KV_DIFFUSION_DIT_NUM_HEADS,
+    LLM_KV_DIFFUSION_DIT_PATCH_SIZE,
+    LLM_KV_DIFFUSION_DIT_MLP_RATIO,
+    LLM_KV_DIFFUSION_DIT_JOINT_ATTENTION_DIM,  // for MM-DiT (SD3)
+    LLM_KV_DIFFUSION_DIT_POOLED_PROJECTION_DIM, // for FLUX/SD3
+
+    // Text encoder parameters (CLIP, T5, etc.)
+    LLM_KV_DIFFUSION_TEXT_ENCODER_COUNT,   // number of text encoders (1 for SD, 2 for SDXL, 3 for SD3)
+    LLM_KV_DIFFUSION_TEXT_ENCODER_TYPE,    // "clip_l", "clip_g", "t5_xxl", "clip_l+clip_g", etc.
+    LLM_KV_DIFFUSION_TEXT_ENCODER_HIDDEN_SIZE,
+    LLM_KV_DIFFUSION_TEXT_ENCODER_INTERMEDIATE_SIZE,
+    LLM_KV_DIFFUSION_TEXT_ENCODER_NUM_HEADS,
+    LLM_KV_DIFFUSION_TEXT_ENCODER_NUM_LAYERS,
+    LLM_KV_DIFFUSION_TEXT_ENCODER_MAX_POSITION,
+    LLM_KV_DIFFUSION_TEXT_ENCODER_PROJECTION_DIM,
+
+    // Temporal/video model parameters
+    LLM_KV_DIFFUSION_TEMPORAL_BLOCK_COUNT,
+    LLM_KV_DIFFUSION_TEMPORAL_ATTENTION_HEAD_COUNT,
+    LLM_KV_DIFFUSION_TEMPORAL_MAX_FRAMES,
+    LLM_KV_DIFFUSION_TEMPORAL_COMPRESSION_RATIO,
+
+    // Image size parameters
+    LLM_KV_DIFFUSION_IMAGE_SIZE,           // default image size
+    LLM_KV_DIFFUSION_SAMPLE_SIZE,          // latent sample size
+
+    // Existing text-diffusion parameter (for LLaDA, Dream, etc.)
+    LLM_KV_DIFFUSION_SHIFT_LOGITS,
 };
 
 enum llm_tensor {
@@ -346,6 +507,9 @@ enum llm_tensor {
     LLM_TENSOR_FFN_GATE_INP_SHEXP,
     LLM_TENSOR_FFN_NORM,
     LLM_TENSOR_FFN_POST_NORM,
+    LLM_TENSOR_FFN_PRE_NORM_2,
+    LLM_TENSOR_FFN_POST_NORM_1,
+    LLM_TENSOR_FFN_POST_NORM_2,
     LLM_TENSOR_FFN_GATE,
     LLM_TENSOR_FFN_DOWN,
     LLM_TENSOR_FFN_UP,
@@ -357,6 +521,7 @@ enum llm_tensor {
     LLM_TENSOR_FFN_DOWN_EXPS, // merged experts
     LLM_TENSOR_FFN_GATE_EXPS,
     LLM_TENSOR_FFN_UP_EXPS,
+    LLM_TENSOR_FFN_GATE_UP_EXPS, // fused gate+up expert weights (gemma4)
     LLM_TENSOR_FFN_DOWN_SHEXP,
     LLM_TENSOR_FFN_GATE_SHEXP,
     LLM_TENSOR_FFN_UP_SHEXP,
@@ -364,9 +529,12 @@ enum llm_tensor {
     LLM_TENSOR_FFN_GATE_CHEXPS,
     LLM_TENSOR_FFN_UP_CHEXPS,
     LLM_TENSOR_FFN_EXP_PROBS_B,
+    LLM_TENSOR_FFN_LATENT_UP,    // LatentMoE: projects hidden→latent before expert computation
+    LLM_TENSOR_FFN_LATENT_DOWN,  // LatentMoE: projects latent→hidden after expert computation
     LLM_TENSOR_ATTN_Q_NORM,
     LLM_TENSOR_ATTN_K_NORM,
     LLM_TENSOR_LAYER_OUT_NORM,
+    LLM_TENSOR_LAYER_OUT_SCALE,
     LLM_TENSOR_POST_ATTN_NORM,
     LLM_TENSOR_POST_MLP_NORM,
     LLM_TENSOR_PER_LAYER_TOKEN_EMBD, // gemma3n
@@ -398,6 +566,16 @@ enum llm_tensor {
     LLM_TENSOR_SSM_NORM,
     LLM_TENSOR_SSM_OUT,
     LLM_TENSOR_SSM_BETA_ALPHA,      // qwen3next
+    LLM_TENSOR_SSM_ALPHA,           // qwen3.5
+    // Kimi Linear KDA (using SSM_ prefix for consistency)
+    LLM_TENSOR_SSM_CONV1D_Q,        // kimi: Q conv1d weight
+    LLM_TENSOR_SSM_CONV1D_K,        // kimi: K conv1d weight
+    LLM_TENSOR_SSM_CONV1D_V,        // kimi: V conv1d weight
+    LLM_TENSOR_SSM_F_A,             // kimi: forget gate projection A
+    LLM_TENSOR_SSM_F_B,             // kimi: forget gate projection B
+    LLM_TENSOR_SSM_BETA,            // kimi: beta mixing coefficient and qwen3.5
+    LLM_TENSOR_SSM_G_A,             // kimi: output gate projection A
+    LLM_TENSOR_SSM_G_B,             // kimi: output gate projection B
     LLM_TENSOR_TIME_MIX_W0,
     LLM_TENSOR_TIME_MIX_W1,
     LLM_TENSOR_TIME_MIX_W2,
@@ -504,6 +682,174 @@ enum llm_tensor {
     LLM_TENSOR_NEXTN_HNORM,
     LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,
     LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,
+    // qwen4exp MTP head: its own head mixer (stands in for the output norm)
+    LLM_TENSOR_NEXTN_HC_HEAD_NORM,
+    LLM_TENSOR_NEXTN_HC_HEAD_DOWN,
+    LLM_TENSOR_NEXTN_HC_HEAD_UP,
+
+    // GLM-5.3 (glm-dsa) hyper-connections and DSA indexer
+    LLM_TENSOR_HC_ATTN_FN,
+    LLM_TENSOR_HC_ATTN_BASE,
+    LLM_TENSOR_HC_ATTN_SCALE,
+    LLM_TENSOR_HC_FFN_FN,
+    LLM_TENSOR_HC_FFN_BASE,
+    LLM_TENSOR_HC_FFN_SCALE,
+    LLM_TENSOR_INDEXER_ATTN_Q_B,
+    LLM_TENSOR_INDEXER_ATTN_K,
+    LLM_TENSOR_INDEXER_K_NORM,
+    LLM_TENSOR_INDEXER_PROJ,
+    LLM_TENSOR_INDEXER_KPOOL_APE,
+    LLM_TENSOR_INDEXER_KPOOL_GATE,
+
+    // DeepSeek V4 Flash (deepseek4); q/kv-lora, hc_*, router, experts and norms reuse the generic enums above
+    LLM_TENSOR_DSV4_ATTN_KV,
+    LLM_TENSOR_DSV4_ATTN_KV_NORM,
+    LLM_TENSOR_DSV4_ATTN_SINK,
+    LLM_TENSOR_DSV4_ATTN_O_A,
+    LLM_TENSOR_DSV4_ATTN_O_B,
+    LLM_TENSOR_DSV4_FFN_GATE_TID2EID,
+    LLM_TENSOR_DSV4_COMP_WKV,
+    LLM_TENSOR_DSV4_COMP_WGATE,
+    LLM_TENSOR_DSV4_COMP_APE,
+    LLM_TENSOR_DSV4_COMP_NORM,
+    LLM_TENSOR_DSV4_IDX_WQ_B,
+    LLM_TENSOR_DSV4_IDX_WEIGHTS_PROJ,
+    LLM_TENSOR_DSV4_IDX_WKV,
+    LLM_TENSOR_DSV4_IDX_WGATE,
+    LLM_TENSOR_DSV4_IDX_APE,
+    LLM_TENSOR_DSV4_IDX_NORM,
+    LLM_TENSOR_DSV4_HC_HEAD_FN,
+    LLM_TENSOR_DSV4_HC_HEAD_BASE,
+    LLM_TENSOR_DSV4_HC_HEAD_SCALE,
+    // DSpark / mtp stage blocks (blk.<n_layer + k>); provisional until the DSpark milestone
+    LLM_TENSOR_DSV4_DSPARK_MAIN_PROJ,
+    LLM_TENSOR_DSV4_DSPARK_MAIN_NORM,
+    LLM_TENSOR_DSV4_DSPARK_NORM,
+    LLM_TENSOR_DSV4_DSPARK_HC_HEAD_FN,
+    LLM_TENSOR_DSV4_DSPARK_HC_HEAD_BASE,
+    LLM_TENSOR_DSV4_DSPARK_HC_HEAD_SCALE,
+    LLM_TENSOR_DSV4_DSPARK_MARKOV_W1,
+    LLM_TENSOR_DSV4_DSPARK_MARKOV_W2,
+    LLM_TENSOR_DSV4_DSPARK_CONF_PROJ,
+
+    // Qwen3.8-Flash-Next (qwen4exp): gated residual, QSA indexer, n-gram (PLE) layer
+    LLM_TENSOR_Q4X_HC_HEAD_NORM,
+    LLM_TENSOR_Q4X_HC_HEAD_DOWN,
+    LLM_TENSOR_Q4X_HC_HEAD_UP,
+    LLM_TENSOR_Q4X_HC_ATTN_NORM,
+    LLM_TENSOR_Q4X_HC_ATTN_DOWN,
+    LLM_TENSOR_Q4X_HC_ATTN_UP,
+    LLM_TENSOR_Q4X_HC_ATTN_INJECT,
+    LLM_TENSOR_Q4X_HC_FFN_NORM,
+    LLM_TENSOR_Q4X_HC_FFN_DOWN,
+    LLM_TENSOR_Q4X_HC_FFN_UP,
+    LLM_TENSOR_Q4X_HC_FFN_INJECT,
+    LLM_TENSOR_Q4X_ATTN_QKV_GATE,      // unsloth's fused layout: file-only, viewed as the separate tensors
+    LLM_TENSOR_Q4X_SSM_BETA_ALPHA,
+    LLM_TENSOR_Q4X_HC_ATTN_DOWN_INJECT,
+    LLM_TENSOR_Q4X_HC_FFN_DOWN_INJECT,
+    LLM_TENSOR_Q4X_IDX_Q_PROJ,
+    LLM_TENSOR_Q4X_IDX_K_PROJ,
+    LLM_TENSOR_Q4X_IDX_Q_NORM,
+    LLM_TENSOR_Q4X_PLE_KEY,
+    LLM_TENSOR_Q4X_PLE_VALUE,
+    LLM_TENSOR_Q4X_PLE_NORM_KEY,
+    LLM_TENSOR_Q4X_PLE_NORM_QUERY,
+    LLM_TENSOR_Q4X_PLE_NORM_CONV,
+    LLM_TENSOR_Q4X_PLE_CONV1D,
+
+    // EAGLE3 speculative decoding head
+    LLM_TENSOR_EAGLE3_FC,
+    LLM_TENSOR_EAGLE3_ATTN_NORM,
+    LLM_TENSOR_EAGLE3_ATTN_Q,
+    LLM_TENSOR_EAGLE3_ATTN_K,
+    LLM_TENSOR_EAGLE3_ATTN_V,
+    LLM_TENSOR_EAGLE3_ATTN_OUTPUT,
+    LLM_TENSOR_EAGLE3_FFN_NORM,
+    LLM_TENSOR_EAGLE3_FFN_GATE,
+    LLM_TENSOR_EAGLE3_FFN_UP,
+    LLM_TENSOR_EAGLE3_FFN_DOWN,
+    LLM_TENSOR_EAGLE3_LM_HEAD,
+    LLM_TENSOR_EAGLE3_D2T,
+
+    // Diffusion model tensors (image/video generation)
+    // VAE encoder tensors
+    LLM_TENSOR_DIFFUSION_VAE_ENC_CONV_IN,
+    LLM_TENSOR_DIFFUSION_VAE_ENC_CONV_OUT,
+    LLM_TENSOR_DIFFUSION_VAE_ENC_NORM_OUT,
+    LLM_TENSOR_DIFFUSION_VAE_ENC_DOWN_BLOCK,      // blk.%d
+    LLM_TENSOR_DIFFUSION_VAE_ENC_DOWN_RESNET,     // blk.%d.resnet.%d
+    LLM_TENSOR_DIFFUSION_VAE_ENC_DOWN_SAMPLE,     // blk.%d.downsample
+    LLM_TENSOR_DIFFUSION_VAE_ENC_MID_BLOCK,
+    LLM_TENSOR_DIFFUSION_VAE_ENC_MID_ATTN,
+    LLM_TENSOR_DIFFUSION_VAE_QUANT_CONV,
+
+    // VAE decoder tensors
+    LLM_TENSOR_DIFFUSION_VAE_DEC_CONV_IN,
+    LLM_TENSOR_DIFFUSION_VAE_DEC_CONV_OUT,
+    LLM_TENSOR_DIFFUSION_VAE_DEC_NORM_OUT,
+    LLM_TENSOR_DIFFUSION_VAE_DEC_UP_BLOCK,        // blk.%d
+    LLM_TENSOR_DIFFUSION_VAE_DEC_UP_RESNET,       // blk.%d.resnet.%d
+    LLM_TENSOR_DIFFUSION_VAE_DEC_UP_SAMPLE,       // blk.%d.upsample
+    LLM_TENSOR_DIFFUSION_VAE_DEC_MID_BLOCK,
+    LLM_TENSOR_DIFFUSION_VAE_DEC_MID_ATTN,
+    LLM_TENSOR_DIFFUSION_VAE_POST_QUANT_CONV,
+
+    // U-Net tensors (SD1.5, SDXL)
+    LLM_TENSOR_DIFFUSION_UNET_TIME_EMBED,
+    LLM_TENSOR_DIFFUSION_UNET_LABEL_EMBED,        // for class-conditional models
+    LLM_TENSOR_DIFFUSION_UNET_CONV_IN,
+    LLM_TENSOR_DIFFUSION_UNET_CONV_OUT,
+    LLM_TENSOR_DIFFUSION_UNET_DOWN_BLOCK,         // blk.%d
+    LLM_TENSOR_DIFFUSION_UNET_DOWN_RESNET,        // blk.%d.resnet.%d
+    LLM_TENSOR_DIFFUSION_UNET_DOWN_ATTN,          // blk.%d.attn.%d
+    LLM_TENSOR_DIFFUSION_UNET_DOWN_SAMPLE,        // blk.%d.downsample
+    LLM_TENSOR_DIFFUSION_UNET_MID_BLOCK,
+    LLM_TENSOR_DIFFUSION_UNET_MID_RESNET,
+    LLM_TENSOR_DIFFUSION_UNET_MID_ATTN,
+    LLM_TENSOR_DIFFUSION_UNET_UP_BLOCK,           // blk.%d
+    LLM_TENSOR_DIFFUSION_UNET_UP_RESNET,          // blk.%d.resnet.%d
+    LLM_TENSOR_DIFFUSION_UNET_UP_ATTN,            // blk.%d.attn.%d
+    LLM_TENSOR_DIFFUSION_UNET_UP_SAMPLE,          // blk.%d.upsample
+
+    // DiT/MMDiT tensors (FLUX, SD3)
+    LLM_TENSOR_DIFFUSION_DIT_PATCH_EMBED,
+    LLM_TENSOR_DIFFUSION_DIT_POS_EMBED,
+    LLM_TENSOR_DIFFUSION_DIT_TIME_EMBED,
+    LLM_TENSOR_DIFFUSION_DIT_VEC_EMBED,           // for pooled text embeddings
+    LLM_TENSOR_DIFFUSION_DIT_GUIDANCE_EMBED,      // for guidance scale embedding (FLUX)
+    LLM_TENSOR_DIFFUSION_DIT_CONTEXT_EMBED,       // for text context embedding
+    LLM_TENSOR_DIFFUSION_DIT_BLOCK,               // blk.%d
+    LLM_TENSOR_DIFFUSION_DIT_BLOCK_NORM1,         // blk.%d.norm1
+    LLM_TENSOR_DIFFUSION_DIT_BLOCK_NORM2,         // blk.%d.norm2
+    LLM_TENSOR_DIFFUSION_DIT_BLOCK_ATTN_QKV,      // blk.%d.attn.qkv
+    LLM_TENSOR_DIFFUSION_DIT_BLOCK_ATTN_PROJ,     // blk.%d.attn.proj
+    LLM_TENSOR_DIFFUSION_DIT_BLOCK_MLP,           // blk.%d.mlp
+    LLM_TENSOR_DIFFUSION_DIT_BLOCK_ADALN,         // blk.%d.adaln (adaLN-Zero modulation)
+    LLM_TENSOR_DIFFUSION_DIT_JOINT_BLOCK,         // joint_blk.%d (MMDiT SD3)
+    LLM_TENSOR_DIFFUSION_DIT_SINGLE_BLOCK,        // single_blk.%d (FLUX single stream)
+    LLM_TENSOR_DIFFUSION_DIT_FINAL_NORM,
+    LLM_TENSOR_DIFFUSION_DIT_FINAL_LINEAR,
+
+    // Text encoder tensors (CLIP, T5)
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_TOKEN_EMBD,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_POS_EMBD,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK,          // blk.%d
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_NORM1,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_NORM2,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_ATTN_Q,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_ATTN_K,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_ATTN_V,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_ATTN_PROJ,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_BLOCK_MLP,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_FINAL_NORM,
+    LLM_TENSOR_DIFFUSION_TEXT_ENC_TEXT_PROJECTION,
+
+    // Temporal/video tensors
+    LLM_TENSOR_DIFFUSION_TEMPORAL_BLOCK,          // temporal_blk.%d
+    LLM_TENSOR_DIFFUSION_TEMPORAL_ATTN,
+    LLM_TENSOR_DIFFUSION_TEMPORAL_CONV,
+    LLM_TENSOR_DIFFUSION_TEMPORAL_NORM,
 };
 
 enum llm_tensor_layer {
@@ -584,4 +930,105 @@ const llm_tensor_info & llm_tensor_info_for(llm_tensor tensor);
 
 bool llm_arch_is_recurrent(const llm_arch & arch);
 bool llm_arch_is_hybrid   (const llm_arch & arch);
+// architectures whose graph needs chunk-size-invariant matmuls (ggml_mul_mat_set_exact on every MUL_MAT / MUL_MAT_ID): the result of a token must not depend on
+// how many tokens share its ubatch because the recurrent state it feeds is carried across ubatches (qwen4exp multi-slot, see the diag report). Everything else
+// keeps the default (faster) Vulkan matmul precision.
+bool llm_arch_needs_exact_matmul(const llm_arch & arch);
 bool llm_arch_is_diffusion(const llm_arch & arch);
+
+//
+// glm-dsa (GLM-5.3-Flash): hparams that do not fit the generic loader
+//
+
+enum llm_glm_dsa_layer_type {
+    GLM_DSA_LAYER_KDA,
+    GLM_DSA_LAYER_DSA,
+};
+
+// every field except n_embd_head_qk_rope is REQUIRED in the GGUF: a missing key is an error naming
+// the key, never a silent fallback to the released-model number (a reduced fixture must not load as 288 experts).
+struct llm_glm_dsa_hparams {
+    uint32_t n_layer = 0;
+    uint32_t n_embd  = 0;
+    uint32_t n_head  = 0;
+
+    uint32_t n_embd_head_kda = 0;
+    uint32_t index_topk      = 0;
+
+    uint32_t hc_mult           = 0;
+    uint32_t hc_sinkhorn_iters = 0;
+    float    hc_eps            = 0.0f;
+
+    uint32_t indexer_n_head    = 0;
+    uint32_t indexer_head_dim  = 0;
+    uint32_t indexer_pool_size = 0;
+
+    uint32_t n_expert             = 0;
+    uint32_t n_expert_used        = 0;
+    uint32_t n_expert_shared      = 0;
+    float    expert_weights_scale = 0.0f;
+    uint32_t n_layer_dense_lead   = 0; // first MoE layer; NOT used to place DSA layers
+
+    uint32_t n_lora_kv = 0;
+    uint32_t n_lora_q  = 0;
+    // MLA head dims. qk_nope is attention.key_length (NOT nope+rope as in deepseek2: qk_rope is 0, NoPE text attention)
+    uint32_t n_embd_head_qk_nope = 0;
+    uint32_t n_embd_head_qk_rope = 0; // optional (rope.dimension_count), 0 when absent
+    uint32_t n_embd_head_v       = 0;
+
+    // MTP / NextN layers at the end of block_count (optional key, 0 when absent); always DSA blocks
+    uint32_t n_nextn = 0;
+
+    // GGUF layer_types (when present) is authoritative; otherwise DSA where idx % 4 == 3
+    std::vector<llm_glm_dsa_layer_type> layer_types; // size n_layer
+};
+
+// maps a layer-type label to a type; accepts the released config label "deepseek_sparse_attention" as DSA
+bool llm_glm_dsa_layer_type_from_label(const std::string & label, llm_glm_dsa_layer_type & type);
+
+// reads the glm-dsa keys from GGUF metadata; on failure returns false and sets err (names the key)
+bool llm_glm_dsa_hparams_from_gguf(const gguf_context * ctx, llm_glm_dsa_hparams & hp, std::string & err);
+
+// error text for graph build of this arch until the graph builders land
+const char * llm_glm_dsa_graph_error();
+
+// Cap on the UNCACHED DSA prefill window (build_glm_model_graph / build_glm_dsa_layer without a cache: n_tokens per forward); exceeding
+// it throws std::runtime_error in the graph builder. The context always builds the cached form (limits below). Arithmetic in models/glm-dsa.cpp.
+static constexpr int64_t GLM_DSA_MAX_PREFILL_TOKENS = 4096;
+
+// Cached glm-dsa (Task 5c): n_ctx cap and the per-ubatch score window. One DSA layer materialises attention scores [n_kv, n_ubatch, 64]
+// (+ a softmax copy) and indexer scores, so the transient graph memory is ~ n_ubatch * n_ctx * (64 * 4 B * 2 + ...) = the 9-14 GB the
+// 4096-token uncached prefill needed, when n_ubatch * n_ctx = 4096 * 4096. The context clamps n_ubatch so the product stays within
+// GLM_DSA_MAX_WINDOW_ELEMS (n_ctx 32768 -> n_ubatch 512, the server default). n_ctx itself is capped at GLM_DSA_MAX_CTX: the DSA cache
+// is 33.8 KB per token (1.1 GB at 32768, F32) and the absorbed-MLA path that would make longer contexts cheap is not implemented.
+static constexpr uint32_t GLM_DSA_MAX_CTX          = 32768;
+static constexpr uint64_t GLM_DSA_MAX_WINDOW_ELEMS = 4096ull * 4096ull;
+
+// Runtime limits: the constants above are the defaults; LLAMA_GLM_DSA_MAX_CTX / LLAMA_GLM_DSA_WINDOW_ELEMS override them
+// (long-context serving: decode and prefill use the gather path, whose transients do not scale with n_ctx * n_ubatch like the dense path).
+#include <cstdlib>
+static inline uint32_t glm_dsa_max_ctx() {
+    static const uint32_t v = [] { const char * e = getenv("LLAMA_GLM_DSA_MAX_CTX"); return e && atoll(e) > 0 ? (uint32_t) atoll(e) : GLM_DSA_MAX_CTX; }();
+    return v;
+}
+static inline uint64_t glm_dsa_max_window_elems() {
+    static const uint64_t v = [] { const char * e = getenv("LLAMA_GLM_DSA_WINDOW_ELEMS"); return e && atoll(e) > 0 ? (uint64_t) atoll(e) : GLM_DSA_MAX_WINDOW_ELEMS; }();
+    return v;
+}
+
+// Largest single graph tensor the attention may materialise (the F32 scores [n_kv, n_head, n_ubatch] of the dense path). On Vulkan a tensor
+// above maxStorageBufferRange (4 GiB - 1 on RADV) makes supports_op() say no, so the scheduler silently runs the op on the CPU backend
+// behind a multi-GB Vulkan_Host compute buffer (measured: -c 131072 -ub 512 at 22 heads = 5.9 GB scores, a 15.9 GB host buffer).
+// 0 = no limit. The context sets the default (4 GiB - 1 when a Vulkan device is in use) via glm_dsa_set_max_tensor_bytes;
+// LLAMA_GLM_DSA_MAX_TENSOR_BYTES overrides it (0 disables).
+uint64_t glm_dsa_max_tensor_bytes();
+void     glm_dsa_set_max_tensor_bytes(uint64_t bytes);
+
+// graph_max_nodes for glm-dsa (n_tokens = the ubatch size, <= 4096; cached graphs measured in test-glm-dsa-model-graph: +~1.4k nodes over the
+// uncached ones at T = 512): nodes AND tensors of the full 45-layer graph must fit (llm_graph_result sizes its metadata by it).
+// Not a function of the layer count alone: the KDA chunk loop is unrolled per 64-token chunk, so it grows with n_tokens.
+// Measured (tests/test-glm-dsa-model-graph.cpp, released layer structure): ~27k nodes at T = 1, +~1.45k per extra 64-token chunk,
+// 120.5k nodes / 121.4k tensors at T = 4096. The budget keeps >= 10% headroom over the larger of the two at every T.
+static constexpr uint32_t glm_dsa_graph_max_nodes(uint32_t n_tokens) {
+    return 36000u + 26u * n_tokens;
+}

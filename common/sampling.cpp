@@ -297,6 +297,25 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
                 case COMMON_SAMPLER_TYPE_PENALTIES:
                     samplers.push_back(llama_sampler_init_penalties(params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
                     break;
+                case COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM:
+                    samplers.push_back(llama_sampler_init_no_repeat_ngram(
+                        params.no_repeat_ngram_size,
+                        params.no_repeat_ngram_window,
+                        nullptr, 0));
+                    break;
+                case COMMON_SAMPLER_TYPE_EOS_RAMP:
+                    {
+                        llama_token eos = llama_vocab_eos(vocab);
+                        samplers.push_back(llama_sampler_init_eos_ramp(
+                            eos,
+                            params.eos_ramp_strategy,
+                            params.eos_ramp_max_tokens,
+                            params.eos_ramp_threshold,
+                            params.eos_ramp_boost,
+                            params.eos_ramp_entropy_threshold,
+                            params.eos_ramp_entropy_smoothing));
+                    }
+                    break;
                 case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
                     // the `adaptive-p` sampler is like `dist` and `mirostat` in that it selects
                     // a single token, so we will add `dist` at the end of the chain by default,
@@ -640,6 +659,7 @@ char common_sampler_type_to_chr(enum common_sampler_type cnstr) {
         case COMMON_SAMPLER_TYPE_INFILL:      return 'i';
         case COMMON_SAMPLER_TYPE_PENALTIES:   return 'e';
         case COMMON_SAMPLER_TYPE_ADAPTIVE_P:  return 'a';
+        case COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM: return 'n';
         default : return '?';
     }
 }
@@ -657,6 +677,8 @@ std::string common_sampler_type_to_str(enum common_sampler_type cnstr) {
         case COMMON_SAMPLER_TYPE_INFILL:      return "infill";
         case COMMON_SAMPLER_TYPE_PENALTIES:   return "penalties";
         case COMMON_SAMPLER_TYPE_ADAPTIVE_P:  return "adaptive_p";
+        case COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM: return "no_repeat_ngram";
+        case COMMON_SAMPLER_TYPE_EOS_RAMP:       return "eos_ramp";
         default : return "";
     }
 }
@@ -674,6 +696,8 @@ std::vector<common_sampler_type> common_sampler_types_from_names(const std::vect
         { "infill",      COMMON_SAMPLER_TYPE_INFILL },
         { "penalties",   COMMON_SAMPLER_TYPE_PENALTIES },
         { "adaptive_p",  COMMON_SAMPLER_TYPE_ADAPTIVE_P },
+        { "no_repeat_ngram", COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM },
+        { "eos_ramp",    COMMON_SAMPLER_TYPE_EOS_RAMP },
     };
 
     // since samplers names are written multiple ways
@@ -690,6 +714,9 @@ std::vector<common_sampler_type> common_sampler_types_from_names(const std::vect
         { "min-p",       COMMON_SAMPLER_TYPE_MIN_P },
         { "temp",        COMMON_SAMPLER_TYPE_TEMPERATURE },
         { "adaptive-p",  COMMON_SAMPLER_TYPE_ADAPTIVE_P },
+        { "no-repeat-ngram", COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM },
+        { "ngram-ban",       COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM },
+        { "eos-ramp",    COMMON_SAMPLER_TYPE_EOS_RAMP },
     };
 
     std::vector<common_sampler_type> samplers;
@@ -727,6 +754,7 @@ std::vector<common_sampler_type> common_sampler_types_from_chars(const std::stri
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_INFILL),      COMMON_SAMPLER_TYPE_INFILL },
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_PENALTIES),   COMMON_SAMPLER_TYPE_PENALTIES },
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_ADAPTIVE_P),  COMMON_SAMPLER_TYPE_ADAPTIVE_P },
+        { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM), COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM },
     };
 
     std::vector<common_sampler_type> samplers;

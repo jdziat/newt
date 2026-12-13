@@ -2,6 +2,8 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-model-loader.h"
+// Forward declaration for Hadamard rotation control
+extern "C" void ggml_quantize_set_hadamard(bool enabled);
 
 #include <algorithm>
 #include <cmath>
@@ -214,6 +216,18 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, ggml_type new_t
             if (ftype == LLAMA_FTYPE_MOSTLY_MXFP4_MOE) {
                 new_type = GGML_TYPE_Q8_0;
             }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ5_0) {
+                new_type = GGML_TYPE_Q8_0; // PQ5_0 GET_ROWS not supported
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ3_0) {
+                new_type = GGML_TYPE_Q8_0; // PQ3_0 GET_ROWS not supported
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ4_0) {
+                new_type = GGML_TYPE_Q8_0; // PQ4_0 output uses Q8_0 fallback
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ4_1) {
+                new_type = GGML_TYPE_Q8_0; // PQ4_1 output uses Q8_0 fallback
+            }
             else if (arch == LLM_ARCH_FALCON || nx % qk_k != 0) {
                 new_type = GGML_TYPE_Q8_0;
             }
@@ -250,6 +264,18 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, ggml_type new_t
             }
             else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0) {
                 new_type = GGML_TYPE_Q4_K;
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ5_0) {
+                new_type = GGML_TYPE_Q8_0; // PQ5_0 GET_ROWS not supported
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ3_0) {
+                new_type = GGML_TYPE_Q8_0; // PQ3_0 GET_ROWS not supported
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ4_0) {
+                new_type = GGML_TYPE_Q8_0; // PQ4_0 embedding uses Q8_0 fallback
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ4_1) {
+                new_type = GGML_TYPE_Q8_0; // PQ4_1 embedding uses Q8_0 fallback
             }
         }
     } else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S ||
@@ -480,6 +506,9 @@ static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * 
 }
 
 static void llama_model_quantize_impl(const std::string & fname_inp, const std::string & fname_out, const llama_model_quantize_params * params) {
+    // TurboQuant: enable Hadamard rotation for TQ3_0/TQ4_0 quantization
+    ggml_quantize_set_hadamard(params->hadamard);
+
     ggml_type default_type;
     llama_ftype ftype = params->ftype;
 
@@ -494,6 +523,14 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         case LLAMA_FTYPE_ALL_F32:     default_type = GGML_TYPE_F32;  break;
 
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: default_type = GGML_TYPE_MXFP4; break;
+        case LLAMA_FTYPE_MOSTLY_MXFP4:     default_type = GGML_TYPE_MXFP4; break;
+        case LLAMA_FTYPE_MOSTLY_NF4:       default_type = GGML_TYPE_NF4;   break;
+        case LLAMA_FTYPE_MOSTLY_TQ3_0:     default_type = GGML_TYPE_TQ3_0; break;
+        case LLAMA_FTYPE_MOSTLY_TQ4_0:     default_type = GGML_TYPE_TQ4_0; break;
+        case LLAMA_FTYPE_MOSTLY_PQ5_0:     default_type = GGML_TYPE_PQ5_0; break;
+        case LLAMA_FTYPE_MOSTLY_PQ3_0:     default_type = GGML_TYPE_PQ3_0; break;
+        case LLAMA_FTYPE_MOSTLY_PQ4_0:     default_type = GGML_TYPE_PQ4_0; break;
+        case LLAMA_FTYPE_MOSTLY_PQ4_1:     default_type = GGML_TYPE_PQ4_1; break;
 
         // K-quants
         case LLAMA_FTYPE_MOSTLY_Q2_K_S:
@@ -511,7 +548,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   default_type = GGML_TYPE_TQ2_0;   break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: default_type = GGML_TYPE_IQ2_XXS; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:  default_type = GGML_TYPE_IQ2_XS;  break;
-        case LLAMA_FTYPE_MOSTLY_IQ2_S:   default_type = GGML_TYPE_IQ2_XS;  break;
+        case LLAMA_FTYPE_MOSTLY_IQ2_S:   default_type = GGML_TYPE_IQ2_S;   break;
         case LLAMA_FTYPE_MOSTLY_IQ2_M:   default_type = GGML_TYPE_IQ2_S;   break;
         case LLAMA_FTYPE_MOSTLY_IQ3_XXS: default_type = GGML_TYPE_IQ3_XXS; break;
         case LLAMA_FTYPE_MOSTLY_IQ1_S:   default_type = GGML_TYPE_IQ1_S;   break;
@@ -588,6 +625,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     gguf_set_kv     (ctx_out.get(), ml.meta.get());
     gguf_set_val_u32(ctx_out.get(), "general.quantization_version", GGML_QNT_VERSION); // TODO: use LLM_KV
     gguf_set_val_u32(ctx_out.get(), "general.file_type", ftype); // TODO: use LLM_KV
+
+    // TurboQuant: write Hadamard rotation flag
+    if (params->hadamard) {
+        gguf_set_val_bool(ctx_out.get(), "general.quantization.hadamard", true);
+    }
 
     // Remove split metadata
     gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_NO).c_str());
@@ -787,9 +829,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         quantize &= name != LLM_TN(model.arch)(LLM_TENSOR_POS_EMBD,    "weight");
         quantize &= name != LLM_TN(model.arch)(LLM_TENSOR_TOKEN_TYPES, "weight");
 
-        // do not quantize Mamba's small yet 2D weights
+        // do not quantize Mamba /Kimi's small conv1d weights
         // NOTE: can't use LLM_TN here because the layer number is not known
-        quantize &= name.find("ssm_conv1d.weight") == std::string::npos;
+        quantize &= name.find("ssm_conv1d") == std::string::npos;
         quantize &= name.find("shortconv.conv.weight") == std::string::npos;
 
         // do not quantize RWKV's small yet 2D weights
@@ -1045,6 +1087,7 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.only_copy                   =*/ false,
         /*.pure                        =*/ false,
         /*.keep_split                  =*/ false,
+        /*.hadamard                    =*/ false,
         /*.imatrix                     =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.tensor_type                 =*/ nullptr,

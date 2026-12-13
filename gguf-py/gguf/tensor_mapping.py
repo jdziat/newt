@@ -228,6 +228,7 @@ class TensorNameMap:
             "transformer_encoder.{bid}.qkv",                                       # neobert
             "layers.{bid}.attn.Wqkv",                                              # modern-bert
             "model.layers.{bid}.self_attn.language_expert_query_key_value",        # cogvlm
+            "model.layers.{bid}.linear_attn.in_proj_qkv",                          # qwen3.5
         ),
 
         # Attention query
@@ -359,6 +360,8 @@ class TensorNameMap:
 
         MODEL_TENSOR.ATTN_GATE: (
             "model.layers.{bid}.self_attn.gate_proj", # afmoe
+            "model.layers.{bid}.linear_attn.in_proj_z",  # qwen3.5
+            "model.layers.{bid}.self_attn.g_proj",    # step3.5 head-wise attention gate
         ),
 
         # Feed-forward norm
@@ -423,6 +426,7 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.router.gate",               # afmoe
             "layers.{bid}.gate",                                # mistral-large
             "backbone.layers.{bid}.mixer.gate",                 # nemotron-h-moe
+            "model.layers.{bid}.moe.gate",                      # step3.5
         ),
 
         MODEL_TENSOR.FFN_GATE_INP_SHEXP: (
@@ -438,6 +442,8 @@ class TensorNameMap:
             "model.layers.{bid}.block_sparse_moe.e_score_correction",       # minimax-m2
             "backbone.layers.{bid}.mixer.gate.e_score_correction",          # nemotron-h-moe
             "model.layers.{bid}.mlp.e_score_correction",                    # exaone-moe
+            "model.layers.{bid}.block_sparse_moe.gate.e_score_correction",  # kimi
+            "model.layers.{bid}.moe.router_bias",                           # step3.5 expert selection bias
         ),
 
         # Feed-forward up
@@ -492,6 +498,7 @@ class TensorNameMap:
             "model.layers.{bid}.feed_forward.experts.up_proj",      # llama4
             "encoder.layers.{bid}.mlp.experts.mlp.w1",              # nomic-bert-moe
             "model.layers.{bid}.block_sparse_moe.experts.up", # smallthinker
+            "model.layers.{bid}.moe.up_proj",                       # step3.5
         ),
 
         MODEL_TENSOR.FFN_UP_SHEXP: (
@@ -502,6 +509,8 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.shared_mlp.up_proj",             # hunyuan
             "layers.{bid}.shared_experts.w3",                        # mistral-large
             "backbone.layers.{bid}.mixer.shared_experts.up_proj",    # nemotron-h-moe
+            "model.layers.{bid}.block_sparse_moe.shared_experts.up_proj", # kimi
+            "model.layers.{bid}.share_expert.up_proj",               # step3.5
         ),
 
         MODEL_TENSOR.FFN_UP_CHEXP: (
@@ -541,6 +550,7 @@ class TensorNameMap:
             "model.layers.{bid}.block_sparse_moe.experts.w1",           # phimoe (merged)
             "model.layers.{bid}.feed_forward.experts.gate_proj",        # llama4
             "model.layers.{bid}.block_sparse_moe.experts.gate",         # smallthinker
+            "model.layers.{bid}.moe.gate_proj",                         # step3.5
         ),
 
         MODEL_TENSOR.FFN_GATE_SHEXP: (
@@ -549,6 +559,8 @@ class TensorNameMap:
             "model.layers.{bid}.feed_forward.shared_expert.gate_proj", # llama4
             "model.layers.{bid}.mlp.shared_mlp.gate_proj",             # hunyuan
             "layers.{bid}.shared_experts.w1",                          # mistral-large
+            "model.layers.{bid}.block_sparse_moe.shared_experts.gate_proj", # kimi
+            "model.layers.{bid}.share_expert.gate_proj",               # step3.5
         ),
 
         MODEL_TENSOR.FFN_GATE_CHEXP: (
@@ -603,6 +615,7 @@ class TensorNameMap:
             "model.layers.{bid}.feed_forward.experts.down_proj",    # llama4
             "encoder.layers.{bid}.mlp.experts.mlp.w2",              # nomic-bert-moe
             "model.layers.{bid}.block_sparse_moe.experts.down",     # smallthinker
+            "model.layers.{bid}.moe.down_proj",                     # step3.5
         ),
 
         MODEL_TENSOR.FFN_DOWN_SHEXP: (
@@ -613,10 +626,22 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.shared_mlp.down_proj",             # hunyuan
             "layers.{bid}.shared_experts.w2",                          # mistral-large
             "backbone.layers.{bid}.mixer.shared_experts.down_proj",    # nemotron-h-moe
+            "model.layers.{bid}.block_sparse_moe.shared_experts.down_proj", # kimi
+            "model.layers.{bid}.share_expert.down_proj",               # step3.5
         ),
 
         MODEL_TENSOR.FFN_DOWN_CHEXP: (
             "model.layers.{bid}.mlp.chunk_experts.down_proj",           # grovemoe
+        ),
+
+        MODEL_TENSOR.FFN_LATENT_UP: (
+            "model.layers.{bid}.mlp.fc1_latent_proj",                        # nemotron-h-moe LatentMoE
+            "backbone.layers.{bid}.mixer.fc1_latent_proj",                   # nemotron-h-moe LatentMoE (backbone prefix)
+        ),
+
+        MODEL_TENSOR.FFN_LATENT_DOWN: (
+            "model.layers.{bid}.mlp.fc2_latent_proj",                        # nemotron-h-moe LatentMoE
+            "backbone.layers.{bid}.mixer.fc2_latent_proj",                   # nemotron-h-moe LatentMoE (backbone prefix)
         ),
 
         MODEL_TENSOR.ATTN_Q_NORM: (
@@ -663,6 +688,10 @@ class TensorNameMap:
             "encoder.layer.{bid}.mlp.layernorm",            # jina-bert-v2
             "encoder.layer.{bid}.layer_norm_2",             # jina-v2-code
             "model.layers.{bid}.final_layernorm",           # bailingmoe2
+        ),
+
+        MODEL_TENSOR.LAYER_OUT_SCALE: (
+            "model.layers.{bid}.layer_scalar",  # gemma4
         ),
 
         MODEL_TENSOR.PER_LAYER_TOKEN_EMBD: (
@@ -759,6 +788,7 @@ class TensorNameMap:
             "model.layers.layers.{bid}.mixer.dt_proj",  # plamo2
             "model.layers.{bid}.linear_attn.dt_proj",   # qwen3next
             "backbone.layers.{bid}.mixer.dt",           # nemotron-h-moe
+            "model.layers.{bid}.self_attn.dt_proj",     # kimi
         ),
 
         MODEL_TENSOR.SSM_DT_NORM: (
@@ -772,6 +802,7 @@ class TensorNameMap:
             "model.layers.{bid}.mamba.A_log",         # jamba falcon-h1 granite-hybrid
             "model.layers.layers.{bid}.mixer.A_log",  # plamo2
             "model.layers.{bid}.linear_attn.A_log",   # qwen3next
+            "model.layers.{bid}.self_attn.A_log",     # kimi
         ),
 
         MODEL_TENSOR.SSM_B_NORM: (
@@ -797,6 +828,7 @@ class TensorNameMap:
             "model.layers.{bid}.mamba.norm",        # falcon-h1 granite-hybrid
             "model.layers.{bid}.linear_attn.norm",  # qwen3next
             "backbone.layers.{bid}.mixer.norm",     # mamba2
+            "model.layers.{bid}.self_attn.o_norm",  # kimi
         ),
 
         MODEL_TENSOR.SSM_OUT: (
@@ -807,10 +839,53 @@ class TensorNameMap:
             "model.layers.layers.{bid}.mixer.out_proj",  # plamo2
         ),
 
+        MODEL_TENSOR.SSM_ALPHA: (
+            "model.layers.{bid}.linear_attn.in_proj_a",  # qwen3.5
+        ),
+
         MODEL_TENSOR.SSM_BETA_ALPHA: (
             "model.layers.{bid}.linear_attn.in_proj_ba",  # qwen3next
         ),
 
+        # Kimi Linear KDA (using SSM_ prefix for consistency)
+        MODEL_TENSOR.SSM_CONV1D_Q: (
+            "model.layers.{bid}.self_attn.q_conv1d",
+        ),
+        MODEL_TENSOR.SSM_CONV1D_K: (
+            "model.layers.{bid}.self_attn.k_conv1d",
+        ),
+        MODEL_TENSOR.SSM_CONV1D_V: (
+            "model.layers.{bid}.self_attn.v_conv1d",
+        ),
+        MODEL_TENSOR.SSM_F_A: (
+            "model.layers.{bid}.self_attn.f_a_proj",
+        ),
+        MODEL_TENSOR.SSM_F_B: (
+            "model.layers.{bid}.self_attn.f_b_proj",
+        ),
+        MODEL_TENSOR.SSM_BETA: (
+            "model.layers.{bid}.linear_attn.in_proj_b",  # qwen3.5
+            "model.layers.{bid}.self_attn.b_proj",       # Kimi Linear
+        ),
+        MODEL_TENSOR.SSM_G_A: (
+            "model.layers.{bid}.self_attn.g_a_proj",
+        ),
+        MODEL_TENSOR.SSM_G_B: (
+            "model.layers.{bid}.self_attn.g_b_proj",
+        ),
+        # glm-dsa (GLM-5.3) hyper-connections and DSA indexer
+        MODEL_TENSOR.HC_ATTN_FN:    ("model.layers.{bid}.hc_attn_fn",),
+        MODEL_TENSOR.HC_ATTN_BASE:  ("model.layers.{bid}.hc_attn_base",),
+        MODEL_TENSOR.HC_ATTN_SCALE: ("model.layers.{bid}.hc_attn_scale",),
+        MODEL_TENSOR.HC_FFN_FN:     ("model.layers.{bid}.hc_ffn_fn",),
+        MODEL_TENSOR.HC_FFN_BASE:   ("model.layers.{bid}.hc_ffn_base",),
+        MODEL_TENSOR.HC_FFN_SCALE:  ("model.layers.{bid}.hc_ffn_scale",),
+        MODEL_TENSOR.INDEXER_ATTN_Q_B:  ("model.layers.{bid}.self_attn.indexer.wq_b",),
+        MODEL_TENSOR.INDEXER_ATTN_K:    ("model.layers.{bid}.self_attn.indexer.wk",),
+        MODEL_TENSOR.INDEXER_K_NORM:    ("model.layers.{bid}.self_attn.indexer.k_norm",),
+        MODEL_TENSOR.INDEXER_PROJ:      ("model.layers.{bid}.self_attn.indexer.weights_proj",),
+        MODEL_TENSOR.INDEXER_KPOOL_APE: ("model.layers.{bid}.self_attn.indexer.index_kpool_compress_ape",),
+        MODEL_TENSOR.INDEXER_KPOOL_GATE: ("model.layers.{bid}.self_attn.indexer.index_kpool_compress_gate",),
         MODEL_TENSOR.TIME_MIX_W0: (
             "model.layers.{bid}.attention.w0",            # rwkv7
         ),
@@ -1255,7 +1330,9 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_MMPROJ: (
             "multi_modal_projector.linear_{bid}",
+            "mm_projector.proj.linear_{bid}", # Kimi-K2.5
             "visual.merger.mlp.{bid}", # qwen2vl
+            "mlp_AR.linear_{bid}", # PaddleOCR-VL
             "merger.mlp.{bid}",
         ),
 
@@ -1263,6 +1340,7 @@ class TensorNameMap:
             "model.connector.modality_projection.proj", # SmolVLM
             "model.vision.linear_proj.linear_proj", # cogvlm
             "visual.merger.proj", # glm4v
+            "model.projector.layers", # deepseek-ocr-2 linear projector
         ),
 
         MODEL_TENSOR.V_MMPROJ_MLP: (
@@ -1294,6 +1372,7 @@ class TensorNameMap:
             "visual.patch_embed.proj", # qwen2vl
             "vision_tower.patch_embed.proj", # kimi-vl
             "model.vision.patch_embedding.proj", # cogvlm
+            "model.sam_model.patch_embed.proj", # deepseek-ocr-2 SAM
             "siglip2.vision_model.embeddings.patch_embedding",
         ),
 
@@ -1311,11 +1390,14 @@ class TensorNameMap:
             "visual.pos_embed", # qwen3vl
             "model.vision.patch_embedding.position_embedding", # cogvlm
             "visual.embeddings.position_embedding", # glm4v
+            "model.sam_model.pos_embed", # deepseek-ocr-2 SAM
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_QKV: (
             "visual.blocks.{bid}.attn.qkv", # qwen3vl
             "model.vision.transformer.layers.{bid}.attention.query_key_value", # cogvlm
+            "vision_tower.encoder.blocks.{bid}.wqkv", # Kimi-K2.5
+            "model.sam_model.blocks.{bid}.attn.qkv", # deepseek-ocr-2 SAM
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_Q: (
@@ -1334,6 +1416,7 @@ class TensorNameMap:
         MODEL_TENSOR.V_ENC_ATTN_Q_NORM: (
             "vision_tower.vision_model.encoder.layers.{bid}.attn.q_norm", # InternVL
             "model.vision_tower.encoder.layer.{bid}.attention.q_norm", # Intern-S1
+            "visual.blocks.{bid}.attn.q_norm", # glm-ocr
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_K: (
@@ -1352,6 +1435,7 @@ class TensorNameMap:
         MODEL_TENSOR.V_ENC_ATTN_K_NORM: (
             "vision_tower.vision_model.encoder.layers.{bid}.attn.k_norm", # InternVL
             "model.vision_tower.encoder.layer.{bid}.attention.k_norm", # Intern-S1
+            "visual.blocks.{bid}.attn.k_norm", # glm-ocr
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_V: (
@@ -1380,6 +1464,7 @@ class TensorNameMap:
             "vision_tower.encoder.blocks.{bid}.norm0", # kimi-vl (norm0/norm1)
             "model.vision.transformer.layers.{bid}.input_layernorm", # cogvlm
             "siglip2.vision_model.encoder.layers.{bid}.layer_norm1",
+            "model.sam_model.blocks.{bid}.norm1", # deepseek-ocr-2 SAM
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
@@ -1396,6 +1481,7 @@ class TensorNameMap:
             "vision_tower.encoder.blocks.{bid}.wo", # kimi-vl
             "model.vision.transformer.layers.{bid}.attention.dense", # cogvlm
             "siglip2.vision_model.encoder.layers.{bid}.self_attn.out_proj", # youtuvl
+            "model.sam_model.blocks.{bid}.attn.proj", # deepseek-ocr-2 SAM
         ),
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
@@ -1411,6 +1497,7 @@ class TensorNameMap:
             "vision_tower.encoder.blocks.{bid}.norm1", # kimi-vl (norm0/norm1)
             "model.vision.transformer.layers.{bid}.post_attention_layernorm", # cogvlm
             "siglip2.vision_model.encoder.layers.{bid}.layer_norm2",
+            "model.sam_model.blocks.{bid}.norm2", # deepseek-ocr-2 SAM
         ),
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
@@ -1427,6 +1514,7 @@ class TensorNameMap:
             "vision_tower.encoder.blocks.{bid}.mlp.fc0", # kimi-vl (fc0/fc1)
             "model.vision.transformer.layers.{bid}.mlp.fc1", # cogvlm
             "siglip2.vision_model.encoder.layers.{bid}.mlp.fc1",
+            "model.sam_model.blocks.{bid}.mlp.lin1", # deepseek-ocr-2 SAM
         ),
 
         MODEL_TENSOR.V_ENC_FFN_GATE: (
@@ -1449,6 +1537,7 @@ class TensorNameMap:
             "vision_tower.encoder.blocks.{bid}.mlp.fc1", # kimi-vl (fc0/fc1)
             "model.vision.transformer.layers.{bid}.mlp.fc2", # cogvlm
             "siglip2.vision_model.encoder.layers.{bid}.mlp.fc2",
+            "model.sam_model.blocks.{bid}.mlp.lin2", # deepseek-ocr-2 SAM
         ),
 
         MODEL_TENSOR.V_LAYER_SCALE_1: (
@@ -1490,8 +1579,10 @@ class TensorNameMap:
             "multi_modal_projector.norm",
             "multi_modal_projector.layer_norm",
             "multi_modal_projector.pre_norm",
+            "mm_projector.pre_norm", # Kimi-K2.5
             "pre_mm_projector_norm",
             "model.vision.linear_proj.norm1", # cogvlm
+            "mlp_AR.pre_norm", # PaddleOCR-VL
             "merger.ln_q",
         ),
 
@@ -1517,6 +1608,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_RESMPL_ATTN_OUT: (
             "resampler.attn.out_proj",
+            "model.vision_model.head.attention.out_proj",
         ),
 
         MODEL_TENSOR.V_RESMPL_KV: (
@@ -1590,6 +1682,72 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_TOK_EOI: (
             "model.vision.eoi", # cogvlm
+        ),
+
+        # SAM relative position (deepseek-ocr-2)
+
+        MODEL_TENSOR.V_ENC_REL_POS_H: (
+            "model.sam_model.blocks.{bid}.attn.rel_pos_h", # deepseek-ocr-2 SAM
+        ),
+
+        MODEL_TENSOR.V_ENC_REL_POS_W: (
+            "model.sam_model.blocks.{bid}.attn.rel_pos_w", # deepseek-ocr-2 SAM
+        ),
+
+        # secondary vision encoder (deepseek-ocr-2 Qwen2)
+
+        MODEL_TENSOR.V_ENC2_INPUT_NORM: (
+            "model.qwen2_model.model.model.layers.{bid}.input_layernorm", # deepseek-ocr-2
+        ),
+
+        MODEL_TENSOR.V_ENC2_ATTN_Q: (
+            "model.qwen2_model.model.model.layers.{bid}.self_attn.q_proj", # deepseek-ocr-2
+        ),
+
+        MODEL_TENSOR.V_ENC2_ATTN_K: (
+            "model.qwen2_model.model.model.layers.{bid}.self_attn.k_proj", # deepseek-ocr-2
+        ),
+
+        MODEL_TENSOR.V_ENC2_ATTN_V: (
+            "model.qwen2_model.model.model.layers.{bid}.self_attn.v_proj", # deepseek-ocr-2
+        ),
+
+        MODEL_TENSOR.V_ENC2_ATTN_O: (
+            "model.qwen2_model.model.model.layers.{bid}.self_attn.o_proj", # deepseek-ocr-2
+        ),
+
+        MODEL_TENSOR.V_ENC2_POST_ATTN_NORM: (
+            "model.qwen2_model.model.model.layers.{bid}.post_attention_layernorm", # deepseek-ocr-2
+        ),
+
+        MODEL_TENSOR.V_ENC2_FFN_GATE: (
+            "model.qwen2_model.model.model.layers.{bid}.mlp.gate_proj", # deepseek-ocr-2
+        ),
+
+        MODEL_TENSOR.V_ENC2_FFN_UP: (
+            "model.qwen2_model.model.model.layers.{bid}.mlp.up_proj", # deepseek-ocr-2
+        ),
+
+        MODEL_TENSOR.V_ENC2_FFN_DOWN: (
+            "model.qwen2_model.model.model.layers.{bid}.mlp.down_proj", # deepseek-ocr-2
+        ),
+
+        # SAM neck (deepseek-ocr-2, indexed: 0=conv1, 1=ln1, 2=conv2, 3=ln2)
+
+        MODEL_TENSOR.V_NECK_CONV1: (
+            "model.sam_model.neck.0", # deepseek-ocr-2 SAM (Conv2D 3x3)
+        ),
+
+        MODEL_TENSOR.V_NECK_LN1: (
+            "model.sam_model.neck.1", # deepseek-ocr-2 SAM (LayerNorm)
+        ),
+
+        MODEL_TENSOR.V_NECK_CONV2: (
+            "model.sam_model.neck.2", # deepseek-ocr-2 SAM (Conv2D 1x1)
+        ),
+
+        MODEL_TENSOR.V_NECK_LN2: (
+            "model.sam_model.neck.3", # deepseek-ocr-2 SAM (LayerNorm)
         ),
 
         # audio (mtmd)

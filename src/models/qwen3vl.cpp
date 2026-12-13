@@ -115,6 +115,12 @@ llm_build_qwen3vl::llm_build_qwen3vl(const llama_model & model, const llm_graph_
 
     cur = inpL;
 
+    // Save the pre-norm last hidden state.  Qwen-Image-2.1 conditions the DiT
+    // on this tensor: the reference pipeline hooks text_model.norm and returns
+    // its INPUT, treating the post-norm output as corrupted signal.
+    cb(cur, "result_embd_raw", -1);
+    res->t_embd_raw = cur;
+
     cur = build_norm(cur,
             model.output_norm, NULL,
             LLM_NORM_RMS, -1);

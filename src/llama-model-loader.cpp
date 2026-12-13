@@ -1,4 +1,7 @@
 #include "llama-model-loader.h"
+#include "llama-ep.h"
+#include <unordered_set>
+#include "llama-tp.h"
 
 #include "ggml.h"
 
@@ -385,6 +388,7 @@ namespace GGUFMeta {
     }
 
     template bool llama_model_loader::get_arr<std::vector<std::string>>(enum llm_kv kid, std::vector<std::string> & result, bool required);
+    template bool llama_model_loader::get_arr<std::vector<uint32_t>>(enum llm_kv kid, std::vector<uint32_t> & result, bool required);
 
     template<typename T>
     bool llama_model_loader::get_key(const std::string & key, T & result, bool required) {
@@ -502,12 +506,17 @@ namespace GGUFMeta {
 llama_model_loader::llama_model_loader(
         const std::string & fname,
         std::vector<std::string> & splits,
-        bool use_mmap,
+        int8_t mmap_mode,
         bool use_direct_io,
         bool check_tensors,
         bool no_alloc,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p) {
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        const void * meta_blob,
+        size_t       meta_size) {
+    // AUTO and ON both start out wanting mmap; load_tensors demotes AUTO to false
+    // later if any device in the model's device list lacks mmap_support. OFF never mmaps.
+    bool use_mmap = (mmap_mode != LLAMA_MMAP_OFF);
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
         trace = atoi(getenv("LLAMA_TRACE"));
@@ -528,7 +537,17 @@ llama_model_loader::llama_model_loader(
         /*.ctx      = */ &ctx,
     };
 
-    meta.reset(gguf_init_from_file(fname.c_str(), params));
+    const bool from_blob = meta_blob != nullptr;
+    if (from_blob) {
+        meta.reset(gguf_init_from_buffer(meta_blob, meta_size, params));
+        if (!meta) {
+            throw std::runtime_error(format("%s: failed to parse the GGUF metadata blob (%zu bytes)", __func__, meta_size));
+        }
+        use_mmap      = false;
+        use_direct_io = false;
+    } else {
+        meta.reset(gguf_init_from_file(fname.c_str(), params));
+    }
     if (!meta) {
         throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
     }
@@ -536,10 +555,14 @@ llama_model_loader::llama_model_loader(
     get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
     llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
-    files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+    if (from_blob) {
+        files.emplace_back(nullptr); // no file: the data comes over the tp comm
+    } else {
+        files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+    }
     contexts.emplace_back(ctx);
 
-    if (use_mmap && use_direct_io) {
+    if (!from_blob && use_mmap && use_direct_io) {
         if (files.back()->has_direct_io()) {
             LLAMA_LOG_WARN("%s: direct I/O is enabled, disabling mmap\n", __func__);
             use_mmap = false;
@@ -568,6 +591,9 @@ llama_model_loader::llama_model_loader(
     }
     uint16_t n_split = 0;
     get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
+    if (from_blob && n_split > 1) {
+        throw std::runtime_error("tensor parallelism does not support split GGUF files yet");
+    }
 
     // Load additional GGML contexts
     if (n_split > 1) {
@@ -762,6 +788,7 @@ llama_model_loader::llama_model_loader(
     }
 
     this->use_mmap = use_mmap;
+    this->mmap_mode = mmap_mode;
     this->use_direct_io = use_direct_io;
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
@@ -848,7 +875,35 @@ struct ggml_tensor * llama_model_loader::create_tensor(struct ggml_context * ctx
 
     bool duplicated = flags & TENSOR_DUPLICATED;
 
-    struct ggml_tensor * tensor = ggml_dup_tensor(ctx, cur);
+    struct ggml_tensor * tensor = nullptr;
+    if (tp_active()) {
+        // the dimension check above ran against the FULL shape; the tensor we hand out is this rank's shard
+        tp_tensor_shape full{};
+        for (int i = 0; i < 4; i++) {
+            full.ne[i] = cur->ne[i];
+        }
+        full.type = cur->type;
+        // a duplicated token embedding is the output head (see model.cpp), so it is planned as one
+        const std::string plan_name = (duplicated && name == "token_embd.weight") ? std::string("output.weight") : name;
+        const tp_shard    sh = tp->ep ? ep_plan_shard(plan_name, full, tp->rank, tp->n_ranks, tp->ep_interleaved)
+                                       : tp_plan_shard(plan_name, full, tp->rank, tp->effective_shares(), cur->type, tp->n_head > 0 ? tp->n_head : 64, tp->n_main_layers, tp->n_group, tp->q4x_ptr());
+        if (sh.kind == tp_split::EXCLUDED) {
+            // NextN / MTP layer under TP: nothing is created, read or streamed. Same bookkeeping as the model's
+            // "unused tensor" skip (init_mappings adds every file tensor to size_data, unsigned wrap-around nets it out).
+            size_data -= ggml_nbytes(cur);
+            n_created++;
+            return nullptr;
+        }
+        if (sh.kind != tp_split::NONE || sh.absent) {
+            const tp_tensor_shape ss = tp_shard_shape(sh, full);
+            tensor = ggml_new_tensor(ctx, cur->type, GGML_MAX_DIMS, ss.ne);
+        } else {
+            tensor = ggml_dup_tensor(ctx, cur);
+        }
+        tp_tensors[tensor] = tp_entry{plan_name, sh};
+    } else {
+        tensor = ggml_dup_tensor(ctx, cur);
+    }
     ggml_set_name(tensor, ggml_get_name(cur));
 
     if (duplicated) {
@@ -868,6 +923,8 @@ struct ggml_tensor * llama_model_loader::create_tensor_as_view(struct ggml_conte
         return NULL;
     }
 
+    GGML_ASSERT(!tp_active() && "create_tensor_as_view is not shard-aware (full-shape view under tensor parallelism)");
+
     if (cur->type != base->type) {
         throw std::runtime_error(format("%s: tensor '%s' has wrong type; expected %s, got %s", __func__, name.c_str(), ggml_type_name(base->type), ggml_type_name(cur->type)));
     }
@@ -886,6 +943,16 @@ struct ggml_tensor * llama_model_loader::create_tensor_as_view(struct ggml_conte
 
     n_created++;
 
+    return tensor;
+}
+
+struct ggml_tensor * llama_model_loader::create_row_view(struct ggml_context * ctx, struct ggml_tensor * fused, const std::string & name, int64_t row0, int64_t n_rows) {
+    GGML_ASSERT(!tp_active() && "create_row_view is not shard-aware");
+    if (fused == NULL || ggml_n_dims(fused) != 2 || row0 < 0 || n_rows <= 0 || row0 + n_rows > fused->ne[1]) {
+        throw std::runtime_error(format("%s: '%s' rows [%lld, %lld) do not fit the fused tensor", __func__, name.c_str(), (long long) row0, (long long) (row0 + n_rows)));
+    }
+    struct ggml_tensor * tensor = ggml_view_2d(ctx, fused, fused->ne[0], n_rows, fused->nb[1], (size_t) row0 * fused->nb[1]);
+    ggml_set_name(tensor, name.c_str());
     return tensor;
 }
 
@@ -945,8 +1012,205 @@ void llama_model_loader::get_mapping_range(size_t * first, size_t * last, void *
     }
 }
 
+namespace {
+// tp_source over a loader file (read path)
+struct tp_loader_file_source : tp_source {
+    llama_file * f;
+    explicit tp_loader_file_source(llama_file * f_) : f(f_) {}
+    void read(uint64_t off, void * dst, size_t n) override {
+        f->seek(off, SEEK_SET);
+        f->read_raw(dst, n);
+    }
+};
+
+tp_tensor_shape tp_shape_of(const ggml_tensor * t) {
+    tp_tensor_shape s{};
+    for (int i = 0; i < 4; i++) {
+        s.ne[i] = t->ne[i];
+    }
+    s.type = t->type;
+    return s;
+}
+} // namespace
+
+const llama_model_loader::tp_entry * llama_model_loader::tp_entry_of(const ggml_tensor * cur) const {
+    if (!tp_active()) {
+        return nullptr;
+    }
+    auto it = tp_tensors.find(cur);
+    return it == tp_tensors.end() ? nullptr : &it->second;
+}
+
+// Reads this rank's shard of `w` into `cur` (read path: never maps the file). Absent tensors (the embedding on
+// workers) are a zeroed one-row stub and touch no file.
+void llama_model_loader::load_tp_shard(ggml_tensor * cur, const llama_tensor_weight & w, const tp_shard & sh, std::vector<uint8_t> & scratch) const {
+    const size_t n = ggml_nbytes(cur);
+    if (sh.absent) {
+        scratch.assign(n, 0);
+        ggml_backend_tensor_set(cur, scratch.data(), 0, n);
+        return;
+    }
+    const tp_tensor_shape full = tp_shape_of(w.tensor);
+    GGML_ASSERT(tp_shard_nbytes(sh, full) == n);
+    GGML_ASSERT(w.idx < files.size());
+    tp_loader_file_source src(files.at(w.idx).get());
+    const std::string     name = ggml_get_name(cur);
+    uint8_t *             dst;
+    const bool            host = cur->buffer == nullptr || ggml_backend_buffer_is_host(cur->buffer);
+    if (host) {
+        GGML_ASSERT(cur->data != nullptr);
+        dst = (uint8_t *) cur->data;
+    } else {
+        scratch.resize(n);
+        dst = scratch.data();
+    }
+    tp_read_shard(src, w.offs, sh, full, dst, name, tp->rank);
+    if (!host) {
+        ggml_backend_tensor_set(cur, dst, 0, n);
+    }
+    if (check_tensors && !ggml_validate_row_data(cur->type, dst, n)) {
+        throw std::runtime_error(format("tensor '%s' has invalid data", name.c_str()));
+    }
+}
+
+// Rank 0 with a comm: streams every other rank's shard of `w` to that rank. The shard is read from the file and
+// framed chunk by chunk (no staging copy of the whole shard).
+void llama_model_loader::tp_stream_one(const ggml_tensor * cur, const llama_tensor_weight & w) const {
+    if (!tp_active() || !tp->comm || !tp->stream_to_workers || tp->rank != 0 || tp->n_ranks < 2) {
+        return;
+    }
+    const tp_entry * te = tp_entry_of(cur);
+    if (!te) {
+        return;
+    }
+    const tp_tensor_shape full = tp_shape_of(w.tensor);
+    const auto            shares = tp->effective_shares();
+    tp_loader_file_source src(files.at(w.idx).get());
+    for (int r = 1; r < tp->n_ranks; r++) {
+        const tp_shard sh = tp_plan_shard(te->plan_name, full, r, shares, full.type, tp->n_head > 0 ? tp->n_head : 64, 0, tp->n_group, tp->q4x_ptr());
+        if (sh.absent) {
+            continue;
+        }
+        std::string err;
+        const bool ok = tp->comm->stream_tensor(r, te->plan_name, tp_shard_nbytes(sh, full), [&](const tp_comm::tp_emit_fn & emit) {
+            try {
+                return tp_visit_shard(src, w.offs, sh, full, emit, te->plan_name, r);
+            } catch (const std::exception & e) {
+                err = e.what();
+                return false;
+            }
+        });
+        if (!ok) {
+            throw std::runtime_error(format("tp: streaming tensor '%s' to rank %d failed: %s %s", te->plan_name.c_str(), r,
+                                            tp->comm->last_error().c_str(), err.c_str()));
+        }
+    }
+}
+
+bool llama_model_loader::tp_stream_done() {
+    if (!tp_active() || !tp->comm || !tp->stream_to_workers || tp->rank != 0) {
+        return true;
+    }
+    for (int r = 1; r < tp->n_ranks; r++) {
+        if (!tp->comm->stream_end(r)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void llama_model_loader::tp_recv_all() {
+    if (!tp_active() || !tp->recv_from_hub) {
+        return;
+    }
+    if (!tp->comm) {
+        throw std::runtime_error("tp: a worker needs a communicator to receive its tensors");
+    }
+    std::unordered_map<std::string, ggml_tensor *> by_name;
+    for (const auto & kv : tp_tensors) {
+        if (kv.second.shard.absent || kv.second.shard.kind == tp_split::EXCLUDED) {
+            continue;
+        }
+        if (!by_name.emplace(kv.second.plan_name, const_cast<ggml_tensor *>(kv.first)).second) {
+            throw std::runtime_error(format("tp: two tensors are planned under the name '%s'", kv.second.plan_name.c_str()));
+        }
+    }
+    std::unordered_set<std::string> got;
+    std::vector<uint8_t>            scratch;
+    for (;;) {
+        std::string  name;
+        size_t       bytes = 0;
+        ggml_tensor * target = nullptr;
+        bool         host   = false;
+        std::string  why;
+        auto alloc = [&](const std::string & n, size_t b) -> void * {
+            auto it = by_name.find(n);
+            if (it == by_name.end()) {
+                why = format("rank 0 sent tensor '%s', which is not part of rank %d's plan", n.c_str(), tp->rank);
+                return nullptr;
+            }
+            if (got.count(n)) {
+                why = format("rank 0 sent tensor '%s' twice", n.c_str());
+                return nullptr;
+            }
+            ggml_tensor * t = it->second;
+            if (b != ggml_nbytes(t)) {
+                why = format("tensor '%s': rank 0 sent %zu bytes but rank %d's shard is %zu bytes (shard plans disagree)", n.c_str(), b, tp->rank, ggml_nbytes(t));
+                return nullptr;
+            }
+            target = t;
+            host   = t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer) && t->data != nullptr;
+            if (host) {
+                return t->data;
+            }
+            scratch.resize(b);
+            return scratch.data();
+        };
+        if (!tp->comm->recv_tensor(&name, &bytes, alloc, 0, 1800000)) {
+            throw std::runtime_error(format("tp rank %d: receiving tensors from rank 0 failed after %zu of %zu tensors%s%s: %s", tp->rank,
+                                            got.size(), by_name.size(), why.empty() ? "" : " (", why.c_str(), tp->comm->last_error().c_str()));
+        }
+        if (name.empty()) {
+            break; // end marker
+        }
+        if (!host) {
+            ggml_backend_tensor_set(target, scratch.data(), 0, bytes);
+        }
+        if (check_tensors) {
+            std::vector<uint8_t> tmp;
+            const void *         d = scratch.data();
+            if (host) {
+                d = target->data;
+            }
+            if (!ggml_validate_row_data(target->type, d, bytes)) {
+                throw std::runtime_error(format("tensor '%s' has invalid data", name.c_str()));
+            }
+        }
+        got.insert(name);
+    }
+    if (got.size() != by_name.size()) {
+        std::string first;
+        for (const auto & kv : by_name) {
+            if (!got.count(kv.first)) {
+                first = kv.first;
+                break;
+            }
+        }
+        throw std::runtime_error(format("tp rank %d: rank 0 finished streaming but %zu of %zu tensors never arrived (first missing: '%s')", tp->rank,
+                                        by_name.size() - got.size(), by_name.size(), first.c_str()));
+    }
+}
+
 void llama_model_loader::load_data_for(struct ggml_tensor * cur) const {
+    GGML_ASSERT(!(tp_active() && tp->recv_from_hub) && "a tensor-parallel worker has no file to load from");
     const auto & w = require_weight(ggml_get_name(cur));
+
+    if (const tp_entry * te = tp_entry_of(cur); te && (te->shard.kind != tp_split::NONE || te->shard.absent)) {
+        GGML_ASSERT(cur->data != nullptr && "a sharded tensor cannot be mapped in place");
+        std::vector<uint8_t> scratch;
+        load_tp_shard(cur, w, te->shard, scratch);
+        return;
+    }
 
     if (use_mmap) {
         const auto & mapping = mappings.at(w.idx);
@@ -978,6 +1242,7 @@ bool llama_model_loader::load_all_data(
 
     std::vector<no_init<uint8_t>> read_buf;
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+    std::vector<uint8_t> tp_scratch; // reused across sharded tensors (non-host buffers only)
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
     // NVMe raid configurations might require more / larger buffers.
@@ -985,7 +1250,9 @@ bool llama_model_loader::load_all_data(
 
     size_t alignment = 1;
     for (const auto & file : files) {
-        alignment = std::max(file->read_alignment(), alignment);
+        if (file) {
+            alignment = std::max(file->read_alignment(), alignment);
+        }
     }
 
     // Buffer size: balance between memory usage and I/O efficiency
@@ -1092,6 +1359,25 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
+        if (tp_active() && tp->recv_from_hub) {
+            // worker: nothing is read here (there is no file). The one-row stub of an absent tensor is zeroed; every other
+            // tensor arrives from rank 0 in tp_recv_all, keyed by name (the iteration order of the contexts is per rank).
+            const tp_entry * te = tp_entry_of(cur);
+            if (te && te->shard.absent) {
+                load_tp_shard(cur, *weight, te->shard, tp_scratch);
+            }
+            size_done += ggml_nbytes(weight->tensor);
+            continue;
+        }
+
+        if (const tp_entry * te = tp_entry_of(cur); te && (te->shard.kind != tp_split::NONE || te->shard.absent)) {
+            // sharded (or absent) under TP: read only this rank's slice through the read path, never mmap direct-map
+            load_tp_shard(cur, *weight, te->shard, tp_scratch);
+            tp_stream_one(cur, *weight);
+            size_done += ggml_nbytes(weight->tensor); // progress counts the full tensor (size_data is the full model)
+            continue;
+        }
+
         if (use_mmap) {
             const auto & mapping = mappings.at(weight->idx);
             ggml_backend_buffer_t buf_mmap = nullptr;
@@ -1197,6 +1483,7 @@ bool llama_model_loader::load_all_data(
             }
         }
 
+        tp_stream_one(cur, *weight); // replicated tensor: workers get the full bytes (no-op without a streaming comm)
         size_done += n_size;
     }
 

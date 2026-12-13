@@ -218,7 +218,9 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, 
 }
 
 bool llama_kv_cache_iswa::get_can_shift() const {
-    return kv_base->get_size() == kv_swa->get_size();
+    return kv_base->get_can_shift() &&
+           kv_swa->get_can_shift() &&
+           kv_base->get_size() == kv_swa->get_size();
 }
 
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
@@ -243,6 +245,15 @@ llama_kv_cache * llama_kv_cache_iswa::get_base() const {
 
 llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
     return kv_swa.get();
+}
+
+void llama_kv_cache_iswa::set_pin_n_kv(bool pin) const {
+    if (kv_base) {
+        kv_base->set_pin_n_kv(pin);
+    }
+    if (kv_swa) {
+        kv_swa->set_pin_n_kv(pin);
+    }
 }
 
 //

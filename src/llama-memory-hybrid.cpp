@@ -28,7 +28,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+                 uint32_t   n_spec) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -56,7 +57,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         n_seq_max,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recurrent(il); }
-            : filter_recr
+            : filter_recr,
+        n_spec
     )) {}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -143,17 +145,42 @@ void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
+bool llama_memory_hybrid::seq_cp_prefix(llama_seq_id src, llama_seq_id dst, llama_pos p) {
+    if (src == dst || src < 0 || dst < 0 || (uint32_t) src >= mem_recr->size || (uint32_t) dst >= mem_recr->size) {
+        return false;
+    }
+    if (mem_attn->seq_pos_max(dst) >= 0 || mem_recr->seq_pos_max(dst) >= 0) {
+        return false;
+    }
+    const llama_pos pa = mem_attn->seq_pos_max(src);
+    if (pa < 0 || mem_attn->seq_pos_min(src) != 0 || mem_recr->seq_pos_max(src) != pa || p != pa + 1) {
+        return false;
+    }
+    seq_cp(src, dst, -1, -1);
+    return true;
+}
+
 void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
     mem_attn->seq_keep(seq_id);
     mem_recr->seq_keep(seq_id);
 }
 
 void llama_memory_hybrid::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (!mem_attn->get_can_shift()) {
+        // e.g. glm-dsa: positions are cell indices of the DSA cache. A refused no-op (callers must check can_shift) instead of the
+        // K-shift abort the cache would hit at the next update
+        LLAMA_LOG_ERROR("%s: this model's memory does not support position shifts (context shift); request ignored\n", __func__);
+        return;
+    }
     mem_attn->seq_add(seq_id, p0, p1, shift);
     mem_recr->seq_add(seq_id, p0, p1, shift);
 }
 
 void llama_memory_hybrid::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (!mem_attn->get_can_shift()) {
+        LLAMA_LOG_ERROR("%s: this model's memory does not support position shifts (context shift); request ignored\n", __func__);
+        return;
+    }
     mem_attn->seq_div(seq_id, p0, p1, d);
     mem_recr->seq_div(seq_id, p0, p1, d);
 }
@@ -196,6 +223,21 @@ llama_kv_cache * llama_memory_hybrid::get_mem_attn() const {
 
 llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
     return mem_recr.get();
+}
+
+llama_memory_hybrid::state_checkpoint
+llama_memory_hybrid::checkpoint_seq(llama_seq_id seq_id) const {
+    state_checkpoint cp;
+    cp.recr_cp = mem_recr->checkpoint_cell(seq_id);
+    return cp;
+}
+
+void llama_memory_hybrid::restore_seq(const state_checkpoint & cp) {
+    mem_recr->restore_cell(cp.recr_cp);
+}
+
+bool llama_memory_hybrid::seq_rm_attn_only(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    return mem_attn->seq_rm(seq_id, p0, p1);
 }
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}

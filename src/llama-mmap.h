@@ -34,7 +34,10 @@ struct llama_file {
 
     size_t read_alignment() const;
     bool has_direct_io() const;
+    // bytes returned by read_raw / read_raw_unsafe / read_aligned_chunk so far (header parsing included): the W13 shard loader reports it per rank
+    uint64_t bytes_read() const { return bytes_read_; }
 private:
+    uint64_t bytes_read_ = 0;
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
