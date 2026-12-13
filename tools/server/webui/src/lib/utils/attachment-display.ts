@@ -1,9 +1,22 @@
-import { FileTypeCategory } from '$lib/enums';
+import { AttachmentType, FileTypeCategory } from '$lib/enums';
 import { getFileTypeCategory, getFileTypeCategoryByExtension, isImageFile } from '$lib/utils';
 
 export interface AttachmentDisplayItemsOptions {
 	uploadedFiles?: ChatUploadedFile[];
 	attachments?: DatabaseMessageExtra[];
+	/**
+	 * WHICH END THE NEWEST ITEM GOES ON.
+	 *
+	 * The composer's pending uploads read newest-first: it is a stack you are
+	 * still adding to, and the thing you just dropped should be where you are
+	 * looking. An assistant message is the opposite. When an agent turn renders
+	 * three times, those pictures are attempts one, two and three, and both the
+	 * checklist's pips and the model's own prose read left to right; showing
+	 * them reversed told the story backwards.
+	 *
+	 * Defaults to the historical order so no existing caller changes.
+	 */
+	order?: 'newest-first' | 'oldest-first';
 }
 
 /**
@@ -21,12 +34,13 @@ function getUploadedFileCategory(file: ChatUploadedFile): FileTypeCategory | nul
 
 /**
  * Creates a unified list of display items from uploaded files and stored attachments.
- * Items are returned in reverse order (newest first).
+ * Newest first by default; pass `order: 'oldest-first'` for a list that reads as
+ * a sequence rather than a stack.
  */
 export function getAttachmentDisplayItems(
 	options: AttachmentDisplayItemsOptions
 ): ChatAttachmentDisplayItem[] {
-	const { uploadedFiles = [], attachments = [] } = options;
+	const { uploadedFiles = [], attachments = [], order = 'newest-first' } = options;
 	const items: ChatAttachmentDisplayItem[] = [];
 
 	// Add uploaded files (ChatForm)
@@ -44,6 +58,10 @@ export function getAttachmentDisplayItems(
 
 	// Add stored attachments (ChatMessage)
 	for (const [index, attachment] of attachments.entries()) {
+		// A rendered clip is NOT a thumbnail. ChatMessageAssistant plays it with
+		// a <video> element; putting it in this list would add a nameless tile
+		// with no preview that opens a dialog showing nothing.
+		if (attachment.type === AttachmentType.VIDEO) continue;
 		const isImage = isImageFile(attachment);
 
 		items.push({
@@ -57,5 +75,5 @@ export function getAttachmentDisplayItems(
 		});
 	}
 
-	return items.reverse();
+	return order === 'oldest-first' ? items : items.reverse();
 }

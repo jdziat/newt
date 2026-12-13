@@ -396,23 +396,54 @@ class ConversationsStore {
 	/**
 	 * Deletes all conversations and their messages
 	 */
-	async deleteAll(): Promise<void> {
+	/** Pin or unpin one conversation. A pin survives a bulk delete. */
+	async setPinned(convId: string, pinned: boolean): Promise<void> {
+		await DatabaseService.updateConversation(convId, { pinned });
+		const i = this.conversations.findIndex((c) => c.id === convId);
+		if (i !== -1) this.conversations[i] = { ...this.conversations[i], pinned };
+	}
+
+	/** Replace one conversation's labels. */
+	async setLabels(convId: string, labels: string[]): Promise<void> {
+		const clean = Array.from(new Set(labels.map((l) => l.trim()).filter(Boolean))).slice(0, 12);
+		await DatabaseService.updateConversation(convId, { labels: clean });
+		const i = this.conversations.findIndex((c) => c.id === convId);
+		if (i !== -1) this.conversations[i] = { ...this.conversations[i], labels: clean };
+	}
+
+	/**
+	 * PINNED CONVERSATIONS SURVIVE. This used to walk every row and delete it,
+	 * which made one mis-click unrecoverable; a pin is the user's way of saying
+	 * a chat is not part of "all".
+	 *
+	 * Returns what it did, so the caller can say so rather than claiming
+	 * everything went.
+	 */
+	async deleteAll(): Promise<{ deleted: number; kept: number }> {
 		try {
 			const allConversations = await DatabaseService.getAllConversations();
+			const doomed = allConversations.filter((c) => !c.pinned);
+			const kept = allConversations.length - doomed.length;
 
-			for (const conv of allConversations) {
+			for (const conv of doomed) {
 				await DatabaseService.deleteConversation(conv.id);
 			}
 
 			this.clearActiveConversation();
-			this.conversations = [];
+			this.conversations = allConversations.filter((c) => c.pinned);
 
-			toast.success('All conversations deleted');
+			toast.success(
+				kept > 0
+					? `Deleted ${doomed.length}, kept ${kept} pinned`
+					: `Deleted ${doomed.length} conversation${doomed.length === 1 ? '' : 's'}`
+			);
 
 			await goto(`?new_chat=true#/`);
+			return { deleted: doomed.length, kept };
 		} catch (error) {
 			console.error('Failed to delete all conversations:', error);
 			toast.error('Failed to delete conversations');
+			return { deleted: 0, kept: 0 };
 		}
 	}
 

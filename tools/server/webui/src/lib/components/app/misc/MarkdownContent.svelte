@@ -44,7 +44,7 @@
 	let pendingMarkdown: string | null = null;
 	let isProcessing = false;
 
-	const themeStyleId = `highlight-theme-${(window.idxThemeStyle = (window.idxThemeStyle ?? 0) + 1)}`;
+	const themeStyleId = `highlight-theme-${browser ? (window.idxThemeStyle = (window.idxThemeStyle ?? 0) + 1) : 0}`;
 
 	let processor = $derived(() => {
 		return remark()
@@ -148,7 +148,9 @@
 		const position = node.position;
 
 		if (position?.start?.offset != null && position?.end?.offset != null) {
-			return `hast-${position.start.offset}-${position.end.offset}`;
+			const nNode = node as { value?: string; children?: unknown[] };
+			const text = nNode.value ?? JSON.stringify(nNode.children?.map((child) => (child as { value?: string }).value ?? '').join('') ?? '');
+			return `hast-${position.start.offset}-${position.end.offset}-${text}`;
 		}
 
 		return `${node.type}-${indexFallback}`;

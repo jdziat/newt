@@ -296,9 +296,11 @@ class SettingsStore {
 	syncWithServerDefaults(): void {
 		const propsDefaults = this.getServerDefaults();
 
+		// P3-4. A `console.warn` on the ORDINARY case. A router-mode server has no
+		// `default_generation_settings` to publish, so this fired on every load on
+		// every router host -- warning about a configuration that is correct. The
+		// early return is the whole of the behaviour; the warning was the defect.
 		if (Object.keys(propsDefaults).length === 0) {
-			console.warn('No server defaults available for initialization');
-
 			return;
 		}
 

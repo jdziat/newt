@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Trash2, Pencil, MoreHorizontal, Download, Loader2, Square } from '@lucide/svelte';
+	import { Trash2, Pencil, MoreHorizontal, Download, Loader2, Square, Pin, PinOff } from '@lucide/svelte';
 	import { ActionDropdown } from '$lib/components/app';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import { getAllLoadingChats } from '$lib/stores/chat.svelte';
@@ -14,6 +14,7 @@
 		onEdit?: (id: string) => void;
 		onSelect?: (id: string) => void;
 		onStop?: (id: string) => void;
+		onTogglePin?: (id: string, pinned: boolean) => void;
 	}
 
 	let {
@@ -23,6 +24,7 @@
 		onEdit,
 		onSelect,
 		onStop,
+		onTogglePin,
 		isActive = false
 	}: Props = $props();
 
@@ -96,6 +98,15 @@
 	onmouseleave={handleMouseLeave}
 >
 	<div class="flex min-w-0 flex-1 items-center gap-2">
+		<!-- THE PIN IS VISIBLE WITHOUT OPENING A MENU, because it changes what
+		     "Delete all chats" does to this row. -->
+		{#if conversation.pinned}
+			<Pin
+				class="h-3 w-3 shrink-0 text-muted-foreground"
+				aria-label="Pinned, kept when chats are deleted in bulk"
+				data-testid="conversation-pinned"
+			/>
+		{/if}
 		{#if isLoading}
 			<Tooltip.Root>
 				<Tooltip.Trigger>
@@ -133,6 +144,14 @@
 				triggerTooltip="More actions"
 				bind:open={dropdownOpen}
 				actions={[
+					{
+						icon: conversation.pinned ? PinOff : Pin,
+						label: conversation.pinned ? 'Unpin' : 'Pin',
+						onclick: (e) => {
+							e.stopPropagation();
+							onTogglePin?.(conversation.id, !conversation.pinned);
+						}
+					},
 					{
 						icon: Pencil,
 						label: 'Edit',

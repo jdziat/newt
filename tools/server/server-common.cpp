@@ -9,6 +9,8 @@
 
 #include "server-common.h"
 
+#include <cmath>
+#include <cstring>
 #include <random>
 #include <sstream>
 #include <fstream>
@@ -128,6 +130,18 @@ std::map<int, float> parse_lora_request(const json & data) {
     return lora;
 }
 
+std::vector<parsed_lora_entry> parse_lora_request_ext(const json & data) {
+    std::vector<parsed_lora_entry> result;
+    for (const auto & entry : data) {
+        parsed_lora_entry e;
+        e.id    = json_value(entry, "id",    -1);
+        e.path  = json_value(entry, "path",  std::string());
+        e.scale = json_value(entry, "scale", 1.0f);
+        result.push_back(std::move(e));
+    }
+    return result;
+}
+
 bool are_lora_equal(
         const std::vector<common_adapter_lora_info> & l1,
         const std::vector<common_adapter_lora_info> & l2) {
@@ -233,10 +247,10 @@ server_tokens::server_tokens(const llama_tokens & tokens, bool has_mtmd) : has_m
 
 llama_pos server_tokens::pos_next() const {
     if (!has_mtmd) {
-        return tokens.size();
+        return pos_base + tokens.size();
     }
 
-    llama_pos res = tokens.size();
+    llama_pos res = pos_base + tokens.size();
 
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         const auto & chunk = it->second;
@@ -312,7 +326,7 @@ void server_tokens::push_back(server_tokens & tokens) {
         // Assert if we are copying MTMD chunks to a server_tokens that does not have mtmd.
         // We could also just check, but this will prevent silently dropping MTMD data.
         GGML_ASSERT(has_mtmd);
-        for (auto it = tokens.map_idx_to_media.begin(); it != tokens.map_idx_to_media.end(); ) {
+        for (auto it = tokens.map_idx_to_media.begin(); it != tokens.map_idx_to_media.end(); ++it) {
             auto * chunk = tokens.map_idx_to_media[it->first].get();
             mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_copy(chunk));
             map_idx_to_media[start_idx + it->first] = std::move(new_chunk);
@@ -484,8 +498,9 @@ int32_t server_tokens::process_chunk(
 
 server_tokens server_tokens::clone() const {
     server_tokens res;
-    res.has_mtmd = has_mtmd;
-    res.tokens   = tokens;
+    res.has_mtmd  = has_mtmd;
+    res.pos_base  = pos_base;
+    res.tokens    = tokens;
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;
@@ -633,9 +648,105 @@ static std::string fnv_hash(const uint8_t * data, size_t len) {
     return std::to_string(hash);
 }
 
+static const char SERVER_VIDEO_MAGIC[8] = { 'S', 'A', 'L', 'V', 'I', 'D', '0', '1' };
+
+raw_buffer server_video_pack(const std::vector<raw_buffer> & frames, float fps, const std::vector<int64_t> & frame_indices) {
+    raw_buffer out(SERVER_VIDEO_MAGIC, SERVER_VIDEO_MAGIC + sizeof(SERVER_VIDEO_MAGIC));
+    auto put = [&out](const void * p, size_t n) {
+        const uint8_t * b = static_cast<const uint8_t *>(p);
+        out.insert(out.end(), b, b + n);
+    };
+    const uint32_t n = (uint32_t) frames.size(), ni = (uint32_t) frame_indices.size();
+    put(&n, 4);
+    put(&fps, 4);
+    put(&ni, 4);
+    for (int64_t i : frame_indices) { put(&i, 8); }
+    for (const auto & f : frames) {
+        const uint64_t sz = f.size();
+        put(&sz, 8);
+        out.insert(out.end(), f.begin(), f.end());
+    }
+    return out;
+}
+
+bool server_video_unpack(const raw_buffer & buf, server_video & out) {
+    if (buf.size() < sizeof(SERVER_VIDEO_MAGIC) + 12 || memcmp(buf.data(), SERVER_VIDEO_MAGIC, sizeof(SERVER_VIDEO_MAGIC)) != 0) {
+        return false;
+    }
+    size_t off = sizeof(SERVER_VIDEO_MAGIC);
+    auto get = [&](void * p, size_t n) {
+        if (buf.size() - off < n) { return false; }
+        memcpy(p, buf.data() + off, n);
+        off += n;
+        return true;
+    };
+    uint32_t n = 0, ni = 0;
+    float fps = 0.0f;
+    if (!get(&n, 4) || !get(&fps, 4) || !get(&ni, 4)) { return false; }
+    if (n < 2 || n > MTMD_VIDEO_MAX_FRAMES || (ni != 0 && ni != n)) { return false; }
+    server_video v;
+    v.fps = fps;
+    for (uint32_t i = 0; i < ni; ++i) {
+        int64_t x = 0;
+        if (!get(&x, 8)) { return false; }
+        v.frame_indices.push_back(x);
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        uint64_t sz = 0;
+        if (!get(&sz, 8) || sz > buf.size() - off) { return false; }
+        v.frames.emplace_back(buf.begin() + off, buf.begin() + off + sz);
+        off += sz;
+    }
+    if (off != buf.size()) { return false; }
+    out = std::move(v);
+    return true;
+}
+
+// the decoded frames of a clip (each one an ordinary image file) as one video bitmap; every frame must decode to an image of the same size
+static mtmd_bitmap * video_bitmap_from_frames(mtmd_context * mctx, const server_video & v) {
+    std::vector<unsigned char> pixels;
+    uint32_t nx = 0, ny = 0;
+    for (size_t i = 0; i < v.frames.size(); ++i) {
+        mtmd::bitmap frame(mtmd_helper_bitmap_init_from_buf(mctx, v.frames[i].data(), v.frames[i].size()));
+        if (!frame.ptr || mtmd_bitmap_is_audio(frame.ptr.get()) || mtmd_bitmap_is_video(frame.ptr.get())) {
+            throw std::invalid_argument("video frame " + std::to_string(i) + " is not a decodable image");
+        }
+        if (i == 0) {
+            nx = frame.nx();
+            ny = frame.ny();
+            if ((size_t) nx * ny * v.frames.size() > MTMD_VIDEO_MAX_PIXELS) {
+                throw std::invalid_argument("the video is too large: " + std::to_string(v.frames.size()) + " frames of " + std::to_string(nx) + "x" + std::to_string(ny) +
+                                            " pixels exceed " + std::to_string(MTMD_VIDEO_MAX_PIXELS) + " pixels in total, send smaller frames");
+            }
+            pixels.reserve((size_t) nx * ny * 3 * v.frames.size());
+        } else if (frame.nx() != nx || frame.ny() != ny) {
+            throw std::invalid_argument("video frame " + std::to_string(i) + " is " + std::to_string(frame.nx()) + "x" + std::to_string(frame.ny()) +
+                                        ", the first frame is " + std::to_string(nx) + "x" + std::to_string(ny) + ": all frames must have one size");
+        }
+        pixels.insert(pixels.end(), frame.data(), frame.data() + frame.n_bytes());
+    }
+    mtmd_bitmap * bmp = mtmd_bitmap_init_from_video(nx, ny, (uint32_t) v.frames.size(), pixels.data(), v.fps, v.frame_indices.empty() ? nullptr : v.frame_indices.data());
+    if (!bmp) {
+        throw std::invalid_argument("the video clip is not acceptable (frames: 2.." + std::to_string(MTMD_VIDEO_MAX_FRAMES) + ", fps > 0, frame_indices non-decreasing)");
+    }
+    // the cache id covers the pixels and the timing (the same frames at another frame rate are another prompt)
+    std::string key = fnv_hash(pixels.data(), pixels.size()) + "@" + std::to_string(v.fps);
+    for (int64_t i : v.frame_indices) { key += "," + std::to_string(i); }
+    mtmd_bitmap_set_id(bmp, fnv_hash(reinterpret_cast<const uint8_t *>(key.data()), key.size()).c_str());
+    return bmp;
+}
+
 server_tokens process_mtmd_prompt(mtmd_context * mctx, std::string prompt, std::vector<raw_buffer> files) {
     mtmd::bitmaps bitmaps;
     for (auto & file : files) {
+        server_video video;
+        if (server_video_unpack(file, video)) {
+            if (!mtmd_support_video(mctx)) {
+                throw std::runtime_error("video input is not supported by this model");
+            }
+            bitmaps.entries.push_back(mtmd::bitmap(video_bitmap_from_frames(mctx, video)));
+            continue;
+        }
         mtmd::bitmap bmp(mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size()));
         if (!bmp.ptr) {
             throw std::runtime_error("Failed to load image or audio file");
@@ -828,12 +939,71 @@ static void handle_media(
 }
 
 // used by /chat/completions endpoint
+void server_arch_chat_policy(const std::string & arch, server_chat_params & opt) {
+    if (arch == "deepseek4") {
+        // a template that carries the DSML tool prompt (models/templates/deepseek-ai-DeepSeek-V4-Flash.jinja, written into the GGUF by the converter or by
+        // scripts/dsv4-patch-chat-template.py) takes tools; the older simple template in already converted files raises on them, so those keep the 400
+        const bool dsml = opt.tmpls && common_chat_templates_source(opt.tmpls.get()).find("<｜DSML｜tool_calls>") != std::string::npos;
+        opt.refuse_tools             = !dsml;
+        opt.refuse_forced_tool_choice = dsml;   // no grammar constrains the DSML format, so "required" / a named function could not be honoured
+        opt.explicit_enable_thinking = true;
+    }
+}
+
+// "required" or a named function: the request insists on a tool call. "auto" / "none" / absent / null are not.
+static bool request_forces_tool_call(const json & body) {
+    if (!body.contains("tool_choice") || body.at("tool_choice").is_null()) {
+        return false;
+    }
+    const auto & tc = body.at("tool_choice");
+    return !tc.is_string() || (tc.get<std::string>() != "auto" && tc.get<std::string>() != "none");
+}
+
+// true when the request asks for anything tool related: tools, a forcing tool_choice, tool results or assistant tool calls
+static bool request_uses_tools(const json & body) {
+    const auto tools = json_value(body, "tools", json());
+    if (tools.is_array() && !tools.empty()) {
+        return true;
+    }
+    if (body.contains("tool_choice") && !body.at("tool_choice").is_null()) {   // null = absent (client libraries serialise an unset field as null)
+        const auto & tc = body.at("tool_choice");
+        // "auto" / "none" are the defaults an OpenAI client sends without tools; "required" or a named function asks for a call
+        if (!tc.is_string() || (tc.get<std::string>() != "auto" && tc.get<std::string>() != "none")) {
+            return true;
+        }
+    }
+    if (body.contains("messages") && body.at("messages").is_array()) {
+        for (const auto & msg : body.at("messages")) {
+            if (!msg.is_object()) {
+                continue;
+            }
+            const std::string role = json_value(msg, "role", std::string());
+            if (role == "tool" || role == "function") {
+                return true;
+            }
+            if (msg.contains("tool_calls") && msg.at("tool_calls").is_array() && !msg.at("tool_calls").empty()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files)
 {
     json llama_params;
+
+    if (opt.refuse_tools && request_uses_tools(body)) {
+        throw std::invalid_argument("tool calling is not supported by this model yet: its chat template has no tool format (the DSML tool prompt is not implemented). "
+                                    "Remove \"tools\", \"tool_choice\" and tool / tool_calls messages from the request.");
+    }
+    if (opt.refuse_forced_tool_choice && request_forces_tool_call(body)) {
+        throw std::invalid_argument("tool_choice \"required\" or a named function is not supported by this model: its DSML tool format has no grammar to force a call. "
+                                    "Use \"auto\" (the model decides) or \"none\".");
+    }
 
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
@@ -921,6 +1091,53 @@ json oaicompat_chat_params_parse(
                 p["text"] = mtmd_default_marker();
                 p.erase("image_url");
 
+            } else if (type == "video_url" || type == "video") {
+                // a clip: the frames (the same url forms as image_url) and the frame rate; the prompt gets one marker. There is no container decoder in the
+                // server: extract the frames first, for example `ffmpeg -i in.mp4 -vf fps=2 frame_%04d.png`
+                if (!opt.allow_video) {
+                    throw std::runtime_error("video input is not supported - hint: it needs a Qwen4 model and its mmproj");
+                }
+                json video = json_value(p, type, json::object());
+                if (!video.contains("frames") || !video.at("frames").is_array()) {
+                    throw std::invalid_argument(type + ".frames is required: a list of frames ({\"url\": ...} like image_url). The server does not decode video "
+                                                "files; extract the frames first, for example: ffmpeg -i in.mp4 -vf fps=2 frame_%04d.png");
+                }
+                const json & jframes = video.at("frames");
+                if (jframes.size() < 2) {
+                    throw std::invalid_argument(type + ".frames needs at least 2 frames (a temporal patch is two frames)");
+                }
+                if (jframes.size() > MTMD_VIDEO_MAX_FRAMES) {
+                    throw std::invalid_argument(type + ".frames: at most " + std::to_string(MTMD_VIDEO_MAX_FRAMES) + " frames");
+                }
+                const double fps = json_value(video, "fps", 0.0);
+                if (!(fps > 0.0) || !std::isfinite(fps)) {
+                    throw std::invalid_argument(type + ".fps is required: the frame rate of the frames you send (or, with frame_indices, of the original video), a positive number");
+                }
+                std::vector<int64_t> indices;
+                if (video.contains("frame_indices")) {
+                    const json & ji = video.at("frame_indices");
+                    if (!ji.is_array() || ji.size() != jframes.size()) {
+                        throw std::invalid_argument(type + ".frame_indices must be a list with one index per frame");
+                    }
+                    for (const auto & x : ji) {
+                        if (!x.is_number_integer() || x.get<int64_t>() < 0 || (!indices.empty() && x.get<int64_t>() < indices.back())) {
+                            throw std::invalid_argument(type + ".frame_indices must be non-negative integers, not decreasing");
+                        }
+                        indices.push_back(x.get<int64_t>());
+                    }
+                }
+                std::vector<raw_buffer> frames;
+                for (const auto & jf : jframes) {
+                    json frame = jf.is_string() ? json{{"url", jf.get<std::string>()}} : jf;
+                    handle_media(frames, frame, opt.media_path);
+                }
+                out_files.push_back(server_video_pack(frames, (float) fps, indices));
+
+                // replace this chunk with a marker
+                p["type"] = "text";
+                p["text"] = mtmd_default_marker();
+                p.erase(type);
+
             } else if (type == "input_audio") {
                 if (!opt.allow_audio) {
                     throw std::runtime_error("audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
@@ -977,6 +1194,13 @@ json oaicompat_chat_params_parse(
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
     }
 
+    // deepseek4: the template reads `enable_thinking` as a plain variable, and the generic template route forwards no variable of its own (the support probe
+    // renders the same prompt for true and false, so the server default above resolves to false). Pass the value explicitly so the rendered mode never depends
+    // on how an undefined variable evaluates: the request's / --chat-template-kwargs value when given, else the server default.
+    if (opt.explicit_enable_thinking && inputs.chat_template_kwargs.find("enable_thinking") == inputs.chat_template_kwargs.end()) {
+        inputs.chat_template_kwargs["enable_thinking"] = opt.enable_thinking ? "true" : "false";
+    }
+
     // parse the "enable_thinking" kwarg to override the default value
     auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
     if (enable_thinking_kwarg == "true") {
@@ -1025,7 +1249,22 @@ json oaicompat_chat_params_parse(
     }
 
     llama_params["chat_format"]      = static_cast<int>(chat_params.format);
-    llama_params["prompt"]           = chat_params.prompt;
+
+    // If multimodal is enabled, ensure the prompt doesn't end with a media marker.
+    // Image/audio chunk decoding doesn't compute next-token logits, so we need at
+    // least one text token after the last media chunk for generation to work.
+    {
+        std::string prompt_str = chat_params.prompt;
+        if (opt.allow_image || opt.allow_audio || opt.allow_video) {
+            const std::string marker = mtmd_default_marker();
+            if (prompt_str.size() >= marker.size() &&
+                    prompt_str.compare(prompt_str.size() - marker.size(), marker.size(), marker) == 0) {
+                prompt_str += "\n";
+            }
+        }
+        llama_params["prompt"] = prompt_str;
+    }
+
     if (!chat_params.grammar.empty()) {
         llama_params["grammar"] = chat_params.grammar;
     }

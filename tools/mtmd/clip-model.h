@@ -39,6 +39,11 @@ struct clip_hparams {
     int32_t image_longest_edge = 0;
     int32_t image_min_pixels = -1;
     int32_t image_max_pixels = -1;
+    // video (Qwen4): the processor budget of one whole clip, t * h * w (video_preprocessor_config.json size.shortest_edge / longest_edge); the runtime
+    // additionally keeps every temporal group within `video_max_group_tokens` merged tokens (the attention of one group is O(tokens^2))
+    int32_t video_min_pixels = -1;
+    int32_t video_max_pixels = -1;
+    int32_t video_max_group_tokens = 4096;
     int32_t n_merge = 0; // number of patch merges **per-side**
 
     float image_mean[3];
@@ -136,6 +141,22 @@ struct clip_layer {
     ggml_tensor * ls_1_w = nullptr;
     ggml_tensor * ls_2_w = nullptr;
 
+    // Gemma-4 conformer attention: a pre-norm, per-dimension Q and K scales,
+    // and the relative-position projection. All optional.
+    // The conformer's SECOND half-step FFN post-norm. The first reuses the
+    // shared ffn_post_norm_w.
+    ggml_tensor * ff_post_norm_1_w  = nullptr;
+
+    ggml_tensor * attn_pre_norm_w   = nullptr;
+    ggml_tensor * per_dim_scale_w   = nullptr;
+    ggml_tensor * per_dim_k_scale_w = nullptr;
+    ggml_tensor * attn_k_rel_w      = nullptr;
+
+    // Gemma sandwich norms (no bias): applied to the attention and FFN OUTPUT
+    // before the residual add. Null on every tower that does not have them.
+    ggml_tensor * attn_post_norm_w = nullptr;
+    ggml_tensor * ffn_post_norm_w  = nullptr;
+
     // qwen3vl deepstack merger
     ggml_tensor * deepstack_norm_w = nullptr;
     ggml_tensor * deepstack_norm_b = nullptr;
@@ -223,8 +244,23 @@ struct clip_model {
     ggml_tensor * patch_embeddings_1 = nullptr;  // second Conv2D kernel when we decouple Conv3D along temproal dimension (Qwen2VL)
     ggml_tensor * patch_bias = nullptr;
     ggml_tensor * position_embeddings = nullptr;
+
+    // GEMMA-4 VISION: the pooled tokens are standardised before the projection,
+    // hidden = (hidden - std_bias) * std_scale. Both are [n_embd] and both are
+    // present in the published mmprojs that carry them; a tower whose mmproj
+    // omits them skips the step.
+    ggml_tensor * std_bias  = nullptr;
+    ggml_tensor * std_scale = nullptr;
     ggml_tensor * norm_embd_w = nullptr;
     ggml_tensor * norm_embd_b = nullptr;
+
+    // "indexed" patch embedding norms
+    ggml_tensor * patch_norm_1_w = nullptr;
+    ggml_tensor * patch_norm_1_b = nullptr;
+    ggml_tensor * patch_norm_2_w = nullptr;
+    ggml_tensor * patch_norm_2_b = nullptr;
+    ggml_tensor * patch_norm_3_w = nullptr;
+    ggml_tensor * patch_norm_3_b = nullptr;
 
     ggml_tensor * pre_ln_w = nullptr;
     ggml_tensor * pre_ln_b = nullptr;
@@ -325,6 +361,19 @@ struct clip_model {
     ggml_tensor * mm_model_ln_post_b = nullptr;
 
     // gemma3
+    // ── Gemma-4 audio conformer (the `a.` namespace) ───────────────────────
+    //
+    // Two subsampling conv1d stages with optional norms, an input projection
+    // into the encoder width, and an output projection. Null on every model
+    // that carries no audio tower.
+    ggml_tensor * sscp_conv_w[2]   = {nullptr, nullptr};
+    ggml_tensor * sscp_conv_b[2]   = {nullptr, nullptr};
+    ggml_tensor * sscp_norm_w[2]   = {nullptr, nullptr};
+    ggml_tensor * sscp_inp_proj_w  = nullptr;
+    ggml_tensor * sscp_inp_proj_b  = nullptr;
+    ggml_tensor * audio_out_proj_w = nullptr;
+    ggml_tensor * audio_out_proj_b = nullptr;
+
     ggml_tensor * mm_input_proj_w = nullptr;
     ggml_tensor * mm_soft_emb_norm_w = nullptr;
 
@@ -367,6 +416,28 @@ struct clip_model {
     ggml_tensor * mm_4h_to_h_w = nullptr;
     ggml_tensor * mm_boi = nullptr;
     ggml_tensor * mm_eoi = nullptr;
+
+    // DeepSeek-OCR SAM ViT-B
+    // SAM pos embed uses model.position_embeddings (loaded via TN_POS_EMBD)
+    std::vector<clip_layer> sam_layers;             // 12 SAM blocks (reuse clip_layer for norm/attn/ffn)
+    std::unordered_set<int32_t> sam_global_attn_indexes; // blocks using global attention (e.g., {2,5,8,11})
+    ggml_tensor * sam_neck_conv1_w = nullptr;       // v.neck.0.weight (Conv2d 1x1, 768->256)
+    ggml_tensor * sam_neck_ln1_w = nullptr;         // v.neck.1.weight (LayerNorm)
+    ggml_tensor * sam_neck_ln1_b = nullptr;         // v.neck.1.bias
+    ggml_tensor * sam_neck_conv2_w = nullptr;       // v.neck.2.weight (Conv2d 3x3, 256->256)
+    ggml_tensor * sam_neck_ln2_w = nullptr;         // v.neck.3.weight (LayerNorm)
+    ggml_tensor * sam_neck_ln2_b = nullptr;         // v.neck.3.bias
+    ggml_tensor * sam_net_2_w = nullptr;            // v.net_2.weight (Conv2d 3x3, 256->512)
+    ggml_tensor * sam_net_3_w = nullptr;            // v.net_3.weight (Conv2d 3x3, 512->896)
+
+    // DeepSeek-OCR Qwen2-0.5B DeepEncoder
+    std::vector<clip_layer> v2_layers;              // 24 Qwen2 layers
+    ggml_tensor * v2_output_norm_w = nullptr;       // v2.output_norm.weight (final RMSNorm)
+    ggml_tensor * v2_query_768_w = nullptr;         // v2.query_768.weight
+    ggml_tensor * v2_query_1024_w = nullptr;        // v2.query_1024.weight
+
+    // DeepSeek-OCR view separator
+    ggml_tensor * view_separator = nullptr;         // v.view_separator [1280]
 
     // lfm2 audio
     std::array<ggml_tensor *, 7> pre_encode_conv_X_w = {nullptr};

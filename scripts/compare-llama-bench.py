@@ -243,18 +243,20 @@ class LlamaBenchData:
 
     def find_parent_in_data(self, commit: git.Commit) -> Optional[str]:
         """Helper method to find the most recent parent measured in number of commits for which there is data."""
-        heap: list[tuple[int, git.Commit]] = [(0, commit)]
+        heap: list[tuple[int, int, git.Commit]] = [(0, 0, commit)]
         seen_hexsha8 = set()
+        counter = 0
         while heap:
-            depth, current_commit = heapq.heappop(heap)
-            current_hexsha8 = commit.hexsha[:self.build_len]
+            depth, _, current_commit = heapq.heappop(heap)
+            current_hexsha8 = current_commit.hexsha[:self.build_len]
             if current_hexsha8 in self.builds:
                 return current_hexsha8
-            for parent in commit.parents:
+            for parent in current_commit.parents:
                 parent_hexsha8 = parent.hexsha[:self.build_len]
                 if parent_hexsha8 not in seen_hexsha8:
                     seen_hexsha8.add(parent_hexsha8)
-                    heapq.heappush(heap, (depth + 1, parent))
+                    counter += 1
+                    heapq.heappush(heap, (depth + 1, counter, parent))
         return None
 
     def get_all_parent_hexsha8s(self, commit: git.Commit) -> Sequence[str]:

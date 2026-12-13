@@ -5,7 +5,7 @@ export default defineConfig({
 		command: 'npm run build && http-server ../public -p 8181',
 		port: 8181,
 		timeout: 120000,
-		reuseExistingServer: false
+		reuseExistingServer: true
 	},
 	testDir: 'tests/e2e'
 });

@@ -1,3 +1,4 @@
+import type { ApiRouterSettings } from '$lib/types/api';
 import { base } from '$app/paths';
 import { ServerModelStatus } from '$lib/enums';
 import { getJsonHeaders } from '$lib/utils';
@@ -52,6 +53,80 @@ export class ModelsService {
 		}
 
 		return response.json() as Promise<ApiRouterModelsListResponse>;
+	}
+
+	// ─────────────────────────────────────────────────────────────────────────────
+	// Settings (ROUTER mode): the default model
+	// ─────────────────────────────────────────────────────────────────────────────
+
+	static async getSettings(): Promise<ApiRouterSettings> {
+		const response = await fetch(`${base}/v1/settings`, { headers: getJsonHeaders() });
+		if (!response.ok) throw new Error(`Failed to fetch router settings (status ${response.status})`);
+		return response.json() as Promise<ApiRouterSettings>;
+	}
+
+	/**
+	 * Set (or clear, with null) the diffusion model the chat's generate_image
+	 * tool renders with, plus an optional adapter. POST /v1/settings is a
+	 * PATCH, so this never disturbs `default_model`.
+	 */
+	/** Set (or clear, with null) the chat video tool's model. */
+	static async setVideoModel(model: string | null): Promise<ApiRouterSettings> {
+		const response = await fetch(`${base}/v1/settings`, {
+			method: 'POST',
+			headers: getJsonHeaders(),
+			body: JSON.stringify({ video_model: model })
+		});
+		if (!response.ok) {
+			throw new Error(`Failed to set the video model (status ${response.status})`);
+		}
+		return (await response.json()) as ApiRouterSettings;
+	}
+
+	static async setImageSettings(
+		model: string | null,
+		lora?: string | null,
+		scale?: number
+	): Promise<ApiRouterSettings> {
+		const body: Record<string, unknown> = { image_model: model };
+		if (lora !== undefined) body.image_lora = lora;
+		if (scale !== undefined) body.image_lora_scale = scale;
+		const response = await fetch(`${base}/v1/settings`, {
+			method: 'POST',
+			headers: getJsonHeaders(),
+			body: JSON.stringify(body)
+		});
+		if (!response.ok) {
+			let message = `Failed to set the image model (status ${response.status})`;
+			try {
+				const parsed = await response.json();
+				if (parsed?.error?.message) message = parsed.error.message;
+			} catch {
+				// keep the status message
+			}
+			throw new Error(message);
+		}
+		return response.json() as Promise<ApiRouterSettings>;
+	}
+
+	/** Set (or clear, with null) the model a request gets when it names none. */
+	static async setDefaultModel(modelId: string | null): Promise<ApiRouterSettings> {
+		const response = await fetch(`${base}/v1/settings`, {
+			method: 'POST',
+			headers: getJsonHeaders(),
+			body: JSON.stringify({ default_model: modelId })
+		});
+		if (!response.ok) {
+			let message = `Failed to set the default model (status ${response.status})`;
+			try {
+				const body = await response.json();
+				if (body?.error?.message) message = body.error.message;
+			} catch {
+				// keep the status message
+			}
+			throw new Error(message);
+		}
+		return response.json() as Promise<ApiRouterSettings>;
 	}
 
 	// ─────────────────────────────────────────────────────────────────────────────

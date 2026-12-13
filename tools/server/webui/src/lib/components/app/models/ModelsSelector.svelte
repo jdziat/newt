@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { midTruncateModel } from '$lib/utils/model-name';
 	import { ChevronDown, EyeOff, Loader2, MicOff, Package, Power } from '@lucide/svelte';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import * as Popover from '$lib/components/ui/popover';
@@ -19,6 +20,8 @@
 	import { isRouterMode } from '$lib/stores/server.svelte';
 	import { DialogModelInformation, SearchInput } from '$lib/components/app';
 	import type { ModelOption } from '$lib/types/models';
+	import { triageChatModels } from '$lib/utils/model-kind';
+	import ModelPickerHiddenNotice from './ModelPickerHiddenNotice.svelte';
 
 	interface Props {
 		class?: string;
@@ -47,7 +50,21 @@
 		upToMessageId
 	}: Props = $props();
 
-	let options = $derived(modelOptions());
+	// ── P2-7: A CHAT PICKER THAT ONLY OFFERS CHAT MODELS ─────────────────────
+	//
+	// The picker was 27 raw GGUF filenames including an embedder and a diffusion
+	// model that cannot chat. The server now classifies each preset from the
+	// GGUF's own KV section and the operator's own preset flags, and this reads
+	// that answer. Nothing here inspects a filename — the one thing this
+	// repository's history says not to do.
+	//
+	// The withheld models are COUNTED AND EXPLAINED, not silently dropped: an
+	// operator who cannot find a model needs to see that it was hidden and what
+	// hid it, or a confusing list has become a confusing absence.
+	let allOptions = $derived(modelOptions());
+	let triaged = $derived(triageChatModels(allOptions));
+	let options = $derived(triaged.chat);
+	let hiddenModels = $derived(triaged.hidden);
 	let loading = $derived(modelsLoading());
 	let updating = $derived(modelsUpdating());
 	let activeId = $derived(selectedModelId());
@@ -349,6 +366,7 @@
 		{#if isRouter}
 			<Popover.Root bind:open={isOpen} onOpenChange={handleOpenChange}>
 				<Popover.Trigger
+					data-testid="model-selector-trigger"
 					class={cn(
 						`inline-flex cursor-pointer items-center gap-1.5 rounded-sm bg-muted-foreground/10 px-1.5 py-1 text-xs transition hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60`,
 						!isCurrentModelInCache()
@@ -365,8 +383,10 @@
 				>
 					<Package class="h-3.5 w-3.5" />
 
-					<span class="truncate font-medium">
-						{selectedOption?.model || 'Select model'}
+					<!-- MIDDLE-ELIDED, so the quant suffix survives: every model on a
+					     host shares the family prefix and differs in the tail. -->
+					<span class="truncate font-medium" title={selectedOption?.model || undefined}>
+						{selectedOption?.model ? midTruncateModel(selectedOption.model) : 'Select model'}
 					</span>
 
 					{#if updating}
@@ -383,8 +403,25 @@
 					collisionPadding={16}
 				>
 					<div class="flex max-h-[50dvh] flex-col overflow-hidden">
+						<!--
+							── SEARCH ABOVE THE LIST, ALWAYS (P2-8) ─────────────────
+							This used to swap the two with `order-2` /
+							`group-data-[side=top]:order-1`, so whenever the popover
+							flipped upward -- which it does for the chat picker,
+							because its trigger sits near the bottom of the viewport
+							-- the search box rendered BENEATH the list. That is what
+							the design review measured, and it is inverted from every
+							combobox convention: the field you type into first should
+							not be the last thing on the panel.
+							The intent behind the flip was to keep the input near the
+							trigger. Keeping it near the trigger at the cost of putting
+							it after the content it filters is the wrong trade; the
+							border side still flips so the panel reads correctly either
+							way.
+						-->
 						<div
-							class="order-1 shrink-0 border-b p-4 group-data-[side=top]/popover-content:order-2 group-data-[side=top]/popover-content:border-t group-data-[side=top]/popover-content:border-b-0"
+							class="order-1 shrink-0 border-b p-4 group-data-[side=top]/popover-content:border-t group-data-[side=top]/popover-content:border-b-0"
+							data-testid="model-search-row"
 						>
 							<SearchInput
 								id="model-search"
@@ -396,7 +433,8 @@
 							/>
 						</div>
 						<div
-							class="models-list order-2 min-h-0 flex-1 overflow-y-auto group-data-[side=top]/popover-content:order-1"
+							class="models-list order-2 min-h-0 flex-1 overflow-y-auto"
+							data-testid="model-list"
 						>
 							{#if !isCurrentModelInCache() && currentModel}
 								<!-- Show unavailable model as first option (disabled) -->
@@ -507,14 +545,42 @@
 												</button>
 											</Tooltip.Trigger>
 											<Tooltip.Content class="z-[9999]">
-												<p>Unload model</p>
+												<p>Loaded and resident — click to unload</p>
 											</Tooltip.Content>
 										</Tooltip.Root>
 									{:else}
-										<span class="mx-2 h-2 w-2 rounded-full bg-muted-foreground/50"></span>
+										<!--
+											P3-2. The loaded dot at least had a tooltip (naming the
+											ACTION, "Unload model", not the state); its counterpart
+											had nothing -- a grey dot that a user could only read by
+											comparing it against a green one elsewhere in the list.
+										-->
+										<Tooltip.Root>
+											<Tooltip.Trigger>
+												{#snippet child({ props })}
+													<span
+														{...props}
+														class="mx-2 h-2 w-2 rounded-full bg-muted-foreground/50"
+														aria-label="Not loaded"
+													></span>
+												{/snippet}
+											</Tooltip.Trigger>
+											<Tooltip.Content class="z-[9999]">
+												<p>Not loaded — selecting this model loads it</p>
+											</Tooltip.Content>
+										</Tooltip.Root>
 									{/if}
 								</div>
 							{/each}
+
+							<!--
+								P2-7. NOT A SILENT OMISSION. The picker withholds these because
+								the SERVER classified them as something that cannot answer a chat
+								request; the disclosure names each one and repeats the server's
+								own reason, so an operator can disagree with a specific claim
+								rather than wonder where a model went.
+							-->
+							<ModelPickerHiddenNotice hidden={hiddenModels} />
 						</div>
 					</div>
 				</Popover.Content>
@@ -538,8 +604,8 @@
 			>
 				<Package class="h-3.5 w-3.5" />
 
-				<span class="truncate font-medium">
-					{selectedOption?.model}
+				<span class="truncate font-medium" title={selectedOption?.model || undefined}>
+					{selectedOption?.model ? midTruncateModel(selectedOption.model) : ''}
 				</span>
 
 				{#if updating}

@@ -102,7 +102,6 @@
 		if (matchingModel) {
 			try {
 				await modelsStore.selectModelById(matchingModel.id);
-				console.log(`Automatically loaded model: ${lastMessageWithModel.model} from last message`);
 			} catch (error) {
 				console.warn('Failed to automatically select model from last message:', error);
 			}
@@ -149,7 +148,6 @@
 		if (typeof window !== 'undefined') {
 			const handleBeforeUnload = () => {
 				if (isLoading()) {
-					console.log('Page unload detected while streaming - aborting stream');
 					chatStore.stopGeneration();
 				}
 			};
@@ -167,7 +165,9 @@
 	<title>{activeConversation()?.name || 'Chat'} - llama.cpp</title>
 </svelte:head>
 
-<ChatScreen />
+{#key chatId}
+	<ChatScreen draftKey={chatId} />
+{/key}
 
 <DialogModelNotAvailable
 	bind:open={showModelNotAvailable}

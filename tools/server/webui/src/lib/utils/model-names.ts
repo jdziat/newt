@@ -54,3 +54,39 @@ export function normalizeModelName(modelName: string): string {
 export function isValidModelName(modelName: string): boolean {
 	return normalizeModelName(modelName).length > 0;
 }
+
+// ── P3-6: WHAT WE SHOW vs. WHAT THE API WANTS ──────────────────────────────
+//
+// The diffusion pickers strip `.gguf` / `.safetensors` for display, and the
+// API's `model` field wants the filename WITH it. So the string on screen is
+// not the string that works, and a user who copies what they can see gets a
+// 404 with nothing to explain it. Three files carried their own copy of the
+// strip regex, which is how a display convention becomes an undocumented API
+// contract in three places at once.
+//
+// Both halves live here now: what to show, and what to send. Anywhere the
+// short name is displayed, `diffusionModelApiId` is what a copy control must
+// put on the clipboard.
+
+/** The extensions the pickers hide. One list, not three regexes. */
+const MODEL_FILE_EXTENSION = /\.(gguf|safetensors)$/i;
+
+/** The name to SHOW for a diffusion model — filename, extension hidden. */
+export function diffusionDisplayName(model: { path?: string; id: string }): string {
+	const filename = model.path?.split('/').pop() ?? model.id;
+	return filename.replace(MODEL_FILE_EXTENSION, '');
+}
+
+/**
+ * The exact string the API's `model` field needs — the filename, extension and
+ * all. Never the display name, and never the full path: the server indexes by
+ * basename.
+ */
+export function diffusionModelApiId(model: { path?: string; id: string }): string {
+	return model.path?.split('/').pop() ?? model.id;
+}
+
+/** True when the two differ, i.e. when showing only the short name would mislead. */
+export function diffusionNameHidesExtension(model: { path?: string; id: string }): boolean {
+	return diffusionDisplayName(model) !== diffusionModelApiId(model);
+}

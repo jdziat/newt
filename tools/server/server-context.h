@@ -16,6 +16,7 @@ struct server_context_meta {
     bool has_mtmd;
     bool has_inp_image;
     bool has_inp_audio;
+    bool has_inp_video;
     json json_webui_settings;
     int slot_n_ctx;
     enum llama_pooling_type pooling_type;
@@ -66,6 +67,18 @@ struct server_context {
     // get server metadata (read-only), can only be called after load_model()
     // not thread-safe, should only be used from the main thread
     server_context_meta get_meta() const;
+
+    // training mode — blocks inference while training is in progress
+    // try_enter_training_mode: drains inference slots then blocks new inference
+    // returns true if all slots became idle within timeout
+    bool try_enter_training_mode(int timeout_seconds = 30);
+    void exit_training_mode();
+
+    // get the underlying model pointer (for training/saving)
+    llama_model * get_model() const;
+
+    // check if model was loaded with mmap (incompatible with training)
+    bool is_mmap_loaded() const;
 };
 
 
@@ -85,7 +98,12 @@ struct server_routes {
     // handlers using lambda function, so that they can capture `this` without `std::bind`
     // they won't be called until ctx_http.is_ready is set to true
     server_http_context::handler_t get_health;
+    server_http_context::handler_t get_version;
     server_http_context::handler_t get_metrics;
+    // GET /v1/system/stats: what the machine is doing right now, in JSON a
+    // sidebar can render. /metrics is Prometheus text and carries no device
+    // memory at all, so the config panel had nothing to report.
+    server_http_context::handler_t get_system_stats;
     server_http_context::handler_t get_slots;
     server_http_context::handler_t post_slots;
     server_http_context::handler_t get_props;
@@ -107,6 +125,7 @@ struct server_routes {
     server_http_context::handler_t post_rerank;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t post_ocr;
 private:
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,

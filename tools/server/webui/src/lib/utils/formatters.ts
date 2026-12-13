@@ -51,3 +51,17 @@ export function formatNumber(num: number | unknown): string {
 
 	return num.toLocaleString();
 }
+
+/**
+ * Format number in compact form (e.g., 1.2K, 3.4M)
+ *
+ * @param num - Number to format
+ * @returns Compact human-readable number
+ */
+export function formatCompactNumber(num: number | unknown): string {
+	if (typeof num !== 'number') return '0';
+
+	if (num >= 1e6) return `${(num / 1e6).toFixed(1)}M`;
+	if (num >= 1e3) return `${(num / 1e3).toFixed(1)}K`;
+	return num.toString();
+}

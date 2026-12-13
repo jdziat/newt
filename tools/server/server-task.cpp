@@ -58,6 +58,14 @@ json task_params::to_json(bool only_metrics) const {
             {"dry_base",                  sampling.dry_base},
             {"dry_allowed_length",        sampling.dry_allowed_length},
             {"dry_penalty_last_n",        sampling.dry_penalty_last_n},
+            {"no_repeat_ngram_size",      sampling.no_repeat_ngram_size},
+            {"no_repeat_ngram_window",    sampling.no_repeat_ngram_window},
+            {"eos_ramp_threshold",        sampling.eos_ramp_threshold},
+            {"eos_ramp_boost",            sampling.eos_ramp_boost},
+            {"eos_ramp_max_tokens",       sampling.eos_ramp_max_tokens},
+            {"eos_ramp_strategy",            sampling.eos_ramp_strategy},
+            {"eos_ramp_entropy_threshold",   sampling.eos_ramp_entropy_threshold},
+            {"eos_ramp_entropy_smoothing",   sampling.eos_ramp_entropy_smoothing},
             {"mirostat",                  sampling.mirostat},
             {"mirostat_tau",              sampling.mirostat_tau},
             {"mirostat_eta",              sampling.mirostat_eta},
@@ -80,7 +88,6 @@ json task_params::to_json(bool only_metrics) const {
             {"speculative.type",          common_speculative_type_to_str(speculative.type)},
             {"speculative.ngram_size_n",  speculative.ngram_size_n},
             {"speculative.ngram_size_m",  speculative.ngram_size_m},
-            {"speculative.ngram_c_rate",  speculative.ngram_check_rate},
             {"speculative.ngram_m_hits",  speculative.ngram_min_hits},
             {"timings_per_token",         timings_per_token},
             {"post_sampling_probs",       post_sampling_probs},
@@ -115,6 +122,14 @@ json task_params::to_json(bool only_metrics) const {
         {"dry_base",                  sampling.dry_base},
         {"dry_allowed_length",        sampling.dry_allowed_length},
         {"dry_penalty_last_n",        sampling.dry_penalty_last_n},
+        {"no_repeat_ngram_size",      sampling.no_repeat_ngram_size},
+        {"no_repeat_ngram_window",    sampling.no_repeat_ngram_window},
+        {"eos_ramp_threshold",        sampling.eos_ramp_threshold},
+        {"eos_ramp_boost",            sampling.eos_ramp_boost},
+        {"eos_ramp_max_tokens",       sampling.eos_ramp_max_tokens},
+        {"eos_ramp_strategy",            sampling.eos_ramp_strategy},
+        {"eos_ramp_entropy_threshold",   sampling.eos_ramp_entropy_threshold},
+        {"eos_ramp_entropy_smoothing",   sampling.eos_ramp_entropy_smoothing},
         {"dry_sequence_breakers",     sampling.dry_sequence_breakers},
         {"mirostat",                  sampling.mirostat},
         {"mirostat_tau",              sampling.mirostat_tau},
@@ -144,7 +159,6 @@ json task_params::to_json(bool only_metrics) const {
         {"speculative.type",          common_speculative_type_to_str(speculative.type)},
         {"speculative.ngram_size_n",  speculative.ngram_size_n},
         {"speculative.ngram_size_m",  speculative.ngram_size_m},
-        {"speculative.ngram_c_rate",  speculative.ngram_check_rate},
         {"speculative.ngram_m_hits",  speculative.ngram_min_hits},
         {"timings_per_token",         timings_per_token},
         {"post_sampling_probs",       post_sampling_probs},
@@ -167,7 +181,11 @@ common_chat_msg task_result_state::update_chat_msg(
         generated_text,
         is_partial,
         chat_parser_params);
-    if (!new_msg.empty()) {
+    // A format parser ran, so its answer is the answer -- see
+    // task_result_state::parser_authoritative. Content-only means nothing was
+    // parsed and the raw text is all there is.
+    parser_authoritative = chat_parser_params.format != COMMON_CHAT_FORMAT_CONTENT_ONLY;
+    if (!new_msg.empty() || parser_authoritative) {
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
         chat_msg = new_msg;
         diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, new_msg.empty() ? msg_prv_copy : new_msg);
@@ -234,6 +252,14 @@ task_params server_task::params_from_json_cmpl(
     params.sampling.dry_base           = json_value(data, "dry_base",            defaults.sampling.dry_base);
     params.sampling.dry_allowed_length = json_value(data, "dry_allowed_length",  defaults.sampling.dry_allowed_length);
     params.sampling.dry_penalty_last_n = json_value(data, "dry_penalty_last_n",  defaults.sampling.dry_penalty_last_n);
+    params.sampling.no_repeat_ngram_size   = json_value(data, "no_repeat_ngram_size",   defaults.sampling.no_repeat_ngram_size);
+    params.sampling.no_repeat_ngram_window = json_value(data, "no_repeat_ngram_window", defaults.sampling.no_repeat_ngram_window);
+    params.sampling.eos_ramp_threshold  = json_value(data, "eos_ramp_threshold",  defaults.sampling.eos_ramp_threshold);
+    params.sampling.eos_ramp_boost      = json_value(data, "eos_ramp_boost",      defaults.sampling.eos_ramp_boost);
+    params.sampling.eos_ramp_max_tokens = json_value(data, "eos_ramp_max_tokens", defaults.sampling.eos_ramp_max_tokens);
+    params.sampling.eos_ramp_strategy          = json_value(data, "eos_ramp_strategy",          defaults.sampling.eos_ramp_strategy);
+    params.sampling.eos_ramp_entropy_threshold = json_value(data, "eos_ramp_entropy_threshold", defaults.sampling.eos_ramp_entropy_threshold);
+    params.sampling.eos_ramp_entropy_smoothing = json_value(data, "eos_ramp_entropy_smoothing", defaults.sampling.eos_ramp_entropy_smoothing);
     params.sampling.mirostat           = json_value(data, "mirostat",            defaults.sampling.mirostat);
     params.sampling.mirostat_tau       = json_value(data, "mirostat_tau",        defaults.sampling.mirostat_tau);
     params.sampling.mirostat_eta       = json_value(data, "mirostat_eta",        defaults.sampling.mirostat_eta);
@@ -257,13 +283,11 @@ task_params server_task::params_from_json_cmpl(
 
     params.speculative.ngram_size_n     = json_value(data, "speculative.ngram_size_n", defaults.speculative.ngram_size_n);
     params.speculative.ngram_size_m     = json_value(data, "speculative.ngram_size_m", defaults.speculative.ngram_size_m);
-    params.speculative.ngram_check_rate = json_value(data, "speculative.ngram_c_rate", defaults.speculative.ngram_check_rate);
     params.speculative.ngram_min_hits   = json_value(data, "speculative.ngram_m_hits", defaults.speculative.ngram_min_hits);
 
-    params.speculative.ngram_size_n     = std::max(std::min(1, (int) params.speculative.ngram_size_n),     1024);
-    params.speculative.ngram_size_m     = std::max(std::min(1, (int) params.speculative.ngram_size_m),     1024);
-    params.speculative.ngram_check_rate = std::max(std::min(1, (int) params.speculative.ngram_check_rate), 1024);
-    params.speculative.ngram_min_hits   = std::max(std::min(1, (int) params.speculative.ngram_min_hits),   1024);
+    params.speculative.ngram_size_n     = std::clamp((int) params.speculative.ngram_size_n, 1, 1024);
+    params.speculative.ngram_size_m     = std::clamp((int) params.speculative.ngram_size_m, 1, 1024);
+    params.speculative.ngram_min_hits   = std::clamp((int) params.speculative.ngram_min_hits, 1, 1024);
 
     // Use OpenAI API logprobs only if n_probs wasn't provided
     if (data.contains("logprobs") && params.sampling.n_probs == defaults.sampling.n_probs){
@@ -349,6 +373,10 @@ task_params server_task::params_from_json_cmpl(
         params.chat_parser_params.reasoning_in_content = params.stream && (reasoning_format == COMMON_REASONING_FORMAT_DEEPSEEK_LEGACY);
         params.chat_parser_params.thinking_forced_open = json_value(data, "thinking_forced_open", false);
         params.chat_parser_params.parse_tool_calls = json_value(data, "parse_tool_calls", false);
+        // the request's tool schemas type the arguments of an XML tool call (Qwen4: "75001" stays text for a string parameter)
+        if (data.contains("tools")) {
+            params.chat_parser_params.arg_types = common_chat_arg_types_from_tools(data.at("tools"));
+        }
         if (data.contains("chat_parser")) {
             params.chat_parser_params.parser.load(data.at("chat_parser").get<std::string>());
         }
@@ -531,9 +559,10 @@ json result_timings::to_json() const {
         {"predicted_per_second",   predicted_per_second},
     };
 
-    if (draft_n > 0) {
+    if (draft_n > 0 || draft_n_skipped > 0) {
         base["draft_n"] = draft_n;
         base["draft_n_accepted"] = draft_n_accepted;
+        base["draft_n_skipped"] = draft_n_skipped;
     }
 
     return base;
@@ -710,8 +739,9 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
 json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     std::string finish_reason = "length";
     common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
+    if (!oaicompat_msg.empty() || oaicompat_msg_authoritative) {
         msg = oaicompat_msg;
+        if (msg.role.empty()) msg.role = "assistant";
     } else {
         msg.role = "assistant";
         msg.content = content;
@@ -831,8 +861,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
+    // Same rule as to_json_oaicompat_chat: a parser's empty answer is an
+    // answer, and must not be replaced by the raw generated text.
+    if (!oaicompat_msg.empty() || oaicompat_msg_authoritative) {
         msg = oaicompat_msg;
+        if (msg.role.empty()) msg.role = "assistant";
     } else {
         msg.role = "assistant";
         msg.content = content;
@@ -1840,6 +1873,19 @@ json server_task_result_apply_lora::to_json() {
 }
 
 //
+// server_task_result_load_lora
+//
+
+json server_task_result_load_lora::to_json() {
+    return json {
+        {"success", true},
+        {"id",      adapter_id},
+        {"path",    path},
+        {"scale",   scale},
+    };
+}
+
+//
 // server_prompt_cache
 //
 size_t server_prompt_cache::size() const {
@@ -1856,16 +1902,16 @@ size_t server_prompt_cache::n_tokens() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        res += state.n_tokens();
+        res += state.prompt.n_tokens();
     }
 
     return res;
 }
 
-server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size) {
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->tokens.get_common_prefix(prompt.tokens);
+        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (cur_lcp_len == (int) prompt.tokens.size()) {
             SRV_WRN("%s", " - prompt is already in the cache, skipping\n");
@@ -1873,16 +1919,41 @@ server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t 
         }
     }
 
-    // next, remove any cached prompts that are fully contained in the current prompt
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->tokens.get_common_prefix(prompt.tokens);
+    // calculate checkpoints size to see if it will fit with the prompt
+    size_t checkpoints_size = 0;
+    for (const auto & ckpt : prompt.checkpoints) {
+        checkpoints_size += ckpt.size();
+    }
 
-        if (len == (int) it->tokens.size()) {
+    const size_t state_size_new = state_size + checkpoints_size;
+
+    // skip over-limit entries to avoid disturbing the cache
+    if (limit_size > 0 && state_size_new > limit_size) {
+        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
+                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return nullptr;
+    }
+
+    // remove any cached prompts that are fully contained in the current prompt
+    for (auto it = states.begin(); it != states.end();) {
+        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+
+        if (len == (int) it->prompt.tokens.size()) {
             SRV_WRN(" - removing obsolete cached prompt with length %d\n", len);
 
             it = states.erase(it);
         } else {
             ++it;
+        }
+    }
+
+    if (limit_size > 0) {
+        // make room before allocating the new vectors to avoid breaching the limit
+        while (!states.empty() && size() + state_size_new > limit_size) {
+            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+                    states.front().size() / (1024.0 * 1024.0));
+
+            states.pop_front();
         }
     }
 
@@ -1903,15 +1974,17 @@ server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t 
         return nullptr;
     }
 
-    // TODO: for some reason we can't copy server_tokens, so we have to do this workaround
-    auto & cur = states.emplace_back();
-    cur = {
-        /*.tokens      =*/ server_tokens(prompt.tokens.get_text_tokens(), false),
-        /*.data        =*/ std::move(state_data),
-        /*.checkpoints =*/ prompt.checkpoints,
-    };
+    states.push_back({
+        /*.prompt =*/ {
+            /*.tokens      =*/ prompt.tokens.clone(),
+            /*.checkpoints =*/ prompt.checkpoints,
+        },
+        /*.data   =*/ {
+            /*.main =*/ std::move(state_data),
+        },
+    });
 
-    return &cur;
+    return &states.back();
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx, int32_t id_slot) {
@@ -1926,9 +1999,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = it->tokens.get_common_prefix(tokens_new);
+        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
 
-        const float f_keep_cur = float(lcp_cur) / it->tokens.size();
+        const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float sim_cur    = float(lcp_cur) / tokens_new.size();
 
         // don't trash large prompts
@@ -1947,18 +2020,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (it_best != states.end()) {
         SRV_WRN(" - found better prompt with f_keep = %.3f, sim = %.3f\n", f_keep_best, sim_best);
 
-        const size_t size = it_best->data.size();
-        const size_t n = llama_state_seq_set_data_ext(ctx, it_best->data.data(), size, id_slot, 0);
+        const size_t size = it_best->data.main.size();
+        const size_t n = llama_state_seq_set_data_ext(ctx, it_best->data.main.data(), size, id_slot, 0);
         if (n != size) {
             SRV_WRN("failed to restore state with size %zu\n", size);
 
             return false;
         }
 
-        it_best->data.clear();
-        it_best->data.shrink_to_fit();
-
-        prompt = std::move(*it_best);
+        prompt = std::move(it_best->prompt);
 
         states.erase(it_best);
     }
@@ -1968,12 +2038,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
 void server_prompt_cache::update() {
     if (limit_size > 0) {
-        // always keep at least one state, regardless of the limits
-        while (states.size() > 1 && size() > limit_size) {
-            if (states.empty()) {
-                break;
-            }
-
+        while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
             states.pop_front();
@@ -1987,11 +2052,7 @@ void server_prompt_cache::update() {
     const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
 
     if (limit_tokens > 0) {
-        while (states.size() > 1 && n_tokens() > limit_tokens_cur) {
-            if (states.empty()) {
-                break;
-            }
-
+        while (!states.empty() && n_tokens() > limit_tokens_cur) {
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 
@@ -2004,6 +2065,6 @@ void server_prompt_cache::update() {
 
     for (const auto & state : states) {
         SRV_WRN("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
-                (const void *)&state, state.n_tokens(), state.checkpoints.size(), state.size() / (1024.0 * 1024.0));
+                (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
     }
 }

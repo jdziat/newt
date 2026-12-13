@@ -2,6 +2,9 @@
 const SPACE_RULE = '| " " | "\\n"{1,2} [ \\t]{0,20}';
 
 function _buildRepetition(itemRule, minItems, maxItems, opts={}) {
+  if (maxItems === Infinity) {
+    maxItems = undefined;
+  }
   if (maxItems == 0) {
     return '';
   }
@@ -485,7 +488,7 @@ export class SchemaConverter {
               throw new Error(`Invalid quantifier ${curlyBrackets}`);
             }
             minTimes = nums[0] ? parseInt(nums[0], 10) : 0;
-            maxTimes = nums[1] ? parseInt(nums[1], 10) : Infinity;
+            maxTimes = nums[1] ? parseInt(nums[1], 10) : Number.MAX_SAFE_INTEGER;
           }
 
           let [sub, subIsLiteral] = seq[seq.length - 1];

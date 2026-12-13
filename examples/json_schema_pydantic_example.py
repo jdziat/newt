@@ -13,7 +13,7 @@ if True:
     def create_completion(*, response_model=None, endpoint="http://localhost:8080/v1/chat/completions", messages, **kwargs):
         '''
         Creates a chat completion using an OpenAI-compatible endpoint w/ JSON schema support
-        (llama.cpp server, llama-cpp-python, Anyscale / Together...)
+        (llama server, llama-cpp-python, Anyscale / Together...)
 
         The response_model param takes a type (+ supports Pydantic) and behaves just as w/ Instructor (see below)
         '''
@@ -27,7 +27,7 @@ if True:
                 "role": "system",
                 "content": f"You respond in JSON format with the following schema: {json.dumps(schema, indent=2)}"
             }] + messages
-            response_format={"type": "json_object", "schema": schema}
+            response_format = {"type": "json_object", "schema": schema}
 
         data = requests.post(endpoint, headers={"Content-Type": "application/json"},
                              json=dict(messages=messages, response_format=response_format, **kwargs)).json()

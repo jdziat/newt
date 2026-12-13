@@ -71,6 +71,7 @@ class ServerProcess:
     slot_save_path: str | None = None
     id_slot: int | None = None
     cache_prompt: bool | None = None
+    cache_ram: int | None = None
     n_slots: int | None = None
     ctk: str | None = None
     ctv: str | None = None
@@ -184,6 +185,8 @@ class ServerProcess:
             server_args.extend(["--ctx-size", self.n_ctx])
         if self.n_slots:
             server_args.extend(["--parallel", self.n_slots])
+        if self.cache_ram is not None:
+            server_args.extend(["--cache-ram", self.cache_ram])
         if self.ctk:
             server_args.extend(["-ctk", self.ctk])
         if self.ctv:
@@ -303,6 +306,9 @@ class ServerProcess:
             parse_body = True
         elif method == "OPTIONS":
             response = requests.options(url, headers=headers, timeout=timeout)
+        elif method == "DELETE":
+            response = requests.delete(url, headers=headers, timeout=timeout)
+            parse_body = True
         else:
             raise ValueError(f"Unimplemented method: {method}")
         result = ServerResponse()

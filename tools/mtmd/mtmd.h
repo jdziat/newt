@@ -125,9 +125,16 @@ MTMD_API bool mtmd_support_vision(mtmd_context * ctx);
 // whether the current model supports audio input
 MTMD_API bool mtmd_support_audio(mtmd_context * ctx);
 
+// whether the current model supports video input (a list of frames with timestamps, see mtmd_bitmap_init_from_video)
+MTMD_API bool mtmd_support_video(mtmd_context * ctx);
+
 // get audio bitrate in Hz, for example 16000 for Whisper
 // return -1 if audio is not supported
 MTMD_API int mtmd_get_audio_bitrate(mtmd_context * ctx);
+
+// whether the current model is a DeepSeek-OCR variant (OCR-1 or OCR-2)
+// used to auto-enable anti-repetition sampling defaults
+MTMD_API bool mtmd_is_deepseek_ocr(mtmd_context * ctx);
 
 // mtmd_bitmap
 //
@@ -139,6 +146,21 @@ MTMD_API int mtmd_get_audio_bitrate(mtmd_context * ctx);
 //     the data is in float format (PCM F32)
 MTMD_API mtmd_bitmap *         mtmd_bitmap_init           (uint32_t nx, uint32_t ny, const unsigned char * data);
 MTMD_API mtmd_bitmap *         mtmd_bitmap_init_from_audio(size_t n_samples,         const float         * data);
+// if bitmap is video (Qwen4):
+//     n_frames (>= 2) frames of nx * ny RGB pixels, one after the other: length of data must be n_frames * nx * ny * 3
+//     the clip is not decoded here (no container decoder is linked): extract the frames yourself, for example
+//         ffmpeg -i in.mp4 -vf fps=2 -f image2 frame_%04d.png
+//     fps and frame_indices give the timestamps of the prompt ("<0.5 seconds>"): frame k is at frame_indices[k] / fps seconds. frame_indices may be null
+//     (then k: pass the frame rate of the SAMPLED frames as fps); to describe frames sampled from a longer video pass its own fps and the indices of the
+//     sampled frames in it, like the HF video metadata. Returns null when the arguments are unusable (n_frames < 2 or above MTMD_VIDEO_MAX_FRAMES, a zero
+//     size, more than MTMD_VIDEO_MAX_PIXELS in total, fps not a positive finite number, frame_indices decreasing)
+#define MTMD_VIDEO_MAX_FRAMES 768
+#define MTMD_VIDEO_MAX_PIXELS ((size_t) 256 * 1024 * 1024)
+MTMD_API mtmd_bitmap *         mtmd_bitmap_init_from_video(uint32_t nx, uint32_t ny, uint32_t n_frames, const unsigned char * data, float fps, const int64_t * frame_indices);
+MTMD_API bool                  mtmd_bitmap_is_video   (const mtmd_bitmap * bitmap);
+MTMD_API uint32_t              mtmd_bitmap_get_n_frames(const mtmd_bitmap * bitmap);   // 1 for an image
+MTMD_API float                 mtmd_bitmap_get_fps    (const mtmd_bitmap * bitmap);
+MTMD_API int64_t               mtmd_bitmap_get_frame_index(const mtmd_bitmap * bitmap, uint32_t frame);
 MTMD_API uint32_t              mtmd_bitmap_get_nx     (const mtmd_bitmap * bitmap);
 MTMD_API uint32_t              mtmd_bitmap_get_ny     (const mtmd_bitmap * bitmap);
 MTMD_API const unsigned char * mtmd_bitmap_get_data   (const mtmd_bitmap * bitmap);
@@ -190,6 +212,9 @@ MTMD_API size_t       mtmd_image_tokens_get_ny      (const mtmd_image_tokens * i
 MTMD_API const char * mtmd_image_tokens_get_id      (const mtmd_image_tokens * image_tokens); // TODO: deprecate
 // number of temporal positions (equals to max(t,h,w) for M-RoPE; equals to n_tokens otherwise)
 MTMD_API llama_pos    mtmd_image_tokens_get_n_pos   (const mtmd_image_tokens * image_tokens); // TODO: deprecate
+// true for the image chunk of one temporal patch of a video (two frames, see mtmd_bitmap_init_from_video): same M-RoPE layout as an image, but the
+// decoder must tell the model it is video (the helper does, see LLAMA_POS_KIND_VIDEO)
+MTMD_API bool              mtmd_image_tokens_is_video    (const mtmd_image_tokens * image_tokens);
 
 // tokenize an input text prompt and a list of bitmaps (images/audio)
 // the prompt must have the input image marker (default: "<__media__>") in it
@@ -206,7 +231,7 @@ MTMD_API llama_pos    mtmd_image_tokens_get_n_pos   (const mtmd_image_tokens * i
 // return values:
 //   0 on success
 //   1 on number of bitmaps not matching the number of markers
-//   2 on image preprocessing error
+//   2 on image preprocessing error (also: a video bitmap for a model without video support, or frames the processor rejects)
 MTMD_API int32_t mtmd_tokenize(mtmd_context * ctx,
                                mtmd_input_chunks * output,
                                const mtmd_input_text * text,
@@ -226,6 +251,9 @@ MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
 // the reading size (in bytes) is equal to:
 // llama_model_n_embd_inp(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)
 MTMD_API float * mtmd_get_output_embd(mtmd_context * ctx);
+
+// Get the vision clip context (for setting LoRA adapters, etc.)
+MTMD_API struct clip_ctx * mtmd_get_clip_ctx_v(mtmd_context * ctx);
 
 // Set callback for all future logging events.
 // If this is not called, or NULL is supplied, everything is output on stderr.

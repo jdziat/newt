@@ -26,6 +26,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_LOAD_LORA,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -99,6 +100,20 @@ struct task_result_state {
     std::string generated_text; // append new chunks of generated text here
     std::vector<std::string> generated_tool_call_ids;
 
+    // ── AN EMPTY PARSE IS STILL AN ANSWER ───────────────────────────────────
+    //
+    // The raw generated text is the fallback for "no parser ran", and it used
+    // to be the fallback for "a parser ran and produced nothing" as well. Those
+    // are different. MEASURED on GPU: with
+    // `tool_choice: "none"` the gemma-4 parser deliberately CONSUMES a tool call
+    // the model emitted anyway, which for a message that was nothing but that
+    // call leaves an empty message -- and the empty-message fallback then put
+    // the call's control markup on the user's screen, which is the whole defect
+    // the parser change was written to fix.
+    //
+    // So: when a real parser ran, its answer stands, empty or not.
+    bool parser_authoritative = false;
+
     // for OpenAI Responses and Anthropic streaming API:
     // track output item / content block state across chunks
     bool thinking_block_started = false;
@@ -143,6 +158,9 @@ struct server_task {
     task_params   params;
     server_tokens tokens;
 
+    // pre-computed embeddings to prepend before tokenized prompt (Visionator)
+    std::vector<float> embedding_input;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;
@@ -164,6 +182,10 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
+
+    // used by SERVER_TASK_TYPE_LOAD_LORA
+    std::string load_lora_path;
+    float       load_lora_scale = 1.0f;
 
     server_task() = default;
 
@@ -271,6 +293,7 @@ struct result_timings {
     // Optional speculative metrics - only included when > 0
     int32_t draft_n = 0;
     int32_t draft_n_accepted = 0;
+    int32_t draft_n_skipped = 0; // tokens generated without drafting (auto-skip)
 
     json to_json() const;
 };
@@ -359,6 +382,9 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string        oaicompat_model;
     std::string        oaicompat_cmpl_id;
     common_chat_msg    oaicompat_msg; // to be populated by update()
+    // True when a format parser produced `oaicompat_msg`. An empty message is
+    // then the real answer and must not be replaced by the raw text.
+    bool               oaicompat_msg_authoritative = false;
 
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
@@ -377,6 +403,7 @@ struct server_task_result_cmpl_final : server_task_result {
     virtual void update(task_result_state & state) override {
         is_updated = true;
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+        oaicompat_msg_authoritative = state.parser_authoritative;
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
@@ -553,6 +580,14 @@ struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
 };
 
+struct server_task_result_load_lora : server_task_result {
+    int    adapter_id = -1;
+    std::string path;
+    float  scale = 1.0f;
+
+    virtual json to_json() override;
+};
+
 struct server_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
@@ -567,18 +602,11 @@ struct server_prompt_checkpoint {
 struct server_prompt {
     server_tokens tokens;
 
-    std::vector<uint8_t> data;
-
     std::list<server_prompt_checkpoint> checkpoints;
 
-    size_t size() const {
-        size_t res = data.size();
-
-        for (const auto & checkpoint : checkpoints) {
-            res += checkpoint.size();
-        }
-
-        return res;
+    void clear() {
+        tokens.clear();
+        checkpoints.clear();
     }
 
     int n_tokens() const {
@@ -588,9 +616,32 @@ struct server_prompt {
     server_prompt clone() const {
         return server_prompt {
             tokens.clone(),
-            data,
             checkpoints
         };
+    }
+};
+
+// the state bytes of a cached prompt - owned by the cache, never by a live slot
+struct server_prompt_data {
+    std::vector<uint8_t> main;
+
+    size_t size() const {
+        return main.size();
+    }
+};
+
+struct server_prompt_cache_state {
+    server_prompt      prompt;
+    server_prompt_data data;
+
+    size_t size() const {
+        size_t res = data.size();
+
+        for (const auto & checkpoint : prompt.checkpoints) {
+            res += checkpoint.size();
+        }
+
+        return res;
     }
 };
 
@@ -600,7 +651,7 @@ struct server_prompt_cache {
         this->limit_tokens = limit_tokens;
     }
 
-    std::list<server_prompt> states;
+    std::list<server_prompt_cache_state> states;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -612,7 +663,7 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt * alloc(const server_prompt & prompt, size_t state_size);
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size);
 
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx, int32_t id_slot);
 

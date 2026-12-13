@@ -1,0 +1,10 @@
+set(TARGET llama-npu-bench)
+add_executable(${TARGET} llama-npu-bench.cpp)
+target_link_libraries(${TARGET} PRIVATE npu_tile_gen ${CMAKE_THREAD_LIBS_INIT})
+target_include_directories(${TARGET} PRIVATE ${NPU_TILE_GEN_PATH}/include)
+target_compile_features(${TARGET} PRIVATE cxx_std_23)
+target_compile_definitions(${TARGET} PRIVATE NPU_TILE_GEN_HAS_XRT)
+
+if(LLAMA_TOOLS_INSTALL)
+    install(TARGETS ${TARGET} RUNTIME)
+endif()

@@ -626,6 +626,39 @@ bool mtmd_audio_preprocessor_conformer::preprocess(const float *                
     return true;
 }
 
+// mtmd_audio_preprocessor_gemma4ua -- raw waveform chunking. No initialize
+// work and no cached tables: every frame is a straight copy of 640 samples,
+// zero-padded at the tail, stored mel-major so the ggml input tensor reads
+// [n_tokens, frame_size] with the graph's transpose normalising over the
+// frame axis.
+bool mtmd_audio_preprocessor_gemma4ua::preprocess(
+    const float *                 samples,
+    size_t                        n_samples,
+    std::vector<mtmd_audio_mel> & output) {
+    if (n_samples == 0) {
+        return false;
+    }
+
+    const int frame_size = hparams.n_mel_bins;  // 640 samples per token @ 16 kHz = 40 ms
+    const int n_tokens   = ((int) n_samples + frame_size - 1) / frame_size;
+
+    mtmd_audio_mel mel;
+    mel.n_len     = n_tokens;
+    mel.n_len_org = n_tokens;
+    mel.n_mel     = frame_size;
+    mel.data.assign((size_t) frame_size * n_tokens, 0.0f);
+
+    for (int t = 0; t < n_tokens; t++) {
+        for (int f = 0; f < frame_size; f++) {
+            const size_t src = (size_t) t * frame_size + f;
+            mel.data[(size_t) f * n_tokens + t] = (src < n_samples) ? samples[src] : 0.0f;
+        }
+    }
+
+    output.push_back(std::move(mel));
+    return true;
+}
+
 //
 // mtmd_audio_streaming_istft implementation
 //

@@ -1,5 +1,6 @@
 import type { SETTING_CONFIG_DEFAULT } from '$lib/constants/settings-config';
 import type { ChatMessageTimings } from './chat';
+import type { ApiChatCompletionTool } from './api';
 
 export type SettingsConfigValue = string | number | boolean;
 
@@ -18,8 +19,8 @@ export interface SettingsChatServiceOptions {
 	model?: string;
 	// System message to inject
 	systemMessage?: string;
-	// Disable reasoning format (use 'none' instead of 'auto')
-	disableReasoningFormat?: boolean;
+	// Disable reasoning parsing (use 'none' instead of 'auto')
+	disableReasoningParsing?: boolean;
 	// Generation parameters
 	temperature?: number;
 	max_tokens?: number;
@@ -47,6 +48,11 @@ export interface SettingsChatServiceOptions {
 	// Custom parameters
 	custom?: string;
 	timings_per_token?: boolean;
+	/** Tool definitions offered to the model for this request. */
+	tools?: ApiChatCompletionTool[];
+	/** 'none' keeps the definitions in the prompt but forbids calling them. */
+	tool_choice?: 'none' | 'auto' | 'required';
+
 	// Callbacks
 	onChunk?: (chunk: string) => void;
 	onReasoningChunk?: (chunk: string) => void;

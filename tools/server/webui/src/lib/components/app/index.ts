@@ -32,11 +32,37 @@ export { default as ChatSettings } from './chat/ChatSettings/ChatSettings.svelte
 export { default as ChatSettingsFooter } from './chat/ChatSettings/ChatSettingsFooter.svelte';
 export { default as ChatSettingsFields } from './chat/ChatSettings/ChatSettingsFields.svelte';
 export { default as ChatSettingsImportExportTab } from './chat/ChatSettings/ChatSettingsImportExportTab.svelte';
+export { default as ChatSettingsLoraTab } from './chat/ChatSettings/ChatSettingsLoraTab.svelte';
 export { default as ChatSettingsParameterSourceIndicator } from './chat/ChatSettings/ChatSettingsParameterSourceIndicator.svelte';
 
 export { default as ChatSidebar } from './chat/ChatSidebar/ChatSidebar.svelte';
 export { default as ChatSidebarConversationItem } from './chat/ChatSidebar/ChatSidebarConversationItem.svelte';
 export { default as ChatSidebarSearch } from './chat/ChatSidebar/ChatSidebarSearch.svelte';
+
+// Image Generation
+
+export { default as ImageGenerationScreen } from './image/ImageScreen/ImageGenerationScreen.svelte';
+export { default as ImageGenerationForm } from './image/ImageScreen/ImageGenerationForm.svelte';
+export { default as ImageGenerationResults } from './image/ImageScreen/ImageGenerationResults.svelte';
+export { default as ImageGenerationProgress } from './image/ImageScreen/ImageGenerationProgress.svelte';
+export { default as ImageSidebar } from './image/ImageSidebar/ImageSidebar.svelte';
+
+// Video Generation
+
+export { default as VideoGenerationScreen } from './video/VideoScreen/VideoGenerationScreen.svelte';
+export { default as VideoGenerationForm } from './video/VideoScreen/VideoGenerationForm.svelte';
+export { default as VideoGenerationResults } from './video/VideoScreen/VideoGenerationResults.svelte';
+export { default as VideoSidebar } from './video/VideoSidebar/VideoSidebar.svelte';
+
+// Model Browser
+
+export { default as ModelBrowserScreen } from './models/ModelBrowser/ModelBrowserScreen.svelte';
+export { default as ModelBrowserSearch } from './models/ModelBrowser/ModelBrowserSearch.svelte';
+export { default as ModelBrowserCard } from './models/ModelBrowser/ModelBrowserCard.svelte';
+export { default as ModelBrowserCached } from './models/ModelBrowser/ModelBrowserCached.svelte';
+export { default as ModelBrowserSidebar } from './models/ModelBrowser/ModelBrowserSidebar.svelte';
+
+// Navigation
 
 // Dialogs
 

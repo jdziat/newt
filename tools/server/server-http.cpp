@@ -11,6 +11,8 @@
 // auto generated files (see README.md for details)
 #include "index.html.gz.hpp"
 #include "loading.html.hpp"
+#include "docs.html.hpp"
+#include "openapi.json.hpp"
 
 //
 // HTTP implementation using cpp-httplib
@@ -45,6 +47,59 @@ static void log_server_request(const httplib::Request & req, const httplib::Resp
 
     SRV_DBG("request:  %s\n", req.body.c_str());
     SRV_DBG("response: %s\n", res.body.c_str());
+}
+
+static bool origin_is_potentially_trustworthy(const httplib::Request & req) {
+    if (req.get_header_value("X-Forwarded-Proto") == "https") {
+        return true;
+    }
+    if (req.get_header_value("X-Forwarded-Ssl") == "on") {
+        return true;
+    }
+
+    // Loopback. Take the Host header and drop any port; an IPv6 literal arrives
+    // bracketed, so strip those before comparing.
+    std::string host = req.get_header_value("Host");
+    if (!host.empty() && host.front() == '[') {
+        const size_t close = host.find(']');
+        host = (close == std::string::npos) ? host.substr(1) : host.substr(1, close - 1);
+    } else {
+        const size_t colon = host.find(':');
+        if (colon != std::string::npos) {
+            host = host.substr(0, colon);
+        }
+    }
+    if (host == "localhost" || host == "::1") {
+        return true;
+    }
+    // The whole 127.0.0.0/8 block is loopback, not only 127.0.0.1 -- but it has
+    // to BE an address. Phase-4 review finding 5: a bare `rfind("127.", 0)`
+    // prefix test also matches the hostname `127.evil.com`. Harmless in
+    // direction (it only ADDS a header the browser then ignores on a plain-HTTP
+    // origin, and can never strip a protection), but a predicate named
+    // "is this loopback" should answer that question rather than a similar one.
+    if (host.rfind("127.", 0) != 0) {
+        return false;
+    }
+    // Dotted-quad only: four decimal octets, nothing else. `127.0.0.1` yes,
+    // `127.evil.com` no.
+    int octets = 0;
+    size_t i = 0;
+    while (i < host.size()) {
+        size_t digits = 0;
+        unsigned value = 0;
+        while (i < host.size() && host[i] >= '0' && host[i] <= '9') {
+            value = value * 10 + (unsigned) (host[i] - '0');
+            if (++digits > 3 || value > 255) { return false; }
+            i++;
+        }
+        if (digits == 0) { return false; }
+        octets++;
+        if (i == host.size()) { break; }
+        if (host[i] != '.') { return false; }
+        i++;
+    }
+    return octets == 4;
 }
 
 bool server_http_context::init(const common_params & params) {
@@ -92,7 +147,11 @@ bool server_http_context::init(const common_params & params) {
     });
 
     srv->set_error_handler([](const httplib::Request &, httplib::Response & res) {
-        if (res.status == 404) {
+        // Only provide the generic "File Not Found" fallback when no route handler
+        // has already written a body (e.g. unmatched routes).  Route handlers that
+        // return a 404 with a custom JSON error body (e.g. unknown collection) must
+        // not have their message silently overwritten here.
+        if (res.status == 404 && res.body.empty()) {
             res.set_content(
                 safe_json_to_str(json {
                     {"error", {
@@ -211,7 +270,7 @@ bool server_http_context::init(const common_params & params) {
         // If this is OPTIONS request, skip validation because browsers don't include Authorization header
         if (req.method == "OPTIONS") {
             res.set_header("Access-Control-Allow-Credentials", "true");
-            res.set_header("Access-Control-Allow-Methods",     "GET, POST");
+            res.set_header("Access-Control-Allow-Methods",     "GET, POST, DELETE");
             res.set_header("Access-Control-Allow-Headers",     "*");
             res.set_content("", "text/html"); // blank response, no data
             return httplib::Server::HandlerResponse::Handled; // skip further processing
@@ -237,6 +296,51 @@ bool server_http_context::init(const common_params & params) {
     // Web UI setup
     //
 
+// ── IS THIS ORIGIN ONE THE BROWSER WILL HONOUR COOP/COEP ON? ────────────────
+//
+// P3-5. The web UI index unconditionally sent
+// `Cross-Origin-Opener-Policy: same-origin` and
+// `Cross-Origin-Embedder-Policy: require-corp`. Both are ignored outside a
+// "potentially trustworthy" origin, and Chrome logs a console warning saying so
+// -- on every single load of every fleet host, because those are served over
+// plain HTTP on a LAN address. A header that cannot take effect and produces a
+// warning instead is worse than no header: it is permanent noise that trains
+// people to ignore the console, which is the rest of P3-4's complaint.
+//
+// The headers still go out where they DO something -- an HTTPS deployment, or a
+// loopback origin, which the spec treats as trustworthy, so a developer's
+// `localhost:8080` keeps cross-origin isolation and pyodide keeps working.
+//
+// `X-Forwarded-Proto` is consulted because the fleet's reverse proxies
+// terminate TLS. It is trusted only to ENABLE a header, never to disable one,
+// so a spoofed value cannot strip a protection.
+    // API documentation routes (always available)
+    srv->Get(params.api_prefix + "/docs", [](const httplib::Request & req, httplib::Response & res) {
+        // The web UI index sets Cross-Origin-Embedder-Policy: require-corp (for
+        // pyodide). The in-app API tab embeds /docs in a same-origin <iframe>.
+        // A nested document under a require-corp parent must itself opt into COEP
+        // (CORP alone covers no-cors subresources, not nested browsing contexts),
+        // or Chrome blocks it with ERR_BLOCKED_BY_RESPONSE. Set both so /docs
+        // works framed (API tab) and standalone.
+        // Same trustworthiness gate as the index (P3-5): this header exists to
+        // match the parent document's COEP, so it must appear and disappear
+        // with it. CORP stays unconditional -- it is honoured everywhere and
+        // is what lets /docs load framed at all.
+        if (origin_is_potentially_trustworthy(req)) {
+            res.set_header("Cross-Origin-Embedder-Policy", "require-corp");
+        }
+        res.set_header("Cross-Origin-Resource-Policy", "same-origin");
+        res.set_content(reinterpret_cast<const char*>(docs_html), docs_html_len, "text/html; charset=utf-8");
+        return false;
+    });
+    srv->Get(params.api_prefix + "/openapi.json", [](const httplib::Request &, httplib::Response & res) {
+        // Swagger UI fetches this from inside the COEP:require-corp /docs iframe,
+        // so it needs a CORP header to be loadable there.
+        res.set_header("Cross-Origin-Resource-Policy", "same-origin");
+        res.set_content(reinterpret_cast<const char*>(openapi_json), openapi_json_len, "application/json; charset=utf-8");
+        return false;
+    });
+
     if (!params.webui) {
         LOG_INF("Web UI is disabled\n");
     } else {
@@ -256,8 +360,12 @@ bool server_http_context::init(const common_params & params) {
                 } else {
                     res.set_header("Content-Encoding", "gzip");
                     // COEP and COOP headers, required by pyodide (python interpreter)
-                    res.set_header("Cross-Origin-Embedder-Policy", "require-corp");
-                    res.set_header("Cross-Origin-Opener-Policy", "same-origin");
+                    // -- but ONLY where the browser will act on them. See
+                    // origin_is_potentially_trustworthy above (P3-5).
+                    if (origin_is_potentially_trustworthy(req)) {
+                        res.set_header("Cross-Origin-Embedder-Policy", "require-corp");
+                        res.set_header("Cross-Origin-Opener-Policy", "same-origin");
+                    }
                     res.set_content(reinterpret_cast<const char*>(index_html_gz), index_html_gz_len, "text/html; charset=utf-8");
                 }
                 return false;
@@ -392,6 +500,20 @@ void server_http_context::get(const std::string & path, const server_http_contex
 
 void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
     pimpl->srv->Post(path_prefix + path, [handler](const httplib::Request & req, httplib::Response & res) {
+        server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
+            get_params(req),
+            get_headers(req),
+            req.path,
+            req.body,
+            req.is_connection_closed
+        });
+        server_http_res_ptr response = handler(*request);
+        process_handler_response(std::move(request), response, res);
+    });
+}
+
+void server_http_context::del(const std::string & path, const server_http_context::handler_t & handler) const {
+    pimpl->srv->Delete(path_prefix + path, [handler](const httplib::Request & req, httplib::Response & res) {
         server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
             get_params(req),
             get_headers(req),

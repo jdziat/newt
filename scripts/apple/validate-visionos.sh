@@ -761,8 +761,12 @@ if grep -q "No suitable application records were found" "${VALIDATION_OUTPUT}"; 
 elif grep -q "You must specify authentication credentials" "${VALIDATION_OUTPUT}" && [ -z "$AUTH_ARGS" ]; then
     echo "✅ visionOS Validation PASSED: IPA successfully validated"
     echo "Results saved to ${VALIDATION_OUTPUT}"
+elif grep -q "No errors validating your app" "${VALIDATION_OUTPUT}"; then
+    echo "✅ visionOS Validation PASSED: IPA successfully validated"
+    echo "Results saved to ${VALIDATION_OUTPUT}"
 else
     echo "❌ visionOS Validation FAILED: IPA validation found issues"
+    FINAL_VALIDATION_RESULT=1
     echo "See validation output at ${VALIDATION_OUTPUT}"
     echo ""
     echo "==== VALIDATION ERRORS ===="

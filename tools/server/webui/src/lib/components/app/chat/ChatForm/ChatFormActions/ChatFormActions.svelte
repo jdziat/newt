@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Square } from '@lucide/svelte';
+	import { chatConfigSidebarStore } from '$lib/stores/chat-config-sidebar.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import {
 		ChatFormActionFileAttachments,
@@ -27,6 +28,7 @@
 		onFileUpload?: () => void;
 		onMicClick?: () => void;
 		onStop?: () => void;
+		onSystemPromptClick?: () => void;
 	}
 
 	let {
@@ -39,7 +41,8 @@
 		uploadedFiles = [],
 		onFileUpload,
 		onMicClick,
-		onStop
+		onStop,
+		onSystemPromptClick
 	}: Props = $props();
 
 	let currentConfig = $derived(config());
@@ -149,6 +152,8 @@
 
 	let selectorModelRef: ModelsSelector | undefined = $state(undefined);
 
+	let configRailOpen = $derived(!chatConfigSidebarStore.collapsed);
+
 	export function openModelSelector() {
 		selectorModelRef?.open();
 	}
@@ -170,16 +175,23 @@
 		{hasAudioModality}
 		{hasVisionModality}
 		{onFileUpload}
+		{onSystemPromptClick}
 	/>
 
-	<ModelsSelector
-		{disabled}
-		bind:this={selectorModelRef}
-		currentModel={conversationModel}
-		forceForegroundText={true}
-		useGlobalSelection={true}
-		onModelChange={handleModelChange}
-	/>
+	<!-- SAID ONCE, NOT TWICE. When the config rail is open it owns the model
+	     state and shows the name in full; repeating it here at a width that
+	     forces an elision was two statements of one fact, one of them degraded.
+	     On narrow screens, where the rail is not shown, this stays the control. -->
+	<div class={configRailOpen ? 'contents md:hidden' : 'contents'}>
+		<ModelsSelector
+			{disabled}
+			bind:this={selectorModelRef}
+			currentModel={conversationModel}
+			forceForegroundText={true}
+			useGlobalSelection={true}
+			onModelChange={handleModelChange}
+		/>
+	</div>
 
 	{#if isLoading}
 		<Button

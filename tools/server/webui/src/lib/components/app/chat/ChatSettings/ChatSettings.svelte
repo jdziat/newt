@@ -9,15 +9,18 @@
 		Moon,
 		ChevronLeft,
 		ChevronRight,
-		Database
+		Database,
+		Layers
 	} from '@lucide/svelte';
 	import {
 		ChatSettingsFooter,
 		ChatSettingsImportExportTab,
 		ChatSettingsFields
 	} from '$lib/components/app';
+	import ChatSettingsLoraTab from './ChatSettingsLoraTab.svelte';
 	import { ScrollArea } from '$lib/components/ui/scroll-area';
 	import { config, settingsStore } from '$lib/stores/settings.svelte';
+	import { hasLoraSupport } from '$lib/stores/server.svelte';
 	import { setMode } from 'mode-watcher';
 	import type { Component } from 'svelte';
 
@@ -240,6 +243,11 @@
 			]
 		},
 		{
+			title: 'LoRA Adapters',
+			icon: Layers,
+			fields: []
+		},
+		{
 			title: 'Import/Export',
 			icon: Database,
 			fields: []
@@ -254,8 +262,13 @@
 					type: 'checkbox'
 				},
 				{
-					key: 'disableReasoningFormat',
-					label: 'Show raw LLM output',
+					key: 'disableReasoningParsing',
+					label: 'Disable reasoning content parsing',
+					type: 'checkbox'
+				},
+				{
+					key: 'showRawOutputSwitch',
+					label: 'Enable raw output toggle',
 					type: 'checkbox'
 				},
 				{
@@ -281,8 +294,11 @@
 	];
 
 	let activeSection = $state('General');
+	let visibleSections = $derived(
+		settingSections.filter((s) => s.title !== 'LoRA Adapters' || hasLoraSupport())
+	);
 	let currentSection = $derived(
-		settingSections.find((section) => section.title === activeSection) || settingSections[0]
+		visibleSections.find((section) => section.title === activeSection) || visibleSections[0]
 	);
 	let localConfig: SettingsConfigType = $state({ ...config() });
 
@@ -407,7 +423,7 @@
 	<!-- Desktop Sidebar -->
 	<div class="hidden w-64 border-r border-border/30 p-6 md:block">
 		<nav class="space-y-1 py-2">
-			{#each settingSections as section (section.title)}
+			{#each visibleSections as section (section.title)}
 				<button
 					class="flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-accent {activeSection ===
 					section.title
@@ -444,7 +460,7 @@
 					onscroll={updateScrollButtons}
 				>
 					<div class="flex min-w-max gap-2">
-						{#each settingSections as section (section.title)}
+						{#each visibleSections as section (section.title)}
 							<button
 								class="flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-sm whitespace-nowrap transition-colors first:ml-4 last:mr-4 hover:bg-accent {activeSection ===
 								section.title
@@ -486,6 +502,8 @@
 
 				{#if currentSection.title === 'Import/Export'}
 					<ChatSettingsImportExportTab />
+				{:else if currentSection.title === 'LoRA Adapters'}
+					<ChatSettingsLoraTab />
 				{:else}
 					<div class="space-y-6">
 						<ChatSettingsFields

@@ -18,7 +18,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 
 // represents raw image data, layout is RGBRGBRGB...
@@ -29,12 +31,18 @@ struct mtmd_bitmap {
     std::vector<unsigned char> data;
     std::string id; // optional user-defined id, for ex: can be set to image hash, useful for KV cache tracking
     bool is_audio = false; // true if the bitmap is audio
+    // video: n_frames > 1 frames, one after the other in data (nx * ny * 3 bytes each); frame k is at frame_indices[k] / fps seconds
+    uint32_t n_frames = 1;
+    float fps = 0.0f;
+    std::vector<int64_t> frame_indices;
+    bool is_video() const { return n_frames > 1; }
 };
 
 struct mtmd_image_tokens {
     uint32_t nx; // number of tokens in x direction
     uint32_t ny; // number of tokens in y direction
     bool use_mrope_pos = false; // use M-RoPE position counting (the whole image is 1 temporal position)
+    bool is_video = false;      // one temporal patch (two frames) of a video: positions as an image, a different placeholder kind for the model
     uint32_t n_tokens() const { return nx * ny; }
     clip_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
@@ -44,6 +52,7 @@ struct mtmd_image_tokens {
             nx,
             ny,
             use_mrope_pos,
+            is_video,
             batch_f32.clone(),
             id
         };
@@ -85,6 +94,8 @@ enum mtmd_slice_tmpl {
     MTMD_SLICE_TMPL_MINICPMV_2_6,
     MTMD_SLICE_TMPL_LLAMA4,
     MTMD_SLICE_TMPL_IDEFICS3,
+    MTMD_SLICE_TMPL_LFM2,
+    MTMD_SLICE_TMPL_DEEPSEEK_OCR,
 };
 
 const char * mtmd_default_marker() {
@@ -267,7 +278,23 @@ struct mtmd_context {
         }
 
         // set boi/eoi
-        if (proj == PROJECTOR_TYPE_GEMMA3 || proj == PROJECTOR_TYPE_GEMMA3NV) {
+        if (proj == PROJECTOR_TYPE_GEMMA4V || proj == PROJECTOR_TYPE_GEMMA4UV) {
+            // <|image> ... (image embeddings) ... <image|>
+            //
+            // The unified embedder uses the SAME <|image>...<image|> pair as
+            // the towered variant (upstream a731805ce); the tokens differ from
+            // Gemma-3's <start_of_image> pair for both.
+            //
+            // WITHOUT THESE THE MODEL DOES NOT LOOK. The embeddings are in the
+            // sequence either way and the token count is right, so nothing
+            // fails: observed in testing: the tower loaded, the image was
+            // encoded and consumed, and gemma answered "Please provide the
+            // picture you are referring to". These are the tokens it was
+            // trained to attend between, and they are different from Gemma-3's.
+            img_beg = "<|image>";
+            img_end = "<image|>";
+
+        } else if (proj == PROJECTOR_TYPE_GEMMA3 || proj == PROJECTOR_TYPE_GEMMA3NV) {
             // <start_of_image> ... (image embeddings) ... <end_of_image>
             img_beg = "<start_of_image>";
             img_end = "<end_of_image>";
@@ -284,7 +311,7 @@ struct mtmd_context {
             // https://github.com/huggingface/transformers/blob/1cd110c6cb6a6237614130c470e9a902dbc1a4bd/docs/source/en/model_doc/pixtral.md
             img_end = "[IMG_END]";
 
-        } else if (proj == PROJECTOR_TYPE_QWEN2VL || proj == PROJECTOR_TYPE_QWEN25VL || proj == PROJECTOR_TYPE_QWEN3VL || proj == PROJECTOR_TYPE_YOUTUVL) {
+        } else if (proj == PROJECTOR_TYPE_QWEN2VL || proj == PROJECTOR_TYPE_QWEN25VL || proj == PROJECTOR_TYPE_QWEN3VL || proj == PROJECTOR_TYPE_QWEN4VL || proj == PROJECTOR_TYPE_YOUTUVL) {
             // <|vision_start|> ... (image embeddings) ... <|vision_end|>
             img_beg = "<|vision_start|>";
             img_end = "<|vision_end|>";
@@ -307,12 +334,49 @@ struct mtmd_context {
             img_end = "<|im_end|>";
 
         } else if (proj == PROJECTOR_TYPE_LFM2) {
-            img_beg = "<|image_start|>";
-            img_end = "<|image_end|>";
+            // multi-tile:
+            //   <|image_start|>
+            //     <|img_row_1_col_1|> (tile) <|img_row_1_col_2|> (tile) ...
+            //     <|img_thumbnail|> (thumbnail)
+            //   <|image_end|>
+            // single-tile:
+            //   <|image_start|> (image) <|image_end|>
+            img_beg            = "<|image_start|>";
+            img_end            = "<|image_end|>";
+            slice_tmpl         = MTMD_SLICE_TMPL_LFM2;
+            sli_img_start_tmpl = "<|img_row_%d_col_%d|>";
+            tok_ov_img_start   = {lookup_token("<|img_thumbnail|>")};
+            ov_img_first       = false;
+        } else if (proj == PROJECTOR_TYPE_DEEPSEEK_OCR2) {
+            // DeepSeek-OCR format (plain):
+            // [BOS] [image_embeddings] \n prompt_text
+            // Batch order: [global_view, tile_0, tile_1, ..., tile_n]
+            // Token order: [tile_0 ... tile_n] [global_view] [view_separator]
+            // view_separator is appended by the encoder graph, not as a text token
+            // No special wrapper tokens between tiles
+            slice_tmpl    = MTMD_SLICE_TMPL_DEEPSEEK_OCR;
+            ov_img_first  = false; // global view is after tiles in token stream
+            // NOTE: no img_end needed - the \n comes from OAI content-parts
+            // concatenation (server inserts \n between image_url and text parts)
 
         } else if (proj == PROJECTOR_TYPE_GLM4V) {
             img_beg = "<|begin_of_image|>";
             img_end = "<|end_of_image|>";
+
+        } else if (proj == PROJECTOR_TYPE_GLM_OCR) {
+            img_beg = "<|begin_of_image|>";
+            img_end = "<|end_of_image|>";
+
+        } else if (proj == PROJECTOR_TYPE_DOTS_OCR) {
+            // dots.ocr wraps the image with <|img|> ... <|endofimg|>; the <|imgpad|>
+            // placeholders are replaced positionally by the image embeddings.
+            img_beg = "<|img|>";
+            img_end = "<|endofimg|>";
+
+        } else if (proj == PROJECTOR_TYPE_PADDLEOCR) {
+            // <|IMAGE_START|> ... (image embeddings) ... <|IMAGE_END|>
+            img_beg = "<|IMAGE_START|>";
+            img_end = "<|IMAGE_END|>";
 
         }
     }
@@ -337,6 +401,23 @@ struct mtmd_context {
             case PROJECTOR_TYPE_LFM2A:
                 audio_preproc = std::make_unique<mtmd_audio_preprocessor_conformer>(ctx_a);
                 break;
+            case PROJECTOR_TYPE_GEMMA4A:
+                // Gemma-4's conformer graph is ported; its mel front end is not
+                // (HTK mel, magnitude spectrogram, semicausal padding). Loading
+                // it as unavailable keeps the model's VISION half working
+                // instead of aborting the whole load for a modality the caller
+                // may never use. See mtmd_audio_preprocessor_unavailable.
+                LOG_WRN("%s: gemma4a audio is declared by this mmproj but not yet decodable; "
+                        "the model will serve text and images, and refuse audio\n", __func__);
+                audio_preproc = std::make_unique<mtmd_audio_preprocessor_unavailable>(ctx_a);
+                break;
+            case PROJECTOR_TYPE_GEMMA4UA:
+                // The unified variant is encoder-free: raw 16 kHz frames, no
+                // FFT or filterbank, so the whole audio path is real here
+                // (graph + preprocessor both ported) rather than declared
+                // unavailable.
+                audio_preproc = std::make_unique<mtmd_audio_preprocessor_gemma4ua>(ctx_a);
+                break;
             default:
                 GGML_ABORT("unsupported audio projector type");
         }
@@ -345,7 +426,12 @@ struct mtmd_context {
         audio_preproc->initialize();
 
         // set special tokens
-        if (proj == PROJECTOR_TYPE_QWEN2A) {
+        if (proj == PROJECTOR_TYPE_GEMMA4A || proj == PROJECTOR_TYPE_GEMMA4UA) {
+            // <|audio> ... (embeddings) ... <audio|>
+            aud_beg = "<|audio>";
+            aud_end = "<audio|>";
+
+        } else if (proj == PROJECTOR_TYPE_QWEN2A) {
             // <|audio_bos|> ... (embeddings) ... <|audio_eos|>
             aud_beg = "<|audio_bos|>";
             aud_end = "<|audio_eos|>";
@@ -533,7 +619,82 @@ struct mtmd_tokenizer {
         }
     }
 
+    // Qwen4 video. The reference processor (processing_qwen4.py replace_video_token, Qwen3VLProcessor semantics) expands the ONE <|video_pad|> that the chat
+    // template wraps in <|vision_start|> ... <|vision_end|> into, per temporal patch g of two frames,
+    //     <T seconds><|vision_start|> <|video_pad|> * (h * w / 4) <|vision_end|>
+    // with T = the mean of the two frame times (idx / fps; the last index repeated for an odd frame count), printed "%.1f". The delimiters of the template stay
+    // around the whole run, so the stream is <|vision_start|> {<T seconds><|vision_start|> pads <|vision_end|>}* <|vision_end|> (the splice is in token space,
+    // processing_qwen4.py _expand_pad_ids: Qwen3VLProcessor's string replace of the whole <|vision_start|><|video_pad|><|vision_end|> triple would drop the outer pair).
+    // Each patch is one image chunk, positioned like an image (the HF get_rope_index splits the video grid into T = 1 grids).
+    int32_t add_video(const mtmd_bitmap * bitmap) {
+        if (!ctx->ctx_v || !clip_has_video(ctx->ctx_v)) {
+            LOG_ERR("%s: error: model does not support video input\n", __func__);
+            return 2;
+        }
+        const size_t n_frames = bitmap->n_frames;
+        const size_t frame_bytes = (size_t) bitmap->nx * bitmap->ny * 3;
+        if (bitmap->data.size() != n_frames * frame_bytes) {
+            LOG_ERR("%s: error: video bitmap size does not match n_frames * nx * ny * 3\n", __func__);
+            return 2;
+        }
+        std::vector<clip_image_u8_ptr> frames(n_frames);
+        std::vector<const clip_image_u8 *> frame_ptrs(n_frames);
+        for (size_t i = 0; i < n_frames; ++i) {
+            frames[i].reset(clip_image_u8_init());
+            frames[i]->nx = bitmap->nx;
+            frames[i]->ny = bitmap->ny;
+            frames[i]->buf.assign(bitmap->data.begin() + i * frame_bytes, bitmap->data.begin() + (i + 1) * frame_bytes);
+            frame_ptrs[i] = frames[i].get();
+        }
+        clip_image_f32_batch groups;
+        if (!clip_video_preprocess(ctx->ctx_v, frame_ptrs.data(), n_frames, &groups)) {
+            LOG_ERR("Unable to preprocess video (%zu frames of %u x %u)\n", n_frames, bitmap->nx, bitmap->ny);
+            return 2;
+        }
+
+        // timestamps: _calculate_timestamps(frames_indices, fps, merge_size = temporal_patch_size)
+        std::vector<double> idx(n_frames);
+        for (size_t i = 0; i < n_frames; ++i) {
+            idx[i] = bitmap->frame_indices.empty() ? (double) i : (double) bitmap->frame_indices[i];
+        }
+        if (idx.size() % 2 != 0) {
+            idx.push_back(idx.back());
+        }
+
+        add_text(ctx->img_beg, true);   // the template's own <|vision_start|>
+        for (size_t g = 0; g < groups.entries.size(); ++g) {
+            const double t = ((idx[2*g] / bitmap->fps) + (idx[2*g + 1] / bitmap->fps)) / 2.0;
+            char ts[64];
+            snprintf(ts, sizeof(ts), "<%.1f seconds>", t);
+            add_text(std::string(ts) + ctx->img_beg, true);
+
+            clip_image_f32_batch one;
+            one.entries.push_back(std::move(groups.entries[g]));
+            mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+            image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, one.entries[0].get());
+            image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, one.entries[0].get());
+            image_tokens->use_mrope_pos = true;
+            image_tokens->is_video = true;
+            image_tokens->batch_f32 = std::move(one);
+            // every temporal patch has its own id (the server matches cached prompt chunks by it)
+            image_tokens->id = bitmap->id.empty() ? std::string() : bitmap->id + ":" + std::to_string(g);
+            mtmd_input_chunk chunk{
+                MTMD_INPUT_CHUNK_TYPE_IMAGE,
+                {}, // text tokens
+                std::move(image_tokens),
+                nullptr, // audio tokens
+            };
+            cur.entries.emplace_back(std::move(chunk));
+            add_text(ctx->img_end, true);   // this patch's <|vision_end|>
+        }
+        add_text(ctx->img_end, true);       // the template's own <|vision_end|>
+        return 0;
+    }
+
     int32_t add_media(const mtmd_bitmap * bitmap) {
+        if (bitmap->is_video()) {
+            return add_video(bitmap);
+        }
         if (!bitmap->is_audio) {
             // handle image
 
@@ -562,11 +723,14 @@ struct mtmd_tokenizer {
             }
 
             // handle llava-uhd style preprocessing
+            const bool has_tiling_grid = batch_f32.grid_x > 0 && batch_f32.grid_y > 0;
             if (
                 ctx->slice_tmpl == MTMD_SLICE_TMPL_MINICPMV_2_5
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_MINICPMV_2_6
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_LLAMA4
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_IDEFICS3
+                || (ctx->slice_tmpl == MTMD_SLICE_TMPL_LFM2 && has_tiling_grid)
+                || (ctx->slice_tmpl == MTMD_SLICE_TMPL_DEEPSEEK_OCR && has_tiling_grid)
             ) {
                 const int n_col = batch_f32.grid_x;
                 const int n_row = batch_f32.grid_y;
@@ -817,6 +981,14 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
             ctx->n_threads,
             &chunk->tokens_audio->batch_f32,
             ctx->image_embd_v.data());
+        if (!ok) {
+            LOG_WRN("%s: audio encode failed, retrying...\n", __func__);
+            ok = clip_image_batch_encode(
+                ctx->ctx_a,
+                ctx->n_threads,
+                &chunk->tokens_audio->batch_f32,
+                ctx->image_embd_v.data());
+        }
         return ok ? 0 : 1;
     }
 
@@ -824,20 +996,14 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     return 1;
 }
 
-int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
+static bool mtmd_encode_once(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
     clip_ctx * ctx_clip = ctx->ctx_v;
-    if (!ctx_clip) {
-        LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
-        return 1;
-    }
     int n_mmproj_embd = clip_n_mmproj_embd(ctx_clip);
-    ctx->image_embd_v.resize(image_tokens->n_tokens() * n_mmproj_embd);
     bool ok = false;
 
     if (clip_is_llava(ctx_clip)
         || clip_is_minicpmv(ctx_clip)
         || clip_is_glm(ctx_clip)) {
-        // TODO @ngxson : llava does not support batched encoding ; this should be fixed inside clip_image_batch_encode()
         const auto & entries = image_tokens->batch_f32.entries;
         for (size_t i = 0; i < entries.size(); i++) {
             int n_tokens_per_image = clip_n_output_tokens(ctx_clip, entries[i].get());
@@ -855,6 +1021,32 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
             ctx->image_embd_v.data());
     }
 
+    return ok;
+}
+
+int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
+    clip_ctx * ctx_clip = ctx->ctx_v;
+    if (!ctx_clip) {
+        LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
+        return 1;
+    }
+    int n_mmproj_embd = clip_n_mmproj_embd(ctx_clip);
+    ctx->image_embd_v.resize(image_tokens->n_tokens() * n_mmproj_embd);
+
+    bool ok = mtmd_encode_once(ctx, image_tokens);
+
+    // On GPU failure, retry once. Transient GPU errors (especially on ROCm/HIP) can
+    // cause the first compute to fail due to deferred async errors from prior operations.
+    // The pre-compute sync in clip_image_batch_encode clears stale errors, so the retry
+    // typically succeeds.
+    if (!ok) {
+        LOG_WRN("%s: vision encode failed, retrying...\n", __func__);
+        ok = mtmd_encode_once(ctx, image_tokens);
+        if (!ok) {
+            LOG_ERR("%s: vision encode retry also failed\n", __func__);
+        }
+    }
+
     return ok ? 0 : 1;
 }
 
@@ -864,6 +1056,11 @@ float * mtmd_get_output_embd(mtmd_context * ctx) {
 
 bool mtmd_decode_use_non_causal(mtmd_context * ctx) {
     switch (ctx->proj_type_v()) {
+        case PROJECTOR_TYPE_GEMMA4V:
+        case PROJECTOR_TYPE_GEMMA4UV:
+            // Upstream: E2B (n_embd 1536) and E4B (2560) are causal; the larger
+            // Gemma-4 towers attend non-causally over the image block.
+            return ctx->n_embd_text != 1536 && ctx->n_embd_text != 2560;
         case PROJECTOR_TYPE_GEMMA3:
             return true;
         default:
@@ -876,7 +1073,10 @@ bool mtmd_decode_use_mrope(mtmd_context * ctx) {
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_QWEN3VL:
+        case PROJECTOR_TYPE_QWEN4VL:
+        case PROJECTOR_TYPE_GLM_OCR:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_PADDLEOCR:
             return true;
         default:
             return false;
@@ -887,8 +1087,14 @@ bool mtmd_support_vision(mtmd_context * ctx) {
     return ctx->ctx_v != nullptr;
 }
 
+bool mtmd_support_video(mtmd_context * ctx) {
+    return ctx->ctx_v != nullptr && clip_has_video(ctx->ctx_v);
+}
+
 bool mtmd_support_audio(mtmd_context * ctx) {
-    return ctx->ctx_a != nullptr;
+    // A loaded audio tower is not the same as a usable one: gemma4a's conformer
+    // loads with no mel front end behind it. Report what we can actually decode.
+    return ctx->ctx_a != nullptr && ctx->audio_preproc && ctx->audio_preproc->available();
 }
 
 int mtmd_get_audio_bitrate(mtmd_context * ctx) {
@@ -896,6 +1102,10 @@ int mtmd_get_audio_bitrate(mtmd_context * ctx) {
         return -1;
     }
     return clip_get_hparams(ctx->ctx_a)->audio_sample_rate;
+}
+
+bool mtmd_is_deepseek_ocr(mtmd_context * ctx) {
+    return ctx->proj_type_v() == PROJECTOR_TYPE_DEEPSEEK_OCR2;
 }
 
 //
@@ -926,6 +1136,58 @@ mtmd_bitmap * mtmd_bitmap_init_from_audio(size_t n_samples,
     bitmap->data.resize(data_size);
     std::memcpy(bitmap->data.data(), data, data_size);
     return bitmap;
+}
+
+mtmd_bitmap * mtmd_bitmap_init_from_video(uint32_t nx,
+                                          uint32_t ny,
+                                          uint32_t n_frames,
+                                          const unsigned char * data,
+                                          float fps,
+                                          const int64_t * frame_indices) {
+    if (n_frames < 2 || n_frames > MTMD_VIDEO_MAX_FRAMES || nx == 0 || ny == 0 || data == nullptr || !(fps > 0.0f) || !std::isfinite(fps)) {
+        return nullptr;
+    }
+    const size_t frame_bytes = (size_t) nx * ny * 3;
+    if (nx > (1u << 15) || ny > (1u << 15) || (size_t) nx * ny * n_frames > MTMD_VIDEO_MAX_PIXELS) {
+        return nullptr;
+    }
+    if (frame_indices) {
+        for (uint32_t i = 0; i < n_frames; ++i) {
+            if (frame_indices[i] < 0 || (i > 0 && frame_indices[i] < frame_indices[i - 1])) {
+                return nullptr;
+            }
+        }
+    }
+    mtmd_bitmap * bitmap = new mtmd_bitmap;
+    bitmap->nx = nx;
+    bitmap->ny = ny;
+    bitmap->n_frames = n_frames;
+    bitmap->fps = fps;
+    if (frame_indices) {
+        bitmap->frame_indices.assign(frame_indices, frame_indices + n_frames);
+    }
+    bitmap->data.resize(frame_bytes * n_frames);
+    std::memcpy(bitmap->data.data(), data, frame_bytes * n_frames);
+    return bitmap;
+}
+
+bool mtmd_bitmap_is_video(const mtmd_bitmap * bitmap) {
+    return bitmap->is_video();
+}
+
+uint32_t mtmd_bitmap_get_n_frames(const mtmd_bitmap * bitmap) {
+    return bitmap->n_frames;
+}
+
+float mtmd_bitmap_get_fps(const mtmd_bitmap * bitmap) {
+    return bitmap->fps;
+}
+
+int64_t mtmd_bitmap_get_frame_index(const mtmd_bitmap * bitmap, uint32_t frame) {
+    if (frame >= bitmap->n_frames) {
+        return -1;
+    }
+    return bitmap->frame_indices.empty() ? (int64_t) frame : bitmap->frame_indices[frame];
 }
 
 uint32_t mtmd_bitmap_get_nx(const mtmd_bitmap * bitmap) {
@@ -1088,10 +1350,14 @@ const char * mtmd_image_tokens_get_id(const mtmd_image_tokens * image_tokens) {
     return image_tokens->id.c_str();
 }
 
+bool mtmd_image_tokens_is_video(const mtmd_image_tokens * image_tokens) {
+    return image_tokens->is_video;
+}
+
 llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
     if (image_tokens->use_mrope_pos) {
         // for M-RoPE, temporal dimension = max(t,h,w)
-        // t is omitted as we don't support video input
+        // t is constant over one image / video temporal patch (the timestamps are text, Qwen3-VL style)
         return std::max(image_tokens->nx, image_tokens->ny);
     }
     return image_tokens->n_tokens();
@@ -1130,6 +1396,10 @@ mtmd_input_chunks * mtmd_test_create_input_chunks() {
     chunks->entries.emplace_back(std::move(chunk_image));
 
     return chunks;
+}
+
+struct clip_ctx * mtmd_get_clip_ctx_v(mtmd_context * ctx) {
+    return ctx->ctx_v;
 }
 
 void mtmd_log_set(ggml_log_callback log_callback, void * user_data) {

@@ -3,6 +3,7 @@ import { ModelsService } from '$lib/services/models';
 import { PropsService } from '$lib/services/props';
 import { ServerModelStatus, ModelModality } from '$lib/enums';
 import { serverStore } from '$lib/stores/server.svelte';
+import type { ApiRouterSettings } from '$lib/types/api';
 
 /**
  * modelsStore - Reactive store for model management in both MODEL and ROUTER modes
@@ -38,6 +39,33 @@ class ModelsStore {
 
 	models = $state<ModelOption[]>([]);
 	routerModels = $state<ApiModelDataEntry[]>([]);
+	// THE ROUTER'S DEFAULT MODEL (POST /v1/settings), read off the `default`
+	// flag on /v1/models. A fresh session with no model chosen selects it,
+	// so a new conversation talks to what the operator picked rather than to
+	// whatever was loaded last (2026-09-15: every new chat on the CUDA host
+	// went to Qwen3-8B because that was the resident child).
+	defaultModelName = $state<string | null>(null);
+
+	/**
+	 * THE CHAT'S IMAGE TOOL, AS THE HOST CONFIGURED IT (GET /v1/settings).
+	 *
+	 * `model` null means this host has no image model set, and the chat must
+	 * not offer the generate_image tool at all -- a tool the model can call
+	 * but nothing can run is worse than no tool. Host-local on purpose: the
+	 * fleet's hosts hold different diffusion weights.
+	 */
+	imageToolModel = $state<string | null>(null);
+	imageToolLora = $state<string | null>(null);
+	imageToolLoraScale = $state(1);
+
+	/**
+	 * THE CHAT'S VIDEO TOOL, same document and same rule. Null means this host
+	 * has no video model set and generate_video must not be offered: a host can
+	 * hold a diffusion checkpoint and no LTX bundle, so this is a SEPARATE gate
+	 * from `imageToolModel` and not a second reading of it.
+	 */
+	videoToolModel = $state<string | null>(null);
+
 	loading = $state(false);
 	updating = $state(false);
 	error = $state<string | null>(null);
@@ -245,7 +273,11 @@ class ModelsStore {
 					description: details?.description,
 					capabilities: rawCapabilities.filter((value: unknown): value is string => Boolean(value)),
 					details: details?.details,
-					meta: item.meta ?? null
+					meta: item.meta ?? null,
+					// P2-7. Carried verbatim from /v1/models; the client classifies
+					// nothing itself. See $lib/utils/model-kind.
+					kind: item.kind,
+					kind_reason: item.kind_reason
 				} satisfies ModelOption;
 			});
 
@@ -274,20 +306,38 @@ class ModelsStore {
 		} finally {
 			this.loading = false;
 		}
+		// Best-effort and deliberately not awaited: the model list must render
+		// whether or not this host answers /v1/settings. Read here rather than
+		// in fetchRouterModels, which runs after every assistant message.
+		void this.fetchRouterSettings();
 	}
 
 	/**
 	 * Fetch router models with full metadata (ROUTER mode only)
 	 * This fetches the /models endpoint which returns status info for each model
 	 */
-	async fetchRouterModels(): Promise<void> {
+	async fetchRouterModels(propagateError = false): Promise<void> {
 		try {
 			const response = await ModelsService.listRouter();
 			this.routerModels = response.data;
+			const flagged = response.data.find((m: ApiModelDataEntry) => m.status?.default === true);
+			this.defaultModelName = flagged ? flagged.id : null;
+			if (flagged && !this.selectedModelId) {
+				this.selectModelByName(flagged.id);
+				if (!this.selectedModelId) {
+					// The options list keys on the model's `model` field; the
+					// router flags by id, which is the same string here.
+					this.selectedModelId = flagged.id;
+					this.selectedModelName = flagged.id;
+				}
+			}
 			await this.fetchModalitiesForLoadedModels();
 		} catch (error) {
 			console.warn('Failed to fetch router models:', error);
 			this.routerModels = [];
+			// Interactive inventory views need an error and Retry rather than a
+			// false empty state; background refresh callers retain best-effort behavior.
+			if (propagateError) throw error;
 		}
 	}
 
@@ -429,6 +479,50 @@ class ModelsStore {
 	clearSelection(): void {
 		this.selectedModelId = null;
 		this.selectedModelName = null;
+	}
+
+	/**
+	 * Read the router's settings document. Best-effort and router-only: a
+	 * MODEL-mode server has no /v1/settings, and a host that cannot answer
+	 * must leave the chat working without the image tool rather than failing
+	 * to start.
+	 */
+	async fetchRouterSettings(): Promise<void> {
+		if (!serverStore.isRouterMode) return;
+		try {
+			const settings = await ModelsService.getSettings();
+			this.applySettings(settings);
+		} catch (error) {
+			console.warn('Failed to fetch router settings:', error);
+		}
+	}
+
+	private applySettings(settings: ApiRouterSettings): void {
+		this.imageToolModel = settings.image_model ?? null;
+		this.imageToolLora = settings.image_lora ?? null;
+		this.imageToolLoraScale =
+			typeof settings.image_lora_scale === 'number' ? settings.image_lora_scale : 1;
+		this.videoToolModel = settings.video_model ?? null;
+	}
+
+	/** Set (or clear, with null) the model the chat's video tool renders with. */
+	async setVideoToolModel(modelId: string | null): Promise<void> {
+		this.applySettings(await ModelsService.setVideoModel(modelId));
+	}
+
+	/** Set (or clear, with null) the model the chat's image tool renders with. */
+	async setImageToolModel(modelId: string | null, lora?: string | null, scale?: number): Promise<void> {
+		this.applySettings(await ModelsService.setImageSettings(modelId, lora, scale));
+	}
+
+	/** Make `modelId` (or, with null, nothing) the router's default model. */
+	async setDefaultModel(modelId: string | null): Promise<void> {
+		const settings = await ModelsService.setDefaultModel(modelId);
+		this.defaultModelName = settings.default_model;
+		this.routerModels = this.routerModels.map((m: ApiModelDataEntry) => ({
+			...m,
+			status: { ...m.status, default: m.id === settings.default_model }
+		}));
 	}
 
 	findModelByName(modelName: string): ModelOption | null {

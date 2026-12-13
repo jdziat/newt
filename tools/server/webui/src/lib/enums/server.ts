@@ -16,5 +16,6 @@ export enum ServerModelStatus {
 	UNLOADED = 'unloaded',
 	LOADING = 'loading',
 	LOADED = 'loaded',
-	FAILED = 'failed'
+	FAILED = 'failed',
+	CRASHED = 'crashed'
 }
