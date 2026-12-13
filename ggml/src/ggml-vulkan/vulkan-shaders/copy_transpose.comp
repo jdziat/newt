@@ -50,17 +50,15 @@ void iter(uvec3 wg_id) {
 #define CEIL_DIV(a, b) (((a) + (b) - 1) / (b))
 
 void main() {
-    uint z = gl_WorkGroupID.z;
-    uint y = gl_WorkGroupID.y;
     bool need_barrier = false;
-    for (uint z = gl_WorkGroupID.z; z < p.ne12 * p.ne13; z += gl_NumWorkGroups.z) {
-        for (uint y = gl_WorkGroupID.y; y < CEIL_DIV(p.ne11, TILE_DIM); y += gl_NumWorkGroups.y) {
-            for (uint x = gl_WorkGroupID.x; x < CEIL_DIV(p.ne10, TILE_DIM); x += gl_NumWorkGroups.x) {
+    for (uint lz = gl_WorkGroupID.z; lz < p.ne12 * p.ne13; lz += gl_NumWorkGroups.z) {
+        for (uint ly = gl_WorkGroupID.y; ly < CEIL_DIV(p.ne11, TILE_DIM); ly += gl_NumWorkGroups.y) {
+            for (uint lx = gl_WorkGroupID.x; lx < CEIL_DIV(p.ne10, TILE_DIM); lx += gl_NumWorkGroups.x) {
                 if (need_barrier) {
                     barrier();
                 }
                 need_barrier = true;
-                iter(uvec3(x, y, z));
+                iter(uvec3(lx, ly, lz));
             }
         }
     }

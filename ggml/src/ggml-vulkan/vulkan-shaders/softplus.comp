@@ -18,6 +18,7 @@ void main() {
     }
 
     const float x = float(data_a[i]);
-    const float result = (x > 20.0f) ? x : log(1.0f + exp(x));
+    // Task 24: x < -16: log(1 + exp(x)) has lost the answer (0 below -16.6); softplus(x) is exp(x) to float precision there. x >= -16 is the original expression.
+    const float result = (x > 20.0f) ? x : (x < -16.0f) ? exp(x) : log(1.0f + exp(x));
     data_d[i] = D_TYPE(result);
 }

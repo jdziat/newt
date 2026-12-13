@@ -1,0 +1,94 @@
+#version 450
+
+// GGML_OP_MUL_MAT_ID_BACK_W, pass 1 and 2: group the (token, slot) pairs of ids by expert.
+//   COUNT:  workgroup e counts the pairs routed to expert e and writes counts[e].
+//   !COUNT: workgroup e takes its start offset (the sum of counts[0 .. e)), writes offsets[e] and lists its pair indices
+//           p = t*n_used + s in ascending order, so the reduction in the gemm pass runs in a fixed order.
+// Scratch layout (int32): counts[n_exp], offsets[n_exp], list[n_pairs].
+
+layout (push_constant) uniform parameter
+{
+    uint k;
+    uint m;
+    uint n_used;
+    uint n_b_used;
+    uint n_pairs;
+    uint n_exp;
+    uint nbi0;     // ids strides in int32 units
+    uint nbi1;
+    uint nbb1;     // b strides in elements
+    uint nbb2;
+    uint nbg1;     // grad strides in elements
+    uint nbg2;
+    uint e0;       // unused here (the gemm pass chunks the experts)
+} p;
+
+layout (binding = 0) readonly buffer I {int data_i[];};
+layout (binding = 1) buffer S {int data_s[];};
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared int red[256];
+
+void main() {
+    const uint e   = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+#ifdef COUNT
+    int n = 0;
+    for (uint q = tid; q < p.n_pairs; q += 256) {
+        n += int(data_i[(q % p.n_used)*p.nbi0 + (q / p.n_used)*p.nbi1] == int(e));
+    }
+    red[tid] = n;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] += red[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        data_s[e] = red[0];
+    }
+#else
+    int pre = 0;
+    for (uint q = tid; q < e; q += 256) {
+        pre += data_s[q];
+    }
+    red[tid] = pre;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] += red[tid + s];
+        }
+        barrier();
+    }
+    int base = red[0];
+    barrier();
+    if (tid == 0) {
+        data_s[p.n_exp + e] = base;
+    }
+    const uint list0 = 2*p.n_exp;
+    for (uint q0 = 0; q0 < p.n_pairs; q0 += 256) {
+        const uint q = q0 + tid;
+        int flag = 0;
+        if (q < p.n_pairs) {   // threads past the last pair must not read ids
+            flag = int(data_i[(q % p.n_used)*p.nbi0 + (q / p.n_used)*p.nbi1] == int(e));
+        }
+        // inclusive Hillis-Steele scan of the flags
+        red[tid] = flag;
+        barrier();
+        for (uint off = 1; off < 256; off <<= 1) {
+            const int add = tid >= off ? red[tid - off] : 0;
+            barrier();
+            red[tid] += add;
+            barrier();
+        }
+        if (flag != 0) {
+            data_s[list0 + base + red[tid] - 1] = int(q);
+        }
+        base += red[255];
+        barrier();
+    }
+#endif
+}

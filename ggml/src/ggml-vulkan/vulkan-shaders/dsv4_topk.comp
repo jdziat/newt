@@ -1,0 +1,195 @@
+#version 450
+
+// GGML_OP_DSV4_TOPK (see ggml_dsv4_topk): the indices of the k largest entries of every row, best first, ties between equal values resolved to the LOWEST index
+// (-0.0 == +0.0), i.e. the first k columns of the CPU's descending argsort. One workgroup per row, no atomics on global memory, deterministic.
+//
+//  1. radix select (4 passes of 8 bits over the monotone uint key of the float): the key of the k-th largest value `thr` and `rem` = how many of the entries
+//     EQUAL to thr belong to the selection (those with the lowest indices),
+//  2. compaction in index order: entries > thr, then the first `rem` entries == thr, into shared memory (scan over blocks of 4 entries per thread),
+//  3. bitonic sort of the k selected (key desc, index asc: a total order), write the indices.
+// k <= 512.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#define BLOCK 512
+#define PER   4          // entries per thread in the compaction
+#define KMAX  512
+
+layout(local_size_x = BLOCK, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A0 { float av[]; };
+layout(binding = 1) writeonly buffer D0 { int dv[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint ncols, k, a_stride, a_off, d_off;
+};
+
+shared uint hist[256];
+shared uint scan[BLOCK];
+shared uint selKey[KMAX];
+shared uint selIdx[KMAX];
+shared uint sh_prefix, sh_rem, sh_bin;
+shared uint sh_gt, sh_eq;
+
+uint f2key(float x) {
+    uint y = floatBitsToUint(x);
+    if ((y << 1) == 0u) {
+        y = 0u;                 // -0.0 -> +0.0: equal values tie on the index
+    }
+    return ((y & 0x80000000u) != 0u) ? ~y : (y | 0x80000000u);
+}
+
+// a comes before b in the result: larger key first, equal keys: lower index first
+bool before(uint ka, uint ia, uint kb, uint ib) {
+    return ka > kb || (ka == kb && ia < ib);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint base = a_off + row * a_stride;
+
+    // ---- 1. radix select
+    if (tid == 0) {
+        sh_prefix = 0u;
+        sh_rem = k;
+    }
+    uint maskbits = 0u;
+    for (uint pass = 0; pass < 4; ++pass) {
+        const uint shift = 24u - 8u * pass;
+        if (tid < 256) {
+            hist[tid] = 0u;
+        }
+        barrier();
+        const uint prefix = sh_prefix;
+        for (uint i = tid; i < ncols; i += BLOCK) {
+            const uint key = f2key(av[base + i]);
+            if ((key & maskbits) == prefix) {
+                atomicAdd(hist[(key >> shift) & 255u], 1u);
+            }
+        }
+        barrier();
+        // inclusive scan over the bins from the top (bin 255 first) to find the bin that holds the rem-th largest
+        const uint rem = sh_rem;
+        if (tid < 256) {
+            scan[tid] = hist[255u - tid];
+        }
+        barrier();
+        for (uint o = 1; o < 256u; o <<= 1) {
+            uint v = 0u;
+            if (tid < 256 && tid >= o) {
+                v = scan[tid - o];
+            }
+            barrier();
+            if (tid < 256 && tid >= o) {
+                scan[tid] += v;
+            }
+            barrier();
+        }
+        if (tid < 256) {
+            const uint cum = scan[tid];
+            const uint prev = (tid == 0) ? 0u : scan[tid - 1];
+            if (cum >= rem && prev < rem) {
+                sh_bin = 255u - tid;
+                sh_rem = rem - prev;
+            }
+        }
+        barrier();
+        if (tid == 0) {
+            sh_prefix = prefix | (sh_bin << shift);
+        }
+        maskbits |= 0xFFu << shift;
+        barrier();
+    }
+    const uint thr = sh_prefix;
+    const uint rem_eq = sh_rem;          // entries == thr that are taken (lowest indices first)
+    if (tid == 0) {
+        sh_gt = 0u;
+        sh_eq = 0u;
+    }
+    barrier();
+
+    // ---- 2. compaction in index order: > thr into [0, k - rem_eq), the first rem_eq entries == thr into [k - rem_eq, k)
+    const uint n_gt_total = k - rem_eq;
+    for (uint blk = 0; blk < ncols; blk += BLOCK * PER) {
+        uint keys[PER];
+        uint c_gt = 0u, c_eq = 0u;
+        [[unroll]] for (uint j = 0; j < PER; ++j) {
+            const uint i = blk + tid * PER + j;
+            keys[j] = (i < ncols) ? f2key(av[base + i]) : 0u;
+            const bool valid = i < ncols;
+            c_gt += (valid && keys[j] > thr) ? 1u : 0u;
+            c_eq += (valid && keys[j] == thr) ? 1u : 0u;
+        }
+        scan[tid] = c_gt | (c_eq << 16);
+        barrier();
+        for (uint o = 1; o < BLOCK; o <<= 1) {
+            uint v = 0u;
+            if (tid >= o) {
+                v = scan[tid - o];
+            }
+            barrier();
+            if (tid >= o) {
+                scan[tid] += v;
+            }
+            barrier();
+        }
+        const uint incl = scan[tid];
+        const uint excl = incl - (c_gt | (c_eq << 16));
+        uint g = sh_gt + (excl & 0xFFFFu);
+        uint e = sh_eq + (excl >> 16);
+        [[unroll]] for (uint j = 0; j < PER; ++j) {
+            const uint i = blk + tid * PER + j;
+            if (i < ncols) {
+                if (keys[j] > thr) {
+                    selKey[g] = keys[j];
+                    selIdx[g] = i;
+                    ++g;
+                } else if (keys[j] == thr) {
+                    if (e < rem_eq) {
+                        selKey[n_gt_total + e] = keys[j];
+                        selIdx[n_gt_total + e] = i;
+                    }
+                    ++e;
+                }
+            }
+        }
+        barrier();
+        if (tid == BLOCK - 1) {
+            sh_gt += incl & 0xFFFFu;
+            sh_eq += incl >> 16;
+        }
+        barrier();
+    }
+
+    // ---- 3. bitonic sort of the k selected entries (padded to a power of two with the lowest possible entries)
+    uint P = 1u;
+    while (P < k) {
+        P <<= 1;
+    }
+    for (uint i = tid; i < P; i += BLOCK) {
+        if (i >= k) {
+            selKey[i] = 0u;
+            selIdx[i] = 0xFFFFFFFFu;
+        }
+    }
+    barrier();
+    for (uint size = 2u; size <= P; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+            if (tid < (P >> 1)) {
+                const uint i = 2u * tid - (tid & (stride - 1u));
+                const uint j = i + stride;
+                const bool up = (i & size) == 0u;
+                const bool less = before(selKey[i], selIdx[i], selKey[j], selIdx[j]);
+                if (up ? !less : less) {
+                    const uint tk = selKey[i]; selKey[i] = selKey[j]; selKey[j] = tk;
+                    const uint ti = selIdx[i]; selIdx[i] = selIdx[j]; selIdx[j] = ti;
+                }
+            }
+            barrier();
+        }
+    }
+    for (uint i = tid; i < k; i += BLOCK) {
+        dv[d_off + row * k + i] = int(selIdx[i]);
+    }
+}

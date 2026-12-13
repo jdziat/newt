@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "ggml.h"
 #include "softmax.cuh"
+#include <climits>
 
 #ifdef GGML_USE_HIP
 #include <hip/hip_cooperative_groups.h>
@@ -58,12 +59,14 @@ static __global__ void soft_max_f32(
 
     const int tid  = threadIdx.x;
 
-    const int64_t i03 = blockIdx.z;
-    const int64_t i02 = blockIdx.y;
-    const int64_t i01 = blockIdx.x;
+    // One x dimension holds every row (a grid dimension y or z is limited to 65535 blocks, a tensor with more channels is legal): the block unfolds it.
+    const int64_t i02_03 = blockIdx.x / p.ne01;
+    const int64_t i01 = blockIdx.x - i02_03 * p.ne01;
+    const int64_t i02 = i02_03 % p.ne02;
+    const int64_t i03 = i02_03 / p.ne02;
 
     //TODO: noncontigous inputs/outputs
-    const int rowx = blockIdx.x + blockIdx.y * gridDim.x + blockIdx.z * gridDim.x * gridDim.y;
+    const int64_t rowx = blockIdx.x;
 
     const int64_t i11 = i01;
     const int64_t i12 = i02 % p.ne12;
@@ -329,7 +332,9 @@ static void soft_max_f32_cuda(const float *                                x,
 
     while (nth < ncols_x && nth < CUDA_SOFT_MAX_BLOCK_SIZE) nth *= 2;
     const dim3 block_dims(nth,     1, 1);
-    const dim3 block_nums(params.ne01, params.ne02, params.ne03);
+    const int64_t nrows_total = params.ne01 * params.ne02 * params.ne03;
+    GGML_ASSERT(nrows_total <= INT_MAX);
+    const dim3 block_nums((unsigned) nrows_total, 1, 1);
     const size_t nbytes_shared = (GGML_PAD(ncols_x, WARP_SIZE) + WARP_SIZE)*sizeof(float);
     static_assert(CUDA_SOFT_MAX_BLOCK_SIZE == 1024, "These values need to be adjusted.");
 

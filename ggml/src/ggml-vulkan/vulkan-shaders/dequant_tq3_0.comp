@@ -1,0 +1,38 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 4 + gl_LocalInvocationID.x / 64;
+
+    const uint tid = gl_LocalInvocationID.x % 64;
+    const uint il  = tid/32;
+    const uint ir  = tid%32;
+    const uint ib = 32*i + ir;
+    if (ib >= p.nel / 32) {
+        return;
+    }
+
+    const float d = float(data_a[ib].d);
+    const uint b_idx = 1024*i + 32*ir;
+
+    // Process all 32 values per block, each thread handles 16 (il=0 or il=1)
+    [[unroll]] for (uint l = 0; l < 16; ++l) {
+        const uint j = il * 16u + l;
+        const uint qs_byte_idx = j / 4u;
+        const uint qs_shift = 2u * (j % 4u);
+        const uint qh_byte_idx = j / 8u;
+        const uint qh_shift = j % 8u;
+
+        const uint lo = (uint(data_a[ib].qs[qs_byte_idx]) >> qs_shift) & 0x3u;
+        const uint hi = (uint(data_a[ib].qh[qh_byte_idx]) >> qh_shift) & 0x1u;
+        const uint idx = lo | (hi << 2u);
+
+        data_b[b_idx + j] = D_TYPE(d * (float(idx) - 3.5f));
+    }
+}

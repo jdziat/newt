@@ -1,0 +1,94 @@
+#version 450
+
+// GGML_OP_LITTLEBIT_MUL_MAT (see ggml_littlebit_mul_mat, docs/littlebit/format.md).
+// Clean-room from arXiv 2506.13771 Prop. 1:  y[k] = h[k] * sum_j U[k][j] * l[j] * sum_i V[i][j] * g[i] * x[i].
+//
+// One workgroup per (tile of 256 output rows, batch column). Phase 1 builds the latent vector
+// a[j] = l[j] * sum_i V[i][j] * g[i] * x[i] in shared memory (r <= RMAX); phase 2 gives every thread
+// one output row. Phase 1 is recomputed by every row tile of the same batch column. That redundancy is
+// the price of needing no scratch buffer; a split two-pass variant is a later optimisation.
+//
+// All tensors are bound as uint words so no 8-bit or 16-bit storage extension is needed.
+// Byte offsets (misalignment of each tensor inside its buffer) arrive as push constants.
+// Sign bit convention: bit (j % 8) of byte (j / 8) of a row; 1 = +1, 0 = -1.
+
+#define WG   256
+#define RMAX 4096
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer U0 { uint uw[]; };   // u_sign bytes
+layout(binding = 1) readonly buffer X0 { float xv[]; };  // activations F32
+layout(binding = 2) readonly buffer V0 { uint vw[]; };   // v_sign bytes
+layout(binding = 3) readonly buffer H0 { uint hw[]; };   // h F16 pairs
+layout(binding = 4) readonly buffer G0 { uint gw[]; };   // g F16 pairs
+layout(binding = 5) readonly buffer L0 { uint lw[]; };   // l F16 pairs
+layout(binding = 6) writeonly buffer D0 { float dv[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint d_out, d_in, r, rb;
+    uint u_off, u_stride;     // bytes
+    uint v_off, v_stride;     // bytes
+    uint h_off, g_off, l_off; // bytes
+    uint x_off, x_stride;     // floats
+    uint d_off;               // floats
+};
+
+shared float lat[RMAX];
+
+uint byte_at(const uint word, const uint b) {
+    return (word >> (8u * (b & 3u))) & 0xFFu;
+}
+
+float f16_at_h(const uint idx) {
+    const uint byte_pos = h_off + idx * 2u;
+    const vec2 p = unpackHalf2x16(hw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+float f16_at_g(const uint idx) {
+    const uint byte_pos = g_off + idx * 2u;
+    const vec2 p = unpackHalf2x16(gw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+float f16_at_l(const uint idx) {
+    const uint byte_pos = l_off + idx * 2u;
+    const vec2 p = unpackHalf2x16(lw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint tile = gl_WorkGroupID.x;
+    const uint b    = gl_WorkGroupID.y;
+
+    // phase 1: latent activations
+    for (uint j = tid; j < r; j += WG) {
+        const uint jb  = j >> 3;
+        const uint bit = j & 7u;
+        float acc = 0.0;
+        for (uint i = 0; i < d_in; ++i) {
+            const float t = xv[x_off + b * x_stride + i] * f16_at_g(i);
+            const uint pos = v_off + i * v_stride + jb;
+            const uint by  = byte_at(vw[pos >> 2], pos);
+            acc += (((by >> bit) & 1u) != 0u) ? t : -t;
+        }
+        lat[j] = acc * f16_at_l(j);
+    }
+    barrier();
+
+    // phase 2: one output row per thread
+    const uint k = tile * WG + tid;
+    if (k < d_out) {
+        float acc = 0.0;
+        for (uint jb = 0; jb < rb; ++jb) {
+            const uint pos = u_off + k * u_stride + jb;
+            const uint by  = byte_at(uw[pos >> 2], pos);
+            const uint jmax = min(8u, r - jb * 8u);
+            for (uint bit = 0; bit < jmax; ++bit) {
+                const float a = lat[jb * 8u + bit];
+                acc += (((by >> bit) & 1u) != 0u) ? a : -a;
+            }
+        }
+        dv[d_off + b * d_out + k] = acc * f16_at_h(k);
+    }
+}

@@ -1,0 +1,82 @@
+#version 450
+
+// DeepSeek-V4 activation quantization simulation (see ggml_dsv4_actq, CPU reference ggml_compute_forward_dsv4_actq): per block of `block` values along ne0,
+// s = pow2_ceil(max(amax, floor) * inv_max) (fp8 without round_scale: the plain product), y = round_even_in_format(clamp(x / s, -max_val, max_val)) * s.
+// Bit-exact with the CPU kernel: every operation is exact (power-of-two scales and steps built from the exponent bits, no exp2 / ldexp), non-finite
+// elements are detected on the bits and copied through, the sign of the result comes from the input bits (negative zero stays negative zero).
+// One thread per (block, row); the block is read in order, so the amax is order independent anyway.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A0 { float av[]; };
+layout(binding = 1) buffer D0 { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint ne0, block, ne1, ne2;
+    uint n_elem, grid_x;
+    uint nb1, nb2, nb3;   // source row strides in floats
+    uint a_off, d_off;    // misalignment in floats
+    uint fp8, round_scale;
+    float max_val, inv_max, floor_a;
+};
+
+bool nonfinite(uint b) { return (b & 0x7f800000u) == 0x7f800000u; }
+
+float e4m3_round(float a) {   // a >= 0, <= 448
+    const int e = int((floatBitsToUint(a) >> 23) & 0xffu) - 127;   // floor(log2 a) for normals, -127 for zero / subnormals (clamped below)
+    const int es = max(e - 3, -9);
+    const float step = uintBitsToFloat(uint(es + 127) << 23);
+    return roundEven(a / step) * step;
+}
+
+float e2m1_round(float a) {   // a >= 0, <= 6
+    const int code = int(a > 0.25) + int(a >= 0.75) + int(a > 1.25) + int(a >= 1.75) + int(a > 2.5) + int(a >= 3.5) + int(a > 5.0);
+    const float val[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    return val[code];
+}
+
+float pow2_ceil(float x) {
+    const uint bits = floatBitsToUint(x);
+    const int k = int((bits >> 23) & 0xffu) - 127 + (((bits & 0x7fffffu) != 0u) ? 1 : 0);
+    return uintBitsToFloat(uint(k + 127) << 23);
+}
+
+shared float red[64];
+
+void main() {
+    // one thread per element; the workgroup holds 64 / block whole blocks (block is a power of two <= 64 that divides ne0, so a block never straddles a row)
+    const uint lane = gl_LocalInvocationID.x;
+    const uint e    = (gl_WorkGroupID.y * grid_x + gl_WorkGroupID.x) * 64u + lane;
+    const bool act  = e < n_elem;
+    const uint r    = act ? e / ne0 : 0u;
+    const uint p    = act ? e % ne0 : 0u;
+    const uint i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
+    const uint xi = a_off + i1 * nb1 + i2 * nb2 + i3 * nb3 + p;
+    const uint xb = act ? floatBitsToUint(av[xi]) : 0u;
+    const uint ab = xb & 0x7fffffffu;
+    const bool fin = !nonfinite(ab);
+
+    red[lane] = (act && fin) ? uintBitsToFloat(ab) : 0.0;
+    barrier();
+    for (uint s = block >> 1; s > 0u; s >>= 1) {
+        if ((lane & (block - 1u)) < s) {
+            red[lane] = max(red[lane], red[lane + s]);
+        }
+        barrier();
+    }
+    if (!act) {
+        return;
+    }
+    float amax = red[lane & ~(block - 1u)];
+    amax = max(amax, floor_a);
+    const float sc = (round_scale != 0u || fp8 == 0u) ? pow2_ceil(amax * inv_max) : amax * inv_max;
+
+    const uint yo = d_off + e;
+    if (!fin) {
+        dst[yo] = av[xi];
+        return;
+    }
+    const float a = min(uintBitsToFloat(ab) / sc, max_val);   // |clamp(v / s)|; s > 0, so the sign is the sign of v
+    const float q = (fp8 != 0u ? e4m3_round(a) : e2m1_round(a)) * sc;
+    dst[yo] = uintBitsToFloat(floatBitsToUint(q) | (xb & 0x80000000u));
+}

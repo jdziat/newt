@@ -85,8 +85,9 @@ static __device__ __forceinline__ float op_expm1(float x) {
     return expm1f(x);
 }
 
+// Task 24: x < -16: logf(1 + expf(x)) has lost the answer (0 below -16.6); softplus(x) is expf(x) to float precision there. x >= -16 is the original expression.
 static __device__ __forceinline__ float op_softplus(float x) {
-    return (x > 20.0f) ? x : logf(1.0f + expf(x));
+    return (x > 20.0f) ? x : (x < -16.0f) ? expf(x) : logf(1.0f + expf(x));
 }
 
 static __device__ __forceinline__ float op_elu(float x) {
@@ -103,6 +104,10 @@ static __device__ __forceinline__ float op_ceil(float x) {
 
 static __device__ __forceinline__ float op_round(float x) {
     return round(x);
+}
+
+static __device__ __forceinline__ float op_sign_ste(float x) {
+    return x >= 0.0f ? 1.0f : -1.0f;
 }
 
 static __device__ __forceinline__ float op_trunc(float x) {
@@ -236,6 +241,40 @@ void ggml_cuda_op_ceil(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 void ggml_cuda_op_round(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_round>(ctx, dst);
+}
+
+template <typename T>
+static __global__ void sign_ste_gsq_kernel(const T * x, T * dst, const int64_t n, const float noise_scale, const uint32_t seed) {
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= n) return;
+    uint64_t z = ((uint64_t) seed << 32) ^ (uint64_t) i ^ 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    float u = (float) ((z >> 40) & 0xFFFFFFULL) * (1.0f / 16777216.0f);
+    u = fminf(fmaxf(u, 1e-6f), 1.0f - 1e-6f);
+    const float v = (float) x[i] + noise_scale * logf(u / (1.0f - u));
+    dst[i] = (T) (v >= 0.0f ? 1.0f : -1.0f);
+}
+
+void ggml_cuda_op_sign_ste(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const float noise_scale = ggml_get_op_params_f32(dst, 2);
+    if (noise_scale <= 0.0f) {
+        ggml_cuda_op_unary<op_sign_ste>(ctx, dst);
+        return;
+    }
+    const uint32_t seed = (uint32_t) ggml_get_op_params_i32(dst, 3);
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst));
+    GGML_ASSERT(src0->type == dst->type && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16));
+    const int64_t n = ggml_nelements(src0);
+    const int num_blocks = (int) ((n + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE);
+    cudaStream_t stream = ctx.stream();
+    if (src0->type == GGML_TYPE_F16) {
+        sign_ste_gsq_kernel<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream>>>((const half *) src0->data, (half *) dst->data, n, noise_scale, seed);
+    } else {
+        sign_ste_gsq_kernel<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream>>>((const float *) src0->data, (float *) dst->data, n, noise_scale, seed);
+    }
 }
 
 void ggml_cuda_op_trunc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -416,6 +455,44 @@ void ggml_cuda_op_swiglu_oai(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     swiglu_oai_cuda(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), alpha, limit, stream);
 }
 
+// swiglu_limit (split form only, see ggml_swiglu_limit): silu(min(x, limit)) * clamp(g, -limit, limit)
+
+static __global__ void swiglu_limit_kernel(const float * x, const float * g, float * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, const float limit) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t j0 = (i / n) * o0 + (i % n);
+    const int64_t j1 = (i / n) * o1 + (i % n);
+
+    const float xi = fminf(x[j0], limit);
+    const float gi = fminf(fmaxf(g[j1], -limit), limit);
+
+    dst[i] = op_silu(xi) * gi;
+}
+
+void ggml_cuda_op_swiglu_limit(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(src1 != nullptr);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(src1) && ggml_is_contiguous(dst));
+    GGML_ASSERT(src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float));
+    GGML_ASSERT(src1->ne[0] == src0->ne[0] && dst->ne[0] == src0->ne[0] && ggml_nrows(dst) == ggml_nrows(src0));
+
+    const float limit = ggml_get_op_params_f32(dst, 3);
+    const int64_t k = ggml_nelements(dst);
+    if (k == 0) {
+        return;
+    }
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    swiglu_limit_kernel<<<num_blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream()>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+        k, src0->ne[0], src0->nb[1] / sizeof(float), src1->nb[1] / sizeof(float), limit);
+}
+
 /* CUDA kernel + launcher for xIELU */
 
 template <typename T>
@@ -513,6 +590,214 @@ void ggml_cuda_op_silu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         silu_back_cuda((const half *)src0_d, (const half *)src1_d, (half *)dst_d, ggml_nelements(src0), stream);
     } else {
         silu_back_cuda((const float*)src0_d, (const float*)src1_d, (float *)dst_d, ggml_nelements(src0), stream);
+    }
+}
+
+/* glu_back (SWIGLU + GEGLU/GEGLU_ERF/GEGLU_QUICK backward pass)
+ *
+ * Computes either d_gate or d_up given upstream grad, the gate input and the
+ * up input. The activation derivative depends on glu_op; the branch is uniform
+ * across the warp so there is no divergence.
+ *
+ *   SWIGLU       : act(x) = x * sigmoid(x)
+ *   GEGLU        : act(x) = 0.5*x*(1 + tanh(sqrt(2/pi)*x*(1 + 0.044715*x^2)))
+ *   GEGLU_ERF    : act(x) = 0.5*x*(1 + erf(x/sqrt(2)))
+ *   GEGLU_QUICK  : act(x) = x / (1 + exp(GELU_QUICK_COEF * x))   (coef = -1.702)
+ */
+
+// Match CPU constants in vec.h.
+#define GLU_BACK_GELU_COEF_A      0.044715f
+#define GLU_BACK_SQRT_2_OVER_PI   0.79788456080286535587989211986876f
+#define GLU_BACK_SQRT_2_INV       0.70710678118654752440084436210484f
+#define GLU_BACK_ONE_OVER_SQRT_2PI 0.39894228040143267793994605993439f
+#define GLU_BACK_GELU_QUICK_COEF (-1.702f)
+
+// Compute (act(x), act'(x)) for the requested glu_op.
+static __device__ __forceinline__ void glu_back_act_and_deriv(
+        int glu_op, float x, float * out_act, float * out_deriv) {
+    switch (glu_op) {
+        case GGML_GLU_OP_SWIGLU: {
+            const float s = 1.0f / (1.0f + expf(-x));
+            *out_act   = x * s;
+            *out_deriv = s * (1.0f + x * (1.0f - s));
+        } break;
+        case GGML_GLU_OP_GEGLU: {
+            const float s  = GLU_BACK_SQRT_2_OVER_PI * x * (1.0f + GLU_BACK_GELU_COEF_A * x * x);
+            const float t  = tanhf(s);
+            const float ds = GLU_BACK_SQRT_2_OVER_PI * (1.0f + 3.0f * GLU_BACK_GELU_COEF_A * x * x);
+            *out_act   = 0.5f * x * (1.0f + t);
+            *out_deriv = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) * ds;
+        } break;
+        case GGML_GLU_OP_GEGLU_ERF: {
+            const float e = erff(x * GLU_BACK_SQRT_2_INV);
+            *out_act   = 0.5f * x * (1.0f + e);
+            *out_deriv = 0.5f * (1.0f + e) + x * expf(-0.5f * x * x) * GLU_BACK_ONE_OVER_SQRT_2PI;
+        } break;
+        case GGML_GLU_OP_GEGLU_QUICK: {
+            const float s = 1.0f / (1.0f + expf(GLU_BACK_GELU_QUICK_COEF * x));
+            *out_act   = x * s;
+            *out_deriv = s + (-GLU_BACK_GELU_QUICK_COEF) * x * s * (1.0f - s);
+        } break;
+        default: {
+            // Mirror the CPU abort path: leave outputs as 0 to avoid silent NaNs;
+            // host launcher gates on supported ops so we should never reach here.
+            *out_act   = 0.0f;
+            *out_deriv = 0.0f;
+        } break;
+    }
+}
+
+template <class T>
+static __global__ void glu_back_kernel(
+        const T * grad, const T * gate, const T * up, T * dst,
+        const int k, const int grad_target, const int glu_op) {
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const float x = (float)gate[i];
+    float act, deriv;
+    glu_back_act_and_deriv(glu_op, x, &act, &deriv);
+
+    if (grad_target == 0) {
+        // d_gate = grad * up * act'(gate)
+        dst[i] = (T)((float)grad[i] * (float)up[i] * deriv);
+    } else {
+        // d_up = grad * act(gate)
+        dst[i] = (T)((float)grad[i] * act);
+    }
+}
+
+template <class T>
+static void glu_back_cuda(const T * grad, const T * gate, const T * up, T * dst,
+        const int k, const int grad_target, const int glu_op, cudaStream_t stream) {
+    const int num_blocks = (k + CUDA_GLU_BACK_BLOCK_SIZE - 1) / CUDA_GLU_BACK_BLOCK_SIZE;
+    glu_back_kernel<<<num_blocks, CUDA_GLU_BACK_BLOCK_SIZE, 0, stream>>>(grad, gate, up, dst, k, grad_target, glu_op);
+}
+
+void ggml_cuda_op_glu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * grad = dst->src[0];
+    const ggml_tensor * gate = dst->src[1];
+    const ggml_tensor * up   = dst->src[2];
+
+    GGML_ASSERT(ggml_is_contiguous(grad));
+    GGML_ASSERT(ggml_is_contiguous(gate));
+    GGML_ASSERT(ggml_is_contiguous(up));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    GGML_ASSERT(grad->type == GGML_TYPE_F32 || grad->type == GGML_TYPE_F16 || grad->type == GGML_TYPE_BF16);
+    GGML_ASSERT(gate->type == grad->type);
+    GGML_ASSERT(up->type   == grad->type);
+    GGML_ASSERT(dst->type  == grad->type);
+
+    int32_t op_params[2];
+    memcpy(op_params, dst->op_params, sizeof(op_params));
+    const enum ggml_glu_op glu_op      = (enum ggml_glu_op) op_params[0];
+    const int32_t          grad_target = op_params[1];
+
+    GGML_ASSERT((glu_op == GGML_GLU_OP_SWIGLU      ||
+                 glu_op == GGML_GLU_OP_GEGLU       ||
+                 glu_op == GGML_GLU_OP_GEGLU_ERF   ||
+                 glu_op == GGML_GLU_OP_GEGLU_QUICK)
+                && "unsupported glu op for backward on CUDA");
+
+    cudaStream_t stream = ctx.stream();
+    const int k = ggml_nelements(dst);
+
+    switch (grad->type) {
+        case GGML_TYPE_F16:
+            glu_back_cuda(
+                (const half *)grad->data, (const half *)gate->data, (const half *)up->data,
+                (half *)dst->data, k, grad_target, (int) glu_op, stream);
+            break;
+        case GGML_TYPE_BF16:
+            glu_back_cuda(
+                (const nv_bfloat16 *)grad->data, (const nv_bfloat16 *)gate->data, (const nv_bfloat16 *)up->data,
+                (nv_bfloat16 *)dst->data, k, grad_target, (int) glu_op, stream);
+            break;
+        default:
+            glu_back_cuda(
+                (const float *)grad->data, (const float *)gate->data, (const float *)up->data,
+                (float *)dst->data, k, grad_target, (int) glu_op, stream);
+            break;
+    }
+}
+
+// Fused GLU backward: computes both d_gate and d_up in a single kernel launch.
+template <class T>
+static __global__ void glu_back_fused_kernel(
+        const T * grad, const T * gate, const T * up,
+        T * dst_gate, T * dst_up, const int k, const int glu_op) {
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const float x  = (float)gate[i];
+    const float gi = (float)grad[i];
+    float act, deriv;
+    glu_back_act_and_deriv(glu_op, x, &act, &deriv);
+
+    // d_gate = grad * up * act'(gate)
+    dst_gate[i] = (T)(gi * (float)up[i] * deriv);
+    // d_up = grad * act(gate)
+    dst_up[i] = (T)(gi * act);
+}
+
+template <class T>
+static void glu_back_fused_cuda(const T * grad, const T * gate, const T * up,
+        T * dst_gate, T * dst_up, const int k, const int glu_op, cudaStream_t stream) {
+    const int num_blocks = (k + CUDA_GLU_BACK_BLOCK_SIZE - 1) / CUDA_GLU_BACK_BLOCK_SIZE;
+    glu_back_fused_kernel<<<num_blocks, CUDA_GLU_BACK_BLOCK_SIZE, 0, stream>>>(
+        grad, gate, up, dst_gate, dst_up, k, glu_op);
+}
+
+// Fuse two consecutive GLU_BACK nodes (grad_target=0 and grad_target=1) into one kernel.
+void ggml_cuda_op_glu_back_fused(ggml_backend_cuda_context & ctx,
+                                  ggml_tensor * node0, ggml_tensor * node1) {
+    // Determine which node computes d_gate (target=0) and which d_up (target=1)
+    int32_t params0[2], params1[2];
+    memcpy(params0, node0->op_params, sizeof(params0));
+    memcpy(params1, node1->op_params, sizeof(params1));
+
+    // Both nodes must share the same glu_op (caller guarantees this).
+    GGML_ASSERT(params0[0] == params1[0]);
+    const int glu_op = params0[0];
+    GGML_ASSERT((glu_op == GGML_GLU_OP_SWIGLU      ||
+                 glu_op == GGML_GLU_OP_GEGLU       ||
+                 glu_op == GGML_GLU_OP_GEGLU_ERF   ||
+                 glu_op == GGML_GLU_OP_GEGLU_QUICK)
+                && "unsupported glu op for fused backward on CUDA");
+
+    ggml_tensor * gate_node = (params0[1] == 0) ? node0 : node1;
+    ggml_tensor * up_node   = (params0[1] == 1) ? node0 : node1;
+
+    const ggml_tensor * grad = gate_node->src[0];
+    const ggml_tensor * gate = gate_node->src[1];
+    const ggml_tensor * up   = gate_node->src[2];
+
+    cudaStream_t stream = ctx.stream();
+    const int k = ggml_nelements(gate_node);
+
+    switch (grad->type) {
+        case GGML_TYPE_F16:
+            glu_back_fused_cuda(
+                (const half *)grad->data, (const half *)gate->data, (const half *)up->data,
+                (half *)gate_node->data, (half *)up_node->data, k, glu_op, stream);
+            break;
+        case GGML_TYPE_BF16:
+            glu_back_fused_cuda(
+                (const nv_bfloat16 *)grad->data, (const nv_bfloat16 *)gate->data, (const nv_bfloat16 *)up->data,
+                (nv_bfloat16 *)gate_node->data, (nv_bfloat16 *)up_node->data, k, glu_op, stream);
+            break;
+        default:
+            glu_back_fused_cuda(
+                (const float *)grad->data, (const float *)gate->data, (const float *)up->data,
+                (float *)gate_node->data, (float *)up_node->data, k, glu_op, stream);
+            break;
     }
 }
 

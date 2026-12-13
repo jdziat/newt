@@ -17,6 +17,7 @@
 #define CUDA_SIN_BLOCK_SIZE 256
 #define CUDA_COS_BLOCK_SIZE 256
 #define CUDA_GLU_BLOCK_SIZE 256
+#define CUDA_GLU_BACK_BLOCK_SIZE 256
 #define CUDA_XIELU_BLOCK_SIZE 256
 
 void ggml_cuda_op_abs(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
@@ -73,6 +74,8 @@ void ggml_cuda_op_ceil(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_round(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+void ggml_cuda_op_sign_ste(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 void ggml_cuda_op_trunc(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_reglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
@@ -83,11 +86,18 @@ void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_swiglu_oai(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+void ggml_cuda_op_swiglu_limit(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 void ggml_cuda_op_geglu_erf(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_geglu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+void ggml_cuda_op_glu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+void ggml_cuda_op_glu_back_fused(ggml_backend_cuda_context & ctx,
+                                  ggml_tensor * node0, ggml_tensor * node1);
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
     return x / (1.0f + expf(-x));
@@ -97,7 +107,10 @@ __device__ __forceinline__ float ggml_cuda_op_gelu_single(float x) {
     const float GELU_COEF_A    = 0.044715f;
     const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
 
-    return 0.5f * x * (1.0f + tanhf(SQRT_2_OVER_PI * x * (1.0f + GELU_COEF_A * x * x)));
+    // 0.5 * x * (1 + tanh(u)) = x / (1 + exp(-2u)). The CUDA files are built with -use_fast_math, which turns tanhf into the hardware tanh.approx
+    // (a relative error of 2^-11) and put a 5e-6 relative L2 error on every GELU; 27 ViT blocks of the Qwen4 vision tower accumulated it to 2e-4.
+    // expf keeps its 2 ulp under fast math, and x / (1 + exp) saturates correctly (to x, or to -0) at both ends.
+    return x / (1.0f + expf(-2.0f * SQRT_2_OVER_PI * x * (1.0f + GELU_COEF_A * x * x)));
 }
 
 __device__ __forceinline__ float ggml_cuda_op_swiglu_oai_single(float x, float g, float alpha = 1.702f, float limit = 7.0f) {

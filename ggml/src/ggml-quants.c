@@ -304,6 +304,67 @@ void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RE
     }
 }
 
+// Find the best UE4M3 scale index for a given max absolute value
+// Returns the smallest UE4M3 value >= target/6.0 (the max FP4 E2M1 magnitude)
+static inline uint8_t best_ue4m3_scale(float amax) {
+    if (amax <= 0.0f) return 0;
+    float target = amax / 6.0f;
+    // Linear search for smallest UE4M3 value >= target
+    for (int i = 1; i < 128; i++) {
+        if (kvalues_ue4m3[i] >= target) {
+            return (uint8_t)i;
+        }
+    }
+    return 120; // max finite UE4M3 (index 120 = 448.0)
+}
+
+// Find the best FP4 E2M1 index for a value given the scale
+static inline uint8_t best_index_nvfp4(float x, float scale) {
+    if (scale <= 0.0f) return 0;
+    int best = 0;
+    float best_err = fabsf(x);  // error for value 0
+    for (int i = 1; i < 16; i++) {
+        float err = fabsf(kvalues_nvfp4[i] * scale - x);
+        if (err < best_err) {
+            best = i;
+            best_err = err;
+        }
+    }
+    return (uint8_t)best;
+}
+
+void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_NVFP4 == 0);
+
+    const int nb = k / QK_NVFP4;
+
+    for (int i = 0; i < nb; i++) {
+        // Process 4 sub-blocks of 16 elements each
+        for (int sub = 0; sub < 4; sub++) {
+            const int offset = i * QK_NVFP4 + sub * QK_NVFP4_SUB;
+
+            // Find max absolute value in this sub-block
+            float amax = 0.0f;
+            for (int j = 0; j < QK_NVFP4_SUB; j++) {
+                float v = fabsf(x[offset + j]);
+                if (v > amax) amax = v;
+            }
+
+            // Find best UE4M3 scale
+            y[i].d[sub] = best_ue4m3_scale(amax);
+            const float d = kvalues_ue4m3[y[i].d[sub]];
+
+            // Quantize elements and pack nibbles
+            const int qs_offset = sub * (QK_NVFP4_SUB / 2); // 8 bytes per sub-block
+            for (int j = 0; j < QK_NVFP4_SUB / 2; j++) {
+                const uint8_t v0 = best_index_nvfp4(x[offset + 2*j + 0], d);
+                const uint8_t v1 = best_index_nvfp4(x[offset + 2*j + 1], d);
+                y[i].qs[qs_offset + j] = v0 | (v1 << 4);
+            }
+        }
+    }
+}
+
 void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
 
@@ -431,6 +492,680 @@ void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_REST
             y[i*qk + j + 0   ] = x0*d;
             y[i*qk + j + qk/2] = x1*d;
         }
+    }
+}
+
+void dequantize_row_nvfp4(const block_nvfp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_NVFP4 == 0);
+
+    const int nb = k / QK_NVFP4;
+
+    for (int i = 0; i < nb; i++) {
+        for (int sub = 0; sub < 4; sub++) {
+            const float d = kvalues_ue4m3[x[i].d[sub]];
+            const int offset = sub * (QK_NVFP4_SUB / 2); // 8 bytes per sub-block
+
+            for (int j = 0; j < QK_NVFP4_SUB / 2; j++) {
+                const uint8_t byte = x[i].qs[offset + j];
+                y[i*QK_NVFP4 + sub*QK_NVFP4_SUB + 2*j + 0] = kvalues_nvfp4[byte & 0x0F] * d;
+                y[i*QK_NVFP4 + sub*QK_NVFP4_SUB + 2*j + 1] = kvalues_nvfp4[byte >> 4]   * d;
+            }
+        }
+    }
+}
+
+// NF4 (NormalFloat4) lookup table — 16 values from normal distribution quantiles.
+// Identical to bitsandbytes/QLoRA: 7 negative, zero, 8 positive.
+static const float nf4_table[16] = {
+    -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+    -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+    0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+    0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
+};
+
+void quantize_row_nf4_ref(const float * GGML_RESTRICT x, block_nf4 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_NF4 == 0);
+    const int nb = k / QK_NF4;
+
+    for (int i = 0; i < nb; i++) {
+        // Find absmax for the block
+        float amax = 0.0f;
+        for (int j = 0; j < QK_NF4; j++) {
+            float v = fabsf(x[i*QK_NF4 + j]);
+            if (v > amax) amax = v;
+        }
+
+        y[i].d = GGML_FP32_TO_FP16(amax);
+        const float id = amax > 0.0f ? 1.0f / amax : 0.0f;
+
+        for (int j = 0; j < QK_NF4/2; j++) {
+            // Normalize to [-1, 1] and find closest NF4 value
+            float v0 = x[i*QK_NF4 + 2*j + 0] * id;
+            float v1 = x[i*QK_NF4 + 2*j + 1] * id;
+
+            // Binary search for closest NF4 table entry
+            uint8_t idx0 = 0, idx1 = 0;
+            float best0 = INFINITY, best1 = INFINITY;
+            for (int q = 0; q < 16; q++) {
+                float d0 = fabsf(v0 - nf4_table[q]);
+                float d1 = fabsf(v1 - nf4_table[q]);
+                if (d0 < best0) { best0 = d0; idx0 = q; }
+                if (d1 < best1) { best1 = d1; idx1 = q; }
+            }
+            y[i].qs[j] = idx0 | (idx1 << 4);
+        }
+    }
+}
+
+void dequantize_row_nf4(const block_nf4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_NF4 == 0);
+    const int nb = k / QK_NF4;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_NF4/2; j++) {
+            const uint8_t byte = x[i].qs[j];
+            y[i*QK_NF4 + 2*j + 0] = nf4_table[byte & 0x0F] * d;
+            y[i*QK_NF4 + 2*j + 1] = nf4_table[byte >> 4]    * d;
+        }
+    }
+}
+
+// Forward declarations for Hadamard rotation (defined after dequant functions)
+static void fwht_32(float * x);
+static bool g_tq_hadamard;
+
+// TQ3_0 (TurboQuant 3-bit) uniform quantizer: 8 levels in [-3.5, 3.5] * d.
+// Same approach as Q4_0 but with 3 bits (8 levels) instead of 4 bits (16 levels).
+// idx 0..7 maps to value (idx - 3.5) * d, where d = max(|x|) / 3.5.
+
+void quantize_row_tq3_0_ref(const float * GGML_RESTRICT x, block_tq3_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_0 == 0);
+    const int nb = k / QK_TQ3_0;
+
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_TQ3_0; j++) {
+            float v = fabsf(x[i*QK_TQ3_0 + j]);
+            if (v > amax) amax = v;
+        }
+
+        // Symmetric: d = absmax/3.5, range [-3.5d, +3.5d] = [-absmax, +absmax]
+        const float d = amax / 3.5f;
+        const float id = d ? 1.0f / d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        memset(y[i].qh, 0, sizeof(y[i].qh));
+        memset(y[i].pad, 0, sizeof(y[i].pad)); // zero pad = standard mode (not PolarQuant)
+
+        for (int j = 0; j < QK_TQ3_0; j++) {
+            float v = x[i*QK_TQ3_0 + j] * id + 3.5f;
+            uint8_t idx = (uint8_t)MAX(0, MIN(7, (int)(v + 0.5f)));
+
+            y[i].qs[j / 4] |= (idx & 0x3) << (2 * (j % 4));
+            y[i].qh[j / 8] |= ((idx >> 2) & 0x1) << (j % 8);
+        }
+    }
+}
+
+void dequantize_row_tq3_0(const block_tq3_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_0 == 0);
+    const int nb = k / QK_TQ3_0;
+    const float norm_scale = 1.0f / sqrtf((float)QK_TQ3_0); // 1/sqrt(32)
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        float * out = y + i * QK_TQ3_0;
+
+        // Dequantize indices → rotated values (same as before)
+        for (int j = 0; j < QK_TQ3_0; j++) {
+            const uint8_t lo = (x[i].qs[j / 4] >> (2 * (j % 4))) & 0x3;
+            const uint8_t hi = (x[i].qh[j / 8] >> (j % 8)) & 0x1;
+            const uint8_t idx = lo | (hi << 2);
+            out[j] = ((float)idx - 3.5f) * d;
+        }
+
+        // PolarQuant: if pad contains L2 norm, apply inverse FWHT + denormalize
+        ggml_half r_fp16;
+        memcpy(&r_fp16, x[i].pad, sizeof(ggml_half));
+        const float r = GGML_FP16_TO_FP32(r_fp16);
+        if (r != 0.0f) {
+            // Inverse FWHT (H_norm is self-inverse: applying FWHT again undoes it)
+            fwht_32(out);
+            for (int j = 0; j < QK_TQ3_0; j++) {
+                out[j] = out[j] * norm_scale * r; // /sqrt(32) then * norm
+            }
+        }
+    }
+}
+
+// In-place fast Walsh-Hadamard Transform for 32-element blocks.
+static void fwht_32(float * x) {
+    for (int s = 1; s < 32; s <<= 1) {
+        for (int i = 0; i < 32; i += 2*s) {
+            for (int j = 0; j < s; j++) {
+                const float a = x[i+j], b = x[i+j+s];
+                x[i+j]   = a + b;
+                x[i+j+s] = a - b;
+            }
+        }
+    }
+}
+
+// Global flag: apply Hadamard rotation during TQ3_0/TQ4_0 quantization (TurboQuant)
+static bool g_tq_hadamard = false;
+
+void ggml_quantize_set_hadamard(bool enabled) {
+    g_tq_hadamard = enabled;
+}
+
+// TQ4_0: Symmetric signed 4-bit with optional Hadamard rotation (TurboQuant).
+// d = absmax/7.5, val = (nibble - 8) * d. 16 levels, symmetric around 0.
+void quantize_row_tq4_0_ref(const float * GGML_RESTRICT x, block_tq4_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ4_0 == 0);
+    const int nb = k / QK_TQ4_0;
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_TQ4_0; j++) {
+            if (fabsf(x[i*QK_TQ4_0 + j]) > amax) amax = fabsf(x[i*QK_TQ4_0 + j]);
+        }
+        const float d = amax / 7.5f;
+        const float id = d ? 1.0f / d : 0.0f;
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        for (int j = 0; j < QK_TQ4_0/2; ++j) {
+            float v0 = x[i*QK_TQ4_0 + j] * id;
+            float v1 = x[i*QK_TQ4_0 + QK_TQ4_0/2 + j] * id;
+            uint8_t xi0 = (uint8_t)MAX(0, MIN(15, (int)(v0 + 8.0f + 0.5f)));
+            uint8_t xi1 = (uint8_t)MAX(0, MIN(15, (int)(v1 + 8.0f + 0.5f)));
+            y[i].qs[j] = xi0 | (xi1 << 4);
+        }
+    }
+}
+
+void dequantize_row_tq4_0(const block_tq4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ4_0 == 0);
+    const int nb = k / QK_TQ4_0;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_TQ4_0/2; ++j) {
+            y[i*QK_TQ4_0 + j]              = ((int)(x[i].qs[j] & 0x0F) - 8) * d;
+            y[i*QK_TQ4_0 + QK_TQ4_0/2 + j] = ((int)(x[i].qs[j] >>  4) - 8) * d;
+        }
+    }
+}
+
+// Generalized FWHT for any power-of-2 block size (used by full-vector Hadamard quantization)
+static void fwht_general(float * x, int n) {
+    for (int s = 1; s < n; s <<= 1) {
+        for (int i = 0; i < n; i += 2*s) {
+            for (int j = 0; j < s; j++) {
+                const float a = x[i+j], b = x[i+j+s];
+                x[i+j]   = a + b;
+                x[i+j+s] = a - b;
+            }
+        }
+    }
+    const float norm = 1.0f / sqrtf((float)n);
+    for (int j = 0; j < n; j++) x[j] *= norm;
+}
+
+static int64_t largest_pow2_factor(int64_t n) {
+    return n & (-n);
+}
+
+// Apply full-vector Hadamard rotation to float data, row by row
+static void apply_hadamard_rotation(float * data, int64_t nrow, int64_t n_per_row) {
+    const int64_t bsz = largest_pow2_factor(n_per_row);
+    if (bsz < 32) return; // safety: don't rotate if block too small
+    for (int64_t r = 0; r < nrow; r++) {
+        float * row = data + r * n_per_row;
+        for (int64_t j = 0; j < n_per_row; j += bsz) {
+            fwht_general(row + j, (int)bsz);
+        }
+    }
+}
+
+// Hadamard TQ4_0 quantization: per-ROW scale with full-vector rotation.
+// After rotation, all blocks in a row share the same scale (row absmax / 7.5).
+// This preserves the rotation's decorrelation benefit across the entire row.
+static void quantize_row_tq4_0_hadamard(const float * GGML_RESTRICT x, block_tq4_0 * GGML_RESTRICT y,
+                                          int64_t n_per_row) {
+    assert(n_per_row % QK_TQ4_0 == 0);
+    const int nb = (int)(n_per_row / QK_TQ4_0);
+
+    // Per-ROW scale: one absmax across the ENTIRE row
+    float amax = 0.0f;
+    for (int64_t j = 0; j < n_per_row; j++) {
+        if (fabsf(x[j]) > amax) amax = fabsf(x[j]);
+    }
+    const float d = amax / 7.5f;
+    const float id = d ? 1.0f / d : 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        y[i].d = GGML_FP32_TO_FP16(d); // same scale in every block
+        for (int j = 0; j < QK_TQ4_0/2; ++j) {
+            float v0 = x[i*QK_TQ4_0 + j] * id;
+            float v1 = x[i*QK_TQ4_0 + QK_TQ4_0/2 + j] * id;
+            uint8_t xi0 = (uint8_t)MAX(0, MIN(15, (int)(v0 + 8.0f + 0.5f)));
+            uint8_t xi1 = (uint8_t)MAX(0, MIN(15, (int)(v1 + 8.0f + 0.5f)));
+            y[i].qs[j] = xi0 | (xi1 << 4);
+        }
+    }
+}
+
+size_t quantize_tq4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    if (g_tq_hadamard) {
+        float * rotated = (float *)malloc((size_t)(nrow * n_per_row) * sizeof(float));
+        memcpy(rotated, src, (size_t)(nrow * n_per_row) * sizeof(float));
+        apply_hadamard_rotation(rotated, nrow, n_per_row);
+        block_tq4_0 * dst_blocks = (block_tq4_0 *)dst;
+        const int64_t blocks_per_row = n_per_row / QK_TQ4_0;
+        for (int64_t r = 0; r < nrow; r++) {
+            quantize_row_tq4_0_hadamard(rotated + r * n_per_row, dst_blocks + r * blocks_per_row, n_per_row);
+        }
+        free(rotated);
+    } else {
+        quantize_row_tq4_0_ref(src, dst, nrow * n_per_row);
+    }
+    return nrow * ggml_row_size(GGML_TYPE_TQ4_0, n_per_row);
+}
+
+// PQ5_0: PolarQuant 5-bit (block_size=128, L2-norm + Hadamard + 32-level quantize)
+
+// In-place FWHT for arbitrary power-of-2 size with 1/sqrt(n) normalization
+static void fwht_n(float * x, int n) {
+    for (int s = 1; s < n; s <<= 1) {
+        for (int i = 0; i < n; i += 2*s) {
+            for (int j = 0; j < s; j++) {
+                const float a = x[i+j], b = x[i+j+s];
+                x[i+j]   = a + b;
+                x[i+j+s] = a - b;
+            }
+        }
+    }
+    const float norm = 1.0f / sqrtf((float)n);
+    for (int j = 0; j < n; j++) x[j] *= norm;
+}
+
+void quantize_row_pq5_0_ref(const float * GGML_RESTRICT x, block_pq5_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PQ5_0 == 0);
+    const int nb = k / QK_PQ5_0;
+
+    for (int i = 0; i < nb; i++) {
+        const float * blk = x + i * QK_PQ5_0;
+        float tmp[QK_PQ5_0];
+
+        // 1. Compute L2 norm
+        float r2 = 0.0f;
+        for (int j = 0; j < QK_PQ5_0; j++) r2 += blk[j] * blk[j];
+        float r = sqrtf(r2);
+        if (r < 1e-10f) r = 1e-10f; // avoid division by zero
+
+        // 2. L2-normalize then Hadamard rotate
+        const float ir = 1.0f / r;
+        for (int j = 0; j < QK_PQ5_0; j++) tmp[j] = blk[j] * ir;
+        fwht_n(tmp, QK_PQ5_0); // normalized Hadamard: each coord ≈ N(0, 1/128)
+
+        // 3. Find absmax and quantize with 32 levels (5-bit, symmetric around 0)
+        float amax = 0.0f;
+        for (int j = 0; j < QK_PQ5_0; j++) {
+            if (fabsf(tmp[j]) > amax) amax = fabsf(tmp[j]);
+        }
+        const float d = amax / 16.0f; // 32 levels: range [-16d, +15d]
+        const float id = d ? 1.0f / d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].r = GGML_FP32_TO_FP16(r);
+
+        for (int j = 0; j < QK_PQ5_0; j++) {
+            // Quantize to signed INT8: round(val/d), clamp to [-16, +15]
+            int v = (int)(tmp[j] * id + (tmp[j] >= 0 ? 0.5f : -0.5f));
+            v = MAX(-16, MIN(15, v));
+            y[i].qs[j] = (int8_t)v;
+        }
+    }
+}
+
+void dequantize_row_pq5_0(const block_pq5_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PQ5_0 == 0);
+    const int nb = k / QK_PQ5_0;
+
+    for (int i = 0; i < nb; i++) {
+        const float dr = GGML_FP16_TO_FP32(x[i].d) * GGML_FP16_TO_FP32(x[i].r);
+        float * out = y + i * QK_PQ5_0;
+
+        // INT8 values stored directly — just scale by d*r
+        // Activation is FWHT-rotated in the graph, no inverse FWHT here.
+        for (int j = 0; j < QK_PQ5_0; j++) {
+            out[j] = (float)x[i].qs[j] * dr;
+        }
+    }
+}
+
+size_t quantize_pq5_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_pq5_0_ref(src, dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_PQ5_0, n_per_row);
+}
+
+// PQ3_0: PolarQuant 3-bit (block_size=128, L2-norm + Hadamard + 8-level quantize)
+
+void quantize_row_pq3_0_ref(const float * GGML_RESTRICT x, block_pq3_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PQ3_0 == 0);
+    const int nb = k / QK_PQ3_0;
+
+    for (int i = 0; i < nb; i++) {
+        const float * blk = x + i * QK_PQ3_0;
+        float tmp[QK_PQ3_0];
+
+        // 1. L2 norm
+        float r2 = 0.0f;
+        for (int j = 0; j < QK_PQ3_0; j++) r2 += blk[j] * blk[j];
+        float r = sqrtf(r2);
+        if (r < 1e-10f) r = 1e-10f;
+
+        // 2. L2-normalize + Hadamard
+        const float ir = 1.0f / r;
+        for (int j = 0; j < QK_PQ3_0; j++) tmp[j] = blk[j] * ir;
+        fwht_n(tmp, QK_PQ3_0);
+
+        // 3. Quantize: 8 levels (3-bit), symmetric, d = absmax/3.5
+        float amax = 0.0f;
+        for (int j = 0; j < QK_PQ3_0; j++) {
+            if (fabsf(tmp[j]) > amax) amax = fabsf(tmp[j]);
+        }
+        const float d = amax / 3.5f;
+        const float id = d ? 1.0f / d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].r = GGML_FP32_TO_FP16(r);
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        memset(y[i].qh, 0, sizeof(y[i].qh));
+
+        for (int j = 0; j < QK_PQ3_0; j++) {
+            float v = tmp[j] * id + 3.5f;
+            uint8_t idx = (uint8_t)MAX(0, MIN(7, (int)(v + 0.5f)));
+            y[i].qs[j / 4] |= (idx & 0x3) << (2 * (j % 4));
+            y[i].qh[j / 8] |= ((idx >> 2) & 0x1) << (j % 8);
+        }
+    }
+}
+
+void dequantize_row_pq3_0(const block_pq3_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PQ3_0 == 0);
+    const int nb = k / QK_PQ3_0;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float r = GGML_FP16_TO_FP32(x[i].r);
+        float * out = y + i * QK_PQ3_0;
+
+        // Dequant rotated values
+        for (int j = 0; j < QK_PQ3_0; j++) {
+            const uint8_t lo = (x[i].qs[j / 4] >> (2 * (j % 4))) & 0x3;
+            const uint8_t hi = (x[i].qh[j / 8] >> (j % 8)) & 0x1;
+            out[j] = ((float)(lo | (hi << 2)) - 3.5f) * d;
+        }
+        // Inverse FWHT + denormalize → original values (no graph FWHT needed)
+        fwht_n(out, QK_PQ3_0);
+        for (int j = 0; j < QK_PQ3_0; j++) out[j] *= r;
+    }
+}
+
+size_t quantize_pq3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_pq3_0_ref(src, dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_PQ3_0, n_per_row);
+}
+
+// PQ4_0: PolarQuant 4-bit with QK=32 sub-blocks, binary-compatible with TQ4_0.
+// Logical group = 128 elements = 4 consecutive sub-blocks sharing the same dr scale.
+// Key math: IFWHT is linear → IFWHT((idx-8)*d)*r = d*r*IFWHT(idx-8).
+// Store combined dr=d*r as single FP16 → 18 bytes/block = 4.5 bpw (same as TQ4_0).
+
+#define PQ4_GROUP_SIZE 128
+#define PQ4_SUBS_PER_GROUP (PQ4_GROUP_SIZE / QK_PQ4_0) // 4
+
+void quantize_row_pq4_0_ref(const float * GGML_RESTRICT x, block_pq4_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % PQ4_GROUP_SIZE == 0);
+    const int ngroups = k / PQ4_GROUP_SIZE;
+
+    for (int g = 0; g < ngroups; g++) {
+        const float * blk = x + g * PQ4_GROUP_SIZE;
+        float tmp[PQ4_GROUP_SIZE];
+
+        // 1. L2 norm over full 128-element group
+        float r2 = 0.0f;
+        for (int j = 0; j < PQ4_GROUP_SIZE; j++) r2 += blk[j] * blk[j];
+        float r = sqrtf(r2);
+        if (r < 1e-10f) r = 1e-10f;
+
+        // 2. L2-normalize + FWHT(128)
+        const float ir = 1.0f / r;
+        for (int j = 0; j < PQ4_GROUP_SIZE; j++) tmp[j] = blk[j] * ir;
+        fwht_n(tmp, PQ4_GROUP_SIZE);
+
+        // 3. Global absmax across all 128 rotated values → single scale d
+        float amax = 0.0f;
+        for (int j = 0; j < PQ4_GROUP_SIZE; j++) {
+            if (fabsf(tmp[j]) > amax) amax = fabsf(tmp[j]);
+        }
+        const float d = amax / 7.5f;
+        const float id = d ? 1.0f / d : 0.0f;
+        const float dr = d * r;
+
+        // 4. Store as 4 sub-blocks, each with the same dr
+        for (int s = 0; s < PQ4_SUBS_PER_GROUP; s++) {
+            block_pq4_0 * blk_out = &y[g * PQ4_SUBS_PER_GROUP + s];
+            blk_out->dr = GGML_FP32_TO_FP16(dr);
+
+            const float * sub = tmp + s * QK_PQ4_0;
+            for (int j = 0; j < QK_PQ4_0/2; ++j) {
+                float v0 = sub[2*j + 0] * id;
+                float v1 = sub[2*j + 1] * id;
+                uint8_t xi0 = (uint8_t)MAX(0, MIN(15, (int)(v0 + 8.0f + 0.5f)));
+                uint8_t xi1 = (uint8_t)MAX(0, MIN(15, (int)(v1 + 8.0f + 0.5f)));
+                blk_out->qs[j] = xi0 | (xi1 << 4);
+            }
+        }
+    }
+}
+
+void dequantize_row_pq4_0(const block_pq4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % PQ4_GROUP_SIZE == 0);
+    const int ngroups = k / PQ4_GROUP_SIZE;
+
+    for (int g = 0; g < ngroups; g++) {
+        float * out = y + g * PQ4_GROUP_SIZE;
+        const float dr = GGML_FP16_TO_FP32(x[g * PQ4_SUBS_PER_GROUP].dr);
+
+        // Unpack all 4 sub-blocks as centered integers (no d scaling yet)
+        for (int s = 0; s < PQ4_SUBS_PER_GROUP; s++) {
+            const block_pq4_0 * blk = &x[g * PQ4_SUBS_PER_GROUP + s];
+            float * sub = out + s * QK_PQ4_0;
+
+            for (int j = 0; j < QK_PQ4_0/2; ++j) {
+                sub[2*j + 0] = (float)((int)(blk->qs[j] & 0x0F) - 8);
+                sub[2*j + 1] = (float)((int)(blk->qs[j] >>  4) - 8);
+            }
+        }
+
+        // IFWHT(128) then scale by dr
+        fwht_n(out, PQ4_GROUP_SIZE);
+        for (int j = 0; j < PQ4_GROUP_SIZE; j++) out[j] *= dr;
+    }
+}
+
+size_t quantize_pq4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_pq4_0_ref(src, dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_PQ4_0, n_per_row);
+}
+
+// PQ4_1: PolarQuant 4-bit with QK=128, single scale.
+// Same FWHT math as PQ4_0, but stores one scale per 128-element block instead of 4.
+// Nibble packing: first-half/second-half: qs[j] = elem[j] | (elem[j+64] << 4) for j=0..63
+void quantize_row_pq4_1_ref(const float * GGML_RESTRICT x, block_pq4_1 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PQ4_1 == 0);
+    const int64_t nb = k / QK_PQ4_1;
+
+    float tmp[QK_PQ4_1];
+
+    for (int64_t i = 0; i < nb; i++) {
+        // Compute L2 norm
+        float sum2 = 0.0f;
+        for (int j = 0; j < QK_PQ4_1; j++) {
+            sum2 += x[i*QK_PQ4_1 + j] * x[i*QK_PQ4_1 + j];
+        }
+        float r = sqrtf(sum2);
+        if (r == 0.0f) {
+            memset(&y[i], 0, sizeof(block_pq4_1));
+            continue;
+        }
+
+        // Normalize then FWHT
+        for (int j = 0; j < QK_PQ4_1; j++) {
+            tmp[j] = x[i*QK_PQ4_1 + j] / r;
+        }
+        fwht_n(tmp, QK_PQ4_1);
+
+        // Find max absolute value for scale
+        float amax = 0.0f;
+        for (int j = 0; j < QK_PQ4_1; j++) {
+            float av = fabsf(tmp[j]);
+            if (av > amax) amax = av;
+        }
+        float d = amax / 7.0f;
+        float dr = d * r;
+        y[i].dr = GGML_FP32_TO_FP16(dr);
+
+        if (d == 0.0f) {
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
+        }
+        float id = 1.0f / d;
+
+        // Quantize to 4-bit and pack: first-half/second-half
+        for (int j = 0; j < QK_PQ4_1/2; j++) {
+            int v0 = (int)roundf(tmp[j]          * id) + 8;
+            int v1 = (int)roundf(tmp[j + QK_PQ4_1/2] * id) + 8;
+            v0 = v0 < 0 ? 0 : (v0 > 15 ? 15 : v0);
+            v1 = v1 < 0 ? 0 : (v1 > 15 ? 15 : v1);
+            y[i].qs[j] = (uint8_t)(v0 | (v1 << 4));
+        }
+    }
+}
+
+void dequantize_row_pq4_1(const block_pq4_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PQ4_1 == 0);
+    const int64_t nb = k / QK_PQ4_1;
+
+    float tmp[QK_PQ4_1];
+
+    for (int64_t i = 0; i < nb; i++) {
+        float * out = y + i * QK_PQ4_1;
+        const float dr = GGML_FP16_TO_FP32(x[i].dr);
+
+        // Unpack nibbles: first-half/second-half
+        for (int j = 0; j < QK_PQ4_1/2; j++) {
+            tmp[j]              = (float)((int)(x[i].qs[j] & 0x0F) - 8);
+            tmp[j + QK_PQ4_1/2] = (float)((int)(x[i].qs[j] >>  4) - 8);
+        }
+
+        // IFWHT then scale
+        fwht_n(tmp, QK_PQ4_1);
+        for (int j = 0; j < QK_PQ4_1; j++) {
+            out[j] = tmp[j] * dr;
+        }
+    }
+}
+
+size_t quantize_pq4_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_pq4_1_ref(src, dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_PQ4_1, n_per_row);
+}
+
+// CPU vec_dot for PQ4_0: dequantize weights (with IFWHT) then float dot product.
+// vec_dot_type = GGML_TYPE_F32, so y is already float.
+void ggml_vec_dot_pq4_0_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by);
+    assert(n % PQ4_GROUP_SIZE == 0);
+
+    const block_pq4_0 * x = (const block_pq4_0 *) vx;
+    const float * y = (const float *) vy;
+
+    for (int row = 0; row < nrc; row++) {
+        float sumf = 0.0f;
+        const int ngroups = n / PQ4_GROUP_SIZE;
+
+        for (int g = 0; g < ngroups; g++) {
+            float tmp[PQ4_GROUP_SIZE];
+            const float dr = GGML_FP16_TO_FP32(x[g * PQ4_SUBS_PER_GROUP].dr);
+
+            // Unpack 4 sub-blocks as centered integers
+            for (int sub = 0; sub < PQ4_SUBS_PER_GROUP; sub++) {
+                const block_pq4_0 * blk = &x[g * PQ4_SUBS_PER_GROUP + sub];
+                float * dst = tmp + sub * QK_PQ4_0;
+                for (int j = 0; j < QK_PQ4_0/2; ++j) {
+                    dst[2*j + 0] = (float)((int)(blk->qs[j] & 0x0F) - 8);
+                    dst[2*j + 1] = (float)((int)(blk->qs[j] >>  4) - 8);
+                }
+            }
+
+            // IFWHT(128) then dot with activation
+            fwht_n(tmp, PQ4_GROUP_SIZE);
+            for (int j = 0; j < PQ4_GROUP_SIZE; j++) {
+                sumf += tmp[j] * dr * y[g * PQ4_GROUP_SIZE + j];
+            }
+        }
+
+        s[row] = sumf;
+
+        x = (const block_pq4_0 *)((const char *)x + bx);
+        y = (const float *)((const char *)y + by);
+    }
+}
+
+void ggml_vec_dot_pq4_1_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by);
+    assert(n % QK_PQ4_1 == 0);
+
+    const block_pq4_1 * x = (const block_pq4_1 *) vx;
+    const float * y = (const float *) vy;
+
+    for (int row = 0; row < nrc; row++) {
+        float sumf = 0.0f;
+        const int nblocks = n / QK_PQ4_1;
+
+        for (int ib = 0; ib < nblocks; ib++) {
+            float tmp[QK_PQ4_1];
+            const float dr = GGML_FP16_TO_FP32(x[ib].dr);
+
+            // Unpack first-half/second-half nibbles as centered integers
+            for (int j = 0; j < QK_PQ4_1/2; ++j) {
+                tmp[j]                = (float)((int)(x[ib].qs[j] & 0x0F) - 8);
+                tmp[j + QK_PQ4_1/2]  = (float)((int)(x[ib].qs[j] >>  4) - 8);
+            }
+
+            // IFWHT(128) then dot with activation
+            fwht_n(tmp, QK_PQ4_1);
+            for (int j = 0; j < QK_PQ4_1; j++) {
+                sumf += tmp[j] * dr * y[ib * QK_PQ4_1 + j];
+            }
+        }
+
+        s[row] = sumf;
+
+        x = (const block_pq4_1 *)((const char *)x + bx);
+        y = (const float *)((const char *)y + by);
     }
 }
 
@@ -2096,6 +2831,106 @@ size_t quantize_mxfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     GGML_UNUSED(quant_weights);
     quantize_row_mxfp4_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_MXFP4, n_per_row);
+}
+
+size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_nvfp4_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_NVFP4, n_per_row);
+}
+
+size_t quantize_nf4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_nf4_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_NF4, n_per_row);
+}
+
+// Hadamard TQ3_0 quantization: per-ROW scale with full-vector rotation.
+static void quantize_row_tq3_0_hadamard(const float * GGML_RESTRICT x, block_tq3_0 * GGML_RESTRICT y,
+                                          int64_t n_per_row) {
+    assert(n_per_row % QK_TQ3_0 == 0);
+    const int nb = (int)(n_per_row / QK_TQ3_0);
+
+    // Per-ROW scale
+    float amax = 0.0f;
+    for (int64_t j = 0; j < n_per_row; j++) {
+        if (fabsf(x[j]) > amax) amax = fabsf(x[j]);
+    }
+    const float d = amax / 3.5f;
+    const float id = d ? 1.0f / d : 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        y[i].d = GGML_FP32_TO_FP16(d); // same scale in every block
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        memset(y[i].qh, 0, sizeof(y[i].qh));
+
+        for (int j = 0; j < QK_TQ3_0; j++) {
+            float v = x[i*QK_TQ3_0 + j] * id + 3.5f;
+            uint8_t idx = (uint8_t)MAX(0, MIN(7, (int)(v + 0.5f)));
+            y[i].qs[j / 4] |= (idx & 0x3) << (2 * (j % 4));
+            y[i].qh[j / 8] |= ((idx >> 2) & 0x1) << (j % 8);
+        }
+    }
+}
+
+// PolarQuant: L2-normalize each block, Hadamard rotate, quantize, store norm in pad
+static void quantize_row_tq3_0_polarquant(const float * GGML_RESTRICT x, block_tq3_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_0 == 0);
+    const int nb = k / QK_TQ3_0;
+    const float norm_scale = 1.0f / sqrtf((float)QK_TQ3_0); // 1/sqrt(32)
+
+    for (int i = 0; i < nb; i++) {
+        const float * blk = x + i * QK_TQ3_0;
+        float tmp[QK_TQ3_0];
+
+        // 1. Compute L2 norm
+        float r2 = 0.0f;
+        for (int j = 0; j < QK_TQ3_0; j++) r2 += blk[j] * blk[j];
+        const float r = sqrtf(r2);
+
+        // 2. L2-normalize, then Hadamard rotate
+        if (r > 0.0f) {
+            const float ir = 1.0f / r;
+            for (int j = 0; j < QK_TQ3_0; j++) tmp[j] = blk[j] * ir;
+        } else {
+            memset(tmp, 0, sizeof(tmp));
+        }
+        fwht_32(tmp); // unnormalized Hadamard
+        for (int j = 0; j < QK_TQ3_0; j++) tmp[j] *= norm_scale; // normalize
+
+        // 3. Quantize the rotated values (same formula as standard TQ3_0)
+        float amax = 0.0f;
+        for (int j = 0; j < QK_TQ3_0; j++) {
+            if (fabsf(tmp[j]) > amax) amax = fabsf(tmp[j]);
+        }
+        const float d = amax / 3.5f;
+        const float id = d ? 1.0f / d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        memset(y[i].qh, 0, sizeof(y[i].qh));
+
+        for (int j = 0; j < QK_TQ3_0; j++) {
+            float v = tmp[j] * id + 3.5f;
+            uint8_t idx = (uint8_t)MAX(0, MIN(7, (int)(v + 0.5f)));
+            y[i].qs[j / 4] |= (idx & 0x3) << (2 * (j % 4));
+            y[i].qh[j / 8] |= ((idx >> 2) & 0x1) << (j % 8);
+        }
+
+        // 4. Store L2 norm in pad bytes (FP16) — signals PolarQuant mode
+        ggml_half r_fp16 = GGML_FP32_TO_FP16(r);
+        memcpy(y[i].pad, &r_fp16, sizeof(ggml_half));
+    }
+}
+
+size_t quantize_tq3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    if (g_tq_hadamard) {
+        quantize_row_tq3_0_polarquant(src, dst, nrow * n_per_row);
+    } else {
+        quantize_row_tq3_0_ref(src, dst, nrow * n_per_row);
+    }
+    return nrow * ggml_row_size(GGML_TYPE_TQ3_0, n_per_row);
 }
 
 // ====================== Ternary (de)-quantization (BitNet b1.58 and TriLMs)
@@ -5224,6 +6059,46 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_MXFP4:
             {
                 VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp4, data, nb);
+            } break;
+        case GGML_TYPE_NF4:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_nf4, data, nb);
+            } break;
+        case GGML_TYPE_TQ3_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tq3_0, data, nb);
+            } break;
+        case GGML_TYPE_TQ4_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_q4_0, data, nb);
+            } break;
+        case GGML_TYPE_PQ5_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_pq5_0, data, nb);
+            } break;
+        case GGML_TYPE_PQ3_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_pq3_0, data, nb);
+            } break;
+        case GGML_TYPE_PQ4_0:
+            {
+                // PQ4_0 uses 'dr' field instead of 'd'
+                const block_pq4_0 * q = (const block_pq4_0 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].dr, i)) {
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_PQ4_1:
+            {
+                // PQ4_1 uses 'dr' field instead of 'd'
+                const block_pq4_1 * q = (const block_pq4_1 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].dr, i)) {
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_Q2_K:
             {

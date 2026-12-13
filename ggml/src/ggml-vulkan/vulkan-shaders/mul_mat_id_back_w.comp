@@ -1,0 +1,147 @@
+#version 450
+
+// GGML_OP_MUL_MAT_ID_BACK_W, pass 3: dst[:, j, e] = sum over the pairs (t, s) listed for expert e of
+//   grad[j, s, t] * b[:, s % n_b_used, t]
+// One workgroup owns a TILE x TILE (k, m) output tile of one expert (64, or 128 with BIG) and reduces over that expert's pair list in ascending
+// order (F32 FMAs, one owner per output element), so the result is deterministic and needs no atomics. An expert with
+// an empty list is written as zeros. The op overwrites dst; gradient accumulation is a separate ADD in the graph.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout (push_constant) uniform parameter
+{
+    uint k;
+    uint m;
+    uint n_used;
+    uint n_b_used;
+    uint n_pairs;
+    uint n_exp;
+    uint nbi0;
+    uint nbi1;
+    uint nbb1;     // b strides in elements
+    uint nbb2;
+    uint nbg1;     // grad strides in elements
+    uint nbg2;
+    uint e0;       // first expert of this dispatch; dst is bound from the slab of e0 (a chunk of experts when dst exceeds maxStorageBufferRange)
+} p;
+
+// B_KIND / G_KIND: 0 = F32, 1 = F16, 2 = BF16
+#if B_KIND == 0
+layout (binding = 0) readonly buffer B {float data_b[];};
+float load_b(uint i) { return data_b[i]; }
+#elif B_KIND == 1
+layout (binding = 0) readonly buffer B {float16_t data_b[];};
+float load_b(uint i) { return float(data_b[i]); }
+#else
+layout (binding = 0) readonly buffer B {uint16_t data_b[];};
+float load_b(uint i) { return uintBitsToFloat(uint(data_b[i]) << 16); }
+#endif
+
+#if G_KIND == 0
+layout (binding = 1) readonly buffer G {float data_g[];};
+float load_g(uint i) { return data_g[i]; }
+#elif G_KIND == 1
+layout (binding = 1) readonly buffer G {float16_t data_g[];};
+float load_g(uint i) { return float(data_g[i]); }
+#else
+layout (binding = 1) readonly buffer G {uint16_t data_g[];};
+float load_g(uint i) { return uintBitsToFloat(uint(data_g[i]) << 16); }
+#endif
+
+layout (binding = 2) readonly buffer S {int data_s[];};   // counts[n_exp], offsets[n_exp], list[n_pairs]
+layout (binding = 3) writeonly buffer D {float data_d[];};
+
+#ifdef BIG
+#define TILE 128
+#else
+#define TILE 64
+#endif
+#define RT    (TILE/16)   // register tile edge of one invocation: groups of 4 consecutive k (or m) at 64 element spacing
+#define CHUNK 16
+#define NONE  0xFFFFFFFFu
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared vec4 Bs[CHUNK][TILE/4];
+shared vec4 Gs[CHUNK][TILE/4];
+shared uint boff[CHUNK];   // element offset of the b row / grad row of each pair of the chunk, NONE past the end
+shared uint goff[CHUNK];
+
+void main() {
+    const uint e  = p.e0 + gl_WorkGroupID.z;
+    const uint k0 = gl_WorkGroupID.x*TILE;
+    const uint m0 = gl_WorkGroupID.y*TILE;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tx = tid % 16;
+    const uint ty = tid / 16;
+
+    float acc[RT][RT];
+    [[unroll]] for (uint cc = 0; cc < RT; ++cc) {
+        [[unroll]] for (uint r = 0; r < RT; ++r) {
+            acc[cc][r] = 0.0;
+        }
+    }
+
+    const int begin = data_s[p.n_exp + e];
+    const int end   = begin + data_s[e];
+    const uint list0 = 2*p.n_exp;
+
+    for (int c0 = begin; c0 < end; c0 += CHUNK) {
+        const uint nc = uint(min(CHUNK, end - c0));
+        if (tid < CHUNK) {
+            uint bo = NONE;
+            uint go = NONE;
+            if (tid < nc) {
+                const uint pr = uint(data_s[list0 + uint(c0) + tid]);
+                const uint t = pr / p.n_used;
+                const uint s = pr % p.n_used;
+                bo = (s % p.n_b_used)*p.nbb1 + t*p.nbb2;
+                go = s*p.nbg1 + t*p.nbg2;
+            }
+            boff[tid] = bo;
+            goff[tid] = go;
+        }
+        barrier();
+        [[unroll]] for (uint n = 0; n < (CHUNK*TILE)/256; ++n) {
+            const uint q = tid + n*256;
+            const uint i = q / TILE;
+            const uint c = q % TILE;
+            const uint ob = boff[i];
+            const uint og = goff[i];
+            Bs[i][c >> 2][c & 3] = (ob != NONE && k0 + c < p.k) ? load_b(ob + k0 + c) : 0.0;
+            Gs[i][c >> 2][c & 3] = (og != NONE && m0 + c < p.m) ? load_g(og + m0 + c) : 0.0;
+        }
+        barrier();
+        for (uint i = 0; i < nc; ++i) {
+            float bv[RT];
+            float gv[RT];
+            [[unroll]] for (uint q = 0; q < RT/4; ++q) {
+                const vec4 vb = Bs[i][q*16 + tx];
+                const vec4 vg = Gs[i][q*16 + ty];
+                bv[4*q] = vb.x; bv[4*q + 1] = vb.y; bv[4*q + 2] = vb.z; bv[4*q + 3] = vb.w;
+                gv[4*q] = vg.x; gv[4*q + 1] = vg.y; gv[4*q + 2] = vg.z; gv[4*q + 3] = vg.w;
+            }
+            [[unroll]] for (uint cc = 0; cc < RT; ++cc) {
+                [[unroll]] for (uint r = 0; r < RT; ++r) {
+                    acc[cc][r] = fma(bv[r], gv[cc], acc[cc][r]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint cc = 0; cc < RT; ++cc) {
+        const uint j = m0 + (cc/4)*64 + ty*4 + (cc%4);
+        if (j >= p.m) {
+            continue;
+        }
+        [[unroll]] for (uint r = 0; r < RT; ++r) {
+            const uint kk = k0 + (r/4)*64 + tx*4 + (r%4);
+            if (kk < p.k) {
+                data_d[gl_WorkGroupID.z*p.k*p.m + j*p.k + kk] = acc[cc][r];
+            }
+        }
+    }
+}

@@ -1,0 +1,128 @@
+#version 450
+
+// GGML_OP_DSV4_IDX_SCORE (see ggml_dsv4_idx_score):
+//   dst[s, t] = mask[s, t] + sum_h relu(dot(q[:, h, t], k[:, s])) * w[h, t]
+// without ever writing the [n_vis, n_head, T] score matrix the plain graph materialises (mul_mat, relu, mul, permute-cont, sum_rows, add).
+//
+// One workgroup = BM keys of one token t. The head loop is a register-blocked GEMM tile: the workgroup computes BM keys x BN heads at a time (a thread owns TM x TN
+// of them), accumulating over the dh dimension in BK chunks staged through shared memory; the epilogue applies relu and the head weight and reduces over the heads
+// of the tile in a FIXED order (shared memory, no atomics), so a run is deterministic and the same on every rank. Head chunks beyond n_head are zero-padded
+// (weight 0), key rows beyond n_vis are not written.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#define BM 64
+#define BN 64
+#define BK 32
+#define TM 4
+#define TN 4
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer K0 { float kv[]; };
+layout(binding = 1) readonly buffer Q0 { float qv[]; };
+layout(binding = 2) readonly buffer W0 { float wv[]; };
+layout(binding = 3) readonly buffer M0 { float mv[]; };
+layout(binding = 4) buffer D0 { float dst[]; };
+layout(binding = 5) readonly buffer S0 { int slots[]; };   // batched form: the key slab of sequence b (any readable buffer when batched == 0)
+
+layout(push_constant) uniform PushConstants {
+    uint dh, n_vis, n_head, n_tok;          // n_tok: tokens PER SEQUENCE (the whole token count of the one-sequence form)
+    uint k_stride;                          // floats between two key rows
+    uint k_off, q_off, w_off, m_off, d_off; // misalignment in floats
+    uint k_slab;                            // floats between two key slabs (batched form)
+    uint sl_off;                            // misalignment of the slots buffer in ints
+    uint batched;                           // 1: workgroup z = sequence b reads the key slab slots[b]; token rows are flattened as b * n_tok + t
+};
+
+// row stride BK + 1: the (key, kk) / (head, kk) reads of a wave hit distinct banks, the staging stores are consecutive
+shared float As[BM * (BK + 1)];
+shared float Bs[BN * (BK + 1)];
+shared float Ws[BN];
+shared float Red[BM * 16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint s0  = gl_WorkGroupID.x * BM;
+    const uint b   = gl_WorkGroupID.z;                      // sequence (0 in the one-sequence form)
+    const uint t   = b * n_tok + gl_WorkGroupID.y;          // row in the flattened q / w / mask / dst rows
+    const uint kb  = k_off + (batched != 0u ? uint(slots[sl_off + b]) * k_slab : 0u);
+    const uint ty  = tid / 16;   // key group: keys ty*TM .. ty*TM+TM-1
+    const uint tx  = tid % 16;   // head group: heads tx*TN .. tx*TN+TN-1
+
+    float total = 0.0;           // threads tid < BM own one key's running sum over the head chunks
+
+    for (uint h0 = 0; h0 < n_head; h0 += BN) {
+        float acc[TM][TN];
+        [[unroll]] for (uint j = 0; j < TM; ++j) {
+            [[unroll]] for (uint i = 0; i < TN; ++i) {
+                acc[j][i] = 0.0;
+            }
+        }
+        if (tid < BN) {
+            Ws[tid] = (h0 + tid < n_head) ? wv[w_off + t * n_head + h0 + tid] : 0.0;
+        }
+
+        for (uint d0 = 0; d0 < dh; d0 += BK) {
+            barrier();
+            // stage A (keys) and B (queries of token t): 64 x 32 floats each, 8 per thread, consecutive lanes read consecutive d
+            [[unroll]] for (uint r = 0; r < (BM * BK) / 256; ++r) {
+                const uint idx = tid + r * 256;
+                const uint row = idx / BK;
+                const uint dd  = idx % BK;
+                float a = 0.0;
+                float b = 0.0;
+                if (d0 + dd < dh) {
+                    if (s0 + row < n_vis) {
+                        a = kv[kb + (s0 + row) * k_stride + d0 + dd];
+                    }
+                    if (h0 + row < n_head) {
+                        b = qv[q_off + (t * n_head + h0 + row) * dh + d0 + dd];
+                    }
+                }
+                As[row * (BK + 1) + dd] = a;
+                Bs[row * (BK + 1) + dd] = b;
+            }
+            barrier();
+
+            [[unroll]] for (uint kk = 0; kk < BK; ++kk) {
+                float a[TM];
+                float b[TN];
+                [[unroll]] for (uint j = 0; j < TM; ++j) {
+                    a[j] = As[(ty * TM + j) * (BK + 1) + kk];
+                }
+                [[unroll]] for (uint i = 0; i < TN; ++i) {
+                    b[i] = Bs[(tx * TN + i) * (BK + 1) + kk];
+                }
+                [[unroll]] for (uint j = 0; j < TM; ++j) {
+                    [[unroll]] for (uint i = 0; i < TN; ++i) {
+                        acc[j][i] = fma(a[j], b[i], acc[j][i]);
+                    }
+                }
+            }
+        }
+
+        // epilogue: relu * w, summed over this thread's TN heads, then over the 16 head groups in a fixed order
+        [[unroll]] for (uint j = 0; j < TM; ++j) {
+            float p = 0.0;
+            [[unroll]] for (uint i = 0; i < TN; ++i) {
+                p += max(acc[j][i], 0.0) * Ws[tx * TN + i];
+            }
+            Red[(ty * TM + j) * 16 + tx] = p;
+        }
+        barrier();
+        if (tid < BM) {
+            float p = 0.0;
+            [[unroll]] for (uint g = 0; g < 16; ++g) {
+                p += Red[tid * 16 + g];
+            }
+            total += p;
+        }
+        barrier();
+    }
+
+    if (tid < BM && s0 + tid < n_vis) {
+        const uint o = t * n_vis + s0 + tid;
+        dst[d_off + o] = total + mv[m_off + o];
+    }
+}

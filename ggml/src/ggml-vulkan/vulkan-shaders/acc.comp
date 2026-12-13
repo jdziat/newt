@@ -5,25 +5,27 @@
 
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
+// dst = src0 with src1 added into the view of src0 given by (nb21, nb22, nb23 = the view's row / plane / volume strides in elements, param3 = its offset in elements).
+// src0 and dst are contiguous (supports_op), so element idx of either is memory element idx. The view strides are NOT the strides of src0: the gradient of a
+// 2-D view of a 3-D tensor adds a [n, rows] slab into rows `n_used` apart.
 void main() {
     const uint idx = gl_GlobalInvocationID.x;
     if (idx >= p.ne) {
         return;
     }
 
-    const uint offset = p.param3;
-    const uint src1_i = idx - offset;
-    const uint oz = src1_i / p.nb02;
-    const uint oy = (src1_i - (oz * p.nb02)) / p.nb01;
-    const uint ox = src1_i % p.nb01;
+    float acc = FLOAT_TYPE(data_a[get_aoffset() + idx]);
 
-    uint i00, i01, i02, i03;
-    get_indices(idx, i00, i01, i02, i03);
-
-    if (ox < p.ne10 && oy < p.ne11 && oz < p.ne12) {
-        data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] = D_TYPE(FLOAT_TYPE(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]) + FLOAT_TYPE(data_b[get_boffset() + ox + oy * p.ne10 + oz * p.ne10 * p.ne11]));
-    } else {
-        data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] = D_TYPE(FLOAT_TYPE(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]));
+    if (int(idx) >= p.param3) {
+        uint k = idx - uint(p.param3);
+        const uint o3 = k / p.nb23;  k -= o3 * p.nb23;
+        const uint o2 = k / p.nb22;  k -= o2 * p.nb22;
+        const uint o1 = k / p.nb21;
+        const uint o0 = k - o1 * p.nb21;
+        if (o0 < p.ne10 && o1 < p.ne11 && o2 < p.ne12 && o3 < p.ne13) {
+            acc += FLOAT_TYPE(data_b[get_boffset() + o0 * p.nb10 + o1 * p.nb11 + o2 * p.nb12 + o3 * p.nb13]);
+        }
     }
-}
 
+    data_d[get_doffset() + idx] = D_TYPE(acc);
+}

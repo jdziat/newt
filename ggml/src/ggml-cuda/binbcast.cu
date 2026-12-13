@@ -39,13 +39,16 @@ static __global__ void k_bin_bcast(const src0_t *         src0,
                                    const uint3            ne11,
                                    const uint3            ne12,
                                    const uint3            ne13,
-                                   /*int s0, */ const int s1,
+                                 /*const int              s0,*/
+                                   const int              s1,
                                    const int              s2,
                                    const int              s3,
-                                   /*int s00,*/ const int s01,
+                                   const int              s00,
+                                   const int              s01,
                                    const int              s02,
                                    const int              s03,
-                                   /*int s10,*/ const int s11,
+                                   const int              s10,
+                                   const int              s11,
                                    const int              s12,
                                    const int              s13,
                                    src1_ptrs... src1s) {
@@ -72,11 +75,11 @@ static __global__ void k_bin_bcast(const src0_t *         src0,
     for (int i0 = i0s; i0 < ne0; i0 += blockDim.x * gridDim.x) {
         const uint32_t i10 = fastmodulo(i0, ne10);
 
-        float result = src0_row ? (float) src0_row[i0] : 0.0f;
+        float result = src0_row ? (float) src0_row[i0*s00] : 0.0f;
         if constexpr (sizeof...(src1_ptrs) > 0) {
-            result = (..., (result = bin_op(result, (float)src1s[i_src1 + i10])));
+            result = (..., (result = bin_op(result, (float)src1s[i_src1 + i10*s10])));
         } else {
-            result = bin_op(result, (float)src1[i_src1 + i10]);
+            result = bin_op(result, (float)src1[i_src1 + i10*s10]);
         }
 
         dst_row[i0] = (dst_t) result;
@@ -101,13 +104,16 @@ static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
                                            const uint3            ne11,
                                            const uint3            ne12,
                                            const uint3            ne13,
-                                           /*int s0, */ const int s1,
+                                         /*const int              s0,*/
+                                           const int              s1,
                                            const int              s2,
                                            const int              s3,
-                                           /*int s00,*/ const int s01,
+                                           const int              s00,
+                                           const int              s01,
                                            const int              s02,
                                            const int              s03,
-                                           /*int s10,*/ const int s11,
+                                           const int              s10,
+                                           const int              s11,
                                            const int              s12,
                                            const int              s13,
                                            src1_ptrs... src1s) {
@@ -135,11 +141,11 @@ static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
 
     const int i10 = fastmodulo(i0, ne10);
 
-    float result = src0_row ? (float) src0_row[i0] : 0.0f;
+    float result = src0_row ? (float) src0_row[i0*s00] : 0.0f;
     if constexpr (sizeof...(src1_ptrs) > 0) {
-        result = (..., (result = bin_op(result, (float)src1s[i_src1 + i10])));
+        result = (..., (result = bin_op(result, (float)src1s[i_src1 + i10*s10])));
     } else {
-        result = bin_op(result, (float)src1[i_src1 + i10]);
+        result = bin_op(result, (float)src1[i_src1 + i10*s10]);
     }
 
     dst_row[i0] = (dst_t) result;
@@ -179,7 +185,7 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
         cnb[3] *= cne[3];
     };
 
-    if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && !ggml_is_permuted(src0) && !ggml_is_permuted(src1)) {
         for (int i = 0; i < 4; i++) {
             if (nr[i] != 1) {
                 break;
@@ -221,7 +227,7 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
         size_t nb12 = cnb1[2];
         size_t nb13 = cnb1[3];
 
-        size_t s0 = nb0 / sizeof(dst_t);
+      //size_t s0 = nb0 / sizeof(dst_t);
         size_t s1 = nb1 / sizeof(dst_t);
         size_t s2 = nb2 / sizeof(dst_t);
         size_t s3 = nb3 / sizeof(dst_t);
@@ -250,10 +256,6 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
         GGML_ASSERT(nb11 % sizeof(src1_t) == 0);
         GGML_ASSERT(nb12 % sizeof(src1_t) == 0);
         GGML_ASSERT(nb13 % sizeof(src1_t) == 0);
-
-        GGML_ASSERT(s0 == 1);
-        GGML_ASSERT(s00 == 1);
-        GGML_ASSERT(s10 == 1);
 
         const int block_size = 128;
 
@@ -284,31 +286,31 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
                 k_bin_bcast_unravel<bin_op, src0_t, src1_t, dst_t><<<block_num, block_size, 0, stream>>>(
                     src0_dd, src1_dd, dst_dd, ne0_fastdiv, ne1_fastdiv, ne2_fastdiv, ne3, prod_012, prod_01, ne10, ne11,
                     ne12, ne13,
-                    /* s0, */ s1, s2, s3,
-                    /* s00,*/ s01, s02, s03,
-                    /* s10,*/ s11, s12, s13, (const src1_t *) dst->src[I + 1]->data...);
+                  /*s0,*/ s1,  s2,  s3,
+                    s00, s01, s02, s03,
+                    s10, s11, s12, s13, (const src1_t *) dst->src[I + 1]->data...);
             } else {
                 k_bin_bcast_unravel<bin_op, src0_t, src1_t, dst_t>
                     <<<block_num, block_size, 0, stream>>>(src0_dd, src1_dd, dst_dd, ne0_fastdiv, ne1_fastdiv,
                                                            ne2_fastdiv, ne3, prod_012, prod_01, ne10, ne11, ne12, ne13,
-                                                           /* s0, */ s1, s2, s3,
-                                                           /* s00,*/ s01, s02, s03,
-                                                           /* s10,*/ s11, s12, s13);
+                                                         /*s0,*/ s1,  s2,  s3,
+                                                           s00, s01, s02, s03,
+                                                           s10, s11, s12, s13);
             }
         } else {
             const uint3 ne3_fastdiv = init_fastdiv_values((uint32_t) ne3);
             if constexpr (sizeof...(I) > 0) {
                 k_bin_bcast<bin_op, src0_t, src1_t, dst_t><<<block_nums, block_dims, 0, stream>>>(
                     src0_dd, src1_dd, dst_dd, ne0, ne1, ne2, ne3_fastdiv, ne10, ne11, ne12, ne13,
-                    /* s0, */ s1, s2, s3,
-                    /* s00,*/ s01, s02, s03,
-                    /* s10,*/ s11, s12, s13, (const src1_t *) dst->src[I + 1]->data...);
+                  /*s0,*/ s1, s2,  s3,
+                    s00 ,s01, s02, s03,
+                    s10, s11, s12, s13, (const src1_t *) dst->src[I + 1]->data...);
             } else {
                 k_bin_bcast<bin_op, src0_t, src1_t, dst_t><<<block_nums, block_dims, 0, stream>>>(
                     src0_dd, src1_dd, dst_dd, ne0, ne1, ne2, ne3_fastdiv, ne10, ne11, ne12, ne13,
-                    /* s0, */ s1, s2, s3,
-                    /* s00,*/ s01, s02, s03,
-                    /* s10,*/ s11, s12, s13);
+                  /*s0,*/ s1,  s2,  s3,
+                    s00, s01, s02, s03,
+                    s10, s11, s12, s13);
             }
         }
     }
@@ -343,6 +345,134 @@ static __global__ void k_repeat_back(
     dst[tid3*ne2*ne1*ne0 + tid2*ne1*ne0 + tid1*ne0 + tid0] = sum;
 }
 
+// Optimized repeat_back with 2D block: BLOCK_X for coalesced dim0 reads,
+// BLOCK_Y threads cooperate on the reduction via shared memory.
+template <typename T, int BLOCK_X, int BLOCK_Y>
+static __global__ void k_repeat_back_fast(
+    const T * __restrict__ src, T * __restrict__ dst,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+    const size_t s00, const size_t s01, const size_t s02, const size_t s03,
+    const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
+    const int64_t r0, const int64_t r1, const int64_t r2, const int64_t r3,
+    const int64_t reduce_total) {
+
+    const int64_t o0  = int64_t(blockIdx.x) * BLOCK_X + threadIdx.x;
+    const int64_t o1  = blockIdx.y;
+    const int64_t o23 = blockIdx.z;
+    const int64_t o2  = o23 % ne2;
+    const int64_t o3  = o23 / ne2;
+
+    if (o0 >= ne0) {
+        return;
+    }
+
+    T partial = T(0);
+
+    if (r0 == 1) {
+        // Fast path: no repeat in dim0 (most common — norm weight grads).
+        // Consecutive threadIdx.x read consecutive dim0 elements = coalesced.
+        for (int64_t ridx = threadIdx.y; ridx < reduce_total; ridx += BLOCK_Y) {
+            const int64_t k1   = ridx % r1;
+            const int64_t rem  = ridx / r1;
+            const int64_t k2   = rem % r2;
+            const int64_t k3   = rem / r2;
+
+            partial += src[(o3 + k3*ne3)*s03 + (o2 + k2*ne2)*s02 + (o1 + k1*ne1)*s01 + o0*s00];
+        }
+    } else {
+        // General path: repeat in all dims including dim0.
+        for (int64_t ridx = threadIdx.y; ridx < reduce_total; ridx += BLOCK_Y) {
+            const int64_t k0   = ridx % r0;
+            const int64_t rem0 = ridx / r0;
+            const int64_t k1   = rem0 % r1;
+            const int64_t rem1 = rem0 / r1;
+            const int64_t k2   = rem1 % r2;
+            const int64_t k3   = rem1 / r2;
+
+            partial += src[(o3 + k3*ne3)*s03 + (o2 + k2*ne2)*s02 + (o1 + k1*ne1)*s01 + (o0 + k0*ne0)*s00];
+        }
+    }
+
+    // Reduce across BLOCK_Y threads via shared memory.
+    // +1 padding avoids bank conflicts for column access.
+    __shared__ T sdata[BLOCK_Y][BLOCK_X + 1];
+    sdata[threadIdx.y][threadIdx.x] = partial;
+    __syncthreads();
+
+    if (threadIdx.y == 0) {
+        T sum = sdata[0][threadIdx.x];
+        #pragma unroll
+        for (int y = 1; y < BLOCK_Y; y++) {
+            sum += sdata[y][threadIdx.x];
+        }
+        dst[o3*ne2*ne1*ne0 + o2*ne1*ne0 + o1*ne0 + o0] = sum;
+    }
+}
+
+// Tiled repeat_back: distributes reduction across blockIdx.z tiles for cases with
+// very few spatial blocks but large reduce_total (e.g. QK norm weight gradients:
+// ne0=128 → 4 blocks on 188 SMs = 2% utilization). Output MUST be zeroed before launch.
+template <typename T, int BLOCK_X, int BLOCK_Y>
+static __global__ void k_repeat_back_tiled(
+    const T * __restrict__ src, T * __restrict__ dst,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+    const size_t s00, const size_t s01, const size_t s02, const size_t s03,
+    const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
+    const int64_t r0, const int64_t r1, const int64_t r2, const int64_t r3,
+    const int64_t reduce_total, const int64_t ne23, const int64_t reduce_per_tile) {
+
+    const int64_t o0  = int64_t(blockIdx.x) * BLOCK_X + threadIdx.x;
+    const int64_t o1  = blockIdx.y;
+    const int64_t tile_idx = blockIdx.z / ne23;
+    const int64_t o23      = blockIdx.z % ne23;
+    const int64_t o2  = o23 % ne2;
+    const int64_t o3  = o23 / ne2;
+
+    if (o0 >= ne0) {
+        return;
+    }
+
+    const int64_t reduce_start = tile_idx * reduce_per_tile;
+    const int64_t reduce_end   = min(reduce_start + reduce_per_tile, reduce_total);
+
+    T partial = T(0);
+
+    if (r0 == 1) {
+        for (int64_t ridx = reduce_start + threadIdx.y; ridx < reduce_end; ridx += BLOCK_Y) {
+            const int64_t k1   = ridx % r1;
+            const int64_t rem  = ridx / r1;
+            const int64_t k2   = rem % r2;
+            const int64_t k3   = rem / r2;
+
+            partial += src[(o3 + k3*ne3)*s03 + (o2 + k2*ne2)*s02 + (o1 + k1*ne1)*s01 + o0*s00];
+        }
+    } else {
+        for (int64_t ridx = reduce_start + threadIdx.y; ridx < reduce_end; ridx += BLOCK_Y) {
+            const int64_t k0   = ridx % r0;
+            const int64_t rem0 = ridx / r0;
+            const int64_t k1   = rem0 % r1;
+            const int64_t rem1 = rem0 / r1;
+            const int64_t k2   = rem1 % r2;
+            const int64_t k3   = rem1 / r2;
+
+            partial += src[(o3 + k3*ne3)*s03 + (o2 + k2*ne2)*s02 + (o1 + k1*ne1)*s01 + (o0 + k0*ne0)*s00];
+        }
+    }
+
+    __shared__ T sdata[BLOCK_Y][BLOCK_X + 1];
+    sdata[threadIdx.y][threadIdx.x] = partial;
+    __syncthreads();
+
+    if (threadIdx.y == 0) {
+        T sum = sdata[0][threadIdx.x];
+        #pragma unroll
+        for (int y = 1; y < BLOCK_Y; y++) {
+            sum += sdata[y][threadIdx.x];
+        }
+        atomicAdd(&dst[o3*ne2*ne1*ne0 + o2*ne1*ne0 + o1*ne0 + o0], sum);
+    }
+}
+
 template <float (*bin_op)(const float, const float), int n_fuse = 1>
 struct bin_bcast_cuda {
     template<typename src0_t, typename src1_t, typename dst_t>
@@ -360,10 +490,64 @@ static void repeat_back_cuda(
     const size_t s00, const size_t s01, const size_t s02, const size_t s03,
     const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
 
-    const dim3 block_dims(WARP_SIZE, 1, 1);
-    const dim3 block_nums((ne0 + WARP_SIZE - 1) / WARP_SIZE, ne1, ne2*ne3);
-    k_repeat_back<T><<<block_nums, block_dims, 0, stream>>>
-        (src, dst, ne00, ne01, ne02, ne03, s00, s01, s02, s03, ne0, ne1, ne2, ne3);
+    const int64_t r0 = ne00 / ne0;
+    const int64_t r1 = ne01 / ne1;
+    const int64_t r2 = ne02 / ne2;
+    const int64_t r3 = ne03 / ne3;
+    const int64_t reduce_total = r0 * r1 * r2 * r3;
+
+    static const bool use_slow = (getenv("GGML_REPEAT_BACK_SLOW") != nullptr);
+
+    if (use_slow || reduce_total <= 1) {
+        // Scalar fallback (or env var for A/B comparison).
+        const dim3 block_dims(WARP_SIZE, 1, 1);
+        const dim3 block_nums((ne0 + WARP_SIZE - 1) / WARP_SIZE, ne1, ne2*ne3);
+        k_repeat_back<T><<<block_nums, block_dims, 0, stream>>>
+            (src, dst, ne00, ne01, ne02, ne03, s00, s01, s02, s03, ne0, ne1, ne2, ne3);
+        return;
+    }
+
+    constexpr int BLOCK_X = WARP_SIZE;
+    const int64_t n_blocks_x = (ne0 + BLOCK_X - 1) / BLOCK_X;
+    const int64_t n_blocks = n_blocks_x * ne1 * ne2 * ne3;
+    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+
+    if (n_blocks < nsm/4 && reduce_total > WARP_SIZE) {
+        // Very few spatial blocks with large reduction: tile reduction across the grid.
+        // QK norm weight grads: ne0=128 → 4 blocks on 188 SMs → 2% utilization.
+        // Tiling: 4 × 47 tiles = 188 blocks → 100% SM utilization, atomicAdd to accumulate.
+        constexpr int BLOCK_Y = 32;
+        const int64_t ne23 = ne2 * ne3;
+        int64_t n_tiles = max((int64_t)1, (int64_t)nsm / n_blocks);
+        n_tiles = min(n_tiles, reduce_total / BLOCK_Y);  // at least BLOCK_Y iters per tile
+        n_tiles = max(n_tiles, (int64_t)1);
+        n_tiles = min(n_tiles, (int64_t)65535 / ne23);   // gridDim.z limit
+        const int64_t reduce_per_tile = (reduce_total + n_tiles - 1) / n_tiles;
+
+        cudaMemsetAsync(dst, 0, ne0 * ne1 * ne2 * ne3 * sizeof(T), stream);
+
+        const dim3 block_dims(BLOCK_X, BLOCK_Y, 1);
+        const dim3 block_nums(n_blocks_x, ne1, ne23 * n_tiles);
+        k_repeat_back_tiled<T, BLOCK_X, BLOCK_Y><<<block_nums, block_dims, 0, stream>>>
+            (src, dst, ne00, ne01, ne02, ne03, s00, s01, s02, s03,
+             ne0, ne1, ne2, ne3, r0, r1, r2, r3, reduce_total, ne23, reduce_per_tile);
+    } else if (n_blocks < 32 && reduce_total > 256) {
+        // Few blocks + large reduction: 32 reduction threads (1024 threads/block).
+        constexpr int BLOCK_Y = 32;
+        const dim3 block_dims(BLOCK_X, BLOCK_Y, 1);
+        const dim3 block_nums(n_blocks_x, ne1, ne2*ne3);
+        k_repeat_back_fast<T, BLOCK_X, BLOCK_Y><<<block_nums, block_dims, 0, stream>>>
+            (src, dst, ne00, ne01, ne02, ne03, s00, s01, s02, s03,
+             ne0, ne1, ne2, ne3, r0, r1, r2, r3, reduce_total);
+    } else {
+        // Standard case: 8 reduction threads (256 threads/block).
+        constexpr int BLOCK_Y = 8;
+        const dim3 block_dims(BLOCK_X, BLOCK_Y, 1);
+        const dim3 block_nums(n_blocks_x, ne1, ne2*ne3);
+        k_repeat_back_fast<T, BLOCK_X, BLOCK_Y><<<block_nums, block_dims, 0, stream>>>
+            (src, dst, ne00, ne01, ne02, ne03, s00, s01, s02, s03,
+             ne0, ne1, ne2, ne3, r0, r1, r2, r3, reduce_total);
+    }
 }
 
 template<class op>
@@ -373,7 +557,13 @@ static void ggml_cuda_op_bin_bcast(
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
 
-    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+    // Dispatch the second operand by its actual storage type. F16 weights
+    // broadcast into F32 activations have two-byte strides, not float strides.
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+        op()(src0, src1, dst, (const float *) src0_dd, (const half *) src1_dd, (float *) dst_dd, stream);
+    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+        op()(src0, src1, dst, (const half *) src0_dd, (const half *) src1_dd, (float *) dst_dd, stream);
+    } else if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         op()(src0, src1, dst, (const float *)src0_dd, (const float *)src1_dd, (float *)dst_dd, stream);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
         op()(src0, src1, dst, (const half *) src0_dd, (const half *)src1_dd, (half *) dst_dd, stream);
@@ -415,7 +605,15 @@ static void ggml_cuda_op_fused_binbcast_impl(ggml_backend_cuda_context & ctx, gg
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
-    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+        launch_bin_bcast_pack<op, float, half, float>(src0, src1, dst,
+            (const float *) src0->data, (const half *) src1->data, (float *) dst->data,
+            stream, std::make_index_sequence<n_fuse>{});
+    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+        launch_bin_bcast_pack<op, half, half, float>(src0, src1, dst,
+            (const half *) src0->data, (const half *) src1->data, (float *) dst->data,
+            stream, std::make_index_sequence<n_fuse>{});
+    } else if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         launch_bin_bcast_pack<op, float, float, float>(src0, src1, dst,
             (const float *) src0->data, (const float *) src1->data, (float *) dst->data,
             stream, std::make_index_sequence<n_fuse>{});

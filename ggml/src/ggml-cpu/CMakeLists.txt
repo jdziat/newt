@@ -47,6 +47,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
+        ggml-cpu/opt-step-ex.cpp
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
@@ -307,6 +308,80 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         else ()
             if (GGML_NATIVE)
                 list(APPEND ARCH_FLAGS -march=native)
+
+                # -march=native enables instructions but does not define GGML_*
+                # macros, so hand-written SIMD kernels (guarded by #ifdef GGML_AVX512
+                # etc.) are silently disabled. Auto-detect supported features via
+                # compiler checks and define the appropriate macros.
+                include(CheckCSourceCompiles)
+                set(CMAKE_REQUIRED_FLAGS "-march=native")
+
+                check_c_source_compiles("
+                    #include <immintrin.h>
+                    int main() { __m256 v = _mm256_setzero_ps(); (void)v; return 0; }" NATIVE_HAS_AVX)
+                if (NATIVE_HAS_AVX)
+                    list(APPEND ARCH_DEFINITIONS GGML_AVX)
+                endif()
+
+                check_c_source_compiles("
+                    #include <immintrin.h>
+                    int main() { __m256i v = _mm256_abs_epi8(_mm256_setzero_si256()); (void)v; return 0; }" NATIVE_HAS_AVX2)
+                if (NATIVE_HAS_AVX2)
+                    list(APPEND ARCH_DEFINITIONS GGML_AVX2)
+                endif()
+
+                check_c_source_compiles("
+                    #include <immintrin.h>
+                    int main() { __m512 v = _mm512_setzero_ps(); (void)v; return 0; }" NATIVE_HAS_AVX512F)
+                if (NATIVE_HAS_AVX512F)
+                    list(APPEND ARCH_DEFINITIONS GGML_AVX512)
+                endif()
+
+                check_c_source_compiles("
+                    #include <immintrin.h>
+                    int main() { __m512i v = _mm512_permutexvar_epi8(_mm512_setzero_si512(), _mm512_setzero_si512()); (void)v; return 0; }" NATIVE_HAS_AVX512_VBMI)
+                if (NATIVE_HAS_AVX512_VBMI)
+                    list(APPEND ARCH_DEFINITIONS GGML_AVX512_VBMI)
+                endif()
+
+                check_c_source_compiles("
+                    #include <immintrin.h>
+                    int main() { __m512i v = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()); (void)v; return 0; }" NATIVE_HAS_AVX512_VNNI)
+                if (NATIVE_HAS_AVX512_VNNI)
+                    list(APPEND ARCH_DEFINITIONS GGML_AVX512_VNNI)
+                endif()
+
+                check_c_source_compiles("
+                    #include <immintrin.h>
+                    int main() { __m512bh v = _mm512_cvtne2ps_pbh(_mm512_setzero_ps(), _mm512_setzero_ps()); (void)v; return 0; }" NATIVE_HAS_AVX512_BF16)
+                if (NATIVE_HAS_AVX512_BF16)
+                    list(APPEND ARCH_DEFINITIONS GGML_AVX512_BF16)
+                endif()
+
+                check_c_source_compiles("
+                    #include <immintrin.h>
+                    int main() { __m256i v = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()); (void)v; return 0; }" NATIVE_HAS_AVX_VNNI)
+                if (NATIVE_HAS_AVX_VNNI)
+                    list(APPEND ARCH_DEFINITIONS GGML_AVX_VNNI)
+                endif()
+
+                check_c_source_compiles("
+                    #include <immintrin.h>
+                    int main() { __m128 v = _mm_fmadd_ps(_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()); (void)v; return 0; }" NATIVE_HAS_FMA)
+                if (NATIVE_HAS_FMA)
+                    list(APPEND ARCH_DEFINITIONS GGML_FMA)
+                endif()
+
+                check_c_source_compiles("
+                    #include <immintrin.h>
+                    int main() { __m128 v = _mm_cvtph_ps(_mm_setzero_si128()); (void)v; return 0; }" NATIVE_HAS_F16C)
+                if (NATIVE_HAS_F16C)
+                    list(APPEND ARCH_DEFINITIONS GGML_F16C)
+                endif()
+
+                if (ARCH_DEFINITIONS)
+                    message(STATUS "GGML_NATIVE auto-detected features: ${ARCH_DEFINITIONS}")
+                endif()
             else ()
                 if (GGML_SSE42)
                     list(APPEND ARCH_FLAGS -msse4.2)

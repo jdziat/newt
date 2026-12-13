@@ -4,9 +4,8 @@
 using namespace sycl;
 
 static inline int wrap_add(int i, int shift, int n) {
-
     int s = i + shift;
-    return (s >= n) ? (s - n) : s;
+    return ((s % n) + n) % n;
 }
 
 static void kernel_roll_fused_i0_i1(

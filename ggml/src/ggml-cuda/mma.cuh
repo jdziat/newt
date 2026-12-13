@@ -1033,6 +1033,189 @@ namespace ggml_cuda_mma {
 #endif  // BLACKWELL_MMA_AVAILABLE
     }
 
+    // FP8 E4M3 MMA: m16n8k32, f32 accumulator. Requires SM 89+ (Ada/Blackwell).
+    // A = tile<16,8,int> (4 regs, 32 packed E4M3 per warp section, row-major)
+    // B = tile<8,8,int>  (2 regs, 32 packed E4M3 per warp section, col-major)
+    // D = tile<16,8,float> (4 regs, F32 accumulator)
+    static __device__ __forceinline__ void mma_fp8(
+            tile<16, 8, float> & D, const tile<16, 8, int> & A, const tile<8, 8, int> & B) {
+#ifdef FP8_MMA_AVAILABLE
+        float * Dxi = (float *) D.x;
+        asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(Dxi[0]), "+f"(Dxi[1]), "+f"(Dxi[2]), "+f"(Dxi[3])
+            :  "r"(A.x[0]),  "r"(A.x[1]),  "r"(A.x[2]),  "r"(A.x[3]),
+               "r"(B.x[0]),  "r"(B.x[1]));
+#else
+        GGML_UNUSED_VARS(D, A, B);
+        NO_DEVICE_CODE;
+#endif // FP8_MMA_AVAILABLE
+    }
+
+    // Convert 4 F16 values (two half2) to 4 packed E4M3 in a single int register.
+    // Uses PTX cvt.rn.satfinite.e4m3x2.f16x2 (available SM 89+).
+    // Values outside E4M3 range [-448, 448] are clamped (saturated).
+    static __device__ __forceinline__ int half4_to_fp8x4_e4m3(half2 a, half2 b) {
+#ifdef FP8_MMA_AVAILABLE
+        int ret;
+        unsigned int ai, bi;
+        memcpy(&ai, &a, sizeof(ai));
+        memcpy(&bi, &b, sizeof(bi));
+        asm("{ .reg .b16 lo, hi;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 lo, %1;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 hi, %2;\n"
+            "  mov.b32 %0, {lo, hi};\n"
+            "}" : "=r"(ret) : "r"(ai), "r"(bi));
+        return ret;
+#else
+        GGML_UNUSED_VARS(a, b);
+        return 0;
+#endif // FP8_MMA_AVAILABLE
+    }
+
+    // Load A tile (16 rows x 32 cols E4M3) from half2 shared memory.
+    // Register mapping follows m16n8k32 PTX spec (identical to I8 m16n8k32).
+    // stride = number of half2 elements per row in shared memory.
+    static __device__ __forceinline__ void load_fp8_A_from_h2(
+            tile<16, 8, int> & t, const half2 * __restrict__ xs, const int stride) {
+#ifdef FP8_MMA_AVAILABLE
+        const int lane = threadIdx.x % WARP_SIZE;
+        const int row0 = lane / 4;
+        const int row1 = row0 + 8;
+        const int kcol = (lane % 4) * 4; // half2 col offset (8 E4M3 = 4 half2)
+
+        t.x[0] = half4_to_fp8x4_e4m3(xs[row0 * stride + kcol + 0], xs[row0 * stride + kcol + 1]);
+        t.x[1] = half4_to_fp8x4_e4m3(xs[row0 * stride + kcol + 2], xs[row0 * stride + kcol + 3]);
+        t.x[2] = half4_to_fp8x4_e4m3(xs[row1 * stride + kcol + 0], xs[row1 * stride + kcol + 1]);
+        t.x[3] = half4_to_fp8x4_e4m3(xs[row1 * stride + kcol + 2], xs[row1 * stride + kcol + 3]);
+#else
+        GGML_UNUSED_VARS(t, xs, stride);
+        NO_DEVICE_CODE;
+#endif // FP8_MMA_AVAILABLE
+    }
+
+    // Load B tile (32 rows x 8 cols E4M3, col-major) from half2 shared memory.
+    // stride = number of half2 elements per column in shared memory.
+    static __device__ __forceinline__ void load_fp8_B_from_h2(
+            tile<8, 8, int> & t, const half2 * __restrict__ xs, const int stride) {
+#ifdef FP8_MMA_AVAILABLE
+        const int lane = threadIdx.x % WARP_SIZE;
+        const int col  = lane / 4;
+        const int krow = (lane % 4) * 4; // half2 row offset
+
+        t.x[0] = half4_to_fp8x4_e4m3(xs[col * stride + krow + 0], xs[col * stride + krow + 1]);
+        t.x[1] = half4_to_fp8x4_e4m3(xs[col * stride + krow + 2], xs[col * stride + krow + 3]);
+#else
+        GGML_UNUSED_VARS(t, xs, stride);
+        NO_DEVICE_CODE;
+#endif // FP8_MMA_AVAILABLE
+    }
+
+    // FP8 MMA producing 16x16 output: issues TWO m16n8k32 instructions.
+    // B0 covers cols 0-7, B1 covers cols 8-15 of the 16x16 accumulator.
+    // Mirrors the F16 mma(tile<16,16,float>&, ...) pattern below.
+    static __device__ __forceinline__ void mma_fp8(
+            tile<16, 16, float> & D, const tile<16, 8, int> & A,
+            const tile<8, 8, int> & B0, const tile<8, 8, int> & B1) {
+#ifdef FP8_MMA_AVAILABLE
+        float * Dxi = (float *) D.x;
+        asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(Dxi[0]), "+f"(Dxi[1]), "+f"(Dxi[2]), "+f"(Dxi[3])
+            :  "r"(A.x[0]),  "r"(A.x[1]),  "r"(A.x[2]),  "r"(A.x[3]),
+               "r"(B0.x[0]),  "r"(B0.x[1]));
+        asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(Dxi[4]), "+f"(Dxi[5]), "+f"(Dxi[6]), "+f"(Dxi[7])
+            :  "r"(A.x[0]),  "r"(A.x[1]),  "r"(A.x[2]),  "r"(A.x[3]),
+               "r"(B1.x[0]),  "r"(B1.x[1]));
+#else
+        GGML_UNUSED_VARS(D, A, B0, B1);
+        NO_DEVICE_CODE;
+#endif // FP8_MMA_AVAILABLE
+    }
+
+    // Load A tile (16x32 E4M3, row-major) TRANSPOSED from row-major half2 shared memory.
+    // Source: [row][col/2] layout (col varies fastest as half2), stride = half2 per row.
+    // Transposed: MMA row (0..15) ← source col (F16 index), MMA K (0..31) ← source row.
+    // Uses scalar F16 reads to correctly transpose at element granularity.
+    static __device__ __forceinline__ void load_fp8_A_trans_from_h2(
+            tile<16, 8, int> & t, const half2 * __restrict__ xs, const int stride) {
+#ifdef FP8_MMA_AVAILABLE
+        const int lane = threadIdx.x % WARP_SIZE;
+        const int row0 = lane / 4;           // MMA row 0..7  → source F16 col offset
+        const int row1 = row0 + 8;           // MMA row 8..15 → source F16 col offset
+        const int k_base = (lane % 4) * 8;   // MMA K base (0,8,16,24) → source row offset
+
+        const half * xs_f16 = (const half *)xs;
+        const int f16_stride = stride * 2;    // half2 stride → F16 stride
+
+        // t.x[0]: row=row0, K=[k_base+0..3] — 4 source rows at source col row0
+        half a0 = xs_f16[(k_base + 0) * f16_stride + row0];
+        half a1 = xs_f16[(k_base + 1) * f16_stride + row0];
+        half a2 = xs_f16[(k_base + 2) * f16_stride + row0];
+        half a3 = xs_f16[(k_base + 3) * f16_stride + row0];
+        t.x[0] = half4_to_fp8x4_e4m3(__halves2half2(a0, a1), __halves2half2(a2, a3));
+
+        // t.x[1]: row=row0, K=[k_base+4..7]
+        half a4 = xs_f16[(k_base + 4) * f16_stride + row0];
+        half a5 = xs_f16[(k_base + 5) * f16_stride + row0];
+        half a6 = xs_f16[(k_base + 6) * f16_stride + row0];
+        half a7 = xs_f16[(k_base + 7) * f16_stride + row0];
+        t.x[1] = half4_to_fp8x4_e4m3(__halves2half2(a4, a5), __halves2half2(a6, a7));
+
+        // t.x[2]: row=row1, K=[k_base+0..3]
+        half b0 = xs_f16[(k_base + 0) * f16_stride + row1];
+        half b1 = xs_f16[(k_base + 1) * f16_stride + row1];
+        half b2 = xs_f16[(k_base + 2) * f16_stride + row1];
+        half b3 = xs_f16[(k_base + 3) * f16_stride + row1];
+        t.x[2] = half4_to_fp8x4_e4m3(__halves2half2(b0, b1), __halves2half2(b2, b3));
+
+        // t.x[3]: row=row1, K=[k_base+4..7]
+        half b4 = xs_f16[(k_base + 4) * f16_stride + row1];
+        half b5 = xs_f16[(k_base + 5) * f16_stride + row1];
+        half b6 = xs_f16[(k_base + 6) * f16_stride + row1];
+        half b7 = xs_f16[(k_base + 7) * f16_stride + row1];
+        t.x[3] = half4_to_fp8x4_e4m3(__halves2half2(b4, b5), __halves2half2(b6, b7));
+#else
+        GGML_UNUSED_VARS(t, xs, stride);
+        NO_DEVICE_CODE;
+#endif // FP8_MMA_AVAILABLE
+    }
+
+    // Load B tile (32x8 E4M3, col-major) TRANSPOSED from row-major half2 shared memory.
+    // Source: [row][col/2] layout (col varies fastest as half2), stride = half2 per row.
+    // Transposed: MMA K-row (0..31) ← source row, MMA N-col (0..7) ← source F16 col.
+    // Uses scalar F16 reads to correctly transpose at element granularity.
+    static __device__ __forceinline__ void load_fp8_B_trans_from_h2(
+            tile<8, 8, int> & t, const half2 * __restrict__ xs, const int stride) {
+#ifdef FP8_MMA_AVAILABLE
+        const int lane = threadIdx.x % WARP_SIZE;
+        const int n_col  = lane / 4;          // MMA N-col (0..7) → source F16 col offset
+        const int k_base = (lane % 4) * 8;    // MMA K base (0,8,16,24) → source row offset
+
+        const half * xs_f16 = (const half *)xs;
+        const int f16_stride = stride * 2;     // half2 stride → F16 stride
+
+        // t.x[0]: col=n_col, K=[k_base+0..3] — 4 source rows at source col n_col
+        half v0 = xs_f16[(k_base + 0) * f16_stride + n_col];
+        half v1 = xs_f16[(k_base + 1) * f16_stride + n_col];
+        half v2 = xs_f16[(k_base + 2) * f16_stride + n_col];
+        half v3 = xs_f16[(k_base + 3) * f16_stride + n_col];
+        t.x[0] = half4_to_fp8x4_e4m3(__halves2half2(v0, v1), __halves2half2(v2, v3));
+
+        // t.x[1]: col=n_col, K=[k_base+4..7]
+        half v4 = xs_f16[(k_base + 4) * f16_stride + n_col];
+        half v5 = xs_f16[(k_base + 5) * f16_stride + n_col];
+        half v6 = xs_f16[(k_base + 6) * f16_stride + n_col];
+        half v7 = xs_f16[(k_base + 7) * f16_stride + n_col];
+        t.x[1] = half4_to_fp8x4_e4m3(__halves2half2(v4, v5), __halves2half2(v6, v7));
+#else
+        GGML_UNUSED_VARS(t, xs, stride);
+        NO_DEVICE_CODE;
+#endif // FP8_MMA_AVAILABLE
+    }
+
     static __device__ __forceinline__ void mma(
             tile<16, 8, float> & D, const tile<16, 8, half2> & A, const tile<8, 8, half2> & B) {
 #ifdef TURING_MMA_AVAILABLE

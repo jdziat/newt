@@ -77,8 +77,10 @@ static inline float op_expm1(float x) {
     return expf(x) - 1.0f;
 }
 
+// Task 24: for x < -16 the float expression log(1 + exp(x)) has lost the whole answer (1 + exp(x) rounds to 1 or to 1 + one ulp: the result is 0 below -16.6 and off by up to 2x
+// above it). softplus(x) is exp(x) to float precision there (the next term is exp(2x) / 2 < 6e-8 relative). x >= -16 keeps the original expression, bit for bit.
 static inline float op_softplus(float x) {
-    return (x > 20.0f) ? x : logf(1.0f + expf(x));
+    return (x > 20.0f) ? x : (x < -16.0f) ? expf(x) : logf(1.0f + expf(x));
 }
 
 static inline float op_floor(float x) {
@@ -91,6 +93,10 @@ static inline float op_ceil(float x) {
 
 static inline float op_round(float x) {
     return roundf(x);
+}
+
+static inline float op_sign_ste(float x) {
+    return x >= 0.0f ? 1.0f : -1.0f;   // sign(0) = +1: the packing convention of littlebit.pack_signs
 }
 
 static inline float op_trunc(float x) {
@@ -111,7 +117,7 @@ template <float (*op)(float), typename src0_t, typename dst_t>
 static void apply_unary_op(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
-    GGML_ASSERT(ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(dst) && ggml_are_same_shape(src0, dst));
+    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(src0, dst));
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
@@ -316,6 +322,57 @@ void ggml_compute_forward_ceil(const ggml_compute_params * params, ggml_tensor *
 
 void ggml_compute_forward_round(const ggml_compute_params * params, ggml_tensor * dst) {
     unary_op<op_round>(params, dst);
+}
+
+static inline float op_sign_ste_gsq_logistic(uint32_t seed, uint64_t idx) {
+    uint64_t z = ((uint64_t) seed << 32) ^ idx ^ 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    float u = (float) ((z >> 40) & 0xFFFFFFULL) * (1.0f / 16777216.0f);
+    if (u < 1e-6f) u = 1e-6f;
+    if (u > 1.0f - 1e-6f) u = 1.0f - 1e-6f;
+    return logf(u / (1.0f - u));
+}
+
+void ggml_compute_forward_sign_ste(const ggml_compute_params * params, ggml_tensor * dst) {
+    const float noise_scale = ggml_get_op_params_f32(dst, 2);
+    if (noise_scale <= 0.0f) {
+        unary_op<op_sign_ste>(params, dst);
+        return;
+    }
+    const uint32_t seed = (uint32_t) ggml_get_op_params_i32(dst, 3);
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ggml_are_same_shape(src0, dst));
+    const int64_t n = ggml_nelements(src0);
+    const int ith = params->ith, nth = params->nth;
+    const int64_t per = (n + nth - 1) / nth;
+    const int64_t i0 = std::min(n, per * ith);
+    const int64_t i1 = std::min(n, per * (ith + 1));
+    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        const float * x = (const float *) src0->data;
+        float * y = (float *) dst->data;
+        for (int64_t i = i0; i < i1; ++i) {
+            const float v = x[i] + noise_scale * op_sign_ste_gsq_logistic(seed, (uint64_t) i);
+            y[i] = v >= 0.0f ? 1.0f : -1.0f;
+        }
+    } else if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
+        const ggml_fp16_t * x = (const ggml_fp16_t *) src0->data;
+        ggml_fp16_t * y = (ggml_fp16_t *) dst->data;
+        for (int64_t i = i0; i < i1; ++i) {
+            const float v = type_conversion_table<ggml_fp16_t>::to_f32(x[i]) + noise_scale * op_sign_ste_gsq_logistic(seed, (uint64_t) i);
+            y[i] = type_conversion_table<ggml_fp16_t>::from_f32(v >= 0.0f ? 1.0f : -1.0f);
+        }
+    } else if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) {
+        const ggml_bf16_t * x = (const ggml_bf16_t *) src0->data;
+        ggml_bf16_t * y = (ggml_bf16_t *) dst->data;
+        for (int64_t i = i0; i < i1; ++i) {
+            const float v = type_conversion_table<ggml_bf16_t>::to_f32(x[i]) + noise_scale * op_sign_ste_gsq_logistic(seed, (uint64_t) i);
+            y[i] = type_conversion_table<ggml_bf16_t>::from_f32(v >= 0.0f ? 1.0f : -1.0f);
+        }
+    } else {
+        GGML_ABORT("ggml_compute_forward_sign_ste: unsupported type with noise_scale > 0");
+    }
 }
 
 void ggml_compute_forward_trunc(const ggml_compute_params * params, ggml_tensor * dst) {

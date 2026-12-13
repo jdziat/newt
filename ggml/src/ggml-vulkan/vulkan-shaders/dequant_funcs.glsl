@@ -433,6 +433,29 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_TQ3_0)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    // TQ3_0: symmetric 3-bit with split qs (low 2 bits) + qh (high 1 bit)
+    const uint qs_shift = 2u * (iqs % 4u);
+    const uint qh_shift = iqs % 8u;
+
+    const uint lo0 = (uint(data_a[a_offset + ib].qs[iqs / 4u]) >> qs_shift) & 0x3u;
+    const uint hi0 = (uint(data_a[a_offset + ib].qh[iqs / 8u]) >> qh_shift) & 0x1u;
+    const uint idx0 = lo0 | (hi0 << 2u);
+
+    const uint lo1 = (uint(data_a[a_offset + ib].qs[4u + iqs / 4u]) >> qs_shift) & 0x3u;
+    const uint hi1 = (uint(data_a[a_offset + ib].qh[2u + iqs / 8u]) >> qh_shift) & 0x1u;
+    const uint idx1 = lo1 | (hi1 << 2u);
+
+    return vec2(float(idx0) - 3.5f, float(idx1) - 3.5f);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    vec2 v0 = dequantize(ib, iqs, a_offset);
+    vec2 v1 = dequantize(ib, iqs + 1, a_offset);
+    return vec4(v0.x, v0.y, v1.x, v1.y);
+}
+#endif
+
 #if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(0, 0);
@@ -448,7 +471,7 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
-#if defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+#if defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL) || defined(DATA_A_TQ3_0)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].d), 0);
 }

@@ -18,12 +18,15 @@ void main() {
     }
 
     const float x = float(data_a[i]);
-    float result;
-    // Round halfway cases away from zero as roundf does.
-    if (x >= 0.0) {
-        result = floor(x + 0.5);
-    } else {
-        result = ceil(x - 0.5);
+    // Split into integer and fraction so the halfway test compares exactly:
+    // floor(x + 0.5) is wrong in f32 because the sum can round across an
+    // integer boundary (e.g. 8388609.0f - 0.5f and 0.49999997f).
+    float result = trunc(x);
+    const float frac = x - result;
+    if (frac >= 0.5f) {
+        result += 1.0f;
+    } else if (frac <= -0.5f) {
+        result -= 1.0f;
     }
     data_d[i] = D_TYPE(result);
 }

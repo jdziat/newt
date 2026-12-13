@@ -1,0 +1,106 @@
+// Fused LoRA matmul CUDA implementation
+//
+// Y = W^T @ X + scale * B^T @ (A^T @ X)
+//
+// Strategy: Use the existing ggml_cuda_mul_mat for W^T @ X (handles all quant types),
+// then compute the LoRA contribution using cuBLAS SGEMM and fuse with a custom kernel.
+
+#include "mul-mat-lora.cuh"
+#include "common.cuh"
+
+#include <cublas_v2.h>
+
+// Fused scale-add kernel: dst[i] += scale * src[i]
+static __global__ void k_fused_scale_add_f32(
+        float * __restrict__ dst,
+        const float * __restrict__ src,
+        const float scale,
+        const int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] += scale * src[i];
+    }
+}
+
+// Forward declaration of the main mul_mat dispatch
+extern void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+void ggml_cuda_mul_mat_lora(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * W = dst->src[0];  // [hidden_in, hidden_out] base weight (any quant)
+    const ggml_tensor * X = dst->src[1];  // [hidden_in, seq_len] input (F32)
+    const ggml_tensor * A = dst->src[2];  // [hidden_in, rank] LoRA A (F32)
+    const ggml_tensor * B = dst->src[3];  // [rank, hidden_out] LoRA B (F32)
+    const float scale = ggml_get_op_params_f32(dst, 0);
+
+    const int64_t hidden_in  = W->ne[0];
+    const int64_t hidden_out = W->ne[1];
+    const int64_t seq_len    = X->ne[1];
+    const int64_t rank       = A->ne[1];
+
+    GGML_ASSERT(A->type == GGML_TYPE_F32);
+    GGML_ASSERT(B->type == GGML_TYPE_F32);
+    GGML_ASSERT(X->type == GGML_TYPE_F32);
+
+    cudaStream_t stream = ctx.stream();
+
+    // Step 1: Compute base matmul Y = W^T @ X using existing dispatch
+    // This handles all quantization types (Q8_0, Q4_K, etc.)
+    ggml_cuda_mul_mat(ctx, W, X, dst);
+
+    // Step 2: Compute LoRA contribution and add to Y
+    // tmp = A^T @ X  → [rank, seq_len]
+    // lora = B^T @ tmp → [hidden_out, seq_len]
+    // Y += scale * lora
+
+    // Get cuBLAS handle
+    cublasHandle_t handle = ctx.cublas_handle();
+
+    // Allocate temporary buffer for A^T @ X result [rank × seq_len]
+    float * tmp_buf = nullptr;
+    const size_t tmp_size = rank * seq_len * sizeof(float);
+    CUDA_CHECK(cudaMallocAsync(&tmp_buf, tmp_size, stream));
+
+    const float * X_data = (const float *)X->data;
+    const float * A_data = (const float *)A->data;
+    const float * B_data = (const float *)B->data;
+    float * Y_data = (float *)dst->data;
+
+    // cuBLAS uses column-major. For A^T @ X where:
+    //   A is [hidden_in, rank] (column-major = hidden_in rows, rank cols)
+    //   X is [hidden_in, seq_len]
+    //   Result = A^T @ X = [rank, seq_len]
+    //
+    // In cuBLAS terms: C = alpha * op(A) * op(B) + beta * C
+    // We want: tmp = A^T @ X
+    //   = cublasSgemm(CUBLAS_OP_T, CUBLAS_OP_N, rank, seq_len, hidden_in, 1.0, A, hidden_in, X, hidden_in, 0.0, tmp, rank)
+    {
+        const float alpha = 1.0f;
+        const float beta  = 0.0f;
+        CUBLAS_CHECK(cublasSgemm(handle,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            (int)rank, (int)seq_len, (int)hidden_in,
+            &alpha,
+            A_data, (int)hidden_in,
+            X_data, (int)hidden_in,
+            &beta,
+            tmp_buf, (int)rank));
+    }
+
+    // cuBLAS: lora_out = B^T @ tmp  → [hidden_out, seq_len]
+    // But we want to add directly to Y: Y += scale * B^T @ tmp
+    //   = cublasSgemm(CUBLAS_OP_T, CUBLAS_OP_N, hidden_out, seq_len, rank, scale, B, rank, tmp, rank, 1.0, Y, hidden_out)
+    {
+        const float alpha = scale;
+        const float beta  = 1.0f;  // accumulate into existing Y
+        CUBLAS_CHECK(cublasSgemm(handle,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            (int)hidden_out, (int)seq_len, (int)rank,
+            &alpha,
+            B_data, (int)rank,
+            tmp_buf, (int)rank,
+            &beta,
+            Y_data, (int)hidden_out));
+    }
+
+    CUDA_CHECK(cudaFreeAsync(tmp_buf, stream));
+}

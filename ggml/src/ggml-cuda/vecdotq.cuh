@@ -313,6 +313,144 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     return d * sumi;
 }
 
+#define VDR_TQ4_0_Q8_1_MMVQ 2
+#define VDR_TQ4_0_Q8_1_MMQ  4
+
+static __device__ __forceinline__ float vec_dot_tq4_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_tq4_0 * btq4 = (const block_tq4_0 *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_TQ4_0_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b2(btq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_tq4);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + QI_TQ4_0], sumi);
+    }
+
+    // kvalues_tq4[i] = i - 8 (signed), d = absmax/7.5
+    const float d = __half2float(btq4->d) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
+// PQ5_0 vec_dot not used by mmvq template (QK=128 doesn't fit).
+// PQ5_0 uses custom dp4a kernel in mmvq-pq5.cu instead.
+#define VDR_PQ5_0_Q8_1_MMVQ 2
+#define VDR_PQ5_0_Q8_1_MMQ  4
+
+#define VDR_PQ4_0_Q8_1_MMVQ 2
+#define VDR_PQ4_0_Q8_1_MMQ  4
+
+#define VDR_PQ4_1_Q8_1_MMVQ 2
+#define VDR_PQ4_1_Q8_1_MMQ  4
+
+static __device__ __forceinline__ float vec_dot_pq4_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_pq4_0 * bpq4 = (const block_pq4_0 *) vbq + kbx;
+
+    // PQ4_0 consecutive-pair packing: qs[j] = elem[2j] | (elem[2j+1] << 4).
+    // Table lookup splits even/odd into v.x/v.y; byte_perm restores sequential order.
+    // Q8 offset 2*iqs compensates for the 2x element-index stride in nibble packing.
+    const int * q8 = (const int *) bq8_1->qs + 2*iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_PQ4_0_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b2(bpq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_tq4);
+
+        const int interleaved_0 = __byte_perm(v.x, v.y, 0x5140);
+        const int interleaved_1 = __byte_perm(v.x, v.y, 0x7362);
+
+        sumi = ggml_cuda_dp4a(interleaved_0, q8[2*l + 0], sumi);
+        sumi = ggml_cuda_dp4a(interleaved_1, q8[2*l + 1], sumi);
+    }
+
+    const float d = __half2float(bpq4->dr) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
+#define VDR_NF4_Q8_1_MMVQ 2
+#define VDR_NF4_Q8_1_MMQ  4
+
+static __device__ __forceinline__ float vec_dot_nf4_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_nf4 * bnf4 = (const block_nf4 *) vbq + kbx;
+
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_NF4_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b1(bnf4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_nf4);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + QI_NF4], sumi);
+    }
+
+    // kvalues_nf4[i] = round(nf4_table[i] * 127), scale = absmax/127
+    const float d = __half2float(bnf4->d) / 127.0f * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
+#define VDR_TQ3_0_Q8_1_MMVQ 2
+#define VDR_TQ3_0_Q8_1_MMQ  4
+
+// Helper: extract 4 three-bit values from one byte of qs (2-bit) and 4 bits of qh (1-bit),
+// look up in kvalues_tq3, and pack into an INT32 for dp4a.
+static __device__ __forceinline__ int get_int_from_tq3(uint8_t ql, uint8_t qh_nibble) {
+    int result = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const uint8_t idx = ((ql >> (2*j)) & 0x3) | (((qh_nibble >> j) & 0x1) << 2);
+        result |= ((uint32_t)(uint8_t)kvalues_tq3[idx]) << (8*j);
+    }
+    return result;
+}
+
+static __device__ __forceinline__ float vec_dot_tq3_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_tq3_0 * btq3 = (const block_tq3_0 *) vbq + kbx;
+
+    // TQ3_0 stores values sequentially: qs byte k has values [4k..4k+3] low 2-bits,
+    // qh byte k has values [8k..8k+7] high bits. Unlike NF4/Q4_0 which interleave
+    // first/second half, TQ3_0 needs sequential q8 access.
+    const int * q8 = (const int *) bq8_1->qs;
+
+    // iqs = 0 or 2. Each thread handles 16 consecutive values:
+    //   Thread 0 (iqs=0): values 0-15,  q8 int32s 0-3
+    //   Thread 1 (iqs=2): values 16-31, q8 int32s 4-7
+    const int q8_base = iqs * 2;  // 0 for thread 0, 4 for thread 1
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_TQ3_0_Q8_1_MMVQ; ++l) {
+        // Each iteration processes 8 values: 2 qs bytes + 1 qh byte
+        const int qi = iqs + l;
+        const uint8_t ql0 = btq3->qs[2*qi + 0];  // values [8*qi..8*qi+3] low 2 bits
+        const uint8_t ql1 = btq3->qs[2*qi + 1];  // values [8*qi+4..8*qi+7] low 2 bits
+        const uint8_t qhi = btq3->qh[qi];         // values [8*qi..8*qi+7] high bits
+
+        const int v0 = get_int_from_tq3(ql0, qhi & 0x0F);
+        const int v1 = get_int_from_tq3(ql1, qhi >> 4);
+
+        sumi = ggml_cuda_dp4a(v0, q8[q8_base + 2*l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v1, q8[q8_base + 2*l + 1], sumi);
+    }
+
+    // kvalues_tq3[i] = 2*i - 7, actual = (2*i-7) * d/2 = (i-3.5) * d
+    const float d = __half2float(btq3->d) * 0.5f * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
 #define VDR_Q2_K_Q8_1_MMVQ 1
 #define VDR_Q2_K_Q8_1_MMQ  4
 

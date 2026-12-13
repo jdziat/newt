@@ -3,6 +3,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "ggml-opt-step.h"
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -253,6 +254,7 @@ void ggml_abort(const char * file, int line, const char * fmt, ...) {
         ggml_print_backtrace();
     }
 
+    fflush(stderr);
     abort();
 }
 
@@ -718,6 +720,70 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_mxfp4,
         .from_float_ref           = (ggml_from_float_t)quantize_row_mxfp4_ref,
     },
+    [GGML_TYPE_NVFP4] = {
+        .type_name                = "nvfp4",
+        .blck_size                = QK_NVFP4,
+        .type_size                = sizeof(block_nvfp4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_nvfp4,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_nvfp4_ref,
+    },
+    [GGML_TYPE_NF4] = {
+        .type_name                = "nf4",
+        .blck_size                = QK_NF4,
+        .type_size                = sizeof(block_nf4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_nf4,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_nf4_ref,
+    },
+    [GGML_TYPE_TQ3_0] = {
+        .type_name                = "tq3_0",
+        .blck_size                = QK_TQ3_0,
+        .type_size                = sizeof(block_tq3_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tq3_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_tq3_0_ref,
+    },
+    [GGML_TYPE_TQ4_0] = {
+        .type_name                = "tq4_0",
+        .blck_size                = QK_TQ4_0,
+        .type_size                = sizeof(block_tq4_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tq4_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_tq4_0_ref,
+    },
+    [GGML_TYPE_PQ5_0] = {
+        .type_name                = "pq5_0",
+        .blck_size                = QK_PQ5_0,
+        .type_size                = sizeof(block_pq5_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_pq5_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_pq5_0_ref,
+    },
+    [GGML_TYPE_PQ3_0] = {
+        .type_name                = "pq3_0",
+        .blck_size                = QK_PQ3_0,
+        .type_size                = sizeof(block_pq3_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_pq3_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_pq3_0_ref,
+    },
+    [GGML_TYPE_PQ4_0] = {
+        .type_name                = "pq4_0",
+        .blck_size                = QK_PQ4_0,
+        .type_size                = sizeof(block_pq4_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_pq4_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_pq4_0_ref,
+    },
+    [GGML_TYPE_PQ4_1] = {
+        .type_name                = "pq4_1",
+        .blck_size                = QK_PQ4_1,
+        .type_size                = sizeof(block_pq4_1),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_pq4_1,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_pq4_1_ref,
+    },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
@@ -966,15 +1032,20 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "REPEAT_BACK",
     "CONCAT",
     "SILU_BACK",
+    "GELU_BACK",
     "NORM",
+    "NORM_BACK",
     "RMS_NORM",
     "RMS_NORM_BACK",
     "GROUP_NORM",
     "L2_NORM",
+    "L2_NORM_BACK",
 
     "MUL_MAT",
     "MUL_MAT_ID",
     "OUT_PROD",
+    "MUL_MAT_ID_BACK_W",
+    "MUL_MAT_ID_BACK_X",
 
     "SCALE",
     "SET",
@@ -995,6 +1066,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ROPE",
     "ROPE_BACK",
     "CLAMP",
+    "FWHT",
     "CONV_TRANSPOSE_1D",
     "IM2COL",
     "IM2COL_BACK",
@@ -1014,14 +1086,20 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "TIMESTEP_EMBEDDING",
     "ARGSORT",
     "TOP_K",
+    "TOP_K_MASK",
     "LEAKY_RELU",
     "TRI",
     "FILL",
 
     "FLASH_ATTN_EXT",
+    "SPARSE_ATTN",
+    "SKETCH_TOPK",
     "FLASH_ATTN_BACK",
     "SSM_CONV",
+    "SSM_CONV_BACK",
     "SSM_SCAN",
+    "KDA_STEP",
+    "KDA_CONV",
     "WIN_PART",
     "WIN_UNPART",
     "GET_REL_POS",
@@ -1041,13 +1119,32 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "CROSS_ENTROPY_LOSS",
     "CROSS_ENTROPY_LOSS_BACK",
+    "CROSS_ENTROPY_LOSS_CHUNKED",
+    "CROSS_ENTROPY_LOSS_CHUNKED_BACK",
     "OPT_STEP_ADAMW",
     "OPT_STEP_SGD",
 
     "GLU",
+    "GLU_BACK",
+
+    "MUL_MAT_LORA",
+
+    "ADD_SCALED",
+
+    "MHC_PRE",
+    "MHC_POST",
+    "DSA_ATTN",
+    "DSA_IDX_REDUCE",
+    "DSV4_ACTQ",
+    "DSV4_MOE_WSUM",
+    "DSV4_IDX_SCORE",
+    "DSV4_TOPK",
+    "LITTLEBIT_MUL_MAT",
+    "LITTLEBIT_MUL_MAT_ID",
+    "OPT_STEP_EX",
 };
 
-static_assert(GGML_OP_COUNT == 95, "GGML_OP_COUNT != 95");
+static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1075,15 +1172,20 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "repeat_back(x)",
     "concat(x, y)",
     "silu_back(x)",
+    "gelu_back(x)",
     "norm(x)",
+    "norm_back(x)",
     "rms_norm(x)",
     "rms_norm_back(x)",
     "group_norm(x)",
     "l2_norm(x)",
+    "l2_norm_back(x)",
 
     "X*Y",
     "X[i]*Y",
     "X*Y",
+    "mul_mat_id_back_w(x)",
+    "mul_mat_id_back_x(x)",
 
     "x*v",
     "y-\\>view(x)",
@@ -1123,14 +1225,20 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "timestep_embedding(timesteps, dim, max_period)",
     "argsort(x)",
     "top_k(x)",
+    "top_k_mask(x)",
     "leaky_relu(x)",
     "tri(x)",
     "fill(x, c)",
 
     "flash_attn_ext(x)",
+    "sparse_attn(q,k,v,idx)",
+    "sketch_topk(sk,sq,mask)",
     "flash_attn_back(x)",
     "ssm_conv(x)",
+    "ssm_conv_back(x)",
     "ssm_scan(x)",
+    "kda_step(x)",
+    "kda_conv(x)",
     "win_part(x)",
     "win_unpart(x)",
     "get_rel_pos(x)",
@@ -1150,13 +1258,32 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "cross_entropy_loss(x,y)",
     "cross_entropy_loss_back(x,y)",
+    "cross_entropy_loss_chunked(h,w,l)",
+    "cross_entropy_loss_chunked_back(g,h,w,l)",
     "adamw(x)",
     "sgd(x)",
 
     "glu(x)",
+    "glu_back(g,a,b)",
+
+    "mul_mat_lora(w,x,a,b)",
+
+    "add_scaled(x,y,s)",
+
+    "mhc_pre(x,z,b,s)",
+    "mhc_post(x,a,w)",
+    "dsa_attn(qa,ckv,idx)",
+    "dsa_idx_reduce(s,w)",
+    "dsv4_actq(x)",
+    "dsv4_moe_wsum(x,w)",
+    "dsv4_idx_score(k,q,w,m)",
+    "dsv4_topk(a)",
+    "littlebit_mul_mat(u,x,v,h,g,l)",
+    "littlebit_mul_mat_id(u,x,v,h,g,l,ids)",
+    "opt_step_ex(x,g,p,m,s)",
 };
 
-static_assert(GGML_OP_COUNT == 95, "GGML_OP_COUNT != 95");
+static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1183,9 +1310,10 @@ static const char * GGML_UNARY_OP_NAME[GGML_UNARY_OP_COUNT] = {
     "CEIL",
     "ROUND",
     "TRUNC",
+    "SIGN_STE",
 };
 
-static_assert(GGML_UNARY_OP_COUNT == 22, "GGML_UNARY_OP_COUNT != 22");
+static_assert(GGML_UNARY_OP_COUNT == 23, "GGML_UNARY_OP_COUNT != 23");
 
 static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
     "REGLU",
@@ -1194,9 +1322,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
     "SWIGLU_OAI",
     "GEGLU_ERF",
     "GEGLU_QUICK",
+    "SWIGLU_LIMIT",
 };
 
-static_assert(GGML_GLU_OP_COUNT == 6, "GGML_GLU_OP_COUNT != 6");
+static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
 
 
 static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
@@ -1365,6 +1494,14 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_Q5_1:          wtype = GGML_TYPE_Q5_1;  break;
         case GGML_FTYPE_MOSTLY_Q8_0:          wtype = GGML_TYPE_Q8_0;  break;
         case GGML_FTYPE_MOSTLY_MXFP4:         wtype = GGML_TYPE_MXFP4; break;
+        case GGML_FTYPE_MOSTLY_NVFP4:         wtype = GGML_TYPE_NVFP4; break;
+        case GGML_FTYPE_MOSTLY_NF4:           wtype = GGML_TYPE_NF4;   break;
+        case GGML_FTYPE_MOSTLY_TQ3_0:         wtype = GGML_TYPE_TQ3_0; break;
+        case GGML_FTYPE_MOSTLY_TQ4_0:         wtype = GGML_TYPE_TQ4_0; break;
+        case GGML_FTYPE_MOSTLY_PQ5_0:         wtype = GGML_TYPE_PQ5_0; break;
+        case GGML_FTYPE_MOSTLY_PQ3_0:         wtype = GGML_TYPE_PQ3_0; break;
+        case GGML_FTYPE_MOSTLY_PQ4_0:         wtype = GGML_TYPE_PQ4_0; break;
+        case GGML_FTYPE_MOSTLY_PQ4_1:         wtype = GGML_TYPE_PQ4_1; break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
         case GGML_FTYPE_MOSTLY_Q3_K:          wtype = GGML_TYPE_Q3_K;  break;
         case GGML_FTYPE_MOSTLY_Q4_K:          wtype = GGML_TYPE_Q4_K;  break;
@@ -1980,6 +2117,412 @@ struct ggml_tensor * ggml_add_inplace(
         struct ggml_tensor  * a,
         struct ggml_tensor  * b) {
     return ggml_add_impl(ctx, a, b, true);
+}
+
+// ggml_add_scaled
+
+struct ggml_tensor * ggml_add_scaled(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 scale) {
+    GGML_ASSERT(ggml_are_same_shape(a, b));
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    result->op     = GGML_OP_ADD_SCALED;
+    result->src[0] = a;
+    result->src[1] = b;
+    ggml_set_op_params_f32(result, 0, scale);
+
+    return result;
+}
+
+// ggml_dsa_idx_reduce
+
+struct ggml_tensor * ggml_dsa_idx_reduce(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * w,
+        float                 scale) {
+    GGML_ASSERT(s->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(s) && ggml_is_contiguous(w) && s->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1);
+    GGML_ASSERT(w->ne[0] == s->ne[1] && w->ne[1] == s->ne[2]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s->ne[0], s->ne[2]);
+
+    ggml_set_op_params_f32(result, 0, scale);
+
+    result->op     = GGML_OP_DSA_IDX_REDUCE;
+    result->src[0] = s;
+    result->src[1] = w;
+
+    return result;
+}
+
+// ggml_dsv4_actq
+
+struct ggml_tensor * ggml_dsv4_actq(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   mode,
+        int                   block,
+        bool                  round_scale) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(mode == GGML_DSV4_ACTQ_FP8_E4M3 || mode == GGML_DSV4_ACTQ_FP4_E2M1);
+    GGML_ASSERT(block > 0 && a->ne[0] % block == 0);
+    GGML_ASSERT(a->nb[0] == sizeof(float));
+    GGML_ASSERT(mode == GGML_DSV4_ACTQ_FP8_E4M3 || round_scale); // the fp4 kernel always rounds its scale
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
+
+    ggml_set_op_params_i32(result, 0, mode);
+    ggml_set_op_params_i32(result, 1, block);
+    ggml_set_op_params_i32(result, 2, round_scale ? 1 : 0);
+
+    result->op     = GGML_OP_DSV4_ACTQ;
+    result->src[0] = a;
+
+    return result;
+}
+
+// ggml_dsv4_moe_wsum
+
+struct ggml_tensor * ggml_dsv4_moe_wsum(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[3] == 1 && w->ne[0] == 1 && w->ne[1] == x->ne[1] && w->ne[2] == x->ne[2] && w->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(w));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[2]);
+
+    result->op     = GGML_OP_DSV4_MOE_WSUM;
+    result->src[0] = x;
+    result->src[1] = w;
+
+    return result;
+}
+
+// ggml_dsv4_idx_score
+
+struct ggml_tensor * ggml_dsv4_idx_score(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * mask) {
+    GGML_ASSERT(k->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->ne[3] == 1 && k->ne[2] == 1 && k->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1);
+    GGML_ASSERT(k->ne[0] == q->ne[0] && w->ne[0] == q->ne[1] && w->ne[1] == q->ne[2] && mask->ne[0] == k->ne[1] && mask->ne[1] == q->ne[2]);
+    GGML_ASSERT(k->nb[0] == sizeof(float) && ggml_is_contiguous(q) && ggml_is_contiguous(w) && ggml_is_contiguous(mask));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k->ne[1], q->ne[2]);
+
+    result->op     = GGML_OP_DSV4_IDX_SCORE;
+    result->src[0] = k;
+    result->src[1] = q;
+    result->src[2] = w;
+    result->src[3] = mask;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_dsv4_idx_score_batched(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * slots) {
+    GGML_ASSERT(k->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && mask->type == GGML_TYPE_F32 && slots->type == GGML_TYPE_I32);
+    const int64_t B = q->ne[3], Tq = q->ne[2];
+    GGML_ASSERT(k->ne[3] == 1 && w->ne[3] == 1 && mask->ne[3] == 1 && ggml_nelements(slots) == B && ggml_is_contiguous(slots));
+    GGML_ASSERT(k->ne[0] == q->ne[0] && w->ne[0] == q->ne[1] && w->ne[1] == Tq && w->ne[2] == B && mask->ne[0] == k->ne[1] && mask->ne[1] == Tq && mask->ne[2] == B);
+    GGML_ASSERT(k->nb[0] == sizeof(float) && ggml_is_contiguous(q) && ggml_is_contiguous(w) && ggml_is_contiguous(mask));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k->ne[1], Tq, B);
+
+    result->op     = GGML_OP_DSV4_IDX_SCORE;
+    result->src[0] = k;
+    result->src[1] = q;
+    result->src[2] = w;
+    result->src[3] = mask;
+    result->src[4] = slots;
+
+    return result;
+}
+
+// ggml_dsv4_topk
+
+struct ggml_tensor * ggml_dsv4_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   k) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && a->ne[2] == 1 && a->ne[3] == 1);
+    GGML_ASSERT(k > 0 && k <= a->ne[0] && a->nb[0] == sizeof(float));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, a->ne[1]);
+
+    result->op     = GGML_OP_DSV4_TOPK;
+    result->src[0] = a;
+
+    return result;
+}
+
+// ggml_littlebit_mul_mat
+
+struct ggml_tensor * ggml_littlebit_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * u,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * h,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * l) {
+    const int64_t d_out = u->ne[1];
+    const int64_t d_in  = v->ne[1];
+    const int64_t r     = l->ne[0];
+    GGML_ASSERT(u->type == GGML_TYPE_I8 && v->type == GGML_TYPE_I8);
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(h->type == GGML_TYPE_F16 && g->type == GGML_TYPE_F16 && l->type == GGML_TYPE_F16);
+    GGML_ASSERT(u->ne[0] == (r + 7) / 8 && v->ne[0] == (r + 7) / 8);
+    GGML_ASSERT(x->ne[0] == d_in && x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(h->ne[0] == d_out && g->ne[0] == d_in);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, x->ne[1]);
+
+    result->op     = GGML_OP_LITTLEBIT_MUL_MAT;
+    result->src[0] = u;
+    result->src[1] = x;
+    result->src[2] = v;
+    result->src[3] = h;
+    result->src[4] = g;
+    result->src[5] = l;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_littlebit_mul_mat_res(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * u,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * h,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * l,
+        struct ggml_tensor  * ur,
+        struct ggml_tensor  * vr,
+        struct ggml_tensor  * hr,
+        struct ggml_tensor  * gr,
+        struct ggml_tensor  * lr) {
+    struct ggml_tensor * result = ggml_littlebit_mul_mat(ctx, u, x, v, h, g, l);
+    const int64_t rr = lr->ne[0];
+    GGML_ASSERT(ur->type == GGML_TYPE_I8 && vr->type == GGML_TYPE_I8);
+    GGML_ASSERT(hr->type == GGML_TYPE_F16 && gr->type == GGML_TYPE_F16 && lr->type == GGML_TYPE_F16);
+    GGML_ASSERT(ur->ne[0] == (rr + 7) / 8 && vr->ne[0] == (rr + 7) / 8);
+    GGML_ASSERT(ur->ne[1] == u->ne[1] && vr->ne[1] == v->ne[1]);
+    GGML_ASSERT(hr->ne[0] == h->ne[0] && gr->ne[0] == g->ne[0]);
+
+    result->src[6]  = ur;
+    result->src[7]  = vr;
+    result->src[8]  = hr;
+    result->src[9]  = gr;
+    result->src[10] = lr;
+    return result;
+}
+
+void ggml_littlebit_set_act_bits(struct ggml_tensor * t, int bits) {
+    GGML_ASSERT(t->op == GGML_OP_LITTLEBIT_MUL_MAT);
+    GGML_ASSERT(bits == 16 || bits == 8 || bits == 6 || bits == 4);
+    const int32_t b = bits == 16 ? 0 : bits;
+    memcpy(t->op_params, &b, sizeof(b));
+}
+
+int ggml_littlebit_get_act_bits(const struct ggml_tensor * t) {
+    int32_t b = 0;
+    memcpy(&b, t->op_params, sizeof(b));
+    return b == 0 ? 16 : b;
+}
+
+size_t ggml_littlebit_wsize(int64_t rb, int64_t d_in, int64_t n, int act_bits) {
+    const size_t stride = (size_t) rb * 8;
+    // a[n][stride] F32 + s_t[n] + s_a[n]
+    size_t cur = sizeof(float) * (stride + 2) * (size_t) n;
+    if (act_bits < 16) {
+        cur += (size_t) n * (stride + (size_t) d_in);   // int8 codes: qa[n][stride] + qt[n][d_in]
+    }
+    return cur;
+}
+
+bool ggml_littlebit_act_overflow_ok(int64_t rb, int64_t d_in, int act_bits) {
+    if (act_bits >= 16) {
+        return true;
+    }
+    const int64_t qmax = ((int64_t) 1 << (act_bits - 1)) - 1;
+    const int64_t terms = d_in > rb * 8 ? d_in : rb * 8;
+    return terms * qmax < ((int64_t) 1 << 31);
+}
+
+// ggml_littlebit_mul_mat_id
+
+struct ggml_tensor * ggml_littlebit_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * u,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * h,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * l,
+        struct ggml_tensor  * ids) {
+    const int64_t d_out    = u->ne[1];
+    const int64_t d_in     = v->ne[1];
+    const int64_t r        = l->ne[0];
+    const int64_t n_expert = u->ne[2];
+    GGML_ASSERT(u->type == GGML_TYPE_I8 && v->type == GGML_TYPE_I8);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(h->type == GGML_TYPE_F16 && g->type == GGML_TYPE_F16 && l->type == GGML_TYPE_F16);
+    GGML_ASSERT(u->ne[0] == (r + 7) / 8 && v->ne[0] == (r + 7) / 8);
+    GGML_ASSERT(u->ne[3] == 1 && v->ne[3] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(v->ne[2] == n_expert && h->ne[1] == n_expert && g->ne[1] == n_expert && l->ne[1] == n_expert);
+    GGML_ASSERT(x->ne[0] == d_in && h->ne[0] == d_out && g->ne[0] == d_in);
+    // same shape contract as ggml_mul_mat_id: x is [d_in, n_x, n_tokens] (n_x = 1 or n_used, NOT the token count), ids is [n_used, n_tokens]
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1 && ids->ne[1] == x->ne[2]);
+    GGML_ASSERT(ids->ne[0] % x->ne[1] == 0);
+
+    const int64_t ne[4] = { d_out, ids->ne[0], x->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_LITTLEBIT_MUL_MAT_ID;
+    result->src[0] = u;
+    result->src[1] = x;
+    result->src[2] = v;
+    result->src[3] = h;
+    result->src[4] = g;
+    result->src[5] = l;
+    result->src[6] = ids;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_littlebit_mul_mat_id_res(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * u,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * h,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * l,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * ur,
+        struct ggml_tensor  * vr,
+        struct ggml_tensor  * hr,
+        struct ggml_tensor  * gr,
+        struct ggml_tensor  * lr) {
+    struct ggml_tensor * result = ggml_littlebit_mul_mat_id(ctx, u, x, v, h, g, l, ids);
+    const int64_t rr = lr->ne[0];
+    const int64_t n_expert = u->ne[2];
+    GGML_ASSERT(ur->type == GGML_TYPE_I8 && vr->type == GGML_TYPE_I8);
+    GGML_ASSERT(hr->type == GGML_TYPE_F16 && gr->type == GGML_TYPE_F16 && lr->type == GGML_TYPE_F16);
+    GGML_ASSERT(ur->ne[0] == (rr + 7) / 8 && vr->ne[0] == (rr + 7) / 8);
+    GGML_ASSERT(ur->ne[1] == u->ne[1] && vr->ne[1] == v->ne[1] && ur->ne[3] == 1 && vr->ne[3] == 1);
+    GGML_ASSERT(ur->ne[2] == n_expert && vr->ne[2] == n_expert && hr->ne[1] == n_expert && gr->ne[1] == n_expert && lr->ne[1] == n_expert);
+    GGML_ASSERT(hr->ne[0] == h->ne[0] && gr->ne[0] == g->ne[0]);
+
+    result->src[7]  = ur;
+    result->src[8]  = vr;
+    result->src[9]  = hr;
+    result->src[10] = gr;
+    result->src[11] = lr;
+    return result;
+}
+
+// ggml_dsa_attn
+
+struct ggml_tensor * ggml_dsa_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * qa,
+        struct ggml_tensor  * ckv,
+        struct ggml_tensor  * idx,
+        float                 scale) {
+    GGML_ASSERT(qa->type == GGML_TYPE_F32 && idx->type == GGML_TYPE_I32);
+    GGML_ASSERT(ckv->type == GGML_TYPE_F32 || ckv->type == GGML_TYPE_F16);
+    GGML_ASSERT(qa->ne[3] == 1 && ckv->ne[2] == 1 && ckv->ne[3] == 1 && idx->ne[2] == 1 && idx->ne[3] == 1);
+    GGML_ASSERT(qa->ne[0] == ckv->ne[0] && qa->ne[2] == idx->ne[1]);
+    GGML_ASSERT(qa->nb[0] == sizeof(float) && ckv->nb[0] == ggml_type_size(ckv->type) && idx->nb[0] == sizeof(int32_t));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, qa->ne[0], qa->ne[1], qa->ne[2]);
+
+    ggml_set_op_params_f32(result, 0, scale);
+
+    result->op     = GGML_OP_DSA_ATTN;
+    result->src[0] = qa;
+    result->src[1] = ckv;
+    result->src[2] = idx;
+
+    return result;
+}
+
+// ggml_mhc_pre / ggml_mhc_post
+
+struct ggml_tensor * ggml_mhc_pre(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * z,
+        struct ggml_tensor  * base,
+        struct ggml_tensor  * scale,
+        float                 rms_eps,
+        float                 hc_eps,
+        int                   sinkhorn_iters) {
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc       = x->ne[1];
+    const int64_t n_tokens = x->ne[2];
+    const int64_t m        = (2 + hc) * hc;
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && z->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && x->ne[3] == 1);
+    GGML_ASSERT(z->ne[0] == m && z->ne[1] == n_tokens && z->ne[3] == 1 && z->nb[0] == sizeof(float)); // ne[2] > 1: partial sums (split-K), summed here
+    GGML_ASSERT(ggml_is_contiguous(base) && ggml_nelements(base) == m);
+    GGML_ASSERT(ggml_is_contiguous(scale) && ggml_nelements(scale) == 3);
+    GGML_ASSERT(sinkhorn_iters >= 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (n_embd + m) * n_tokens);
+
+    ggml_set_op_params_f32(result, 0, rms_eps);
+    ggml_set_op_params_f32(result, 1, hc_eps);
+    ggml_set_op_params_i32(result, 2, sinkhorn_iters);
+    ggml_set_op_params_i32(result, 3, (int32_t) hc);
+
+    result->op     = GGML_OP_MHC_PRE;
+    result->src[0] = x;
+    result->src[1] = z;
+    result->src[2] = base;
+    result->src[3] = scale;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_mhc_post(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * w) {
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc       = x->ne[1];
+    const int64_t n_tokens = x->ne[2];
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && x->ne[3] == 1);
+    GGML_ASSERT(a->ne[0] == n_embd && a->ne[1] == n_tokens && a->ne[2] == 1 && a->ne[3] == 1 && a->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_is_contiguous(w) && ggml_nelements(w) == (n_embd + (2 + hc) * hc) * n_tokens);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+
+    result->op     = GGML_OP_MHC_POST;
+    result->src[0] = x;
+    result->src[1] = a;
+    result->src[2] = w;
+
+    return result;
 }
 
 // ggml_add_cast
@@ -2768,6 +3311,21 @@ struct ggml_tensor * ggml_silu_back(
     return result;
 }
 
+// ggml_gelu_back
+
+struct ggml_tensor * ggml_gelu_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b) {
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    result->op     = GGML_OP_GELU_BACK;
+    result->src[0] = a;
+    result->src[1] = b;
+
+    return result;
+}
+
 // ggml hardswish
 
 struct ggml_tensor * ggml_hardswish(
@@ -2867,6 +3425,34 @@ struct ggml_tensor * ggml_round_inplace(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {
     return ggml_unary_inplace(ctx, a, GGML_UNARY_OP_ROUND);
+}
+
+// ggml_sign_ste / ggml_sign_ste_ex
+
+struct ggml_tensor * ggml_sign_ste_ex(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        float                 k,
+        float                 noise_scale,
+        uint32_t              seed,
+        float                 trust_radius) {
+    GGML_ASSERT(k > 0.0f);
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+    ggml_set_op_params_i32(result, 0, (int32_t) GGML_UNARY_OP_SIGN_STE);
+    ggml_set_op_params_f32(result, 1, k);
+    ggml_set_op_params_f32(result, 2, noise_scale > 0.0f ? noise_scale : 0.0f);
+    ggml_set_op_params_i32(result, 3, (int32_t) seed);
+    ggml_set_op_params_f32(result, 4, trust_radius > 0.0f ? trust_radius : 0.0f);
+    result->op     = GGML_OP_UNARY;
+    result->src[0] = a;
+    return result;
+}
+
+struct ggml_tensor * ggml_sign_ste(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        float                 k) {
+    return ggml_sign_ste_ex(ctx, a, k, 0.0f, 0u, 0.0f);
 }
 
 //ggml_trunc
@@ -3017,6 +3603,73 @@ struct ggml_tensor * ggml_swiglu_oai(
     return result;
 }
 
+struct ggml_tensor * ggml_swiglu_limit(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 limit) {
+    struct ggml_tensor * result = ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SWIGLU_LIMIT, false);
+    ggml_set_op_params_f32(result, 3, limit); // same slot as swiglu_oai's limit
+
+    return result;
+}
+
+// ggml_glu_back
+
+struct ggml_tensor * ggml_glu_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * grad,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * up,
+        enum ggml_glu_op      glu_op,
+        int32_t               grad_target) {
+    GGML_ASSERT(ggml_are_same_shape(grad, gate));
+    GGML_ASSERT(ggml_are_same_shape(grad, up));
+    GGML_ASSERT(grad_target == 0 || grad_target == 1);
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, gate);
+
+    result->op     = GGML_OP_GLU_BACK;
+    result->src[0] = grad;
+    result->src[1] = gate;
+    result->src[2] = up;
+
+    int32_t params[2] = { (int32_t) glu_op, grad_target };
+    memcpy(result->op_params, params, sizeof(params));
+
+    return result;
+}
+
+// ggml_mul_mat_lora
+
+struct ggml_tensor * ggml_mul_mat_lora(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 scale) {
+    // W: [hidden_in, hidden_out], X: [hidden_in, seq_len]
+    // A: [hidden_in, rank], B: [rank, hidden_out]
+    GGML_ASSERT(w->ne[0] == x->ne[0]);   // hidden_in
+    GGML_ASSERT(w->ne[0] == a->ne[0]);   // hidden_in
+    GGML_ASSERT(a->ne[1] == b->ne[0]);   // rank
+    GGML_ASSERT(w->ne[1] == b->ne[1]);   // hidden_out
+
+    // Output shape matches ggml_mul_mat(W, X): [hidden_out, seq_len]
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[1], x->ne[1]);
+
+    result->op     = GGML_OP_MUL_MAT_LORA;
+    result->src[0] = w;
+    result->src[1] = x;
+    result->src[2] = a;
+    result->src[3] = b;
+
+    ggml_set_op_params_f32(result, 0, scale);
+
+    return result;
+}
+
 // ggml_norm
 
 static struct ggml_tensor * ggml_norm_impl(
@@ -3046,6 +3699,24 @@ struct ggml_tensor * ggml_norm_inplace(
         struct ggml_tensor  * a,
         float                 eps) {
     return ggml_norm_impl(ctx, a, eps, true);
+}
+
+// ggml_norm_back
+
+struct ggml_tensor * ggml_norm_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 eps) {
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    ggml_set_op_params(result, &eps, sizeof(eps));
+
+    result->op     = GGML_OP_NORM_BACK;
+    result->src[0] = a;
+    result->src[1] = b;
+
+    return result;
 }
 
 // ggml_rms_norm
@@ -3163,6 +3834,24 @@ struct ggml_tensor * ggml_l2_norm_inplace(
     return ggml_l2_norm_impl(ctx, a, eps, true);
 }
 
+// ggml_l2_norm_back
+
+struct ggml_tensor * ggml_l2_norm_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 eps) {
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    ggml_set_op_params(result, &eps, sizeof(eps));
+
+    result->op     = GGML_OP_L2_NORM_BACK;
+    result->src[0] = a;
+    result->src[1] = b;
+
+    return result;
+}
+
 // ggml_mul_mat
 
 static inline bool ggml_can_mul_mat(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
@@ -3178,7 +3867,6 @@ struct ggml_tensor * ggml_mul_mat(
         struct ggml_tensor  * a,
         struct ggml_tensor  * b) {
     GGML_ASSERT(ggml_can_mul_mat(a, b));
-    GGML_ASSERT(!ggml_is_transposed(a));
 
     const int64_t ne[4] = { a->ne[1], b->ne[1], b->ne[2], b->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
@@ -3198,6 +3886,18 @@ void ggml_mul_mat_set_prec(
     const int32_t prec_i32 = (int32_t) prec;
 
     ggml_set_op_params_i32(a, 0, prec_i32);
+}
+
+void ggml_mul_mat_set_exact(
+        struct ggml_tensor * a,
+        bool                 exact) {
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT || a->op == GGML_OP_MUL_MAT_ID || a->op == GGML_OP_MUL_MAT_LORA);   // MUL_MAT_LORA keeps its scale in op_params[0], so slot 1 is free
+
+    ggml_set_op_params_i32(a, 1, exact ? 1 : 0);
+}
+
+bool ggml_mul_mat_get_exact(const struct ggml_tensor * a) {
+    return (a->op == GGML_OP_MUL_MAT || a->op == GGML_OP_MUL_MAT_ID || a->op == GGML_OP_MUL_MAT_LORA) && ggml_get_op_params_i32(a, 1) != 0;
 }
 
 // ggml_mul_mat_id
@@ -3264,6 +3964,80 @@ struct ggml_tensor * ggml_out_prod(
     result->op     = GGML_OP_OUT_PROD;
     result->src[0] = a;
     result->src[1] = b;
+
+    return result;
+}
+
+// ggml_mul_mat_id_back_w
+
+struct ggml_tensor * ggml_mul_mat_id_back_w(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * grad,
+        struct ggml_tensor  * ids,
+        int64_t               n_experts) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(b->ne[3] == 1 && grad->ne[3] == 1);
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == b->ne[2]);          // one expert list per token
+    GGML_ASSERT(grad->ne[1] == ids->ne[0]);       // one grad column per used expert
+    GGML_ASSERT(grad->ne[2] == ids->ne[1]);
+    GGML_ASSERT(ids->ne[0] % b->ne[1] == 0);      // src1 broadcast over the used experts
+    GGML_ASSERT(n_experts > 0);
+    GGML_ASSERT(b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16 || b->type == GGML_TYPE_BF16);
+    GGML_ASSERT(grad->type == GGML_TYPE_F32 || grad->type == GGML_TYPE_F16 || grad->type == GGML_TYPE_BF16);
+
+    const int64_t ne[4] = { b->ne[0], grad->ne[0], n_experts, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_MUL_MAT_ID_BACK_W;
+    result->src[0] = b;
+    result->src[1] = grad;
+    result->src[2] = ids;
+
+    return result;
+}
+
+// ggml_mul_mat_id_back_x
+
+// Types the new op is implemented for on every backend that advertises it (CPU, CUDA, Vulkan). Other types keep the
+// materialising path in ggml_compute_backward.
+bool ggml_mul_mat_id_back_x_supported_type(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct ggml_tensor * ggml_mul_mat_id_back_x(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * grad,
+        struct ggml_tensor  * ids,
+        int64_t               n_b_used) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_mul_mat_id_back_x_supported_type(w->type));
+    GGML_ASSERT(w->ne[3] == 1 && grad->ne[3] == 1);
+    GGML_ASSERT(!ggml_is_transposed(w));
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(w->ne[1] == grad->ne[0]);         // rows of one expert = forward output rows
+    GGML_ASSERT(grad->ne[1] == ids->ne[0]);       // one grad column per used expert
+    GGML_ASSERT(grad->ne[2] == ids->ne[1]);       // one expert list per token
+    GGML_ASSERT(n_b_used > 0 && ids->ne[0] % n_b_used == 0);
+    GGML_ASSERT(grad->type == GGML_TYPE_F32 || grad->type == GGML_TYPE_F16 || grad->type == GGML_TYPE_BF16);
+
+    const int64_t ne[4] = { w->ne[0], n_b_used, grad->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_MUL_MAT_ID_BACK_X;
+    result->src[0] = w;
+    result->src[1] = grad;
+    result->src[2] = ids;
 
     return result;
 }
@@ -4310,6 +5084,35 @@ struct ggml_tensor * ggml_rope_multi_back(
     result->op = GGML_OP_ROPE_BACK;
     return result;
 }
+// ggml_fwht
+
+struct ggml_tensor * ggml_fwht(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a) {
+    return ggml_fwht_block(ctx, a, 0); // 0 = auto (largest power-of-2 factor)
+}
+
+struct ggml_tensor * ggml_fwht_block(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   block_size) {
+    GGML_ASSERT(a->ne[0] % 32 == 0);
+    if (block_size > 0) {
+        GGML_ASSERT(a->ne[0] % block_size == 0);
+        GGML_ASSERT((block_size & (block_size - 1)) == 0); // power of 2
+    }
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    int32_t params[] = { block_size };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_FWHT;
+    result->src[0] = a;
+
+    return result;
+}
+
 // ggml_clamp
 
 struct ggml_tensor * ggml_clamp(
@@ -4317,8 +5120,7 @@ struct ggml_tensor * ggml_clamp(
         struct ggml_tensor  * a,
         float                 min,
         float                 max) {
-    // TODO: when implement backward, fix this:
-    struct ggml_tensor * result = ggml_view_tensor(ctx, a);
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
 
     float params[] = { min, max };
     ggml_set_op_params(result, params, sizeof(params));
@@ -5217,11 +6019,35 @@ struct ggml_tensor * ggml_top_k(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         int                   k) {
-    GGML_ASSERT(a->ne[0] >= k);
+    GGML_ASSERT(k > 0);
+    // Note: a->ne[0] may be < k during warmup / graph reservation when the
+    // KV cache is small. The compute functions handle this by returning
+    // min(k, ne[0]) valid indices and padding the rest with -1 (sentinel).
 
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, k, a->ne[1], a->ne[2], a->ne[3]);
 
     result->op     = GGML_OP_TOP_K;
+    result->src[0] = a;
+
+    return result;
+}
+
+// ggml_top_k_mask_inplace
+
+struct ggml_tensor * ggml_top_k_mask_inplace(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   k) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(k > 0);
+    // Note: a->ne[0] may be < k during warmup / graph reservation when the KV
+    // cache is small. The compute functions handle k >= ne[0] as a no-op.
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, a);
+
+    ggml_set_op_params_i32(result, 0, k);
+
+    result->op     = GGML_OP_TOP_K_MASK;
     result->src[0] = a;
 
     return result;
@@ -5329,24 +6155,122 @@ void ggml_flash_attn_ext_add_sinks(
     a->src[4] = sinks;
 }
 
+// ggml_sparse_attn
+
+struct ggml_tensor * ggml_sparse_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * indices,
+        struct ggml_tensor  * mask,
+        float                 scale) {
+    // q:       [D_k, n_tokens, n_head,    n_stream]  F32
+    // k:       [D_k, n_kv,     n_head_kv, n_stream]  F32, F16, or Q4_0
+    // v:       [D_v, n_kv,     n_head_kv, n_stream]  same type as k
+    // indices: [K,   n_tokens, n_head,    n_stream]  I32
+    // mask:    [n_kv, n_tokens, 1,        n_stream]  F32 or F16 (optional)
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(indices->type == GGML_TYPE_I32);
+    GGML_ASSERT(k->type == v->type);
+    GGML_ASSERT(k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q4_0);
+
+    GGML_ASSERT(q->ne[0] == k->ne[0]);       // D_k match
+    GGML_ASSERT(q->ne[3] == k->ne[3]);       // n_stream match
+    GGML_ASSERT(k->ne[1] == v->ne[1]);       // n_kv match
+    GGML_ASSERT(k->ne[2] == v->ne[2]);       // n_head_kv match
+    GGML_ASSERT(k->ne[3] == v->ne[3]);       // n_stream match
+
+    GGML_ASSERT(indices->ne[1] == q->ne[1]); // n_tokens match
+    GGML_ASSERT(indices->ne[2] == q->ne[2]); // n_head match
+    GGML_ASSERT(indices->ne[3] == q->ne[3]); // n_stream match
+
+    // GQA: n_head must be divisible by n_head_kv
+    GGML_ASSERT(q->ne[2] % k->ne[2] == 0);
+
+    if (mask) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_F16);
+        GGML_ASSERT(mask->ne[0] == k->ne[1]);       // n_kv match
+        GGML_ASSERT(mask->ne[1] == q->ne[1]);       // n_tokens match
+        // mask->ne[2] may be 1 (broadcast across heads)
+        GGML_ASSERT(mask->ne[2] == 1);
+        GGML_ASSERT(mask->ne[3] == q->ne[3]);       // n_stream match
+    }
+
+    // output: [D_v, n_tokens, n_head, n_stream]
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32,
+        v->ne[0], q->ne[1], q->ne[2], q->ne[3]);
+
+    ggml_set_op_params(result, &scale, sizeof(scale));
+
+    result->op     = GGML_OP_SPARSE_ATTN;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = indices;
+    result->src[4] = mask;  // optional
+
+    return result;
+}
+
+// ggml_sketch_topk
+
+struct ggml_tensor * ggml_sketch_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * sk,
+        struct ggml_tensor  * sq,
+        struct ggml_tensor  * mask,
+        int                   k) {
+    // sk:   [d_sketch, n_kv,     n_head_kv, n_stream]  F32
+    // sq:   [d_sketch, n_tokens, n_head,    n_stream]  F32
+    // mask: [n_kv,     n_tokens, 1,         n_stream]  F32 or F16 (optional)
+    GGML_ASSERT(sk->type == GGML_TYPE_F32);
+    GGML_ASSERT(sq->type == GGML_TYPE_F32);
+
+    GGML_ASSERT(sk->ne[0] == sq->ne[0]);  // d_sketch must match
+    GGML_ASSERT(sk->ne[3] == sq->ne[3]);  // n_stream must match
+    GGML_ASSERT(sq->ne[2] % sk->ne[2] == 0);  // GQA: n_head divisible by n_head_kv
+
+    if (mask) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_F16);
+        GGML_ASSERT(mask->ne[0] == sk->ne[1]);   // n_kv match
+        GGML_ASSERT(mask->ne[1] == sq->ne[1]);   // n_tokens match
+        GGML_ASSERT(mask->ne[2] == 1);
+        GGML_ASSERT(mask->ne[3] == sq->ne[3]);   // n_stream match
+    }
+
+    GGML_ASSERT(k > 0);
+
+    // Output: [k, n_tokens, n_head, n_stream] I32
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32,
+        k, sq->ne[1], sq->ne[2], sq->ne[3]);
+
+    ggml_set_op_params_i32(result, 0, k);
+
+    result->op     = GGML_OP_SKETCH_TOPK;
+    result->src[0] = sk;
+    result->src[1] = sq;
+    result->src[2] = mask;  // optional
+
+    return result;
+}
+
 // ggml_flash_attn_back
 
-struct ggml_tensor * ggml_flash_attn_back(
+struct ggml_tensor * ggml_flash_attn_ext_back(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
         struct ggml_tensor  * v,
         struct ggml_tensor  * d,
-        bool                  masked) {
-    GGML_ABORT("TODO: adapt to ggml_flash_attn_ext() changes");
-
-    GGML_ASSERT(ggml_can_mul_mat(k, q));
-    // TODO: check if vT can be multiplied by (k*qT)
-
-    // d shape [D,N,ne2,ne3]
-    // q shape [D,N,ne2,ne3]
-    // k shape [D,M,kvne2,ne3]
-    // v shape [M,D,kvne2,ne3]
+        struct ggml_tensor  * mask,
+        float                 scale,
+        float                 max_bias,
+        float                 logit_softcap) {
+    // q shape [D, N, ne2, ne3]       (D=head_dim, N=seq_q, ne2=n_heads, ne3=batch)
+    // k shape [D, M, kvne2, ne3]     (M=seq_kv, kvne2=n_heads_kv)
+    // v shape [D, M, kvne2, ne3]     (same layout as K, NOT transposed)
+    // d shape [D, ne2, N, ne3]       (permuted output gradient: [D, n_heads, seq_q, batch])
 
     const int64_t     D = q->ne[0];
     const int64_t     N = q->ne[1];
@@ -5356,46 +6280,54 @@ struct ggml_tensor * ggml_flash_attn_back(
     const int64_t kvne2 = k->ne[2];
 
     GGML_ASSERT(k->ne[0] == D);
-    GGML_ASSERT(v->ne[0] == M);
-    GGML_ASSERT(v->ne[1] == D);
+    GGML_ASSERT(v->ne[0] == D);   // V has same layout as K (not transposed)
+    GGML_ASSERT(v->ne[1] == M);
     GGML_ASSERT(d->ne[0] == D);
-    GGML_ASSERT(d->ne[1] == N);
+    GGML_ASSERT(d->ne[1] == ne2); // permuted: n_heads
+    GGML_ASSERT(d->ne[2] == N);   // permuted: seq_q
     GGML_ASSERT(k->ne[2] == kvne2);
     GGML_ASSERT(k->ne[3] == ne3);
     GGML_ASSERT(v->ne[2] == kvne2);
     GGML_ASSERT(v->ne[3] == ne3);
-    GGML_ASSERT(d->ne[2] == ne2);
     GGML_ASSERT(d->ne[3] == ne3);
 
-    GGML_ASSERT(ne2 % kvne2 == 0);
+    GGML_ASSERT(ne2 % kvne2 == 0); // GQA: n_heads divisible by n_heads_kv
 
-    // store gradients of q, k and v as continuous tensors concatenated in result.
-    // note: v and gradv are actually transposed, i.e. v->ne[0] != D.
+    if (mask) {
+        GGML_ASSERT(ggml_is_contiguous(mask));
+        GGML_ASSERT(mask->ne[0] >= M);   // mask covers full KV seq
+        GGML_ASSERT(mask->ne[1] >= N);   // mask covers full Q seq
+    }
+
+    if (max_bias > 0.0f) {
+        GGML_ASSERT(mask);
+    }
+
+    // store gradients of q, k and v as continuous tensors concatenated in result
     const int64_t elem_q = ggml_nelements(q);
     const int64_t elem_k = ggml_nelements(k);
     const int64_t elem_v = ggml_nelements(v);
 
-    enum ggml_type result_type = GGML_TYPE_F32;
-    GGML_ASSERT(ggml_blck_size(result_type) == 1);
-    const size_t tsize = ggml_type_size(result_type);
+    const size_t tsize = ggml_type_size(GGML_TYPE_F32);
 
     const size_t offs_q = 0;
     const size_t offs_k = offs_q + GGML_PAD(elem_q * tsize, GGML_MEM_ALIGN);
     const size_t offs_v = offs_k + GGML_PAD(elem_k * tsize, GGML_MEM_ALIGN);
     const size_t end    = offs_v + GGML_PAD(elem_v * tsize, GGML_MEM_ALIGN);
 
-    const size_t nelements = (end + tsize - 1)/tsize;
+    const size_t nelements = (end + tsize - 1) / tsize;
 
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nelements);
 
-    int32_t masked_i = masked ? 1 : 0;
-    ggml_set_op_params(result, &masked_i, sizeof(masked_i));
+    float params[] = { scale, max_bias, logit_softcap };
+    ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_FLASH_ATTN_BACK;
     result->src[0] = q;
     result->src[1] = k;
     result->src[2] = v;
     result->src[3] = d;
+    result->src[4] = mask;
 
     return result;
 }
@@ -5424,6 +6356,47 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+
+    return result;
+}
+
+// ggml_ssm_conv_back
+
+struct ggml_tensor * ggml_ssm_conv_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * grad,
+        struct ggml_tensor  * sx,
+        struct ggml_tensor  * c) {
+    GGML_ASSERT(ggml_is_3d(grad));  // [d_inner, n_t, n_s]
+    GGML_ASSERT(ggml_is_3d(sx));    // [ncs, d_inner, n_s]
+    GGML_ASSERT(ggml_is_matrix(c)); // [d_conv, d_inner]
+
+    const int64_t d_conv  = c->ne[0];
+    const int64_t d_inner = c->ne[1];
+    const int64_t ncs     = sx->ne[0]; // d_conv - 1 + n_t
+    const int64_t n_s     = sx->ne[2];
+
+    GGML_ASSERT(grad->ne[0] == d_inner);
+    GGML_ASSERT(sx->ne[1]   == d_inner);
+    GGML_ASSERT(ncs == d_conv - 1 + grad->ne[1]);
+
+    // Output: packed [d_sx, d_c]
+    // d_sx has same shape as sx: [ncs, d_inner, n_s]
+    // d_c has same shape as c:   [d_conv, d_inner]
+    // total elements = ncs*d_inner*n_s + d_conv*d_inner
+    const int64_t sx_elems = ncs * d_inner * n_s;
+    const int64_t c_elems  = d_conv * d_inner;
+    const int64_t sx_bytes = sx_elems * sizeof(float);
+    const int64_t c_bytes  = c_elems  * sizeof(float);
+    const int64_t total_bytes = GGML_PAD(sx_bytes, GGML_MEM_ALIGN) + c_bytes;
+    const int64_t total_elems = total_bytes / sizeof(float);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, total_elems);
+
+    result->op     = GGML_OP_SSM_CONV_BACK;
+    result->src[0] = grad;
+    result->src[1] = sx;
+    result->src[2] = c;
 
     return result;
 }
@@ -5489,6 +6462,120 @@ struct ggml_tensor * ggml_ssm_scan(
     result->src[4] = B;
     result->src[5] = C;
     result->src[6] = ids;
+
+    return result;
+}
+
+// ggml_kda_step
+
+struct ggml_tensor * ggml_kda_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gk,
+        struct ggml_tensor  * beta,
+        float                 eps,
+        float                 scale) {
+    GGML_ASSERT(s->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 &&
+                v->type == GGML_TYPE_F32 && gk->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(s) && ggml_is_contiguous(gk) && ggml_is_contiguous(beta));
+    GGML_ASSERT(q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float));
+
+    const int64_t S_v = s->ne[0];
+    const int64_t S_k = s->ne[1];
+    const int64_t H   = s->ne[2];
+    const int64_t B   = s->ne[3];
+
+    GGML_ASSERT(q->ne[0] == S_k && q->ne[1] == H && q->ne[2] == 1 && q->ne[3] == B);
+    GGML_ASSERT(k->ne[0] == S_k && k->ne[1] == H && k->ne[2] == 1 && k->ne[3] == B);
+    GGML_ASSERT(v->ne[0] == S_v && v->ne[1] == H && v->ne[2] == 1 && v->ne[3] == B);
+    GGML_ASSERT(gk->ne[0] == S_k && gk->ne[1] == H && gk->ne[2] == 1 && gk->ne[3] == B);
+    GGML_ASSERT(beta->ne[0] == H && beta->ne[1] == 1 && beta->ne[2] == 1 && beta->ne[3] == B);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S_v*H*B + S_v*S_k*H*B);
+
+    float params[4] = { eps, scale, 0.0f, 0.0f }; // [2] = gate lower bound, [3] = 1 when the gate is folded in (src[6] = dt, src[7] = a)
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_KDA_STEP;
+    result->src[0] = s;
+    result->src[1] = q;
+    result->src[2] = k;
+    result->src[3] = v;
+    result->src[4] = gk;
+    result->src[5] = beta;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_kda_step_gated(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gk_raw,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * dt,
+        struct ggml_tensor  * a,
+        float                 eps,
+        float                 scale,
+        float                 lower_bound) {
+    GGML_ASSERT(dt->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && ggml_is_contiguous(dt) && ggml_is_contiguous(a));
+    GGML_ASSERT(ggml_nelements(dt) == gk_raw->ne[0]*gk_raw->ne[1] && ggml_nelements(a) == gk_raw->ne[1]);
+
+    struct ggml_tensor * result = ggml_kda_step(ctx, s, q, k, v, gk_raw, beta, eps, scale);
+    ggml_set_op_params_f32(result, 2, lower_bound);
+    ggml_set_op_params_f32(result, 3, 1.0f);
+    result->src[6] = dt;
+    result->src[7] = a;
+
+    return result;
+}
+
+// ggml_kda_conv
+
+struct ggml_tensor * ggml_kda_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * xq,
+        struct ggml_tensor  * xk,
+        struct ggml_tensor  * xv,
+        struct ggml_tensor  * wq,
+        struct ggml_tensor  * wk,
+        struct ggml_tensor  * wv,
+        int                   n_snap) {
+    struct ggml_tensor * xs[3] = { xq, xk, xv };
+    struct ggml_tensor * ws[3] = { wq, wk, wv };
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && ggml_is_contiguous(state));
+
+    const int64_t d_conv  = wq->ne[0];
+    const int64_t d_inner = wq->ne[1];
+    const int64_t n_seqs  = state->ne[1];
+    const int64_t n_tok   = xq->ne[1];
+    GGML_ASSERT(d_conv >= 2);
+    GGML_ASSERT(state->ne[0] == 3*(d_conv - 1)*d_inner);
+    GGML_ASSERT(n_tok % n_seqs == 0);
+    GGML_ASSERT(n_snap >= 0 && (n_snap == 0 || (n_seqs == 1 && n_snap < n_tok)));
+    for (int i = 0; i < 3; ++i) {
+        GGML_ASSERT(xs[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(xs[i]) && xs[i]->ne[0] == d_inner && xs[i]->ne[1] == n_tok);
+        GGML_ASSERT(ws[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(ws[i]) && ws[i]->ne[0] == d_conv && ws[i]->ne[1] == d_inner);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3*d_inner*n_tok + state->ne[0]*n_seqs + (int64_t) n_snap*state->ne[0]);
+
+    ggml_set_op_params_i32(result, 0, n_snap);
+
+    result->op     = GGML_OP_KDA_CONV;
+    result->src[0] = state;
+    result->src[1] = xq;
+    result->src[2] = xk;
+    result->src[3] = xv;
+    result->src[4] = wq;
+    result->src[5] = wk;
+    result->src[6] = wv;
 
     return result;
 }
@@ -5749,7 +6836,12 @@ static struct ggml_tensor * ggml_unary_impl(
         struct ggml_tensor  * a,
         enum ggml_unary_op    op,
         bool                  inplace) {
-    GGML_ASSERT(ggml_is_contiguous_1(a));
+    // Unary compute kernels require contiguous rows (ggml_vec_*_f32).
+    // Auto-insert ggml_cont when needed (e.g. backward pass intermediate tensors).
+    if (!ggml_is_contiguous_rows(a)) {
+        GGML_ASSERT(!inplace && "cannot apply unary op inplace on non-row-contiguous tensor");
+        a = ggml_cont(ctx, a);
+    }
 
     struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
 
@@ -5951,6 +7043,43 @@ struct ggml_tensor * ggml_custom_4d(
     return result;
 }
 
+// ---- backward registry of custom ops ----------------------------------------------------------------------------------------------------
+// fixed table, written under the critical section (registration happens at start-up of a component, lookups happen while a backward graph is built)
+#define GGML_CUSTOM_BACKWARD_MAX 32
+static struct { ggml_custom_op_t fun; ggml_custom_backward_t bwd; } g_custom_backward[GGML_CUSTOM_BACKWARD_MAX];
+
+void ggml_custom_op_register_backward(ggml_custom_op_t fun, ggml_custom_backward_t bwd) {
+    GGML_ASSERT(fun && bwd);
+    ggml_critical_section_start();
+    int i = 0;
+    for (; i < GGML_CUSTOM_BACKWARD_MAX && g_custom_backward[i].fun; ++i) {
+        if (g_custom_backward[i].fun == fun) {
+            GGML_ASSERT(g_custom_backward[i].bwd == bwd && "a different backward is already registered for this custom op");
+            ggml_critical_section_end();
+            return;
+        }
+    }
+    GGML_ASSERT(i < GGML_CUSTOM_BACKWARD_MAX && "too many custom op backward registrations");
+    g_custom_backward[i].fun = fun;
+    g_custom_backward[i].bwd = bwd;
+    ggml_critical_section_end();
+}
+
+static ggml_custom_backward_t ggml_custom_op_backward_of(const struct ggml_tensor * node) {
+    struct ggml_custom_op_params params;
+    memcpy(&params, node->op_params, sizeof(params));
+    ggml_custom_backward_t res = NULL;
+    ggml_critical_section_start();
+    for (int i = 0; i < GGML_CUSTOM_BACKWARD_MAX && g_custom_backward[i].fun; ++i) {
+        if (g_custom_backward[i].fun == params.fun) {
+            res = g_custom_backward[i].bwd;
+            break;
+        }
+    }
+    ggml_critical_section_end();
+    return res;
+}
+
 struct ggml_tensor * ggml_custom_inplace(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
@@ -6016,6 +7145,72 @@ struct ggml_tensor * ggml_cross_entropy_loss_back(
     return result;
 }
 
+// ggml_cross_entropy_loss_chunked
+
+struct ggml_tensor * ggml_cross_entropy_loss_chunked(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * hidden_states,
+        struct ggml_tensor  * lm_head_weight,
+        struct ggml_tensor  * labels,
+        int32_t               chunk_size) {
+    // hidden_states: [hidden_dim, seq_len]
+    // lm_head_weight: [hidden_dim, vocab_size]
+    // labels: [seq_len] int32 sparse labels
+    GGML_ASSERT(hidden_states->ne[0] == lm_head_weight->ne[0]); // hidden_dim must match
+    GGML_ASSERT(labels->type == GGML_TYPE_I32);
+    GGML_ASSERT(labels->ne[0] == hidden_states->ne[1]); // seq_len must match
+    GGML_ASSERT(chunk_size > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+
+    result->op     = GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED;
+    result->src[0] = hidden_states;
+    result->src[1] = lm_head_weight;
+    result->src[2] = labels;
+
+    int32_t params[2] = { chunk_size, 0 };
+    memcpy(result->op_params, params, sizeof(params));
+
+    return result;
+}
+
+// ggml_cross_entropy_loss_chunked_back
+
+struct ggml_tensor * ggml_cross_entropy_loss_chunked_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * grad,
+        struct ggml_tensor  * hidden_states,
+        struct ggml_tensor  * lm_head_weight,
+        struct ggml_tensor  * labels,
+        int32_t               chunk_size,
+        int32_t               grad_target) {
+    GGML_ASSERT(ggml_is_scalar(grad));
+    GGML_ASSERT(hidden_states->ne[0] == lm_head_weight->ne[0]);
+    GGML_ASSERT(labels->type == GGML_TYPE_I32);
+    GGML_ASSERT(chunk_size > 0);
+    GGML_ASSERT(grad_target == 0 || grad_target == 1);
+
+    struct ggml_tensor * result;
+    if (grad_target == 0) {
+        // d_hidden_states: same shape as hidden_states [hidden_dim, seq_len]
+        result = ggml_dup_tensor(ctx, hidden_states);
+    } else {
+        // d_lm_head_weight: same shape as lm_head_weight [hidden_dim, vocab_size]
+        result = ggml_dup_tensor(ctx, lm_head_weight);
+    }
+
+    result->op     = GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED_BACK;
+    result->src[0] = grad;
+    result->src[1] = hidden_states;
+    result->src[2] = lm_head_weight;
+    result->src[3] = labels;
+
+    int32_t params[2] = { chunk_size, grad_target };
+    memcpy(result->op_params, params, sizeof(params));
+
+    return result;
+}
+
 // opt_step_adamw
 
 struct ggml_tensor * ggml_opt_step_adamw(
@@ -6041,6 +7236,104 @@ struct ggml_tensor * ggml_opt_step_adamw(
     result->src[3] = v;
     result->src[4] = adamw_params;
 
+    return result;
+}
+
+// opt_step_ex
+
+int ggml_opt_step_ex_state_layout(int rule, const int64_t ne[4], int block, enum ggml_type types[4], int64_t n[4]) {
+    const int64_t numel = ne[0]*ne[1]*ne[2]*ne[3];
+    const int64_t R = ne[1], C = ne[0], L = ne[2]*ne[3];
+    for (int i = 0; i < 4; ++i) { types[i] = GGML_TYPE_F32; n[i] = 0; }
+    switch (rule) {
+        case GGML_OPT_STEP_RULE_ADAMW:     n[0] = numel; n[1] = numel; return 2;
+        case GGML_OPT_STEP_RULE_SGDM:
+        case GGML_OPT_STEP_RULE_LION:      n[0] = numel; return 1;
+        case GGML_OPT_STEP_RULE_ADAFACTOR: n[0] = L*R; n[1] = L*C; n[2] = L*(R + 2); return 3;
+        case GGML_OPT_STEP_RULE_MEQMUON:   n[0] = numel; return 1;
+        case GGML_OPT_STEP_RULE_NORMUON:   n[0] = numel; n[1] = L*R; return 2;
+        case GGML_OPT_STEP_RULE_RESQADAM: {
+            const int64_t r = ggml_opt_resqadam_eff_rank(R, C, block);
+            types[0] = GGML_TYPE_BF16; n[0] = numel;      // dense momentum M_t in BF16 (2 B/param)
+            n[1] = L*R*r;                                 // left singular basis U_t [L, R, r]
+            n[2] = L*C*r;                                 // right singular basis V_t [L, C, r]
+            n[3] = 2*L*r*r;                               // projected Adam moments [m_sub, v_sub]
+            return 4;
+        }
+        case GGML_OPT_STEP_RULE_ADAMW8BIT: {
+            const int64_t nb = (numel + block - 1)/block;
+            types[0] = GGML_TYPE_I8; n[0] = nb*block;
+            n[1] = nb;
+            types[2] = GGML_TYPE_I8; n[2] = nb*block;   // holds uint8 codes
+            n[3] = nb;
+            return 4;
+        }
+        case GGML_OPT_STEP_RULE_ADAMW4BIT: {
+            const int64_t nb = (numel + block - 1)/block;
+            types[0] = GGML_TYPE_I8; n[0] = (nb*block)/2; // packed 4-bit NF4 codes (2 per byte)
+            n[1] = nb;
+            types[2] = GGML_TYPE_I8; n[2] = (nb*block)/2; // packed 4-bit ZIP-SR v codes (2 per byte)
+            n[3] = nb;
+            return 4;
+        }
+        case GGML_OPT_STEP_RULE_LION8BIT: {
+            const int64_t nb = (numel + block - 1)/block;
+            types[0] = GGML_TYPE_I8; n[0] = nb*block;
+            n[1] = nb;
+            return 2;
+        }
+        case GGML_OPT_STEP_RULE_LION4BIT: {
+            const int64_t nb = (numel + block - 1)/block;
+            types[0] = GGML_TYPE_I8; n[0] = (nb*block)/2; // packed 4-bit NF4 codes (2 per byte)
+            n[1] = nb;
+            return 2;
+        }
+    }
+    return 0;
+}
+
+struct ggml_tensor * ggml_opt_step_ex(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * grad,
+        struct ggml_tensor  * pars,
+        struct ggml_tensor  * master,
+        struct ggml_tensor  * state0,
+        struct ggml_tensor  * state1,
+        struct ggml_tensor  * state2,
+        struct ggml_tensor  * state3,
+        int                   rule,
+        int                   round,
+        uint32_t              seed,
+        uint32_t              salt,
+        int64_t               elem_offset,
+        int                   block) {
+    GGML_ASSERT(a->flags & GGML_TENSOR_FLAG_PARAM);
+    GGML_ASSERT(a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F16);
+    GGML_ASSERT(grad->type == GGML_TYPE_F32 && ggml_are_same_shape(a, grad));
+    GGML_ASSERT(pars->type == GGML_TYPE_F32 && ggml_nelements(pars) == GGML_OPT_STEP_N_PARS);
+    GGML_ASSERT(!master || (master->type == GGML_TYPE_F32 && ggml_are_same_shape(a, master)));
+    GGML_ASSERT(block > 0 && block <= 1024);
+
+    enum ggml_type types[4]; int64_t n[4];
+    const int ns = ggml_opt_step_ex_state_layout(rule, a->ne, block, types, n);
+    GGML_ASSERT(ns > 0);
+    struct ggml_tensor * st[4] = { state0, state1, state2, state3 };
+    for (int i = 0; i < ns; ++i) {
+        GGML_ASSERT(st[i] && st[i]->type == types[i] && ggml_nelements(st[i]) == n[i] && "ggml_opt_step_ex: state tensor does not fit the rule");
+    }
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, a);
+    result->op = GGML_OP_OPT_STEP_EX;
+    int32_t op[8] = { rule, round, (int32_t) seed, (int32_t) salt, (int32_t) (uint32_t) (uint64_t) elem_offset, (int32_t) (uint32_t) ((uint64_t) elem_offset >> 32), block, master ? 1 : 0 };
+    memcpy(result->op_params, op, sizeof(op));
+    result->src[0] = a;
+    result->src[1] = grad;
+    result->src[2] = pars;
+    result->src[3] = master;
+    for (int i = 0; i < 4; ++i) {
+        result->src[4 + i] = i < ns ? st[i] : NULL;
+    }
     return result;
 }
 
@@ -6090,13 +7383,17 @@ struct ggml_tensor * ggml_solve_tri(
     GGML_ASSERT(ggml_is_contiguous(a));
     GGML_ASSERT(ggml_is_contiguous(b));
 
-    GGML_ASSERT(lower && left && !uni); // TODO: support other variants
+    GGML_ASSERT(left && !uni); // TODO: support right-side and unit-diagonal variants
 
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, b->ne[0], b->ne[1], b->ne[2], b->ne[3]);
 
     result->op     = GGML_OP_SOLVE_TRI;
     result->src[0] = a;
     result->src[1] = b;
+
+    // store flags in op_params
+    int32_t params_i32[1] = { (int32_t)lower };
+    memcpy(result->op_params, params_i32, sizeof(params_i32));
 
     return result;
 }
@@ -6172,6 +7469,13 @@ static void ggml_hash_map_free(struct hash_map * map) {
 // else if there is no gradient for tensor, set the corresponding value
 // else, just add/subtract/etc. the gradients
 
+// The CPU / GPU binary kernels (ADD, MUL, DIV...) require src0 to be contiguous along dim 0. A gradient is not always: the backward of PERMUTE / TRANSPOSE hands out a
+// permuted VIEW of the upstream gradient, and an elementwise backward op that takes that as its src0 (the accumulation below, DIV, MUL, SQRT, LOG) asserts
+// (nb00 == sizeof(src0_t)) at run time. Forward graphs cont() their permuted operands themselves; the backward graph is built here, so it must too.
+static struct ggml_tensor * ggml_grad_rows_contiguous(struct ggml_context * ctx, struct ggml_tensor * grad) {
+    return ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+}
+
 static void ggml_add_or_set(
         struct ggml_context * ctx,
         struct ggml_cgraph  * cgraph,
@@ -6180,7 +7484,7 @@ static void ggml_add_or_set(
     struct ggml_tensor * src = cgraph->visited_hash_set.keys[isrc];
     GGML_ASSERT(src);
     if (cgraph->grads[isrc]) {
-        cgraph->grads[isrc] = ggml_add_impl(ctx, cgraph->grads[isrc], tensor, /*inplace =*/ cgraph->grad_accs[isrc]);
+        cgraph->grads[isrc] = ggml_add_impl(ctx, cgraph->grad_accs[isrc] ? cgraph->grads[isrc] : ggml_grad_rows_contiguous(ctx, cgraph->grads[isrc]), tensor, /*inplace =*/ cgraph->grad_accs[isrc]);
     } else {
         cgraph->grads[isrc] = tensor;
     }
@@ -6202,7 +7506,9 @@ static void ggml_acc_or_set(
     if (cgraph->grads[isrc]) {
         cgraph->grads[isrc] = ggml_acc_impl(ctx, cgraph->grads[isrc], tensor, nb1, nb2, nb3, offset, cgraph->grad_accs[isrc]);
     } else {
-        struct ggml_tensor * a_zero = ggml_scale(ctx, src, 0.0f); // FIXME this is going to produce NaN if a contains inf/NaN
+        // ensure padded_1d for ggml_scale (src may be permuted/transposed)
+        struct ggml_tensor * src_c = ggml_is_contiguous(src) ? src : ggml_cont(ctx, src);
+        struct ggml_tensor * a_zero = ggml_scale(ctx, src_c, 0.0f); // FIXME this is going to produce NaN if a contains inf/NaN
         cgraph->grads[isrc] = ggml_acc_impl(ctx, a_zero, tensor, nb1, nb2, nb3, offset, false);
     }
     ggml_format_name(cgraph->grads[isrc], "grad for %s", cgraph->visited_hash_set.keys[isrc]->name);
@@ -6233,7 +7539,7 @@ static void ggml_sub_or_set(
     struct ggml_tensor * src = cgraph->visited_hash_set.keys[isrc];
     GGML_ASSERT(src);
     if (cgraph->grads[isrc]) {
-        cgraph->grads[isrc] = ggml_sub_impl(ctx, cgraph->grads[isrc], tensor, cgraph->grad_accs[isrc]);
+        cgraph->grads[isrc] = ggml_sub_impl(ctx, cgraph->grad_accs[isrc] ? cgraph->grads[isrc] : ggml_grad_rows_contiguous(ctx, cgraph->grads[isrc]), tensor, cgraph->grad_accs[isrc]);
     } else {
         cgraph->grads[isrc] = ggml_neg(ctx, tensor);
     }
@@ -6241,8 +7547,157 @@ static void ggml_sub_or_set(
     ggml_build_forward_expand(cgraph, cgraph->grads[isrc]);
 }
 
+// Gradient checkpointing: look up a tensor in the recomputation map.
+// Returns the recomputed version if available, otherwise returns the original tensor.
+static struct ggml_tensor * ggml_recomp_remap(
+        struct ggml_tensor  * t,
+        struct ggml_tensor ** recomp_map,
+        struct ggml_hash_set * hash_set) {
+    if (!t || !recomp_map) {
+        return t;
+    }
+    const size_t idx = ggml_hash_find(hash_set, t);
+    if (idx != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, idx) && recomp_map[idx]) {
+        return recomp_map[idx];
+    }
+    return t;
+}
+
+// Gradient checkpointing: clone a forward graph node with remapped sources.
+// For view ops (RESHAPE, PERMUTE, TRANSPOSE, VIEW), calls the proper ggml functions
+// to create views of the recomputed source. For compute ops, creates a new tensor
+// with the same op/params but remapped sources.
+static struct ggml_tensor * ggml_recomp_node(
+        struct ggml_context  * ctx,
+        struct ggml_tensor   * node,
+        struct ggml_tensor  ** recomp_map,
+        struct ggml_hash_set * hash_set) {
+    // Remap all sources through recomp_map
+    struct ggml_tensor * new_srcs[GGML_MAX_SRC] = {NULL};
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        new_srcs[j] = ggml_recomp_remap(node->src[j], recomp_map, hash_set);
+    }
+
+    struct ggml_tensor * clone = NULL;
+
+    switch (node->op) {
+        case GGML_OP_RESHAPE: {
+            clone = ggml_reshape_4d(ctx, new_srcs[0],
+                node->ne[0], node->ne[1], node->ne[2], node->ne[3]);
+        } break;
+        case GGML_OP_PERMUTE: {
+            int32_t axes[4];
+            memcpy(axes, node->op_params, sizeof(axes));
+            clone = ggml_permute(ctx, new_srcs[0], axes[0], axes[1], axes[2], axes[3]);
+        } break;
+        case GGML_OP_TRANSPOSE: {
+            clone = ggml_transpose(ctx, new_srcs[0]);
+        } break;
+        case GGML_OP_VIEW: {
+            size_t offset;
+            memcpy(&offset, node->op_params, sizeof(offset));
+            if (node->ne[3] > 1) {
+                clone = ggml_view_4d(ctx, new_srcs[0],
+                    node->ne[0], node->ne[1], node->ne[2], node->ne[3],
+                    node->nb[1], node->nb[2], node->nb[3], offset);
+            } else if (node->ne[2] > 1) {
+                clone = ggml_view_3d(ctx, new_srcs[0],
+                    node->ne[0], node->ne[1], node->ne[2],
+                    node->nb[1], node->nb[2], offset);
+            } else if (node->ne[1] > 1) {
+                clone = ggml_view_2d(ctx, new_srcs[0],
+                    node->ne[0], node->ne[1],
+                    node->nb[1], offset);
+            } else {
+                clone = ggml_view_1d(ctx, new_srcs[0], node->ne[0], offset);
+            }
+        } break;
+        default: {
+            // Generic clone for compute ops: new tensor with same shape, op, params, remapped sources
+            clone = ggml_new_tensor(ctx, node->type, GGML_MAX_DIMS, node->ne);
+            clone->op = node->op;
+            memcpy(clone->op_params, node->op_params, sizeof(node->op_params));
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                // Handle self-references (e.g., ggml_cast/CPY where src[1] = node)
+                clone->src[j] = (node->src[j] == node) ? clone : new_srcs[j];
+            }
+        } break;
+    }
+
+    ggml_format_name(clone, "%s (recomp)", node->name);
+    return clone;
+}
+
+// Gradient checkpointing: lazily ensure a recomputed version of a forward tensor exists.
+// If the tensor is a terminal (leaf, checkpoint, param, input), returns it unchanged.
+// Otherwise, recursively ensures all sources are recomputed first, then clones this node.
+// Clones are added to the graph and cached in recomp_map.
+static struct ggml_tensor * ggml_recomp_ensure(
+        struct ggml_context  * ctx,
+        struct ggml_cgraph   * cgraph,
+        struct ggml_tensor   * t,
+        struct ggml_tensor  ** recomp_map) {
+    if (!t || !recomp_map) {
+        return t;
+    }
+
+    // Terminals: don't recompute, return as-is
+    if (t->op == GGML_OP_NONE) {
+        return t;
+    }
+    // An op that WRITES INTO another tensor (ggml_set_rows, ggml_cpy, the *_inplace ops: a compute op whose result is a view of an existing buffer) cannot be cloned into a fresh
+    // tensor, which would not hold the rest of that buffer, and re-running it in place would write the forward's buffer a second time after other readers moved on. Keep the original.
+    if (t->view_src &&
+        t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE && t->op != GGML_OP_VIEW) {
+        return t;
+    }
+    if (t->flags & (GGML_TENSOR_FLAG_CHECKPOINT |
+                    GGML_TENSOR_FLAG_INPUT |
+                    GGML_TENSOR_FLAG_PARAM |
+                    GGML_TENSOR_FLAG_OUTPUT |
+                    GGML_TENSOR_FLAG_LOSS)) {
+        return t;
+    }
+
+    // Check cache
+    struct ggml_hash_set * hs = &cgraph->visited_hash_set;
+    const size_t h = ggml_hash_find(hs, t);
+    if (h == GGML_HASHSET_FULL || !ggml_bitset_get(hs->used, h)) {
+        return t;
+    }
+    if (recomp_map[h]) {
+        return recomp_map[h];
+    }
+
+    // Recursively ensure all sources have recomputed versions in the map
+    // Skip self-references (e.g., ggml_cast/CPY sets src[1] = result)
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        if (t->src[j] && t->src[j] != t) {
+            ggml_recomp_ensure(ctx, cgraph, t->src[j], recomp_map);
+        }
+    }
+    // Also handle view_src if present
+    if (t->view_src && t->view_src != t) {
+        ggml_recomp_ensure(ctx, cgraph, t->view_src, recomp_map);
+    }
+
+    // Now all sources have entries in recomp_map (if they need recomputation),
+    // so ggml_recomp_node can find them via ggml_recomp_remap.
+    struct ggml_tensor * clone = ggml_recomp_node(ctx, t, recomp_map, hs);
+
+    // Add clone to the graph so it gets scheduled for computation
+    ggml_build_forward_expand(cgraph, clone);
+
+    // Cache the mapping
+    recomp_map[h] = clone;
+
+    return clone;
+}
+
 static void ggml_compute_backward(
-        struct ggml_context * ctx, struct ggml_cgraph * cgraph, int i, const bool * grads_needed) {
+        struct ggml_context * ctx, struct ggml_cgraph * cgraph, int i,
+        const bool * grads_needed, struct ggml_tensor ** recomp_map,
+        enum ggml_type grad_type, struct ggml_tensor ** bf16_cache) {
     struct ggml_tensor * tensor = cgraph->nodes[i];
     struct ggml_tensor * grad   = ggml_graph_get_grad(cgraph, tensor);
 
@@ -6254,12 +7709,31 @@ static void ggml_compute_backward(
     struct ggml_tensor * src1 = tensor->src[1];
     struct ggml_tensor * src2 = tensor->src[2];
     struct ggml_hash_set * hash_set = &cgraph->visited_hash_set;
+
+    // Compute hash indices and grad-need flags from ORIGINAL tensors (before remapping)
     const size_t isrc0 = src0 ? ggml_hash_find(hash_set, src0) : (size_t) -1;
     const size_t isrc1 = src1 ? ggml_hash_find(hash_set, src1) : (size_t) -1;
     const size_t isrc2 = src2 ? ggml_hash_find(hash_set, src2) : (size_t) -1;
     const bool src0_needs_grads = src0 && isrc0 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc0) && grads_needed[isrc0];
     const bool src1_needs_grads = src1 && isrc1 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc1) && grads_needed[isrc1];
     const bool src2_needs_grads = src2 && isrc2 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc2) && grads_needed[isrc2];
+
+    // Gradient checkpointing: lazily build recomputed clones for non-checkpoint intermediates.
+    // Hash indices (isrc*) and grad-need flags use originals; backward ops use recomputed tensors.
+    // This creates clones interleaved with backward ops for proper memory reuse.
+    if (recomp_map) {
+        tensor = ggml_recomp_ensure(ctx, cgraph, tensor, recomp_map);
+        if (src0) src0 = ggml_recomp_ensure(ctx, cgraph, src0, recomp_map);
+        if (src1) src1 = ggml_recomp_ensure(ctx, cgraph, src1, recomp_map);
+        if (src2) src2 = ggml_recomp_ensure(ctx, cgraph, src2, recomp_map);
+    }
+
+    // The gradient of a tensor whose consumer transposes or permutes without a copy (the GDN chunk loop's cont(transpose(v_new)), the PLE and gated-residual
+    // permutes) is a strided view. The CPU / CUDA kernels of the backward rules (REPEAT_BACK, binary ops, SUM_ROWS, ...) read dense elements, so make it dense once.
+    // A gradient that is already dense (every training graph before this) is untouched.
+    if (grad->nb[0] != ggml_type_size(grad->type) && ggml_n_dims(grad) > 0 && tensor->op != GGML_OP_NONE) {
+        grad = ggml_cont(ctx, grad);
+    }
 
     switch (tensor->op) {
         case GGML_OP_DUP: {
@@ -6309,12 +7783,16 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, grad);
             }
             if (src1_needs_grads) {
-                ggml_sub_or_set(ctx, cgraph, isrc1, grad);
+                struct ggml_tensor * tmp = grad;
+                if (!ggml_are_same_shape(src0, src1)) {
+                    tmp = ggml_repeat_back(ctx, tmp, src1);
+                }
+                ggml_sub_or_set(ctx, cgraph, isrc1, tmp);
             }
         } break;
         case GGML_OP_MUL: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, src1));
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, ggml_grad_rows_contiguous(ctx, grad), src1));
             }
             if (src1_needs_grads) {
                 struct ggml_tensor * tmp = ggml_mul(ctx, src0, grad);
@@ -6326,25 +7804,29 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_DIV: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_div(ctx, grad, src1));
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_div(ctx, ggml_grad_rows_contiguous(ctx, grad), src1));
             }
             if (src1_needs_grads) {
-                ggml_sub_or_set(ctx, cgraph, isrc1, ggml_mul(ctx, grad, ggml_div(ctx, tensor, src1)));
+                struct ggml_tensor * tmp = ggml_mul(ctx, ggml_grad_rows_contiguous(ctx, grad), ggml_div(ctx, tensor, src1));
+                if (!ggml_are_same_shape(src0, src1)) {
+                    tmp = ggml_repeat_back(ctx, tmp, src1);
+                }
+                ggml_sub_or_set(ctx, cgraph, isrc1, tmp);
             }
         } break;
         case GGML_OP_SQR: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale(ctx, ggml_mul(ctx, src0, grad), 2.0f));
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale(ctx, ggml_mul(ctx, src0, ggml_grad_rows_contiguous(ctx, grad)), 2.0f));
             }
         } break;
         case GGML_OP_SQRT: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale(ctx, ggml_div(ctx, grad, tensor), 0.5f));
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale(ctx, ggml_div(ctx, ggml_grad_rows_contiguous(ctx, grad), tensor), 0.5f));
             }
         } break;
         case GGML_OP_LOG: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_div(ctx, grad, src0));
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_div(ctx, ggml_grad_rows_contiguous(ctx, grad), src0));
             }
         } break;
         case GGML_OP_SIN: {
@@ -6382,11 +7864,25 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_repeat(ctx, grad, src0));
             }
         } break;
+        case GGML_OP_NORM: {
+            if (src0_needs_grads) {
+                float eps;
+                memcpy(&eps, tensor->op_params, sizeof(float));
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_norm_back(ctx, grad, src0, eps));
+            }
+        } break;
         case GGML_OP_RMS_NORM: {
             if (src0_needs_grads) {
                 float eps;
                 memcpy(&eps, tensor->op_params, sizeof(float));
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_rms_norm_back(ctx, grad, src0, eps));
+            }
+        } break;
+        case GGML_OP_L2_NORM: {
+            if (src0_needs_grads) {
+                float eps;
+                memcpy(&eps, tensor->op_params, sizeof(float));
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_l2_norm_back(ctx, grad, src0, eps));
             }
         } break;
         case GGML_OP_MUL_MAT: {
@@ -6405,6 +7901,13 @@ static void ggml_compute_backward(
             // src0.shape   [n,m,q1,r1]
             // src1.shape   [n,p,qq,rr]
 
+            // Propagate the forward node's precision request (GGML_PREC_F32) to the
+            // backward-generated matmuls: backends that run F32 GEMMs in reduced
+            // precision by default (CUDA TF32) must honor it for gradients too, or
+            // training on precision-sensitive models silently degrades.
+            // The per-node "exact" flag (ggml_mul_mat_set_exact: chunk-size-invariant matmuls, qwen4exp) means F32 precision on every backend; the gradient nodes are
+            // created here, outside the graph pass that flags the forward nodes, so a forward node that asked for exactness gets F32 gradient matmuls (op_params[0]).
+            const int32_t mm_prec = ggml_mul_mat_get_exact(tensor) ? (int32_t) GGML_PREC_F32 : ggml_get_op_params_i32(tensor, 0);
             if (src0_needs_grads) {
                 GGML_ASSERT(grad->ne[2] == src1->ne[2]);
                 GGML_ASSERT(grad->ne[3] == src1->ne[3]);
@@ -6412,6 +7915,7 @@ static void ggml_compute_backward(
                     ggml_out_prod(ctx, // [n,m,qq,rr]
                         src1,          // [n,p,qq,rr]
                         grad);         // [m,p,qq,rr]
+                ggml_set_op_params_i32(tmp, 0, mm_prec);
                 if (!ggml_are_same_shape(tmp, src0)) {
                     GGML_ASSERT(tmp->ne[0] == src0->ne[0]);
                     GGML_ASSERT(tmp->ne[1] == src0->ne[1]);
@@ -6427,26 +7931,95 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, tmp);
             }
             if (src1_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc1,
-                        // ggml_mul_mat(ctx,                   // [n,p,qq,rr]
-                        //     ggml_cont(ctx,                  // [m,n,q1,r1]
-                        //         ggml_transpose(ctx, src0)), // [m,n,q1,r1]
-                        //     grad),                          // [m,p,qq,rr]
-
-                        // when src0 is bigger than tensor->grad (this is mostly the case in llama),
-                        // avoid transpose of src0, rather transpose smaller tensor->grad
-                        // and then use ggml_out_prod
+                if (grad_type == GGML_TYPE_BF16 && src0->type != GGML_TYPE_F32) {
+                    // BF16 fast path: cast to BF16 and use MUL_MAT (4-5x faster than F32 OUT_PROD on GPU).
+                    // MUL_MAT(A,B) computes A^T @ B, so MUL_MAT(transpose(W), grad) = W @ grad = grad_src1.
+                    // The transposed view is passed directly — CUDA cuBLAS handles it via CUBLAS_OP_N,
+                    // avoiding the physical transpose copy that ggml_cont would require.
+                    struct ggml_tensor * src0_bf16 = NULL;
+                    // Check BF16 cache first (pre-cast frozen weights avoid per-step dequant)
+                    if (bf16_cache) {
+                        const size_t h = ggml_hash_find(hash_set, src0);
+                        if (h != GGML_HASHSET_FULL && bf16_cache[h]) {
+                            src0_bf16 = bf16_cache[h];
+                        }
+                    }
+                    if (!src0_bf16) {
+                        src0_bf16 = src0->type == GGML_TYPE_BF16
+                            ? src0
+                            : ggml_cast(ctx, src0, GGML_TYPE_BF16);
+                    }
+                    struct ggml_tensor * gsrc1 = ggml_mul_mat(ctx,
+                            ggml_transpose(ctx, src0_bf16),
+                            grad);
+                    ggml_set_op_params_i32(gsrc1, 0, mm_prec);
+                    ggml_add_or_set(ctx, cgraph, isrc1, gsrc1);
+                } else {
+                    // F32 path: OUT_PROD requires F32 sources; cast quantized weights to F32 first
+                    struct ggml_tensor * src0_f32 = src0->type == GGML_TYPE_F32
+                        ? src0
+                        : ggml_cast(ctx, src0, GGML_TYPE_F32);
+                    struct ggml_tensor * gsrc1 =
                         ggml_out_prod(ctx,      // [n,p,qq,rr]
-                            src0,               // [n,m,q1,r1]
+                            src0_f32,           // [n,m,q1,r1]
                             ggml_transpose(ctx, // [p,m,qq,rr]
-                                grad)));        // [m,p,qq,rr]
+                                grad));         // [m,p,qq,rr]
+                    ggml_set_op_params_i32(gsrc1, 0, mm_prec);
+                    ggml_add_or_set(ctx, cgraph, isrc1, gsrc1);
+                }
+            }
+        } break;
+        case GGML_OP_MUL_MAT_ID: {
+            // MUL_MAT_ID: result = src0[ids]^T @ src1 (per-expert matmul)
+            // src0 = stacked expert weights [n, m, n_experts]
+            // src1 = input
+            // src2 = ids (expert indices)
+            // The incoming gradient is often a permuted / strided view (the backward of a permute, sum_rows or view of the expert output): both consumers below
+            // (MUL_MAT_ID_BACK_W and the src1 mul_mat_id) read rows along ne[0] and assert / abort on a strided row. Make it contiguous once.
+            if (!ggml_is_contiguous(grad)) {
+                grad = ggml_cont(ctx, grad);
+            }
+            if (src0_needs_grads) {
+                // d_src0[:,:,e] = sum over (t, s) with ids[s,t] == e of out_prod(src1[:, s % ne1, t], grad[:, s, t]);
+                // src1 broadcast (ne[1] < n_used) is handled inside the op.
+                struct ggml_tensor * gsrc0 = ggml_mul_mat_id_back_w(ctx, ggml_is_contiguous_rows(src1) ? src1 : ggml_cont(ctx, src1), grad, src2, src0->ne[2]);
+                ggml_add_or_set(ctx, cgraph, isrc0, gsrc0);
+            }
+            // GGML_NO_MMID_BACK_X=1 restores the materialising path (rollback switch, and the baseline of tests/test-mul-mat-id-back-x)
+            if (src1_needs_grads && !src0_needs_grads && !getenv("GGML_NO_MMID_BACK_X") && ggml_mul_mat_id_back_x_supported_type(src0->type) && src0->ne[3] == 1 &&
+                    !ggml_is_transposed(src0) && ggml_is_contiguous_rows(src0)) {
+                // frozen quantized experts: dequantise on the fly inside the op instead of materialising the whole stack as F32.
+                // The broadcast of src1 over the used experts (ne[1] < n_used) is summed inside the op.
+                struct ggml_tensor * d_src1 = ggml_mul_mat_id_back_x(ctx, src0, grad, src2, src1->ne[1]);
+                GGML_ASSERT(ggml_are_same_shape(d_src1, src1));
+                ggml_add_or_set(ctx, cgraph, isrc1, d_src1);
+            } else if (src1_needs_grads) {
+                // d_src1 = src0[ids] @ grad = mul_mat_id(transpose(src0), grad, ids)
+                // ggml_mul_mat_id requires non-transposed src0, so materialize the transpose.
+                // Cast to BF16 (GPU) or F32 (CPU) to avoid quantized block-size issues.
+                const enum ggml_type cast_type = (grad_type == GGML_TYPE_BF16) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+                struct ggml_tensor * src0_cast = src0->type == GGML_TYPE_F32
+                    ? src0
+                    : ggml_cast(ctx, src0, cast_type);
+                struct ggml_tensor * d_src1 = ggml_mul_mat_id(ctx,
+                        ggml_cont(ctx, ggml_transpose(ctx, src0_cast)),  // [m, n, n_experts] contiguous
+                        grad,
+                        src2);
+                // Handle broadcasting: src1 may have ne[1]=1 broadcast across n_expert_used selections.
+                // In that case d_src1 has ne[1]=n_expert_used but src1 has ne[1]=1, so we need to
+                // sum the gradients back to src1's shape via repeat_back.
+                if (!ggml_are_same_shape(d_src1, src1)) {
+                    d_src1 = ggml_repeat_back(ctx, d_src1, src1);
+                }
+                ggml_add_or_set(ctx, cgraph, isrc1, d_src1);
             }
         } break;
         case GGML_OP_SCALE: {
             if (src0_needs_grads) {
                 float s;
                 memcpy(&s, tensor->op_params, sizeof(float));
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad, s, 0.0, false));
+                struct ggml_tensor * grad_p = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad_p, s, 0.0, false));
             }
         } break;
         case GGML_OP_SET: {
@@ -6482,7 +8055,9 @@ static void ggml_compute_backward(
             // tensor = src0 * 1 + src1 * 0
             if (src0_needs_grads) {
                 // dsrc0 = dtensor * 1
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_reshape(ctx, grad, src0));
+                // ensure contiguous before reshape to avoid propagating non-contiguous views
+                struct ggml_tensor * grad_cont = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_reshape(ctx, grad_cont, src0));
             }
             if (src1_needs_grads) {
                 // dsrc1 = dtensor * 0 -> noop
@@ -6492,10 +8067,11 @@ static void ggml_compute_backward(
             // same as cpy
             if (src0_needs_grads) {
                 GGML_ASSERT(!cgraph->grads[isrc0] || ggml_is_contiguous(cgraph->grads[isrc0]));
-                GGML_ASSERT(ggml_is_contiguous(grad));
+                // handle non-contiguous gradients (same pattern as RESHAPE backward)
+                struct ggml_tensor * grad_cont = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
                 GGML_ASSERT(ggml_nelements(tensor) == ggml_nelements(src0));
                 ggml_add_or_set(ctx, cgraph, isrc0,
-                    ggml_are_same_shape(tensor, src0) ? grad : ggml_reshape(ctx, grad, src0));
+                    ggml_are_same_shape(tensor, src0) ? grad_cont : ggml_reshape(ctx, grad_cont, src0));
             }
         } break;
         case GGML_OP_RESHAPE: {
@@ -6528,7 +8104,9 @@ static void ggml_compute_backward(
                     nb3 = (nb3 / n0) * ng;
                 }
 
-                ggml_acc_or_set(ctx, cgraph, isrc0, grad, nb1, nb2, nb3, offset);
+                // ggml_acc requires contiguous src1 (the gradient being accumulated)
+                struct ggml_tensor * grad_cont = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+                ggml_acc_or_set(ctx, cgraph, isrc0, grad_cont, nb1, nb2, nb3, offset);
             }
         } break;
         case GGML_OP_PERMUTE: {
@@ -6553,10 +8131,45 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_GET_ROWS: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_get_rows_back(ctx, grad, src1, src0));
+                // get_rows_back requires a 2D matrix grad and 1D vector indices (the embedding lookup).
+                if (ggml_is_matrix(grad) && ggml_is_vector(src1)) {
+                    ggml_add_or_set(ctx, cgraph, isrc0, ggml_get_rows_back(ctx, grad, src1, src0));
+                } else {
+                    // 3D+ (the MoE router pick: probs [1, n_expert, T], ids [n_used, T]; src0 [ne0, n_rows, ne2, ne3], ids [n_idx, ne2, ne3]). This used to set a ZERO
+                    // gradient, so the router and every layer below it silently missed the path through the expert weights. The scatter-add
+                    //   d_src0[:, r, k, l] = sum over {i : ids[i, k, l] == r} of grad[:, i, k, l]
+                    // is a contraction over the index axis with a one-hot matrix: onehot[r, i, k, l] = relu(1 - |r - ids[i, k, l]|) is exactly 1 at the picked row and exactly 0
+                    // elsewhere (integer distances), so repeated indices sum and the result is exact. Built from ops every backend runs and that have a backward of their own.
+                    const int64_t n_rows = src0->ne[1], n_idx = src1->ne[0];
+                    struct ggml_tensor * shape  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_rows, n_idx, src0->ne[2], src0->ne[3]);
+                    struct ggml_tensor * rows_f = ggml_reshape_4d(ctx, ggml_arange(ctx, 0.0f, (float) n_rows, 1.0f), n_rows, 1, 1, 1);
+                    struct ggml_tensor * idx_f  = ggml_reshape_4d(ctx, ggml_cast(ctx, ggml_cont(ctx, src1), GGML_TYPE_F32), 1, n_idx, src0->ne[2], src0->ne[3]);
+                    struct ggml_tensor * dist   = ggml_abs(ctx, ggml_sub(ctx, ggml_repeat(ctx, rows_f, shape), ggml_repeat(ctx, idx_f, shape)));
+                    struct ggml_tensor * onehot = ggml_relu(ctx, ggml_scale_bias(ctx, dist, -1.0f, 1.0f));                     // [n_rows, n_idx, ne2, ne3]
+                    struct ggml_tensor * onehot_t = ggml_cont(ctx, ggml_permute(ctx, onehot, 1, 0, 2, 3));                    // [n_idx, n_rows, ne2, ne3]
+                    struct ggml_tensor * grad_t   = ggml_cont(ctx, ggml_permute(ctx, grad,   1, 0, 2, 3));                    // [n_idx, ne0,    ne2, ne3]
+                    struct ggml_tensor * d_src0   = ggml_mul_mat(ctx, grad_t, onehot_t);                                       // [ne0, n_rows, ne2, ne3]
+                    ggml_add_or_set(ctx, cgraph, isrc0, d_src0);
+                }
             }
             if (src1_needs_grads) {
                 // noop
+            }
+        } break;
+        case GGML_OP_SET_ROWS: {
+            // SET_ROWS: output[indices[i]] = src0[i] (scatter write into view of src2)
+            // backward w.r.t. src0 (values): d_src0 = get_rows(d_output, indices)
+            if (src0_needs_grads) {
+                struct ggml_tensor * indices = tensor->src[1];
+                // get_rows requires I32 indices; set_rows may use I64
+                if (indices->type == GGML_TYPE_I64) {
+                    indices = ggml_cast(ctx, indices, GGML_TYPE_I32);
+                }
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_get_rows(ctx, grad, indices));
+            }
+            if (src2_needs_grads) {
+                // d_src2 = d_output with zeros at written positions (scatter mask)
+                // KV cache base tensor typically doesn't need gradients; skip for now
             }
         } break;
         case GGML_OP_DIAG_MASK_INF: {
@@ -6658,6 +8271,25 @@ static void ggml_compute_backward(
                 case GGML_UNARY_OP_STEP: {
                     // noop
                 } break;
+                case GGML_UNARY_OP_SIGN_STE: {
+                    if (src0_needs_grads) {
+                        // forward sign(x [+ noise]); gradient of tanh(k x): k (1 - tanh(k x)^2),
+                        // optionally gated by QuEST trust-region mask |x / mean(|x|) - sign(x)| <= trust_radius.
+                        const float k            = ggml_get_op_params_f32(tensor, 1);
+                        const float trust_radius = ggml_get_op_params_f32(tensor, 4);
+                        struct ggml_tensor * t = ggml_tanh(ctx, ggml_scale(ctx, src0, k));
+                        struct ggml_tensor * d = ggml_scale(ctx, ggml_scale_impl(ctx, ggml_sqr(ctx, t), -1.0f, 1.0f, false), k);
+                        if (trust_radius > 0.0f) {
+                            struct ggml_tensor * abs_x = ggml_abs(ctx, src0);
+                            struct ggml_tensor * scale = ggml_clamp(ctx, ggml_mean(ctx, ggml_reshape_1d(ctx, abs_x, ggml_nelements(src0))), 1e-6f, 1e30f);
+                            struct ggml_tensor * znorm = ggml_div(ctx, src0, scale);
+                            struct ggml_tensor * err   = ggml_abs(ctx, ggml_sub(ctx, znorm, tensor));
+                            struct ggml_tensor * mask  = ggml_step(ctx, ggml_scale_impl(ctx, err, -1.0f, trust_radius + 1e-6f, false));
+                            d = ggml_mul(ctx, d, mask);
+                        }
+                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, d, grad));   // d first: it is contiguous, grad may be a transposed view (src0 of a mul must be)
+                    }
+                } break;
                 case GGML_UNARY_OP_RELU: {
                     if (src0_needs_grads) {
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, ggml_step(ctx, src0), grad));
@@ -6683,6 +8315,34 @@ static void ggml_compute_backward(
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, ggml_sigmoid(ctx, src0)));
                     }
                 } break;
+                case GGML_UNARY_OP_TANH: {
+                    if (src0_needs_grads) {
+                        // d/dx tanh(x) = 1 - tanh(x)^2
+                        // tensor = tanh(src0), so: grad * (1 - tensor^2)
+                        // ggml_scale_impl(x, -1, 1) = 1 - x
+                        struct ggml_tensor * one_minus_sq = ggml_scale_impl(ctx, ggml_sqr(ctx, tensor), -1.0f, 1.0f, false);
+                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, one_minus_sq));
+                    }
+                } break;
+                case GGML_UNARY_OP_SIGMOID: {
+                    if (src0_needs_grads) {
+                        // d/dx sigmoid(x) = sigmoid(x) * (1 - sigmoid(x))
+                        // tensor = sigmoid(src0), so: grad * tensor * (1 - tensor)
+                        struct ggml_tensor * one_minus_sig = ggml_scale_impl(ctx, tensor, -1.0f, 1.0f, false);
+                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, ggml_mul(ctx, tensor, one_minus_sig)));
+                    }
+                } break;
+                case GGML_UNARY_OP_GELU: {
+                    if (src0_needs_grads) {
+                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_gelu_back(ctx, grad, src0));
+                    }
+                } break;
+                case GGML_UNARY_OP_GELU_QUICK: {
+                    // GELU_QUICK uses x*sigmoid(-1.702*x), which has a different derivative
+                    // than the tanh-approximation GELU. Not yet implemented.
+                    fprintf(stderr, "%s: GELU_QUICK backward not implemented\n", __func__);
+                    GGML_ABORT("fatal error");
+                } break;
                 default: {
                     fprintf(stderr, "%s: unsupported unary op for backward pass: %s\n",
                         __func__, ggml_unary_op_name(ggml_get_unary_op(tensor)));
@@ -6696,20 +8356,329 @@ static void ggml_compute_backward(
             }
             GGML_ASSERT(!src1_needs_grads && "backward pass for labels not implemented");
         } break;
+        case GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED: {
+            // src0 = hidden_states, src1 = lm_head_weight, src2 = labels (sparse int32)
+            int32_t chunk_size;
+            memcpy(&chunk_size, tensor->op_params, sizeof(int32_t));
+            if (src0_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc0,
+                    ggml_cross_entropy_loss_chunked_back(ctx, grad, src0, src1, src2, chunk_size, /*grad_target=*/0));
+            }
+            if (src1_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc1,
+                    ggml_cross_entropy_loss_chunked_back(ctx, grad, src0, src1, src2, chunk_size, /*grad_target=*/1));
+            }
+            GGML_ASSERT(!src2_needs_grads && "backward pass for labels not needed");
+        } break;
         case GGML_OP_GLU: {
-            switch (ggml_get_glu_op(tensor)) {
-                case GGML_GLU_OP_SWIGLU: {
+            const enum ggml_glu_op glu_op = ggml_get_glu_op(tensor);
+            switch (glu_op) {
+                case GGML_GLU_OP_SWIGLU:
+                case GGML_GLU_OP_GEGLU:
+                case GGML_GLU_OP_GEGLU_ERF:
+                case GGML_GLU_OP_GEGLU_QUICK: {
+                    GGML_ASSERT(src1 && "backward pass only implemented for split glu");
                     if (src0_needs_grads) {
-                        GGML_ASSERT(src1 && "backward pass only implemented for split swiglu");
-                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_silu_back(ctx, ggml_mul(ctx, grad, src1), src0));
+                        // d_gate = grad * up * act'(gate)
+                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_glu_back(ctx, grad, src0, src1, glu_op, /*grad_target=*/0));
                     }
                     if (src1_needs_grads) {
-                        ggml_add_or_set(ctx, cgraph, isrc1, ggml_mul(ctx, ggml_silu(ctx, src0), grad));
+                        // d_up = grad * act(gate)
+                        ggml_add_or_set(ctx, cgraph, isrc1, ggml_glu_back(ctx, grad, src0, src1, glu_op, /*grad_target=*/1));
                     }
                 } break;
                 default: {
-                    GGML_ABORT("unsupported glu op for backward pass: %s", ggml_glu_op_name(ggml_get_glu_op(tensor)));
+                    GGML_ABORT("unsupported glu op for backward pass: %s", ggml_glu_op_name(glu_op));
                 } //break;
+            }
+        } break;
+        case GGML_OP_MUL_MAT_LORA: {
+            // src0=W [hidden_in, hidden_out], src1=X [hidden_in, seq_len]
+            // src2=A [hidden_in, rank],       src3=B [rank, hidden_out]
+            // Forward: dst = W^T @ X + scale * B^T @ (A^T @ X)
+            struct ggml_tensor * lora_b = tensor->src[3]; // B
+            const size_t isrc3 = lora_b ? ggml_hash_find(hash_set, lora_b) : (size_t) -1;
+            const bool src3_needs_grads = lora_b && isrc3 != GGML_HASHSET_FULL
+                && ggml_bitset_get(hash_set->used, isrc3) && grads_needed[isrc3];
+
+            float scale;
+            memcpy(&scale, tensor->op_params, sizeof(float));
+
+            const bool lora_exact = ggml_mul_mat_get_exact(tensor);   // the forward node asked for chunk-size-invariant / full-F32 matmuls: so do its gradient nodes
+            struct ggml_tensor * scaled_grad = ggml_scale(ctx, ggml_grad_rows_contiguous(ctx, grad), scale);
+
+            // Shared intermediate: d_AX = B @ scaled_grad → [rank, seq_len]
+            // Using mul_mat(transpose(B), scaled_grad) = B^T^T @ scaled_grad = B @ scaled_grad
+            struct ggml_tensor * d_AX = NULL;
+            if (src1_needs_grads || src2_needs_grads) {
+                d_AX = ggml_mul_mat(ctx, ggml_transpose(ctx, lora_b), scaled_grad);
+                if (lora_exact) ggml_mul_mat_set_prec(d_AX, GGML_PREC_F32);
+            }
+
+            if (src0_needs_grads) {
+                // d_W = out_prod(X, grad) → [hidden_in, hidden_out]
+                struct ggml_tensor * d_W = ggml_out_prod(ctx, src1, grad);
+                if (lora_exact) ggml_set_op_params_i32(d_W, 0, (int32_t) GGML_PREC_F32);
+                ggml_add_or_set(ctx, cgraph, isrc0, d_W);
+            }
+            if (src1_needs_grads) {
+                // d_X = W @ grad + A @ d_AX → [hidden_in, seq_len]
+                // Use mul_mat(transpose(W_cast), grad) — avoids materializing full F32 weight.
+                // BF16 cast (matching standard MUL_MAT backward) uses tensor cores, 2x smaller than F32.
+                const enum ggml_type cast_type = (grad_type == GGML_TYPE_BF16) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+                struct ggml_tensor * w_cast = src0->type == cast_type
+                    ? src0 : ggml_cast(ctx, src0, cast_type);
+                struct ggml_tensor * d_X_base = ggml_mul_mat(ctx, ggml_transpose(ctx, w_cast), grad);
+                struct ggml_tensor * d_X_lora = ggml_mul_mat(ctx, ggml_transpose(ctx, src2), d_AX);
+                if (lora_exact) { ggml_mul_mat_set_prec(d_X_base, GGML_PREC_F32); ggml_mul_mat_set_prec(d_X_lora, GGML_PREC_F32); }
+
+                ggml_add_or_set(ctx, cgraph, isrc1, ggml_add(ctx, d_X_base, d_X_lora));
+            }
+            if (src2_needs_grads) {
+                // d_A = out_prod(X, d_AX) → [hidden_in, rank]
+                struct ggml_tensor * d_A = ggml_out_prod(ctx, src1, d_AX);
+                if (lora_exact) ggml_set_op_params_i32(d_A, 0, (int32_t) GGML_PREC_F32);
+                ggml_add_or_set(ctx, cgraph, isrc2, d_A);
+            }
+            if (src3_needs_grads) {
+                // d_B = out_prod(AX, scaled_grad) → [rank, hidden_out]
+                // Recompute AX = mul_mat(A, X) → [rank, seq_len]
+                struct ggml_tensor * AX = ggml_mul_mat(ctx, src2, src1);
+                struct ggml_tensor * d_B = ggml_out_prod(ctx, AX, scaled_grad);
+                if (lora_exact) { ggml_mul_mat_set_prec(AX, GGML_PREC_F32); ggml_set_op_params_i32(d_B, 0, (int32_t) GGML_PREC_F32); }
+                ggml_add_or_set(ctx, cgraph, isrc3, d_B);
+            }
+        } break;
+        case GGML_OP_ADD_SCALED: {
+            // dst = src0 + scale * src1
+            // d_src0 = grad, d_src1 = scale * grad
+            if (src0_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc0, grad);
+            }
+            if (src1_needs_grads) {
+                float s;
+                memcpy(&s, tensor->op_params, sizeof(float));
+                ggml_add_or_set(ctx, cgraph, isrc1, ggml_scale(ctx, ggml_grad_rows_contiguous(ctx, grad), s));
+            }
+        } break;
+        case GGML_OP_CLAMP: {
+            if (src0_needs_grads) {
+                // Straight-through estimator: pass gradient through.
+                // Correct for values within bounds (common case for LoRA fine-tuning).
+                // The exact gradient is 0 where clamped, but STE works well in practice.
+                ggml_add_or_set(ctx, cgraph, isrc0, grad);
+            }
+        } break;
+        case GGML_OP_CONCAT: {
+            const int dim = ggml_get_op_params_i32(tensor, 0);
+            if (src0_needs_grads) {
+                // Gradient for first input: slice of grad from 0 to src0->ne[dim]
+                ggml_add_or_set(ctx, cgraph, isrc0,
+                    ggml_view_4d(ctx, grad,
+                        dim == 0 ? src0->ne[0] : grad->ne[0],
+                        dim == 1 ? src0->ne[1] : grad->ne[1],
+                        dim == 2 ? src0->ne[2] : grad->ne[2],
+                        dim == 3 ? src0->ne[3] : grad->ne[3],
+                        grad->nb[1], grad->nb[2], grad->nb[3], 0));
+            }
+            if (src1_needs_grads) {
+                // Gradient for second input: slice of grad from src0->ne[dim] to end
+                const size_t offset = src0->ne[dim] * grad->nb[dim];
+                ggml_add_or_set(ctx, cgraph, isrc1,
+                    ggml_view_4d(ctx, grad,
+                        dim == 0 ? src1->ne[0] : grad->ne[0],
+                        dim == 1 ? src1->ne[1] : grad->ne[1],
+                        dim == 2 ? src1->ne[2] : grad->ne[2],
+                        dim == 3 ? src1->ne[3] : grad->ne[3],
+                        grad->nb[1], grad->nb[2], grad->nb[3], offset));
+            }
+        } break;
+        case GGML_OP_PAD: {
+            if (src0_needs_grads) {
+                // Gradient of pad: extract the unpadded region (view of grad with original size)
+                ggml_add_or_set(ctx, cgraph, isrc0,
+                    ggml_view_4d(ctx, grad,
+                        src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                        grad->nb[1], grad->nb[2], grad->nb[3], 0));
+            }
+        } break;
+        case GGML_OP_FILL: {
+            // Output is a constant (doesn't depend on input values), no gradient
+        } break;
+        case GGML_OP_TOP_K:
+        case GGML_OP_ARGSORT: {
+            // Output is integer indices — non-differentiable, no gradient
+        } break;
+        case GGML_OP_DSV4_ACTQ: {
+            // The fp8 / fp4 activation simulation of DeepSeek V4 is a quantiser (a staircase): its derivative is 0 almost everywhere, which would
+            // train nothing. Straight-through estimator, the QAT convention: the gradient passes through unchanged. The result has the shape of src0.
+            if (src0_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc0, grad);
+            }
+        } break;
+        case GGML_OP_SPARSE_ATTN: {
+            // Forward-only inference op — no gradient implemented
+        } break;
+        case GGML_OP_SKETCH_TOPK: {
+            // Output is integer indices — non-differentiable, no gradient
+        } break;
+        case GGML_OP_FLASH_ATTN_EXT: {
+            struct ggml_tensor * q    = src0;
+            struct ggml_tensor * k    = src1;
+            struct ggml_tensor * v    = src2;
+            struct ggml_tensor * mask = tensor->src[3]; // may be NULL
+
+            float fa_scale, fa_max_bias, fa_logit_softcap;
+            memcpy(&fa_scale,          (const float *) tensor->op_params + 0, sizeof(float));
+            memcpy(&fa_max_bias,       (const float *) tensor->op_params + 1, sizeof(float));
+            memcpy(&fa_logit_softcap,  (const float *) tensor->op_params + 2, sizeof(float));
+
+            // CUDA backward kernel supports F16 K/V natively (halves bandwidth).
+            // Only cast quantized types to F32; keep F16 as-is. Q and dO must be F32.
+            // Mask must be F32 (backward kernels don't support F16 mask).
+            struct ggml_tensor * q_back    = (q->type != GGML_TYPE_F32) ? ggml_cast(ctx, q, GGML_TYPE_F32) : q;
+            struct ggml_tensor * k_back    = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) ? k : ggml_cast(ctx, k, GGML_TYPE_F32);
+            struct ggml_tensor * v_back    = (v->type == GGML_TYPE_F32 || v->type == GGML_TYPE_F16) ? v : ggml_cast(ctx, v, GGML_TYPE_F32);
+            struct ggml_tensor * mask_f32  = (mask && mask->type != GGML_TYPE_F32) ? ggml_cast(ctx, mask, GGML_TYPE_F32) : mask;
+
+            struct ggml_tensor * flash_grad = ggml_flash_attn_ext_back(
+                ctx, q_back, k_back, v_back, grad, mask_f32, fa_scale, fa_max_bias, fa_logit_softcap);
+
+            // Create LSE tensor for forward → backward communication.
+            // The forward FA kernel writes LSE as a side-effect; backward reads it
+            // to compute P = exp(S - LSE) directly, eliminating Phase A KV iteration.
+            struct ggml_tensor * lse = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,
+                q->ne[1] * q->ne[2] * q->ne[3]);  // N * n_heads * batch
+            ggml_set_output(lse);  // prevent allocator from reusing this buffer
+
+            // Set LSE on forward FA op so forward kernel writes to it as side-effect.
+            // The allocator sees lse as a dependency and ensures it's allocated before forward runs.
+            tensor->src[5] = lse;
+
+            // Pass forward output O so backward can precompute Di = rowsum(dO * O)
+            // without iterating KV tiles. The allocator sees this dependency and keeps O alive.
+            flash_grad->src[5] = tensor;
+            flash_grad->src[6] = lse;  // LSE from forward for P = exp(S - LSE)
+
+            // extract dQ, dK, dV from concatenated 1D result via views
+            const int64_t elem_q = ggml_nelements(q);
+            const int64_t elem_k = ggml_nelements(k);
+            const size_t tsize = sizeof(float);
+            const size_t offs_q = 0;
+            const size_t offs_k = GGML_PAD(elem_q * tsize, GGML_MEM_ALIGN);
+            const size_t offs_v = offs_k + GGML_PAD(elem_k * tsize, GGML_MEM_ALIGN);
+
+            if (src0_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc0,
+                    ggml_view_4d(ctx, flash_grad,
+                        q->ne[0], q->ne[1], q->ne[2], q->ne[3],
+                        q->ne[0]*tsize,
+                        q->ne[0]*q->ne[1]*tsize,
+                        q->ne[0]*q->ne[1]*q->ne[2]*tsize, offs_q));
+            }
+            if (src1_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc1,
+                    ggml_view_4d(ctx, flash_grad,
+                        k->ne[0], k->ne[1], k->ne[2], k->ne[3],
+                        k->ne[0]*tsize,
+                        k->ne[0]*k->ne[1]*tsize,
+                        k->ne[0]*k->ne[1]*k->ne[2]*tsize, offs_k));
+            }
+            if (src2_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc2,
+                    ggml_view_4d(ctx, flash_grad,
+                        v->ne[0], v->ne[1], v->ne[2], v->ne[3],
+                        v->ne[0]*tsize,
+                        v->ne[0]*v->ne[1]*tsize,
+                        v->ne[0]*v->ne[1]*v->ne[2]*tsize, offs_v));
+            }
+        } break;
+        case GGML_OP_CUMSUM: {
+            // cumsum backward: d_x[j] = sum(grad[j..N-1]) (suffix sum along dim 0)
+            // suffix_sum = total_sum - cumsum(grad) + grad
+            if (src0_needs_grads) {
+                struct ggml_tensor * cs = ggml_cumsum(ctx, grad);
+                struct ggml_tensor * total = ggml_sum_rows(ctx, grad);       // [1, ne1, ne2, ne3]
+                struct ggml_tensor * total_rep = ggml_repeat(ctx, total, grad); // broadcast to grad shape
+                // suffix_sum[j] = total - cs[j] + grad[j]
+                struct ggml_tensor * suffix = ggml_add(ctx, ggml_sub(ctx, total_rep, cs), grad);
+                ggml_add_or_set(ctx, cgraph, isrc0, suffix);
+            }
+        } break;
+        case GGML_OP_SSM_CONV: {
+            // SSM_CONV backward: depthwise 1D convolution
+            // Forward: dst[d,t,s] = sum_{k=0}^{dc-1} sx[t+k,d,s] * c[k,d]
+            // Backward for sx (src0): d_sx[j,d,s] = sum_{t: 0<=j-t<dc} grad[d,t,s] * c[j-t,d]
+            //   This is a "full" correlation of grad with c (zero-padded)
+            // Backward for c (src1):  d_c[k,d] = sum_{t,s} grad[d,t,s] * sx[t+k,d,s]
+            if (src0_needs_grads || src1_needs_grads) {
+                // Use dedicated SSM_CONV_BACK op
+                struct ggml_tensor * back = ggml_ssm_conv_back(ctx, grad, src0, src1);
+                if (src0_needs_grads) {
+                    // d_sx is the first part of the output (contiguous within the packed buffer)
+                    // Use correct row strides for [ncs, d_inner, n_s], NOT the 1D backing tensor's strides
+                    struct ggml_tensor * d_sx = ggml_view_3d(ctx, back,
+                        src0->ne[0], src0->ne[1], src0->ne[2],
+                        src0->ne[0] * sizeof(float),
+                        src0->ne[0] * src0->ne[1] * sizeof(float), 0);
+                    ggml_add_or_set(ctx, cgraph, isrc0, d_sx);
+                }
+                if (src1_needs_grads) {
+                    // d_c is stored after d_sx
+                    size_t offset = ggml_nbytes(src0);
+                    // align to GGML_MEM_ALIGN
+                    offset = GGML_PAD(offset, GGML_MEM_ALIGN);
+                    struct ggml_tensor * d_c = ggml_view_2d(ctx, back,
+                        src1->ne[0], src1->ne[1],
+                        src1->ne[0] * sizeof(float), offset);
+                    ggml_add_or_set(ctx, cgraph, isrc1, d_c);
+                }
+            }
+        } break;
+        case GGML_OP_SOLVE_TRI: {
+            // SOLVE_TRI backward: AX = B, X = solve_tri(A, B)
+            // d_B = solve_tri(A^T, grad)  [A^T is upper triangular]
+            // d_A = -out_prod(d_B, X)  (only lower triangular part matters)
+            if (src0_needs_grads || src1_needs_grads) {
+                // d_B = solve(A^T, grad) = solve_tri_upper(A^T, grad)
+                struct ggml_tensor * At = ggml_cont(ctx, ggml_transpose(ctx, src0));
+                struct ggml_tensor * d_B = ggml_solve_tri(ctx, At, grad, /*left=*/true, /*lower=*/false, /*uni=*/false);
+                if (src1_needs_grads) {
+                    ggml_add_or_set(ctx, cgraph, isrc1, d_B);
+                }
+                if (src0_needs_grads) {
+                    // d_A = -d_B X^T, summed over the right-hand-side column index, which is ggml dim 0: dA[j, i] = -sum_c X[c, j] dB[c, i] = -mul_mat(X, dB).
+                    // (ggml_out_prod contracts dim 1, the ROW index, which is a different matrix: it was only right for a single right-hand-side column.)
+                    // The kernel reads one triangle of A (the diagonal included), so only that triangle receives gradient; the other one must be zero for a consumer that
+                    // does not mask it (the GDN chunk solve multiplies by a mask, other callers might not).
+                    struct ggml_tensor * d_A = ggml_scale(ctx, ggml_mul_mat(ctx, tensor, d_B), -1.0f);
+                    const bool lower = ggml_get_op_params_i32(tensor, 0) != 0;
+                    struct ggml_tensor * tri = ggml_tri(ctx, ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, src0->ne[0], src0->ne[1]), 1.0f),
+                                                        lower ? GGML_TRI_TYPE_LOWER_DIAG : GGML_TRI_TYPE_UPPER_DIAG);
+                    ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, d_A, tri));
+                }
+            }
+        } break;
+        case GGML_OP_CUSTOM: {
+            // a custom op has a backward only when its forward callback registered one (ggml_custom_op_register_backward); otherwise this is the
+            // old abort. The callback is asked once per source that needs a gradient and builds the gradient of that source.
+            ggml_custom_backward_t bwd = ggml_custom_op_backward_of(tensor);
+            GGML_ASSERT(bwd && "backward pass for a GGML_OP_CUSTOM node whose callback has no registered backward (ggml_custom_op_register_backward)");
+            struct ggml_custom_op_params cparams_;
+            memcpy(&cparams_, tensor->op_params, sizeof(cparams_));
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (!cgraph->nodes[i]->src[j]) {
+                    continue;
+                }
+                // the hash index of the ORIGINAL source (the checkpoint remapping above only changes what the backward ops read)
+                const size_t ioj = ggml_hash_find(hash_set, cgraph->nodes[i]->src[j]);
+                if (ioj == GGML_HASHSET_FULL || !ggml_bitset_get(hash_set->used, ioj) || !grads_needed[ioj]) {
+                    continue;
+                }
+                struct ggml_tensor * gj = bwd(ctx, tensor, grad, j, cparams_.userdata);
+                if (gj) {
+                    ggml_add_or_set(ctx, cgraph, ioj, gj);
+                }
             }
         } break;
         case GGML_OP_NONE: {
@@ -6721,7 +8690,25 @@ static void ggml_compute_backward(
         } //break;
     }
 
+    if (src0_needs_grads && !ggml_are_same_shape(src0, cgraph->grads[isrc0])) {
+        fprintf(stderr, "%s: grad shape mismatch for src0 of op %s: "
+                "src0=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] "
+                "grad=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "]\n",
+                __func__, ggml_op_name(tensor->op),
+                src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                cgraph->grads[isrc0]->ne[0], cgraph->grads[isrc0]->ne[1],
+                cgraph->grads[isrc0]->ne[2], cgraph->grads[isrc0]->ne[3]);
+    }
     GGML_ASSERT(!src0_needs_grads || ggml_are_same_shape(src0, cgraph->grads[isrc0]));
+    if (src1_needs_grads && !ggml_are_same_shape(src1, cgraph->grads[isrc1])) {
+        fprintf(stderr, "%s: grad shape mismatch for src1 of op %s: "
+                "src1=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] "
+                "grad=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "]\n",
+                __func__, ggml_op_name(tensor->op),
+                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                cgraph->grads[isrc1]->ne[0], cgraph->grads[isrc1]->ne[1],
+                cgraph->grads[isrc1]->ne[2], cgraph->grads[isrc1]->ne[3]);
+    }
     GGML_ASSERT(!src1_needs_grads || ggml_are_same_shape(src1, cgraph->grads[isrc1]));
     GGML_ASSERT(!src2_needs_grads || ggml_are_same_shape(src2, cgraph->grads[isrc2]));
 }
@@ -6834,7 +8821,9 @@ void ggml_build_forward_expand(struct ggml_cgraph * cgraph, struct ggml_tensor *
 void ggml_build_backward_expand(
         struct ggml_context *  ctx,
         struct ggml_cgraph  *  cgraph,
-        struct ggml_tensor  ** grad_accs) {
+        struct ggml_tensor  ** grad_accs,
+        enum   ggml_type       grad_type,
+        struct ggml_tensor  ** bf16_cache) {
     GGML_ASSERT(cgraph->n_nodes > 0);
     GGML_ASSERT(cgraph->grads);
     GGML_ASSERT(cgraph->grad_accs);
@@ -6843,7 +8832,7 @@ void ggml_build_backward_expand(
 
     memset(cgraph->grads,     0, cgraph->visited_hash_set.size*sizeof(struct ggml_tensor *));
     memset(cgraph->grad_accs, 0, cgraph->visited_hash_set.size*sizeof(struct ggml_tensor *));
-    bool * grads_needed = calloc(cgraph->visited_hash_set.size, sizeof(bool));
+    bool * grads_needed = (bool *) calloc(cgraph->visited_hash_set.size, sizeof(bool));
 
     {
         bool any_params = false;
@@ -6855,6 +8844,43 @@ void ggml_build_backward_expand(
         }
         GGML_ASSERT(any_params && "no trainable parameters found, did you forget to call ggml_set_param?");
         GGML_ASSERT(any_loss && "no training loss found, did you forget to call ggml_set_loss?");
+    }
+
+    // Auto-create BF16 cache for frozen quantized weights used in MUL_MAT backward.
+    // Creates BF16 leaf tensors (no CAST op) that share the weight's data layout.
+    // Disabled by default: the leaf is created in ctx_compute (reset per step) but
+    // the llama-context fill code expects it to persist, so the scheduler
+    // can't assign it a buffer and graph allocation aborts.  The fallback path
+    // (per-step ggml_cast) is functionally correct and ~7% slower; opt-in via
+    // LLAMA_BF16_SHADOW=1 once the lifetime issue is fixed.
+    bool bf16_cache_owned = false;
+    const char * env_bf16_shadow = getenv("LLAMA_BF16_SHADOW");
+    const bool bf16_shadow_enabled = env_bf16_shadow && env_bf16_shadow[0] == '1';
+    if (bf16_shadow_enabled && !bf16_cache && grad_type == GGML_TYPE_BF16) {
+        bf16_cache = (struct ggml_tensor **) calloc(cgraph->visited_hash_set.size, sizeof(struct ggml_tensor *));
+        bf16_cache_owned = true;
+
+        for (int i = 0; i < n_nodes_f; ++i) {
+            struct ggml_tensor * node = cgraph->nodes[i];
+            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_LORA) {
+                continue;
+            }
+            struct ggml_tensor * w = node->src[0];
+            if (!w || w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16) {
+                continue;
+            }
+            if (w->flags & GGML_TENSOR_FLAG_PARAM) {
+                continue;  // trainable weight — must cast fresh each step
+            }
+            const size_t h = ggml_hash_find(&cgraph->visited_hash_set, w);
+            if (h == GGML_HASHSET_FULL || bf16_cache[h]) {
+                continue;  // not in hash set or already cached
+            }
+            struct ggml_tensor * w_bf16 = ggml_new_tensor(ctx, GGML_TYPE_BF16, GGML_MAX_DIMS, w->ne);
+            ggml_set_output(w_bf16);
+            ggml_set_name(w_bf16, "bf16_shadow");
+            bf16_cache[h] = w_bf16;
+        }
     }
 
     for (int i = 0; i < n_nodes_f; ++i) {
@@ -6870,6 +8896,7 @@ void ggml_build_backward_expand(
             // gradients in node->src[0] for one reason or another have no effect on output gradients
             case GGML_OP_IM2COL:      // only used for its shape
             case GGML_OP_IM2COL_BACK: // same as IM2COL
+            case GGML_OP_FILL:        // output is constant, doesn't depend on input values
                 ignore_src[0] = true;
                 break;
             case GGML_OP_UNARY: {
@@ -6884,8 +8911,33 @@ void ggml_build_backward_expand(
             case GGML_OP_CPY:           // gradients in CPY target are irrelevant
             case GGML_OP_GET_ROWS:      // row indices not differentiable
             case GGML_OP_GET_ROWS_BACK: // same as for GET_ROWS
+            case GGML_OP_SET_ROWS:      // row indices not differentiable
             case GGML_OP_ROPE:          // positions not differentiable
                 ignore_src[1] = true;
+                break;
+
+            // gradients in node->src[2] for one reason or another have no effect on output gradients
+            case GGML_OP_MUL_MAT_ID:   // expert indices not differentiable
+                ignore_src[2] = true;
+                break;
+
+            // sparse attention: indices (src[3]) are not differentiable
+            case GGML_OP_SPARSE_ATTN:
+                ignore_src[3] = true;
+                break;
+
+            // sketch top-K: integer-output op, no inputs are differentiable
+            case GGML_OP_SKETCH_TOPK:
+                ignore_src[0] = true;
+                ignore_src[1] = true;
+                ignore_src[2] = true;
+                break;
+
+            // flash attention: mask (src[3]), sinks (src[4]), LSE (src[5]) are not differentiable
+            case GGML_OP_FLASH_ATTN_EXT:
+                ignore_src[3] = true;
+                ignore_src[4] = true;
+                ignore_src[5] = true;
                 break;
 
             default:
@@ -6895,7 +8947,7 @@ void ggml_build_backward_expand(
             if (!node->src[j] || ignore_src[j] || !grads_needed[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])]) {
                 continue;
             }
-            GGML_ASSERT(node->src[j]->type == GGML_TYPE_F32 || node->src[j]->type == GGML_TYPE_F16);
+            GGML_ASSERT(node->src[j]->type == GGML_TYPE_F32 || node->src[j]->type == GGML_TYPE_F16 || node->src[j]->type == GGML_TYPE_BF16);
             node_needs_grad = true;
             break;
         }
@@ -6905,7 +8957,8 @@ void ggml_build_backward_expand(
 
         // inplace operations are currently not supported
         GGML_ASSERT(!node->view_src || node->op == GGML_OP_CPY || node->op == GGML_OP_VIEW ||
-            node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE);
+            node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE ||
+            node->op == GGML_OP_SET_ROWS);
 
         const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
         GGML_ASSERT(ihash != GGML_HASHSET_FULL);
@@ -6921,13 +8974,35 @@ void ggml_build_backward_expand(
         grads_needed[ihash] = true;
     }
 
+    // Gradient checkpointing: allocate recomputation map if any checkpoint flags are set.
+    // ggml_compute_backward lazily builds recomputed tensor clones via ggml_recomp_ensure,
+    // which caches them in recomp_map. This allows the allocator to free original forward
+    // activations early (since backward ops reference clones, not originals).
+    struct ggml_tensor ** recomp_map = NULL;
+    {
+        bool has_checkpoints = false;
+        for (int i = 0; i < n_nodes_f; ++i) {
+            if (cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_CHECKPOINT) {
+                has_checkpoints = true;
+                break;
+            }
+        }
+        if (has_checkpoints) {
+            recomp_map = (struct ggml_tensor **) calloc(cgraph->visited_hash_set.size, sizeof(struct ggml_tensor *));
+        }
+    }
+
     for (int i = n_nodes_f - 1; i >= 0; --i) {
         // inplace operations to add gradients are not created by ggml_compute_backward except for gradient accumulation
         // use allocator to automatically make inplace operations
-        ggml_compute_backward(ctx, cgraph, i, grads_needed);
+        ggml_compute_backward(ctx, cgraph, i, grads_needed, recomp_map, grad_type, bf16_cache);
     }
 
+    free(recomp_map);
     free(grads_needed);
+    if (bf16_cache_owned) {
+        free(bf16_cache);
+    }
 }
 
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
@@ -7104,6 +9179,14 @@ void ggml_graph_reset(struct ggml_cgraph * cgraph) {
         struct ggml_tensor * node     = cgraph->nodes[i];
         struct ggml_tensor * grad_acc = ggml_graph_get_grad_acc(cgraph, node);
 
+        if (node->op == GGML_OP_OPT_STEP_EX) {
+            // clear the state (and re-seed a master copy from the parameter on the next step: the optimizer's job, see ggml_opt_reset)
+            for (int k = 4; k < 8; ++k) {
+                if (node->src[k]) {
+                    ggml_set_zero(node->src[k]);
+                }
+            }
+        }
         if (node->op == GGML_OP_OPT_STEP_ADAMW) {
             // clear momenta
             ggml_set_zero(node->src[2]);
@@ -7492,6 +9575,10 @@ void ggml_set_loss(struct ggml_tensor * tensor) {
     tensor->flags |= GGML_TENSOR_FLAG_LOSS;
 }
 
+void ggml_set_checkpoint(struct ggml_tensor * tensor) {
+    tensor->flags |= GGML_TENSOR_FLAG_CHECKPOINT;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void ggml_quantize_init(enum ggml_type type) {
@@ -7562,6 +9649,14 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_Q5_1:    result = quantize_q5_1(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q8_0:    result = quantize_q8_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_NVFP4:   result = quantize_nvfp4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_NF4:     result = quantize_nf4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_TQ3_0:   result = quantize_tq3_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_TQ4_0:   result = quantize_tq4_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_PQ5_0:   result = quantize_pq5_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_PQ3_0:   result = quantize_pq3_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_PQ4_0:   result = quantize_pq4_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_PQ4_1:   result = quantize_pq4_1(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q2_K:    result = quantize_q2_K(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q3_K:    result = quantize_q3_K(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_K:    result = quantize_q4_K(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

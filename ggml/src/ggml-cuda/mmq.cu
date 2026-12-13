@@ -8,6 +8,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_Q4_0:
             mul_mat_q_case<GGML_TYPE_Q4_0>(ctx, args, stream);
             break;
+        case GGML_TYPE_TQ4_0:
+            mul_mat_q_case<GGML_TYPE_TQ4_0>(ctx, args, stream);
+            break;
         case GGML_TYPE_Q4_1:
             mul_mat_q_case<GGML_TYPE_Q4_1>(ctx, args, stream);
             break;
@@ -22,6 +25,18 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             break;
         case GGML_TYPE_MXFP4:
             mul_mat_q_case<GGML_TYPE_MXFP4>(ctx, args, stream);
+            break;
+        case GGML_TYPE_NF4:
+            mul_mat_q_case<GGML_TYPE_NF4>(ctx, args, stream);
+            break;
+        case GGML_TYPE_TQ3_0:
+            mul_mat_q_case<GGML_TYPE_TQ3_0>(ctx, args, stream);
+            break;
+        case GGML_TYPE_PQ3_0:
+            mul_mat_q_case<GGML_TYPE_PQ3_0>(ctx, args, stream);
+            break;
+        case GGML_TYPE_PQ4_0:
+            mul_mat_q_case<GGML_TYPE_PQ4_0>(ctx, args, stream);
             break;
         case GGML_TYPE_Q2_K:
             mul_mat_q_case<GGML_TYPE_Q2_K>(ctx, args, stream);
@@ -133,8 +148,21 @@ void ggml_cuda_mul_mat_q(
                                         ne11, ne12, ne13, stream);
 
             } else {
+                // PolarQuant: FWHT activation rotation for PQ types
+                // PQ4_0 uses fused FWHT+Q8_1 kernel (no buffer needed).
+                // PQ3_0 still uses separate FWHT buffer path.
+                // PQ4_0 uses fused FWHT+Q8_1 kernel (no separate buffer needed).
+                // PQ3_0 still uses separate FWHT buffer path.
+                const bool needs_fwht_buf = (src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ4_0 || src0->type == GGML_TYPE_PQ5_0);
+                if (needs_fwht_buf) {
+                    const size_t needed = (size_t)(ne10_padded * ne11 * ne12 * ne13) * sizeof(float);
+                    set_fwht_buffer(ctx.get_fwht_tmp(needed), needed);
+                }
                 quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);
+                if (needs_fwht_buf) {
+                    set_fwht_buffer(nullptr, 0);
+                }
             }
             CUDA_CHECK(cudaGetLastError());
         }
@@ -196,8 +224,18 @@ void ggml_cuda_mul_mat_q(
             quantize_mmq_mxfp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
                                     ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
         } else {
+            // PolarQuant: PQ4_0 uses fused FWHT+Q8_1 kernel (no buffer needed).
+            // PQ3_0 still needs separate FWHT buffer path.
+            const bool needs_fwht_buf = (src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0);
+            if (needs_fwht_buf) {
+                const size_t needed = (size_t)(ne10_padded * ne11_flat * ne12_flat * ne13_flat) * sizeof(float);
+                set_fwht_buffer(ctx.get_fwht_tmp(needed), needed);
+            }
             quantize_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+            if (needs_fwht_buf) {
+                set_fwht_buffer(nullptr, 0);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -268,11 +306,16 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 
     switch (type) {
         case GGML_TYPE_Q4_0:
+        case GGML_TYPE_TQ4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NF4:
+        case GGML_TYPE_TQ3_0:
+        case GGML_TYPE_PQ3_0:
+        case GGML_TYPE_PQ4_0:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:

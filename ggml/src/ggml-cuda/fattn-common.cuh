@@ -17,6 +17,9 @@
 // Still, the value range should be shifted as much as necessary but as little as possible.
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
+// Note for the LSE side output (read by the backward kernel): the kernels track KQ_max = max(KQ) + FATTN_KQ_MAX_OFFSET
+// and accumulate sum = sum(exp(KQ - KQ_max)), so log-sum-exp(KQ) = KQ_max + log(sum). The offset is already inside
+// KQ_max; adding it again over-estimated LSE by 3 ln 2 (P came out 8x too small in the backward).
 
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
@@ -25,8 +28,10 @@ typedef void (* fattn_kernel_t)(
         const char * __restrict__ mask,
         const char * __restrict__ sinks,
         const int  * __restrict__ KV_max,
+        const int  * __restrict__ KV_min,
         float      * __restrict__ dst,
         float2     * __restrict__ dst_meta,
+        float      * __restrict__ dst_lse,
         const float scale,
         const float max_bias,
         const float m0,
@@ -257,6 +262,46 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     return sum;
 }
 
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_tq3_0(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+
+    const block_tq3_0 * K_tq3 = (const block_tq3_0 *) K_c;
+    GGML_UNUSED(Q_v);
+
+    float sum = 0.0f;
+
+    // TQ3_0: uniform 3-bit, val = (idx - 4) * d.
+    // Scalar implementation for cross-platform correctness.
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+
+        const int elem = k_KQ * 4;
+        const int ib   = elem / QK_TQ3_0;
+        const int j0   = elem % QK_TQ3_0;
+
+        // Symmetric: val = (idx - 3.5) * d
+        const float K_d = __half2float(K_tq3[ib].d);
+        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
+        const int u = Q_q8[k_KQ_0/nthreads];
+        const int8_t * q8 = (const int8_t *)&u;
+
+        float local_sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int jj = j0 + j;
+            const int lo = (K_tq3[ib].qs[jj/4] >> (2*(jj%4))) & 0x3;
+            const int hi = (K_tq3[ib].qh[jj/8] >> (jj%8)) & 0x1;
+            const float K_val = ((float)(lo | (hi << 2)) - 3.5f) * K_d;
+            local_sum += K_val * (float)q8[j] * Q_ds.x;
+        }
+        sum += local_sum;
+    }
+
+    return sum;
+}
+
 template <typename Tds, int ni>
 static __device__ __forceinline__ void quantize_q8_1_to_shared(
     const float * __restrict__ x, const float scale, int * __restrict__ yq32, void * __restrict__ yds) {
@@ -291,7 +336,18 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
         }
     }
 
-    yq32[threadIdx.x] = q32;
+    // [TAG_FATTN_VEC_Q8_1_QUANTIZE_RACE] Only the first ni lanes own a slot in yq32.
+    // Without this guard the excess lanes (ni <= threadIdx.x < WARP_SIZE, hit for D == 64
+    // where ni == 16) store their zero-padding q32 past the end of the ni-int yq32 region,
+    // which is exactly where yds lives (callers lay out yds at yq32 + ni). That store races
+    // the yds store below (write/write hazard on the d/sum words, flagged by racecheck) and
+    // violates the __restrict__ contract between yq32 and yds, so store order is up to the
+    // compiler: if the padding store lands last, Q_ds reads back 0 and the whole Q block is
+    // silently dropped from the attention sum. ni is a template parameter, so for
+    // ni == WARP_SIZE the guard folds away and codegen is unchanged.
+    if (ni == WARP_SIZE || threadIdx.x < ni) {
+        yq32[threadIdx.x] = q32;
+    }
     if (threadIdx.x % QI8_1 == 0 && (ni == WARP_SIZE || threadIdx.x < ni)) {
         if (std::is_same<Tds, half2>::value) {
             ((half2  *) yds)[threadIdx.x/QI8_1] =  make_half2(d, sum);
@@ -533,6 +589,49 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict
     }
 }
 
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_tq3_0(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
+    const block_tq3_0 * x = (const block_tq3_0 *) vx;
+
+    const int64_t ib  = i0 / QK_TQ3_0;
+    const int     iqs = i0 % QK_TQ3_0;
+
+    // Extract ne consecutive 3-bit values and dequantize
+    static_assert(ne == 2 || ne == 4, "bad ne");
+
+#ifdef FP16_AVAILABLE
+    if constexpr (std::is_same_v<T, half>) {
+        const half2 d = __half2half2(x[ib].d);
+
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            const int j0 = iqs + l0;
+            const int j1 = iqs + l0 + 1;
+            const int8_t lo0 = (x[ib].qs[j0/4] >> (2*(j0%4))) & 0x3;
+            const int8_t hi0 = (x[ib].qh[j0/8] >> (j0%8)) & 0x1;
+            const int8_t lo1 = (x[ib].qs[j1/4] >> (2*(j1%4))) & 0x3;
+            const int8_t hi1 = (x[ib].qh[j1/8] >> (j1%8)) & 0x1;
+            const float v0 = (float)(lo0 | (hi0 << 2)) - 3.5f;
+            const float v1 = (float)(lo1 | (hi1 << 2)) - 3.5f;
+            ((half2 *) dst)[l0/2] = d * make_half2(v0, v1);
+        }
+    } else
+#endif // FP16_AVAILABLE
+    if constexpr (std::is_same_v<T, float>) {
+        const float d = x[ib].d;
+
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            const int j = iqs + l;
+            const int8_t lo = (x[ib].qs[j/4] >> (2*(j%4))) & 0x3;
+            const int8_t hi = (x[ib].qh[j/8] >> (j%8)) & 0x1;
+            ((float *) dst)[l] = d * ((float)(lo | (hi << 2)) - 3.5f);
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "unsupported type");
+    }
+}
+
 template <ggml_type type_K, int D, int nthreads>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
@@ -547,6 +646,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_q5_1<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q8_0) {
         return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_TQ3_0) {
+        return vec_dot_fattn_vec_KQ_tq3_0<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -567,6 +668,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_q5_1<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_Q8_0) {
         return dequantize_V_q8_0<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_TQ3_0) {
+        return dequantize_V_tq3_0<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;
@@ -626,10 +729,65 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+// Scans mask LOW→HIGH to find the first non-masked KV tile per Q-tile.
+// Mirror of flash_attn_mask_to_KV_max which scans HIGH→LOW for the last non-masked tile.
+// Together they define the valid KV range [KV_min, KV_max) per Q-tile, enabling
+// block-diagonal tile-skipping for packed multi-sequence training.
+template <int ncols1>
+__launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+static __global__ void flash_attn_mask_to_KV_min(
+        const half2 * __restrict__ mask, int * __restrict__ KV_min, const int ne30, const int s31, const int s33) {
+    const int ne31     = gridDim.x;
+    const int tid      = threadIdx.x;
+    const int sequence = blockIdx.y;
+    const int jt       = blockIdx.x;
+
+    mask += sequence*s33 + jt*ncols1*s31;
+
+    __shared__ int buf_iw[WARP_SIZE];
+    if (tid < WARP_SIZE) {
+        buf_iw[tid] = 1;
+    }
+    __syncthreads();
+
+    // Scan from position 0 upward, looking for first non-inf tile.
+    int KV_min_sj = 0;
+    for (; KV_min_sj < ne30 * FATTN_KQ_STRIDE; KV_min_sj += FATTN_KQ_STRIDE) {
+        int all_inf = 1;
+
+#pragma unroll
+        for (int j = 0; j < ncols1; ++j) {
+            const float2 tmp = __half22float2(mask[j*s31 + KV_min_sj/2 + tid]);
+            all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
+        }
+
+        all_inf = warp_reduce_all(all_inf);
+        if (tid % WARP_SIZE == 0) {
+            buf_iw[tid / WARP_SIZE] = all_inf;
+        }
+        __syncthreads();
+        all_inf = buf_iw[tid % WARP_SIZE];
+        __syncthreads();
+        all_inf = warp_reduce_all(all_inf);
+
+        if (!all_inf) {
+            break;
+        }
+    }
+
+    // KV_min_sj is tile-aligned position of first non-inf tile, or ne30*FATTN_KQ_STRIDE if all inf.
+    if (threadIdx.x != 0) {
+        return;
+    }
+
+    KV_min[sequence*ne31 + jt] = KV_min_sj;
+}
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup(
-        float * __restrict__ dst, const float2 * __restrict__ dst_fixup, const int ne01, const int ne02, const int ne03,
+        float * __restrict__ dst, const float2 * __restrict__ dst_fixup, float * __restrict__ dst_lse,
+        const int ne01, const int ne02, const int ne03,
         const int ne11, const int ne12, const int nbatch_fa) {
     constexpr int ncols = ncols1*ncols2;
 
@@ -723,6 +881,12 @@ static __global__ void flash_attn_stream_k_fixup(
 
     // Write back final result:
     *dst = dst_val / rowsum;
+
+    // Write LSE for backward (one thread per column)
+    if (dst_lse && tid == 0) {
+        const int col_idx = (sequence*ne01 + jt*ncols1 + j)*ne02 + (zt_Q + c);
+        dst_lse[col_idx] = max_val + logf(rowsum);
+    }
 }
 
 template<int D> // D == head size
@@ -731,6 +895,7 @@ static __global__ void flash_attn_combine_results(
         const float  * __restrict__ VKQ_parts,
         const float2 * __restrict__ VKQ_meta,
         float * __restrict__ dst,
+        float * __restrict__ dst_lse,
         const int parallel_blocks) {
     // Dimension 0: threadIdx.x
     // Dimension 1: blockIdx.x
@@ -776,6 +941,11 @@ static __global__ void flash_attn_combine_results(
     }
 
     dst[tid] = VKQ_numerator / VKQ_denominator;
+
+    if (dst_lse && tid == 0) {
+        const int j_dst_unrolled = (sequence*ne01 + col)*ne02 + head;
+        dst_lse[j_dst_unrolled] = kqmax + logf(VKQ_denominator);
+    }
 }
 
 template <int DV, int ncols1, int ncols2>
@@ -793,6 +963,8 @@ void launch_fattn(
 
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * lse_tensor = dst->src[5];  // LSE output for backward (may be NULL during inference)
+    float * dst_lse = lse_tensor ? (float *) lse_tensor->data : nullptr;
 
     ggml_tensor * KQV = dst;
 
@@ -814,6 +986,7 @@ void launch_fattn(
     ggml_cuda_pool_alloc<half>   K_f16(pool);
     ggml_cuda_pool_alloc<half>   V_f16(pool);
     ggml_cuda_pool_alloc<int>    KV_max(pool);
+    ggml_cuda_pool_alloc<int>    KV_min(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
 
@@ -911,6 +1084,11 @@ void launch_fattn(
         flash_attn_mask_to_KV_max<ncols1><<<blocks_num_KV_max, block_dim_KV_max, 0, main_stream>>>
             ((const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
         CUDA_CHECK(cudaGetLastError());
+
+        KV_min.alloc(ne_KV_max);
+        flash_attn_mask_to_KV_min<ncols1><<<blocks_num_KV_max, block_dim_KV_max, 0, main_stream>>>
+            ((const half2 *) mask->data, KV_min.ptr, iter_k, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
     }
 
     const dim3 block_dim(warp_size, nwarps, 1);
@@ -1004,7 +1182,8 @@ void launch_fattn(
         mask ? ((const char *) mask->data) : nullptr,
         sinks ? ((const char *) sinks->data) : nullptr,
         KV_max.ptr,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+        KV_min.ptr,
+        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr, dst_lse,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13,
@@ -1021,7 +1200,7 @@ void launch_fattn(
 
             flash_attn_stream_k_fixup<DV, ncols1, ncols2>
                 <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
-                ((float *) KQV->data, dst_tmp_meta.ptr, Q->ne[1], Q->ne[2], Q->ne[3], K->ne[1], K->ne[2], nbatch_fa);
+                ((float *) KQV->data, dst_tmp_meta.ptr, dst_lse, Q->ne[1], Q->ne[2], Q->ne[3], K->ne[1], K->ne[2], nbatch_fa);
         }
     } else if (parallel_blocks > 1) {
         const dim3 block_dim_combine(DV, 1, 1);
@@ -1030,7 +1209,7 @@ void launch_fattn(
 
         flash_attn_combine_results<DV>
             <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
-            (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+            (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, dst_lse, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());
 }

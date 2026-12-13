@@ -78,7 +78,10 @@ extern "C" {
 
     GGML_API struct gguf_context * gguf_init_empty(void);
     GGML_API struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_params params);
-    //GGML_API struct gguf_context * gguf_init_from_buffer(..);
+    // Parses the header (KV pairs + tensor infos) of a GGUF image held in memory. `size` must cover at least the header; with
+    // params.no_alloc = true the tensor data section is never read, so a header-only image (bytes [0, gguf_get_data_offset) of a
+    // file) is enough. With no_alloc = false the whole data section must be present. POSIX only (uses fmemopen); returns NULL elsewhere.
+    GGML_API struct gguf_context * gguf_init_from_buffer(const void * data, size_t size, struct gguf_init_params params);
 
     GGML_API void gguf_free(struct gguf_context * ctx);
 

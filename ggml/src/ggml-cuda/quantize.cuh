@@ -5,6 +5,11 @@
 
 #include <cstdint>
 
+// FWHT buffer for TQ4_0 mmq quantize. Set by mmq dispatch before calling
+// quantize_mmq_q8_1_cuda. Plain global (not thread_local) — safe because
+// CUDA graph evaluation is single-threaded per context.
+void set_fwht_buffer(float * buf, size_t size);
+
 #define CUDA_QUANTIZE_BLOCK_SIZE     256
 #define CUDA_QUANTIZE_BLOCK_SIZE_MMQ 128
 

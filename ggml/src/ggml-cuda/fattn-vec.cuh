@@ -25,8 +25,10 @@ static __global__ void flash_attn_ext_vec(
         const char * __restrict__ mask,
         const char * __restrict__ sinks,
         const int  * __restrict__ KV_max,
+        const int  * __restrict__ KV_min,
         float      * __restrict__ dst,
         float2     * __restrict__ dst_meta,
+        float      * __restrict__ dst_lse,
         const float scale,
         const float max_bias,
         const float m0,
@@ -44,7 +46,7 @@ static __global__ void flash_attn_ext_vec(
 
     // Skip unused kernel variants for faster compilation:
     if (use_logit_softcap && !(D == 128 || D == 256)) {
-        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_min, dst, dst_meta, dst_lse, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
             ne00, ne01, ne02, ne03,
                   nb01, nb02, nb03,
@@ -237,10 +239,16 @@ static __global__ void flash_attn_ext_vec(
     }
 
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
-    K     += blockIdx.y*nthreads * nb11;
-    V     += blockIdx.y*nthreads * nb21;
-    maskh += blockIdx.y*nthreads;
-    for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
+    const int k_VKQ_min = KV_min ? KV_min[sequence*gridDim.x + blockIdx.x] : 0;
+    int k_VKQ_start = blockIdx.y*nthreads;
+    if (k_VKQ_start < k_VKQ_min) {
+        const int stride = gridDim.y*nthreads;
+        k_VKQ_start += ((k_VKQ_min - k_VKQ_start + stride - 1) / stride) * stride;
+    }
+    K     += k_VKQ_start * nb11;
+    V     += k_VKQ_start * nb21;
+    maskh += k_VKQ_start;
+    for (int k_VKQ_0 = k_VKQ_start; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
              K += gridDim.y*nthreads*nb11, V += gridDim.y*nthreads*nb21, maskh += gridDim.y*nthreads) {
 
@@ -355,6 +363,20 @@ static __global__ void flash_attn_ext_vec(
             }
 #endif // V_DOT2_F32_F16_AVAILABLE
         }
+
+#ifndef GGML_USE_HIP
+        // [TAG_FATTN_VEC_KQ_LOOPBACK_RACE] Close the read->write cycle on the KQ scores.
+        // The __syncwarp() above orders this iteration's KQ stores against its KQ loads, but
+        // nothing orders those loads against the NEXT iteration's stores to the same slots:
+        // with independent thread scheduling (Volta+) a lane can run ahead through the loop
+        // back-edge and overwrite KQ[j*nthreads + tid] while a sibling lane is still loading
+        // that slot for the V accumulation (racecheck: the score STS at the top of the loop
+        // racing the unrolled LDS chain here - loop-carried WAR on every KQ slot). All
+        // accesses are warp-local (each warp only ever reads its own 32-score segment), so a
+        // warp barrier suffices; on HIP wavefronts execute in lockstep and __syncwarp() is
+        // unavailable, mirroring the #ifndef on the syncwarp above.
+        __syncwarp();
+#endif // GGML_USE_HIP
     }
 
     if (sinks && blockIdx.y == 0) {
@@ -481,6 +503,10 @@ static __global__ void flash_attn_ext_vec(
                 }
                 dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
             }
+
+            if (dst_lse && gridDim.y == 1 && tid == 0) {
+                dst_lse[(sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head] = KQ_max[j_VKQ] + logf(KQ_sum[j_VKQ]);
+            }
         }
 
         if (j_VKQ < ncols-1) {
@@ -493,7 +519,7 @@ static __global__ void flash_attn_ext_vec(
         dst_meta[((sequence*int(ne01.z) + ic0 + tid)*ne02 + head)*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
     }
 #else
-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_min, dst, dst_meta, dst_lse, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
         ne00, ne01, ne02, ne03,
               nb01, nb02, nb03,
@@ -563,6 +589,10 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q5_0); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q5_1); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q8_0); \
+
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_0);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_0);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_0);
 
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q4_0)

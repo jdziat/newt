@@ -1,0 +1,33 @@
+#version 450
+
+// GGML_OP_DSV4_MOE_WSUM (see ggml_dsv4_moe_wsum): dst[e, t] = sum_i x[e, i, t] * w[i, t], accumulated in the order i = 0, 1, ... (the CPU kernel's order).
+// One thread per (e, t).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X0 { float xv[]; };
+layout(binding = 1) readonly buffer W0 { float wv[]; };
+layout(binding = 2) buffer D0 { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint ne, n_used, n_tok;
+    uint x_off, w_off, d_off;   // misalignment in floats
+};
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= ne * n_tok) {
+        return;
+    }
+    const uint t = gid / ne;
+    const uint e = gid % ne;
+    const uint xb = x_off + t * ne * n_used + e;
+    const uint wb = w_off + t * n_used;
+    // precise: no fma contraction, so the rounding is the plain graph's (a MUL node, then one ADD node per expert)
+    precise float acc = xv[xb] * wv[wb];
+    for (uint i = 1; i < n_used; ++i) {
+        precise float m = xv[xb + i * ne] * wv[wb + i];
+        acc = acc + m;
+    }
+    dst[d_off + gid] = acc;
+}

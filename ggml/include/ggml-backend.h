@@ -148,6 +148,9 @@ extern "C" {
         bool buffer_from_host_ptr;
         // event synchronization
         bool events;
+        // memory-mapped model loading is beneficial on this device (false for iGPUs, where
+        // mmap duplicates the model in unified memory — see load-mode AUTO in the loader)
+        bool mmap_support;
     };
 
     // all the device properties

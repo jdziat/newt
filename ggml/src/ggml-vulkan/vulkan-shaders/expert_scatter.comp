@@ -1,0 +1,41 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#include "types.glsl"
+
+layout (push_constant) uniform parameter
+{
+    uint32_t total_assignments;
+    uint32_t M;              // output dim (ne01)
+    uint32_t stride_d;       // stride of D in elements
+    uint32_t batch_stride_d; // batch stride of D in elements
+} p;
+
+#define BLOCK_SIZE 256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer SORTED_IDS {uint sorted_token_ids[];};
+layout (binding = 1) readonly buffer D_SORTED {float data_d_sorted[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+
+void main() {
+    const uint assignment_idx = gl_WorkGroupID.x;
+
+    if (assignment_idx >= p.total_assignments) {
+        return;
+    }
+
+    const uint packed = sorted_token_ids[assignment_idx];
+    const uint ii0 = packed & 0xFFFF;
+    const uint ii1 = packed >> 16;
+
+    const uint tid = gl_LocalInvocationID.x;
+
+    for (uint m = tid; m < p.M; m += BLOCK_SIZE) {
+        const uint src_offset = assignment_idx * p.M + m;
+        const uint dst_offset = ii1 * p.batch_stride_d + ii0 * p.stride_d + m;
+        data_d[dst_offset] = data_d_sorted[src_offset];
+    }
+}

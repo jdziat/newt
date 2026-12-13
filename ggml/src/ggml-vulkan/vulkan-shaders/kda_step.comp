@@ -1,0 +1,88 @@
+#version 450
+
+// One fused KDA decode step (see ggml_kda_step): state decay, delta-rule update and output read.
+// A workgroup owns ROWS rows (v index) of one head's [S, S] state; each thread owns one row, so there are no cross-thread
+// reductions on the state. The state is read twice (L2-resident second pass) and written once.
+// Everything is bounded: S is fixed at 128 and gl_WorkGroupID is checked against H and B.
+
+#extension GL_EXT_control_flow_attributes : require
+
+#include "types.glsl"
+
+#define S 128
+
+layout(constant_id = 0) const uint ROWS = 32;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer S0 { float st[]; };
+layout(binding = 1) readonly buffer Q0 { float qv[]; };
+layout(binding = 2) readonly buffer K0 { float kv[]; };
+layout(binding = 3) readonly buffer V0 { float vv[]; };
+layout(binding = 4) readonly buffer G0 { float gk[]; };
+layout(binding = 5) readonly buffer B0 { float bt[]; };
+layout(binding = 6) buffer D0 { float dst[]; };
+layout(binding = 7) readonly buffer T0 { float dtb[]; }; // gate bias [S * H] (bound to gk when the gate is not folded in)
+layout(binding = 8) readonly buffer A0 { float ah[]; };  // per-head A [H]
+
+layout(push_constant) uniform PushConstants {
+    uint q_nb1, q_nb3, k_nb1, k_nb3, v_nb1, v_nb3; // strides in floats
+    uint s_off, q_off, k_off, v_off, g_off, b_off, d_off; // misalignment in floats
+    uint n_head, n_seq;
+    float eps, scale;
+    uint dt_off, a_off;
+    float lower_bound;
+    uint gated;
+};
+
+shared float sh_k[S];
+shared float sh_q[S];
+shared float sh_e[S];
+
+void main() {
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint blocks = S / ROWS;
+    const uint h      = gl_WorkGroupID.x / blocks;
+    const uint blk    = gl_WorkGroupID.x % blocks;
+    const uint b      = gl_WorkGroupID.y;
+    if (h >= n_head || b >= n_seq) {
+        return;
+    }
+    const uint row = blk * ROWS + tid;
+
+    for (uint i = tid; i < S; i += ROWS) {
+        sh_k[i] = kv[k_off + h * k_nb1 + b * k_nb3 + i];
+        sh_q[i] = qv[q_off + h * q_nb1 + b * q_nb3 + i];
+        const float g = gk[g_off + (b * n_head + h) * S + i];
+        // gated: gk = lower_bound * sigmoid(-(a_h * (x + dt))) (the ADD, MUL, NEG, SIGMOID, SCALE chain of the graph path)
+        sh_e[i] = gated != 0 ? exp(lower_bound / (1.0 + exp(ah[a_off + h] * (g + dtb[dt_off + h * S + i])))) : exp(g);
+    }
+    barrier();
+
+    float qq = 0.0;
+    float kk = 0.0;
+    [[unroll]] for (uint i = 0; i < S; ++i) {
+        qq += sh_q[i] * sh_q[i];
+        kk += sh_k[i] * sh_k[i];
+    }
+    const float qs = scale / sqrt(qq + eps);
+    const float ks = 1.0 / sqrt(kk + eps);
+    const float beta = 1.0 / (1.0 + exp(-bt[b_off + b * n_head + h]));
+
+    const uint sbase = s_off + (b * n_head + h) * S * S + row;
+
+    float kstate = 0.0;
+    for (uint c = 0; c < S; ++c) {
+        kstate += st[sbase + c * S] * sh_e[c] * (sh_k[c] * ks);
+    }
+    const float coef = beta * (vv[v_off + h * v_nb1 + b * v_nb3 + row] - kstate);
+
+    const uint obase = d_off + S * n_head * n_seq + (b * n_head + h) * S * S + row;
+    float acc = 0.0;
+    for (uint c = 0; c < S; ++c) {
+        const float ns = st[sbase + c * S] * sh_e[c] + coef * (sh_k[c] * ks);
+        dst[obase + c * S] = ns;
+        acc += ns * (sh_q[c] * qs);
+    }
+    dst[d_off + (b * n_head + h) * S + row] = acc;
+}

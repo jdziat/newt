@@ -4,7 +4,7 @@
 
 #include "types.glsl"
 
-#if defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+#if defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL) || defined(DATA_A_TQ3_0)
 FLOAT_TYPE get_dm(uint ib) {
     return FLOAT_TYPE(data_a[ib].d);
 }
@@ -128,6 +128,35 @@ i32vec2 repack(uint ib, uint iqs) {
 }
 
 FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
+    return FLOAT_TYPE(da * dsb.x * float(q_sum) * 0.5);
+}
+#endif
+
+#if defined(DATA_A_TQ3_0)
+// 1-byte loads for tq3_0 blocks (14 bytes)
+i32vec2 repack(uint ib, uint iqs) {
+    // 8 values per iqs step, starting at position iqs*8
+    const uint base = iqs * 8u;
+    i8vec4 v0, v1;
+
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint j = base + i;
+        uint lo = (uint(data_a[ib].qs[j / 4u]) >> (2u * (j % 4u))) & 0x3u;
+        uint hi = (uint(data_a[ib].qh[j / 8u]) >> (j % 8u)) & 0x1u;
+        v0[i] = int8_t(int(lo | (hi << 2u)) * 2 - 7);
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint j = base + 4u + i;
+        uint lo = (uint(data_a[ib].qs[j / 4u]) >> (2u * (j % 4u))) & 0x3u;
+        uint hi = (uint(data_a[ib].qh[j / 8u]) >> (j % 8u)) & 0x1u;
+        v1[i] = int8_t(int(lo | (hi << 2u)) * 2 - 7);
+    }
+
+    return i32vec2(pack32(v0), pack32(v1));
+}
+
+FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
+    // scale = d/2, so val = (2*idx-7) * d/2; dp4a gives sum of (2*idx-7)*q8, multiply by d/2 * dsb.x
     return FLOAT_TYPE(da * dsb.x * float(q_sum) * 0.5);
 }
 #endif

@@ -1,0 +1,81 @@
+#version 450
+
+// GGML_OP_MUL_MAT_ID_BACK_X: dst[:, r, t] = sum over slots s = r, r + n_b_used, ... of token t of
+//   sum_j grad[j, s, t] * W[ids[s, t]][j, :]
+// W is the frozen quantized expert stack, never converted as a whole: every invocation dequantises the pair of columns it owns
+// (the same (ib, iqs) mapping as get_rows_quant.comp) of row j of the routed expert on the fly and accumulates in F32.
+// One workgroup owns 128 columns of one (r, t); each output element is summed by one invocation in ascending (s, j) order,
+// so the result is deterministic and no atomics or temporaries are needed.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "types.glsl"
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#if defined(A_TYPE_PACKED16)
+layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
+#endif
+#if defined(A_TYPE_PACKED32)
+layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
+#endif
+
+layout (push_constant) uniform parameter
+{
+    uint k;        // ne00 of W (columns of one row)
+    uint m;        // rows of one expert
+    uint n_used;
+    uint n_b_used;
+    uint nbw1;     // row stride of W in blocks
+    uint nbw2;     // expert stride of W in blocks
+    uint nbg1;     // grad strides in floats
+    uint nbg2;
+    uint nbi1;     // ids stride between tokens (int32 units)
+    uint nbd1;     // dst strides in floats
+    uint nbd2;
+} p;
+
+layout (binding = 1) readonly buffer G {float data_g[];};
+layout (binding = 2) readonly buffer I {int data_i[];};
+layout (binding = 3) writeonly buffer D {float data_d[];};
+
+#include "dequant_funcs.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+    const uint i00 = (gl_WorkGroupID.x*64 + gl_LocalInvocationID.x)*2;   // even column index, as in get_rows_quant
+    const uint r = gl_WorkGroupID.y;
+    const uint t = gl_WorkGroupID.z;
+    if (i00 >= p.k) {
+        return;
+    }
+
+    const uint blk   = i00/QUANT_K;                 // block within the row
+    const uint iqs   = (i00%QUANT_K)/QUANT_R;       // quant index
+    const uint iybs  = i00 - i00%QUANT_K;           // first column of the block
+    const uint y_off = QUANT_R == 1 ? 1 : QUANT_K/2;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    for (uint s = r; s < p.n_used; s += p.n_b_used) {
+        const uint e = uint(data_i[s + t*p.nbi1]);
+        const uint gbase = s*p.nbg1 + t*p.nbg2;
+        for (uint j = 0; j < p.m; ++j) {
+            const uint ib = e*p.nbw2 + j*p.nbw1 + blk;
+            vec2 v = dequantize(ib, iqs, 0);
+            const vec2 dm = get_dm(ib, 0);
+            v = v*dm.x + dm.y;
+            const float g = data_g[gbase + j];
+            acc0 = fma(v.x, g, acc0);
+            acc1 = fma(v.y, g, acc1);
+        }
+    }
+
+    data_d[r*p.nbd1 + t*p.nbd2 + iybs + iqs]         = acc0;
+    data_d[r*p.nbd1 + t*p.nbd2 + iybs + iqs + y_off] = acc1;
+}

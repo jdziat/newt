@@ -383,6 +383,7 @@ static void ggml_backend_cpu_device_get_props(ggml_backend_dev_t dev, struct ggm
         /* .host_buffer           = */ false,
         /* .buffer_from_host_ptr  = */ true,
         /* .events                = */ false,
+        /* .mmap_support          = */ true,
     };
 }
 
@@ -448,12 +449,85 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return max_bias == 0.0f;
         }
         case GGML_OP_IM2COL_BACK:
-            return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
+            return src0->type == GGML_TYPE_F32 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
         case GGML_OP_GET_ROWS_BACK:
             return src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16;
+        case GGML_OP_LITTLEBIT_MUL_MAT:
+            // u I8, x F32, v I8, h/g/l F16, packed bytes per row == ceil(r/8), 2D activations; optional fused residual in src[6..10]
+            if (!(op->src[0]->type == GGML_TYPE_I8 && op->src[1]->type == GGML_TYPE_F32 &&
+                  op->src[2]->type == GGML_TYPE_I8 && op->src[3]->type == GGML_TYPE_F16 &&
+                  op->src[4]->type == GGML_TYPE_F16 && op->src[5]->type == GGML_TYPE_F16 &&
+                  op->type == GGML_TYPE_F32 &&
+                  op->src[0]->ne[0] == (op->src[5]->ne[0] + 7) / 8 && op->src[2]->ne[0] == op->src[0]->ne[0] &&
+                  op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+                  op->src[1]->nb[0] == sizeof(float) && ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[2]))) {
+                return false;
+            }
+            if (op->src[6] != nullptr) {
+                return ggml_littlebit_get_act_bits(op) == 16 &&
+                       op->src[7] != nullptr && op->src[8] != nullptr && op->src[9] != nullptr && op->src[10] != nullptr &&
+                       op->src[6]->type == GGML_TYPE_I8 && op->src[7]->type == GGML_TYPE_I8 &&
+                       op->src[8]->type == GGML_TYPE_F16 && op->src[9]->type == GGML_TYPE_F16 && op->src[10]->type == GGML_TYPE_F16 &&
+                       op->src[6]->ne[0] == (op->src[10]->ne[0] + 7) / 8 && op->src[7]->ne[0] == op->src[6]->ne[0] &&
+                       op->src[6]->ne[1] == op->src[0]->ne[1] && op->src[7]->ne[1] == op->src[2]->ne[1] &&
+                       ggml_is_contiguous_rows(op->src[6]) && ggml_is_contiguous_rows(op->src[7]);
+            }
+            return true;
+        case GGML_OP_LITTLEBIT_MUL_MAT_ID:
+            // u/v I8 [rb, d, E], h/g/l F16 [d, E], x F32 [d_in, n_x, n_tokens] with contiguous rows, ids I32; optional fused residual in src[7..11]
+            if (!(op->src[0]->type == GGML_TYPE_I8 && op->src[1]->type == GGML_TYPE_F32 &&
+                  op->src[2]->type == GGML_TYPE_I8 && op->src[3]->type == GGML_TYPE_F16 &&
+                  op->src[4]->type == GGML_TYPE_F16 && op->src[5]->type == GGML_TYPE_F16 &&
+                  op->src[6] != nullptr && op->src[6]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 &&
+                  op->src[0]->ne[0] == (op->src[5]->ne[0] + 7) / 8 && op->src[2]->ne[0] == op->src[0]->ne[0] &&
+                  op->src[0]->ne[2] == op->src[5]->ne[1] && op->src[2]->ne[2] == op->src[0]->ne[2] &&
+                  op->src[3]->ne[1] == op->src[0]->ne[2] && op->src[4]->ne[1] == op->src[0]->ne[2] &&
+                  op->src[1]->ne[3] == 1 && op->src[1]->ne[1] > 0 && op->src[6]->ne[0] % op->src[1]->ne[1] == 0 &&
+                  op->src[1]->nb[0] == sizeof(float) &&
+                  ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[2]) &&
+                  ggml_is_contiguous(op->src[3]) && ggml_is_contiguous(op->src[4]) && ggml_is_contiguous(op->src[5]))) {
+                return false;
+            }
+            if (op->src[7] != nullptr) {
+                return op->src[8] != nullptr && op->src[9] != nullptr && op->src[10] != nullptr && op->src[11] != nullptr &&
+                       op->src[7]->type == GGML_TYPE_I8 && op->src[8]->type == GGML_TYPE_I8 &&
+                       op->src[9]->type == GGML_TYPE_F16 && op->src[10]->type == GGML_TYPE_F16 && op->src[11]->type == GGML_TYPE_F16 &&
+                       op->src[7]->ne[0] == (op->src[11]->ne[0] + 7) / 8 && op->src[8]->ne[0] == op->src[7]->ne[0] &&
+                       op->src[7]->ne[1] == op->src[0]->ne[1] && op->src[8]->ne[1] == op->src[2]->ne[1] &&
+                       op->src[7]->ne[2] == op->src[0]->ne[2] && op->src[8]->ne[2] == op->src[0]->ne[2] &&
+                       op->src[9]->ne[1] == op->src[0]->ne[2] && op->src[10]->ne[1] == op->src[0]->ne[2] && op->src[11]->ne[1] == op->src[0]->ne[2] &&
+                       ggml_is_contiguous_rows(op->src[7]) && ggml_is_contiguous_rows(op->src[8]) &&
+                       ggml_is_contiguous(op->src[9]) && ggml_is_contiguous(op->src[10]) && ggml_is_contiguous(op->src[11]);
+            }
+            return true;
+        case GGML_OP_MUL_MAT_ID_BACK_X:
+            return ggml_mul_mat_id_back_x_supported_type(src0->type) && ggml_is_contiguous_rows(src0) && src0->ne[3] == 1 &&
+                   src0->ne[0] % ggml_blck_size(src0->type) == 0 &&
+                   (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) &&
+                   op->src[2]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 && src1->nb[0] == ggml_type_size(src1->type);
         case GGML_OP_OUT_PROD:
-            return (src0->type == GGML_TYPE_F32 || (ggml_is_quantized(src0->type) && src0->ne[2] == src1->ne[2] && src0->ne[3] == src1->ne[3])) &&
+            return (src0->type == GGML_TYPE_F32 ||
+                    ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && src0->ne[2] == src1->ne[2] && src0->ne[3] == src1->ne[3])) &&
                 src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+        case GGML_OP_FLASH_ATTN_BACK:
+            // CPU backward kernel requires all F32 inputs (Q, K, V, dO)
+            return op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32;
+        case GGML_OP_SPARSE_ATTN: {
+            // Q must be F32; K/V can be F32, F16, or Q4_0 (dequantized inline).
+            const ggml_type kt = op->src[1]->type;
+            const bool kv_supported = (kt == GGML_TYPE_F32 || kt == GGML_TYPE_F16 || kt == GGML_TYPE_Q4_0);
+            if (!(op->src[0]->type == GGML_TYPE_F32 && kv_supported &&
+                  op->src[1]->type == op->src[2]->type)) {
+                return false;
+            }
+            if (kt == GGML_TYPE_Q4_0) {
+                if (op->src[0]->ne[0] % 32 != 0) return false;  // QK4_0
+                if (op->src[2]->ne[0] % 32 != 0) return false;
+            }
+            return true;
+        }
         default:
             return true;
     }

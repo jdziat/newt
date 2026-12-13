@@ -255,6 +255,10 @@ static const char * cu_get_error_str(CUresult err) {
 #    define BLACKWELL_MMA_AVAILABLE
 #endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
 
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_ADA_LOVELACE
+#    define FP8_MMA_AVAILABLE
+#endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_ADA_LOVELACE
+
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 #define CP_ASYNC_AVAILABLE
 #endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
@@ -319,6 +323,10 @@ static bool volta_mma_available(const int cc) {
 
 static bool turing_mma_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING;
+}
+
+static bool fp8_mma_available(const int cc) {
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_ADA_LOVELACE;
 }
 
 static bool ampere_mma_available(const int cc) {
@@ -761,7 +769,17 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * __restrict__ ds
     if constexpr (alignment != 0) {
         static_assert(nbytes % alignment == 0, "bad alignment");
     }
-    constexpr int nb_per_cpy = alignment == 0 ? nbytes : alignment;
+
+    // When alignment is unspecified pick the largest hardware-native chunk
+    // size (in {1,2,4,8,16}) that divides nbytes.  `nbytes & -nbytes` is the
+    // lowest set bit — i.e. the largest power-of-2 divisor of nbytes — and we
+    // clamp to 16 since that's the widest copy these intrinsics emit.  This
+    // lets callers pass non-power-of-2 byte counts (e.g. nbytes=12 from
+    // head_dim=168 fattn-tile) without hitting the static_assert below.
+    constexpr int nb_per_cpy =
+        alignment == 0
+            ? ((nbytes & -nbytes) > 16 ? 16 : (nbytes & -nbytes))
+            : alignment;
 
 #pragma unroll
     for (int i = 0; i < nbytes/nb_per_cpy; ++i) {
@@ -797,6 +815,10 @@ static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
     memcpy(&result, &bits, sizeof(float));
     return result;
 #endif // CUDART_VERSION >= 12050
+}
+
+static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
+    return kvalues_ue4m3[x & 0x7F];
 }
 
 __device__ __forceinline__ uint8_t ggml_cuda_float_to_fp4_e2m1(float x, float e) {
@@ -932,6 +954,62 @@ struct ggml_cuda_type_traits<GGML_TYPE_MXFP4> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_NVFP4> {
+    static constexpr int qk = QK_NVFP4;
+    static constexpr int qr = QR_NVFP4;
+    static constexpr int qi = QI_NVFP4;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_NF4> {
+    static constexpr int qk = QK_NF4;
+    static constexpr int qr = QR_NF4;
+    static constexpr int qi = QI_NF4;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ3_0> {
+    static constexpr int qk = QK_TQ3_0;
+    static constexpr int qr = QR_TQ3_0;
+    static constexpr int qi = QI_TQ3_0;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ4_0> {
+    static constexpr int qk = QK_TQ4_0;
+    static constexpr int qr = QR_TQ4_0;
+    static constexpr int qi = QI_TQ4_0;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PQ5_0> {
+    static constexpr int qk = QK_PQ5_0;
+    static constexpr int qr = QR_PQ5_0;
+    static constexpr int qi = QI_PQ5_0;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PQ3_0> {
+    static constexpr int qk = QK_PQ3_0;
+    static constexpr int qr = QR_PQ3_0;
+    static constexpr int qi = QI_PQ3_0;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PQ4_0> {
+    static constexpr int qk = QK_PQ4_0;
+    static constexpr int qr = QR_PQ4_0;
+    static constexpr int qi = QI_PQ4_0;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PQ4_1> {
+    static constexpr int qk = QK_PQ4_1;
+    static constexpr int qr = QR_PQ4_1;
+    static constexpr int qi = QI_PQ4_1;
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q2_K> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR2_K;
@@ -1030,6 +1108,23 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
 };
 
 //////////////////////
+
+// The precision a MUL_MAT / MUL_MAT_ID node asks for: GGML_PREC_F32 when the graph set it (ggml_mul_mat_set_prec) or flagged the node exact
+// (ggml_mul_mat_set_exact, the per-node request qwen4exp makes: its router, gated delta net and hyper connections change discrete choices
+// with TF32 / f16 rounding). GGML_PREC_DEFAULT leaves the kernels free to use TF32 tensor cores for F32 weights and f16 accumulation.
+// GGML_CUDA_PREC_F32=1 forces true-F32 GEMMs for every node, the backward nodes included (they do not inherit the forward node's request): the switch for training
+// numerics, where TF32 rounding of the activations is amplified through a deep recurrent / hyper-connected stack.
+static inline bool ggml_cuda_force_prec_f32() {
+    static const bool v = getenv("GGML_CUDA_PREC_F32") != nullptr;
+    return v;
+}
+
+static inline enum ggml_prec ggml_cuda_mul_mat_prec(const ggml_tensor * dst) {
+    if (ggml_cuda_force_prec_f32()) {
+        return GGML_PREC_F32;
+    }
+    return (dst->op_params[0] == GGML_PREC_F32 || ggml_mul_mat_get_exact(dst)) ? GGML_PREC_F32 : GGML_PREC_DEFAULT;
+}
 
 struct ggml_cuda_device_info {
     int device_count;
@@ -1150,7 +1245,22 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool disable_due_to_too_many_updates = false;
+    // Set when a completed capture turned out to be larger than the driver can
+    // upload (see ggml_cuda_graph_max_nodes in ggml-cuda.cu). Sticky per graph
+    // key, so the oversized capture is paid for exactly once.
+    bool disable_due_to_size = false;
+    // Set when instantiating or launching the captured graph ran out of device
+    // memory. A cudaGraphExec_t is a SECOND, driver-owned copy of everything the
+    // capture touches, so a graph that captured fine can still fail to
+    // instantiate or launch when another model has taken the free VRAM in the
+    // meantime -- and that failure used to abort the whole process through
+    // CUDA_CHECK. Sticky per graph key: the eager path needs no such copy, so
+    // once a key has been demoted it stays demoted for this context rather than
+    // re-attempting an allocation that is known not to fit.
+    bool disable_due_to_oom = false;
     int number_consecutive_updates = 0;
+    int warmup_remaining = 0;  // warm-up passes before graph capture (for pool-allocating ops)
+    bool warmup_done = false;  // prevents re-arming warm-up after completion
     std::vector<ggml_cuda_graph_node_properties> props;
 
     // these are extra tensors (inputs) that participate in the ggml graph but are not nodes
@@ -1173,7 +1283,8 @@ struct ggml_cuda_graph {
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
-        return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env || disable_due_to_too_many_updates);
+        return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env || disable_due_to_too_many_updates ||
+                 disable_due_to_size || disable_due_to_oom);
     }
 #endif
 };
@@ -1337,6 +1448,17 @@ struct ggml_backend_cuda_context {
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
 
+    // Explicit, context-owned cuBLAS workspaces. Without one, cuBLAS allocates
+    // its default workspace with the stream-ordered allocator on first use --
+    // and when that first use happens inside a CUDA graph capture, the
+    // workspace is captured as a graph-owned memAlloc/memFree node pair rather
+    // than being a plain buffer the graph merely points at. Owning the
+    // workspace ourselves keeps cuBLAS from allocating anything inside a
+    // capture. See ggml_cuda_graph_init_lazy_state() in ggml-cuda.cu.
+    void * cublas_workspaces[GGML_CUDA_MAX_DEVICES] = {nullptr};
+    // cuBLAS documents 32 MiB as the workspace size for Hopper and newer.
+    static constexpr size_t CUBLAS_WORKSPACE_SIZE = 32 * 1024 * 1024;
+
     int curr_stream_no = 0;
 
 #ifdef USE_CUDA_GRAPH
@@ -1375,6 +1497,35 @@ struct ggml_backend_cuda_context {
     }
 #endif // USE_CUDA_GRAPH
 
+    // Pre-allocated temp buffer for fused LoRA matmul (avoids per-call cudaMalloc)
+    float * lora_tmp_buf = nullptr;
+    size_t  lora_tmp_size = 0;  // bytes
+
+    float * get_lora_tmp(size_t needed_bytes, cudaStream_t s) {
+        if (needed_bytes > lora_tmp_size) {
+            if (lora_tmp_buf) { CUDA_CHECK(cudaFree(lora_tmp_buf)); }
+            // Round up to 1MB to avoid frequent reallocs
+            lora_tmp_size = std::max(needed_bytes, (size_t)(1 << 20));
+            CUDA_CHECK(cudaMalloc(&lora_tmp_buf, lora_tmp_size));
+        }
+        GGML_UNUSED(s);
+        return lora_tmp_buf;
+    }
+
+    // Pre-allocated FWHT buffer for TQ4_0 activation rotation in mmq.
+    // Allocated during graph warmup, reused during capture.
+    float * fwht_tmp_buf = nullptr;
+    size_t  fwht_tmp_size = 0;
+
+    float * get_fwht_tmp(size_t needed_bytes) {
+        if (needed_bytes > fwht_tmp_size) {
+            if (fwht_tmp_buf) { CUDA_CHECK(cudaFree(fwht_tmp_buf)); }
+            fwht_tmp_size = std::max(needed_bytes, (size_t)(512 << 20));  // 512MB pre-alloc
+            CUDA_CHECK(cudaMalloc(&fwht_tmp_buf, fwht_tmp_size));
+        }
+        return fwht_tmp_buf;
+    }
+
     explicit ggml_backend_cuda_context(int device) :
         device(device),
         name(GGML_CUDA_NAME + std::to_string(device)) {
@@ -1401,6 +1552,17 @@ struct ggml_backend_cuda_context {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device]));
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device], CUBLAS_TF32_TENSOR_OP_MATH));
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            // Pre-pin the cuBLAS workspace so a first cuBLAS call inside a strict
+            // CUDA graph capture cannot allocate one mid-capture (see 50a956f10).
+            // CUDA-only: hipBLAS has no cublasSetWorkspace mapping, manages its
+            // own workspace, and the HIP path never runs CUDA graph captures.
+            if (cublas_workspaces[device] == nullptr) {
+                CUDA_CHECK(cudaMalloc(&cublas_workspaces[device], CUBLAS_WORKSPACE_SIZE));
+            }
+            CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device],
+                                            cublas_workspaces[device], CUBLAS_WORKSPACE_SIZE));
+#endif
         }
         return cublas_handles[device];
     }

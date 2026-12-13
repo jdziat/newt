@@ -209,6 +209,13 @@ set_property(CACHE GGML_CUDA_COMPRESSION_MODE PROPERTY STRINGS "none;speed;balan
 
 option(GGML_HIP                             "ggml: use HIP"                                   OFF)
 option(GGML_HIP_GRAPHS                      "ggml: use HIP graph, experimental, slow"         OFF)
+# Default ON until the HIP VMM multi-mapping bug on RDNA3.5 / Strix Halo
+# (gfx1151) is resolved. ggml_cuda_pool_vmm reserves a single 32 GiB VA
+# range up front and incrementally hipMemMap + hipMemSetAccess each new
+# chunk at (pool_addr + pool_size). On Strix Halo the second chunk's
+# hipMemSetAccess returns "invalid argument" and crashes the process
+# (see ggml/src/ggml-cuda/ggml-cuda.cu:502). Reproducer:
+# rocm-systems/projects/clr/strix_halo_vmm_pool_repro.cpp.
 option(GGML_HIP_NO_VMM                      "ggml: do not try to use HIP VMM"                 ON)
 option(GGML_HIP_ROCWMMA_FATTN               "ggml: enable rocWMMA for FlashAttention"         OFF)
 option(GGML_HIP_MMQ_MFMA                    "ggml: enable MFMA MMA for CDNA in MMQ"           ON)
@@ -263,6 +270,9 @@ set   (GGML_VULKAN_SHADERS_GEN_TOOLCHAIN "" CACHE FILEPATH "ggml: toolchain file
 
 option(GGML_ZENDNN                          "ggml: use ZenDNN"                                OFF)
 option(ZENDNN_ROOT                          "ggml: path to ZenDNN installation"               "")
+
+option(GGML_NPU                             "ggml: use AMD NPU (XDNA2)"                       OFF)
+set   (NPU_TILE_GEN_PATH "" CACHE PATH      "ggml: path to npu-tile-generator source"             )
 
 # extra artifacts
 option(GGML_BUILD_TESTS    "ggml: build tests"    ${GGML_STANDALONE})

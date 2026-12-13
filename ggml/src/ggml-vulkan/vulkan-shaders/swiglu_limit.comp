@@ -1,0 +1,13 @@
+#version 450
+
+#include "glu_head.glsl"
+
+// GLM-5.3 clamped SwiGLU: silu(min(a, limit)) * clamp(b, -limit, limit) (split form)
+float op(float a, float b) {
+    float xi = min(a, p.limit);
+    float gi = max(min(b, p.limit), -p.limit);
+
+    return xi / (1.0f + exp(-xi)) * gi;
+}
+
+#include "glu_main.glsl"

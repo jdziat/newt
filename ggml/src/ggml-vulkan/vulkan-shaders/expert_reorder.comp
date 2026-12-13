@@ -1,0 +1,42 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#include "types.glsl"
+
+layout (push_constant) uniform parameter
+{
+    uint32_t total_assignments;
+    uint32_t K;              // inner dim (ne10)
+    uint32_t stride_b;       // stride of B in elements
+    uint32_t batch_stride_b; // batch stride of B in elements
+    uint32_t ne11;           // number of original rows in B
+} p;
+
+#define BLOCK_SIZE 256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer SORTED_IDS {uint sorted_token_ids[];};
+layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
+layout (binding = 2) writeonly buffer B_SORTED {B_TYPE data_b_sorted[];};
+
+void main() {
+    const uint assignment_idx = gl_WorkGroupID.x;
+
+    if (assignment_idx >= p.total_assignments) {
+        return;
+    }
+
+    const uint packed = sorted_token_ids[assignment_idx];
+    const uint ii0 = packed & 0xFFFF;
+    const uint ii1 = packed >> 16;
+
+    const uint tid = gl_LocalInvocationID.x;
+
+    for (uint k = tid; k < p.K; k += BLOCK_SIZE) {
+        const uint src_offset = ii1 * p.batch_stride_b + (ii0 % p.ne11) * p.stride_b + k;
+        const uint dst_offset = assignment_idx * p.K + k;
+        data_b_sorted[dst_offset] = data_b[src_offset];
+    }
+}

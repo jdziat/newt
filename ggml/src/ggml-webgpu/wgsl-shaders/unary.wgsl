@@ -123,20 +123,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                                -9.010913, 9.010913)));
 #endif
 #ifdef GELU_QUICK
-    let res = src[params.offset_src + src_idx] * 0.5 *
-              (1.0 + tanh(clamp(0.79788456 *
-                               (src[params.offset_src + src_idx] +
-                                0.044715 * src[params.offset_src + src_idx] *
-                                    src[params.offset_src + src_idx] * src[params.offset_src + src_idx]),
-                               -9.010913, 9.010913)));
+    let res = src[params.offset_src + src_idx] /
+              (1.0 + exp(-1.702 * src[params.offset_src + src_idx]));
 #endif
 #ifdef GELU_ERF
-    let res = 0.5 * src[params.offset_src + src_idx] *
-              (1.0 + tanh(clamp(0.79788456 *
-                               (src[params.offset_src + src_idx] +
-                                0.044715 * src[params.offset_src + src_idx] *
-                                    src[params.offset_src + src_idx] * src[params.offset_src + src_idx]),
-                               -9.010913, 9.010913)));
+    let x_erf = f32(src[params.offset_src + src_idx]) * 0.7071067811865476;
+    let sign_x = sign(x_erf);
+    let ax = abs(x_erf);
+    let t_erf = 1.0 / (1.0 + 0.3275911 * ax);
+    let y_erf = 1.0 - (((((1.061405429 * t_erf - 1.453152027) * t_erf + 1.421413741) * t_erf - 0.284496736) * t_erf + 0.254829592) * t_erf * exp(-ax * ax));
+    let erf_approx = sign_x * y_erf;
+    let res = TYPE(0.5 * f32(src[params.offset_src + src_idx]) * (1.0 + erf_approx));
 #endif
 #ifdef XIELU
     let res =

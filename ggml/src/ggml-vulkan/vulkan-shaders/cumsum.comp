@@ -41,7 +41,7 @@ void main() {
 
     uint col = tid * ELEM_PER_THREAD;
     uint num_iter = CEIL_DIV(p.n_cols, BLOCK_SIZE * ELEM_PER_THREAD);
-    for (int i = 0; i < num_iter; ++i) {
+    for (uint i = 0; i < num_iter; ++i) {
         FLOAT_TYPE v[ELEM_PER_THREAD];
         FLOAT_TYPE thread_sum = 0;
         [[unroll]] for (uint j = 0; j < ELEM_PER_THREAD; ++j) {
@@ -73,6 +73,7 @@ void main() {
         if (tid == BLOCK_SIZE - 1) {
             last_sum = v[ELEM_PER_THREAD - 1];
         }
+        barrier();
         [[unroll]] for (uint j = 0; j < ELEM_PER_THREAD; ++j) {
             if (col + j < p.n_cols) {
                 data_d[dst_idx + col + j] = D_TYPE(v[j]);

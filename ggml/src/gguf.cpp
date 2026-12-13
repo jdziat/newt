@@ -751,6 +751,28 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
     return result;
 }
 
+struct gguf_context * gguf_init_from_buffer(const void * data, size_t size, struct gguf_init_params params) {
+#if defined(_WIN32)
+    GGML_UNUSED(data); GGML_UNUSED(size); GGML_UNUSED(params);
+    GGML_LOG_ERROR("%s: not supported on this platform\n", __func__);
+    return nullptr;
+#else
+    if (data == nullptr || size == 0) {
+        GGML_LOG_ERROR("%s: empty buffer\n", __func__);
+        return nullptr;
+    }
+    // read-only stream over the caller's memory; gguf_init_from_file_impl only reads and seeks
+    FILE * file = fmemopen(const_cast<void *>(data), size, "rb");
+    if (!file) {
+        GGML_LOG_ERROR("%s: fmemopen failed (%s)\n", __func__, strerror(errno));
+        return nullptr;
+    }
+    struct gguf_context * result = gguf_init_from_file_impl(file, params);
+    fclose(file);
+    return result;
+#endif
+}
+
 void gguf_free(struct gguf_context * ctx) {
     if (ctx == nullptr) {
         return;

@@ -1,4 +1,5 @@
 #include "cpy.cuh"
+#include "convert.cuh"
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
@@ -242,16 +243,6 @@ static void ggml_cpy_f32_q8_0_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
-static void ggml_cpy_q8_0_f32_cuda(
-    const char * cx, char * cdst, const int64_t ne,
-    const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
-    const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13, cudaStream_t stream) {
-
-    const int64_t num_blocks = ne;
-    GGML_ASSERT(num_blocks < UINT_MAX);
-    cpy_q_f32<cpy_blck_q8_0_f32, QK8_0><<<num_blocks, 1, 0, stream>>>
-        (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
-}
 
 static void ggml_cpy_f32_q4_0_cuda(
     const char * cx, char * cdst, const int64_t ne,
@@ -357,6 +348,435 @@ static void ggml_cpy_q5_1_f32_cuda(
         ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
+// K-quant to F32 CPY kernels for training backward pass (ggml_cast on quantized weights)
+// Uses multi-threaded blocks (32 threads per quantized block) for better performance
+// than the single-threaded cpy_q_f32 template used by Q4_0/Q5_1 etc.
+
+static inline __device__ void cpy_get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
+    if (j < 4) {
+        d = q[j] & 63; m = q[j + 4] & 63;
+    } else {
+        d = (q[j+4] & 0xF) | ((q[j-4] >> 6) << 4);
+        m = (q[j+4] >>  4) | ((q[j-0] >> 6) << 4);
+    }
+}
+
+// Q4_K -> F32/BF16: 32 threads per block, each block processes one Q4_K super-block (256 elements)
+template<typename dst_type>
+static __global__ void cpy_q4_K(const char * cx, char * cdst, const int64_t ne,
+                                     const int64_t ne00, const int64_t ne01, const int64_t ne02,
+                                     const int64_t nb00, const int64_t nb01, const int64_t nb02,
+                                     const int64_t nb03, const int64_t ne10, const int64_t ne11,
+                                     const int64_t ne12, const int64_t nb10, const int64_t nb11,
+                                     const int64_t nb12, const int64_t nb13) {
+    // Each CUDA block processes one Q4_K super-block
+    const int64_t i_blk = blockIdx.x;  // which Q4_K block
+    const int64_t i_elem = i_blk * QK_K;  // starting element index
+
+    if (i_elem >= ne) return;
+
+    // Map flat element index to src multi-dim indices
+    const int64_t i03 = i_elem / (ne00 * ne01 * ne02);
+    const int64_t i02 = (i_elem - i03*ne00*ne01*ne02) / (ne00*ne01);
+    const int64_t i01 = (i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00) / ne00;
+    const int64_t i00 = i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00 - i01*ne00;
+    const char * src_blk = cx + (i00/QK_K)*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
+
+    // Map to dst multi-dim indices
+    const int64_t i13 = i_elem / (ne10 * ne11 * ne12);
+    const int64_t i12 = (i_elem - i13*ne10*ne11*ne12) / (ne10*ne11);
+    const int64_t i11 = (i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+    const int64_t i10 = i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+    dst_type * dst_blk = (dst_type *)(cdst + i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13);
+
+    const block_q4_K * x = (const block_q4_K *)src_blk;
+
+    // 32 threads: tid in [0,31], same decomposition as dequantize_block_q4_K
+    const int tid = threadIdx.x;
+    const int il  = tid / 8;
+    const int ir  = tid % 8;
+    const int is  = 2 * il;
+    const int n   = 4;
+
+    const float dall = __low2half(x->dm);
+    const float dmin = __high2half(x->dm);
+
+    const uint8_t * q = x->qs + 32*il + n*ir;
+    uint8_t sc, m;
+    cpy_get_scale_min_k4(is + 0, x->scales, sc, m);
+    const float d1 = dall * sc; const float m1 = dmin * m;
+    cpy_get_scale_min_k4(is + 1, x->scales, sc, m);
+    const float d2 = dall * sc; const float m2 = dmin * m;
+
+    for (int l = 0; l < n; ++l) {
+        dst_blk[64*il + n*ir + l +  0] = (dst_type)(d1 * (q[l] & 0xF) - m1);
+        dst_blk[64*il + n*ir + l + 32] = (dst_type)(d2 * (q[l] >>  4) - m2);
+    }
+}
+
+template<typename dst_type>
+static void ggml_cpy_q4_K_cuda(
+    const char * cx, char * cdst, const int64_t ne,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02,
+    const int64_t nb00, const int64_t nb01, const int64_t nb02,
+    const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12,
+    const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13,
+    cudaStream_t stream) {
+    const int64_t num_blocks = ne / QK_K;
+    GGML_ASSERT(num_blocks > 0 && num_blocks < UINT_MAX);
+    cpy_q4_K<dst_type><<<num_blocks, 32, 0, stream>>>(
+        cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13);
+}
+
+// Q5_K -> F32/BF16: 64 threads per block, each block processes one Q5_K super-block (256 elements)
+template<typename dst_type>
+static __global__ void cpy_q5_K(const char * cx, char * cdst, const int64_t ne,
+                                     const int64_t ne00, const int64_t ne01, const int64_t ne02,
+                                     const int64_t nb00, const int64_t nb01, const int64_t nb02,
+                                     const int64_t nb03, const int64_t ne10, const int64_t ne11,
+                                     const int64_t ne12, const int64_t nb10, const int64_t nb11,
+                                     const int64_t nb12, const int64_t nb13) {
+    const int64_t i_blk = blockIdx.x;
+    const int64_t i_elem = i_blk * QK_K;
+
+    if (i_elem >= ne) return;
+
+    const int64_t i03 = i_elem / (ne00 * ne01 * ne02);
+    const int64_t i02 = (i_elem - i03*ne00*ne01*ne02) / (ne00*ne01);
+    const int64_t i01 = (i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00) / ne00;
+    const int64_t i00 = i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00 - i01*ne00;
+    const char * src_blk = cx + (i00/QK_K)*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
+
+    const int64_t i13 = i_elem / (ne10 * ne11 * ne12);
+    const int64_t i12 = (i_elem - i13*ne10*ne11*ne12) / (ne10*ne11);
+    const int64_t i11 = (i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+    const int64_t i10 = i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+    dst_type * dst_blk = (dst_type *)(cdst + i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13);
+
+    const block_q5_K * x = (const block_q5_K *)src_blk;
+
+    // 64 threads, same decomposition as dequantize_block_q5_K
+    const int tid = threadIdx.x;
+    const int il  = tid / 16;
+    const int ir  = tid % 16;
+    const int is  = 2 * il;
+
+    dst_type * y = dst_blk + 64*il + 2*ir;
+
+    const float dall = __low2half(x->dm);
+    const float dmin = __high2half(x->dm);
+
+    const uint8_t * ql = x->qs + 32*il + 2*ir;
+    const uint8_t * qh = x->qh + 2*ir;
+
+    uint8_t sc, m;
+    cpy_get_scale_min_k4(is + 0, x->scales, sc, m);
+    const float d1 = dall * sc; const float m1 = dmin * m;
+    cpy_get_scale_min_k4(is + 1, x->scales, sc, m);
+    const float d2 = dall * sc; const float m2 = dmin * m;
+
+    uint8_t hm = 1 << (2*il);
+    y[ 0] = (dst_type)(d1 * ((ql[ 0] & 0xF) + (qh[ 0] & hm ? 16 : 0)) - m1);
+    y[ 1] = (dst_type)(d1 * ((ql[ 1] & 0xF) + (qh[ 1] & hm ? 16 : 0)) - m1);
+    hm <<= 1;
+    y[32] = (dst_type)(d2 * ((ql[ 0] >>  4) + (qh[ 0] & hm ? 16 : 0)) - m2);
+    y[33] = (dst_type)(d2 * ((ql[ 1] >>  4) + (qh[ 1] & hm ? 16 : 0)) - m2);
+}
+
+template<typename dst_type>
+static void ggml_cpy_q5_K_cuda(
+    const char * cx, char * cdst, const int64_t ne,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02,
+    const int64_t nb00, const int64_t nb01, const int64_t nb02,
+    const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12,
+    const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13,
+    cudaStream_t stream) {
+    const int64_t num_blocks = ne / QK_K;
+    GGML_ASSERT(num_blocks > 0 && num_blocks < UINT_MAX);
+    cpy_q5_K<dst_type><<<num_blocks, 64, 0, stream>>>(
+        cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13);
+}
+
+// Q6_K -> F32/BF16: 64 threads per block, each block processes one Q6_K super-block (256 elements)
+template<typename dst_type>
+static __global__ void cpy_q6_K(const char * cx, char * cdst, const int64_t ne,
+                                     const int64_t ne00, const int64_t ne01, const int64_t ne02,
+                                     const int64_t nb00, const int64_t nb01, const int64_t nb02,
+                                     const int64_t nb03, const int64_t ne10, const int64_t ne11,
+                                     const int64_t ne12, const int64_t nb10, const int64_t nb11,
+                                     const int64_t nb12, const int64_t nb13) {
+    const int64_t i_blk = blockIdx.x;
+    const int64_t i_elem = i_blk * QK_K;
+
+    if (i_elem >= ne) return;
+
+    const int64_t i03 = i_elem / (ne00 * ne01 * ne02);
+    const int64_t i02 = (i_elem - i03*ne00*ne01*ne02) / (ne00*ne01);
+    const int64_t i01 = (i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00) / ne00;
+    const int64_t i00 = i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00 - i01*ne00;
+    const char * src_blk = cx + (i00/QK_K)*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
+
+    const int64_t i13 = i_elem / (ne10 * ne11 * ne12);
+    const int64_t i12 = (i_elem - i13*ne10*ne11*ne12) / (ne10*ne11);
+    const int64_t i11 = (i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+    const int64_t i10 = i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+    dst_type * dst_blk = (dst_type *)(cdst + i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13);
+
+    const block_q6_K * x = (const block_q6_K *)src_blk;
+
+    // Same decomposition as dequantize_block_q6_K with 64 threads
+    const int tid = threadIdx.x;
+    const int ip  = tid / 32;
+    const int il  = tid - 32*ip;
+    const int is  = 8*ip + il/16;
+
+    dst_type * y = dst_blk + 128*ip + il;
+
+    const float d = x->d;
+
+    const uint8_t * ql = x->ql + 64*ip + il;
+    const uint8_t   qh = x->qh[32*ip + il];
+    const int8_t  * sc = x->scales + is;
+
+    y[ 0] = (dst_type)(d * sc[0] * ((int8_t)((ql[ 0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
+    y[32] = (dst_type)(d * sc[2] * ((int8_t)((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
+    y[64] = (dst_type)(d * sc[4] * ((int8_t)((ql[ 0]  >> 4) | (((qh >> 4) & 3) << 4)) - 32));
+    y[96] = (dst_type)(d * sc[6] * ((int8_t)((ql[32]  >> 4) | (((qh >> 6) & 3) << 4)) - 32));
+}
+
+template<typename dst_type>
+static void ggml_cpy_q6_K_cuda(
+    const char * cx, char * cdst, const int64_t ne,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02,
+    const int64_t nb00, const int64_t nb01, const int64_t nb02,
+    const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12,
+    const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13,
+    cudaStream_t stream) {
+    const int64_t num_blocks = ne / QK_K;
+    GGML_ASSERT(num_blocks > 0 && num_blocks < UINT_MAX);
+    cpy_q6_K<dst_type><<<num_blocks, 64, 0, stream>>>(
+        cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13);
+}
+
+// IQ4_XS -> F32/BF16: 32 threads per block, each block processes one IQ4_XS super-block (256 elements)
+template<typename dst_type>
+static __global__ void cpy_iq4_xs(const char * cx, char * cdst, const int64_t ne,
+                                       const int64_t ne00, const int64_t ne01, const int64_t ne02,
+                                       const int64_t nb00, const int64_t nb01, const int64_t nb02,
+                                       const int64_t nb03, const int64_t ne10, const int64_t ne11,
+                                       const int64_t ne12, const int64_t nb10, const int64_t nb11,
+                                       const int64_t nb12, const int64_t nb13) {
+    const int64_t i_blk = blockIdx.x;
+    const int64_t i_elem = i_blk * QK_K;
+
+    if (i_elem >= ne) return;
+
+    const int64_t i03 = i_elem / (ne00 * ne01 * ne02);
+    const int64_t i02 = (i_elem - i03*ne00*ne01*ne02) / (ne00*ne01);
+    const int64_t i01 = (i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00) / ne00;
+    const int64_t i00 = i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00 - i01*ne00;
+    const char * src_blk = cx + (i00/QK_K)*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
+
+    const int64_t i13 = i_elem / (ne10 * ne11 * ne12);
+    const int64_t i12 = (i_elem - i13*ne10*ne11*ne12) / (ne10*ne11);
+    const int64_t i11 = (i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+    const int64_t i10 = i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+    dst_type * dst_blk = (dst_type *)(cdst + i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13);
+
+    const block_iq4_xs * x = (const block_iq4_xs *)src_blk;
+
+    // Same decomposition as dequantize_block_iq4_xs: 32 threads
+    const int tid = threadIdx.x;
+    const int il  = tid / 8;  // 0...3
+    const int ib  = tid % 8;  // 0...7
+
+    const float d = (float)x->d * ((((x->scales_l[ib/2] >> 4*(ib%2)) & 0xf) | (((x->scales_h >> 2*ib) & 3) << 4)) - 32);
+    const uint8_t * q4 = x->qs + 16*ib + 4*il;
+
+    for (int j = 0; j < 4; ++j) {
+        dst_blk[32*ib + 4*il + j +  0] = (dst_type)(d * kvalues_iq4nl[q4[j] & 0xf]);
+        dst_blk[32*ib + 4*il + j + 16] = (dst_type)(d * kvalues_iq4nl[q4[j] >>  4]);
+    }
+}
+
+template<typename dst_type>
+static void ggml_cpy_iq4_xs_cuda(
+    const char * cx, char * cdst, const int64_t ne,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02,
+    const int64_t nb00, const int64_t nb01, const int64_t nb02,
+    const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12,
+    const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13,
+    cudaStream_t stream) {
+    const int64_t num_blocks = ne / QK_K;
+    GGML_ASSERT(num_blocks > 0 && num_blocks < UINT_MAX);
+    cpy_iq4_xs<dst_type><<<num_blocks, 32, 0, stream>>>(
+        cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13);
+}
+
+// Q8_0 -> F32/BF16/F16 (contiguous fast path): 256 threads, grid-stride loop, no index math.
+// Each warp (32 threads) dequantizes one Q8_0 block. ~5-8x faster than the general path
+// by eliminating per-block 4D index decomposition and using higher occupancy.
+template<typename dst_type>
+static __global__ void cpy_q8_0_contiguous(
+        const block_q8_0 * __restrict__ src,
+        dst_type *          __restrict__ dst,
+        const int64_t                    n_blocks) {
+    const int lane         = threadIdx.x % QK8_0;
+    const int warps_per_tb = blockDim.x / QK8_0;
+    const int warp_id      = threadIdx.x / QK8_0;
+
+    for (int64_t blk = (int64_t)blockIdx.x * warps_per_tb + warp_id;
+         blk < n_blocks;
+         blk += (int64_t)gridDim.x * warps_per_tb) {
+        const float d = __half2float(src[blk].d);
+        dst[blk * QK8_0 + lane] = (dst_type)(d * (float)src[blk].qs[lane]);
+    }
+}
+
+template<typename dst_type>
+static void ggml_cpy_q8_0_contiguous_cuda(
+        const char * cx, char * cdst, const int64_t ne, cudaStream_t stream) {
+    const int64_t n_blocks = ne / QK8_0;
+    GGML_ASSERT(n_blocks > 0);
+
+    constexpr int threads = 256;
+    constexpr int warps   = threads / QK8_0;  // 8 warps per thread block
+    const int grid = (int)min((n_blocks + warps - 1) / warps, (int64_t)1024);
+
+    cpy_q8_0_contiguous<dst_type><<<grid, threads, 0, stream>>>(
+        (const block_q8_0 *)cx, (dst_type *)cdst, n_blocks);
+}
+
+// NF4 lookup table for dequantization
+__device__ static const float nf4_cpy_table[16] = {
+    -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+    -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+    0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+    0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
+};
+
+template<typename dst_type>
+static __global__ void cpy_nf4_contiguous(
+        const block_nf4 * __restrict__ src,
+        dst_type *        __restrict__ dst,
+        const int64_t                  n_blocks) {
+    // Each warp handles one block (64 elements, 32 threads × 2 elements each)
+    const int lane         = threadIdx.x % (QK_NF4/2);  // 0..31
+    const int warps_per_tb = blockDim.x / (QK_NF4/2);
+    const int warp_id      = threadIdx.x / (QK_NF4/2);
+
+    for (int64_t blk = (int64_t)blockIdx.x * warps_per_tb + warp_id;
+         blk < n_blocks;
+         blk += (int64_t)gridDim.x * warps_per_tb) {
+        const float d = __half2float(src[blk].d);
+        const uint8_t byte = src[blk].qs[lane];
+        dst[blk * QK_NF4 + 2*lane + 0] = (dst_type)(nf4_cpy_table[byte & 0x0F] * d);
+        dst[blk * QK_NF4 + 2*lane + 1] = (dst_type)(nf4_cpy_table[byte >> 4]    * d);
+    }
+}
+
+template<typename dst_type>
+static void ggml_cpy_nf4_contiguous_cuda(
+        const char * cx, char * cdst, const int64_t ne, cudaStream_t stream) {
+    const int64_t n_blocks = ne / QK_NF4;
+    GGML_ASSERT(n_blocks > 0);
+
+    constexpr int threads = 256;
+    constexpr int warps   = threads / (QK_NF4/2);  // 8 warps per thread block
+    const int grid = (int)min((n_blocks + warps - 1) / warps, (int64_t)1024);
+
+    cpy_nf4_contiguous<dst_type><<<grid, threads, 0, stream>>>(
+        (const block_nf4 *)cx, (dst_type *)cdst, n_blocks);
+}
+
+// TQ3_0: Uniform 3-bit quantization. val = (idx - 4) * d.
+template<typename dst_type>
+static __global__ void cpy_tq3_0_contiguous(
+        const block_tq3_0 * __restrict__ src,
+        dst_type *           __restrict__ dst,
+        const int64_t                     n_blocks) {
+    const int lane         = threadIdx.x % QK_TQ3_0;
+    const int warps_per_tb = blockDim.x / QK_TQ3_0;
+    const int warp_id      = threadIdx.x / QK_TQ3_0;
+
+    for (int64_t blk = (int64_t)blockIdx.x * warps_per_tb + warp_id;
+         blk < n_blocks;
+         blk += (int64_t)gridDim.x * warps_per_tb) {
+        const float d = __half2float(src[blk].d);
+        const int j = lane;
+        const uint8_t lo = (src[blk].qs[j/4] >> (2*(j%4))) & 0x3;
+        const uint8_t hi = (src[blk].qh[j/8] >> (j%8)) & 0x1;
+        const int idx = (int)(lo | (hi << 2));
+        dst[blk * QK_TQ3_0 + j] = (dst_type)(((float)idx - 3.5f) * d);
+    }
+}
+
+template<typename dst_type>
+static void ggml_cpy_tq3_0_contiguous_cuda(
+        const char * cx, char * cdst, const int64_t ne, cudaStream_t stream) {
+    const int64_t n_blocks = ne / QK_TQ3_0;
+    GGML_ASSERT(n_blocks > 0);
+
+    constexpr int threads = 256;
+    constexpr int warps   = threads / QK_TQ3_0;  // 8 warps per thread block
+    const int grid = (int)min((n_blocks + warps - 1) / warps, (int64_t)1024);
+
+    cpy_tq3_0_contiguous<dst_type><<<grid, threads, 0, stream>>>(
+        (const block_tq3_0 *)cx, (dst_type *)cdst, n_blocks);
+}
+
+// Q8_0 -> F32/BF16 (general path): handles non-contiguous tensors with stride-based addressing.
+// 32 threads per block, each block processes one Q8_0 block (32 elements).
+template<typename dst_type>
+static __global__ void cpy_q8_0(const char * cx, char * cdst, const int64_t ne,
+                                     const int64_t ne00, const int64_t ne01, const int64_t ne02,
+                                     const int64_t nb00, const int64_t nb01, const int64_t nb02,
+                                     const int64_t nb03, const int64_t ne10, const int64_t ne11,
+                                     const int64_t ne12, const int64_t nb10, const int64_t nb11,
+                                     const int64_t nb12, const int64_t nb13) {
+    const int64_t i_blk = blockIdx.x;
+    const int64_t i_elem = i_blk * QK8_0;
+
+    if (i_elem >= ne) return;
+
+    const int64_t i03 = i_elem / (ne00 * ne01 * ne02);
+    const int64_t i02 = (i_elem - i03*ne00*ne01*ne02) / (ne00*ne01);
+    const int64_t i01 = (i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00) / ne00;
+    const int64_t i00 = i_elem - i03*ne00*ne01*ne02 - i02*ne01*ne00 - i01*ne00;
+    const char * src_blk = cx + (i00/QK8_0)*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
+
+    const int64_t i13 = i_elem / (ne10 * ne11 * ne12);
+    const int64_t i12 = (i_elem - i13*ne10*ne11*ne12) / (ne10*ne11);
+    const int64_t i11 = (i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+    const int64_t i10 = i_elem - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+    dst_type * dst_blk = (dst_type *)(cdst + i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13);
+
+    const block_q8_0 * x = (const block_q8_0 *)src_blk;
+    const float d = x->d;
+    const int tid = threadIdx.x;
+
+    dst_blk[tid] = (dst_type)(d * x->qs[tid]);
+}
+
+template<typename dst_type>
+static void ggml_cpy_q8_0_cuda(
+    const char * cx, char * cdst, const int64_t ne,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02,
+    const int64_t nb00, const int64_t nb01, const int64_t nb02,
+    const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12,
+    const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13,
+    cudaStream_t stream) {
+    const int64_t num_blocks = ne / QK8_0;
+    GGML_ASSERT(num_blocks > 0 && num_blocks < UINT_MAX);
+    cpy_q8_0<dst_type><<<num_blocks, 32, 0, stream>>>(
+        cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13);
+}
+
 static void ggml_cpy_f32_iq4_nl_cuda(
     const char * cx, char * cdst, const int64_t ne,
     const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
@@ -442,8 +862,90 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         ggml_cpy_f32_q8_0_cuda
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32) {
-        ggml_cpy_q8_0_f32_cuda
+        if (contiguous_srcs) {
+            ggml_cpy_q8_0_contiguous_cuda<float>
+                (src0_ddc, src1_ddc, ne, main_stream);
+        } else {
+            ggml_cpy_q8_0_cuda<float>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        }
+    } else if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_BF16) {
+        if (contiguous_srcs) {
+            ggml_cpy_q8_0_contiguous_cuda<nv_bfloat16>
+                (src0_ddc, src1_ddc, ne, main_stream);
+        } else {
+            ggml_cpy_q8_0_cuda<nv_bfloat16>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        }
+    } else if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F16) {
+        if (contiguous_srcs) {
+            ggml_cpy_q8_0_contiguous_cuda<half>
+                (src0_ddc, src1_ddc, ne, main_stream);
+        } else {
+            ggml_cpy_q8_0_cuda<half>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        }
+    } else if (src0->type == GGML_TYPE_MXFP4 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 || src1->type == GGML_TYPE_F16)) {
+        // MXFP4 uses QK_K=256 super-blocks. Use the convert.cu dequant path.
+        if (contiguous_srcs) {
+            if (src1->type == GGML_TYPE_F32) {
+                auto fn = ggml_get_to_fp32_cuda(GGML_TYPE_MXFP4);
+                GGML_ASSERT(fn);
+                fn(src0_ddc, (float *)src1_ddc, ne, main_stream);
+            } else if (src1->type == GGML_TYPE_BF16) {
+                auto fn = ggml_get_to_bf16_cuda(GGML_TYPE_MXFP4);
+                GGML_ASSERT(fn);
+                fn(src0_ddc, (nv_bfloat16 *)src1_ddc, ne, main_stream);
+            } else {
+                auto fn = ggml_get_to_fp16_cuda(GGML_TYPE_MXFP4);
+                GGML_ASSERT(fn);
+                fn(src0_ddc, (half *)src1_ddc, ne, main_stream);
+            }
+        } else {
+            GGML_ABORT("MXFP4 non-contiguous copy not implemented");
+        }
+    } else if (src0->type == GGML_TYPE_NF4 && src1->type == GGML_TYPE_F32) {
+        if (contiguous_srcs) {
+            ggml_cpy_nf4_contiguous_cuda<float>
+                (src0_ddc, src1_ddc, ne, main_stream);
+        } else {
+            GGML_ABORT("NF4 non-contiguous copy not implemented");
+        }
+    } else if (src0->type == GGML_TYPE_NF4 && src1->type == GGML_TYPE_BF16) {
+        if (contiguous_srcs) {
+            ggml_cpy_nf4_contiguous_cuda<nv_bfloat16>
+                (src0_ddc, src1_ddc, ne, main_stream);
+        } else {
+            GGML_ABORT("NF4 non-contiguous copy not implemented");
+        }
+    } else if (src0->type == GGML_TYPE_NF4 && src1->type == GGML_TYPE_F16) {
+        if (contiguous_srcs) {
+            ggml_cpy_nf4_contiguous_cuda<half>
+                (src0_ddc, src1_ddc, ne, main_stream);
+        } else {
+            GGML_ABORT("NF4 non-contiguous copy not implemented");
+        }
+    } else if (src0->type == GGML_TYPE_TQ3_0 && src1->type == GGML_TYPE_F32) {
+        if (contiguous_srcs) {
+            ggml_cpy_tq3_0_contiguous_cuda<float>
+                (src0_ddc, src1_ddc, ne, main_stream);
+        } else {
+            GGML_ABORT("TQ3_0 non-contiguous copy not implemented");
+        }
+    } else if (src0->type == GGML_TYPE_TQ3_0 && src1->type == GGML_TYPE_BF16) {
+        if (contiguous_srcs) {
+            ggml_cpy_tq3_0_contiguous_cuda<nv_bfloat16>
+                (src0_ddc, src1_ddc, ne, main_stream);
+        } else {
+            GGML_ABORT("TQ3_0 non-contiguous copy not implemented");
+        }
+    } else if (src0->type == GGML_TYPE_TQ3_0 && src1->type == GGML_TYPE_F16) {
+        if (contiguous_srcs) {
+            ggml_cpy_tq3_0_contiguous_cuda<half>
+                (src0_ddc, src1_ddc, ne, main_stream);
+        } else {
+            GGML_ABORT("TQ3_0 non-contiguous copy not implemented");
+        }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q4_0) {
         ggml_cpy_f32_q4_0_cuda
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
@@ -470,6 +972,30 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_Q5_1 && src1->type == GGML_TYPE_F32) {
         ggml_cpy_q5_1_f32_cuda
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_F32) {
+        ggml_cpy_q4_K_cuda<float>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_BF16) {
+        ggml_cpy_q4_K_cuda<nv_bfloat16>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_Q5_K && src1->type == GGML_TYPE_F32) {
+        ggml_cpy_q5_K_cuda<float>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_Q5_K && src1->type == GGML_TYPE_BF16) {
+        ggml_cpy_q5_K_cuda<nv_bfloat16>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_Q6_K && src1->type == GGML_TYPE_F32) {
+        ggml_cpy_q6_K_cuda<float>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_Q6_K && src1->type == GGML_TYPE_BF16) {
+        ggml_cpy_q6_K_cuda<nv_bfloat16>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_IQ4_XS && src1->type == GGML_TYPE_F32) {
+        ggml_cpy_iq4_xs_cuda<float>
+                (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_IQ4_XS && src1->type == GGML_TYPE_BF16) {
+        ggml_cpy_iq4_xs_cuda<nv_bfloat16>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16) {
         if (can_be_transposed) {

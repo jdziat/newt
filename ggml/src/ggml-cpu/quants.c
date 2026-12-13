@@ -50,6 +50,49 @@ void quantize_row_mxfp4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, i
     quantize_row_mxfp4_ref(x, y, k);
 }
 
+void quantize_row_tq3_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq3_0_ref(x, y, k);
+}
+
+void quantize_row_tq4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq4_0_ref(x, y, k);
+}
+
+// TQ3_0 vec_dot: compute dot product of TQ3_0 (x) and Q8_0 (y) vectors.
+// Generic C implementation — works on all platforms. SIMD variants can be added per-arch.
+void ggml_vec_dot_tq3_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int nb = n / QK_TQ3_0;
+
+    assert(n % QK_TQ3_0 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_tq3_0 * GGML_RESTRICT x = vx;
+    const block_q8_0  * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float dx = GGML_CPU_FP16_TO_FP32(x[ib].d);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+
+        float block_sum = 0.0f;
+        for (int j = 0; j < QK_TQ3_0; ++j) {
+            const uint8_t lo = (x[ib].qs[j/4] >> (2*(j%4))) & 0x3;
+            const uint8_t hi = (x[ib].qh[j/8] >> (j%8)) & 0x1;
+            const float fv = ((float)(lo | (hi << 2)) - 3.5f) * dx;
+            block_sum += fv * (float)y[ib].qs[j];
+        }
+
+        sumf += block_sum * dy;
+    }
+
+    *s = sumf;
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //

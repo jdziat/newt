@@ -1,17 +1,32 @@
 #include "norm.cuh"
 #include <cstdint>
+#include <climits>
+
+// The row, channel and sample of a block. A grid dimension y or z is limited to 65535 blocks, and a tensor with more channels or samples than that is
+// legal (the Qwen4 block-key norm reaches 66560 channels at 20 slots x 32k), so the whole grid is one x dimension (limit 2^31 - 1) that the block unfolds.
+struct norm_block {
+    int row;
+    int channel;
+    int sample;
+};
+
+static __device__ __forceinline__ norm_block norm_block_index(const int nrows, const int nchannels) {
+    const int channel_sample = blockIdx.x / nrows;
+    return { (int) (blockIdx.x - channel_sample * nrows), channel_sample % nchannels, channel_sample / nchannels };
+}
+
+static dim3 norm_grid(const int64_t nrows, const int64_t nchannels, const int64_t nsamples) {
+    const int64_t n_blocks = nrows * nchannels * nsamples;
+    GGML_ASSERT(n_blocks <= INT_MAX);
+    return dim3((unsigned) n_blocks, 1, 1);
+}
 
 template <int block_size>
 static __global__ void norm_f32(
-        const float * x, float * dst, const int ncols, const int64_t stride_row, const int64_t stride_channel,
+        const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int64_t stride_row, const int64_t stride_channel,
         const int64_t stride_sample, const float eps) {
-    const int nrows     = gridDim.x;
-    const int nchannels = gridDim.y;
-
-    const int row       = blockIdx.x;
-    const int channel   = blockIdx.y;
-    const int sample    = blockIdx.z;
-    const int tid       = threadIdx.x;
+    const auto [row, channel, sample] = norm_block_index(nrows, nchannels);
+    const int tid = threadIdx.x;
 
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
     dst += ((sample*nchannels + channel)*nrows + row)*ncols;
@@ -75,6 +90,8 @@ template <int block_size, bool do_multiply = false, bool do_add = false>
 static __global__ void rms_norm_f32(const float * x,
                                     float *       dst,
                                     const int     ncols,
+                                    const int     nrows,
+                                    const int     nchannels,
                                     const int64_t stride_row,
                                     const int64_t stride_channel,
                                     const int64_t stride_sample,
@@ -95,13 +112,8 @@ static __global__ void rms_norm_f32(const float * x,
                                     const uint3   add_nrows_packed     = make_uint3(0, 0, 0),
                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0)) {
-    const int nrows     = gridDim.x;
-    const int nchannels = gridDim.y;
-
-    const int row       = blockIdx.x;
-    const int channel   = blockIdx.y;
-    const int sample    = blockIdx.z;
-    const int tid       = threadIdx.x;
+    const auto [row, channel, sample] = norm_block_index(nrows, nchannels);
+    const int tid = threadIdx.x;
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
 
@@ -150,14 +162,25 @@ static __global__ void rms_norm_f32(const float * x,
     }
 }
 
+// Fused RMSNorm backward. When weight != nullptr, computes:
+//   d_x = rms_norm_back(grad * weight, x)
+// which fuses the MUL(grad, weight) + RMS_NORM_BACK into one kernel.
+// weight is a 1D per-column tensor [ncols] that broadcasts over rows.
 template <int block_size>
 static __global__ void rms_norm_back_f32(
-        const float * grad, const float * xf, float * dst, const int ncols, const float eps) {
+        const float * grad, const float * xf, float * dst,
+        const float * weight, const int ncols, const float eps,
+        const int64_t ne1, const int64_t ne2, const int64_t xs1, const int64_t xs2, const int64_t xs3) {
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
     const int tid = threadIdx.x;
 
+    // grad and dst are dense; x may be a strided view (the qwen4exp Q projection holds q and its gate interleaved per head): its rows are addressed by the real element strides
+    const int64_t i1 = row % ne1;
+    const int64_t i2 = (row / ne1) % ne2;
+    const int64_t i3 = row / (ne1*ne2);
+
     grad += int64_t(row)*ncols;
-    xf   += int64_t(row)*ncols;
+    xf   += i3*xs3 + i2*xs2 + i1*xs1;
     dst  += int64_t(row)*ncols;
 
     float sum_xx = 0.0f; // sum for squares of x, equivalent to forward pass
@@ -165,8 +188,9 @@ static __global__ void rms_norm_back_f32(
 
     for (int col = tid; col < ncols; col += block_size) {
         const float xfi = xf[col];
+        const float gi  = weight ? grad[col] * weight[col] : grad[col];
         sum_xx += xfi * xfi;
-        sum_xg += xfi * grad[col];
+        sum_xg += xfi * gi;
     }
 
     // sum up partial sums
@@ -198,7 +222,8 @@ static __global__ void rms_norm_back_f32(
     const float scale_x    = -scale_grad * sum_xg/sum_eps;
 
     for (int col = tid; col < ncols; col += block_size) {
-        dst[col] = scale_grad*grad[col] + scale_x*xf[col];
+        const float gi = weight ? grad[col] * weight[col] : grad[col];
+        dst[col] = scale_grad*gi + scale_x*xf[col];
     }
 }
 
@@ -238,15 +263,10 @@ static __global__ void rms_norm_back_f32(
 
 template <int block_size>
 static __global__ void l2_norm_f32(
-        const float * x, float * dst, const int ncols, const int64_t stride_row, const int64_t stride_channel,
+        const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int64_t stride_row, const int64_t stride_channel,
         const int64_t stride_sample, const float eps) {
-    const int nrows     = gridDim.x;
-    const int nchannels = gridDim.y;
-
-    const int row       = blockIdx.x;
-    const int channel   = blockIdx.y;
-    const int sample    = blockIdx.z;
-    const int tid       = threadIdx.x;
+    const auto [row, channel, sample] = norm_block_index(nrows, nchannels);
+    const int tid = threadIdx.x;
 
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
     dst += ((sample*nchannels + channel)*nrows + row)*ncols;
@@ -273,13 +293,13 @@ static __global__ void l2_norm_f32(
 static void norm_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
-    const dim3 blocks_num(nrows, nchannels, nsamples);
+    const dim3 blocks_num = norm_grid(nrows, nchannels, nsamples);
     if (ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
-        norm_f32<WARP_SIZE><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+        norm_f32<WARP_SIZE><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        norm_f32<1024><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float2): 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+        norm_f32<1024><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float2): 0, stream>>>(x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps);
     }
 }
 
@@ -297,13 +317,13 @@ static void group_norm_f32_cuda(
 static void rms_norm_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
-    const dim3 blocks_num(nrows, nchannels, nsamples);
+    const dim3 blocks_num = norm_grid(nrows, nchannels, nsamples);
     if (ncols < 1024) {
         const dim3 block_dims(256, 1, 1);
-        rms_norm_f32<256, false><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+        rms_norm_f32<256, false><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        rms_norm_f32<1024, false><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+        rms_norm_f32<1024, false><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps);
     }
 }
 
@@ -334,7 +354,7 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                                   const uint32_t add_nsamples,
                                   const float    eps,
                                   cudaStream_t   stream) {
-    const dim3 blocks_num(nrows, nchannels, nsamples);
+    const dim3 blocks_num = norm_grid(nrows, nchannels, nsamples);
     if (mul == nullptr) {
         rms_norm_f32_cuda(x, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream);
         return;
@@ -347,12 +367,12 @@ static void rms_norm_mul_f32_cuda(const float *  x,
         if (ncols < 1024) {
             const dim3 block_dims(256, 1, 1);
             rms_norm_f32<256, true><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(
-                x, dst, ncols, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
+                x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed);
         } else {
             const dim3 block_dims(1024, 1, 1);
             rms_norm_f32<1024, true><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(
-                x, dst, ncols, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
+                x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed);
         }
     } else {
@@ -368,14 +388,14 @@ static void rms_norm_mul_f32_cuda(const float *  x,
         if (ncols < 1024) {
             const dim3 block_dims(256, 1, 1);
             rms_norm_f32<256, true, true><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(
-                x, dst, ncols, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
+                x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, add,
                 add_stride_row, add_stride_channel, add_stride_sample, add_ncols_packed, add_nrows_packed,
                 add_nchannels_packed, add_nsamples_packed);
         } else {
             const dim3 block_dims(1024, 1, 1);
             rms_norm_f32<1024, true, true><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(
-                x, dst, ncols, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
+                x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, add,
                 add_stride_row, add_stride_channel, add_stride_sample, add_ncols_packed, add_nrows_packed,
                 add_nchannels_packed, add_nsamples_packed);
@@ -383,26 +403,119 @@ static void rms_norm_mul_f32_cuda(const float *  x,
     }
 }
 
-static void rms_norm_back_f32_cuda(const float * grad, const float * xf, float * dst, const int ncols, const int nrows, const float eps, cudaStream_t stream) {
+static void rms_norm_back_f32_cuda(const float * grad, const ggml_tensor * x, float * dst,
+                                   const float * weight, const int ncols, const int nrows,
+                                   const float eps, cudaStream_t stream) {
+    GGML_ASSERT(x->nb[0] == sizeof(float));
+    const float * xf  = (const float *) x->data;
+    const int64_t ne1 = x->ne[1], ne2 = x->ne[2];
+    const int64_t xs1 = x->nb[1]/sizeof(float), xs2 = x->nb[2]/sizeof(float), xs3 = x->nb[3]/sizeof(float);
     if (ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
-        rms_norm_back_f32<WARP_SIZE><<<nrows, block_dims, 0, stream>>>(grad, xf, dst, ncols, eps);
+        rms_norm_back_f32<WARP_SIZE><<<nrows, block_dims, 0, stream>>>(grad, xf, dst, weight, ncols, eps, ne1, ne2, xs1, xs2, xs3);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        rms_norm_back_f32<1024><<<nrows, block_dims, 0, stream>>>(grad, xf, dst, ncols, eps);
+        rms_norm_back_f32<1024><<<nrows, block_dims, 0, stream>>>(grad, xf, dst, weight, ncols, eps, ne1, ne2, xs1, xs2, xs3);
+    }
+}
+
+// Fused RMS_NORM + SET_ROWS: compute row-wise normalization and write the
+// result directly into a gathered destination buffer using the SET_ROWS
+// row index table.  Used by the Gemma-family V RMS_NORM → V KV cache
+// store path, where the intermediate Vcur buffer is never read again.
+//
+// Layout (Gemma-4 V norm):
+//   src has shape [v_head_dim, n_head_kv, n_tokens]; RMS_NORM normalises
+//   over ne[0] (one head-slice per block).  The downstream SET_ROWS
+//   flattens dims 0 and 1 to [n_embd_gqa, n_tokens] and gathers by token
+//   index — so N head-slices for a given token land contiguously in
+//   n_embd_gqa elements starting at `idxs[token] * set_rows_stride`.
+//
+// Grid: (n_head_kv, n_tokens, n_samples).
+//   blockIdx.x = head index,  blockIdx.y = token index.
+//   Destination offset = idxs[token] * set_rows_stride + head * ncols.
+template <int block_size, typename dst_t>
+static __global__ void rms_norm_set_rows_f32(const float * __restrict__ x,
+                                             dst_t       * __restrict__ dst,
+                                             const int64_t * __restrict__ row_indices,
+                                             const int     ncols,
+                                             const int64_t stride_row,
+                                             const int64_t stride_channel,
+                                             const int64_t stride_sample,
+                                             const int64_t set_rows_stride,
+                                             const float   eps) {
+    const int head    = blockIdx.x;                 // rms-norm row == per-head slice
+    const int token   = blockIdx.y;                 // maps to idxs[token]
+    const int sample  = blockIdx.z;
+    const int tid     = threadIdx.x;
+
+    x   += sample * stride_sample + token * stride_channel + head * stride_row;
+    dst += row_indices[token] * set_rows_stride + (int64_t) head * ncols;
+
+    float tmp = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = x[col];
+        tmp += xi * xi;
+    }
+
+    extern __shared__ float s_sum[];
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float v = scale * x[col];
+        if constexpr (std::is_same<dst_t, half>::value) {
+            dst[col] = __float2half(v);
+        } else {
+            dst[col] = (dst_t) v;
+        }
+    }
+}
+
+template <typename dst_t>
+static void rms_norm_set_rows_f32_cuda(const float *   x,
+                                       dst_t *         dst,
+                                       const int64_t * row_indices,
+                                       const int       ncols,
+                                       const int       nrows_per_channel,
+                                       const int       n_tokens,
+                                       const int       n_samples,
+                                       const int64_t   stride_row,
+                                       const int64_t   stride_channel,
+                                       const int64_t   stride_sample,
+                                       const int64_t   set_rows_stride,
+                                       const float     eps,
+                                       cudaStream_t    stream) {
+    // nrows_per_channel here is n_head_kv (the "rows" of rms_norm).
+    const dim3 blocks_num(nrows_per_channel, n_tokens, n_samples);
+    const size_t smem = 32 * sizeof(float);
+    if (ncols < 1024) {
+        const dim3 block_dims(256, 1, 1);
+        rms_norm_set_rows_f32<256, dst_t><<<blocks_num, block_dims, smem, stream>>>(
+            x, dst, row_indices, ncols,
+            stride_row, stride_channel, stride_sample,
+            set_rows_stride, eps);
+    } else {
+        const dim3 block_dims(1024, 1, 1);
+        rms_norm_set_rows_f32<1024, dst_t><<<blocks_num, block_dims, smem, stream>>>(
+            x, dst, row_indices, ncols,
+            stride_row, stride_channel, stride_sample,
+            set_rows_stride, eps);
     }
 }
 
 static void l2_norm_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
-    const dim3 blocks_num(nrows, nchannels, nsamples);
+    const dim3 blocks_num = norm_grid(nrows, nchannels, nsamples);
     if (ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
-        l2_norm_f32<WARP_SIZE><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+        l2_norm_f32<WARP_SIZE><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        l2_norm_f32<1024><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+        l2_norm_f32<1024><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(x, dst, ncols, nrows, nchannels, stride_row, stride_channel, stride_sample, eps);
     }
 }
 
@@ -621,12 +734,60 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                           eps, stream);
 }
 
+// Fused RMS_NORM + VIEW + SET_ROWS (weightless).  Writes the row-normalised
+// output straight into the gathered destination (the KV cache V buffer, via
+// the SET_ROWS row index table).  Caller is the CUDA backend graph walker,
+// after the detection pass has verified the pattern.
+void ggml_cuda_op_rms_norm_fused_set_rows(ggml_backend_cuda_context & ctx,
+                                          ggml_tensor *               rms_norm,
+                                          ggml_tensor *               set_rows) {
+    const ggml_tensor * rms_src    = rms_norm->src[0];
+    const ggml_tensor * row_idxs_t = set_rows->src[1];
+
+    GGML_ASSERT(rms_src->type == GGML_TYPE_F32);
+    GGML_ASSERT(set_rows->type == GGML_TYPE_F16 || set_rows->type == GGML_TYPE_F32);
+    GGML_ASSERT(row_idxs_t->type == GGML_TYPE_I64);
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+
+    const int64_t ne00 = rms_src->ne[0];
+    const int64_t ne01 = rms_src->ne[1];
+    const int64_t ne02 = rms_src->ne[2];
+    const int64_t ne03 = rms_src->ne[3];
+
+    const size_t ts0 = ggml_type_size(rms_src->type);
+    GGML_ASSERT(rms_src->nb[0] == ts0);
+    const int64_t s01 = rms_src->nb[1] / ts0;
+    const int64_t s02 = rms_src->nb[2] / ts0;
+    const int64_t s03 = rms_src->nb[3] / ts0;
+
+    const int64_t set_rows_stride = set_rows->nb[1] / ggml_type_size(set_rows->type);
+    const int64_t * row_indices   = (const int64_t *) row_idxs_t->data;
+    const float *   src0_d        = (const float *)   rms_src->data;
+    cudaStream_t    stream        = ctx.stream();
+
+    if (set_rows->type == GGML_TYPE_F16) {
+        rms_norm_set_rows_f32_cuda<half>((const float *) src0_d,
+                                         (half *) set_rows->data,
+                                         row_indices,
+                                         (int) ne00, (int) ne01, (int) ne02, (int) ne03,
+                                         s01, s02, s03, set_rows_stride, eps, stream);
+    } else {
+        rms_norm_set_rows_f32_cuda<float>((const float *) src0_d,
+                                          (float *) set_rows->data,
+                                          row_indices,
+                                          (int) ne00, (int) ne01, (int) ne02, (int) ne03,
+                                          s01, s02, s03, set_rows_stride, eps, stream);
+    }
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass
 
     const float * grad_d  = (const float *) grad->data;
-    const float * src0f_d = (const float *) src0f->data;
     float       * dst_d   = (float       *) dst->data;
 
     cudaStream_t stream = ctx.stream();
@@ -644,7 +805,57 @@ void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
     memcpy(&eps, dst->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
-    rms_norm_back_f32_cuda(grad_d, src0f_d, dst_d, ne00, nrows, eps, stream);
+    rms_norm_back_f32_cuda(grad_d, src0f, dst_d, nullptr, ne00, nrows, eps, stream);
+}
+
+// Fused MUL(grad, weight) + RMS_NORM_BACK(d_norm, x) → d_x
+// Saves one kernel launch + one intermediate buffer read/write.
+// mul_node is the MUL, rms_back_node is the RMS_NORM_BACK.
+void ggml_cuda_op_rms_norm_back_fused(ggml_backend_cuda_context & ctx,
+                                       ggml_tensor * mul_node,
+                                       ggml_tensor * rms_back_node) {
+    // rms_back_node->src[0] = MUL output (d_norm), src[1] = x (forward input)
+    const ggml_tensor * src0f = rms_back_node->src[1]; // forward input x
+
+    // Identify the weight tensor: it's the MUL src that is NOT the upstream gradient.
+    // The upstream gradient has the same shape as src0f (2D), weight is 1D [ncols].
+    const ggml_tensor * mul_src0 = mul_node->src[0];
+    const ggml_tensor * mul_src1 = mul_node->src[1];
+
+    const ggml_tensor * upstream_grad;
+    const ggml_tensor * weight;
+    if (ggml_nrows(mul_src0) > 1 && ggml_nrows(mul_src1) == 1) {
+        upstream_grad = mul_src0;
+        weight = mul_src1;
+    } else if (ggml_nrows(mul_src1) > 1 && ggml_nrows(mul_src0) == 1) {
+        upstream_grad = mul_src1;
+        weight = mul_src0;
+    } else {
+        // Both have same shape — can't distinguish, use the backward convention:
+        // ggml_mul(grad, weight) → src[0]=grad, src[1]=weight
+        upstream_grad = mul_src0;
+        weight = mul_src1;
+    }
+
+    const float * grad_d    = (const float *) upstream_grad->data;
+    const float * weight_d  = (const float *) weight->data;
+    float       * dst_d     = (float       *) rms_back_node->data;
+
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(upstream_grad->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0f->type == GGML_TYPE_F32);
+    GGML_ASSERT(weight->type == GGML_TYPE_F32);
+
+    const int64_t ne00 = src0f->ne[0];
+    const int64_t nrows = ggml_nrows(src0f);
+
+    float eps;
+    memcpy(&eps, rms_back_node->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+
+    GGML_ASSERT(ggml_is_contiguous(upstream_grad) && ggml_is_contiguous(rms_back_node));
+    rms_norm_back_f32_cuda(grad_d, src0f, dst_d, weight_d, ne00, nrows, eps, stream);
 }
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

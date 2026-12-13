@@ -1,0 +1,237 @@
+#version 450
+
+// GGML_OP_DSV4_IDX_SCORE, cooperative-matrix variant (KHR_cooperative_matrix, 16x16x16, F16 operands, F32 accumulate): the same function as dsv4_idx_score.comp
+//   dst[s, t] = mask[s, t] + sum_h relu(dot(q[:, h, t], k[:, s])) * w[h, t]
+// but the dot products run on the matrix units. The operands are rounded to F16 (like the F16 matmul of the plain graph, which this op replaces: the numerics class is
+// unchanged); the accumulation, relu, weighting and the head sum are F32. LLAMA_VK_IDX_SCORE_F32=1 selects the exact F32 kernel instead.
+//
+// One workgroup = 8 subgroups = 128 keys x 2 tokens (a 128 x 128 output tile, TT = 2 tokens x 64 heads): twice the arithmetic intensity of a 64 x 64 tile (operand
+// traffic from the caches is the limit of this kernel, not the matrix units). Per head chunk of 64 heads the K dimension (dh <= 128, a multiple of 16) is staged in
+// two halves of 64 through shared memory; every subgroup multiplies its 16 keys by the 128 columns (8 accumulators), then the epilogue goes through a small
+// per-subgroup stage one 16x16 fragment at a time: relu, head weight, sum over the heads in a fixed order (deterministic, no atomics). Key rows beyond n_vis, head
+// rows beyond n_head and the second token of an odd batch are zero. A key tile that no token of the pair can see (all mask entries -inf) is skipped.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+
+layout(constant_id = 0) const uint WG = 512;   // 8 subgroups
+layout(constant_id = 1) const uint SG = 64;    // subgroup size
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer K0 { float kv[]; };
+layout(binding = 0) readonly buffer K4 { vec4 kv4[]; };
+layout(binding = 1) readonly buffer Q0 { float qv[]; };
+layout(binding = 1) readonly buffer Q4 { vec4 qv4[]; };
+layout(binding = 2) readonly buffer W0 { float wv[]; };
+layout(binding = 3) readonly buffer M0 { float mv[]; };
+layout(binding = 4) buffer D0 { float dst[]; };
+layout(binding = 5) readonly buffer S0 { int slots[]; };   // batched form: the key slab of sequence b (any readable buffer when batched == 0)
+
+layout(push_constant) uniform PushConstants {
+    uint dh, n_vis, n_head, n_tok;          // n_tok: tokens PER SEQUENCE (the whole token count of the one-sequence form)
+    uint k_stride;
+    uint k_off, q_off, w_off, m_off, d_off;
+    uint k_slab;                            // floats between two key slabs (batched form)
+    uint sl_off;                            // misalignment of the slots buffer in ints
+    uint batched;                           // 1: workgroup z = sequence b reads the key slab slots[b]; token rows are flattened as b * n_tok + t
+};
+
+#define NSG 8
+#define BM  128                 // keys per workgroup (NSG x 16)
+#define TT  2                   // tokens per workgroup
+#define BH  64                  // heads per chunk and token
+#define BN  (TT * BH)           // columns of the output tile
+#define DC  64                  // K dimension per staging pass
+const uint kstr = DC / 4 + 2;   // row stride in f16vec4 (+2: bank-conflict padding, 8-byte aligned)
+const uint stg  = 16 / 4 + 2;   // row stride of the per-subgroup 16x16 accumulator stage in vec4
+
+shared f16vec4 Ksh[BM * kstr];
+shared f16vec4 Qsh[BN * kstr];
+shared vec4    Stage[NSG * 16 * stg];
+shared float   Wsh[BN];
+shared float   Part[NSG * 8 * 16 * TT];   // [subgroup][slice][key][token], up to 8 slices (subgroup size 128)
+shared uint    AnyVisible;
+
+void main() {
+    const uint tid  = gl_LocalInvocationIndex;
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint s0   = gl_WorkGroupID.x * BM;
+    const uint t0   = gl_WorkGroupID.y * TT;                      // first token of the pair within the sequence
+    const uint b    = gl_WorkGroupID.z;                           // sequence (0 in the one-sequence form)
+    const uint tf0  = b * n_tok + t0;                              // its row in the flattened q / w / mask / dst rows
+    const uint kb   = k_off + (batched != 0u ? uint(slots[sl_off + b]) * k_slab : 0u);   // key slab of the sequence; a pair never straddles two sequences
+    const uint nsl  = SG / 16;           // slices per key in the epilogue (4 for a subgroup of 64)
+    const uint hf   = 16 / nsl;          // heads of a fragment per slice
+
+    // a key tile that no token of the pair sees (all mask entries -inf: bucket padding, entries beyond the newest visible one) scores -inf: nothing to compute
+    if (tid == 0) {
+        AnyVisible = 0u;
+    }
+    barrier();
+    for (uint i = tid; i < BM * TT; i += WG) {
+        const uint key = i % BM;
+        const uint tk  = i / BM;
+        if (s0 + key < n_vis && t0 + tk < n_tok) {
+            const float m = mv[m_off + (tf0 + tk) * n_vis + s0 + key];
+            if (!(isinf(m) && m < 0.0)) {
+                atomicOr(AnyVisible, 1u);
+            }
+        }
+    }
+    barrier();
+    if (AnyVisible == 0u) {
+        for (uint i = tid; i < BM * TT; i += WG) {
+            const uint key = i % BM;
+            const uint tk  = i / BM;
+            if (s0 + key < n_vis && t0 + tk < n_tok) {
+                dst[d_off + (tf0 + tk) * n_vis + s0 + key] = mv[m_off + (tf0 + tk) * n_vis + s0 + key];   // total (0) + mask
+            }
+        }
+        return;
+    }
+
+    // 16-byte loads when the rows are aligned (the entry array of the V4 memory: dh 128, stride 128 floats)
+    const bool vec_ok = ((k_off | k_stride | k_slab | q_off | dh) & 3u) == 0u;
+    const uint dq = dh / 4;                          // vec4 per row
+    const uint dpass = (dh + DC - 1) / DC;           // staging passes over the K dimension
+    const uint NL = (BM * (DC / 4) + WG - 1) / WG;   // vec4 per thread and tile and pass (4 for 512 invocations)
+
+    float total0 = 0.0;                  // lanes < 16: the running sum of key sg*16 + lane for token t0 over the head chunks
+    float total1 = 0.0;                  //                                                  for token t0 + 1
+
+    for (uint h0 = 0; h0 < n_head; h0 += BH) {
+        if (tid < BN) {
+            const uint tk = tid / BH, h = h0 + tid % BH;
+            Wsh[tid] = (t0 + tk < n_tok && h < n_head) ? wv[w_off + (tf0 + tk) * n_head + h] : 0.0;
+        }
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C1 = C0;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C2 = C0;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C3 = C0;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C4 = C0;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C5 = C0;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C6 = C0;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C7 = C0;
+
+        for (uint dp = 0; dp < dpass; ++dp) {
+            // all global loads of the pass are issued before the first shared-memory store
+            vec4 kreg[(BM * (DC / 4) + WG - 1) / WG];
+            vec4 qreg[(BN * (DC / 4) + WG - 1) / WG];
+            [[unroll]] for (uint i = 0; i < NL; ++i) {
+                const uint idx = tid + i * WG;
+                const uint row = idx / (DC / 4);
+                const uint d4  = dp * (DC / 4) + idx % (DC / 4);     // vec4 column within the row
+                vec4 kvv = vec4(0.0);
+                vec4 qvv = vec4(0.0);
+                if (idx < BM * (DC / 4) && d4 < dq) {
+                    if (s0 + row < n_vis) {
+                        const uint o = kb + (s0 + row) * k_stride + d4 * 4;
+                        kvv = vec_ok ? kv4[o / 4] : vec4(kv[o], kv[o + 1], kv[o + 2], kv[o + 3]);
+                    }
+                    const uint tk = row / BH, h = h0 + row % BH;      // BN == BM: the same row index addresses a column of the query tile
+                    if (t0 + tk < n_tok && h < n_head) {
+                        const uint o = q_off + ((tf0 + tk) * n_head + h) * dh + d4 * 4;
+                        qvv = vec_ok ? qv4[o / 4] : vec4(qv[o], qv[o + 1], qv[o + 2], qv[o + 3]);
+                    }
+                }
+                kreg[i] = kvv;
+                qreg[i] = qvv;
+            }
+            barrier();                                       // the previous pass (and the epilogue of the previous chunk) is done with the shared tiles
+            [[unroll]] for (uint i = 0; i < NL; ++i) {
+                const uint idx = tid + i * WG;
+                if (idx < BM * (DC / 4)) {
+                    const uint row = idx / (DC / 4);
+                    const uint c4  = idx % (DC / 4);
+                    Ksh[row * kstr + c4] = f16vec4(kreg[i]);
+                    Qsh[row * kstr + c4] = f16vec4(qreg[i]);
+                }
+            }
+            barrier();
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+            const uint nk = min(DC, dh - dp * DC) / 16;
+            for (uint kk = 0; kk < nk; ++kk) {
+                coopMatLoad(A, Ksh, (sg * 16) * kstr + kk * 4, kstr, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B, Qsh, (0 * 16) * kstr + kk * 4, kstr, gl_CooperativeMatrixLayoutColumnMajor);
+                C0 = coopMatMulAdd(A, B, C0);
+                coopMatLoad(B, Qsh, (1 * 16) * kstr + kk * 4, kstr, gl_CooperativeMatrixLayoutColumnMajor);
+                C1 = coopMatMulAdd(A, B, C1);
+                coopMatLoad(B, Qsh, (2 * 16) * kstr + kk * 4, kstr, gl_CooperativeMatrixLayoutColumnMajor);
+                C2 = coopMatMulAdd(A, B, C2);
+                coopMatLoad(B, Qsh, (3 * 16) * kstr + kk * 4, kstr, gl_CooperativeMatrixLayoutColumnMajor);
+                C3 = coopMatMulAdd(A, B, C3);
+                coopMatLoad(B, Qsh, (4 * 16) * kstr + kk * 4, kstr, gl_CooperativeMatrixLayoutColumnMajor);
+                C4 = coopMatMulAdd(A, B, C4);
+                coopMatLoad(B, Qsh, (5 * 16) * kstr + kk * 4, kstr, gl_CooperativeMatrixLayoutColumnMajor);
+                C5 = coopMatMulAdd(A, B, C5);
+                coopMatLoad(B, Qsh, (6 * 16) * kstr + kk * 4, kstr, gl_CooperativeMatrixLayoutColumnMajor);
+                C6 = coopMatMulAdd(A, B, C6);
+                coopMatLoad(B, Qsh, (7 * 16) * kstr + kk * 4, kstr, gl_CooperativeMatrixLayoutColumnMajor);
+                C7 = coopMatMulAdd(A, B, C7);
+            }
+        }
+
+        // epilogue, one 16x16 fragment at a time through this subgroup's stage: lane = (slice, key); the slice covers hf consecutive heads of the fragment.
+        // Fragments 0..3 belong to token t0 (heads 0..63 of the chunk), 4..7 to token t0 + 1
+        const uint sbase = sg * 16 * stg;
+        const uint r  = lane % 16;
+        const uint sl = lane / 16;
+        float p0 = 0.0;
+        float p1 = 0.0;
+        [[unroll]] for (uint f = 0; f < 8; ++f) {
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();                   // the previous fragment has been read
+            if (f == 0) coopMatStore(C0, Stage, sbase, stg, gl_CooperativeMatrixLayoutRowMajor);
+            if (f == 1) coopMatStore(C1, Stage, sbase, stg, gl_CooperativeMatrixLayoutRowMajor);
+            if (f == 2) coopMatStore(C2, Stage, sbase, stg, gl_CooperativeMatrixLayoutRowMajor);
+            if (f == 3) coopMatStore(C3, Stage, sbase, stg, gl_CooperativeMatrixLayoutRowMajor);
+            if (f == 4) coopMatStore(C4, Stage, sbase, stg, gl_CooperativeMatrixLayoutRowMajor);
+            if (f == 5) coopMatStore(C5, Stage, sbase, stg, gl_CooperativeMatrixLayoutRowMajor);
+            if (f == 6) coopMatStore(C6, Stage, sbase, stg, gl_CooperativeMatrixLayoutRowMajor);
+            if (f == 7) coopMatStore(C7, Stage, sbase, stg, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            float p = 0.0;
+            for (uint j = 0; j < hf; ++j) {
+                const uint hc = sl * hf + j;     // column of the fragment
+                const float x = Stage[sbase + r * stg + hc / 4][hc % 4];
+                p += max(x, 0.0) * Wsh[f * 16 + hc];
+            }
+            if (f < 4) p0 += p; else p1 += p;
+        }
+        Part[((sg * 8 + (sl % 8)) * 16 + r) * TT + 0] = p0;
+        Part[((sg * 8 + (sl % 8)) * 16 + r) * TT + 1] = p1;
+        barrier();
+        if (lane < 16) {
+            float a0 = 0.0;
+            float a1 = 0.0;
+            for (uint s = 0; s < nsl; ++s) {
+                a0 += Part[((sg * 8 + s) * 16 + lane) * TT + 0];
+                a1 += Part[((sg * 8 + s) * 16 + lane) * TT + 1];
+            }
+            total0 += a0;
+            total1 += a1;
+        }
+    }
+
+    if (lane < 16) {
+        const uint s = s0 + sg * 16 + lane;
+        if (s < n_vis) {
+            if (t0 < n_tok) {
+                dst[d_off + tf0 * n_vis + s] = total0 + mv[m_off + tf0 * n_vis + s];
+            }
+            if (t0 + 1 < n_tok) {
+                dst[d_off + (tf0 + 1) * n_vis + s] = total1 + mv[m_off + (tf0 + 1) * n_vis + s];
+            }
+        }
+    }
+}

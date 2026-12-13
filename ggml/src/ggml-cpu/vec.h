@@ -14,7 +14,9 @@
 // floating point type used to accumulate sums
 typedef double ggml_float;
 
+#ifndef GGML_CPU_NO_GELU_FP16   // define it (tests that need an exact tanh GELU) to compute GELU in F32 instead of through the F16 table
 #define GGML_GELU_FP16
+#endif
 #define GGML_GELU_QUICK_FP16
 
 #define GGML_SOFT_MAX_UNROLL 4
@@ -1399,6 +1401,41 @@ inline static ggml_fp16_t ggml_silu_backward_f16(ggml_fp16_t x, ggml_fp16_t dy) 
     const float v = GGML_CPU_FP16_TO_FP32(x);
     const float s = 1.0f/(1.0f + expf(-v));
     return GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(dy)*s*(1.0f + v*(1.0f - s)));
+}
+
+// GELU tanh approximation backward:
+// gelu(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+// gelu'(x) = 0.5 * (1 + t) + 0.5 * x * (1 - t^2) * ds
+//   where s = sqrt(2/pi) * (x + 0.044715 * x^3)
+//         t = tanh(s)
+//         ds = sqrt(2/pi) * (1 + 3 * 0.044715 * x^2)
+inline static float ggml_gelu_backward_f32(float x, float dy) {
+    const float s  = SQRT_2_OVER_PI * x * (1.0f + GELU_COEF_A * x * x);
+    const float t  = tanhf(s);
+    const float ds = SQRT_2_OVER_PI * (1.0f + 3.0f * GELU_COEF_A * x * x);
+    const float gelu_prime = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) * ds;
+    return dy * gelu_prime;
+}
+
+inline static ggml_fp16_t ggml_gelu_backward_f16(ggml_fp16_t x, ggml_fp16_t dy) {
+    const float v  = GGML_CPU_FP16_TO_FP32(x);
+    const float s  = SQRT_2_OVER_PI * v * (1.0f + GELU_COEF_A * v * v);
+    const float t  = tanhf(s);
+    const float ds = SQRT_2_OVER_PI * (1.0f + 3.0f * GELU_COEF_A * v * v);
+    const float gelu_prime = 0.5f * (1.0f + t) + 0.5f * v * (1.0f - t * t) * ds;
+    return GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(dy) * gelu_prime);
+}
+
+inline static void ggml_vec_gelu_backward_f32(const int n, float * dx, const float * x, const float * dy) {
+    for (int i = 0; i < n; ++i) {
+        dx[i] = ggml_gelu_backward_f32(x[i], dy[i]);
+    }
+}
+
+inline static void ggml_vec_gelu_backward_f16(const int n, ggml_fp16_t * dx, const ggml_fp16_t * x, const ggml_fp16_t * dy) {
+    for (int i = 0; i < n; ++i) {
+        dx[i] = ggml_gelu_backward_f16(x[i], dy[i]);
+    }
 }
 
 inline static void ggml_vec_silu_backward_f32(const int n, float * dx, const float * x, const float * dy) {

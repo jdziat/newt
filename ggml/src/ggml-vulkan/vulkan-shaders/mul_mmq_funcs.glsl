@@ -183,6 +183,54 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_TQ3_0)
+// 1-byte loads for tq3_0 blocks (14 bytes)
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs) {
+    // Convert 8 values (iqs*8..iqs*8+7) to packed int8 (2*idx-7) format
+    const uint base = iqs * 8u;
+    i8vec4 v0, v1;
+
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint j = base + i;
+        uint lo = (uint(data_a[ib].qs[j / 4u]) >> (2u * (j % 4u))) & 0x3u;
+        uint hi = (uint(data_a[ib].qh[j / 8u]) >> (j % 8u)) & 0x1u;
+        v0[i] = int8_t(int(lo | (hi << 2u)) * 2 - 7);
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint j = base + 4u + i;
+        uint lo = (uint(data_a[ib].qs[j / 4u]) >> (2u * (j % 4u))) & 0x3u;
+        uint hi = (uint(data_a[ib].qh[j / 8u]) >> (j % 8u)) & 0x1u;
+        v1[i] = int8_t(int(lo | (hi << 2u)) * 2 - 7);
+    }
+
+    buf_a[buf_ib].qs[iqs    ] = pack32(v0);
+    buf_a[buf_ib].qs[iqs + 4] = pack32(v1);
+
+    if (iqs == 0) {
+        buf_a[buf_ib].d = FLOAT_TYPE(float(data_a[ib].d) * 0.5);
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].d = buf_a[buf_ib].d;
+
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        const int32_t qs_a = cache_a[ib_a].qs[iqs];
+
+        q_sum += dotPacked4x8EXT(qs_a, cache_b.qs[iqs]);
+    }
+
+    return ACC_TYPE(float(cache_a[ib_a].d) * float(cache_b.ds.x) * float(q_sum));
+}
+#endif
+
 // For k-quants, ib and iqs still assume 32-wide blocks, but k-quants are 256-wide
 // iqs still refers to a 32-bit integer, meaning 0..7 for 32-wide quants
 #if defined(DATA_A_Q2_K)

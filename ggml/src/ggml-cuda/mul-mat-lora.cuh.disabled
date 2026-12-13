@@ -1,0 +1,12 @@
+// Fused LoRA matmul: Y = W^T @ X + scale * B^T @ (A^T @ X)
+//
+// Instead of 5 separate ops (matmul + matmul + matmul + scale + add),
+// this computes the result in 3 cuBLAS calls with shared intermediate buffer,
+// fusing the scale and add into the final step.
+//
+// For training with LoRA rank=16 and 7 targets × 35 layers = 245 weights,
+// this reduces kernel launches from ~1225 to ~735 forward (saving ~40%).
+
+#include "common.cuh"
+
+void ggml_cuda_mul_mat_lora(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

@@ -29,8 +29,10 @@ layout (push_constant) uniform parameter
 #ifdef MUL_MAT_ID
     uint nei0;
     uint ne11;
-    uint expert_i1;
+    uint expert_i1;   // token index (legacy) or token count (group_mode != 0)
     uint nbi1;
+    uint glu_limit_bits;  // MMID_GLU: float bits of the swiglu limit
+    uint group_mode;  // 0: one token per dispatch (expert_i1), 1: group exclusive, 2: group shared
 #else
     uint ne02;
     uint ne12;
@@ -39,13 +41,98 @@ layout (push_constant) uniform parameter
 #endif
 } p;
 
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+layout (constant_id = 1) const uint NUM_ROWS = 1;
+layout (constant_id = 2) const uint NUM_COLS = 1;
+
 #ifdef MUL_MAT_ID
 uint expert_id;
+// Per-column output/input offsets relative to column 0 (modular uint arithmetic),
+// and per-column write validity. Column 0 is always the workgroup's own
+// (token, expert slot); extra columns are later tokens that selected the same expert.
+uint col_boff[NUM_COLS];
+uint col_doff[NUM_COLS];
+bool col_valid[NUM_COLS];
+bool mmid_skip;
+// ids of all tokens in the group, staged once per workgroup (<= 64 entries, host-enforced)
+shared int mmid_ids[64];
+#define BOFF(j) (col_boff[j])
+#define DOFF(j) (col_doff[j])
+#define COL_VALID(j) (col_valid[j])
+#define MMID_SKIP_RETURN if (mmid_skip) { return; }
+#else
+#define BOFF(j) ((j)*p.batch_stride_b)
+#define DOFF(j) ((j)*p.batch_stride_d)
+#define COL_VALID(j) (true)
+#define MMID_SKIP_RETURN
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #ifdef MUL_MAT_ID
-    const uint expert_i0 = gl_GlobalInvocationID.y;
+    mmid_skip = false;
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        col_boff[j] = 0;
+        col_doff[j] = 0;
+        col_valid[j] = (j == 0);
+    }
+
+    uint tok;
+    uint slot;
+    if (p.group_mode == 0) {
+        slot = gl_GlobalInvocationID.y;
+        tok = p.expert_i1;
+        expert_id = data_ids[slot + tok * p.nbi1];
+    } else {
+        // stage every token's expert ids in shared memory with one parallel load, then scan locally
+        {
+            const uint n_ids = p.nei0 * p.expert_i1;
+            for (uint i = gl_LocalInvocationID.x; i < n_ids; i += BLOCK_SIZE) {
+                mmid_ids[i] = data_ids[(i % p.nei0) + (i / p.nei0) * p.nbi1];
+            }
+            barrier();
+        }
+        // grid y = ntok * nei0; y -> (token, slot)
+        // gl_WorkGroupID is known workgroup-uniform (local_size_y == 1): keeps the id scan on the scalar unit
+        tok = gl_WorkGroupID.y / p.nei0;
+        slot = gl_WorkGroupID.y % p.nei0;
+        expert_id = mmid_ids[slot + tok * p.nei0];
+
+        bool earlier = false;
+        uint nlater = 0;
+        for (uint t = 0; t < p.expert_i1; ++t) {
+            if (t == tok) {
+                continue;
+            }
+            int found = -1;
+            for (uint s = 0; s < p.nei0; ++s) {
+                if (uint(mmid_ids[s + t * p.nei0]) == expert_id) {
+                    found = int(s);
+                    break;
+                }
+            }
+            if (found < 0) {
+                continue;
+            }
+            if (t < tok) {
+                earlier = true;
+            } else {
+                nlater++;
+                if (nlater < NUM_COLS) {
+                    const uint j = nlater;
+                    col_boff[j] = ((uint(found) % p.ne11) * p.stride_b + t * p.batch_stride_b) - ((slot % p.ne11) * p.stride_b + tok * p.batch_stride_b);
+                    col_doff[j] = (uint(found) * p.stride_d + t * p.batch_stride_d) - (slot * p.stride_d + tok * p.batch_stride_d);
+                    col_valid[j] = true;
+                }
+            }
+        }
+        if (p.group_mode == 1) {
+            // exclusive: only experts selected by exactly one token run here
+            mmid_skip = earlier || nlater != 0;
+        } else {
+            // shared: run once per shared expert, at its first (owner) token
+            mmid_skip = earlier || nlater == 0;
+        }
+    }
 #else
     const uint batch_idx = gl_GlobalInvocationID.y;
 #endif
@@ -61,8 +148,6 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 
         batch_idx_a = i03 * p.ne02 + i02;
     }
-#else
-    expert_id = data_ids[expert_i0 + p.expert_i1 * p.nbi1];
 #endif
 
     a_offset =
@@ -73,21 +158,17 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #endif
     b_offset =
 #ifdef MUL_MAT_ID
-            (expert_i0 % p.ne11) * p.stride_b + p.expert_i1 * p.batch_stride_b;
+            (slot % p.ne11) * p.stride_b + tok * p.batch_stride_b;
 #else
             batch_idx * p.batch_stride_b;
 #endif
     d_offset =
 #ifdef MUL_MAT_ID
-            expert_i0 * p.stride_d + p.expert_i1 * p.batch_stride_d;
+            slot * p.stride_d + tok * p.batch_stride_d;
 #else
             batch_idx * p.batch_stride_d;
 #endif
 }
-
-layout (constant_id = 0) const uint BLOCK_SIZE = 32;
-layout (constant_id = 1) const uint NUM_ROWS = 1;
-layout (constant_id = 2) const uint NUM_COLS = 1;
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
@@ -120,7 +201,9 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                if (COL_VALID(j)) {
+                    data_d[DOFF(j) + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                }
             }
         }
     }
@@ -175,7 +258,9 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                if (COL_VALID(j)) {
+                    data_d[DOFF(j) + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                }
             }
         }
     }
@@ -220,7 +305,9 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     tmpsh[j][n][0] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+                if (COL_VALID(j)) {
+                    data_d[DOFF(j) + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+                }
             }
         }
     }

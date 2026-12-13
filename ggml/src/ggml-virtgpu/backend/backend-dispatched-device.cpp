@@ -124,7 +124,7 @@ uint32_t backend_device_buffer_from_ptr(apir_encoder * enc, apir_decoder * dec, 
 
     void * shmem_ptr = ctx->iface->get_shmem_ptr(ctx->ctx_id, shmem_res_id);
     if (!shmem_ptr) {
-        GGML_LOG_ERROR("Couldn't get the shmem addr from virgl\n");
+        GGML_LOG_ERROR(GGML_VIRTGPU_BCK "%s: Couldn't get the shmem addr from virgl\n", __func__);
         apir_decoder_set_fatal(dec);
         return 1;
     }
@@ -137,11 +137,14 @@ uint32_t backend_device_buffer_from_ptr(apir_encoder * enc, apir_decoder * dec, 
     ggml_backend_buffer_t buffer;
     buffer = dev->iface.buffer_from_host_ptr(dev, shmem_ptr, size, max_tensor_size);
 
-    apir_encode_ggml_buffer(enc, buffer);
-    apir_encode_ggml_buffer_type(enc, buffer->buft);
-
     if (buffer) {
+        apir_encode_ggml_buffer(enc, buffer);
+        apir_encode_ggml_buffer_type(enc, buffer->buft);
         apir_track_backend_buffer(buffer);
+    } else {
+        GGML_LOG_ERROR(GGML_VIRTGPU_BCK "%s: buffer_from_host_ptr failed\n", __func__);
+        apir_decoder_set_fatal(dec);
+        return 1;
     }
 
     return 0;

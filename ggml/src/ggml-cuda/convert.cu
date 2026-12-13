@@ -481,6 +481,491 @@ static __global__ void dequantize_block_mxfp4(const void * __restrict__ vx, dst_
     }
 }
 
+template<typename dst_t>
+static __global__ void dequantize_block_nvfp4(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+
+    const int64_t i   = blockIdx.x;
+    const block_nvfp4 * x = (const block_nvfp4 *) vx + i*(QK_K/QK_NVFP4);
+
+    const int64_t tid = threadIdx.x;
+    const int64_t ib  = tid/8; // which nvfp4 block (0..3)
+    const int64_t it  = tid%8; // position within block (0..7)
+
+    const int64_t sub = it/2;  // sub-block index (0..3), 8 bytes per sub-block
+    const float d = ggml_cuda_ue4m3_to_fp32(x[ib].d[sub]);
+
+    const uint8_t * q4 = x[ib].qs + it*4;
+    dst_t * y = yy + i*QK_K + ib*QK_NVFP4 + it*8;
+
+    for (int j = 0; j < 4; ++j) {
+        y[2*j + 0] = kvalues_nvfp4[q4[j] & 0xf] * d;
+        y[2*j + 1] = kvalues_nvfp4[q4[j] >>  4] * d;
+    }
+}
+
+// TQ3_0: Uniform 3-bit quantization. val = (idx - 4) * d.
+template<typename dst_t>
+static __global__ void dequantize_block_tq3_0(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i   = blockIdx.x;
+    const block_tq3_0 * x = (const block_tq3_0 *) vx + i;
+
+    const float d = __half2float(x->d);
+    const int tid = threadIdx.x;  // 0..31, each thread handles 1 element
+
+    if (tid < QK_TQ3_0) {
+        const uint8_t lo = (x->qs[tid/4] >> (2*(tid%4))) & 0x3;
+        const uint8_t hi = (x->qh[tid/8] >> (tid%8)) & 0x1;
+        const int idx = (int)(lo | (hi << 2));
+        float val = ((float)idx - 3.5f) * d;
+
+        // PolarQuant: if pad contains L2 norm, apply inverse FWHT + denormalize
+        ggml_half r_fp16;
+        memcpy(&r_fp16, x->pad, sizeof(ggml_half));
+        const float r = __half2float(r_fp16);
+        if (r != 0.0f) {
+            // Inverse FWHT via warp shuffles (self-inverse: apply forward FWHT again)
+            #pragma unroll
+            for (int s = 1; s < 32; s <<= 1) {
+                const float other = __shfl_xor_sync(0xFFFFFFFF, val, s);
+                val = (tid & s) ? (other - val) : (val + other);
+            }
+            val *= (1.0f / 5.656854249f) * r; // 1/sqrt(32) * r
+        }
+
+        yy[i*QK_TQ3_0 + tid] = (dst_t)val;
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_tq3_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = k / QK_TQ3_0;
+    dequantize_block_tq3_0<<<nb, 32, 0, stream>>>(vx, y);
+}
+
+// TQ4_0: Symmetric signed 4-bit dequant. val = (nibble - 8) * d.
+template<typename dst_t>
+static __global__ void dequantize_block_tq4_0(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+    const block_tq4_0 * x = (const block_tq4_0 *) vx + i;
+    const int tid = threadIdx.x;  // 0..31
+
+    const float d = __half2float(x->d);
+    if (tid < 16) {
+        yy[i*QK_TQ4_0 + tid]      = (dst_t)(((x->qs[tid] & 0x0F) - 8) * d);
+        yy[i*QK_TQ4_0 + tid + 16] = (dst_t)(((x->qs[tid] >>  4)  - 8) * d);
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_tq4_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = k / QK_TQ4_0;
+    dequantize_block_tq4_0<<<nb, 32, 0, stream>>>(vx, y);
+}
+
+// PQ5_0: PolarQuant 5-bit dequant — INT8 values stored directly, just scale.
+// Activation is FWHT-rotated in the graph. Output = qs[tid] * d * r.
+template<typename dst_t>
+static __global__ void dequantize_block_pq5_0(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+    const block_pq5_0 * x = (const block_pq5_0 *) vx + i;
+    const int tid = threadIdx.x; // 0..127
+
+    if (tid < QK_PQ5_0) {
+        const float dr = __half2float(x->d) * __half2float(x->r);
+        yy[i * QK_PQ5_0 + tid] = (dst_t)((float)x->qs[tid] * dr);
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_pq5_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = (int)(k / QK_PQ5_0);
+    dequantize_block_pq5_0<<<nb, 128, 0, stream>>>(vx, y);
+}
+
+// PQ3_0: PolarQuant 3-bit dequant with inverse FWHT (optimized).
+// Warp shuffles for stages 1-16, only 2 shared memory stages (32, 64).
+// 3 __syncthreads total (vs 7 for full shared memory).
+template<typename dst_t>
+static __global__ void dequantize_block_pq3_0(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    __shared__ float smem[QK_PQ3_0];
+    const int64_t i = blockIdx.x;
+    const block_pq3_0 * x = (const block_pq3_0 *) vx + i;
+    const int tid = threadIdx.x;
+    const int lane = tid % 32;
+
+    // Unpack + dequant
+    const float d = __half2float(x->d);
+    const uint8_t lo = (x->qs[tid / 4] >> (2 * (tid % 4))) & 0x3;
+    const uint8_t hi = (x->qh[tid / 8] >> (tid % 8)) & 0x1;
+    float val = ((float)(lo | (hi << 2)) - 3.5f) * d;
+
+    // Warp-level FWHT stages (s=1..16) — NO syncthreads
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFF, val, s);
+        val = (lane & s) ? (other - val) : (val + other);
+    }
+
+    // Cross-warp stages via shared memory
+    smem[tid] = val;
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = (tid / 32) * 64 + (tid % 32);
+        const float a = smem[ie], b = smem[ie + 32];
+        smem[ie] = a + b; smem[ie + 32] = a - b;
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = (tid / 64) * 128 + (tid % 64);
+        const float a = smem[ie], b = smem[ie + 64];
+        smem[ie] = a + b; smem[ie + 64] = a - b;
+    }
+    __syncthreads();
+
+    const float r = __half2float(x->r);
+    yy[i * QK_PQ3_0 + tid] = (dst_t)(smem[tid] * (1.0f / 11.313708499f) * r);
+}
+
+// Process 4 PQ3_0 blocks per CUDA block (512 threads) to reduce launch overhead
+template<typename dst_t>
+static __global__ void dequantize_block_pq3_0_multi(const void * __restrict__ vx, dst_t * __restrict__ yy, const int nb) {
+    __shared__ float smem[512]; // 4 blocks × 128 floats
+    const int bid = blockIdx.x * 4 + threadIdx.x / 128; // which PQ3_0 block
+    const int tid = threadIdx.x % 128;
+    const int lane = tid % 32;
+    const int smem_base = (threadIdx.x / 128) * 128;
+
+    if (bid >= nb) return;
+
+    const block_pq3_0 * x = (const block_pq3_0 *) vx + bid;
+    const float d = __half2float(x->d);
+    const uint8_t lo = (x->qs[tid / 4] >> (2 * (tid % 4))) & 0x3;
+    const uint8_t hi = (x->qh[tid / 8] >> (tid % 8)) & 0x1;
+    float val = ((float)(lo | (hi << 2)) - 3.5f) * d;
+
+    // Warp-level FWHT (s=1..16)
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFF, val, s);
+        val = (lane & s) ? (other - val) : (val + other);
+    }
+
+    // Cross-warp stages via shared memory
+    smem[smem_base + tid] = val;
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = smem_base + (tid / 32) * 64 + (tid % 32);
+        const float a = smem[ie], b = smem[ie + 32];
+        smem[ie] = a + b; smem[ie + 32] = a - b;
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = smem_base + (tid / 64) * 128 + (tid % 64);
+        const float a = smem[ie], b = smem[ie + 64];
+        smem[ie] = a + b; smem[ie + 64] = a - b;
+    }
+    __syncthreads();
+
+    const float r = __half2float(x->r);
+    yy[bid * QK_PQ3_0 + tid] = (dst_t)(smem[smem_base + tid] * (1.0f / 11.313708499f) * r);
+}
+
+template<typename dst_t>
+static void dequantize_row_pq3_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = (int)(k / QK_PQ3_0);
+    const int grid = (nb + 3) / 4;
+    dequantize_block_pq3_0_multi<<<grid, 512, 0, stream>>>(vx, y, nb);
+}
+
+// PQ4_0: PolarQuant 4-bit dequant with inverse FWHT.
+// QK=32 sub-blocks, 4 sub-blocks per 128-element FWHT group.
+// Combined scale dr=d*r stored per block. IFWHT on centered integers, then scale by dr.
+// Math: IFWHT((idx-8)*d)*r = d*r*IFWHT(idx-8) = dr*IFWHT(idx-8).
+// Each CUDA block (128 threads) processes one 128-element group (= 4 sub-blocks).
+template<typename dst_t>
+static __global__ void dequantize_block_pq4_0_multi(const void * __restrict__ vx, dst_t * __restrict__ yy, const int ngroups) {
+    __shared__ float smem[128];
+    const int gid = blockIdx.x; // which 128-element FWHT group
+    const int tid = threadIdx.x; // 0..127: element within group
+    const int lane = tid % 32;
+
+    if (gid >= ngroups) return;
+
+    // 4 sub-blocks per group: sub-block = tid/32, element within sub-block = tid%32
+    const int sub_idx = tid / QK_PQ4_0;  // 0..3
+    const int elem    = tid % QK_PQ4_0;  // 0..31
+
+    const block_pq4_0 * blk = (const block_pq4_0 *) vx + gid * 4 + sub_idx;
+
+    // Unpack nibble as centered integer (no d scaling — dr applied after IFWHT)
+    const uint8_t qs_byte = blk->qs[elem / 2];
+    float val = (elem & 1) ? (float)((int)(qs_byte >> 4) - 8) : (float)((int)(qs_byte & 0x0F) - 8);
+
+    // Warp-level FWHT (s=1..16) — each warp does 32-point butterfly on its sub-block
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFF, val, s);
+        val = (lane & s) ? (other - val) : (val + other);
+    }
+
+    // Cross-warp stages via shared memory for 128-point FWHT
+    smem[tid] = val;
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = (tid / 32) * 64 + (tid % 32);
+        const float a = smem[ie], b = smem[ie + 32];
+        smem[ie] = a + b; smem[ie + 32] = a - b;
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = (tid / 64) * 128 + (tid % 64);
+        const float a = smem[ie], b = smem[ie + 64];
+        smem[ie] = a + b; smem[ie + 64] = a - b;
+    }
+    __syncthreads();
+
+    // Scale by dr * (1/sqrt(128))  [dr read from first sub-block in group]
+    const float dr = __half2float(((const block_pq4_0 *) vx + gid * 4)->dr);
+    yy[gid * 128 + tid] = (dst_t)(smem[tid] * (1.0f / 11.313708499f) * dr);
+}
+
+template<typename dst_t>
+static void dequantize_row_pq4_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int ngroups = (int)(k / 128); // 128 elements per FWHT group
+    dequantize_block_pq4_0_multi<<<ngroups, 128, 0, stream>>>(vx, y, ngroups);
+}
+
+// PQ4_0 rotated-domain dequant: NO IFWHT. Just (idx-8)*dr → dst_t.
+// Used for the fast GEMM path where activation is FWHT-rotated instead.
+// 256 threads per block, grid-stride loop. Each thread handles 2 elements (one byte).
+template<typename dst_t>
+static __global__ void dequantize_block_pq4_0_rotated(const void * __restrict__ vx, dst_t * __restrict__ yy, const int nb) {
+    const block_pq4_0 * x = (const block_pq4_0 *) vx;
+    // Grid-stride: each thread processes multiple bytes across sub-blocks
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < nb * (QK_PQ4_0/2); idx += gridDim.x * blockDim.x) {
+        const int block_id = idx / (QK_PQ4_0/2);  // which sub-block
+        const int byte_id  = idx % (QK_PQ4_0/2);  // which byte within sub-block
+        const float dr = __half2float(x[block_id].dr);
+        const uint8_t byte = x[block_id].qs[byte_id];
+        yy[block_id*QK_PQ4_0 + 2*byte_id + 0] = (dst_t)(((int)(byte & 0x0F) - 8) * dr);
+        yy[block_id*QK_PQ4_0 + 2*byte_id + 1] = (dst_t)(((int)(byte >>   4) - 8) * dr);
+    }
+}
+
+// Non-template wrapper for BF16 rotated dequant (callable from ggml-cuda.cu)
+void dequantize_row_pq4_0_rotated_bf16_cuda(const void * vx, nv_bfloat16 * y, int64_t k, cudaStream_t stream) {
+    const int nb = (int)(k / QK_PQ4_0);
+    const int total_bytes = nb * (QK_PQ4_0/2);
+    const int threads = 256;
+    const int blocks = std::min((total_bytes + threads - 1) / threads, 4096);
+    dequantize_block_pq4_0_rotated<nv_bfloat16><<<blocks, threads, 0, stream>>>(vx, y, nb);
+}
+
+// PQ4_0 → spatial-domain in-place conversion kernel.
+// Converts rotated-domain PQ4_0 blocks to spatial-domain (TQ4_0-equivalent) blocks on the GPU.
+// Processes 4 consecutive PQ4_0 sub-blocks (one 128-element FWHT group) per CUDA block.
+// 128 threads per CUDA block, one per element in the group.
+// After conversion, the blocks are binary-compatible with TQ4_0: d field + spatial-domain nibbles.
+static __global__ void convert_pq4_0_to_spatial(void * __restrict__ vx, const int ngroups) {
+    __shared__ float smem[128];
+    const int gid = blockIdx.x; // which 128-element FWHT group
+    const int tid = threadIdx.x; // 0..127: element within group
+    const int lane = tid % 32;
+
+    if (gid >= ngroups) return;
+
+    // 4 sub-blocks per group: sub-block = tid/32, element within sub-block = tid%32
+    const int sub_idx = tid / QK_PQ4_0;  // 0..3
+    const int elem    = tid % QK_PQ4_0;  // 0..31
+
+    block_pq4_0 * blk = (block_pq4_0 *) vx + gid * 4 + sub_idx;
+
+    // Read dr from first sub-block in group (all 4 share the same dr)
+    const float dr = __half2float(((const block_pq4_0 *) vx + gid * 4)->dr);
+
+    // Unpack nibble as centered integer (no d scaling — dr applied after IFWHT)
+    const uint8_t qs_byte = blk->qs[elem / 2];
+    float val = (elem & 1) ? (float)((int)(qs_byte >> 4) - 8) : (float)((int)(qs_byte & 0x0F) - 8);
+
+    // Warp-level FWHT (s=1..16) — each warp does 32-point butterfly on its sub-block
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFF, val, s);
+        val = (lane & s) ? (other - val) : (val + other);
+    }
+
+    // Cross-warp stages via shared memory for 128-point FWHT
+    smem[tid] = val;
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = (tid / 32) * 64 + (tid % 32);
+        const float a = smem[ie], b = smem[ie + 32];
+        smem[ie] = a + b; smem[ie + 32] = a - b;
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = (tid / 64) * 128 + (tid % 64);
+        const float a = smem[ie], b = smem[ie + 64];
+        smem[ie] = a + b; smem[ie + 64] = a - b;
+    }
+    __syncthreads();
+
+    // Scale by dr * (1/sqrt(128)) to get spatial-domain float values
+    const float spatial_val = smem[tid] * (1.0f / 11.313708499f) * dr;
+
+    // Find absmax within each 32-element sub-block via warp reduction
+    float amax = fabsf(spatial_val);
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask));
+    }
+
+    // Compute new per-sub-block scale: d_new = absmax / 7.5
+    // (TQ4_0 maps [-8,7]*d → absmax ≈ 8*d, so d = absmax/7.5 gives symmetric range)
+    const float d_new = amax / 7.5f;
+    const float d_inv = (d_new > 0.0f) ? (1.0f / d_new) : 0.0f;
+
+    // Requantize to 4-bit: idx = round(val/d_new + 8), clamp [0,15]
+    int idx = __float2int_rn(spatial_val * d_inv + 8.0f);
+    idx = max(0, min(15, idx));
+
+    // Pack nibbles: byte j = elem 2j | (elem 2j+1 << 4)
+    // Even elements write low nibble, odd elements write high nibble
+    const int partner_idx = idx;
+    const int partner = __shfl_xor_sync(0xFFFFFFFF, partner_idx, 1);
+
+    if ((elem & 1) == 0) {
+        // Even element: low nibble = mine, high nibble = partner (odd element)
+        blk->qs[elem / 2] = (uint8_t)(partner_idx | (partner << 4));
+    }
+
+    // Write new scale (only lane 0 of each warp writes, since all 32 threads share the same d_new)
+    if (elem == 0) {
+        blk->dr = __float2half(d_new);
+    }
+}
+
+void ggml_cuda_convert_pq4_0_to_spatial(void * data, int64_t n_elements, cudaStream_t stream) {
+    const int ngroups = (int)(n_elements / 128);
+    if (ngroups <= 0) return;
+    convert_pq4_0_to_spatial<<<ngroups, 128, 0, stream>>>(data, ngroups);
+}
+
+// PQ4_1: PolarQuant 4-bit dequant with inverse FWHT.
+// QK=128, one block per 128-element FWHT group. Combined scale dr=d*r stored per block.
+// Nibble packing: first-half/second-half — qs[j] = elem[j] | (elem[j+64] << 4) for j=0..63.
+// Each CUDA block (128 threads) processes one 128-element group (= 1 PQ4_1 block).
+template<typename dst_t>
+static __global__ void dequantize_block_pq4_1_multi(const void * __restrict__ vx, dst_t * __restrict__ yy, const int nblocks) {
+    __shared__ float smem[128];
+    const int bid = blockIdx.x; // which PQ4_1 block (= which 128-element FWHT group)
+    const int tid = threadIdx.x; // 0..127: element within group
+    const int lane = tid % 32;
+
+    if (bid >= nblocks) return;
+
+    const block_pq4_1 * blk = (const block_pq4_1 *) vx + bid;
+
+    // Unpack nibble as centered integer using first-half/second-half packing:
+    // Elements 0-63: low nibbles of qs[0..63]
+    // Elements 64-127: high nibbles of qs[0..63]
+    const int byte_idx = tid % 64;              // qs byte index: 0..63
+    const int shift = (tid / 64) * 4;           // 0 for first half, 4 for second half
+    const int nibble_val = (blk->qs[byte_idx] >> shift) & 0xF;
+    float val = (float)(nibble_val - 8);
+
+    // Warp-level FWHT (s=1..16) — each warp does 32-point butterfly on its sub-block
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFF, val, s);
+        val = (lane & s) ? (other - val) : (val + other);
+    }
+
+    // Cross-warp stages via shared memory for 128-point FWHT
+    smem[tid] = val;
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = (tid / 32) * 64 + (tid % 32);
+        const float a = smem[ie], b = smem[ie + 32];
+        smem[ie] = a + b; smem[ie + 32] = a - b;
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int ie = (tid / 64) * 128 + (tid % 64);
+        const float a = smem[ie], b = smem[ie + 64];
+        smem[ie] = a + b; smem[ie + 64] = a - b;
+    }
+    __syncthreads();
+
+    // Scale by dr * (1/sqrt(128))
+    const float dr = __half2float(blk->dr);
+    yy[bid * QK_PQ4_1 + tid] = (dst_t)(smem[tid] * (1.0f / 11.313708499f) * dr);
+}
+
+template<typename dst_t>
+static void dequantize_row_pq4_1_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nblocks = (int)(k / QK_PQ4_1); // 128 elements per block
+    dequantize_block_pq4_1_multi<<<nblocks, 128, 0, stream>>>(vx, y, nblocks);
+}
+
+// PQ4_1 rotated-domain dequant: NO IFWHT. Just (nibble-8)*dr → dst_t.
+// Used for the fast GEMM path where activation is FWHT-rotated instead.
+// 256 threads per block, grid-stride loop. Each thread handles 2 elements (one byte).
+template<typename dst_t>
+static __global__ void dequantize_block_pq4_1_rotated(const void * __restrict__ vx, dst_t * __restrict__ yy, const int nb) {
+    const block_pq4_1 * x = (const block_pq4_1 *) vx;
+    // Grid-stride: each thread processes one byte (2 elements: low nibble + high nibble)
+    // Total bytes = nb * 64 (64 nibble bytes per block)
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < nb * (QK_PQ4_1/2); idx += gridDim.x * blockDim.x) {
+        const int block_id = idx / (QK_PQ4_1/2);  // which block
+        const int byte_id  = idx % (QK_PQ4_1/2);  // which byte within block (0..63)
+        const float dr = __half2float(x[block_id].dr);
+        const uint8_t byte_val = x[block_id].qs[byte_id];
+        // First-half/second-half packing:
+        // Low nibble = element byte_id (0..63), high nibble = element byte_id+64 (64..127)
+        yy[block_id*QK_PQ4_1 + byte_id]      = (dst_t)(((int)(byte_val & 0x0F) - 8) * dr);
+        yy[block_id*QK_PQ4_1 + byte_id + 64] = (dst_t)(((int)(byte_val >>   4) - 8) * dr);
+    }
+}
+
+// Non-template wrapper for BF16 rotated dequant (callable from ggml-cuda.cu)
+void dequantize_row_pq4_1_rotated_bf16_cuda(const void * vx, nv_bfloat16 * y, int64_t k, cudaStream_t stream) {
+    const int nb = (int)(k / QK_PQ4_1);
+    const int total_bytes = nb * (QK_PQ4_1/2);
+    const int threads = 256;
+    const int blocks = std::min((total_bytes + threads - 1) / threads, 4096);
+    dequantize_block_pq4_1_rotated<nv_bfloat16><<<blocks, threads, 0, stream>>>(vx, y, nb);
+}
+
+// NF4 lookup table (same as bitsandbytes QLoRA)
+__device__ static const float nf4_table_cuda[16] = {
+    -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+    -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+    0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+    0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
+};
+
+template<typename dst_t>
+static __global__ void dequantize_block_nf4(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i   = blockIdx.x;
+    const block_nf4 * x = (const block_nf4 *) vx + i;
+
+    const float d = __half2float(x->d);
+    const int tid = threadIdx.x;  // 0..31, each thread handles 2 elements
+
+    if (tid < QK_NF4/2) {
+        const uint8_t byte = x->qs[tid];
+        yy[i*QK_NF4 + 2*tid + 0] = (dst_t)(nf4_table_cuda[byte & 0x0F] * d);
+        yy[i*QK_NF4 + 2*tid + 1] = (dst_t)(nf4_table_cuda[byte >> 4]   * d);
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_nf4_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = k / QK_NF4;
+    dequantize_block_nf4<<<nb, 32, 0, stream>>>(vx, y);
+}
+
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void dequantize_block_cuda(const void * vx, dst_t * y,
         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
@@ -610,6 +1095,12 @@ static void dequantize_row_mxfp4_cuda(const void * vx, dst_t * y, const int64_t 
     dequantize_block_mxfp4<<<nb, 32, 0, stream>>>(vx, y);
 }
 
+template<typename dst_t>
+static void dequantize_row_nvfp4_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = (k + QK_K - 1) / QK_K;
+    dequantize_block_nvfp4<<<nb, 32, 0, stream>>>(vx, y);
+}
+
 template <typename src_t, typename dst_t>
 static __global__ void convert_unary(
         const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01, const int64_t ne02,
@@ -651,6 +1142,27 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return convert_unary_cont_cuda<float>;
         case GGML_TYPE_F16:
             return convert_unary_cont_cuda<half>;
+        // Quantized types: reuse the templated dequant kernels (output nv_bfloat16)
+        case GGML_TYPE_MXFP4:
+            return dequantize_row_mxfp4_cuda;
+        case GGML_TYPE_NVFP4:
+            return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_NF4:
+            return dequantize_row_nf4_cuda;
+        case GGML_TYPE_TQ3_0:
+            return dequantize_row_tq3_0_cuda;
+        case GGML_TYPE_TQ4_0:
+            return dequantize_row_tq4_0_cuda;
+        case GGML_TYPE_PQ5_0:
+            return dequantize_row_pq5_0_cuda;
+        case GGML_TYPE_PQ3_0:
+            return dequantize_row_pq3_0_cuda;
+        case GGML_TYPE_PQ4_0:
+            return dequantize_row_pq4_0_cuda;
+        case GGML_TYPE_PQ4_1:
+            return dequantize_row_pq4_1_cuda;
+        case GGML_TYPE_Q8_0:
+            return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         default:
             return nullptr;
     }
@@ -701,6 +1213,22 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:
             return dequantize_row_mxfp4_cuda;
+        case GGML_TYPE_NVFP4:
+            return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_NF4:
+            return dequantize_row_nf4_cuda;
+        case GGML_TYPE_TQ3_0:
+            return dequantize_row_tq3_0_cuda;
+        case GGML_TYPE_TQ4_0:
+            return dequantize_row_tq4_0_cuda;
+        case GGML_TYPE_PQ5_0:
+            return dequantize_row_pq5_0_cuda;
+        case GGML_TYPE_PQ3_0:
+            return dequantize_row_pq3_0_cuda;
+        case GGML_TYPE_PQ4_0:
+            return dequantize_row_pq4_0_cuda;
+        case GGML_TYPE_PQ4_1:
+            return dequantize_row_pq4_1_cuda;
         case GGML_TYPE_F32:
             return convert_unary_cont_cuda<float>;
         case GGML_TYPE_BF16:
@@ -752,6 +1280,22 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:
             return dequantize_row_mxfp4_cuda;
+        case GGML_TYPE_NVFP4:
+            return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_NF4:
+            return dequantize_row_nf4_cuda;
+        case GGML_TYPE_TQ3_0:
+            return dequantize_row_tq3_0_cuda;
+        case GGML_TYPE_TQ4_0:
+            return dequantize_row_tq4_0_cuda;
+        case GGML_TYPE_PQ5_0:
+            return dequantize_row_pq5_0_cuda;
+        case GGML_TYPE_PQ3_0:
+            return dequantize_row_pq3_0_cuda;
+        case GGML_TYPE_PQ4_0:
+            return dequantize_row_pq4_0_cuda;
+        case GGML_TYPE_PQ4_1:
+            return dequantize_row_pq4_1_cuda;
         case GGML_TYPE_F16:
             return convert_unary_cont_cuda<half>;
         case GGML_TYPE_BF16:

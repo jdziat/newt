@@ -685,6 +685,22 @@ float16_t dequantFuncMXFP4(const in decodeBufMXFP4 bl, const in uint blockCoords
 }
 #endif
 
+#if defined(DATA_A_TQ3_0)
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ3_0 {
+   block_tq3_0 block;
+};
+
+float16_t dequantFuncTQ3_0(const in decodeBufTQ3_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float16_t d = bl.block.d;
+    const uint idx_in_block = coordInBlock[1];
+    const uint lo = bitfieldExtract(bl.block.qs[idx_in_block / 4], int(2 * (idx_in_block % 4)), 2);
+    const uint hi = bitfieldExtract(bl.block.qh[idx_in_block / 8], int(idx_in_block % 8), 1);
+    const uint idx = lo | (hi << 2);
+    return (float16_t(idx) - float16_t(3.5)) * d;
+}
+#endif
+
 #if defined(DATA_A_Q4_0)
 #define dequantFuncA dequantFuncQ4_0
 #elif defined(DATA_A_Q4_1)
@@ -729,6 +745,8 @@ float16_t dequantFuncMXFP4(const in decodeBufMXFP4 bl, const in uint blockCoords
 #define dequantFuncA dequantFuncIQ4_NL
 #elif defined(DATA_A_MXFP4)
 #define dequantFuncA dequantFuncMXFP4
+#elif defined(DATA_A_TQ3_0)
+#define dequantFuncA dequantFuncTQ3_0
 #elif defined(DATA_A_F32)
 #define dequantFuncA dequantFuncF32
 #endif

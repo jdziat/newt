@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include "fattn-swizzle.cuh"
 #include "fattn-common.cuh"
 
 using namespace ggml_cuda_mma;
@@ -60,6 +61,11 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 16, 128, 2,  64,  64,  64,  64, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 32, 128, 2,  64,  64,  64,  64, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 64, 128, 2,  64,  64,  64,  64, 2, true);
+
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(168, 168,  8, 128, 2, 128,  84,  84,  28, 2, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(168, 168, 16, 128, 2,  64,  84,  84,  28, 2, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(168, 168, 32, 128, 2,  64,  84,  84,  28, 2, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(168, 168, 64, 128, 2,  64,  84,  84,  28, 2, true);
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256,  8,  64, 4,  64, 128, 128, 128, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 16,  64, 4,  32, 128, 128, 128, 2, true);
@@ -273,7 +279,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == WARP_SIZE ? threadIdx.x : threadIdx.x % stride_k);
 
+#ifdef TURING_MMA_AVAILABLE
+                    cp_async_cg_16<preload>(tile_KV_32 + swizzle_h2(i*stride_tile + k*h2_per_chunk)*(int)sizeof(half2), KV + i*stride_KV + k*h2_per_chunk);
+#else
                     cp_async_cg_16<preload>(tile_KV_32 + i*(stride_tile*sizeof(half2)) + k*16, KV + i*stride_KV + k*h2_per_chunk);
+#endif
                 }
             }
         };
@@ -308,7 +318,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == WARP_SIZE ? threadIdx.x : threadIdx.x % stride_k);
 
+#ifdef TURING_MMA_AVAILABLE
+                    tile_KV[swizzle_h2(i*stride_tile + k)] = !oob_check || i < i_sup ? KV[i*stride_KV + k] : make_half2(0.0f, 0.0f);
+#else
                     tile_KV[i*stride_tile + k] = !oob_check || i < i_sup ? KV[i*stride_KV + k] : make_half2(0.0f, 0.0f);
+#endif
                 }
             }
         };
@@ -495,7 +509,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #pragma unroll
                 for (int k_KQ_0 = k0_start; k_KQ_0 < k0_stop; k_KQ_0 += T_A_KQ::J) {
                     T_A_KQ K_A;
+#ifdef TURING_MMA_AVAILABLE
+                    load_ldmatrix_swizzled(K_A, tile_K, i_KQ_0, k_KQ_0 - k0_start, stride_tile_K);
+#else
                     load_ldmatrix(K_A, tile_K + i_KQ_0*stride_tile_K + (k_KQ_0 - k0_start), stride_tile_K);
+#endif
                     if constexpr (cols_per_warp == 8) {
                         mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
                     } else {
@@ -520,7 +538,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     const int i_KQ_0 = i_KQ_00 + (threadIdx.y % np)*T_A_KQ::I;
 
                     T_A_KQ K_A;
+#ifdef TURING_MMA_AVAILABLE
+                    load_ldmatrix_swizzled(K_A, tile_K, i_KQ_0, k_KQ_0 - k0_start, stride_tile_K);
+#else
                     load_ldmatrix(K_A, tile_K + i_KQ_0*stride_tile_K + (k_KQ_0 - k0_start), stride_tile_K);
+#endif
 
                     if constexpr (cols_per_warp == 8) {
                         mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[0]);
@@ -817,6 +839,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
         const half2 * tile_V_i = !V_is_K_view || i0_stop > 2*nbatch_K2 ? tile_V : tile_V + i0_start/2;
+        // For swizzled access, compute absolute column offset relative to tile_V base.
+        // K-reuse (V_is_K_view): V data is at columns [i0_start/2..] within the K tile.
+        // Fresh V load: V data starts at column 0 of tile_V.
+        const int V_col_base = (V_is_K_view && i0_stop <= 2*nbatch_K2) ? (int)(i0_start/2) : 0;
+        GGML_UNUSED(V_col_base);
 
 #if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         constexpr int i0_stride = cols_per_warp == 8 ? T_C_VKQ::I : 2*T_C_VKQ::J;
@@ -829,7 +856,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
                 T_A_VKQ A; // Transposed in SRAM but not in registers, gets transposed on load.
 #if defined(LDMATRIX_TRANS_AVAILABLE)
-                load_ldmatrix_trans(A, tile_V_i + 2*k0*stride_tile_V + (i_VKQ_0 - i0_start)/2, stride_tile_V);
+                load_ldmatrix_trans_swizzled(A, tile_V, 2*k0, V_col_base + (i_VKQ_0 - i0_start)/2, stride_tile_V);
 #else
                 // TODO: Try to transpose tile_V when loading gmem to smem.
                 // Use mma to transpose T_A_VKQ for RDNA.
@@ -943,7 +970,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const int jt,
         const int zt_gqa,
         const int kb0_start,
-        const int kb0_stop) {
+        const int kb0_stop,
+        float * const __restrict__ dst_lse = nullptr,
+        const int lse_offset = 0) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA4))
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -1223,6 +1252,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const int jc_cwm = threadIdx.y*(2*T_C_VKQ::J) + 2*T_C_VKQ::get_j(-1) + jc_cwmo; // jc combine write meta
         const float2 KQ_cmr = make_float2(KQ_max[jc_cwmo], KQ_rowsum[jc_cwmo]); // KQ combine max rowsum
 
+#ifdef TURING_MMA_AVAILABLE
+        // K/V tiles are swizzled on Turing+; combine writes alias in-flight tile reads (upstream e4b9af007 DGX Spark race fix)
+        __syncthreads();
+#endif // TURING_MMA_AVAILABLE
+
         if (((!needs_fixup && !is_fixup) || np > 1) && threadIdx.x < 2*T_C_VKQ::J) {
             // Use the 16 bytes of padding in each row to store the meta data: KQ max, KQ rowsum, KQ max scale.
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
@@ -1258,6 +1292,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 KQ_cmr = make_float2(KQ_max[(threadIdx.x & 2) / 2], KQ_rowsum[(threadIdx.x & 2) / 2]);
         const bool thread_should_write = T_C_KQ::J == 8 || T_C_KQ::get_j(threadIdx.x & 2) < 8;
 #endif // defined(TURING_MMA_AVAILABLE)
+
+#ifdef TURING_MMA_AVAILABLE
+        // K/V tiles are swizzled on Turing+; combine writes alias in-flight tile reads (upstream e4b9af007 DGX Spark race fix)
+        __syncthreads();
+#endif // TURING_MMA_AVAILABLE
 
         if (((!needs_fixup && !is_fixup) || np > 1) && thread_should_write) {
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
@@ -1447,11 +1486,34 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             __syncthreads();
         }
     }
+
+    // Write LSE for backward pass. Only for direct-write path (wrote beginning of tile, no fixup needed).
+    // Meta data (KQ_max, KQ_rowsum) is still valid in tile_Q padding after the k00 output write loop.
+    if (dst_lse && !needs_fixup && !is_fixup && threadIdx.x == 0) {
+        constexpr int nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols);
+        constexpr int tile_stride = nbatch_combine + 4;
+        if (np == 1 || threadIdx.y % np == 0) {
+            const int nwarps_eff = nwarps / np;
+            const int warp_id = threadIdx.y / np;
+            for (int jc_dst = warp_id; jc_dst < ncols; jc_dst += nwarps_eff) {
+                const int j_dst = jc_dst / ncols2;
+                const int c_dst = jc_dst % ncols2;
+                if ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) ||
+                    (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio)) {
+                    continue;
+                }
+                const int jc_tile_K = (jc_dst/cols_per_warp)*(np*cols_per_warp) + jc_dst % cols_per_warp;
+                const float * meta_j = (const float *) tile_Q + jc_tile_K*tile_stride + nbatch_combine;
+                const int j_dst_unrolled = lse_offset + (jt*ncols1 + j_dst)*ne02 + c_dst;
+                dst_lse[j_dst_unrolled] = meta_j[0] + logf(meta_j[1]);
+            }
+        }
+    }
 #else
     GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, sinks_f, dstk, dstk_fixup,
         scale, slope, logit_softcap, ne01, ne02, gqa_ratio,
         stride_Q1, stride_Q2, stride_K, stride_V, stride_mask,
-        jt, kb0_start, kb0_stop);
+        jt, kb0_start, kb0_stop, dst_lse, lse_offset);
     NO_DEVICE_CODE;
 #endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA4))
 }
@@ -1465,8 +1527,10 @@ static __global__ void flash_attn_ext_f16(
         const char * __restrict__ mask,
         const char * __restrict__ sinks,
         const int  * __restrict__ KV_max,
+        const int  * __restrict__ KV_min,
         float      * __restrict__ dst,
         float2     * __restrict__ dst_meta,
+        float      * __restrict__ dst_lse,
         const float scale,
         const float max_bias,
         const float m0,
@@ -1558,20 +1622,29 @@ static __global__ void flash_attn_ext_f16(
 
         const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
 
+        // Check needs_fixup BEFORE KV_min advancement — skipped tiles are all-masked (zero contribution),
+        // so the block still owns the start of valid computation for this tile.
+        const bool owns_tile_start = (kb0_start == 0);
+        if (KV_min) {
+            kb0_start = max(kb0_start, KV_min[sequence*iter_j + jt] / nbatch_fa);
+        }
         if (KV_max) {
             kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
         }
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-        if (kb0_start == 0) {
+        const int lse_off = sequence*int(ne01.z)*ne02 + zt_Q;
+        if (owns_tile_start) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup>
                 (Q_f2, K_h2, V_h2, mask_h, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop,
+                 dst_lse, lse_off);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup>
                 (Q_f2, K_h2, V_h2, mask_h, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop,
+                 dst_lse, lse_off);
         }
 
         kbc += iter_k;
@@ -1604,17 +1677,22 @@ static __global__ void flash_attn_ext_f16(
 
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
 
+    if (KV_min) {
+        kb0_start = max(kb0_start, KV_min[sequence*iter_j + jt] / nbatch_fa);
+    }
     if (KV_max) {
         kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
     }
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
+    const int lse_off = sequence*int(ne01.z)*ne02 + zt_Q;
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup>
         (Q_f2, K_h2, V_h2, mask_h, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop,
+         dst_lse, lse_off);
 #else
-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_min, dst, dst_meta, dst_lse, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
         ne00, ne01, ne02, ne03,
               nb01, nb02, nb03,
@@ -1714,6 +1792,7 @@ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 80,  80,   8)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 96,  96,   8)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(112, 112,   8)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(128, 128,   8)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(168, 168,   8)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(256, 256,   8)
 
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 64,  64,  16)
@@ -1721,6 +1800,7 @@ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 80,  80,  16)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 96,  96,  16)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(112, 112,  16)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(128, 128,  16)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(168, 168,  16)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(256, 256,  16)
 
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 64,  64,  32)
@@ -1728,6 +1808,7 @@ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 80,  80,  32)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 96,  96,  32)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(112, 112,  32)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(128, 128,  32)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(168, 168,  32)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(256, 256,  32)
 
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 64,  64,  64)
@@ -1735,6 +1816,7 @@ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 80,  80,  64)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 96,  96,  64)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(112, 112,  64)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(128, 128,  64)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(168, 168,  64)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(256, 256,  64)
 
 // The number of viable configurations for Deepseek is very limited:

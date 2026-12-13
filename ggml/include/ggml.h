@@ -221,7 +221,7 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+#define GGML_MAX_SRC            12
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -427,7 +427,15 @@ extern "C" {
         // GGML_TYPE_IQ4_NL_4_8 = 37,
         // GGML_TYPE_IQ4_NL_8_8 = 38,
         GGML_TYPE_MXFP4   = 39, // MXFP4 (1 block)
-        GGML_TYPE_COUNT   = 40,
+        GGML_TYPE_NVFP4   = 40, // NVFP4 E2M1 with UE4M3 block scales
+        GGML_TYPE_NF4     = 41, // NormalFloat4 (QLoRA non-uniform 4-bit, online quantization at training time)
+        GGML_TYPE_TQ3_0   = 42, // TurboQuant 3-bit (3.5 bpw, 8-centroid Lloyd-Max scalar quantization)
+        GGML_TYPE_TQ4_0   = 43, // TurboQuant 4-bit (4.5 bpw, Q4_0 + Hadamard rotation)
+        GGML_TYPE_PQ5_0   = 44, // PolarQuant 5-bit (8.25 bpw INT8, L2-norm + Hadamard, block=128)
+        GGML_TYPE_PQ3_0   = 45, // PolarQuant 3-bit (3.25 bpw, L2-norm + Hadamard, block=128)
+        GGML_TYPE_PQ4_0   = 46, // PolarQuant 4-bit (4.25 bpw, L2-norm + Hadamard, nibble-packed, block=128)
+        GGML_TYPE_PQ4_1   = 47, // PolarQuant 4-bit (4.125 bpw, QK=128, single scale)
+        GGML_TYPE_COUNT   = 48,
     };
 
     // precision
@@ -463,6 +471,14 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ1_M   = 23, // except 1d tensors
         GGML_FTYPE_MOSTLY_BF16    = 24, // except 1d tensors
         GGML_FTYPE_MOSTLY_MXFP4   = 25, // except 1d tensors
+        GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
+        GGML_FTYPE_MOSTLY_NF4     = 27, // except 1d tensors (QLoRA NormalFloat4)
+        GGML_FTYPE_MOSTLY_TQ3_0   = 28, // except 1d tensors (TurboQuant 3-bit, 3.5 bpw)
+        GGML_FTYPE_MOSTLY_TQ4_0   = 29, // except 1d tensors (TurboQuant 4-bit + Hadamard, 4.5 bpw)
+        GGML_FTYPE_MOSTLY_PQ5_0   = 30, // except 1d tensors (PolarQuant 5-bit, 8.25 bpw)
+        GGML_FTYPE_MOSTLY_PQ3_0   = 31, // except 1d tensors (PolarQuant 3-bit, 3.25 bpw)
+        GGML_FTYPE_MOSTLY_PQ4_0   = 32, // except 1d tensors (PolarQuant 4-bit, 4.25 bpw)
+        GGML_FTYPE_MOSTLY_PQ4_1   = 33, // except 1d tensors (PolarQuant 4-bit, 4.125 bpw, QK=128)
     };
 
     // available tensor operations:
@@ -492,15 +508,20 @@ extern "C" {
         GGML_OP_REPEAT_BACK,
         GGML_OP_CONCAT,
         GGML_OP_SILU_BACK,
+        GGML_OP_GELU_BACK,
         GGML_OP_NORM, // normalize
+        GGML_OP_NORM_BACK,
         GGML_OP_RMS_NORM,
         GGML_OP_RMS_NORM_BACK,
         GGML_OP_GROUP_NORM,
         GGML_OP_L2_NORM,
+        GGML_OP_L2_NORM_BACK,
 
         GGML_OP_MUL_MAT,
         GGML_OP_MUL_MAT_ID,
         GGML_OP_OUT_PROD,
+        GGML_OP_MUL_MAT_ID_BACK_W,
+        GGML_OP_MUL_MAT_ID_BACK_X,
 
         GGML_OP_SCALE,
         GGML_OP_SET,
@@ -521,6 +542,7 @@ extern "C" {
         GGML_OP_ROPE,
         GGML_OP_ROPE_BACK,
         GGML_OP_CLAMP,
+        GGML_OP_FWHT,
         GGML_OP_CONV_TRANSPOSE_1D,
         GGML_OP_IM2COL,
         GGML_OP_IM2COL_BACK,
@@ -540,14 +562,20 @@ extern "C" {
         GGML_OP_TIMESTEP_EMBEDDING,
         GGML_OP_ARGSORT,
         GGML_OP_TOP_K,
+        GGML_OP_TOP_K_MASK,
         GGML_OP_LEAKY_RELU,
         GGML_OP_TRI,
         GGML_OP_FILL,
 
         GGML_OP_FLASH_ATTN_EXT,
+        GGML_OP_SPARSE_ATTN,
+        GGML_OP_SKETCH_TOPK,
         GGML_OP_FLASH_ATTN_BACK,
         GGML_OP_SSM_CONV,
+        GGML_OP_SSM_CONV_BACK,
         GGML_OP_SSM_SCAN,
+        GGML_OP_KDA_STEP,
+        GGML_OP_KDA_CONV,
         GGML_OP_WIN_PART,
         GGML_OP_WIN_UNPART,
         GGML_OP_GET_REL_POS,
@@ -567,10 +595,29 @@ extern "C" {
 
         GGML_OP_CROSS_ENTROPY_LOSS,
         GGML_OP_CROSS_ENTROPY_LOSS_BACK,
+        GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED,
+        GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED_BACK,
         GGML_OP_OPT_STEP_ADAMW,
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+        GGML_OP_GLU_BACK,
+
+        GGML_OP_MUL_MAT_LORA,
+
+        GGML_OP_ADD_SCALED,  // dst = src0 + scale * src1
+
+        GGML_OP_MHC_PRE,     // fused manifold hyper-connection (mHC) weights + collapse, see ggml_mhc_pre
+        GGML_OP_MHC_POST,    // fused mHC expand, see ggml_mhc_post
+        GGML_OP_DSA_ATTN,    // fused sparse latent attention (GLM DSA prefill), see ggml_dsa_attn
+        GGML_OP_DSA_IDX_REDUCE, // fused relu / head-weighted sum of the DSA indexer scores, see ggml_dsa_idx_reduce
+        GGML_OP_DSV4_ACTQ,   // DeepSeek-V4 activation quantization simulation (fp8 e4m3 / fp4 e2m1 block quant + dequant), see ggml_dsv4_actq
+        GGML_OP_DSV4_MOE_WSUM, // DeepSeek-V4 routed-expert weighted sum over the expert dim, see ggml_dsv4_moe_wsum
+        GGML_OP_DSV4_IDX_SCORE, // DeepSeek-V4 indexer score: sum_h relu(q_h . k_s) * w_h + mask, never materialising [n_vis, n_head, T], see ggml_dsv4_idx_score
+        GGML_OP_DSV4_TOPK,   // DeepSeek-V4 sorted top-k indices of the rows (descending, ties to the LOWEST index), see ggml_dsv4_topk
+        GGML_OP_LITTLEBIT_MUL_MAT, // LittleBit factored 1-bit linear Y = X W^T, W = diag(h) U diag(l) V^T diag(g), see ggml_littlebit_mul_mat
+        GGML_OP_LITTLEBIT_MUL_MAT_ID, // the same with one factor set per expert, selected by ids (like MUL_MAT_ID), see ggml_littlebit_mul_mat_id
+        GGML_OP_OPT_STEP_EX, // extended optimizer step (Lion, Adafactor, 8-bit AdamW, SGD momentum, AdamW) on F32 / BF16 / F16 parameters with stochastic rounding, see ggml_opt_step_ex
 
         GGML_OP_COUNT,
     };
@@ -598,6 +645,7 @@ extern "C" {
         GGML_UNARY_OP_CEIL,
         GGML_UNARY_OP_ROUND,
         GGML_UNARY_OP_TRUNC,
+        GGML_UNARY_OP_SIGN_STE, // forward: +1 for x >= 0 else -1 (the packing convention); backward: d/dx tanh(k x) (LittleBit SmoothSign)
 
         GGML_UNARY_OP_COUNT,
     };
@@ -609,6 +657,7 @@ extern "C" {
         GGML_GLU_OP_SWIGLU_OAI,
         GGML_GLU_OP_GEGLU_ERF,
         GGML_GLU_OP_GEGLU_QUICK,
+        GGML_GLU_OP_SWIGLU_LIMIT,
 
         GGML_GLU_OP_COUNT,
     };
@@ -633,8 +682,9 @@ extern "C" {
         GGML_TENSOR_FLAG_INPUT   =  1, // ...is an input for the GGML compute graph
         GGML_TENSOR_FLAG_OUTPUT  =  2, // ...is an output for the GGML compute graph
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
-        GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
-        GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        GGML_TENSOR_FLAG_LOSS       =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+        GGML_TENSOR_FLAG_COMPUTE    = 16, // ...must be computed
+        GGML_TENSOR_FLAG_CHECKPOINT = 32, // ...activation preserved for gradient checkpointing (others are recomputed)
     };
 
     enum ggml_tri_type {
@@ -859,6 +909,7 @@ extern "C" {
     GGML_API void ggml_set_output(struct ggml_tensor * tensor);
     GGML_API void ggml_set_param(struct ggml_tensor * tensor);
     GGML_API void ggml_set_loss(struct ggml_tensor * tensor);
+    GGML_API void ggml_set_checkpoint(struct ggml_tensor * tensor);
 
     //
     // operations on tensors with backpropagation
@@ -888,6 +939,202 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             enum   ggml_type      type);
+
+    // dst = a + scale * b
+    GGML_API struct ggml_tensor * ggml_add_scaled(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 scale);
+
+    // Fused manifold hyper-connection (mHC, GLM-5.3 / DeepSeek) "pre" step for hc residual streams, F32 only.
+    //   x:     [n_embd, hc, n_tokens] contiguous streams
+    //   z:     [(2+hc)*hc, n_tokens] = fn @ x_flat, the mixing logits of the UNNORMALISED flattened x (the RMS
+    //          normalisation over hc*n_embd with rms_eps is applied inside, z is linear in x). z may be [(2+hc)*hc, n_tokens, n_part]:
+    //          n_part split-K partial sums (chunks of the contraction), added here instead of by a separate op
+    //   base:  [(2+hc)*hc], scale: [3]
+    // pre  = sigmoid(z[0:hc]*inv_rms*scale[0] + base[0:hc]) + hc_eps
+    // post = 2*sigmoid(z[hc:2hc]*inv_rms*scale[1] + base[hc:2hc])
+    // C    = softmax_j(z[2hc+i*hc+j]*inv_rms*scale[2] + base[...]) + hc_eps, column-normalise, then sinkhorn_iters-1 times
+    //        (row-normalise, column-normalise), every division by (sum + hc_eps)
+    // u    = sum_n pre[n] * x[:, n]
+    // Result: 1-D F32 of (n_embd + (2+hc)*hc) * n_tokens elements: u [n_embd, n_tokens] contiguous first, then per token
+    // { pre[hc], post[hc], C[hc*hc] } with C[i][j] at i*hc + j.
+    GGML_API struct ggml_tensor * ggml_mhc_pre(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * z,
+            struct ggml_tensor  * base,
+            struct ggml_tensor  * scale,
+            float                 rms_eps,
+            float                 hc_eps,
+            int                   sinkhorn_iters);
+
+    // Fused mHC expand: dst[:, j, t] = post[t][j] * a[:, t] + sum_i C[t][i][j] * x[:, i, t]
+    //   x: [n_embd, hc, n_tokens] contiguous, a: [n_embd, n_tokens] (rows contiguous), w: the ggml_mhc_pre result for x's shape
+    GGML_API struct ggml_tensor * ggml_mhc_post(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * w);
+
+    // Fused sparse latent attention (MLA weight absorption: K and V are both the shared latent cache row c):
+    //   out[:, h, t] = sum_s p[s] * ckv[:, idx[s, t]],  p = softmax over the VALID slots s (idx[s, t] >= 0) of scale * qa[:, h, t] . ckv[:, idx[s, t]]
+    // A query with no valid slot gives zeros. Nothing of size width * T * lora or N is materialised.
+    //   qa:  [lora, n_head, T] F32 (absorbed queries; ne[0] contiguous), lora % 4 == 0, lora <= 512
+    //   ckv: [lora, N] F32 or F16 (the cache view; ne[0] contiguous)
+    //   idx: [width, T] I32 (cache cell per slot, -1 = invalid)
+    //   out: [lora, n_head, T] F32
+    GGML_API struct ggml_tensor * ggml_dsa_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * qa,
+            struct ggml_tensor  * ckv,
+            struct ggml_tensor  * idx,
+            float                 scale);
+
+    // GLM DSA indexer score reduction over the heads: out[p, t] = sum_h w[h, t] * relu(scale * s[p, h, t])
+    //   s: [n_pool, H, T] F32 contiguous (the pool-key dot products), w: [H, T] F32 contiguous, out: [n_pool, T] F32
+    // Replaces scale, relu, mul, cont(permute), sum_rows: five passes over the (large) score tensor become one.
+    GGML_API struct ggml_tensor * ggml_dsa_idx_reduce(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * w,
+            float                 scale);
+
+    // DeepSeek-V4 activation quantization simulation (the checkpoint was trained quantization-aware: model.py applies act_quant / fp4_act_quant IN PLACE to
+    // the KV nope dims, the compressed entries and the indexer q / keys; kernel.py act_quant_kernel / fp4_quant_kernel, inplace branch): per block of `block`
+    // values along ne[0], s = max(amax, floor) * (1/max_val) rounded UP to a power of two (ue8m0; fast_round_scale: ceil(log2) from the float bits) when
+    // round_scale, y = round_to_nearest_even_in_the_format(clamp(x / s, -max_val, max_val)) * s.
+    //   GGML_DSV4_ACTQ_FP8_E4M3: max_val 448, amax floor 1e-4 (block 64 in the model; round_scale = true is the model's scale_fmt "ue8m0")
+    //   GGML_DSV4_ACTQ_FP4_E2M1: max_val 6, amax floor 6 * 2^-126, scale always rounded (block 32 in the model)
+    // Pure per-block function (no state, identical on every rank). Non-finite elements pass through unchanged and do not enter the block's amax (a policy of this
+    // op: the kernel's behaviour on NaN / Inf is not specified). Negative zero stays negative zero.
+    //   a: F32, ne[0] % block == 0, ne[0] contiguous (nb[0] == 4; rows may be strided views); result: F32, contiguous, shape of a
+    enum ggml_dsv4_actq_mode {
+        GGML_DSV4_ACTQ_FP8_E4M3 = 0,
+        GGML_DSV4_ACTQ_FP4_E2M1 = 1,
+    };
+    GGML_API struct ggml_tensor * ggml_dsv4_actq(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   mode,
+            int                   block,
+            bool                  round_scale);
+
+    // DeepSeek-V4 routed-expert combination: dst[e, t] = sum_i x[e, i, t] * w[0, i, t], accumulated in order i = 0, 1, ... in float32 (the plain graph's
+    // mul, then one add per expert). x: F32 [n_embd, n_used, T] contiguous (the MUL_MAT_ID output), w: F32 [1, n_used, T] contiguous; result F32 [n_embd, T]
+    GGML_API struct ggml_tensor * ggml_dsv4_moe_wsum(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w);
+
+    // DeepSeek-V4 indexer score (model.py Indexer): dst[s, t] = mask[s, t] + sum_{h = 0..n_head-1} relu(dot(q[:, h, t], k[:, s])) * w[h, t], the dot over d = 0.. and the
+    // sum over h = 0.. both accumulated in order in float32 (the CPU reference; a device kernel may reorder, to float noise).
+    // k: F32 [dh, n_vis] (rows may be strided, nb[0] = 4), q: F32 [dh, n_head, T] contiguous, w: F32 [n_head, T] contiguous, mask: F32 [n_vis, T] contiguous (0 / -inf);
+    // result F32 [n_vis, T]. The plain graph's mul_mat + relu + mul + permute-cont + sum_rows + add chain materialises [n_vis, n_head, T] floats; this does not.
+    GGML_API struct ggml_tensor * ggml_dsv4_idx_score(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * mask);
+
+    // The same score for B sequences at once (Task 25B, multi-sequence batching): k F32 [dh, n_vis, n_slot] (a slab of per-sequence key arrays, rows and slabs may be
+    // strided, nb[0] = 4), q F32 [dh, n_head, Tq, B], w F32 [n_head, Tq, B], mask F32 [n_vis, Tq, B] (all contiguous), slots I32 [B] (the key slab of sequence b is
+    // k[:, :, slots[b]]); result F32 [n_vis, Tq, B]. Every element is computed exactly as ggml_dsv4_idx_score computes it for that sequence alone.
+    GGML_API struct ggml_tensor * ggml_dsv4_idx_score_batched(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * slots);
+
+    // DeepSeek-V4 top-k: I32 [k, T] = the indices of the k largest entries of every row of a (F32 [n, T], k <= n), best first, ties between equal values resolved to the
+    // LOWEST index (-0.0 == +0.0): exactly the first k columns of ggml_argsort(a, DESC) with the lowest-index tie-break of ggml-cpu, a total order that every rank
+    // reproduces. NaN inputs are unsupported.
+    GGML_API struct ggml_tensor * ggml_dsv4_topk(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   k);
+
+    // LittleBit linear (arXiv 2506.13771, docs/littlebit/format.md). One factor path:
+    //   dst[k, b] = h[k] * sum_j U[k, j] * l[j] * sum_i V[i, j] * g[i] * x[i, b]
+    // with U, V in {-1, +1} stored one bit per entry, packed along the rank axis.
+    //   u: I8 [ceil(r/8), d_out]  bit (j%8) of byte (j/8) of row k is U[k, j] (1 = +1, 0 = -1)
+    //   x: F32 [d_in, n]
+    //   v: I8 [ceil(r/8), d_in]
+    //   h: F16 [d_out], g: F16 [d_in], l: F16 [r]
+    // result F32 [d_out, n]. Padding bits past rank r in the last byte are ignored.
+    // The residual path is a second call summed with ggml_add (the op has no room for 11 sources).
+    GGML_API struct ggml_tensor * ggml_littlebit_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * u,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * h,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * l);
+
+    // Fused primary + residual LittleBit linear: Y = LB_pri(X) + LB_res(X) in one op (src[0..5] primary + x, src[6..10] residual).
+    GGML_API struct ggml_tensor * ggml_littlebit_mul_mat_res(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * u,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * h,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * l,
+            struct ggml_tensor  * ur,
+            struct ggml_tensor  * vr,
+            struct ggml_tensor  * hr,
+            struct ggml_tensor  * gr,
+            struct ggml_tensor  * lr);
+
+    // Activation precision of a LittleBit linear (W1Ax, docs/littlebit/format.md "Activation bits"). bits in {16, 8, 6, 4};
+    // 16 (the default of every op) leaves the activations alone. Otherwise, per path, the F32 activations are rounded to a
+    // symmetric per-token (per column of x) absmax grid of 2^(bits-1)-1 levels at two points: t = x * g before the V GEMM
+    // and a = (t V) * l before the U GEMM. Rounding is half to even in F32 (a row of zeros stays zero). Plain op only.
+    GGML_API void ggml_littlebit_set_act_bits(struct ggml_tensor * t, int bits);
+    GGML_API int  ggml_littlebit_get_act_bits(const struct ggml_tensor * t);
+    // Scratch bytes of the CPU kernel of the plain op (rb = packed rank bytes, d_in inputs, n tokens; act_bits 16 = float path).
+    GGML_API size_t ggml_littlebit_wsize(int64_t rb, int64_t d_in, int64_t n, int act_bits);
+    // true when every int32 accumulation of the integer path (W1A8/A6/A4) provably fits: max(d_in, 8 * rb) * qmax < 2^31.
+    // Always true for act_bits 16 (no integer accumulation).
+    GGML_API bool ggml_littlebit_act_overflow_ok(int64_t rb, int64_t d_in, int act_bits);
+
+    // LittleBit expert stack (MoE): ggml_littlebit_mul_mat with one factor set per expert, chosen per (slot, token) by
+    // ids, as ggml_mul_mat_id does for dense experts. One factor path (the residual path is a second call plus ggml_add):
+    //   dst[:, s, t] = LB_e(x[:, s % n_x, t]),  e = ids[s, t]
+    //   u: I8 [ceil(r/8), d_out, n_expert]   v: I8 [ceil(r/8), d_in, n_expert]
+    //   h: F16 [d_out, n_expert]   g: F16 [d_in, n_expert]   l: F16 [r, n_expert]
+    //   x: F32 [d_in, n_x, n_tokens]   ids: I32 [n_used, n_tokens]   (n_used % n_x == 0)
+    // result F32 [d_out, n_used, n_tokens]. Ids outside [0, n_expert) abort on the CPU.
+    GGML_API struct ggml_tensor * ggml_littlebit_mul_mat_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * u,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * h,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * l,
+            struct ggml_tensor  * ids);
+
+    // Fused primary + residual LittleBit expert stack: dst[:, s, t] = LB_pri_e(x) + LB_res_e(x) in one op (12 sources).
+    GGML_API struct ggml_tensor * ggml_littlebit_mul_mat_id_res(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * u,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * h,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * l,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * ur,
+            struct ggml_tensor  * vr,
+            struct ggml_tensor  * hr,
+            struct ggml_tensor  * gr,
+            struct ggml_tensor  * lr);
 
     // dst[i0, i1, i2] = a[i0, i1, i2] + b[i0, ids[i1, i2]]
     GGML_API struct ggml_tensor * ggml_add_id(
@@ -1182,6 +1429,13 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    // a - dy (incoming gradient)
+    // b - x  (original input to GELU)
+    GGML_API struct ggml_tensor * ggml_gelu_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
     // hardswish(x) = x * relu6(x + 3) / 6
     GGML_API struct ggml_tensor * ggml_hardswish(
             struct ggml_context * ctx,
@@ -1229,6 +1483,22 @@ extern "C" {
      * For example: trunc(3.7) = 3.0, trunc(-2.9) = -2.0
      * Similar to std::trunc in C/C++.
      */
+
+    // LittleBit QAT SmoothSign (arXiv 2506.13771 App. B.2): forward sign(x) with sign(0) = +1, backward k (1 - tanh(k x)^2). k > 0.
+    GGML_API struct ggml_tensor * ggml_sign_ste(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            float                 k);
+
+    // Extended Sign STE with optional GSQ 2-class logistic noise (noise_scale > 0, counter-based seed)
+    // and QuEST trust-region gradient masking (trust_radius > 0 zeros grads where |x / mean(|x|) - sign(x)| > trust_radius).
+    GGML_API struct ggml_tensor * ggml_sign_ste_ex(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            float                 k,
+            float                 noise_scale,
+            uint32_t              seed,
+            float                 trust_radius);
 
     GGML_API struct ggml_tensor * ggml_trunc(
             struct ggml_context * ctx,
@@ -1342,6 +1612,34 @@ extern "C" {
             float                 alpha,
             float                 limit);
 
+    // clamped SwiGLU (GLM-5.3 swiglu_limit), split form only: silu(min(a, limit)) * clamp(b, -limit, limit)
+    GGML_API struct ggml_tensor * ggml_swiglu_limit(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 limit);
+
+    // Fused GLU backward: computes d_gate or d_up in a single kernel.
+    // Replaces the decomposed backward (4 ops) with a single fused op.
+    // op_params[0] = glu_op, op_params[1] = grad_target (0=d_gate, 1=d_up)
+    GGML_API struct ggml_tensor * ggml_glu_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * grad,         // upstream gradient
+            struct ggml_tensor  * gate,         // gate input (src0 of forward split GLU)
+            struct ggml_tensor  * up,           // up input (src1 of forward split GLU)
+            enum ggml_glu_op      glu_op,       // which GLU variant
+            int32_t               grad_target); // 0 = d_gate, 1 = d_up
+
+    // Fused LoRA matmul: Y = W^T @ X + scale * B^T @ (A^T @ X)
+    // Optimized backward uses rank-sized intermediates and shares computation.
+    GGML_API struct ggml_tensor * ggml_mul_mat_lora(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,       // [hidden_in, hidden_out] base weight (may be frozen)
+            struct ggml_tensor  * x,       // [hidden_in, seq_len] input
+            struct ggml_tensor  * a,       // [hidden_in, rank] LoRA A
+            struct ggml_tensor  * b,       // [rank, hidden_out] LoRA B
+            float                 scale);  // alpha / rank * adapter_scale
+
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(
             struct ggml_context * ctx,
@@ -1391,6 +1689,22 @@ extern "C" {
 
     // a - x
     // b - dy
+    GGML_API struct ggml_tensor * ggml_l2_norm_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 eps);
+
+    // a - dy (incoming gradient)
+    // b - x  (original input to norm)
+    GGML_API struct ggml_tensor * ggml_norm_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 eps);
+
+    // a - x
+    // b - dy
     GGML_API struct ggml_tensor * ggml_rms_norm_back(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -1411,12 +1725,49 @@ extern "C" {
             struct ggml_tensor * a,
             enum ggml_prec       prec);
 
+    // request a chunk-size-invariant ("exact") matmul on a GGML_OP_MUL_MAT / GGML_OP_MUL_MAT_ID node (stored in op_params[1], 0 = default).
+    // Honoured by the Vulkan backend: F32 x F32 through f32-exact tiles, f32 accumulation for every tiled (dense and id) matmul and f32 staging of
+    // sliced operands, so a token's result no longer depends on how many tokens share its ubatch. Costs throughput; other backends ignore it.
+    GGML_API void ggml_mul_mat_set_exact(struct ggml_tensor * a, bool exact);
+    GGML_API bool ggml_mul_mat_get_exact(const struct ggml_tensor * a);
+
     // indirect matrix multiplication
     GGML_API struct ggml_tensor * ggml_mul_mat_id(
             struct ggml_context * ctx,
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // gradient of ggml_mul_mat_id w.r.t. the stacked expert weights (the src0 backward):
+    //   result[:, :, e] = sum over (token t, slot s) with ids[s, t] == e of out_prod(b[:, s % b->ne[1], t], grad[:, s, t])
+    // b    [k, n_b_used, n_tokens]   the forward src1 (F32/F16/BF16); n_b_used divides n_used (1 = broadcast)
+    // grad [m, n_used,   n_tokens]   gradient of the forward result (F32/F16/BF16)
+    // ids  [n_used, n_tokens]        the forward expert ids (i32)
+    // result [k, m, n_experts] F32; experts that no token selected are exactly zero.
+    // The sum runs in (token, slot) order on a single thread per output element, so the result is deterministic.
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_back_w(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * grad,
+            struct ggml_tensor  * ids,
+            int64_t               n_experts);
+
+    // gradient of ggml_mul_mat_id w.r.t. its src1 (the activations) against a FROZEN quantized expert stack (the src1 backward):
+    //   result[:, r, t] = sum over slots s of token t with s % n_b_used == r of  w[:, :, ids[s, t]]^T @ grad[:, s, t]
+    // w    [k, m, n_experts]        the forward src0, quantized (see ggml_mul_mat_id_back_x_supported_type); never trained here
+    // grad [m, n_used, n_tokens]    gradient of the forward result (F32/F16/BF16)
+    // ids  [n_used, n_tokens]       the forward expert ids (i32)
+    // n_b_used                      the forward src1->ne[1] (divides n_used; 1 = broadcast, summed over the slots)
+    // result [k, n_b_used, n_tokens] F32
+    // The experts are dequantised on the fly, a tile at a time: no F32 or transposed copy of the stack is ever made.
+    // Each output element is summed by one thread in ascending (row of w, slot) order, so the result is deterministic.
+    GGML_API bool ggml_mul_mat_id_back_x_supported_type(enum ggml_type type);
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_back_x(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * grad,
+            struct ggml_tensor  * ids,
+            int64_t               n_b_used);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -1898,6 +2249,17 @@ extern "C" {
             float                 beta_slow);
 
 
+    // fast Walsh-Hadamard transform (normalized by 1/sqrt(block_size))
+    // block_size=0: auto (largest power-of-2 factor of ne[0])
+    GGML_API struct ggml_tensor * ggml_fwht(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    GGML_API struct ggml_tensor * ggml_fwht_block(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   block_size);
+
     // clamp
     // in-place, returns view(a)
     GGML_API struct ggml_tensor * ggml_clamp(
@@ -2305,6 +2667,13 @@ extern "C" {
             struct ggml_tensor  * a,
             int                   k);
 
+    // in-place top-K mask: for each row, keeps only the K largest values
+    // and replaces the rest with -INFINITY. K is stored in op_params[0].
+    GGML_API struct ggml_tensor * ggml_top_k_mask_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   k);
+
     GGML_API struct ggml_tensor * ggml_arange(
             struct ggml_context * ctx,
             float                 start,
@@ -2343,17 +2712,75 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
-    // TODO: needs to be adapted to ggml_flash_attn_ext
-    GGML_API struct ggml_tensor * ggml_flash_attn_back(
-           struct ggml_context * ctx,
-           struct ggml_tensor  * q,
-           struct ggml_tensor  * k,
-           struct ggml_tensor  * v,
-           struct ggml_tensor  * d,
-           bool                  masked);
+    // Sparse gather attention: compute attention only at positions specified by indices.
+    // q:       [D_k, n_tokens, n_head,    n_stream] F32
+    // k:       [D_k, n_kv,     n_head_kv, n_stream] F32
+    // v:       [D_v, n_kv,     n_head_kv, n_stream] F32
+    // indices: [K,   n_tokens, n_head,    n_stream] I32
+    // output:  [D_v, n_tokens, n_head,    n_stream] F32
+    //
+    // For each (token i, head h_q, stream s):
+    //   h_kv = h_q * n_head_kv / n_head
+    //   for j in 0..K-1:
+    //     idx = indices[j, i, h_q, s]
+    //     scores[j] = dot(q[:, i, h_q, s], k[:, idx, h_kv, s]) * scale + mask[idx, i, 0, s]
+    //   attn = softmax(scores)
+    //   out[:, i, h_q, s] = sum_j(attn[j] * v[:, idx, h_kv, s])
+    //
+    // mask is optional (NULL allowed). When provided, its shape must broadcast
+    // to [n_kv, n_tokens, 1, n_stream] — same shape FA consumes. F16 or F32.
+    GGML_API struct ggml_tensor * ggml_sparse_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * indices,
+            struct ggml_tensor  * mask,   // optional
+            float                 scale);
+
+    // Fused sketch-score top-K. Computes sketch_kq = sk^T @ sq + mask
+    // ON-THE-FLY (per position, no materialization) and returns top-K indices.
+    // Used by the retrieval-attention sketch path to avoid the full
+    // [n_kv, n_tokens, n_head] F32 intermediate, which is O(320 GB) at 5M.
+    //
+    //   sk:      [d_sketch, n_kv, n_head_kv, n_stream]  F32
+    //   sq:      [d_sketch, n_tokens, n_head, n_stream] F32
+    //   mask:    [n_kv, n_tokens, 1, n_stream]          F32 or F16 (optional)
+    //   indices: [k, n_tokens, n_head, n_stream]        I32 (output)
+    //
+    // GQA: n_head must be a multiple of n_head_kv; sk[..., h_kv=h/r, ...] is
+    // shared across r=n_head/n_head_kv query heads.
+    GGML_API struct ggml_tensor * ggml_sketch_topk(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sk,
+            struct ggml_tensor  * sq,
+            struct ggml_tensor  * mask,   // optional
+            int                   k);
+
+    // backward pass for ggml_flash_attn_ext
+    // returns 1D F32 tensor with concatenated [dQ | dK | dV]
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,              // [D, seq_q, n_heads, batch]
+            struct ggml_tensor  * k,              // [D, seq_kv, n_heads_kv, batch]
+            struct ggml_tensor  * v,              // [D, seq_kv, n_heads_kv, batch]
+            struct ggml_tensor  * d,              // [D, n_heads, seq_q, batch] (permuted dO)
+            struct ggml_tensor  * mask,           // [seq_kv, seq_q, ...] or NULL
+            float                 scale,
+            float                 max_bias,
+            float                 logit_softcap);
 
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
+            struct ggml_tensor  * sx,
+            struct ggml_tensor  * c);
+
+    // SSM convolution backward pass
+    // grad: [d_inner, n_t, n_s], sx: [ncs, d_inner, n_s], c: [d_conv, d_inner]
+    // returns packed [d_sx, d_c] (d_sx: same shape as sx, d_c: same shape as c)
+    GGML_API struct ggml_tensor * ggml_ssm_conv_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * grad,
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
@@ -2366,6 +2793,64 @@ extern "C" {
             struct ggml_tensor  * B,
             struct ggml_tensor  * C,
             struct ggml_tensor  * ids);
+
+    // One Kimi-delta-attention decode step (single token), fused:
+    //   S[v,k]   *= exp(gk[k])
+    //   S[v,k]   += sigmoid(beta) * (vv[v] - sum_k S[v,k] * kn[k]) * kn[k]
+    //   o[v]      = sum_k S[v,k] * qn[k]
+    // with kn = k / sqrt(sum(k^2) + eps), qn = scale * q / sqrt(sum(q^2) + eps) (norm over the head dim).
+    //   s    [S_v, S_k, H, B] F32 contiguous  recurrent state
+    //   q, k [S_k, H, 1, B]   F32, nb[0] == 4
+    //   v    [S_v, H, 1, B]   F32, nb[0] == 4
+    //   gk   [S_k, H, 1, B]   F32 contiguous  (log-decay, exp applied here)
+    //   beta [H, 1, 1, B]     F32 contiguous  (raw; the sigmoid is applied here)
+    // result: flat F32, [o (S_v*H*B) | new state (S_v*S_k*H*B)]; the reference graph is llm_kda_autoregressive (l2_eps_in_sum).
+    GGML_API struct ggml_tensor * ggml_kda_step(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gk,
+            struct ggml_tensor  * beta,
+            float                 eps,
+            float                 scale);
+
+    // ggml_kda_step with the forget-gate nonlinearity folded in: gk is the RAW gate projection x [S_k, H, 1, B], and the log-decay is
+    //   gk_h,k = lower_bound * sigmoid(-(a_h * (x_h,k + dt_h,k)))        (GLM-5.3: ssm_a = -exp(A_log), lower_bound = -5)
+    //   dt [S_k * H] F32 contiguous (the dt bias), a [H] F32 contiguous (per-head A)
+    // replacing the ADD, MUL, NEG, SIGMOID, SCALE chain between the f_b projection and the recurrence
+    GGML_API struct ggml_tensor * ggml_kda_step_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gk_raw,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * a,
+            float                 eps,
+            float                 scale,
+            float                 lower_bound);
+
+    // Depthwise causal conv (SiLU) of the KDA q/k/v projections plus the new conv state, fused:
+    //   conv input of channel c = [old state (d_conv-1 columns) | projection columns 0..T-1], y = silu(w . window)
+    //   state [3*(d_conv-1)*d_inner, B]  F32 contiguous, per sequence Q | K | V blocks of [d_conv-1, d_inner] (kimi-linear layout)
+    //   xq, xk, xv [d_inner, T*B]        F32 contiguous projections (T tokens per sequence)
+    //   wq, wk, wv [d_conv, d_inner]     F32 conv weights (rows contiguous)
+    // result: flat F32, [yq | yk | yv, each [d_inner, T, B] | new state [3*(d_conv-1)*d_inner, B] | n_snap snapshot rows]
+    // snapshot t (0 <= t < n_snap, B == 1 only) is the conv state after token t (speculative rollback rows).
+    GGML_API struct ggml_tensor * ggml_kda_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * xq,
+            struct ggml_tensor  * xk,
+            struct ggml_tensor  * xv,
+            struct ggml_tensor  * wq,
+            struct ggml_tensor  * wk,
+            struct ggml_tensor  * wv,
+            int                   n_snap);
 
     // partition into non-overlapping windows with padding if needed
     // example:
@@ -2538,6 +3023,20 @@ extern "C" {
             int                   n_tasks,
             void                * userdata);
 
+    // Backward of a custom op. ggml_compute_backward calls it once per source `src_idx` of `node` that needs a gradient, with the gradient of `node`
+    // (`grad`), and adds the returned tensor to that source's gradient; it returns NULL when the source gets none (e.g. a pure ordering dependency).
+    // `userdata` is the one given to ggml_custom_4d. The callback builds ordinary graph nodes in `ctx` (it may build another custom op).
+    // Registered per forward callback `fun` (the function pointer is the key; registering the same pair twice is allowed, a different backward for
+    // the same `fun` is an error). A custom op whose `fun` has no registered backward still aborts in the backward pass, as before.
+    typedef struct ggml_tensor * (*ggml_custom_backward_t)(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * node,
+            struct ggml_tensor  * grad,
+            int                   src_idx,
+            void                * userdata);
+
+    GGML_API void ggml_custom_op_register_backward(ggml_custom_op_t fun, ggml_custom_backward_t bwd);
+
     GGML_API struct ggml_tensor * ggml_custom_inplace(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2560,6 +3059,28 @@ extern "C" {
             struct ggml_tensor  * b,  // labels
             struct ggml_tensor  * c); // gradients of cross_entropy_loss result
 
+    // Chunked cross-entropy loss: computes loss without materializing full [vocab, seq] logits.
+    // Takes hidden_states + lm_head_weight directly, processes vocabulary in chunks using online log-sum-exp.
+    // Labels are sparse int32 indices (not one-hot), shape [seq_len].
+    // op_params[0] = chunk_size (int32), op_params[1] = 0 for d_hidden, 1 for d_weight (back only)
+    GGML_API struct ggml_tensor * ggml_cross_entropy_loss_chunked(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * hidden_states,  // [hidden_dim, seq_len]
+            struct ggml_tensor  * lm_head_weight, // [hidden_dim, vocab_size]
+            struct ggml_tensor  * labels,         // [seq_len] int32 sparse labels
+            int32_t               chunk_size);    // vocab chunk size (e.g., 4096)
+
+    // Backward for chunked cross-entropy loss.
+    // grad_target: 0 = d_hidden_states [hidden_dim, seq_len], 1 = d_lm_head_weight [hidden_dim, vocab_size]
+    GGML_API struct ggml_tensor * ggml_cross_entropy_loss_chunked_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * grad,           // scalar gradient
+            struct ggml_tensor  * hidden_states,  // [hidden_dim, seq_len]
+            struct ggml_tensor  * lm_head_weight, // [hidden_dim, vocab_size]
+            struct ggml_tensor  * labels,         // [seq_len] int32 sparse labels
+            int32_t               chunk_size,     // vocab chunk size (must match forward)
+            int32_t               grad_target);   // 0 = d_hidden, 1 = d_weight
+
     // AdamW optimizer step
     // Paper: https://arxiv.org/pdf/1711.05101v3.pdf
     // PyTorch: https://pytorch.org/docs/stable/generated/torch.optim.AdamW.html
@@ -2576,7 +3097,36 @@ extern "C" {
         struct ggml_context * ctx,
         struct ggml_tensor *  a,
         struct ggml_tensor *  grad,
-        struct ggml_tensor *  sgd_params); // alpha, weight decay
+        struct ggml_tensor *  sgd_params);
+
+    // Extended optimizer step (see ggml/src/ggml-opt-step.h for the rules, the parameter vector and the RNG).
+    //   a        the parameter (F32, BF16 or F16), a view of it is returned like ggml_opt_step_adamw
+    //   grad     F32, same shape
+    //   pars     F32[16] hyper-parameters of the step (GGML_OPT_STEP_PAR_* in ggml-opt-step.h)
+    //   master   optional F32 master copy of `a` (same shape): the update is computed on it and `a` receives its round-to-nearest value
+    //   state    1..4 state tensors whose layout depends on `rule` (see ggml_opt_step_ex_state_*)
+    //   rule     GGML_OPT_STEP_RULE_*; round GGML_OPT_STEP_ROUND_* (stochastic rounding is the unbiased write-back to a BF16 / F16
+    //            parameter without a master copy); seed / salt / elem_offset address the counter based RNG
+    GGML_API struct ggml_tensor * ggml_opt_step_ex(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * grad,
+            struct ggml_tensor  * pars,
+            struct ggml_tensor  * master,
+            struct ggml_tensor  * state0,
+            struct ggml_tensor  * state1,
+            struct ggml_tensor  * state2,
+            struct ggml_tensor  * state3,
+            int                   rule,
+            int                   round,
+            uint32_t              seed,
+            uint32_t              salt,
+            int64_t               elem_offset,
+            int                   block);
+
+    // number of state tensors and their element counts / types for `rule` on a parameter of shape ne (n_state <= 4)
+    GGML_API int ggml_opt_step_ex_state_layout(int rule, const int64_t ne[4], int block, enum ggml_type types[4], int64_t n[4]);
+ // alpha, weight decay
 
     // build forward mutiple tensors and select one of them for computing
     // this is useful for creating graphs that have constant topology but compute different things based on the input
@@ -2614,10 +3164,15 @@ extern "C" {
             struct ggml_cgraph * cgraph,
             struct ggml_tensor * tensor);
 
+    // bf16_cache: optional array of pre-cast BF16 weight tensors, indexed same as graph nodes.
+    // When non-NULL, the backward pass uses cached BF16 copies instead of generating CAST nodes
+    // for frozen weight tensors. This eliminates redundant Q8_0→BF16 dequant during training.
     GGML_API void ggml_build_backward_expand(
         struct ggml_context *  ctx,        // context for gradient computation
         struct ggml_cgraph  *  cgraph,
-        struct ggml_tensor  ** grad_accs);
+        struct ggml_tensor  ** grad_accs,
+        enum   ggml_type       grad_type,  // GGML_TYPE_F32 (default) or GGML_TYPE_BF16 (faster on GPU)
+        struct ggml_tensor  ** bf16_cache); // optional: pre-cast BF16 copies of weight tensors (NULL = none)
 
     // graph allocation in a context
     GGML_API struct ggml_cgraph * ggml_new_graph       (struct ggml_context * ctx); // size = GGML_DEFAULT_GRAPH_SIZE, grads = false

@@ -1,0 +1,260 @@
+#version 450
+
+// Fused sparse latent attention for GLM DSA prefill (see ggml_dsa_attn). One workgroup per (query t, group of <= HG heads).
+// The group streams the query's selected latent rows ckv[:, idx[s, t]] in chunks of CH slots; each row is loaded once and used by every
+// head of the group (K and V are both the latent row). Flash-attention style online softmax (running max / sum per head), so nothing of
+// size width * T * lora or N is ever materialised.
+//   phase 1: scores   thread (R rows, slice j of 8): partial dots of its row slices with the HG shared queries (the query slice read from
+//                     shared memory is reused for the R rows), reduced over the 8 slices
+//   phase 2: softmax  per head: chunk max (8 lanes x CH / 8 rows), rescale factor, p = exp(score - max)
+//   phase 3: values   thread (latent vec4 v, row parity): acc[h] += p[s][h] * row[s][v]; the two parities are summed at the end; the
+//                     running sum l[h] is accumulated by the threads with v == 0
+// Every loop is bounded by width (host-checked), CH, HG, R or lora / 4. lora <= 512 and lora % 4 == 0 (host-checked).
+
+#extension GL_EXT_control_flow_attributes : require
+
+#include "types.glsl"
+
+#ifndef HG
+#define HG 8
+#endif
+#ifndef RR
+#define RR 2
+#endif
+#define NV4_MAX 128
+#define CH (32 * RR)
+// finite stand-in for -inf (a compiler may assume no infinities): scores below NEG_LIM are invalid slots
+#define NEG_INF (-3.0e38)
+#define NEG_LIM (-1.0e38)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QA { vec4 qa4[]; };
+#ifdef CKV_F16
+layout(binding = 1) readonly buffer CK { uvec2 ck[]; }; // 4 halves per element
+#else
+layout(binding = 1) readonly buffer CK { vec4 ck[]; };
+#endif
+layout(binding = 2) readonly buffer IX { int ix[]; };
+layout(binding = 3) buffer DS { vec4 dst4[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint lora, n_head, n_tok, width, n_cells;
+    uint hg;                       // heads per workgroup (<= HG)
+    uint qa_nb1, qa_nb2;           // strides in vec4
+    uint ck_nb1;                   // row stride in elements of the buffer type (vec4 / uvec2)
+    uint ix_nb1;                   // strides in ints
+    uint qa_off, ck_off, ix_off, d_off; // misalignment in buffer elements
+    float scale;
+};
+
+shared vec4  sh_q[HG * NV4_MAX];     // queries of the group; reused as the combine buffer at the end
+shared float sh_part[CH * HG * 8];   // phase 1 partial dots [s][h][j]
+shared float sh_sc[CH * HG];         // scores, then probabilities, [s][h]
+shared int   sh_cell[CH];
+shared float sh_red[HG * 8];
+shared float sh_alpha[HG];
+shared float sh_mnew[HG];
+shared uint  sh_any;
+
+vec4 load_ck(uint cell, uint v) {
+#ifdef CKV_F16
+    const uvec2 u = ck[ck_off + cell * ck_nb1 + v];
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+#else
+    return ck[ck_off + cell * ck_nb1 + v];
+#endif
+}
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint ngrp  = (n_head + hg - 1) / hg;
+    const uint grp   = gl_WorkGroupID.x;
+    const uint t     = gl_WorkGroupID.y;
+    if (grp >= ngrp || t >= n_tok) {
+        return;
+    }
+    const uint hbase  = grp * hg;
+    const uint hcount = min(hg, n_head - hbase);
+    const uint nv4    = lora / 4;
+
+    for (uint i = tid; i < HG * NV4_MAX; i += 256) {
+        const uint h = i / NV4_MAX;
+        const uint v = i % NV4_MAX;
+        sh_q[i] = (h < hcount && v < nv4) ? qa4[qa_off + (hbase + h) * qa_nb1 + t * qa_nb2 + v] : vec4(0.0);
+    }
+
+    const uint j1 = tid % 8;   // phase 1: slice of the row (vec4 v = i * 8 + j1)
+    const uint r1 = tid / 8;   // phase 1: rows r1 * RR .. r1 * RR + RR - 1 of the chunk
+    const uint v3  = tid % NV4_MAX; // phase 3: latent vec4
+    const uint par = tid / NV4_MAX; // phase 3: row parity
+
+    vec4  acc[HG];
+    float run_m[HG]; // used by the threads tid < HG only
+    float lacc[HG];  // used by the threads v3 == 0 only
+    [[unroll]] for (uint h = 0; h < HG; ++h) {
+        acc[h]   = vec4(0.0);
+        run_m[h] = NEG_INF;
+        lacc[h]  = 0.0;
+    }
+
+    for (uint s0 = 0; s0 < width; s0 += CH) {
+        barrier(); // sh_q written / the previous chunk fully consumed
+        if (tid == 0) {
+            sh_any = 0;
+        }
+        barrier();
+        for (uint s = tid; s < CH; s += 256) {
+            int c = -1;
+            if (s0 + s < width) {
+                c = ix[ix_off + t * ix_nb1 + s0 + s];
+            }
+            if (c < 0 || uint(c) >= n_cells) {
+                c = -1;
+            } else {
+                sh_any = 1;
+            }
+            sh_cell[s] = c;
+        }
+        barrier();
+        if (sh_any == 0) {
+            continue; // uniform: nothing valid in this chunk
+        }
+
+        // phase 1
+        {
+            float pa[RR][HG];
+            int   cr[RR];
+            [[unroll]] for (uint r = 0; r < RR; ++r) {
+                cr[r] = sh_cell[r1 * RR + r];
+                [[unroll]] for (uint h = 0; h < HG; ++h) {
+                    pa[r][h] = 0.0;
+                }
+            }
+            [[unroll]] for (uint i = 0; i < NV4_MAX / 8; ++i) {
+                const uint v = i * 8 + j1;
+                if (v < nv4) {
+                    vec4 qv[HG];
+                    [[unroll]] for (uint h = 0; h < HG; ++h) {
+                        qv[h] = sh_q[h * NV4_MAX + v];
+                    }
+                    [[unroll]] for (uint r = 0; r < RR; ++r) {
+                        if (cr[r] >= 0) {
+                            const vec4 rw = load_ck(uint(cr[r]), v);
+                            [[unroll]] for (uint h = 0; h < HG; ++h) {
+                                pa[r][h] += dot(rw, qv[h]);
+                            }
+                        }
+                    }
+                }
+            }
+            [[unroll]] for (uint r = 0; r < RR; ++r) {
+                [[unroll]] for (uint h = 0; h < HG; ++h) {
+                    sh_part[((r1 * RR + r) * HG + h) * 8 + j1] = pa[r][h];
+                }
+            }
+        }
+        barrier();
+        // reduce the 8 slices into the scores: CH * HG scores, 256 threads
+        for (uint e = tid; e < CH * HG; e += 256) {
+            const uint s = e / HG;
+            float sc = NEG_INF;
+            if (sh_cell[s] >= 0) {
+                float a = 0.0;
+                [[unroll]] for (uint j = 0; j < 8; ++j) {
+                    a += sh_part[e * 8 + j];
+                }
+                sc = a * scale;
+            }
+            sh_sc[e] = sc;
+        }
+        barrier();
+        // phase 2: per head chunk max (8 lanes per head) and rescale factor
+        if (tid < HG * 8) {
+            const uint h = tid / 8;
+            const uint l = tid % 8;
+            float mx = NEG_INF;
+            for (uint s = l; s < CH; s += 8) {
+                mx = max(mx, sh_sc[s * HG + h]);
+            }
+            sh_red[tid] = mx;
+        }
+        barrier();
+        if (tid < HG) {
+            float mx = NEG_INF;
+            [[unroll]] for (uint l = 0; l < 8; ++l) {
+                mx = max(mx, sh_red[tid * 8 + l]);
+            }
+            const float mn = max(run_m[tid], mx);
+            sh_mnew[tid]  = mn;
+            sh_alpha[tid] = (mn < NEG_LIM) ? 1.0 : exp(run_m[tid] - mn);
+            run_m[tid]    = mn;
+        }
+        barrier();
+        for (uint e = tid; e < CH * HG; e += 256) {
+            const float sc = sh_sc[e];
+            sh_sc[e] = (sc < NEG_LIM) ? 0.0 : exp(sc - sh_mnew[e % HG]);
+        }
+        barrier();
+        // phase 3
+        if (v3 < nv4) {
+            [[unroll]] for (uint h = 0; h < HG; ++h) {
+                acc[h] *= sh_alpha[h];
+                lacc[h] *= sh_alpha[h];
+            }
+            // four rows per step: all four loads are issued before the first FMA
+            for (uint sb = 0; sb < CH; sb += 8) {
+                vec4 rw[4];
+                int  cs[4];
+                [[unroll]] for (uint u = 0; u < 4; ++u) {
+                    cs[u] = sh_cell[sb + par + 2 * u];
+                    rw[u] = cs[u] >= 0 ? load_ck(uint(cs[u]), v3) : vec4(0.0);
+                }
+                [[unroll]] for (uint u = 0; u < 4; ++u) {
+                    const uint s = sb + par + 2 * u;
+                    float p[HG];
+                    [[unroll]] for (uint h = 0; h < HG; ++h) {
+                        p[h] = sh_sc[s * HG + h]; // 0 for an invalid slot
+                        acc[h] += p[h] * rw[u];
+                    }
+                    if (v3 == 0) {
+                        [[unroll]] for (uint h = 0; h < HG; ++h) {
+                            lacc[h] += p[h];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // combine the two row parities and normalise
+    barrier();
+    if (par == 1 && v3 < nv4) {
+        [[unroll]] for (uint h = 0; h < HG; ++h) {
+            sh_q[h * NV4_MAX + v3] = acc[h];
+        }
+    }
+    // the running sums: thread (v3 == 0, par) holds the sum over its parity; par 1 publishes first, par 0 adds
+    if (v3 == 0 && par == 1) {
+        [[unroll]] for (uint h = 0; h < HG; ++h) {
+            sh_part[h] = lacc[h];
+        }
+    }
+    barrier();
+    if (v3 == 0 && par == 0) { // lacc lives in the v3 == 0 threads: exchange it through shared memory
+        [[unroll]] for (uint h = 0; h < HG; ++h) {
+            sh_red[h] = lacc[h] + sh_part[h];
+        }
+    }
+    barrier();
+    if (par == 0 && v3 < nv4) {
+        [[unroll]] for (uint h = 0; h < HG; ++h) {
+            if (h < hcount) {
+                const float l = sh_red[h];
+                // l == 0 only when no slot of this head is valid (every score below NEG_LIM): the output is 0, as in the CPU reference
+                const vec4 o = l > 0.0 ? (acc[h] + sh_q[h * NV4_MAX + v3]) / l : vec4(0.0);
+                dst4[d_off + ((t * n_head + hbase + h) * nv4) + v3] = o;
+            }
+        }
+    }
+}

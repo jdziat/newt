@@ -1,0 +1,155 @@
+#version 450
+
+// GGML_OP_MHC_PRE (see ggml_mhc_pre in ggml.h), hc = 4: one workgroup per token.
+//   1) sum of squares over the hc*n_embd stream (workgroup tree reduction) -> inv_rms
+//   2) thread 0: pre / post / C (sigmoid, softmax, Sinkhorn) on the 24 logits in registers, writes them
+//   3) u[e] = sum_n pre[n] * x[e, n] across the workgroup
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X { float data_x[]; };
+layout(binding = 0) readonly buffer X4 { vec4 data_x4[]; };
+layout(binding = 1) readonly buffer Z { float data_z[]; };
+layout(binding = 2) readonly buffer B { float data_b[]; };
+layout(binding = 3) readonly buffer S { float data_s[]; };
+layout(binding = 4) writeonly buffer D { float data_d[]; };
+layout(binding = 4) writeonly buffer D4 { vec4 data_d4[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_embd;
+    uint n_tokens;
+    uint x_nb2;     // elements
+    uint z_nb1;     // elements
+    uint z_nb2;     // elements, stride between split-K partial sums
+    uint n_part;    // number of partial sums of z (1 = plain z)
+    uint iters;
+    float rms_eps;
+    float hc_eps;
+    uint x_off;
+    uint z_off;
+    uint b_off;
+    uint s_off;
+    uint d_off;
+};
+
+// z (logit) element at idx, summed over the split-K partials
+float zs(uint idx) {
+    float acc = data_z[idx];
+    for (uint p = 1; p < n_part; ++p) {
+        acc += data_z[idx + p * z_nb2];
+    }
+    return acc;
+}
+
+
+const uint HC = 4;
+const uint M  = (2 + HC) * HC;
+
+shared float red[BLOCK_SIZE];
+shared float sh_pre[HC];
+shared float sh_z[M];
+
+void main() {
+    const uint t   = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (t >= n_tokens) {
+        return;
+    }
+    const uint K  = HC * n_embd;
+    const uint xb = x_off + t * x_nb2;
+
+    // vec4 loads (n_embd % 4 == 0 and 16-byte aligned offsets are checked on the host); a single workgroup per token is
+    // latency bound, so keep several independent loads in flight
+    const uint xb4 = xb / 4;
+    const uint K4  = K / 4;
+    // the z logits (summed over the split-K partials) are loaded in parallel here, behind the x reduction, instead of by thread 0 later
+    if (tid < M) {
+        sh_z[tid] = zs(z_off + t * z_nb1 + tid);
+    }
+    vec4 ss4 = vec4(0.0);
+    for (uint k = tid; k < K4; k += BLOCK_SIZE) {
+        const vec4 v = data_x4[xb4 + k];
+        ss4 += v * v;
+    }
+    red[tid] = (ss4.x + ss4.y) + (ss4.z + ss4.w);
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] += red[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0) {
+        const float inv = 1.0 / sqrt(red[0] / float(K) + rms_eps);
+        const float s0 = data_s[s_off + 0];
+        const float s1 = data_s[s_off + 1];
+        const float s2 = data_s[s_off + 2];
+        const uint ob = d_off + n_embd * n_tokens + t * M;
+
+        [[unroll]] for (uint n = 0; n < HC; ++n) {
+            const float p = 1.0 / (1.0 + exp(-((sh_z[n] * inv) * s0 + data_b[b_off + n]))) + hc_eps;
+            sh_pre[n] = p;
+            data_d[ob + n] = p;
+            data_d[ob + HC + n] = 2.0 / (1.0 + exp(-((sh_z[HC + n] * inv) * s1 + data_b[b_off + HC + n])));
+        }
+
+        float C[HC * HC];
+        [[unroll]] for (uint i = 0; i < HC; ++i) {
+            float mx = -1.0 / 0.0;
+            [[unroll]] for (uint j = 0; j < HC; ++j) {
+                C[i * HC + j] = (sh_z[2 * HC + i * HC + j] * inv) * s2 + data_b[b_off + 2 * HC + i * HC + j];
+                mx = max(mx, C[i * HC + j]);
+            }
+            float sum = 0.0;
+            [[unroll]] for (uint j = 0; j < HC; ++j) {
+                C[i * HC + j] = exp(C[i * HC + j] - mx);
+                sum += C[i * HC + j];
+            }
+            const float r = 1.0 / sum;
+            [[unroll]] for (uint j = 0; j < HC; ++j) {
+                C[i * HC + j] = C[i * HC + j] * r + hc_eps;
+            }
+        }
+        // one reciprocal per row / column instead of hc divisions: the f32 divide is a long instruction sequence and this loop
+        // runs serially on one thread (20 iterations x 2 x hc*hc elements)
+        for (uint it = 0; it < iters; ++it) {
+            if (it > 0) {
+                [[unroll]] for (uint i = 0; i < HC; ++i) {   // row normalisation
+                    float sum = 0.0;
+                    [[unroll]] for (uint j = 0; j < HC; ++j) sum += C[i * HC + j];
+                    const float r = 1.0 / (sum + hc_eps);
+                    [[unroll]] for (uint j = 0; j < HC; ++j) C[i * HC + j] *= r;
+                }
+            }
+            [[unroll]] for (uint j = 0; j < HC; ++j) {       // column normalisation
+                float sum = 0.0;
+                [[unroll]] for (uint i = 0; i < HC; ++i) sum += C[i * HC + j];
+                const float r = 1.0 / (sum + hc_eps);
+                [[unroll]] for (uint i = 0; i < HC; ++i) C[i * HC + j] *= r;
+            }
+        }
+        [[unroll]] for (uint k = 0; k < HC * HC; ++k) {
+            data_d[ob + 2 * HC + k] = C[k];
+        }
+    }
+    barrier();
+
+    float p[HC];
+    [[unroll]] for (uint n = 0; n < HC; ++n) {
+        p[n] = sh_pre[n];
+    }
+    const uint ub4 = (d_off + t * n_embd) / 4;
+    const uint E4  = n_embd / 4;
+    for (uint e = tid; e < E4; e += BLOCK_SIZE) {
+        vec4 acc = vec4(0.0);
+        [[unroll]] for (uint n = 0; n < HC; ++n) {
+            acc += p[n] * data_x4[xb4 + n * E4 + e];
+        }
+        data_d4[ub4 + e] = acc;
+    }
+}

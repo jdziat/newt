@@ -102,6 +102,19 @@ typedef sycl::half2 ggml_half2;
 #define QI_MXFP4 (QK_MXFP4 / (4 * QR_MXFP4))
 #define QR_MXFP4 2
 
+#define QI_NVFP4 (QK_NVFP4 / (4 * QR_NVFP4))
+#define QR_NVFP4 2
+
+// NF4 uses QK=32 (same as Q4_0) for mmq kernel compatibility.
+// This gives QI=4 which matches the Q4_0 tile dimensions.
+#define QI_NF4 (QK_NF4 / (4 * QR_NF4))
+#define QR_NF4 2
+
+// TQ3_0: TurboQuant 3-bit, 32-element blocks, 3.5 bpw
+// QI=4 (same as Q4_0/NF4) for mmq tile compatibility
+#define QI_TQ3_0 (QK_TQ3_0 / (4 * QR_TQ3_0))
+#define QR_TQ3_0 2
+
 #define QI5_0 (QK5_0 / (4 * QR5_0))
 #define QR5_0 2
 
@@ -193,6 +206,110 @@ typedef struct {
     uint8_t qs[QK_MXFP4/2];
 } block_mxfp4;
 static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 block size/padding");
+
+#define QK_NVFP4 64
+#define QK_NVFP4_SUB 16
+typedef struct {
+    uint8_t d[4];          // UE4M3 scales (one per 16-element sub-block)
+    uint8_t qs[QK_NVFP4/2]; // packed FP4 E2M1 nibbles
+} block_nvfp4;
+static_assert(sizeof(block_nvfp4) == 4 + QK_NVFP4/2, "wrong nvfp4 block size/padding");
+
+// NormalFloat4 (QLoRA): 32-element blocks with FP16 absmax scale.
+// Values are indices into a 16-element non-uniform lookup table derived
+// from the quantiles of a standard normal distribution.
+// QK=32 matches Q4_0 for mmq kernel tile compatibility.
+#define QK_NF4 32
+typedef struct {
+    ggml_half d;            // absmax scale (FP16)
+    uint8_t qs[QK_NF4/2];  // packed 4-bit NF4 indices (16 bytes)
+} block_nf4;
+static_assert(sizeof(block_nf4) == sizeof(ggml_half) + QK_NF4/2, "wrong nf4 block size/padding");
+
+// TurboQuant 3-bit: 32-element blocks with FP16 absmax scale.
+// 3-bit indices (0-7) into 8-centroid Lloyd-Max optimal quantizer.
+// Packed as 2-bit low (qs, 4 values/byte) + 1-bit high (qh, 8 values/byte).
+#define QK_TQ3_0 32
+typedef struct {
+    ggml_half d;               // absmax scale (FP16), 2 bytes
+    uint8_t qs[QK_TQ3_0 / 4]; // low 2 bits, 4 values per byte (8 bytes)
+    uint8_t qh[QK_TQ3_0 / 8]; // high bit, 8 values per byte (4 bytes)
+    uint8_t pad[2];            // padding to 16 bytes (GPU struct alignment)
+} block_tq3_0;
+static_assert(sizeof(block_tq3_0) == 16, "wrong tq3_0 block size/padding");
+
+// TurboQuant 4-bit + Hadamard: symmetric signed 4-bit with FWHT rotation.
+// 32 elements per block, 16 levels (-8 to +7), nibble-packed like Q4_0.
+// Unlike Q4_0, uses SYMMETRIC encoding: val = nibble * d (no zero-point).
+// d = absmax / 7.5 (not max / -8).
+#define QK_TQ4_0 32
+#define QR_TQ4_0 2
+#define QI_TQ4_0 (QK_TQ4_0 / (4 * QR_TQ4_0))
+typedef struct {
+    ggml_half d;                  // scale (FP16), 2 bytes
+    uint8_t qs[QK_TQ4_0 / 2];    // signed 4-bit values, nibble-packed, 16 bytes
+} block_tq4_0;
+static_assert(sizeof(block_tq4_0) == sizeof(ggml_half) + QK_TQ4_0/2, "wrong tq4_0 block size/padding");
+
+// PolarQuant 5-bit: L2-normalize + Hadamard rotate + scalar quantize.
+// 128 elements per block. Signed INT8 values stored directly for dp4a (no unpack needed).
+// 5-bit quantization (32 levels, -16 to +15) stored in 8-bit containers.
+// 8.25 bpw (less than Q8_0's 8.5 bpw) with PolarQuant quality improvement.
+#define QK_PQ5_0 128
+#define QR_PQ5_0 4    // 4 Q8_1 blocks per PQ5_0 block (128/32)
+#define QI_PQ5_0 (QK_PQ5_0 / (4 * QR_PQ5_0))  // = 8
+typedef struct {
+    ggml_half d;                    // quantization scale (2 bytes)
+    ggml_half r;                    // L2 norm of original block (2 bytes)
+    int8_t qs[QK_PQ5_0];           // signed INT8 values, -16 to +15 (128 bytes)
+} block_pq5_0;
+static_assert(sizeof(block_pq5_0) == 2*sizeof(ggml_half) + QK_PQ5_0, "wrong pq5_0 block size");
+// sizeof = 4 + 128 = 132 bytes per 128 elements = 8.25 bpw
+
+// PolarQuant 3-bit: L2-normalize + Hadamard + 8-level quantize.
+// 128 elements per block. 3-bit indices: 2-bit qs (32 bytes) + 1-bit qh (16 bytes).
+// 3.25 bpw — the TurboQuant paper's target bit depth.
+#define QK_PQ3_0 128
+#define QR_PQ3_0 4
+#define QI_PQ3_0 (QK_PQ3_0 / (4 * QR_PQ3_0))  // = 8
+typedef struct {
+    ggml_half d;                    // quantization scale (2 bytes)
+    ggml_half r;                    // L2 norm (2 bytes)
+    uint8_t qs[QK_PQ3_0 / 4];      // low 2 bits, 4 values per byte (32 bytes)
+    uint8_t qh[QK_PQ3_0 / 8];      // high 1 bit, 8 values per byte (16 bytes)
+} block_pq3_0;
+static_assert(sizeof(block_pq3_0) == 2*sizeof(ggml_half) + QK_PQ3_0/4 + QK_PQ3_0/8, "wrong pq3_0 block size");
+// sizeof = 4 + 32 + 16 = 52 bytes per 128 elements = 3.25 bpw
+
+// PolarQuant 4-bit: L2-normalize + Hadamard rotate + 16-level quantize.
+// PQ4_0: Binary-compatible with TQ4_0 (18 bytes, QK=32).
+// Key insight: IFWHT is linear, so IFWHT((idx-8)*d)*r = d*r*IFWHT(idx-8).
+// Store combined scale dr=d*r as single FP16 → same block size as TQ4_0!
+// PolarQuant operates on logical 128-element groups: 4 sub-blocks share the same dr.
+// 4.5 bpw (18 bytes / 32 elements). Same size as TQ4_0, better PPL.
+#define QK_PQ4_0 32
+#define QR_PQ4_0 2    // identical to TQ4_0
+#define QI_PQ4_0 (QK_PQ4_0 / (4 * QR_PQ4_0))  // = 4, identical to TQ4_0
+typedef struct {
+    ggml_half dr;                   // combined scale d*r (2 bytes)
+    uint8_t qs[QK_PQ4_0 / 2];      // nibble-packed 4-bit values (16 bytes)
+} block_pq4_0;
+static_assert(sizeof(block_pq4_0) == sizeof(ggml_half) + QK_PQ4_0/2, "wrong pq4_0 block size");
+// sizeof = 2 + 16 = 18 bytes per 32 elements = 4.5 bpw (same as TQ4_0)
+
+// PQ4_1: PolarQuant 4-bit with QK=128, single scale.
+// Successor to PQ4_0: removes 3 redundant scale copies → 4.125 bpw.
+// Block: dr(FP16, 2 bytes) + qs[64] (nibble-packed, 64 bytes) = 66 bytes per 128 elements.
+// Nibble packing: first-half/second-half like TQ4_0: qs[j] = elem[j] | (elem[j+64] << 4)
+#define QK_PQ4_1 128
+#define QR_PQ4_1 4
+#define QI_PQ4_1 (QK_PQ4_1 / (4 * QR_PQ4_1))  // = 8
+typedef struct {
+    ggml_half dr;                   // combined scale d*r (2 bytes)
+    uint8_t qs[QK_PQ4_1 / 2];      // nibble-packed 4-bit values (64 bytes)
+} block_pq4_1;
+static_assert(sizeof(block_pq4_1) == sizeof(ggml_half) + QK_PQ4_1/2, "wrong pq4_1 block size");
+// sizeof = 2 + 64 = 66 bytes per 128 elements = 4.125 bpw
 
 #define QK5_0 32
 typedef struct {
@@ -1093,6 +1210,62 @@ GGML_TABLE_END()
 // ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
 GGML_TABLE_BEGIN(int8_t, kvalues_mxfp4, 16)
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+GGML_TABLE_END()
+
+// NF4: NormalFloat4 (QLoRA) INT8 lookup table for mmq kernels.
+// Values = round(nf4_table[i] * 127). Scale factor = absmax / 127.
+// nf4_table: {-1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
+//              0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0}
+GGML_TABLE_BEGIN(int8_t, kvalues_nf4, 16)
+    -127, -88, -67, -50, -36, -23, -12, 0, 10, 20, 31, 43, 56, 71, 92, 127,
+GGML_TABLE_END()
+
+// TQ4_0: TurboQuant 4-bit symmetric signed INT8 table for mmq/mmvq.
+// Maps unsigned nibble 0-15 to signed value nibble-8 (range -8 to +7).
+GGML_TABLE_BEGIN(int8_t, kvalues_tq4, 16)
+    -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7,
+GGML_TABLE_END()
+
+// TQ3_0: TurboQuant 3-bit INT8 values for mmq/mmvq kernels.
+// Symmetric quantization: val = (idx - 3.5) * d = (2*idx - 7) * d/2.
+// Store 2*idx - 7 as INT8 so dp4a gives correct results with scale = d/2 (no zero-point correction needed).
+GGML_TABLE_BEGIN(int8_t, kvalues_tq3, 8)
+    -7, -5, -3, -1, 1, 3, 5, 7,
+GGML_TABLE_END()
+
+// TQ3_0: 16-entry version for get_int_from_table_16 (indices 0-7 valid, 8-15 unused/zero).
+GGML_TABLE_BEGIN(int8_t, kvalues_tq3_16, 16)
+    -7, -5, -3, -1, 1, 3, 5, 7, 0, 0, 0, 0, 0, 0, 0, 0,
+GGML_TABLE_END()
+
+// NVFP4: FP4 E2M1 dequantization lookup table
+// Maps 4-bit nibble → float value: {0, 0.5, 1, 1.5, 2, 3, 4, 6} with sign
+// ref: https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/
+GGML_TABLE_BEGIN(float, kvalues_nvfp4, 16)
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+GGML_TABLE_END()
+
+// NVFP4: UE4M3 (unsigned E4M3) scale lookup table
+// Maps 7-bit unsigned E4M3 value → float scale factor
+// E4M3 with sign bit stripped: exp(4 bits, bias=7), mantissa(3 bits)
+GGML_TABLE_BEGIN(float, kvalues_ue4m3, 128)
+    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
+    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
+    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
+    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
+    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
+    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
+    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
+    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
+    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
+    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
+    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
+    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
+    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
+    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
+    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
+    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 480.0f,
 GGML_TABLE_END()
 
 #define NGRID_IQ1S 2048

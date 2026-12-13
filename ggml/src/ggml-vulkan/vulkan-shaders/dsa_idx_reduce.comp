@@ -1,0 +1,34 @@
+#version 450
+
+// GLM DSA indexer score reduction (see ggml_dsa_idx_reduce): out[p, t] = sum_h w[h, t] * relu(scale * s[p, h, t]).
+// One thread per (pool p, query t); the heads are looped in order (bounded by H, host-checked), consecutive threads read consecutive pools.
+
+#include "types.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer S0 { float sv[]; };
+layout(binding = 1) readonly buffer W0 { float wv[]; };
+layout(binding = 2) buffer D0 { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_pool, n_head, n_tok;
+    uint s_off, w_off, d_off; // misalignment in floats
+    float scale;
+};
+
+void main() {
+    const uint p = gl_GlobalInvocationID.x;
+    const uint t = gl_WorkGroupID.y; // the host dispatches { CEIL_DIV(n_pool, 256), n_tok, 1 } (ggml_vk_dsa_idx_reduce)
+    if (p >= n_pool || t >= n_tok) {
+        return;
+    }
+    float acc = 0.0;
+    // n_head is s->ne[1] taken from the same tensor that sv is bound to (ggml_vk_dsa_idx_reduce), and ggml_dsa_idx_reduce asserts
+    // w->ne[0] == s->ne[1] and w->ne[1] == s->ne[2], so both reads stay inside their buffers
+    for (uint h = 0; h < n_head; ++h) {
+        const float x = sv[s_off + p + n_pool * (h + n_head * t)] * scale;
+        acc += wv[w_off + t * n_head + h] * max(x, 0.0);
+    }
+    dst[d_off + t * n_pool + p] = acc;
+}

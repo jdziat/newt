@@ -30,6 +30,9 @@
 #include <fstream>
 #include <filesystem>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 
 static const char * RPC_DEBUG = std::getenv("GGML_RPC_DEBUG");
 
@@ -111,6 +114,86 @@ enum rpc_cmd {
 };
 
 static_assert(RPC_CMD_HELLO == 14, "RPC_CMD_HELLO must be always 14");
+
+// LLAMA_RPC_DEBUG=1: client-side traffic counters, printed (deltas) every LLAMA_RPC_DEBUG_EVERY graph computes
+// (default 32): graph computes vs cache hits (RPC_CMD_GRAPH_RECOMPUTE), serialized graph bytes, and per-command count / bytes /
+// round-trip time, to stderr (not the ggml log: tools such as llama-bench silence it). Off by default; when off the only cost
+// is one cached bool test per command.
+struct rpc_debug_stats {
+    bool     enabled = false;
+    bool     verbose = false; // LLAMA_RPC_DEBUG=2: also log every set_tensor (name, shape, size)
+    uint64_t every   = 32;
+    std::atomic<uint64_t> cmd_count[RPC_CMD_COUNT] = {};
+    std::atomic<uint64_t> cmd_bytes[RPC_CMD_COUNT] = {};
+    std::atomic<uint64_t> cmd_ns[RPC_CMD_COUNT]    = {};
+    std::atomic<uint64_t> cmd_recv[RPC_CMD_COUNT]  = {};
+    std::atomic<uint64_t> graph_calls{0}, graph_hits{0}, graph_bytes{0}, graph_nodes{0}, graph_ser_ns{0};
+    uint64_t last_count[RPC_CMD_COUNT] = {}, last_bytes[RPC_CMD_COUNT] = {}, last_ns[RPC_CMD_COUNT] = {}, last_recv[RPC_CMD_COUNT] = {};
+    uint64_t last_calls = 0, last_hits = 0, last_gbytes = 0, last_nodes = 0, last_ser_ns = 0;
+    std::mutex print_mutex;
+
+    rpc_debug_stats() {
+        const char * v = getenv("LLAMA_RPC_DEBUG");
+        enabled = v && v[0] && strcmp(v, "0") != 0;
+        verbose = enabled && atoi(v) >= 2;
+        const char * e = getenv("LLAMA_RPC_DEBUG_EVERY");
+        if (e && atoll(e) > 0) {
+            every = (uint64_t) atoll(e);
+        }
+    }
+
+    static uint64_t now_ns() {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void cmd(int c, uint64_t bytes, uint64_t ns, uint64_t recv = 0) {
+        cmd_count[c] += 1;
+        cmd_bytes[c] += bytes;
+        cmd_recv[c]  += recv;
+        cmd_ns[c]    += ns;
+    }
+
+    void graph(bool hit, uint64_t bytes, uint64_t n_nodes, uint64_t ser_ns) {
+        const uint64_t calls = ++graph_calls;
+        graph_hits   += hit ? 1 : 0;
+        graph_bytes  += bytes;
+        graph_nodes  += n_nodes;
+        graph_ser_ns += ser_ns;
+        if (calls % every == 0) {
+            print();
+        }
+    }
+
+    void print() {
+        static const char * names[RPC_CMD_COUNT] = { "ALLOC_BUFFER", "GET_ALIGNMENT", "GET_MAX_SIZE", "BUFFER_GET_BASE", "FREE_BUFFER",
+            "BUFFER_CLEAR", "SET_TENSOR", "SET_TENSOR_HASH", "GET_TENSOR", "COPY_TENSOR", "GRAPH_COMPUTE", "GET_DEVICE_MEMORY",
+            "INIT_TENSOR", "GET_ALLOC_SIZE", "HELLO", "DEVICE_COUNT", "GRAPH_RECOMPUTE" };
+        std::lock_guard<std::mutex> lock(print_mutex);
+        const uint64_t calls = graph_calls, hits = graph_hits, gb = graph_bytes, nn = graph_nodes, sn = graph_ser_ns;
+        const uint64_t dc = calls - last_calls;
+        fprintf(stderr, "rpc-debug: graph computes %" PRIu64 " (total %" PRIu64 "): cache hits %" PRIu64 ", serialized %" PRIu64
+                " B (%.1f B/compute), nodes %.1f/compute, serialize %.3f ms/compute\n",
+                dc, calls, hits - last_hits, gb - last_gbytes, dc ? (double) (gb - last_gbytes) / dc : 0.0,
+                dc ? (double) (nn - last_nodes) / dc : 0.0, dc ? (double) (sn - last_ser_ns) / 1e6 / dc : 0.0);
+        for (int c = 0; c < RPC_CMD_COUNT; ++c) {
+            const uint64_t n = cmd_count[c] - last_count[c], b = cmd_bytes[c] - last_bytes[c], t = cmd_ns[c] - last_ns[c];
+            const uint64_t r = cmd_recv[c] - last_recv[c];
+            if (n) {
+                fprintf(stderr, "rpc-debug:   %-17s n %6" PRIu64 " (%.2f/compute)  sent %10" PRIu64 " B  recv %10" PRIu64 " B  time %.3f ms (%.1f us/cmd)\n",
+                        names[c], n, dc ? (double) n / dc : 0.0, b, r, t / 1e6, (double) t / 1e3 / n);
+            }
+            last_count[c] = cmd_count[c]; last_bytes[c] = cmd_bytes[c]; last_ns[c] = cmd_ns[c]; last_recv[c] = cmd_recv[c];
+        }
+        last_calls = calls; last_hits = hits; last_gbytes = gb; last_nodes = nn; last_ser_ns = sn;
+    }
+};
+
+static rpc_debug_stats & rpc_debug() {
+    static rpc_debug_stats s;
+    return s;
+}
+
+static_assert(RPC_CMD_COUNT == 17, "update rpc_debug_stats::print names");
 
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
@@ -458,7 +541,7 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
 
 // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
 // No response
-static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
+static bool send_rpc_cmd_raw(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
     uint8_t cmd_byte = cmd;
     if (!send_data(sock->fd, &cmd_byte, sizeof(cmd_byte))) {
         return false;
@@ -472,10 +555,20 @@ static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cm
     return true;
 }
 
+static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
+    if (!rpc_debug().enabled) {
+        return send_rpc_cmd_raw(sock, cmd, input, input_size);
+    }
+    const uint64_t t0 = rpc_debug_stats::now_ns();
+    const bool ok = send_rpc_cmd_raw(sock, cmd, input, input_size);
+    rpc_debug().cmd(cmd, input_size, rpc_debug_stats::now_ns() - t0);
+    return ok;
+}
+
 // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
 // RPC response: | response_size (8 bytes) | response_data (response_size bytes) |
-static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
-    if (!send_rpc_cmd(sock, cmd, input, input_size)) {
+static bool send_rpc_cmd_rsp(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
+    if (!send_rpc_cmd_raw(sock, cmd, input, input_size)) {
         return false;
     }
     // TODO: currently the output_size is always known, do we need support for commands with variable output size?
@@ -491,6 +584,16 @@ static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cm
         return false;
     }
     return true;
+}
+
+static bool send_rpc_cmd(const std::shared_ptr<socket_t> & sock, enum rpc_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
+    if (!rpc_debug().enabled) {
+        return send_rpc_cmd_rsp(sock, cmd, input, input_size, output, output_size);
+    }
+    const uint64_t t0 = rpc_debug_stats::now_ns();
+    const bool ok = send_rpc_cmd_rsp(sock, cmd, input, input_size, output, output_size);
+    rpc_debug().cmd(cmd, input_size, rpc_debug_stats::now_ns() - t0, output_size);
+    return ok;
 }
 
 // RPC client-side implementation
@@ -635,6 +738,10 @@ static enum ggml_status ggml_backend_rpc_buffer_init_tensor(ggml_backend_buffer_
 
 static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+    if (rpc_debug().verbose) {
+        fprintf(stderr, "rpc-debug: set_tensor %-32s %s [%" PRId64 ", %" PRId64 ", %" PRId64 ", %" PRId64 "] offset %zu size %zu\n", tensor->name,
+                ggml_type_name(tensor->type), tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3], offset, size);
+    }
     rpc_tensor rpc_tensor = serialize_tensor(tensor);
     if (size > HASH_THRESHOLD) {
         rpc_msg_set_tensor_hash_req request;
@@ -879,10 +986,19 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
     } else {
         rpc_ctx->gc.add(cgraph);
         std::vector<uint8_t> input;
+        const uint64_t t0 = rpc_debug().enabled ? rpc_debug_stats::now_ns() : 0;
         serialize_graph(rpc_ctx->device, cgraph, input);
+        const uint64_t t_ser = rpc_debug().enabled ? rpc_debug_stats::now_ns() - t0 : 0;
         auto sock = get_socket(rpc_ctx->endpoint);
         bool status = send_rpc_cmd(sock, RPC_CMD_GRAPH_COMPUTE, input.data(), input.size());
         RPC_STATUS_ASSERT(status);
+        if (rpc_debug().enabled) {
+            rpc_debug().graph(false, input.size(), cgraph->n_nodes, t_ser);
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+    if (rpc_debug().enabled) {
+        rpc_debug().graph(true, 0, cgraph->n_nodes, 0);
     }
     return GGML_STATUS_SUCCESS;
 }
@@ -1159,6 +1275,13 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     // Validate tensor type before using it
     if (tensor->type >= GGML_TYPE_COUNT) {
         GGML_LOG_ERROR("[%s] invalid tensor type received: %u\n", __func__, tensor->type);
+        return nullptr;
+    }
+    // Reject ops this build does not know (mixed-build cluster: a newer coordinator may send ops added after this
+    // server was built); an out-of-range op would otherwise index op tables out of bounds or be silently skipped.
+    if (tensor->op >= GGML_OP_COUNT) {
+        GGML_LOG_ERROR("[%s] unknown op received: %u (this rpc-server knows %d ops); all rpc-server hosts must run the same build as the coordinator\n",
+            __func__, tensor->op, (int) GGML_OP_COUNT);
         return nullptr;
     }
 
@@ -1945,6 +2068,7 @@ static void ggml_backend_rpc_device_get_props(ggml_backend_dev_t dev, struct ggm
         /* .host_buffer           = */ false,
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ false,
+        /* .mmap_support          = */ true,
     };
 }
 

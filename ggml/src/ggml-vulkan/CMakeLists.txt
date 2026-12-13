@@ -89,6 +89,22 @@ if (Vulkan_FOUND)
     target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
     target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+    # Optional NPU-assisted MoE expert execution
+    if (GGML_NPU AND NPU_TILE_GEN_PATH)
+        target_sources(ggml-vulkan PRIVATE ggml-vulkan-npu-moe.cpp)
+        target_link_libraries(ggml-vulkan PRIVATE npu_tile_gen)
+        target_include_directories(ggml-vulkan PRIVATE ${NPU_TILE_GEN_PATH}/include)
+        target_compile_definitions(ggml-vulkan PRIVATE GGML_VK_NPU_HYBRID)
+        if (NPU_TILE_GEN_USE_XRT AND XRT_FOUND)
+            target_compile_definitions(ggml-vulkan PRIVATE NPU_TILE_GEN_HAS_XRT)
+        endif()
+        target_compile_features(ggml-vulkan PRIVATE cxx_std_23)
+        # NPU MoE quantization uses AVX2 SIMD
+        set_source_files_properties(ggml-vulkan-npu-moe.cpp PROPERTIES
+            COMPILE_FLAGS "-march=native")
+        message(STATUS "Vulkan backend: NPU hybrid MoE enabled")
+    endif()
+
     # Workaround to the "can't dereference invalidated vector iterator" bug in clang-cl debug build
     # Posssibly relevant: https://stackoverflow.com/questions/74748276/visual-studio-no-displays-the-correct-length-of-stdvector
     if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")

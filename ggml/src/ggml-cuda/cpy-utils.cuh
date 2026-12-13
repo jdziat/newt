@@ -153,6 +153,33 @@ static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, blo
     }
 }
 
+static __device__ void quantize_f32_tq3_0_block(const float * __restrict__ x, block_tq3_0 * __restrict__ y) {
+    float amax = 0.0f;
+
+    for (int j = 0; j < QK_TQ3_0; j++) {
+        const float v = fabsf(x[j]);
+        if (v > amax) amax = v;
+    }
+
+    // Symmetric: d = absmax/3.5, range [-3.5d, +3.5d] = [-absmax, +absmax]
+    const float d = amax / 3.5f;
+    const float id = d ? 1.0f / d : 0.0f;
+
+    y->d = d;
+
+    #pragma unroll
+    for (int j = 0; j < QK_TQ3_0/4; j++) y->qs[j] = 0;
+    #pragma unroll
+    for (int j = 0; j < QK_TQ3_0/8; j++) y->qh[j] = 0;
+
+    for (int j = 0; j < QK_TQ3_0; j++) {
+        float v = x[j] * id + 3.5f;
+        uint8_t idx = (uint8_t)max(0, min(7, (int)(v + 0.5f)));
+        y->qs[j/4] |= (idx & 0x3) << (2 * (j % 4));
+        y->qh[j/8] |= ((idx >> 2) & 0x1) << (j % 8);
+    }
+}
+
 static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, block_iq4_nl * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;

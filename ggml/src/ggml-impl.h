@@ -98,8 +98,10 @@ static bool ggml_op_is_empty(enum ggml_op op) {
     }
 }
 
+// Task 24: for x < -16 the float expression log(1 + exp(x)) has lost the whole answer (1 + exp(x) rounds to 1 or to 1 + one ulp: the result is 0 below -16.6 and off by up to 2x
+// above it). softplus(x) is exp(x) to float precision there (the next term is exp(2x) / 2 < 6e-8 relative). x >= -16 keeps the original expression, bit for bit.
 static inline float ggml_compute_softplus_f32(float input) {
-    return (input > 20.0f) ? input : logf(1 + expf(input));
+    return (input > 20.0f) ? input : (input < -16.0f) ? expf(input) : logf(1 + expf(input));
 }
 //
 // logging

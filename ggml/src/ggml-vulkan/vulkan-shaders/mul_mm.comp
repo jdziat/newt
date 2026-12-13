@@ -71,6 +71,11 @@ layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer Counts {int data_expert_count[];};
 #endif
 
+#ifdef MUL_MAT_GROUPED
+layout (binding = 3) readonly buffer EXPERT_OFFSETS {uint data_expert_offsets[];};
+layout (binding = 4) readonly buffer SORTED_IDS {uint data_sorted_ids[];};
+#endif
+
 layout (push_constant) uniform parameter
 {
     uint M;
@@ -89,6 +94,11 @@ layout (push_constant) uniform parameter
     uint nei1;
     uint nbi1;
     uint ne11;
+#elif defined(MUL_MAT_GROUPED)
+    uint n_as;
+    uint padded_N;
+    uint scatter_stride_d;
+    uint scatter_batch_stride_d;
 #else
     uint k_split;
     uint ne02;
@@ -144,11 +154,19 @@ void main() {
         return;
     }
 #endif
+#ifdef MUL_MAT_GROUPED
+    const uint expert_idx = gl_GlobalInvocationID.z;
+    const uint expert_offset = data_expert_offsets[expert_idx];
+    const uint expert_n = data_expert_offsets[expert_idx + 1] - expert_offset;
+    if (expert_n == 0 || ic * BN >= expert_n) {
+        return;
+    }
+#endif
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
 #endif
 
-#ifndef MUL_MAT_ID
+#if !defined(MUL_MAT_ID) && !defined(MUL_MAT_GROUPED)
     const uint batch_idx = gl_GlobalInvocationID.z;
 
     const uint i13 = batch_idx / p.ne12;
@@ -226,7 +244,7 @@ void main() {
     if (ic * BN >= _ne1) return;
 #endif
 
-#ifdef MUL_MAT_ID
+#if defined(MUL_MAT_ID) || defined(MUL_MAT_GROUPED)
     const uint start_k = 0;
     const uint end_k = p.K;
 #else
@@ -235,7 +253,7 @@ void main() {
 #endif
 
     uint pos_a =
-#ifdef MUL_MAT_ID
+#if defined(MUL_MAT_ID) || defined(MUL_MAT_GROUPED)
         expert_idx * (p.batch_stride_a / LOAD_VEC_A) +
 #else
         batch_idx_a * (p.batch_stride_a / LOAD_VEC_A) +
@@ -243,6 +261,8 @@ void main() {
         (ir * BM * p.stride_a + start_k) / LOAD_VEC_A;
 #ifdef MUL_MAT_ID
     uint pos_b = 0;
+#elif defined(MUL_MAT_GROUPED)
+    uint pos_b = (expert_offset * p.stride_b + ic * BN * p.stride_b + start_k) / LOAD_VEC_B;
 #else
     uint pos_b = (batch_idx * p.batch_stride_b + ic * BN * p.stride_b + start_k) / LOAD_VEC_B;
 #endif
@@ -365,7 +385,7 @@ void main() {
     const uint dr = ir * BM + warp_r * WM;
     const uint dc = ic * BN + warp_c * WN;
 
-#ifndef MUL_MAT_ID
+#if !defined(MUL_MAT_ID) && !defined(MUL_MAT_GROUPED)
     const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * gl_NumWorkGroups.z;
 #endif
 
@@ -383,6 +403,25 @@ void main() {
 
                 if (dr + cm_row * TM + store_r < p.M) {
                     data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                }
+            }
+        }
+    }
+#elif defined(MUL_MAT_GROUPED)
+    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
+
+            [[unroll]] for (uint col = 0; col < TN; col += storestride) {
+                const uint row_i = dc + cm_col * TN + col + store_c;
+                if (row_i >= expert_n) break;
+
+                const uint packed = data_sorted_ids[expert_offset + row_i];
+                const uint ii0 = packed & 0xFFFF;
+                const uint ii1 = packed >> 16;
+
+                if (dr + cm_row * TM + store_r < p.M) {
+                    data_d[ii1 * p.scatter_batch_stride_d + ii0 * p.scatter_stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
                 }
             }
         }
@@ -430,7 +469,14 @@ void main() {
                 if (row_i >= _ne1) break;
 
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
-#endif // MUL_MAT_ID
+#elif defined(MUL_MAT_GROUPED)
+                const uint row_i = dc_warp + cc;
+                if (row_i >= expert_n) break;
+
+                const uint packed = data_sorted_ids[expert_offset + row_i];
+                const uint ii0 = packed & 0xFFFF;
+                const uint ii1 = packed >> 16;
+#endif
                 [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
 #ifdef MUL_MAT_ID
@@ -439,6 +485,13 @@ void main() {
                     }
                     if (dr_warp + 2 * cr + 1 < p.M) {
                         data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                    }
+#elif defined(MUL_MAT_GROUPED)
+                    if (dr_warp + 2 * cr < p.M) {
+                        data_d[ii1 * p.scatter_batch_stride_d + ii0 * p.scatter_stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                    }
+                    if (dr_warp + 2 * cr + 1 < p.M) {
+                        data_d[ii1 * p.scatter_batch_stride_d + ii0 * p.scatter_stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
                     }
 #else
                     if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {

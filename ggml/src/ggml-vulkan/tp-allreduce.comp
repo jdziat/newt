@@ -1,0 +1,182 @@
+#version 450
+// GPU-resident tensor-parallel all-reduce node (task 12). One workgroup:
+//   1. copy the rank's partial (src, F32) to the host-visible stage buffer
+//   2. publish: bump pub_seq (the CPU helper thread observes it, runs the network all-reduce, writes the result buffer
+//      and bumps res_seq)
+//   3. wait for res_seq == my sequence, bounded by `cap` spins
+//   4. copy the result buffer into dst
+// On a timeout, or when the helper reports a failure (res_seq == 0xFFFFFFFF), dst receives a copy of src (so no garbage is
+// consumed) and the error word is set; the host checks it and aborts the group. The spin is bounded so a lost peer can
+// never hang the GPU.
+// The flag/payload buffers are host-visible, device-coherent, device-uncached memory (the only kind where the GPU
+// observes CPU stores promptly: cacheable types read stale lines).
+//
+// Split mode (task 22, overlapped prefill reductions): the fused node is replaced by two nodes in different places of the graph,
+//   PUBLISH (modes 1 + 4): copy src into the stage buffer of `slot`, then record {n, site, slot} in a 4-entry ring, bump pub_seq
+//                          and return (no wait); dst is a 4-float ticket that orders later nodes after it.
+//   WAIT    (modes 5 + 3): spin (bounded) until the helper thread's done counter of `slot` reaches the number of publishes into
+//                          that slot, then copy the slot's result buffer into dst (or src on a failure / timeout).
+// Two slots, each with its own stage and result buffer ([stage0|result0|stage1|result1] in `pay`), so the next half-batch can
+// publish while the previous one's sum is still travelling. The helper thread serves the ring in order, which is the order the
+// other ranks publish in too (every rank runs the same graph), so the collectives pair up. Slot 0 of the old layout is unchanged.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { float dst[]; };
+layout(std430, binding = 2) coherent volatile buffer Hdr {
+    uint pub_seq;     // GPU -> CPU, written only by this shader
+    uint pub_n;       // elements of this reduction
+    uint pub_site;    // call-site id (diagnostics / ordering checks)
+    // publish ring: 4 entries of 3 words {n, site, slot | 0x80000000 for a fused reduction}. Entry e starts at word 1 + 3 * e (the shader and the host
+    // helper both use that offset), e = seq & 3 in 0..3, so the words used are 1..12 and ring[13] (indices 0..12) holds them exactly; word 0 is unused.
+    uint ring[13];
+    uint res_seq;     // CPU -> GPU (fused mode; 0xFFFFFFFF = helper failure in either mode)
+    uint pad1a[3];
+    uint res_done0;   // CPU -> GPU: reductions of slot 0 / 1 the helper has completed (split mode)
+    uint res_done1;
+    uint pad1b[10];
+    uint err;         // 0 ok, 1 wait timeout, 2 helper reported failure
+    uint reserved;
+    uint waits;       // spin iterations of the last wait (diagnostics)
+    uint pad2a[1];
+    uint pub_cnt0;    // GPU only: publishes into slot 0 / 1 so far (the WAIT target)
+    uint pub_cnt1;
+    uint pad2b[10];
+} hdr;
+layout(std430, binding = 3) coherent buffer Pay { vec4 pay[]; };  // [0, cap4) stage, [cap4, 2 cap4) result
+
+layout(push_constant) uniform PC {
+    uint n;      // elements (multiple of 4)
+    uint cap4;   // stage/result capacity in vec4
+    uint cap;    // spin cap
+    uint site;
+    uint slot;   // split mode: staging slot (0 / 1)
+    uint mode;   // 0: fused (small n, one workgroup); 1: copy src -> stage (many workgroups); 2: publish + bounded wait
+                 // (one workgroup); 3: copy result -> dst (many workgroups). Large reductions (prefill, task 17) run 1, 2, 3
+                 // as three dispatches so the copies use the whole GPU instead of one workgroup.
+} pc;
+
+shared uint s_seq;
+shared uint s_ok;
+
+// 1024 floats (256 vec4) per invocation-group iteration; each workgroup handles COPY_PER_WG vec4
+const uint COPY_PER_WG = 1024u;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint n4 = pc.n / 4u;
+    const uint sbase = pc.slot * 2u * pc.cap4; // stage of the slot; its result buffer is at sbase + cap4
+    if (pc.mode == 1u) {
+        const uint base = gl_WorkGroupID.x * COPY_PER_WG;
+        for (uint j = base + tid; j < min(base + COPY_PER_WG, n4); j += 256u) {
+            pay[sbase + j] = vec4(src[4u * j], src[4u * j + 1u], src[4u * j + 2u], src[4u * j + 3u]);
+        }
+        return;
+    }
+    if (pc.mode == 3u) {
+        const uint base = gl_WorkGroupID.x * COPY_PER_WG;
+        if (hdr.reserved == 1u) {
+            for (uint j = base + tid; j < min(base + COPY_PER_WG, n4); j += 256u) {
+                vec4 r = pay[sbase + pc.cap4 + j];
+                dst[4u * j] = r.x; dst[4u * j + 1u] = r.y; dst[4u * j + 2u] = r.z; dst[4u * j + 3u] = r.w;
+            }
+        } else {
+            for (uint j = base + tid; j < min(base + COPY_PER_WG, n4); j += 256u) {
+                dst[4u * j] = src[4u * j]; dst[4u * j + 1u] = src[4u * j + 1u]; dst[4u * j + 2u] = src[4u * j + 2u]; dst[4u * j + 3u] = src[4u * j + 3u];
+            }
+        }
+        return;
+    }
+    if (pc.mode == 4u) {
+        // PUBLISH: the stage copy (mode 1) is complete; record the request and return
+        if (tid == 0u) {
+            const uint seq = hdr.pub_seq + 1u;
+            // pub_cnt[slot] is the number of publishes of THIS slot and is read only by this slot's WAIT dispatch, which the graph
+            // orders after this PUBLISH dispatch (the other slot's PUBLISH writes the other counter). The helper completes a request
+            // only after it sees it through pub_seq below, so res_done can never reach a target that counts an unseen publish.
+            if (pc.slot == 0u) { hdr.pub_cnt0 = hdr.pub_cnt0 + 1u; } else { hdr.pub_cnt1 = hdr.pub_cnt1 + 1u; }
+            const uint e = 1u + 3u * (seq & 3u);
+            hdr.ring[e] = pc.n;
+            hdr.ring[e + 1u] = pc.site;
+            hdr.ring[e + 2u] = pc.slot;
+            hdr.pub_n = pc.n;
+            hdr.pub_site = pc.site;
+            memoryBarrierBuffer();
+            atomicExchange(hdr.pub_seq, seq);
+            dst[0] = 1.0; // the ticket
+        }
+        return;
+    }
+    if (pc.mode == 5u) {
+        // WAIT: bounded spin until the helper has completed every publish of this slot
+        if (tid == 0u) {
+            // this slot's publishes were all recorded by dispatches ordered before this one (see mode 4), so the target is final here
+            const uint target = pc.slot == 0u ? hdr.pub_cnt0 : hdr.pub_cnt1;
+            uint ok = 0u;
+            uint spins = pc.cap;
+            // a group that already failed (timeout or helper failure) must not make every later wait spin out its own cap: the sum of
+            // those caps over a graph would pass the GPU job timeout
+            const bool failed_before = hdr.err != 0u;
+            if (failed_before) { ok = 2u; spins = 0u; }
+            for (uint s = 0u; ok == 0u && s < pc.cap; ++s) {
+                const uint d = pc.slot == 0u ? hdr.res_done0 : hdr.res_done1;
+                if (d == target) { ok = 1u; spins = s; break; }
+                if (hdr.res_seq == 0xFFFFFFFFu) { ok = 2u; spins = s; break; }
+            }
+            // ok == 0 is the spin running out: err = 1 (timeout). hdr.reserved = 0 makes mode 3 copy src (not the unreduced result), and
+            // the host aborts the group on err != 0 before any consumer reads dst
+            if (!failed_before) {  // keep the first diagnosis (1 = timeout, 2 = helper failure)
+                if (ok == 0u) { atomicMax(hdr.err, 1u); }
+                else if (ok == 2u) { atomicMax(hdr.err, 2u); }
+            }
+            hdr.waits = spins;
+            hdr.reserved = ok;  // read by the mode 3 dispatch that follows
+        }
+        return;
+    }
+    if (tid == 0u) s_seq = hdr.pub_seq + 1u;
+    barrier();
+    const uint seq = s_seq;
+    if (pc.mode == 0u) {
+        for (uint j = tid; j < n4; j += 256u) {
+            pay[j] = vec4(src[4u * j], src[4u * j + 1u], src[4u * j + 2u], src[4u * j + 3u]);
+        }
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0u) {
+        hdr.pub_n = pc.n;
+        hdr.pub_site = pc.site;
+        const uint e = 1u + 3u * (seq & 3u);
+        hdr.ring[e] = pc.n;
+        hdr.ring[e + 1u] = pc.site;
+        hdr.ring[e + 2u] = 0x80000000u; // fused: answered through res_seq
+        memoryBarrierBuffer();
+        atomicExchange(hdr.pub_seq, seq);
+        uint ok = 0u;
+        uint spins = 0u;
+        const bool failed_before = hdr.err != 0u;
+        if (failed_before) { ok = 2u; }  // an earlier reduction already failed: do not spin out another cap
+        for (uint s = 0u; ok == 0u && s < pc.cap; ++s) {
+            uint v = hdr.res_seq;
+            if (v == seq) { ok = 1u; spins = s; break; }
+            if (v == 0xFFFFFFFFu) { ok = 2u; spins = s; break; }
+        }
+        if (ok == 0u) { atomicMax(hdr.err, 1u); spins = pc.cap; }
+        else if (ok == 2u && !failed_before) { atomicMax(hdr.err, 2u); }
+        hdr.waits = spins;
+        hdr.reserved = ok;  // read by the mode 3 dispatch
+        s_ok = ok;
+    }
+    barrier();
+    memoryBarrierBuffer();
+    if (pc.mode == 2u) return;
+    if (s_ok == 1u) {
+        for (uint j = tid; j < n4; j += 256u) {
+            vec4 r = pay[pc.cap4 + j];
+            dst[4u * j] = r.x; dst[4u * j + 1u] = r.y; dst[4u * j + 2u] = r.z; dst[4u * j + 3u] = r.w;
+        }
+    } else {
+        for (uint j = tid; j < pc.n; j += 256u) dst[j] = src[j];
+    }
+}

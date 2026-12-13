@@ -1,0 +1,75 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#include "types.glsl"
+
+layout (push_constant) uniform parameter
+{
+    uint32_t nei0;      // top-k count (e.g. 8)
+    uint32_t nei1;      // token count (e.g. 512)
+    uint32_t nbi1;      // stride in ids buffer in elements
+    uint32_t n_as;      // number of experts (e.g. 128)
+    uint32_t a_offset;  // offset into ids buffer
+} p;
+
+#define BLOCK_SIZE 256
+#define MAX_EXPERTS 256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer IDS {uint data_ids[];};
+layout (binding = 1) writeonly buffer EXPERT_OFFSETS {uint expert_offsets[];};
+layout (binding = 2) writeonly buffer SORTED_IDS {uint sorted_token_ids[];};
+
+shared uint histogram[MAX_EXPERTS];
+shared uint write_ptrs[MAX_EXPERTS];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint num_elements = p.nei0 * p.nei1;
+
+    // Initialize histogram to zero
+    for (uint i = tid; i < p.n_as; i += BLOCK_SIZE) {
+        histogram[i] = 0;
+    }
+    barrier();
+
+    // Pass 1: Build histogram — count assignments per expert
+    for (uint idx = tid; idx < num_elements; idx += BLOCK_SIZE) {
+        const uint ii1 = idx / p.nei0;
+        const uint ii0 = idx % p.nei0;
+        const uint expert_id = data_ids[p.a_offset + ii1 * p.nbi1 + ii0];
+
+        if (expert_id < p.n_as) {
+            atomicAdd(histogram[expert_id], 1);
+        }
+    }
+    barrier();
+
+    // Compute exclusive prefix sum on histogram → expert_offsets
+    // Single-thread prefix sum (n_as <= 256, so this is fast enough)
+    if (tid == 0) {
+        uint sum = 0;
+        for (uint e = 0; e < p.n_as; e++) {
+            uint count = histogram[e];
+            expert_offsets[e] = sum;
+            write_ptrs[e] = sum;
+            sum += count;
+        }
+        expert_offsets[p.n_as] = sum;
+    }
+    barrier();
+
+    // Pass 2: Scatter — write sorted token IDs
+    for (uint idx = tid; idx < num_elements; idx += BLOCK_SIZE) {
+        const uint ii1 = idx / p.nei0;
+        const uint ii0 = idx % p.nei0;
+        const uint expert_id = data_ids[p.a_offset + ii1 * p.nbi1 + ii0];
+
+        if (expert_id < p.n_as) {
+            const uint pos = atomicAdd(write_ptrs[expert_id], 1);
+            sorted_token_ids[pos] = (ii1 << 16) | ii0;
+        }
+    }
+}

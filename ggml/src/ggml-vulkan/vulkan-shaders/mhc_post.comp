@@ -1,0 +1,54 @@
+#version 450
+
+// GGML_OP_MHC_POST (see ggml_mhc_post in ggml.h), hc = 4: dst[e, j, t] = post[t][j] * a[e, t] + sum_i C[t][i][j] * x[e, i, t]
+// grid: (ceil(n_embd / BLOCK_SIZE), n_tokens); one thread per (e, t) writes all hc outputs.
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X { float data_x[]; };
+layout(binding = 1) readonly buffer A { float data_a[]; };
+layout(binding = 2) readonly buffer W { float data_w[]; };
+layout(binding = 3) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_embd;
+    uint n_tokens;
+    uint x_nb2;     // elements
+    uint a_nb1;     // elements
+    uint d_nb2;     // elements
+    uint x_off;
+    uint a_off;
+    uint w_off;
+    uint d_off;
+};
+
+const uint HC = 4;
+const uint M  = (2 + HC) * HC;
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (e >= n_embd || t >= n_tokens) {
+        return;
+    }
+    const uint wb = w_off + n_embd * n_tokens + t * M;
+    const uint xb = x_off + t * x_nb2 + e;
+
+    float xi[HC];
+    [[unroll]] for (uint i = 0; i < HC; ++i) {
+        xi[i] = data_x[xb + i * n_embd];
+    }
+    const float av = data_a[a_off + t * a_nb1 + e];
+
+    [[unroll]] for (uint j = 0; j < HC; ++j) {
+        float acc = data_w[wb + HC + j] * av;
+        [[unroll]] for (uint i = 0; i < HC; ++i) {
+            acc += data_w[wb + 2 * HC + i * HC + j] * xi[i];
+        }
+        data_d[d_off + t * d_nb2 + j * n_embd + e] = acc;
+    }
+}

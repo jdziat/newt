@@ -19,15 +19,20 @@ void ggml_sycl_op_repeat_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     const int ne00 = dst->src[0]->ne[0], ne01 = dst->src[0]->ne[1], ne02 = dst->src[0]->ne[2],
               ne03 = dst->src[0]->ne[3];
 
+    GGML_ASSERT(ne00 % ne0 == 0);
+    GGML_ASSERT(ne01 % ne1 == 0);
+    GGML_ASSERT(ne02 % ne2 == 0);
+    GGML_ASSERT(ne03 % ne3 == 0);
+
     const int nr0 = ne00 / ne0;
     const int nr1 = ne01 / ne1;
     const int nr2 = ne02 / ne2;
     const int nr3 = ne03 / ne3;
 
-    const int nb0 = dst->src[0]->nb[0];
-    const int nb1 = dst->src[0]->nb[1];
-    const int nb2 = dst->src[0]->nb[2];
-    const int nb3 = dst->src[0]->nb[3];
+    const size_t nb0 = dst->src[0]->nb[0];
+    const size_t nb1 = dst->src[0]->nb[1];
+    const size_t nb2 = dst->src[0]->nb[2];
+    const size_t nb3 = dst->src[0]->nb[3];
 
     const char * base = (const char *) src0_dd;
 
@@ -35,10 +40,10 @@ void ggml_sycl_op_repeat_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     constexpr int BLOCK_SIZE = 256;
     const int     num_blocks = (total + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-    const float inv_ne0      = 1.0f / ne0;
-    const float inv_ne_01    = 1.0f / (ne0 * ne1);
-    const float inv_ne_012   = 1.0f / (ne0 * ne1 * ne2);
     const int   repeat_count = nr0 * nr1 * nr2 * nr3;
+
+    const size_t ne_01  = (size_t) ne0 * ne1;
+    const size_t ne_012 = ne_01 * ne2;
 
     queue_ptr stream = ctx.stream();
 
@@ -50,17 +55,22 @@ void ggml_sycl_op_repeat_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                 return;
             }
 
-            const int i3 = (int) (i * inv_ne_012);
-            const int i2 = (int) (i * inv_ne_01) - i3 * ne2;
-            const int i1 = (int) (i * inv_ne0) - (int) (i * inv_ne_01) * ne1;
-            const int i0 = i - (int) (i * inv_ne0) * ne0;
+            const int i3 = (int) (i / ne_012);
+            const size_t r3 = i - (size_t) i3 * ne_012;
+            const int i2 = (int) (r3 / ne_01);
+            const size_t r2 = r3 - (size_t) i2 * ne_01;
+            const int i1 = (int) (r2 / ne0);
+            const int i0 = (int) (r2 - (size_t) i1 * ne0);
 
             int   j0 = 0, j1 = 0, j2 = 0, j3 = 0;
             float acc = 0.0f;
 
             for (int j = 0; j < repeat_count; ++j) {
-                const float * ptr = (const float *) (base + (i0 + j0 * ne0) * nb0 + (i1 + j1 * ne1) * nb1 +
-                    (i2 + j2 * ne2) * nb2 + (i3 + j3 * ne3) * nb3);
+                const size_t off0 = ((size_t) i0 + (size_t) j0 * ne0) * nb0;
+                const size_t off1 = ((size_t) i1 + (size_t) j1 * ne1) * nb1;
+                const size_t off2 = ((size_t) i2 + (size_t) j2 * ne2) * nb2;
+                const size_t off3 = ((size_t) i3 + (size_t) j3 * ne3) * nb3;
+                const float * ptr = (const float *) (base + off0 + off1 + off2 + off3);
                 acc += *ptr;
 
                 int carry = (++j0 >= nr0);

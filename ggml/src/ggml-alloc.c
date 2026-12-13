@@ -10,7 +10,7 @@
 #include <string.h>
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
-#define MAX_FREE_BLOCKS 256
+#define MAX_FREE_BLOCKS 4096
 
 //#define GGML_ALLOCATOR_DEBUG
 
@@ -42,8 +42,11 @@ bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
         case GGML_OP_SILU_BACK:
+        case GGML_OP_GELU_BACK:
+        case GGML_OP_NORM_BACK:
         case GGML_OP_RMS_NORM:
         case GGML_OP_RMS_NORM_BACK:
+        case GGML_OP_L2_NORM_BACK:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SOFT_MAX_BACK:
             return true;
@@ -639,6 +642,13 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                     continue;
                 }
 
+                // the *_BACK norm / softmax kernels read their second operand (the forward output / input) AFTER they started writing dst, row by row
+                // (SOFT_MAX_BACK: dx = dy copied into dst, then multiplied by y), so dst may alias src[0] but never src[1]. Aliasing it silently corrupts the
+                // gradient whenever src[0] cannot be reused (e.g. it is a view) and src[1] is the last use of its buffer (tests/test-moe-router-grad.cpp).
+                if (i > 0 && (node->op == GGML_OP_SOFT_MAX_BACK || node->op == GGML_OP_RMS_NORM_BACK || node->op == GGML_OP_L2_NORM_BACK)) {
+                    continue;
+                }
+
                 // if the node's data is external, then we cannot re-use it
                 if (!ggml_gallocr_is_own(galloc, parent)) {
                     AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
@@ -718,7 +728,94 @@ static int get_node_buffer_id(const int * node_buffer_ids, int i) {
     return node_buffer_ids ? node_buffer_ids[i] : 0;
 }
 
+// Identify MUL_MAT nodes that share src1 with 2+ other MUL_MAT nodes in a
+// small look-ahead window (Q/K/V attention projections in single-token
+// inference).  Mark them with GGML_TENSOR_FLAG_OUTPUT so the allocator
+// (below) never shares their buffers with intermediates — this enables the
+// CUDA backend to dispatch all three as one fused kernel at the first
+// node's position without the later two tensors' buffers being overwritten.
+//
+// Runs on BOTH reservation and per-pass allocation so the reserved buffer
+// sizes and the per-pass tensor-to-slot mapping are consistently pinned.
+//
+// Disable with GGML_NO_FUSION_PIN=1 in the environment.
+static void ggml_gallocr_pin_fusion_candidates(struct ggml_cgraph * graph) {
+    static int disabled = -1;
+    if (disabled < 0) {
+        const char * e = getenv("GGML_NO_FUSION_PIN");
+        disabled = (e != NULL && e[0] != '0') ? 1 : 0;
+    }
+    if (disabled) return;
+
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * n_a = graph->nodes[i];
+        if (n_a->op != GGML_OP_MUL_MAT) continue;
+        if (!n_a->src[0] || !n_a->src[1]) continue;
+        if (n_a->src[1]->ne[1] != 1) continue;     // single-token only
+        if (n_a->src[2]) continue;                  // MoE has ids in src[2]
+
+        // Count how many other MUL_MAT nodes in a small forward window share
+        // the same src1 and have the same K dimension.
+        const int LOOKAHEAD = 32;
+        int sibling_count = 0;
+        int sibling_idx[2] = {-1, -1};
+        const int window_end = i + 1 + LOOKAHEAD < graph->n_nodes ? i + 1 + LOOKAHEAD : graph->n_nodes;
+        for (int j = i + 1; j < window_end && sibling_count < 2; j++) {
+            struct ggml_tensor * nn = graph->nodes[j];
+            if (nn->op != GGML_OP_MUL_MAT) continue;
+            if (!nn->src[0] || nn->src[1] != n_a->src[1]) continue;
+            if (nn->src[2]) continue;
+            if (nn->src[0]->ne[0] != n_a->src[0]->ne[0]) continue;
+            sibling_idx[sibling_count++] = j;
+        }
+        if (sibling_count >= 2) {
+            // Triple (Q+K+V) detected — pin all three.
+            n_a->flags |= GGML_TENSOR_FLAG_OUTPUT;
+            graph->nodes[sibling_idx[0]]->flags |= GGML_TENSOR_FLAG_OUTPUT;
+            graph->nodes[sibling_idx[1]]->flags |= GGML_TENSOR_FLAG_OUTPUT;
+        }
+    }
+
+    // PQ4_1 FFN+GEGLU fusion: pin the GLU output so its buffer is reserved
+    // from graph start.  The CUDA backend dispatches the fused kernel at
+    // the position of the first matmul (well before GLU's own position),
+    // so the GLU output must be pre-allocated for the write to land in a
+    // valid slot.  Gated on the same env var as the CUDA fusion path to
+    // avoid wasting memory when fusion is off.
+    static int ffn_geglu_pin = -1;
+    if (ffn_geglu_pin < 0) {
+        const char * e = getenv("GGML_PQ41_FFN_GEGLU_FUSE");
+        ffn_geglu_pin = (e != NULL && e[0] != '0') ? 1 : 0;
+    }
+    if (ffn_geglu_pin) {
+        for (int i = 0; i < graph->n_nodes; i++) {
+            struct ggml_tensor * glu = graph->nodes[i];
+            if (glu->op != GGML_OP_GLU)                           continue;
+            if (ggml_get_glu_op(glu) != GGML_GLU_OP_GEGLU)        continue;
+            if (ggml_get_op_params_i32(glu, 1))                   continue;  // swapped
+            if (!glu->src[0] || !glu->src[1])                     continue;
+
+            struct ggml_tensor * t_gate = glu->src[0];
+            struct ggml_tensor * t_up   = glu->src[1];
+            if (t_gate->op != GGML_OP_MUL_MAT)                    continue;
+            if (t_up->op   != GGML_OP_MUL_MAT)                    continue;
+            if (!t_gate->src[0] || t_gate->src[0]->type != GGML_TYPE_PQ4_1) continue;
+            if (!t_up->src[0]   || t_up->src[0]->type   != GGML_TYPE_PQ4_1) continue;
+            if (t_gate->src[1] != t_up->src[1])                   continue;
+            if (!t_gate->src[1] || t_gate->src[1]->ne[1] != 1)    continue;
+
+            glu->flags |= GGML_TENSOR_FLAG_OUTPUT;
+        }
+    }
+}
+
 static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
+    // Pin fusion-candidate tensor outputs (sets GGML_TENSOR_FLAG_OUTPUT).
+    // Prevents the free list from reclaiming their slots.  But by itself
+    // that's not enough — we ALSO need to allocate them early (below) so
+    // that no intermediate is placed at the same physical address.
+    ggml_gallocr_pin_fusion_candidates(graph);
+
     // clear hash tables
     ggml_hash_set_reset(&galloc->hash_set);
     memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
@@ -760,6 +857,34 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             if (src->flags & GGML_TENSOR_FLAG_INPUT) {
                 ggml_gallocr_allocate_node(galloc, src, get_node_buffer_id(node_buffer_ids, i));
             }
+        }
+    }
+
+    // Pre-allocate fusion-pinned tensors BEFORE the main allocation loop so
+    // their slots are reserved from the start.  Without this step, the main
+    // loop wouldn't reach a pinned tensor until its own graph position, and
+    // intermediates in earlier positions could be placed at the same
+    // physical address.  Combined with GGML_TENSOR_FLAG_OUTPUT (set by
+    // ggml_gallocr_pin_fusion_candidates above) this guarantees pinned
+    // tensor slots don't overlap any other tensor for the whole graph.
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            node->op == GGML_OP_MUL_MAT &&
+            node->src[0] && node->src[0]->type == GGML_TYPE_PQ4_1 &&
+            node->src[1] && node->src[1]->ne[1] == 1) {
+            ggml_gallocr_allocate_node(galloc, node, get_node_buffer_id(node_buffer_ids, i));
+        }
+        // PQ4_1 FFN+GEGLU fusion: the GLU output is pinned by the pinning
+        // pass above; pre-allocate it here so the fused kernel dispatched at
+        // the first matmul position can write into a valid slot.
+        if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            node->op == GGML_OP_GLU &&
+            ggml_get_glu_op(node) == GGML_GLU_OP_GEGLU &&
+            node->src[0] && node->src[0]->op == GGML_OP_MUL_MAT &&
+            node->src[1] && node->src[1]->op == GGML_OP_MUL_MAT &&
+            node->src[0]->src[0] && node->src[0]->src[0]->type == GGML_TYPE_PQ4_1) {
+            ggml_gallocr_allocate_node(galloc, node, get_node_buffer_id(node_buffer_ids, i));
         }
     }
 
@@ -823,6 +948,67 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             AT_PRINTF("\n");
         }
     }
+
+}
+
+// Check if a tensor's buffer is one of the chunks in a vbuffer (gallocr-managed).
+static bool ggml_gallocr_is_managed(struct ggml_tensor * tensor, struct vbuffer * vbuf) {
+    if (tensor->buffer == NULL || vbuf == NULL) {
+        return false;
+    }
+    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && vbuf->chunks[c]; c++) {
+        if (tensor->buffer == vbuf->chunks[c]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Clear stale data/buffer pointers on tensors that were allocated in a gallocr-managed
+// vbuffer. When the gallocr needs to re-plan allocation for a different graph layout,
+// tensors from a previous allocation retain data/buffer pointing to the old
+// (about to be freed) buffer. The planning phase skips these as "pre-allocated",
+// leaving stale pointers. This is critical for training where forward/backward
+// and optimizer graphs share tensor objects but have different lifetime requirements.
+static int ggml_gallocr_clear_stale_ptrs(struct ggml_cgraph * graph, struct vbuffer * managed_vbuf) {
+    int n_cleared = 0;
+
+    // Helper macro to clear a tensor if managed
+    #define CLEAR_IF_MANAGED(t) do { \
+        if ((t) != NULL && ggml_gallocr_is_managed((t), managed_vbuf)) { \
+            (t)->data   = NULL; \
+            (t)->buffer = NULL; \
+            n_cleared++; \
+        } \
+    } while(0)
+
+    for (int i = 0; i < graph->n_leafs; i++) {
+        struct ggml_tensor * t = graph->leafs[i];
+        CLEAR_IF_MANAGED(t);
+        // Also clear view_src in case it's only reachable through the view chain
+        if (t->view_src != NULL) {
+            CLEAR_IF_MANAGED(t->view_src);
+        }
+    }
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        CLEAR_IF_MANAGED(node);
+        if (node->view_src != NULL) {
+            CLEAR_IF_MANAGED(node->view_src);
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            struct ggml_tensor * src = node->src[j];
+            if (src != NULL) {
+                CLEAR_IF_MANAGED(src);
+                if (src->view_src != NULL) {
+                    CLEAR_IF_MANAGED(src->view_src);
+                }
+            }
+        }
+    }
+
+    #undef CLEAR_IF_MANAGED
+    return n_cleared;
 }
 
 static bool ggml_gallocr_reserve_n_impl(
@@ -846,6 +1032,19 @@ static bool ggml_gallocr_reserve_n_impl(
     for (int i = 0; i < galloc->n_buffers; i++) {
         ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
     }
+
+    // Clear stale data/buffer pointers on tensors that were previously allocated in our
+    // managed buffers. When re-planning allocation for a different graph layout (e.g.
+    // switching from gradient accumulation to optimizer step in training), tensors shared
+    // between graphs retain data/buffer pointing to the old allocation. The planning phase
+    // (alloc_graph_impl) skips these as "pre-allocated", causing stale/aliased pointers.
+    int total_cleared = 0;
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (galloc->buffers[i] != NULL) {
+            total_cleared += ggml_gallocr_clear_stale_ptrs(graph, galloc->buffers[i]);
+        }
+    }
+    GGML_UNUSED(total_cleared);
 
     // allocate in hash table
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
@@ -959,11 +1158,38 @@ void ggml_gallocr_reserve_n_size(
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
             sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
         }
+        if (getenv("GGML_DUMP_ALLOC") && sizes[i] > 100*1024*1024) {
+            fprintf(stderr, "ALLOC_DBG: buf[%d] total=%.2f MiB chunks=%d\n",
+                i, (double)sizes[i] / (1024.0 * 1024.0), galloc->buf_tallocs[i]->n_chunks);
+            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+                if (galloc->buf_tallocs[i]->chunks[c]->max_size > 1*1024*1024) {
+                    fprintf(stderr, "  chunk[%d] max=%.2f MiB\n",
+                        c, (double)galloc->buf_tallocs[i]->chunks[c]->max_size / (1024.0 * 1024.0));
+                }
+            }
+        }
     }
 }
 
 bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
-    return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
+    bool ok = ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
+    if (ok) {
+        for (int i = 0; i < galloc->n_buffers; i++) {
+            size_t total = 0;
+            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+                total += galloc->buf_tallocs[i]->chunks[c]->max_size;
+            }
+            if (total > 100*1024*1024) {
+                fprintf(stderr, "ALLOC_DBG: buf[%d] total=%.2f MiB chunks=%d\n",
+                    i, (double)total / (1024.0 * 1024.0), galloc->buf_tallocs[i]->n_chunks);
+                for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+                    fprintf(stderr, "  chunk[%d] max=%.2f MiB\n",
+                        c, (double)galloc->buf_tallocs[i]->chunks[c]->max_size / (1024.0 * 1024.0));
+                }
+            }
+        }
+    }
+    return ok;
 }
 
 bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
@@ -1095,6 +1321,22 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
             ggml_gallocr_init_tensor(galloc, src, &node_alloc->src[j]);
         }
         ggml_gallocr_init_tensor(galloc, node, &node_alloc->dst);
+    }
+
+    // Verify no tensors have NULL data after allocation (diagnostic for stale pointer debugging)
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        if (node->op != GGML_OP_NONE && node->data == NULL && node->view_src == NULL) {
+            fprintf(stderr, "%s: ERROR: node %d '%s' (op=%s) has NULL data after alloc!\n",
+                __func__, i, node->name, ggml_op_name(node->op));
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            struct ggml_tensor * src = node->src[j];
+            if (src != NULL && src->data == NULL && src->view_src == NULL) {
+                fprintf(stderr, "%s: ERROR: src %d of node %d '%s' -> '%s' has NULL data after alloc!\n",
+                    __func__, j, i, node->name, src->name);
+            }
+        }
     }
 
     return true;

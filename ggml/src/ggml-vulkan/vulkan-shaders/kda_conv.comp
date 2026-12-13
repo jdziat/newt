@@ -1,0 +1,76 @@
+#version 450
+
+// Fused KDA causal conv + SiLU + conv-state update (see ggml_kda_conv). One thread per (q/k/v, channel); each loops over the
+// sequences and tokens, so there are no cross-thread dependencies. n_t is bounded by the host (supports_op), d_conv is small.
+
+#extension GL_EXT_control_flow_attributes : require
+
+#include "types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer St { float st[]; };
+layout(binding = 1) readonly buffer Xq { float xq[]; };
+layout(binding = 2) readonly buffer Xk { float xk[]; };
+layout(binding = 3) readonly buffer Xv { float xv[]; };
+layout(binding = 4) readonly buffer Wq { float wq[]; };
+layout(binding = 5) readonly buffer Wk { float wk[]; };
+layout(binding = 6) readonly buffer Wv { float wv[]; };
+layout(binding = 7) buffer D0 { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint st_off, xq_off, xk_off, xv_off, wq_off, wk_off, wv_off, d_off; // misalignment in floats
+    uint d_conv, d_inner, n_t, n_seqs, n_snap;
+};
+
+float xval(uint qkv, uint idx) {
+    if (qkv == 0) return xq[xq_off + idx];
+    if (qkv == 1) return xk[xk_off + idx];
+    return xv[xv_off + idx];
+}
+
+float wval(uint qkv, uint idx) {
+    if (qkv == 0) return wq[wq_off + idx];
+    if (qkv == 1) return wk[wk_off + idx];
+    return wv[wv_off + idx];
+}
+
+void main() {
+    const uint item = gl_GlobalInvocationID.x;
+    if (item >= 3 * d_inner) {
+        return;
+    }
+    const uint qkv = item / d_inner;
+    const uint ch  = item % d_inner;
+
+    const uint n_tok = n_t * n_seqs;
+    const uint cs    = (d_conv - 1) * d_inner;
+    const uint n_r   = 3 * cs;
+    const uint y_base    = d_off;
+    const uint snew_base = d_off + 3 * d_inner * n_tok;
+    const uint snap_base = snew_base + n_r * n_seqs;
+
+    for (uint s = 0; s < n_seqs; ++s) {
+        const uint sbase = st_off + s * n_r + qkv * cs + ch * (d_conv - 1);
+        const uint obase = qkv * cs + ch * (d_conv - 1);
+        for (uint t = 0; t < n_t; ++t) {
+            float sum = 0.0;
+            for (uint i = 0; i < d_conv; ++i) {
+                const uint j = t + i;
+                const float c = j < d_conv - 1 ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - (d_conv - 1))) * d_inner);
+                sum += wval(qkv, ch * d_conv + i) * c;
+            }
+            dst[y_base + qkv * d_inner * n_tok + ch + (s * n_t + t) * d_inner] = sum / (1.0 + exp(-sum));
+        }
+        for (uint i = 0; i < d_conv - 1; ++i) {
+            const uint j = n_t + i;
+            dst[snew_base + s * n_r + obase + i] = j < d_conv - 1 ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - (d_conv - 1))) * d_inner);
+        }
+        for (uint t = 0; t < n_snap; ++t) {
+            for (uint i = 0; i < d_conv - 1; ++i) {
+                const uint j = t + 1 + i;
+                dst[snap_base + t * n_r + obase + i] = j < d_conv - 1 ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - (d_conv - 1))) * d_inner);
+            }
+        }
+    }
+}

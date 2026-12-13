@@ -1,0 +1,48 @@
+#version 450
+
+// GGML_OP_FWHT (fast Walsh-Hadamard transform per block of `bsz` values along ne0, scaled by 1/sqrt(bsz)): the butterfly of the CPU kernel (fwht_block) with the same
+// stage order and the same float operations, so the result is bit-identical to the CPU. One workgroup per (row, block); bsz is a power of two in [32, 1024].
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A0 { float av[]; };
+layout(binding = 1) buffer D0 { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint nc, bsz, n_blk_row, n_groups;   // row width, block size, blocks per row, total workgroups
+    uint nb1;                            // source row stride in floats
+    uint a_off, d_off;                   // misalignment in floats
+    uint grid_x;                         // workgroups in x of the dispatch (the linear id is y * grid_x + x)
+    float norm;                          // 1.0f / sqrtf(bsz), computed on the host exactly as the CPU kernel does
+};
+
+shared float buf[1024];
+
+void main() {
+    const uint g = gl_WorkGroupID.y * grid_x + gl_WorkGroupID.x;
+    if (g >= n_groups) {
+        return;
+    }
+    const uint r   = g / n_blk_row;
+    const uint blk = g % n_blk_row;
+    const uint ao  = a_off + r * nb1 + blk * bsz;
+    const uint dO  = d_off + r * nc + blk * bsz;
+    const uint t   = gl_LocalInvocationID.x;
+
+    for (uint i = t; i < bsz; i += 64) {
+        buf[i] = av[ao + i];
+    }
+    barrier();
+    for (uint s = 1; s < bsz; s <<= 1) {
+        for (uint k = t; k < bsz / 2; k += 64) {
+            const uint i = (k / s) * (2 * s) + (k % s);
+            const float a = buf[i], b = buf[i + s];
+            buf[i]     = a + b;
+            buf[i + s] = a - b;
+        }
+        barrier();
+    }
+    for (uint i = t; i < bsz; i += 64) {
+        dst[dO + i] = buf[i] * norm;
+    }
+}
