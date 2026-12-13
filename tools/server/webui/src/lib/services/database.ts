@@ -12,6 +12,17 @@ class LlamacppDatabase extends Dexie {
 			conversations: 'id, lastModified, currNode, name',
 			messages: 'id, convId, type, role, timestamp, parent, children'
 		});
+
+		// PINNING AND LABELS. `pinned` is indexed because the sidebar sorts on
+		// it and the delete paths filter on it; `labels` is a multiEntry index so
+		// a search can find every conversation carrying one label without
+		// walking the table. Both fields are optional, so every conversation
+		// written before this upgrade reads back unpinned and unlabelled with no
+		// migration step.
+		this.version(2).stores({
+			conversations: 'id, lastModified, currNode, name, pinned, *labels',
+			messages: 'id, convId, type, role, timestamp, parent, children'
+		});
 	}
 }
 

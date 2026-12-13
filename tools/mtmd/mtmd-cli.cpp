@@ -9,6 +9,7 @@
 #include "chat.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "clip.h"
 
 #include <vector>
 #include <limits.h>
@@ -150,6 +151,20 @@ struct mtmd_cli_context {
         if (!ctx_vision.get()) {
             LOG_ERR("Failed to load vision model from %s\n", clip_path);
             exit(1);
+        }
+
+        // load vision LoRA adapter if specified
+        if (!params.vision_lora.empty()) {
+            struct clip_ctx * clip = mtmd_get_clip_ctx_v(ctx_vision.get());
+            if (!clip) {
+                LOG_ERR("Failed to get clip context for vision LoRA\n");
+                exit(1);
+            }
+            if (!clip_adapter_lora_load(clip, params.vision_lora.c_str(), 1.0f)) {
+                LOG_ERR("Failed to load vision LoRA: %s\n", params.vision_lora.c_str());
+                exit(1);
+            }
+            LOG_INF("Loaded vision LoRA: %s\n", params.vision_lora.c_str());
         }
     }
 

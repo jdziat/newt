@@ -8,6 +8,8 @@
 		MarkdownContent,
 		ModelsSelector
 	} from '$lib/components/app';
+	import ChatAttachmentsList from '$lib/components/app/chat/ChatAttachments/ChatAttachmentsList.svelte';
+	import ChatMessageAgentChecklist from './ChatMessageAgentChecklist.svelte';
 	import { useProcessingState } from '$lib/hooks/use-processing-state.svelte';
 	import { useModelChangeValidation } from '$lib/hooks/use-model-change-validation.svelte';
 	import { isLoading } from '$lib/stores/chat.svelte';
@@ -21,6 +23,7 @@
 	import { config } from '$lib/stores/settings.svelte';
 	import { conversationsStore } from '$lib/stores/conversations.svelte';
 	import { isRouterMode } from '$lib/stores/server.svelte';
+	import { AttachmentType } from '$lib/enums';
 
 	interface Props {
 		class?: string;
@@ -83,12 +86,28 @@
 		toolCallContent = null
 	}: Props = $props();
 
+	// The clips the generate_video tool attached to THIS message. Separated out
+	// because they play inline rather than joining the thumbnail list.
+	const assistantVideos = $derived(
+		((message.extra ?? []) as DatabaseMessageExtra[]).filter(
+			(e: DatabaseMessageExtra): e is DatabaseMessageExtraVideoFile =>
+				e.type === AttachmentType.VIDEO
+		)
+	);
+
+	// A TURN THAT RAN THE LOOP gets grouped chrome; an ordinary reply does not.
+	// The marker is the serialized run state, which only the agent loop writes.
+	const isAgentTurn = $derived(!!message.agent);
+
 	const toolCalls = $derived(
 		Array.isArray(toolCallContent) ? (toolCallContent as ApiChatCompletionToolCall[]) : null
 	);
 	const fallbackToolCalls = $derived(typeof toolCallContent === 'string' ? toolCallContent : null);
 
 	const processingState = useProcessingState();
+
+	// Local state for raw output toggle (per message)
+	let showRawOutput = $state(false);
 
 	let currentConfig = $derived(config());
 	let isRouter = $derived(isRouterMode());
@@ -238,18 +257,77 @@
 			</div>
 		</div>
 	{:else if message.role === 'assistant'}
-		{#if config().disableReasoningFormat}
-			<pre class="raw-output">{messageContent || ''}</pre>
-		{:else}
-			<MarkdownContent content={messageContent || ''} />
-		{/if}
+		<!-- An assistant turn carries attachments when a tool produced one: the
+		     generate_image tool attaches its PNG to the very message that asked
+		     for it. Same shape, same component and same readonly list the user's
+		     own uploads use (ChatMessageUser.svelte), so it persists and
+		     re-renders after a reload with no new storage. -->
+		<!-- A rendered clip plays in place. It is deliberately NOT in the
+		     thumbnail list above: a video has no still to show there, and the
+		     preview dialog has nothing to open. -->
+		<!-- ONE ANSWER, ONE BOX.
+		     The checklist was a bordered card, the rendered picture floated
+		     against the right edge with a column of dead white beside it, and
+		     the model's prose returned to the left margin: three reading axes
+		     for one answer, which left the reader to assemble it. When this turn
+		     ran the agent loop, its parts share a left edge and a border.
+
+		     EVERY assistant turn gets it, not only an agent one. Giving the box
+		     to the rarer case and leaving an ordinary reply bare made the
+		     transcript two shapes, and the transcript is the product. What marks
+		     an agent turn is the checklist inside the box, not whether a box
+		     exists. -->
+		<div class="mb-2 rounded-xl border border-border/60 p-3">
+			<ChatMessageAgentChecklist agent={message.agent} live={isLoading()} />
+
+			{#each assistantVideos as clip (clip.base64Url)}
+				<div class="mb-2 max-w-[80%]" data-testid="assistant-video">
+					<!-- svelte-ignore a11y_media_has_caption -->
+					<video
+						class="w-full rounded-lg border"
+						src={clip.base64Url}
+						controls
+						playsinline
+						preload="metadata"
+						aria-label={clip.name}
+					></video>
+				</div>
+			{/each}
+
+			{#if message.extra && message.extra.length > 0}
+				<!-- LEFT-ALIGNED, unlike the user's own uploads: this is part of the
+				     answer, not a right-hand bubble. -->
+				<div class="mb-2 max-w-[80%]" data-testid="assistant-attachments">
+					<!-- CHRONOLOGICAL FOR AN AGENT TURN. Three renders are attempts one,
+					     two and three; newest-first told that story backwards while the
+					     checklist pips and the prose beside it read forwards. -->
+					<ChatAttachmentsList
+						attachments={message.extra}
+						readonly={true}
+						imageHeight="h-80"
+						align={isAgentTurn ? 'start' : 'end'}
+						order={isAgentTurn ? 'oldest-first' : 'newest-first'}
+						showNames={isAgentTurn}
+						fillSingle={true}
+					/>
+				</div>
+			{/if}
+
+			{#if showRawOutput}
+				<pre class="raw-output">{messageContent || ''}</pre>
+			{:else if messageContent}
+				<div class={isAgentTurn ? 'text-sm text-muted-foreground' : ''}>
+					<MarkdownContent content={messageContent} />
+				</div>
+			{/if}
+		</div>
 	{:else}
 		<div class="text-sm whitespace-pre-wrap">
 			{messageContent}
 		</div>
 	{/if}
 
-	<div class="info my-6 grid gap-4 tabular-nums">
+	<div class="info my-3 grid gap-2 tabular-nums">
 		{#if displayedModel()}
 			<div class="inline-flex flex-wrap items-start gap-2 text-xs text-muted-foreground">
 				{#if isRouter}
@@ -352,6 +430,9 @@
 			{onConfirmDelete}
 			{onNavigateToSibling}
 			{onShowDeleteDialogChange}
+			showRawOutputSwitch={currentConfig.showRawOutputSwitch}
+			rawOutputEnabled={showRawOutput}
+			onRawOutputToggle={(enabled) => (showRawOutput = enabled)}
 		/>
 	{/if}
 </div>

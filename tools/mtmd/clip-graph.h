@@ -9,6 +9,9 @@
 #include <vector>
 #include <functional>
 
+struct llama_adapter_lora;
+struct llama_adapter_lora_weight;
+
 #define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
 
 struct clip_graph {
@@ -32,11 +35,16 @@ struct clip_graph {
     const float kq_scale;
     const clip_flash_attn_type flash_attn_type;
 
+    llama_adapter_lora * lora = nullptr;
+    float lora_scale = 1.0f;
+
+    bool training = false;  // when true, graph supports gradient computation
+
     ggml_context_ptr ctx0_ptr;
     ggml_context * ctx0;
     ggml_cgraph * gf;
 
-    clip_graph(clip_ctx * ctx, const clip_image_f32 & img);
+    clip_graph(clip_ctx * ctx, const clip_image_f32 & img, bool training = false);
 
     virtual ~clip_graph() = default;
     virtual ggml_cgraph * build() = 0;
@@ -64,7 +72,7 @@ struct clip_graph {
     // returns tensor with shape [n_embd, n_patches]
     ggml_tensor * build_inp();
 
-    ggml_tensor * build_inp_raw(int channels = 3);
+    ggml_tensor * build_inp_raw(int channels = 3, const char * name = "inp_raw");
 
     ggml_tensor * build_norm(
             ggml_tensor * cur,
@@ -84,6 +92,8 @@ struct clip_graph {
             ggml_tensor * down_b,
             ffn_op_type type_op,
             int il) const;
+
+    ggml_tensor * build_lora_mm(ggml_tensor * w, ggml_tensor * cur) const;
 
     ggml_tensor * build_attn(
             ggml_tensor * wo,

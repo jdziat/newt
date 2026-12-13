@@ -1,5 +1,6 @@
 import { getJsonHeaders } from '$lib/utils';
 import { AttachmentType } from '$lib/enums';
+import { modelsStore } from '$lib/stores/models.svelte';
 
 /**
  * ChatService - Low-level API communication layer for Chat Completions
@@ -49,7 +50,7 @@ export class ChatService {
 	 * @throws {Error} if the request fails or is aborted
 	 */
 	static async sendMessage(
-		messages: ApiChatMessageData[] | (DatabaseMessage & { extra?: DatabaseMessageExtra[] })[],
+		messages: (ApiChatMessageData | (DatabaseMessage & { extra?: DatabaseMessageExtra[] }))[],
 		options: SettingsChatServiceOptions = {},
 		conversationId?: string,
 		signal?: AbortSignal
@@ -84,20 +85,38 @@ export class ChatService {
 			dry_base,
 			dry_allowed_length,
 			dry_penalty_last_n,
+			// Tool definitions offered to the model
+			tools,
+			tool_choice,
 			// Other parameters
 			samplers,
 			backend_sampling,
 			custom,
 			timings_per_token,
 			// Config options
-			disableReasoningFormat
+			disableReasoningParsing
 		} = options;
+
+		// A text-only model must still be able to DRIVE the image and video
+		// tools: the PNG it produced is consumed by /v1/videos/generations, not
+		// by the LLM. Replaying that PNG into the transcript is what broke the
+		// loop on Qwen3.5-27B, which has no mmproj and answers the follow-up
+		// turn with HTTP 500 "image input is not supported". Send a placeholder
+		// in the model's place so the turn survives and the attachment is not
+		// silently pretended away.
+		const modalities = options.model ? modelsStore.getModelModalities(options.model) : null;
+		const media = {
+			// Unknown modalities (no props cached yet) keep the old behaviour:
+			// send it and let the server decide.
+			images: modalities ? modalities.vision : true,
+			audio: modalities ? modalities.audio : true
+		};
 
 		const normalizedMessages: ApiChatMessageData[] = messages
 			.map((msg) => {
 				if ('id' in msg && 'convId' in msg && 'timestamp' in msg) {
 					const dbMsg = msg as DatabaseMessage & { extra?: DatabaseMessageExtra[] };
-					return ChatService.convertDbMessageToApiChatMessageData(dbMsg);
+					return ChatService.convertDbMessageToApiChatMessageData(dbMsg, media);
 				} else {
 					return msg as ApiChatMessageData;
 				}
@@ -114,20 +133,34 @@ export class ChatService {
 			});
 
 		const requestBody: ApiChatCompletionRequest = {
+			// `tool_calls` and `tool_call_id` ride along when they are present.
+			// They are only ever present on the synthesised pair the image tool
+			// replays (the assistant turn that asked, and the tool result), and
+			// dropping either half makes the server reject the whole request:
+			// a tool result with no call to answer is not a valid transcript.
 			messages: normalizedMessages.map((msg: ApiChatMessageData) => ({
 				role: msg.role,
-				content: msg.content
+				content: msg.content,
+				...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}),
+				...(msg.tool_call_id ? { tool_call_id: msg.tool_call_id } : {})
 			})),
 			stream,
 			return_progress: stream ? true : undefined
 		};
+
+		if (tools && tools.length > 0) {
+			requestBody.tools = tools;
+		}
+		if (tool_choice !== undefined) {
+			requestBody.tool_choice = tool_choice;
+		}
 
 		// Include model in request if provided (required in ROUTER mode)
 		if (options.model) {
 			requestBody.model = options.model;
 		}
 
-		requestBody.reasoning_format = disableReasoningFormat ? 'none' : 'auto';
+		requestBody.reasoning_format = disableReasoningParsing ? 'none' : 'auto';
 
 		if (temperature !== undefined) requestBody.temperature = temperature;
 		if (max_tokens !== undefined) {
@@ -580,7 +613,8 @@ export class ChatService {
 	 * @static
 	 */
 	static convertDbMessageToApiChatMessageData(
-		message: DatabaseMessage & { extra?: DatabaseMessageExtra[] }
+		message: DatabaseMessage & { extra?: DatabaseMessageExtra[] },
+		media: { images: boolean; audio: boolean } = { images: true, audio: true }
 	): ApiChatMessageData {
 		if (!message.extra || message.extra.length === 0) {
 			return {
@@ -604,6 +638,13 @@ export class ChatService {
 		);
 
 		for (const image of imageFiles) {
+			if (!media.images) {
+				contentParts.push({
+					type: 'text',
+					text: `\n\n[image attachment: ${image.name || 'image'} -- this model cannot see images]`
+				});
+				continue;
+			}
 			contentParts.push({
 				type: 'image_url',
 				image_url: { url: image.base64Url }
@@ -641,6 +682,13 @@ export class ChatService {
 		);
 
 		for (const audio of audioFiles) {
+			if (!media.audio) {
+				contentParts.push({
+					type: 'text',
+					text: `\n\n[audio attachment: ${audio.name || 'audio'} -- this model cannot hear audio]`
+				});
+				continue;
+			}
 			contentParts.push({
 				type: 'input_audio',
 				input_audio: {
@@ -656,7 +704,7 @@ export class ChatService {
 		);
 
 		for (const pdfFile of pdfFiles) {
-			if (pdfFile.processedAsImages && pdfFile.images) {
+			if (pdfFile.processedAsImages && pdfFile.images && media.images) {
 				for (let i = 0; i < pdfFile.images.length; i++) {
 					contentParts.push({
 						type: 'image_url',

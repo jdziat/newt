@@ -606,3 +606,70 @@ def test_completion_prompt_cache():
         assert "prompt_n" in timings and timings["prompt_n"] + timings["cache_n"] == n_prompt
         assert "predicted_n" in timings and timings["predicted_n"] == n_predict
         assert "tokens" in res.body and isinstance(res.body["tokens"], list)
+
+
+# helper for the prompt-cache limit tests below
+# uses the same " Hello <r>" token pattern as test_completion_prompt_cache: reps*5 + 2 tokens
+def do_completion_hello(r: int, reps: int, n_predict: int = 4) -> dict:
+    global server
+    prompt = (" Hello " + str(r)) * reps
+    n_prompt = reps * 5 + 2
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": n_predict,
+    })
+
+    assert res.status_code == 200
+    timings = res.body["timings"]
+    assert timings["prompt_n"] + timings["cache_n"] == n_prompt
+    assert timings["predicted_n"] == n_predict
+
+    return timings
+
+
+# --cache-ram is a strict limit: a state larger than the limit must never be admitted to
+# the cache (pre-port it was cached anyway and then pinned forever by the
+# "always keep at least one state" rule in update())
+# ref: upstream 6c487e2f7
+def test_prompt_cache_strict_limit_tiny():
+    global server
+    server.n_slots = 1
+    server.n_ctx = 2048
+    server.n_batch = 256
+    server.cache_ram = 1  # MiB; the large prompt family below has a state size > 1 MiB
+    server.start()
+
+    # A is ~1902 tokens -> state size well above 1 MiB -> must never be cached
+    do_completion_hello(0, 380)          # A
+    do_completion_hello(9, 40)           # B; at launch the slot saves A -> must be skipped
+    timings = do_completion_hello(0, 380)  # A again
+
+    # with n_slots=1 the slot now holds B, so a large cache_n here can only come from a
+    # host-cache restore of the over-limit A entry
+    assert timings["cache_n"] < (380 * 5 + 2) // 4
+
+    # churn: every entry is over-limit -> the skip path must stay crash-free and
+    # correctness-neutral (token accounting is asserted inside the helper)
+    for _ in range(8):
+        r = random.randint(0, 4)
+        do_completion_hello(r, 380 + r)
+
+
+# --cache-ram 0 disables the prompt cache entirely (fleet rollback path)
+def test_prompt_cache_limit_zero_disables():
+    global server
+    server.n_slots = 1
+    server.cache_ram = 0
+    server.start()
+
+    do_completion_hello(0, 60)           # A
+    do_completion_hello(9, 40)           # B
+    timings = do_completion_hello(0, 60)   # A again
+
+    # cache disabled -> nothing may be restored from the host cache
+    assert timings["cache_n"] < (60 * 5 + 2) // 4
+
+    for _ in range(8):
+        r = random.randint(0, 4)
+        do_completion_hello(r, 40 + r)

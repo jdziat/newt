@@ -1,8 +1,8 @@
 # LLaMA.cpp HTTP Server
 
-Fast, lightweight, pure C/C++ HTTP server based on [httplib](https://github.com/yhirose/cpp-httplib), [nlohmann::json](https://github.com/nlohmann/json) and **llama.cpp**.
+Fast, lightweight, pure C/C++ HTTP server based on [httplib](https://github.com/yhirose/cpp-httplib), [nlohmann::json](https://github.com/nlohmann/json) and **llama**.
 
-Set of LLM REST APIs and a web UI to interact with llama.cpp.
+Set of LLM REST APIs and a web UI to interact with llama.
 
 **Features:**
  * LLM inference of F16 and quantized models on GPU and CPU
@@ -19,7 +19,7 @@ Set of LLM REST APIs and a web UI to interact with llama.cpp.
  * Speculative decoding
  * Easy-to-use web UI
 
-For the ful list of features, please refer to [server's changelog](https://github.com/ggml-org/llama.cpp/issues/9291)
+For the full list of features, please refer to [server's changelog](https://github.com/ggml-org/llama.cpp/issues/9291)
 
 ## Usage
 
@@ -35,7 +35,7 @@ For the ful list of features, please refer to [server's changelog](https://githu
 | `--version` | show version and build info |
 | `--license` | show source code license and dependencies |
 | `-cl, --cache-list` | show list of models in cache |
-| `--completion-bash` | print source-able bash completion script for llama.cpp |
+| `--completion-bash` | print source-able bash completion script for llama |
 | `--verbose-prompt` | print a verbose prompt before generation (default: false) |
 | `-t, --threads N` | number of CPU threads to use during generation (default: -1)<br/>(env: LLAMA_ARG_THREADS) |
 | `-tb, --threads-batch N` | number of threads to use during batch and prompt processing (default: same as --threads) |
@@ -74,7 +74,7 @@ For the ful list of features, please refer to [server's changelog](https://githu
 | `-ctv, --cache-type-v TYPE` | KV cache data type for V<br/>allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_V) |
 | `-dt, --defrag-thold N` | KV cache defragmentation threshold (DEPRECATED)<br/>(env: LLAMA_ARG_DEFRAG_THOLD) |
 | `--mlock` | force system to keep model in RAM rather than swapping or compressing<br/>(env: LLAMA_ARG_MLOCK) |
-| `--mmap, --no-mmap` | whether to memory-map model. Explicitly enabling mmap disables direct-io. (if mmap disabled, slower load but may reduce pageouts if not using mlock) (default: enabled)<br/>(env: LLAMA_ARG_MMAP) |
+| `--mmap, --no-mmap` | whether to memory-map model. Explicitly enabling mmap disables direct-io. (if mmap disabled, slower load but may reduce pageouts if not using mlock) (default: auto — mmap unless a target device lacks mmap support, e.g. an integrated GPU that copies weights into a device buffer)<br/>(env: LLAMA_ARG_MMAP) |
 | `-dio, --direct-io, -ndio, --no-direct-io` | use DirectIO if available. Takes precedence over --mmap (default: enabled)<br/>(env: LLAMA_ARG_DIO) |
 | `--numa TYPE` | attempt optimizations that help on some NUMA systems<br/>- distribute: spread execution evenly over all nodes<br/>- isolate: only spawn threads on CPUs on the node that execution started on<br/>- numactl: use the CPU map provided by numactl<br/>if run without this previously, it is recommended to drop the system page cache before using this<br/>see https://github.com/ggml-org/llama.cpp/issues/1437<br/>(env: LLAMA_ARG_NUMA) |
 | `-dev, --device <dev1,dev2,..>` | comma-separated list of devices to use for offloading (none = don't offload)<br/>use --list-devices to see a list of available devices<br/>(env: LLAMA_ARG_DEVICE) |
@@ -257,7 +257,7 @@ Example usage of docker compose with environment variables:
 ```yml
 services:
   llamacpp-server:
-    image: ghcr.io/ggml-org/llama.cpp:server
+    image: ghcr.io/ggml-org/llama:server
     ports:
       - 8080:8080
     volumes:
@@ -327,10 +327,10 @@ You can consume the endpoints with Postman or NodeJS with axios library. You can
 ### Docker
 
 ```bash
-docker run -p 8080:8080 -v /path/to/models:/models ghcr.io/ggml-org/llama.cpp:server -m models/7B/ggml-model.gguf -c 512 --host 0.0.0.0 --port 8080
+docker run -p 8080:8080 -v /path/to/models:/models ghcr.io/ggml-org/llama:server -m models/7B/ggml-model.gguf -c 512 --host 0.0.0.0 --port 8080
 
 # or, with CUDA:
-docker run -p 8080:8080 -v /path/to/models:/models --gpus all ghcr.io/ggml-org/llama.cpp:server-cuda -m models/7B/ggml-model.gguf -c 512 --host 0.0.0.0 --port 8080 --n-gpu-layers 99
+docker run -p 8080:8080 -v /path/to/models:/models --gpus all ghcr.io/ggml-org/llama:server-cuda -m models/7B/ggml-model.gguf -c 512 --host 0.0.0.0 --port 8080 --n-gpu-layers 99
 ```
 
 ## Using with CURL
@@ -1105,6 +1105,370 @@ To know the `id` of the adapter, use GET `/lora-adapters`
 ]
 ```
 
+## Chronos-2 time-series forecasting
+
+The server can host the [Chronos-2](https://huggingface.co/amazon/chronos-2) probabilistic
+time-series foundation model alongside (or instead of) an LLM. It produces **quantile forecasts**
+for one or more target series, with optional past/future covariates and categorical features.
+
+**Starting the server with a Chronos-2 model:**
+
+```sh
+# Load at startup (CPU backend by default)
+./build/bin/llama-server --chronos-model /models/chronos-2.gguf
+
+# Pick a compute backend explicitly: cpu (default), auto, vulkan, cuda, rocm
+./build/bin/llama-server --chronos-model /models/chronos-2.gguf --chronos-backend vulkan
+```
+
+A model can also be loaded/swapped at runtime via `POST /v1/chronos/models/load` (below), and an
+interactive **forecast workbench** is available in the web UI at `/#/forecast` (load a model, paste or
+pick a sample series, run a forecast, and inspect the fan chart + quantile table).
+
+The full machine-readable contract is served at **`GET /openapi.json`** (tags `Forecasting` and
+`Chronos Models`). An interactive Swagger UI is available at **`GET /docs`**.
+
+#### Regenerating `/docs`
+
+The `/docs` route serves `tools/server/assets/docs.html`, a single self-contained file with
+`swagger-ui-bundle.js` and `swagger-ui.css` inlined (no CDN requests). To update the vendored
+Swagger UI to a newer version:
+
+```sh
+# 1. Find the latest version
+npm view swagger-ui-dist version
+
+# 2. Download and extract the new version (replace X.Y.Z)
+mkdir /tmp/swagger-update && cd /tmp/swagger-update
+npm pack swagger-ui-dist@X.Y.Z
+tar xzf swagger-ui-dist-X.Y.Z.tgz
+
+# 3. Rebuild docs.html (copy swagger-ui-bundle.js and swagger-ui.css into the
+#    inline slots in tools/server/assets/docs.html — update the version comment
+#    at the top of the file)
+
+# 4. Rebuild the server so the new asset is embedded
+cmake --build build-cpu --target llama-server -j$(nproc)
+```
+
+### POST `/v1/forecast`: Probabilistic time-series forecast
+
+Runs Chronos-2 over the request series and returns quantile forecasts. Forecasts are serialized per
+context (one at a time); a request received while another is running returns `503`.
+
+**Request fields:**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `horizon` | int | **yes** | Future steps to forecast, `1..1024`. |
+| `context_length` | int | no | Max past observations to use, `1..8192` (default `2048`). |
+| `cross_learning` | bool | no | Collapse all series into one group for cross-series attention (default `false`). |
+| `group_id` | int | no | Default group id for all series (per-series `group_id` overrides). |
+| `robust_scaling` | bool | no | Opt-in outlier robustness (default `false`). See below. |
+| `non_negative` | bool | no | Opt-in floor: clamp final forecast outputs at `0` (default `false`). See below. |
+| `quantile_levels` | float[] | no | Levels in `[0,1]` to return, at most **128**. Omit or `[]` ⇒ native 21 levels; others are interpolated. The output product `n_target_series × n_levels × horizon` is capped at 2,000,000 cells. |
+| `series` | object[] | **yes** | ≥1 series; at least one with `role: target`. |
+| `series[].id` | string | **yes** | Identifier; the matching forecast is returned under this id. |
+| `series[].role` | string | no | `target` (default), `past_covariate`, `future_covariate`. Aliases: `past`=past_covariate, `future`/`known_covariate`=future_covariate. |
+| `series[].dtype` | string | no | `numeric` (default) or `categorical` (string labels). |
+| `series[].values` | (num\|str\|null)[] | **yes** | Historical observations; `null` = missing/NaN. Strings for categorical series. |
+| `series[].future` | (num\|str\|null)[] | no | Known future values; **`future_covariate` only**. Length should equal `horizon` (a missing or short `future` is NaN-padded, not rejected). |
+| `series[].group_id` | int | no | Override group assignment for this series. |
+
+**Response:** `{ horizon, quantile_levels:[...], served_model, forecasts:[ { id, quantiles:{ "<level>":[H] }, mean:[H] } ], warnings?:[...] }`.
+One entry per `target` series. `quantiles` is keyed by the level formatted as `%.4g` (e.g. `"0.5"`),
+each an array of length `horizon`. Non-finite numbers are serialized as JSON `null`. `served_model` is `"base"` or `"collection:<collection_id>"` (see Collections section for details).
+
+**`warnings`** (string[], optional) is present **only when non-empty** and reports conditions that
+produce a technically-valid `200` the caller almost certainly wants to know about:
+
+- `"series '<id>': N non-finite forecast cells serialized as null (float32 overflow)"` — some output
+  quantile/mean cells overflowed float32 inside the engine and were serialized as `null` (the `null`
+  serialization itself is unchanged).
+- `"series '<id>' (<role>): no target shares its group; it has NO effect on the forecast (set
+  group_id or cross_learning)"` — a covariate was sent in a group with no target, so it is silently
+  ignored by group attention (see the covariate grouping note below).
+
+Requests that trigger neither condition return a response without the `warnings` key, byte-identical
+to previous releases.
+
+**Opt-in robustness flags** (both default `false`; **default off, so the output is byte-identical to today — enabling either flag changes the forecast and is not reference-parity-equivalent by design**):
+
+- **`robust_scaling`** — winsorize inputs before the engine, so a single extreme tick can't dominate
+  instance-normalization (e.g. one `1e12` among values in the 90s otherwise produces a ±50M forecast).
+  For each numeric series, compute the **median** and **MAD** (median absolute deviation) of the finite
+  observed values and clamp every finite value (past and future covariate) to
+
+  ```
+  [ median − K·(1.4826·MAD),  median + K·(1.4826·MAD) ],  K = 5
+  ```
+
+  The `1.4826` factor makes `MAD ≈ σ` for normal data, so this is a std-equivalent 5-sigma clamp.
+  Nulls/NaN (missing) are left untouched. If `MAD == 0` (≥50% identical values) it falls back to an
+  IQR clamp `[q25 − 3·IQR, q75 + 3·IQR]`; if the IQR is also 0 (flat/halted series) it clamps to a
+  tight `median ± max(1e-6, 0.01·|median|)` band. Categorical series are unaffected.
+
+  **Outlier-isolation gate:** winsorization is applied only when the out-of-band points are
+  *isolated*. After computing the bounds, the finite observed values strictly outside `[lo, hi]` are
+  counted; if that count exceeds `max(1, 5% of the finite observations)` the series is left
+  **untouched** (neither past nor future values are clamped) — more than 5% out-of-band means those
+  points are signal (a regime shift, event dummies, a sparse covariate), not bad ticks. A post-split
+  series whose new regime spans >5% of the window therefore now forecasts at the new level, and
+  sparse event covariates are no longer flattened by the tight-band fallback.
+
+  > **Residual limitations.** (a) A *very fresh* regime shift occupying ≤5% of the window (e.g. the
+  > last 1–2 bars after a break) is indistinguishable from an isolated outlier and **will still be
+  > clamped** toward the stale level. (b) Multiple bad ticks exceeding 5% of the window are treated
+  > as signal and will **NOT be tamed**. Enable `robust_scaling` only for *isolated* bad ticks;
+  > apply corporate-action adjustments upstream instead of relying on this flag. The default path
+  > (flag off) handles regime-shift scenarios correctly. See `docs/chronos-forecast-hardening.md`.
+
+- **`non_negative`** — for price-domain series that must not go negative. Clamps every final forecast
+  output (median + every quantile column + mean) to `max(value, 0)` **after** the isotonic sort, so the
+  non-decreasing order across quantile levels is preserved (flooring at 0 keeps monotonicity intact).
+
+**Status codes:** `200` OK · `400` invalid request · `404` unknown collection · `503` no model loaded **or** a forecast is already
+in progress · `500` internal error.
+
+**Univariate example:**
+
+```sh
+curl -s http://localhost:8080/v1/forecast \
+  -H "Content-Type: application/json" \
+  -d '{
+        "horizon": 12,
+        "quantile_levels": [0.1, 0.5, 0.9],
+        "series": [
+          {"id": "sales", "role": "target",
+           "values": [100, 110, 105, 120, 115, 130, 125, 140]}
+        ]
+      }'
+```
+
+Response shape (each array has `horizon` = 12 entries):
+
+```jsonc
+{
+  "horizon": 12,
+  "quantile_levels": [0.1, 0.5, 0.9],
+  "forecasts": [
+    {"id": "sales",
+     "quantiles": {"0.1": [/* 12 values */], "0.5": [/* 12 values */], "0.9": [/* 12 values */]},
+     "mean": [/* 12 values */]}
+  ]
+}
+```
+
+> **Covariates must share a group with the target to influence it.** A covariate informs a target only
+> through cross-series (group) attention, so the target and its covariates must be in the **same group**.
+> By default each series is its own group (no cross-series attention), so a covariate would have **no
+> effect**. Put them in one group by setting **`cross_learning: true`** (collapses all series into one
+> group) or by giving the target and covariate a matching **`group_id`**.
+
+> **Series in the same group must have equal-length `values` (one shared time axis).** Group attention
+> mixes series **at the same array index** — the arrays carry no timestamps, so *position is the time
+> axis*, and index `t` of the target and index `t` of a covariate are assumed to be the same moment.
+> Unequal lengths within a group are rejected with a `400` rather than auto-padded, because padding
+> would force the server to guess the alignment (is the shorter series missing *old* history or
+> *recent* observations?) and a wrong guess silently correlates misaligned time steps. Express gaps
+> explicitly with `null` (the missing-value path): if a covariate's history is **shorter** than the
+> target's, **front-pad it with `null`s** so both series end at the forecast origin — almost always
+> the correct alignment for observational data. Series in **different** groups never cross-attend and
+> may have different lengths. (Exception: the known-future `future` array is auto-NaN-padded/cropped
+> to `horizon`, because its alignment is unambiguous — index 0 is always the first forecast step.)
+
+**With a known future covariate** (e.g. a promotion flag known for the forecast window):
+
+```sh
+curl -s http://localhost:8080/v1/forecast \
+  -H "Content-Type: application/json" \
+  -d '{
+        "horizon": 3,
+        "cross_learning": true,
+        "series": [
+          {"id": "sales", "role": "target", "values": [100, 110, 105, 120, 115]},
+          {"id": "promo", "role": "future_covariate",
+           "values": [0, 0, 1, 0, 1], "future": [1, 0, 0]}
+        ]
+      }'
+```
+
+**Categorical covariate** (string labels; encoded server-side):
+
+```sh
+curl -s http://localhost:8080/v1/forecast \
+  -H "Content-Type: application/json" \
+  -d '{
+        "horizon": 2,
+        "cross_learning": true,
+        "series": [
+          {"id": "sales", "role": "target", "values": [100, 110, 105, 120]},
+          {"id": "weekday", "role": "future_covariate", "dtype": "categorical",
+           "values": ["Mon", "Tue", "Wed", "Thu"], "future": ["Fri", "Sat"]}
+        ]
+      }'
+```
+
+### POST `/v1/chronos/models/load`: Load a Chronos-2 model
+
+```sh
+curl -s http://localhost:8080/v1/chronos/models/load \
+  -H "Content-Type: application/json" \
+  -d '{"model": "/models/chronos-2.gguf"}'
+# → {"model_loaded": true, "model_path": "/models/chronos-2.gguf"}
+```
+
+The request body field is **`model`** (the GGUF path). The backend is the process-global one selected
+at startup via `--chronos-backend` (it is not switchable per request).
+**Status:** `200` loaded · `400` bad request · `409` a forecast is in progress · `500` load failed.
+
+### POST `/v1/chronos/models/unload`: Unload the current model
+
+```sh
+curl -s -X POST http://localhost:8080/v1/chronos/models/unload
+# → {"model_loaded": false}
+```
+
+**Status:** `200` · `503` busy (a forecast is in progress).
+
+### GET `/v1/chronos/models/status`: Model load status
+
+```sh
+curl -s http://localhost:8080/v1/chronos/models/status
+# → {"model_loaded": true, "model_path": "/models/chronos-2.gguf",
+#    "is_forecasting": false, "backend": "cpu"}
+```
+
+`backend` reports the compute backend the engine is configured to use.
+
+### Collections and fine-tuning (requires `--db-connection` + S3)
+
+The server supports Chronos-2 per-collection fine-tuning when started with `--db-connection` (PostgreSQL URI) and S3 credentials. This lets you upload time-series datasets and train a collection-specific model that is automatically served for forecasts targeting that collection.
+
+#### `POST /v1/collections`: Create a collection
+
+```sh
+curl -s http://localhost:8080/v1/collections \
+  -H "Content-Type: application/json" \
+  -d '{"name": "my-collection"}'
+# → {"collection_id": "col_<uuid>"}
+```
+
+#### `POST /v1/collections/{id}/datasets`: Upload a dataset
+
+Accepts JSONL where each line is one series: `{"id":"s1","values":[1,2,null,4],"covariates":[...]}`.
+
+- `null` values in target series are accepted and treated as missing observations; they are **NaN-masked out of the pinball loss** during training (zero contribution to the trainable-label count).
+- A series line carrying a top-level `role` key (the `/v1/forecast` flat format) is **rejected 400** — nest covariates in the `covariates` array instead.
+- Duplicate `id` values within one upload are **rejected 400**.
+
+Caps: body ≤ 64 MiB · ≤ 10 000 series · ≤ 5 M total points.
+
+#### `POST /v1/collections/{id}/train`: Start a fine-tuning job
+
+```sh
+curl -s http://localhost:8080/v1/collections/col_abc/train \
+  -H "Content-Type: application/json" \
+  -d '{"context_length": 64, "horizon": 16, "epochs": 10, "holdout_fraction": 0.1}'
+# → {"job_id": "job_<uuid>", "status": "queued", ...}
+```
+
+**Training parameters:**
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `context_length` | int | 64 | Past time steps used as context during training (1–8192). |
+| `horizon` | int | 16 | Future steps the model learns to predict (1–1024). |
+| `epochs` | int | 10 | Full passes over the dataset (1–1000). |
+| `holdout_fraction` | float | 0.1 | Temporal eval holdout `[0, 0.5]`. When > 0, the last `ceil(holdout_fraction × n_windows)` enumerated training windows are held out (not trained on) and used for `eval_loss`. 0 disables holdout. |
+| `lr` | float | 0.0005 | AdamW learning rate. **SUM-loss coupling note:** the optimization objective is a SUM pinball loss over quantiles × horizon × targets; gradient magnitude grows with horizon and the number of target series. With many targets or large horizons, reduce `lr` proportionally. Defaults were tuned at small batch shapes. |
+| `eps` | float | 0.01 | AdamW epsilon. |
+| `weight_decay` | float | 0.0 | AdamW weight decay. |
+| `max_grad_norm` | float | 1.0 | Global L2 gradient clip norm (0 = disabled). |
+| `seed` | int | — | Random seed for reproducibility. |
+| `cross_learning` | bool | false | When true, all series share one group for cross-series GroupSelfAttention. |
+| `dataset_ids` | string[] | all | Subset of dataset ids to train on. Omit to use all datasets. |
+
+Rejected params: `batch` (removed; batch size is determined by the engine).
+
+**Loss normalization note:** the optimization objective is the raw SUM pinball loss (not normalized). The reported `mean_loss_per_label` in epoch SSE events normalizes by the mean number of trainable labels per window — this is more comparable across datasets and configurations than the raw loss. Loss normalization of the objective itself is deferred to a later phase.
+
+**`train_loss` unit-change note:** as of this round `metrics.train_loss` (and the `train_loss` DB column) stores the per-label mean when available, falling back to the raw SUM-mean only when per-label counts are unavailable; older rows stored the raw SUM-mean and are not directly comparable.
+
+#### `GET /v1/collections/{id}/jobs/{job_id}/events`: SSE training progress
+
+Returns a Server-Sent Events stream. Reconnect with `?seq=<last_seen_seq>` to replay missed epoch events.
+
+**Event types:**
+
+- `epoch` — end of epoch. Always includes: `seq`, `epoch`, `total_epochs`, `mean_loss`, `total_windows`. Optional (present only when applicable): `mean_loss_per_label` (loss per trainable label — more comparable across configs); `eval_loss` (holdout loss per label, when `holdout_fraction > 0`).
+- `batch_done` — per-window progress (high-frequency; NOT replayed on reconnect). Includes: `seq`, `epoch`, `window`, `total_windows`, `loss`. Optional: `loss_per_label`.
+- `completed` / `failed` / `cancelled` — terminal.
+
+Fields `mean_loss_per_label`, `eval_loss`, `loss_per_label` are **omitted** from the JSON object when not applicable (holdout disabled, zero trainable labels, or window events for the epoch-only fields). Treat absence as "not available".
+
+#### `GET /v1/forecast` with `collection` field
+
+When `collection` is set, the forecast is routed to that collection's fine-tuned model (if ready) or falls back silently to the base model. The response always includes a `served_model` field:
+
+- `"base"` — globally-loaded Chronos-2 weights served (no trained model, S3 unavailable, or validation failure).
+- `"collection:<collection_id>"` — the fine-tuned model for that collection served the request.
+
+## Image generation (diffusion models)
+
+The server hosts diffusion image models (Stable Diffusion, FLUX, Qwen-Image, Krea-2, …) next to
+the LLM. Models are discovered from `--models-dir`; the web UI has an image screen at `/#/images`.
+
+| endpoint | purpose |
+|---|---|
+| `GET /v1/diffusion/models` | list image models, VAEs, text encoders and LoRA adapters (`?category=lora`), each with `status` and `capabilities` `{txt2img, edit, max_reference_images, lora}` |
+| `POST /v1/images/generations` | text to image (OpenAI-compatible); `lora: {name, scale}` merges one adapter on load |
+| `POST /v1/images/edits` | img2img / inpainting, or reference-conditioned generation for models whose `capabilities.edit` is true (`images[]` up to `max_reference_images`) |
+| `GET /v1/images/status` | progress of the running render |
+| `POST /v1/diffusion/models/load` / `unload` | swap the resident image model |
+| `POST /v1/diffusion/lora/load` / `unload` | merge or drop a resident adapter; image generation inherits it until replaced or unloaded. Load returns `reloaded: false` when the requested adapter and scale are already resident |
+| `POST /v1/diffusion/training/batches` / `GET` / `DELETE` `.../batches/{id}` | create, list/get, delete a Krea-2 LoRA training batch |
+| `POST /v1/diffusion/training/batches/{id}/items` | append image/caption items to a batch (repeatable, capped per call) |
+| `POST /v1/diffusion/training/jobs` | preprocess (`dry_run: true`) or start (`202`) a Krea-2 LoRA training job against a batch |
+| `GET /v1/diffusion/training/jobs` / `GET .../jobs/{id}` | list jobs / get one job's status, progress and checkpoints |
+| `GET /v1/diffusion/training/jobs/{id}/events` | SSE stream of preprocess/step/epoch/checkpoint/terminal events |
+| `POST /v1/diffusion/training/jobs/{id}/cancel` | cooperatively cancel a running job (checkpoints what it has learned) |
+
+Field-level details are in the served spec (`GET /openapi.json`, Swagger at `/docs`).
+
+### Krea-2
+
+Krea-2 Turbo (8 steps, no guidance) and Krea-2 Base (28 steps, `cfg_scale` 5.5) are served as
+`krea2-turbo-q8_0.gguf` and `krea2-base-q8_0.gguf`. Both take the same LoRA GGUFs
+(`scripts/convert-lora.py --arch krea2`), selected per request with `lora: {"name": ..., "scale": ...}`.
+With an in-context adapter (`lora_in_context: true` in the listing, e.g. `krea2-identity-edit-r64.gguf`)
+`POST /v1/images/edits` accepts 1–4 reference `images` plus `grounding_px`; the prompt encoder sees
+the references and the DiT conditions on them in-context, so identity and scene carry over.
+
+Krea-2 can also train its own LoRA adapters: build a batch of image/caption
+pairs, start a training job against it, and the finished GGUF is registered
+and loadable the same way as a bundled adapter. Only one training job runs
+at a time; while one runs, `/v1/images/generations`, `/v1/images/edits`,
+`/v1/videos/generations`, `/v1/videos/from-image`,
+`POST /v1/videos/models/load` and `POST /v1/diffusion/models/load` answer `503`
+(`code: "training_in_progress"`) naming it — and that list is exact. Both
+`models/load` routes are on it because a load IS the allocation: it pulls
+multiple GB into the VRAM the job's memory gate measured as free. The
+converse holds too: while a video render or a video model load is in flight,
+`POST /v1/diffusion/training/jobs` answers `409`
+(`code: "video_in_progress"`) naming what holds the GPU. In the default
+`cache_mode: "fused"` a job's `base_model` must be the resident checkpoint
+(those caches are built by its per-checkpoint `txtfusion` weights); naming
+another is a `400`. `cache_mode: "taps"` caches the pre-fusion encoder capture
+instead, which carries none of that per-checkpoint divergence, so any
+`base_model` is allowed — and the trainer runs the refiner inside its own graph,
+which is what `scope: "full"` (264 pairs, adding the text-fusion layers) needs.
+`"full"` also needs a CUDA training backend: the text-fusion backward has no CPU
+kernel. See
+[docs/krea2.md](../../docs/krea2.md) for the full guide — training flow,
+every refusal, checkpoint layout, measured CPU timings and what is still
+unverified — plus reference-image refusals, timings and licence notes.
+
 ## OpenAI-compatible API Endpoints
 
 ### GET `/v1/models`: OpenAI-compatible Model Info API
@@ -1147,7 +1511,7 @@ Given an input `prompt`, it returns the predicted completion. Streaming mode is 
 
 See [OpenAI Completions API documentation](https://platform.openai.com/docs/api-reference/completions).
 
-llama.cpp `/completion`-specific features such as `mirostat` are supported.
+llama `/completion`-specific features such as `mirostat` are supported.
 
 *Examples:*
 
@@ -1176,9 +1540,12 @@ Given a ChatML-formatted json description in `messages`, it returns the predicte
 
 If model supports multimodal, you can input the media file via `image_url` content part. We support both base64 and remote URL as input. See OAI documentation for more.
 
+Video (Qwen4 models with a vision projector; `/props` modalities then list `video`): send a list of frames, the server does not decode video files. Extract the frames first, for example `ffmpeg -i in.mp4 -vf fps=2 frame_%04d.png`, then send
+`{"type":"video_url","video_url":{"frames":[{"url":"data:image/png;base64,..."}, ...],"fps":2}}`. Frames take the same url forms as `image_url`, must share one size, 2 to 768 of them; `frame_indices` (optional, increasing, one per frame) sets the source frame numbers used for the timestamps (default 0..n-1). A `video_url` with an `url` (an mp4 link) is refused with 400.
+
 *Options:*
 
-See [OpenAI Chat Completions API documentation](https://platform.openai.com/docs/api-reference/chat). llama.cpp `/completion`-specific features such as `mirostat` are also supported.
+See [OpenAI Chat Completions API documentation](https://platform.openai.com/docs/api-reference/chat). llama `/completion`-specific features such as `mirostat` are also supported.
 
 The `response_format` parameter supports both plain JSON output (e.g. `{"type": "json_object"}`) and schema-constrained JSON (e.g. `{"type": "json_object", "schema": {"type": "string", "minLength": 10, "maxLength": 100}}` or `{"type": "json_schema", "schema": {"properties": { "name": { "title": "Name",  "type": "string" }, "date": { "title": "Date",  "type": "string" }, "participants": { "items": {"type: "string" }, "title": "Participants",  "type": "string" } } } }`), similar to other OpenAI-inspired API providers.
 
@@ -1582,7 +1949,7 @@ Listing all models in cache. The model metadata will also include a field to ind
   "data": [{
     "id": "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M",
     "in_cache": true,
-    "path": "/Users/REDACTED/Library/Caches/llama.cpp/ggml-org_gemma-3-4b-it-GGUF_gemma-3-4b-it-Q4_K_M.gguf",
+    "path": "/Users/REDACTED/Library/Caches/llama/ggml-org_gemma-3-4b-it-GGUF_gemma-3-4b-it-Q4_K_M.gguf",
     "status": {
       "value": "loaded",
       "args": ["llama-server", "-ctx", "4096"]
@@ -1715,7 +2082,7 @@ Run with bash:
 bash chat.sh
 ```
 
-Apart from error types supported by OAI, we also have custom types that are specific to functionalities of llama.cpp:
+Apart from error types supported by OAI, we also have custom types that are specific to functionalities of llama:
 
 **When /metrics or /slots endpoint is disabled**
 
@@ -1780,3 +2147,27 @@ You can use html formatting if needed.
   </body>
 </html>
 ```
+
+### Durable generated images
+
+Image generations and edits save PNG outputs and JSON manifests under the server cache's
+`images/<port>` directory. Set `--image-artifacts-dir PATH` (or
+`LLAMA_ARG_IMAGE_ARTIFACTS_DIR`) to select persistent storage. Each running server
+requires its own directory; a second writer reports retention failure and still returns
+newly generated pixels. Outputs are retained until removed by the operator. Existing
+browser-only outputs are not imported automatically.
+
+Generation responses include `id`, `artifacts`, and `retention`, plus an
+`X-Generation-Id` response header. SSE sends `{ "id": "img-...", "status": "pending" }`
+before sampling. `GET /v1/images/history` works without PostgreSQL, and
+`GET /v1/images/generations/:id` returns the saved manifest. Each artifact's relative
+`url` serves PNG bytes through the normal API authentication. URL-format responses use
+these HTTP URLs; if retention fails they fall back to image data URLs. Base64 responses
+continue to include pixels even when storage fails.
+
+After a restart, completed outputs remain available and interrupted generations are
+marked failed, preserving any images already saved. A generation failure before any PNG
+is produced reports failed retention with an explicit reason; a later sampling failure
+can still report retained artifacts for the images already saved. History returns at most 200 rows per
+page, with offsets up to 10000. Listing scans manifests while bounding the number of rows
+held in memory. Individual PNGs are limited to 128 MiB and manifests to 1 MiB.

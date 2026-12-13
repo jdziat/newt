@@ -181,6 +181,18 @@ struct cli_context {
         inputs.add_generation_prompt = true;
         inputs.enable_thinking       = chat_params.enable_thinking;
 
+        // --chat-template-kwargs: the server merges them into every request (server-common.cpp); the CLI used to drop them, so
+        // '{"enable_thinking":false}' or a reasoning_effort never reached the template. A boolean enable_thinking also sets the flag.
+        inputs.chat_template_kwargs = chat_params.chat_template_kwargs;
+        const auto kw_thinking = inputs.chat_template_kwargs.find("enable_thinking");
+        if (kw_thinking != inputs.chat_template_kwargs.end()) {
+            if (kw_thinking->second == "true") {
+                inputs.enable_thinking = true;
+            } else if (kw_thinking->second == "false") {
+                inputs.enable_thinking = false;
+            }
+        }
+
         // Apply chat template to the list of messages
         return common_chat_templates_apply(chat_params.tmpls.get(), inputs);
     }

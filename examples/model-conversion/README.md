@@ -4,7 +4,7 @@ HuggingFace PyTorch models to GGUF format.
 
 The motivation for having this is that the conversion process can often be an
 iterative process, where the original model is inspected, converted, updates
-made to llama.cpp, converted again, etc. Once the model has been converted it
+made to llama, converted again, etc. Once the model has been converted it
 needs to be verified against the original model, and then optionally quantified,
 and in some cases perplexity checked of the quantized model. And finally the
 model/models need to the ggml-org on Hugging Face. This tool/example tries to
@@ -13,7 +13,7 @@ help with this process.
 > 📝 **Note:** When adding a new model from an existing family, verify the
 > previous version passes logits verification first. Existing models can have
 > subtle numerical differences that don't affect generation quality but cause
-> logits mismatches. Identifying these upfront whether they exist in llama.cpp,
+> logits mismatches. Identifying these upfront whether they exist in llama,
 > the conversion script, or in an upstream implementation, can save significant
 > debugging time.
 
@@ -155,6 +155,71 @@ provides practically full quality with better computational efficiency.
 ```console
 (venv) $ make causal-quantize-qat-Q4_0
 ```
+
+
+## Vision Language Model (VLM) Conversion
+
+VLM models require two GGUF files: the text (language) model and a multimodal
+projector (`mmproj`) that handles image encoding. Both are extracted from the
+same HuggingFace checkpoint.
+
+### Download the original model
+```console
+$ huggingface-cli download FireRedTeam/FireRed-OCR --local-dir models/FireRed-OCR
+```
+
+Or using `git clone` (requires `git-lfs`):
+```console
+$ mkdir models && cd models
+$ git clone https://huggingface.co/FireRedTeam/FireRed-OCR
+$ cd FireRed-OCR
+$ git lfs install
+$ git lfs pull
+```
+
+### Set the VLM_MODEL_PATH
+```console
+export VLM_MODEL_PATH=~/path/to/FireRed-OCR
+```
+
+### Convert the text model
+```console
+(venv) $ python3 ../../convert_hf_to_gguf.py $VLM_MODEL_PATH \
+  --outfile data/FireRed-OCR-2B-F16.gguf \
+  --outtype f16
+```
+
+### Convert the multimodal projector (mmproj)
+```console
+(venv) $ python3 ../../convert_hf_to_gguf.py $VLM_MODEL_PATH \
+  --mmproj \
+  --outfile data/mmproj-FireRed-OCR-2B-F16.gguf \
+  --outtype f16
+```
+
+### Verify with inference
+```console
+$ ../../build/bin/llama-mtmd-cli \
+  -m data/FireRed-OCR-2B-F16.gguf \
+  --mmproj data/mmproj-FireRed-OCR-2B-F16.gguf \
+  --image test_image.jpg \
+  -p "Convert this document to Markdown." \
+  --temp 0 -n 2048
+```
+
+### Quantizing the text model
+The mmproj should generally be kept at F16/BF16 for quality. Quantize only the
+text model:
+```console
+(venv) $ make causal-quantize-Q8_0
+```
+
+### Notes on VLM conversion
+- The `--mmproj` flag extracts only the vision encoder and projector layers
+- Supported architectures include Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Gemma 3,
+  SmolVLM, Pixtral, InternVL, and fine-tunes based on these (e.g. FireRed-OCR)
+- See [tools/mtmd/README.md](../../tools/mtmd/README.md) for the full list of
+  supported multimodal models
 
 
 ## Embedding Language Model Conversion

@@ -22,6 +22,19 @@
 		limitToSingleRow?: boolean;
 		// For vision modality check
 		activeModelId?: string;
+		/**
+		 * WHICH EDGE THE THUMBNAILS SIT ON. The user's own uploads belong on the
+		 * right, under their right-aligned bubble; an artifact the assistant
+		 * rendered belongs on the left with the rest of its answer, or it floats
+		 * alone across a gap of dead column.
+		 */
+		align?: 'start' | 'end';
+		/** 'oldest-first' reads as a sequence of attempts; see attachment-display. */
+		order?: 'newest-first' | 'oldest-first';
+		/** Caption each image with its label, for a row of several that differ. */
+		showNames?: boolean;
+		/** A lone image sizes by width instead of by height. See the thumbnail. */
+		fillSingle?: boolean;
 	}
 
 	let {
@@ -36,10 +49,14 @@
 		imageHeight = 'h-24',
 		imageWidth = 'w-auto',
 		limitToSingleRow = false,
-		activeModelId
+		activeModelId,
+		align = 'end',
+		order = 'newest-first',
+		showNames = false,
+		fillSingle = false
 	}: Props = $props();
 
-	let displayItems = $derived(getAttachmentDisplayItems({ uploadedFiles, attachments }));
+	let displayItems = $derived(getAttachmentDisplayItems({ uploadedFiles, attachments, order }));
 
 	let canScrollLeft = $state(false);
 	let canScrollRight = $state(false);
@@ -183,7 +200,11 @@
 				</div>
 			{/if}
 		{:else}
-			<div class="flex flex-wrap items-start justify-end gap-3">
+			<div
+				class="flex flex-wrap items-start gap-3 {align === 'start'
+					? 'justify-start'
+					: 'justify-end'}"
+			>
 				{#each displayItems as item (item.id)}
 					{#if item.isImage && item.preview}
 						<ChatAttachmentThumbnailImage
@@ -196,6 +217,8 @@
 							height={imageHeight}
 							width={imageWidth}
 							{imageClass}
+							showName={showNames && displayItems.length > 1}
+							fill={fillSingle && displayItems.length === 1}
 							onClick={(event) => openPreview(item, event)}
 						/>
 					{:else}

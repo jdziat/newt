@@ -155,7 +155,7 @@ struct decode_embd_batch {
     }
 
     // M-RoPE for image
-    void set_position_mrope_2d(llama_pos pos_0, int nx, int ny, llama_seq_id seq_id) {
+    void set_position_mrope_2d(llama_pos pos_0, int nx, int ny, llama_seq_id seq_id, bool is_video = false) {
         GGML_ASSERT(n_pos_per_embd == 4);
         seq_id_0[0] = seq_id;
         for (int y = 0; y < ny; y++) {
@@ -164,7 +164,8 @@ struct decode_embd_batch {
                 pos[i                     ] = pos_0;
                 pos[i + batch.n_tokens    ] = pos_0 + y;
                 pos[i + batch.n_tokens * 2] = pos_0 + x;
-                pos[i + batch.n_tokens * 3] = 0; // last pos dim is unused
+                // the 4th dim is not used by the rotary embedding; the model reads the kind of placeholder it replaces from it (LLAMA_POS_KIND_*)
+                pos[i + batch.n_tokens * 3] = is_video ? LLAMA_POS_KIND_VIDEO : LLAMA_POS_KIND_IMAGE;
             }
         }
         for (int i = 0; i < batch.n_tokens; i++) {
@@ -260,7 +261,7 @@ int32_t mtmd_helper_decode_image_chunk(
             }
             const int nx = mtmd_image_tokens_get_nx(image_tokens);
             const int ny = mtmd_image_tokens_get_ny(image_tokens);
-            batch_embd.set_position_mrope_2d(n_past, nx, ny, seq_id);
+            batch_embd.set_position_mrope_2d(n_past, nx, ny, seq_id, mtmd_image_tokens_is_video(image_tokens));
         } else if (chunk_type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
             batch_embd.set_position_mrope_1d(n_past, seq_id);
         } else {
@@ -285,7 +286,13 @@ int32_t mtmd_helper_decode_image_chunk(
         int64_t t1 = ggml_time_ms();
         int32_t ret = llama_decode(lctx, batch_embd_view);
         if (ret != 0) {
-            LOG_ERR("failed to decode %s\n", name);
+            LOG_ERR("failed to decode %s batch %d/%d\n", name, i_batch+1, n_img_batches);
+            if (i_batch > 0) {
+                // roll back KV cache for previously decoded batches in this chunk
+                LOG_WRN("rolling back KV cache for %s: removing seq %d positions [%d, %d)\n",
+                    name, seq_id, (int)n_past, (int)(n_past + pos_offset));
+                llama_memory_seq_rm(llama_get_memory(lctx), seq_id, n_past, n_past + pos_offset);
+            }
             llama_set_causal_attn(lctx, true); // restore causal attn
             return ret;
         }

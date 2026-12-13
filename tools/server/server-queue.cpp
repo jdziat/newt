@@ -448,3 +448,12 @@ void server_response_reader::stop() {
         SRV_DBG("%s", "all tasks already finished, no need to cancel\n");
     }
 }
+
+void server_response_reader::reset() {
+    // Remove completed task IDs from the waiting list
+    queue_results.remove_waiting_task_ids(id_tasks);
+    id_tasks.clear();
+    states.clear();
+    received_count = 0;
+    cancelled = false;
+}

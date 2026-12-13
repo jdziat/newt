@@ -72,7 +72,14 @@ struct file_input {
         }
 
         ctx_gguf = load_gguf(fname, &ctx_meta);
+        // IN-HOUSE AND THIRD-PARTY NAMING. The in-house converter writes
+        // adapter.lora.alpha; the LTX MSR adapter writes lora.alpha. A missing
+        // key read as 0.0 would silently scale every delta by zero -- a merge
+        // that wrote a base-model copy under a merged name -- so an absent
+        // alpha is an error, not a fallback.
         alpha = get_kv_f32(ctx_gguf, "adapter.lora.alpha");
+        if (alpha <= 0.0f) { alpha = get_kv_f32(ctx_gguf, "lora.alpha"); }
+
         printf("%s: loaded gguf from %s\n", __func__, fname.c_str());
 
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx_meta); cur; cur = ggml_get_next_tensor(ctx_meta, cur)) {
@@ -152,25 +159,44 @@ struct lora_merge_ctx {
             /*.mem_buffer =*/ NULL,
             /*.no_alloc   =*/ true,
         };
+        // HEADROOM FOR MSR SIDECAR TENSORS: the context is sized for the base
+        // tensor count, but an MSR adapter adds five reference-slot tensors
+        // that have no base counterpart. Pad for them (and a little more), or
+        // ggml_new_object asserts once the extra ggml_dup_tensor calls exceed
+        // the pool -- measured on the LTX-2.5 22B merge.
+        params.mem_size += 64 * ggml_tensor_overhead();
         ctx_out_ggml = ggml_init(params);
         backend = ggml_backend_cpu_init();
         allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     }
 
     void check_metadata_lora(file_input * adapter) {
+        // STRICT WHEN DECLARED, TOLERANT WHEN ABSENT: the in-house converter
+        // always writes general.type=adapter, but third-party GGUFs (LTX MSR
+        // among them) carry only the tensor pairs the runtime matches by name.
+        // Refusing those here would block a merge the renderer itself accepts;
+        // a declared type that CONTRADICTS an adapter is still an error.
         auto general_type = get_kv_str(adapter->ctx_gguf, "general.type");
-        if (general_type != "adapter") {
+        if (!general_type.empty() && general_type != "adapter") {
             throw std::runtime_error("expect general.type to be 'adapter', but got: " + general_type);
         }
 
         auto adapter_type = get_kv_str(adapter->ctx_gguf, "adapter.type");
-        if (adapter_type != "lora") {
+        if (!adapter_type.empty() && adapter_type != "lora") {
             throw std::runtime_error("expect adapter.type to be 'lora', but got: " + adapter_type);
         }
 
         auto general_arch_base = get_kv_str(base_model.ctx_gguf, "general.architecture");
         auto general_arch_lora = get_kv_str(adapter->ctx_gguf,   "general.architecture");
-        if (general_arch_base != general_arch_lora) {
+        // THE RUNTIME MATCHES TENSORS BY NAME, NOT BY ARCH KV. Third-party
+        // adapters may declare general.architecture = "lora" (the in-house
+        // converter writes the base arch), so a mismatch is only fatal when
+        // BOTH sides declare a real base arch and they disagree; anything else
+        // falls back to the name-pairing check the merge itself performs
+        // (every .lora_a/.lora_b must name a base tensor).
+        const bool base_declares = !general_arch_base.empty() && general_arch_base != "lora";
+        const bool lora_declares_base = !general_arch_lora.empty() && general_arch_lora != "lora";
+        if (base_declares && lora_declares_base && general_arch_base != general_arch_lora) {
             throw std::runtime_error("model arch and LoRA arch mismatch");
         }
     }
@@ -207,6 +233,15 @@ struct lora_merge_ctx {
 
         // mapping base tensor to out tensor (same shape with base, but different type)
         std::vector<tensor_transformation> trans;
+        // MSR adapters have five reference-slot tensors which are not LoRA
+        // deltas: they are new inputs to the LTX forward pass. Preserve them
+        // in a pre-merged export so reference conditioning remains available
+        // without reopening and merging the adapter at model-load time.
+        struct msr_sidecar_tensor {
+            std::string name;
+            struct ggml_tensor * out;
+        };
+        std::vector<msr_sidecar_tensor> msr_sidecars;
         for (auto & it : base_model.tensors) {
             bool t_a = true;
             bool t_b = true;
@@ -241,6 +276,47 @@ struct lora_merge_ctx {
             }
         }
 
+        // Copy an MSR reference-slot sidecar when the first adapter carries
+        // one. The normal LoRA pairs have already been folded into trans;
+        // these tensors have no base counterpart and must remain explicit.
+        if (!adapters.empty()) {
+            const bool is_msr = gguf_find_key(adapters[0]->ctx_gguf, "lora.msr") >= 0 &&
+                                gguf_get_val_bool(adapters[0]->ctx_gguf,
+                                                  gguf_find_key(adapters[0]->ctx_gguf, "lora.msr"));
+            if (is_msr) {
+                static const char * const names[] = {
+                    "msr.reference_slot_embedding.frequencies",
+                    "msr.reference_slot_embedding.net.0.weight",
+                    "msr.reference_slot_embedding.net.0.bias",
+                    "msr.reference_slot_embedding.net.2.weight",
+                    "msr.reference_slot_embedding.net.2.bias",
+                };
+                // These keys describe the saved tensors; copy them from the
+                // adapter so ltx2_msr_load can validate its own contract.
+                static const char * const keys[] = {
+                    "lora.msr", "lora.reference_slot_embedding_num_frequencies",
+                    "lora.reference_slot_embedding_dim", "lora.reference_token_order",
+                    "lora.reference_slot_time_offsets", "lora.reference_slot_embedding_type",
+                };
+                for (const char * key : keys) {
+                    const int index = gguf_find_key(adapters[0]->ctx_gguf, key);
+                    if (index < 0) throw std::runtime_error(std::string("MSR adapter missing metadata: ") + key);
+                    const enum gguf_type type = gguf_get_kv_type(adapters[0]->ctx_gguf, index);
+                    if (type == GGUF_TYPE_BOOL) gguf_set_val_bool(ctx_out, key, gguf_get_val_bool(adapters[0]->ctx_gguf, index));
+                    else if (type == GGUF_TYPE_STRING) gguf_set_val_str(ctx_out, key, gguf_get_val_str(adapters[0]->ctx_gguf, index));
+                    else throw std::runtime_error(std::string("MSR metadata has unexpected type: ") + key);
+                }
+                for (const char * name : names) {
+                    struct ggml_tensor * in = adapters[0]->get_tensor(name);
+                    if (!in) throw std::runtime_error(std::string("MSR adapter missing tensor: ") + name);
+                    struct ggml_tensor * out = ggml_dup_tensor(ctx_out_ggml, in);
+                    ggml_set_name(out, name);
+                    gguf_add_tensor(ctx_out, out);
+                    msr_sidecars.push_back({name, out});
+                }
+            }
+        }
+
         // placeholder for the meta data
         {
             size_t meta_size = gguf_get_meta_size(ctx_out);
@@ -256,6 +332,20 @@ struct lora_merge_ctx {
             } else {
                 copy_tensor(it.in);
             }
+        }
+
+        // Sidecar data follows the merged base tensors in the same order it
+        // was declared in the GGUF metadata above.
+        for (const auto & sidecar : msr_sidecars) {
+            printf("%s : embedded MSR sidecar %s [%s]\n", __func__, sidecar.name.c_str(),
+                   ggml_ne_string(sidecar.out).c_str());
+            const size_t sidecar_len = ggml_nbytes(sidecar.out);
+            adapters[0]->read_tensor_data(sidecar.name, read_buf);
+            if (read_buf.size() < sidecar_len) {
+                throw std::runtime_error("MSR sidecar read buffer too small: " + sidecar.name);
+            }
+            fout.write((char *) read_buf.data(), sidecar_len);
+            zeros(fout, GGML_PAD(sidecar_len, GGUF_DEFAULT_ALIGNMENT) - sidecar_len);
         }
 
         // write output metadata

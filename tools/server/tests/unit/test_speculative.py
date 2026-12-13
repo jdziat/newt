@@ -129,3 +129,15 @@ def test_multi_requests_parallel(n_slots: int, n_requests: int):
     for res in results:
         assert res.status_code == 200
         assert match_regex("(wise|kind|owl|answer)+", res.body["content"])
+
+
+def test_bare_draft_model_does_not_enable_speculation():
+    # A bare --model-draft (no --spec-type) must NOT turn on speculation: main hard-disables it and production
+    # host_vars set model-draft without having exercised draft speculation.
+    global server
+    server.server_slots = True
+    server.start()
+    res = server.make_request("GET", "/slots")
+    assert res.status_code == 200
+    assert len(res.body) >= 1
+    assert all(slot["speculative"] is False for slot in res.body)

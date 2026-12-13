@@ -229,6 +229,10 @@ int main(int raw_argc, char ** raw_argv) {
                 fprintf(stderr, "Error: -m or --model specified multiple times.\n");
                 return 1;
             }
+            if (iarg + 1 >= argc) {
+                fprintf(stderr, "Error: %s requires an argument.\n", argv[iarg].c_str());
+                return 1;
+            }
             model_path = argv[++iarg].c_str();
             model_path_set = true;
         }
@@ -246,12 +250,20 @@ int main(int raw_argc, char ** raw_argv) {
                 fprintf(stderr, "Error: -p or --prompt specified multiple times.\n");
                 return 1;
             }
+            if (iarg + 1 >= argc) {
+                fprintf(stderr, "Error: %s requires an argument.\n", argv[iarg].c_str());
+                return 1;
+            }
             prompt_arg = argv[++iarg].c_str();
             prompt_set = true;
         }
         else if (arg == "-f" || arg == "--file") {
             if (prompt_path_set) {
                 fprintf(stderr, "Error: -f or --file specified multiple times.\n");
+                return 1;
+            }
+            if (iarg + 1 >= argc) {
+                fprintf(stderr, "Error: %s requires an argument.\n", argv[iarg].c_str());
                 return 1;
             }
             prompt_path = argv[++iarg].c_str();

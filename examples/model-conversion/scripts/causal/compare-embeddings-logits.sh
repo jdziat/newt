@@ -5,8 +5,8 @@ set -e
 MODEL_PATH="${1:-"$MODEL_PATH"}"
 MODEL_NAME="${2:-$(basename "$MODEL_PATH")}"
 
-CONVERTED_MODEL_PATH="${1:-"$CONVERTED_MODEL"}"
-CONVERTED_MODEL_NAME="${2:-$(basename "$CONVERTED_MODEL_PATH" ".gguf")}"
+CONVERTED_MODEL_PATH="${CONVERTED_MODEL_PATH:-"$CONVERTED_MODEL"}"
+CONVERTED_MODEL_NAME="${CONVERTED_MODEL_NAME:-$(basename "$CONVERTED_MODEL_PATH" ".gguf")}"
 
 if [ -t 0 ]; then
     CPP_EMBEDDINGS="data/llamacpp-${CONVERTED_MODEL_NAME}-embeddings.bin"
@@ -43,4 +43,3 @@ python scripts/utils/semantic_check.py --model-path $MODEL_PATH \
     --cpp-embeddings $CPP_EMBEDDINGS \
     --prompt "Hello world today" \
     --causal
-

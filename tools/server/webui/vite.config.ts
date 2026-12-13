@@ -27,9 +27,9 @@ const MAX_ASSET_SIZE = 32000;
 /** public/index.html.gz minified flag */
 const ENABLE_JS_MINIFICATION = true;
 
-function llamaCppBuildPlugin() {
+function llamaBuildPlugin() {
 	return {
-		name: 'llamacpp:build',
+		name: 'llama:build',
 		apply: 'build' as const,
 		closeBundle() {
 			// Ensure the SvelteKit adapter has finished writing to ../public
@@ -105,7 +105,7 @@ export default defineConfig({
 			}
 		}
 	},
-	plugins: [tailwindcss(), sveltekit(), devtoolsJson(), llamaCppBuildPlugin()],
+	plugins: [tailwindcss(), sveltekit(), devtoolsJson(), llamaBuildPlugin()],
 	test: {
 		projects: [
 			{
@@ -116,7 +116,7 @@ export default defineConfig({
 					browser: {
 						enabled: true,
 						provider: 'playwright',
-						instances: [{ browser: 'chromium' }]
+						instances: [{ browser: 'chromium', headless: true }]
 					},
 					include: ['tests/client/**/*.svelte.{test,spec}.{js,ts}'],
 					setupFiles: ['./vitest-setup-client.ts']

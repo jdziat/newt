@@ -130,8 +130,30 @@ int main(int argc, char ** argv) {
 
     int n_past = inp.size() - 1;
 
-    // init the speculator
-    const auto & params_spec = params.speculative;
+    // Mutable copy so adaptive draft-n can rewrite params_spec.n_max each iter.
+    auto params_spec = params.speculative;
+
+    // Adaptive draft-n: adjust n_max in [4, 24] based on rolling accept rate.
+    // If accept-rate is high, longer drafts pay off (geometric expected
+    // accepts grows as 1/(1-p)); if low, shorter drafts waste less compute on
+    // tokens the target rejects.  Disabled when LLAMA_NO_ADAPTIVE_DRAFT=1
+    // for A/B comparisons.
+    const bool adaptive_draft   = (getenv("LLAMA_NO_ADAPTIVE_DRAFT") == nullptr);
+    const int  adaptive_n_min   = std::max(2, params_spec.n_min);
+    const int  adaptive_n_max   = std::max(adaptive_n_min, params_spec.n_max);
+    // Recompute every N iterations.  Smaller windows react faster but are
+    // jittery; larger windows are stable but slow to adapt at category
+    // transitions.  16 hits ~3-5 adaptations per 256-token generation.
+    const int  adaptive_window  = 16;
+    int        adaptive_iter    = 0;
+    int        roll_drafted     = 0;
+    int        roll_accepted    = 0;
+    if (adaptive_draft) {
+        // Start at a middle value; the loop will adapt within ~adaptive_window iters.
+        params_spec.n_max = std::min(adaptive_n_max, std::max(adaptive_n_min, 8));
+        LOG_INF("adaptive draft-n enabled: range=[%d, %d], starting n_max=%d, window=%d iters\n",
+                adaptive_n_min, adaptive_n_max, params_spec.n_max, adaptive_window);
+    }
 
     struct common_speculative * spec = common_speculative_init(params.speculative, ctx_tgt);
 
@@ -192,6 +214,32 @@ int main(int argc, char ** argv) {
         n_drafted += draft.size(); // note: we ignore the discarded small drafts
         n_accept  += ids.size() - 1;
         n_predict += ids.size();
+
+        // Adaptive draft-n: EMA of accept rate, recompute n_max every N iters.
+        // EMA (vs reset-every-window) damps single-iter spikes — single
+        // 0% or 100% accept iter doesn't tip the policy.
+        if (adaptive_draft) {
+            roll_drafted  += (int) draft.size();
+            roll_accepted += (int) ids.size() - 1;
+            if (++adaptive_iter % adaptive_window == 0) {
+                const float p_window = (roll_drafted > 0) ? (float) roll_accepted / (float) roll_drafted : 0.5f;
+                static float p_ema = -1.0f;  // sentinel: first observation = full weight
+                p_ema = (p_ema < 0.0f) ? p_window : (0.6f * p_ema + 0.4f * p_window);
+                int new_n;
+                if      (p_ema < 0.30f) { new_n = 4;  }
+                else if (p_ema < 0.50f) { new_n = 8;  }
+                else if (p_ema < 0.70f) { new_n = 16; }
+                else                    { new_n = 24; }
+                new_n = std::min(adaptive_n_max, std::max(adaptive_n_min, new_n));
+                if (new_n != params_spec.n_max) {
+                    LOG_DBG("adaptive draft-n: p_window=%.2f p_ema=%.2f, n_max %d -> %d\n",
+                            p_window, p_ema, params_spec.n_max, new_n);
+                    params_spec.n_max = new_n;
+                }
+                roll_drafted  = 0;
+                roll_accepted = 0;
+            }
+        }
 
         // process the accepted tokens and update contexts
         //

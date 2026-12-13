@@ -7,78 +7,116 @@
  * We encourage human contributors to ensure the quality and reliability of the codebase.
  */
 
+// Gemma-4's vision tower: SigLIP-shaped blocks with Gemma sandwich norms, two
+// learned position tables (x and y) instead of one 1D table, 2D RoPE per layer,
+// average pooling by n_merge, then one projection into the LLM's embedding
+// space. Ported from upstream llama.cpp's tools/mtmd/models/gemma4v.cpp.
+struct clip_graph_gemma4a : clip_graph {
+    clip_graph_gemma4a(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
+    ggml_cgraph * build() override;
+};
+
+struct clip_graph_gemma4v : clip_graph {
+    clip_graph_gemma4v(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
+    ggml_cgraph * build() override;
+};
+
+struct clip_graph_gemma4uv : clip_graph {
+    clip_graph_gemma4uv(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
+    ggml_cgraph * build() override;
+};
+
 struct clip_graph_siglip : clip_graph {
-    clip_graph_siglip(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_siglip(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_pixtral : clip_graph {
-    clip_graph_pixtral(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_pixtral(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_qwen2vl : clip_graph {
-    clip_graph_qwen2vl(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_qwen2vl(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
+    ggml_cgraph * build() override;
+};
+
+struct clip_graph_dots_ocr : clip_graph {
+    clip_graph_dots_ocr(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_qwen3vl : clip_graph {
-    clip_graph_qwen3vl(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_qwen3vl(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_youtuvl : clip_graph {
-    clip_graph_youtuvl(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_youtuvl(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_minicpmv : clip_graph {
-    clip_graph_minicpmv(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_minicpmv(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_internvl : clip_graph {
-    clip_graph_internvl(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_internvl(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_llama4 : clip_graph {
-    clip_graph_llama4(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_llama4(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_kimivl : clip_graph {
-    clip_graph_kimivl(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_kimivl(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
+    ggml_cgraph * build() override;
+};
+
+struct clip_graph_paddleocr : clip_graph {
+    clip_graph_paddleocr(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_cogvlm : clip_graph {
-    clip_graph_cogvlm(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_cogvlm(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_llava : clip_graph {
-    clip_graph_llava(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_llava(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_whisper_enc : clip_graph {
-    clip_graph_whisper_enc(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_whisper_enc(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_conformer : clip_graph {
-    clip_graph_conformer(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_conformer(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
+struct clip_graph_gemma4ua : clip_graph {
+    clip_graph_gemma4ua(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
+    ggml_cgraph * build() override;
+};
 struct clip_graph_glm4v : clip_graph {
-    clip_graph_glm4v(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_glm4v(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
+    ggml_cgraph * build() override;
+};
+
+struct clip_graph_glm_ocr : clip_graph {
+    clip_graph_glm_ocr(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 };
 
 struct clip_graph_mobilenetv5 : clip_graph {
-    clip_graph_mobilenetv5(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_mobilenetv5(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
     ggml_cgraph * build() override;
 
     ggml_tensor * rms_norm_2d(
@@ -108,4 +146,16 @@ struct clip_graph_mobilenetv5 : clip_graph {
     ggml_tensor * build_mobilenet_attn(
         ggml_tensor * inp,
         const mobilenetv5_block & block);
+};
+
+struct clip_graph_kimik25 : clip_graph {
+    clip_graph_kimik25(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
+    ggml_cgraph * build() override;
+
+    ggml_tensor * resize_position_embeddings_3d(uint32_t interpolation_mode);
+};
+
+struct clip_graph_deepseek_ocr : clip_graph {
+    clip_graph_deepseek_ocr(clip_ctx * ctx, const clip_image_f32 & img, bool training = false) : clip_graph(ctx, img, training) {}
+    ggml_cgraph * build() override;
 };

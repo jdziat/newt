@@ -560,7 +560,7 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
             uuid[12], uuid[13], uuid[14], uuid[15]);
 
         if (hash_params.manifest_is_usable) {
-            hash_manifest_result_t verify_result = manifest_verify(hash_params.manifest_file, HASH_TYPE_SHA256_STR, string_buffer, fname);
+            hash_manifest_result_t verify_result = manifest_verify(hash_params.manifest_file, HASH_TYPE_UUID_STR, string_buffer, fname);
 
             switch (verify_result) {
                 case HASH_MANIFEST_NOT_FOUND:

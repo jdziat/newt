@@ -52,6 +52,27 @@ class ServerStore {
 		return this.role === ServerRole.MODEL;
 	}
 
+	get hasImageGeneration(): boolean {
+		return this.props?.capabilities?.images ?? false;
+	}
+
+	get hasVideoGeneration(): boolean {
+		return this.props?.capabilities?.videos ?? false;
+	}
+
+	// Older servers have only capabilities; preserve their explicit restrictions.
+	get supportsImageWorkspace(): boolean {
+		return this.props?.workspace_support?.images ?? this.hasImageGeneration;
+	}
+
+	get supportsVideoWorkspace(): boolean {
+		return this.props?.workspace_support?.videos ?? this.hasVideoGeneration;
+	}
+
+	get hasLoraSupport(): boolean {
+		return this.props?.capabilities?.lora ?? false;
+	}
+
 	// ─────────────────────────────────────────────────────────────────────────────
 	// Data Handling
 	// ─────────────────────────────────────────────────────────────────────────────
@@ -121,10 +142,12 @@ class ServerStore {
 
 	private detectRole(props: ApiLlamaCppServerProps): void {
 		const newRole = props?.role === ServerRole.ROUTER ? ServerRole.ROUTER : ServerRole.MODEL;
-		if (this.role !== newRole) {
-			this.role = newRole;
-			console.info(`Server running in ${newRole === ServerRole.ROUTER ? 'ROUTER' : 'MODEL'} mode`);
-		}
+		// P3-4. This logged on 100% of page loads, because `this.role` starts
+		// undefined and the first /props response therefore always differs. The
+		// server's mode is not news, it is not actionable, and a console that is
+		// noisy on a healthy boot is a console nobody reads when something breaks.
+		// The value is still on the store for anything that needs it.
+		this.role = newRole;
 	}
 }
 
@@ -138,3 +161,9 @@ export const defaultParams = () => serverStore.defaultParams;
 export const contextSize = () => serverStore.contextSize;
 export const isRouterMode = () => serverStore.isRouterMode;
 export const isModelMode = () => serverStore.isModelMode;
+export const hasImageGeneration = () => serverStore.hasImageGeneration;
+export const hasVideoGeneration = () => serverStore.hasVideoGeneration;
+export const hasLoraSupport = () => serverStore.hasLoraSupport;
+
+export const supportsImageWorkspace = () => serverStore.supportsImageWorkspace;
+export const supportsVideoWorkspace = () => serverStore.supportsVideoWorkspace;

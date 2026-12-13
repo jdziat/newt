@@ -107,6 +107,18 @@ bool lora_should_clear_cache(
 
 std::map<int, float> parse_lora_request(const json & data);
 
+// Parsed lora entry supporting both ID-based and path-based loading
+struct parsed_lora_entry {
+    int         id    = -1;     // existing adapter by index (-1 = not set)
+    std::string path;           // new adapter by file path (empty = not set)
+    float       scale = 1.0f;
+};
+
+// Parse lora request supporting both formats:
+//   [{"id": 0, "scale": 1.5}]           — adjust scale of existing adapter
+//   [{"path": "/path/to.gguf", "scale": 1.0}] — load new adapter by path
+std::vector<parsed_lora_entry> parse_lora_request_ext(const json & data);
+
 bool are_lora_equal(
         const std::vector<common_adapter_lora_info> & l1,
         const std::vector<common_adapter_lora_info> & l2);
@@ -124,6 +136,7 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
  */
 struct server_tokens {
     bool has_mtmd = false;
+    llama_pos pos_base = 0; // position offset for embedding prefix
 
 private: // disallow accessing these members directly, risking out-of-sync
 
@@ -248,6 +261,18 @@ size_t validate_utf8(const std::string& text);
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 server_tokens process_mtmd_prompt(mtmd_context * mctx, std::string prompt, std::vector<raw_buffer> files);
 
+// A video clip in a request is a list of encoded frames (PNG / JPEG / ...) plus the timing the prompt needs. It travels to process_mtmd_prompt as ONE entry of the
+// media list (one marker, one clip) inside a small envelope, so the file list of the request keeps its type:
+//   "SALVID01" | u32 n_frames | f32 fps | u32 n_indices (0 or n_frames) | i64 indices[n_indices] | { u64 size | bytes } * n_frames       (little endian)
+struct server_video {
+    std::vector<raw_buffer> frames;
+    float fps = 0.0f;
+    std::vector<int64_t> frame_indices;   // empty: frame k is frame k
+};
+raw_buffer server_video_pack(const std::vector<raw_buffer> & frames, float fps, const std::vector<int64_t> & frame_indices);
+// false when `buf` is not an envelope or is truncated / inconsistent (nothing is read past its end)
+bool server_video_unpack(const raw_buffer & buf, server_video & out);
+
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
  * this supports these cases:
@@ -283,7 +308,16 @@ struct server_chat_params {
     bool allow_audio;
     bool enable_thinking = true;
     std::string media_path;
+    bool allow_video = false;   // a `video_url` / `video` content part (a list of frames and the frame rate; mtmd_support_video)
+    // per-architecture serving policy (server_arch_chat_policy): deepseek4 GGUFs carry either the old simple chat template (no tools, no DSML: tools are
+    // refused) or the DSML one (tools rendered and parsed); both render `enable_thinking` only when it is a template variable
+    bool refuse_tools                = false;   // tools / tool_choice / tool messages are refused with a clear 400 instead of reaching the template
+    bool refuse_forced_tool_choice   = false;   // tool_choice "required" / a named function is refused with a 400 (the tool format has no grammar to enforce it)
+    bool explicit_enable_thinking    = false;   // the request always carries `enable_thinking` into the template (its value, else the server default above)
 };
+
+// Sets the per-architecture fields of `opt` from the GGUF `general.architecture` string; every other architecture is left exactly as it was.
+void server_arch_chat_policy(const std::string & arch, server_chat_params & opt);
 
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);

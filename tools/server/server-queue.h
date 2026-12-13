@@ -194,4 +194,8 @@ struct server_response_reader {
     batch_response wait_for_all(const std::function<bool()> & should_stop);
 
     void stop();
+
+    // Reset the reader so post_task()/post_tasks() can be called again.
+    // Use between sequential operations on the same reader.
+    void reset();
 };

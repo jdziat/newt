@@ -12,7 +12,7 @@ def calculate_nmse(reference, test):
     ref_var = np.var(reference)
     if ref_var == 0:
         nmse = float('inf') if mse > 0 else 0.0
-        return mse, mse, ref_var
+        return nmse, mse, ref_var
 
     nmse = mse / ref_var
 
@@ -78,7 +78,7 @@ def main():
 
     print(f"Model name: {model_name}")
     print(f"PyTorch logits file: {pytorch_file}")
-    print(f"llama.cpp logits file: {llamacpp_file}")
+    print(f"llama logits file: {llamacpp_file}")
 
     reference_file = pytorch_file
     test_file = llamacpp_file

@@ -6,7 +6,7 @@
 
 The `rpc-server` allows exposing `ggml` devices on a remote host.
 The RPC backend communicates with one or several instances of `rpc-server` and offloads computations to them.
-This can be used for distributed LLM inference with `llama.cpp` in the following way:
+This can be used for distributed LLM inference with `llama` in the following way:
 
 ```mermaid
 flowchart TD
@@ -73,15 +73,26 @@ $ bin/rpc-server --device CUDA0 -p 50052
 
 ### Main host
 
-On the main host build `llama.cpp` with the backends for the local devices and add `-DGGML_RPC=ON` to the build options.
+On the main host build `llama` with the backends for the local devices and add `-DGGML_RPC=ON` to the build options.
 Finally, when running `llama-cli` or `llama-server`, use the `--rpc` option to specify the host and port of each `rpc-server`:
 
 ```bash
 $ llama-cli -hf ggml-org/gemma-3-1b-it-GGUF -ngl 99 --rpc 192.168.88.10:50052,192.168.88.11:50052
 ```
 
-By default, llama.cpp distributes model weights and the KV cache across all available devices -- both local and remote -- in proportion to each device's available memory.
+By default, llama distributes model weights and the KV cache across all available devices -- both local and remote -- in proportion to each device's available memory.
 You can override this behavior with the `--tensor-split` option and set custom proportions when splitting tensor data across devices.
+
+### Mixed builds
+
+Every `rpc-server` host must run the same build (same commit) as the main host. Graph ops are sent as numeric ids, so a
+server built before an op was added cannot run it. The protocol minor version (now 3.7) is bumped when ops are added: a
+main host newer than its server refuses to connect ("RPC server version mismatch"), and a server rejects any op id it
+does not know with an error instead of computing wrong output.
+
+GLM-5.3 (glm-dsa) graphs use the fused `MHC_PRE` / `MHC_POST` ops. They have CPU and Vulkan kernels but no CUDA/HIP kernel
+yet, so when any worker is a CUDA or HIP host, set `LLAMA_GLM_MHC_FUSED=0` on the main host (and the workers) to use
+the unfused graph.
 
 ### Local cache
 
@@ -93,7 +104,7 @@ To enable the cache, use the `-c` option:
 $ bin/rpc-server -c
 ```
 
-By default, the cache is stored in the `$HOME/.cache/llama.cpp/rpc` directory and can be controlled via the `LLAMA_CACHE` environment variable.
+By default, the cache is stored in the `$HOME/.cache/llama/rpc` directory and can be controlled via the `LLAMA_CACHE` environment variable.
 
 ### Troubleshooting
 

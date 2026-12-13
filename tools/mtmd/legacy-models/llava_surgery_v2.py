@@ -94,7 +94,7 @@ def clean_vision_tower_from_checkpoint(checkpoint_path):
         for name in clip_tensors:
             del checkpoint[name]
 
-        checkpoint_path = checkpoint_path
+        save_model(checkpoint, checkpoint_path, file_type)
         return True
     return False
 

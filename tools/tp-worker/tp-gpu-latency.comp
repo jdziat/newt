@@ -1,0 +1,84 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+// Stage-1 microbenchmark shader: GPU publish -> CPU helper -> GPU wait round trip through host-visible memory.
+// Every spin is bounded: on timeout the shader records an error code and leaves, so a lost peer cannot hang the GPU.
+layout(local_size_x = 256) in;
+#ifndef LOADRES
+#define LOADRES sh.res_seq
+#endif
+
+layout(std430, binding = 0) coherent volatile buffer Shared {
+    uint  pub_seq;      // GPU -> CPU: published sequence number
+    uint  pad0[15];
+    uint  res_seq;      // CPU -> GPU: result sequence number
+    uint  pad1[15];
+    uint  err;          // GPU error code: 0 ok, 1 wait timeout
+    uint  mismatches;   // GPU-side data mismatches (stale/garbled result)
+    uint  waits;        // spin iterations accumulated (diagnostic)
+    uint  pad2[13];
+} sh;
+
+layout(std430, binding = 1) coherent buffer Payload {
+    vec4 data[];        // [0,n/4) stage (GPU -> CPU), [n/4,n/2) result (CPU -> GPU)
+} pl;
+
+layout(push_constant) uniform PC {
+    uint phase;   // 0 publish only, 1 wait only, 2 loop of K publish+wait
+    uint it0;     // first sequence number
+    uint K;
+    uint n;       // floats per payload
+    uint cap;     // spin cap
+} pc;
+
+shared uint s_ok;
+
+void publish(uint it) {
+    for (uint j = gl_LocalInvocationID.x; j < pc.n / 4u; j += 256u) {
+        float b = float(it + 4u * j);
+        pl.data[j] = vec4(b, b + 1.0, b + 2.0, b + 3.0);
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        atomicExchange(sh.pub_seq, it);
+    }
+}
+
+void waitapply(uint it) {
+    if (gl_LocalInvocationID.x == 0u) {
+        uint ok = 0u;
+        uint spins = 0u; uint last = 0u;
+        for (uint s = 0u; s < pc.cap; ++s) {
+            uint v = LOADRES; if (v == it) { ok = 1u; spins = s; break; }
+            last = v;
+        }
+        if (ok == 0u) { atomicMax(sh.err, 1u); spins = pc.cap; sh.pad2[0] = last; sh.pad2[1] = it; }
+        atomicAdd(sh.waits, spins);
+        s_ok = ok;
+    }
+    barrier();
+    memoryBarrierBuffer();
+    if (s_ok != 0u) {
+        uint bad = 0u;
+        for (uint j = gl_LocalInvocationID.x; j < pc.n / 4u; j += 256u) {
+            float b = float(it + 4u * j);
+            vec4 e = 2.0 * vec4(b, b + 1.0, b + 2.0, b + 3.0);
+            vec4 g = pl.data[pc.n / 4u + j];
+            if (g != e) bad++;
+        }
+        if (bad != 0u) atomicAdd(sh.mismatches, bad);
+    }
+    barrier();
+}
+
+void main() {
+    if (pc.phase == 0u) { publish(pc.it0); }
+    else if (pc.phase == 1u) { waitapply(pc.it0); }
+    else {
+        for (uint k = 0u; k < pc.K; ++k) {
+            publish(pc.it0 + k);
+            waitapply(pc.it0 + k);
+            if (s_ok == 0u) break;
+        }
+    }
+}
