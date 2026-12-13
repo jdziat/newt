@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cassert>
 #include <vector>
 
@@ -255,6 +256,61 @@ int main(int /*argc*/, const char ** /*argv*/) {
             GGML_ASSERT(diff / sum0 < 0.0001f);
             GGML_ASSERT(diff / sum1 < 0.0001f);
         }
+    }
+
+    // Llama Task 16F: the result of ROPE must not depend on where dst sits relative to src. The CPU kernel's pair rotation runs in a loop the
+    // compiler versions on a runtime overlap check (ROPE may run in place); the vector and the scalar copy used to fuse different products, so a
+    // dst placed right after its src (as ggml-alloc does when it packs tensors) differed by an ulp from a dst far away. Place dst at several gaps
+    // behind / in front of src (and in place) and compare every result bit for bit with the far placement (NORMAL and NEOX, YaRN on and off).
+    {
+        int n_bad = 0, n_cases = 0;
+        for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX }) {
+            for (int64_t n_dims : { 12, 64, 128 }) {
+                for (float ext : { 0.0f, 1.0f }) {
+                    const int64_t ne[4] = { n_dims, 1, 1, 1 };   // one row: the case of a one-token, one-head RoPE (a KV tail) that ggml-alloc packed next to its source
+                    const long    nb    = (long) (ne[0] * ne[1] * ne[2]) * (long) sizeof(float);
+                    struct ggml_tensor * ref_in = get_random_tensor_f32(ctx0, 3, ne, -2.0f, 2.0f);
+                    std::vector<int32_t> pos((size_t) ne[2]);
+                    for (int i = 0; i < ne[2]; ++i) {
+                        pos[(size_t) i] = 37 * i + 5;
+                    }
+                    std::vector<float> ref;
+                    // dst = src + nb + gap: right behind src for gap >= 0, right in front of it (dst ends gap - nb - ... bytes before src) for gap <= -2 nb;
+                    // never overlapping. The first one (far away) is the reference; -1: in place
+                    for (long gap : { 1L << 20, 0L, 4L, 16L, 32L, 48L, 64L, -2 * nb, -2 * nb - 16, -2 * nb - 48, -1L }) {
+                        const bool in_place = gap == -1;
+                        ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+                        ggml_context * c = ggml_init(ip);
+                        std::vector<uint8_t> arena((size_t) (8 * nb) + 256 + (2u << 20));
+                        uint8_t * mid = arena.data() + 4 * nb + 128;
+                        ggml_tensor * a  = ggml_new_tensor(c, GGML_TYPE_F32, 3, ne);
+                        ggml_tensor * pp = ggml_new_tensor_1d(c, GGML_TYPE_I32, ne[2]);
+                        ggml_tensor * out = in_place ? ggml_rope_ext_inplace(c, a, pp, nullptr, (int) n_dims, mode, 4096, 160000.0f, 0.0625f, ext, 1.0f, 32.0f, 1.0f)
+                                                     : ggml_rope_ext(c, a, pp, nullptr, (int) n_dims, mode, 4096, 160000.0f, 0.0625f, ext, 1.0f, 32.0f, 1.0f);
+                        a->data  = mid;
+                        pp->data = pos.data();
+                        out->data = in_place ? mid : mid + nb + gap;   // the in-place node is a view created before a->data was set
+                        memcpy(a->data, ref_in->data, (size_t) nb);
+                        struct ggml_cgraph * gf = ggml_new_graph(c);
+                        ggml_build_forward_expand(gf, out);
+                        ggml_graph_compute_helper(work_buffer, gf, 4);
+                        const float * o = (const float *) out->data;
+                        if (ref.empty()) {
+                            ref.assign(o, o + nb / (long) sizeof(float));
+                        } else {
+                            ++n_cases;
+                            if (memcmp(ref.data(), o, (size_t) nb) != 0) {
+                                printf("rope result depends on the dst placement: mode %d n_dims %d ext %.0f gap %ld%s\n", mode, (int) n_dims, ext, gap, in_place ? " (in place)" : "");
+                                ++n_bad;
+                            }
+                        }
+                        ggml_free(c);
+                    }
+                }
+            }
+        }
+        printf("rope placement independence: %d of %d placements differ\n", n_bad, n_cases);
+        GGML_ASSERT(n_bad == 0);
     }
 
     ggml_free(ctx0);

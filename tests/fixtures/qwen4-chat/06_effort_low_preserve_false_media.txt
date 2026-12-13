@@ -1,0 +1,12 @@
+<|im_start|>system
+Reasoning effort is set to low.<|im_end|>
+<|im_start|>user
+first<|im_end|>
+<|im_start|>assistant
+<think></think>one<|im_end|>
+<|im_start|>user
+describe <|vision_start|><|image_pad|><|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>recent reasoning</think>a cat<|im_end|>
+<|im_start|>assistant
+<think>

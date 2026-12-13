@@ -1,0 +1,80 @@
+# Shared by tests/test-deepseek4-arch.cpp and tests/deepseek4/test_constants.py.
+# "arch" = arch name; "kv" = GGUF metadata key; "tensor" = tensor base name (printf %d = layer index, no .weight suffix).
+arch deepseek4
+kv deepseek4.compress_ratios
+kv deepseek4.hc_mult
+kv deepseek4.hc_sinkhorn_iters
+kv deepseek4.hc_eps
+kv deepseek4.sliding_window
+kv deepseek4.o_groups
+kv deepseek4.o_lora_rank
+kv deepseek4.q_lora_rank
+kv deepseek4.n_hash_layers
+kv deepseek4.original_layer_ids
+kv deepseek4.swiglu_limit
+kv deepseek4.route_scale
+kv deepseek4.compress_rope_theta
+kv deepseek4.indexer.n_head
+kv deepseek4.indexer.head_dim
+kv deepseek4.indexer.top_k
+# DSpark / mtp block (names not final until the DSpark milestone; the checkpoint has 3 mtp stages stored as blk.43..45)
+kv deepseek4.dspark.block_size
+kv deepseek4.dspark.noise_token_id
+kv deepseek4.dspark.target_layer_ids
+kv deepseek4.dspark.markov_rank
+kv deepseek4.dspark.only
+# top level
+tensor token_embd
+tensor output_norm
+tensor output
+tensor hc_head_fn
+tensor hc_head_base
+tensor hc_head_scale
+# every layer
+tensor blk.%d.attn_norm
+tensor blk.%d.ffn_norm
+tensor blk.%d.hc_attn_fn
+tensor blk.%d.hc_attn_base
+tensor blk.%d.hc_attn_scale
+tensor blk.%d.hc_ffn_fn
+tensor blk.%d.hc_ffn_base
+tensor blk.%d.hc_ffn_scale
+tensor blk.%d.attn_q_a
+tensor blk.%d.attn_q_a_norm
+tensor blk.%d.attn_q_b
+tensor blk.%d.attn_kv
+tensor blk.%d.attn_kv_norm
+tensor blk.%d.attn_sink
+tensor blk.%d.attn_o_a
+tensor blk.%d.attn_o_b
+tensor blk.%d.ffn_gate_inp
+tensor blk.%d.ffn_gate_tid2eid
+tensor blk.%d.exp_probs_b
+tensor blk.%d.ffn_gate_exps
+tensor blk.%d.ffn_down_exps
+tensor blk.%d.ffn_up_exps
+tensor blk.%d.ffn_gate_shexp
+tensor blk.%d.ffn_down_shexp
+tensor blk.%d.ffn_up_shexp
+# compressed layers (ratio 4 and 128)
+tensor blk.%d.compressor.wkv
+tensor blk.%d.compressor.wgate
+tensor blk.%d.compressor.ape
+tensor blk.%d.compressor.norm
+# ratio-4 layers only: indexer and its own compressor
+tensor blk.%d.indexer.wq_b
+tensor blk.%d.indexer.weights_proj
+tensor blk.%d.indexer.wkv
+tensor blk.%d.indexer.wgate
+tensor blk.%d.indexer.ape
+tensor blk.%d.indexer.norm
+# mtp / DSpark stage blocks (blk.43 + k)
+tensor blk.%d.dspark.main_proj
+tensor blk.%d.dspark.main_norm
+tensor blk.%d.dspark.norm
+tensor blk.%d.dspark.hc_head_fn
+tensor blk.%d.dspark.hc_head_base
+tensor blk.%d.dspark.hc_head_scale
+tensor blk.%d.dspark.markov_w1
+tensor blk.%d.dspark.markov_w2
+tensor blk.%d.dspark.confidence_proj

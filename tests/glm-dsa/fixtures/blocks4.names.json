@@ -1,0 +1,393 @@
+{
+ "0.attn_hc_C": {
+  "shape": [
+   16,
+   4,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "0.attn_hc_post": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "0.attn_hc_pre": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "0.attn_in": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "0.attn_out": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "0.ffn_hc_C": {
+  "shape": [
+   16,
+   4,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "0.ffn_hc_post": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "0.ffn_hc_pre": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "0.kda_beta": {
+  "shape": [
+   16,
+   64
+  ],
+  "dtype": "float32"
+ },
+ "0.kda_g": {
+  "shape": [
+   16,
+   64,
+   128
+  ],
+  "dtype": "float32"
+ },
+ "0.kda_qkv_conv": {
+  "shape": [
+   16,
+   24576
+  ],
+  "dtype": "float32"
+ },
+ "0.kda_state_final": {
+  "shape": [
+   64,
+   128,
+   128
+  ],
+  "dtype": "float32"
+ },
+ "0.mlp_in": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "0.mlp_out": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "1.attn_hc_C": {
+  "shape": [
+   16,
+   4,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "1.attn_hc_post": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "1.attn_hc_pre": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "1.attn_in": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "1.attn_out": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "1.ffn_hc_C": {
+  "shape": [
+   16,
+   4,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "1.ffn_hc_post": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "1.ffn_hc_pre": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "1.mlp_in": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "1.mlp_out": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "2.attn_hc_C": {
+  "shape": [
+   16,
+   4,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "2.attn_hc_post": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "2.attn_hc_pre": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "2.attn_in": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "2.attn_out": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "2.ffn_hc_C": {
+  "shape": [
+   16,
+   4,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "2.ffn_hc_post": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "2.ffn_hc_pre": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "2.mlp_in": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "2.mlp_out": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "3.attn_hc_C": {
+  "shape": [
+   16,
+   4,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "3.attn_hc_post": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "3.attn_hc_pre": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "3.attn_in": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "3.attn_out": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "3.ckv": {
+  "shape": [
+   16,
+   512
+  ],
+  "dtype": "float32"
+ },
+ "3.ffn_hc_C": {
+  "shape": [
+   16,
+   4,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "3.ffn_hc_post": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "3.ffn_hc_pre": {
+  "shape": [
+   16,
+   4
+  ],
+  "dtype": "float32"
+ },
+ "3.idx_topk": {
+  "shape": [
+   16,
+   2051
+  ],
+  "dtype": "int32"
+ },
+ "3.k": {
+  "shape": [
+   16,
+   64,
+   256
+  ],
+  "dtype": "float32"
+ },
+ "3.mlp_in": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "3.mlp_out": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "3.moe_router_logits": {
+  "shape": [
+   16,
+   16
+  ],
+  "dtype": "float32"
+ },
+ "3.moe_topk_idx": {
+  "shape": [
+   16,
+   8
+  ],
+  "dtype": "int64"
+ },
+ "3.moe_topk_w": {
+  "shape": [
+   16,
+   8
+  ],
+  "dtype": "float32"
+ },
+ "3.q": {
+  "shape": [
+   16,
+   64,
+   256
+  ],
+  "dtype": "float32"
+ },
+ "3.qr": {
+  "shape": [
+   16,
+   1536
+  ],
+  "dtype": "float32"
+ },
+ "3.shared_out": {
+  "shape": [
+   16,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "3.v": {
+  "shape": [
+   16,
+   64,
+   256
+  ],
+  "dtype": "float32"
+ }
+}

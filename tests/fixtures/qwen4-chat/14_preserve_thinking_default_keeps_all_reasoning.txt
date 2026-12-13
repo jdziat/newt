@@ -1,0 +1,14 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+a<|im_end|>
+<|im_start|>assistant
+<think>r1</think>b<|im_end|>
+<|im_start|>user
+c<|im_end|>
+<|im_start|>assistant
+<think>r2</think>d<|im_end|>
+<|im_start|>user
+e<|im_end|>
+<|im_start|>assistant
+<think>

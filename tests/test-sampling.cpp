@@ -11,6 +11,7 @@
 #include <vector>
 
 extern struct llama_sampler * llama_sampler_init_dry_testing(int32_t context_size, float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const std::vector<std::vector<llama_token>>& seq_breakers);
+extern struct llama_sampler * llama_sampler_init_no_repeat_ngram(int32_t ngram_size, int32_t window_size, const llama_token * whitelist, size_t n_whitelist);
 
 static void dump(const llama_token_data_array * cur_p) {
     for (size_t i = 0; i < cur_p->size; i++) {
@@ -179,6 +180,115 @@ static void test_dry(
     tester.apply(llama_sampler_init_dist(0));
     DUMP(&tester.cur_p);
     tester.check();
+}
+
+static void test_no_repeat_ngram(
+    const std::vector<float> & probs, const std::vector<llama_token> & last_tokens,
+    const std::vector<float> & expected_probs, int ngram_size, int window_size,
+    const std::vector<llama_token> & whitelist
+) {
+    GGML_ASSERT(probs.size() == expected_probs.size());
+
+    sampler_tester tester(probs, expected_probs);
+
+    auto * sampler = llama_sampler_init_no_repeat_ngram(
+        ngram_size, window_size,
+        whitelist.empty() ? nullptr : whitelist.data(), whitelist.size());
+
+    for (size_t i = 0; i < last_tokens.size(); i++) {
+        llama_sampler_accept(sampler, last_tokens[i]);
+    }
+
+    DUMP(&tester.cur_p);
+    tester.apply(sampler);
+    tester.apply(llama_sampler_init_dist(0));
+    DUMP(&tester.cur_p);
+    tester.check();
+}
+
+static void test_eos_ramp(
+    const std::vector<float> & probs,
+    const std::vector<llama_token> & last_tokens,
+    const std::vector<float> & expected_probs,
+    llama_token eos_token,
+    int32_t max_tokens,
+    float threshold,
+    float max_boost
+) {
+    GGML_ASSERT(probs.size() == expected_probs.size());
+    sampler_tester tester(probs, expected_probs);
+
+    auto * smpl = llama_sampler_init_eos_ramp(eos_token, 0, max_tokens, threshold, max_boost, 2.0f, 0.0f);
+
+    // simulate previously accepted tokens
+    for (const auto & token : last_tokens) {
+        llama_sampler_accept(smpl, token);
+    }
+
+    tester.apply(smpl);
+    tester.apply(llama_sampler_init_dist(0));
+    DUMP(&tester.cur_p);
+    tester.check();
+}
+
+static void test_eos_ramp_entropy(
+    const std::vector<float> & probs,
+    const std::vector<llama_token> & last_tokens,
+    llama_token eos_token,
+    int32_t strategy,
+    int32_t max_tokens,
+    float threshold,
+    float max_boost,
+    float entropy_threshold,
+    float entropy_smoothing,
+    float min_expected_boost,
+    float max_expected_boost
+) {
+    GGML_ASSERT(probs.size() > 0);
+
+    std::vector<llama_token_data> cur;
+    cur.reserve(probs.size());
+    for (llama_token token_id = 0; token_id < (llama_token)probs.size(); token_id++) {
+        const float logit = logf(probs[token_id]);
+        cur.emplace_back(llama_token_data{token_id, logit, probs[token_id]});
+    }
+
+    llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+
+    auto * smpl = llama_sampler_init_eos_ramp(
+        eos_token, strategy, max_tokens, threshold, max_boost,
+        entropy_threshold, entropy_smoothing);
+
+    // simulate previously accepted tokens
+    for (const auto & token : last_tokens) {
+        llama_sampler_accept(smpl, token);
+    }
+
+    // record original EOS logit
+    float original_eos_logit = 0.0f;
+    for (size_t i = 0; i < cur_p.size; i++) {
+        if (cur_p.data[i].id == eos_token) {
+            original_eos_logit = cur_p.data[i].logit;
+            break;
+        }
+    }
+
+    llama_sampler_apply(smpl, &cur_p);
+
+    // find new EOS logit
+    float new_eos_logit = 0.0f;
+    for (size_t i = 0; i < cur_p.size; i++) {
+        if (cur_p.data[i].id == eos_token) {
+            new_eos_logit = cur_p.data[i].logit;
+            break;
+        }
+    }
+
+    float actual_boost = new_eos_logit - original_eos_logit;
+    GGML_ASSERT(actual_boost >= min_expected_boost - 0.1f);
+    GGML_ASSERT(actual_boost <= max_expected_boost + 0.1f);
+
+    llama_sampler_free(smpl);
 }
 
 static void test_top_n_sigma(const std::vector<float> & probs, const std::vector<float> & probs_expected, int n) {
@@ -359,6 +469,133 @@ int main(void) {
     test_dry({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 3, 4, 0, 1}, {0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, 1.0f, 1.1f, 2, 6, {{3}});
     test_dry({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 1}, {0.241818f, 0.241818f, 0.032727f, 0.241818f, 0.241818f}, 2.0f, 1.1f, 2, 5, {});
     test_dry({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 3, 4, 0, 1}, {0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, 1.0f, 1.1f, 4, 7, {});
+
+    // no_repeat_ngram tests
+    // ngram_size=3, window=10: tokens [0,1,2, 0,1] — next token 2 would complete a repeated 3-gram, so ban it
+    test_no_repeat_ngram(
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        {0, 1, 2, 0, 1},
+        {0.333333f, 0.333333f, 0.0f, 0.333333f},
+        3, 10, {}
+    );
+
+    // no_repeat_ngram: no repeat when sequence is too short
+    test_no_repeat_ngram(
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        {0, 1},
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        3, 10, {}
+    );
+
+    // no_repeat_ngram: whitelist exempts a token from ban
+    test_no_repeat_ngram(
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        {0, 1, 2, 0, 1},
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        3, 10, {2}
+    );
+
+    // no_repeat_ngram: window_size limits lookback
+    test_no_repeat_ngram(
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        {0, 1, 2, 3, 3, 3, 3, 3, 0, 1},
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        3, 4, {}
+    );
+
+    // eos_ramp: below threshold — no change
+    test_eos_ramp(
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        {0, 1, 2, 3},
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        /*eos_token=*/2, /*max_tokens=*/10, /*threshold=*/0.75f, /*max_boost=*/3.0f
+    );
+
+    // eos_ramp: at max_tokens — full boost applied to EOS token (token id 2)
+    test_eos_ramp(
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        {0, 1, 2, 3, 0, 1, 2, 3, 0, 1},
+        {0.043317f, 0.043317f, 0.870049f, 0.043317f},
+        /*eos_token=*/2, /*max_tokens=*/10, /*threshold=*/0.75f, /*max_boost=*/3.0f
+    );
+
+    // eos_ramp: disabled when max_tokens=0
+    test_eos_ramp(
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        {0, 1, 2, 3, 0, 1, 2, 3, 0, 1},
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        /*eos_token=*/2, /*max_tokens=*/0, /*threshold=*/0.75f, /*max_boost=*/3.0f
+    );
+
+    // eos_ramp: mid-ramp
+    test_eos_ramp(
+        {0.25f, 0.25f, 0.25f, 0.25f},
+        {0, 1, 2, 3, 0, 1, 2, 3},
+        {0.110502f, 0.110502f, 0.668495f, 0.110502f},
+        /*eos_token=*/2, /*max_tokens=*/10, /*threshold=*/0.5f, /*max_boost=*/3.0f
+    );
+
+    // === ENTROPY strategy tests ===
+    printf("  ENTROPY: high entropy (uniform) should NOT boost\n");
+    test_eos_ramp_entropy(
+        {0.25f, 0.25f, 0.25f, 0.25f},  // uniform = high entropy (~1.39 nats)
+        {0, 1, 2, 3, 0, 1, 2, 3, 0, 1},  // 10 tokens generated
+        /*eos_token=*/2, /*strategy=*/1, /*max_tokens=*/10,
+        /*threshold=*/0.75f, /*max_boost=*/3.0f,
+        /*entropy_threshold=*/1.0f, /*entropy_smoothing=*/0.0f,
+        /*min_expected_boost=*/0.0f, /*max_expected_boost=*/0.0f
+    );
+
+    printf("  ENTROPY: low entropy (peaked) should boost\n");
+    test_eos_ramp_entropy(
+        {0.9f, 0.03f, 0.04f, 0.03f},  // peaked = low entropy (~0.38 nats)
+        {0, 1, 2, 3, 0, 1, 2, 3, 0, 1},
+        /*eos_token=*/2, /*strategy=*/1, /*max_tokens=*/10,
+        /*threshold=*/0.75f, /*max_boost=*/3.0f,
+        /*entropy_threshold=*/1.0f, /*entropy_smoothing=*/0.0f,
+        /*min_expected_boost=*/1.5f, /*max_expected_boost=*/3.0f
+    );
+
+    printf("  ENTROPY: disabled when max_tokens=0\n");
+    test_eos_ramp_entropy(
+        {0.9f, 0.03f, 0.04f, 0.03f},
+        {0, 1, 2, 3, 0},
+        /*eos_token=*/2, /*strategy=*/1, /*max_tokens=*/0,
+        /*threshold=*/0.75f, /*max_boost=*/3.0f,
+        /*entropy_threshold=*/1.0f, /*entropy_smoothing=*/0.0f,
+        /*min_expected_boost=*/0.0f, /*max_expected_boost=*/0.0f
+    );
+
+    // === HYBRID strategy tests ===
+    printf("  HYBRID: below position threshold, no boost even with low entropy\n");
+    test_eos_ramp_entropy(
+        {0.9f, 0.03f, 0.04f, 0.03f},
+        {0, 1, 2},  // 3/10 = 30%, below 75% threshold
+        /*eos_token=*/2, /*strategy=*/2, /*max_tokens=*/10,
+        /*threshold=*/0.75f, /*max_boost=*/3.0f,
+        /*entropy_threshold=*/1.0f, /*entropy_smoothing=*/0.0f,
+        /*min_expected_boost=*/0.0f, /*max_expected_boost=*/0.0f
+    );
+
+    printf("  HYBRID: above threshold + low entropy = boost\n");
+    test_eos_ramp_entropy(
+        {0.9f, 0.03f, 0.04f, 0.03f},
+        {0, 1, 2, 3, 0, 1, 2, 3, 0, 1},  // 10/10 = 100%, full ramp
+        /*eos_token=*/2, /*strategy=*/2, /*max_tokens=*/10,
+        /*threshold=*/0.75f, /*max_boost=*/3.0f,
+        /*entropy_threshold=*/1.0f, /*entropy_smoothing=*/0.0f,
+        /*min_expected_boost=*/1.5f, /*max_expected_boost=*/3.0f
+    );
+
+    printf("  HYBRID: above threshold + high entropy = no boost\n");
+    test_eos_ramp_entropy(
+        {0.25f, 0.25f, 0.25f, 0.25f},  // uniform = entropy ~1.39, above threshold 1.0
+        {0, 1, 2, 3, 0, 1, 2, 3, 0, 1},  // 10/10 = 100%
+        /*eos_token=*/2, /*strategy=*/2, /*max_tokens=*/10,
+        /*threshold=*/0.75f, /*max_boost=*/3.0f,
+        /*entropy_threshold=*/1.0f, /*entropy_smoothing=*/0.0f,
+        /*min_expected_boost=*/0.0f, /*max_expected_boost=*/0.0f
+    );
 
     test_top_n_sigma({0.1f, 0.2f, 0.3f, 0.4f}, {0.571429f, 0.428571f, 0.0f, 0.0f}, 1.00f);
     test_top_n_sigma({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 0.00f); // top_n_sigma == 0 now represents a no-op rather than greedy decoding as of PR#13345

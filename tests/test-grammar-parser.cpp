@@ -4,7 +4,7 @@
 
 #include "llama.h"
 
-// TODO: shold not include libllama sources
+// TODO: should not include libllama sources
 #include "../src/llama-grammar.h"
 
 #include <cassert>
@@ -147,6 +147,10 @@ int main()
 
     verify_failure(R"""(
         root ::= "a"{,10}"
+    )""");
+
+    verify_failure(R"""(
+        root ::= "a"{3,1}
     )""");
 
     verify_parsing(R"""(

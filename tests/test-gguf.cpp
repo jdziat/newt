@@ -339,6 +339,9 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
         }
         if (hft == HANDCRAFTED_TENSORS_BAD_NAME_SIZE) {
             name += "_with_a_very_long_name_which_is_longer_than_what_is_allowed_for_ggml_tensors";
+            while (name.length() < GGML_MAX_NAME) {
+                name += "_padding";
+            }
             GGML_ASSERT(name.length() >= GGML_MAX_NAME);
         }
         {
