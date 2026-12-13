@@ -1,0 +1,8 @@
+# Default repository owner
+* @jdziat
+
+# Security-critical governance, CI/CD, and release automation
+/.github/ @jdziat
+/SECURITY.md @jdziat
+/scripts/check-public-hygiene.py @jdziat
+/CMakeLists.txt @jdziat

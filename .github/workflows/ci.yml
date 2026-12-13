@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Public Hygiene Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run_cpp: ${{ steps.filter.outputs.run_cpp }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Run public-hygiene and workflow-security scanner
+        run: python3 scripts/check-public-hygiene.py
+
+      - name: Detect whether C++ build & unit tests are required
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "run_cpp=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          files="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename')"
+          run_cpp=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              docs/*|*.md|mkdocs.yml|.github/workflows/pages.yml|tools/server/webui/*|requirements/*|pyproject.toml|poetry.lock|.github/dependabot.yml|.github/CODEOWNERS|LICENSE*|licenses/*)
+                ;;
+              *)
+                run_cpp=true
+                break
+                ;;
+            esac
+          done <<< "$files"
+          echo "run_cpp=${run_cpp}" >> "${GITHUB_OUTPUT}"
+          echo "run_cpp=${run_cpp}"
+
+  linux-cpu:
+    name: Linux x86_64 Build & Unit Tests
+    needs: hygiene
+    if: needs.hygiene.outputs.run_cpp == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build build-essential ccache \
+            libcurl4-openssl-dev libssl-dev
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CCACHE=ON \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF
+
+      - name: Build core binaries and unit tests
+        run: |
+          cmake --build build -j"$(nproc)" --target \
+            llama-cli llama-server llama-bench llama-quantize \
+            llama-lbqat llama-tp-worker llama-img-diffusion llama-chronos-cli \
+            test-chat test-gguf test-littlebit test-littlebit-id \
+            test-littlebit-model test-littlebit-moe test-littlebit-glm-dsa \
+            test-lbqat-train test-lbqat-advanced test-opt-optimizers \
+            test-tp-guards test-tp-comm test-tp-reduce \
+            test-dflash2 test-dit test-ltx2-geometry test-lr-schedule test-s3-backup
+
+      - name: Run deterministic unit tests
+        run: |
+          ctest --test-dir build --output-on-failure -j"$(nproc)" \
+            -R "^(test-chat|test-gguf|test-littlebit(|-id|-model|-moe|-glm-dsa)|test-lbqat-(train|advanced)|test-opt-optimizers|test-tp-(guards|comm|reduce)|test-dflash2|test-dit|test-ltx2-geometry|test-lr-schedule|test-s3-backup)$"
