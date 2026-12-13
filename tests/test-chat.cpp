@@ -772,6 +772,33 @@ static common_chat_msg test_chat_parse(const std::string & input, bool is_partia
     return common_chat_parse(input, is_partial, params);
 }
 
+// A template without tool support whose generation prompt ends in an OPEN <think> (the deepseek4 chat template does this when thinking is on): the reply continues inside
+// the reasoning, so the parser must treat the thinking as forced open and split "reasoning</think>answer" instead of leaving the whole text in `content` (Task 14).
+static void test_content_only_forced_open_thinking() {
+    const std::string tmpl =
+        "{%- for m in messages -%}{%- if m['role'] == 'user' -%}<|User|>{{ m['content'] }}{%- endif -%}{%- endfor -%}"
+        "<|Assistant|>{%- if enable_thinking -%}<think>{%- else -%}</think>{%- endif -%}";
+    auto tmpls = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, tmpl));
+    common_chat_msg msg;
+    msg.role = "user";
+    msg.content = "What is 17 times 23?";
+    for (const bool think : { true, false }) {
+        common_chat_templates_inputs inputs;
+        inputs.messages        = { msg };
+        inputs.enable_thinking = think;
+        inputs.chat_template_kwargs["enable_thinking"] = think ? "true" : "false";   // what the server does for deepseek4: the template reads it as a plain variable
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_CONTENT_ONLY, params.format);
+        assert_equals(think, params.thinking_forced_open);                                 // open only when the prompt left the <think> open
+        assert_equals(true, string_ends_with(params.prompt, think ? "<think>" : "</think>"));
+        common_chat_parser_params pp(params);
+        pp.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        const auto out = common_chat_parse(think ? "We need 17*23 = 391.</think>391" : "391", /* is_partial= */ false, pp);
+        assert_equals(std::string(think ? "We need 17*23 = 391." : ""), out.reasoning_content);
+        assert_equals(std::string("391"), out.content);
+    }
+}
+
 static void test_template_output_parsers() {
     printf("[%s]\n", __func__);
 
@@ -1317,12 +1344,12 @@ static void test_template_output_parsers() {
                       "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
                       "</tool_call>\n"
                       "<tool_call>\n"
-                      "{\"name\": \"python\", \"arguments\": {\"code\":\"print('test')\"}}\n"
+                      "{\"name\": \"python\", \"arguments\": {\"code\": \"print('test')\"}}\n"
                       "</tool_call>");
 
         test_templates(tmpls.get(), end_tokens, message_assist_call_python_lines, tools,
                       "<tool_call>\n"
-                      "{\"name\": \"python\", \"arguments\": {\"code\":\"# This is a program:\\nprint('hey')\"}}\n"
+                      "{\"name\": \"python\", \"arguments\": {\"code\": \"# This is a program:\\nprint('hey')\"}}\n"
                       "</tool_call>");
         assert_msg_equals(
             simple_assist_msg("", /* reasoning_content= */ "<tool_call>nah uhg</tool_call>"),
@@ -3525,6 +3552,218 @@ Hey there!<|im_end|>
     }
 
     {
+        // THE THINK BLOCK IS ALREADY OPEN WHEN THE MODEL STARTS.
+        //
+        // This template ends its generation prompt with "<think>\n", so the
+        // completion begins INSIDE the block and never emits an opening tag.
+        // Without thinking_forced_open the parser finds no <think>, and the
+        // whole chain of thought is returned as the visible reply with
+        // reasoning_content left empty, which is what Qwen3.8 did.
+        assert_msg_equals(
+            simple_assist_msg("Here it is.", "Let me pick a composition."),
+            common_chat_parse(
+                "Let me pick a composition.</think>Here it is.",
+                /* is_partial= */ false,
+                [] {
+                    common_chat_parser_params p;
+                    p.format               = COMMON_CHAT_FORMAT_QWEN3_CODER_XML;
+                    p.reasoning_format     = COMMON_REASONING_FORMAT_AUTO;
+                    p.thinking_forced_open = true;
+                    return p;
+                }()));
+    }
+
+    {
+        // QWEN3.8-FLASH-NEXT (qwen4exp), the model's own chat_template.jinja. It is ChatML with the Qwen3-Coder XML tool format,
+        // a {% generation %} block (transformers-only, ignored by our jinja), thinking on by default (the generation prompt opens
+        // "<think>\n"), reasoning_effort in {xhigh, medium, low} and tool results as <tool_response> inside a user turn.
+        auto tmpls = read_templates("models/templates/Qwen-Qwen3.8-Flash-Next.jinja");
+
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.tools = { special_function_tool };
+        inputs.enable_thinking = true;
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_QWEN3_CODER_XML, params.format);
+        assert_equals(true, params.thinking_forced_open);
+        assert_equals(true, string_ends_with(params.prompt, "<|im_start|>assistant\n<think>\n"));
+        // the default effort is xhigh, and its instruction lands in the system turn that carries the tools
+        assert_equals(true, params.prompt.find("Reasoning effort is set to xhigh") != std::string::npos);
+        assert_equals(true, params.prompt.find("<function=example_function_name>") != std::string::npos);
+
+        // enable_thinking = false: an empty think block, nothing forced open
+        common_chat_templates_inputs off = inputs;
+        off.enable_thinking = false;
+        off.chat_template_kwargs["enable_thinking"] = "false";
+        const auto p_off = common_chat_templates_apply(tmpls.get(), off);
+        assert_equals(true, string_ends_with(p_off.prompt, "<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        assert_equals(false, p_off.thinking_forced_open);
+        assert_equals(true, p_off.prompt.find("Reasoning effort") == std::string::npos);
+
+        // reasoning_effort = low changes the instruction
+        common_chat_templates_inputs low = inputs;
+        low.chat_template_kwargs["reasoning_effort"] = "\"low\"";
+        const auto p_low = common_chat_templates_apply(tmpls.get(), low);
+        assert_equals(true, p_low.prompt.find("Reasoning effort is set to low") != std::string::npos);
+
+        // a tool turn: the call is rendered as XML and the result comes back inside a user turn
+        common_chat_msg tool_result;
+        tool_result.role = "tool";
+        tool_result.content = "{\"temp\": 21}";
+        tool_result.tool_call_id = "1";
+        common_chat_templates_inputs turn = inputs;
+        turn.messages = { message_user, message_assist_call, tool_result };
+        const auto p_turn = common_chat_templates_apply(tmpls.get(), turn);
+        assert_equals(true, p_turn.prompt.find("<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>") != std::string::npos);
+        assert_equals(true, p_turn.prompt.find("<|im_start|>user\n<tool_response>\n{\"temp\": 21}\n</tool_response><|im_end|>\n") != std::string::npos);
+
+        // a completion as the model writes it after that prompt: reasoning (the block is already open), then a call. The shared
+        // Qwen3-Coder parser keeps the newline the template puts before </think> (the same for Qwen3.5); the template trims
+        // reasoning_content when it renders the turn again, so the round trip is unaffected
+        assert_msg_equals(
+            simple_assist_msg("", "I'm\nthinking\n", "special_function", "{\"arg1\":1}"),
+            common_chat_parse(
+                "I'm\nthinking\n</think>\n\n<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+                /* is_partial= */ false,
+                [&] {
+                    common_chat_parser_params p;
+                    p.format               = params.format;
+                    p.reasoning_format     = COMMON_REASONING_FORMAT_AUTO;
+                    p.thinking_forced_open = params.thinking_forced_open;
+                    return p;
+                }()));
+    }
+
+    {
+        // QWEN4-35B-A3B (HF Qwen4MoeForConditionalGeneration), tokenizer-compat/chat_template.jinja. ChatML + Qwen3-Coder XML tool calls
+        // like Qwen3.8, but: the system block is always emitted ("Reasoning effort is set to high."), tool results are their own
+        // <|im_start|>tool turn, and the generation prompt ends in "<think>" with NO newline ("<think></think>" when thinking is off).
+        auto tmpls = read_templates("models/templates/Qwen-Qwen4-35B-A3B.jinja");
+
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.tools = { special_function_tool };
+        inputs.enable_thinking = true;
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_QWEN4_XML, params.format);
+        assert_equals(true, string_ends_with(params.prompt, "<|im_start|>assistant\n<think>"));
+        // the block is open when the model starts: the parser must be told, or reasoning is returned as the reply
+        assert_equals(true, params.thinking_forced_open);
+        assert_equals(true, params.prompt.find("<|im_start|>system\nReasoning effort is set to high.") == 0);
+        assert_equals(true, params.prompt.find("\"name\": \"special_function\"") != std::string::npos);   // the tool list is in the system turn
+
+        // thinking off: the template closes the block itself, nothing is forced open
+        common_chat_templates_inputs off = inputs;
+        off.enable_thinking = false;
+        off.chat_template_kwargs["enable_thinking"] = "false";
+        const auto p_off = common_chat_templates_apply(tmpls.get(), off);
+        assert_equals(true, string_ends_with(p_off.prompt, "<|im_start|>assistant\n<think></think>"));
+        assert_equals(false, p_off.thinking_forced_open);
+
+        // a tool turn: the call is rendered as XML and the result comes back as a tool-role turn
+        common_chat_msg tool_result;
+        tool_result.role = "tool";
+        tool_result.content = "{\"temp\": 21}";
+        tool_result.tool_call_id = "1";
+        common_chat_templates_inputs turn = inputs;
+        turn.messages = { message_user, message_assist_call, tool_result };
+        const auto p_turn = common_chat_templates_apply(tmpls.get(), turn);
+        assert_equals(true, p_turn.prompt.find("<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>") != std::string::npos);
+        assert_equals(true, p_turn.prompt.find("<|im_start|>tool\n{\"temp\": 21}\n<|im_end|>\n") != std::string::npos);
+
+        // a completion as the model writes it after that prompt (the block is already open): reasoning, "</think>" with no newline around
+        // it (the template writes <think>REASONING</think>CONTENT), then the call
+        common_chat_parser_params pp;
+        pp.format               = params.format;
+        pp.reasoning_format     = COMMON_REASONING_FORMAT_AUTO;
+        pp.thinking_forced_open = params.thinking_forced_open;
+        assert_msg_equals(
+            simple_assist_msg("", "I'm thinking", "special_function", "{\"arg1\":1}"),
+            common_chat_parse(
+                "I'm thinking</think><tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+                /* is_partial= */ false, pp));
+        // a plain answer after the reasoning
+        assert_msg_equals(
+            simple_assist_msg("It is 21 degrees.", "ok"),
+            common_chat_parse("ok</think>It is 21 degrees.", /* is_partial= */ false, pp));
+
+        // W9: THE SERVER AND THE CLI PASS enable_thinking AS THE FLAG ONLY (no chat_template_kwargs entry) unless the client sets the kwarg.
+        // The Qwen4 template reads the variable, not the flag, so the flag must reach it, and the parser must follow the prompt it got.
+        // (a) the support probe compares the prompts of enable_thinking false / true: equal prompts made the server default thinking OFF
+        //     while the template, with no variable, rendered an open <think> block and the reasoning was returned as the reply
+        assert_equals(true, common_chat_templates_support_enable_thinking(tmpls.get()));
+        // (b) flag only, false: the template must close the block (--reasoning-budget 0)
+        common_chat_templates_inputs flag_off;
+        flag_off.messages = { message_user };
+        flag_off.enable_thinking = false;
+        const auto p_flag_off = common_chat_templates_apply(tmpls.get(), flag_off);
+        assert_equals(true, string_ends_with(p_flag_off.prompt, "<|im_start|>assistant\n<think></think>"));
+        assert_equals(true, p_flag_off.prompt.find("Reasoning effort is set to off.") != std::string::npos);
+        assert_equals(false, p_flag_off.thinking_forced_open);
+        // (c) flag only, true
+        common_chat_templates_inputs flag_on = flag_off;
+        flag_on.enable_thinking = true;
+        const auto p_flag_on = common_chat_templates_apply(tmpls.get(), flag_on);
+        assert_equals(true, string_ends_with(p_flag_on.prompt, "<|im_start|>assistant\n<think>"));
+        assert_equals(true, p_flag_on.thinking_forced_open);
+        // (d) an explicit reasoning_effort kwarg wins over the flag in both directions and never trips the template's conflict check;
+        //     the parser follows the prompt: an open <think> is forced open even when the flag says off
+        for (const bool flag : { true, false }) {
+            common_chat_templates_inputs eff = flag_off;
+            eff.enable_thinking = flag;
+            eff.chat_template_kwargs["reasoning_effort"] = "\"low\"";
+            const auto p_eff = common_chat_templates_apply(tmpls.get(), eff);
+            assert_equals(true, p_eff.prompt.find("Reasoning effort is set to low.") != std::string::npos);
+            assert_equals(true, string_ends_with(p_eff.prompt, "<|im_start|>assistant\n<think>"));
+            assert_equals(true, p_eff.thinking_forced_open);
+        }
+        // (e) effort off by kwarg: closed block, nothing forced open
+        common_chat_templates_inputs eff_off = flag_on;
+        eff_off.chat_template_kwargs["reasoning_effort"] = "\"off\"";
+        const auto p_eff_off = common_chat_templates_apply(tmpls.get(), eff_off);
+        assert_equals(true, string_ends_with(p_eff_off.prompt, "<|im_start|>assistant\n<think></think>"));
+        assert_equals(false, p_eff_off.thinking_forced_open);
+        // (f) the explicit kwarg beats the flag
+        common_chat_templates_inputs kw_on = flag_off;
+        kw_on.chat_template_kwargs["enable_thinking"] = "true";
+        const auto p_kw_on = common_chat_templates_apply(tmpls.get(), kw_on);
+        assert_equals(true, string_ends_with(p_kw_on.prompt, "<|im_start|>assistant\n<think>"));
+    }
+
+    {
+        // A TEMPLATE WITHOUT THE BARE TAGS IS STILL QWEN3-CODER XML.
+        //
+        // The detector used to demand <function> and <parameters> as well as
+        // <function= and <parameter=. Community Qwen3.8 thinking templates
+        // template has the "=" forms only, so it fell through to Hermes 2 Pro,
+        // which expects JSON inside <tool_call>. The model emitted XML that
+        // nothing parsed and the call reached the user as text rather than
+        // running.
+        auto tmpls = read_templates("models/templates/Qwen3.8-XML-Tools.jinja");
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.tools = { special_function_tool };
+        assert_equals(COMMON_CHAT_FORMAT_QWEN3_CODER_XML,
+                      common_chat_templates_apply(tmpls.get(), inputs).format);
+    }
+
+    {
+        // ...AND THE PARAMS SIDE MUST MARK THE BLOCK OPEN. The template ends
+        // its generation prompt with "<think>\n"; without this the parser is
+        // handed a completion with no opening tag and treats the reasoning as
+        // the reply.
+        auto tmpls = read_templates("models/templates/Qwen3.8-XML-Tools.jinja");
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.tools = { special_function_tool };
+        inputs.enable_thinking = true;
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_QWEN3_CODER_XML, params.format);
+        assert_equals(true, params.thinking_forced_open);
+    }
+
+
+    {
         // Qwen3-Coder template
         auto tmpls = read_templates("models/templates/Qwen3-Coder.jinja");
         common_chat_templates_inputs inputs;
@@ -3927,6 +4166,268 @@ static void test_template_output_peg_parsers() {
             t.expect.content =R"({"amount": 123.45, "date": "2025-12-03"})";
         });
     }
+
+    {
+        // Google Gemma-4-it (native tool calling)
+        // THE TEMPLATE THE FLEET ACTUALLY RUNS, not only the reference one.
+        //
+        // google-gemma-4-it-deployed.jinja is lifted verbatim from
+        // gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf. It
+        // differs from the reference fixture beside it (a `filter_keys`
+        // parameter on format_parameters, among other edits), and a handler
+        // that is only ever tested against the reference can be correct there
+        // and wrong on every host: the leak that started this was measured on
+        // THIS template while the reference-based test passed.
+        {
+            auto deployed = read_templates("models/templates/google-gemma-4-it-deployed.jinja");
+            common_chat_templates_inputs in;
+            in.messages = {message_user};
+            in.tools    = {special_function_tool};
+            assert_equals(COMMON_CHAT_FORMAT_GEMMA4, common_chat_templates_apply(deployed.get(), in).format);
+
+            in.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+            auto none = common_chat_templates_apply(deployed.get(), in);
+            assert_equals(COMMON_CHAT_FORMAT_GEMMA4, none.format);
+
+            test_peg_parser(deployed.get(), [&](auto & t) {
+                t.input = "<|tool_call>call:special_function{arg1:42}<tool_call|>";
+                t.params.tools = {special_function_tool};
+                t.params.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+                t.expect = simple_assist_msg("");
+            });
+        }
+
+        auto tmpls = read_templates("models/templates/google-gemma-4-it-tool_use.jinja");
+
+        common_chat_tool get_weather_tool {
+            /* .name = */ "get_weather",
+            /* .description = */ "Get the weather",
+            /* .parameters = */ R"({
+                "type": "object",
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "The location."
+                    }
+                },
+                "required": ["location"]
+            })",
+        };
+        common_chat_tool free_form_tool {
+            /* .name = */ "run",
+            /* .description = */ "Run code",
+            /* .parameters = */ R"({
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "The code."
+                    }
+                },
+                "required": ["code"]
+            })",
+        };
+
+        common_chat_templates_inputs gemma_no_tools;
+        gemma_no_tools.messages = {message_user};
+
+        common_chat_templates_inputs gemma_tools;
+        gemma_tools.messages = {message_user};
+        gemma_tools.tools    = {special_function_tool};
+
+        // Format detection: content-only without tools, Gemma 4 with tools.
+        assert_equals(COMMON_CHAT_FORMAT_CONTENT_ONLY, common_chat_templates_apply(tmpls.get(), gemma_no_tools).format);
+        assert_equals(COMMON_CHAT_FORMAT_GEMMA4, common_chat_templates_apply(tmpls.get(), gemma_tools).format);
+
+        // Regression guard: must NOT fall through to the generic handler.
+        {
+            auto p = common_chat_templates_apply(tmpls.get(), gemma_tools);
+            assert_equals(false, p.format == COMMON_CHAT_FORMAT_GENERIC);
+        }
+
+        // Grammar lazy when tool_choice == AUTO.
+        {
+            auto in = gemma_tools;
+            in.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+            auto p = common_chat_templates_apply(tmpls.get(), in);
+            assert_equals(true, p.grammar_lazy);
+        }
+
+        // Grammar eager when tool_choice == REQUIRED.
+        {
+            auto in = gemma_tools;
+            in.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+            auto p = common_chat_templates_apply(tmpls.get(), in);
+            assert_equals(false, p.grammar_lazy);
+        }
+
+        // Grammar trigger present on the exact opener.
+        {
+            auto p = common_chat_templates_apply(tmpls.get(), gemma_tools);
+            bool found = false;
+            for (const auto & t : p.grammar_triggers) {
+                if (t.value == "<|tool_call>call:") {
+                    found = true;
+                }
+            }
+            assert_equals(true, found);
+        }
+
+        // Basic integer arg (bare number, not a string).
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:special_function{arg1:42}<tool_call|>";
+            t.params.tools = {special_function_tool};
+            t.expect = simple_assist_msg("", "", "special_function", R"({"arg1":42})");
+        });
+
+        // ── tool_choice = NONE MUST NOT LEAK THE CALL INTO VISIBLE CONTENT ──
+        //
+        // Observed with Gemma-4 tool calls: the exact bytes a user saw in
+        // their chat window:
+        //
+        //   <|tool_call>call:generate_video{prompt:<|"|>A cute, fluffy brown
+        //   rabbit ...<|"|>,seconds:10}<tool_call|>
+        //
+        // The web UI sends the tool DEFINITIONS with `tool_choice: "none"` on
+        // the follow-up turn -- gemma-4 needs the definitions present in the
+        // turn it is shown a tool result, and `none` is what bounds the turn at
+        // one render. The definitions are therefore in the prompt, the model
+        // can and does emit another call, and with NONE the handler took the
+        // content-only branch: no tool rule, no grammar, so the call's control
+        // markup was handed to the user as text.
+        //
+        // The call is CONSUMED, not surfaced. Returning it as a tool_call would
+        // contradict the `none` the caller sent and would run a second render
+        // per turn, which is the thing `none` exists to prevent. What remains
+        // is the model's ordinary prose, if it wrote any.
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:special_function{arg1:42}<tool_call|>";
+            t.params.tools = {special_function_tool};
+            t.params.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+            t.expect = simple_assist_msg("");
+        });
+
+        // ...and the prose around it survives. Without this the fix could be
+        // "swallow the whole message", which loses the acknowledgement the
+        // follow-up turn exists to produce.
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "Here you go.<|tool_call>call:special_function{arg1:42}<tool_call|>";
+            t.params.tools = {special_function_tool};
+            t.params.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+            t.expect = simple_assist_msg("Here you go.");
+        });
+
+        // ...and prose written AFTER the call survives too. Both orders matter:
+        // gemma-4 put the call last in the case measured on the fleet, and puts
+        // it first when it treats the call as the action and the sentence as the
+        // report.
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:special_function{arg1:42}<tool_call|>All done.";
+            t.params.tools = {special_function_tool};
+            t.params.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+            t.expect = simple_assist_msg("All done.");
+        });
+
+        // String arg via the <|"|> delimiter.
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:get_weather{location:<|\"|>San Francisco<|\"|>}<tool_call|>";
+            t.params.tools = {get_weather_tool};
+            t.expect = simple_assist_msg("", "", "get_weather", R"({"location":"San Francisco"})");
+        });
+
+        // Braces-in-string (#21384): inner braces must not terminate the body
+        // early; inner quote must be JSON-escaped.
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:run{code:<|\"|>if (x){ y=\"a\"; }<|\"|>}<tool_call|>";
+            t.params.tools = {free_form_tool};
+            t.expect = simple_assist_msg("", "", "run", R"({"code":"if (x){ y=\"a\"; }"})");
+        });
+
+        // Mixed scalars: int (bare), bool (bare), string (quoted).
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:special_function{n:7,flag:true,name:<|\"|>hi<|\"|>}<tool_call|>";
+            t.params.tools = {special_function_tool};
+            t.expect = simple_assist_msg("", "", "special_function", R"({"n":7,"flag":true,"name":"hi"})");
+        });
+
+        // Nested object (keys <|"|>-escaped) -- the case the constructed mapper fails.
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:special_function{opts:{<|\"|>unit<|\"|>:<|\"|>C<|\"|>}}<tool_call|>";
+            t.params.tools = {special_function_tool};
+            t.expect = simple_assist_msg("", "", "special_function", R"({"opts":{"unit":"C"}})");
+        });
+
+        // Array of strings.
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:special_function{tags:[<|\"|>a<|\"|>,<|\"|>b<|\"|>]}<tool_call|>";
+            t.params.tools = {special_function_tool};
+            t.expect = simple_assist_msg("", "", "special_function", R"({"tags":["a","b"]})");
+        });
+
+        // Reasoning channel captured as reasoning, not content.
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|channel>thought\nI should call it\n<channel|>"
+                      "<|tool_call>call:special_function{arg1:1}<tool_call|>";
+            t.params.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            t.params.tools = {special_function_tool};
+            t.expect = simple_assist_msg("", "I should call it", "special_function", R"({"arg1":1})");
+        });
+
+        // Parallel calls (no outer wrapper; each self-opens).
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:special_function{arg1:1}<tool_call|>"
+                      "<|tool_call>call:special_function{arg1:2}<tool_call|>";
+            t.params.parallel_tool_calls = true;
+            t.params.tools = {special_function_tool};
+            t.expect.tool_calls = {{
+                /* .name = */      "special_function",
+                /* .arguments = */ R"({"arg1":1})",
+                /* .id = */        {},
+            }, {
+                /* .name = */      "special_function",
+                /* .arguments = */ R"({"arg1":2})",
+                /* .id = */        {},
+            }};
+        });
+
+        // Channel-token leak regression (tools path): after a tool result the
+        // model opens an EMPTY "<|channel>thought\n<channel|>" wrapper before the
+        // final answer (the template does not pre-close it post-tool-response).
+        // The wrapper must be stripped from content even with thinking disabled
+        // and reasoning extraction off -- otherwise the raw channel control tokens
+        // leak into the answer.
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|channel>thought\n<channel|>The weather in Paris is sunny.";
+            t.params.tools = {special_function_tool};
+            t.params.enable_thinking = false;
+            t.params.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+            t.expect = simple_assist_msg("The weather in Paris is sunny.");
+        });
+
+        // Non-empty thought channel with extraction off: the body is consumed and
+        // discarded (not surfaced as reasoning, not leaked into content).
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|channel>thought\nlet me think<channel|>Final answer.";
+            t.params.tools = {special_function_tool};
+            t.params.enable_thinking = false;
+            t.params.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+            t.expect = simple_assist_msg("Final answer.");
+        });
+
+        // Bare token that is not a valid JSON number must be quoted (not emitted
+        // verbatim, which would be invalid JSON and drop the whole call).
+        test_peg_parser(tmpls.get(), [&](auto & t) {
+            t.input = "<|tool_call>call:special_function{arg1:1.2.3}<tool_call|>";
+            t.params.tools = {special_function_tool};
+            t.expect = simple_assist_msg("", "", "special_function", R"({"arg1":"1.2.3"})");
+        });
+
+        // Content-only (no tools): format is CONTENT_ONLY and there is no
+        // spurious JSON tool_call wrapper -- the input is returned verbatim.
+        assert_msg_equals(simple_assist_msg("Hello, world!"),
+            test_chat_parse("Hello, world!", /* is_partial= */ false,
+                {COMMON_CHAT_FORMAT_CONTENT_ONLY}));
+    }
 }
 
 static void test_msg_diffs_compute() {
@@ -4051,6 +4552,7 @@ int main(int argc, char ** argv) {
             test_msg_diffs_compute();
             test_msgs_oaicompat_json_conversion();
             test_tools_oaicompat_json_conversion();
+            test_content_only_forced_open_thinking();
             test_template_output_parsers();
             test_template_output_peg_parsers();
             std::cout << "\n[chat] All tests passed!" << '\n';

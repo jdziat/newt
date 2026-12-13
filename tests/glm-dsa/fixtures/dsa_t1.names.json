@@ -1,0 +1,61 @@
+{
+ "3.attn_in": {
+  "shape": [
+   1,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "3.attn_out": {
+  "shape": [
+   1,
+   4096
+  ],
+  "dtype": "float32"
+ },
+ "3.ckv": {
+  "shape": [
+   1,
+   512
+  ],
+  "dtype": "float32"
+ },
+ "3.idx_topk": {
+  "shape": [
+   1,
+   2051
+  ],
+  "dtype": "int32"
+ },
+ "3.k": {
+  "shape": [
+   1,
+   64,
+   256
+  ],
+  "dtype": "float32"
+ },
+ "3.q": {
+  "shape": [
+   1,
+   64,
+   256
+  ],
+  "dtype": "float32"
+ },
+ "3.qr": {
+  "shape": [
+   1,
+   1536
+  ],
+  "dtype": "float32"
+ },
+ "3.v": {
+  "shape": [
+   1,
+   64,
+   256
+  ],
+  "dtype": "float32"
+ }
+}

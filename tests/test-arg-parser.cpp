@@ -137,6 +137,22 @@ int main(void) {
     assert(params.lora_adapters[2].path == "file3\"3\".gguf");
     assert(params.lora_adapters[3].path == "file4\".gguf");
 
+    // port/w6-igpu-mmap: use_mmap is a tri-state (AUTO=-1 / OFF=0 / ON=1); the built-in default is AUTO
+    {
+        common_params default_params;
+        assert(default_params.use_mmap == LLAMA_MMAP_AUTO);
+    }
+
+    // port/w6-igpu-mmap: --mmap forces ON, --no-mmap forces OFF.
+    // (params already carries a model path from the -m cases above, so the "model is required" check passes.)
+    argv = {"binary_name", "--mmap"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+    assert(params.use_mmap == LLAMA_MMAP_ON);
+
+    argv = {"binary_name", "--no-mmap"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+    assert(params.use_mmap == LLAMA_MMAP_OFF);
+
 // skip this part on windows, because setenv is not supported
 #ifdef _WIN32
     printf("test-arg-parser: skip on windows build\n");
@@ -160,8 +176,15 @@ int main(void) {
     setenv("LLAMA_ARG_NO_PERF", "1", true); // legacy format
     argv = {"binary_name"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-    assert(params.use_mmap == false);
+    assert(params.use_mmap == LLAMA_MMAP_OFF); // env 0 -> OFF (tri-state)
     assert(params.no_perf == true);
+
+    // port/w6-igpu-mmap: LLAMA_ARG_MMAP=1 forces ON — the exact pre-port behavior / rollback kill-switch
+    setenv("LLAMA_ARG_MMAP", "1", true);
+    argv = {"binary_name"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+    assert(params.use_mmap == LLAMA_MMAP_ON);
+    unsetenv("LLAMA_ARG_MMAP");
 
     printf("test-arg-parser: test environment variables being overwritten\n\n");
 

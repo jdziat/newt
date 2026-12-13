@@ -1,0 +1,12 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>system
+You are terse.<|im_end|>
+<|im_start|>user
+Hi<|im_end|>
+<|im_start|>assistant
+<think>greet back</think>Hello.<|im_end|>
+<|im_start|>user
+Name a color.<|im_end|>
+<|im_start|>assistant
+<think></think>
