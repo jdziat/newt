@@ -1,0 +1,5295 @@
+openapi: 3.1.0
+info:
+  title: Llama Server API
+  description: |
+    > **Note:** The authoritative API spec is the one served by a running server at `GET /openapi.json`
+    > (source: `tools/server/assets/openapi.json`). This hand-maintained `docs/openapi.yaml` is a
+    > convenience reference that may lag the served spec — for example it does not include the
+    > Chronos-2 forecasting endpoints (`/v1/forecast`, `/v1/chronos/models/*`); see the served
+    > `/openapi.json` or `tools/server/README.md` for those.
+
+    Llama Server provides a comprehensive API for LLM inference, embeddings, image generation,
+    video generation, and model management. It is compatible with OpenAI, Anthropic, and Ollama APIs.
+
+    ## Authentication
+
+    When the server is started with `--api-key`, all endpoints except health checks and model listing
+    require authentication via one of:
+    - `Authorization: Bearer <api-key>` header
+    - `X-Api-Key: <api-key>` header
+
+    ## Streaming
+
+    Endpoints that support `stream: true` return Server-Sent Events (SSE) with `Content-Type: text/event-stream`.
+    Each event is prefixed with `data: ` and the stream terminates with `data: [DONE]`.
+
+    ## CORS
+
+    The server supports CORS with `Access-Control-Allow-Origin` mirroring the request `Origin` header,
+    `Access-Control-Allow-Methods: GET, POST`, and `Access-Control-Allow-Headers: *`.
+  version: 1.0.0
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: http://localhost:8080
+    description: Default local server
+
+tags:
+  - name: Health
+    description: Server health and readiness checks
+  - name: Models
+    description: Model listing and management
+  - name: Chat
+    description: OpenAI-compatible chat completions
+  - name: Completions
+    description: Text completion endpoints
+  - name: Anthropic
+    description: Anthropic Messages API compatible endpoints
+  - name: Responses
+    description: OpenAI Responses API (experimental)
+  - name: Infill
+    description: Code infilling (fill-in-the-middle)
+  - name: Embeddings
+    description: Text embedding generation
+  - name: Reranking
+    description: Document reranking by relevance
+  - name: Tokenization
+    description: Tokenize and detokenize text
+  - name: Image Generation
+    description: Text-to-image and image editing (diffusion models)
+  - name: Diffusion Training
+    description: Krea-2 LoRA training jobs (Llama extension)
+  - name: Diffusion Auxiliary
+    description: Diffusion training batches and other diffusion-adjacent resources (Llama extension)
+  - name: Video Generation
+    description: Text-to-video and image-to-video generation
+  - name: LoRA
+    description: LoRA adapter management
+  - name: Slots
+    description: Processing slot management and KV cache control
+  - name: Monitoring
+    description: Server properties, metrics, and configuration
+  - name: Router
+    description: Multi-model router management
+  - name: Model Presets
+    description: Model preset management for multi-model configurations
+  - name: Fine-tuning
+    description: Model fine-tuning (Llama extension)
+  - name: S3 Storage
+    description: S3-compatible model storage (Llama extension)
+  - name: HuggingFace
+    description: HuggingFace model management (Llama extension)
+
+security:
+  - BearerAuth: []
+  - ApiKeyAuth: []
+
+paths:
+  # ============================================================
+  # Health
+  # ============================================================
+  /health:
+    get:
+      operationId: getHealth
+      tags: [Health]
+      summary: Health check
+      description: Returns server readiness status. No authentication required.
+      security: []
+      responses:
+        "200":
+          description: Server is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                required: [status]
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /v1/health:
+    get:
+      operationId: getHealthV1
+      tags: [Health]
+      summary: Health check (v1 alias)
+      security: []
+      responses:
+        "200":
+          description: Server is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                required: [status]
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /version:
+    get:
+      operationId: getVersion
+      tags: [Health]
+      summary: Server version and build info
+      description: Returns build metadata including commit hash, build number, compiler, and build date. No authentication required.
+      security: []
+      responses:
+        "200":
+          description: Server version info
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  build_number:
+                    type: integer
+                    description: Incremental build number (git commit count)
+                  commit:
+                    type: string
+                    description: Short git commit hash
+                  compiler:
+                    type: string
+                    description: Compiler used for the build
+                  build_target:
+                    type: string
+                    description: Target OS and architecture
+                  build_date:
+                    type: string
+                    description: Build date (e.g. "Feb 16 2026")
+                  build_time:
+                    type: string
+                    description: Build time (e.g. "16:21:54")
+                  build_info:
+                    type: string
+                    description: Compact build string (e.g. "b1234-a16f3ad")
+
+  # ============================================================
+  # Models
+  # ============================================================
+  /models:
+    get:
+      operationId: getModels
+      tags: [Models]
+      summary: List available models
+      description: Returns a list of available models. No authentication required. Aliases `/v1/models` and `/api/tags` (Ollama).
+      security: []
+      responses:
+        "200":
+          description: Model list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelList"
+
+  /v1/models:
+    get:
+      operationId: getModelsV1
+      tags: [Models]
+      summary: List available models (OpenAI compatible)
+      security: []
+      responses:
+        "200":
+          description: Model list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelList"
+
+  # ============================================================
+  # Router settings (ROUTER mode only)
+  # ============================================================
+  /v1/settings:
+    get:
+      operationId: getRouterSettings
+      tags: [Models]
+      summary: Read the router's settings
+      description: |
+        ROUTER mode only (404 on a single-model server). The settings are
+        host-local and persisted in `<models-dir>/.llama-router.json`,
+        seeded at first start from `LLAMA_DEFAULT_MODEL` and
+        `LLAMA_IMAGE_MODEL` (deployment config `llama_default_model` /
+        `llama_image_model`). The file wins over the environment.
+      responses:
+        "200":
+          description: The current settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouterSettings"
+    post:
+      operationId: setRouterSettings
+      tags: [Models]
+      summary: Change the router's settings
+      description: |
+        A PATCH: keys that are absent are left alone, so writing `image_model`
+        never disturbs `default_model`. A body naming none of the known keys is
+        a 400 rather than a silent no-op.
+
+        `default_model` must name a model this router knows (404 otherwise).
+        `image_model` is NOT checked against the diffusion registry — that is a
+        different namespace, and it gains entries whenever a GGUF is installed;
+        the render reports the real reason.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RouterSettings"
+      responses:
+        "200":
+          description: The settings after the change
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouterSettings"
+        "400":
+          description: A value had the wrong type, or no known key was named
+        "404":
+          description: "`default_model` names a model this router does not know"
+
+  /api/tags:
+    get:
+      operationId: getModelTags
+      tags: [Models]
+      summary: List available models (Ollama compatible)
+      security: []
+      responses:
+        "200":
+          description: Model list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelList"
+
+  # ============================================================
+  # Chat Completions
+  # ============================================================
+  /v1/chat/completions:
+    post:
+      operationId: createChatCompletion
+      tags: [Chat]
+      summary: Create chat completion (OpenAI compatible)
+      description: |
+        Generates a chat completion for the given messages. Supports streaming via SSE.
+        Multimodal models accept `image_url` content parts for vision.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCompletionRequest"
+      responses:
+        "200":
+          description: Chat completion response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatCompletionResponse"
+            text/event-stream:
+              schema:
+                description: "SSE stream of ChatCompletionChunk objects, terminated by data: [DONE]"
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /chat/completions:
+    post:
+      operationId: createChatCompletionLegacy
+      tags: [Chat]
+      summary: Create chat completion (legacy path)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCompletionRequest"
+      responses:
+        "200":
+          description: Chat completion response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatCompletionResponse"
+            text/event-stream:
+              schema:
+                type: string
+
+  /api/chat:
+    post:
+      operationId: createChatCompletionOllama
+      tags: [Chat]
+      summary: Create chat completion (Ollama compatible)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCompletionRequest"
+      responses:
+        "200":
+          description: Chat completion response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatCompletionResponse"
+
+  # ============================================================
+  # Text Completions
+  # ============================================================
+  /v1/completions:
+    post:
+      operationId: createCompletionV1
+      tags: [Completions]
+      summary: Create text completion (OpenAI compatible)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompletionRequestOpenAI"
+      responses:
+        "200":
+          description: Completion response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompletionResponseOpenAI"
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /completion:
+    post:
+      operationId: createCompletionNative
+      tags: [Completions]
+      summary: Create text completion (native format)
+      description: |
+        Native llama.cpp completion endpoint with full parameter control.
+        Supports all sampling parameters and streaming.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompletionRequestNative"
+      responses:
+        "200":
+          description: Completion response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompletionResponseNative"
+            text/event-stream:
+              schema:
+                type: string
+
+  /completions:
+    post:
+      operationId: createCompletionLegacy
+      tags: [Completions]
+      summary: Create text completion (legacy alias)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompletionRequestNative"
+      responses:
+        "200":
+          description: Completion response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompletionResponseNative"
+
+  # ============================================================
+  # Anthropic Messages API
+  # ============================================================
+  /v1/messages:
+    post:
+      operationId: createMessage
+      tags: [Anthropic]
+      summary: Create a message (Anthropic compatible)
+      description: |
+        Anthropic Messages API compatible endpoint. Supports streaming via SSE.
+        Accepts `X-Api-Key` header for authentication.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnthropicMessageRequest"
+      responses:
+        "200":
+          description: Message response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessageResponse"
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/messages/count_tokens:
+    post:
+      operationId: countTokens
+      tags: [Anthropic]
+      summary: Count tokens in a message
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnthropicMessageRequest"
+      responses:
+        "200":
+          description: Token count
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  input_tokens:
+                    type: integer
+                required: [input_tokens]
+
+  # ============================================================
+  # Responses API
+  # ============================================================
+  /v1/responses:
+    post:
+      operationId: createResponse
+      tags: [Responses]
+      summary: Create a response (OpenAI Responses API)
+      description: Experimental OpenAI Responses API endpoint.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResponsesRequest"
+      responses:
+        "200":
+          description: Response object
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponsesResponse"
+            text/event-stream:
+              schema:
+                type: string
+
+  # ============================================================
+  # Infill
+  # ============================================================
+  /infill:
+    post:
+      operationId: createInfill
+      tags: [Infill]
+      summary: Code infilling (fill-in-the-middle)
+      description: |
+        Generate code to fill in between a prefix and suffix. Requires a model that supports
+        fill-in-the-middle (FIM) tokens.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InfillRequest"
+      responses:
+        "200":
+          description: Infill completion
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompletionResponseNative"
+            text/event-stream:
+              schema:
+                type: string
+
+  # ============================================================
+  # Embeddings
+  # ============================================================
+  /v1/embeddings:
+    post:
+      operationId: createEmbedding
+      tags: [Embeddings]
+      summary: Create embeddings (OpenAI compatible)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmbeddingRequestOpenAI"
+      responses:
+        "200":
+          description: Embedding response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmbeddingResponseOpenAI"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /embedding:
+    post:
+      operationId: createEmbeddingNative
+      tags: [Embeddings]
+      summary: Create embedding (native format)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmbeddingRequestNative"
+      responses:
+        "200":
+          description: Embedding response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  embedding:
+                    type: array
+                    items:
+                      type: number
+                      format: float
+
+  /embeddings:
+    post:
+      operationId: createEmbeddingsNonPooled
+      tags: [Embeddings]
+      summary: Create embeddings (non-pooled, per-token)
+      description: Returns per-token embeddings when using `--pooling none`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmbeddingRequestOpenAI"
+      responses:
+        "200":
+          description: Non-pooled embedding response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    index:
+                      type: integer
+                    embedding:
+                      type: array
+                      items:
+                        type: array
+                        items:
+                          type: number
+                          format: float
+
+  # ============================================================
+  # Reranking
+  # ============================================================
+  /v1/rerank:
+    post:
+      operationId: rerank
+      tags: [Reranking]
+      summary: Rerank documents by relevance
+      description: |
+        Reranks documents by relevance to a query. Requires a reranker model loaded
+        with `--embedding --pooling rank`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RerankRequest"
+      responses:
+        "200":
+          description: Reranked results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RerankResponse"
+
+  /rerank:
+    post:
+      operationId: rerankLegacy
+      tags: [Reranking]
+      summary: Rerank documents (legacy path)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RerankRequest"
+      responses:
+        "200":
+          description: Reranked results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RerankResponse"
+
+  /reranking:
+    post:
+      operationId: rerankingLegacy
+      tags: [Reranking]
+      summary: Rerank documents (alias)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RerankRequest"
+      responses:
+        "200":
+          description: Reranked results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RerankResponse"
+
+  /v1/reranking:
+    post:
+      operationId: rerankingV1
+      tags: [Reranking]
+      summary: Rerank documents (v1 alias)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RerankRequest"
+      responses:
+        "200":
+          description: Reranked results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RerankResponse"
+
+  # ============================================================
+  # Tokenization
+  # ============================================================
+  /tokenize:
+    post:
+      operationId: tokenize
+      tags: [Tokenization]
+      summary: Tokenize text
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TokenizeRequest"
+      responses:
+        "200":
+          description: Tokenized output
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenizeResponse"
+
+  /detokenize:
+    post:
+      operationId: detokenize
+      tags: [Tokenization]
+      summary: Detokenize token IDs to text
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tokens]
+              properties:
+                tokens:
+                  type: array
+                  items:
+                    type: integer
+      responses:
+        "200":
+          description: Detokenized text
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  content:
+                    type: string
+                required: [content]
+
+  /apply-template:
+    post:
+      operationId: applyTemplate
+      tags: [Tokenization]
+      summary: Apply chat template
+      description: Applies the model's chat template to messages without running inference.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [messages]
+              properties:
+                messages:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/ChatMessage"
+      responses:
+        "200":
+          description: Formatted prompt
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  prompt:
+                    type: string
+                required: [prompt]
+
+  # ============================================================
+  # Image Generation
+  # ============================================================
+  /v1/images/generations:
+    post:
+      operationId: createImage
+      tags: [Image Generation]
+      summary: Generate images from text (OpenAI compatible)
+      description: |
+        Text-to-image generation using diffusion models. Requires `--diffusion-model` at server startup.
+        Supports SSE progress and optional previews when a TAESD model is loaded.
+
+        Each admitted generation receives a server ID. Successful JSON responses and SSE streams
+        expose it in `X-Generation-Id`; the final JSON includes `id`, `retention`, and `artifacts`.
+        Retained PNGs and their manifest are stored locally and can be retrieved after browser
+        disconnection or a server restart without relying on browser storage or PostgreSQL.
+        Storage failures are reported separately in `retention`; generation can succeed while
+        retention fails. Retain the response bytes when retention fails.
+
+        Model-specific defaults when `steps` or `cfg_scale` are 0:
+        - SD1.5/SD2.0: 50 steps, CFG 7.5
+        - SDXL: 30 steps, CFG 7.5
+        - FLUX.1/FLUX.2 Dev: 28 steps, CFG 3.5
+        - FLUX.2 Klein: 12 steps, CFG 3.5
+        - SD3/SD3.5: 28 steps, CFG 4.5
+        - Qwen-Image: 40 steps, CFG 2.5
+        - Chroma: 28 steps, CFG 1.0
+        - Krea-2 Turbo: 8 steps, CFG 1.0 (guidance disabled)
+        - Krea-2 Base: 28 steps, CFG 5.5 (standard convention; the reference guidance_scale 4.5)
+
+        `lora: {name, scale}` merges one LoRA adapter into the model on load (see `/v1/diffusion/models?category=lora`).
+        Krea-2 details: `docs/krea2.md`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImageGenerationRequest"
+      responses:
+        "200":
+          description: Generated image(s)
+          headers:
+            X-Generation-Id:
+              $ref: "#/components/headers/ImageGenerationId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImageGenerationResponse"
+            text/event-stream:
+              schema:
+                description: |
+                  SSE stream beginning with `{"id": "img-...", "status": "pending"}`.
+                  This initial event identifies the generation and is not a progress sample.
+                  Progress events: `{"step": int, "total_steps": int, "progress": float}`;
+                  optional `preview` contains a base64 PNG.
+                  Successful final event: full ImageGenerationResponse JSON including
+                  `id`, `retention`, and `artifacts`; streaming image data uses `b64_json`.
+                  Terminal failure events use `{"id": "img-...", "error": "message"}`;
+                  cancellation uses `{"id": "img-...", "cancelled": true}`. Retrieve the saved
+                  generation by ID to inspect its terminal state.
+                  A disconnected client can retrieve the same record while the worker continues.
+                  Terminated by `data: [DONE]`.
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /v1/images/edits:
+    post:
+      operationId: editImage
+      tags: [Image Generation]
+      summary: Edit an image (img2img / inpainting / reference conditioning)
+      description: |
+        Image-to-image transformation or inpainting. If `mask` is provided, performs inpainting
+        (white pixels = repaint, black = keep). Otherwise performs img2img with the given strength.
+
+        Models whose `capabilities.edit` is true with `max_reference_images` > 1 (FLUX.2 Klein;
+        Krea-2 with an in-context adapter merged via `lora`) take `images[]` as reference conditioning
+        instead. Krea-2 additionally accepts `grounding_px`, refuses `mask` and `ref_boost`, and takes
+        its output geometry from `size`, not from the references. See `docs/krea2.md`.
+
+        Edited outputs use the same server IDs, `X-Generation-Id` response header, local PNG
+        retention, and manifest/artifact retrieval routes as text-to-image generations.
+        The source reference images are not included in the retained output artifacts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImageEditRequest"
+      responses:
+        "200":
+          description: Edited image(s)
+          headers:
+            X-Generation-Id:
+              $ref: "#/components/headers/ImageGenerationId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImageGenerationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/images/generations/{id}:
+    get:
+      operationId: getImageGeneration
+      tags: [Image Generation]
+      summary: Retrieve a retained image generation record
+      description: |
+        Returns the local generation manifest, including pending or terminal status, request
+        metadata, retention status, and the PNG descriptors published so far. The same ID is
+        returned by image generation/edit responses and SSE metadata. Normal API authentication
+        applies when API keys are configured; a loaded diffusion model is not required.
+
+        Generation `status` and `retention.status` are independent. Previously published PNGs
+        may remain available even if a later image fails or a restart interrupts the run.
+        On startup, pending local manifests become failed records; existing artifact descriptors
+        are preserved. Terminal manifests are published before the worker reports idle.
+        If retention failed before a manifest could be written, this route returns 404.
+        Legacy database-only history rows do not necessarily have a local manifest.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/ImageGenerationId"
+      responses:
+        "200":
+          description: Generation manifest
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "private, no-store"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImageGenerationRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Unknown or invalid ID, missing manifest, or unreadable record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/images/generations/{id}/artifacts/{index}:
+    get:
+      operationId: getImageGenerationArtifact
+      tags: [Image Generation]
+      summary: Download a retained PNG
+      description: |
+        Serves the PNG described by a generation's `artifacts` array. This is an authenticated
+        same-server route, not a public or signed external URL. Clients using an API key must
+        supply its authentication header on the image request as well as on the history request.
+        Fetching bytes with authentication and creating a browser Blob URL supports preview and
+        download without exposing the API key in the image URL.
+
+        Only published descriptors can be read. Missing, unreadable, or size-mismatched files
+        return 404. A retained PNG can remain readable on a pending or failed generation.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/ImageGenerationId"
+        - name: index
+          in: path
+          required: true
+          description: Zero-based image index, encoded as one decimal digit
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 9
+      responses:
+        "200":
+          description: Retained PNG bytes
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "private, no-store"
+            X-Content-Type-Options:
+              schema:
+                type: string
+                const: nosniff
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Invalid index/ID or unavailable artifact
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/images/history:
+    get:
+      operationId: listImageGenerationHistory
+      tags: [Image Generation]
+      summary: List retained and database-recorded image generations
+      description: |
+        Returns local generation manifests even when PostgreSQL is not configured. When a
+        database is available, its image history is merged by exact generation ID; the local
+        manifest wins duplicate IDs. Rows are sorted by descending `created_at`, then descending
+        ID for ties, before applying pagination. Distinct IDs are retained even when prompt and
+        creation timestamp match. An empty history returns an empty list, not 501.
+
+        Local rows carry `retention` and `artifacts`. Legacy database-only rows may lack those
+        fields and have no retrievable pixels; absence does not imply pending retention.
+        Pending runs and failed/interrupted runs remain visible alongside completed generations.
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum number of rows; the server clamps values to 1..200
+          schema:
+            type: integer
+            default: 50
+            minimum: 1
+            maximum: 200
+        - name: offset
+          in: query
+          description: Number of rows to skip; the server clamps values to 0..10000
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+            maximum: 10000
+      responses:
+        "200":
+          description: Generation history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object:
+                    type: string
+                    const: list
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ImageHistoryGeneration"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/images/status:
+    get:
+      operationId: getImageStatus
+      tags: [Image Generation]
+      summary: Get image generation progress
+      description: |
+        `generation_id` identifies the active server generation once an ID has been assigned.
+        It is an empty string when no generation ID is active, including preparation before an ID
+        is assigned. Save an ID learned from this endpoint, the response header, or SSE metadata,
+        then retrieve its generation record to determine the terminal result. An idle status alone
+        does not identify which generation completed.
+      responses:
+        "200":
+          description: Current generation status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImageStatus"
+
+  # ============================================================
+  # Diffusion Training (Krea-2 LoRA) -- Llama extension
+  # ============================================================
+  /v1/diffusion/training/batches:
+    post:
+      operationId: createDiffusionTrainingBatch
+      tags: [Diffusion Auxiliary]
+      summary: Create a diffusion LoRA training batch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  description: Human-readable batch name
+                defaults:
+                  type: object
+                  properties:
+                    resolution:
+                      type: integer
+                      default: 512
+                      description: >-
+                        Default training resolution for items in this batch.
+                        Validated exactly as the job field is (a multiple of 16,
+                        64..2048); POST /v1/diffusion/training/jobs falls back to
+                        it when the request omits 'resolution'.
+                    caption_dropout:
+                      type: number
+                      default: 0.1
+                      description: >-
+                        Default caption dropout probability for this batch,
+                        0 <= p < 1; POST /v1/diffusion/training/jobs falls back to
+                        it when the request omits 'caption_dropout'.
+      responses:
+        "200":
+          description: Batch created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    description: "Generated batch id, e.g. batch_<32-char-random>"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+    get:
+      operationId: listDiffusionTrainingBatches
+      tags: [Diffusion Auxiliary]
+      summary: List diffusion LoRA training batches
+      description: Most-recently-created first.
+      responses:
+        "200":
+          description: Batch summaries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  batches:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DiffusionTrainingBatchSummary"
+
+  /v1/diffusion/training/batches/{id}:
+    get:
+      operationId: getDiffusionTrainingBatch
+      tags: [Diffusion Auxiliary]
+      summary: Get a diffusion LoRA training batch
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Batch detail
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/DiffusionTrainingBatchSummary"
+                  - type: object
+                    properties:
+                      dimensions:
+                        type: array
+                        description: Histogram of distinct (width, height) pairs across the batch's items
+                        items:
+                          type: object
+                          properties:
+                            width:
+                              type: integer
+                            height:
+                              type: integer
+                            count:
+                              type: integer
+                      jobs:
+                        type: array
+                        description: Ids of training jobs currently referencing this batch
+                        items:
+                          type: string
+        "404":
+          description: Batch not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: deleteDiffusionTrainingBatch
+      tags: [Diffusion Auxiliary]
+      summary: Delete a diffusion LoRA training batch
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Batch deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: boolean
+                  id:
+                    type: string
+        "400":
+          description: 'Batch is in use by one or more jobs: "batch is in use by job(s): <ids>"'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Batch not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/diffusion/training/batches/{id}/items:
+    post:
+      operationId: appendDiffusionTrainingBatchItems
+      tags: [Diffusion Auxiliary]
+      summary: Append items to a diffusion LoRA training batch
+      description: |
+        Repeatable and additive: the response's `count` is the batch's total item count after
+        this call, not just this call's delta. All-or-nothing per call -- if any item in `items`
+        fails validation, nothing from this call is written to disk.
+
+        Per-request caps (an append call decodes every image before writing anything, so an
+        unbounded request would be an unbounded allocation): at most 64 items per call, at most
+        96 MiB of cumulative decoded image bytes per call (roughly three max-size images), at
+        most 32 MB decoded size per image, at most 16 references per item, and the batch as a
+        whole may not exceed 10,000 items. A caption over 2000 characters is not rejected -- it
+        is a non-fatal warning in the response's `warnings` array and the item is still appended
+        (2000 characters is a character-count heuristic, not a token count against the encoder's
+        budget).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [image, caption]
+                    properties:
+                      image:
+                        type: string
+                        description: Base64-encoded (optionally data-URI-prefixed) training image
+                      caption:
+                        type: string
+                        description: Caption for this training item
+                      references:
+                        type: array
+                        maxItems: 16
+                        items:
+                          type: string
+                          description: Base64-encoded reference image
+      responses:
+        "200":
+          description: Items appended
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count:
+                    type: integer
+                    description: Total item count in the batch after appending
+                  warnings:
+                    type: array
+                    description: Non-fatal caption-length notices; empty when there are none
+                    items:
+                      type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: Batch not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/diffusion/training/recipes:
+    get:
+      operationId: listDiffusionTrainingRecipes
+      tags: [Diffusion Training]
+      summary: List model-specific LoRA training procedures
+      description: Read-only recipe metadata for automated clients. This endpoint never creates a batch or starts a GPU job.
+      responses:
+        "200":
+          description: Supported and explicitly unsupported training recipes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recipes]
+                properties:
+                  recipes:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DiffusionTrainingRecipe"
+
+  /v1/diffusion/training/recipes/{model}:
+    get:
+      operationId: getDiffusionTrainingRecipe
+      tags: [Diffusion Training]
+      summary: Get one model-specific LoRA training procedure
+      parameters:
+        - name: model
+          in: path
+          required: true
+          schema: { type: string, example: krea2-lora }
+      responses:
+        "200":
+          description: Recipe metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiffusionTrainingRecipe"
+        "404":
+          description: Recipe not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/diffusion/training/jobs:
+    post:
+      operationId: createDiffusionTrainingJob
+      tags: [Diffusion Training]
+      summary: Start a Krea-2 LoRA training job (or preprocess only)
+      description: |
+        With `dry_run: true` this builds the latent and fused-text caches only, into
+        `<models-dir>/training/jobs/<id>/`, and returns the cache manifest (200). Otherwise it
+        validates every field, refuses with 409 if another job is running or 400 if the estimated
+        working set does not fit in free device memory, and answers 202 with the new job id.
+
+        Every field is read with its declared type: a field of the wrong JSON type (for example
+        `"rank": "32"`) is a 400 naming the field, never a silent fall back to the default, and
+        an unknown field is a 400 as well.
+
+        Preprocessing (both forms) runs against the RESIDENT diffusion model, which must be a
+        loaded Krea-2 pipeline with no LoRA merged in, and refuses if the server process has
+        `LLAMA_KREA2_PAD=1` set (that padded prompt layout cannot be represented by the
+        trainer's suffix-only text mask).
+
+        While a job runs (including a dry run), `/v1/images/generations`,
+        `/v1/images/edits`, `/v1/videos/generations`, `/v1/videos/from-image`,
+        `POST /v1/videos/models/load` and `POST /v1/diffusion/models/load`
+        answer 503 with code `training_in_progress`, naming the job. The interlock runs both
+        ways: while a video render or video model load is in flight, this endpoint (real or
+        `dry_run`) refuses with 409 and code `video_in_progress` instead of the usual "another
+        job is running" 409. `GET /v1/videos/status` reports `device_busy` and
+        `device_busy_with` so the holder a refusal names can be inspected. The finished adapter is
+        written to `<models-dir>/gen/loras/<output_name>.gguf` and added to the model registry
+        immediately, so it is loadable with `lora: {name, scale}` with no rescan. `scope` `"full"`
+        adds the 38 text-side targets (`txtfusion.*`, `txtmlp.*`, `tmlp.*`, `tproj.1`) for 264
+        pairs; it requires `cache_mode: "taps"` (the refiner must be inside the training graph
+        for those targets to receive a gradient) AND a CUDA training backend (the text-fusion
+        backward contains an ADD into a permuted gradient view that the ggml CPU kernels
+        refuse). Both are refused with 400 at the request. `scope` `"official"` (226 pairs)
+        runs anywhere.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [batch]
+              properties:
+                batch:
+                  type: string
+                  description: Batch id to train on
+                dry_run:
+                  type: boolean
+                  description: Run preprocessing only and return the cache manifest (200 instead of 202)
+                base_model:
+                  type: string
+                  description: >-
+                    Registry id or path of the base krea2 GGUF. In the default
+                    cache_mode "fused" it MUST resolve to the resident model: the
+                    fused-text caches this job trains on are built by the resident
+                    checkpoint's per-checkpoint txtfusion weights, so naming a
+                    different checkpoint is refused with 400. In cache_mode "taps"
+                    any checkpoint is allowed, because the cache is pre-fusion and
+                    checkpoint-independent. Defaults to the resident model.
+                output_name:
+                  type: string
+                  description: |
+                    Required for a real job. Becomes <models-dir>/gen/loras/<output_name>.gguf;
+                    letters, digits, '.', '_' and '-' only, and may not start with '.'
+                rank:
+                  type: integer
+                  default: 32
+                  minimum: 1
+                  maximum: 128
+                  description: LoRA rank
+                alpha:
+                  type: number
+                  description: LoRA alpha; defaults to rank
+                learning_rate:
+                  type: number
+                  default: 0.0001
+                  description: Must be greater than 0 and at most 1
+                steps:
+                  type: integer
+                  description: Optimizer steps. One of steps/epochs is required; steps wins if both are given
+                epochs:
+                  type: integer
+                  description: Passes over the batch; converted to steps
+                batch_size:
+                  type: integer
+                  default: 4
+                  minimum: 1
+                  maximum: 64
+                  description: Gradient accumulation (the trainer's opt_period), not a batched forward
+                resolution:
+                  type: integer
+                  description: >-
+                    Square training resolution, a multiple of 16, 64..2048.
+                    Defaults to the batch's defaults.resolution (itself 512
+                    unless the batch set it).
+                caption_dropout:
+                  type: number
+                  description: >-
+                    0 to less than 1. Defaults to the batch's
+                    defaults.caption_dropout (itself 0.1 unless the batch set it).
+                seed:
+                  type: integer
+                  default: 42
+                warmup_steps:
+                  type: integer
+                  minimum: 0
+                  description: >-
+                    Length of the linear learning-rate warmup, in optimizer
+                    steps. The rate rises from learning_rate/warmup_steps on
+                    the first step to learning_rate on step warmup_steps, then
+                    holds. 0 disables warmup and holds learning_rate from the
+                    first step, which is what the reference Krea-2 recipe
+                    specifies. May not exceed the job's step count. Omitted, it
+                    defaults to about 10 percent of the run (max(1, steps/10)),
+                    the value this endpoint used before the field existed. The
+                    resolved value is echoed on the job as config.warmup_steps
+                    and config.effective.warmup_steps; because the default
+                    scales with the step count, two jobs that differ only in
+                    length also differ in warmup unless this field is set.
+                checkpoint_every_epochs:
+                  type: integer
+                  description: >-
+                    0 disables intermediate checkpoints. The default is derived
+                    from the run length (about ten checkpoints over the job),
+                    not fixed at 1.
+                checkpoint_keep:
+                  type: integer
+                  default: 3
+                  minimum: 0
+                  description: >-
+                    How many epoch checkpoints stay on disk: the newest
+                    `checkpoint_keep` are kept and older ones are deleted (and
+                    deregistered) as they are superseded; 0 keeps every one. At
+                    rank 32 an adapter is about 431 MB, so a 150-epoch job
+                    checkpointing every epoch would otherwise leave about 64 GB
+                    behind. The final adapter is never pruned.
+                scope:
+                  type: string
+                  enum: [official, full]
+                  default: official
+                  description: >-
+                    "official" (226 pairs, any backend) or "full" (264: adds txtfusion.*,
+                    txtmlp.*, tmlp.*, tproj.1). "full" needs cache_mode "taps" and a CUDA
+                    training backend.
+                force_cpu:
+                  type: boolean
+                  description: Load the trainer's DiT on the CPU backend
+                cache_mode:
+                  type: string
+                  enum: [fused, taps]
+                  default: fused
+                  description: >-
+                    Which text stream preprocessing caches. "fused" caches the
+                    post-refiner stream ([2560, rows]); fusion uses the RESIDENT
+                    checkpoint's per-checkpoint txtfusion weights, so
+                    'base_model' must be the resident model. "taps" caches the
+                    pre-fusion 12-layer encoder capture ([30720, rows]) plus a
+                    per-row mask; taps come from the shared text encoder, so the
+                    cache is checkpoint-independent and 'base_model' may name any
+                    checkpoint. The trainer consumes BOTH streams: in taps
+                    mode the text-fusion refiner runs INSIDE the training
+                    graph with the trained checkpoint's own weights, which is
+                    what makes scope "full" (training txtfusion.*) and
+                    training a checkpoint other than the resident one
+                    possible.
+      responses:
+        "200":
+          description: dry_run only -- preprocessing finished, the caches exist on disk
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  dry_run:
+                    type: boolean
+                  batch:
+                    type: string
+                  job_dir:
+                    type: string
+                  plan:
+                    type: string
+                    description: Absolute path to plan.json
+                  resolution:
+                    type: integer
+                  seed:
+                    type: integer
+                  cache_mode:
+                    type: string
+                    enum: [fused, taps]
+                    description: Which text stream these caches hold
+                  text_dim:
+                    type: integer
+                    description: >-
+                      Floats per text row: the DiT refiner width (2560) in fused
+                      mode, the stacked tap width (12 * 2560 = 30720) in taps mode
+                  text_taps:
+                    type: integer
+                    description: taps mode only -- captured encoder layers (12)
+                  text_tap_dim:
+                    type: integer
+                    description: taps mode only -- per-tap width (2560)
+                  empty_mask:
+                    type: string
+                    description: taps mode only -- absolute path to the empty prompt's row mask
+                  latent_elems:
+                    type: integer
+                    description: 16 * (resolution/8)^2
+                  max_text_rows:
+                    type: integer
+                  empty_text:
+                    type: string
+                  empty_rows:
+                    type: integer
+                  empty_text_bytes:
+                    type: integer
+                  encode_model:
+                    type: string
+                    description: Filename of the resident checkpoint that built these caches
+                  encode_model_sha256:
+                    type: string
+                    description: >-
+                      sha256 of that checkpoint; copied into the adapter as
+                      lora.encoded_with
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        index:
+                          type: integer
+                        latent:
+                          type: string
+                        latent_bytes:
+                          type: integer
+                        text:
+                          type: string
+                        text_rows:
+                          type: integer
+                        text_bytes:
+                          type: integer
+        "202":
+          description: Training job accepted and started
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum: [pending]
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: Batch not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >-
+            Another training job is already running (its id is named in the message), or a
+            video render / video model load holds the GPU (code `video_in_progress`, naming
+            it and pointing at GET /v1/videos/status and POST /v1/videos/cancel)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    get:
+      operationId: listDiffusionTrainingJobs
+      tags: [Diffusion Training]
+      summary: List training jobs
+      description: |
+        Most-recently-created first. A job that was pending/preprocessing/training when the
+        server stopped is listed as `failed` with error `server restarted`; its checkpoints
+        remain on disk and usable.
+      responses:
+        "200":
+          description: Job list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DiffusionTrainingJob"
+
+  /v1/diffusion/training/jobs/{id}:
+    delete:
+      operationId: deleteDiffusionTrainingJob
+      tags: [Diffusion Training]
+      summary: Delete a finished training job
+      description: |
+        Forgets a TERMINAL job (completed, failed or cancelled): its record, its `state.json`
+        and its job directory -- the latent and text caches, which are the bulk of the bytes --
+        and the pin it holds on its batch, so a batch whose jobs have all been deleted becomes
+        deletable.
+
+        A pending, preprocessing or training job is refused with 409: cancel it first. Adapters
+        are NOT deleted: they live in `<models-dir>/gen/loras`, are registered models, and
+        outliving the job that produced them is the point.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Job deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: boolean
+                  id:
+                    type: string
+        "409":
+          description: The job is still running; cancel it first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Training job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The job was forgotten but its directory could not be removed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+    get:
+      operationId: getDiffusionTrainingJob
+      tags: [Diffusion Training]
+      summary: Get a training job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Job status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiffusionTrainingJob"
+        "404":
+          description: Training job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/diffusion/training/jobs/{id}/events:
+    get:
+      operationId: getDiffusionTrainingJobEvents
+      tags: [Diffusion Training]
+      summary: Stream a training job's events (SSE)
+      description: |
+        Each `data:` line is one JSON event carrying `type`, `seq`, `created` and `job`. Types:
+        `preprocess` {done, total}, `step` {step, total_steps, loss, lr, grad_norm, clip_coef,
+        clipped_steps}, `epoch` {epoch,
+        total_epochs, step, loss}, `checkpoint` {path, epoch}, `completed` {path, steps, epochs},
+        `failed` {reason}, `cancelled` {checkpoint}. The stream ends with `data: [DONE]`. A late
+        reader is seeded with the backlog so the whole run replays, except `step` events, which
+        are dropped from the backlog once it passes 1000 entries (every other type is always
+        replayable). Pass `?seq=<n>` to skip events already seen on reconnect.
+
+        On a `step` event, `grad_norm` is the PRE-CLIP global gradient norm, `clip_coef` is the
+        factor that step's gradients were multiplied by (`clamp(max_grad_norm / clamp(norm, 1e-6,
+        1e10), 0, 1)`, exactly 1 when clipping is disabled or nothing needed clipping) and
+        `clipped_steps` is the cumulative count of completed steps whose coefficient was below 1.
+        A step that FAILS emits no event at all, so these never carry a stale value from an
+        earlier step. They are telemetry: nothing in the server acts on them.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: seq
+          in: query
+          required: false
+          description: Skip backlog events with seq <= n (reconnect dedup)
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "404":
+          description: Training job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/diffusion/training/jobs/{id}/cancel:
+    post:
+      operationId: cancelDiffusionTrainingJob
+      tags: [Diffusion Training]
+      summary: Cancel a training job
+      description: |
+        Cooperative: the worker stops at the next step boundary and writes a checkpoint of what
+        it has learned so far before the job becomes `cancelled`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cancellation requested
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiffusionTrainingJob"
+        "400":
+          description: 'Job is not running: "training job ''<id>'' is not running (status: <status>)"'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Training job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  # ============================================================
+  # Video Generation
+  # ============================================================
+  /v1/videos/generations:
+    post:
+      operationId: createVideo
+      tags: [Video Generation]
+      summary: Generate video from text
+      description: |
+        Text-to-video generation using video diffusion models.
+        Requires `--video-model` or a video-capable diffusion model.
+
+        Model-specific defaults when `steps` or `cfg_scale` are 0:
+        - AnimateDiff: 25 steps, CFG 7.5
+        - SVD/SVD-XT: 25 steps, CFG 2.5
+        - CogVideo/CogVideoX: 50 steps, CFG 6.0
+        - Wan 2.1/2.2: 30 steps, CFG 5.0
+        - HunyuanVideo: 50 steps, CFG 1.0
+        - Mochi: 50 steps, CFG 4.5
+        MSR reference images (1..5 subjects) are accepted when the loaded
+        LTX-2.5 model carries the MSR adapter; GET /v1/videos/models/status
+        reports `references_supported` so a client can gate its UI.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VideoGenerationRequest"
+      responses:
+        "200":
+          description: Generated video
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VideoGenerationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/videos/from-image:
+    post:
+      operationId: createVideoFromImage
+      tags: [Video Generation]
+      summary: Generate video from image (SVD)
+      description: |
+        Image-to-video generation, primarily for Stable Video Diffusion (SVD) models.
+        The `motion_bucket_id` controls the amount of motion in the output.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VideoFromImageRequest"
+      responses:
+        "200":
+          description: Generated video
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VideoGenerationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/videos/models/load:
+    post:
+      operationId: loadVideoModel
+      tags: [Video Generation]
+      summary: Load a video model into the video context, optionally with an adapter merged in
+      description: |
+        Answers `202` and loads in the background; poll `GET /v1/videos/models/status`
+        until `state` is `ready` or `failed`. `{"wait": true}` holds the connection
+        and answers `200` once loaded. A model already resident with the SAME adapter
+        and scale answers `200` as a no-op; the same model mid-load answers `202`
+        again; a different model mid-load answers `409`.
+
+        `lora` names an adapter converted for this architecture
+        (`scripts/convert-lora.py --arch ltx25`). It is MERGED INTO THE WEIGHTS at
+        load time and cannot be removed afterwards, so the model-adapter pair is the
+        loaded identity: asking for a different adapter, a different scale, or no
+        adapter at all is a real reload, never a `200` no-op. A partial merge (any
+        adapter tensor that matches nothing) fails the whole load. Currently LTX-2.5
+        only; an adapter for another architecture is refused with `400` naming the
+        converter. A wrong JSON type for `lora` or `lora_scale` is a `400` naming the
+        field, checked before the model is resolved.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              properties:
+                model:
+                  type: string
+                  description: Installed filename from GET /v1/diffusion/models (category video)
+                wait:
+                  type: boolean
+                  default: false
+                  description: Hold the connection and answer 200 once loaded
+                lora:
+                  type: string
+                  description: Installed adapter filename with lora_base_arch "ltx2.5"; omit for none
+                lora_scale:
+                  type: number
+                  minimum: 0
+                  default: 1.0
+                  description: Merge scale; 0 is a legal identity control and still reports the adapter
+      responses:
+        '200':
+          description: Loaded (wait true), or already resident with this adapter and scale
+        '202':
+          description: Accepted; poll GET /v1/videos/models/status
+        '400':
+          description: Bad field type, non-finite or negative lora_scale, not a LoRA, or an adapter for another architecture
+        '404':
+          description: Unknown model or adapter; the message points at the catalogue
+        '409':
+          description: A different video model is loading, an unload is in progress, or a render or training job holds the device
+  /v1/videos/history:
+    get:
+      tags: [Video]
+      summary: Video generation history (rows only; the bytes live in the browser that rendered them)
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200': { description: List of video generation rows }
+        '501': { description: Database persistence not configured }
+    delete:
+      tags: [Video]
+      summary: Forget every video generation on this server
+      description: What makes a cleared video gallery stay cleared across a reload. 501 without a database.
+      responses:
+        '200': { description: "{deleted: n}" }
+        '501': { description: Database persistence not configured }
+  /v1/videos/history/{id}:
+    delete:
+      tags: [Video]
+      summary: Forget one video generation
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: "vid-..." }
+      responses:
+        '200': { description: "{deleted: true}" }
+        '400': { description: Malformed id }
+        '404': { description: No such video generation }
+        '501': { description: Database persistence not configured }
+  /v1/videos/models/unload:
+    post:
+      operationId: unloadVideoModel
+      tags: [Video Generation]
+      summary: Release the video slot without restarting the server
+      description: |
+        Frees the resident video model (and any adapter merged into it, which
+        cannot be un-merged) and returns the device. Idempotent: an empty slot
+        answers `200` with `unloaded: null`. Claimed and checked exactly as a load
+        is, so a render or a load in flight answers `409` rather than freeing
+        weights something is reading. Before this route the only way to give the
+        GPU back was a process restart.
+      responses:
+        '200':
+          description: Slot is empty
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: {type: string, enum: [unloaded]}
+                  model_loaded: {type: boolean}
+                  unloaded:
+                    type: string
+                    nullable: true
+                    description: The model that was resident, or null if none was
+                  lora:
+                    type: string
+                    nullable: true
+                    description: The adapter that had been merged into it, or null
+                  lora_scale:
+                    type: number
+                    nullable: true
+        '409':
+          description: A load or a render holds the device
+  /v1/videos/models/status:
+    get:
+      operationId: getVideoModelStatus
+      tags: [Video Generation]
+      summary: Poll the video model lifecycle
+      responses:
+        '200':
+          description: Lifecycle snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state:
+                    type: string
+                    enum: [unloaded, loading, ready, failed]
+                  model:
+                    type: string
+                    nullable: true
+                  loading:
+                    type: string
+                    nullable: true
+                    description: The model being loaded, while state is loading
+                  evicts:
+                    type: string
+                    nullable: true
+                  error:
+                    type: string
+                    nullable: true
+                  generating:
+                    type: boolean
+                  width:
+                    type: integer
+                  height:
+                    type: integer
+                  lora:
+                    type: string
+                    nullable: true
+                    description: The adapter merged into the resident model, or null. Merged weights are indistinguishable from base weights by inspection, so this is the only way to know.
+                  lora_scale:
+                    type: number
+                    nullable: true
+                  references_supported:
+                    type: boolean
+                    nullable: true
+                    description: >-
+                      Whether the resident model can take MSR subject references at all;
+                      false when none is loaded. Absent on servers older than the flag,
+                      which a client must read as unknown rather than allowed.
+                  instance:
+                    type: object
+                    properties:
+                      machine:
+                        type: string
+                      port:
+                        type: integer
+  /v1/videos/status:
+    get:
+      operationId: getVideoStatus
+      tags: [Video Generation]
+      summary: Get video generation progress
+      responses:
+        "200":
+          description: Current video generation status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VideoStatus"
+
+  # ============================================================
+  # LoRA Adapters
+  # ============================================================
+  /lora-adapters:
+    get:
+      operationId: getLoraAdapters
+      tags: [LoRA]
+      summary: List loaded LoRA adapters
+      responses:
+        "200":
+          description: LoRA adapter list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LoraAdapter"
+    post:
+      operationId: setLoraAdapters
+      tags: [LoRA]
+      summary: Load or configure LoRA adapters
+      description: |
+        Supports two entry formats in the array:
+        - **By ID**: `{"id": 0, "scale": 1.5}` — adjust scale of an already-loaded adapter
+        - **By path**: `{"path": "/path/to/adapter.gguf", "scale": 1.0}` — load a new adapter from disk
+
+        Path-based entries are loaded first, then ID-based scale adjustments are applied.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: integer
+                    description: Adapter ID from GET /lora-adapters (for scale adjustment)
+                  path:
+                    type: string
+                    description: File path to a LoRA adapter GGUF (for loading new adapters)
+                  scale:
+                    type: number
+                    format: float
+                    description: Scale factor (0.0 to disable, 1.0 full strength)
+                    default: 1.0
+      responses:
+        "200":
+          description: Adapters updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+
+  # ============================================================
+  # Slots
+  # ============================================================
+  /slots:
+    get:
+      operationId: getSlots
+      tags: [Slots]
+      summary: Get processing slot status
+      description: |
+        Returns the status of all inference slots. Requires the server to NOT be started
+        with `--no-slots`. Use `fail_on_no_slot=1` to get 503 when all slots are busy.
+      parameters:
+        - name: fail_on_no_slot
+          in: query
+          schema:
+            type: integer
+            enum: [0, 1]
+          description: Return 503 if no slots are available
+      responses:
+        "200":
+          description: Slot status list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Slot"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /slots/{id_slot}:
+    post:
+      operationId: manageSlot
+      tags: [Slots]
+      summary: Save, restore, or erase slot KV cache
+      parameters:
+        - name: id_slot
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: action
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [save, restore, erase]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                filename:
+                  type: string
+                  description: Cache file path (required for save/restore)
+      responses:
+        "200":
+          description: Action completed
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/SlotSaveResponse"
+                  - $ref: "#/components/schemas/SlotRestoreResponse"
+                  - $ref: "#/components/schemas/SlotEraseResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  # ============================================================
+  # Monitoring & Properties
+  # ============================================================
+  /props:
+    get:
+      operationId: getProps
+      tags: [Monitoring]
+      summary: Get server properties
+      responses:
+        "200":
+          description: Server properties
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServerProps"
+    post:
+      operationId: setProps
+      tags: [Monitoring]
+      summary: Update server properties
+      description: Requires the server to be started with `--props`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Properties updated
+
+  /api/show:
+    post:
+      operationId: showModel
+      tags: [Monitoring]
+      summary: Show model info (Ollama compatible)
+      responses:
+        "200":
+          description: Model information
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /metrics:
+    get:
+      operationId: getMetrics
+      tags: [Monitoring]
+      summary: Prometheus metrics
+      description: Returns Prometheus-compatible metrics. Requires `--metrics` at server startup.
+      responses:
+        "200":
+          description: Prometheus text metrics
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: |
+                  # HELP llamacpp:prompt_tokens_total Number of prompt tokens processed
+                  # TYPE llamacpp:prompt_tokens_total counter
+                  llamacpp:prompt_tokens_total 1234
+                  # HELP llamacpp:tokens_predicted_total Number of tokens predicted
+                  # TYPE llamacpp:tokens_predicted_total counter
+                  llamacpp:tokens_predicted_total 5678
+                  llamacpp:prompt_tokens_seconds 100.5
+                  llamacpp:predicted_tokens_seconds 50.2
+                  llamacpp:kv_cache_usage_ratio 0.75
+                  llamacpp:kv_cache_tokens 2048
+                  llamacpp:requests_processing 2
+                  llamacpp:requests_deferred 0
+                  llamacpp:n_tokens_max 4096
+
+  # ============================================================
+  # Router
+  # ============================================================
+  /models/load:
+    post:
+      operationId: loadModel
+      tags: [Router]
+      summary: Load a model (router mode)
+      description: Load a model by name or HuggingFace repo. Only available in router mode.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  description: Model name or HuggingFace repo ID
+      responses:
+        "200":
+          description: Model loading initiated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  name:
+                    type: string
+                  status:
+                    type: string
+                    enum: [loading]
+
+  /models/unload:
+    post:
+      operationId: unloadModel
+      tags: [Router]
+      summary: Unload a model (router mode)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+      responses:
+        "200":
+          description: Model unloaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  name:
+                    type: string
+                  status:
+                    type: string
+                    enum: [unloaded]
+
+  # ============================================================
+  # Model Presets
+  # ============================================================
+  /v1/videos/training/capabilities:
+    get:
+      operationId: getVideoTrainingCapabilities
+      tags: [Video Training]
+      summary: What LTX-2.5 training this server can do
+      description: |
+        Jobs are enabled only when the server was started with `--models-dir` AND
+        `LLAMA_LTX2_TRAINING_PROFILE` names an administrator-owned profile
+        (absolute `python` and `service_script`). Otherwise `training_enabled` is
+        false and `reason` says which is missing. Today only still-image appearance
+        training is qualified; `reference_images`, `timestamped_keyframes` and
+        `runtime_lora_loading` report false.
+      responses:
+        '200':
+          description: Capabilities
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  model_family: {type: string}
+                  training_enabled: {type: boolean}
+                  status: {type: string, enum: [appearance_training_available, not_configured]}
+                  reason: {type: string}
+                  training_modes: {type: array, items: {type: string}}
+                  reference_images: {type: boolean}
+                  timestamped_keyframes: {type: boolean}
+                  continue:
+                    type: boolean
+                    default: false
+                    description: Continue the previous LTX-2.5 render on the loaded model from its last overlap latents (a film of shots). Same model, size and fps; frames a positive multiple of 8; no image or keyframes. 409 when nothing is held (see carry_frames on GET /v1/videos/models/status). Response carries continued and carried_frames.
+                  runtime_lora_loading: {type: boolean}
+  /v1/videos/training/jobs:
+    get:
+      operationId: listVideoTrainingJobs
+      tags: [Video Training]
+      summary: List LTX-2.5 training jobs
+      responses:
+        '200':
+          description: Jobs, empty on a server without a models directory
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: {type: array, items: {type: object}}
+    post:
+      operationId: createVideoTrainingJob
+      tags: [Video Training]
+      summary: Submit an LTX-2.5 LoRA training job
+      description: |
+        Unknown fields are a `400`. `idempotency_key` replays the identical request
+        as the existing job (`200`) and refuses a different one under the same key
+        (`409`). One job at a time; a running job, an image generation in
+        preparation, a video render, or a Krea-2 training job holding the GPU all
+        answer `409`. `501` when training is not configured (see capabilities).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dataset_id]
+              properties:
+                dataset_id: {type: string}
+                steps: {type: integer}
+                rank: {type: integer}
+                learning_rate: {type: number}
+                seed: {type: integer}
+                width: {type: integer}
+                height: {type: integer}
+                checkpoint_interval: {type: integer}
+                idempotency_key: {type: string}
+      responses:
+        '202':
+          description: Accepted, status pending
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string}
+                  status: {type: string}
+        '200':
+          description: Idempotent replay of an existing job
+        '400':
+          description: Bad or unknown field
+        '409':
+          description: Busy, or idempotency_key reused for a different request
+        '501':
+          description: Training not configured on this server
+  /v1/videos/training/jobs/{id}:
+    get:
+      operationId: getVideoTrainingJob
+      tags: [Video Training]
+      summary: Read one job's control record and latest worker status
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200': {description: Job}
+        '404': {description: Unknown or unreadable job}
+  /v1/videos/training/jobs/{id}/cancel:
+    post:
+      operationId: cancelVideoTrainingJob
+      tags: [Video Training]
+      summary: Cancel a running job (cooperative; the worker is reaped)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '202': {description: Cancelling}
+        '200': {description: Already terminal; the job record is returned}
+        '404': {description: Unknown job}
+        '409': {description: Job is owned by another server sharing the models store}
+  /v1/videos/training/jobs/{id}/checkpoints:
+    get:
+      operationId: listVideoTrainingCheckpoints
+      tags: [Video Training]
+      summary: List the job's saved LoRA checkpoints
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Checkpoint files under the job's run directory
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string}
+                  data: {type: array, items: {type: object}}
+        '404': {description: Unknown job}
+  /v1/videos/training/jobs/{id}/events:
+    get:
+      operationId: streamVideoTrainingEvents
+      tags: [Video Training]
+      summary: Stream job status snapshots (SSE)
+      description: |
+        `text/event-stream`; each `data:` line is the job's current status snapshot,
+        and the stream ends with `data: [DONE]` once the job is terminal.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200': {description: SSE stream}
+        '404': {description: Unknown job}
+  /v1/models/presets:
+    get:
+      operationId: listModelPresets
+      tags: [Model Presets]
+      summary: List all model presets
+      description: |
+        Returns a list of all configured model presets with their current status and settings.
+        Each preset includes the model path and server configuration parameters.
+      responses:
+        "200":
+          description: List of model presets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelPresetList"
+    post:
+      operationId: addOrUpdateModelPreset
+      tags: [Model Presets]
+      summary: Add or update a model preset
+      description: |
+        Creates a new model preset or updates an existing one. Settings use CLI argument names
+        without leading dashes (e.g. `"n-gpu-layers"` instead of `"--n-gpu-layers"`).
+
+        The model starts in `unloaded` state after being added. Use `POST /models/load` with
+        the preset name to load and activate the model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ModelPresetRequest"
+      responses:
+        "200":
+          description: Preset added or updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  name:
+                    type: string
+                    description: Name of the created or updated preset
+                required: [success, name]
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/models/presets/{name}:
+    delete:
+      operationId: deleteModelPreset
+      tags: [Model Presets]
+      summary: Remove a model preset
+      description: |
+        Deletes a model preset by name. If the model is currently loaded and active,
+        it will be automatically unloaded before removal.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Name of the preset to delete
+      responses:
+        "200":
+          description: Preset removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  name:
+                    type: string
+                    description: Name of the removed preset
+                required: [success, name]
+        "404":
+          description: Preset not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  # ============================================================
+  # Fine-tuning
+  # ============================================================
+  /v1/fine-tuning/jobs:
+    post:
+      operationId: createFineTuningJob
+      tags: [Fine-tuning]
+      summary: Create fine-tuning job
+      description: |
+        Create a new fine-tuning job for a model. The training file must be a .jsonl file
+        with chat-format training examples.
+
+        **Router mode**: In router mode, the `model` field in the request body identifies which
+        child instance to forward the training request to. The instance must be loaded.
+
+        **Training auto-reload**: If the currently loaded model has settings that are incompatible
+        with training (e.g. memory-mapped weights, non-F32 KV cache, or flash attention enabled),
+        the server will automatically reload the model with training-compatible settings
+        (`no_mmap`, F32 KV cache, `flash_attn` off) before starting the job. Once training
+        completes, the original model settings are automatically restored. This eliminates the
+        previous 400 errors for incompatible model configurations.
+
+        **LoRA auto-fallback**: If the model is too large for full fine-tuning (training state
+        would exceed 32 GiB), LoRA fine-tuning is automatically enabled. This trains only
+        low-rank adapter matrices (~0.1-1% of parameters) instead of all model weights.
+        The trained LoRA adapter is saved as a GGUF file. You can also force LoRA mode via
+        `use_lora: true` in hyperparameters.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              properties:
+                model:
+                  type: string
+                  description: Model identifier to fine-tune
+                training_file:
+                  type: string
+                  description: |
+                    Local filesystem path to a training data file.
+                    Preferred for large datasets (>5MB) as it enables streaming
+                    and avoids HTTP body size limits. The file is read line-by-line
+                    during training, never loaded fully into memory.
+                training_data:
+                  type: string
+                  description: |
+                    Raw training text (inline in POST body).
+                    For small datasets only. For large datasets, use training_file.
+                training_tokens:
+                  type: array
+                  items:
+                    type: integer
+                  description: Pre-tokenized training data (array of token IDs)
+                hyperparameters:
+                  type: object
+                  properties:
+                    n_epochs:
+                      type: integer
+                      description: Number of training epochs
+                    learning_rate:
+                      type: number
+                      format: float
+                      description: Learning rate
+                    batch_size:
+                      type: integer
+                      description: Training batch size
+                    n_ctx:
+                      type: integer
+                      description: Context length for training
+                    validation_split:
+                      type: number
+                      format: float
+                      description: Fraction of data to use for validation
+                    optimizer:
+                      type: string
+                      description: Optimizer algorithm
+                    context_length:
+                      type: integer
+                      default: 0
+                      minimum: 0
+                      description: |
+                        Override context length for training. The model is reloaded with this
+                        context size, reducing KV cache memory. 0 = use the model's current
+                        context length. Recommended: 512-2048 for large models.
+                    use_lora:
+                      type: boolean
+                      default: false
+                      description: |
+                        Force LoRA fine-tuning mode. When false, LoRA is still auto-enabled
+                        if the model is too large for full fine-tuning (training state > 32 GiB).
+                    lora_rank:
+                      type: integer
+                      default: 16
+                      minimum: 1
+                      description: LoRA rank (number of low-rank dimensions)
+                    lora_alpha:
+                      type: number
+                      format: float
+                      default: 0.0
+                      description: LoRA alpha scaling factor (0 = same as rank)
+                    chunk_tokens:
+                      type: integer
+                      default: 0
+                      minimum: 0
+                      description: |
+                        Split the token vector into chunks of this size for memory-efficient training.
+                        Each chunk is trained sequentially within an epoch; optimizer state persists
+                        across chunks. Chunks overlap by n_ctx tokens for continuity.
+                        0 = no chunking (load all data at once). Recommended: 500000-1000000 for
+                        large datasets that would otherwise exceed available memory.
+      responses:
+        "200":
+          description: Fine-tuning job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FineTuningJob"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+    get:
+      operationId: listFineTuningJobs
+      tags: [Fine-tuning]
+      summary: List fine-tuning jobs
+      description: |
+        In router mode, the `model` query parameter is required to identify which
+        child instance to query for jobs.
+      parameters:
+        - name: model
+          in: query
+          required: false
+          description: Model name (required in router mode)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: List of fine-tuning jobs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/FineTuningJob"
+
+  /v1/fine-tuning/jobs/{job_id}:
+    get:
+      operationId: getFineTuningJob
+      tags: [Fine-tuning]
+      summary: Get fine-tuning job details
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: model
+          in: query
+          required: false
+          description: Model name (required in router mode)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Fine-tuning job details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FineTuningJob"
+        "404":
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/fine-tuning/jobs/{job_id}/events:
+    get:
+      operationId: getFineTuningJobEvents
+      tags: [Fine-tuning]
+      summary: Stream training events (SSE)
+      description: |
+        Stream training events for a fine-tuning job via Server-Sent Events.
+        Events include loss, accuracy, and epoch/batch progress updates.
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: model
+          in: query
+          required: false
+          description: Model name (required in router mode)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE stream of training events
+          content:
+            text/event-stream:
+              schema:
+                description: |
+                  SSE stream of training events with loss, accuracy, and epoch/batch progress.
+                  Each event is prefixed with `data: ` and the stream terminates with `data: [DONE]`.
+                type: string
+
+  /v1/fine-tuning/jobs/{job_id}/cancel:
+    post:
+      operationId: cancelFineTuningJob
+      tags: [Fine-tuning]
+      summary: Cancel fine-tuning job
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: model
+          in: query
+          required: false
+          description: Model name (required in router mode)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cancelled fine-tuning job
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FineTuningJob"
+        "404":
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/fine-tuning/jobs/{job_id}/save:
+    post:
+      operationId: saveFineTunedModel
+      tags: [Fine-tuning]
+      summary: Save fine-tuned model
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: model
+          in: query
+          required: false
+          description: Model name (required in router mode)
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                  description: Save path for .gguf output file
+      responses:
+        "200":
+          description: Model saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  saved_to:
+                    type: string
+                  status:
+                    type: string
+                  s3_uri:
+                    type: string
+                    nullable: true
+
+  # ============================================================
+  # S3 Storage
+  # ============================================================
+  /v1/models/remote:
+    get:
+      operationId: listRemoteModels
+      tags: [S3 Storage]
+      summary: List models in S3 bucket
+      parameters:
+        - name: prefix
+          in: query
+          schema:
+            type: string
+          description: Filter models by key prefix
+      responses:
+        "200":
+          description: List of models in S3
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object:
+                    type: string
+                    enum: [list]
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/S3ObjectInfo"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /v1/models/pull:
+    post:
+      operationId: pullModel
+      tags: [S3 Storage]
+      summary: Download model from S3 to local cache
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              properties:
+                model:
+                  type: string
+                  description: S3 key or s3:// URI of the model to download
+      responses:
+        "200":
+          description: Model downloaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                  model:
+                    type: string
+                  local_path:
+                    type: string
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /v1/models/push:
+    post:
+      operationId: pushModel
+      tags: [S3 Storage]
+      summary: Upload local model to S3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path, key]
+              properties:
+                path:
+                  type: string
+                  description: Local file path of the model to upload
+                key:
+                  type: string
+                  description: S3 key to upload the model to
+      responses:
+        "200":
+          description: Model uploaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                  key:
+                    type: string
+                  path:
+                    type: string
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /v1/models/cache:
+    get:
+      operationId: listCachedModels
+      tags: [S3 Storage]
+      summary: List cached S3 models
+      responses:
+        "200":
+          description: List of cached models
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object:
+                    type: string
+                    enum: [list]
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/S3CacheEntry"
+                  cache_size:
+                    type: integer
+                    format: int64
+                    description: Total cache size in bytes
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      operationId: evictCachedModel
+      tags: [S3 Storage]
+      summary: Evict model from S3 cache
+      parameters:
+        - name: key
+          in: query
+          required: true
+          schema:
+            type: string
+          description: S3 key of the model to evict from cache
+      responses:
+        "200":
+          description: Model evicted from cache
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                  key:
+                    type: string
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  # ============================================================
+  # HuggingFace
+  # ============================================================
+  /v1/models/hf/resolve:
+    post:
+      operationId: resolveHFModel
+      tags: [HuggingFace]
+      summary: Resolve HF repo:tag to GGUF filename
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              properties:
+                model:
+                  type: string
+                  description: "HuggingFace model identifier (e.g. \"unsloth/Qwen3-Coder-Next-GGUF:Q4_K_M\")"
+      responses:
+        "200":
+          description: Resolved GGUF file info
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  repo:
+                    type: string
+                  gguf_file:
+                    type: string
+                  mmproj_file:
+                    type: string
+                    nullable: true
+        "404":
+          description: Model not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/models/hf/pull:
+    post:
+      operationId: pullHFModel
+      tags: [HuggingFace]
+      summary: Download model from HuggingFace
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              properties:
+                model:
+                  type: string
+                  description: HuggingFace model identifier
+      responses:
+        "200":
+          description: Model downloaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                  model:
+                    type: string
+                  repo:
+                    type: string
+                  gguf_file:
+                    type: string
+                  local_path:
+                    type: string
+                  mmproj_file:
+                    type: string
+                    nullable: true
+                  mmproj_local_path:
+                    type: string
+                    nullable: true
+        "404":
+          description: Model not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Download failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/models/hf/cached:
+    get:
+      operationId: listCachedHFModels
+      tags: [HuggingFace]
+      summary: List cached HuggingFace models
+      responses:
+        "200":
+          description: List of cached HuggingFace models
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object:
+                    type: string
+                    enum: [list]
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/HFCachedModel"
+
+components:
+  # ============================================================
+  # Security Schemes
+  # ============================================================
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: "Bearer token authentication via Authorization: Bearer <api-key>"
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: "API key via X-Api-Key header (Anthropic-style)"
+
+  headers:
+    ImageGenerationId:
+      description: Server generation ID for retrieving the manifest and retained output PNGs
+      schema:
+        $ref: "#/components/schemas/ImageGenerationId"
+
+  # ============================================================
+  # Reusable Responses
+  # ============================================================
+  responses:
+    BadRequest:
+      description: Invalid request parameters
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: "Invalid parameter: size must be WxH format"
+              type: invalid_request_error
+              code: 400
+
+    Unauthorized:
+      description: Missing or invalid API key
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: "Invalid API Key"
+              type: authentication_error
+              code: 401
+
+    Unavailable:
+      description: Server not ready (model loading or busy)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              message: "Loading model"
+              type: unavailable_error
+              code: 503
+
+  # ============================================================
+  # Schemas
+  # ============================================================
+  schemas:
+    # ----------------------------------------------------------
+    # Common
+    # ----------------------------------------------------------
+    DiffusionTrainingRecipe:
+      type: object
+      required: [id, model_families, status, procedure, requirements, limitations]
+      properties:
+        id: { type: string }
+        model_families:
+          type: array
+          items: { type: string }
+        status:
+          type: string
+          enum: [implemented, unsupported]
+        endpoint:
+          type: [string, 'null']
+        procedure:
+          type: array
+          items: { type: string }
+        defaults:
+          type: object
+          additionalProperties: true
+        requirements:
+          type: array
+          items: { type: string }
+        limitations:
+          type: array
+          items: { type: string }
+        encoder_compatibility:
+          type: object
+          additionalProperties: true
+        encoder_replacement:
+          type: string
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code]
+          properties:
+            message:
+              type: string
+            type:
+              type: string
+              enum:
+                - invalid_request_error
+                - authentication_error
+                - not_found_error
+                - server_error
+                - unavailable_error
+            code:
+              type: integer
+
+    # ----------------------------------------------------------
+    # Models
+    # ----------------------------------------------------------
+    RouterSettings:
+      type: object
+      properties:
+        default_model:
+          type: [string, "null"]
+          description: |
+            The model a request that names none is routed to, and what a fresh
+            web UI session selects. `null` clears it.
+          example: gemma-4-26B-A4B-it-UD-Q4_K_XL
+        image_model:
+          type: [string, "null"]
+          description: |
+            The diffusion model the chat's `generate_image` tool renders with.
+            `null` means this host has no image model configured, and the web UI
+            must not offer the tool to the chat model at all. Names a model
+            `POST /v1/images/generations` accepts (see `GET /v1/diffusion/models`).
+            Clearing it clears `image_lora` with it.
+          example: krea2-turbo-q8_0.gguf
+        image_lora:
+          type: [string, "null"]
+          description: The adapter merged for the chat tool's renders, if any.
+          example: krea2-lora-neondrip.gguf
+        image_lora_scale:
+          type: number
+          default: 1
+          description: Adapter strength for `image_lora`. Must be a finite number.
+          example: 0.8
+
+    ModelList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum: [list]
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Model"
+
+    Model:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Model identifier (file path or name)
+        object:
+          type: string
+          enum: [model]
+        created:
+          type: integer
+          format: int64
+          description: Unix timestamp
+        owned_by:
+          type: string
+          default: llamacpp
+        meta:
+          type: object
+          properties:
+            vocab_type:
+              type: integer
+            n_vocab:
+              type: integer
+            n_ctx_train:
+              type: integer
+            n_embd:
+              type: integer
+            n_params:
+              type: integer
+              format: int64
+            size:
+              type: integer
+              format: int64
+
+    # ----------------------------------------------------------
+    # Chat Completions
+    # ----------------------------------------------------------
+    ChatMessage:
+      type: object
+      required: [role]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant, tool]
+        content:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                $ref: "#/components/schemas/ContentPart"
+        name:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            $ref: "#/components/schemas/ToolCall"
+        tool_call_id:
+          type: string
+
+    ContentPart:
+      oneOf:
+        - type: object
+          required: [type, text]
+          properties:
+            type:
+              type: string
+              enum: [text]
+            text:
+              type: string
+        - type: object
+          required: [type, image_url]
+          properties:
+            type:
+              type: string
+              enum: [image_url]
+            image_url:
+              type: object
+              required: [url]
+              properties:
+                url:
+                  type: string
+                  description: Image URL or data URI (data:image/png;base64,...)
+
+    ToolCall:
+      type: object
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum: [function]
+        function:
+          type: object
+          properties:
+            name:
+              type: string
+            arguments:
+              type: string
+
+    ToolDefinition:
+      type: object
+      required: [type, function]
+      properties:
+        type:
+          type: string
+          enum: [function]
+        function:
+          type: object
+          required: [name]
+          properties:
+            name:
+              type: string
+            description:
+              type: string
+            parameters:
+              type: object
+              description: JSON Schema for function parameters
+
+    ChatCompletionRequest:
+      type: object
+      required: [messages]
+      properties:
+        model:
+          type: string
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+        temperature:
+          type: number
+          format: float
+          default: 0.8
+          minimum: 0
+          maximum: 2
+        top_p:
+          type: number
+          format: float
+          default: 1.0
+          minimum: 0
+          maximum: 1
+        max_tokens:
+          type: integer
+          nullable: true
+          description: Maximum tokens to generate
+        stream:
+          type: boolean
+          default: false
+        stop:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+          nullable: true
+        presence_penalty:
+          type: number
+          format: float
+          default: 0.0
+          minimum: -2
+          maximum: 2
+        frequency_penalty:
+          type: number
+          format: float
+          default: 0.0
+          minimum: -2
+          maximum: 2
+        logit_bias:
+          type: object
+          additionalProperties:
+            type: number
+        n:
+          type: integer
+          default: 1
+          minimum: 1
+        response_format:
+          type: object
+          properties:
+            type:
+              type: string
+              enum: [text, json_object]
+        tools:
+          type: array
+          items:
+            $ref: "#/components/schemas/ToolDefinition"
+        tool_choice:
+          oneOf:
+            - type: string
+              enum: [auto, none, required]
+            - type: object
+              properties:
+                type:
+                  type: string
+                  enum: [function]
+                function:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+        seed:
+          type: integer
+        reasoning_format:
+          type: string
+          enum: [auto, hidden, parsed]
+          default: auto
+        chat_template_kwargs:
+          type: object
+          additionalProperties: true
+
+    ChatCompletionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [chat.completion]
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              message:
+                $ref: "#/components/schemas/ChatMessage"
+              finish_reason:
+                type: string
+                enum: [stop, length, tool_calls]
+                nullable: true
+        usage:
+          $ref: "#/components/schemas/Usage"
+        timings:
+          $ref: "#/components/schemas/Timings"
+
+    # ----------------------------------------------------------
+    # Completions (OpenAI)
+    # ----------------------------------------------------------
+    CompletionRequestOpenAI:
+      type: object
+      required: [prompt]
+      properties:
+        model:
+          type: string
+        prompt:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        max_tokens:
+          type: integer
+          default: 16
+        temperature:
+          type: number
+          format: float
+          default: 0.8
+        top_p:
+          type: number
+          format: float
+          default: 1.0
+        n:
+          type: integer
+          default: 1
+        stream:
+          type: boolean
+          default: false
+        logprobs:
+          type: integer
+          nullable: true
+        stop:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+          nullable: true
+        presence_penalty:
+          type: number
+          format: float
+          default: 0.0
+        frequency_penalty:
+          type: number
+          format: float
+          default: 0.0
+        logit_bias:
+          type: object
+          additionalProperties:
+            type: number
+        seed:
+          type: integer
+
+    CompletionResponseOpenAI:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [text_completion]
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              text:
+                type: string
+              index:
+                type: integer
+              logprobs:
+                type: object
+                nullable: true
+              finish_reason:
+                type: string
+                enum: [stop, length]
+                nullable: true
+        usage:
+          $ref: "#/components/schemas/Usage"
+
+    # ----------------------------------------------------------
+    # Completions (Native)
+    # ----------------------------------------------------------
+    CompletionRequestNative:
+      type: object
+      properties:
+        prompt:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                oneOf:
+                  - type: integer
+                  - type: string
+          description: Text prompt or token array
+        temperature:
+          type: number
+          format: float
+          default: 0.8
+        top_k:
+          type: integer
+          default: 40
+        top_p:
+          type: number
+          format: float
+          default: 0.95
+        min_p:
+          type: number
+          format: float
+          default: 0.05
+        n_predict:
+          type: integer
+          default: -1
+          description: Max tokens to predict (-1 = unlimited)
+        n_keep:
+          type: integer
+          default: 0
+          description: Number of tokens to keep from initial prompt
+        stop:
+          type: array
+          items:
+            type: string
+          default: []
+        stream:
+          type: boolean
+          default: false
+        cache_prompt:
+          type: boolean
+          default: true
+        return_tokens:
+          type: boolean
+          default: false
+        seed:
+          type: integer
+          default: -1
+        ignore_eos:
+          type: boolean
+          default: false
+        dynatemp_range:
+          type: number
+          format: float
+          default: 0.0
+          description: Dynamic temperature range (0 = disabled)
+        dynatemp_exponent:
+          type: number
+          format: float
+          default: 1.0
+        top_n_sigma:
+          type: number
+          format: float
+          default: -1.0
+          description: Top-N sigma sampling (-1 = disabled)
+        xtc_probability:
+          type: number
+          format: float
+          default: 0.0
+        xtc_threshold:
+          type: number
+          format: float
+          default: 0.1
+        typical_p:
+          type: number
+          format: float
+          default: 1.0
+        repeat_last_n:
+          type: integer
+          default: 64
+        repeat_penalty:
+          type: number
+          format: float
+          default: 1.1
+        presence_penalty:
+          type: number
+          format: float
+          default: 0.0
+        frequency_penalty:
+          type: number
+          format: float
+          default: 0.0
+        dry_multiplier:
+          type: number
+          format: float
+          default: 0.0
+        dry_base:
+          type: number
+          format: float
+          default: 1.75
+        dry_allowed_length:
+          type: integer
+          default: 2
+        dry_penalty_last_n:
+          type: integer
+          default: -1
+        dry_sequence_breakers:
+          type: array
+          items:
+            type: string
+          default: ["\n", ":", "\"", "*"]
+        mirostat:
+          type: integer
+          default: 0
+          description: "Mirostat mode (0=disabled, 1=v1, 2=v2)"
+          enum: [0, 1, 2]
+        mirostat_tau:
+          type: number
+          format: float
+          default: 5.0
+        mirostat_eta:
+          type: number
+          format: float
+          default: 0.1
+        grammar:
+          type: string
+          default: ""
+          description: GBNF grammar for constrained generation
+        json_schema:
+          type: object
+          description: JSON Schema for constrained output
+        logit_bias:
+          type: array
+          items:
+            type: array
+            items:
+              type: number
+            minItems: 2
+            maxItems: 2
+          description: "Array of [token_id, bias] pairs"
+        n_probs:
+          type: integer
+          default: 0
+          description: Number of top token probabilities to return
+        min_keep:
+          type: integer
+          default: 0
+        samplers:
+          type: array
+          items:
+            type: string
+          default: [dry, top_k, typ_p, top_p, min_p, xtc, temperature]
+          description: Sampler chain order
+        timings_per_token:
+          type: boolean
+          default: false
+        post_sampling_probs:
+          type: boolean
+          default: false
+        id_slot:
+          type: integer
+          default: -1
+          description: Target slot ID (-1 = auto)
+        t_max_predict_ms:
+          type: integer
+          default: 0
+          description: Time limit for prediction in ms (0 = unlimited)
+        lora:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: integer
+              scale:
+                type: number
+                format: float
+        response_fields:
+          type: array
+          items:
+            type: string
+          description: Filter response to only these fields
+
+    CompletionResponseNative:
+      type: object
+      properties:
+        content:
+          type: string
+        tokens:
+          type: array
+          items:
+            type: integer
+          description: Generated token IDs (when return_tokens=true)
+        id_slot:
+          type: integer
+        stop:
+          type: boolean
+        model:
+          type: string
+        tokens_predicted:
+          type: integer
+        tokens_evaluated:
+          type: integer
+        generation_settings:
+          type: object
+        prompt:
+          type: string
+        has_new_line:
+          type: boolean
+        truncated:
+          type: boolean
+        stopped_eos:
+          type: boolean
+        stopped_word:
+          type: boolean
+        stopped_limit:
+          type: boolean
+        stopping_word:
+          type: string
+        tokens_cached:
+          type: integer
+        timings:
+          $ref: "#/components/schemas/Timings"
+
+    # ----------------------------------------------------------
+    # Anthropic Messages
+    # ----------------------------------------------------------
+    AnthropicMessageRequest:
+      type: object
+      required: [messages, max_tokens]
+      properties:
+        model:
+          type: string
+        max_tokens:
+          type: integer
+        system:
+          type: string
+        messages:
+          type: array
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [user, assistant]
+              content:
+                oneOf:
+                  - type: string
+                  - type: array
+                    items:
+                      type: object
+                      properties:
+                        type:
+                          type: string
+                          enum: [text, image]
+                        text:
+                          type: string
+        temperature:
+          type: number
+          format: float
+          default: 1.0
+        top_p:
+          type: number
+          format: float
+          default: 1.0
+        top_k:
+          type: integer
+          default: 40
+        stop_sequences:
+          type: array
+          items:
+            type: string
+          default: []
+        stream:
+          type: boolean
+          default: false
+        tools:
+          type: array
+          items:
+            type: object
+        tool_choice:
+          type: object
+          properties:
+            type:
+              type: string
+              enum: [auto, any, tool]
+
+    AnthropicMessageResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum: [message]
+        role:
+          type: string
+          enum: [assistant]
+        content:
+          type: array
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+                enum: [text, tool_use]
+              text:
+                type: string
+        model:
+          type: string
+        stop_reason:
+          type: string
+          enum: [end_turn, max_tokens, stop_sequence, tool_use]
+          nullable: true
+        usage:
+          type: object
+          properties:
+            input_tokens:
+              type: integer
+            output_tokens:
+              type: integer
+
+    # ----------------------------------------------------------
+    # Responses API
+    # ----------------------------------------------------------
+    ResponsesRequest:
+      type: object
+      required: [input]
+      properties:
+        model:
+          type: string
+        instructions:
+          type: string
+          description: System-level instructions
+        input:
+          type: string
+        max_tokens:
+          type: integer
+          default: 1024
+        temperature:
+          type: number
+          format: float
+          default: 0.8
+        stream:
+          type: boolean
+          default: false
+
+    ResponsesResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [response]
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+        output_text:
+          type: string
+        usage:
+          $ref: "#/components/schemas/Usage"
+
+    # ----------------------------------------------------------
+    # Infill
+    # ----------------------------------------------------------
+    InfillRequest:
+      type: object
+      properties:
+        input_prefix:
+          type: string
+          description: Code before the cursor
+        input_suffix:
+          type: string
+          description: Code after the cursor
+        input_extra:
+          type: array
+          items:
+            type: object
+            properties:
+              filename:
+                type: string
+              text:
+                type: string
+          description: Additional context files
+        prompt:
+          type: string
+          default: ""
+        temperature:
+          type: number
+          format: float
+          default: 0.2
+        max_tokens:
+          type: integer
+          default: 128
+        stream:
+          type: boolean
+          default: false
+
+    # ----------------------------------------------------------
+    # Embeddings
+    # ----------------------------------------------------------
+    EmbeddingRequestOpenAI:
+      type: object
+      required: [input]
+      properties:
+        model:
+          type: string
+        input:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        encoding_format:
+          type: string
+          enum: [float, base64]
+          default: float
+
+    EmbeddingResponseOpenAI:
+      type: object
+      properties:
+        object:
+          type: string
+          enum: [list]
+        data:
+          type: array
+          items:
+            type: object
+            properties:
+              object:
+                type: string
+                enum: [embedding]
+              embedding:
+                type: array
+                items:
+                  type: number
+                  format: float
+              index:
+                type: integer
+        model:
+          type: string
+        usage:
+          type: object
+          properties:
+            prompt_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+
+    EmbeddingRequestNative:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+        embd_normalize:
+          type: integer
+          default: 2
+          description: |
+            Normalization method:
+            - -1: No normalization
+            - 0: Max absolute
+            - 1: Taxicab (L1)
+            - 2: Euclidean (L2)
+            - >2: P-Norm
+
+    # ----------------------------------------------------------
+    # Reranking
+    # ----------------------------------------------------------
+    RerankRequest:
+      type: object
+      required: [query, documents]
+      properties:
+        model:
+          type: string
+        query:
+          type: string
+        documents:
+          type: array
+          items:
+            type: string
+        top_n:
+          type: integer
+          description: Number of top results to return (default all)
+
+    RerankResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum: [list]
+        data:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              relevance_score:
+                type: number
+                format: float
+        model:
+          type: string
+        usage:
+          type: object
+          properties:
+            total_tokens:
+              type: integer
+
+    # ----------------------------------------------------------
+    # Tokenization
+    # ----------------------------------------------------------
+    TokenizeRequest:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+        add_special:
+          type: boolean
+          default: false
+          description: Add special tokens (BOS/EOS)
+        parse_special:
+          type: boolean
+          default: true
+          description: Parse special token strings in content
+        with_pieces:
+          type: boolean
+          default: false
+          description: Include text pieces alongside token IDs
+
+    TokenizeResponse:
+      type: object
+      properties:
+        tokens:
+          oneOf:
+            - type: array
+              items:
+                type: integer
+              description: Token IDs (when with_pieces=false)
+            - type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: integer
+                  piece:
+                    type: string
+              description: Token IDs with text pieces (when with_pieces=true)
+
+    # ----------------------------------------------------------
+    # Image Generation
+    # ----------------------------------------------------------
+    ImageGenerationRequest:
+      type: object
+      required: [prompt]
+      properties:
+        prompt:
+          type: string
+          description: Text description of the desired image
+        model:
+          type: string
+          description: Model name (for routing in multi-model setups)
+        n:
+          type: integer
+          default: 1
+          minimum: 1
+          maximum: 10
+          description: Number of images to generate
+        size:
+          type: string
+          default: "512x512"
+          pattern: '^\d+x\d+$'
+          description: "Image dimensions in WxH format (must be multiples of 8)"
+        response_format:
+          type: string
+          enum: [url, b64_json]
+          default: b64_json
+        negative_prompt:
+          type: string
+          description: Text describing what to avoid in the image
+        steps:
+          type: integer
+          default: 0
+          minimum: 0
+          description: Number of denoising steps (0 = use model default)
+        cfg_scale:
+          type: number
+          format: float
+          default: 0.0
+          minimum: 0
+          description: Classifier-free guidance scale (0 = use model default)
+        seed:
+          type: integer
+          default: -1
+          description: Random seed (-1 = random)
+        stream:
+          type: boolean
+          default: false
+          description: Enable SSE streaming with preview images (requires TAESD model)
+        preview_interval:
+          type: integer
+          default: 2
+          minimum: 1
+          description: Steps between preview images when streaming
+        lora:
+          type: object
+          description: |
+            Merge ONE LoRA adapter into the model while it loads. Refused with 400 when the id is
+            unknown, when the adapter's `lora_base_arch` does not match the model, or when the model's
+            `capabilities.lora` is false. Omitting the field runs the clean model.
+          properties:
+            name:
+              type: string
+              description: Adapter id as listed by `GET /v1/diffusion/models?category=lora`
+            scale:
+              type: number
+              format: float
+              default: 1.0
+        loras:
+          type: array
+          description: Alias for `lora` carrying exactly one element (more is a 400 `unsupported_operation`).
+          items:
+            type: object
+
+    ImageEditRequest:
+      type: object
+      required: [prompt]
+      properties:
+        images:
+          type: array
+          items:
+            type: string
+          description: |
+            Base64 encoded reference images, 1..`max_reference_images` of the loaded model
+            (4 for FLUX.2 Klein and for Krea-2 with an in-context adapter, 1 for other editable
+            types). One of `images` or `image` is required.
+        image:
+          type: string
+          description: Base64 encoded input image; the one-element alias of `images`
+        grounding_px:
+          type: integer
+          default: 768
+          minimum: 256
+          maximum: 1024
+          description: |
+            Krea-2 only. Longest side each reference is downscaled to before the prompt encoder's
+            vision tower sees it (trained 384..768). Outside the range is a 400; on other models a
+            400 `unsupported_operation`.
+        mask:
+          type: string
+          description: "Base64 encoded mask image (white = repaint, black = keep). If present, enables inpainting mode."
+        prompt:
+          type: string
+          description: Text description of the desired output
+        n:
+          type: integer
+          default: 1
+          minimum: 1
+          maximum: 10
+        size:
+          type: string
+          default: "512x512"
+          pattern: '^\d+x\d+$'
+        response_format:
+          type: string
+          enum: [url, b64_json]
+          default: b64_json
+        strength:
+          type: number
+          format: float
+          default: 0.75
+          minimum: 0.0
+          maximum: 1.0
+          description: How much to change the image (0 = no change, 1 = complete redraw)
+        negative_prompt:
+          type: string
+        steps:
+          type: integer
+          default: 0
+          minimum: 0
+        cfg_scale:
+          type: number
+          format: float
+          default: 0.0
+          minimum: 0
+        seed:
+          type: integer
+          default: -1
+        lora:
+          type: object
+          description: |
+            Merge ONE LoRA adapter into the model while it loads. Refused with 400 when the id is
+            unknown, when the adapter's `lora_base_arch` does not match the model, or when the model's
+            `capabilities.lora` is false. Omitting the field runs the clean model.
+          properties:
+            name:
+              type: string
+              description: Adapter id as listed by `GET /v1/diffusion/models?category=lora`
+            scale:
+              type: number
+              format: float
+              default: 1.0
+        loras:
+          type: array
+          description: Alias for `lora` carrying exactly one element (more is a 400 `unsupported_operation`).
+          items:
+            type: object
+
+    ImageGenerationId:
+      type: string
+      pattern: '^img-[A-Za-z0-9]{32}$'
+      description: Server-assigned image generation ID, shared by JSON, SSE, history, and artifact routes
+      example: img-0123456789abcdef0123456789abcdef
+
+    ImageRetention:
+      type: object
+      required: [status]
+      description: |
+        Whether the server retained output bytes, independently of generation success.
+        `pending` means the run has not finished publishing its artifacts. `retained` means
+        published PNGs are recorded in the manifest. `failed` reports a storage failure or
+        interrupted run; inspect `error` and any descriptors still present in `artifacts`.
+        A successful generation may have failed retention while its response still contains pixels.
+      properties:
+        status:
+          type: string
+          enum: [pending, retained, failed]
+        error:
+          type: string
+          description: Storage or interruption error when retention failed
+
+    ImageArtifact:
+      type: object
+      required: [index, url, mime, bytes]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+          maximum: 9
+          description: Zero-based position in the generation's output images
+        url:
+          type: string
+          pattern: '^\./v1/images/generations/img-[A-Za-z0-9]{32}/artifacts/[0-9]$'
+          description: Same-server relative URL; use the usual API authentication headers when fetching
+          example: ./v1/images/generations/img-0123456789abcdef0123456789abcdef/artifacts/0
+        mime:
+          type: string
+          const: image/png
+        bytes:
+          type: integer
+          format: int64
+          minimum: 8
+          maximum: 134217728
+          description: PNG file length in bytes
+
+    ImageHistoryGeneration:
+      type: object
+      required: [id, type, status, created_at]
+      description: |
+        Common shape of a local manifest or a legacy database history row. Retention descriptors
+        are optional for legacy rows. Additional database metadata may also be present.
+      properties:
+        id:
+          $ref: "#/components/schemas/ImageGenerationId"
+        type:
+          type: string
+          const: image
+        model:
+          type: [string, "null"]
+          description: Recorded model path or name
+        status:
+          type: string
+          enum: [pending, completed, failed]
+        created_at:
+          type: integer
+          format: int64
+          description: Creation time in Unix seconds
+        completed_at:
+          type: [integer, "null"]
+          format: int64
+          description: Terminal time in Unix seconds, when available
+        prompt:
+          type: [string, "null"]
+        negative_prompt:
+          type: [string, "null"]
+        params:
+          type: [object, "null"]
+          additionalProperties: true
+          description: |
+            Recorded generation settings, including width, height, steps, cfg_scale, seed, and n.
+            Model-specific sampler/eta fields may be present. Local records also include the resolved
+            adapter under `lora` -- an object with `name` (the installed filename, the spelling
+            `lora.name` accepts on a new request), `path`, and `scale`, or `null` when no adapter was
+            merged -- and `image_conditioned` for reference/image edits. Rows recorded before the
+            `name` key existed carry `path` and `scale` only.
+        lora:
+          type: [string, "null"]
+          description: |
+            Installed filename of the LoRA adapter merged into the model that produced this
+            generation, or null when none was. Always present. Same shape as the `lora` field of
+            GET /v1/videos/models/status; send it back as `lora: {"name": ...}` to reproduce the
+            render.
+        lora_scale:
+          type: [number, "null"]
+          description: Scale the adapter was merged at; null exactly when `lora` is null.
+        format:
+          type: [string, "null"]
+          description: Output format; png for local image manifests
+        error:
+          type: [string, "null"]
+          description: Generation failure reason, separate from retention.error
+        retention:
+          $ref: "#/components/schemas/ImageRetention"
+        artifacts:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/ImageArtifact"
+          description: Published PNG descriptors; may be empty or partial on pending/failed runs
+
+    ImageGenerationRecord:
+      allOf:
+        - $ref: "#/components/schemas/ImageHistoryGeneration"
+        - type: object
+          required: [retention, artifacts]
+      description: Local generation manifest returned by GET /v1/images/generations/{id}
+
+    ImageGenerationResponse:
+      type: object
+      required: [id, created, data, retention, artifacts]
+      properties:
+        id:
+          $ref: "#/components/schemas/ImageGenerationId"
+        retention:
+          $ref: "#/components/schemas/ImageRetention"
+        artifacts:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/ImageArtifact"
+        created:
+          type: integer
+          format: int64
+          description: Unix timestamp
+        data:
+          type: array
+          items:
+            type: object
+            properties:
+              b64_json:
+                type: string
+                description: Base64 encoded PNG (when response_format=b64_json)
+              url:
+                type: string
+                description: |
+                  For non-streaming response_format=url, a retained image uses the same authenticated relative URL
+                  as its artifact descriptor. If saving that PNG fails, this falls back to a
+                  data:image/png;base64 URL so the caller can still save the generated pixels.
+              revised_prompt:
+                type: string
+                description: The prompt used for generation
+        warnings:
+          type: array
+          description: |
+            Present only when non-empty, and also carried on the final SSE event of a
+            streamed generation. Settings that were ACCEPTED but did not do what the
+            request implied; the image was still rendered. Distinct from an error, which
+            means nothing was rendered.
+          items:
+            $ref: "#/components/schemas/ImageGenerationWarning"
+
+    ImageGenerationWarning:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            [
+              lora_scale_below_in_context_floor,
+              lora_in_context_without_reference,
+              cfg_scale_ignored,
+            ]
+          description: |
+            lora_scale_below_in_context_floor -- an in-context adapter was merged below
+            about 0.6, where it stops EDITING the supplied reference and copies it
+            verbatim: the render comes back with the reference's own background, colours
+            and pose. Raise the scale toward 1.0; 0.7 to 1.0 is the measured good range.
+            Only /v1/images/edits can raise this one.
+
+            lora_in_context_without_reference -- an in-context adapter was merged for a
+            request that carries no reference image (every /v1/images/generations
+            request). Its reference-token block is installed empty, so only the weight
+            merge is in effect and every render is pulled toward the subject the adapter
+            was trained on. Send the prompt to /v1/images/edits with images, or select no
+            adapter. No scale is recommended: the 0.6 floor above was measured against a
+            reference being copied, and this request has no reference.
+
+            cfg_scale_ignored -- a cfg_scale above 1.0 was sent to a distilled Krea-2
+            Turbo checkpoint. Turbo runs one forward per step with no unconditional
+            branch, so classifier-free guidance does not apply and the image is identical
+            to one rendered at 1.0. Only Krea-2 Base honours cfg_scale.
+        message:
+          type: string
+          description: A sentence naming the setting, the value, and what to do instead.
+
+    ImageStatus:
+      type: object
+      properties:
+        generation_id:
+          type: string
+          description: Active server generation ID, or an empty string when none has been assigned/is active
+          pattern: '^(img-[A-Za-z0-9]{32})?$'
+        is_generating:
+          type: boolean
+        current_step:
+          type: integer
+        total_steps:
+          type: integer
+        progress:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 1.0
+        eta_seconds:
+          type: number
+          format: float
+        model_loaded:
+          type: boolean
+
+    # ----------------------------------------------------------
+    # Diffusion Training (Krea-2 LoRA) -- Llama extension
+    # ----------------------------------------------------------
+    DiffusionTrainingBatchSummary:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        created:
+          type: integer
+        count:
+          type: integer
+        ready:
+          type: boolean
+          description: count > 0
+        resolution_default:
+          type: integer
+        caption_dropout_default:
+          type: number
+
+    DiffusionTrainingJob:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [diffusion.training.job]
+        batch:
+          type: string
+        base_model:
+          type: string
+          description: Absolute path to the base GGUF the trainer loaded (always the resident checkpoint)
+        output_name:
+          type: string
+        status:
+          type: string
+          enum: [pending, preprocessing, training, completed, failed, cancelled]
+        created:
+          type: integer
+        started:
+          type: integer
+        finished:
+          type: integer
+        step:
+          type: integer
+        total_steps:
+          type: integer
+        epoch:
+          type: integer
+        total_epochs:
+          type: integer
+        last_loss:
+          type: number
+        last_lr:
+          type: number
+        eta_seconds:
+          type: number
+          description: -1 until at least one step has completed; measured from when stepping began
+        preprocess:
+          type: object
+          description: Present only while status is preprocessing
+          properties:
+            done:
+              type: integer
+            total:
+              type: integer
+        config:
+          type: object
+          description: >-
+            The validated request, with defaults filled in. Every value here is
+            the RESOLVED one, so `warmup_steps` and `checkpoint_every_epochs`
+            report what the job runs rather than what the caller typed.
+          properties:
+            warmup_steps:
+              type: integer
+              description: The resolved warmup length, in optimizer steps
+            effective:
+              type: object
+              description: >-
+                The optimizer settings this job runs, recorded so two job
+                records can be compared. Response-only: `effective` itself is
+                never accepted in a request. `warmup_steps` is mirrored here
+                from the top-level request field of the same name; the rest
+                have no request field at all.
+              properties:
+                warmup_steps:
+                  type: integer
+                beta1:
+                  type: number
+                beta2:
+                  type: number
+                eps:
+                  type: number
+                weight_decay:
+                  type: number
+                max_grad_norm:
+                  type: number
+                  description: Global gradient-norm clip; 0 disables it
+                grad_type_policy:
+                  type: string
+                  enum: [auto, f32, bf16]
+                  description: >-
+                    The gradient-precision POLICY the job requested, not the
+                    dtype that ran. "auto" defers to the LLAMA_GRAD_TYPE
+                    environment variable and only then to the backend, so this
+                    field does not report the resolved precision.
+                build:
+                  type: string
+                  description: Server build that ran the job, e.g. b1234-abcdef0
+        lora_pairs:
+          type: integer
+          description: >-
+            Trainable LoRA pairs the trainer actually created -- 226 for scope "official",
+            264 for "full". 0 until the trainer is up.
+        memory_gate:
+          type: object
+          description: >-
+            What the memory gate computed, from whichever gate ran most
+            recently. The request-time gate publishes its lower bound (no text
+            conditioning, no refiner or text-side term, since neither is known
+            before preprocessing) as soon as the job is accepted; the worker's
+            exact gate overwrites it with the real geometry.
+            `refiner_bytes` is non-zero exactly when the text-fusion refiner was
+            inside the training graph (cache_mode "taps", whatever the scope)
+            and was charged for; `text_side_bytes` exactly when scope "full"'s
+            38 extra LoRA pairs were, which the 2026-09-07 acceptance run
+            measured at +2.93 GiB.
+          properties:
+            modelled_bytes:
+              type: integer
+            refiner_bytes:
+              type: integer
+            text_side_bytes:
+              type: integer
+            need_bytes:
+              type: integer
+            gate_bucket:
+              type: object
+              description: >-
+                The aspect bucket the estimate was sized on: the LARGEST of the
+                job's buckets by image tokens, (w/16) * (h/16). Every bucket's
+                graph is built and run, so the working set is decided by the
+                largest; a gate sized on the mean, or on the first bucket, would
+                admit a job that fits its first shape and aborts on a later one.
+                For the Krea-2 set the square bucket is the largest (1024 tokens
+                at resolution 512 against 1008 and 960), so a square-only job's
+                charge is unchanged by bucketing.
+              properties:
+                w:
+                  type: integer
+                h:
+                  type: integer
+            modelled_bytes_min_bucket:
+              type: integer
+              description: >-
+                What the SMALLEST bucket would have cost. Never charged --
+                published so that "sized on the largest bucket" is observable:
+                one figure alone cannot distinguish it from a constant.
+        training_backend:
+          type: string
+          description: >-
+            ggml backend the trainer's DiT loaded on, e.g. "CUDA0" or "CPU".
+            Empty until the trainer is up.
+        error:
+          type: string
+        output:
+          type: string
+          description: Absolute path to the final LoRA GGUF
+        job_dir:
+          type: string
+        checkpoints:
+          type: array
+          description: Absolute paths, oldest first
+          items:
+            type: string
+
+    # ----------------------------------------------------------
+    # Video Generation
+    # ----------------------------------------------------------
+    VideoGenerationRequest:
+      type: object
+      required: [prompt]
+      properties:
+        prompt:
+          type: string
+        model:
+          type: string
+          description: >-
+            Model filename or type. Installed video models include wan2.1
+            (wan2.1-t2v-1.3b-dit.gguf), LTX-2.5, animatediff variants,
+            cogvideo/cogvideox. Omit to use the sole installed video model;
+            with several installed the request is refused naming them.
+        frames:
+          type: integer
+          minimum: 1
+          description: >-
+            Frame count. VALID VALUES ARE MODEL-SPECIFIC and enumerated live at
+            GET /v1/videos/status (frames.valid). There is no universal default:
+            omitting it uses the loaded model's recommended count. Do not send
+            16 blindly -- several models (wan2.1's 1+4(F-1) grid, LTX-2.5's
+            1+8k rule) refuse it with a 400 naming the nearest valid counts.
+        fps:
+          type: integer
+          default: 8
+          minimum: 1
+          maximum: 60
+        size:
+          type: string
+          default: "512x512"
+          pattern: '^\d+x\d+$'
+        response_format:
+          type: string
+          enum: [url, b64_json, frames]
+          default: b64_json
+          description: |
+            - `b64_json`: Base64 encoded MP4
+            - `url`: URL to MP4 file
+            - `frames`: Array of base64 encoded PNG frames
+        negative_prompt:
+          type: string
+        steps:
+          type: integer
+          default: 0
+          minimum: 0
+        cfg_scale:
+          type: number
+          format: float
+          default: 0.0
+          minimum: 0
+        seed:
+          type: integer
+          default: -1
+        enhance_prompt:
+          type: boolean
+          description: |
+            LTX-2.5 prompt enhancement. LTX-2.5 was trained on 150-220 word
+            single-paragraph captions and ships a dedicated Gemma-4 enhancer to
+            produce them; without it a short prompt reaches the text encoder
+            unexpanded and the output is off-distribution.
+
+            Default: `true` when the server was started with
+            `--video-prompt-enhancer-model` (the reference configuration), and
+            `false` when it was not. `--no-video-prompt-enhance` makes it
+            opt-in. The caption actually generated from is always returned in
+            `revised_prompt`.
+
+      references:
+        type: array
+        minItems: 1
+        maxItems: 5
+        items:
+          type: string
+          description: Base64 image, at most 16 megapixels after decoding.
+        description: >-
+          LTX-2.5 MSR SUBJECT reference images. A reference says "this
+          character looks like this": it belongs at NO frame of the output,
+          unlike a keyframe, and the clip is expected to show the subject
+          somewhere within its frames. Combines freely with `image`,
+          `keyframes` and `continue`. Requires an LTX-2.5 model loaded with
+          the MSR reference adapter merged; anything else is a 400 with a
+          named message before any render starts. Check
+          `references_supported` on GET /v1/videos/models/status first.
+
+    VideoFromImageRequest:
+      type: object
+      required: [image]
+      properties:
+        image:
+          type: string
+          description: Base64 encoded input image
+        model:
+          type: string
+          default: svd
+          description: "Model type: svd, svd-xt"
+        frames:
+          type: integer
+          default: 14
+          minimum: 1
+          maximum: 128
+        fps:
+          type: integer
+          default: 6
+          minimum: 1
+          maximum: 60
+        response_format:
+          type: string
+          enum: [url, b64_json, frames]
+          default: b64_json
+        motion_bucket_id:
+          type: integer
+          default: 127
+          minimum: 1
+          maximum: 255
+          description: Motion intensity for SVD (higher = more motion)
+        steps:
+          type: integer
+          default: 0
+          minimum: 0
+        cfg_scale:
+          type: number
+          format: float
+          default: 0.0
+          minimum: 0
+        seed:
+          type: integer
+          default: -1
+
+    VideoGenerationResponse:
+      type: object
+      properties:
+        created:
+          type: integer
+          format: int64
+        data:
+          type: array
+          items:
+            type: object
+            properties:
+              b64_json:
+                type: string
+                description: Base64 encoded MP4 (when response_format=b64_json)
+              url:
+                type: string
+                description: Video URL (when response_format=url)
+              frames:
+                type: array
+                items:
+                  type: string
+                description: Array of base64 PNG frames (when response_format=frames or MP4 unavailable)
+              fps:
+                type: integer
+              format:
+                type: string
+                enum: [mp4, frames]
+              revised_prompt:
+                type: string
+                description: |
+                  The caption the text encoder actually received. Equal to the
+                  request's `prompt` unless prompt enhancement ran and was
+                  accepted.
+              prompt_enhanced:
+                type: boolean
+                description: Whether `revised_prompt` is an enhancer expansion rather than the caller's own string.
+              prompt_enhancer_status:
+                type: string
+                enum: [ok, clamped, resampled, too_short, failed, unavailable, disabled]
+                description: |
+                  `too_short` and `failed` mean the enhancer RAN and its output
+                  was rejected -- generation fell back to the raw prompt rather
+                  than conditioning on a caption outside the 150-220 word band.
+                  `unavailable` means enhancement was asked for but no enhancer
+                  is loaded; `disabled` means it was not asked for.
+              prompt_enhanced_words:
+                type: integer
+                description: Word count of `revised_prompt`; present only when `prompt_enhanced` is true.
+              audio:
+                type: string
+                description: Base64 16-bit PCM WAV soundtrack. Present only for models that generate audio (LTX-2.5).
+              audio_format:
+                type: string
+                enum: [wav]
+              audio_sample_rate:
+                type: integer
+              audio_in_container:
+                type: boolean
+                description: Whether the soundtrack is muxed into the returned MP4. False for `response_format=frames`.
+              model:
+                type: string
+
+    VideoStatus:
+      type: object
+      properties:
+        is_generating:
+          type: boolean
+        current_frame:
+          type: integer
+        total_frames:
+          type: integer
+        current_step:
+          type: integer
+        total_steps:
+          type: integer
+        progress:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 1.0
+        eta_seconds:
+          type: number
+          format: float
+        model_loaded:
+          type: boolean
+        device_busy:
+          type: boolean
+          description: >-
+            True if the video activity latch is currently held (a render, an implicit or
+            explicit model load, or the test hook) -- broader than is_generating, which means
+            strictly "a render loop is running".
+        device_busy_with:
+          type: string
+          nullable: true
+          description: >-
+            What holds device_busy, e.g. a video model id; null when the device is free. This
+            is the holder a training refusal's `video_in_progress` message names.
+
+    # ----------------------------------------------------------
+    # LoRA
+    # ----------------------------------------------------------
+    LoraAdapter:
+      type: object
+      properties:
+        id:
+          type: integer
+        path:
+          type: string
+        scale:
+          type: number
+          format: float
+        type:
+          type: string
+          enum: [lora, alora]
+
+    # ----------------------------------------------------------
+    # Slots
+    # ----------------------------------------------------------
+    Slot:
+      type: object
+      properties:
+        id:
+          type: integer
+        id_task:
+          type: integer
+        n_ctx:
+          type: integer
+        speculative:
+          type: boolean
+        is_processing:
+          type: boolean
+        params:
+          type: object
+        next_token:
+          type: object
+          properties:
+            has_next_token:
+              type: boolean
+            has_new_line:
+              type: boolean
+            n_remain:
+              type: integer
+            n_decoded:
+              type: integer
+
+    SlotSaveResponse:
+      type: object
+      properties:
+        id_slot:
+          type: integer
+        filename:
+          type: string
+        n_saved:
+          type: integer
+        n_written:
+          type: integer
+        timings:
+          type: object
+          properties:
+            save_ms:
+              type: number
+              format: float
+
+    SlotRestoreResponse:
+      type: object
+      properties:
+        id_slot:
+          type: integer
+        filename:
+          type: string
+        n_restored:
+          type: integer
+        n_read:
+          type: integer
+        timings:
+          type: object
+          properties:
+            restore_ms:
+              type: number
+              format: float
+
+    SlotEraseResponse:
+      type: object
+      properties:
+        id_slot:
+          type: integer
+        n_erased:
+          type: integer
+
+    # ----------------------------------------------------------
+    # Monitoring
+    # ----------------------------------------------------------
+    ServerProps:
+      type: object
+      properties:
+        default_generation_settings:
+          type: object
+          properties:
+            params:
+              type: object
+        total_slots:
+          type: integer
+        model_path:
+          type: string
+        chat_template:
+          type: string
+        chat_template_caps:
+          type: object
+        modalities:
+          type: object
+          properties:
+            vision:
+              type: boolean
+        build_info:
+          type: string
+        is_sleeping:
+          type: boolean
+
+    # ----------------------------------------------------------
+    # Shared
+    # ----------------------------------------------------------
+    Usage:
+      type: object
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+
+    Timings:
+      type: object
+      properties:
+        prompt_n:
+          type: integer
+          description: Number of prompt tokens evaluated
+        prompt_ms:
+          type: number
+          format: float
+          description: Time to evaluate prompt (ms)
+        prompt_per_token_ms:
+          type: number
+          format: float
+        prompt_per_second:
+          type: number
+          format: float
+        predicted_n:
+          type: integer
+          description: Number of tokens generated
+        predicted_ms:
+          type: number
+          format: float
+          description: Time to generate tokens (ms)
+        predicted_per_token_ms:
+          type: number
+          format: float
+        predicted_per_second:
+          type: number
+          format: float
+
+    # ----------------------------------------------------------
+    # Fine-tuning
+    # ----------------------------------------------------------
+    FineTuningJob:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [fine_tuning.job]
+        status:
+          type: string
+          enum: [pending, running, completed, failed, cancelled]
+        created_at:
+          type: integer
+          format: int64
+        started_at:
+          type: integer
+          format: int64
+          nullable: true
+        finished_at:
+          type: integer
+          format: int64
+          nullable: true
+        error:
+          type: string
+          nullable: true
+        progress:
+          type: object
+          properties:
+            current_epoch:
+              type: integer
+            total_epochs:
+              type: integer
+            current_batch:
+              type: integer
+            total_batches:
+              type: integer
+            percent:
+              type: number
+              format: float
+              minimum: 0.0
+              maximum: 100.0
+        metrics:
+          type: object
+          properties:
+            train_loss:
+              type: number
+              format: float
+            eval_loss:
+              type: number
+              format: float
+              nullable: true
+            accuracy:
+              type: number
+              format: float
+              nullable: true
+        hyperparameters:
+          type: object
+          properties:
+            n_epochs:
+              type: integer
+            learning_rate:
+              type: number
+              format: float
+            optimizer:
+              type: string
+            validation_split:
+              type: number
+              format: float
+            context_length:
+              type: integer
+            use_lora:
+              type: boolean
+            lora_rank:
+              type: integer
+            lora_alpha:
+              type: number
+              format: float
+            chunk_tokens:
+              type: integer
+        used_lora:
+          type: boolean
+          description: Whether LoRA fine-tuning was used (vs full fine-tuning)
+        saved_path:
+          type: string
+          nullable: true
+          description: Local filesystem path where the LoRA adapter was saved after training
+        s3_uri:
+          type: string
+          nullable: true
+          description: S3 URI where the LoRA adapter was uploaded (if S3 is configured)
+        preset_name:
+          type: string
+          nullable: true
+          description: Name of the auto-created model preset (router mode). The preset combines the base model with the trained LoRA adapter and appears in the models list.
+
+    # ----------------------------------------------------------
+    # Model Presets
+    # ----------------------------------------------------------
+    ModelPresetList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum: [list]
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelPreset"
+
+    ModelPreset:
+      type: object
+      properties:
+        name:
+          type: string
+          description: Preset name
+        status:
+          type: string
+          enum: [unloaded, loading, loaded]
+          description: Current status of the model
+        settings:
+          type: object
+          additionalProperties:
+            type: string
+          description: |
+            Model settings using CLI argument names without leading dashes.
+            Common settings include:
+            - `model`: Path to the GGUF model file
+            - `n-gpu-layers`: Number of layers to offload to GPU
+            - `flash-attn`: Flash attention mode (`auto`, `on`, `off`)
+            - `ctx-size`: Context size
+            - `n-predict`: Maximum tokens to predict
+          example:
+            model: "/path/to/model.gguf"
+            n-gpu-layers: "99"
+            flash-attn: "auto"
+
+    ModelPresetRequest:
+      type: object
+      required: [name, settings]
+      properties:
+        name:
+          type: string
+          description: Name for the model preset
+        settings:
+          type: object
+          additionalProperties:
+            type: string
+          description: |
+            Model settings using CLI argument names without leading dashes.
+            Common settings include:
+            - `model`: Path to the GGUF model file
+            - `n-gpu-layers`: Number of layers to offload to GPU
+            - `flash-attn`: Flash attention mode (`auto`, `on`, `off`)
+            - `ctx-size`: Context size
+            - `n-predict`: Maximum tokens to predict
+          example:
+            model: "/path/to/model.gguf"
+            n-gpu-layers: "99"
+            flash-attn: "auto"
+
+    # ----------------------------------------------------------
+    # S3 Storage
+    # ----------------------------------------------------------
+    S3ObjectInfo:
+      type: object
+      properties:
+        key:
+          type: string
+        size:
+          type: integer
+          format: int64
+        etag:
+          type: string
+        last_modified:
+          type: string
+          format: date-time
+
+    S3CacheEntry:
+      type: object
+      properties:
+        key:
+          type: string
+        local_path:
+          type: string
+        size:
+          type: integer
+          format: int64
+        etag:
+          type: string
+        last_access:
+          type: string
+          format: date-time
+
+    # ----------------------------------------------------------
+    # HuggingFace
+    # ----------------------------------------------------------
+    HFCachedModel:
+      type: object
+      properties:
+        id:
+          type: string
+        user:
+          type: string
+        model:
+          type: string
+        tag:
+          type: string
+        size:
+          type: integer
+          format: int64
+        manifest_path:
+          type: string

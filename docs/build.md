@@ -1,4 +1,4 @@
-# Build llama.cpp locally
+# Build llama locally
 
 The main product of this project is the `llama` library. Its C-style interface can be found in [include/llama.h](../include/llama.h).
 
@@ -8,14 +8,14 @@ The project also includes many example programs and tools using the `llama` libr
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp
-cd llama.cpp
+cd llama
 ```
 
 The following sections describe how to build with different backends and options.
 
 ## CPU Build
 
-Build llama.cpp using `CMake`:
+Build llama using `CMake`:
 
 ```bash
 cmake -B build
@@ -95,7 +95,7 @@ Check [BLIS.md](./backend/BLIS.md) for more information.
 
 ### Intel oneMKL
 
-Building through oneAPI compilers will make avx_vnni instruction set available for intel processors that do not support avx512 and avx512_vnni. Please note that this build config **does not support Intel GPU**. For Intel GPU support, please refer to [llama.cpp for SYCL](./backend/SYCL.md).
+Building through oneAPI compilers will make avx_vnni instruction set available for intel processors that do not support avx512 and avx512_vnni. Please note that this build config **does not support Intel GPU**. For Intel GPU support, please refer to [llama for SYCL](./backend/SYCL.md).
 
 - Using manual oneAPI installation:
   By default, `GGML_BLAS_VENDOR` is set to `Generic`, so if you already sourced intel environment script and assign `-DGGML_BLAS=ON` in cmake, the mkl version of Blas will automatically been selected. Otherwise please install oneAPI and follow the below steps:
@@ -125,9 +125,9 @@ When built with Metal support, you can explicitly disable GPU inference with the
 
 SYCL is a higher-level programming model to improve programming productivity on various hardware accelerators.
 
-llama.cpp based on SYCL is used to **support Intel GPU** (Data Center Max series, Flex series, Arc series, Built-in GPU and iGPU).
+llama based on SYCL is used to **support Intel GPU** (Data Center Max series, Flex series, Arc series, Built-in GPU and iGPU).
 
-For detailed info, please refer to [llama.cpp for SYCL](./backend/SYCL.md).
+For detailed info, please refer to [llama for SYCL](./backend/SYCL.md).
 
 ## CUDA
 
@@ -160,7 +160,7 @@ cmake --build build --config Release
 
 ### Non-Native Builds
 
-By default llama.cpp will be built for the hardware that is connected to the system at that time.
+By default llama will be built for the hardware that is connected to the system at that time.
 For a build covering all CUDA GPUs, disable `GGML_NATIVE`:
 
 ```bash
@@ -199,7 +199,7 @@ cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="86;89"
 
 ### Overriding the CUDA Version
 
-If you have multiple CUDA installations on your system and want to compile llama.cpp for a specific one, e.g. for CUDA 11.7 installed under `/opt/cuda-11.7`:
+If you have multiple CUDA installations on your system and want to compile llama for a specific one, e.g. for CUDA 11.7 installed under `/opt/cuda-11.7`:
 
 ```bash
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER=/opt/cuda-11.7/bin/nvcc -DCMAKE_INSTALL_RPATH="/opt/cuda-11.7/lib64;\$ORIGIN" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
@@ -252,7 +252,7 @@ CUDA_VISIBLE_DEVICES="-0" ./build/bin/llama-server --model /srv/models/llama.ggu
 
 The environment variable [`CUDA_SCALE_LAUNCH_QUEUES`](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-scale-launch-queues) controls the size of CUDA's command buffer, which determines how many GPU operations can be queued before the CPU must wait for the GPU to catch up. A larger buffer reduces CPU-side stalls and allows more work to be queued on a GPU.
 
-**Default behavior:** llama.cpp automatically sets `CUDA_SCALE_LAUNCH_QUEUES=4x`, which increases the CUDA command buffer to 4 times its default size. This optimization is particularly beneficial for **Multi-GPU setups with pipeline parallelism**, where it significantly improves prompt processing throughput by allowing more operations to be enqueued across GPUs.
+**Default behavior:** llama automatically sets `CUDA_SCALE_LAUNCH_QUEUES=4x`, which increases the CUDA command buffer to 4 times its default size. This optimization is particularly beneficial for **Multi-GPU setups with pipeline parallelism**, where it significantly improves prompt processing throughput by allowing more operations to be enqueued across GPUs.
 
 See PR [#19042](https://github.com/ggml-org/llama.cpp/pull/19042) for performance benchmarks and technical details.
 
@@ -398,7 +398,7 @@ EOF
 
 ```
 
-Switch into the `llama.cpp` directory and build using CMake.
+Switch into the `llama` directory and build using CMake.
 ```sh
 cmake -B build -DGGML_VULKAN=ON
 cmake --build build --config Release
@@ -414,7 +414,7 @@ Download and install [`CMake`](https://cmake.org/download/) with the default set
 
 Download and install the [`Vulkan SDK`](https://vulkan.lunarg.com/sdk/home#windows) with the default settings.
 
-Go into your `llama.cpp` directory and right click, select `Open Git Bash Here` and then run the following commands
+Go into your `llama` directory and right click, select `Open Git Bash Here` and then run the following commands
 
 ```
 cmake -B build -DGGML_VULKAN=ON
@@ -438,7 +438,7 @@ pacman -S git \
     mingw-w64-ucrt-x86_64-shaderc
 ```
 
-Switch into the `llama.cpp` directory and build using CMake.
+Switch into the `llama` directory and build using CMake.
 ```sh
 cmake -B build -DGGML_VULKAN=ON
 cmake --build build --config Release
@@ -479,7 +479,7 @@ Second, after verifying that you have followed all of the SDK installation/setup
 vulkaninfo
 ```
 
-Then, assuming you have `cd` into your llama.cpp folder and there are no errors with running `vulkaninfo`, you can proceed to build llama.cpp using the CMake commands below:
+Then, assuming you have `cd` into your llama folder and there are no errors with running `vulkaninfo`, you can proceed to build llama using the CMake commands below:
 ```bash
 cmake -B build -DGGML_VULKAN=1
 cmake --build build --config Release
@@ -533,7 +533,7 @@ For more information about Ascend NPU in [Ascend Community](https://www.hiascend
 
 Make sure to have the CANN toolkit installed. You can download it from here: [CANN Toolkit](https://www.hiascend.com/developer/download/community/result?module=cann)
 
-Go to `llama.cpp` directory and build using CMake.
+Go to `llama` directory and build using CMake.
 ```bash
 cmake -B build -DGGML_CANN=on -DCMAKE_BUILD_TYPE=release
 cmake --build build --config release
@@ -545,13 +545,13 @@ You can test with:
 ./build/bin/llama-cli -m PATH_TO_MODEL -p "Building a website can be done in 10 steps:" -ngl 32
 ```
 
-If the following info is output on screen, you are using `llama.cpp` with the CANN backend:
+If the following info is output on screen, you are using `llama` with the CANN backend:
 ```bash
 llm_load_tensors:       CANN model buffer size = 13313.00 MiB
 llama_new_context_with_model:       CANN compute buffer size =  1260.81 MiB
 ```
 
-For detailed info, such as model/device supports, CANN install, please refer to [llama.cpp for CANN](./backend/CANN.md).
+For detailed info, such as model/device supports, CANN install, please refer to [llama for CANN](./backend/CANN.md).
 
 ## ZenDNN
 
@@ -583,12 +583,12 @@ You can test with:
 ./build/bin/llama-cli -m PATH_TO_MODEL -p "Building a website can be done in 10 steps:" -n 50
 ```
 
-For detailed information about hardware support, setup instructions, and performance optimization, refer to [llama.cpp for ZenDNN](./backend/ZenDNN.md).
+For detailed information about hardware support, setup instructions, and performance optimization, refer to [llama for ZenDNN](./backend/ZenDNN.md).
 
 ## Arm® KleidiAI™
 KleidiAI is a library of optimized microkernels for AI workloads, specifically designed for Arm CPUs. These microkernels enhance performance and can be enabled for use by the CPU backend.
 
-To enable KleidiAI, go to the llama.cpp directory and build using CMake
+To enable KleidiAI, go to the llama directory and build using CMake
 ```bash
 cmake -B build -DGGML_CPU_KLEIDIAI=ON
 cmake --build build --config Release
@@ -601,7 +601,7 @@ If KleidiAI is enabled, the ouput will contain a line similar to:
 ```
 load_tensors: CPU_KLEIDIAI model buffer size =  3474.00 MiB
 ```
-KleidiAI's microkernels implement optimized tensor operations using Arm CPU features such as dotprod, int8mm and SME. llama.cpp selects the most efficient kernel based on runtime CPU feature detection. However, on platforms that support SME, you must manually enable SME microkernels by setting the environment variable `GGML_KLEIDIAI_SME=1`.
+KleidiAI's microkernels implement optimized tensor operations using Arm CPU features such as dotprod, int8mm and SME. llama selects the most efficient kernel based on runtime CPU feature detection. However, on platforms that support SME, you must manually enable SME microkernels by setting the environment variable `GGML_KLEIDIAI_SME=1`.
 
 Depending on your build target, other higher priority backends may be enabled by default. To ensure the CPU backend is used, you must disable the higher priority backends either at compile time, e.g. -DGGML_METAL=OFF, or during run-time using the command line option `--device none`.
 
@@ -637,13 +637,13 @@ ninja && \
 cp libOpenCL.so $ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android
 ```
 
-Then build llama.cpp with OpenCL enabled,
+Then build llama with OpenCL enabled,
 
 ```sh
 cd ~/dev/llm
 
 git clone https://github.com/ggml-org/llama.cpp && \
-cd llama.cpp && \
+cd llama && \
 mkdir build-android && cd build-android
 
 cmake .. -G Ninja \
@@ -683,11 +683,11 @@ cmake .. -G Ninja `
 cmake --build . --target install
 ```
 
-Then build llama.cpp with OpenCL enabled,
+Then build llama with OpenCL enabled,
 
 ```powershell
 cmake .. -G Ninja `
-  -DCMAKE_TOOLCHAIN_FILE="$HOME/dev/llm/llama.cpp/cmake/arm64-windows-llvm.cmake" `
+  -DCMAKE_TOOLCHAIN_FILE="$HOME/dev/llm/llama/cmake/arm64-windows-llvm.cmake" `
   -DCMAKE_BUILD_TYPE=Release `
   -DCMAKE_PREFIX_PATH="$HOME/dev/llm/opencl" `
   -DBUILD_SHARED_LIBS=OFF `
@@ -701,9 +701,9 @@ To read documentation for how to build on Android, [click here](./android.md)
 
 ## WebGPU [In Progress]
 
-The WebGPU backend relies on [Dawn](https://dawn.googlesource.com/dawn). Follow the instructions [here](https://dawn.googlesource.com/dawn/+/refs/heads/main/docs/quickstart-cmake.md) to install Dawn locally so that llama.cpp can find it using CMake. The currrent implementation is up-to-date with Dawn commit `bed1a61`.
+The WebGPU backend relies on [Dawn](https://dawn.googlesource.com/dawn). Follow the instructions [here](https://dawn.googlesource.com/dawn/+/refs/heads/main/docs/quickstart-cmake.md) to install Dawn locally so that llama can find it using CMake. The currrent implementation is up-to-date with Dawn commit `bed1a61`.
 
-In the llama.cpp directory, build with CMake:
+In the llama directory, build with CMake:
 
 ```
 cmake -B build -DGGML_WEBGPU=ON
@@ -724,6 +724,29 @@ To read documentation for how to build on IBM Z & LinuxONE, [click here](./build
 
 The GPU may still be used to accelerate some parts of the computation even when using the `-ngl 0` option. You can fully disable GPU acceleration by using `--device none`.
 
-In most cases, it is possible to build and use multiple backends at the same time. For example, you can build llama.cpp with both CUDA and Vulkan support by using the `-DGGML_CUDA=ON -DGGML_VULKAN=ON` options with CMake. At runtime, you can specify which backend devices to use with the `--device` option. To see a list of available devices, use the `--list-devices` option.
+In most cases, it is possible to build and use multiple backends at the same time. For example, you can build llama with both CUDA and Vulkan support by using the `-DGGML_CUDA=ON -DGGML_VULKAN=ON` options with CMake. At runtime, you can specify which backend devices to use with the `--device` option. To see a list of available devices, use the `--list-devices` option.
 
-Backends can be built as dynamic libraries that can be loaded dynamically at runtime. This allows you to use the same llama.cpp binary on different machines with different GPUs. To enable this feature, use the `GGML_BACKEND_DL` option when building.
+Backends can be built as dynamic libraries that can be loaded dynamically at runtime. This allows you to use the same llama binary on different machines with different GPUs. To enable this feature, use the `GGML_BACKEND_DL` option when building.
+
+## Video encoding with FFmpeg
+
+Playable MP4 output from the video-generation server requires the optional
+FFmpeg integration. Enable it in the same build used for the server:
+
+```sh
+cmake -B build -DLLAMA_FFMPEG=ON
+cmake --build build --target llama-server -j
+```
+
+CMake uses `pkg-config` to find development headers and libraries for
+`libavcodec`, `libavformat`, `libavutil`, `libswscale`, and `libswresample`.
+On Debian/Ubuntu these are supplied by `libavcodec-dev`, `libavformat-dev`,
+`libavutil-dev`, `libswscale-dev`, and `libswresample-dev`, with `pkg-config`.
+The FFmpeg libraries also need an H.264 encoder for browser-compatible MP4.
+The `ffmpeg` command-line executable is not required by this integration.
+
+Confirm the configure output says `FFmpeg support enabled for llama-media
+(with audio muxing)`. If support is disabled or encoding fails, the server can
+return individual PNG frames; successful diffusion alone does not establish
+playable video output. Verify the complete generation and playback flow in the
+browser after rebuilding and restarting the server.

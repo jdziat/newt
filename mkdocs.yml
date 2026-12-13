@@ -1,0 +1,122 @@
+site_name: Newt
+site_description: Upstream-compatible llama.cpp fork with LittleBit quantization/QAT, distributed collectives & native training, speculative decoding, diffusion/video, and Chronos forecasting.
+site_url: https://jdziat.github.io/newt/
+repo_name: jdziat/newt
+repo_url: https://github.com/jdziat/newt
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/favicon.svg
+  font:
+    text: Inter
+    code: JetBrains Mono
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.instant
+    - navigation.tracking
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+
+extra_css:
+  - stylesheets/newt.css
+
+extra:
+  generator: false
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/jdziat/newt
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home:
+      - Overview: index.md
+      - Releases & Install: releases.md
+      - Build from Source: build.md
+      - Docker: docker.md
+      - Model Presets: preset.md
+      - Changelog: changelog.md
+  - LittleBit & QAT:
+      - Packed Linear Format: littlebit/format.md
+      - Quantization-Aware Training: littlebit/qat.md
+      - Qwen4-35B-A3B LittleBit: littlebit/qwen4.md
+      - Granite MoE LittleBit: littlebit/granite-moe-littlebit.md
+      - Granite MoE Design Note: littlebit/granite-moe.md
+  - Training & Distributed:
+      - Multi-GPU & Distributed: multi-gpu-training.md
+      - Expert-Parallel (EP): expert-parallel-training.md
+      - Optimizers: training-optimizers.md
+      - Checkpointing & S3 Backup: training-checkpointing.md
+      - Embedding Fine-Tuning: embedding-finetune.md
+  - Inference & Models:
+      - Qwen4 Architecture: qwen4.md
+      - Speculative Decoding: speculative.md
+      - Function Calling: function-calling.md
+      - Constrained Decoding: llguidance.md
+      - Multimodal Overview: multimodal.md
+  - Media & Series:
+      - Krea-2 Image API: krea2.md
+      - LTX-2.5 Video Training: ltx25-training-jobs.md
+      - Chronos-2 Forecast API: chronos-forecast-hardening.md
+  - API & Backends:
+      - Server & OpenAPI: api.md
+      - Operator Matrix: ops.md
+      - CUDA (Fedora): backend/CUDA-FEDORA.md
+      - OpenCL: backend/OPENCL.md
+      - SYCL: backend/SYCL.md
+      - BLIS: backend/BLIS.md
+      - CANN: backend/CANN.md
+      - VirtGPU: backend/VirtGPU.md
+      - ZenDNN: backend/ZenDNN.md
+      - zDNN: backend/zDNN.md
+      - Android: android.md
+  - Development:
+      - Adding a Model: development/HOWTO-add-model.md
+      - Token Gen Performance: development/token_generation_performance_tips.md
+      - Debugging Tests: development/debugging-tests.md
+      - Parsing Internals: development/parsing.md
