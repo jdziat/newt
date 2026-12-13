@@ -9,16 +9,16 @@ Adding a model requires few steps:
 After following these steps, you can open PR.
 
 Also, it is important to check that the examples and main ggml backends (CUDA, METAL, CPU) are working with the new architecture, especially:
-- [cli](/tools/cli/)
-- [completion](/tools/completion/)
-- [imatrix](/tools/imatrix/)
-- [quantize](/tools/quantize/)
-- [server](/tools/server/)
+- [cli](https://github.com/jdziat/newt/tree/main/tools/cli)
+- [completion](https://github.com/jdziat/newt/tree/main/tools/completion)
+- [imatrix](https://github.com/jdziat/newt/tree/main/tools/imatrix)
+- [quantize](https://github.com/jdziat/newt/tree/main/tools/quantize)
+- [server](https://github.com/jdziat/newt/tree/main/tools/server)
 
 ### 1. Convert the model to GGUF
 
 This step is done in python with a `convert` script using the [gguf](https://pypi.org/project/gguf/) library.
-Depending on the model architecture, you can use either [convert_hf_to_gguf.py](/convert_hf_to_gguf.py) or [examples/convert_legacy_llama.py](/examples/convert_legacy_llama.py) (for `llama/llama2` models in `.pth` format).
+Depending on the model architecture, you can use either [convert_hf_to_gguf.py](https://github.com/jdziat/newt/blob/main/convert_hf_to_gguf.py) or [examples/convert_legacy_llama.py](https://github.com/jdziat/newt/blob/main/examples/convert_legacy_llama.py) (for `llama/llama2` models in `.pth` format).
 
 The convert script reads the model configuration, tokenizer, tensor names+data and converts them to GGUF metadata and tensors.
 
@@ -40,7 +40,7 @@ class MyModel(MmprojModel):
     model_arch = gguf.MODEL_ARCH.MYMODEL
 ```
 
-2. Define the layout of the GGUF tensors in [constants.py](/gguf-py/gguf/constants.py)
+2. Define the layout of the GGUF tensors in [constants.py](https://github.com/jdziat/newt/blob/main/gguf-py/gguf/constants.py)
 
 Add an enum entry in `MODEL_ARCH`, the model human friendly name in `MODEL_ARCH_NAMES` and the GGUF tensor names in `MODEL_TENSORS`.
 
@@ -63,7 +63,7 @@ Example for `falcon` model:
 
 As a general rule, before adding a new tensor name to GGUF, be sure the equivalent naming does not already exist.
 
-Once you have found the GGUF tensor name equivalent, add it to the [tensor_mapping.py](/gguf-py/gguf/tensor_mapping.py) file.
+Once you have found the GGUF tensor name equivalent, add it to the [tensor_mapping.py](https://github.com/jdziat/newt/blob/main/gguf-py/gguf/tensor_mapping.py) file.
 
 If the tensor name is part of a repetitive layer/block, the key word `bid` substitutes it.
 
@@ -112,7 +112,7 @@ Then, in the `llama_model::build_graph` method, add a case for your architecture
 
 Some `ggml` backends do not support all operations. Backend implementations can be added in a separate PR.
 
-Note: to debug the inference graph: you can use [llama-eval-callback](/examples/eval-callback/).
+Note: to debug the inference graph: you can use [llama-eval-callback](https://github.com/jdziat/newt/tree/main/examples/eval-callback).
 
 ## GGUF specification
 

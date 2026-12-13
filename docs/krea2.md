@@ -640,7 +640,7 @@ as a capability whose benefit is still unproven at one dataset and one
 hyper-parameter setting, not as the better default.
 
 Every field-shaped mistake is a `400` naming the field (see the table in the
-[OpenAPI spec](../tools/server/assets/openapi.json) for the exact message per
+[OpenAPI spec](api.md) for the exact message per
 field). An unknown `batch` id is `404`, matching `GET`/`DELETE` on the same
 resource, rather than folded into the field-validation `400`s.
 

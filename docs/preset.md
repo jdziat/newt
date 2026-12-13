@@ -6,7 +6,7 @@ The INI preset feature, introduced in [PR#17859](https://github.com/ggml-org/lla
 
 ### Using Presets with the Server
 
-When running multiple models on the server (router mode), INI preset files can be used to configure model-specific parameters. Please refer to the [server documentation](../tools/server/README.md) for more details.
+When running multiple models on the server (router mode), INI preset files can be used to configure model-specific parameters. Please refer to the [server documentation](https://github.com/jdziat/newt/blob/main/tools/server/README.md) for more details.
 
 ### Using a Remote Preset
 
@@ -25,7 +25,7 @@ top-k = 20
 top-p = 0.95
 ```
 
-For security reasons, only certain options are allowed. Please refer to [preset.cpp](../common/preset.cpp) for the complete list of permitted options.
+For security reasons, only certain options are allowed. Please refer to [preset.cpp](https://github.com/jdziat/newt/blob/main/common/preset.cpp) for the complete list of permitted options.
 
 Example usage:
 

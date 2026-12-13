@@ -1,10 +1,9 @@
 # Training checkpoints and S3 backups
 
 `llama-finetune` can save its **complete training state** periodically, resume from it so that the loss curve continues bit for bit, and copy every
-checkpoint to S3-compatible object storage (S3-compatible object storagecloud Object Storage, MinIO, Ceph RGW, AWS S3) from a background thread.
+checkpoint to S3-compatible object storage (MinIO, Ceph RGW, AWS S3, Cloudflare R2, and other S3-compatible stores) from a background thread.
 
-Contents: [what a checkpoint is](#what-a-checkpoint-is) - [flags](#flags) - [resume](#resume) - [the format](#the-format) - [S3 backup](#s3-backup) -
-[S3-compatible object storagecloud setup](#ovhcloud-object-storage-setup) - [what is verified and what is not](#what-has-been-verified-and-what-has-not) - [tests](#tests)
+Contents: [what a checkpoint is](#what-a-checkpoint-is) · [flags](#flags) · [tensor parallel](#tensor-parallel) · [optimizers and dtypes](#optimizers-and-dtypes-single-process-and-data-parallel) · [ZeRO](#zero) · [fencing, progress and abort](#fencing-progress-and-abort) · [tests](#tests)
 
 ## What a checkpoint is
 

@@ -328,6 +328,11 @@ summary:focus-visible,
   vertical-align: top;
 }
 
+.md-typeset table td code {
+  white-space: normal;
+  word-break: break-word;
+}
+
 .md-typeset table:not([class]) tr:hover td {
   background-color: var(--newt-surface-raised);
 }
@@ -794,8 +799,43 @@ summary:focus-visible,
 
 .newt-table__mono {
   font-family: var(--md-code-font-family);
-  font-size: 0.7rem;
+  font-size: 0.68rem;
+  color: var(--newt-text-muted);
   white-space: nowrap;
+}
+
+.newt-table__target {
+  line-height: 1.4;
+}
+
+.newt-table__arch {
+  display: inline-block;
+  margin-left: 0.35rem;
+  font-family: var(--md-code-font-family);
+  font-size: 0.66rem;
+  color: var(--newt-text-muted);
+  background: var(--newt-surface-sunken);
+  border: 1px solid var(--newt-border);
+  border-radius: var(--newt-radius-sm);
+  padding: 0.08rem 0.38rem;
+  white-space: nowrap;
+}
+
+.newt-table__archive {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  white-space: nowrap;
+}
+
+.newt-asset-size {
+  font-family: var(--md-code-font-family);
+  font-size: 0.64rem;
+  color: var(--newt-text-muted);
+  padding: 0.1rem 0.38rem;
+  border-radius: var(--newt-radius-sm);
+  background: var(--newt-surface-sunken);
+  border: 1px solid var(--newt-border);
 }
 
 .newt-badge {

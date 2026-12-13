@@ -1,6 +1,6 @@
 # Function Calling
 
-[chat.h](../common/chat.h) (https://github.com/ggml-org/llama.cpp/pull/9639) adds support for [OpenAI-style function calling](https://platform.openai.com/docs/guides/function-calling) and is used in:
+[chat.h](https://github.com/jdziat/newt/blob/main/common/chat.h) (https://github.com/ggml-org/llama.cpp/pull/9639) adds support for [OpenAI-style function calling](https://platform.openai.com/docs/guides/function-calling) and is used in:
 - `llama-server` when started w/ `--jinja` flag
 
 ## Universal support w/ Native & Generic handlers
@@ -70,7 +70,6 @@ Function calling is supported for all models (see https://github.com/ggml-org/ll
 | NovaSky-AI-Sky-T1-32B-Flash.jinja | Hermes 2 Pro |
 | NovaSky-AI-Sky-T1-32B-Preview.jinja | Hermes 2 Pro |
 | OnlyCheeini-greesychat-turbo.jinja | Generic |
-| Orenguteng-Llama-3.1-8B-Lexi-Uncensored-V2.jinja | Llama 3.x |
 | OrionStarAI-Orion-14B-Chat.jinja | Generic |
 | PowerInfer-SmallThinker-3B-Preview.jinja | Generic |
 | PrimeIntellect-INTELLECT-1-Instruct.jinja | Generic |
@@ -129,7 +128,6 @@ Function calling is supported for all models (see https://github.com/ggml-org/ll
 | bytedance-research-UI-TARS-72B-DPO.jinja | Generic |
 | bytedance-research-UI-TARS-7B-DPO.jinja | Generic |
 | bytedance-research-UI-TARS-7B-SFT.jinja | Generic |
-| carsenk-phi3.5_mini_exp_825_uncensored.jinja | Generic |
 | cyberagent-DeepSeek-R1-Distill-Qwen-14B-Japanese.jinja | DeepSeek R1 (extract reasoning) |
 | cyberagent-DeepSeek-R1-Distill-Qwen-32B-Japanese.jinja | DeepSeek R1 (extract reasoning) |
 | databricks-dbrx-instruct.jinja | Generic |
@@ -161,12 +159,6 @@ Function calling is supported for all models (see https://github.com/ggml-org/ll
 | google-gemma-2-2b-it.jinja | Generic |
 | google-gemma-2-2b-jpn-it.jinja | Generic |
 | google-gemma-7b-it.jinja | Generic |
-| huihui-ai-DeepSeek-R1-Distill-Llama-70B-abliterated.jinja | DeepSeek R1 (extract reasoning) |
-| huihui-ai-DeepSeek-R1-Distill-Llama-8B-abliterated.jinja | DeepSeek R1 (extract reasoning) |
-| huihui-ai-DeepSeek-R1-Distill-Qwen-14B-abliterated-v2.jinja | DeepSeek R1 (extract reasoning) |
-| huihui-ai-DeepSeek-R1-Distill-Qwen-32B-abliterated.jinja | DeepSeek R1 (extract reasoning) |
-| huihui-ai-DeepSeek-R1-Distill-Qwen-7B-abliterated-v2.jinja | DeepSeek R1 (extract reasoning) |
-| huihui-ai-Qwen2.5-14B-Instruct-1M-abliterated.jinja | Hermes 2 Pro |
 | ibm-granite-granite-3.1-8b-instruct.jinja | Generic |
 | indischepartij-MiniCPM-3B-OpenHermes-2.5-v2.jinja | Generic |
 | inflatebot-MN-12B-Mag-Mell-R1.jinja | Generic |
@@ -205,7 +197,6 @@ Function calling is supported for all models (see https://github.com/ggml-org/ll
 | mistralai-Mixtral-8x7B-Instruct-v0.1.jinja | Generic |
 | mkurman-Qwen2.5-14B-DeepSeek-R1-1M.jinja | Hermes 2 Pro |
 | mlabonne-AlphaMonarch-7B.jinja | Generic |
-| mlx-community-Josiefied-Qwen2.5-0.5B-Instruct-abliterated-v1-float32.jinja | Hermes 2 Pro |
 | mlx-community-Qwen2.5-VL-7B-Instruct-8bit.jinja | Hermes 2 Pro |
 | mobiuslabsgmbh-DeepSeek-R1-ReDistill-Qwen-1.5B-v1.1.jinja | DeepSeek R1 (extract reasoning) |
 | netcat420-MFANNv0.20.jinja | Generic |
@@ -323,10 +314,10 @@ llama-server --jinja -fa -hf bartowski/gemma-2-2b-it-GGUF:Q8_0
 llama-server --jinja -fa -hf bartowski/c4ai-command-r-v01-GGUF:Q2_K
 ```
 
-To get the official template from original HuggingFace repos, you can use [scripts/get_chat_template.py](../scripts/get_chat_template.py) (see examples invocations in [models/templates/README.md](../models/templates/README.md))
+To get the official template from original HuggingFace repos, you can use [scripts/get_chat_template.py](https://github.com/jdziat/newt/blob/main/scripts/get_chat_template.py) (see examples invocations in [models/templates/README.md](https://github.com/jdziat/newt/blob/main/models/templates/README.md))
 
 > [!TIP]
-> If there is no official `tool_use` Jinja template, you may want to set `--chat-template chatml` to use a default that works with many models (YMMV!), or write your own (e.g. we provide a custom [llama-cpp-deepseek-r1.jinja](../models/templates/llama-cpp-deepseek-r1.jinja) for DeepSeek R1 distills)
+> If there is no official `tool_use` Jinja template, you may want to set `--chat-template chatml` to use a default that works with many models (YMMV!), or write your own (e.g. we provide a custom [llama-cpp-deepseek-r1.jinja](https://github.com/jdziat/newt/blob/main/models/templates/llama-cpp-deepseek-r1.jinja) for DeepSeek R1 distills)
 
 > [!CAUTION]
 > Beware of extreme KV quantizations (e.g. `-ctk q4_0`), they can substantially degrade the model's tool calling performance.

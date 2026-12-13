@@ -1,14 +1,14 @@
-# Build llama locally
+# Build Newt from Source
 
-The main product of this project is the `llama` library. Its C-style interface can be found in [include/llama.h](../include/llama.h).
+The main product of this project is the `llama` library. Its C-style interface can be found in [include/llama.h](https://github.com/jdziat/newt/blob/main/include/llama.h).
 
 The project also includes many example programs and tools using the `llama` library. The examples range from simple, minimal code snippets to sophisticated sub-projects such as an OpenAI-compatible HTTP server.
 
 **To get the Code:**
 
 ```bash
-git clone https://github.com/ggml-org/llama.cpp
-cd llama
+git clone https://github.com/jdziat/newt
+cd newt
 ```
 
 The following sections describe how to build with different backends and options.
@@ -642,7 +642,7 @@ Then build llama with OpenCL enabled,
 ```sh
 cd ~/dev/llm
 
-git clone https://github.com/ggml-org/llama.cpp && \
+git clone https://github.com/jdziat/newt && \
 cd llama && \
 mkdir build-android && cd build-android
 

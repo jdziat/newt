@@ -1,133 +1,118 @@
+---
+hide:
+  - toc
+---
+
 # Docker
 
+Newt distributes pre-built standalone binaries on [GitHub Releases](releases.md) rather than pre-hosted container images. To run Newt inside containers, build images locally from the multi-stage Dockerfiles in [`.devops/`](https://github.com/jdziat/newt/tree/main/.devops).
+
 ## Prerequisites
-* Docker must be installed and running on your system.
-* Create a folder to store big models & intermediate files (ex. /llama/models)
 
-## Images
-We have three Docker images available for this project:
+- Docker Engine (with BuildKit enabled)
+- A host directory for GGUF models (for example `/path/to/models`)
+- For NVIDIA GPUs: [NVIDIA Container Toolkit](https://github.com/NVIDIA/nvidia-container-toolkit)
+- For AMD GPUs (ROCm or Vulkan): host access to `/dev/kfd` and `/dev/dri`
 
-1. `ghcr.io/ggml-org/llama.cpp:full`: This image includes both the `llama-cli` and `llama-completion` executables and the tools to convert LLaMA models into ggml and convert into 4-bit quantization. (platforms: `linux/amd64`, `linux/arm64`, `linux/s390x`)
-2. `ghcr.io/ggml-org/llama.cpp:light`: This image only includes the `llama-cli` and `llama-completion` executables. (platforms: `linux/amd64`, `linux/arm64`, `linux/s390x`)
-3. `ghcr.io/ggml-org/llama.cpp:server`: This image only includes the `llama-server` executable. (platforms: `linux/amd64`, `linux/arm64`, `linux/s390x`)
+## Available Dockerfiles & Build Targets
 
-Additionally, there the following images, similar to the above:
+Every Dockerfile in [`.devops/`](https://github.com/jdziat/newt/tree/main/.devops) exposes three multi-stage targets:
 
-- `ghcr.io/ggml-org/llama.cpp:full-cuda`: Same as `full` but compiled with CUDA support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:light-cuda`: Same as `light` but compiled with CUDA support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:server-cuda`: Same as `server` but compiled with CUDA support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:full-rocm`: Same as `full` but compiled with ROCm support. (platforms: `linux/amd64`, `linux/arm64`)
-- `ghcr.io/ggml-org/llama.cpp:light-rocm`: Same as `light` but compiled with ROCm support. (platforms: `linux/amd64`, `linux/arm64`)
-- `ghcr.io/ggml-org/llama.cpp:server-rocm`: Same as `server` but compiled with ROCm support. (platforms: `linux/amd64`, `linux/arm64`)
-- `ghcr.io/ggml-org/llama.cpp:full-musa`: Same as `full` but compiled with MUSA support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:light-musa`: Same as `light` but compiled with MUSA support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:server-musa`: Same as `server` but compiled with MUSA support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:full-intel`: Same as `full` but compiled with SYCL support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:light-intel`: Same as `light` but compiled with SYCL support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:server-intel`: Same as `server` but compiled with SYCL support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:full-vulkan`: Same as `full` but compiled with Vulkan support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:light-vulkan`: Same as `light` but compiled with Vulkan support. (platforms: `linux/amd64`)
-- `ghcr.io/ggml-org/llama.cpp:server-vulkan`: Same as `server` but compiled with Vulkan support. (platforms: `linux/amd64`)
+| Target | Entrypoint / Contents |
+|---|---|
+| `server` | Minimal image containing `llama-server` and its shared libraries (recommended for API serving) |
+| `light` | CLI image containing `llama-cli` and `llama-completion` |
+| `full` | Full CLI + Python conversion & quantization toolchain (`convert_hf_to_gguf.py`, `llama-quantize`, etc.) |
 
-The GPU enabled images are not currently tested by CI beyond being built. They are not built with any variation from the ones in the Dockerfiles defined in [.devops/](../.devops/) and the GitHub Action defined in [.github/workflows/docker.yml](../.github/workflows/docker.yml). If you need different settings (for example, a different CUDA, ROCm or MUSA library, you'll need to build the images locally for now).
+Supported backend Dockerfiles:
 
-## Usage
+| Backend | Dockerfile | Build Args / Notes |
+|---|---|---|
+| CPU (x86_64 / ARM64) | `.devops/cpu.Dockerfile` | Portable CPU-only build |
+| NVIDIA CUDA | `.devops/cuda.Dockerfile` | `CUDA_VERSION=12.8.0`, `CUDA_DOCKER_ARCH` |
+| AMD ROCm / HIP | `.devops/rocm.Dockerfile` | `AMDGPU_TARGETS` (`gfx1030`, `gfx1100`, `gfx1151`, `gfx1201`) |
+| Vulkan (AMD / NVIDIA / Intel) | `.devops/vulkan.Dockerfile` | Cross-vendor GPU acceleration via Vulkan ICD |
+| SYCL / CANN / MUSA | `.devops/intel.Dockerfile`, `cann.Dockerfile`, `musa.Dockerfile` | Vendor-specific toolkits |
 
-The easiest way to download the models, convert them to ggml and optimize them is with the --all-in-one command which includes the full docker image.
+## Build & Run
 
-Replace `/path/to/models` below with the actual path where you downloaded the models.
+=== "CUDA (NVIDIA)"
 
-```bash
-docker run -v /path/to/models:/models ghcr.io/ggml-org/llama.cpp:full --all-in-one "/models/" 7B
-```
+    ```bash
+    # Build the server image (adjust CUDA_VERSION / CUDA_DOCKER_ARCH for your GPU)
+    docker build \
+      --target server \
+      --build-arg CUDA_VERSION=12.8.0 \
+      -t newt:server-cuda \
+      -f .devops/cuda.Dockerfile .
 
-On completion, you are ready to play!
+    # Serve a GGUF model on port 8080
+    docker run --rm --gpus all \
+      -v /path/to/models:/models:ro \
+      -p 8080:8080 \
+      newt:server-cuda \
+      -m /models/model.gguf --host 0.0.0.0 --port 8080 -ngl 99
+    ```
 
-```bash
-docker run -v /path/to/models:/models ghcr.io/ggml-org/llama.cpp:full --run -m /models/7B/ggml-model-q4_0.gguf
-docker run -v /path/to/models:/models ghcr.io/ggml-org/llama.cpp:full --run-legacy -m /models/32B/ggml-model-q8_0.gguf -no-cnv -p "Building a mobile app can be done in 15 steps:" -n 512
-```
+=== "ROCm (AMD)"
 
-or with a light image:
+    ```bash
+    # Build the ROCm server image
+    docker build \
+      --target server \
+      -t newt:server-rocm \
+      -f .devops/rocm.Dockerfile .
 
-```bash
-docker run -v /path/to/models:/models --entrypoint /app/llama-cli ghcr.io/ggml-org/llama.cpp:light -m /models/7B/ggml-model-q4_0.gguf
-docker run -v /path/to/models:/models --entrypoint /app/llama-completion ghcr.io/ggml-org/llama.cpp:light -m /models/32B/ggml-model-q8_0.gguf -no-cnv -p "Building a mobile app can be done in 15 steps:" -n 512
-```
+    # Run with AMD GPU device passthrough
+    docker run --rm \
+      --device=/dev/kfd --device=/dev/dri \
+      --group-add video \
+      -v /path/to/models:/models:ro \
+      -p 8080:8080 \
+      newt:server-rocm \
+      -m /models/model.gguf --host 0.0.0.0 --port 8080 -ngl 99
+    ```
 
-or with a server image:
+=== "Vulkan"
 
-```bash
-docker run -v /path/to/models:/models -p 8080:8080 ghcr.io/ggml-org/llama.cpp:server -m /models/7B/ggml-model-q4_0.gguf --port 8080 --host 0.0.0.0 -n 512
-```
+    ```bash
+    # Build the Vulkan server image
+    docker build \
+      --target server \
+      -t newt:server-vulkan \
+      -f .devops/vulkan.Dockerfile .
 
-In the above examples, `--entrypoint /app/llama-cli` is specified for clarity, but you can safely omit it since it's the default entrypoint in the container.
+    # Run with DRI render node passthrough
+    docker run --rm \
+      --device=/dev/dri \
+      -v /path/to/models:/models:ro \
+      -p 8080:8080 \
+      newt:server-vulkan \
+      -m /models/model.gguf --host 0.0.0.0 --port 8080 -ngl 99
+    ```
 
-## Docker With CUDA
+=== "CPU Only"
 
-Assuming one has the [nvidia-container-toolkit](https://github.com/NVIDIA/nvidia-container-toolkit) properly installed on Linux, or is using a GPU enabled cloud, `cuBLAS` should be accessible inside the container.
+    ```bash
+    # Build the CPU server or CLI image
+    docker build --target server -t newt:server-cpu -f .devops/cpu.Dockerfile .
+    docker build --target light  -t newt:light-cpu  -f .devops/cpu.Dockerfile .
 
-## Building Docker locally
+    # Serve over HTTP
+    docker run --rm \
+      -v /path/to/models:/models:ro \
+      -p 8080:8080 \
+      newt:server-cpu \
+      -m /models/model.gguf --host 0.0.0.0 --port 8080
 
-```bash
-docker build -t local/llama.cpp:full-cuda --target full -f .devops/cuda.Dockerfile .
-docker build -t local/llama.cpp:light-cuda --target light -f .devops/cuda.Dockerfile .
-docker build -t local/llama.cpp:server-cuda --target server -f .devops/cuda.Dockerfile .
-```
+    # Or run a one-shot CLI completion
+    docker run --rm \
+      -v /path/to/models:/models:ro \
+      newt:light-cpu \
+      -m /models/model.gguf -p "Summarize LittleBit quantization in two sentences:" -n 128
+    ```
 
-You may want to pass in some different `ARGS`, depending on the CUDA environment supported by your container host, as well as the GPU architecture.
+## Tips
 
-The defaults are:
-
-- `CUDA_VERSION` set to `12.4.0`
-- `CUDA_DOCKER_ARCH` set to the cmake build default, which includes all the supported architectures
-
-The resulting images, are essentially the same as the non-CUDA images:
-
-1. `local/llama.cpp:full-cuda`: This image includes both the `llama-cli` and `llama-completion` executables and the tools to convert LLaMA models into ggml and convert into 4-bit quantization.
-2. `local/llama.cpp:light-cuda`: This image only includes the `llama-cli` and `llama-completion` executables.
-3. `local/llama.cpp:server-cuda`: This image only includes the `llama-server` executable.
-
-## Usage
-
-After building locally, Usage is similar to the non-CUDA examples, but you'll need to add the `--gpus` flag. You will also want to use the `--n-gpu-layers` flag.
-
-```bash
-docker run --gpus all -v /path/to/models:/models local/llama.cpp:full-cuda --run -m /models/7B/ggml-model-q4_0.gguf -p "Building a website can be done in 10 simple steps:" -n 512 --n-gpu-layers 1
-docker run --gpus all -v /path/to/models:/models local/llama.cpp:light-cuda -m /models/7B/ggml-model-q4_0.gguf -p "Building a website can be done in 10 simple steps:" -n 512 --n-gpu-layers 1
-docker run --gpus all -v /path/to/models:/models local/llama.cpp:server-cuda -m /models/7B/ggml-model-q4_0.gguf --port 8080 --host 0.0.0.0 -n 512 --n-gpu-layers 1
-```
-
-## Docker With MUSA
-
-Assuming one has the [mt-container-toolkit](https://developer.mthreads.com/musa/native) properly installed on Linux, `muBLAS` should be accessible inside the container.
-
-## Building Docker locally
-
-```bash
-docker build -t local/llama.cpp:full-musa --target full -f .devops/musa.Dockerfile .
-docker build -t local/llama.cpp:light-musa --target light -f .devops/musa.Dockerfile .
-docker build -t local/llama.cpp:server-musa --target server -f .devops/musa.Dockerfile .
-```
-
-You may want to pass in some different `ARGS`, depending on the MUSA environment supported by your container host, as well as the GPU architecture.
-
-The defaults are:
-
-- `MUSA_VERSION` set to `rc4.3.0`
-
-The resulting images, are essentially the same as the non-MUSA images:
-
-1. `local/llama.cpp:full-musa`: This image includes both the `llama-cli` and `llama-completion` executables and the tools to convert LLaMA models into ggml and convert into 4-bit quantization.
-2. `local/llama.cpp:light-musa`: This image only includes the `llama-cli` and `llama-completion` executables.
-3. `local/llama.cpp:server-musa`: This image only includes the `llama-server` executable.
-
-## Usage
-
-After building locally, Usage is similar to the non-MUSA examples, but you'll need to set `mthreads` as default Docker runtime. This can be done by executing `(cd /usr/bin/musa && sudo ./docker setup $PWD)` and verifying the changes by executing `docker info | grep mthreads` on the host machine. You will also want to use the `--n-gpu-layers` flag.
-
-```bash
-docker run -v /path/to/models:/models local/llama.cpp:full-musa --run -m /models/7B/ggml-model-q4_0.gguf -p "Building a website can be done in 10 simple steps:" -n 512 --n-gpu-layers 1
-docker run -v /path/to/models:/models local/llama.cpp:light-musa -m /models/7B/ggml-model-q4_0.gguf -p "Building a website can be done in 10 simple steps:" -n 512 --n-gpu-layers 1
-docker run -v /path/to/models:/models local/llama.cpp:server-musa -m /models/7B/ggml-model-q4_0.gguf --port 8080 --host 0.0.0.0 -n 512 --n-gpu-layers 1
-```
+- **Prefer standalone release archives on bare metal**: Newt's [Linux & macOS release tarballs](releases.md) bundle all core and extension shared libraries with relocatable `$ORIGIN/../lib` RPATHs, so they run directly on cloud GPUs (such as Vast.ai or DGX Spark) without Docker overhead.
+- **Persistent model cache**: Mount a host cache directory (`-v ~/.cache/llama.cpp:/root/.cache/llama.cpp`) when downloading models directly from Hugging Face inside a container.

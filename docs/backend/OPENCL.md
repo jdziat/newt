@@ -8,7 +8,7 @@
 - [CMake Options](#cmake-options)
 - [Android](#android)
 - [Windows 11 Arm64](#windows-11-arm64)
-- [Linux](#Linux)
+- [Linux](#linux)
 - [Known Issue](#known-issues)
 - [TODO](#todo)
 
@@ -18,7 +18,7 @@ OpenCL (Open Computing Language) is an open, royalty-free standard for cross-pla
 
 ### Llama.cpp + OpenCL
 
-The llama.cpp OpenCL backend is designed to enable llama.cpp on **Qualcomm Adreno GPU** firstly via OpenCL. Thanks to the portabilty of OpenCL, the OpenCL backend can also run on certain Intel GPUs such as those that do not have [SYCL](/docs/backend/SYCL.md) support although the performance is not optimal.
+The llama.cpp OpenCL backend is designed to enable llama.cpp on **Qualcomm Adreno GPU** firstly via OpenCL. Thanks to the portabilty of OpenCL, the OpenCL backend can also run on certain Intel GPUs such as those that do not have [SYCL](SYCL.md) support although the performance is not optimal.
 
 ## OS
 
@@ -54,7 +54,7 @@ However, A6x GPUs in phones are likely not supported due to the outdated driver 
 
 ## Model Preparation
 
-You can refer to the general [llama-quantize tool](/tools/quantize/README.md) for steps to convert a model in Hugging Face safetensor format to GGUF with quantization.
+You can refer to the general [llama-quantize tool](https://github.com/jdziat/newt/blob/main/tools/quantize/README.md) for steps to convert a model in Hugging Face safetensor format to GGUF with quantization.
 
 Currently we support `Q4_0` quantization and have optimized for it. To achieve best performance on Adreno GPU, add `--pure` to `llama-quantize` (i.e., make all weights in `Q4_0`). For example,
 
@@ -139,7 +139,7 @@ cp libOpenCL.so ~/android-sdk/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x
 ```sh
 cd ~/dev/llm
 
-git clone https://github.com/ggml-org/llama.cpp && \
+git clone https://github.com/jdziat/newt && \
 cd llama.cpp && \
 mkdir build-android && cd build-android
 
@@ -207,7 +207,7 @@ cmake --build . --target install
 mkdir -p ~/dev/llm
 cd ~/dev/llm
 
-git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+git clone https://github.com/jdziat/newt && cd newt
 mkdir build && cd build
 
 cmake .. -G Ninja `
@@ -258,7 +258,7 @@ cmake --build . --target install
 mkdir -p ~/dev/llm
 cd ~/dev/llm
 
-git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+git clone https://github.com/jdziat/newt && cd newt
 mkdir build && cd build
 
 cmake .. -G Ninja \

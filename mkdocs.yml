@@ -42,6 +42,9 @@ theme:
 extra_css:
   - stylesheets/newt.css
 
+extra_javascript:
+  - javascripts/releases.js
+
 extra:
   generator: false
   social:

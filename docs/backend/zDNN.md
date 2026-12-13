@@ -55,7 +55,7 @@ sudo make install
 ## 2. Build llama.cpp
 
 ```sh
-git clone https://github.com/ggml-org/llama.cpp
+git clone https://github.com/jdziat/newt
 cd llama.cpp
 
 cmake -S . -G Ninja -B build \

@@ -9,7 +9,7 @@
  - [Docker](#docker)
  - [Linux](#linux)
  - [Environment variable setup](#environment-variable-setup)
- - [TODO](#todo)
+ - [TODO](#known-issues)
 
 
 ## Background
@@ -246,7 +246,7 @@ cmake --build build --config release
 
 1. **Retrieve and prepare model**
 
-    You can refer to the general [*Prepare and Quantize*](../../README.md#prepare-and-quantize) guide for model prepration.
+    You can refer to the general [*Prepare and Quantize*](https://github.com/jdziat/newt/blob/main/README.md) guide for model prepration.
 
     **Notes**:
 
