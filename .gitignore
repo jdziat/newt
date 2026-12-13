@@ -99,6 +99,8 @@
 # Python
 
 /.venv
+/.venv-chronos
+/.venv-cogvideox
 __pycache__/
 */poetry.lock
 poetry.toml
@@ -138,3 +140,8 @@ poetry.toml
 /.windsurf/
 # emscripten
 a.out.*
+
+# Local environment / secrets
+.env
+tests/deepseek4/hf/
+
