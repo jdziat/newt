@@ -89,9 +89,9 @@ jobs:
       - name: Build core binaries and unit tests
         run: |
           cmake --build build -j"$(nproc)" --target \
-            llama-cli llama-server llama-bench llama-quantize \
+            llama-cli llama-server llama-bench llama-quantize newt \
             llama-lbqat llama-tp-worker llama-img-diffusion llama-chronos-cli \
-            test-chat test-gguf test-littlebit test-littlebit-id \
+            test-chat test-gguf test-newt test-littlebit test-littlebit-id \
             test-littlebit-model test-littlebit-moe test-littlebit-glm-dsa \
             test-lbqat-train test-lbqat-advanced test-opt-optimizers \
             test-tp-guards test-tp-comm test-tp-reduce \
@@ -100,4 +100,4 @@ jobs:
       - name: Run deterministic unit tests
         run: |
           ctest --test-dir build --output-on-failure -j"$(nproc)" \
-            -R "^(test-chat|test-gguf|test-littlebit(|-id|-model|-moe|-glm-dsa)|test-lbqat-(train|advanced)|test-opt-optimizers|test-tp-(guards|comm|reduce)|test-dflash2|test-dit|test-ltx2-geometry|test-lr-schedule|test-s3-backup)$"
+            -R "^(test-chat|test-gguf|test-newt|test-littlebit(|-id|-model|-moe|-glm-dsa)|test-lbqat-(train|advanced)|test-opt-optimizers|test-tp-(guards|comm|reduce)|test-dflash2|test-dit|test-ltx2-geometry|test-lr-schedule|test-s3-backup)$"

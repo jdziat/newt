@@ -109,6 +109,7 @@ Measured directly on clean Ubuntu 24.04 Vast.ai GPU hosts using unmodified relea
 
 ## Included Binaries
 
+- **Interactive TUI & Manager**: `newt` ([TUI & CLI Guide](tui.md))
 - **Inference & Serving**: `llama-cli`, `llama-server`, `llama-completion`, `llama-bench`, `llama-batched-bench`, `llama-perplexity`, `llama-tokenize`, `llama-mtmd-cli`, `llama-tts`
 - **Quantization & Conversion**: `llama-quantize`, `llama-imatrix`, `llama-gguf-split`, `llama-fit-params`, `llama-lbqat`, `convert_hf_to_gguf.py`
 - **Distributed & Speculative**: `llama-tp-worker`, `llama-tp-latency`, `eagle3-extract`, `eagle3-train`, `dflash-train`, `deagle-train`, `medusa-train`, `sketch-extract`, `sketch-train` (POSIX)

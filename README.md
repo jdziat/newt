@@ -65,17 +65,20 @@ cmake --build build -j
 ### Run
 
 ```sh
-# Interactive CLI
+# Interactive TUI (discover models, check GPU/RAM fit, repair GGUFs, chat, serve)
+./build/bin/newt
+
+# Ollama-style CLI shortcuts
+./build/bin/newt ls
+./build/bin/newt pull qwen3
+./build/bin/newt run qwen3
+./build/bin/newt check ./model.gguf --exact
+./build/bin/newt repair ./broken.gguf --chat-template auto
+./build/bin/newt serve qwen3 --port 8080
+
+# Direct llama-* binaries remain fully upstream-compatible
 ./build/bin/llama-cli -m model.gguf
-
-# OpenAI-compatible API server + WebUI
 ./build/bin/llama-server -m model.gguf --port 8080
-
-# LittleBit QAT
-./build/bin/llama-lbqat --help
-
-# Tensor-parallel worker
-./build/bin/llama-tp-worker --help
 ```
 
 ## Testing & Verification
