@@ -804,12 +804,12 @@ static void test_content_only_forced_open_thinking() {
 static void test_content_only_zaya_hybrid_thinking() {
     const std::string tmpl =
         "{%- set enable_thinking = enable_thinking if enable_thinking is defined else 'hybrid' -%}"
-        "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
-        "{%- if add_generation_prompt -%}"
-        "{%- if enable_thinking is string and enable_thinking == 'hybrid' -%}<|im_start|>assistant\n<think>"
-        "{%- elif enable_thinking -%}<|im_start|>assistant\n<think>\n"
-        "{%- else -%}<|im_start|>assistant\n<think></think>\n\n"
-        "{%- endif -%}{%- endif -%}";
+        "{%- for m in messages -%}{{- '<|im_start|>' + m['role'] + '\n' + m['content'] + '<|im_end|>\n' }}{%- endfor -%}"
+        "{%- if add_generation_prompt %}"
+        "{%- if enable_thinking is string and enable_thinking == 'hybrid' %}{{- '<|im_start|>assistant\n<think>' }}"
+        "{%- elif enable_thinking %}{{- '<|im_start|>assistant\n<think>\n' }}"
+        "{%- else %}{{- '<|im_start|>assistant\n<think></think>\n\n' }}"
+        "{%- endif %}{%- endif %}";
     auto tmpls = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, tmpl));
 
     // Probe must detect enable_thinking support without requiring explicit chat_template_kwargs.
