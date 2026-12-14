@@ -428,8 +428,13 @@ struct lbq_topk_cache_reader {
         idx_out.resize(n);
         logp_out.resize(n);
         std::vector<ggml_fp16_t> lp16(n);
-        const off_t off = (off_t) (sizeof(hdr) + (size_t) row * seq_bytes);
-        if (fseeko(f, off, SEEK_SET) != 0 ||
+        const int64_t off = (int64_t) (sizeof(hdr) + (size_t) row * seq_bytes);
+#ifdef _WIN32
+        const int seek_rc = _fseeki64(f, off, SEEK_SET);
+#else
+        const int seek_rc = fseeko(f, (off_t) off, SEEK_SET);
+#endif
+        if (seek_rc != 0 ||
             fread(idx_out.data(), sizeof(int32_t), n, f) != n ||
             fread(lp16.data(), sizeof(ggml_fp16_t), n, f) != n) {
             throw std::runtime_error("lbqat: short read from top-K teacher cache");
