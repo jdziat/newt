@@ -1,4 +1,5 @@
-import { base } from '$app/paths';
+import { asset } from '$app/paths';
+const base = asset('').replace(/\/$/, '');
 import { getJsonHeaders, getAuthHeaders } from './api-headers';
 
 /**

@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import ChatMessage from '$lib/components/app/chat/ChatMessages/ChatMessage.svelte';
 
 	const { Story } = defineMeta({

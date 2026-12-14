@@ -1,5 +1,6 @@
 import type { ApiRouterSettings } from '$lib/types/api';
-import { base } from '$app/paths';
+import { asset } from '$app/paths';
+const base = asset('').replace(/\/$/, '');
 import { ServerModelStatus } from '$lib/enums';
 import { getJsonHeaders } from '$lib/utils';
 

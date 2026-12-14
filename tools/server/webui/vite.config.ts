@@ -1,5 +1,8 @@
 import tailwindcss from '@tailwindcss/vite';
+import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import { mdsvex } from 'mdsvex';
 import * as fflate from 'fflate';
 import { readFileSync, writeFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
@@ -31,81 +34,103 @@ function llamaBuildPlugin() {
 	return {
 		name: 'llama:build',
 		apply: 'build' as const,
-		closeBundle() {
-			// Ensure the SvelteKit adapter has finished writing to ../public
-			setTimeout(() => {
-				try {
-					const indexPath = resolve('../public/index.html');
-					const gzipPath = resolve('../public/index.html.gz');
+		buildApp: {
+			order: 'post' as const,
+			handler() {
+				const indexPath = resolve('../public/index.html');
+				const gzipPath = resolve('../public/index.html.gz');
 
-					if (!existsSync(indexPath)) {
-						return;
-					}
-
-					let content = readFileSync(indexPath, 'utf-8');
-
-					const faviconPath = resolve('static/favicon.svg');
-					if (existsSync(faviconPath)) {
-						const faviconContent = readFileSync(faviconPath, 'utf-8');
-						const faviconBase64 = Buffer.from(faviconContent).toString('base64');
-						const faviconDataUrl = `data:image/svg+xml;base64,${faviconBase64}`;
-
-						content = content.replace(/href="[^"]*favicon\.svg"/g, `href="${faviconDataUrl}"`);
-
-						console.log('✓ Inlined favicon.svg as base64 data URL');
-					}
-
-					content = content.replace(/\r/g, '');
-					content = GUIDE_FOR_FRONTEND + '\n' + content;
-
-					const compressed = fflate.gzipSync(Buffer.from(content, 'utf-8'), { level: 9 });
-
-					compressed[0x4] = 0;
-					compressed[0x5] = 0;
-					compressed[0x6] = 0;
-					compressed[0x7] = 0;
-					compressed[0x9] = 0;
-
-					if (compressed.byteLength > MAX_BUNDLE_SIZE) {
-						throw new Error(
-							`Bundle size is too large (${Math.ceil(compressed.byteLength / 1024)} KB).\n` +
-								`Please reduce the size of the frontend or increase MAX_BUNDLE_SIZE in vite.config.ts.\n`
-						);
-					}
-
-					writeFileSync(gzipPath, compressed);
-					console.log('✓ Created index.html.gz');
-				} catch (error) {
-					console.error('Failed to create gzip file:', error);
+				if (!existsSync(indexPath)) {
+					throw new Error(`Expected SvelteKit build output at ${indexPath}`);
 				}
-			}, 100);
+
+				let content = readFileSync(indexPath, 'utf-8');
+
+				const faviconPath = resolve('static/favicon.svg');
+				if (existsSync(faviconPath)) {
+					const faviconContent = readFileSync(faviconPath, 'utf-8');
+					const faviconBase64 = Buffer.from(faviconContent).toString('base64');
+					const faviconDataUrl = `data:image/svg+xml;base64,${faviconBase64}`;
+
+					content = content.replace(/href="[^"]*favicon\.svg"/g, `href="${faviconDataUrl}"`);
+
+					console.log('✓ Inlined favicon.svg as base64 data URL');
+				}
+
+				content = content.replace(/\r/g, '');
+				content = GUIDE_FOR_FRONTEND + '\n' + content;
+
+				const compressed = fflate.gzipSync(Buffer.from(content, 'utf-8'), { level: 9 });
+
+				compressed[0x4] = 0;
+				compressed[0x5] = 0;
+				compressed[0x6] = 0;
+				compressed[0x7] = 0;
+				compressed[0x9] = 0;
+
+				if (compressed.byteLength > MAX_BUNDLE_SIZE) {
+					throw new Error(
+						`Bundle size is too large (${Math.ceil(compressed.byteLength / 1024)} KB).\n` +
+							`Please reduce the size of the frontend or increase MAX_BUNDLE_SIZE in vite.config.ts.\n`
+					);
+				}
+
+				writeFileSync(gzipPath, compressed);
+				console.log(`✓ Created index.html.gz (${Math.ceil(compressed.byteLength / 1024)} KB)`);
+			}
 		}
 	};
 }
 
-export default defineConfig({
-	resolve: {
-		alias: {
-			'katex-fonts': resolve('node_modules/katex/dist/fonts')
-		}
-	},
-	build: {
-		assetsInlineLimit: MAX_ASSET_SIZE,
-		chunkSizeWarningLimit: 3072,
-		minify: ENABLE_JS_MINIFICATION
-	},
-	css: {
-		preprocessorOptions: {
-			scss: {
-				additionalData: `
-					$use-woff2: true;
-					$use-woff: false;
-					$use-ttf: false;
-				`
+export default defineConfig(async () => {
+	const sveltekitPlugins = (
+		await sveltekit({
+			paths: {
+				relative: true
+			},
+			router: { type: 'hash' },
+			adapter: adapter({
+				pages: '../public',
+				assets: '../public',
+				fallback: 'index.html',
+				precompress: false,
+				strict: true
+			}),
+			output: {
+				bundleStrategy: 'inline'
+			},
+			alias: {
+				$lib: 'src/lib',
+				$styles: 'src/styles'
+			},
+			extensions: ['.svelte', '.svx'],
+			preprocess: [vitePreprocess(), mdsvex()]
+		})
+	).filter((plugin) => plugin && 'name' in plugin && plugin.name !== 'vite-plugin-sveltekit-guard');
+
+	return {
+		resolve: {
+			alias: {
+				'katex-fonts': resolve('node_modules/katex/dist/fonts')
 			}
-		}
-	},
-	plugins: [tailwindcss(), sveltekit(), devtoolsJson(), llamaBuildPlugin()],
+		},
+		build: {
+			assetsInlineLimit: MAX_ASSET_SIZE,
+			chunkSizeWarningLimit: 3072,
+			minify: ENABLE_JS_MINIFICATION
+		},
+		css: {
+			preprocessorOptions: {
+				scss: {
+					additionalData: `
+						$use-woff2: true;
+						$use-woff: false;
+						$use-ttf: false;
+					`
+				}
+			}
+		},
+		plugins: [tailwindcss(), ...sveltekitPlugins, devtoolsJson(), llamaBuildPlugin()],
 	test: {
 		projects: [
 			{
@@ -163,4 +188,5 @@ export default defineConfig({
 			'Cross-Origin-Opener-Policy': 'same-origin'
 		}
 	}
+	};
 });

@@ -1,4 +1,5 @@
-import { base } from '$app/paths';
+import { asset } from '$app/paths';
+const base = asset('').replace(/\/$/, '');
 import { getJsonHeaders } from '$lib/utils';
 import type {
 	HFModelSearchResult,

@@ -1,4 +1,5 @@
-import { base } from '$app/paths';
+import { asset } from '$app/paths';
+const base = asset('').replace(/\/$/, '');
 import { error } from '@sveltejs/kit';
 import { browser } from '$app/environment';
 import { config } from '$lib/stores/settings.svelte';

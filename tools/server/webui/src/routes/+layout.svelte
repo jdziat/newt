@@ -1,6 +1,7 @@
 <script lang="ts">
 	import '../app.css';
-	import { base } from '$app/paths';
+	import { asset } from '$app/paths';
+	const base = asset('').replace(/\/$/, '');
 	import { page } from '$app/state';
 	import { untrack } from 'svelte';
 	import { ChatSidebar, DialogConversationTitleUpdate } from '$lib/components/app';

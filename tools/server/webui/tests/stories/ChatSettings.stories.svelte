@@ -1,5 +1,5 @@
 <script module>
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { ChatSettings } from '$lib/components/app';
 	import { fn } from 'storybook/test';
 
