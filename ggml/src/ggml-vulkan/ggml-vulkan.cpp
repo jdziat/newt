@@ -65,6 +65,7 @@ DispatchLoaderDynamic & ggml_vk_default_dispatcher();
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-opt-step.h"
 
 #include "ggml-vulkan-shaders.hpp"
 
@@ -829,10 +830,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_idx_score_cm1_f32;   // cooperative-matrix variant (F16 operands, F32 accumulate); null when the device cannot run it
     vk_pipeline pipeline_dsv4_topk_f32;
     vk_pipeline pipeline_littlebit_mul_mat_f32;
+    vk_pipeline pipeline_littlebit_mul_mat_id_f32;
     vk_pipeline pipeline_dsa_attn_f32, pipeline_dsa_attn_f16; // by the type of the latent cache
     vk_pipeline pipeline_mhc_post_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
+    vk_pipeline pipeline_opt_step_ex;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f16_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv_transpose_2d_f32[CONV_SHAPE_COUNT];
@@ -1562,8 +1565,51 @@ struct vk_op_littlebit_push_constants {
     uint32_t u_off, u_stride, v_off, v_stride;   // bytes
     uint32_t h_off, g_off, l_off;                // bytes
     uint32_t x_off, x_stride, d_off;             // floats
+    uint32_t accum;                              // 0 = write, 1 = add (fused pri+res)
 };
-static constexpr uint32_t LITTLEBIT_RMAX = 4096; // shared latent vector size in littlebit_mul_mat.comp
+static_assert(sizeof(vk_op_littlebit_push_constants) <= 128, "sizeof(vk_op_littlebit_push_constants) must be <= 128");
+
+// GGML_OP_LITTLEBIT_MUL_MAT_ID (littlebit_mul_mat_id.comp): one workgroup per (256 output rows, pair)
+struct vk_op_littlebit_id_push_constants {
+    uint32_t d_out, d_in, r, rb;
+    uint32_t n_used, n_x, c0;
+    uint32_t u_off, u_stride, u_es;              // bytes
+    uint32_t v_off, v_stride, v_es;              // bytes
+    uint32_t h_off, h_es;                        // bytes
+    uint32_t g_off, g_es;                        // bytes
+    uint32_t l_off, l_es;                        // bytes
+    uint32_t x_off, x_stride, x_tok_stride;      // floats
+    uint32_t ids_off, ids_s0, ids_s1;            // ints
+    uint32_t d_off;                              // floats
+    uint32_t accum;                              // 0 = write, 1 = add (fused pri+res)
+};
+static_assert(sizeof(vk_op_littlebit_id_push_constants) <= 128, "sizeof(vk_op_littlebit_id_push_constants) must be <= 128");
+static constexpr uint32_t LITTLEBIT_RMAX = 4096; // shared latent vector size in littlebit_mul_mat[_id].comp
+
+// GGML_OP_OPT_STEP_EX (opt_step_ex.comp): 256 threads/workgroup, 2D grid (gx, gy, 1)
+struct vk_op_opt_step_ex_push_constants {
+    uint32_t n;
+    uint32_t n_blocks;
+    uint32_t grid_x;
+    uint32_t rule;
+    uint32_t round_mode;
+    uint32_t xtype;                              // 0 = F32, 1 = BF16, 2 = F16
+    uint32_t has_master;                         // 0 or 1
+    uint32_t block_sz;
+    uint32_t seed;
+    uint32_t salt;
+    uint32_t off_lo;
+    uint32_t off_hi;
+    uint32_t x_off;                              // 32-bit words
+    uint32_t g_off;                              // floats
+    uint32_t p_off;                              // floats
+    uint32_t m_off;                              // floats
+    uint32_t s0_off;                             // 32-bit words
+    uint32_t s1_off;                             // floats
+    uint32_t s2_off;                             // 32-bit words
+    uint32_t s3_off;                             // floats
+};
+static_assert(sizeof(vk_op_opt_step_ex_push_constants) <= 128, "sizeof(vk_op_opt_step_ex_push_constants) must be <= 128");
 
 // GGML_OP_DSV4_MOE_WSUM (dsv4_moe_wsum.comp): one thread per (e, t)
 struct vk_op_dsv4_moe_wsum_push_constants {
@@ -5001,6 +5047,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     }
 #endif
     ggml_vk_create_pipeline(device, device->pipeline_littlebit_mul_mat_f32, "littlebit_mul_mat_f32", littlebit_mul_mat_f32_len, littlebit_mul_mat_f32_data, "main", 7, sizeof(vk_op_littlebit_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_littlebit_mul_mat_id_f32, "littlebit_mul_mat_id_f32", littlebit_mul_mat_id_f32_len, littlebit_mul_mat_id_f32_data, "main", 8, sizeof(vk_op_littlebit_id_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_topk_f32, "dsv4_topk_f32", dsv4_topk_f32_len, dsv4_topk_f32_data, "main", 2, sizeof(vk_op_dsv4_topk_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_fwht_f32, "fwht_f32", fwht_f32_len, fwht_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_actq_f32, "dsv4_actq_f32", dsv4_actq_f32_len, dsv4_actq_f32_data, "main", 2, sizeof(vk_op_dsv4_actq_push_constants), {1, 1, 1}, {}, 1);
@@ -5015,6 +5062,8 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_opt_step_adamw_f32, "opt_step_adamw_f32", opt_step_adamw_f32_len, opt_step_adamw_f32_data, "main", 5, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_opt_step_sgd_f32, "opt_step_sgd_f32", opt_step_sgd_f32_len, opt_step_sgd_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
+
+    ggml_vk_create_pipeline(device, device->pipeline_opt_step_ex, "opt_step_ex", opt_step_ex_len, opt_step_ex_data, "main", 8, sizeof(vk_op_opt_step_ex_push_constants), {1, 1, 1}, {}, 1);
 
     // conv2d, conv_transpose_2d
     for (uint32_t s = 0; s < CONV_SHAPE_COUNT; ++s) {
@@ -12032,32 +12081,111 @@ static void ggml_vk_dsv4_topk(ggml_backend_vk_context * ctx, vk_context& subctx,
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {bufs[0], bufs[1]}, pc, elements);
 }
 
+static vk_subbuffer ggml_vk_subbuffer_u32(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
+    vk_subbuffer sb = ggml_vk_tensor_subbuffer(ctx, t, true);
+    const uint64_t rounded = ROUNDUP_POW2(sb.size, uint64_t(4));
+    if (sb.offset + rounded <= sb.buffer->size) {
+        sb.size = rounded;
+    }
+    return sb;
+}
+
 static void ggml_vk_littlebit_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
-    const ggml_tensor * u = dst->src[0];
     const ggml_tensor * x = dst->src[1];
-    const ggml_tensor * v = dst->src[2];
-    const ggml_tensor * h = dst->src[3];
-    const ggml_tensor * g = dst->src[4];
-    const ggml_tensor * l = dst->src[5];
     auto mb = [&](const ggml_tensor * t) { return (uint32_t) get_misalign_bytes(ctx, t); };
     auto mf = [&](const ggml_tensor * t) { return (uint32_t) (get_misalign_bytes(ctx, t) / sizeof(float)); };
-    const vk_op_littlebit_push_constants pc = {
-        (uint32_t) u->ne[1], (uint32_t) v->ne[1], (uint32_t) l->ne[0], (uint32_t) u->ne[0],
-        mb(u), (uint32_t) u->nb[1], mb(v), (uint32_t) v->nb[1],
-        mb(h), mb(g), mb(l),
-        mf(x), (uint32_t) (x->nb[1] / sizeof(float)), mf(dst),
-    };
+
+    const bool has_res = dst->src[6] != nullptr;
     vk_pipeline pipeline = ctx->device->pipeline_littlebit_mul_mat_f32;
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-    vk_subbuffer bufs[7] = {
-        ggml_vk_tensor_subbuffer(ctx, u, true), ggml_vk_tensor_subbuffer(ctx, x, true), ggml_vk_tensor_subbuffer(ctx, v, true),
-        ggml_vk_tensor_subbuffer(ctx, h, true), ggml_vk_tensor_subbuffer(ctx, g, true), ggml_vk_tensor_subbuffer(ctx, l, true),
-        ggml_vk_tensor_subbuffer(ctx, dst, true),
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, has_res ? 2 : 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x, true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    auto dispatch_path = [&](const ggml_tensor * u, const ggml_tensor * v,
+                             const ggml_tensor * h, const ggml_tensor * g, const ggml_tensor * l,
+                             uint32_t accum) {
+        const vk_op_littlebit_push_constants pc = {
+            (uint32_t) u->ne[1], (uint32_t) v->ne[1], (uint32_t) l->ne[0], (uint32_t) u->ne[0],
+            mb(u), (uint32_t) u->nb[1], mb(v), (uint32_t) v->nb[1],
+            mb(h), mb(g), mb(l),
+            mf(x), (uint32_t) (x->nb[1] / sizeof(float)), mf(dst),
+            accum,
+        };
+        vk_subbuffer bufs[7] = {
+            ggml_vk_subbuffer_u32(ctx, u), x_buf, ggml_vk_subbuffer_u32(ctx, v),
+            ggml_vk_subbuffer_u32(ctx, h), ggml_vk_subbuffer_u32(ctx, g), ggml_vk_subbuffer_u32(ctx, l),
+            d_buf,
+        };
+        // `elements` are invocations: the pipeline's wg_denoms {256, 1, 1} turn them into CEIL_DIV(d_out, 256) tiles x one workgroup per batch column
+        std::array<uint32_t, 3> elements = { (uint32_t) CEIL_DIV(u->ne[1], 256) * 256, (uint32_t) x->ne[1], 1 };
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6]}, pc, elements);
     };
-    // `elements` are invocations: the pipeline's wg_denoms {256, 1, 1} turn them into CEIL_DIV(d_out, 256) tiles x one workgroup per batch column (this used to pass the tile count,
-    // which wg_denoms divided by 256 again: only the first 256 output rows were ever computed)
-    std::array<uint32_t, 3> elements = { (uint32_t) CEIL_DIV(u->ne[1], 256) * 256, (uint32_t) x->ne[1], 1 };
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6]}, pc, elements);
+
+    dispatch_path(dst->src[0], dst->src[2], dst->src[3], dst->src[4], dst->src[5], 0u);
+    if (has_res) {
+        ggml_vk_sync_buffers(ctx, subctx);
+        dispatch_path(dst->src[6], dst->src[7], dst->src[8], dst->src[9], dst->src[10], 1u);
+    }
+}
+
+static void ggml_vk_littlebit_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * x   = dst->src[1];
+    const ggml_tensor * ids = dst->src[6];
+    auto mb = [&](const ggml_tensor * t) { return (uint32_t) get_misalign_bytes(ctx, t); };
+    auto mf = [&](const ggml_tensor * t) { return (uint32_t) (get_misalign_bytes(ctx, t) / sizeof(float)); };
+
+    const uint32_t n_used   = (uint32_t) ids->ne[0];
+    const uint32_t n_tok    = (uint32_t) ids->ne[1];
+    const uint32_t n_pairs  = n_used * n_tok;
+    const uint32_t max_y    = std::min<uint32_t>(65535u, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+    const uint32_t n_chunks = CEIL_DIV(n_pairs, max_y);
+    const bool has_res      = dst->src[7] != nullptr;
+
+    vk_pipeline pipeline = ctx->device->pipeline_littlebit_mul_mat_id_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, n_chunks * (has_res ? 2u : 1u));
+
+    const vk_subbuffer x_buf   = ggml_vk_tensor_subbuffer(ctx, x, true);
+    const vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids, true);
+    const vk_subbuffer d_buf   = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    auto dispatch_path = [&](const ggml_tensor * u, const ggml_tensor * v,
+                             const ggml_tensor * h, const ggml_tensor * g, const ggml_tensor * l,
+                             uint32_t accum) {
+        const vk_subbuffer u_buf = ggml_vk_subbuffer_u32(ctx, u);
+        const vk_subbuffer v_buf = ggml_vk_subbuffer_u32(ctx, v);
+        const vk_subbuffer h_buf = ggml_vk_subbuffer_u32(ctx, h);
+        const vk_subbuffer g_buf = ggml_vk_subbuffer_u32(ctx, g);
+        const vk_subbuffer l_buf = ggml_vk_subbuffer_u32(ctx, l);
+
+        for (uint32_t c0 = 0; c0 < n_pairs; c0 += max_y) {
+            const uint32_t chunk = std::min<uint32_t>(max_y, n_pairs - c0);
+            const vk_op_littlebit_id_push_constants pc = {
+                (uint32_t) u->ne[1], (uint32_t) v->ne[1], (uint32_t) l->ne[0], (uint32_t) u->ne[0],
+                n_used, (uint32_t) x->ne[1], c0,
+                mb(u), (uint32_t) u->nb[1], (uint32_t) u->nb[2],
+                mb(v), (uint32_t) v->nb[1], (uint32_t) v->nb[2],
+                mb(h), (uint32_t) h->nb[1],
+                mb(g), (uint32_t) g->nb[1],
+                mb(l), (uint32_t) l->nb[1],
+                mf(x), (uint32_t) (x->nb[1] / sizeof(float)), (uint32_t) (x->nb[2] / sizeof(float)),
+                (uint32_t) (get_misalign_bytes(ctx, ids) / sizeof(int32_t)),
+                (uint32_t) (ids->nb[0] / sizeof(int32_t)),
+                (uint32_t) (ids->nb[1] / sizeof(int32_t)),
+                mf(dst),
+                accum,
+            };
+            std::array<uint32_t, 3> elements = { (uint32_t) CEIL_DIV(u->ne[1], 256) * 256, chunk, 1 };
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {u_buf, x_buf, v_buf, h_buf, g_buf, l_buf, ids_buf, d_buf}, pc, elements);
+        }
+    };
+
+    dispatch_path(dst->src[0], dst->src[2], dst->src[3], dst->src[4], dst->src[5], 0u);
+    if (has_res) {
+        ggml_vk_sync_buffers(ctx, subctx);
+        dispatch_path(dst->src[7], dst->src[8], dst->src[9], dst->src[10], dst->src[11], 1u);
+    }
 }
 
 static void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -12282,6 +12410,65 @@ static void ggml_vk_opt_step_sgd(ggml_backend_vk_context * ctx, vk_context& subc
     const size_t n = ggml_nelements(dst->src[0]);
 
     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_OPT_STEP_SGD, { (uint32_t)n, 0, 0.0f, 0.0f, 0.0f, 0.0f });
+}
+
+static void ggml_vk_opt_step_ex(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * x      = dst->src[0];
+    const ggml_tensor * grad   = dst->src[1];
+    const ggml_tensor * pars   = dst->src[2];
+    const ggml_tensor * master = dst->src[3];
+    const ggml_tensor * st0    = dst->src[4];
+    const ggml_tensor * st1    = dst->src[5];
+    const ggml_tensor * st2    = dst->src[6];
+    const ggml_tensor * st3    = dst->src[7];
+
+    int32_t op[8];
+    memcpy(op, dst->op_params, sizeof(op));
+    const uint32_t rule       = (uint32_t) op[GGML_OPT_STEP_OP_RULE];
+    const uint32_t round_mode = (uint32_t) op[GGML_OPT_STEP_OP_ROUND];
+    const uint32_t seed       = (uint32_t) op[GGML_OPT_STEP_OP_SEED];
+    const uint32_t salt       = (uint32_t) op[GGML_OPT_STEP_OP_SALT];
+    const uint32_t off_lo     = (uint32_t) op[GGML_OPT_STEP_OP_OFF_LO];
+    const uint32_t off_hi     = (uint32_t) op[GGML_OPT_STEP_OP_OFF_HI];
+    const uint32_t op_block   = (uint32_t) op[GGML_OPT_STEP_OP_BLOCK];
+
+    const bool is_quant = (rule == GGML_OPT_STEP_RULE_ADAMW8BIT || rule == GGML_OPT_STEP_RULE_ADAMW4BIT ||
+                           rule == GGML_OPT_STEP_RULE_LION8BIT  || rule == GGML_OPT_STEP_RULE_LION4BIT);
+    const uint32_t n        = (uint32_t) ggml_nelements(x);
+    const uint32_t block_sz = is_quant ? op_block : 256u;
+    const uint32_t n_blocks = CEIL_DIV(n, block_sz);
+    const uint32_t max_x    = std::min<uint32_t>(65535u, ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+    const uint32_t gx       = std::min<uint32_t>(n_blocks, max_x);
+    const uint32_t gy       = CEIL_DIV(n_blocks, gx);
+
+    const uint32_t xtype = (x->type == GGML_TYPE_F32) ? 0u : (x->type == GGML_TYPE_BF16 ? 1u : 2u);
+    auto mw = [&](const ggml_tensor * t) -> uint32_t {
+        return t ? (uint32_t) (get_misalign_bytes(ctx, t) / 4u) : 0u;
+    };
+
+    const vk_op_opt_step_ex_push_constants pc = {
+        n, n_blocks, gx,
+        rule, round_mode, xtype, master ? 1u : 0u, block_sz,
+        seed, salt, off_lo, off_hi,
+        mw(x), mw(grad), mw(pars), mw(master),
+        mw(st0), mw(st1), mw(st2), mw(st3),
+    };
+
+    vk_pipeline pipeline = ctx->device->pipeline_opt_step_ex;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf  = ggml_vk_subbuffer_u32(ctx, x);
+    const vk_subbuffer g_buf  = ggml_vk_tensor_subbuffer(ctx, grad, true);
+    const vk_subbuffer p_buf  = ggml_vk_tensor_subbuffer(ctx, pars, true);
+    const vk_subbuffer m_buf  = master ? ggml_vk_tensor_subbuffer(ctx, master, true) : p_buf;
+    const vk_subbuffer s0_buf = st0    ? ggml_vk_subbuffer_u32(ctx, st0)             : p_buf;
+    const vk_subbuffer s1_buf = st1    ? ggml_vk_tensor_subbuffer(ctx, st1, true)    : p_buf;
+    const vk_subbuffer s2_buf = st2    ? ggml_vk_subbuffer_u32(ctx, st2)             : p_buf;
+    const vk_subbuffer s3_buf = st3    ? ggml_vk_tensor_subbuffer(ctx, st3, true)    : p_buf;
+
+    std::array<uint32_t, 3> elements = { gx, gy, 1 };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {x_buf, g_buf, p_buf, m_buf, s0_buf, s1_buf, s2_buf, s3_buf}, pc, elements);
 }
 
 static void ggml_vk_concat(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -14797,6 +14984,12 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
                     need_sync = true;
                     break;
                 }
+                // OPT_STEP_EX mutates src[3..7] (optional master and optimizer state tensors) in-place.
+                if (cur_node->op == GGML_OP_OPT_STEP_EX && j >= 3 &&
+                    overlaps_unsynced(cur_node->src[j], ctx->unsynced_nodes_read)) {
+                    need_sync = true;
+                    break;
+                }
             }
         }
 
@@ -14825,6 +15018,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
                     continue;
                 }
                 ctx->unsynced_nodes_read.push_back(cur_node->src[j]);
+                if (cur_node->op == GGML_OP_OPT_STEP_EX && j >= 3) {
+                    ctx->unsynced_nodes_written.push_back(cur_node->src[j]);
+                }
             }
         }
     }
@@ -15186,6 +15382,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
     case GGML_OP_LITTLEBIT_MUL_MAT:
         ggml_vk_littlebit_mul_mat(ctx, compute_ctx, node);
         break;
+    case GGML_OP_LITTLEBIT_MUL_MAT_ID:
+        ggml_vk_littlebit_mul_mat_id(ctx, compute_ctx, node);
+        break;
     case GGML_OP_DSV4_TOPK:
         ggml_vk_dsv4_topk(ctx, compute_ctx, node);
 
@@ -15237,6 +15436,11 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
 
     case GGML_OP_OPT_STEP_SGD:
         ggml_vk_opt_step_sgd(ctx, compute_ctx, src0, src1, src2, node);
+
+        break;
+
+    case GGML_OP_OPT_STEP_EX:
+        ggml_vk_opt_step_ex(ctx, compute_ctx, node);
 
         break;
     default:
@@ -17679,6 +17883,89 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_OPT_STEP_EX:
+            {
+                if (getenv("LLAMA_VK_NO_OPT_STEP_EX") != nullptr) {
+                    return false;
+                }
+                if (device->properties.limits.maxComputeWorkGroupInvocations < 256 ||
+                    device->properties.limits.maxComputeSharedMemorySize < 16384) {
+                    return false;
+                }
+                int32_t op_p[8];
+                memcpy(op_p, op->op_params, sizeof(op_p));
+                const int rule  = op_p[GGML_OPT_STEP_OP_RULE];
+                const int block = op_p[GGML_OPT_STEP_OP_BLOCK];
+                bool is_quant = false;
+                bool is_4bit  = false;
+                switch (rule) {
+                    case GGML_OPT_STEP_RULE_ADAMW:
+                    case GGML_OPT_STEP_RULE_SGDM:
+                    case GGML_OPT_STEP_RULE_LION:
+                    case GGML_OPT_STEP_RULE_ADOPT:
+                    case GGML_OPT_STEP_RULE_MARS_M:
+                    case GGML_OPT_STEP_RULE_SCHEDULE_FREE:
+                        break;
+                    case GGML_OPT_STEP_RULE_ADAMW8BIT:
+                    case GGML_OPT_STEP_RULE_LION8BIT:
+                        is_quant = true;
+                        break;
+                    case GGML_OPT_STEP_RULE_ADAMW4BIT:
+                    case GGML_OPT_STEP_RULE_LION4BIT:
+                        is_quant = true;
+                        is_4bit  = true;
+                        break;
+                    default:
+                        // Matrix/SVD rules (MeqMuon, NorMuon, ResQAdam, Dion, Dion3, APOLLO, Adafactor) fall back to CPU
+                        return false;
+                }
+                if (is_quant) {
+                    const int align_b = is_4bit ? 8 : 4;
+                    if (block < align_b || block > 1024 || (block % align_b) != 0) {
+                        return false;
+                    }
+                }
+                const ggml_tensor * x    = op->src[0];
+                const ggml_tensor * grad = op->src[1];
+                const ggml_tensor * pars = op->src[2];
+                const ggml_tensor * mast = op->src[3];
+                if (!x || !grad || !pars || !op->src[4]) {
+                    return false;
+                }
+                if (!(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16 || x->type == GGML_TYPE_F16)) {
+                    return false;
+                }
+                if (grad->type != GGML_TYPE_F32 || pars->type != GGML_TYPE_F32 || ggml_nelements(pars) != GGML_OPT_STEP_N_PARS) {
+                    return false;
+                }
+                if (mast && mast->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                const int64_t n = ggml_nelements(x);
+                if (n <= 0 || (uint64_t) n >= (1ull << 31)) {
+                    return false;
+                }
+                const uint64_t off_align = device->properties.limits.minStorageBufferOffsetAlignment;
+                for (int i = 0; i < 8; ++i) {
+                    const ggml_tensor * t = op->src[i];
+                    if (!t) continue;
+                    if (!ggml_is_contiguous(t)) {
+                        return false;
+                    }
+                    if (((uint64_t) t->view_offs & (off_align - 1)) % 4 != 0) {
+                        return false;
+                    }
+                    if (ggml_nbytes(t) + off_align >= (1ull << 32)) {
+                        return false;
+                    }
+                }
+                const uint32_t block_sz = is_quant ? (uint32_t) block : 256u;
+                const uint32_t n_blocks = CEIL_DIV((uint32_t) n, block_sz);
+                const uint32_t max_x    = std::min<uint32_t>(65535u, device->properties.limits.maxComputeWorkGroupCount[0]);
+                const uint32_t gx       = std::min<uint32_t>(n_blocks, max_x);
+                const uint32_t gy       = CEIL_DIV(n_blocks, gx);
+                return gy <= device->properties.limits.maxComputeWorkGroupCount[1];
+            }
         case GGML_OP_OUT_PROD:
             // Deviation from upstream f955e394b: also accept element-aligned strided
             // src1 (e.g. the ggml_transpose(grad) view ggml_build_backward emits for
@@ -17861,18 +18148,97 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                    op->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]) &&
                    ggml_is_contiguous(op->src[3]) && op->src[1]->ne[2] <= 65535 && getenv("LLAMA_VK_NO_DSV4_IDX_SCORE") == nullptr;
         case GGML_OP_LITTLEBIT_MUL_MAT:
-            // Rank fits the shared latent vector, batch fits gl_WorkGroupID.y, sign rows contiguous.
-            // The shader reads every tensor as uint words and applies the in-buffer byte misalignment itself.
-            // LLAMA_VK_NO_LITTLEBIT forces the CPU path.
-            return op->src[6] == nullptr && ggml_littlebit_get_act_bits(op) == 16 && // fused residual & W1Ax: not in Vulkan shader yet
-                   op->src[0]->type == GGML_TYPE_I8 && op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I8 &&
-                   op->src[3]->type == GGML_TYPE_F16 && op->src[4]->type == GGML_TYPE_F16 && op->src[5]->type == GGML_TYPE_F16 &&
-                   op->type == GGML_TYPE_F32 && op->src[5]->ne[0] <= LITTLEBIT_RMAX &&
-                   op->src[0]->ne[0] == (op->src[5]->ne[0] + 7) / 8 && op->src[2]->ne[0] == op->src[0]->ne[0] &&
-                   op->src[1]->ne[1] <= 65535 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
-                   op->src[1]->nb[0] == sizeof(float) && op->src[1]->nb[1] % sizeof(float) == 0 && ggml_is_contiguous(op) &&
-                   ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[2]) &&
-                   getenv("LLAMA_VK_NO_LITTLEBIT") == nullptr;
+            {
+                // Rank fits the shared latent vector, batch fits gl_WorkGroupID.y, sign rows contiguous.
+                // Supports both single path and fused pri+res (src[6..10]).
+                // LLAMA_VK_NO_LITTLEBIT forces the CPU path.
+                if (getenv("LLAMA_VK_NO_LITTLEBIT") != nullptr) {
+                    return false;
+                }
+                if (ggml_littlebit_get_act_bits(op) != 16) {
+                    return false;
+                }
+                if (device->properties.limits.maxComputeSharedMemorySize < LITTLEBIT_RMAX * sizeof(float)) {
+                    return false;
+                }
+                const uint64_t off_align = device->properties.limits.minStorageBufferOffsetAlignment;
+                auto fits_32b = [&](const ggml_tensor * t) { return t && (ggml_nbytes(t) + off_align < (1ull << 32)); };
+                auto mis_ok   = [&](const ggml_tensor * t, uint64_t unit) { return ((uint64_t) t->view_offs & (off_align - 1)) % unit == 0; };
+                auto path_ok  = [&](const ggml_tensor * u, const ggml_tensor * v, const ggml_tensor * h, const ggml_tensor * g, const ggml_tensor * l) {
+                    return u && v && h && g && l &&
+                           u->type == GGML_TYPE_I8 && v->type == GGML_TYPE_I8 &&
+                           h->type == GGML_TYPE_F16 && g->type == GGML_TYPE_F16 && l->type == GGML_TYPE_F16 &&
+                           l->ne[0] > 0 && l->ne[0] <= LITTLEBIT_RMAX &&
+                           u->ne[0] == (l->ne[0] + 7) / 8 && v->ne[0] == u->ne[0] &&
+                           ggml_is_contiguous_rows(u) && ggml_is_contiguous_rows(v) &&
+                           ggml_is_contiguous(h) && ggml_is_contiguous(g) && ggml_is_contiguous(l) &&
+                           mis_ok(h, 2) && mis_ok(g, 2) && mis_ok(l, 2) &&
+                           fits_32b(u) && fits_32b(v) && fits_32b(h) && fits_32b(g) && fits_32b(l);
+                };
+                const ggml_tensor * x = op->src[1];
+                if (!x || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                    x->ne[1] <= 0 || x->ne[1] > 65535 || x->ne[2] != 1 || x->ne[3] != 1 ||
+                    x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 ||
+                    !ggml_is_contiguous(op) || !mis_ok(x, 4) || !mis_ok(op, 4) ||
+                    !fits_32b(x) || !fits_32b(op)) {
+                    return false;
+                }
+                if (!path_ok(op->src[0], op->src[2], op->src[3], op->src[4], op->src[5])) {
+                    return false;
+                }
+                if (op->src[6] != nullptr && !path_ok(op->src[6], op->src[7], op->src[8], op->src[9], op->src[10])) {
+                    return false;
+                }
+                return CEIL_DIV((uint64_t) op->src[0]->ne[1], 256ull) <= device->properties.limits.maxComputeWorkGroupCount[0];
+            }
+        case GGML_OP_LITTLEBIT_MUL_MAT_ID:
+            {
+                // MoE / Sub-MoE LittleBit (single path and fused pri+res when src[7..11] are non-null).
+                if (getenv("LLAMA_VK_NO_LITTLEBIT") != nullptr) {
+                    return false;
+                }
+                if (ggml_littlebit_get_act_bits(op) != 16) {
+                    return false;
+                }
+                if (device->properties.limits.maxComputeSharedMemorySize < LITTLEBIT_RMAX * sizeof(float)) {
+                    return false;
+                }
+                const uint64_t off_align = device->properties.limits.minStorageBufferOffsetAlignment;
+                auto fits_32b = [&](const ggml_tensor * t) { return t && (ggml_nbytes(t) + off_align < (1ull << 32)); };
+                auto mis_ok   = [&](const ggml_tensor * t, uint64_t unit) { return ((uint64_t) t->view_offs & (off_align - 1)) % unit == 0; };
+                auto path_ok  = [&](const ggml_tensor * u, const ggml_tensor * v, const ggml_tensor * h, const ggml_tensor * g, const ggml_tensor * l) {
+                    return u && v && h && g && l &&
+                           u->type == GGML_TYPE_I8 && v->type == GGML_TYPE_I8 &&
+                           h->type == GGML_TYPE_F16 && g->type == GGML_TYPE_F16 && l->type == GGML_TYPE_F16 &&
+                           l->ne[0] > 0 && l->ne[0] <= LITTLEBIT_RMAX &&
+                           u->ne[0] == (l->ne[0] + 7) / 8 && v->ne[0] == u->ne[0] &&
+                           ggml_is_contiguous_rows(u) && ggml_is_contiguous_rows(v) &&
+                           h->nb[0] == sizeof(ggml_fp16_t) && g->nb[0] == sizeof(ggml_fp16_t) && l->nb[0] == sizeof(ggml_fp16_t) &&
+                           h->nb[1] % sizeof(ggml_fp16_t) == 0 && g->nb[1] % sizeof(ggml_fp16_t) == 0 && l->nb[1] % sizeof(ggml_fp16_t) == 0 &&
+                           mis_ok(h, 2) && mis_ok(g, 2) && mis_ok(l, 2) &&
+                           fits_32b(u) && fits_32b(v) && fits_32b(h) && fits_32b(g) && fits_32b(l);
+                };
+                const ggml_tensor * x   = op->src[1];
+                const ggml_tensor * ids = op->src[6];
+                if (!x || !ids || x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32 ||
+                    x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 || x->nb[2] % sizeof(float) != 0 ||
+                    ids->nb[0] % sizeof(int32_t) != 0 || ids->nb[1] % sizeof(int32_t) != 0 ||
+                    !ggml_is_contiguous(op) || !mis_ok(x, 4) || !mis_ok(ids, 4) || !mis_ok(op, 4) ||
+                    !fits_32b(x) || !fits_32b(ids) || !fits_32b(op)) {
+                    return false;
+                }
+                if (!path_ok(op->src[0], op->src[2], op->src[3], op->src[4], op->src[5])) {
+                    return false;
+                }
+                if (op->src[7] != nullptr && !path_ok(op->src[7], op->src[8], op->src[9], op->src[10], op->src[11])) {
+                    return false;
+                }
+                const int64_t n_pairs = ids->ne[0] * ids->ne[1];
+                if (n_pairs <= 0 || (uint64_t) n_pairs * (uint64_t) op->src[0]->ne[1] >= (1ull << 31)) {
+                    return false;
+                }
+                return CEIL_DIV((uint64_t) op->src[0]->ne[1], 256ull) <= device->properties.limits.maxComputeWorkGroupCount[0];
+            }
         case GGML_OP_DSV4_TOPK:
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 && op->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(op) && op->ne[0] <= 512 &&
                    op->src[0]->ne[1] <= 65535 && device->properties.limits.maxComputeWorkGroupInvocations >= 512 && getenv("LLAMA_VK_NO_DSV4_TOPK") == nullptr;

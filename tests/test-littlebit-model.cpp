@@ -329,6 +329,19 @@ void test_synthetic() {
     CHECK(e_pre < g_tol);
     CHECK(e_tok < g_tol);
 
+    // (3b) native ggml training must be refused cleanly on a LittleBit GGUF while accepted on the dense equivalent
+    {
+        llama_context * c_lb = make_ctx(lbm, g_threads);
+        llama_context * c_dn = make_ctx(dm, g_threads);
+        CHECK(c_lb && c_dn);
+        char why[512] = {};
+        CHECK(!llama_opt_supported(c_lb, 16, true, why, sizeof why));
+        CHECK(strstr(why, "LittleBit") != nullptr);
+        CHECK(llama_opt_supported(c_dn, 16, true, why, sizeof why));
+        llama_free(c_lb);
+        llama_free(c_dn);
+    }
+
     // (4) controls: the comparison must be able to fail
     write_opts fl; fl.dense = true; fl.flip_lin = 2 * N_LINEAR + 5; // layer 2 ffn_up, one sign bit of the primary U
     const std::string fp = write_model("lbm-flip.gguf", spec, fl);

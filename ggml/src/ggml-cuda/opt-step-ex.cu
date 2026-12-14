@@ -69,10 +69,24 @@ __global__ void k_elementwise(const ex_args a) {
     const int64_t i  = lo + threadIdx.x;
     const int cnt = (int) min((int64_t) 256, a.n - lo);
     const bool in = i < a.n;
-    const bool cautious = a.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
-    const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD];
     const float b1 = a.pars[GGML_OPT_STEP_PAR_BETA1], b2 = a.pars[GGML_OPT_STEP_PAR_BETA2];
-    const float keep = 1.0f - lr*wd;
+    if (a.rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE && a.pars[GGML_OPT_STEP_PAR_SF_MODE] != 0.0f) {
+        if (in) {
+            const float sf_mode = a.pars[GGML_OPT_STEP_PAR_SF_MODE];
+            const float sf_beta = a.pars[GGML_OPT_STEP_PAR_SF_BETA] > 0.0f ? a.pars[GGML_OPT_STEP_PAR_SF_BETA] : (b1 > 0.0f ? b1 : 0.9f);
+            const float w = ex_load(a, i);
+            const float z = a.sf[0][i];
+            const float w_new = sf_mode > 0.0f ? (w - (1.0f - sf_beta) * z) / sf_beta : (1.0f - sf_beta) * z + sf_beta * w;
+            ex_store(a, i, w_new);
+        }
+        return;
+    }
+    const bool cautious = a.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
+    const bool cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD];
+    const uint32_t t = ex_step(a) > 0u ? ex_step(a) : 1u;
+    const float sf_beta = a.pars[GGML_OPT_STEP_PAR_SF_BETA] > 0.0f ? a.pars[GGML_OPT_STEP_PAR_SF_BETA] : (b1 > 0.0f ? b1 : 0.9f);
+    const float ck = 1.0f / (float) t;
     float g = 0.0f, u = 0.0f;
     bool fin = false;
     if (in) {
@@ -90,24 +104,77 @@ __global__ void k_elementwise(const ex_args a) {
                 float * buf = a.sf[0];
                 buf[i] = a.pars[GGML_OPT_STEP_PAR_MOMENTUM]*buf[i] + g;
                 u = buf[i];
-            } else {
+            } else if (a.rule == GGML_OPT_STEP_RULE_LION) {
                 float * m = a.sf[0];
                 const float cc = m[i]*b1 + g*(1.0f - b1);
                 u = cc > 0.0f ? 1.0f : (cc < 0.0f ? -1.0f : 0.0f);
                 m[i] = m[i]*b2 + g*(1.0f - b2);
+            } else if (a.rule == GGML_OPT_STEP_RULE_ADOPT) {
+                float * m = a.sf[0]; float * v = a.sf[1];
+                const float aeps = a.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? a.pars[GGML_OPT_STEP_PAR_EPS] : 1e-6f;
+                const float clip = powf((float) t, 0.25f);
+                if (t == 1u) {
+                    v[i] = g*g;
+                    const float denom = fmaxf(sqrtf(v[i]), aeps);
+                    m[i] = (1.0f - b1)*fminf(fmaxf(g / denom, -clip), clip);
+                } else {
+                    const float denom = fmaxf(sqrtf(v[i]), aeps);
+                    const float gn = fminf(fmaxf(g / denom, -clip), clip);
+                    m[i] = b1*m[i] + (1.0f - b1)*gn;
+                    v[i] = b2*v[i] + (1.0f - b2)*g*g;
+                }
+                u = m[i] * a.pars[GGML_OPT_STEP_PAR_BETA1H];
+            } else if (a.rule == GGML_OPT_STEP_RULE_MARS_M) {
+                float * m = a.sf[0]; float * v = a.sf[1]; float * gp = a.sf[2];
+                const float meps = a.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? a.pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+                const float gamma = a.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] > 0.0f ? a.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] : 0.025f;
+                float ct = g;
+                if (t > 1u) {
+                    const float vr = gamma * (b1 / fmaxf(1.0f - b1, 1e-6f));
+                    const float lim = 4.0f * fmaxf(fabsf(g), fabsf(gp[i])) + 1e-6f;
+                    const float corr = fminf(fmaxf(vr * (g - gp[i]), -lim), lim);
+                    ct = g + corr;
+                }
+                gp[i] = g;
+                m[i] = m[i]*b1 + ct*(1.0f - b1);
+                v[i] = v[i]*b2 + ct*ct*(1.0f - b2);
+                const float mh = m[i]*a.pars[GGML_OPT_STEP_PAR_BETA1H];
+                const float vh = sqrtf(v[i]*a.pars[GGML_OPT_STEP_PAR_BETA2H]) + meps;
+                u = mh/vh;
+            } else {
+                // GGML_OPT_STEP_RULE_SCHEDULE_FREE
+                float * v = a.sf[1];
+                const float seps = a.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? a.pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+                v[i] = v[i]*b2 + g*g*(1.0f - b2);
+                u = g / (sqrtf(v[i]*a.pars[GGML_OPT_STEP_PAR_BETA2H]) + seps);
             }
         }
     }
-    if (!cautious) {
-        if (in && fin) ex_store(a, i, ex_load(a, i)*keep - lr*u);
-        return;
+    float u_use = u;
+    if (cautious) {
+        const float mbit = (in && fin && u * g > 0.0f) ? 1.0f : 0.0f;
+        const float msum = block_sum(mbit, sh);
+        if (in && fin) {
+            const float c_scale = 1.0f / fmaxf(msum / (float) cnt, 1e-8f);
+            u_use = (u * g > 0.0f) ? u * c_scale : 0.0f;
+        }
     }
-    const float mbit = (in && fin && u * g > 0.0f) ? 1.0f : 0.0f;
-    const float msum = block_sum(mbit, sh);
-    if (in && fin) {
-        const float c_scale = 1.0f / fmaxf(msum / (float) cnt, 1e-8f);
-        const float uc = (u * g > 0.0f) ? u * c_scale : 0.0f;
-        ex_store(a, i, ex_load(a, i)*keep - lr*uc);
+    if (in) {
+        if (!fin) {
+            if (a.rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE && t == 1u) {
+                a.sf[0][i] = ex_load(a, i);
+            }
+        } else if (a.rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE) {
+            float * z = a.sf[0];
+            const float y = ex_load(a, i);
+            const float z_prev = (t == 1u) ? y : z[i];
+            const float wd_term = cwd ? ((wd > 0.0f && u_use * y >= 0.0f) ? (lr * wd * y) : 0.0f) : (lr * wd * y);
+            const float step_u = lr * u_use + wd_term;
+            z[i] = z_prev - step_u;
+            ex_store(a, i, (1.0f - ck) * y + ck * z_prev - (1.0f - sf_beta * (1.0f - ck)) * step_u);
+        } else {
+            ex_store(a, i, ggml_opt_apply_update(ex_load(a, i), lr, wd, cwd, u_use, lr*u_use));
+        }
     }
 }
 __device__ __forceinline__ float block_max(float v, float * sh) {
@@ -204,7 +271,9 @@ __global__ void k_af_apply(const ex_args a) {
     const float rmean = a.sf[2][l*(a.R + 2) + a.R];
     const float scale = a.sf[2][l*(a.R + 2) + a.R + 1];
     const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD];
-    ex_store(a, i, ex_load(a, i)*(1.0f - lr*wd) - lr*af_u(a, l, r, c, rmean)*scale);
+    const bool  cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    const float u_sc = af_u(a, l, r, c, rmean) * scale;
+    ex_store(a, i, ggml_opt_apply_update(ex_load(a, i), lr, wd, cwd, u_sc, lr*u_sc));
 }
 
 // grid (n_blocks), blockDim = quantisation block (a power of two)
@@ -245,8 +314,9 @@ __global__ void k_adamw8(const ex_args a) {
     }
     if (in) {
         const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD];
+        const bool cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
         const float u = cautious ? ((upd * g > 0.0f) ? upd * c_scale : 0.0f) : upd;
-        ex_store(a, i, ex_load(a, i)*(1.0f - lr*wd) - lr*u);
+        ex_store(a, i, ggml_opt_apply_update(ex_load(a, i), lr, wd, cwd, u, lr*u));
     }
     if (threadIdx.x == 0) { ms[b] = am; vs[b] = av; }
 }
@@ -303,8 +373,9 @@ __global__ void k_adamw4(const ex_args a) {
     }
     if (in) {
         const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD];
+        const bool cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
         const float u = cautious ? ((upd * g > 0.0f) ? upd * c_scale : 0.0f) : upd;
-        ex_store(a, i, ex_load(a, i)*(1.0f - lr*wd) - lr*u);
+        ex_store(a, i, ggml_opt_apply_update(ex_load(a, i), lr, wd, cwd, u, lr*u));
     }
     if (threadIdx.x == 0) { ms[b] = am; vs[b] = av; }
 }
@@ -341,8 +412,9 @@ __global__ void k_lion8(const ex_args a) {
     }
     if (in) {
         const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD];
+        const bool cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
         const float u = cautious ? ((upd * g > 0.0f) ? upd * c_scale : 0.0f) : upd;
-        ex_store(a, i, ex_load(a, i)*(1.0f - lr*wd) - lr*u);
+        ex_store(a, i, ggml_opt_apply_update(ex_load(a, i), lr, wd, cwd, u, lr*u));
     }
     if (threadIdx.x == 0) ms[b] = am;
 }
@@ -386,8 +458,9 @@ __global__ void k_lion4(const ex_args a) {
     }
     if (in) {
         const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD];
+        const bool cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
         const float u = cautious ? ((upd * g > 0.0f) ? upd * c_scale : 0.0f) : upd;
-        ex_store(a, i, ex_load(a, i)*(1.0f - lr*wd) - lr*u);
+        ex_store(a, i, ggml_opt_apply_update(ex_load(a, i), lr, wd, cwd, u, lr*u));
     }
     if (threadIdx.x == 0) ms[b] = am;
 }
@@ -513,24 +586,44 @@ __global__ void k_mx_decide(const ex_args a) {
     }
 }
 
+__global__ void k_mx_lincomb_ab(const ex_args a, int step, int64_t total, const float * A, float * B) {
+    if (ex_inactive(a)) return;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    float ak, bk, ck;
+    ggml_opt_ns_step_coeffs(step, a.pars[GGML_OPT_STEP_PAR_POLAR_EXPRESS] != 0.0f, &ak, &bk, &ck);
+    B[i] = bk * A[i] + ck * B[i];
+}
+
+__global__ void k_mx_lincomb_y(const ex_args a, int step, int64_t total, const float * Y, float * Yn) {
+    if (ex_inactive(a)) return;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    float ak, bk, ck;
+    ggml_opt_ns_step_coeffs(step, a.pars[GGML_OPT_STEP_PAR_POLAR_EXPRESS] != 0.0f, &ak, &bk, &ck);
+    Yn[i] = ak * Y[i] + Yn[i];
+}
+
 __global__ void k_mx_apply(const ex_args a, const float * O) {
     if (ex_inactive(a)) return;
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= a.n) return;
     const int64_t c = i % a.C, r = (i / a.C) % a.R, l = i / (a.C*a.R);
     const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD], rho = a.pars[GGML_OPT_STEP_PAR_RHO];
-    const float keep = 1.0f - lr*wd;
+    const bool cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
     const float o = mx_O(a, O, l, r, c);
-    float upd;
+    float upd, u_dir;
     if (a.rule == GGML_OPT_STEP_RULE_MEQMUON) {
         const bool rows = a.wf[l*4 + 1] != 0.0f;
         const float d = rows ? (a.wr[l*a.R + r] > 0.0f ? a.wr[l*a.R + r] : 1.0f) : (a.wc[l*a.C + c] > 0.0f ? a.wc[l*a.C + c] : 1.0f);
-        upd = lr*rho*(o/d);
+        u_dir = o/d;
+        upd = lr*rho*u_dir;
     } else {
         const float den = sqrtf(a.sf[1][l*a.R + r]) + a.pars[GGML_OPT_STEP_PAR_EPS];
-        upd = (o/den)*a.wf[l*4 + 1];
+        u_dir = o/den;
+        upd = u_dir*a.wf[l*4 + 1];
     }
-    ex_store(a, i, ex_load(a, i)*keep - upd);
+    ex_store(a, i, ggml_opt_apply_update(ex_load(a, i), lr, wd, cwd, u_dir, upd));
 }
 
 static void mx_gemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int M, int N, int K, float alpha, const float * A, int lda, const float * B, int ldb, float beta, float * C, int ldc) {
@@ -552,19 +645,27 @@ static void ggml_cuda_opt_step_ex_matrix(ggml_backend_cuda_context & ctx, ex_arg
     CUBLAS_CHECK(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH));   // the handle defaults to TF32
     float * Y = a.wY; float * Yn = a.wYn;
     const int im = (int) m, in = (int) n;
+    const unsigned eb_mm = (unsigned) ((L*m*m + 255)/256);
+    const unsigned eb_mn = (unsigned) ((L*m*n + 255)/256);
     for (int it = 0; it < GGML_OPT_NS_STEPS; ++it) {
         for (int64_t l = 0; l < L; ++l) {
-            const float * Yl = Y + l*m*n; float * Ynl = Yn + l*m*n;
+            const float * Yl = Y + l*m*n;
             float * Al = a.wA + l*m*m; float * Bl = a.wB + l*m*m;
             // row-major Y [m][n] is the column-major Yc [n][m] = Y^T: Yc^T Yc = Y Y^T = A (column-major, as a true matrix)
             mx_gemm(h, CUBLAS_OP_T, CUBLAS_OP_N, im, im, in, 1.0f, Yl, in, Yl, in, 0.0f, Al, im);
-            // B = b A + c A A
-            CUDA_CHECK(cudaMemcpyAsync(Bl, Al, (size_t) m*m*sizeof(float), cudaMemcpyDeviceToDevice, st));
-            mx_gemm(h, CUBLAS_OP_N, CUBLAS_OP_N, im, im, im, GGML_OPT_NS_C, Al, im, Al, im, GGML_OPT_NS_B, Bl, im);
-            // Y' = a Y + B Y; in column-major: Y'^T = a Y^T + Y^T B^T
-            CUDA_CHECK(cudaMemcpyAsync(Ynl, Yl, (size_t) m*n*sizeof(float), cudaMemcpyDeviceToDevice, st));
-            mx_gemm(h, CUBLAS_OP_N, CUBLAS_OP_T, in, im, im, 1.0f, Yl, in, Bl, im, GGML_OPT_NS_A, Ynl, in);
+            // Bl = A A
+            mx_gemm(h, CUBLAS_OP_N, CUBLAS_OP_N, im, im, im, 1.0f, Al, im, Al, im, 0.0f, Bl, im);
         }
+        // B = b_k A + c_k A^2 (uses Polar Express schedule when POLAR_EXPRESS != 0, else fixed NS5)
+        k_mx_lincomb_ab<<<eb_mm, 256, 0, st>>>(a, it, L*m*m, a.wA, a.wB);
+        for (int64_t l = 0; l < L; ++l) {
+            const float * Yl = Y + l*m*n; float * Ynl = Yn + l*m*n;
+            const float * Bl = a.wB + l*m*m;
+            // Y' = B Y; in column-major: Y'^T = Y^T B^T
+            mx_gemm(h, CUBLAS_OP_N, CUBLAS_OP_T, in, im, im, 1.0f, Yl, in, Bl, im, 0.0f, Ynl, in);
+        }
+        // Y' = a_k Y + B Y
+        k_mx_lincomb_y<<<eb_mn, 256, 0, st>>>(a, it, L*m*n, Y, Yn);
         std::swap(Y, Yn);
     }
     CUBLAS_CHECK(cublasSetMathMode(h, CUBLAS_TF32_TENSOR_OP_MATH));
@@ -846,13 +947,13 @@ __global__ void k_rq_apply(const ex_args a, int64_t l, const float * wBuf, const
     const int64_t gi = l * rc + i;
     const float lr = a.pars[GGML_OPT_STEP_PAR_LR];
     const float wd = a.pars[GGML_OPT_STEP_PAR_WD];
-    const float keep = 1.0f - lr * wd;
+    const bool  cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
     float delta = wSc[0] * wBuf[i] + wSc[3] * wM[i];
     if (cautious) {
         const float g = gfin(a, gi);
         delta = (delta * g > 0.0f) ? delta * wSc[4] : 0.0f;
     }
-    ex_store(a, gi, ex_load(a, gi) * keep - lr * delta);
+    ex_store(a, gi, ggml_opt_apply_update(ex_load(a, gi), lr, wd, cwd, delta, lr * delta));
 }
 
 static void ggml_cuda_opt_step_ex_resqadam(ggml_backend_cuda_context & ctx, const ex_args & a) {
@@ -977,6 +1078,465 @@ static void ggml_cuda_opt_step_ex_resqadam(ggml_backend_cuda_context & ctx, cons
     CUBLAS_CHECK(cublasSetMathMode(h, CUBLAS_TF32_TENSOR_OP_MATH));
 }
 
+// =================================================================================================
+// APOLLO-Mini (MLSys 2025) CUDA kernels
+// =================================================================================================
+
+__global__ void k_apollo_proj_adam(
+        const ex_args a, int64_t l, int64_t r, uint32_t refresh_id, float inv_sqrt_r,
+        float * wGsub, float * wUsub) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= a.C) return;
+    const float b1  = a.pars[GGML_OPT_STEP_PAR_BETA1], b2 = a.pars[GGML_OPT_STEP_PAR_BETA2];
+    const float eps = a.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? a.pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+    const float b1h = a.pars[GGML_OPT_STEP_PAR_BETA1H], b2h = a.pars[GGML_OPT_STEP_PAR_BETA2H];
+    const float * g_sl = a.g + l * a.R * a.C;
+    float * m_sub = a.sf[0] + l * r * a.C;
+    float * v_sub = a.sf[1] + l * r * a.C;
+    for (int64_t k = 0; k < r; ++k) {
+        double gs = 0.0;
+        const uint64_t p_base = (uint64_t) ((l * r + k) * a.R);
+        for (int64_t row = 0; row < a.R; ++row) {
+            float gv = g_sl[row * a.C + col];
+            if (!isfinite(gv)) gv = 0.0f;
+            const float p = ggml_opt_apollo_proj_val(a.seed, a.salt, refresh_id, p_base + (uint64_t) row, inv_sqrt_r);
+            gs += (double) p * (double) gv;
+        }
+        const float gf = (float) gs;
+        const int64_t si = k * a.C + col;
+        m_sub[si] = b1 * m_sub[si] + (1.0f - b1) * gf;
+        v_sub[si] = b2 * v_sub[si] + (1.0f - b2) * gf * gf;
+        wGsub[si] = gf;
+        wUsub[si] = (m_sub[si] * b1h) / (sqrtf(v_sub[si] * b2h) + eps);
+    }
+}
+
+__global__ void k_apollo_scale(int64_t C, int64_t r, float eps, const float * wGsub, const float * wUsub, float * wScale) {
+    if (r == 1) {
+        __shared__ double su[256], sg[256];
+        double lu = 0.0, lg = 0.0;
+        for (int64_t col = threadIdx.x; col < C; col += blockDim.x) {
+            lu += (double) wUsub[col] * (double) wUsub[col];
+            lg += (double) wGsub[col] * (double) wGsub[col];
+        }
+        su[threadIdx.x] = lu;
+        sg[threadIdx.x] = lg;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if ((int) threadIdx.x < s) {
+                su[threadIdx.x] += su[threadIdx.x + s];
+                sg[threadIdx.x] += sg[threadIdx.x + s];
+            }
+            __syncthreads();
+        }
+        const float s_ten = (float) (sqrt(su[0]) / (sqrt(sg[0]) + (double) eps));
+        for (int64_t col = threadIdx.x; col < C; col += blockDim.x) wScale[col] = s_ten;
+        return;
+    }
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= C) return;
+    double nu2 = 0.0, ng2 = 0.0;
+    for (int64_t k = 0; k < r; ++k) {
+        const int64_t si = k * C + col;
+        nu2 += (double) wUsub[si] * (double) wUsub[si];
+        ng2 += (double) wGsub[si] * (double) wGsub[si];
+    }
+    wScale[col] = (float) (sqrt(nu2) / (sqrt(ng2) + (double) eps));
+}
+
+__global__ void k_apollo_apply(const ex_args a, int64_t l, const float * wScale) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t rc = a.R * a.C;
+    if (idx >= rc) return;
+    const int64_t gi = l * rc + idx;
+    const float gv = a.g[gi];
+    if (!isfinite(gv)) return;
+    const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD];
+    const bool  cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    const int64_t col = idx % a.C;
+    const float u_ap = wScale[col] * gv;
+    ex_store(a, gi, ggml_opt_apply_update(ex_load(a, gi), lr, wd, cwd, u_ap, lr * u_ap));
+}
+
+static void ggml_cuda_opt_step_ex_apollo(ggml_backend_cuda_context & ctx, const ex_args & a) {
+    cudaStream_t st = ctx.stream();
+    float h_pars[GGML_OPT_STEP_N_PARS];
+    CUDA_CHECK(cudaMemcpyAsync(h_pars, a.pars, sizeof(h_pars), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    if (h_pars[GGML_OPT_STEP_PAR_ACTIVE] == 0.0f) return;
+
+    const int64_t R = a.R, C = a.C, L = a.L, rc = R * C;
+    const int64_t r = ggml_opt_apollo_eff_rank(R, C, a.block);
+    uint32_t t = 1u;
+    memcpy(&t, &h_pars[GGML_OPT_STEP_PAR_STEP_U32], sizeof(uint32_t));
+    if (t == 0u) t = 1u;
+    const uint32_t tau_raw = h_pars[GGML_OPT_STEP_PAR_INTERVAL] > 0.5f ? (uint32_t) (h_pars[GGML_OPT_STEP_PAR_INTERVAL] + 0.5f) : 200u;
+    const uint32_t tau = tau_raw > 0u ? tau_raw : 1u;
+    const uint32_t refresh_id = (t - 1u) / tau + 1u;
+    const float inv_sqrt_r = 1.0f / sqrtf((float) r);
+    const float eps = h_pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? h_pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+
+    ggml_cuda_pool_alloc<float> ws(ctx.pool(), (size_t) (2 * r * C + C + 4));
+    float * wGsub  = ws.get();
+    float * wUsub  = wGsub + r * C;
+    float * wScale = wUsub + r * C;
+
+    const unsigned eb_c  = (unsigned) ((C + 255) / 256);
+    const unsigned eb_rc = (unsigned) ((rc + 255) / 256);
+    for (int64_t l = 0; l < L; ++l) {
+        k_apollo_proj_adam<<<eb_c, 256, 0, st>>>(a, l, r, refresh_id, inv_sqrt_r, wGsub, wUsub);
+        k_apollo_scale<<<r == 1 ? 1u : eb_c, 256, 0, st>>>(C, r, eps, wGsub, wUsub, wScale);
+        k_apollo_apply<<<eb_rc, 256, 0, st>>>(a, l, wScale);
+    }
+}
+
+// =================================================================================================
+// Dion (2025) CUDA kernels (reusing rm_gemm + k_rq_mgs)
+// =================================================================================================
+
+__global__ void k_dion_accum_m(const ex_args a, int64_t l) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t rc = a.R * a.C;
+    if (idx >= rc) return;
+    const int64_t gi = l * rc + idx;
+    a.sf[0][gi] += gfin(a, gi);
+}
+
+__global__ void k_dion_ef_sub(int64_t rc, float * M_sl, const float * wBuf) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < rc) M_sl[idx] -= wBuf[idx];
+}
+
+__global__ void k_dion_col_norm(int64_t C, int64_t r, float eps, const float * wRm, float * Q_sl) {
+    const int64_t k = blockIdx.x;
+    if (k >= r) return;
+    __shared__ double sh[256];
+    double s = 0.0;
+    for (int64_t col = threadIdx.x; col < C; col += blockDim.x) {
+        const double v = (double) wRm[col * r + k];
+        s += v * v;
+    }
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if ((int) threadIdx.x < step) sh[threadIdx.x] += sh[threadIdx.x + step];
+        __syncthreads();
+    }
+    const double nrm = sqrt(sh[0]);
+    if (nrm > (double) eps) {
+        const float inv = (float) (1.0 / nrm);
+        for (int64_t col = threadIdx.x; col < C; col += blockDim.x) Q_sl[col * r + k] = wRm[col * r + k] * inv;
+    }
+}
+
+__global__ void k_dion_check_p_zero(int64_t n, float eps, float * wP, float * wSc) {
+    __shared__ double sh[256];
+    double s = 0.0;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const double v = (double) wP[i];
+        s += v * v;
+    }
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if ((int) threadIdx.x < step) sh[threadIdx.x] += sh[threadIdx.x + step];
+        __syncthreads();
+    }
+    const bool active = sh[0] > (double) eps * (double) eps;
+    if (threadIdx.x == 0) wSc[1] = active ? 1.0f : 0.0f;
+    if (!active) {
+        for (int64_t i = threadIdx.x; i < n; i += blockDim.x) wP[i] = 0.0f;
+    }
+}
+
+__global__ void k_dion_zero_p_if_inactive(int64_t n, float * wP, const float * wSc) {
+    if (wSc[1] != 0.0f) return;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) wP[idx] = 0.0f;
+}
+
+__global__ void k_dion_cautious_rows(const ex_args a, int64_t l, const float * wBuf, double * rsum) {
+    const int64_t row = blockIdx.x;
+    __shared__ double sh[256];
+    double mc = 0.0;
+    for (int64_t col = threadIdx.x; col < a.C; col += blockDim.x) {
+        const int64_t idx = row * a.C + col;
+        if (wBuf[idx] * gfin(a, l * a.R * a.C + idx) > 0.0f) mc += 1.0;
+    }
+    sh[threadIdx.x] = mc;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if ((int) threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) rsum[row] = sh[0];
+}
+
+__global__ void k_dion_cautious_reduce(int64_t R, int64_t C, const double * rsum, float * wSc) {
+    __shared__ double sh[256];
+    double s = 0.0;
+    for (int64_t r = threadIdx.x; r < R; r += blockDim.x) s += rsum[r];
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if ((int) threadIdx.x < step) sh[threadIdx.x] += sh[threadIdx.x + step];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) wSc[0] = 1.0f / fmaxf((float) (sh[0] / ((double) R * (double) C)), 1e-8f);
+}
+
+__global__ void k_dion_apply(const ex_args a, int64_t l, float rho, const float * wBuf, const float * wSc, bool cautious) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t rc = a.R * a.C;
+    if (idx >= rc) return;
+    const int64_t gi = l * rc + idx;
+    const float lr = a.pars[GGML_OPT_STEP_PAR_LR], wd = a.pars[GGML_OPT_STEP_PAR_WD];
+    const bool cwd = a.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    float d = rho * wBuf[idx];
+    if (cautious) {
+        const float g = gfin(a, gi);
+        d = (wBuf[idx] * g > 0.0f) ? (d * wSc[0]) : 0.0f;
+    }
+    ex_store(a, gi, ggml_opt_apply_update(ex_load(a, gi), lr, wd, cwd, d, lr * d));
+}
+
+static void ggml_cuda_opt_step_ex_dion(ggml_backend_cuda_context & ctx, const ex_args & a) {
+    cudaStream_t st = ctx.stream();
+    float h_pars[GGML_OPT_STEP_N_PARS];
+    CUDA_CHECK(cudaMemcpyAsync(h_pars, a.pars, sizeof(h_pars), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    if (h_pars[GGML_OPT_STEP_PAR_ACTIVE] == 0.0f) return;
+
+    const int64_t R = a.R, C = a.C, L = a.L, rc = R * C;
+    const int64_t r = ggml_opt_dion_eff_rank(R, C, a.block);
+    uint32_t t = 1u;
+    memcpy(&t, &h_pars[GGML_OPT_STEP_PAR_STEP_U32], sizeof(uint32_t));
+    if (t == 0u) t = 1u;
+    const float mu  = h_pars[GGML_OPT_STEP_PAR_BETA1] != 0.0f ? h_pars[GGML_OPT_STEP_PAR_BETA1] : 0.95f;
+    const float rho = h_pars[GGML_OPT_STEP_PAR_RHO] > 0.0f ? h_pars[GGML_OPT_STEP_PAR_RHO] : 0.2f;
+    const float eps = h_pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? h_pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+    const bool cautious = h_pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
+    const float scale_rc = sqrtf((float) R / (float) C);
+
+    ggml_cuda_pool_alloc<float>  ws_f(ctx.pool(), (size_t) (rc + R * r + C * r + 4));
+    ggml_cuda_pool_alloc<double> ws_d(ctx.pool(), (size_t) (R + 4));
+    float * wBuf = ws_f.get();
+    float * wP   = wBuf + rc;
+    float * wRm  = wP + R * r;
+    float * wSc  = wRm + C * r;
+    double * rsum = ws_d.get();
+
+    cublasHandle_t h = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(h, st));
+    CUBLAS_CHECK(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH));
+
+    const int iR = (int) R, iC = (int) C, ir = (int) r;
+    const unsigned eb_rc = (unsigned) ((rc + 255) / 256);
+    const unsigned eb_cr = (unsigned) ((C * r + 255) / 256);
+
+    for (int64_t l = 0; l < L; ++l) {
+        float * M_sl = a.sf[0] + l * rc;
+        float * Q_sl = a.sf[1] + l * C * r;
+
+        k_dion_accum_m<<<eb_rc, 256, 0, st>>>(a, l);
+        if (t == 1u) {
+            k_rq_sketch<<<eb_cr, 256, 0, st>>>(a, l, 1u, r, Q_sl);
+            k_rq_mgs<<<1, 256, 0, st>>>(Q_sl, C, r);
+        }
+        rm_gemm(h, false, false, iR, ir, iC, 1.0f, M_sl, iC, Q_sl, ir, 0.0f, wP, ir);
+        k_dion_check_p_zero<<<1, 256, 0, st>>>(R * r, eps, wP, wSc);
+        k_rq_mgs<<<1, 256, 0, st>>>(wP, R, r);
+        k_dion_zero_p_if_inactive<<<(unsigned) ((R * r + 255) / 256), 256, 0, st>>>(R * r, wP, wSc);
+        rm_gemm(h, true,  false, iC, ir, iR, 1.0f, M_sl, iC, wP,   ir, 0.0f, wRm, ir);
+        rm_gemm(h, false, true,  iR, iC, ir, 1.0f - mu, wP, ir, wRm, ir, 0.0f, wBuf, iC);
+        k_dion_ef_sub<<<eb_rc, 256, 0, st>>>(rc, M_sl, wBuf);
+        k_dion_col_norm<<<(unsigned) r, 256, 0, st>>>(C, r, eps, wRm, Q_sl);
+        rm_gemm(h, false, true,  iR, iC, ir, scale_rc, wP, ir, Q_sl, ir, 0.0f, wBuf, iC);
+        if (cautious) {
+            k_dion_cautious_rows<<<(unsigned) R, 256, 0, st>>>(a, l, wBuf, rsum);
+            k_dion_cautious_reduce<<<1, 256, 0, st>>>(R, C, rsum, wSc);
+        }
+        k_dion_apply<<<eb_rc, 256, 0, st>>>(a, l, rho, wBuf, wSc, cautious);
+    }
+
+    CUBLAS_CHECK(cublasSetMathMode(h, CUBLAS_TF32_TENSOR_OP_MATH));
+}
+
+// =================================================================================================
+// Dion3 (2025/2026) CUDA kernels: Polar Express Gram Newton-Schulz on small r x r Gram matrix
+// =================================================================================================
+
+__global__ void k_dion3_fro_norm(int64_t n, float eps, const float * B, float * wSc) {
+    __shared__ double sh[256];
+    double s = 0.0;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const double v = (double) B[i];
+        s += v * v;
+    }
+    s = block_sum_d(s, sh);
+    if (threadIdx.x == 0) {
+        const bool active = s > (double) eps * (double) eps;
+        wSc[1] = active ? 1.0f : 0.0f;
+        wSc[2] = active ? (1.0f / ((float) sqrt(s) + GGML_OPT_NS_EPS)) : 0.0f;
+    }
+}
+
+__global__ void k_dion3_scale_b0(int64_t n, const float * B, float * wB0, const float * wSc) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) wB0[i] = B[i] * wSc[2];
+}
+
+// Grid (r, r), 256 threads: double-precision Gram matrix G = B0^T B0 [r, r] and identity T = I_r
+__global__ void k_dion3_gram_f64(int64_t N, int64_t r, const float * wB0, double * wG, double * wT) {
+    __shared__ double sh[256];
+    const int64_t i = blockIdx.x, j = blockIdx.y;
+    double s = 0.0;
+    for (int64_t row = threadIdx.x; row < N; row += blockDim.x) {
+        s += (double) wB0[row * r + i] * (double) wB0[row * r + j];
+    }
+    s = block_sum_d(s, sh);
+    if (threadIdx.x == 0) {
+        wG[i * r + j] = s;
+        wT[i * r + j] = (i == j) ? 1.0 : 0.0;
+    }
+}
+
+// Single-block 256-thread parallel double-precision 5-step Polar Express on r x r Gram matrix G -> float wTf
+__global__ void k_dion3_gram_polar_f64(
+        int64_t r, double * wG, double * wG2, double * wW, double * wT, double * wT2, float * wTf) {
+    const int64_t rr = r * r;
+    double * curT = wT;
+    double * nxtT = wT2;
+    for (int it = 0; it < GGML_OPT_DION3_GRAM_STEPS; ++it) {
+        float ak_f, bk_f, ck_f;
+        ggml_opt_polar_express_coeffs(it, &ak_f, &bk_f, &ck_f);
+        const double ak = (double) ak_f, bk = (double) bk_f, ck = (double) ck_f;
+        for (int64_t idx = threadIdx.x; idx < rr; idx += blockDim.x) {
+            const int64_t i = idx / r, j = idx % r;
+            double s = 0.0;
+            for (int64_t k = 0; k < r; ++k) s += wG[i * r + k] * wG[k * r + j];
+            wG2[idx] = s;
+        }
+        __syncthreads();
+        for (int64_t idx = threadIdx.x; idx < rr; idx += blockDim.x) {
+            const int64_t i = idx / r, j = idx % r;
+            wW[idx] = (i == j ? ak : 0.0) + bk * wG[idx] + ck * wG2[idx];
+        }
+        __syncthreads();
+        for (int64_t idx = threadIdx.x; idx < rr; idx += blockDim.x) {
+            const int64_t i = idx / r, j = idx % r;
+            double st = 0.0, sg = 0.0;
+            for (int64_t k = 0; k < r; ++k) {
+                st += curT[i * r + k] * wW[k * r + j];
+                sg += wW[i * r + k]   * wG[k * r + j];
+            }
+            nxtT[idx] = st;
+            wG2[idx]  = sg;
+        }
+        __syncthreads();
+        for (int64_t idx = threadIdx.x; idx < rr; idx += blockDim.x) {
+            const int64_t i = idx / r, j = idx % r;
+            double s = 0.0;
+            for (int64_t k = 0; k < r; ++k) s += wG2[i * r + k] * wW[k * r + j];
+            wG[idx] = s;
+        }
+        __syncthreads();
+        double * tmp = curT; curT = nxtT; nxtT = tmp;
+    }
+    for (int64_t idx = threadIdx.x; idx < rr; idx += blockDim.x) {
+        wTf[idx] = (float) curT[idx];
+    }
+}
+
+__global__ void k_dion3_copy_if_active(int64_t n, const float * src, float * dst, const float * wSc) {
+    if (wSc[1] == 0.0f) return;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
+static void cuda_dion3_polar_gram_ortho(
+        cublasHandle_t h, cudaStream_t st, const float * B, float * U, int64_t N, int64_t r, float eps,
+        float * wB0, float * wTf, double * wG, double * wG2, double * wW, double * wT, double * wT2, float * wSc) {
+    const int iN = (int) N, ir = (int) r;
+    const int64_t nr = N * r;
+    const unsigned eb_nr = (unsigned) ((nr + 255) / 256);
+    k_dion3_fro_norm<<<1, 256, 0, st>>>(nr, eps, B, wSc);
+    k_dion3_scale_b0<<<eb_nr, 256, 0, st>>>(nr, B, wB0, wSc);
+    k_dion3_gram_f64<<<dim3((unsigned) r, (unsigned) r), 256, 0, st>>>(N, r, wB0, wG, wT);
+    k_dion3_gram_polar_f64<<<1, 256, 0, st>>>(r, wG, wG2, wW, wT, wT2, wTf);
+    rm_gemm(h, false, false, iN, ir, ir, 1.0f, wB0, ir, wTf, ir, 0.0f, U, ir);
+}
+
+static void ggml_cuda_opt_step_ex_dion3(ggml_backend_cuda_context & ctx, const ex_args & a) {
+    cudaStream_t st = ctx.stream();
+    float h_pars[GGML_OPT_STEP_N_PARS];
+    CUDA_CHECK(cudaMemcpyAsync(h_pars, a.pars, sizeof(h_pars), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    if (h_pars[GGML_OPT_STEP_PAR_ACTIVE] == 0.0f) return;
+
+    const int64_t R = a.R, C = a.C, L = a.L, rc = R * C;
+    const int64_t r = ggml_opt_dion_eff_rank(R, C, a.block);
+    const int64_t rr = r * r;
+    const int64_t max_rc = std::max(R, C);
+    uint32_t t = 1u;
+    memcpy(&t, &h_pars[GGML_OPT_STEP_PAR_STEP_U32], sizeof(uint32_t));
+    if (t == 0u) t = 1u;
+    const float mu  = h_pars[GGML_OPT_STEP_PAR_BETA1] != 0.0f ? h_pars[GGML_OPT_STEP_PAR_BETA1] : 0.95f;
+    const float rho = h_pars[GGML_OPT_STEP_PAR_RHO] > 0.0f ? h_pars[GGML_OPT_STEP_PAR_RHO] : 0.2f;
+    const float eps = h_pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? h_pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+    const bool cautious = h_pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
+    const float scale_rc = sqrtf((float) R / (float) C);
+
+    ggml_cuda_pool_alloc<float>  ws_f(ctx.pool(), (size_t) (rc + R * r + C * r + max_rc * r + rr + 8));
+    ggml_cuda_pool_alloc<double> ws_d(ctx.pool(), (size_t) (R + 5 * rr + 4));
+    float * wBuf = ws_f.get();
+    float * wP   = wBuf + rc;
+    float * wRm  = wP   + R * r;
+    float * wB0  = wRm  + C * r;
+    float * wTf  = wB0  + max_rc * r;
+    float * wSc  = wTf  + rr;
+    double * rsum = ws_d.get();
+    double * wG   = rsum + R;
+    double * wG2  = wG   + rr;
+    double * wW   = wG2  + rr;
+    double * wT   = wW   + rr;
+    double * wT2  = wT   + rr;
+
+    cublasHandle_t h = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(h, st));
+    CUBLAS_CHECK(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH));
+
+    const int iR = (int) R, iC = (int) C, ir = (int) r;
+    const unsigned eb_rc = (unsigned) ((rc + 255) / 256);
+    const unsigned eb_cr = (unsigned) ((C * r + 255) / 256);
+
+    for (int64_t l = 0; l < L; ++l) {
+        float * M_sl = a.sf[0] + l * rc;
+        float * Q_sl = a.sf[1] + l * C * r;
+
+        k_dion_accum_m<<<eb_rc, 256, 0, st>>>(a, l);
+        if (t == 1u) {
+            k_rq_sketch<<<eb_cr, 256, 0, st>>>(a, l, 1u, r, Q_sl);
+            cuda_dion3_polar_gram_ortho(h, st, Q_sl, Q_sl, C, r, eps, wB0, wTf, wG, wG2, wW, wT, wT2, wSc);
+        }
+        rm_gemm(h, false, false, iR, ir, iC, 1.0f, M_sl, iC, Q_sl, ir, 0.0f, wP, ir);
+        cuda_dion3_polar_gram_ortho(h, st, wP, wP, R, r, eps, wB0, wTf, wG, wG2, wW, wT, wT2, wSc);
+        rm_gemm(h, true,  false, iC, ir, iR, 1.0f, M_sl, iC, wP,   ir, 0.0f, wRm, ir);
+        rm_gemm(h, false, true,  iR, iC, ir, 1.0f - mu, wP, ir, wRm, ir, 0.0f, wBuf, iC);
+        k_dion_ef_sub<<<eb_rc, 256, 0, st>>>(rc, M_sl, wBuf);
+        cuda_dion3_polar_gram_ortho(h, st, wRm, wRm, C, r, eps, wB0, wTf, wG, wG2, wW, wT, wT2, wSc);
+        k_dion3_copy_if_active<<<eb_cr, 256, 0, st>>>(C * r, wRm, Q_sl, wSc);
+        rm_gemm(h, false, true,  iR, iC, ir, scale_rc, wP, ir, Q_sl, ir, 0.0f, wBuf, iC);
+        if (cautious) {
+            k_dion_cautious_rows<<<(unsigned) R, 256, 0, st>>>(a, l, wBuf, rsum);
+            k_dion_cautious_reduce<<<1, 256, 0, st>>>(R, C, rsum, wSc);
+        }
+        k_dion_apply<<<eb_rc, 256, 0, st>>>(a, l, rho, wBuf, wSc, cautious);
+    }
+
+    CUBLAS_CHECK(cublasSetMathMode(h, CUBLAS_TF32_TENSOR_OP_MATH));
+}
+
 } // namespace
 
 bool ggml_cuda_opt_step_ex_supported(const ggml_tensor * dst) {
@@ -990,9 +1550,14 @@ bool ggml_cuda_opt_step_ex_supported(const ggml_tensor * dst) {
         const int B = op[GGML_OPT_STEP_OP_BLOCK];
         if (B < 32 || B > 1024 || (B & (B - 1))) return false;
     }
-    if (op[GGML_OPT_STEP_OP_RULE] == GGML_OPT_STEP_RULE_RESQADAM) {
+    if (op[GGML_OPT_STEP_OP_RULE] == GGML_OPT_STEP_RULE_RESQADAM || op[GGML_OPT_STEP_OP_RULE] == GGML_OPT_STEP_RULE_DION ||
+        op[GGML_OPT_STEP_OP_RULE] == GGML_OPT_STEP_RULE_DION3) {
         const int r = op[GGML_OPT_STEP_OP_BLOCK];
         if (r < 1 || r > 1024) return false;
+    }
+    if (op[GGML_OPT_STEP_OP_RULE] == GGML_OPT_STEP_RULE_APOLLO) {
+        const int r = op[GGML_OPT_STEP_OP_BLOCK];
+        if (r < 0 || r > 1024) return false;
     }
     return true;
 }
@@ -1023,6 +1588,9 @@ void ggml_cuda_opt_step_ex(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         case GGML_OPT_STEP_RULE_ADAMW:
         case GGML_OPT_STEP_RULE_SGDM:
         case GGML_OPT_STEP_RULE_LION:
+        case GGML_OPT_STEP_RULE_ADOPT:
+        case GGML_OPT_STEP_RULE_MARS_M:
+        case GGML_OPT_STEP_RULE_SCHEDULE_FREE:
             k_elementwise<<<(unsigned) ((a.n + 255)/256), 256, 0, st>>>(a);
             break;
         case GGML_OPT_STEP_RULE_ADAFACTOR: {
@@ -1052,6 +1620,15 @@ void ggml_cuda_opt_step_ex(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             break;
         case GGML_OPT_STEP_RULE_LION4BIT:
             k_lion4<<<(unsigned) ((a.n + a.block - 1)/a.block), a.block, 0, st>>>(a);
+            break;
+        case GGML_OPT_STEP_RULE_APOLLO:
+            ggml_cuda_opt_step_ex_apollo(ctx, a);
+            break;
+        case GGML_OPT_STEP_RULE_DION:
+            ggml_cuda_opt_step_ex_dion(ctx, a);
+            break;
+        case GGML_OPT_STEP_RULE_DION3:
+            ggml_cuda_opt_step_ex_dion3(ctx, a);
             break;
         default: GGML_ABORT("opt_step_ex: unknown rule");
     }

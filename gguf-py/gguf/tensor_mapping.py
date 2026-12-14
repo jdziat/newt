@@ -56,6 +56,7 @@ class TensorNameMap:
             "model.layers.0.pre_norm",    # rwkv7
             "backbone.norm",              # wavtokenizer
             "model.embedding_norm",       # lfm2
+            "model.embed_tokens.embed_norm",  # inkling2_loop
         ),
 
         # Position embeddings
@@ -157,6 +158,12 @@ class TensorNameMap:
         MODEL_TENSOR.V_ENC_MSFA_NORM: (
             "model.vision_tower.timm_model.msfa.norm", # gemma3n
         ),
+        MODEL_TENSOR.INKLING_FINAL_RES_Q: (
+            "model.final_input", # inkling2_loop
+        ),
+        MODEL_TENSOR.INKLING_LOOP_MSG_Q: (
+            "model.message_input", # inkling2_loop
+        ),
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
@@ -248,6 +255,7 @@ class TensorNameMap:
             "model.transformer.blocks.{bid}.q_proj",                     # llada
             "layers.{bid}.self_attn.q_proj",                             # qwen3-embedding
             "backbone.layers.{bid}.mixer.q_proj",                        # nemotron-h
+            "model.layers.{bid}.self_attn.q_proj.linear",                # inkling2_loop
         ),
 
         # Attention key
@@ -268,6 +276,7 @@ class TensorNameMap:
             "model.transformer.blocks.{bid}.k_proj",                   # llada
             "layers.{bid}.self_attn.k_proj",                           # qwen3-embedding
             "backbone.layers.{bid}.mixer.k_proj",                      # nemotron-h
+            "model.layers.{bid}.self_attn.k_proj.linear",              # inkling2_loop
         ),
 
         # Attention value
@@ -287,6 +296,7 @@ class TensorNameMap:
             "model.transformer.blocks.{bid}.v_proj",                     # llada
             "layers.{bid}.self_attn.v_proj",                             # qwen3-embedding
             "backbone.layers.{bid}.mixer.v_proj",                        # nemotron-h
+            "model.layers.{bid}.self_attn.v_proj.linear",                # inkling2_loop
         ),
 
         # Attention output
@@ -326,6 +336,7 @@ class TensorNameMap:
             "layers.{bid}.self_attn.o_proj",                                # qwen3-embedding
             "backbone.layers.{bid}.mixer.o_proj",                           # nemotron-h
             "model.layers.{bid}.self_attn.language_expert_dense",           # cogvlm
+            "model.layers.{bid}.self_attn.o_proj.linear",                   # inkling2_loop
         ),
 
         # Attention output norm
@@ -362,6 +373,7 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.gate_proj", # afmoe
             "model.layers.{bid}.linear_attn.in_proj_z",  # qwen3.5
             "model.layers.{bid}.self_attn.g_proj",    # step3.5 head-wise attention gate
+            "model.layers.{bid}.self_attn.o_proj.gate_proj", # inkling2_loop
         ),
 
         # Feed-forward norm
@@ -1976,6 +1988,98 @@ class TensorNameMap:
 
         MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM: (
             "model.layers.{bid}.shared_head.norm",
+        ),
+
+        # Inkling-2-Loop
+        MODEL_TENSOR.INKLING_ATTN_RES_Q: (
+            "model.layers.{bid}.attention_input",
+        ),
+        MODEL_TENSOR.INKLING_MLP_RES_Q: (
+            "model.layers.{bid}.mlp_input",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_Q_IN_NORM: (
+            "model.layers.{bid}.q_input_layernorm",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_K_IN_NORM: (
+            "model.layers.{bid}.k_input_layernorm",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_V_IN_NORM: (
+            "model.layers.{bid}.v_input_layernorm",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_Q_SCALE: (
+            "model.layers.{bid}.self_attn.q_proj.norm",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_K_SCONV: (
+            "model.layers.{bid}.self_attn.k_proj.sconv.conv1d",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_V_SCONV: (
+            "model.layers.{bid}.self_attn.v_proj.sconv.conv1d",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_K_DSCONV: (
+            "model.layers.{bid}.self_attn.k_proj.sconv.static",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_K_DSCONV_PROJ: (
+            "model.layers.{bid}.self_attn.k_proj.sconv.weight_proj",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_V_DSCONV: (
+            "model.layers.{bid}.self_attn.v_proj.sconv.static",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_V_DSCONV_PROJ: (
+            "model.layers.{bid}.self_attn.v_proj.sconv.weight_proj",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_SINK_PROJ: (
+            "model.layers.{bid}.self_attn.sink_proj",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_REL_LINEAR: (
+            "model.layers.{bid}.self_attn.relative_position_bias.linear",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_REL_SCALE: (
+            "model.layers.{bid}.self_attn.relative_position_bias.norm",
+        ),
+        MODEL_TENSOR.INKLING_ATTN_REL_PROJ: (
+            "model.layers.{bid}.self_attn.relative_position_bias",
+        ),
+        MODEL_TENSOR.INKLING_POST_ATTN_SCONV: (
+            "model.layers.{bid}.post_attention_convolution.conv1d",
+        ),
+        MODEL_TENSOR.INKLING_POST_MLP_SCONV: (
+            "model.layers.{bid}.post_mlp_convolution.conv1d",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_Q_DOWN: (
+            "model.layers.{bid}.q_message_gate.down_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_Q_FG: (
+            "model.layers.{bid}.q_message_gate.forget_gate_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_Q_MG: (
+            "model.layers.{bid}.q_message_gate.message_gate_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_K_DOWN: (
+            "model.layers.{bid}.k_message_gate.down_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_K_FG: (
+            "model.layers.{bid}.k_message_gate.forget_gate_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_K_MG: (
+            "model.layers.{bid}.k_message_gate.message_gate_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_V_DOWN: (
+            "model.layers.{bid}.v_message_gate.down_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_V_FG: (
+            "model.layers.{bid}.v_message_gate.forget_gate_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_V_MG: (
+            "model.layers.{bid}.v_message_gate.message_gate_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_MLP_DOWN: (
+            "model.layers.{bid}.mlp_message_gate.down_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_MLP_FG: (
+            "model.layers.{bid}.mlp_message_gate.forget_gate_proj",
+        ),
+        MODEL_TENSOR.INKLING_LOOP_MLP_MG: (
+            "model.layers.{bid}.mlp_message_gate.message_gate_proj",
         ),
     }
 

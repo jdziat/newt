@@ -1041,6 +1041,7 @@ void process_shaders() {
 
     string_to_spv("opt_step_adamw_f32", "opt_step_adamw.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
     string_to_spv("opt_step_sgd_f32", "opt_step_sgd.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
+    string_to_spv("opt_step_ex", "opt_step_ex.comp", {});
 
     string_to_spv("solve_tri_f32", "solve_tri.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
 
@@ -1089,6 +1090,7 @@ void process_shaders() {
     string_to_spv("dsv4_idx_score_f32", "dsv4_idx_score.comp", {});
     string_to_spv("dsv4_topk_f32", "dsv4_topk.comp", {});
     string_to_spv("littlebit_mul_mat_f32", "littlebit_mul_mat.comp", {});
+    string_to_spv("littlebit_mul_mat_id_f32", "littlebit_mul_mat_id.comp", {});
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("dsv4_idx_score_f32", "dsv4_idx_score_cm1.comp", {}, true, true);   // -> dsv4_idx_score_f32_cm1
 #endif

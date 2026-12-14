@@ -35,6 +35,8 @@ static inline void tp_atomic_store_rel(volatile uint32_t * p, uint32_t v) {
 static inline void tp_cpu_pause() {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     _mm_pause();
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+    asm volatile("yield" ::: "memory");
 #else
     std::this_thread::yield();
 #endif
@@ -860,7 +862,7 @@ public:
         }
     }
 
-    // Copies `n` floats out of write-combined memory with streaming loads (plain loads are ~20x slower there).
+    // Copies `n` floats out of write-combined memory with streaming loads on x86 (plain loads are ~20x slower there).
 #if (defined(__x86_64__) || defined(__i386__)) && !defined(_MSC_VER)
     __attribute__((target("sse4.1"))) static void read_wc(float * dst, const float * src, size_t n) {
         size_t i = 0;

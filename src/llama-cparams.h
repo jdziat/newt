@@ -66,6 +66,7 @@ struct llama_cparams {
     float attn_topk_ratio    = 0.0f; // adaptive top-K: K_eff = max(attn_topk_global, n_kv * ratio)
 
     uint32_t n_spec_rollback = 0; // llama_context_params::n_spec_rollback
+    int32_t  loop_kv_mode    = 0; // llama_context_params::loop_kv_mode (0=NONE, 1=RESIDUAL_2BIT, 2=LOOP_VQ)
 
     enum llama_pooling_type pooling_type;
 

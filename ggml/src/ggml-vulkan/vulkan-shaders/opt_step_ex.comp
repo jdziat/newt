@@ -1,0 +1,752 @@
+#version 450
+
+// GGML_OP_OPT_STEP_EX (see ggml/src/ggml-opt-step.h, ggml/src/ggml-cpu/opt-step-ex.cpp).
+// Native Vulkan implementation of elementwise and block-quantized optimizer rules:
+//   Elementwise (F32/BF16/F16 param, optional F32 master, Cautious, CWD, SR):
+//     ADAMW (0), SGDM (1), LION (2), ADOPT (11), MARS_M (15), SCHEDULE_FREE (16)
+//   Block-quantized (1 workgroup per block B <= 1024, Cautious, CWD, SR):
+//     ADAMW8BIT (4), ADAMW4BIT (8, ZIP-SR NF4), LION8BIT (9), LION4BIT (10)
+//
+// Uses pure 32-bit uvec2 SplitMix64 arithmetic and shared-memory packing for 16-bit/8-bit/4-bit
+// stores so no int64, 16-bit storage, or 8-bit storage Vulkan extensions are required.
+
+#define WG    256
+#define MAX_B 1024
+
+#define RULE_ADAMW         0u
+#define RULE_SGDM          1u
+#define RULE_LION          2u
+#define RULE_ADAMW8BIT     4u
+#define RULE_ADAMW4BIT     8u
+#define RULE_LION8BIT      9u
+#define RULE_LION4BIT      10u
+#define RULE_ADOPT         11u
+#define RULE_MARS_M        15u
+#define RULE_SCHEDULE_FREE 16u
+
+#define ROUND_NEAREST      0u
+#define ROUND_STOCHASTIC   1u
+
+#define PAR_LR             0u
+#define PAR_BETA1          1u
+#define PAR_BETA2          2u
+#define PAR_EPS            3u
+#define PAR_WD             4u
+#define PAR_BETA1H         5u
+#define PAR_BETA2H         6u
+#define PAR_STEP_F         7u
+#define PAR_STEP_U32       8u
+#define PAR_CLIP_D         9u
+#define PAR_MOMENTUM       10u
+#define PAR_ACTIVE         11u
+#define PAR_RHO            12u
+#define PAR_INTERVAL       13u
+#define PAR_CAUTIOUS       14u
+#define PAR_CWD            15u
+#define PAR_POLAR_EXPRESS  16u
+#define PAR_MARS_GAMMA     17u
+#define PAR_SF_BETA        18u
+#define PAR_SF_MODE        19u
+
+#define Q8_V_FLOOR         ((0.5 / 255.0) * (0.5 / 255.0))
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) buffer X0          { uint  xw[];  }; // parameter: F32, BF16, or F16
+layout(binding = 1) readonly buffer G0 { float gv[];  }; // gradient: F32
+layout(binding = 2) readonly buffer P0 { float pv[];  }; // pars: F32[20]
+layout(binding = 3) buffer M0          { float mv[];  }; // optional F32 master copy
+layout(binding = 4) buffer S0          { uint  s0u[]; }; // state0: F32 or packed I8/4-bit
+layout(binding = 5) buffer S1          { float s1f[]; }; // state1: F32
+layout(binding = 6) buffer S2          { uint  s2u[]; }; // state2: F32 or packed I8/4-bit
+layout(binding = 7) buffer S3          { float s3f[]; }; // state3: F32
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint n_blocks;
+    uint grid_x;
+    uint rule;
+    uint round_mode;
+    uint xtype;      // 0 = F32, 1 = BF16, 2 = F16
+    uint has_master; // 0 or 1
+    uint block_sz;   // 256 for elementwise, op block size for quantized
+    uint seed;
+    uint salt;
+    uint off_lo;
+    uint off_hi;
+    uint x_off;      // 32-bit words
+    uint g_off;      // floats
+    uint p_off;      // floats
+    uint m_off;      // floats
+    uint s0_off;     // 32-bit words
+    uint s1_off;     // floats
+    uint s2_off;     // 32-bit words
+    uint s3_off;     // floats
+};
+
+shared float sh_f[WG];
+shared uint  sh_m0[MAX_B];
+shared uint  sh_v0[MAX_B];
+
+const float NF4_TBL[16] = float[16](
+    -1.0,
+    -0.6961928009986877,
+    -0.5250730514526367,
+    -0.39491748809814453,
+    -0.28444138169288635,
+    -0.18477343022823334,
+    -0.09105003625154495,
+     0.0,
+     0.07958029955625534,
+     0.16093020141124725,
+     0.24611230194568634,
+     0.33791524171829224,
+     0.44070982933044434,
+     0.5626170039176941,
+     0.7229568362236023,
+     1.0
+);
+
+// ------------------------------------------------------------------
+// Exact 64-bit SplitMix64 counter-based RNG emulated with 32-bit uvec2(lo, hi)
+
+uvec2 u64_add(uvec2 a, uvec2 b) {
+    uint carry;
+    uint lo = uaddCarry(a.x, b.x, carry);
+    uint hi = a.y + b.y + carry;
+    return uvec2(lo, hi);
+}
+
+uvec2 u64_mul(uvec2 a, uvec2 b) {
+    uint hi, lo;
+    umulExtended(a.x, b.x, hi, lo);
+    hi += a.x * b.y + a.y * b.x;
+    return uvec2(lo, hi);
+}
+
+uvec2 u64_shr(uvec2 a, uint s) {
+    return uvec2((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+uvec2 sr_mix64(uvec2 z) {
+    z = u64_mul(z ^ u64_shr(z, 30u), uvec2(0x1CE4E5B9u, 0xBF58476Du));
+    z = u64_mul(z ^ u64_shr(z, 27u), uvec2(0x133111EBu, 0x94D049BBu));
+    return z ^ u64_shr(z, 31u);
+}
+
+uint sr_rand(uint seed_u, uint salt_u, uint step_u, uint stream_u, uvec2 idx) {
+    const uvec2 C_GOLDEN = uvec2(0x7F4A7C15u, 0x9E3779B9u);
+    const uvec2 C_STREAM = uvec2(0xD192ED03u, 0xD1B54A32u);
+    const uvec2 k = uvec2(salt_u, seed_u) ^ u64_add(u64_mul(uvec2(step_u, 0u), C_GOLDEN),
+                                                    u64_mul(uvec2(stream_u, 0u), C_STREAM));
+    const uvec2 h = sr_mix64(u64_add(sr_mix64(k), u64_mul(idx, C_GOLDEN)));
+    return h.y;
+}
+
+// ------------------------------------------------------------------
+// Bit-identical BF16 / F16 conversions & stochastic rounding
+
+bool is_finite_f(float x) {
+    return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16);
+}
+
+uint f32_to_bf16_rn(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return ((u >> 16) | 64u) & 0xffffu;
+    }
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (u >> 16) & 0xffffu;
+}
+
+uint f32_to_bf16_sr(float f, uint rnd) {
+    const uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) >= 0x7f800000u) {
+        return f32_to_bf16_rn(f);
+    }
+    const uint r = u + (rnd & 0xffffu);
+    if ((r & 0x7fffffffu) >= 0x7f800000u) {
+        return f32_to_bf16_rn(f);
+    }
+    return (r >> 16) & 0xffffu;
+}
+
+float f16_to_f32(uint h) {
+    const uint sign = (h & 0x8000u) << 16;
+    const uint e    = (h >> 10) & 0x1fu;
+    uint m          = h & 0x3ffu;
+    if (e == 0u) {
+        if (m == 0u) {
+            return uintBitsToFloat(sign);
+        }
+        uint s = 0u;
+        while ((m & 0x400u) == 0u) {
+            m <<= 1;
+            ++s;
+        }
+        m &= 0x3ffu;
+        return uintBitsToFloat(sign | ((127u - 15u - s + 1u) << 23) | (m << 13));
+    }
+    if (e == 31u) {
+        return uintBitsToFloat(sign | 0x7f800000u | (m << 13));
+    }
+    return uintBitsToFloat(sign | ((e + 127u - 15u) << 23) | (m << 13));
+}
+
+uint f32_to_f16_rn(float f) {
+    const uint u    = floatBitsToUint(f);
+    const uint sign = (u >> 16) & 0x8000u;
+    const uint a    = u & 0x7fffffffu;
+    if (a > 0x7f800000u) {
+        return sign | 0x7e00u;
+    }
+    if (a >= 0x477ff000u) {
+        return sign | 0x7c00u;
+    }
+    if (a < 0x38800000u) {
+        if (a < 0x33000000u) {
+            return sign;
+        }
+        const uint e      = a >> 23;
+        const uint man    = (a & 0x7fffffu) | 0x800000u;
+        const uint sh     = 126u - e;
+        uint q            = man >> sh;
+        const uint rem    = man & ((1u << sh) - 1u);
+        const uint half_u = 1u << (sh - 1u);
+        if (rem > half_u || (rem == half_u && (q & 1u) != 0u)) {
+            ++q;
+        }
+        return (sign | q) & 0xffffu;
+    }
+    uint h         = (a >> 13) - ((127u - 15u) << 10);
+    const uint rem = a & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) {
+        ++h;
+    }
+    return (sign | h) & 0xffffu;
+}
+
+uint f32_to_f16_sr(float f, uint rnd) {
+    const uint h = f32_to_f16_rn(f);
+    if ((h & 0x7c00u) == 0x7c00u) {
+        return h;
+    }
+    const float y = f16_to_f32(h);
+    if (y == f) {
+        return h;
+    }
+    const bool neg = (h & 0x8000u) != 0u;
+    uint other;
+    if ((y < f) == (!neg)) {
+        other = (h + 1u) & 0xffffu;
+    } else {
+        other = ((h & 0x7fffu) == 0u) ? ((h ^ 0x8000u) | 1u) : ((h - 1u) & 0xffffu);
+    }
+    uint lo, hi;
+    if (y < f) { lo = h; hi = other; } else { lo = other; hi = h; }
+    if ((hi & 0x7c00u) == 0x7c00u) {
+        return h;
+    }
+    const float flo = f16_to_f32(lo);
+    const float fhi = f16_to_f32(hi);
+    const float p   = (f - flo) / (fhi - flo);
+    const float u   = float(rnd >> 8) * (1.0 / 16777216.0);
+    return (u < p) ? hi : lo;
+}
+
+// ------------------------------------------------------------------
+// Quantized moment codecs (Q8 quadratic, NF4, ZIP-SR 4-bit v)
+
+int q8_encode(float x, float absmax, float levels, bool is_signed, uint rnd) {
+    const float a = abs(x);
+    const float y = sqrt(a / max(absmax, 1e-30)) * levels;
+    const float u = float(rnd >> 8) * (1.0 / 16777216.0);
+    const int qi  = int(clamp(floor(y + u), 0.0, levels));
+    return is_signed ? ((x < 0.0) ? -qi : qi) : qi;
+}
+
+float q8_decode(int q, float absmax, float levels) {
+    const float f = float(q) / levels;
+    return ((f < 0.0) ? (-f * f) : (f * f)) * absmax;
+}
+
+float nf4_decode(uint code, float scale) {
+    return NF4_TBL[code & 15u] * scale;
+}
+
+uint nf4_encode(float x, float absmax) {
+    if (absmax <= 1e-30) return 7u;
+    const float xn = x / absmax;
+    if (xn <= -1.0) return 0u;
+    if (xn >=  1.0) return 15u;
+    int lo = 0;
+    int hi = 15;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) >> 1;
+        if (NF4_TBL[mid] <= xn) lo = mid; else hi = mid;
+    }
+    return ((xn - NF4_TBL[lo]) >= (NF4_TBL[hi] - xn)) ? uint(hi) : uint(lo);
+}
+
+float v4_decode(uint code, float vmax) {
+    const float f = float(code & 15u) * (1.0 / 15.0);
+    return f * f * vmax;
+}
+
+uint v4_encode_zipsr(float v, float vmax, float inv_sqrt_bc2, float eps, uint rnd) {
+    if (v <= 0.0 || vmax <= 1e-30) return 0u;
+    const float vn = v / vmax;
+    if (vn >= 1.0) return 15u;
+    int k_lo = clamp(int(floor(sqrt(vn) * 15.0)), 0, 14);
+    const int k_hi = k_lo + 1;
+    const float f_lo = float(k_lo) * (1.0 / 15.0);
+    const float f_hi = float(k_hi) * (1.0 / 15.0);
+    const float v_lo = f_lo * f_lo * vmax;
+    const float v_hi = f_hi * f_hi * vmax;
+    const float phi_lo = 1.0 / (sqrt(v_lo) * inv_sqrt_bc2 + eps);
+    const float phi_hi = 1.0 / (sqrt(v_hi) * inv_sqrt_bc2 + eps);
+    const float phi_v  = 1.0 / (sqrt(v)    * inv_sqrt_bc2 + eps);
+    const float denom  = phi_lo - phi_hi;
+    float p_hi = (denom > 1e-30) ? ((phi_lo - phi_v) / denom) : 0.0;
+    p_hi = clamp(p_hi, 0.0, 1.0);
+    const float u = float(rnd >> 8) * (1.0 / 16777216.0);
+    return (u < p_hi) ? uint(k_hi) : uint(k_lo);
+}
+
+// ------------------------------------------------------------------
+// Parameter load/store helpers + CWD + fixed-order workgroup reductions
+
+float apply_update(float w, float lr, float wd, bool cwd, float upd_dir, float step_delta) {
+    if (cwd) {
+        if (wd > 0.0 && (upd_dir * w >= 0.0)) {
+            return w - lr * wd * w - step_delta;
+        }
+        return w - step_delta;
+    }
+    return w * (1.0 - lr * wd) - step_delta;
+}
+
+uint load_x_raw_u16(uint i) {
+    const uint w = xw[x_off + (i >> 1)];
+    return ((i & 1u) != 0u) ? (w >> 16) : (w & 0xffffu);
+}
+
+float load_x(uint i) {
+    if (has_master != 0u) {
+        return mv[m_off + i];
+    }
+    if (xtype == 0u) {
+        return uintBitsToFloat(xw[x_off + i]);
+    }
+    const uint h = load_x_raw_u16(i);
+    return (xtype == 1u) ? bf16_to_f32(h) : f16_to_f32(h);
+}
+
+void stage_store_x(uint j, uint i, float v, uint step_u) {
+    if (has_master != 0u) {
+        mv[m_off + i] = v;
+    }
+    if (xtype == 0u) {
+        xw[x_off + i] = floatBitsToUint(v);
+        return;
+    }
+    const bool sr  = (has_master == 0u) && (round_mode == ROUND_STOCHASTIC);
+    const uint rnd = sr ? sr_rand(seed, salt, step_u, 0u, u64_add(uvec2(off_lo, off_hi), uvec2(i, 0u))) : 0u;
+    if (xtype == 1u) {
+        sh_m0[j] = sr ? f32_to_bf16_sr(v, rnd) : f32_to_bf16_rn(v);
+    } else {
+        sh_m0[j] = sr ? f32_to_f16_sr(v, rnd) : f32_to_f16_rn(v);
+    }
+}
+
+void flush_x16(uint lo, uint cnt) {
+    if (xtype == 0u) return;
+    barrier();
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint j = tid * 2u; j < cnt; j += WG * 2u) {
+        const uint i0    = lo + j;
+        const uint w_idx = x_off + (i0 >> 1);
+        if (j + 1u < cnt) {
+            xw[w_idx] = (sh_m0[j] & 0xffffu) | ((sh_m0[j + 1u] & 0xffffu) << 16);
+        } else {
+            xw[w_idx] = (xw[w_idx] & 0xffff0000u) | (sh_m0[j] & 0xffffu);
+        }
+    }
+}
+
+float block_sum(float v) {
+    const uint tid = gl_LocalInvocationID.x;
+    sh_f[tid] = v;
+    barrier();
+    for (uint s = WG >> 1; s > 0u; s >>= 1) {
+        if (tid < s) {
+            sh_f[tid] += sh_f[tid + s];
+        }
+        barrier();
+    }
+    const float r = sh_f[0];
+    barrier();
+    return r;
+}
+
+float block_max(float v) {
+    const uint tid = gl_LocalInvocationID.x;
+    sh_f[tid] = v;
+    barrier();
+    for (uint s = WG >> 1; s > 0u; s >>= 1) {
+        if (tid < s) {
+            sh_f[tid] = max(sh_f[tid], sh_f[tid + s]);
+        }
+        barrier();
+    }
+    const float r = sh_f[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    const uint b = gl_WorkGroupID.y * grid_x + gl_WorkGroupID.x;
+    if (b >= n_blocks) {
+        return;
+    }
+    if (pv[p_off + PAR_ACTIVE] == 0.0) {
+        return;
+    }
+
+    const uint tid    = gl_LocalInvocationID.x;
+    const float lr    = pv[p_off + PAR_LR];
+    const float b1    = pv[p_off + PAR_BETA1];
+    const float b2    = pv[p_off + PAR_BETA2];
+    const float eps   = pv[p_off + PAR_EPS];
+    const float wd    = pv[p_off + PAR_WD];
+    const float b1h   = pv[p_off + PAR_BETA1H];
+    const float b2h   = pv[p_off + PAR_BETA2H];
+    const uint step_u = floatBitsToUint(pv[p_off + PAR_STEP_U32]);
+    const uint t      = (step_u > 0u) ? step_u : 1u;
+    const bool cautious = pv[p_off + PAR_CAUTIOUS] != 0.0;
+    const bool cwd      = pv[p_off + PAR_CWD] != 0.0;
+
+    // ------------------------------------------------------------------
+    // Quantized block rules: ADAMW8BIT, ADAMW4BIT, LION8BIT, LION4BIT
+    if (rule == RULE_ADAMW8BIT || rule == RULE_ADAMW4BIT || rule == RULE_LION8BIT || rule == RULE_LION4BIT) {
+        const uint B   = block_sz;
+        const uint lo  = b * B;
+        const uint cnt = min(B, n - lo);
+
+        float lm[4];
+        float lv[4];
+        float lg[4];
+        float lu[4];
+
+        float local_am = 0.0;
+        float local_av = 0.0;
+
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint j = tid + k * WG;
+            if (j < cnt) {
+                const uint i = lo + j;
+                float g = gv[g_off + i];
+                if (!is_finite_f(g)) g = 0.0;
+                lg[k] = g;
+                if (rule == RULE_ADAMW8BIT) {
+                    const uint w0  = s0u[s0_off + (i >> 2)];
+                    const uint u8m = (w0 >> ((i & 3u) * 8u)) & 0xffu;
+                    const int  qm  = (u8m >= 128u) ? (int(u8m) - 256) : int(u8m);
+                    const uint w2  = s2u[s2_off + (i >> 2)];
+                    const uint u8v = (w2 >> ((i & 3u) * 8u)) & 0xffu;
+                    const float mo = q8_decode(qm, s1f[s1_off + b], 127.0);
+                    const float vo = q8_decode(int(u8v), s3f[s3_off + b], 255.0);
+                    const float mv_i = mo + (g - mo) * (1.0 - b1);
+                    const float vv_i = vo * b2 + g * g * (1.0 - b2);
+                    lm[k] = mv_i;
+                    lv[k] = vv_i;
+                    local_am = max(local_am, abs(mv_i));
+                    local_av = max(local_av, vv_i);
+                } else if (rule == RULE_ADAMW4BIT) {
+                    const uint w0 = s0u[s0_off + (i >> 3)];
+                    const uint mc = (w0 >> ((i & 7u) * 4u)) & 0xfu;
+                    const uint w2 = s2u[s2_off + (i >> 3)];
+                    const uint vc = (w2 >> ((i & 7u) * 4u)) & 0xfu;
+                    const float mo = nf4_decode(mc, s1f[s1_off + b]);
+                    const float vo = v4_decode(vc, s3f[s3_off + b]);
+                    const float mv_i = mo * b1 + g * (1.0 - b1);
+                    const float vv_i = vo * b2 + g * g * (1.0 - b2);
+                    lm[k] = mv_i;
+                    lv[k] = vv_i;
+                    local_am = max(local_am, abs(mv_i));
+                    local_av = max(local_av, vv_i);
+                } else if (rule == RULE_LION8BIT) {
+                    const uint w0  = s0u[s0_off + (i >> 2)];
+                    const uint u8m = (w0 >> ((i & 3u) * 8u)) & 0xffu;
+                    const int  qm  = (u8m >= 128u) ? (int(u8m) - 256) : int(u8m);
+                    const float mo = q8_decode(qm, s1f[s1_off + b], 127.0);
+                    const float cc = mo * b1 + g * (1.0 - b1);
+                    lu[k] = (cc > 0.0) ? 1.0 : ((cc < 0.0) ? -1.0 : 0.0);
+                    const float mv_i = mo * b2 + g * (1.0 - b2);
+                    lm[k] = mv_i;
+                    local_am = max(local_am, abs(mv_i));
+                } else {
+                    // RULE_LION4BIT
+                    const uint w0  = s0u[s0_off + (i >> 3)];
+                    const uint mc  = (w0 >> ((i & 7u) * 4u)) & 0xfu;
+                    const float mo = nf4_decode(mc, s1f[s1_off + b]);
+                    const float cc = mo * b1 + g * (1.0 - b1);
+                    lu[k] = (cc > 0.0) ? 1.0 : ((cc < 0.0) ? -1.0 : 0.0);
+                    const float mv_i = mo * b2 + g * (1.0 - b2);
+                    lm[k] = mv_i;
+                    local_am = max(local_am, abs(mv_i));
+                }
+            }
+        }
+
+        const float am = block_max(local_am);
+        const float av = (rule == RULE_ADAMW8BIT || rule == RULE_ADAMW4BIT) ? block_max(local_av) : 0.0;
+        const float inv_sqrt_bc2 = sqrt(b2h);
+        const float vfloor       = Q8_V_FLOOR * av;
+        float local_msum         = 0.0;
+
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint j = tid + k * WG;
+            if (j < B) {
+                if (j < cnt) {
+                    const uint i     = lo + j;
+                    const uvec2 gidx = u64_add(uvec2(off_lo, off_hi), uvec2(i, 0u));
+                    if (rule == RULE_ADAMW8BIT) {
+                        const int qm = q8_encode(lm[k], am, 127.0, true,  sr_rand(seed, salt, step_u, 1u, gidx));
+                        const int qv = q8_encode(lv[k], av, 255.0, false, sr_rand(seed, salt, step_u, 2u, gidx));
+                        sh_m0[j] = uint(qm) & 0xffu;
+                        sh_v0[j] = uint(qv) & 0xffu;
+                        const float denom = sqrt(max(lv[k], vfloor) * b2h) + eps;
+                        lu[k] = b1h * lm[k] / denom;
+                    } else if (rule == RULE_ADAMW4BIT) {
+                        const float denom = sqrt(max(lv[k], 0.0) * b2h) + eps;
+                        lu[k] = b1h * lm[k] / denom;
+                        sh_m0[j] = nf4_encode(lm[k], am);
+                        sh_v0[j] = v4_encode_zipsr(lv[k], av, inv_sqrt_bc2, eps, sr_rand(seed, salt, step_u, 2u, gidx));
+                    } else if (rule == RULE_LION8BIT) {
+                        const int qm = q8_encode(lm[k], am, 127.0, true, sr_rand(seed, salt, step_u, 1u, gidx));
+                        sh_m0[j] = uint(qm) & 0xffu;
+                    } else {
+                        // RULE_LION4BIT
+                        sh_m0[j] = nf4_encode(lm[k], am);
+                    }
+                    if (cautious && (lu[k] * lg[k] > 0.0)) {
+                        local_msum += 1.0;
+                    }
+                } else {
+                    if (rule == RULE_ADAMW4BIT || rule == RULE_LION4BIT) {
+                        sh_m0[j] = 7u;
+                        sh_v0[j] = 0u;
+                    } else {
+                        sh_m0[j] = 0u;
+                        sh_v0[j] = 0u;
+                    }
+                }
+            }
+        }
+        barrier();
+
+        if (rule == RULE_ADAMW8BIT || rule == RULE_LION8BIT) {
+            for (uint j = tid * 4u; j < B; j += WG * 4u) {
+                const uint w_idx = (lo + j) >> 2;
+                s0u[s0_off + w_idx] = (sh_m0[j + 0u] & 0xffu)
+                                    | ((sh_m0[j + 1u] & 0xffu) << 8)
+                                    | ((sh_m0[j + 2u] & 0xffu) << 16)
+                                    | ((sh_m0[j + 3u] & 0xffu) << 24);
+                if (rule == RULE_ADAMW8BIT) {
+                    s2u[s2_off + w_idx] = (sh_v0[j + 0u] & 0xffu)
+                                        | ((sh_v0[j + 1u] & 0xffu) << 8)
+                                        | ((sh_v0[j + 2u] & 0xffu) << 16)
+                                        | ((sh_v0[j + 3u] & 0xffu) << 24);
+                }
+            }
+        } else {
+            for (uint j = tid * 8u; j < B; j += WG * 8u) {
+                const uint w_idx = (lo + j) >> 3;
+                s0u[s0_off + w_idx] = (sh_m0[j + 0u] & 0xfu)
+                                    | ((sh_m0[j + 1u] & 0xfu) << 4)
+                                    | ((sh_m0[j + 2u] & 0xfu) << 8)
+                                    | ((sh_m0[j + 3u] & 0xfu) << 12)
+                                    | ((sh_m0[j + 4u] & 0xfu) << 16)
+                                    | ((sh_m0[j + 5u] & 0xfu) << 20)
+                                    | ((sh_m0[j + 6u] & 0xfu) << 24)
+                                    | ((sh_m0[j + 7u] & 0xfu) << 28);
+                if (rule == RULE_ADAMW4BIT) {
+                    s2u[s2_off + w_idx] = (sh_v0[j + 0u] & 0xfu)
+                                        | ((sh_v0[j + 1u] & 0xfu) << 4)
+                                        | ((sh_v0[j + 2u] & 0xfu) << 8)
+                                        | ((sh_v0[j + 3u] & 0xfu) << 12)
+                                        | ((sh_v0[j + 4u] & 0xfu) << 16)
+                                        | ((sh_v0[j + 5u] & 0xfu) << 20)
+                                        | ((sh_v0[j + 6u] & 0xfu) << 24)
+                                        | ((sh_v0[j + 7u] & 0xfu) << 28);
+                }
+            }
+        }
+
+        if (tid == 0u) {
+            s1f[s1_off + b] = am;
+            if (rule == RULE_ADAMW8BIT || rule == RULE_ADAMW4BIT) {
+                s3f[s3_off + b] = av;
+            }
+        }
+
+        // Wait until all threads finish packing s0u before reusing sh_m0 for BF16/F16 x packing
+        barrier();
+
+        float c_scale = 1.0;
+        if (cautious) {
+            const float msum = block_sum(local_msum);
+            c_scale = 1.0 / max(msum / float(cnt), 1e-8);
+        }
+
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint j = tid + k * WG;
+            if (j < cnt) {
+                const uint i = lo + j;
+                const float u = cautious ? ((lu[k] * lg[k] > 0.0) ? (lu[k] * c_scale) : 0.0) : lu[k];
+                const float x_new = apply_update(load_x(i), lr, wd, cwd, u, lr * u);
+                stage_store_x(j, i, x_new, step_u);
+            }
+        }
+        flush_x16(lo, cnt);
+        return;
+    }
+
+    // ------------------------------------------------------------------
+    // Elementwise rules: ADAMW, SGDM, LION, ADOPT, MARS_M, SCHEDULE_FREE
+    const uint lo  = b * WG;
+    const uint i   = lo + tid;
+    const uint cnt = min(uint(WG), n - lo);
+    const bool in_bounds = i < n;
+
+    const float sf_mode = pv[p_off + PAR_SF_MODE];
+    const float sf_beta = (pv[p_off + PAR_SF_BETA] > 0.0) ? pv[p_off + PAR_SF_BETA] : ((b1 > 0.0) ? b1 : 0.9);
+
+    if (rule == RULE_SCHEDULE_FREE && sf_mode != 0.0) {
+        if (in_bounds) {
+            const float w     = load_x(i);
+            const float z     = uintBitsToFloat(s0u[s0_off + i]);
+            const float w_new = (sf_mode > 0.0) ? ((w - (1.0 - sf_beta) * z) / sf_beta)
+                                                : ((1.0 - sf_beta) * z + sf_beta * w);
+            stage_store_x(tid, i, w_new, step_u);
+        }
+        flush_x16(lo, cnt);
+        return;
+    }
+
+    const float ck = 1.0 / float(t);
+    float g = 0.0;
+    float u = 0.0;
+    bool fin = false;
+
+    if (in_bounds) {
+        g = gv[g_off + i];
+        fin = is_finite_f(g);
+        if (fin) {
+            if (rule == RULE_ADAMW) {
+                const float m_new = uintBitsToFloat(s0u[s0_off + i]) * b1 + g * (1.0 - b1);
+                const float v_new = s1f[s1_off + i] * b2 + g * g * (1.0 - b2);
+                s0u[s0_off + i] = floatBitsToUint(m_new);
+                s1f[s1_off + i] = v_new;
+                const float mh = m_new * b1h;
+                const float vh = sqrt(v_new * b2h) + eps;
+                u = mh / vh;
+            } else if (rule == RULE_SGDM) {
+                const float mom = pv[p_off + PAR_MOMENTUM];
+                const float b_new = mom * uintBitsToFloat(s0u[s0_off + i]) + g;
+                s0u[s0_off + i] = floatBitsToUint(b_new);
+                u = b_new;
+            } else if (rule == RULE_LION) {
+                const float m_old = uintBitsToFloat(s0u[s0_off + i]);
+                const float cc = m_old * b1 + g * (1.0 - b1);
+                u = (cc > 0.0) ? 1.0 : ((cc < 0.0) ? -1.0 : 0.0);
+                s0u[s0_off + i] = floatBitsToUint(m_old * b2 + g * (1.0 - b2));
+            } else if (rule == RULE_ADOPT) {
+                const float aeps = (eps > 0.0) ? eps : 1e-6;
+                const float clip = sqrt(sqrt(float(t)));
+                float m_new;
+                if (t == 1u) {
+                    const float v_new = g * g;
+                    s1f[s1_off + i] = v_new;
+                    const float denom = max(sqrt(v_new), aeps);
+                    const float gn = clamp(g / denom, -clip, clip);
+                    m_new = (1.0 - b1) * gn;
+                } else {
+                    const float v_old = s1f[s1_off + i];
+                    const float denom = max(sqrt(v_old), aeps);
+                    const float gn = clamp(g / denom, -clip, clip);
+                    m_new = b1 * uintBitsToFloat(s0u[s0_off + i]) + (1.0 - b1) * gn;
+                    s1f[s1_off + i] = b2 * v_old + (1.0 - b2) * g * g;
+                }
+                s0u[s0_off + i] = floatBitsToUint(m_new);
+                u = m_new * b1h;
+            } else if (rule == RULE_MARS_M) {
+                const float meps  = (eps > 0.0) ? eps : 1e-8;
+                const float gamma = (pv[p_off + PAR_MARS_GAMMA] > 0.0) ? pv[p_off + PAR_MARS_GAMMA] : 0.025;
+                float ct = g;
+                if (t > 1u) {
+                    const float gp_old = uintBitsToFloat(s2u[s2_off + i]);
+                    const float vr     = gamma * (b1 / max(1.0 - b1, 1e-6));
+                    const float lim    = 4.0 * max(abs(g), abs(gp_old)) + 1e-6;
+                    const float corr   = clamp(vr * (g - gp_old), -lim, lim);
+                    ct = g + corr;
+                }
+                s2u[s2_off + i] = floatBitsToUint(g);
+                const float m_new = uintBitsToFloat(s0u[s0_off + i]) * b1 + ct * (1.0 - b1);
+                const float v_new = s1f[s1_off + i] * b2 + ct * ct * (1.0 - b2);
+                s0u[s0_off + i] = floatBitsToUint(m_new);
+                s1f[s1_off + i] = v_new;
+                const float mh = m_new * b1h;
+                const float vh = sqrt(v_new * b2h) + meps;
+                u = mh / vh;
+            } else {
+                // RULE_SCHEDULE_FREE (train step)
+                const float seps  = (eps > 0.0) ? eps : 1e-8;
+                const float v_new = s1f[s1_off + i] * b2 + g * g * (1.0 - b2);
+                s1f[s1_off + i]   = v_new;
+                u = g / (sqrt(v_new * b2h) + seps);
+            }
+        }
+    }
+
+    float u_use = u;
+    if (cautious) {
+        const float mbit = (in_bounds && fin && (u * g > 0.0)) ? 1.0 : 0.0;
+        const float msum = block_sum(mbit);
+        if (in_bounds && fin) {
+            const float c_scale = 1.0 / max(msum / float(cnt), 1e-8);
+            u_use = (u * g > 0.0) ? (u * c_scale) : 0.0;
+        }
+    }
+
+    if (in_bounds) {
+        if (fin) {
+            if (rule == RULE_SCHEDULE_FREE) {
+                const float y       = load_x(i);
+                const float z_prev  = (t == 1u) ? y : uintBitsToFloat(s0u[s0_off + i]);
+                const float wd_term = cwd ? ((wd > 0.0 && (u_use * y >= 0.0)) ? (lr * wd * y) : 0.0) : (lr * wd * y);
+                const float step_u_v = lr * u_use + wd_term;
+                s0u[s0_off + i] = floatBitsToUint(z_prev - step_u_v);
+                const float x_new = (1.0 - ck) * y + ck * z_prev - (1.0 - sf_beta * (1.0 - ck)) * step_u_v;
+                stage_store_x(tid, i, x_new, step_u);
+            } else {
+                const float x_new = apply_update(load_x(i), lr, wd, cwd, u_use, lr * u_use);
+                stage_store_x(tid, i, x_new, step_u);
+            }
+        } else {
+            if (rule == RULE_SCHEDULE_FREE && t == 1u) {
+                s0u[s0_off + i] = floatBitsToUint(load_x(i));
+            }
+            if (xtype != 0u) {
+                // Preserve unmodified BF16/F16 lane when g is non-finite
+                sh_m0[tid] = load_x_raw_u16(i);
+            }
+        }
+    }
+    flush_x16(lo, cnt);
+}

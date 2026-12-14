@@ -176,33 +176,39 @@ def enable_grad_checkpointing(model, distributed=False):
 
 
 def distill_loss(s_logits, s_hidden, t_logits, t_hidden, lam=10.0, normalization="paper",
-                 loss_type="kl", jsd_beta=0.5, skew_alpha=0.1):
+                 loss_type="kl", jsd_beta=0.5, skew_alpha=0.1, mse_mode="raw"):
     """KD loss for LittleBit QAT. `lam` weights the hidden-state MSE.
 
-    Supports `loss_type` in `kl | rkl | jsd | skew_fkl | skew_rkl` (via `fused_losses.py`).
+    Supports `loss_type` in `kl | rkl | jsd | skew_fkl | skew_rkl` (via `fused_losses.py`)
+    and `mse_mode` in `raw` (element-mean per layer) or `relative` (RMS-normalized per layer).
     """
+    if normalization not in ("official", "paper"):
+        raise ValueError(f"unknown loss normalization {normalization!r}")
+    if mse_mode not in ("raw", "relative"):
+        raise ValueError(f"mse_mode must be 'raw' or 'relative', got {mse_mode!r}")
+
     if loss_type == "kl":
         s_lp = F.log_softmax(s_logits.float(), dim=-1)
         t_lp = F.log_softmax(t_logits.float(), dim=-1)
         if normalization == "official":
             kl = F.kl_div(s_lp, t_lp.exp(), reduction="batchmean")
-            mse = sum(torch.mean((a.float() - b.float()) ** 2) for a, b in zip(s_hidden, t_hidden))
-        elif normalization == "paper":
-            kl = (t_lp.exp() * (t_lp - s_lp)).sum(-1).mean()
-            mse = torch.stack([torch.mean((a.float() - b.float()) ** 2) for a, b in zip(s_hidden, t_hidden)]).mean()
         else:
-            raise ValueError(f"unknown loss normalization {normalization!r}")
+            kl = (t_lp.exp() * (t_lp - s_lp)).sum(-1).mean()
     else:
-        if normalization not in ("official", "paper"):
-            raise ValueError(f"unknown loss normalization {normalization!r}")
         red = "batchmean" if normalization == "official" else "mean"
         kl = fl.full_vocab_divergence_loss(
             s_logits, t_logits, loss_type=loss_type, jsd_beta=jsd_beta, skew_alpha=skew_alpha, reduction=red,
         )
-        if normalization == "official":
-            mse = sum(torch.mean((a.float() - b.float()) ** 2) for a, b in zip(s_hidden, t_hidden))
-        else:
-            mse = torch.stack([torch.mean((a.float() - b.float()) ** 2) for a, b in zip(s_hidden, t_hidden)]).mean()
+
+    if mse_mode == "relative":
+        layer_mses = [
+            torch.mean((a.float() - b.float()) ** 2) / torch.mean(b.float() ** 2).clamp_min(1e-6)
+            for a, b in zip(s_hidden, t_hidden)
+        ]
+    else:
+        layer_mses = [torch.mean((a.float() - b.float()) ** 2) for a, b in zip(s_hidden, t_hidden)]
+
+    mse = sum(layer_mses) if normalization == "official" else torch.stack(layer_mses).mean()
     return kl + lam * mse, {"kl": kl.detach(), "mse": mse.detach()}
 
 
@@ -698,7 +704,8 @@ def train(args):
                                        normalization=args.loss_normalization,
                                        loss_type=getattr(args, "loss_type", "kl"),
                                        jsd_beta=getattr(args, "jsd_beta", 0.5),
-                                       skew_alpha=getattr(args, "skew_alpha", 0.1))
+                                       skew_alpha=getattr(args, "skew_alpha", 0.1),
+                                       mse_mode=getattr(args, "mse_mode", "raw"))
             del to
             bad = (not torch.isfinite(loss)) or (skip_mse_max > 0 and float(parts["mse"]) > skip_mse_max)
             if ctx.any_true(bad):
@@ -782,6 +789,8 @@ def main(argv=None):
                    help="Distillation divergence: kl (forward), rkl (reverse), jsd, skew_fkl, skew_rkl")
     t.add_argument("--jsd-beta", type=float, default=0.5, help="Mixing beta for Generalized JSD")
     t.add_argument("--skew-alpha", type=float, default=0.1, help="Skew alpha for skew_fkl / skew_rkl")
+    t.add_argument("--mse-mode", choices=["raw", "relative"], default="raw",
+                   help="hidden-state MSE scaling: raw (paper default) or relative (per-layer RMS-normalized)")
     t.add_argument("--clip", type=float, default=1.0, help="global grad-norm clip, 0 = off (paper: not stated)")
     t.add_argument("--optimizer", choices=list(qo.RULES), default="adamw",
                    help="rule for the latent factors U, V (scale vectors always use adamw); see docs/littlebit/qat.md, Optimizers")

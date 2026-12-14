@@ -1141,15 +1141,27 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_TOPK",
     "LITTLEBIT_MUL_MAT",
     "LITTLEBIT_MUL_MAT_ID",
+    "LITTLEBIT_UNPACK",
+    "TOPK_TAIL_KL",
+    "TOPK_TAIL_KL_BACK",
     "OPT_STEP_EX",
     "TEQUILA_MUL_MAT",
     "TEQUILA_MUL_MAT_ID",
     "SPARSE_CSR_MUL_MAT",
     "SPARSE_CSR_MUL_MAT_ID",
     "SUPER_EXPERT_ROUTE",
+    "NESTQUANT_E8_MUL_MAT",
+    "NESTQUANT_E8_MUL_MAT_ID",
+    "FLUTE_LUT_MUL_MAT",
+    "FLUTE_LUT_MUL_MAT_ID",
+    "QTIP_MUL_MAT",
+    "QTIP_MUL_MAT_ID",
+    "DYNAEXQ_OVERRIDE_ID",
+    "BITCOS_MUL_MAT",
+    "BITCOS_MUL_MAT_ID",
 };
 
-static_assert(GGML_OP_COUNT == 128, "GGML_OP_COUNT != 128");
+static_assert(GGML_OP_COUNT == 140, "GGML_OP_COUNT != 140");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1285,15 +1297,27 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_topk(a)",
     "littlebit_mul_mat(u,x,v,h,g,l)",
     "littlebit_mul_mat_id(u,x,v,h,g,l,ids)",
+    "littlebit_unpack(bits,r)",
+    "topk_tail_kl(logits,idx,logp_t)",
+    "topk_tail_kl_back(g,logits,idx,logp_t)",
     "opt_step_ex(x,g,p,m,s)",
     "tequila_mul_mat(p,s,x,b)",
     "tequila_mul_mat_id(p,s,x,ids,b)",
     "sparse_csr_mul_mat(rp,ci,v,x)",
     "sparse_csr_mul_mat_id(rp,ci,v,x,ids)",
-    "super_expert_route(ids,se)",
+    "super_expert_route(ids,se_ids)",
+    "nestquant_e8_mul_mat(c,s,x,l1,l2)",
+    "nestquant_e8_mul_mat_id(c,s,x,ids,l1,l2)",
+    "flute_lut_mul_mat(p,s,lut,x,l1,l2)",
+    "flute_lut_mul_mat_id(p,s,lut,x,ids,l1,l2)",
+    "qtip_mul_mat(p,s,is,cb,x)",
+    "qtip_mul_mat_id(p,s,is,cb,x,ids)",
+    "dynaexq_override_id(y,x,ids)",
+    "bitcos_mul_mat(bm,sg,off,s,x,b)",
+    "bitcos_mul_mat_id(bm,sg,off,s,x,ids,b)",
 };
 
-static_assert(GGML_OP_COUNT == 128, "GGML_OP_COUNT != 128");
+static_assert(GGML_OP_COUNT == 140, "GGML_OP_COUNT != 140");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1321,9 +1345,10 @@ static const char * GGML_UNARY_OP_NAME[GGML_UNARY_OP_COUNT] = {
     "ROUND",
     "TRUNC",
     "SIGN_STE",
+    "MXFP4_EDEN_STE",
 };
 
-static_assert(GGML_UNARY_OP_COUNT == 23, "GGML_UNARY_OP_COUNT != 23");
+static_assert(GGML_UNARY_OP_COUNT == 24, "GGML_UNARY_OP_COUNT != 24");
 
 static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
     "REGLU",
@@ -2283,6 +2308,21 @@ struct ggml_tensor * ggml_dsv4_topk(
 
 // ggml_littlebit_mul_mat
 
+struct ggml_tensor * ggml_littlebit_unpack(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed_signs,
+        int64_t               rank) {
+    GGML_ASSERT(packed_signs->type == GGML_TYPE_I8);
+    GGML_ASSERT(rank > 0);
+    GGML_ASSERT(packed_signs->ne[0] == (rank + 7) / 8);
+    GGML_ASSERT(packed_signs->ne[2] == 1 && packed_signs->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, packed_signs->ne[1]);
+    result->op     = GGML_OP_LITTLEBIT_UNPACK;
+    result->src[0] = packed_signs;
+    return result;
+}
+
 struct ggml_tensor * ggml_littlebit_mul_mat(
         struct ggml_context * ctx,
         struct ggml_tensor  * u,
@@ -2518,6 +2558,90 @@ struct ggml_tensor * ggml_tequila_mul_mat_id(
     return result;
 }
 
+// ggml_bitcos_mul_mat
+
+struct ggml_tensor * ggml_bitcos_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * bitmap,
+        struct ggml_tensor  * signs,
+        struct ggml_tensor  * row_nz_off,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * bias,
+        struct ggml_tensor  * x,
+        int64_t               d_in) {
+    const int64_t d_out        = bitmap->ne[1];
+    const int64_t bm_row_bytes = (d_in + 7) / 8;
+    GGML_ASSERT(d_in > 0 && d_in <= INT32_MAX && d_out > 0);
+    GGML_ASSERT(bitmap->type == GGML_TYPE_I8);
+    GGML_ASSERT(bitmap->ne[0] == bm_row_bytes && bitmap->ne[2] == 1 && bitmap->ne[3] == 1);
+    GGML_ASSERT(signs->type == GGML_TYPE_I8 && signs->ne[0] >= 1 && signs->ne[1] == 1 && signs->ne[2] == 1 && signs->ne[3] == 1);
+    GGML_ASSERT(row_nz_off->type == GGML_TYPE_I32 && row_nz_off->ne[0] == d_out + 1 && row_nz_off->ne[1] == 1 && row_nz_off->ne[2] == 1 && row_nz_off->ne[3] == 1);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32);
+    GGML_ASSERT((scales->ne[0] == d_out || scales->ne[0] == 1) && scales->ne[1] == 1 && scales->ne[2] == 1 && scales->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[2] == 1 && x->ne[3] == 1);
+    if (bias != NULL) {
+        GGML_ASSERT(bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_F16);
+        GGML_ASSERT(bias->ne[0] == d_out && bias->ne[1] == 1 && bias->ne[2] == 1 && bias->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, x->ne[1]);
+    result->op     = GGML_OP_BITCOS_MUL_MAT;
+    result->src[0] = bitmap;
+    result->src[1] = signs;
+    result->src[2] = row_nz_off;
+    result->src[3] = scales;
+    result->src[4] = x;
+    result->src[5] = bias;
+    const int32_t params[2] = { (int32_t) d_in, bias != NULL ? 1 : 0 };
+    memcpy(result->op_params, params, sizeof(params));
+    return result;
+}
+
+// ggml_bitcos_mul_mat_id
+
+struct ggml_tensor * ggml_bitcos_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * bitmap,
+        struct ggml_tensor  * signs,
+        struct ggml_tensor  * row_nz_off,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * bias,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        int64_t               d_in) {
+    const int64_t d_out        = bitmap->ne[1];
+    const int64_t n_expert     = bitmap->ne[2];
+    const int64_t bm_row_bytes = (d_in + 7) / 8;
+    GGML_ASSERT(d_in > 0 && d_in <= INT32_MAX && d_out > 0 && n_expert > 0);
+    GGML_ASSERT(bitmap->type == GGML_TYPE_I8);
+    GGML_ASSERT(bitmap->ne[0] == bm_row_bytes && bitmap->ne[3] == 1);
+    GGML_ASSERT(signs->type == GGML_TYPE_I8 && signs->ne[0] >= 1 && signs->ne[1] == 1 && signs->ne[2] == 1 && signs->ne[3] == 1);
+    GGML_ASSERT(row_nz_off->type == GGML_TYPE_I32 && row_nz_off->ne[0] == d_out * n_expert + 1 && row_nz_off->ne[1] == 1 && row_nz_off->ne[2] == 1 && row_nz_off->ne[3] == 1);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32);
+    GGML_ASSERT((scales->ne[0] == d_out || scales->ne[0] == 1) && scales->ne[1] == n_expert && scales->ne[2] == 1 && scales->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] > 0 && x->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == x->ne[2] && ids->ne[0] % x->ne[1] == 0);
+    if (bias != NULL) {
+        GGML_ASSERT(bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_F16);
+        GGML_ASSERT(bias->ne[0] == d_out && bias->ne[1] == n_expert && bias->ne[2] == 1 && bias->ne[3] == 1);
+    }
+
+    const int64_t ne[4] = { d_out, ids->ne[0], x->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    result->op     = GGML_OP_BITCOS_MUL_MAT_ID;
+    result->src[0] = bitmap;
+    result->src[1] = signs;
+    result->src[2] = row_nz_off;
+    result->src[3] = scales;
+    result->src[4] = x;
+    result->src[5] = ids;
+    result->src[6] = bias;
+    const int32_t params[2] = { (int32_t) d_in, bias != NULL ? 1 : 0 };
+    memcpy(result->op_params, params, sizeof(params));
+    return result;
+}
+
 // ggml_sparse_csr_mul_mat
 
 struct ggml_tensor * ggml_sparse_csr_mul_mat(
@@ -2603,6 +2727,305 @@ struct ggml_tensor * ggml_super_expert_route_mask(
     result->src[1] = se_ids;
     const int32_t mode = 1;
     memcpy(result->op_params, &mode, sizeof(mode));
+    return result;
+}
+
+// ggml_nestquant_e8_mul_mat
+
+struct ggml_tensor * ggml_nestquant_e8_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * codes,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * l1,
+        struct ggml_tensor  * l2,
+        int32_t               q,
+        int32_t               group_size,
+        int32_t               hadamard_dim) {
+    const int64_t d_in  = x->ne[0];
+    const int64_t d_out = codes->ne[1];
+    GGML_ASSERT(q == 2 || q == 3 || q == 4);
+    GGML_ASSERT(group_size > 0 && (group_size % 8) == 0);
+    GGML_ASSERT(hadamard_dim == 0 || hadamard_dim == 8 || hadamard_dim == 16);
+    GGML_ASSERT(d_in > 0 && d_out > 0 && (d_in % group_size) == 0);
+    GGML_ASSERT(codes->type == (q == 2 ? GGML_TYPE_I8 : GGML_TYPE_I16));
+    GGML_ASSERT(codes->ne[0] == d_in / 8 && codes->ne[2] == 1 && codes->ne[3] == 1);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && scales->ne[2] == 1 && scales->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT((l1 == NULL) == (l2 == NULL));
+    int32_t rank = 0;
+    if (l1 != NULL) {
+        GGML_ASSERT(l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16);
+        GGML_ASSERT(l1->ne[0] > 0 && l1->ne[0] <= INT32_MAX);
+        rank = (int32_t) l1->ne[0];
+        GGML_ASSERT(l1->ne[1] == d_out && l1->ne[2] == 1 && l1->ne[3] == 1);
+        GGML_ASSERT(l2->ne[0] == d_in && l2->ne[1] == rank && l2->ne[2] == 1 && l2->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, x->ne[1]);
+    result->op     = GGML_OP_NESTQUANT_E8_MUL_MAT;
+    result->src[0] = codes;
+    result->src[1] = scales;
+    result->src[2] = x;
+    result->src[3] = l1;
+    result->src[4] = l2;
+    const int32_t params[4] = { q, group_size, rank, hadamard_dim };
+    memcpy(result->op_params, params, sizeof(params));
+    return result;
+}
+
+// ggml_nestquant_e8_mul_mat_id
+
+struct ggml_tensor * ggml_nestquant_e8_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * codes,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * l1,
+        struct ggml_tensor  * l2,
+        int32_t               q,
+        int32_t               group_size,
+        int32_t               hadamard_dim) {
+    const int64_t d_in     = x->ne[0];
+    const int64_t d_out    = codes->ne[1];
+    const int64_t n_expert = codes->ne[2];
+    GGML_ASSERT(q == 2 || q == 3 || q == 4);
+    GGML_ASSERT(group_size > 0 && (group_size % 8) == 0);
+    GGML_ASSERT(hadamard_dim == 0 || hadamard_dim == 8 || hadamard_dim == 16);
+    GGML_ASSERT(d_in > 0 && d_out > 0 && n_expert > 0 && (d_in % group_size) == 0);
+    GGML_ASSERT(codes->type == (q == 2 ? GGML_TYPE_I8 : GGML_TYPE_I16));
+    GGML_ASSERT(codes->ne[0] == d_in / 8 && codes->ne[3] == 1);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && scales->ne[2] == n_expert && scales->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] > 0 && x->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == x->ne[2] && ids->ne[0] % x->ne[1] == 0);
+    GGML_ASSERT((l1 == NULL) == (l2 == NULL));
+    int32_t rank = 0;
+    if (l1 != NULL) {
+        GGML_ASSERT(l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16);
+        GGML_ASSERT(l1->ne[0] > 0 && l1->ne[0] <= INT32_MAX);
+        rank = (int32_t) l1->ne[0];
+        GGML_ASSERT(l1->ne[1] == d_out && l1->ne[2] == n_expert && l1->ne[3] == 1);
+        GGML_ASSERT(l2->ne[0] == d_in && l2->ne[1] == rank && l2->ne[2] == n_expert && l2->ne[3] == 1);
+    }
+
+    const int64_t ne[4] = { d_out, ids->ne[0], x->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    result->op     = GGML_OP_NESTQUANT_E8_MUL_MAT_ID;
+    result->src[0] = codes;
+    result->src[1] = scales;
+    result->src[2] = x;
+    result->src[3] = ids;
+    result->src[4] = l1;
+    result->src[5] = l2;
+    const int32_t params[4] = { q, group_size, rank, hadamard_dim };
+    memcpy(result->op_params, params, sizeof(params));
+    return result;
+}
+
+// ggml_flute_lut_mul_mat
+
+struct ggml_tensor * ggml_flute_lut_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * vec_lut,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * l1,
+        struct ggml_tensor  * l2,
+        int32_t               bits,
+        int32_t               group_size) {
+    GGML_ASSERT(bits == 2 || bits == 4);
+    const int64_t vals_per_byte = 8 / bits;
+    const int64_t d_in  = x->ne[0];
+    const int64_t d_out = packed->ne[1];
+    GGML_ASSERT(group_size > 0 && (group_size % 4) == 0);
+    GGML_ASSERT(d_in > 0 && d_out > 0 && (d_in % group_size) == 0);
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == d_in / vals_per_byte && packed->ne[2] == 1 && packed->ne[3] == 1);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && scales->ne[2] == 1 && scales->ne[3] == 1);
+    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte && vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT((l1 == NULL) == (l2 == NULL));
+    int32_t rank = 0;
+    if (l1 != NULL) {
+        GGML_ASSERT(l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16);
+        GGML_ASSERT(l1->ne[0] > 0 && l1->ne[0] <= INT32_MAX);
+        rank = (int32_t) l1->ne[0];
+        GGML_ASSERT(l1->ne[1] == d_out && l1->ne[2] == 1 && l1->ne[3] == 1);
+        GGML_ASSERT(l2->ne[0] == d_in && l2->ne[1] == rank && l2->ne[2] == 1 && l2->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, x->ne[1]);
+    result->op     = GGML_OP_FLUTE_LUT_MUL_MAT;
+    result->src[0] = packed;
+    result->src[1] = scales;
+    result->src[2] = vec_lut;
+    result->src[3] = x;
+    result->src[4] = l1;
+    result->src[5] = l2;
+    const int32_t params[3] = { bits, group_size, rank };
+    memcpy(result->op_params, params, sizeof(params));
+    return result;
+}
+
+// ggml_flute_lut_mul_mat_id
+
+struct ggml_tensor * ggml_flute_lut_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * vec_lut,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * l1,
+        struct ggml_tensor  * l2,
+        int32_t               bits,
+        int32_t               group_size) {
+    GGML_ASSERT(bits == 2 || bits == 4);
+    const int64_t vals_per_byte = 8 / bits;
+    const int64_t d_in     = x->ne[0];
+    const int64_t d_out    = packed->ne[1];
+    const int64_t n_expert = packed->ne[2];
+    GGML_ASSERT(group_size > 0 && (group_size % 4) == 0);
+    GGML_ASSERT(d_in > 0 && d_out > 0 && n_expert > 0 && (d_in % group_size) == 0);
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == d_in / vals_per_byte && packed->ne[3] == 1);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && scales->ne[2] == n_expert && scales->ne[3] == 1);
+    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte && vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] > 0 && x->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == x->ne[2] && ids->ne[0] % x->ne[1] == 0);
+    GGML_ASSERT((l1 == NULL) == (l2 == NULL));
+    int32_t rank = 0;
+    if (l1 != NULL) {
+        GGML_ASSERT(l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16);
+        GGML_ASSERT(l1->ne[0] > 0 && l1->ne[0] <= INT32_MAX);
+        rank = (int32_t) l1->ne[0];
+        GGML_ASSERT(l1->ne[1] == d_out && l1->ne[2] == n_expert && l1->ne[3] == 1);
+        GGML_ASSERT(l2->ne[0] == d_in && l2->ne[1] == rank && l2->ne[2] == n_expert && l2->ne[3] == 1);
+    }
+
+    const int64_t ne[4] = { d_out, ids->ne[0], x->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    result->op     = GGML_OP_FLUTE_LUT_MUL_MAT_ID;
+    result->src[0] = packed;
+    result->src[1] = scales;
+    result->src[2] = vec_lut;
+    result->src[3] = x;
+    result->src[4] = ids;
+    result->src[5] = l1;
+    result->src[6] = l2;
+    const int32_t params[3] = { bits, group_size, rank };
+    memcpy(result->op_params, params, sizeof(params));
+    return result;
+}
+
+// ggml_qtip_mul_mat
+
+struct ggml_tensor * ggml_qtip_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed_bits,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * init_states,
+        struct ggml_tensor  * codebook,
+        struct ggml_tensor  * x,
+        int32_t               d_in,
+        int32_t               L,
+        int32_t               R,
+        int32_t               group_size) {
+    const int64_t d_out = packed_bits->ne[1];
+    GGML_ASSERT(d_in > 0 && d_out > 0 && R >= 1 && R <= 4 && L >= R && L <= 12);
+    GGML_ASSERT(group_size > 0 && (d_in % group_size) == 0);
+    const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
+    const int64_t n_groups  = (int64_t) d_in / group_size;
+    const int64_t cb_size   = (int64_t) 1 << L;
+    GGML_ASSERT(packed_bits->type == GGML_TYPE_I8 && packed_bits->ne[0] == row_bytes && packed_bits->ne[2] == 1 && packed_bits->ne[3] == 1);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == n_groups && scales->ne[1] == d_out && scales->ne[2] == 1 && scales->ne[3] == 1);
+    GGML_ASSERT(init_states->type == GGML_TYPE_I16 && init_states->ne[0] == n_groups && init_states->ne[1] == d_out && init_states->ne[2] == 1 && init_states->ne[3] == 1);
+    GGML_ASSERT(codebook->type == GGML_TYPE_F32 && codebook->ne[0] == cb_size && codebook->ne[1] == 1 && codebook->ne[2] == 1 && codebook->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[2] == 1 && x->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, x->ne[1]);
+    result->op     = GGML_OP_QTIP_MUL_MAT;
+    result->src[0] = packed_bits;
+    result->src[1] = scales;
+    result->src[2] = init_states;
+    result->src[3] = codebook;
+    result->src[4] = x;
+    const int32_t params[4] = { d_in, L, R, group_size };
+    memcpy(result->op_params, params, sizeof(params));
+    return result;
+}
+
+// ggml_qtip_mul_mat_id
+
+struct ggml_tensor * ggml_qtip_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed_bits,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * init_states,
+        struct ggml_tensor  * codebook,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        int32_t               d_in,
+        int32_t               L,
+        int32_t               R,
+        int32_t               group_size) {
+    const int64_t d_out    = packed_bits->ne[1];
+    const int64_t n_expert = packed_bits->ne[2];
+    GGML_ASSERT(d_in > 0 && d_out > 0 && n_expert > 0 && R >= 1 && R <= 4 && L >= R && L <= 12);
+    GGML_ASSERT(group_size > 0 && (d_in % group_size) == 0);
+    const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
+    const int64_t n_groups  = (int64_t) d_in / group_size;
+    const int64_t cb_size   = (int64_t) 1 << L;
+    GGML_ASSERT(packed_bits->type == GGML_TYPE_I8 && packed_bits->ne[0] == row_bytes && packed_bits->ne[3] == 1);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == n_groups && scales->ne[1] == d_out && scales->ne[2] == n_expert && scales->ne[3] == 1);
+    GGML_ASSERT(init_states->type == GGML_TYPE_I16 && init_states->ne[0] == n_groups && init_states->ne[1] == d_out && init_states->ne[2] == n_expert && init_states->ne[3] == 1);
+    GGML_ASSERT(codebook->type == GGML_TYPE_F32 && codebook->ne[0] == cb_size && codebook->ne[1] == 1 && codebook->ne[2] == 1 && codebook->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] > 0 && x->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == x->ne[2] && ids->ne[0] % x->ne[1] == 0);
+
+    const int64_t ne[4] = { d_out, ids->ne[0], x->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    result->op     = GGML_OP_QTIP_MUL_MAT_ID;
+    result->src[0] = packed_bits;
+    result->src[1] = scales;
+    result->src[2] = init_states;
+    result->src[3] = codebook;
+    result->src[4] = x;
+    result->src[5] = ids;
+    const int32_t params[4] = { d_in, L, R, group_size };
+    memcpy(result->op_params, params, sizeof(params));
+    return result;
+}
+
+// ggml_dynaexq_override_id
+
+struct ggml_tensor * ggml_dynaexq_override_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * y_floor,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        const void          * op_params,
+        size_t                op_params_bytes,
+        bool                  inplace) {
+    GGML_ASSERT(y_floor != NULL && x != NULL && ids != NULL && op_params != NULL);
+    GGML_ASSERT(op_params_bytes > 0 && op_params_bytes <= GGML_MAX_OP_PARAMS);
+    GGML_ASSERT(y_floor->type == GGML_TYPE_F32 && y_floor->ne[0] > 0 && y_floor->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] > 0 && x->ne[1] > 0 && x->ne[2] == y_floor->ne[2] && x->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == y_floor->ne[1] && ids->ne[1] == y_floor->ne[2] &&
+                ids->ne[2] == 1 && ids->ne[3] == 1 && ids->ne[0] % x->ne[1] == 0);
+
+    struct ggml_tensor * result = inplace
+        ? ggml_view_tensor(ctx, y_floor)
+        : ggml_dup_tensor(ctx, y_floor);
+    result->op     = GGML_OP_DYNAEXQ_OVERRIDE_ID;
+    result->src[0] = y_floor;
+    result->src[1] = x;
+    result->src[2] = ids;
+    memset(result->op_params, 0, sizeof(result->op_params));
+    memcpy(result->op_params, op_params, op_params_bytes);
     return result;
 }
 
@@ -3621,6 +4044,22 @@ struct ggml_tensor * ggml_sign_ste(
         struct ggml_tensor  * a,
         float                 k) {
     return ggml_sign_ste_ex(ctx, a, k, 0.0f, 0u, 0.0f);
+}
+
+struct ggml_tensor * ggml_mxfp4_eden_ste(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int32_t               block_size,
+        uint32_t              seed,
+        bool                  use_hadamard) {
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+    ggml_set_op_params_i32(result, 0, (int32_t) GGML_UNARY_OP_MXFP4_EDEN_STE);
+    ggml_set_op_params_i32(result, 1, block_size <= 16 ? 16 : 32);
+    ggml_set_op_params_i32(result, 2, (int32_t) seed);
+    ggml_set_op_params_i32(result, 3, use_hadamard ? 1 : 0);
+    result->op     = GGML_OP_UNARY;
+    result->src[0] = a;
+    return result;
 }
 
 //ggml_trunc
@@ -7313,6 +7752,48 @@ struct ggml_tensor * ggml_cross_entropy_loss_back(
     return result;
 }
 
+struct ggml_tensor * ggml_topk_tail_kl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * topk_idx,
+        struct ggml_tensor  * topk_logp_t) {
+    GGML_ASSERT(logits->type == GGML_TYPE_F32);
+    GGML_ASSERT(topk_idx->type == GGML_TYPE_I32);
+    GGML_ASSERT(topk_logp_t->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(topk_idx, topk_logp_t));
+    GGML_ASSERT(logits->ne[1] == topk_idx->ne[1] && logits->ne[2] == 1 && logits->ne[3] == 1);
+    GGML_ASSERT(topk_idx->ne[2] == 1 && topk_idx->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    result->op     = GGML_OP_TOPK_TAIL_KL;
+    result->src[0] = logits;
+    result->src[1] = topk_idx;
+    result->src[2] = topk_logp_t;
+    return result;
+}
+
+struct ggml_tensor * ggml_topk_tail_kl_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * grad,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * topk_idx,
+        struct ggml_tensor  * topk_logp_t) {
+    GGML_ASSERT(ggml_is_scalar(grad) && grad->type == GGML_TYPE_F32);
+    GGML_ASSERT(logits->type == GGML_TYPE_F32);
+    GGML_ASSERT(topk_idx->type == GGML_TYPE_I32);
+    GGML_ASSERT(topk_logp_t->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(topk_idx, topk_logp_t));
+    GGML_ASSERT(logits->ne[1] == topk_idx->ne[1]);
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, logits);
+    result->op     = GGML_OP_TOPK_TAIL_KL_BACK;
+    result->src[0] = grad;
+    result->src[1] = logits;
+    result->src[2] = topk_idx;
+    result->src[3] = topk_logp_t;
+    return result;
+}
+
 // ggml_cross_entropy_loss_chunked
 
 struct ggml_tensor * ggml_cross_entropy_loss_chunked(
@@ -7456,6 +7937,25 @@ int ggml_opt_step_ex_state_layout(int rule, const int64_t ne[4], int block, enum
             n[1] = nb;
             return 2;
         }
+        case GGML_OPT_STEP_RULE_ADOPT:
+            n[0] = numel; n[1] = numel; return 2;
+        case GGML_OPT_STEP_RULE_APOLLO: {
+            const int64_t r = ggml_opt_apollo_eff_rank(R, C, block);
+            n[0] = L*r*C; n[1] = L*r*C;
+            return 2;
+        }
+        case GGML_OPT_STEP_RULE_DION:
+        case GGML_OPT_STEP_RULE_DION3: {
+            const int64_t r = ggml_opt_dion_eff_rank(R, C, block);
+            n[0] = numel; n[1] = L*C*r;
+            return 2;
+        }
+        case GGML_OPT_STEP_RULE_MARS_M:
+            n[0] = numel; n[1] = numel; n[2] = numel;
+            return 3;
+        case GGML_OPT_STEP_RULE_SCHEDULE_FREE:
+            n[0] = numel; n[1] = numel;
+            return 2;
     }
     return 0;
 }
@@ -8458,6 +8958,11 @@ static void ggml_compute_backward(
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, d, grad));   // d first: it is contiguous, grad may be a transposed view (src0 of a mul must be)
                     }
                 } break;
+                case GGML_UNARY_OP_MXFP4_EDEN_STE: {
+                    if (src0_needs_grads) {
+                        ggml_add_or_set(ctx, cgraph, isrc0, grad);
+                    }
+                } break;
                 case GGML_UNARY_OP_RELU: {
                     if (src0_needs_grads) {
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, ggml_step(ctx, src0), grad));
@@ -8523,6 +9028,15 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_cross_entropy_loss_back(ctx, grad, src0, src1));
             }
             GGML_ASSERT(!src1_needs_grads && "backward pass for labels not implemented");
+        } break;
+        case GGML_OP_TOPK_TAIL_KL: {
+            if (src0_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_topk_tail_kl_back(ctx, grad, src0, src1, src2));
+            }
+            GGML_ASSERT(!src1_needs_grads && !src2_needs_grads && "backward pass for topk_idx/topk_logp_t not needed");
+        } break;
+        case GGML_OP_LITTLEBIT_UNPACK: {
+            GGML_ASSERT(!src0_needs_grads && "packed 1-bit signs are frozen and not differentiable");
         } break;
         case GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED: {
             // src0 = hidden_states, src1 = lm_head_weight, src2 = labels (sparse int32)
@@ -9097,6 +9611,15 @@ void ggml_build_backward_expand(
             // sketch top-K: integer-output op, no inputs are differentiable
             case GGML_OP_SKETCH_TOPK:
                 ignore_src[0] = true;
+                ignore_src[1] = true;
+                ignore_src[2] = true;
+                break;
+
+            case GGML_OP_LITTLEBIT_UNPACK:
+                ignore_src[0] = true;
+                break;
+
+            case GGML_OP_TOPK_TAIL_KL:
                 ignore_src[1] = true;
                 ignore_src[2] = true;
                 break;

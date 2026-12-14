@@ -99,7 +99,8 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
-    for (uint32_t il = 0; il < hparams.n_layer; il++) {
+    const uint32_t n_lc = hparams.n_layer_cache();
+    for (uint32_t il = 0; il < n_lc; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
             continue;
@@ -119,7 +120,7 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            auto * dev = model.dev_layer(hparams.physical_layer(il));
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -135,7 +136,7 @@ llama_kv_cache::llama_kv_cache(
             // VRAM, lives in pinned host RAM (~120 GB on a typical
             // workstation), and per-token PCIe reads are ≤ a few GB until
             // we land sparse attention.
-            auto * dev = model.dev_layer(il);
+            auto * dev = model.dev_layer(hparams.physical_layer(il));
             if (dev) {
                 auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
                 if (host_buft) {
@@ -175,8 +176,9 @@ llama_kv_cache::llama_kv_cache(
         ggml_tensor * sk = nullptr;
         int d_sketch = 0;
         std::vector<ggml_tensor *> sk_stream;
-        if (model.layers[il].sketch_wk != nullptr) {
-            const ggml_tensor * wk = model.layers[il].sketch_wk;
+        const uint32_t pil = hparams.physical_layer(il);
+        if (model.layers[pil].sketch_wk != nullptr) {
+            const ggml_tensor * wk = model.layers[pil].sketch_wk;
             // sketch_wk is [n_embd_head_k, d_sketch, n_head_kv]; sk_n_embd_gqa = d_sketch * n_head_kv.
             d_sketch = (int) wk->ne[1];
             const uint32_t sk_n_embd_gqa = (uint32_t) (d_sketch * wk->ne[2]);
@@ -195,7 +197,7 @@ llama_kv_cache::llama_kv_cache(
     if (reuse) {
         LLAMA_LOG_DEBUG("%s: reusing layers:\n", __func__);
 
-        for (uint32_t il = 0; il < hparams.n_layer; il++) {
+        for (uint32_t il = 0; il < n_lc; il++) {
             const int32_t il_reuse = reuse(il);
 
             if (il_reuse < 0) {
@@ -1896,6 +1898,37 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
     }
 }
 
+void llama_kv_cache::set_input_inkling_rel(
+        ggml_tensor * rel_idx,
+        ggml_tensor * rel_valid,
+        const llama_ubatch * ubatch,
+        uint32_t rel_extent) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host(rel_idx->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(rel_valid->buffer));
+
+    int32_t * idx_data = (int32_t *) rel_idx->data;
+    float   * val_data = (float   *) rel_valid->data;
+
+    const int64_t n_kv     = rel_idx->ne[0];
+    const int64_t n_tokens = ubatch->n_tokens;
+    const int32_t ext      = (int32_t) rel_extent;
+
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        const llama_pos    q_pos  = ubatch->pos[i];
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+        for (int64_t j = 0; j < n_kv; ++j) {
+            int32_t dist = -1;
+            if (!cells.is_empty(j) && cells.seq_has(j, seq_id)) {
+                dist = (int32_t) (q_pos - cells.pos_get(j));
+            }
+            const bool ok = (dist >= 0 && dist < ext);
+            idx_data[i * n_kv + j] = ok ? dist : 0;
+            val_data[i * n_kv + j] = ok ? 1.0f : 0.0f;
+        }
+    }
+}
+
 size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
@@ -2735,4 +2768,8 @@ void llama_kv_cache_context::set_input_q4x_qsa(int32_t * blk_cells, int32_t * ce
 
 void llama_kv_cache_context::get_q4x_prev_tokens(const llama_ubatch * ubatch, int32_t n_prev, std::vector<int32_t> & out) const {
     kv->get_q4x_prev_tokens(ubatch, n_prev, out);
+}
+
+void llama_kv_cache_context::set_input_inkling_rel(ggml_tensor * rel_idx, ggml_tensor * rel_valid, const llama_ubatch * ubatch, uint32_t rel_extent) const {
+    kv->set_input_inkling_rel(rel_idx, rel_valid, ubatch, rel_extent);
 }

@@ -1,4 +1,5 @@
 #include "unary-ops.h"
+#include "../ggml-mxfp4-eden.h"
 
 static inline float op_abs(float x) {
     return fabsf(x);
@@ -377,6 +378,53 @@ void ggml_compute_forward_sign_ste(const ggml_compute_params * params, ggml_tens
 
 void ggml_compute_forward_trunc(const ggml_compute_params * params, ggml_tensor * dst) {
     unary_op<op_trunc>(params, dst);
+}
+
+void ggml_compute_forward_mxfp4_eden_ste(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ggml_are_same_shape(src0, dst));
+    const int B = ggml_get_op_params_i32(dst, 1) <= 16 ? 16 : 32;
+    const uint32_t seed = (uint32_t) ggml_get_op_params_i32(dst, 2);
+    const int use_had = ggml_get_op_params_i32(dst, 3);
+    const int64_t n = ggml_nelements(src0);
+    const int64_t nb = (n + B - 1) / B;
+    const int ith = params->ith, nth = params->nth;
+    const int64_t per = (nb + nth - 1) / nth;
+    const int64_t b0 = std::min(nb, per * ith);
+    const int64_t b1 = std::min(nb, per * (ith + 1));
+
+    float in_buf[32], out_buf[32];
+    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        const float * x = (const float *) src0->data;
+        float * y = (float *) dst->data;
+        for (int64_t b = b0; b < b1; ++b) {
+            const int64_t off = b * B;
+            const int cnt = (int) std::min<int64_t>(B, n - off);
+            ggml_mxfp4_eden_quant_block(x + off, y + off, cnt, B, seed, (uint64_t) b, use_had);
+        }
+    } else if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
+        const ggml_fp16_t * x = (const ggml_fp16_t *) src0->data;
+        ggml_fp16_t * y = (ggml_fp16_t *) dst->data;
+        for (int64_t b = b0; b < b1; ++b) {
+            const int64_t off = b * B;
+            const int cnt = (int) std::min<int64_t>(B, n - off);
+            for (int i = 0; i < cnt; ++i) in_buf[i] = type_conversion_table<ggml_fp16_t>::to_f32(x[off + i]);
+            ggml_mxfp4_eden_quant_block(in_buf, out_buf, cnt, B, seed, (uint64_t) b, use_had);
+            for (int i = 0; i < cnt; ++i) y[off + i] = type_conversion_table<ggml_fp16_t>::from_f32(out_buf[i]);
+        }
+    } else if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) {
+        const ggml_bf16_t * x = (const ggml_bf16_t *) src0->data;
+        ggml_bf16_t * y = (ggml_bf16_t *) dst->data;
+        for (int64_t b = b0; b < b1; ++b) {
+            const int64_t off = b * B;
+            const int cnt = (int) std::min<int64_t>(B, n - off);
+            for (int i = 0; i < cnt; ++i) in_buf[i] = type_conversion_table<ggml_bf16_t>::to_f32(x[off + i]);
+            ggml_mxfp4_eden_quant_block(in_buf, out_buf, cnt, B, seed, (uint64_t) b, use_had);
+            for (int i = 0; i < cnt; ++i) y[off + i] = type_conversion_table<ggml_bf16_t>::from_f32(out_buf[i]);
+        }
+    } else {
+        GGML_ABORT("ggml_compute_forward_mxfp4_eden_ste: unsupported tensor type");
+    }
 }
 
 void ggml_compute_forward_xielu(const ggml_compute_params * params, ggml_tensor * dst) {

@@ -66,6 +66,8 @@ json task_params::to_json(bool only_metrics) const {
             {"eos_ramp_strategy",            sampling.eos_ramp_strategy},
             {"eos_ramp_entropy_threshold",   sampling.eos_ramp_entropy_threshold},
             {"eos_ramp_entropy_smoothing",   sampling.eos_ramp_entropy_smoothing},
+            {"think_branch_penalty",      sampling.think_branch_penalty},
+            {"think_branch_markers",      sampling.think_branch_markers},
             {"mirostat",                  sampling.mirostat},
             {"mirostat_tau",              sampling.mirostat_tau},
             {"mirostat_eta",              sampling.mirostat_eta},
@@ -89,6 +91,7 @@ json task_params::to_json(bool only_metrics) const {
             {"speculative.ngram_size_n",  speculative.ngram_size_n},
             {"speculative.ngram_size_m",  speculative.ngram_size_m},
             {"speculative.ngram_m_hits",  speculative.ngram_min_hits},
+            {"spec_escalate.enabled",     spec_escalate.enabled},
             {"timings_per_token",         timings_per_token},
             {"post_sampling_probs",       post_sampling_probs},
             {"backend_sampling",          sampling.backend_sampling},
@@ -130,6 +133,8 @@ json task_params::to_json(bool only_metrics) const {
         {"eos_ramp_strategy",            sampling.eos_ramp_strategy},
         {"eos_ramp_entropy_threshold",   sampling.eos_ramp_entropy_threshold},
         {"eos_ramp_entropy_smoothing",   sampling.eos_ramp_entropy_smoothing},
+        {"think_branch_penalty",      sampling.think_branch_penalty},
+        {"think_branch_markers",      sampling.think_branch_markers},
         {"dry_sequence_breakers",     sampling.dry_sequence_breakers},
         {"mirostat",                  sampling.mirostat},
         {"mirostat_tau",              sampling.mirostat_tau},
@@ -160,6 +165,7 @@ json task_params::to_json(bool only_metrics) const {
         {"speculative.ngram_size_n",  speculative.ngram_size_n},
         {"speculative.ngram_size_m",  speculative.ngram_size_m},
         {"speculative.ngram_m_hits",  speculative.ngram_min_hits},
+        {"spec_escalate.enabled",     spec_escalate.enabled},
         {"timings_per_token",         timings_per_token},
         {"post_sampling_probs",       post_sampling_probs},
         {"backend_sampling",          sampling.backend_sampling},
@@ -208,6 +214,7 @@ task_params server_task::params_from_json_cmpl(
     task_params defaults;
     defaults.sampling      = params_base.sampling;
     defaults.speculative   = params_base.speculative;
+    defaults.spec_escalate = params_base.spec_escalate;
     defaults.n_keep        = params_base.n_keep;
     defaults.n_predict     = params_base.n_predict;
     defaults.n_cache_reuse = params_base.n_cache_reuse;
@@ -260,6 +267,7 @@ task_params server_task::params_from_json_cmpl(
     params.sampling.eos_ramp_strategy          = json_value(data, "eos_ramp_strategy",          defaults.sampling.eos_ramp_strategy);
     params.sampling.eos_ramp_entropy_threshold = json_value(data, "eos_ramp_entropy_threshold", defaults.sampling.eos_ramp_entropy_threshold);
     params.sampling.eos_ramp_entropy_smoothing = json_value(data, "eos_ramp_entropy_smoothing", defaults.sampling.eos_ramp_entropy_smoothing);
+    params.sampling.think_branch_penalty       = json_value(data, "think_branch_penalty",       defaults.sampling.think_branch_penalty);
     params.sampling.mirostat           = json_value(data, "mirostat",            defaults.sampling.mirostat);
     params.sampling.mirostat_tau       = json_value(data, "mirostat_tau",        defaults.sampling.mirostat_tau);
     params.sampling.mirostat_eta       = json_value(data, "mirostat_eta",        defaults.sampling.mirostat_eta);
@@ -288,6 +296,19 @@ task_params server_task::params_from_json_cmpl(
     params.speculative.ngram_size_n     = std::clamp((int) params.speculative.ngram_size_n, 1, 1024);
     params.speculative.ngram_size_m     = std::clamp((int) params.speculative.ngram_size_m, 1, 1024);
     params.speculative.ngram_min_hits   = std::clamp((int) params.speculative.ngram_min_hits, 1, 1024);
+
+    params.spec_escalate                = defaults.spec_escalate;
+    params.spec_escalate.enabled        = json_value(data, "spec_escalate",            defaults.spec_escalate.enabled);
+    params.spec_escalate.depth_min      = json_value(data, "spec_escalate.depth_min",  defaults.spec_escalate.depth_min);
+    params.spec_escalate.depth_max      = json_value(data, "spec_escalate.depth_max",  defaults.spec_escalate.depth_max);
+    params.spec_escalate.depth_init     = json_value(data, "spec_escalate.depth_init", defaults.spec_escalate.depth_init);
+    params.spec_escalate.branch         = json_value(data, "spec_escalate.branch",     defaults.spec_escalate.branch);
+    params.spec_escalate.max_nodes      = json_value(data, "spec_escalate.max_nodes",  defaults.spec_escalate.max_nodes);
+    params.spec_escalate.depth_min      = std::max<int32_t>(0, params.spec_escalate.depth_min);
+    params.spec_escalate.depth_max      = std::max<int32_t>(params.spec_escalate.depth_min, params.spec_escalate.depth_max);
+    params.spec_escalate.depth_init     = std::clamp<int32_t>(params.spec_escalate.depth_init, params.spec_escalate.depth_min, params.spec_escalate.depth_max);
+    params.spec_escalate.branch         = std::max<int32_t>(1, params.spec_escalate.branch);
+    params.spec_escalate.max_nodes      = std::max<int32_t>(1, params.spec_escalate.max_nodes);
 
     // Use OpenAI API logprobs only if n_probs wasn't provided
     if (data.contains("logprobs") && params.sampling.n_probs == defaults.sampling.n_probs){
@@ -325,6 +346,19 @@ task_params server_task::params_from_json_cmpl(
 
     if (params.sampling.dry_base < 1.0f) {
         params.sampling.dry_base = defaults.sampling.dry_base;
+    }
+
+    if (params.sampling.think_branch_penalty < 0.0f) {
+        throw std::runtime_error("Error: think_branch_penalty must be >= 0.0");
+    }
+
+    if (data.contains("think_branch_markers") && !data.at("think_branch_markers").is_null()) {
+        if (!data.at("think_branch_markers").is_array()) {
+            throw std::runtime_error("Error: think_branch_markers must be an array of strings");
+        }
+        params.sampling.think_branch_markers = json_value(data, "think_branch_markers", std::vector<std::string>());
+    } else {
+        params.sampling.think_branch_markers = defaults.sampling.think_branch_markers;
     }
 
     // sequence breakers for DRY
@@ -563,6 +597,10 @@ json result_timings::to_json() const {
         base["draft_n"] = draft_n;
         base["draft_n_accepted"] = draft_n_accepted;
         base["draft_n_skipped"] = draft_n_skipped;
+    }
+
+    if (!spec_escalate.is_null() && !spec_escalate.empty()) {
+        base["spec_escalate"] = spec_escalate;
     }
 
     return base;
@@ -1883,6 +1921,14 @@ json server_task_result_load_lora::to_json() {
         {"path",    path},
         {"scale",   scale},
     };
+}
+
+//
+// server_task_result_spec_verify_tree
+//
+
+json server_task_result_spec_verify_tree::to_json() {
+    return payload;
 }
 
 //

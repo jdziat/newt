@@ -69,6 +69,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_Q8_0:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_NF4:
             return MMQ_Q8_1_DS_LAYOUT_D4;  // no sum correction (INT8 values are direct, not nibble-8)
@@ -149,7 +150,7 @@ static int get_mmq_y_host(const int cc) {
 
 static constexpr __device__ int get_iter_k([[maybe_unused]] const ggml_type type) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
-    return type == GGML_TYPE_MXFP4 ? MMQ_ITER_K_MXFP4_FP4 : MMQ_ITER_K;
+    return (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4) ? MMQ_ITER_K_MXFP4_FP4 : MMQ_ITER_K;
 #else
     return MMQ_ITER_K;
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
@@ -200,6 +201,7 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_Q5_1:    return MMQ_DP4A_TXS_Q8_1;
         case GGML_TYPE_Q8_0:    return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_MXFP4:   return MMQ_DP4A_TXS_Q8_1;
+        case GGML_TYPE_NVFP4:   return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_NF4:     return MMQ_DP4A_TXS_Q8_0;  // INT8 layout (Q8_0-compatible)
         case GGML_TYPE_TQ3_0:   return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_PQ3_0:   return MMQ_DP4A_TXS_Q8_0;
@@ -246,6 +248,9 @@ static constexpr __host__ __device__ int mmq_get_mma_tile_x_k(ggml_type type) {
         case GGML_TYPE_Q8_0:    return MMQ_MMA_TILE_X_K_Q8_0;
         // tile sizes are the same for Q8_1 and FP4 for blackwell
         case GGML_TYPE_MXFP4:   return MMQ_MMA_TILE_X_K_Q8_1;
+        // Q3_K tile (84 ints) holds 16 float scales/row for non-Blackwell 16-elem INT8 MMA
+        // and strictly covers MMQ_MMA_TILE_X_K_FP4 (76 ints) for Blackwell native NVFP4 MMA.
+        case GGML_TYPE_NVFP4:   return MMQ_MMA_TILE_X_K_Q3_K;
         case GGML_TYPE_NF4:     return MMQ_MMA_TILE_X_K_Q8_0;  // QK=32 like Q4_0
         case GGML_TYPE_TQ3_0:   return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_PQ3_0:   return MMQ_MMA_TILE_X_K_Q8_0;
@@ -1238,6 +1243,138 @@ static __device__ __forceinline__ void load_tiles_mxfp4_fp4(const char * __restr
     }
 }
 
+#ifdef BLACKWELL_MMA_AVAILABLE
+static __device__ __forceinline__ uint32_t sanitize_ue4m3x4(uint32_t s) {
+    // Strip sign bits (UE4M3 is 7-bit unsigned) and clamp 0x7F (E4M3FN NaN) to 0x7E (448.0f)
+    // so padding reads beyond ncols_x (multiplied by zeroed y) never poison F32 accumulators with NaN.
+    s &= 0x7F7F7F7Fu;
+    const uint32_t is_nan = ((s + 0x01010101u) & 0x80808080u) >> 7;
+    return s - is_nan;
+}
+#endif // BLACKWELL_MMA_AVAILABLE
+
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_nvfp4(
+    const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int nwarps    = mmq_get_nwarps_device();
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2 * MMQ_TILE_NE_K);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_NVFP4, mmq_y);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    // MMQ_ITER_K = 256 elements = 4 block_nvfp4 blocks = 32 int32 of packed nibbles.
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR_NVFP4); // 32
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi  = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+    const int kbx  = txi / QI_NVFP4; // 0..3
+    const int kqsx = txi % QI_NVFP4; // 0..7
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nrows * nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + threadIdx.x / threads_per_row);
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+        const block_nvfp4 * bxi = (const block_nvfp4 *) x + kbx0 + i * stride + kbx;
+
+        const int aux_q4 = get_int_b4(bxi->qs, kqsx);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+
+        // NVFP4 packs consecutive pairs (low = even, high = odd): restore sequential order.
+        const int v0 = __byte_perm(v.x, v.y, 0x5140);
+        const int v1 = __byte_perm(v.x, v.y, 0x7362);
+        const int k0 = kbx * (2 * QI_NVFP4) + 2 * kqsx;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_qs[i * MMQ_MMA_TILE_X_K_Q3_K + k0 + 0] = v0;
+        x_qs[i * MMQ_MMA_TILE_X_K_Q3_K + k0 + 1] = v1;
+#else
+        x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0 + 0] = v0;
+        x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0 + 1] = v1;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+
+    // 16 UE4M3 scales per 256-element tile row (4 block_nvfp4 * 4 sub-blocks of 16).
+    constexpr int scales_per_tile_x_row = MMQ_ITER_K / QK_NVFP4_SUB; // 16
+    constexpr int rows_per_warp = warp_size / scales_per_tile_x_row;
+    const int ksc  = threadIdx.x % scales_per_tile_x_row; // 0..15
+    const int kbxd = ksc >> 2;                            // 0..3
+    const int sub  = ksc & 3;                             // 0..3
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / scales_per_tile_x_row;
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+        const block_nvfp4 * bxi = (const block_nvfp4 *) x + kbx0 + i * stride + kbxd;
+        const float scale = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]) * 0.5f;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i * MMQ_MMA_TILE_X_K_Q3_K + ksc] = scale;
+#else
+        x_df[i * (2 * MMQ_TILE_NE_K * 2 / QI8_0) + i / (QI8_0 / 4) + ksc] = scale;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
+#ifdef BLACKWELL_MMA_AVAILABLE
+template <int mmq_y, bool need_check>
+static __device__ __forceinline__ void load_tiles_nvfp4_fp4(const char * __restrict__ x,
+                                                            int * __restrict__ x_tile,
+                                                            const int kbx0,
+                                                            const int i_max,
+                                                            const int stride) {
+    constexpr int nwarps    = mmq_get_nwarps_device();
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    int *      x_qs = (int *) x_tile;
+    uint32_t * x_sc = (uint32_t *) (x_qs + 2 * MMQ_TILE_NE_K);
+
+    const int txi = threadIdx.x;
+
+    constexpr int iter_k          = get_iter_k(GGML_TYPE_NVFP4);
+    constexpr int blocks_per_row  = iter_k / QK_NVFP4;           // 8 blocks on Blackwell (512 elems)
+    constexpr int threads_per_row = blocks_per_row * 2;          // 2 threads per block (16B each)
+    constexpr int rows_per_warp   = warp_size / threads_per_row; // 2 rows per warp
+    const int     col_in_row      = txi % threads_per_row;
+    const int     kbx             = col_in_row >> 1;
+    const int     half            = col_in_row & 1;
+    const int     row_in_warp     = txi / threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += rows_per_warp * nwarps) {
+        int i = i0 + threadIdx.y * rows_per_warp + row_in_warp;
+
+        if constexpr (need_check) {
+            i = min(i, i_max);
+        }
+
+        const block_nvfp4 * bxi = (const block_nvfp4 *) x + kbx0 + i * stride + kbx;
+
+        // block_nvfp4::qs stores 64 sequential E2M1 elements (32 bytes = 8 int32) matching m16n8k64 directly.
+        memcpy(x_qs + i * MMQ_MMA_TILE_X_K_FP4 + kbx * 8 + half * 4, bxi->qs + half * 16, 16);
+
+        // Load all 4 UE4M3 microscales (1 uint32 per 64-element block) directly.
+        if (half == 0) {
+            uint32_t d_packed;
+            memcpy(&d_packed, bxi->d, sizeof(uint32_t));
+            x_sc[i * MMQ_MMA_TILE_X_K_FP4 + kbx] = sanitize_ue4m3x4(d_packed);
+        }
+    }
+}
+#endif // BLACKWELL_MMA_AVAILABLE
+
 template <int mmq_x, int mmq_y>
 static __device__ __forceinline__ void vec_dot_q8_0_q8_1_dp4a(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
@@ -1475,6 +1612,77 @@ static __device__ __forceinline__ void vec_dot_mxfp4_mxfp4_mma(const int * __res
                 for (int l = 0; l < tile_C::ne; ++l) {
                     sum[(j0 / tile_C::J + n) * tile_C::ne + l] += C.x[l];
                 }
+            }
+        }
+    }
+}
+
+template <int mmq_x, int mmq_y>
+static __device__ __forceinline__ void vec_dot_nvfp4_nvfp4_mma(const int * __restrict__ x,
+                                                               const int * __restrict__ y,
+                                                               float * __restrict__ sum,
+                                                               const int k00) {
+    typedef tile<16, 8, int>   tile_A;
+    typedef tile<8, 8, int>    tile_B;
+    typedef tile<16, 8, float> tile_C;
+
+    constexpr int granularity   = mmq_get_granularity_device(mmq_x);
+    constexpr int rows_per_warp = 2 * granularity;
+    constexpr int ntx           = rows_per_warp / tile_C::I;
+
+    y += (threadIdx.y % ntx) * (tile_C::J * MMQ_TILE_Y_FP4_K);
+
+    // Match layout from load_tiles_nvfp4_fp4 and quantize_mmq_nvfp4.
+    const int *      x_qs = (const int *) x;
+    const uint32_t * x_sc = (const uint32_t *) (x_qs + 2 * MMQ_TILE_NE_K);
+    const int *      y_qs = (const int *) y + 4;
+    const uint32_t * y_sc = (const uint32_t *) y;
+
+    // Each block_nvfp4 covers 64 FP4 elements = 8 int32 = QI_NVFP4 with 4 packed UE4M3 scales (1 uint32).
+    tile_A   A[ntx][MMQ_TILE_NE_K / QI_NVFP4];
+    uint32_t scaleA[ntx][MMQ_TILE_NE_K / QI_NVFP4];
+
+    const int i0   = (threadIdx.y / ntx) * rows_per_warp;
+    const int tidx = threadIdx.x / 4 + (threadIdx.x % 2) * 8;
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI_NVFP4) {
+            const int k0 = k00 + k01;
+
+            load_ldmatrix(A[n][k01 / QI_NVFP4],
+                          x_qs + (i0 + n * tile_A::I) * MMQ_MMA_TILE_X_K_FP4 + k0,
+                          MMQ_MMA_TILE_X_K_FP4);
+
+            scaleA[n][k01 / QI_NVFP4] =
+                *(x_sc + (i0 + n * tile_A::I + tidx) * MMQ_MMA_TILE_X_K_FP4 + k0 / QI_NVFP4);
+        }
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += ntx * tile_C::J) {
+        tile_C C[ntx];
+
+#pragma unroll
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI_NVFP4) {
+            tile_B   B;
+            uint32_t scaleB;
+
+            load_generic(B, y_qs + j0 * MMQ_TILE_Y_FP4_K + k01, MMQ_TILE_Y_FP4_K);
+            scaleB = y_sc[(j0 + threadIdx.x / 4) * MMQ_TILE_Y_FP4_K + k01 / QI_NVFP4];
+
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                mma_block_scaled_nvfp4(C[n], A[n][k01 / QI_NVFP4], B, scaleA[n][k01 / QI_NVFP4], scaleB);
+            }
+        }
+
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                sum[(j0 / tile_C::J + n) * tile_C::ne + l] += C[n].x[l];
             }
         }
     }
@@ -3669,6 +3877,19 @@ struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_MXFP4> {
 };
 
 template <int mmq_x, int mmq_y, bool need_check>
+struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_NVFP4> {
+    static constexpr int              vdr          = VDR_NVFP4_Q8_1_MMQ;
+#ifdef BLACKWELL_MMA_AVAILABLE
+    static constexpr load_tiles_mmq_t load_tiles   = load_tiles_nvfp4_fp4<mmq_y, need_check>;
+    static constexpr vec_dot_mmq_t    vec_dot_mma  = vec_dot_nvfp4_nvfp4_mma<mmq_x, mmq_y>;
+#else
+    static constexpr load_tiles_mmq_t load_tiles   = load_tiles_nvfp4<mmq_y, need_check>;
+    static constexpr vec_dot_mmq_t    vec_dot_mma  = vec_dot_q8_0_16_q8_1_mma<mmq_x, mmq_y>;
+#endif // BLACKWELL_MMA_AVAILABLE
+    static constexpr vec_dot_mmq_t    vec_dot_dp4a = vec_dot_q8_0_16_q8_1_dp4a<mmq_x, mmq_y>;
+};
+
+template <int mmq_x, int mmq_y, bool need_check>
 struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_NF4> {
     // NF4 table-converted INT8 values: no zero-point correction needed (D4, not DS4).
     // Uses Q8_0 vec_dot since data is already INT8 format.
@@ -3846,8 +4067,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
-    // FP4 tile stores 8 blocks
-    constexpr int ne_block = (type == GGML_TYPE_MXFP4) ? 8 * QK_MXFP4 : 4 * QK8_1;
+    // FP4 tile stores 256 values (8 MXFP4 blocks of 32 or 4 NVFP4 blocks of 64)
+    constexpr int ne_block = (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4) ? 8 * QK_MXFP4 : 4 * QK8_1;
 #else
     constexpr int ne_block = 4 * QK8_1;
 #endif  // defined(BLACKWELL_MMA_AVAILABLE)
@@ -4517,6 +4738,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q5_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_1);
 extern DECL_MMQ_CASE(GGML_TYPE_Q8_0);
 extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
+extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q3_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_K);

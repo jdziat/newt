@@ -374,7 +374,7 @@ class TestAdafactorBatched(unittest.TestCase):
 
 
 class TestTraining(unittest.TestCase):
-    LR = {"adamw": 3e-3, "adamw8bit": 3e-3, "adamw4bit": 3e-3, "lion": 3e-3, "adafactor": 3e-3, "muon": 3e-3, "normuon": 3e-3, "meqmuon": 3e-3, "resqadam": 3e-3}
+    LR = {"adamw": 3e-3, "adamw8bit": 3e-3, "adamw4bit": 3e-3, "lion": 3e-3, "lion8bit": 3e-3, "lion4bit": 3e-3, "adafactor": 3e-3, "muon": 3e-3, "normuon": 3e-3, "meqmuon": 3e-3, "resqadam": 3e-3}
 
     def test_every_optimizer_reduces_loss_and_moves_every_tensor(self):
         for rule in qo.LATENT_RULES:

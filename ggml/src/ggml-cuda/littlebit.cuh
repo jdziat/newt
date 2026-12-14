@@ -20,3 +20,6 @@ int64_t ggml_cuda_littlebit_launch_count();
 
 // Invalidate any cached repacked LittleBit weights (MXINT popcount w32 cache) belonging to a freed CUDA buffer.
 void ggml_cuda_littlebit_invalidate_buffer(int device, const void * base, size_t size);
+
+// GGML_OP_LITTLEBIT_UNPACK: unpack packed 1-bit sign matrix I8 [ceil(r/8), rows] -> F32 [r, rows] (+1/-1).
+void ggml_cuda_op_littlebit_unpack(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

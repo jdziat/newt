@@ -51,10 +51,26 @@ inline void store_x(const step_ctx & c, int64_t i, float v) {
 void run_elementwise(const step_ctx & c, int64_t i0, int64_t i1) {
     const float lr = c.pars[GGML_OPT_STEP_PAR_LR], wd = c.pars[GGML_OPT_STEP_PAR_WD];
     const float b1 = c.pars[GGML_OPT_STEP_PAR_BETA1], b2 = c.pars[GGML_OPT_STEP_PAR_BETA2];
-    const float keep = 1.0f - lr*wd;
+    const bool cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    if (c.rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE && c.pars[GGML_OPT_STEP_PAR_SF_MODE] != 0.0f) {
+        const float sf_mode = c.pars[GGML_OPT_STEP_PAR_SF_MODE];
+        const float sf_beta = c.pars[GGML_OPT_STEP_PAR_SF_BETA] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_SF_BETA] : (b1 > 0.0f ? b1 : 0.9f);
+        const float * z = c.st_f[0];
+        for (int64_t i = i0; i < i1; ++i) {
+            const float w = load_x(c, i);
+            const float w_new = sf_mode > 0.0f ? (w - (1.0f - sf_beta) * z[i]) / sf_beta : (1.0f - sf_beta) * z[i] + sf_beta * w;
+            store_x(c, i, w_new);
+        }
+        return;
+    }
     for (int64_t i = i0; i < i1; ++i) {
         const float g = c.g[i];
-        if (!std::isfinite(g)) continue;
+        if (!std::isfinite(g)) {
+            if (c.rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE && (c.step == 0u || c.step == 1u)) {
+                c.st_f[0][i] = load_x(c, i);
+            }
+            continue;
+        }
         float x = load_x(c, i);
         switch (c.rule) {
             case GGML_OPT_STEP_RULE_ADAMW: {
@@ -63,19 +79,74 @@ void run_elementwise(const step_ctx & c, int64_t i0, int64_t i1) {
                 v[i] = v[i]*b2 + g*g*(1.0f - b2);
                 const float mh = m[i]*c.pars[GGML_OPT_STEP_PAR_BETA1H];
                 const float vh = sqrtf(v[i]*c.pars[GGML_OPT_STEP_PAR_BETA2H]) + c.pars[GGML_OPT_STEP_PAR_EPS];
-                x = x*keep - lr*mh/vh;
+                const float u  = mh/vh;
+                x = ggml_opt_apply_update(x, lr, wd, cwd, u, lr*u);
             } break;
             case GGML_OPT_STEP_RULE_SGDM: {
                 float * buf = c.st_f[0];
                 buf[i] = c.pars[GGML_OPT_STEP_PAR_MOMENTUM]*buf[i] + g;
-                x = x*keep - lr*buf[i];
+                x = ggml_opt_apply_update(x, lr, wd, cwd, buf[i], lr*buf[i]);
             } break;
             case GGML_OPT_STEP_RULE_LION: {
                 float * m = c.st_f[0];
                 const float cc = m[i]*b1 + g*(1.0f - b1);
                 const float s  = cc > 0.0f ? 1.0f : (cc < 0.0f ? -1.0f : 0.0f);
-                x = x*keep - lr*s;
+                x = ggml_opt_apply_update(x, lr, wd, cwd, s, lr*s);
                 m[i] = m[i]*b2 + g*(1.0f - b2);
+            } break;
+            case GGML_OPT_STEP_RULE_ADOPT: {
+                float * m = c.st_f[0]; float * v = c.st_f[1];
+                const float eps = c.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_EPS] : 1e-6f;
+                const uint32_t t = c.step > 0u ? c.step : 1u;
+                const float clip = powf((float) t, 0.25f);
+                if (t == 1u) {
+                    v[i] = g*g;
+                    const float denom = std::max(sqrtf(v[i]), eps);
+                    const float gn = std::max(-clip, std::min(clip, g / denom));
+                    m[i] = (1.0f - b1)*gn;
+                } else {
+                    const float denom = std::max(sqrtf(v[i]), eps);
+                    const float gn = std::max(-clip, std::min(clip, g / denom));
+                    m[i] = b1*m[i] + (1.0f - b1)*gn;
+                    v[i] = b2*v[i] + (1.0f - b2)*g*g;
+                }
+                const float u_adopt = m[i] * c.pars[GGML_OPT_STEP_PAR_BETA1H];
+                x = ggml_opt_apply_update(x, lr, wd, cwd, u_adopt, lr*u_adopt);
+            } break;
+            case GGML_OPT_STEP_RULE_MARS_M: {
+                float * m = c.st_f[0]; float * v = c.st_f[1]; float * gp = c.st_f[2];
+                const float eps = c.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+                const float gamma = c.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] : 0.025f;
+                const uint32_t t = c.step > 0u ? c.step : 1u;
+                float ct = g;
+                if (t > 1u) {
+                    const float vr = gamma * (b1 / std::max(1.0f - b1, 1e-6f));
+                    const float lim = 4.0f * std::max(fabsf(g), fabsf(gp[i])) + 1e-6f;
+                    const float corr = std::max(-lim, std::min(lim, vr * (g - gp[i])));
+                    ct = g + corr;
+                }
+                gp[i] = g;
+                m[i] = m[i]*b1 + ct*(1.0f - b1);
+                v[i] = v[i]*b2 + ct*ct*(1.0f - b2);
+                const float mh = m[i]*c.pars[GGML_OPT_STEP_PAR_BETA1H];
+                const float vh = sqrtf(v[i]*c.pars[GGML_OPT_STEP_PAR_BETA2H]) + eps;
+                const float u  = mh/vh;
+                x = ggml_opt_apply_update(x, lr, wd, cwd, u, lr*u);
+            } break;
+            case GGML_OPT_STEP_RULE_SCHEDULE_FREE: {
+                float * z = c.st_f[0]; float * v = c.st_f[1];
+                const float eps = c.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+                const float sf_beta = c.pars[GGML_OPT_STEP_PAR_SF_BETA] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_SF_BETA] : (b1 > 0.0f ? b1 : 0.9f);
+                const uint32_t t = c.step > 0u ? c.step : 1u;
+                const float ck = 1.0f / (float) t;
+                v[i] = v[i]*b2 + g*g*(1.0f - b2);
+                const float denom = sqrtf(v[i]*c.pars[GGML_OPT_STEP_PAR_BETA2H]) + eps;
+                const float u = g / denom;
+                const float z_prev = (t == 1u) ? x : z[i];
+                const float wd_term = cwd ? ((wd > 0.0f && u * x >= 0.0f) ? (lr * wd * x) : 0.0f) : (lr * wd * x);
+                const float step_u = lr * u + wd_term;
+                z[i] = z_prev - step_u;
+                x = (1.0f - ck) * x + ck * z_prev - (1.0f - sf_beta * (1.0f - ck)) * step_u;
             } break;
             default: GGML_ABORT("opt_step_ex: not an elementwise rule");
         }
@@ -87,7 +158,10 @@ void run_elementwise_cautious(const step_ctx & c, int64_t n, int64_t b0, int64_t
     const float lr = c.pars[GGML_OPT_STEP_PAR_LR], wd = c.pars[GGML_OPT_STEP_PAR_WD];
     const float b1 = c.pars[GGML_OPT_STEP_PAR_BETA1], b2 = c.pars[GGML_OPT_STEP_PAR_BETA2];
     const float eps = c.pars[GGML_OPT_STEP_PAR_EPS];
-    const float keep = 1.0f - lr*wd;
+    const bool cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    const float sf_beta = c.pars[GGML_OPT_STEP_PAR_SF_BETA] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_SF_BETA] : (b1 > 0.0f ? b1 : 0.9f);
+    const uint32_t t_step = c.step > 0u ? c.step : 1u;
+    const float ck = 1.0f / (float) t_step;
     float upd[256], gv[256];
     bool fin[256];
     for (int64_t b = b0; b < b1_; ++b) {
@@ -121,6 +195,46 @@ void run_elementwise_cautious(const step_ctx & c, int64_t n, int64_t b0, int64_t
                         u = cc > 0.0f ? 1.0f : (cc < 0.0f ? -1.0f : 0.0f);
                         m[i] = m[i]*b2 + g*(1.0f - b2);
                     } break;
+                    case GGML_OPT_STEP_RULE_ADOPT: {
+                        float * m = c.st_f[0]; float * v = c.st_f[1];
+                        const float aeps = eps > 0.0f ? eps : 1e-6f;
+                        const float clip = powf((float) t_step, 0.25f);
+                        if (t_step == 1u) {
+                            v[i] = g*g;
+                            const float denom = std::max(sqrtf(v[i]), aeps);
+                            m[i] = (1.0f - b1)*std::max(-clip, std::min(clip, g / denom));
+                        } else {
+                            const float denom = std::max(sqrtf(v[i]), aeps);
+                            const float gn = std::max(-clip, std::min(clip, g / denom));
+                            m[i] = b1*m[i] + (1.0f - b1)*gn;
+                            v[i] = b2*v[i] + (1.0f - b2)*g*g;
+                        }
+                        u = m[i] * c.pars[GGML_OPT_STEP_PAR_BETA1H];
+                    } break;
+                    case GGML_OPT_STEP_RULE_MARS_M: {
+                        float * m = c.st_f[0]; float * v = c.st_f[1]; float * gp = c.st_f[2];
+                        const float meps = eps > 0.0f ? eps : 1e-8f;
+                        const float gamma = c.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] : 0.025f;
+                        float ct = g;
+                        if (t_step > 1u) {
+                            const float vr = gamma * (b1 / std::max(1.0f - b1, 1e-6f));
+                            const float lim = 4.0f * std::max(fabsf(g), fabsf(gp[i])) + 1e-6f;
+                            const float corr = std::max(-lim, std::min(lim, vr * (g - gp[i])));
+                            ct = g + corr;
+                        }
+                        gp[i] = g;
+                        m[i] = m[i]*b1 + ct*(1.0f - b1);
+                        v[i] = v[i]*b2 + ct*ct*(1.0f - b2);
+                        const float mh = m[i]*c.pars[GGML_OPT_STEP_PAR_BETA1H];
+                        const float vh = sqrtf(v[i]*c.pars[GGML_OPT_STEP_PAR_BETA2H]) + meps;
+                        u = mh/vh;
+                    } break;
+                    case GGML_OPT_STEP_RULE_SCHEDULE_FREE: {
+                        float * v = c.st_f[1];
+                        const float seps = eps > 0.0f ? eps : 1e-8f;
+                        v[i] = v[i]*b2 + g*g*(1.0f - b2);
+                        u = g / (sqrtf(v[i]*c.pars[GGML_OPT_STEP_PAR_BETA2H]) + seps);
+                    } break;
                     default: GGML_ABORT("opt_step_ex: not an elementwise rule");
                 }
             }
@@ -129,10 +243,25 @@ void run_elementwise_cautious(const step_ctx & c, int64_t n, int64_t b0, int64_t
         }
         const float c_scale = 1.0f / std::max(msum / (float) cnt, 1e-8f);
         for (int j = 0; j < cnt; ++j) {
-            if (!fin[j]) continue;
             const int64_t i = lo + j;
+            if (!fin[j]) {
+                if (c.rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE && t_step == 1u) {
+                    c.st_f[0][i] = load_x(c, i);
+                }
+                continue;
+            }
             const float u = (upd[j] * gv[j] > 0.0f) ? upd[j] * c_scale : 0.0f;
-            store_x(c, i, load_x(c, i)*keep - lr*u);
+            if (c.rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE) {
+                float * z = c.st_f[0];
+                const float y = load_x(c, i);
+                const float z_prev = (t_step == 1u) ? y : z[i];
+                const float wd_term = cwd ? ((wd > 0.0f && u * y >= 0.0f) ? (lr * wd * y) : 0.0f) : (lr * wd * y);
+                const float step_u = lr * u + wd_term;
+                z[i] = z_prev - step_u;
+                store_x(c, i, (1.0f - ck) * y + ck * z_prev - (1.0f - sf_beta * (1.0f - ck)) * step_u);
+            } else {
+                store_x(c, i, ggml_opt_apply_update(load_x(c, i), lr, wd, cwd, u, lr*u));
+            }
         }
     }
 }
@@ -143,7 +272,7 @@ void run_adafactor(const step_ctx & c, int64_t C, int64_t R, int64_t L) {
     // the BETA2 slot of an Adafactor vector is the decay exponent c (adafactor.decay, 0 = 0.8), not Adam's beta2
     const float decay = c.pars[GGML_OPT_STEP_PAR_BETA2] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_BETA2] : 0.8f;
     const float beta = 1.0f - powf(c.pars[GGML_OPT_STEP_PAR_STEP_F], -decay);
-    const float keep = 1.0f - lr*wd;
+    const bool  cwd  = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
     for (int64_t l = 0; l < L; ++l) {
         const float * g = c.g + l*R*C;
         float * row = c.st_f[0] + l*R;
@@ -184,7 +313,8 @@ void run_adafactor(const step_ctx & c, int64_t C, int64_t R, int64_t L) {
                 const int64_t i = l*R*C + r*C + cc;
                 const float v = row[r]*(col[cc]/rmean);
                 const float u = G(r, cc)/sqrtf(std::max(v, 1e-30f));
-                store_x(c, i, load_x(c, i)*keep - lr*u*scale);
+                const float u_sc = u * scale;
+                store_x(c, i, ggml_opt_apply_update(load_x(c, i), lr, wd, cwd, u_sc, lr*u_sc));
             }
         }
     }
@@ -195,7 +325,7 @@ void run_adamw8(const step_ctx & c, int64_t n, int64_t b0, int64_t b1_) {
     const float be1 = c.pars[GGML_OPT_STEP_PAR_BETA1], be2 = c.pars[GGML_OPT_STEP_PAR_BETA2];
     const float eps = c.pars[GGML_OPT_STEP_PAR_EPS];
     const bool cautious = c.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
-    const float keep = 1.0f - lr*wd;
+    const bool cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
     const int B = c.block;
     int8_t * mq = c.st_i[0]; float * ms = c.st_f[1]; uint8_t * vq = (uint8_t *) c.st_i[2]; float * vs = c.st_f[3];
     std::vector<float> m(B), v(B), gv(B), upd(B);
@@ -228,7 +358,7 @@ void run_adamw8(const step_ctx & c, int64_t n, int64_t b0, int64_t b1_) {
         for (int64_t i = lo; i < hi; ++i) {
             const int j = (int) (i - lo);
             const float u = cautious ? ((upd[j] * gv[j] > 0.0f) ? upd[j] * c_scale : 0.0f) : upd[j];
-            store_x(c, i, load_x(c, i)*keep - lr*u);
+            store_x(c, i, ggml_opt_apply_update(load_x(c, i), lr, wd, cwd, u, lr*u));
         }
         ms[b] = am; vs[b] = av;
         for (int64_t i = hi; i < lo + B; ++i) { mq[i] = 0; vq[i] = 0; }   // padding codes
@@ -243,7 +373,7 @@ void run_adamw4(const step_ctx & c, int64_t n, int64_t b0, int64_t b1_) {
     const float b1h = c.pars[GGML_OPT_STEP_PAR_BETA1H], b2h = c.pars[GGML_OPT_STEP_PAR_BETA2H];
     const float inv_sqrt_bc2 = sqrtf(b2h);
     const bool cautious = c.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
-    const float keep = 1.0f - lr*wd;
+    const bool cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
     const int B = c.block;
     uint8_t * mq4 = (uint8_t *) c.st_i[0]; float * ms = c.st_f[1];
     uint8_t * vq4 = (uint8_t *) c.st_i[2]; float * vs = c.st_f[3];
@@ -283,7 +413,7 @@ void run_adamw4(const step_ctx & c, int64_t n, int64_t b0, int64_t b1_) {
         for (int j = 0; j < cnt; ++j) {
             const int64_t i = lo + j;
             const float u = cautious ? ((upd[j] * gv[j] > 0.0f) ? upd[j] * c_scale : 0.0f) : upd[j];
-            store_x(c, i, load_x(c, i)*keep - lr*u);
+            store_x(c, i, ggml_opt_apply_update(load_x(c, i), lr, wd, cwd, u, lr*u));
         }
         for (int j = 0; j < B; j += 2) {
             const int64_t byte_idx = (lo + j) >> 1;
@@ -298,7 +428,7 @@ void run_lion8(const step_ctx & c, int64_t n, int64_t b0, int64_t b1_) {
     const float lr = c.pars[GGML_OPT_STEP_PAR_LR], wd = c.pars[GGML_OPT_STEP_PAR_WD];
     const float be1 = c.pars[GGML_OPT_STEP_PAR_BETA1], be2 = c.pars[GGML_OPT_STEP_PAR_BETA2];
     const bool cautious = c.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
-    const float keep = 1.0f - lr*wd;
+    const bool cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
     const int B = c.block;
     int8_t * mq = c.st_i[0]; float * ms = c.st_f[1];
     std::vector<float> m(B), gv(B), upd(B);
@@ -323,7 +453,7 @@ void run_lion8(const step_ctx & c, int64_t n, int64_t b0, int64_t b1_) {
             const int64_t i = lo + j;
             mq[i] = (int8_t) ggml_opt_q8_encode(m[j], am, 127.0f, true, ggml_opt_sr_rand(c.seed, c.salt, c.step, 1, c.off + i));
             const float u = cautious ? ((upd[j] * gv[j] > 0.0f) ? upd[j] * c_scale : 0.0f) : upd[j];
-            store_x(c, i, load_x(c, i)*keep - lr*u);
+            store_x(c, i, ggml_opt_apply_update(load_x(c, i), lr, wd, cwd, u, lr*u));
         }
         ms[b] = am;
         for (int64_t i = hi; i < lo + B; ++i) mq[i] = 0;
@@ -334,7 +464,7 @@ void run_lion4(const step_ctx & c, int64_t n, int64_t b0, int64_t b1_) {
     const float lr = c.pars[GGML_OPT_STEP_PAR_LR], wd = c.pars[GGML_OPT_STEP_PAR_WD];
     const float be1 = c.pars[GGML_OPT_STEP_PAR_BETA1], be2 = c.pars[GGML_OPT_STEP_PAR_BETA2];
     const bool cautious = c.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
-    const float keep = 1.0f - lr*wd;
+    const bool cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
     const int B = c.block;
     uint8_t * mq4 = (uint8_t *) c.st_i[0]; float * ms = c.st_f[1];
     std::vector<float> m(B), gv(B), upd(B);
@@ -363,7 +493,7 @@ void run_lion4(const step_ctx & c, int64_t n, int64_t b0, int64_t b1_) {
         for (int j = 0; j < cnt; ++j) {
             const int64_t i = lo + j;
             const float u = cautious ? ((upd[j] * gv[j] > 0.0f) ? upd[j] * c_scale : 0.0f) : upd[j];
-            store_x(c, i, load_x(c, i)*keep - lr*u);
+            store_x(c, i, ggml_opt_apply_update(load_x(c, i), lr, wd, cwd, u, lr*u));
         }
         for (int j = 0; j < B; j += 2) {
             const int64_t byte_idx = (lo + j) >> 1;
@@ -381,8 +511,8 @@ struct mat_ws {
     float * Y; float * Yn; float * A; float * B; float * rr; float * cc;
 };
 
-// the Newton-Schulz iteration on Y [m, n] (m <= n) in place (Y is swapped with Yn: returns the buffer that holds the result)
-float * ns5(const ggml_compute_params * params, mat_ws & w, int64_t m, int64_t n, int64_t i0, int64_t i1) {
+// the Newton-Schulz / Polar Express iteration on Y [m, n] (m <= n) in place (Y is swapped with Yn: returns the buffer that holds the result)
+float * ns5(const ggml_compute_params * params, mat_ws & w, int64_t m, int64_t n, int64_t i0, int64_t i1, bool polar_express) {
     float * Y = w.Y; float * Yn = w.Yn;
     // Frobenius normalisation, the same double sum on every thread
     double ss = 0;
@@ -392,18 +522,20 @@ float * ns5(const ggml_compute_params * params, mat_ws & w, int64_t m, int64_t n
     for (int64_t i = i0; i < i1; ++i) for (int64_t j = 0; j < n; ++j) Y[i*n + j] *= inv;
     ggml_barrier(params->threadpool);
     for (int it = 0; it < GGML_OPT_NS_STEPS; ++it) {
+        float ak, bk, ck;
+        ggml_opt_ns_step_coeffs(it, polar_express, &ak, &bk, &ck);
         for (int64_t i = i0; i < i1; ++i) for (int64_t j = 0; j < m; ++j) ggml_vec_dot_f32((int) n, &w.A[i*m + j], 0, Y + i*n, 0, Y + j*n, 0, 1);
         ggml_barrier(params->threadpool);
         for (int64_t i = i0; i < i1; ++i) {
             for (int64_t j = 0; j < m; ++j) {
                 float a2; ggml_vec_dot_f32((int) m, &a2, 0, w.A + i*m, 0, w.A + j*m, 0, 1);   // A is symmetric: row j == column j
-                w.B[i*m + j] = GGML_OPT_NS_B*w.A[i*m + j] + GGML_OPT_NS_C*a2;
+                w.B[i*m + j] = bk*w.A[i*m + j] + ck*a2;
             }
         }
         ggml_barrier(params->threadpool);
         for (int64_t i = i0; i < i1; ++i) {
             float * out = Yn + i*n;
-            for (int64_t j = 0; j < n; ++j) out[j] = GGML_OPT_NS_A*Y[i*n + j];
+            for (int64_t j = 0; j < n; ++j) out[j] = ak*Y[i*n + j];
             for (int64_t k = 0; k < m; ++k) ggml_vec_mad_f32((int) n, out, Y + k*n, w.B[i*m + k]);
         }
         ggml_barrier(params->threadpool);
@@ -427,7 +559,8 @@ void run_matrix(const step_ctx & c, const ggml_compute_params * params, int64_t 
     const float lr = c.pars[GGML_OPT_STEP_PAR_LR], wd = c.pars[GGML_OPT_STEP_PAR_WD];
     const float b1 = c.pars[GGML_OPT_STEP_PAR_BETA1], b2 = c.pars[GGML_OPT_STEP_PAR_BETA2];
     const float eps = c.pars[GGML_OPT_STEP_PAR_EPS], rho = c.pars[GGML_OPT_STEP_PAR_RHO];
-    const float keep = 1.0f - lr*wd;
+    const bool cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    const bool polar_express = c.pars[GGML_OPT_STEP_PAR_POLAR_EXPRESS] != 0.0f;
     const bool meq = c.rule == GGML_OPT_STEP_RULE_MEQMUON;
     const bool tall = R > C;                     // NS5 works on the thin side: Y is C x R then
     const int64_t m = std::min(R, C), n = std::max(R, C);
@@ -450,7 +583,7 @@ void run_matrix(const step_ctx & c, const ggml_compute_params * params, int64_t 
             }
         }
         ggml_barrier(params->threadpool);
-        const float * O = ns5(params, w, m, n, m0, m1);   // O is [m, n]; the matrix element (r, cc) is O[tall ? cc*R + r : r*C + cc]
+        const float * O = ns5(params, w, m, n, m0, m1, polar_express);   // O is [m, n]; the matrix element (r, cc) is O[tall ? cc*R + r : r*C + cc]
         auto Oat = [&](int64_t r, int64_t cc) { return tall ? O[cc*R + r] : O[r*C + cc]; };
         if (meq) {
             for (int64_t r = r0; r < r1; ++r) { double s = 0; for (int64_t cc = 0; cc < C; ++cc) { const float o = Oat(r, cc); s += (double) o*o; } w.rr[r] = (float) sqrt(s/(double) C); }
@@ -461,7 +594,8 @@ void run_matrix(const step_ctx & c, const ggml_compute_params * params, int64_t 
                 for (int64_t cc = 0; cc < C; ++cc) {
                     const float d = use_rows ? (w.rr[r] > 0.0f ? w.rr[r] : 1.0f) : (w.cc[cc] > 0.0f ? w.cc[cc] : 1.0f);
                     const int64_t i = l*R*C + r*C + cc;
-                    store_x(c, i, load_x(c, i)*keep - lr*rho*(Oat(r, cc)/d));
+                    const float u_dir = Oat(r, cc)/d;
+                    store_x(c, i, ggml_opt_apply_update(load_x(c, i), lr, wd, cwd, u_dir, lr*rho*u_dir));
                 }
             }
         } else {
@@ -480,7 +614,8 @@ void run_matrix(const step_ctx & c, const ggml_compute_params * params, int64_t 
                 const float den = sqrtf(v[r]) + eps;
                 for (int64_t cc = 0; cc < C; ++cc) {
                     const int64_t i = l*R*C + r*C + cc;
-                    store_x(c, i, load_x(c, i)*keep - (Oat(r, cc)/den)*eta);
+                    const float u_dir = Oat(r, cc)/den;
+                    store_x(c, i, ggml_opt_apply_update(load_x(c, i), lr, wd, cwd, u_dir, u_dir*eta));
                 }
             }
         }
@@ -583,7 +718,7 @@ void run_resqadam(const step_ctx & c, const ggml_compute_params * params, int64_
     const float b1 = c.pars[GGML_OPT_STEP_PAR_BETA1], b2 = c.pars[GGML_OPT_STEP_PAR_BETA2];
     const float eps = c.pars[GGML_OPT_STEP_PAR_EPS];
     const float b1h = c.pars[GGML_OPT_STEP_PAR_BETA1H], b2h = c.pars[GGML_OPT_STEP_PAR_BETA2H];
-    const float keep = 1.0f - lr*wd;
+    const bool  cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
     const uint32_t tau_raw = c.pars[GGML_OPT_STEP_PAR_INTERVAL] > 0.5f ? (uint32_t) (c.pars[GGML_OPT_STEP_PAR_INTERVAL] + 0.5f) : 400u;
     const uint32_t tau = tau_raw > 0u ? tau_raw : 1u;
     const uint32_t t = c.step > 0u ? c.step : 1u;
@@ -820,7 +955,7 @@ void run_resqadam(const step_ctx & c, const ggml_compute_params * params, int64_
                     float gg = g_sl[idx]; if (!std::isfinite(gg)) gg = 0.0f;
                     delta = (delta * gg > 0.0f) ? delta * c_scale : 0.0f;
                     const int64_t gi = l*R*C + idx;
-                    store_x(c, gi, load_x(c, gi)*keep - lr*delta);
+                    store_x(c, gi, ggml_opt_apply_update(load_x(c, gi), lr, wd, cwd, delta, lr*delta));
                 }
             }
         } else {
@@ -829,7 +964,466 @@ void run_resqadam(const step_ctx & c, const ggml_compute_params * params, int64_
                     const int64_t idx = row*C + col;
                     const float delta = rho_par * wBuf[idx] + scale_perp * wM[idx];
                     const int64_t gi  = l*R*C + idx;
-                    store_x(c, gi, load_x(c, gi)*keep - lr*delta);
+                    store_x(c, gi, ggml_opt_apply_update(load_x(c, gi), lr, wd, cwd, delta, lr*delta));
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+    }
+}
+
+void run_apollo(const step_ctx & c, const ggml_compute_params * params, int64_t C, int64_t R, int64_t L) {
+    const int ith = params->ith, nth = params->nth;
+    const int64_t r = ggml_opt_apollo_eff_rank(R, C, c.block);
+    const float lr = c.pars[GGML_OPT_STEP_PAR_LR], wd = c.pars[GGML_OPT_STEP_PAR_WD];
+    const float b1 = c.pars[GGML_OPT_STEP_PAR_BETA1], b2 = c.pars[GGML_OPT_STEP_PAR_BETA2];
+    const float eps = c.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+    const float b1h = c.pars[GGML_OPT_STEP_PAR_BETA1H], b2h = c.pars[GGML_OPT_STEP_PAR_BETA2H];
+    const bool  cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    const uint32_t tau_raw = c.pars[GGML_OPT_STEP_PAR_INTERVAL] > 0.5f ? (uint32_t) (c.pars[GGML_OPT_STEP_PAR_INTERVAL] + 0.5f) : 200u;
+    const uint32_t tau = tau_raw > 0u ? tau_raw : 1u;
+    const uint32_t t = c.step > 0u ? c.step : 1u;
+    const uint32_t refresh_id = (t - 1u) / tau + 1u;
+    const float inv_sqrt_r = 1.0f / sqrtf((float) r);
+
+    float * wd_ = (float *) params->wdata;
+    float * wGsub  = wd_;
+    float * wUsub  = wGsub + r*C;
+    float * wScale = wUsub + r*C;
+
+    auto split = [&](int64_t total, int64_t & i0, int64_t & i1) {
+        const int64_t per = (total + nth - 1)/nth;
+        i0 = std::min(total, per*ith);
+        i1 = std::min(total, per*(ith + 1));
+    };
+    int64_t c0, c1, r0, r1;
+    split(C, c0, c1);
+    split(R, r0, r1);
+
+    for (int64_t l = 0; l < L; ++l) {
+        const float * g_sl = c.g + l*R*C;
+        float * m_sub = c.st_f[0] + l*r*C;
+        float * v_sub = c.st_f[1] + l*r*C;
+
+        for (int64_t col = c0; col < c1; ++col) {
+            for (int64_t k = 0; k < r; ++k) {
+                double gs = 0.0;
+                const uint64_t p_base = (uint64_t) ((l*r + k)*R);
+                for (int64_t row = 0; row < R; ++row) {
+                    float gv = g_sl[row*C + col];
+                    if (!std::isfinite(gv)) gv = 0.0f;
+                    const float p = ggml_opt_apollo_proj_val(c.seed, c.salt, refresh_id, p_base + (uint64_t) row, inv_sqrt_r);
+                    gs += (double) p * (double) gv;
+                }
+                const float gf = (float) gs;
+                const int64_t si = k*C + col;
+                m_sub[si] = b1*m_sub[si] + (1.0f - b1)*gf;
+                v_sub[si] = b2*v_sub[si] + (1.0f - b2)*gf*gf;
+                const float mh = m_sub[si]*b1h;
+                const float vh = sqrtf(v_sub[si]*b2h) + eps;
+                wGsub[si] = gf;
+                wUsub[si] = mh / vh;
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        if (ith == 0) {
+            if (r == 1) {
+                double nu2 = 0.0, ng2 = 0.0;
+                for (int64_t col = 0; col < C; ++col) {
+                    nu2 += (double) wUsub[col] * (double) wUsub[col];
+                    ng2 += (double) wGsub[col] * (double) wGsub[col];
+                }
+                const float s_ten = (float) (sqrt(nu2) / (sqrt(ng2) + (double) eps));
+                for (int64_t col = 0; col < C; ++col) wScale[col] = s_ten;
+            } else {
+                for (int64_t col = 0; col < C; ++col) {
+                    double nu2 = 0.0, ng2 = 0.0;
+                    for (int64_t k = 0; k < r; ++k) {
+                        const int64_t si = k*C + col;
+                        nu2 += (double) wUsub[si] * (double) wUsub[si];
+                        ng2 += (double) wGsub[si] * (double) wGsub[si];
+                    }
+                    wScale[col] = (float) (sqrt(nu2) / (sqrt(ng2) + (double) eps));
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        for (int64_t row = r0; row < r1; ++row) {
+            for (int64_t col = 0; col < C; ++col) {
+                const int64_t idx = row*C + col;
+                const float gv = g_sl[idx];
+                if (!std::isfinite(gv)) continue;
+                const int64_t gi = l*R*C + idx;
+                const float u_ap = wScale[col] * gv;
+                store_x(c, gi, ggml_opt_apply_update(load_x(c, gi), lr, wd, cwd, u_ap, lr*u_ap));
+            }
+        }
+        ggml_barrier(params->threadpool);
+    }
+}
+
+void run_dion(const step_ctx & c, const ggml_compute_params * params, int64_t C, int64_t R, int64_t L) {
+    const int ith = params->ith, nth = params->nth;
+    const int64_t r = ggml_opt_dion_eff_rank(R, C, c.block);
+    const float lr  = c.pars[GGML_OPT_STEP_PAR_LR], wd = c.pars[GGML_OPT_STEP_PAR_WD];
+    const float mu  = c.pars[GGML_OPT_STEP_PAR_BETA1] != 0.0f ? c.pars[GGML_OPT_STEP_PAR_BETA1] : 0.95f;
+    const float rho = c.pars[GGML_OPT_STEP_PAR_RHO] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_RHO] : 0.2f;
+    const float eps = c.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+    const float scale_rc = sqrtf((float) R / (float) C);
+    const bool cautious = c.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
+    const bool cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    const uint32_t t = c.step > 0u ? c.step : 1u;
+
+    float * wd_  = (float *) params->wdata;
+    float * wBuf = wd_;
+    float * wP   = wBuf + R*C;
+    float * wRm  = wP   + R*r;
+    float * wRsum = wRm + C*r;
+    double * rsum = (double *) (((uintptr_t) wRsum + 7u) & ~(uintptr_t) 7u);
+
+    auto split = [&](int64_t total, int64_t & i0, int64_t & i1) {
+        const int64_t per = (total + nth - 1)/nth;
+        i0 = std::min(total, per*ith);
+        i1 = std::min(total, per*(ith + 1));
+    };
+    int64_t r0, r1, c0, c1;
+    split(R, r0, r1);
+    split(C, c0, c1);
+
+    for (int64_t l = 0; l < L; ++l) {
+        const float * g_sl = c.g + l*R*C;
+        float * M_sl = c.st_f[0] + l*R*C;
+        float * Q_sl = c.st_f[1] + l*C*r;
+
+        // 1. Error-feedback momentum accumulation: M = M + G
+        for (int64_t row = r0; row < r1; ++row) {
+            for (int64_t col = 0; col < C; ++col) {
+                const int64_t idx = row*C + col;
+                float gg = g_sl[idx];
+                if (!std::isfinite(gg)) gg = 0.0f;
+                M_sl[idx] += gg;
+            }
+        }
+        // 2. Warm-start Q on step 1 (deterministic sketch + MGS)
+        if (t == 1u) {
+            for (int64_t col = c0; col < c1; ++col) {
+                for (int64_t k = 0; k < r; ++k) {
+                    Q_sl[col*r + k] = ggml_opt_resqadam_sketch_val(c.seed, c.salt, 1u, (uint64_t) ((l*C + col)*r + k));
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+        if (t == 1u && ith == 0) {
+            rq_mgs_orthonormalise(Q_sl, C, r);
+        }
+        ggml_barrier(params->threadpool);
+
+        // 3. Amortized power iteration: P = ortho(M @ Q), R_mat = M^T @ P
+        //    When M @ Q is zero (e.g. unrouted MoE expert with zero gradient), emit zero update without drift.
+        rq_gemm_nn(M_sl, Q_sl, wP, R, r, C, r0, r1);
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            double p2 = 0.0;
+            for (int64_t i = 0; i < R*r; ++i) p2 += (double) wP[i] * (double) wP[i];
+            rsum[0] = p2;
+            if (p2 > (double) eps * (double) eps) {
+                rq_mgs_orthonormalise(wP, R, r);
+            } else {
+                for (int64_t i = 0; i < R*r; ++i) wP[i] = 0.0f;
+            }
+        }
+        ggml_barrier(params->threadpool);
+        const bool dion_active = rsum[0] > (double) eps * (double) eps;
+        if (!dion_active) {
+            for (int64_t row = r0; row < r1; ++row) {
+                for (int64_t col = 0; col < C; ++col) {
+                    const int64_t gi = l*R*C + row*C + col;
+                    store_x(c, gi, ggml_opt_apply_update(load_x(c, gi), lr, wd, cwd, 0.0f, 0.0f));
+                }
+            }
+            ggml_barrier(params->threadpool);
+            continue;
+        }
+        rq_gemm_tn(M_sl, wP, wRm, C, r, R, c0, c1);
+        ggml_barrier(params->threadpool);
+
+        // 4. Error-feedback momentum decay: M -= (1 - mu) * (P @ R_mat^T)
+        rq_gemm_nt(wP, wRm, wBuf, R, C, r, 1.0f - mu, r0, r1);
+        for (int64_t row = r0; row < r1; ++row) {
+            for (int64_t col = 0; col < C; ++col) {
+                const int64_t idx = row*C + col;
+                M_sl[idx] -= wBuf[idx];
+            }
+        }
+        // 5. Column-normalize R_mat into warm-start Q for next step
+        if (ith == 0) {
+            for (int64_t k = 0; k < r; ++k) {
+                double n2 = 0.0;
+                for (int64_t col = 0; col < C; ++col) {
+                    const double v = (double) wRm[col*r + k];
+                    n2 += v*v;
+                }
+                const double nrm = sqrt(n2);
+                if (nrm > (double) eps) {
+                    const float inv = (float) (1.0 / nrm);
+                    for (int64_t col = 0; col < C; ++col) Q_sl[col*r + k] = wRm[col*r + k]*inv;
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        // 6. Scaled orthonormalized parameter update: W = W*keep - lr*rho*sqrt(R/C)*(P @ Q^T)
+        rq_gemm_nt(wP, Q_sl, wBuf, R, C, r, scale_rc, r0, r1);
+        if (cautious) {
+            for (int64_t row = r0; row < r1; ++row) {
+                double mc = 0.0;
+                for (int64_t col = 0; col < C; ++col) {
+                    const int64_t idx = row*C + col;
+                    float gg = g_sl[idx]; if (!std::isfinite(gg)) gg = 0.0f;
+                    if (wBuf[idx]*gg > 0.0f) mc += 1.0;
+                }
+                rsum[row] = mc;
+            }
+            ggml_barrier(params->threadpool);
+            double msum = 0.0;
+            for (int64_t row = 0; row < R; ++row) msum += rsum[row];
+            const float c_scale = 1.0f / std::max((float) (msum / ((double) R * (double) C)), 1e-8f);
+            for (int64_t row = r0; row < r1; ++row) {
+                for (int64_t col = 0; col < C; ++col) {
+                    const int64_t idx = row*C + col;
+                    float gg = g_sl[idx]; if (!std::isfinite(gg)) gg = 0.0f;
+                    const float d = (wBuf[idx]*gg > 0.0f) ? (rho * wBuf[idx] * c_scale) : 0.0f;
+                    const int64_t gi = l*R*C + idx;
+                    store_x(c, gi, ggml_opt_apply_update(load_x(c, gi), lr, wd, cwd, d, lr*d));
+                }
+            }
+        } else {
+            for (int64_t row = r0; row < r1; ++row) {
+                for (int64_t col = 0; col < C; ++col) {
+                    const int64_t idx = row*C + col;
+                    const int64_t gi  = l*R*C + idx;
+                    const float d = rho * wBuf[idx];
+                    store_x(c, gi, ggml_opt_apply_update(load_x(c, gi), lr, wd, cwd, d, lr*d));
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+    }
+}
+
+// Polar Express Gram orthogonalization of tall matrix B [N, r] -> U [N, r] (r <= N):
+// Forms small r x r Gram matrix G = B0^T B0 in double precision and runs 5-step Polar Express minimax polynomial on G in double, then U = B0 * T.
+static void dion3_dgemm_nn(const double * A, const double * B, double * Out, int64_t r, int64_t k0, int64_t k1) {
+    for (int64_t i = k0; i < k1; ++i) {
+        for (int64_t j = 0; j < r; ++j) {
+            double s = 0.0;
+            for (int64_t k = 0; k < r; ++k) {
+                s += A[i*r + k] * B[k*r + j];
+            }
+            Out[i*r + j] = s;
+        }
+    }
+}
+
+static bool dion3_polar_gram_ortho(
+        const ggml_compute_params * params, const float * B, float * U, int64_t N, int64_t r, float eps,
+        float * wB0, float * wTf, double * wG, double * wG2, double * wW, double * wT, double * wT2, double * rsum,
+        int64_t n0, int64_t n1, int64_t k0, int64_t k1) {
+    const int ith = params->ith;
+    const int64_t nr = N * r;
+    if (ith == 0) {
+        double s2 = 0.0;
+        for (int64_t i = 0; i < nr; ++i) s2 += (double) B[i] * (double) B[i];
+        rsum[0] = s2;
+    }
+    ggml_barrier(params->threadpool);
+    const double s2 = rsum[0];
+    if (s2 <= (double) eps * (double) eps) {
+        for (int64_t row = n0; row < n1; ++row) {
+            for (int64_t k = 0; k < r; ++k) U[row*r + k] = 0.0f;
+        }
+        ggml_barrier(params->threadpool);
+        return false;
+    }
+    const float inv_fro = 1.0f / ((float) sqrt(s2) + GGML_OPT_NS_EPS);
+    for (int64_t row = n0; row < n1; ++row) {
+        for (int64_t k = 0; k < r; ++k) wB0[row*r + k] = B[row*r + k] * inv_fro;
+    }
+    ggml_barrier(params->threadpool);
+    for (int64_t i = k0; i < k1; ++i) {
+        for (int64_t j = 0; j < r; ++j) {
+            double s = 0.0;
+            for (int64_t row = 0; row < N; ++row) {
+                s += (double) wB0[row*r + i] * (double) wB0[row*r + j];
+            }
+            wG[i*r + j] = s;
+            wT[i*r + j] = (i == j) ? 1.0 : 0.0;
+        }
+    }
+    ggml_barrier(params->threadpool);
+    double * curT = wT;
+    double * nxtT = wT2;
+    for (int it = 0; it < GGML_OPT_DION3_GRAM_STEPS; ++it) {
+        float ak_f, bk_f, ck_f;
+        ggml_opt_polar_express_coeffs(it, &ak_f, &bk_f, &ck_f);
+        const double ak = (double) ak_f, bk = (double) bk_f, ck = (double) ck_f;
+        dion3_dgemm_nn(wG, wG, wG2, r, k0, k1);
+        ggml_barrier(params->threadpool);
+        for (int64_t i = k0; i < k1; ++i) {
+            for (int64_t j = 0; j < r; ++j) {
+                wW[i*r + j] = (i == j ? ak : 0.0) + bk * wG[i*r + j] + ck * wG2[i*r + j];
+            }
+        }
+        ggml_barrier(params->threadpool);
+        dion3_dgemm_nn(curT, wW, nxtT, r, k0, k1);
+        dion3_dgemm_nn(wW, wG, wG2, r, k0, k1);
+        ggml_barrier(params->threadpool);
+        dion3_dgemm_nn(wG2, wW, wG, r, k0, k1);
+        ggml_barrier(params->threadpool);
+        std::swap(curT, nxtT);
+    }
+    for (int64_t i = k0; i < k1; ++i) {
+        for (int64_t j = 0; j < r; ++j) wTf[i*r + j] = (float) curT[i*r + j];
+    }
+    ggml_barrier(params->threadpool);
+    rq_gemm_nn(wB0, wTf, U, N, r, r, n0, n1);
+    ggml_barrier(params->threadpool);
+    return true;
+}
+
+void run_dion3(const step_ctx & c, const ggml_compute_params * params, int64_t C, int64_t R, int64_t L) {
+    const int ith = params->ith, nth = params->nth;
+    const int64_t r = ggml_opt_dion_eff_rank(R, C, c.block);
+    const int64_t rr = r * r;
+    const int64_t max_rc = std::max(R, C);
+    const float lr  = c.pars[GGML_OPT_STEP_PAR_LR], wd = c.pars[GGML_OPT_STEP_PAR_WD];
+    const float mu  = c.pars[GGML_OPT_STEP_PAR_BETA1] != 0.0f ? c.pars[GGML_OPT_STEP_PAR_BETA1] : 0.95f;
+    const float rho = c.pars[GGML_OPT_STEP_PAR_RHO] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_RHO] : 0.2f;
+    const float eps = c.pars[GGML_OPT_STEP_PAR_EPS] > 0.0f ? c.pars[GGML_OPT_STEP_PAR_EPS] : 1e-8f;
+    const float scale_rc = sqrtf((float) R / (float) C);
+    const bool cautious = c.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f;
+    const bool cwd = c.pars[GGML_OPT_STEP_PAR_CWD] != 0.0f;
+    const uint32_t t = c.step > 0u ? c.step : 1u;
+
+    float * wd_    = (float *) params->wdata;
+    float * wBuf   = wd_;
+    float * wP     = wBuf + R*C;
+    float * wRm    = wP   + R*r;
+    float * wB0    = wRm  + C*r;
+    float * wTf    = wB0  + max_rc*r;
+    float * wAlign = wTf  + rr;
+    double * rsum  = (double *) (((uintptr_t) wAlign + 7u) & ~(uintptr_t) 7u);
+    double * wG    = rsum + R;
+    double * wG2   = wG   + rr;
+    double * wW    = wG2  + rr;
+    double * wT    = wW   + rr;
+    double * wT2   = wT   + rr;
+
+    auto split = [&](int64_t total, int64_t & i0, int64_t & i1) {
+        const int64_t per = (total + nth - 1)/nth;
+        i0 = std::min(total, per*ith);
+        i1 = std::min(total, per*(ith + 1));
+    };
+    int64_t r0, r1, c0, c1, k0, k1;
+    split(R, r0, r1);
+    split(C, c0, c1);
+    split(r, k0, k1);
+
+    for (int64_t l = 0; l < L; ++l) {
+        const float * g_sl = c.g + l*R*C;
+        float * M_sl = c.st_f[0] + l*R*C;
+        float * Q_sl = c.st_f[1] + l*C*r;
+
+        // 1. Error-feedback momentum accumulation: M = M + G
+        for (int64_t row = r0; row < r1; ++row) {
+            for (int64_t col = 0; col < C; ++col) {
+                const int64_t idx = row*C + col;
+                float gg = g_sl[idx];
+                if (!std::isfinite(gg)) gg = 0.0f;
+                M_sl[idx] += gg;
+            }
+        }
+        // 2. Warm-start right basis Q on step 1 via deterministic sketch + Polar Express Gram ortho
+        if (t == 1u) {
+            for (int64_t col = c0; col < c1; ++col) {
+                for (int64_t k = 0; k < r; ++k) {
+                    Q_sl[col*r + k] = ggml_opt_resqadam_sketch_val(c.seed, c.salt, 1u, (uint64_t) ((l*C + col)*r + k));
+                }
+            }
+            ggml_barrier(params->threadpool);
+            dion3_polar_gram_ortho(params, Q_sl, Q_sl, C, r, eps, wB0, wTf, wG, wG2, wW, wT, wT2, rsum, c0, c1, k0, k1);
+        } else {
+            ggml_barrier(params->threadpool);
+        }
+
+        // 3. Fractional low-rank orthogonalization: B = M @ Q, P = PolarExpressGram(B)
+        rq_gemm_nn(M_sl, Q_sl, wP, R, r, C, r0, r1);
+        ggml_barrier(params->threadpool);
+        const bool dion3_active = dion3_polar_gram_ortho(params, wP, wP, R, r, eps, wB0, wTf, wG, wG2, wW, wT, wT2, rsum, r0, r1, k0, k1);
+        if (!dion3_active) {
+            for (int64_t row = r0; row < r1; ++row) {
+                for (int64_t col = 0; col < C; ++col) {
+                    const int64_t gi = l*R*C + row*C + col;
+                    store_x(c, gi, ggml_opt_apply_update(load_x(c, gi), lr, wd, cwd, 0.0f, 0.0f));
+                }
+            }
+            ggml_barrier(params->threadpool);
+            continue;
+        }
+        // 4. Right factor R_mat = M^T @ P and error-feedback momentum decay: M -= (1 - mu) * (P @ R_mat^T)
+        rq_gemm_tn(M_sl, wP, wRm, C, r, R, c0, c1);
+        ggml_barrier(params->threadpool);
+        rq_gemm_nt(wP, wRm, wBuf, R, C, r, 1.0f - mu, r0, r1);
+        for (int64_t row = r0; row < r1; ++row) {
+            for (int64_t col = 0; col < C; ++col) {
+                const int64_t idx = row*C + col;
+                M_sl[idx] -= wBuf[idx];
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        // 5. Orthonormalize right basis Q_next = PolarExpressGram(R_mat) for true partial-isometry P @ Q^T
+        if (dion3_polar_gram_ortho(params, wRm, wRm, C, r, eps, wB0, wTf, wG, wG2, wW, wT, wT2, rsum, c0, c1, k0, k1)) {
+            for (int64_t col = c0; col < c1; ++col) {
+                for (int64_t k = 0; k < r; ++k) Q_sl[col*r + k] = wRm[col*r + k];
+            }
+            ggml_barrier(params->threadpool);
+        }
+
+        // 6. Scaled orthonormalized parameter update: W <- W - lr*wd*W (or CWD) - lr*rho*sqrt(R/C)*(P @ Q^T)
+        rq_gemm_nt(wP, Q_sl, wBuf, R, C, r, scale_rc, r0, r1);
+        if (cautious) {
+            for (int64_t row = r0; row < r1; ++row) {
+                double mc = 0.0;
+                for (int64_t col = 0; col < C; ++col) {
+                    const int64_t idx = row*C + col;
+                    float gg = g_sl[idx]; if (!std::isfinite(gg)) gg = 0.0f;
+                    if (wBuf[idx]*gg > 0.0f) mc += 1.0;
+                }
+                rsum[row] = mc;
+            }
+            ggml_barrier(params->threadpool);
+            double msum = 0.0;
+            for (int64_t row = 0; row < R; ++row) msum += rsum[row];
+            const float c_scale = 1.0f / std::max((float) (msum / ((double) R * (double) C)), 1e-8f);
+            for (int64_t row = r0; row < r1; ++row) {
+                for (int64_t col = 0; col < C; ++col) {
+                    const int64_t idx = row*C + col;
+                    float gg = g_sl[idx]; if (!std::isfinite(gg)) gg = 0.0f;
+                    const float d = (wBuf[idx]*gg > 0.0f) ? (rho * wBuf[idx] * c_scale) : 0.0f;
+                    const int64_t gi = l*R*C + idx;
+                    store_x(c, gi, ggml_opt_apply_update(load_x(c, gi), lr, wd, cwd, d, lr*d));
+                }
+            }
+        } else {
+            for (int64_t row = r0; row < r1; ++row) {
+                for (int64_t col = 0; col < C; ++col) {
+                    const int64_t idx = row*C + col;
+                    const int64_t gi  = l*R*C + idx;
+                    const float d = rho * wBuf[idx];
+                    store_x(c, gi, ggml_opt_apply_update(load_x(c, gi), lr, wd, cwd, d, lr*d));
                 }
             }
         }
@@ -849,6 +1443,18 @@ size_t ggml_opt_step_ex_work_floats(int rule, const int64_t ne[4], int block) {
     if (rule == GGML_OPT_STEP_RULE_RESQADAM) {
         const int64_t r = ggml_opt_resqadam_eff_rank(R, C, block);
         return (size_t) (2*R*C + 2*R*r + 2*C*r + 14*r*r + 8*R + 32);
+    }
+    if (rule == GGML_OPT_STEP_RULE_APOLLO) {
+        const int64_t r = ggml_opt_apollo_eff_rank(R, C, block);
+        return (size_t) (2*r*C + C + 16);
+    }
+    if (rule == GGML_OPT_STEP_RULE_DION) {
+        const int64_t r = ggml_opt_dion_eff_rank(R, C, block);
+        return (size_t) (R*C + R*r + C*r + 2*R + 16);
+    }
+    if (rule == GGML_OPT_STEP_RULE_DION3) {
+        const int64_t r = ggml_opt_dion_eff_rank(R, C, block);
+        return (size_t) (R*C + R*r + C*r + std::max(R, C)*r + 11*r*r + 2*R + 32);
     }
     return 0;
 }
@@ -882,8 +1488,12 @@ void ggml_compute_forward_opt_step_ex(const ggml_compute_params * params, ggml_t
     switch (c.rule) {
         case GGML_OPT_STEP_RULE_ADAMW:
         case GGML_OPT_STEP_RULE_SGDM:
-        case GGML_OPT_STEP_RULE_LION: {
-            if (c.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f) {
+        case GGML_OPT_STEP_RULE_LION:
+        case GGML_OPT_STEP_RULE_ADOPT:
+        case GGML_OPT_STEP_RULE_MARS_M:
+        case GGML_OPT_STEP_RULE_SCHEDULE_FREE: {
+            const bool sf_switch = c.rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE && c.pars[GGML_OPT_STEP_PAR_SF_MODE] != 0.0f;
+            if (!sf_switch && c.pars[GGML_OPT_STEP_PAR_CAUTIOUS] != 0.0f) {
                 const int64_t nb = (n + 255)/256;
                 const int64_t per = (nb + nth - 1)/nth;
                 run_elementwise_cautious(c, n, std::min<int64_t>(nb, per*ith), std::min<int64_t>(nb, per*(ith + 1)));
@@ -922,6 +1532,15 @@ void ggml_compute_forward_opt_step_ex(const ggml_compute_params * params, ggml_t
             const int64_t per = (nb + nth - 1)/nth;
             run_lion4(c, n, std::min<int64_t>(nb, per*ith), std::min<int64_t>(nb, per*(ith + 1)));
         } break;
+        case GGML_OPT_STEP_RULE_APOLLO:
+            run_apollo(c, params, c.x->ne[0], c.x->ne[1], c.x->ne[2]*c.x->ne[3]);
+            break;
+        case GGML_OPT_STEP_RULE_DION:
+            run_dion(c, params, c.x->ne[0], c.x->ne[1], c.x->ne[2]*c.x->ne[3]);
+            break;
+        case GGML_OPT_STEP_RULE_DION3:
+            run_dion3(c, params, c.x->ne[0], c.x->ne[1], c.x->ne[2]*c.x->ne[3]);
+            break;
         default: GGML_ABORT("opt_step_ex: unknown rule");
     }
 }

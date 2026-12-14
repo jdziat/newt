@@ -548,12 +548,60 @@ struct llama_littlebit_path {
     struct ggml_tensor * l = nullptr; // F16 [r]
 };
 
-// Tequila 1.58-bit (TQ1_58) ternary linear: packed 5-trit-per-byte I8 stream + per-row/per-tensor scale + optional folded deadzone bias.
+// Tequila 1.58-bit (TQ1_58) or BITCOS (~1.48 bpw) ternary linear:
+//   TQ1_58: packed 5-trit-per-byte I8 stream + per-row/per-tensor scale + optional folded deadzone bias.
+//   BITCOS: LSB-first presence bitmap + compacted sign stream + row_nz_off + per-row/per-tensor scale + optional folded bias.
 struct llama_tequila_linear {
     struct ggml_tensor * packed = nullptr; // I8 [ceil(d_in/5), d_out] (2D) or [ceil(d_in/5), d_out, n_expert] (3D)
     struct ggml_tensor * scales = nullptr; // F16/F32 [d_out] or [1] (2D), [d_out, n_expert] or [1, n_expert] (3D)
     struct ggml_tensor * bias   = nullptr; // optional F32/F16 [d_out] (2D) or [d_out, n_expert] (3D)
+    // BITCOS zero-density ternary packing (~1.48 bpw) fields (active when bitcos_bitmap != nullptr)
+    struct ggml_tensor * bitcos_bitmap     = nullptr; // I8 [(d_in+7)/8, d_out] (2D) or [(d_in+7)/8, d_out, n_expert] (3D)
+    struct ggml_tensor * bitcos_signs      = nullptr; // I8 [max(1, (total_nz+7)/8)]
+    struct ggml_tensor * bitcos_row_nz_off = nullptr; // I32 [d_out + 1] (2D) or [d_out * n_expert + 1] (3D)
+    struct ggml_tensor * bitcos_scales     = nullptr; // F16/F32 [d_out] or [1] (2D), [d_out, n_expert] or [1, n_expert] (3D)
+    struct ggml_tensor * bitcos_bias       = nullptr; // optional F32/F16 [d_out] (2D) or [d_out, n_expert] (3D) (folded tequila + kbvq bias)
     int64_t              d_in   = 0;       // exact input feature dimension
+
+    bool is_bitcos() const { return bitcos_bitmap != nullptr; }
+};
+
+// NestQuant 8D Gosset E8 nested lattice linear (E8 / q*E8, q in {2, 3, 4}) + optional SVDQuant FP16 low-rank outlier branch.
+struct llama_nestquant_e8_linear {
+    struct ggml_tensor * codes        = nullptr; // I8 (q=2) or I16 (q=3/4) [d_in/8, d_out(, n_expert)]
+    struct ggml_tensor * scales       = nullptr; // F16 [d_in/group_size, d_out(, n_expert)]
+    struct ggml_tensor * l1           = nullptr; // optional F16 [rank, d_out(, n_expert)]
+    struct ggml_tensor * l2           = nullptr; // optional F16 [d_in, rank(, n_expert)]
+    int32_t              q            = 4;
+    int32_t              group_size   = 128;
+    int64_t              d_in         = 0;
+    int32_t              rank         = 0;
+    int32_t              hadamard_dim = 0;
+};
+
+// FLUTE pre-expanded SRAM-LUT linear (bits in {2, 4}) + optional SVDQuant FP16 low-rank outlier branch.
+struct llama_flute_linear {
+    struct ggml_tensor * packed     = nullptr; // I8 [d_in/(8/bits), d_out(, n_expert)]
+    struct ggml_tensor * scales     = nullptr; // F16 [d_in/group_size, d_out(, n_expert)]
+    struct ggml_tensor * vec_lut    = nullptr; // F32 [256 * (8/bits)]
+    struct ggml_tensor * l1         = nullptr; // optional F16 [rank, d_out(, n_expert)]
+    struct ggml_tensor * l2         = nullptr; // optional F16 [d_in, rank(, n_expert)]
+    int32_t              bits       = 2;
+    int32_t              group_size = 128;
+    int64_t              d_in       = 0;
+    int32_t              rank       = 0;
+};
+
+// QTIP Viterbi bitshift trellis VQ linear.
+struct llama_qtip_linear {
+    struct ggml_tensor * packed_bits = nullptr; // I8 [(d_in*R+7)/8, d_out(, n_expert)]
+    struct ggml_tensor * scales      = nullptr; // F16 [d_in/group_size, d_out(, n_expert)]
+    struct ggml_tensor * init_states = nullptr; // I16 [d_in/group_size, d_out(, n_expert)]
+    struct ggml_tensor * codebook    = nullptr; // F32 [1 << L]
+    int64_t              d_in        = 0;
+    int32_t              L           = 10;
+    int32_t              R           = 2;
+    int32_t              group_size  = 256;
 };
 
 using llama_tequila_map = std::unordered_map<const struct ggml_tensor *, llama_tequila_linear>;
@@ -579,6 +627,10 @@ struct llama_littlebit_linear {
     struct ggml_tensor * se_weights       = nullptr;
     // Optional Tequila 1.58-bit (TQ1_58) linear (used when primary.u == nullptr)
     llama_tequila_linear tequila;
+    // Optional NestQuant E8, FLUTE SRAM-LUT, and QTIP Trellis VQ linears (used when primary.u == nullptr)
+    llama_nestquant_e8_linear nestquant_e8;
+    llama_flute_linear        flute;
+    llama_qtip_linear         qtip;
     int act_bits = 16;                  // activation precision (GGUF key littlebit.act_bits; 16: none), plain linears only
 };
 
@@ -638,6 +690,9 @@ struct llm_graph_params {
 
     // Optional standalone Tequila 1.58-bit map (note: the GGUF model loader also registers TQ1_58 layers inside `littlebit`)
     const llama_tequila_map * tequila = nullptr;
+
+    // Optional DynaExq async FP8/F16 hot-expert promotion runtime (non-null when --dynaexq-budget-gb > 0)
+    const struct llama_dynaexq_model_runtime * dynaexq = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -861,6 +916,7 @@ struct llm_graph_context {
 
     const llama_littlebit_map * littlebit; // see llm_graph_params::littlebit
     const llama_tequila_map   * tequila;   // see llm_graph_params::tequila
+    const struct llama_dynaexq_model_runtime * dynaexq; // see llm_graph_params::dynaexq
 
     struct ggml_opt_context * zero3_opt; // see llm_graph_params::zero3_opt
     // the tensor a trainable adapter factor is read through: itself, or (ZeRO stage 3) the gathered full tensor of its shard

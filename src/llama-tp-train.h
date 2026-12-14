@@ -70,8 +70,9 @@ struct tp_train_job {
     int32_t  master_weights = 0;      // ggml_opt_master_weights: 0 = none (stochastic rounding of BF16 / F16 parameters), 1 = F32 master copy
     uint32_t sr_seed        = 0;      // seed of the stochastic rounding RNG: the same on every rank, so the ranks write the same bits
     int32_t  adapter_dtype  = GGML_TYPE_F32; // ggml_type of the LoRA A / B tensors (F32, BF16, F16)
-    int32_t  q8_block       = 0;      // adamw8bit / adamw4bit block (0 = default)
-    bool     cautious       = false;  // Cautious sign-alignment update mask (arXiv 2411.16085)
+    int32_t  q8_block       = 0;      // adamw8bit / adamw4bit block (0 = 256)
+    int32_t  resqadam_rank  = 0;      // ResQAdam principal subspace rank r (1..1024; 0 = 32)
+    bool     cautious       = false;  // cautious sign-alignment update mask (arXiv:2411.16085)
     // ---- rank 0 only (never sent) ----
     std::string init_path;            // a FULL adapter GGUF: a checkpoint to resume (resume = true) or an initial adapter (resume = false)
     bool        resume = false;       // true: continue at the step stored in init_path (the epoch / schedule continue too)

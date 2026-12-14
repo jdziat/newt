@@ -23,6 +23,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 #include <string>
 #include <vector>
 

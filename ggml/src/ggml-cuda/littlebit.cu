@@ -1616,8 +1616,535 @@ static void lb_tile_run(ggml_backend_cuda_context & ctx, const lb_params & p, co
         dispatch(lb_res_params(p), true);
     }
 }
+
+// ---------------------------------------------------------------- prepacked Binary Tensor Core (sm_80+ m16n8k256.b1.and.popc) prefill path
+//
+// Activated via GGML_CUDA_LITTLEBIT_BMMA = 1 | all | auto | 8 | 6 | 4 | moe | moe8 | moe6 | moe4 | dense (default 0 / off).
+// Uses per-K=256 (G=256) MXINT-P symmetric quantization packed into P bit-planes via __ballot_sync (lb_bmma_quant_pack_g256),
+// followed by native 1-bit Tensor Core GEMM (mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc) reading the cached
+// uint32_t weights from lb_w32_get_or_build directly without any F16 weight unpacking. Supports both dense prefill (n >= 32)
+// and grouped MoE prefill (via lb_ids_sort + lb_build_tile_schedule), single-path and fused primary + residual.
+#define LB_HAVE_BMMA 1
+
+static constexpr int64_t LB_BMMA_MIN_N         = 32;
+static constexpr int64_t LB_BMMA_MOE_MIN_PAIRS = 128;
+
+static int lb_bmma_bits(const bool is_moe) {
+    const char * m = getenv("GGML_CUDA_LITTLEBIT_BMMA");
+    if (m == nullptr || m[0] == '\0' || strcmp(m, "0") == 0 || strcmp(m, "off") == 0) {
+        return 0;
+    }
+    if (strcmp(m, "1") == 0 || strcmp(m, "all") == 0 || strcmp(m, "auto") == 0 || strcmp(m, "8") == 0) {
+        return 8;
+    }
+    if (strcmp(m, "6") == 0) return 6;
+    if (strcmp(m, "4") == 0) return 4;
+    if (strcmp(m, "moe") == 0 || strcmp(m, "moe8") == 0) return is_moe ? 8 : 0;
+    if (strcmp(m, "moe6") == 0) return is_moe ? 6 : 0;
+    if (strcmp(m, "moe4") == 0) return is_moe ? 4 : 0;
+    if (strcmp(m, "dense") == 0 || strcmp(m, "dense8") == 0) return !is_moe ? 8 : 0;
+    if (strcmp(m, "dense6") == 0) return !is_moe ? 6 : 0;
+    if (strcmp(m, "dense4") == 0) return !is_moe ? 4 : 0;
+    return 0;
+}
+
+static __device__ __forceinline__ void lb_bmma_m16n8k256_and_popc(
+        int32_t d[4], const uint32_t a[4], const uint32_t b[2]) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    GGML_UNUSED_VARS(d, a, b);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Prepack activations into per-G=256 MXINT-P bit-planes, scales, and integer sums:
+//   q_planes[gk_idx][m][bp][w] (uint32_t, w in 0..7)
+//   q_scale[gk_idx][m]         (float)
+//   q_sumq[gk_idx][m]          (int32_t)
+// PHASE == 1: reads x * g (dense or sorted MoE rows via ids_dst), K = p.d_in.
+// PHASE == 2: reads FP32 latent a_in[M_total][r], K = p.r.
+// Trailing bits past K are masked to zero so odd K / odd ranks (e.g. r=153, 391, 488, 819) are exact.
+template <int PHASE, int P>
+static __global__ void __launch_bounds__(128) lb_bmma_quant_pack_g256(
+        const lb_params p,
+        const float   * __restrict__ a_in,
+        const int32_t * __restrict__ ids_dst,
+        uint32_t      * __restrict__ q_planes,
+        float         * __restrict__ q_scale,
+        int32_t       * __restrict__ q_sumq,
+        const int64_t M_total) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BK   = 256;
+    constexpr int BW   = 8;
+    constexpr int QMAX = (1 << (P - 1)) - 1;
+
+    const int warp  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int64_t m = (int64_t) blockIdx.x * 4 + warp;
+    if (m >= M_total) {
+        return;
+    }
+
+    const int gk_idx = (int) blockIdx.y;
+    const int64_t K  = (PHASE == 1) ? p.d_in : p.r;
+    const int64_t k0 = (int64_t) gk_idx * BK;
+
+    const float * xrow = nullptr;
+    const half  * gsc  = nullptr;
+    if (PHASE == 1) {
+        if (ids_dst != nullptr) {
+            const int32_t pair = ids_dst[m];
+            const int64_t tok  = (int64_t) (pair / p.n_used);
+            const int64_t slot = (int64_t) (pair % p.n_used);
+            const int64_t e    = (int64_t) p.ids[tok * p.ids_stride + slot];
+            xrow = p.x + tok * p.x_tok_stride + (slot % p.n_x) * p.x_stride;
+            gsc  = p.g + e * p.g_es;
+        } else {
+            xrow = p.x + m * p.x_stride;
+            gsc  = p.g;
+        }
+    } else {
+        xrow = a_in + m * p.r;
+    }
+
+    float vals[BW];
+    float amax = 0.0f;
+#pragma unroll
+    for (int w = 0; w < BW; ++w) {
+        const int64_t gk = k0 + w * 32 + lane;
+        float v = 0.0f;
+        if (gk < K) {
+            v = xrow[gk];
+            if (PHASE == 1) {
+                v *= __half2float(gsc[gk]);
+            }
+        }
+        vals[w] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    amax = lb_mx_warp_max_f32(amax);
+    const float sc     = amax > 0.0f ? (amax / (float) QMAX) : 1.0f;
+    const float inv_sc = sc > 0.0f ? (1.0f / sc) : 0.0f;
+    int32_t lsum = 0;
+
+    uint32_t * dst_p = q_planes + (((int64_t) gk_idx * M_total + m) * P) * BW;
+#pragma unroll
+    for (int w = 0; w < BW; ++w) {
+        const int64_t gk = k0 + w * 32 + lane;
+        int8_t qi = 0;
+        if (gk < K) {
+            float qf = rintf(vals[w] * inv_sc);
+            qf = fminf(fmaxf(qf, (float) -QMAX), (float) QMAX);
+            qi = (int8_t) (int) qf;
+            lsum += (int32_t) qi;
+        }
+        const uint32_t qb = (uint32_t) (uint8_t) qi;
+#pragma unroll
+        for (int bp = 0; bp < P; ++bp) {
+            const uint32_t mask = __ballot_sync(0xffffffffu, (gk < K) && (((qb >> bp) & 1u) != 0));
+            if (lane == 0) {
+                dst_p[bp * BW + w] = mask;
+            }
+        }
+    }
+    const int32_t sq = lb_mx_warp_sum_i32(lsum);
+    if (lane == 0) {
+        q_scale[(int64_t) gk_idx * M_total + m] = sc;
+        q_sumq[(int64_t) gk_idx * M_total + m]  = sq;
+    }
+#else
+    GGML_UNUSED_VARS(p, a_in, ids_dst, q_planes, q_scale, q_sumq, M_total);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Prepacked Binary Tensor Core GEMM (m16n8k256.b1.and.popc) for both dense and grouped MoE prefill:
+//   PHASE == 1: out = a_out[pair][j] = l_e[j] * sum_i V_e[i][j] * (g_e[i] * x[pair][i])
+//   PHASE == 2: out = p.y[dst_row][k] (= or +=) h_e[k] * sum_j U_e[k][j] * a[pair][j]
+template <int PHASE, int BM, int BN, int P, bool ACCUM = false>
+static __global__ void __launch_bounds__(128) lb_bmma_gemm_prepacked(
+        const lb_params p,
+        const uint32_t * __restrict__ w_w32,
+        const int64_t                 w_es_w32,
+        const uint32_t * __restrict__ q_planes,
+        const float    * __restrict__ q_scale,
+        const int32_t  * __restrict__ q_sumq,
+        const int32_t  * __restrict__ bounds,
+        const int32_t  * __restrict__ ids_dst,
+        const int32_t  * __restrict__ tile_e,
+        const int32_t  * __restrict__ tile_r0,
+        const int32_t  * __restrict__ n_live_tiles,
+        float          * __restrict__ a_out,
+        const int64_t M_total, const int nw, const int ng_k) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BW     = 8;
+    constexpr int WM     = BM / 16;          // 1 (BM=16), 2 (BM=32), 4 (BM=64)
+    constexpr int WN     = 4 / WM;           // 4, 2, 1
+    constexpr int NTILES = (BN / WN) / 8;    // m16n8 tiles per warp: 2, 4, 8, or 16
+
+    __shared__ __align__(16) uint32_t As[BM][P][BW];
+    __shared__ __align__(16) uint32_t Bs[BN][BW];
+
+    int64_t e        = 0;
+    int64_t row_tile = 0;
+    if (tile_e != nullptr) {
+        const int t = (int) blockIdx.x;
+        if (t >= *n_live_tiles) {
+            return;   // whole CTA exits before any barrier
+        }
+        e        = tile_e[t];
+        row_tile = tile_r0[t];
+    } else {
+        e        = 0;
+        row_tile = (int64_t) blockIdx.x * BM;
+    }
+    const int64_t s0 = bounds ? (int64_t) bounds[e] : 0;
+    const int64_t m  = bounds ? (int64_t) bounds[e + 1] - s0 : M_total;
+    if (row_tile >= m) {
+        return;   // whole CTA exits before any barrier
+    }
+
+    const int64_t N        = (PHASE == 1) ? p.r : p.d_out;
+    const int64_t n0       = (int64_t) blockIdx.y * BN;
+    const uint32_t * we    = w_w32 + e * w_es_w32;
+    const half * out_scale = (PHASE == 1) ? (p.l + e * p.l_es) : (p.h + e * p.h_es);
+
+    const int tid     = threadIdx.x;
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int grp     = lane >> 2;
+    const int th      = lane & 3;
+    const int wm      = warp / WN;
+    const int wn      = warp % WN;
+    const int warp_m0 = wm * 16;
+    const int warp_n0 = wn * (BN / WN);
+
+    float acc_f[NTILES][4];
+#pragma unroll
+    for (int t = 0; t < NTILES; ++t) {
+        acc_f[t][0] = acc_f[t][1] = acc_f[t][2] = acc_f[t][3] = 0.0f;
+    }
+
+    for (int gk_idx = 0; gk_idx < ng_k; ++gk_idx) {
+        const int w0 = gk_idx * BW;
+
+        // 1. Load packed 1-bit weights Bs[BN][8] directly from cached w_w32 (zero unpacking, pad tail words with 0)
+        for (int idx = tid; idx < BN * (BW / 2); idx += 128) {
+            const int bn     = idx >> 2;
+            const int w2     = (idx & 3) * 2;
+            const int64_t gn = n0 + bn;
+            const uint32_t v0 = (gn < N && w0 + w2     < nw) ? we[gn * nw + w0 + w2]     : 0u;
+            const uint32_t v1 = (gn < N && w0 + w2 + 1 < nw) ? we[gn * nw + w0 + w2 + 1] : 0u;
+            Bs[bn][w2]     = v0;
+            Bs[bn][w2 + 1] = v1;
+        }
+
+        // 2. Coalesced uint4 load of prepacked activation bit-planes As[BM][P][8]
+        const uint32_t * qp_g = q_planes + (int64_t) gk_idx * M_total * P * BW;
+        constexpr int total_u4 = BM * P * 2;
+        for (int idx = tid; idx < total_u4; idx += 128) {
+            const int bm        = idx / (P * 2);
+            const int rem       = idx % (P * 2);
+            const int bp        = rem >> 1;
+            const int half_w    = (rem & 1) * 4;
+            const int64_t r_loc = row_tile + bm;
+            if (r_loc < m) {
+                const int64_t gm = s0 + r_loc;
+                const uint4 v = *reinterpret_cast<const uint4 *>(qp_g + ((int64_t) gm * P + bp) * BW + half_w);
+                *reinterpret_cast<uint4 *>(&As[bm][bp][half_w]) = v;
+            } else {
+                *reinterpret_cast<uint4 *>(&As[bm][bp][half_w]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // 3. Fire P x NTILES native 1-bit m16n8k256.b1.and.popc Tensor Core instructions
+        int32_t sum_bq[NTILES][4];
+#pragma unroll
+        for (int t = 0; t < NTILES; ++t) {
+            sum_bq[t][0] = sum_bq[t][1] = sum_bq[t][2] = sum_bq[t][3] = 0;
+        }
+
+        uint32_t fb[NTILES][2];
+#pragma unroll
+        for (int t = 0; t < NTILES; ++t) {
+            const int bn = warp_n0 + t * 8 + grp;
+            fb[t][0] = Bs[bn][th];
+            fb[t][1] = Bs[bn][4 + th];
+        }
+
+#pragma unroll
+        for (int bp = 0; bp < P; ++bp) {
+            uint32_t fa[4];
+            fa[0] = As[warp_m0 + grp][bp][th];
+            fa[1] = As[warp_m0 + grp + 8][bp][th];
+            fa[2] = As[warp_m0 + grp][bp][4 + th];
+            fa[3] = As[warp_m0 + grp + 8][bp][4 + th];
+#pragma unroll
+            for (int t = 0; t < NTILES; ++t) {
+                int32_t d[4] = {0, 0, 0, 0};
+                lb_bmma_m16n8k256_and_popc(d, fa, fb[t]);
+                if (bp == P - 1) {
+                    sum_bq[t][0] -= (d[0] << (P - 1));
+                    sum_bq[t][1] -= (d[1] << (P - 1));
+                    sum_bq[t][2] -= (d[2] << (P - 1));
+                    sum_bq[t][3] -= (d[3] << (P - 1));
+                } else {
+                    sum_bq[t][0] += (d[0] << bp);
+                    sum_bq[t][1] += (d[1] << bp);
+                    sum_bq[t][2] += (d[2] << bp);
+                    sum_bq[t][3] += (d[3] << bp);
+                }
+            }
+        }
+
+        // 4. Recombine per-group G=256 integer result with group scale into FP32 accumulators
+        const int64_t r_loc0 = row_tile + warp_m0 + grp;
+        const int64_t r_loc1 = r_loc0 + 8;
+        const int64_t gm0    = s0 + r_loc0;
+        const int64_t gm1    = s0 + r_loc1;
+        const float   sc0 = (r_loc0 < m) ? q_scale[(int64_t) gk_idx * M_total + gm0] : 0.0f;
+        const float   sc1 = (r_loc1 < m) ? q_scale[(int64_t) gk_idx * M_total + gm1] : 0.0f;
+        const int32_t sq0 = (r_loc0 < m) ? q_sumq[(int64_t) gk_idx * M_total + gm0]  : 0;
+        const int32_t sq1 = (r_loc1 < m) ? q_sumq[(int64_t) gk_idx * M_total + gm1]  : 0;
+#pragma unroll
+        for (int t = 0; t < NTILES; ++t) {
+            acc_f[t][0] += (float) (2 * sum_bq[t][0] - sq0) * sc0;
+            acc_f[t][1] += (float) (2 * sum_bq[t][1] - sq0) * sc0;
+            acc_f[t][2] += (float) (2 * sum_bq[t][2] - sq1) * sc1;
+            acc_f[t][3] += (float) (2 * sum_bq[t][3] - sq1) * sc1;
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: apply l (PHASE 1) -> FP32 latent a_out, or h (PHASE 2) -> p.y (write or accumulate)
+#pragma unroll
+    for (int t = 0; t < NTILES; ++t) {
+        const int64_t col0   = n0 + warp_n0 + t * 8 + th * 2;
+        const int64_t col1   = col0 + 1;
+        const int64_t r_loc0 = row_tile + warp_m0 + grp;
+        const int64_t r_loc1 = r_loc0 + 8;
+        if (r_loc0 < m) {
+            const int64_t pair0 = s0 + r_loc0;
+            if (PHASE == 1) {
+                if (col0 < N) a_out[pair0 * N + col0] = acc_f[t][0] * __half2float(out_scale[col0]);
+                if (col1 < N) a_out[pair0 * N + col1] = acc_f[t][1] * __half2float(out_scale[col1]);
+            } else {
+                const int64_t dst_row0 = ids_dst ? (int64_t) ids_dst[pair0] : pair0;
+                if (col0 < N) {
+                    const float v = __fmul_rn(acc_f[t][0], __half2float(out_scale[col0]));
+                    p.y[dst_row0 * p.y_stride + col0] = ACCUM ? __fadd_rn(p.y[dst_row0 * p.y_stride + col0], v) : v;
+                }
+                if (col1 < N) {
+                    const float v = __fmul_rn(acc_f[t][1], __half2float(out_scale[col1]));
+                    p.y[dst_row0 * p.y_stride + col1] = ACCUM ? __fadd_rn(p.y[dst_row0 * p.y_stride + col1], v) : v;
+                }
+            }
+        }
+        if (r_loc1 < m) {
+            const int64_t pair1 = s0 + r_loc1;
+            if (PHASE == 1) {
+                if (col0 < N) a_out[pair1 * N + col0] = acc_f[t][2] * __half2float(out_scale[col0]);
+                if (col1 < N) a_out[pair1 * N + col1] = acc_f[t][3] * __half2float(out_scale[col1]);
+            } else {
+                const int64_t dst_row1 = ids_dst ? (int64_t) ids_dst[pair1] : pair1;
+                if (col0 < N) {
+                    const float v = __fmul_rn(acc_f[t][2], __half2float(out_scale[col0]));
+                    p.y[dst_row1 * p.y_stride + col0] = ACCUM ? __fadd_rn(p.y[dst_row1 * p.y_stride + col0], v) : v;
+                }
+                if (col1 < N) {
+                    const float v = __fmul_rn(acc_f[t][3], __half2float(out_scale[col1]));
+                    p.y[dst_row1 * p.y_stride + col1] = ACCUM ? __fadd_rn(p.y[dst_row1 * p.y_stride + col1], v) : v;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(p, w_w32, w_es_w32, q_planes, q_scale, q_sumq, bounds, ids_dst, tile_e, tile_r0, n_live_tiles, a_out, M_total, nw, ng_k);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int PHASE, int P, bool ACCUM>
+static void lb_bmma_launch_gemm(
+        cudaStream_t stream, const lb_params & p,
+        const uint32_t * w_w32, const int64_t w_es_w32,
+        const uint32_t * q_planes, const float * q_scale, const int32_t * q_sumq,
+        const int32_t * bounds, const int32_t * ids_dst,
+        const int32_t * tile_e, const int32_t * tile_r0, const int32_t * n_live_tiles,
+        float * a_out, const int64_t grid_x, const int64_t M_total, const int64_t N,
+        const int nw, const int ng_k, const int bm, const int bn) {
+    const dim3 grid((unsigned) grid_x, (unsigned) ((N + bn - 1) / bn));
+    if (bm == 16) {
+        lb_bmma_gemm_prepacked<PHASE, 16, 64, P, ACCUM><<<grid, 128, 0, stream>>>(
+                p, w_w32, w_es_w32, q_planes, q_scale, q_sumq, bounds, ids_dst, tile_e, tile_r0, n_live_tiles, a_out, M_total, nw, ng_k);
+    } else if (bm == 32) {
+        if (bn == 64) {
+            lb_bmma_gemm_prepacked<PHASE, 32, 64, P, ACCUM><<<grid, 128, 0, stream>>>(
+                    p, w_w32, w_es_w32, q_planes, q_scale, q_sumq, bounds, ids_dst, tile_e, tile_r0, n_live_tiles, a_out, M_total, nw, ng_k);
+        } else {
+            lb_bmma_gemm_prepacked<PHASE, 32, 128, P, ACCUM><<<grid, 128, 0, stream>>>(
+                    p, w_w32, w_es_w32, q_planes, q_scale, q_sumq, bounds, ids_dst, tile_e, tile_r0, n_live_tiles, a_out, M_total, nw, ng_k);
+        }
+    } else {
+        if (bn == 64) {
+            lb_bmma_gemm_prepacked<PHASE, 64, 64, P, ACCUM><<<grid, 128, 0, stream>>>(
+                    p, w_w32, w_es_w32, q_planes, q_scale, q_sumq, bounds, ids_dst, tile_e, tile_r0, n_live_tiles, a_out, M_total, nw, ng_k);
+        } else {
+            lb_bmma_gemm_prepacked<PHASE, 64, 128, P, ACCUM><<<grid, 128, 0, stream>>>(
+                    p, w_w32, w_es_w32, q_planes, q_scale, q_sumq, bounds, ids_dst, tile_e, tile_r0, n_live_tiles, a_out, M_total, nw, ng_k);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int P, bool ACCUM>
+static void lb_bmma_run_path(
+        ggml_backend_cuda_context & ctx, const lb_params & p, const lb_w32_entry * ent,
+        const int32_t * bounds, const int32_t * ids_dst,
+        const int32_t * tile_e, const int32_t * tile_r0, const int32_t * n_live_tiles,
+        const int64_t grid_x_moe, const int bm_moe, const int64_t n_rows) {
+    cudaStream_t stream = ctx.stream();
+    const int id        = ggml_cuda_get_device();
+    const int ng_in     = (int) ((p.d_in + 255) / 256);
+    const int ng_r      = (int) ((p.r + 255) / 256);
+    const int ng_max    = std::max(ng_in, ng_r);
+
+    ggml_cuda_pool_alloc<uint32_t> q_planes(ctx.pool(id), (size_t) ng_max * (size_t) n_rows * (size_t) P * 8);
+    ggml_cuda_pool_alloc<float>    q_scale(ctx.pool(id),  (size_t) ng_max * (size_t) n_rows);
+    ggml_cuda_pool_alloc<int32_t>  q_sumq(ctx.pool(id),   (size_t) ng_max * (size_t) n_rows);
+    ggml_cuda_pool_alloc<float>    a_out(ctx.pool(id),    (size_t) n_rows * (size_t) p.r);
+
+    const bool is_moe = (bounds != nullptr);
+    const int bm1 = is_moe ? bm_moe : (n_rows <= 24 ? 16 : (n_rows <= 64 || p.r <= 1024 ? 32 : 64));
+    const int bn1 = (bm1 == 16 || p.r <= 512) ? 64 : 128;
+    const int bm2 = is_moe ? bm_moe : (n_rows <= 24 ? 16 : (n_rows <= 64 || p.d_out <= 1024 ? 32 : 64));
+    const int bn2 = (bm2 == 16 || p.d_out <= 512) ? 64 : 128;
+    const int64_t gx1 = is_moe ? grid_x_moe : (n_rows + bm1 - 1) / bm1;
+    const int64_t gx2 = is_moe ? grid_x_moe : (n_rows + bm2 - 1) / bm2;
+
+    // Phase 1: prepack (x * g) into G=256 bit-planes, then BMMA against v_w32 -> FP32 latent a_out
+    const dim3 gq1((unsigned) ((n_rows + 3) / 4), (unsigned) ng_in);
+    lb_bmma_quant_pack_g256<1, P><<<gq1, 128, 0, stream>>>(
+            p, nullptr, ids_dst, q_planes.get(), q_scale.get(), q_sumq.get(), n_rows);
+    CUDA_CHECK(cudaGetLastError());
+    lb_launch_count++;
+    lb_bmma_launch_gemm<1, P, false>(
+            stream, p, ent->v_w32, ent->v_es_w32,
+            q_planes.get(), q_scale.get(), q_sumq.get(),
+            bounds, ids_dst, tile_e, tile_r0, n_live_tiles,
+            a_out.get(), gx1, n_rows, p.r, ent->nw_in, ng_in, bm1, bn1);
+    lb_launch_count++;
+
+    // Phase 2: prepack latent a_out into G=256 bit-planes, then BMMA against u_w32 -> y (write or accumulate)
+    const dim3 gq2((unsigned) ((n_rows + 3) / 4), (unsigned) ng_r);
+    lb_bmma_quant_pack_g256<2, P><<<gq2, 128, 0, stream>>>(
+            p, a_out.get(), ids_dst, q_planes.get(), q_scale.get(), q_sumq.get(), n_rows);
+    CUDA_CHECK(cudaGetLastError());
+    lb_launch_count++;
+    lb_bmma_launch_gemm<2, P, ACCUM>(
+            stream, p, ent->u_w32, ent->u_es_w32,
+            q_planes.get(), q_scale.get(), q_sumq.get(),
+            bounds, ids_dst, tile_e, tile_r0, n_live_tiles,
+            nullptr, gx2, n_rows, p.d_out, ent->nw_r, ng_r, bm2, bn2);
+    lb_launch_count++;
+}
+
+static bool lb_bmma_get_weights(
+        const int id, const lb_params & p, cudaStream_t stream,
+        const lb_w32_entry * & e0, const lb_w32_entry * & e1) {
+    e0 = nullptr;
+    e1 = nullptr;
+    if (!p.weights_cacheable || p.r <= 0 || p.d_in <= 0 || p.d_out <= 0) {
+        return false;
+    }
+    if (!ampere_mma_available(ggml_cuda_info().devices[id].cc)) {
+        return false;
+    }
+    e0 = lb_w32_get_or_build(
+            id, p.u, p.u_stride, p.u_es, p.v, p.v_stride, p.v_es, p.d_out, p.d_in, p.r, p.rb, p.n_exp, stream);
+    if (e0 == nullptr) {
+        return false;
+    }
+    if (p.has_res) {
+        if (p.r_r <= 0) {
+            return false;
+        }
+        e1 = lb_w32_get_or_build(
+                id, p.u_r, p.u_r_stride, p.u_r_es, p.v_r, p.v_r_stride, p.v_r_es, p.d_out, p.d_in, p.r_r, p.rb_r, p.n_exp, stream);
+        if (e1 == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool lb_bmma_run(
+        ggml_backend_cuda_context & ctx, const lb_params & p, const int bits,
+        const lb_w32_entry * e0, const lb_w32_entry * e1,
+        const int32_t * bounds, const int32_t * ids_dst,
+        const int64_t n_rows, const int n_groups) {
+    if (n_rows <= 0 || e0 == nullptr || (p.has_res && e1 == nullptr)) {
+        return false;
+    }
+    const int id = ggml_cuda_get_device();
+    cudaStream_t stream = ctx.stream();
+
+    ggml_cuda_pool_alloc<int32_t> tile_e(ctx.pool(id));
+    ggml_cuda_pool_alloc<int32_t> tile_r0(ctx.pool(id));
+    ggml_cuda_pool_alloc<int32_t> n_live_tiles(ctx.pool(id));
+    int bm_moe = 32;
+    int64_t grid_x_moe = 0;
+    if (bounds != nullptr) {
+        bm_moe = lb_pick_tile_tm(n_rows, n_groups, true);
+        grid_x_moe = std::max<int64_t>(1, std::min<int64_t>(n_rows, n_rows / bm_moe + n_groups));
+        tile_e.alloc((size_t) grid_x_moe);
+        tile_r0.alloc((size_t) grid_x_moe);
+        n_live_tiles.alloc(1);
+        lb_build_tile_schedule<<<1, 256, 0, stream>>>(bounds, n_groups, bm_moe, tile_e.get(), tile_r0.get(), n_live_tiles.get());
+        CUDA_CHECK(cudaGetLastError());
+        lb_launch_count++;
+    }
+
+    auto dispatch = [&](const lb_params & pp, const lb_w32_entry * ent, bool accum) {
+        if (accum) {
+            if (bits == 8)      lb_bmma_run_path<8, true>(ctx, pp, ent, bounds, ids_dst, tile_e.get(), tile_r0.get(), n_live_tiles.get(), grid_x_moe, bm_moe, n_rows);
+            else if (bits == 6) lb_bmma_run_path<6, true>(ctx, pp, ent, bounds, ids_dst, tile_e.get(), tile_r0.get(), n_live_tiles.get(), grid_x_moe, bm_moe, n_rows);
+            else                lb_bmma_run_path<4, true>(ctx, pp, ent, bounds, ids_dst, tile_e.get(), tile_r0.get(), n_live_tiles.get(), grid_x_moe, bm_moe, n_rows);
+        } else {
+            if (bits == 8)      lb_bmma_run_path<8, false>(ctx, pp, ent, bounds, ids_dst, tile_e.get(), tile_r0.get(), n_live_tiles.get(), grid_x_moe, bm_moe, n_rows);
+            else if (bits == 6) lb_bmma_run_path<6, false>(ctx, pp, ent, bounds, ids_dst, tile_e.get(), tile_r0.get(), n_live_tiles.get(), grid_x_moe, bm_moe, n_rows);
+            else                lb_bmma_run_path<4, false>(ctx, pp, ent, bounds, ids_dst, tile_e.get(), tile_r0.get(), n_live_tiles.get(), grid_x_moe, bm_moe, n_rows);
+        }
+    };
+
+    dispatch(p, e0, false);
+    if (p.has_res) {
+        dispatch(lb_res_params(p), e1, true);
+    }
+    return true;
+}
+
+static bool lb_bmma_try_run_dense(ggml_backend_cuda_context & ctx, const lb_params & p) {
+    const int bits = lb_bmma_bits(false);
+    if (bits == 0 || p.n < LB_BMMA_MIN_N) {
+        return false;
+    }
+    const lb_w32_entry * e0 = nullptr;
+    const lb_w32_entry * e1 = nullptr;
+    if (!lb_bmma_get_weights(ggml_cuda_get_device(), p, ctx.stream(), e0, e1)) {
+        return false;
+    }
+    return lb_bmma_run(ctx, p, bits, e0, e1, nullptr, nullptr, p.n, 1);
+}
 #else
 #define LB_HAVE_TILE 0
+#define LB_HAVE_BMMA 0
 #endif
 
 // ---------------------------------------------------------------- mat-mat path
@@ -2053,6 +2580,13 @@ void ggml_cuda_op_littlebit_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor
         GGML_ABORT("GGML_CUDA_LITTLEBIT must be auto, mv, tile or gemm");
     }
     bool use_mm = p.n > LB_MV_MAX_N;
+    const bool mode_auto = (mode == nullptr || mode[0] == '\0' || strcmp(mode, "auto") == 0);
+#if LB_HAVE_BMMA
+    if (mode_auto && lb_bmma_try_run_dense(ctx, p)) {
+        return;
+    }
+#endif
+    GGML_UNUSED(mode_auto);
     // The cuBLAS path unpacks both sign matrices to F16 per call: (d_in + d_out) * rank * 2 bytes of scratch. It is faster than the tile
     // kernel on the shapes measured (granitemoe attention, 1.1x; 4096 x 4096, 2x), so it stays the default while that scratch is small;
     // above LB_TILE_PLAIN_SCRATCH the tile kernel (no F16 weights) takes over. GGML_CUDA_LITTLEBIT=tile | gemm forces either.
@@ -2412,6 +2946,41 @@ static void lb_mat_mat_id(ggml_backend_cuda_context & ctx, const lb_params & p, 
         run_group_path(lb_res_params(p), true);
     }
 }
+
+#if LB_HAVE_BMMA
+static bool lb_bmma_should_run_moe(const lb_params & p, const int64_t n_pairs) {
+    if (lb_bmma_bits(true) == 0) {
+        return false;
+    }
+    const char * id_mode = getenv("GGML_CUDA_LITTLEBIT_ID");
+    if (id_mode != nullptr && id_mode[0] != '\0' && strcmp(id_mode, "auto") != 0) {
+        return false;
+    }
+    if (n_pairs <= 0 || n_pairs >= INT32_MAX / 8) {
+        return false;
+    }
+    return (n_pairs >= LB_BMMA_MOE_MIN_PAIRS) || (p.n_exp > 0 && n_pairs >= 16 * p.n_exp);
+}
+
+static bool lb_bmma_try_run_moe(ggml_backend_cuda_context & ctx, const lb_params & p, const int64_t n_pairs) {
+    const int bits = lb_bmma_bits(true);
+    if (bits == 0) {
+        return false;
+    }
+    const int id = ggml_cuda_get_device();
+    cudaStream_t stream = ctx.stream();
+    const lb_w32_entry * e0 = nullptr;
+    const lb_w32_entry * e1 = nullptr;
+    if (!lb_bmma_get_weights(id, p, stream, e0, e1)) {
+        return false;
+    }
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(id), (size_t) n_pairs);
+    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(id), (size_t) n_pairs);
+    ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(id), (size_t) p.n_exp + 1);
+    lb_launch_ids_sort(p, n_pairs, ids_src1.get(), ids_dst.get(), bounds.get(), stream);
+    return lb_bmma_run(ctx, p, bits, e0, e1, bounds.get(), ids_dst.get(), n_pairs, (int) p.n_exp);
+}
+#endif
 #else
 #define LB_HAVE_GROUPED 0
 static bool lb_id_use_grouped(const lb_params &, const int64_t) { return false; }
@@ -2544,6 +3113,15 @@ void ggml_cuda_op_littlebit_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_ten
     }
 
     const int64_t n_pairs = ids->ne[0] * ids->ne[1];
+#if LB_HAVE_BMMA && LB_HAVE_GROUPED
+    if (lb_bmma_should_run_moe(p, n_pairs)) {
+        p.y = (float *) dst->data;
+        p.n = n_pairs;
+        if (lb_bmma_try_run_moe(ctx, p, n_pairs)) {
+            return;
+        }
+    }
+#endif
     if (lb_id_use_grouped(p, n_pairs)) {
         p.y = (float *) dst->data;
         p.n = n_pairs;
@@ -2567,4 +3145,36 @@ void ggml_cuda_op_littlebit_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_ten
             }
         }
     }
+}
+
+static __global__ void k_littlebit_unpack_f32(
+        const uint8_t * __restrict__ src,
+        float         * __restrict__ dst,
+        const int64_t r,
+        const int64_t rb,
+        const int64_t nrows,
+        const int64_t src_nb1,
+        const int64_t dst_nb1_f) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = r * nrows;
+    if (idx >= total) return;
+    const int64_t row = idx / r;
+    const int64_t col = idx - row * r;
+    const uint8_t byte = src[row * src_nb1 + (col >> 3)];
+    dst[row * dst_nb1_f + col] = ((byte >> (col & 7)) & 1u) ? 1.0f : -1.0f;
+}
+
+void ggml_cuda_op_littlebit_unpack(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_I8 && dst->type == GGML_TYPE_F32);
+    const int64_t r     = dst->ne[0];
+    const int64_t nrows = dst->ne[1];
+    const int64_t rb    = src0->ne[0];
+    const int64_t total = r * nrows;
+    if (total <= 0) return;
+    const int block = 256;
+    const int grid  = (int) ((total + block - 1) / block);
+    k_littlebit_unpack_f32<<<grid, block, 0, ctx.stream()>>>(
+        (const uint8_t *) src0->data, (float *) dst->data,
+        r, rb, nrows, (int64_t) src0->nb[1], (int64_t) (dst->nb[1] / sizeof(float)));
 }

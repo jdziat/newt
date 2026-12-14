@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <fstream>
 #include <list>
@@ -567,6 +568,24 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     postprocess_cpu_params(params.speculative.cpuparams,       &params.cpuparams);
     postprocess_cpu_params(params.speculative.cpuparams_batch, &params.cpuparams_batch);
+
+    if (params.spec_escalate.depth_min < 0) {
+        params.spec_escalate.depth_min = 0;
+    }
+    if (params.spec_escalate.depth_max < params.spec_escalate.depth_min) {
+        params.spec_escalate.depth_max = params.spec_escalate.depth_min;
+    }
+    if (params.spec_escalate.depth_init < params.spec_escalate.depth_min) {
+        params.spec_escalate.depth_init = params.spec_escalate.depth_min;
+    } else if (params.spec_escalate.depth_init > params.spec_escalate.depth_max) {
+        params.spec_escalate.depth_init = params.spec_escalate.depth_max;
+    }
+    if (params.spec_escalate.branch < 1) {
+        params.spec_escalate.branch = 1;
+    }
+    if (params.spec_escalate.max_nodes < 1) {
+        params.spec_escalate.max_nodes = 1;
+    }
 
     if (params.prompt_cache_all && (params.interactive || params.interactive_first)) {
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
@@ -1874,6 +1893,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_sparam());
     add_opt(common_arg(
+        {"--think-branch-penalty"}, "N",
+        string_format("subtract N from logits of overthinking branch-marker tokens ('Wait', 'But', 'Alternatively', ...) while inside <think>...</think> (default: %.2f, 0.0 = disabled)", (double)params.sampling.think_branch_penalty),
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v < 0.0f) {
+                throw std::runtime_error(string_format("error: think-branch-penalty must be >= 0.0, got %.2f\n", v));
+            }
+            params.sampling.think_branch_penalty = v;
+        }
+    ).set_sparam().set_env("LLAMA_ARG_THINK_BRANCH_PENALTY"));
+    add_opt(common_arg(
         {"--adaptive-target"}, "N",
         string_format("adaptive-p: select tokens near this probability (valid range 0.0 "
                       "to 1.0; negative = disabled) (default: %.2f)\n"
@@ -2123,6 +2153,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.no_host = true;
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
+    add_opt(common_arg(
+        {"--loop-kv-compress"}, "MODE",
+        "cross-loop KV cache compression mode for looped architectures: none, residual2, loopvq (default: none)",
+        [](common_params & params, const std::string & value) {
+            if (value == "none" || value == "off" || value == "0") {
+                params.loop_kv_mode = LLAMA_LOOP_KV_MODE_NONE;
+            } else if (value == "residual2" || value == "residual" || value == "1") {
+                params.loop_kv_mode = LLAMA_LOOP_KV_MODE_RESIDUAL_2BIT;
+            } else if (value == "loopvq" || value == "vq" || value == "2") {
+                params.loop_kv_mode = LLAMA_LOOP_KV_MODE_LOOP_VQ;
+            } else {
+                throw std::invalid_argument("--loop-kv-compress must be one of: none, residual2, loopvq");
+            }
+        }
+    ).set_env("LLAMA_ARG_LOOP_KV_COMPRESS"));
     add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
@@ -3982,6 +4027,139 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V_DRAFT"));
 
+    // cross-precision speculative escalation parameters
+    add_opt(common_arg(
+        {"--spec-escalate"}, {"--no-spec-escalate"},
+        "enable cross-precision speculative escalation engine (default: disabled)",
+        [](common_params & params, bool value) {
+            params.spec_escalate.enabled = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_ESCALATE"));
+    add_opt(common_arg(
+        {"--spec-escalate-verifier-url"}, "URL",
+        "remote high-precision verifier HTTP endpoint for speculative escalation (e.g. http://strix-halo:8080; empty = use local main model as verifier)",
+        [](common_params & params, const std::string & value) {
+            params.spec_escalate.verifier_url = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_ESCALATE_VERIFIER_URL"));
+    add_opt(common_arg(
+        {"--spec-escalate-verifier-api-key"}, "KEY",
+        "optional Bearer token for authenticating against --spec-escalate-verifier-url",
+        [](common_params & params, const std::string & value) {
+            params.spec_escalate.verifier_api_key = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_ESCALATE_VERIFIER_API_KEY"));
+    add_opt(common_arg(
+        {"--spec-escalate-depth-min"}, "N",
+        string_format("minimum AIMD draft depth for speculative escalation (default: %d)", params.spec_escalate.depth_min),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--spec-escalate-depth-min must be >= 0");
+            }
+            params.spec_escalate.depth_min = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-escalate-depth-max"}, "N",
+        string_format("maximum AIMD draft depth for speculative escalation (default: %d)", params.spec_escalate.depth_max),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--spec-escalate-depth-max must be >= 1");
+            }
+            params.spec_escalate.depth_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-escalate-depth-init"}, "N",
+        string_format("initial AIMD draft depth for speculative escalation (default: %d)", params.spec_escalate.depth_init),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--spec-escalate-depth-init must be >= 0");
+            }
+            params.spec_escalate.depth_init = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-escalate-branch"}, "N",
+        string_format("speculative tree branching width for speculative escalation (default: %d)", params.spec_escalate.branch),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--spec-escalate-branch must be >= 1");
+            }
+            params.spec_escalate.branch = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-escalate-max-nodes"}, "N",
+        string_format("maximum speculative tree nodes per verify pass (default: %d)", params.spec_escalate.max_nodes),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--spec-escalate-max-nodes must be >= 1");
+            }
+            params.spec_escalate.max_nodes = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-escalate-divergence-log"}, "PATH",
+        "optional JSONL file path to append Silver-Bullet / OPDVR divergence telemetry events",
+        [](common_params & params, const std::string & value) {
+            params.spec_escalate.divergence_log = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_ESCALATE_DIVERGENCE_LOG"));
+
+    add_opt(common_arg(
+        {"--dynaexq-budget-gb", "--dynaexq-vram-gb"}, "GB",
+        "DynaExq VRAM hot-cache budget in GiB for async FP8/F16 hot-expert promotion over 1-bit VRAM floor (default: 0 = disabled)",
+        [](common_params & params, const std::string & value) {
+            const double v = std::stod(value);
+            if (!std::isfinite(v) || v < 0.0) {
+                throw std::invalid_argument("--dynaexq-budget-gb must be a finite number >= 0");
+            }
+            params.dynaexq.budget_gb = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_DYNAEXQ_BUDGET_GB"));
+    add_opt(common_arg(
+        {"--dynaexq-hp-gguf"}, "FNAME",
+        "path to high-precision donor GGUF (F16/BF16/Q8_0/Q4_K) supplying pinned Host-RAM experts for DynaExq promotion",
+        [](common_params & params, const std::string & value) {
+            params.dynaexq.hp_gguf_path = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_DYNAEXQ_HP_GGUF"));
+    add_opt(common_arg(
+        {"--dynaexq-dtype"}, "fp8|f16",
+        "DynaExq promoted hot-expert precision: fp8 (E4M3, default) or f16",
+        [](common_params & params, const std::string & value) {
+            if (value == "fp8" || value == "fp8_e4m3") {
+                params.dynaexq.hp_dtype = 0;
+            } else if (value == "f16" || value == "fp16") {
+                params.dynaexq.hp_dtype = 3;
+            } else {
+                throw std::invalid_argument("--dynaexq-dtype must be 'fp8' or 'f16'");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--dynaexq-promote-topk"}, "N",
+        "max uncached experts enqueued for async H2D promotion per token/layer (default: 4)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--dynaexq-promote-topk must be >= 0");
+            }
+            params.dynaexq.promote_top_k = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--dynaexq-ewma-alpha"}, "ALPHA",
+        "EWMA routing heat alpha for DynaExq hot-expert tracking (default: 0.05)",
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v <= 0.0f || v > 1.0f) {
+                throw std::invalid_argument("--dynaexq-ewma-alpha must be a finite number in (0, 1]");
+            }
+            params.dynaexq.ewma_alpha = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}));
+
     add_opt(common_arg(
         {"-mv", "--model-vocoder"}, "FNAME",
         "vocoder model for audio generation (default: unused)",
@@ -4075,11 +4253,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int epochs) { params.lr.epochs = epochs; }
     ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
     add_opt(common_arg(
-        {"-opt", "--optimizer"}, "NAME", "adamw (default), sgd, sgdm, lion, adafactor, adamw8bit, adamw4bit, lion8bit or lion4bit (see docs/training-optimizers.md)",
+        {"-opt", "--optimizer"}, "NAME", "adamw (default), sgd, sgdm, lion, adafactor, adamw8bit, adamw4bit, lion8bit, lion4bit, adopt, apollo, dion, resqadam, meqmuon or normuon (see docs/training-optimizers.md)",
         [](common_params & params, const std::string & name) {
             params.optimizer = common_opt_get_optimizer(name.c_str());
             if (params.optimizer == GGML_OPT_OPTIMIZER_TYPE_COUNT) {
-                throw std::invalid_argument("invalid --optimizer, valid options: adamw, sgd, sgdm, lion, adafactor, adamw8bit, adamw4bit, lion8bit, lion4bit");
+                throw std::invalid_argument("invalid --optimizer, valid options: adamw, sgd, sgdm, lion, adafactor, adamw8bit, adamw4bit, lion8bit, lion4bit, adopt, apollo, dion, resqadam, meqmuon, normuon");
             }
         }
     ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));

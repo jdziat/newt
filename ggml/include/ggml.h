@@ -617,12 +617,24 @@ extern "C" {
         GGML_OP_DSV4_TOPK,   // DeepSeek-V4 sorted top-k indices of the rows (descending, ties to the LOWEST index), see ggml_dsv4_topk
         GGML_OP_LITTLEBIT_MUL_MAT, // LittleBit factored 1-bit linear Y = X W^T, W = diag(h) U diag(l) V^T diag(g), see ggml_littlebit_mul_mat
         GGML_OP_LITTLEBIT_MUL_MAT_ID, // the same with one factor set per expert, selected by ids (like MUL_MAT_ID), see ggml_littlebit_mul_mat_id
+        GGML_OP_LITTLEBIT_UNPACK, // unpack packed 1-bit sign matrix I8 [ceil(r/8), rows] -> F32 [r, rows] (+1/-1) for Tier 2A scales-only QAT
+        GGML_OP_TOPK_TAIL_KL,     // exact tail-preserving Top-K KL divergence on logits [V, T] against cached teacher (idx [K, T], logp [K, T])
+        GGML_OP_TOPK_TAIL_KL_BACK, // backward pass of GGML_OP_TOPK_TAIL_KL w.r.t. student logits [V, T]
         GGML_OP_OPT_STEP_EX, // extended optimizer step (Lion, Adafactor, 8-bit AdamW, SGD momentum, AdamW) on F32 / BF16 / F16 parameters with stochastic rounding, see ggml_opt_step_ex
         GGML_OP_TEQUILA_MUL_MAT,       // Tequila 1.58-bit packed 5-trit/byte ternary linear Y = (alpha * W_tern) X + bias, see ggml_tequila_mul_mat
         GGML_OP_TEQUILA_MUL_MAT_ID,    // Tequila 1.58-bit expert stack (MoE), selected per (slot, token) by ids, see ggml_tequila_mul_mat_id
         GGML_OP_SPARSE_CSR_MUL_MAT,    // Sparse CSR FP16/F32 super-weight residual Y = W_csr X, see ggml_sparse_csr_mul_mat
         GGML_OP_SPARSE_CSR_MUL_MAT_ID, // Sparse CSR FP16/F32 super-weight residual per expert (MoE), see ggml_sparse_csr_mul_mat_id
         GGML_OP_SUPER_EXPERT_ROUTE,    // Super-Expert routing: maps routed expert ids to se_slot_ids (I32) or se_mask (F32), see ggml_super_expert_route_{ids,mask}
+        GGML_OP_NESTQUANT_E8_MUL_MAT,     // NestQuant 8D Gosset E8 nested lattice linear (E8/q*E8) + optional fused SVDQuant FP16 L1/L2 branch
+        GGML_OP_NESTQUANT_E8_MUL_MAT_ID,  // NestQuant 8D Gosset E8 expert stack (MoE), selected per (slot, token) by ids + optional SVDQuant
+        GGML_OP_FLUTE_LUT_MUL_MAT,        // FLUTE pre-expanded SRAM-LUT linear (2/4-bit) + optional fused SVDQuant FP16 L1/L2 branch
+        GGML_OP_FLUTE_LUT_MUL_MAT_ID,     // FLUTE pre-expanded SRAM-LUT expert stack (MoE), selected per (slot, token) by ids + optional SVDQuant
+        GGML_OP_QTIP_MUL_MAT,             // QTIP bitshift trellis VQ linear (L-bit shift register, R-bit packed stream)
+        GGML_OP_QTIP_MUL_MAT_ID,          // QTIP bitshift trellis VQ expert stack (MoE), selected per (slot, token) by ids
+        GGML_OP_DYNAEXQ_OVERRIDE_ID,      // DynaExq post-floor hot-expert FP8/F16 override (replaces resident hot experts, keeps 1-bit floor for cold)
+        GGML_OP_BITCOS_MUL_MAT,           // BITCOS zero-density ternary linear (~1.48 bpw): bitmap + compacted signs + row_nz_off + scales + optional bias, see ggml_bitcos_mul_mat
+        GGML_OP_BITCOS_MUL_MAT_ID,        // BITCOS zero-density ternary expert stack (MoE), selected per (slot, token) by ids, see ggml_bitcos_mul_mat_id
 
         GGML_OP_COUNT,
     };
@@ -650,7 +662,8 @@ extern "C" {
         GGML_UNARY_OP_CEIL,
         GGML_UNARY_OP_ROUND,
         GGML_UNARY_OP_TRUNC,
-        GGML_UNARY_OP_SIGN_STE, // forward: +1 for x >= 0 else -1 (the packing convention); backward: d/dx tanh(k x) (LittleBit SmoothSign)
+        GGML_UNARY_OP_SIGN_STE,       // forward: +1 for x >= 0 else -1 (the packing convention); backward: d/dx tanh(k x) (LittleBit SmoothSign)
+        GGML_UNARY_OP_MXFP4_EDEN_STE, // forward: Quartet II MS-EDEN unbiased NVFP4 (B=16) / MXFP4 (B=32); backward: identity STE
 
         GGML_UNARY_OP_COUNT,
     };
@@ -1072,6 +1085,12 @@ extern "C" {
     //   h: F16 [d_out], g: F16 [d_in], l: F16 [r]
     // result F32 [d_out, n]. Padding bits past rank r in the last byte are ignored.
     // The residual path is a second call summed with ggml_add (the op has no room for 11 sources).
+    // Unpack packed 1-bit sign matrix I8 [ceil(r/8), rows] -> F32 [r, rows] (+1.0f for bit 1, -1.0f for bit 0).
+    GGML_API struct ggml_tensor * ggml_littlebit_unpack(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed_signs,
+            int64_t               rank);
+
     GGML_API struct ggml_tensor * ggml_littlebit_mul_mat(
             struct ggml_context * ctx,
             struct ggml_tensor  * u,
@@ -1173,6 +1192,45 @@ extern "C" {
             struct ggml_tensor  * ids,
             int64_t               d_in);
 
+    // BITCOS zero-density ternary linear (~1.48 bpw): LSB-first presence bitmap + compacted sign stream.
+    //   bitmap:     I8 [(d_in + 7) / 8, d_out] (LSB-first presence bit: 1 = nonzero)
+    //   signs:      I8 [max(1, (total_nz + 7) / 8)] (1D LSB-first compacted sign stream: 1 = +1, 0 = -1)
+    //   row_nz_off: I32 [d_out + 1] (monotonically non-decreasing prefix bit offsets into signs)
+    //   scales:     F16 or F32 [d_out] (per-row) or [1] (per-tensor)
+    //   bias:       optional (NULL allowed), F32 or F16 [d_out]
+    //   x:          F32 [d_in, n_tok]
+    //   d_in:       exact input feature dimension (stored in op_params[0]; has_bias in op_params[1])
+    // result F32 [d_out, n_tok].
+    GGML_API struct ggml_tensor * ggml_bitcos_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * bitmap,
+            struct ggml_tensor  * signs,
+            struct ggml_tensor  * row_nz_off,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * x,
+            int64_t               d_in);
+
+    // BITCOS zero-density ternary expert stack (MoE):
+    //   bitmap:     I8 [(d_in + 7) / 8, d_out, n_expert]
+    //   signs:      I8 [max(1, (total_nz + 7) / 8)] (1D compacted sign stream across row_idx = e * d_out + r)
+    //   row_nz_off: I32 [d_out * n_expert + 1] (monotonically non-decreasing prefix bit offsets into signs)
+    //   scales:     F16 or F32 [d_out, n_expert] or [1, n_expert]
+    //   bias:       optional (NULL allowed), F32 or F16 [d_out, n_expert]
+    //   x:          F32 [d_in, n_x, n_tok]   ids: I32 [n_used, n_tok]   (n_used % n_x == 0; ids < 0 skipped/zeroed)
+    //   d_in:       exact input feature dimension (stored in op_params[0]; has_bias in op_params[1])
+    // result F32 [d_out, n_used, n_tok].
+    GGML_API struct ggml_tensor * ggml_bitcos_mul_mat_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * bitmap,
+            struct ggml_tensor  * signs,
+            struct ggml_tensor  * row_nz_off,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            int64_t               d_in);
+
     // Sparse CSR residual linear (SpQR / Apple Super Weights):
     //   y[r, t] = sum_{p = row_ptr[r] .. row_ptr[r+1]-1} val[p] * x[col_idx[p], t]
     //   row_ptr: I32 [d_out + 1]
@@ -1218,6 +1276,140 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * ids,
             struct ggml_tensor  * se_ids);
+
+    // NestQuant 8D Gosset E8 nested lattice linear (E8 / q*E8, q in {2, 3, 4}) with optional fused SVDQuant FP16 low-rank branch:
+    //   Y = X @ W_e8^T  (+  (X @ L2^T) @ L1^T)
+    //   codes:        I8 [d_in/8, d_out] (q=2) or I16 [d_in/8, d_out] (q=3 or q=4)
+    //   scales:       F16 [d_in/group_size, d_out]
+    //   x:            F32 [d_in, n_tok] (assumed already in rotated basis when hadamard_dim > 0)
+    //   l1, l2:       optional (both NULL or both non-NULL): l1 F16 [rank, d_out], l2 F16 [d_in, rank]
+    //   op_params:    [q, group_size, rank, hadamard_dim] (4 x int32_t)
+    // result F32 [d_out, n_tok].
+    GGML_API struct ggml_tensor * ggml_nestquant_e8_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * codes,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * l1,
+            struct ggml_tensor  * l2,
+            int32_t               q,
+            int32_t               group_size,
+            int32_t               hadamard_dim);
+
+    // NestQuant 8D Gosset E8 expert stack (MoE) with optional fused SVDQuant FP16 low-rank branch:
+    //   codes:        I8 (q=2) or I16 (q=3/4) [d_in/8, d_out, n_expert]
+    //   scales:       F16 [d_in/group_size, d_out, n_expert]
+    //   x:            F32 [d_in, n_x, n_tok]   ids: I32 [n_used, n_tok]   (n_used % n_x == 0)
+    //   l1, l2:       optional: l1 F16 [rank, d_out, n_expert], l2 F16 [d_in, rank, n_expert]
+    //   op_params:    [q, group_size, rank, hadamard_dim] (4 x int32_t)
+    // result F32 [d_out, n_used, n_tok].
+    GGML_API struct ggml_tensor * ggml_nestquant_e8_mul_mat_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * codes,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * l1,
+            struct ggml_tensor  * l2,
+            int32_t               q,
+            int32_t               group_size,
+            int32_t               hadamard_dim);
+
+    // FLUTE pre-expanded SRAM-LUT linear (2-bit or 4-bit) with optional fused SVDQuant FP16 low-rank branch:
+    //   Y = X @ W_flute^T  (+  (X @ L2^T) @ L1^T)
+    //   packed:       I8 [d_in / (8/bits), d_out]
+    //   scales:       F16 [d_in / group_size, d_out]
+    //   vec_lut:      F32 [256 * (8/bits)] (1024 floats for bits=2, 512 floats for bits=4)
+    //   x:            F32 [d_in, n_tok]
+    //   l1, l2:       optional: l1 F16 [rank, d_out], l2 F16 [d_in, rank]
+    //   op_params:    [bits, group_size, rank] (3 x int32_t)
+    // result F32 [d_out, n_tok].
+    GGML_API struct ggml_tensor * ggml_flute_lut_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * vec_lut,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * l1,
+            struct ggml_tensor  * l2,
+            int32_t               bits,
+            int32_t               group_size);
+
+    // FLUTE pre-expanded SRAM-LUT expert stack (MoE) with optional fused SVDQuant FP16 low-rank branch:
+    //   packed:       I8 [d_in / (8/bits), d_out, n_expert]
+    //   scales:       F16 [d_in / group_size, d_out, n_expert]
+    //   vec_lut:      F32 [256 * (8/bits)]
+    //   x:            F32 [d_in, n_x, n_tok]   ids: I32 [n_used, n_tok]   (n_used % n_x == 0)
+    //   l1, l2:       optional: l1 F16 [rank, d_out, n_expert], l2 F16 [d_in, rank, n_expert]
+    //   op_params:    [bits, group_size, rank] (3 x int32_t)
+    // result F32 [d_out, n_used, n_tok].
+    GGML_API struct ggml_tensor * ggml_flute_lut_mul_mat_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * vec_lut,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * l1,
+            struct ggml_tensor  * l2,
+            int32_t               bits,
+            int32_t               group_size);
+
+    // QTIP Viterbi bitshift trellis VQ linear:
+    //   state_{t+1} = ((state_t << R) | sym_t) & ((1 << L) - 1), w_t = scale * codebook[state_{t+1}]
+    //   packed_bits:  I8 [(d_in * R + 7) / 8, d_out]
+    //   scales:       F16 [d_in / group_size, d_out]
+    //   init_states:  I16 [d_in / group_size, d_out] (uint16_t initial shift-register states per group)
+    //   codebook:     F32 [1 << L]
+    //   x:            F32 [d_in, n_tok]
+    //   op_params:    [d_in, L, R, group_size] (4 x int32_t)
+    // result F32 [d_out, n_tok].
+    GGML_API struct ggml_tensor * ggml_qtip_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed_bits,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * init_states,
+            struct ggml_tensor  * codebook,
+            struct ggml_tensor  * x,
+            int32_t               d_in,
+            int32_t               L,
+            int32_t               R,
+            int32_t               group_size);
+
+    // QTIP Viterbi bitshift trellis VQ expert stack (MoE):
+    //   packed_bits:  I8 [(d_in * R + 7) / 8, d_out, n_expert]
+    //   scales:       F16 [d_in / group_size, d_out, n_expert]
+    //   init_states:  I16 [d_in / group_size, d_out, n_expert]
+    //   codebook:     F32 [1 << L]
+    //   x:            F32 [d_in, n_x, n_tok]   ids: I32 [n_used, n_tok]   (n_used % n_x == 0)
+    //   op_params:    [d_in, L, R, group_size] (4 x int32_t)
+    // result F32 [d_out, n_used, n_tok].
+    GGML_API struct ggml_tensor * ggml_qtip_mul_mat_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed_bits,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * init_states,
+            struct ggml_tensor  * codebook,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            int32_t               d_in,
+            int32_t               L,
+            int32_t               R,
+            int32_t               group_size);
+
+    // DynaExq post-floor hot-expert override:
+    //   y_floor: F32 [d_out, n_used, n_tok]  (1-bit/Sub-MoE/Tequila VRAM floor output)
+    //   x:       F32 [d_in,  n_x,    n_tok]  (n_used % n_x == 0)
+    //   ids:     I32 [n_used, n_tok]         (routed expert IDs)
+    //   op_params: packed 32-byte ggml_dynaexq_override_params (mgr, hooks, layer, hp_dtype, record_routing)
+    GGML_API struct ggml_tensor * ggml_dynaexq_override_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * y_floor,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            const void          * op_params,
+            size_t                op_params_bytes,
+            bool                  inplace);
 
     // dst[i0, i1, i2] = a[i0, i1, i2] + b[i0, ids[i1, i2]]
     GGML_API struct ggml_tensor * ggml_add_id(
@@ -1582,6 +1774,14 @@ extern "C" {
             float                 noise_scale,
             uint32_t              seed,
             float                 trust_radius);
+
+    // Quartet II / MS-EDEN unbiased NVFP4 (block_size=16, E4M3) / MXFP4 (block_size=32, E8M0) STE quantizer.
+    GGML_API struct ggml_tensor * ggml_mxfp4_eden_ste(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int32_t               block_size,
+            uint32_t              seed,
+            bool                  use_hadamard);
 
     GGML_API struct ggml_tensor * ggml_trunc(
             struct ggml_context * ctx,
@@ -3141,6 +3341,23 @@ extern "C" {
             struct ggml_tensor  * a,  // logits
             struct ggml_tensor  * b,  // labels
             struct ggml_tensor  * c); // gradients of cross_entropy_loss result
+
+    // Exact tail-preserving Top-K KL(p_T || p_S):
+    //   logits:      F32 [V, T]
+    //   topk_idx:    I32 [K, T] (teacher top-K token ids; negative ids ignored)
+    //   topk_logp_t: F32 [K, T] (teacher log_softmax values at topk_idx; K=1 with logp=0 gives exact sparse CE)
+    GGML_API struct ggml_tensor * ggml_topk_tail_kl(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * topk_idx,
+            struct ggml_tensor  * topk_logp_t);
+
+    GGML_API struct ggml_tensor * ggml_topk_tail_kl_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * grad,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * topk_idx,
+            struct ggml_tensor  * topk_logp_t);
 
     // Chunked cross-entropy loss: computes loss without materializing full [vocab, seq] logits.
     // Takes hidden_states + lm_head_weight directly, processes vocabulary in chunks using online log-sum-exp.

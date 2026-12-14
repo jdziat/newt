@@ -1,3 +1,65 @@
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifndef GGML_CUDA_FA4_EXP2_DEFINED
+#define GGML_CUDA_FA4_EXP2_DEFINED
+
+// FlashAttention-4 polynomial exp2 SFU-overlap helper:
+// On Hopper (sm_90) and Blackwell (sm_100/sm_120), Tensor Core throughput exceeds the Special Function
+// Unit (ex2.approx.f32). Evaluating 2^x via a degree-4 minimax polynomial on FP32 FMA pipes lets softmax
+// execute in parallel with Tensor Core MMA instead of stalling on SFU.
+// Gate softmax usage via -DGGML_CUDA_FA4_POLY_EXP2; exact expf remains the default when unset.
+#if defined(__CUDACC__)
+#define GGML_FATTN_HD_INLINE static __host__ __device__ __forceinline__
+#elif defined(__HIPCC__)
+#define GGML_FATTN_HD_INLINE static __host__ __device__ __attribute__((always_inline)) inline
+#else
+#define GGML_FATTN_HD_INLINE static inline
+#endif
+
+GGML_FATTN_HD_INLINE float fattn_fast_exp2_fma(const float x) {
+    if (x < -126.0f) {
+        return 0.0f;
+    }
+    const float xc = x > 127.0f ? 127.0f : x;
+    const float nf = floorf(xc);
+    const float f  = xc - nf;
+    const int   n  = (int) nf;
+
+    // Degree-4 minimax polynomial approximation of 2^f on [0, 1] via 4 FP32 FMAs
+    // (max relative error ~4.0e-6 across [-20, 0]).
+    constexpr float c0 = 1.00000396f;
+    constexpr float c1 = 0.69298853f;
+    constexpr float c2 = 0.24147701f;
+    constexpr float c3 = 0.05200020f;
+    constexpr float c4 = 0.01352239f;
+
+    float p = fmaf(c4, f, c3);
+    p = fmaf(p, f, c2);
+    p = fmaf(p, f, c1);
+    p = fmaf(p, f, c0);
+
+    const uint32_t exp_bits = (uint32_t)(n + 127) << 23;
+    float scale;
+#if defined(__CUDA_ARCH__)
+    scale = __uint_as_float(exp_bits);
+#else
+    memcpy(&scale, &exp_bits, sizeof(scale));
+#endif
+    return p * scale;
+}
+
+GGML_FATTN_HD_INLINE float fattn_fast_exp_fma(const float x) {
+    constexpr float LOG2E = 1.44269504088896340736f;
+    return fattn_fast_exp2_fma(x * LOG2E);
+}
+
+#undef GGML_FATTN_HD_INLINE
+#endif // !GGML_CUDA_FA4_EXP2_DEFINED
+
+#ifndef GGML_CUDA_FA4_EXP2_ONLY
+
 #include "common.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
@@ -5,6 +67,107 @@
 #include "fattn-common.cuh"
 
 using namespace ggml_cuda_mma;
+
+static __device__ __forceinline__ float fattn_softmax_expf(const float x) {
+#if defined(GGML_CUDA_FA4_POLY_EXP2)
+    return fattn_fast_exp_fma(x);
+#else
+    return expf(x);
+#endif // defined(GGML_CUDA_FA4_POLY_EXP2)
+}
+
+#ifdef FP8_MMA_AVAILABLE
+static __device__ __forceinline__ float fattn_h2_absmax(const half2 v) {
+    const float2 f = __half22float2(v);
+    return fmaxf(fabsf(f.x), fabsf(f.y));
+}
+
+static __device__ __forceinline__ float fattn_warp_reduce_max(float v) {
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFF, v, offset, WARP_SIZE));
+    }
+    return v;
+}
+
+// Compute per-tile dynamic absmax scale (s, inv_s_h2) keeping scaled FP16 values within [-440, 440] < E4M3 max 448.
+static __device__ __forceinline__ void fattn_fp8_e4m3_tile_scale(
+        const float amax, float & s_out, half2 & inv_s_h2_out) {
+    constexpr float FP8_E4M3_TARGET = 440.0f;
+    constexpr float MIN_AMAX        = FP8_E4M3_TARGET / 16384.0f;
+    if (amax <= 0.0f) {
+        s_out        = 1.0f;
+        inv_s_h2_out = make_half2(1.0f, 1.0f);
+        return;
+    }
+    const float amax_safe = fmaxf(amax, MIN_AMAX);
+    const float inv_s     = FP8_E4M3_TARGET / amax_safe;
+    s_out        = amax_safe * (1.0f / FP8_E4M3_TARGET);
+    inv_s_h2_out = make_half2(inv_s, inv_s);
+}
+
+// FP8 E4M3 forward QK^T MMA helper (m16n8k32.f32.e4m3.e4m3.f32) with per-tile dynamic absmax scale s_q * s_k.
+// Processes 32 K-dim elements (16 half2) per step at 2x FP16 MMA throughput on SM 89+/90/120.
+template<int cols_per_warp, typename T_A_KQ, typename T_B_KQ, typename T_C_KQ>
+static __device__ __forceinline__ void fattn_qk_mma_fp8_e4m3(
+        T_C_KQ & KQ_C,
+        const T_A_KQ & K0, const T_A_KQ & K1,
+        const T_B_KQ & Q0, const T_B_KQ & Q1,
+        const float s_q, const half2 inv_sq_h2) {
+    float k_amax = 0.0f;
+#pragma unroll
+    for (int l = 0; l < T_A_KQ::ne; ++l) {
+        k_amax = fmaxf(k_amax, fattn_h2_absmax(K0.x[l]));
+        k_amax = fmaxf(k_amax, fattn_h2_absmax(K1.x[l]));
+    }
+    k_amax = fattn_warp_reduce_max(k_amax);
+    float s_k;
+    half2 inv_sk_h2;
+    fattn_fp8_e4m3_tile_scale(k_amax, s_k, inv_sk_h2);
+
+    T_C_KQ acc_fp8;
+#pragma unroll
+    for (int l = 0; l < T_C_KQ::ne; ++l) {
+        acc_fp8.x[l] = 0.0f;
+    }
+
+    if constexpr (cols_per_warp == 8) {
+        // K is A (16x32 E4M3), Q is B (8x32 E4M3), D is tile<16, 8, float>
+        tile<16, 8, int> K_fp8;
+        K_fp8.x[0] = half4_to_fp8x4_e4m3(__hmul2(K0.x[0], inv_sk_h2), __hmul2(K0.x[2], inv_sk_h2));
+        K_fp8.x[1] = half4_to_fp8x4_e4m3(__hmul2(K0.x[1], inv_sk_h2), __hmul2(K0.x[3], inv_sk_h2));
+        K_fp8.x[2] = half4_to_fp8x4_e4m3(__hmul2(K1.x[0], inv_sk_h2), __hmul2(K1.x[2], inv_sk_h2));
+        K_fp8.x[3] = half4_to_fp8x4_e4m3(__hmul2(K1.x[1], inv_sk_h2), __hmul2(K1.x[3], inv_sk_h2));
+
+        tile<8, 8, int> Q_fp8;
+        Q_fp8.x[0] = half4_to_fp8x4_e4m3(__hmul2(Q0.x[0], inv_sq_h2), __hmul2(Q0.x[1], inv_sq_h2));
+        Q_fp8.x[1] = half4_to_fp8x4_e4m3(__hmul2(Q1.x[0], inv_sq_h2), __hmul2(Q1.x[1], inv_sq_h2));
+
+        mma_fp8(acc_fp8, K_fp8, Q_fp8);
+    } else {
+        // Q is A (16x32 E4M3), K is B0+B1 (two 8x32 E4M3), D is tile<16, 16, float>
+        tile<16, 8, int> Q_fp8;
+        Q_fp8.x[0] = half4_to_fp8x4_e4m3(__hmul2(Q0.x[0], inv_sq_h2), __hmul2(Q0.x[2], inv_sq_h2));
+        Q_fp8.x[1] = half4_to_fp8x4_e4m3(__hmul2(Q0.x[1], inv_sq_h2), __hmul2(Q0.x[3], inv_sq_h2));
+        Q_fp8.x[2] = half4_to_fp8x4_e4m3(__hmul2(Q1.x[0], inv_sq_h2), __hmul2(Q1.x[2], inv_sq_h2));
+        Q_fp8.x[3] = half4_to_fp8x4_e4m3(__hmul2(Q1.x[1], inv_sq_h2), __hmul2(Q1.x[3], inv_sq_h2));
+
+        tile<8, 8, int> K_fp8_0, K_fp8_1;
+        K_fp8_0.x[0] = half4_to_fp8x4_e4m3(__hmul2(K0.x[0], inv_sk_h2), __hmul2(K0.x[2], inv_sk_h2));
+        K_fp8_0.x[1] = half4_to_fp8x4_e4m3(__hmul2(K1.x[0], inv_sk_h2), __hmul2(K1.x[2], inv_sk_h2));
+        K_fp8_1.x[0] = half4_to_fp8x4_e4m3(__hmul2(K0.x[1], inv_sk_h2), __hmul2(K0.x[3], inv_sk_h2));
+        K_fp8_1.x[1] = half4_to_fp8x4_e4m3(__hmul2(K1.x[1], inv_sk_h2), __hmul2(K1.x[3], inv_sk_h2));
+
+        mma_fp8(acc_fp8, Q_fp8, K_fp8_0, K_fp8_1);
+    }
+
+    const float scale_qk = s_q * s_k;
+#pragma unroll
+    for (int l = 0; l < T_C_KQ::ne; ++l) {
+        KQ_C.x[l] = fmaf(acc_fp8.x[l], scale_qk, KQ_C.x[l]);
+    }
+}
+#endif // FP8_MMA_AVAILABLE
 
 // Config options for the MMA kernel.
 // Should not affect results, only speed/register pressure/shared memory use.
@@ -503,6 +666,47 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
         // Calculate tile of KQ:
         if constexpr (Q_in_reg) {
+#if defined(GGML_CUDA_FA_FP8_FWD) && defined(FP8_MMA_AVAILABLE)
+            const int k_fp8_stop = k0_start + ((k0_stop - k0_start) / (2*T_A_KQ::J)) * (2*T_A_KQ::J);
+            float q_amax = 0.0f;
+#pragma unroll
+            for (int k_KQ_0 = k0_start; k_KQ_0 < k_fp8_stop; k_KQ_0 += T_A_KQ::J) {
+#pragma unroll
+                for (int l = 0; l < T_B_KQ::ne; ++l) {
+                    q_amax = fmaxf(q_amax, fattn_h2_absmax(Q_B[k_KQ_0/T_A_KQ::J].x[l]));
+                }
+            }
+            q_amax = fattn_warp_reduce_max(q_amax);
+            float s_q;
+            half2 inv_sq_h2;
+            fattn_fp8_e4m3_tile_scale(q_amax, s_q, inv_sq_h2);
+
+#pragma unroll
+            for (int i_KQ_00 = 0; i_KQ_00 < nbatch_fa; i_KQ_00 += np*T_A_KQ::I) {
+                const int i_KQ_0 = i_KQ_00 + (threadIdx.y % np)*T_A_KQ::I;
+#pragma unroll
+                for (int k_KQ_0 = k0_start; k_KQ_0 < k_fp8_stop; k_KQ_0 += 2*T_A_KQ::J) {
+                    T_A_KQ K_A0, K_A1;
+                    load_ldmatrix_swizzled(K_A0, tile_K, i_KQ_0, k_KQ_0 - k0_start,             stride_tile_K);
+                    load_ldmatrix_swizzled(K_A1, tile_K, i_KQ_0, k_KQ_0 - k0_start + T_A_KQ::J, stride_tile_K);
+                    fattn_qk_mma_fp8_e4m3<cols_per_warp>(
+                        KQ_C[i_KQ_00/(np*T_A_KQ::I)],
+                        K_A0, K_A1,
+                        Q_B[k_KQ_0/T_A_KQ::J], Q_B[k_KQ_0/T_A_KQ::J + 1],
+                        s_q, inv_sq_h2);
+                }
+#pragma unroll
+                for (int k_KQ_0 = k_fp8_stop; k_KQ_0 < k0_stop; k_KQ_0 += T_A_KQ::J) {
+                    T_A_KQ K_A;
+                    load_ldmatrix_swizzled(K_A, tile_K, i_KQ_0, k_KQ_0 - k0_start, stride_tile_K);
+                    if constexpr (cols_per_warp == 8) {
+                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
+                    } else {
+                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], Q_B[k_KQ_0/T_A_KQ::J], K_A);
+                    }
+                }
+            }
+#else
 #pragma unroll
             for (int i_KQ_00 = 0; i_KQ_00 < nbatch_fa; i_KQ_00 += np*T_A_KQ::I) {
                 const int i_KQ_0 = i_KQ_00 + (threadIdx.y % np)*T_A_KQ::I;
@@ -528,7 +732,56 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     }
                 }
             }
+#endif // defined(GGML_CUDA_FA_FP8_FWD) && defined(FP8_MMA_AVAILABLE)
         } else {
+#if defined(GGML_CUDA_FA_FP8_FWD) && defined(FP8_MMA_AVAILABLE)
+            const int k_fp8_stop = k0_start + ((k0_stop - k0_start) / (2*T_A_KQ::J)) * (2*T_A_KQ::J);
+#pragma unroll
+            for (int k_KQ_0 = k0_start; k_KQ_0 < k_fp8_stop; k_KQ_0 += 2*T_A_KQ::J) {
+                T_B_KQ Q_B0, Q_B1;
+                load_ldmatrix(Q_B0, tile_Q + (threadIdx.y / np)*(T_B_KQ::I*stride_tile_Q) + k_KQ_0,             stride_tile_Q);
+                load_ldmatrix(Q_B1, tile_Q + (threadIdx.y / np)*(T_B_KQ::I*stride_tile_Q) + k_KQ_0 + T_A_KQ::J, stride_tile_Q);
+
+                float q_amax = 0.0f;
+#pragma unroll
+                for (int l = 0; l < T_B_KQ::ne; ++l) {
+                    q_amax = fmaxf(q_amax, fattn_h2_absmax(Q_B0.x[l]));
+                    q_amax = fmaxf(q_amax, fattn_h2_absmax(Q_B1.x[l]));
+                }
+                q_amax = fattn_warp_reduce_max(q_amax);
+                float s_q;
+                half2 inv_sq_h2;
+                fattn_fp8_e4m3_tile_scale(q_amax, s_q, inv_sq_h2);
+
+#pragma unroll
+                for (int i_KQ_00 = 0; i_KQ_00 < nbatch_fa; i_KQ_00 += np*T_A_KQ::I) {
+                    const int i_KQ_0 = i_KQ_00 + (threadIdx.y % np)*T_A_KQ::I;
+                    T_A_KQ K_A0, K_A1;
+                    load_ldmatrix_swizzled(K_A0, tile_K, i_KQ_0, k_KQ_0 - k0_start,             stride_tile_K);
+                    load_ldmatrix_swizzled(K_A1, tile_K, i_KQ_0, k_KQ_0 - k0_start + T_A_KQ::J, stride_tile_K);
+                    fattn_qk_mma_fp8_e4m3<cols_per_warp>(
+                        KQ_C[i_KQ_00/(np*T_A_KQ::I)],
+                        K_A0, K_A1,
+                        Q_B0, Q_B1,
+                        s_q, inv_sq_h2);
+                }
+            }
+#pragma unroll
+            for (int k_KQ_0 = k_fp8_stop; k_KQ_0 < k0_stop; k_KQ_0 += T_A_KQ::J) {
+                load_ldmatrix(Q_B[0], tile_Q + (threadIdx.y / np)*(T_B_KQ::I*stride_tile_Q) + k_KQ_0, stride_tile_Q);
+#pragma unroll
+                for (int i_KQ_00 = 0; i_KQ_00 < nbatch_fa; i_KQ_00 += np*T_A_KQ::I) {
+                    const int i_KQ_0 = i_KQ_00 + (threadIdx.y % np)*T_A_KQ::I;
+                    T_A_KQ K_A;
+                    load_ldmatrix_swizzled(K_A, tile_K, i_KQ_0, k_KQ_0 - k0_start, stride_tile_K);
+                    if constexpr (cols_per_warp == 8) {
+                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[0]);
+                    } else {
+                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], Q_B[0], K_A);
+                    }
+                }
+            }
+#else
 #pragma unroll
             for (int k_KQ_0 = k0_start; k_KQ_0 < k0_stop; k_KQ_0 += T_A_KQ::J) {
                 load_ldmatrix(Q_B[0], tile_Q + (threadIdx.y / np)*(T_B_KQ::I*stride_tile_Q) + k_KQ_0, stride_tile_Q);
@@ -558,6 +811,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     }
                 }
             }
+#endif // defined(GGML_CUDA_FA_FP8_FWD) && defined(FP8_MMA_AVAILABLE)
         }
 
         if constexpr (nstages <= 1) {
@@ -639,7 +893,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     // Turing + Volta:
                     const int KQ_idx = l % 2;
 #endif // defined(AMD_WMMA_AVAILABLE)
-                    KQ_C[k0/(np*T_C_KQ::I)].x[l] = expf(KQ_C[k0/(np*T_C_KQ::I)].x[l] - KQ_max_new[KQ_idx]);
+                    KQ_C[k0/(np*T_C_KQ::I)].x[l] = fattn_softmax_expf(KQ_C[k0/(np*T_C_KQ::I)].x[l] - KQ_max_new[KQ_idx]);
                     KQ_rowsum_add[KQ_idx] += KQ_C[k0/(np*T_C_KQ::I)].x[l];
                 } else {
                     KQ_C[k0/(np*T_C_KQ::I)].x[l] = 0.0f;
@@ -715,7 +969,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     // Turing + Volta:
                     const int KQ_idx = (l/2) % 2;
 #endif // defined(AMD_WMMA_AVAILABLE)
-                    KQ_C[(k0/(np*T_C_KQ::J))].x[l] = expf(KQ_C[(k0/(np*T_C_KQ::J))].x[l] - KQ_max_new[KQ_idx]);
+                    KQ_C[(k0/(np*T_C_KQ::J))].x[l] = fattn_softmax_expf(KQ_C[(k0/(np*T_C_KQ::J))].x[l] - KQ_max_new[KQ_idx]);
                     KQ_rowsum_add[KQ_idx] += KQ_C[(k0/(np*T_C_KQ::J))].x[l];
                 } else {
                     KQ_C[(k0/(np*T_C_KQ::J))].x[l] = 0.0f;
@@ -729,7 +983,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #pragma unroll
         for (int col = 0; col < cols_per_thread; ++col) {
             const float KQ_max_diff = KQ_max[col] - KQ_max_new[col];
-            KQ_max_scale[col] = expf(KQ_max_diff);
+            KQ_max_scale[col] = fattn_softmax_expf(KQ_max_diff);
             KQ_max[col] = KQ_max_new[col];
 
             *((uint32_t *) &KQ_max_scale[col]) *= KQ_max_diff >= SOFTMAX_FTZ_THRESHOLD;
@@ -1186,12 +1440,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
             const float KQ_max_new = fmaxf(KQ_max[col], sink);
             const float KQ_max_diff = KQ_max[col] - KQ_max_new;
-            KQ_max_scale[col] = expf(KQ_max_diff);
+            KQ_max_scale[col] = fattn_softmax_expf(KQ_max_diff);
             KQ_max[col] = KQ_max_new;
 
             *((uint32_t *) &KQ_max_scale[col]) *= KQ_max_diff >= SOFTMAX_FTZ_THRESHOLD;
 
-            const float KQ_max_add = expf(sink - KQ_max_new);
+            const float KQ_max_add = fattn_softmax_expf(sink - KQ_max_new);
             KQ_rowsum[col] = KQ_max_scale[col]*KQ_rowsum[col] + KQ_max_add;
         }
 
@@ -1347,7 +1601,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         float KQ_cms[nmeta]; // KQ combine max scale per warp.
 #pragma unroll
         for (int imeta = 0; imeta < nmeta; ++imeta) {
-            KQ_cms[imeta] = expf(meta[imeta].x - KQ_cmn);
+            KQ_cms[imeta] = fattn_softmax_expf(meta[imeta].x - KQ_cmn);
         }
 
         float KQ_crs = KQ_cms[0]*meta[0].y; // KQ combine rowsum, scaled sum of all parallel warps.
@@ -1830,3 +2084,5 @@ extern DECL_FATTN_MMA_F16_CASE(576, 512,  8,  4);
 extern DECL_FATTN_MMA_F16_CASE(576, 512, 16,  4);
 extern DECL_FATTN_MMA_F16_CASE(576, 512,  1, 32);
 extern DECL_FATTN_MMA_F16_CASE(576, 512,  2, 32);
+
+#endif // !GGML_CUDA_FA4_EXP2_ONLY

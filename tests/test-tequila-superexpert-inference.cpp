@@ -8,9 +8,12 @@
 //   4. GGML_OP_SUPER_EXPERT_ROUTE + mixed-precision Super-Expert bypass (verifies routed super-experts
 //      match exact dense high-precision MUL_MAT_ID output while non-SE experts match LittleBit output)
 //   5. Channel-wise affine bias correction + sparse CSR residual parity on 2D and 3D LittleBit graphs
+//   6. BITCOS zero-density ternary packing (~1.48 bpw) + direct matvec parity vs TQ1_58
+//   7. GGML_OP_BITCOS_MUL_MAT (2D) & GGML_OP_BITCOS_MUL_MAT_ID (3D MoE, -1 skip slots, folded bias,
+//      SpQR CSR overlay, and Super-Expert bypass) graph-level parity vs TEQUILA_MUL_MAT[_ID] & F32/F64 ref
 //
-// Runs on CPU always, and automatically tests CUDA0 when available. All outputs are checked against
-// independent exact FP64 references (and CPU vs CUDA0 parity).
+// Runs on CPU always, and automatically tests CUDA0/ROCm0 when available. All outputs are checked against
+// independent exact FP64 references (and BITCOS vs TQ1_58 parity).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -1133,6 +1136,594 @@ static void test_bitcos(ggml_backend_t backend, const char * bname) {
     std::printf("  [%s] 6. BITCOS bit-exact parity vs TQ1_58 & matvec: ok\n", bname);
 }
 
+// ================================================================================================
+// 7. Native Graph Ops: GGML_OP_BITCOS_MUL_MAT (2D) & GGML_OP_BITCOS_MUL_MAT_ID (3D MoE + Tier 2)
+// ================================================================================================
+
+// Pack a 2D or 3D ternary array `trits[n_exp, d_out, d_in]` into BITCOS GGUF tensor buffers.
+// Deliberately sets garbage bits past `d_in` in the tail byte of each bitmap row to verify tail masking.
+static void pack_bitcos_3d(
+        const int8_t         * trits,
+        int64_t                n_exp,
+        int64_t                d_out,
+        int64_t                d_in,
+        std::vector<uint8_t> & bitmap,
+        std::vector<uint8_t> & signs,
+        std::vector<int32_t> & row_nz_off) {
+    const int64_t bm_row_bytes = (d_in + 7) / 8;
+    const int64_t total_rows   = n_exp * d_out;
+    bitmap.assign((size_t) (total_rows * bm_row_bytes), (uint8_t) 0u);
+    row_nz_off.assign((size_t) total_rows + 1u, 0);
+    signs.clear();
+
+    uint32_t nz_cursor = 0u;
+    const int rem_bits = (int) (d_in & 7);
+    const uint8_t tail_garbage = (rem_bits > 0) ? (uint8_t) (~((1u << rem_bits) - 1u)) : (uint8_t) 0u;
+
+    for (int64_t gr = 0; gr < total_rows; ++gr) {
+        row_nz_off[(size_t) gr] = (int32_t) nz_cursor;
+        uint8_t * bm_row = bitmap.data() + (size_t) gr * (size_t) bm_row_bytes;
+        const uint32_t row_nz = llama_bitcos_pack_row(
+                trits + (size_t) gr * (size_t) d_in,
+                d_in,
+                bm_row,
+                signs,
+                nz_cursor);
+        if (tail_garbage != 0u) {
+            bm_row[(size_t) bm_row_bytes - 1u] |= tail_garbage;
+        }
+        nz_cursor += row_nz;
+    }
+    row_nz_off[(size_t) total_rows] = (int32_t) nz_cursor;
+    if (signs.empty()) {
+        signs.push_back((uint8_t) 0u);
+    }
+}
+
+static void compare_f32_vs_f32(
+        const char * label,
+        const std::vector<float> & a,
+        const std::vector<float> & b,
+        double rel_tol = 1e-4,
+        double abs_floor = 1e-5) {
+    std::vector<double> b64(b.size());
+    for (size_t i = 0; i < b.size(); ++i) {
+        b64[i] = (double) b[i];
+    }
+    compare_f32_vs_f64(label, a, b64, rel_tol, abs_floor);
+}
+
+static void test_bitcos_op_2d(ggml_backend_t backend, const char * bname) {
+    std::mt19937 rng(7007);
+    std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> sdist(0.05f, 1.5f);
+
+    struct cfg_t {
+        int64_t d_in, d_out, n_tok;
+        bool    scales_f16;
+        bool    per_row_scale;
+        bool    has_bias;
+        bool    bias_f16;
+        bool    all_zero;
+    };
+
+    const cfg_t cfgs[] = {
+        { 131, 45,  1, true,  true,  false, false, false }, // odd d_in, no bias, decode
+        { 131, 45,  8, true,  true,  true,  false, false }, // odd d_in, F32 folded bias
+        { 131, 45,  4, false, false, true,  true,  false }, // odd d_in, per-tensor F32 scale, F16 bias
+        { 256, 64,  1, true,  true,  true,  false, false }, // aligned d_in=256, with bias
+        { 256, 64, 16, false, true,  false, false, false }, // aligned d_in=256, no bias, batched
+        { 131, 16,  3, true,  true,  true,  false, true  }, // all-zero matrix edge case (total_nz == 0)
+    };
+
+    for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
+        const auto & c = cfgs[ci];
+        const int64_t pcols        = (c.d_in + 4) / 5;
+        const int64_t bm_row_bytes = (c.d_in + 7) / 8;
+
+        std::vector<int8_t>  trits((size_t) (c.d_out * c.d_in), 0);
+        std::vector<uint8_t> tq_packed((size_t) (c.d_out * pcols));
+        for (int64_t r = 0; r < c.d_out; ++r) {
+            if (!c.all_zero && !(ci == 0 && r == 3)) {
+                for (int64_t j = 0; j < c.d_in; ++j) {
+                    const float u = udist(rng);
+                    trits[(size_t) (r * c.d_in + j)] = (u < 0.52f) ? (int8_t) 0 : ((u < 0.76f) ? (int8_t) 1 : (int8_t) -1);
+                }
+            }
+            pack_trits_row(&trits[(size_t) (r * c.d_in)], c.d_in, &tq_packed[(size_t) (r * pcols)]);
+        }
+
+        std::vector<uint8_t> bm, signs;
+        std::vector<int32_t> row_nz_off;
+        pack_bitcos_3d(trits.data(), 1, c.d_out, c.d_in, bm, signs, row_nz_off);
+
+        const int64_t n_sc = c.per_row_scale ? c.d_out : 1;
+        std::vector<float> scales_f32((size_t) n_sc);
+        std::vector<ggml_fp16_t> scales_f16((size_t) n_sc);
+        for (int64_t i = 0; i < n_sc; ++i) {
+            float v = sdist(rng);
+            scales_f16[(size_t) i] = ggml_fp32_to_fp16(v);
+            scales_f32[(size_t) i] = c.scales_f16 ? ggml_fp16_to_fp32(scales_f16[(size_t) i]) : v;
+        }
+
+        std::vector<float> bias_f32((size_t) c.d_out, 0.0f);
+        std::vector<ggml_fp16_t> bias_f16((size_t) c.d_out);
+        for (int64_t r = 0; r < c.d_out; ++r) {
+            float v = fdist(rng);
+            bias_f16[(size_t) r] = ggml_fp32_to_fp16(v);
+            bias_f32[(size_t) r] = c.has_bias ? (c.bias_f16 ? ggml_fp16_to_fp32(bias_f16[(size_t) r]) : v) : 0.0f;
+        }
+
+        std::vector<float> x((size_t) (c.d_in * c.n_tok));
+        for (auto & v : x) v = fdist(rng);
+
+        // Exact FP64 reference
+        std::vector<double> ref((size_t) (c.d_out * c.n_tok), 0.0);
+        for (int64_t t = 0; t < c.n_tok; ++t) {
+            for (int64_t r = 0; r < c.d_out; ++r) {
+                double dot = 0.0;
+                for (int64_t j = 0; j < c.d_in; ++j) {
+                    dot += (double) trits[(size_t) (r * c.d_in + j)] * (double) x[(size_t) (t * c.d_in + j)];
+                }
+                const double sc = (double) scales_f32[(size_t) (c.per_row_scale ? r : 0)];
+                ref[(size_t) (t * c.d_out + r)] = sc * dot + (double) bias_f32[(size_t) r];
+            }
+        }
+
+        ggml_init_params ip = { 4u * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * t_bm   = ggml_new_tensor_2d(ctx, GGML_TYPE_I8,  bm_row_bytes, c.d_out);
+        ggml_tensor * t_sg   = ggml_new_tensor_1d(ctx, GGML_TYPE_I8,  (int64_t) signs.size());
+        ggml_tensor * t_off  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) row_nz_off.size());
+        ggml_tensor * t_tq   = ggml_new_tensor_2d(ctx, GGML_TYPE_I8,  pcols, c.d_out);
+        ggml_tensor * t_s    = ggml_new_tensor_1d(ctx, c.scales_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, n_sc);
+        ggml_tensor * t_b    = c.has_bias ? ggml_new_tensor_1d(ctx, c.bias_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, c.d_out) : nullptr;
+        ggml_tensor * t_x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.d_in, c.n_tok);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        CHECK(buf != nullptr, "[%s] bitcos_2d alloc failed", bname);
+        ggml_backend_tensor_set(t_bm,  bm.data(),         0, bm.size());
+        ggml_backend_tensor_set(t_sg,  signs.data(),      0, signs.size());
+        ggml_backend_tensor_set(t_off, row_nz_off.data(), 0, row_nz_off.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_tq,  tq_packed.data(),  0, tq_packed.size());
+        if (c.scales_f16) ggml_backend_tensor_set(t_s, scales_f16.data(), 0, scales_f16.size() * sizeof(ggml_fp16_t));
+        else              ggml_backend_tensor_set(t_s, scales_f32.data(), 0, scales_f32.size() * sizeof(float));
+        if (t_b) {
+            if (c.bias_f16) ggml_backend_tensor_set(t_b, bias_f16.data(), 0, bias_f16.size() * sizeof(ggml_fp16_t));
+            else            ggml_backend_tensor_set(t_b, bias_f32.data(), 0, bias_f32.size() * sizeof(float));
+        }
+        ggml_backend_tensor_set(t_x, x.data(), 0, x.size() * sizeof(float));
+
+        ggml_init_params gp = { 4u * 1024 * 1024, nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * y_bc = ggml_bitcos_mul_mat(gctx, t_bm, t_sg, t_off, t_s, t_b, t_x, c.d_in);
+        ggml_tensor * y_tq = ggml_tequila_mul_mat(gctx, t_tq, t_s, t_b, t_x, c.d_in);
+        CHECK(ggml_backend_supports_op(backend, y_bc), "[%s] backend must support BITCOS_MUL_MAT", bname);
+
+        ggml_cgraph * gf_bc = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf_bc, y_bc);
+        std::vector<float> got_bc = run_graph_f32(backend, gf_bc, y_bc);
+
+        ggml_cgraph * gf_tq = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf_tq, y_tq);
+        std::vector<float> got_tq = run_graph_f32(backend, gf_tq, y_tq);
+
+        char lbl[180];
+        std::snprintf(lbl, sizeof(lbl), "[%s] bitcos_op_2d[%zu] d_in=%lld d_out=%lld n=%lld b=%d zero=%d",
+                      bname, ci, (long long) c.d_in, (long long) c.d_out, (long long) c.n_tok,
+                      (int) c.has_bias, (int) c.all_zero);
+        compare_f32_vs_f64(lbl, got_bc, ref, 1e-4);
+        std::snprintf(lbl, sizeof(lbl), "[%s] bitcos_op_2d_vs_tq[%zu]", bname, ci);
+        compare_f32_vs_f32(lbl, got_bc, got_tq, 1e-4);
+
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    std::printf("  [%s] 7a. GGML_OP_BITCOS_MUL_MAT (2D vs TQ1_58 & F64 ref): ok\n", bname);
+}
+
+static void test_bitcos_op_id(ggml_backend_t backend, const char * bname) {
+    std::mt19937 rng(8008);
+    std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> sdist(0.05f, 1.5f);
+
+    // 7b-1. Direct GGML_OP_BITCOS_MUL_MAT_ID (n_tok=4, k=2, odd d_in=131 & aligned d_in=256,
+    //       n_x=1 & n_x=k, strided ids, F16/F32 scales & bias, parity vs TEQUILA_MUL_MAT_ID,
+    //       plus -1 Super-Expert skip slots!)
+    struct cfg_t {
+        int64_t d_in, d_out, n_exp, n_used, n_x, n_tok;
+        bool    scales_f16;
+        bool    has_bias;
+        bool    bias_f16;
+        bool    strided_ids;
+    };
+
+    const cfg_t cfgs[] = {
+        { 131, 48, 8, 2, 1, 4, true,  true,  false, false }, // odd d_in, bcast_x=1, F32 bias
+        { 131, 48, 8, 2, 2, 4, false, true,  true,  true  }, // odd d_in, bcast_x=0, strided ids, F16 bias
+        { 256, 64, 8, 2, 1, 4, true,  false, false, false }, // aligned d_in=256, no bias
+        { 256, 64, 8, 2, 2, 4, true,  true,  false, true  }, // aligned d_in=256, bcast_x=0, strided ids
+    };
+
+    for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
+        const auto & c = cfgs[ci];
+        const int64_t pcols        = (c.d_in + 4) / 5;
+        const int64_t bm_row_bytes = (c.d_in + 7) / 8;
+
+        std::vector<int8_t>  trits((size_t) (c.n_exp * c.d_out * c.d_in), 0);
+        std::vector<uint8_t> tq_packed((size_t) (c.n_exp * c.d_out * pcols));
+        for (int64_t e = 0; e < c.n_exp; ++e) {
+            for (int64_t r = 0; r < c.d_out; ++r) {
+                const int64_t gr = e * c.d_out + r;
+                // Leave expert 3 completely all-zero to test empty expert rows
+                if (e != 3) {
+                    for (int64_t j = 0; j < c.d_in; ++j) {
+                        const float u = udist(rng);
+                        trits[(size_t) (gr * c.d_in + j)] = (u < 0.52f) ? (int8_t) 0 : ((u < 0.76f) ? (int8_t) 1 : (int8_t) -1);
+                    }
+                }
+                pack_trits_row(&trits[(size_t) (gr * c.d_in)], c.d_in, &tq_packed[(size_t) (gr * pcols)]);
+            }
+        }
+
+        std::vector<uint8_t> bm, signs;
+        std::vector<int32_t> row_nz_off;
+        pack_bitcos_3d(trits.data(), c.n_exp, c.d_out, c.d_in, bm, signs, row_nz_off);
+
+        std::vector<float> scales_f32((size_t) (c.n_exp * c.d_out));
+        std::vector<ggml_fp16_t> scales_f16((size_t) (c.n_exp * c.d_out));
+        for (size_t i = 0; i < scales_f32.size(); ++i) {
+            float v = sdist(rng);
+            scales_f16[i] = ggml_fp32_to_fp16(v);
+            scales_f32[i] = c.scales_f16 ? ggml_fp16_to_fp32(scales_f16[i]) : v;
+        }
+
+        std::vector<float> bias_f32((size_t) (c.n_exp * c.d_out), 0.0f);
+        std::vector<ggml_fp16_t> bias_f16((size_t) (c.n_exp * c.d_out));
+        for (size_t i = 0; i < bias_f32.size(); ++i) {
+            float v = fdist(rng);
+            bias_f16[i] = ggml_fp32_to_fp16(v);
+            bias_f32[i] = c.has_bias ? (c.bias_f16 ? ggml_fp16_to_fp32(bias_f16[i]) : v) : 0.0f;
+        }
+
+        std::vector<float> x((size_t) (c.d_in * c.n_x * c.n_tok));
+        for (auto & v : x) v = fdist(rng);
+
+        const int64_t ids_cols = c.strided_ids ? (c.n_used + 2) : c.n_used;
+        std::vector<int32_t> ids_valid((size_t) (ids_cols * c.n_tok), 0);
+        std::uniform_int_distribution<int32_t> edist(0, (int32_t) c.n_exp - 1);
+        for (int64_t t = 0; t < c.n_tok; ++t) {
+            for (int64_t s = 0; s < ids_cols; ++s) {
+                ids_valid[(size_t) (t * ids_cols + s)] = edist(rng);
+            }
+        }
+        // Route empty expert 3 explicitly on t=0, slot=0
+        ids_valid[0] = 3;
+
+        // Also build a skip-masked version with -1 Super-Expert skip slots:
+        //   t=0: slot 0 = -1, slot 1 = valid
+        //   t=1: slot 0 = valid, slot 1 = -1
+        //   t=2: slot 0 = -1, slot 1 = -1 (all-skipped token)
+        //   t=3: both valid
+        std::vector<int32_t> ids_skip = ids_valid;
+        ids_skip[(size_t) (0 * ids_cols + 0)] = -1;
+        ids_skip[(size_t) (1 * ids_cols + 1)] = -1;
+        ids_skip[(size_t) (2 * ids_cols + 0)] = -1;
+        ids_skip[(size_t) (2 * ids_cols + 1)] = -1;
+
+        auto make_ref = [&](const std::vector<int32_t> & idv) {
+            std::vector<double> ref((size_t) (c.d_out * c.n_used * c.n_tok), 0.0);
+            for (int64_t t = 0; t < c.n_tok; ++t) {
+                for (int64_t s = 0; s < c.n_used; ++s) {
+                    const int32_t e = idv[(size_t) (t * ids_cols + s)];
+                    if (e < 0 || e >= c.n_exp) {
+                        continue;
+                    }
+                    const int64_t ix1 = s % c.n_x;
+                    const float * x_col = &x[(size_t) ((t * c.n_x + ix1) * c.d_in)];
+                    for (int64_t r = 0; r < c.d_out; ++r) {
+                        const int64_t gr = (int64_t) e * c.d_out + r;
+                        double dot = 0.0;
+                        for (int64_t j = 0; j < c.d_in; ++j) {
+                            dot += (double) trits[(size_t) (gr * c.d_in + j)] * (double) x_col[j];
+                        }
+                        ref[(size_t) ((t * c.n_used + s) * c.d_out + r)] =
+                            (double) scales_f32[(size_t) gr] * dot + (double) bias_f32[(size_t) gr];
+                    }
+                }
+            }
+            return ref;
+        };
+
+        const std::vector<double> ref_valid = make_ref(ids_valid);
+        const std::vector<double> ref_skip  = make_ref(ids_skip);
+
+        ggml_init_params ip = { 4u * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * t_bm   = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  bm_row_bytes, c.d_out, c.n_exp);
+        ggml_tensor * t_sg   = ggml_new_tensor_1d(ctx, GGML_TYPE_I8,  (int64_t) signs.size());
+        ggml_tensor * t_off  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) row_nz_off.size());
+        ggml_tensor * t_tq   = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  pcols, c.d_out, c.n_exp);
+        ggml_tensor * t_s    = ggml_new_tensor_2d(ctx, c.scales_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, c.d_out, c.n_exp);
+        ggml_tensor * t_b    = c.has_bias ? ggml_new_tensor_2d(ctx, c.bias_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, c.d_out, c.n_exp) : nullptr;
+        ggml_tensor * t_x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.d_in, c.n_x, c.n_tok);
+        ggml_tensor * t_id_v = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ids_cols, c.n_tok);
+        ggml_tensor * t_id_s = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ids_cols, c.n_tok);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        CHECK(buf != nullptr, "[%s] bitcos_id alloc failed", bname);
+        ggml_backend_tensor_set(t_bm,   bm.data(),         0, bm.size());
+        ggml_backend_tensor_set(t_sg,   signs.data(),      0, signs.size());
+        ggml_backend_tensor_set(t_off,  row_nz_off.data(), 0, row_nz_off.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_tq,   tq_packed.data(),  0, tq_packed.size());
+        if (c.scales_f16) ggml_backend_tensor_set(t_s, scales_f16.data(), 0, scales_f16.size() * sizeof(ggml_fp16_t));
+        else              ggml_backend_tensor_set(t_s, scales_f32.data(), 0, scales_f32.size() * sizeof(float));
+        if (t_b) {
+            if (c.bias_f16) ggml_backend_tensor_set(t_b, bias_f16.data(), 0, bias_f16.size() * sizeof(ggml_fp16_t));
+            else            ggml_backend_tensor_set(t_b, bias_f32.data(), 0, bias_f32.size() * sizeof(float));
+        }
+        ggml_backend_tensor_set(t_x,    x.data(),         0, x.size()         * sizeof(float));
+        ggml_backend_tensor_set(t_id_v, ids_valid.data(), 0, ids_valid.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_id_s, ids_skip.data(),  0, ids_skip.size()  * sizeof(int32_t));
+
+        auto eval_single = [&](int mode) {
+            ggml_init_params gp = { 4u * 1024 * 1024, nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * ids_v = c.strided_ids ? ggml_view_2d(gctx, t_id_v, c.n_used, c.n_tok, t_id_v->nb[1], 0) : t_id_v;
+            ggml_tensor * ids_s = c.strided_ids ? ggml_view_2d(gctx, t_id_s, c.n_used, c.n_tok, t_id_s->nb[1], 0) : t_id_s;
+            ggml_tensor * y = nullptr;
+            if (mode == 0) {
+                y = ggml_bitcos_mul_mat_id(gctx, t_bm, t_sg, t_off, t_s, t_b, t_x, ids_v, c.d_in);
+                CHECK(ggml_backend_supports_op(backend, y), "[%s] backend must support BITCOS_MUL_MAT_ID", bname);
+            } else if (mode == 1) {
+                y = ggml_tequila_mul_mat_id(gctx, t_tq, t_s, t_b, t_x, ids_v, c.d_in);
+            } else {
+                y = ggml_bitcos_mul_mat_id(gctx, t_bm, t_sg, t_off, t_s, t_b, t_x, ids_s, c.d_in);
+            }
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, y);
+            std::vector<float> out = run_graph_f32(backend, gf, y);
+            ggml_free(gctx);
+            return out;
+        };
+
+        std::vector<float> got_bc = eval_single(0);
+        std::vector<float> got_tq = eval_single(1);
+        std::vector<float> got_sk = eval_single(2);
+
+        char lbl[180];
+        std::snprintf(lbl, sizeof(lbl), "[%s] bitcos_op_id[%zu] d_in=%lld n_x=%lld", bname, ci, (long long) c.d_in, (long long) c.n_x);
+        compare_f32_vs_f64(lbl, got_bc, ref_valid, 1e-4);
+        std::snprintf(lbl, sizeof(lbl), "[%s] bitcos_op_id_vs_tq[%zu]", bname, ci);
+        compare_f32_vs_f32(lbl, got_bc, got_tq, 1e-4);
+        std::snprintf(lbl, sizeof(lbl), "[%s] bitcos_op_id_skip[%zu]", bname, ci);
+        compare_f32_vs_f64(lbl, got_sk, ref_skip, 1e-4);
+
+        // Verify skipped slots are strictly 0.0f
+        for (int64_t t = 0; t < c.n_tok; ++t) {
+            for (int64_t s = 0; s < c.n_used; ++s) {
+                if (ids_skip[(size_t) (t * ids_cols + s)] < 0) {
+                    for (int64_t r = 0; r < c.d_out; ++r) {
+                        const float v = got_sk[(size_t) ((t * c.n_used + s) * c.d_out + r)];
+                        CHECK(v == 0.0f, "[%s] bitcos_op_id_skip[%zu] t=%lld s=%lld r=%lld got=%f != 0.0f",
+                              bname, ci, (long long) t, (long long) s, (long long) r, (double) v);
+                    }
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // 7b-2. Full BITCOS MoE Tier-2 composite graph:
+    //   BITCOS_MUL_MAT_ID (zero-overhead folded tequila_bias + kbvq_bias)
+    //   + SpQR CSR residual (SPARSE_CSR_MUL_MAT_ID)
+    //   + Super-Expert dense bypass (SUPER_EXPERT_ROUTE + MUL_MAT_ID)
+    //   verified against both FP64 reference AND unfused TEQUILA_MUL_MAT_ID + get_rows(kbvq_bias) + CSR + SE bypass!
+    {
+        const int64_t d_in = 131, d_out = 48, n_exp = 8, n_used = 2, n_tok = 4;
+        const int64_t pcols        = (d_in + 4) / 5;
+        const int64_t bm_row_bytes = (d_in + 7) / 8;
+        const std::vector<int32_t> se_ids = { 2, 5 };
+        const int64_t n_se = (int64_t) se_ids.size();
+
+        std::vector<int8_t>  trits((size_t) (n_exp * d_out * d_in), 0);
+        std::vector<uint8_t> tq_packed((size_t) (n_exp * d_out * pcols));
+        for (int64_t e = 0; e < n_exp; ++e) {
+            for (int64_t r = 0; r < d_out; ++r) {
+                const int64_t gr = e * d_out + r;
+                for (int64_t j = 0; j < d_in; ++j) {
+                    const float u = udist(rng);
+                    trits[(size_t) (gr * d_in + j)] = (u < 0.52f) ? (int8_t) 0 : ((u < 0.76f) ? (int8_t) 1 : (int8_t) -1);
+                }
+                pack_trits_row(&trits[(size_t) (gr * d_in)], d_in, &tq_packed[(size_t) (gr * pcols)]);
+            }
+        }
+
+        std::vector<uint8_t> bm, signs;
+        std::vector<int32_t> row_nz_off;
+        pack_bitcos_3d(trits.data(), n_exp, d_out, d_in, bm, signs, row_nz_off);
+
+        std::vector<ggml_fp16_t> scales_h((size_t) (n_exp * d_out));
+        std::vector<float>       scales_f((size_t) (n_exp * d_out));
+        std::vector<float>       tq_bias((size_t) (n_exp * d_out));
+        std::vector<float>       kbvq_bias((size_t) (n_exp * d_out));
+        std::vector<float>       folded_bias((size_t) (n_exp * d_out));
+        for (size_t i = 0; i < scales_f.size(); ++i) {
+            scales_h[i]    = ggml_fp32_to_fp16(sdist(rng));
+            scales_f[i]    = ggml_fp16_to_fp32(scales_h[i]);
+            tq_bias[i]     = fdist(rng);
+            kbvq_bias[i]   = fdist(rng);
+            folded_bias[i] = tq_bias[i] + kbvq_bias[i];
+        }
+
+        // SpQR CSR sparse residual
+        std::vector<int32_t>     csr_rp((size_t) (n_exp * d_out + 1), 0);
+        std::vector<int32_t>     csr_ci;
+        std::vector<ggml_fp16_t> csr_vh;
+        std::vector<float>       csr_vf;
+        for (int64_t e = 0; e < n_exp; ++e) {
+            for (int64_t r = 0; r < d_out; ++r) {
+                const int64_t gr = e * d_out + r;
+                csr_rp[(size_t) gr] = (int32_t) csr_ci.size();
+                if ((e + r) % 3 == 0) {
+                    csr_ci.push_back((int32_t) ((e * 17 + r * 9) % d_in));
+                    ggml_fp16_t vh = ggml_fp32_to_fp16(fdist(rng));
+                    csr_vh.push_back(vh);
+                    csr_vf.push_back(ggml_fp16_to_fp32(vh));
+                }
+            }
+        }
+        csr_rp[(size_t) (n_exp * d_out)] = (int32_t) csr_ci.size();
+
+        // Super-Expert dense weights [d_in, d_out, n_se] (F16)
+        std::vector<ggml_fp16_t> se_w_h((size_t) (n_se * d_out * d_in));
+        std::vector<float>       se_w_f(se_w_h.size());
+        for (size_t i = 0; i < se_w_h.size(); ++i) {
+            se_w_h[i] = ggml_fp32_to_fp16(2.5f * fdist(rng));
+            se_w_f[i] = ggml_fp16_to_fp32(se_w_h[i]);
+        }
+
+        std::vector<float> x((size_t) (d_in * n_tok));
+        for (auto & v : x) v = fdist(rng);
+
+        // Mix of Super-Experts {2, 5} and regular experts across n_tok=4, k=2
+        const std::vector<int32_t> ids = {
+            2, 1,  // t=0: slot 0 is SE(2), slot 1 is regular(1)
+            0, 5,  // t=1: slot 0 is regular(0), slot 1 is SE(5)
+            3, 7,  // t=2: both regular (all-skipped in SE path!)
+            5, 2,  // t=3: both SE
+        };
+
+        // Exact FP64 reference
+        std::vector<double> ref((size_t) (d_out * n_used * n_tok), 0.0);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * x_col = &x[(size_t) (t * d_in)];
+            for (int64_t s = 0; s < n_used; ++s) {
+                const int32_t e = ids[(size_t) (t * n_used + s)];
+                double * out_col = &ref[(size_t) ((t * n_used + s) * d_out)];
+                int64_t se_k = -1;
+                for (int64_t k = 0; k < n_se; ++k) {
+                    if (se_ids[(size_t) k] == e) { se_k = k; break; }
+                }
+                if (se_k >= 0) {
+                    const float * wk = &se_w_f[(size_t) (se_k * d_out * d_in)];
+                    for (int64_t r = 0; r < d_out; ++r) {
+                        double acc = 0.0;
+                        for (int64_t j = 0; j < d_in; ++j) {
+                            acc += (double) wk[(size_t) (r * d_in + j)] * (double) x_col[j];
+                        }
+                        out_col[r] = acc;
+                    }
+                } else {
+                    for (int64_t r = 0; r < d_out; ++r) {
+                        const int64_t gr = (int64_t) e * d_out + r;
+                        double dot = 0.0;
+                        for (int64_t j = 0; j < d_in; ++j) {
+                            dot += (double) trits[(size_t) (gr * d_in + j)] * (double) x_col[j];
+                        }
+                        double acc = (double) scales_f[(size_t) gr] * dot + (double) folded_bias[(size_t) gr];
+                        for (int32_t p = csr_rp[(size_t) gr]; p < csr_rp[(size_t) (gr + 1)]; ++p) {
+                            acc += (double) csr_vf[(size_t) p] * (double) x_col[csr_ci[(size_t) p]];
+                        }
+                        out_col[r] = acc;
+                    }
+                }
+            }
+        }
+
+        ggml_init_params ip = { 4u * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * t_bm     = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  bm_row_bytes, d_out, n_exp);
+        ggml_tensor * t_sg     = ggml_new_tensor_1d(ctx, GGML_TYPE_I8,  (int64_t) signs.size());
+        ggml_tensor * t_off    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) row_nz_off.size());
+        ggml_tensor * t_tq     = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  pcols, d_out, n_exp);
+        ggml_tensor * t_s      = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, d_out, n_exp);
+        ggml_tensor * t_bfold  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_exp);
+        ggml_tensor * t_btq    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_exp);
+        ggml_tensor * t_bkbvq  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_exp);
+        ggml_tensor * t_rp     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) csr_rp.size());
+        ggml_tensor * t_ci     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) csr_ci.size());
+        ggml_tensor * t_vl     = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, (int64_t) csr_vh.size());
+        ggml_tensor * t_se_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_se);
+        ggml_tensor * t_se_w   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d_in, d_out, n_se);
+        ggml_tensor * t_x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_in, 1, n_tok);
+        ggml_tensor * t_ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        CHECK(buf != nullptr, "[%s] bitcos_tier2 alloc failed", bname);
+        ggml_backend_tensor_set(t_bm,     bm.data(),          0, bm.size());
+        ggml_backend_tensor_set(t_sg,     signs.data(),       0, signs.size());
+        ggml_backend_tensor_set(t_off,    row_nz_off.data(),  0, row_nz_off.size()  * sizeof(int32_t));
+        ggml_backend_tensor_set(t_tq,     tq_packed.data(),   0, tq_packed.size());
+        ggml_backend_tensor_set(t_s,      scales_h.data(),    0, scales_h.size()    * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_bfold,  folded_bias.data(), 0, folded_bias.size() * sizeof(float));
+        ggml_backend_tensor_set(t_btq,    tq_bias.data(),     0, tq_bias.size()     * sizeof(float));
+        ggml_backend_tensor_set(t_bkbvq,  kbvq_bias.data(),   0, kbvq_bias.size()   * sizeof(float));
+        ggml_backend_tensor_set(t_rp,     csr_rp.data(),      0, csr_rp.size()      * sizeof(int32_t));
+        ggml_backend_tensor_set(t_ci,     csr_ci.data(),      0, csr_ci.size()      * sizeof(int32_t));
+        ggml_backend_tensor_set(t_vl,     csr_vh.data(),      0, csr_vh.size()      * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_se_ids, se_ids.data(),      0, se_ids.size()      * sizeof(int32_t));
+        ggml_backend_tensor_set(t_se_w,   se_w_h.data(),      0, se_w_h.size()      * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(t_x,      x.data(),           0, x.size()           * sizeof(float));
+        ggml_backend_tensor_set(t_ids,    ids.data(),         0, ids.size()         * sizeof(int32_t));
+
+        // Graph A: BITCOS with zero-overhead folded bias + SpQR CSR + Super-Expert bypass (isolated gctx)
+        std::vector<float> got_bc;
+        {
+            ggml_init_params gp = { 4u * 1024 * 1024, nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * y_bc = ggml_bitcos_mul_mat_id(gctx, t_bm, t_sg, t_off, t_s, t_bfold, t_x, t_ids, d_in);
+            y_bc = ggml_add(gctx, y_bc, ggml_sparse_csr_mul_mat_id(gctx, t_rp, t_ci, t_vl, t_x, t_ids, d_out));
+            ggml_tensor * se_slot_ids = ggml_super_expert_route_ids (gctx, t_ids, t_se_ids);
+            ggml_tensor * se_mask     = ggml_super_expert_route_mask(gctx, t_ids, t_se_ids);
+            ggml_tensor * y_se        = ggml_mul_mat_id(gctx, t_se_w, t_x, se_slot_ids);
+            ggml_tensor * inv_mask    = ggml_scale_bias(gctx, se_mask, -1.0f, 1.0f);
+            ggml_tensor * y_bc_out    = ggml_add(gctx, ggml_mul(gctx, y_bc, inv_mask), ggml_mul(gctx, y_se, se_mask));
+            ggml_cgraph * gf_bc = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf_bc, y_bc_out);
+            got_bc = run_graph_f32(backend, gf_bc, y_bc_out);
+            ggml_free(gctx);
+        }
+
+        // Graph B: TQ1_58 with separate get_rows(kbvq_bias) + SpQR CSR + Super-Expert bypass (isolated gctx)
+        std::vector<float> got_tq;
+        {
+            ggml_init_params gp = { 4u * 1024 * 1024, nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * y_tq = ggml_tequila_mul_mat_id(gctx, t_tq, t_s, t_btq, t_x, t_ids, d_in);
+            y_tq = ggml_add(gctx, y_tq, ggml_sparse_csr_mul_mat_id(gctx, t_rp, t_ci, t_vl, t_x, t_ids, d_out));
+            ggml_tensor * ids_flat = ggml_reshape_1d(gctx, ggml_cont(gctx, t_ids), n_used * n_tok);
+            ggml_tensor * b_sel    = ggml_reshape_3d(gctx, ggml_get_rows(gctx, t_bkbvq, ids_flat), d_out, n_used, n_tok);
+            y_tq = ggml_add(gctx, y_tq, b_sel);
+            ggml_tensor * se_slot_ids = ggml_super_expert_route_ids (gctx, t_ids, t_se_ids);
+            ggml_tensor * se_mask     = ggml_super_expert_route_mask(gctx, t_ids, t_se_ids);
+            ggml_tensor * y_se        = ggml_mul_mat_id(gctx, t_se_w, t_x, se_slot_ids);
+            ggml_tensor * inv_mask    = ggml_scale_bias(gctx, se_mask, -1.0f, 1.0f);
+            ggml_tensor * y_tq_out = ggml_add(gctx, ggml_mul(gctx, y_tq, inv_mask), ggml_mul(gctx, y_se, se_mask));
+            ggml_cgraph * gf_tq = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf_tq, y_tq_out);
+            got_tq = run_graph_f32(backend, gf_tq, y_tq_out);
+            ggml_free(gctx);
+        }
+
+        char lbl[160];
+        std::snprintf(lbl, sizeof(lbl), "[%s] bitcos_id_folded_csr_se_vs_ref", bname);
+        // Includes F16 Super-Expert ggml_mul_mat_id (which casts x to F16 internally; matches test_super_expert_bypass 1e-3 tol)
+        compare_f32_vs_f64(lbl, got_bc, ref, 1e-3);
+        std::snprintf(lbl, sizeof(lbl), "[%s] bitcos_id_folded_csr_se_vs_tq", bname);
+        compare_f32_vs_f32(lbl, got_bc, got_tq, 1e-4);
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    std::printf("  [%s] 7b. GGML_OP_BITCOS_MUL_MAT_ID (3D MoE + -1 skip + folded bias + CSR + SE bypass): ok\n", bname);
+}
+
 static void run_all_on_backend(ggml_backend_t backend, const char * bname) {
     std::printf("Running Tier 2 inference tests on backend: %s\n", bname);
     test_tequila_2d(backend, bname);
@@ -1141,6 +1732,8 @@ static void run_all_on_backend(ggml_backend_t backend, const char * bname) {
     test_super_expert_bypass(backend, bname);
     test_affine_bias_and_sparse_littlebit(backend, bname);
     test_bitcos(backend, bname);
+    test_bitcos_op_2d(backend, bname);
+    test_bitcos_op_id(backend, bname);
 }
 
 int main() {
@@ -1155,6 +1748,12 @@ int main() {
     if (!gpu_dev) {
         gpu_dev = ggml_backend_dev_by_name("ROCm0");
     }
+    if (!gpu_dev) {
+        gpu_dev = ggml_backend_dev_by_name("Metal");
+    }
+    if (!gpu_dev) {
+        gpu_dev = ggml_backend_dev_by_name("MTL0");
+    }
     if (gpu_dev) {
         const char * gname = ggml_backend_dev_name(gpu_dev);
         ggml_backend_t gpu = ggml_backend_dev_init(gpu_dev, nullptr);
@@ -1164,7 +1763,7 @@ int main() {
             ggml_backend_free(gpu);
         }
     } else {
-        std::printf("CUDA0/ROCm0 not available; skipped GPU pass (CPU pass complete).\n");
+        std::printf("CUDA0/ROCm0/Metal not available; skipped GPU pass (CPU pass complete).\n");
     }
 
     if (g_fail > 0) {

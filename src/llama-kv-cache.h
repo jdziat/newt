@@ -255,6 +255,9 @@ public:
     // before the sequence start or the cell holds no token id. Reads the cells, so call it after apply_ubatch().
     void get_q4x_prev_tokens(const llama_ubatch * ubatch, int32_t n_prev, std::vector<int32_t> & out) const;
 
+    // inkling2_loop: relative position indices [n_kv, n_tps, 1, n_stream] I32 and valid mask F32 for hidden-conditioned rel pos bias
+    void set_input_inkling_rel(ggml_tensor * rel_idx, ggml_tensor * rel_valid, const llama_ubatch * ubatch, uint32_t rel_extent) const;
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -443,6 +446,7 @@ public:
     void set_input_q4x_qsa(int32_t * blk_cells, int32_t * cell_blk, float * blk_valid, int32_t * tail, int32_t * blk_pos,
                            const llama_ubatch * ubatch, uint32_t n_stream, uint32_t ratio, uint32_t n_blocks) const;
     void get_q4x_prev_tokens(const llama_ubatch * ubatch, int32_t n_prev, std::vector<int32_t> & out) const;
+    void set_input_inkling_rel(ggml_tensor * rel_idx, ggml_tensor * rel_valid, const llama_ubatch * ubatch, uint32_t rel_extent) const;
 
 private:
     llama_memory_status status;

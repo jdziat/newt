@@ -376,9 +376,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
-    // TQ3_0 only has vec kernel support (no tile/MMA dequant). Force vec when possible, reject otherwise.
+    // TQ3_0 supports both vec (decode, Q->ne[1] == 1) and tiled (prefill / batched / non-256-aligned KV / mixed KV) kernels.
     if (K->type == GGML_TYPE_TQ3_0 || V->type == GGML_TYPE_TQ3_0) {
-        return can_use_vector_kernel ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
+        if ((K->type == GGML_TYPE_TQ3_0 && K->ne[0] % QK_TQ3_0 != 0) ||
+            (V->type == GGML_TYPE_TQ3_0 && V->ne[0] % QK_TQ3_0 != 0)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        // Only the vec kernel specializes (TQ3_0, TQ3_0) for decode; prefill/batched (Q->ne[1] > 1),
+        // non-256-aligned KV, non-64-aligned head dims (96, 576/512), and mixed K/V use the tiled kernel.
+        if (can_use_vector_kernel && Q->ne[1] == 1 && K->type == GGML_TYPE_TQ3_0 && V->type == GGML_TYPE_TQ3_0) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     // head_dim=168 has a working tile kernel but the MMA kernel template

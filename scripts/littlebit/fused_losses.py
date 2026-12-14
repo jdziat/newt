@@ -151,6 +151,7 @@ class _ChunkedLMHeadTopKLossFn(torch.autograd.Function):
         jsd_beta: float,
         skew_alpha: float,
         chunk_size: int,
+        logit_softcap: float = 0.0,
     ):
         N = hidden.shape[0]
         need_h = hidden.requires_grad
@@ -176,6 +177,8 @@ class _ChunkedLMHeadTopKLossFn(torch.autograd.Function):
 
             with torch.enable_grad():
                 logits_c = F.linear(h_c, w_c, b_c)
+                if logit_softcap > 0.0:
+                    logits_c = torch.tanh(logits_c / logit_softcap) * logit_softcap
                 div_c = topk_divergence_loss(
                     logits_c, topk_idx[c0:c1], topk_logp_t[c0:c1],
                     loss_type=loss_type, temperature=temperature,
@@ -231,7 +234,7 @@ class _ChunkedLMHeadTopKLossFn(torch.autograd.Function):
         out_h = (gh * scale.to(gh.dtype)) if need_h else None
         out_w = (gw * scale.to(gw.dtype)) if need_w else None
         out_b = (gb * scale.to(gb.dtype)) if need_b else None
-        return out_h, out_w, out_b, None, None, None, None, None, None, None, None, None
+        return out_h, out_w, out_b, None, None, None, None, None, None, None, None, None, None
 
 
 def chunked_lm_head_topk_loss(
@@ -248,6 +251,7 @@ def chunked_lm_head_topk_loss(
     jsd_beta: float = 0.5,
     skew_alpha: float = 0.1,
     chunk_size: int = 1024,
+    logit_softcap: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused chunked `lm_head` projection + Top-K divergence (+ optional CE) without materializing `[N, V]` logits.
 
@@ -258,6 +262,7 @@ def chunked_lm_head_topk_loss(
         topk_idx, topk_logp_t, targets,
         float(ce_weight), str(loss_type), float(temperature),
         float(jsd_beta), float(skew_alpha), int(max(1, chunk_size)),
+        float(logit_softcap),
     )
 
 

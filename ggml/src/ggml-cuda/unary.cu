@@ -1,4 +1,5 @@
 #include "unary.cuh"
+#include "../ggml-mxfp4-eden.h"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -279,6 +280,40 @@ void ggml_cuda_op_sign_ste(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 void ggml_cuda_op_trunc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_trunc>(ctx, dst);
+}
+
+template <typename T>
+static __global__ void mxfp4_eden_ste_kernel(
+        const T * x, T * dst, const int64_t n, const int B, const uint32_t seed, const int use_had) {
+    const int64_t b = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    const int64_t nb = (n + B - 1) / B;
+    if (b >= nb) return;
+    const int64_t off = b * B;
+    const int cnt = (int) min((int64_t) B, n - off);
+    float in_buf[32], out_buf[32];
+    for (int i = 0; i < cnt; ++i) in_buf[i] = (float) x[off + i];
+    ggml_mxfp4_eden_quant_block(in_buf, out_buf, cnt, B, seed, (uint64_t) b, use_had);
+    for (int i = 0; i < cnt; ++i) dst[off + i] = (T) out_buf[i];
+}
+
+void ggml_cuda_op_mxfp4_eden_ste(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst));
+    GGML_ASSERT(src0->type == dst->type && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16));
+    const int B = ggml_get_op_params_i32(dst, 1) <= 16 ? 16 : 32;
+    const uint32_t seed = (uint32_t) ggml_get_op_params_i32(dst, 2);
+    const int use_had = ggml_get_op_params_i32(dst, 3);
+    const int64_t n = ggml_nelements(src0);
+    const int64_t nb = (n + B - 1) / B;
+    const int num_blocks = (int) ((nb + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE);
+    cudaStream_t stream = ctx.stream();
+    if (src0->type == GGML_TYPE_F16) {
+        mxfp4_eden_ste_kernel<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream>>>((const half *) src0->data, (half *) dst->data, n, B, seed, use_had);
+    } else if (src0->type == GGML_TYPE_BF16) {
+        mxfp4_eden_ste_kernel<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream>>>((const nv_bfloat16 *) src0->data, (nv_bfloat16 *) dst->data, n, B, seed, use_had);
+    } else {
+        mxfp4_eden_ste_kernel<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream>>>((const float *) src0->data, (float *) dst->data, n, B, seed, use_had);
+    }
 }
 
 void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -590,6 +625,45 @@ void ggml_cuda_op_silu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         silu_back_cuda((const half *)src0_d, (const half *)src1_d, (half *)dst_d, ggml_nelements(src0), stream);
     } else {
         silu_back_cuda((const float*)src0_d, (const float*)src1_d, (float *)dst_d, ggml_nelements(src0), stream);
+    }
+}
+
+static __device__ __forceinline__ float op_gelu_back(float grad, float x) {
+    constexpr float k_sqrt_2_over_pi = 0.7978845608028654f;
+    constexpr float k_c = 0.044715f;
+    const float x2 = x * x;
+    const float u  = k_sqrt_2_over_pi * (x + k_c * x2 * x);
+    const float t  = tanhf(u);
+    const float du = k_sqrt_2_over_pi * (1.0f + 3.0f * k_c * x2);
+    return grad * 0.5f * (1.0f + t + x * (1.0f - t * t) * du);
+}
+
+template <class T>
+static __global__ void gelu_back_kernel(const T * grad, const T * xf, T * dst, const int k) {
+    const int i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    dst[i] = (T) op_gelu_back((float) grad[i], (float) xf[i]);
+}
+
+void ggml_cuda_op_gelu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0]; // grad
+    const ggml_tensor * src1 = dst->src[1]; // x from forward pass
+
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst));
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == src1->type && src0->type == dst->type);
+
+    const int k = (int) ggml_nelements(src0);
+    const int num_blocks = (k + CUDA_GELU_BLOCK_SIZE - 1) / CUDA_GELU_BLOCK_SIZE;
+    cudaStream_t stream = ctx.stream();
+    if (src0->type == GGML_TYPE_F16) {
+        gelu_back_kernel<<<num_blocks, CUDA_GELU_BLOCK_SIZE, 0, stream>>>(
+            (const half *) src0->data, (const half *) src1->data, (half *) dst->data, k);
+    } else {
+        gelu_back_kernel<<<num_blocks, CUDA_GELU_BLOCK_SIZE, 0, stream>>>(
+            (const float *) src0->data, (const float *) src1->data, (float *) dst->data, k);
     }
 }
 

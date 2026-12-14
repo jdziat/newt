@@ -23,7 +23,7 @@ layout(binding = 2) readonly buffer V0 { uint vw[]; };   // v_sign bytes
 layout(binding = 3) readonly buffer H0 { uint hw[]; };   // h F16 pairs
 layout(binding = 4) readonly buffer G0 { uint gw[]; };   // g F16 pairs
 layout(binding = 5) readonly buffer L0 { uint lw[]; };   // l F16 pairs
-layout(binding = 6) writeonly buffer D0 { float dv[]; };
+layout(binding = 6) buffer D0 { float dv[]; };
 
 layout(push_constant) uniform PushConstants {
     uint d_out, d_in, r, rb;
@@ -32,6 +32,7 @@ layout(push_constant) uniform PushConstants {
     uint h_off, g_off, l_off; // bytes
     uint x_off, x_stride;     // floats
     uint d_off;               // floats
+    uint accum;               // 0 = write, 1 = add (fused pri+res)
 };
 
 shared float lat[RMAX];
@@ -89,6 +90,12 @@ void main() {
                 acc += (((by >> bit) & 1u) != 0u) ? a : -a;
             }
         }
-        dv[d_off + b * d_out + k] = acc * f16_at_h(k);
+        const float y = acc * f16_at_h(k);
+        const uint d_idx = d_off + b * d_out + k;
+        if (accum != 0u) {
+            dv[d_idx] += y;
+        } else {
+            dv[d_idx] = y;
+        }
     }
 }

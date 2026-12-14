@@ -423,6 +423,7 @@ int main(int argc, char ** argv) {
         routes.post_lora_adapters          = models_routes->proxy_post;
         routes.get_slots                   = models_routes->proxy_get;
         routes.post_slots                  = models_routes->proxy_post;
+        routes.post_spec_verify_tree       = models_routes->proxy_post;
 
         // NOTE: Diffusion and video generation handlers are NOT proxied to child instances.
         // These models are loaded directly in the main process via the webui or CLI flags.
@@ -496,6 +497,8 @@ int main(int argc, char ** argv) {
     // Save & load slots
     ctx_http.get ("/slots",               ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",      ex_wrapper(routes.post_slots));
+    // Cross-precision speculative escalation remote verifier endpoint
+    ctx_http.post("/v1/spec/verify-tree", ex_wrapper(routes.post_spec_verify_tree));
 
     //
     // Image generation endpoints (OpenAI compatible)

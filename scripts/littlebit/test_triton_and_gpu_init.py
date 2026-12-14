@@ -66,6 +66,21 @@ class TestFP8Dequant(unittest.TestCase):
         rel_err = float((w - rec).norm() / w.norm())
         self.assertLess(rel_err, 0.05)
 
+    def test_teacher_fp8_block_linear_module(self):
+        import teacher as th
+        torch.manual_seed(21)
+        m = torch.nn.Sequential(torch.nn.Linear(192, 160, bias=False))
+        w = m[0].weight.detach().clone()
+        w_fp8, sc = f8.quantize_fp8(w, block=(128, 128))
+        stats = th.replace_linears_with_fp8_blocks(m, {"0": (w_fp8, sc)}, block_size=128, log=None)
+        self.assertEqual(stats["n_packed"], 1)
+        self.assertIsInstance(m[0], th.FP8BlockLinear)
+        self.assertLess(m[0].weight_bytes, w.numel() * 2)  # ~1 byte/elem vs 2 B/elem BF16
+        x = torch.randn(4, 192)
+        y_fp8 = m(x)
+        y_ref = torch.nn.functional.linear(x, f8.dequant_fp8(w_fp8, sc, block=(128, 128)))
+        torch.testing.assert_close(y_fp8, y_ref, rtol=1e-5, atol=1e-5)
+
 
 class TestOffloadMasterAdamW(unittest.TestCase):
     def test_eliminates_bf16_ulp_deadzone(self):

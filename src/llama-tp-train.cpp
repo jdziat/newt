@@ -48,9 +48,10 @@ struct rbuf {
     bool get_raw(void * dst, size_t len) { if (o + len > n) { bad = true; return false; } if (len) memcpy(dst, p + o, len); o += len; return true; }
 };
 
-constexpr uint32_t JOB_MAGIC  = 0x4A505454u;  // "TTPJ"
-constexpr uint32_t INIT_MAGIC = 0x49505454u;  // "TTPI"
-constexpr uint32_t CTL_MAGIC  = 0x43505454u;  // "TTPC"
+constexpr uint32_t JOB_MAGIC_V1 = 0x4A505454u;  // "TTPJ" (pre-resqadam/cautious)
+constexpr uint32_t JOB_MAGIC    = 0x4A505455u;  // "TTPU" (v2: appends resqadam_rank + cautious)
+constexpr uint32_t INIT_MAGIC   = 0x49505454u;  // "TTPI"
+constexpr uint32_t CTL_MAGIC    = 0x43505454u;  // "TTPC"
 
 enum ctl_cmd : uint32_t { CTL_RUN = 1, CTL_CANCEL = 2, CTL_END = 3, CTL_STOP_NONFINITE = 4, CTL_EVAL = 5, CTL_GEN = 6, CTL_GEN_DONE = 7 };
 
@@ -69,12 +70,20 @@ std::string job_encode(const tp_train_job & j) {
     w.put_str(j.state_dir);   // every rank writes its own state file there (a directory all ranks share)
     w.put<uint64_t>(j.generation);
     w.put<int32_t>(j.master_weights); w.put<uint32_t>(j.sr_seed); w.put<int32_t>(j.adapter_dtype); w.put<int32_t>(j.q8_block);
-    w.put<int32_t>(j.cautious ? 1 : 0);
+    w.put<int32_t>(j.resqadam_rank); w.put<int32_t>(j.cautious ? 1 : 0);
     return std::string((const char *) w.b.data(), w.b.size());
 }
-bool job_decode(const uint8_t * p, size_t n, tp_train_job * j) {
+bool job_decode(const uint8_t * p, size_t n, tp_train_job * j, std::string * why = nullptr) {
     rbuf r(p, n);
-    if (r.get<uint32_t>() != JOB_MAGIC) return false;
+    const uint32_t magic = r.get<uint32_t>();
+    if (magic != JOB_MAGIC) {
+        if (why) {
+            *why = magic == JOB_MAGIC_V1
+                ? "TP protocol version mismatch: hub and worker binaries differ (v1 vs v2 job header); run matching llama builds on every rank"
+                : "a malformed job blob";
+        }
+        return false;
+    }
     j->n_ctx_train = r.get<int32_t>(); j->lora_rank = r.get<int32_t>(); j->lora_alpha = r.get<float>();
     const uint32_t nt = r.get<uint32_t>();
     if (r.bad || nt > 4096) return false;
@@ -89,7 +98,7 @@ bool job_decode(const uint8_t * p, size_t n, tp_train_job * j) {
     j->state_dir = r.get_str();
     j->generation = r.get<uint64_t>();
     j->master_weights = r.get<int32_t>(); j->sr_seed = r.get<uint32_t>(); j->adapter_dtype = r.get<int32_t>(); j->q8_block = r.get<int32_t>();
-    j->cautious = r.get<int32_t>() != 0;
+    j->resqadam_rank = r.get<int32_t>(); j->cautious = r.get<int32_t>() != 0;
     return !r.bad;
 }
 
@@ -128,8 +137,8 @@ struct lr_sched {
 ggml_opt_optimizer_params sched_pars(void * ud) {
     const lr_sched * s = (const lr_sched *) ud;
     ggml_opt_optimizer_params r = ggml_opt_get_default_optimizer_params(nullptr);
-    r.adamw.alpha = r.sgd.alpha = r.lion.alpha = r.adafactor.alpha = r.adamw8bit.alpha = r.adamw4bit.alpha = r.lion8bit.alpha = r.lion4bit.alpha = r.sgdm.alpha = s->lr();
-    r.adamw.wd = r.sgd.wd = r.lion.wd = r.adafactor.wd = r.adamw8bit.wd = r.adamw4bit.wd = r.lion8bit.wd = r.lion4bit.wd = r.sgdm.wd = s->wd;
+    r.adamw.alpha = r.sgd.alpha = r.lion.alpha = r.adafactor.alpha = r.adamw8bit.alpha = r.adamw4bit.alpha = r.lion8bit.alpha = r.lion4bit.alpha = r.adopt.alpha = r.apollo.alpha = r.dion.alpha = r.sgdm.alpha = r.resqadam.alpha = r.meqmuon.alpha = r.normuon.alpha = s->lr();
+    r.adamw.wd = r.sgd.wd = r.lion.wd = r.adafactor.wd = r.adamw8bit.wd = r.adamw4bit.wd = r.lion8bit.wd = r.lion4bit.wd = r.adopt.wd = r.apollo.wd = r.dion.wd = r.sgdm.wd = r.resqadam.wd = r.meqmuon.wd = r.normuon.wd = s->wd;
     return r;
 }
 bool no_base_params(const ggml_tensor *, void *) { return false; }
@@ -464,7 +473,11 @@ sckp_identity state_identity(const tp_train_job & j, int world, const std::strin
     snprintf(cfg, sizeof cfg, "n_ctx=%d;alpha=%.9g;epochs=%d;stride=%d;opt=%d;cautious=%d;lr0=%.9g;lr_min=%.9g;decay=%.9g;wd=%.9g;clip=%.9g;val=%.9g;warmup=%d;cosine=%d;master=%d;sr_seed=%u;adapter_dtype=%d;q8_block=%d",
              j.n_ctx_train, (double) j.lora_alpha, j.epochs, j.stride, j.optimizer, j.cautious ? 1 : 0, (double) j.lr0, (double) j.lr_min, (double) j.decay_epochs, (double) j.wd, (double) j.max_grad_norm, (double) j.val_split, j.warmup_steps, j.cosine ? 1 : 0,
              j.master_weights, (unsigned) j.sr_seed, j.adapter_dtype, j.q8_block);
-    id.config_hash = sal_sha256_hex(std::string(cfg) + "|corpus=" + sal_sha256_hex(j.tokens.data(), j.tokens.size() * sizeof(int32_t)) + "|" + std::to_string(j.tokens.size()));
+    std::string cfg_s(cfg);
+    if (j.resqadam_rank != 0 || j.cautious) {
+        cfg_s += ";resq_rank=" + std::to_string(j.resqadam_rank) + ";cautious=" + (j.cautious ? "1" : "0");
+    }
+    id.config_hash = sal_sha256_hex(cfg_s + "|corpus=" + sal_sha256_hex(j.tokens.data(), j.tokens.size() * sizeof(int32_t)) + "|" + std::to_string(j.tokens.size()));
     id.world_size = world;
     id.layout = "tp-sharded";
     return id;
@@ -602,11 +615,14 @@ int32_t tp_train_run(llama_context * ctx, tp_comm & comm, const tp_train_job * r
             else if (root_job->gen_new > 0 && (root_job->init_path.empty() || root_job->resume)) refuse = "the generation phase compares the base model with the adapter in init_path (a plain adapter file, not a resume)";
             else if (root_job->gen_new > 0 && root_job->gen_cont > 0 && (root_job->gen_prefix < 1 || root_job->gen_prefix + root_job->gen_new > root_job->n_ctx_train || root_job->gen_cont > root_job->eval_windows)) refuse = "gen_cont needs 1 <= gen_prefix, gen_prefix + gen_new <= the window, and gen_cont <= eval_windows";
             else if (root_job->gen_new > 0 && root_job->gen_only && root_job->gen_prompts.empty() && root_job->gen_cont == 0 && root_job->eval_windows == 0) refuse = "gen_only with nothing to do";
-            else if (root_job->optimizer < 0 || root_job->optimizer >= GGML_OPT_OPTIMIZER_TYPE_COUNT) refuse = "unknown optimizer (adamw, sgd, lion, adafactor, adamw8bit, sgdm)";
+            else if (root_job->optimizer < 0 || root_job->optimizer >= GGML_OPT_OPTIMIZER_TYPE_COUNT
+                     || root_job->optimizer == GGML_OPT_OPTIMIZER_TYPE_MEQMUON
+                     || root_job->optimizer == GGML_OPT_OPTIMIZER_TYPE_NORMUON) refuse = "unsupported optimizer (adamw, sgd, lion, adafactor, adamw8bit, sgdm, adamw4bit, resqadam)";
             else if (root_job->master_weights < 0 || root_job->master_weights > 1) refuse = "master_weights must be 0 (none) or 1 (fp32)";
             else if (root_job->adapter_dtype != GGML_TYPE_F32 && root_job->adapter_dtype != GGML_TYPE_BF16 && root_job->adapter_dtype != GGML_TYPE_F16) refuse = "the adapter dtype must be f32, bf16 or f16";
             // (the generic checkpoint of a TP run holds every rank's own tensors and optimizer state, so every optimizer, adapter dtype and master-weight mode resumes exactly)
             else if (root_job->q8_block != 0 && (root_job->q8_block < 32 || root_job->q8_block > 1024 || (root_job->q8_block & (root_job->q8_block - 1)))) refuse = "q8_block must be a power of two in [32, 1024]";
+            else if (root_job->resqadam_rank != 0 && (root_job->resqadam_rank < 1 || root_job->resqadam_rank > 1024)) refuse = "resqadam_rank must be in [1, 1024]";
             else {
                 const int64_t stride = root_job->stride > 0 ? root_job->stride : std::max(1, root_job->n_ctx_train / 2);
                 if ((int64_t) root_job->tokens.size() < (int64_t) root_job->n_ctx_train + 1 + stride) refuse = "the corpus has " + std::to_string(root_job->tokens.size()) + " tokens, fewer than one window of " + std::to_string(root_job->n_ctx_train + 1) + " plus the stride " + std::to_string(stride);
@@ -620,7 +636,8 @@ int32_t tp_train_run(llama_context * ctx, tp_comm & comm, const tp_train_job * r
         }
         if (!bcast_blob(comm, root, blob, &flag)) return broken("the job could not be broadcast: " + comm.last_error());
         if (flag < 0) return done(TP_TRAIN_REFUSED, std::string(blob.begin(), blob.end()));
-        if (!job_decode(blob.data(), blob.size(), &job)) return broken("a malformed job blob");
+        std::string decode_err;
+        if (!job_decode(blob.data(), blob.size(), &job, &decode_err)) return broken(decode_err.empty() ? "a malformed job blob" : decode_err);
         if (root) {
             job.init_path = root_job->init_path; job.resume = root_job->resume; job.out_path = root_job->out_path; job.ckpt_path = root_job->ckpt_path;
             job.state_dir = root_job->state_dir; job.state_keep_last = root_job->state_keep_last; job.state_resume = root_job->state_resume; job.identity_tag = root_job->identity_tag;
@@ -749,6 +766,8 @@ int32_t tp_train_run(llama_context * ctx, tp_comm & comm, const tp_train_job * r
         p.master_weights = (ggml_opt_master_weights) job.master_weights;
         p.sr_seed = job.sr_seed;
         p.q8_block = job.q8_block;
+        p.resqadam_rank = job.resqadam_rank;
+        p.cautious = job.cautious;
         p.train_low_precision = job.adapter_dtype != GGML_TYPE_F32;
         p.cautious = job.cautious;
         llama_opt_init(ctx, model, p);

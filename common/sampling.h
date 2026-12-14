@@ -112,6 +112,25 @@ std::vector<enum common_sampler_type> common_sampler_types_from_chars(const std:
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);
 
+// Training-free <think> overthinking-marker logit penalty sampler (Lotfi et al., 2026).
+// Subtracts `penalty` from logits of reasoning-branch marker tokens only while inside <think>...</think>.
+llama_sampler * llama_sampler_init_think_branch_penalty(
+        const llama_vocab * vocab,
+        float penalty,
+        const std::vector<std::string> & markers = {});
+
+// Variant built from explicit token-piece strings (indexed by token id), useful for standalone testing without a GGUF vocab.
+llama_sampler * llama_sampler_init_think_branch_penalty_from_pieces(
+        const std::vector<std::string> & vocab_pieces,
+        float penalty,
+        const std::vector<std::string> & markers = {});
+
+void llama_sampler_think_branch_penalty_set_in_think(llama_sampler * smpl, bool in_think);
+bool llama_sampler_think_branch_penalty_get_in_think(const llama_sampler * smpl);
+
+// Set initial/current in-think state on any think-branch-penalty sampler attached to `gsmpl`.
+void common_sampler_set_in_think(struct common_sampler * gsmpl, bool in_think);
+
 struct common_sampler_deleter {
     void operator()(common_sampler * s) { common_sampler_free(s); }
 };

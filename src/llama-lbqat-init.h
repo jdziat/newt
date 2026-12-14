@@ -21,6 +21,7 @@
 #include "llama-lbqat-train.h"
 #include "llama-gsq-rco.h"
 #include "llama-quest-hadamard.h"
+#include "llama-sparse-residual.h"
 
 #include <algorithm>
 #include <cmath>
@@ -33,21 +34,21 @@
 #include <vector>
 
 enum llama_lb_whiten_mode {
-    LB_WHITEN_NONE     = 0,
-    LB_WHITEN_DIAG     = 1, // ASVD / AWQ diagonal RMS(x)^alpha
-    LB_WHITEN_CHOLESKY = 2, // SVD-LLM / IO-SVD Cholesky H = L L^T
+    LB_WHITEN_NONE         = 0,
+    LB_WHITEN_DIAG         = 1, // ASVD / AWQ diagonal RMS(x)^alpha
+    LB_WHITEN_CHOLESKY     = 2, // SVD-LLM / IO-SVD Cholesky H = L L^T
+    LB_WHITEN_ATTN_HESSIAN = 3, // BoA attention-aware Hessian calibration
 };
 
 static inline llama_lb_whiten_mode llama_lb_whiten_from_name(const std::string & s) {
     if (s.empty() || s == "none") return LB_WHITEN_NONE;
     if (s == "diag" || s == "asvd") return LB_WHITEN_DIAG;
     if (s == "cholesky" || s == "svdllm") return LB_WHITEN_CHOLESKY;
-    throw std::runtime_error("lbqat: unknown --init-whiten '" + s + "' (expected none, diag, cholesky)");
+    if (s == "attn-hessian" || s == "boa") return LB_WHITEN_ATTN_HESSIAN;
+    throw std::runtime_error("lbqat: unknown --init-whiten '" + s + "' (expected none, diag, cholesky, attn-hessian)");
 }
 
-// LittleBit rank chooser matching scripts/littlebit/littlebit.py:
-//   Each path stores (d_out + d_in) * r bits of signs + 16*(d_out + d_in + r) bits of F16 scales.
-//   With residual (2 paths of rank r), bit cost per weight is ~ 2 * (d_out + d_in) * r / (d_out * d_in).
+// Rank formula from LittleBit Prop. 1 accounting for 1-bit sign factors plus F16 scale vectors.
 inline int64_t llama_lb_choose_rank(int64_t d_out, int64_t d_in, double bpw, bool residual) {
     const int n_paths = residual ? 2 : 1;
     const double scale_bits = (double) n_paths * 16.0 * (double) (d_out + d_in);
@@ -374,7 +375,6 @@ inline void llama_rank1_abs_factor(const float * M, int64_t m, int64_t n, std::v
     for (float & v : b) v = (float) std::max((double) v / g, 1e-6);
 }
 
-// Single-path Dual-SVID of W [d_out, d_in] at rank r.
 inline llama_lb_path_host llama_dual_svid_single(const float * W, int64_t d_out, int64_t d_in, int64_t r, uint64_t seed = 1337) {
     llama_lb_path_host p;
     p.d_out = d_out; p.d_in = d_in; p.r = r;
@@ -526,7 +526,7 @@ inline std::vector<llama_lb_path_host> llama_whitened_dual_svid(
         }
         mean_s = std::max(mean_s / (double) d_in, 1e-6);
         for (float & v : s_diag) v = (float) std::max((double) v / mean_s, 1e-4);
-    } else if (mode == LB_WHITEN_CHOLESKY && cov_H && (int64_t) cov_H->size() == d_in * d_in) {
+    } else if ((mode == LB_WHITEN_CHOLESKY || mode == LB_WHITEN_ATTN_HESSIAN) && cov_H && (int64_t) cov_H->size() == d_in * d_in) {
         L_chol = llama_cholesky_damped(*cov_H, d_in, 1e-4);
     } else {
         mode = LB_WHITEN_NONE;
@@ -586,6 +586,287 @@ inline std::vector<llama_lb_path_host> llama_whitened_dual_svid(
 }
 
 // =================================================================================================
+// 2b. BoA Attention-Aware Hessian, CASP Projection Sensitivity, & OATS Sparse Residual
+// =================================================================================================
+
+struct llama_boa_weights {
+    std::vector<double> tok_w_qk; // length T: softmax Jacobian variance * key energy per query/key token
+    std::vector<double> tok_w_v;  // length T: column-squared attention mass sum_{t>=s} A_{t,s}^2 per value token
+    double attn_sparsity = 0.0;   // in [0, 1]: 1 - normalized attention entropy (higher = sparser attention)
+};
+
+// Compute BoA (ICML 2025) attention-aware token curvature weights and CASP attention sparsity
+// from causal Q [n_head * head_dim, T] and K [n_head_kv * head_dim, T] (token-major rows).
+inline llama_boa_weights llama_boa_attention_weights(
+        const float * Q,
+        const float * K,
+        int64_t n_head,
+        int64_t n_head_kv,
+        int64_t head_dim,
+        int64_t T) {
+    llama_boa_weights res;
+    res.tok_w_qk.assign((size_t) T, 0.0);
+    res.tok_w_v.assign((size_t) T, 0.0);
+    if (T <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) {
+        return res;
+    }
+    const int64_t q_stride = n_head * head_dim;
+    const int64_t k_stride = n_head_kv * head_dim;
+    const int64_t group    = std::max<int64_t>(1, n_head / n_head_kv);
+    const double  inv_sq   = 1.0 / std::sqrt((double) head_dim);
+
+    std::vector<double> scores((size_t) T);
+    std::vector<double> probs((size_t) T);
+    double ent_sum = 0.0;
+    int64_t ent_cnt = 0;
+
+    for (int64_t h = 0; h < n_head; ++h) {
+        const int64_t hk = h / group;
+        for (int64_t t = 0; t < T; ++t) {
+            const float * qt = Q + t * q_stride + h * head_dim;
+            double max_s = -1e30;
+            for (int64_t s = 0; s <= t; ++s) {
+                const float * ks = K + s * k_stride + hk * head_dim;
+                double dot = 0.0;
+                for (int64_t d = 0; d < head_dim; ++d) dot += (double) qt[d] * (double) ks[d];
+                scores[(size_t) s] = dot * inv_sq;
+                if (scores[(size_t) s] > max_s) max_s = scores[(size_t) s];
+            }
+            double z = 0.0;
+            for (int64_t s = 0; s <= t; ++s) {
+                probs[(size_t) s] = std::exp(scores[(size_t) s] - max_s);
+                z += probs[(size_t) s];
+            }
+            const double inv_z = 1.0 / std::max(z, 1e-30);
+            double sm_var = 0.0;
+            double ent = 0.0;
+            double key_e = 0.0;
+            for (int64_t s = 0; s <= t; ++s) {
+                const double p = probs[(size_t) s] * inv_z;
+                probs[(size_t) s] = p;
+                res.tok_w_v[(size_t) s] += p * p;
+                sm_var += p * (1.0 - p);
+                if (p > 1e-12) ent -= p * std::log(p);
+                const float * ks = K + s * k_stride + hk * head_dim;
+                double kn2 = 0.0;
+                for (int64_t d = 0; d < head_dim; ++d) kn2 += (double) ks[d] * (double) ks[d];
+                key_e += p * kn2;
+            }
+            res.tok_w_qk[(size_t) t] += (sm_var + 0.05) * (key_e / (double) head_dim + 1e-4);
+            if (t >= 1) {
+                ent_sum += ent / std::log((double) (t + 1));
+                ++ent_cnt;
+            }
+        }
+    }
+
+    auto normalize_mean = [](std::vector<double> & v) {
+        double mean = 0.0;
+        for (double x : v) mean += x;
+        mean = std::max(mean / (double) std::max<size_t>(1, v.size()), 1e-12);
+        for (double & x : v) x /= mean;
+    };
+    normalize_mean(res.tok_w_qk);
+    normalize_mean(res.tok_w_v);
+    const double norm_ent = (ent_cnt > 0) ? (ent_sum / (double) ent_cnt) : 1.0;
+    res.attn_sparsity = std::max(0.0, std::min(1.0, 1.0 - norm_ent));
+    return res;
+}
+
+// CASP (2025): attention-sparsity-bounded sensitivities for the 7 projections
+// [Q, K, V, O, GATE, UP, DOWN]. Higher attention sparsity lets Q/K use fewer bits
+// while shifting rank budget to V, O, and FFN down_proj.
+inline std::vector<double> llama_casp_proj_sensitivities(double attn_sparsity) {
+    const double sp = std::max(0.0, std::min(1.0, attn_sparsity));
+    const double qk_factor = 1.0 - 0.55 * sp;
+    return {
+        qk_factor,          // LBQ_Q
+        qk_factor * 0.95,   // LBQ_K
+        1.25 + 0.25 * sp,   // LBQ_V
+        1.30 + 0.20 * sp,   // LBQ_O
+        1.00,               // LBQ_GATE
+        1.00,               // LBQ_UP
+        1.35                // LBQ_DOWN
+    };
+}
+
+struct llama_oats_decomp {
+    std::vector<llama_lb_path_host> paths;
+    llama_csr_matrix                sparse;
+
+    std::vector<float> reconstruct() const {
+        std::vector<float> out = llama_csr_to_dense(sparse);
+        for (const auto & p : paths) {
+            const auto wp = p.reconstruct();
+            for (size_t i = 0; i < out.size(); ++i) out[i] += wp[i];
+        }
+        return out;
+    }
+};
+
+// Alternating OATS / RS-MoE sparse-outlier + whitened Dual-SVID decomposition.
+inline llama_oats_decomp llama_oats_sparse_dual_svid(
+        const float * W,
+        int64_t d_out,
+        int64_t d_in,
+        int64_t rank,
+        bool residual,
+        double sparse_ratio,
+        int sparse_iters = 2,
+        llama_lb_whiten_mode whiten = LB_WHITEN_NONE,
+        const std::vector<double> * diag_rms = nullptr,
+        const std::vector<double> * cov_H = nullptr,
+        double whiten_alpha = 0.5,
+        int refine_hg = 2,
+        uint64_t seed = 1337) {
+    const int64_t total = d_out * d_in;
+    std::vector<double> diag_h;
+    const std::vector<double> * diag_h_ptr = nullptr;
+    if (cov_H && (int64_t) cov_H->size() == d_in * d_in) {
+        diag_h.resize((size_t) d_in);
+        for (int64_t j = 0; j < d_in; ++j) diag_h[(size_t) j] = std::max((*cov_H)[(size_t) (j * d_in + j)], 1e-12);
+        diag_h_ptr = &diag_h;
+    } else if (diag_rms && (int64_t) diag_rms->size() == d_in) {
+        diag_h.resize((size_t) d_in);
+        for (int64_t j = 0; j < d_in; ++j) diag_h[(size_t) j] = std::max((*diag_rms)[(size_t) j] * (*diag_rms)[(size_t) j], 1e-12);
+        diag_h_ptr = &diag_h;
+    }
+
+    llama_oats_decomp out;
+    std::vector<float> dense_rem(W, W + (size_t) total);
+    out.sparse = llama_extract_sparse_outliers(W, d_out, d_in, sparse_ratio, diag_h_ptr, dense_rem);
+
+    const int n_iters = std::max(1, sparse_iters);
+    for (int it = 0; it < n_iters; ++it) {
+        out.paths = llama_whitened_dual_svid(
+            dense_rem.data(), d_out, d_in, rank, residual,
+            whiten, diag_rms, cov_H, whiten_alpha, refine_hg,
+            seed + (uint64_t) it * 257u);
+        if (it + 1 < n_iters && sparse_ratio > 0.0) {
+            std::vector<float> resid(W, W + (size_t) total);
+            for (const auto & p : out.paths) {
+                const auto wp = p.reconstruct();
+                for (int64_t i = 0; i < total; ++i) resid[(size_t) i] -= wp[(size_t) i];
+            }
+            std::vector<float> unused_rem;
+            out.sparse = llama_extract_sparse_outliers(resid.data(), d_out, d_in, sparse_ratio, diag_h_ptr, unused_rem);
+            const std::vector<float> s_dense = llama_csr_to_dense(out.sparse);
+            for (int64_t i = 0; i < total; ++i) dense_rem[(size_t) i] = W[i] - s_dense[(size_t) i];
+        }
+    }
+    return out;
+}
+
+// =================================================================================================
+// 2c. NABF: Null-Space-Aware Binary Factorization (AF1, 2026)
+// =================================================================================================
+
+// Build active-subspace projector P_act = U_act U_act^T from covariance H [d_in, d_in],
+// retaining eigenvectors with lambda_i > null_thresh * lambda_max.
+inline std::vector<double> llama_nabf_active_projector(
+        const std::vector<double> & cov_H,
+        int64_t d_in,
+        double null_thresh = 1e-3,
+        int64_t * active_rank_out = nullptr) {
+    if ((int64_t) cov_H.size() != d_in * d_in || d_in <= 0) {
+        throw std::invalid_argument("llama_nabf_active_projector: invalid covariance shape");
+    }
+    std::vector<double> H_copy = cov_H;
+    std::vector<double> ev, V;
+    llama_sym_eig_jacobi(H_copy, d_in, ev, V);
+    const double lmax = std::max(ev[0], 1e-18);
+    const double cutoff = std::max(0.0, null_thresh) * lmax;
+    int64_t r_act = 0;
+    for (int64_t j = 0; j < d_in; ++j) {
+        if (ev[(size_t) j] > cutoff) ++r_act;
+    }
+    r_act = std::max<int64_t>(1, r_act);
+    if (active_rank_out) *active_rank_out = r_act;
+
+    std::vector<double> P_act((size_t) (d_in * d_in), 0.0);
+    for (int64_t i = 0; i < d_in; ++i) {
+        for (int64_t j = i; j < d_in; ++j) {
+            double s = 0.0;
+            for (int64_t k = 0; k < r_act; ++k) {
+                s += V[(size_t) (i * d_in + k)] * V[(size_t) (j * d_in + k)];
+            }
+            P_act[(size_t) (i * d_in + j)] = P_act[(size_t) (j * d_in + i)] = s;
+        }
+    }
+    return P_act;
+}
+
+// Project W_hat error into the approximate null space of H:
+//   W_proj = W * P_act + W_hat * (I - P_act), so (W_proj - W) * P_act == 0 identically.
+inline std::vector<float> llama_nabf_project_nullspace(
+        const float * W,
+        const float * W_hat,
+        const std::vector<double> & P_act,
+        int64_t d_out,
+        int64_t d_in) {
+    std::vector<float> out((size_t) (d_out * d_in));
+    for (int64_t i = 0; i < d_out; ++i) {
+        for (int64_t j = 0; j < d_in; ++j) {
+            double diff_p = 0.0;
+            for (int64_t k = 0; k < d_in; ++k) {
+                diff_p += ((double) W[i * d_in + k] - (double) W_hat[i * d_in + k]) * P_act[(size_t) (k * d_in + j)];
+            }
+            out[(size_t) (i * d_in + j)] = (float) ((double) W_hat[i * d_in + j] + diff_p);
+        }
+    }
+    return out;
+}
+
+// Alternating Null-Space-Aware Binary Factorization: iteratively projects Dual-SVID targets
+// onto W * P_act + W_hat * P_null so 1-bit sign capacity focuses exclusively on active directions.
+inline std::vector<llama_lb_path_host> llama_nabf_dual_svid(
+        const float * W,
+        int64_t d_out,
+        int64_t d_in,
+        int64_t rank,
+        bool residual,
+        const std::vector<double> & cov_H,
+        double null_thresh = 1e-3,
+        int nabf_iters = 2,
+        int refine_hg = 2,
+        uint64_t seed = 1337) {
+    const std::vector<double> P_act = llama_nabf_active_projector(cov_H, d_in, null_thresh);
+    // Start by factoring W * P_act directly so initial binary subspace lives purely in active span
+    std::vector<float> target((size_t) (d_out * d_in), 0.0f);
+    for (int64_t i = 0; i < d_out; ++i) {
+        for (int64_t j = 0; j < d_in; ++j) {
+            double s = 0.0;
+            for (int64_t k = 0; k < d_in; ++k) s += (double) W[i * d_in + k] * P_act[(size_t) (k * d_in + j)];
+            target[(size_t) (i * d_in + j)] = (float) s;
+        }
+    }
+    std::vector<llama_lb_path_host> paths;
+    const int iters = std::max(1, nabf_iters);
+    for (int it = 0; it < iters; ++it) {
+        paths = llama_whitened_dual_svid(
+            target.data(), d_out, d_in, rank, residual,
+            LB_WHITEN_NONE, nullptr, nullptr, 0.5, 0, seed + (uint64_t) it * 313u);
+        if (refine_hg > 0) {
+            std::vector<float> rem(W, W + (size_t) (d_out * d_in));
+            for (auto & p : paths) {
+                llama_refine_hg_hessian(p, rem.data(), &cov_H, refine_hg);
+                const auto wp = p.reconstruct();
+                for (size_t i = 0; i < rem.size(); ++i) rem[i] -= wp[i];
+            }
+        }
+        if (it + 1 < iters) {
+            std::vector<float> w_hat((size_t) (d_out * d_in), 0.0f);
+            for (const auto & p : paths) {
+                const auto wp = p.reconstruct();
+                for (size_t i = 0; i < w_hat.size(); ++i) w_hat[i] += wp[i];
+            }
+            target = llama_nabf_project_nullspace(W, w_hat.data(), P_act, d_out, d_in);
+        }
+    }
+    return paths;
+}
+
+// =================================================================================================
 // 3. Calibration Activation Collector & Native `llama-lbqat init` GGUF Writer
 // =================================================================================================
 
@@ -593,6 +874,7 @@ struct lbq_calib_stats {
     // One entry per [layer][linear]: either diag_rms [d_in] or full cov_H [d_in * d_in]
     std::vector<std::vector<std::vector<double>>> diag_rms;
     std::vector<std::vector<std::vector<double>>> cov_H;
+    std::vector<double> layer_attn_sparsity;
     int64_t n_tokens = 0;
 };
 
@@ -602,7 +884,8 @@ inline lbq_calib_stats lbq_collect_calib_stats(
         const std::vector<int32_t> & calib_ids,
         int seq, int n_seqs, bool full_cov,
         const std::vector<ggml_backend_t> & backends,
-        bool softmax_attn = false, bool kv_f16 = false) {
+        bool softmax_attn = false, bool kv_f16 = false,
+        bool attn_hessian = false) {
     const lbq_hparams & hp = d.hp;
     const int64_t avail = (int64_t) calib_ids.size() / seq;
     const int64_t run_seqs = std::max<int64_t>(1, std::min<int64_t>(avail, n_seqs));
@@ -610,11 +893,12 @@ inline lbq_calib_stats lbq_collect_calib_stats(
     lbq_calib_stats st;
     st.diag_rms.assign((size_t) hp.n_layer, std::vector<std::vector<double>>(LBQ_N_LIN));
     st.cov_H.assign((size_t) hp.n_layer, std::vector<std::vector<double>>(LBQ_N_LIN));
+    st.layer_attn_sparsity.assign((size_t) hp.n_layer, 0.0);
     for (int il = 0; il < hp.n_layer; ++il) {
         for (int k = 0; k < LBQ_N_LIN; ++k) {
             const int64_t din = hp.d_in(k);
             st.diag_rms[(size_t) il][(size_t) k].assign((size_t) din, 0.0);
-            if (full_cov) st.cov_H[(size_t) il][(size_t) k].assign((size_t) (din * din), 0.0);
+            if (full_cov || attn_hessian) st.cov_H[(size_t) il][(size_t) k].assign((size_t) (din * din), 0.0);
         }
     }
 
@@ -627,12 +911,18 @@ inline lbq_calib_stats lbq_collect_calib_stats(
     ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, seq, rows); ggml_set_input(mask);
 
     std::vector<std::vector<ggml_tensor *>> captured((size_t) hp.n_layer, std::vector<ggml_tensor *>(LBQ_N_LIN, nullptr));
+    std::vector<ggml_tensor *> cap_q((size_t) hp.n_layer, nullptr);
+    std::vector<ggml_tensor *> cap_k((size_t) hp.n_layer, nullptr);
     lbq_graph_in in = { tok, pos, mask };
     lbq_graph_out out = lbq_forward(ctx, d, in, [&](int il, int w, ggml_tensor * h) {
         ggml_set_output(h);
         captured[(size_t) il][(size_t) w] = h;
         ggml_tensor * y = ggml_mul_mat(ctx, d.layer[(size_t) il].lin[w], h);
         ggml_mul_mat_set_prec(y, GGML_PREC_F32);
+        if (attn_hessian && (w == LBQ_Q || w == LBQ_K)) {
+            ggml_set_output(y);
+            if (w == LBQ_Q) cap_q[(size_t) il] = y; else cap_k[(size_t) il] = y;
+        }
         return y;
     }, false, kv_f16, softmax_attn, /*skip_lm_head=*/true);
 
@@ -649,7 +939,8 @@ inline lbq_calib_stats lbq_collect_calib_stats(
 
     std::vector<int32_t> pd((size_t) seq);
     std::iota(pd.begin(), pd.end(), 0);
-    std::vector<float> buf;
+    std::vector<float> buf, q_buf, k_buf;
+    const bool need_full = full_cov || attn_hessian;
     for (int64_t s = 0; s < run_seqs; ++s) {
         ggml_backend_tensor_set(tok, calib_ids.data() + (size_t) (s * seq), 0, (size_t) seq * 4);
         ggml_backend_tensor_set(pos, pd.data(), 0, (size_t) seq * 4);
@@ -659,9 +950,18 @@ inline lbq_calib_stats lbq_collect_calib_stats(
             throw std::runtime_error("lbqat: calib compute failed");
         }
         for (int il = 0; il < hp.n_layer; ++il) {
+            llama_boa_weights boa;
+            if (attn_hessian && cap_q[(size_t) il] && cap_k[(size_t) il]) {
+                q_buf.resize((size_t) ggml_nelements(cap_q[(size_t) il]));
+                k_buf.resize((size_t) ggml_nelements(cap_k[(size_t) il]));
+                ggml_backend_tensor_get(cap_q[(size_t) il], q_buf.data(), 0, q_buf.size() * sizeof(float));
+                ggml_backend_tensor_get(cap_k[(size_t) il], k_buf.data(), 0, k_buf.size() * sizeof(float));
+                boa = llama_boa_attention_weights(q_buf.data(), k_buf.data(), hp.n_head, hp.n_head_kv, hp.head_dim, seq);
+                st.layer_attn_sparsity[(size_t) il] += boa.attn_sparsity / (double) run_seqs;
+            }
             for (int k = 0; k < LBQ_N_LIN; ++k) {
-                // Q, K, V share the exact same input tensor `h`; GATE and UP share `f`!
-                if ((k == LBQ_K || k == LBQ_V) && captured[(size_t) il][(size_t) k] == captured[(size_t) il][LBQ_Q]) continue;
+                if (!attn_hessian && (k == LBQ_K || k == LBQ_V) && captured[(size_t) il][(size_t) k] == captured[(size_t) il][LBQ_Q]) continue;
+                if (attn_hessian && k == LBQ_K && captured[(size_t) il][LBQ_K] == captured[(size_t) il][LBQ_Q]) continue;
                 if (k == LBQ_UP && captured[(size_t) il][(size_t) k] == captured[(size_t) il][LBQ_GATE]) continue;
                 ggml_tensor * ht = captured[(size_t) il][(size_t) k];
                 const int64_t din = ht->ne[0], T = ht->ne[1];
@@ -669,12 +969,15 @@ inline lbq_calib_stats lbq_collect_calib_stats(
                 ggml_backend_tensor_get(ht, buf.data(), 0, buf.size() * sizeof(float));
                 auto & dr = st.diag_rms[(size_t) il][(size_t) k];
                 for (int64_t t = 0; t < T; ++t) {
+                    const double tw = (attn_hessian && k == LBQ_Q && !boa.tok_w_qk.empty()) ? boa.tok_w_qk[(size_t) t]
+                                    : (attn_hessian && k == LBQ_V && !boa.tok_w_v.empty())  ? boa.tok_w_v[(size_t) t]
+                                    : 1.0;
                     const float * xt = buf.data() + t * din;
-                    for (int64_t j = 0; j < din; ++j) dr[(size_t) j] += (double) xt[j] * (double) xt[j];
-                    if (full_cov) {
+                    for (int64_t j = 0; j < din; ++j) dr[(size_t) j] += tw * (double) xt[j] * (double) xt[j];
+                    if (need_full) {
                         auto & H = st.cov_H[(size_t) il][(size_t) k];
                         for (int64_t j = 0; j < din; ++j) {
-                            const double xj = xt[j];
+                            const double xj = tw * (double) xt[j];
                             for (int64_t c = j; c < din; ++c) H[(size_t) (j * din + c)] += xj * (double) xt[c];
                         }
                     }
@@ -687,20 +990,20 @@ inline lbq_calib_stats lbq_collect_calib_stats(
     const double inv_tok = 1.0 / (double) std::max<int64_t>(1, st.n_tokens);
     for (int il = 0; il < hp.n_layer; ++il) {
         for (int k = 0; k < LBQ_N_LIN; ++k) {
-            if (k == LBQ_K || k == LBQ_V) {
+            if (k == LBQ_K || (!attn_hessian && k == LBQ_V)) {
                 st.diag_rms[(size_t) il][(size_t) k] = st.diag_rms[(size_t) il][LBQ_Q];
-                if (full_cov) st.cov_H[(size_t) il][(size_t) k] = st.cov_H[(size_t) il][LBQ_Q];
+                if (need_full) st.cov_H[(size_t) il][(size_t) k] = st.cov_H[(size_t) il][LBQ_Q];
                 continue;
             }
             if (k == LBQ_UP) {
                 st.diag_rms[(size_t) il][(size_t) k] = st.diag_rms[(size_t) il][LBQ_GATE];
-                if (full_cov) st.cov_H[(size_t) il][(size_t) k] = st.cov_H[(size_t) il][LBQ_GATE];
+                if (need_full) st.cov_H[(size_t) il][(size_t) k] = st.cov_H[(size_t) il][LBQ_GATE];
                 continue;
             }
             const int64_t din = hp.d_in(k);
             auto & dr = st.diag_rms[(size_t) il][(size_t) k];
             for (int64_t j = 0; j < din; ++j) dr[(size_t) j] = std::sqrt(dr[(size_t) j] * inv_tok);
-            if (full_cov) {
+            if (need_full) {
                 auto & H = st.cov_H[(size_t) il][(size_t) k];
                 for (int64_t j = 0; j < din; ++j) {
                     for (int64_t c = j; c < din; ++c) {
@@ -725,8 +1028,12 @@ struct lbq_init_opts {
     int    refine_hg = 2;
     int    calib_seqs = 8;
     int    seq = 128;
-    int    hadamard_block = 0; // > 0: apply FWHT input-side rotation before Dual-SVID (experimental)
-    std::vector<double> layer_bpw; // optional per-layer BPW schedule from RCO
+    int    hadamard_block = 0;
+    double sparse_ratio = 0.0; // > 0: OATS / RS-MoE sparse outlier residual ratio (e.g. 0.01)
+    int    sparse_iters = 2;
+    bool   init_nabf = false;  // NABF null-space-aware binary factorization on active H span
+    double nabf_thresh = 1e-3;
+    std::vector<double> layer_bpw;
     uint64_t seed = 1337;
     bool   quiet = false;
 };
@@ -740,53 +1047,116 @@ inline void lbq_init_latents_gguf(
         const std::vector<ggml_backend_t> & backends,
         bool softmax_attn = false, bool kv_f16 = false) {
     const lbq_hparams & hp = dense.hp;
+    if (o.init_nabf) {
+        if (calib_ids.empty()) {
+            throw std::invalid_argument("lbqat init: --init-nabf requires --train-ids calibration data");
+        }
+        if (o.sparse_ratio > 0.0) {
+            throw std::invalid_argument("lbqat init: --init-nabf cannot be combined with --sparse-ratio > 0");
+        }
+        if (o.whiten != LB_WHITEN_NONE) {
+            throw std::invalid_argument("lbqat init: --init-nabf cannot be combined with --init-whiten");
+        }
+    }
     lbq_calib_stats calib;
-    const bool need_calib = (o.whiten != LB_WHITEN_NONE) && !calib_ids.empty();
+    const bool need_calib = (o.whiten != LB_WHITEN_NONE || o.init_nabf) && !calib_ids.empty();
     if (need_calib) {
-        calib = lbq_collect_calib_stats(dense, calib_ids, o.seq, o.calib_seqs, o.whiten == LB_WHITEN_CHOLESKY, backends, softmax_attn, kv_f16);
+        calib = lbq_collect_calib_stats(dense, calib_ids, o.seq, o.calib_seqs,
+                                        o.whiten == LB_WHITEN_CHOLESKY || o.init_nabf, backends,
+                                        softmax_attn, kv_f16, o.whiten == LB_WHITEN_ATTN_HESSIAN);
     }
 
     gguf_context * g = gguf_init_empty();
     gguf_set_val_f32(g, "lbqat.bpw", (float) o.bpw);
     gguf_set_val_bool(g, "lbqat.residual", o.residual);
-    gguf_set_val_str(g, "lbqat.whiten", o.whiten == LB_WHITEN_CHOLESKY ? "cholesky" : (o.whiten == LB_WHITEN_DIAG ? "diag" : "none"));
+    const char * wname = o.whiten == LB_WHITEN_ATTN_HESSIAN ? "attn-hessian"
+                       : (o.whiten == LB_WHITEN_CHOLESKY ? "cholesky"
+                       : (o.whiten == LB_WHITEN_DIAG ? "diag" : "none"));
+    gguf_set_val_str(g, "lbqat.whiten", wname);
+    if (o.init_nabf) {
+        gguf_set_val_bool(g, "lbqat.init_nabf", true);
+        gguf_set_val_f32(g, "lbqat.nabf_thresh", (float) o.nabf_thresh);
+    }
+    if (o.sparse_ratio > 0.0) {
+        gguf_set_val_f32(g, "lbqat.sparse_ratio", (float) o.sparse_ratio);
+    }
 
-    const size_t max_t = (size_t) hp.n_layer * LBQ_N_LIN * 10 + 16;
+    const size_t max_t = (size_t) hp.n_layer * LBQ_N_LIN * 13 + 16;
     ggml_context * tctx = ggml_init({ max_t * ggml_tensor_overhead() + 4096, nullptr, true });
-    std::vector<std::vector<float>> keep;
-    keep.reserve(max_t);
+    std::vector<std::vector<float>> keep_f32;
+    std::vector<std::vector<int32_t>> keep_i32;
+    keep_f32.reserve(max_t);
+    keep_i32.reserve(max_t);
 
-    auto add_1d = [&](const std::string & name, std::vector<float> data) {
-        ggml_tensor * t = ggml_new_tensor_1d(tctx, GGML_TYPE_F32, (int64_t) data.size());
+    auto add_1d = [&](const std::string & name, std::vector<float> vals) {
+        ggml_tensor * t = ggml_new_tensor_1d(tctx, GGML_TYPE_F32, (int64_t) vals.size());
         ggml_set_name(t, name.c_str());
-        keep.push_back(std::move(data));
-        t->data = keep.back().data();
+        keep_f32.push_back(std::move(vals));
+        t->data = keep_f32.back().data();
         gguf_add_tensor(g, t);
     };
-    auto add_2d = [&](const std::string & name, int64_t ne0, int64_t ne1, std::vector<float> data) {
+    auto add_1d_i32 = [&](const std::string & name, std::vector<int32_t> vals) {
+        ggml_tensor * t = ggml_new_tensor_1d(tctx, GGML_TYPE_I32, (int64_t) vals.size());
+        ggml_set_name(t, name.c_str());
+        keep_i32.push_back(std::move(vals));
+        t->data = keep_i32.back().data();
+        gguf_add_tensor(g, t);
+    };
+    auto add_2d = [&](const std::string & name, int64_t ne0, int64_t ne1, std::vector<float> vals) {
         ggml_tensor * t = ggml_new_tensor_2d(tctx, GGML_TYPE_F32, ne0, ne1);
         ggml_set_name(t, name.c_str());
-        keep.push_back(std::move(data));
-        t->data = keep.back().data();
+        keep_f32.push_back(std::move(vals));
+        t->data = keep_f32.back().data();
         gguf_add_tensor(g, t);
     };
 
     const char * pths[2] = { "pri", "res" };
     for (int il = 0; il < hp.n_layer; ++il) {
         const double l_bpw = (il < (int) o.layer_bpw.size()) ? o.layer_bpw[(size_t) il] : o.bpw;
+        // When BoA attention Hessian is active, allocate per-projection BPW via CASP + RCO
+        // using the layer's measured attention sparsity while preserving the layer's exact bit budget.
+        std::vector<double> proj_bpw(LBQ_N_LIN, l_bpw);
+        if (need_calib && o.whiten == LB_WHITEN_ATTN_HESSIAN && il < (int) calib.layer_attn_sparsity.size()) {
+            const std::vector<double> psens = llama_casp_proj_sensitivities(calib.layer_attn_sparsity[(size_t) il]);
+            std::vector<double> pcnts(LBQ_N_LIN);
+            for (int k = 0; k < LBQ_N_LIN; ++k) pcnts[(size_t) k] = (double) hp.d_out(k) * (double) hp.d_in(k);
+            const double lo_b = std::max(0.4, l_bpw * 0.5);
+            const double hi_b = std::min(2.5, l_bpw * 1.5);
+            proj_bpw = llama_rco_solve_bpw_schedule(psens, pcnts, l_bpw, lo_b, hi_b);
+        }
         for (int k = 0; k < LBQ_N_LIN; ++k) {
             const int64_t d_out = hp.d_out(k), d_in = hp.d_in(k);
-            const int64_t r = llama_lb_choose_rank(d_out, d_in, l_bpw, o.residual);
+            const double sparse_bpw = o.sparse_ratio > 0.0 ? (48.0 * o.sparse_ratio + 32.0 / (double) std::max<int64_t>(1, d_in)) : 0.0;
+            const double lb_bpw = std::max(0.25, proj_bpw[(size_t) k] - sparse_bpw);
+            const int64_t r = llama_lb_choose_rank(d_out, d_in, lb_bpw, o.residual);
             std::vector<float> W = lbq_tensor_f32(dense.layer[(size_t) il].lin[k]);
             if (o.hadamard_block > 0) {
                 llama_hadamard_rotate_weight_in(W.data(), d_out, d_in, o.hadamard_block, nullptr);
             }
             const std::vector<double> * dr = need_calib ? &calib.diag_rms[(size_t) il][(size_t) k] : nullptr;
-            const std::vector<double> * ch = (need_calib && o.whiten == LB_WHITEN_CHOLESKY) ? &calib.cov_H[(size_t) il][(size_t) k] : nullptr;
-            auto paths = llama_whitened_dual_svid(W.data(), d_out, d_in, r, o.residual,
-                                                       need_calib ? o.whiten : LB_WHITEN_NONE,
-                                                       dr, ch, o.whiten_alpha, o.refine_hg,
-                                                       o.seed + (uint64_t) (il * LBQ_N_LIN + k) * 131u);
+            const std::vector<double> * ch = (need_calib && (o.whiten == LB_WHITEN_CHOLESKY || o.whiten == LB_WHITEN_ATTN_HESSIAN || o.init_nabf))
+                ? &calib.cov_H[(size_t) il][(size_t) k] : nullptr;
+            std::vector<llama_lb_path_host> paths;
+            if (o.sparse_ratio > 0.0) {
+                auto dec = llama_oats_sparse_dual_svid(
+                    W.data(), d_out, d_in, r, o.residual, o.sparse_ratio, o.sparse_iters,
+                    need_calib ? o.whiten : LB_WHITEN_NONE, dr, ch, o.whiten_alpha, o.refine_hg,
+                    o.seed + (uint64_t) (il * LBQ_N_LIN + k) * 131u);
+                paths = std::move(dec.paths);
+                const std::string sbase = lbq_tn(il, lbq_lin_names[k]) + ".lb_sparse";
+                add_1d_i32(sbase + ".row_ptr", std::move(dec.sparse.row_ptr));
+                add_1d_i32(sbase + ".col_idx", std::move(dec.sparse.col_idx));
+                add_1d(sbase + ".val", std::move(dec.sparse.values));
+            } else if (o.init_nabf && ch) {
+                paths = llama_nabf_dual_svid(
+                    W.data(), d_out, d_in, r, o.residual, *ch, o.nabf_thresh, 2, o.refine_hg,
+                    o.seed + (uint64_t) (il * LBQ_N_LIN + k) * 131u);
+            } else {
+                paths = llama_whitened_dual_svid(
+                    W.data(), d_out, d_in, r, o.residual,
+                    need_calib ? o.whiten : LB_WHITEN_NONE, dr, ch, o.whiten_alpha, o.refine_hg,
+                    o.seed + (uint64_t) (il * LBQ_N_LIN + k) * 131u);
+            }
             for (size_t pi = 0; pi < paths.size(); ++pi) {
                 add_2d(lbq_pname(il, k, pths[pi], "u"), r, d_out, std::move(paths[pi].u));
                 add_2d(lbq_pname(il, k, pths[pi], "v"), r, d_in,  std::move(paths[pi].v));
@@ -796,8 +1166,8 @@ inline void lbq_init_latents_gguf(
             }
         }
         if (!o.quiet) {
-            fprintf(stderr, "init layer %d/%lld (bpw %.3f, whiten %s)\n", il + 1, (long long) hp.n_layer, l_bpw,
-                    need_calib ? (o.whiten == LB_WHITEN_CHOLESKY ? "cholesky" : "diag") : "none");
+            fprintf(stderr, "init layer %d/%lld (bpw %.3f, whiten %s%s%s)\n", il + 1, (long long) hp.n_layer, l_bpw,
+                    need_calib ? wname : "none", o.init_nabf ? "+nabf" : "", o.sparse_ratio > 0.0 ? "+sparse" : "");
         }
     }
     lbq_atomic_write(g, out_path);

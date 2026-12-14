@@ -100,12 +100,16 @@ if (CUDAToolkit_FOUND)
 
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tequila.cuh")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tequila.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/nestquant-flute.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/dynaexq.cuh")
     list(REMOVE_DUPLICATES GGML_HEADERS_CUDA)
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
     list(APPEND GGML_SOURCES_CUDA
-        "${CMAKE_CURRENT_SOURCE_DIR}/tequila.cu")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tequila.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/nestquant-flute.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/dynaexq.cu")
     list(REMOVE_DUPLICATES GGML_SOURCES_CUDA)
     file(GLOB   SRCS "template-instances/fattn-tile*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
@@ -166,12 +170,19 @@ if (CUDAToolkit_FOUND)
         if (WIN32)
             # As of 12.3.1 CUDA Toolkit for Windows does not offer a static cublas library
             target_link_libraries(ggml-cuda PRIVATE CUDA::cudart_static CUDA::cublas)
+            if (GGML_CUDA_CUBLASLT AND TARGET CUDA::cublasLt)
+                target_link_libraries(ggml-cuda PRIVATE CUDA::cublasLt)
+                add_compile_definitions(GGML_USE_CUBLASLT)
+            endif()
         else ()
             if (GGML_CUDA_CUB_3DOT2)
                 target_link_libraries(ggml-cuda PRIVATE  CCCL::CCCL)
             endif()
             if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "10.1")
                 target_link_libraries(ggml-cuda PRIVATE  CUDA::cudart_static CUDA::cublas_static CUDA::cublasLt_static)
+                if (GGML_CUDA_CUBLASLT)
+                    add_compile_definitions(GGML_USE_CUBLASLT)
+                endif()
             else()
                 target_link_libraries(ggml-cuda PRIVATE  CUDA::cudart_static CUDA::cublas_static)
             endif()
@@ -181,6 +192,10 @@ if (CUDAToolkit_FOUND)
             target_link_libraries(ggml-cuda PRIVATE  CCCL::CCCL)
         endif()
         target_link_libraries(ggml-cuda PRIVATE CUDA::cudart CUDA::cublas)
+        if (GGML_CUDA_CUBLASLT AND TARGET CUDA::cublasLt)
+            target_link_libraries(ggml-cuda PRIVATE CUDA::cublasLt)
+            add_compile_definitions(GGML_USE_CUBLASLT)
+        endif()
     endif()
 
     if (GGML_CUDA_NO_VMM)

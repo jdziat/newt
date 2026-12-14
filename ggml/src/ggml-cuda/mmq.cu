@@ -3,6 +3,182 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 
+static __device__ __forceinline__ uint8_t compute_ue4m3_scale(float amax) {
+    if (!(amax > 0.0f) || !isfinite(amax)) {
+        return 0u;
+    }
+
+    const float target = amax * (1.0f / 6.0f);
+    if (target >= 448.0f) {
+        return 0x7Eu; // 448.0f (max finite UE4M3; never emit 0x7F NaN)
+    }
+    if (target < 0.015625f) {
+        // Subnormal UE4M3: m * 2^-9, m in 1..7 (m==8 yields 0x08 = 0.015625f)
+        int m = (int) ceilf(target * 512.0f);
+        if (m < 1) {
+            m = 1;
+        }
+        if (m > 8) {
+            m = 8;
+        }
+        return (uint8_t) m;
+    }
+
+    const uint32_t u     = __float_as_uint(target);
+    int            fexp  = (int) ((u >> 23) & 0xFFu) - 127;
+    uint32_t       fmant = u & 0x7FFFFFu;
+    uint32_t       m3    = fmant >> 20;
+    if (fmant & 0xFFFFFu) {
+        ++m3;
+        if (m3 == 8u) {
+            m3 = 0u;
+            ++fexp;
+        }
+    }
+
+    uint32_t code = ((uint32_t) (fexp + 7) << 3) | m3;
+    if (code > 0x7Eu) {
+        code = 0x7Eu;
+    }
+    return (uint8_t) code;
+}
+
+// Quantize FP32 activations into block_fp4_mmq for Blackwell native NVFP4 (B=16, UE4M3, sequential E2M1 nibbles).
+// Each block_fp4_mmq holds 256 values = 4 groups of 64 values = 16 sub-blocks of 16 values:
+//   d4[0..3]: 4 packed UE4M3 scales per uint32 (16 bytes total)
+//   qs[0..127]: 256 sequential E2M1 nibbles (low nibble = even elem, high nibble = odd elem)
+static __global__ void quantize_mmq_nvfp4(const float * __restrict__ x,
+                                          const int32_t * __restrict__ ids,
+                                          void * __restrict__ vy,
+                                          const int64_t ne00,
+                                          const int64_t s01,
+                                          const int64_t s02,
+                                          const int64_t s03,
+                                          const int64_t ne0,
+                                          const int     ne1,
+                                          const int     ne2) {
+    constexpr int vals_per_warp = QK_NVFP4; // 64 values = 4 sub-blocks of 16
+
+    const int warp_id    = threadIdx.y;
+    const int lane_id_32 = threadIdx.x;
+    const int nwarps     = blockDim.y;
+
+    const int64_t warp_start_offset = ((int64_t) blockIdx.y * nwarps + warp_id) * vals_per_warp;
+    if (warp_start_offset >= ne0) {
+        return;
+    }
+
+    const int64_t i1 = blockIdx.x;
+    const int64_t i2 = blockIdx.z % ne2;
+    const int64_t i3 = blockIdx.z / ne2;
+
+    const int64_t i01 = ids ? ids[i1] : i1;
+    const int64_t i02 = i2;
+    const int64_t i03 = i3;
+
+    block_fp4_mmq * y = (block_fp4_mmq *) vy;
+
+    constexpr int64_t block_fp4_mmq_size = 4 * QK_NVFP4; // 256 values
+    const int64_t     ib0                = (int64_t) blockIdx.z * ((int64_t) ne1 * (ne0 / block_fp4_mmq_size));
+    const int64_t     ib                 = ib0 + (warp_start_offset / block_fp4_mmq_size) * ne1 + blockIdx.x;
+    const int64_t     quad_idx_in_block  = (warp_start_offset % block_fp4_mmq_size) / vals_per_warp;
+
+    const int group_id      = lane_id_32 >> 2; // 0..7
+    const int lane_in_group = lane_id_32 & 3;  // 0..3
+    const int base          = group_id << 2;   // 0, 4, 8, ..., 28
+    char2 *   yqs2          = (char2 *) y[ib].qs;
+
+    const int64_t base_pos = i03 * s03 + i02 * s02 + i01 * s01;
+
+    uint8_t scales[4];
+
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const int64_t i0 = warp_start_offset + b * 32 + lane_id_32;
+        const float   xi = (i0 < ne00) ? x[base_pos + i0] : 0.0f;
+
+        // Reduce amax independently across the two 16-lane sub-blocks (lanes 0..15 and 16..31).
+        float amax = fabsf(xi);
+#pragma unroll
+        for (int mask = 8; mask > 0; mask >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, 16));
+        }
+
+        const uint8_t e = compute_ue4m3_scale(amax);
+        scales[2 * b + 0] = e;
+        scales[2 * b + 1] = (uint8_t) __shfl_sync(0xFFFFFFFF, (int) e, 16, WARP_SIZE);
+
+        const float d_val = ggml_cuda_ue4m3_to_fp32(e);
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+        const float inv_s = (e == 0u) ? 0.0f : (1.0f / d_val);
+#else
+        const float inv_s = (e == 0u) ? 0.0f : __frcp_rn(d_val);
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+        const float scaled_val = xi * inv_s;
+
+        const float val0 = __shfl_sync(0xFFFFFFFF, scaled_val, base + 0, WARP_SIZE);
+        const float val1 = __shfl_sync(0xFFFFFFFF, scaled_val, base + 1, WARP_SIZE);
+        const float val2 = __shfl_sync(0xFFFFFFFF, scaled_val, base + 2, WARP_SIZE);
+        const float val3 = __shfl_sync(0xFFFFFFFF, scaled_val, base + 3, WARP_SIZE);
+
+        if (lane_in_group == 0) {
+            __nv_fp4x4_e2m1 fp4_packed(make_float4(val0, val1, val2, val3));
+            yqs2[quad_idx_in_block * 16 + b * 8 + group_id] = *(char2 *) &fp4_packed;
+        }
+#else
+        const uint8_t q_val = ggml_cuda_float_to_fp4_e2m1(xi, inv_s);
+
+        const uint8_t q0 = __shfl_sync(0xFFFFFFFF, q_val, base + 0, WARP_SIZE);
+        const uint8_t q1 = __shfl_sync(0xFFFFFFFF, q_val, base + 1, WARP_SIZE);
+        const uint8_t q2 = __shfl_sync(0xFFFFFFFF, q_val, base + 2, WARP_SIZE);
+        const uint8_t q3 = __shfl_sync(0xFFFFFFFF, q_val, base + 3, WARP_SIZE);
+
+        if (lane_in_group == 0) {
+            char2 q;
+            q.x = (char) ((q1 << 4) | q0);
+            q.y = (char) ((q3 << 4) | q2);
+            yqs2[quad_idx_in_block * 16 + b * 8 + group_id] = q;
+        }
+#endif
+    }
+
+    if (lane_id_32 == 0) {
+        y[ib].d4[quad_idx_in_block] =
+            ((uint32_t) scales[0])       |
+            ((uint32_t) scales[1] <<  8) |
+            ((uint32_t) scales[2] << 16) |
+            ((uint32_t) scales[3] << 24);
+    }
+}
+
+static void quantize_mmq_nvfp4_cuda(const float *                    x,
+                                    const int32_t *                  ids,
+                                    void *                           vy,
+                                    [[maybe_unused]] const ggml_type type_src0,
+                                    const int64_t                    ne00,
+                                    const int64_t                    s01,
+                                    const int64_t                    s02,
+                                    const int64_t                    s03,
+                                    const int64_t                    ne0,
+                                    const int64_t                    ne1,
+                                    const int64_t                    ne2,
+                                    const int64_t                    ne3,
+                                    cudaStream_t                     stream) {
+    GGML_ASSERT(ne0 % (4 * QK_NVFP4) == 0);
+
+    constexpr int nwarps         = 8;
+    constexpr int vals_per_warp  = QK_NVFP4;
+    constexpr int vals_per_block = nwarps * vals_per_warp;
+
+    const int64_t block_num_y = (ne0 + vals_per_block - 1) / vals_per_block;
+    const dim3    num_blocks(ne1, block_num_y, ne2 * ne3);
+    const dim3    block_size(WARP_SIZE, nwarps, 1);
+
+    quantize_mmq_nvfp4<<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+}
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     switch (args.type_x) {
         case GGML_TYPE_Q4_0:
@@ -25,6 +201,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             break;
         case GGML_TYPE_MXFP4:
             mul_mat_q_case<GGML_TYPE_MXFP4>(ctx, args, stream);
+            break;
+        case GGML_TYPE_NVFP4:
+            mul_mat_q_case<GGML_TYPE_NVFP4>(ctx, args, stream);
             break;
         case GGML_TYPE_NF4:
             mul_mat_q_case<GGML_TYPE_NF4>(ctx, args, stream);
@@ -132,6 +311,8 @@ void ggml_cuda_mul_mat_q(
 
     // TODO: tighter pool buffer size vs q8 path
     const bool use_native_mxfp4 = blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4;
+    const bool use_native_nvfp4 = blackwell_mma_available(cc) && src0->type == GGML_TYPE_NVFP4;
+    const bool use_native_fp4   = use_native_mxfp4 || use_native_nvfp4;
 
     if (!ids) {
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1 +
@@ -146,7 +327,10 @@ void ggml_cuda_mul_mat_q(
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
                 quantize_mmq_mxfp4_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
-
+            } else if (use_native_nvfp4) {
+                static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
+                quantize_mmq_nvfp4_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                                        ne11, ne12, ne13, stream);
             } else {
                 // PolarQuant: FWHT activation rotation for PQ types
                 // PQ4_0 uses fused FWHT+Q8_1 kernel (no buffer needed).
@@ -168,9 +352,9 @@ void ggml_cuda_mul_mat_q(
         }
 
         // Stride depends on quantization format
-        const int64_t s12 = use_native_mxfp4 ?
+        const int64_t s12 = use_native_fp4 ?
                                 ne11 * ne10_padded * sizeof(block_fp4_mmq) /
-                                    (8 * QK_MXFP4 * sizeof(int))  // block_fp4_mmq holds 256 values (8 blocks of 32)
+                                    (8 * QK_MXFP4 * sizeof(int))  // block_fp4_mmq holds 256 values (8 MXFP4 or 4 NVFP4 blocks)
                                 :
                                 ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
         const int64_t s13 = ne12*s12;
@@ -223,6 +407,9 @@ void ggml_cuda_mul_mat_q(
         if (use_native_mxfp4) {
             quantize_mmq_mxfp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
                                     ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+        } else if (use_native_nvfp4) {
+            quantize_mmq_nvfp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
+                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
         } else {
             // PolarQuant: PQ4_0 uses fused FWHT+Q8_1 kernel (no buffer needed).
             // PQ3_0 still needs separate FWHT buffer path.
@@ -240,8 +427,8 @@ void ggml_cuda_mul_mat_q(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    const int64_t s12 = use_native_mxfp4 ? ne11 * ne10_padded * sizeof(block_fp4_mmq) / (8 * QK_MXFP4 * sizeof(int)) :
-                                           ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
+    const int64_t s12 = use_native_fp4 ? ne11 * ne10_padded * sizeof(block_fp4_mmq) / (8 * QK_MXFP4 * sizeof(int)) :
+                                         ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
     const int64_t s13 = ne12*s12;
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
@@ -312,6 +499,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
         case GGML_TYPE_NF4:
         case GGML_TYPE_TQ3_0:
         case GGML_TYPE_PQ3_0:

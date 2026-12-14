@@ -834,6 +834,18 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         quantize &= name.find("ssm_conv1d") == std::string::npos;
         quantize &= name.find("shortconv.conv.weight") == std::string::npos;
 
+        // do not quantize Inkling-2-Loop small precision-critical tensors (sconv, res/msg queries, L2Clip scales, rel bias, sinks, loop gates)
+        if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+            quantize &= name.find("_sconv.")     == std::string::npos;
+            quantize &= name.find("_dsconv")     == std::string::npos;
+            quantize &= name.find("_res_q.")     == std::string::npos;
+            quantize &= name.find("_msg_q.")     == std::string::npos;
+            quantize &= name.find("_scale.")     == std::string::npos;
+            quantize &= name.find("_rel_proj.")  == std::string::npos;
+            quantize &= name.find("_sink_proj.") == std::string::npos;
+            quantize &= name.find(".loop_")      == std::string::npos;
+        }
+
         // do not quantize RWKV's small yet 2D weights
         quantize &= name.find("time_mix_first.weight") == std::string::npos;
         quantize &= name.find("time_mix_w0.weight") == std::string::npos;

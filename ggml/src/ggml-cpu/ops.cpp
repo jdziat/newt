@@ -10881,6 +10881,10 @@ void ggml_compute_forward_unary(
             {
                 ggml_compute_forward_sign_ste(params, dst);
             } break;
+        case GGML_UNARY_OP_MXFP4_EDEN_STE:
+            {
+                ggml_compute_forward_mxfp4_eden_ste(params, dst);
+            } break;
         case GGML_UNARY_OP_XIELU:
             {
                 ggml_compute_forward_xielu(params, dst);
@@ -13593,6 +13597,141 @@ void ggml_compute_forward_mul_mat_id_back_x(
     }
 }
 
+void ggml_compute_forward_littlebit_unpack(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_I8 && dst->type == GGML_TYPE_F32);
+    const int64_t r     = dst->ne[0];
+    const int64_t nrows = dst->ne[1];
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (nrows + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, nrows);
+    for (int64_t row = ir0; row < ir1; ++row) {
+        const uint8_t * packed = (const uint8_t *) ((const char *) src0->data + row * src0->nb[1]);
+        float         * out    = (float         *) ((char       *) dst->data  + row * dst->nb[1]);
+        for (int64_t j = 0; j < r; ++j) {
+            out[j] = ((packed[j >> 3] >> (j & 7)) & 1u) ? 1.0f : -1.0f;
+        }
+    }
+}
+
+void ggml_compute_forward_topk_tail_kl(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * logits = dst->src[0];
+    const ggml_tensor * idx    = dst->src[1];
+    const ggml_tensor * logp_t = dst->src[2];
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && idx->type == GGML_TYPE_I32 && logp_t->type == GGML_TYPE_F32);
+    const int64_t V = logits->ne[0];
+    const int64_t T = logits->ne[1];
+    const int64_t K = idx->ne[0];
+    const int ith = params->ith;
+    const int nth = params->nth;
+    GGML_ASSERT(params->wsize >= sizeof(float) * (size_t) nth);
+    float * sums = (float *) params->wdata;
+
+    const int64_t dr  = (T + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, T);
+    double acc = 0.0;
+    for (int64_t t = ir0; t < ir1; ++t) {
+        const float   * z_row   = (const float   *) ((const char *) logits->data + t * logits->nb[1]);
+        const int32_t * idx_row = (const int32_t *) ((const char *) idx->data    + t * idx->nb[1]);
+        const float   * lpt_row = (const float   *) ((const char *) logp_t->data + t * logp_t->nb[1]);
+
+        float max_z = -INFINITY;
+        for (int64_t j = 0; j < V; ++j) if (z_row[j] > max_z) max_z = z_row[j];
+        double sum_exp = 0.0;
+        for (int64_t j = 0; j < V; ++j) sum_exp += std::exp((double) z_row[j] - (double) max_z);
+        const double lse = (double) max_z + std::log(sum_exp);
+
+        double sum_pt = 0.0, sum_ps = 0.0, kl_top = 0.0;
+        for (int64_t k = 0; k < K; ++k) {
+            const int32_t id = idx_row[k];
+            if (id < 0 || id >= V) continue;
+            const double lpt = (double) lpt_row[k];
+            const double pt  = std::exp(lpt);
+            const double lps = (double) z_row[id] - lse;
+            const double ps  = std::exp(lps);
+            sum_pt += pt;
+            sum_ps += ps;
+            kl_top += pt * (lpt - lps);
+        }
+        const double pt_tail = std::max(0.0, 1.0 - sum_pt);
+        const double ps_top_c = std::min(sum_ps, 1.0 - 1e-7);
+        const double ps_tail = std::max(1e-7, 1.0 - ps_top_c);
+        const double kl_tail = (pt_tail > 1e-7) ? pt_tail * (std::log(std::max(pt_tail, 1e-12)) - std::log(ps_tail)) : 0.0;
+        acc += kl_top + kl_tail;
+    }
+    sums[ith] = (float) acc;
+    ggml_barrier(params->threadpool);
+    if (ith == 0) {
+        double total = 0.0;
+        for (int i = 0; i < nth; ++i) total += (double) sums[i];
+        ((float *) dst->data)[0] = (float) (total / (double) std::max<int64_t>(1, T));
+    }
+}
+
+void ggml_compute_forward_topk_tail_kl_back(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * grad   = dst->src[0];
+    const ggml_tensor * logits = dst->src[1];
+    const ggml_tensor * idx    = dst->src[2];
+    const ggml_tensor * logp_t = dst->src[3];
+    GGML_ASSERT(grad->type == GGML_TYPE_F32 && logits->type == GGML_TYPE_F32 && idx->type == GGML_TYPE_I32 && logp_t->type == GGML_TYPE_F32);
+    const int64_t V = logits->ne[0];
+    const int64_t T = logits->ne[1];
+    const int64_t K = idx->ne[0];
+    const double scale = (double) ((const float *) grad->data)[0] / (double) std::max<int64_t>(1, T);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (T + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, T);
+    for (int64_t t = ir0; t < ir1; ++t) {
+        const float   * z_row   = (const float   *) ((const char *) logits->data + t * logits->nb[1]);
+        const int32_t * idx_row = (const int32_t *) ((const char *) idx->data    + t * idx->nb[1]);
+        const float   * lpt_row = (const float   *) ((const char *) logp_t->data + t * logp_t->nb[1]);
+        float         * dz_row  = (float         *) ((char       *) dst->data    + t * dst->nb[1]);
+
+        float max_z = -INFINITY;
+        for (int64_t j = 0; j < V; ++j) if (z_row[j] > max_z) max_z = z_row[j];
+        double sum_exp = 0.0;
+        for (int64_t j = 0; j < V; ++j) sum_exp += std::exp((double) z_row[j] - (double) max_z);
+        const double lse = (double) max_z + std::log(sum_exp);
+
+        double sum_pt = 0.0, sum_ps = 0.0;
+        for (int64_t k = 0; k < K; ++k) {
+            const int32_t id = idx_row[k];
+            if (id < 0 || id >= V) continue;
+            sum_pt += std::exp((double) lpt_row[k]);
+            sum_ps += std::exp((double) z_row[id] - lse);
+        }
+        const double pt_tail     = std::max(0.0, 1.0 - sum_pt);
+        const double raw_ps_tail = 1.0 - sum_ps;
+        const bool   tail_active = (pt_tail > 1e-7 && raw_ps_tail > 1e-7);
+        const double out_mult    = tail_active ? (1.0 - pt_tail / raw_ps_tail) : sum_pt;
+        const double in_ps_mult  = tail_active ? 1.0 : sum_pt;
+
+        for (int64_t j = 0; j < V; ++j) {
+            const double ps = std::exp((double) z_row[j] - lse);
+            dz_row[j] = (float) (scale * ps * out_mult);
+        }
+        for (int64_t k = 0; k < K; ++k) {
+            const int32_t id = idx_row[k];
+            if (id < 0 || id >= V) continue;
+            const double pt = std::exp((double) lpt_row[k]);
+            const double ps = std::exp((double) z_row[id] - lse);
+            dz_row[id] = (float) (scale * (ps * in_ps_mult - pt));
+        }
+    }
+}
+
 namespace {
 
 struct tq158_lut_table {
@@ -13645,6 +13784,54 @@ static inline float tq158_dot_row(const uint8_t * p_row, const float * x_col, in
         }
     }
     return acc;
+}
+
+static inline int bitcos_ctz32(uint32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(v);
+#else
+    int c = 0;
+    while ((v & 1u) == 0u) {
+        v >>= 1u;
+        ++c;
+    }
+    return c;
+#endif
+}
+
+static inline float bitcos_dot_row(
+        const uint8_t * bm_row,
+        const uint8_t * signs,
+        uint32_t        row_nz_off,
+        const float   * x_col,
+        int64_t         d_in) {
+    const int64_t bm_bytes = (d_in + 7) / 8;
+    const int64_t n_words  = (d_in + 31) / 32;
+    uint32_t nz_pos = row_nz_off;
+    double acc = 0.0;
+
+    for (int64_t w = 0; w < n_words; ++w) {
+        const int64_t b0    = w * 4;
+        const int64_t rem_b = MIN((int64_t) 4, bm_bytes - b0);
+        uint32_t mask = 0u;
+        for (int64_t i = 0; i < rem_b; ++i) {
+            mask |= ((uint32_t) bm_row[(size_t) (b0 + i)]) << (8 * i);
+        }
+        const int64_t col0     = w * 32;
+        const int64_t rem_bits = d_in - col0;
+        if (rem_bits < 32) {
+            mask &= (rem_bits > 0) ? ((1u << (uint32_t) rem_bits) - 1u) : 0u;
+        }
+        while (mask != 0u) {
+            const int bit = bitcos_ctz32(mask);
+            mask &= (mask - 1u);
+            const uint32_t sbit = (((uint32_t) signs[(size_t) (nz_pos >> 3)] >> (nz_pos & 7u)) & 1u);
+            ++nz_pos;
+            const double xv = (double) x_col[(size_t) (col0 + bit)];
+            acc += sbit ? xv : -xv;
+        }
+    }
+    return (float) acc;
 }
 
 } // namespace
@@ -13744,6 +13931,129 @@ void ggml_compute_forward_tequila_mul_mat_id(
             : 0.0f;
         const float dot = tq158_dot_row(p_row, x_col, d_in);
         ((float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]))[r] = scale * dot + bval;
+    }
+}
+
+extern "C" void ggml_compute_forward_bitcos_mul_mat(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * bitmap     = dst->src[0];
+    const ggml_tensor * signs      = dst->src[1];
+    const ggml_tensor * row_nz_off = dst->src[2];
+    const ggml_tensor * scales     = dst->src[3];
+    const ggml_tensor * x          = dst->src[4];
+    const ggml_tensor * bias       = dst->src[5];
+
+    int32_t op_p[2] = { 0, 0 };
+    memcpy(op_p, dst->op_params, sizeof(op_p));
+    const int64_t d_in         = op_p[0];
+    const int64_t d_out        = dst->ne[0];
+    const int64_t n_tok        = dst->ne[1];
+    const int64_t bm_row_bytes = (d_in + 7) / 8;
+    GGML_ASSERT(d_in > 0 && d_out > 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(bitmap->type == GGML_TYPE_I8 && bitmap->ne[0] == bm_row_bytes && bitmap->ne[1] == d_out && ggml_is_contiguous_rows(bitmap));
+    GGML_ASSERT(signs->type == GGML_TYPE_I8 && signs->ne[0] >= 1 && ggml_is_contiguous(signs));
+    GGML_ASSERT(row_nz_off->type == GGML_TYPE_I32 && row_nz_off->ne[0] == d_out + 1 && ggml_is_contiguous(row_nz_off));
+    GGML_ASSERT((scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32) &&
+                (scales->ne[0] == 1 || scales->ne[0] == d_out) && ggml_is_contiguous(scales));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] == n_tok && x->nb[0] == sizeof(float));
+    if (bias) {
+        GGML_ASSERT((bias->type == GGML_TYPE_F16 || bias->type == GGML_TYPE_F32) &&
+                    bias->ne[0] == d_out && ggml_is_contiguous(bias));
+    }
+    const bool per_row_s = (scales->ne[0] == d_out);
+    const uint8_t * signs_ptr = (const uint8_t *) signs->data;
+    const int32_t * off_data  = (const int32_t *) row_nz_off->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (d_out + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, d_out);
+
+    for (int64_t r = ir0; r < ir1; ++r) {
+        const uint8_t * bm_row = (const uint8_t *) ((const char *) bitmap->data + r * bitmap->nb[1]);
+        const uint32_t  s0     = (uint32_t) off_data[r];
+        const uint32_t  s1     = (uint32_t) off_data[r + 1];
+        const float     scale  = read_f16_or_f32_elem(scales, (const char *) scales->data, per_row_s ? r : 0);
+        const float     bval   = bias ? read_f16_or_f32_elem(bias, (const char *) bias->data, r) : 0.0f;
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * x_col = (const float *) ((const char *) x->data + t * x->nb[1]);
+            const float   dot   = (s0 == s1) ? 0.0f : bitcos_dot_row(bm_row, signs_ptr, s0, x_col, d_in);
+            ((float *) ((char *) dst->data + t * dst->nb[1]))[r] = scale * dot + bval;
+        }
+    }
+}
+
+extern "C" void ggml_compute_forward_bitcos_mul_mat_id(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * bitmap     = dst->src[0];
+    const ggml_tensor * signs      = dst->src[1];
+    const ggml_tensor * row_nz_off = dst->src[2];
+    const ggml_tensor * scales     = dst->src[3];
+    const ggml_tensor * x          = dst->src[4];
+    const ggml_tensor * ids        = dst->src[5];
+    const ggml_tensor * bias       = dst->src[6];
+
+    int32_t op_p[2] = { 0, 0 };
+    memcpy(op_p, dst->op_params, sizeof(op_p));
+    const int64_t d_in         = op_p[0];
+    const int64_t d_out        = dst->ne[0];
+    const int64_t n_used       = dst->ne[1];
+    const int64_t n_tok        = dst->ne[2];
+    const int64_t n_expert     = bitmap->ne[2];
+    const int64_t n_x          = x->ne[1];
+    const int64_t bm_row_bytes = (d_in + 7) / 8;
+    GGML_ASSERT(d_in > 0 && d_out > 0 && n_x > 0 && n_expert > 0 && n_used % n_x == 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(bitmap->type == GGML_TYPE_I8 && bitmap->ne[0] == bm_row_bytes && bitmap->ne[1] == d_out && ggml_is_contiguous_rows(bitmap));
+    GGML_ASSERT(signs->type == GGML_TYPE_I8 && signs->ne[0] >= 1 && ggml_is_contiguous(signs));
+    GGML_ASSERT(row_nz_off->type == GGML_TYPE_I32 && row_nz_off->ne[0] == d_out * n_expert + 1 && ggml_is_contiguous(row_nz_off));
+    GGML_ASSERT((scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32) &&
+                (scales->ne[0] == 1 || scales->ne[0] == d_out) && scales->ne[1] == n_expert && ggml_is_contiguous_rows(scales));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[2] == n_tok && x->nb[0] == sizeof(float));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_used && ids->ne[1] == n_tok);
+    if (bias) {
+        GGML_ASSERT((bias->type == GGML_TYPE_F16 || bias->type == GGML_TYPE_F32) &&
+                    bias->ne[0] == d_out && bias->ne[1] == n_expert && ggml_is_contiguous_rows(bias));
+    }
+    const bool per_row_s = (scales->ne[0] == d_out);
+    const uint8_t * signs_ptr = (const uint8_t *) signs->data;
+    const int32_t * off_data  = (const int32_t *) row_nz_off->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t total = d_out * n_used * n_tok;
+    const int64_t chunk = (total + nth - 1) / nth;
+    const int64_t w0    = chunk * ith;
+    const int64_t w1    = MIN(w0 + chunk, total);
+
+    for (int64_t w = w0; w < w1; ++w) {
+        const int64_t pair = w / d_out;
+        const int64_t r    = w - pair * d_out;
+        const int64_t s    = pair % n_used;
+        const int64_t t    = pair / n_used;
+        const int32_t e    = *(const int32_t *) ((const char *) ids->data + s * ids->nb[0] + t * ids->nb[1]);
+        float * dst_row = (float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]);
+        if (e < 0 || e >= n_expert) {
+            dst_row[r] = 0.0f;
+            continue;
+        }
+        const int64_t   row_idx = (int64_t) e * d_out + r;
+        const uint32_t  s0      = (uint32_t) off_data[row_idx];
+        const uint32_t  s1      = (uint32_t) off_data[row_idx + 1];
+        const int64_t   ix1     = s % n_x;
+        const float   * x_col   = (const float   *) ((const char *) x->data + ix1 * x->nb[1] + t * x->nb[2]);
+        const uint8_t * bm_row  = (const uint8_t *) ((const char *) bitmap->data + r * bitmap->nb[1] + (int64_t) e * bitmap->nb[2]);
+        const char    * s_base  = (const char *) scales->data + (int64_t) e * scales->nb[1];
+        const float     scale   = read_f16_or_f32_elem(scales, s_base, per_row_s ? r : 0);
+        const float     bval    = bias
+            ? read_f16_or_f32_elem(bias, (const char *) bias->data + (int64_t) e * bias->nb[1], r)
+            : 0.0f;
+        const float     dot     = (s0 == s1) ? 0.0f : bitcos_dot_row(bm_row, signs_ptr, s0, x_col, d_in);
+        dst_row[r] = scale * dot + bval;
     }
 }
 
@@ -13871,8 +14181,10 @@ void ggml_compute_forward_super_expert_route(
     const int64_t n_se   = se_ids->ne[0];
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && se_ids->type == GGML_TYPE_I32 && ggml_is_contiguous(se_ids));
     if (mode == 0) {
+        // Mode 0 outputs 2D slot-index map [n_used, n_tok] (I32)
         GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->ne[0] == n_used && dst->ne[1] == n_tok);
     } else {
+        // Mode 1 outputs 3D broadcast mask [1, n_used, n_tok] (F32) for [d_out, n_used, n_tok] blend
         GGML_ASSERT(mode == 1 && dst->type == GGML_TYPE_F32 && dst->ne[0] == 1 && dst->ne[1] == n_used && dst->ne[2] == n_tok);
     }
     const int32_t * se_ptr = (const int32_t *) se_ids->data;
@@ -13899,6 +14211,803 @@ void ggml_compute_forward_super_expert_route(
             *(int32_t *) ((char *) dst->data + s * dst->nb[0] + t * dst->nb[1]) = (match >= 0) ? match : -1;
         } else {
             *(float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]) = (match >= 0) ? 1.0f : 0.0f;
+        }
+    }
+}
+
+// ============================================================================
+// NestQuant 8D Gosset E8 Nested Lattice, FLUTE SRAM-LUT, QTIP Viterbi Trellis VQ
+// (+ Optional Fused SVDQuant FP16 Low-Rank Outlier Branch) CPU Forward Kernels
+// ============================================================================
+
+namespace {
+
+static inline int32_t nqf_cpu_floor_div_pos(int32_t a, int32_t d) {
+    const int32_t q = a / d;
+    const int32_t r = a % d;
+    return q - (r < 0 ? 1 : 0);
+}
+
+static inline int32_t nqf_cpu_d8_closest_int_scaled(
+        const int32_t y_num[8],
+        int32_t       q,
+        int32_t       f_out[8]) {
+    const int32_t D = 2 * q;
+    int32_t err[8];
+    int32_t sum_f = 0;
+
+    for (int i = 0; i < 8; ++i) {
+        const int32_t fi = nqf_cpu_floor_div_pos(y_num[i] + q, D);
+        f_out[i] = fi;
+        err[i]   = y_num[i] - D * fi;
+        sum_f   += fi;
+    }
+
+    if ((sum_f % 2) != 0) {
+        int     best_k   = 0;
+        int32_t best_abs = -1;
+        for (int i = 0; i < 8; ++i) {
+            const int32_t ae = err[i] < 0 ? -err[i] : err[i];
+            if (ae > best_abs) {
+                best_abs = ae;
+                best_k   = i;
+            }
+        }
+        f_out[best_k] += (err[best_k] >= 0 ? 1 : -1);
+    }
+
+    int32_t dist2 = 0;
+    for (int i = 0; i < 8; ++i) {
+        const int32_t e = y_num[i] - D * f_out[i];
+        dist2 += e * e;
+    }
+    return dist2;
+}
+
+static inline void nqf_cpu_e8_voronoi_decode(const uint8_t u[8], int32_t q, float p[8]) {
+    const int32_t h = (int32_t) u[7];
+    int32_t y_2q[8];
+    y_2q[0] = 4 * (int32_t) u[0] - 2 * (int32_t) u[1] + h;
+    y_2q[1] = 2 * (int32_t) u[1] - 2 * (int32_t) u[2] + h;
+    y_2q[2] = 2 * (int32_t) u[2] - 2 * (int32_t) u[3] + h;
+    y_2q[3] = 2 * (int32_t) u[3] - 2 * (int32_t) u[4] + h;
+    y_2q[4] = 2 * (int32_t) u[4] - 2 * (int32_t) u[5] + h;
+    y_2q[5] = 2 * (int32_t) u[5] - 2 * (int32_t) u[6] + h;
+    y_2q[6] = 2 * (int32_t) u[6]                      + h;
+    y_2q[7] =                                           h;
+
+    int32_t f0[8];
+    const int32_t d0 = nqf_cpu_d8_closest_int_scaled(y_2q, q, f0);
+
+    int32_t y_half[8];
+    for (int i = 0; i < 8; ++i) {
+        y_half[i] = y_2q[i] - q;
+    }
+    int32_t g1[8];
+    const int32_t d1 = nqf_cpu_d8_closest_int_scaled(y_half, q, g1);
+
+    if (d0 <= d1) {
+        for (int i = 0; i < 8; ++i) {
+            p[i] = 0.5f * (float) (y_2q[i] - q * (2 * f0[i]));
+        }
+    } else {
+        for (int i = 0; i < 8; ++i) {
+            p[i] = 0.5f * (float) (y_2q[i] - q * (2 * g1[i] + 1));
+        }
+    }
+}
+
+struct nqf_e8_q2_lut_table {
+    float table[256][8];
+    nqf_e8_q2_lut_table() {
+        for (int code = 0; code < 256; ++code) {
+            uint8_t u[8];
+            for (int i = 0; i < 8; ++i) {
+                u[i] = (uint8_t) ((code >> i) & 1);
+            }
+            nqf_cpu_e8_voronoi_decode(u, 2, table[code]);
+        }
+    }
+};
+
+static const nqf_e8_q2_lut_table g_nqf_e8_q2_lut;
+
+static inline double nqf_cpu_e8_dot_row(
+        const void *        codes_row,
+        const ggml_fp16_t * scales_row,
+        const float *       x_col,
+        int64_t             d_in,
+        int32_t             q,
+        int32_t             group_size) {
+    const int64_t n_groups  = d_in / group_size;
+    const int64_t grp_blks8 = group_size / 8;
+    double acc = 0.0;
+
+    if (q == 2) {
+        const uint8_t * c_u8 = (const uint8_t *) codes_row;
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const double sc = (double) GGML_CPU_FP16_TO_FP32(scales_row[g]);
+            double gsum = 0.0;
+            for (int64_t b = 0; b < grp_blks8; ++b) {
+                const int64_t blk = g * grp_blks8 + b;
+                const float * p   = g_nqf_e8_q2_lut.table[c_u8[blk]];
+                const float * x8  = x_col + blk * 8;
+                gsum += (double) x8[0] * (double) p[0] + (double) x8[1] * (double) p[1]
+                      + (double) x8[2] * (double) p[2] + (double) x8[3] * (double) p[3]
+                      + (double) x8[4] * (double) p[4] + (double) x8[5] * (double) p[5]
+                      + (double) x8[6] * (double) p[6] + (double) x8[7] * (double) p[7];
+            }
+            acc += sc * gsum;
+        }
+    } else {
+        const uint16_t * c_u16 = (const uint16_t *) codes_row;
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const double sc = (double) GGML_CPU_FP16_TO_FP32(scales_row[g]);
+            double gsum = 0.0;
+            for (int64_t b = 0; b < grp_blks8; ++b) {
+                const int64_t blk  = g * grp_blks8 + b;
+                const uint16_t code = c_u16[blk];
+                uint8_t u[8];
+                if (q == 3) {
+                    uint16_t v = code;
+                    for (int i = 0; i < 8; ++i) {
+                        u[i] = (uint8_t) (v % 3u);
+                        v    = (uint16_t) (v / 3u);
+                    }
+                } else {
+                    for (int i = 0; i < 8; ++i) {
+                        u[i] = (uint8_t) ((code >> (2 * i)) & 3u);
+                    }
+                }
+                float p[8];
+                nqf_cpu_e8_voronoi_decode(u, q, p);
+                const float * x8 = x_col + blk * 8;
+                gsum += (double) x8[0] * (double) p[0] + (double) x8[1] * (double) p[1]
+                      + (double) x8[2] * (double) p[2] + (double) x8[3] * (double) p[3]
+                      + (double) x8[4] * (double) p[4] + (double) x8[5] * (double) p[5]
+                      + (double) x8[6] * (double) p[6] + (double) x8[7] * (double) p[7];
+            }
+            acc += sc * gsum;
+        }
+    }
+    return acc;
+}
+
+static inline double nqf_cpu_flute_dot_row(
+        const uint8_t *     w_row,
+        const ggml_fp16_t * scales_row,
+        const float *       vec_lut,
+        const float *       x_col,
+        int64_t             d_in,
+        int32_t             bits,
+        int32_t             group_size) {
+    const int64_t vals_per_byte = 8 / bits;
+    const int64_t n_groups      = d_in / group_size;
+    const int64_t grp_bytes     = group_size / vals_per_byte;
+    double acc = 0.0;
+
+    if (bits == 2) {
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const double sc = (double) GGML_CPU_FP16_TO_FP32(scales_row[g]);
+            double gsum = 0.0;
+            for (int64_t b = 0; b < grp_bytes; ++b) {
+                const int64_t bi = g * grp_bytes + b;
+                const float * lv = vec_lut + (size_t) w_row[bi] * 4;
+                const float * x4 = x_col + bi * 4;
+                gsum += (double) x4[0] * (double) lv[0] + (double) x4[1] * (double) lv[1]
+                      + (double) x4[2] * (double) lv[2] + (double) x4[3] * (double) lv[3];
+            }
+            acc += sc * gsum;
+        }
+    } else {
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const double sc = (double) GGML_CPU_FP16_TO_FP32(scales_row[g]);
+            double gsum = 0.0;
+            for (int64_t b = 0; b < grp_bytes; ++b) {
+                const int64_t bi = g * grp_bytes + b;
+                const float * lv = vec_lut + (size_t) w_row[bi] * 2;
+                const float * x2 = x_col + bi * 2;
+                gsum += (double) x2[0] * (double) lv[0] + (double) x2[1] * (double) lv[1];
+            }
+            acc += sc * gsum;
+        }
+    }
+    return acc;
+}
+
+static inline uint32_t nqf_cpu_qtip_read_symbol(
+        const uint8_t * p_row,
+        int64_t         sym_idx,
+        int32_t         R) {
+    const int64_t bit_pos = sym_idx * (int64_t) R;
+    const int64_t byte_i  = bit_pos >> 3;
+    const int32_t bit_off = (int32_t) (bit_pos & 7);
+    uint32_t word = (uint32_t) p_row[byte_i];
+    if (bit_off + R > 8) {
+        word |= ((uint32_t) p_row[byte_i + 1]) << 8;
+    }
+    return (word >> bit_off) & ((1u << (unsigned) R) - 1u);
+}
+
+static inline double nqf_cpu_qtip_dot_row(
+        const uint8_t *     p_row,
+        const ggml_fp16_t * scales_row,
+        const uint16_t *    init_row,
+        const float *       codebook,
+        const float *       x_col,
+        int64_t             d_in,
+        int32_t             L,
+        int32_t             R,
+        int32_t             group_size) {
+    const int64_t  n_groups   = d_in / group_size;
+    const uint32_t state_mask = (1u << (unsigned) L) - 1u;
+    double acc = 0.0;
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const double sc = (double) GGML_CPU_FP16_TO_FP32(scales_row[g]);
+        uint32_t     st = ((uint32_t) init_row[g]) & state_mask;
+        const int64_t base_k = g * (int64_t) group_size;
+        double gsum = 0.0;
+        for (int64_t t = 0; t < group_size; ++t) {
+            const uint32_t sym = nqf_cpu_qtip_read_symbol(p_row, base_k + t, R);
+            st = ((st << (unsigned) R) | sym) & state_mask;
+            gsum += (double) x_col[base_k + t] * (double) codebook[st];
+        }
+        acc += sc * gsum;
+    }
+    return acc;
+}
+
+static inline void nqf_cpu_svdquant_proj_l2_vec(
+        const float *       x_col,
+        const char *        l2_base,
+        size_t              l2_nb1,
+        int64_t             d_in,
+        int32_t             rank,
+        double *            z_out) {
+    for (int32_t j = 0; j < rank; ++j) {
+        const ggml_fp16_t * l2_row = (const ggml_fp16_t *) (l2_base + (size_t) j * l2_nb1);
+        double acc = 0.0;
+        for (int64_t k = 0; k < d_in; ++k) {
+            acc += (double) x_col[k] * (double) GGML_CPU_FP16_TO_FP32(l2_row[k]);
+        }
+        z_out[j] = acc;
+    }
+}
+
+static inline double nqf_cpu_svdquant_epilogue_l1(
+        const double *      z_vec,
+        const ggml_fp16_t * l1_row,
+        int32_t             rank) {
+    double acc = 0.0;
+    for (int32_t j = 0; j < rank; ++j) {
+        acc += z_vec[j] * (double) GGML_CPU_FP16_TO_FP32(l1_row[j]);
+    }
+    return acc;
+}
+
+} // namespace
+
+void ggml_compute_forward_nestquant_e8_mul_mat(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * codes  = dst->src[0];
+    const ggml_tensor * scales = dst->src[1];
+    const ggml_tensor * x      = dst->src[2];
+    const ggml_tensor * l1     = dst->src[3];
+    const ggml_tensor * l2     = dst->src[4];
+
+    int32_t op_p[4] = { 0, 0, 0, 0 };
+    memcpy(op_p, dst->op_params, sizeof(op_p));
+    const int32_t q            = op_p[0];
+    const int32_t group_size   = op_p[1];
+    const int32_t rank         = op_p[2];
+    const int32_t hadamard_dim = op_p[3];
+
+    const int64_t d_in  = x->ne[0];
+    const int64_t d_out = dst->ne[0];
+    const int64_t n_tok = dst->ne[1];
+    GGML_ASSERT(q == 2 || q == 3 || q == 4);
+    GGML_ASSERT(group_size > 0 && (group_size % 8) == 0 && d_in > 0 && (d_in % group_size) == 0 && d_out > 0);
+    GGML_ASSERT(rank >= 0 && (hadamard_dim == 0 || hadamard_dim == 8 || hadamard_dim == 16));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[2] == 1 && dst->ne[3] == 1);
+    GGML_ASSERT(codes->type == (q == 2 ? GGML_TYPE_I8 : GGML_TYPE_I16) && codes->ne[0] == d_in / 8 && codes->ne[1] == d_out && ggml_is_contiguous_rows(codes));
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && ggml_is_contiguous_rows(scales));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] == n_tok && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float));
+    if (rank > 0) {
+        GGML_ASSERT(l1 && l2 && l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16);
+        GGML_ASSERT(l1->ne[0] == rank && l1->ne[1] == d_out && ggml_is_contiguous_rows(l1));
+        GGML_ASSERT(l2->ne[0] == d_in && l2->ne[1] == rank && ggml_is_contiguous_rows(l2));
+    } else {
+        GGML_ASSERT(l1 == nullptr && l2 == nullptr);
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (d_out + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, d_out);
+    if (ir0 >= ir1 || n_tok <= 0) {
+        return;
+    }
+
+    std::vector<double> z_mat;
+    if (rank > 0) {
+        z_mat.resize((size_t) n_tok * (size_t) rank);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+            nqf_cpu_svdquant_proj_l2_vec(x_col, (const char *) l2->data, l2->nb[1], d_in, rank,
+                                         z_mat.data() + (size_t) t * (size_t) rank);
+        }
+    }
+
+    for (int64_t r = ir0; r < ir1; ++r) {
+        const void *        c_row  = (const void *)        ((const char *) codes->data  + (size_t) r * codes->nb[1]);
+        const ggml_fp16_t * s_row  = (const ggml_fp16_t *) ((const char *) scales->data + (size_t) r * scales->nb[1]);
+        const ggml_fp16_t * l1_row = (rank > 0) ? (const ggml_fp16_t *) ((const char *) l1->data + (size_t) r * l1->nb[1]) : nullptr;
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+            double acc = nqf_cpu_e8_dot_row(c_row, s_row, x_col, d_in, q, group_size);
+            if (rank > 0) {
+                acc += nqf_cpu_svdquant_epilogue_l1(z_mat.data() + (size_t) t * (size_t) rank, l1_row, rank);
+            }
+            ((float *) ((char *) dst->data + (size_t) t * dst->nb[1]))[r] = (float) acc;
+        }
+    }
+}
+
+void ggml_compute_forward_nestquant_e8_mul_mat_id(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * codes  = dst->src[0];
+    const ggml_tensor * scales = dst->src[1];
+    const ggml_tensor * x      = dst->src[2];
+    const ggml_tensor * ids    = dst->src[3];
+    const ggml_tensor * l1     = dst->src[4];
+    const ggml_tensor * l2     = dst->src[5];
+
+    int32_t op_p[4] = { 0, 0, 0, 0 };
+    memcpy(op_p, dst->op_params, sizeof(op_p));
+    const int32_t q            = op_p[0];
+    const int32_t group_size   = op_p[1];
+    const int32_t rank         = op_p[2];
+    const int32_t hadamard_dim = op_p[3];
+
+    const int64_t d_in     = x->ne[0];
+    const int64_t d_out    = dst->ne[0];
+    const int64_t n_used   = dst->ne[1];
+    const int64_t n_tok    = dst->ne[2];
+    const int64_t n_expert = codes->ne[2];
+    const int64_t n_x      = x->ne[1];
+    GGML_ASSERT(q == 2 || q == 3 || q == 4);
+    GGML_ASSERT(group_size > 0 && (group_size % 8) == 0 && d_in > 0 && (d_in % group_size) == 0 && d_out > 0 && n_expert > 0 && n_x > 0);
+    GGML_ASSERT(rank >= 0 && (hadamard_dim == 0 || hadamard_dim == 8 || hadamard_dim == 16));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[3] == 1);
+    GGML_ASSERT(codes->type == (q == 2 ? GGML_TYPE_I8 : GGML_TYPE_I16) && codes->ne[0] == d_in / 8 && codes->ne[1] == d_out && ggml_is_contiguous_rows(codes));
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && scales->ne[2] == n_expert && ggml_is_contiguous_rows(scales));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[2] == n_tok && x->ne[3] == 1 && x->nb[0] == sizeof(float));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_used && ids->ne[1] == n_tok && ids->ne[0] % n_x == 0);
+    if (rank > 0) {
+        GGML_ASSERT(l1 && l2 && l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16);
+        GGML_ASSERT(l1->ne[0] == rank && l1->ne[1] == d_out && l1->ne[2] == n_expert && ggml_is_contiguous_rows(l1));
+        GGML_ASSERT(l2->ne[0] == d_in && l2->ne[1] == rank && l2->ne[2] == n_expert && ggml_is_contiguous_rows(l2));
+    } else {
+        GGML_ASSERT(l1 == nullptr && l2 == nullptr);
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t total = d_out * n_used * n_tok;
+    const int64_t chunk = (total + nth - 1) / nth;
+    const int64_t w0    = chunk * ith;
+    const int64_t w1    = MIN(w0 + chunk, total);
+
+    std::vector<double> z_pair((size_t) std::max<int32_t>(rank, 0));
+    int64_t cached_pair = -1;
+
+    for (int64_t w = w0; w < w1; ++w) {
+        const int64_t pair = w / d_out;
+        const int64_t r    = w - pair * d_out;
+        const int64_t s    = pair % n_used;
+        const int64_t t    = pair / n_used;
+        const int32_t e    = *(const int32_t *) ((const char *) ids->data + (size_t) s * ids->nb[0] + (size_t) t * ids->nb[1]);
+        GGML_ASSERT(e >= 0 && e < n_expert);
+        const int64_t ix1  = s % n_x;
+        const float * x_col = (const float *) ((const char *) x->data + (size_t) ix1 * x->nb[1] + (size_t) t * x->nb[2]);
+        const void *        c_row = (const void *)        ((const char *) codes->data  + (size_t) r * codes->nb[1]  + (size_t) e * codes->nb[2]);
+        const ggml_fp16_t * s_row = (const ggml_fp16_t *) ((const char *) scales->data + (size_t) r * scales->nb[1] + (size_t) e * scales->nb[2]);
+
+        double acc = nqf_cpu_e8_dot_row(c_row, s_row, x_col, d_in, q, group_size);
+        if (rank > 0) {
+            if (cached_pair != pair) {
+                const char * l2_e = (const char *) l2->data + (size_t) e * l2->nb[2];
+                nqf_cpu_svdquant_proj_l2_vec(x_col, l2_e, l2->nb[1], d_in, rank, z_pair.data());
+                cached_pair = pair;
+            }
+            const ggml_fp16_t * l1_row = (const ggml_fp16_t *) ((const char *) l1->data + (size_t) r * l1->nb[1] + (size_t) e * l1->nb[2]);
+            acc += nqf_cpu_svdquant_epilogue_l1(z_pair.data(), l1_row, rank);
+        }
+        ((float *) ((char *) dst->data + (size_t) s * dst->nb[1] + (size_t) t * dst->nb[2]))[r] = (float) acc;
+    }
+}
+
+void ggml_compute_forward_flute_lut_mul_mat(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * packed  = dst->src[0];
+    const ggml_tensor * scales  = dst->src[1];
+    const ggml_tensor * vec_lut = dst->src[2];
+    const ggml_tensor * x       = dst->src[3];
+    const ggml_tensor * l1      = dst->src[4];
+    const ggml_tensor * l2      = dst->src[5];
+
+    int32_t op_p[3] = { 0, 0, 0 };
+    memcpy(op_p, dst->op_params, sizeof(op_p));
+    const int32_t bits       = op_p[0];
+    const int32_t group_size = op_p[1];
+    const int32_t rank       = op_p[2];
+
+    const int64_t d_in  = x->ne[0];
+    const int64_t d_out = dst->ne[0];
+    const int64_t n_tok = dst->ne[1];
+    GGML_ASSERT(bits == 2 || bits == 4);
+    const int64_t vals_per_byte = 8 / bits;
+    GGML_ASSERT(group_size > 0 && (group_size % 4) == 0 && d_in > 0 && (d_in % group_size) == 0 && d_out > 0 && rank >= 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[2] == 1 && dst->ne[3] == 1);
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == d_in / vals_per_byte && packed->ne[1] == d_out && ggml_is_contiguous_rows(packed));
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && ggml_is_contiguous_rows(scales));
+    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte && ggml_is_contiguous(vec_lut));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] == n_tok && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float));
+    if (rank > 0) {
+        GGML_ASSERT(l1 && l2 && l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16);
+        GGML_ASSERT(l1->ne[0] == rank && l1->ne[1] == d_out && ggml_is_contiguous_rows(l1));
+        GGML_ASSERT(l2->ne[0] == d_in && l2->ne[1] == rank && ggml_is_contiguous_rows(l2));
+    } else {
+        GGML_ASSERT(l1 == nullptr && l2 == nullptr);
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (d_out + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, d_out);
+    if (ir0 >= ir1 || n_tok <= 0) {
+        return;
+    }
+
+    const float * lut_ptr = (const float *) vec_lut->data;
+    std::vector<double> z_mat;
+    if (rank > 0) {
+        z_mat.resize((size_t) n_tok * (size_t) rank);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+            nqf_cpu_svdquant_proj_l2_vec(x_col, (const char *) l2->data, l2->nb[1], d_in, rank,
+                                         z_mat.data() + (size_t) t * (size_t) rank);
+        }
+    }
+
+    for (int64_t r = ir0; r < ir1; ++r) {
+        const uint8_t *     w_row  = (const uint8_t *)     ((const char *) packed->data + (size_t) r * packed->nb[1]);
+        const ggml_fp16_t * s_row  = (const ggml_fp16_t *) ((const char *) scales->data + (size_t) r * scales->nb[1]);
+        const ggml_fp16_t * l1_row = (rank > 0) ? (const ggml_fp16_t *) ((const char *) l1->data + (size_t) r * l1->nb[1]) : nullptr;
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+            double acc = nqf_cpu_flute_dot_row(w_row, s_row, lut_ptr, x_col, d_in, bits, group_size);
+            if (rank > 0) {
+                acc += nqf_cpu_svdquant_epilogue_l1(z_mat.data() + (size_t) t * (size_t) rank, l1_row, rank);
+            }
+            ((float *) ((char *) dst->data + (size_t) t * dst->nb[1]))[r] = (float) acc;
+        }
+    }
+}
+
+void ggml_compute_forward_flute_lut_mul_mat_id(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * packed  = dst->src[0];
+    const ggml_tensor * scales  = dst->src[1];
+    const ggml_tensor * vec_lut = dst->src[2];
+    const ggml_tensor * x       = dst->src[3];
+    const ggml_tensor * ids     = dst->src[4];
+    const ggml_tensor * l1      = dst->src[5];
+    const ggml_tensor * l2      = dst->src[6];
+
+    int32_t op_p[3] = { 0, 0, 0 };
+    memcpy(op_p, dst->op_params, sizeof(op_p));
+    const int32_t bits       = op_p[0];
+    const int32_t group_size = op_p[1];
+    const int32_t rank       = op_p[2];
+
+    const int64_t d_in     = x->ne[0];
+    const int64_t d_out    = dst->ne[0];
+    const int64_t n_used   = dst->ne[1];
+    const int64_t n_tok    = dst->ne[2];
+    const int64_t n_expert = packed->ne[2];
+    const int64_t n_x      = x->ne[1];
+    GGML_ASSERT(bits == 2 || bits == 4);
+    const int64_t vals_per_byte = 8 / bits;
+    GGML_ASSERT(group_size > 0 && (group_size % 4) == 0 && d_in > 0 && (d_in % group_size) == 0 && d_out > 0 && n_expert > 0 && n_x > 0 && rank >= 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[3] == 1);
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == d_in / vals_per_byte && packed->ne[1] == d_out && ggml_is_contiguous_rows(packed));
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && scales->ne[2] == n_expert && ggml_is_contiguous_rows(scales));
+    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte && ggml_is_contiguous(vec_lut));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[2] == n_tok && x->ne[3] == 1 && x->nb[0] == sizeof(float));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_used && ids->ne[1] == n_tok && ids->ne[0] % n_x == 0);
+    if (rank > 0) {
+        GGML_ASSERT(l1 && l2 && l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16);
+        GGML_ASSERT(l1->ne[0] == rank && l1->ne[1] == d_out && l1->ne[2] == n_expert && ggml_is_contiguous_rows(l1));
+        GGML_ASSERT(l2->ne[0] == d_in && l2->ne[1] == rank && l2->ne[2] == n_expert && ggml_is_contiguous_rows(l2));
+    } else {
+        GGML_ASSERT(l1 == nullptr && l2 == nullptr);
+    }
+
+    const float * lut_ptr = (const float *) vec_lut->data;
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t total = d_out * n_used * n_tok;
+    const int64_t chunk = (total + nth - 1) / nth;
+    const int64_t w0    = chunk * ith;
+    const int64_t w1    = MIN(w0 + chunk, total);
+
+    std::vector<double> z_pair((size_t) std::max<int32_t>(rank, 0));
+    int64_t cached_pair = -1;
+
+    for (int64_t w = w0; w < w1; ++w) {
+        const int64_t pair = w / d_out;
+        const int64_t r    = w - pair * d_out;
+        const int64_t s    = pair % n_used;
+        const int64_t t    = pair / n_used;
+        const int32_t e    = *(const int32_t *) ((const char *) ids->data + (size_t) s * ids->nb[0] + (size_t) t * ids->nb[1]);
+        GGML_ASSERT(e >= 0 && e < n_expert);
+        const int64_t ix1  = s % n_x;
+        const float * x_col = (const float *) ((const char *) x->data + (size_t) ix1 * x->nb[1] + (size_t) t * x->nb[2]);
+        const uint8_t *     w_row = (const uint8_t *)     ((const char *) packed->data + (size_t) r * packed->nb[1] + (size_t) e * packed->nb[2]);
+        const ggml_fp16_t * s_row = (const ggml_fp16_t *) ((const char *) scales->data + (size_t) r * scales->nb[1] + (size_t) e * scales->nb[2]);
+
+        double acc = nqf_cpu_flute_dot_row(w_row, s_row, lut_ptr, x_col, d_in, bits, group_size);
+        if (rank > 0) {
+            if (cached_pair != pair) {
+                const char * l2_e = (const char *) l2->data + (size_t) e * l2->nb[2];
+                nqf_cpu_svdquant_proj_l2_vec(x_col, l2_e, l2->nb[1], d_in, rank, z_pair.data());
+                cached_pair = pair;
+            }
+            const ggml_fp16_t * l1_row = (const ggml_fp16_t *) ((const char *) l1->data + (size_t) r * l1->nb[1] + (size_t) e * l1->nb[2]);
+            acc += nqf_cpu_svdquant_epilogue_l1(z_pair.data(), l1_row, rank);
+        }
+        ((float *) ((char *) dst->data + (size_t) s * dst->nb[1] + (size_t) t * dst->nb[2]))[r] = (float) acc;
+    }
+}
+
+void ggml_compute_forward_qtip_mul_mat(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * packed_bits = dst->src[0];
+    const ggml_tensor * scales      = dst->src[1];
+    const ggml_tensor * init_states = dst->src[2];
+    const ggml_tensor * codebook    = dst->src[3];
+    const ggml_tensor * x           = dst->src[4];
+
+    int32_t op_p[4] = { 0, 0, 0, 0 };
+    memcpy(op_p, dst->op_params, sizeof(op_p));
+    const int32_t d_in       = op_p[0];
+    const int32_t L          = op_p[1];
+    const int32_t R          = op_p[2];
+    const int32_t group_size = op_p[3];
+
+    const int64_t d_out     = dst->ne[0];
+    const int64_t n_tok     = dst->ne[1];
+    const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
+    const int64_t n_groups  = (int64_t) d_in / group_size;
+    const int64_t cb_size   = (int64_t) 1 << L;
+    GGML_ASSERT(d_in > 0 && d_out > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[2] == 1 && dst->ne[3] == 1);
+    GGML_ASSERT(packed_bits->type == GGML_TYPE_I8 && packed_bits->ne[0] == row_bytes && packed_bits->ne[1] == d_out && ggml_is_contiguous_rows(packed_bits));
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == n_groups && scales->ne[1] == d_out && ggml_is_contiguous_rows(scales));
+    GGML_ASSERT(init_states->type == GGML_TYPE_I16 && init_states->ne[0] == n_groups && init_states->ne[1] == d_out && ggml_is_contiguous_rows(init_states));
+    GGML_ASSERT(codebook->type == GGML_TYPE_F32 && codebook->ne[0] == cb_size && ggml_is_contiguous(codebook));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] == n_tok && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float));
+
+    const float * cb_ptr = (const float *) codebook->data;
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (d_out + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, d_out);
+
+    for (int64_t r = ir0; r < ir1; ++r) {
+        const uint8_t *     p_row = (const uint8_t *)     ((const char *) packed_bits->data + (size_t) r * packed_bits->nb[1]);
+        const ggml_fp16_t * s_row = (const ggml_fp16_t *) ((const char *) scales->data      + (size_t) r * scales->nb[1]);
+        const uint16_t *    i_row = (const uint16_t *)    ((const char *) init_states->data + (size_t) r * init_states->nb[1]);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+            const double acc = nqf_cpu_qtip_dot_row(p_row, s_row, i_row, cb_ptr, x_col, d_in, L, R, group_size);
+            ((float *) ((char *) dst->data + (size_t) t * dst->nb[1]))[r] = (float) acc;
+        }
+    }
+}
+
+void ggml_compute_forward_qtip_mul_mat_id(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * packed_bits = dst->src[0];
+    const ggml_tensor * scales      = dst->src[1];
+    const ggml_tensor * init_states = dst->src[2];
+    const ggml_tensor * codebook    = dst->src[3];
+    const ggml_tensor * x           = dst->src[4];
+    const ggml_tensor * ids         = dst->src[5];
+
+    int32_t op_p[4] = { 0, 0, 0, 0 };
+    memcpy(op_p, dst->op_params, sizeof(op_p));
+    const int32_t d_in       = op_p[0];
+    const int32_t L          = op_p[1];
+    const int32_t R          = op_p[2];
+    const int32_t group_size = op_p[3];
+
+    const int64_t d_out     = dst->ne[0];
+    const int64_t n_used    = dst->ne[1];
+    const int64_t n_tok     = dst->ne[2];
+    const int64_t n_expert  = packed_bits->ne[2];
+    const int64_t n_x       = x->ne[1];
+    const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
+    const int64_t n_groups  = (int64_t) d_in / group_size;
+    const int64_t cb_size   = (int64_t) 1 << L;
+    GGML_ASSERT(d_in > 0 && d_out > 0 && n_expert > 0 && n_x > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[3] == 1);
+    GGML_ASSERT(packed_bits->type == GGML_TYPE_I8 && packed_bits->ne[0] == row_bytes && packed_bits->ne[1] == d_out && ggml_is_contiguous_rows(packed_bits));
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == n_groups && scales->ne[1] == d_out && scales->ne[2] == n_expert && ggml_is_contiguous_rows(scales));
+    GGML_ASSERT(init_states->type == GGML_TYPE_I16 && init_states->ne[0] == n_groups && init_states->ne[1] == d_out && init_states->ne[2] == n_expert && ggml_is_contiguous_rows(init_states));
+    GGML_ASSERT(codebook->type == GGML_TYPE_F32 && codebook->ne[0] == cb_size && ggml_is_contiguous(codebook));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[2] == n_tok && x->ne[3] == 1 && x->nb[0] == sizeof(float));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_used && ids->ne[1] == n_tok && ids->ne[0] % n_x == 0);
+
+    const float * cb_ptr = (const float *) codebook->data;
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t total = d_out * n_used * n_tok;
+    const int64_t chunk = (total + nth - 1) / nth;
+    const int64_t w0    = chunk * ith;
+    const int64_t w1    = MIN(w0 + chunk, total);
+
+    for (int64_t w = w0; w < w1; ++w) {
+        const int64_t pair = w / d_out;
+        const int64_t r    = w - pair * d_out;
+        const int64_t s    = pair % n_used;
+        const int64_t t    = pair / n_used;
+        const int32_t e    = *(const int32_t *) ((const char *) ids->data + (size_t) s * ids->nb[0] + (size_t) t * ids->nb[1]);
+        GGML_ASSERT(e >= 0 && e < n_expert);
+        const int64_t ix1  = s % n_x;
+        const float * x_col = (const float *) ((const char *) x->data + (size_t) ix1 * x->nb[1] + (size_t) t * x->nb[2]);
+        const uint8_t *     p_row = (const uint8_t *)     ((const char *) packed_bits->data + (size_t) r * packed_bits->nb[1] + (size_t) e * packed_bits->nb[2]);
+        const ggml_fp16_t * s_row = (const ggml_fp16_t *) ((const char *) scales->data      + (size_t) r * scales->nb[1]      + (size_t) e * scales->nb[2]);
+        const uint16_t *    i_row = (const uint16_t *)    ((const char *) init_states->data + (size_t) r * init_states->nb[1] + (size_t) e * init_states->nb[2]);
+        const double acc = nqf_cpu_qtip_dot_row(p_row, s_row, i_row, cb_ptr, x_col, d_in, L, R, group_size);
+        ((float *) ((char *) dst->data + (size_t) s * dst->nb[1] + (size_t) t * dst->nb[2]))[r] = (float) acc;
+    }
+}
+
+namespace {
+
+typedef int32_t (*ggml_cpu_dynaexq_acquire_fn)(void *, int32_t, const int32_t *, int32_t, void **, int32_t *);
+typedef void    (*ggml_cpu_dynaexq_release_fn)(void *, const int32_t *, int32_t);
+typedef void    (*ggml_cpu_dynaexq_record_fn) (void *, int32_t, const int32_t *, int32_t);
+
+struct ggml_cpu_dynaexq_hooks {
+    ggml_cpu_dynaexq_acquire_fn acquire_slots;
+    ggml_cpu_dynaexq_release_fn release_slots;
+    ggml_cpu_dynaexq_record_fn  record_routing;
+};
+
+struct ggml_cpu_dynaexq_params {
+    void                          * mgr;
+    const ggml_cpu_dynaexq_hooks  * hooks;
+    int32_t                         layer;
+    int32_t                         hp_dtype;
+    int32_t                         record_routing;
+    int32_t                         reserved;
+};
+
+static inline float ggml_cpu_dynaexq_fp8_e4m3_to_f32(uint8_t b) {
+    const uint32_t sign = (b >> 7) & 1u;
+    const uint32_t exp  = (b >> 3) & 0xFu;
+    const uint32_t man  = b & 0x7u;
+    if (exp == 0xFu && man == 0x7u) {
+        return 0.0f;
+    }
+    float val = 0.0f;
+    if (exp == 0u) {
+        val = (float) man * (1.0f / 512.0f);
+    } else {
+        const float m = 1.0f + (float) man * 0.125f;
+        val = std::ldexp(m, (int) exp - 7);
+    }
+    return sign ? -val : val;
+}
+
+} // namespace
+
+void ggml_compute_forward_dynaexq_override_id(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * y_floor = dst->src[0];
+    const ggml_tensor * x       = dst->src[1];
+    const ggml_tensor * ids     = dst->src[2];
+    GGML_ASSERT(y_floor && x && ids);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && y_floor->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->nb[0] == sizeof(float) && y_floor->nb[0] == sizeof(float) && x->nb[0] == sizeof(float));
+
+    const int64_t d_out  = dst->ne[0];
+    const int64_t n_used = dst->ne[1];
+    const int64_t n_tok  = dst->ne[2];
+    const int64_t d_in   = x->ne[0];
+    const int64_t n_x    = x->ne[1];
+    GGML_ASSERT(d_out > 0 && d_in > 0 && n_x > 0 && n_used % n_x == 0);
+
+    if (dst->data != y_floor->data) {
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t s = 0; s < n_used; ++s) {
+                const float * src_col = (const float *) ((const char *) y_floor->data + (size_t) s * y_floor->nb[1] + (size_t) t * y_floor->nb[2]);
+                float       * dst_col = (float       *) ((char       *) dst->data     + (size_t) s * dst->nb[1]     + (size_t) t * dst->nb[2]);
+                memcpy(dst_col, src_col, (size_t) d_out * sizeof(float));
+            }
+        }
+    }
+
+    ggml_cpu_dynaexq_params p{};
+    static_assert(sizeof(p) <= GGML_MAX_OP_PARAMS, "ggml_cpu_dynaexq_params exceeds GGML_MAX_OP_PARAMS");
+    memcpy(&p, dst->op_params, sizeof(p));
+    if (!p.mgr || !p.hooks || !p.hooks->acquire_slots || !p.hooks->release_slots || n_used <= 0 || n_tok <= 0) {
+        return;
+    }
+
+    std::vector<int32_t> tok_ids((size_t) n_used);
+    std::vector<void *>  slot_ptrs((size_t) n_used, nullptr);
+    std::vector<int32_t> slot_handles((size_t) n_used, -1);
+
+    for (int64_t t = 0; t < n_tok; ++t) {
+        for (int64_t s = 0; s < n_used; ++s) {
+            tok_ids[(size_t) s] = *(const int32_t *) ((const char *) ids->data + (size_t) s * ids->nb[0] + (size_t) t * ids->nb[1]);
+        }
+        const int32_t hits = p.hooks->acquire_slots(
+            p.mgr, p.layer, tok_ids.data(), (int32_t) n_used, slot_ptrs.data(), slot_handles.data());
+        if (p.record_routing && p.hooks->record_routing) {
+            p.hooks->record_routing(p.mgr, p.layer, tok_ids.data(), (int32_t) n_used);
+        }
+        if (hits > 0) {
+            for (int64_t s = 0; s < n_used; ++s) {
+                const void * sp = slot_ptrs[(size_t) s];
+                if (!sp) {
+                    continue;
+                }
+                const int64_t ix1   = s % n_x;
+                const float * x_col = (const float *) ((const char *) x->data   + (size_t) ix1 * x->nb[1]   + (size_t) t * x->nb[2]);
+                float       * y_col = (float       *) ((char       *) dst->data + (size_t) s   * dst->nb[1] + (size_t) t * dst->nb[2]);
+                if (p.hp_dtype == 0) { // FP8_E4M3
+                    const float   * scales = (const float   *) sp;
+                    const uint8_t * codes  = (const uint8_t *) (scales + d_out);
+                    for (int64_t r = 0; r < d_out; ++r) {
+                        const uint8_t * row = codes + (size_t) r * (size_t) d_in;
+                        double acc = 0.0;
+                        for (int64_t k = 0; k < d_in; ++k) {
+                            acc += (double) ggml_cpu_dynaexq_fp8_e4m3_to_f32(row[k]) * (double) x_col[k];
+                        }
+                        y_col[r] = (float) ((double) scales[r] * acc);
+                    }
+                } else if (p.hp_dtype == 3) { // F16
+                    const ggml_fp16_t * w = (const ggml_fp16_t *) sp;
+                    for (int64_t r = 0; r < d_out; ++r) {
+                        const ggml_fp16_t * row = w + (size_t) r * (size_t) d_in;
+                        double acc = 0.0;
+                        for (int64_t k = 0; k < d_in; ++k) {
+                            acc += (double) GGML_CPU_FP16_TO_FP32(row[k]) * (double) x_col[k];
+                        }
+                        y_col[r] = (float) acc;
+                    }
+                }
+            }
+            p.hooks->release_slots(p.mgr, slot_handles.data(), (int32_t) n_used);
         }
     }
 }

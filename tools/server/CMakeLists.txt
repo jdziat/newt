@@ -11,6 +11,8 @@ add_library(${TARGET} STATIC
     server-queue.h
     server-common.cpp
     server-common.h
+    server-spec-escalate.cpp
+    server-spec-escalate.h
     server-context.cpp
     server-context.h
 )
@@ -21,7 +23,12 @@ endif()
 
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR})
+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(${TARGET} PUBLIC common mtmd ${CMAKE_THREAD_LIBS_INIT})
+if (LLAMA_HTTPLIB)
+    target_link_libraries(${TARGET} PUBLIC cpp-httplib)
+endif()
 
 
 # llama-server executable

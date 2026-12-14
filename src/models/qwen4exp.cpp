@@ -674,7 +674,15 @@ ggml_tensor * llm_build_qwen4exp::build_ple(llm_graph_input_rs * inp, ggml_tenso
         res->add_input(std::move(pi));
 
         // gather, then flatten the heads (head-major per token, as the reference's flatten(-2))
-        emb = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, model.tok_embd_per_layer, idx), hparams.q4x_ple_head_dim*n_heads, n_tokens);
+        ggml_tensor * ple_rows = ggml_get_rows(ctx0, model.tok_embd_per_layer, idx);
+        if (model.tok_embd_per_layer && model.tok_embd_per_layer->buffer &&
+                ggml_backend_buffer_is_host(model.tok_embd_per_layer->buffer) &&
+                sched && backend_cpu) {
+            // Pin host-offloaded per_layer_token_embd gather to CPU so ggml_backend_sched copies only the
+            // tiny gathered [n_embd, n_tokens] rows instead of staging the multi-GB table in GPU compute VRAM.
+            ggml_backend_sched_set_tensor_backend(sched, ple_rows, backend_cpu);
+        }
+        emb = ggml_reshape_2d(ctx0, ple_rows, hparams.q4x_ple_head_dim*n_heads, n_tokens);
     }
     if (tp) {
         GGML_ASSERT((int64_t) hparams.q4x_ple_head_dim*n_heads == n_embd);

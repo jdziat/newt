@@ -284,6 +284,22 @@ class Keys:
     class ShortConv:
         L_CACHE = "{arch}.shortconv.l_cache"
 
+    class Inkling:
+        LOOP_START            = "{arch}.loop_start"
+        LOOP_END              = "{arch}.loop_end"
+        LOOP_NUM_PASSES       = "{arch}.loop_num_passes"
+        LOOP_GATE_RANK        = "{arch}.loop_gate_rank"
+        ATTN_RES_BLOCK_LAYERS = "{arch}.n_layers_per_attn_res_block"
+        D_REL                 = "{arch}.d_rel"
+        REL_EXTENT            = "{arch}.rel_extent"
+        QK_L2_CLIP            = "{arch}.qk_l2_clip_threshold"
+        REL_L2_CLIP           = "{arch}.rel_l2_clip_threshold"
+        LOG_SCALE_ALPHA       = "{arch}.log_scaling_alpha"
+        LOG_SCALE_N_FLOOR     = "{arch}.log_scaling_n_floor"
+        MLP_GATE_SOFTCAP      = "{arch}.mlp_gate_softcap"
+        MLP_UP_SOFTCAP        = "{arch}.mlp_up_softcap"
+        SWA_LAYERS            = "{arch}.swa_layers"
+
     class Tokenizer:
         MODEL                = "tokenizer.ggml.model"
         PRE                  = "tokenizer.ggml.pre"
@@ -612,6 +628,7 @@ class MODEL_ARCH(IntEnum):
     DEEPSEEK4        = auto()
     QWEN4EXP         = auto()
     ZAYA             = auto()
+    INKLING2_LOOP    = auto()
 
 
 class VISION_PROJECTOR_TYPE(IntEnum):
@@ -1041,6 +1058,39 @@ class MODEL_TENSOR(IntEnum):
     ZAYA_DIFF_OUTPUT       = auto()
     ZAYA_DIFF_MARKOV_W1    = auto()
     ZAYA_DIFF_MARKOV_W2    = auto()
+    # inkling2_loop
+    INKLING_FINAL_RES_Q        = auto()
+    INKLING_LOOP_MSG_Q         = auto()
+    INKLING_ATTN_RES_Q         = auto()
+    INKLING_MLP_RES_Q          = auto()
+    INKLING_ATTN_Q_IN_NORM     = auto()
+    INKLING_ATTN_K_IN_NORM     = auto()
+    INKLING_ATTN_V_IN_NORM     = auto()
+    INKLING_ATTN_Q_SCALE       = auto()
+    INKLING_ATTN_K_SCONV       = auto()
+    INKLING_ATTN_V_SCONV       = auto()
+    INKLING_ATTN_K_DSCONV      = auto()
+    INKLING_ATTN_K_DSCONV_PROJ = auto()
+    INKLING_ATTN_V_DSCONV      = auto()
+    INKLING_ATTN_V_DSCONV_PROJ = auto()
+    INKLING_ATTN_SINK_PROJ     = auto()
+    INKLING_ATTN_REL_LINEAR    = auto()
+    INKLING_ATTN_REL_SCALE     = auto()
+    INKLING_ATTN_REL_PROJ      = auto()
+    INKLING_POST_ATTN_SCONV    = auto()
+    INKLING_POST_MLP_SCONV     = auto()
+    INKLING_LOOP_Q_DOWN        = auto()
+    INKLING_LOOP_Q_FG          = auto()
+    INKLING_LOOP_Q_MG          = auto()
+    INKLING_LOOP_K_DOWN        = auto()
+    INKLING_LOOP_K_FG          = auto()
+    INKLING_LOOP_K_MG          = auto()
+    INKLING_LOOP_V_DOWN        = auto()
+    INKLING_LOOP_V_FG          = auto()
+    INKLING_LOOP_V_MG          = auto()
+    INKLING_LOOP_MLP_DOWN      = auto()
+    INKLING_LOOP_MLP_FG        = auto()
+    INKLING_LOOP_MLP_MG        = auto()
 
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
@@ -1168,6 +1218,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.DEEPSEEK4:        "deepseek4",
     MODEL_ARCH.QWEN4EXP:         "qwen4exp",
     MODEL_ARCH.ZAYA:             "zaya",
+    MODEL_ARCH.INKLING2_LOOP:    "inkling2_loop",
 }
 
 VISION_PROJECTOR_TYPE_NAMES: dict[VISION_PROJECTOR_TYPE, str] = {
@@ -1594,6 +1645,39 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ZAYA_DIFF_OUTPUT:          "diff_output",
     MODEL_TENSOR.ZAYA_DIFF_MARKOV_W1:       "diff_markov_w1",
     MODEL_TENSOR.ZAYA_DIFF_MARKOV_W2:       "diff_markov_w2",
+    # Inkling-2-Loop
+    MODEL_TENSOR.INKLING_FINAL_RES_Q:        "attn_res_final_q",
+    MODEL_TENSOR.INKLING_LOOP_MSG_Q:         "loop_msg_q",
+    MODEL_TENSOR.INKLING_ATTN_RES_Q:         "blk.{bid}.attn_res_q",
+    MODEL_TENSOR.INKLING_MLP_RES_Q:          "blk.{bid}.mlp_res_q",
+    MODEL_TENSOR.INKLING_ATTN_Q_IN_NORM:     "blk.{bid}.attn_q_in_norm",
+    MODEL_TENSOR.INKLING_ATTN_K_IN_NORM:     "blk.{bid}.attn_k_in_norm",
+    MODEL_TENSOR.INKLING_ATTN_V_IN_NORM:     "blk.{bid}.attn_v_in_norm",
+    MODEL_TENSOR.INKLING_ATTN_Q_SCALE:       "blk.{bid}.attn_q_scale",
+    MODEL_TENSOR.INKLING_ATTN_K_SCONV:       "blk.{bid}.attn_k_sconv",
+    MODEL_TENSOR.INKLING_ATTN_V_SCONV:       "blk.{bid}.attn_v_sconv",
+    MODEL_TENSOR.INKLING_ATTN_K_DSCONV:      "blk.{bid}.attn_k_dsconv",
+    MODEL_TENSOR.INKLING_ATTN_K_DSCONV_PROJ: "blk.{bid}.attn_k_dsconv_proj",
+    MODEL_TENSOR.INKLING_ATTN_V_DSCONV:      "blk.{bid}.attn_v_dsconv",
+    MODEL_TENSOR.INKLING_ATTN_V_DSCONV_PROJ: "blk.{bid}.attn_v_dsconv_proj",
+    MODEL_TENSOR.INKLING_ATTN_SINK_PROJ:     "blk.{bid}.attn_sink_proj",
+    MODEL_TENSOR.INKLING_ATTN_REL_LINEAR:    "blk.{bid}.attn_rel_linear",
+    MODEL_TENSOR.INKLING_ATTN_REL_SCALE:     "blk.{bid}.attn_rel_scale",
+    MODEL_TENSOR.INKLING_ATTN_REL_PROJ:      "blk.{bid}.attn_rel_proj",
+    MODEL_TENSOR.INKLING_POST_ATTN_SCONV:    "blk.{bid}.post_attn_sconv",
+    MODEL_TENSOR.INKLING_POST_MLP_SCONV:     "blk.{bid}.post_mlp_sconv",
+    MODEL_TENSOR.INKLING_LOOP_Q_DOWN:        "blk.{bid}.loop_q_down",
+    MODEL_TENSOR.INKLING_LOOP_Q_FG:          "blk.{bid}.loop_q_fg",
+    MODEL_TENSOR.INKLING_LOOP_Q_MG:          "blk.{bid}.loop_q_mg",
+    MODEL_TENSOR.INKLING_LOOP_K_DOWN:        "blk.{bid}.loop_k_down",
+    MODEL_TENSOR.INKLING_LOOP_K_FG:          "blk.{bid}.loop_k_fg",
+    MODEL_TENSOR.INKLING_LOOP_K_MG:          "blk.{bid}.loop_k_mg",
+    MODEL_TENSOR.INKLING_LOOP_V_DOWN:        "blk.{bid}.loop_v_down",
+    MODEL_TENSOR.INKLING_LOOP_V_FG:          "blk.{bid}.loop_v_fg",
+    MODEL_TENSOR.INKLING_LOOP_V_MG:          "blk.{bid}.loop_v_mg",
+    MODEL_TENSOR.INKLING_LOOP_MLP_DOWN:      "blk.{bid}.loop_mlp_down",
+    MODEL_TENSOR.INKLING_LOOP_MLP_FG:        "blk.{bid}.loop_mlp_fg",
+    MODEL_TENSOR.INKLING_LOOP_MLP_MG:        "blk.{bid}.loop_mlp_mg",
 }
 
 MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
@@ -3749,6 +3833,56 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN_EXP,
         MODEL_TENSOR.FFN_UP_EXP,
         MODEL_TENSOR.FFN_EXP_PROBS_B,
+    ],
+    MODEL_ARCH.INKLING2_LOOP: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.TOKEN_EMBD_NORM,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.INKLING_FINAL_RES_Q,
+        MODEL_TENSOR.INKLING_LOOP_MSG_Q,
+        MODEL_TENSOR.INKLING_ATTN_RES_Q,
+        MODEL_TENSOR.INKLING_MLP_RES_Q,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.INKLING_ATTN_Q_IN_NORM,
+        MODEL_TENSOR.INKLING_ATTN_K_IN_NORM,
+        MODEL_TENSOR.INKLING_ATTN_V_IN_NORM,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.INKLING_ATTN_Q_SCALE,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.INKLING_ATTN_K_SCONV,
+        MODEL_TENSOR.INKLING_ATTN_V_SCONV,
+        MODEL_TENSOR.INKLING_ATTN_K_DSCONV,
+        MODEL_TENSOR.INKLING_ATTN_K_DSCONV_PROJ,
+        MODEL_TENSOR.INKLING_ATTN_V_DSCONV,
+        MODEL_TENSOR.INKLING_ATTN_V_DSCONV_PROJ,
+        MODEL_TENSOR.INKLING_ATTN_SINK_PROJ,
+        MODEL_TENSOR.INKLING_ATTN_REL_LINEAR,
+        MODEL_TENSOR.INKLING_ATTN_REL_SCALE,
+        MODEL_TENSOR.INKLING_ATTN_REL_PROJ,
+        MODEL_TENSOR.INKLING_POST_ATTN_SCONV,
+        MODEL_TENSOR.INKLING_POST_MLP_SCONV,
+        MODEL_TENSOR.INKLING_LOOP_Q_DOWN,
+        MODEL_TENSOR.INKLING_LOOP_Q_FG,
+        MODEL_TENSOR.INKLING_LOOP_Q_MG,
+        MODEL_TENSOR.INKLING_LOOP_K_DOWN,
+        MODEL_TENSOR.INKLING_LOOP_K_FG,
+        MODEL_TENSOR.INKLING_LOOP_K_MG,
+        MODEL_TENSOR.INKLING_LOOP_V_DOWN,
+        MODEL_TENSOR.INKLING_LOOP_V_FG,
+        MODEL_TENSOR.INKLING_LOOP_V_MG,
+        MODEL_TENSOR.INKLING_LOOP_MLP_DOWN,
+        MODEL_TENSOR.INKLING_LOOP_MLP_FG,
+        MODEL_TENSOR.INKLING_LOOP_MLP_MG,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
     ],
     MODEL_ARCH.SMALLTHINKER: [
         MODEL_TENSOR.TOKEN_EMBD,

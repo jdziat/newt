@@ -32,6 +32,96 @@ static struct ggml_tensor * ltx2_ensure_f32(struct ggml_context * ctx, struct gg
     return t;
 }
 
+// y = W x + (scale * B A x) + b, supporting dense weights, LittleBit 1-bit dual-path
+// weights (GGML_OP_LITTLEBIT_MUL_MAT[_RES]), and runtime unmerged LoRA deltas.
+static struct ggml_tensor * ltx2_linear_ex(
+    struct ggml_context * ctx,
+    struct ggml_tensor  * x,
+    struct ggml_tensor  * weight,
+    const struct ltx2_lb_weight  * lb,
+    const struct ltx2_lora_delta * lora,
+    struct ggml_tensor  * bias
+) {
+    struct ggml_tensor * y = nullptr;
+    if (lb && lb->custom_fn) {
+        y = lb->custom_fn(ctx, x, lb->custom_data);
+    } else if (lb && lb->pri.u_sign) {
+        if (lb->d_in > 0 && lb->d_in != x->ne[0]) {
+            fprintf(stderr, "ltx2_linear_ex LB SHAPE MISMATCH: d_in=%lld x_ne=[%d,%d,%d,%d]\n",
+                (long long) lb->d_in,
+                (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3]);
+        }
+        const int64_t seq   = x->ne[1];
+        const int64_t batch = (ggml_n_dims(x) >= 3) ? x->ne[2] : 1;
+        struct ggml_tensor * x2 = x;
+        if (x2->type != GGML_TYPE_F32 || !ggml_is_contiguous(x2)) {
+            x2 = ggml_cont(ctx, ltx2_ensure_f32(ctx, x2));
+        }
+        if (x2->ne[2] != 1 || x2->ne[3] != 1) {
+            x2 = ggml_reshape_2d(ctx, x2, x2->ne[0], ggml_nelements(x2) / x2->ne[0]);
+        }
+        const struct ltx2_lb_path & p = lb->pri;
+        const struct ltx2_lb_path & r = lb->res;
+        const int act_bits = (lb->act_bits == 4 || lb->act_bits == 6 || lb->act_bits == 8) ? lb->act_bits : 16;
+        bool use_fused = false;
+        if (r.u_sign && act_bits == 16 && !getenv("LLAMA_LITTLEBIT_UNFUSED")) {
+            struct ggml_tensor * fused = ggml_littlebit_mul_mat_res(ctx, p.u_sign, x2, p.v_sign, p.h, p.g, p.l,
+                                                                    r.u_sign, r.v_sign, r.h, r.g, r.l);
+            if (!p.u_sign->buffer) {
+                y = fused;
+                use_fused = true;
+            } else {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(p.u_sign->buffer));
+                if (!dev || ggml_backend_dev_supports_op(dev, fused)) {
+                    y = fused;
+                    use_fused = true;
+                }
+            }
+        }
+        if (!use_fused) {
+            y = ggml_littlebit_mul_mat(ctx, p.u_sign, x2, p.v_sign, p.h, p.g, p.l);
+            if (act_bits != 16) {
+                ggml_littlebit_set_act_bits(y, act_bits);
+            }
+            if (r.u_sign) {
+                struct ggml_tensor * yr = ggml_littlebit_mul_mat(ctx, r.u_sign, x2, r.v_sign, r.h, r.g, r.l);
+                if (act_bits != 16) {
+                    ggml_littlebit_set_act_bits(yr, act_bits);
+                }
+                y = ggml_add(ctx, y, yr);
+            }
+        }
+        if (batch > 1) {
+            y = ggml_reshape_3d(ctx, y, y->ne[0], seq, batch);
+        }
+    } else {
+        if (!weight) {
+            fprintf(stderr, "ltx2_linear: NULL weight pointer! x_ne=[%d,%d,%d,%d]\n",
+                (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3]);
+            return x;
+        }
+        if (weight->ne[0] != x->ne[0]) {
+            fprintf(stderr, "ltx2_linear SHAPE MISMATCH: weight=%s [%d,%d] x_ne=[%d,%d,%d,%d]\n",
+                weight->name, (int) weight->ne[0], (int) weight->ne[1],
+                (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3]);
+        }
+        y = ggml_mul_mat(ctx, weight, x);
+    }
+
+    if (lora && lora->a && lora->b && lora->scale != 0.0f) {
+        struct ggml_tensor * la = ggml_mul_mat(ctx, ltx2_ensure_f32(ctx, lora->a), x);
+        struct ggml_tensor * d  = ggml_mul_mat(ctx, ltx2_ensure_f32(ctx, lora->b), la);
+        if (lora->scale != 1.0f) {
+            d = ggml_scale(ctx, d, lora->scale);
+        }
+        y = ggml_add(ctx, y, d);
+    }
+    if (bias) {
+        y = ggml_add(ctx, y, ltx2_ensure_f32(ctx, bias));
+    }
+    return y;
+}
+
 // y = W x + b. Mirrors dit_linear (without the precision-scaling path, which
 // LTX-2.5 does not use).
 static struct ggml_tensor * ltx2_linear(
@@ -40,21 +130,7 @@ static struct ggml_tensor * ltx2_linear(
     struct ggml_tensor  * weight,
     struct ggml_tensor  * bias
 ) {
-    if (!weight) {
-        fprintf(stderr, "ltx2_linear: NULL weight pointer! x_ne=[%d,%d,%d,%d]\n",
-            (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3]);
-        return x;
-    }
-    if (weight->ne[0] != x->ne[0]) {
-        fprintf(stderr, "ltx2_linear SHAPE MISMATCH: weight=%s [%d,%d] x_ne=[%d,%d,%d,%d]\n",
-            weight->name, (int) weight->ne[0], (int) weight->ne[1],
-            (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3]);
-    }
-    x = ggml_mul_mat(ctx, weight, x);
-    if (bias) {
-        x = ggml_add(ctx, x, ltx2_ensure_f32(ctx, bias));
-    }
-    return x;
+    return ltx2_linear_ex(ctx, x, weight, nullptr, nullptr, bias);
 }
 
 // RMS norm on Q/K. LTX-2.5 stores full-width norm weights ([inner_dim]) like
@@ -310,9 +386,9 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
     // Q from the query source, K/V from the key/value source. kv == x gives
     // self-attention; a different kv gives cross-attention. This is the only
     // difference between the six attention modules in an LTX-2.5 block.
-    struct ggml_tensor * q = ltx2_linear(ctx, x,  w->to_q, w->to_q_bias);
-    struct ggml_tensor * k = ltx2_linear(ctx, kv, w->to_k, w->to_k_bias);
-    struct ggml_tensor * v = ltx2_linear(ctx, kv, w->to_v, w->to_v_bias);
+    struct ggml_tensor * q = ltx2_linear_ex(ctx, x,  w->to_q, &w->to_q_lb, &w->to_q_lora, w->to_q_bias);
+    struct ggml_tensor * k = ltx2_linear_ex(ctx, kv, w->to_k, &w->to_k_lb, &w->to_k_lora, w->to_k_bias);
+    struct ggml_tensor * v = ltx2_linear_ex(ctx, kv, w->to_v, &w->to_v_lb, &w->to_v_lora, w->to_v_bias);
 
     const int64_t inner = q->ne[0];   // n_heads * head_dim
 
@@ -413,7 +489,7 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
     if (gate && w->gate_placement != LTX2_GATE_AFTER_TO_OUT) {
         attn_out = apply_gate(attn_out);
     }
-    struct ggml_tensor * out = ltx2_linear(ctx, attn_out, w->to_out, w->to_out_bias);
+    struct ggml_tensor * out = ltx2_linear_ex(ctx, attn_out, w->to_out, &w->to_out_lb, &w->to_out_lora, w->to_out_bias);
     if (gate && w->gate_placement == LTX2_GATE_AFTER_TO_OUT) {
         out = apply_gate(out);
     }
@@ -771,9 +847,9 @@ static struct ggml_tensor * ltx2_connector_ff(
     struct ggml_tensor  * x,
     const struct ltx2_connector_block_weights * b
 ) {
-    struct ggml_tensor * h = ltx2_linear(ctx, x, b->ff_in, b->ff_in_bias);
+    struct ggml_tensor * h = ltx2_linear_ex(ctx, x, b->ff_in, &b->ff_in_lb, &b->ff_in_lora, b->ff_in_bias);
     h = ggml_gelu(ctx, h);
-    return ltx2_linear(ctx, h, b->ff_out, b->ff_out_bias);
+    return ltx2_linear_ex(ctx, h, b->ff_out, &b->ff_out_lb, &b->ff_out_lora, b->ff_out_bias);
 }
 
 struct ggml_tensor * ltx2_build_connector(
@@ -1267,9 +1343,9 @@ static struct ggml_tensor * ltx2_block_ff(
     struct ggml_tensor  * x,
     const struct ltx2_ff_weights * f
 ) {
-    struct ggml_tensor * h = ltx2_linear(ctx, x, f->in, f->in_bias);
+    struct ggml_tensor * h = ltx2_linear_ex(ctx, x, f->in, &f->in_lb, &f->in_lora, f->in_bias);
     h = ggml_gelu(ctx, h);
-    return ltx2_linear(ctx, h, f->out, f->out_bias);
+    return ltx2_linear_ex(ctx, h, f->out, &f->out_lb, &f->out_lora, f->out_bias);
 }
 
 void ltx2_build_av_block_ca(
@@ -2442,17 +2518,90 @@ struct tensor_source {
         return t;
     }
 
+    int lb_act_bits  = 16;
+    int lb_n_linears = 0;
+
+    bool read_lb_path(struct ltx2_lb_path & p, const std::string & base,
+                      int64_t d_in, int64_t & d_out) {
+        struct ggml_tensor * u = find(base + ".u_sign");
+        struct ggml_tensor * v = find(base + ".v_sign");
+        struct ggml_tensor * h = find(base + ".h");
+        struct ggml_tensor * g = find(base + ".g");
+        struct ggml_tensor * l = find(base + ".l");
+        const int present = (u != nullptr) + (v != nullptr) + (h != nullptr) + (g != nullptr) + (l != nullptr);
+        if (present == 0) { return false; }
+        if (present != 5) {
+            fail("incomplete LittleBit factor set \"" + base + ".*\"");
+            return false;
+        }
+        used.insert(base + ".u_sign");
+        used.insert(base + ".v_sign");
+        used.insert(base + ".h");
+        used.insert(base + ".g");
+        used.insert(base + ".l");
+        if (u->type != GGML_TYPE_I8 || v->type != GGML_TYPE_I8 ||
+            h->type != GGML_TYPE_F16 || g->type != GGML_TYPE_F16 || l->type != GGML_TYPE_F16) {
+            fail("LittleBit factor set \"" + base + "\" has wrong tensor dtype (expected I8 signs, F16 scales)");
+            return false;
+        }
+        const int64_t r  = l->ne[0];
+        const int64_t rb = (r + 7) / 8;
+        if (r <= 0 || u->ne[0] != rb || v->ne[0] != rb) {
+            fail("LittleBit factor set \"" + base + "\" sign byte width disagrees with rank");
+            return false;
+        }
+        if (d_in >= 0 && (v->ne[1] != d_in || g->ne[0] != d_in)) {
+            fail("LittleBit factor set \"" + base + "\" input dim mismatch");
+            return false;
+        }
+        if (d_out >= 0 && (u->ne[1] != d_out || h->ne[0] != d_out)) {
+            fail("LittleBit factor set \"" + base + "\" output dim mismatch");
+            return false;
+        }
+        if (u->ne[1] != h->ne[0] || v->ne[1] != g->ne[0]) {
+            fail("LittleBit factor set \"" + base + "\" scale vector length mismatch");
+            return false;
+        }
+        if (d_out < 0) { d_out = u->ne[1]; }
+        p.u_sign = u; p.v_sign = v; p.h = h; p.g = g; p.l = l;
+        return true;
+    }
+
+    // Load a linear weight as either dense `[d_in, d_out]` or LittleBit 1-bit `<name>.lb.*` (+ optional `.lb_res.*`).
+    // Returns the resolved d_out (useful when d_out == -1 for FF widening).
+    int64_t lin(struct ggml_tensor *& dense_slot, struct ltx2_lb_weight & lb_slot,
+                const std::string & name, int64_t d_in, int64_t d_out) {
+        dense_slot = nullptr;
+        lb_slot = {};
+        if (find(name)) {
+            dense_slot = req(name, d_in, d_out);
+            return dense_slot ? dense_slot->ne[1] : d_out;
+        }
+        int64_t resolved_out = d_out;
+        if (read_lb_path(lb_slot.pri, name + ".lb", d_in, resolved_out)) {
+            int64_t res_out = resolved_out;
+            read_lb_path(lb_slot.res, name + ".lb_res", d_in, res_out);
+            lb_slot.d_in     = d_in >= 0 ? d_in : lb_slot.pri.v_sign->ne[1];
+            lb_slot.d_out    = resolved_out;
+            lb_slot.act_bits = lb_act_bits;
+            lb_n_linears++;
+            return resolved_out;
+        }
+        fail("missing tensor \"" + name + "\" (and no LittleBit factor set \"" + name + ".lb.*\")");
+        return d_out;
+    }
+
     void attn(struct ltx2_attn_weights & w, const std::string & p,
               int64_t dq, int64_t dkv, int64_t inner, int64_t dout, int64_t n_heads) {
         w = {};
-        w.to_q      = req(p + ".to_q.weight",      dq,  inner);
-        w.to_q_bias = req(p + ".to_q.bias",        inner);
-        w.to_k      = req(p + ".to_k.weight",      dkv, inner);
-        w.to_k_bias = req(p + ".to_k.bias",        inner);
-        w.to_v      = req(p + ".to_v.weight",      dkv, inner);
-        w.to_v_bias = req(p + ".to_v.bias",        inner);
-        w.to_out      = req(p + ".to_out.0.weight", inner, dout);
-        w.to_out_bias = req(p + ".to_out.0.bias",   dout);
+        lin(w.to_q,   w.to_q_lb,   p + ".to_q.weight",     dq,    inner);
+        w.to_q_bias   = req(p + ".to_q.bias",              inner);
+        lin(w.to_k,   w.to_k_lb,   p + ".to_k.weight",     dkv,   inner);
+        w.to_k_bias   = req(p + ".to_k.bias",              inner);
+        lin(w.to_v,   w.to_v_lb,   p + ".to_v.weight",     dkv,   inner);
+        w.to_v_bias   = req(p + ".to_v.bias",              inner);
+        lin(w.to_out, w.to_out_lb, p + ".to_out.0.weight", inner, dout);
+        w.to_out_bias = req(p + ".to_out.0.bias",          dout);
         w.q_norm = req(p + ".q_norm.weight", inner);
         w.k_norm = req(p + ".k_norm.weight", inner);
         w.gate_w = req(p + ".to_gate_logits.weight", dq, n_heads);
@@ -2461,9 +2610,9 @@ struct tensor_source {
 
     void ff(struct ltx2_ff_weights & f, const std::string & p, int64_t dim) {
         f = {};
-        f.in       = req(p + ".net.0.proj.weight", dim, -1);
-        f.in_bias  = opt(p + ".net.0.proj.bias");
-        f.out      = req(p + ".net.2.weight", f.in ? f.in->ne[1] : -1, dim);
+        const int64_t ff_dim = lin(f.in, f.in_lb, p + ".net.0.proj.weight", dim, -1);
+        f.in_bias  = opt(p + ".net.0.proj.bias", ff_dim);
+        lin(f.out, f.out_lb, p + ".net.2.weight", ff_dim, dim);
         f.out_bias = opt(p + ".net.2.bias", dim);
     }
 
@@ -2490,6 +2639,10 @@ struct ltx2_ctx {
 
     int n_tensors      = 0;
     int n_tensors_used = 0;
+
+    // LittleBit 1-bit DiT metadata
+    int lb_n_linears   = 0;
+    int lb_act_bits    = 16;
 
     // TWO OF THESE FOUR DEFAULTS CHANGED IN TASK 7F. See task-7f-report.md.
     //
@@ -2606,11 +2759,12 @@ struct ltx2_ctx {
     ggml_backend_t        backend_gpu = nullptr;
     ggml_backend_t        backend_cpu = nullptr;
 
-    // WHAT ADAPTER, IF ANY, IS BAKED INTO THESE WEIGHTS. Merged weights look
-    // exactly like base weights, so without this a server swapping adapters has
-    // no way to know what it is holding. Empty means none. See ltx2_lora_merge.
+    // WHAT ADAPTER, IF ANY, IS BAKED INTO OR ATTACHED TO THESE WEIGHTS.
     std::string lora_path;
-    float       lora_scale = 0.0f;
+    float       lora_scale    = 0.0f;
+    bool        lora_attached = false;
+    struct ggml_context * lora_ctx = nullptr;                  // owns runtime LoRA A/B tensors
+    std::vector<ggml_backend_buffer_t> lora_bufs;              // GPU buffers for lora_ctx when migrated
 
     // ── MSR: the reference slot embedding ───────────────────────────────────
     //
@@ -2663,6 +2817,13 @@ static bool ltx2_backend_prepare(struct ltx2_ctx * m) {
     const bool ok = ltx2_gpu_prepare(m->gpu_dit, m->ctx_w, m->n_threads, "dit", "DiT forward");
     m->backend_gpu = m->gpu_dit.gpu;
     m->backend_cpu = m->gpu_dit.cpu;
+    if (ok && m->lora_ctx && m->lora_bufs.empty() && m->backend_gpu) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(m->backend_gpu);
+        size_t lbytes = 0;
+        if (!ltx2_ctx_to_buft(m->lora_ctx, buft, m->lora_bufs, &lbytes)) {
+            fprintf(stderr, "ltx2_backend_prepare: warning: failed to migrate runtime LoRA tensors to GPU\n");
+        }
+    }
     return ok;
 }
 
@@ -3042,8 +3203,250 @@ bool ltx2_msr_available(const struct ltx2_ctx * ctx) {
     return ctx && ctx->msr;
 }
 
+bool ltx2_is_littlebit(const struct ltx2_ctx * ctx) {
+    return ctx && ctx->lb_n_linears > 0;
+}
+int ltx2_littlebit_n_linears(const struct ltx2_ctx * ctx) {
+    return ctx ? ctx->lb_n_linears : 0;
+}
+int ltx2_littlebit_act_bits(const struct ltx2_ctx * ctx) {
+    return ctx ? ctx->lb_act_bits : 16;
+}
+const struct ltx2_block_weights * ltx2_blocks_of(const struct ltx2_ctx * ctx, int * n_blocks) {
+    if (n_blocks) { *n_blocks = ctx ? (int) ctx->blocks.size() : 0; }
+    return (ctx && !ctx->blocks.empty()) ? ctx->blocks.data() : nullptr;
+}
+struct ggml_context * ltx2_dit_weight_ctx(struct ltx2_ctx * ctx) { return ctx ? ctx->ctx_w : nullptr; }
+struct gguf_context * ltx2_dit_gguf(struct ltx2_ctx * ctx) { return ctx ? ctx->gguf : nullptr; }
+bool ltx2_lora_is_attached(const struct ltx2_ctx * ctx) {
+    return ctx && ctx->lora_attached;
+}
+
+static void ltx2_clear_lora_slots(struct ltx2_ctx * ctx) {
+    if (!ctx) { return; }
+    auto clear_attn = [](struct ltx2_attn_weights & a) {
+        a.to_q_lora = {}; a.to_k_lora = {}; a.to_v_lora = {}; a.to_out_lora = {};
+    };
+    for (auto & b : ctx->blocks) {
+        clear_attn(b.attn1);
+        clear_attn(b.attn2);
+        clear_attn(b.audio_attn1);
+        clear_attn(b.audio_attn2);
+        clear_attn(b.audio_to_video_attn);
+        clear_attn(b.video_to_audio_attn);
+        b.ff.in_lora = {}; b.ff.out_lora = {};
+        b.audio_ff.in_lora = {}; b.audio_ff.out_lora = {};
+    }
+    for (auto & b : ctx->conn_v_blocks) {
+        clear_attn(b.attn1);
+        b.ff_in_lora = {}; b.ff_out_lora = {};
+    }
+    for (auto & b : ctx->conn_a_blocks) {
+        clear_attn(b.attn1);
+        b.ff_in_lora = {}; b.ff_out_lora = {};
+    }
+}
+
+void ltx2_lora_detach(struct ltx2_ctx * ctx) {
+    if (!ctx) { return; }
+    ltx2_clear_lora_slots(ctx);
+    for (auto buf : ctx->lora_bufs) {
+        if (buf) { ggml_backend_buffer_free(buf); }
+    }
+    ctx->lora_bufs.clear();
+    if (ctx->lora_ctx) {
+        ggml_free(ctx->lora_ctx);
+        ctx->lora_ctx = nullptr;
+    }
+    if (ctx->lora_attached) {
+        ctx->lora_path.clear();
+        ctx->lora_scale    = 0.0f;
+        ctx->lora_attached = false;
+    }
+}
+
+bool ltx2_lora_attach(struct ltx2_ctx * ctx, const char * lora_path, float scale) {
+    if (!ctx || !lora_path || !lora_path[0]) { return false; }
+    if (!ctx->lora_path.empty() && !ctx->lora_attached) {
+        fprintf(stderr, "ltx2_lora_attach: '%s' is already merged into this context; reload to switch adapters\n",
+                ctx->lora_path.c_str());
+        return false;
+    }
+    // Detach any previously attached runtime LoRA cleanly before attaching the new one.
+    if (ctx->lora_attached) {
+        ltx2_lora_detach(ctx);
+    }
+
+    struct llama_lora_ctx * lora = llama_lora_load(lora_path);
+    if (!lora) {
+        fprintf(stderr, "ltx2_lora_attach: failed to load LoRA from '%s'\n", lora_path);
+        return false;
+    }
+    const int n_pairs  = llama_lora_get_num_pairs(lora);
+    const int n_halves = llama_lora_count_halves_in_file(lora_path);
+    if (n_pairs <= 0 || n_halves != 2 * n_pairs) {
+        fprintf(stderr, "ltx2_lora_attach: '%s' holds %d LoRA tensors (%d complete pairs); refusing malformed adapter\n",
+                lora_path, n_halves, n_pairs);
+        llama_lora_free(lora);
+        return false;
+    }
+
+    struct slot_info {
+        struct ltx2_lora_delta * delta;
+        int64_t d_in;
+        int64_t d_out;
+    };
+    std::unordered_map<std::string, slot_info> slots;
+    auto reg_lin = [&](const std::string & base, struct ggml_tensor * w, const struct ltx2_lb_weight & lb,
+                       struct ltx2_lora_delta * d) {
+        const int64_t di = w ? w->ne[0] : lb.d_in;
+        const int64_t do_ = w ? w->ne[1] : lb.d_out;
+        slots[base]             = { d, di, do_ };
+        slots[base + ".weight"] = { d, di, do_ };
+    };
+    auto reg_attn = [&](const std::string & p, struct ltx2_attn_weights & a) {
+        reg_lin(p + ".to_q",     a.to_q,   a.to_q_lb,   &a.to_q_lora);
+        reg_lin(p + ".to_k",     a.to_k,   a.to_k_lb,   &a.to_k_lora);
+        reg_lin(p + ".to_v",     a.to_v,   a.to_v_lb,   &a.to_v_lora);
+        reg_lin(p + ".to_out.0", a.to_out, a.to_out_lb, &a.to_out_lora);
+    };
+    for (size_t i = 0; i < ctx->blocks.size(); i++) {
+        const std::string p = "transformer_blocks." + std::to_string(i);
+        auto & b = ctx->blocks[i];
+        reg_attn(p + ".attn1",               b.attn1);
+        reg_attn(p + ".attn2",               b.attn2);
+        reg_attn(p + ".audio_attn1",         b.audio_attn1);
+        reg_attn(p + ".audio_attn2",         b.audio_attn2);
+        reg_attn(p + ".audio_to_video_attn", b.audio_to_video_attn);
+        reg_attn(p + ".video_to_audio_attn", b.video_to_audio_attn);
+        reg_lin(p + ".ff.net.0.proj",       b.ff.in,       b.ff.in_lb,       &b.ff.in_lora);
+        reg_lin(p + ".ff.net.2",            b.ff.out,      b.ff.out_lb,      &b.ff.out_lora);
+        reg_lin(p + ".audio_ff.net.0.proj", b.audio_ff.in, b.audio_ff.in_lb, &b.audio_ff.in_lora);
+        reg_lin(p + ".audio_ff.net.2",      b.audio_ff.out, b.audio_ff.out_lb, &b.audio_ff.out_lora);
+    }
+    auto reg_conn = [&](const std::string & pre, std::vector<struct ltx2_connector_block_weights> & bl) {
+        for (size_t i = 0; i < bl.size(); i++) {
+            const std::string p = pre + ".transformer_1d_blocks." + std::to_string(i);
+            reg_attn(p + ".attn1", bl[i].attn1);
+            reg_lin(p + ".ff.net.0.proj", bl[i].ff_in,  bl[i].ff_in_lb,  &bl[i].ff_in_lora);
+            reg_lin(p + ".ff.net.2",      bl[i].ff_out, bl[i].ff_out_lb, &bl[i].ff_out_lora);
+        }
+    };
+    reg_conn("video_embeddings_connector", ctx->conn_v_blocks);
+    reg_conn("audio_embeddings_connector", ctx->conn_a_blocks);
+
+    // Pre-validate every pair and size the owned context.
+    struct matched_pair {
+        slot_info slot;
+        struct ggml_tensor * a;
+        struct ggml_tensor * b;
+        std::string name;
+    };
+    std::vector<matched_pair> matched;
+    matched.reserve((size_t) n_pairs);
+    size_t data_bytes = 0;
+    for (int i = 0; i < n_pairs; i++) {
+        const char * raw = llama_lora_get_pair_name(lora, i);
+        struct ggml_tensor * ta = llama_lora_get_tensor_a(lora, i);
+        struct ggml_tensor * tb = llama_lora_get_tensor_b(lora, i);
+        if (!raw || !ta || !tb) { continue; }
+        std::string nm = raw;
+        if (nm.rfind("diffusion_model.", 0) == 0) { nm = nm.substr(16); }
+        else if (nm.rfind("diffusion.", 0) == 0)  { nm = nm.substr(10); }
+        else if (nm.rfind("transformer.", 0) == 0){ nm = nm.substr(12); }
+        auto it = slots.find(nm);
+        if (it == slots.end()) {
+            fprintf(stderr, "ltx2_lora_attach: unmatched adapter pair '%s'\n", raw);
+            continue;
+        }
+        if (ta->ne[1] != tb->ne[0] || ta->ne[0] != it->second.d_in || tb->ne[1] != it->second.d_out) {
+            fprintf(stderr, "ltx2_lora_attach: shape mismatch on '%s': A=[%lld,%lld] B=[%lld,%lld] vs [%lld,%lld]\n",
+                    raw, (long long) ta->ne[0], (long long) ta->ne[1],
+                    (long long) tb->ne[0], (long long) tb->ne[1],
+                    (long long) it->second.d_in, (long long) it->second.d_out);
+            continue;
+        }
+        data_bytes += (size_t) ggml_nelements(ta) * sizeof(float) + 256;
+        data_bytes += (size_t) ggml_nelements(tb) * sizeof(float) + 256;
+        matched.push_back({ it->second, ta, tb, nm });
+    }
+
+    if ((int) matched.size() != n_pairs) {
+        fprintf(stderr, "ltx2_lora_attach: INCOMPLETE (%zu of %d pairs matched an LTX-2.5 linear); refusing\n",
+                matched.size(), n_pairs);
+        llama_lora_free(lora);
+        return false;
+    }
+
+    const int   rank  = llama_lora_get_rank(lora);
+    const float alpha = llama_lora_get_alpha(lora);
+    const float eff   = (rank > 0 ? (alpha / (float) rank) : 1.0f) * scale;
+
+    const size_t ctx_bytes = data_bytes + (size_t) (2 * n_pairs + 16) * (ggml_tensor_overhead() + 64);
+    struct ggml_init_params gp = { ctx_bytes, nullptr, /*no_alloc=*/ false };
+    ctx->lora_ctx = ggml_init(gp);
+    if (!ctx->lora_ctx) {
+        fprintf(stderr, "ltx2_lora_attach: ggml_init(%zu bytes) failed\n", ctx_bytes);
+        llama_lora_free(lora);
+        return false;
+    }
+
+    auto copy_to_f32 = [](struct ggml_context * dst_ctx, const struct ggml_tensor * src, const std::string & name) {
+        struct ggml_tensor * t = ggml_new_tensor_2d(dst_ctx, GGML_TYPE_F32, src->ne[0], src->ne[1]);
+        ggml_set_name(t, name.c_str());
+        float * out = (float *) t->data;
+        const int64_t n = ggml_nelements(src);
+        if (src->type == GGML_TYPE_F32) {
+            memcpy(out, src->data, (size_t) n * sizeof(float));
+        } else if (src->type == GGML_TYPE_F16) {
+            const ggml_fp16_t * in = (const ggml_fp16_t *) src->data;
+            for (int64_t j = 0; j < n; j++) { out[j] = ggml_fp16_to_fp32(in[j]); }
+        } else if (src->type == GGML_TYPE_BF16) {
+            const ggml_bf16_t * in = (const ggml_bf16_t *) src->data;
+            for (int64_t j = 0; j < n; j++) { out[j] = ggml_bf16_to_fp32(in[j]); }
+        } else {
+            memset(out, 0, (size_t) n * sizeof(float));
+        }
+        return t;
+    };
+
+    for (const auto & mp : matched) {
+        struct ggml_tensor * a = copy_to_f32(ctx->lora_ctx, mp.a, mp.name + ".lora_a");
+        struct ggml_tensor * b = copy_to_f32(ctx->lora_ctx, mp.b, mp.name + ".lora_b");
+        mp.slot.delta->a     = a;
+        mp.slot.delta->b     = b;
+        mp.slot.delta->scale = eff;
+    }
+    llama_lora_free(lora);
+
+    // If the DiT weights are already on GPU, migrate the attached LoRA tensors onto the same device.
+    if (ctx->backend_gpu) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx->backend_gpu);
+        size_t lbytes = 0;
+        if (!ltx2_ctx_to_buft(ctx->lora_ctx, buft, ctx->lora_bufs, &lbytes)) {
+            fprintf(stderr, "ltx2_lora_attach: failed to migrate LoRA tensors to GPU; detaching\n");
+            ltx2_lora_detach(ctx);
+            return false;
+        }
+    }
+
+    ctx->lora_path     = lora_path;
+    ctx->lora_scale    = scale;
+    ctx->lora_attached = true;
+    fprintf(stderr, "ltx2_lora_attach: attached %zu pairs (rank %d, alpha %.1f, scale %.2f, eff %.4f) from '%s'%s\n",
+            matched.size(), rank, alpha, scale, eff, lora_path,
+            ctx->lb_n_linears > 0 ? " onto LittleBit DiT" : "");
+    return true;
+}
+
 bool ltx2_lora_merge(struct ltx2_ctx * ctx, const char * lora_path, float scale) {
     if (!ctx || !lora_path || !lora_path[0]) { return false; }
+
+    // LittleBit 1-bit factored weights cannot be merged in place without destroying
+    // the packed 1-bit representation; transparently attach at runtime instead.
+    if (ctx->lb_n_linears > 0) {
+        return ltx2_lora_attach(ctx, lora_path, scale);
+    }
 
     // THE ORDERING CONSTRAINT, ENFORCED RATHER THAN DOCUMENTED. Once
     // ltx2_backend_prepare has migrated ctx_w, every weight tensor's ->data
@@ -3369,6 +3772,8 @@ void ltx2_set_n_threads(struct ltx2_ctx * ctx, int n) { if (ctx && n > 0) { ctx-
 
 void ltx2_free(struct ltx2_ctx * ctx) {
     if (!ctx) { return; }
+    // Detach any runtime LoRA buffers before releasing GPU backends.
+    ltx2_lora_detach(ctx);
     // The encoder half owns a cached vocabulary and the last encode's output
     // context; both must go before the weights they were built against.
     ltx2_encoder_release(ctx);
@@ -3447,6 +3852,22 @@ struct ltx2_ctx * ltx2_load(const char * dit_path, const char * encoder_path) {
 
     // ---- index every tensor ------------------------------------------------
     tensor_source src;
+    if (const int ak = gguf_find_key(m->gguf, "littlebit.act_bits"); ak >= 0) {
+        int ab = 16;
+        switch (gguf_get_kv_type(m->gguf, ak)) {
+            case GGUF_TYPE_UINT32: ab = (int) gguf_get_val_u32(m->gguf, ak); break;
+            case GGUF_TYPE_INT32:  ab = (int) gguf_get_val_i32(m->gguf, ak); break;
+            case GGUF_TYPE_UINT64: ab = (int) gguf_get_val_u64(m->gguf, ak); break;
+            case GGUF_TYPE_INT64:  ab = (int) gguf_get_val_i64(m->gguf, ak); break;
+            default: break;
+        }
+        if (ab != 16 && ab != 8 && ab != 6 && ab != 4) {
+            fprintf(stderr, "ltx2_load: unsupported littlebit.act_bits=%d (expected 4, 6, 8, or 16)\n", ab);
+            ltx2_free(m);
+            return nullptr;
+        }
+        src.lb_act_bits = ab;
+    }
     m->n_tensors = (int) gguf_get_n_tensors(m->gguf);
     for (int i = 0; i < m->n_tensors; i++) {
         const char * n = gguf_get_tensor_name(m->gguf, i);
@@ -3662,9 +4083,9 @@ struct ltx2_ctx * ltx2_load(const char * dit_path, const char * encoder_path) {
                 struct ltx2_connector_block_weights & b = (*e.bl)[(size_t) i];
                 b = {};
                 src.attn(b.attn1, p + ".attn1", e.dim, e.dim, e.dim, e.dim, e.nh);
-                b.ff_in       = src.req(p + ".ff.net.0.proj.weight", e.dim, -1);
-                b.ff_in_bias  = src.req(p + ".ff.net.0.proj.bias", b.ff_in ? b.ff_in->ne[1] : -1);
-                b.ff_out      = src.req(p + ".ff.net.2.weight", b.ff_in ? b.ff_in->ne[1] : -1, e.dim);
+                const int64_t cff = src.lin(b.ff_in, b.ff_in_lb, p + ".ff.net.0.proj.weight", e.dim, -1);
+                b.ff_in_bias  = src.req(p + ".ff.net.0.proj.bias", cff);
+                src.lin(b.ff_out, b.ff_out_lb, p + ".ff.net.2.weight", cff, e.dim);
                 b.ff_out_bias = src.req(p + ".ff.net.2.bias", e.dim);
             }
             e.w->blocks = e.bl->data();
@@ -3714,7 +4135,13 @@ struct ltx2_ctx * ltx2_load(const char * dit_path, const char * encoder_path) {
     }
 
     // ---- conformance: every tensor in the file must be claimed -------------
+    m->lb_n_linears   = src.lb_n_linears;
+    m->lb_act_bits    = src.lb_act_bits;
     m->n_tensors_used = (int) src.used.size();
+    if (m->lb_n_linears > 0) {
+        fprintf(stderr, "ltx2_load: LittleBit 1-bit DiT loaded (%d factored linears, act_bits=%d)\n",
+                m->lb_n_linears, m->lb_act_bits);
+    }
     if (m->n_tensors_used != m->n_tensors) {
         std::string extra;
         int n_extra = 0;
@@ -4881,4 +5308,207 @@ bool ltx2_denoise_step(
     if (!ctx) { return false; }
     return ltx2_denoise_step_full(ctx, vid_latent, aud_latent, nullptr, nullptr,
                                   (float) timestep / 1000.0f);
+}
+
+bool ltx2_build_dit_step_graph(
+    struct ltx2_ctx * m,
+    struct ggml_context * ctx,
+    struct ggml_context * aux,
+    struct ggml_tensor * vid_latent,
+    struct ggml_tensor * aud_latent,
+    struct ggml_tensor * cond_video,
+    struct ggml_tensor * cond_audio,
+    float timestep,
+    int n_cond_latent_frames,
+    const struct ltx2_block_weights * blocks_override,
+    bool use_flash_attn,
+    struct ggml_tensor ** out_vid,
+    struct ggml_tensor ** out_aud,
+    struct ggml_tensor ** out_vid_taps,
+    struct ggml_tensor ** out_aud_taps
+) {
+    if (!m || !ctx || !aux || !vid_latent || !aud_latent || !out_vid || !out_aud) {
+        return false;
+    }
+    const struct ltx2_config & c = m->cfg;
+    const int width  = (int) vid_latent->ne[1];
+    const int height = (int) vid_latent->ne[2];
+    const int frames = (int) vid_latent->ne[3];
+    if (vid_latent->ne[0] != c.in_channels || aud_latent->ne[0] != c.in_channels ||
+        width <= 0 || height <= 0 || frames <= 0) {
+        return false;
+    }
+    if (n_cond_latent_frames < 0 || (n_cond_latent_frames > 0 && n_cond_latent_frames >= frames)) {
+        return false;
+    }
+
+    const int64_t seq_v = (int64_t) width * height * frames;
+    const int64_t seq_a = ggml_nelements(aud_latent) / c.in_channels;
+    const int64_t dim_v = (int64_t) c.num_attention_heads * c.attention_head_dim;
+    const int64_t dim_a = (int64_t) c.audio_num_attention_heads * c.audio_attention_head_dim;
+    const int64_t n_cond_tok = (int64_t) n_cond_latent_frames * width * height;
+
+    struct ltx2_rope rope[2] = {};
+    struct ltx2_rope ca_rope[2] = {};
+    {
+        std::vector<float> coords((size_t) seq_v * 3);
+        std::vector<float> acoords((size_t) seq_a);
+        ltx2_video_grid_coords(coords.data(), frames, height, width, &c, 32, 8, 24.0f);
+        ltx2_audio_grid_coords(acoords.data(), (int) seq_a, &c, 4, 160, 16000);
+        if (!ltx2_build_av_rope_coords(aux, rope, coords.data(), acoords.data(),
+                                       (int) seq_v, (int) seq_a, (int) dim_v, (int) dim_a,
+                                       c.positional_embedding_max_pos,
+                                       c.audio_positional_embedding_max_pos,
+                                       c.positional_embedding_theta)) {
+            return false;
+        }
+        std::vector<float> vtime((size_t) seq_v);
+        for (int64_t p = 0; p < seq_v; p++) { vtime[(size_t) p] = coords[(size_t) p * 3 + 0]; }
+        const float ca_max = fmaxf(c.positional_embedding_max_pos[0], c.audio_positional_embedding_max_pos);
+        if (!ltx2_build_ca_rope_coords(aux, ca_rope, vtime.data(), acoords.data(),
+                                       (int) seq_v, (int) seq_a,
+                                       c.audio_cross_attention_dim, ca_max,
+                                       c.positional_embedding_theta)) {
+            return false;
+        }
+        rope[0].pairing    = (enum ltx2_rope_pairing) m->rope_pairing;
+        rope[1].pairing    = (enum ltx2_rope_pairing) m->rope_pairing;
+        ca_rope[0].pairing = (enum ltx2_rope_pairing) m->rope_pairing;
+        ca_rope[1].pairing = (enum ltx2_rope_pairing) m->rope_pairing;
+    }
+
+    struct ggml_tensor * sin_main = ggml_new_tensor_2d(aux, GGML_TYPE_F32, 256, 1);
+    struct ggml_tensor * sin_av   = ggml_new_tensor_2d(aux, GGML_TYPE_F32, 256, 1);
+    ltx2_fill_timestep_embedding((float *) sin_main->data, 256, timestep * c.timestep_scale_multiplier);
+    ltx2_fill_timestep_embedding((float *) sin_av->data,   256, timestep * c.av_ca_timestep_scale_multiplier);
+    struct ggml_tensor * sin_main_c = nullptr;
+    if (n_cond_tok > 0) {
+        sin_main_c = ggml_new_tensor_2d(aux, GGML_TYPE_F32, 256, 1);
+        ltx2_fill_timestep_embedding((float *) sin_main_c->data, 256, 0.0f);
+    }
+
+    struct ggml_tensor * e_v      = ltx2_adaln_emb(ctx, m->ad_v,         sin_main);
+    struct ggml_tensor * e_a      = ltx2_adaln_emb(ctx, m->ad_a,         sin_main);
+    struct ggml_tensor * e_pv     = ltx2_adaln_emb(ctx, m->ad_pv,        sin_main);
+    struct ggml_tensor * e_pa     = ltx2_adaln_emb(ctx, m->ad_pa,        sin_main);
+    struct ggml_tensor * e_avv_ss = ltx2_adaln_emb(ctx, m->ad_av_v_ss,   sin_av);
+    struct ggml_tensor * e_avv_g  = ltx2_adaln_emb(ctx, m->ad_av_v_gate, sin_av);
+    struct ggml_tensor * e_ava_ss = ltx2_adaln_emb(ctx, m->ad_av_a_ss,   sin_av);
+    struct ggml_tensor * e_ava_g  = ltx2_adaln_emb(ctx, m->ad_av_a_gate, sin_av);
+
+    struct ggml_tensor * e_v_c = nullptr, * o_v_c = nullptr;
+    if (sin_main_c) {
+        e_v_c = ltx2_adaln_emb(ctx, m->ad_v, sin_main_c);
+        o_v_c = ggml_reshape_2d(ctx, ltx2_adaln_out(ctx, m->ad_v, e_v_c), dim_v, 9);
+    }
+
+    struct ggml_tensor * o_v   = ggml_reshape_2d(ctx, ltx2_adaln_out(ctx, m->ad_v,  e_v),  dim_v, 9);
+    struct ggml_tensor * o_a   = ggml_reshape_2d(ctx, ltx2_adaln_out(ctx, m->ad_a,  e_a),  dim_a, 9);
+    struct ggml_tensor * o_pv  = ggml_reshape_2d(ctx, ltx2_adaln_out(ctx, m->ad_pv, e_pv), dim_v, 2);
+    struct ggml_tensor * o_pa  = ggml_reshape_2d(ctx, ltx2_adaln_out(ctx, m->ad_pa, e_pa), dim_a, 2);
+    struct ggml_tensor * o_avv = ggml_concat(ctx,
+        ggml_reshape_2d(ctx, ltx2_adaln_out(ctx, m->ad_av_v_ss,   e_avv_ss), dim_v, 4),
+        ggml_reshape_2d(ctx, ltx2_adaln_out(ctx, m->ad_av_v_gate, e_avv_g),  dim_v, 1), 1);
+    struct ggml_tensor * o_ava = ggml_concat(ctx,
+        ggml_reshape_2d(ctx, ltx2_adaln_out(ctx, m->ad_av_a_ss,   e_ava_ss), dim_a, 4),
+        ggml_reshape_2d(ctx, ltx2_adaln_out(ctx, m->ad_av_a_gate, e_ava_g),  dim_a, 1), 1);
+
+    struct ggml_tensor * v = ltx2_linear(ctx,
+        ggml_reshape_2d(ctx, vid_latent, c.in_channels, seq_v), m->patchify_w, m->patchify_b);
+    struct ggml_tensor * a = ltx2_linear(ctx,
+        ggml_reshape_2d(ctx, aud_latent, c.in_channels, seq_a), m->audio_patchify_w, m->audio_patchify_b);
+
+    static const int SH[3] = { 0, 3, 6 };
+    static const int SC[3] = { 1, 4, 7 };
+    static const int GA[3] = { 2, 5, 8 };
+    static const int TRI_SELF = 0, TRI_FF = 1, TRI_CROSS = 2;
+
+    int q_sh = 0, q_sc = 1, kv_sh = 2, kv_sc = 3;
+    switch (m->a2v_slice_order) {
+        case LTX2_A2V_KV_SHIFT_SCALE_THEN_Q: q_sh = 2; q_sc = 3; kv_sh = 0; kv_sc = 1; break;
+        case LTX2_A2V_Q_SCALE_SHIFT_THEN_KV: q_sh = 1; q_sc = 0; kv_sh = 3; kv_sc = 2; break;
+        default: break;
+    }
+
+    const struct ltx2_block_weights * blks = blocks_override ? blocks_override : m->blocks.data();
+    for (int i = 0; i < c.num_layers; i++) {
+        struct ggml_tensor * m9v = ggml_add(ctx, m->t_ss[(size_t) i],    o_v);
+        struct ggml_tensor * m9a = ggml_add(ctx, m->t_ass[(size_t) i],   o_a);
+        struct ggml_tensor * m2v = ggml_add(ctx, m->t_pss[(size_t) i],   o_pv);
+        struct ggml_tensor * m2a = ggml_add(ctx, m->t_apss[(size_t) i],  o_pa);
+        struct ggml_tensor * m5v = ggml_add(ctx, m->t_a2v_v[(size_t) i], o_avv);
+        struct ggml_tensor * m5a = ggml_add(ctx, m->t_a2v_a[(size_t) i], o_ava);
+
+        struct ltx2_modulation mod = {};
+        if (o_v_c) {
+            struct ggml_tensor * m9c = ggml_add(ctx, m->t_ss[(size_t) i], o_v_c);
+            struct ltx2_mod3 * tc[3] = {};
+            tc[TRI_SELF]  = &mod.video_cond.self_attn;
+            tc[TRI_FF]    = &mod.video_cond.ff;
+            tc[TRI_CROSS] = &mod.video_cond.cross_attn;
+            for (int k = 0; k < 3; k++) {
+                tc[k]->shift = ltx2_col(ctx, m9c, SH[k]);
+                tc[k]->scale = ltx2_col(ctx, m9c, SC[k]);
+                tc[k]->gate  = ltx2_col(ctx, m9c, GA[k]);
+            }
+            mod.n_cond_tokens  = n_cond_tok;
+            mod.n_cond_ranges  = 1;
+            mod.cond_tok_f0[0] = 0;
+            mod.cond_tok_f1[0] = n_cond_tok;
+        }
+        struct { struct ltx2_stream_modulation * s; struct ggml_tensor * t9, * t2, * t5; } sm[2] = {
+            { &mod.video, m9v, m2v, m5v },
+            { &mod.audio, m9a, m2a, m5a },
+        };
+        for (auto & e : sm) {
+            struct ltx2_mod3 * tri[3] = {};
+            tri[TRI_SELF]  = &e.s->self_attn;
+            tri[TRI_FF]    = &e.s->ff;
+            tri[TRI_CROSS] = &e.s->cross_attn;
+            for (int k = 0; k < 3; k++) {
+                tri[k]->shift = ltx2_col(ctx, e.t9, SH[k]);
+                tri[k]->scale = ltx2_col(ctx, e.t9, SC[k]);
+                tri[k]->gate  = ltx2_col(ctx, e.t9, GA[k]);
+            }
+            e.s->prompt.shift = ltx2_col(ctx, e.t2, 0);
+            e.s->prompt.scale = ltx2_col(ctx, e.t2, 1);
+            e.s->av_a2v.shift = ltx2_col(ctx, e.t5, q_sh);
+            e.s->av_a2v.scale = ltx2_col(ctx, e.t5, q_sc);
+            e.s->av_v2a.shift = ltx2_col(ctx, e.t5, kv_sh);
+            e.s->av_v2a.scale = ltx2_col(ctx, e.t5, kv_sc);
+            e.s->av_gate      = ltx2_col(ctx, e.t5, 4);
+        }
+
+        struct ltx2_block_weights bw = blks[i];
+        bw.use_flash_attn = use_flash_attn;
+        ltx2_build_av_block_ca(ctx, &v, &a, cond_video, cond_audio, &bw, &mod, rope, ca_rope);
+        if (!v || !a) { return false; }
+        if (out_vid_taps) { out_vid_taps[i] = v; }
+        if (out_aud_taps) { out_aud_taps[i] = a; }
+    }
+
+    auto finish = [&](struct ggml_tensor * x, struct ggml_tensor * table,
+                      struct ggml_tensor * emb, struct ggml_tensor * w, struct ggml_tensor * b,
+                      struct ggml_tensor * emb_c = nullptr, int64_t nc = 0) {
+        struct ggml_tensor * mo = ggml_add(ctx, table, emb);
+        struct ggml_tensor * h  = ggml_norm(ctx, x, 1e-6f);
+        if (emb_c && nc > 0 && nc < h->ne[1]) {
+            struct ltx2_cond_span sp_out = {};
+            sp_out.nc = nc; sp_out.nr = 1; sp_out.f0[0] = 0; sp_out.f1[0] = nc;
+            struct ggml_tensor * mcol = ggml_add(ctx, table, emb_c);
+            const struct ltx2_mod2 n2 = { ltx2_col(ctx, mo,   0), ltx2_col(ctx, mo,   1) };
+            const struct ltx2_mod2 c2 = { ltx2_col(ctx, mcol, 0), ltx2_col(ctx, mcol, 1) };
+            h = ltx2_split_affine_span(ctx, h, &n2, &c2, &sp_out);
+        } else {
+            h = ggml_add(ctx, h, ggml_mul(ctx, h, ltx2_col(ctx, mo, 1)));
+            h = ggml_add(ctx, h, ltx2_col(ctx, mo, 0));
+        }
+        return ltx2_linear(ctx, h, w, b);
+    };
+
+    struct ggml_tensor * pv = finish(v, m->out_ss,       e_v, m->proj_out_w,       m->proj_out_b, e_v_c, n_cond_tok);
+    struct ggml_tensor * pa = finish(a, m->audio_out_ss, e_a, m->audio_proj_out_w, m->audio_proj_out_b);
+    *out_vid = ggml_reshape_4d(ctx, pv, c.out_channels, width, height, frames);
+    *out_aud = ggml_reshape_2d(ctx, pa, c.audio_out_channels, seq_a);
+    return true;
 }

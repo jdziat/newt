@@ -1,3 +1,6 @@
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 llama_add_compile_flags()
 
 function(llama_build source)
@@ -197,6 +200,9 @@ if (LLAMA_BUILD_SERVER)
     llama_build_and_test(test-server-dsv4-chat.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_link_libraries(test-server-dsv4-chat PRIVATE server-context)
     target_include_directories(test-server-dsv4-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
+    llama_build_and_test(test-server-reasoning-penalty.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    target_link_libraries(test-server-reasoning-penalty PRIVATE server-context)
+    target_include_directories(test-server-reasoning-penalty PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
     # the video content part of /v1/chat/completions (frames + fps) and its envelope (W8d)
     llama_build_and_test(test-server-video-input.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_link_libraries(test-server-video-input PRIVATE server-context)
@@ -256,6 +262,7 @@ target_compile_definitions(test-opt-step-ex PRIVATE LLAMA_TEST_DATA_DIR="${CMAKE
 llama_build_and_test(test-opt-optimizers.cpp)
 llama_build_and_test(test-lbqat-train.cpp)
 llama_build_and_test(test-lbqat-advanced.cpp)
+llama_build_and_test(test-lbqat-deliverables.cpp)
 llama_build_and_test(test-littlebit-qat.cpp)
 target_compile_definitions(test-littlebit-qat PRIVATE LLAMA_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 llama_build_and_test(test-opt-multi-device.cpp)
@@ -514,6 +521,11 @@ set_property(TEST test-littlebit-moe-fixture PROPERTY SKIP_RETURN_CODE 77)
 # LittleBit GLM-5.3 (glm-dsa): tiny KDA+DSA+MoE model with per-expert factors vs dense reconstruction
 add_executable(test-littlebit-glm-dsa test-littlebit-glm-dsa.cpp)
 target_include_directories(test-littlebit-glm-dsa PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor ${PROJECT_SOURCE_DIR}/ggml/src)
+
+# LittleBit ZAYA1.5 (zaya): CCA + ResidualScaling + EDA cross-layer router + MoE parity harness
+add_executable(test-littlebit-zaya test-littlebit-zaya.cpp)
+target_include_directories(test-littlebit-zaya PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-littlebit-zaya PRIVATE llama)
 target_link_libraries(test-littlebit-glm-dsa PRIVATE llama)
 add_test(NAME test-littlebit-glm-dsa COMMAND $<TARGET_FILE:test-littlebit-glm-dsa>)
 set_property(TEST test-littlebit-glm-dsa PROPERTY LABELS main)
@@ -671,6 +683,12 @@ target_link_libraries(test-ltx2-pipeline PRIVATE llama-video-diffusion)
 target_compile_definitions(test-ltx2-pipeline PRIVATE LTX2_DIT_GGUF="${LTX2_DIT_GGUF}")
 add_test(NAME test-ltx2-pipeline COMMAND $<TARGET_FILE:test-ltx2-pipeline>)
 set_property(TEST test-ltx2-pipeline PROPERTY LABELS main)
+
+add_executable(test-ltx2-littlebit-train test-ltx2-littlebit-train.cpp)
+target_link_libraries(test-ltx2-littlebit-train PRIVATE llama-ltx2 ggml ${CMAKE_THREAD_LIBS_INIT})
+target_include_directories(test-ltx2-littlebit-train PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME test-ltx2-littlebit-train COMMAND $<TARGET_FILE:test-ltx2-littlebit-train>)
+set_property(TEST test-ltx2-littlebit-train PROPERTY LABELS main)
 
 # test-prompt-enhancer - the LTX-2.5 prompt enhancer. Links `common`, not
 # llama-ltx2: the enhancer is a prompt-level transform that runs BEFORE
@@ -1988,11 +2006,68 @@ target_compile_features(test-newt PRIVATE cxx_std_17)
 add_test(NAME test-newt COMMAND $<TARGET_FILE:test-newt>)
 set_property(TEST test-newt PROPERTY LABELS main)
 
-# test-tequila-superexpert-inference - TQ1_58 ternary, BITCOS, sparse CSR residual, KBVQ bias, and Super-Expert bypass kernels (CPU + CUDA/HIP)
-add_executable(test-tequila-superexpert-inference test-tequila-superexpert-inference.cpp)
+# --- Cutting-Edge Training, Optimizer, Quantization, Kernel & Speculative Tests ---
+
+add_executable(test-tequila-paretoq test-tequila-paretoq.cpp)
+target_include_directories(test-tequila-paretoq PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-tequila-paretoq PRIVATE ggml Threads::Threads)
+add_test(NAME test-tequila-paretoq COMMAND $<TARGET_FILE:test-tequila-paretoq>)
+set_property(TEST test-tequila-paretoq PROPERTY LABELS main)
+
+add_executable(test-rlvr-onpolicy test-rlvr-onpolicy.cpp)
+target_include_directories(test-rlvr-onpolicy PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-rlvr-onpolicy PRIVATE ggml Threads::Threads)
+add_test(NAME test-rlvr-onpolicy COMMAND $<TARGET_FILE:test-rlvr-onpolicy>)
+set_property(TEST test-rlvr-onpolicy PROPERTY LABELS main)
+
+add_executable(test-lbqat-moe-pipeline test-lbqat-moe-pipeline.cpp)
+target_include_directories(test-lbqat-moe-pipeline PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-lbqat-moe-pipeline PRIVATE ggml Threads::Threads)
+add_test(NAME test-lbqat-moe-pipeline COMMAND $<TARGET_FILE:test-lbqat-moe-pipeline>)
+set_property(TEST test-lbqat-moe-pipeline PROPERTY LABELS main)
+
+add_executable(test-gpu-mtp-tree test-gpu-mtp-tree.cpp)
+target_include_directories(test-gpu-mtp-tree PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common)
+target_link_libraries(test-gpu-mtp-tree PRIVATE common llama Threads::Threads)
+add_test(NAME test-gpu-mtp-tree COMMAND $<TARGET_FILE:test-gpu-mtp-tree>)
+set_property(TEST test-gpu-mtp-tree PROPERTY LABELS main)
+
+add_executable(test-fattn-fp8-nsa test-fattn-fp8-nsa.cpp)
+target_include_directories(test-fattn-fp8-nsa PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+target_link_libraries(test-fattn-fp8-nsa PRIVATE ggml Threads::Threads)
+add_test(NAME test-fattn-fp8-nsa COMMAND $<TARGET_FILE:test-fattn-fp8-nsa>)
+set_property(TEST test-fattn-fp8-nsa PROPERTY LABELS main)
+
+add_executable(test-turboquant-qjl test-turboquant-qjl.cpp)
+target_include_directories(test-turboquant-qjl PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-turboquant-qjl PRIVATE ggml Threads::Threads)
+add_test(NAME test-turboquant-qjl COMMAND $<TARGET_FILE:test-turboquant-qjl>)
+set_property(TEST test-turboquant-qjl PROPERTY LABELS main)
+
+add_executable(test-vulkan-littlebit-opt test-vulkan-littlebit-opt.cpp)
+target_include_directories(test-vulkan-littlebit-opt PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-vulkan-littlebit-opt PRIVATE ggml Threads::Threads)
+add_test(NAME test-vulkan-littlebit-opt COMMAND $<TARGET_FILE:test-vulkan-littlebit-opt>)
+set_property(TEST test-vulkan-littlebit-opt PROPERTY LABELS main)
+
+if (GGML_CUDA)
+    add_executable(test-littlebit-bmma test-littlebit-bmma.cpp)
+    target_include_directories(test-littlebit-bmma PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_link_libraries(test-littlebit-bmma PRIVATE ggml Threads::Threads)
+    add_test(NAME test-littlebit-bmma COMMAND $<TARGET_FILE:test-littlebit-bmma>)
+    set_property(TEST test-littlebit-bmma PROPERTY LABELS main)
+
+    add_executable(test-nvfp4-blackwell test-nvfp4-blackwell.cpp)
+    target_include_directories(test-nvfp4-blackwell PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_link_libraries(test-nvfp4-blackwell PRIVATE ggml ggml-cuda Threads::Threads)
+    add_test(NAME test-nvfp4-blackwell COMMAND $<TARGET_FILE:test-nvfp4-blackwell>)
+    set_property(TEST test-nvfp4-blackwell PROPERTY LABELS main)
+endif()
+
+# --- Tier 1-3 & Bleeding-Edge Swings 1-8 Tests ---
+
+llama_build_and_test(test-tequila-superexpert-inference.cpp)
 target_include_directories(test-tequila-superexpert-inference PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(test-tequila-superexpert-inference PRIVATE llama ggml Threads::Threads)
-target_compile_features(test-tequila-superexpert-inference PRIVATE cxx_std_17)
 if (GGML_CUDA)
     target_link_libraries(test-tequila-superexpert-inference PRIVATE ggml-cuda)
     target_compile_definitions(test-tequila-superexpert-inference PRIVATE GGML_USE_CUDA)
@@ -2000,11 +2075,118 @@ elseif (GGML_HIP)
     target_link_libraries(test-tequila-superexpert-inference PRIVATE ggml-hip)
     target_compile_definitions(test-tequila-superexpert-inference PRIVATE GGML_USE_CUDA GGML_USE_HIP)
 endif()
-add_test(NAME test-tequila-superexpert-inference COMMAND $<TARGET_FILE:test-tequila-superexpert-inference>)
-set_property(TEST test-tequila-superexpert-inference PROPERTY LABELS main)
+llama_build_and_test(test-inkling2-loop.cpp)
+set_tests_properties(test-inkling2-loop PROPERTIES SKIP_RETURN_CODE 77)
+llama_build_and_test(test-loop-kv-residual.cpp)
 
-# test-littlebit-zaya - ZAYA1.5 CCA+MoE GGUF prefill vs cached token-by-token decode parity harness
-add_executable(test-littlebit-zaya test-littlebit-zaya.cpp)
-target_include_directories(test-littlebit-zaya PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(test-littlebit-zaya PRIVATE llama ggml Threads::Threads)
-target_compile_features(test-littlebit-zaya PRIVATE cxx_std_17)
+add_executable(test-lbqat-moe-cli test-lbqat-moe-cli.cpp)
+target_include_directories(test-lbqat-moe-cli PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-lbqat-moe-cli PRIVATE ggml Threads::Threads)
+add_test(NAME test-lbqat-moe-cli COMMAND $<TARGET_FILE:test-lbqat-moe-cli>)
+set_property(TEST test-lbqat-moe-cli PROPERTY LABELS main)
+
+add_executable(test-dynaexq test-dynaexq.cpp)
+target_include_directories(test-dynaexq PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-dynaexq PRIVATE llama ggml Threads::Threads)
+add_test(NAME test-dynaexq COMMAND $<TARGET_FILE:test-dynaexq>)
+set_property(TEST test-dynaexq PROPERTY LABELS main)
+set_property(TEST test-dynaexq PROPERTY TIMEOUT 120)
+
+add_executable(test-spec-escalate test-spec-escalate.cpp)
+target_include_directories(test-spec-escalate PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-spec-escalate PRIVATE llama Threads::Threads)
+add_test(NAME test-spec-escalate COMMAND $<TARGET_FILE:test-spec-escalate>)
+set_property(TEST test-spec-escalate PROPERTY LABELS main)
+
+add_executable(test-trismoe-entropy test-trismoe-entropy.cpp)
+target_include_directories(test-trismoe-entropy PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-trismoe-entropy PRIVATE Threads::Threads)
+add_test(NAME test-trismoe-entropy COMMAND $<TARGET_FILE:test-trismoe-entropy>)
+set_property(TEST test-trismoe-entropy PROPERTY LABELS main)
+
+add_executable(test-nestquant-qtip-svdquant test-nestquant-qtip-svdquant.cpp)
+target_include_directories(test-nestquant-qtip-svdquant PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+target_link_libraries(test-nestquant-qtip-svdquant PRIVATE ggml Threads::Threads)
+if (GGML_CUDA)
+    target_link_libraries(test-nestquant-qtip-svdquant PRIVATE ggml-cuda)
+    target_compile_definitions(test-nestquant-qtip-svdquant PRIVATE GGML_USE_CUDA)
+elseif (GGML_HIP)
+    target_link_libraries(test-nestquant-qtip-svdquant PRIVATE ggml-hip)
+    target_compile_definitions(test-nestquant-qtip-svdquant PRIVATE GGML_USE_CUDA GGML_USE_HIP)
+endif()
+add_test(NAME test-nestquant-qtip-svdquant COMMAND $<TARGET_FILE:test-nestquant-qtip-svdquant>)
+set_property(TEST test-nestquant-qtip-svdquant PROPERTY LABELS main)
+
+add_executable(test-nestquant-flute-ggml test-nestquant-flute-ggml.cpp)
+target_include_directories(test-nestquant-flute-ggml PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+target_link_libraries(test-nestquant-flute-ggml PRIVATE ggml Threads::Threads)
+if (GGML_CUDA)
+    target_link_libraries(test-nestquant-flute-ggml PRIVATE ggml-cuda)
+    target_compile_definitions(test-nestquant-flute-ggml PRIVATE GGML_USE_CUDA)
+elseif (GGML_HIP)
+    target_link_libraries(test-nestquant-flute-ggml PRIVATE ggml-hip)
+    target_compile_definitions(test-nestquant-flute-ggml PRIVATE GGML_USE_CUDA GGML_USE_HIP)
+endif()
+add_test(NAME test-nestquant-flute-ggml COMMAND $<TARGET_FILE:test-nestquant-flute-ggml>)
+set_property(TEST test-nestquant-flute-ggml PROPERTY LABELS main)
+
+add_executable(test-dynaexq-e2e test-dynaexq-e2e.cpp)
+target_compile_features(test-dynaexq-e2e PRIVATE cxx_std_17)
+target_include_directories(test-dynaexq-e2e PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+target_link_libraries(test-dynaexq-e2e PRIVATE llama ggml Threads::Threads)
+if (GGML_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(test-dynaexq-e2e PRIVATE ggml-cuda CUDA::cudart)
+    target_compile_definitions(test-dynaexq-e2e PRIVATE GGML_USE_CUDA)
+elseif (GGML_HIP)
+    find_package(hip REQUIRED)
+    target_link_libraries(test-dynaexq-e2e PRIVATE ggml-hip hip::host)
+    target_compile_definitions(test-dynaexq-e2e PRIVATE GGML_USE_HIP)
+endif()
+add_test(NAME test-dynaexq-e2e COMMAND $<TARGET_FILE:test-dynaexq-e2e>)
+set_property(TEST test-dynaexq-e2e PROPERTY LABELS main)
+
+if (LLAMA_HTTPLIB)
+    add_executable(test-server-spec-escalate test-server-spec-escalate.cpp)
+    target_include_directories(test-server-spec-escalate PRIVATE
+        ${PROJECT_SOURCE_DIR}/tools/server
+        ${PROJECT_SOURCE_DIR}/tools/mtmd
+        ${PROJECT_SOURCE_DIR}/common
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test-server-spec-escalate PRIVATE server-context common cpp-httplib Threads::Threads)
+    add_test(NAME test-server-spec-escalate COMMAND $<TARGET_FILE:test-server-spec-escalate>)
+    set_property(TEST test-server-spec-escalate PROPERTY LABELS main)
+endif()
+
+if (GGML_CUDA OR GGML_HIP)
+    add_executable(test-blaslt test-blaslt.cpp)
+    target_include_directories(test-blaslt PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include
+        ${PROJECT_SOURCE_DIR}/ggml/src
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    target_link_libraries(test-blaslt PRIVATE ggml Threads::Threads)
+    if (GGML_CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        target_link_libraries(test-blaslt PRIVATE ggml-cuda CUDA::cudart CUDA::cublas)
+        target_compile_definitions(test-blaslt PRIVATE GGML_USE_CUDA)
+    elseif (GGML_HIP)
+        find_package(hip REQUIRED)
+        find_package(hipblas REQUIRED)
+        target_link_libraries(test-blaslt PRIVATE ggml-hip hip::host roc::hipblas)
+        target_compile_definitions(test-blaslt PRIVATE GGML_USE_HIP)
+    endif()
+    add_test(NAME test-blaslt COMMAND $<TARGET_FILE:test-blaslt>)
+    set_property(TEST test-blaslt PROPERTY LABELS main)
+    set_property(TEST test-blaslt PROPERTY SKIP_RETURN_CODE 77)
+endif()

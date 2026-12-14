@@ -309,7 +309,7 @@ static double max_rel(const std::vector<float> & a, const std::vector<double> & 
     return m;
 }
 
-static const char * rule_name(int r) { static const char * n[] = { "adamw", "sgdm", "lion", "adafactor", "adamw8bit", "meqmuon", "normuon", "resqadam", "adamw4bit", "lion8bit", "lion4bit" }; return n[r]; }
+static const char * rule_name(int r) { static const char * n[] = { "adamw", "sgdm", "lion", "adafactor", "adamw8bit", "meqmuon", "normuon", "resqadam", "adamw4bit", "lion8bit", "lion4bit", "adopt", "apollo", "dion", "dion3", "mars_m", "schedule_free" }; return n[r]; }
 
 static void test_vs_reference(ggml_backend_t be, const char * be_name) {
     for (int rule : { GGML_OPT_STEP_RULE_ADAMW, GGML_OPT_STEP_RULE_SGDM, GGML_OPT_STEP_RULE_LION, GGML_OPT_STEP_RULE_ADAFACTOR }) {
@@ -496,13 +496,18 @@ static void test_determinism(ggml_backend_t be, const char * be_name) {
 // 6. a GPU backend against the CPU backend
 static void test_backend_vs_cpu(ggml_backend_t be, ggml_backend_t cpu, const char * be_name) {
     for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_F16 }) {
-        for (int rule = 0; rule < 11; ++rule) {
+        for (int rule = 0; rule < 17; ++rule) {
             for (int master = 0; master < 2; ++master) {
                 if (master && t == GGML_TYPE_F32) continue;
-                op_case c; c.rule = rule; c.ptype = t; c.master = master; c.steps = 5; c.ne[0] = 70; c.ne[1] = 7; c.ne[2] = 3; c.ne[3] = 1; c.block = rule == GGML_OPT_STEP_RULE_RESQADAM ? 4 : 64; c.off = 12345;
+                op_case c; c.rule = rule; c.ptype = t; c.master = master; c.steps = 5; c.ne[0] = 70; c.ne[1] = 7; c.ne[2] = 3; c.ne[3] = 1;
+                c.block = (rule == GGML_OPT_STEP_RULE_RESQADAM || rule == GGML_OPT_STEP_RULE_DION || rule == GGML_OPT_STEP_RULE_DION3) ? 4 : (rule == GGML_OPT_STEP_RULE_APOLLO ? 1 : 64);
+                c.off = 12345;
                 fill_case(c, 555 + rule);
                 c.pars[GGML_OPT_STEP_PAR_LR] = 2e-3f;
-                if (rule == GGML_OPT_STEP_RULE_RESQADAM) c.pars[GGML_OPT_STEP_PAR_INTERVAL] = 3.0f;
+                if (rule == GGML_OPT_STEP_RULE_RESQADAM || rule == GGML_OPT_STEP_RULE_APOLLO) c.pars[GGML_OPT_STEP_PAR_INTERVAL] = 3.0f;
+                if (rule == GGML_OPT_STEP_RULE_DION || rule == GGML_OPT_STEP_RULE_DION3) c.pars[GGML_OPT_STEP_PAR_RHO] = 0.2f;
+                if (rule == GGML_OPT_STEP_RULE_MARS_M) c.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] = 0.025f;
+                if (rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE) c.pars[GGML_OPT_STEP_PAR_SF_BETA] = 0.9f;
                 if (!op_supported(be, c)) { printf("  [%s] %s %s: not supported, skipped\n", be_name, ggml_type_name(t), rule_name(rule)); continue; }
                 op_out g = run_op(be, c), r = run_op(cpu, c);
                 // F32 arithmetic may differ in the last bit (FMA); a rounded or sign-flipped element may then land on the neighbour: at most 0.5 %
@@ -514,14 +519,30 @@ static void test_backend_vs_cpu(ggml_backend_t be, ggml_backend_t cpu, const cha
                     worst = std::max(worst, d);
                 }
                 const double frac = (double) bad/g.x.size();
-                CHECK(frac < (rule == GGML_OPT_STEP_RULE_LION || rule == GGML_OPT_STEP_RULE_LION8BIT || rule == GGML_OPT_STEP_RULE_LION4BIT || rule == GGML_OPT_STEP_RULE_ADAMW8BIT || rule == GGML_OPT_STEP_RULE_ADAMW4BIT || rule == GGML_OPT_STEP_RULE_RESQADAM ? 0.01 : 0.002), "[%s] %s %s%s: %.3f%% of the parameters differ from the CPU (worst %.3g)", be_name, ggml_type_name(t), rule_name(rule), master ? " +master" : "", 100*frac, worst);
+                CHECK(frac < (rule == GGML_OPT_STEP_RULE_LION || rule == GGML_OPT_STEP_RULE_LION8BIT || rule == GGML_OPT_STEP_RULE_LION4BIT || rule == GGML_OPT_STEP_RULE_ADAMW8BIT || rule == GGML_OPT_STEP_RULE_ADAMW4BIT || rule == GGML_OPT_STEP_RULE_RESQADAM || rule == GGML_OPT_STEP_RULE_DION || rule == GGML_OPT_STEP_RULE_DION3 ? 0.01 : 0.002), "[%s] %s %s%s: %.3f%% of the parameters differ from the CPU (worst %.3g)", be_name, ggml_type_name(t), rule_name(rule), master ? " +master" : "", 100*frac, worst);
                 for (size_t k = 0; k < g.stf.size() && rule != GGML_OPT_STEP_RULE_ADAMW8BIT && rule != GGML_OPT_STEP_RULE_ADAMW4BIT && rule != GGML_OPT_STEP_RULE_LION8BIT && rule != GGML_OPT_STEP_RULE_LION4BIT; ++k) {
                     if (g.stf[k].empty()) continue;
                     double d = 0; for (size_t i = 0; i < g.stf[k].size(); ++i) d = std::max(d, std::fabs((double) g.stf[k][i] - r.stf[k][i])/std::max(1e-6, (double) std::fabs(r.stf[k][i])));
-                    if (!(rule == GGML_OPT_STEP_RULE_ADAFACTOR && k == 2) && rule != GGML_OPT_STEP_RULE_RESQADAM) CHECK(d < 2e-3, "[%s] %s state %zu differs from the CPU by %.3g", be_name, rule_name(rule), k, d);
+                    if (!(rule == GGML_OPT_STEP_RULE_ADAFACTOR && k == 2) && rule != GGML_OPT_STEP_RULE_RESQADAM && rule != GGML_OPT_STEP_RULE_DION && rule != GGML_OPT_STEP_RULE_DION3) CHECK(d < 2e-3, "[%s] %s state %zu differs from the CPU by %.3g", be_name, rule_name(rule), k, d);
                 }
             }
         }
+    }
+    // Verify CWD and Polar Express parity between GPU backend and CPU
+    for (int rule : { GGML_OPT_STEP_RULE_ADAMW, GGML_OPT_STEP_RULE_MEQMUON, GGML_OPT_STEP_RULE_NORMUON, GGML_OPT_STEP_RULE_DION3, GGML_OPT_STEP_RULE_MARS_M, GGML_OPT_STEP_RULE_SCHEDULE_FREE }) {
+        op_case c; c.rule = rule; c.ptype = GGML_TYPE_F32; c.steps = 4; c.ne[0] = 32; c.ne[1] = 8; c.ne[2] = 2; c.ne[3] = 1; c.block = 4;
+        fill_case(c, 777 + rule);
+        c.pars[GGML_OPT_STEP_PAR_LR] = 5e-3f;
+        c.pars[GGML_OPT_STEP_PAR_WD] = 0.1f;
+        c.pars[GGML_OPT_STEP_PAR_CWD] = 1.0f;
+        if (rule == GGML_OPT_STEP_RULE_MEQMUON || rule == GGML_OPT_STEP_RULE_NORMUON) c.pars[GGML_OPT_STEP_PAR_POLAR_EXPRESS] = 1.0f;
+        if (rule == GGML_OPT_STEP_RULE_MARS_M) c.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] = 0.025f;
+        if (rule == GGML_OPT_STEP_RULE_SCHEDULE_FREE) c.pars[GGML_OPT_STEP_PAR_SF_BETA] = 0.9f;
+        if (!op_supported(be, c)) continue;
+        op_out g = run_op(be, c), r = run_op(cpu, c);
+        double worst = 0.0;
+        for (size_t i = 0; i < g.x.size(); ++i) worst = std::max(worst, (double) std::fabs(g.x[i] - r.x[i]));
+        CHECK(worst < 1e-4, "[%s] %s CWD/PE differs from CPU by %.3g", be_name, rule_name(rule), worst);
     }
 }
 
@@ -1026,9 +1047,9 @@ static void test_adamw4bit_and_cautious(ggml_backend_t be, const char * be_name)
         }
     }
     // 9c. Cautious masking: coordinates where update opposes current gradient must NOT move (beyond wd), aligned ones move more
-    for (int rule : { GGML_OPT_STEP_RULE_ADAMW, GGML_OPT_STEP_RULE_LION, GGML_OPT_STEP_RULE_ADAMW8BIT, GGML_OPT_STEP_RULE_ADAMW4BIT, GGML_OPT_STEP_RULE_LION8BIT, GGML_OPT_STEP_RULE_LION4BIT, GGML_OPT_STEP_RULE_RESQADAM }) {
+    for (int rule : { GGML_OPT_STEP_RULE_ADAMW, GGML_OPT_STEP_RULE_LION, GGML_OPT_STEP_RULE_ADAMW8BIT, GGML_OPT_STEP_RULE_ADAMW4BIT, GGML_OPT_STEP_RULE_LION8BIT, GGML_OPT_STEP_RULE_LION4BIT, GGML_OPT_STEP_RULE_RESQADAM, GGML_OPT_STEP_RULE_ADOPT, GGML_OPT_STEP_RULE_DION }) {
         op_case c; c.rule = rule; c.steps = 2; c.ne[0] = 32; c.ne[1] = 8; c.ne[2] = 1; c.ne[3] = 1;
-        c.block = rule == GGML_OPT_STEP_RULE_RESQADAM ? 4 : 128;
+        c.block = (rule == GGML_OPT_STEP_RULE_RESQADAM || rule == GGML_OPT_STEP_RULE_DION) ? 4 : 128;
         c.x0.assign(256, 1.0f);
         std::vector<float> g1(256, 1.0f), g2(256, 1.0f);
         // Flip gradient sign on odd indices on step 2 so half of EVERY block has momentum (+1) opposing g2 (-0.2)!
@@ -1038,11 +1059,12 @@ static void test_adamw4bit_and_cautious(ggml_backend_t be, const char * be_name)
         c.pars[GGML_OPT_STEP_PAR_BETA1] = 0.9f;
         c.pars[GGML_OPT_STEP_PAR_BETA2] = (rule == GGML_OPT_STEP_RULE_LION || rule == GGML_OPT_STEP_RULE_LION8BIT || rule == GGML_OPT_STEP_RULE_LION4BIT) ? 0.9f : 0.999f;
         c.pars[GGML_OPT_STEP_PAR_EPS] = 1e-8f; c.pars[GGML_OPT_STEP_PAR_INTERVAL] = 10.0f;
+        c.pars[GGML_OPT_STEP_PAR_RHO] = 0.2f;
         c.pars[GGML_OPT_STEP_PAR_CAUTIOUS] = 1.0f;
         c.snap_steps = { 1, 2 };
         if (!op_supported(be, c)) continue;
         op_out oc = run_op(be, c);
-        if (rule != GGML_OPT_STEP_RULE_RESQADAM) {
+        if (rule != GGML_OPT_STEP_RULE_RESQADAM && rule != GGML_OPT_STEP_RULE_DION) {
             double max_opp = 0.0, mean_align = 0.0;
             for (int i = 1; i < 256; i += 2) max_opp = std::max(max_opp, (double) std::fabs(oc.snaps[1].x[i] - oc.snaps[0].x[i]));
             for (int i = 0; i < 256; i += 2) mean_align += std::fabs(oc.snaps[1].x[i] - oc.snaps[0].x[i]);
@@ -1054,7 +1076,440 @@ static void test_adamw4bit_and_cautious(ggml_backend_t be, const char * be_name)
             op_out on = run_op(be, cn);
             double diff = 0.0;
             for (size_t i = 0; i < oc.x.size(); ++i) diff = std::max(diff, (double) std::fabs(oc.x[i] - on.x[i]));
-            CHECK(diff > 1e-3, "[%s] cautious resqadam had no effect (diff %.3g)", be_name, diff);
+            const double min_diff = (rule == GGML_OPT_STEP_RULE_DION) ? 1e-4 : 1e-3;
+            CHECK(diff > min_diff, "[%s] cautious %s had no effect (diff %.3g)", be_name, rule_name(rule), diff);
+        }
+    }
+    // 9d. Independent double-precision oracle for ADOPT (bias correction + decorrelated v_{t-1}) and Dion zero-grad invariance
+    {
+        op_case c; c.rule = GGML_OPT_STEP_RULE_ADOPT; c.steps = 3; c.ne[0] = 8; c.ne[1] = 1; c.ne[2] = 1; c.ne[3] = 1;
+        c.x0 = { 1.0f, -0.5f, 0.25f, 2.0f, -1.5f, 0.0f, 0.75f, -0.25f };
+        c.gseq = {
+            {  1.0f, -2.0f,  0.5f,  3.0f, -0.1f,  0.0f,  1.5f, -0.8f },
+            { -1.0f,  0.4f,  0.5f, -1.0f, -0.2f,  0.0f, -0.5f,  0.8f },
+            {  0.2f, -0.8f, -0.2f,  0.5f,  0.4f,  0.0f,  0.3f, -0.1f },
+        };
+        const double lr = 0.05, b1 = 0.9, b2 = 0.5, eps = 1e-6, wd = 0.01;
+        c.pars[GGML_OPT_STEP_PAR_LR] = (float) lr; c.pars[GGML_OPT_STEP_PAR_WD] = (float) wd;
+        c.pars[GGML_OPT_STEP_PAR_BETA1] = (float) b1; c.pars[GGML_OPT_STEP_PAR_BETA2] = (float) b2;
+        c.pars[GGML_OPT_STEP_PAR_EPS] = (float) eps;
+        if (op_supported(be, c)) {
+            op_out got = run_op(be, c);
+            std::vector<double> xr(8), mr(8, 0.0), vr(8, 0.0);
+            for (int i = 0; i < 8; ++i) xr[i] = c.x0[i];
+            for (int t = 1; t <= 3; ++t) {
+                const double clip = std::pow((double) t, 0.25);
+                const double b1h = 1.0 / (1.0 - std::pow(b1, (double) t));
+                for (int i = 0; i < 8; ++i) {
+                    const double g = c.gseq[t - 1][i];
+                    if (t == 1) {
+                        vr[i] = g * g;
+                        const double gn = std::max(-clip, std::min(clip, g / std::max(std::sqrt(vr[i]), eps)));
+                        mr[i] = (1.0 - b1) * gn;
+                    } else {
+                        const double gn = std::max(-clip, std::min(clip, g / std::max(std::sqrt(vr[i]), eps)));
+                        mr[i] = b1 * mr[i] + (1.0 - b1) * gn;
+                        vr[i] = b2 * vr[i] + (1.0 - b2) * g * g;
+                    }
+                    xr[i] = xr[i] * (1.0 - lr * wd) - lr * mr[i] * b1h;
+                }
+            }
+            double max_d = 0.0;
+            for (int i = 0; i < 8; ++i) max_d = std::max(max_d, std::fabs((double) got.x[i] - xr[i]));
+            CHECK(max_d < 1e-5, "[%s] adopt oracle mismatch %.3g", be_name, max_d);
+        }
+    }
+    {
+        // Dion must produce zero parameter drift when gradients are identically zero (unused MoE experts)
+        op_case c; c.rule = GGML_OPT_STEP_RULE_DION; c.steps = 3; c.ne[0] = 16; c.ne[1] = 8; c.ne[2] = 1; c.ne[3] = 1; c.block = 4;
+        c.x0.assign(128, 0.5f);
+        c.g.assign(128, 0.0f);
+        c.pars[GGML_OPT_STEP_PAR_LR] = 0.1f; c.pars[GGML_OPT_STEP_PAR_WD] = 1e-30f; c.pars[GGML_OPT_STEP_PAR_RHO] = 0.2f;
+        if (op_supported(be, c)) {
+            op_out got = run_op(be, c);
+            double drift = 0.0;
+            for (size_t i = 0; i < got.x.size(); ++i) drift = std::max(drift, std::fabs((double) got.x[i] - 0.5));
+            CHECK(drift < 1e-7, "[%s] dion zero-grad drifted by %.3g", be_name, drift);
+        }
+    }
+}
+
+// 10. Next-gen optimizer stack upgrades: CWD, Polar Express, Dion3, MARS-M, Schedule-Free AdamW
+static dmat d_polar_express_ns(dmat x, bool polar_express) {
+    const bool tr = x.r > x.c;
+    dmat y = tr ? dtranspose(x) : x;
+    double ss = 0.0; for (double v : y.v) ss += v * v;
+    for (double & v : y.v) v /= std::sqrt(ss) + (double) GGML_OPT_NS_EPS;
+    for (int it = 0; it < GGML_OPT_NS_STEPS; ++it) {
+        float ak, bk, ck;
+        ggml_opt_ns_step_coeffs(it, polar_express, &ak, &bk, &ck);
+        dmat A = dmul(y, dtranspose(y)), A2 = dmul(A, A);
+        dmat B = A; for (size_t i = 0; i < B.v.size(); ++i) B.v[i] = (double) bk * A.v[i] + (double) ck * A2.v[i];
+        dmat By = dmul(B, y);
+        for (size_t i = 0; i < y.v.size(); ++i) y.v[i] = (double) ak * y.v[i] + By.v[i];
+    }
+    return tr ? dtranspose(y) : y;
+}
+
+static bool d_polar_gram_ortho(const dmat & B, dmat & U, double eps) {
+    double s2 = 0.0;
+    for (double v : B.v) s2 += v * v;
+    if (s2 <= eps * eps) {
+        U = dmat{ B.r, B.c, std::vector<double>(B.v.size(), 0.0) };
+        return false;
+    }
+    const double inv = 1.0 / (std::sqrt(s2) + (double) GGML_OPT_NS_EPS);
+    dmat B0 = B;
+    for (double & v : B0.v) v *= inv;
+    const int64_t r = B.c;
+    dmat G = dmul(dtranspose(B0), B0);
+    dmat T{ r, r, std::vector<double>(r * r, 0.0) };
+    for (int64_t i = 0; i < r; ++i) T.at(i, i) = 1.0;
+    for (int it = 0; it < GGML_OPT_DION3_GRAM_STEPS; ++it) {
+        float ak, bk, ck;
+        ggml_opt_polar_express_coeffs(it, &ak, &bk, &ck);
+        dmat G2 = dmul(G, G);
+        dmat W{ r, r, std::vector<double>(r * r, 0.0) };
+        for (int64_t i = 0; i < r; ++i) {
+            for (int64_t j = 0; j < r; ++j) {
+                W.at(i, j) = (i == j ? (double) ak : 0.0) + (double) bk * G.at(i, j) + (double) ck * G2.at(i, j);
+            }
+        }
+        T = dmul(T, W);
+        G = dmul(dmul(W, G), W);
+    }
+    U = dmul(B0, T);
+    return true;
+}
+
+static void test_nextgen_upgrades(ggml_backend_t be, const char * be_name) {
+    // 10a. Cautious Weight Decay (CWD, ICLR 2026) sign-gating across all 13 supported optimizers
+    {
+        const int cwd_rules[] = {
+            GGML_OPT_STEP_RULE_ADAMW, GGML_OPT_STEP_RULE_LION,
+            GGML_OPT_STEP_RULE_ADAMW8BIT, GGML_OPT_STEP_RULE_ADAMW4BIT,
+            GGML_OPT_STEP_RULE_LION8BIT, GGML_OPT_STEP_RULE_LION4BIT,
+            GGML_OPT_STEP_RULE_MEQMUON, GGML_OPT_STEP_RULE_NORMUON,
+            GGML_OPT_STEP_RULE_ADOPT, GGML_OPT_STEP_RULE_DION,
+            GGML_OPT_STEP_RULE_DION3, GGML_OPT_STEP_RULE_MARS_M,
+            GGML_OPT_STEP_RULE_SCHEDULE_FREE,
+        };
+        for (int rule : cwd_rules) {
+            op_case base;
+            base.rule = rule; base.ptype = GGML_TYPE_F32; base.steps = 1;
+            base.ne[0] = 32; base.ne[1] = 8; base.ne[2] = 1; base.ne[3] = 1;
+            base.block = (rule == GGML_OPT_STEP_RULE_DION || rule == GGML_OPT_STEP_RULE_DION3) ? 4 : 64;
+            fill_case(base, 10100 + rule, 0.5f);
+            // Make weights well away from 0 with balanced positive & negative signs
+            for (size_t i = 0; i < base.x0.size(); ++i) base.x0[i] = (i % 2 == 0) ? 2.0f : -2.0f;
+            base.pars[GGML_OPT_STEP_PAR_LR] = 0.05f;
+            base.pars[GGML_OPT_STEP_PAR_RHO] = 0.2f;
+            base.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] = 0.025f;
+            base.pars[GGML_OPT_STEP_PAR_SF_BETA] = 0.9f;
+            if (!op_supported(be, base)) continue;
+
+            op_case c_nowd = base; c_nowd.pars[GGML_OPT_STEP_PAR_WD] = 1e-30f; c_nowd.pars[GGML_OPT_STEP_PAR_CWD] = 0.0f;
+            op_case c_std  = base; c_std.pars[GGML_OPT_STEP_PAR_WD]  = 0.5f;   c_std.pars[GGML_OPT_STEP_PAR_CWD]  = 0.0f;
+            op_case c_cwd  = base; c_cwd.pars[GGML_OPT_STEP_PAR_WD]  = 0.5f;   c_cwd.pars[GGML_OPT_STEP_PAR_CWD]  = 1.0f;
+
+            op_out o_nowd = run_op(be, c_nowd);
+            op_out o_std  = run_op(be, c_std);
+            op_out o_cwd  = run_op(be, c_cwd);
+
+            int n_same = 0, n_opp = 0;
+            double max_err_same = 0.0, max_err_opp = 0.0;
+            for (size_t i = 0; i < base.x0.size(); ++i) {
+                const double delta = (double) base.x0[i] - (double) o_nowd.x[i];
+                const double prod  = delta * (double) base.x0[i];
+                if (prod > 1e-5) {
+                    ++n_same;
+                    max_err_same = std::max(max_err_same, std::fabs((double) o_cwd.x[i] - (double) o_std.x[i]));
+                } else if (prod < -1e-5) {
+                    ++n_opp;
+                    max_err_opp = std::max(max_err_opp, std::fabs((double) o_cwd.x[i] - (double) o_nowd.x[i]));
+                }
+            }
+            CHECK(n_same > 20 && n_opp > 20, "[%s] CWD %s: test setup needs both aligned (%d) and opposed (%d) coords", be_name, rule_name(rule), n_same, n_opp);
+            CHECK(max_err_same < 1e-5, "[%s] CWD %s: aligned coords did not apply WD (err %.3g)", be_name, rule_name(rule), max_err_same);
+            CHECK(max_err_opp  < 1e-5, "[%s] CWD %s: opposed coords wrongly applied WD (err %.3g)", be_name, rule_name(rule), max_err_opp);
+        }
+    }
+
+    // 10b. Polar Express spectral orthogonality: ||U^T U - I||_F strictly smaller than heuristic NS5, plus MeqMuon/NorMuon op parity
+    {
+        // Build an ill-conditioned 16x32 matrix with geometric singular values in [1e-2, 1.0]
+        const int64_t R = 16, C = 32;
+        std::mt19937 rng(2026);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        dmat U0{ R, R, std::vector<double>(R * R) }, V0{ C, R, std::vector<double>(C * R) };
+        for (auto & v : U0.v) v = nd(rng);
+        for (auto & v : V0.v) v = nd(rng);
+        auto mgs = [](dmat & M) {
+            for (int64_t j = 0; j < M.c; ++j) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int64_t p = 0; p < j; ++p) {
+                        double dot = 0.0; for (int64_t i = 0; i < M.r; ++i) dot += M.at(i, p) * M.at(i, j);
+                        for (int64_t i = 0; i < M.r; ++i) M.at(i, j) -= dot * M.at(i, p);
+                    }
+                }
+                double n2 = 0.0; for (int64_t i = 0; i < M.r; ++i) n2 += M.at(i, j) * M.at(i, j);
+                const double inv = 1.0 / std::sqrt(n2);
+                for (int64_t i = 0; i < M.r; ++i) M.at(i, j) *= inv;
+            }
+        };
+        mgs(U0); mgs(V0);
+        dmat M{ R, C, std::vector<double>(R * C, 0.0) };
+        for (int64_t i = 0; i < R; ++i) {
+            for (int64_t j = 0; j < C; ++j) {
+                double s = 0.0;
+                for (int64_t k = 0; k < R; ++k) {
+                    const double sv = std::pow(10.0, -2.0 * (double) k / (double) (R - 1));
+                    s += U0.at(i, k) * sv * V0.at(j, k);
+                }
+                M.at(i, j) = s;
+            }
+        }
+        dmat O_pe  = d_polar_express_ns(M, true);
+        dmat O_ns5 = d_polar_express_ns(M, false);
+        auto ortho_err = [&](const dmat & O) {
+            dmat G = dmul(O, dtranspose(O));
+            double s = 0.0;
+            for (int64_t i = 0; i < R; ++i) for (int64_t j = 0; j < R; ++j) { const double d = G.at(i, j) - (i == j ? 1.0 : 0.0); s += d * d; }
+            return std::sqrt(s);
+        };
+        const double err_pe = ortho_err(O_pe), err_ns5 = ortho_err(O_ns5);
+        printf("  [%s] Polar Express spectral ||U U^T - I||_F: PE=%.4f vs NS5=%.4f\n", be_name, err_pe, err_ns5);
+        CHECK(err_pe < 0.7 * err_ns5, "[%s] Polar Express spectral error %.4f not significantly tighter than heuristic NS5 %.4f", be_name, err_pe, err_ns5);
+
+        // Verify GGML_OPT_STEP_PAR_POLAR_EXPRESS in MeqMuon and NorMuon matches the exact double reference and differs from heuristic NS5
+        for (int rule : { GGML_OPT_STEP_RULE_MEQMUON, GGML_OPT_STEP_RULE_NORMUON }) {
+            op_case c; c.rule = rule; c.steps = 1; c.ne[0] = C; c.ne[1] = R; c.ne[2] = 1; c.ne[3] = 1;
+            c.x0.assign(R * C, 0.0f);
+            c.g.resize(R * C);
+            for (int64_t i = 0; i < R * C; ++i) c.g[i] = (float) M.v[i];
+            matrix_pars(c, 0.05f, 1e-30f, 0.95f, rule == GGML_OPT_STEP_RULE_NORMUON ? 0.95f : 0.0f);
+            c.pars[GGML_OPT_STEP_PAR_POLAR_EXPRESS] = 1.0f;
+            if (!op_supported(be, c)) continue;
+            op_out ope = run_op(be, c);
+            op_case cns = c; cns.pars[GGML_OPT_STEP_PAR_POLAR_EXPRESS] = 0.0f;
+            op_out ons = run_op(be, cns);
+
+            // Compute expected update from O_pe directly
+            std::vector<double> ref(R * C, 0.0);
+            if (rule == GGML_OPT_STEP_RULE_MEQMUON) {
+                std::vector<double> rr(R, 0.0), cc(C, 0.0);
+                for (int64_t i = 0; i < R; ++i) for (int64_t j = 0; j < C; ++j) { rr[i] += O_pe.at(i, j)*O_pe.at(i, j)/C; cc[j] += O_pe.at(i, j)*O_pe.at(i, j)/R; }
+                for (double & v : rr) v = std::sqrt(v);
+                for (double & v : cc) v = std::sqrt(v);
+                const bool use_rows = dcv(rr) >= dcv(cc);
+                for (int64_t i = 0; i < R; ++i) for (int64_t j = 0; j < C; ++j) {
+                    const double d = use_rows ? (rr[i] > 0 ? rr[i] : 1.0) : (cc[j] > 0 ? cc[j] : 1.0);
+                    ref[i*C + j] = -0.05 * 0.2 * O_pe.at(i, j) / d;
+                }
+            } else {
+                double fro = 0.0; dmat Oh = O_pe;
+                for (int64_t i = 0; i < R; ++i) {
+                    double ms = 0.0; for (int64_t j = 0; j < C; ++j) ms += O_pe.at(i, j)*O_pe.at(i, j)/C;
+                    const double v = (1.0 - 0.95) * ms;
+                    for (int64_t j = 0; j < C; ++j) { Oh.at(i, j) = O_pe.at(i, j) / (std::sqrt(v) + 1e-8); fro += Oh.at(i, j)*Oh.at(i, j); }
+                }
+                const double eta = 0.2 * 0.05 * std::sqrt((double) R * C) / std::max(std::sqrt(fro), 1e-30);
+                for (int64_t i = 0; i < R * C; ++i) ref[i] = -Oh.v[i] * eta;
+            }
+            const double te = traj_err(ope.x, ref, c.x0);
+            CHECK(te < 5e-4, "[%s] %s Polar Express traj error %.3g", be_name, rule_name(rule), te);
+            double diff = 0.0;
+            for (size_t i = 0; i < ope.x.size(); ++i) diff = std::max(diff, (double) std::fabs(ope.x[i] - ons.x[i]));
+            CHECK(diff > 1e-4, "[%s] %s Polar Express had no effect vs NS5 (diff %.3g)", be_name, rule_name(rule), diff);
+        }
+    }
+
+    // 10c. Dion3: independent Gram-Polar-Express reference, Q^T Q orthonormality, MoE stack + zero-grad invariance + thread determinism
+    {
+        op_case c; c.rule = GGML_OPT_STEP_RULE_DION3; c.steps = 5; c.ne[0] = 16; c.ne[1] = 12; c.ne[2] = 3; c.ne[3] = 1; c.block = 4;
+        fill_case(c, 10300, 0.3f);
+        // Expert 1 has zero gradient (unrouted MoE expert)
+        const int64_t C = c.ne[0], R = c.ne[1], L = c.ne[2], r = 4, mat = R * C;
+        for (int64_t i = 0; i < mat; ++i) c.g[mat + i] = 0.0f;
+        c.pars[GGML_OPT_STEP_PAR_LR] = 0.02f; c.pars[GGML_OPT_STEP_PAR_WD] = 1e-30f;
+        c.pars[GGML_OPT_STEP_PAR_BETA1] = 0.95f; c.pars[GGML_OPT_STEP_PAR_RHO] = 0.2f; c.pars[GGML_OPT_STEP_PAR_EPS] = 1e-8f;
+        if (op_supported(be, c)) {
+            op_out got = run_op(be, c);
+            // Independent double-precision reference
+            std::vector<double> xref(c.x0.begin(), c.x0.end());
+            std::vector<dmat> Mref(L, dmat{ R, C, std::vector<double>(mat, 0.0) });
+            std::vector<dmat> Qref(L, dmat{ C, r, std::vector<double>(C * r, 0.0) });
+            const double scale_rc = std::sqrt((double) R / (double) C);
+            for (int t = 1; t <= c.steps; ++t) {
+                for (int64_t l = 0; l < L; ++l) {
+                    for (int64_t i = 0; i < mat; ++i) Mref[l].v[i] += c.g[l * mat + i];
+                    if (t == 1) {
+                        for (int64_t col = 0; col < C; ++col) for (int64_t k = 0; k < r; ++k) {
+                            Qref[l].at(col, k) = (double) ggml_opt_resqadam_sketch_val(c.seed, c.salt, 1u, (uint64_t) ((l * C + col) * r + k));
+                        }
+                        d_polar_gram_ortho(Qref[l], Qref[l], 1e-8);
+                    }
+                    dmat P;
+                    if (!d_polar_gram_ortho(dmul(Mref[l], Qref[l]), P, 1e-8)) continue;
+                    dmat Rm = dmul(dtranspose(Mref[l]), P);
+                    dmat PR = dmul(P, dtranspose(Rm));
+                    for (int64_t i = 0; i < mat; ++i) Mref[l].v[i] -= (1.0 - 0.95) * PR.v[i];
+                    dmat Qn;
+                    if (d_polar_gram_ortho(Rm, Qn, 1e-8)) Qref[l] = Qn;
+                    dmat U = dmul(P, dtranspose(Qref[l]));
+                    for (int64_t i = 0; i < mat; ++i) xref[l * mat + i] -= 0.02 * 0.2 * scale_rc * U.v[i];
+                }
+            }
+            const double te = traj_err(got.x, xref, c.x0);
+            CHECK(te < 1e-3, "[%s] dion3 MoE stack traj err %.3g vs double reference", be_name, te);
+            // Idle expert 1 untouched
+            double drift = 0.0;
+            for (int64_t i = 0; i < mat; ++i) drift = std::max(drift, std::fabs((double) got.x[mat + i] - (double) c.x0[mat + i]));
+            CHECK(drift < 1e-7, "[%s] dion3 idle expert drifted by %.3g", be_name, drift);
+            // Active expert 0 Q_basis has orthonormal columns (||Q^T Q - I_r||_F small)
+            double q_err = 0.0;
+            for (int64_t a = 0; a < r; ++a) {
+                for (int64_t b = 0; b < r; ++b) {
+                    double dot = 0.0;
+                    for (int64_t col = 0; col < C; ++col) dot += (double) got.stf[1][col * r + a] * (double) got.stf[1][col * r + b];
+                    const double d = dot - (a == b ? 1.0 : 0.0);
+                    q_err += d * d;
+                }
+            }
+            CHECK(std::sqrt(q_err) < 0.35, "[%s] dion3 right basis Q not orthonormal (||Q^T Q - I||_F = %.4f)", be_name, std::sqrt(q_err));
+            if (ggml_backend_is_cpu(be)) {
+                op_case c1 = c, c4 = c; c1.n_threads = 1; c4.n_threads = 4; c1.ptype = c4.ptype = GGML_TYPE_BF16;
+                op_out a = run_op(be, c1), b = run_op(be, c4);
+                CHECK(a.x == b.x, "[%s] dion3: 1 vs 4 threads differ", be_name);
+            }
+        }
+    }
+
+    // 10d. MARS-M: double-precision oracle + variance-reduction on oscillating gradients
+    {
+        op_case c; c.rule = GGML_OPT_STEP_RULE_MARS_M; c.steps = 5; c.ne[0] = 8; c.ne[1] = 1; c.ne[2] = 1; c.ne[3] = 1;
+        c.x0 = { 1.0f, -0.5f, 0.25f, 2.0f, -1.5f, 0.4f, 0.75f, -0.25f };
+        c.gseq = {
+            {  1.0f, -2.0f,  0.5f,  3.0f, -0.1f,  0.2f,  1.5f, -0.8f },
+            {  0.2f, -1.0f,  0.8f,  1.0f, -0.5f, -0.2f,  0.5f,  0.4f },
+            {  0.9f, -1.8f,  0.1f,  2.5f,  0.2f,  0.4f,  1.2f, -0.6f },
+            { -0.1f, -0.4f,  0.6f,  0.5f, -0.3f, -0.1f,  0.2f,  0.3f },
+            {  0.7f, -1.2f,  0.3f,  1.8f,  0.1f,  0.3f,  0.9f, -0.4f },
+        };
+        const double lr = 0.05, b1 = 0.95, b2 = 0.99, eps = 1e-8, wd = 0.01, gamma = 0.025;
+        c.pars[GGML_OPT_STEP_PAR_LR] = (float) lr; c.pars[GGML_OPT_STEP_PAR_WD] = (float) wd;
+        c.pars[GGML_OPT_STEP_PAR_BETA1] = (float) b1; c.pars[GGML_OPT_STEP_PAR_BETA2] = (float) b2;
+        c.pars[GGML_OPT_STEP_PAR_EPS] = (float) eps; c.pars[GGML_OPT_STEP_PAR_MARS_GAMMA] = (float) gamma;
+        if (op_supported(be, c)) {
+            op_out got = run_op(be, c);
+            std::vector<double> xr(8), mr(8, 0.0), vr(8, 0.0), gp(8, 0.0);
+            for (int i = 0; i < 8; ++i) xr[i] = c.x0[i];
+            const double vr_coeff = gamma * (b1 / (1.0 - b1));
+            for (int t = 1; t <= 5; ++t) {
+                const double b1h = 1.0 / (1.0 - std::pow(b1, (double) t));
+                const double b2h = 1.0 / (1.0 - std::pow(b2, (double) t));
+                for (int i = 0; i < 8; ++i) {
+                    const double g = c.gseq[t - 1][i];
+                    double ct = g;
+                    if (t > 1) {
+                        const double lim = 4.0 * std::max(std::fabs(g), std::fabs(gp[i])) + 1e-6;
+                        ct = g + std::max(-lim, std::min(lim, vr_coeff * (g - gp[i])));
+                    }
+                    gp[i] = g;
+                    mr[i] = b1 * mr[i] + (1.0 - b1) * ct;
+                    vr[i] = b2 * vr[i] + (1.0 - b2) * ct * ct;
+                    const double u = (mr[i] * b1h) / (std::sqrt(vr[i] * b2h) + eps);
+                    xr[i] = xr[i] * (1.0 - lr * wd) - lr * u;
+                }
+            }
+            double max_d = 0.0;
+            for (int i = 0; i < 8; ++i) max_d = std::max(max_d, std::fabs((double) got.x[i] - xr[i]));
+            CHECK(max_d < 1e-5, "[%s] mars_m oracle mismatch %.3g", be_name, max_d);
+            // Verify MARS-M differs from plain AdamW due to recursive gradient correction
+            op_case ca = c; ca.rule = GGML_OPT_STEP_RULE_ADAMW;
+            op_out oa = run_op(be, ca);
+            double diff = 0.0;
+            for (int i = 0; i < 8; ++i) diff = std::max(diff, (double) std::fabs(got.x[i] - oa.x[i]));
+            CHECK(diff > 1e-3, "[%s] mars_m did not apply recursive variance reduction (diff %.3g vs AdamW)", be_name, diff);
+        }
+    }
+
+    // 10e. Schedule-Free AdamW: exact double oracle for (x, z, y) + eval/train mode round-trip
+    {
+        op_case c; c.rule = GGML_OPT_STEP_RULE_SCHEDULE_FREE; c.steps = 8; c.ne[0] = 8; c.ne[1] = 1; c.ne[2] = 1; c.ne[3] = 1;
+        c.x0 = { 1.0f, -0.5f, 0.25f, 2.0f, -1.5f, 0.4f, 0.75f, -0.25f };
+        c.g  = { 0.8f, -1.2f, 0.3f, 1.5f, -0.9f, 0.6f, -0.4f, 0.7f };
+        c.grad_scale_per_step = 0.9f;
+        const double lr = 0.05, beta = 0.9, b2 = 0.99, eps = 1e-8, wd = 0.01;
+        c.pars[GGML_OPT_STEP_PAR_LR] = (float) lr; c.pars[GGML_OPT_STEP_PAR_WD] = (float) wd;
+        c.pars[GGML_OPT_STEP_PAR_BETA1] = (float) beta; c.pars[GGML_OPT_STEP_PAR_BETA2] = (float) b2;
+        c.pars[GGML_OPT_STEP_PAR_EPS] = (float) eps; c.pars[GGML_OPT_STEP_PAR_SF_BETA] = (float) beta;
+        if (op_supported(be, c)) {
+            op_out got = run_op(be, c);
+            // Explicit (x, z, y) Defazio et al. reference
+            std::vector<double> xr(c.x0.begin(), c.x0.end()), zr(c.x0.begin(), c.x0.end()), yr(c.x0.begin(), c.x0.end()), vr(8, 0.0);
+            for (int t = 1; t <= c.steps; ++t) {
+                const double b2h = 1.0 / (1.0 - std::pow(b2, (double) t));
+                const double ck  = 1.0 / (double) t;
+                for (int i = 0; i < 8; ++i) {
+                    const double g = c.g[i] * std::pow((double) c.grad_scale_per_step, t - 1);
+                    vr[i] = b2 * vr[i] + (1.0 - b2) * g * g;
+                    const double u = g / (std::sqrt(vr[i] * b2h) + eps);
+                    const double step_u = lr * u + lr * wd * yr[i];
+                    zr[i] = zr[i] - step_u;
+                    xr[i] = (1.0 - ck) * xr[i] + ck * zr[i];
+                    yr[i] = (1.0 - beta) * zr[i] + beta * xr[i];
+                }
+            }
+            double max_dy = 0.0, max_dz = 0.0, max_dx = 0.0;
+            for (int i = 0; i < 8; ++i) {
+                max_dy = std::max(max_dy, std::fabs((double) got.x[i] - yr[i]));
+                max_dz = std::max(max_dz, std::fabs((double) got.stf[0][i] - zr[i]));
+                const double x_eval = ((double) got.x[i] - (1.0 - beta) * (double) got.stf[0][i]) / beta;
+                max_dx = std::max(max_dx, std::fabs(x_eval - xr[i]));
+            }
+            CHECK(max_dy < 1e-5, "[%s] schedule_free y oracle mismatch %.3g", be_name, max_dy);
+            CHECK(max_dz < 1e-5, "[%s] schedule_free z oracle mismatch %.3g", be_name, max_dz);
+            CHECK(max_dx < 1e-5, "[%s] schedule_free x_eval oracle mismatch %.3g", be_name, max_dx);
+
+            // Verify in-kernel SF_MODE train->eval (+1) and eval->train (-1) round-trip
+            ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8); ggml_set_param(a);
+            ggml_tensor * g = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+            ggml_tensor * p = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, GGML_OPT_STEP_N_PARS);
+            ggml_tensor * z = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+            ggml_tensor * v = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+            ggml_tensor * out = ggml_opt_step_ex(ctx, a, g, p, nullptr, z, v, nullptr, nullptr, GGML_OPT_STEP_RULE_SCHEDULE_FREE, GGML_OPT_STEP_ROUND_NEAREST, 1, 2, 0, 32);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            ggml_backend_tensor_set(a, got.x.data(), 0, 8 * sizeof(float));
+            ggml_backend_tensor_set(z, got.stf[0].data(), 0, 8 * sizeof(float));
+            ggml_backend_tensor_set(v, got.stf[1].data(), 0, 8 * sizeof(float));
+            std::vector<float> z0(8, 0.0f);
+            ggml_backend_tensor_set(g, z0.data(), 0, 8 * sizeof(float));
+            float pars[GGML_OPT_STEP_N_PARS] = {};
+            pars[GGML_OPT_STEP_PAR_ACTIVE] = 1.0f;
+            pars[GGML_OPT_STEP_PAR_SF_BETA] = (float) beta;
+            pars[GGML_OPT_STEP_PAR_SF_MODE] = 1.0f;
+            ggml_backend_tensor_set(p, pars, 0, sizeof(pars));
+            CHECK(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "sf eval compute");
+            std::vector<float> x_dev(8);
+            ggml_backend_tensor_get(a, x_dev.data(), 0, 8 * sizeof(float));
+            double err_eval = 0.0;
+            for (int i = 0; i < 8; ++i) err_eval = std::max(err_eval, std::fabs((double) x_dev[i] - xr[i]));
+            CHECK(err_eval < 1e-5, "[%s] schedule_free SF_MODE=+1 eval switch error %.3g", be_name, err_eval);
+            pars[GGML_OPT_STEP_PAR_SF_MODE] = -1.0f;
+            ggml_backend_tensor_set(p, pars, 0, sizeof(pars));
+            CHECK(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "sf train compute");
+            std::vector<float> y_dev(8);
+            ggml_backend_tensor_get(a, y_dev.data(), 0, 8 * sizeof(float));
+            double err_back = 0.0;
+            for (int i = 0; i < 8; ++i) err_back = std::max(err_back, std::fabs((double) y_dev[i] - yr[i]));
+            CHECK(err_back < 1e-5, "[%s] schedule_free SF_MODE=-1 train restore error %.3g", be_name, err_back);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
         }
     }
 }
@@ -1091,6 +1546,7 @@ int main() {
         test_matrix_structure(be, name.c_str());
         test_resqadam(be, name.c_str());
         test_adamw4bit_and_cautious(be, name.c_str());
+        test_nextgen_upgrades(be, name.c_str());
         if (be != cpu) test_backend_vs_cpu(be, cpu, name.c_str());
     }
     for (auto & [be, name] : bes) ggml_backend_free(be);

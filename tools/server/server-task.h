@@ -27,6 +27,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_LOAD_LORA,
+    SERVER_TASK_TYPE_SPEC_VERIFY_TREE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -72,8 +73,9 @@ struct task_params {
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
 
-    struct common_params_sampling sampling;
-    struct common_params_speculative speculative;
+    struct common_params_sampling      sampling;
+    struct common_params_speculative   speculative;
+    struct common_params_spec_escalate spec_escalate;
 
     // response formatting
     bool               verbose  = false;
@@ -187,6 +189,15 @@ struct server_task {
     std::string load_lora_path;
     float       load_lora_scale = 1.0f;
 
+    // used by SERVER_TASK_TYPE_SPEC_VERIFY_TREE
+    struct spec_verify_action {
+        std::vector<int32_t> prefix_tokens;
+        std::vector<int32_t> tree_tokens;
+        std::vector<int32_t> tree_parents;
+        int32_t              top_k = 64;
+    };
+    spec_verify_action spec_verify;
+
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
@@ -294,6 +305,9 @@ struct result_timings {
     int32_t draft_n = 0;
     int32_t draft_n_accepted = 0;
     int32_t draft_n_skipped = 0; // tokens generated without drafting (auto-skip)
+
+    // Optional cross-precision speculative escalation telemetry
+    json spec_escalate;
 
     json to_json() const;
 };
@@ -584,6 +598,12 @@ struct server_task_result_load_lora : server_task_result {
     int    adapter_id = -1;
     std::string path;
     float  scale = 1.0f;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_spec_verify_tree : server_task_result {
+    json payload;
 
     virtual json to_json() override;
 };

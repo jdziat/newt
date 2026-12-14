@@ -114,7 +114,6 @@ def compute_expert_act_stats(
 
     gu_stats = []
     dn_stats = [] if gu_local is not None else None
-    d_mid = (gu_local.shape[1] // 2) if gu_local is not None else 0
 
     for le in range(n_loc):
         sel_pos = (le_all == le).nonzero(as_tuple=False).squeeze(-1)
@@ -354,6 +353,113 @@ def factorize_stack_gpu(
 
 
 @torch.no_grad()
+def _build_submoe_bases_local(
+    wf: torch.Tensor,
+    group_ids: torch.Tensor,
+    n_groups: int,
+    als_iters: int = 2,
+) -> torch.Tensor:
+    """Compute sign-aligned, ALS-refined cluster consensus bases `[K, d_out, d_in]` from local experts `wf`."""
+    K = int(n_groups)
+    d_out, d_in = int(wf.shape[1]), int(wf.shape[2])
+    bases = torch.zeros((K, d_out, d_in), dtype=torch.float32, device=wf.device)
+    for c in range(K):
+        members = torch.nonzero(group_ids == c, as_tuple=False).squeeze(-1)
+        if members.numel() == 0:
+            continue
+        wm = wf.index_select(0, members)
+        ref = wm[0]
+        dots = (wm * ref.unsqueeze(0)).sum(dim=(1, 2))
+        sgns = torch.where(dots >= 0.0, 1.0, -1.0).view(-1, 1, 1)
+        b_c = (sgns * wm).mean(dim=0)
+        for _ in range(als_iters):
+            b2 = float((b_c * b_c).sum().item())
+            if b2 <= 1e-24:
+                break
+            a_m = (wm * b_c.unsqueeze(0)).sum(dim=(1, 2)) / b2
+            a2 = float((a_m * a_m).sum().item())
+            if a2 > 1e-24:
+                b_c = (a_m.view(-1, 1, 1) * wm).sum(dim=0) / a2
+        bases[c] = b_c
+    return bases
+
+
+@torch.no_grad()
+def compute_submoe_consensus_ep(
+    w_local: torch.Tensor,
+    n_groups: int,
+    *,
+    iters: int = 20,
+    seed: int = 1337,
+    sketch_r: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute global Sub-MoE K-group cluster consensus bases `[K, d_out, d_in]` and local `group_ids [E_local]`.
+
+    Supports both single-rank (`world == 1`) and multi-rank EP (`world > 1`, `torch.distributed` initialized)
+    by gathering compact two-sided random sketches `[E_local, sketch_r^2]` across EP ranks, running spherical
+    k-means++ identically on rank 0, broadcasting `group_ids`, and all-reducing sign-aligned cluster centroids.
+    """
+    import torch.distributed as dist
+    from submoe import submoe_cluster_experts
+
+    wf = w_local.detach().float()
+    dev = wf.device
+    e_loc, d_out, d_in = wf.shape
+    world = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
+    rank = dist.get_rank() if world > 1 else 0
+    e_total = e_loc * world
+    K = max(1, min(int(n_groups), e_total))
+
+    if world == 1:
+        gids = submoe_cluster_experts(wf, n_groups=K, iters=iters, seed=seed).to(torch.int32)
+        bases = _build_submoe_bases_local(wf, gids, K)
+        return bases, gids
+
+    # Separable two-sided Johnson-Lindenstrauss sketch: [E_local, s1 * s2] (identical seed on all ranks)
+    s1 = min(int(sketch_r), d_out)
+    s2 = min(int(sketch_r), d_in)
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 9973)
+    proj_l = torch.randn((s1, d_out), generator=gen, dtype=torch.float32).to(dev) / float(d_out ** 0.5)
+    proj_r = torch.randn((d_in, s2), generator=gen, dtype=torch.float32).to(dev) / float(d_in ** 0.5)
+    sk_loc = torch.matmul(torch.matmul(proj_l.unsqueeze(0), wf), proj_r.unsqueeze(0)).reshape(e_loc, s1 * s2).contiguous()
+
+    sk_list = [torch.empty_like(sk_loc) for _ in range(world)]
+    dist.all_gather(sk_list, sk_loc)
+    sk_all = torch.cat(sk_list, dim=0)  # [E_total, s1 * s2]
+
+    all_gids = torch.empty((e_total,), dtype=torch.int32, device=dev)
+    if rank == 0:
+        all_gids.copy_(submoe_cluster_experts(sk_all, n_groups=K, iters=iters, seed=seed).to(torch.int32))
+    dist.broadcast(all_gids, src=0)
+
+    # Consistent per-cluster sign reference in sketch space so all EP ranks align orientations identically
+    sk_unit = sk_all / sk_all.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    c_ref = torch.zeros((K, s1 * s2), dtype=torch.float32, device=dev)
+    for c in range(K):
+        m = torch.nonzero(all_gids == c, as_tuple=False).squeeze(-1)
+        if m.numel() > 0:
+            c_ref[c] = sk_unit[m[0]]
+
+    e0 = rank * e_loc
+    gids_loc = all_gids[e0: e0 + e_loc].contiguous()
+    sk_loc_unit = sk_unit[e0: e0 + e_loc]
+    dots = (sk_loc_unit * c_ref.index_select(0, gids_loc.long())).sum(dim=-1)
+    sgns = torch.where(dots >= 0.0, 1.0, -1.0).view(-1, 1, 1)
+
+    bases_sum = torch.zeros((K, d_out, d_in), dtype=torch.float32, device=dev)
+    counts = torch.zeros((K,), dtype=torch.float32, device=dev)
+    for c in range(K):
+        m = torch.nonzero(gids_loc == c, as_tuple=False).squeeze(-1)
+        if m.numel() > 0:
+            bases_sum[c] = (wf.index_select(0, m) * sgns.index_select(0, m)).sum(dim=0)
+            counts[c] = float(m.numel())
+    dist.all_reduce(bases_sum, op=dist.ReduceOp.SUM)
+    dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+    bases = bases_sum / counts.clamp_min(1.0).view(K, 1, 1)
+    return bases.contiguous(), gids_loc
+
+
+@torch.no_grad()
 def factorize_stack_shared_basis_gpu(
     w: torch.Tensor,
     rank: int,
@@ -372,14 +478,22 @@ def factorize_stack_shared_basis_gpu(
     act_alpha: float = 0.5,
     whiten_chol: torch.Tensor | None = None,
     shared_consensus: torch.Tensor | None = None,
+    n_groups: int = 1,
+    shared_group_ids: torch.Tensor | None = None,
+    cluster_iters: int = 20,
+    cluster_seed: int = 1337,
 ) -> dict[str, torch.Tensor]:
-    """Cross-Expert Shared Basis + Expert Residuals (BitsMoE / MoE-SVD) Dual-SVID factorizer.
+    """Cross-Expert Shared Basis (K=1) or Sub-MoE K-Group Clustered Bases (`n_groups > 1`) + Expert Residuals.
 
-    1. Builds a layer-shared consensus matrix `W_bar [d_out, d_in]` across experts (sign-aligned
-       mean across experts, or caller-supplied global `shared_consensus` for multi-rank EP).
-    2. Factors `W_bar` via Dual-SVID at `shared_rank` -> `shared_{u,v,h,g,l}` (stored ONCE per layer).
-    3. Computes optimal closed-form per-expert gate `alpha_e = <W_e, W_shared> / ||W_shared||_F^2`.
-    4. Factors the per-expert residuals `R_e = W_e - alpha_e * W_shared` via `factorize_stack_gpu`.
+    When `n_groups <= 1` (backward-compatible global basis):
+      - Factors 2D consensus `W_bar [d_out, d_in]` -> 2D `shared_u [d_out, r_s]`, `shared_v [d_in, r_s]`,
+        1D `shared_{h,g,l}`, and `shared_alpha [E_local]`.
+    When `n_groups > 1` (Sub-MoE K-group bases):
+      - Partitions experts into `K` functional clusters via `submoe.submoe_cluster_experts` (or uses
+        EP-gathered `shared_consensus [K, d_out, d_in]` + `shared_group_ids [E_local]`).
+      - Factors all `K` bases -> 3D `shared_u [K, d_out, r_s]`, `shared_v [K, d_in, r_s]`,
+        2D `shared_h [K, d_out]`, `shared_g [K, d_in]`, `shared_l [K, r_s]`,
+        `shared_alpha [E_local]` (float32), and `shared_group_ids [E_local]` (int32 in `[0, K)`).
     """
     if shared_rank <= 0:
         return factorize_stack_gpu(
@@ -394,6 +508,79 @@ def factorize_stack_shared_basis_gpu(
         dev = torch.device(device)
 
     wf = w.to(dev, dtype=torch.float32)
+    use_multi_group = (
+        int(n_groups) > 1
+        or (shared_consensus is not None and shared_consensus.ndim == 3)
+        or (shared_group_ids is not None)
+    )
+
+    if use_multi_group:
+        if shared_consensus is not None and shared_consensus.ndim == 3:
+            bases = shared_consensus.to(dev, dtype=torch.float32)
+            K = int(bases.shape[0])
+            if shared_group_ids is not None:
+                group_ids = shared_group_ids.to(dev, dtype=torch.int32).reshape(-1)
+                if group_ids.numel() != wf.shape[0]:
+                    raise ValueError(f"shared_group_ids length {group_ids.numel()} != n_experts {wf.shape[0]}")
+                if int(group_ids.min().item()) < 0 or int(group_ids.max().item()) >= K:
+                    raise ValueError(
+                        f"shared_group_ids values [{int(group_ids.min().item())}, {int(group_ids.max().item())}] "
+                        f"out of range [0, {K})"
+                    )
+            else:
+                b_flat = bases.reshape(K, -1)
+                b_unit = b_flat / b_flat.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                w_flat = wf.reshape(wf.shape[0], -1)
+                sims = (w_flat @ b_unit.t()).abs()
+                group_ids = sims.argmax(dim=-1).to(torch.int32)
+        else:
+            from submoe import submoe_cluster_experts
+
+            if shared_group_ids is not None:
+                group_ids = shared_group_ids.to(dev, dtype=torch.int32).reshape(-1)
+                if group_ids.numel() != wf.shape[0]:
+                    raise ValueError(f"shared_group_ids length {group_ids.numel()} != n_experts {wf.shape[0]}")
+                K = max(1, int(n_groups))
+                g_min = int(group_ids.min().item())
+                g_max = int(group_ids.max().item())
+                if g_min < 0 or g_max >= K:
+                    raise ValueError(
+                        f"shared_group_ids values [{g_min}, {g_max}] out of range [0, {K}) "
+                        "(pass matching n_groups >= max(shared_group_ids) + 1)"
+                    )
+            else:
+                K = max(1, min(int(n_groups), int(wf.shape[0])))
+                group_ids = submoe_cluster_experts(wf, n_groups=K, iters=cluster_iters, seed=cluster_seed).to(dev, torch.int32)
+            bases = _build_submoe_bases_local(wf, group_ids, K)
+
+        sh_r = min(int(shared_rank), int(bases.shape[1]), int(bases.shape[2]))
+        sh_chol = whiten_chol.mean(dim=0) if (whiten_chol is not None and whiten_chol.ndim == 3) else whiten_chol
+        sh_sd = dual_svid_batch_gpu(
+            bases, sh_r, svd_mode=svd_mode, svd_extra=svd_extra, svd_niter=svd_niter,
+            round_f16=round_f16, refine_hg=refine_hg, whiten_chol=sh_chol,
+        )
+        b_hat = dense_from_factors_gpu(sh_sd)  # [K, d_out, d_in]
+        gids_l = group_ids.long()
+        b_norm2 = (b_hat * b_hat).sum(dim=(1, 2)).clamp_min(1e-12)  # [K]
+        b_sel = b_hat.index_select(0, gids_l)  # [E_local, d_out, d_in]
+        alpha = (wf * b_sel).sum(dim=(1, 2)) / b_norm2.index_select(0, gids_l)  # [E_local]
+        rem = wf - alpha.view(-1, 1, 1) * b_sel
+
+        sd = factorize_stack_gpu(
+            rem, rank, residual=residual, device=dev, chunk=chunk, svd_mode=svd_mode,
+            svd_extra=svd_extra, svd_niter=svd_niter, latent_dtype=latent_dtype,
+            round_f16=round_f16, refine_hg=refine_hg, act_rms=act_rms,
+            act_alpha=act_alpha, whiten_chol=whiten_chol,
+        )
+        sd["shared_u"] = sh_sd["u_lat"].to(latent_dtype).cpu().contiguous()
+        sd["shared_v"] = sh_sd["v_lat"].to(latent_dtype).cpu().contiguous()
+        sd["shared_h"] = sh_sd["h"].cpu().contiguous()
+        sd["shared_g"] = sh_sd["g"].cpu().contiguous()
+        sd["shared_l"] = sh_sd["l"].cpu().contiguous()
+        sd["shared_alpha"] = alpha.float().cpu().contiguous()
+        sd["shared_group_ids"] = group_ids.to(torch.int32).cpu().contiguous()
+        return sd
+
     if shared_consensus is not None:
         w_bar = shared_consensus.to(dev, dtype=torch.float32)
     else:

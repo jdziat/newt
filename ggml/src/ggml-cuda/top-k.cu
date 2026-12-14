@@ -9,9 +9,12 @@ using namespace cub;
 #    endif  // CCCL_MAJOR_VERSION >= 3.2
 #endif      // GGML_CUDA_USE_CUB
 
-#ifndef GGML_CUDA_USE_CUB
 // Order-preserving float <-> uint32 mapping for radix selection (same as top-k-mask.cu).
 static __device__ __forceinline__ unsigned int float_to_sortable(float f) {
+    // Map NaN to lowest sortable value (-inf-1 -> 0) so NaNs never hijack top-K slots.
+    if (isnan(f)) {
+        return 0u;
+    }
     unsigned int u = __float_as_uint(f);
     unsigned int mask = (u >> 31) ? 0xFFFFFFFFu : 0x80000000u;
     return u ^ mask;
@@ -25,7 +28,7 @@ static __device__ __forceinline__ float sortable_to_float(unsigned int u) {
 // Radix-selection-based top-k kernel.
 // One block per row. Finds the K-th largest value via 32-pass radix selection
 // (same algorithm as top-k-mask), then gathers indices of the top-K values.
-// Works for any ncols — no CUB or bitonic sort dependency.
+// Works for any ncols — zero scratch allocation, CUDA-graph-safe, no CUB segmented-sort >4K bug.
 static __global__ void k_top_k_radix_f32(
         const float * __restrict__ src,
         int         * __restrict__ dst,
@@ -142,7 +145,6 @@ static __global__ void k_top_k_radix_f32(
         row_dst[j] = -1;
     }
 }
-#endif  // !GGML_CUDA_USE_CUB
 
 #ifdef CUB_TOP_K_AVAILABLE
 
@@ -227,20 +229,22 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         top_k_cub(pool, src0_d + i * ncols, dst_d + i * k, ncols, k, stream);
     }
 #elif defined(GGML_CUDA_USE_CUB)  // CUB_TOP_K_AVAILABLE
-    // Fall back to argsort + copy
+    // Use bitonic sort for small ncols (<= 1024), and zero-scratch radix selection for ncols > 1024.
+    // Avoids CUB DeviceSegmentedSort large-segment (>4096) OOB / 32-bit offset overflow & scratch blowup.
     const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
 
-    ggml_cuda_pool_alloc<int> temp_dst_alloc(pool, (size_t) ncols * (size_t) nrows);
-    int *                     tmp_dst = temp_dst_alloc.get();
-
-    if (ncols > 1024 || (size_t) next_power_of_2((int) ncols) * sizeof(int) > max_shared_mem) {
-        argsort_f32_i32_cuda_cub(pool, src0_d, tmp_dst, ncols, nrows, GGML_SORT_ORDER_DESC, stream);
-    } else {
+    if (ncols <= 1024 && (size_t) next_power_of_2((int) ncols) * sizeof(int) <= max_shared_mem) {
+        ggml_cuda_pool_alloc<int> temp_dst_alloc(pool, (size_t) ncols * (size_t) nrows);
+        int *                     tmp_dst = temp_dst_alloc.get();
         argsort_f32_i32_cuda_bitonic(src0_d, tmp_dst, ncols, nrows, GGML_SORT_ORDER_DESC, stream);
+        CUDA_CHECK(cudaMemcpy2DAsync(dst_d, (size_t) k * sizeof(int), tmp_dst, (size_t) ncols * sizeof(int),
+                                     (size_t) k * sizeof(int), (size_t) nrows,
+                                     cudaMemcpyDeviceToDevice, stream));
+    } else {
+        const int    block_size  = 256;
+        const size_t shared_mem  = block_size * sizeof(int);
+        k_top_k_radix_f32<<<nrows, block_size, shared_mem, stream>>>(src0_d, dst_d, ncols, k);
     }
-    CUDA_CHECK(cudaMemcpy2DAsync(dst_d, (size_t) k * sizeof(int), tmp_dst, (size_t) ncols * sizeof(int),
-                                 (size_t) k * sizeof(int), (size_t) nrows,
-                                 cudaMemcpyDeviceToDevice, stream));
 #else                             // GGML_CUDA_USE_CUB
     if (ncols <= 1024) {
         ggml_cuda_pool_alloc<int> temp_dst_alloc(pool, (size_t) ncols * (size_t) nrows);

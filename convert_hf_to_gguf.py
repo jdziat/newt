@@ -6049,11 +6049,22 @@ class ZayaModel(TextModel):
             return
         # Read tokenizer.json directly (works for ZAYA1.5's GemmaTokenizer and synthetic test vocabs)
         spec = json.loads(tok_json.read_text(encoding="utf-8"))
-        vocab: dict[str, int] = spec["model"]["vocab"]
+        model_spec = spec["model"]
+        raw_vocab = model_spec["vocab"]
         added = {int(t["id"]): t for t in spec.get("added_tokens", [])}
         n_vocab = int(self.hparams["vocab_size"])
-        by_id = {int(i): tok for tok, i in vocab.items()}
+        scores_by_id: dict[int, float] = {}
+        if isinstance(raw_vocab, list):
+            by_id = {i: str(item[0]) for i, item in enumerate(raw_vocab)}
+            scores_by_id = {i: float(item[1]) for i, item in enumerate(raw_vocab)}
+        else:
+            by_id = {int(i): tok for tok, i in raw_vocab.items()}
         by_id.update({int(i): t["content"] for i, t in added.items()})
+        oob = [i for i in by_id if i < 0 or i >= n_vocab]
+        if oob:
+            raise ValueError(
+                f"{tok_json}: {len(oob)} token ids outside [0, {n_vocab}) (first few: {sorted(oob)[:5]})"
+            )
         tokens: list[str] = []
         toktypes: list[int] = []
         for i in range(n_vocab):
@@ -6073,14 +6084,31 @@ class ZayaModel(TextModel):
         is_spm = any(t.startswith("\u2581") for t in tokens[:min(len(tokens), 2048)])
         if is_spm:
             # GemmaTokenizer lists multi-space indentation tokens (`▁▁`, `▁▁▁▁`, ...) in added_tokens;
-            # replace `▁` with ASCII space so llama.cpp SPM decodes indentation cleanly.
+            # keep pure-`▁` pieces as TokenType.NORMAL so llama.cpp/llama SPM decodes `▁` -> ASCII space.
+            raw_merges = model_spec.get("merges") or []
+            if not scores_by_id:
+                merge_scores: dict[str, float] = {}
+                for rank, m in enumerate(raw_merges):
+                    pair = m.split(" ", 1) if isinstance(m, str) else list(m)
+                    if len(pair) == 2:
+                        merged = pair[0] + pair[1]
+                        if merged not in merge_scores:
+                            merge_scores[merged] = -float(rank + 1)
+                base_offset = float(len(raw_merges) + 1)
+                scores = [
+                    merge_scores.get(tok_s, -(base_offset + float(idx_t)))
+                    if ttype == gguf.TokenType.NORMAL else 0.0
+                    for idx_t, (tok_s, ttype) in enumerate(zip(tokens, toktypes))
+                ]
+            else:
+                scores = [scores_by_id.get(i, 0.0) for i in range(n_vocab)]
             for idx_t, (tok_s, ttype) in enumerate(zip(tokens, toktypes)):
                 if ttype == gguf.TokenType.USER_DEFINED and "\u2581" in tok_s:
                     tokens[idx_t] = tok_s.replace("\u2581", " ")
             self.gguf_writer.add_tokenizer_model("llama")
             self.gguf_writer.add_add_space_prefix(False)
             self.gguf_writer.add_token_list(tokens)
-            self.gguf_writer.add_token_scores([0.0] * n_vocab)
+            self.gguf_writer.add_token_scores(scores)
             self.gguf_writer.add_token_types(toktypes)
         else:
             self.gguf_writer.add_tokenizer_model("gpt2")
@@ -13626,6 +13654,352 @@ class DeepseekV4Model(TextModel):
             # block_count stays the MAIN layer count: the stages are blk.<block_count + k> and the DSpark target ids are main layer ids; the main layers are absent
             w.add_bool(self._key(K.DSPARK_ONLY), True)
         w.add_file_type(self.ftype)
+
+
+@ModelBase.register("Inkling2LoopForCausalLM", "Inkling2LoopForConditionalGeneration")
+class Inkling2LoopModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.INKLING2_LOOP
+
+    _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+    _VISION_PREFIXES = (
+        "model.visual.",
+        "model.vision_tower.",
+        "model.proj_in.",
+        "model.proj_out.",
+        "model.multi_modal_projector.",
+        "vision_tower.",
+        "multi_modal_projector.",
+    )
+    _FP32_SUBSTRINGS = (
+        "_sconv.",
+        "_dsconv.",
+        "_res_q.",
+        "_msg_q.",
+        "_scale.",
+        "_rel_proj.",
+        "_sink_proj.",
+        ".loop_",
+        "ffn_gate_inp.",
+        "ffn_exp_probs_b.",
+    )
+
+    def __init__(self, *args, **kwargs):
+        self._msg_q_buf: dict[str, Tensor] = {}
+        self._inkling_n_vocab: int | None = None
+        super().__init__(*args, **kwargs)
+        if self.hparams.get("unpadded_vocab_size"):
+            self._inkling_n_vocab = int(self.hparams["unpadded_vocab_size"])
+            self.hparams["vocab_size"] = self._inkling_n_vocab
+
+    def find_n_blocks(self) -> int:
+        return int(self.hparams.get("text_config", self.hparams)["num_hidden_layers"])
+
+    def _key(self, key: str) -> str:
+        return key.format(arch=self.gguf_writer.arch)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        tok_json = self.dir_model / "tokenizer.json"
+        if tok_json.is_file():
+            try:
+                spec = json.loads(tok_json.read_text(encoding="utf-8")).get("pre_tokenizer") or {}
+                parts = spec.get("pretokenizers") or []
+                for p in parts:
+                    regex = (p.get("pattern") or {}).get("Regex", "")
+                    if r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+" in regex:
+                        return "gpt-4o"
+            except Exception:
+                pass
+        return super().get_vocab_base_pre(tokenizer)
+
+    def set_gguf_parameters(self):
+        h = {**self.hparams, **self.hparams.get("text_config", {})}
+        w = self.gguf_writer
+        K = gguf.Keys.Inkling
+
+        n_layer = self.block_count
+        n_vocab = int(h.get("unpadded_vocab_size") or h["vocab_size"])
+        self._inkling_n_vocab = n_vocab
+        n_ctx = int(h.get("max_position_embeddings") or h.get("model_max_length", 1048576))
+        n_embd = int(h["hidden_size"])
+        n_ff_exp = int(h.get("moe_intermediate_size") or h["intermediate_size"])
+        n_head = int(h["num_attention_heads"])
+        n_head_kv = int(h["num_key_value_heads"])
+        swa_n_head = int(h.get("swa_num_attention_heads", n_head))
+        swa_n_head_kv = int(h.get("swa_num_key_value_heads", n_head_kv))
+        head_dim = int(h.get("head_dim", n_embd // n_head))
+        swa_head_dim = int(h.get("swa_head_dim", head_dim))
+
+        if "layer_types" in h and h["layer_types"]:
+            swa_flags = [1 if lt == "hybrid_sliding" else 0 for lt in h["layer_types"]]
+        elif "local_layer_ids" in h and h["local_layer_ids"] is not None:
+            local_set = set(int(x) for x in h["local_layer_ids"])
+            swa_flags = [1 if i in local_set else 0 for i in range(n_layer)]
+        else:
+            block_sz = int(h.get("n_layers_per_attn_res_block", 6))
+            swa_flags = [0 if ((i + 1) % block_sz == 0) else 1 for i in range(n_layer)]
+
+        loop_cfg = h.get("loop_config") or {}
+        loop_start = int(h.get("loop_layer_index_start", loop_cfg.get("core_start", 0)))
+        loop_end = int(h.get("loop_layer_index_end", loop_cfg.get("core_end", 0)))
+        loop_num_passes = int(h.get("loop_num_passes", loop_cfg.get("num_passes", 1)))
+        loop_gate_rank = int(h.get("loop_gate_rank", loop_cfg.get("gate_rank", 64)))
+        n_per_res_block = int(h.get("n_layers_per_attn_res_block", 6))
+
+        n_expert = int(h.get("n_routed_experts", h.get("num_local_experts", 128)))
+        n_expert_used = int(h.get("num_experts_per_tok", 8))
+        route_scale = float(h.get("route_scale", h.get("routed_scaling_factor", 8.0)))
+        sconv_k = int(h.get("sconv_kernel_size", h.get("conv_kernel_size", 4)))
+        swa_win = int(h.get("sliding_window_size", 1024))
+
+        head_counts = [swa_n_head if f else n_head for f in swa_flags]
+        head_counts_kv = [swa_n_head_kv if f else n_head_kv for f in swa_flags]
+
+        w.add_block_count(n_layer)
+        w.add_context_length(n_ctx)
+        w.add_embedding_length(n_embd)
+        w.add_vocab_size(n_vocab)
+        w.add_head_count(head_counts if len(set(head_counts)) > 1 else head_counts[0])
+        w.add_head_count_kv(head_counts_kv if len(set(head_counts_kv)) > 1 else head_counts_kv[0])
+        w.add_key_length(head_dim)
+        w.add_value_length(head_dim)
+        if swa_head_dim != head_dim:
+            w.add_key_length_swa(swa_head_dim)
+            w.add_value_length_swa(swa_head_dim)
+        w.add_layer_norm_rms_eps(float(h.get("rms_norm_eps", 1e-6)))
+        w.add_sliding_window(swa_win)
+        w.add_shortconv_l_cache(sconv_k)
+
+        w.add_expert_count(n_expert)
+        w.add_expert_used_count(n_expert_used)
+        w.add_expert_feed_forward_length(n_ff_exp)
+        w.add_expert_weights_scale(route_scale)
+        w.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
+        raw_cap = h.get("final_logit_softcapping", 30.0)
+        if raw_cap is not None and float(raw_cap) > 0.0:
+            w.add_final_logit_softcapping(float(raw_cap))
+
+        w.add_uint32(self._key(K.LOOP_START), loop_start)
+        w.add_uint32(self._key(K.LOOP_END), loop_end)
+        w.add_uint32(self._key(K.LOOP_NUM_PASSES), loop_num_passes)
+        w.add_uint32(self._key(K.LOOP_GATE_RANK), loop_gate_rank)
+        w.add_uint32(self._key(K.ATTN_RES_BLOCK_LAYERS), n_per_res_block)
+        w.add_uint32(self._key(K.D_REL), int(h.get("d_rel", 16)))
+        w.add_uint32(self._key(K.REL_EXTENT), int(h.get("rel_extent", 1024)))
+        w.add_float32(self._key(K.QK_L2_CLIP), float(h.get("qk_l2_clip_threshold", 22.627416997969522)))
+        w.add_float32(self._key(K.REL_L2_CLIP), float(h.get("rel_l2_clip_threshold", 8.0)))
+        w.add_float32(self._key(K.LOG_SCALE_ALPHA), float(h.get("log_scaling_alpha", 0.1)))
+        w.add_uint32(self._key(K.LOG_SCALE_N_FLOOR), int(h.get("log_scaling_n_floor", 8192)))
+        w.add_float32(self._key(K.MLP_GATE_SOFTCAP), float(h.get("mlp_gate_softcap", 4.0)))
+        w.add_float32(self._key(K.MLP_UP_SOFTCAP), float(h.get("mlp_up_softcap", 25.0)))
+        w.add_key_value(self._key(K.SWA_LAYERS), swa_flags, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT32)
+        w.add_file_type(self.ftype)
+
+    @classmethod
+    def _dequant_nvfp4(cls, weight_u8: Tensor, scale_f8: Tensor, amax_f32: Tensor, denom_f32: Tensor) -> Tensor:
+        weight_u8 = LazyTorchTensor.to_eager(weight_u8) if isinstance(weight_u8, gguf.LazyBase) else weight_u8
+        scale_f8 = LazyTorchTensor.to_eager(scale_f8) if isinstance(scale_f8, gguf.LazyBase) else scale_f8
+        amax_f32 = LazyTorchTensor.to_eager(amax_f32) if isinstance(amax_f32, gguf.LazyBase) else amax_f32
+        denom_f32 = LazyTorchTensor.to_eager(denom_f32) if isinstance(denom_f32, gguf.LazyBase) else denom_f32
+
+        num_experts, rows, half_cols = weight_u8.shape
+        cols = half_cols * 2
+        if cols % 16 != 0 or tuple(scale_f8.shape) != (num_experts, rows, cols // 16):
+            raise ValueError(
+                f"NVFP4 scale shape {tuple(scale_f8.shape)} does not match expected {(num_experts, rows, cols // 16)}"
+            )
+        e2m1 = torch.tensor(cls._E2M1_VALUES, dtype=torch.float32)
+        byte = torch.arange(256)
+        byte_to_vals = torch.stack((e2m1[byte & 0xF], e2m1[byte >> 4]), dim=-1)
+        expert_factor = (amax_f32.float() / denom_f32.float()).reshape(num_experts)
+
+        out = torch.empty((num_experts, rows, cols), dtype=torch.bfloat16)
+        for start in range(0, num_experts, 16):
+            sl = slice(start, min(start + 16, num_experts))
+            codes = weight_u8[sl].to(torch.uint8).long()
+            bscale = scale_f8[sl].float()
+            vals = byte_to_vals[codes].view(*bscale.shape, 16) * bscale[..., None]
+            vals = vals * expert_factor[sl, None, None, None]
+            out[sl] = vals.reshape(-1, rows, cols).to(torch.bfloat16)
+        return out
+
+    @staticmethod
+    def _dequant_mxfp8(weight_f8: Tensor, scale_u8: Tensor) -> Tensor:
+        weight_f8 = LazyTorchTensor.to_eager(weight_f8) if isinstance(weight_f8, gguf.LazyBase) else weight_f8
+        scale_u8 = LazyTorchTensor.to_eager(scale_u8) if isinstance(scale_u8, gguf.LazyBase) else scale_u8
+
+        num_experts, rows, cols = weight_f8.shape
+        out = torch.empty((num_experts, rows, cols), dtype=torch.bfloat16)
+        for start in range(0, num_experts, 16):
+            sl = slice(start, min(start + 16, num_experts))
+            bscale = scale_u8[sl].float()
+            vals = weight_f8[sl].float().view(*bscale.shape, 32)
+            vals = vals * torch.exp2(bscale - 127.0)[..., None]
+            out[sl] = vals.reshape(-1, rows, cols).to(torch.bfloat16)
+        return out
+
+    def dequant_model(self):
+        # Bit-exact dequantization of ThinkingMachines NVFP4 & MXFP8 MoE expert tensors
+        to_remove: list[str] = []
+        replacements: dict[str, Any] = {}
+        keys = list(self.model_tensors.keys())
+        for name in keys:
+            if (name + "_scale") not in self.model_tensors:
+                continue
+            w_fn = self.model_tensors[name]
+            s_fn = self.model_tensors[name + "_scale"]
+            has_amax = (name + "_amax") in self.model_tensors
+            has_denom = (name + "_outer_scale_denominator") in self.model_tensors
+            if has_amax != has_denom:
+                raise ValueError(f"Incomplete NVFP4 metadata for {name!r}: amax={has_amax}, denom={has_denom}")
+            if has_amax and has_denom:
+                a_fn = self.model_tensors[name + "_amax"]
+                d_fn = self.model_tensors[name + "_outer_scale_denominator"]
+                replacements[name] = (
+                    lambda wf=w_fn, sf=s_fn, af=a_fn, df=d_fn: self._dequant_nvfp4(wf(), sf(), af(), df())
+                )
+                to_remove.extend([name + "_scale", name + "_amax", name + "_outer_scale_denominator"])
+            else:
+                replacements[name] = lambda wf=w_fn, sf=s_fn: self._dequant_mxfp8(wf(), sf())
+                to_remove.append(name + "_scale")
+        for r in to_remove:
+            self.model_tensors.pop(r, None)
+        self.model_tensors.update(replacements)
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        del name, bid, n_dims
+        if any(s in new_name for s in self._FP32_SUBSTRINGS):
+            return gguf.GGMLQuantizationType.F32
+        return False
+
+    @staticmethod
+    def _normalize_inkling_name(name: str) -> str:
+        # Strip multimodal wrapper prefix
+        if name.startswith("model.language_model."):
+            name = "model." + name[len("model.language_model."):]
+        elif name.startswith("language_model.model."):
+            name = "model." + name[len("language_model.model."):]
+        elif name.startswith("language_model."):
+            name = name[len("language_model."):]
+
+        # Raw ThinkingMachines `model.llm.*` -> canonical `model.*` / `lm_head.*`
+        if name == "model.llm.unembed.weight":
+            return "lm_head.weight"
+        if name.startswith("model.llm."):
+            name = "model." + name[len("model.llm."):]
+        if name == "model.embed.weight":
+            return "model.embed_tokens.weight"
+        if name == "model.embed_norm.weight":
+            return "model.embed_tokens.embed_norm.weight"
+        if name == "model.attn_res.output_query":
+            return "model.final_input.weight"
+        if name.startswith("model.attn_res.attn_queries."):
+            idx = int(name.rsplit(".", 1)[1])
+            return f"model.layers.{idx + 1}.attention_input.weight"
+        if name.startswith("model.attn_res.mlp_queries."):
+            idx = int(name.rsplit(".", 1)[1])
+            return f"model.layers.{idx}.mlp_input.weight"
+
+        # Per-layer ThinkingMachines renames
+        name = name.replace(".controllers.attn.", ".q_message_gate.")
+        name = name.replace(".controllers.k.", ".k_message_gate.")
+        name = name.replace(".controllers.v.", ".v_message_gate.")
+        name = name.replace(".controllers.mlp.", ".mlp_message_gate.")
+        name = name.replace("_message_gate.down_weight", "_message_gate.down_proj.weight")
+        name = name.replace("_message_gate.gain_weight", "_message_gate.message_gate_proj.weight")
+        name = name.replace("_message_gate.forget_weight", "_message_gate.forget_gate_proj.weight")
+
+        name = name.replace(".attn.", ".self_attn.")
+        name = name.replace(".self_attn.wq_du.", ".self_attn.q_proj.linear.")
+        name = name.replace(".self_attn.wk_dv.", ".self_attn.k_proj.linear.")
+        name = name.replace(".self_attn.wv_dv.", ".self_attn.v_proj.linear.")
+        name = name.replace(".self_attn.wo_ud.", ".self_attn.o_proj.linear.")
+        name = name.replace(".self_attn.gate_attn.", ".self_attn.o_proj.gate_proj.")
+        name = name.replace(".self_attn.attn_sink_proj.", ".self_attn.sink_proj.")
+        name = name.replace(".self_attn.wr_du.", ".self_attn.relative_position_bias.linear.")
+        name = name.replace(".self_attn.rel_logits_proj.proj", ".self_attn.relative_position_bias.weight")
+        name = name.replace(".self_attn.q_l2_clip.scale", ".self_attn.q_proj.norm.weight")
+        name = name.replace(".self_attn.rel_l2_clip.scale", ".self_attn.relative_position_bias.norm.weight")
+        name = name.replace(".self_attn.k_sconv.weight_proj", ".self_attn.k_proj.sconv.weight_proj.weight")
+        name = name.replace(".self_attn.v_sconv.weight_proj", ".self_attn.v_proj.sconv.weight_proj.weight")
+        name = name.replace(".self_attn.k_sconv.static_w", ".self_attn.k_proj.sconv.static.weight")
+        name = name.replace(".self_attn.v_sconv.static_w", ".self_attn.v_proj.sconv.static.weight")
+        name = name.replace(".self_attn.k_sconv.weight", ".self_attn.k_proj.sconv.conv1d.weight")
+        name = name.replace(".self_attn.v_sconv.weight", ".self_attn.v_proj.sconv.conv1d.weight")
+
+        name = name.replace(".attn_sconv.weight", ".post_attention_convolution.conv1d.weight")
+        name = name.replace(".mlp_sconv.weight", ".post_mlp_convolution.conv1d.weight")
+        name = name.replace(".attn_norm.", ".input_layernorm.")
+        name = name.replace(".mlp_norm.", ".post_attention_layernorm.")
+        name = name.replace(".q_input_norm.", ".q_input_layernorm.")
+        name = name.replace(".k_input_norm.", ".k_input_layernorm.")
+        name = name.replace(".v_input_norm.", ".v_input_layernorm.")
+        name = name.replace(".mlp.gate.bias", ".mlp.gate.e_score_correction.bias")
+
+        # Canonical HF suffix normalization to `.weight` / `.bias`
+        if name.endswith(".query"):
+            name = name[:-len(".query")] + ".weight"
+        elif name.endswith(".scale"):
+            name = name[:-len(".scale")] + ".weight"
+        elif name.endswith(".relative_position_bias.proj"):
+            name = name[:-len(".proj")] + ".weight"
+        elif name.endswith(".static_weight"):
+            name = name[:-len(".static_weight")] + ".static.weight"
+        elif name.endswith(".e_score_correction_bias"):
+            name = name[:-len(".e_score_correction_bias")] + ".e_score_correction.bias"
+        return name
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        del bid
+        if any(name.startswith(p) for p in self._VISION_PREFIXES):
+            return
+
+        # Merge ThinkingMachines split message queries into [n_loop, 4, hidden]
+        if name.endswith(("middle_cycle_cross_pass_queries", "middle_cycle_cross_pass_kv_queries")):
+            key = "kv" if name.endswith("kv_queries") else "qm"
+            self._msg_q_buf[key] = LazyTorchTensor.to_eager(data_torch) if isinstance(data_torch, gguf.LazyBase) else data_torch
+            if "qm" in self._msg_q_buf and "kv" in self._msg_q_buf:
+                qm = self._msg_q_buf.pop("qm").unflatten(0, (-1, 2))
+                kv = self._msg_q_buf.pop("kv").unflatten(0, (-1, 2))
+                merged = torch.cat([qm[:, :1], kv, qm[:, 1:]], dim=1).contiguous()
+                yield self.map_tensor_name("model.message_input.weight"), merged
+            return
+
+        norm_name = self._normalize_inkling_name(name)
+
+        # Unpad embed_tokens and lm_head to unpadded_vocab_size if padded
+        n_vocab = self._inkling_n_vocab or int(self.hparams.get("unpadded_vocab_size") or self.hparams["vocab_size"])
+        if norm_name in ("model.embed_tokens.weight", "lm_head.weight") and data_torch.shape[0] > n_vocab:
+            data_torch = data_torch[:n_vocab].contiguous()
+
+        # MoE experts: handle both raw interleaved `w13_weight` / `w2_weight` and HF `gate_up_proj` / `down_proj`
+        if norm_name.endswith(".mlp.experts.w13_weight"):
+            prefix = norm_name[:-len(".w13_weight")]
+            # ThinkingMachines interleaves [gate_0, up_0, gate_1, up_1, ...] along dim 1
+            gate = data_torch[:, 0::2, :].contiguous()
+            up = data_torch[:, 1::2, :].contiguous()
+            yield self.map_tensor_name(prefix + ".gate_proj.weight"), gate
+            yield self.map_tensor_name(prefix + ".up_proj.weight"), up
+            return
+        if norm_name.endswith(".mlp.experts.gate_up_proj"):
+            prefix = norm_name[:-len(".gate_up_proj")]
+            gate, up = data_torch.chunk(2, dim=1)
+            yield self.map_tensor_name(prefix + ".gate_proj.weight"), gate.contiguous()
+            yield self.map_tensor_name(prefix + ".up_proj.weight"), up.contiguous()
+            return
+        if norm_name.endswith((".mlp.experts.w2_weight", ".mlp.experts.down_proj")):
+            prefix = norm_name.rsplit(".", 1)[0]
+            yield self.map_tensor_name(prefix + ".down_proj.weight"), data_torch
+            return
+
+        # Static depthwise shortconv weights: [C, 1, k] -> [C, k] (GGML shape {k, C})
+        if norm_name.endswith(".conv1d.weight") and data_torch.ndim == 3 and data_torch.shape[1] == 1:
+            data_torch = data_torch.squeeze(1).contiguous()
+
+        # Relative position bias projection: HF [d_rel, rel_ext] -> GGUF [rel_ext, d_rel] (GGML shape {d_rel, rel_ext})
+        if norm_name.endswith(".relative_position_bias.weight"):
+            data_torch = data_torch.T.contiguous()
+
+        yield self.map_tensor_name(norm_name), data_torch
 
 
 ###### CONVERSION LOGIC ######

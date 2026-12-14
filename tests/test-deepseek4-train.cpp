@@ -146,6 +146,8 @@ static ggml_opt_optimizer_params get_pars(void * ud) {
     ggml_opt_optimizer_params r = ggml_opt_get_default_optimizer_params(nullptr);
     r.sgd.alpha = p->lr; r.sgd.wd = p->wd;
     r.adamw.alpha = p->lr; r.adamw.wd = p->wd;
+    r.adamw4bit.alpha = p->lr; r.adamw4bit.wd = p->wd;
+    r.resqadam.alpha = p->lr; r.resqadam.wd = p->wd;
     return r;
 }
 
@@ -953,6 +955,44 @@ static void test_expert_lora_loss_decreases() {
     test_loss_decreases_t("routed experts only", EXPERT_TARGETS, 3);
 }
 
+static void test_cautious_adamw4bit_loss_decreases() {
+    printf("test_cautious_adamw4bit_loss_decreases...\n");
+    llama_model * m = load(path_of);
+    const auto tok = make_tokens(N_TRAIN + 1, (int) m->vocab.n_tokens(), 11);
+    auto run_one = [&](bool cautious, int q8_block, double * out_l0) -> double {
+        llama_adapter_lora * a = make_adapter(m, 4, 0.02f, 11, EXPERT_TARGETS, 3);
+        llama_context * ctx = make_ctx(m);
+        llama_set_adapter_lora(ctx, a, 1.0f);
+        sgd_pars pars = { 2e-2f, 0.0f };
+        llama_opt_params op = opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT);
+        op.cautious = cautious;
+        op.q8_block = q8_block;
+        llama_opt_init(ctx, m, op);
+        ggml_opt_dataset_t ds = make_dataset(tok);
+        double l0 = 0, l = 0;
+        for (int step = 0; step < 12; ++step) {
+            l = train_step(ctx, ds);
+            if (step == 0) l0 = l;
+        }
+        ggml_opt_dataset_free(ds);
+        llama_opt_cleanup(ctx);
+        llama_free(ctx);
+        m->loras.erase(a); delete a;
+        *out_l0 = l0;
+        return l;
+    };
+    double l0_c = 0, l0_p = 0;
+    const double l_cautious = run_one(true,  128, &l0_c);
+    const double l_plain    = run_one(false, 128, &l0_p);
+    printf("  cautious adamw4bit: %.5f -> %.5f   plain adamw4bit: %.5f -> %.5f\n", l0_c, l_cautious, l0_p, l_plain);
+    CHECK(std::isfinite(l_cautious) && std::isfinite(l_plain));
+    CHECK(l_cautious < l0_c * 0.95);
+    CHECK(l_plain    < l0_p * 0.95);
+    CHECK(std::fabs(l_cautious - l_plain) > 1e-2);  // confirms llama_opt_params::cautious reached ggml_opt_params (well above device noise)
+    llama_model_free(m);
+    printf("  PASS\n");
+}
+
 int main() {
     ggml_log_set(quiet_log, nullptr);
     const char * dir = getenv("DSV4_TEST_GGUF");
@@ -973,6 +1013,7 @@ int main() {
     run("eval_pass_changes_nothing", test_eval_changes_nothing);
     run("loss_decreases_20_steps", test_loss_decreases);
     run("expert_lora_loss_decreases", test_expert_lora_loss_decreases);
+    run("cautious_adamw4bit_loss_decreases", test_cautious_adamw4bit_loss_decreases);
     printf("ALL PASS\n");
     return 0;
 }

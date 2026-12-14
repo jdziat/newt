@@ -9,6 +9,13 @@ bool ggml_cuda_tequila_mul_mat_supported(const ggml_tensor * op);
 void ggml_cuda_op_tequila_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_tequila_mul_mat_id_supported(const ggml_tensor * op);
 
+// BITCOS zero-density ternary (~1.48 bpw) linear & MoE expert stack
+void ggml_cuda_op_bitcos_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_bitcos_mul_mat_supported(const ggml_tensor * op);
+
+void ggml_cuda_op_bitcos_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_bitcos_mul_mat_id_supported(const ggml_tensor * op);
+
 // Sparse CSR FP16/F32 super-weight residual linear & MoE expert stack
 void ggml_cuda_op_sparse_csr_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_sparse_csr_mul_mat_supported(const ggml_tensor * op);

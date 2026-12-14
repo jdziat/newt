@@ -1,6 +1,9 @@
 #include "../tools/server/ltx2-asset-store.h"
 #include <iostream>
 #include <cstdlib>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 static void check(bool value, const char * message) {
     if (!value) throw std::runtime_error(message);

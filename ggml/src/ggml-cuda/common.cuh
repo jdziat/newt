@@ -1458,6 +1458,11 @@ struct ggml_backend_cuda_context {
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES] = {nullptr};
     // cuBLAS documents 32 MiB as the workspace size for Hopper and newer.
     static constexpr size_t CUBLAS_WORKSPACE_SIZE = 32 * 1024 * 1024;
+#if defined(GGML_USE_BLASLT)
+    ggml_blaslt_handle_t blaslt_handles[GGML_CUDA_MAX_DEVICES]    = {nullptr};
+    void *               blaslt_workspaces[GGML_CUDA_MAX_DEVICES] = {nullptr};
+    float *              blaslt_d_zeros[GGML_CUDA_MAX_DEVICES]    = {nullptr};
+#endif
 
     int curr_stream_no = 0;
 
@@ -1570,6 +1575,43 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle() {
         return cublas_handle(device);
     }
+
+#if defined(GGML_USE_BLASLT)
+    ggml_blaslt_handle_t blaslt_handle(int dev) {
+        if (blaslt_handles[dev] == nullptr) {
+            ggml_cuda_set_device(dev);
+#if defined(GGML_USE_HIPBLASLT)
+            CUBLAS_CHECK(hipblasLtCreate(&blaslt_handles[dev]));
+#else
+            CUBLAS_CHECK(cublasLtCreate(&blaslt_handles[dev]));
+#endif
+        }
+        if (blaslt_workspaces[dev] == nullptr) {
+            ggml_cuda_set_device(dev);
+            CUDA_CHECK(cudaMalloc(&blaslt_workspaces[dev], CUBLAS_WORKSPACE_SIZE));
+        }
+        if (blaslt_d_zeros[dev] == nullptr) {
+            ggml_cuda_set_device(dev);
+            CUDA_CHECK(cudaMalloc(&blaslt_d_zeros[dev], sizeof(float)));
+            CUDA_CHECK(cudaMemset(blaslt_d_zeros[dev], 0, sizeof(float)));
+        }
+        return blaslt_handles[dev];
+    }
+
+    ggml_blaslt_handle_t blaslt_handle() {
+        return blaslt_handle(device);
+    }
+
+    void * blaslt_workspace(int dev) {
+        (void) blaslt_handle(dev);
+        return blaslt_workspaces[dev];
+    }
+
+    const float * blaslt_d_zero(int dev) {
+        (void) blaslt_handle(dev);
+        return blaslt_d_zeros[dev];
+    }
+#endif
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];

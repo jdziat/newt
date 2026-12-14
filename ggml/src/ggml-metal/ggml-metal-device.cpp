@@ -1886,3 +1886,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_count_equal(ggml
 
     return res;
 }
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_named(ggml_metal_library_t lib, const char * kernel_name) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, kernel_name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, kernel_name, kernel_name, nullptr);
+    }
+
+    return res;
+}

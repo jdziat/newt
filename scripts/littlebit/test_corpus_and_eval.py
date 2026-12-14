@@ -13,6 +13,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_corpus as bc  # noqa: E402
 import eval_coding_suite as ecs  # noqa: E402
+import eval_suite as es  # noqa: E402
 
 
 class TestBuildCorpus(unittest.TestCase):
@@ -83,6 +84,35 @@ class TestEvalCodingSuite(unittest.TestCase):
         self.assertTrue(ok)
         ok2, _ = ecs.validate_tool_json('{"name": "wrong_tool", "arguments": {}}')
         self.assertFalse(ok2)
+
+
+class TestEvalSuiteGates(unittest.TestCase):
+    def test_parse_perplexity_and_bench_json(self):
+        ppl = es.parse_perplexity_output("loading...\nFinal estimate: PPL = 4.1926 +/- 0.0312\n")
+        self.assertAlmostEqual(ppl, 4.1926, places=4)
+        bench_out = (
+            'ggml_cuda_init: found 1 CUDA devices\n'
+            '[{"n_prompt": 512, "n_gen": 0, "avg_ts": 1420.5},'
+            ' {"n_prompt": 2048, "n_gen": 0, "avg_ts": 1280.1},'
+            ' {"n_prompt": 0, "n_gen": 128, "avg_ts": 84.3}]\n'
+        )
+        parsed = es.parse_bench_json(bench_out)
+        self.assertAlmostEqual(parsed["pp512"], 1420.5)
+        self.assertAlmostEqual(parsed["pp2048"], 1280.1)
+        self.assertAlmostEqual(parsed["tg128"], 84.3)
+
+    def test_evaluate_gates_verdict(self):
+        ok = es.evaluate_gates(
+            parity={"passed": True, "mxint_delta": 0.0002},
+            speed={"passed": True},
+            capability={"passed": True, "pass1": 5},
+        )
+        self.assertTrue(ok["passed"])
+        fail = es.evaluate_gates(
+            parity={"passed": False, "mxint_delta": 0.05},
+            speed={"passed": True},
+        )
+        self.assertFalse(fail["passed"])
 
 
 if __name__ == "__main__":

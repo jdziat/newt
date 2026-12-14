@@ -645,7 +645,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                 // the *_BACK norm / softmax kernels read their second operand (the forward output / input) AFTER they started writing dst, row by row
                 // (SOFT_MAX_BACK: dx = dy copied into dst, then multiplied by y), so dst may alias src[0] but never src[1]. Aliasing it silently corrupts the
                 // gradient whenever src[0] cannot be reused (e.g. it is a view) and src[1] is the last use of its buffer (tests/test-moe-router-grad.cpp).
-                if (i > 0 && (node->op == GGML_OP_SOFT_MAX_BACK || node->op == GGML_OP_RMS_NORM_BACK || node->op == GGML_OP_L2_NORM_BACK)) {
+                if (i > 0 && (node->op == GGML_OP_SOFT_MAX_BACK || node->op == GGML_OP_RMS_NORM_BACK || node->op == GGML_OP_NORM_BACK || node->op == GGML_OP_L2_NORM_BACK)) {
                     continue;
                 }
 

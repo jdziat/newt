@@ -313,6 +313,41 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     return d * sumi;
 }
 
+#define VDR_NVFP4_Q8_1_MMVQ 2
+#define VDR_NVFP4_Q8_1_MMQ  8
+
+static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
+
+    // block_nvfp4 holds 64 elements = 4 sub-blocks of 16 elements with consecutive-pair nibble packing:
+    //   qs[sub*8 + j] = elem[sub*16 + 2*j] | (elem[sub*16 + 2*j + 1] << 4)
+    // QI_NVFP4 = 8 ints (32 bytes), VDR = 2 ints => 4 threads per block_nvfp4:
+    //   iqs in {0, 2, 4, 6} -> sub = iqs / 2 in {0, 1, 2, 3}.
+    // Each block_nvfp4 aligns with 2 consecutive block_q8_1 structs (QK_NVFP4 / QK8_1 = 2).
+    const int sub = iqs >> 1;
+    const block_q8_1 * bq8 = bq8_1 + (sub >> 1);
+    const int * q8 = (const int *) bq8->qs + ((sub & 1) << 2);
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_NVFP4_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b4(bq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+
+        const int v0 = __byte_perm(v.x, v.y, 0x5140);
+        const int v1 = __byte_perm(v.x, v.y, 0x7362);
+
+        sumi = ggml_cuda_dp4a(v0, q8[2*l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v1, q8[2*l + 1], sumi);
+    }
+
+    // kvalues_mxfp4[i] = 2 * kvalues_nvfp4[i], so scale by 0.5f.
+    const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[sub]) * 0.5f * __low2float(bq8->ds);
+    return d * sumi;
+}
+
 #define VDR_TQ4_0_Q8_1_MMVQ 2
 #define VDR_TQ4_0_Q8_1_MMQ  4
 

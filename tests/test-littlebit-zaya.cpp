@@ -1,8 +1,8 @@
-// ZAYA1.5 (`zaya`) + LittleBit/Tequila GGUF end-to-end C++ verification harness:
+// ZAYA1.5 (`zaya`) + LittleBit GGUF end-to-end C++ verification harness:
 //   Usage: test-littlebit-zaya <model.gguf> <out_prefill.bin> <out_decode.bin> <tok0> <tok1> ...
-// Loads a `zaya` GGUF (dense, LittleBit Sub-MoE, or Tequila TQ1_58 + Super-Expert + KBVQ),
-// runs BOTH full-sequence prefill AND token-by-token cached decode (verifying exact CCA
-// conv_state & delayed-V recurrent cache parity!), and dumps FP32 [T, V] logits.
+// Loads a `zaya` GGUF (dense OR LittleBit), runs BOTH full-sequence prefill AND token-by-token
+// cached decode (verifying exact CCA conv_state & delayed-V recurrent cache parity!), and dumps
+// FP32 [T, V] logits for direct parity checks against PyTorch `ZayaForCausalLM`.
 #include "llama.h"
 #include "llama-arch.h"
 #include "llama-model.h"
@@ -41,10 +41,10 @@ static std::vector<float> run_zaya(llama_model * model, const std::vector<llama_
     auto run_chunk = [&](int first, int n) {
         std::vector<llama_token>   tok(n);
         std::vector<llama_pos>     pos(n);
-        std::vector<int32_t>       ns(n, 1);
+        std::vector<int32_t>            ns(n, 1);
         std::vector<llama_seq_id>  seq(n, 0);
         std::vector<llama_seq_id *> sp(n);
-        std::vector<int8_t>        lg(n, 1);
+        std::vector<int8_t>             lg(n, 1);
         for (int i = 0; i < n; ++i) {
             tok[i] = toks[first + i];
             pos[i] = first + i;
