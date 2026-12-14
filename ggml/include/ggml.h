@@ -618,6 +618,11 @@ extern "C" {
         GGML_OP_LITTLEBIT_MUL_MAT, // LittleBit factored 1-bit linear Y = X W^T, W = diag(h) U diag(l) V^T diag(g), see ggml_littlebit_mul_mat
         GGML_OP_LITTLEBIT_MUL_MAT_ID, // the same with one factor set per expert, selected by ids (like MUL_MAT_ID), see ggml_littlebit_mul_mat_id
         GGML_OP_OPT_STEP_EX, // extended optimizer step (Lion, Adafactor, 8-bit AdamW, SGD momentum, AdamW) on F32 / BF16 / F16 parameters with stochastic rounding, see ggml_opt_step_ex
+        GGML_OP_TEQUILA_MUL_MAT,       // Tequila 1.58-bit packed 5-trit/byte ternary linear Y = (alpha * W_tern) X + bias, see ggml_tequila_mul_mat
+        GGML_OP_TEQUILA_MUL_MAT_ID,    // Tequila 1.58-bit expert stack (MoE), selected per (slot, token) by ids, see ggml_tequila_mul_mat_id
+        GGML_OP_SPARSE_CSR_MUL_MAT,    // Sparse CSR FP16/F32 super-weight residual Y = W_csr X, see ggml_sparse_csr_mul_mat
+        GGML_OP_SPARSE_CSR_MUL_MAT_ID, // Sparse CSR FP16/F32 super-weight residual per expert (MoE), see ggml_sparse_csr_mul_mat_id
+        GGML_OP_SUPER_EXPERT_ROUTE,    // Super-Expert routing: maps routed expert ids to se_slot_ids (I32) or se_mask (F32), see ggml_super_expert_route_{ids,mask}
 
         GGML_OP_COUNT,
     };
@@ -1135,6 +1140,84 @@ extern "C" {
             struct ggml_tensor  * hr,
             struct ggml_tensor  * gr,
             struct ggml_tensor  * lr);
+
+    // Tequila 1.58-bit (TQ1_58) ternary linear: packed 5-trit-per-byte I8 stream (base-3 encoding
+    // byte = sum_{m=0..4} (t_m + 1) * 3^m in [0, 242], t_m in {-1, 0, +1}).
+    //   packed: I8 [ceil(d_in/5), d_out]
+    //   scales: F16 or F32 [d_out] (per-row) or [1] (per-tensor)
+    //   bias:   optional (NULL allowed), F32 or F16 [d_out]
+    //   x:      F32 [d_in, n_tok]
+    //   d_in:   exact input feature dimension (stored in op_params[0])
+    // result F32 [d_out, n_tok].
+    GGML_API struct ggml_tensor * ggml_tequila_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * x,
+            int64_t               d_in);
+
+    // Tequila 1.58-bit (TQ1_58) expert stack (MoE):
+    //   packed: I8 [ceil(d_in/5), d_out, n_expert]
+    //   scales: F16 or F32 [d_out, n_expert] or [1, n_expert]
+    //   bias:   optional (NULL allowed), F32 or F16 [d_out, n_expert]
+    //   x:      F32 [d_in, n_x, n_tok]   ids: I32 [n_used, n_tok]   (n_used % n_x == 0)
+    //   d_in:   exact input feature dimension (stored in op_params[0])
+    // result F32 [d_out, n_used, n_tok].
+    GGML_API struct ggml_tensor * ggml_tequila_mul_mat_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            int64_t               d_in);
+
+    // Sparse CSR residual linear (SpQR / Apple Super Weights):
+    //   y[r, t] = sum_{p = row_ptr[r] .. row_ptr[r+1]-1} val[p] * x[col_idx[p], t]
+    //   row_ptr: I32 [d_out + 1]
+    //   col_idx: I32 [nnz]
+    //   val:     F16 or F32 [nnz]
+    //   x:       F32 [d_in, n_tok]
+    // result F32 [d_out, n_tok].
+    GGML_API struct ggml_tensor * ggml_sparse_csr_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * row_ptr,
+            struct ggml_tensor  * col_idx,
+            struct ggml_tensor  * val,
+            struct ggml_tensor  * x,
+            int64_t               d_out);
+
+    // Sparse CSR residual expert stack (MoE):
+    //   For pair (slot, tok) with e = ids[slot, tok], reads global rows [e * d_out .. (e + 1) * d_out).
+    //   row_ptr: I32 [d_out * n_expert + 1] (cumulative across all experts)
+    //   col_idx: I32 [total_nnz]
+    //   val:     F16 or F32 [total_nnz]
+    //   x:       F32 [d_in, n_x, n_tok]   ids: I32 [n_used, n_tok]   (n_used % n_x == 0)
+    // result F32 [d_out, n_used, n_tok].
+    GGML_API struct ggml_tensor * ggml_sparse_csr_mul_mat_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * row_ptr,
+            struct ggml_tensor  * col_idx,
+            struct ggml_tensor  * val,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            int64_t               d_out);
+
+    // Super-Expert routing helpers (CUDA-graph safe, zero host-device sync):
+    //   ids:    I32 [n_used, n_tok]
+    //   se_ids: I32 [n_se] (expert IDs routed to high-precision dense se_weights)
+    // ggml_super_expert_route_ids  -> I32 [n_used, n_tok]: index k in [0, n_se) where se_ids[k] == ids[s, t], or -1 (skipped) if not in se_ids
+    // ggml_super_expert_route_mask -> F32 [1, n_used, n_tok]: 1.0f if ids[s, t] in se_ids, else 0.0f
+    GGML_API struct ggml_tensor * ggml_super_expert_route_ids(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * se_ids);
+
+    GGML_API struct ggml_tensor * ggml_super_expert_route_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * se_ids);
 
     // dst[i0, i1, i2] = a[i0, i1, i2] + b[i0, ids[i1, i2]]
     GGML_API struct ggml_tensor * ggml_add_id(

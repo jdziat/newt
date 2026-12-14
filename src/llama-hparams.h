@@ -248,6 +248,14 @@ struct llama_hparams {
     uint32_t n_altup      = 4; // altup_num_inputs
     uint32_t i_altup_act  = 0; // altup_active_idx
     uint32_t laurel_rank  = 64;
+
+    // ZAYA1.5 CCA + EDA Router + Self-Speculative Diffusion
+    uint32_t zaya_cca_time0         = 0;
+    uint32_t zaya_cca_time1         = 0;
+    uint32_t zaya_router_hidden     = 0;
+    uint32_t zaya_diff_block_size   = 0;
+    uint32_t zaya_diff_markov_rank  = 0;
+    uint32_t zaya_diff_mask_token   = 0;
     uint32_t n_embd_altup = 256;
 
     // needed for sentence-transformers dense layers

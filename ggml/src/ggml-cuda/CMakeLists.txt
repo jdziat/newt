@@ -99,9 +99,14 @@ if (CUDAToolkit_FOUND)
     message(STATUS "Using CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} CMAKE_CUDA_ARCHITECTURES_NATIVE=${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
 
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
-    list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
+    list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tequila.cuh")
+    list(REMOVE_DUPLICATES GGML_HEADERS_CUDA)
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    list(APPEND GGML_SOURCES_CUDA
+        "${CMAKE_CURRENT_SOURCE_DIR}/tequila.cu")
+    list(REMOVE_DUPLICATES GGML_SOURCES_CUDA)
     file(GLOB   SRCS "template-instances/fattn-tile*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/fattn-mma*.cu")

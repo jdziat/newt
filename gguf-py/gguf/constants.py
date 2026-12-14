@@ -611,6 +611,7 @@ class MODEL_ARCH(IntEnum):
     GLM_DSA          = auto()
     DEEPSEEK4        = auto()
     QWEN4EXP         = auto()
+    ZAYA             = auto()
 
 
 class VISION_PROJECTOR_TYPE(IntEnum):
@@ -1014,6 +1015,32 @@ class MODEL_TENSOR(IntEnum):
     A_ENC_CONV_NORM        = auto() # SSM conv
     A_ENC_CONV_PW1         = auto()
     A_ENC_CONV_PW2         = auto()
+    # ZAYA1.5
+    ZAYA_IN_SCALE          = auto()
+    ZAYA_IN_BIAS           = auto()
+    ZAYA_ATTN_CONV_DW      = auto()
+    ZAYA_ATTN_CONV_GRP     = auto()
+    ZAYA_ATTN_V_CUR        = auto()
+    ZAYA_ATTN_V_DEL        = auto()
+    ZAYA_ATTN_QK_TEMP      = auto()
+    ZAYA_ATTN_RES_H_SCALE  = auto()
+    ZAYA_ATTN_RES_H_BIAS   = auto()
+    ZAYA_ATTN_RES_R_SCALE  = auto()
+    ZAYA_ATTN_RES_R_BIAS   = auto()
+    ZAYA_FFN_RES_H_SCALE   = auto()
+    ZAYA_FFN_RES_H_BIAS    = auto()
+    ZAYA_FFN_RES_R_SCALE   = auto()
+    ZAYA_FFN_RES_R_BIAS    = auto()
+    ZAYA_GATE_DOWN         = auto()
+    ZAYA_GATE_EDA_SCALE    = auto()
+    ZAYA_GATE_MLP_NORM     = auto()
+    ZAYA_GATE_MLP_FC1      = auto()
+    ZAYA_GATE_MLP_FC2      = auto()
+    ZAYA_GATE_MLP_OUT      = auto()
+    ZAYA_GATE_BAL_BIAS     = auto()
+    ZAYA_DIFF_OUTPUT       = auto()
+    ZAYA_DIFF_MARKOV_W1    = auto()
+    ZAYA_DIFF_MARKOV_W2    = auto()
 
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
@@ -1140,6 +1167,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.GLM_DSA:          "glm-dsa",
     MODEL_ARCH.DEEPSEEK4:        "deepseek4",
     MODEL_ARCH.QWEN4EXP:         "qwen4exp",
+    MODEL_ARCH.ZAYA:             "zaya",
 }
 
 VISION_PROJECTOR_TYPE_NAMES: dict[VISION_PROJECTOR_TYPE, str] = {
@@ -1540,6 +1568,32 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.NEXTN_HNORM:               "blk.{bid}.nextn.hnorm",
     MODEL_TENSOR.NEXTN_SHARED_HEAD_HEAD:    "blk.{bid}.nextn.shared_head_head",
     MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM:    "blk.{bid}.nextn.shared_head_norm",
+    # ZAYA1.5
+    MODEL_TENSOR.ZAYA_IN_SCALE:             "in_scale",
+    MODEL_TENSOR.ZAYA_IN_BIAS:              "in_bias",
+    MODEL_TENSOR.ZAYA_ATTN_CONV_DW:         "blk.{bid}.attn_conv_dw",
+    MODEL_TENSOR.ZAYA_ATTN_CONV_GRP:        "blk.{bid}.attn_conv_grp",
+    MODEL_TENSOR.ZAYA_ATTN_V_CUR:           "blk.{bid}.attn_v_cur",
+    MODEL_TENSOR.ZAYA_ATTN_V_DEL:           "blk.{bid}.attn_v_del",
+    MODEL_TENSOR.ZAYA_ATTN_QK_TEMP:         "blk.{bid}.attn_qk_temp",
+    MODEL_TENSOR.ZAYA_ATTN_RES_H_SCALE:     "blk.{bid}.attn_res_h_scale",
+    MODEL_TENSOR.ZAYA_ATTN_RES_H_BIAS:      "blk.{bid}.attn_res_h_bias",
+    MODEL_TENSOR.ZAYA_ATTN_RES_R_SCALE:     "blk.{bid}.attn_res_r_scale",
+    MODEL_TENSOR.ZAYA_ATTN_RES_R_BIAS:      "blk.{bid}.attn_res_r_bias",
+    MODEL_TENSOR.ZAYA_FFN_RES_H_SCALE:      "blk.{bid}.ffn_res_h_scale",
+    MODEL_TENSOR.ZAYA_FFN_RES_H_BIAS:       "blk.{bid}.ffn_res_h_bias",
+    MODEL_TENSOR.ZAYA_FFN_RES_R_SCALE:      "blk.{bid}.ffn_res_r_scale",
+    MODEL_TENSOR.ZAYA_FFN_RES_R_BIAS:       "blk.{bid}.ffn_res_r_bias",
+    MODEL_TENSOR.ZAYA_GATE_DOWN:            "blk.{bid}.ffn_gate_down",
+    MODEL_TENSOR.ZAYA_GATE_EDA_SCALE:       "blk.{bid}.ffn_gate_eda_scale",
+    MODEL_TENSOR.ZAYA_GATE_MLP_NORM:        "blk.{bid}.ffn_gate_mlp_norm",
+    MODEL_TENSOR.ZAYA_GATE_MLP_FC1:         "blk.{bid}.ffn_gate_mlp_fc1",
+    MODEL_TENSOR.ZAYA_GATE_MLP_FC2:         "blk.{bid}.ffn_gate_mlp_fc2",
+    MODEL_TENSOR.ZAYA_GATE_MLP_OUT:         "blk.{bid}.ffn_gate_mlp_out",
+    MODEL_TENSOR.ZAYA_GATE_BAL_BIAS:        "blk.{bid}.ffn_gate_bal_bias",
+    MODEL_TENSOR.ZAYA_DIFF_OUTPUT:          "diff_output",
+    MODEL_TENSOR.ZAYA_DIFF_MARKOV_W1:       "diff_markov_w1",
+    MODEL_TENSOR.ZAYA_DIFF_MARKOV_W2:       "diff_markov_w2",
 }
 
 MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
@@ -3991,6 +4045,44 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_GATE_SHEXP,
         MODEL_TENSOR.FFN_DOWN_SHEXP,
         MODEL_TENSOR.FFN_UP_SHEXP,
+    ],
+    MODEL_ARCH.ZAYA: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ZAYA_IN_SCALE,
+        MODEL_TENSOR.ZAYA_IN_BIAS,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ZAYA_ATTN_CONV_DW,
+        MODEL_TENSOR.ZAYA_ATTN_CONV_GRP,
+        MODEL_TENSOR.ZAYA_ATTN_V_CUR,
+        MODEL_TENSOR.ZAYA_ATTN_V_DEL,
+        MODEL_TENSOR.ZAYA_ATTN_QK_TEMP,
+        MODEL_TENSOR.ZAYA_ATTN_RES_H_SCALE,
+        MODEL_TENSOR.ZAYA_ATTN_RES_H_BIAS,
+        MODEL_TENSOR.ZAYA_ATTN_RES_R_SCALE,
+        MODEL_TENSOR.ZAYA_ATTN_RES_R_BIAS,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.ZAYA_FFN_RES_H_SCALE,
+        MODEL_TENSOR.ZAYA_FFN_RES_H_BIAS,
+        MODEL_TENSOR.ZAYA_FFN_RES_R_SCALE,
+        MODEL_TENSOR.ZAYA_FFN_RES_R_BIAS,
+        MODEL_TENSOR.ZAYA_GATE_DOWN,
+        MODEL_TENSOR.ZAYA_GATE_EDA_SCALE,
+        MODEL_TENSOR.ZAYA_GATE_MLP_NORM,
+        MODEL_TENSOR.ZAYA_GATE_MLP_FC1,
+        MODEL_TENSOR.ZAYA_GATE_MLP_FC2,
+        MODEL_TENSOR.ZAYA_GATE_MLP_OUT,
+        MODEL_TENSOR.ZAYA_GATE_BAL_BIAS,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.ZAYA_DIFF_OUTPUT,
+        MODEL_TENSOR.ZAYA_DIFF_MARKOV_W1,
+        MODEL_TENSOR.ZAYA_DIFF_MARKOV_W2,
     ],
     MODEL_ARCH.GLM_DSA: [
         MODEL_TENSOR.TOKEN_EMBD,

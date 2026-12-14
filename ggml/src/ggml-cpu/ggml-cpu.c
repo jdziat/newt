@@ -2016,6 +2016,26 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_littlebit_mul_mat_id(params, tensor);
             } break;
+        case GGML_OP_TEQUILA_MUL_MAT:
+            {
+                ggml_compute_forward_tequila_mul_mat(params, tensor);
+            } break;
+        case GGML_OP_TEQUILA_MUL_MAT_ID:
+            {
+                ggml_compute_forward_tequila_mul_mat_id(params, tensor);
+            } break;
+        case GGML_OP_SPARSE_CSR_MUL_MAT:
+            {
+                ggml_compute_forward_sparse_csr_mul_mat(params, tensor);
+            } break;
+        case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
+            {
+                ggml_compute_forward_sparse_csr_mul_mat_id(params, tensor);
+            } break;
+        case GGML_OP_SUPER_EXPERT_ROUTE:
+            {
+                ggml_compute_forward_super_expert_route(params, tensor);
+            } break;
         case GGML_OP_SET:
             {
                 ggml_compute_forward_set(params, tensor);
@@ -2615,6 +2635,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_TOPK:
         case GGML_OP_LITTLEBIT_MUL_MAT:
         case GGML_OP_LITTLEBIT_MUL_MAT_ID:
+        case GGML_OP_TEQUILA_MUL_MAT:
+        case GGML_OP_TEQUILA_MUL_MAT_ID:
+        case GGML_OP_SPARSE_CSR_MUL_MAT:
+        case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
+        case GGML_OP_SUPER_EXPERT_ROUTE:
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
@@ -3202,6 +3227,11 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_DSV4_MOE_WSUM:
                 case GGML_OP_DSV4_IDX_SCORE:
                 case GGML_OP_DSV4_TOPK:
+                case GGML_OP_TEQUILA_MUL_MAT:
+                case GGML_OP_TEQUILA_MUL_MAT_ID:
+                case GGML_OP_SPARSE_CSR_MUL_MAT:
+                case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
+                case GGML_OP_SUPER_EXPERT_ROUTE:
                     {
                         // no work buffer: the kernels keep their scratch in per-thread std::vectors (ops.cpp) and never touch params->wdata
                         cur = 0;

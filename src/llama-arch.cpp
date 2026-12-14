@@ -131,6 +131,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_DEEPSEEK4,        "deepseek4"        },
     { LLM_ARCH_QWEN4EXP,         "qwen4exp"         },
     { LLM_ARCH_PADDLEOCR,        "paddleocr"        },
+    { LLM_ARCH_ZAYA,             "zaya"             },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 
@@ -462,6 +463,14 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
 
     // Existing text-diffusion parameter
     { LLM_KV_DIFFUSION_SHIFT_LOGITS,                    "diffusion.shift_logits"                    },
+
+    // ZAYA1.5 CCA + EDA Router + Self-Speculative Diffusion parameters
+    { LLM_KV_ZAYA_CCA_TIME0,                            "%s.cca_time0"                              },
+    { LLM_KV_ZAYA_CCA_TIME1,                            "%s.cca_time1"                              },
+    { LLM_KV_ZAYA_ROUTER_HIDDEN_SIZE,                   "%s.router_hidden_size"                     },
+    { LLM_KV_ZAYA_DIFF_BLOCK_SIZE,                      "%s.single_forward.block_size"              },
+    { LLM_KV_ZAYA_DIFF_MARKOV_RANK,                     "%s.single_forward.markov_rank"             },
+    { LLM_KV_ZAYA_DIFF_MASK_TOKEN_ID,                   "%s.single_forward.mask_token_id"           },
 };
 
 static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
@@ -824,6 +833,33 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_DIFFUSION_TEMPORAL_ATTN,                "diffusion.temporal.blk.%d.attn" },
     { LLM_TENSOR_DIFFUSION_TEMPORAL_CONV,                "diffusion.temporal.blk.%d.conv" },
     { LLM_TENSOR_DIFFUSION_TEMPORAL_NORM,                "diffusion.temporal.blk.%d.norm" },
+
+    // ZAYA1.5 CCA + Residual Scaling + Cross-Layer EDA Router + Diffusion Draft Heads
+    { LLM_TENSOR_ZAYA_IN_SCALE,                          "in_scale" },
+    { LLM_TENSOR_ZAYA_IN_BIAS,                           "in_bias" },
+    { LLM_TENSOR_ZAYA_ATTN_CONV_DW,                      "blk.%d.attn_conv_dw" },
+    { LLM_TENSOR_ZAYA_ATTN_CONV_GRP,                     "blk.%d.attn_conv_grp" },
+    { LLM_TENSOR_ZAYA_ATTN_V_CUR,                        "blk.%d.attn_v_cur" },
+    { LLM_TENSOR_ZAYA_ATTN_V_DEL,                        "blk.%d.attn_v_del" },
+    { LLM_TENSOR_ZAYA_ATTN_QK_TEMP,                      "blk.%d.attn_qk_temp" },
+    { LLM_TENSOR_ZAYA_ATTN_RES_H_SCALE,                  "blk.%d.attn_res_h_scale" },
+    { LLM_TENSOR_ZAYA_ATTN_RES_H_BIAS,                   "blk.%d.attn_res_h_bias" },
+    { LLM_TENSOR_ZAYA_ATTN_RES_R_SCALE,                  "blk.%d.attn_res_r_scale" },
+    { LLM_TENSOR_ZAYA_ATTN_RES_R_BIAS,                   "blk.%d.attn_res_r_bias" },
+    { LLM_TENSOR_ZAYA_FFN_RES_H_SCALE,                   "blk.%d.ffn_res_h_scale" },
+    { LLM_TENSOR_ZAYA_FFN_RES_H_BIAS,                    "blk.%d.ffn_res_h_bias" },
+    { LLM_TENSOR_ZAYA_FFN_RES_R_SCALE,                   "blk.%d.ffn_res_r_scale" },
+    { LLM_TENSOR_ZAYA_FFN_RES_R_BIAS,                    "blk.%d.ffn_res_r_bias" },
+    { LLM_TENSOR_ZAYA_GATE_DOWN,                         "blk.%d.ffn_gate_down" },
+    { LLM_TENSOR_ZAYA_GATE_EDA_SCALE,                    "blk.%d.ffn_gate_eda_scale" },
+    { LLM_TENSOR_ZAYA_GATE_MLP_NORM,                     "blk.%d.ffn_gate_mlp_norm" },
+    { LLM_TENSOR_ZAYA_GATE_MLP_FC1,                      "blk.%d.ffn_gate_mlp_fc1" },
+    { LLM_TENSOR_ZAYA_GATE_MLP_FC2,                      "blk.%d.ffn_gate_mlp_fc2" },
+    { LLM_TENSOR_ZAYA_GATE_MLP_OUT,                      "blk.%d.ffn_gate_mlp_out" },
+    { LLM_TENSOR_ZAYA_GATE_BAL_BIAS,                     "blk.%d.ffn_gate_bal_bias" },
+    { LLM_TENSOR_ZAYA_DIFF_OUTPUT,                       "diff_output" },
+    { LLM_TENSOR_ZAYA_DIFF_MARKOV_W1,                    "diff_markov_w1" },
+    { LLM_TENSOR_ZAYA_DIFF_MARKOV_W2,                    "diff_markov_w2" },
 };
 
 static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
@@ -2986,6 +3022,45 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_NEXTN_HC_HEAD_DOWN,
                 LLM_TENSOR_NEXTN_HC_HEAD_UP,
             };
+        case LLM_ARCH_ZAYA:
+            return {
+                LLM_TENSOR_TOKEN_EMBD,
+                LLM_TENSOR_OUTPUT_NORM,
+                LLM_TENSOR_OUTPUT,
+                LLM_TENSOR_ZAYA_IN_SCALE,
+                LLM_TENSOR_ZAYA_IN_BIAS,
+                LLM_TENSOR_ATTN_NORM,
+                LLM_TENSOR_ATTN_Q,
+                LLM_TENSOR_ATTN_K,
+                LLM_TENSOR_ATTN_OUT,
+                LLM_TENSOR_ZAYA_ATTN_CONV_DW,
+                LLM_TENSOR_ZAYA_ATTN_CONV_GRP,
+                LLM_TENSOR_ZAYA_ATTN_V_CUR,
+                LLM_TENSOR_ZAYA_ATTN_V_DEL,
+                LLM_TENSOR_ZAYA_ATTN_QK_TEMP,
+                LLM_TENSOR_ZAYA_ATTN_RES_H_SCALE,
+                LLM_TENSOR_ZAYA_ATTN_RES_H_BIAS,
+                LLM_TENSOR_ZAYA_ATTN_RES_R_SCALE,
+                LLM_TENSOR_ZAYA_ATTN_RES_R_BIAS,
+                LLM_TENSOR_FFN_NORM,
+                LLM_TENSOR_ZAYA_FFN_RES_H_SCALE,
+                LLM_TENSOR_ZAYA_FFN_RES_H_BIAS,
+                LLM_TENSOR_ZAYA_FFN_RES_R_SCALE,
+                LLM_TENSOR_ZAYA_FFN_RES_R_BIAS,
+                LLM_TENSOR_ZAYA_GATE_DOWN,
+                LLM_TENSOR_ZAYA_GATE_EDA_SCALE,
+                LLM_TENSOR_ZAYA_GATE_MLP_NORM,
+                LLM_TENSOR_ZAYA_GATE_MLP_FC1,
+                LLM_TENSOR_ZAYA_GATE_MLP_FC2,
+                LLM_TENSOR_ZAYA_GATE_MLP_OUT,
+                LLM_TENSOR_ZAYA_GATE_BAL_BIAS,
+                LLM_TENSOR_FFN_GATE_EXPS,
+                LLM_TENSOR_FFN_UP_EXPS,
+                LLM_TENSOR_FFN_DOWN_EXPS,
+                LLM_TENSOR_ZAYA_DIFF_OUTPUT,
+                LLM_TENSOR_ZAYA_DIFF_MARKOV_W1,
+                LLM_TENSOR_ZAYA_DIFF_MARKOV_W2,
+            };
         default:
             GGML_ABORT("unknown architecture for tensor mapping");
     }
@@ -3280,6 +3355,31 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_EAGLE3_ATTN_NORM,           {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
     {LLM_TENSOR_EAGLE3_FFN_NORM,            {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
     {LLM_TENSOR_EAGLE3_D2T,                 {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_ZAYA_IN_SCALE,              {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_ZAYA_IN_BIAS,               {LLM_TENSOR_LAYER_INPUT,     GGML_OP_ADD}},
+    {LLM_TENSOR_ZAYA_ATTN_CONV_DW,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_CONV}},
+    {LLM_TENSOR_ZAYA_ATTN_CONV_GRP,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ZAYA_ATTN_V_CUR,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ZAYA_ATTN_V_DEL,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ZAYA_ATTN_QK_TEMP,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ZAYA_ATTN_RES_H_SCALE,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ZAYA_ATTN_RES_H_BIAS,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_ZAYA_ATTN_RES_R_SCALE,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ZAYA_ATTN_RES_R_BIAS,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_ZAYA_FFN_RES_H_SCALE,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ZAYA_FFN_RES_H_BIAS,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_ZAYA_FFN_RES_R_SCALE,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ZAYA_FFN_RES_R_BIAS,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_ZAYA_GATE_DOWN,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ZAYA_GATE_EDA_SCALE,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ZAYA_GATE_MLP_NORM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ZAYA_GATE_MLP_FC1,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ZAYA_GATE_MLP_FC2,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ZAYA_GATE_MLP_OUT,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ZAYA_GATE_BAL_BIAS,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_ZAYA_DIFF_OUTPUT,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ZAYA_DIFF_MARKOV_W1,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_ZAYA_DIFF_MARKOV_W2,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
 };
 
 LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
@@ -3373,6 +3473,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_ZAYA:
             return true;
         default:
             return false;

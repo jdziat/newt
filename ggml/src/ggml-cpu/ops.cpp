@@ -13592,3 +13592,313 @@ void ggml_compute_forward_mul_mat_id_back_x(
         }
     }
 }
+
+namespace {
+
+struct tq158_lut_table {
+    int8_t trits[256][5];
+    tq158_lut_table() {
+        for (int b = 0; b < 256; ++b) {
+            if (b < 243) {
+                int v = b;
+                for (int m = 0; m < 5; ++m) {
+                    trits[b][m] = (int8_t) ((v % 3) - 1);
+                    v /= 3;
+                }
+            } else {
+                for (int m = 0; m < 5; ++m) {
+                    trits[b][m] = 0;
+                }
+            }
+        }
+    }
+};
+
+static const tq158_lut_table g_tq158_lut;
+
+static inline float read_f16_or_f32_elem(const ggml_tensor * t, const char * base, int64_t idx) {
+    GGML_ASSERT(t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32);
+    if (t->type == GGML_TYPE_F16) {
+        return GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) base)[idx]);
+    }
+    return ((const float *) base)[idx];
+}
+
+static inline float tq158_dot_row(const uint8_t * p_row, const float * x_col, int64_t d_in) {
+    const int64_t full_bytes = d_in / 5;
+    const int64_t rem        = d_in - full_bytes * 5;
+    float acc = 0.0f;
+    for (int64_t b = 0; b < full_bytes; ++b) {
+        const int8_t * tr = g_tq158_lut.trits[p_row[b]];
+        const float  * xp = x_col + b * 5;
+        acc += (float) tr[0] * xp[0]
+             + (float) tr[1] * xp[1]
+             + (float) tr[2] * xp[2]
+             + (float) tr[3] * xp[3]
+             + (float) tr[4] * xp[4];
+    }
+    if (rem > 0) {
+        const int8_t * tr = g_tq158_lut.trits[p_row[full_bytes]];
+        const float  * xp = x_col + full_bytes * 5;
+        for (int64_t m = 0; m < rem; ++m) {
+            acc += (float) tr[m] * xp[m];
+        }
+    }
+    return acc;
+}
+
+} // namespace
+
+void ggml_compute_forward_tequila_mul_mat(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * packed = dst->src[0];
+    const ggml_tensor * scales = dst->src[1];
+    const ggml_tensor * x      = dst->src[2];
+    const ggml_tensor * bias   = dst->src[3];
+
+    int32_t d_in_i32 = 0;
+    memcpy(&d_in_i32, dst->op_params, sizeof(d_in_i32));
+    const int64_t d_in   = d_in_i32;
+    const int64_t d_out  = dst->ne[0];
+    const int64_t n_tok  = dst->ne[1];
+    GGML_ASSERT(d_in > 0 && d_out > 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == (d_in + 4) / 5 && packed->ne[1] == d_out && ggml_is_contiguous_rows(packed));
+    GGML_ASSERT((scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32) && (scales->ne[0] == 1 || scales->ne[0] == d_out) && ggml_is_contiguous(scales));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] == n_tok && x->nb[0] == sizeof(float));
+    if (bias) {
+        GGML_ASSERT((bias->type == GGML_TYPE_F16 || bias->type == GGML_TYPE_F32) && bias->ne[0] == d_out && ggml_is_contiguous(bias));
+    }
+    const bool per_row_s = (scales->ne[0] == d_out);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (d_out + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, d_out);
+
+    for (int64_t r = ir0; r < ir1; ++r) {
+        const uint8_t * p_row = (const uint8_t *) ((const char *) packed->data + r * packed->nb[1]);
+        const float scale = read_f16_or_f32_elem(scales, (const char *) scales->data, per_row_s ? r : 0);
+        const float bval  = bias ? read_f16_or_f32_elem(bias, (const char *) bias->data, r) : 0.0f;
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * x_col = (const float *) ((const char *) x->data + t * x->nb[1]);
+            const float dot = tq158_dot_row(p_row, x_col, d_in);
+            ((float *) ((char *) dst->data + t * dst->nb[1]))[r] = scale * dot + bval;
+        }
+    }
+}
+
+void ggml_compute_forward_tequila_mul_mat_id(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * packed = dst->src[0];
+    const ggml_tensor * scales = dst->src[1];
+    const ggml_tensor * x      = dst->src[2];
+    const ggml_tensor * ids    = dst->src[3];
+    const ggml_tensor * bias   = dst->src[4];
+
+    int32_t d_in_i32 = 0;
+    memcpy(&d_in_i32, dst->op_params, sizeof(d_in_i32));
+    const int64_t d_in     = d_in_i32;
+    const int64_t d_out    = dst->ne[0];
+    const int64_t n_used   = dst->ne[1];
+    const int64_t n_tok    = dst->ne[2];
+    const int64_t n_expert = packed->ne[2];
+    const int64_t n_x      = x->ne[1];
+    GGML_ASSERT(d_in > 0 && d_out > 0 && n_x > 0 && n_expert > 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == (d_in + 4) / 5 && packed->ne[1] == d_out && ggml_is_contiguous_rows(packed));
+    GGML_ASSERT((scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32) &&
+                (scales->ne[0] == 1 || scales->ne[0] == d_out) && scales->ne[1] == n_expert && ggml_is_contiguous_rows(scales));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[2] == n_tok && x->nb[0] == sizeof(float));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_used && ids->ne[1] == n_tok);
+    if (bias) {
+        GGML_ASSERT((bias->type == GGML_TYPE_F16 || bias->type == GGML_TYPE_F32) &&
+                    bias->ne[0] == d_out && bias->ne[1] == n_expert && ggml_is_contiguous_rows(bias));
+    }
+    const bool per_row_s   = (scales->ne[0] == d_out);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t total = d_out * n_used * n_tok;
+    const int64_t chunk = (total + nth - 1) / nth;
+    const int64_t w0    = chunk * ith;
+    const int64_t w1    = MIN(w0 + chunk, total);
+
+    for (int64_t w = w0; w < w1; ++w) {
+        const int64_t pair = w / d_out;
+        const int64_t r    = w - pair * d_out;
+        const int64_t s    = pair % n_used;
+        const int64_t t    = pair / n_used;
+        const int32_t e    = *(const int32_t *) ((const char *) ids->data + s * ids->nb[0] + t * ids->nb[1]);
+        GGML_ASSERT(e >= 0 && e < n_expert);
+        const int64_t ix1  = s % n_x;
+        const float   * x_col = (const float   *) ((const char *) x->data + ix1 * x->nb[1] + t * x->nb[2]);
+        const uint8_t * p_row = (const uint8_t *) ((const char *) packed->data + r * packed->nb[1] + (int64_t) e * packed->nb[2]);
+        const char    * s_base = (const char *) scales->data + (int64_t) e * scales->nb[1];
+        const float scale = read_f16_or_f32_elem(scales, s_base, per_row_s ? r : 0);
+        const float bval  = bias
+            ? read_f16_or_f32_elem(bias, (const char *) bias->data + (int64_t) e * bias->nb[1], r)
+            : 0.0f;
+        const float dot = tq158_dot_row(p_row, x_col, d_in);
+        ((float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]))[r] = scale * dot + bval;
+    }
+}
+
+void ggml_compute_forward_sparse_csr_mul_mat(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * row_ptr = dst->src[0];
+    const ggml_tensor * col_idx = dst->src[1];
+    const ggml_tensor * val     = dst->src[2];
+    const ggml_tensor * x       = dst->src[3];
+
+    const int64_t d_out  = dst->ne[0];
+    const int64_t n_tok  = dst->ne[1];
+    const int64_t d_in   = x->ne[0];
+    const int64_t nnz    = col_idx->ne[0];
+    GGML_ASSERT(d_out > 0 && d_in > 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(row_ptr->type == GGML_TYPE_I32 && row_ptr->ne[0] == d_out + 1 && ggml_is_contiguous(row_ptr));
+    GGML_ASSERT(col_idx->type == GGML_TYPE_I32 && ggml_is_contiguous(col_idx));
+    GGML_ASSERT((val->type == GGML_TYPE_F16 || val->type == GGML_TYPE_F32) && val->ne[0] == nnz && ggml_is_contiguous(val));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] == n_tok && x->nb[0] == sizeof(float));
+    const bool    is_f16 = (val->type == GGML_TYPE_F16);
+
+    const int32_t     * rp      = (const int32_t     *) row_ptr->data;
+    const int32_t     * ci      = (const int32_t     *) col_idx->data;
+    const ggml_fp16_t * val_f16 = is_f16 ? (const ggml_fp16_t *) val->data : nullptr;
+    const float       * val_f32 = is_f16 ? nullptr : (const float *) val->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (d_out + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, d_out);
+
+    for (int64_t r = ir0; r < ir1; ++r) {
+        const int32_t p0 = rp[r];
+        const int32_t p1 = rp[r + 1];
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * x_col = (const float *) ((const char *) x->data + t * x->nb[1]);
+            float acc = 0.0f;
+            for (int32_t p = p0; p < p1; ++p) {
+                GGML_ASSERT(p >= 0 && (int64_t) p < nnz);
+                const int32_t c = ci[p];
+                GGML_ASSERT(c >= 0 && (int64_t) c < d_in);
+                const float v = is_f16 ? GGML_CPU_FP16_TO_FP32(val_f16[p]) : val_f32[p];
+                acc += v * x_col[c];
+            }
+            ((float *) ((char *) dst->data + t * dst->nb[1]))[r] = acc;
+        }
+    }
+}
+
+void ggml_compute_forward_sparse_csr_mul_mat_id(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * row_ptr = dst->src[0];
+    const ggml_tensor * col_idx = dst->src[1];
+    const ggml_tensor * val     = dst->src[2];
+    const ggml_tensor * x       = dst->src[3];
+    const ggml_tensor * ids     = dst->src[4];
+
+    const int64_t d_out    = dst->ne[0];
+    const int64_t n_used   = dst->ne[1];
+    const int64_t n_tok    = dst->ne[2];
+    const int64_t d_in     = x->ne[0];
+    const int64_t n_x      = x->ne[1];
+    GGML_ASSERT(d_out > 0 && d_in > 0 && n_x > 0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(row_ptr->type == GGML_TYPE_I32 && row_ptr->ne[0] >= d_out + 1 && (row_ptr->ne[0] - 1) % d_out == 0 && ggml_is_contiguous(row_ptr));
+    GGML_ASSERT(col_idx->type == GGML_TYPE_I32 && ggml_is_contiguous(col_idx));
+    GGML_ASSERT((val->type == GGML_TYPE_F16 || val->type == GGML_TYPE_F32) && val->ne[0] == col_idx->ne[0] && ggml_is_contiguous(val));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[2] == n_tok && x->nb[0] == sizeof(float));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_used && ids->ne[1] == n_tok);
+    const int64_t n_expert = (row_ptr->ne[0] - 1) / d_out;
+    const int64_t nnz      = col_idx->ne[0];
+    const bool    is_f16   = (val->type == GGML_TYPE_F16);
+
+    const int32_t     * rp      = (const int32_t     *) row_ptr->data;
+    const int32_t     * ci      = (const int32_t     *) col_idx->data;
+    const ggml_fp16_t * val_f16 = is_f16 ? (const ggml_fp16_t *) val->data : nullptr;
+    const float       * val_f32 = is_f16 ? nullptr : (const float *) val->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t total = d_out * n_used * n_tok;
+    const int64_t chunk = (total + nth - 1) / nth;
+    const int64_t w0    = chunk * ith;
+    const int64_t w1    = MIN(w0 + chunk, total);
+
+    for (int64_t w = w0; w < w1; ++w) {
+        const int64_t pair = w / d_out;
+        const int64_t r    = w - pair * d_out;
+        const int64_t s    = pair % n_used;
+        const int64_t t    = pair / n_used;
+        const int32_t e    = *(const int32_t *) ((const char *) ids->data + s * ids->nb[0] + t * ids->nb[1]);
+        GGML_ASSERT(e >= 0 && e < n_expert);
+        const int64_t gr   = (int64_t) e * d_out + r;
+        const int32_t p0   = rp[gr];
+        const int32_t p1   = rp[gr + 1];
+        const int64_t ix1  = s % n_x;
+        const float * x_col = (const float *) ((const char *) x->data + ix1 * x->nb[1] + t * x->nb[2]);
+        float acc = 0.0f;
+        for (int32_t p = p0; p < p1; ++p) {
+            GGML_ASSERT(p >= 0 && (int64_t) p < nnz);
+            const int32_t c = ci[p];
+            GGML_ASSERT(c >= 0 && (int64_t) c < d_in);
+            const float v = is_f16 ? GGML_CPU_FP16_TO_FP32(val_f16[p]) : val_f32[p];
+            acc += v * x_col[c];
+        }
+        ((float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]))[r] = acc;
+    }
+}
+
+void ggml_compute_forward_super_expert_route(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * ids    = dst->src[0];
+    const ggml_tensor * se_ids = dst->src[1];
+
+    int32_t mode = 0;
+    memcpy(&mode, dst->op_params, sizeof(mode));
+
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    const int64_t n_se   = se_ids->ne[0];
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && se_ids->type == GGML_TYPE_I32 && ggml_is_contiguous(se_ids));
+    if (mode == 0) {
+        GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->ne[0] == n_used && dst->ne[1] == n_tok);
+    } else {
+        GGML_ASSERT(mode == 1 && dst->type == GGML_TYPE_F32 && dst->ne[0] == 1 && dst->ne[1] == n_used && dst->ne[2] == n_tok);
+    }
+    const int32_t * se_ptr = (const int32_t *) se_ids->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t total = n_used * n_tok;
+    const int64_t chunk = (total + nth - 1) / nth;
+    const int64_t i0    = chunk * ith;
+    const int64_t i1    = MIN(i0 + chunk, total);
+
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t s = idx % n_used;
+        const int64_t t = idx / n_used;
+        const int32_t e = *(const int32_t *) ((const char *) ids->data + s * ids->nb[0] + t * ids->nb[1]);
+        int32_t match = -1;
+        for (int64_t k = 0; k < n_se; ++k) {
+            if (se_ptr[k] == e) {
+                match = (int32_t) k;
+                break;
+            }
+        }
+        if (mode == 0) {
+            *(int32_t *) ((char *) dst->data + s * dst->nb[0] + t * dst->nb[1]) = (match >= 0) ? match : -1;
+        } else {
+            *(float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]) = (match >= 0) ? 1.0f : 0.0f;
+        }
+    }
+}

@@ -548,11 +548,37 @@ struct llama_littlebit_path {
     struct ggml_tensor * l = nullptr; // F16 [r]
 };
 
+// Tequila 1.58-bit (TQ1_58) ternary linear: packed 5-trit-per-byte I8 stream + per-row/per-tensor scale + optional folded deadzone bias.
+struct llama_tequila_linear {
+    struct ggml_tensor * packed = nullptr; // I8 [ceil(d_in/5), d_out] (2D) or [ceil(d_in/5), d_out, n_expert] (3D)
+    struct ggml_tensor * scales = nullptr; // F16/F32 [d_out] or [1] (2D), [d_out, n_expert] or [1, n_expert] (3D)
+    struct ggml_tensor * bias   = nullptr; // optional F32/F16 [d_out] (2D) or [d_out, n_expert] (3D)
+    int64_t              d_in   = 0;       // exact input feature dimension
+};
+
+using llama_tequila_map = std::unordered_map<const struct ggml_tensor *, llama_tequila_linear>;
+
 struct llama_littlebit_linear {
     llama_littlebit_path primary;
     llama_littlebit_path residual; // residual.u == nullptr when the layer has no residual path
-    llama_littlebit_path shared;   // optional cross-expert shared 2D basis (BitsMoE/MoE-SVD; shared.u == nullptr if absent)
-    struct ggml_tensor * shared_alpha = nullptr; // optional per-expert scalar gate [n_expert] for shared basis
+    llama_littlebit_path shared;   // optional cross-expert shared basis (2D single or 3D K-cluster Sub-MoE; shared.u == nullptr if absent)
+    struct ggml_tensor * shared_alpha     = nullptr; // optional per-expert scalar gate [n_expert] for shared basis
+    struct ggml_tensor * shared_group_ids = nullptr; // optional I32 [n_expert] mapping expert id to shared cluster id in [0, K)
+    // Optional KBVQ-MoE channel-wise affine bias correction: F32/F16 [d_out] (2D) or [d_out, n_expert] (3D)
+    struct ggml_tensor * bias             = nullptr;
+    // Optional SpQR / Apple Super-Weights sparse CSR residual:
+    //   2D: row_ptr I32 [d_out + 1], col_idx I32 [nnz], val F16/F32 [nnz]
+    //   3D: row_ptr I32 [d_out * n_expert + 1] (cumulative), col_idx I32 [total_nnz], val F16/F32 [total_nnz]
+    struct ggml_tensor * sparse_row_ptr   = nullptr;
+    struct ggml_tensor * sparse_col_idx   = nullptr;
+    struct ggml_tensor * sparse_val       = nullptr;
+    // Optional intra-layer Super-Expert mixed-precision bypass (3D MoE stacks only):
+    //   se_ids: I32 [n_se] expert IDs in [0, n_expert) overridden with high-precision dense se_weights
+    //   se_weights: high-precision weight tensor [d_in, d_out, n_se] (Q8_0 / Q4_K / F16 / F32 / ...)
+    struct ggml_tensor * se_ids           = nullptr;
+    struct ggml_tensor * se_weights       = nullptr;
+    // Optional Tequila 1.58-bit (TQ1_58) linear (used when primary.u == nullptr)
+    llama_tequila_linear tequila;
     int act_bits = 16;                  // activation precision (GGUF key littlebit.act_bits; 16: none), plain linears only
 };
 
@@ -609,6 +635,9 @@ struct llm_graph_params {
     // base-weight ZeRO stage 3 (full fine-tune): the model whose trainable weight slots are replaced by their gather nodes for the lifetime of the graph context (null = the
     // base weights are read directly). Needs zero3_opt. The model is modified in place and restored by ~llm_graph_context, under one process-wide lock.
     struct llama_model * zero3_base_model = nullptr;
+
+    // Optional standalone Tequila 1.58-bit map (note: the GGUF model loader also registers TQ1_58 layers inside `littlebit`)
+    const llama_tequila_map * tequila = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -831,6 +860,7 @@ struct llm_graph_context {
     const std::vector<llama_layer> * layers; // for sketch attention weights
 
     const llama_littlebit_map * littlebit; // see llm_graph_params::littlebit
+    const llama_tequila_map   * tequila;   // see llm_graph_params::tequila
 
     struct ggml_opt_context * zero3_opt; // see llm_graph_params::zero3_opt
     // the tensor a trainable adapter factor is read through: itself, or (ZeRO stage 3) the gathered full tensor of its shard
@@ -873,6 +903,16 @@ struct llm_graph_context {
     ggml_tensor * build_littlebit_mm(
             const llama_littlebit_linear & lb,
             ggml_tensor * cur) const;
+
+    // y = W x for a Tequila 1.58-bit (TQ1_58) linear or MoE expert stack
+    ggml_tensor * build_tequila_mm(
+            const llama_tequila_linear & tq,
+            ggml_tensor * cur) const;
+
+    ggml_tensor * build_tequila_mm_id(
+            const llama_tequila_linear & tq,
+            ggml_tensor * cur,
+            ggml_tensor * ids) const;
 
     // do mat_mul, while optionally apply lora
 

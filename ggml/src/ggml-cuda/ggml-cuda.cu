@@ -74,6 +74,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/littlebit.cuh"
+#include "ggml-cuda/tequila.cuh"
 #include "ggml-cuda/dsv4.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml.h"
@@ -3232,6 +3233,21 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_LITTLEBIT_MUL_MAT_ID:
             ggml_cuda_op_littlebit_mul_mat_id(ctx, dst);
             break;
+        case GGML_OP_TEQUILA_MUL_MAT:
+            ggml_cuda_op_tequila_mul_mat(ctx, dst);
+            break;
+        case GGML_OP_TEQUILA_MUL_MAT_ID:
+            ggml_cuda_op_tequila_mul_mat_id(ctx, dst);
+            break;
+        case GGML_OP_SPARSE_CSR_MUL_MAT:
+            ggml_cuda_op_sparse_csr_mul_mat(ctx, dst);
+            break;
+        case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
+            ggml_cuda_op_sparse_csr_mul_mat_id(ctx, dst);
+            break;
+        case GGML_OP_SUPER_EXPERT_ROUTE:
+            ggml_cuda_op_super_expert_route(ctx, dst);
+            break;
         case GGML_OP_DSV4_ACTQ:
             ggml_cuda_op_dsv4_actq(ctx, dst);
             break;
@@ -4655,15 +4671,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         ggml_tensor * rope = cgraph->nodes[i];
                         ggml_tensor * set_rows = cgraph->nodes[i + 2];
 
-                        fprintf(stderr, "DEBUG: fused ROPE+VIEW+SET_ROWS set_rows_type=%s "
-                                "rope_src0=[%lld,%lld] set_rows_dst=[%lld,%lld,%lld,%lld] "
-                                "set_rows_src1=[%lld,%lld] set_rows_data=%p\n",
-                                ggml_type_name(set_rows->type),
-                                (long long)rope->src[0]->ne[0], (long long)rope->src[0]->ne[1],
-                                (long long)set_rows->ne[0], (long long)set_rows->ne[1],
-                                (long long)set_rows->ne[2], (long long)set_rows->ne[3],
-                                (long long)set_rows->src[1]->ne[0], (long long)set_rows->src[1]->ne[1],
-                                set_rows->data);
+                        if (getenv("GGML_CUDA_DEBUG")) {
+                            fprintf(stderr, "DEBUG: fused ROPE+VIEW+SET_ROWS set_rows_type=%s "
+                                    "rope_src0=[%lld,%lld] set_rows_dst=[%lld,%lld,%lld,%lld] "
+                                    "set_rows_src1=[%lld,%lld] set_rows_data=%p\n",
+                                    ggml_type_name(set_rows->type),
+                                    (long long)rope->src[0]->ne[0], (long long)rope->src[0]->ne[1],
+                                    (long long)set_rows->ne[0], (long long)set_rows->ne[1],
+                                    (long long)set_rows->ne[2], (long long)set_rows->ne[3],
+                                    (long long)set_rows->src[1]->ne[0], (long long)set_rows->src[1]->ne[1],
+                                    set_rows->data);
+                        }
                         ggml_cuda_op_rope_fused(*cuda_ctx, rope, set_rows);
                         // Check for CUDA error right after fused kernel
                         {
@@ -6291,6 +6309,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_littlebit_mul_mat_supported(op);
         case GGML_OP_LITTLEBIT_MUL_MAT_ID:
             return ggml_cuda_littlebit_mul_mat_id_supported(op);
+        case GGML_OP_TEQUILA_MUL_MAT:
+            return ggml_cuda_tequila_mul_mat_supported(op);
+        case GGML_OP_TEQUILA_MUL_MAT_ID:
+            return ggml_cuda_tequila_mul_mat_id_supported(op);
+        case GGML_OP_SPARSE_CSR_MUL_MAT:
+            return ggml_cuda_sparse_csr_mul_mat_supported(op);
+        case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
+            return ggml_cuda_sparse_csr_mul_mat_id_supported(op);
+        case GGML_OP_SUPER_EXPERT_ROUTE:
+            return ggml_cuda_super_expert_route_supported(op);
         case GGML_OP_DSV4_ACTQ:
             return ggml_cuda_dsv4_actq_supported(op);
         case GGML_OP_DSV4_MOE_WSUM:

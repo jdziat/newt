@@ -1142,9 +1142,14 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "LITTLEBIT_MUL_MAT",
     "LITTLEBIT_MUL_MAT_ID",
     "OPT_STEP_EX",
+    "TEQUILA_MUL_MAT",
+    "TEQUILA_MUL_MAT_ID",
+    "SPARSE_CSR_MUL_MAT",
+    "SPARSE_CSR_MUL_MAT_ID",
+    "SUPER_EXPERT_ROUTE",
 };
 
-static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
+static_assert(GGML_OP_COUNT == 128, "GGML_OP_COUNT != 128");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1281,9 +1286,14 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "littlebit_mul_mat(u,x,v,h,g,l)",
     "littlebit_mul_mat_id(u,x,v,h,g,l,ids)",
     "opt_step_ex(x,g,p,m,s)",
+    "tequila_mul_mat(p,s,x,b)",
+    "tequila_mul_mat_id(p,s,x,ids,b)",
+    "sparse_csr_mul_mat(rp,ci,v,x)",
+    "sparse_csr_mul_mat_id(rp,ci,v,x,ids)",
+    "super_expert_route(ids,se)",
 };
 
-static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
+static_assert(GGML_OP_COUNT == 128, "GGML_OP_COUNT != 128");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2435,6 +2445,164 @@ struct ggml_tensor * ggml_littlebit_mul_mat_id_res(
     result->src[9]  = hr;
     result->src[10] = gr;
     result->src[11] = lr;
+    return result;
+}
+
+// ggml_tequila_mul_mat
+
+struct ggml_tensor * ggml_tequila_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * bias,
+        struct ggml_tensor  * x,
+        int64_t               d_in) {
+    const int64_t d_out = packed->ne[1];
+    GGML_ASSERT(d_in > 0 && d_in <= INT32_MAX);
+    GGML_ASSERT(packed->type == GGML_TYPE_I8);
+    GGML_ASSERT(packed->ne[0] == (d_in + 4) / 5 && packed->ne[2] == 1 && packed->ne[3] == 1);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32);
+    GGML_ASSERT((scales->ne[0] == d_out || scales->ne[0] == 1) && scales->ne[1] == 1 && scales->ne[2] == 1 && scales->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[2] == 1 && x->ne[3] == 1);
+    if (bias != NULL) {
+        GGML_ASSERT(bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_F16);
+        GGML_ASSERT(bias->ne[0] == d_out && bias->ne[1] == 1 && bias->ne[2] == 1 && bias->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, x->ne[1]);
+    result->op     = GGML_OP_TEQUILA_MUL_MAT;
+    result->src[0] = packed;
+    result->src[1] = scales;
+    result->src[2] = x;
+    result->src[3] = bias;
+    const int32_t d_in_i32 = (int32_t) d_in;
+    memcpy(result->op_params, &d_in_i32, sizeof(d_in_i32));
+    return result;
+}
+
+// ggml_tequila_mul_mat_id
+
+struct ggml_tensor * ggml_tequila_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * bias,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        int64_t               d_in) {
+    const int64_t d_out    = packed->ne[1];
+    const int64_t n_expert = packed->ne[2];
+    GGML_ASSERT(d_in > 0 && d_in <= INT32_MAX);
+    GGML_ASSERT(packed->type == GGML_TYPE_I8);
+    GGML_ASSERT(packed->ne[0] == (d_in + 4) / 5 && packed->ne[3] == 1 && n_expert > 0);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32);
+    GGML_ASSERT((scales->ne[0] == d_out || scales->ne[0] == 1) && scales->ne[1] == n_expert && scales->ne[2] == 1 && scales->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == x->ne[2] && ids->ne[0] % x->ne[1] == 0);
+    if (bias != NULL) {
+        GGML_ASSERT(bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_F16);
+        GGML_ASSERT(bias->ne[0] == d_out && bias->ne[1] == n_expert && bias->ne[2] == 1 && bias->ne[3] == 1);
+    }
+
+    const int64_t ne[4] = { d_out, ids->ne[0], x->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    result->op     = GGML_OP_TEQUILA_MUL_MAT_ID;
+    result->src[0] = packed;
+    result->src[1] = scales;
+    result->src[2] = x;
+    result->src[3] = ids;
+    result->src[4] = bias;
+    const int32_t d_in_i32 = (int32_t) d_in;
+    memcpy(result->op_params, &d_in_i32, sizeof(d_in_i32));
+    return result;
+}
+
+// ggml_sparse_csr_mul_mat
+
+struct ggml_tensor * ggml_sparse_csr_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * row_ptr,
+        struct ggml_tensor  * col_idx,
+        struct ggml_tensor  * val,
+        struct ggml_tensor  * x,
+        int64_t               d_out) {
+    GGML_ASSERT(d_out > 0);
+    GGML_ASSERT(row_ptr->type == GGML_TYPE_I32 && row_ptr->ne[0] == d_out + 1 && row_ptr->ne[1] == 1 && row_ptr->ne[2] == 1 && row_ptr->ne[3] == 1);
+    GGML_ASSERT(col_idx->type == GGML_TYPE_I32 && col_idx->ne[1] == 1 && col_idx->ne[2] == 1 && col_idx->ne[3] == 1);
+    GGML_ASSERT((val->type == GGML_TYPE_F16 || val->type == GGML_TYPE_F32) && val->ne[0] == col_idx->ne[0] && val->ne[1] == 1 && val->ne[2] == 1 && val->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, x->ne[1]);
+    result->op     = GGML_OP_SPARSE_CSR_MUL_MAT;
+    result->src[0] = row_ptr;
+    result->src[1] = col_idx;
+    result->src[2] = val;
+    result->src[3] = x;
+    return result;
+}
+
+// ggml_sparse_csr_mul_mat_id
+
+struct ggml_tensor * ggml_sparse_csr_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * row_ptr,
+        struct ggml_tensor  * col_idx,
+        struct ggml_tensor  * val,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        int64_t               d_out) {
+    GGML_ASSERT(d_out > 0);
+    GGML_ASSERT(row_ptr->type == GGML_TYPE_I32 && row_ptr->ne[0] >= d_out + 1 && (row_ptr->ne[0] - 1) % d_out == 0);
+    GGML_ASSERT(row_ptr->ne[1] == 1 && row_ptr->ne[2] == 1 && row_ptr->ne[3] == 1);
+    GGML_ASSERT(col_idx->type == GGML_TYPE_I32 && col_idx->ne[1] == 1 && col_idx->ne[2] == 1 && col_idx->ne[3] == 1);
+    GGML_ASSERT((val->type == GGML_TYPE_F16 || val->type == GGML_TYPE_F32) && val->ne[0] == col_idx->ne[0] && val->ne[1] == 1 && val->ne[2] == 1 && val->ne[3] == 1);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == x->ne[2] && ids->ne[0] % x->ne[1] == 0);
+
+    const int64_t ne[4] = { d_out, ids->ne[0], x->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    result->op     = GGML_OP_SPARSE_CSR_MUL_MAT_ID;
+    result->src[0] = row_ptr;
+    result->src[1] = col_idx;
+    result->src[2] = val;
+    result->src[3] = x;
+    result->src[4] = ids;
+    return result;
+}
+
+// ggml_super_expert_route_{ids,mask}
+
+struct ggml_tensor * ggml_super_expert_route_ids(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * se_ids) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(se_ids->type == GGML_TYPE_I32 && se_ids->ne[0] >= 1 && se_ids->ne[1] == 1 && se_ids->ne[2] == 1 && se_ids->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1]);
+    result->op     = GGML_OP_SUPER_EXPERT_ROUTE;
+    result->src[0] = ids;
+    result->src[1] = se_ids;
+    const int32_t mode = 0;
+    memcpy(result->op_params, &mode, sizeof(mode));
+    return result;
+}
+
+struct ggml_tensor * ggml_super_expert_route_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * se_ids) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(se_ids->type == GGML_TYPE_I32 && se_ids->ne[0] >= 1 && se_ids->ne[1] == 1 && se_ids->ne[2] == 1 && se_ids->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, ids->ne[0], ids->ne[1]);
+    result->op     = GGML_OP_SUPER_EXPERT_ROUTE;
+    result->src[0] = ids;
+    result->src[1] = se_ids;
+    const int32_t mode = 1;
+    memcpy(result->op_params, &mode, sizeof(mode));
     return result;
 }
 
