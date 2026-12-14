@@ -3197,19 +3197,31 @@ static common_chat_params common_chat_params_init_deepseek_v4(const common_chat_
 
 static common_chat_params common_chat_params_init_without_tools(const common_chat_template & tmpl, const struct templates_params & inputs) {
     common_chat_params data;
-    data.prompt = apply(tmpl, inputs);
+    std::optional<json> additional_context;
+    if (!inputs.extra_context.contains("enable_thinking") &&
+        tmpl.source().find("enable_thinking") != std::string::npos) {
+        additional_context = json {
+            {"enable_thinking", inputs.enable_thinking},
+        };
+    }
+    data.prompt = apply(tmpl, inputs, /* messages_override =*/ std::nullopt, /* tools_override =*/ std::nullopt, additional_context);
     data.format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
     data.grammar_lazy = false;
-    // a template that leaves the reasoning OPEN at the end of the generation prompt (deepseek4 with thinking on: `<｜Assistant｜><think>`): the reply continues inside
-    // the reasoning and ends it with a literal </think>, so the parser has to start in the reasoning (reasoning_content), not read everything as content
-    if (inputs.enable_thinking) {
+    // a template that leaves the reasoning OPEN at the end of the generation prompt (e.g. ZAYA1.5 `<|im_start|>assistant\n<think>`):
+    // the reply continues inside the reasoning and ends it with a literal </think>, so the parser has to start in the reasoning
+    // (reasoning_content), not read everything as content
+    {
         size_t end = data.prompt.size();
         while (end > 0 && std::isspace((unsigned char) data.prompt[end - 1])) {
             --end;
         }
         static const std::string open_tag = "<think>";
         if (end >= open_tag.size() && data.prompt.compare(end - open_tag.size(), open_tag.size(), open_tag) == 0) {
-            data.thinking_forced_open = true;
+            if (!inputs.enable_thinking) {
+                data.prompt += "</think>";
+            } else {
+                data.thinking_forced_open = true;
+            }
         }
     }
     if (!inputs.json_schema.is_null()) {
