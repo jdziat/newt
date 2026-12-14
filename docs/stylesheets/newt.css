@@ -765,10 +765,10 @@ summary:focus-visible,
 
 .newt-table th {
   text-align: left;
-  padding: 0.7rem 1rem;
+  padding: 0.65rem 0.75rem;
   background: var(--newt-surface-raised);
   color: var(--newt-text);
-  font-size: 0.67rem;
+  font-size: 0.66rem;
   font-weight: 600;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -777,7 +777,7 @@ summary:focus-visible,
 }
 
 .newt-table td {
-  padding: 0.75rem 1rem;
+  padding: 0.68rem 0.75rem;
   border-top: 1px solid var(--newt-border);
   color: var(--newt-text-secondary);
   vertical-align: middle;
@@ -824,8 +824,8 @@ summary:focus-visible,
 .newt-table__archive {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-  white-space: nowrap;
+  flex-wrap: wrap;
+  gap: 0.35rem;
 }
 
 .newt-asset-size {
@@ -854,9 +854,9 @@ summary:focus-visible,
 .newt-dl-link {
   display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
+  gap: 0.25rem;
   font-family: var(--md-code-font-family);
-  font-size: 0.7rem;
+  font-size: 0.66rem;
   font-weight: 600;
   white-space: nowrap;
 }
