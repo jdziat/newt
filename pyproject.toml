@@ -15,16 +15,24 @@ classifiers = [
 ]
 
 [tool.poetry.dependencies]
-python = ">=3.9"
-numpy = "^1.25.0"
-sentencepiece = ">=0.1.98,<0.3.0"
-transformers = ">=4.35.2,<5.0.0"
-protobuf = ">=4.21.0,<5.0.0"
+python = ">=3.11"
+numpy = ">=1.26.0"
+sentencepiece = ">=0.2.3,<0.3.0"
+transformers = ">=5.10.0"
+protobuf = ">=5.29.6"
+filelock = ">=4.3.0"
+fsspec = ">=2026.6.0"
+jinja2 = ">=3.1.6"
+certifi = ">=2026.10.18"
+idna = ">=3.15"
+urllib3 = ">=2.8.0"
+requests = ">=2.34.2"
+tqdm = ">=4.66.3"
 gguf = { path = "./gguf-py" }
-torch = { version = "^2.2.0", source = "pytorch" }
+torch = { version = ">=2.13.0", source = "pytorch" }
 
-[tool.poetry.dev-dependencies]
-pytest = "^5.2"
+[tool.poetry.group.dev.dependencies]
+pytest = ">=9.2.0"
 
 
 # Force wheel + cpu
