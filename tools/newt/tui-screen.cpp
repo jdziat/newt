@@ -364,21 +364,21 @@ tui_event tui_screen::poll_event(int timeout_ms) {
                     case 'F': ev.key = tui_key::END; return ev;
                     case 'Z': ev.key = tui_key::SHIFT_TAB; return ev;
                     case '5':
-                        (void) read(STDIN_FILENO, &seq[2], 1);
+                        if (read(STDIN_FILENO, &seq[2], 1) == 1) { /* trailing '~' */ }
                         ev.key = tui_key::PAGE_UP;
                         return ev;
                     case '6':
-                        (void) read(STDIN_FILENO, &seq[2], 1);
+                        if (read(STDIN_FILENO, &seq[2], 1) == 1) { /* trailing '~' */ }
                         ev.key = tui_key::PAGE_DOWN;
                         return ev;
                     case '1':
                     case '7':
-                        (void) read(STDIN_FILENO, &seq[2], 1);
+                        if (read(STDIN_FILENO, &seq[2], 1) == 1) { /* trailing '~' */ }
                         ev.key = tui_key::HOME;
                         return ev;
                     case '4':
                     case '8':
-                        (void) read(STDIN_FILENO, &seq[2], 1);
+                        if (read(STDIN_FILENO, &seq[2], 1) == 1) { /* trailing '~' */ }
                         ev.key = tui_key::END;
                         return ev;
                     default:
