@@ -5,3 +5,7 @@
 void ggml_cuda_cross_entropy_loss(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_cross_entropy_loss_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+void ggml_cuda_topk_tail_kl(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+void ggml_cuda_topk_tail_kl_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

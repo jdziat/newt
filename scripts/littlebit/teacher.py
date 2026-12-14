@@ -201,6 +201,59 @@ class QLinear(nn.Module):
         return f"{self.fmt}, {self.d_out}x{self.d_in}"
 
 
+class FP8BlockLinear(nn.Module):
+    """Frozen linear holding native HF OCP E4M3 FP8 weights + [128, 128] inverse scales on device.
+
+    Dequantizes one layer at a time via `fp8_dequant.dequant_fp8_block`, eliminating full BF16 disk/RAM
+    expansion for native FP8 checkpoints (e.g. GLM-5.3 / DeepSeek / Qwen FP8).
+    """
+
+    def __init__(self, weight_fp8: torch.Tensor, scale_inv: torch.Tensor, block_size: int = 128):
+        super().__init__()
+        self.d_out, self.d_in = int(weight_fp8.shape[0]), int(weight_fp8.shape[1])
+        self.block_size = int(block_size)
+        self.register_buffer("weight_fp8", weight_fp8, persistent=False)
+        self.register_buffer("scale_inv", scale_inv.float(), persistent=False)
+
+    @property
+    def weight_bytes(self):
+        return self.weight_fp8.numel() * self.weight_fp8.element_size() + self.scale_inv.numel() * self.scale_inv.element_size()
+
+    def dense(self, dtype=torch.float32):
+        import fp8_dequant as f8
+        return f8.dequant_fp8(self.weight_fp8, self.scale_inv, block=(self.block_size, self.block_size)).to(dtype)
+
+    def forward(self, x):
+        w = self.dense(x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.float32)
+        return F.linear(x, w)
+
+    def extra_repr(self):
+        return f"FP8_E4M3(block={self.block_size}), {self.d_out}x{self.d_in}"
+
+
+def replace_linears_with_fp8_blocks(model, fp8_tensors: dict, block_size: int = 128, log=print):
+    """Replace matched `nn.Linear` modules in `model` with frozen `FP8BlockLinear` layers.
+
+    `fp8_tensors`: `{module_name: (weight_fp8, weight_scale_inv)}` (e.g. streamed from safetensors shards).
+    Returns stats dict matching `quantize_hf_linears`.
+    """
+    replaced = 0
+    packed_bytes = 0
+    for mod_name, pair in fp8_tensors.items():
+        w_fp8, s_inv = pair
+        parent_name, _, attr = mod_name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        if not hasattr(parent, attr):
+            continue
+        ql = FP8BlockLinear(w_fp8, s_inv, block_size=block_size)
+        setattr(parent, attr, ql)
+        replaced += 1
+        packed_bytes += ql.weight_bytes
+    if log:
+        log(f"teacher: attached {replaced} native FP8 block-scale linears ({packed_bytes / 2**20:.1f} MiB packed)")
+    return {"n_packed": replaced, "packed_bytes": packed_bytes, "dense_bytes": 0, "fmt": "FP8_E4M3"}
+
+
 def blocks_from_gguf(t_data, fmt, d_out, d_in):
     """GGUF tensor raw data (uint8, shape [d_out, row_bytes]) -> blocks [d_out, d_in / block, type_size]."""
     be, bs = FORMATS[fmt]

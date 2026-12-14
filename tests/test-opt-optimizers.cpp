@@ -11,6 +11,7 @@
 #include "ggml-cpu.h"
 #include "ggml-opt.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,9 @@ struct cfg {
     bool use_scale = false;
     ggml_opt_optimizer_type matrix_opt = GGML_OPT_OPTIMIZER_TYPE_COUNT;
     float matrix_lr = 7e-3f;
+    float wd = 0.0f;
+    bool cautious_wd = false;
+    bool polar_express = false;
 };
 
 struct ckpt {                                   // what a checkpoint holds
@@ -58,12 +62,13 @@ struct result {
 static ggml_opt_optimizer_params pars_cb(void * ud) {
     const cfg * c = (const cfg *) ud;
     ggml_opt_optimizer_params p = ggml_opt_get_default_optimizer_params(nullptr);
-    p.adamw.alpha = p.sgd.alpha = p.lion.alpha = p.adafactor.alpha = p.adamw8bit.alpha = p.adamw4bit.alpha = p.lion8bit.alpha = p.lion4bit.alpha = p.sgdm.alpha = c->lr;
+    p.adamw.alpha = p.sgd.alpha = p.lion.alpha = p.adafactor.alpha = p.adamw8bit.alpha = p.adamw4bit.alpha = p.lion8bit.alpha = p.lion4bit.alpha = p.adopt.alpha = p.apollo.alpha = p.dion.alpha = p.dion3.alpha = p.mars_m.alpha = p.schedule_free.alpha = p.sgdm.alpha = c->lr;
     p.sgdm.momentum = 0.9f;
     p.meqmuon.alpha = p.normuon.alpha = p.resqadam.alpha = c->matrix_lr;
     p.resqadam.interval = 5;
     p.lion.beta2 = p.lion8bit.beta2 = p.lion4bit.beta2 = 0.99f;
-    p.adamw.beta2 = p.adamw8bit.beta2 = p.adamw4bit.beta2 = 0.99f;
+    p.adamw.beta2 = p.adamw8bit.beta2 = p.adamw4bit.beta2 = p.adopt.beta2 = p.apollo.beta2 = p.mars_m.beta2 = p.schedule_free.beta2 = 0.99f;
+    p.adamw.wd = p.dion.wd = p.dion3.wd = p.mars_m.wd = p.schedule_free.wd = p.meqmuon.wd = p.normuon.wd = c->wd;
     return p;
 }
 
@@ -129,6 +134,8 @@ static result train(ggml_backend_t be, const cfg & c, const ckpt * resume = null
     op.master_weights = c.master ? GGML_OPT_MASTER_FP32 : GGML_OPT_MASTER_NONE;
     op.sr_seed = c.seed; op.q8_block = c.q8_block; op.round_nearest = c.round_nearest;
     ggml_opt_context_t opt = ggml_opt_init(op);
+    if (c.cautious_wd) ggml_opt_set_cautious_wd(opt, true);
+    if (c.polar_express) ggml_opt_set_polar_express(opt, true);
     ggml_context * ctx_compute = nullptr; ggml_cgraph * gf = nullptr; ggml_tensor * inp = nullptr; ggml_tensor * out = nullptr;
     bool restored = resume == nullptr;
     for (int s = 0; s < c.steps; ++s) {
@@ -205,6 +212,12 @@ static size_t expected_state(const cfg & c) {
         case GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT: per = n + 8 * ((n + c.q8_block - 1) / c.q8_block); break;
         case GGML_OPT_OPTIMIZER_TYPE_LION8BIT:  per = n + 4 * ((n + c.q8_block - 1) / c.q8_block); break;
         case GGML_OPT_OPTIMIZER_TYPE_LION4BIT:  per = n / 2 + 4 * ((n + c.q8_block - 1) / c.q8_block); break;
+        case GGML_OPT_OPTIMIZER_TYPE_ADOPT:     per = 8 * n; break;
+        case GGML_OPT_OPTIMIZER_TYPE_APOLLO:    per = 8 * N; break;
+        case GGML_OPT_OPTIMIZER_TYPE_DION:
+        case GGML_OPT_OPTIMIZER_TYPE_DION3:         per = 4 * n + 4 * N * std::min<size_t>(N, 32); break;
+        case GGML_OPT_OPTIMIZER_TYPE_MARS_M:        per = 12 * n; break;
+        case GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE: per = 8 * n; break;
         default: break;
     }
     return 2 * (per + per_param_master);
@@ -223,7 +236,10 @@ int main() {
     const oc opts[] = { { GGML_OPT_OPTIMIZER_TYPE_ADAMW, 0.01f }, { GGML_OPT_OPTIMIZER_TYPE_SGD, 0.05f }, { GGML_OPT_OPTIMIZER_TYPE_SGDM, 0.01f },
                         { GGML_OPT_OPTIMIZER_TYPE_LION, 0.003f }, { GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR, 0.01f },
                         { GGML_OPT_OPTIMIZER_TYPE_ADAMW8BIT, 0.01f }, { GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT, 0.01f },
-                        { GGML_OPT_OPTIMIZER_TYPE_LION8BIT, 0.003f }, { GGML_OPT_OPTIMIZER_TYPE_LION4BIT, 0.003f } };
+                        { GGML_OPT_OPTIMIZER_TYPE_LION8BIT, 0.003f }, { GGML_OPT_OPTIMIZER_TYPE_LION4BIT, 0.003f },
+                        { GGML_OPT_OPTIMIZER_TYPE_ADOPT, 0.01f }, { GGML_OPT_OPTIMIZER_TYPE_APOLLO, 0.01f },
+                        { GGML_OPT_OPTIMIZER_TYPE_DION, 0.03f }, { GGML_OPT_OPTIMIZER_TYPE_DION3, 0.03f },
+                        { GGML_OPT_OPTIMIZER_TYPE_MARS_M, 0.01f }, { GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE, 0.03f } };
     for (auto & [be, bname] : bes) {
         printf("backend %s\n", bname.c_str());
         for (const oc & o : opts) {
@@ -339,6 +355,88 @@ int main() {
             CHECK(rz.params.at("w0") == r0.params.at("w0") && rz.params.at("w1") == r0.params.at("w1"), "[%s] mixed %s: latents moved at matrix lr 0", bname.c_str(), oname(mo));
             CHECK(rz.params.at("s") != r0.params.at("s"), "[%s] mixed %s: the AdamW scale did not train", bname.c_str(), oname(mo));
         }
+        // Next-gen toggles: Cautious Weight Decay (CWD) and Polar Express on MeqMuon/NorMuon
+        {
+            cfg c_std; c_std.opt = GGML_OPT_OPTIMIZER_TYPE_ADAMW; c_std.lr = 0.01f; c_std.wd = 0.2f; c_std.steps = 60;
+            cfg c_cwd = c_std; c_cwd.cautious_wd = true;
+            result r_std = train(be, c_std), r_cwd = train(be, c_cwd);
+            CHECK(r_cwd.loss.back() < 0.6f * r_cwd.loss.front(), "[%s] adamw + CWD loss %.4f -> %.4f did not fall", bname.c_str(), r_cwd.loss.front(), r_cwd.loss.back());
+            CHECK(r_cwd.params != r_std.params, "[%s] adamw + CWD produced identical params to standard WD", bname.c_str());
+        }
+        for (ggml_opt_optimizer_type mo : { GGML_OPT_OPTIMIZER_TYPE_MEQMUON, GGML_OPT_OPTIMIZER_TYPE_NORMUON }) {
+            cfg c_ns; c_ns.opt = GGML_OPT_OPTIMIZER_TYPE_ADAMW; c_ns.matrix_opt = mo; c_ns.use_scale = true; c_ns.lr = 0.01f; c_ns.matrix_lr = 7e-3f; c_ns.steps = 60;
+            cfg c_pe = c_ns; c_pe.polar_express = true;
+            result r_ns = train(be, c_ns), r_pe = train(be, c_pe);
+            CHECK(r_pe.loss.back() < 0.7f * r_pe.loss.front(), "[%s] mixed %s + PolarExpress loss %.4f -> %.4f did not fall", bname.c_str(), oname(mo), r_pe.loss.front(), r_pe.loss.back());
+            CHECK(r_pe.params != r_ns.params, "[%s] mixed %s + PolarExpress produced identical params to NS5", bname.c_str(), oname(mo));
+        }
+        // Schedule-Free eval/train mode switch round-trip
+        {
+            ggml_backend_t be_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+            std::vector<ggml_backend_t> backends = { be };
+            if (be != be_cpu && !ggml_backend_is_cpu(be)) backends.push_back(be_cpu);
+            ggml_backend_sched_t sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), GGML_DEFAULT_GRAPH_SIZE, false, true);
+            ggml_context * ctx_w = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+            ggml_tensor * w0 = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, N, N); ggml_set_name(w0, "w0");
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, be);
+            set_init(w0, 4321);
+            cfg cc; cc.opt = GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE; cc.lr = 0.03f;
+            ggml_opt_params op = ggml_opt_default_params(sched, GGML_OPT_LOSS_TYPE_MEAN_SQUARED_ERROR);
+            op.optimizer = GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE; op.get_opt_pars = pars_cb; op.get_opt_pars_ud = &cc;
+            ggml_opt_context_t opt = ggml_opt_init(op);
+            const size_t ctx_size = GGML_DEFAULT_GRAPH_SIZE * ggml_tensor_overhead() + 3 * ggml_graph_overhead_custom(GGML_DEFAULT_GRAPH_SIZE, true);
+            ggml_context * ctx_c = ggml_init({ ctx_size, nullptr, true });
+            ggml_tensor * inp = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, N, B); ggml_set_input(inp);
+            ggml_set_param(w0);
+            ggml_tensor * out = ggml_mul_mat(ctx_c, w0, inp); ggml_set_output(out);
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx_c, GGML_DEFAULT_GRAPH_SIZE, true);
+            ggml_build_forward_expand(gf, out);
+            ggml_opt_set_reuse_graphs(opt, true);
+            std::vector<float> xv(N * B, 0.5f), yv(N * B, 1.0f);
+            for (int s = 0; s < 15; ++s) {
+                ggml_opt_prepare_alloc(opt, ctx_c, gf, inp, out);
+                ggml_opt_alloc(opt, true);
+                ggml_backend_tensor_set(ggml_opt_inputs(opt), xv.data(), 0, xv.size() * sizeof(float));
+                ggml_backend_tensor_set(ggml_opt_labels(opt), yv.data(), 0, yv.size() * sizeof(float));
+                ggml_opt_eval(opt, nullptr);
+            }
+            const std::vector<uint8_t> y_before = get_raw(w0);
+            ggml_opt_schedule_free_set_eval(opt, true);
+            const std::vector<uint8_t> x_eval = get_raw(w0);
+            CHECK(x_eval != y_before, "[%s] schedule_free_set_eval(true) did not switch params to averaged iterate x", bname.c_str());
+            ggml_opt_schedule_free_set_eval(opt, false);
+            const std::vector<uint8_t> y_after = get_raw(w0);
+            const float * fb = (const float *) y_before.data();
+            const float * fa = (const float *) y_after.data();
+            double max_d = 0.0;
+            for (int i = 0; i < N * N; ++i) max_d = std::max(max_d, std::fabs((double) fb[i] - (double) fa[i]));
+            CHECK(max_d < 1e-5, "[%s] schedule_free eval/train round-trip error %.3g", bname.c_str(), max_d);
+            ggml_opt_free(opt); ggml_free(ctx_c); ggml_backend_sched_free(sched);
+            ggml_backend_buffer_free(buf_w); ggml_free(ctx_w); ggml_backend_free(be_cpu);
+        }
+    }
+    // Optimizer name lookup & WSD-S LR schedule helper unit checks
+    {
+        CHECK(ggml_opt_optimizer_from_name("dion3") == GGML_OPT_OPTIMIZER_TYPE_DION3, "optimizer_from_name(dion3)");
+        CHECK(ggml_opt_optimizer_from_name("mars_m") == GGML_OPT_OPTIMIZER_TYPE_MARS_M, "optimizer_from_name(mars_m)");
+        CHECK(ggml_opt_optimizer_from_name("schedule_free") == GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE, "optimizer_from_name(schedule_free)");
+
+        ggml_opt_wsds_params wp = {};
+        wp.base_lr = 1e-3f; wp.min_lr = 1e-4f;
+        wp.warmup_steps = 10; wp.stable_steps = 40; wp.decay_steps = 20; wp.decay_start = -1;
+        wp.decay_type = GGML_OPT_WSDS_DECAY_1_MINUS_SQRT;
+        CHECK(std::fabs(ggml_opt_lr_wsds(0, &wp) - 1e-4f) < 1e-7f, "wsds warmup step 0");
+        CHECK(std::fabs(ggml_opt_lr_wsds(9, &wp) - 1e-3f) < 1e-7f, "wsds warmup end");
+        CHECK(std::fabs(ggml_opt_lr_wsds(25, &wp) - 1e-3f) < 1e-7f, "wsds stable phase");
+        CHECK(std::fabs(ggml_opt_lr_wsds(50, &wp) - 1e-3f) < 1e-7f, "wsds decay start continuous");
+        CHECK(ggml_opt_lr_wsds(60, &wp) > 1e-4f && ggml_opt_lr_wsds(60, &wp) < 1e-3f, "wsds mid decay");
+        CHECK(std::fabs(ggml_opt_lr_wsds(70, &wp) - 1e-4f) < 1e-7f, "wsds decay end");
+        // Checkpointable branched decay via explicit decay_start
+        wp.decay_start = 25;
+        wp.decay_type = GGML_OPT_WSDS_DECAY_COSINE;
+        CHECK(std::fabs(ggml_opt_lr_wsds(25, &wp) - 1e-3f) < 1e-7f, "wsds branched cosine start");
+        CHECK(std::fabs(ggml_opt_lr_wsds(35, &wp) - 5.5e-4f) < 1e-6f, "wsds branched cosine mid");
+        CHECK(std::fabs(ggml_opt_lr_wsds(45, &wp) - 1e-4f) < 1e-7f, "wsds branched cosine end");
     }
     for (auto & [be, n] : bes) ggml_backend_free(be);
     if (g_fail) { printf("test-opt-optimizers: %d FAILED\n", g_fail); return 1; }

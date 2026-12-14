@@ -60,7 +60,7 @@ def cmd_init(a):
         layer_bpw = bpw_sched.get(l_idx, a.bpw) if (bpw_sched and l_idx is not None) else a.bpw
         used_bpws.append(layer_bpw)
         r = lb.rank_for_bpw(layer_bpw, w.shape[0], w.shape[1], residual=residual)
-        m = qat.LBLinear.from_dense(w, r, residual=residual)
+        m = qat.LBLinear.from_dense(w, r, residual=residual, init_device=a.init_device)
         table[name] = {k: v for k, v in m.state_dict().items()}
         print(f"{name}: {w.shape[0]}x{w.shape[1]} bpw {layer_bpw:g} rank {r}", flush=True)
     avg_bpw = (sum(used_bpws) / len(used_bpws)) if (bpw_sched and used_bpws) else a.bpw
@@ -109,6 +109,8 @@ def main(argv=None):
     i.add_argument("--bpw-schedule", default="", help="Optional RCO per-layer mixed-BPW JSON schedule from gsq_rco.py solve-bpw")
     i.add_argument("--no-residual", action="store_true")
     i.add_argument("--teacher-bits", type=int, choices=[4, 8, 16, 32], default=None)
+    i.add_argument("--init-device", choices=["cpu", "cuda", "auto"], default="auto",
+                   help="Device for Dual-SVID factorization (auto/cuda uses batched GPU SVD via gpu_init.py)")
     i.add_argument("--out", required=True)
     i.set_defaults(fn=cmd_init)
     f = sp.add_parser("from-factors")

@@ -14,6 +14,9 @@
 #include "vec.h"
 #include "ops.h"
 #include "ggml.h"
+
+void ggml_compute_forward_bitcos_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_bitcos_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 #include "common.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
@@ -2016,6 +2019,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_littlebit_mul_mat_id(params, tensor);
             } break;
+        case GGML_OP_LITTLEBIT_UNPACK:
+            {
+                ggml_compute_forward_littlebit_unpack(params, tensor);
+            } break;
         case GGML_OP_TEQUILA_MUL_MAT:
             {
                 ggml_compute_forward_tequila_mul_mat(params, tensor);
@@ -2023,6 +2030,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_TEQUILA_MUL_MAT_ID:
             {
                 ggml_compute_forward_tequila_mul_mat_id(params, tensor);
+            } break;
+        case GGML_OP_BITCOS_MUL_MAT:
+            {
+                ggml_compute_forward_bitcos_mul_mat(params, tensor);
+            } break;
+        case GGML_OP_BITCOS_MUL_MAT_ID:
+            {
+                ggml_compute_forward_bitcos_mul_mat_id(params, tensor);
             } break;
         case GGML_OP_SPARSE_CSR_MUL_MAT:
             {
@@ -2035,6 +2050,34 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_SUPER_EXPERT_ROUTE:
             {
                 ggml_compute_forward_super_expert_route(params, tensor);
+            } break;
+        case GGML_OP_NESTQUANT_E8_MUL_MAT:
+            {
+                ggml_compute_forward_nestquant_e8_mul_mat(params, tensor);
+            } break;
+        case GGML_OP_NESTQUANT_E8_MUL_MAT_ID:
+            {
+                ggml_compute_forward_nestquant_e8_mul_mat_id(params, tensor);
+            } break;
+        case GGML_OP_FLUTE_LUT_MUL_MAT:
+            {
+                ggml_compute_forward_flute_lut_mul_mat(params, tensor);
+            } break;
+        case GGML_OP_FLUTE_LUT_MUL_MAT_ID:
+            {
+                ggml_compute_forward_flute_lut_mul_mat_id(params, tensor);
+            } break;
+        case GGML_OP_QTIP_MUL_MAT:
+            {
+                ggml_compute_forward_qtip_mul_mat(params, tensor);
+            } break;
+        case GGML_OP_QTIP_MUL_MAT_ID:
+            {
+                ggml_compute_forward_qtip_mul_mat_id(params, tensor);
+            } break;
+        case GGML_OP_DYNAEXQ_OVERRIDE_ID:
+            {
+                ggml_compute_forward_dynaexq_override_id(params, tensor);
             } break;
         case GGML_OP_SET:
             {
@@ -2294,6 +2337,16 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_cross_entropy_loss_back(params, tensor);
             }
             break;
+        case GGML_OP_TOPK_TAIL_KL:
+            {
+                ggml_compute_forward_topk_tail_kl(params, tensor);
+            }
+            break;
+        case GGML_OP_TOPK_TAIL_KL_BACK:
+            {
+                ggml_compute_forward_topk_tail_kl_back(params, tensor);
+            }
+            break;
         case GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED:
             {
                 ggml_compute_forward_cross_entropy_loss_chunked(params, tensor);
@@ -2500,6 +2553,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_ROUND:
                 case GGML_UNARY_OP_TRUNC:
                 case GGML_UNARY_OP_SIGN_STE:
+                case GGML_UNARY_OP_MXFP4_EDEN_STE:
                     {
                         n_tasks = 1;
                     } break;
@@ -2635,11 +2689,20 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_TOPK:
         case GGML_OP_LITTLEBIT_MUL_MAT:
         case GGML_OP_LITTLEBIT_MUL_MAT_ID:
+        case GGML_OP_LITTLEBIT_UNPACK:
         case GGML_OP_TEQUILA_MUL_MAT:
         case GGML_OP_TEQUILA_MUL_MAT_ID:
+        case GGML_OP_BITCOS_MUL_MAT:
+        case GGML_OP_BITCOS_MUL_MAT_ID:
         case GGML_OP_SPARSE_CSR_MUL_MAT:
         case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
         case GGML_OP_SUPER_EXPERT_ROUTE:
+        case GGML_OP_NESTQUANT_E8_MUL_MAT:
+        case GGML_OP_NESTQUANT_E8_MUL_MAT_ID:
+        case GGML_OP_FLUTE_LUT_MUL_MAT:
+        case GGML_OP_FLUTE_LUT_MUL_MAT_ID:
+        case GGML_OP_QTIP_MUL_MAT:
+        case GGML_OP_QTIP_MUL_MAT_ID:
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
@@ -2649,6 +2712,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_WIN_PART:
         case GGML_OP_WIN_UNPART:
         case GGML_OP_GET_REL_POS:
+        case GGML_OP_DYNAEXQ_OVERRIDE_ID:
             {
                 n_tasks = 1;
             } break;
@@ -2694,6 +2758,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+        case GGML_OP_TOPK_TAIL_KL:
+        case GGML_OP_TOPK_TAIL_KL_BACK:
         case GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED:
         case GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED_BACK:
         case GGML_OP_GLU_BACK:
@@ -3229,9 +3295,18 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_DSV4_TOPK:
                 case GGML_OP_TEQUILA_MUL_MAT:
                 case GGML_OP_TEQUILA_MUL_MAT_ID:
+                case GGML_OP_BITCOS_MUL_MAT:
+                case GGML_OP_BITCOS_MUL_MAT_ID:
                 case GGML_OP_SPARSE_CSR_MUL_MAT:
                 case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
                 case GGML_OP_SUPER_EXPERT_ROUTE:
+                case GGML_OP_NESTQUANT_E8_MUL_MAT:
+                case GGML_OP_NESTQUANT_E8_MUL_MAT_ID:
+                case GGML_OP_FLUTE_LUT_MUL_MAT:
+                case GGML_OP_FLUTE_LUT_MUL_MAT_ID:
+                case GGML_OP_QTIP_MUL_MAT:
+                case GGML_OP_QTIP_MUL_MAT_ID:
+                case GGML_OP_DYNAEXQ_OVERRIDE_ID:
                     {
                         // no work buffer: the kernels keep their scratch in per-thread std::vectors (ops.cpp) and never touch params->wdata
                         cur = 0;
@@ -3270,6 +3345,10 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_CROSS_ENTROPY_LOSS:
                     {
                         cur = ggml_type_size(node->type)*(n_tasks + node->src[0]->ne[0]*n_tasks);
+                    } break;
+                case GGML_OP_TOPK_TAIL_KL:
+                    {
+                        cur = sizeof(float)*n_tasks;
                     } break;
                 case GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED:
                     {

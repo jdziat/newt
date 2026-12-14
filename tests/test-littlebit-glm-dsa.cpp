@@ -365,6 +365,23 @@ void verify_mode(bool residual, int ngl, double tol) {
     printf("  flipped-sign control rel_diff = %.3e (must exceed 1e-2)\n", d_bad);
     CHECK(d_bad > 1e-2);
 
+    // Native training on glm-dsa must be refused cleanly up front (no KDA backward / stateless training graph)
+    {
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = 0;
+        llama_model * m = llama_model_load_from_file(p_dense.c_str(), mp);
+        CHECK(m != nullptr);
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 32; cp.n_batch = 16; cp.n_ubatch = 16; cp.n_threads = 2; cp.n_threads_batch = 2;
+        llama_context * c = llama_init_from_model(m, cp);
+        CHECK(c != nullptr);
+        char why[512] = {};
+        CHECK(!llama_opt_supported(c, 16, true, why, sizeof why));
+        CHECK(std::strstr(why, "glm-dsa") != nullptr);
+        llama_free(c);
+        llama_model_free(m);
+    }
+
     remove(p_lb.c_str());
     remove(p_dense.c_str());
     remove(p_bad.c_str());

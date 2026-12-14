@@ -212,6 +212,21 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res = 2*sizeof(int32_t)*ggml_nelements(tensor->src[0]);
             } break;
+        case GGML_OP_LITTLEBIT_MUL_MAT:
+        case GGML_OP_LITTLEBIT_MUL_MAT_ID:
+            {
+                res = ((res + 31u) & ~(size_t)31u) + ggml_metal_op_littlebit_extra_tmp(tensor);
+            } break;
+        case GGML_OP_NESTQUANT_E8_MUL_MAT:
+        case GGML_OP_NESTQUANT_E8_MUL_MAT_ID:
+        case GGML_OP_FLUTE_LUT_MUL_MAT:
+        case GGML_OP_FLUTE_LUT_MUL_MAT_ID:
+            {
+                const size_t extra = ggml_metal_op_svdquant_extra_tmp(tensor);
+                if (extra > 0) {
+                    res = ((res + 31u) & ~(size_t)31u) + extra;
+                }
+            } break;
         default:
             break;
     }

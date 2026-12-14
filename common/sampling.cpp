@@ -4,9 +4,12 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -165,15 +168,535 @@ std::string common_params_sampling::print() const {
 
     snprintf(result, sizeof(result),
             "\trepeat_last_n = %d, repeat_penalty = %.3f, frequency_penalty = %.3f, presence_penalty = %.3f\n"
-            "\tdry_multiplier = %.3f, dry_base = %.3f, dry_allowed_length = %d, dry_penalty_last_n = %d\n"
+            "\tdry_multiplier = %.3f, dry_base = %.3f, dry_allowed_length = %d, dry_penalty_last_n = %d, think_branch_penalty = %.3f\n"
             "\ttop_k = %d, top_p = %.3f, min_p = %.3f, xtc_probability = %.3f, xtc_threshold = %.3f, typical_p = %.3f, top_n_sigma = %.3f, temp = %.3f\n"
             "\tmirostat = %d, mirostat_lr = %.3f, mirostat_ent = %.3f, adaptive_target = %.3f, adaptive_decay = %.3f",
             penalty_last_n, penalty_repeat, penalty_freq, penalty_present,
-            dry_multiplier, dry_base, dry_allowed_length, dry_penalty_last_n,
+            dry_multiplier, dry_base, dry_allowed_length, dry_penalty_last_n, think_branch_penalty,
             top_k, top_p, min_p, xtc_probability, xtc_threshold, typ_p, top_n_sigma, temp,
             mirostat, mirostat_eta, mirostat_tau, adaptive_target, adaptive_decay);
 
     return std::string(result);
+}
+
+//
+// Training-free <think> overthinking-marker logit penalty sampler (Lotfi et al., 2026)
+//
+
+namespace {
+
+std::string tbp_ascii_lower(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back((c >= 'A' && c <= 'Z') ? (char) (c + ('a' - 'A')) : (char) c);
+    }
+    return out;
+}
+
+std::string tbp_trim_ws(const std::string & s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace((unsigned char) s[b])) {
+        ++b;
+    }
+    size_t e = s.size();
+    while (e > b && std::isspace((unsigned char) s[e - 1])) {
+        --e;
+    }
+    return s.substr(b, e - b);
+}
+
+bool tbp_is_leading_punct(char c) {
+    switch (c) {
+        case '.': case ',': case '!': case '?':
+        case ';': case ':': case '-': case '(':
+        case ')': case '"': case '\'':
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool tbp_is_trailing_punct(char c) {
+    switch (c) {
+        case '.': case ',': case '!': case '?':
+        case ';': case ':': case '-':
+            return true;
+        default:
+            return false;
+    }
+}
+
+void tbp_normalize_piece(const std::string & piece, std::string & out_exact, std::string & out_stripped) {
+    size_t b = 0;
+    while (b < piece.size() && (std::isspace((unsigned char) piece[b]) || tbp_is_leading_punct(piece[b]))) {
+        ++b;
+    }
+    size_t e = piece.size();
+    while (e > b && std::isspace((unsigned char) piece[e - 1])) {
+        --e;
+    }
+    out_exact = tbp_ascii_lower(piece.substr(b, e - b));
+    out_stripped = out_exact;
+    while (!out_stripped.empty() && tbp_is_trailing_punct(out_stripped.back())) {
+        out_stripped.pop_back();
+    }
+}
+
+std::vector<std::string> tbp_split_words(const std::string & s) {
+    std::vector<std::string> words;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace((unsigned char) s[i])) {
+            ++i;
+        }
+        const size_t start = i;
+        while (i < s.size() && !std::isspace((unsigned char) s[i])) {
+            ++i;
+        }
+        if (i > start) {
+            words.push_back(s.substr(start, i - start));
+        }
+    }
+    return words;
+}
+
+bool tbp_is_generic_starter(const std::string & w) {
+    static const std::unordered_set<std::string> k_generic = {
+        "let", "on", "in", "at", "to", "a", "an", "the", "i", "we",
+        "it", "so", "or", "if", "as", "of", "for", "and", "is", "are",
+    };
+    return k_generic.count(w) > 0;
+}
+
+bool tbp_ends_with_phrase(const std::string & text, const std::string & prefix) {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    const size_t start = text.size() - prefix.size();
+    if (text.compare(start, prefix.size(), prefix) != 0) {
+        return false;
+    }
+    if (start == 0) {
+        return true;
+    }
+    return !std::isalnum((unsigned char) text[start - 1]);
+}
+
+const std::vector<std::string> & tbp_default_markers() {
+    static const std::vector<std::string> k_defaults = {
+        "Wait",
+        "But",
+        "Alternatively",
+        "Hold on",
+        "Let me double check",
+        "However",
+        "Wait,",
+        "But,",
+        "Actually",
+        "Let me check",
+        "Let me re-verify",
+        "On the other hand",
+    };
+    return k_defaults;
+}
+
+struct think_branch_phrase_rule {
+    std::string prefix_lower;
+    std::vector<llama_token> next_tokens;
+};
+
+struct llama_sampler_think_branch_penalty {
+    const llama_vocab * vocab = nullptr;
+    std::vector<std::string> vocab_pieces;
+    float penalty = 0.0f;
+
+    std::vector<llama_token> think_open_tokens;
+    std::vector<llama_token> think_close_tokens;
+    std::vector<llama_token> branch_tokens;
+    std::vector<think_branch_phrase_rule> phrase_rules;
+
+    bool in_think = false;
+    std::string recent_text;
+
+    std::vector<llama_token> to_search;
+    std::vector<llama_token> active_phrase_tokens;
+};
+
+const char * llama_sampler_think_branch_penalty_name(const struct llama_sampler * /*smpl*/) {
+    return "think-branch-penalty";
+}
+
+void llama_sampler_think_branch_penalty_accept(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (llama_sampler_think_branch_penalty *) smpl->ctx;
+
+    if (std::binary_search(ctx->think_open_tokens.begin(), ctx->think_open_tokens.end(), token)) {
+        ctx->in_think = true;
+        ctx->recent_text.clear();
+        return;
+    }
+
+    if (std::binary_search(ctx->think_close_tokens.begin(), ctx->think_close_tokens.end(), token)) {
+        ctx->in_think = false;
+        ctx->recent_text.clear();
+        return;
+    }
+
+    std::string piece;
+    if (ctx->vocab != nullptr) {
+        if (token >= 0 && token < llama_vocab_n_tokens(ctx->vocab)) {
+            piece = common_token_to_piece(ctx->vocab, token, /*special=*/ true);
+        }
+    } else if (token >= 0 && (size_t) token < ctx->vocab_pieces.size()) {
+        piece = ctx->vocab_pieces[token];
+    }
+
+    if (piece.empty()) {
+        return;
+    }
+
+    ctx->recent_text += tbp_ascii_lower(piece);
+    constexpr size_t k_max_recent = 64;
+    if (ctx->recent_text.size() > k_max_recent) {
+        ctx->recent_text.erase(0, ctx->recent_text.size() - k_max_recent);
+    }
+
+    static const std::string k_open  = "<think>";
+    static const std::string k_close = "</think>";
+    const size_t pos_open  = ctx->recent_text.rfind(k_open);
+    const size_t pos_close = ctx->recent_text.rfind(k_close);
+
+    if (pos_open != std::string::npos || pos_close != std::string::npos) {
+        if (pos_close != std::string::npos && (pos_open == std::string::npos || pos_close > pos_open)) {
+            ctx->in_think = false;
+            ctx->recent_text.erase(0, pos_close + k_close.size());
+        } else {
+            ctx->in_think = true;
+            ctx->recent_text.erase(0, pos_open + k_open.size());
+        }
+    }
+}
+
+bool tbp_apply_tokens(
+        llama_token_data_array * cur_p,
+        const std::vector<llama_token> & tokens,
+        float penalty,
+        std::vector<llama_token> & to_search) {
+    if (tokens.empty()) {
+        return false;
+    }
+    bool modified = false;
+    to_search.clear();
+
+    for (llama_token tok : tokens) {
+        if (tok >= 0 && cur_p->size > (size_t) tok && cur_p->data[tok].id == tok) {
+            cur_p->data[tok].logit -= penalty;
+            modified = true;
+        } else {
+            to_search.push_back(tok);
+        }
+    }
+
+    if (!to_search.empty()) {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            if (std::binary_search(to_search.begin(), to_search.end(), cur_p->data[i].id)) {
+                cur_p->data[i].logit -= penalty;
+                modified = true;
+            }
+        }
+    }
+
+    return modified;
+}
+
+void llama_sampler_think_branch_penalty_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * ctx = (llama_sampler_think_branch_penalty *) smpl->ctx;
+
+    if (!ctx->in_think || ctx->penalty <= 0.0f) {
+        return;
+    }
+
+    bool modified = tbp_apply_tokens(cur_p, ctx->branch_tokens, ctx->penalty, ctx->to_search);
+
+    if (!ctx->phrase_rules.empty() && !ctx->recent_text.empty()) {
+        size_t trimmed_len = ctx->recent_text.size();
+        while (trimmed_len > 0 && std::isspace((unsigned char) ctx->recent_text[trimmed_len - 1])) {
+            --trimmed_len;
+        }
+        if (trimmed_len > 0) {
+            const std::string trimmed = ctx->recent_text.substr(0, trimmed_len);
+            ctx->active_phrase_tokens.clear();
+            for (const auto & rule : ctx->phrase_rules) {
+                if (tbp_ends_with_phrase(trimmed, rule.prefix_lower)) {
+                    ctx->active_phrase_tokens.insert(
+                        ctx->active_phrase_tokens.end(),
+                        rule.next_tokens.begin(),
+                        rule.next_tokens.end());
+                }
+            }
+            if (!ctx->active_phrase_tokens.empty()) {
+                std::sort(ctx->active_phrase_tokens.begin(), ctx->active_phrase_tokens.end());
+                ctx->active_phrase_tokens.erase(
+                    std::unique(ctx->active_phrase_tokens.begin(), ctx->active_phrase_tokens.end()),
+                    ctx->active_phrase_tokens.end());
+                if (tbp_apply_tokens(cur_p, ctx->active_phrase_tokens, ctx->penalty, ctx->to_search)) {
+                    modified = true;
+                }
+            }
+        }
+    }
+
+    if (modified) {
+        cur_p->sorted = false;
+    }
+}
+
+void llama_sampler_think_branch_penalty_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_think_branch_penalty *) smpl->ctx;
+    ctx->in_think = false;
+    ctx->recent_text.clear();
+}
+
+struct llama_sampler * llama_sampler_think_branch_penalty_clone(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_think_branch_penalty *) smpl->ctx;
+    auto * copy = new llama_sampler_think_branch_penalty(*ctx);
+    copy->to_search.clear();
+    copy->active_phrase_tokens.clear();
+    return llama_sampler_init(smpl->iface, copy);
+}
+
+void llama_sampler_think_branch_penalty_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_think_branch_penalty *) smpl->ctx;
+}
+
+struct llama_sampler_i llama_sampler_think_branch_penalty_i = {
+    /* .name              = */ llama_sampler_think_branch_penalty_name,
+    /* .accept            = */ llama_sampler_think_branch_penalty_accept,
+    /* .apply             = */ llama_sampler_think_branch_penalty_apply,
+    /* .reset             = */ llama_sampler_think_branch_penalty_reset,
+    /* .clone             = */ llama_sampler_think_branch_penalty_clone,
+    /* .free              = */ llama_sampler_think_branch_penalty_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+};
+
+template <typename PieceFn>
+llama_sampler_think_branch_penalty * tbp_build_ctx(
+        const llama_vocab * vocab,
+        int32_t n_vocab,
+        PieceFn && get_piece,
+        float penalty,
+        const std::vector<std::string> & markers) {
+    auto * ctx = new llama_sampler_think_branch_penalty();
+    ctx->vocab   = vocab;
+    ctx->penalty = penalty;
+
+    const auto & effective_markers = markers.empty() ? tbp_default_markers() : markers;
+
+    std::unordered_set<std::string> direct_targets;
+    std::map<std::string, std::unordered_set<std::string>> phrase_targets;
+
+    for (const auto & raw_marker : effective_markers) {
+        const std::string trimmed = tbp_trim_ws(tbp_ascii_lower(raw_marker));
+        if (trimmed.empty()) {
+            continue;
+        }
+        auto words = tbp_split_words(trimmed);
+        std::vector<std::string> clean_words;
+        clean_words.reserve(words.size());
+        for (const auto & w : words) {
+            std::string cw = w;
+            while (!cw.empty() && tbp_is_trailing_punct(cw.back())) {
+                cw.pop_back();
+            }
+            if (!cw.empty()) {
+                clean_words.push_back(std::move(cw));
+            }
+        }
+        if (clean_words.empty()) {
+            continue;
+        }
+
+        direct_targets.insert(trimmed);
+        {
+            std::string full_clean = clean_words[0];
+            for (size_t i = 1; i < clean_words.size(); ++i) {
+                full_clean += ' ';
+                full_clean += clean_words[i];
+            }
+            direct_targets.insert(full_clean);
+        }
+
+        if (clean_words.size() == 1) {
+            direct_targets.insert(clean_words[0]);
+        } else {
+            if (!tbp_is_generic_starter(clean_words[0])) {
+                direct_targets.insert(clean_words[0]);
+            }
+
+            const size_t min_prefix_words = (clean_words.size() >= 3 && tbp_is_generic_starter(clean_words[0])) ? 2 : 1;
+            std::string prefix = clean_words[0];
+            for (size_t i = 1; i < clean_words.size(); ++i) {
+                if (i >= min_prefix_words) {
+                    const std::string & next_w = clean_words[i];
+                    phrase_targets[prefix].insert(next_w);
+                    const size_t dash = next_w.find('-');
+                    if (dash != std::string::npos && dash > 0 && dash + 1 < next_w.size()) {
+                        const std::string head = next_w.substr(0, dash);
+                        const std::string tail = next_w.substr(dash + 1);
+                        phrase_targets[prefix].insert(head);
+                        phrase_targets[prefix + " " + head + "-"].insert(tail);
+                        phrase_targets[prefix + " " + head].insert(tail);
+                    }
+                    if (i + 1 < clean_words.size()) {
+                        std::string rem = next_w;
+                        for (size_t j = i + 1; j < clean_words.size(); ++j) {
+                            rem += ' ';
+                            rem += clean_words[j];
+                        }
+                        phrase_targets[prefix].insert(rem);
+                    }
+                }
+                prefix += ' ';
+                prefix += clean_words[i];
+            }
+        }
+    }
+
+    ctx->phrase_rules.reserve(phrase_targets.size());
+    std::unordered_map<std::string, std::vector<size_t>> target_to_rules;
+    for (const auto & kv : phrase_targets) {
+        const size_t rule_idx = ctx->phrase_rules.size();
+        ctx->phrase_rules.push_back({ kv.first, {} });
+        for (const auto & target : kv.second) {
+            target_to_rules[target].push_back(rule_idx);
+        }
+    }
+
+    std::string norm_exact;
+    std::string norm_stripped;
+    for (llama_token tok = 0; tok < n_vocab; ++tok) {
+        const std::string piece = get_piece(tok);
+        if (piece.empty()) {
+            continue;
+        }
+        if (piece.find('<') != std::string::npos) {
+            const std::string tl = tbp_trim_ws(tbp_ascii_lower(piece));
+            if (tl == "<think>") {
+                ctx->think_open_tokens.push_back(tok);
+                continue;
+            }
+            if (tl == "</think>") {
+                ctx->think_close_tokens.push_back(tok);
+                continue;
+            }
+        }
+
+        tbp_normalize_piece(piece, norm_exact, norm_stripped);
+        if (norm_exact.empty() && norm_stripped.empty()) {
+            continue;
+        }
+
+        if (direct_targets.count(norm_exact) || (!norm_stripped.empty() && direct_targets.count(norm_stripped))) {
+            ctx->branch_tokens.push_back(tok);
+            continue;
+        }
+
+        auto it_e = target_to_rules.find(norm_exact);
+        if (it_e != target_to_rules.end()) {
+            for (size_t r : it_e->second) {
+                ctx->phrase_rules[r].next_tokens.push_back(tok);
+            }
+        }
+        if (!norm_stripped.empty() && norm_stripped != norm_exact) {
+            auto it_s = target_to_rules.find(norm_stripped);
+            if (it_s != target_to_rules.end()) {
+                for (size_t r : it_s->second) {
+                    ctx->phrase_rules[r].next_tokens.push_back(tok);
+                }
+            }
+        }
+    }
+
+    // Deduplicate and prune empty phrase rules
+    for (auto & rule : ctx->phrase_rules) {
+        std::sort(rule.next_tokens.begin(), rule.next_tokens.end());
+        rule.next_tokens.erase(
+            std::unique(rule.next_tokens.begin(), rule.next_tokens.end()),
+            rule.next_tokens.end());
+    }
+    ctx->phrase_rules.erase(
+        std::remove_if(ctx->phrase_rules.begin(), ctx->phrase_rules.end(),
+            [](const think_branch_phrase_rule & r) { return r.next_tokens.empty(); }),
+        ctx->phrase_rules.end());
+
+    return ctx;
+}
+
+} // namespace
+
+llama_sampler * llama_sampler_init_think_branch_penalty(
+        const llama_vocab * vocab,
+        float penalty,
+        const std::vector<std::string> & markers) {
+    const int32_t n_vocab = vocab ? llama_vocab_n_tokens(vocab) : 0;
+    auto * ctx = tbp_build_ctx(
+        vocab,
+        n_vocab,
+        [vocab](llama_token tok) {
+            return common_token_to_piece(vocab, tok, /*special=*/ true);
+        },
+        penalty,
+        markers);
+    return llama_sampler_init(&llama_sampler_think_branch_penalty_i, ctx);
+}
+
+llama_sampler * llama_sampler_init_think_branch_penalty_from_pieces(
+        const std::vector<std::string> & vocab_pieces,
+        float penalty,
+        const std::vector<std::string> & markers) {
+    auto * ctx = tbp_build_ctx(
+        nullptr,
+        (int32_t) vocab_pieces.size(),
+        [&vocab_pieces](llama_token tok) -> const std::string & {
+            return vocab_pieces[(size_t) tok];
+        },
+        penalty,
+        markers);
+    ctx->vocab_pieces = vocab_pieces;
+    return llama_sampler_init(&llama_sampler_think_branch_penalty_i, ctx);
+}
+
+void llama_sampler_think_branch_penalty_set_in_think(llama_sampler * smpl, bool in_think) {
+    if (!smpl || smpl->iface != &llama_sampler_think_branch_penalty_i) {
+        return;
+    }
+    auto * ctx = (llama_sampler_think_branch_penalty *) smpl->ctx;
+    ctx->in_think = in_think;
+    ctx->recent_text.clear();
+}
+
+bool llama_sampler_think_branch_penalty_get_in_think(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_think_branch_penalty_i) {
+        return false;
+    }
+    const auto * ctx = (const llama_sampler_think_branch_penalty *) smpl->ctx;
+    return ctx->in_think;
+}
+
+void common_sampler_set_in_think(struct common_sampler * gsmpl, bool in_think) {
+    if (!gsmpl || !gsmpl->chain) {
+        return;
+    }
+    const int n = llama_sampler_chain_n(gsmpl->chain);
+    for (int i = 0; i < n; ++i) {
+        llama_sampler * smpl = llama_sampler_chain_get(gsmpl->chain, i);
+        if (smpl && smpl->iface == &llama_sampler_think_branch_penalty_i) {
+            llama_sampler_think_branch_penalty_set_in_think(smpl, in_think);
+        }
+    }
 }
 
 struct common_sampler * common_sampler_init(const struct llama_model * model, struct common_params_sampling & params) {
@@ -252,6 +775,10 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
 
     if (params.has_logit_bias()) {
         samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), params.logit_bias.size(), params.logit_bias.data()));
+    }
+
+    if (params.think_branch_penalty > 0.0f) {
+        samplers.push_back(llama_sampler_init_think_branch_penalty(vocab, params.think_branch_penalty, params.think_branch_markers));
     }
 
     if (params.mirostat == 0) {
@@ -348,8 +875,8 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if (grmr && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
+    if ((grmr || params.think_branch_penalty > 0.0f) && params.backend_sampling) {
+        LOG_WRN("%s: backend sampling is not compatible with grammar or think_branch_penalty, disabling\n", __func__);
 
         params.backend_sampling = false;
     }

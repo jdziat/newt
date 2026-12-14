@@ -93,24 +93,29 @@ FILE * fopen64(const char * p, const char * m) {
     note_open(p);
     return real(p, m);
 }
+#ifdef O_TMPFILE
+#define TP_LOCKSTEP_OPEN_MODE_MASK (O_CREAT | O_TMPFILE)
+#else
+#define TP_LOCKSTEP_OPEN_MODE_MASK (O_CREAT)
+#endif
 int open(const char * p, int flags, ...) {
     static auto real = (int (*)(const char *, int, ...)) dlsym(RTLD_NEXT, "open");
     mode_t mode = 0;
-    if (flags & (O_CREAT | O_TMPFILE)) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (flags & TP_LOCKSTEP_OPEN_MODE_MASK) { va_list ap; va_start(ap, flags); mode = (mode_t) va_arg(ap, int); va_end(ap); }
     note_open(p);
     return real(p, flags, mode);
 }
 int open64(const char * p, int flags, ...) {
     static auto real = (int (*)(const char *, int, ...)) dlsym(RTLD_NEXT, "open64");
     mode_t mode = 0;
-    if (flags & (O_CREAT | O_TMPFILE)) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (flags & TP_LOCKSTEP_OPEN_MODE_MASK) { va_list ap; va_start(ap, flags); mode = (mode_t) va_arg(ap, int); va_end(ap); }
     note_open(p);
     return real(p, flags, mode);
 }
 int openat(int dirfd, const char * p, int flags, ...) {
     static auto real = (int (*)(int, const char *, int, ...)) dlsym(RTLD_NEXT, "openat");
     mode_t mode = 0;
-    if (flags & (O_CREAT | O_TMPFILE)) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (flags & TP_LOCKSTEP_OPEN_MODE_MASK) { va_list ap; va_start(ap, flags); mode = (mode_t) va_arg(ap, int); va_end(ap); }
     note_open(p);
     return real(dirfd, p, flags, mode);
 }

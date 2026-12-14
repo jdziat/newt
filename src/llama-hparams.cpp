@@ -30,16 +30,18 @@ bool llama_hparams::is_swa_any() const {
 }
 
 uint32_t llama_hparams::n_head(uint32_t il) const {
-    if (il < n_layer) {
-        return n_head_arr[il];
+    const uint32_t pil = physical_layer(il);
+    if (pil < n_layer) {
+        return n_head_arr[pil];
     }
 
     GGML_ABORT("fatal error");
 }
 
 uint32_t llama_hparams::n_head_kv(uint32_t il) const {
-    if (il < n_layer) {
-        return n_head_kv_arr[il];
+    const uint32_t pil = physical_layer(il);
+    if (pil < n_layer) {
+        return n_head_kv_arr[pil];
     }
 
     GGML_ABORT("fatal error");
@@ -157,6 +159,12 @@ uint32_t llama_hparams::n_embd_v_gqa_max() const {
 }
 
 uint32_t llama_hparams::n_embd_r() const {
+    if (inkling_d_rel != 0 && n_shortconv_l_cache > 1) {
+        // Inkling-2-Loop: 4 short causal convolutions per effective cache layer
+        // [K_sconv (n_embd_k_gqa), V_sconv (n_embd_v_gqa), post_attn_sconv (n_embd), post_mlp_sconv (n_embd)]
+        return (n_shortconv_l_cache - 1) * (n_embd_k_gqa_max() + n_embd_v_gqa_max() + 2 * n_embd);
+    }
+
     if (wkv_head_size != 0) {
         // for RWKV models
         return token_shift_count * n_embd;
@@ -214,8 +222,9 @@ uint32_t llama_hparams::n_embd_s() const {
 }
 
 bool llama_hparams::is_recurrent(uint32_t il) const {
-    if (il < n_layer) {
-        return recurrent_layer_arr[il];
+    const uint32_t pil = physical_layer(il);
+    if (pil < n_layer) {
+        return recurrent_layer_arr[pil];
     }
 
     GGML_ABORT("%s: il (%u) out of bounds (n_layer: %u)\n", __func__, il, n_layer);
@@ -226,8 +235,9 @@ uint32_t llama_hparams::n_pos_per_embd() const {
 }
 
 bool llama_hparams::is_swa(uint32_t il) const {
-    if (il < n_layer) {
-        return swa_layers[il];
+    const uint32_t pil = physical_layer(il);
+    if (pil < n_layer) {
+        return swa_layers[pil];
     }
 
     GGML_ABORT("fatal error");
@@ -263,8 +273,9 @@ bool llama_hparams::has_kv(uint32_t il) const {
 
 uint32_t llama_hparams::n_layer_kv() const {
     uint32_t res = 0;
+    const uint32_t n_lc = n_layer_cache();
 
-    for (uint32_t il = 0; il < n_layer; ++il) {
+    for (uint32_t il = 0; il < n_lc; ++il) {
         if (has_kv(il)) {
             res++;
         }

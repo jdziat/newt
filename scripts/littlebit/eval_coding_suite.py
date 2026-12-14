@@ -361,31 +361,32 @@ def chat_complete(base_url: str, messages: list, max_tokens: int, temperature: f
     return msg, usage
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--base-url", default="http://127.0.0.1:8080")
-    ap.add_argument("--max-turns", type=int, default=3)
-    ap.add_argument("--max-tokens", type=int, default=2048)
-    ap.add_argument("--temperature", type=float, default=0.2)
-    ap.add_argument("--no-think", action="store_true")
-    ap.add_argument("--out-json", default="coding_eval_results.json")
-    args = ap.parse_args(argv)
-
+def evaluate_endpoint(
+    base_url: str,
+    *,
+    max_turns: int = 3,
+    max_tokens: int = 2048,
+    temperature: float = 0.2,
+    no_think: bool = False,
+    log=print,
+) -> dict:
+    """Run all TASKS against an OpenAI-compatible chat endpoint and return a summary dict."""
     sys_prompt = (
         "You are an expert software engineer. Write clean, bug-free, self-contained Python 3 code "
         "or exact JSON matching every requirement."
     )
-    if args.no_think:
+    if no_think:
         sys_prompt += " /no_think"
 
-    results, pass1, passk, total_tok, total_s = [], 0, 0, 0, 0.0
+    results, pass1, passk, tool_pass, total_tok, total_s = [], 0, 0, 0, 0, 0.0
     for task in TASKS:
-        print(f"\n=== [{task.id}] {task.title} ===", flush=True)
+        if log:
+            log(f"\n=== [{task.id}] {task.title} ===", flush=True)
         messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": task.prompt}]
         passed_turn: Optional[int] = None
         last_err, turn_logs = "", []
-        for turn in range(1, args.max_turns + 1):
-            reply, usage = chat_complete(args.base_url, messages, args.max_tokens, args.temperature, args.no_think)
+        for turn in range(1, max_turns + 1):
+            reply, usage = chat_complete(base_url, messages, max_tokens, temperature, no_think)
             if task.kind == "json_tool":
                 ok, out = validate_tool_json(reply)
             else:
@@ -393,7 +394,8 @@ def main(argv=None):
             total_tok += usage.get("completion_tokens", 0)
             total_s += usage.get("wall_s", 0.0)
             turn_logs.append({"turn": turn, "passed": ok, "usage": usage, "output_tail": out[-400:]})
-            print(f"  turn {turn}: {'PASS' if ok else 'FAIL'} ({usage.get('completion_tokens', 0)} tok, {usage.get('tok_per_s', 0)} tok/s)", flush=True)
+            if log:
+                log(f"  turn {turn}: {'PASS' if ok else 'FAIL'} ({usage.get('completion_tokens', 0)} tok, {usage.get('tok_per_s', 0)} tok/s)", flush=True)
             if ok:
                 passed_turn = turn
                 break
@@ -404,22 +406,46 @@ def main(argv=None):
             pass1 += 1
         if passed_turn is not None:
             passk += 1
+            if task.kind == "json_tool":
+                tool_pass += 1
         results.append({"id": task.id, "title": task.title, "category": task.category,
                         "passed_turn": passed_turn, "turns": turn_logs, "last_error": "" if passed_turn else last_err[-500:]})
 
-    summary = {
+    return {
         "total_tasks": len(TASKS),
+        "pass1": pass1,
+        "pass_k": passk,
         "pass_at_1": pass1,
         "pass_at_k": passk,
-        "max_turns": args.max_turns,
+        "tool_json_pass": tool_pass,
+        "max_turns": max_turns,
         "pass_at_1_rate": round(pass1 / len(TASKS), 4),
         "pass_at_k_rate": round(passk / len(TASKS), 4),
         "avg_tok_per_s": round(total_tok / total_s, 2) if total_s > 0 else 0.0,
         "tasks": results,
     }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--base-url", default="http://127.0.0.1:8080")
+    ap.add_argument("--max-turns", type=int, default=3)
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--temperature", type=float, default=0.2)
+    ap.add_argument("--no-think", action="store_true")
+    ap.add_argument("--out-json", default="coding_eval_results.json")
+    args = ap.parse_args(argv)
+
+    summary = evaluate_endpoint(
+        args.base_url,
+        max_turns=args.max_turns,
+        max_tokens=args.max_tokens,
+        temperature=args.temperature,
+        no_think=args.no_think,
+    )
     with open(args.out_json, "w") as f:
         json.dump(summary, f, indent=2)
-    print(f"\nSUMMARY: Pass@1 = {pass1}/{len(TASKS)}, Pass@{args.max_turns} = {passk}/{len(TASKS)}, avg = {summary['avg_tok_per_s']:.1f} tok/s", flush=True)
+    print(f"\nSUMMARY: Pass@1 = {summary['pass_at_1']}/{len(TASKS)}, Pass@{args.max_turns} = {summary['pass_at_k']}/{len(TASKS)}, avg = {summary['avg_tok_per_s']:.1f} tok/s", flush=True)
 
 
 if __name__ == "__main__":

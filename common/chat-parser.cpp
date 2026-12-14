@@ -926,6 +926,31 @@ static void common_chat_parse_qwen4_xml(common_chat_msg_parser & builder) {
         form.scope_end   = "</tool_call>";
         return form;
     })();
+    // When thinking was forced open by the Qwen4 prompt ("<think>") and the completed reply
+    // omitted "</think>" (e.g. max_tokens exhaustion or direct answer/tool call), fall back to
+    // parsing content + XML tool calls so choices[0].message.content is never silently empty.
+    if (!builder.is_partial() &&
+            builder.syntax().thinking_forced_open &&
+            builder.syntax().reasoning_format != COMMON_REASONING_FORMAT_NONE &&
+            !builder.syntax().reasoning_in_content &&
+            builder.input().find("</think>") == std::string::npos) {
+        common_chat_parser_params no_open = builder.syntax();
+        no_open.thinking_forced_open = false;
+        common_chat_msg_parser fallback(builder.input(), /* is_partial = */ false, no_open);
+        fallback.consume_reasoning_with_xml_tool_calls(form);
+        fallback.finish();
+        const auto & fb = fallback.result();
+        if (!fb.content.empty()) {
+            builder.add_content(fb.content);
+        } else if (fb.tool_calls.empty() && !fb.reasoning_content.empty()) {
+            builder.add_content(fb.reasoning_content);
+        }
+        for (const auto & tc : fb.tool_calls) {
+            builder.add_tool_call(tc.name, tc.id, tc.arguments);
+        }
+        builder.move_to(builder.input().size());
+        return;
+    }
     builder.consume_reasoning_with_xml_tool_calls(form);
 }
 

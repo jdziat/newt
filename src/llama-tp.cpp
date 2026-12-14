@@ -304,7 +304,7 @@ struct tp_comm::impl {
                 so_err = -1;
             }
             char      buf[192];
-#ifdef __linux__
+#if defined(TCP_INFO) && defined(__linux__)
             tcp_info  ti{};
             socklen_t tl = sizeof(ti);
             if (getsockopt(l.fd, IPPROTO_TCP, TCP_INFO, &ti, &tl) == 0) {
@@ -314,8 +314,17 @@ struct tp_comm::impl {
             } else {
                 snprintf(buf, sizeof(buf), " [%zu tx_seq=%u rx_seq=%u so_error=%d tcp_info=unavailable]", i, l.tx_seq, l.rx_seq, so_err);
             }
+#elif defined(TCP_CONNECTION_INFO) && defined(__APPLE__)
+            tcp_connection_info ti{};
+            socklen_t tl = sizeof(ti);
+            if (getsockopt(l.fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &ti, &tl) == 0) {
+                snprintf(buf, sizeof(buf), " [%zu tx_seq=%u rx_seq=%u so_error=%d tcp_state=%u total_retrans=%u]", i,
+                         l.tx_seq, l.rx_seq, so_err, (unsigned) ti.tcpi_state, (unsigned) ti.tcpi_txretransmitpackets);
+            } else {
+                snprintf(buf, sizeof(buf), " [%zu tx_seq=%u rx_seq=%u so_error=%d tcp_info=unavailable]", i, l.tx_seq, l.rx_seq, so_err);
+            }
 #else
-            snprintf(buf, sizeof(buf), " [%zu tx_seq=%u rx_seq=%u so_error=%d tcp_info=unavailable]", i, l.tx_seq, l.rx_seq, so_err);
+            snprintf(buf, sizeof(buf), " [%zu tx_seq=%u rx_seq=%u so_error=%d tcp_info=unsupported]", i, l.tx_seq, l.rx_seq, so_err);
 #endif
             out += buf;
         }

@@ -1,0 +1,126 @@
+#version 450
+
+// GGML_OP_LITTLEBIT_MUL_MAT_ID (see ggml_littlebit_mul_mat_id, ggml_littlebit_mul_mat_id_res).
+// MoE / Sub-MoE factored 1-bit linear: for every (slot, token) pair gc = tok * n_used + slot,
+// selects expert e = ids[tok * ids_s1 + slot * ids_s0] and computes:
+//   a[j] = l_e[j] * sum_i V_e[i][j] * g_e[i] * x[tok, slot % n_x, i]
+//   y[k] = h_e[k] * sum_j U_e[k][j] * a[j]
+//
+// Fused primary+residual (src[7..11]) runs a second dispatch with accum = 1u into the same dst buffer.
+// All byte/F16 tensors are bound as uint words so no 8-bit or 16-bit storage extension is required.
+
+#define WG   256
+#define RMAX 4096
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer U0   { uint uw[]; };    // u_sign bytes [rb, d_out, n_expert]
+layout(binding = 1) readonly buffer X0   { float xv[]; };   // activations F32 [d_in, n_x, n_tok]
+layout(binding = 2) readonly buffer V0   { uint vw[]; };    // v_sign bytes [rb, d_in, n_expert]
+layout(binding = 3) readonly buffer H0   { uint hw[]; };    // h F16 pairs [d_out, n_expert]
+layout(binding = 4) readonly buffer G0   { uint gw[]; };    // g F16 pairs [d_in, n_expert]
+layout(binding = 5) readonly buffer L0   { uint lw[]; };    // l F16 pairs [r, n_expert]
+layout(binding = 6) readonly buffer IDS0 { int idsv[]; };   // expert ids I32 [n_used, n_tok]
+layout(binding = 7) buffer D0            { float dv[]; };   // output F32 [d_out, n_used, n_tok]
+
+layout(push_constant) uniform PushConstants {
+    uint d_out, d_in, r, rb;
+    uint n_used, n_x, c0;
+    uint u_off, u_stride, u_es;   // bytes
+    uint v_off, v_stride, v_es;   // bytes
+    uint h_off, h_es;             // bytes
+    uint g_off, g_es;             // bytes
+    uint l_off, l_es;             // bytes
+    uint x_off, x_stride, x_tok_stride; // floats
+    uint ids_off, ids_s0, ids_s1;       // ints
+    uint d_off;                         // floats
+    uint accum;                         // 0 = write, 1 = add (fused pri+res)
+};
+
+shared float lat[RMAX];
+
+uint byte_at(const uint word, const uint b) {
+    return (word >> (8u * (b & 3u))) & 0xFFu;
+}
+
+float f16_at_h(const uint base, const uint idx) {
+    const uint byte_pos = base + idx * 2u;
+    const vec2 p = unpackHalf2x16(hw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+float f16_at_g(const uint base, const uint idx) {
+    const uint byte_pos = base + idx * 2u;
+    const vec2 p = unpackHalf2x16(gw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+float f16_at_l(const uint base, const uint idx) {
+    const uint byte_pos = base + idx * 2u;
+    const vec2 p = unpackHalf2x16(lw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint tile = gl_WorkGroupID.x;
+    const uint gc   = c0 + gl_WorkGroupID.y;
+
+    const uint tok  = gc / n_used;
+    const uint slot = gc % n_used;
+    const int  e_i  = idsv[ids_off + tok * ids_s1 + slot * ids_s0];
+
+    // Workgroup-uniform guard for negative/skipped expert ids
+    if (e_i < 0) {
+        const uint k = tile * WG + tid;
+        if (k < d_out && accum == 0u) {
+            dv[d_off + gc * d_out + k] = 0.0;
+        }
+        return;
+    }
+
+    const uint e      = uint(e_i);
+    const uint x_base = x_off + tok * x_tok_stride + (slot % n_x) * x_stride;
+    const uint u_base = u_off + e * u_es;
+    const uint v_base = v_off + e * v_es;
+    const uint h_base = h_off + e * h_es;
+    const uint g_base = g_off + e * g_es;
+    const uint l_base = l_off + e * l_es;
+
+    // phase 1: latent activations for expert e
+    for (uint j = tid; j < r; j += WG) {
+        const uint jb  = j >> 3;
+        const uint bit = j & 7u;
+        float acc = 0.0;
+        for (uint i = 0u; i < d_in; ++i) {
+            const float t   = xv[x_base + i] * f16_at_g(g_base, i);
+            const uint  pos = v_base + i * v_stride + jb;
+            const uint  by  = byte_at(vw[pos >> 2], pos);
+            acc += (((by >> bit) & 1u) != 0u) ? t : -t;
+        }
+        lat[j] = acc * f16_at_l(l_base, j);
+    }
+    barrier();
+
+    // phase 2: one output row per thread
+    const uint k = tile * WG + tid;
+    if (k < d_out) {
+        float acc = 0.0;
+        for (uint jb = 0u; jb < rb; ++jb) {
+            const uint pos  = u_base + k * u_stride + jb;
+            const uint by   = byte_at(uw[pos >> 2], pos);
+            const uint jmax = min(8u, r - jb * 8u);
+            for (uint bit = 0u; bit < jmax; ++bit) {
+                const float a = lat[jb * 8u + bit];
+                acc += (((by >> bit) & 1u) != 0u) ? a : -a;
+            }
+        }
+        const float y     = acc * f16_at_h(h_base, k);
+        const uint  d_idx = d_off + gc * d_out + k;
+        if (accum != 0u) {
+            dv[d_idx] += y;
+        } else {
+            dv[d_idx] = y;
+        }
+    }
+}

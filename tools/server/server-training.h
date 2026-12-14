@@ -194,11 +194,12 @@ struct training_job_config {
     float       lr_min          = -1.0f;
     float       lr_decay_epochs = -1.0f;
     float       weight_decay    = 0.0f;
-    std::string optimizer       = "adamw"; // adamw | sgd | sgdm | lion | adafactor | adamw8bit | adamw4bit (docs/training-optimizers.md)
-    bool        cautious        = false;   // Cautious sign-alignment update mask (arXiv 2411.16085)
+    std::string optimizer       = "adamw"; // adamw | sgd | sgdm | lion | adafactor | adamw8bit | adamw4bit | lion8bit | lion4bit | adopt | apollo | dion | resqadam | meqmuon | normuon (docs/training-optimizers.md)
     std::string master_weights  = "none";  // "none" (BF16 / F16 parameters: stochastic rounding) | "fp32" (F32 master copy)
     std::string adapter_dtype   = "f32";   // LoRA A / B dtype: f32 | bf16 | f16
     uint32_t    sr_seed         = 0;       // stochastic rounding seed
+    int         resqadam_rank   = 0;       // ResQAdam principal subspace rank (1..1024; 0 = 32)
+    bool        cautious        = false;   // cautious sign-alignment update mask (arXiv:2411.16085)
     float       val_split       = 0.05f;
     int         stride          = 0;       // 0 = n_ctx/2
     std::string save_path;                 // path for checkpoint save

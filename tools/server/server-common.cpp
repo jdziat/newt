@@ -1188,27 +1188,77 @@ json oaicompat_chat_params_parse(
     }
 
     // merge the template args provided from command line with the args provided in the user request
+    if (body.contains("chat_template_kwargs") && !body.at("chat_template_kwargs").is_null() && !body.at("chat_template_kwargs").is_object()) {
+        throw std::invalid_argument("'chat_template_kwargs' must be an object");
+    }
     auto chat_template_kwargs_object = json_value(body, "chat_template_kwargs", json::object());
     inputs.chat_template_kwargs = opt.chat_template_kwargs;
     for (const auto & item : chat_template_kwargs_object.items()) {
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
     }
 
-    // deepseek4: the template reads `enable_thinking` as a plain variable, and the generic template route forwards no variable of its own (the support probe
-    // renders the same prompt for true and false, so the server default above resolves to false). Pass the value explicitly so the rendered mode never depends
-    // on how an undefined variable evaluates: the request's / --chat-template-kwargs value when given, else the server default.
-    if (opt.explicit_enable_thinking && inputs.chat_template_kwargs.find("enable_thinking") == inputs.chat_template_kwargs.end()) {
-        inputs.chat_template_kwargs["enable_thinking"] = opt.enable_thinking ? "true" : "false";
+    const bool req_has_enable_thinking =
+        chat_template_kwargs_object.contains("enable_thinking") && !chat_template_kwargs_object.at("enable_thinking").is_null();
+    const bool req_has_effort_kwarg =
+        chat_template_kwargs_object.contains("reasoning_effort") && !chat_template_kwargs_object.at("reasoning_effort").is_null();
+
+    // Parse OpenAI top-level "reasoning_effort" or Responses-style "reasoning": {"effort": "..."}
+    std::string req_reasoning_effort;
+    if (body.contains("reasoning_effort") && !body.at("reasoning_effort").is_null()) {
+        if (!body.at("reasoning_effort").is_string() || body.at("reasoning_effort").get<std::string>().empty()) {
+            throw std::invalid_argument("invalid \"reasoning_effort\" (expected non-empty string)");
+        }
+        req_reasoning_effort = body.at("reasoning_effort").get<std::string>();
+    } else if (body.contains("reasoning") && !body.at("reasoning").is_null()) {
+        if (!body.at("reasoning").is_object()) {
+            throw std::invalid_argument("'reasoning' must be an object");
+        }
+        const auto & reasoning = body.at("reasoning");
+        if (reasoning.contains("effort") && !reasoning.at("effort").is_null()) {
+            if (!reasoning.at("effort").is_string() || reasoning.at("effort").get<std::string>().empty()) {
+                throw std::invalid_argument("invalid \"reasoning.effort\" (expected non-empty string)");
+            }
+            req_reasoning_effort = reasoning.at("effort").get<std::string>();
+        }
     }
 
-    // parse the "enable_thinking" kwarg to override the default value
-    auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
-    if (enable_thinking_kwarg == "true") {
-        inputs.enable_thinking = true;
-    } else if (enable_thinking_kwarg == "false") {
-        inputs.enable_thinking = false;
-    } else if (!enable_thinking_kwarg.empty() && enable_thinking_kwarg[0] == '"') {
-        throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
+    // Forward top-level reasoning_effort / reasoning.effort unless chat_template_kwargs explicitly set reasoning_effort
+    std::string effective_reasoning_effort;
+    if (req_has_effort_kwarg) {
+        const auto & kw_effort = chat_template_kwargs_object.at("reasoning_effort");
+        if (!kw_effort.is_string() || kw_effort.get<std::string>().empty()) {
+            throw std::invalid_argument("invalid \"chat_template_kwargs.reasoning_effort\" (expected non-empty string)");
+        }
+        effective_reasoning_effort = kw_effort.get<std::string>();
+    } else if (!req_reasoning_effort.empty()) {
+        inputs.chat_template_kwargs["reasoning_effort"] = json(req_reasoning_effort).dump();
+        effective_reasoning_effort = req_reasoning_effort;
+    }
+
+    const bool req_supplied_reasoning_effort = !effective_reasoning_effort.empty();
+
+    if (req_supplied_reasoning_effort && !req_has_enable_thinking) {
+        // Explicit per-request reasoning_effort without explicit enable_thinking overrides any inherited startup enable_thinking
+        // (prevents templates like Qwen4 from rejecting mismatched startup enable_thinking vs per-request reasoning_effort).
+        inputs.chat_template_kwargs.erase("enable_thinking");
+        inputs.enable_thinking = (effective_reasoning_effort != "none" && effective_reasoning_effort != "off");
+    } else {
+        // deepseek4: the template reads `enable_thinking` as a plain variable, and the generic template route forwards no variable of its own (the support probe
+        // renders the same prompt for true and false, so the server default above resolves to false). Pass the value explicitly so the rendered mode never depends
+        // on how an undefined variable evaluates: the request's / --chat-template-kwargs value when given, else the server default.
+        if (opt.explicit_enable_thinking && inputs.chat_template_kwargs.find("enable_thinking") == inputs.chat_template_kwargs.end()) {
+            inputs.chat_template_kwargs["enable_thinking"] = opt.enable_thinking ? "true" : "false";
+        }
+
+        // parse the "enable_thinking" kwarg to override the default value
+        auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
+        if (enable_thinking_kwarg == "true") {
+            inputs.enable_thinking = true;
+        } else if (enable_thinking_kwarg == "false") {
+            inputs.enable_thinking = false;
+        } else if (!enable_thinking_kwarg.empty() && enable_thinking_kwarg[0] == '"') {
+            throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
+        }
     }
 
     // if the assistant message appears at the end of list, we do not add end-of-turn token
@@ -1582,6 +1632,22 @@ json convert_responses_to_chatcmpl(const json & response_body) {
         chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];
     }
 
+    if (response_body.contains("reasoning") && !response_body.at("reasoning").is_null()) {
+        if (!response_body.at("reasoning").is_object()) {
+            throw std::invalid_argument("'reasoning' must be an object");
+        }
+        const auto & reasoning = response_body.at("reasoning");
+        if (reasoning.contains("effort") && !reasoning.at("effort").is_null()) {
+            if (!reasoning.at("effort").is_string() || reasoning.at("effort").get<std::string>().empty()) {
+                throw std::invalid_argument("invalid \"reasoning.effort\" (expected non-empty string)");
+            }
+            if (!chatcmpl_body.contains("reasoning_effort") || chatcmpl_body.at("reasoning_effort").is_null()) {
+                chatcmpl_body["reasoning_effort"] = reasoning.at("effort");
+            }
+        }
+        chatcmpl_body.erase("reasoning");
+    }
+
     return chatcmpl_body;
 }
 
@@ -1773,19 +1839,68 @@ json convert_anthropic_to_oai(const json & body) {
     }
 
     // Pass through common params
-    for (const auto & key : {"temperature", "top_p", "top_k", "stream"}) {
+    for (const auto & key : {"temperature", "top_p", "top_k", "stream", "think_branch_penalty", "think_branch_markers"}) {
         if (body.contains(key)) {
             oai_body[key] = body.at(key);
         }
     }
 
+    // Pass through chat_template_kwargs if provided
+    if (body.contains("chat_template_kwargs") && !body.at("chat_template_kwargs").is_null()) {
+        if (!body.at("chat_template_kwargs").is_object()) {
+            throw std::invalid_argument("'chat_template_kwargs' must be an object");
+        }
+        oai_body["chat_template_kwargs"] = body.at("chat_template_kwargs");
+    }
+
+    // Forward reasoning_effort or Anthropic output_config.effort
+    if (body.contains("reasoning_effort") && !body.at("reasoning_effort").is_null()) {
+        if (!body.at("reasoning_effort").is_string() || body.at("reasoning_effort").get<std::string>().empty()) {
+            throw std::invalid_argument("invalid \"reasoning_effort\" (expected non-empty string)");
+        }
+        oai_body["reasoning_effort"] = body.at("reasoning_effort");
+    } else if (body.contains("output_config") && !body.at("output_config").is_null()) {
+        if (!body.at("output_config").is_object()) {
+            throw std::invalid_argument("'output_config' must be an object");
+        }
+        const auto & output_config = body.at("output_config");
+        if (output_config.contains("effort") && !output_config.at("effort").is_null()) {
+            if (!output_config.at("effort").is_string() || output_config.at("effort").get<std::string>().empty()) {
+                throw std::invalid_argument("invalid \"output_config.effort\" (expected non-empty string)");
+            }
+            oai_body["reasoning_effort"] = output_config.at("effort");
+        }
+    }
+
     // Handle Anthropic-specific thinking param
-    if (body.contains("thinking")) {
+    if (body.contains("thinking") && !body.at("thinking").is_null()) {
         json thinking = json_value(body, "thinking", json::object());
         std::string thinking_type = json_value(thinking, "type", std::string());
         if (thinking_type == "enabled") {
             int budget_tokens = json_value(thinking, "budget_tokens", 10000);
             oai_body["thinking_budget_tokens"] = budget_tokens;
+            if (!oai_body.contains("chat_template_kwargs")) {
+                oai_body["chat_template_kwargs"] = json::object();
+            }
+            if (!oai_body["chat_template_kwargs"].contains("enable_thinking")) {
+                oai_body["chat_template_kwargs"]["enable_thinking"] = true;
+            }
+        } else if (thinking_type == "disabled") {
+            if (!oai_body.contains("chat_template_kwargs")) {
+                oai_body["chat_template_kwargs"] = json::object();
+            }
+            if (!oai_body["chat_template_kwargs"].contains("enable_thinking")) {
+                oai_body["chat_template_kwargs"]["enable_thinking"] = false;
+            }
+        } else if (thinking_type == "adaptive") {
+            if (!oai_body.contains("chat_template_kwargs")) {
+                oai_body["chat_template_kwargs"] = json::object();
+            }
+            if (!oai_body["chat_template_kwargs"].contains("enable_thinking") &&
+                    !oai_body.contains("reasoning_effort") &&
+                    !oai_body["chat_template_kwargs"].contains("reasoning_effort")) {
+                oai_body["chat_template_kwargs"]["enable_thinking"] = true;
+            }
         }
     }
 

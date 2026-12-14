@@ -31,8 +31,9 @@
 //   --lora-rank R [--lora-alpha A] [--lora-targets a,b,c] --lora-out FILE   train a NEW LoRA adapter (otherwise: full fine-tune, or the adapters given with --lora)
 //   --warmup-steps N         linear learning-rate warmup over the first N optimizer steps (step s runs at lr * (s + 1) / N)
 //   --lr-cosine              cosine decay from -lr to -lr-min (default lr / 10) over all the steps, after the warmup (replaces the per-epoch exponential decay)
-//   --optimizer NAME         adamw (default) | sgd | sgdm | lion | adafactor | adamw8bit | adamw4bit (docs/training-optimizers.md; sgdm uses momentum 0.9, lion betas 0.9 / 0.99)
-//   --cautious               enable cautious sign-alignment update masking (arXiv 2411.16085, 0 extra state bytes)
+//   --optimizer NAME         adamw (default) | sgd | sgdm | lion | adafactor | adamw8bit | adamw4bit | lion8bit | lion4bit | adopt | apollo | dion | resqadam (docs/training-optimizers.md)
+//   --cautious               cautious sign-alignment update mask (arXiv:2411.16085): zero extra state bytes
+//   --resqadam-rank R        ResQAdam principal subspace rank (1..1024; default 32)
 //   --adapter-dtype T        f32 (default) | bf16 | f16: dtype of the LoRA A / B tensors; BF16 / F16 are stepped with stochastic rounding (no master copy)
 //   --train-low-precision    full-weight run on a BF16 / F16 model (qwen4exp): the BF16 / F16 weights themselves are trained in place (stochastic rounding, or an F32 master with --master-weights fp32); default off
 //                            (a BF16 trunk is then frozen and only its F32 tensors train). W13 M3: 2 B weight + 4 B F32 gradient + the optimizer state (Adafactor: ~0) per trainable parameter
@@ -142,6 +143,8 @@ struct ft_args {
     unsigned    sr_seed      = 0;
     ggml_type   adapter_dtype = GGML_TYPE_F32;
     int         q8_block     = 0;
+    int         resqadam_rank = 0;
+    bool        cautious     = false;
     dp_args     dp;
     bool        train_low_precision = false;   // --train-low-precision: train the BF16 / F16 base weights in place
     bool        no_export = false;             // --no-export
@@ -309,6 +312,8 @@ static int run_tp_training(common_params & params, ft_args & ft, llama_context *
     job.sr_seed       = ft.sr_seed;
     job.adapter_dtype = (int32_t) ft.adapter_dtype;
     job.q8_block      = ft.q8_block;
+    job.resqadam_rank = ft.resqadam_rank;
+    job.cautious      = ft.cautious;
     job.warmup_steps  = ft.warmup_steps;
     job.cosine        = ft.lr_cosine;
     job.val_split     = params.val_split;
@@ -499,6 +504,11 @@ int main(int argc, char ** argv) {
             ft.q8_block = atoi(argv[++i]);
             if (ft.q8_block < 32 || ft.q8_block > 1024 || (ft.q8_block & (ft.q8_block - 1))) { fprintf(stderr, "--q8-block: a power of two between 32 and 1024\n"); return 1; }
         }
+        else if (is("--resqadam-rank")) {
+            ft.resqadam_rank = atoi(argv[++i]);
+            if (ft.resqadam_rank < 1 || ft.resqadam_rank > 1024) { fprintf(stderr, "--resqadam-rank: an integer between 1 and 1024\n"); return 1; }
+        }
+        else if (strcmp(a, "--cautious") == 0) { ft.cautious = true; }
         else if (is("--master-weights")) {
             const std::string v = argv[++i];
             if (v == "none") ft.master_weights = 0; else if (v == "fp32") ft.master_weights = 1;
@@ -594,6 +604,11 @@ int main(int argc, char ** argv) {
         if (ft.dp.world < 2)       { fprintf(stderr, "--zero %d needs a data-parallel group: --dp-rank/--dp-world N>=2/--dp-port/--dp-hub\n", ft.zero); return 1; }
         if (params.tp_enabled())   { fprintf(stderr, "--zero and --tp cannot be combined (tensor-parallel ranks hold different shards, not replicas)\n"); return 1; }
         if (ft.ep > 1)             { fprintf(stderr, "--zero and --ep cannot be combined (the expert shards differ by design)\n"); return 1; }
+        if (params.optimizer == GGML_OPT_OPTIMIZER_TYPE_RESQADAM || params.optimizer == GGML_OPT_OPTIMIZER_TYPE_MEQMUON || params.optimizer == GGML_OPT_OPTIMIZER_TYPE_NORMUON) {
+            fprintf(stderr, "--zero %d is not supported with --optimizer %s (subspace/matrix optimizers cannot be element-sharded); use adamw, adamw8bit, adamw4bit, lion, adafactor, sgdm or sgd\n",
+                    ft.zero, ggml_opt_optimizer_name(params.optimizer));
+            return 1;
+        }
     } else if (!ft.zero_state_save.empty() || !ft.zero_state_load.empty()) {
         fprintf(stderr, "--zero-state-save / --zero-state-load need --zero 1, 2 or 3\n"); return 1;
     }
@@ -781,8 +796,9 @@ int main(int argc, char ** argv) {
     lopt_params.master_weights     = ft.master_weights ? GGML_OPT_MASTER_FP32 : GGML_OPT_MASTER_NONE;
     lopt_params.sr_seed            = ft.sr_seed;
     lopt_params.q8_block           = ft.q8_block;
+    lopt_params.resqadam_rank      = ft.resqadam_rank;
+    lopt_params.cautious           = ft.cautious || params.cautious;
     lopt_params.train_low_precision = ft.adapter_dtype != GGML_TYPE_F32 || ft.train_low_precision;
-    lopt_params.cautious           = params.cautious;
     try {
         llama_opt_init(ctx, model, lopt_params);
         {   // what this rank holds (W13 M3 memory check): trainable parameters by dtype, the weight bytes, the load cost; the gradient accumulator (4 B / parameter) and the optimizer state follow
@@ -824,7 +840,7 @@ int main(int argc, char ** argv) {
         const int nt = llama_opt_trainables(ctx, nullptr, 0);
         ckpt.params.resize((size_t) nt);
         llama_opt_trainables(ctx, ckpt.params.data(), nt);
-        const std::vector<std::pair<std::string, std::string>> cfg = {
+        std::vector<std::pair<std::string, std::string>> cfg = {
             { "lora_rank", std::to_string(ft.lora_rank) }, { "lora_alpha", std::to_string(ft.lora_alpha) }, { "lora_targets", ft.lora_targets },
             { "optimizer", ggml_opt_optimizer_name(params.optimizer) }, { "lr0", std::to_string(lr.lr0) }, { "lr_min", std::to_string(lr.lr_min) },
             { "decay_epochs", std::to_string(lr.decay_epochs) }, { "wd", std::to_string(lr.wd) }, { "epochs", std::to_string(lr.epochs) },
@@ -834,6 +850,8 @@ int main(int argc, char ** argv) {
             { "master_weights", ft.master_weights ? "fp32" : "none" }, { "adapter_dtype", ggml_type_name(ft.adapter_dtype) }, { "sr_seed", std::to_string(ft.sr_seed) }, { "q8_block", std::to_string(ft.q8_block) },
             { "corpus_tokens", std::to_string(tokens.size()) }, { "corpus_sha256", sal_sha256_hex(tokens.data(), tokens.size() * sizeof(llama_token)) },
         };
+        if (ft.resqadam_rank != 0) { cfg.emplace_back("resqadam_rank", std::to_string(ft.resqadam_rank)); }
+        if (ft.cautious)           { cfg.emplace_back("cautious", "1"); }
         if (ft.ep > 1 && ft.lora_rank <= 0) { char ne[32] = {0}; llama_model_meta_val_str(model, (std::string(arch_name) + ".expert_count").c_str(), ne, sizeof ne); ckpt.ep_experts = atoll(ne); }
         ckpt.ep_interleaved = ft.ep_interleaved;
         ckpt.local_files = ft.ckpt_local;

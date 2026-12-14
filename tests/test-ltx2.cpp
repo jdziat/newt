@@ -25,9 +25,10 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 // Weight tensors migrate into device buffers when an accelerator is selected
 // (src/llama-ltx2-gpu.cpp), so their ->data is no longer host memory and
@@ -41,7 +42,6 @@ static void ltx2_test_read_bytes(const struct ggml_tensor * t, void * dst, size_
         memcpy(dst, (const char *) t->data + off, n);
     }
 }
-#endif
 
 #define TEST_ASSERT(cond, msg) do { \
     if (!(cond)) { \

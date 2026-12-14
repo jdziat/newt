@@ -1845,6 +1845,12 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
 
+    mparams.dynaexq_budget_gb     = params.dynaexq.budget_gb;
+    mparams.dynaexq_hp_gguf_path  = params.dynaexq.hp_gguf_path.empty() ? nullptr : params.dynaexq.hp_gguf_path.c_str();
+    mparams.dynaexq_hp_dtype      = params.dynaexq.hp_dtype;
+    mparams.dynaexq_promote_top_k = params.dynaexq.promote_top_k;
+    mparams.dynaexq_ewma_alpha    = params.dynaexq.ewma_alpha;
+
     return mparams;
 }
 
@@ -1908,6 +1914,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
+    cparams.loop_kv_mode = params.loop_kv_mode;
 
     return cparams;
 }
@@ -2629,8 +2636,8 @@ ggml_opt_optimizer_params common_opt_lr_pars(void * userdata) {
 
     result.adamw.alpha = result.sgd.alpha = lr;
     result.sgd.wd = result.adamw.wd = d.wd;
-    result.lion.alpha = result.adafactor.alpha = result.adamw8bit.alpha = result.adamw4bit.alpha = result.lion8bit.alpha = result.lion4bit.alpha = result.sgdm.alpha = lr;
-    result.lion.wd = result.adafactor.wd = result.adamw8bit.wd = result.adamw4bit.wd = result.lion8bit.wd = result.lion4bit.wd = result.sgdm.wd = d.wd;
+    result.lion.alpha = result.adafactor.alpha = result.adamw8bit.alpha = result.adamw4bit.alpha = result.lion8bit.alpha = result.lion4bit.alpha = result.adopt.alpha = result.apollo.alpha = result.dion.alpha = result.sgdm.alpha = result.resqadam.alpha = result.meqmuon.alpha = result.normuon.alpha = lr;
+    result.lion.wd = result.adafactor.wd = result.adamw8bit.wd = result.adamw4bit.wd = result.lion8bit.wd = result.lion4bit.wd = result.adopt.wd = result.apollo.wd = result.dion.wd = result.sgdm.wd = result.resqadam.wd = result.meqmuon.wd = result.normuon.wd = d.wd;
     return result;
 }
 
@@ -2670,8 +2677,35 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char * n) {
     if (eq_case_insensitive("lion4bit", n)) {
         return GGML_OPT_OPTIMIZER_TYPE_LION4BIT;
     }
+    if (eq_case_insensitive("adopt", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_ADOPT;
+    }
+    if (eq_case_insensitive("apollo", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_APOLLO;
+    }
+    if (eq_case_insensitive("dion", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_DION;
+    }
+    if (eq_case_insensitive("dion3", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_DION3;
+    }
     if (eq_case_insensitive("sgdm", n)) {
         return GGML_OPT_OPTIMIZER_TYPE_SGDM;
+    }
+    if (eq_case_insensitive("meqmuon", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_MEQMUON;
+    }
+    if (eq_case_insensitive("normuon", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_NORMUON;
+    }
+    if (eq_case_insensitive("resqadam", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_RESQADAM;
+    }
+    if (eq_case_insensitive("mars_m", n) || eq_case_insensitive("mars-m", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_MARS_M;
+    }
+    if (eq_case_insensitive("schedule_free", n) || eq_case_insensitive("schedule-free", n)) {
+        return GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE;
     }
     return GGML_OPT_OPTIMIZER_TYPE_COUNT;
 }

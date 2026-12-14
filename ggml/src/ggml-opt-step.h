@@ -17,10 +17,10 @@
 #include <stdint.h>
 #include <math.h>
 
-#if defined(__CUDACC__)
+#if defined(__HIPCC__)
+#    define GGML_OPT_HD static __host__ __device__ __attribute__((always_inline)) inline
+#elif defined(__CUDACC__)
 #    define GGML_OPT_HD static __host__ __device__ __forceinline__
-#elif defined(__HIPCC__)
-#    define GGML_OPT_HD static __host__ __device__ inline
 #else
 #    define GGML_OPT_HD static inline
 #endif
@@ -44,6 +44,18 @@ enum ggml_opt_step_rule {
     // 8-bit & 4-bit Lion (IST-DASLab/GSQ style 1-moment sign optimizer): m_q i8 [nb*B] or m_q4 i8 [nb*B/2], m_s f32 [nb].
     GGML_OPT_STEP_RULE_LION8BIT  = 9,
     GGML_OPT_STEP_RULE_LION4BIT  = 10,
+    // ADOPT (NeurIPS 2024): F32 m [numel], v [numel]; preconditions by sqrt(v_{t-1}) before updating v_t.
+    GGML_OPT_STEP_RULE_ADOPT     = 11,
+    // APOLLO-Mini (MLSys 2025): stateless Rademacher projection P [r, R], F32 m_sub [L*r*C], v_sub [L*r*C].
+    GGML_OPT_STEP_RULE_APOLLO    = 12,
+    // Dion (2025): F32 error-feedback momentum M [numel], F32 warm-start right basis Q [L*C*r].
+    GGML_OPT_STEP_RULE_DION      = 13,
+    // Dion3 (2025/2026): Polar Express Gram Newton-Schulz + warm-start low-rank orthonormalization with error-feedback momentum M [numel] and right basis Q [L*C*r].
+    GGML_OPT_STEP_RULE_DION3     = 14,
+    // MARS-M (2025): variance-reduced AdamW via scaled stochastic recursive momentum: F32 m [numel], v [numel], g_prev [numel].
+    GGML_OPT_STEP_RULE_MARS_M    = 15,
+    // Schedule-Free AdamW (Defazio et al. 2024): F32 base iterate z [numel], F32 second moment v [numel]; param holds interpolated y (train) or averaged x (eval).
+    GGML_OPT_STEP_RULE_SCHEDULE_FREE = 16,
 };
 
 // Newton-Schulz coefficients and the iteration count of the matrix rules (Muon, Jordan et al.; the same numbers as qat_opt.py NS_COEFFS)
@@ -51,7 +63,45 @@ enum ggml_opt_step_rule {
 #define GGML_OPT_NS_B     (-4.7750f)
 #define GGML_OPT_NS_C      2.0315f
 #define GGML_OPT_NS_STEPS  5
+#define GGML_OPT_DION3_GRAM_STEPS 7
 #define GGML_OPT_NS_EPS    1e-7f
+
+// Polar Express (Amsel et al. 2025/2026) 5-step minimax-optimal degree-5 odd polynomial schedule on [1e-3, 1] with safety factor 1.01,
+// followed by asymptotic quintic Newton-Schulz polish (1.875, -1.25, 0.375) for step >= 5 (used by Dion3 Gram ortho).
+// p_k(x) = a_k * x + b_k * x^3 + c_k * x^5. Shared between CPU, CUDA, and Python for bit-identical trajectories.
+GGML_OPT_HD void ggml_opt_polar_express_coeffs(int step, float * a, float * b, float * c) {
+    switch (step) {
+        case 0:  *a = 8.3864642f; *b = -24.3696499f; *c = 17.7251165f; break;
+        case 1:  *a = 4.1423074f; *b =  -3.0181404f; *c =  0.5525975f; break;
+        case 2:  *a = 3.9285941f; *b =  -2.8723305f; *c =  0.5365259f; break;
+        case 3:  *a = 3.2762506f; *b =  -2.4117832f; *c =  0.4860086f; break;
+        case 4:  *a = 2.3018249f; *b =  -1.6762778f; *c =  0.4229524f; break;
+        default: *a = 1.8750000f; *b =  -1.2500000f; *c =  0.3750000f; break;
+    }
+}
+
+GGML_OPT_HD void ggml_opt_ns_step_coeffs(int step, bool polar_express, float * a, float * b, float * c) {
+    if (polar_express) {
+        ggml_opt_polar_express_coeffs(step, a, b, c);
+    } else {
+        *a = GGML_OPT_NS_A;
+        *b = GGML_OPT_NS_B;
+        *c = GGML_OPT_NS_C;
+    }
+}
+
+// Decoupled weight decay helper supporting Cautious Weight Decay (CWD, ICLR 2026):
+// when cwd != false and wd > 0, weight decay is applied ONLY where upd_dir * w >= 0.0f.
+// When cwd == false, preserves the exact w * (1.0f - lr * wd) - step_delta expression.
+GGML_OPT_HD float ggml_opt_apply_update(float w, float lr, float wd, bool cwd, float upd_dir, float step_delta) {
+    if (cwd) {
+        if (wd > 0.0f && (upd_dir * w >= 0.0f)) {
+            return w - lr * wd * w - step_delta;
+        }
+        return w - step_delta;
+    }
+    return w * (1.0f - lr * wd) - step_delta;
+}
 
 // how the new value is written back to a non-F32 parameter (op_params[1])
 enum ggml_opt_step_round {
@@ -70,22 +120,27 @@ enum ggml_opt_step_round {
 #define GGML_OPT_STEP_OP_HAS_MASTER 7 // src[3] is an F32 master copy of the parameter
 
 // the F32 parameter vector (src[2])
-#define GGML_OPT_STEP_N_PARS   16
-#define GGML_OPT_STEP_PAR_LR        0
-#define GGML_OPT_STEP_PAR_BETA1     1
-#define GGML_OPT_STEP_PAR_BETA2     2
-#define GGML_OPT_STEP_PAR_EPS       3
-#define GGML_OPT_STEP_PAR_WD        4
-#define GGML_OPT_STEP_PAR_BETA1H    5   // 1 / (1 - beta1^t)
-#define GGML_OPT_STEP_PAR_BETA2H    6   // 1 / (1 - beta2^t)
-#define GGML_OPT_STEP_PAR_STEP_F    7   // t as a float (Adafactor decay)
-#define GGML_OPT_STEP_PAR_STEP_U32  8   // t as the BITS of a uint32 (the RNG counter; exact for any step count)
-#define GGML_OPT_STEP_PAR_CLIP_D    9   // Adafactor update clipping threshold d
-#define GGML_OPT_STEP_PAR_MOMENTUM  10  // SGD momentum
-#define GGML_OPT_STEP_PAR_ACTIVE    11  // 0: not a step ubatch, the op is the identity (state untouched)
-#define GGML_OPT_STEP_PAR_RHO       12  // matrix rules: update scale rho (0.2); BETA1 is mu (MeqMuon) or b1 (NorMuon), BETA2 is b2, EPS is the NorMuon eps
-#define GGML_OPT_STEP_PAR_INTERVAL  13  // ResQAdam: subspace refresh interval tau (steps; <= 0 -> 400)
-#define GGML_OPT_STEP_PAR_CAUTIOUS  14  // Cautious Optimizers (arXiv 2411.16085): non-zero masks updates where upd*g <= 0 and rescales by 1/mean(mask)
+#define GGML_OPT_STEP_N_PARS   20
+#define GGML_OPT_STEP_PAR_LR            0
+#define GGML_OPT_STEP_PAR_BETA1         1
+#define GGML_OPT_STEP_PAR_BETA2         2
+#define GGML_OPT_STEP_PAR_EPS           3
+#define GGML_OPT_STEP_PAR_WD            4
+#define GGML_OPT_STEP_PAR_BETA1H        5   // 1 / (1 - beta1^t)
+#define GGML_OPT_STEP_PAR_BETA2H        6   // 1 / (1 - beta2^t)
+#define GGML_OPT_STEP_PAR_STEP_F        7   // t as a float (Adafactor decay)
+#define GGML_OPT_STEP_PAR_STEP_U32      8   // t as the BITS of a uint32 (the RNG counter; exact for any step count)
+#define GGML_OPT_STEP_PAR_CLIP_D        9   // Adafactor update clipping threshold d
+#define GGML_OPT_STEP_PAR_MOMENTUM      10  // SGD momentum
+#define GGML_OPT_STEP_PAR_ACTIVE        11  // 0: not a step ubatch, the op is the identity (state untouched)
+#define GGML_OPT_STEP_PAR_RHO           12  // matrix rules: update scale rho (0.2); BETA1 is mu (MeqMuon) or b1 (NorMuon), BETA2 is b2, EPS is the NorMuon eps
+#define GGML_OPT_STEP_PAR_INTERVAL      13  // ResQAdam: subspace refresh interval tau (steps; <= 0 -> 400)
+#define GGML_OPT_STEP_PAR_CAUTIOUS      14  // Cautious Optimizers (arXiv 2411.16085): non-zero masks updates where upd*g <= 0 and rescales by 1/mean(mask)
+#define GGML_OPT_STEP_PAR_CWD           15  // Cautious Weight Decay (ICLR 2026): non-zero applies decoupled WD only where upd * w >= 0
+#define GGML_OPT_STEP_PAR_POLAR_EXPRESS 16  // Polar Express (2025/2026): non-zero uses 5-step minimax polynomial schedule in MeqMuon/NorMuon
+#define GGML_OPT_STEP_PAR_MARS_GAMMA    17  // MARS-M: recursive momentum variance-reduction scaling gamma (default 0.025)
+#define GGML_OPT_STEP_PAR_SF_BETA       18  // Schedule-Free AdamW: interpolation weight beta (default 0.9)
+#define GGML_OPT_STEP_PAR_SF_MODE       19  // Schedule-Free AdamW: 0 = train step, >0 = train->eval (y->x), <0 = eval->train (x->y)
 
 #define GGML_OPT_RESQADAM_Q_ITER    4   // subspace iteration steps for top-r SVD of M_t
 
@@ -311,6 +366,28 @@ GGML_OPT_HD int64_t ggml_opt_resqadam_eff_rank(int64_t R, int64_t C, int rank) {
     const int64_t mn = R < C ? R : C;
     const int64_t r  = rank > 0 ? (int64_t) rank : 32;
     return r < mn ? r : mn;
+}
+
+GGML_OPT_HD int64_t ggml_opt_apollo_eff_rank(int64_t R, int64_t C, int rank) {
+    (void) C;
+    int64_t r = rank > 0 ? (int64_t) rank : 1;
+    if (r > R) r = R;
+    if (r > 32) r = 32;
+    return r > 0 ? r : 1;
+}
+
+GGML_OPT_HD int64_t ggml_opt_dion_eff_rank(int64_t R, int64_t C, int rank) {
+    const int64_t mn = R < C ? R : C;
+    int64_t r = rank > 0 ? (int64_t) rank : 16;
+    if (r > mn) r = mn;
+    return r > 0 ? r : 1;
+}
+
+// Stateless Rademacher entry (+1/-1)/sqrt(r) for APOLLO-Mini projection P[l, k, row] (stream 4).
+GGML_OPT_HD float ggml_opt_apollo_proj_val(
+        uint32_t seed, uint32_t salt, uint32_t refresh_id, uint64_t flat_idx, float inv_sqrt_r) {
+    const uint32_t rnd = ggml_opt_sr_rand(seed, salt, refresh_id, 4u, flat_idx);
+    return (rnd & 1u) ? inv_sqrt_r : -inv_sqrt_r;
 }
 
 // Deterministic uniform [-1, 1] entry for initial ResQAdam subspace sketch (stream 3)

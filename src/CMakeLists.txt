@@ -28,6 +28,8 @@ add_library(llama
             llama-io.cpp
             llama-kv-cache.cpp
             llama-kv-cache-iswa.cpp
+            ../include/llama-loop-kv.h
+            llama-loop-kv.cpp
             llama-memory.cpp
             llama-memory-hybrid.cpp
             llama-memory-hybrid-iswa.cpp
@@ -36,6 +38,12 @@ add_library(llama
             llama-memory-dsv4-draft.cpp
             llama-spec-dsv4.cpp
             llama-spec-dsv4-c.cpp
+            ../include/llama-spec-escalate.h
+            llama-spec-escalate.cpp
+            ../include/llama-dynaexq.h
+            llama-dynaexq.cpp
+            llama-dynaexq-gguf.h
+            llama-dynaexq-gguf.cpp
             llama-mmap.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
@@ -114,6 +122,7 @@ add_library(llama
             models/grovemoe.cpp
             models/hunyuan-dense.cpp
             models/hunyuan-moe.cpp
+            models/inkling2-loop.cpp
             models/internlm2.cpp
             models/jais.cpp
             models/jamba.cpp
@@ -193,6 +202,15 @@ target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 target_link_libraries(llama PUBLIC ggml)
+if (GGML_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(llama PRIVATE CUDA::cudart)
+    target_compile_definitions(llama PRIVATE GGML_USE_CUDA)
+elseif (GGML_HIP)
+    find_package(hip REQUIRED)
+    target_link_libraries(llama PRIVATE hip::host)
+    target_compile_definitions(llama PRIVATE GGML_USE_HIP)
+endif()
 if (LLAMA_NCCL)
     target_link_libraries(llama PRIVATE ${LLAMA_NCCL_LIBS})
     target_include_directories(llama PRIVATE ${LLAMA_NCCL_INCLUDES})

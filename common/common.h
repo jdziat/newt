@@ -215,6 +215,7 @@ struct common_params_sampling {
     int32_t eos_ramp_strategy          = 0;      // 0=FRACTION, 1=ENTROPY, 2=HYBRID
     float   eos_ramp_entropy_threshold = 3.0f;   // entropy (nats) below which boosting activates (post-top_k)
     float   eos_ramp_entropy_smoothing = 0.8f;   // EMA smoothing factor (0.0=none, 0.9=heavy)
+    float   think_branch_penalty       = 0.0f;   // 0.0 = disabled; logit penalty on overthinking branch markers inside <think>...</think>
     float   adaptive_target    = -1.0f;  // select tokens near this probability (valid range 0.0 to 1.0; negative = disabled)
     float   adaptive_decay     = 0.90f;  // EMA decay for adaptation; history ≈ 1/(1-decay) tokens (0.0 - 0.99)
     int32_t mirostat           = 0;      // 0 = disabled, 1 = mirostat, 2 = mirostat 2.0
@@ -228,6 +229,7 @@ struct common_params_sampling {
     uint64_t user_sampling_config = 0; // bitfield to track user-specified samplers
 
     std::vector<std::string> dry_sequence_breakers = {"\n", ":", "\"", "*"};     // default sequence breakers for DRY
+    std::vector<std::string> think_branch_markers;                                // optional custom branch-marker phrases (empty = built-in defaults)
 
     std::vector<enum common_sampler_type> samplers = {
         COMMON_SAMPLER_TYPE_PENALTIES,
@@ -336,6 +338,20 @@ struct common_params_speculative {
     }
 };
 
+struct common_params_spec_escalate {
+    bool        enabled             = false; // --spec-escalate: enable cross-precision speculative escalation engine
+    std::string verifier_url;                // --spec-escalate-verifier-url: optional remote high-precision verifier HTTP endpoint
+    std::string verifier_api_key;            // --spec-escalate-verifier-api-key: optional Bearer token for remote verifier
+    int32_t     depth_min           = 1;     // --spec-escalate-depth-min: AIMD minimum draft depth
+    int32_t     depth_max           = 16;    // --spec-escalate-depth-max: AIMD maximum draft depth
+    int32_t     depth_init          = 6;     // --spec-escalate-depth-init: AIMD initial draft depth
+    int32_t     branch              = 2;     // --spec-escalate-branch: speculative tree branching width
+    int32_t     max_nodes           = 24;    // --spec-escalate-max-nodes: max speculative tree nodes per verify pass
+    std::string divergence_log;              // --spec-escalate-divergence-log: optional JSONL file for Silver-Bullet / OPDVR events
+    int32_t     verifier_top_k      = 64;    // sparse top-K logits per node for remote verify-tree (<= 0 for dense)
+    int32_t     verifier_timeout_ms = 30000; // HTTP request timeout in milliseconds for remote verifier
+};
+
 struct common_params_vocoder {
     struct common_params_model model;
 
@@ -409,6 +425,14 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
+struct common_params_dynaexq {
+    double      budget_gb     = 0.0;   // VRAM budget in GiB for promoted hot experts (<= 0 = disabled)
+    std::string hp_gguf_path  = "";    // donor high-precision GGUF (F16/BF16/Q8_0/Q4_K) for pinned Host-RAM
+    int32_t     hp_dtype      = 0;     // 0 = FP8_E4M3, 3 = F16
+    int32_t     promote_top_k = 4;     // max uncached experts enqueued per token/layer
+    float       ewma_alpha    = 0.05f; // EWMA routing heat smoothing factor
+};
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -457,10 +481,12 @@ struct common_params {
     enum llama_attention_type    attention_type    = LLAMA_ATTENTION_TYPE_UNSPECIFIED; // attention type for embeddings
     enum llama_flash_attn_type   flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_AUTO; // whether to use Flash Attention
 
-    struct common_params_sampling    sampling;
-    struct common_params_speculative speculative;
-    struct common_params_vocoder     vocoder;
-    struct common_params_diffusion   diffusion;
+    struct common_params_sampling      sampling;
+    struct common_params_speculative   speculative;
+    struct common_params_spec_escalate spec_escalate;
+    struct common_params_dynaexq       dynaexq;
+    struct common_params_vocoder       vocoder;
+    struct common_params_diffusion     diffusion;
 
     struct common_params_model model;
 
@@ -554,6 +580,7 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    int32_t   loop_kv_mode = LLAMA_LOOP_KV_MODE_NONE; // cross-loop KV compression mode (0=none, 1=residual2, 2=loopvq)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

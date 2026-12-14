@@ -86,7 +86,7 @@ inline std::vector<double> llama_rco_project_grad(
     return out;
 }
 
-// Generic Riemannian Adam solver on the exact-budget manifold minimizing user objective f(x) -> (loss, grad).
+// Generic Riemannian Adam solver on the exact-budget manifold minimizing a user objective f(x).
 struct llama_rco_opts {
     int    steps = 300;
     double lr    = 0.05;
@@ -197,7 +197,7 @@ inline std::vector<std::vector<int>> llama_rco_solve_expert_mask(
 }
 
 // Item 7: Expert-Frequency-Weighted Per-Expert RCO (global or block-separable per-layer exact budget).
-// `sensitivities[l][e]`, `router_freq[l][e]`, `param_counts[l][e]` -> returns `bpw[l][e]`.
+// Takes `sensitivities[l][e]`, `router_freq[l][e]`, and `param_counts[l][e]` and returns `bpw[l][e]`.
 // Effective importance is `sensitivities[l][e] * (max(router_freq[l][e], 1e-8) ^ freq_exponent)`.
 inline std::vector<std::vector<double>> llama_rco_solve_per_expert_bpw(
         const std::vector<std::vector<double>> & sensitivities,
@@ -250,7 +250,79 @@ inline std::vector<std::vector<double>> llama_rco_solve_per_expert_bpw(
     return out;
 }
 
-// Minimal JSON serialization for BPW schedule (`{"target_bpw": ..., "bpw": [b0, b1, ...]}`).
+// Hybrid Per-Expert RCO combining empirical router frequency and router-gate L2 norm
+// (protects rare domain-specialist experts that have low calibration frequency but high router L2 norm).
+inline std::vector<std::vector<double>> llama_rco_solve_hybrid_expert_bpw(
+        const std::vector<std::vector<double>> & sensitivities,
+        const std::vector<std::vector<double>> & router_freq,
+        const std::vector<std::vector<double>> & router_l2,
+        const std::vector<std::vector<double>> & param_counts,
+        double target_bpw,
+        double min_bpw = 0.3,
+        double max_bpw = 2.0,
+        double w_freq = 0.5,
+        double w_router = 0.5,
+        double freq_exponent = 0.5,
+        double router_exponent = 1.0,
+        bool per_layer = true,
+        double gamma = 0.5,
+        const llama_rco_opts & opt = {}) {
+    const size_t L = sensitivities.size();
+    if (router_freq.size() != L || router_l2.size() != L || param_counts.size() != L || L == 0) {
+        throw std::invalid_argument("llama_rco_solve_hybrid_expert_bpw: mismatched layer counts");
+    }
+    double wf = std::max(0.0, w_freq);
+    double wr = std::max(0.0, w_router);
+    if (wf + wr <= 0.0) wf = 1.0;
+
+    auto compute_layer_eff = [&](size_t l) -> std::vector<double> {
+        const size_t E = sensitivities[l].size();
+        if (router_freq[l].size() != E || router_l2[l].size() != E || param_counts[l].size() != E) {
+            throw std::invalid_argument("llama_rco_solve_hybrid_expert_bpw: mismatched expert counts");
+        }
+        std::vector<double> f_raw(E), r_raw(E);
+        double f_sum = 0.0, r_sum = 0.0;
+        for (size_t e = 0; e < E; ++e) {
+            f_raw[e] = std::pow(std::max(1e-8, router_freq[l][e]), freq_exponent);
+            r_raw[e] = std::pow(std::max(1e-8, router_l2[l][e]), router_exponent);
+            f_sum += f_raw[e];
+            r_sum += r_raw[e];
+        }
+        const double f_mean = std::max(1e-12, f_sum / (double) std::max<size_t>(1, E));
+        const double r_mean = std::max(1e-12, r_sum / (double) std::max<size_t>(1, E));
+        std::vector<double> eff(E);
+        for (size_t e = 0; e < E; ++e) {
+            const double blend = wf * (f_raw[e] / f_mean) + wr * (r_raw[e] / r_mean);
+            eff[e] = std::max(1e-12, sensitivities[l][e]) * std::max(1e-12, blend);
+        }
+        return eff;
+    };
+
+    std::vector<std::vector<double>> out(L);
+    if (per_layer) {
+        for (size_t l = 0; l < L; ++l) {
+            const std::vector<double> eff = compute_layer_eff(l);
+            out[l] = llama_rco_solve_bpw_schedule(eff, param_counts[l], target_bpw, min_bpw, max_bpw, gamma, opt);
+        }
+        return out;
+    }
+    std::vector<double> flat_eff, flat_p;
+    for (size_t l = 0; l < L; ++l) {
+        const std::vector<double> eff = compute_layer_eff(l);
+        flat_eff.insert(flat_eff.end(), eff.begin(), eff.end());
+        flat_p.insert(flat_p.end(), param_counts[l].begin(), param_counts[l].end());
+    }
+    std::vector<double> flat_bpw = llama_rco_solve_bpw_schedule(flat_eff, flat_p, target_bpw, min_bpw, max_bpw, gamma, opt);
+    size_t pos = 0;
+    for (size_t l = 0; l < L; ++l) {
+        const size_t E = sensitivities[l].size();
+        out[l].assign(flat_bpw.begin() + (ptrdiff_t) pos, flat_bpw.begin() + (ptrdiff_t) (pos + E));
+        pos += E;
+    }
+    return out;
+}
+
+// Writes `{"target_bpw": ..., "bpw": [b0, b1, ...]}` for `llama-lbqat init --bpw-schedule`.
 inline void llama_rco_write_bpw_json(const std::string & path, const std::vector<double> & bpw, double target_bpw) {
     FILE * f = fopen(path.c_str(), "wb");
     if (!f) throw std::runtime_error("rco: cannot open " + path + " for writing");
@@ -310,7 +382,7 @@ inline llama_gsq_scalar_result llama_gsq_scalar_quantize(
     if (bits < 1 || bits > 4) throw std::invalid_argument("llama_gsq_scalar_quantize: bits must be in [1, 4]");
     const int n_levels = 1 << bits;
     std::vector<float> grid((size_t) n_levels);
-    // Symmetric centered grid: for 2-bit -> {-1.5, -0.5, +0.5, +1.5} / 1.5 = {-1, -1/3, +1/3, +1}; for 1-bit -> {-1, +1}
+    // Symmetric centered grid normalized to [-1, 1]: 2-bit gives {-1, -1/3, +1/3, +1}, 1-bit gives {-1, +1}.
     const float half = 0.5f * (float) (n_levels - 1);
     for (int k = 0; k < n_levels; ++k) grid[(size_t) k] = ((float) k - half) / std::max(half, 1.0f);
 

@@ -207,6 +207,43 @@ struct llama_hparams {
     bool     dsv4_is_hash_layer(uint32_t il) const { return il < dsv4_n_hash_layers; }
     uint32_t dsv4_original_layer(uint32_t il) const { return il < LLAMA_MAX_LAYERS ? dsv4_orig_layer[il] : il; }
 
+    // Inkling-2-Loop (ThinkingMachines Inkling-2-Mini): 3-pass looped MoE with block attention residuals,
+    // hidden-conditioned relative position bias, per-token attention sinks, static/dynamic short convs, and softcapped SwiGLU.
+    uint32_t inkling_loop_start          = 0;
+    uint32_t inkling_loop_end            = 0;
+    uint32_t inkling_loop_num_passes     = 1;
+    uint32_t inkling_loop_gate_rank      = 0;
+    uint32_t inkling_attn_res_block_size = 0;
+    uint32_t inkling_d_rel               = 0;
+    uint32_t inkling_rel_extent          = 0;
+    uint32_t inkling_log_scale_n_floor   = 8192;
+    float    inkling_qk_l2_clip          = 22.627417f;
+    float    inkling_rel_l2_clip         = 8.0f;
+    float    inkling_log_scale_alpha     = 0.1f;
+    float    inkling_mlp_gate_softcap    = 4.0f;
+    float    inkling_mlp_up_softcap      = 25.0f;
+
+    uint32_t n_layer_cache() const {
+        if (inkling_loop_num_passes > 1 && inkling_loop_end > inkling_loop_start) {
+            return n_layer + (inkling_loop_num_passes - 1) * (inkling_loop_end - inkling_loop_start);
+        }
+        return n_layer;
+    }
+
+    uint32_t physical_layer(uint32_t cache_il) const {
+        if (cache_il < n_layer) {
+            return cache_il;
+        }
+        if (inkling_loop_num_passes > 1 && inkling_loop_end > inkling_loop_start) {
+            const uint32_t n_loop = inkling_loop_end - inkling_loop_start;
+            const uint32_t extra  = cache_il - n_layer;
+            if (extra < (inkling_loop_num_passes - 1) * n_loop) {
+                return inkling_loop_start + (extra % n_loop);
+            }
+        }
+        return cache_il;
+    }
+
     // for hybrid state space models
     std::array<bool, LLAMA_MAX_LAYERS> recurrent_layer_arr;
 

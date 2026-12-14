@@ -1,9 +1,8 @@
 #include "llama-model.h"
-#ifdef __linux__
-#ifndef _WIN32
+#include "llama-dynaexq-gguf.h"
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 #endif
 #include "llama-ep.h"
 #include "llama-tp-ops.h"
@@ -2752,6 +2751,73 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_INKLING2_LOOP:
+            {
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,       hparams.n_ff_exp);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,      hparams.f_norm_rms_eps);
+                if (!ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale, false) ||
+                    hparams.expert_weights_scale == 0.0f) {
+                    hparams.expert_weights_scale = 8.0f;
+                }
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,               hparams.expert_gating_func,   false);
+                if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+                }
+                ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,          hparams.f_final_logit_softcapping, false);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,         hparams.n_swa,                     false);
+                if (!ml.get_key(LLM_KV_SHORTCONV_L_CACHE,           hparams.n_shortconv_l_cache,       false)) {
+                    hparams.n_shortconv_l_cache = 4;
+                }
+                if (hparams.n_shortconv_l_cache < 2) {
+                    throw std::runtime_error("inkling2_loop: shortconv.l_cache must be >= 2");
+                }
+
+                ml.get_key(LLM_KV_INKLING_LOOP_START,               hparams.inkling_loop_start,          false);
+                ml.get_key(LLM_KV_INKLING_LOOP_END,                 hparams.inkling_loop_end,            false);
+                ml.get_key(LLM_KV_INKLING_LOOP_NUM_PASSES,          hparams.inkling_loop_num_passes,     false);
+                ml.get_key(LLM_KV_INKLING_LOOP_GATE_RANK,           hparams.inkling_loop_gate_rank,      false);
+                ml.get_key(LLM_KV_INKLING_ATTN_RES_BLOCK_LAYERS,    hparams.inkling_attn_res_block_size, false);
+                ml.get_key(LLM_KV_INKLING_D_REL,                    hparams.inkling_d_rel);
+                ml.get_key(LLM_KV_INKLING_REL_EXTENT,               hparams.inkling_rel_extent);
+                ml.get_key(LLM_KV_INKLING_QK_L2_CLIP,               hparams.inkling_qk_l2_clip,          false);
+                ml.get_key(LLM_KV_INKLING_REL_L2_CLIP,              hparams.inkling_rel_l2_clip,         false);
+                ml.get_key(LLM_KV_INKLING_LOG_SCALE_ALPHA,          hparams.inkling_log_scale_alpha,     false);
+                ml.get_key(LLM_KV_INKLING_LOG_SCALE_N_FLOOR,        hparams.inkling_log_scale_n_floor,   false);
+                ml.get_key(LLM_KV_INKLING_MLP_GATE_SOFTCAP,         hparams.inkling_mlp_gate_softcap,    false);
+                ml.get_key(LLM_KV_INKLING_MLP_UP_SOFTCAP,           hparams.inkling_mlp_up_softcap,      false);
+
+                if (hparams.inkling_loop_num_passes == 0) {
+                    hparams.inkling_loop_num_passes = 1;
+                }
+                if (hparams.inkling_attn_res_block_size == 0) {
+                    hparams.inkling_attn_res_block_size = 6;
+                }
+                if (hparams.inkling_loop_end > hparams.n_layer || hparams.inkling_loop_start > hparams.inkling_loop_end) {
+                    throw std::runtime_error("inkling2_loop: invalid loop_start/loop_end bounds");
+                }
+                if (hparams.n_layer_cache() > LLAMA_MAX_LAYERS) {
+                    throw std::runtime_error("inkling2_loop: effective cache layers exceed LLAMA_MAX_LAYERS");
+                }
+
+                // Per-layer sliding window flags (1 = sliding attention, 0 = full attention)
+                std::fill(hparams.swa_layers.begin(), hparams.swa_layers.end(), 0u);
+                if (!ml.get_key_or_arr(LLM_KV_INKLING_SWA_LAYERS, hparams.swa_layers, hparams.n_layer, false)) {
+                    // Default Inkling-2-Mini pattern: full attention every 6th layer (5, 11, 17, 23)
+                    hparams.set_swa_pattern(hparams.inkling_attn_res_block_size, false);
+                }
+                if (hparams.is_swa_any() && hparams.n_swa > 0) {
+                    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                }
+                // All layers have short causal convolutions stored in the recurrent state cache
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = true;
+                }
+
+                switch (hparams.n_layer) {
+                    case 24: type = LLM_TYPE_30B_A3B; break; // Inkling-2-Mini (26.4B total, ~3B active)
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_MISTRAL3:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -3622,8 +3688,27 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             const int64_t n_expert = stack ? *(ne.begin() + 2) : 1;
 
             int64_t tq_d_in = d_in;
-            if (const int kd = gguf_find_key(ml.meta.get(), ("tequila." + base + ".d_in").c_str()); kd >= 0) {
-                tq_d_in = (int64_t) gguf_get_val_u32(ml.meta.get(), kd);
+            int kd = gguf_find_key(ml.meta.get(), ("tequila." + base + ".d_in").c_str());
+            if (kd < 0) {
+                kd = gguf_find_key(ml.meta.get(), ("tequila.d_in." + base).c_str());
+            }
+            if (kd >= 0) {
+                const enum gguf_type kt = gguf_get_kv_type(ml.meta.get(), kd);
+                if (kt == GGUF_TYPE_UINT32) {
+                    tq_d_in = (int64_t) gguf_get_val_u32(ml.meta.get(), kd);
+                } else if (kt == GGUF_TYPE_INT32) {
+                    tq_d_in = (int64_t) gguf_get_val_i32(ml.meta.get(), kd);
+                } else if (kt == GGUF_TYPE_UINT64) {
+                    const uint64_t v = gguf_get_val_u64(ml.meta.get(), kd);
+                    if (v > (uint64_t) INT64_MAX) {
+                        throw std::runtime_error(format("tequila: '%s' metadata d_in overflows int64", base.c_str()));
+                    }
+                    tq_d_in = (int64_t) v;
+                } else if (kt == GGUF_TYPE_INT64) {
+                    tq_d_in = gguf_get_val_i64(ml.meta.get(), kd);
+                } else {
+                    throw std::runtime_error(format("tequila: '%s' metadata d_in has non-integer GGUF type %d", base.c_str(), (int) kt));
+                }
                 if (tq_d_in != d_in) {
                     throw std::runtime_error(format("tequila: '%s' metadata d_in=%lld != expected %lld",
                             base.c_str(), (long long) tq_d_in, (long long) d_in));
@@ -3634,13 +3719,21 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             if (!s_meta) {
                 throw std::runtime_error(format("tequila: missing tensor '%s.tq158.scales'", base.c_str()));
             }
+            if (s_meta->ne[0] != 1 && s_meta->ne[0] != d_out) {
+                throw std::runtime_error(format("tequila: '%s.tq158.scales' ne[0]=%lld must be 1 or d_out=%lld",
+                        base.c_str(), (long long) s_meta->ne[0], (long long) d_out));
+            }
+            if (stack && s_meta->ne[1] != n_expert) {
+                throw std::runtime_error(format("tequila: '%s.tq158.scales' ne[1]=%lld != n_expert=%lld",
+                        base.c_str(), (long long) s_meta->ne[1], (long long) n_expert));
+            }
             ggml_backend_buffer_type_t buft = littlebit_buft(tn, s_meta);
             ggml_context * ctx = ctx_for_buft(buft);
 
             llama_littlebit_linear lb;
             auto & tq = lb.tequila;
             tq.d_in = tq_d_in;
-            const int64_t s_ne0 = (s_meta->ne[0] == 1) ? 1 : d_out;
+            const int64_t s_ne0 = s_meta->ne[0];
             if (stack) {
                 tq.packed = ml.create_tensor(ctx, base + ".tq158.packed", { packed_cols, d_out, n_expert }, 0);
                 tq.scales = ml.create_tensor(ctx, base + ".tq158.scales", { s_ne0, n_expert }, 0);
@@ -3678,6 +3771,396 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             return ph;
         };
 
+        auto read_gguf_int_opt = [&](const std::string & key, int64_t def_val) -> int64_t {
+            const int kd = gguf_find_key(ml.meta.get(), key.c_str());
+            if (kd < 0) {
+                return def_val;
+            }
+            const enum gguf_type kt = gguf_get_kv_type(ml.meta.get(), kd);
+            if (kt == GGUF_TYPE_UINT32) {
+                return (int64_t) gguf_get_val_u32(ml.meta.get(), kd);
+            }
+            if (kt == GGUF_TYPE_INT32) {
+                return (int64_t) gguf_get_val_i32(ml.meta.get(), kd);
+            }
+            if (kt == GGUF_TYPE_UINT64) {
+                const uint64_t v = gguf_get_val_u64(ml.meta.get(), kd);
+                if (v > (uint64_t) INT64_MAX) {
+                    throw std::runtime_error(format("gguf metadata '%s' overflows int64", key.c_str()));
+                }
+                return (int64_t) v;
+            }
+            if (kt == GGUF_TYPE_INT64) {
+                return gguf_get_val_i64(ml.meta.get(), kd);
+            }
+            throw std::runtime_error(format("gguf metadata '%s' has non-integer type %d", key.c_str(), (int) kt));
+        };
+
+        auto load_svdquant_branch = [&](const std::string & base,
+                                        const std::string & meta_prefix,
+                                        bool stack, int64_t d_in, int64_t d_out, int64_t n_expert,
+                                        ggml_context * ctx,
+                                        ggml_tensor *& l1_out, ggml_tensor *& l2_out, int32_t & rank_out) {
+            ggml_tensor * l1_meta = ml.get_tensor_meta((base + ".svdq.l1").c_str());
+            ggml_tensor * l2_meta = ml.get_tensor_meta((base + ".svdq.l2").c_str());
+            const int64_t meta_rank = read_gguf_int_opt(meta_prefix + "." + base + ".rank", -1);
+            if ((l1_meta == nullptr) != (l2_meta == nullptr)) {
+                throw std::runtime_error(format("%s: '%s.svdq.l1' and '%s.svdq.l2' must both be present",
+                        meta_prefix.c_str(), base.c_str(), base.c_str()));
+            }
+            if (!l1_meta) {
+                if (meta_rank > 0) {
+                    throw std::runtime_error(format("%s: '%s' metadata rank=%lld but missing '%s.svdq.l1/.l2'",
+                            meta_prefix.c_str(), base.c_str(), (long long) meta_rank, base.c_str()));
+                }
+                l1_out   = nullptr;
+                l2_out   = nullptr;
+                rank_out = 0;
+                return;
+            }
+            const int64_t r = l1_meta->ne[0];
+            if (r <= 0 || r > INT32_MAX) {
+                throw std::runtime_error(format("%s: '%s.svdq.l1' has invalid rank %lld",
+                        meta_prefix.c_str(), base.c_str(), (long long) r));
+            }
+            if (meta_rank >= 0 && meta_rank != r) {
+                throw std::runtime_error(format("%s: '%s' metadata rank=%lld != svdq.l1 ne[0]=%lld",
+                        meta_prefix.c_str(), base.c_str(), (long long) meta_rank, (long long) r));
+            }
+            if (stack) {
+                l1_out = ml.create_tensor(ctx, base + ".svdq.l1", { r, d_out, n_expert }, 0);
+                l2_out = ml.create_tensor(ctx, base + ".svdq.l2", { d_in, r, n_expert }, 0);
+            } else {
+                l1_out = ml.create_tensor(ctx, base + ".svdq.l1", { r, d_out }, 0);
+                l2_out = ml.create_tensor(ctx, base + ".svdq.l2", { d_in, r }, 0);
+            }
+            if (l1_out->type != GGML_TYPE_F16 || l2_out->type != GGML_TYPE_F16) {
+                throw std::runtime_error(format("%s: '%s.svdq.l1/.l2' must be F16", meta_prefix.c_str(), base.c_str()));
+            }
+            rank_out = (int32_t) r;
+        };
+
+        auto register_littlebit_placeholder = [&](const std::string & base, bool stack,
+                                                  int64_t d_in, int64_t d_out, int64_t n_expert,
+                                                  const llama_littlebit_linear & lb) -> ggml_tensor * {
+            if (!littlebit_ctx) {
+                ggml_init_params ip = { ggml_tensor_overhead() * (size_t) (hparams.n_layer * 32 + 64), nullptr, /*no_alloc =*/ true };
+                littlebit_ctx.reset(ggml_init(ip));
+                GGML_ASSERT(littlebit_ctx);
+            }
+            ggml_tensor * ph = stack ? ggml_new_tensor_3d(littlebit_ctx.get(), GGML_TYPE_F16, d_in, d_out, n_expert)
+                                     : ggml_new_tensor_2d(littlebit_ctx.get(), GGML_TYPE_F16, d_in, d_out);
+            ggml_set_name(ph, base.c_str());
+            littlebit.emplace(ph, lb);
+            return ph;
+        };
+
+        // Creates the tensors of a BITCOS (~1.48 bpw) zero-density ternary linear or MoE expert stack and
+        // registers it in the placeholder map (supports folded bias, SpQR CSR residual, and Super-Expert bypass).
+        auto create_bitcos_linear = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) -> ggml_tensor * {
+            const std::string base = tn.str();
+            ggml_tensor * bm_meta = ml.get_tensor_meta((base + ".bitcos.bitmap").c_str());
+            if (!bm_meta) {
+                return nullptr;
+            }
+            if (ne.size() != 2 && ne.size() != 3) {
+                throw std::runtime_error(format("bitcos: '%s' is neither a 2D linear nor a 3D expert stack", base.c_str()));
+            }
+            const bool    stack    = ne.size() == 3;
+            const int64_t d_in     = *ne.begin(), d_out = *(ne.begin() + 1);
+            const int64_t n_expert = stack ? *(ne.begin() + 2) : 1;
+
+            int64_t bc_d_in = d_in;
+            const std::string d_in_keys[] = {
+                "bitcos.d_in." + base,
+                "bitcos." + base + ".d_in",
+                "tequila.d_in." + base,
+                "tequila." + base + ".d_in",
+            };
+            for (const auto & key : d_in_keys) {
+                if (gguf_find_key(ml.meta.get(), key.c_str()) >= 0) {
+                    bc_d_in = read_gguf_int_opt(key, d_in);
+                    break;
+                }
+            }
+            if (bc_d_in != d_in) {
+                throw std::runtime_error(format("bitcos: '%s' metadata d_in=%lld != expected %lld",
+                        base.c_str(), (long long) bc_d_in, (long long) d_in));
+            }
+            const int64_t bm_row_bytes = (bc_d_in + 7) / 8;
+            if (bm_meta->ne[0] != bm_row_bytes || bm_meta->ne[1] != d_out ||
+                (stack ? bm_meta->ne[2] != n_expert : bm_meta->ne[2] != 1)) {
+                throw std::runtime_error(format("bitcos: '%s.bitcos.bitmap' shape [%lld,%lld,%lld] != expected [%lld,%lld,%lld]",
+                        base.c_str(),
+                        (long long) bm_meta->ne[0], (long long) bm_meta->ne[1], (long long) bm_meta->ne[2],
+                        (long long) bm_row_bytes, (long long) d_out, (long long) n_expert));
+            }
+
+            ggml_tensor * sg_meta = ml.get_tensor_meta((base + ".bitcos.signs").c_str());
+            const int64_t max_sign_bytes = std::max<int64_t>(1, (d_out * n_expert * bc_d_in + 7) / 8);
+            if (!sg_meta || sg_meta->ne[0] < 1 || sg_meta->ne[0] > max_sign_bytes) {
+                throw std::runtime_error(format("bitcos: invalid tensor '%s.bitcos.signs' length %lld (expected 1..%lld)",
+                        base.c_str(), sg_meta ? (long long) sg_meta->ne[0] : -1LL, (long long) max_sign_bytes));
+            }
+            ggml_tensor * off_meta = ml.get_tensor_meta((base + ".bitcos.row_nz_off").c_str());
+            const int64_t expected_off = d_out * n_expert + 1;
+            if (!off_meta || off_meta->ne[0] != expected_off) {
+                throw std::runtime_error(format("bitcos: '%s.bitcos.row_nz_off' length %lld != expected %lld",
+                        base.c_str(), off_meta ? (long long) off_meta->ne[0] : -1LL, (long long) expected_off));
+            }
+            ggml_tensor * s_meta = ml.get_tensor_meta((base + ".bitcos.scales").c_str());
+            if (!s_meta) {
+                throw std::runtime_error(format("bitcos: missing tensor '%s.bitcos.scales'", base.c_str()));
+            }
+            if (s_meta->ne[0] != 1 && s_meta->ne[0] != d_out) {
+                throw std::runtime_error(format("bitcos: '%s.bitcos.scales' ne[0]=%lld must be 1 or d_out=%lld",
+                        base.c_str(), (long long) s_meta->ne[0], (long long) d_out));
+            }
+            if (stack && s_meta->ne[1] != n_expert) {
+                throw std::runtime_error(format("bitcos: '%s.bitcos.scales' ne[1]=%lld != n_expert=%lld",
+                        base.c_str(), (long long) s_meta->ne[1], (long long) n_expert));
+            }
+
+            ggml_backend_buffer_type_t buft = littlebit_buft(tn, s_meta);
+            ggml_context * ctx = ctx_for_buft(buft);
+
+            llama_littlebit_linear lb;
+            auto & tq = lb.tequila;
+            tq.d_in = bc_d_in;
+            const int64_t s_ne0 = s_meta->ne[0];
+            if (stack) {
+                tq.bitcos_bitmap = ml.create_tensor(ctx, base + ".bitcos.bitmap", { bm_row_bytes, d_out, n_expert }, 0);
+                tq.bitcos_scales = ml.create_tensor(ctx, base + ".bitcos.scales", { s_ne0, n_expert }, 0);
+                if (ml.get_tensor_meta((base + ".bitcos.bias").c_str())) {
+                    tq.bitcos_bias = ml.create_tensor(ctx, base + ".bitcos.bias", { d_out, n_expert }, 0);
+                }
+            } else {
+                tq.bitcos_bitmap = ml.create_tensor(ctx, base + ".bitcos.bitmap", { bm_row_bytes, d_out }, 0);
+                tq.bitcos_scales = ml.create_tensor(ctx, base + ".bitcos.scales", { s_ne0 }, 0);
+                if (ml.get_tensor_meta((base + ".bitcos.bias").c_str())) {
+                    tq.bitcos_bias = ml.create_tensor(ctx, base + ".bitcos.bias", { d_out }, 0);
+                }
+            }
+            tq.bitcos_signs      = ml.create_tensor(ctx, base + ".bitcos.signs",      { sg_meta->ne[0] }, 0);
+            tq.bitcos_row_nz_off = ml.create_tensor(ctx, base + ".bitcos.row_nz_off", { expected_off },   0);
+
+            if (tq.bitcos_bitmap->type != GGML_TYPE_I8 || tq.bitcos_signs->type != GGML_TYPE_I8) {
+                throw std::runtime_error(format("bitcos: '%s.bitcos.{bitmap,signs}' must be I8", base.c_str()));
+            }
+            if (tq.bitcos_row_nz_off->type != GGML_TYPE_I32) {
+                throw std::runtime_error(format("bitcos: '%s.bitcos.row_nz_off' must be I32", base.c_str()));
+            }
+            if (tq.bitcos_scales->type != GGML_TYPE_F16 && tq.bitcos_scales->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("bitcos: '%s.bitcos.scales' must be F16 or F32", base.c_str()));
+            }
+            if (tq.bitcos_bias && tq.bitcos_bias->type != GGML_TYPE_F32 && tq.bitcos_bias->type != GGML_TYPE_F16) {
+                throw std::runtime_error(format("bitcos: '%s.bitcos.bias' must be F32 or F16", base.c_str()));
+            }
+
+            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb);
+            return register_littlebit_placeholder(base, stack, d_in, d_out, n_expert, lb);
+        };
+
+        // NestQuant 8D Gosset E8 nested lattice linear / MoE stack: "<name>.e8.{codes,scales}" (+ optional "<name>.svdq.{l1,l2}")
+        auto create_nestquant_e8_linear = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) -> ggml_tensor * {
+            const std::string base = tn.str();
+            ggml_tensor * c_meta = ml.get_tensor_meta((base + ".e8.codes").c_str());
+            if (!c_meta) {
+                return nullptr;
+            }
+            if (ne.size() != 2 && ne.size() != 3) {
+                throw std::runtime_error(format("nestquant: '%s' is neither a 2D linear nor a 3D expert stack", base.c_str()));
+            }
+            const bool    stack    = ne.size() == 3;
+            const int64_t d_in     = *ne.begin(), d_out = *(ne.begin() + 1);
+            const int64_t n_expert = stack ? *(ne.begin() + 2) : 1;
+            if (d_in <= 0 || (d_in % 8) != 0) {
+                throw std::runtime_error(format("nestquant: '%s' d_in=%lld must be a positive multiple of 8", base.c_str(), (long long) d_in));
+            }
+            ggml_tensor * s_meta = ml.get_tensor_meta((base + ".e8.scales").c_str());
+            if (!s_meta || s_meta->ne[0] <= 0 || (d_in % s_meta->ne[0]) != 0) {
+                throw std::runtime_error(format("nestquant: missing or invalid tensor '%s.e8.scales'", base.c_str()));
+            }
+
+            const int64_t q_def = (c_meta->type == GGML_TYPE_I8) ? 2 : 4;
+            const int64_t q_val = read_gguf_int_opt("nestquant." + base + ".q", q_def);
+            if (q_val != 2 && q_val != 3 && q_val != 4) {
+                throw std::runtime_error(format("nestquant: '%s' invalid q=%lld (expected 2, 3, or 4)", base.c_str(), (long long) q_val));
+            }
+            const int64_t gs_def = d_in / s_meta->ne[0];
+            const int64_t gs_val = read_gguf_int_opt("nestquant." + base + ".group_size", gs_def);
+            if (gs_val <= 0 || (gs_val % 8) != 0 || (d_in % gs_val) != 0 || s_meta->ne[0] != d_in / gs_val) {
+                throw std::runtime_error(format("nestquant: '%s' invalid group_size=%lld for d_in=%lld",
+                        base.c_str(), (long long) gs_val, (long long) d_in));
+            }
+            const int64_t hdim = read_gguf_int_opt("nestquant." + base + ".hadamard_dim", 0);
+            if (hdim != 0 && hdim != 8 && hdim != 16) {
+                throw std::runtime_error(format("nestquant: '%s' invalid hadamard_dim=%lld", base.c_str(), (long long) hdim));
+            }
+
+            ggml_backend_buffer_type_t buft = littlebit_buft(tn, s_meta);
+            ggml_context * ctx = ctx_for_buft(buft);
+
+            llama_littlebit_linear lb;
+            auto & nq = lb.nestquant_e8;
+            nq.q            = (int32_t) q_val;
+            nq.group_size   = (int32_t) gs_val;
+            nq.d_in         = d_in;
+            nq.hadamard_dim = (int32_t) hdim;
+            const int64_t n_blocks8 = d_in / 8;
+            const int64_t n_groups  = d_in / gs_val;
+            if (stack) {
+                nq.codes  = ml.create_tensor(ctx, base + ".e8.codes",  { n_blocks8, d_out, n_expert }, 0);
+                nq.scales = ml.create_tensor(ctx, base + ".e8.scales", { n_groups,  d_out, n_expert }, 0);
+            } else {
+                nq.codes  = ml.create_tensor(ctx, base + ".e8.codes",  { n_blocks8, d_out }, 0);
+                nq.scales = ml.create_tensor(ctx, base + ".e8.scales", { n_groups,  d_out }, 0);
+            }
+            if (nq.codes->type != (nq.q == 2 ? GGML_TYPE_I8 : GGML_TYPE_I16)) {
+                throw std::runtime_error(format("nestquant: '%s.e8.codes' must be %s for q=%d",
+                        base.c_str(), nq.q == 2 ? "I8" : "I16", nq.q));
+            }
+            if (nq.scales->type != GGML_TYPE_F16) {
+                throw std::runtime_error(format("nestquant: '%s.e8.scales' must be F16", base.c_str()));
+            }
+            load_svdquant_branch(base, "nestquant", stack, d_in, d_out, n_expert, ctx, nq.l1, nq.l2, nq.rank);
+            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb);
+            return register_littlebit_placeholder(base, stack, d_in, d_out, n_expert, lb);
+        };
+
+        // FLUTE pre-expanded SRAM-LUT linear / MoE stack: "<name>.flute.{packed,scales,vec_lut}" (+ optional "<name>.svdq.{l1,l2}")
+        auto create_flute_linear = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) -> ggml_tensor * {
+            const std::string base = tn.str();
+            ggml_tensor * p_meta = ml.get_tensor_meta((base + ".flute.packed").c_str());
+            if (!p_meta) {
+                return nullptr;
+            }
+            if (ne.size() != 2 && ne.size() != 3) {
+                throw std::runtime_error(format("flute: '%s' is neither a 2D linear nor a 3D expert stack", base.c_str()));
+            }
+            const bool    stack    = ne.size() == 3;
+            const int64_t d_in     = *ne.begin(), d_out = *(ne.begin() + 1);
+            const int64_t n_expert = stack ? *(ne.begin() + 2) : 1;
+            if (d_in <= 0 || (d_in % 4) != 0) {
+                throw std::runtime_error(format("flute: '%s' d_in=%lld must be a positive multiple of 4", base.c_str(), (long long) d_in));
+            }
+            ggml_tensor * s_meta = ml.get_tensor_meta((base + ".flute.scales").c_str());
+            ggml_tensor * l_meta = ml.get_tensor_meta((base + ".flute.vec_lut").c_str());
+            if (!s_meta || !l_meta || s_meta->ne[0] <= 0 || (d_in % s_meta->ne[0]) != 0) {
+                throw std::runtime_error(format("flute: missing or invalid scales/vec_lut tensors for '%s'", base.c_str()));
+            }
+
+            const int64_t bits_def = (p_meta->ne[0] * 4 == d_in) ? 2 : 4;
+            const int64_t bits_val = read_gguf_int_opt("flute." + base + ".bits", bits_def);
+            if (bits_val != 2 && bits_val != 4) {
+                throw std::runtime_error(format("flute: '%s' invalid bits=%lld (expected 2 or 4)", base.c_str(), (long long) bits_val));
+            }
+            const int64_t vals_per_byte = 8 / bits_val;
+            const int64_t gs_def = d_in / s_meta->ne[0];
+            const int64_t gs_val = read_gguf_int_opt("flute." + base + ".group_size", gs_def);
+            if (gs_val <= 0 || (gs_val % 4) != 0 || (d_in % gs_val) != 0 || s_meta->ne[0] != d_in / gs_val) {
+                throw std::runtime_error(format("flute: '%s' invalid group_size=%lld for d_in=%lld",
+                        base.c_str(), (long long) gs_val, (long long) d_in));
+            }
+
+            ggml_backend_buffer_type_t buft = littlebit_buft(tn, s_meta);
+            ggml_context * ctx = ctx_for_buft(buft);
+
+            llama_littlebit_linear lb;
+            auto & fl = lb.flute;
+            fl.bits       = (int32_t) bits_val;
+            fl.group_size = (int32_t) gs_val;
+            fl.d_in       = d_in;
+            const int64_t k_bytes  = d_in / vals_per_byte;
+            const int64_t n_groups = d_in / gs_val;
+            if (stack) {
+                fl.packed = ml.create_tensor(ctx, base + ".flute.packed", { k_bytes,  d_out, n_expert }, 0);
+                fl.scales = ml.create_tensor(ctx, base + ".flute.scales", { n_groups, d_out, n_expert }, 0);
+            } else {
+                fl.packed = ml.create_tensor(ctx, base + ".flute.packed", { k_bytes,  d_out }, 0);
+                fl.scales = ml.create_tensor(ctx, base + ".flute.scales", { n_groups, d_out }, 0);
+            }
+            fl.vec_lut = ml.create_tensor(ctx, base + ".flute.vec_lut", { 256 * vals_per_byte }, 0);
+            if (fl.packed->type != GGML_TYPE_I8 || fl.scales->type != GGML_TYPE_F16 || fl.vec_lut->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("flute: '%s' tensors have wrong types (want I8 packed, F16 scales, F32 vec_lut)", base.c_str()));
+            }
+            load_svdquant_branch(base, "flute", stack, d_in, d_out, n_expert, ctx, fl.l1, fl.l2, fl.rank);
+            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb);
+            return register_littlebit_placeholder(base, stack, d_in, d_out, n_expert, lb);
+        };
+
+        // QTIP Viterbi bitshift trellis VQ linear / MoE stack: "<name>.qtip.{packed,scales,init_states,codebook}"
+        auto create_qtip_linear = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) -> ggml_tensor * {
+            const std::string base = tn.str();
+            ggml_tensor * p_meta = ml.get_tensor_meta((base + ".qtip.packed").c_str());
+            if (!p_meta) {
+                return nullptr;
+            }
+            if (ne.size() != 2 && ne.size() != 3) {
+                throw std::runtime_error(format("qtip: '%s' is neither a 2D linear nor a 3D expert stack", base.c_str()));
+            }
+            const bool    stack    = ne.size() == 3;
+            const int64_t d_in     = *ne.begin(), d_out = *(ne.begin() + 1);
+            const int64_t n_expert = stack ? *(ne.begin() + 2) : 1;
+            const int64_t qt_d_in  = read_gguf_int_opt("qtip." + base + ".d_in", d_in);
+            if (qt_d_in != d_in || d_in <= 0) {
+                throw std::runtime_error(format("qtip: '%s' metadata d_in=%lld != expected %lld",
+                        base.c_str(), (long long) qt_d_in, (long long) d_in));
+            }
+            ggml_tensor * s_meta  = ml.get_tensor_meta((base + ".qtip.scales").c_str());
+            ggml_tensor * is_meta = ml.get_tensor_meta((base + ".qtip.init_states").c_str());
+            ggml_tensor * cb_meta = ml.get_tensor_meta((base + ".qtip.codebook").c_str());
+            if (!s_meta || !is_meta || !cb_meta || s_meta->ne[0] <= 0 || (d_in % s_meta->ne[0]) != 0) {
+                throw std::runtime_error(format("qtip: missing or invalid scales/init_states/codebook tensors for '%s'", base.c_str()));
+            }
+
+            int64_t L_def = 0;
+            while (((int64_t) 1 << L_def) < cb_meta->ne[0] && L_def < 16) {
+                ++L_def;
+            }
+            const int64_t L_val  = read_gguf_int_opt("qtip." + base + ".L", L_def);
+            const int64_t R_val  = read_gguf_int_opt("qtip." + base + ".R", 2);
+            const int64_t gs_def = d_in / s_meta->ne[0];
+            const int64_t gs_val = read_gguf_int_opt("qtip." + base + ".group_size", gs_def);
+            if (R_val < 1 || R_val > 4 || L_val < R_val || L_val > 12 || cb_meta->ne[0] != ((int64_t) 1 << L_val)) {
+                throw std::runtime_error(format("qtip: '%s' invalid L=%lld R=%lld codebook_ne0=%lld",
+                        base.c_str(), (long long) L_val, (long long) R_val, (long long) cb_meta->ne[0]));
+            }
+            if (gs_val <= 0 || (d_in % gs_val) != 0 || s_meta->ne[0] != d_in / gs_val) {
+                throw std::runtime_error(format("qtip: '%s' invalid group_size=%lld for d_in=%lld",
+                        base.c_str(), (long long) gs_val, (long long) d_in));
+            }
+
+            ggml_backend_buffer_type_t buft = littlebit_buft(tn, s_meta);
+            ggml_context * ctx = ctx_for_buft(buft);
+
+            llama_littlebit_linear lb;
+            auto & qt = lb.qtip;
+            qt.d_in       = d_in;
+            qt.L          = (int32_t) L_val;
+            qt.R          = (int32_t) R_val;
+            qt.group_size = (int32_t) gs_val;
+            const int64_t row_bytes = (d_in * R_val + 7) / 8;
+            const int64_t n_groups  = d_in / gs_val;
+            const int64_t cb_size   = (int64_t) 1 << L_val;
+            if (stack) {
+                qt.packed_bits = ml.create_tensor(ctx, base + ".qtip.packed",      { row_bytes, d_out, n_expert }, 0);
+                qt.scales      = ml.create_tensor(ctx, base + ".qtip.scales",      { n_groups,  d_out, n_expert }, 0);
+                qt.init_states = ml.create_tensor(ctx, base + ".qtip.init_states", { n_groups,  d_out, n_expert }, 0);
+            } else {
+                qt.packed_bits = ml.create_tensor(ctx, base + ".qtip.packed",      { row_bytes, d_out }, 0);
+                qt.scales      = ml.create_tensor(ctx, base + ".qtip.scales",      { n_groups,  d_out }, 0);
+                qt.init_states = ml.create_tensor(ctx, base + ".qtip.init_states", { n_groups,  d_out }, 0);
+            }
+            qt.codebook = ml.create_tensor(ctx, base + ".qtip.codebook", { cb_size }, 0);
+            if (qt.packed_bits->type != GGML_TYPE_I8 || qt.scales->type != GGML_TYPE_F16 ||
+                qt.init_states->type != GGML_TYPE_I16 || qt.codebook->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("qtip: '%s' tensors have wrong types (want I8 packed, F16 scales, I16 init_states, F32 codebook)", base.c_str()));
+            }
+            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb);
+            return register_littlebit_placeholder(base, stack, d_in, d_out, n_expert, lb);
+        };
+
         // Which tensors base-weight ZeRO-3 may keep as a host mapping: the weights a full fine-tune trains (not the token embedding or the rope tables, which the trainer never
         // trains), and only in the architectures whose graph builders read them through the model slots. Quantized tensors are frozen and stay on the device.
         auto zero3_shard_eligible = [&](llm_tensor which, const ggml_tensor * t_meta, int duplicated) {
@@ -3697,6 +4180,22 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 }
                 // Tequila 1.58-bit (TQ1_58): packed 5-trit-per-byte ternary linear, "<name>.tq158.*"
                 if (ggml_tensor * ph = create_tequila_linear(tn, ne)) {
+                    return ph;
+                }
+                // BITCOS (~1.48 bpw): zero-density ternary bitmap + compacted signs, "<name>.bitcos.*"
+                if (ggml_tensor * ph = create_bitcos_linear(tn, ne)) {
+                    return ph;
+                }
+                // NestQuant 8D Gosset E8 nested lattice: "<name>.e8.*" (+ optional "<name>.svdq.*")
+                if (ggml_tensor * ph = create_nestquant_e8_linear(tn, ne)) {
+                    return ph;
+                }
+                // FLUTE pre-expanded SRAM-LUT: "<name>.flute.*" (+ optional "<name>.svdq.*")
+                if (ggml_tensor * ph = create_flute_linear(tn, ne)) {
+                    return ph;
+                }
+                // QTIP Viterbi bitshift trellis VQ: "<name>.qtip.*"
+                if (ggml_tensor * ph = create_qtip_linear(tn, ne)) {
                     return ph;
                 }
                 if (flags & TENSOR_NOT_REQUIRED) {
@@ -7627,7 +8126,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         zw.gate_mlp_out   = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_OUT,  "weight", i), {r_hid, n_rcls}, 0);
                         zw.gate_bal_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_BAL_BIAS, "weight", i), {n_rcls}, 0);
 
-                        // Routed experts (supports dense, LittleBit Sub-MoE, Tequila TQ1_58, Super-Expert, KBVQ)
+                        // Routed experts (automatically supports dense OR LittleBit Dual-SVID via create_littlebit_linear!)
                         layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
                         layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
                         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
@@ -8587,6 +9086,121 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                     }
                 } break;
+            case LLM_ARCH_INKLING2_LOOP:
+                {
+                    tok_embd            = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,         "weight"), { n_embd, n_vocab }, 0);
+                    tok_norm            = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM,    "weight"), { n_embd }, 0);
+                    output_norm         = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,        "weight"), { n_embd }, 0);
+                    output              = create_tensor(tn(LLM_TENSOR_OUTPUT,             "weight"), { n_embd, n_vocab }, 0);
+                    inkling_final_res_q = create_tensor(tn(LLM_TENSOR_INKLING_FINAL_RES_Q,"weight"), { n_embd }, 0);
+
+                    const int64_t n_loop_layers = (int64_t) (hparams.inkling_loop_end - hparams.inkling_loop_start);
+                    if (n_loop_layers > 0 && hparams.inkling_loop_num_passes > 1) {
+                        inkling_loop_msg_q = create_tensor(
+                            tn(LLM_TENSOR_INKLING_LOOP_MSG_Q, "weight"),
+                            { n_embd, 4, n_loop_layers }, 0);
+                    }
+
+                    const int64_t d_rel     = hparams.inkling_d_rel;
+                    const int64_t sconv_k   = hparams.n_shortconv_l_cache;
+                    const int64_t gate_rank = hparams.inkling_loop_gate_rank;
+                    const int64_t n_ff_exp  = hparams.n_ff_exp;
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        auto & ink   = layer.inkling;
+                        const bool is_sliding = hparams.is_swa(i);
+                        const bool is_loop    = (i >= (int) hparams.inkling_loop_start && i < (int) hparams.inkling_loop_end);
+                        const int64_t nh      = hparams.n_head(i);
+                        const int64_t nh_kv   = hparams.n_head_kv(i);
+                        const int64_t hd      = hparams.n_embd_head_k_l(i);
+                        const int64_t d_q     = nh * hd;
+                        const int64_t d_kv    = nh_kv * hd;
+                        const int64_t rel_ext = is_sliding ? hparams.n_swa : hparams.inkling_rel_extent;
+
+                        if (i > 0) {
+                            if (is_sliding) {
+                                ink.attn_res_q = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_RES_Q, "weight", i), { n_embd }, 0);
+                            } else {
+                                ink.attn_res_q = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_RES_Q, "weight", i), { n_embd, 3 }, 0);
+                            }
+                        }
+                        ink.mlp_res_q = create_tensor(tn(LLM_TENSOR_INKLING_MLP_RES_Q, "weight", i), { n_embd }, 0);
+
+                        if (is_sliding) {
+                            layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
+                        } else {
+                            ink.q_in_norm = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_Q_IN_NORM, "weight", i), { n_embd }, 0);
+                            ink.k_in_norm = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_K_IN_NORM, "weight", i), { n_embd }, 0);
+                            ink.v_in_norm = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_V_IN_NORM, "weight", i), { n_embd }, 0);
+                        }
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
+
+                        layer.wq         = create_tensor(tn(LLM_TENSOR_ATTN_Q,               "weight", i), { n_embd, d_q }, 0);
+                        ink.q_scale      = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_Q_SCALE, "weight", i), { hd, nh }, 0);
+                        layer.wk         = create_tensor(tn(LLM_TENSOR_ATTN_K,               "weight", i), { n_embd, d_kv }, 0);
+                        layer.wv         = create_tensor(tn(LLM_TENSOR_ATTN_V,               "weight", i), { n_embd, d_kv }, 0);
+                        layer.wo         = create_tensor(tn(LLM_TENSOR_ATTN_OUT,             "weight", i), { d_q, n_embd }, 0);
+                        layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,            "weight", i), { n_embd, d_q }, 0);
+
+                        if (is_sliding) {
+                            ink.k_sconv = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_K_SCONV, "weight", i), { sconv_k, d_kv }, 0);
+                            ink.v_sconv = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_V_SCONV, "weight", i), { sconv_k, d_kv }, 0);
+                        } else {
+                            ink.k_dsconv      = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_K_DSCONV,      "weight", i), { d_kv, sconv_k }, 0);
+                            ink.k_dsconv_proj = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_K_DSCONV_PROJ, "weight", i), { n_embd, nh_kv * sconv_k }, 0);
+                            ink.v_dsconv      = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_V_DSCONV,      "weight", i), { d_kv, sconv_k }, 0);
+                            ink.v_dsconv_proj = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_V_DSCONV_PROJ, "weight", i), { n_embd, nh_kv * sconv_k }, 0);
+                        }
+
+                        ink.sink_proj  = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_SINK_PROJ,  "weight", i), { n_embd, nh }, 0);
+                        ink.rel_linear = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_REL_LINEAR, "weight", i), { n_embd, nh * d_rel }, 0);
+                        ink.rel_scale  = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_REL_SCALE,  "weight", i), { d_rel, nh }, 0);
+                        ink.rel_proj   = create_tensor(tn(LLM_TENSOR_INKLING_ATTN_REL_PROJ,   "weight", i), { d_rel, rel_ext }, 0);
+
+                        ink.post_attn_sconv = create_tensor(tn(LLM_TENSOR_INKLING_POST_ATTN_SCONV, "weight", i), { sconv_k, n_embd }, 0);
+                        ink.post_mlp_sconv  = create_tensor(tn(LLM_TENSOR_INKLING_POST_MLP_SCONV,  "weight", i), { sconv_k, n_embd }, 0);
+
+                        if (is_loop && hparams.inkling_loop_num_passes > 1) {
+                            ink.loop_q_down   = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_Q_DOWN,   "weight", i), { 2 * n_embd, gate_rank }, 0);
+                            ink.loop_q_fg     = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_Q_FG,     "weight", i), { gate_rank, n_embd }, 0);
+                            ink.loop_q_mg     = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_Q_MG,     "weight", i), { gate_rank, n_embd }, 0);
+                            ink.loop_k_down   = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_K_DOWN,   "weight", i), { 2 * n_embd, gate_rank }, 0);
+                            ink.loop_k_fg     = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_K_FG,     "weight", i), { gate_rank, n_embd }, 0);
+                            ink.loop_k_mg     = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_K_MG,     "weight", i), { gate_rank, n_embd }, 0);
+                            ink.loop_v_down   = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_V_DOWN,   "weight", i), { 2 * n_embd, gate_rank }, 0);
+                            ink.loop_v_fg     = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_V_FG,     "weight", i), { gate_rank, n_embd }, 0);
+                            ink.loop_v_mg     = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_V_MG,     "weight", i), { gate_rank, n_embd }, 0);
+                            ink.loop_mlp_down = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_MLP_DOWN, "weight", i), { 2 * n_embd, gate_rank }, 0);
+                            ink.loop_mlp_fg   = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_MLP_FG,   "weight", i), { gate_rank, n_embd }, 0);
+                            ink.loop_mlp_mg   = create_tensor(tn(LLM_TENSOR_INKLING_LOOP_MLP_MG,   "weight", i), { gate_rank, n_embd }, 0);
+                        }
+
+                        if (is_loop) {
+                            const int64_t n_passes = std::max<int64_t>(1, (int64_t) hparams.inkling_loop_num_passes);
+                            ink.loop_cldc_s = create_tensor(tn(LLM_TENSOR_LOOP_CLDC_S, "weight", i), { n_embd, n_passes }, TENSOR_NOT_REQUIRED);
+                            ink.loop_cldc_b = create_tensor(tn(LLM_TENSOR_LOOP_CLDC_B, "bias",   i), { n_embd, n_passes }, TENSOR_NOT_REQUIRED);
+                            if (ink.loop_cldc_b == nullptr) {
+                                ink.loop_cldc_b = create_tensor(tn(LLM_TENSOR_LOOP_CLDC_B, "weight", i), { n_embd, n_passes }, TENSOR_NOT_REQUIRED);
+                            }
+
+                            const auto lora_a_tn = tn(LLM_TENSOR_LOOP_LORA_A, "weight", i);
+                            if (const ggml_tensor * lora_a_meta = ml.get_tensor_meta(lora_a_tn.str().c_str())) {
+                                const int64_t lora_rank = lora_a_meta->ne[1];
+                                if (lora_rank > 0) {
+                                    ink.loop_lora_a = create_tensor(lora_a_tn, { n_embd, lora_rank, n_passes }, TENSOR_NOT_REQUIRED);
+                                    ink.loop_lora_b = create_tensor(tn(LLM_TENSOR_LOOP_LORA_B, "weight", i), { lora_rank, n_embd, n_passes }, TENSOR_NOT_REQUIRED);
+                                }
+                            }
+                        }
+
+                        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,   "weight", i), { n_embd, n_expert }, 0);
+                        layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), { n_expert }, 0);
+                        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS,  "weight", i), { n_embd, n_ff_exp, n_expert }, 0);
+                        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,    "weight", i), { n_embd, n_ff_exp, n_expert }, 0);
+                        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,  "weight", i), { n_ff_exp, n_embd, n_expert }, 0);
+                    }
+                } break;
             case LLM_ARCH_QWEN35:
                 {
                     const uint32_t n_main = n_layer - hparams.nextn_predict_layers;
@@ -9230,6 +9844,113 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     }
     ml.tp_recv_all(); // worker: receive this rank's tensors from rank 0 (no-op elsewhere)
 
+    // Validate loaded Tier-2 index tensors (sparse CSR row_ptr/col_idx and Super-Expert se_ids)
+    // once their data has been populated, so corrupt GGUF indices fail cleanly at load time.
+    for (const auto & kv : littlebit) {
+        const ggml_tensor * ph = kv.first;
+        const auto & lb = kv.second;
+        const int64_t d_in     = ph->ne[0];
+        const int64_t n_expert = (ph->ne[2] > 1) ? ph->ne[2] : 1;
+        if (lb.sparse_row_ptr && lb.sparse_col_idx) {
+            const int64_t n_rp = lb.sparse_row_ptr->ne[0];
+            const int64_t nnz  = lb.sparse_col_idx->ne[0];
+            std::vector<int32_t> rp((size_t) n_rp);
+            ggml_backend_tensor_get(lb.sparse_row_ptr, rp.data(), 0, (size_t) n_rp * sizeof(int32_t));
+            if (n_rp < 1 || rp[0] != 0 || rp[(size_t) (n_rp - 1)] != nnz) {
+                throw std::runtime_error(format("littlebit: '%s' sparse_row_ptr must start at 0 and end at nnz=%lld (got [%d..%d])",
+                        ggml_get_name(ph), (long long) nnz, n_rp > 0 ? rp[0] : -1, n_rp > 0 ? rp[(size_t) (n_rp - 1)] : -1));
+            }
+            for (int64_t i = 1; i < n_rp; ++i) {
+                if (rp[(size_t) i] < rp[(size_t) (i - 1)] || rp[(size_t) i] > nnz) {
+                    throw std::runtime_error(format("littlebit: '%s' sparse_row_ptr is not monotone non-decreasing at index %lld",
+                            ggml_get_name(ph), (long long) i));
+                }
+            }
+            if (nnz > 0) {
+                std::vector<int32_t> ci((size_t) nnz);
+                ggml_backend_tensor_get(lb.sparse_col_idx, ci.data(), 0, (size_t) nnz * sizeof(int32_t));
+                for (int64_t i = 0; i < nnz; ++i) {
+                    if (ci[(size_t) i] < 0 || (int64_t) ci[(size_t) i] >= d_in) {
+                        throw std::runtime_error(format("littlebit: '%s' sparse_col_idx[%lld]=%d out of range [0, %lld)",
+                                ggml_get_name(ph), (long long) i, ci[(size_t) i], (long long) d_in));
+                    }
+                }
+            }
+        }
+        if (lb.se_ids) {
+            const int64_t n_se = lb.se_ids->ne[0];
+            std::vector<int32_t> se((size_t) n_se);
+            ggml_backend_tensor_get(lb.se_ids, se.data(), 0, (size_t) n_se * sizeof(int32_t));
+            for (int64_t i = 0; i < n_se; ++i) {
+                if (se[(size_t) i] < 0 || (int64_t) se[(size_t) i] >= n_expert) {
+                    throw std::runtime_error(format("littlebit: '%s' se_ids[%lld]=%d out of range [0, %lld)",
+                            ggml_get_name(ph), (long long) i, se[(size_t) i], (long long) n_expert));
+                }
+            }
+        }
+    }
+
+    // DynaExq async FP8/F16 hot-expert promotion runtime:
+    // Attaches all MoE expert stacks (gate/up/down), auto-pins any loaded Super-Expert IDs (`*.se_ids`),
+    // and streams high-precision host experts from `--dynaexq-hp-gguf` into pinned Host-RAM.
+    if (params.dynaexq_budget_gb > 0.0 && !ml.no_alloc) {
+        llama_dynaexq_model_config dcfg;
+        dcfg.vram_budget_gb = params.dynaexq_budget_gb;
+        dcfg.hp_dtype       = (params.dynaexq_hp_dtype == (int32_t) LLAMA_DYNAEXQ_DTYPE_F16)
+            ? LLAMA_DYNAEXQ_DTYPE_F16
+            : LLAMA_DYNAEXQ_DTYPE_FP8_E4M3;
+        dcfg.hp_gguf_path   = params.dynaexq_hp_gguf_path ? params.dynaexq_hp_gguf_path : "";
+        dcfg.promote_top_k  = params.dynaexq_promote_top_k > 0 ? params.dynaexq_promote_top_k : 4;
+        dcfg.ewma_alpha     = params.dynaexq_ewma_alpha > 0.0f ? params.dynaexq_ewma_alpha : 0.05f;
+        dcfg.device_id      = params.main_gpu >= 0 ? params.main_gpu : 0;
+
+        auto rt = std::make_unique<llama_dynaexq_model_runtime>(dcfg);
+        size_t n_attached = 0;
+        for (int32_t il = 0; il < (int32_t) layers.size(); ++il) {
+            const struct { const char * name; ggml_tensor * w; } projs[3] = {
+                { "ffn_gate_exps", layers[il].ffn_gate_exps },
+                { "ffn_up_exps",   layers[il].ffn_up_exps   },
+                { "ffn_down_exps", layers[il].ffn_down_exps },
+            };
+            for (const auto & pr : projs) {
+                if (!pr.w || pr.w->ne[2] <= 1) {
+                    continue;
+                }
+                std::vector<int32_t> se_vec;
+                auto it_lb = littlebit.find(pr.w);
+                if (it_lb != littlebit.end() && it_lb->second.se_ids != nullptr) {
+                    const int64_t n_se = it_lb->second.se_ids->ne[0];
+                    se_vec.resize((size_t) n_se);
+                    ggml_backend_tensor_get(it_lb->second.se_ids, se_vec.data(), 0, (size_t) n_se * sizeof(int32_t));
+                }
+                const int32_t d_in     = (int32_t) pr.w->ne[0];
+                const int32_t d_out    = (int32_t) pr.w->ne[1];
+                const int32_t n_expert = (int32_t) pr.w->ne[2];
+                if (rt->attach_projection(il, pr.name, d_out, d_in, n_expert,
+                        se_vec.empty() ? nullptr : se_vec.data(), (int32_t) se_vec.size())) {
+                    rt->bind_weight_tensor(il, pr.name, pr.w);
+                    ++n_attached;
+                }
+            }
+        }
+        if (n_attached > 0) {
+            rt->finalize();
+            if (!dcfg.hp_gguf_path.empty()) {
+                if (!rt->load_hp_gguf(dcfg.hp_gguf_path)) {
+                    throw std::runtime_error(format("dynaexq: failed to load high-precision donor GGUF '%s'",
+                            dcfg.hp_gguf_path.c_str()));
+                }
+            }
+            const auto st = rt->aggregate_stats();
+            LLAMA_LOG_INFO("%s: DynaExq enabled: projections=%zu, loaded_experts=%lld, pinned_se=%llu, budget=%.2f GiB, dtype=%s\n",
+                    __func__, n_attached, (long long) rt->n_loaded_experts(),
+                    (unsigned long long) st.pinned_super_experts,
+                    (double) st.bytes_budget / (1024.0 * 1024.0 * 1024.0),
+                    dcfg.hp_dtype == LLAMA_DYNAEXQ_DTYPE_F16 ? "F16" : "FP8_E4M3");
+            dynaexq = std::move(rt);
+        }
+    }
+
     // EP: map the frozen PLE table. A read-only MAP_SHARED mapping with random-access advice: nothing is read until the lookup touches a row, and the pages are clean file cache the kernel can drop
     if (mapped_ctx) {
         auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -9714,6 +10435,14 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: expert_group_scale    = %.2f\n",   __func__, hparams.expert_group_scale);
     }
 
+    if (arch == LLM_ARCH_INKLING2_LOOP) {
+        LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp);
+        LLAMA_LOG_INFO("%s: n_layer_cache         = %d\n",     __func__, hparams.n_layer_cache());
+        LLAMA_LOG_INFO("%s: loop_range            = [%u, %u) x %u passes\n", __func__,
+                hparams.inkling_loop_start, hparams.inkling_loop_end, hparams.inkling_loop_num_passes);
+        LLAMA_LOG_INFO("%s: expert_weights_scale  = %.1f\n",   __func__, hparams.expert_weights_scale);
+    }
+
     vocab.print_info();
 }
 
@@ -9893,7 +10622,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // layer filters, so pick the right one here
                     llama_memory_hybrid::layer_filter_cb filter_attn = nullptr;
                     llama_memory_hybrid::layer_filter_cb filter_recr = nullptr;
-                    if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_ZAYA) {
+                    if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_ZAYA || arch == LLM_ARCH_INKLING2_LOOP) {
                         filter_attn = [&](int32_t) { return true; };
                         filter_recr = [&](int32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -9911,7 +10640,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* model             */ *this,
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
-                            /* attn_v_trans      */ !cparams.flash_attn,
+                            /* attn_v_trans      */ arch == LLM_ARCH_INKLING2_LOOP ? true : !cparams.flash_attn,
                             /* attn_swa_full     */ params.swa_full,
                             /* attn_kv_size      */ cparams.n_ctx_seq, // cells PER STREAM: n_ctx / n_seq_max with one stream per sequence (kv_unified = false), n_ctx when unified
                             /* attn_n_ubatch     */ cparams.n_ubatch,
@@ -9954,7 +10683,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* model             */ *this,
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
-                            /* attn_v_trans      */ !cparams.flash_attn,
+                            /* attn_v_trans      */ arch == LLM_ARCH_INKLING2_LOOP ? true : !cparams.flash_attn,
                             /* attn_kv_size      */ cparams.n_ctx_seq, // cells PER STREAM (n_ctx / n_seq_max when not unified; n_ctx gave every one of the N streams the whole context)
                             /* attn_n_pad        */ 1,
                             /* attn_n_swa        */ hparams.n_swa,
@@ -10515,6 +11244,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_qwen4exp>(*this, params);
             } break;
+        case LLM_ARCH_INKLING2_LOOP:
+            {
+                llm = std::make_unique<llm_build_inkling2_loop>(*this, params);
+            } break;
         case LLM_ARCH_MISTRAL3:
             {
                 llm = std::make_unique<llm_build_mistral3>(*this, params);
@@ -10602,6 +11335,11 @@ llama_model_params llama_model_default_params() {
         /*.zero3_shard_load            =*/ false,
         /*.tp                          =*/ nullptr,
         /*.ep                          =*/ nullptr,
+        /*.dynaexq_budget_gb           =*/ 0.0,
+        /*.dynaexq_hp_gguf_path        =*/ nullptr,
+        /*.dynaexq_hp_dtype            =*/ 0,
+        /*.dynaexq_promote_top_k       =*/ 4,
+        /*.dynaexq_ewma_alpha          =*/ 0.05f,
     };
 
     return result;
@@ -10625,6 +11363,30 @@ int32_t llama_model_n_ctx_train(const llama_model * model) {
 
 int32_t llama_model_n_embd(const llama_model * model) {
     return model->hparams.n_embd;
+}
+
+bool llama_model_dynaexq_stats_json(
+        const llama_model * model,
+        char                   * buf,
+        size_t                   buf_size) {
+    if (!model || !model->dynaexq || !buf || buf_size == 0) {
+        return false;
+    }
+    const auto st = model->dynaexq->aggregate_stats();
+    std::snprintf(buf, buf_size,
+            "{\"enabled\":true,\"hot_hits\":%llu,\"floor_fallbacks\":%llu,\"total_lookups\":%llu,"
+            "\"hit_rate\":%.6f,\"promotions_completed\":%llu,\"evictions\":%llu,"
+            "\"pinned_super_experts\":%llu,\"bytes_used\":%zu,\"bytes_budget\":%zu}",
+            (unsigned long long) st.hot_hits,
+            (unsigned long long) st.floor_fallbacks,
+            (unsigned long long) st.total_lookups,
+            st.hit_rate,
+            (unsigned long long) st.promotions_completed,
+            (unsigned long long) st.evictions,
+            (unsigned long long) st.pinned_super_experts,
+            st.bytes_used,
+            st.bytes_budget);
+    return true;
 }
 
 int32_t llama_model_n_embd_inp(const llama_model * model) {
@@ -10853,6 +11615,9 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NORM;
         case LLM_ARCH_GLM4_MOE:
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NEOX;
+
+        case LLM_ARCH_INKLING2_LOOP:
+            return LLAMA_ROPE_TYPE_NONE;
 
         // all model arches should be listed explicitly here
         case LLM_ARCH_UNKNOWN:

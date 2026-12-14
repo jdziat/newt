@@ -192,6 +192,16 @@ class TestDistillLoss(unittest.TestCase):
         _, parts = qat.distill_loss(q, [torch.zeros(1)], p, [torch.zeros(1)], lam=0.0)
         self.assertAlmostEqual(float(parts["kl"]), 0.3680642, places=5)
 
+    def test_relative_mse_is_scale_invariant(self):
+        torch.manual_seed(9)
+        logits = torch.randn(1, 4, 8)
+        t0 = torch.randn(1, 4, 6)
+        t1 = torch.randn(1, 4, 6) * 50.0
+        _, parts = qat.distill_loss(logits, [t0 * 1.1, t1 * 1.1], logits, [t0, t1], lam=1.0, mse_mode="relative")
+        self.assertAlmostEqual(float(parts["mse"]), 0.01, places=4)
+        with self.assertRaises(ValueError):
+            qat.distill_loss(logits, [t0], logits, [t0], lam=1.0, mse_mode="invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

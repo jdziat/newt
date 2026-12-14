@@ -1,7 +1,7 @@
 #pragma once
 
 // Tequila (ICLR 2026) Trapping-Free Ternary Quantization + ParetoQ Multi-Bit Unified QAT
-// and Hybrid Per-Layer Precision Policy Solver for Newt.
+// and Hybrid Per-Layer Precision Policy Solver for Llama.
 //
 // Header-only, zero new ggml op ABI breaks: all graph builders compose exclusively from
 // universal ggml ops (abs, sum_rows, sum, scale_bias, repeat, step, neg, add, sub, mul,
@@ -659,7 +659,7 @@ static inline ggml_tensor * llama_paretoq_linear(
 }
 
 // =================================================================================================
-// 4. Hybrid Per-Layer Precision Policy Solver (exact-byte-budget planner)
+// 4. Hybrid Per-Layer Precision Policy Solver (littlebit-biteme Model C exact-byte-budget planner)
 // =================================================================================================
 
 enum llama_hybrid_tier_id {

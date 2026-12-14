@@ -19,6 +19,43 @@
 extern "C" {
 #endif
 
+// LittleBit 1-bit factored weight path: W = diag(h) U diag(l) V^T diag(g)
+// where U and V are packed 1-bit signs (I8, [ceil(r/8), d_out/d_in]) and h, g, l are F16/F32.
+struct ltx2_lb_path {
+    struct ggml_tensor * u_sign;  // [ceil(r/8), d_out] I8
+    struct ggml_tensor * v_sign;  // [ceil(r/8), d_in]  I8
+    struct ggml_tensor * h;       // [d_out] F16/F32
+    struct ggml_tensor * g;       // [d_in]  F16/F32
+    struct ggml_tensor * l;       // [r]     F16/F32
+};
+
+typedef struct ggml_tensor * (*ltx2_custom_linear_fn)(
+    struct ggml_context * ctx,
+    struct ggml_tensor  * x,
+    void                * user_data);
+
+// Optional LittleBit dual-path (primary + optional residual) factored linear weight.
+// When `custom_fn != NULL`, `ltx2_linear_ex` invokes it (used by differentiable
+// LittleBit QAT training graphs). Otherwise when `pri.u_sign != NULL`, it
+// dispatches GGML_OP_LITTLEBIT_MUL_MAT[_RES] instead of dense ggml_mul_mat.
+struct ltx2_lb_weight {
+    struct ltx2_lb_path pri;
+    struct ltx2_lb_path res;      // optional residual path (res.u_sign != NULL when present)
+    int64_t d_in;
+    int64_t d_out;
+    int     act_bits;             // 0 or 16 = A16; 8, 6, or 4 = integer activation rounding
+    ltx2_custom_linear_fn custom_fn;
+    void *                custom_data;
+};
+
+// Optional runtime unmerged LoRA delta: y += scale * (B @ (A @ x)).
+// Works seamlessly on BOTH dense/quantized AND LittleBit 1-bit LTX-2.5 weights.
+struct ltx2_lora_delta {
+    struct ggml_tensor * a;       // [in_dim, rank]
+    struct ggml_tensor * b;       // [rank, out_dim]
+    float                scale;   // (alpha / rank) * user_scale
+};
+
 // Weights for one LTX-2.5 attention module.
 //
 // All six modules per block (attn1, attn2, audio_attn1, audio_attn2,
@@ -35,6 +72,18 @@ struct ltx2_attn_weights {
     struct ggml_tensor * to_v_bias;
     struct ggml_tensor * to_out;        // `to_out.0` in the checkpoint
     struct ggml_tensor * to_out_bias;
+
+    // Optional LittleBit 1-bit factored projections (used when corresponding dense weight is NULL).
+    struct ltx2_lb_weight to_q_lb;
+    struct ltx2_lb_weight to_k_lb;
+    struct ltx2_lb_weight to_v_lb;
+    struct ltx2_lb_weight to_out_lb;
+
+    // Optional runtime unmerged LoRA deltas (attached via ltx2_lora_attach).
+    struct ltx2_lora_delta to_q_lora;
+    struct ltx2_lora_delta to_k_lora;
+    struct ltx2_lora_delta to_v_lora;
+    struct ltx2_lora_delta to_out_lora;
 
     // qk_norm = rms_norm. In LTX-2.5 these are full-width ([inner_dim]) rather
     // than per-head; the builder detects which and normalizes accordingly.
@@ -430,6 +479,11 @@ struct ltx2_connector_block_weights {
     struct ggml_tensor * ff_in_bias;
     struct ggml_tensor * ff_out;
     struct ggml_tensor * ff_out_bias;
+
+    struct ltx2_lb_weight  ff_in_lb;
+    struct ltx2_lb_weight  ff_out_lb;
+    struct ltx2_lora_delta ff_in_lora;
+    struct ltx2_lora_delta ff_out_lora;
 };
 
 struct ltx2_connector_weights {
@@ -579,6 +633,11 @@ struct ltx2_ff_weights {
     struct ggml_tensor * in_bias;    // may be null
     struct ggml_tensor * out;        // net.2,      [ff_dim, dim]
     struct ggml_tensor * out_bias;   // may be null
+
+    struct ltx2_lb_weight  in_lb;
+    struct ltx2_lb_weight  out_lb;
+    struct ltx2_lora_delta in_lora;
+    struct ltx2_lora_delta out_lora;
 };
 
 struct ltx2_block_weights {
@@ -1381,6 +1440,46 @@ void ltx2_get_weight_tensors(const struct ltx2_ctx * ctx,
 // Refuses after the weights have migrated to the device (see above) rather
 // than writing into host memory the forward pass has stopped reading.
 bool ltx2_lora_merge(struct ltx2_ctx * ctx, const char * lora_path, float scale);
+
+// Attach a LoRA GGUF at runtime without modifying base weights.
+// Works on BOTH dense/quantized AND LittleBit 1-bit DiT checkpoints, and may be
+// called before or after GPU backend preparation; call ltx2_lora_detach to swap
+// or remove the adapter without reloading the model.
+bool ltx2_lora_attach(struct ltx2_ctx * ctx, const char * lora_path, float scale);
+void ltx2_lora_detach(struct ltx2_ctx * ctx);
+bool ltx2_lora_is_attached(const struct ltx2_ctx * ctx);
+
+// LittleBit 1-bit DiT inspection.
+bool ltx2_is_littlebit(const struct ltx2_ctx * ctx);
+int  ltx2_littlebit_n_linears(const struct ltx2_ctx * ctx);
+int  ltx2_littlebit_act_bits(const struct ltx2_ctx * ctx);
+
+// Training graph builders & accessors (used by src/llama-ltx2-train.h).
+const struct ltx2_block_weights * ltx2_blocks_of(const struct ltx2_ctx * ctx, int * n_blocks);
+struct ggml_context * ltx2_dit_weight_ctx(struct ltx2_ctx * ctx);
+struct gguf_context * ltx2_dit_gguf(struct ltx2_ctx * ctx);
+
+// Build the exact LTX-2.5 AVTransformer3DModel forward pass into `ctx` (with
+// RoPE & sinusoidal timestep tables in data-backed `aux`). When `blocks_override`
+// is non-null, those block weights (e.g. carrying trainable LoRA or LittleBit QAT
+// custom linear hooks) are used in place of `m->blocks`. `out_vid_taps` /
+// `out_aud_taps`, if non-null, receive the post-block hidden states [num_layers].
+bool ltx2_build_dit_step_graph(
+    struct ltx2_ctx * m,
+    struct ggml_context * ctx,
+    struct ggml_context * aux,
+    struct ggml_tensor * vid_latent,
+    struct ggml_tensor * aud_latent,
+    struct ggml_tensor * cond_video,
+    struct ggml_tensor * cond_audio,
+    float timestep,
+    int n_cond_latent_frames,
+    const struct ltx2_block_weights * blocks_override,
+    bool use_flash_attn,
+    struct ggml_tensor ** out_vid,
+    struct ggml_tensor ** out_aud,
+    struct ggml_tensor ** out_vid_taps,
+    struct ggml_tensor ** out_aud_taps);
 
 // Whether a LoRA has been merged into this context, and which file it was.
 // The path is empty when none has. This is identity, not decoration: merged

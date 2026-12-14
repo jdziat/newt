@@ -224,3 +224,64 @@ def test_repack_donor_and_skeleton_teacher(tmp_path):
     assert "blk.0.ffn_gate_shexp.weight" in names
     assert "blk.0.ffn_gate_exps.weight.lb.u_sign" in names
     assert "blk.0.ffn_down_exps.weight.lb_res.l" in names
+
+
+def test_repack_ple_dense_quant_and_single_path(tmp_path):
+    import json
+    import math
+
+    from safetensors.numpy import save_file
+
+    art = tmp_path / "artifact_1p.safetensors"
+    teacher = tmp_path / "teacher_ple.gguf"
+    out = tmp_path / "lb_ple.gguf"
+    n_exp, d_gu, d_dn, d_in, r_val = 3, 64, 64, 64, 16
+    rb = math.ceil(r_val / 8)
+    rng = np.random.default_rng(5)
+
+    tens, stacks = {}, {}
+    for kind, do, di in (("gate_up", d_gu, d_in), ("down", d_dn, d_gu // 2)):
+        name = f"model.language_model.layers.0.mlp.experts.{kind}"
+        stacks[name] = {"rank": r_val, "d_out": do, "d_in": di, "experts": n_exp, "paths": ["pri"]}
+        tens[f"{name}.pri.u_bits"] = rng.integers(0, 256, (n_exp, do, rb), dtype=np.uint8)
+        tens[f"{name}.pri.v_bits"] = rng.integers(0, 256, (n_exp, di, rb), dtype=np.uint8)
+        tens[f"{name}.pri.h"] = rng.standard_normal((n_exp, do)).astype(np.float16)
+        tens[f"{name}.pri.g"] = rng.standard_normal((n_exp, di)).astype(np.float16)
+        tens[f"{name}.pri.l"] = rng.standard_normal((n_exp, r_val)).astype(np.float16)
+    save_file(tens, str(art), metadata={"stacks": json.dumps(stacks), "format": "lb-inkling-experts-v1"})
+
+    w = gguf.GGUFWriter(str(teacher), "qwen4exp")
+    w.add_name("Qwen4-ple-test")
+    n_ff = d_gu // 2
+    ple_w = rng.standard_normal((32, d_in)).astype(np.float32)
+    attn_q_w = rng.standard_normal((48, d_in)).astype(np.float32)  # non-square to catch transpose bugs
+    w.add_tensor("per_layer_token_embd.weight", ple_w)
+    w.add_tensor("blk.0.ffn_gate_exps.weight", rng.standard_normal((n_exp, n_ff, d_in)).astype(np.float32))
+    w.add_tensor("blk.0.ffn_up_exps.weight", rng.standard_normal((n_exp, n_ff, d_in)).astype(np.float32))
+    w.add_tensor("blk.0.ffn_down_exps.weight", rng.standard_normal((n_exp, d_dn, n_ff)).astype(np.float32))
+    w.add_tensor("blk.0.attn_q.weight", attn_q_w)
+    w.add_tensor("blk.0.ffn_gate_inp.weight", rng.standard_normal((n_exp, d_in)).astype(np.float32))
+    w.add_tensor("blk.0.attn_norm.weight", np.ones((d_in,), dtype=np.float32))
+    w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+
+    st = qwen4_moe.repack(str(art), str(teacher), str(out), ple_type="q4_0", dense_type="q8_0")
+    assert st["layers"] == 1
+    rd = gguf.GGUFReader(str(out))
+    by_name = {t.name: t for t in rd.tensors}
+    assert not any(".lb_res." in n for n in by_name)
+    assert "blk.0.ffn_gate_exps.weight.lb.u_sign" in by_name
+    assert "blk.0.ffn_up_exps.weight.lb.u_sign" in by_name
+    assert "blk.0.ffn_down_exps.weight.lb.u_sign" in by_name
+    assert bool(rd.get_field("littlebit.residual").contents()) is False
+    ple_t = by_name["per_layer_token_embd.weight"]
+    q_t = by_name["blk.0.attn_q.weight"]
+    assert int(ple_t.tensor_type) == int(gguf.GGMLQuantizationType.Q4_0)
+    assert int(q_t.tensor_type) == int(gguf.GGMLQuantizationType.Q8_0)
+    assert tuple(int(x) for x in ple_t.shape) == (d_in, 32)
+    assert tuple(int(x) for x in q_t.shape) == (d_in, 48)
+    q_deq = gguf.quants.dequantize(q_t.data, q_t.tensor_type).reshape(48, d_in)
+    assert np.allclose(q_deq, attn_q_w, atol=0.05)
+    ple_deq = gguf.quants.dequantize(ple_t.data, ple_t.tensor_type).reshape(32, d_in)
+    assert np.corrcoef(ple_deq.ravel(), ple_w.ravel())[0, 1] > 0.97
+    assert int(by_name["blk.0.ffn_gate_inp.weight"].tensor_type) == int(gguf.GGMLQuantizationType.F32)
+    assert int(by_name["blk.0.attn_norm.weight"].tensor_type) == int(gguf.GGMLQuantizationType.F32)

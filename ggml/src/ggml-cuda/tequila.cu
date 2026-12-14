@@ -638,7 +638,7 @@ static __device__ __forceinline__ float bitcos_dot_row_warp(
         while (mask != 0u) {
             const int bit = __ffs((int) mask) - 1;
             mask &= (mask - 1u);
-            const uint32_t sbit = signs ? (((uint32_t) signs[nz_pos >> 3] >> (nz_pos & 7u)) & 1u) : 0u;
+            const uint32_t sbit = signs ? (((uint32_t) signs[(size_t) (nz_pos >> 3)] >> (nz_pos & 7u)) & 1u) : 0u;
             ++nz_pos;
             const float xv = x_col[col0 + bit];
             acc += sbit ? xv : -xv;
@@ -710,4 +710,285 @@ extern "C" GGML_BACKEND_API int ggml_cuda_bitcos_matvec_f32(
 
     const cudaError_t err = cudaGetLastError();
     return (err == cudaSuccess) ? 0 : (int) err;
+}
+
+// ------------------------------------------------------------------------------------------------
+// GGML_OP_BITCOS_MUL_MAT
+// ------------------------------------------------------------------------------------------------
+
+static __global__ void k_bitcos_mul_mat_f32(
+        const char    * __restrict__ bitmap,
+        const uint8_t * __restrict__ signs,
+        const int32_t * __restrict__ row_nz_off,
+        const char    * __restrict__ scales,
+        const char    * __restrict__ bias,
+        const char    * __restrict__ x,
+        char          * __restrict__ dst,
+        const int64_t d_in,
+        const int64_t d_out,
+        const int64_t n_tok,
+        const int64_t bm_row_bytes,
+        const size_t  bm_nb1,
+        const size_t  x_nb1,
+        const size_t  dst_nb1,
+        const bool    per_row_s,
+        const bool    scales_f16,
+        const bool    bias_f16) {
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const int64_t wid = (int64_t) blockIdx.x * TQ_NWARPS + warp_id;
+    if (wid >= d_out * n_tok) {
+        return;
+    }
+
+    const int64_t tok = wid / d_out;
+    const int64_t r   = wid - tok * d_out;
+
+    const uint32_t s0 = (uint32_t) row_nz_off[r];
+    const uint32_t s1 = (uint32_t) row_nz_off[r + 1];
+    float dot = 0.0f;
+    if (s0 != s1) {
+        const uint8_t * bm_row = (const uint8_t *) (bitmap + (size_t) r * bm_nb1);
+        const float   * x_col  = (const float   *) (x + (size_t) tok * x_nb1);
+        dot = bitcos_dot_row_warp(bm_row, signs, s0, x_col, d_in, bm_row_bytes, lane_id);
+    }
+
+    if (lane_id == 0) {
+        const float sc = tq_load_f16_or_f32(scales, per_row_s ? r : 0, scales_f16);
+        const float bv = bias ? tq_load_f16_or_f32(bias, r, bias_f16) : 0.0f;
+        ((float *) (dst + (size_t) tok * dst_nb1))[r] = sc * dot + bv;
+    }
+}
+
+bool ggml_cuda_bitcos_mul_mat_supported(const ggml_tensor * op) {
+    int32_t params[2] = { 0, 0 };
+    memcpy(params, op->op_params, sizeof(params));
+    const int32_t d_in = params[0];
+    const ggml_tensor * bitmap     = op->src[0];
+    const ggml_tensor * signs      = op->src[1];
+    const ggml_tensor * row_nz_off = op->src[2];
+    const ggml_tensor * scales     = op->src[3];
+    const ggml_tensor * x          = op->src[4];
+    const ggml_tensor * bias       = op->src[5];
+    if (!(bitmap && signs && row_nz_off && scales && x &&
+          d_in > 0 && op->ne[0] > 0 && op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+          op->ne[2] == 1 && op->ne[3] == 1 &&
+          bitmap->type == GGML_TYPE_I8 &&
+          bitmap->ne[0] == ((int64_t) d_in + 7) / 8 && bitmap->ne[1] == op->ne[0] &&
+          bitmap->ne[2] == 1 && bitmap->ne[3] == 1 &&
+          signs->type == GGML_TYPE_I8 && signs->ne[0] >= 1 &&
+          signs->ne[1] == 1 && signs->ne[2] == 1 && signs->ne[3] == 1 &&
+          row_nz_off->type == GGML_TYPE_I32 && row_nz_off->ne[0] == op->ne[0] + 1 &&
+          row_nz_off->ne[1] == 1 && row_nz_off->ne[2] == 1 && row_nz_off->ne[3] == 1 &&
+          (scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32) &&
+          (scales->ne[0] == 1 || scales->ne[0] == op->ne[0]) &&
+          scales->ne[1] == 1 && scales->ne[2] == 1 && scales->ne[3] == 1 &&
+          x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] == op->ne[1] &&
+          x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
+          ggml_is_contiguous_rows(bitmap) && ggml_is_contiguous(signs) &&
+          ggml_is_contiguous(row_nz_off) && ggml_is_contiguous(scales))) {
+        return false;
+    }
+    if (bias != nullptr) {
+        return (bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_F16) &&
+               bias->ne[0] == op->ne[0] && bias->ne[1] == 1 && bias->ne[2] == 1 && bias->ne[3] == 1 &&
+               ggml_is_contiguous(bias);
+    }
+    return true;
+}
+
+void ggml_cuda_op_bitcos_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_bitcos_mul_mat_supported(dst));
+    const ggml_tensor * bitmap     = dst->src[0];
+    const ggml_tensor * signs      = dst->src[1];
+    const ggml_tensor * row_nz_off = dst->src[2];
+    const ggml_tensor * scales     = dst->src[3];
+    const ggml_tensor * x          = dst->src[4];
+    const ggml_tensor * bias       = dst->src[5];
+
+    int32_t params[2] = { 0, 0 };
+    memcpy(params, dst->op_params, sizeof(params));
+    const int64_t d_in         = params[0];
+    const int64_t d_out        = dst->ne[0];
+    const int64_t n_tok        = dst->ne[1];
+    const int64_t bm_row_bytes = bitmap->ne[0];
+    const int64_t total_warps  = d_out * n_tok;
+    if (total_warps <= 0) {
+        return;
+    }
+
+    const int64_t grid_x = (total_warps + TQ_NWARPS - 1) / TQ_NWARPS;
+    k_bitcos_mul_mat_f32<<<(unsigned int) grid_x, TQ_BLOCK_SIZE, 0, ctx.stream()>>>(
+        (const char    *) bitmap->data,
+        (const uint8_t *) signs->data,
+        (const int32_t *) row_nz_off->data,
+        (const char    *) scales->data,
+        bias ? (const char *) bias->data : nullptr,
+        (const char    *) x->data,
+        (char          *) dst->data,
+        d_in, d_out, n_tok, bm_row_bytes,
+        bitmap->nb[1], x->nb[1], dst->nb[1],
+        scales->ne[0] == d_out,
+        scales->type == GGML_TYPE_F16,
+        bias != nullptr && bias->type == GGML_TYPE_F16);
+}
+
+// ------------------------------------------------------------------------------------------------
+// GGML_OP_BITCOS_MUL_MAT_ID
+// ------------------------------------------------------------------------------------------------
+
+static __global__ void k_bitcos_mul_mat_id_f32(
+        const char    * __restrict__ bitmap,
+        const uint8_t * __restrict__ signs,
+        const int32_t * __restrict__ row_nz_off,
+        const char    * __restrict__ scales,
+        const char    * __restrict__ bias,
+        const char    * __restrict__ x,
+        const char    * __restrict__ ids,
+        char          * __restrict__ dst,
+        const int64_t d_in,
+        const int64_t d_out,
+        const int64_t n_used,
+        const int64_t n_tok,
+        const int64_t n_x,
+        const int64_t n_expert,
+        const int64_t bm_row_bytes,
+        const size_t  bm_nb1,
+        const size_t  bm_nb2,
+        const size_t  s_nb1,
+        const size_t  b_nb1,
+        const size_t  x_nb1,
+        const size_t  x_nb2,
+        const size_t  ids_nb0,
+        const size_t  ids_nb1,
+        const size_t  dst_nb1,
+        const size_t  dst_nb2,
+        const bool    per_row_s,
+        const bool    scales_f16,
+        const bool    bias_f16) {
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const int64_t wid = (int64_t) blockIdx.x * TQ_NWARPS + warp_id;
+    const int64_t total_warps = d_out * n_used * n_tok;
+    if (wid >= total_warps) {
+        return;
+    }
+
+    const int64_t pair = wid / d_out;
+    const int64_t r    = wid - pair * d_out;
+    const int64_t s    = pair % n_used;
+    const int64_t t    = pair / n_used;
+
+    const int32_t e = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+    if (e < 0 || e >= n_expert) {
+        if (lane_id == 0) {
+            ((float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2))[r] = 0.0f;
+        }
+        return;
+    }
+
+    const int64_t  row_idx = (int64_t) e * d_out + r;
+    const uint32_t s0      = (uint32_t) row_nz_off[row_idx];
+    const uint32_t s1      = (uint32_t) row_nz_off[row_idx + 1];
+    float dot = 0.0f;
+    if (s0 != s1) {
+        const int64_t   ix1    = s % n_x;
+        const float   * x_col  = (const float   *) (x + (size_t) ix1 * x_nb1 + (size_t) t * x_nb2);
+        const uint8_t * bm_row = (const uint8_t *) (bitmap + (size_t) r * bm_nb1 + (size_t) e * bm_nb2);
+        dot = bitcos_dot_row_warp(bm_row, signs, s0, x_col, d_in, bm_row_bytes, lane_id);
+    }
+
+    if (lane_id == 0) {
+        const float sc = tq_load_f16_or_f32(scales + (size_t) e * s_nb1, per_row_s ? r : 0, scales_f16);
+        const float bv = bias ? tq_load_f16_or_f32(bias + (size_t) e * b_nb1, r, bias_f16) : 0.0f;
+        ((float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2))[r] = sc * dot + bv;
+    }
+}
+
+bool ggml_cuda_bitcos_mul_mat_id_supported(const ggml_tensor * op) {
+    int32_t params[2] = { 0, 0 };
+    memcpy(params, op->op_params, sizeof(params));
+    const int32_t d_in = params[0];
+    const ggml_tensor * bitmap     = op->src[0];
+    const ggml_tensor * signs      = op->src[1];
+    const ggml_tensor * row_nz_off = op->src[2];
+    const ggml_tensor * scales     = op->src[3];
+    const ggml_tensor * x          = op->src[4];
+    const ggml_tensor * ids        = op->src[5];
+    const ggml_tensor * bias       = op->src[6];
+    if (!(bitmap && signs && row_nz_off && scales && x && ids &&
+          d_in > 0 && op->ne[0] > 0 && op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+          op->ne[3] == 1 &&
+          bitmap->type == GGML_TYPE_I8 &&
+          bitmap->ne[0] == ((int64_t) d_in + 7) / 8 && bitmap->ne[1] == op->ne[0] &&
+          bitmap->ne[2] > 0 && bitmap->ne[3] == 1 &&
+          signs->type == GGML_TYPE_I8 && signs->ne[0] >= 1 &&
+          signs->ne[1] == 1 && signs->ne[2] == 1 && signs->ne[3] == 1 &&
+          row_nz_off->type == GGML_TYPE_I32 &&
+          row_nz_off->ne[0] == op->ne[0] * bitmap->ne[2] + 1 &&
+          row_nz_off->ne[1] == 1 && row_nz_off->ne[2] == 1 && row_nz_off->ne[3] == 1 &&
+          (scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32) &&
+          (scales->ne[0] == 1 || scales->ne[0] == op->ne[0]) &&
+          scales->ne[1] == bitmap->ne[2] && scales->ne[2] == 1 && scales->ne[3] == 1 &&
+          x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] > 0 &&
+          x->ne[2] == op->ne[2] && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
+          ids->type == GGML_TYPE_I32 && ids->ne[0] == op->ne[1] && ids->ne[1] == op->ne[2] &&
+          ids->ne[2] == 1 && ids->ne[3] == 1 && ids->ne[0] % x->ne[1] == 0 &&
+          ggml_is_contiguous_rows(bitmap) && ggml_is_contiguous(signs) &&
+          ggml_is_contiguous(row_nz_off) && ggml_is_contiguous_rows(scales))) {
+        return false;
+    }
+    if (bias != nullptr) {
+        return (bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_F16) &&
+               bias->ne[0] == op->ne[0] && bias->ne[1] == bitmap->ne[2] &&
+               bias->ne[2] == 1 && bias->ne[3] == 1 &&
+               ggml_is_contiguous_rows(bias);
+    }
+    return true;
+}
+
+void ggml_cuda_op_bitcos_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_bitcos_mul_mat_id_supported(dst));
+    const ggml_tensor * bitmap     = dst->src[0];
+    const ggml_tensor * signs      = dst->src[1];
+    const ggml_tensor * row_nz_off = dst->src[2];
+    const ggml_tensor * scales     = dst->src[3];
+    const ggml_tensor * x          = dst->src[4];
+    const ggml_tensor * ids        = dst->src[5];
+    const ggml_tensor * bias       = dst->src[6];
+
+    int32_t params[2] = { 0, 0 };
+    memcpy(params, dst->op_params, sizeof(params));
+    const int64_t d_in         = params[0];
+    const int64_t d_out        = dst->ne[0];
+    const int64_t n_used       = dst->ne[1];
+    const int64_t n_tok        = dst->ne[2];
+    const int64_t n_x          = x->ne[1];
+    const int64_t n_expert     = bitmap->ne[2];
+    const int64_t bm_row_bytes = bitmap->ne[0];
+    const int64_t total_warps  = d_out * n_used * n_tok;
+    if (total_warps <= 0) {
+        return;
+    }
+
+    const int64_t grid_x = (total_warps + TQ_NWARPS - 1) / TQ_NWARPS;
+    k_bitcos_mul_mat_id_f32<<<(unsigned int) grid_x, TQ_BLOCK_SIZE, 0, ctx.stream()>>>(
+        (const char    *) bitmap->data,
+        (const uint8_t *) signs->data,
+        (const int32_t *) row_nz_off->data,
+        (const char    *) scales->data,
+        bias ? (const char *) bias->data : nullptr,
+        (const char    *) x->data,
+        (const char    *) ids->data,
+        (char          *) dst->data,
+        d_in, d_out, n_used, n_tok, n_x, n_expert, bm_row_bytes,
+        bitmap->nb[1], bitmap->nb[2],
+        scales->nb[1],
+        bias ? bias->nb[1] : 0,
+        x->nb[1], x->nb[2],
+        ids->nb[0], ids->nb[1],
+        dst->nb[1], dst->nb[2],
+        scales->ne[0] == d_out,
+        scales->type == GGML_TYPE_F16,
+        bias != nullptr && bias->type == GGML_TYPE_F16);
 }

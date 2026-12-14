@@ -3,6 +3,11 @@
 #define HIP_DISABLE_WARP_SYNC_BUILTINS 1
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
+#if defined(GGML_USE_HIPBLASLT)
+#include <hipblaslt/hipblaslt.h>
+#define GGML_USE_BLASLT 1
+typedef hipblasLtHandle_t ggml_blaslt_handle_t;
+#endif
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 
@@ -46,6 +51,7 @@
 #define __ballot_sync(mask, pred) ((uint32_t) __ballot(pred))
 #define __all_sync(mask, var) __all(var)
 #define __any_sync(mask, var) __any(var)
+#define __ballot_sync(mask, var) __ballot(var)
 #define cublasStrsmBatched hipblasStrsmBatched
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy

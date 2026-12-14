@@ -1,4 +1,5 @@
 #include "argsort.cuh"
+#include <algorithm>
 
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
@@ -21,8 +22,8 @@ static __global__ void init_indices(int * indices, const int ncols, const int nr
 }
 
 #ifndef STRIDED_ITERATOR_AVAILABLE
-static __global__ void init_offsets(int * offsets, const int ncols, const int nrows) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+static __global__ void init_offsets(int64_t * offsets, const int64_t ncols, const int64_t nrows) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx <= nrows) {
         offsets[idx] = idx * ncols;
     }
@@ -30,17 +31,13 @@ static __global__ void init_offsets(int * offsets, const int ncols, const int nr
 #endif  // STRIDED_ITERATOR_AVAILABLE
 
 #ifdef GGML_CUDA_USE_CUB
-void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
-                              const float *    x,
-                              int *            dst,
-                              const int        ncols,
-                              const int        nrows,
-                              ggml_sort_order  order,
-                              cudaStream_t     stream) {
-    if (ncols <= 0 || nrows <= 0) {
-        return;
-    }
-
+static void argsort_f32_i32_cuda_cub_chunk(ggml_cuda_pool & pool,
+                                           const float *    x,
+                                           int *            dst,
+                                           const int        ncols,
+                                           const int        nrows,
+                                           ggml_sort_order  order,
+                                           cudaStream_t     stream) {
     const size_t n_elements = (size_t) ncols * (size_t) nrows;
 
     ggml_cuda_pool_alloc<int>   temp_indices_alloc(pool, n_elements);
@@ -56,13 +53,13 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
     init_indices<<<grid_size, block_size, 0, stream>>>(temp_indices, ncols, nrows);
 
 #ifdef STRIDED_ITERATOR_AVAILABLE
-    auto offset_iterator = cuda::make_strided_iterator(cuda::make_counting_iterator(0), ncols);
+    auto offset_iterator = cuda::make_strided_iterator(cuda::make_counting_iterator((int64_t) 0), (int64_t) ncols);
 #else
-    ggml_cuda_pool_alloc<int> offsets_alloc(pool, (size_t) nrows + 1);
-    int *                     offset_iterator = offsets_alloc.get();
+    ggml_cuda_pool_alloc<int64_t> offsets_alloc(pool, (size_t) nrows + 1);
+    int64_t *                     offset_iterator = offsets_alloc.get();
     // init_offsets writes nrows + 1 entries (indices 0..nrows inclusive).
-    const dim3                offset_grid(((nrows + 1) + block_size - 1) / block_size);
-    init_offsets<<<offset_grid, block_size, 0, stream>>>(offset_iterator, ncols, nrows);
+    const dim3                    offset_grid(((nrows + 1) + block_size - 1) / block_size);
+    init_offsets<<<offset_grid, block_size, 0, stream>>>(offset_iterator, (int64_t) ncols, (int64_t) nrows);
 #endif
 
     size_t temp_storage_bytes = 0;
@@ -76,7 +73,7 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
         } else {
             CUDA_CHECK(DeviceSegmentedSort::SortPairs(nullptr, temp_storage_bytes, x, temp_keys,
                                                       temp_indices, dst,
-                                                      ncols * nrows, nrows,  // num items, num segments
+                                                      (int64_t) ncols * nrows, nrows,  // num items, num segments
                                                       offset_iterator, offset_iterator + 1, stream));
         }
     } else {
@@ -87,7 +84,7 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
         } else {
             CUDA_CHECK(DeviceSegmentedSort::SortPairsDescending(nullptr, temp_storage_bytes, x, temp_keys,
                                                                 temp_indices, dst,
-                                                                ncols * nrows, nrows,
+                                                                (int64_t) ncols * nrows, nrows,
                                                                 offset_iterator, offset_iterator + 1, stream));
         }
     }
@@ -103,7 +100,7 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
         } else {
             CUDA_CHECK(DeviceSegmentedSort::SortPairs(d_temp_storage, temp_storage_bytes, x, temp_keys,
                                                       temp_indices, dst,
-                                                      ncols * nrows, nrows,
+                                                      (int64_t) ncols * nrows, nrows,
                                                       offset_iterator, offset_iterator + 1, stream));
         }
     } else {
@@ -114,9 +111,28 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
         } else {
             CUDA_CHECK(DeviceSegmentedSort::SortPairsDescending(d_temp_storage, temp_storage_bytes, x, temp_keys,
                                                                 temp_indices, dst,
-                                                                ncols * nrows, nrows,
+                                                                (int64_t) ncols * nrows, nrows,
                                                                 offset_iterator, offset_iterator + 1, stream));
         }
+    }
+}
+
+void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
+                              const float *    x,
+                              int *            dst,
+                              const int        ncols,
+                              const int        nrows,
+                              ggml_sort_order  order,
+                              cudaStream_t     stream) {
+    if (ncols <= 0 || nrows <= 0) {
+        return;
+    }
+    // Chunk rows so (ncols * chunk_rows) never overflows 32-bit internal CUB indexing.
+    const int max_rows = std::max(1, (int) (0x3fffffffLL / (int64_t) ncols));
+    for (int64_t r0 = 0; r0 < nrows; r0 += max_rows) {
+        const int chunk = (int) std::min((int64_t) max_rows, (int64_t) nrows - r0);
+        const size_t elem_off = (size_t) r0 * (size_t) ncols;
+        argsort_f32_i32_cuda_cub_chunk(pool, x + elem_off, dst + elem_off, ncols, chunk, order, stream);
     }
 }
 #endif  // GGML_CUDA_USE_CUB

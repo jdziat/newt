@@ -108,10 +108,16 @@ def _extract_router_logits(output) -> torch.Tensor | None:
 
 
 class RouterLogitCapture:
-    """Lightweight forward-hook collector capturing per-layer MoE router logits `[..., E]`."""
+    """Lightweight forward-hook collector capturing per-layer MoE router logits `[..., E]`.
+
+    For looped architectures (e.g. Inkling-2-Loop where layers 6..17 execute 3 times per forward),
+    `captured_calls[lid]` records every pass in order and `stacked(batch_size)` concatenates passes
+    along the token axis (`[B, n_passes * T, E]`) while keeping `captured[lid]` backward-compatible.
+    """
 
     def __init__(self, model: nn.Module, layer_indices: Iterable[int]):
         self.captured: dict[int, torch.Tensor] = {}
+        self.captured_calls: dict[int, list[torch.Tensor]] = {}
         self._handles: list = []
         lm = model.model.language_model if (hasattr(model, "model") and hasattr(model.model, "language_model")) else getattr(model, "model", model)
         layers = getattr(lm, "layers", None)
@@ -132,12 +138,25 @@ class RouterLogitCapture:
                     t = _extract_router_logits(out)
                     if t is not None:
                         self.captured[lid] = t
+                        self.captured_calls.setdefault(lid, []).append(t)
                 return _hook
 
             self._handles.append(gate.register_forward_hook(_make_hook(int(L_idx))))
 
+    def stacked(self, batch_size: int) -> dict[int, torch.Tensor]:
+        """Return `{lid: [B, n_passes * T, E]}` preserving every pass for looped layers."""
+        out: dict[int, torch.Tensor] = {}
+        for lid, calls in self.captured_calls.items():
+            if len(calls) == 1:
+                c = calls[0]
+                out[lid] = c.reshape(batch_size, -1, c.shape[-1])
+            else:
+                out[lid] = torch.cat([c.reshape(batch_size, -1, c.shape[-1]) for c in calls], dim=1)
+        return out
+
     def clear(self) -> None:
         self.captured.clear()
+        self.captured_calls.clear()
 
     def remove(self) -> None:
         for h in self._handles:

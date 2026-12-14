@@ -414,6 +414,103 @@ static bool run_shared_basis_case(ggml_backend_t backend, const char * bname, in
     return ok;
 }
 
+static bool run_submoe_clustered_shared_case(ggml_backend_t backend, const char * bname, int64_t n_x, std::mt19937 & rng) {
+    // Verifies Sub-MoE K-cluster shared-basis graph (build_littlebit_mm_id):
+    //   y = LB_id(x, ids) + alpha[ids] * LB_shared_id(x, group_ids[ids])
+    const int64_t n_groups = 3;
+    const id_shape s = { 24, 32, 8, 9, 3, n_x, 5, false, 0 };
+    const id_shape sh_s = { 24, 32, 8, n_groups, 3, n_x, 5, false, 0 };
+    expert_data d = make_experts(s, rng);
+    expert_data ds = make_experts(sh_s, rng);
+    std::uniform_real_distribution<float> val(-1.0f, 1.0f);
+    std::vector<float> x((size_t) s.d_in * s.n_x * s.n_tok);
+    for (auto & v : x) v = val(rng);
+    std::vector<float> alpha((size_t) s.n_exp);
+    for (auto & a : alpha) a = val(rng);
+    std::vector<int32_t> group_ids((size_t) s.n_exp);
+    for (int64_t e = 0; e < s.n_exp; ++e) group_ids[(size_t) e] = (int32_t) (e % n_groups);
+    std::vector<int32_t> ids((size_t) s.n_used * s.n_tok);
+    for (int64_t t = 0; t < s.n_tok; ++t) {
+        for (int64_t k = 0; k < s.n_used; ++k) ids[t * s.n_used + k] = (int32_t) ((t + k * 2) % s.n_exp);
+    }
+
+    std::vector<double> ref((size_t) s.n_tok * s.n_used * s.d_out, 0.0);
+    std::vector<double> tmp_sh((size_t) s.d_out, 0.0);
+    for (int64_t t = 0; t < s.n_tok; ++t) {
+        for (int64_t k = 0; k < s.n_used; ++k) {
+            const float * xr = &x[((size_t) t * s.n_x + (k % s.n_x)) * s.d_in];
+            const int32_t e = ids[t * s.n_used + k];
+            const int32_t g = group_ids[(size_t) e];
+            double * out_r = &ref[((size_t) t * s.n_used + k) * s.d_out];
+            ref_expert(s, d, e, xr, out_r);
+            ref_expert(sh_s, ds, g, xr, tmp_sh.data());
+            for (int64_t o = 0; o < s.d_out; ++o) out_r[o] += (double) alpha[(size_t) e] * tmp_sh[(size_t) o];
+        }
+    }
+
+    ggml_init_params gp = { 32 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    const int64_t rb = (s.r + 7) / 8;
+    ggml_tensor * tu = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, rb, s.d_out, s.n_exp);
+    ggml_tensor * tv = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, rb, s.d_in, s.n_exp);
+    ggml_tensor * th = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, s.d_out, s.n_exp);
+    ggml_tensor * tg = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, s.d_in, s.n_exp);
+    ggml_tensor * tl = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, s.r, s.n_exp);
+    ggml_tensor * su = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, rb, s.d_out, n_groups);
+    ggml_tensor * sv = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, rb, s.d_in, n_groups);
+    ggml_tensor * sh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, s.d_out, n_groups);
+    ggml_tensor * sg = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, s.d_in, n_groups);
+    ggml_tensor * sl = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, s.r, n_groups);
+    ggml_tensor * sa = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, s.n_exp);
+    ggml_tensor * gid_map = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, s.n_exp);
+    ggml_tensor * tx = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, s.d_in, s.n_x, s.n_tok);
+    ggml_tensor * ti = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, s.n_used, s.n_tok);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    auto set_f16 = [&](ggml_tensor * t, const std::vector<float> & f) {
+        std::vector<ggml_fp16_t> h16(f.size());
+        ggml_fp32_to_fp16_row(f.data(), h16.data(), (int64_t) f.size());
+        ggml_backend_tensor_set(t, h16.data(), 0, h16.size() * sizeof(ggml_fp16_t));
+    };
+    ggml_backend_tensor_set(tu, d.u.data(), 0, d.u.size());
+    ggml_backend_tensor_set(tv, d.v.data(), 0, d.v.size());
+    set_f16(th, d.h); set_f16(tg, d.g); set_f16(tl, d.l);
+    ggml_backend_tensor_set(su, ds.u.data(), 0, ds.u.size());
+    ggml_backend_tensor_set(sv, ds.v.data(), 0, ds.v.size());
+    set_f16(sh, ds.h); set_f16(sg, ds.g); set_f16(sl, ds.l);
+    ggml_backend_tensor_set(sa, alpha.data(), 0, alpha.size() * 4);
+    ggml_backend_tensor_set(gid_map, group_ids.data(), 0, group_ids.size() * 4);
+    ggml_backend_tensor_set(tx, x.data(), 0, x.size() * 4);
+    ggml_backend_tensor_set(ti, ids.data(), 0, ids.size() * 4);
+
+    ggml_context * gctx = ggml_init(gp);
+    ggml_tensor * y = ggml_littlebit_mul_mat_id(gctx, tu, tx, tv, th, tg, tl, ti);
+    ggml_tensor * iflat = ggml_reshape_1d(gctx, ti, s.n_used * s.n_tok);
+    ggml_tensor * gmap_2d = ggml_reshape_2d(gctx, gid_map, 1, s.n_exp);
+    ggml_tensor * gids = ggml_reshape_2d(gctx, ggml_get_rows(gctx, gmap_2d, iflat), s.n_used, s.n_tok);
+    ggml_tensor * y_sh = ggml_littlebit_mul_mat_id(gctx, su, tx, sv, sh, sg, sl, gids);
+    ggml_tensor * a2d = ggml_reshape_2d(gctx, sa, 1, s.n_exp);
+    ggml_tensor * asel = ggml_reshape_3d(gctx, ggml_get_rows(gctx, a2d, iflat), 1, s.n_used, s.n_tok);
+    y = ggml_add(gctx, y, ggml_mul(gctx, y_sh, asel));
+
+    ggml_cgraph * gf = ggml_new_graph(gctx);
+    ggml_build_forward_expand(gf, y);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    bool ok = ggml_gallocr_alloc_graph(ga, gf) && ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+    std::vector<float> got((size_t) s.n_tok * s.n_used * s.d_out);
+    if (ok) ggml_backend_tensor_get(y, got.data(), 0, got.size() * 4);
+    double ref_max = 0.0;
+    const double err = ok ? max_abs_diff(got, ref, &ref_max) : 1e30;
+    const double tol = (f16_path ? REL_TOL_F16 : REL_TOL) * std::fmax(ref_max, 1.0);
+    ok = ok && err <= tol;
+    std::printf("%s %s submoe_clustered_shared n_x=%lld max_err=%.3g tol=%.3g\n",
+            ok ? "ok  " : "FAIL", bname, (long long) n_x, err, tol);
+    ggml_gallocr_free(ga);
+    ggml_free(gctx);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok;
+}
+
 static bool run_backend(ggml_backend_t backend, const char * bname, const char * cuda_mode = nullptr) {
     std::mt19937 rng(777);
     if (cuda_mode) setenv("GGML_CUDA_LITTLEBIT_ID", cuda_mode, 1);
@@ -442,6 +539,8 @@ static bool run_backend(ggml_backend_t backend, const char * bname, const char *
     for (const auto & s : shapes) all_ok = run_case(backend, bname, s, rng) && all_ok;
     all_ok = run_shared_basis_case(backend, bname, 1, rng) && all_ok;
     all_ok = run_shared_basis_case(backend, bname, 3, rng) && all_ok;
+    all_ok = run_submoe_clustered_shared_case(backend, bname, 1, rng) && all_ok;
+    all_ok = run_submoe_clustered_shared_case(backend, bname, 3, rng) && all_ok;
     check_supports_op(backend, bname);
     if (cuda_mode) unsetenv("GGML_CUDA_LITTLEBIT_ID");
     f16_path = false;

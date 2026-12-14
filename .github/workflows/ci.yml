@@ -90,15 +90,24 @@ jobs:
         run: |
           cmake --build build -j"$(nproc)" --target \
             llama-cli llama-server llama-bench llama-quantize newt \
-            llama-lbqat llama-tp-worker llama-img-diffusion llama-chronos-cli \
+            llama-lbqat llama-ltx2-train llama-tp-worker llama-img-diffusion llama-chronos-cli \
             test-chat test-gguf test-newt test-tequila-superexpert-inference test-littlebit-zaya \
             test-littlebit test-littlebit-id \
             test-littlebit-model test-littlebit-moe test-littlebit-glm-dsa \
-            test-lbqat-train test-lbqat-advanced test-opt-optimizers \
+            test-lbqat-train test-lbqat-advanced test-lbqat-deliverables \
+            test-lbqat-moe-pipeline test-lbqat-moe-cli \
+            test-opt-optimizers test-opt-step-ex \
+            test-tequila-paretoq test-rlvr-onpolicy test-gpu-mtp-tree \
+            test-fattn-fp8-nsa test-turboquant-qjl test-vulkan-littlebit-opt \
+            test-inkling2-loop test-loop-kv-residual \
+            test-dynaexq test-dynaexq-e2e test-spec-escalate \
+            test-server-spec-escalate test-server-reasoning-penalty \
+            test-trismoe-entropy test-nestquant-qtip-svdquant test-nestquant-flute-ggml \
+            test-ltx2-littlebit-train \
             test-tp-guards test-tp-comm test-tp-reduce \
             test-dflash2 test-dit test-ltx2-geometry test-lr-schedule test-s3-backup
 
       - name: Run deterministic unit tests
         run: |
           ctest --test-dir build --output-on-failure -j"$(nproc)" \
-            -R "^(test-chat|test-gguf|test-newt|test-tequila-superexpert-inference|test-littlebit(|-id|-model|-moe|-glm-dsa)|test-lbqat-(train|advanced)|test-opt-optimizers|test-tp-(guards|comm|reduce)|test-dflash2|test-dit|test-ltx2-geometry|test-lr-schedule|test-s3-backup)$"
+            -R "^(test-chat|test-gguf|test-newt|test-tequila-superexpert-inference|test-littlebit(|-id|-model|-moe|-glm-dsa)|test-lbqat-(train|advanced|deliverables|moe-pipeline|moe-cli)|test-opt-(optimizers|step-ex)|test-tequila-paretoq|test-rlvr-onpolicy|test-gpu-mtp-tree|test-fattn-fp8-nsa|test-turboquant-qjl|test-vulkan-littlebit-opt|test-inkling2-loop|test-loop-kv-residual|test-dynaexq(|-e2e)|test-spec-escalate|test-server-(spec-escalate|reasoning-penalty)|test-trismoe-entropy|test-nestquant-(qtip-svdquant|flute-ggml)|test-ltx2-littlebit-train|test-tp-(guards|comm|reduce)|test-dflash2|test-dit|test-ltx2-geometry|test-lr-schedule|test-s3-backup)$"

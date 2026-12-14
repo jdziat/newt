@@ -808,6 +808,93 @@ void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
     rms_norm_back_f32_cuda(grad_d, src0f, dst_d, nullptr, ne00, nrows, eps, stream);
 }
 
+template <int block_size>
+static __global__ void norm_back_f32(
+        const float * grad, const float * xf, float * dst,
+        const int ncols, const float eps) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x;
+
+    grad += int64_t(row) * ncols;
+    xf   += int64_t(row) * ncols;
+    dst  += int64_t(row) * ncols;
+
+    float sum_x = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        sum_x += xf[col];
+    }
+    sum_x = warp_reduce_sum(sum_x);
+    if constexpr (block_size > WARP_SIZE) {
+        constexpr int n_warps = block_size / WARP_SIZE;
+        __shared__ float s_x[n_warps];
+        const int wid = tid / WARP_SIZE;
+        const int lid = tid % WARP_SIZE;
+        if (lid == 0) { s_x[wid] = sum_x; }
+        __syncthreads();
+        sum_x = warp_reduce_sum(lid < n_warps ? s_x[lid] : 0.0f);
+    }
+    const float mean = sum_x / (float) ncols;
+
+    float sum_xc2 = 0.0f;
+    float sum_dy  = 0.0f;
+    float sum_dyx = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xc = xf[col] - mean;
+        const float dy = grad[col];
+        sum_xc2 += xc * xc;
+        sum_dy  += dy;
+        sum_dyx += dy * xc;
+    }
+    sum_xc2 = warp_reduce_sum(sum_xc2);
+    sum_dy  = warp_reduce_sum(sum_dy);
+    sum_dyx = warp_reduce_sum(sum_dyx);
+    if constexpr (block_size > WARP_SIZE) {
+        constexpr int n_warps = block_size / WARP_SIZE;
+        __shared__ float s_a[n_warps];
+        __shared__ float s_b[n_warps];
+        __shared__ float s_c[n_warps];
+        const int wid = tid / WARP_SIZE;
+        const int lid = tid % WARP_SIZE;
+        if (lid == 0) { s_a[wid] = sum_xc2; s_b[wid] = sum_dy; s_c[wid] = sum_dyx; }
+        __syncthreads();
+        sum_xc2 = warp_reduce_sum(lid < n_warps ? s_a[lid] : 0.0f);
+        sum_dy  = warp_reduce_sum(lid < n_warps ? s_b[lid] : 0.0f);
+        sum_dyx = warp_reduce_sum(lid < n_warps ? s_c[lid] : 0.0f);
+    }
+
+    const float var_eps = sum_xc2 / (float) ncols + eps;
+    const float inv_std = rsqrtf(var_eps);
+    const float c_dy    = sum_dy / (float) ncols;
+    const float c_xc    = sum_dyx / ((float) ncols * var_eps);
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xc = xf[col] - mean;
+        dst[col] = inv_std * (grad[col] - c_dy - xc * c_xc);
+    }
+}
+
+void ggml_cuda_op_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * grad  = dst->src[0];
+    const ggml_tensor * src0f = dst->src[1];
+    GGML_ASSERT(ggml_is_contiguous(grad) && ggml_is_contiguous(src0f) && ggml_is_contiguous(dst));
+    GGML_ASSERT(grad->type == GGML_TYPE_F32 && src0f->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    const int ncols = (int) src0f->ne[0];
+    const int nrows = (int) ggml_nrows(src0f);
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+    cudaStream_t stream = ctx.stream();
+    if (ncols < 1024) {
+        const dim3 block_dims(WARP_SIZE, 1, 1);
+        norm_back_f32<WARP_SIZE><<<nrows, block_dims, 0, stream>>>(
+            (const float *) grad->data, (const float *) src0f->data, (float *) dst->data, ncols, eps);
+    } else {
+        const dim3 block_dims(1024, 1, 1);
+        norm_back_f32<1024><<<nrows, block_dims, 0, stream>>>(
+            (const float *) grad->data, (const float *) src0f->data, (float *) dst->data, ncols, eps);
+    }
+}
+
 // Fused MUL(grad, weight) + RMS_NORM_BACK(d_norm, x) → d_x
 // Saves one kernel launch + one intermediate buffer read/write.
 // mul_node is the MUL, rms_back_node is the RMS_NORM_BACK.

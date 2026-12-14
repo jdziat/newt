@@ -3,6 +3,11 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <cublas_v2.h>
+#if defined(GGML_USE_CUBLASLT)
+#include <cublasLt.h>
+#define GGML_USE_BLASLT 1
+typedef cublasLtHandle_t ggml_blaslt_handle_t;
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 

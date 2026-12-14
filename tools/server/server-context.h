@@ -126,6 +126,7 @@ struct server_routes {
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
     server_http_context::handler_t post_ocr;
+    server_http_context::handler_t post_spec_verify_tree;
 private:
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,

@@ -235,6 +235,51 @@ struct dsv4_layer_weights {
     struct ggml_tensor * dspark_markov_w1 = nullptr, * dspark_markov_w2 = nullptr, * dspark_confidence_proj = nullptr;
 };
 
+struct inkling2_loop_layer_weights {
+    // Block attention residual queries
+    struct ggml_tensor * attn_res_q      = nullptr;
+    struct ggml_tensor * mlp_res_q       = nullptr;
+    // Full-layer separate Q/K/V input layernorms
+    struct ggml_tensor * q_in_norm       = nullptr;
+    struct ggml_tensor * k_in_norm       = nullptr;
+    struct ggml_tensor * v_in_norm       = nullptr;
+    // Query L2-clip learned scale
+    struct ggml_tensor * q_scale         = nullptr;
+    // Static K/V shortconv (sliding layers) & dynamic K/V shortconv (full layers)
+    struct ggml_tensor * k_sconv         = nullptr;
+    struct ggml_tensor * v_sconv         = nullptr;
+    struct ggml_tensor * k_dsconv        = nullptr;
+    struct ggml_tensor * k_dsconv_proj   = nullptr;
+    struct ggml_tensor * v_dsconv        = nullptr;
+    struct ggml_tensor * v_dsconv_proj   = nullptr;
+    // Per-token attention sink projection & relative position bias
+    struct ggml_tensor * sink_proj       = nullptr;
+    struct ggml_tensor * rel_linear      = nullptr;
+    struct ggml_tensor * rel_scale       = nullptr;
+    struct ggml_tensor * rel_proj        = nullptr;
+    // Post-attention & post-MLP static shortconvs
+    struct ggml_tensor * post_attn_sconv = nullptr;
+    struct ggml_tensor * post_mlp_sconv  = nullptr;
+    // 3-pass loop message gates (present on loop layers [loop_start, loop_end))
+    struct ggml_tensor * loop_q_down     = nullptr;
+    struct ggml_tensor * loop_q_fg       = nullptr;
+    struct ggml_tensor * loop_q_mg       = nullptr;
+    struct ggml_tensor * loop_k_down     = nullptr;
+    struct ggml_tensor * loop_k_fg       = nullptr;
+    struct ggml_tensor * loop_k_mg       = nullptr;
+    struct ggml_tensor * loop_v_down     = nullptr;
+    struct ggml_tensor * loop_v_fg       = nullptr;
+    struct ggml_tensor * loop_v_mg       = nullptr;
+    struct ggml_tensor * loop_mlp_down   = nullptr;
+    struct ggml_tensor * loop_mlp_fg     = nullptr;
+    struct ggml_tensor * loop_mlp_mg     = nullptr;
+    // Optional per-pass CLDC diagonal scaling/bias & loop-specific tiny LoRA (loop layers)
+    struct ggml_tensor * loop_cldc_s     = nullptr; // [n_embd, n_passes]
+    struct ggml_tensor * loop_cldc_b     = nullptr; // [n_embd, n_passes]
+    struct ggml_tensor * loop_lora_a     = nullptr; // [n_embd, rank, n_passes]
+    struct ggml_tensor * loop_lora_b     = nullptr; // [rank, n_embd, n_passes]
+};
+
 struct llama_layer {
     // normalization
     struct ggml_tensor * attn_norm       = nullptr;
@@ -553,11 +598,15 @@ struct llama_layer {
         struct ggml_tensor * gate_mlp_out      = nullptr;
         struct ggml_tensor * gate_bal_bias     = nullptr;
     } zaya;
+
+    struct inkling2_loop_layer_weights inkling;
 };
 
 struct tp_graph_state;
 struct tp_model_config;
 struct tp_shard_context;
+
+struct llama_dynaexq_model_runtime;
 
 struct llama_model {
     // Every weight slot a graph builder reads through the model struct (the top-level tensors and every pointer of every layer), in a fixed order. ONE enumeration serves
@@ -568,6 +617,7 @@ struct llama_model {
         f(output_norm_enc); f(cls); f(cls_b); f(cls_out); f(cls_out_b);
         f(q4x_hc_head_norm); f(q4x_hc_head_down); f(q4x_hc_head_up);   // qwen4exp's final hyper-connection mixer (null elsewhere)
         f(zaya_in_scale); f(zaya_in_bias); f(zaya_diff_output); f(zaya_diff_markov_w1); f(zaya_diff_markov_w2);
+        f(inkling_final_res_q); f(inkling_loop_msg_q);                  // inkling2_loop global residual & loop-message queries
         for (auto & layer : layers) {
             auto * ptrs = reinterpret_cast<struct ggml_tensor **>(&layer);
             for (size_t i = 0; i < sizeof(layer) / sizeof(struct ggml_tensor *); ++i) { f(ptrs[i]); }
@@ -633,6 +683,10 @@ struct llama_model {
     struct ggml_tensor * zaya_diff_markov_w1 = nullptr;
     struct ggml_tensor * zaya_diff_markov_w2 = nullptr;
 
+    // inkling2_loop global block-attention-residual final query & loop message queries
+    struct ggml_tensor * inkling_final_res_q = nullptr;
+    struct ggml_tensor * inkling_loop_msg_q  = nullptr;
+
     // classifier
     struct ggml_tensor * cls       = nullptr;
     struct ggml_tensor * cls_b     = nullptr;
@@ -656,6 +710,9 @@ struct llama_model {
     llama_littlebit_map littlebit;
     // owns the placeholders; no_alloc, never given a backend buffer
     ggml_context_ptr littlebit_ctx;
+
+    // Optional DynaExq async FP8/F16 hot-expert promotion runtime (non-null when --dynaexq-budget-gb > 0)
+    std::unique_ptr<llama_dynaexq_model_runtime> dynaexq;
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see

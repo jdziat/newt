@@ -15,7 +15,7 @@
 //       2. ZayaResidualScaling (`post_attention_residual_scale`)
 //       3. RMSNorm -> Cross-layer EDA ZayaRouter (down_proj + prev_router_h * eda_scale -> RMSNorm-GELU-GELU MLP ->
 //          17-class softmax + balancing_biases -> top-k with trailing skip-expert masking) ->
-//          SwiGLU routed experts via `build_lora_mm_id` (dense, LittleBit Sub-MoE, Tequila TQ1_58, Super-Expert, KBVQ)
+//          SwiGLU routed experts via `build_lora_mm_id` (native dense + LittleBit GGML_OP_LITTLEBIT_MUL_MAT_ID!)
 //       4. ZayaResidualScaling (`post_mlp_residual_scale`)
 //   - Final RMSNorm + tied lm_head
 
@@ -128,7 +128,7 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                         (size_t) kv_head * conv_k * conv_ch * ggml_element_size(new_conv))));
 
             // Step A: Depthwise causal Conv1d (kernel d_k) -> [conv_ch, L_mid, n_seqs] where L_mid = (g_k - 1) + n_seq_tok.
-            // Implemented directly with ggml_mul + ggml_add so any cca_time0 (including d_k=2) runs natively on CUDA/ROCm/Vulkan/CPU/Metal.
+            // Implemented directly with ggml_mul + ggml_add so any cca_time0 (including d_k=2) runs natively on CUDA/Vulkan/CPU/Metal.
             const int64_t l_mid = (g_k - 1) + n_seq_tok;
             ggml_tensor * conv_dw_f32 = zw.attn_conv_dw->type == GGML_TYPE_F32
                 ? zw.attn_conv_dw
@@ -259,7 +259,7 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             zw.attn_res_r_scale, zw.attn_res_r_bias);
         cb(residual, "post_attn_res", il);
 
-        // 4. Post-attention RMSNorm + Cross-layer EDA Router + Top-k MoE
+        // 4. Post-attention RMSNorm + Cross-layer EDA Router + Top-k MoE (native LittleBit!)
         cur = build_norm(residual, lw.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
@@ -293,7 +293,7 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             weights = ggml_mul(ctx0, weights, valid_f);
             ggml_tensor * safe_idx = ggml_cast(ctx0, ggml_clamp(ctx0, idx_f, 0.0f, float(n_expert - 1)), GGML_TYPE_I32);
 
-            // Routed SwiGLU experts via build_lora_mm_id -> dense, LittleBit Sub-MoE, Tequila TQ1_58, Super-Expert, KBVQ
+            // Routed SwiGLU experts via build_lora_mm_id -> dispatches natively to GGML_OP_LITTLEBIT_MUL_MAT_ID!
             ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
             ggml_tensor * up     = build_lora_mm_id(lw.ffn_up_exps,   cur_3d, safe_idx);
             ggml_tensor * gate   = build_lora_mm_id(lw.ffn_gate_exps, cur_3d, safe_idx);

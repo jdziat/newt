@@ -242,6 +242,7 @@ llama_context::llama_context(
     // glm-dsa: snapshot rows of the recurrent state (8 at most). deepseek4: the rollback capacity R of the window / compressor rings (extra ring slots, see
     // llama-memory-dsv4.h; 0 = the memory's default of 64), bounded by the context.
     cparams.n_spec_rollback  = model.arch == LLM_ARCH_DEEPSEEK4 ? std::min<uint32_t>(params.n_spec_rollback, 4096) : std::min<uint32_t>(params.n_spec_rollback, 8);
+    cparams.loop_kv_mode     = params.loop_kv_mode;
 
     // intialized later
     cparams.pipeline_parallel = false;
@@ -2928,6 +2929,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
+    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        // 48 effective calls (prelude + 3x 12-layer loop + coda) with shortconvs, rel-pos-bias, and MoE
+        return std::max<uint32_t>(24576u, 32u * model.n_tensors());
+    }
     if (model.arch == LLM_ARCH_GLM_DSA) {
         return std::max<uint32_t>(glm_dsa_graph_max_nodes(n_tokens), 8u*model.n_tensors());
     }
@@ -3042,6 +3047,8 @@ llm_graph_params llama_context::graph_params(
         /*.res         =*/ res,
         /*.zero3_opt   =*/ zero3_on ? opt_ctx : nullptr,
         /*.zero3_base_model =*/ (zero3_on && zero3_base_on) ? const_cast<llama_model *>(&model) : nullptr,
+        /*.tequila     =*/ nullptr,
+        /*.dynaexq     =*/ model.dynaexq.get(),
     };
 }
 
@@ -3723,10 +3730,18 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter 
 //   n_ubatch_train: the micro-batch the training would run (0: not known yet, skip that check); have_lora: an adapter is (or will be) attached
 std::string llama_opt_unsupported_reason(const llama_model & model, const llama_adapter_loras * loras, bool have_lora, uint32_t n_ctx_train,
                                               uint32_t n_ubatch_train, uint32_t n_batch_attn) {
+    if (!model.littlebit.empty()) {
+        // LittleBit ops (GGML_OP_LITTLEBIT_MUL_MAT / GGML_OP_LITTLEBIT_MUL_MAT_ID) are inference-only packed binary factor kernels with no ggml_compute_backward pass.
+        return "native ggml training on a LittleBit-quantized GGUF is not supported: GGML_OP_LITTLEBIT_MUL_MAT{_ID} has no backward pass; use llama-lbqat or the PyTorch LittleBit QAT trainer on dense/FP8 weights and repack";
+    }
     if (model.arch == LLM_ARCH_GRANITE_HYBRID) {
         // Granite 4 hybrid runs Mamba-2 layers through GGML_OP_SSM_SCAN (no backward in ggml_compute_backward) on a recurrent-state memory object (no stateless training graph):
         // it would abort in the backward expansion. granitemoe (the Granite 3.x MoE, attention + routed experts) is the supported Granite training architecture.
         return "granitehybrid training is not supported: its Mamba-2 layers (GGML_OP_SSM_SCAN) have no backward and no stateless training graph; train a granitemoe (Granite 3.x MoE) or dense granite model instead";
+    }
+    if (model.arch == LLM_ARCH_GLM_DSA) {
+        // GLM-5.3-Flash runs KDA layers through GGML_OP_KDA_STEP (no backward in ggml_compute_backward) and keeps a stateful DSA cache (no stateless training graph).
+        return "glm-dsa native training is not supported: its KDA layers (GGML_OP_KDA_STEP) and stateful DSA cache have no backward or stateless training graph; train GLM-5.3 LittleBit QAT with the PyTorch FSDP trainer and repack via scripts/littlebit/glm53_moe.py";
     }
     if (model.arch == LLM_ARCH_QWEN4EXP) {
         // The training graph is the inference graph read through zeroed memory: the GDN state and the PLE history
@@ -3911,6 +3926,7 @@ void llama_context::opt_init_common(struct llama_model * model, struct llama_opt
     opt_params.sr_seed         = lopt_params.sr_seed;
     opt_params.q8_block        = lopt_params.q8_block;
     opt_params.round_nearest   = lopt_params.round_nearest;
+    opt_params.resqadam_rank   = lopt_params.resqadam_rank;
     opt_params.cautious        = lopt_params.cautious;
 
     // Tensor-parallel DeepSeek V4: the adapters are trained on every rank in lockstep. A replicated tensor whose gradient flows through replicated activations has the whole
@@ -4919,6 +4935,7 @@ llama_context_params llama_context_default_params() {
         /*.n_sampler                   =*/ 0,
         /*.n_spec_rollback             =*/ 0,
         /*.tp_split_ubatch             =*/ false,
+        /*.loop_kv_mode                =*/ LLAMA_LOOP_KV_MODE_NONE,
     };
 
     return result;
@@ -6191,6 +6208,10 @@ bool llama_opt_set_zero(struct llama_context * ctx, struct llama_dp * dp, int32_
     if (!ctx->get_opt_ctx()) { return fail("call llama_opt_init first"); }
     if (!dp)                 { return fail("--zero needs the data-parallel group (--dp-world N >= 2)"); }
     if (ctx->get_model().ep_n_ranks > 1) { return fail("--zero cannot be combined with --ep (the expert shards differ by design)"); }
+    const enum ggml_opt_optimizer_type opt_t = ggml_opt_context_optimizer_type(ctx->get_opt_ctx());
+    if (opt_t == GGML_OPT_OPTIMIZER_TYPE_RESQADAM || opt_t == GGML_OPT_OPTIMIZER_TYPE_MEQMUON || opt_t == GGML_OPT_OPTIMIZER_TYPE_NORMUON) {
+        return fail(std::string("--zero is not supported with optimizer ") + ggml_opt_optimizer_name(opt_t) + " (subspace/matrix state cannot be element-sharded)");
+    }
     const std::vector<ggml_tensor *> trainable = ctx->opt_trainables();   // metadata only
     std::string bad;
     for (const ggml_tensor * t : trainable) {

@@ -102,18 +102,22 @@ struct ggml_opt_context {
         struct ggml_tensor * master = nullptr;
     };
     std::map<struct ggml_tensor *, ex_state> ex_map;
-    struct ggml_tensor *    opt_step_pars_ex = nullptr;  // F32[16], GGML_OPT_STEP_PAR_*
+    struct ggml_tensor *    opt_step_pars_ex = nullptr;  // F32[GGML_OPT_STEP_N_PARS], GGML_OPT_STEP_PAR_*
     // PER-PARAMETER OPTIMIZER (ggml_opt_set_param_optimizer): a parameter listed here is stepped by that rule instead of `optimizer`
-    // (LittleBit QAT: MeqMuon / NorMuon on the latent matrices, AdamW on the scale vectors). Each override type has its own F32[16]
+    // (LittleBit QAT: MeqMuon / NorMuon on the latent matrices, AdamW on the scale vectors). Each override type has its own F32[GGML_OPT_STEP_N_PARS]
     // hyper-parameter vector, because the learning rate of the two groups differs.
     std::map<const struct ggml_tensor *, enum ggml_opt_optimizer_type> param_optimizer;
-    std::map<int, struct ggml_tensor *> pars_ex_extra;   // override type -> F32[16]
+    std::map<int, struct ggml_tensor *> pars_ex_extra;   // override type -> F32[GGML_OPT_STEP_N_PARS]
     enum ggml_opt_master_weights master_weights = GGML_OPT_MASTER_NONE;
     uint32_t sr_seed       = 0;
     int      q8_block      = 256;
     int      resqadam_rank = 32;
     bool     round_nearest       = false;
     bool     cautious            = false;
+    bool     cautious_wd         = false;
+    bool     polar_express       = false;
+    bool     sf_eval_mode        = false;
+    float    sf_last_beta        = 0.0f;
     bool     offload_checkpoints = false;
     bool     master_dirty        = true;                              // the F32 master copies must be re-seeded from the parameters
 
@@ -436,6 +440,12 @@ struct ggml_opt_optimizer_params ggml_opt_get_default_optimizer_params(void * us
     result.adamw4bit.alpha = 0.001f; result.adamw4bit.beta1 = 0.9f; result.adamw4bit.beta2 = 0.999f; result.adamw4bit.eps = 1e-8f; result.adamw4bit.wd = 0.0f;
     result.lion8bit.alpha = 1e-4f; result.lion8bit.beta1 = 0.9f; result.lion8bit.beta2 = 0.99f; result.lion8bit.wd = 0.0f;
     result.lion4bit.alpha = 1e-4f; result.lion4bit.beta1 = 0.9f; result.lion4bit.beta2 = 0.99f; result.lion4bit.wd = 0.0f;
+    result.adopt.alpha = 0.001f; result.adopt.beta1 = 0.9f; result.adopt.beta2 = 0.9999f; result.adopt.eps = 1e-6f; result.adopt.wd = 0.0f;
+    result.apollo.alpha = 0.001f; result.apollo.beta1 = 0.9f; result.apollo.beta2 = 0.999f; result.apollo.eps = 1e-8f; result.apollo.wd = 0.0f; result.apollo.interval = 200;
+    result.dion.alpha = 1e-3f; result.dion.mu = 0.95f; result.dion.rho = 0.2f; result.dion.eps = 1e-8f; result.dion.wd = 0.0f;
+    result.dion3.alpha = 1e-3f; result.dion3.mu = 0.95f; result.dion3.rho = 0.2f; result.dion3.eps = 1e-8f; result.dion3.wd = 0.0f;
+    result.mars_m.alpha = 0.001f; result.mars_m.beta1 = 0.95f; result.mars_m.beta2 = 0.99f; result.mars_m.eps = 1e-8f; result.mars_m.wd = 0.0f; result.mars_m.gamma = 0.025f;
+    result.schedule_free.alpha = 0.0025f; result.schedule_free.beta1 = 0.9f; result.schedule_free.beta2 = 0.999f; result.schedule_free.eps = 1e-8f; result.schedule_free.wd = 0.0f;
 
     return result;
 }
@@ -472,6 +482,8 @@ struct ggml_opt_params ggml_opt_default_params(
         /*resqadam_rank          =*/ 32,
         /*cautious               =*/ false,
         /*offload_checkpoints    =*/ false,
+        /*cautious_wd            =*/ false,
+        /*polar_express          =*/ false,
     };
 }
 
@@ -544,7 +556,7 @@ static enum ggml_opt_optimizer_type ggml_opt_type_of(ggml_opt_context_t oc, cons
     return it == oc->param_optimizer.end() ? oc->optimizer : it->second;
 }
 static bool ggml_opt_uses_ex(ggml_opt_context_t oc, const struct ggml_tensor * p) {
-    if (oc->cautious) return true;
+    if (oc->cautious || oc->cautious_wd) return true;
     switch (ggml_opt_type_of(oc, p)) {
         case GGML_OPT_OPTIMIZER_TYPE_ADAMW:
         case GGML_OPT_OPTIMIZER_TYPE_SGD:   return p->type != GGML_TYPE_F32;
@@ -553,26 +565,34 @@ static bool ggml_opt_uses_ex(ggml_opt_context_t oc, const struct ggml_tensor * p
 }
 static int ggml_opt_ex_rule(enum ggml_opt_optimizer_type o) {
     switch (o) {
-        case GGML_OPT_OPTIMIZER_TYPE_ADAMW:     return GGML_OPT_STEP_RULE_ADAMW;
-        case GGML_OPT_OPTIMIZER_TYPE_LION:      return GGML_OPT_STEP_RULE_LION;
-        case GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR: return GGML_OPT_STEP_RULE_ADAFACTOR;
-        case GGML_OPT_OPTIMIZER_TYPE_ADAMW8BIT: return GGML_OPT_STEP_RULE_ADAMW8BIT;
-        case GGML_OPT_OPTIMIZER_TYPE_MEQMUON:   return GGML_OPT_STEP_RULE_MEQMUON;
-        case GGML_OPT_OPTIMIZER_TYPE_NORMUON:   return GGML_OPT_STEP_RULE_NORMUON;
-        case GGML_OPT_OPTIMIZER_TYPE_RESQADAM:  return GGML_OPT_STEP_RULE_RESQADAM;
-        case GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT: return GGML_OPT_STEP_RULE_ADAMW4BIT;
-        case GGML_OPT_OPTIMIZER_TYPE_LION8BIT:  return GGML_OPT_STEP_RULE_LION8BIT;
-        case GGML_OPT_OPTIMIZER_TYPE_LION4BIT:  return GGML_OPT_STEP_RULE_LION4BIT;
-        default:                                return GGML_OPT_STEP_RULE_SGDM;   // SGD on a BF16 parameter = momentum 0
+        case GGML_OPT_OPTIMIZER_TYPE_ADAMW:         return GGML_OPT_STEP_RULE_ADAMW;
+        case GGML_OPT_OPTIMIZER_TYPE_LION:          return GGML_OPT_STEP_RULE_LION;
+        case GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR:     return GGML_OPT_STEP_RULE_ADAFACTOR;
+        case GGML_OPT_OPTIMIZER_TYPE_ADAMW8BIT:     return GGML_OPT_STEP_RULE_ADAMW8BIT;
+        case GGML_OPT_OPTIMIZER_TYPE_MEQMUON:       return GGML_OPT_STEP_RULE_MEQMUON;
+        case GGML_OPT_OPTIMIZER_TYPE_NORMUON:       return GGML_OPT_STEP_RULE_NORMUON;
+        case GGML_OPT_OPTIMIZER_TYPE_RESQADAM:      return GGML_OPT_STEP_RULE_RESQADAM;
+        case GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT:     return GGML_OPT_STEP_RULE_ADAMW4BIT;
+        case GGML_OPT_OPTIMIZER_TYPE_LION8BIT:      return GGML_OPT_STEP_RULE_LION8BIT;
+        case GGML_OPT_OPTIMIZER_TYPE_LION4BIT:      return GGML_OPT_STEP_RULE_LION4BIT;
+        case GGML_OPT_OPTIMIZER_TYPE_ADOPT:         return GGML_OPT_STEP_RULE_ADOPT;
+        case GGML_OPT_OPTIMIZER_TYPE_APOLLO:        return GGML_OPT_STEP_RULE_APOLLO;
+        case GGML_OPT_OPTIMIZER_TYPE_DION:          return GGML_OPT_STEP_RULE_DION;
+        case GGML_OPT_OPTIMIZER_TYPE_DION3:         return GGML_OPT_STEP_RULE_DION3;
+        case GGML_OPT_OPTIMIZER_TYPE_MARS_M:        return GGML_OPT_STEP_RULE_MARS_M;
+        case GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE: return GGML_OPT_STEP_RULE_SCHEDULE_FREE;
+        default:                                    return GGML_OPT_STEP_RULE_SGDM;   // SGD on a BF16 parameter = momentum 0
     }
 }
 static int ggml_opt_ex_rule_of(ggml_opt_context_t oc, const struct ggml_tensor * p) {
     return ggml_opt_ex_rule(ggml_opt_type_of(oc, p));
 }
 static int ggml_opt_ex_block(ggml_opt_context_t oc, int rule) {
-    return rule == GGML_OPT_STEP_RULE_RESQADAM ? oc->resqadam_rank : oc->q8_block;
+    if (rule == GGML_OPT_STEP_RULE_RESQADAM || rule == GGML_OPT_STEP_RULE_DION || rule == GGML_OPT_STEP_RULE_DION3) return oc->resqadam_rank;
+    if (rule == GGML_OPT_STEP_RULE_APOLLO) return 1;
+    return oc->q8_block;
 }
-// the F32[16] hyper-parameter vector the step of `p` reads
+// the F32[GGML_OPT_STEP_N_PARS] hyper-parameter vector the step of `p` reads
 static struct ggml_tensor * ggml_opt_pars_ex_of(ggml_opt_context_t oc, const struct ggml_tensor * p, struct ggml_tensor * dflt) {
     auto it = oc->pars_ex_extra.find((int) ggml_opt_type_of(oc, p));
     return it == oc->pars_ex_extra.end() ? dflt : it->second;
@@ -590,18 +610,28 @@ static const char * ggml_opt_ex_key(int rule, int i) {
     static const char * k_mq[]     = { "momentum", "", "", "" };
     static const char * k_nm[]     = { "momentum", "v", "", "" };
     static const char * k_rq[]     = { "m_bf16", "u_sub", "v_sub", "mv_sub" };
+    static const char * k_apollo[] = { "m_sub", "v_sub", "", "" };
+    static const char * k_dion[]   = { "momentum", "q_basis", "", "" };
+    static const char * k_mars[]   = { "m", "v", "g_prev", "" };
+    static const char * k_sf[]     = { "z", "v", "", "" };
     switch (rule) {
-        case GGML_OPT_STEP_RULE_MEQMUON:   return k_mq[i];
-        case GGML_OPT_STEP_RULE_NORMUON:   return k_nm[i];
-        case GGML_OPT_STEP_RULE_RESQADAM:  return k_rq[i];
-        case GGML_OPT_STEP_RULE_ADAMW4BIT: return k_q4[i];
-        case GGML_OPT_STEP_RULE_LION8BIT:  return k_q8[i];
-        case GGML_OPT_STEP_RULE_LION4BIT:  return k_q4[i];
-        case GGML_OPT_STEP_RULE_ADAMW:     return k_adamw[i];
-        case GGML_OPT_STEP_RULE_SGDM:      return k_buf[i];
-        case GGML_OPT_STEP_RULE_LION:      return k_lion[i];
-        case GGML_OPT_STEP_RULE_ADAFACTOR: return k_af[i];
-        default:                           return k_q8[i];
+        case GGML_OPT_STEP_RULE_MEQMUON:       return k_mq[i];
+        case GGML_OPT_STEP_RULE_NORMUON:       return k_nm[i];
+        case GGML_OPT_STEP_RULE_RESQADAM:      return k_rq[i];
+        case GGML_OPT_STEP_RULE_ADAMW4BIT:     return k_q4[i];
+        case GGML_OPT_STEP_RULE_LION8BIT:      return k_q8[i];
+        case GGML_OPT_STEP_RULE_LION4BIT:      return k_q4[i];
+        case GGML_OPT_STEP_RULE_ADOPT:         return k_adamw[i];
+        case GGML_OPT_STEP_RULE_APOLLO:        return k_apollo[i];
+        case GGML_OPT_STEP_RULE_DION:
+        case GGML_OPT_STEP_RULE_DION3:         return k_dion[i];
+        case GGML_OPT_STEP_RULE_MARS_M:        return k_mars[i];
+        case GGML_OPT_STEP_RULE_SCHEDULE_FREE: return k_sf[i];
+        case GGML_OPT_STEP_RULE_ADAMW:         return k_adamw[i];
+        case GGML_OPT_STEP_RULE_SGDM:          return k_buf[i];
+        case GGML_OPT_STEP_RULE_LION:          return k_lion[i];
+        case GGML_OPT_STEP_RULE_ADAFACTOR:     return k_af[i];
+        default:                               return k_q8[i];
     }
 }
 
@@ -743,13 +773,16 @@ static int ggml_opt_param_backend(ggml_opt_context_t opt_ctx, struct ggml_tensor
 // its source on device 0 (W13 M6: "pre-allocated tensor (sgd step for blk.7.ffn_up_exps.weight) in a buffer (CUDA6) that cannot run the
 // operation"). Host memory is the one place every device reads through the scheduler's input copy.
 static ggml_backend_buffer_type_t ggml_opt_step_input_buft(ggml_opt_context_t opt_ctx) {
-    int n_device = 0;
+    ggml_backend_dev_t first_dev = nullptr;
     for (int i = 0; i < ggml_backend_sched_get_n_backends(opt_ctx->backend_sched); ++i) {
         ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_sched_get_backend(opt_ctx->backend_sched, i));
-        if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) { ++n_device; }
-    }
-    if (n_device > 1) {
-        return ggml_backend_cpu_buffer_type();
+        if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            if (!first_dev) {
+                first_dev = dev;
+            } else if (dev != first_dev) {
+                return ggml_backend_cpu_buffer_type();
+            }
+        }
     }
     return ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
 }
@@ -967,7 +1000,10 @@ int64_t ggml_opt_zero_granule(enum ggml_opt_optimizer_type opt, const int64_t ne
         case GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT:
         case GGML_OPT_OPTIMIZER_TYPE_LION8BIT:
         case GGML_OPT_OPTIMIZER_TYPE_LION4BIT:  return std::max(1, q8_block);
-        case GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR: return std::max<int64_t>(1, ne[0] * ne[1]);
+        case GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR:
+        case GGML_OPT_OPTIMIZER_TYPE_APOLLO:
+        case GGML_OPT_OPTIMIZER_TYPE_DION:
+        case GGML_OPT_OPTIMIZER_TYPE_DION3:     return std::max<int64_t>(1, ne[0] * ne[1]);
         default:                                return 1;
     }
 }
@@ -983,7 +1019,10 @@ static int64_t ggml_opt_zero_gran(ggml_opt_context_t oc, const int64_t ne[4]) {
 // the shape of the segment [lo, hi) of a parameter of shape ne: a 1-D range, or (Adafactor) a stack of whole matrices of the leading index
 static void ggml_opt_zero_seg_shape(ggml_opt_context_t oc, const int64_t ne[4], int64_t lo, int64_t hi, int64_t out[4]) {
     out[0] = hi - lo; out[1] = out[2] = out[3] = 1;
-    if (oc->optimizer == GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR) {
+    if (oc->optimizer == GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR ||
+        oc->optimizer == GGML_OPT_OPTIMIZER_TYPE_APOLLO ||
+        oc->optimizer == GGML_OPT_OPTIMIZER_TYPE_DION ||
+        oc->optimizer == GGML_OPT_OPTIMIZER_TYPE_DION3) {
         const int64_t S = ne[0] * ne[1];
         if (S > 0 && lo % S == 0 && hi % S == 0) {   // always, but under the test hook that cuts through a matrix
             out[0] = ne[0]; out[1] = ne[1]; out[2] = (hi - lo) / S;
@@ -999,6 +1038,23 @@ static bool ggml_opt_zero_state_range(int rule, const int64_t ne[4], int block, 
         const int64_t l0 = lo / S, l1 = hi / S;
         const int64_t per = k == 0 ? R : (k == 1 ? C : R + 2);
         *a = l0 * per; *b = l1 * per;
+        return true;
+    }
+    if (rule == GGML_OPT_STEP_RULE_APOLLO) {
+        const int64_t S = ne[0] * ne[1], R = ne[1], C = ne[0];
+        if (S <= 0 || lo % S || hi % S) return false;
+        const int64_t r = ggml_opt_apollo_eff_rank(R, C, block);
+        const int64_t l0 = lo / S, l1 = hi / S;
+        *a = l0 * r * C; *b = l1 * r * C;
+        return true;
+    }
+    if (rule == GGML_OPT_STEP_RULE_DION || rule == GGML_OPT_STEP_RULE_DION3) {
+        if (k == 0) { *a = lo; *b = hi; return true; }
+        const int64_t S = ne[0] * ne[1], R = ne[1], C = ne[0];
+        if (S <= 0 || lo % S || hi % S) return false;
+        const int64_t r = ggml_opt_dion_eff_rank(R, C, block);
+        const int64_t l0 = lo / S, l1 = hi / S;
+        *a = l0 * C * r; *b = l1 * C * r;
         return true;
     }
     if (rule == GGML_OPT_STEP_RULE_ADAMW8BIT || rule == GGML_OPT_STEP_RULE_LION8BIT) {
@@ -1203,9 +1259,11 @@ static bool ggml_opt_zero_reduce(struct ggml_tensor * const *, int, void * ud) {
     return true;
 }
 
-// dp_post_step: all-gather the updated parameters, then the caller's hook
-static bool ggml_opt_zero_post(struct ggml_tensor * const *, int, void * ud) {
-    ggml_opt_context_t oc = (ggml_opt_context_t) ud;
+// All-gather owned parameter segments across ZeRO ranks into the replicated zero_params tensors.
+static bool ggml_opt_zero_allgather_params(ggml_opt_context_t oc) {
+    if (!oc->zero.all_gather || oc->zero_off.empty()) {
+        return true;
+    }
     const int64_t total = oc->zero_off.back(), lo = ggml_opt_zero_lo(oc), hi = ggml_opt_zero_hi(oc), W = ggml_opt_zero_window(oc);
     std::vector<float> buf((size_t) std::min(W, std::max<int64_t>(total, 1)));
     for (int64_t g0 = 0; g0 < total; g0 += W) {
@@ -1223,6 +1281,15 @@ static bool ggml_opt_zero_post(struct ggml_tensor * const *, int, void * ud) {
         };
         put(g0, left_end);
         put(right_beg, g0 + n);
+    }
+    return true;
+}
+
+// dp_post_step: all-gather the updated parameters, then the caller's hook
+static bool ggml_opt_zero_post(struct ggml_tensor * const *, int, void * ud) {
+    ggml_opt_context_t oc = (ggml_opt_context_t) ud;
+    if (!ggml_opt_zero_allgather_params(oc)) {
+        return false;
     }
     if (oc->zero.post_step) {
         return oc->zero.post_step(oc->zero_params.data(), (int) oc->zero_params.size(), oc->zero.ud);
@@ -1247,7 +1314,7 @@ static void ggml_opt_zero_add_slices(ggml_opt_context_t oc, const std::string & 
     const int rule = ggml_opt_ex_rule(oc->optimizer);
     auto add = [&](const char * key, int r, int k, enum ggml_type type, int64_t full_numel, struct ggml_tensor * t) {
         int64_t a, b;
-        if (!t || !ggml_opt_zero_state_range(r, full_param->ne, oc->q8_block, k, lo, hi, &a, &b) || b - a != ggml_nelements(t) || b <= a) {
+        if (!t || !ggml_opt_zero_state_range(r, full_param->ne, r >= 0 ? ggml_opt_ex_block(oc, r) : oc->q8_block, k, lo, hi, &a, &b) || b - a != ggml_nelements(t) || b <= a) {
             return;   // (a range that does not map to state, e.g. under a test hook that cuts through a block)
         }
         oc->zero_slices.push_back({ name, key, type, full_numel, a, b - a, t });
@@ -2586,6 +2653,8 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
     result->resqadam_rank         = params.resqadam_rank > 0 ? params.resqadam_rank : 32;
     result->round_nearest         = params.round_nearest;
     result->cautious              = params.cautious;
+    result->cautious_wd           = params.cautious_wd;
+    result->polar_express         = params.polar_express;
     result->offload_checkpoints   = params.offload_checkpoints;
     GGML_ASSERT(result->q8_block >= 32 && result->q8_block <= 1024 && !(result->q8_block & (result->q8_block - 1)));
     GGML_ASSERT(result->resqadam_rank >= 1 && result->resqadam_rank <= 1024);
@@ -2617,11 +2686,15 @@ void ggml_opt_free(ggml_opt_context_t opt_ctx) {
     if (opt_ctx == nullptr) {
         return;
     }
+    if (opt_ctx->backend_sched && opt_ctx->allocated_graph) {
+        ggml_backend_sched_reset(opt_ctx->backend_sched);
+    }
     zero3_pf_free(opt_ctx);
     if (opt_ctx->sched_step) {
         ggml_backend_sched_free(opt_ctx->sched_step);
     }
     ggml_free(opt_ctx->ctx_step);
+    ggml_free(opt_ctx->ctx_copy);
     for (ggml_backend_buffer_t buf : opt_ctx->buf_static) {
         ggml_backend_buffer_free(buf);
     }
@@ -3381,6 +3454,68 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
                         pv[GGML_OPT_STEP_PAR_LR] = opt_pars.lion4bit.alpha; pv[GGML_OPT_STEP_PAR_BETA1] = b1; pv[GGML_OPT_STEP_PAR_BETA2] = b2;
                         pv[GGML_OPT_STEP_PAR_WD] = opt_pars.lion4bit.wd;
                     } break;
+                    case GGML_OPT_OPTIMIZER_TYPE_ADOPT: {
+                        const float b1 = opt_pars.adopt.beta1 != 0.0f ? opt_pars.adopt.beta1 : 0.9f;
+                        const float b2 = opt_pars.adopt.beta2 != 0.0f ? opt_pars.adopt.beta2 : 0.9999f;
+                        pv[GGML_OPT_STEP_PAR_LR]     = opt_pars.adopt.alpha;
+                        pv[GGML_OPT_STEP_PAR_BETA1]  = b1;
+                        pv[GGML_OPT_STEP_PAR_BETA2]  = b2;
+                        pv[GGML_OPT_STEP_PAR_EPS]    = opt_pars.adopt.eps > 0.0f ? opt_pars.adopt.eps : 1e-6f;
+                        pv[GGML_OPT_STEP_PAR_WD]     = opt_pars.adopt.wd;
+                        pv[GGML_OPT_STEP_PAR_BETA1H] = 1.0f / (1.0f - powf(b1, t));
+                    } break;
+                    case GGML_OPT_OPTIMIZER_TYPE_APOLLO: {
+                        const float b1 = opt_pars.apollo.beta1 != 0.0f ? opt_pars.apollo.beta1 : 0.9f;
+                        const float b2 = opt_pars.apollo.beta2 != 0.0f ? opt_pars.apollo.beta2 : 0.999f;
+                        pv[GGML_OPT_STEP_PAR_LR]       = opt_pars.apollo.alpha;
+                        pv[GGML_OPT_STEP_PAR_BETA1]    = b1;
+                        pv[GGML_OPT_STEP_PAR_BETA2]    = b2;
+                        pv[GGML_OPT_STEP_PAR_EPS]      = opt_pars.apollo.eps > 0.0f ? opt_pars.apollo.eps : 1e-8f;
+                        pv[GGML_OPT_STEP_PAR_WD]       = opt_pars.apollo.wd;
+                        pv[GGML_OPT_STEP_PAR_BETA1H]   = 1.0f / (1.0f - powf(b1, t));
+                        pv[GGML_OPT_STEP_PAR_BETA2H]   = 1.0f / (1.0f - powf(b2, t));
+                        pv[GGML_OPT_STEP_PAR_INTERVAL] = (float) (opt_pars.apollo.interval > 0 ? opt_pars.apollo.interval : 200);
+                    } break;
+                    case GGML_OPT_OPTIMIZER_TYPE_DION:
+                        pv[GGML_OPT_STEP_PAR_LR]    = opt_pars.dion.alpha;
+                        pv[GGML_OPT_STEP_PAR_BETA1] = opt_pars.dion.mu != 0.0f ? opt_pars.dion.mu : 0.95f;
+                        pv[GGML_OPT_STEP_PAR_RHO]   = opt_pars.dion.rho > 0.0f ? opt_pars.dion.rho : 0.2f;
+                        pv[GGML_OPT_STEP_PAR_EPS]   = opt_pars.dion.eps > 0.0f ? opt_pars.dion.eps : 1e-8f;
+                        pv[GGML_OPT_STEP_PAR_WD]    = opt_pars.dion.wd;
+                        break;
+                    case GGML_OPT_OPTIMIZER_TYPE_DION3:
+                        pv[GGML_OPT_STEP_PAR_LR]    = opt_pars.dion3.alpha;
+                        pv[GGML_OPT_STEP_PAR_BETA1] = opt_pars.dion3.mu != 0.0f ? opt_pars.dion3.mu : 0.95f;
+                        pv[GGML_OPT_STEP_PAR_RHO]   = opt_pars.dion3.rho > 0.0f ? opt_pars.dion3.rho : 0.2f;
+                        pv[GGML_OPT_STEP_PAR_EPS]   = opt_pars.dion3.eps > 0.0f ? opt_pars.dion3.eps : 1e-8f;
+                        pv[GGML_OPT_STEP_PAR_WD]    = opt_pars.dion3.wd;
+                        break;
+                    case GGML_OPT_OPTIMIZER_TYPE_MARS_M: {
+                        const float b1 = opt_pars.mars_m.beta1 != 0.0f ? opt_pars.mars_m.beta1 : 0.95f;
+                        const float b2 = opt_pars.mars_m.beta2 != 0.0f ? opt_pars.mars_m.beta2 : 0.99f;
+                        pv[GGML_OPT_STEP_PAR_LR]         = opt_pars.mars_m.alpha;
+                        pv[GGML_OPT_STEP_PAR_BETA1]      = b1;
+                        pv[GGML_OPT_STEP_PAR_BETA2]      = b2;
+                        pv[GGML_OPT_STEP_PAR_EPS]        = opt_pars.mars_m.eps > 0.0f ? opt_pars.mars_m.eps : 1e-8f;
+                        pv[GGML_OPT_STEP_PAR_WD]         = opt_pars.mars_m.wd;
+                        pv[GGML_OPT_STEP_PAR_BETA1H]     = 1.0f / (1.0f - powf(b1, t));
+                        pv[GGML_OPT_STEP_PAR_BETA2H]     = 1.0f / (1.0f - powf(b2, t));
+                        pv[GGML_OPT_STEP_PAR_MARS_GAMMA] = opt_pars.mars_m.gamma > 0.0f ? opt_pars.mars_m.gamma : 0.025f;
+                    } break;
+                    case GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE: {
+                        const float b1 = opt_pars.schedule_free.beta1 > 0.0f ? opt_pars.schedule_free.beta1 : 0.9f;
+                        const float b2 = opt_pars.schedule_free.beta2 > 0.0f ? opt_pars.schedule_free.beta2 : 0.999f;
+                        opt_ctx->sf_last_beta = b1;
+                        pv[GGML_OPT_STEP_PAR_LR]      = opt_pars.schedule_free.alpha;
+                        pv[GGML_OPT_STEP_PAR_BETA1]   = b1;
+                        pv[GGML_OPT_STEP_PAR_BETA2]   = b2;
+                        pv[GGML_OPT_STEP_PAR_EPS]     = opt_pars.schedule_free.eps > 0.0f ? opt_pars.schedule_free.eps : 1e-8f;
+                        pv[GGML_OPT_STEP_PAR_WD]      = opt_pars.schedule_free.wd;
+                        pv[GGML_OPT_STEP_PAR_BETA1H]  = 1.0f / (1.0f - powf(b1, t));
+                        pv[GGML_OPT_STEP_PAR_BETA2H]  = 1.0f / (1.0f - powf(b2, t));
+                        pv[GGML_OPT_STEP_PAR_SF_BETA] = b1;
+                        pv[GGML_OPT_STEP_PAR_SF_MODE] = 0.0f;
+                    } break;
                     case GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR:
                         pv[GGML_OPT_STEP_PAR_LR] = opt_pars.adafactor.alpha; pv[GGML_OPT_STEP_PAR_WD] = opt_pars.adafactor.wd;
                         pv[GGML_OPT_STEP_PAR_CLIP_D] = opt_pars.adafactor.clip_d > 0.0f ? opt_pars.adafactor.clip_d : 1.0f;
@@ -3420,12 +3555,17 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
                 }
                 pv[GGML_OPT_STEP_PAR_STEP_F] = t;
                 memcpy(&pv[GGML_OPT_STEP_PAR_STEP_U32], &t32, sizeof(t32));
-                pv[GGML_OPT_STEP_PAR_ACTIVE]   = is_step_ubatch ? 1.0f : 0.0f;
-                pv[GGML_OPT_STEP_PAR_CAUTIOUS] = opt_ctx->cautious ? 1.0f : 0.0f;
+                pv[GGML_OPT_STEP_PAR_ACTIVE]        = is_step_ubatch ? 1.0f : 0.0f;
+                pv[GGML_OPT_STEP_PAR_CAUTIOUS]      = opt_ctx->cautious ? 1.0f : 0.0f;
+                pv[GGML_OPT_STEP_PAR_CWD]           = opt_ctx->cautious_wd ? 1.0f : 0.0f;
+                pv[GGML_OPT_STEP_PAR_POLAR_EXPRESS] = opt_ctx->polar_express ? 1.0f : 0.0f;
                 if (dst) {
                     ggml_backend_tensor_set(dst, pv, 0, sizeof(pv));
                 }
             };
+            if (!opt_ctx->forward_only && opt_ctx->sf_eval_mode) {
+                ggml_opt_schedule_free_set_eval(opt_ctx, false);
+            }
             fill_pv(opt_ctx->optimizer, opt_ctx->opt_step_pars_ex);
             for (const auto & kv : opt_ctx->pars_ex_extra) {
                 fill_pv((enum ggml_opt_optimizer_type) kv.first, kv.second);
@@ -3837,6 +3977,153 @@ enum ggml_opt_optimizer_type ggml_opt_param_optimizer_type(ggml_opt_context_t op
     return ggml_opt_type_of(opt_ctx, param);
 }
 
+void ggml_opt_set_cautious_wd(ggml_opt_context_t opt_ctx, bool cautious_wd) {
+    GGML_ASSERT(opt_ctx);
+    GGML_ASSERT(!opt_ctx->static_allocated && "ggml_opt_set_cautious_wd must be called before building optimizer graphs");
+    opt_ctx->cautious_wd = cautious_wd;
+}
+
+void ggml_opt_set_polar_express(ggml_opt_context_t opt_ctx, bool polar_express) {
+    GGML_ASSERT(opt_ctx);
+    opt_ctx->polar_express = polar_express;
+}
+
+static void ggml_opt_sf_transform_tensor(
+        struct ggml_tensor * param,
+        struct ggml_tensor * master,
+        struct ggml_tensor * z_t,
+        float beta,
+        bool eval_mode) {
+    if (!param || !param->buffer || !z_t || !z_t->buffer) {
+        return;
+    }
+    const int64_t n = ggml_nelements(param);
+    std::vector<float> z_buf((size_t) n), w_buf((size_t) n);
+    ggml_backend_tensor_get(z_t, z_buf.data(), 0, (size_t) n * sizeof(float));
+    if (master && master->buffer) {
+        ggml_backend_tensor_get(master, w_buf.data(), 0, (size_t) n * sizeof(float));
+    } else if (param->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(param, w_buf.data(), 0, (size_t) n * sizeof(float));
+    } else {
+        std::vector<uint16_t> raw((size_t) n);
+        ggml_backend_tensor_get(param, raw.data(), 0, (size_t) n * sizeof(uint16_t));
+        for (int64_t i = 0; i < n; ++i) {
+            w_buf[(size_t) i] = param->type == GGML_TYPE_BF16 ? ggml_opt_bf16_to_f32(raw[(size_t) i]) : ggml_opt_f16_to_f32(raw[(size_t) i]);
+        }
+    }
+    if (eval_mode) {
+        for (int64_t i = 0; i < n; ++i) {
+            w_buf[(size_t) i] = (w_buf[(size_t) i] - (1.0f - beta) * z_buf[(size_t) i]) / beta;
+        }
+    } else {
+        for (int64_t i = 0; i < n; ++i) {
+            w_buf[(size_t) i] = (1.0f - beta) * z_buf[(size_t) i] + beta * w_buf[(size_t) i];
+        }
+    }
+    if (master && master->buffer) {
+        ggml_backend_tensor_set(master, w_buf.data(), 0, (size_t) n * sizeof(float));
+    }
+    if (param->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_set(param, w_buf.data(), 0, (size_t) n * sizeof(float));
+    } else {
+        std::vector<uint16_t> raw((size_t) n);
+        for (int64_t i = 0; i < n; ++i) {
+            raw[(size_t) i] = param->type == GGML_TYPE_BF16 ? ggml_opt_f32_to_bf16_rn(w_buf[(size_t) i]) : ggml_opt_f32_to_f16_rn(w_buf[(size_t) i]);
+        }
+        ggml_backend_tensor_set(param, raw.data(), 0, (size_t) n * sizeof(uint16_t));
+    }
+}
+
+void ggml_opt_schedule_free_set_eval(ggml_opt_context_t opt_ctx, bool eval_mode) {
+    GGML_ASSERT(opt_ctx);
+    if (opt_ctx->sf_eval_mode == eval_mode) {
+        return;
+    }
+    if (!opt_ctx->static_allocated) {
+        return;
+    }
+    // Hydrate any checkpoint-restored optimizer state and iteration counter before transforming.
+    if (!opt_ctx->pending_state.empty() || opt_ctx->pending_iter) {
+        if (!ggml_opt_apply_pending_state(opt_ctx)) {
+            return;
+        }
+    }
+    if (opt_ctx->iter <= 1) {
+        return;
+    }
+    float beta = opt_ctx->sf_last_beta;
+    if (beta <= 0.0f && opt_ctx->get_opt_pars) {
+        const float cb_b1 = opt_ctx->get_opt_pars(opt_ctx->get_opt_pars_ud).schedule_free.beta1;
+        if (cb_b1 > 0.0f) {
+            beta = cb_b1;
+        }
+    }
+    if (beta <= 0.0f) {
+        beta = 0.9f;
+    }
+    if (opt_ctx->zero_on) {
+        bool any_sf = false;
+        for (auto & seg : opt_ctx->zero_seg) {
+            if (seg.param < 0 || (size_t) seg.param >= opt_ctx->zero_params.size()) {
+                continue;
+            }
+            struct ggml_tensor * param = opt_ctx->zero_params[(size_t) seg.param];
+            if (ggml_opt_ex_rule_of(opt_ctx, param) != GGML_OPT_STEP_RULE_SCHEDULE_FREE) {
+                continue;
+            }
+            ggml_opt_sf_transform_tensor(seg.view, seg.ex.master, seg.ex.st[0], beta, eval_mode);
+            any_sf = true;
+        }
+        if (any_sf) {
+            GGML_ASSERT(ggml_opt_zero_allgather_params(opt_ctx));
+        }
+    } else {
+        for (auto & kv : opt_ctx->ex_map) {
+            struct ggml_tensor * param = kv.first;
+            if (ggml_opt_ex_rule_of(opt_ctx, param) != GGML_OPT_STEP_RULE_SCHEDULE_FREE) {
+                continue;
+            }
+            ggml_opt_sf_transform_tensor(param, kv.second.master, kv.second.st[0], beta, eval_mode);
+        }
+    }
+    opt_ctx->sf_eval_mode = eval_mode;
+}
+
+float ggml_opt_lr_wsds(int64_t step, const struct ggml_opt_wsds_params * params) {
+    if (!params) {
+        return 0.0f;
+    }
+    const double base_lr = (double) params->base_lr;
+    const double min_lr  = (double) params->min_lr;
+    if (step < 0) {
+        return 0.0f;
+    }
+    if (params->warmup_steps > 0 && step < params->warmup_steps) {
+        return (float) (base_lr * (double) (step + 1) / (double) params->warmup_steps);
+    }
+    const int64_t d_start = params->decay_start >= 0
+        ? params->decay_start
+        : (std::max<int64_t>(0, params->warmup_steps) + std::max<int64_t>(0, params->stable_steps));
+    if (params->decay_steps <= 0 || step < d_start) {
+        return (float) base_lr;
+    }
+    const double p = std::min(1.0, std::max(0.0, (double) (step - d_start) / (double) params->decay_steps));
+    double factor = 1.0;
+    switch (params->decay_type) {
+        case GGML_OPT_WSDS_DECAY_COSINE:
+            factor = 0.5 * (1.0 + std::cos(3.14159265358979323846 * p));
+            break;
+        case GGML_OPT_WSDS_DECAY_LINEAR:
+            factor = 1.0 - p;
+            break;
+        case GGML_OPT_WSDS_DECAY_1_MINUS_SQRT:
+        default:
+            factor = 1.0 - std::sqrt(p);
+            break;
+    }
+    return (float) (min_lr + (base_lr - min_lr) * factor);
+}
+
 GGML_API const char * ggml_opt_optimizer_name(enum ggml_opt_optimizer_type o) {
     switch (o) {
         case GGML_OPT_OPTIMIZER_TYPE_ADAMW:
@@ -3853,6 +4140,12 @@ GGML_API const char * ggml_opt_optimizer_name(enum ggml_opt_optimizer_type o) {
         case GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT: return "adamw4bit";
         case GGML_OPT_OPTIMIZER_TYPE_LION8BIT:  return "lion8bit";
         case GGML_OPT_OPTIMIZER_TYPE_LION4BIT:  return "lion4bit";
+        case GGML_OPT_OPTIMIZER_TYPE_ADOPT:     return "adopt";
+        case GGML_OPT_OPTIMIZER_TYPE_APOLLO:    return "apollo";
+        case GGML_OPT_OPTIMIZER_TYPE_DION:      return "dion";
+        case GGML_OPT_OPTIMIZER_TYPE_DION3:     return "dion3";
+        case GGML_OPT_OPTIMIZER_TYPE_MARS_M:    return "mars_m";
+        case GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE: return "schedule_free";
         default:
             return "undefined";
     };
@@ -3880,7 +4173,7 @@ size_t ggml_opt_state_bytes(ggml_opt_context_t opt_ctx) {
 
 // the keys are a closed set of string literals: hand out the literal itself
 static const char * ggml_opt_state_key_literal(const char * k) {
-    static const char * all[] = { "m", "v", "buf", "row", "col", "scratch", "m_q", "m_s", "v_q", "v_s", "m_q4", "v_q4", "master", "momentum", "m_bf16", "u_sub", "v_sub", "mv_sub" };
+    static const char * all[] = { "m", "v", "buf", "row", "col", "scratch", "m_q", "m_s", "v_q", "v_s", "m_q4", "v_q4", "master", "momentum", "m_bf16", "u_sub", "v_sub", "mv_sub", "m_sub", "q_basis", "g_prev", "z" };
     for (const char * a : all) { if (strcmp(a, k) == 0) return a; }
     GGML_ABORT("ggml_opt: unknown state key");
 }

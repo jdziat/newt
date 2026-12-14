@@ -88,6 +88,12 @@ extern "C" {
         GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT, // ZIP-SR 4-bit AdamW (arXiv 2610.12444): NF4 first moment + zero-inclusive 4-bit second moment with preconditioner-space SR, ~1.06 B/param
         GGML_OPT_OPTIMIZER_TYPE_LION8BIT,  // 8-bit block-wise Lion (1 quantized momentum, sign update, supports cautious), ~1.03 B/param
         GGML_OPT_OPTIMIZER_TYPE_LION4BIT,  // 4-bit NF4 block-wise Lion (1 quantized momentum, sign update, supports cautious), ~0.53 B/param
+        GGML_OPT_OPTIMIZER_TYPE_ADOPT,     // ADOPT (NeurIPS 2024): decorrelated v_{t-1} denominator + clipped normalized grad, converges for any beta2
+        GGML_OPT_OPTIMIZER_TYPE_APOLLO,    // APOLLO-Mini (MLSys 2025): rank-r stateless Rademacher projected Adam scaling, SGD-level state memory
+        GGML_OPT_OPTIMIZER_TYPE_DION,      // Dion (2025): low-rank amortized power-iteration orthonormalized update with error-feedback momentum
+        GGML_OPT_OPTIMIZER_TYPE_DION3,     // Dion3 (2025/2026): Polar Express Gram Newton-Schulz low-rank orthonormalization with error-feedback momentum
+        GGML_OPT_OPTIMIZER_TYPE_MARS_M,    // MARS-M (2025): variance-reduced AdamW via scaled stochastic recursive momentum (m, v, g_prev)
+        GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE, // Schedule-Free AdamW (Defazio et al. 2024): z, v state + averaged iterate x without LR decay schedule
 
         GGML_OPT_OPTIMIZER_TYPE_COUNT
     };
@@ -163,6 +169,42 @@ extern "C" {
         struct {
             float alpha, beta1, beta2, wd;
         } lion4bit;
+        struct {
+            float alpha, beta1, beta2, eps, wd;
+        } adopt;
+        struct {
+            float   alpha, beta1, beta2, eps, wd;
+            int32_t interval; // projection refresh interval in steps (0 = default 200)
+        } apollo;
+        struct {
+            float alpha; // learning rate
+            float mu;    // error-feedback decay (default 0.95)
+            float rho;   // update scale (default 0.2)
+            float eps;   // numerical stability epsilon (default 1e-8)
+            float wd;    // decoupled weight decay
+        } dion;
+        struct {
+            float alpha; // learning rate
+            float mu;    // error-feedback decay (default 0.95)
+            float rho;   // update scale (default 0.2)
+            float eps;   // numerical stability epsilon (default 1e-8)
+            float wd;    // decoupled weight decay
+        } dion3;
+        struct {
+            float alpha; // learning rate (default 0.001)
+            float beta1; // first moment EMA (default 0.95)
+            float beta2; // second moment EMA (default 0.99)
+            float eps;   // numerical stability epsilon (default 1e-8)
+            float wd;    // decoupled weight decay
+            float gamma; // recursive variance-reduction scaling (default 0.025)
+        } mars_m;
+        struct {
+            float alpha; // learning rate (default 0.0025)
+            float beta1; // Schedule-Free interpolation weight beta (default 0.9)
+            float beta2; // second moment EMA (default 0.999)
+            float eps;   // numerical stability epsilon (default 1e-8)
+            float wd;    // decoupled weight decay
+        } schedule_free;
     };
 
     // callback to calculate optimizer parameters prior to a backward pass
@@ -221,6 +263,8 @@ extern "C" {
         int32_t                      resqadam_rank;  // ResQAdam principal subspace rank r (1..1024; 0 = 32; clamped to min(R, C) per matrix)
         bool                         cautious;       // Cautious sign-alignment update mask (arXiv 2411.16085): mask = (u*g > 0), rescaled by 1/mean(mask)
         bool                         offload_checkpoints; // Pin GGML_TENSOR_FLAG_CHECKPOINT boundary tensors to CPU host RAM when GPU + CPU backends are scheduled
+        bool                         cautious_wd;    // Cautious Weight Decay (ICLR 2026): apply decoupled WD only where upd * w >= 0
+        bool                         polar_express;  // Polar Express (2025/2026): use 5-step minimax polynomial schedule instead of heuristic NS5 in MeqMuon/NorMuon
     };
 
     // get parameters for an optimization context with defaults set where possible
@@ -456,6 +500,31 @@ extern "C" {
     // The hyper-parameters of each rule come from the same get_opt_pars callback (its meqmuon / normuon / adamw members).
     GGML_API void ggml_opt_set_param_optimizer(ggml_opt_context_t, const struct ggml_tensor * param, enum ggml_opt_optimizer_type);
     GGML_API enum ggml_opt_optimizer_type ggml_opt_param_optimizer_type(ggml_opt_context_t, const struct ggml_tensor * param);
+
+    // Next-gen optimizer stack toggles (call before the first ggml_opt_alloc for cautious_wd so F32 AdamW routes through OPT_STEP_EX).
+    GGML_API void ggml_opt_set_cautious_wd(ggml_opt_context_t opt_ctx, bool cautious_wd);
+    GGML_API void ggml_opt_set_polar_express(ggml_opt_context_t opt_ctx, bool polar_express);
+    // Schedule-Free AdamW mode switch: eval_mode=true converts live params from interpolated y to averaged x; eval_mode=false restores y.
+    GGML_API void ggml_opt_schedule_free_set_eval(ggml_opt_context_t opt_ctx, bool eval_mode);
+
+    // WSD-S (Warmup-Stable-Decay with checkpointable decay phase) learning-rate schedule helper.
+    enum ggml_opt_wsds_decay_type {
+        GGML_OPT_WSDS_DECAY_1_MINUS_SQRT = 0, // 1 - sqrt(p) (default in WSD / MiniCPM)
+        GGML_OPT_WSDS_DECAY_COSINE       = 1, // 0.5 * (1 + cos(pi * p))
+        GGML_OPT_WSDS_DECAY_LINEAR       = 2, // 1 - p
+    };
+
+    struct ggml_opt_wsds_params {
+        float   base_lr;      // peak learning rate during stable phase
+        float   min_lr;       // final learning rate at end of decay phase
+        int64_t warmup_steps; // linear warmup steps (0 = no warmup)
+        int64_t stable_steps; // steps in the stable phase before decay begins
+        int64_t decay_steps;  // steps in the decay phase (0 = remain at base_lr)
+        int64_t decay_start;  // optional explicit >= 0 step to start a branched decay from a stable checkpoint; < 0 uses warmup_steps + stable_steps
+        enum ggml_opt_wsds_decay_type decay_type;
+    };
+
+    GGML_API float ggml_opt_lr_wsds(int64_t step, const struct ggml_opt_wsds_params * params);
 
     GGML_API const char * ggml_opt_optimizer_name(enum ggml_opt_optimizer_type);
     // name -> type (case sensitive: adamw sgd lion adafactor adamw8bit sgdm), GGML_OPT_OPTIMIZER_TYPE_COUNT when unknown

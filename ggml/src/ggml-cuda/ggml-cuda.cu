@@ -4,6 +4,7 @@
 #include "../ggml-opt-step.h"
 
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/blaslt.cuh"
 #include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -75,6 +76,8 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/littlebit.cuh"
 #include "ggml-cuda/tequila.cuh"
+#include "ggml-cuda/nestquant-flute.cuh"
+#include "ggml-cuda/dynaexq.cuh"
 #include "ggml-cuda/dsv4.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml.h"
@@ -586,6 +589,21 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         if (cublas_workspaces[i] != nullptr) {
             CUDA_CHECK(cudaFree(cublas_workspaces[i]));
         }
+#if defined(GGML_USE_BLASLT)
+        if (blaslt_handles[i] != nullptr) {
+#if defined(GGML_USE_HIPBLASLT)
+            CUBLAS_CHECK(hipblasLtDestroy(blaslt_handles[i]));
+#else
+            CUBLAS_CHECK(cublasLtDestroy(blaslt_handles[i]));
+#endif
+        }
+        if (blaslt_workspaces[i] != nullptr) {
+            CUDA_CHECK(cudaFree(blaslt_workspaces[i]));
+        }
+        if (blaslt_d_zeros[i] != nullptr) {
+            CUDA_CHECK(cudaFree(blaslt_d_zeros[i]));
+        }
+#endif
     }
 }
 
@@ -1392,28 +1410,54 @@ static void ggml_cuda_op_mul_mat_cublas(
         }
         const nv_bfloat16 * src1_ptr = src1->type == GGML_TYPE_BF16 ? (const nv_bfloat16 *) src1_ddf_i : src1_as_bf16.get();
         const nv_bfloat16 * src0_ptr = (const nv_bfloat16 *)src0_dd_i;
-        ggml_cuda_pool_alloc<nv_bfloat16> dst_bf16(ctx.pool(id), row_diff*src1_ncols);
 
         const float alpha_f32 = 1.0f;
         const float beta_f32  = 0.0f;
-
-        CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(id), stream));
 
         // Row-strided BF16: the physical data already IS the [ne[1], ne[0]] column-major
         // matrix cuBLAS wants, so CUBLAS_OP_N reads it directly with lda = ne[1],
         // avoiding a transpose copy.
         const int64_t src0_lda = src0_row_strided ? row_diff : ne00;
-        CUBLAS_CHECK(
-            cublasGemmEx(ctx.cublas_handle(id), src0_cublas_op, CUBLAS_OP_N,
-                    row_diff, src1_ncols, ne10,
-                    &alpha_f32,  src0_ptr,       CUDA_R_16BF, src0_lda,
-                                 src1_ptr,       CUDA_R_16BF, ne10,
-                    &beta_f32,   dst_bf16.get(), CUDA_R_16BF, ldc,
-                    CUBLAS_COMPUTE_32F,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        bool blaslt_ok = false;
+        if (ggml_cuda_blaslt_is_enabled()) {
+            ggml_blaslt_gemm_params lp{};
+            lp.trans_a = !src0_row_strided;
+            lp.trans_b = false;
+            lp.m       = row_diff;
+            lp.n       = src1_ncols;
+            lp.k       = ne10;
+            lp.lda     = src0_lda;
+            lp.ldb     = ne10;
+            lp.ldc     = ldc;
+            lp.ldd     = ldc;
+            lp.dtype_a = GGML_BLASLT_DTYPE_BF16;
+            lp.dtype_b = GGML_BLASLT_DTYPE_BF16;
+            lp.dtype_c = GGML_BLASLT_DTYPE_F32;
+            lp.dtype_d = GGML_BLASLT_DTYPE_F32;
+            lp.compute = GGML_BLASLT_COMPUTE_32F;
+            lp.alpha   = alpha_f32;
+            lp.beta    = beta_f32;
+            lp.A       = src0_ptr;
+            lp.B       = src1_ptr;
+            lp.C       = dst_dd_i;
+            lp.D       = dst_dd_i;
+            blaslt_ok = ggml_cuda_blaslt_gemm_ctx(ctx, id, lp, stream);
+        }
+        if (!blaslt_ok) {
+            ggml_cuda_pool_alloc<nv_bfloat16> dst_bf16(ctx.pool(id), row_diff*src1_ncols);
+            CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(id), stream));
+            CUBLAS_CHECK(
+                cublasGemmEx(ctx.cublas_handle(id), src0_cublas_op, CUBLAS_OP_N,
+                        row_diff, src1_ncols, ne10,
+                        &alpha_f32,  src0_ptr,       CUDA_R_16BF, src0_lda,
+                                     src1_ptr,       CUDA_R_16BF, ne10,
+                        &beta_f32,   dst_bf16.get(), CUDA_R_16BF, ldc,
+                        CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
-        to_fp32_cuda(dst_bf16.get(), dst_dd_i, row_diff*src1_ncols, stream);
+            const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
+            to_fp32_cuda(dst_bf16.get(), dst_dd_i, row_diff*src1_ncols, stream);
+        }
     } else if (fast_fp16_hardware_available(cc) && use_fp16) {
         // convert src0 and src1 to fp16, multiply as fp16, convert dst to fp32
         ggml_cuda_pool_alloc<half> src0_as_f16(ctx.pool(id));
@@ -1440,36 +1484,64 @@ static void ggml_cuda_op_mul_mat_cublas(
         // (lda = ne00); a row-strided F16 src0 is used in place (lda = row_diff, OP_N).
         const int64_t src0_lda = src0_row_strided ? row_diff : ne00;
 
-        CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(id), stream));
+        bool blaslt_ok = false;
+        if (ggml_cuda_blaslt_is_enabled()) {
+            ggml_blaslt_gemm_params lp{};
+            lp.trans_a = !src0_row_strided;
+            lp.trans_b = false;
+            lp.m       = row_diff;
+            lp.n       = src1_ncols;
+            lp.k       = ne10;
+            lp.lda     = src0_lda;
+            lp.ldb     = ne10;
+            lp.ldc     = ldc;
+            lp.ldd     = ldc;
+            lp.dtype_a = GGML_BLASLT_DTYPE_F16;
+            lp.dtype_b = GGML_BLASLT_DTYPE_F16;
+            lp.dtype_c = GGML_BLASLT_DTYPE_F32;
+            lp.dtype_d = GGML_BLASLT_DTYPE_F32;
+            lp.compute = GGML_BLASLT_COMPUTE_32F;
+            lp.alpha   = 1.0f;
+            lp.beta    = 0.0f;
+            lp.A       = src0_ptr;
+            lp.B       = src1_ptr;
+            lp.C       = dst_dd_i;
+            lp.D       = dst_dd_i;
+            blaslt_ok = ggml_cuda_blaslt_gemm_ctx(ctx, id, lp, stream);
+        }
 
-        if (GGML_CUDA_CC_IS_CDNA(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
-            const float alpha = 1.0f;
-            const float beta = 0.0f;
-            CUBLAS_CHECK(
-                cublasGemmEx(ctx.cublas_handle(id), src0_cublas_op, CUBLAS_OP_N,
-                        row_diff, src1_ncols, ne10,
-                        &alpha, src0_ptr,  CUDA_R_16F, src0_lda,
-                                src1_ptr,  CUDA_R_16F, ne10,
-                        &beta,   dst_dd_i, CUDA_R_32F, ldc,
-                        CUBLAS_COMPUTE_32F,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        } else {
-            ggml_cuda_pool_alloc<half> dst_f16(ctx.pool(id), row_diff*src1_ncols);
+        if (!blaslt_ok) {
+            CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(id), stream));
 
-            const half alpha_f16 = 1.0f;
-            const half beta_f16 = 0.0f;
+            if (GGML_CUDA_CC_IS_CDNA(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
+                const float alpha = 1.0f;
+                const float beta = 0.0f;
+                CUBLAS_CHECK(
+                    cublasGemmEx(ctx.cublas_handle(id), src0_cublas_op, CUBLAS_OP_N,
+                            row_diff, src1_ncols, ne10,
+                            &alpha, src0_ptr,  CUDA_R_16F, src0_lda,
+                                    src1_ptr,  CUDA_R_16F, ne10,
+                            &beta,   dst_dd_i, CUDA_R_32F, ldc,
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            } else {
+                ggml_cuda_pool_alloc<half> dst_f16(ctx.pool(id), row_diff*src1_ncols);
 
-            CUBLAS_CHECK(
-                cublasGemmEx(ctx.cublas_handle(id), src0_cublas_op, CUBLAS_OP_N,
-                        row_diff, src1_ncols, ne10,
-                        &alpha_f16, src0_ptr,      CUDA_R_16F, src0_lda,
-                                    src1_ptr,      CUDA_R_16F, ne10,
-                        &beta_f16,  dst_f16.get(), CUDA_R_16F, ldc,
-                        CUBLAS_COMPUTE_16F,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                const half alpha_f16 = 1.0f;
+                const half beta_f16 = 0.0f;
 
-            const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(GGML_TYPE_F16);
-            to_fp32_cuda(dst_f16.get(), dst_dd_i, row_diff*src1_ncols, stream);
+                CUBLAS_CHECK(
+                    cublasGemmEx(ctx.cublas_handle(id), src0_cublas_op, CUBLAS_OP_N,
+                            row_diff, src1_ncols, ne10,
+                            &alpha_f16, src0_ptr,      CUDA_R_16F, src0_lda,
+                                        src1_ptr,      CUDA_R_16F, ne10,
+                            &beta_f16,  dst_f16.get(), CUDA_R_16F, ldc,
+                            CUBLAS_COMPUTE_16F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+                const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(GGML_TYPE_F16);
+                to_fp32_cuda(dst_f16.get(), dst_dd_i, row_diff*src1_ncols, stream);
+            }
         }
     } else {
         ggml_cuda_pool_alloc<float> src0_ddq_as_f32(ctx.pool(id));
@@ -1503,18 +1575,45 @@ static void ggml_cuda_op_mul_mat_cublas(
         // request by dropping to DEFAULT_MATH for this call (restored below;
         // same temporary-math-mode pattern as solve_tri.cu).
         const bool full_f32_math = ggml_cuda_mul_mat_prec(dst) != GGML_PREC_DEFAULT;
-        CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(id), stream));
-        if (full_f32_math) {
-            CUBLAS_CHECK(cublasSetMathMode(ctx.cublas_handle(id), CUBLAS_DEFAULT_MATH));
+        bool blaslt_ok = false;
+        if (ggml_cuda_blaslt_is_enabled()) {
+            ggml_blaslt_gemm_params lp{};
+            lp.trans_a = !src0_row_strided;
+            lp.trans_b = false;
+            lp.m       = row_diff;
+            lp.n       = src1_ncols;
+            lp.k       = ne10;
+            lp.lda     = src0_lda;
+            lp.ldb     = ne10;
+            lp.ldc     = ldc;
+            lp.ldd     = ldc;
+            lp.dtype_a = GGML_BLASLT_DTYPE_F32;
+            lp.dtype_b = GGML_BLASLT_DTYPE_F32;
+            lp.dtype_c = GGML_BLASLT_DTYPE_F32;
+            lp.dtype_d = GGML_BLASLT_DTYPE_F32;
+            lp.compute = full_f32_math ? GGML_BLASLT_COMPUTE_32F : GGML_BLASLT_COMPUTE_32F_FAST_TF32;
+            lp.alpha   = alpha;
+            lp.beta    = beta;
+            lp.A       = src0_ddf_i;
+            lp.B       = src1_ddf1_i;
+            lp.C       = dst_dd_i;
+            lp.D       = dst_dd_i;
+            blaslt_ok = ggml_cuda_blaslt_gemm_ctx(ctx, id, lp, stream);
         }
-        CUBLAS_CHECK(
-            cublasSgemm(ctx.cublas_handle(id), src0_cublas_op, CUBLAS_OP_N,
-                    row_diff, src1_ncols, ne10,
-                    &alpha, src0_ddf_i,  src0_lda,
-                            src1_ddf1_i, ne10,
-                    &beta,  dst_dd_i,    ldc));
-        if (full_f32_math) {
-            CUBLAS_CHECK(cublasSetMathMode(ctx.cublas_handle(id), CUBLAS_TF32_TENSOR_OP_MATH));
+        if (!blaslt_ok) {
+            CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(id), stream));
+            if (full_f32_math) {
+                CUBLAS_CHECK(cublasSetMathMode(ctx.cublas_handle(id), CUBLAS_DEFAULT_MATH));
+            }
+            CUBLAS_CHECK(
+                cublasSgemm(ctx.cublas_handle(id), src0_cublas_op, CUBLAS_OP_N,
+                        row_diff, src1_ncols, ne10,
+                        &alpha, src0_ddf_i,  src0_lda,
+                                src1_ddf1_i, ne10,
+                        &beta,  dst_dd_i,    ldc));
+            if (full_f32_math) {
+                CUBLAS_CHECK(cublasSetMathMode(ctx.cublas_handle(id), CUBLAS_TF32_TENSOR_OP_MATH));
+            }
         }
     }
 
@@ -2114,17 +2213,65 @@ static void ggml_cuda_mul_mat_batched_cublas_impl(ggml_backend_cuda_context & ct
         const int64_t sma = ne02 == 1 ? nb03/nb00 : nb02/nb00;
         const int64_t smb = ne12 == 1 ? s13       : s12;
 
-        // there is no broadcast and src0, src1 are contiguous across dims 2, 3
-        // use cublasGemmStridedBatchedEx
-        CUBLAS_CHECK(
-        cublasGemmStridedBatchedEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
-                ne01, ne11, ne10,
-                alpha, src0_ptr, cu_data_type_a, nb01/nb00, sma,     // strideA
-                       src1_ptr, cu_data_type_b, s11,       smb,     // strideB
-                beta,     dst_t, cu_data_type,   ne0,       ne1*ne0, // strideC
-                ne12*ne13,
-                cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        bool blaslt_ok = false;
+        if (ggml_cuda_blaslt_is_enabled()) {
+            ggml_blaslt_gemm_params lp{};
+            lp.trans_a     = true;
+            lp.trans_b     = false;
+            lp.m           = ne01;
+            lp.n           = ne11;
+            lp.k           = ne10;
+            lp.lda         = nb01 / nb00;
+            lp.ldb         = s11;
+            lp.ldc         = ne0;
+            lp.ldd         = ne0;
+            lp.batch_count = (int32_t) (ne12 * ne13);
+            lp.stride_a    = sma;
+            lp.stride_b    = smb;
+            lp.stride_c    = ne1 * ne0;
+            lp.stride_d    = ne1 * ne0;
+            if constexpr (src0_type == GGML_TYPE_F32) {
+                lp.dtype_a = GGML_BLASLT_DTYPE_F32;
+                lp.dtype_b = GGML_BLASLT_DTYPE_F32;
+            } else if constexpr (src0_type == GGML_TYPE_BF16) {
+                lp.dtype_a = GGML_BLASLT_DTYPE_BF16;
+                lp.dtype_b = GGML_BLASLT_DTYPE_BF16;
+            } else {
+                lp.dtype_a = GGML_BLASLT_DTYPE_F16;
+                lp.dtype_b = GGML_BLASLT_DTYPE_F16;
+            }
+            const bool out_f32 = (dst_t == (char *) dst_ddf);
+            lp.dtype_c = out_f32 ? GGML_BLASLT_DTYPE_F32 : lp.dtype_a;
+            lp.dtype_d = lp.dtype_c;
+            if (cu_compute_type == CUBLAS_COMPUTE_16F) {
+                lp.compute = GGML_BLASLT_COMPUTE_16F;
+            } else if (src0_type == GGML_TYPE_F32 && !full_f32_math) {
+                lp.compute = GGML_BLASLT_COMPUTE_32F_FAST_TF32;
+            } else {
+                lp.compute = GGML_BLASLT_COMPUTE_32F;
+            }
+            lp.alpha = 1.0f;
+            lp.beta  = 0.0f;
+            lp.A     = src0_ptr;
+            lp.B     = src1_ptr;
+            lp.C     = dst_t;
+            lp.D     = dst_t;
+            blaslt_ok = ggml_cuda_blaslt_gemm_ctx(ctx, id, lp, main_stream);
+        }
+
+        if (!blaslt_ok) {
+            // there is no broadcast and src0, src1 are contiguous across dims 2, 3
+            // use cublasGemmStridedBatchedEx
+            CUBLAS_CHECK(
+            cublasGemmStridedBatchedEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                    ne01, ne11, ne10,
+                    alpha, src0_ptr, cu_data_type_a, nb01/nb00, sma,     // strideA
+                           src1_ptr, cu_data_type_b, s11,       smb,     // strideB
+                    beta,     dst_t, cu_data_type,   ne0,       ne1*ne0, // strideC
+                    ne12*ne13,
+                    cu_compute_type,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
     } else {
         // use cublasGemmBatchedEx
         const int64_t ne23 = ne12*ne13;
@@ -2452,6 +2599,142 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     } else {
         ggml_cuda_op_mul_mat(ctx, src0, src1, dst, ggml_cuda_op_mul_mat_cublas, nullptr);
     }
+}
+
+static bool ggml_cuda_try_fuse_mul_mat_blaslt_bias(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor *         mm_node,
+        ggml_tensor *               bias_node,
+        const ggml_tensor *         bias_tensor) {
+    if (!ggml_cuda_blaslt_is_enabled()) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm_node->src[0];
+    const ggml_tensor * src1 = mm_node->src[1];
+    if (!src0 || !src1 || !bias_tensor || !bias_node) {
+        return false;
+    }
+    if (bias_node->type != GGML_TYPE_F32 || bias_tensor->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // Single-device contiguous 2D dense matmul (ne1 >= 8) + 1D broadcast bias [ne0, 1, 1, 1].
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
+        !ggml_is_contiguous(bias_tensor) || !ggml_is_contiguous(bias_node)) {
+        return false;
+    }
+    if (src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft)) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (src1->ne[1] < 8) {
+        return false;
+    }
+    if (bias_tensor->ne[0] != mm_node->ne[0] ||
+        bias_tensor->ne[1] != 1 || bias_tensor->ne[2] != 1 || bias_tensor->ne[3] != 1) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+
+    const int id = ctx.device;
+    const int cc = ggml_cuda_info().devices[id].cc;
+    cudaStream_t stream = ctx.stream();
+
+    ggml_blaslt_gemm_params lp{};
+    lp.trans_a    = true;
+    lp.trans_b    = false;
+    lp.m          = src0->ne[1];
+    lp.n          = src1->ne[1];
+    lp.k          = src0->ne[0];
+    lp.lda        = src0->ne[0];
+    lp.ldb        = src1->ne[0];
+    lp.ldc        = bias_node->ne[0];
+    lp.ldd        = bias_node->ne[0];
+    lp.dtype_c    = GGML_BLASLT_DTYPE_F32;
+    lp.dtype_d    = GGML_BLASLT_DTYPE_F32;
+    lp.epilogue   = GGML_BLASLT_EPILOGUE_BIAS;
+    lp.bias_dtype = GGML_BLASLT_DTYPE_F32;
+    lp.alpha      = 1.0f;
+    lp.beta       = 0.0f;
+    lp.C          = bias_node->data;
+    lp.D          = bias_node->data;
+    lp.bias       = bias_tensor->data;
+
+    ggml_cuda_pool_alloc<half>        src1_f16(ctx.pool(id));
+    ggml_cuda_pool_alloc<nv_bfloat16> src1_bf16(ctx.pool(id));
+    ggml_cuda_pool_alloc<float>       src1_f32(ctx.pool(id));
+
+    if (src0->type == GGML_TYPE_BF16 && bf16_mma_hardware_available(cc)) {
+        const nv_bfloat16 * s1_ptr = nullptr;
+        if (src1->type == GGML_TYPE_BF16) {
+            s1_ptr = (const nv_bfloat16 *) src1->data;
+        } else {
+            const to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(src1->type);
+            if (!to_bf16) {
+                return false;
+            }
+            const size_t ne = (size_t) src1->ne[0] * (size_t) src1->ne[1];
+            src1_bf16.alloc(ne);
+            to_bf16(src1->data, src1_bf16.get(), ne, stream);
+            s1_ptr = src1_bf16.get();
+        }
+        lp.dtype_a = GGML_BLASLT_DTYPE_BF16;
+        lp.dtype_b = GGML_BLASLT_DTYPE_BF16;
+        lp.compute = GGML_BLASLT_COMPUTE_32F;
+        lp.A       = src0->data;
+        lp.B       = s1_ptr;
+        return ggml_cuda_blaslt_gemm_ctx(ctx, id, lp, stream);
+    }
+
+    if (src0->type == GGML_TYPE_F16 && fast_fp16_hardware_available(cc)) {
+        const half * s1_ptr = nullptr;
+        if (src1->type == GGML_TYPE_F16) {
+            s1_ptr = (const half *) src1->data;
+        } else {
+            const to_fp16_cuda_t to_f16 = ggml_get_to_fp16_cuda(src1->type);
+            if (!to_f16) {
+                return false;
+            }
+            const size_t ne = (size_t) src1->ne[0] * (size_t) src1->ne[1];
+            src1_f16.alloc(ne);
+            to_f16(src1->data, src1_f16.get(), ne, stream);
+            s1_ptr = src1_f16.get();
+        }
+        lp.dtype_a = GGML_BLASLT_DTYPE_F16;
+        lp.dtype_b = GGML_BLASLT_DTYPE_F16;
+        lp.compute = GGML_BLASLT_COMPUTE_32F;
+        lp.A       = src0->data;
+        lp.B       = s1_ptr;
+        return ggml_cuda_blaslt_gemm_ctx(ctx, id, lp, stream);
+    }
+
+    if (src0->type == GGML_TYPE_F32) {
+        const float * s1_ptr = nullptr;
+        if (src1->type == GGML_TYPE_F32) {
+            s1_ptr = (const float *) src1->data;
+        } else {
+            const to_fp32_cuda_t to_f32 = ggml_get_to_fp32_cuda(src1->type);
+            if (!to_f32) {
+                return false;
+            }
+            const size_t ne = (size_t) src1->ne[0] * (size_t) src1->ne[1];
+            src1_f32.alloc(ne);
+            to_f32(src1->data, src1_f32.get(), ne, stream);
+            s1_ptr = src1_f32.get();
+        }
+        const bool full_f32_math = ggml_cuda_mul_mat_prec(mm_node) != GGML_PREC_DEFAULT;
+        lp.dtype_a = GGML_BLASLT_DTYPE_F32;
+        lp.dtype_b = GGML_BLASLT_DTYPE_F32;
+        lp.compute = full_f32_math ? GGML_BLASLT_COMPUTE_32F : GGML_BLASLT_COMPUTE_32F_FAST_TF32;
+        lp.A       = src0->data;
+        lp.B       = s1_ptr;
+        return ggml_cuda_blaslt_gemm_ctx(ctx, id, lp, stream);
+    }
+
+    return false;
 }
 
 // Fused LoRA matmul: Y = W^T @ X + scale * B^T @ (A^T @ X)
@@ -3025,6 +3308,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 case GGML_UNARY_OP_SIGN_STE:
                     ggml_cuda_op_sign_ste(ctx, dst);
                     break;
+                case GGML_UNARY_OP_MXFP4_EDEN_STE:
+                    ggml_cuda_op_mxfp4_eden_ste(ctx, dst);
+                    break;
                 case GGML_UNARY_OP_EXPM1:
                     ggml_cuda_op_expm1(ctx, dst);
                     break;
@@ -3097,6 +3383,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_SILU_BACK:
             ggml_cuda_op_silu_back(ctx, dst);
+            break;
+        case GGML_OP_GELU_BACK:
+            ggml_cuda_op_gelu_back(ctx, dst);
+            break;
+        case GGML_OP_NORM_BACK:
+            ggml_cuda_op_norm_back(ctx, dst);
             break;
         case GGML_OP_RMS_NORM:
             ggml_cuda_op_rms_norm(ctx, dst);
@@ -3233,11 +3525,20 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_LITTLEBIT_MUL_MAT_ID:
             ggml_cuda_op_littlebit_mul_mat_id(ctx, dst);
             break;
+        case GGML_OP_LITTLEBIT_UNPACK:
+            ggml_cuda_op_littlebit_unpack(ctx, dst);
+            break;
         case GGML_OP_TEQUILA_MUL_MAT:
             ggml_cuda_op_tequila_mul_mat(ctx, dst);
             break;
         case GGML_OP_TEQUILA_MUL_MAT_ID:
             ggml_cuda_op_tequila_mul_mat_id(ctx, dst);
+            break;
+        case GGML_OP_BITCOS_MUL_MAT:
+            ggml_cuda_op_bitcos_mul_mat(ctx, dst);
+            break;
+        case GGML_OP_BITCOS_MUL_MAT_ID:
+            ggml_cuda_op_bitcos_mul_mat_id(ctx, dst);
             break;
         case GGML_OP_SPARSE_CSR_MUL_MAT:
             ggml_cuda_op_sparse_csr_mul_mat(ctx, dst);
@@ -3247,6 +3548,27 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_SUPER_EXPERT_ROUTE:
             ggml_cuda_op_super_expert_route(ctx, dst);
+            break;
+        case GGML_OP_NESTQUANT_E8_MUL_MAT:
+            ggml_cuda_op_nestquant_e8_mul_mat(ctx, dst);
+            break;
+        case GGML_OP_NESTQUANT_E8_MUL_MAT_ID:
+            ggml_cuda_op_nestquant_e8_mul_mat_id(ctx, dst);
+            break;
+        case GGML_OP_FLUTE_LUT_MUL_MAT:
+            ggml_cuda_op_flute_lut_mul_mat(ctx, dst);
+            break;
+        case GGML_OP_FLUTE_LUT_MUL_MAT_ID:
+            ggml_cuda_op_flute_lut_mul_mat_id(ctx, dst);
+            break;
+        case GGML_OP_QTIP_MUL_MAT:
+            ggml_cuda_op_qtip_mul_mat(ctx, dst);
+            break;
+        case GGML_OP_QTIP_MUL_MAT_ID:
+            ggml_cuda_op_qtip_mul_mat_id(ctx, dst);
+            break;
+        case GGML_OP_DYNAEXQ_OVERRIDE_ID:
+            ggml_cuda_dynaexq_override_ggml_op(ctx, dst);
             break;
         case GGML_OP_DSV4_ACTQ:
             ggml_cuda_op_dsv4_actq(ctx, dst);
@@ -3289,6 +3611,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
             ggml_cuda_cross_entropy_loss_back(ctx, dst);
+            break;
+        case GGML_OP_TOPK_TAIL_KL:
+            ggml_cuda_topk_tail_kl(ctx, dst);
+            break;
+        case GGML_OP_TOPK_TAIL_KL_BACK:
+            ggml_cuda_topk_tail_kl_back(ctx, dst);
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED:
             ggml_cuda_cross_entropy_loss_chunked(ctx, dst);
@@ -3478,10 +3806,10 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * out_h
         // Which sizes hang moves with the chunk count, which is why lowering the
         // im2col ceiling appeared to fix it and then simply hung at a different
         // geometry. This is the cause; the ceiling is not.
-        if (node->op == GGML_OP_IM2COL_3D || node->op == GGML_OP_CONV_3D) {
+        if (node->op == GGML_OP_IM2COL_3D || node->op == GGML_OP_CONV_3D || node->op == GGML_OP_DYNAEXQ_OVERRIDE_ID) {
             use_cuda_graph = false;
 #ifndef NDEBUG
-            GGML_LOG_DEBUG("%s: disabling CUDA graphs due to 3D conv\n", __func__);
+            GGML_LOG_DEBUG("%s: disabling CUDA graphs due to 3D conv or DynaExq host-callback op\n", __func__);
 #endif
         }
 
@@ -3516,6 +3844,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * out_h
         // Non-pool ops (CE_LOSS_BACK, OPT_STEP_ADAMW, OPT_STEP_SGD) are immediately safe.
         if (node->op == GGML_OP_FLASH_ATTN_BACK ||
             node->op == GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED_BACK ||
+            node->op == GGML_OP_TOPK_TAIL_KL ||
             node->op == GGML_OP_MUL_MAT_LORA) {
             has_pool_ops = true;
         }
@@ -3525,15 +3854,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * out_h
             has_pool_ops = true;
         }
 
-        // OPT_STEP_EX: ResQAdam reads a 64-byte parameter header back to host
-        // and synchronizes the stream to decide active/refresh phases; MeQMuon
-        // and NorMuon pool-allocate their Newton-Schulz workspace on first call.
+        // OPT_STEP_EX: ResQAdam, APOLLO, Dion, and Dion3 read the parameter header back to host
+        // and synchronize the stream; MeQMuon and NorMuon pool-allocate workspace on first call.
         if (node->op == GGML_OP_OPT_STEP_EX) {
             const int rule = node->op_params[GGML_OPT_STEP_OP_RULE];
-            if (rule == GGML_OPT_STEP_RULE_RESQADAM) {
+            if (rule == GGML_OPT_STEP_RULE_RESQADAM || rule == GGML_OPT_STEP_RULE_APOLLO ||
+                rule == GGML_OPT_STEP_RULE_DION || rule == GGML_OPT_STEP_RULE_DION3) {
                 use_cuda_graph = false;
 #ifndef NDEBUG
-                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to ResQAdam host sync\n", __func__);
+                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to OPT_STEP_EX host sync\n", __func__);
 #endif
             } else if (rule == GGML_OPT_STEP_RULE_MEQMUON || rule == GGML_OPT_STEP_RULE_NORMUON) {
                 has_pool_ops = true;
@@ -4891,6 +5220,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
 
                         if (bias_op == GGML_OP_ADD && !ggml_are_same_shape(bias_node->src[0], bias_node->src[1])) {
+                            if (ggml_cuda_try_fuse_mul_mat_blaslt_bias(*cuda_ctx, mm_node, bias_node, bias_tensor)) {
+                                fused_mul_mat_vec = true;
+                                fused_node_count = 2;
+                                break;
+                            }
                             continue;
                         }
 
@@ -5279,6 +5613,9 @@ static void ggml_cuda_graph_init_lazy_state(ggml_backend_cuda_context * cuda_ctx
     // state. cublas_handle() also installs our own workspace, which stops
     // cuBLAS stream-ordered-allocating one inside the capture later.
     (void) cuda_ctx->cublas_handle();
+#if defined(GGML_USE_BLASLT)
+    (void) cuda_ctx->blaslt_handle();
+#endif
 
     // The memory pool for this device/stream. Constructing it reserves VMM
     // address space; growing it maps physical pages. Neither belongs in a
@@ -5935,6 +6272,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 case GGML_UNARY_OP_ROUND:
                 case GGML_UNARY_OP_TRUNC:
                 case GGML_UNARY_OP_SIGN_STE:
+                case GGML_UNARY_OP_MXFP4_EDEN_STE:
                     return ggml_is_contiguous(op->src[0]);
                 default:
                     return false;
@@ -6140,7 +6478,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 // K-quant, IQ-quant, NF4, and TQ3_0 to F32/BF16 (used by backward pass ggml_cast for quantized weight gradients)
                 if ((src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K || src0_type == GGML_TYPE_Q6_K ||
                      src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_NF4 || src0_type == GGML_TYPE_MXFP4 ||
-                     src0_type == GGML_TYPE_TQ3_0 || src0_type == GGML_TYPE_TQ4_0) &&
+                     src0_type == GGML_TYPE_NVFP4 || src0_type == GGML_TYPE_TQ3_0 || src0_type == GGML_TYPE_TQ4_0) &&
                     (src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_BF16)) {
                     return true;
                 }
@@ -6196,6 +6534,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             } break;
         case GGML_OP_SILU_BACK:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
+            break;
+        case GGML_OP_GELU_BACK:
+            return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+                   op->src[0]->type == op->src[1]->type;
+            break;
+        case GGML_OP_NORM_BACK:
+            return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
             break;
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
@@ -6309,16 +6656,37 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_littlebit_mul_mat_supported(op);
         case GGML_OP_LITTLEBIT_MUL_MAT_ID:
             return ggml_cuda_littlebit_mul_mat_id_supported(op);
+        case GGML_OP_LITTLEBIT_UNPACK:
+            return op->src[0]->type == GGML_TYPE_I8 && op->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[0] == (op->ne[0] + 7) / 8 && op->src[0]->ne[1] == op->ne[1];
         case GGML_OP_TEQUILA_MUL_MAT:
             return ggml_cuda_tequila_mul_mat_supported(op);
         case GGML_OP_TEQUILA_MUL_MAT_ID:
             return ggml_cuda_tequila_mul_mat_id_supported(op);
+        case GGML_OP_BITCOS_MUL_MAT:
+            return ggml_cuda_bitcos_mul_mat_supported(op);
+        case GGML_OP_BITCOS_MUL_MAT_ID:
+            return ggml_cuda_bitcos_mul_mat_id_supported(op);
         case GGML_OP_SPARSE_CSR_MUL_MAT:
             return ggml_cuda_sparse_csr_mul_mat_supported(op);
         case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
             return ggml_cuda_sparse_csr_mul_mat_id_supported(op);
         case GGML_OP_SUPER_EXPERT_ROUTE:
             return ggml_cuda_super_expert_route_supported(op);
+        case GGML_OP_NESTQUANT_E8_MUL_MAT:
+            return ggml_cuda_nestquant_e8_mul_mat_supported(op);
+        case GGML_OP_NESTQUANT_E8_MUL_MAT_ID:
+            return ggml_cuda_nestquant_e8_mul_mat_id_supported(op);
+        case GGML_OP_FLUTE_LUT_MUL_MAT:
+            return ggml_cuda_flute_lut_mul_mat_supported(op);
+        case GGML_OP_FLUTE_LUT_MUL_MAT_ID:
+            return ggml_cuda_flute_lut_mul_mat_id_supported(op);
+        case GGML_OP_QTIP_MUL_MAT:
+            return ggml_cuda_qtip_mul_mat_supported(op);
+        case GGML_OP_QTIP_MUL_MAT_ID:
+            return ggml_cuda_qtip_mul_mat_id_supported(op);
+        case GGML_OP_DYNAEXQ_OVERRIDE_ID:
+            return ggml_cuda_dynaexq_override_supported(op);
         case GGML_OP_DSV4_ACTQ:
             return ggml_cuda_dsv4_actq_supported(op);
         case GGML_OP_DSV4_MOE_WSUM:
@@ -6387,6 +6755,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+        case GGML_OP_TOPK_TAIL_KL:
+        case GGML_OP_TOPK_TAIL_KL_BACK:
         case GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED:
         case GGML_OP_CROSS_ENTROPY_LOSS_CHUNKED_BACK:
         case GGML_OP_OPT_STEP_ADAMW:

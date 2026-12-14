@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include "server-common.h"
 #include "server-http.h"
+#include "server-spec-escalate.h"
 #include "server-task.h"
 #include "server-queue.h"
 
@@ -23,6 +24,7 @@
 #include <memory>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 // fix problem with std::min and std::max
@@ -133,6 +135,10 @@ struct server_slot {
     bool spec_needs_checkpoint = false; // true for recurrent/hybrid models
     int32_t spec_rollback_max  = 0;     // > 0: the memory rolls back up to this many drafts with seq_rm (recurrent snapshot rows)
     void * spec_checkpoint = nullptr;   // recurrent state checkpoint for rollback on draft rejection
+
+    // Cross-precision speculative escalation engine session (--spec-escalate)
+    std::unique_ptr<server_spec_escalate_session> spec_escalate;
+    bool spec_escalate_active = false;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -321,6 +327,7 @@ struct server_slot {
         spec_skip_active  = false;
         spec_skip_tokens  = 0;
         spec_skip_total   = 0;
+        spec_escalate_active = false;
 
         task_prev = std::move(task);
         task.reset();
@@ -349,6 +356,10 @@ struct server_slot {
                 common_sampler_accept(smpl.get(), id, false);
                 n_text++;
             }
+        }
+
+        if (task->params.chat_parser_params.thinking_forced_open) {
+            common_sampler_set_in_think(smpl.get(), true);
         }
 
         SLT_INF(*this, "init sampler, took %0.2f ms, tokens: text = %d, total = %d\n",
@@ -395,6 +406,10 @@ struct server_slot {
 
     bool can_speculate() const {
         return !!spec;
+    }
+
+    bool can_spec_escalate() const {
+        return !!spec_escalate;
     }
 
     void add_token(const completion_token_output & token) {
@@ -484,6 +499,10 @@ struct server_slot {
             timings.draft_n_skipped  = spec_skip_total;
         }
 
+        if (spec_escalate && spec_escalate->stats().verify_calls > 0) {
+            timings.spec_escalate = spec_escalate->stats_json();
+        }
+
         return timings;
     }
 
@@ -543,6 +562,19 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        if (spec_escalate && spec_escalate->stats().verify_calls > 0) {
+            const auto & st = spec_escalate->stats();
+            SLT_CNT(*this,
+                    "spec-escalate: verify_calls = %llu, accept_rate = %.4f, mean_tok/verify = %.2f, depth = %d, divergences = %llu (rescued = %llu), speedup_est = %.2fx\n",
+                    (unsigned long long) st.verify_calls,
+                    st.acceptance_rate,
+                    st.mean_accepted_per_verify,
+                    st.current_draft_depth,
+                    (unsigned long long) st.divergence_events,
+                    (unsigned long long) st.tree_rescued_divergences,
+                    st.effective_speedup_est);
+        }
     }
 
     json to_json(bool only_metrics = false) const {
@@ -551,9 +583,17 @@ struct server_slot {
         res = {
             {"id",            id},
             {"n_ctx",         n_ctx},
-            {"speculative",   can_speculate()},
+            {"speculative",   can_speculate() || can_spec_escalate()},
+            {"spec_escalate", can_spec_escalate()},
             {"is_processing", is_processing()},
         };
+
+        if (ctx != nullptr) {
+            char dynaexq_buf[512] = {};
+            if (llama_model_dynaexq_stats_json(llama_get_model(ctx), dynaexq_buf, sizeof(dynaexq_buf))) {
+                res["dynaexq"] = json::parse(dynaexq_buf, nullptr, false);
+            }
+        }
 
         const auto & ptask = task ? task : task_prev;
 
@@ -718,6 +758,9 @@ private:
     llama_model_ptr model_dft;
     std::vector<llama_adapter_lora_ptr> lora_dft; // LoRA adapters for draft model
 
+    // Shared JSONL divergence logger for --spec-escalate-divergence-log
+    std::shared_ptr<server_spec_divergence_logger> spec_escalate_div_logger;
+
     // dynamically loaded LoRA adapters (loaded at runtime via POST /lora-adapters)
     std::vector<llama_adapter_lora_ptr> dynamic_lora_ptrs;
 
@@ -796,18 +839,20 @@ private:
     std::atomic<bool> training_mode{false};
 
     void destroy() {
+        // Free per-slot speculative contexts before releasing main/draft models
+        for (server_slot & slot : slots) {
+            common_speculative_free(slot.spec);
+            slot.spec = nullptr;
+            slot.spec_escalate.reset();
+        }
+        spec_escalate_div_logger.reset();
+
         llama_init.reset();
         ctx = nullptr;
         model = nullptr;
 
         mtmd_free(mctx);
         mctx = nullptr;
-
-        // Clear any sampling context
-        for (server_slot & slot : slots) {
-            common_speculative_free(slot.spec);
-            slot.spec = nullptr;
-        }
 
         llama_batch_free(batch);
     }
@@ -1040,6 +1085,31 @@ private:
         const bool can_spec = params_base.speculative.type != COMMON_SPECULATIVE_TYPE_NONE;
         SRV_INF("%s", "speculative decoding check skipped for faster startup\n");
 
+        // Configure cross-precision speculative escalation (--spec-escalate)
+        bool can_spec_escalate = params_base.spec_escalate.enabled;
+        const bool spec_escalate_remote = !params_base.spec_escalate.verifier_url.empty();
+        if (can_spec_escalate) {
+            if (mctx != nullptr) {
+                SRV_WRN("%s\n", "speculative escalation is not supported with multimodal; disabling");
+                can_spec_escalate = false;
+            } else if (!spec_escalate_remote && model_dft == nullptr) {
+                SRV_WRN("%s\n", "--spec-escalate enabled without --spec-escalate-verifier-url or --model-draft; disabling");
+                can_spec_escalate = false;
+            } else if (!spec_escalate_remote && model_dft != nullptr) {
+                const int32_t v_main = llama_vocab_n_tokens(vocab);
+                const int32_t v_dft  = llama_vocab_n_tokens(llama_model_get_vocab(model_dft.get()));
+                if (v_main != v_dft) {
+                    SRV_WRN("speculative escalation vocab mismatch (main=%d vs draft=%d); disabling\n", v_main, v_dft);
+                    can_spec_escalate = false;
+                }
+            }
+        }
+        spec_escalate_div_logger.reset();
+        if (can_spec_escalate && !params_base.spec_escalate.divergence_log.empty()) {
+            spec_escalate_div_logger = std::make_shared<server_spec_divergence_logger>(params_base.spec_escalate.divergence_log);
+            SRV_INF("speculative escalation divergence JSONL log: '%s'\n", params_base.spec_escalate.divergence_log.c_str());
+        }
+
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot slot;
@@ -1051,8 +1121,57 @@ private:
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
+            // try cross-precision speculative escalation first (supersedes legacy slot.spec when enabled)
+            if (can_spec_escalate) {
+                server_spec_escalate_session_config scfg;
+                scfg.n_vocab             = llama_vocab_n_tokens(vocab);
+                scfg.beam_width          = params_base.spec_escalate.branch;
+                scfg.max_tree_nodes      = params_base.spec_escalate.max_nodes;
+                scfg.depth_min           = params_base.spec_escalate.depth_min;
+                scfg.depth_max           = params_base.spec_escalate.depth_max;
+                scfg.depth_init          = params_base.spec_escalate.depth_init;
+                scfg.enable_aimd         = true;
+                scfg.auto_measure_alpha  = true;
+                scfg.latency_ratio_alpha = spec_escalate_remote ? 16.0 : 8.0;
+                scfg.verifier_url        = params_base.spec_escalate.verifier_url;
+                scfg.verifier_api_key    = params_base.spec_escalate.verifier_api_key;
+                scfg.verifier_top_k      = params_base.spec_escalate.verifier_top_k;
+                scfg.verifier_timeout_ms = params_base.spec_escalate.verifier_timeout_ms;
+                scfg.slot_id             = slot.id;
+                scfg.model_name          = model_name;
+                scfg.divergence_logger   = spec_escalate_div_logger;
+
+                if (spec_escalate_remote) {
+                    slot.spec_escalate = server_spec_escalate_session::create_remote(scfg, slot.ctx, slot.id);
+                    if (slot.spec_escalate) {
+                        SLT_INF(slot, "speculative escalation initialized (remote verifier = '%s', depth=[%d..%d], init=%d, branch=%d, max_nodes=%d)\n",
+                                scfg.verifier_url.c_str(), scfg.depth_min, scfg.depth_max, scfg.depth_init, scfg.beam_width, scfg.max_tree_nodes);
+                    } else {
+                        SLT_ERR(slot, "failed to initialize remote speculative escalation session (verifier_url = '%s')\n",
+                                scfg.verifier_url.c_str());
+                    }
+                } else {
+                    llama_context * ctx_dft = llama_init_from_model(model_dft.get(), params_base.speculative.cparams_dft);
+                    if (ctx_dft != nullptr) {
+                        for (const auto & la : params_base.speculative.lora_adapters_dft) {
+                            if (la.ptr) {
+                                llama_set_adapter_lora(ctx_dft, la.ptr, la.scale);
+                            }
+                        }
+                        slot.spec_escalate = server_spec_escalate_session::create_local(
+                                scfg, ctx_dft, /*owns_draft_ctx=*/ true, /*draft_seq_id=*/ 0, slot.ctx, slot.id);
+                        if (slot.spec_escalate) {
+                            SLT_INF(slot, "speculative escalation initialized (local dual-context, depth=[%d..%d], init=%d, branch=%d, max_nodes=%d)\n",
+                                    scfg.depth_min, scfg.depth_max, scfg.depth_init, scfg.beam_width, scfg.max_tree_nodes);
+                        }
+                    } else {
+                        SLT_ERR(slot, "%s\n", "failed to create draft context for speculative escalation");
+                    }
+                }
+            }
+
             // try speculative decoding
-            if (can_spec) {
+            if (can_spec && !slot.spec_escalate) {
                 slot.spec = common_speculative_init(params_base.speculative, slot.ctx, slot.id);
                 if (slot.spec) {
                     if (mctx) {
@@ -1803,6 +1922,10 @@ private:
                 return false;
             }
 
+            if (task.params.chat_parser_params.thinking_forced_open) {
+                common_sampler_set_in_think(slot.smpl.get(), true);
+            }
+
             const bool need_logits = task.params.sampling.n_probs > 0;
 
             // a request that explicitly asks for backend sampling is an error under TP, not a silent downgrade
@@ -1817,9 +1940,13 @@ private:
 
             // TODO: speculative decoding requires multiple samples per batch - not supported yet
             backend_sampling &= !(slot.spec && task.params.speculative.n_max > 0);
+            backend_sampling &= !(slot.spec_escalate && task.params.spec_escalate.enabled);
 
             // TODO: getting post/pre sampling logits is not yet supported with backend sampling
             backend_sampling &= !need_logits;
+
+            // think-branch-penalty is a CPU sampler
+            backend_sampling &= !(sampling.think_branch_penalty > 0.0f);
 
             // TODO: tmp until backend sampling is fully implemented
             if (backend_sampling) {
@@ -1832,6 +1959,8 @@ private:
         } else {
             slot.smpl.reset();
         }
+
+        slot.spec_escalate_active = (slot.spec_escalate != nullptr && task.params.spec_escalate.enabled && task.need_sampling() && !mctx);
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
@@ -2665,6 +2794,159 @@ private:
                     res->scale      = task.load_lora_scale;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_SPEC_VERIFY_TREE:
+                {
+                    if (training_mode.load()) {
+                        send_error(task, "server is in training mode", ERROR_TYPE_UNAVAILABLE);
+                        break;
+                    }
+                    if (!ctx || !model || !vocab) {
+                        send_error(task, "model is not loaded", ERROR_TYPE_UNAVAILABLE);
+                        break;
+                    }
+                    if (mctx != nullptr) {
+                        send_error(task, "spec/verify-tree is not supported in multimodal mode", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
+                    llama_spec_tree tree;
+                    std::string tree_err;
+                    if (!server_spec_tree_from_arrays(
+                                task.spec_verify.tree_tokens,
+                                task.spec_verify.tree_parents,
+                                tree,
+                                tree_err)) {
+                        send_error(task, tree_err, ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+                    bool tokens_valid = true;
+                    for (int32_t tok : task.spec_verify.prefix_tokens) {
+                        if (tok < 0 || tok >= n_vocab) {
+                            tokens_valid = false;
+                            break;
+                        }
+                    }
+                    if (tokens_valid) {
+                        for (int32_t tok : task.spec_verify.tree_tokens) {
+                            if (tok < 0 || tok >= n_vocab) {
+                                tokens_valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!tokens_valid) {
+                        send_error(task, "token id out of vocabulary range", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    // Select an idle slot with the longest cached prefix match to avoid re-prefilling prompt KV
+                    server_slot * best_slot = nullptr;
+                    int32_t       best_lcp  = -1;
+                    for (auto & s : slots) {
+                        if (s.is_processing()) {
+                            continue;
+                        }
+                        int32_t lcp = 0;
+                        if (!s.prompt.tokens.has_mtmd && s.prompt.tokens.pos_base == 0) {
+                            const auto & cached = s.prompt.tokens.get_text_tokens();
+                            const size_t lim = std::min(cached.size(), task.spec_verify.prefix_tokens.size());
+                            while ((size_t) lcp < lim && (int32_t) cached[(size_t) lcp] == task.spec_verify.prefix_tokens[(size_t) lcp]) {
+                                ++lcp;
+                            }
+                        }
+                        if (best_slot == nullptr || lcp > best_lcp) {
+                            best_slot = &s;
+                            best_lcp  = lcp;
+                        }
+                    }
+
+                    if (best_slot == nullptr) {
+                        SRV_DBG("no idle slot for spec/verify-tree, deferring task id = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    const int32_t n_past   = (int32_t) task.spec_verify.prefix_tokens.size();
+                    const int32_t n_needed = n_past + tree.max_node_depth() + 1;
+                    if (n_needed > best_slot->n_ctx) {
+                        send_error(task.id, "prefix + speculative tree exceeds slot context size",
+                                   ERROR_TYPE_EXCEED_CONTEXT_SIZE, n_needed, best_slot->n_ctx);
+                        break;
+                    }
+
+                    // Sync prefix KV cache on `best_slot` incrementally from `best_lcp`
+                    llama_memory_t mem = llama_get_memory(ctx);
+                    common_set_adapter_lora(ctx, params_base.lora_adapters);
+                    llama_set_embeddings(ctx, false);
+
+                    if (best_lcp <= 0 || best_slot->prompt.tokens.has_mtmd || best_slot->prompt.tokens.pos_base != 0) {
+                        llama_memory_seq_rm(mem, best_slot->id, -1, -1);
+                        best_slot->prompt.clear();
+                        best_slot->prompt.tokens.pos_base = 0;
+                        best_lcp = 0;
+                    } else {
+                        llama_memory_seq_rm(mem, best_slot->id, (llama_pos) best_lcp, -1);
+                        best_slot->prompt.tokens.keep_first((size_t) best_lcp);
+                        best_slot->prompt.checkpoints.clear();
+                    }
+
+                    bool prefill_ok = true;
+                    const int32_t n_batch_max = std::max<int32_t>(1, (int32_t) llama_n_batch(ctx));
+                    for (int32_t pos = best_lcp; pos < n_past; ) {
+                        const int32_t chunk = std::min<int32_t>(n_batch_max, n_past - pos);
+                        llama_batch pbatch = llama_batch_init(chunk, 0, 1);
+                        for (int32_t j = 0; j < chunk; ++j) {
+                            const llama_token tok = (llama_token) task.spec_verify.prefix_tokens[(size_t) (pos + j)];
+                            common_batch_add(pbatch, tok, (llama_pos) (pos + j), { best_slot->id }, false);
+                            best_slot->prompt.tokens.push_back(tok);
+                        }
+                        const int ret = llama_decode(ctx, pbatch);
+                        llama_batch_free(pbatch);
+                        if (ret != 0) {
+                            prefill_ok = false;
+                            break;
+                        }
+                        pos += chunk;
+                    }
+
+                    if (!prefill_ok) {
+                        best_slot->prompt_clear(true);
+                        send_error(task, "failed to prefill prefix tokens for spec/verify-tree", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
+                    // Gather available seq_ids from idle slots with empty prompts for single-batch multi-seq tree eval
+                    std::vector<llama_seq_id> avail_seqs = { best_slot->id };
+                    for (auto & s : slots) {
+                        if (s.id != best_slot->id && !s.is_processing() && s.prompt.tokens.empty()) {
+                            avail_seqs.push_back(s.id);
+                        }
+                    }
+
+                    std::vector<float> logits;
+                    server_spec_tree_eval_state eval_state;
+                    const bool eval_ok = server_spec_eval_tree_on_context(
+                            ctx, tree, n_past, avail_seqs, n_vocab, logits, &eval_state);
+
+                    // Always discard tree nodes >= n_past so `best_slot` retains clean prefix `[0 .. n_past - 1]`
+                    server_spec_discard_tree_on_context(ctx, n_past, best_slot->id, eval_state);
+
+                    if (!eval_ok) {
+                        send_error(task, "batched speculative tree evaluation failed", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
+                    const server_spec_verify_tree_response vresp =
+                            server_spec_pack_verify_logits(logits.data(), tree.n_nodes(), n_vocab, task.spec_verify.top_k);
+
+                    auto res = std::make_unique<server_task_result_spec_verify_tree>();
+                    res->id      = task.id;
+                    res->id_slot = best_slot->id;
+                    res->payload = server_spec_verify_tree_response_to_json(vresp);
+                    queue_results.send(std::move(res));
+                } break;
         }
     }
 
@@ -2859,6 +3141,12 @@ private:
                     slot.prompt.tokens.insert(new_tokens);
                 }
 
+                if (slot.spec_escalate_active && slot.spec_escalate) {
+                    slot.spec_escalate->on_context_shift(
+                            slot.prompt.tokens.get_text_tokens(),
+                            /*draft_kv_already_shifted=*/ slot.spec_escalate->is_remote_verifier());
+                }
+
                 slot.truncated = true;
             }
         }
@@ -2873,6 +3161,111 @@ private:
             return params_base.special ||
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
+
+        // Cross-precision speculative escalation step (--spec-escalate):
+        // Each active slot runs one batched draft-tree + lossless verify + KV commit/rollback round
+        // (either local dual-context `ctx_dft` + `ctx`, or remote HTTP verifier + local `ctx` as drafter).
+        bool ran_spec_escalate = false;
+        for (auto & slot : slots) {
+            if (slot.state != SLOT_STATE_GENERATING || !slot.spec_escalate_active || !slot.spec_escalate) {
+                continue;
+            }
+
+            ran_spec_escalate = true;
+
+            common_set_adapter_lora(ctx, slot.lora);
+            llama_set_embeddings(ctx, false);
+
+            if (!slot.spec_escalate->is_remote_verifier()) {
+                std::vector<llama_seq_id> avail_seqs = { slot.id };
+                for (auto & other : slots) {
+                    if (other.id != slot.id && !other.is_processing() && other.prompt.tokens.empty()) {
+                        avail_seqs.push_back(other.id);
+                    }
+                }
+                slot.spec_escalate->set_avail_verify_seqs(avail_seqs);
+            }
+
+            int32_t max_tokens_step = slot.n_ctx - slot.prompt.n_tokens() - 2;
+            if (slot.has_budget(params_base) && slot.n_remaining > 0) {
+                max_tokens_step = std::min<int32_t>(max_tokens_step, slot.n_remaining);
+            }
+            if (max_tokens_step <= 0) {
+                slot.stop = STOP_TYPE_LIMIT;
+                slot.has_next_token = false;
+                slot.print_timings();
+                send_final_response(slot);
+                metrics.on_prediction(slot);
+                slot.release();
+                continue;
+            }
+
+            const int32_t eos_tok = slot.task->params.sampling.ignore_eos
+                    ? -1
+                    : (int32_t) llama_vocab_eos(vocab);
+
+            const int32_t n_past_before = slot.prompt.n_tokens();
+            const llama_token anchor_tok = slot.sampled;
+
+            llama_spec_step_result sres = slot.spec_escalate->step(anchor_tok, max_tokens_step, eos_tok);
+            metrics.on_decoded(slots);
+
+            if (!sres.ok || sres.verify.accepted_tokens.empty()) {
+                const std::string err_msg = slot.spec_escalate->last_error().empty()
+                        ? "speculative escalation step failed"
+                        : ("speculative escalation failed: " + slot.spec_escalate->last_error());
+                SLT_ERR(slot, "%s\n", err_msg.c_str());
+                send_error(slot, err_msg, ERROR_TYPE_SERVER);
+                slot.prompt_clear(true);
+                slot.release();
+                continue;
+            }
+
+            const int32_t evaluated = (sres.draft_depth_used > 0)
+                    ? std::min<int32_t>(sres.draft_depth_used, sres.verify.n_draft_accepted + 1)
+                    : 0;
+            slot.n_draft_total    += evaluated;
+            slot.n_draft_accepted += sres.verify.n_draft_accepted;
+
+            // Commit `[anchor_tok, accepted_tokens[0 .. M-2]]` into slot.prompt.tokens to match KV cache
+            slot.prompt.tokens.push_back(anchor_tok);
+            for (size_t j = 0; j + 1 < sres.verify.accepted_tokens.size(); ++j) {
+                slot.prompt.tokens.push_back((llama_token) sres.verify.accepted_tokens[j]);
+            }
+            slot.sampled = (llama_token) sres.verify.accepted_tokens.back();
+
+            const int64_t t_current = ggml_time_us();
+            if (slot.t_start_generation == 0) {
+                slot.t_start_generation = t_current;
+                slot.t_prompt_processing = std::max<int64_t>(1, slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
+                metrics.on_prompt_eval(slot);
+            }
+            slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
+
+            for (size_t j = 0; j < sres.verify.accepted_tokens.size(); ++j) {
+                const llama_token tok = (llama_token) sres.verify.accepted_tokens[j];
+                common_sampler_accept(slot.smpl.get(), tok, true);
+                slot.n_decoded += 1;
+
+                completion_token_output result;
+                result.tok          = tok;
+                result.text_to_send = common_token_to_piece(ctx, result.tok, accept_special_token(slot, result.tok));
+                result.prob         = 1.0f;
+
+                if (!process_token(result, slot)) {
+                    const int32_t keep_len = n_past_before + 1 + (int32_t) j;
+                    if (slot.prompt.n_tokens() > keep_len) {
+                        slot.prompt.tokens.keep_first((size_t) keep_len);
+                        slot.spec_escalate->truncate_after_stop(keep_len);
+                    }
+                    slot.print_timings();
+                    send_final_response(slot);
+                    metrics.on_prediction(slot);
+                    slot.release();
+                    break;
+                }
+            }
+        }
 
         // deepseek4 multi-sequence: speculation only while few slots generate (a draft row is worth less than another sequence's row, design 2.5)
         bool dsv4_spec_off = false;
@@ -2890,7 +3283,7 @@ private:
 
         // first, add sampled tokens from any ongoing sequences
         for (auto & slot : slots) {
-            if (slot.state != SLOT_STATE_GENERATING) {
+            if (slot.state != SLOT_STATE_GENERATING || slot.spec_escalate_active) {
                 continue;
             }
 
@@ -3696,7 +4089,9 @@ private:
         }
 
         if (batch.n_tokens == 0) {
-            SRV_WRN("%s", "no tokens to decode\n");
+            if (!ran_spec_escalate) {
+                SRV_WRN("%s", "no tokens to decode\n");
+            }
         }
 
         int32_t i_next = 0;
@@ -3843,7 +4238,54 @@ private:
                     // prompt evaluated for next-token prediction
                     slot.state = SLOT_STATE_GENERATING;
 
-                    if (slot.can_speculate()) {
+                    if (slot.spec_escalate_active && slot.spec_escalate) {
+                        const float    eff_temp = (slot.task->params.sampling.temp > 0.0f) ? slot.task->params.sampling.temp : 0.0f;
+                        const uint64_t eff_seed = (slot.task->params.sampling.seed == LLAMA_DEFAULT_SEED)
+                                ? (uint64_t) std::random_device{}()
+                                : (uint64_t) slot.task->params.sampling.seed;
+
+                        if (slot.spec_escalate->is_remote_verifier() && slot.prompt.n_tokens() >= 1) {
+                            // Remote verifier mode: roll back the last prompt token on local draft `ctx`
+                            // so even token 0 is verified losslessly against the remote high-precision verifier.
+                            const int32_t P = slot.prompt.n_tokens();
+                            const llama_token first_anchor = slot.prompt.tokens[P - 1];
+                            llama_memory_seq_rm(llama_get_memory(ctx), slot.id, P - 1, -1);
+                            slot.prompt.tokens.keep_first((size_t) (P - 1));
+                            slot.sampled = first_anchor;
+                            slot.i_batch = -1;
+
+                            const int64_t t_current = ggml_time_us();
+                            slot.t_start_generation = t_current;
+                            slot.t_prompt_processing = std::max<int64_t>(1, t_current - slot.t_start_process_prompt) / 1e3;
+                            metrics.on_prompt_eval(slot);
+
+                            if (!slot.spec_escalate->begin_sequence(
+                                        slot.prompt.tokens.get_text_tokens(),
+                                        eff_temp,
+                                        eff_seed,
+                                        /*draft_kv_already_synced=*/ true,
+                                        { slot.id })) {
+                                SLT_ERR(slot, "spec_escalate begin_sequence failed: %s\n",
+                                        slot.spec_escalate->last_error().c_str());
+                                send_error(slot, "speculative escalation initialization failed", ERROR_TYPE_SERVER);
+                                slot.release();
+                            }
+                            continue;
+                        } else {
+                            // Local dual-context mode: main `ctx` is the verifier, so token 0 sampled below
+                            // is exact verifier output; sync `ctx_draft` to prompt prefix `[0 .. P-1]`.
+                            if (!slot.spec_escalate->begin_sequence(
+                                        slot.prompt.tokens.get_text_tokens(),
+                                        eff_temp,
+                                        eff_seed,
+                                        /*draft_kv_already_synced=*/ false,
+                                        { slot.id })) {
+                                SLT_WRN(slot, "spec_escalate draft prefix sync failed (%s); falling back to standard decoding\n",
+                                        slot.spec_escalate->last_error().c_str());
+                                slot.spec_escalate_active = false;
+                            }
+                        }
+                    } else if (slot.can_speculate()) {
                         common_speculative_begin(slot.spec, slot.prompt.tokens.get_text_tokens());
                     }
                 } else if (slot.state != SLOT_STATE_GENERATING) {
@@ -5350,6 +5792,42 @@ void server_routes::init_routes() {
         }
 
         res->ok(json{{"success", true}});
+        return res;
+    };
+
+    this->post_spec_verify_tree = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+
+        server_spec_verify_tree_request vreq;
+        std::string err;
+        if (!server_spec_verify_tree_request_from_json(body, vreq, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SPEC_VERIFY_TREE);
+            task.id = rd.get_new_id();
+            task.spec_verify.prefix_tokens = std::move(vreq.prefix_tokens);
+            task.spec_verify.tree_tokens   = std::move(vreq.tree_tokens);
+            task.spec_verify.tree_parents  = std::move(vreq.tree_parents);
+            task.spec_verify.top_k         = vreq.top_k;
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        res->ok(result->to_json());
         return res;
     };
 }

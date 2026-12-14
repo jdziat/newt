@@ -194,6 +194,12 @@ extern "C" {
         LLAMA_FLASH_ATTN_TYPE_ENABLED  = 1,
     };
 
+    enum llama_loop_kv_mode {
+        LLAMA_LOOP_KV_MODE_NONE          = 0,
+        LLAMA_LOOP_KV_MODE_RESIDUAL_2BIT = 1,
+        LLAMA_LOOP_KV_MODE_LOOP_VQ       = 2,
+    };
+
     LLAMA_API const char * llama_flash_attn_type_name(enum llama_flash_attn_type flash_attn_type);
 
     enum llama_split_mode {
@@ -351,6 +357,15 @@ extern "C" {
         // Expert parallelism (training only, see docs/expert-parallel-training.md): NULL = off. Points at an ep_model_config (src/llama-ep.h); only read while the
         // model loads. The routed expert stacks of this rank are loaded, every other tensor is replicated. Mutually exclusive with `tp`.
         void * ep;
+
+        // DynaExq async FP8/F16 hot-expert promotion (dynaexq_budget_gb <= 0.0 = off):
+        // Keeps all experts resident at 1-bit/low-bit in VRAM while asynchronously promoting hot + Super Experts
+        // from pinned Host-RAM (loaded from dynaexq_hp_gguf_path) into spare VRAM on a background CUDA stream.
+        double       dynaexq_budget_gb;     // VRAM hot-cache budget in GiB (<= 0.0 = disabled)
+        const char * dynaexq_hp_gguf_path;  // donor GGUF (F16/BF16/Q8_0/Q4_K) for host-RAM high-precision experts
+        int32_t      dynaexq_hp_dtype;      // 0 = FP8_E4M3 (default), 3 = F16
+        int32_t      dynaexq_promote_top_k; // max uncached experts enqueued per token/layer (default 4)
+        float        dynaexq_ewma_alpha;    // EWMA routing heat alpha (default 0.05)
     };
 
     struct llama_sampler_seq_config {
@@ -430,6 +445,9 @@ extern "C" {
         // (appended after n_spec_rollback like it: callers get the struct from llama_context_default_params() of the library they link,
         // which returns the full size by value; mixing a header and a library of different versions is not supported, as for every field added so far)
         bool tp_split_ubatch;
+        // cross-loop KV cache compression mode for looped architectures (enum llama_loop_kv_mode:
+        // 0 = NONE (default), 1 = RESIDUAL_2BIT, 2 = LOOP_VQ). Appended at end to preserve ABI offsets.
+        int32_t loop_kv_mode;
     };
 
     // model quantization parameters
@@ -591,6 +609,12 @@ extern "C" {
 
     LLAMA_API int32_t llama_model_n_ctx_train(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd     (const struct llama_model * model);
+
+    // Query aggregate DynaExq telemetry for a loaded model as JSON. Returns false if DynaExq is disabled.
+    LLAMA_API bool llama_model_dynaexq_stats_json(
+            const struct llama_model * model,
+            char                          * buf,
+            size_t                          buf_size);
     LLAMA_API int32_t llama_model_n_embd_inp (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer    (const struct llama_model * model);
@@ -1915,10 +1939,11 @@ extern "C" {
         // low precision trainable parameters (docs/training-optimizers.md). Zero = the defaults: F32 parameters only, no master copy.
         enum ggml_opt_master_weights master_weights; // BF16 / F16 parameters: NONE = stochastic rounding, FP32 = an F32 master copy (+4 B/param)
         uint32_t sr_seed;                            // seed of the stochastic rounding RNG (identical on every data parallel rank)
-        int32_t  q8_block;                           // adamw8bit quantisation block (0 = 256)
+        int32_t  q8_block;                           // adamw8bit / adamw4bit quantisation block (0 = 256)
         bool     train_low_precision;                // also mark BF16 / F16 tensors accepted by param_filter as trainable (the LoRA adapter dtype is set at creation)
         bool     round_nearest;                      // BF16 / F16 without master: round to nearest instead of stochastically (comparison only)
-        bool     cautious;                           // Cautious sign-alignment update mask (arXiv 2411.16085): mask = (u*g > 0), rescaled by 1/mean(mask)
+        int32_t  resqadam_rank;                      // ResQAdam principal subspace rank r (1..1024; 0 = 32)
+        bool     cautious;                           // Cautious sign-alignment update mask (arXiv:2411.16085)
     };
 
     // llama_opt_init throws std::runtime_error for a model / configuration it cannot train (today: arch deepseek4 outside its LoRA-only single-process

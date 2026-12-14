@@ -62,11 +62,18 @@ void ggml_compute_forward_dsv4_idx_score(const struct ggml_compute_params * para
 void ggml_compute_forward_dsv4_topk(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_littlebit_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_littlebit_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_littlebit_unpack(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tequila_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tequila_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_sparse_csr_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_sparse_csr_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_super_expert_route(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_nestquant_e8_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_nestquant_e8_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_flute_lut_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_flute_lut_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_qtip_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_qtip_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsa_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_mhc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_mhc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -135,6 +142,8 @@ void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params,
 void ggml_compute_forward_custom(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_cross_entropy_loss(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_cross_entropy_loss_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_topk_tail_kl(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_topk_tail_kl_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_cross_entropy_loss_chunked(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_cross_entropy_loss_chunked_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 size_t ggml_ce_chunked_work_size(int nth, int64_t T);   // work buffer bytes of the chunked cross-entropy ops, T = tokens
@@ -145,6 +154,7 @@ void ggml_compute_forward_mul_mat(const struct ggml_compute_params * params, str
 size_t ggml_opt_step_ex_work_floats(int rule, const int64_t ne[4], int block);   // work buffer of the matrix rules (floats)
 void ggml_compute_forward_opt_step_ex(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_opt_step_sgd(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_dynaexq_override_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 #ifdef __cplusplus
 }
 #endif

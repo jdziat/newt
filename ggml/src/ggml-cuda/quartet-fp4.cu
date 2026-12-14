@@ -1,0 +1,1259 @@
+#include "quartet-fp4.cuh"
+#include "blaslt.cuh"
+#include "common.cuh"
+#include "mma.cuh"
+#include "../ggml-mxfp4-eden.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <utility>
+
+using namespace ggml_cuda_mma;
+
+namespace {
+
+// ============================================================================
+// Device Math Helpers: E2M1 RTN, UE4M3 Stochastic Rounding, E8M0 Stochastic Rounding
+// ============================================================================
+
+// Round-to-nearest E2M1 encoder returning both the exact E2M1 value and its 4-bit nibble.
+static __device__ __forceinline__ float quartet_e2m1_rtn_encode(float v, uint8_t & nib) {
+    const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    const float   a    = fabsf(v);
+    uint8_t idx;
+    float   q;
+    if      (a < 0.25f) { idx = 0u; q = 0.0f; }
+    else if (a < 0.75f) { idx = 1u; q = 0.5f; }
+    else if (a < 1.25f) { idx = 2u; q = 1.0f; }
+    else if (a < 1.75f) { idx = 3u; q = 1.5f; }
+    else if (a < 2.50f) { idx = 4u; q = 2.0f; }
+    else if (a < 3.50f) { idx = 5u; q = 3.0f; }
+    else if (a < 5.00f) { idx = 6u; q = 4.0f; }
+    else                { idx = 7u; q = 6.0f; }
+    nib = (idx == 0u) ? 0u : (uint8_t) (sign | idx);
+    return sign ? -q : q;
+}
+
+// Unbiased stochastic rounding of a positive FP32 scale onto NVIDIA FP8 UE4M3 (E4M3FN unsigned).
+// Returns 7-bit code in [0x00, 0x7E] (values [0.0, 448.0]; NEVER emits 0x7F NaN).
+// E[UE4M3(code)] == scale exactly for all scale in [0.0, 448.0].
+static __device__ __forceinline__ uint8_t quartet_sr_ue4m3_code(float scale, float u01) {
+    if (!(scale > 0.0f) || !isfinite(scale)) {
+        return 0u;
+    }
+    if (scale >= 448.0f) {
+        return 0x7Eu;
+    }
+    if (scale < 0.015625f) {
+        // Subnormal UE4M3 grid: m * 2^-9, m in 0..7 (rounding up to m==8 gives 0x08 = 0.015625f).
+        const float scaled = scale * 512.0f;
+        const int   idx    = (int) floorf(scaled);
+        const float frac   = scaled - (float) idx;
+        int         q      = idx + (u01 < frac ? 1 : 0);
+        if (q < 0) q = 0;
+        if (q > 8) q = 8;
+        return (uint8_t) q;
+    }
+
+    int         e      = 0;
+    const float m      = frexpf(scale, &e); // scale = m * 2^e, m in [0.5, 1.0)
+    const float scaled = (2.0f * m - 1.0f) * 8.0f; // in [0, 8)
+    const int   idx    = (int) floorf(scaled);
+    const float frac   = scaled - (float) idx;
+    int         q_idx  = idx + (u01 < frac ? 1 : 0);
+    int         e4     = (e - 1) + 7; // biased E4M3 exponent (1..15)
+    if (q_idx >= 8) {
+        q_idx = 0;
+        ++e4;
+    }
+    uint32_t code = ((uint32_t) e4 << 3) | (uint32_t) q_idx;
+    if (code > 0x7Eu) {
+        code = 0x7Eu;
+    }
+    return (uint8_t) code;
+}
+
+// OCP MXFP4 deterministic ceiling E8M0 scale: smallest power of two >= s0 so E2M1 never clips.
+// Matches ggml-mxfp4-eden.h (B=32 MXFP4): exact power-of-2 block scale in hardware UE8M0,
+// paired with row-level FP32 MS-EDEN radial correction in the GEMM epilogue.
+static __device__ __forceinline__ uint8_t quartet_ceil_e8m0_code(float s0) {
+    if (!(s0 > 0.0f) || !isfinite(s0)) {
+        return 0u;
+    }
+    int         e   = 0;
+    const float m   = frexpf(s0, &e); // s0 = m * 2^e, m in [0.5, 1.0)
+    const int   exp = (m > 0.5f) ? e : (e - 1);
+    int biased = exp + 127;
+    if (biased < 0)   biased = 0;
+    if (biased > 254) biased = 254;
+    return (uint8_t) biased;
+}
+
+// ============================================================================
+// Tensor-Level Amax Reduction (Zero Host Sync for 2-Level NVFP4 Scaling)
+// ============================================================================
+
+// Target tensor-level max block scale: 256.0f (gives 1.75x headroom below 448.0f for MS-EDEN
+// radial projection and >14 octaves of normal UE4M3 range below peak).
+static constexpr float QUARTET_NVFP4_AMAX_TARGET = 6.0f * 256.0f;
+
+static __global__ void quartet_reduce_amax_kernel(const float * __restrict__ x,
+                                                  int64_t n,
+                                                  float * __restrict__ d_amax_out) {
+    __shared__ float smem[8];
+
+    float local_max = 0.0f;
+    const int64_t tid    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+
+    for (int64_t i = tid; i < n; i += stride) {
+        const float v = x[i];
+        if (isfinite(v)) {
+            local_max = fmaxf(local_max, fabsf(v));
+        }
+    }
+
+    local_max = warp_reduce_max<WARP_SIZE>(local_max);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        smem[warp] = local_max;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float val = (lane < (int) (blockDim.x >> 5)) ? smem[lane] : 0.0f;
+        val = warp_reduce_max<WARP_SIZE>(val);
+        if (lane == 0 && val > 0.0f) {
+            // IEEE-754 non-negative finite floats have strictly monotonic integer bit representation.
+            atomicMax(reinterpret_cast<int *>(d_amax_out), __float_as_int(val));
+        }
+    }
+}
+
+// ============================================================================
+// Online Quartet II MS-EDEN Quantizers (NVFP4 B=16 UE4M3 & MXFP4 B=32 E8M0)
+// ============================================================================
+
+// Quantizes logical matrix [rows, K] (if !TRANSPOSE, src is [rows, K]; if TRANSPOSE, src is [K, rows])
+// into packed E2M1 + UE4M3 microscales for mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.
+//   out_q  : [rows, K_pad / 8]  of uint32_t (8 sequential E2M1 nibbles per uint32)
+//   out_sc : [rows, K_pad / 64] of uint32_t (4 UE4M3 scale bytes per uint32)
+// Shared Hadamard sign s_b depends ONLY on (seed, sub_global) so Q^T Q = I cancels across A and B.
+// MS-EDEN stochastic rounding draw u01 depends on (seed, r, sub_global, sr_stream) so A and B are independent.
+template <bool TRANSPOSE>
+static __global__ void quartet_quantize_nvfp4_kernel(
+        const float * __restrict__ src,
+        uint32_t * __restrict__    out_q,
+        uint32_t * __restrict__    out_sc,
+        const float * __restrict__ d_amax,
+        int                        rows,
+        int                        K,
+        int                        K_pad,
+        uint32_t                   seed,
+        uint32_t                   sr_stream,
+        int                        use_hadamard) {
+    const int r = blockIdx.y * blockDim.y + threadIdx.y;
+    if (r >= rows) {
+        return;
+    }
+
+    const int k_blk64 = blockIdx.x;
+    const int lane    = threadIdx.x;     // 0..31
+    const int half_id = lane >> 4;       // 0 or 1 (two 16-element sub-blocks in parallel)
+    const int lane16  = lane & 15;       // 0..15
+
+    const float amax_tensor = d_amax ? *d_amax : 0.0f;
+    const float g           = (amax_tensor > 1e-30f) ? (QUARTET_NVFP4_AMAX_TARGET / amax_tensor) : 1.0f;
+
+    const int64_t n_sub16_per_row = K_pad >> 4;
+    uint8_t scales[4];
+
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const int sub        = 2 * b + half_id;     // 0..3 within 64-element block
+        const int sub_global = k_blk64 * 4 + sub;   // global 16-element block along K
+        const int k          = k_blk64 * 64 + sub * 16 + lane16;
+
+        float v = 0.0f;
+        if (k < K) {
+            const float raw = TRANSPOSE ? src[(int64_t) k * rows + r] : src[(int64_t) r * K + k];
+            if (isfinite(raw)) {
+                v = raw * g;
+            }
+        }
+
+        if (use_hadamard) {
+            const uint32_t signs = ggml_mxfp4_rand32(seed, (uint64_t) sub_global, 0u);
+            v = ((signs >> lane16) & 1u) ? v : -v;
+#pragma unroll
+            for (int delta = 1; delta < 16; delta <<= 1) {
+                const float peer = __shfl_xor_sync(0xFFFFFFFF, v, delta, 16);
+                v = ((lane16 & delta) == 0) ? (v + peer) : (peer - v);
+            }
+            v *= 0.25f; // 1 / sqrt(16)
+        }
+
+        // Half-warp amax reduction (16 elements per sub-block).
+        float amax = fabsf(v);
+#pragma unroll
+        for (int mask = 8; mask > 0; mask >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, 16));
+        }
+
+        uint8_t nib     = 0u;
+        uint8_t sc_code = 0u;
+        if (amax > 1e-30f) {
+            const float s0     = amax * (1.0f / 6.0f);
+            const float inv_s0 = 1.0f / s0;
+            const float qi     = quartet_e2m1_rtn_encode(v * inv_s0, nib);
+
+            // Quartet II MS-EDEN radial projection: s_eden = s0 * (u^T u) / (u^T (s0 * q))
+            // Use the active half-warp mask so a zero sibling half-warp never violates CUDA shuffle mask semantics.
+            const unsigned half_mask = (half_id == 0) ? 0x0000FFFFu : 0xFFFF0000u;
+            float u2 = v * v;
+            float uq = v * (s0 * qi);
+#pragma unroll
+            for (int mask = 8; mask > 0; mask >>= 1) {
+                u2 += __shfl_xor_sync(half_mask, u2, mask, 16);
+                uq += __shfl_xor_sync(half_mask, uq, mask, 16);
+            }
+
+            const float    s_eden      = (uq > 1e-30f) ? (s0 * (u2 / uq)) : s0;
+            const uint64_t sr_block_id = (uint64_t) r * (uint64_t) n_sub16_per_row + (uint64_t) sub_global;
+            const float    u01         = ggml_mxfp4_u01(seed, sr_block_id, sr_stream);
+            sc_code                    = quartet_sr_ue4m3_code(s_eden, u01);
+        }
+
+        // Pack 8 consecutive E2M1 nibbles into 1 uint32 via 3 warp shuffles.
+        uint32_t packed = ((uint32_t) nib) << ((lane & 7) * 4);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 1, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 2, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 4, 8);
+        if ((lane & 7) == 0) {
+            const int q_idx = b * 4 + (lane >> 3); // 0..7
+            out_q[(int64_t) r * (K_pad >> 3) + (int64_t) k_blk64 * 8 + q_idx] = packed;
+        }
+
+        scales[2 * b + 0] = sc_code;
+        scales[2 * b + 1] = (uint8_t) __shfl_sync(0xFFFFFFFF, (int) sc_code, 16, WARP_SIZE);
+    }
+
+    if (lane == 0) {
+        out_sc[(int64_t) r * (K_pad >> 6) + k_blk64] =
+            ((uint32_t) scales[0])       |
+            ((uint32_t) scales[1] <<  8) |
+            ((uint32_t) scales[2] << 16) |
+            ((uint32_t) scales[3] << 24);
+    }
+}
+
+// Quantizes logical matrix [rows, K] into packed E2M1 + exact E8M0 microscales (B=32) for
+// mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.
+//   out_q  : [rows, K_pad / 8]  of uint32_t (8 sequential E2M1 nibbles per uint32)
+//   out_sc : [rows, K_pad / 64] of uint32_t (2 E8M0 scale bytes in low 16 bits per uint32)
+//   d_eden : optional [rows] float2 accumulating per-row (u^T u, u^T q_deq) for Quartet II epilogue MS-EDEN scale.
+template <bool TRANSPOSE>
+static __global__ void quartet_quantize_mxfp4_kernel(
+        const float * __restrict__ src,
+        uint32_t * __restrict__    out_q,
+        uint32_t * __restrict__    out_sc,
+        float2 * __restrict__      d_eden,
+        int                        rows,
+        int                        K,
+        int                        K_pad,
+        uint32_t                   seed,
+        int                        use_hadamard) {
+    const int r = blockIdx.y * blockDim.y + threadIdx.y;
+    if (r >= rows) {
+        return;
+    }
+
+    const int k_blk64 = blockIdx.x;
+    const int lane    = threadIdx.x; // 0..31 (one 32-element block per warp iteration)
+    uint8_t   scales[2];
+    float     u2_64 = 0.0f;
+    float     uq_64 = 0.0f;
+
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const int sub_global = k_blk64 * 2 + b;
+        const int k          = k_blk64 * 64 + b * 32 + lane;
+
+        float v = 0.0f;
+        if (k < K) {
+            const float raw = TRANSPOSE ? src[(int64_t) k * rows + r] : src[(int64_t) r * K + k];
+            if (isfinite(raw)) {
+                v = raw;
+            }
+        }
+
+        if (use_hadamard) {
+            const uint32_t signs = ggml_mxfp4_rand32(seed, (uint64_t) sub_global, 0u);
+            v = ((signs >> lane) & 1u) ? v : -v;
+#pragma unroll
+            for (int delta = 1; delta < 32; delta <<= 1) {
+                const float peer = __shfl_xor_sync(0xFFFFFFFF, v, delta, 32);
+                v = ((lane & delta) == 0) ? (v + peer) : (peer - v);
+            }
+            v *= 0.17677669529663689f; // 1 / sqrt(32)
+        }
+
+        float amax = fabsf(v);
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, 32));
+        }
+
+        uint8_t nib     = 0u;
+        uint8_t sc_code = 0u;
+        if (amax > 1e-30f) {
+            // Exact OCP MXFP4 E8M0 block scale (smallest power of 2 >= amax / 6.0, zero clipping).
+            sc_code            = quartet_ceil_e8m0_code(amax * (1.0f / 6.0f));
+            const float s_e8m0 = ggml_cuda_e8m0_to_fp32(sc_code);
+            const float inv_s  = (sc_code == 0u) ? 0.0f : (1.0f / s_e8m0);
+            const float qi     = quartet_e2m1_rtn_encode(v * inv_s, nib);
+
+            if (d_eden != nullptr) {
+                float u2 = v * v;
+                float uq = v * (s_e8m0 * qi);
+#pragma unroll
+                for (int mask = 16; mask > 0; mask >>= 1) {
+                    u2 += __shfl_xor_sync(0xFFFFFFFF, u2, mask, 32);
+                    uq += __shfl_xor_sync(0xFFFFFFFF, uq, mask, 32);
+                }
+                u2_64 += u2;
+                uq_64 += uq;
+            }
+        }
+
+        uint32_t packed = ((uint32_t) nib) << ((lane & 7) * 4);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 1, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 2, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 4, 8);
+        if ((lane & 7) == 0) {
+            const int q_idx = b * 4 + (lane >> 3);
+            out_q[(int64_t) r * (K_pad >> 3) + (int64_t) k_blk64 * 8 + q_idx] = packed;
+        }
+
+        scales[b] = sc_code;
+    }
+
+    if (lane == 0) {
+        out_sc[(int64_t) r * (K_pad >> 6) + k_blk64] =
+            ((uint32_t) scales[0]) | ((uint32_t) scales[1] << 8);
+        if (d_eden != nullptr) {
+            atomicAdd(&d_eden[r].x, u2_64);
+            atomicAdd(&d_eden[r].y, uq_64);
+        }
+    }
+}
+
+// ============================================================================
+// Blackwell sm_120+ Native Hardware FP4 GEMM (Double-Buffered 128x128x128)
+// ============================================================================
+
+static constexpr int Q_BM            = 128;
+static constexpr int Q_BN            = 128;
+#ifdef BLACKWELL_MMA_AVAILABLE
+static constexpr int Q_BK            = 128; // 2 * 64 FP4 elements per K-tile
+static constexpr int Q_SMEM_Q_STRIDE = 20;  // 16 int32 data + 4 int32 pad (20 % 8 == 4, 80B aligned to 16B)
+static constexpr int Q_SMEM_S_STRIDE = 2;   // 2 uint32 scales per 128-element K-tile
+
+static __device__ __forceinline__ void quartet_load_stage(
+        const uint32_t * __restrict__ A_q,
+        const uint32_t * __restrict__ A_sc,
+        const uint32_t * __restrict__ B_q,
+        const uint32_t * __restrict__ B_sc,
+        int * __restrict__            As_q,
+        int * __restrict__            Bs_q,
+        uint32_t * __restrict__       As_s,
+        uint32_t * __restrict__       Bs_s,
+        int                           M,
+        int                           N,
+        int                           k_stride_q,
+        int                           k_stride_s,
+        int                           m_block,
+        int                           n_block,
+        int                           k_tile,
+        int                           tid) {
+    const int k_q = k_tile >> 3; // in uint32 units (multiple of 16)
+    const int k_s = k_tile >> 6; // in uint32 scale units (multiple of 2)
+
+    // Load 128 x 64B (= 512 int4) of A_q and B_q across 256 threads (2 int4 loads per thread).
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = p * 256 + tid;
+        const int row = idx >> 2; // 0..127
+        const int c4  = idx & 3;  // 0..3 (in int4 units)
+
+        int4 va = make_int4(0, 0, 0, 0);
+        if (m_block + row < M) {
+            va = *reinterpret_cast<const int4 *>(A_q + (int64_t) (m_block + row) * k_stride_q + k_q + c4 * 4);
+        }
+        *reinterpret_cast<int4 *>(As_q + row * Q_SMEM_Q_STRIDE + c4 * 4) = va;
+
+        int4 vb = make_int4(0, 0, 0, 0);
+        if (n_block + row < N) {
+            vb = *reinterpret_cast<const int4 *>(B_q + (int64_t) (n_block + row) * k_stride_q + k_q + c4 * 4);
+        }
+        *reinterpret_cast<int4 *>(Bs_q + row * Q_SMEM_Q_STRIDE + c4 * 4) = vb;
+    }
+
+    // Load 128 x 2 uint32 = 256 scale words across 256 threads (1 load per thread).
+    const int s_row = tid >> 1; // 0..127
+    const int s_ks  = tid & 1;  // 0..1
+    As_s[s_row * Q_SMEM_S_STRIDE + s_ks] =
+        (m_block + s_row < M) ? A_sc[(int64_t) (m_block + s_row) * k_stride_s + k_s + s_ks] : 0u;
+    Bs_s[s_row * Q_SMEM_S_STRIDE + s_ks] =
+        (n_block + s_row < N) ? B_sc[(int64_t) (n_block + s_row) * k_stride_s + k_s + s_ks] : 0u;
+}
+#endif // BLACKWELL_MMA_AVAILABLE
+
+template <bool IS_NVFP4>
+__launch_bounds__(256, 2)
+static __global__ void quartet_fp4_gemm_blackwell_kernel(
+        const uint32_t * __restrict__ A_q,
+        const uint32_t * __restrict__ A_sc,
+        const uint32_t * __restrict__ B_q,
+        const uint32_t * __restrict__ B_sc,
+        float * __restrict__          C,
+        const float * __restrict__    d_amax_A,
+        const float * __restrict__    d_amax_B,
+        int                           M,
+        int                           N,
+        int                           K_pad) {
+#ifdef BLACKWELL_MMA_AVAILABLE
+    // Double-buffered static shared memory: 2 * (10240 + 10240 + 1024 + 1024) = 45056 B (44 KiB <= 48 KiB default).
+    __shared__ __align__(16) int      As_q[2][Q_BM * Q_SMEM_Q_STRIDE];
+    __shared__ __align__(16) int      Bs_q[2][Q_BN * Q_SMEM_Q_STRIDE];
+    __shared__ __align__(16) uint32_t As_s[2][Q_BM * Q_SMEM_S_STRIDE];
+    __shared__ __align__(16) uint32_t Bs_s[2][Q_BN * Q_SMEM_S_STRIDE];
+
+    const int lane    = threadIdx.x; // 0..31
+    const int warp_id = threadIdx.y; // 0..7
+    const int tid     = warp_id * 32 + lane;
+
+    const int m_block = blockIdx.y * Q_BM;
+    const int n_block = blockIdx.x * Q_BN;
+
+    // 4 x 2 warp tiling over 128 x 128 CTA output => 32 x 64 per warp (2x8 m16n8k64 atoms).
+    const int m_warp = (warp_id >> 1) * 32;
+    const int n_warp = (warp_id & 1) * 64;
+
+    const int tidx_a = (lane >> 2) + ((lane & 1) << 3); // row 0..7 on lane%4==0, row 8..15 on lane%4==1
+    const int tidx_b = (lane >> 2);                     // col 0..7 on lane%4==0
+
+    const int k_stride_q = K_pad >> 3;
+    const int k_stride_s = K_pad >> 6;
+    const int n_tiles    = K_pad / Q_BK;
+
+    tile<16, 8, float> acc[2][8]; // zero-initialized by default constructor
+
+    if (n_tiles > 0) {
+        quartet_load_stage(
+            A_q, A_sc, B_q, B_sc,
+            As_q[0], Bs_q[0], As_s[0], Bs_s[0],
+            M, N, k_stride_q, k_stride_s, m_block, n_block, 0, tid);
+        __syncthreads();
+    }
+
+    for (int t = 0; t < n_tiles; ++t) {
+        const int cur = t & 1;
+        const int nxt = cur ^ 1;
+
+        if (t + 1 < n_tiles) {
+            quartet_load_stage(
+                A_q, A_sc, B_q, B_sc,
+                As_q[nxt], Bs_q[nxt], As_s[nxt], Bs_s[nxt],
+                M, N, k_stride_q, k_stride_s, m_block, n_block, (t + 1) * Q_BK, tid);
+        }
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            tile<16, 8, int> A_frag[2];
+            uint32_t         a_sc[2];
+
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                load_ldmatrix(
+                    A_frag[mi],
+                    As_q[cur] + (m_warp + mi * 16) * Q_SMEM_Q_STRIDE + ks * 8,
+                    Q_SMEM_Q_STRIDE);
+                a_sc[mi] = As_s[cur][(m_warp + mi * 16 + tidx_a) * Q_SMEM_S_STRIDE + ks];
+            }
+
+#pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+                tile<8, 8, int> B_frag;
+                load_generic(
+                    B_frag,
+                    Bs_q[cur] + (n_warp + ni * 8) * Q_SMEM_Q_STRIDE + ks * 8,
+                    Q_SMEM_Q_STRIDE);
+                const uint32_t b_sc = Bs_s[cur][(n_warp + ni * 8 + tidx_b) * Q_SMEM_S_STRIDE + ks];
+
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    if constexpr (IS_NVFP4) {
+                        mma_block_scaled_nvfp4(acc[mi][ni], A_frag[mi], B_frag, a_sc[mi], b_sc);
+                    } else {
+                        mma_block_scaled(acc[mi][ni], A_frag[mi], B_frag, a_sc[mi], b_sc);
+                    }
+                }
+            }
+        }
+
+        __syncthreads();
+    }
+
+    // Apply epilogue scale:
+    //   - NVFP4: inverse of 2-level tensor amax scaling (d_amax_A[0], d_amax_B[0])
+    //   - MXFP4: Quartet II per-row FP32 MS-EDEN radial scale (d_eden_A[r].x / d_eden_A[r].y) * (d_eden_B[c].x / d_eden_B[c].y)
+    float out_scale = 1.0f;
+    float ca[2][2]  = { { 1.0f, 1.0f }, { 1.0f, 1.0f } };
+    if constexpr (IS_NVFP4) {
+        if (d_amax_A != nullptr && d_amax_B != nullptr) {
+            const float amax_a = *d_amax_A;
+            const float amax_b = *d_amax_B;
+            constexpr float inv_target = 1.0f / QUARTET_NVFP4_AMAX_TARGET;
+            const float inv_ga = (amax_a > 1e-30f) ? (amax_a * inv_target) : 1.0f;
+            const float inv_gb = (amax_b > 1e-30f) ? (amax_b * inv_target) : 1.0f;
+            out_scale = inv_ga * inv_gb;
+        }
+    } else {
+        if (d_amax_A != nullptr) {
+            const float2 * eden_A = reinterpret_cast<const float2 *>(d_amax_A);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int rh = 0; rh < 2; ++rh) {
+                    const int r = m_block + m_warp + mi * 16 + rh * 8 + (lane >> 2);
+                    if (r < M) {
+                        const float2 e = eden_A[r];
+                        ca[mi][rh] = (e.y > 1e-30f) ? (e.x / e.y) : 1.0f;
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        float cb[2] = { 1.0f, 1.0f };
+        if constexpr (!IS_NVFP4) {
+            if (d_amax_B != nullptr) {
+                const float2 * eden_B = reinterpret_cast<const float2 *>(d_amax_B);
+#pragma unroll
+                for (int ch = 0; ch < 2; ++ch) {
+                    const int c = n_block + n_warp + ni * 8 + (lane & 3) * 2 + ch;
+                    if (c < N) {
+                        const float2 e = eden_B[c];
+                        cb[ch] = (e.y > 1e-30f) ? (e.x / e.y) : 1.0f;
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int r = m_block + m_warp + mi * 16 + tile<16, 8, float>::get_i(l);
+                const int c = n_block + n_warp + ni * 8  + tile<16, 8, float>::get_j(l);
+                if (r < M && c < N) {
+                    const float s = IS_NVFP4 ? out_scale : (ca[mi][l >> 1] * cb[l & 1]);
+                    C[(int64_t) r * N + c] = acc[mi][ni].x[l] * s;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(A_q, A_sc, B_q, B_sc, C, d_amax_A, d_amax_B, M, N, K_pad);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// ============================================================================
+// Software E2M1 FMA Fallback GEMM (Compiles & Passes on All < sm_120 GPUs)
+// ============================================================================
+
+template <bool IS_NVFP4>
+static __global__ void quartet_fp4_gemm_fallback_kernel(
+        const uint32_t * __restrict__ A_q,
+        const uint32_t * __restrict__ A_sc,
+        const uint32_t * __restrict__ B_q,
+        const uint32_t * __restrict__ B_sc,
+        float * __restrict__          C,
+        const float * __restrict__    d_amax_A,
+        const float * __restrict__    d_amax_B,
+        int                           M,
+        int                           N,
+        int                           K_pad) {
+    __shared__ uint32_t As_q[16][8];
+    __shared__ uint32_t Bs_q[16][8];
+    __shared__ uint32_t As_s[16];
+    __shared__ uint32_t Bs_s[16];
+
+    const int tx      = threadIdx.x; // 0..15 (col in tile)
+    const int ty      = threadIdx.y; // 0..15 (row in tile)
+    const int m_block = blockIdx.y * 16;
+    const int n_block = blockIdx.x * 16;
+    const int r       = m_block + ty;
+    const int c       = n_block + tx;
+
+    const int k_stride_q = K_pad >> 3;
+    const int k_stride_s = K_pad >> 6;
+    const int n_blk64    = K_pad >> 6;
+
+    float acc = 0.0f;
+
+    for (int kb = 0; kb < n_blk64; ++kb) {
+        if (tx < 8) {
+            As_q[ty][tx] = (m_block + ty < M) ? A_q[(int64_t) (m_block + ty) * k_stride_q + kb * 8 + tx] : 0u;
+            Bs_q[ty][tx] = (n_block + ty < N) ? B_q[(int64_t) (n_block + ty) * k_stride_q + kb * 8 + tx] : 0u;
+        }
+        if (tx == 0) {
+            As_s[ty] = (m_block + ty < M) ? A_sc[(int64_t) (m_block + ty) * k_stride_s + kb] : 0u;
+            Bs_s[ty] = (n_block + ty < N) ? B_sc[(int64_t) (n_block + ty) * k_stride_s + kb] : 0u;
+        }
+        __syncthreads();
+
+        if (r < M && c < N) {
+            const uint32_t sa_pack = As_s[ty];
+            const uint32_t sb_pack = Bs_s[tx];
+            if constexpr (IS_NVFP4) {
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const float sa = ggml_cuda_ue4m3_to_fp32((sa_pack >> (8 * sub)) & 0xFFu);
+                    const float sb = ggml_cuda_ue4m3_to_fp32((sb_pack >> (8 * sub)) & 0xFFu);
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 2; ++w) {
+                        const uint32_t qa = As_q[ty][sub * 2 + w];
+                        const uint32_t qb = Bs_q[tx][sub * 2 + w];
+#pragma unroll
+                        for (int p = 0; p < 8; ++p) {
+                            dot += kvalues_nvfp4[(qa >> (4 * p)) & 0xFu] * kvalues_nvfp4[(qb >> (4 * p)) & 0xFu];
+                        }
+                    }
+                    acc += (sa * sb) * dot;
+                }
+            } else {
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const float sa = ggml_cuda_e8m0_to_fp32((sa_pack >> (8 * sub)) & 0xFFu);
+                    const float sb = ggml_cuda_e8m0_to_fp32((sb_pack >> (8 * sub)) & 0xFFu);
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t qa = As_q[ty][sub * 4 + w];
+                        const uint32_t qb = Bs_q[tx][sub * 4 + w];
+#pragma unroll
+                        for (int p = 0; p < 8; ++p) {
+                            dot += kvalues_nvfp4[(qa >> (4 * p)) & 0xFu] * kvalues_nvfp4[(qb >> (4 * p)) & 0xFu];
+                        }
+                    }
+                    acc += (sa * sb) * dot;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (r < M && c < N) {
+        float out_scale = 1.0f;
+        if constexpr (IS_NVFP4) {
+            if (d_amax_A != nullptr && d_amax_B != nullptr) {
+                const float amax_a = *d_amax_A;
+                const float amax_b = *d_amax_B;
+                constexpr float inv_target = 1.0f / QUARTET_NVFP4_AMAX_TARGET;
+                const float inv_ga = (amax_a > 1e-30f) ? (amax_a * inv_target) : 1.0f;
+                const float inv_gb = (amax_b > 1e-30f) ? (amax_b * inv_target) : 1.0f;
+                out_scale = inv_ga * inv_gb;
+            }
+        } else {
+            if (d_amax_A != nullptr && d_amax_B != nullptr) {
+                const float2 ea = reinterpret_cast<const float2 *>(d_amax_A)[r];
+                const float2 eb = reinterpret_cast<const float2 *>(d_amax_B)[c];
+                const float  ca = (ea.y > 1e-30f) ? (ea.x / ea.y) : 1.0f;
+                const float  cb = (eb.y > 1e-30f) ? (eb.x / eb.y) : 1.0f;
+                out_scale = ca * cb;
+            }
+        }
+        C[(int64_t) r * N + c] = acc * out_scale;
+    }
+}
+
+// ============================================================================
+// Benchmark Initialization Kernels
+// ============================================================================
+
+static __global__ void quartet_bench_fill_f32_kernel(float * __restrict__ x, int64_t n, uint32_t seed) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    const float u = ggml_mxfp4_u01(seed, (uint64_t) idx, 0u);
+    x[idx] = (u - 0.5f) * 2.0f;
+}
+
+static __global__ void quartet_bench_f32_to_f16_kernel(const float * __restrict__ src, half * __restrict__ dst, int64_t n) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = __float2half(src[idx]);
+    }
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11000
+static __global__ void quartet_bench_f32_to_bf16_kernel(const float * __restrict__ src, nv_bfloat16 * __restrict__ dst, int64_t n) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = __float2bfloat16(src[idx]);
+    }
+}
+#endif
+
+// ============================================================================
+// Per-Device Cached Workspace & Core GEMM Driver
+// ============================================================================
+
+struct quartet_workspace {
+    void * ptr   = nullptr;
+    size_t bytes = 0;
+};
+
+static std::mutex g_ws_mutex;
+static std::map<std::pair<int, uintptr_t>, quartet_workspace> g_ws_map;
+
+static size_t align256(size_t n) {
+    return (n + 255u) & ~size_t(255u);
+}
+
+static void * quartet_get_workspace(int dev, cudaStream_t stream, size_t needed) {
+    std::lock_guard<std::mutex> lock(g_ws_mutex);
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
+    }
+    quartet_workspace & ws = g_ws_map[{dev, (uintptr_t) stream}];
+    if (needed > ws.bytes) {
+        if (ws.ptr != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(ws.ptr));
+            ws.ptr   = nullptr;
+            ws.bytes = 0;
+        }
+        const size_t alloc_bytes = std::max(needed, (size_t) (4 << 20));
+        CUDA_CHECK(cudaMalloc(&ws.ptr, alloc_bytes));
+        ws.bytes = alloc_bytes;
+    }
+    return ws.ptr;
+}
+
+static __global__ void quartet_nvfp4_compute_alpha_kernel(
+        const float * __restrict__ d_amax_A,
+        const float * __restrict__ d_amax_B,
+        float * __restrict__       d_alpha_out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const float amax_a = d_amax_A ? *d_amax_A : 0.0f;
+        const float amax_b = d_amax_B ? *d_amax_B : 0.0f;
+        constexpr float inv_target = 1.0f / QUARTET_NVFP4_AMAX_TARGET;
+        const float inv_ga = (amax_a > 1e-30f) ? (amax_a * inv_target) : 1.0f;
+        const float inv_gb = (amax_b > 1e-30f) ? (amax_b * inv_target) : 1.0f;
+        *d_alpha_out = inv_ga * inv_gb;
+    }
+}
+
+template <bool TRANS_A, bool TRANS_B>
+static int quartet_fp4_gemm_driver(
+        const float * A,
+        const float * B,
+        float *       C,
+        int           M,
+        int           N,
+        int           K,
+        uint32_t      seed,
+        uint32_t      sr_stream_a,
+        uint32_t      sr_stream_b,
+        int           use_hadamard,
+        int           format,
+        cudaStream_t  stream) {
+    if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0) {
+        return -1;
+    }
+
+    const int dev = ggml_cuda_get_device();
+    const int cc  = ggml_cuda_info().devices[dev].cc;
+    const bool is_nvfp4 = (format == GGML_QUARTET_FP4_NVFP4);
+
+    // Pad K up to a multiple of 128 so Blackwell 128-element K-tiles have zero partial-K tails.
+    const int K_pad = (K + 127) & ~127;
+
+    const bool try_blaslt_nvfp4 = is_nvfp4 &&
+                                  ggml_cuda_blaslt_is_enabled() &&
+                                  ggml_cuda_blaslt_nvfp4_is_available(dev) &&
+                                  M >= 32 && N >= 32 && K_pad >= 64;
+
+    const size_t bytes_aq     = align256((size_t) M * (size_t) (K_pad >> 3) * sizeof(uint32_t));
+    const size_t bytes_as     = align256((size_t) M * (size_t) (K_pad >> 6) * sizeof(uint32_t));
+    const size_t bytes_bq     = align256((size_t) N * (size_t) (K_pad >> 3) * sizeof(uint32_t));
+    const size_t bytes_bs     = align256((size_t) N * (size_t) (K_pad >> 6) * sizeof(uint32_t));
+    const size_t bytes_meta_a = is_nvfp4 ? align256(sizeof(float)) : align256((size_t) M * sizeof(float2));
+    const size_t bytes_meta_b = is_nvfp4 ? align256(sizeof(float)) : align256((size_t) N * sizeof(float2));
+    const size_t bytes_as_swz = try_blaslt_nvfp4 ? align256(ggml_cuda_blaslt_nvfp4_swizzled_scale_bytes(M, K_pad)) : 0;
+    const size_t bytes_bs_swz = try_blaslt_nvfp4 ? align256(ggml_cuda_blaslt_nvfp4_swizzled_scale_bytes(N, K_pad)) : 0;
+    const size_t bytes_alpha  = try_blaslt_nvfp4 ? align256(sizeof(float)) : 0;
+    const size_t total_ws     = bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a + bytes_meta_b +
+                                bytes_as_swz + bytes_bs_swz + bytes_alpha;
+
+    char * ws = reinterpret_cast<char *>(quartet_get_workspace(dev, stream, total_ws));
+    if (!ws) {
+        return -2;
+    }
+
+    uint32_t * A_q      = reinterpret_cast<uint32_t *>(ws);
+    uint32_t * A_sc     = reinterpret_cast<uint32_t *>(ws + bytes_aq);
+    uint32_t * B_q      = reinterpret_cast<uint32_t *>(ws + bytes_aq + bytes_as);
+    uint32_t * B_sc     = reinterpret_cast<uint32_t *>(ws + bytes_aq + bytes_as + bytes_bq);
+    float *    d_meta_A = reinterpret_cast<float    *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs);
+    float *    d_meta_B = reinterpret_cast<float    *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a);
+    uint8_t *  A_sc_swz = try_blaslt_nvfp4 ? reinterpret_cast<uint8_t *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a + bytes_meta_b) : nullptr;
+    uint8_t *  B_sc_swz = try_blaslt_nvfp4 ? reinterpret_cast<uint8_t *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a + bytes_meta_b + bytes_as_swz) : nullptr;
+    float *    d_alpha  = try_blaslt_nvfp4 ? reinterpret_cast<float   *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a + bytes_meta_b + bytes_as_swz + bytes_bs_swz) : nullptr;
+
+    CUDA_CHECK(cudaMemsetAsync(d_meta_A, 0, bytes_meta_a + bytes_meta_b, stream));
+
+    if (is_nvfp4) {
+        const int64_t nA    = (int64_t) M * K;
+        const int64_t nB    = (int64_t) N * K;
+        const int     blk_a = (int) std::min<int64_t>((nA + 255) / 256, 256);
+        const int     blk_b = (int) std::min<int64_t>((nB + 255) / 256, 256);
+        quartet_reduce_amax_kernel<<<blk_a, 256, 0, stream>>>(A, nA, d_meta_A);
+        quartet_reduce_amax_kernel<<<blk_b, 256, 0, stream>>>(B, nB, d_meta_B);
+    }
+
+    // Online Quartet II MS-EDEN quantization (with optional fused transpose).
+    {
+        const dim3 block_q(32, 8);
+        const dim3 grid_qa(K_pad >> 6, (M + 7) >> 3);
+        const dim3 grid_qb(K_pad >> 6, (N + 7) >> 3);
+
+        if (is_nvfp4) {
+            quartet_quantize_nvfp4_kernel<TRANS_A><<<grid_qa, block_q, 0, stream>>>(
+                A, A_q, A_sc, d_meta_A, M, K, K_pad, seed, sr_stream_a, use_hadamard);
+            quartet_quantize_nvfp4_kernel<TRANS_B><<<grid_qb, block_q, 0, stream>>>(
+                B, B_q, B_sc, d_meta_B, N, K, K_pad, seed, sr_stream_b, use_hadamard);
+        } else {
+            quartet_quantize_mxfp4_kernel<TRANS_A><<<grid_qa, block_q, 0, stream>>>(
+                A, A_q, A_sc, reinterpret_cast<float2 *>(d_meta_A), M, K, K_pad, seed, use_hadamard);
+            quartet_quantize_mxfp4_kernel<TRANS_B><<<grid_qb, block_q, 0, stream>>>(
+                B, B_q, B_sc, reinterpret_cast<float2 *>(d_meta_B), N, K, K_pad, seed, use_hadamard);
+        }
+    }
+
+    // Native Blackwell cuBLASLt NVFP4 Tensor-Core GEMM (CUDA 12.8+, sm_120+) when eligible,
+    // falling back to inline Blackwell PTX MMA or software E2M1 FMA otherwise.
+    bool blaslt_nvfp4_done = false;
+    if (try_blaslt_nvfp4) {
+        quartet_nvfp4_compute_alpha_kernel<<<1, 1, 0, stream>>>(d_meta_A, d_meta_B, d_alpha);
+        ggml_cuda_blaslt_nvfp4_swizzle_scales_128x4(
+            reinterpret_cast<const uint8_t *>(A_sc), A_sc_swz, M, K_pad, stream);
+        ggml_cuda_blaslt_nvfp4_swizzle_scales_128x4(
+            reinterpret_cast<const uint8_t *>(B_sc), B_sc_swz, N, K_pad, stream);
+
+        // Row-major C[M, N] = A[M, K_pad] @ B[N, K_pad]^T  <=>  Col-major D[N, M] = B^T @ A.
+        ggml_blaslt_gemm_params lp{};
+        lp.trans_a = true;
+        lp.trans_b = false;
+        lp.m       = N;
+        lp.n       = M;
+        lp.k       = K_pad;
+        lp.lda     = K_pad;
+        lp.ldb     = K_pad;
+        lp.ldc     = N;
+        lp.ldd     = N;
+        lp.dtype_a = GGML_BLASLT_DTYPE_NVFP4_E2M1;
+        lp.dtype_b = GGML_BLASLT_DTYPE_NVFP4_E2M1;
+        lp.dtype_c = GGML_BLASLT_DTYPE_F32;
+        lp.dtype_d = GGML_BLASLT_DTYPE_F32;
+        lp.compute = GGML_BLASLT_COMPUTE_32F;
+        lp.alpha   = 1.0f;
+        lp.beta    = 0.0f;
+        lp.d_alpha = d_alpha;
+        lp.A       = B_q;
+        lp.B       = A_q;
+        lp.C       = C;
+        lp.D       = C;
+        lp.scale_a = B_sc_swz;
+        lp.scale_b = A_sc_swz;
+        blaslt_nvfp4_done = ggml_cuda_blaslt_gemm(dev, lp, stream);
+    }
+
+    // Hardware FP4 GEMM on Blackwell sm_120+, software E2M1 FMA fallback otherwise.
+    if (!blaslt_nvfp4_done) {
+        if (blackwell_mma_available(cc)) {
+            const dim3 block_g(32, 8);
+            const dim3 grid_g((N + Q_BN - 1) / Q_BN, (M + Q_BM - 1) / Q_BM);
+            if (is_nvfp4) {
+                quartet_fp4_gemm_blackwell_kernel<true><<<grid_g, block_g, 0, stream>>>(
+                    A_q, A_sc, B_q, B_sc, C, d_meta_A, d_meta_B, M, N, K_pad);
+            } else {
+                quartet_fp4_gemm_blackwell_kernel<false><<<grid_g, block_g, 0, stream>>>(
+                    A_q, A_sc, B_q, B_sc, C, d_meta_A, d_meta_B, M, N, K_pad);
+            }
+        } else {
+            const dim3 block_g(16, 16);
+            const dim3 grid_g((N + 15) / 16, (M + 15) / 16);
+            if (is_nvfp4) {
+                quartet_fp4_gemm_fallback_kernel<true><<<grid_g, block_g, 0, stream>>>(
+                    A_q, A_sc, B_q, B_sc, C, d_meta_A, d_meta_B, M, N, K_pad);
+            } else {
+                quartet_fp4_gemm_fallback_kernel<false><<<grid_g, block_g, 0, stream>>>(
+                    A_q, A_sc, B_q, B_sc, C, d_meta_A, d_meta_B, M, N, K_pad);
+            }
+        }
+    }
+
+    CUDA_CHECK(cudaGetLastError());
+    return 0;
+}
+
+} // namespace
+
+// ============================================================================
+// Public C API
+// ============================================================================
+
+extern "C" {
+
+void ggml_cuda_quartet_fp4_workspace_free(void) {
+    std::lock_guard<std::mutex> lock(g_ws_mutex);
+    int synced_dev = -1;
+    for (auto & kv : g_ws_map) {
+        if (kv.second.ptr != nullptr) {
+            const int dev = kv.first.first;
+            ggml_cuda_set_device(dev);
+            if (dev != synced_dev) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                synced_dev = dev;
+            }
+            CUDA_CHECK(cudaFree(kv.second.ptr));
+            kv.second.ptr   = nullptr;
+            kv.second.bytes = 0;
+        }
+    }
+    g_ws_map.clear();
+}
+
+int ggml_cuda_quartet_fp4_has_blackwell_mma(void) {
+    const int dev = ggml_cuda_get_device();
+    const int cc  = ggml_cuda_info().devices[dev].cc;
+    return blackwell_mma_available(cc) ? 1 : 0;
+}
+
+int ggml_cuda_quartet_fp4_linear_fwd(
+        const float * X,
+        const float * W,
+        float *       Y,
+        int           M,
+        int           N,
+        int           K,
+        uint32_t      seed,
+        int           use_hadamard,
+        int           format,
+        void *        stream) {
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    // Forward: Y[M, N] = X[M, K] @ W[N, K]^T
+    return quartet_fp4_gemm_driver<false, false>(
+        X, W, Y, M, N, K, seed, /*sr_stream_a=*/1u, /*sr_stream_b=*/2u, use_hadamard, format, cu_stream);
+}
+
+int ggml_cuda_quartet_nvfp4_linear_fwd(
+        const float * X,
+        const float * W,
+        float *       Y,
+        int           M,
+        int           N,
+        int           K,
+        uint32_t      seed,
+        int           use_hadamard,
+        void *        stream) {
+    return ggml_cuda_quartet_fp4_linear_fwd(
+        X, W, Y, M, N, K, seed, use_hadamard, GGML_QUARTET_FP4_NVFP4, stream);
+}
+
+int ggml_cuda_quartet_fp4_linear_bwd(
+        const float * dY,
+        const float * X,
+        const float * W,
+        float *       dX,
+        float *       dW,
+        int           M,
+        int           N,
+        int           K,
+        uint32_t      seed,
+        int           use_hadamard,
+        int           format,
+        void *        stream) {
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    int rc = 0;
+
+    // dX[M, K] = dY[M, N] @ W[N, K] = dY[M, N] @ (W^T[K, N])^T
+    if (dX != nullptr) {
+        rc = quartet_fp4_gemm_driver<false, true>(
+            dY, W, dX, M, K, N,
+            seed ^ 0xA5A5A5A5u, /*sr_stream_a=*/3u, /*sr_stream_b=*/4u,
+            use_hadamard, format, cu_stream);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    // dW[N, K] = dY[M, N]^T @ X[M, K] = (dY^T[N, M]) @ (X^T[K, M])^T
+    if (dW != nullptr) {
+        rc = quartet_fp4_gemm_driver<true, true>(
+            dY, X, dW, N, K, M,
+            seed ^ 0x5A5A5A5Au, /*sr_stream_a=*/5u, /*sr_stream_b=*/6u,
+            use_hadamard, format, cu_stream);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    return 0;
+}
+
+int ggml_cuda_quartet_nvfp4_linear_bwd(
+        const float * dY,
+        const float * X,
+        const float * W,
+        float *       dX,
+        float *       dW,
+        int           M,
+        int           N,
+        int           K,
+        uint32_t      seed,
+        int           use_hadamard,
+        void *        stream) {
+    return ggml_cuda_quartet_fp4_linear_bwd(
+        dY, X, W, dX, dW, M, N, K, seed, use_hadamard, GGML_QUARTET_FP4_NVFP4, stream);
+}
+
+int ggml_cuda_quartet_nvfp4_benchmark(
+        int     M,
+        int     N,
+        int     K,
+        int     warmup,
+        int     iters,
+        int     format,
+        float * out_ms_fp4_gemm,
+        float * out_ms_fp4_e2e,
+        float * out_ms_fp16_cublas,
+        float * out_ms_bf16_cublas) {
+    if (M <= 0 || N <= 0 || K <= 0 || iters <= 0) {
+        return -1;
+    }
+    if (warmup < 0) {
+        warmup = 0;
+    }
+
+    const int  dev      = ggml_cuda_get_device();
+    const int  cc       = ggml_cuda_info().devices[dev].cc;
+    const bool is_nvfp4 = (format == GGML_QUARTET_FP4_NVFP4);
+    const int  K_pad    = (K + 127) & ~127;
+
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev_start));
+    CUDA_CHECK(cudaEventCreate(&ev_stop));
+
+    const int64_t nX = (int64_t) M * K;
+    const int64_t nW = (int64_t) N * K;
+    const int64_t nY = (int64_t) M * N;
+
+    float * d_X = nullptr;
+    float * d_W = nullptr;
+    float * d_Y = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_X, nX * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_W, nW * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_Y, nY * sizeof(float)));
+
+    quartet_bench_fill_f32_kernel<<<(int) ((nX + 255) / 256), 256, 0, stream>>>(d_X, nX, 1337u);
+    quartet_bench_fill_f32_kernel<<<(int) ((nW + 255) / 256), 256, 0, stream>>>(d_W, nW, 7331u);
+
+    // 1. End-to-end Quartet FP4 linear forward (online FWHT + MS-EDEN quantize + FP4 GEMM).
+    if (out_ms_fp4_e2e != nullptr) {
+        for (int i = 0; i < warmup; ++i) {
+            ggml_cuda_quartet_fp4_linear_fwd(d_X, d_W, d_Y, M, N, K, 42u + i, 1, format, stream);
+        }
+        CUDA_CHECK(cudaEventRecord(ev_start, stream));
+        for (int i = 0; i < iters; ++i) {
+            ggml_cuda_quartet_fp4_linear_fwd(d_X, d_W, d_Y, M, N, K, 100u + i, 1, format, stream);
+        }
+        CUDA_CHECK(cudaEventRecord(ev_stop, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        *out_ms_fp4_e2e = ms / (float) iters;
+    }
+
+    // 2. Pure pre-quantized FP4 Tensor Core GEMM (isolates Blackwell sm_120 FP4 MMA throughput).
+    if (out_ms_fp4_gemm != nullptr) {
+        uint32_t * A_q = nullptr, * A_sc = nullptr, * B_q = nullptr, * B_sc = nullptr;
+        CUDA_CHECK(cudaMalloc(&A_q,  (size_t) M * (K_pad >> 3) * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&A_sc, (size_t) M * (K_pad >> 6) * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&B_q,  (size_t) N * (K_pad >> 3) * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&B_sc, (size_t) N * (K_pad >> 6) * sizeof(uint32_t)));
+
+        const dim3 block_q(32, 8);
+        const dim3 grid_qa(K_pad >> 6, (M + 7) >> 3);
+        const dim3 grid_qb(K_pad >> 6, (N + 7) >> 3);
+        if (is_nvfp4) {
+            quartet_quantize_nvfp4_kernel<false><<<grid_qa, block_q, 0, stream>>>(
+                d_X, A_q, A_sc, nullptr, M, K, K_pad, 42u, 1u, 1);
+            quartet_quantize_nvfp4_kernel<false><<<grid_qb, block_q, 0, stream>>>(
+                d_W, B_q, B_sc, nullptr, N, K, K_pad, 42u, 2u, 1);
+        } else {
+            quartet_quantize_mxfp4_kernel<false><<<grid_qa, block_q, 0, stream>>>(
+                d_X, A_q, A_sc, nullptr, M, K, K_pad, 42u, 1);
+            quartet_quantize_mxfp4_kernel<false><<<grid_qb, block_q, 0, stream>>>(
+                d_W, B_q, B_sc, nullptr, N, K, K_pad, 42u, 1);
+        }
+
+        const bool use_bw = blackwell_mma_available(cc);
+        const dim3 block_g = use_bw ? dim3(32, 8) : dim3(16, 16);
+        const dim3 grid_g  = use_bw ? dim3((N + Q_BN - 1) / Q_BN, (M + Q_BM - 1) / Q_BM)
+                                    : dim3((N + 15) / 16, (M + 15) / 16);
+
+        auto launch_gemm = [&]() {
+            if (use_bw) {
+                if (is_nvfp4) {
+                    quartet_fp4_gemm_blackwell_kernel<true><<<grid_g, block_g, 0, stream>>>(
+                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, M, N, K_pad);
+                } else {
+                    quartet_fp4_gemm_blackwell_kernel<false><<<grid_g, block_g, 0, stream>>>(
+                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, M, N, K_pad);
+                }
+            } else {
+                if (is_nvfp4) {
+                    quartet_fp4_gemm_fallback_kernel<true><<<grid_g, block_g, 0, stream>>>(
+                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, M, N, K_pad);
+                } else {
+                    quartet_fp4_gemm_fallback_kernel<false><<<grid_g, block_g, 0, stream>>>(
+                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, M, N, K_pad);
+                }
+            }
+        };
+
+        for (int i = 0; i < warmup; ++i) {
+            launch_gemm();
+        }
+        CUDA_CHECK(cudaEventRecord(ev_start, stream));
+        for (int i = 0; i < iters; ++i) {
+            launch_gemm();
+        }
+        CUDA_CHECK(cudaEventRecord(ev_stop, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        *out_ms_fp4_gemm = ms / (float) iters;
+
+        CUDA_CHECK(cudaFree(A_q));
+        CUDA_CHECK(cudaFree(A_sc));
+        CUDA_CHECK(cudaFree(B_q));
+        CUDA_CHECK(cudaFree(B_sc));
+    }
+
+    // 3 & 4. FP16 and BF16 cuBLAS Tensor Core GEMM baselines for speedup comparison.
+    cublasHandle_t handle = nullptr;
+    if (out_ms_fp16_cublas != nullptr || out_ms_bf16_cublas != nullptr) {
+        CUBLAS_CHECK(cublasCreate(&handle));
+        CUBLAS_CHECK(cublasSetStream(handle, stream));
+    }
+
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+
+    if (out_ms_fp16_cublas != nullptr) {
+        half * d_X16 = nullptr, * d_W16 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_X16, nX * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_W16, nW * sizeof(half)));
+        quartet_bench_f32_to_f16_kernel<<<(int) ((nX + 255) / 256), 256, 0, stream>>>(d_X, d_X16, nX);
+        quartet_bench_f32_to_f16_kernel<<<(int) ((nW + 255) / 256), 256, 0, stream>>>(d_W, d_W16, nW);
+
+        // Row-major Y[M, N] = X[M, K] @ W[N, K]^T  <=>  Col-major Y^T[N, M] = W^T[K, N]^T @ X^T[K, M]
+        for (int i = 0; i < warmup; ++i) {
+            CUBLAS_CHECK(cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K,
+                &alpha, d_W16, CUDA_R_16F, K, d_X16, CUDA_R_16F, K,
+                &beta,  d_Y,   CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        CUDA_CHECK(cudaEventRecord(ev_start, stream));
+        for (int i = 0; i < iters; ++i) {
+            CUBLAS_CHECK(cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K,
+                &alpha, d_W16, CUDA_R_16F, K, d_X16, CUDA_R_16F, K,
+                &beta,  d_Y,   CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        CUDA_CHECK(cudaEventRecord(ev_stop, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        *out_ms_fp16_cublas = ms / (float) iters;
+
+        CUDA_CHECK(cudaFree(d_X16));
+        CUDA_CHECK(cudaFree(d_W16));
+    }
+
+    if (out_ms_bf16_cublas != nullptr) {
+        *out_ms_bf16_cublas = 0.0f;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11000
+        if (bf16_mma_hardware_available(cc)) {
+            nv_bfloat16 * d_Xb = nullptr, * d_Wb = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_Xb, nX * sizeof(nv_bfloat16)));
+            CUDA_CHECK(cudaMalloc(&d_Wb, nW * sizeof(nv_bfloat16)));
+            quartet_bench_f32_to_bf16_kernel<<<(int) ((nX + 255) / 256), 256, 0, stream>>>(d_X, d_Xb, nX);
+            quartet_bench_f32_to_bf16_kernel<<<(int) ((nW + 255) / 256), 256, 0, stream>>>(d_W, d_Wb, nW);
+
+            for (int i = 0; i < warmup; ++i) {
+                CUBLAS_CHECK(cublasGemmEx(
+                    handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K,
+                    &alpha, d_Wb, CUDA_R_16BF, K, d_Xb, CUDA_R_16BF, K,
+                    &beta,  d_Y,  CUDA_R_32F,  N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+            CUDA_CHECK(cudaEventRecord(ev_start, stream));
+            for (int i = 0; i < iters; ++i) {
+                CUBLAS_CHECK(cublasGemmEx(
+                    handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K,
+                    &alpha, d_Wb, CUDA_R_16BF, K, d_Xb, CUDA_R_16BF, K,
+                    &beta,  d_Y,  CUDA_R_32F,  N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+            CUDA_CHECK(cudaEventRecord(ev_stop, stream));
+            CUDA_CHECK(cudaEventSynchronize(ev_stop));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+            *out_ms_bf16_cublas = ms / (float) iters;
+
+            CUDA_CHECK(cudaFree(d_Xb));
+            CUDA_CHECK(cudaFree(d_Wb));
+        }
+#endif
+    }
+
+    if (handle != nullptr) {
+        CUBLAS_CHECK(cublasDestroy(handle));
+    }
+    CUDA_CHECK(cudaFree(d_X));
+    CUDA_CHECK(cudaFree(d_W));
+    CUDA_CHECK(cudaFree(d_Y));
+    CUDA_CHECK(cudaEventDestroy(ev_start));
+    CUDA_CHECK(cudaEventDestroy(ev_stop));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    return 0;
+}
+
+} // extern "C"

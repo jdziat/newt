@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <random>
 #include <string>
@@ -559,6 +560,242 @@ static void test_end_to_end_pipeline(ggml_backend_t be, const char * bname) {
     ggml_backend_free(cpu);
 }
 
+// =================================================================================================
+// [7] Phase 4 Native C++ lbqat: Top-K Tail KL (cache-teacher + zero-teacher train + finite-diff grad),
+//     BF16+SR latents with F32 scales + checkpoint/resume, official vs paper loss normalization,
+//     and Tier 2A --scales-only (packed 1-bit I8 signs + ggml_littlebit_unpack + export parity).
+// =================================================================================================
+static void test_phase4_native_lbqat(ggml_backend_t be, const char * bname) {
+    printf("[7] Phase 4 native lbqat: Top-K cache, BF16+SR latents, loss-norm, & Tier 2A scales-only (%s)\n", bname);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    std::vector<ggml_backend_t> bks = { be };
+    if (!ggml_backend_is_cpu(be)) bks.push_back(cpu);
+
+    // 7a. Top-K tail-preserving KL forward/backward exactness on backend `be`
+    {
+        const int64_t V = 20, T = 6, K = 5;
+        std::mt19937 rng(707);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> s_lg((size_t) (V * T)), t_lg((size_t) (V * T));
+        for (float & v : s_lg) v = nd(rng);
+        for (float & v : t_lg) v = nd(rng);
+
+        // Compute exact teacher top-K (both K=5 partial and K=V full)
+        auto build_topk = [&](int64_t kk, std::vector<int32_t> & idx, std::vector<float> & lpt) {
+            idx.resize((size_t) (kk * T));
+            lpt.resize((size_t) (kk * T));
+            std::vector<int32_t> ord((size_t) V);
+            for (int64_t t = 0; t < T; ++t) {
+                const float * z = t_lg.data() + (size_t) (t * V);
+                float mx = -INFINITY; for (int64_t j = 0; j < V; ++j) mx = std::max(mx, z[j]);
+                double se = 0.0; for (int64_t j = 0; j < V; ++j) se += std::exp((double) z[j] - (double) mx);
+                const double lse = (double) mx + std::log(se);
+                std::iota(ord.begin(), ord.end(), 0);
+                std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(), [&](int32_t a, int32_t b) { return z[a] > z[b]; });
+                for (int64_t k = 0; k < kk; ++k) {
+                    idx[(size_t) (t * kk + k)] = ord[(size_t) k];
+                    lpt[(size_t) (t * kk + k)] = (float) ((double) z[ord[(size_t) k]] - lse);
+                }
+            }
+        };
+
+        // 7a-i. K == V matches full-vocab KL, and exact match gives loss == 0
+        std::vector<int32_t> idx_full, idx_k;
+        std::vector<float> lpt_full, lpt_k;
+        build_topk(V, idx_full, lpt_full);
+        build_topk(K, idx_k, lpt_k);
+
+        auto eval_topk = [&](const std::vector<float> & sl, int64_t kk, const std::vector<int32_t> & idx, const std::vector<float> & lpt,
+                             float & loss_out, std::vector<float> & grad_out) {
+            ggml_context * ctx = ggml_init({ 4096 * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(2048, true) + 4096, nullptr, true });
+            ggml_tensor * ps = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, V, T);
+            ggml_tensor * pi = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kk, T); ggml_set_input(pi);
+            ggml_tensor * pl = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kk, T); ggml_set_input(pl);
+            ggml_tensor * lo = ggml_topk_tail_kl(ctx, ps, pi, pl);
+            ggml_set_param(ps); ggml_set_loss(lo); ggml_set_output(lo);
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 2048, true);
+            ggml_build_forward_expand(gf, lo);
+            ggml_cgraph * gb = ggml_graph_dup(ctx, gf, false);
+            ggml_build_backward_expand(ctx, gb, nullptr, GGML_TYPE_F32, nullptr);
+            ggml_tensor * gr = ggml_graph_get_grad(gb, ps);
+            ggml_set_output(gr);
+            ggml_backend_sched_t sched = ggml_backend_sched_new(bks.data(), nullptr, (int) bks.size(), 4096, false, true);
+            CHECK(ggml_backend_sched_alloc_graph(sched, gb), "[%s] topk alloc", bname);
+            ggml_graph_reset(gb);
+            ggml_backend_tensor_set(ps, sl.data(), 0, sl.size() * sizeof(float));
+            ggml_backend_tensor_set(pi, idx.data(), 0, idx.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(pl, lpt.data(), 0, lpt.size() * sizeof(float));
+            float one = 1.0f; ggml_backend_tensor_set(ggml_graph_get_grad(gb, lo), &one, 0, sizeof(float));
+            CHECK(ggml_backend_sched_graph_compute(sched, gb) == GGML_STATUS_SUCCESS, "[%s] topk compute", bname);
+            ggml_backend_tensor_get(lo, &loss_out, 0, sizeof(float));
+            grad_out.resize(sl.size());
+            ggml_backend_tensor_get(gr, grad_out.data(), 0, grad_out.size() * sizeof(float));
+            ggml_backend_sched_free(sched);
+            ggml_free(ctx);
+        };
+
+        float l_zero = 99.0f, l_full = 0.0f, l_k = 0.0f, l_ref_kl = 0.0f;
+        std::vector<float> g_zero, g_full, g_k, g_ref_kl;
+        eval_topk(t_lg, K, idx_k, lpt_k, l_zero, g_zero);
+        CHECK(std::fabs(l_zero) < 1e-5f, "[%s] topk_tail_kl exact match must be 0, got %.3g", bname, l_zero);
+
+        eval_topk(s_lg, V, idx_full, lpt_full, l_full, g_full);
+        {
+            ggml_context * ctx = ggml_init({ 4096 * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(2048, true) + 4096, nullptr, true });
+            ggml_tensor * ps = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, V, T);
+            ggml_tensor * pt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, V, T); ggml_set_input(pt);
+            ggml_tensor * lo = llama_lb_divergence(ctx, ps, pt, LB_LOSS_KL);
+            run_fwd_bwd(be, ctx, ps, lo, { { ps, s_lg }, { pt, t_lg } }, l_ref_kl, g_ref_kl);
+            ggml_free(ctx);
+        }
+        CHECK(std::fabs(l_full - l_ref_kl) < 1e-4f, "[%s] K==V topk_tail_kl (%.5f) != full KL (%.5f)", bname, l_full, l_ref_kl);
+
+        // 7a-ii. Finite-difference gradient check for K=5 (exercises BOTH top-K and tail gradient branches!)
+        eval_topk(s_lg, K, idx_k, lpt_k, l_k, g_k);
+        CHECK(l_k > 0.0f && std::isfinite(l_k), "[%s] K=5 topk_tail_kl invalid %.4g", bname, l_k);
+        const float eps = 1e-3f;
+        double max_fd_err = 0.0;
+        for (int probe : { 0, 3, 7, 15, 21, 59, 119 }) {
+            std::vector<float> sp = s_lg, sm = s_lg, dummy_g;
+            sp[(size_t) probe] += eps; sm[(size_t) probe] -= eps;
+            float lp = 0.0f, lm = 0.0f;
+            eval_topk(sp, K, idx_k, lpt_k, lp, dummy_g);
+            eval_topk(sm, K, idx_k, lpt_k, lm, dummy_g);
+            const double fd = ((double) lp - (double) lm) / (2.0 * eps);
+            max_fd_err = std::max(max_fd_err, std::fabs(fd - (double) g_k[(size_t) probe]));
+        }
+        CHECK(max_fd_err < 2e-3, "[%s] K=5 topk_tail_kl_back finite-diff mismatch %.3g", bname, max_fd_err);
+        printf("  [%s] topk_tail_kl: match=%.2g K==V_err=%.2g fd_grad_err=%.2g OK\n",
+               bname, std::fabs(l_zero), std::fabs(l_full - l_ref_kl), max_fd_err);
+    }
+
+    // 7b. End-to-end model tests: cache-teacher -> offline Top-K train, BF16+SR latents + resume, official vs paper norm, & Tier 2A scales-only
+    const std::string dense_path = std::string("/tmp/lbqat_p4_dense_") + bname + ".gguf";
+    const std::string lat_path   = std::string("/tmp/lbqat_p4_lat_")   + bname + ".gguf";
+    const std::string cache_path = std::string("/tmp/lbqat_p4_topk_")  + bname + ".bin";
+    const std::string ckpt_dir   = std::string("/tmp/lbqat_p4_bf16_")  + bname;
+    const std::string exp_s_path = std::string("/tmp/lbqat_p4_scales_") + bname + ".gguf";
+    write_tiny_dense(dense_path.c_str(), 404);
+    auto mf = lbq_load_model(dense_path, be);
+    lbq_dense dense = lbq_bind_dense(mf->g, mf->ctx);
+
+    const int SEQ = 16;
+    std::vector<int32_t> ids(SEQ * 8);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) ((i * 5 + 1) % 32);
+
+    lbq_init_opts io;
+    io.bpw = 1.5; io.residual = true; io.seq = SEQ; io.quiet = true;
+    lbq_init_latents_gguf(dense, io, ids, lat_path, bks, true, false);
+
+    // 7b-i. cache-teacher -> student-only training with teacher == nullptr (zero teacher VRAM) + ce_weight=0.05
+    lbq_cfg cfg;
+    cfg.seq = SEQ; cfg.accum = 2; cfg.lam = 5.0f; cfg.softmax_attn = true;
+    lbq_cache_teacher(dense, cfg, ids, /*topk=*/8, /*max_seqs=*/0, cache_path, bks, /*quiet=*/true);
+
+    {
+        auto st_tk = lbq_load_student(lat_path, dense.hp, be);
+        lbq_train_opts to;
+        to.optimizer = "adamw"; to.steps = 10; to.lr = 2e-3f; to.matrix_lr = 2e-3f;
+        to.topk_cache = cache_path; to.ce_weight = 0.05f; to.seed = 7; to.quiet = true;
+        const auto rows = lbq_train(dense, /*teacher=*/nullptr, *st_tk, cfg, to, ids, ids, be, 2);
+        CHECK(rows.size() == 10 && rows.back().loss < rows.front().loss,
+              "[%s] offline topk-cache train did not reduce loss: %.4g -> %.4g", bname, rows.front().loss, rows.back().loss);
+        printf("  [%s] cache-teacher + zero-teacher topk_tail_kl+CE: loss %.4g -> %.4g OK\n", bname, rows.front().loss, rows.back().loss);
+    }
+
+    // 7b-ii. BF16+SR latents (scales stay F32) + checkpoint/resume bit-exactness
+    {
+        auto st_bf = lbq_load_student(lat_path, dense.hp, be, nullptr, nullptr, GGML_TYPE_BF16, /*scales_only=*/false);
+        CHECK(st_bf->latent_type == GGML_TYPE_BF16, "[%s] expected BF16 latent_type", bname);
+        CHECK(st_bf->path[0][0][0].u->type == GGML_TYPE_BF16 && st_bf->path[0][0][0].h->type == GGML_TYPE_F32,
+              "[%s] BF16 mode must store U/V as BF16 and scales as F32", bname);
+
+        // Full 6-step run vs 3+3 checkpoint resume
+        lbq_train_opts to;
+        to.optimizer = "adamw4bit"; to.q8_block = 32; to.cautious = true;
+        to.steps = 6; to.lr = 3e-3f; to.matrix_lr = 3e-3f; to.seed = 19; to.quiet = true;
+        to.topk_cache = cache_path; to.ce_weight = 0.05f;
+        const auto rows_full = lbq_train(dense, nullptr, *st_bf, cfg, to, ids, {}, be, 2);
+        CHECK(rows_full.back().loss < rows_full.front().loss,
+              "[%s] BF16+SR Cautious AdamW4bit did not reduce loss: %.4g -> %.4g", bname, rows_full.front().loss, rows_full.back().loss);
+
+        // Stop at step 3, save checkpoint, reload BF16 checkpoint, resume to step 6 -> bit-exact match
+        std::filesystem::create_directories(ckpt_dir);
+        auto st_a = lbq_load_student(lat_path, dense.hp, be, nullptr, nullptr, GGML_TYPE_BF16, false);
+        lbq_train_opts to1 = to; to1.stop_at = 3; to1.out_dir = ckpt_dir;
+        lbq_train(dense, nullptr, *st_a, cfg, to1, ids, {}, be, 2);
+        auto st_b = lbq_load_student(ckpt_dir + "/ckpt.gguf", dense.hp, be, nullptr, nullptr, GGML_TYPE_BF16, false);
+        lbq_train_opts to2 = to; to2.resume = ckpt_dir + "/ckpt.gguf";
+        lbq_train(dense, nullptr, *st_b, cfg, to2, ids, {}, be, 2);
+        double max_bf_diff = 0.0;
+        for (size_t i = 0; i < st_bf->params.size(); ++i) {
+            const auto va = lbq_tensor_f32(st_bf->params[i]);
+            const auto vb = lbq_tensor_f32(st_b->params[i]);
+            for (size_t j = 0; j < va.size(); ++j) max_bf_diff = std::max(max_bf_diff, std::fabs((double) va[j] - (double) vb[j]));
+        }
+        CHECK(max_bf_diff == 0.0, "[%s] BF16+SR checkpoint/resume diverged by %.3g", bname, max_bf_diff);
+        printf("  [%s] BF16+SR latents (Cautious AdamW4bit): loss %.4g -> %.4g, resume diff=%.2g OK\n",
+               bname, rows_full.front().loss, rows_full.back().loss, max_bf_diff);
+    }
+
+    // 7b-iii. Official vs paper loss normalization ratio check (kl_official == SEQ * kl_paper, mse_official == n_layer * mse_paper)
+    {
+        auto st_p = lbq_load_student(lat_path, dense.hp, be);
+        auto st_o = lbq_load_student(lat_path, dense.hp, be);
+        lbq_cfg cfg_p = cfg; cfg_p.loss_norm = LB_NORM_PAPER; cfg_p.accum = 1;
+        lbq_cfg cfg_o = cfg; cfg_o.loss_norm = LB_NORM_OFFICIAL; cfg_o.accum = 1;
+        lbq_train_opts to; to.steps = 1; to.lr = 1e-6f; to.seed = 3; to.quiet = true;
+        const auto rp = lbq_train(dense, dense, *st_p, cfg_p, to, ids, {}, be, 2);
+        const auto ro = lbq_train(dense, dense, *st_o, cfg_o, to, ids, {}, be, 2);
+        const double kl_ratio  = ro[0].kl  / std::max(rp[0].kl,  1e-12);
+        const double mse_ratio = ro[0].mse / std::max(rp[0].mse, 1e-12);
+        CHECK(std::fabs(kl_ratio  - (double) SEQ)            < 1e-2, "[%s] official/paper KL ratio %.4f != %d", bname, kl_ratio, SEQ);
+        CHECK(std::fabs(mse_ratio - (double) dense.hp.n_layer) < 1e-2, "[%s] official/paper MSE ratio %.4f != %lld", bname, mse_ratio, (long long) dense.hp.n_layer);
+        printf("  [%s] loss-normalization official/paper: KL=%.2fx (want %d), MSE=%.2fx (want %lld) OK\n",
+               bname, kl_ratio, SEQ, mse_ratio, (long long) dense.hp.n_layer);
+    }
+
+    // 7b-iv. Tier 2A --scales-only: packed 1-bit frozen I8 signs (ggml_littlebit_unpack) + F32 scale training + export
+    {
+        auto st_full = lbq_load_student(lat_path, dense.hp, be);
+        auto st_sc   = lbq_load_student(lat_path, dense.hp, be, nullptr, nullptr, GGML_TYPE_F32, /*scales_only=*/true);
+        CHECK(st_sc->scales_only && st_sc->path[0][0][0].u->type == GGML_TYPE_I8 && st_sc->path[0][0][0].v->type == GGML_TYPE_I8,
+              "[%s] scales-only must pack u/v to GGML_TYPE_I8", bname);
+        CHECK(st_sc->n_params() < st_full->n_params() / 4,
+              "[%s] scales-only params (%lld) should be a small fraction of full (%lld)",
+              bname, (long long) st_sc->n_params(), (long long) st_full->n_params());
+        // Initial eval perplexity with packed 1-bit signs must match F32 student exactly
+        const double ppl_full = lbq_eval_ppl(dense, st_full.get(), cfg, ids, 2, bks);
+        const double ppl_sc0  = lbq_eval_ppl(dense, st_sc.get(),   cfg, ids, 2, bks);
+        CHECK(std::fabs(ppl_full - ppl_sc0) / std::max(ppl_full, 1e-6) < 1e-4,
+              "[%s] scales-only initial ppl %.4f != full student %.4f", bname, ppl_sc0, ppl_full);
+
+        // Save initial packed signs to verify they stay bit-identical after training
+        std::vector<uint8_t> u0_before(ggml_nbytes(st_sc->frozen_signs[0]));
+        ggml_backend_tensor_get(st_sc->frozen_signs[0], u0_before.data(), 0, u0_before.size());
+
+        lbq_train_opts to;
+        to.optimizer = "adamw"; to.steps = 10; to.lr = 5e-3f; to.seed = 11; to.quiet = true;
+        to.topk_cache = cache_path; to.ce_weight = 0.05f; to.scales_only = true;
+        const auto rows_sc = lbq_train(dense, nullptr, *st_sc, cfg, to, ids, ids, be, 2);
+        CHECK(rows_sc.back().loss < rows_sc.front().loss,
+              "[%s] Tier 2A scales-only did not reduce loss: %.4g -> %.4g", bname, rows_sc.front().loss, rows_sc.back().loss);
+
+        std::vector<uint8_t> u0_after(u0_before.size());
+        ggml_backend_tensor_get(st_sc->frozen_signs[0], u0_after.data(), 0, u0_after.size());
+        CHECK(u0_before == u0_after, "[%s] scales-only mutated frozen packed sign bits", bname);
+
+        lbq_export(dense_path, *st_sc, dense.hp, exp_s_path);
+        const double ppl_sc1 = lbq_eval_ppl(dense, st_sc.get(), cfg, ids, 2, bks);
+        CHECK(std::isfinite(ppl_sc1) && ppl_sc1 > 1.0, "[%s] invalid scales-only ppl %.4g", bname, ppl_sc1);
+        printf("  [%s] Tier 2A scales-only (%lld vs %lld params): loss %.4g -> %.4g, init_ppl_diff=%.2g OK\n",
+               bname, (long long) st_sc->n_params(), (long long) st_full->n_params(),
+               rows_sc.front().loss, rows_sc.back().loss, std::fabs(ppl_full - ppl_sc0));
+    }
+
+    ggml_backend_free(cpu);
+}
+
 int main() {
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 0);
     ggml_backend_load_all();
@@ -586,6 +823,7 @@ int main() {
         test_gsq_quest_ste(be, bname.c_str());
         test_divergences_chunked_and_router(be, bname.c_str());
         test_end_to_end_pipeline(be, bname.c_str());
+        test_phase4_native_lbqat(be, bname.c_str());
     }
 
     for (auto & [be, _] : bes) ggml_backend_free(be);

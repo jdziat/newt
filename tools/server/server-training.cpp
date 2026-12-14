@@ -483,6 +483,8 @@ static json job_to_json(const training_job & job) {
         {"cautious",          job.config.cautious},
         {"master_weights",    job.config.master_weights},
         {"adapter_dtype",     job.config.adapter_dtype},
+        {"resqadam_rank",     job.config.resqadam_rank},
+        {"cautious",          job.config.cautious},
         {"validation_split",  job.config.val_split},
         {"weight_decay",      job.config.weight_decay},
         {"use_lora",          job.config.use_lora},
@@ -1228,7 +1230,11 @@ static void run_embedding_training(
         /*max_grad_norm   =*/ max_grad_norm,
         /*n_batch_attn    =*/ 0,
     };
-    lopt_params.cautious = config.cautious;
+    lopt_params.master_weights      = config.master_weights == "fp32" ? GGML_OPT_MASTER_FP32 : GGML_OPT_MASTER_NONE;
+    lopt_params.sr_seed             = config.sr_seed;
+    lopt_params.resqadam_rank       = config.resqadam_rank;
+    lopt_params.cautious            = config.cautious;
+    lopt_params.train_low_precision = config.adapter_dtype != "f32";
 
     struct llama_opt_embd_params embd_params = {
         /*temperature   =*/ config.temperature,
@@ -1837,10 +1843,12 @@ static void run_tp_training_job(std::shared_ptr<training_job> job, server_traini
         tj.lora_alpha    = c.lora_alpha;
         tj.epochs        = c.epochs;
         tj.stride        = c.stride;
-        tj.optimizer     = ggml_opt_optimizer_from_name(c.optimizer.c_str());
+        tj.optimizer     = common_opt_get_optimizer(c.optimizer.c_str());
         tj.cautious      = c.cautious;
         tj.master_weights = c.master_weights == "fp32" ? 1 : 0;
         tj.sr_seed       = c.sr_seed;
+        tj.resqadam_rank = c.resqadam_rank;
+        tj.cautious      = c.cautious;
         tj.adapter_dtype = c.adapter_dtype == "bf16" ? GGML_TYPE_BF16 : (c.adapter_dtype == "f16" ? GGML_TYPE_F16 : GGML_TYPE_F32);
         tj.lr0           = c.learning_rate;
         tj.lr_min        = c.lr_min;
@@ -1941,6 +1949,22 @@ std::string server_training_routes::status_to_string(training_job_status status)
     return "unknown";
 }
 
+static std::string validate_optimizer_config(const training_job_config & cfg) {
+    if (common_opt_get_optimizer(cfg.optimizer.c_str()) == GGML_OPT_OPTIMIZER_TYPE_COUNT) {
+        return "'optimizer' must be one of adamw, sgd, sgdm, lion, adafactor, adamw8bit, adamw4bit, lion8bit, lion4bit, adopt, apollo, dion, resqadam, meqmuon, normuon";
+    }
+    if (cfg.resqadam_rank != 0 && (cfg.resqadam_rank < 1 || cfg.resqadam_rank > 1024)) {
+        return "'resqadam_rank' must be 0 (default) or in [1, 1024]";
+    }
+    if (cfg.master_weights != "none" && cfg.master_weights != "fp32") {
+        return "'master_weights' must be 'none' or 'fp32'";
+    }
+    if (cfg.adapter_dtype != "f32" && cfg.adapter_dtype != "bf16" && cfg.adapter_dtype != "f16") {
+        return "'adapter_dtype' must be 'f32', 'bf16' or 'f16'";
+    }
+    return {};
+}
+
 server_training_routes::server_training_routes(common_params & params, server_context & ctx_server)
         : params(params), ctx_server(ctx_server) {
 
@@ -2021,6 +2045,8 @@ server_training_routes::server_training_routes(common_params & params, server_co
         config.master_weights  = hp.value("master_weights",        std::string("none"));
         config.adapter_dtype   = hp.value("adapter_dtype",         std::string("f32"));
         config.sr_seed         = hp.value("sr_seed",               0u);
+        config.resqadam_rank   = hp.value("resqadam_rank",         0);
+        config.cautious        = hp.value("cautious",              false);
         config.val_split       = hp.value("validation_split",      0.05f);
         config.stride          = hp.value("stride",                0);
 
@@ -2104,14 +2130,8 @@ server_training_routes::server_training_routes(common_params & params, server_co
         if (config.val_split < 0.0f || config.val_split >= 1.0f) {
             return make_error("'validation_split' must be in [0.0, 1.0)", 400);
         }
-        if (ggml_opt_optimizer_from_name(config.optimizer.c_str()) == GGML_OPT_OPTIMIZER_TYPE_COUNT) {
-            return make_error("'optimizer' must be one of adamw, sgd, sgdm, lion, adafactor, adamw8bit, adamw4bit, lion8bit, lion4bit", 400);
-        }
-        if (config.master_weights != "none" && config.master_weights != "fp32") {
-            return make_error("'master_weights' must be 'none' or 'fp32'", 400);
-        }
-        if (config.adapter_dtype != "f32" && config.adapter_dtype != "bf16" && config.adapter_dtype != "f16") {
-            return make_error("'adapter_dtype' must be 'f32', 'bf16' or 'f16'", 400);
+        if (const std::string opt_err = validate_optimizer_config(config); !opt_err.empty()) {
+            return make_error(opt_err, 400);
         }
         if (config.ubatch_size < 0) {
             return make_error("'ubatch_size' must be >= 0 (0 = auto)", 400);
@@ -2281,9 +2301,16 @@ server_training_routes::server_training_routes(common_params & params, server_co
                 llama_model * model = server_ctx_ptr->get_model();
                 if (model) {
                     const uint64_t n_params = llama_model_n_params(model);
-                    // parameter + gradient + optimizer state (F32 equivalents): sgd 0, lion / sgdm 1, adamw 2, adafactor ~0, adamw8bit ~0.5, adamw4bit ~0.27, lion8bit ~0.26, lion4bit ~0.13
+                    // parameter + gradient + optimizer state (F32 equivalents): sgd 0, apollo ~0.02, lion / sgdm / dion ~1, adamw / adopt 2, adafactor ~0, adamw8bit / resqadam ~0.53, adamw4bit ~0.27, lion8bit ~0.26, lion4bit ~0.13
                     const std::string & on = job->config.optimizer;
-                    const double tensors_per_param = on == "sgd" ? 2.0 : (on == "lion" || on == "sgdm") ? 3.0 : (on == "adafactor") ? 2.0 : (on == "lion4bit") ? 2.13 : (on == "lion8bit") ? 2.26 : (on == "adamw4bit") ? 2.27 : (on == "adamw8bit") ? 2.5 : 4.0;
+                    const double tensors_per_param = on == "sgd" ? 2.0
+                        : (on == "adafactor" || on == "apollo") ? 2.02
+                        : (on == "lion" || on == "sgdm" || on == "dion") ? 3.0
+                        : (on == "lion4bit") ? 2.13
+                        : (on == "lion8bit") ? 2.26
+                        : (on == "adamw4bit") ? 2.27
+                        : (on == "adamw8bit" || on == "resqadam") ? 2.53
+                        : 4.0;
                     const uint64_t training_bytes = n_params * tensors_per_param * sizeof(float);
                     const double training_gb = training_bytes / (1024.0 * 1024.0 * 1024.0);
 
@@ -2696,7 +2723,7 @@ server_training_routes::server_training_routes(common_params & params, server_co
                 lr.init();
 
                 // Determine optimizer type
-                enum ggml_opt_optimizer_type opt_type = ggml_opt_optimizer_from_name(job->config.optimizer.c_str());
+                enum ggml_opt_optimizer_type opt_type = common_opt_get_optimizer(job->config.optimizer.c_str());
 
                 // History must describe the effective window after server rounding.
                 job->config.context_length = (int)window_size;
@@ -2896,6 +2923,8 @@ server_training_routes::server_training_routes(common_params & params, server_co
                     };
                     lopt_params.master_weights      = job->config.master_weights == "fp32" ? GGML_OPT_MASTER_FP32 : GGML_OPT_MASTER_NONE;
                     lopt_params.sr_seed             = job->config.sr_seed;
+                    lopt_params.resqadam_rank       = job->config.resqadam_rank;
+                    lopt_params.cautious            = job->config.cautious;
                     lopt_params.train_low_precision = job->config.adapter_dtype != "f32";
                     lopt_params.cautious            = job->config.cautious;
 
@@ -4819,6 +4848,8 @@ server_training_routes::server_training_routes(common_params & params, server_co
         base_config.master_weights  = hp.value("master_weights",        std::string("none"));
         base_config.adapter_dtype   = hp.value("adapter_dtype",         std::string("f32"));
         base_config.sr_seed         = hp.value("sr_seed",               0u);
+        base_config.resqadam_rank   = hp.value("resqadam_rank",         0);
+        base_config.cautious        = hp.value("cautious",              false);
         base_config.val_split       = hp.value("validation_split",      0.05f);
         base_config.stride          = hp.value("stride",                0);
         base_config.save_path       = bp.value("save_path",            std::string());
@@ -4836,6 +4867,10 @@ server_training_routes::server_training_routes(common_params & params, server_co
         base_config.warmup_steps    = hp.value("warmup_steps",          0);
         base_config.early_stopping_patience = hp.value("early_stopping_patience", 0);
         base_config.max_grad_norm   = hp.value("max_grad_norm",         0.0f);
+
+        if (const std::string opt_err = validate_optimizer_config(base_config); !opt_err.empty()) {
+            return make_error(opt_err, 400);
+        }
 
         // Parse sweep_params — validate only allowed fields
         std::map<std::string, std::vector<float>> sweep_params;
@@ -4999,9 +5034,14 @@ server_training_routes::server_training_routes(common_params & params, server_co
                 } else if (!cfg.training_text.empty()) {
                     trigger_body["training_data"] = cfg.training_text;
                 }
+                if (!cfg.save_path.empty()) {
+                    trigger_body["save_path"] = cfg.save_path;
+                }
                 json trigger_hp;
                 trigger_hp["n_epochs"]       = cfg.epochs;
                 trigger_hp["learning_rate"]  = cfg.learning_rate;
+                trigger_hp["learning_rate_min"] = cfg.lr_min;
+                trigger_hp["learning_rate_decay_epochs"] = cfg.lr_decay_epochs;
                 trigger_hp["weight_decay"]   = cfg.weight_decay;
                 trigger_hp["use_lora"]       = cfg.use_lora;
                 trigger_hp["lora_rank"]      = cfg.lora_rank;
@@ -5012,7 +5052,14 @@ server_training_routes::server_training_routes(common_params & params, server_co
                 trigger_hp["master_weights"] = cfg.master_weights;
                 trigger_hp["adapter_dtype"]  = cfg.adapter_dtype;
                 trigger_hp["sr_seed"]        = cfg.sr_seed;
+                trigger_hp["resqadam_rank"]  = cfg.resqadam_rank;
+                trigger_hp["cautious"]       = cfg.cautious;
                 trigger_hp["validation_split"] = cfg.val_split;
+                trigger_hp["stride"]         = cfg.stride;
+                trigger_hp["chunk_tokens"]   = cfg.chunk_tokens;
+                trigger_hp["completion_only"] = cfg.completion_only;
+                trigger_hp["auto_lr"]        = cfg.auto_lr;
+                trigger_hp["early_stopping_patience"] = cfg.early_stopping_patience;
                 trigger_hp["gradient_checkpointing"] = cfg.gradient_checkpointing;
                 trigger_hp["max_grad_norm"]  = cfg.max_grad_norm;
                 if (cfg.context_length > 0) trigger_hp["context_length"] = cfg.context_length;

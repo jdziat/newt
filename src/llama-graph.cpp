@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "llama-dynaexq-gguf.h"
 #include "llama-ep.h"
 #include <mutex>
 #include "ggml-opt.h"
@@ -955,6 +956,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layers           (params.layers),
     littlebit        (params.littlebit),
     tequila          (params.tequila),
+    dynaexq          (params.dynaexq),
     zero3_opt        (params.zero3_opt),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -1022,6 +1024,10 @@ ggml_tensor * llm_graph_context::build_tequila_mm(
     }
     const int64_t n = ggml_nelements(cur) / d_in;
     ggml_tensor * x = (cur->ne[2] != 1 || cur->ne[3] != 1) ? ggml_reshape_2d(ctx0, cur, d_in, n) : cur;
+    if (tq.is_bitcos()) {
+        return ggml_bitcos_mul_mat(ctx0, tq.bitcos_bitmap, tq.bitcos_signs, tq.bitcos_row_nz_off,
+                                   tq.bitcos_scales, tq.bitcos_bias, x, d_in);
+    }
     return ggml_tequila_mul_mat(ctx0, tq.packed, tq.scales, tq.bias, x, d_in);
 }
 
@@ -1032,6 +1038,10 @@ ggml_tensor * llm_graph_context::build_tequila_mm_id(
     if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float)) {
         cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
     }
+    if (tq.is_bitcos()) {
+        return ggml_bitcos_mul_mat_id(ctx0, tq.bitcos_bitmap, tq.bitcos_signs, tq.bitcos_row_nz_off,
+                                      tq.bitcos_scales, tq.bitcos_bias, cur, ids, tq.d_in);
+    }
     return ggml_tequila_mul_mat_id(ctx0, tq.packed, tq.scales, tq.bias, cur, ids, tq.d_in);
 }
 
@@ -1039,9 +1049,22 @@ ggml_tensor * llm_graph_context::build_littlebit_mm(
         const llama_littlebit_linear & lb,
         ggml_tensor * cur) const {
     // the op wants F32 activations with contiguous rows and a 2D shape [d_in, n]
-    const bool is_tequila = (lb.tequila.packed != nullptr);
-    const int64_t d_in  = is_tequila ? lb.tequila.d_in : lb.primary.v->ne[1];
-    const int64_t d_out = is_tequila ? lb.tequila.packed->ne[1] : lb.primary.u->ne[1];
+    const bool is_bitcos       = lb.tequila.is_bitcos();
+    const bool is_tequila      = (lb.tequila.packed != nullptr);
+    const bool is_nestquant_e8 = (lb.nestquant_e8.codes != nullptr);
+    const bool is_flute        = (lb.flute.packed != nullptr);
+    const bool is_qtip         = (lb.qtip.packed_bits != nullptr);
+    const int64_t d_in  = (is_bitcos || is_tequila) ? lb.tequila.d_in
+                        : is_nestquant_e8           ? lb.nestquant_e8.d_in
+                        : is_flute                  ? lb.flute.d_in
+                        : is_qtip                   ? lb.qtip.d_in
+                        : lb.primary.v->ne[1];
+    const int64_t d_out = is_bitcos       ? lb.tequila.bitcos_bitmap->ne[1]
+                        : is_tequila      ? lb.tequila.packed->ne[1]
+                        : is_nestquant_e8 ? lb.nestquant_e8.codes->ne[1]
+                        : is_flute        ? lb.flute.packed->ne[1]
+                        : is_qtip         ? lb.qtip.packed_bits->ne[1]
+                        : lb.primary.u->ne[1];
     GGML_ASSERT(cur->ne[0] == d_in);
     if (cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) {
         cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
@@ -1050,8 +1073,23 @@ ggml_tensor * llm_graph_context::build_littlebit_mm(
     ggml_tensor * x = (cur->ne[2] != 1 || cur->ne[3] != 1) ? ggml_reshape_2d(ctx0, cur, d_in, n) : cur;
 
     ggml_tensor * y = nullptr;
-    if (is_tequila) {
+    if (is_bitcos) {
+        y = ggml_bitcos_mul_mat(ctx0, lb.tequila.bitcos_bitmap, lb.tequila.bitcos_signs,
+                                lb.tequila.bitcos_row_nz_off, lb.tequila.bitcos_scales,
+                                lb.tequila.bitcos_bias, x, d_in);
+    } else if (is_tequila) {
         y = ggml_tequila_mul_mat(ctx0, lb.tequila.packed, lb.tequila.scales, lb.tequila.bias, x, d_in);
+    } else if (is_nestquant_e8) {
+        y = ggml_nestquant_e8_mul_mat(ctx0, lb.nestquant_e8.codes, lb.nestquant_e8.scales, x,
+                                      lb.nestquant_e8.l1, lb.nestquant_e8.l2,
+                                      lb.nestquant_e8.q, lb.nestquant_e8.group_size, lb.nestquant_e8.hadamard_dim);
+    } else if (is_flute) {
+        y = ggml_flute_lut_mul_mat(ctx0, lb.flute.packed, lb.flute.scales, lb.flute.vec_lut, x,
+                                   lb.flute.l1, lb.flute.l2,
+                                   lb.flute.bits, lb.flute.group_size);
+    } else if (is_qtip) {
+        y = ggml_qtip_mul_mat(ctx0, lb.qtip.packed_bits, lb.qtip.scales, lb.qtip.init_states, lb.qtip.codebook, x,
+                              (int32_t) lb.qtip.d_in, lb.qtip.L, lb.qtip.R, lb.qtip.group_size);
     } else {
         const auto & p = lb.primary;
         if (lb.residual.u && lb.act_bits == 16 && !getenv("LLAMA_LITTLEBIT_UNFUSED")) {
@@ -1182,11 +1220,35 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
     if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float)) {
         cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
     }
-    const bool is_tequila = (lb.tequila.packed != nullptr);
-    const int64_t d_out   = is_tequila ? lb.tequila.packed->ne[1] : lb.primary.u->ne[1];
+    const bool is_bitcos       = lb.tequila.is_bitcos();
+    const bool is_tequila      = (lb.tequila.packed != nullptr);
+    const bool is_nestquant_e8 = (lb.nestquant_e8.codes != nullptr);
+    const bool is_flute        = (lb.flute.packed != nullptr);
+    const bool is_qtip         = (lb.qtip.packed_bits != nullptr);
+    const int64_t d_out = is_bitcos       ? lb.tequila.bitcos_bitmap->ne[1]
+                        : is_tequila      ? lb.tequila.packed->ne[1]
+                        : is_nestquant_e8 ? lb.nestquant_e8.codes->ne[1]
+                        : is_flute        ? lb.flute.packed->ne[1]
+                        : is_qtip         ? lb.qtip.packed_bits->ne[1]
+                        : lb.primary.u->ne[1];
     ggml_tensor * y = nullptr;
-    if (is_tequila) {
+    if (is_bitcos) {
+        y = ggml_bitcos_mul_mat_id(ctx0, lb.tequila.bitcos_bitmap, lb.tequila.bitcos_signs,
+                                   lb.tequila.bitcos_row_nz_off, lb.tequila.bitcos_scales,
+                                   lb.tequila.bitcos_bias, cur, ids, lb.tequila.d_in);
+    } else if (is_tequila) {
         y = ggml_tequila_mul_mat_id(ctx0, lb.tequila.packed, lb.tequila.scales, lb.tequila.bias, cur, ids, lb.tequila.d_in);
+    } else if (is_nestquant_e8) {
+        y = ggml_nestquant_e8_mul_mat_id(ctx0, lb.nestquant_e8.codes, lb.nestquant_e8.scales, cur, ids,
+                                         lb.nestquant_e8.l1, lb.nestquant_e8.l2,
+                                         lb.nestquant_e8.q, lb.nestquant_e8.group_size, lb.nestquant_e8.hadamard_dim);
+    } else if (is_flute) {
+        y = ggml_flute_lut_mul_mat_id(ctx0, lb.flute.packed, lb.flute.scales, lb.flute.vec_lut, cur, ids,
+                                      lb.flute.l1, lb.flute.l2,
+                                      lb.flute.bits, lb.flute.group_size);
+    } else if (is_qtip) {
+        y = ggml_qtip_mul_mat_id(ctx0, lb.qtip.packed_bits, lb.qtip.scales, lb.qtip.init_states, lb.qtip.codebook, cur, ids,
+                                 (int32_t) lb.qtip.d_in, lb.qtip.L, lb.qtip.R, lb.qtip.group_size);
     } else {
         const auto & p = lb.primary;
         if (lb.residual.u && !getenv("LLAMA_LITTLEBIT_UNFUSED")) {
@@ -1274,45 +1336,65 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids) const {
+    ggml_tensor * res = nullptr;
     if (tequila && !tequila->empty()) {
         auto it = tequila->find(w);
         if (it != tequila->end()) {
-            return build_tequila_mm_id(it->second, cur, ids);
+            res = build_tequila_mm_id(it->second, cur, ids);
         }
     }
-    if (littlebit && !littlebit->empty()) {
+    if (!res && littlebit && !littlebit->empty()) {
         auto it = littlebit->find(w);
         if (it != littlebit->end()) {
-            return build_littlebit_mm_id(it->second, cur, ids);
+            res = build_littlebit_mm_id(it->second, cur, ids);
         }
     }
-    ggml_tensor * res = ggml_mul_mat_id(ctx0, w, cur, ids);
-    for (const auto & lora : *loras) {
-        llama_adapter_lora_weight * lw = lora.first->get_weight(w);
-        if (lw == nullptr) {
-            continue;
+    if (!res) {
+        res = ggml_mul_mat_id(ctx0, w, cur, ids);
+        for (const auto & lora : *loras) {
+            llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+            if (lw == nullptr) {
+                continue;
+            }
+
+            const float scale = lw->get_scale(lora.first->alpha, lora.second);
+
+            // LoRA A/B are shared across all experts (2D tensors), so expert routing via ids is
+            // unnecessary and a plain mul_mat does the work. The base experts are frozen, so the
+            // MUL_MAT_ID src0 backward (MUL_MAT_ID_BACK_W) is never built for them, only the src1
+            // gradient (tests/test-mul-mat-id-lora.cpp asserts both).
+            ggml_tensor * ab_cur = ggml_mul_mat(
+                    ctx0, lora_w(lw->b),
+                    ggml_mul_mat(ctx0, lora_w(lw->a), cur)
+                    );
+
+            // The up / gate input is ONE activation per token ([n_embd, 1, n_tokens]) that every
+            // selected expert reads, so the adapter output has ne[1] == 1 while res has
+            // ne[1] == n_expert_used: broadcast it to res (ggml_add_scaled needs equal shapes;
+            // the repeat has a backward, the gradient sums over the slots).
+            if (!ggml_are_same_shape(ab_cur, res)) {
+                ab_cur = ggml_repeat(ctx0, ab_cur, res);
+            }
+
+            res = lora_add_scaled(ctx0, w, res, ab_cur, scale);
         }
+    }
 
-        const float scale = lw->get_scale(lora.first->alpha, lora.second);
-
-        // LoRA A/B are shared across all experts (2D tensors), so expert routing via ids is
-        // unnecessary and a plain mul_mat does the work. The base experts are frozen, so the
-        // MUL_MAT_ID src0 backward (MUL_MAT_ID_BACK_W) is never built for them, only the src1
-        // gradient (tests/test-mul-mat-id-lora.cpp asserts both).
-        ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lora_w(lw->b),
-                ggml_mul_mat(ctx0, lora_w(lw->a), cur)
-                );
-
-        // The up / gate input is ONE activation per token ([n_embd, 1, n_tokens]) that every
-        // selected expert reads, so the adapter output has ne[1] == 1 while res has
-        // ne[1] == n_expert_used: broadcast it to res (ggml_add_scaled needs equal shapes;
-        // the repeat has a backward, the gradient sums over the slots).
-        if (!ggml_are_same_shape(ab_cur, res)) {
-            ab_cur = ggml_repeat(ctx0, ab_cur, res);
+    // DynaExq async FP8/F16 hot-expert post-floor override:
+    // Cold/in-flight experts stay at bit-exact `res` (1-bit VRAM floor), while resident hot & pinned
+    // Super Experts are replaced in-place by exact FP8/F16 matvec on GPU/CPU with zero host stalls.
+    if (dynaexq) {
+        llama_dynaexq_projection_binding binding{};
+        if (dynaexq->get_binding_by_tensor(w, &binding)) {
+            ggml_tensor * cur_f32 = cur;
+            if (cur_f32->type != GGML_TYPE_F32 || cur_f32->nb[0] != sizeof(float)) {
+                cur_f32 = ggml_cont(ctx0, ggml_cast(ctx0, cur_f32, GGML_TYPE_F32));
+            }
+            uint8_t op_params[GGML_MAX_OP_PARAMS] = {};
+            if (dynaexq->fill_op_params(binding, /*record_routing=*/ true, op_params, sizeof(op_params))) {
+                res = ggml_dynaexq_override_id(ctx0, res, cur_f32, ids, op_params, sizeof(op_params), /*inplace=*/ true);
+            }
         }
-
-        res = lora_add_scaled(ctx0, w, res, ab_cur, scale);
     }
 
     return res;
@@ -1760,6 +1842,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     switch (type_op) {
         case LLM_FFN_SILU:
             if (gate_exps) {
+                // Inkling-2-Loop: Softcapped SwiGLU where sigmoid sees the raw gate,
+                // while tanh softcaps bound the linear gate factor and `up`.
+                if (arch == LLM_ARCH_INKLING2_LOOP) {
+                    const float g_cap_v = hparams.inkling_mlp_gate_softcap;
+                    const float u_cap_v = hparams.inkling_mlp_up_softcap;
+                    ggml_tensor * g_sig = ggml_sigmoid(ctx0, cur);
+                    ggml_tensor * g_cap = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f / g_cap_v)), g_cap_v);
+                    ggml_tensor * u_cap = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up,  1.0f / u_cap_v)), u_cap_v);
+                    cur = ggml_mul(ctx0, ggml_mul(ctx0, g_cap, g_sig), u_cap);
+                    cb(cur, "ffn_moe_swiglu_softcap", il);
+                    break;
+                }
+
                 // Step35: per-layer clamp for routed experts
                 if (arch == LLM_ARCH_STEP35 && il >= 0) {
                     const float limit = hparams.swiglu_clamp_exp[il];

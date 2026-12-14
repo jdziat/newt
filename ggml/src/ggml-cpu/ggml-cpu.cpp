@@ -500,6 +500,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                        ggml_is_contiguous(op->src[9]) && ggml_is_contiguous(op->src[10]) && ggml_is_contiguous(op->src[11]);
             }
             return true;
+        case GGML_OP_LITTLEBIT_UNPACK:
+            return op->src[0]->type == GGML_TYPE_I8 && op->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[0] == (op->ne[0] + 7) / 8 && op->src[0]->ne[1] == op->ne[1];
         case GGML_OP_TEQUILA_MUL_MAT: {
             int32_t d_in = 0;
             memcpy(&d_in, op->op_params, sizeof(d_in));
@@ -580,6 +583,223 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                     (mode == 1 && op->type == GGML_TYPE_F32 &&
                      op->ne[0] == 1 && op->ne[1] == op->src[0]->ne[0] && op->ne[2] == op->src[0]->ne[1] && op->ne[3] == 1));
         }
+        case GGML_OP_NESTQUANT_E8_MUL_MAT: {
+            int32_t params[4] = { 0, 0, 0, 0 };
+            memcpy(params, op->op_params, sizeof(params));
+            const int32_t q = params[0], group_size = params[1], rank = params[2], hadamard_dim = params[3];
+            const ggml_tensor * codes  = op->src[0];
+            const ggml_tensor * scales = op->src[1];
+            const ggml_tensor * x      = op->src[2];
+            const ggml_tensor * l1     = op->src[3];
+            const ggml_tensor * l2     = op->src[4];
+            if (!(codes && scales && x &&
+                  (q == 2 || q == 3 || q == 4) &&
+                  group_size > 0 && (group_size % 8) == 0 &&
+                  rank >= 0 && (hadamard_dim == 0 || hadamard_dim == 8 || hadamard_dim == 16) &&
+                  op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                  op->ne[0] > 0 && op->ne[2] == 1 && op->ne[3] == 1 &&
+                  x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+                  x->ne[0] > 0 && (x->ne[0] % group_size) == 0 &&
+                  x->ne[1] == op->ne[1] && x->ne[2] == 1 && x->ne[3] == 1 &&
+                  codes->type == (q == 2 ? GGML_TYPE_I8 : GGML_TYPE_I16) &&
+                  codes->ne[0] == x->ne[0] / 8 && codes->ne[1] == op->ne[0] && codes->ne[2] == 1 && codes->ne[3] == 1 &&
+                  scales->type == GGML_TYPE_F16 &&
+                  scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] && scales->ne[2] == 1 && scales->ne[3] == 1 &&
+                  ggml_is_contiguous_rows(codes) && ggml_is_contiguous_rows(scales))) {
+                return false;
+            }
+            if (rank == 0) {
+                return l1 == nullptr && l2 == nullptr;
+            }
+            return l1 != nullptr && l2 != nullptr &&
+                   l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16 &&
+                   l1->ne[0] == rank && l1->ne[1] == op->ne[0] && l1->ne[2] == 1 && l1->ne[3] == 1 &&
+                   l2->ne[0] == x->ne[0] && l2->ne[1] == rank && l2->ne[2] == 1 && l2->ne[3] == 1 &&
+                   ggml_is_contiguous_rows(l1) && ggml_is_contiguous_rows(l2);
+        }
+        case GGML_OP_NESTQUANT_E8_MUL_MAT_ID: {
+            int32_t params[4] = { 0, 0, 0, 0 };
+            memcpy(params, op->op_params, sizeof(params));
+            const int32_t q = params[0], group_size = params[1], rank = params[2], hadamard_dim = params[3];
+            const ggml_tensor * codes  = op->src[0];
+            const ggml_tensor * scales = op->src[1];
+            const ggml_tensor * x      = op->src[2];
+            const ggml_tensor * ids    = op->src[3];
+            const ggml_tensor * l1     = op->src[4];
+            const ggml_tensor * l2     = op->src[5];
+            if (!(codes && scales && x && ids &&
+                  (q == 2 || q == 3 || q == 4) &&
+                  group_size > 0 && (group_size % 8) == 0 &&
+                  rank >= 0 && (hadamard_dim == 0 || hadamard_dim == 8 || hadamard_dim == 16) &&
+                  op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                  op->ne[0] > 0 && op->ne[3] == 1 &&
+                  x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+                  x->ne[0] > 0 && (x->ne[0] % group_size) == 0 &&
+                  x->ne[1] > 0 && x->ne[2] == op->ne[2] && x->ne[3] == 1 &&
+                  ids->type == GGML_TYPE_I32 && ids->ne[0] == op->ne[1] && ids->ne[1] == op->ne[2] &&
+                  ids->ne[2] == 1 && ids->ne[3] == 1 && ids->ne[0] % x->ne[1] == 0 &&
+                  codes->type == (q == 2 ? GGML_TYPE_I8 : GGML_TYPE_I16) &&
+                  codes->ne[0] == x->ne[0] / 8 && codes->ne[1] == op->ne[0] && codes->ne[2] > 0 && codes->ne[3] == 1 &&
+                  scales->type == GGML_TYPE_F16 &&
+                  scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] && scales->ne[2] == codes->ne[2] && scales->ne[3] == 1 &&
+                  ggml_is_contiguous_rows(codes) && ggml_is_contiguous_rows(scales))) {
+                return false;
+            }
+            if (rank == 0) {
+                return l1 == nullptr && l2 == nullptr;
+            }
+            return l1 != nullptr && l2 != nullptr &&
+                   l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16 &&
+                   l1->ne[0] == rank && l1->ne[1] == op->ne[0] && l1->ne[2] == codes->ne[2] && l1->ne[3] == 1 &&
+                   l2->ne[0] == x->ne[0] && l2->ne[1] == rank && l2->ne[2] == codes->ne[2] && l2->ne[3] == 1 &&
+                   ggml_is_contiguous_rows(l1) && ggml_is_contiguous_rows(l2);
+        }
+        case GGML_OP_FLUTE_LUT_MUL_MAT: {
+            int32_t params[3] = { 0, 0, 0 };
+            memcpy(params, op->op_params, sizeof(params));
+            const int32_t bits = params[0], group_size = params[1], rank = params[2];
+            const ggml_tensor * packed  = op->src[0];
+            const ggml_tensor * scales  = op->src[1];
+            const ggml_tensor * vec_lut = op->src[2];
+            const ggml_tensor * x       = op->src[3];
+            const ggml_tensor * l1      = op->src[4];
+            const ggml_tensor * l2      = op->src[5];
+            const int64_t vals_per_byte = (bits == 2) ? 4 : ((bits == 4) ? 2 : 0);
+            if (!(packed && scales && vec_lut && x && vals_per_byte > 0 &&
+                  group_size > 0 && (group_size % 4) == 0 && rank >= 0 &&
+                  op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                  op->ne[0] > 0 && op->ne[2] == 1 && op->ne[3] == 1 &&
+                  x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+                  x->ne[0] > 0 && (x->ne[0] % group_size) == 0 &&
+                  x->ne[1] == op->ne[1] && x->ne[2] == 1 && x->ne[3] == 1 &&
+                  packed->type == GGML_TYPE_I8 &&
+                  packed->ne[0] == x->ne[0] / vals_per_byte && packed->ne[1] == op->ne[0] && packed->ne[2] == 1 && packed->ne[3] == 1 &&
+                  scales->type == GGML_TYPE_F16 &&
+                  scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] && scales->ne[2] == 1 && scales->ne[3] == 1 &&
+                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte &&
+                  vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1 &&
+                  ggml_is_contiguous_rows(packed) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous(vec_lut))) {
+                return false;
+            }
+            if (rank == 0) {
+                return l1 == nullptr && l2 == nullptr;
+            }
+            return l1 != nullptr && l2 != nullptr &&
+                   l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16 &&
+                   l1->ne[0] == rank && l1->ne[1] == op->ne[0] && l1->ne[2] == 1 && l1->ne[3] == 1 &&
+                   l2->ne[0] == x->ne[0] && l2->ne[1] == rank && l2->ne[2] == 1 && l2->ne[3] == 1 &&
+                   ggml_is_contiguous_rows(l1) && ggml_is_contiguous_rows(l2);
+        }
+        case GGML_OP_FLUTE_LUT_MUL_MAT_ID: {
+            int32_t params[3] = { 0, 0, 0 };
+            memcpy(params, op->op_params, sizeof(params));
+            const int32_t bits = params[0], group_size = params[1], rank = params[2];
+            const ggml_tensor * packed  = op->src[0];
+            const ggml_tensor * scales  = op->src[1];
+            const ggml_tensor * vec_lut = op->src[2];
+            const ggml_tensor * x       = op->src[3];
+            const ggml_tensor * ids     = op->src[4];
+            const ggml_tensor * l1      = op->src[5];
+            const ggml_tensor * l2      = op->src[6];
+            const int64_t vals_per_byte = (bits == 2) ? 4 : ((bits == 4) ? 2 : 0);
+            if (!(packed && scales && vec_lut && x && ids && vals_per_byte > 0 &&
+                  group_size > 0 && (group_size % 4) == 0 && rank >= 0 &&
+                  op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                  op->ne[0] > 0 && op->ne[3] == 1 &&
+                  x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+                  x->ne[0] > 0 && (x->ne[0] % group_size) == 0 &&
+                  x->ne[1] > 0 && x->ne[2] == op->ne[2] && x->ne[3] == 1 &&
+                  ids->type == GGML_TYPE_I32 && ids->ne[0] == op->ne[1] && ids->ne[1] == op->ne[2] &&
+                  ids->ne[2] == 1 && ids->ne[3] == 1 && ids->ne[0] % x->ne[1] == 0 &&
+                  packed->type == GGML_TYPE_I8 &&
+                  packed->ne[0] == x->ne[0] / vals_per_byte && packed->ne[1] == op->ne[0] && packed->ne[2] > 0 && packed->ne[3] == 1 &&
+                  scales->type == GGML_TYPE_F16 &&
+                  scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] && scales->ne[2] == packed->ne[2] && scales->ne[3] == 1 &&
+                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte &&
+                  vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1 &&
+                  ggml_is_contiguous_rows(packed) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous(vec_lut))) {
+                return false;
+            }
+            if (rank == 0) {
+                return l1 == nullptr && l2 == nullptr;
+            }
+            return l1 != nullptr && l2 != nullptr &&
+                   l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16 &&
+                   l1->ne[0] == rank && l1->ne[1] == op->ne[0] && l1->ne[2] == packed->ne[2] && l1->ne[3] == 1 &&
+                   l2->ne[0] == x->ne[0] && l2->ne[1] == rank && l2->ne[2] == packed->ne[2] && l2->ne[3] == 1 &&
+                   ggml_is_contiguous_rows(l1) && ggml_is_contiguous_rows(l2);
+        }
+        case GGML_OP_QTIP_MUL_MAT: {
+            int32_t params[4] = { 0, 0, 0, 0 };
+            memcpy(params, op->op_params, sizeof(params));
+            const int32_t d_in = params[0], L = params[1], R = params[2], group_size = params[3];
+            const ggml_tensor * packed_bits = op->src[0];
+            const ggml_tensor * scales      = op->src[1];
+            const ggml_tensor * init_states = op->src[2];
+            const ggml_tensor * codebook    = op->src[3];
+            const ggml_tensor * x           = op->src[4];
+            if (!(packed_bits && scales && init_states && codebook && x &&
+                  d_in > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 &&
+                  group_size > 0 && (d_in % group_size) == 0)) {
+                return false;
+            }
+            const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
+            const int64_t n_groups  = (int64_t) d_in / group_size;
+            const int64_t cb_size   = (int64_t) 1 << L;
+            return op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                   op->ne[0] > 0 && op->ne[2] == 1 && op->ne[3] == 1 &&
+                   packed_bits->type == GGML_TYPE_I8 && packed_bits->ne[0] == row_bytes && packed_bits->ne[1] == op->ne[0] && packed_bits->ne[2] == 1 && packed_bits->ne[3] == 1 &&
+                   scales->type == GGML_TYPE_F16 && scales->ne[0] == n_groups && scales->ne[1] == op->ne[0] && scales->ne[2] == 1 && scales->ne[3] == 1 &&
+                   init_states->type == GGML_TYPE_I16 && init_states->ne[0] == n_groups && init_states->ne[1] == op->ne[0] && init_states->ne[2] == 1 && init_states->ne[3] == 1 &&
+                   codebook->type == GGML_TYPE_F32 && codebook->ne[0] == cb_size && codebook->ne[1] == 1 && codebook->ne[2] == 1 && codebook->ne[3] == 1 &&
+                   x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] == op->ne[1] && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
+                   ggml_is_contiguous_rows(packed_bits) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous_rows(init_states) && ggml_is_contiguous(codebook);
+        }
+        case GGML_OP_QTIP_MUL_MAT_ID: {
+            int32_t params[4] = { 0, 0, 0, 0 };
+            memcpy(params, op->op_params, sizeof(params));
+            const int32_t d_in = params[0], L = params[1], R = params[2], group_size = params[3];
+            const ggml_tensor * packed_bits = op->src[0];
+            const ggml_tensor * scales      = op->src[1];
+            const ggml_tensor * init_states = op->src[2];
+            const ggml_tensor * codebook    = op->src[3];
+            const ggml_tensor * x           = op->src[4];
+            const ggml_tensor * ids         = op->src[5];
+            if (!(packed_bits && scales && init_states && codebook && x && ids &&
+                  d_in > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 &&
+                  group_size > 0 && (d_in % group_size) == 0)) {
+                return false;
+            }
+            const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
+            const int64_t n_groups  = (int64_t) d_in / group_size;
+            const int64_t cb_size   = (int64_t) 1 << L;
+            return op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                   op->ne[0] > 0 && op->ne[3] == 1 &&
+                   packed_bits->type == GGML_TYPE_I8 && packed_bits->ne[0] == row_bytes && packed_bits->ne[1] == op->ne[0] && packed_bits->ne[2] > 0 && packed_bits->ne[3] == 1 &&
+                   scales->type == GGML_TYPE_F16 && scales->ne[0] == n_groups && scales->ne[1] == op->ne[0] && scales->ne[2] == packed_bits->ne[2] && scales->ne[3] == 1 &&
+                   init_states->type == GGML_TYPE_I16 && init_states->ne[0] == n_groups && init_states->ne[1] == op->ne[0] && init_states->ne[2] == packed_bits->ne[2] && init_states->ne[3] == 1 &&
+                   codebook->type == GGML_TYPE_F32 && codebook->ne[0] == cb_size && codebook->ne[1] == 1 && codebook->ne[2] == 1 && codebook->ne[3] == 1 &&
+                   x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] > 0 && x->ne[2] == op->ne[2] && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
+                   ids->type == GGML_TYPE_I32 && ids->ne[0] == op->ne[1] && ids->ne[1] == op->ne[2] && ids->ne[2] == 1 && ids->ne[3] == 1 && ids->ne[0] % x->ne[1] == 0 &&
+                   ggml_is_contiguous_rows(packed_bits) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous_rows(init_states) && ggml_is_contiguous(codebook);
+        }
+        case GGML_OP_DYNAEXQ_OVERRIDE_ID: {
+            const ggml_tensor * y_floor = op->src[0];
+            const ggml_tensor * x       = op->src[1];
+            const ggml_tensor * ids     = op->src[2];
+            return y_floor && x && ids &&
+                   op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) && op->ne[0] > 0 && op->ne[3] == 1 &&
+                   y_floor->type == GGML_TYPE_F32 && y_floor->nb[0] == sizeof(float) &&
+                   y_floor->ne[0] == op->ne[0] && y_floor->ne[1] == op->ne[1] && y_floor->ne[2] == op->ne[2] && y_floor->ne[3] == 1 &&
+                   x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[0] > 0 && x->ne[1] > 0 && x->ne[2] == op->ne[2] && x->ne[3] == 1 &&
+                   ids->type == GGML_TYPE_I32 && ids->ne[0] == op->ne[1] && ids->ne[1] == op->ne[2] && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+                   ids->ne[0] % x->ne[1] == 0;
+        }
+        case GGML_OP_TOPK_TAIL_KL:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_F32;
+        case GGML_OP_TOPK_TAIL_KL_BACK:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_I32 && op->src[3]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT_ID_BACK_X:
             return ggml_mul_mat_id_back_x_supported_type(src0->type) && ggml_is_contiguous_rows(src0) && src0->ne[3] == 1 &&
                    src0->ne[0] % ggml_blck_size(src0->type) == 0 &&

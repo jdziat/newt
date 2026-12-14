@@ -207,11 +207,26 @@ private:
 #ifdef SO_NOSIGPIPE
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-#ifdef __linux__
-        int idle = 5, intvl = 2, cnt = 3, uto = 15000;
+        int idle = 5, intvl = 2, cnt = 3;
+#if defined(TCP_KEEPIDLE)
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+#elif defined(TCP_KEEPALIVE)
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof idle);
+#else
+        (void) idle;
+#endif
+#if defined(TCP_KEEPINTVL)
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+#else
+        (void) intvl;
+#endif
+#if defined(TCP_KEEPCNT)
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#else
+        (void) cnt;
+#endif
+#if defined(TCP_USER_TIMEOUT)
+        int uto = 15000;
         setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &uto, sizeof uto);
 #endif
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);

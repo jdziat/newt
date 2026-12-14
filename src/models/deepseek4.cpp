@@ -2042,7 +2042,7 @@ llm_build_deepseek4::llm_build_deepseek4(const llama_model & model, const llm_gr
             throw std::runtime_error("deepseek4 training: the model holds an expert shard but no expert-parallel group is attached (call llama_ep_attach before the first training graph)");
         }
         g.test_skip_ar = 0;   // never perturbed by LLAMA_DSV4_TEST_SKIP_AR
-        if (!loras->empty()) {
+        if (!loras->empty() || (littlebit && !littlebit->empty())) {
             g.lora_mm = [this](ggml_tensor * w, ggml_tensor * x) { return build_lora_mm(w, x); };
             g.lora_mm_id = [this](ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids) { return build_lora_mm_id(w, x, ids); };
         }
@@ -2273,8 +2273,8 @@ llm_build_deepseek4::llm_build_deepseek4(const llama_model & model, const llm_gr
     dsv4_graph_ctx g{ model, ctx0, gf };
     g.tp = tp;
     g.ep = model.ep ? model.ep.get() : nullptr;
-    if (!loras->empty()) {
-        g.lora_mm = [this](ggml_tensor * w, ggml_tensor * x) { return build_lora_mm(w, x); };   // the same adapters as the training graph (an attached adapter used to be ignored here)
+    if (!loras->empty() || (littlebit && !littlebit->empty())) {
+        g.lora_mm = [this](ggml_tensor * w, ggml_tensor * x) { return build_lora_mm(w, x); };   // the same adapters/LittleBit dispatch as the training graph
         g.lora_mm_id = [this](ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids) { return build_lora_mm_id(w, x, ids); };
     }
     g.act_sim = dsv4_act_sim_mode(g);   // resolved once for the whole graph (throws on a bad LLAMA_DSV4_ACT_SIM)
