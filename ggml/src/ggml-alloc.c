@@ -1179,7 +1179,7 @@ bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, c
             for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
                 total += galloc->buf_tallocs[i]->chunks[c]->max_size;
             }
-            if (total > 100*1024*1024) {
+            if (getenv("GGML_DUMP_ALLOC") && total > 100*1024*1024) {
                 fprintf(stderr, "ALLOC_DBG: buf[%d] total=%.2f MiB chunks=%d\n",
                     i, (double)total / (1024.0 * 1024.0), galloc->buf_tallocs[i]->n_chunks);
                 for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {

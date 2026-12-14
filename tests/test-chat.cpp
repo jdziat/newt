@@ -799,6 +799,69 @@ static void test_content_only_forced_open_thinking() {
     }
 }
 
+// ZAYA1.5-style hybrid template: defaults enable_thinking to 'hybrid' when undefined, emits
+// `<|im_start|>assistant\n<think>` (or `<think>\n`) when enabled, and `<think></think>\n\n` when disabled.
+static void test_content_only_zaya_hybrid_thinking() {
+    const std::string tmpl =
+        "{%- set enable_thinking = enable_thinking if enable_thinking is defined else 'hybrid' -%}"
+        "{%- for m in messages -%}{{- '<|im_start|>' + m['role'] + '\n' + m['content'] + '<|im_end|>\n' }}{%- endfor -%}"
+        "{%- if add_generation_prompt %}"
+        "{%- if enable_thinking is string and enable_thinking == 'hybrid' %}{{- '<|im_start|>assistant\n<think>' }}"
+        "{%- elif enable_thinking %}{{- '<|im_start|>assistant\n<think>\n' }}"
+        "{%- else %}{{- '<|im_start|>assistant\n<think></think>\n\n' }}"
+        "{%- endif %}{%- endif %}";
+    auto tmpls = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, tmpl));
+
+    // Probe must detect enable_thinking support without requiring explicit chat_template_kwargs.
+    assert_equals(true, common_chat_templates_support_enable_thinking(tmpls.get()));
+
+    common_chat_msg msg;
+    msg.role = "user";
+    msg.content = "was that an extra </think>?";
+
+    // Thinking enabled (default): prompt ends in <think>\n, thinking_forced_open is true, </think> is stripped cleanly.
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages        = { msg };
+        inputs.enable_thinking = true;
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_CONTENT_ONLY, params.format);
+        assert_equals(true, params.thinking_forced_open);
+        assert_equals(true, string_ends_with(params.prompt, "<think>\n"));
+        common_chat_parser_params pp(params);
+        pp.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        const auto out = common_chat_parse("Let's check carefully.\n</think>\n\nNo extra tag.", /* is_partial= */ false, pp);
+        assert_equals(std::string("Let's check carefully."), out.reasoning_content);
+        assert_equals(std::string("No extra tag."), out.content);
+        // Hybrid empty thinking block ("</think>\n\nDirect answer.") must also strip </think> cleanly.
+        const auto out_empty = common_chat_parse("</think>\n\nDirect answer.", /* is_partial= */ false, pp);
+        assert_equals(std::string(""), out_empty.reasoning_content);
+        assert_equals(std::string("Direct answer."), out_empty.content);
+    }
+
+    // Thinking disabled: prompt renders closed <think></think>\n\n and thinking_forced_open is false.
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages        = { msg };
+        inputs.enable_thinking = false;
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_CONTENT_ONLY, params.format);
+        assert_equals(false, params.thinking_forced_open);
+        assert_equals(true, string_ends_with(params.prompt, "<think></think>\n\n"));
+    }
+
+    // Explicit hybrid mode via chat_template_kwargs preserves 'hybrid' and sets thinking_forced_open.
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages        = { msg };
+        inputs.enable_thinking = true;
+        inputs.chat_template_kwargs["enable_thinking"] = "\"hybrid\"";
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(true, params.thinking_forced_open);
+        assert_equals(true, string_ends_with(params.prompt, "<think>"));
+    }
+}
+
 static void test_template_output_parsers() {
     printf("[%s]\n", __func__);
 
@@ -4553,6 +4616,7 @@ int main(int argc, char ** argv) {
             test_msgs_oaicompat_json_conversion();
             test_tools_oaicompat_json_conversion();
             test_content_only_forced_open_thinking();
+            test_content_only_zaya_hybrid_thinking();
             test_template_output_parsers();
             test_template_output_peg_parsers();
             std::cout << "\n[chat] All tests passed!" << '\n';
