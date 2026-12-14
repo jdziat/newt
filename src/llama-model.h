@@ -522,6 +522,37 @@ struct llama_layer {
     struct llama_layer_nextn nextn;
 
     struct dsv4_layer_weights dsv4;
+
+    struct {
+        struct ggml_tensor * attn_conv_dw      = nullptr;
+        struct ggml_tensor * attn_conv_dw_b    = nullptr;
+        struct ggml_tensor * attn_conv_grp     = nullptr;
+        struct ggml_tensor * attn_conv_grp_b   = nullptr;
+        struct ggml_tensor * attn_v_cur        = nullptr;
+        struct ggml_tensor * attn_v_del        = nullptr;
+        struct ggml_tensor * attn_qk_temp      = nullptr;
+
+        struct ggml_tensor * attn_res_h_scale  = nullptr;
+        struct ggml_tensor * attn_res_h_bias   = nullptr;
+        struct ggml_tensor * attn_res_r_scale  = nullptr;
+        struct ggml_tensor * attn_res_r_bias   = nullptr;
+
+        struct ggml_tensor * ffn_res_h_scale   = nullptr;
+        struct ggml_tensor * ffn_res_h_bias    = nullptr;
+        struct ggml_tensor * ffn_res_r_scale   = nullptr;
+        struct ggml_tensor * ffn_res_r_bias    = nullptr;
+
+        struct ggml_tensor * gate_down         = nullptr;
+        struct ggml_tensor * gate_down_b       = nullptr;
+        struct ggml_tensor * gate_eda_scale    = nullptr;
+        struct ggml_tensor * gate_mlp_norm     = nullptr;
+        struct ggml_tensor * gate_mlp_fc1      = nullptr;
+        struct ggml_tensor * gate_mlp_fc1_b    = nullptr;
+        struct ggml_tensor * gate_mlp_fc2      = nullptr;
+        struct ggml_tensor * gate_mlp_fc2_b    = nullptr;
+        struct ggml_tensor * gate_mlp_out      = nullptr;
+        struct ggml_tensor * gate_bal_bias     = nullptr;
+    } zaya;
 };
 
 struct tp_graph_state;
@@ -536,6 +567,7 @@ struct llama_model {
         f(tok_embd); f(type_embd); f(pos_embd); f(tok_norm); f(tok_norm_b); f(output_norm); f(output_norm_b); f(output); f(output_b);
         f(output_norm_enc); f(cls); f(cls_b); f(cls_out); f(cls_out_b);
         f(q4x_hc_head_norm); f(q4x_hc_head_down); f(q4x_hc_head_up);   // qwen4exp's final hyper-connection mixer (null elsewhere)
+        f(zaya_in_scale); f(zaya_in_bias); f(zaya_diff_output); f(zaya_diff_markov_w1); f(zaya_diff_markov_w2);
         for (auto & layer : layers) {
             auto * ptrs = reinterpret_cast<struct ggml_tensor **>(&layer);
             for (size_t i = 0; i < sizeof(layer) / sizeof(struct ggml_tensor *); ++i) { f(ptrs[i]); }
@@ -593,6 +625,13 @@ struct llama_model {
 
     // deepseek4 head mHC mix (final hc_head: [hc*n_embd, hc] / [hc] / [1])
     struct ggml_tensor * dsv4_hc_head_fn = nullptr, * dsv4_hc_head_base = nullptr, * dsv4_hc_head_scale = nullptr;
+
+    // ZAYA1.5 input residual scaling + diffusion draft heads (`dspark_markov`)
+    struct ggml_tensor * zaya_in_scale       = nullptr;
+    struct ggml_tensor * zaya_in_bias        = nullptr;
+    struct ggml_tensor * zaya_diff_output    = nullptr;
+    struct ggml_tensor * zaya_diff_markov_w1 = nullptr;
+    struct ggml_tensor * zaya_diff_markov_w2 = nullptr;
 
     // classifier
     struct ggml_tensor * cls       = nullptr;

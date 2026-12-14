@@ -500,6 +500,86 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                        ggml_is_contiguous(op->src[9]) && ggml_is_contiguous(op->src[10]) && ggml_is_contiguous(op->src[11]);
             }
             return true;
+        case GGML_OP_TEQUILA_MUL_MAT: {
+            int32_t d_in = 0;
+            memcpy(&d_in, op->op_params, sizeof(d_in));
+            if (!(d_in > 0 && op->ne[0] > 0 && op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                  op->ne[2] == 1 && op->ne[3] == 1 &&
+                  op->src[0]->type == GGML_TYPE_I8 &&
+                  (op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32) &&
+                  op->src[2]->type == GGML_TYPE_F32 &&
+                  op->src[0]->ne[0] == ((int64_t) d_in + 4) / 5 && op->src[0]->ne[1] == op->ne[0] &&
+                  (op->src[1]->ne[0] == 1 || op->src[1]->ne[0] == op->ne[0]) &&
+                  op->src[2]->ne[0] == d_in && op->src[2]->ne[1] == op->ne[1] &&
+                  op->src[2]->ne[2] == 1 && op->src[2]->ne[3] == 1 &&
+                  op->src[2]->nb[0] == sizeof(float) &&
+                  ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous(op->src[1]))) {
+                return false;
+            }
+            if (op->src[3] != nullptr) {
+                return (op->src[3]->type == GGML_TYPE_F32 || op->src[3]->type == GGML_TYPE_F16) &&
+                       op->src[3]->ne[0] == op->ne[0] && ggml_is_contiguous(op->src[3]);
+            }
+            return true;
+        }
+        case GGML_OP_TEQUILA_MUL_MAT_ID: {
+            int32_t d_in = 0;
+            memcpy(&d_in, op->op_params, sizeof(d_in));
+            if (!(d_in > 0 && op->ne[0] > 0 && op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                  op->ne[3] == 1 &&
+                  op->src[0]->type == GGML_TYPE_I8 &&
+                  (op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32) &&
+                  op->src[2]->type == GGML_TYPE_F32 &&
+                  op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32 &&
+                  op->src[0]->ne[0] == ((int64_t) d_in + 4) / 5 && op->src[0]->ne[1] == op->ne[0] && op->src[0]->ne[2] > 0 &&
+                  (op->src[1]->ne[0] == 1 || op->src[1]->ne[0] == op->ne[0]) && op->src[1]->ne[1] == op->src[0]->ne[2] &&
+                  op->src[2]->ne[0] == d_in && op->src[2]->ne[2] == op->ne[2] && op->src[2]->ne[3] == 1 &&
+                  op->src[2]->ne[1] > 0 && op->src[3]->ne[0] == op->ne[1] && op->src[3]->ne[1] == op->ne[2] &&
+                  op->src[3]->ne[0] % op->src[2]->ne[1] == 0 &&
+                  op->src[2]->nb[0] == sizeof(float) &&
+                  ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]))) {
+                return false;
+            }
+            if (op->src[4] != nullptr) {
+                return (op->src[4]->type == GGML_TYPE_F32 || op->src[4]->type == GGML_TYPE_F16) &&
+                       op->src[4]->ne[0] == op->ne[0] && op->src[4]->ne[1] == op->src[0]->ne[2] &&
+                       ggml_is_contiguous_rows(op->src[4]);
+            }
+            return true;
+        }
+        case GGML_OP_SPARSE_CSR_MUL_MAT:
+            return op->ne[0] > 0 && op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                   op->ne[2] == 1 && op->ne[3] == 1 &&
+                   op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32 &&
+                   (op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_F32) &&
+                   op->src[3]->type == GGML_TYPE_F32 && op->src[3]->ne[0] > 0 &&
+                   op->src[3]->ne[1] == op->ne[1] && op->src[3]->ne[2] == 1 && op->src[3]->ne[3] == 1 &&
+                   op->src[0]->ne[0] == op->ne[0] + 1 && op->src[1]->ne[0] == op->src[2]->ne[0] &&
+                   op->src[3]->nb[0] == sizeof(float) &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]);
+        case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
+            return op->ne[0] > 0 && op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
+                   op->ne[3] == 1 &&
+                   op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32 &&
+                   (op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_F32) &&
+                   op->src[3]->type == GGML_TYPE_F32 && op->src[3]->ne[0] > 0 &&
+                   op->src[3]->ne[2] == op->ne[2] && op->src[3]->ne[3] == 1 &&
+                   op->src[4] != nullptr && op->src[4]->type == GGML_TYPE_I32 &&
+                   op->src[4]->ne[0] == op->ne[1] && op->src[4]->ne[1] == op->ne[2] &&
+                   op->src[0]->ne[0] >= op->ne[0] + 1 && (op->src[0]->ne[0] - 1) % op->ne[0] == 0 &&
+                   op->src[1]->ne[0] == op->src[2]->ne[0] &&
+                   op->src[3]->nb[0] == sizeof(float) && op->src[3]->ne[1] > 0 && op->src[4]->ne[0] % op->src[3]->ne[1] == 0 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]);
+        case GGML_OP_SUPER_EXPERT_ROUTE: {
+            int32_t mode = 0;
+            memcpy(&mode, op->op_params, sizeof(mode));
+            return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32 &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ((mode == 0 && op->type == GGML_TYPE_I32 &&
+                     op->ne[0] == op->src[0]->ne[0] && op->ne[1] == op->src[0]->ne[1] && op->ne[2] == 1 && op->ne[3] == 1) ||
+                    (mode == 1 && op->type == GGML_TYPE_F32 &&
+                     op->ne[0] == 1 && op->ne[1] == op->src[0]->ne[0] && op->ne[2] == op->src[0]->ne[1] && op->ne[3] == 1));
+        }
         case GGML_OP_MUL_MAT_ID_BACK_X:
             return ggml_mul_mat_id_back_x_supported_type(src0->type) && ggml_is_contiguous_rows(src0) && src0->ne[3] == 1 &&
                    src0->ne[0] % ggml_blck_size(src0->type) == 0 &&

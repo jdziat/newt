@@ -954,6 +954,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     layers           (params.layers),
     littlebit        (params.littlebit),
+    tequila          (params.tequila),
     zero3_opt        (params.zero3_opt),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -1011,11 +1012,36 @@ ggml_tensor * llm_graph_context::build_cvec(
     return cvec->apply_to(ctx0, cur, il);
 }
 
+ggml_tensor * llm_graph_context::build_tequila_mm(
+        const llama_tequila_linear & tq,
+        ggml_tensor * cur) const {
+    const int64_t d_in = tq.d_in;
+    GGML_ASSERT(cur->ne[0] == d_in);
+    if (cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) {
+        cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
+    }
+    const int64_t n = ggml_nelements(cur) / d_in;
+    ggml_tensor * x = (cur->ne[2] != 1 || cur->ne[3] != 1) ? ggml_reshape_2d(ctx0, cur, d_in, n) : cur;
+    return ggml_tequila_mul_mat(ctx0, tq.packed, tq.scales, tq.bias, x, d_in);
+}
+
+ggml_tensor * llm_graph_context::build_tequila_mm_id(
+        const llama_tequila_linear & tq,
+        ggml_tensor * cur,
+        ggml_tensor * ids) const {
+    if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float)) {
+        cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
+    }
+    return ggml_tequila_mul_mat_id(ctx0, tq.packed, tq.scales, tq.bias, cur, ids, tq.d_in);
+}
+
 ggml_tensor * llm_graph_context::build_littlebit_mm(
         const llama_littlebit_linear & lb,
         ggml_tensor * cur) const {
     // the op wants F32 activations with contiguous rows and a 2D shape [d_in, n]
-    const int64_t d_in = lb.primary.v->ne[1];
+    const bool is_tequila = (lb.tequila.packed != nullptr);
+    const int64_t d_in  = is_tequila ? lb.tequila.d_in : lb.primary.v->ne[1];
+    const int64_t d_out = is_tequila ? lb.tequila.packed->ne[1] : lb.primary.u->ne[1];
     GGML_ASSERT(cur->ne[0] == d_in);
     if (cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) {
         cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
@@ -1023,29 +1049,46 @@ ggml_tensor * llm_graph_context::build_littlebit_mm(
     const int64_t n = ggml_nelements(cur) / d_in;
     ggml_tensor * x = (cur->ne[2] != 1 || cur->ne[3] != 1) ? ggml_reshape_2d(ctx0, cur, d_in, n) : cur;
 
-    const auto & p = lb.primary;
-    if (lb.residual.u && lb.act_bits == 16 && !getenv("LLAMA_LITTLEBIT_UNFUSED")) {
-        const auto & r = lb.residual;
-        ggml_tensor * fused = ggml_littlebit_mul_mat_res(ctx0, p.u, x, p.v, p.h, p.g, p.l, r.u, r.v, r.h, r.g, r.l);
-        if (!p.u->buffer) {
-            return fused;
+    ggml_tensor * y = nullptr;
+    if (is_tequila) {
+        y = ggml_tequila_mul_mat(ctx0, lb.tequila.packed, lb.tequila.scales, lb.tequila.bias, x, d_in);
+    } else {
+        const auto & p = lb.primary;
+        if (lb.residual.u && lb.act_bits == 16 && !getenv("LLAMA_LITTLEBIT_UNFUSED")) {
+            const auto & r = lb.residual;
+            ggml_tensor * fused = ggml_littlebit_mul_mat_res(ctx0, p.u, x, p.v, p.h, p.g, p.l, r.u, r.v, r.h, r.g, r.l);
+            if (!p.u->buffer) {
+                y = fused;
+            } else {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(p.u->buffer));
+                if (!dev || ggml_backend_dev_supports_op(dev, fused)) {
+                    y = fused;
+                }
+            }
         }
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(p.u->buffer));
-        if (!dev || ggml_backend_dev_supports_op(dev, fused)) {
-            return fused;
+        if (!y) {
+            y = ggml_littlebit_mul_mat(ctx0, p.u, x, p.v, p.h, p.g, p.l);
+            if (lb.act_bits != 16) {
+                ggml_littlebit_set_act_bits(y, lb.act_bits);
+            }
+            if (lb.residual.u) {
+                const auto & r = lb.residual;
+                ggml_tensor * yr = ggml_littlebit_mul_mat(ctx0, r.u, x, r.v, r.h, r.g, r.l);
+                if (lb.act_bits != 16) {
+                    ggml_littlebit_set_act_bits(yr, lb.act_bits);
+                }
+                y = ggml_add(ctx0, y, yr);
+            }
         }
     }
-    ggml_tensor * y = ggml_littlebit_mul_mat(ctx0, p.u, x, p.v, p.h, p.g, p.l);
-    if (lb.act_bits != 16) {
-        ggml_littlebit_set_act_bits(y, lb.act_bits);
+    // Optional SpQR / Apple Super-Weights sparse CSR residual: y += W_sparse @ x
+    if (lb.sparse_row_ptr) {
+        y = ggml_add(ctx0, y, ggml_sparse_csr_mul_mat(ctx0, lb.sparse_row_ptr, lb.sparse_col_idx, lb.sparse_val, x, d_out));
     }
-    if (lb.residual.u) {
-        const auto & r = lb.residual;
-        ggml_tensor * yr = ggml_littlebit_mul_mat(ctx0, r.u, x, r.v, r.h, r.g, r.l);
-        if (lb.act_bits != 16) {
-            ggml_littlebit_set_act_bits(yr, lb.act_bits);
-        }
-        y = ggml_add(ctx0, y, yr);
+    // Optional KBVQ-MoE channel-wise affine bias correction: y += bias
+    if (lb.bias) {
+        ggml_tensor * b = (lb.bias->type == GGML_TYPE_F32) ? lb.bias : ggml_cast(ctx0, lb.bias, GGML_TYPE_F32);
+        y = ggml_add(ctx0, y, b);
     }
     return y;
 }
@@ -1077,6 +1120,12 @@ ggml_tensor * llm_graph_context::lora_w(ggml_tensor * t) const {
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
+    if (tequila && !tequila->empty()) {
+        auto it = tequila->find(w);
+        if (it != tequila->end()) {
+            return build_tequila_mm(it->second, cur);
+        }
+    }
     if (littlebit && !littlebit->empty()) {
         auto it = littlebit->find(w);
         if (it != littlebit->end()) {
@@ -1133,43 +1182,57 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
     if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float)) {
         cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
     }
-    const auto & p = lb.primary;
+    const bool is_tequila = (lb.tequila.packed != nullptr);
+    const int64_t d_out   = is_tequila ? lb.tequila.packed->ne[1] : lb.primary.u->ne[1];
     ggml_tensor * y = nullptr;
-    if (lb.residual.u && !getenv("LLAMA_LITTLEBIT_UNFUSED")) {
-        const auto & r = lb.residual;
-        ggml_tensor * fused = ggml_littlebit_mul_mat_id_res(ctx0, p.u, cur, p.v, p.h, p.g, p.l, ids, r.u, r.v, r.h, r.g, r.l);
-        if (!p.u->buffer) {
-            y = fused;
-        } else {
-            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(p.u->buffer));
-            if (!dev || ggml_backend_dev_supports_op(dev, fused)) {
+    if (is_tequila) {
+        y = ggml_tequila_mul_mat_id(ctx0, lb.tequila.packed, lb.tequila.scales, lb.tequila.bias, cur, ids, lb.tequila.d_in);
+    } else {
+        const auto & p = lb.primary;
+        if (lb.residual.u && !getenv("LLAMA_LITTLEBIT_UNFUSED")) {
+            const auto & r = lb.residual;
+            ggml_tensor * fused = ggml_littlebit_mul_mat_id_res(ctx0, p.u, cur, p.v, p.h, p.g, p.l, ids, r.u, r.v, r.h, r.g, r.l);
+            if (!p.u->buffer) {
                 y = fused;
+            } else {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(p.u->buffer));
+                if (!dev || ggml_backend_dev_supports_op(dev, fused)) {
+                    y = fused;
+                }
+            }
+        }
+        if (!y) {
+            y = ggml_littlebit_mul_mat_id(ctx0, p.u, cur, p.v, p.h, p.g, p.l, ids);
+            if (lb.residual.u) {
+                const auto & r = lb.residual;
+                y = ggml_add(ctx0, y, ggml_littlebit_mul_mat_id(ctx0, r.u, cur, r.v, r.h, r.g, r.l, ids));
             }
         }
     }
-    if (!y) {
-        y = ggml_littlebit_mul_mat_id(ctx0, p.u, cur, p.v, p.h, p.g, p.l, ids);
-        if (lb.residual.u) {
-            const auto & r = lb.residual;
-            y = ggml_add(ctx0, y, ggml_littlebit_mul_mat_id(ctx0, r.u, cur, r.v, r.h, r.g, r.l, ids));
-        }
-    }
-    // Optional Cross-Expert Shared Basis (BitsMoE / MoE-SVD): y += alpha[expert_id] * LB_shared(cur)
+    // Optional Cross-Expert Shared Basis (BitsMoE single or Sub-MoE K-cluster): y += alpha[expert_id] * LB_shared[group(expert_id)](cur)
     if (lb.shared.u) {
         const auto & s = lb.shared;
         const int64_t d_in = cur->ne[0];
         const int64_t n_x = cur->ne[1];
         const int64_t n_tok = cur->ne[2];
         const int64_t n_used = ids->ne[0];
-        ggml_tensor * cur_2d = ggml_reshape_2d(ctx0, cur, d_in, n_x * n_tok);
-        ggml_tensor * y_sh = ggml_littlebit_mul_mat(ctx0, s.u, cur_2d, s.v, s.h, s.g, s.l);
-        y_sh = ggml_reshape_3d(ctx0, y_sh, s.u->ne[1], n_x, n_tok);
-        if (n_x != n_used) {
-            y_sh = ggml_repeat(ctx0, y_sh, y);
+        ggml_tensor * ids_flat = (lb.shared_group_ids || lb.shared_alpha)
+            ? ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), n_used * n_tok) : nullptr;
+        ggml_tensor * y_sh = nullptr;
+        if (lb.shared_group_ids) {
+            ggml_tensor * gmap_2d = ggml_reshape_2d(ctx0, lb.shared_group_ids, 1, lb.shared_group_ids->ne[0]);
+            ggml_tensor * gids = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, gmap_2d, ids_flat), n_used, n_tok);
+            y_sh = ggml_littlebit_mul_mat_id(ctx0, s.u, cur, s.v, s.h, s.g, s.l, gids);
+        } else {
+            ggml_tensor * cur_2d = ggml_reshape_2d(ctx0, cur, d_in, n_x * n_tok);
+            y_sh = ggml_littlebit_mul_mat(ctx0, s.u, cur_2d, s.v, s.h, s.g, s.l);
+            y_sh = ggml_reshape_3d(ctx0, y_sh, s.u->ne[1], n_x, n_tok);
+            if (n_x != n_used) {
+                y_sh = ggml_repeat(ctx0, y_sh, y);
+            }
         }
         if (lb.shared_alpha) {
             ggml_tensor * alpha_2d = ggml_reshape_2d(ctx0, lb.shared_alpha, 1, lb.shared_alpha->ne[0]);
-            ggml_tensor * ids_flat = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), n_used * n_tok);
             ggml_tensor * a_sel = ggml_get_rows(ctx0, alpha_2d, ids_flat);
             if (a_sel->type != GGML_TYPE_F32) {
                 a_sel = ggml_cast(ctx0, a_sel, GGML_TYPE_F32);
@@ -1179,6 +1242,31 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
         }
         y = ggml_add(ctx0, y, y_sh);
     }
+    // Optional SpQR / Apple Super-Weights sparse CSR residual: y += W_sparse[e] @ x
+    if (lb.sparse_row_ptr) {
+        y = ggml_add(ctx0, y, ggml_sparse_csr_mul_mat_id(ctx0, lb.sparse_row_ptr, lb.sparse_col_idx, lb.sparse_val, cur, ids, d_out));
+    }
+    // Optional KBVQ-MoE channel-wise affine bias correction: y += bias[:, e]
+    if (lb.bias) {
+        const int64_t n_used = ids->ne[0];
+        const int64_t n_tok  = cur->ne[2];
+        ggml_tensor * ids_flat = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), n_used * n_tok);
+        ggml_tensor * bias_sel = ggml_get_rows(ctx0, lb.bias, ids_flat);
+        if (bias_sel->type != GGML_TYPE_F32) {
+            bias_sel = ggml_cast(ctx0, bias_sel, GGML_TYPE_F32);
+        }
+        bias_sel = ggml_reshape_3d(ctx0, bias_sel, d_out, n_used, n_tok);
+        y = ggml_add(ctx0, y, bias_sel);
+    }
+    // Optional intra-layer Super-Expert mixed-precision dense bypass (100% CUDA-graph safe, zero host sync):
+    // For routed experts present in se_ids, replace low-bit output with exact high-precision dense MUL_MAT_ID output.
+    if (lb.se_ids && lb.se_weights) {
+        ggml_tensor * se_slot_ids = ggml_super_expert_route_ids (ctx0, ids, lb.se_ids);
+        ggml_tensor * se_mask     = ggml_super_expert_route_mask(ctx0, ids, lb.se_ids);
+        ggml_tensor * y_se        = ggml_mul_mat_id(ctx0, lb.se_weights, cur, se_slot_ids);
+        ggml_tensor * inv_mask    = ggml_scale_bias(ctx0, se_mask, -1.0f, 1.0f);
+        y = ggml_add(ctx0, ggml_mul(ctx0, y, inv_mask), ggml_mul(ctx0, y_se, se_mask));
+    }
     return y;
 }
 
@@ -1186,6 +1274,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids) const {
+    if (tequila && !tequila->empty()) {
+        auto it = tequila->find(w);
+        if (it != tequila->end()) {
+            return build_tequila_mm_id(it->second, cur, ids);
+        }
+    }
     if (littlebit && !littlebit->empty()) {
         auto it = littlebit->find(w);
         if (it != littlebit->end()) {

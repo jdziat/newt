@@ -167,6 +167,14 @@ uint32_t llama_hparams::n_embd_r() const {
         return n_embd * (n_shortconv_l_cache - 1);
     }
 
+    if (zaya_cca_time0 != 0) {
+        // ZAYA1.5 CCA causal conv history: conv_k = (cca_time0 - 1) + (cca_time1 - 1) tokens of [q; k]
+        const uint32_t conv_k = (zaya_cca_time0 > 0 ? zaya_cca_time0 - 1 : 0) +
+                                (zaya_cca_time1 > 0 ? zaya_cca_time1 - 1 : 0);
+        const uint32_t conv_ch = n_head(0) * n_embd_head_k + n_head_kv(0) * n_embd_head_k;
+        return conv_k * conv_ch;
+    }
+
     if (n_embd_head_kda != 0) {
         // for Kimi KDA layers
         // Conv state for Q, K, V: 3 * (d_conv - 1) * n_head * head_dim
@@ -194,6 +202,11 @@ uint32_t llama_hparams::n_embd_s() const {
         // Full recurrent state: head_dim * head_dim * n_head
         // h tensor shape for delta attention: [head_dim, head_dim, n_head]
         return n_embd_head_kda * n_embd_head_kda * tp_n_head_kda();  // 128 * 128 * 32 = 524288 (this rank's heads under TP)
+    }
+
+    if (zaya_cca_time0 != 0) {
+        // ZAYA1.5 CCA delayed value state: previous token's v_proj_delayed (half of n_embd_v_gqa)
+        return (n_head_kv(0) * n_embd_head_v) / 2;
     }
 
     // corresponds to Mamba's ssm_states size (qwen4exp under TP: this rank's value heads)

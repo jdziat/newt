@@ -2328,6 +2328,28 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                         type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_ZAYA:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,  hparams.n_ff_exp);
+                ml.get_key(LLM_KV_ZAYA_CCA_TIME0,              hparams.zaya_cca_time0,        false);
+                ml.get_key(LLM_KV_ZAYA_CCA_TIME1,              hparams.zaya_cca_time1,        false);
+                ml.get_key(LLM_KV_ZAYA_ROUTER_HIDDEN_SIZE,     hparams.zaya_router_hidden,    false);
+                ml.get_key(LLM_KV_ZAYA_DIFF_BLOCK_SIZE,        hparams.zaya_diff_block_size,  false);
+                ml.get_key(LLM_KV_ZAYA_DIFF_MARKOV_RANK,       hparams.zaya_diff_markov_rank, false);
+                ml.get_key(LLM_KV_ZAYA_DIFF_MASK_TOKEN_ID,     hparams.zaya_diff_mask_token,  false);
+
+                if (hparams.zaya_cca_time0 == 0)     { hparams.zaya_cca_time0     = 2; }
+                if (hparams.zaya_cca_time1 == 0)     { hparams.zaya_cca_time1     = 2; }
+                if (hparams.zaya_router_hidden == 0) { hparams.zaya_router_hidden = 256; }
+
+                std::fill(hparams.recurrent_layer_arr.begin(), hparams.recurrent_layer_arr.end(), true);
+
+                switch (hparams.n_layer) {
+                    case 40: type = LLM_TYPE_8B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_HUNYUAN_MOE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -3359,23 +3381,27 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         ggml_backend_buffer_type_t first_moved_from_buft = nullptr;
         ggml_backend_buffer_type_t first_moved_to_buft = nullptr;
 
-        // Buffer type for the factors of a LittleBit linear: the first buffer type of the layer's list that takes a plain
-        // F16 vector (the scales are consumed by GGML_OP_MUL-like ops). The CPU "extra" types (repack) only accept
-        // MUL_MAT weights and would corrupt the load, so the dense weight's own selection must not be used.
-        auto littlebit_buft = [&](const LLM_TN_IMPL & tn, ggml_tensor * l_meta) -> ggml_backend_buffer_type_t {
+        // Helper: resolve the layer's buffer-type list for a tensor name.
+        auto layer_buft_list = [&](const LLM_TN_IMPL & tn) -> buft_list_t * {
             llm_tensor_info info;
             try {
                 info = llm_tensor_info_for(tn.tensor);
             } catch (const std::out_of_range &) {
                 throw std::runtime_error(format("missing tensor info mapping for %s", tn.str().c_str()));
             }
-            buft_list_t * buft_list = nullptr;
             switch (info.layer) {
-                case LLM_TENSOR_LAYER_INPUT:     buft_list = pimpl->dev_input.buft_list;             break;
-                case LLM_TENSOR_LAYER_OUTPUT:    buft_list = pimpl->dev_output.buft_list;            break;
-                case LLM_TENSOR_LAYER_REPEATING: buft_list = pimpl->dev_layer.at(tn.bid).buft_list;  break;
+                case LLM_TENSOR_LAYER_INPUT:     return pimpl->dev_input.buft_list;
+                case LLM_TENSOR_LAYER_OUTPUT:    return pimpl->dev_output.buft_list;
+                case LLM_TENSOR_LAYER_REPEATING: return pimpl->dev_layer.at(tn.bid).buft_list;
                 default: GGML_ABORT("invalid layer %d for tensor %s", info.layer, tn.str().c_str());
             }
+        };
+
+        // Buffer type for the factors of a LittleBit/Tequila linear: the first buffer type of the layer's list that takes a plain
+        // F16/F32 vector (the scales are consumed by GGML_OP_MUL-like ops). The CPU "extra" types (repack) only accept
+        // MUL_MAT weights and would corrupt the load, so the dense weight's own selection must not be used.
+        auto littlebit_buft = [&](const LLM_TN_IMPL & tn, ggml_tensor * l_meta) -> ggml_backend_buffer_type_t {
+            buft_list_t * buft_list = layer_buft_list(tn);
             ggml_backend_buffer_type_t buft = select_weight_buft(hparams, l_meta, GGML_OP_MUL, *buft_list);
             if (!buft) {
                 throw std::runtime_error(format("littlebit: no compatible buffer type for the factors of %s", tn.str().c_str()));
@@ -3389,6 +3415,86 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 buft = ggml_backend_dev_buffer_type(cpu_dev);
             }
             return buft;
+        };
+
+        // Optional Tier-2 enhancements shared by LittleBit and Tequila linears:
+        //   - <base>.lb.bias: KBVQ-MoE channel-wise affine bias correction (F32/F16 [d_out] or [d_out, n_expert])
+        //   - <base>.lb.sparse_{row_ptr,col_idx,val}: SpQR / Apple Super-Weights sparse CSR residual
+        //   - <base>.se_ids + <base>.se_weights: intra-layer Super-Expert mixed-precision dense bypass (3D stacks)
+        auto load_tier2_enhancements = [&](
+                const LLM_TN_IMPL & tn,
+                const std::string & base,
+                bool stack,
+                int64_t d_in,
+                int64_t d_out,
+                int64_t n_expert,
+                ggml_context * ctx,
+                llama_littlebit_linear & lb) {
+            if (ml.get_tensor_meta((base + ".lb.bias").c_str())) {
+                if (stack) {
+                    lb.bias = ml.create_tensor(ctx, base + ".lb.bias", { d_out, n_expert }, 0);
+                } else {
+                    lb.bias = ml.create_tensor(ctx, base + ".lb.bias", { d_out }, 0);
+                }
+                if (lb.bias->type != GGML_TYPE_F32 && lb.bias->type != GGML_TYPE_F16) {
+                    throw std::runtime_error(format("littlebit: '%s.lb.bias' must be F32 or F16", base.c_str()));
+                }
+            }
+            if (const ggml_tensor * rp_meta = ml.get_tensor_meta((base + ".lb.sparse_row_ptr").c_str())) {
+                const ggml_tensor * ci_meta = ml.get_tensor_meta((base + ".lb.sparse_col_idx").c_str());
+                const ggml_tensor * vl_meta = ml.get_tensor_meta((base + ".lb.sparse_val").c_str());
+                if (!ci_meta || !vl_meta) {
+                    throw std::runtime_error(format("littlebit: '%s.lb.sparse_row_ptr' requires sparse_col_idx and sparse_val", base.c_str()));
+                }
+                if (ci_meta->ne[0] != vl_meta->ne[0]) {
+                    throw std::runtime_error(format("littlebit: '%s' sparse_col_idx (%lld) != sparse_val (%lld)",
+                            base.c_str(), (long long) ci_meta->ne[0], (long long) vl_meta->ne[0]));
+                }
+                const int64_t expected_rp = stack ? (d_out * n_expert + 1) : (d_out + 1);
+                if (rp_meta->ne[0] != expected_rp) {
+                    throw std::runtime_error(format("littlebit: '%s.lb.sparse_row_ptr' length %lld != expected %lld",
+                            base.c_str(), (long long) rp_meta->ne[0], (long long) expected_rp));
+                }
+                lb.sparse_row_ptr = ml.create_tensor(ctx, base + ".lb.sparse_row_ptr", { expected_rp }, 0);
+                lb.sparse_col_idx = ml.create_tensor(ctx, base + ".lb.sparse_col_idx", { ci_meta->ne[0] }, 0);
+                lb.sparse_val     = ml.create_tensor(ctx, base + ".lb.sparse_val",     { vl_meta->ne[0] }, 0);
+                if (lb.sparse_row_ptr->type != GGML_TYPE_I32 || lb.sparse_col_idx->type != GGML_TYPE_I32 ||
+                    (lb.sparse_val->type != GGML_TYPE_F16 && lb.sparse_val->type != GGML_TYPE_F32)) {
+                    throw std::runtime_error(format("littlebit: '%s' sparse CSR tensors have wrong types (want I32/I32/F16|F32)", base.c_str()));
+                }
+            }
+            if (stack) {
+                if (const ggml_tensor * se_ids_meta = ml.get_tensor_meta((base + ".se_ids").c_str())) {
+                    ggml_tensor * se_w_meta = ml.get_tensor_meta((base + ".se_weights").c_str());
+                    if (!se_w_meta) {
+                        throw std::runtime_error(format("littlebit: '%s.se_ids' requires '%s.se_weights'", base.c_str(), base.c_str()));
+                    }
+                    const int64_t n_se = se_ids_meta->ne[0];
+                    if (n_se <= 0 || n_se > n_expert || se_ids_meta->ne[1] != 1 || se_ids_meta->ne[2] != 1) {
+                        throw std::runtime_error(format("littlebit: '%s.se_ids' has invalid count %lld (n_expert=%lld)",
+                                base.c_str(), (long long) n_se, (long long) n_expert));
+                    }
+                    lb.se_ids = ml.create_tensor(ctx, base + ".se_ids", { n_se }, 0);
+                    if (lb.se_ids->type != GGML_TYPE_I32) {
+                        throw std::runtime_error(format("littlebit: '%s.se_ids' must be I32", base.c_str()));
+                    }
+                    buft_list_t * se_buft_list = layer_buft_list(tn);
+                    ggml_backend_buffer_type_t se_buft = select_weight_buft(hparams, se_w_meta, GGML_OP_MUL_MAT_ID, *se_buft_list);
+                    if (!se_buft) {
+                        throw std::runtime_error(format("littlebit: no compatible buffer type for '%s.se_weights'", base.c_str()));
+                    }
+                    auto * se_dev = ggml_backend_buft_get_device(se_buft);
+                    if (ml.use_mmap && se_dev && se_buft == ggml_backend_dev_host_buffer_type(se_dev)) {
+                        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                        if (!cpu_dev) {
+                            throw std::runtime_error("no CPU backend found");
+                        }
+                        se_buft = ggml_backend_dev_buffer_type(cpu_dev);
+                    }
+                    ggml_context * se_ctx = ctx_for_buft(se_buft);
+                    lb.se_weights = ml.create_tensor(se_ctx, base + ".se_weights", { d_in, d_out, n_se }, 0);
+                }
+            }
         };
 
         // Creates the factor tensors of one LittleBit linear and returns the shape-only placeholder for the dense weight
@@ -3410,7 +3516,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             ggml_backend_buffer_type_t buft = littlebit_buft(tn, l_meta);
             ggml_context * ctx = ctx_for_buft(buft);
 
-            auto make_path = [&](const std::string & prefix, bool required, bool is_stack, llama_littlebit_path & p) {
+            auto make_path = [&](const std::string & prefix, bool required, int64_t stack_slices, llama_littlebit_path & p) {
                 const ggml_tensor * lm = ml.get_tensor_meta((prefix + ".l").c_str());
                 if (!lm) {
                     if (required) {
@@ -3420,16 +3526,16 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 }
                 const int64_t r  = lm->ne[0];
                 const int64_t rb = (r + 7) / 8;
-                if (is_stack) {
-                    if (lm->ne[1] != n_expert || lm->ne[2] != 1) {
-                        throw std::runtime_error(format("littlebit: '%s.l' has %lld expert slices, the model has %lld experts",
-                                prefix.c_str(), (long long) lm->ne[1], (long long) n_expert));
+                if (stack_slices > 0) {
+                    if (lm->ne[1] != stack_slices || lm->ne[2] != 1) {
+                        throw std::runtime_error(format("littlebit: '%s.l' has %lld slices, expected %lld",
+                                prefix.c_str(), (long long) lm->ne[1], (long long) stack_slices));
                     }
-                    p.u = ml.create_tensor(ctx, prefix + ".u_sign", { rb, d_out, n_expert }, 0);
-                    p.v = ml.create_tensor(ctx, prefix + ".v_sign", { rb, d_in,  n_expert }, 0);
-                    p.h = ml.create_tensor(ctx, prefix + ".h",      { d_out,     n_expert }, 0);
-                    p.g = ml.create_tensor(ctx, prefix + ".g",      { d_in,      n_expert }, 0);
-                    p.l = ml.create_tensor(ctx, prefix + ".l",      { r,         n_expert }, 0);
+                    p.u = ml.create_tensor(ctx, prefix + ".u_sign", { rb, d_out, stack_slices }, 0);
+                    p.v = ml.create_tensor(ctx, prefix + ".v_sign", { rb, d_in,  stack_slices }, 0);
+                    p.h = ml.create_tensor(ctx, prefix + ".h",      { d_out,     stack_slices }, 0);
+                    p.g = ml.create_tensor(ctx, prefix + ".g",      { d_in,      stack_slices }, 0);
+                    p.l = ml.create_tensor(ctx, prefix + ".l",      { r,         stack_slices }, 0);
                 } else {
                     p.u = ml.create_tensor(ctx, prefix + ".u_sign", { rb, d_out }, 0);
                     p.v = ml.create_tensor(ctx, prefix + ".v_sign", { rb, d_in  }, 0);
@@ -3443,10 +3549,24 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 }
             };
             llama_littlebit_linear lb;
-            make_path(base + ".lb", true, stack, lb.primary);
-            make_path(base + ".lb_res", false, stack, lb.residual);
+            make_path(base + ".lb", true, stack ? n_expert : 0, lb.primary);
+            make_path(base + ".lb_res", false, stack ? n_expert : 0, lb.residual);
             if (stack) {
-                make_path(base + ".lb_shared", false, false, lb.shared);
+                const ggml_tensor * gmeta = ml.get_tensor_meta((base + ".lb_shared.group_ids").c_str());
+                if (gmeta) {
+                    const ggml_tensor * sh_l = ml.get_tensor_meta((base + ".lb_shared.l").c_str());
+                    if (!sh_l || sh_l->ne[1] <= 0) {
+                        throw std::runtime_error(format("littlebit: '%s.lb_shared.group_ids' requires stacked '%s.lb_shared.l' [r, K]",
+                                base.c_str(), base.c_str()));
+                    }
+                    make_path(base + ".lb_shared", true, sh_l->ne[1], lb.shared);
+                    lb.shared_group_ids = ml.create_tensor(ctx, base + ".lb_shared.group_ids", { n_expert }, 0);
+                    if (lb.shared_group_ids->type != GGML_TYPE_I32) {
+                        throw std::runtime_error(format("littlebit: '%s.lb_shared.group_ids' must be I32", base.c_str()));
+                    }
+                } else {
+                    make_path(base + ".lb_shared", false, 0, lb.shared);
+                }
                 if (lb.shared.u) {
                     lb.shared_alpha = ml.create_tensor(ctx, base + ".lb_shared.alpha", { n_expert }, 0);
                     if (lb.shared_alpha->type != GGML_TYPE_F32 && lb.shared_alpha->type != GGML_TYPE_F16) {
@@ -3454,6 +3574,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     }
                 }
             }
+            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb);
             // activation precision of the student (W1Ax): optional key, absent = 16 (format.md, "Activation bits")
             if (const int kid = gguf_find_key(ml.meta.get(), "littlebit.act_bits"); kid >= 0) {
                 const uint32_t ab = gguf_get_val_u32(ml.meta.get(), kid);
@@ -3485,6 +3606,78 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             return ph;
         };
 
+        // Creates the tensors of a Tequila 1.58-bit (TQ1_58) linear or MoE expert stack and registers it in the
+        // placeholder map (coexists seamlessly with LittleBit, IQ2_XXS, Q4_K, Q6_K, F16 in ParetoQ hybrid GGUFs).
+        auto create_tequila_linear = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) -> ggml_tensor * {
+            const std::string base = tn.str();
+            ggml_tensor * p_meta = ml.get_tensor_meta((base + ".tq158.packed").c_str());
+            if (!p_meta) {
+                return nullptr;
+            }
+            if (ne.size() != 2 && ne.size() != 3) {
+                throw std::runtime_error(format("tequila: '%s' is neither a 2D linear nor a 3D expert stack", base.c_str()));
+            }
+            const bool    stack    = ne.size() == 3;
+            const int64_t d_in     = *ne.begin(), d_out = *(ne.begin() + 1);
+            const int64_t n_expert = stack ? *(ne.begin() + 2) : 1;
+
+            int64_t tq_d_in = d_in;
+            if (const int kd = gguf_find_key(ml.meta.get(), ("tequila." + base + ".d_in").c_str()); kd >= 0) {
+                tq_d_in = (int64_t) gguf_get_val_u32(ml.meta.get(), kd);
+                if (tq_d_in != d_in) {
+                    throw std::runtime_error(format("tequila: '%s' metadata d_in=%lld != expected %lld",
+                            base.c_str(), (long long) tq_d_in, (long long) d_in));
+                }
+            }
+            const int64_t packed_cols = (tq_d_in + 4) / 5;
+            ggml_tensor * s_meta = ml.get_tensor_meta((base + ".tq158.scales").c_str());
+            if (!s_meta) {
+                throw std::runtime_error(format("tequila: missing tensor '%s.tq158.scales'", base.c_str()));
+            }
+            ggml_backend_buffer_type_t buft = littlebit_buft(tn, s_meta);
+            ggml_context * ctx = ctx_for_buft(buft);
+
+            llama_littlebit_linear lb;
+            auto & tq = lb.tequila;
+            tq.d_in = tq_d_in;
+            const int64_t s_ne0 = (s_meta->ne[0] == 1) ? 1 : d_out;
+            if (stack) {
+                tq.packed = ml.create_tensor(ctx, base + ".tq158.packed", { packed_cols, d_out, n_expert }, 0);
+                tq.scales = ml.create_tensor(ctx, base + ".tq158.scales", { s_ne0, n_expert }, 0);
+                if (ml.get_tensor_meta((base + ".tq158.bias").c_str())) {
+                    tq.bias = ml.create_tensor(ctx, base + ".tq158.bias", { d_out, n_expert }, 0);
+                }
+            } else {
+                tq.packed = ml.create_tensor(ctx, base + ".tq158.packed", { packed_cols, d_out }, 0);
+                tq.scales = ml.create_tensor(ctx, base + ".tq158.scales", { s_ne0 }, 0);
+                if (ml.get_tensor_meta((base + ".tq158.bias").c_str())) {
+                    tq.bias = ml.create_tensor(ctx, base + ".tq158.bias", { d_out }, 0);
+                }
+            }
+            if (tq.packed->type != GGML_TYPE_I8) {
+                throw std::runtime_error(format("tequila: '%s.tq158.packed' must be I8", base.c_str()));
+            }
+            if (tq.scales->type != GGML_TYPE_F16 && tq.scales->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("tequila: '%s.tq158.scales' must be F16 or F32", base.c_str()));
+            }
+            if (tq.bias && tq.bias->type != GGML_TYPE_F32 && tq.bias->type != GGML_TYPE_F16) {
+                throw std::runtime_error(format("tequila: '%s.tq158.bias' must be F32 or F16", base.c_str()));
+            }
+
+            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb);
+
+            if (!littlebit_ctx) {
+                ggml_init_params ip = { ggml_tensor_overhead() * (size_t) (hparams.n_layer * 32 + 64), nullptr, /*no_alloc =*/ true };
+                littlebit_ctx.reset(ggml_init(ip));
+                GGML_ASSERT(littlebit_ctx);
+            }
+            ggml_tensor * ph = stack ? ggml_new_tensor_3d(littlebit_ctx.get(), GGML_TYPE_F16, d_in, d_out, n_expert)
+                                     : ggml_new_tensor_2d(littlebit_ctx.get(), GGML_TYPE_F16, d_in, d_out);
+            ggml_set_name(ph, base.c_str());
+            littlebit.emplace(ph, lb);
+            return ph;
+        };
+
         // Which tensors base-weight ZeRO-3 may keep as a host mapping: the weights a full fine-tune trains (not the token embedding or the rope tables, which the trainer never
         // trains), and only in the architectures whose graph builders read them through the model slots. Quantized tensors are frozen and stay on the device.
         auto zero3_shard_eligible = [&](llm_tensor which, const ggml_tensor * t_meta, int duplicated) {
@@ -3500,6 +3693,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             if (!t_meta) {
                 // LittleBit: the linear is stored as factors, "<name>.lb.*" (and "<name>.lb_res.*" for the residual path)
                 if (ggml_tensor * ph = create_littlebit_linear(tn, ne)) {
+                    return ph;
+                }
+                // Tequila 1.58-bit (TQ1_58): packed 5-trit-per-byte ternary linear, "<name>.tq158.*"
+                if (ggml_tensor * ph = create_tequila_linear(tn, ne)) {
                     return ph;
                 }
                 if (flags & TENSOR_NOT_REQUIRED) {
@@ -7357,6 +7554,85 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                     }
                 } break;
+            case LLM_ARCH_ZAYA:
+                {
+                    const int64_t n_head_0   = hparams.n_head(0);
+                    const int64_t n_head_kv0 = hparams.n_head_kv(0);
+                    const int64_t n_embd_q   = n_head_0   * n_embd_head_k;
+                    const int64_t n_embd_k   = n_head_kv0 * n_embd_head_k;
+                    const int64_t n_embd_v   = n_head_kv0 * n_embd_head_v;
+                    const int64_t conv_ch    = n_embd_q + n_embd_k;
+                    const int64_t conv_grp   = n_head_0 + n_head_kv0;
+                    const int64_t r_hid      = hparams.zaya_router_hidden;
+                    const int64_t n_rcls     = n_expert + 1; // +1 skip expert
+                    const int64_t n_ff_exp   = hparams.n_ff_exp;
+
+                    tok_embd      = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,    "weight"), {n_embd, n_vocab}, 0);
+                    zaya_in_scale = create_tensor(tn(LLM_TENSOR_ZAYA_IN_SCALE, "weight"), {n_embd}, 0);
+                    zaya_in_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_IN_BIAS,  "weight"), {n_embd}, 0);
+                    output_norm   = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,   "weight"), {n_embd}, 0);
+                    output        = create_tensor(tn(LLM_TENSOR_OUTPUT,        "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (output == NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    // Optional self-speculative diffusion draft heads (dspark_markov)
+                    zaya_diff_output = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (hparams.zaya_diff_markov_rank > 0) {
+                        const int64_t mr = hparams.zaya_diff_markov_rank;
+                        zaya_diff_markov_w1 = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W1, "weight"), {mr, n_vocab}, TENSOR_NOT_REQUIRED);
+                        zaya_diff_markov_w2 = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W2, "weight"), {n_vocab, mr}, TENSOR_NOT_REQUIRED);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        auto & zw    = layer.zaya;
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        layer.wq        = create_tensor(tn(LLM_TENSOR_ATTN_Q,    "weight", i), {n_embd, n_embd_q}, 0);
+                        layer.wk        = create_tensor(tn(LLM_TENSOR_ATTN_K,    "weight", i), {n_embd, n_embd_k}, 0);
+                        layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), {n_embd_q, n_embd}, 0);
+
+                        zw.attn_v_cur      = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_V_CUR,    "weight", i), {n_embd, n_embd_v / 2}, 0);
+                        zw.attn_v_del      = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_V_DEL,    "weight", i), {n_embd, n_embd_v / 2}, 0);
+                        zw.attn_conv_dw    = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_CONV_DW,  "weight", i), {hparams.zaya_cca_time0, conv_ch}, 0);
+                        zw.attn_conv_dw_b  = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_CONV_DW,  "bias",   i), {conv_ch}, TENSOR_NOT_REQUIRED);
+                        zw.attn_conv_grp   = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_CONV_GRP, "weight", i), {n_embd_head_k, n_embd_head_k, conv_grp, hparams.zaya_cca_time1}, 0);
+                        zw.attn_conv_grp_b = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_CONV_GRP, "bias",   i), {conv_ch}, TENSOR_NOT_REQUIRED);
+                        zw.attn_qk_temp    = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_QK_TEMP,  "weight", i), {n_head_kv0}, 0);
+
+                        zw.attn_res_h_scale = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_RES_H_SCALE, "weight", i), {n_embd}, 0);
+                        zw.attn_res_h_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_RES_H_BIAS,  "weight", i), {n_embd}, 0);
+                        zw.attn_res_r_scale = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_RES_R_SCALE, "weight", i), {n_embd}, 0);
+                        zw.attn_res_r_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_RES_R_BIAS,  "weight", i), {n_embd}, 0);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+                        zw.ffn_res_h_scale = create_tensor(tn(LLM_TENSOR_ZAYA_FFN_RES_H_SCALE, "weight", i), {n_embd}, 0);
+                        zw.ffn_res_h_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_FFN_RES_H_BIAS,  "weight", i), {n_embd}, 0);
+                        zw.ffn_res_r_scale = create_tensor(tn(LLM_TENSOR_ZAYA_FFN_RES_R_SCALE, "weight", i), {n_embd}, 0);
+                        zw.ffn_res_r_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_FFN_RES_R_BIAS,  "weight", i), {n_embd}, 0);
+
+                        // Cross-layer EDA router
+                        zw.gate_down      = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_DOWN,     "weight", i), {n_embd, r_hid}, 0);
+                        zw.gate_down_b    = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_DOWN,     "bias",   i), {r_hid}, 0);
+                        if (i > 0) {
+                            zw.gate_eda_scale = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_EDA_SCALE, "weight", i), {r_hid}, 0);
+                        }
+                        zw.gate_mlp_norm  = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_NORM, "weight", i), {r_hid}, 0);
+                        zw.gate_mlp_fc1   = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_FC1,  "weight", i), {r_hid, r_hid}, 0);
+                        zw.gate_mlp_fc1_b = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_FC1,  "bias",   i), {r_hid}, 0);
+                        zw.gate_mlp_fc2   = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_FC2,  "weight", i), {r_hid, r_hid}, 0);
+                        zw.gate_mlp_fc2_b = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_FC2,  "bias",   i), {r_hid}, 0);
+                        zw.gate_mlp_out   = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_OUT,  "weight", i), {r_hid, n_rcls}, 0);
+                        zw.gate_bal_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_BAL_BIAS, "weight", i), {n_rcls}, 0);
+
+                        // Routed experts (supports dense, LittleBit Sub-MoE, Tequila TQ1_58, Super-Expert, KBVQ)
+                        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+                    }
+                } break;
             case LLM_ARCH_FALCON_H1:
                 {
                     // Common
@@ -9617,7 +9893,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // layer filters, so pick the right one here
                     llama_memory_hybrid::layer_filter_cb filter_attn = nullptr;
                     llama_memory_hybrid::layer_filter_cb filter_recr = nullptr;
-                    if (arch == LLM_ARCH_FALCON_H1) {
+                    if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_ZAYA) {
                         filter_attn = [&](int32_t) { return true; };
                         filter_recr = [&](int32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -10186,6 +10462,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_falcon_h1>(*this, params);
             } break;
+        case LLM_ARCH_ZAYA:
+            {
+                llm = std::make_unique<llm_build_zaya>(*this, params);
+            } break;
         case LLM_ARCH_LFM2:
         case LLM_ARCH_LFM2MOE:
             {
@@ -10497,6 +10777,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         // the pairs of head values are offset by n_rot/2
         case LLM_ARCH_FALCON:
         case LLM_ARCH_FALCON_H1:
+        case LLM_ARCH_ZAYA:
         case LLM_ARCH_GROK:
         case LLM_ARCH_DBRX:
         case LLM_ARCH_BERT:

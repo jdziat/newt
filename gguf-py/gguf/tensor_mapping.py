@@ -1989,6 +1989,74 @@ class TensorNameMap:
                 "model.layers.{bid}.post_attention_layernorm",
             ),
         },
+        MODEL_ARCH.ZAYA: {
+            MODEL_TENSOR.ATTN_Q: (
+                "model.layers.{bid}.self_attn.qkv_proj.q_proj",
+            ),
+            MODEL_TENSOR.ATTN_K: (
+                "model.layers.{bid}.self_attn.qkv_proj.k_proj",
+            ),
+            MODEL_TENSOR.ZAYA_ATTN_V_CUR: (
+                "model.layers.{bid}.self_attn.qkv_proj.v_proj_current",
+            ),
+            MODEL_TENSOR.ZAYA_ATTN_V_DEL: (
+                "model.layers.{bid}.self_attn.qkv_proj.v_proj_delayed",
+            ),
+            MODEL_TENSOR.ZAYA_ATTN_CONV_DW: (
+                "model.layers.{bid}.self_attn.qkv_proj.conv_qk_depthwise",
+            ),
+            MODEL_TENSOR.ZAYA_ATTN_CONV_GRP: (
+                "model.layers.{bid}.self_attn.qkv_proj.conv_qk_grouped",
+            ),
+            MODEL_TENSOR.ZAYA_ATTN_QK_TEMP: (
+                "model.layers.{bid}.self_attn.qk_norm.temp",
+            ),
+            MODEL_TENSOR.ZAYA_ATTN_RES_H_SCALE: (
+                "model.layers.{bid}.post_attention_residual_scale.hidden_states_scale",
+            ),
+            MODEL_TENSOR.ZAYA_ATTN_RES_H_BIAS: (
+                "model.layers.{bid}.post_attention_residual_scale.hidden_states_bias",
+            ),
+            MODEL_TENSOR.ZAYA_ATTN_RES_R_SCALE: (
+                "model.layers.{bid}.post_attention_residual_scale.residual_scale",
+            ),
+            MODEL_TENSOR.ZAYA_ATTN_RES_R_BIAS: (
+                "model.layers.{bid}.post_attention_residual_scale.residual_bias",
+            ),
+            MODEL_TENSOR.ZAYA_FFN_RES_H_SCALE: (
+                "model.layers.{bid}.post_mlp_residual_scale.hidden_states_scale",
+            ),
+            MODEL_TENSOR.ZAYA_FFN_RES_H_BIAS: (
+                "model.layers.{bid}.post_mlp_residual_scale.hidden_states_bias",
+            ),
+            MODEL_TENSOR.ZAYA_FFN_RES_R_SCALE: (
+                "model.layers.{bid}.post_mlp_residual_scale.residual_scale",
+            ),
+            MODEL_TENSOR.ZAYA_FFN_RES_R_BIAS: (
+                "model.layers.{bid}.post_mlp_residual_scale.residual_bias",
+            ),
+            MODEL_TENSOR.ZAYA_GATE_DOWN: (
+                "model.layers.{bid}.mlp.gate.down_proj",
+            ),
+            MODEL_TENSOR.ZAYA_GATE_EDA_SCALE: (
+                "model.layers.{bid}.mlp.gate.router_states_scale",
+            ),
+            MODEL_TENSOR.ZAYA_GATE_MLP_NORM: (
+                "model.layers.{bid}.mlp.gate.router_mlp.norm",
+            ),
+            MODEL_TENSOR.ZAYA_GATE_MLP_FC1: (
+                "model.layers.{bid}.mlp.gate.router_mlp.fc1",
+            ),
+            MODEL_TENSOR.ZAYA_GATE_MLP_FC2: (
+                "model.layers.{bid}.mlp.gate.router_mlp.fc2",
+            ),
+            MODEL_TENSOR.ZAYA_GATE_MLP_OUT: (
+                "model.layers.{bid}.mlp.gate.router_mlp.out_proj",
+            ),
+            MODEL_TENSOR.ZAYA_GATE_BAL_BIAS: (
+                "model.layers.{bid}.mlp.gate.balancing_biases",
+            ),
+        },
     }
 
     mapping: dict[str, tuple[MODEL_TENSOR, str]]

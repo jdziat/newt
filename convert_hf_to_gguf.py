@@ -6031,6 +6031,158 @@ class KimiLinearModel(TextModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("ZayaForCausalLM")
+class ZayaModel(TextModel):
+    """Zyphra ZAYA1 / ZAYA1.5-8B-Diffusion (CCA attention + FP32 ResidualScaling + EDA cross-layer router + MoE)."""
+    model_arch = gguf.MODEL_ARCH.ZAYA
+
+    def set_vocab(self):
+        tok_json = self.dir_model / "tokenizer.json"
+        if (self.dir_model / "tokenizer.model").is_file():
+            try:
+                self._set_vocab_sentencepiece()
+                return
+            except ImportError:
+                pass
+        if not tok_json.is_file():
+            self._set_vocab_gpt2()
+            return
+        # Read tokenizer.json directly (works for ZAYA1.5's GemmaTokenizer and synthetic test vocabs)
+        spec = json.loads(tok_json.read_text(encoding="utf-8"))
+        vocab: dict[str, int] = spec["model"]["vocab"]
+        added = {int(t["id"]): t for t in spec.get("added_tokens", [])}
+        n_vocab = int(self.hparams["vocab_size"])
+        by_id = {int(i): tok for tok, i in vocab.items()}
+        by_id.update({int(i): t["content"] for i, t in added.items()})
+        tokens: list[str] = []
+        toktypes: list[int] = []
+        for i in range(n_vocab):
+            if i not in by_id:
+                tokens.append(f"[PAD{i}]")
+                toktypes.append(gguf.TokenType.UNUSED)
+            elif i in added:
+                tokens.append(by_id[i])
+                toktypes.append(
+                    gguf.TokenType.CONTROL if added[i].get("special") or self.does_token_look_special(by_id[i])
+                    else gguf.TokenType.USER_DEFINED
+                )
+            else:
+                tokens.append(by_id[i])
+                toktypes.append(gguf.TokenType.NORMAL)
+        # Detect Gemma/SentencePiece-in-tokenizer.json vs ByteLevel BPE
+        is_spm = any(t.startswith("\u2581") for t in tokens[:min(len(tokens), 2048)])
+        if is_spm:
+            # GemmaTokenizer lists multi-space indentation tokens (`▁▁`, `▁▁▁▁`, ...) in added_tokens;
+            # replace `▁` with ASCII space so llama.cpp SPM decodes indentation cleanly.
+            for idx_t, (tok_s, ttype) in enumerate(zip(tokens, toktypes)):
+                if ttype == gguf.TokenType.USER_DEFINED and "\u2581" in tok_s:
+                    tokens[idx_t] = tok_s.replace("\u2581", " ")
+            self.gguf_writer.add_tokenizer_model("llama")
+            self.gguf_writer.add_add_space_prefix(False)
+            self.gguf_writer.add_token_list(tokens)
+            self.gguf_writer.add_token_scores([0.0] * n_vocab)
+            self.gguf_writer.add_token_types(toktypes)
+        else:
+            self.gguf_writer.add_tokenizer_model("gpt2")
+            self.gguf_writer.add_tokenizer_pre("default")
+            self.gguf_writer.add_token_list(tokens)
+            self.gguf_writer.add_token_types(toktypes)
+            raw_merges = spec.get("model", {}).get("merges") or []
+            if raw_merges:
+                merges = [m if isinstance(m, str) else " ".join(m) for m in raw_merges]
+                self.gguf_writer.add_token_merges(merges)
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=False)
+        special_vocab.add_to_gguf(self.gguf_writer)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hp = self.hparams
+        self.gguf_writer.add_uint32("zaya.cca_time0", int(hp.get("cca_time0", 2)))
+        self.gguf_writer.add_uint32("zaya.cca_time1", int(hp.get("cca_time1", 2)))
+        self.gguf_writer.add_uint32("zaya.router_hidden_size", int(hp.get("router_hidden_size", 256)))
+
+        head_dim = int(hp.get("head_dim", hp["hidden_size"] // hp["num_attention_heads"]))
+        partial = float(hp.get("partial_rotary_factor", 0.5))
+        self.gguf_writer.add_rope_dimension_count(int(round(head_dim * partial)))
+        self.gguf_writer.add_expert_feed_forward_length(int(hp["moe_intermediate_size"]))
+
+        sf = hp.get("single_forward") or {}
+        if sf:
+            self.gguf_writer.add_uint32("zaya.single_forward.block_size", int(sf.get("block_size", 16)))
+            self.gguf_writer.add_uint32("zaya.single_forward.markov_rank", int(sf.get("markov_rank", 256)))
+            self.gguf_writer.add_uint32("zaya.single_forward.mask_token_id", int(sf.get("mask_token_id", 4)))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # Top-level ZAYA1.5 input residual scaling & optional diffusion draft heads
+        if name == "model.input_hidden_states_scale":
+            yield ("in_scale.weight", data_torch.to(torch.float32))
+            return
+        if name == "model.input_hidden_states_bias":
+            yield ("in_bias.weight", data_torch.to(torch.float32))
+            return
+        if name == "diffusion_output_layer.weight":
+            yield ("diff_output.weight", data_torch)
+            return
+        if name == "diffusion_markov_head.w1":
+            yield ("diff_markov_w1.weight", data_torch)
+            return
+        if name == "diffusion_markov_head.w2":
+            yield ("diff_markov_w2.weight", data_torch)
+            return
+
+        if bid is not None:
+            # Split fused MoE gate_up_proj [E, 2*I, H] -> ffn_gate_exps [E, I, H] + ffn_up_exps [E, I, H]
+            if name.endswith(".mlp.experts.gate_up_proj"):
+                n_ff = data_torch.shape[1] // 2
+                yield (f"blk.{bid}.ffn_gate_exps.weight", data_torch[:, :n_ff, :].contiguous())
+                yield (f"blk.{bid}.ffn_up_exps.weight",   data_torch[:, n_ff:, :].contiguous())
+                return
+            if name.endswith(".mlp.experts.down_proj"):
+                yield (f"blk.{bid}.ffn_down_exps.weight", data_torch.contiguous())
+                return
+
+            # CCA depthwise conv [C, 1, d_k] -> [C, d_k] (ggml ne={d_k, C} for ggml_ssm_conv)
+            if name.endswith(".self_attn.qkv_proj.conv_qk_depthwise.weight"):
+                yield (f"blk.{bid}.attn_conv_dw.weight", data_torch.squeeze(1).to(torch.float32).contiguous())
+                return
+            if name.endswith(".self_attn.qkv_proj.conv_qk_depthwise.bias"):
+                yield (f"blk.{bid}.attn_conv_dw.bias", data_torch.to(torch.float32).contiguous())
+                return
+
+            # CCA grouped conv [G*D, D, g_k] -> [g_k, G, D_out, D_in] (ggml ne={D_in, D_out, G, g_k})
+            if name.endswith(".self_attn.qkv_proj.conv_qk_grouped.weight"):
+                D = data_torch.shape[1]
+                G = data_torch.shape[0] // D
+                g_k = data_torch.shape[2]
+                w = data_torch.reshape(G, D, D, g_k).permute(3, 0, 1, 2).to(torch.float32).contiguous()
+                yield (f"blk.{bid}.attn_conv_grp.weight", w)
+                return
+            if name.endswith(".self_attn.qkv_proj.conv_qk_grouped.bias"):
+                yield (f"blk.{bid}.attn_conv_grp.bias", data_torch.to(torch.float32).contiguous())
+                return
+
+            # 1D parameter tensors without `.weight` suffix in HF -> explicit `.weight` F32 in GGUF
+            _F32_LEAF_MAP = {
+                ".self_attn.qk_norm.temp":                                   f"blk.{bid}.attn_qk_temp.weight",
+                ".post_attention_residual_scale.hidden_states_scale":        f"blk.{bid}.attn_res_h_scale.weight",
+                ".post_attention_residual_scale.hidden_states_bias":         f"blk.{bid}.attn_res_h_bias.weight",
+                ".post_attention_residual_scale.residual_scale":             f"blk.{bid}.attn_res_r_scale.weight",
+                ".post_attention_residual_scale.residual_bias":              f"blk.{bid}.attn_res_r_bias.weight",
+                ".post_mlp_residual_scale.hidden_states_scale":              f"blk.{bid}.ffn_res_h_scale.weight",
+                ".post_mlp_residual_scale.hidden_states_bias":               f"blk.{bid}.ffn_res_h_bias.weight",
+                ".post_mlp_residual_scale.residual_scale":                   f"blk.{bid}.ffn_res_r_scale.weight",
+                ".post_mlp_residual_scale.residual_bias":                    f"blk.{bid}.ffn_res_r_bias.weight",
+                ".mlp.gate.router_states_scale":                             f"blk.{bid}.ffn_gate_eda_scale.weight",
+                ".mlp.gate.balancing_biases":                                f"blk.{bid}.ffn_gate_bal_bias.weight",
+            }
+            for sfx, gname in _F32_LEAF_MAP.items():
+                if name.endswith(sfx):
+                    yield (gname, data_torch.to(torch.float32).contiguous())
+                    return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("Glm5NextForConditionalGeneration")
 class GlmDsaModel(TextModel):
     """GLM-5.3-Flash: hybrid KDA + DSA (MLA with sparse indexer), mHC 4-stream residuals, MoE.
