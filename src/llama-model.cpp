@@ -4,7 +4,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
-#endif
 #include "llama-ep.h"
 #include "llama-tp-ops.h"
 #include "llama-tp-cmd.h"
