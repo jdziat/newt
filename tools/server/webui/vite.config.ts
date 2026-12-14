@@ -8,6 +8,7 @@ import { readFileSync, writeFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
 import { defineConfig } from 'vite';
 import devtoolsJson from 'vite-plugin-devtools-json';
+import { playwright } from '@vitest/browser-playwright';
 import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
 
 const GUIDE_FOR_FRONTEND = `
@@ -137,10 +138,9 @@ export default defineConfig(async () => {
 				extends: './vite.config.ts',
 				test: {
 					name: 'client',
-					environment: 'browser',
 					browser: {
 						enabled: true,
-						provider: 'playwright',
+						provider: playwright(),
 						instances: [{ browser: 'chromium', headless: true }]
 					},
 					include: ['tests/client/**/*.svelte.{test,spec}.{js,ts}'],
@@ -159,10 +159,9 @@ export default defineConfig(async () => {
 				extends: './vite.config.ts',
 				test: {
 					name: 'ui',
-					environment: 'browser',
 					browser: {
 						enabled: true,
-						provider: 'playwright',
+						provider: playwright(),
 						instances: [{ browser: 'chromium', headless: true }]
 					},
 					include: ['tests/stories/**/*.stories.{js,ts,svelte}'],
