@@ -37,6 +37,7 @@ updates:
   - package-ecosystem: "pip"
     directories:
       - "/"
+      - "/gguf-py"
       - "/requirements"
       - "/scripts/snapdragon/qdc"
     schedule:
