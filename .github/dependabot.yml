@@ -33,6 +33,10 @@ updates:
         applies-to: security-updates
         patterns:
           - "*"
+    ignore:
+      # @sveltejs/kit@3.5.2 declares peerOptional typescript "^6.0.0 || ^7.1.0"
+      - dependency-name: "typescript"
+        versions: [">=7.0.0, <7.1.0"]
 
   - package-ecosystem: "pip"
     directories:
