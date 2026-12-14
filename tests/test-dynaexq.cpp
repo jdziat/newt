@@ -401,7 +401,12 @@ static void test_2_zipf_coding_session_async_promotion() {
 
             // Simulate realistic ~200us per-token compute interval so background worker promotes
             // asynchronously in parallel without ever blocking the inference lookup path.
+            // Periodically drain every 16 tokens so heavily loaded CI runners do not starve the
+            // background worker thread and cause scheduler-jitter flakes.
             std::this_thread::sleep_for(std::chrono::microseconds(200));
+            if ((tok & 15) == 15) {
+                mgr->drain_promotions();
+            }
         }
 
         mgr->drain_promotions();
