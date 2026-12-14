@@ -79,6 +79,7 @@ markdown_extensions:
 nav:
   - Home:
       - Overview: index.md
+      - Interactive TUI & CLI: tui.md
       - Releases & Install: releases.md
       - Build from Source: build.md
       - Docker: docker.md

@@ -1,0 +1,756 @@
+#include "newt-runner.h"
+
+#include "common.h"
+#include "download.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+namespace newt {
+
+namespace {
+
+std::string state_file_path() {
+    return (fs::path(get_newt_home_dir()) / "state.json").string();
+}
+
+std::string current_timestamp_iso() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#if defined(_WIN32)
+    localtime_s(&tm_buf, &tt);
+#else
+    localtime_r(&tt, &tm_buf);
+#endif
+    std::ostringstream oss;
+    oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
+    return oss.str();
+}
+
+bool is_process_alive(int64_t pid) {
+    if (pid <= 0) {
+        return false;
+    }
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h) {
+        return false;
+    }
+    DWORD code = 0;
+    const bool alive = (GetExitCodeProcess(h, &code) != 0) && (code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+#else
+    if (kill(static_cast<pid_t>(pid), 0) == 0) {
+        return true;
+    }
+    return errno == EPERM;
+#endif
+}
+
+bool terminate_process(int64_t pid) {
+    if (pid <= 0) {
+        return false;
+    }
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid));
+    if (!h) {
+        return false;
+    }
+    const bool ok = TerminateProcess(h, 0) != 0;
+    CloseHandle(h);
+    return ok;
+#else
+    if (kill(static_cast<pid_t>(pid), SIGTERM) != 0) {
+        return errno == ESRCH;
+    }
+    for (int i = 0; i < 30; ++i) {
+        if (!is_process_alive(pid)) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    kill(static_cast<pid_t>(pid), SIGKILL);
+    return true;
+#endif
+}
+
+#if defined(_WIN32)
+std::string quote_win_arg(const std::string & arg) {
+    if (arg.empty()) {
+        return "\"\"";
+    }
+    if (arg.find_first_of(" \t\n\v\"") == std::string::npos) {
+        return arg;
+    }
+    std::string out = "\"";
+    for (size_t i = 0; i < arg.size(); ++i) {
+        size_t num_bs = 0;
+        while (i < arg.size() && arg[i] == '\\') {
+            ++i;
+            ++num_bs;
+        }
+        if (i == arg.size()) {
+            out.append(num_bs * 2, '\\');
+            break;
+        } else if (arg[i] == '"') {
+            out.append(num_bs * 2 + 1, '\\');
+            out.push_back('"');
+        } else {
+            out.append(num_bs, '\\');
+            out.push_back(arg[i]);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string build_win_cmdline(const std::string & exe, const std::vector<std::string> & args) {
+    std::string cmd = quote_win_arg(exe);
+    for (const auto & a : args) {
+        cmd.push_back(' ');
+        cmd += quote_win_arg(a);
+    }
+    return cmd;
+}
+#endif
+
+bool spawn_detached(
+    const std::string & exe,
+    const std::vector<std::string> & args,
+    const std::string & log_path,
+    int64_t & pid_out,
+    std::string & err_out) {
+
+    pid_out = 0;
+    fs_create_directory_with_parents(fs::path(log_path).parent_path().string());
+
+#if defined(_WIN32)
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hlog = CreateFileA(
+        log_path.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hlog == INVALID_HANDLE_VALUE) {
+        err_out = "Failed to open log file: " + log_path;
+        return false;
+    }
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = hlog;
+    si.hStdError = hlog;
+
+    PROCESS_INFORMATION pi{};
+    std::string cmd = build_win_cmdline(exe, args);
+    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back('\0');
+
+    const BOOL ok = CreateProcessA(
+        nullptr,
+        cmd_buf.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+    CloseHandle(hlog);
+    if (!ok) {
+        err_out = "CreateProcess failed for: " + exe;
+        return false;
+    }
+    pid_out = static_cast<int64_t>(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#else
+    const pid_t pid = fork();
+    if (pid < 0) {
+        err_out = "fork() failed.";
+        return false;
+    }
+    if (pid == 0) {
+        setsid();
+        const int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
+        const int logfd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (logfd >= 0) {
+            dup2(logfd, STDOUT_FILENO);
+            dup2(logfd, STDERR_FILENO);
+            close(logfd);
+        }
+
+        std::vector<char *> argv;
+        argv.reserve(args.size() + 2);
+        argv.push_back(const_cast<char *>(exe.c_str()));
+        for (const auto & a : args) {
+            argv.push_back(const_cast<char *>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+        execvp(exe.c_str(), argv.data());
+        _exit(127);
+    }
+
+    pid_out = static_cast<int64_t>(pid);
+    return true;
+#endif
+}
+
+std::vector<server_record> load_state_records() {
+    std::vector<server_record> recs;
+    std::ifstream ifs(state_file_path());
+    if (!ifs.is_open()) {
+        return recs;
+    }
+    try {
+        json j = json::parse(ifs);
+        if (j.contains("servers") && j["servers"].is_array()) {
+            for (const auto & item : j["servers"]) {
+                server_record r;
+                r.pid = item.value("pid", static_cast<int64_t>(0));
+                r.model_name = item.value("model_name", "");
+                r.model_path = item.value("model_path", "");
+                r.host = item.value("host", "127.0.0.1");
+                r.port = item.value("port", 8080);
+                r.url = item.value("url", "http://" + r.host + ":" + std::to_string(r.port));
+                r.log_path = item.value("log_path", "");
+                r.started_at = item.value("started_at", "");
+                recs.push_back(std::move(r));
+            }
+        }
+    } catch (...) {
+        // Ignore corrupted state file; will be overwritten cleanly.
+    }
+    return recs;
+}
+
+void save_state_records(const std::vector<server_record> & recs) {
+    fs_create_directory_with_parents(get_newt_home_dir());
+    json j;
+    j["servers"] = json::array();
+    for (const auto & r : recs) {
+        j["servers"].push_back({
+            { "pid", r.pid },
+            { "model_name", r.model_name },
+            { "model_path", r.model_path },
+            { "host", r.host },
+            { "port", r.port },
+            { "url", r.url },
+            { "log_path", r.log_path },
+            { "started_at", r.started_at },
+        });
+    }
+    std::ofstream ofs(state_file_path(), std::ios::trunc);
+    if (ofs.is_open()) {
+        ofs << j.dump(2) << "\n";
+    }
+}
+
+bool probe_server_health(const std::string & host, int port) {
+    try {
+        const std::string probe_host = (host == "0.0.0.0" || host == "::") ? "127.0.0.1" : host;
+        common_remote_params params;
+        params.timeout = 1;
+        params.max_size = 64 * 1024;
+        auto [code, body] = common_remote_get_content("http://" + probe_host + ":" + std::to_string(port) + "/health", params);
+        (void) body;
+        return code == 200;
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace
+
+std::string find_sibling_binary(const std::string & argv0, const std::string & base_name) {
+#if defined(_WIN32)
+    const std::string filename = base_name + ".exe";
+#else
+    const std::string filename = base_name;
+#endif
+
+    std::error_code ec;
+    if (!argv0.empty()) {
+        fs::path p(argv0);
+        if (p.has_parent_path()) {
+            const fs::path sibling = p.parent_path() / filename;
+            if (fs::is_regular_file(sibling, ec)) {
+                return sibling.string();
+            }
+        }
+    }
+
+    // Check executable directory on Linux / macOS / Windows
+#if defined(__linux__)
+    {
+        fs::path self = fs::read_symlink("/proc/self/exe", ec);
+        if (!ec && self.has_parent_path()) {
+            const fs::path sibling = self.parent_path() / filename;
+            if (fs::is_regular_file(sibling, ec)) {
+                return sibling.string();
+            }
+        }
+    }
+#elif defined(_WIN32)
+    {
+        char buf[MAX_PATH]{};
+        DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+        if (len > 0) {
+            const fs::path sibling = fs::path(buf).parent_path() / filename;
+            if (fs::is_regular_file(sibling, ec)) {
+                return sibling.string();
+            }
+        }
+    }
+#endif
+
+    // Check PATH
+    const char * path_env = std::getenv("PATH");
+    if (path_env) {
+#if defined(_WIN32)
+        const char sep = ';';
+#else
+        const char sep = ':';
+#endif
+        std::stringstream ss(path_env);
+        std::string dir;
+        while (std::getline(ss, dir, sep)) {
+            if (dir.empty()) {
+                continue;
+            }
+            const fs::path cand = fs::path(dir) / filename;
+            if (fs::is_regular_file(cand, ec)) {
+                return cand.string();
+            }
+        }
+    }
+
+    return "";
+}
+
+int run_process_interactive(const std::string & exe, const std::vector<std::string> & args, std::string & err_out) {
+    err_out.clear();
+#if defined(_WIN32)
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::string cmd = build_win_cmdline(exe, args);
+    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back('\0');
+    if (!CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        err_out = "Failed to launch " + exe;
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 0;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+#else
+    const pid_t pid = fork();
+    if (pid < 0) {
+        err_out = "fork() failed.";
+        return -1;
+    }
+    if (pid == 0) {
+        std::vector<char *> argv;
+        argv.reserve(args.size() + 2);
+        argv.push_back(const_cast<char *>(exe.c_str()));
+        for (const auto & a : args) {
+            argv.push_back(const_cast<char *>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+        execvp(exe.c_str(), argv.data());
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            err_out = "waitpid() failed.";
+            return -1;
+        }
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 0;
+#endif
+}
+
+int run_process_capture(const std::string & exe, const std::vector<std::string> & args, std::string & output_out, std::string & err_out) {
+    output_out.clear();
+    err_out.clear();
+#if defined(_WIN32)
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE h_read = nullptr;
+    HANDLE h_write = nullptr;
+    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+        err_out = "CreatePipe failed.";
+        return -1;
+    }
+    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = h_write;
+    si.hStdError = h_write;
+
+    PROCESS_INFORMATION pi{};
+    std::string cmd = build_win_cmdline(exe, args);
+    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back('\0');
+
+    const BOOL ok = CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    CloseHandle(h_write);
+    if (!ok) {
+        CloseHandle(h_read);
+        err_out = "Failed to launch " + exe;
+        return -1;
+    }
+
+    char buf[4096];
+    DWORD nread = 0;
+    while (ReadFile(h_read, buf, sizeof(buf), &nread, nullptr) && nread > 0) {
+        output_out.append(buf, nread);
+    }
+    CloseHandle(h_read);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 0;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+#else
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        err_out = "pipe() failed.";
+        return -1;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        err_out = "fork() failed.";
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+
+        std::vector<char *> argv;
+        argv.reserve(args.size() + 2);
+        argv.push_back(const_cast<char *>(exe.c_str()));
+        for (const auto & a : args) {
+            argv.push_back(const_cast<char *>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+        execvp(exe.c_str(), argv.data());
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+        output_out.append(buf, static_cast<size_t>(n));
+    }
+    close(pipefd[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            err_out = "waitpid() failed.";
+            return -1;
+        }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+#endif
+}
+
+int run_chat(
+    const std::string & argv0,
+    const local_model & model,
+    const model_fit_report & fit,
+    const std::vector<std::string> & extra_args,
+    std::string & err_out) {
+
+    const std::string exe = find_sibling_binary(argv0, "llama-cli");
+    if (exe.empty()) {
+        err_out = "Could not find 'llama-cli' next to newt or in PATH.";
+        return -1;
+    }
+
+    std::vector<std::string> args = { "-m", model.path, "-cnv" };
+    if (!model.mmproj_path.empty()) {
+        args.push_back("-mm");
+        args.push_back(model.mmproj_path);
+    }
+    args.insert(args.end(), fit.recommended_args.begin(), fit.recommended_args.end());
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
+
+    return run_process_interactive(exe, args, err_out);
+}
+
+bool start_server(
+    const std::string & argv0,
+    const local_model & model,
+    const model_fit_report & fit,
+    const std::string & host,
+    int port,
+    const std::vector<std::string> & extra_args,
+    bool foreground,
+    server_record & out_rec,
+    std::string & err_out) {
+
+    const std::string exe = find_sibling_binary(argv0, "llama-server");
+    if (exe.empty()) {
+        err_out = "Could not find 'llama-server' next to newt or in PATH.";
+        return false;
+    }
+
+    const std::string use_host = host.empty() ? "127.0.0.1" : host;
+    const int use_port = port > 0 ? port : 8080;
+
+    std::vector<std::string> args = {
+        "-m", model.path,
+        "--host", use_host,
+        "--port", std::to_string(use_port),
+    };
+    if (!model.mmproj_path.empty()) {
+        args.push_back("--mmproj");
+        args.push_back(model.mmproj_path);
+    }
+    args.insert(args.end(), fit.recommended_args.begin(), fit.recommended_args.end());
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
+
+    if (foreground) {
+        const int rc = run_process_interactive(exe, args, err_out);
+        return rc == 0;
+    }
+
+    const std::string log_path = (fs::path(get_newt_logs_dir()) / ("server-" + std::to_string(use_port) + ".log")).string();
+    int64_t pid = 0;
+    if (!spawn_detached(exe, args, log_path, pid, err_out)) {
+        return false;
+    }
+
+    out_rec.pid = pid;
+    out_rec.model_name = model.name;
+    out_rec.model_path = model.path;
+    out_rec.host = use_host;
+    out_rec.port = use_port;
+    out_rec.url = "http://" + (use_host == "0.0.0.0" ? std::string("127.0.0.1") : use_host) + ":" + std::to_string(use_port);
+    out_rec.log_path = log_path;
+    out_rec.started_at = current_timestamp_iso();
+    out_rec.alive = true;
+    out_rec.healthy = false;
+
+    auto recs = list_servers(false);
+    recs.push_back(out_rec);
+    save_state_records(recs);
+    return true;
+}
+
+std::vector<server_record> list_servers(bool probe_health) {
+    auto recs = load_state_records();
+    std::vector<server_record> live;
+    for (auto & r : recs) {
+        r.alive = is_process_alive(r.pid);
+        if (r.alive) {
+            if (probe_health) {
+                r.healthy = probe_server_health(r.host, r.port);
+            }
+            live.push_back(r);
+        }
+    }
+    if (live.size() != recs.size()) {
+        save_state_records(live);
+    }
+    return live;
+}
+
+bool stop_server(int64_t pid, std::string & err_out) {
+    err_out.clear();
+    auto recs = list_servers(false);
+    if (recs.empty()) {
+        err_out = "No managed Newt servers are currently running.";
+        return false;
+    }
+
+    std::vector<server_record> remaining;
+    bool stopped_any = false;
+    for (const auto & r : recs) {
+        if (pid <= 0 || r.pid == pid) {
+            if (terminate_process(r.pid)) {
+                stopped_any = true;
+            } else {
+                remaining.push_back(r);
+            }
+        } else {
+            remaining.push_back(r);
+        }
+    }
+    save_state_records(remaining);
+
+    if (!stopped_any) {
+        err_out = "No running server found with PID " + std::to_string(pid) + ".";
+        return false;
+    }
+    return true;
+}
+
+bench_result run_benchmark(
+    const std::string & argv0,
+    const local_model & model,
+    const model_fit_report & fit) {
+
+    bench_result br;
+    const std::string exe = find_sibling_binary(argv0, "llama-bench");
+    if (exe.empty()) {
+        br.error = "Could not find 'llama-bench' next to newt or in PATH.";
+        return br;
+    }
+
+    std::vector<std::string> args = {
+        "-m", model.path,
+        "-ngl", std::to_string(fit.n_gpu_layers < 0 ? 999 : fit.n_gpu_layers),
+        "-p", "128",
+        "-n", "64",
+        "-r", "1",
+        "-o", "json",
+    };
+    if (fit.use_flash_attn) {
+        args.push_back("-fa");
+        args.push_back("1");
+    }
+
+    std::string err;
+    const int rc = run_process_capture(exe, args, br.raw_output, err);
+    if (rc != 0) {
+        br.error = err.empty() ? ("llama-bench exited with code " + std::to_string(rc)) : err;
+        return br;
+    }
+
+    // Parse JSON array emitted by llama-bench (find first '[' in case backend logs preceded stdout).
+    const size_t pos = br.raw_output.find('[');
+    if (pos != std::string::npos) {
+        try {
+            json arr = json::parse(br.raw_output.substr(pos));
+            if (arr.is_array()) {
+                for (const auto & row : arr) {
+                    const int np = row.value("n_prompt", 0);
+                    const int ng = row.value("n_gen", 0);
+                    const double tps = row.value("avg_ts", 0.0);
+                    if (np > 0 && ng == 0) {
+                        br.pp_tps = tps;
+                    } else if (ng > 0 && np == 0) {
+                        br.tg_tps = tps;
+                    }
+                }
+                br.ok = (br.pp_tps > 0.0 || br.tg_tps > 0.0);
+            }
+        } catch (const std::exception & e) {
+            br.error = std::string("Failed to parse llama-bench JSON: ") + e.what();
+        }
+    } else {
+        br.error = "llama-bench did not emit JSON output.";
+    }
+
+    return br;
+}
+
+bool merge_gguf_shards(
+    const std::string & argv0,
+    const std::string & first_shard_path,
+    const std::string & output_path,
+    std::string & err_out) {
+
+    const std::string exe = find_sibling_binary(argv0, "llama-gguf-split");
+    if (exe.empty()) {
+        err_out = "Could not find 'llama-gguf-split' next to newt or in PATH.";
+        return false;
+    }
+
+    std::string out;
+    const int rc = run_process_capture(exe, { "--merge", first_shard_path, output_path }, out, err_out);
+    if (rc != 0) {
+        if (err_out.empty()) {
+            err_out = out.empty() ? ("llama-gguf-split failed with exit code " + std::to_string(rc)) : out;
+        }
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::string> tail_log_file(const std::string & path, size_t max_lines) {
+    std::vector<std::string> lines;
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        return lines;
+    }
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        lines.push_back(std::move(line));
+        if (lines.size() > max_lines) {
+            lines.erase(lines.begin());
+        }
+    }
+    return lines;
+}
+
+} // namespace newt
