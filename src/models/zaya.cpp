@@ -56,6 +56,9 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
     const uint32_t kv_head  = mctx_recr->get_head();
     const int64_t n_seq_tok = ubatch.n_seq_tokens;
     const int64_t n_seqs    = ubatch.n_seqs;
+    const int64_t sf_nv     = (ubatch.zaya_sf_n_verify > 0 && n_seqs == 1 && n_seq_tok > (int64_t) ubatch.zaya_sf_n_verify)
+        ? (int64_t) ubatch.zaya_sf_n_verify : 0;
+    const int64_t sf_nc     = sf_nv > 0 ? (n_seq_tok - sf_nv) : 0;
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());
     GGML_ASSERT(ubatch.n_tokens == n_seq_tok * n_seqs);
@@ -106,16 +109,20 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
 
             ggml_tensor * conv_state = mctx_recr->get_r_l(il);
             const uint32_t rs_rows   = mctx_recr->get_size() + mctx_recr->get_n_spec();
-            const bool     spec_snap = mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && n_seq_tok >= 2;
+            const int64_t  eff_tok   = sf_nv > 0 ? sf_nv : n_seq_tok;
+            const bool     spec_snap = mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && eff_tok >= 2;
             const int64_t  srow0     = spec_snap ? (int64_t) mctx_recr->get_size() : -1;
             ggml_tensor * conv_rs    = build_rs(
                 conv_state, inp_recr->s_copy_main, inp_recr->s_copy_extra,
                 hparams.n_embd_r(), n_seqs, mctx_recr->get_n_rs(), kv_head, rs_rows, mctx_recr->get_rs_z());
             ggml_tensor * prev_conv  = ggml_reshape_3d(ctx0, conv_rs, conv_ch, conv_k, n_seqs);
 
-            ggml_tensor * qk_pad = ggml_concat(ctx0, prev_conv, qk_3d, 1); // [conv_ch, conv_k + n_seq_tok, n_seqs]
+            ggml_tensor * qk_v   = sf_nv > 0
+                ? ggml_view_3d(ctx0, qk_3d, conv_ch, sf_nv, 1, qk_3d->nb[1], qk_3d->nb[2], 0)
+                : qk_3d;
+            ggml_tensor * qk_pad = ggml_concat(ctx0, prev_conv, qk_v, 1); // [conv_ch, conv_k + eff_tok, n_seqs]
 
-            // Persist last `conv_k` time steps back to recurrent conv state r_l
+            // Persist last `conv_k` verify time steps back to recurrent conv state r_l
             ggml_tensor * new_conv = ggml_view_3d(
                 ctx0, qk_pad,
                 conv_ch, conv_k, n_seqs,
@@ -130,8 +137,8 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                         ctx0, conv_state, ggml_nelements(new_conv),
                         (size_t) kv_head * conv_k * conv_ch * ggml_element_size(new_conv))));
             if (spec_snap) {
-                // Speculative rollback snapshots: conv state after token t is columns (t + 1 .. t + conv_k) of qk_pad
-                for (int64_t t = 0; t + 1 < n_seq_tok; ++t) {
+                // Speculative rollback snapshots: conv state after verify token t is columns (t + 1 .. t + conv_k) of qk_pad
+                for (int64_t t = 0; t + 1 < eff_tok; ++t) {
                     ggml_tensor * snap = ggml_view_2d(
                         ctx0, qk_pad, conv_ch, conv_k, qk_pad->nb[1],
                         (size_t) (t + 1) * qk_pad->nb[1]);
@@ -146,58 +153,75 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                 }
             }
 
-            // Step A: Depthwise causal Conv1d (kernel d_k) -> [conv_ch, L_mid, n_seqs] where L_mid = (g_k - 1) + n_seq_tok.
-            // Implemented directly with ggml_mul + ggml_add so any cca_time0 (including d_k=2) runs natively on CUDA/Vulkan/CPU/Metal.
-            const int64_t l_mid = (g_k - 1) + n_seq_tok;
             ggml_tensor * conv_dw_f32 = zw.attn_conv_dw->type == GGML_TYPE_F32
                 ? zw.attn_conv_dw
                 : ggml_cast(ctx0, zw.attn_conv_dw, GGML_TYPE_F32);
             ggml_tensor * conv_dw_t = ggml_cont(ctx0, ggml_transpose(ctx0, conv_dw_f32)); // [conv_ch, d_k]
-            ggml_tensor * h_dw = nullptr;
-            for (int64_t dt = 0; dt < d_k; ++dt) {
-                ggml_tensor * x_dt = ggml_view_3d(
+
+            auto run_cca_conv = [&](ggml_tensor * pad_in, int64_t slice_tok) -> ggml_tensor * {
+                const int64_t l_mid = (g_k - 1) + slice_tok;
+                ggml_tensor * h_dw = nullptr;
+                for (int64_t dt = 0; dt < d_k; ++dt) {
+                    ggml_tensor * x_dt = ggml_view_3d(
+                        ctx0, pad_in,
+                        conv_ch, l_mid, n_seqs,
+                        pad_in->nb[1], pad_in->nb[2],
+                        (size_t) dt * pad_in->nb[1]);
+                    ggml_tensor * w_dt = ggml_view_1d(
+                        ctx0, conv_dw_t, conv_ch,
+                        (size_t) dt * conv_dw_t->nb[1]);
+                    ggml_tensor * term = ggml_mul(ctx0, x_dt, w_dt);
+                    h_dw = h_dw ? ggml_add(ctx0, h_dw, term) : term;
+                }
+                if (zw.attn_conv_dw_b) {
+                    h_dw = ggml_add(ctx0, h_dw, zw.attn_conv_dw_b);
+                }
+
+                ggml_tensor * h_dw_4d = ggml_reshape_4d(ctx0, h_dw, n_embd_head, conv_grp, l_mid, n_seqs);
+                ggml_tensor * h_grp_acc = nullptr;
+                for (int64_t dt = 0; dt < g_k; ++dt) {
+                    ggml_tensor * h_sl = ggml_view_4d(
+                        ctx0, h_dw_4d,
+                        n_embd_head, conv_grp, slice_tok, n_seqs,
+                        h_dw_4d->nb[1], h_dw_4d->nb[2], h_dw_4d->nb[3],
+                        (size_t) dt * h_dw_4d->nb[2]);
+                    ggml_tensor * h_dt = (slice_tok == 1)
+                        ? ggml_reshape_4d(ctx0, h_sl, n_embd_head, 1, conv_grp, n_seqs)
+                        : ggml_cont(ctx0, ggml_permute(ctx0, h_sl, 0, 2, 1, 3));
+                    ggml_tensor * w_dt = ggml_view_3d(
+                        ctx0, zw.attn_conv_grp,
+                        n_embd_head, n_embd_head, conv_grp,
+                        zw.attn_conv_grp->nb[1], zw.attn_conv_grp->nb[2],
+                        (size_t) dt * zw.attn_conv_grp->nb[3]);
+                    ggml_tensor * part = ggml_mul_mat(ctx0, w_dt, h_dt);
+                    h_grp_acc = h_grp_acc ? ggml_add(ctx0, h_grp_acc, part) : part;
+                }
+                const int64_t slice_total = slice_tok * n_seqs;
+                ggml_tensor * h_out = (slice_tok == 1)
+                    ? ggml_reshape_2d(ctx0, h_grp_acc, conv_ch, slice_total)
+                    : ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, h_grp_acc, 0, 2, 1, 3)), conv_ch, slice_total);
+                if (zw.attn_conv_grp_b) {
+                    h_out = ggml_add(ctx0, h_out, zw.attn_conv_grp_b);
+                }
+                return h_out;
+            };
+
+            ggml_tensor * h_grp = run_cca_conv(qk_pad, eff_tok);
+            if (sf_nv > 0) {
+                // Single-Forward mask canvas starts from the exact CCA conv state right after anchor token 0.
+                ggml_tensor * canvas_prev_conv = ggml_view_3d(
                     ctx0, qk_pad,
-                    conv_ch, l_mid, n_seqs,
+                    conv_ch, conv_k, 1,
                     qk_pad->nb[1], qk_pad->nb[2],
-                    (size_t) dt * qk_pad->nb[1]);
-                ggml_tensor * w_dt = ggml_view_1d(
-                    ctx0, conv_dw_t, conv_ch,
-                    (size_t) dt * conv_dw_t->nb[1]);
-                ggml_tensor * term = ggml_mul(ctx0, x_dt, w_dt);
-                h_dw = h_dw ? ggml_add(ctx0, h_dw, term) : term;
-            }
-            if (zw.attn_conv_dw_b) {
-                h_dw = ggml_add(ctx0, h_dw, zw.attn_conv_dw_b);
-            }
-
-            // Step B: Grouped causal Conv1d (groups = conv_grp = n_head + n_head_kv, kernel g_k)
-            // h_dw: [n_embd_head * conv_grp, L_mid, n_seqs] -> [n_embd_head, conv_grp, L_mid, n_seqs]
-            ggml_tensor * h_dw_4d = ggml_reshape_4d(ctx0, h_dw, n_embd_head, conv_grp, l_mid, n_seqs);
-
-            ggml_tensor * h_grp_acc = nullptr;
-            for (int64_t dt = 0; dt < g_k; ++dt) {
-                // Slice time [dt, dt + n_seq_tok): [n_embd_head, conv_grp, n_seq_tok, n_seqs]
-                ggml_tensor * h_sl = ggml_view_4d(
-                    ctx0, h_dw_4d,
-                    n_embd_head, conv_grp, n_seq_tok, n_seqs,
-                    h_dw_4d->nb[1], h_dw_4d->nb[2], h_dw_4d->nb[3],
-                    (size_t) dt * h_dw_4d->nb[2]);
-                // Permute to [n_embd_head, n_seq_tok, conv_grp, n_seqs] so ne[2]=conv_grp matches W_dt
-                ggml_tensor * h_dt = ggml_cont(ctx0, ggml_permute(ctx0, h_sl, 0, 2, 1, 3));
-                // Weight slice dt: [n_embd_head_in, n_embd_head_out, conv_grp]
-                ggml_tensor * w_dt = ggml_view_3d(
-                    ctx0, zw.attn_conv_grp,
-                    n_embd_head, n_embd_head, conv_grp,
-                    zw.attn_conv_grp->nb[1], zw.attn_conv_grp->nb[2],
-                    (size_t) dt * zw.attn_conv_grp->nb[3]);
-                ggml_tensor * part = ggml_mul_mat(ctx0, w_dt, h_dt); // [n_embd_head_out, n_seq_tok, conv_grp, n_seqs]
-                h_grp_acc = h_grp_acc ? ggml_add(ctx0, h_grp_acc, part) : part;
-            }
-            // Permute back to [n_embd_head, conv_grp, n_seq_tok, n_seqs] -> [conv_ch, n_tokens]
-            ggml_tensor * h_grp = ggml_cont(ctx0, ggml_permute(ctx0, h_grp_acc, 0, 2, 1, 3));
-            h_grp = ggml_reshape_2d(ctx0, h_grp, conv_ch, n_tokens);
-            if (zw.attn_conv_grp_b) {
-                h_grp = ggml_add(ctx0, h_grp, zw.attn_conv_grp_b);
+                    (size_t) 1 * qk_pad->nb[1]);
+                ggml_tensor * qk_c = ggml_view_3d(
+                    ctx0, qk_3d,
+                    conv_ch, sf_nc, 1,
+                    qk_3d->nb[1], qk_3d->nb[2],
+                    (size_t) sf_nv * qk_3d->nb[1]);
+                ggml_tensor * qk_pad_c = ggml_concat(ctx0, canvas_prev_conv, qk_c, 1);
+                ggml_tensor * h_grp_c  = run_cca_conv(qk_pad_c, sf_nc);
+                h_grp = ggml_concat(ctx0, h_grp, h_grp_c, 1);
             }
 
             ggml_tensor * q_conv = ggml_view_2d(ctx0, h_grp, n_embd_q, n_tokens, h_grp->nb[1], 0);
@@ -224,19 +248,19 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             ggml_tensor * v_prev   = ggml_reshape_3d(ctx0, v_rs, v_half, 1, n_seqs);
 
             ggml_tensor * v_del_shifted = v_prev;
-            if (n_seq_tok > 1) {
+            if (eff_tok > 1) {
                 ggml_tensor * v_del_prefix = ggml_view_3d(
                     ctx0, v_del_3d,
-                    v_half, n_seq_tok - 1, n_seqs,
+                    v_half, eff_tok - 1, n_seqs,
                     v_del_3d->nb[1], v_del_3d->nb[2], 0);
                 v_del_shifted = ggml_concat(ctx0, v_prev, v_del_prefix, 1);
             }
-            // Write last token's v_del_raw into recurrent state s_l
+            // Write last verify token's v_del_raw into recurrent state s_l
             ggml_tensor * v_last = ggml_view_3d(
                 ctx0, v_del_3d,
                 v_half, 1, n_seqs,
                 v_del_3d->nb[1], v_del_3d->nb[2],
-                (size_t) (n_seq_tok - 1) * v_del_3d->nb[1]);
+                (size_t) (eff_tok - 1) * v_del_3d->nb[1]);
             ggml_build_forward_expand(
                 gf,
                 ggml_cpy(
@@ -246,8 +270,8 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                         ctx0, v_state, ggml_nelements(v_last),
                         (size_t) kv_head * v_half * ggml_element_size(v_last))));
             if (spec_snap) {
-                // Speculative rollback snapshots: delayed-value state after token t is v_del_3d[:, t]
-                for (int64_t t = 0; t + 1 < n_seq_tok; ++t) {
+                // Speculative rollback snapshots: delayed-value state after verify token t is v_del_3d[:, t]
+                for (int64_t t = 0; t + 1 < eff_tok; ++t) {
                     ggml_tensor * v_snap = ggml_view_1d(
                         ctx0, v_del_3d, v_half, (size_t) t * v_del_3d->nb[1]);
                     ggml_build_forward_expand(
@@ -259,6 +283,23 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                                 ctx0, v_state, v_half,
                                 (size_t) (srow0 + t) * hparams.n_embd_s() * ggml_element_size(v_state))));
                 }
+            }
+            if (sf_nv > 0) {
+                // Single-Forward mask canvas delayed-V starts from anchor token 0's v_del.
+                ggml_tensor * v_anchor = ggml_view_3d(
+                    ctx0, v_del_3d,
+                    v_half, 1, 1,
+                    v_del_3d->nb[1], v_del_3d->nb[2], 0);
+                ggml_tensor * v_del_c_shifted = v_anchor;
+                if (sf_nc > 1) {
+                    ggml_tensor * v_del_c_prefix = ggml_view_3d(
+                        ctx0, v_del_3d,
+                        v_half, sf_nc - 1, 1,
+                        v_del_3d->nb[1], v_del_3d->nb[2],
+                        (size_t) sf_nv * v_del_3d->nb[1]);
+                    v_del_c_shifted = ggml_concat(ctx0, v_anchor, v_del_c_prefix, 1);
+                }
+                v_del_shifted = ggml_concat(ctx0, v_del_shifted, v_del_c_shifted, 1);
             }
 
             ggml_tensor * v_full = ggml_concat(ctx0, v_cur_3d, v_del_shifted, 0); // [n_embd_v, n_seq_tok, n_seqs]
@@ -366,19 +407,34 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
     }
 
     ggml_tensor * cur = inpL;
-    if (inp_out_ids) {
-        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-    }
-
-    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
-    cb(cur, "result_norm", -1);
-    res->t_embd = cur;
-
-    if (model.zaya_diff_output != nullptr || cparams.n_spec_rollback > 0) {
+    if (sf_nv > 0) {
+        // Single-Forward: normalize all (verify + canvas) rows for t_embd_raw,
+        // then slice only verify rows (inp_out_ids) before lm_head to skip canvas vocab matmul.
+        cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+        cb(cur, "result_norm", -1);
         ggml_tensor * embd_raw = ggml_cont(ctx0, cur);
         cb(embd_raw, "result_embd_raw", -1);
         res->t_embd_raw = embd_raw;
         ggml_build_forward_expand(gf, embd_raw);
+        if (inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+        res->t_embd = cur;
+    } else {
+        if (inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+
+        cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+        cb(cur, "result_norm", -1);
+        res->t_embd = cur;
+
+        if (model.zaya_diff_output != nullptr || cparams.n_spec_rollback > 0) {
+            ggml_tensor * embd_raw = ggml_cont(ctx0, cur);
+            cb(embd_raw, "result_embd_raw", -1);
+            res->t_embd_raw = embd_raw;
+            ggml_build_forward_expand(gf, embd_raw);
+        }
     }
 
     cur = build_lora_mm(model.output, cur);

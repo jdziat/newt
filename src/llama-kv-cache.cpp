@@ -1527,6 +1527,11 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
+            const bool      zaya_sf_active = (ubatch->zaya_sf_n_verify > 0 && ubatch->n_seqs == 1 &&
+                                              (int32_t) ubatch->n_tokens > ubatch->zaya_sf_n_verify);
+            const llama_pos sf_anchor_pos  = zaya_sf_active ? ubatch->pos[0] : 0;
+            const llama_pos sf_canvas_pos  = zaya_sf_active ? (sf_anchor_pos + (llama_pos) ubatch->zaya_sf_n_verify) : 0;
+
             const auto & cells = v_cells.at(seq_to_stream[seq_id]);
 
                   llama_pos p0 = -1;
@@ -1600,9 +1605,18 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
                 }
 
                 if (causal) {
-                    // mask future tokens
-                    if (p0 > p1) {
-                        goto skip;
+                    if (zaya_sf_active && p1 >= sf_canvas_pos) {
+                        // ZAYA1.5 Single-Forward bidirectional mask canvas:
+                        // attends to prefix + anchor (p0 <= sf_anchor_pos) and all canvas cells (p0 >= sf_canvas_pos),
+                        // masking out unverified draft cells (sf_anchor_pos < p0 < sf_canvas_pos).
+                        if (p0 > sf_anchor_pos && p0 < sf_canvas_pos) {
+                            goto skip;
+                        }
+                    } else {
+                        // mask future tokens (also masks canvas cells p0 >= sf_canvas_pos > p1 for verify rows)
+                        if (p0 > p1) {
+                            goto skip;
+                        }
                     }
 
                     // M-RoPE causal mask

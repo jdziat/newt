@@ -460,6 +460,14 @@ model_fit_report check_model_fit(
         r.recommended_args.push_back("-t");
         r.recommended_args.push_back(std::to_string(r.recommended_threads));
     }
+    if (info.has_zaya_diff && r.verdict == fit_verdict::FITS_GPU) {
+        r.recommended_args.push_back("--spec-type");
+        r.recommended_args.push_back("auto");
+        r.recommended_args.push_back("--draft-max");
+        r.recommended_args.push_back("7");
+        r.recommended_args.push_back("--draft-p-min");
+        r.recommended_args.push_back("0");
+    }
 
     return r;
 }

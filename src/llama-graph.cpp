@@ -80,6 +80,19 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
                 pos_data[3 * n_tokens + i] = 0; // 4th dim is 0
             }
             ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size()*ggml_element_size(pos));
+        } else if (ubatch->zaya_sf_n_verify > 0 && ubatch->n_seqs == 1 && n_pos_per_embd == 1 &&
+                   n_tokens > (int64_t) ubatch->zaya_sf_n_verify) {
+            // ZAYA1.5 Single-Forward: verify rows [0..n_v-1] keep [P..P+n_v-1];
+            // canvas rows [n_v..n_tokens-1] carry KV pos P+n_v+k for clean seq_rm rollback
+            // but use RoPE pos P+1+k matching the next-block masked positions.
+            std::vector<llama_pos> pos_data((size_t) n_tokens);
+            const llama_pos p_anchor = ubatch->pos[0];
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                pos_data[(size_t) i] = (i < (int64_t) ubatch->zaya_sf_n_verify)
+                    ? ubatch->pos[i]
+                    : (p_anchor + 1 + (llama_pos) (i - (int64_t) ubatch->zaya_sf_n_verify));
+            }
+            ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size() * ggml_element_size(pos));
         } else {
             ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
         }
@@ -1278,8 +1291,9 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
         const int64_t n_x = cur->ne[1];
         const int64_t n_tok = cur->ne[2];
         const int64_t n_used = ids->ne[0];
+        ggml_tensor * ids_c = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids);
         ggml_tensor * ids_flat = (lb.shared_group_ids || lb.shared_alpha)
-            ? ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), n_used * n_tok) : nullptr;
+            ? ggml_reshape_1d(ctx0, ids_c, n_used * n_tok) : nullptr;
         ggml_tensor * y_sh = nullptr;
         if (lb.shared_group_ids) {
             ggml_tensor * gmap_2d = ggml_reshape_2d(ctx0, lb.shared_group_ids, 1, lb.shared_group_ids->ne[0]);
@@ -1312,7 +1326,8 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
     if (lb.bias) {
         const int64_t n_used = ids->ne[0];
         const int64_t n_tok  = cur->ne[2];
-        ggml_tensor * ids_flat = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), n_used * n_tok);
+        ggml_tensor * ids_c = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids);
+        ggml_tensor * ids_flat = ggml_reshape_1d(ctx0, ids_c, n_used * n_tok);
         ggml_tensor * bias_sel = ggml_get_rows(ctx0, lb.bias, ids_flat);
         if (bias_sel->type != GGML_TYPE_F32) {
             bias_sel = ggml_cast(ctx0, bias_sel, GGML_TYPE_F32);
@@ -1324,10 +1339,13 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
     // For routed experts present in se_ids, replace low-bit output with exact high-precision dense MUL_MAT_ID output.
     if (lb.se_ids && lb.se_weights) {
         ggml_tensor * se_slot_ids = ggml_super_expert_route_ids (ctx0, ids, lb.se_ids);
-        ggml_tensor * se_mask     = ggml_super_expert_route_mask(ctx0, ids, lb.se_ids);
         ggml_tensor * y_se        = ggml_mul_mat_id(ctx0, lb.se_weights, cur, se_slot_ids);
+        // Ensure both branches are materialized before the blend subgraph so CUDA/HIP can fuse it cleanly.
+        ggml_build_forward_expand(gf, y);
+        ggml_build_forward_expand(gf, y_se);
+        ggml_tensor * se_mask     = ggml_super_expert_route_mask(ctx0, ids, lb.se_ids);
         ggml_tensor * inv_mask    = ggml_scale_bias(ctx0, se_mask, -1.0f, 1.0f);
-        y = ggml_add(ctx0, ggml_mul(ctx0, y, inv_mask), ggml_mul(ctx0, y_se, se_mask));
+        y = ggml_add(ctx0, ggml_mul(ctx0, y_se, se_mask), ggml_mul(ctx0, y, inv_mask));
     }
     return y;
 }

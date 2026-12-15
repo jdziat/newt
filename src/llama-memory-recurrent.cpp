@@ -610,18 +610,21 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
     }
 
+    const uint32_t eff_seq_tokens = (ubatch.zaya_sf_n_verify > 0 && n_seqs == 1 && (int32_t) n_seq_tokens > ubatch.zaya_sf_n_verify)
+        ? (uint32_t) ubatch.zaya_sf_n_verify : n_seq_tokens;
+
     // update the pos of the used seqs
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const uint32_t i = s*n_seq_tokens;
-        const llama_pos last_pos = ubatch.pos[i + n_seq_tokens - 1];
+        const llama_pos last_pos = ubatch.pos[i + eff_seq_tokens - 1];
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
+        if (cell.pos >= 0 && last_pos != cell.pos + (llama_pos) eff_seq_tokens) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
-                __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
+                __func__, last_pos, cell.pos, ubatch.seq_id[i][0], eff_seq_tokens);
         }
         cell.pos = last_pos;
         cell.seq_id.clear();
@@ -669,7 +672,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         spec.valid = true;
         spec.cell  = min;
         spec.pos0  = ubatch.pos[0];
-        spec.n     = n_seq_tokens;
+        spec.n     = eff_seq_tokens;
     } else {
         spec.valid = false;
     }

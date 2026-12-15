@@ -180,7 +180,7 @@ static __global__ void mmid_zero_skipped_kernel(
         const char * __restrict__ ids, const int64_t ids_nb0, const int64_t ids_nb1,
         const int64_t n_used, const int64_t n_pairs,
         char * __restrict__ out, const int64_t nb_out0, const int64_t nb_out1, const int64_t row_len) {
-    const int64_t p = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t p = (int64_t) blockIdx.y;
     if (p >= n_pairs) {
         return;
     }
@@ -190,8 +190,13 @@ static __global__ void mmid_zero_skipped_kernel(
         return;
     }
     float * row = (float *) (out + slot * nb_out0 + tok * nb_out1);
-    for (int64_t i = 0; i < row_len; ++i) {
-        row[i] = 0.0f;
+    const int64_t idx4 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx4 + 3 < row_len && ((((uintptr_t) row) & 15) == 0)) {
+        *(float4 *) (row + idx4) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        for (int64_t i = idx4; i < idx4 + 4 && i < row_len; ++i) {
+            row[i] = 0.0f;
+        }
     }
 }
 
@@ -199,12 +204,13 @@ void ggml_cuda_mmid_zero_skipped(
         const char * ids, int64_t ids_nb0, int64_t ids_nb1, int64_t n_used, int64_t n_pairs,
         char * out, int64_t nb_out0, int64_t nb_out1, int64_t row_len, cudaStream_t stream) {
     GGML_ASSERT(n_pairs < (1ll << 31));
-    if (n_pairs == 0) {
+    if (n_pairs == 0 || row_len <= 0) {
         return;
     }
-    constexpr int64_t block_size = 128;
-    const unsigned int n_blocks = (unsigned int) ((n_pairs + block_size - 1) / block_size);
-    mmid_zero_skipped_kernel<<<n_blocks, (unsigned int) block_size, 0, stream>>>(
+    const int64_t n_vec4 = (row_len + 3) / 4;
+    constexpr int block_size = 128;
+    const dim3 grid((unsigned int) ((n_vec4 + block_size - 1) / block_size), (unsigned int) n_pairs);
+    mmid_zero_skipped_kernel<<<grid, block_size, 0, stream>>>(
         ids, ids_nb0, ids_nb1, n_used, n_pairs, out, nb_out0, nb_out1, row_len);
     CUDA_CHECK(cudaGetLastError());
 }

@@ -27,6 +27,62 @@ bool ggml_cuda_sparse_csr_mul_mat_id_supported(const ggml_tensor * op);
 void ggml_cuda_op_super_expert_route(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_super_expert_route_supported(const ggml_tensor * op);
 
+// Fused Super-Expert route-mask + blend: dst = (ids in se_ids) ? y_se : y_low
+void ggml_cuda_op_super_expert_blend(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * ids,
+        const ggml_tensor         * se_ids,
+        const ggml_tensor         * y_low,
+        const ggml_tensor         * y_se,
+        ggml_tensor               * dst);
+
+// Fused affine residual blend: dst = (h + h_bias) * h_scale + (r + r_bias) * r_scale
+void ggml_cuda_op_affine_res_blend(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * h,
+        const ggml_tensor         * h_bias,
+        const ggml_tensor         * h_scale,
+        const ggml_tensor         * r,
+        const ggml_tensor         * r_bias,
+        const ggml_tensor         * r_scale,
+        ggml_tensor               * dst);
+
+// Fused ZAYA router down-projection: dst = x @ W^T + bias [+ prev_h * eda_scale]
+void ggml_cuda_op_zaya_router_down(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * w,
+        const ggml_tensor         * x,
+        const ggml_tensor         * bias,
+        const ggml_tensor         * prev_h,
+        const ggml_tensor         * eda_scale,
+        ggml_tensor               * dst);
+
+// Fused ZAYA router MLP: dst = out_w @ gelu_erf(fc2 @ gelu_erf(fc1 @ rms_norm(x, norm_w, eps) + fc1_b) + fc2_b)
+void ggml_cuda_op_zaya_router_mlp(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * x,
+        const ggml_tensor         * norm_w,
+        float                       eps,
+        const ggml_tensor         * fc1,
+        const ggml_tensor         * fc1_b,
+        const ggml_tensor         * fc2,
+        const ggml_tensor         * fc2_b,
+        const ggml_tensor         * out_w,
+        ggml_tensor               * dst);
+
+// Fused ZAYA CCA grouped temporal Conv1d (g_k = 2, F16 weights, F32 activations + optional bias):
+//   h_dw: [head_dim * n_grp, l_mid, n_seqs] F32, w_grp: [head_dim, head_dim, n_grp, 2] F16, bias: [head_dim * n_grp] F32
+//   dst:  [head_dim * n_grp, slice_tok * n_seqs] F32  (where l_mid == slice_tok + 1)
+void ggml_cuda_op_zaya_cca_conv_grp(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * h_dw,
+        const ggml_tensor         * w_grp,
+        const ggml_tensor         * bias,
+        int64_t                     head_dim,
+        int64_t                     n_grp,
+        int64_t                     slice_tok,
+        ggml_tensor               * dst);
+
 // BITCOS zero-density ternary packing (~1.48 bpw) portable CUDA/HIP matvec verification & benchmark entry.
 // All array pointers are device pointers; `stream` is cudaStream_t / hipStream_t cast to void* (nullptr = default).
 extern "C" GGML_BACKEND_API int ggml_cuda_bitcos_matvec_f32(

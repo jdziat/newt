@@ -40,11 +40,13 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_DFLASH,
     COMMON_SPECULATIVE_TYPE_DEAGLE,
     COMMON_SPECULATIVE_TYPE_DSPARK,
-    COMMON_SPECULATIVE_TYPE_ZAYA_DIFF
+    COMMON_SPECULATIVE_TYPE_ZAYA_DIFF,
+    COMMON_SPECULATIVE_TYPE_AUTO
 };
 
 const std::map<std::string, enum common_speculative_type> common_speculative_type_from_name_map = {
     {"none",           COMMON_SPECULATIVE_TYPE_NONE},
+    {"auto",           COMMON_SPECULATIVE_TYPE_AUTO},
     {"draft",          COMMON_SPECULATIVE_TYPE_DRAFT},
     {"eagle3",         COMMON_SPECULATIVE_TYPE_EAGLE3},
     {"ngram_simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
@@ -1347,6 +1349,7 @@ struct common_speculative_state_zaya_diff : public common_speculative_state {
     int32_t  block_size      = 16;
     int32_t  mask_token      = 4;
     bool     use_mask_block  = false;
+    bool     use_single_fwd  = false;
     int32_t  last_n_draft    = 0;
     int32_t  last_n_accepted = -1;
 
@@ -1365,6 +1368,47 @@ struct common_speculative_state_zaya_diff : public common_speculative_state {
         mask_token = llama_model_zaya_diff_mask_token(model);
         const char * em = getenv("LLAMA_ZAYA_DIFF_MASK");
         use_mask_block = (em && em[0] == '1' && mask_token >= 0);
+        const char * esf = getenv("LLAMA_ZAYA_DIFF_SINGLE_FORWARD");
+        use_single_fwd = (mask_token >= 0) && (!esf || esf[0] != '0');
+    }
+
+    llama_tokens draft_from_canvas(
+            const common_params_speculative & params,
+            int32_t canvas_row0,
+            int32_t n_canvas,
+            int32_t n_accepted,
+            llama_token id_last,
+            int32_t n_draft) {
+        llama_tokens result;
+        if (!zdft || n_draft <= 0 || n_canvas <= 0) {
+            return result;
+        }
+        const int32_t n_embd = llama_model_n_embd(llama_get_model(ctx_tgt));
+        const int32_t n_raw  = llama_get_embeddings_raw_n_tokens(ctx_tgt);
+        // Canvas row m sits at RoPE position P + 1 + m and predicts token x_{P + 1 + m}.
+        // After accepting `n_accepted` drafts, `id_last` is the newly committed token at P + 1 + n_accepted,
+        // so the first next-block draft (position P + 2 + n_accepted) starts at canvas index `n_accepted + 1`.
+        const int32_t offset = n_accepted + 1;
+        if (n_embd <= 0 || canvas_row0 < 0 || offset >= n_canvas || canvas_row0 + offset >= n_raw) {
+            return result;
+        }
+        const int32_t start_row = canvas_row0 + offset;
+        const int32_t avail     = std::min<int32_t>(n_draft, std::min<int32_t>(canvas_row0 + n_canvas - start_row, n_raw - start_row));
+        if (avail <= 0) {
+            return result;
+        }
+        std::vector<float> h_block((size_t) avail * (size_t) n_embd);
+        for (int32_t i = 0; i < avail; ++i) {
+            const float * hi = llama_get_embeddings_raw_ith(ctx_tgt, start_row + i);
+            if (!hi) {
+                return result;
+            }
+            std::memcpy(h_block.data() + (size_t) i * (size_t) n_embd, hi, (size_t) n_embd * sizeof(float));
+        }
+        result.resize((size_t) avail);
+        const int32_t n_out = llama_zaya_draft_step(zdft, h_block.data(), avail, id_last, avail, params.p_min, result.data());
+        result.resize((size_t) std::max<int32_t>(0, n_out));
+        return result;
     }
 
     ~common_speculative_state_zaya_diff() override {
@@ -2433,6 +2477,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DEAGLE:       return "deagle";
         case COMMON_SPECULATIVE_TYPE_DSPARK:       return "dspark";
         case COMMON_SPECULATIVE_TYPE_ZAYA_DIFF:    return "zaya_diff";
+        case COMMON_SPECULATIVE_TYPE_AUTO:         return "auto";
         default:                                    return "unknown";
     }
 }
@@ -2529,7 +2574,9 @@ common_speculative * common_speculative_init(
         bool has_deagle        = !params.deagle_model_path.empty() ||
                                   (params.type == COMMON_SPECULATIVE_TYPE_DEAGLE);
         bool has_dspark        = (params.type == COMMON_SPECULATIVE_TYPE_DSPARK);
-        bool has_zaya_diff     = (params.type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF);
+        bool has_zaya_diff     = (params.type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF) ||
+                                 (params.type == COMMON_SPECULATIVE_TYPE_AUTO &&
+                                  llama_model_has_zaya_diff_heads(llama_get_model(ctx_tgt)));
 
         // In a more complex implementation we could use the same implementation but with different parameters.
         // This was initially used in PR-18471 but removed to simplify the code.
@@ -2824,4 +2871,76 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 impl->n_acc_tokens,
                 str_perf.c_str());
     }
+}
+
+static common_speculative_state_zaya_diff * find_zaya_sf_impl(const common_speculative * spec) {
+    if (!spec) {
+        return nullptr;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl && impl->type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF) {
+            auto * z = static_cast<common_speculative_state_zaya_diff *>(impl.get());
+            if (z->zdft && z->use_single_fwd) {
+                return z;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool common_speculative_is_zaya_sf(const common_speculative * spec) {
+    return find_zaya_sf_impl(spec) != nullptr;
+}
+
+llama_token common_speculative_zaya_sf_mask_token(const common_speculative * spec) {
+    const auto * z = find_zaya_sf_impl(spec);
+    return z ? (llama_token) z->mask_token : LLAMA_TOKEN_NULL;
+}
+
+int32_t common_speculative_zaya_sf_draft_len(const common_speculative * spec, int32_t n_draft_max) {
+    const auto * z = find_zaya_sf_impl(spec);
+    if (!z || n_draft_max <= 0) {
+        return 0;
+    }
+    // Optimal Single-Forward draft count: up to 7 (canvas = min(2*K + 1, block_size) <= 16)
+    int32_t k = std::min<int32_t>(n_draft_max, std::max<int32_t>(1, std::min<int32_t>(7, (z->block_size - 1) / 2)));
+    const int32_t rb_max = llama_memory_spec_rollback_max(llama_get_memory(z->ctx_tgt));
+    if (rb_max > 0) {
+        k = std::min<int32_t>(k, rb_max);
+    }
+    return k;
+}
+
+int32_t common_speculative_zaya_sf_canvas_len(const common_speculative * spec, int32_t n_draft) {
+    const auto * z = find_zaya_sf_impl(spec);
+    if (!z || n_draft <= 0) {
+        return 0;
+    }
+    return std::min<int32_t>(z->block_size, 2 * n_draft + 1);
+}
+
+llama_tokens common_speculative_zaya_sf_draft_from_canvas(
+        common_speculative * spec,
+        const common_params_speculative & params,
+        int32_t canvas_row0,
+        int32_t n_canvas,
+        int32_t n_accepted,
+        llama_token id_last,
+        int32_t n_draft) {
+    auto * z = find_zaya_sf_impl(spec);
+    if (!z) {
+        return {};
+    }
+    spec->curr_impl = z;
+    llama_tokens res;
+    {
+        common_time_meas tm(z->t_draft_us, !z->gen_perf);
+        z->n_call_draft++;
+        res = z->draft_from_canvas(params, canvas_row0, n_canvas, n_accepted, id_last, n_draft);
+        if (!res.empty()) {
+            z->n_gen_drafts++;
+            z->n_gen_tokens += res.size();
+        }
+    }
+    return res;
 }

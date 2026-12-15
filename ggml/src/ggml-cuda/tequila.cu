@@ -384,7 +384,7 @@ void ggml_cuda_op_sparse_csr_mul_mat(ggml_backend_cuda_context & ctx, ggml_tenso
         return;
     }
 
-    const int block = 256;
+    const int block = (total <= 4096) ? 64 : 256;
     const int64_t grid = (total + block - 1) / block;
     k_sparse_csr_mul_mat_f32<<<(unsigned int) grid, block, 0, ctx.stream()>>>(
         (const int32_t *) row_ptr->data,
@@ -485,7 +485,7 @@ void ggml_cuda_op_sparse_csr_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_te
         return;
     }
 
-    const int block = 256;
+    const int block = (total <= 4096) ? 64 : 256;
     const int64_t grid = (total + block - 1) / block;
     k_sparse_csr_mul_mat_id_f32<<<(unsigned int) grid, block, 0, ctx.stream()>>>(
         (const int32_t *) row_ptr->data,
@@ -570,7 +570,7 @@ void ggml_cuda_op_super_expert_route(ggml_backend_cuda_context & ctx, ggml_tenso
         return;
     }
 
-    const int block = 256;
+    const int block = (total <= 4096) ? 64 : 256;
     const int64_t grid = (total + block - 1) / block;
     k_super_expert_route<<<(unsigned int) grid, block, 0, ctx.stream()>>>(
         (const char    *) ids->data,
@@ -580,6 +580,545 @@ void ggml_cuda_op_super_expert_route(ggml_backend_cuda_context & ctx, ggml_tenso
         ids->nb[0], ids->nb[1],
         dst->nb[0], dst->nb[1], dst->nb[2],
         mode);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fused Super-Expert route-mask + blend: dst[r, s, t] = (ids[s, t] in se_ids) ? y_se : y_low
+// ------------------------------------------------------------------------------------------------
+
+static __global__ void k_super_expert_blend_f32(
+        const char    * __restrict__ ids,
+        const int32_t * __restrict__ se_ids,
+        const char    * __restrict__ y_low,
+        const char    * __restrict__ y_se,
+        char          * __restrict__ dst,
+        const int64_t d_out,
+        const int64_t n_used,
+        const int64_t n_se,
+        const size_t  ids_nb0,
+        const size_t  ids_nb1,
+        const size_t  low_nb1,
+        const size_t  low_nb2,
+        const size_t  se_nb1,
+        const size_t  se_nb2,
+        const size_t  dst_nb1,
+        const size_t  dst_nb2) {
+    const int64_t pair = (int64_t) blockIdx.y;
+    const int64_t s    = pair % n_used;
+    const int64_t t    = pair / n_used;
+    const int32_t e    = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+
+    bool hit = false;
+    for (int64_t k = 0; k < n_se; ++k) {
+        if (se_ids[k] == e) {
+            hit = true;
+            break;
+        }
+    }
+
+    const float * src_row = hit
+        ? (const float *) (y_se  + (size_t) s * se_nb1  + (size_t) t * se_nb2)
+        : (const float *) (y_low + (size_t) s * low_nb1 + (size_t) t * low_nb2);
+    float * dst_row = (float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2);
+
+    const int64_t idx4 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx4 + 3 < d_out) {
+        const bool aligned = ((((uintptr_t) src_row) & 15) == 0) && ((((uintptr_t) dst_row) & 15) == 0);
+        if (aligned) {
+            *(float4 *) (dst_row + idx4) = *(const float4 *) (src_row + idx4);
+        } else {
+            dst_row[idx4 + 0] = src_row[idx4 + 0];
+            dst_row[idx4 + 1] = src_row[idx4 + 1];
+            dst_row[idx4 + 2] = src_row[idx4 + 2];
+            dst_row[idx4 + 3] = src_row[idx4 + 3];
+        }
+    } else {
+        for (int64_t r = idx4; r < d_out; ++r) {
+            dst_row[r] = src_row[r];
+        }
+    }
+}
+
+void ggml_cuda_op_super_expert_blend(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * ids,
+        const ggml_tensor         * se_ids,
+        const ggml_tensor         * y_low,
+        const ggml_tensor         * y_se,
+        ggml_tensor               * dst) {
+    const int64_t d_out  = dst->ne[0];
+    const int64_t n_used = dst->ne[1];
+    const int64_t n_tok  = dst->ne[2];
+    const int64_t n_se   = se_ids->ne[0];
+    const int64_t n_pairs = n_used * n_tok;
+    if (d_out <= 0 || n_pairs <= 0) {
+        return;
+    }
+
+    const int64_t n_vec4 = (d_out + 3) / 4;
+    const int     block  = (n_vec4 <= 256) ? 64 : 128;
+    const dim3    grid((unsigned) ((n_vec4 + block - 1) / block), (unsigned) n_pairs);
+    k_super_expert_blend_f32<<<grid, block, 0, ctx.stream()>>>(
+        (const char    *) ids->data,
+        (const int32_t *) se_ids->data,
+        (const char    *) y_low->data,
+        (const char    *) y_se->data,
+        (char          *) dst->data,
+        d_out, n_used, n_se,
+        ids->nb[0], ids->nb[1],
+        y_low->nb[1], y_low->nb[2],
+        y_se->nb[1], y_se->nb[2],
+        dst->nb[1], dst->nb[2]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fused affine residual blend: dst = (h + h_bias) * h_scale + (r + r_bias) * r_scale
+// ------------------------------------------------------------------------------------------------
+
+static __global__ void k_affine_res_blend_f32(
+        const float * __restrict__ h,
+        const float * __restrict__ hb,
+        const float * __restrict__ hs,
+        const float * __restrict__ r,
+        const float * __restrict__ rb,
+        const float * __restrict__ rs,
+        float       * __restrict__ dst,
+        const int64_t ne0,
+        const int64_t nrows,
+        const bool    hb_scalar,
+        const bool    hs_scalar,
+        const bool    rb_scalar,
+        const bool    rs_scalar) {
+    const int64_t total = ne0 * nrows;
+    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (!hb_scalar && !hs_scalar && !rb_scalar && !rs_scalar && (ne0 & 3) == 0) {
+        const int64_t total4 = total >> 2;
+        if (idx >= total4) {
+            return;
+        }
+        const int64_t ne0_4 = ne0 >> 2;
+        const int64_t col4  = idx % ne0_4;
+        const float4 vh  = ((const float4 *) h )[idx];
+        const float4 vhb = hb ? ((const float4 *) hb)[col4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 vhs = ((const float4 *) hs)[col4];
+        const float4 vr  = ((const float4 *) r )[idx];
+        const float4 vrb = ((const float4 *) rb)[col4];
+        const float4 vrs = ((const float4 *) rs)[col4];
+        float4 vo;
+        vo.x = (vh.x + vhb.x) * vhs.x + (vr.x + vrb.x) * vrs.x;
+        vo.y = (vh.y + vhb.y) * vhs.y + (vr.y + vrb.y) * vrs.y;
+        vo.z = (vh.z + vhb.z) * vhs.z + (vr.z + vrb.z) * vrs.z;
+        vo.w = (vh.w + vhb.w) * vhs.w + (vr.w + vrb.w) * vrs.w;
+        ((float4 *) dst)[idx] = vo;
+        return;
+    }
+    if (idx >= total) {
+        return;
+    }
+    const int64_t col = idx % ne0;
+    const float vh  = h[idx];
+    const float vhb = hb ? hb[hb_scalar ? 0 : col] : 0.0f;
+    const float vhs = hs[hs_scalar ? 0 : col];
+    const float vr  = r[idx];
+    const float vrb = rb[rb_scalar ? 0 : col];
+    const float vrs = rs[rs_scalar ? 0 : col];
+    dst[idx] = (vh + vhb) * vhs + (vr + vrb) * vrs;
+}
+
+void ggml_cuda_op_affine_res_blend(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * h,
+        const ggml_tensor         * h_bias,
+        const ggml_tensor         * h_scale,
+        const ggml_tensor         * r,
+        const ggml_tensor         * r_bias,
+        const ggml_tensor         * r_scale,
+        ggml_tensor               * dst) {
+    const int64_t ne0   = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    const int64_t total = ne0 * nrows;
+    if (total <= 0) {
+        return;
+    }
+    const bool hb_null   = (h_bias == nullptr);
+    const bool hb_scalar = (!hb_null && h_bias->ne[0] == 1);
+    const bool hs_scalar = (h_scale->ne[0] == 1);
+    const bool rb_scalar = (r_bias->ne[0]  == 1);
+    const bool rs_scalar = (r_scale->ne[0] == 1);
+    const bool vec4_ok   = !hb_scalar && !hs_scalar && !rb_scalar && !rs_scalar &&
+                           ((ne0 & 3) == 0) &&
+                           ((((uintptr_t) h->data)       & 15) == 0) &&
+                           (hb_null || ((((uintptr_t) h_bias->data) & 15) == 0)) &&
+                           ((((uintptr_t) h_scale->data) & 15) == 0) &&
+                           ((((uintptr_t) r->data)       & 15) == 0) &&
+                           ((((uintptr_t) r_bias->data)  & 15) == 0) &&
+                           ((((uintptr_t) r_scale->data) & 15) == 0) &&
+                           ((((uintptr_t) dst->data)     & 15) == 0);
+    const int64_t n_work = vec4_ok ? (total >> 2) : total;
+    const int     block  = (n_work <= 512) ? 64 : 256;
+    const int64_t grid   = (n_work + block - 1) / block;
+    k_affine_res_blend_f32<<<(unsigned) grid, block, 0, ctx.stream()>>>(
+        (const float *) h->data,
+        hb_null ? nullptr : (const float *) h_bias->data,
+        (const float *) h_scale->data,
+        (const float *) r->data,
+        (const float *) r_bias->data,
+        (const float *) r_scale->data,
+        (float       *) dst->data,
+        ne0, nrows,
+        hb_scalar, hs_scalar, rb_scalar, rs_scalar);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fused ZAYA Router Down-Projection: dst[r, t] = dot(W[r], X[t]) + bias[r] [+ prev_h[r, t] * eda[r]]
+// ------------------------------------------------------------------------------------------------
+
+template <int T_TILE>
+static __global__ void k_zaya_router_down_f32(
+        const float * __restrict__ w,
+        const float * __restrict__ x,
+        const float * __restrict__ bias,
+        const float * __restrict__ prev_h,
+        const float * __restrict__ eda_scale,
+        float       * __restrict__ dst,
+        const int64_t              d_in,
+        const int64_t              d_out,
+        const int64_t              n_tok,
+        const bool                 eda_scalar) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    const int     warp_id         = (int) threadIdx.x / WARP_SIZE;
+    const int     lane            = (int) threadIdx.x & (WARP_SIZE - 1);
+    const int64_t r               = (int64_t) blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (r >= d_out) {
+        return;
+    }
+
+    const int64_t t0    = (int64_t) blockIdx.y * T_TILE;
+    const int64_t d_in4 = d_in >> 2;
+    const float4 * w4   = (const float4 *) (w + r * d_in);
+
+    float acc[T_TILE];
+    #pragma unroll
+    for (int ti = 0; ti < T_TILE; ++ti) {
+        acc[ti] = 0.0f;
+    }
+
+    const float4 * x4[T_TILE];
+    #pragma unroll
+    for (int ti = 0; ti < T_TILE; ++ti) {
+        const int64_t t = t0 + ti;
+        x4[ti] = (t < n_tok) ? (const float4 *) (x + t * d_in) : nullptr;
+    }
+
+    for (int64_t k = lane; k < d_in4; k += WARP_SIZE) {
+        const float4 wv = w4[k];
+        #pragma unroll
+        for (int ti = 0; ti < T_TILE; ++ti) {
+            if (x4[ti] != nullptr) {
+                const float4 xv = x4[ti][k];
+                acc[ti] = fmaf(wv.x, xv.x, acc[ti]);
+                acc[ti] = fmaf(wv.y, xv.y, acc[ti]);
+                acc[ti] = fmaf(wv.z, xv.z, acc[ti]);
+                acc[ti] = fmaf(wv.w, xv.w, acc[ti]);
+            }
+        }
+    }
+
+    const float b_val = bias ? bias[r] : 0.0f;
+    const float e_val = (prev_h && eda_scale) ? (eda_scalar ? eda_scale[0] : eda_scale[r]) : 0.0f;
+
+    #pragma unroll
+    for (int ti = 0; ti < T_TILE; ++ti) {
+        const int64_t t = t0 + ti;
+        if (t < n_tok) {
+            float sum = warp_reduce_sum<WARP_SIZE>(acc[ti]);
+            if (lane == 0) {
+                float out = sum + b_val;
+                if (prev_h != nullptr) {
+                    out = fmaf(prev_h[t * d_out + r], e_val, out);
+                }
+                dst[t * d_out + r] = out;
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_zaya_router_down(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * w,
+        const ggml_tensor         * x,
+        const ggml_tensor         * bias,
+        const ggml_tensor         * prev_h,
+        const ggml_tensor         * eda_scale,
+        ggml_tensor               * dst) {
+    const int64_t d_in  = w->ne[0];
+    const int64_t d_out = w->ne[1];
+    const int64_t n_tok = x->ne[1];
+    if (d_out <= 0 || n_tok <= 0) {
+        return;
+    }
+    const bool eda_scalar = (eda_scale != nullptr && eda_scale->ne[0] == 1);
+    constexpr int WARPS_PER_BLOCK = 4;
+    const int block_threads = WARPS_PER_BLOCK * WARP_SIZE;
+    const unsigned grid_x = (unsigned) ((d_out + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+
+    if (n_tok == 1) {
+        k_zaya_router_down_f32<1><<<dim3(grid_x, 1), block_threads, 0, ctx.stream()>>>(
+            (const float *) w->data, (const float *) x->data,
+            bias ? (const float *) bias->data : nullptr,
+            prev_h ? (const float *) prev_h->data : nullptr,
+            eda_scale ? (const float *) eda_scale->data : nullptr,
+            (float *) dst->data, d_in, d_out, n_tok, eda_scalar);
+    } else {
+        constexpr int T_TILE = 4;
+        const unsigned grid_y = (unsigned) ((n_tok + T_TILE - 1) / T_TILE);
+        k_zaya_router_down_f32<T_TILE><<<dim3(grid_x, grid_y), block_threads, 0, ctx.stream()>>>(
+            (const float *) w->data, (const float *) x->data,
+            bias ? (const float *) bias->data : nullptr,
+            prev_h ? (const float *) prev_h->data : nullptr,
+            eda_scale ? (const float *) eda_scale->data : nullptr,
+            (float *) dst->data, d_in, d_out, n_tok, eda_scalar);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fused ZAYA Router MLP:
+//   h0 = rms_norm(x, norm_w, eps)
+//   h1 = gelu_erf(fc1 @ h0 + fc1_b)
+//   h2 = gelu_erf(fc2 @ h1 + fc2_b)
+//   dst = out_w @ h2
+// 1 block (D threads) per token; weights stay hot in L2/L3 cache across all tokens & layers.
+// ------------------------------------------------------------------------------------------------
+
+static __device__ __forceinline__ float zaya_gelu_erf_f32(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
+}
+
+template <int D>
+static __global__ void k_zaya_router_mlp_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ norm_w,
+        const float                eps,
+        const float * __restrict__ fc1,
+        const float * __restrict__ fc1_b,
+        const float * __restrict__ fc2,
+        const float * __restrict__ fc2_b,
+        const float * __restrict__ out_w,
+        float       * __restrict__ dst,
+        const int64_t              n_out) {
+    constexpr int N_WARPS = D / WARP_SIZE;
+    __shared__ float s_h[D];
+    __shared__ float s_red[N_WARPS];
+
+    const int     tid     = (int) threadIdx.x;
+    const int     warp_id = tid / WARP_SIZE;
+    const int     lane    = tid & (WARP_SIZE - 1);
+    const int64_t tok     = (int64_t) blockIdx.x;
+
+    // 1. RMSNorm + norm_w
+    const float xv = x[tok * D + tid];
+    float ss = warp_reduce_sum<WARP_SIZE>(xv * xv);
+    if (lane == 0) {
+        s_red[warp_id] = ss;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        float t = (lane < N_WARPS) ? s_red[lane] : 0.0f;
+        t = warp_reduce_sum<WARP_SIZE>(t);
+        if (lane == 0) {
+            s_red[0] = rsqrtf(t / (float) D + eps);
+        }
+    }
+    __syncthreads();
+    s_h[tid] = xv * s_red[0] * norm_w[tid];
+    __syncthreads();
+
+    constexpr int D4 = D >> 2;
+    const float4 * h4 = (const float4 *) s_h;
+
+    // 2. fc1 + bias + gelu_erf
+    {
+        const float4 * w1 = (const float4 *) (fc1 + (int64_t) tid * D);
+        float acc = 0.0f;
+        #pragma unroll 8
+        for (int k = 0; k < D4; ++k) {
+            const float4 wv = w1[k];
+            const float4 hv = h4[k];
+            acc = fmaf(wv.x, hv.x, acc);
+            acc = fmaf(wv.y, hv.y, acc);
+            acc = fmaf(wv.z, hv.z, acc);
+            acc = fmaf(wv.w, hv.w, acc);
+        }
+        const float y1 = zaya_gelu_erf_f32(acc + fc1_b[tid]);
+        __syncthreads();
+        s_h[tid] = y1;
+        __syncthreads();
+    }
+
+    // 3. fc2 + bias + gelu_erf
+    {
+        const float4 * w2 = (const float4 *) (fc2 + (int64_t) tid * D);
+        float acc = 0.0f;
+        #pragma unroll 8
+        for (int k = 0; k < D4; ++k) {
+            const float4 wv = w2[k];
+            const float4 hv = h4[k];
+            acc = fmaf(wv.x, hv.x, acc);
+            acc = fmaf(wv.y, hv.y, acc);
+            acc = fmaf(wv.z, hv.z, acc);
+            acc = fmaf(wv.w, hv.w, acc);
+        }
+        const float y2 = zaya_gelu_erf_f32(acc + fc2_b[tid]);
+        __syncthreads();
+        s_h[tid] = y2;
+        __syncthreads();
+    }
+
+    // 4. out_w projection
+    if (tid < n_out) {
+        const float4 * wo = (const float4 *) (out_w + (int64_t) tid * D);
+        float acc = 0.0f;
+        #pragma unroll 8
+        for (int k = 0; k < D4; ++k) {
+            const float4 wv = wo[k];
+            const float4 hv = h4[k];
+            acc = fmaf(wv.x, hv.x, acc);
+            acc = fmaf(wv.y, hv.y, acc);
+            acc = fmaf(wv.z, hv.z, acc);
+            acc = fmaf(wv.w, hv.w, acc);
+        }
+        dst[tok * n_out + tid] = acc;
+    }
+}
+
+void ggml_cuda_op_zaya_router_mlp(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * x,
+        const ggml_tensor         * norm_w,
+        float                       eps,
+        const ggml_tensor         * fc1,
+        const ggml_tensor         * fc1_b,
+        const ggml_tensor         * fc2,
+        const ggml_tensor         * fc2_b,
+        const ggml_tensor         * out_w,
+        ggml_tensor               * dst) {
+    const int64_t d     = x->ne[0];
+    const int64_t n_tok = x->ne[1];
+    const int64_t n_out = out_w->ne[1];
+    if (n_tok <= 0 || n_out <= 0) {
+        return;
+    }
+    if (d == 256) {
+        k_zaya_router_mlp_f32<256><<<(unsigned) n_tok, 256, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) norm_w->data, eps,
+            (const float *) fc1->data, (const float *) fc1_b->data,
+            (const float *) fc2->data, (const float *) fc2_b->data,
+            (const float *) out_w->data, (float *) dst->data, n_out);
+    } else if (d == 128) {
+        k_zaya_router_mlp_f32<128><<<(unsigned) n_tok, 128, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) norm_w->data, eps,
+            (const float *) fc1->data, (const float *) fc1_b->data,
+            (const float *) fc2->data, (const float *) fc2_b->data,
+            (const float *) out_w->data, (float *) dst->data, n_out);
+    } else if (d == 512) {
+        k_zaya_router_mlp_f32<512><<<(unsigned) n_tok, 512, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) norm_w->data, eps,
+            (const float *) fc1->data, (const float *) fc1_b->data,
+            (const float *) fc2->data, (const float *) fc2_b->data,
+            (const float *) out_w->data, (float *) dst->data, n_out);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fused ZAYA CCA Grouped Temporal Conv1d (g_k = 2, F16 weights, F32 activations + bias)
+// Eliminates permute/cont/F32<->F16 casts and 2x batched tiny GEMM calls per layer.
+// ------------------------------------------------------------------------------------------------
+
+template <int HD>
+static __global__ void k_zaya_cca_conv_grp_f16_k2(
+        const float * __restrict__ h_dw,
+        const half  * __restrict__ w_grp,
+        const float * __restrict__ bias,
+        float       * __restrict__ dst,
+        const int64_t              n_grp,
+        const int64_t              l_mid,
+        const int64_t              slice_tok,
+        const size_t               w_nb1,
+        const size_t               w_nb2,
+        const size_t               w_nb3) {
+    __shared__ float s_h0[HD];
+    __shared__ float s_h1[HD];
+
+    const int     o     = (int) threadIdx.x;
+    const int64_t g     = (int64_t) blockIdx.x;
+    const int64_t ts    = (int64_t) blockIdx.y;
+    const int64_t seq   = ts / slice_tok;
+    const int64_t t     = ts - seq * slice_tok;
+    const int64_t ch    = n_grp * HD;
+    const int64_t g_off = g * HD;
+
+    const float * h_base = h_dw + (seq * l_mid + t) * ch + g_off;
+    s_h0[o] = h_base[o];
+    s_h1[o] = h_base[ch + o];
+    __syncthreads();
+
+    const char *   w_base = (const char *) w_grp + (size_t) g * w_nb2 + (size_t) o * w_nb1;
+    const half2 *  w0     = (const half2 *) w_base;
+    const half2 *  w1     = (const half2 *) (w_base + w_nb3);
+    const float2 * x0     = (const float2 *) s_h0;
+    const float2 * x1     = (const float2 *) s_h1;
+
+    float acc = 0.0f;
+    #pragma unroll 8
+    for (int k = 0; k < (HD >> 1); ++k) {
+        const float2 fw0 = __half22float2(w0[k]);
+        const float2 fw1 = __half22float2(w1[k]);
+        const float2 xv0 = x0[k];
+        const float2 xv1 = x1[k];
+        acc = fmaf(fw0.x, xv0.x, acc);
+        acc = fmaf(fw0.y, xv0.y, acc);
+        acc = fmaf(fw1.x, xv1.x, acc);
+        acc = fmaf(fw1.y, xv1.y, acc);
+    }
+
+    if (bias != nullptr) {
+        acc += bias[g_off + o];
+    }
+    dst[ts * ch + g_off + o] = acc;
+}
+
+void ggml_cuda_op_zaya_cca_conv_grp(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * h_dw,
+        const ggml_tensor         * w_grp,
+        const ggml_tensor         * bias,
+        int64_t                     head_dim,
+        int64_t                     n_grp,
+        int64_t                     slice_tok,
+        ggml_tensor               * dst) {
+    const int64_t l_mid   = h_dw->ne[1];
+    const int64_t n_seqs  = h_dw->ne[2];
+    const int64_t n_total = slice_tok * n_seqs;
+    if (n_grp <= 0 || n_total <= 0) {
+        return;
+    }
+    const dim3 grid((unsigned) n_grp, (unsigned) n_total);
+    if (head_dim == 128) {
+        k_zaya_cca_conv_grp_f16_k2<128><<<grid, 128, 0, ctx.stream()>>>(
+            (const float *) h_dw->data, (const half *) w_grp->data,
+            bias ? (const float *) bias->data : nullptr, (float *) dst->data,
+            n_grp, l_mid, slice_tok, w_grp->nb[1], w_grp->nb[2], w_grp->nb[3]);
+    } else if (head_dim == 64) {
+        k_zaya_cca_conv_grp_f16_k2<64><<<grid, 64, 0, ctx.stream()>>>(
+            (const float *) h_dw->data, (const half *) w_grp->data,
+            bias ? (const float *) bias->data : nullptr, (float *) dst->data,
+            n_grp, l_mid, slice_tok, w_grp->nb[1], w_grp->nb[2], w_grp->nb[3]);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // ------------------------------------------------------------------------------------------------

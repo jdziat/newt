@@ -40,3 +40,17 @@ void common_speculative_accept(common_speculative * spec, uint16_t n_accepted);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
+
+// ZAYA1.5 Single-Forward self-speculative helpers (verify + bidirectional mask canvas in 1 forward pass)
+bool         common_speculative_is_zaya_sf(const common_speculative * spec);
+llama_token  common_speculative_zaya_sf_mask_token(const common_speculative * spec);
+int32_t      common_speculative_zaya_sf_draft_len(const common_speculative * spec, int32_t n_draft_max);
+int32_t      common_speculative_zaya_sf_canvas_len(const common_speculative * spec, int32_t n_draft);
+llama_tokens common_speculative_zaya_sf_draft_from_canvas(
+        common_speculative * spec,
+        const common_params_speculative & params,
+        int32_t canvas_row0,
+        int32_t n_canvas,
+        int32_t n_accepted,
+        llama_token id_last,
+        int32_t n_draft);
