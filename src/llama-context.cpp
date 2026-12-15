@@ -2302,6 +2302,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    balloc->set_zaya_sf_n_verify(zaya_sf_n_verify);
     while (true) {
         mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
         if (!mctx) {
@@ -2564,9 +2565,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
         // a pageable std::vector destination).
         {
             auto * t_embd_raw = res->get_embd_raw();
-            if (t_embd_raw && n_outputs > 0) {
+            if (t_embd_raw && (n_outputs > 0 || t_embd_raw->ne[1] > 0)) {
                 embd_raw_pending_tensor   = t_embd_raw;
-                embd_raw_pending_n_tokens = (int32_t) n_outputs;
+                embd_raw_pending_n_tokens = (int32_t) (t_embd_raw->ne[1] > 0 ? t_embd_raw->ne[1] : n_outputs);
                 // Invalidate any previous materialised copy.
                 embd_raw.clear();
                 embd_raw_n_tokens = 0;
@@ -5207,6 +5208,11 @@ void llama_set_input_hidden(llama_context * ctx, const float * data, int32_t n_t
     if (!ctx) return;
     TP_REFUSE_CTX(ctx, "llama_set_input_hidden", );
     ctx->set_input_hidden(data, n_tokens);
+}
+
+void llama_set_zaya_single_forward(llama_context * ctx, int32_t n_verify) {
+    if (!ctx) return;
+    ctx->set_zaya_single_forward(n_verify);
 }
 
 bool llama_memory_spec_rollback_single_seq(llama_memory_t mem) {

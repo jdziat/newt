@@ -89,6 +89,9 @@ struct llama_context {
     // per-token hidden input of a draft head for the next decode (llama_set_input_hidden)
     void set_input_hidden(const float * data, int32_t n_tokens);
 
+    // ZAYA1.5 Single-Forward: mark the first n_verify tokens as causal verify rows (0 = disabled)
+    void set_zaya_single_forward(int32_t n_verify) { zaya_sf_n_verify = n_verify > 0 ? n_verify : 0; }
+
     // Get the pre-norm hidden state (before output_norm) for the last evaluated token.
     // Used by MTP. Returns nullptr if not available (model doesn't set t_embd_raw).
     float * get_embeddings_raw_last();
@@ -534,6 +537,8 @@ private:
 
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
+
+    int32_t zaya_sf_n_verify = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

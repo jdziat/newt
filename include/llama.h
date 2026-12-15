@@ -1275,6 +1275,10 @@ extern "C" {
             int32_t                        n_draft,
             float                          p_min,
             llama_token             * out_tokens);
+    // Configure ZAYA1.5 Single-Forward mode for subsequent decode() calls:
+    // n_verify > 0 marks the first n_verify tokens of a single-sequence batch as causal verify rows
+    // and the remaining tokens as a bidirectional diffusion mask canvas (pass 0 to disable).
+    LLAMA_API void     llama_set_zaya_single_forward(struct llama_context * ctx, int32_t n_verify);
 
     // EAGLE3: Configure layer indices whose hidden states should be captured during decode.
     // Must be called before the first decode. layer_indices is an array of n_layers layer numbers.

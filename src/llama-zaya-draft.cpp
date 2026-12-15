@@ -50,9 +50,32 @@ struct llama_zaya_draft {
     uint32_t                  block_size   = 16;
     int32_t                   mask_token   = 4;
 
-    std::vector<float>        logits_host;
+    // Persistent GPU Markov rollout graph (allocated once per need_probs mode, zero per-token realloc)
+    std::vector<uint8_t>      step_gbuf;
+    ggml_context *            step_gctx    = nullptr;
+    ggml_cgraph *             step_gf      = nullptr;
+    ggml_tensor *             step_col_in  = nullptr;
+    ggml_tensor *             step_tok_in  = nullptr;
+    ggml_tensor *             step_argmax  = nullptr;
+    ggml_tensor *             step_ptop    = nullptr;
+    bool                      step_has_probs = false;
+    bool                      step_ready     = false;
+
+    void reset_step_graph() {
+        if (step_gctx) {
+            ggml_free(step_gctx);
+            step_gctx = nullptr;
+        }
+        step_gf     = nullptr;
+        step_col_in = nullptr;
+        step_tok_in = nullptr;
+        step_argmax = nullptr;
+        step_ptop   = nullptr;
+        step_ready  = false;
+    }
 
     ~llama_zaya_draft() {
+        reset_step_graph();
         if (sched) {
             ggml_backend_sched_free(sched);
         }
@@ -76,6 +99,7 @@ static bool zaya_draft_ensure_base_buf(llama_zaya_draft * d, int32_t n_hidden) {
         return true;
     }
     if (d->buf_base) {
+        d->reset_step_graph();
         ggml_backend_buffer_free(d->buf_base);
         d->buf_base = nullptr;
     }
@@ -285,10 +309,54 @@ int32_t llama_zaya_draft_step(
 
     // 2. Autoregressive Markov chain across draft steps i = 0 .. n_draft - 1:
     //    logits_i = base[:, min(i, n_hidden - 1)] + w2_T @ w1[prev]
+    //    100% GPU-resident persistent graph: zero per-token realloc and zero 262k D2H copy/CPU exp().
     const bool has_markov = (draft->w2_t != nullptr && draft->model->zaya_diff_markov_w1 != nullptr);
     const bool need_probs = (p_min > 0.0f);
-    if (need_probs && (int64_t) draft->logits_host.size() < n_vocab) {
-        draft->logits_host.resize((size_t) n_vocab);
+
+    // Build persistent step graph once (rebuilt only if need_probs mode changes or base_buf was resized).
+    if (!draft->step_ready || draft->step_has_probs != need_probs) {
+        draft->reset_step_graph();
+        draft->step_gbuf.resize(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+        ggml_init_params gp{ draft->step_gbuf.size(), draft->step_gbuf.data(), true };
+        draft->step_gctx = ggml_init(gp);
+        draft->step_gf   = ggml_new_graph(draft->step_gctx);
+
+        draft->step_col_in = ggml_new_tensor_1d(draft->step_gctx, GGML_TYPE_I32, 1);
+        ggml_set_input(draft->step_col_in);
+        ggml_tensor * base_col = ggml_get_rows(draft->step_gctx, draft->base_buf, draft->step_col_in); // [n_vocab, 1]
+
+        ggml_tensor * logits = base_col;
+        if (has_markov) {
+            draft->step_tok_in = ggml_new_tensor_1d(draft->step_gctx, GGML_TYPE_I32, 1);
+            ggml_set_input(draft->step_tok_in);
+            ggml_tensor * e    = ggml_get_rows(draft->step_gctx, draft->model->zaya_diff_markov_w1, draft->step_tok_in); // [mr, 1]
+            ggml_tensor * bias = ggml_mul_mat(draft->step_gctx, draft->w2_t, e);                                         // [n_vocab, 1]
+            logits = ggml_add(draft->step_gctx, base_col, bias);
+        }
+
+        draft->step_argmax = ggml_argmax(draft->step_gctx, logits); // [1] I32
+        ggml_build_forward_expand(draft->step_gf, draft->step_argmax);
+
+        if (need_probs) {
+            ggml_tensor * probs   = ggml_soft_max(draft->step_gctx, logits); // [n_vocab, 1]
+            ggml_tensor * probs2d = ggml_reshape_2d(draft->step_gctx, probs, 1, n_vocab);
+            draft->step_ptop      = ggml_get_rows(draft->step_gctx, probs2d, draft->step_argmax); // [1, 1] F32
+            ggml_build_forward_expand(draft->step_gf, draft->step_ptop);
+        }
+
+        ggml_backend_sched_reset(draft->sched);
+        if (!ggml_backend_sched_alloc_graph(draft->sched, draft->step_gf)) {
+            draft->reset_step_graph();
+            return 0;
+        }
+        draft->step_has_probs = need_probs;
+        draft->step_ready     = true;
+    } else {
+        // Re-allocate once after the base_buf graph ran on the shared scheduler
+        ggml_backend_sched_reset(draft->sched);
+        if (!ggml_backend_sched_alloc_graph(draft->sched, draft->step_gf)) {
+            return 0;
+        }
     }
 
     int32_t n_out = 0;
@@ -296,78 +364,27 @@ int32_t llama_zaya_draft_step(
 
     for (int32_t i = 0; i < n_draft; ++i) {
         const int32_t col = std::min(i, n_hidden - 1);
-
-        std::vector<uint8_t> gbuf(ggml_tensor_overhead() * 24 + ggml_graph_overhead());
-        ggml_init_params gp{ gbuf.size(), gbuf.data(), true };
-        ggml_context * gctx = ggml_init(gp);
-        ggml_cgraph * gf = ggml_new_graph(gctx);
-
-        ggml_tensor * base_col = ggml_view_2d(
-                gctx, draft->base_buf, n_vocab, 1, draft->base_buf->nb[1],
-                (size_t) col * draft->base_buf->nb[1]);
-
-        ggml_tensor * tok_in = nullptr;
-        ggml_tensor * logits = base_col;
-        if (has_markov) {
-            tok_in = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 1);
-            ggml_set_input(tok_in);
-            ggml_tensor * e    = ggml_get_rows(gctx, draft->model->zaya_diff_markov_w1, tok_in); // [mr, 1]
-            ggml_tensor * bias = ggml_mul_mat(gctx, draft->w2_t, e);                              // [n_vocab, 1]
-            logits = ggml_add(gctx, base_col, bias);
+        ggml_backend_tensor_set(draft->step_col_in, &col, 0, sizeof(int32_t));
+        if (draft->step_tok_in) {
+            ggml_backend_tensor_set(draft->step_tok_in, &prev, 0, sizeof(int32_t));
         }
 
-        ggml_tensor * argmax = nullptr;
-        if (!need_probs) {
-            argmax = ggml_argmax(gctx, logits);
-            ggml_build_forward_expand(gf, argmax);
-        } else {
-            ggml_build_forward_expand(gf, logits);
-        }
-
-        ggml_backend_sched_reset(draft->sched);
-        if (!ggml_backend_sched_alloc_graph(draft->sched, gf)) {
-            ggml_free(gctx);
-            break;
-        }
-        if (tok_in) {
-            ggml_backend_tensor_set(tok_in, &prev, 0, sizeof(int32_t));
-        }
-        const ggml_status st = ggml_backend_sched_graph_compute(draft->sched, gf);
+        const ggml_status st = ggml_backend_sched_graph_compute(draft->sched, draft->step_gf);
         if (st != GGML_STATUS_SUCCESS) {
-            ggml_free(gctx);
             break;
         }
 
         int32_t next_tok = 0;
-        bool accept_tok = true;
-        if (!need_probs) {
-            ggml_backend_tensor_get(argmax, &next_tok, 0, sizeof(int32_t));
-        } else {
-            ggml_backend_tensor_get(logits, draft->logits_host.data(), 0, (size_t) n_vocab * sizeof(float));
-            float max_l = -INFINITY;
-            for (int64_t v = 0; v < n_vocab; ++v) {
-                const float lv = draft->logits_host[(size_t) v];
-                if (lv > max_l) {
-                    max_l = lv;
-                    next_tok = (int32_t) v;
-                }
-            }
-            if (i > 0) {
-                double sum_exp = 0.0;
-                for (int64_t v = 0; v < n_vocab; ++v) {
-                    sum_exp += std::exp((double) (draft->logits_host[(size_t) v] - max_l));
-                }
-                const float p_top = (float) (1.0 / sum_exp);
-                if (p_top < p_min) {
-                    accept_tok = false;
-                }
-            }
-        }
-        ggml_free(gctx);
+        ggml_backend_tensor_get(draft->step_argmax, &next_tok, 0, sizeof(int32_t));
 
-        if (!accept_tok) {
-            break;
+        if (need_probs && i > 0) {
+            float p_top = 0.0f;
+            ggml_backend_tensor_get(draft->step_ptop, &p_top, 0, sizeof(float));
+            if (p_top < p_min) {
+                break;
+            }
         }
+
         next_tok = std::clamp<int32_t>(next_tok, 0, (int32_t) n_vocab - 1);
         out_tokens[n_out++] = (llama_token) next_tok;
         prev = next_tok;

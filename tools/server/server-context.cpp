@@ -168,6 +168,12 @@ struct server_slot {
     // ref: https://github.com/ggml-org/llama.cpp/pull/17808
     std::vector<int32_t> i_batch_dft;
 
+    // ZAYA1.5 Single-Forward self-speculative state (verify + bidirectional mask canvas in 1 pass)
+    llama_tokens zaya_sf_pending_draft;
+    int32_t      zaya_sf_n_verify  = 0;
+    int32_t      zaya_sf_n_canvas  = 0;
+    int32_t      zaya_sf_draft_len = 0;
+
     std::vector<completion_token_output> generated_token_probs;
 
     bool has_next_token  = true;
@@ -304,6 +310,10 @@ struct server_slot {
 
         drafted.clear();
         i_batch_dft.clear();
+        zaya_sf_pending_draft.clear();
+        zaya_sf_n_verify  = 0;
+        zaya_sf_n_canvas  = 0;
+        zaya_sf_draft_len = 0;
         generated_tokens.clear();
         generated_token_probs.clear();
 
@@ -3282,6 +3292,7 @@ private:
         }
 
         // first, add sampled tokens from any ongoing sequences
+        int32_t batch_zaya_sf_nv = 0;
         for (auto & slot : slots) {
             if (slot.state != SLOT_STATE_GENERATING || slot.spec_escalate_active) {
                 continue;
@@ -3326,6 +3337,54 @@ private:
                 } else {
                     n_draft_max = 0;
                     slot.spec_skip_total++;
+                }
+            }
+
+            if (n_draft_max > 0 && common_speculative_is_zaya_sf(slot.spec) && !server_bench_rows::get() && batch.n_tokens == 0) {
+                if (mctx) {
+                    GGML_ABORT("not supported by multimodal");
+                }
+                const int32_t k_sf = common_speculative_zaya_sf_draft_len(slot.spec, n_draft_max);
+                const int32_t n_pending = std::min<int32_t>((int32_t) slot.zaya_sf_pending_draft.size(), n_draft_max);
+                const int32_t c_want = common_speculative_zaya_sf_canvas_len(slot.spec, k_sf);
+                const int32_t ctx_rem = slot.n_ctx - slot.prompt.n_tokens() - (1 + n_pending) - 1;
+                const int32_t c_sf = std::min<int32_t>(c_want, ctx_rem);
+
+                if (k_sf > 0 && c_sf >= k_sf) {
+                    llama_tokens draft = std::move(slot.zaya_sf_pending_draft);
+                    slot.zaya_sf_pending_draft.clear();
+                    if ((int32_t) draft.size() > n_draft_max) {
+                        draft.resize((size_t) n_draft_max);
+                    }
+
+                    // Verify rows: [slot.sampled, draft[0..K-1]] with logits=true
+                    slot.i_batch_dft.push_back(batch.n_tokens);
+                    common_batch_add(batch, slot.sampled, slot.prompt.tokens.pos_next(), { slot.id }, true);
+                    slot.prompt.tokens.push_back(slot.sampled);
+
+                    slot.n_draft_total += draft.size();
+                    slot.drafted = std::move(draft);
+
+                    for (size_t i = 0; i < slot.drafted.size(); i++) {
+                        slot.i_batch_dft.push_back(batch.n_tokens);
+                        common_batch_add(batch, slot.drafted[i], slot.prompt.tokens.pos_next(), { slot.id }, true);
+                        slot.prompt.tokens.push_back(slot.drafted[i]);
+                    }
+
+                    // Bidirectional mask canvas rows: [MASK x c_sf] with logits=false at KV pos >= pos_next
+                    // (RoPE positions are remapped to P+1..P+c_sf inside llm_graph_input_pos; KV pos >= P+n_v
+                    // guarantees seq_rm(P + n_accepted + 1, -1) cleanly drops all canvas KV cells in O(1)).
+                    const llama_token mask_tok = common_speculative_zaya_sf_mask_token(slot.spec);
+                    const llama_pos   pos_base = slot.prompt.tokens.pos_next();
+                    for (int32_t c = 0; c < c_sf; ++c) {
+                        common_batch_add(batch, mask_tok, pos_base + c, { slot.id }, false);
+                    }
+
+                    slot.zaya_sf_n_verify  = 1 + (int32_t) slot.drafted.size();
+                    slot.zaya_sf_n_canvas  = c_sf;
+                    slot.zaya_sf_draft_len = k_sf;
+                    batch_zaya_sf_nv       = slot.zaya_sf_n_verify;
+                    break; // Single-Forward ubatch must remain single-sequence
                 }
             }
 
@@ -3424,7 +3483,7 @@ private:
         } else {
             dsv4_chunk_phase = 0;
         }
-        if (!dsv4_hold_prompts && (params_base.cont_batching || batch.n_tokens == 0)) {
+        if (!dsv4_hold_prompts && batch_zaya_sf_nv == 0 && (params_base.cont_batching || batch.n_tokens == 0)) {
             for (server_slot * slot_p : prompt_order()) {
                 server_slot & slot = *slot_p;
                 if (!slot.is_processing()) {
@@ -4113,7 +4172,11 @@ private:
                 batch.logits   + i,
             };
 
+            llama_set_zaya_single_forward(ctx, (batch_zaya_sf_nv > 0 && i == 0 && n_tokens == batch.n_tokens) ? batch_zaya_sf_nv : 0);
             const int ret = llama_decode(ctx, batch_view);
+            if (batch_zaya_sf_nv > 0) {
+                llama_set_zaya_single_forward(ctx, 0);
+            }
 
             metrics.on_decoded(slots);
 
@@ -4458,6 +4521,12 @@ private:
                     }
                 }
 
+                const int32_t sf_nv   = slot.zaya_sf_n_verify;
+                const int32_t sf_nc   = slot.zaya_sf_n_canvas;
+                const int32_t sf_k    = slot.zaya_sf_draft_len;
+                slot.zaya_sf_n_verify = 0;
+                slot.zaya_sf_n_canvas = 0;
+
                 const int64_t t_current = ggml_time_us();
 
                 slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
@@ -4480,6 +4549,18 @@ private:
 
                         break;
                     }
+                }
+
+                if (sf_nc > 0 && slot.state == SLOT_STATE_GENERATING && slot.task) {
+                    // Draft the next block from the canvas hidden states ALREADY computed in this Single-Forward pass.
+                    slot.zaya_sf_pending_draft = common_speculative_zaya_sf_draft_from_canvas(
+                        slot.spec,
+                        slot.task->params.speculative,
+                        /*canvas_row0=*/ sf_nv,
+                        /*n_canvas=*/    sf_nc,
+                        /*n_accepted=*/  (int32_t) n_accepted,
+                        /*id_last=*/     slot.sampled,
+                        /*n_draft=*/     sf_k);
                 }
 
                 SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());

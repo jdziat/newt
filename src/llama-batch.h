@@ -68,6 +68,10 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // ZAYA1.5 Single-Forward: > 0 marks the first zaya_sf_n_verify tokens as causal verify rows
+    // and remaining tokens as a bidirectional diffusion mask canvas.
+    int32_t zaya_sf_n_verify = 0;
 };
 
 // qwen4exp: the placeholder id the n-gram layer hashes for token i of an EMBEDDINGS batch (ubatch.token == nullptr): <|image_pad|>, or <|video_pad|> when the
@@ -95,6 +99,8 @@ public:
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
     uint32_t get_n_used()    const;
+
+    void set_zaya_sf_n_verify(int32_t n_verify) { zaya_sf_n_verify = n_verify; }
 
     // the array of output indices in the order they were encountered during the ubatch splitting
     std::vector<int32_t> & get_out_ids();
@@ -181,6 +187,8 @@ private:
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;
+
+    int32_t zaya_sf_n_verify = 0;
 
     int debug;
 };

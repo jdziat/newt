@@ -127,7 +127,9 @@ public:
     uint32_t get_n_spec() const { return n_spec; }
     // the graph writes snapshot rows for this ubatch shape (must match find_slot's rule)
     bool spec_rows_active(const llama_ubatch & ubatch) const {
-        return n_spec > 0 && ubatch.n_seqs == 1 && ubatch.n_seq_tokens >= 2 && ubatch.n_seq_tokens <= n_spec + 1;
+        const uint32_t eff = (ubatch.zaya_sf_n_verify > 0 && ubatch.n_seqs == 1 && (int32_t) ubatch.n_seq_tokens > ubatch.zaya_sf_n_verify)
+            ? (uint32_t) ubatch.zaya_sf_n_verify : ubatch.n_seq_tokens;
+        return n_spec > 0 && ubatch.n_seqs == 1 && eff >= 2 && eff <= n_spec + 1;
     }
     // copy pending snapshot redirects into the cell rows (host round trip; rare paths only)
     void spec_materialize();

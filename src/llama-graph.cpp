@@ -80,6 +80,19 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
                 pos_data[3 * n_tokens + i] = 0; // 4th dim is 0
             }
             ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size()*ggml_element_size(pos));
+        } else if (ubatch->zaya_sf_n_verify > 0 && ubatch->n_seqs == 1 && n_pos_per_embd == 1 &&
+                   n_tokens > (int64_t) ubatch->zaya_sf_n_verify) {
+            // ZAYA1.5 Single-Forward: verify rows [0..n_v-1] keep [P..P+n_v-1];
+            // canvas rows [n_v..n_tokens-1] carry KV pos P+n_v+k for clean seq_rm rollback
+            // but use RoPE pos P+1+k matching the next-block masked positions.
+            std::vector<llama_pos> pos_data((size_t) n_tokens);
+            const llama_pos p_anchor = ubatch->pos[0];
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                pos_data[(size_t) i] = (i < (int64_t) ubatch->zaya_sf_n_verify)
+                    ? ubatch->pos[i]
+                    : (p_anchor + 1 + (llama_pos) (i - (int64_t) ubatch->zaya_sf_n_verify));
+            }
+            ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size() * ggml_element_size(pos));
         } else {
             ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
         }
