@@ -138,4 +138,10 @@ bool ggml_cuda_qtip_mul_mat_supported(const ggml_tensor * op);
 
 void ggml_cuda_op_qtip_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_qtip_mul_mat_id_supported(const ggml_tensor * op);
+bool ggml_cuda_op_qtip_mul_mat_id_fused(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * qtip_node,
+        const ggml_tensor         * csr_node,
+        const ggml_tensor         * bias_src,
+        ggml_tensor               * dst);
 #endif

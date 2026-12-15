@@ -27,6 +27,26 @@ bool ggml_cuda_sparse_csr_mul_mat_id_supported(const ggml_tensor * op);
 void ggml_cuda_op_super_expert_route(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_super_expert_route_supported(const ggml_tensor * op);
 
+// Fused Super-Expert route-mask + blend: dst = (ids in se_ids) ? y_se : y_low
+void ggml_cuda_op_super_expert_blend(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * ids,
+        const ggml_tensor         * se_ids,
+        const ggml_tensor         * y_low,
+        const ggml_tensor         * y_se,
+        ggml_tensor               * dst);
+
+// Fused affine residual blend: dst = (h + h_bias) * h_scale + (r + r_bias) * r_scale
+void ggml_cuda_op_affine_res_blend(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * h,
+        const ggml_tensor         * h_bias,
+        const ggml_tensor         * h_scale,
+        const ggml_tensor         * r,
+        const ggml_tensor         * r_bias,
+        const ggml_tensor         * r_scale,
+        ggml_tensor               * dst);
+
 // BITCOS zero-density ternary packing (~1.48 bpw) portable CUDA/HIP matvec verification & benchmark entry.
 // All array pointers are device pointers; `stream` is cudaStream_t / hipStream_t cast to void* (nullptr = default).
 extern "C" GGML_BACKEND_API int ggml_cuda_bitcos_matvec_f32(

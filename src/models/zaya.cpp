@@ -182,8 +182,11 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                     n_embd_head, conv_grp, n_seq_tok, n_seqs,
                     h_dw_4d->nb[1], h_dw_4d->nb[2], h_dw_4d->nb[3],
                     (size_t) dt * h_dw_4d->nb[2]);
-                // Permute to [n_embd_head, n_seq_tok, conv_grp, n_seqs] so ne[2]=conv_grp matches W_dt
-                ggml_tensor * h_dt = ggml_cont(ctx0, ggml_permute(ctx0, h_sl, 0, 2, 1, 3));
+                // Permute to [n_embd_head, n_seq_tok, conv_grp, n_seqs] so ne[2]=conv_grp matches W_dt.
+                // When n_seq_tok == 1, the physical memory layout is already identical; reshape with zero copy.
+                ggml_tensor * h_dt = (n_seq_tok == 1)
+                    ? ggml_reshape_4d(ctx0, h_sl, n_embd_head, 1, conv_grp, n_seqs)
+                    : ggml_cont(ctx0, ggml_permute(ctx0, h_sl, 0, 2, 1, 3));
                 // Weight slice dt: [n_embd_head_in, n_embd_head_out, conv_grp]
                 ggml_tensor * w_dt = ggml_view_3d(
                     ctx0, zw.attn_conv_grp,
@@ -194,8 +197,9 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                 h_grp_acc = h_grp_acc ? ggml_add(ctx0, h_grp_acc, part) : part;
             }
             // Permute back to [n_embd_head, conv_grp, n_seq_tok, n_seqs] -> [conv_ch, n_tokens]
-            ggml_tensor * h_grp = ggml_cont(ctx0, ggml_permute(ctx0, h_grp_acc, 0, 2, 1, 3));
-            h_grp = ggml_reshape_2d(ctx0, h_grp, conv_ch, n_tokens);
+            ggml_tensor * h_grp = (n_seq_tok == 1)
+                ? ggml_reshape_2d(ctx0, h_grp_acc, conv_ch, n_tokens)
+                : ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, h_grp_acc, 0, 2, 1, 3)), conv_ch, n_tokens);
             if (zw.attn_conv_grp_b) {
                 h_grp = ggml_add(ctx0, h_grp, zw.attn_conv_grp_b);
             }

@@ -1061,6 +1061,225 @@ static __global__ void nqf_qtip_mul_mat_id_kernel(
     }
 }
 
+template <int SUB_WARP>
+static __global__ void nqf_qtip_mul_mat_r2_kernel(
+        const char *  __restrict__ packed_bits,
+        const char *  __restrict__ scales,
+        const char *  __restrict__ init_states,
+        const float * __restrict__ codebook,
+        const char *  __restrict__ x,
+        char *        __restrict__ dst,
+        int64_t                    d_in,
+        int64_t                    d_out,
+        int32_t                    L,
+        int32_t                    group_size,
+        size_t                     p_nb1,
+        size_t                     s_nb1,
+        size_t                     is_nb1,
+        size_t                     x_nb1,
+        size_t                     dst_nb1) {
+    constexpr int BLOCK_THREADS  = 128;
+    constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
+    extern __shared__ float smem[];
+
+    const int     cb_size = 1 << L;
+    float *       s_cb    = smem;
+    float *       s_x     = smem + cb_size;
+
+    const int64_t tok     = (int64_t) blockIdx.y;
+    const float * x_col   = (const float *) (x + (size_t) tok * x_nb1);
+
+    for (int i = (int) threadIdx.x; i < cb_size; i += BLOCK_THREADS) {
+        s_cb[i] = codebook[i];
+    }
+    for (int64_t i = (int64_t) threadIdx.x; i < d_in; i += BLOCK_THREADS) {
+        s_x[i] = x_col[i];
+    }
+    __syncthreads();
+
+    const int     sub_id   = (int) threadIdx.x / SUB_WARP;
+    const int     sub_lane = (int) threadIdx.x & (SUB_WARP - 1);
+    const int64_t r        = (int64_t) blockIdx.x * ROWS_PER_BLOCK + sub_id;
+    if (r >= d_out) {
+        return;
+    }
+
+    const uint32_t * p_u32 = (const uint32_t *) (packed_bits + (size_t) r * p_nb1);
+    const half *     s_row = (const half *)     (scales      + (size_t) r * s_nb1);
+    const uint16_t * i_row = (const uint16_t *) (init_states + (size_t) r * is_nb1);
+
+    const int64_t  n_groups        = d_in / group_size;
+    const int32_t  words_per_group = group_size >> 4;
+    const uint32_t state_mask      = (uint32_t) (cb_size - 1);
+
+    float acc = 0.0f;
+    for (int64_t g = sub_lane; g < n_groups; g += SUB_WARP) {
+        const float      sc   = __half2float(s_row[g]);
+        uint32_t         st   = ((uint32_t) i_row[g]) & state_mask;
+        const uint32_t * pg   = p_u32 + g * (int64_t) words_per_group;
+        const float4 *   x4   = (const float4 *) (s_x + g * (int64_t) group_size);
+        float            gsum = 0.0f;
+        for (int32_t w = 0; w < words_per_group; ++w) {
+            uint32_t word = pg[w];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4   xv  = x4[w * 4 + q];
+                const uint32_t st0 = ((st  << 2) | (word & 3u)) & state_mask; word >>= 2;
+                const uint32_t st1 = ((st0 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                const uint32_t st2 = ((st1 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                const uint32_t st3 = ((st2 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                st = st3;
+                const float w0 = s_cb[st0];
+                const float w1 = s_cb[st1];
+                const float w2 = s_cb[st2];
+                const float w3 = s_cb[st3];
+                gsum = fmaf(xv.x, w0, gsum);
+                gsum = fmaf(xv.y, w1, gsum);
+                gsum = fmaf(xv.z, w2, gsum);
+                gsum = fmaf(xv.w, w3, gsum);
+            }
+        }
+        acc = fmaf(sc, gsum, acc);
+    }
+
+    acc = warp_reduce_sum<SUB_WARP>(acc);
+    if (sub_lane == 0) {
+        ((float *) (dst + (size_t) tok * dst_nb1))[r] = acc;
+    }
+}
+
+template <int SUB_WARP>
+static __global__ void nqf_qtip_mul_mat_id_r2_kernel(
+        const char *  __restrict__ packed_bits,
+        const char *  __restrict__ scales,
+        const char *  __restrict__ init_states,
+        const float * __restrict__ codebook,
+        const char *  __restrict__ x,
+        const char *  __restrict__ ids,
+        char *        __restrict__ dst,
+        int64_t                    d_in,
+        int64_t                    d_out,
+        int64_t                    n_used,
+        int64_t                    n_x,
+        int64_t                    n_expert,
+        int32_t                    L,
+        int32_t                    group_size,
+        size_t                     p_nb1,
+        size_t                     p_nb2,
+        size_t                     s_nb1,
+        size_t                     s_nb2,
+        size_t                     is_nb1,
+        size_t                     is_nb2,
+        size_t                     x_nb1,
+        size_t                     x_nb2,
+        size_t                     ids_nb0,
+        size_t                     ids_nb1,
+        size_t                     dst_nb1,
+        size_t                     dst_nb2,
+        const int32_t * __restrict__ csr_row_ptr,
+        const int32_t * __restrict__ csr_col_idx,
+        const char    * __restrict__ csr_val,
+        bool                         csr_val_f16,
+        const char    * __restrict__ bias,
+        size_t                       bias_nb1) {
+    constexpr int BLOCK_THREADS  = 128;
+    constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
+
+    const int64_t pair     = (int64_t) blockIdx.y;
+    const int64_t s        = pair % n_used;
+    const int64_t t        = pair / n_used;
+    const int32_t e        = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+    const int     sub_id   = (int) threadIdx.x / SUB_WARP;
+    const int     sub_lane = (int) threadIdx.x & (SUB_WARP - 1);
+    const int64_t r        = (int64_t) blockIdx.x * ROWS_PER_BLOCK + sub_id;
+
+    if (e < 0 || e >= n_expert) {
+        if (sub_lane == 0 && r < d_out) {
+            ((float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2))[r] = 0.0f;
+        }
+        return;
+    }
+
+    extern __shared__ float smem[];
+    const int     cb_size = 1 << L;
+    float *       s_cb    = smem;
+    float *       s_x     = smem + cb_size;
+
+    const int64_t ix1     = s % n_x;
+    const float * x_col   = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t * x_nb2);
+
+    for (int i = (int) threadIdx.x; i < cb_size; i += BLOCK_THREADS) {
+        s_cb[i] = codebook[i];
+    }
+    for (int64_t i = (int64_t) threadIdx.x; i < d_in; i += BLOCK_THREADS) {
+        s_x[i] = x_col[i];
+    }
+    __syncthreads();
+
+    if (r >= d_out) {
+        return;
+    }
+
+    const uint32_t * p_u32 = (const uint32_t *) (packed_bits + (size_t) r * p_nb1  + (size_t) e * p_nb2);
+    const half *     s_row = (const half *)     (scales      + (size_t) r * s_nb1  + (size_t) e * s_nb2);
+    const uint16_t * i_row = (const uint16_t *) (init_states + (size_t) r * is_nb1 + (size_t) e * is_nb2);
+
+    const int64_t  n_groups        = d_in / group_size;
+    const int32_t  words_per_group = group_size >> 4;
+    const uint32_t state_mask      = (uint32_t) (cb_size - 1);
+
+    float acc = 0.0f;
+    for (int64_t g = sub_lane; g < n_groups; g += SUB_WARP) {
+        const float      sc   = __half2float(s_row[g]);
+        uint32_t         st   = ((uint32_t) i_row[g]) & state_mask;
+        const uint32_t * pg   = p_u32 + g * (int64_t) words_per_group;
+        const float4 *   x4   = (const float4 *) (s_x + g * (int64_t) group_size);
+        float            gsum = 0.0f;
+        for (int32_t w = 0; w < words_per_group; ++w) {
+            uint32_t word = pg[w];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4   xv  = x4[w * 4 + q];
+                const uint32_t st0 = ((st  << 2) | (word & 3u)) & state_mask; word >>= 2;
+                const uint32_t st1 = ((st0 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                const uint32_t st2 = ((st1 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                const uint32_t st3 = ((st2 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                st = st3;
+                const float w0 = s_cb[st0];
+                const float w1 = s_cb[st1];
+                const float w2 = s_cb[st2];
+                const float w3 = s_cb[st3];
+                gsum = fmaf(xv.x, w0, gsum);
+                gsum = fmaf(xv.y, w1, gsum);
+                gsum = fmaf(xv.z, w2, gsum);
+                gsum = fmaf(xv.w, w3, gsum);
+            }
+        }
+        acc = fmaf(sc, gsum, acc);
+    }
+
+    if (csr_row_ptr != nullptr) {
+        const int64_t gr = (int64_t) e * d_out + r;
+        const int32_t p0 = csr_row_ptr[gr];
+        const int32_t p1 = csr_row_ptr[gr + 1];
+        for (int32_t p = p0 + sub_lane; p < p1; p += SUB_WARP) {
+            const int32_t c = csr_col_idx[p];
+            const float   v = csr_val_f16
+                ? __half2float(((const half *) csr_val)[p])
+                : ((const float *) csr_val)[p];
+            acc = fmaf(v, s_x[c], acc);
+        }
+    }
+
+    acc = warp_reduce_sum<SUB_WARP>(acc);
+    if (sub_lane == 0) {
+        if (bias != nullptr) {
+            acc += ((const float *) (bias + (size_t) e * bias_nb1))[r];
+        }
+        ((float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2))[r] = acc;
+    }
+}
+
 static __global__ void nqf_bench_init_f32_kernel(float * ptr, int64_t n) {
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {
@@ -1837,10 +2056,44 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         return;
     }
 
+    const int64_t n_groups    = d_in / group_size;
+    const size_t  shmem_cb    = ((size_t) 1u << (unsigned) L) * sizeof(float);
+    const size_t  shmem_r2    = shmem_cb + (size_t) d_in * sizeof(float);
+    const bool    can_r2      = (R == 2) && ((group_size & 15) == 0) && ((d_in & 15) == 0) &&
+                                ((packed_bits->nb[1] & 3) == 0) &&
+                                ((((uintptr_t) packed_bits->data) & 3) == 0) &&
+                                (n_tok <= 65535) &&
+                                (shmem_r2 <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+
+    if (can_r2) {
+        constexpr int BLOCK_THREADS = 128;
+        if (n_groups <= 16) {
+            constexpr int SUB_WARP       = 16;
+            constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
+            const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
+            nqf_qtip_mul_mat_r2_kernel<SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
+                (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
+                d_in, d_out, L, group_size,
+                packed_bits->nb[1], scales->nb[1], init_states->nb[1], x->nb[1], dst->nb[1]);
+        } else {
+            constexpr int SUB_WARP       = WARP_SIZE;
+            constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
+            const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
+            nqf_qtip_mul_mat_r2_kernel<SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
+                (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
+                d_in, d_out, L, group_size,
+                packed_bits->nb[1], scales->nb[1], init_states->nb[1], x->nb[1], dst->nb[1]);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     constexpr int WARPS_PER_BLOCK = 4;
     const dim3    block(WARPS_PER_BLOCK * WARP_SIZE);
     const dim3    grid((unsigned) ((total_warps + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK));
-    const size_t  shmem = ((size_t) 1u << (unsigned) L) * sizeof(float);
+    const size_t  shmem = shmem_cb;
 
     nqf_qtip_mul_mat_kernel<<<grid, block, shmem, ctx.stream()>>>(
         (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
@@ -1883,8 +2136,129 @@ bool ggml_cuda_qtip_mul_mat_id_supported(const ggml_tensor * op) {
            ggml_is_contiguous_rows(packed_bits) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous_rows(init_states) && ggml_is_contiguous(codebook);
 }
 
+bool ggml_cuda_op_qtip_mul_mat_id_fused(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * qtip_node,
+        const ggml_tensor         * csr_node,
+        const ggml_tensor         * bias_src,
+        ggml_tensor               * dst) {
+    if (!qtip_node || !dst || !ggml_cuda_qtip_mul_mat_id_supported(qtip_node)) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) ||
+        dst->ne[0] != qtip_node->ne[0] || dst->ne[1] != qtip_node->ne[1] ||
+        dst->ne[2] != qtip_node->ne[2] || dst->ne[3] != 1) {
+        return false;
+    }
+
+    const ggml_tensor * packed_bits = qtip_node->src[0];
+    const ggml_tensor * scales      = qtip_node->src[1];
+    const ggml_tensor * init_states = qtip_node->src[2];
+    const ggml_tensor * codebook    = qtip_node->src[3];
+    const ggml_tensor * x           = qtip_node->src[4];
+    const ggml_tensor * ids         = qtip_node->src[5];
+
+    int32_t params[4] = { 0, 0, 0, 0 };
+    memcpy(params, qtip_node->op_params, sizeof(params));
+    const int32_t d_in       = params[0];
+    const int32_t L          = params[1];
+    const int32_t R          = params[2];
+    const int32_t group_size = params[3];
+
+    const int64_t d_out    = dst->ne[0];
+    const int64_t n_used   = dst->ne[1];
+    const int64_t n_tok    = dst->ne[2];
+    const int64_t n_x      = x->ne[1];
+    const int64_t n_expert = packed_bits->ne[2];
+    const int64_t n_groups = d_in / group_size;
+    const int64_t n_pairs  = n_used * n_tok;
+
+    if (d_out * n_pairs <= 0) {
+        return true;
+    }
+
+    const size_t shmem_cb = ((size_t) 1u << (unsigned) L) * sizeof(float);
+    const size_t shmem_r2 = shmem_cb + (size_t) d_in * sizeof(float);
+    const bool   can_r2   = (R == 2) && ((group_size & 15) == 0) && ((d_in & 15) == 0) &&
+                            ((packed_bits->nb[1] & 3) == 0) && ((packed_bits->nb[2] & 3) == 0) &&
+                            ((((uintptr_t) packed_bits->data) & 3) == 0) &&
+                            (n_pairs <= 65535) &&
+                            (shmem_r2 <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+    if (!can_r2) {
+        return false;
+    }
+
+    const int32_t * csr_row_ptr = nullptr;
+    const int32_t * csr_col_idx = nullptr;
+    const char    * csr_val     = nullptr;
+    bool            csr_val_f16 = false;
+    if (csr_node != nullptr) {
+        if (csr_node->op != GGML_OP_SPARSE_CSR_MUL_MAT_ID ||
+            csr_node->type != GGML_TYPE_F32 || csr_node->nb[0] != sizeof(float) ||
+            csr_node->ne[0] != d_out || csr_node->ne[1] != n_used || csr_node->ne[2] != n_tok || csr_node->ne[3] != 1 ||
+            csr_node->src[0]->type != GGML_TYPE_I32 || csr_node->src[1]->type != GGML_TYPE_I32 ||
+            (csr_node->src[2]->type != GGML_TYPE_F16 && csr_node->src[2]->type != GGML_TYPE_F32) ||
+            csr_node->src[3] != x || csr_node->src[4] != ids ||
+            csr_node->src[0]->ne[0] != n_expert * d_out + 1 ||
+            csr_node->src[1]->ne[0] != csr_node->src[2]->ne[0] ||
+            !ggml_is_contiguous(csr_node->src[0]) || !ggml_is_contiguous(csr_node->src[1]) ||
+            !ggml_is_contiguous(csr_node->src[2])) {
+            return false;
+        }
+        csr_row_ptr = (const int32_t *) csr_node->src[0]->data;
+        csr_col_idx = (const int32_t *) csr_node->src[1]->data;
+        csr_val     = (const char    *) csr_node->src[2]->data;
+        csr_val_f16 = (csr_node->src[2]->type == GGML_TYPE_F16);
+    }
+
+    const char * bias_ptr = nullptr;
+    size_t       bias_nb1 = 0;
+    if (bias_src != nullptr) {
+        if (bias_src->type != GGML_TYPE_F32 || bias_src->nb[0] != sizeof(float) ||
+            bias_src->ne[0] != d_out || bias_src->ne[1] != n_expert ||
+            bias_src->ne[2] != 1 || bias_src->ne[3] != 1) {
+            return false;
+        }
+        bias_ptr = (const char *) bias_src->data;
+        bias_nb1 = bias_src->nb[1];
+    }
+
+    constexpr int BLOCK_THREADS = 128;
+    if (n_groups <= 16) {
+        constexpr int SUB_WARP       = 16;
+        constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
+        const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
+        nqf_qtip_mul_mat_id_r2_kernel<SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
+            (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+            (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
+            d_in, d_out, n_used, n_x, n_expert, L, group_size,
+            packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
+            init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
+            ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
+            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1);
+    } else {
+        constexpr int SUB_WARP       = WARP_SIZE;
+        constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
+        const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
+        nqf_qtip_mul_mat_id_r2_kernel<SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
+            (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+            (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
+            d_in, d_out, n_used, n_x, n_expert, L, group_size,
+            packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
+            init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
+            ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
+            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 void ggml_cuda_op_qtip_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ggml_cuda_qtip_mul_mat_id_supported(dst));
+    if (ggml_cuda_op_qtip_mul_mat_id_fused(ctx, dst, nullptr, nullptr, dst)) {
+        return;
+    }
+
     const ggml_tensor * packed_bits = dst->src[0];
     const ggml_tensor * scales      = dst->src[1];
     const ggml_tensor * init_states = dst->src[2];

@@ -384,7 +384,7 @@ void ggml_cuda_op_sparse_csr_mul_mat(ggml_backend_cuda_context & ctx, ggml_tenso
         return;
     }
 
-    const int block = 256;
+    const int block = (total <= 4096) ? 64 : 256;
     const int64_t grid = (total + block - 1) / block;
     k_sparse_csr_mul_mat_f32<<<(unsigned int) grid, block, 0, ctx.stream()>>>(
         (const int32_t *) row_ptr->data,
@@ -485,7 +485,7 @@ void ggml_cuda_op_sparse_csr_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_te
         return;
     }
 
-    const int block = 256;
+    const int block = (total <= 4096) ? 64 : 256;
     const int64_t grid = (total + block - 1) / block;
     k_sparse_csr_mul_mat_id_f32<<<(unsigned int) grid, block, 0, ctx.stream()>>>(
         (const int32_t *) row_ptr->data,
@@ -570,7 +570,7 @@ void ggml_cuda_op_super_expert_route(ggml_backend_cuda_context & ctx, ggml_tenso
         return;
     }
 
-    const int block = 256;
+    const int block = (total <= 4096) ? 64 : 256;
     const int64_t grid = (total + block - 1) / block;
     k_super_expert_route<<<(unsigned int) grid, block, 0, ctx.stream()>>>(
         (const char    *) ids->data,
@@ -580,6 +580,195 @@ void ggml_cuda_op_super_expert_route(ggml_backend_cuda_context & ctx, ggml_tenso
         ids->nb[0], ids->nb[1],
         dst->nb[0], dst->nb[1], dst->nb[2],
         mode);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fused Super-Expert route-mask + blend: dst[r, s, t] = (ids[s, t] in se_ids) ? y_se : y_low
+// ------------------------------------------------------------------------------------------------
+
+static __global__ void k_super_expert_blend_f32(
+        const char    * __restrict__ ids,
+        const int32_t * __restrict__ se_ids,
+        const char    * __restrict__ y_low,
+        const char    * __restrict__ y_se,
+        char          * __restrict__ dst,
+        const int64_t d_out,
+        const int64_t n_used,
+        const int64_t n_se,
+        const size_t  ids_nb0,
+        const size_t  ids_nb1,
+        const size_t  low_nb1,
+        const size_t  low_nb2,
+        const size_t  se_nb1,
+        const size_t  se_nb2,
+        const size_t  dst_nb1,
+        const size_t  dst_nb2) {
+    const int64_t pair = (int64_t) blockIdx.y;
+    const int64_t s    = pair % n_used;
+    const int64_t t    = pair / n_used;
+    const int32_t e    = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+
+    bool hit = false;
+    for (int64_t k = 0; k < n_se; ++k) {
+        if (se_ids[k] == e) {
+            hit = true;
+            break;
+        }
+    }
+
+    const float * src_row = hit
+        ? (const float *) (y_se  + (size_t) s * se_nb1  + (size_t) t * se_nb2)
+        : (const float *) (y_low + (size_t) s * low_nb1 + (size_t) t * low_nb2);
+    float * dst_row = (float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2);
+
+    const int64_t idx4 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx4 + 3 < d_out) {
+        const bool aligned = ((((uintptr_t) src_row) & 15) == 0) && ((((uintptr_t) dst_row) & 15) == 0);
+        if (aligned) {
+            *(float4 *) (dst_row + idx4) = *(const float4 *) (src_row + idx4);
+        } else {
+            dst_row[idx4 + 0] = src_row[idx4 + 0];
+            dst_row[idx4 + 1] = src_row[idx4 + 1];
+            dst_row[idx4 + 2] = src_row[idx4 + 2];
+            dst_row[idx4 + 3] = src_row[idx4 + 3];
+        }
+    } else {
+        for (int64_t r = idx4; r < d_out; ++r) {
+            dst_row[r] = src_row[r];
+        }
+    }
+}
+
+void ggml_cuda_op_super_expert_blend(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * ids,
+        const ggml_tensor         * se_ids,
+        const ggml_tensor         * y_low,
+        const ggml_tensor         * y_se,
+        ggml_tensor               * dst) {
+    const int64_t d_out  = dst->ne[0];
+    const int64_t n_used = dst->ne[1];
+    const int64_t n_tok  = dst->ne[2];
+    const int64_t n_se   = se_ids->ne[0];
+    const int64_t n_pairs = n_used * n_tok;
+    if (d_out <= 0 || n_pairs <= 0) {
+        return;
+    }
+
+    const int64_t n_vec4 = (d_out + 3) / 4;
+    const int     block  = (n_vec4 <= 256) ? 64 : 128;
+    const dim3    grid((unsigned) ((n_vec4 + block - 1) / block), (unsigned) n_pairs);
+    k_super_expert_blend_f32<<<grid, block, 0, ctx.stream()>>>(
+        (const char    *) ids->data,
+        (const int32_t *) se_ids->data,
+        (const char    *) y_low->data,
+        (const char    *) y_se->data,
+        (char          *) dst->data,
+        d_out, n_used, n_se,
+        ids->nb[0], ids->nb[1],
+        y_low->nb[1], y_low->nb[2],
+        y_se->nb[1], y_se->nb[2],
+        dst->nb[1], dst->nb[2]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fused affine residual blend: dst = (h + h_bias) * h_scale + (r + r_bias) * r_scale
+// ------------------------------------------------------------------------------------------------
+
+static __global__ void k_affine_res_blend_f32(
+        const float * __restrict__ h,
+        const float * __restrict__ hb,
+        const float * __restrict__ hs,
+        const float * __restrict__ r,
+        const float * __restrict__ rb,
+        const float * __restrict__ rs,
+        float       * __restrict__ dst,
+        const int64_t ne0,
+        const int64_t nrows,
+        const bool    hb_scalar,
+        const bool    hs_scalar,
+        const bool    rb_scalar,
+        const bool    rs_scalar) {
+    const int64_t total = ne0 * nrows;
+    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (!hb_scalar && !hs_scalar && !rb_scalar && !rs_scalar && (ne0 & 3) == 0) {
+        const int64_t total4 = total >> 2;
+        if (idx >= total4) {
+            return;
+        }
+        const int64_t ne0_4 = ne0 >> 2;
+        const int64_t col4  = idx % ne0_4;
+        const float4 vh  = ((const float4 *) h )[idx];
+        const float4 vhb = hb ? ((const float4 *) hb)[col4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 vhs = ((const float4 *) hs)[col4];
+        const float4 vr  = ((const float4 *) r )[idx];
+        const float4 vrb = ((const float4 *) rb)[col4];
+        const float4 vrs = ((const float4 *) rs)[col4];
+        float4 vo;
+        vo.x = (vh.x + vhb.x) * vhs.x + (vr.x + vrb.x) * vrs.x;
+        vo.y = (vh.y + vhb.y) * vhs.y + (vr.y + vrb.y) * vrs.y;
+        vo.z = (vh.z + vhb.z) * vhs.z + (vr.z + vrb.z) * vrs.z;
+        vo.w = (vh.w + vhb.w) * vhs.w + (vr.w + vrb.w) * vrs.w;
+        ((float4 *) dst)[idx] = vo;
+        return;
+    }
+    if (idx >= total) {
+        return;
+    }
+    const int64_t col = idx % ne0;
+    const float vh  = h[idx];
+    const float vhb = hb ? hb[hb_scalar ? 0 : col] : 0.0f;
+    const float vhs = hs[hs_scalar ? 0 : col];
+    const float vr  = r[idx];
+    const float vrb = rb[rb_scalar ? 0 : col];
+    const float vrs = rs[rs_scalar ? 0 : col];
+    dst[idx] = (vh + vhb) * vhs + (vr + vrb) * vrs;
+}
+
+void ggml_cuda_op_affine_res_blend(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * h,
+        const ggml_tensor         * h_bias,
+        const ggml_tensor         * h_scale,
+        const ggml_tensor         * r,
+        const ggml_tensor         * r_bias,
+        const ggml_tensor         * r_scale,
+        ggml_tensor               * dst) {
+    const int64_t ne0   = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    const int64_t total = ne0 * nrows;
+    if (total <= 0) {
+        return;
+    }
+    const bool hb_null   = (h_bias == nullptr);
+    const bool hb_scalar = (!hb_null && h_bias->ne[0] == 1);
+    const bool hs_scalar = (h_scale->ne[0] == 1);
+    const bool rb_scalar = (r_bias->ne[0]  == 1);
+    const bool rs_scalar = (r_scale->ne[0] == 1);
+    const bool vec4_ok   = !hb_scalar && !hs_scalar && !rb_scalar && !rs_scalar &&
+                           ((ne0 & 3) == 0) &&
+                           ((((uintptr_t) h->data)       & 15) == 0) &&
+                           (hb_null || ((((uintptr_t) h_bias->data) & 15) == 0)) &&
+                           ((((uintptr_t) h_scale->data) & 15) == 0) &&
+                           ((((uintptr_t) r->data)       & 15) == 0) &&
+                           ((((uintptr_t) r_bias->data)  & 15) == 0) &&
+                           ((((uintptr_t) r_scale->data) & 15) == 0) &&
+                           ((((uintptr_t) dst->data)     & 15) == 0);
+    const int64_t n_work = vec4_ok ? (total >> 2) : total;
+    const int     block  = (n_work <= 512) ? 64 : 256;
+    const int64_t grid   = (n_work + block - 1) / block;
+    k_affine_res_blend_f32<<<(unsigned) grid, block, 0, ctx.stream()>>>(
+        (const float *) h->data,
+        hb_null ? nullptr : (const float *) h_bias->data,
+        (const float *) h_scale->data,
+        (const float *) r->data,
+        (const float *) r_bias->data,
+        (const float *) r_scale->data,
+        (float       *) dst->data,
+        ne0, nrows,
+        hb_scalar, hs_scalar, rb_scalar, rs_scalar);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // ------------------------------------------------------------------------------------------------
