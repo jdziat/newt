@@ -36,6 +36,101 @@ namespace newt {
 
 namespace {
 
+#if !defined(_WIN32)
+volatile sig_atomic_t g_active_child_pid = 0;
+volatile sig_atomic_t g_child_term_signal = 0;
+
+void handle_parent_child_signal(int sig) {
+    g_child_term_signal = sig;
+    const pid_t child = static_cast<pid_t>(g_active_child_pid);
+    if (child > 0) {
+        kill(child, SIGTERM);
+    }
+}
+
+struct scoped_child_signals {
+    struct sigaction prev_int{};
+    struct sigaction prev_term{};
+    struct sigaction prev_hup{};
+    bool active = false;
+
+    explicit scoped_child_signals(bool ignore_sigint) {
+        g_child_term_signal = 0;
+        struct sigaction sa_int{};
+        sigemptyset(&sa_int.sa_mask);
+        sa_int.sa_flags = 0;
+        sa_int.sa_handler = ignore_sigint ? SIG_IGN : handle_parent_child_signal;
+
+        struct sigaction sa_term{};
+        sigemptyset(&sa_term.sa_mask);
+        sa_term.sa_flags = 0;
+        sa_term.sa_handler = handle_parent_child_signal;
+
+        sigaction(SIGINT,  &sa_int,  &prev_int);
+        sigaction(SIGTERM, &sa_term, &prev_term);
+        sigaction(SIGHUP,  &sa_term, &prev_hup);
+        active = true;
+    }
+
+    ~scoped_child_signals() {
+        if (active) {
+            g_active_child_pid = 0;
+            sigaction(SIGINT,  &prev_int,  nullptr);
+            sigaction(SIGTERM, &prev_term, nullptr);
+            sigaction(SIGHUP,  &prev_hup,  nullptr);
+        }
+    }
+};
+
+void reset_child_signals_default() {
+    struct sigaction sa{};
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sa.sa_handler = SIG_DFL;
+    sigaction(SIGINT,  &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP,  &sa, nullptr);
+}
+
+bool wait_and_reap_child(pid_t pid, int & status_out) {
+    status_out = 0;
+    bool sent_term = false;
+    auto term_deadline = std::chrono::steady_clock::time_point{};
+
+    while (true) {
+        if (g_child_term_signal != 0) {
+            if (!sent_term) {
+                kill(pid, SIGTERM);
+                sent_term = true;
+                term_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            }
+            const pid_t r = waitpid(pid, &status_out, WNOHANG);
+            if (r == pid) {
+                return true;
+            }
+            if (r < 0 && errno != EINTR) {
+                return false;
+            }
+            if (std::chrono::steady_clock::now() >= term_deadline) {
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status_out, 0) < 0 && errno == EINTR) {}
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+
+        const pid_t r = waitpid(pid, &status_out, 0);
+        if (r == pid) {
+            return true;
+        }
+        if (r < 0 && errno != EINTR) {
+            return false;
+        }
+    }
+}
+#endif
+
 std::string state_file_path() {
     return (fs::path(get_newt_home_dir()) / "state.json").string();
 }
@@ -378,7 +473,10 @@ int run_process_interactive(const std::string & exe, const std::vector<std::stri
     std::string cmd = build_win_cmdline(exe, args);
     std::vector<char> cmd_buf(cmd.begin(), cmd.end());
     cmd_buf.push_back('\0');
+    // Ignore Ctrl+C in parent while foreground child owns the console so the child exits gracefully.
+    SetConsoleCtrlHandler(nullptr, TRUE);
     if (!CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        SetConsoleCtrlHandler(nullptr, FALSE);
         err_out = "Failed to launch " + exe;
         return -1;
     }
@@ -387,14 +485,17 @@ int run_process_interactive(const std::string & exe, const std::vector<std::stri
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    SetConsoleCtrlHandler(nullptr, FALSE);
     return static_cast<int>(exit_code);
 #else
+    scoped_child_signals sig_guard(/* ignore_sigint = */ true);
     const pid_t pid = fork();
     if (pid < 0) {
         err_out = "fork() failed.";
         return -1;
     }
     if (pid == 0) {
+        reset_child_signals_default();
         std::vector<char *> argv;
         argv.reserve(args.size() + 2);
         argv.push_back(const_cast<char *>(exe.c_str()));
@@ -406,12 +507,11 @@ int run_process_interactive(const std::string & exe, const std::vector<std::stri
         _exit(127);
     }
 
+    g_active_child_pid = static_cast<sig_atomic_t>(pid);
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            err_out = "waitpid() failed.";
-            return -1;
-        }
+    if (!wait_and_reap_child(pid, status)) {
+        err_out = "waitpid() failed.";
+        return -1;
     }
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
@@ -476,6 +576,7 @@ int run_process_capture(const std::string & exe, const std::vector<std::string> 
         err_out = "pipe() failed.";
         return -1;
     }
+    scoped_child_signals sig_guard(/* ignore_sigint = */ false);
     const pid_t pid = fork();
     if (pid < 0) {
         close(pipefd[0]);
@@ -484,6 +585,7 @@ int run_process_capture(const std::string & exe, const std::vector<std::string> 
         return -1;
     }
     if (pid == 0) {
+        reset_child_signals_default();
         close(pipefd[0]);
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
@@ -500,20 +602,33 @@ int run_process_capture(const std::string & exe, const std::vector<std::string> 
         _exit(127);
     }
 
+    g_active_child_pid = static_cast<sig_atomic_t>(pid);
     close(pipefd[1]);
     char buf[4096];
-    ssize_t n = 0;
-    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-        output_out.append(buf, static_cast<size_t>(n));
+    while (true) {
+        const ssize_t n = read(pipefd[0], buf, sizeof(buf));
+        if (n > 0) {
+            output_out.append(buf, static_cast<size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            if (g_child_term_signal != 0) {
+                break;
+            }
+            continue;
+        }
+        break;
     }
     close(pipefd[0]);
 
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            err_out = "waitpid() failed.";
-            return -1;
-        }
+    if (!wait_and_reap_child(pid, status)) {
+        err_out = "waitpid() failed.";
+        return -1;
+    }
+    if (g_child_term_signal != 0) {
+        err_out = "Interrupted.";
+        return 128 + static_cast<int>(g_child_term_signal);
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 #endif
@@ -540,7 +655,26 @@ int run_chat(
     args.insert(args.end(), fit.recommended_args.begin(), fit.recommended_args.end());
     args.insert(args.end(), extra_args.begin(), extra_args.end());
 
-    return run_process_interactive(exe, args, err_out);
+    // Ensure Ctrl+C inside `newt run` exits llama-cli cleanly (freeing VRAM) instead of only interrupting a turn.
+    const char * prev_env = std::getenv("LLAMA_CLI_SIGINT_EXITS");
+    const std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+    const bool had_env = (prev_env != nullptr);
+#if defined(_WIN32)
+    _putenv_s("LLAMA_CLI_SIGINT_EXITS", "1");
+#else
+    setenv("LLAMA_CLI_SIGINT_EXITS", "1", 0);
+#endif
+    const int rc = run_process_interactive(exe, args, err_out);
+#if defined(_WIN32)
+    _putenv_s("LLAMA_CLI_SIGINT_EXITS", had_env ? saved_env.c_str() : "");
+#else
+    if (had_env) {
+        setenv("LLAMA_CLI_SIGINT_EXITS", saved_env.c_str(), 1);
+    } else {
+        unsetenv("LLAMA_CLI_SIGINT_EXITS");
+    }
+#endif
+    return rc;
 }
 
 bool start_server(
@@ -577,7 +711,7 @@ bool start_server(
 
     if (foreground) {
         const int rc = run_process_interactive(exe, args, err_out);
-        return rc == 0;
+        return rc == 0 || rc == 130 || rc == 143;
     }
 
     const std::string log_path = (fs::path(get_newt_logs_dir()) / ("server-" + std::to_string(use_port) + ".log")).string();

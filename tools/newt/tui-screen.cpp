@@ -24,17 +24,66 @@ namespace {
 
 #if !defined(_WIN32)
 volatile sig_atomic_t g_sigwinch_received = 0;
+volatile sig_atomic_t g_exit_signal = 0;
+volatile sig_atomic_t g_tui_screen_active = 0;
 struct termios g_orig_termios{};
 bool g_termios_saved = false;
+bool g_atexit_registered = false;
+struct sigaction g_prev_sigint{};
+struct sigaction g_prev_sigterm{};
+struct sigaction g_prev_sighup{};
+bool g_exit_signals_installed = false;
 
 void handle_sigwinch(int) {
     g_sigwinch_received = 1;
+}
+
+void handle_exit_signal(int sig) {
+    g_exit_signal = sig;
+}
+
+void restore_terminal_atexit() {
+    if (!g_tui_screen_active) {
+        return;
+    }
+    const char seq[] = "\033[0m\033[?25h\033[?1049l";
+    if (write(STDOUT_FILENO, seq, sizeof(seq) - 1) < 0) {
+        // best effort on exit
+    }
+    if (g_termios_saved) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios);
+    }
+    g_tui_screen_active = 0;
 }
 #else
 DWORD g_orig_in_mode = 0;
 DWORD g_orig_out_mode = 0;
 UINT  g_orig_out_cp = 0;
 bool  g_win_console_saved = false;
+bool  g_atexit_registered = false;
+volatile LONG g_win_exit_signal = 0;
+volatile LONG g_tui_screen_active = 0;
+
+BOOL WINAPI handle_win_ctrl(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+        InterlockedExchange(&g_win_exit_signal, 1);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void restore_terminal_atexit() {
+    if (!InterlockedCompareExchange(&g_tui_screen_active, 0, 1)) {
+        return;
+    }
+    std::fputs("\033[0m\033[?25h\033[?1049l", stdout);
+    std::fflush(stdout);
+    if (g_win_console_saved) {
+        SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), g_orig_in_mode);
+        SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), g_orig_out_mode);
+        SetConsoleOutputCP(g_orig_out_cp);
+    }
+}
 #endif
 
 size_t utf8_char_bytes(unsigned char c) {
@@ -164,6 +213,13 @@ bool tui_screen::enter() {
 
     DWORD in_mode = ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS;
     SetConsoleMode(hin, in_mode);
+    InterlockedExchange(&g_win_exit_signal, 0);
+    SetConsoleCtrlHandler(handle_win_ctrl, TRUE);
+    InterlockedExchange(&g_tui_screen_active, 1);
+    if (!g_atexit_registered) {
+        std::atexit(restore_terminal_atexit);
+        g_atexit_registered = true;
+    }
 #else
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         return false;
@@ -182,10 +238,25 @@ bool tui_screen::enter() {
         return false;
     }
 
+    g_exit_signal = 0;
     struct sigaction sa{};
     sa.sa_handler = handle_sigwinch;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGWINCH, &sa, nullptr);
+
+    struct sigaction sa_exit{};
+    sa_exit.sa_handler = handle_exit_signal;
+    sigemptyset(&sa_exit.sa_mask);
+    sa_exit.sa_flags = 0;
+    sigaction(SIGINT,  &sa_exit, &g_prev_sigint);
+    sigaction(SIGTERM, &sa_exit, &g_prev_sigterm);
+    sigaction(SIGHUP,  &sa_exit, &g_prev_sighup);
+    g_exit_signals_installed = true;
+    g_tui_screen_active = 1;
+    if (!g_atexit_registered) {
+        std::atexit(restore_terminal_atexit);
+        g_atexit_registered = true;
+    }
 #endif
 
     active_ = true;
@@ -203,12 +274,21 @@ void tui_screen::leave() {
     std::fflush(stdout);
 
 #if defined(_WIN32)
+    InterlockedExchange(&g_tui_screen_active, 0);
+    SetConsoleCtrlHandler(handle_win_ctrl, FALSE);
     if (g_win_console_saved) {
         SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), g_orig_in_mode);
         SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), g_orig_out_mode);
         SetConsoleOutputCP(g_orig_out_cp);
     }
 #else
+    g_tui_screen_active = 0;
+    if (g_exit_signals_installed) {
+        sigaction(SIGINT,  &g_prev_sigint,  nullptr);
+        sigaction(SIGTERM, &g_prev_sigterm, nullptr);
+        sigaction(SIGHUP,  &g_prev_sighup,  nullptr);
+        g_exit_signals_installed = false;
+    }
     if (g_termios_saved) {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios);
     }
@@ -244,8 +324,15 @@ tui_event tui_screen::poll_event(int timeout_ms) {
     tui_event ev;
 
 #if defined(_WIN32)
+    if (InterlockedCompareExchange(&g_win_exit_signal, 0, 1)) {
+        ev.key = tui_key::CTRL_C;
+        return ev;
+    }
     HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
     if (WaitForSingleObject(hin, timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms)) != WAIT_OBJECT_0) {
+        if (InterlockedCompareExchange(&g_win_exit_signal, 0, 1)) {
+            ev.key = tui_key::CTRL_C;
+        }
         return ev;
     }
     INPUT_RECORD rec{};
@@ -289,6 +376,11 @@ tui_event tui_screen::poll_event(int timeout_ms) {
     }
     return ev;
 #else
+    if (g_exit_signal) {
+        g_exit_signal = 0;
+        ev.key = tui_key::CTRL_C;
+        return ev;
+    }
     if (g_sigwinch_received) {
         g_sigwinch_received = 0;
         refresh_size();
@@ -304,6 +396,11 @@ tui_event tui_screen::poll_event(int timeout_ms) {
     tv.tv_usec = (timeout_ms % 1000) * 1000;
 
     const int ready = select(STDIN_FILENO + 1, &rfds, nullptr, nullptr, timeout_ms < 0 ? nullptr : &tv);
+    if (g_exit_signal) {
+        g_exit_signal = 0;
+        ev.key = tui_key::CTRL_C;
+        return ev;
+    }
     if (ready <= 0) {
         if (g_sigwinch_received) {
             g_sigwinch_received = 0;
@@ -314,7 +411,13 @@ tui_event tui_screen::poll_event(int timeout_ms) {
     }
 
     unsigned char c = 0;
-    if (read(STDIN_FILENO, &c, 1) != 1) {
+    const ssize_t nread = read(STDIN_FILENO, &c, 1);
+    if (nread == 0) {
+        // Stdin closed (EOF / detached terminal): exit TUI cleanly.
+        ev.key = tui_key::CTRL_C;
+        return ev;
+    }
+    if (nread != 1) {
         return ev;
     }
 
