@@ -1346,6 +1346,8 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
         ggml_tensor * se_mask     = ggml_super_expert_route_mask(ctx0, ids, lb.se_ids);
         ggml_tensor * inv_mask    = ggml_scale_bias(ctx0, se_mask, -1.0f, 1.0f);
         y = ggml_add(ctx0, ggml_mul(ctx0, y_se, se_mask), ggml_mul(ctx0, y, inv_mask));
+        // Keep the blend subgraph contiguous with y_se before the next sibling projection (e.g. ffn_gate after ffn_up).
+        ggml_build_forward_expand(gf, y);
     }
     return y;
 }

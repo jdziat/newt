@@ -7094,14 +7094,16 @@ struct ggml_tensor * ggml_kda_step(
     const int64_t S_k = s->ne[1];
     const int64_t H   = s->ne[2];
     const int64_t B   = s->ne[3];
+    const int64_t T   = q->ne[2];
 
-    GGML_ASSERT(q->ne[0] == S_k && q->ne[1] == H && q->ne[2] == 1 && q->ne[3] == B);
-    GGML_ASSERT(k->ne[0] == S_k && k->ne[1] == H && k->ne[2] == 1 && k->ne[3] == B);
-    GGML_ASSERT(v->ne[0] == S_v && v->ne[1] == H && v->ne[2] == 1 && v->ne[3] == B);
-    GGML_ASSERT((gk->ne[0] == S_k || gk->ne[0] == 1) && gk->ne[1] == H && gk->ne[2] == 1 && gk->ne[3] == B);
-    GGML_ASSERT(beta->ne[0] == H && beta->ne[1] == 1 && beta->ne[2] == 1 && beta->ne[3] == B);
+    GGML_ASSERT(T >= 1);
+    GGML_ASSERT(q->ne[0] == S_k && q->ne[1] > 0 && H % q->ne[1] == 0 && q->ne[2] == T && q->ne[3] == B);
+    GGML_ASSERT(k->ne[0] == S_k && k->ne[1] == q->ne[1] && k->ne[2] == T && k->ne[3] == B);
+    GGML_ASSERT(v->ne[0] == S_v && v->ne[1] == H && v->ne[2] == T && v->ne[3] == B);
+    GGML_ASSERT((gk->ne[0] == S_k || gk->ne[0] == 1) && gk->ne[1] == H && gk->ne[2] == T && gk->ne[3] == B);
+    GGML_ASSERT(beta->ne[0] == H && beta->ne[1] == 1 && beta->ne[2] == T && beta->ne[3] == B);
 
-    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S_v*H*B + S_v*S_k*H*B);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S_v*H*T*B + S_v*S_k*H*T*B);
 
     float params[4] = { eps, scale, 0.0f, 0.0f }; // [2] = gate lower bound, [3] = 1 when the gate is folded in (src[6] = dt, src[7] = a)
     ggml_set_op_params(result, params, sizeof(params));

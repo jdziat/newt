@@ -10559,6 +10559,7 @@ void ggml_compute_forward_kda_step(
     const int64_t S_k = s->ne[1];
     const int64_t H   = s->ne[2];
     const int64_t B   = s->ne[3];
+    const int64_t T   = q->ne[2];
 
     float eps, scale, lower_bound, gated;
     memcpy(&eps,         (const float *) dst->op_params + 0, sizeof(float));
@@ -10571,55 +10572,59 @@ void ggml_compute_forward_kda_step(
     const float * ap  = gated != 0.0f ? (const float *) dst->src[7]->data : nullptr;
 
     float * o_out = (float *) dst->data;
-    float * s_out = o_out + S_v*H*B;
+    float * s_out = o_out + S_v*H*T*B;
 
     const int64_t nhb = H*B;
     for (int64_t hb = params->ith; hb < nhb; hb += params->nth) {
-        const int64_t h = hb % H;
-        const int64_t b = hb / H;
+        const int64_t h  = hb % H;
+        const int64_t b  = hb / H;
+        const int64_t hk = h % q->ne[1];
 
-        const float * sp = (const float *) s->data + (b*H + h)*S_v*S_k;
-        const float * qp = (const float *) ((const char *) q->data + h*q->nb[1] + b*q->nb[3]);
-        const float * kp = (const float *) ((const char *) k->data + h*k->nb[1] + b*k->nb[3]);
-        const float * vp = (const float *) ((const char *) v->data + h*v->nb[1] + b*v->nb[3]);
-        const float * gp = (const float *) gk->data + (b*H + h)*(scalar_g ? 1 : S_k);
-        const float   bt = 1.0f / (1.0f + expf(-((const float *) beta->data)[b*H + h]));
-
-        float * so = s_out + (b*H + h)*S_v*S_k;
-        float * oo = o_out + (b*H + h)*S_v;
-
-        float qq = 0.0f, kk = 0.0f;
-        for (int64_t i = 0; i < S_k; ++i) {
-            qq += qp[i]*qp[i];
-            kk += kp[i]*kp[i];
-        }
-        const float q_den = l2_clamp ? fmaxf(sqrtf(qq), eps) : sqrtf(qq + eps);
-        const float k_den = l2_clamp ? fmaxf(sqrtf(kk), eps) : sqrtf(kk + eps);
-        const float qs = scale / q_den;
-        const float ks = 1.0f / k_den;
-
+        const float * sp_cur = (const float *) s->data + (b*H + h)*S_v*S_k;
         std::vector<float> eg(S_k), kn(S_k), qn(S_k);
-        const float eg_s = scalar_g ? expf(gp[0]) : 0.0f;
-        for (int64_t i = 0; i < S_k; ++i) {
-            // gated: gk = lower_bound * sigmoid(-(a_h * (x + dt))), the same formula as the graph chain ADD, MUL, NEG, SIGMOID, SCALE
-            eg[i] = scalar_g ? eg_s : expf(dtp ? lower_bound * (1.0f / (1.0f + expf(ap[h] * (gp[i] + dtp[h*S_k + i])))) : gp[i]);
-            kn[i] = kp[i]*ks;
-            qn[i] = qp[i]*qs;
-        }
 
-        for (int64_t r = 0; r < S_v; ++r) {
-            float kstate = 0.0f;
-            for (int64_t c = 0; c < S_k; ++c) {
-                kstate += sp[r + c*S_v]*eg[c]*kn[c];
+        for (int64_t t = 0; t < T; ++t) {
+            const float * qp = (const float *) ((const char *) q->data + hk*q->nb[1] + t*q->nb[2] + b*q->nb[3]);
+            const float * kp = (const float *) ((const char *) k->data + hk*k->nb[1] + t*k->nb[2] + b*k->nb[3]);
+            const float * vp = (const float *) ((const char *) v->data + h*v->nb[1]  + t*v->nb[2] + b*v->nb[3]);
+            const float * gp = (const float *) ((const char *) gk->data + h*gk->nb[1] + t*gk->nb[2] + b*gk->nb[3]);
+            const float   bt = 1.0f / (1.0f + expf(-(*(const float *) ((const char *) beta->data + h*beta->nb[0] + t*beta->nb[2] + b*beta->nb[3]))));
+
+            float * so = s_out + ((b*T + t)*H + h)*S_v*S_k;
+            float * oo = o_out + ((b*T + t)*H + h)*S_v;
+
+            float qq = 0.0f, kk = 0.0f;
+            for (int64_t i = 0; i < S_k; ++i) {
+                qq += qp[i]*qp[i];
+                kk += kp[i]*kp[i];
             }
-            const float coef = bt*(vp[r] - kstate);
-            float acc = 0.0f;
-            for (int64_t c = 0; c < S_k; ++c) {
-                const float ns = sp[r + c*S_v]*eg[c] + coef*kn[c];
-                so[r + c*S_v] = ns;
-                acc += ns*qn[c];
+            const float q_den = l2_clamp ? fmaxf(sqrtf(qq), eps) : sqrtf(qq + eps);
+            const float k_den = l2_clamp ? fmaxf(sqrtf(kk), eps) : sqrtf(kk + eps);
+            const float qs = scale / q_den;
+            const float ks = 1.0f / k_den;
+
+            const float eg_s = scalar_g ? expf(gp[0]) : 0.0f;
+            for (int64_t i = 0; i < S_k; ++i) {
+                eg[i] = scalar_g ? eg_s : expf(dtp ? lower_bound * (1.0f / (1.0f + expf(ap[h] * (gp[i] + dtp[h*S_k + i])))) : gp[i]);
+                kn[i] = kp[i]*ks;
+                qn[i] = qp[i]*qs;
             }
-            oo[r] = acc;
+
+            for (int64_t r = 0; r < S_v; ++r) {
+                float kstate = 0.0f;
+                for (int64_t c = 0; c < S_k; ++c) {
+                    kstate += sp_cur[r + c*S_v]*eg[c]*kn[c];
+                }
+                const float coef = bt*(vp[r] - kstate);
+                float acc = 0.0f;
+                for (int64_t c = 0; c < S_k; ++c) {
+                    const float ns = sp_cur[r + c*S_v]*eg[c] + coef*kn[c];
+                    so[r + c*S_v] = ns;
+                    acc += ns*qn[c];
+                }
+                oo[r] = acc;
+            }
+            sp_cur = so;
         }
     }
 }

@@ -143,5 +143,7 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
         const ggml_tensor         * qtip_node,
         const ggml_tensor         * csr_node,
         const ggml_tensor         * bias_src,
-        ggml_tensor               * dst);
+        ggml_tensor               * dst,
+        const ggml_tensor         * se_ids     = nullptr,
+        const ggml_tensor         * se_weights = nullptr);
 #endif

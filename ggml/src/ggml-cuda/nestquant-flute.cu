@@ -1974,11 +1974,21 @@ static __global__ void nqf_qtip_mul_mat_id_r2_kernel(
     }
 }
 
+static __device__ __forceinline__ void nqf_get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >>  4) | ((q[j - 0] >> 6) << 4);
+    }
+}
+
 // Specialized L == 10, R == 2 ungrouped 4-row lockstep kernel for n_slices == SUB_WARP
 // and slice_words in {2, 4} (covers all Qwen4Exp and ZAYA1.5 QTIP2B projections).
 // Eliminates uncoalesced prev-word global loads via warp shuffle, broadcasts group scales via
-// warp shuffle, shares s_x across 4 rows in lockstep (4x trellis/LDS ILP), and amortizes
-// s_cb + s_x setup across 4*ITERS rows per sub-warp. Bit-exact F32.
+// warp shuffle, reads L1-cached x_col directly (saving 8 KiB LDS + 48+ VGPRs for higher occupancy),
+// and optionally executes inline Q4_K super-expert bypass without se_route/quantize_q8_1/se_blend.
 template <int SUB_WARP, int SLICE_WORDS, int ROW4_ITERS>
 static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
         const char *  __restrict__ packed_bits,
@@ -2012,7 +2022,12 @@ static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
         const char    * __restrict__ csr_val,
         bool                         csr_val_f16,
         const char    * __restrict__ bias,
-        size_t                       bias_nb1) {
+        size_t                       bias_nb1,
+        const int32_t * __restrict__ se_ids,
+        int32_t                      n_se,
+        const char    * __restrict__ se_weights,
+        size_t                       se_nb1,
+        size_t                       se_nb2) {
     static_assert(SLICE_WORDS == 2 || SLICE_WORDS == 4, "SLICE_WORDS must be 2 or 4");
     constexpr int BLOCK_THREADS    = 128;
     constexpr int SUBWARPS_PER_B   = BLOCK_THREADS / SUB_WARP;
@@ -2042,9 +2057,130 @@ static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
         return;
     }
 
+    const int64_t ix1   = s % n_x;
+    const float * x_col = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t * x_nb2);
+    float *       dst_p = (float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2);
+
+    // Inline Q4_K super-expert bypass (uniform across the entire block: zero branch divergence,
+    // skips codebook LDS copy, __syncthreads(), quantize_q8_1, se_route, and se_blend).
+    if (se_ids != nullptr && se_weights != nullptr) {
+        int se_slot = -1;
+        for (int k = 0; k < n_se; ++k) {
+            if (se_ids[k] == e) {
+                se_slot = k;
+                break;
+            }
+        }
+        if (se_slot >= 0) {
+            const char   * se_exp = se_weights + (size_t) se_slot * se_nb2;
+            const float4 * x4_col = (const float4 *) x_col;
+            const int      n_blk  = (int) (d_in / QK_K);
+            const int      n_w    = n_blk * 32; // 32 uint32 words of qs per block_q4_K
+
+            #pragma unroll
+            for (int it = 0; it < ROW4_ITERS; ++it) {
+                const int64_t r0 = r_start + it * 4;
+                if (r0 >= d_out) {
+                    break;
+                }
+                if (r0 + 3 < d_out) {
+                    const block_q4_K * b0 = (const block_q4_K *) (se_exp + (size_t) (r0 + 0) * se_nb1);
+                    const block_q4_K * b1 = (const block_q4_K *) (se_exp + (size_t) (r0 + 1) * se_nb1);
+                    const block_q4_K * b2 = (const block_q4_K *) (se_exp + (size_t) (r0 + 2) * se_nb1);
+                    const block_q4_K * b3 = (const block_q4_K *) (se_exp + (size_t) (r0 + 3) * se_nb1);
+                    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+
+                    for (int w = sub_lane; w < n_w; w += SUB_WARP) {
+                        const int b  = w >> 5;
+                        const int wb = w & 31;
+                        const int il = wb >> 3;
+                        const int ir = wb & 7;
+                        const float4 xlo = x4_col[b * 64 + il * 16 + ir];
+                        const float4 xhi = x4_col[b * 64 + il * 16 + 8 + ir];
+                        const float sxlo = (xlo.x + xlo.y) + (xlo.z + xlo.w);
+                        const float sxhi = (xhi.x + xhi.y) + (xhi.z + xhi.w);
+
+                        auto dot_q4k_row = [&](const block_q4_K & blk) -> float {
+                            const float dall = __half2float(__low2half(blk.dm));
+                            const float dmin = __half2float(__high2half(blk.dm));
+                            uint8_t sc0, m0, sc1, m1;
+                            nqf_get_scale_min_k4(2 * il + 0, blk.scales, sc0, m0);
+                            nqf_get_scale_min_k4(2 * il + 1, blk.scales, sc1, m1);
+                            const uint32_t qw = ((const uint32_t *) (blk.qs + 32 * il))[ir];
+                            const float qlo =
+                                fmaf((float) ((qw >> 24) & 0xFu), xlo.w,
+                                fmaf((float) ((qw >> 16) & 0xFu), xlo.z,
+                                fmaf((float) ((qw >>  8) & 0xFu), xlo.y,
+                                     (float) ( qw        & 0xFu) * xlo.x)));
+                            const float qhi =
+                                fmaf((float) ((qw >> 28) & 0xFu), xhi.w,
+                                fmaf((float) ((qw >> 20) & 0xFu), xhi.z,
+                                fmaf((float) ((qw >> 12) & 0xFu), xhi.y,
+                                     (float) ((qw >>  4) & 0xFu) * xhi.x)));
+                            return fmaf(dall * (float) sc0, qlo, -dmin * (float) m0 * sxlo) +
+                                   fmaf(dall * (float) sc1, qhi, -dmin * (float) m1 * sxhi);
+                        };
+                        sum0 += dot_q4k_row(b0[b]);
+                        sum1 += dot_q4k_row(b1[b]);
+                        sum2 += dot_q4k_row(b2[b]);
+                        sum3 += dot_q4k_row(b3[b]);
+                    }
+                    sum0 = warp_reduce_sum<SUB_WARP>(sum0);
+                    sum1 = warp_reduce_sum<SUB_WARP>(sum1);
+                    sum2 = warp_reduce_sum<SUB_WARP>(sum2);
+                    sum3 = warp_reduce_sum<SUB_WARP>(sum3);
+                    if (sub_lane == 0) {
+                        dst_p[r0 + 0] = sum0;
+                        dst_p[r0 + 1] = sum1;
+                        dst_p[r0 + 2] = sum2;
+                        dst_p[r0 + 3] = sum3;
+                    }
+                } else {
+                    for (int64_t r = r0; r < r0 + 4 && r < d_out; ++r) {
+                        const block_q4_K * br = (const block_q4_K *) (se_exp + (size_t) r * se_nb1);
+                        float sum = 0.0f;
+                        for (int w = sub_lane; w < n_w; w += SUB_WARP) {
+                            const int b  = w >> 5;
+                            const int wb = w & 31;
+                            const int il = wb >> 3;
+                            const int ir = wb & 7;
+                            const float4 xlo = x4_col[b * 64 + il * 16 + ir];
+                            const float4 xhi = x4_col[b * 64 + il * 16 + 8 + ir];
+                            const float sxlo = (xlo.x + xlo.y) + (xlo.z + xlo.w);
+                            const float sxhi = (xhi.x + xhi.y) + (xhi.z + xhi.w);
+                            const block_q4_K & blk = br[b];
+                            const float dall = __half2float(__low2half(blk.dm));
+                            const float dmin = __half2float(__high2half(blk.dm));
+                            uint8_t sc0, m0, sc1, m1;
+                            nqf_get_scale_min_k4(2 * il + 0, blk.scales, sc0, m0);
+                            nqf_get_scale_min_k4(2 * il + 1, blk.scales, sc1, m1);
+                            const uint32_t qw = ((const uint32_t *) (blk.qs + 32 * il))[ir];
+                            const float qlo =
+                                fmaf((float) ((qw >> 24) & 0xFu), xlo.w,
+                                fmaf((float) ((qw >> 16) & 0xFu), xlo.z,
+                                fmaf((float) ((qw >>  8) & 0xFu), xlo.y,
+                                     (float) ( qw        & 0xFu) * xlo.x)));
+                            const float qhi =
+                                fmaf((float) ((qw >> 28) & 0xFu), xhi.w,
+                                fmaf((float) ((qw >> 20) & 0xFu), xhi.z,
+                                fmaf((float) ((qw >> 12) & 0xFu), xhi.y,
+                                     (float) ((qw >>  4) & 0xFu) * xhi.x)));
+                            sum += fmaf(dall * (float) sc0, qlo, -dmin * (float) m0 * sxlo) +
+                                   fmaf(dall * (float) sc1, qhi, -dmin * (float) m1 * sxhi);
+                        }
+                        sum = warp_reduce_sum<SUB_WARP>(sum);
+                        if (sub_lane == 0) {
+                            dst_p[r] = sum;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     extern __shared__ float smem[];
-    float * s_cb = smem;          // 1024 floats = 4 KiB
-    float * s_x  = smem + 1024;   // d_in floats
+    float * s_cb = smem;          // 1024 floats = 4 KiB (no s_x needed: x_col stays L1-cached)
 
     if ((((uintptr_t) codebook) & 15) == 0) {
         const float4 * cb4 = (const float4 *) codebook;
@@ -2057,20 +2193,6 @@ static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
             s_cb[i] = codebook[i];
         }
     }
-
-    const int64_t ix1   = s % n_x;
-    const float * x_col = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t * x_nb2);
-    if ((((uintptr_t) x_col) & 15) == 0 && (d_in & 3) == 0) {
-        const float4 * x4_in = (const float4 *) x_col;
-        float4 *       sx4   = (float4 *) s_x;
-        for (int64_t i = (int64_t) tid; i < (d_in >> 2); i += BLOCK_THREADS) {
-            sx4[i] = x4_in[i];
-        }
-    } else {
-        for (int64_t i = (int64_t) tid; i < d_in; i += BLOCK_THREADS) {
-            s_x[i] = x_col[i];
-        }
-    }
     __syncthreads();
 
     const int32_t slices_mask = (1 << slices_shift) - 1;
@@ -2078,20 +2200,12 @@ static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
     const int32_t slice_in_g  = sub_lane & slices_mask;
     const int     warp_lane   = tid & (WARP_SIZE - 1);
     const int     grp_leader  = warp_lane & ~slices_mask;
-    const float4 * x4         = (const float4 *) (s_x + (int64_t) sub_lane * (SLICE_WORDS * 16));
-
-    // Preload this lane's x slice into registers once across all rows in the sub-warp.
-    float4 rx[SLICE_WORDS * 4];
-    #pragma unroll
-    for (int i = 0; i < SLICE_WORDS * 4; ++i) {
-        rx[i] = x4[i];
-    }
+    const float4 * x4         = (const float4 *) (x_col + (int64_t) sub_lane * (SLICE_WORDS * 16));
 
     const char *  p_exp  = packed_bits + (size_t) e * p_nb2;
     const char *  s_exp  = scales      + (size_t) e * s_nb2;
     const char *  i_exp  = init_states + (size_t) e * is_nb2;
     const float * bias_e = (bias != nullptr) ? (const float *) (bias + (size_t) e * bias_nb1) : nullptr;
-    float *       dst_p  = (float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2);
 
     #pragma unroll
     for (int it = 0; it < ROW4_ITERS; ++it) {
@@ -2161,7 +2275,7 @@ static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
                 uint32_t w_d = wd[wi];
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    const float4 xv = rx[wi * 4 + q];
+                    const float4 xv = x4[wi * 4 + q];
 
                     const uint32_t sa0 = ((st_a << 2) | (w_a & 3u)) & 1023u; w_a >>= 2;
                     const uint32_t sb0 = ((st_b << 2) | (w_b & 3u)) & 1023u; w_b >>= 2;
@@ -2220,7 +2334,7 @@ static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
                         const float   v = csr_val_f16
                             ? __half2float(((const half *) csr_val)[p])
                             : ((const float *) csr_val)[p];
-                        *accs[ri] = fmaf(v, s_x[c], *accs[ri]);
+                        *accs[ri] = fmaf(v, x_col[c], *accs[ri]);
                     }
                 }
             }
@@ -2264,7 +2378,7 @@ static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
                     uint32_t word = wa[wi];
                     #pragma unroll
                     for (int q = 0; q < 4; ++q) {
-                        const float4 xv = rx[wi * 4 + q];
+                        const float4 xv = x4[wi * 4 + q];
                         const uint32_t s0 = ((st << 2) | (word & 3u)) & 1023u; word >>= 2;
                         const uint32_t s1 = ((s0 << 2) | (word & 3u)) & 1023u; word >>= 2;
                         const uint32_t s2 = ((s1 << 2) | (word & 3u)) & 1023u; word >>= 2;
@@ -2286,7 +2400,7 @@ static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
                         const float   v = csr_val_f16
                             ? __half2float(((const half *) csr_val)[p])
                             : ((const float *) csr_val)[p];
-                        acc = fmaf(v, s_x[c], acc);
+                        acc = fmaf(v, x_col[c], acc);
                     }
                 }
                 acc = warp_reduce_sum<SUB_WARP>(acc);
@@ -4132,7 +4246,9 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
         const ggml_tensor         * qtip_node,
         const ggml_tensor         * csr_node,
         const ggml_tensor         * bias_src,
-        ggml_tensor               * dst) {
+        ggml_tensor               * dst,
+        const ggml_tensor         * se_ids,
+        const ggml_tensor         * se_weights) {
     if (!qtip_node || !dst || !ggml_cuda_qtip_mul_mat_id_supported(qtip_node)) {
         return false;
     }
@@ -4214,6 +4330,29 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
         bias_nb1 = bias_src->nb[1];
     }
 
+    const int32_t * se_ids_ptr     = nullptr;
+    int32_t         n_se           = 0;
+    const char    * se_weights_ptr = nullptr;
+    size_t          se_nb1         = 0;
+    size_t          se_nb2         = 0;
+    if (se_ids != nullptr || se_weights != nullptr) {
+        if (!se_ids || !se_weights ||
+            se_ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(se_ids) ||
+            se_ids->ne[1] != 1 || se_ids->ne[2] != 1 || se_ids->ne[3] != 1 ||
+            se_ids->ne[0] <= 0 || se_ids->ne[0] > 16 ||
+            se_weights->type != GGML_TYPE_Q4_K ||
+            se_weights->ne[0] != d_in || se_weights->ne[1] != d_out ||
+            se_weights->ne[2] != se_ids->ne[0] || se_weights->ne[3] != 1 ||
+            (d_in % QK_K) != 0) {
+            return false;
+        }
+        se_ids_ptr     = (const int32_t *) se_ids->data;
+        n_se           = (int32_t) se_ids->ne[0];
+        se_weights_ptr = (const char *) se_weights->data;
+        se_nb1         = se_weights->nb[1];
+        se_nb2         = se_weights->nb[2];
+    }
+
     constexpr int BLOCK_THREADS    = 128;
     constexpr int ROWS_PER_SUBWARP = 2;
     const int32_t words_per_group  = group_size >> 4;
@@ -4235,8 +4374,14 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
     // Grouping by expert only pays off when multiple tokens collide on the same experts
     // (avg pairs/expert >= 1, i.e., n_pairs >= n_expert). Below that threshold (bs=1 decode
     // and bs=2..4 MTP verify on 192E MoE), ungrouped skips pair-sorting, avoids empty expert
-    // blocks, keeps x in shared memory, and needs zero scratch allocation (HIP-graph-safe).
+    // blocks, and needs zero scratch allocation (HIP-graph-safe).
     const bool use_grouped = (n_tok >= 2) && (n_pairs >= n_expert) && (n_expert <= 65535) && x_vec4_ok;
+
+    if (se_weights_ptr != nullptr && use_grouped) {
+        // Inline Q4_K super-expert bypass is specialized for the ungrouped decode/verify kernel;
+        // let prefill fall back cleanly to the separate QTIP + SE path.
+        return false;
+    }
 
     if (use_grouped) {
         cudaStream_t stream = ctx.stream();
@@ -4406,33 +4551,35 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
         ? (((((uintptr_t) packed_bits->data) & 15) == 0) && ((packed_bits->nb[1] & 15) == 0) && ((packed_bits->nb[2] & 15) == 0))
         : (((((uintptr_t) packed_bits->data) & 7) == 0) && ((packed_bits->nb[1] & 7) == 0) && ((packed_bits->nb[2] & 7) == 0));
 
-    if (L == 10 && n_slices == sub_warp && (slice_words == 2 || slice_words == 4) && p_align_ok) {
+    if (L == 10 && n_slices == sub_warp && (slice_words == 2 || slice_words == 4) && p_align_ok && x_vec4_ok) {
         if (!use_sw32) {
             constexpr int SUB_WARP = 16;
             if (slice_words == 2) {
                 constexpr int ROW4_ITERS     = 1; // 4 rows/subwarp -> 32 rows/block
                 constexpr int ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * 4 * ROW4_ITERS;
                 const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
-                nqf_qtip_mul_mat_id_r2_row4_l10_kernel<SUB_WARP, 2, ROW4_ITERS><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
+                nqf_qtip_mul_mat_id_r2_row4_l10_kernel<SUB_WARP, 2, ROW4_ITERS><<<grid, BLOCK_THREADS, shmem_cb, ctx.stream()>>>(
                     (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                     (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
                     d_in, d_out, n_used, n_x, n_expert, group_size, slices_shift,
                     packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
                     init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
                     ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
-                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1);
+                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+                    se_ids_ptr, n_se, se_weights_ptr, se_nb1, se_nb2);
             } else {
                 constexpr int ROW4_ITERS     = 1;
                 constexpr int ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * 4 * ROW4_ITERS;
                 const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
-                nqf_qtip_mul_mat_id_r2_row4_l10_kernel<SUB_WARP, 4, ROW4_ITERS><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
+                nqf_qtip_mul_mat_id_r2_row4_l10_kernel<SUB_WARP, 4, ROW4_ITERS><<<grid, BLOCK_THREADS, shmem_cb, ctx.stream()>>>(
                     (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                     (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
                     d_in, d_out, n_used, n_x, n_expert, group_size, slices_shift,
                     packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
                     init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
                     ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
-                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1);
+                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+                    se_ids_ptr, n_se, se_weights_ptr, se_nb1, se_nb2);
             }
         } else {
             constexpr int SUB_WARP = WARP_SIZE;
@@ -4440,30 +4587,36 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
                 constexpr int ROW4_ITERS     = 1; // 4 rows/subwarp -> 16 rows/block
                 constexpr int ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * 4 * ROW4_ITERS;
                 const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
-                nqf_qtip_mul_mat_id_r2_row4_l10_kernel<SUB_WARP, 2, ROW4_ITERS><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
+                nqf_qtip_mul_mat_id_r2_row4_l10_kernel<SUB_WARP, 2, ROW4_ITERS><<<grid, BLOCK_THREADS, shmem_cb, ctx.stream()>>>(
                     (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                     (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
                     d_in, d_out, n_used, n_x, n_expert, group_size, slices_shift,
                     packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
                     init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
                     ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
-                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1);
+                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+                    se_ids_ptr, n_se, se_weights_ptr, se_nb1, se_nb2);
             } else {
                 constexpr int ROW4_ITERS     = 1; // 4 rows/subwarp -> 16 rows/block
                 constexpr int ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * 4 * ROW4_ITERS;
                 const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
-                nqf_qtip_mul_mat_id_r2_row4_l10_kernel<SUB_WARP, 4, ROW4_ITERS><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
+                nqf_qtip_mul_mat_id_r2_row4_l10_kernel<SUB_WARP, 4, ROW4_ITERS><<<grid, BLOCK_THREADS, shmem_cb, ctx.stream()>>>(
                     (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                     (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
                     d_in, d_out, n_used, n_x, n_expert, group_size, slices_shift,
                     packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
                     init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
                     ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
-                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1);
+                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+                    se_ids_ptr, n_se, se_weights_ptr, se_nb1, se_nb2);
             }
         }
         CUDA_CHECK(cudaGetLastError());
         return true;
+    }
+
+    if (se_weights_ptr != nullptr) {
+        return false;
     }
 
     if (!use_sw32) {

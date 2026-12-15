@@ -55,9 +55,53 @@ bool ggml_cuda_op_q4x_hc_gate_mean(
     const ggml_tensor         * w,
     ggml_tensor               * dst);
 
+// Fused Qwen4Exp HC down projection + scale + SiLU + optional inject projection (BF16 weights, F32 activations, nt <= 8)
+bool ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * w_down,
+    const ggml_tensor         * xn,
+    float                       scale,
+    ggml_tensor               * lo_dst,
+    const ggml_tensor         * w_inject,
+    ggml_tensor               * inj_dst);
+
+// Fused Qwen4Exp HC up projection + sigmoid + gated mean reduction (BF16 weights, F32 activations, nt <= 8)
+bool ggml_cuda_op_q4x_hc_up_gate_mean_bf16(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * w_up,
+    const ggml_tensor         * lo,
+    const ggml_tensor         * xn,
+    const ggml_tensor         * w_mean,
+    ggml_tensor               * dst);
+
 // Fused scale + SiLU: dst[i] = silu(scale * x[i])
 bool ggml_cuda_op_scale_silu(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor         * x,
     float                       scale,
+    ggml_tensor               * dst);
+
+// Fused GDN gate: dst[i] = softplus(a[i] + b[i % nb]) * c[i % nc]
+bool ggml_cuda_op_add_softplus_mul(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * a,
+    const ggml_tensor         * b,
+    const ggml_tensor         * c,
+    ggml_tensor               * dst);
+
+// Fused RMSNorm(x, eps) * w * sigmoid(z) (ncols <= 256, contiguous rows)
+bool ggml_cuda_op_rms_norm_mul_sigmoid(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * x,
+    float                       eps,
+    const ggml_tensor         * w,
+    const ggml_tensor         * z,
+    ggml_tensor               * dst);
+
+// Fused MoE + gated shared expert add: dst[e, t] = moe[e, t] + shexp[e, t] * sigmoid(sgate[0, t])
+bool ggml_cuda_op_q4x_moe_shexp_add(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * moe,
+    const ggml_tensor         * shexp,
+    const ggml_tensor         * sgate_raw,
     ggml_tensor               * dst);
