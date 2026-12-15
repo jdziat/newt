@@ -685,6 +685,204 @@ void ggml_cuda_op_mhc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         (const float *) x->data, (const char *) a->data, (const float *) w->data, (float *) dst->data, x->ne[0], x->ne[1], x->ne[2], a->nb[1]);
 }
 
+static __global__ void k_q4x_hc_combine_vec4(
+        const float4 * __restrict__ R,
+        const float4 * __restrict__ y,
+        const float  * __restrict__ inject,
+        float4       * __restrict__ dst,
+        const int64_t n4,
+        const int64_t hc,
+        const int64_t nt,
+        const float   s1_scale,
+        const float   s2_scale) {
+    const int64_t id    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = n4 * hc * nt;
+    if (id >= total) {
+        return;
+    }
+    const int64_t e4  = id % n4;
+    const int64_t ct  = id / n4;
+    const int64_t t   = ct / hc;
+    const float   w   = s2_scale / (1.0f + expf(-(inject[ct] * s1_scale)));
+    const float4  rv  = R[id];
+    const float4  yv  = y[t * n4 + e4];
+    dst[id] = make_float4(
+        fmaf(w, yv.x, rv.x),
+        fmaf(w, yv.y, rv.y),
+        fmaf(w, yv.z, rv.z),
+        fmaf(w, yv.w, rv.w));
+}
+
+bool ggml_cuda_op_q4x_hc_combine(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * R,
+        const ggml_tensor         * y,
+        const ggml_tensor         * inject,
+        const float                 s1_scale,
+        const float                 s2_scale,
+        ggml_tensor               * dst) {
+    if (!R || !y || !inject || !dst) {
+        return false;
+    }
+    if (R->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 ||
+        inject->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(R) || !ggml_is_contiguous(y) ||
+        !ggml_is_contiguous(inject) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t n_embd = dst->ne[0];
+    const int64_t hc     = dst->ne[1];
+    const int64_t nt     = dst->ne[2];
+    if (dst->ne[3] != 1 || R->ne[0] != n_embd || R->ne[1] != hc || R->ne[2] != nt || R->ne[3] != 1 ||
+        y->ne[0] != n_embd || y->ne[1] != 1 || y->ne[2] != nt || y->ne[3] != 1 ||
+        inject->ne[0] != hc || inject->ne[1] != nt || inject->ne[2] != 1 || inject->ne[3] != 1) {
+        return false;
+    }
+    if ((n_embd & 3) != 0 ||
+        ((((uintptr_t) R->data) & 15) != 0) ||
+        ((((uintptr_t) y->data) & 15) != 0) ||
+        ((((uintptr_t) dst->data) & 15) != 0)) {
+        return false;
+    }
+    const int64_t n4    = n_embd >> 2;
+    const int64_t total = n4 * hc * nt;
+    if (total <= 0) {
+        return true;
+    }
+    constexpr int threads = 256;
+    k_q4x_hc_combine_vec4<<<(unsigned) ((total + threads - 1) / threads), threads, 0, ctx.stream()>>>(
+        (const float4 *) R->data, (const float4 *) y->data, (const float *) inject->data,
+        (float4 *) dst->data, n4, hc, nt, s1_scale, s2_scale);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static __global__ void k_q4x_hc_gate_mean_vec4(
+        const float4 * __restrict__ xn,
+        const float4 * __restrict__ up,
+        const float  * __restrict__ w,
+        float4       * __restrict__ dst,
+        const int64_t n4,
+        const int64_t hc,
+        const int64_t nt) {
+    const int64_t id    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = n4 * nt;
+    if (id >= total) {
+        return;
+    }
+    const int64_t e4 = id % n4;
+    const int64_t t  = id / n4;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int64_t c = 0; c < hc; ++c) {
+        const float   wc  = w[t * hc + c];
+        const int64_t idx = (t * hc + c) * n4 + e4;
+        const float4  xv  = xn[idx];
+        const float4  uv  = up[idx];
+        const float   g0  = 1.0f / (1.0f + expf(-uv.x));
+        const float   g1  = 1.0f / (1.0f + expf(-uv.y));
+        const float   g2  = 1.0f / (1.0f + expf(-uv.z));
+        const float   g3  = 1.0f / (1.0f + expf(-uv.w));
+        acc.x = fmaf(wc, xv.x * g0, acc.x);
+        acc.y = fmaf(wc, xv.y * g1, acc.y);
+        acc.z = fmaf(wc, xv.z * g2, acc.z);
+        acc.w = fmaf(wc, xv.w * g3, acc.w);
+    }
+    dst[id] = acc;
+}
+
+bool ggml_cuda_op_q4x_hc_gate_mean(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * xn,
+        const ggml_tensor         * up,
+        const ggml_tensor         * w,
+        ggml_tensor               * dst) {
+    if (!xn || !up || !w || !dst) {
+        return false;
+    }
+    if (xn->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+        w->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(xn) || !ggml_is_contiguous(up) ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t n_embd = dst->ne[0];
+    const int64_t nt     = dst->ne[1];
+    const int64_t hc     = w->ne[1];
+    if (dst->ne[2] != 1 || dst->ne[3] != 1 ||
+        w->ne[0] != 1 || w->ne[2] != nt || w->ne[3] != 1 ||
+        xn->ne[0] != n_embd * hc || xn->ne[1] != nt || xn->ne[2] != 1 || xn->ne[3] != 1 ||
+        up->ne[0] != n_embd * hc || up->ne[1] != nt || up->ne[2] != 1 || up->ne[3] != 1) {
+        return false;
+    }
+    if ((n_embd & 3) != 0 ||
+        ((((uintptr_t) xn->data) & 15) != 0) ||
+        ((((uintptr_t) up->data) & 15) != 0) ||
+        ((((uintptr_t) dst->data) & 15) != 0)) {
+        return false;
+    }
+    const int64_t n4    = n_embd >> 2;
+    const int64_t total = n4 * nt;
+    if (total <= 0) {
+        return true;
+    }
+    constexpr int threads = 256;
+    k_q4x_hc_gate_mean_vec4<<<(unsigned) ((total + threads - 1) / threads), threads, 0, ctx.stream()>>>(
+        (const float4 *) xn->data, (const float4 *) up->data, (const float *) w->data,
+        (float4 *) dst->data, n4, hc, nt);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static __global__ void k_scale_silu_vec4(
+        const float4 * __restrict__ x,
+        float4       * __restrict__ dst,
+        const int64_t n4,
+        const float   scale) {
+    const int64_t id = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= n4) {
+        return;
+    }
+    const float4 xv = x[id];
+    const float  v0 = xv.x * scale;
+    const float  v1 = xv.y * scale;
+    const float  v2 = xv.z * scale;
+    const float  v3 = xv.w * scale;
+    dst[id] = make_float4(
+        v0 / (1.0f + expf(-v0)),
+        v1 / (1.0f + expf(-v1)),
+        v2 / (1.0f + expf(-v2)),
+        v3 / (1.0f + expf(-v3)));
+}
+
+bool ggml_cuda_op_scale_silu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * x,
+        const float                 scale,
+        ggml_tensor               * dst) {
+    if (!x || !dst || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t ne = ggml_nelements(dst);
+    if (ne != ggml_nelements(x) || (ne & 3) != 0 ||
+        ((((uintptr_t) x->data) & 15) != 0) || ((((uintptr_t) dst->data) & 15) != 0)) {
+        return false;
+    }
+    const int64_t n4 = ne >> 2;
+    if (n4 <= 0) {
+        return true;
+    }
+    constexpr int threads = 256;
+    k_scale_silu_vec4<<<(unsigned) ((n4 + threads - 1) / threads), threads, 0, ctx.stream()>>>(
+        (const float4 *) x->data, (float4 *) dst->data, n4, scale);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // GGML_OP_KDA_STEP: single-pass register-resident KDA / GDN autoregressive step.
 // Supports both GLM-5.3 KDA (per-element decay gk[S_k, H, 1, B], optional gated decay)

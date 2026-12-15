@@ -36,3 +36,28 @@ void ggml_cuda_op_dsa_idx_reduce(ggml_backend_cuda_context & ctx, ggml_tensor * 
 bool ggml_cuda_dsa_idx_reduce_supported(const ggml_tensor * op);
 void ggml_cuda_op_dsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_dsa_attn_supported(const ggml_tensor * op);
+
+// Fused Qwen4Exp gated residual write: dst[e, c, t] = R[e, c, t] + (s2 * sigmoid(s1 * inject[c, t])) * y[e, t]
+bool ggml_cuda_op_q4x_hc_combine(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * R,
+    const ggml_tensor         * y,
+    const ggml_tensor         * inject,
+    float                       s1_scale,
+    float                       s2_scale,
+    ggml_tensor               * dst);
+
+// Fused Qwen4Exp gated residual read reduction: dst[e, t] = sum_c w[c, t] * (xn[e, c, t] * sigmoid(up[e, c, t]))
+bool ggml_cuda_op_q4x_hc_gate_mean(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * xn,
+    const ggml_tensor         * up,
+    const ggml_tensor         * w,
+    ggml_tensor               * dst);
+
+// Fused scale + SiLU: dst[i] = silu(scale * x[i])
+bool ggml_cuda_op_scale_silu(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * x,
+    float                       scale,
+    ggml_tensor               * dst);

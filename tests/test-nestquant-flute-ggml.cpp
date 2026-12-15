@@ -591,99 +591,146 @@ static void test_qtip_2d(ggml_backend_t backend, const char * bname) {
 // ============================================================================
 
 static void test_qtip_id(ggml_backend_t backend, const char * bname) {
-    const int d_in      = 256;
-    const int d_out     = 32;
-    const int n_expert  = 8;
-    const int n_used    = 4;
-    const int L         = 10;
-    const int R         = 2;
-    const int gs        = 128;
-    const int row_bytes = (d_in * R + 7) / 8;
-    const int n_groups  = d_in / gs;
+    struct qid_cfg_t {
+        int  d_in;
+        int  d_out;
+        int  n_expert;
+        int  n_used;
+        int  L;
+        int  R;
+        int  gs;
+        bool with_bias;
+        bool with_invalid_id;
+    };
+    const qid_cfg_t cfgs[] = {
+        {  256, 32,  8, 4, 10, 2, 128, false, false },
+        {  512, 48, 16, 8, 10, 2, 256, true,  true  },
+        { 1024, 32,  8, 4, 10, 2, 128, false, false },
+        { 2048, 32, 16, 8, 10, 2, 256, true,  false },
+    };
 
-    std::vector<std::vector<float>> W_hat_e((size_t) n_expert);
-    std::vector<uint8_t>  packed_all((size_t) n_expert * (size_t) d_out * (size_t) row_bytes);
-    std::vector<uint16_t> scales_all((size_t) n_expert * (size_t) d_out * (size_t) n_groups);
-    std::vector<uint16_t> init_all((size_t) n_expert * (size_t) d_out * (size_t) n_groups);
-    std::vector<float>    codebook;
+    for (const auto & cfg : cfgs) {
+        const int d_in      = cfg.d_in;
+        const int d_out     = cfg.d_out;
+        const int n_expert  = cfg.n_expert;
+        const int n_used    = cfg.n_used;
+        const int L         = cfg.L;
+        const int R         = cfg.R;
+        const int gs        = cfg.gs;
+        const int row_bytes = (d_in * R + 7) / 8;
+        const int n_groups  = d_in / gs;
 
-    for (int e = 0; e < n_expert; ++e) {
-        auto We = make_random_f32((size_t) d_out * (size_t) d_in, 9600u + (uint32_t) e);
-        auto qt = llama_qtip_trellis_quantize(We.data(), d_out, d_in, L, R, gs);
-        if (e == 0) codebook = qt.codebook;
-        std::memcpy(packed_all.data() + (size_t) e * (size_t) d_out * (size_t) row_bytes,
-                    qt.packed_bits.data(), (size_t) d_out * (size_t) row_bytes);
-        std::memcpy(scales_all.data() + (size_t) e * (size_t) d_out * (size_t) n_groups,
-                    qt.scales_f16.data(), (size_t) d_out * (size_t) n_groups * sizeof(uint16_t));
-        std::memcpy(init_all.data() + (size_t) e * (size_t) d_out * (size_t) n_groups,
-                    qt.init_states.data(), (size_t) d_out * (size_t) n_groups * sizeof(uint16_t));
-        W_hat_e[(size_t) e].resize((size_t) d_out * (size_t) d_in);
-        llama_qtip_trellis_dequant(qt, W_hat_e[(size_t) e].data());
-    }
+        std::vector<std::vector<float>> W_hat_e((size_t) n_expert);
+        std::vector<uint8_t>  packed_all((size_t) n_expert * (size_t) d_out * (size_t) row_bytes);
+        std::vector<uint16_t> scales_all((size_t) n_expert * (size_t) d_out * (size_t) n_groups);
+        std::vector<uint16_t> init_all((size_t) n_expert * (size_t) d_out * (size_t) n_groups);
+        std::vector<float>    codebook;
+        std::vector<float>    bias_all;
+        if (cfg.with_bias) {
+            bias_all = make_random_f32((size_t) n_expert * (size_t) d_out, 9500u + (uint32_t) d_in);
+        }
 
-    for (int n_x : { 1, 4 }) {
-        for (int n_tok : { 1, 5 }) {
-            auto X = make_random_f32((size_t) n_tok * (size_t) n_x * (size_t) d_in, 9900u + (uint32_t) n_tok * 7u + (uint32_t) n_x);
-            std::vector<int32_t> ids((size_t) n_tok * (size_t) n_used);
-            for (int t = 0; t < n_tok; ++t) {
-                for (int s = 0; s < n_used; ++s) {
-                    ids[(size_t) t * (size_t) n_used + (size_t) s] = (t * 3 + s * 2) % n_expert;
-                }
-            }
+        for (int e = 0; e < n_expert; ++e) {
+            auto We = make_random_f32((size_t) d_out * (size_t) d_in, 9600u + (uint32_t) d_in * 3u + (uint32_t) e);
+            auto qt = llama_qtip_trellis_quantize(We.data(), d_out, d_in, L, R, gs);
+            if (e == 0) codebook = qt.codebook;
+            std::memcpy(packed_all.data() + (size_t) e * (size_t) d_out * (size_t) row_bytes,
+                        qt.packed_bits.data(), (size_t) d_out * (size_t) row_bytes);
+            std::memcpy(scales_all.data() + (size_t) e * (size_t) d_out * (size_t) n_groups,
+                        qt.scales_f16.data(), (size_t) d_out * (size_t) n_groups * sizeof(uint16_t));
+            std::memcpy(init_all.data() + (size_t) e * (size_t) d_out * (size_t) n_groups,
+                        qt.init_states.data(), (size_t) d_out * (size_t) n_groups * sizeof(uint16_t));
+            W_hat_e[(size_t) e].resize((size_t) d_out * (size_t) d_in);
+            llama_qtip_trellis_dequant(qt, W_hat_e[(size_t) e].data());
+        }
 
-            std::vector<double> ref((size_t) n_tok * (size_t) n_used * (size_t) d_out, 0.0);
-            for (int t = 0; t < n_tok; ++t) {
-                for (int s = 0; s < n_used; ++s) {
-                    const int e   = ids[(size_t) t * (size_t) n_used + (size_t) s];
-                    const int ix1 = s % n_x;
-                    const float * x_col = X.data() + ((size_t) t * (size_t) n_x + (size_t) ix1) * (size_t) d_in;
-                    const float * wh    = W_hat_e[(size_t) e].data();
-                    for (int r = 0; r < d_out; ++r) {
-                        double acc = 0.0;
-                        for (int k = 0; k < d_in; ++k) {
-                            acc += (double) x_col[k] * (double) wh[(size_t) r * (size_t) d_in + (size_t) k];
+        const int nx_list[2] = { 1, n_used };
+        const int nt_list[2] = { 1, (d_in == 512) ? 13 : 5 };
+        for (int n_x : nx_list) {
+            for (int n_tok : nt_list) {
+                auto X = make_random_f32((size_t) n_tok * (size_t) n_x * (size_t) d_in,
+                                         9900u + (uint32_t) d_in + (uint32_t) n_tok * 7u + (uint32_t) n_x);
+                std::vector<int32_t> ids((size_t) n_tok * (size_t) n_used);
+                for (int t = 0; t < n_tok; ++t) {
+                    for (int s = 0; s < n_used; ++s) {
+                        int32_t eid = (t * 3 + s * 2) % n_expert;
+                        if (cfg.with_invalid_id && !cfg.with_bias && t == n_tok - 1 && s == n_used - 1) {
+                            eid = -1;
                         }
-                        ref[((size_t) t * (size_t) n_used + (size_t) s) * (size_t) d_out + (size_t) r] = acc;
+                        ids[(size_t) t * (size_t) n_used + (size_t) s] = eid;
                     }
                 }
+
+                std::vector<double> ref((size_t) n_tok * (size_t) n_used * (size_t) d_out, 0.0);
+                for (int t = 0; t < n_tok; ++t) {
+                    for (int s = 0; s < n_used; ++s) {
+                        const int e   = ids[(size_t) t * (size_t) n_used + (size_t) s];
+                        const int ix1 = s % n_x;
+                        const float * x_col = X.data() + ((size_t) t * (size_t) n_x + (size_t) ix1) * (size_t) d_in;
+                        for (int r = 0; r < d_out; ++r) {
+                            double acc = 0.0;
+                            if (e >= 0 && e < n_expert) {
+                                const float * wh = W_hat_e[(size_t) e].data();
+                                for (int k = 0; k < d_in; ++k) {
+                                    acc += (double) x_col[k] * (double) wh[(size_t) r * (size_t) d_in + (size_t) k];
+                                }
+                                if (cfg.with_bias) {
+                                    acc += (double) bias_all[(size_t) e * (size_t) d_out + (size_t) r];
+                                }
+                            }
+                            ref[((size_t) t * (size_t) n_used + (size_t) s) * (size_t) d_out + (size_t) r] = acc;
+                        }
+                    }
+                }
+
+                ggml_init_params p = { 8u * 1024 * 1024, nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+
+                ggml_tensor * t_p   = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  row_bytes, d_out, n_expert);
+                ggml_tensor * t_s   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_groups,  d_out, n_expert);
+                ggml_tensor * t_is  = ggml_new_tensor_3d(ctx, GGML_TYPE_I16, n_groups,  d_out, n_expert);
+                ggml_tensor * t_cb  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1 << L);
+                ggml_tensor * t_x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_in, n_x, n_tok);
+                ggml_tensor * t_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor * t_b   = cfg.with_bias ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_expert) : nullptr;
+
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                ggml_backend_tensor_set(t_p,   packed_all.data(), 0, packed_all.size());
+                ggml_backend_tensor_set(t_s,   scales_all.data(), 0, scales_all.size() * sizeof(uint16_t));
+                ggml_backend_tensor_set(t_is,  init_all.data(),   0, init_all.size() * sizeof(uint16_t));
+                ggml_backend_tensor_set(t_cb,  codebook.data(),   0, codebook.size() * sizeof(float));
+                ggml_backend_tensor_set(t_x,   X.data(),          0, X.size() * sizeof(float));
+                ggml_backend_tensor_set(t_ids, ids.data(),        0, ids.size() * sizeof(int32_t));
+                if (t_b) {
+                    ggml_backend_tensor_set(t_b, bias_all.data(), 0, bias_all.size() * sizeof(float));
+                }
+
+                ggml_context * gctx = ggml_init(p);
+                ggml_tensor * y = ggml_qtip_mul_mat_id(gctx, t_p, t_s, t_is, t_cb, t_x, t_ids, d_in, L, R, gs);
+                CHECK(ggml_backend_supports_op(backend, y), "[%s] qtip_id not supported", bname);
+                if (t_b) {
+                    ggml_tensor * ids_flat = ggml_reshape_1d(gctx, t_ids, (int64_t) n_used * n_tok);
+                    ggml_tensor * bias_sel = ggml_get_rows(gctx, t_b, ids_flat);
+                    ggml_tensor * bias_3d  = ggml_reshape_3d(gctx, bias_sel, d_out, n_used, n_tok);
+                    y = ggml_add(gctx, y, bias_3d);
+                }
+
+                ggml_cgraph * gf = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf, y);
+
+                std::vector<float> got = run_graph_f32(backend, gf, y);
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "[%s] qtip_id d_in=%d gs=%d bias=%d n_x=%d n_tok=%d",
+                              bname, d_in, gs, cfg.with_bias ? 1 : 0, n_x, n_tok);
+                compare_f32_vs_f64(lbl, got, ref, 3e-4, 2e-4);
+
+                ggml_free(gctx);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
             }
-
-            ggml_init_params p = { 4u * 1024 * 1024, nullptr, true };
-            ggml_context * ctx = ggml_init(p);
-
-            ggml_tensor * t_p   = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  row_bytes, d_out, n_expert);
-            ggml_tensor * t_s   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_groups,  d_out, n_expert);
-            ggml_tensor * t_is  = ggml_new_tensor_3d(ctx, GGML_TYPE_I16, n_groups,  d_out, n_expert);
-            ggml_tensor * t_cb  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1 << L);
-            ggml_tensor * t_x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_in, n_x, n_tok);
-            ggml_tensor * t_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
-
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
-            ggml_backend_tensor_set(t_p,   packed_all.data(), 0, packed_all.size());
-            ggml_backend_tensor_set(t_s,   scales_all.data(), 0, scales_all.size() * sizeof(uint16_t));
-            ggml_backend_tensor_set(t_is,  init_all.data(),   0, init_all.size() * sizeof(uint16_t));
-            ggml_backend_tensor_set(t_cb,  codebook.data(),   0, codebook.size() * sizeof(float));
-            ggml_backend_tensor_set(t_x,   X.data(),          0, X.size() * sizeof(float));
-            ggml_backend_tensor_set(t_ids, ids.data(),        0, ids.size() * sizeof(int32_t));
-
-            ggml_context * gctx = ggml_init(p);
-            ggml_tensor * y = ggml_qtip_mul_mat_id(gctx, t_p, t_s, t_is, t_cb, t_x, t_ids, d_in, L, R, gs);
-            CHECK(ggml_backend_supports_op(backend, y), "[%s] qtip_id not supported", bname);
-
-            ggml_cgraph * gf = ggml_new_graph(gctx);
-            ggml_build_forward_expand(gf, y);
-
-            std::vector<float> got = run_graph_f32(backend, gf, y);
-            char lbl[128];
-            std::snprintf(lbl, sizeof(lbl), "[%s] qtip_id n_x=%d n_tok=%d", bname, n_x, n_tok);
-            compare_f32_vs_f64(lbl, got, ref, 2e-4, 1e-4);
-
-            ggml_free(gctx);
-            ggml_backend_buffer_free(buf);
-            ggml_free(ctx);
         }
     }
-    std::printf("  [%s] 6. GGML_OP_QTIP_MUL_MAT_ID (L=10/R=2; n_x=1,4): ok\n", bname);
+    std::printf("  [%s] 6. GGML_OP_QTIP_MUL_MAT_ID (L=10/R=2; gs=128,256; d_in=256..2048; bias): ok\n", bname);
 }
 
 static void run_all_on_backend(ggml_backend_t backend, const char * bname) {

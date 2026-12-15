@@ -1148,6 +1148,83 @@ static __global__ void nqf_qtip_mul_mat_r2_kernel(
     }
 }
 
+// Extract the exact trellis state after processing all 16 2-bit symbols of `prev` (valid for any L <= 12, R == 2).
+// Symbols in `prev` are packed LSB-first: sym_k = (prev >> (2 * k)) & 3 for k = 0..15, so the final
+// trellis state holds symbols 10..15 in MSB-to-LSB order, masked by `state_mask = (1u << L) - 1`.
+static __device__ __forceinline__ uint32_t nqf_qtip_r2_state_from_prev_word(uint32_t prev, uint32_t state_mask) {
+    uint32_t st = (prev >> 20) & 3u;
+    st = (st << 2) | ((prev >> 22) & 3u);
+    st = (st << 2) | ((prev >> 24) & 3u);
+    st = (st << 2) | ((prev >> 26) & 3u);
+    st = (st << 2) | ((prev >> 28) & 3u);
+    st = (st << 2) | ((prev >> 30) & 3u);
+    return st & state_mask;
+}
+
+static __global__ void nqf_qtip_group_pairs_kernel(
+        const char * __restrict__ ids,
+        int64_t                   n_used,
+        int64_t                   n_tok,
+        int64_t                   n_expert,
+        size_t                    ids_nb0,
+        size_t                    ids_nb1,
+        int32_t    * __restrict__ offsets,
+        int32_t    * __restrict__ cursor,
+        int32_t    * __restrict__ invalid_count,
+        int32_t    * __restrict__ sorted_s,
+        int32_t    * __restrict__ sorted_t,
+        int32_t    * __restrict__ invalid_s,
+        int32_t    * __restrict__ invalid_t) {
+    const int64_t n_pairs = n_used * n_tok;
+    for (int64_t e = (int64_t) threadIdx.x; e <= n_expert; e += blockDim.x) {
+        offsets[e] = 0;
+    }
+    if (threadIdx.x == 0) {
+        *invalid_count = 0;
+    }
+    __syncthreads();
+
+    for (int64_t p = (int64_t) threadIdx.x; p < n_pairs; p += blockDim.x) {
+        const int32_t t   = (int32_t) (p / n_used);
+        const int32_t s   = (int32_t) (p - (int64_t) t * n_used);
+        const int32_t eid = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+        if (eid >= 0 && eid < (int32_t) n_expert) {
+            atomicAdd(&offsets[eid + 1], 1);
+        } else {
+            const int32_t idx = atomicAdd(invalid_count, 1);
+            invalid_s[idx] = s;
+            invalid_t[idx] = t;
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int32_t acc = 0;
+        offsets[0] = 0;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            acc += offsets[e + 1];
+            offsets[e + 1] = acc;
+        }
+    }
+    __syncthreads();
+
+    for (int64_t e = (int64_t) threadIdx.x; e < n_expert; e += blockDim.x) {
+        cursor[e] = offsets[e];
+    }
+    __syncthreads();
+
+    for (int64_t p = (int64_t) threadIdx.x; p < n_pairs; p += blockDim.x) {
+        const int32_t t   = (int32_t) (p / n_used);
+        const int32_t s   = (int32_t) (p - (int64_t) t * n_used);
+        const int32_t eid = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+        if (eid >= 0 && eid < (int32_t) n_expert) {
+            const int32_t pos = atomicAdd(&cursor[eid], 1);
+            sorted_s[pos] = s;
+            sorted_t[pos] = t;
+        }
+    }
+}
+
 template <int SUB_WARP, int ROWS_PER_SUBWARP = 2>
 static __global__ void nqf_qtip_mul_mat_id_r2_kernel(
         const char *  __restrict__ packed_bits,
@@ -1164,6 +1241,7 @@ static __global__ void nqf_qtip_mul_mat_id_r2_kernel(
         int64_t                    n_expert,
         int32_t                    L,
         int32_t                    group_size,
+        int32_t                    slices_shift,
         size_t                     p_nb1,
         size_t                     p_nb2,
         size_t                     s_nb1,
@@ -1242,12 +1320,194 @@ static __global__ void nqf_qtip_mul_mat_id_r2_kernel(
 
     const int64_t  n_groups        = d_in / group_size;
     const int32_t  words_per_group = group_size >> 4;
+    const int32_t  slices_mask     = (1 << slices_shift) - 1;
+    const int32_t  slice_words     = words_per_group >> slices_shift;
+    const int64_t  n_slices        = n_groups << slices_shift;
     const uint32_t state_mask      = (uint32_t) (cb_size - 1);
     const char *   p_exp           = packed_bits + (size_t) e * p_nb2;
     const char *   s_exp           = scales      + (size_t) e * s_nb2;
     const char *   i_exp           = init_states + (size_t) e * is_nb2;
     const float *  bias_e          = (bias != nullptr) ? (const float *) (bias + (size_t) e * bias_nb1) : nullptr;
     float *        dst_p           = (float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2);
+
+    if constexpr (ROWS_PER_SUBWARP == 2) {
+        const int64_t r0 = r_base;
+        const int64_t r1 = r_base + SUBWARPS_PER_B;
+        if (r1 < d_out) {
+            const uint32_t * p_u32_0 = (const uint32_t *) (p_exp + (size_t) r0 * p_nb1);
+            const half     * s_row_0 = (const half     *) (s_exp + (size_t) r0 * s_nb1);
+            const uint16_t * i_row_0 = (const uint16_t *) (i_exp + (size_t) r0 * is_nb1);
+
+            const uint32_t * p_u32_1 = (const uint32_t *) (p_exp + (size_t) r1 * p_nb1);
+            const half     * s_row_1 = (const half     *) (s_exp + (size_t) r1 * s_nb1);
+            const uint16_t * i_row_1 = (const uint16_t *) (i_exp + (size_t) r1 * is_nb1);
+
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+
+            for (int64_t sl = sub_lane; sl < n_slices; sl += SUB_WARP) {
+                const int64_t    g    = sl >> slices_shift;
+                const int32_t    w0   = (int32_t) (sl & (int64_t) slices_mask) * slice_words;
+                const float      sc0  = __half2float(s_row_0[g]);
+                const float      sc1  = __half2float(s_row_1[g]);
+                const uint32_t * pg0  = p_u32_0 + g * (int64_t) words_per_group;
+                const uint32_t * pg1  = p_u32_1 + g * (int64_t) words_per_group;
+                uint32_t         st_a = (w0 == 0)
+                    ? (((uint32_t) i_row_0[g]) & state_mask)
+                    : nqf_qtip_r2_state_from_prev_word(pg0[w0 - 1], state_mask);
+                uint32_t         st_b = (w0 == 0)
+                    ? (((uint32_t) i_row_1[g]) & state_mask)
+                    : nqf_qtip_r2_state_from_prev_word(pg1[w0 - 1], state_mask);
+                const uint32_t * ps0  = pg0 + w0;
+                const uint32_t * ps1  = pg1 + w0;
+                const float4 *   x4   = (const float4 *) (s_x + g * (int64_t) group_size + (int64_t) w0 * 16);
+                float gsum0 = 0.0f;
+                float gsum1 = 0.0f;
+
+                if ((slice_words & 3) == 0 && ((((uintptr_t) ps0) & 15) == 0) && ((((uintptr_t) ps1) & 15) == 0)) {
+                    const uint4 * pg4_0 = (const uint4 *) ps0;
+                    const uint4 * pg4_1 = (const uint4 *) ps1;
+                    const int32_t n4    = slice_words >> 2;
+                    for (int32_t v = 0; v < n4; ++v) {
+                        const uint4    wv0   = pg4_0[v];
+                        const uint4    wv1   = pg4_1[v];
+                        const uint32_t wa[4] = { wv0.x, wv0.y, wv0.z, wv0.w };
+                        const uint32_t wb[4] = { wv1.x, wv1.y, wv1.z, wv1.w };
+                        #pragma unroll
+                        for (int wi = 0; wi < 4; ++wi) {
+                            uint32_t word_a = wa[wi];
+                            uint32_t word_b = wb[wi];
+                            const int32_t xbase = (v * 4 + wi) * 4;
+                            #pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                const float4   xv    = x4[xbase + q];
+                                const uint32_t sa0   = ((st_a << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                                const uint32_t sb0   = ((st_b << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                                const uint32_t sa1   = ((sa0  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                                const uint32_t sb1   = ((sb0  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                                const uint32_t sa2   = ((sa1  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                                const uint32_t sb2   = ((sb1  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                                const uint32_t sa3   = ((sa2  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                                const uint32_t sb3   = ((sb2  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                                st_a = sa3;
+                                st_b = sb3;
+                                const float wa0 = s_cb[sa0], wb0 = s_cb[sb0];
+                                const float wa1 = s_cb[sa1], wb1 = s_cb[sb1];
+                                const float wa2 = s_cb[sa2], wb2 = s_cb[sb2];
+                                const float wa3 = s_cb[sa3], wb3 = s_cb[sb3];
+                                gsum0 = fmaf(xv.x, wa0, gsum0); gsum1 = fmaf(xv.x, wb0, gsum1);
+                                gsum0 = fmaf(xv.y, wa1, gsum0); gsum1 = fmaf(xv.y, wb1, gsum1);
+                                gsum0 = fmaf(xv.z, wa2, gsum0); gsum1 = fmaf(xv.z, wb2, gsum1);
+                                gsum0 = fmaf(xv.w, wa3, gsum0); gsum1 = fmaf(xv.w, wb3, gsum1);
+                            }
+                        }
+                    }
+                } else if ((slice_words & 1) == 0 && ((((uintptr_t) ps0) & 7) == 0) && ((((uintptr_t) ps1) & 7) == 0)) {
+                    const uint2 * pg2_0 = (const uint2 *) ps0;
+                    const uint2 * pg2_1 = (const uint2 *) ps1;
+                    const int32_t n2    = slice_words >> 1;
+                    for (int32_t v = 0; v < n2; ++v) {
+                        const uint2    wv0   = pg2_0[v];
+                        const uint2    wv1   = pg2_1[v];
+                        const uint32_t wa[2] = { wv0.x, wv0.y };
+                        const uint32_t wb[2] = { wv1.x, wv1.y };
+                        #pragma unroll
+                        for (int wi = 0; wi < 2; ++wi) {
+                            uint32_t word_a = wa[wi];
+                            uint32_t word_b = wb[wi];
+                            const int32_t xbase = (v * 2 + wi) * 4;
+                            #pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                const float4   xv    = x4[xbase + q];
+                                const uint32_t sa0   = ((st_a << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                                const uint32_t sb0   = ((st_b << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                                const uint32_t sa1   = ((sa0  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                                const uint32_t sb1   = ((sb0  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                                const uint32_t sa2   = ((sa1  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                                const uint32_t sb2   = ((sb1  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                                const uint32_t sa3   = ((sa2  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                                const uint32_t sb3   = ((sb2  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                                st_a = sa3;
+                                st_b = sb3;
+                                const float wa0 = s_cb[sa0], wb0 = s_cb[sb0];
+                                const float wa1 = s_cb[sa1], wb1 = s_cb[sb1];
+                                const float wa2 = s_cb[sa2], wb2 = s_cb[sb2];
+                                const float wa3 = s_cb[sa3], wb3 = s_cb[sb3];
+                                gsum0 = fmaf(xv.x, wa0, gsum0); gsum1 = fmaf(xv.x, wb0, gsum1);
+                                gsum0 = fmaf(xv.y, wa1, gsum0); gsum1 = fmaf(xv.y, wb1, gsum1);
+                                gsum0 = fmaf(xv.z, wa2, gsum0); gsum1 = fmaf(xv.z, wb2, gsum1);
+                                gsum0 = fmaf(xv.w, wa3, gsum0); gsum1 = fmaf(xv.w, wb3, gsum1);
+                            }
+                        }
+                    }
+                } else {
+                    for (int32_t w = 0; w < slice_words; ++w) {
+                        uint32_t word_a = ps0[w];
+                        uint32_t word_b = ps1[w];
+                        #pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const float4   xv    = x4[w * 4 + q];
+                            const uint32_t sa0   = ((st_a << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                            const uint32_t sb0   = ((st_b << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                            const uint32_t sa1   = ((sa0  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                            const uint32_t sb1   = ((sb0  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                            const uint32_t sa2   = ((sa1  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                            const uint32_t sb2   = ((sb1  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                            const uint32_t sa3   = ((sa2  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                            const uint32_t sb3   = ((sb2  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                            st_a = sa3;
+                            st_b = sb3;
+                            const float wa0 = s_cb[sa0], wb0 = s_cb[sb0];
+                            const float wa1 = s_cb[sa1], wb1 = s_cb[sb1];
+                            const float wa2 = s_cb[sa2], wb2 = s_cb[sb2];
+                            const float wa3 = s_cb[sa3], wb3 = s_cb[sb3];
+                            gsum0 = fmaf(xv.x, wa0, gsum0); gsum1 = fmaf(xv.x, wb0, gsum1);
+                            gsum0 = fmaf(xv.y, wa1, gsum0); gsum1 = fmaf(xv.y, wb1, gsum1);
+                            gsum0 = fmaf(xv.z, wa2, gsum0); gsum1 = fmaf(xv.z, wb2, gsum1);
+                            gsum0 = fmaf(xv.w, wa3, gsum0); gsum1 = fmaf(xv.w, wb3, gsum1);
+                        }
+                    }
+                }
+                acc0 = fmaf(sc0, gsum0, acc0);
+                acc1 = fmaf(sc1, gsum1, acc1);
+            }
+
+            if (csr_row_ptr != nullptr) {
+                const int64_t gr0 = (int64_t) e * d_out + r0;
+                const int32_t p0a = csr_row_ptr[gr0];
+                const int32_t p1a = csr_row_ptr[gr0 + 1];
+                for (int32_t p = p0a + sub_lane; p < p1a; p += SUB_WARP) {
+                    const int32_t c = csr_col_idx[p];
+                    const float   v = csr_val_f16
+                        ? __half2float(((const half *) csr_val)[p])
+                        : ((const float *) csr_val)[p];
+                    acc0 = fmaf(v, s_x[c], acc0);
+                }
+                const int64_t gr1 = (int64_t) e * d_out + r1;
+                const int32_t p0b = csr_row_ptr[gr1];
+                const int32_t p1b = csr_row_ptr[gr1 + 1];
+                for (int32_t p = p0b + sub_lane; p < p1b; p += SUB_WARP) {
+                    const int32_t c = csr_col_idx[p];
+                    const float   v = csr_val_f16
+                        ? __half2float(((const half *) csr_val)[p])
+                        : ((const float *) csr_val)[p];
+                    acc1 = fmaf(v, s_x[c], acc1);
+                }
+            }
+
+            acc0 = warp_reduce_sum<SUB_WARP>(acc0);
+            acc1 = warp_reduce_sum<SUB_WARP>(acc1);
+            if (sub_lane == 0) {
+                if (bias_e != nullptr) {
+                    acc0 += bias_e[r0];
+                    acc1 += bias_e[r1];
+                }
+                dst_p[r0] = acc0;
+                dst_p[r1] = acc1;
+            }
+            return;
+        }
+    }
 
     #pragma unroll
     for (int ri = 0; ri < ROWS_PER_SUBWARP; ++ri) {
@@ -1261,15 +1521,20 @@ static __global__ void nqf_qtip_mul_mat_id_r2_kernel(
         const uint16_t * i_row = (const uint16_t *) (i_exp + (size_t) r * is_nb1);
 
         float acc = 0.0f;
-        for (int64_t g = sub_lane; g < n_groups; g += SUB_WARP) {
+        for (int64_t sl = sub_lane; sl < n_slices; sl += SUB_WARP) {
+            const int64_t    g    = sl >> slices_shift;
+            const int32_t    w0   = (int32_t) (sl & (int64_t) slices_mask) * slice_words;
             const float      sc   = __half2float(s_row[g]);
-            uint32_t         st   = ((uint32_t) i_row[g]) & state_mask;
             const uint32_t * pg   = p_u32 + g * (int64_t) words_per_group;
-            const float4 *   x4   = (const float4 *) (s_x + g * (int64_t) group_size);
+            uint32_t         st   = (w0 == 0)
+                ? (((uint32_t) i_row[g]) & state_mask)
+                : nqf_qtip_r2_state_from_prev_word(pg[w0 - 1], state_mask);
+            const uint32_t * ps   = pg + w0;
+            const float4 *   x4   = (const float4 *) (s_x + g * (int64_t) group_size + (int64_t) w0 * 16);
             float            gsum = 0.0f;
-            if ((words_per_group & 3) == 0 && ((((uintptr_t) pg) & 15) == 0)) {
-                const uint4 * pg4 = (const uint4 *) pg;
-                const int32_t n4  = words_per_group >> 2;
+            if ((slice_words & 3) == 0 && ((((uintptr_t) ps) & 15) == 0)) {
+                const uint4 * pg4 = (const uint4 *) ps;
+                const int32_t n4  = slice_words >> 2;
                 for (int32_t v = 0; v < n4; ++v) {
                     const uint4    wv   = pg4[v];
                     const uint32_t w[4] = { wv.x, wv.y, wv.z, wv.w };
@@ -1285,20 +1550,49 @@ static __global__ void nqf_qtip_mul_mat_id_r2_kernel(
                             const uint32_t st2 = ((st1 << 2) | (word & 3u)) & state_mask; word >>= 2;
                             const uint32_t st3 = ((st2 << 2) | (word & 3u)) & state_mask; word >>= 2;
                             st = st3;
-                            const float w0 = s_cb[st0];
-                            const float w1 = s_cb[st1];
-                            const float w2 = s_cb[st2];
-                            const float w3 = s_cb[st3];
-                            gsum = fmaf(xv.x, w0, gsum);
-                            gsum = fmaf(xv.y, w1, gsum);
-                            gsum = fmaf(xv.z, w2, gsum);
-                            gsum = fmaf(xv.w, w3, gsum);
+                            const float w0v = s_cb[st0];
+                            const float w1v = s_cb[st1];
+                            const float w2v = s_cb[st2];
+                            const float w3v = s_cb[st3];
+                            gsum = fmaf(xv.x, w0v, gsum);
+                            gsum = fmaf(xv.y, w1v, gsum);
+                            gsum = fmaf(xv.z, w2v, gsum);
+                            gsum = fmaf(xv.w, w3v, gsum);
+                        }
+                    }
+                }
+            } else if ((slice_words & 1) == 0 && ((((uintptr_t) ps) & 7) == 0)) {
+                const uint2 * pg2 = (const uint2 *) ps;
+                const int32_t n2  = slice_words >> 1;
+                for (int32_t v = 0; v < n2; ++v) {
+                    const uint2    wv   = pg2[v];
+                    const uint32_t w[2] = { wv.x, wv.y };
+                    #pragma unroll
+                    for (int wi = 0; wi < 2; ++wi) {
+                        uint32_t word = w[wi];
+                        const int32_t xbase = (v * 2 + wi) * 4;
+                        #pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const float4   xv  = x4[xbase + q];
+                            const uint32_t st0 = ((st  << 2) | (word & 3u)) & state_mask; word >>= 2;
+                            const uint32_t st1 = ((st0 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                            const uint32_t st2 = ((st1 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                            const uint32_t st3 = ((st2 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                            st = st3;
+                            const float w0v = s_cb[st0];
+                            const float w1v = s_cb[st1];
+                            const float w2v = s_cb[st2];
+                            const float w3v = s_cb[st3];
+                            gsum = fmaf(xv.x, w0v, gsum);
+                            gsum = fmaf(xv.y, w1v, gsum);
+                            gsum = fmaf(xv.z, w2v, gsum);
+                            gsum = fmaf(xv.w, w3v, gsum);
                         }
                     }
                 }
             } else {
-                for (int32_t w = 0; w < words_per_group; ++w) {
-                    uint32_t word = pg[w];
+                for (int32_t w = 0; w < slice_words; ++w) {
+                    uint32_t word = ps[w];
                     #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         const float4   xv  = x4[w * 4 + q];
@@ -1307,14 +1601,14 @@ static __global__ void nqf_qtip_mul_mat_id_r2_kernel(
                         const uint32_t st2 = ((st1 << 2) | (word & 3u)) & state_mask; word >>= 2;
                         const uint32_t st3 = ((st2 << 2) | (word & 3u)) & state_mask; word >>= 2;
                         st = st3;
-                        const float w0 = s_cb[st0];
-                        const float w1 = s_cb[st1];
-                        const float w2 = s_cb[st2];
-                        const float w3 = s_cb[st3];
-                        gsum = fmaf(xv.x, w0, gsum);
-                        gsum = fmaf(xv.y, w1, gsum);
-                        gsum = fmaf(xv.z, w2, gsum);
-                        gsum = fmaf(xv.w, w3, gsum);
+                        const float w0v = s_cb[st0];
+                        const float w1v = s_cb[st1];
+                        const float w2v = s_cb[st2];
+                        const float w3v = s_cb[st3];
+                        gsum = fmaf(xv.x, w0v, gsum);
+                        gsum = fmaf(xv.y, w1v, gsum);
+                        gsum = fmaf(xv.z, w2v, gsum);
+                        gsum = fmaf(xv.w, w3v, gsum);
                     }
                 }
             }
@@ -1356,6 +1650,7 @@ static __device__ __forceinline__ void nqf_qtip_r2_grouped_accum_row(
         int64_t                       n_groups,
         int32_t                       group_size,
         int32_t                       words_per_group,
+        int32_t                       slices_shift,
         uint32_t                      state_mask,
         int                           sub_lane,
         const int32_t  * __restrict__ csr_row_ptr,
@@ -1367,29 +1662,38 @@ static __device__ __forceinline__ void nqf_qtip_r2_grouped_accum_row(
         int64_t                       r,
         float                         b_val,
         char           * __restrict__ dst,
-        int64_t                       n_used,
         size_t                        dst_nb1,
         size_t                        dst_nb2,
-        const int64_t  * __restrict__ s_tile_pairs) {
+        const int32_t  (&tile_s)[8],
+        const int32_t  (&tile_t)[8]) {
     float acc[K_TOK];
     #pragma unroll
     for (int k = 0; k < K_TOK; ++k) {
         acc[k] = 0.0f;
     }
 
-    for (int64_t g = sub_lane; g < n_groups; g += SUB_WARP) {
+    const int32_t slices_mask = (1 << slices_shift) - 1;
+    const int32_t slice_words = words_per_group >> slices_shift;
+    const int64_t n_slices    = n_groups << slices_shift;
+
+    for (int64_t sl = sub_lane; sl < n_slices; sl += SUB_WARP) {
+        const int64_t    g    = sl >> slices_shift;
+        const int32_t    w0   = (int32_t) (sl & (int64_t) slices_mask) * slice_words;
         const float      sc   = __half2float(s_row[g]);
-        uint32_t         st   = ((uint32_t) i_row[g]) & state_mask;
         const uint32_t * pg   = p_u32 + g * (int64_t) words_per_group;
-        const int64_t    goff = g * (int64_t) group_size;
+        uint32_t         st   = (w0 == 0)
+            ? (((uint32_t) i_row[g]) & state_mask)
+            : nqf_qtip_r2_state_from_prev_word(pg[w0 - 1], state_mask);
+        const uint32_t * ps   = pg + w0;
+        const int64_t    soff = g * (int64_t) group_size + (int64_t) w0 * 16;
         float gsum[K_TOK];
         #pragma unroll
         for (int k = 0; k < K_TOK; ++k) {
             gsum[k] = 0.0f;
         }
-        if ((words_per_group & 3) == 0 && ((((uintptr_t) pg) & 15) == 0)) {
-            const uint4 * pg4 = (const uint4 *) pg;
-            const int32_t n4  = words_per_group >> 2;
+        if ((slice_words & 3) == 0 && ((((uintptr_t) ps) & 15) == 0)) {
+            const uint4 * pg4 = (const uint4 *) ps;
+            const int32_t n4  = slice_words >> 2;
             for (int32_t v = 0; v < n4; ++v) {
                 const uint4    wv   = pg4[v];
                 const uint32_t w[4] = { wv.x, wv.y, wv.z, wv.w };
@@ -1404,25 +1708,58 @@ static __device__ __forceinline__ void nqf_qtip_r2_grouped_accum_row(
                         const uint32_t st2 = ((st1 << 2) | (word & 3u)) & state_mask; word >>= 2;
                         const uint32_t st3 = ((st2 << 2) | (word & 3u)) & state_mask; word >>= 2;
                         st = st3;
-                        const float w0 = s_cb[st0];
-                        const float w1 = s_cb[st1];
-                        const float w2 = s_cb[st2];
-                        const float w3 = s_cb[st3];
+                        const float w0v = s_cb[st0];
+                        const float w1v = s_cb[st1];
+                        const float w2v = s_cb[st2];
+                        const float w3v = s_cb[st3];
                         const int64_t x4_idx = xbase + q;
                         #pragma unroll
                         for (int k = 0; k < K_TOK; ++k) {
-                            const float4 xv = ((const float4 *) (x_ptrs[k] + goff))[x4_idx];
-                            gsum[k] = fmaf(xv.x, w0, gsum[k]);
-                            gsum[k] = fmaf(xv.y, w1, gsum[k]);
-                            gsum[k] = fmaf(xv.z, w2, gsum[k]);
-                            gsum[k] = fmaf(xv.w, w3, gsum[k]);
+                            const float4 xv = ((const float4 *) (x_ptrs[k] + soff))[x4_idx];
+                            gsum[k] = fmaf(xv.x, w0v, gsum[k]);
+                            gsum[k] = fmaf(xv.y, w1v, gsum[k]);
+                            gsum[k] = fmaf(xv.z, w2v, gsum[k]);
+                            gsum[k] = fmaf(xv.w, w3v, gsum[k]);
+                        }
+                    }
+                }
+            }
+        } else if ((slice_words & 1) == 0 && ((((uintptr_t) ps) & 7) == 0)) {
+            const uint2 * pg2 = (const uint2 *) ps;
+            const int32_t n2  = slice_words >> 1;
+            for (int32_t v = 0; v < n2; ++v) {
+                const uint2    wv   = pg2[v];
+                const uint32_t w[2] = { wv.x, wv.y };
+                #pragma unroll
+                for (int wi = 0; wi < 2; ++wi) {
+                    uint32_t word = w[wi];
+                    const int64_t xbase = (int64_t) (v * 2 + wi) * 4;
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const uint32_t st0 = ((st  << 2) | (word & 3u)) & state_mask; word >>= 2;
+                        const uint32_t st1 = ((st0 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                        const uint32_t st2 = ((st1 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                        const uint32_t st3 = ((st2 << 2) | (word & 3u)) & state_mask; word >>= 2;
+                        st = st3;
+                        const float w0v = s_cb[st0];
+                        const float w1v = s_cb[st1];
+                        const float w2v = s_cb[st2];
+                        const float w3v = s_cb[st3];
+                        const int64_t x4_idx = xbase + q;
+                        #pragma unroll
+                        for (int k = 0; k < K_TOK; ++k) {
+                            const float4 xv = ((const float4 *) (x_ptrs[k] + soff))[x4_idx];
+                            gsum[k] = fmaf(xv.x, w0v, gsum[k]);
+                            gsum[k] = fmaf(xv.y, w1v, gsum[k]);
+                            gsum[k] = fmaf(xv.z, w2v, gsum[k]);
+                            gsum[k] = fmaf(xv.w, w3v, gsum[k]);
                         }
                     }
                 }
             }
         } else {
-            for (int32_t w = 0; w < words_per_group; ++w) {
-                uint32_t word = pg[w];
+            for (int32_t w = 0; w < slice_words; ++w) {
+                uint32_t word = ps[w];
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const uint32_t st0 = ((st  << 2) | (word & 3u)) & state_mask; word >>= 2;
@@ -1430,18 +1767,18 @@ static __device__ __forceinline__ void nqf_qtip_r2_grouped_accum_row(
                     const uint32_t st2 = ((st1 << 2) | (word & 3u)) & state_mask; word >>= 2;
                     const uint32_t st3 = ((st2 << 2) | (word & 3u)) & state_mask; word >>= 2;
                     st = st3;
-                    const float w0 = s_cb[st0];
-                    const float w1 = s_cb[st1];
-                    const float w2 = s_cb[st2];
-                    const float w3 = s_cb[st3];
+                    const float w0v = s_cb[st0];
+                    const float w1v = s_cb[st1];
+                    const float w2v = s_cb[st2];
+                    const float w3v = s_cb[st3];
                     const int64_t x4_idx = (int64_t) w * 4 + q;
                     #pragma unroll
                     for (int k = 0; k < K_TOK; ++k) {
-                        const float4 xv = ((const float4 *) (x_ptrs[k] + goff))[x4_idx];
-                        gsum[k] = fmaf(xv.x, w0, gsum[k]);
-                        gsum[k] = fmaf(xv.y, w1, gsum[k]);
-                        gsum[k] = fmaf(xv.z, w2, gsum[k]);
-                        gsum[k] = fmaf(xv.w, w3, gsum[k]);
+                        const float4 xv = ((const float4 *) (x_ptrs[k] + soff))[x4_idx];
+                        gsum[k] = fmaf(xv.x, w0v, gsum[k]);
+                        gsum[k] = fmaf(xv.y, w1v, gsum[k]);
+                        gsum[k] = fmaf(xv.z, w2v, gsum[k]);
+                        gsum[k] = fmaf(xv.w, w3v, gsum[k]);
                     }
                 }
             }
@@ -1472,43 +1809,273 @@ static __device__ __forceinline__ void nqf_qtip_r2_grouped_accum_row(
     for (int k = 0; k < K_TOK; ++k) {
         const float v = warp_reduce_sum<SUB_WARP>(acc[k]);
         if (sub_lane == 0) {
-            const int64_t pair = s_tile_pairs[k];
-            const int64_t s    = pair % n_used;
-            const int64_t t    = pair / n_used;
-            ((float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2))[r] = v + b_val;
+            ((float *) (dst + (size_t) tile_s[k] * dst_nb1 + (size_t) tile_t[k] * dst_nb2))[r] = v + b_val;
+        }
+    }
+}
+
+// 2-row lockstep variant of nqf_qtip_r2_grouped_accum_row: shares x_ptrs[k] loads across two output rows
+// and doubles instruction-level parallelism on the R=2 trellis + LDS codebook lookup chain.
+template <int SUB_WARP, int K_TOK>
+static __device__ __forceinline__ void nqf_qtip_r2_grouped_accum_row2(
+        const uint32_t * __restrict__ p_u32_0,
+        const half     * __restrict__ s_row_0,
+        const uint16_t * __restrict__ i_row_0,
+        const uint32_t * __restrict__ p_u32_1,
+        const half     * __restrict__ s_row_1,
+        const uint16_t * __restrict__ i_row_1,
+        const float    * __restrict__ s_cb,
+        const float    * const (&x_ptrs)[8],
+        int64_t                       n_groups,
+        int32_t                       group_size,
+        int32_t                       words_per_group,
+        int32_t                       slices_shift,
+        uint32_t                      state_mask,
+        int                           sub_lane,
+        const int32_t  * __restrict__ csr_row_ptr,
+        const int32_t  * __restrict__ csr_col_idx,
+        const char     * __restrict__ csr_val,
+        bool                          csr_val_f16,
+        int64_t                       e,
+        int64_t                       d_out,
+        int64_t                       r0,
+        int64_t                       r1,
+        float                         b_val0,
+        float                         b_val1,
+        char           * __restrict__ dst,
+        size_t                        dst_nb1,
+        size_t                        dst_nb2,
+        const int32_t  (&tile_s)[8],
+        const int32_t  (&tile_t)[8]) {
+    float acc0[K_TOK];
+    float acc1[K_TOK];
+    #pragma unroll
+    for (int k = 0; k < K_TOK; ++k) {
+        acc0[k] = 0.0f;
+        acc1[k] = 0.0f;
+    }
+
+    const int32_t slices_mask = (1 << slices_shift) - 1;
+    const int32_t slice_words = words_per_group >> slices_shift;
+    const int64_t n_slices    = n_groups << slices_shift;
+
+    for (int64_t sl = sub_lane; sl < n_slices; sl += SUB_WARP) {
+        const int64_t    g    = sl >> slices_shift;
+        const int32_t    w0   = (int32_t) (sl & (int64_t) slices_mask) * slice_words;
+        const float      sc0  = __half2float(s_row_0[g]);
+        const float      sc1  = __half2float(s_row_1[g]);
+        const uint32_t * pg0  = p_u32_0 + g * (int64_t) words_per_group;
+        const uint32_t * pg1  = p_u32_1 + g * (int64_t) words_per_group;
+        uint32_t         st_a = (w0 == 0)
+            ? (((uint32_t) i_row_0[g]) & state_mask)
+            : nqf_qtip_r2_state_from_prev_word(pg0[w0 - 1], state_mask);
+        uint32_t         st_b = (w0 == 0)
+            ? (((uint32_t) i_row_1[g]) & state_mask)
+            : nqf_qtip_r2_state_from_prev_word(pg1[w0 - 1], state_mask);
+        const uint32_t * ps0  = pg0 + w0;
+        const uint32_t * ps1  = pg1 + w0;
+        const int64_t    soff = g * (int64_t) group_size + (int64_t) w0 * 16;
+        float gsum0[K_TOK];
+        float gsum1[K_TOK];
+        #pragma unroll
+        for (int k = 0; k < K_TOK; ++k) {
+            gsum0[k] = 0.0f;
+            gsum1[k] = 0.0f;
+        }
+        if ((slice_words & 3) == 0 && ((((uintptr_t) ps0) & 15) == 0) && ((((uintptr_t) ps1) & 15) == 0)) {
+            const uint4 * pg4_0 = (const uint4 *) ps0;
+            const uint4 * pg4_1 = (const uint4 *) ps1;
+            const int32_t n4    = slice_words >> 2;
+            for (int32_t v = 0; v < n4; ++v) {
+                const uint4    wv0   = pg4_0[v];
+                const uint4    wv1   = pg4_1[v];
+                const uint32_t wa[4] = { wv0.x, wv0.y, wv0.z, wv0.w };
+                const uint32_t wb[4] = { wv1.x, wv1.y, wv1.z, wv1.w };
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    uint32_t word_a = wa[wi];
+                    uint32_t word_b = wb[wi];
+                    const int64_t xbase = (int64_t) (v * 4 + wi) * 4;
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const uint32_t sa0 = ((st_a << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                        const uint32_t sb0 = ((st_b << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                        const uint32_t sa1 = ((sa0  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                        const uint32_t sb1 = ((sb0  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                        const uint32_t sa2 = ((sa1  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                        const uint32_t sb2 = ((sb1  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                        const uint32_t sa3 = ((sa2  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                        const uint32_t sb3 = ((sb2  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                        st_a = sa3;
+                        st_b = sb3;
+                        const float wa0 = s_cb[sa0], wb0 = s_cb[sb0];
+                        const float wa1 = s_cb[sa1], wb1 = s_cb[sb1];
+                        const float wa2 = s_cb[sa2], wb2 = s_cb[sb2];
+                        const float wa3 = s_cb[sa3], wb3 = s_cb[sb3];
+                        const int64_t x4_idx = xbase + q;
+                        #pragma unroll
+                        for (int k = 0; k < K_TOK; ++k) {
+                            const float4 xv = ((const float4 *) (x_ptrs[k] + soff))[x4_idx];
+                            gsum0[k] = fmaf(xv.x, wa0, gsum0[k]); gsum1[k] = fmaf(xv.x, wb0, gsum1[k]);
+                            gsum0[k] = fmaf(xv.y, wa1, gsum0[k]); gsum1[k] = fmaf(xv.y, wb1, gsum1[k]);
+                            gsum0[k] = fmaf(xv.z, wa2, gsum0[k]); gsum1[k] = fmaf(xv.z, wb2, gsum1[k]);
+                            gsum0[k] = fmaf(xv.w, wa3, gsum0[k]); gsum1[k] = fmaf(xv.w, wb3, gsum1[k]);
+                        }
+                    }
+                }
+            }
+        } else if ((slice_words & 1) == 0 && ((((uintptr_t) ps0) & 7) == 0) && ((((uintptr_t) ps1) & 7) == 0)) {
+            const uint2 * pg2_0 = (const uint2 *) ps0;
+            const uint2 * pg2_1 = (const uint2 *) ps1;
+            const int32_t n2    = slice_words >> 1;
+            for (int32_t v = 0; v < n2; ++v) {
+                const uint2    wv0   = pg2_0[v];
+                const uint2    wv1   = pg2_1[v];
+                const uint32_t wa[2] = { wv0.x, wv0.y };
+                const uint32_t wb[2] = { wv1.x, wv1.y };
+                #pragma unroll
+                for (int wi = 0; wi < 2; ++wi) {
+                    uint32_t word_a = wa[wi];
+                    uint32_t word_b = wb[wi];
+                    const int64_t xbase = (int64_t) (v * 2 + wi) * 4;
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const uint32_t sa0 = ((st_a << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                        const uint32_t sb0 = ((st_b << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                        const uint32_t sa1 = ((sa0  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                        const uint32_t sb1 = ((sb0  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                        const uint32_t sa2 = ((sa1  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                        const uint32_t sb2 = ((sb1  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                        const uint32_t sa3 = ((sa2  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                        const uint32_t sb3 = ((sb2  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                        st_a = sa3;
+                        st_b = sb3;
+                        const float wa0 = s_cb[sa0], wb0 = s_cb[sb0];
+                        const float wa1 = s_cb[sa1], wb1 = s_cb[sb1];
+                        const float wa2 = s_cb[sa2], wb2 = s_cb[sb2];
+                        const float wa3 = s_cb[sa3], wb3 = s_cb[sb3];
+                        const int64_t x4_idx = xbase + q;
+                        #pragma unroll
+                        for (int k = 0; k < K_TOK; ++k) {
+                            const float4 xv = ((const float4 *) (x_ptrs[k] + soff))[x4_idx];
+                            gsum0[k] = fmaf(xv.x, wa0, gsum0[k]); gsum1[k] = fmaf(xv.x, wb0, gsum1[k]);
+                            gsum0[k] = fmaf(xv.y, wa1, gsum0[k]); gsum1[k] = fmaf(xv.y, wb1, gsum1[k]);
+                            gsum0[k] = fmaf(xv.z, wa2, gsum0[k]); gsum1[k] = fmaf(xv.z, wb2, gsum1[k]);
+                            gsum0[k] = fmaf(xv.w, wa3, gsum0[k]); gsum1[k] = fmaf(xv.w, wb3, gsum1[k]);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int32_t w = 0; w < slice_words; ++w) {
+                uint32_t word_a = ps0[w];
+                uint32_t word_b = ps1[w];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t sa0 = ((st_a << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                    const uint32_t sb0 = ((st_b << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                    const uint32_t sa1 = ((sa0  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                    const uint32_t sb1 = ((sb0  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                    const uint32_t sa2 = ((sa1  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                    const uint32_t sb2 = ((sb1  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                    const uint32_t sa3 = ((sa2  << 2) | (word_a & 3u)) & state_mask; word_a >>= 2;
+                    const uint32_t sb3 = ((sb2  << 2) | (word_b & 3u)) & state_mask; word_b >>= 2;
+                    st_a = sa3;
+                    st_b = sb3;
+                    const float wa0 = s_cb[sa0], wb0 = s_cb[sb0];
+                    const float wa1 = s_cb[sa1], wb1 = s_cb[sb1];
+                    const float wa2 = s_cb[sa2], wb2 = s_cb[sb2];
+                    const float wa3 = s_cb[sa3], wb3 = s_cb[sb3];
+                    const int64_t x4_idx = (int64_t) w * 4 + q;
+                    #pragma unroll
+                    for (int k = 0; k < K_TOK; ++k) {
+                        const float4 xv = ((const float4 *) (x_ptrs[k] + soff))[x4_idx];
+                        gsum0[k] = fmaf(xv.x, wa0, gsum0[k]); gsum1[k] = fmaf(xv.x, wb0, gsum1[k]);
+                        gsum0[k] = fmaf(xv.y, wa1, gsum0[k]); gsum1[k] = fmaf(xv.y, wb1, gsum1[k]);
+                        gsum0[k] = fmaf(xv.z, wa2, gsum0[k]); gsum1[k] = fmaf(xv.z, wb2, gsum1[k]);
+                        gsum0[k] = fmaf(xv.w, wa3, gsum0[k]); gsum1[k] = fmaf(xv.w, wb3, gsum1[k]);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < K_TOK; ++k) {
+            acc0[k] = fmaf(sc0, gsum0[k], acc0[k]);
+            acc1[k] = fmaf(sc1, gsum1[k], acc1[k]);
+        }
+    }
+
+    if (csr_row_ptr != nullptr) {
+        const int64_t gr0 = e * d_out + r0;
+        const int32_t p0a = csr_row_ptr[gr0];
+        const int32_t p1a = csr_row_ptr[gr0 + 1];
+        for (int32_t p = p0a + sub_lane; p < p1a; p += SUB_WARP) {
+            const int32_t c = csr_col_idx[p];
+            const float   v = csr_val_f16
+                ? __half2float(((const half *) csr_val)[p])
+                : ((const float *) csr_val)[p];
+            #pragma unroll
+            for (int k = 0; k < K_TOK; ++k) {
+                acc0[k] = fmaf(v, x_ptrs[k][c], acc0[k]);
+            }
+        }
+        const int64_t gr1 = e * d_out + r1;
+        const int32_t p0b = csr_row_ptr[gr1];
+        const int32_t p1b = csr_row_ptr[gr1 + 1];
+        for (int32_t p = p0b + sub_lane; p < p1b; p += SUB_WARP) {
+            const int32_t c = csr_col_idx[p];
+            const float   v = csr_val_f16
+                ? __half2float(((const half *) csr_val)[p])
+                : ((const float *) csr_val)[p];
+            #pragma unroll
+            for (int k = 0; k < K_TOK; ++k) {
+                acc1[k] = fmaf(v, x_ptrs[k][c], acc1[k]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int k = 0; k < K_TOK; ++k) {
+        const float v0 = warp_reduce_sum<SUB_WARP>(acc0[k]);
+        const float v1 = warp_reduce_sum<SUB_WARP>(acc1[k]);
+        if (sub_lane == 0) {
+            float * dst_p = (float *) (dst + (size_t) tile_s[k] * dst_nb1 + (size_t) tile_t[k] * dst_nb2);
+            dst_p[r0] = v0 + b_val0;
+            dst_p[r1] = v1 + b_val1;
         }
     }
 }
 
 template <int SUB_WARP, int TM = 8, int ROWS_PER_SUBWARP = 2>
 static __global__ void nqf_qtip_mul_mat_id_r2_grouped_kernel(
-        const char *  __restrict__ packed_bits,
-        const char *  __restrict__ scales,
-        const char *  __restrict__ init_states,
-        const float * __restrict__ codebook,
-        const char *  __restrict__ x,
-        const char *  __restrict__ ids,
-        char *        __restrict__ dst,
-        int64_t                    d_in,
-        int64_t                    d_out,
-        int64_t                    n_used,
-        int64_t                    n_tok,
-        int64_t                    n_x,
-        int64_t                    n_expert,
-        int32_t                    L,
-        int32_t                    group_size,
-        size_t                     p_nb1,
-        size_t                     p_nb2,
-        size_t                     s_nb1,
-        size_t                     s_nb2,
-        size_t                     is_nb1,
-        size_t                     is_nb2,
-        size_t                     x_nb1,
-        size_t                     x_nb2,
-        size_t                     ids_nb0,
-        size_t                     ids_nb1,
-        size_t                     dst_nb1,
-        size_t                     dst_nb2,
+        const char *    __restrict__ packed_bits,
+        const char *    __restrict__ scales,
+        const char *    __restrict__ init_states,
+        const float *   __restrict__ codebook,
+        const char *    __restrict__ x,
+        char *          __restrict__ dst,
+        int64_t                      d_in,
+        int64_t                      d_out,
+        int64_t                      n_x,
+        int32_t                      L,
+        int32_t                      group_size,
+        int32_t                      slices_shift,
+        size_t                       p_nb1,
+        size_t                       p_nb2,
+        size_t                       s_nb1,
+        size_t                       s_nb2,
+        size_t                       is_nb1,
+        size_t                       is_nb2,
+        size_t                       x_nb1,
+        size_t                       x_nb2,
+        size_t                       dst_nb1,
+        size_t                       dst_nb2,
+        const int32_t * __restrict__ offsets,
+        const int32_t * __restrict__ sorted_s,
+        const int32_t * __restrict__ sorted_t,
+        const int32_t * __restrict__ invalid_count,
+        const int32_t * __restrict__ invalid_s,
+        const int32_t * __restrict__ invalid_t,
         const int32_t * __restrict__ csr_row_ptr,
         const int32_t * __restrict__ csr_col_idx,
         const char    * __restrict__ csr_val,
@@ -1521,52 +2088,28 @@ static __global__ void nqf_qtip_mul_mat_id_r2_grouped_kernel(
     constexpr int ROWS_PER_BLOCK = SUBWARPS_PER_B * ROWS_PER_SUBWARP;
 
     const int32_t e        = (int32_t) blockIdx.y;
-    const int64_t n_pairs  = n_used * n_tok;
     const int     sub_id   = (int) threadIdx.x / SUB_WARP;
     const int     sub_lane = (int) threadIdx.x & (SUB_WARP - 1);
     const int64_t r_base   = (int64_t) blockIdx.x * ROWS_PER_BLOCK + sub_id;
 
     // Zero any out-of-range expert entries on expert-0 blocks to match ungrouped semantics.
     if (e == 0 && sub_lane == 0) {
-        for (int64_t p = 0; p < n_pairs; ++p) {
-            const int64_t s   = p % n_used;
-            const int64_t t   = p / n_used;
-            const int32_t eid = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
-            if (eid < 0 || eid >= n_expert) {
-                float * dst_p = (float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2);
-                #pragma unroll
-                for (int ri = 0; ri < ROWS_PER_SUBWARP; ++ri) {
-                    const int64_t r = r_base + (int64_t) ri * SUBWARPS_PER_B;
-                    if (r < d_out) {
-                        dst_p[r] = 0.0f;
-                    }
+        const int32_t n_inv = *invalid_count;
+        for (int32_t i = 0; i < n_inv; ++i) {
+            float * dst_p = (float *) (dst + (size_t) invalid_s[i] * dst_nb1 + (size_t) invalid_t[i] * dst_nb2);
+            #pragma unroll
+            for (int ri = 0; ri < ROWS_PER_SUBWARP; ++ri) {
+                const int64_t r = r_base + (int64_t) ri * SUBWARPS_PER_B;
+                if (r < d_out) {
+                    dst_p[r] = 0.0f;
                 }
             }
         }
     }
 
-    __shared__ int64_t s_scan_pos;
-    __shared__ int64_t s_tile_pairs[TM];
-    __shared__ int32_t s_tile_count;
-
-    if (threadIdx.x == 0) {
-        int32_t cnt = 0;
-        int64_t p   = 0;
-        while (p < n_pairs && cnt < TM) {
-            const int64_t s   = p % n_used;
-            const int64_t t   = p / n_used;
-            const int32_t eid = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
-            if (eid == e) {
-                s_tile_pairs[cnt++] = p;
-            }
-            ++p;
-        }
-        s_tile_count = cnt;
-        s_scan_pos   = p;
-    }
-    __syncthreads();
-
-    if (s_tile_count == 0) {
+    const int32_t p_start = offsets[e];
+    const int32_t p_end   = offsets[e + 1];
+    if (p_start >= p_end) {
         return;
     }
 
@@ -1594,23 +2137,92 @@ static __global__ void nqf_qtip_mul_mat_id_r2_grouped_kernel(
     const char *   i_exp           = init_states + (size_t) e * is_nb2;
     const float *  bias_e          = (bias != nullptr) ? (const float *) (bias + (size_t) e * bias_nb1) : nullptr;
 
-    while (true) {
-        const int32_t mt = s_tile_count;
-        if (mt == 0) {
-            break;
-        }
+    for (int32_t base = p_start; base < p_end; base += TM) {
+        const int32_t mt = (p_end - base < TM) ? (p_end - base) : TM;
 
+        int32_t       tile_s[TM];
+        int32_t       tile_t[TM];
         const float * x_ptrs[TM];
         #pragma unroll
         for (int32_t k = 0; k < TM; ++k) {
             if (k < mt) {
-                const int64_t pair = s_tile_pairs[k];
-                const int64_t s    = pair % n_used;
-                const int64_t t    = pair / n_used;
-                const int64_t ix1  = s % n_x;
-                x_ptrs[k] = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t * x_nb2);
+                const int32_t sk  = sorted_s[base + k];
+                const int32_t tk  = sorted_t[base + k];
+                const int64_t ix1 = (n_x == 1) ? 0 : ((int64_t) sk % n_x);
+                tile_s[k] = sk;
+                tile_t[k] = tk;
+                x_ptrs[k] = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) tk * x_nb2);
             } else {
+                tile_s[k] = 0;
+                tile_t[k] = 0;
                 x_ptrs[k] = nullptr;
+            }
+        }
+
+        if constexpr (ROWS_PER_SUBWARP == 2) {
+            const int64_t r0 = r_base;
+            const int64_t r1 = r_base + SUBWARPS_PER_B;
+            if (r1 < d_out) {
+                const uint32_t * p_u32_0 = (const uint32_t *) (p_exp + (size_t) r0 * p_nb1);
+                const half *     s_row_0 = (const half *)     (s_exp + (size_t) r0 * s_nb1);
+                const uint16_t * i_row_0 = (const uint16_t *) (i_exp + (size_t) r0 * is_nb1);
+                const uint32_t * p_u32_1 = (const uint32_t *) (p_exp + (size_t) r1 * p_nb1);
+                const half *     s_row_1 = (const half *)     (s_exp + (size_t) r1 * s_nb1);
+                const uint16_t * i_row_1 = (const uint16_t *) (i_exp + (size_t) r1 * is_nb1);
+                const float      b_val0  = (sub_lane == 0 && bias_e != nullptr) ? bias_e[r0] : 0.0f;
+                const float      b_val1  = (sub_lane == 0 && bias_e != nullptr) ? bias_e[r1] : 0.0f;
+
+                switch (mt) {
+                    case 1:
+                        nqf_qtip_r2_grouped_accum_row2<SUB_WARP, 1>(
+                            p_u32_0, s_row_0, i_row_0, p_u32_1, s_row_1, i_row_1, s_cb, x_ptrs,
+                            n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r0, r1, b_val0, b_val1, dst, dst_nb1, dst_nb2, tile_s, tile_t);
+                        break;
+                    case 2:
+                        nqf_qtip_r2_grouped_accum_row2<SUB_WARP, 2>(
+                            p_u32_0, s_row_0, i_row_0, p_u32_1, s_row_1, i_row_1, s_cb, x_ptrs,
+                            n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r0, r1, b_val0, b_val1, dst, dst_nb1, dst_nb2, tile_s, tile_t);
+                        break;
+                    case 3:
+                        nqf_qtip_r2_grouped_accum_row2<SUB_WARP, 3>(
+                            p_u32_0, s_row_0, i_row_0, p_u32_1, s_row_1, i_row_1, s_cb, x_ptrs,
+                            n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r0, r1, b_val0, b_val1, dst, dst_nb1, dst_nb2, tile_s, tile_t);
+                        break;
+                    case 4:
+                        nqf_qtip_r2_grouped_accum_row2<SUB_WARP, 4>(
+                            p_u32_0, s_row_0, i_row_0, p_u32_1, s_row_1, i_row_1, s_cb, x_ptrs,
+                            n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r0, r1, b_val0, b_val1, dst, dst_nb1, dst_nb2, tile_s, tile_t);
+                        break;
+                    case 5:
+                        nqf_qtip_r2_grouped_accum_row2<SUB_WARP, 5>(
+                            p_u32_0, s_row_0, i_row_0, p_u32_1, s_row_1, i_row_1, s_cb, x_ptrs,
+                            n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r0, r1, b_val0, b_val1, dst, dst_nb1, dst_nb2, tile_s, tile_t);
+                        break;
+                    case 6:
+                        nqf_qtip_r2_grouped_accum_row2<SUB_WARP, 6>(
+                            p_u32_0, s_row_0, i_row_0, p_u32_1, s_row_1, i_row_1, s_cb, x_ptrs,
+                            n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r0, r1, b_val0, b_val1, dst, dst_nb1, dst_nb2, tile_s, tile_t);
+                        break;
+                    case 7:
+                        nqf_qtip_r2_grouped_accum_row2<SUB_WARP, 7>(
+                            p_u32_0, s_row_0, i_row_0, p_u32_1, s_row_1, i_row_1, s_cb, x_ptrs,
+                            n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r0, r1, b_val0, b_val1, dst, dst_nb1, dst_nb2, tile_s, tile_t);
+                        break;
+                    default:
+                        nqf_qtip_r2_grouped_accum_row2<SUB_WARP, 8>(
+                            p_u32_0, s_row_0, i_row_0, p_u32_1, s_row_1, i_row_1, s_cb, x_ptrs,
+                            n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r0, r1, b_val0, b_val1, dst, dst_nb1, dst_nb2, tile_s, tile_t);
+                        break;
+                }
+                continue;
             }
         }
 
@@ -1628,64 +2240,46 @@ static __global__ void nqf_qtip_mul_mat_id_r2_grouped_kernel(
             switch (mt) {
                 case 1:
                     nqf_qtip_r2_grouped_accum_row<SUB_WARP, 1>(
-                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, state_mask, sub_lane,
-                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, n_used, dst_nb1, dst_nb2, s_tile_pairs);
+                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, dst_nb1, dst_nb2, tile_s, tile_t);
                     break;
                 case 2:
                     nqf_qtip_r2_grouped_accum_row<SUB_WARP, 2>(
-                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, state_mask, sub_lane,
-                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, n_used, dst_nb1, dst_nb2, s_tile_pairs);
+                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, dst_nb1, dst_nb2, tile_s, tile_t);
                     break;
                 case 3:
                     nqf_qtip_r2_grouped_accum_row<SUB_WARP, 3>(
-                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, state_mask, sub_lane,
-                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, n_used, dst_nb1, dst_nb2, s_tile_pairs);
+                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, dst_nb1, dst_nb2, tile_s, tile_t);
                     break;
                 case 4:
                     nqf_qtip_r2_grouped_accum_row<SUB_WARP, 4>(
-                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, state_mask, sub_lane,
-                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, n_used, dst_nb1, dst_nb2, s_tile_pairs);
+                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, dst_nb1, dst_nb2, tile_s, tile_t);
                     break;
                 case 5:
                     nqf_qtip_r2_grouped_accum_row<SUB_WARP, 5>(
-                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, state_mask, sub_lane,
-                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, n_used, dst_nb1, dst_nb2, s_tile_pairs);
+                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, dst_nb1, dst_nb2, tile_s, tile_t);
                     break;
                 case 6:
                     nqf_qtip_r2_grouped_accum_row<SUB_WARP, 6>(
-                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, state_mask, sub_lane,
-                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, n_used, dst_nb1, dst_nb2, s_tile_pairs);
+                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, dst_nb1, dst_nb2, tile_s, tile_t);
                     break;
                 case 7:
                     nqf_qtip_r2_grouped_accum_row<SUB_WARP, 7>(
-                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, state_mask, sub_lane,
-                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, n_used, dst_nb1, dst_nb2, s_tile_pairs);
+                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, dst_nb1, dst_nb2, tile_s, tile_t);
                     break;
                 default:
                     nqf_qtip_r2_grouped_accum_row<SUB_WARP, 8>(
-                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, state_mask, sub_lane,
-                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, n_used, dst_nb1, dst_nb2, s_tile_pairs);
+                        p_u32, s_row, i_row, s_cb, x_ptrs, n_groups, group_size, words_per_group, slices_shift, state_mask, sub_lane,
+                        csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, e, d_out, r, b_val, dst, dst_nb1, dst_nb2, tile_s, tile_t);
                     break;
             }
         }
-        __syncthreads();
-
-        if (threadIdx.x == 0) {
-            int32_t cnt = 0;
-            int64_t p   = s_scan_pos;
-            while (p < n_pairs && cnt < TM) {
-                const int64_t s   = p % n_used;
-                const int64_t t   = p / n_used;
-                const int32_t eid = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
-                if (eid == e) {
-                    s_tile_pairs[cnt++] = p;
-                }
-                ++p;
-            }
-            s_tile_count = cnt;
-            s_scan_pos   = p;
-        }
-        __syncthreads();
     }
 }
 
@@ -2634,48 +3228,84 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
 
     constexpr int BLOCK_THREADS    = 128;
     constexpr int ROWS_PER_SUBWARP = 2;
-    const bool    x_vec4_ok        = ((((uintptr_t) x->data) & 15) == 0) &&
-                                     ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
-    const bool    use_grouped      = (n_pairs >= 2) && (n_expert <= 65535) && x_vec4_ok;
+    const int32_t words_per_group  = group_size >> 4;
+    const int64_t total_words      = (int64_t) d_in >> 4;
+    const bool    use_sw32         = (n_groups > 16) || ((L <= 12) && (total_words >= 128) && ((words_per_group & 1) == 0));
+    const int     sub_warp         = use_sw32 ? WARP_SIZE : 16;
+
+    // Sub-group word slicing eliminates idle lanes when n_groups < sub_warp (e.g., group_size=256 on d_in=512/2048).
+    int32_t slices_shift = 0;
+    if (L <= 12 && n_groups < sub_warp) {
+        while ((n_groups << (slices_shift + 1)) <= sub_warp &&
+               (words_per_group % (1 << (slices_shift + 1))) == 0) {
+            ++slices_shift;
+        }
+    }
+
+    const bool x_vec4_ok   = ((((uintptr_t) x->data) & 15) == 0) &&
+                             ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
+    // Grouping by expert only reuses weights when multiple tokens are present (n_tok >= 2);
+    // at n_tok == 1 all top-k experts are distinct, so ungrouped avoids scanning empty experts
+    // and keeps x resident in shared memory.
+    const bool use_grouped = (n_tok >= 2) && (n_expert <= 65535) && x_vec4_ok;
 
     if (use_grouped) {
-        if (n_groups <= 16) {
+        cudaStream_t stream = ctx.stream();
+        const size_t n_ints = (size_t) (2 * n_expert + 2) + (size_t) (4 * n_pairs);
+        int32_t *    ws     = reinterpret_cast<int32_t *>(nqf_get_workspace(ctx.device, stream, n_ints * sizeof(int32_t)));
+        int32_t *    d_offsets       = ws;
+        int32_t *    d_cursor        = d_offsets + (n_expert + 1);
+        int32_t *    d_invalid_count = d_cursor  + n_expert;
+        int32_t *    d_sorted_s      = d_invalid_count + 1;
+        int32_t *    d_sorted_t      = d_sorted_s + n_pairs;
+        int32_t *    d_invalid_s     = d_sorted_t + n_pairs;
+        int32_t *    d_invalid_t     = d_invalid_s + n_pairs;
+
+        nqf_qtip_group_pairs_kernel<<<1, 256, 0, stream>>>(
+            (const char *) ids->data, n_used, n_tok, n_expert,
+            ids->nb[0], ids->nb[1],
+            d_offsets, d_cursor, d_invalid_count,
+            d_sorted_s, d_sorted_t, d_invalid_s, d_invalid_t);
+
+        if (!use_sw32) {
             constexpr int SUB_WARP       = 16;
             constexpr int ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * ROWS_PER_SUBWARP;
             const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_expert);
-            nqf_qtip_mul_mat_id_r2_grouped_kernel<SUB_WARP, 8, ROWS_PER_SUBWARP><<<grid, BLOCK_THREADS, shmem_cb, ctx.stream()>>>(
+            nqf_qtip_mul_mat_id_r2_grouped_kernel<SUB_WARP, 8, ROWS_PER_SUBWARP><<<grid, BLOCK_THREADS, shmem_cb, stream>>>(
                 (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
-                (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
-                d_in, d_out, n_used, n_tok, n_x, n_expert, L, group_size,
+                (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
+                d_in, d_out, n_x, L, group_size, slices_shift,
                 packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
                 init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
-                ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
+                dst->nb[1], dst->nb[2],
+                d_offsets, d_sorted_s, d_sorted_t, d_invalid_count, d_invalid_s, d_invalid_t,
                 csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1);
         } else {
             constexpr int SUB_WARP       = WARP_SIZE;
             constexpr int ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * ROWS_PER_SUBWARP;
             const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_expert);
-            nqf_qtip_mul_mat_id_r2_grouped_kernel<SUB_WARP, 8, ROWS_PER_SUBWARP><<<grid, BLOCK_THREADS, shmem_cb, ctx.stream()>>>(
+            nqf_qtip_mul_mat_id_r2_grouped_kernel<SUB_WARP, 8, ROWS_PER_SUBWARP><<<grid, BLOCK_THREADS, shmem_cb, stream>>>(
                 (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
-                (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
-                d_in, d_out, n_used, n_tok, n_x, n_expert, L, group_size,
+                (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
+                d_in, d_out, n_x, L, group_size, slices_shift,
                 packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
                 init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
-                ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
+                dst->nb[1], dst->nb[2],
+                d_offsets, d_sorted_s, d_sorted_t, d_invalid_count, d_invalid_s, d_invalid_t,
                 csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1);
         }
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
 
-    if (n_groups <= 16) {
+    if (!use_sw32) {
         constexpr int SUB_WARP       = 16;
         constexpr int ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * ROWS_PER_SUBWARP;
         const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
         nqf_qtip_mul_mat_id_r2_kernel<SUB_WARP, ROWS_PER_SUBWARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
             (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
             (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
-            d_in, d_out, n_used, n_x, n_expert, L, group_size,
+            d_in, d_out, n_used, n_x, n_expert, L, group_size, slices_shift,
             packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
             init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
             ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
@@ -2687,7 +3317,7 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
         nqf_qtip_mul_mat_id_r2_kernel<SUB_WARP, ROWS_PER_SUBWARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
             (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
             (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
-            d_in, d_out, n_used, n_x, n_expert, L, group_size,
+            d_in, d_out, n_used, n_x, n_expert, L, group_size, slices_shift,
             packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
             init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
             ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
