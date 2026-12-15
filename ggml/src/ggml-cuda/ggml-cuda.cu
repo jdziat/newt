@@ -4295,6 +4295,17 @@ static void ggml_cuda_graph_demote_to_eager(ggml_backend_cuda_context * cuda_ctx
 // normalised rows directly into the gathered destination buffer (V KV
 // cache store in Gemma-family models).  Mirrors ggml_cuda_should_fuse_
 // rope_set_rows structurally.
+static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
 static bool ggml_cuda_should_fuse_rms_norm_set_rows(const ggml_tensor * rms_norm,
                                                     const ggml_tensor * view,
                                                     const ggml_tensor * set_rows) {
@@ -6726,7 +6737,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 q_conv_v->view_offs == 0 &&
                                 k_conv_v->view_offs == (size_t) (out_q->ne[0] * out_q->ne[1]) * sizeof(float) &&
                                 h_grp->ne[0] == out_q->ne[0] * (out_q->ne[1] + out_k->ne[1]) &&
-                                qk_tmp->ne[0] == out_k->ne[1] && qk_tmp->ne[1] == 1;
+                                qk_tmp->ne[0] == out_k->ne[1] && qk_tmp->ne[1] == 1 &&
+                                !ggml_cuda_tensors_overlap(out_q, q_proj) &&
+                                !ggml_cuda_tensors_overlap(out_q, k_proj) &&
+                                !ggml_cuda_tensors_overlap(out_q, h_grp) &&
+                                !ggml_cuda_tensors_overlap(out_k, q_proj) &&
+                                !ggml_cuda_tensors_overlap(out_k, k_proj) &&
+                                !ggml_cuda_tensors_overlap(out_k, h_grp) &&
+                                !ggml_cuda_tensors_overlap(out_q, out_k);
                             if (!ok) {
                                 return false;
                             }
@@ -6867,7 +6885,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 (!grp_bias || (grp_bias->type == GGML_TYPE_F32 && ggml_is_contiguous(grp_bias) &&
                                                grp_bias->ne[0] == dst_n->ne[0] && grp_bias->ne[1] == 1)) &&
                                 !(w_dw->buffer  && ggml_backend_buft_is_cuda_split(w_dw->buffer->buft)) &&
-                                !(w_grp->buffer && ggml_backend_buft_is_cuda_split(w_grp->buffer->buft));
+                                !(w_grp->buffer && ggml_backend_buft_is_cuda_split(w_grp->buffer->buft)) &&
+                                !ggml_cuda_tensors_overlap(dst_n, pad_in);
                             if (!ok) {
                                 return false;
                             }
@@ -6941,7 +6960,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 dst_n->ne[0] == h_dw->ne[0] && dst_n->ne[1] == sl0->ne[2] * h_dw->ne[2] &&
                                 (!bias || (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
                                            bias->ne[0] == dst_n->ne[0] && bias->ne[1] == 1 && bias->ne[2] == 1)) &&
-                                !(w_grp->buffer && ggml_backend_buft_is_cuda_split(w_grp->buffer->buft));
+                                !(w_grp->buffer && ggml_backend_buft_is_cuda_split(w_grp->buffer->buft)) &&
+                                !ggml_cuda_tensors_overlap(dst_n, h_dw);
                             if (ok) {
                                 ggml_cuda_op_zaya_cca_conv_grp(
                                     *cuda_ctx, h_dw, w_grp, bias, w_grp->ne[0], w_grp->ne[2], sl0->ne[2], dst_n);
@@ -6999,7 +7019,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 dst_n->ne[0] == h_dw->ne[0] && dst_n->ne[1] == h_dw->ne[2] &&
                                 (!bias || (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
                                            bias->ne[0] == dst_n->ne[0] && bias->ne[1] == 1 && bias->ne[2] == 1)) &&
-                                !(w_grp->buffer && ggml_backend_buft_is_cuda_split(w_grp->buffer->buft));
+                                !(w_grp->buffer && ggml_backend_buft_is_cuda_split(w_grp->buffer->buft)) &&
+                                !ggml_cuda_tensors_overlap(dst_n, h_dw);
                             if (ok) {
                                 ggml_cuda_op_zaya_cca_conv_grp(
                                     *cuda_ctx, h_dw, w_grp, bias, w_grp->ne[0], w_grp->ne[2], 1, dst_n);
@@ -7115,7 +7136,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                     if (prev_h && prev_h->type == GGML_TYPE_F32 && ggml_is_contiguous(prev_h) &&
                                         eda_sc && eda_sc->type == GGML_TYPE_F32 && ggml_is_contiguous(eda_sc) &&
                                         (eda_sc->ne[0] == out->ne[0] || eda_sc->ne[0] == 1) &&
-                                        eda_sc->ne[1] == 1 && eda_sc->ne[2] == 1 && eda_sc->ne[3] == 1) {
+                                        eda_sc->ne[1] == 1 && eda_sc->ne[2] == 1 && eda_sc->ne[3] == 1 &&
+                                        !ggml_cuda_tensors_overlap(out, mm->src[1]) &&
+                                        (out->data == prev_h->data || !ggml_cuda_tensors_overlap(out, prev_h))) {
                                         ggml_cuda_op_zaya_router_down(*cuda_ctx, mm->src[0], mm->src[1], bias, prev_h, eda_sc, out);
                                         i += 3;
                                         fused_router_down = true;
@@ -7137,7 +7160,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 ggml_tensor       * out  = cgraph->nodes[i + 1];
                                 const ggml_tensor * bias = nullptr;
                                 if (out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) &&
-                                    is_zaya_down_mm(mm, out, bias)) {
+                                    is_zaya_down_mm(mm, out, bias) &&
+                                    !ggml_cuda_tensors_overlap(out, mm->src[1])) {
                                     ggml_cuda_op_zaya_router_down(*cuda_ctx, mm->src[0], mm->src[1], bias, nullptr, nullptr, out);
                                     i += 1;
                                     continue;
@@ -7354,7 +7378,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                     !(out_w->buffer && ggml_backend_buft_is_cuda_split(out_w->buffer->buft)) &&
                                     ((((uintptr_t) fc1->data)   & 15) == 0) &&
                                     ((((uintptr_t) fc2->data)   & 15) == 0) &&
-                                    ((((uintptr_t) out_w->data) & 15) == 0);
+                                    ((((uintptr_t) out_w->data) & 15) == 0) &&
+                                    !ggml_cuda_tensors_overlap(out_w_t, x) &&
+                                    !ggml_cuda_tensors_overlap(out_i_t, x) &&
+                                    !ggml_cuda_tensors_overlap(out_w_t, out_i_t);
                                 if (ok) {
                                     float eps = 0.0f;
                                     memcpy(&eps, n_rms->op_params, sizeof(float));
@@ -7420,7 +7447,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 !(out_w->buffer && ggml_backend_buft_is_cuda_split(out_w->buffer->buft)) &&
                                 ((((uintptr_t) fc1->data)   & 15) == 0) &&
                                 ((((uintptr_t) fc2->data)   & 15) == 0) &&
-                                ((((uintptr_t) out_w->data) & 15) == 0);
+                                ((((uintptr_t) out_w->data) & 15) == 0) &&
+                                !ggml_cuda_tensors_overlap(n_out, x);
                             if (ok) {
                                 float eps = 0.0f;
                                 memcpy(&eps, n_rms->op_params, sizeof(float));

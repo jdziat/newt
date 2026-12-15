@@ -5867,6 +5867,17 @@ bool ggml_cuda_qtip_mul_mat_id_supported(const ggml_tensor * op) {
            ggml_is_contiguous_rows(packed_bits) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous_rows(init_states) && ggml_is_contiguous(codebook);
 }
 
+static bool nqf_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
 bool ggml_cuda_op_qtip_mul_mat_id_fused(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor         * qtip_node,
@@ -5890,6 +5901,9 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
     const ggml_tensor * codebook    = qtip_node->src[3];
     const ggml_tensor * x           = qtip_node->src[4];
     const ggml_tensor * ids         = qtip_node->src[5];
+    if (nqf_tensors_overlap(dst, x) || nqf_tensors_overlap(dst, ids)) {
+        return false;
+    }
 
     int32_t params[4] = { 0, 0, 0, 0 };
     memcpy(params, qtip_node->op_params, sizeof(params));
@@ -6363,6 +6377,9 @@ bool ggml_cuda_op_qtip_mul_mat_id_gate_up_swiglu(
     if (gate_qtip->src[4] != x || gate_qtip->src[5] != ids) {
         return false;
     }
+    if (nqf_tensors_overlap(dst, x) || nqf_tensors_overlap(dst, ids)) {
+        return false;
+    }
 
     int32_t up_params[4] = { 0, 0, 0, 0 };
     int32_t gt_params[4] = { 0, 0, 0, 0 };
@@ -6591,6 +6608,11 @@ bool ggml_cuda_op_qtip_mul_mat_id_down_w_res(
     const ggml_tensor * codebook    = qtip_node->src[3];
     const ggml_tensor * x           = qtip_node->src[4];
     const ggml_tensor * ids         = qtip_node->src[5];
+    if (nqf_tensors_overlap(dst, x) || nqf_tensors_overlap(dst, ids) ||
+        nqf_tensors_overlap(dst, weights) ||
+        (dst->data != res->data && nqf_tensors_overlap(dst, res))) {
+        return false;
+    }
 
     int32_t params[4] = { 0, 0, 0, 0 };
     memcpy(params, qtip_node->op_params, sizeof(params));

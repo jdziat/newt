@@ -771,6 +771,17 @@ void ggml_cuda_op_affine_res_blend(
     CUDA_CHECK(cudaGetLastError());
 }
 
+static bool zaya_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
 // ------------------------------------------------------------------------------------------------
 // Fused ZAYA FFN RMSNorm + Router Down-Projection (2 outputs: out_norm + out_rh, bs=1):
 //   out_norm = rms_norm(x, eps) * norm_w
@@ -959,6 +970,11 @@ bool ggml_cuda_op_zaya_norm_router_down(
         return false;
     }
     if (eda_scale && (eda_scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(eda_scale))) {
+        return false;
+    }
+    if (zaya_tensors_overlap(out_norm, x) || zaya_tensors_overlap(out_rh, x) ||
+        zaya_tensors_overlap(out_norm, out_rh) || zaya_tensors_overlap(out_norm, prev_h) ||
+        (prev_h && out_rh->data != prev_h->data && zaya_tensors_overlap(out_rh, prev_h))) {
         return false;
     }
     const bool eda_scalar = (eda_scale != nullptr && eda_scale->ne[0] == 1);
@@ -1203,6 +1219,13 @@ bool ggml_cuda_op_zaya_norm_qkv_q8_0(
         !ggml_is_contiguous(out_vc) || !ggml_is_contiguous(out_vd)) {
         return false;
     }
+    if (zaya_tensors_overlap(out_q, x) || zaya_tensors_overlap(out_k, x) ||
+        zaya_tensors_overlap(out_vc, x) || zaya_tensors_overlap(out_vd, x) ||
+        zaya_tensors_overlap(out_q, out_k) || zaya_tensors_overlap(out_q, out_vc) ||
+        zaya_tensors_overlap(out_q, out_vd) || zaya_tensors_overlap(out_k, out_vc) ||
+        zaya_tensors_overlap(out_k, out_vd) || zaya_tensors_overlap(out_vc, out_vd)) {
+        return false;
+    }
     const int64_t n_q     = wq->ne[1];
     const int64_t n_k     = wk->ne[1];
     const int64_t n_vc    = wv_cur->ne[1];
@@ -1336,6 +1359,10 @@ bool ggml_cuda_op_zaya_wo_res_q8_0(
         wo->ne[2] != 1 || wo->ne[3] != 1 || attn_out->ne[0] != d_in || attn_out->ne[2] != 1 || attn_out->ne[3] != 1 ||
         res->ne[0] != d_out || res->ne[1] != n_tok || dst->ne[0] != d_out || dst->ne[1] != n_tok ||
         !ggml_is_contiguous(attn_out) || !ggml_is_contiguous(res) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (zaya_tensors_overlap(dst, attn_out) ||
+        (dst->data != res->data && zaya_tensors_overlap(dst, res))) {
         return false;
     }
     constexpr int BLOCK_THREADS  = 128;
@@ -2135,7 +2162,9 @@ static __global__ void k_zaya_cca_qk_norm_f32(
             }
         }
         __syncthreads();
-        return s_red[0];
+        const float inv = s_red[0];
+        __syncthreads();
+        return inv;
     };
 
     float k_res_sum = 0.0f;
@@ -2381,6 +2410,16 @@ bool ggml_cuda_op_zaya_cca_qk_bs1(
         out_q->ne[2] != 1 || out_k->ne[2] != 1 || n_rot <= 0 || n_rot > hd || (n_rot & 1) != 0) {
         return false;
     }
+    if (zaya_tensors_overlap(out_q, q_proj) || zaya_tensors_overlap(out_q, k_proj) ||
+        zaya_tensors_overlap(out_k, q_proj) || zaya_tensors_overlap(out_k, k_proj) ||
+        zaya_tensors_overlap(out_q, out_k) ||
+        zaya_tensors_overlap(out_q, conv_states) || zaya_tensors_overlap(out_k, conv_states) ||
+        zaya_tensors_overlap(out_q, dst_conv) || zaya_tensors_overlap(out_k, dst_conv) ||
+        zaya_tensors_overlap(dst_conv, q_proj) || zaya_tensors_overlap(dst_conv, k_proj) ||
+        zaya_tensors_overlap(out_q, inp_pos) || zaya_tensors_overlap(out_k, inp_pos) ||
+        zaya_tensors_overlap(out_q, s_copy_main) || zaya_tensors_overlap(out_k, s_copy_main)) {
+        return false;
+    }
     const int64_t n_kv_grp    = n_head_q / n_head_kv;
     const float   theta_scale = powf(freq_base, -2.0f / (float) n_rot);
 
@@ -2425,18 +2464,22 @@ static __global__ void k_zaya_cca_v_bs1_f32(
         float         * __restrict__ out_v_full,
         const int64_t                v_half) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + (int64_t) threadIdx.x;
-    if (i >= v_half) {
-        return;
+    const bool valid = (i < v_half);
+    float vp = 0.0f, vc = 0.0f, vd = 0.0f;
+    if (valid) {
+        const int32_t src_row  = s_copy_main[0];
+        const float * prev_row = (const float *) (v_states + (size_t) src_row * vs_nb1);
+        vp = prev_row[i];
+        vc = v_cur[i];
+        vd = v_del[i];
     }
-    const int32_t src_row  = s_copy_main[0];
-    const float * prev_row = (const float *) (v_states + (size_t) src_row * vs_nb1);
-    const float   vp       = prev_row[i];
-    const float   vc       = v_cur[i];
-    const float   vd       = v_del[i];
-    // Safe in-place update: thread i already read prev_row[i] before writing dst_v_state[i]
-    dst_v_state[i]         = vd;
-    out_v_full[i]          = vc;
-    out_v_full[v_half + i] = vp;
+    // Single-block barrier makes in-place aliasing of out_v_full with v_cur/v_del 100% safe.
+    __syncthreads();
+    if (valid) {
+        dst_v_state[i]         = vd;
+        out_v_full[i]          = vc;
+        out_v_full[v_half + i] = vp;
+    }
 }
 
 bool ggml_cuda_op_zaya_cca_v_bs1(
@@ -2461,6 +2504,13 @@ bool ggml_cuda_op_zaya_cca_v_bs1(
         return false;
     }
     const int threads = 256;
+    if (v_half > threads) {
+        if (zaya_tensors_overlap(out_v_full, v_cur) || zaya_tensors_overlap(out_v_full, v_del) ||
+            zaya_tensors_overlap(out_v_full, v_states) || zaya_tensors_overlap(out_v_full, dst_v_state) ||
+            zaya_tensors_overlap(dst_v_state, v_cur) || zaya_tensors_overlap(dst_v_state, v_del)) {
+            return false;
+        }
+    }
     const unsigned grid = (unsigned) ((v_half + threads - 1) / threads);
     k_zaya_cca_v_bs1_f32<<<grid, threads, 0, ctx.stream()>>>(
         (const char *) v_states->data, v_states->nb[1],

@@ -231,6 +231,10 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             }
             // Materialize h_grp before QK residual+norm so Pattern 6-QK is contiguous in cgraph->nodes.
             ggml_build_forward_expand(gf, h_grp);
+            if (!cca_bs1) {
+                // Keep qk_pad live across h_grp allocation so fused DW+Grp Conv1d never aliases its input.
+                ggml_build_forward_expand(gf, ggml_view_1d(ctx0, qk_pad, 1, 0));
+            }
 
             // Residual path + Conv Add + ZayaQKNorm (contiguous 2-output subgraph for GPU fusion):
             //   q_res = (q_proj + broadcast_kv(k_proj)) * 0.5
@@ -269,6 +273,12 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             Kcur = ggml_mul(ctx0, Kcur, qk_temp);
             ggml_build_forward_expand(gf, Qcur);
             ggml_build_forward_expand(gf, Kcur);
+            // Keep Q/K/h_grp inputs live across Qcur/Kcur allocation so fused CCA QK kernels never alias inputs.
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, q_proj, 1, 0));
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, k_proj, 1, 0));
+            if (!cca_bs1) {
+                ggml_build_forward_expand(gf, ggml_view_1d(ctx0, h_grp, 1, 0));
+            }
 
             // Delayed Value path: v_cur (current) + v_del (previous token via recurrent state s_l)
             const int64_t v_half = n_embd_v / 2;
@@ -380,6 +390,7 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
         cur = build_norm(residual, lw.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
+        ggml_tensor * ffn_par = nullptr;
         {
             // Router hidden state with cross-layer EDA skip connection
             ggml_tensor * r_h = ggml_add(ctx0, ggml_mul_mat(ctx0, zw.gate_down, cur), zw.gate_down_b);
@@ -417,6 +428,10 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             ggml_tensor * up     = build_lora_mm_id(lw.ffn_up_exps,   cur_3d, safe_idx);
             ggml_tensor * gate   = build_lora_mm_id(lw.ffn_gate_exps, cur_3d, safe_idx);
             ggml_tensor * par    = ggml_swiglu_split(ctx0, gate, up);
+            ggml_build_forward_expand(gf, par);
+            // Keep ffn_norm live across par allocation so fused GateUpSwiGLU never aliases its input.
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, cur, 1, 0));
+            ffn_par = par;
             ggml_tensor * exps   = build_lora_mm_id(lw.ffn_down_exps, par, safe_idx);
             ggml_tensor * moe_out = nullptr;
             if (n_expert_used == 1) {
@@ -443,6 +458,10 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             zw.ffn_res_r_scale, zw.ffn_res_r_bias);
         cb(inpL, "l_out", il);
         ggml_build_forward_expand(gf, inpL);
+        if (ffn_par) {
+            // Keep par live across inpL allocation so fused DownWRes never aliases its input.
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, ffn_par, 1, 0));
+        }
     }
 
     ggml_tensor * cur = inpL;
