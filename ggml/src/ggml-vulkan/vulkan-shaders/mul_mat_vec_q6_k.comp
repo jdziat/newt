@@ -6,26 +6,21 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
-
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
-uint csel = 0;
 
-void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint ix, const uint ql_offset, const uint qh_offset, const uint s_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const bool all_threads) {
+void calc_superblock(const uint a_offset, const uint b_offset, const uint s_offset, const uint ql_offset, const uint qh_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + y_offset;
+
+    vec4 by0_0, by32_0, by64_0, by96_0;
+    if (NUM_COLS == 1) {
+        by0_0  = vec4(data_b_v4[(BOFF(0) + b_offset + y_idx) / 4     ]);
+        by32_0 = vec4(data_b_v4[(BOFF(0) + b_offset + y_idx) / 4 +  8]);
+        by64_0 = vec4(data_b_v4[(BOFF(0) + b_offset + y_idx) / 4 + 16]);
+        by96_0 = vec4(data_b_v4[(BOFF(0) + b_offset + y_idx) / 4 + 24]);
+    }
 
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib0 = a_offset + (first_row+n)*num_blocks_per_row;
-        csel ^= 1;
-
-        if (!all_threads) { // when we don't have enough blocks to use all threads
-            if (i < num_blocks_per_row)
-                sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
-            barrier();
-
-            if (i >= num_blocks_per_row)
-                continue;
-        }
 
         const uint32_t ql0_u32 =  uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2]) | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 1]) << 16);
         const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 16]) | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 17]) << 16);
@@ -51,27 +46,31 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         const vec4 q2 = vec4(unpack8(q2_u32)) - 32;
         const vec4 q3 = vec4(unpack8(q3_u32)) - 32;
 
-        if (all_threads) {
-            sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
-            barrier();
-        }
-
+        const FLOAT_TYPE sc0 = FLOAT_TYPE(data_a[ib0 + i].scales[s_offset    ]);
+        const FLOAT_TYPE sc2 = FLOAT_TYPE(data_a[ib0 + i].scales[s_offset + 2]);
+        const FLOAT_TYPE sc4 = FLOAT_TYPE(data_a[ib0 + i].scales[s_offset + 4]);
+        const FLOAT_TYPE sc6 = FLOAT_TYPE(data_a[ib0 + i].scales[s_offset + 6]);
         const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib0 + i].d);
 
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            vec4 by0  = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4     ]);
-            vec4 by32 = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4 +  8]);
-            vec4 by64 = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4 + 16]);
-            vec4 by96 = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4 + 24]);
+        if (NUM_COLS == 1) {
+            const FLOAT_TYPE s0 = dot(by0_0,  q0);
+            const FLOAT_TYPE s1 = dot(by32_0, q1);
+            const FLOAT_TYPE s2 = dot(by64_0, q2);
+            const FLOAT_TYPE s3 = dot(by96_0, q3);
+            temp[0][n] = fma(fma(s0, sc0, fma(s1, sc2, fma(s2, sc4, s3 * sc6))), d, temp[0][n]);
+        } else {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                vec4 by0  = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4     ]);
+                vec4 by32 = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4 +  8]);
+                vec4 by64 = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4 + 16]);
+                vec4 by96 = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4 + 24]);
 
-            FLOAT_TYPE sum[4] = {0, 0, 0, 0};
-            [[unroll]] for (uint l = 0; l < 4; ++l) {
-                sum[0] = fma(FLOAT_TYPE(by0[l]), q0[l], sum[0]);
-                sum[1] = fma(FLOAT_TYPE(by32[l]), q1[l], sum[1]);
-                sum[2] = fma(FLOAT_TYPE(by64[l]), q2[l], sum[2]);
-                sum[3] = fma(FLOAT_TYPE(by96[l]), q3[l], sum[3]);
+                const FLOAT_TYPE s0 = dot(by0,  q0);
+                const FLOAT_TYPE s1 = dot(by32, q1);
+                const FLOAT_TYPE s2 = dot(by64, q2);
+                const FLOAT_TYPE s3 = dot(by96, q3);
+                temp[j][n] = fma(fma(s0, sc0, fma(s1, sc2, fma(s2, sc4, s3 * sc6))), d, temp[j][n]);
             }
-            temp[j][n] = fma(fma(sum[0], sccache[csel][ix][s_offset], fma(sum[1], sccache[csel][ix][s_offset + 2], fma(sum[2], sccache[csel][ix][s_offset + 4], sum[3] * sccache[csel][ix][s_offset + 6]))), d, temp[j][n]);
         }
     }
 }
@@ -106,12 +105,8 @@ void compute_outputs(const uint first_row, const uint num_rows) {
         }
     }
 
-    const uint nbr_par_th = num_blocks_per_row%it_size;
-    const uint nbr_all_th = num_blocks_per_row - nbr_par_th;
-    uint i0 = 0;
-    [[unroll]] for (; i0 < nbr_all_th; i0 += it_size)
-        calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, true);
-    calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, false);
+    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
+        calc_superblock(a_offset, b_offset, s_offset, ql_offset, qh_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }

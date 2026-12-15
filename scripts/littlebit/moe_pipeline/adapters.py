@@ -771,6 +771,9 @@ class Inkling2LoopAdapter(MoEModelAdapter):
         self.prefix_base = "model.language_model" if (hasattr(model, "model") and hasattr(model.model, "language_model")) else "model"
         for layer in lm.layers:
             layer.mlp.experts = None
+        # Prevent transformers>=5.x from calling HuggingFace Hub for remote kernels on model.train()/eval()
+        if hasattr(model, "use_kernels"):
+            model.use_kernels = False
         gc.collect()
         log(f"[inkling2_loop] Loaded non-expert backbone in {time.perf_counter() - t0:.1f}s (0 missing non-expert keys)")
         return model

@@ -103,11 +103,13 @@ struct ggml_metal_library {
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
 
     NSLock * lock;
+    bool has_tensor;
 };
 
 ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     id<MTLLibrary> library = nil;
     id<MTLDevice> device = ggml_metal_device_get_obj(dev);
+    bool compiled_with_tensor = false;
 
     // load library
     //
@@ -221,6 +223,7 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
 
                 if (ggml_metal_device_get_props(dev)->has_tensor) {
                     [prep setObject:@"1" forKey:@"GGML_METAL_HAS_TENSOR"];
+                    compiled_with_tensor = true;
                 }
 
 #if GGML_METAL_EMBED_LIBRARY
@@ -251,14 +254,27 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
         GGML_LOG_INFO("%s: loaded in %.3f sec\n", __func__, (ggml_time_us() - t_start) / 1e6);
     }
 
+    if (!compiled_with_tensor && library != nil) {
+        id<MTLFunction> probe = [library newFunctionWithName:@"kernel_mul_mm_nax_f16_q4_K"];
+        if (probe != nil) {
+            compiled_with_tensor = true;
+            [probe release];
+        }
+    }
+
     ggml_metal_library_t res = calloc(1, sizeof(struct ggml_metal_library));
 
-    res->obj       = library;
-    res->device    = device;
-    res->pipelines = ggml_metal_pipelines_init();
-    res->lock      = [NSLock new];
+    res->obj        = library;
+    res->device     = device;
+    res->pipelines  = ggml_metal_pipelines_init();
+    res->lock       = [NSLock new];
+    res->has_tensor = compiled_with_tensor;
 
     return res;
+}
+
+bool ggml_metal_library_has_tensor(ggml_metal_library_t lib) {
+    return lib != NULL && lib->has_tensor;
 }
 
 ggml_metal_library_t ggml_metal_library_init_from_source(ggml_metal_device_t dev, const char * source, bool verbose) {
@@ -320,10 +336,17 @@ ggml_metal_library_t ggml_metal_library_init_from_source(ggml_metal_device_t dev
         return NULL;
     }
 
-    res->obj       = library;
-    res->device    = device;
-    res->pipelines = ggml_metal_pipelines_init();
-    res->lock      = [NSLock new];
+    res->obj        = library;
+    res->device     = device;
+    res->pipelines  = ggml_metal_pipelines_init();
+    res->lock       = [NSLock new];
+    {
+        id<MTLFunction> probe = [library newFunctionWithName:@"kernel_mul_mm_nax_f16_q4_K"];
+        if (probe != nil) {
+            res->has_tensor = true;
+            [probe release];
+        }
+    }
 
     return res;
 }
@@ -527,6 +550,13 @@ struct ggml_metal_device {
     ggml_metal_library_t library;
 
     struct ggml_metal_device_props props;
+
+    ggml_metal_buffer_t   f16_scratch[3];
+    size_t                f16_scratch_size[3];
+    ggml_metal_buffer_t * f16_scratch_retired;
+    int                   f16_scratch_n_retired;
+    int                   f16_scratch_cap_retired;
+    NSLock *              f16_scratch_lock;
 };
 
 //
@@ -687,7 +717,7 @@ ggml_metal_device_t ggml_metal_device_init(void) {
                     "    auto tB = B.slice((int)tgid.x, 0); \n"
                     " \n"
                     "    matmul2d< \n"
-                    "        matmul2d_descriptor(8, 8, dynamic_extent), \n"
+                    "        matmul2d_descriptor(16, 16, dynamic_extent), \n"
                     "        execution_simdgroups<4>> mm; \n"
                     " \n"
                     "    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \n"
@@ -696,7 +726,7 @@ ggml_metal_device_t ggml_metal_device_init(void) {
                     "    auto sB = tB.slice(0, 0); \n"
                     "    mm.run(sB, sA, cT); \n"
                     " \n"
-                    "    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(4, 4)); \n"
+                    "    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(16, 16)); \n"
                     " \n"
                     "    cT.store(tC); \n"
                     "}";
@@ -737,7 +767,7 @@ ggml_metal_device_t ggml_metal_device_init(void) {
                     "    auto tB = B.slice((int)tgid.x, 0); \n"
                     " \n"
                     "    matmul2d< \n"
-                    "        matmul2d_descriptor(8, 8, dynamic_extent), \n"
+                    "        matmul2d_descriptor(16, 16, dynamic_extent), \n"
                     "        execution_simdgroups<4>> mm; \n"
                     " \n"
                     "    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \n"
@@ -746,7 +776,7 @@ ggml_metal_device_t ggml_metal_device_init(void) {
                     "    auto sB = tB.slice(0, 0); \n"
                     "    mm.run(sB, sA, cT); \n"
                     " \n"
-                    "    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(4, 4)); \n"
+                    "    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(16, 16)); \n"
                     " \n"
                     "    cT.store(tC); \n"
                     "}";
@@ -854,11 +884,40 @@ ggml_metal_device_t ggml_metal_device_init(void) {
         }
     }
 
+    for (int i = 0; i < 3; ++i) {
+        dev->f16_scratch[i]      = NULL;
+        dev->f16_scratch_size[i] = 0;
+    }
+    dev->f16_scratch_n_retired = 0;
+    dev->f16_scratch_lock      = [[NSLock alloc] init];
+
     return dev;
 }
 
 void ggml_metal_device_free(ggml_metal_device_t dev) {
     assert(dev != NULL);
+
+    for (int i = 0; i < 3; ++i) {
+        if (dev->f16_scratch[i] != NULL) {
+            ggml_metal_buffer_free(dev->f16_scratch[i]);
+            dev->f16_scratch[i] = NULL;
+            dev->f16_scratch_size[i] = 0;
+        }
+    }
+    for (int i = 0; i < dev->f16_scratch_n_retired; ++i) {
+        if (dev->f16_scratch_retired[i] != NULL) {
+            ggml_metal_buffer_free(dev->f16_scratch_retired[i]);
+            dev->f16_scratch_retired[i] = NULL;
+        }
+    }
+    free(dev->f16_scratch_retired);
+    dev->f16_scratch_retired     = NULL;
+    dev->f16_scratch_n_retired   = 0;
+    dev->f16_scratch_cap_retired = 0;
+    if (dev->f16_scratch_lock != nil) {
+        [dev->f16_scratch_lock release];
+        dev->f16_scratch_lock = nil;
+    }
 
     ggml_metal_rsets_free(dev->rsets);
 
@@ -992,6 +1051,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_GLU_OP_GEGLU:
                 case GGML_GLU_OP_SWIGLU:
                 case GGML_GLU_OP_SWIGLU_OAI:
+                case GGML_GLU_OP_SWIGLU_LIMIT:
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                     return ggml_is_contiguous_1(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
@@ -1099,8 +1159,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_RWKV_WKV7:
             return true;
         case GGML_OP_SOLVE_TRI:
-        case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+            return has_simdgroup_reduction;
+        case GGML_OP_MUL_MAT:
+            // Metal MUL_MAT kernels assume contiguous inner dim (nb00 == type_size)
+            if (ggml_is_transposed(op->src[0])) {
+                return false;
+            }
             return has_simdgroup_reduction;
         case GGML_OP_CPY:
         case GGML_OP_DUP:
@@ -1564,6 +1629,104 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                    x->type == GGML_TYPE_F32 && x->ne[0] == d_in && x->ne[1] > 0 && x->ne[2] == op->ne[2] && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
                    ids->type == GGML_TYPE_I32 && ids->ne[0] == op->ne[1] && ids->ne[1] == op->ne[2] && ids->ne[0] % x->ne[1] == 0 &&
                    ggml_is_contiguous_rows(packed_bits) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous_rows(init_states) && ggml_is_contiguous(codebook);
+        }
+        case GGML_OP_MHC_PRE: {
+            if (!has_simdgroup_reduction) return false;
+            const struct ggml_tensor * x = op->src[0];
+            return x && op->src[1] && op->src[2] && op->src[3] &&
+                   x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(x) && x->ne[1] > 0 && x->ne[1] <= 8 && ggml_is_contiguous(op) &&
+                   op->src[1]->nb[0] == sizeof(float) && op->src[1]->nb[1] % sizeof(float) == 0 && op->src[1]->nb[2] % sizeof(float) == 0 &&
+                   ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op->src[3]) && x->ne[2] <= INT32_MAX;
+        }
+        case GGML_OP_MHC_POST: {
+            const struct ggml_tensor * x = op->src[0];
+            return x && op->src[1] && op->src[2] &&
+                   x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(x) && x->ne[1] > 0 && x->ne[1] <= 8 && ggml_is_contiguous(op) &&
+                   op->src[1]->nb[0] == sizeof(float) && op->src[1]->nb[1] % sizeof(float) == 0 &&
+                   ggml_is_contiguous(op->src[2]) && x->ne[2] <= INT32_MAX;
+        }
+        case GGML_OP_DSA_IDX_REDUCE: {
+            const struct ggml_tensor * s = op->src[0];
+            const struct ggml_tensor * w = op->src[1];
+            return s && w &&
+                   s->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(s) && ggml_is_contiguous(w) && ggml_is_contiguous(op) &&
+                   s->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                   w->ne[0] == s->ne[1] && w->ne[1] == s->ne[2] &&
+                   s->ne[0] <= UINT32_MAX && s->ne[2] <= INT32_MAX;
+        }
+        case GGML_OP_KDA_STEP: {
+            const struct ggml_tensor * s = op->src[0];
+            return s && s->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   s->ne[0] > 0 && s->ne[0] <= 256 && s->ne[1] > 0 && s->ne[1] <= 256 &&
+                   s->ne[2] <= 16383 && s->ne[3] <= 65535;
+        }
+        case GGML_OP_KDA_CONV: {
+            return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[1] <= 65535;
+        }
+        case GGML_OP_DSA_ATTN: {
+            const struct ggml_tensor * qa  = op->src[0];
+            const struct ggml_tensor * ckv = op->src[1];
+            const struct ggml_tensor * idx = op->src[2];
+            if (!(qa && ckv && idx)) return false;
+            if (op->type != GGML_TYPE_F32 || qa->type != GGML_TYPE_F32 || idx->type != GGML_TYPE_I32 ||
+                (ckv->type != GGML_TYPE_F32 && ckv->type != GGML_TYPE_F16)) {
+                return false;
+            }
+            const size_t ck_align = ckv->type == GGML_TYPE_F16 ? 8 : 16;
+            return qa->ne[0] > 0 && qa->ne[0] <= 512 && (qa->ne[0] % 4 == 0) &&
+                   qa->nb[0] == sizeof(float) && qa->nb[1] % 16 == 0 && qa->nb[2] % 16 == 0 && qa->view_offs % 16 == 0 &&
+                   ckv->nb[0] == ggml_type_size(ckv->type) && ckv->nb[1] % ck_align == 0 && ckv->view_offs % ck_align == 0 &&
+                   idx->nb[0] == sizeof(int32_t) && idx->nb[1] % sizeof(int32_t) == 0 && idx->view_offs % sizeof(int32_t) == 0 &&
+                   op->nb[0] == sizeof(float) && op->nb[1] % 16 == 0 && op->nb[2] % 16 == 0 && op->view_offs % 16 == 0 &&
+                   qa->ne[2] <= INT32_MAX && ckv->ne[1] <= INT32_MAX && idx->ne[0] <= INT32_MAX;
+        }
+        case GGML_OP_DSV4_ACTQ: {
+            if (!has_simdgroup_reduction) return false;
+            const struct ggml_tensor * a = op->src[0];
+            const int32_t block = ggml_get_op_params_i32(op, 1);
+            return a && a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   a->nb[0] == sizeof(float) && ggml_is_contiguous(op) &&
+                   a->nb[1] % sizeof(float) == 0 && a->nb[2] % sizeof(float) == 0 && a->nb[3] % sizeof(float) == 0 &&
+                   block > 0 && a->ne[0] % block == 0;
+        }
+        case GGML_OP_DSV4_MOE_WSUM: {
+            return op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op) &&
+                   op->src[0]->ne[2] <= INT32_MAX;
+        }
+        case GGML_OP_DSV4_IDX_SCORE: {
+            const struct ggml_tensor * k  = op->src[0];
+            const struct ggml_tensor * q  = op->src[1];
+            const struct ggml_tensor * w  = op->src[2];
+            const struct ggml_tensor * m  = op->src[3];
+            const struct ggml_tensor * sl = op->src[4];
+            if (!(k && q && w && m)) return false;
+            if (sl != NULL) {
+                if (sl->type != GGML_TYPE_I32 || !ggml_is_contiguous(sl) || ggml_nelements(sl) != q->ne[3] || k->nb[2] % sizeof(float) != 0) {
+                    return false;
+                }
+            } else if (q->ne[3] != 1) {
+                return false;
+            }
+            const int64_t T = q->ne[2] * q->ne[3];
+            return k->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && m->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 && k->nb[0] == sizeof(float) && k->nb[1] % sizeof(float) == 0 &&
+                   ggml_is_contiguous(q) && ggml_is_contiguous(w) && ggml_is_contiguous(m) && ggml_is_contiguous(op) &&
+                   T <= INT32_MAX && (k->ne[1] + 63) / 64 <= INT32_MAX;
+        }
+        case GGML_OP_DSV4_TOPK: {
+            const struct ggml_tensor * a = op->src[0];
+            return a && a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+                   a->nb[0] == sizeof(float) && a->nb[1] % sizeof(float) == 0 &&
+                   ggml_is_contiguous(op) && op->ne[0] > 0 && op->ne[0] <= 2048 &&
+                   a->ne[0] <= INT32_MAX && a->ne[1] <= INT32_MAX;
         }
         default:
             return false;
@@ -2066,6 +2229,54 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
     }
 
     GGML_LOG_ERROR("%s: error: tensor '%s' buffer is nil\n", __func__, t->name);
+
+    return res;
+}
+
+struct ggml_metal_buffer_id ggml_metal_device_get_f16_scratch(ggml_metal_device_t dev, int slot, size_t size) {
+    struct ggml_metal_buffer_id res = { nil, 0 };
+    if (!dev || slot < 0 || slot >= 3 || size == 0) {
+        return res;
+    }
+
+    [dev->f16_scratch_lock lock];
+    if (dev->f16_scratch[slot] == NULL || dev->f16_scratch_size[slot] < size) {
+        const size_t min_alloc = (slot == 2) ? (64u * 1024u) : (32u * 1024u * 1024u);
+        const size_t gran      = (slot == 2) ? (64u * 1024u) : (8u * 1024u * 1024u);
+        size_t alloc_size = size < min_alloc ? min_alloc : size;
+        alloc_size = ((alloc_size + gran - 1u) / gran) * gran;
+        ggml_metal_buffer_t new_buf = ggml_metal_buffer_init(dev, alloc_size, false);
+        if (new_buf != NULL) {
+            if (dev->f16_scratch[slot] != NULL) {
+                if (dev->f16_scratch_n_retired >= dev->f16_scratch_cap_retired) {
+                    const int new_cap = dev->f16_scratch_cap_retired > 0 ? dev->f16_scratch_cap_retired * 2 : 16;
+                    ggml_metal_buffer_t * grown = (ggml_metal_buffer_t *) realloc(
+                        dev->f16_scratch_retired, (size_t) new_cap * sizeof(ggml_metal_buffer_t));
+                    if (grown != NULL) {
+                        dev->f16_scratch_retired     = grown;
+                        dev->f16_scratch_cap_retired = new_cap;
+                    }
+                }
+                if (dev->f16_scratch_n_retired < dev->f16_scratch_cap_retired) {
+                    dev->f16_scratch_retired[dev->f16_scratch_n_retired++] = dev->f16_scratch[slot];
+                } else {
+                    // Allocation of retired pointer array failed; do not replace active buffer
+                    // while in-flight unretained command buffers may still reference it.
+                    ggml_metal_buffer_free(new_buf);
+                    new_buf = NULL;
+                }
+            }
+            if (new_buf != NULL) {
+                dev->f16_scratch[slot] = new_buf;
+                dev->f16_scratch_size[slot] = alloc_size;
+            }
+        }
+    }
+    if (dev->f16_scratch[slot] != NULL && dev->f16_scratch_size[slot] >= size) {
+        res.metal = dev->f16_scratch[slot]->buffers[0].metal;
+        res.offs  = 0;
+    }
+    [dev->f16_scratch_lock unlock];
 
     return res;
 }

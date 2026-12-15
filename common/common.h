@@ -180,6 +180,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DFLASH,        // DFlash block diffusion speculative decoding
     COMMON_SPECULATIVE_TYPE_DEAGLE,        // DEagle hybrid (EAGLE3 features + DFlash block decoder)
     COMMON_SPECULATIVE_TYPE_DSPARK,        // DeepSeek V4 Flash DSpark module (stages in the main GGUF), greedy Markov-chain block draft
+    COMMON_SPECULATIVE_TYPE_ZAYA_DIFF,     // ZAYA1.5 built-in diffusion + Markov draft heads (diff_output, diff_markov_w1/w2)
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 

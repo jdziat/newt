@@ -676,6 +676,9 @@ private:
     std::pair<ggml_tensor *, ggml_tensor *> build_delta_net_autoregressive(ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
             ggml_tensor * g, ggml_tensor * beta, ggml_tensor * state, int il);
 
+    ggml_tensor * hc_mean_w_cache = nullptr;
+    int64_t       hc_mean_w_nt    = 0;
+
     const llama_model & model;
     // the QSA block inputs depend only on the ubatch and the cache layout, so the 12 QSA layers share one set
     struct llm_graph_input_q4x_qsa * qsa_inp = nullptr;

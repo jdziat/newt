@@ -355,6 +355,7 @@ public:
         for (const auto & b : backends) { if (ggml_backend_get_device(b.get()) == dev) { return b.get(); } }
         return nullptr;
     }
+    ggml_backend_t get_backend_cpu() const { return backend_cpu; }
     const auto & loras_list() const { return loras; }
 
 private:

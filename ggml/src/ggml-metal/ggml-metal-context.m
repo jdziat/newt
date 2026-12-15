@@ -357,8 +357,10 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 }
 
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
-    // number of nodes encoded by the main thread (empirically determined)
-    const int n_main = MAX(64, 0.1*gf->n_nodes);
+    // number of nodes encoded by the main thread to overlap GPU startup with
+    // async encoding of remaining command buffers (32 nodes ~= 1 transformer layer,
+    // cutting first-CB CPU launch latency while still hiding async encode time)
+    const int n_main = MAX(32, (int)(0.035*gf->n_nodes));
 
     // number of threads in addition to the main thread
     const int n_cb = ctx->n_cb;

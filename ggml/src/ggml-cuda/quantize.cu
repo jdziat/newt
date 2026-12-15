@@ -55,6 +55,56 @@ static __global__ void quantize_q8_1(
     y[ib].ds = make_half2(d, sum);
 }
 
+// Vectorized float4 -> char4 Q8_1 quantization: 8 threads per 32-element block_q8_1 (4x fewer threads,
+// 128-bit coalesced float4 loads, 32-bit char4 stores, 3-step warp shuffle instead of 5-step).
+__launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
+static __global__ void quantize_q8_1_vec4(
+        const float * __restrict__ x, void * __restrict__ vy,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.x + threadIdx.x) * 4;
+    if (i0 >= ne0) {
+        return;
+    }
+
+    const int64_t i3 = fastdiv(blockIdx.z, ne2);
+    const int64_t i2 = blockIdx.z - i3 * ne2.z;
+    const int64_t i1 = blockIdx.y;
+
+    const int64_t i_cont = ((i3 * ne2.z + i2) * ne1 + i1) * ne0 + i0;
+
+    block_q8_1 * y   = (block_q8_1 *) vy;
+    const int64_t ib = i_cont / QK8_1;
+    const int     iq = (int) ((i_cont % QK8_1) >> 2); // 0..7
+
+    const float4 * x4 = (const float4 *) x;
+    const float4 xi = i0 < ne00
+        ? x4[(i3 * s03 + i2 * s02 + i1 * s01 + i0) >> 2]
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
+    float sum  = (xi.x + xi.y) + (xi.z + xi.w);
+
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+    }
+
+    const float d     = amax * (1.0f / 127.0f);
+    const float d_inv = amax == 0.0f ? 0.0f : (127.0f / amax);
+    char4 q;
+    q.x = (int8_t) roundf(xi.x * d_inv);
+    q.y = (int8_t) roundf(xi.y * d_inv);
+    q.z = (int8_t) roundf(xi.z * d_inv);
+    q.w = (int8_t) roundf(xi.w * d_inv);
+
+    ((char4 *) y[ib].qs)[iq] = q;
+    if (iq == 0) {
+        y[ib].ds = make_half2(d, sum);
+    }
+}
+
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
     if (!(amax > 0.0f)) {
         return 0;
@@ -562,6 +612,13 @@ void quantize_row_q8_1_cuda(
         const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
         quantize_q8_1_fwht<<<num_blocks, block_size, 0, stream>>>(
             x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+    } else if (ne00 % 4 == 0 && ne0 % QK8_1 == 0 && s01 % 4 == 0 && s02 % 4 == 0 && s03 % 4 == 0 &&
+               (((uintptr_t) x & 15u) == 0u)) {
+        const int64_t n4 = ne0 >> 2;
+        const int64_t block_num_x = (n4 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+        const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
+        const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+        quantize_q8_1_vec4<<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
     } else {
         const int64_t block_num_x = (ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
         const dim3 num_blocks(block_num_x, ne1, ne2*ne3);

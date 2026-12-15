@@ -747,6 +747,18 @@ static void test_literals(testing & t) {
         "42"
     );
 
+    test_template(t, "integer|int",
+        "{{ 42 | int }}",
+        json::object(),
+        "42"
+    );
+
+    test_template(t, "integer|int with default",
+        "{{ 42 | int(0) }}",
+        json::object(),
+        "42"
+    );
+
     test_template(t, "integer|float",
         "{{ 42 | float }}",
         json::object(),
@@ -769,6 +781,18 @@ static void test_literals(testing & t) {
         "{{ 3.14 | int }}",
         json::object(),
         "3"
+    );
+
+    test_template(t, "float|float",
+        "{{ 3.14 | float }}",
+        json::object(),
+        "3.14"
+    );
+
+    test_template(t, "float|float with default",
+        "{{ 3.14 | float(0.0) }}",
+        json::object(),
+        "3.14"
     );
 
     test_template(t, "float|tojson",

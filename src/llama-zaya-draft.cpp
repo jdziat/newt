@@ -1,0 +1,384 @@
+#include "llama.h"
+#include "llama-context.h"
+#include "llama-impl.h"
+#include "llama-model.h"
+
+#include "ggml-backend.h"
+#include "ggml.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+// Native ZAYA1.5 Diffusion + Rank-R Markov Draft Head runtime.
+//
+// Exact PyTorch forward (ZayaDiffusionDraftHeads):
+//   base[v, i] = (h_i @ diff_output^T)[v]                     (diff_output: [n_embd, n_vocab])
+//   e[r]       = diff_markov_w1[r, prev_id]                   (diff_markov_w1: [mr, n_vocab])
+//   bias[v]    = sum_r e[r] * diff_markov_w2[v, r]            (diff_markov_w2: [n_vocab, mr])
+//   logits[v]  = base[v, i] + bias[v]
+//
+// To avoid transposing w2 on every token and to support any GGUF quantization of w2,
+// w2 is transposed once at init into a persistent [mr, n_vocab] F16 tensor on the same
+// backend device as diff_output. Both diff_output and diff_markov_w1 are reused in-place
+// from the loaded llama_model (zero weight duplication).
+
+struct llama_zaya_draft {
+    const llama_model * model = nullptr;
+
+    ggml_backend_t            backend_main = nullptr; // non-owning (owned by ctx_tgt)
+    ggml_backend_t            backend_cpu  = nullptr; // non-owning (owned by ctx_tgt)
+    ggml_backend_sched_t      sched        = nullptr;
+
+    // Optional pre-transposed w2_T [mr, n_vocab] F16 for fast ggml_mul_mat(w2_T, e)
+    ggml_context *            ctx_w2       = nullptr;
+    ggml_backend_buffer_t     buf_w2       = nullptr;
+    ggml_tensor *             w2_t         = nullptr;
+
+    // Persistent base-logits buffer [n_vocab, max_n_hidden] on backend_main
+    ggml_context *            ctx_base     = nullptr;
+    ggml_backend_buffer_t     buf_base     = nullptr;
+    ggml_tensor *             base_buf     = nullptr;
+    int32_t                   max_n_hidden = 0;
+
+    int64_t                   n_embd       = 0;
+    int64_t                   n_vocab      = 0;
+    int64_t                   markov_rank  = 0;
+    uint32_t                  block_size   = 16;
+    int32_t                   mask_token   = 4;
+
+    std::vector<float>        logits_host;
+
+    ~llama_zaya_draft() {
+        if (sched) {
+            ggml_backend_sched_free(sched);
+        }
+        if (buf_base) {
+            ggml_backend_buffer_free(buf_base);
+        }
+        if (ctx_base) {
+            ggml_free(ctx_base);
+        }
+        if (buf_w2) {
+            ggml_backend_buffer_free(buf_w2);
+        }
+        if (ctx_w2) {
+            ggml_free(ctx_w2);
+        }
+    }
+};
+
+static bool zaya_draft_ensure_base_buf(llama_zaya_draft * d, int32_t n_hidden) {
+    if (d->base_buf && d->max_n_hidden >= n_hidden) {
+        return true;
+    }
+    if (d->buf_base) {
+        ggml_backend_buffer_free(d->buf_base);
+        d->buf_base = nullptr;
+    }
+    if (d->ctx_base) {
+        ggml_free(d->ctx_base);
+        d->ctx_base = nullptr;
+    }
+    const size_t ctx_size = ggml_tensor_overhead() * 4;
+    ggml_init_params ip{ ctx_size, nullptr, true };
+    d->ctx_base = ggml_init(ip);
+    if (!d->ctx_base) {
+        return false;
+    }
+    d->base_buf = ggml_new_tensor_2d(d->ctx_base, GGML_TYPE_F32, d->n_vocab, n_hidden);
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(d->backend_main);
+    d->buf_base = ggml_backend_alloc_ctx_tensors_from_buft(d->ctx_base, buft);
+    if (!d->buf_base) {
+        ggml_free(d->ctx_base);
+        d->ctx_base = nullptr;
+        d->base_buf = nullptr;
+        return false;
+    }
+    d->max_n_hidden = n_hidden;
+    return true;
+}
+
+static bool zaya_draft_build_w2_t(llama_zaya_draft * d) {
+    ggml_tensor * w2 = d->model->zaya_diff_markov_w2;
+    if (!w2 || !d->model->zaya_diff_markov_w1) {
+        return true; // Markov head is optional; diff_output alone still works
+    }
+    const int64_t n_vocab = w2->ne[0];
+    const int64_t mr      = w2->ne[1];
+    if (n_vocab != d->n_vocab || mr <= 0) {
+        LLAMA_LOG_WARN("%s: unexpected diff_markov_w2 shape [%lld, %lld] (expected [%lld, mr])\n",
+                __func__, (long long) n_vocab, (long long) mr, (long long) d->n_vocab);
+        return false;
+    }
+
+    const size_t ctx_size = ggml_tensor_overhead() * 4;
+    ggml_init_params ip{ ctx_size, nullptr, true };
+    d->ctx_w2 = ggml_init(ip);
+    if (!d->ctx_w2) {
+        return false;
+    }
+    d->w2_t = ggml_new_tensor_2d(d->ctx_w2, GGML_TYPE_F16, mr, n_vocab);
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(d->backend_main);
+    d->buf_w2 = ggml_backend_alloc_ctx_tensors_from_buft(d->ctx_w2, buft);
+    if (!d->buf_w2) {
+        return false;
+    }
+
+    // One-time graph: w2 [n_vocab, mr] -> F32 -> transpose [mr, n_vocab] -> F16 -> copy into w2_t
+    std::vector<uint8_t> gbuf(ggml_tensor_overhead() * 16 + ggml_graph_overhead());
+    ggml_init_params gp{ gbuf.size(), gbuf.data(), true };
+    ggml_context * gctx = ggml_init(gp);
+    ggml_cgraph * gf = ggml_new_graph(gctx);
+
+    ggml_tensor * w2_f32 = w2->type == GGML_TYPE_F32 ? w2 : ggml_cast(gctx, w2, GGML_TYPE_F32);
+    ggml_tensor * w2_tr  = ggml_cont(gctx, ggml_transpose(gctx, w2_f32));
+    ggml_tensor * cpy    = ggml_cpy(gctx, w2_tr, d->w2_t);
+    ggml_build_forward_expand(gf, cpy);
+
+    ggml_backend_sched_reset(d->sched);
+    if (!ggml_backend_sched_alloc_graph(d->sched, gf)) {
+        ggml_free(gctx);
+        return false;
+    }
+    const ggml_status st = ggml_backend_sched_graph_compute(d->sched, gf);
+    ggml_backend_sched_synchronize(d->sched);
+    ggml_free(gctx);
+    if (st != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    d->markov_rank = mr;
+    return true;
+}
+
+extern "C" {
+
+bool llama_model_has_zaya_diff_heads(const struct llama_model * model) {
+    return model != nullptr && model->arch == LLM_ARCH_ZAYA && model->zaya_diff_output != nullptr;
+}
+
+uint32_t llama_model_zaya_diff_block_size(const struct llama_model * model) {
+    if (!model) {
+        return 0;
+    }
+    return model->hparams.zaya_diff_block_size > 0 ? model->hparams.zaya_diff_block_size : 16;
+}
+
+int32_t llama_model_zaya_diff_mask_token(const struct llama_model * model) {
+    if (!model) {
+        return -1;
+    }
+    return (int32_t) model->hparams.zaya_diff_mask_token;
+}
+
+struct llama_zaya_draft * llama_zaya_draft_init(struct llama_context * ctx_tgt) {
+    if (!ctx_tgt) {
+        return nullptr;
+    }
+    const llama_model & model = ctx_tgt->get_model();
+    if (!llama_model_has_zaya_diff_heads(&model)) {
+        return nullptr;
+    }
+
+    auto d = std::make_unique<llama_zaya_draft>();
+    d->model      = &model;
+    d->n_embd     = model.zaya_diff_output->ne[0];
+    d->n_vocab    = model.zaya_diff_output->ne[1];
+    d->block_size = llama_model_zaya_diff_block_size(&model);
+    d->mask_token = llama_model_zaya_diff_mask_token(&model);
+
+    // Reuse the target context's backend where diff_output resides, with CPU fallback
+    d->backend_cpu = ctx_tgt->get_backend_cpu();
+    ggml_backend_t main_be = nullptr;
+    if (model.zaya_diff_output->buffer) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(
+                ggml_backend_buffer_get_type(model.zaya_diff_output->buffer));
+        if (dev) {
+            main_be = ctx_tgt->backend_of_device(dev);
+        }
+    }
+    if (!main_be) {
+        main_be = d->backend_cpu;
+    }
+    d->backend_main = main_be;
+
+    std::vector<ggml_backend_t> backends;
+    backends.push_back(d->backend_main);
+    if (d->backend_cpu && d->backend_cpu != d->backend_main) {
+        backends.push_back(d->backend_cpu);
+    }
+    d->sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 64, false, true);
+    if (!d->sched) {
+        return nullptr;
+    }
+
+    if (!zaya_draft_build_w2_t(d.get())) {
+        LLAMA_LOG_WARN("%s: failed to prepare diff_markov_w2 transpose; falling back to diff_output only\n", __func__);
+        if (d->buf_w2) { ggml_backend_buffer_free(d->buf_w2); d->buf_w2 = nullptr; }
+        if (d->ctx_w2) { ggml_free(d->ctx_w2); d->ctx_w2 = nullptr; }
+        d->w2_t = nullptr;
+        d->markov_rank = 0;
+    }
+
+    if (!zaya_draft_ensure_base_buf(d.get(), (int32_t) std::max<uint32_t>(1, d->block_size))) {
+        return nullptr;
+    }
+
+    LLAMA_LOG_INFO("%s: ZAYA1.5 diffusion draft heads ready (n_embd=%lld, n_vocab=%lld, markov_rank=%lld, block_size=%u, mask_token=%d, backend=%s)\n",
+            __func__, (long long) d->n_embd, (long long) d->n_vocab, (long long) d->markov_rank,
+            d->block_size, d->mask_token, ggml_backend_name(d->backend_main));
+
+    return d.release();
+}
+
+void llama_zaya_draft_free(struct llama_zaya_draft * draft) {
+    delete draft;
+}
+
+int32_t llama_zaya_draft_step(
+        struct llama_zaya_draft * draft,
+        const float                  * hidden,
+        int32_t                        n_hidden,
+        llama_token               id_last,
+        int32_t                        n_draft,
+        float                          p_min,
+        llama_token             * out_tokens) {
+    if (!draft || !hidden || !out_tokens || n_hidden <= 0 || n_draft <= 0) {
+        return 0;
+    }
+    const int64_t n_embd  = draft->n_embd;
+    const int64_t n_vocab = draft->n_vocab;
+    if (!zaya_draft_ensure_base_buf(draft, n_hidden)) {
+        return 0;
+    }
+
+    // 1. Compute base diffusion logits: base = diff_output @ hidden [n_vocab, n_hidden]
+    {
+        std::vector<uint8_t> gbuf(ggml_tensor_overhead() * 16 + ggml_graph_overhead());
+        ggml_init_params gp{ gbuf.size(), gbuf.data(), true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+
+        ggml_tensor * h_in = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_embd, n_hidden);
+        ggml_set_input(h_in);
+        ggml_tensor * base = ggml_mul_mat(gctx, draft->model->zaya_diff_output, h_in);
+        ggml_tensor * dst_view = ggml_view_2d(
+                gctx, draft->base_buf, n_vocab, n_hidden, draft->base_buf->nb[1], 0);
+        ggml_tensor * cpy = ggml_cpy(gctx, base, dst_view);
+        ggml_build_forward_expand(gf, cpy);
+
+        ggml_backend_sched_reset(draft->sched);
+        if (!ggml_backend_sched_alloc_graph(draft->sched, gf)) {
+            ggml_free(gctx);
+            return 0;
+        }
+        ggml_backend_tensor_set(h_in, hidden, 0, (size_t) n_embd * (size_t) n_hidden * sizeof(float));
+        const ggml_status st = ggml_backend_sched_graph_compute(draft->sched, gf);
+        ggml_free(gctx);
+        if (st != GGML_STATUS_SUCCESS) {
+            return 0;
+        }
+    }
+
+    // 2. Autoregressive Markov chain across draft steps i = 0 .. n_draft - 1:
+    //    logits_i = base[:, min(i, n_hidden - 1)] + w2_T @ w1[prev]
+    const bool has_markov = (draft->w2_t != nullptr && draft->model->zaya_diff_markov_w1 != nullptr);
+    const bool need_probs = (p_min > 0.0f);
+    if (need_probs && (int64_t) draft->logits_host.size() < n_vocab) {
+        draft->logits_host.resize((size_t) n_vocab);
+    }
+
+    int32_t n_out = 0;
+    int32_t prev  = std::clamp<int32_t>(id_last, 0, (int32_t) n_vocab - 1);
+
+    for (int32_t i = 0; i < n_draft; ++i) {
+        const int32_t col = std::min(i, n_hidden - 1);
+
+        std::vector<uint8_t> gbuf(ggml_tensor_overhead() * 24 + ggml_graph_overhead());
+        ggml_init_params gp{ gbuf.size(), gbuf.data(), true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+
+        ggml_tensor * base_col = ggml_view_2d(
+                gctx, draft->base_buf, n_vocab, 1, draft->base_buf->nb[1],
+                (size_t) col * draft->base_buf->nb[1]);
+
+        ggml_tensor * tok_in = nullptr;
+        ggml_tensor * logits = base_col;
+        if (has_markov) {
+            tok_in = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 1);
+            ggml_set_input(tok_in);
+            ggml_tensor * e    = ggml_get_rows(gctx, draft->model->zaya_diff_markov_w1, tok_in); // [mr, 1]
+            ggml_tensor * bias = ggml_mul_mat(gctx, draft->w2_t, e);                              // [n_vocab, 1]
+            logits = ggml_add(gctx, base_col, bias);
+        }
+
+        ggml_tensor * argmax = nullptr;
+        if (!need_probs) {
+            argmax = ggml_argmax(gctx, logits);
+            ggml_build_forward_expand(gf, argmax);
+        } else {
+            ggml_build_forward_expand(gf, logits);
+        }
+
+        ggml_backend_sched_reset(draft->sched);
+        if (!ggml_backend_sched_alloc_graph(draft->sched, gf)) {
+            ggml_free(gctx);
+            break;
+        }
+        if (tok_in) {
+            ggml_backend_tensor_set(tok_in, &prev, 0, sizeof(int32_t));
+        }
+        const ggml_status st = ggml_backend_sched_graph_compute(draft->sched, gf);
+        if (st != GGML_STATUS_SUCCESS) {
+            ggml_free(gctx);
+            break;
+        }
+
+        int32_t next_tok = 0;
+        bool accept_tok = true;
+        if (!need_probs) {
+            ggml_backend_tensor_get(argmax, &next_tok, 0, sizeof(int32_t));
+        } else {
+            ggml_backend_tensor_get(logits, draft->logits_host.data(), 0, (size_t) n_vocab * sizeof(float));
+            float max_l = -INFINITY;
+            for (int64_t v = 0; v < n_vocab; ++v) {
+                const float lv = draft->logits_host[(size_t) v];
+                if (lv > max_l) {
+                    max_l = lv;
+                    next_tok = (int32_t) v;
+                }
+            }
+            if (i > 0) {
+                double sum_exp = 0.0;
+                for (int64_t v = 0; v < n_vocab; ++v) {
+                    sum_exp += std::exp((double) (draft->logits_host[(size_t) v] - max_l));
+                }
+                const float p_top = (float) (1.0 / sum_exp);
+                if (p_top < p_min) {
+                    accept_tok = false;
+                }
+            }
+        }
+        ggml_free(gctx);
+
+        if (!accept_tok) {
+            break;
+        }
+        next_tok = std::clamp<int32_t>(next_tok, 0, (int32_t) n_vocab - 1);
+        out_tokens[n_out++] = (llama_token) next_tok;
+        prev = next_tok;
+
+        // Without Markov conditioning and with a single hidden vector, further steps would repeat identically
+        if (!has_markov && n_hidden == 1) {
+            break;
+        }
+    }
+
+    return n_out;
+}
+
+} // extern "C"

@@ -30,13 +30,27 @@ layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];}; // indices for 
 #endif
 
 #extension GL_EXT_control_flow_attributes : enable
+#ifdef USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#if RMS_NORM_ROPE_FUSION
+#define BLOCK_SIZE 128
+#else
 #define BLOCK_SIZE 512
+#endif
+#else
+#define BLOCK_SIZE 512
+#endif
 
 layout (constant_id = 1) const bool do_multiply = false;
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef USE_SUBGROUP_ADD
+shared FLOAT_TYPE sumsh[BLOCK_SIZE / 4];
+#else
 shared FLOAT_TYPE sumsh[BLOCK_SIZE];
+#endif
 
 void rms_norm(uint num_iters) {
     const uint ncols     = p.ne00;
@@ -62,6 +76,58 @@ void rms_norm(uint num_iters) {
 #endif
     FLOAT_TYPE sum = FLOAT_TYPE(0.0f); // partial sum for thread in warp
 
+#ifdef USE_SUBGROUP_ADD
+    FLOAT_TYPE xi_reg[8];
+    const bool use_reg_cache = num_iters <= 8;
+    if (use_reg_cache) {
+        [[unroll]] for (uint idx = 0; idx < 8; ++idx) {
+            if (idx >= num_iters) {
+                break;
+            }
+            const uint col = tid + idx * BLOCK_SIZE;
+            FLOAT_TYPE xi = FLOAT_TYPE(0);
+            if (col < ncols) {
+                xi = FLOAT_TYPE(data_a[a_offset + col]);
+            }
+            xi_reg[idx] = xi;
+            sum += xi * xi;
+        }
+    } else {
+        [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+            FLOAT_TYPE xi = FLOAT_TYPE(0);
+            if (col < ncols) {
+                xi = FLOAT_TYPE(data_a[a_offset + col]);
+            }
+            sum += xi * xi;
+        }
+    }
+
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0) {
+        sumsh[gl_SubgroupID] = sum;
+    }
+    barrier();
+    if (gl_NumSubgroups <= gl_SubgroupSize) {
+        if (gl_SubgroupID == 0) {
+            sum = gl_SubgroupInvocationID < gl_NumSubgroups ? sumsh[gl_SubgroupInvocationID] : FLOAT_TYPE(0.0);
+            sum = subgroupAdd(sum);
+            if (gl_SubgroupInvocationID == 0) {
+                sumsh[0] = sum;
+            }
+        }
+        barrier();
+    } else {
+        sum = tid < gl_NumSubgroups ? sumsh[tid] : FLOAT_TYPE(0.0);
+        for (uint s = gl_NumSubgroups >> 1; s > 0; s >>= 1) {
+            if (tid < s) {
+                sum += sumsh[tid + s];
+                sumsh[tid] = sum;
+            }
+            barrier();
+        }
+    }
+    sum = sumsh[0];
+#else
     [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
         FLOAT_TYPE xi = FLOAT_TYPE(0);
         if (col < ncols) {
@@ -81,10 +147,51 @@ void rms_norm(uint num_iters) {
         barrier();
     }
     sum = sumsh[0];
+#endif
 
     const FLOAT_TYPE mean = sum / FLOAT_TYPE(ncols);
     const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
 
+#ifdef USE_SUBGROUP_ADD
+    if (use_reg_cache) {
+        if (do_multiply) {
+            if (ncols > p.ne10) {
+                [[unroll]] for (uint idx = 0; idx < 8; ++idx) {
+                    if (idx >= num_iters) {
+                        break;
+                    }
+                    const uint col = tid + idx * BLOCK_SIZE;
+                    if (col >= ncols) {
+                        continue;
+                    }
+                    data_d[d_offset + col] = D_TYPE(scale * xi_reg[idx] * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]));
+                }
+            } else {
+                [[unroll]] for (uint idx = 0; idx < 8; ++idx) {
+                    if (idx >= num_iters) {
+                        break;
+                    }
+                    const uint col = tid + idx * BLOCK_SIZE;
+                    if (col >= ncols) {
+                        continue;
+                    }
+                    data_d[d_offset + col] = D_TYPE(scale * xi_reg[idx] * FLOAT_TYPE(data_b[b_offset + col]));
+                }
+            }
+        } else {
+            [[unroll]] for (uint idx = 0; idx < 8; ++idx) {
+                if (idx >= num_iters) {
+                    break;
+                }
+                const uint col = tid + idx * BLOCK_SIZE;
+                if (col >= ncols) {
+                    continue;
+                }
+                data_d[d_offset + col] = D_TYPE(scale * xi_reg[idx]);
+            }
+        }
+    } else
+#endif
     if (do_multiply) {
         if (ncols > p.ne10) {
             [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {

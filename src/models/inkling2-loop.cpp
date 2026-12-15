@@ -151,13 +151,26 @@ llm_build_inkling2_loop::llm_build_inkling2_loop(const llama_model & model, cons
                               ggml_tensor * partial,
                               ggml_tensor * query_w,
                               int64_t n_q) -> ggml_tensor * {
-        ggml_tensor * stacked = nullptr;
+        // Balanced binary-tree concat eliminates O(B^2) copy amplification across 48 virtual layers
+        std::vector<ggml_tensor *> items;
+        items.reserve(blocks.size() + 1);
         for (ggml_tensor * blk : blocks) {
-            ggml_tensor * b3 = ggml_reshape_3d(ctx0, blk, n_embd, 1, n_tokens);
-            stacked = (stacked == nullptr) ? b3 : ggml_concat(ctx0, stacked, b3, 1);
+            items.push_back(ggml_reshape_3d(ctx0, blk, n_embd, 1, n_tokens));
         }
-        ggml_tensor * p3 = ggml_reshape_3d(ctx0, partial, n_embd, 1, n_tokens);
-        stacked = (stacked == nullptr) ? p3 : ggml_concat(ctx0, stacked, p3, 1);
+        items.push_back(ggml_reshape_3d(ctx0, partial, n_embd, 1, n_tokens));
+        while (items.size() > 1) {
+            std::vector<ggml_tensor *> next;
+            next.reserve((items.size() + 1) / 2);
+            for (size_t i = 0; i < items.size(); i += 2) {
+                if (i + 1 < items.size()) {
+                    next.push_back(ggml_concat(ctx0, items[i], items[i + 1], 1));
+                } else {
+                    next.push_back(items[i]);
+                }
+            }
+            items = std::move(next);
+        }
+        ggml_tensor * stacked = items[0];
 
         ggml_tensor * stacked_norm = ggml_rms_norm(ctx0, stacked, norm_rms_eps); // [n_embd, n_blocks, n_tokens]
         ggml_tensor * q_2d = (n_q == 1) ? ggml_reshape_2d(ctx0, query_w, n_embd, 1) : query_w; // [n_embd, n_q]
@@ -167,6 +180,11 @@ llm_build_inkling2_loop::llm_build_inkling2_loop(const llama_model & model, cons
         ggml_tensor * scores_t = ggml_cont(ctx0, ggml_transpose(ctx0, scores)); // [n_blocks, n_q, n_tokens]
         ggml_tensor * weights  = ggml_soft_max(ctx0, scores_t);                 // [n_blocks, n_q, n_tokens]
 
+        if (n_q == 1) {
+            // Single-pass weighted sum eliminates cont(transpose(stacked_norm)) + matmul (96 transposes/token!)
+            ggml_tensor * w3 = ggml_reshape_3d(ctx0, weights, 1, stacked_norm->ne[1], n_tokens);
+            return ggml_reshape_3d(ctx0, ggml_dsv4_moe_wsum(ctx0, stacked_norm, w3), n_embd, 1, n_tokens);
+        }
         ggml_tensor * stacked_t = ggml_cont(ctx0, ggml_transpose(ctx0, stacked_norm)); // [n_blocks, n_embd, n_tokens]
         return ggml_mul_mat(ctx0, stacked_t, weights);                                  // [n_embd, n_q, n_tokens]
     };
@@ -217,6 +235,17 @@ llm_build_inkling2_loop::llm_build_inkling2_loop(const llama_model & model, cons
                 d_conv * sizeof(float), conv_state->nb[1],
                 (kv_head * n_embd_r_total + off) * sizeof(float));
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_conv, dst_slice));
+        if (mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && n_seq_tokens >= 2) {
+            const int64_t srow0 = (int64_t) mctx_recr->get_size();
+            for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
+                ggml_tensor * snap = ggml_view_2d(
+                        ctx0, bx, d_conv, C, bx->nb[1], (size_t) (t + 1) * bx->nb[0]);
+                ggml_tensor * snap_dst = ggml_view_2d(
+                        ctx0, conv_state, d_conv, C, d_conv * sizeof(float),
+                        (size_t) ((srow0 + t) * n_embd_r_total + off) * sizeof(float));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, snap, snap_dst));
+            }
+        }
 
         ggml_tensor * conv_out = ggml_ssm_conv(ctx0, bx, conv_w); // [C, n_seq_tokens, n_seqs]
         conv_out = ggml_reshape_2d(ctx0, conv_out, C, n_tokens);
@@ -251,6 +280,17 @@ llm_build_inkling2_loop::llm_build_inkling2_loop(const llama_model & model, cons
                 d_conv * sizeof(float), conv_state->nb[1],
                 (kv_head * n_embd_r_total + off) * sizeof(float));
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_conv, dst_slice));
+        if (mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && n_seq_tokens >= 2) {
+            const int64_t srow0 = (int64_t) mctx_recr->get_size();
+            for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
+                ggml_tensor * snap = ggml_view_2d(
+                        ctx0, bx, d_conv, C, bx->nb[1], (size_t) (t + 1) * bx->nb[0]);
+                ggml_tensor * snap_dst = ggml_view_2d(
+                        ctx0, conv_state, d_conv, C, d_conv * sizeof(float),
+                        (size_t) ((srow0 + t) * n_embd_r_total + off) * sizeof(float));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, snap, snap_dst));
+            }
+        }
 
         // dyn_w: [sconv_k, nh_kv, n_tokens] (lag 0 = current token)
         ggml_tensor * dyn_w = ggml_reshape_3d(ctx0, build_lora_mm(weight_proj, dyn_inp), sconv_k, nh_kv, n_tokens);
@@ -268,7 +308,9 @@ llm_build_inkling2_loop::llm_build_inkling2_loop(const llama_model & model, cons
             ggml_tensor * w_dyn = ggml_cont(
                     ctx0, ggml_view_3d(ctx0, dyn_w, 1, nh_kv, n_tokens, dyn_w->nb[1], dyn_w->nb[2], lag * dyn_w->nb[0]));
 
-            ggml_tensor * term = ggml_add(ctx0, ggml_mul(ctx0, x_lag_h, w_stat), ggml_mul(ctx0, x_lag_h, w_dyn));
+            ggml_tensor * term = (n_tokens == 1)
+                    ? ggml_mul(ctx0, x_lag_h, ggml_add(ctx0, ggml_reshape_3d(ctx0, w_stat, hd, nh_kv, 1), w_dyn))
+                    : ggml_add(ctx0, ggml_mul(ctx0, x_lag_h, w_stat), ggml_mul(ctx0, x_lag_h, w_dyn));
             acc = (acc == nullptr) ? term : ggml_add(ctx0, acc, term);
         }
 
@@ -293,10 +335,13 @@ llm_build_inkling2_loop::llm_build_inkling2_loop(const llama_model & model, cons
         const int64_t hd    = hparams.n_embd_head_k_l(il);
         const int64_t d_kv  = nh_kv * hd;
 
-        // Load recurrent conv state buffer for this cache slot once
+        // Load recurrent conv state buffer for this cache slot once (sees speculative snapshot rows when n_spec > 0)
         const uint32_t kv_head = mctx_recr->get_head();
+        const uint32_t rs_rows = mctx_recr->get_size() + mctx_recr->get_n_spec();
         ggml_tensor * conv_state = mctx_recr->get_r_l(cache_il);
-        ggml_tensor * conv_rs    = build_rs(inp_recr, conv_state, (int32_t) n_embd_r_total, (int32_t) n_seqs);
+        ggml_tensor * conv_rs    = build_rs(
+                conv_state, inp_recr->s_copy_main, inp_recr->s_copy_extra,
+                (int32_t) n_embd_r_total, (int32_t) n_seqs, mctx_recr->get_n_rs(), kv_head, rs_rows, mctx_recr->get_rs_z());
 
         ggml_tensor * block_residual = hidden_states;
 

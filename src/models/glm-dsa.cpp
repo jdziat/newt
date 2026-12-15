@@ -156,9 +156,9 @@ static bool glm_kda_gate_fused_enabled() {
     if (g_glm_kda_gate_fused >= 0) {
         return g_glm_kda_gate_fused != 0;
     }
-    // default OFF: measured -2.4 t/s on the 3-node cluster (26.4 -> 24.0), so the unfused gate chain is faster there; =1 enables
+    // default ON with the single-pass 128-thread register-resident kda_step kernel; =0 or =false restores the unfused gate chain
     const char * v = getenv("LLAMA_GLM_KDA_GATE_FUSED");
-    return v && v[0] == '1';
+    return v == nullptr || v[0] == '\0' || (strcmp(v, "0") != 0 && strcmp(v, "false") != 0);
 }
 
 static int g_glm_kda_conv_fused = -1; // see glm_set_kda_conv_fused

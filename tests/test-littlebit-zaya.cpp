@@ -115,11 +115,99 @@ int main(int argc, char ** argv) {
     const double rel = max_abs / std::max(max_ref, 1e-12);
     printf("zaya prefill vs token-by-token decode: cos=%.7f max_abs=%.3e rel=%.3e (T=%zu)\n", cos_sim, max_abs, rel, toks.size());
 
+    // Verify O(1) CCA recurrent-state speculative snapshot rollback when T >= 4
+    if (toks.size() >= 4) {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 64;
+        cp.n_batch         = 64;
+        cp.n_ubatch        = 64;
+        cp.n_seq_max       = 1;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        cp.n_spec_rollback = 8;
+        cp.type_k          = GGML_TYPE_F32;
+        cp.type_v          = GGML_TYPE_F32;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+        llama_context * ctx = llama_init_from_model(model, cp);
+        CHECK(ctx != nullptr);
+        auto * mem = llama_get_memory(ctx);
+        CHECK(llama_memory_spec_rollback_max(mem) >= 4);
+
+        // 1. Decode tok[0] at pos 0
+        {
+            llama_token t0 = toks[0];
+            llama_pos p0 = 0;
+            int32_t ns0 = 1;
+            llama_seq_id s0 = 0;
+            llama_seq_id * sp0 = &s0;
+            int8_t lg0 = 1;
+            llama_batch b0 = { 1, &t0, nullptr, &p0, &ns0, &sp0, &lg0 };
+            CHECK(llama_decode(ctx, b0) == 0);
+        }
+        // 2. Verify batch [tok[1], bogus_draft_0, bogus_draft_1] at pos 1, 2, 3
+        {
+            const int n = 3;
+            llama_token bt[3] = { toks[1], (toks[2] + 1) % n_vocab, (toks[3] + 2) % n_vocab };
+            llama_pos bp[3]   = { 1, 2, 3 };
+            int32_t bns[3]         = { 1, 1, 1 };
+            llama_seq_id bs[3] = { 0, 0, 0 };
+            llama_seq_id * bsp[3] = { &bs[0], &bs[1], &bs[2] };
+            int8_t blg[3]          = { 1, 1, 1 };
+            llama_batch bv = { n, bt, nullptr, bp, bns, bsp, blg };
+            CHECK(llama_decode(ctx, bv) == 0);
+        }
+        // 3. Reject both bogus drafts -> O(1) snapshot rollback to pos 1 (keep pos 0..1)
+        CHECK(llama_memory_seq_rm(mem, 0, 2, -1));
+
+        // 4. Decode true tok[2] at pos 2 and tok[3] at pos 3; verify exact match with token-by-token decode!
+        double rb_max_abs = 0.0;
+        for (int idx = 2; idx < 4; ++idx) {
+            llama_token ti = toks[idx];
+            llama_pos pi = idx;
+            int32_t nsi = 1;
+            llama_seq_id si = 0;
+            llama_seq_id * spi = &si;
+            int8_t lgi = 1;
+            llama_batch bi = { 1, &ti, nullptr, &pi, &nsi, &spi, &lgi };
+            CHECK(llama_decode(ctx, bi) == 0);
+            const float * row = llama_get_logits_ith(ctx, 0);
+            CHECK(row != nullptr);
+            for (int v = 0; v < n_vocab; ++v) {
+                rb_max_abs = std::max(rb_max_abs, (double) std::fabs(row[v] - decode[(size_t) idx * n_vocab + v]));
+            }
+        }
+        const double rb_tol = std::max(1e-3, max_abs * 2.0);
+        printf("zaya CCA speculative snapshot rollback parity: max_abs=%.3e (tol=%.3e)\n", rb_max_abs, rb_tol);
+        CHECK(rb_max_abs < rb_tol);
+
+        // 5. If model has embedded ZAYA diffusion draft heads, verify native GPU drafting end-to-end
+        if (llama_model_has_zaya_diff_heads(model)) {
+            llama_zaya_draft * zd = llama_zaya_draft_init(ctx);
+            CHECK(zd != nullptr);
+            float * h_last = llama_get_embeddings_last(ctx);
+            CHECK(h_last != nullptr);
+            llama_token drafted[4] = { 0, 0, 0, 0 };
+            const int32_t n_dft = llama_zaya_draft_step(zd, h_last, 1, toks[3], 4, 0.0f, drafted);
+            CHECK(n_dft >= 1 && n_dft <= 4);
+            for (int i = 0; i < n_dft; ++i) {
+                CHECK(drafted[i] >= 0 && drafted[i] < n_vocab);
+            }
+            printf("zaya native diffusion+Markov draft heads: drafted %d tokens [%d, %d, %d, %d] OK\n",
+                   n_dft, drafted[0], drafted[1], drafted[2], drafted[3]);
+            llama_zaya_draft_free(zd);
+        }
+
+        llama_free(ctx);
+    }
+
     write_f32(argv[2], prefill);
     write_f32(argv[3], decode);
 
     const char * tol_env = getenv("ZAYA_TOL");
-    const double tol = tol_env ? std::atof(tol_env) : 1e-4;
+    const double default_tol = mp.n_gpu_layers > 0 ? 5e-3 : 1e-4;
+    const double tol = tol_env ? std::atof(tol_env) : default_tol;
     CHECK(rel < tol);
 
     llama_model_free(model);

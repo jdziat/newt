@@ -24,3 +24,15 @@ bool ggml_cuda_dsv4_topk_supported(const ggml_tensor * op);
 void ggml_cuda_op_mhc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_mhc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_mhc_supported(const ggml_tensor * op);
+
+// GGML_OP_KDA_STEP / GGML_OP_KDA_CONV (GLM-5.3 KDA + Qwen4 / Qwen3.5 GDN scalar-decay decode)
+void ggml_cuda_op_kda_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_kda_step_supported(const ggml_tensor * op);
+void ggml_cuda_op_kda_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_kda_conv_supported(const ggml_tensor * op);
+
+// GGML_OP_DSA_IDX_REDUCE / GGML_OP_DSA_ATTN (GLM-5.3 DSA sparse latent attention & indexer reduction)
+void ggml_cuda_op_dsa_idx_reduce(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_dsa_idx_reduce_supported(const ggml_tensor * op);
+void ggml_cuda_op_dsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_dsa_attn_supported(const ggml_tensor * op);

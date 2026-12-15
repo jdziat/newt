@@ -39,23 +39,26 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_MEDUSA,
     COMMON_SPECULATIVE_TYPE_DFLASH,
     COMMON_SPECULATIVE_TYPE_DEAGLE,
-    COMMON_SPECULATIVE_TYPE_DSPARK
+    COMMON_SPECULATIVE_TYPE_DSPARK,
+    COMMON_SPECULATIVE_TYPE_ZAYA_DIFF
 };
 
 const std::map<std::string, enum common_speculative_type> common_speculative_type_from_name_map = {
-    {"none",          COMMON_SPECULATIVE_TYPE_NONE},
-    {"draft",         COMMON_SPECULATIVE_TYPE_DRAFT},
-    {"eagle3",        COMMON_SPECULATIVE_TYPE_EAGLE3},
-    {"ngram_simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
-    {"ngram_map_k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
-    {"ngram_map_k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
-    {"ngram_mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram_cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
-    {"mtp",           COMMON_SPECULATIVE_TYPE_MTP},
-    {"medusa",        COMMON_SPECULATIVE_TYPE_MEDUSA},
-    {"dflash",        COMMON_SPECULATIVE_TYPE_DFLASH},
-    {"deagle",        COMMON_SPECULATIVE_TYPE_DEAGLE},
-    {"dspark",        COMMON_SPECULATIVE_TYPE_DSPARK}
+    {"none",           COMMON_SPECULATIVE_TYPE_NONE},
+    {"draft",          COMMON_SPECULATIVE_TYPE_DRAFT},
+    {"eagle3",         COMMON_SPECULATIVE_TYPE_EAGLE3},
+    {"ngram_simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
+    {"ngram_map_k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
+    {"ngram_map_k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
+    {"ngram_mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
+    {"ngram_cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"mtp",            COMMON_SPECULATIVE_TYPE_MTP},
+    {"medusa",         COMMON_SPECULATIVE_TYPE_MEDUSA},
+    {"dflash",         COMMON_SPECULATIVE_TYPE_DFLASH},
+    {"deagle",         COMMON_SPECULATIVE_TYPE_DEAGLE},
+    {"dspark",         COMMON_SPECULATIVE_TYPE_DSPARK},
+    {"zaya_diff",      COMMON_SPECULATIVE_TYPE_ZAYA_DIFF},
+    {"single_forward", COMMON_SPECULATIVE_TYPE_ZAYA_DIFF}
 };
 
 struct common_speculative_config {
@@ -1325,6 +1328,144 @@ struct common_speculative_state_medusa : public common_speculative_state {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Native ZAYA1.5 self-speculative diffusion + rank-R Markov draft heads
+// (diff_output, diff_markov_w1, diff_markov_w2 embedded in the main GGUF).
+//
+// Default mode: fast zero-backbone GPU Markov rollout from the accepted final
+// hidden state h_last (exact row n_accepted of t_embd_raw).
+// Optional masked-block mode (LLAMA_ZAYA_DIFF_MASK=1): feeds K mask tokens
+// (zaya.single_forward.mask_token_id) through ctx_tgt to obtain per-position
+// hidden states h_0..h_{K-1}, runs diff_output + Markov chain, and rolls back
+// the K mask slots via O(1) CCA recurrent snapshot rollback.
+// ---------------------------------------------------------------------------
+struct common_speculative_state_zaya_diff : public common_speculative_state {
+    llama_context    * ctx_tgt = nullptr;
+    llama_zaya_draft * zdft    = nullptr;
+    int32_t                 seq_id  = 0;
+
+    int32_t  block_size      = 16;
+    int32_t  mask_token      = 4;
+    bool     use_mask_block  = false;
+    int32_t  last_n_draft    = 0;
+    int32_t  last_n_accepted = -1;
+
+    common_speculative_state_zaya_diff(
+            enum common_speculative_type type,
+            llama_context * ctx_tgt,
+            int32_t seq_id = 0)
+        : common_speculative_state(type), ctx_tgt(ctx_tgt), seq_id(seq_id) {
+        const auto * model = llama_get_model(ctx_tgt);
+        zdft = llama_zaya_draft_init(ctx_tgt);
+        if (!zdft) {
+            LOG_WRN("%s: model has no ZAYA diffusion draft heads (diff_output), zaya_diff disabled\n", __func__);
+            return;
+        }
+        block_size = std::max<int32_t>(2, (int32_t) llama_model_zaya_diff_block_size(model));
+        mask_token = llama_model_zaya_diff_mask_token(model);
+        const char * em = getenv("LLAMA_ZAYA_DIFF_MASK");
+        use_mask_block = (em && em[0] == '1' && mask_token >= 0);
+    }
+
+    ~common_speculative_state_zaya_diff() override {
+        if (zdft) {
+            llama_zaya_draft_free(zdft);
+        }
+    }
+
+    void begin(const llama_tokens & prompt) override {
+        GGML_UNUSED(prompt);
+        last_n_draft    = 0;
+        last_n_accepted = -1;
+    }
+
+    void draft(
+            const common_params_speculative & params,
+            const llama_tokens & prompt_tgt,
+            llama_token id_last,
+            llama_tokens & result) override {
+        GGML_UNUSED(prompt_tgt);
+        result.clear();
+        if (!zdft) {
+            return;
+        }
+
+        int32_t n_draft = std::min<int32_t>(params.n_max, block_size - 1);
+        const int32_t rb_max = llama_memory_spec_rollback_max(llama_get_memory(ctx_tgt));
+        if (rb_max > 0) {
+            n_draft = std::min<int32_t>(n_draft, rb_max);
+        }
+        if (n_draft <= 0) {
+            return;
+        }
+
+        // Select the exact post-norm hidden row for the last accepted token:
+        // after a verify batch of (1 + last_n_draft) tokens, row index is last_n_accepted (0 if accept() was not called).
+        const int32_t n_raw = llama_get_embeddings_raw_n_tokens(ctx_tgt);
+        float * h = nullptr;
+        if (last_n_draft > 0 && n_raw > 1) {
+            const int32_t row_idx = std::clamp<int32_t>(last_n_accepted > 0 ? last_n_accepted : 0, 0, n_raw - 1);
+            h = llama_get_embeddings_raw_ith(ctx_tgt, row_idx);
+        }
+        if (!h) {
+            h = llama_get_embeddings_last(ctx_tgt);
+        }
+        if (!h) {
+            return;
+        }
+
+        result.resize((size_t) n_draft);
+        int32_t n_out = 0;
+
+        if (use_mask_block && n_draft >= 2) {
+            // Optional masked-block mode: checkpoint recurrent state, run [id_last, MASK, ..., MASK] through
+            // ctx_tgt to extract per-position diffusion hidden states, then restore recurrent + KV state cleanly.
+            auto * mem = llama_get_memory(ctx_tgt);
+            const llama_pos pos_max = llama_memory_seq_pos_max(mem, seq_id);
+            const int32_t n_embd = llama_model_n_embd(llama_get_model(ctx_tgt));
+            void * ckpt = (pos_max >= 0 && n_embd > 0 && llama_memory_supports_checkpoint(mem))
+                    ? llama_memory_checkpoint_save(mem, seq_id) : nullptr;
+            if (ckpt) {
+                llama_batch mb = llama_batch_init(n_draft, 0, 1);
+                for (int32_t i = 0; i < n_draft; ++i) {
+                    common_batch_add(mb, i == 0 ? id_last : (llama_token) mask_token, pos_max + 1 + i, { seq_id }, true);
+                }
+                const int rc = llama_decode(ctx_tgt, mb);
+                llama_batch_free(mb);
+                std::vector<float> h_block;
+                bool ok = (rc == 0);
+                if (ok) {
+                    h_block.resize((size_t) n_draft * (size_t) n_embd);
+                    for (int32_t i = 0; i < n_draft; ++i) {
+                        float * hi = llama_get_embeddings_raw_ith(ctx_tgt, i);
+                        if (!hi) { ok = false; break; }
+                        std::memcpy(h_block.data() + (size_t) i * (size_t) n_embd, hi, (size_t) n_embd * sizeof(float));
+                    }
+                }
+                // Restore recurrent state + roll back KV cache to pos_max
+                llama_memory_checkpoint_restore(mem, ckpt);
+                llama_memory_seq_rm_attn_only(mem, seq_id, pos_max + 1, -1);
+                if (ok) {
+                    n_out = llama_zaya_draft_step(zdft, h_block.data(), n_draft, id_last, n_draft, params.p_min, result.data());
+                }
+            }
+        }
+
+        if (n_out == 0) {
+            // Fast zero-backbone GPU Markov rollout from h_last
+            n_out = llama_zaya_draft_step(zdft, h, 1, id_last, n_draft, params.p_min, result.data());
+        }
+
+        result.resize((size_t) std::max<int32_t>(0, n_out));
+        last_n_accepted = 0;
+        last_n_draft    = (int32_t) result.size();
+    }
+
+    void accept(uint16_t n_accepted) override {
+        last_n_accepted = (int32_t) n_accepted;
+    }
+};
+
 // DFlash block diffusion speculative decoding
 // ---------------------------------------------------------------------------
 // DFlash v2: persistent KV materialization speculative decoding
@@ -2291,6 +2432,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DFLASH:        return "dflash";
         case COMMON_SPECULATIVE_TYPE_DEAGLE:       return "deagle";
         case COMMON_SPECULATIVE_TYPE_DSPARK:       return "dspark";
+        case COMMON_SPECULATIVE_TYPE_ZAYA_DIFF:    return "zaya_diff";
         default:                                    return "unknown";
     }
 }
@@ -2387,6 +2529,7 @@ common_speculative * common_speculative_init(
         bool has_deagle        = !params.deagle_model_path.empty() ||
                                   (params.type == COMMON_SPECULATIVE_TYPE_DEAGLE);
         bool has_dspark        = (params.type == COMMON_SPECULATIVE_TYPE_DSPARK);
+        bool has_zaya_diff     = (params.type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF);
 
         // In a more complex implementation we could use the same implementation but with different parameters.
         // This was initially used in PR-18471 but removed to simplify the code.
@@ -2441,6 +2584,9 @@ common_speculative * common_speculative_init(
         }
         if (has_dspark) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DSPARK, params));
+        }
+        if (has_zaya_diff) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_ZAYA_DIFF, params));
         }
     }
 
@@ -2511,6 +2657,14 @@ common_speculative * common_speculative_init(
                     return nullptr;
                 }
                 impls.push_back(std::make_unique<common_speculative_state_dspark>(config.type, ctx_tgt, h, seq_id));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_ZAYA_DIFF: {
+                if (!llama_model_has_zaya_diff_heads(llama_get_model(ctx_tgt))) {
+                    LOG_ERR("%s: --spec-type zaya_diff requires a ZAYA model with diff_output weights\n", __func__);
+                    return nullptr;
+                }
+                impls.push_back(std::make_unique<common_speculative_state_zaya_diff>(config.type, ctx_tgt, seq_id));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DEAGLE: {

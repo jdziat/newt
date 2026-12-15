@@ -34,7 +34,9 @@ void ggml_mem_ranges_free(ggml_mem_ranges_t mrs);
 void ggml_mem_ranges_reset(ggml_mem_ranges_t mrs);
 
 // add src or dst ranges to track
-bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+bool ggml_mem_ranges_add    (ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+bool ggml_mem_ranges_add_src(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+bool ggml_mem_ranges_add_dst(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
 
 // return false if:
 // - new src range overlaps with any existing dst range

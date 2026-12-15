@@ -317,34 +317,63 @@ void ggml_cuda_mul_mat_q(
     if (!ids) {
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1 +
             get_mmq_x_max_host(cc)*sizeof(block_q8_1_mmq);
-        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
+        const bool needs_fwht_buf = (src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ4_0 || src0->type == GGML_TYPE_PQ5_0 || src0->type == GGML_TYPE_TQ4_0 || src0->type == GGML_TYPE_TQ3_0);
+        const bool can_cache_mmq = !use_native_fp4 && !needs_fwht_buf;
+        const int  cache_mode    = 1 + (int) mmq_get_q8_1_ds_layout(src0->type);
 
-        {
-            const int64_t s11 = src1->nb[1] / ts_src1;
-            const int64_t s12 = src1->nb[2] / ts_src1;
-            const int64_t s13 = src1->nb[3] / ts_src1;
+        const int64_t s11 = src1->nb[1] / ts_src1;
+        const int64_t s12_in = src1->nb[2] / ts_src1;
+        const int64_t s13_in = src1->nb[3] / ts_src1;
+
+        void * y_ptr = nullptr;
+        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+        if (can_cache_mmq) {
+            y_ptr = ctx.get_q8_1_cache_buf(nbytes_src1_q8_1);
+        }
+
+        if (y_ptr != nullptr) {
+            const auto & ck = ctx.q8_1_cache;
+            const bool hit = ck.valid && ck.mode == cache_mode && ck.src1_data == (const void *) src1_d &&
+                ck.ne10 == ne10 && ck.ne11 == ne11 && ck.ne12 == ne12 && ck.ne13 == ne13 &&
+                ck.s11 == s11 && ck.s12 == s12_in && ck.s13 == s13_in;
+            if (!hit) {
+                quantize_mmq_q8_1_cuda(src1_d, nullptr, y_ptr, src0->type, ne10, s11, s12_in, s13_in, ne10_padded,
+                                       ne11, ne12, ne13, stream);
+                CUDA_CHECK(cudaGetLastError());
+                const ggml_tensor * base = src1->view_src ? src1->view_src : src1;
+                ctx.q8_1_cache.valid      = true;
+                ctx.q8_1_cache.src1_data  = (const void *) src1_d;
+                ctx.q8_1_cache.base_start = (uintptr_t) base->data;
+                ctx.q8_1_cache.base_end   = ctx.q8_1_cache.base_start + ggml_nbytes(base);
+                ctx.q8_1_cache.ne10       = ne10;
+                ctx.q8_1_cache.ne11       = ne11;
+                ctx.q8_1_cache.ne12       = ne12;
+                ctx.q8_1_cache.ne13       = ne13;
+                ctx.q8_1_cache.s11        = s11;
+                ctx.q8_1_cache.s12        = s12_in;
+                ctx.q8_1_cache.s13        = s13_in;
+                ctx.q8_1_cache.mode       = cache_mode;
+            }
+        } else {
+            src1_q8_1.alloc(nbytes_src1_q8_1);
+            y_ptr = src1_q8_1.get();
             if (use_native_mxfp4) {
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                quantize_mmq_mxfp4_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_mxfp4_cuda(src1_d, nullptr, y_ptr, src0->type, ne10, s11, s12_in, s13_in, ne10_padded,
                                         ne11, ne12, ne13, stream);
             } else if (use_native_nvfp4) {
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                quantize_mmq_nvfp4_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_nvfp4_cuda(src1_d, nullptr, y_ptr, src0->type, ne10, s11, s12_in, s13_in, ne10_padded,
                                         ne11, ne12, ne13, stream);
             } else {
-                // PolarQuant: FWHT activation rotation for PQ types
-                // PQ4_0 uses fused FWHT+Q8_1 kernel (no buffer needed).
-                // PQ3_0 still uses separate FWHT buffer path.
-                // PQ4_0 uses fused FWHT+Q8_1 kernel (no separate buffer needed).
-                // PQ3_0 still uses separate FWHT buffer path.
-                const bool needs_fwht_buf = (src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ4_0 || src0->type == GGML_TYPE_PQ5_0);
-                if (needs_fwht_buf) {
+                const bool needs_fwht = (src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ4_0 || src0->type == GGML_TYPE_PQ5_0);
+                if (needs_fwht) {
                     const size_t needed = (size_t)(ne10_padded * ne11 * ne12 * ne13) * sizeof(float);
                     set_fwht_buffer(ctx.get_fwht_tmp(needed), needed);
                 }
-                quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_q8_1_cuda(src1_d, nullptr, y_ptr, src0->type, ne10, s11, s12_in, s13_in, ne10_padded,
                                        ne11, ne12, ne13, stream);
-                if (needs_fwht_buf) {
+                if (needs_fwht) {
                     set_fwht_buffer(nullptr, 0);
                 }
             }
@@ -360,7 +389,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = ne12*s12;
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d,
+            src0_d, src0->type, (const int *) y_ptr, nullptr, nullptr, dst_d,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
