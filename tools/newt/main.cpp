@@ -1,3 +1,4 @@
+#include "newt-config.h"
 #include "newt-gguf.h"
 #include "newt-hardware.h"
 #include "newt-models.h"
@@ -7,6 +8,9 @@
 
 #include "common.h"
 
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
@@ -16,30 +20,39 @@
 #include <vector>
 
 namespace fs = std::filesystem;
+using json = nlohmann::json;
 
 namespace {
 
 struct cli_colors {
     std::string reset;
     std::string bold;
+    std::string dim;
+    std::string accent;
     std::string green;
     std::string yellow;
     std::string red;
     std::string cyan;
+    std::string purple;
     std::string muted;
 };
 
 cli_colors make_colors() {
     cli_colors c;
-    const char * no_color = std::getenv("NO_COLOR");
-    if ((no_color == nullptr || no_color[0] == '\0') && tty_can_use_colors()) {
+    const auto depth = tty_can_use_colors() ? newt::detect_color_depth() : newt::color_depth::NONE;
+    if (depth != newt::color_depth::NONE) {
+        const auto cfg = newt::load_config();
+        const auto pal = newt::make_palette(newt::parse_theme_id(cfg.theme));
         c.reset  = "\033[0m";
         c.bold   = "\033[1m";
-        c.green  = "\033[38;5;78m";
-        c.yellow = "\033[38;5;214m";
-        c.red    = "\033[38;5;203m";
-        c.cyan   = "\033[38;5;44m";
-        c.muted  = "\033[38;5;245m";
+        c.dim    = "\033[2m";
+        c.accent = newt::ansi_fg(pal.accent_hi, depth);
+        c.green  = newt::ansi_fg(pal.ok, depth);
+        c.yellow = newt::ansi_fg(pal.warn, depth);
+        c.red    = newt::ansi_fg(pal.err, depth);
+        c.cyan   = newt::ansi_fg(pal.info, depth);
+        c.purple = newt::ansi_fg(pal.purple, depth);
+        c.muted  = newt::ansi_fg(pal.fg_muted, depth);
     }
     return c;
 }
@@ -49,44 +62,94 @@ std::string verdict_col(const cli_colors & c, newt::fit_verdict v) {
         case newt::fit_verdict::FITS_GPU:        return c.green;
         case newt::fit_verdict::PARTIAL_OFFLOAD: return c.yellow;
         case newt::fit_verdict::CPU_ONLY:        return c.cyan;
-        case newt::fit_verdict::WONT_FIT:        return c.red;
+        case newt::fit_verdict::WONT_FIT:
         case newt::fit_verdict::BROKEN_GGUF:     return c.red;
     }
     return c.muted;
 }
 
+bool has_flag(const std::vector<std::string> & args, const std::string & f) {
+    return std::find(args.begin(), args.end(), f) != args.end();
+}
+
+std::vector<std::string> merge_extra_dirs(const std::vector<std::string> & cli_dirs) {
+    auto cfg = newt::load_config();
+    std::vector<std::string> out = cfg.extra_dirs;
+    for (const auto & d : cli_dirs) {
+        if (!d.empty() && d[0] != '-' && std::find(out.begin(), out.end(), d) == out.end()) {
+            out.push_back(d);
+        }
+    }
+    return out;
+}
+
 void print_usage() {
     const auto c = make_colors();
     std::cout
-        << c.bold << c.green << "newt" << c.reset << " — Interactive TUI & Ollama-simple CLI for Newt (llama.cpp)\n\n"
+        << c.bold << c.accent << "◆ newt" << c.reset << " — World-Class TUI & Ollama-Simple CLI for Newt (llama.cpp)\n\n"
         << c.bold << "USAGE:" << c.reset << "\n"
-        << "  newt                            Launch full-screen interactive TUI\n"
-        << "  newt ls                         List local GGUFs (Newt, HF cache, Ollama, LM Studio)\n"
-        << "  newt run <model> [-- args...]   Chat with a model (auto-pulls aliases & fits to GPU/RAM)\n"
-        << "  newt pull <model>               Pull by alias (qwen3, llama3.2, gemma3) or org/repo[:quant]\n"
-        << "  newt search [query]             Search Hugging Face GGUFs (or show Starter Catalog)\n"
-        << "  newt check <model|path>         Check if a model fits your hardware & inspect GGUF health\n"
-        << "  newt repair <path> [options]    Inspect & safely repair a GGUF file (creates .bak)\n"
-        << "  newt serve <model> [options]    Start OpenAI-compatible llama-server + WebUI\n"
-        << "  newt ps                         Show running Newt-managed servers\n"
-        << "  newt stop [pid|--all]           Stop a running server (or all)\n"
-        << "  newt bench <model>              Run a quick prompt/generation benchmark\n"
-        << "  newt hw                         Show detected GPUs, VRAM, CPU, and RAM\n\n"
+        << "  newt                              Launch full-screen interactive 5-tab TUI\n"
+        << "  newt ls [dirs...] [--json]        List local GGUFs (Newt, HF cache, Ollama, LM Studio)\n"
+        << "  newt run <model> [-- args...]     Chat with a model (auto-pulls aliases & fits GPU/RAM)\n"
+        << "  newt pull <model>                 Pull by alias (qwen3, llama3.2) or org/repo[:quant]\n"
+        << "  newt rm <model> [--yes]           Safely remove a local model (and split shards)\n"
+        << "  newt search [query]               Search Hugging Face GGUFs (or show Starter Catalog)\n"
+        << "  newt check <model|path> [opts]    Check hardware fit & GGUF health (--exact --scan-weights --json)\n"
+        << "  newt repair <path> [opts]         Inspect & safely repair a GGUF file (creates .bak)\n"
+        << "  newt serve <model> [opts]         Start OpenAI-compatible llama-server + WebUI\n"
+        << "  newt ps [--json]                  Show running Newt-managed servers\n"
+        << "  newt stop [pid|--all]             Stop a running server (or all)\n"
+        << "  newt bench <model>                Run a quick prompt/generation benchmark\n"
+        << "  newt hw [--json]                  Show detected GPUs, VRAM, CPU, and RAM\n"
+        << "  newt doctor [--json]              Run full environment, backend & model diagnostics\n"
+        << "  newt theme [name]                 View or set TUI theme (emerald|midnight|amber|mono)\n\n"
         << c.bold << "EXAMPLES:" << c.reset << "\n"
-        << "  newt                            # Open interactive TUI\n"
-        << "  newt pull qwen3                 # Download Qwen3 8B Q4_K_M\n"
-        << "  newt run llama3.2               # Auto-fit and start chatting\n"
-        << "  newt check ./model.gguf --exact # Exact VRAM fit + GGUF integrity check\n"
+        << "  newt                              # Open interactive TUI (Ctrl+K for Command Palette)\n"
+        << "  newt pull qwen3                   # Download Qwen3 8B Q4_K_M\n"
+        << "  newt run llama3.2                 # Auto-fit and start chatting\n"
+        << "  newt check ./model.gguf --exact   # Exact VRAM fit + GGUF integrity check\n"
         << "  newt repair ./broken.gguf --chat-template auto\n"
-        << "  newt serve qwen3 --port 8080\n";
+        << "  newt doctor                       # Verify binaries, GPUs, folders, and servers\n";
 }
 
-int cmd_hw() {
-    const auto c = make_colors();
+int cmd_hw(const std::vector<std::string> & args) {
     const auto hw = newt::detect_hardware(true);
-    std::cout << c.bold << "Hardware Summary (" << hw.os_name << " " << hw.arch_name << ")" << c.reset << "\n";
+    if (has_flag(args, "--json")) {
+        json j;
+        j["os"] = hw.os_name;
+        j["arch"] = hw.arch_name;
+        j["cpu_physical_cores"] = hw.cpu_physical_cores;
+        j["cpu_threads"] = hw.cpu_threads;
+        j["host_ram_total"] = hw.host_ram_total;
+        j["host_ram_available"] = hw.host_ram_available;
+        j["total_vram"] = hw.total_vram;
+        j["free_vram"] = hw.free_vram;
+        j["unified_memory"] = hw.unified_memory;
+        j["backend_summary"] = hw.backend_summary;
+        j["devices"] = json::array();
+        for (const auto & d : hw.devices) {
+            j["devices"].push_back({
+                { "name", d.name },
+                { "description", d.description },
+                { "type", d.type },
+                { "is_gpu", d.is_gpu },
+                { "memory_total", d.memory_total },
+                { "memory_free", d.memory_free },
+                { "mmap_support", d.mmap_support },
+            });
+        }
+        std::cout << j.dump(2) << "\n";
+        return 0;
+    }
+
+    const auto c = make_colors();
+    std::cout << c.bold << c.accent << "◆ Hardware Summary" << c.reset << " (" << hw.os_name << " " << hw.arch_name << ")\n";
     std::cout << "  CPU:      " << hw.cpu_physical_cores << " physical cores / " << hw.cpu_threads << " logical threads\n";
-    std::cout << "  Host RAM: " << newt::format_bytes(hw.host_ram_available) << " free / "
+
+    const uint64_t ram_used = hw.host_ram_total > hw.host_ram_available ? (hw.host_ram_total - hw.host_ram_available) : 0;
+    const double ram_ratio = hw.host_ram_total > 0 ? static_cast<double>(ram_used) / static_cast<double>(hw.host_ram_total) : 0.0;
+    std::cout << "  Host RAM: " << c.cyan << newt::make_subcell_bar(ram_ratio, 18) << c.reset << " "
+              << newt::format_bytes(hw.host_ram_available) << " free / "
               << newt::format_bytes(hw.host_ram_total) << " total"
               << (hw.unified_memory ? " (Unified Memory)" : "") << "\n";
 
@@ -94,8 +157,11 @@ int cmd_hw() {
     for (const auto & d : hw.devices) {
         if (!d.is_gpu) continue;
         any_gpu = true;
-        std::cout << "  " << d.type << ":      " << c.green << d.description << c.reset
-                  << " — " << newt::format_bytes(d.memory_free) << " free / "
+        const uint64_t used = d.memory_total > d.memory_free ? (d.memory_total - d.memory_free) : 0;
+        const double ratio = d.memory_total > 0 ? static_cast<double>(used) / static_cast<double>(d.memory_total) : 0.0;
+        std::cout << "  " << d.type << ":      " << c.green << d.description << c.reset << "\n"
+                  << "            " << (ratio > 0.85 ? c.red : c.green) << newt::make_subcell_bar(ratio, 18) << c.reset << " "
+                  << newt::format_bytes(d.memory_free) << " free / "
                   << newt::format_bytes(d.memory_total) << " total"
                   << (d.mmap_support ? "" : " [no-mmap/unified]") << "\n";
     }
@@ -104,15 +170,110 @@ int cmd_hw() {
     }
     std::cout << "\n" << c.muted
               << "  Newt models dir: " << newt::get_newt_models_dir() << "\n"
+              << "  Newt config:     " << newt::get_newt_config_path() << "\n"
               << "  HF cache dir:    " << fs_get_cache_directory() << c.reset << "\n";
     return 0;
 }
 
-int cmd_ls(const std::vector<std::string> & extra_dirs) {
-    const auto c = make_colors();
+int cmd_doctor(const std::string & argv0, const std::vector<std::string> & args) {
     const auto hw = newt::detect_hardware(true);
-    const auto models = newt::discover_local_models(hw, extra_dirs, true);
+    const auto cfg = newt::load_config();
+    const auto models = newt::discover_local_models(hw, cfg.extra_dirs, true);
+    const auto servers = newt::list_servers(true);
 
+    const std::string bin_cli    = newt::find_sibling_binary(argv0, "llama-cli");
+    const std::string bin_srv    = newt::find_sibling_binary(argv0, "llama-server");
+    const std::string bin_bench  = newt::find_sibling_binary(argv0, "llama-bench");
+    const std::string bin_split  = newt::find_sibling_binary(argv0, "llama-gguf-split");
+
+    size_t healthy_models = 0, warn_models = 0, broken_models = 0;
+    for (const auto & m : models) {
+        if (!m.info.valid()) ++broken_models;
+        else if (m.info.has_warnings()) ++warn_models;
+        else ++healthy_models;
+    }
+
+    if (has_flag(args, "--json")) {
+        json j;
+        j["os"] = hw.os_name;
+        j["arch"] = hw.arch_name;
+        j["has_gpu"] = hw.has_gpu();
+        j["backend_summary"] = hw.backend_summary;
+        j["theme"] = cfg.theme;
+        j["binaries"] = {
+            { "llama-cli", bin_cli },
+            { "llama-server", bin_srv },
+            { "llama-bench", bin_bench },
+            { "llama-gguf-split", bin_split },
+        };
+        j["models"] = {
+            { "total", models.size() },
+            { "healthy", healthy_models },
+            { "warnings", warn_models },
+            { "broken", broken_models },
+        };
+        j["servers_running"] = servers.size();
+        j["config_path"] = newt::get_newt_config_path();
+        j["models_dir"] = newt::get_newt_models_dir();
+        std::cout << j.dump(2) << "\n";
+        return (bin_cli.empty() && bin_srv.empty()) ? 1 : 0;
+    }
+
+    const auto c = make_colors();
+    auto check_row = [&](bool ok, bool warn, const std::string & name, const std::string & detail) {
+        const std::string mark = ok ? (c.green + "✓") : (warn ? (c.yellow + "⚠") : (c.red + "✗"));
+        std::cout << "  " << mark << c.reset << " " << newt::utf8_pad(name, 20) << " " << detail << "\n";
+    };
+
+    std::cout << c.bold << c.accent << "◆ Newt Doctor" << c.reset << " — System & Model Diagnostics\n\n";
+    std::cout << c.bold << "Binaries:" << c.reset << "\n";
+    check_row(!bin_cli.empty(),   false, "llama-cli",        bin_cli.empty()   ? "Not found next to newt or in PATH" : bin_cli);
+    check_row(!bin_srv.empty(),   false, "llama-server",     bin_srv.empty()   ? "Not found next to newt or in PATH" : bin_srv);
+    check_row(!bin_bench.empty(), true,  "llama-bench",      bin_bench.empty() ? "Optional (needed for `newt bench`)" : bin_bench);
+    check_row(!bin_split.empty(), true,  "llama-gguf-split", bin_split.empty() ? "Optional (needed for shard merge)" : bin_split);
+
+    std::cout << "\n" << c.bold << "Hardware & Acceleration:" << c.reset << "\n";
+    check_row(hw.has_gpu(), true, "GPU Backend", hw.has_gpu() ? hw.backend_summary : "No GPU backend detected (CPU mode)");
+    check_row(hw.host_ram_available >= (2ULL << 30), true, "Host RAM",
+              newt::format_bytes(hw.host_ram_available) + " free / " + newt::format_bytes(hw.host_ram_total) + " total");
+
+    std::cout << "\n" << c.bold << "Library & Servers:" << c.reset << "\n";
+    check_row(broken_models == 0, warn_models > 0, "Local Models",
+              std::to_string(models.size()) + " total (" + std::to_string(healthy_models) + " healthy, " +
+              std::to_string(warn_models) + " warnings, " + std::to_string(broken_models) + " broken)");
+    check_row(true, false, "Managed Servers", std::to_string(servers.size()) + " running");
+    check_row(true, false, "Config & Theme", newt::get_newt_config_path() + " (" + cfg.theme + ")");
+    return (bin_cli.empty() && bin_srv.empty()) ? 1 : 0;
+}
+
+int cmd_ls(const std::vector<std::string> & args) {
+    const bool as_json = has_flag(args, "--json");
+    const auto hw = newt::detect_hardware(true);
+    const auto models = newt::discover_local_models(hw, merge_extra_dirs(args), true);
+
+    if (as_json) {
+        json arr = json::array();
+        for (const auto & m : models) {
+            const uint64_t sz = m.info.total_shards_size > 0 ? m.info.total_shards_size : m.info.file_size;
+            arr.push_back({
+                { "name", m.name },
+                { "source", m.source },
+                { "path", m.path },
+                { "architecture", m.info.architecture },
+                { "quant", m.info.quant_label },
+                { "size_bytes", sz },
+                { "valid", m.info.valid() },
+                { "verdict", newt::verdict_label(m.fit.verdict) },
+                { "has_zaya_diff", m.info.has_zaya_diff },
+                { "mtp_draft_path", m.mtp_draft_path },
+                { "mmproj_path", m.mmproj_path },
+            });
+        }
+        std::cout << arr.dump(2) << "\n";
+        return 0;
+    }
+
+    const auto c = make_colors();
     if (models.empty()) {
         std::cout << c.yellow << "No local GGUF models found." << c.reset << "\n"
                   << "Try `newt pull llama3.2` or launch `newt` to browse models.\n";
@@ -140,12 +301,68 @@ int cmd_ls(const std::vector<std::string> & extra_dirs) {
     return 0;
 }
 
+int cmd_rm(const std::vector<std::string> & args) {
+    const auto c = make_colors();
+    if (args.empty()) {
+        std::cerr << "Usage: newt rm <model> [--yes]\n";
+        return 1;
+    }
+    const bool yes = has_flag(args, "--yes") || has_flag(args, "-y");
+    const std::string query = args[0];
+
+    const auto hw = newt::detect_hardware(false);
+    const auto models = newt::discover_local_models(hw, merge_extra_dirs({}), true);
+    newt::local_model m;
+    if (!newt::find_local_model(query, models, hw, m)) {
+        std::cerr << c.red << "Model not found locally: " << query << c.reset << "\n";
+        return 1;
+    }
+
+    const uint64_t sz = m.info.total_shards_size > 0 ? m.info.total_shards_size : m.info.file_size;
+    if (!yes) {
+        std::cout << "Delete " << c.bold << m.name << c.reset << " (" << newt::format_bytes(sz) << ") at " << m.path << "? [y/N] " << std::flush;
+        std::string ans;
+        if (!std::getline(std::cin, ans) || (ans != "y" && ans != "Y" && ans != "yes")) {
+            std::cout << "Cancelled.\n";
+            return 0;
+        }
+    }
+
+    size_t removed = 0;
+    uint64_t freed = 0;
+    std::string err;
+    if (!newt::remove_local_model(m, removed, freed, err)) {
+        std::cerr << c.red << "✗ " << err << c.reset << "\n";
+        return 1;
+    }
+    std::cout << c.green << "✓ Removed " << removed << " file(s), freed " << newt::format_bytes(freed) << "." << c.reset << "\n";
+    return 0;
+}
+
+int cmd_theme(const std::vector<std::string> & args) {
+    const auto c = make_colors();
+    auto cfg = newt::load_config();
+    if (args.empty()) {
+        std::cout << "Current theme: " << c.accent << cfg.theme << c.reset << "\n"
+                  << "Available: emerald, midnight, amber, mono\n";
+        return 0;
+    }
+    const auto id = newt::parse_theme_id(args[0]);
+    cfg.theme = newt::theme_id_name(id);
+    if (!newt::save_config(cfg)) {
+        std::cerr << c.red << "Failed to save theme to " << newt::get_newt_config_path() << c.reset << "\n";
+        return 1;
+    }
+    std::cout << c.green << "✓ TUI theme set to " << cfg.theme << c.reset << "\n";
+    return 0;
+}
+
 int cmd_search(const std::vector<std::string> & args) {
     const auto c = make_colors();
     const auto hw = newt::detect_hardware(true);
 
     if (args.empty()) {
-        std::cout << c.bold << "Newt Starter Catalog (pre-checked against your hardware)" << c.reset << "\n";
+        std::cout << c.bold << c.accent << "◆ Newt Starter Catalog" << c.reset << " (pre-checked against your hardware)\n";
         std::cout << c.muted << "Use `newt pull <alias>` or `newt search <query>` for live Hugging Face search.\n\n" << c.reset;
         std::cout << c.bold
                   << newt::utf8_pad("ALIAS", 16) << " "
@@ -168,7 +385,6 @@ int cmd_search(const std::vector<std::string> & args) {
         query += args[i];
     }
 
-    // If query looks like a repo id ("org/repo"), list its quantizations with hardware fit badges.
     if (query.find('/') != std::string::npos) {
         std::string err;
         auto files = newt::list_hf_ggufs(query, hw, err);
@@ -239,13 +455,14 @@ int cmd_pull(const std::vector<std::string> & args) {
 int cmd_check(const std::vector<std::string> & args) {
     const auto c = make_colors();
     if (args.empty()) {
-        std::cerr << "Usage: newt check <model|path> [--ctx N] [--exact] [--scan-weights]\n";
+        std::cerr << "Usage: newt check <model|path> [--ctx N] [--exact] [--scan-weights] [--json]\n";
         return 1;
     }
     const std::string query = args[0];
     uint32_t ctx = 4096;
     bool exact = false;
     bool scan_weights = false;
+    bool as_json = false;
     for (size_t i = 1; i < args.size(); ++i) {
         if ((args[i] == "--ctx" || args[i] == "-c") && i + 1 < args.size()) {
             ctx = static_cast<uint32_t>(std::stoul(args[++i]));
@@ -253,11 +470,13 @@ int cmd_check(const std::vector<std::string> & args) {
             exact = true;
         } else if (args[i] == "--scan-weights") {
             scan_weights = true;
+        } else if (args[i] == "--json") {
+            as_json = true;
         }
     }
 
     const auto hw = newt::detect_hardware(true);
-    const auto models = newt::discover_local_models(hw, {}, true);
+    const auto models = newt::discover_local_models(hw, merge_extra_dirs({}), true);
     newt::local_model m;
     if (!newt::find_local_model(query, models, hw, m)) {
         std::cerr << c.red << "Model not found locally: " << query << c.reset << "\n";
@@ -267,6 +486,39 @@ int cmd_check(const std::vector<std::string> & args) {
     const auto info = scan_weights ? newt::inspect_gguf(m.path, true) : m.info;
     const uint32_t use_ctx = (ctx != 4096) ? ctx : m.fit.context_length;
     const auto fit = newt::check_model_fit(info, hw, use_ctx, exact, m.mtp_draft_path, m.mtp_draft_bytes);
+
+    if (as_json) {
+        json j;
+        j["name"] = m.name;
+        j["path"] = m.path;
+        j["valid"] = info.valid();
+        j["verdict"] = newt::verdict_label(fit.verdict);
+        j["headline"] = fit.headline;
+        j["advice"] = fit.advice;
+        j["architecture"] = info.architecture;
+        j["quant"] = info.quant_label;
+        j["param_count"] = info.param_count;
+        j["n_layers"] = info.n_layers;
+        j["n_tensors"] = info.n_tensors;
+        j["n_kv"] = info.n_kv;
+        j["context_length"] = fit.context_length;
+        j["model_bytes"] = fit.model_bytes;
+        j["kv_cache_bytes"] = fit.kv_cache_bytes;
+        j["overhead_bytes"] = fit.overhead_bytes;
+        j["total_required_bytes"] = fit.total_required_bytes;
+        j["recommended_args"] = fit.recommended_args;
+        j["issues"] = json::array();
+        for (const auto & iss : info.issues) {
+            j["issues"].push_back({
+                { "code", iss.code },
+                { "message", iss.message },
+                { "suggestion", iss.suggestion },
+                { "auto_repairable", iss.auto_repairable },
+            });
+        }
+        std::cout << j.dump(2) << "\n";
+        return (fit.verdict == newt::fit_verdict::WONT_FIT || fit.verdict == newt::fit_verdict::BROKEN_GGUF) ? 2 : 0;
+    }
 
     std::cout << c.bold << "Model:     " << c.reset << m.name << "\n"
               << c.bold << "Path:      " << c.reset << m.path << "\n";
@@ -394,7 +646,7 @@ int cmd_run(const std::string & argv0, const std::vector<std::string> & args) {
     }
 
     const auto hw = newt::detect_hardware(true);
-    const auto models = newt::discover_local_models(hw, {}, true);
+    const auto models = newt::discover_local_models(hw, merge_extra_dirs({}), true);
     newt::local_model m;
     if (!newt::find_local_model(query, models, hw, m)) {
         const std::string resolved = newt::resolve_model_alias(query);
@@ -456,7 +708,7 @@ int cmd_serve(const std::string & argv0, const std::vector<std::string> & args) 
     }
 
     const auto hw = newt::detect_hardware(true);
-    const auto models = newt::discover_local_models(hw, {}, true);
+    const auto models = newt::discover_local_models(hw, merge_extra_dirs({}), true);
     newt::local_model m;
     if (!newt::find_local_model(query, models, hw, m)) {
         std::cerr << c.red << "Model not found locally: " << query << c.reset << "\n";
@@ -484,9 +736,28 @@ int cmd_serve(const std::string & argv0, const std::vector<std::string> & args) 
     return 0;
 }
 
-int cmd_ps() {
-    const auto c = make_colors();
+int cmd_ps(const std::vector<std::string> & args) {
     const auto servers = newt::list_servers(true);
+    if (has_flag(args, "--json")) {
+        json arr = json::array();
+        for (const auto & s : servers) {
+            arr.push_back({
+                { "pid", s.pid },
+                { "model_name", s.model_name },
+                { "model_path", s.model_path },
+                { "url", s.url },
+                { "host", s.host },
+                { "port", s.port },
+                { "healthy", s.healthy },
+                { "started_at", s.started_at },
+                { "log_path", s.log_path },
+            });
+        }
+        std::cout << arr.dump(2) << "\n";
+        return 0;
+    }
+
+    const auto c = make_colors();
     if (servers.empty()) {
         std::cout << c.muted << "No Newt-managed servers running." << c.reset << "\n";
         return 0;
@@ -533,7 +804,7 @@ int cmd_bench(const std::string & argv0, const std::vector<std::string> & args) 
         return 1;
     }
     const auto hw = newt::detect_hardware(true);
-    const auto models = newt::discover_local_models(hw, {}, true);
+    const auto models = newt::discover_local_models(hw, merge_extra_dirs({}), true);
     newt::local_model m;
     if (!newt::find_local_model(args[0], models, hw, m)) {
         std::cerr << c.red << "Model not found: " << args[0] << c.reset << "\n";
@@ -581,7 +852,16 @@ int main(int argc, char ** argv) {
         return cmd_ls(rest);
     }
     if (cmd == "hw" || cmd == "info") {
-        return cmd_hw();
+        return cmd_hw(rest);
+    }
+    if (cmd == "doctor" || cmd == "diag") {
+        return cmd_doctor(argv0, rest);
+    }
+    if (cmd == "rm" || cmd == "remove" || cmd == "delete") {
+        return cmd_rm(rest);
+    }
+    if (cmd == "theme") {
+        return cmd_theme(rest);
     }
     if (cmd == "search" || cmd == "catalog") {
         return cmd_search(rest);
@@ -602,7 +882,7 @@ int main(int argc, char ** argv) {
         return cmd_serve(argv0, rest);
     }
     if (cmd == "ps") {
-        return cmd_ps();
+        return cmd_ps(rest);
     }
     if (cmd == "stop") {
         return cmd_stop(rest);

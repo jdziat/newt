@@ -1994,11 +1994,14 @@ target_link_libraries(bench-ce-chunked-cpu PRIVATE ggml Threads::Threads)
 # test-newt - Newt TUI/CLI core: GGUF inspector & non-destructive repairer, hardware fit checker, Ollama/local model discovery, UTF-8 TUI helpers
 add_executable(test-newt
     test-newt.cpp
+    ${PROJECT_SOURCE_DIR}/tools/newt/newt-chat.cpp
+    ${PROJECT_SOURCE_DIR}/tools/newt/newt-config.cpp
     ${PROJECT_SOURCE_DIR}/tools/newt/newt-gguf.cpp
     ${PROJECT_SOURCE_DIR}/tools/newt/newt-hardware.cpp
     ${PROJECT_SOURCE_DIR}/tools/newt/newt-models.cpp
     ${PROJECT_SOURCE_DIR}/tools/newt/newt-runner.cpp
     ${PROJECT_SOURCE_DIR}/tools/newt/tui-screen.cpp
+    ${PROJECT_SOURCE_DIR}/tools/newt/newt-tui.cpp
 )
 target_include_directories(test-newt PRIVATE ${PROJECT_SOURCE_DIR}/tools/newt)
 target_link_libraries(test-newt PRIVATE common llama Threads::Threads)

@@ -1,6 +1,10 @@
+#include "newt-chat.h"
+#include "newt-config.h"
 #include "newt-gguf.h"
 #include "newt-hardware.h"
 #include "newt-models.h"
+#include "newt-runner.h"
+#include "newt-tui.h"
 #include "tui-screen.h"
 
 #include "ggml.h"
@@ -452,9 +456,279 @@ void test_aliases_and_discovery(const fs::path & tmp) {
 void test_tui_utf8_helpers() {
     CHECK(newt::utf8_display_width("✓ GPU") == 5, "utf8_display_width handles multi-byte symbols");
     CHECK(newt::utf8_display_width("\033[32m✓ GPU\033[0m") == 5, "utf8_display_width skips ANSI CSI escapes");
+    CHECK(newt::utf8_display_width("日本語") == 6, "CJK characters have display width 2 each");
     CHECK(newt::utf8_display_width(newt::utf8_truncate("abcdefghij", 5)) == 5, "utf8_truncate clips to exact width");
     CHECK(newt::utf8_display_width(newt::utf8_pad("hi", 8)) == 8, "utf8_pad pads to exact width");
     CHECK(newt::utf8_display_width(newt::make_progress_bar(0.5, 10)) == 10, "make_progress_bar has exact column width");
+    CHECK(newt::utf8_display_width(newt::make_subcell_bar(0.37, 16)) == 16, "make_subcell_bar has exact column width");
+    CHECK(newt::utf8_display_width(newt::make_sparkline({ 10.0, 40.0, 80.0, 20.0 }, 12)) == 12, "make_sparkline has exact column width");
+
+    const auto wrapped = newt::wrap_text_lines("hello world this is a long line for wrapping", 12);
+    CHECK(wrapped.size() >= 3, "wrap_text_lines wraps long paragraphs");
+    for (const auto & ln : wrapped) {
+        CHECK(newt::utf8_display_width(ln) <= 12, "wrapped line must not exceed max_cols");
+    }
+}
+
+void test_tui_screen_engine() {
+    // 1. Escape & SGR-1006 mouse parser
+    {
+        newt::tui_event ev;
+        CHECK(newt::parse_escape_sequence("[A", ev) && ev.key == newt::tui_key::UP, "parse UP");
+        CHECK(newt::parse_escape_sequence("[Z", ev) && ev.key == newt::tui_key::SHIFT_TAB, "parse SHIFT_TAB");
+        CHECK(newt::parse_escape_sequence("[5~", ev) && ev.key == newt::tui_key::PAGE_UP, "parse PAGE_UP");
+        CHECK(newt::parse_escape_sequence("[6~", ev) && ev.key == newt::tui_key::PAGE_DOWN, "parse PAGE_DOWN");
+        CHECK(newt::parse_escape_sequence("[3~", ev) && ev.key == newt::tui_key::DEL, "parse DEL");
+        CHECK(newt::parse_escape_sequence("OP", ev) && ev.key == newt::tui_key::F1, "parse F1");
+
+        CHECK(newt::parse_escape_sequence("[<0;15;4M", ev) &&
+              ev.key == newt::tui_key::MOUSE &&
+              ev.mouse_action == newt::tui_mouse_action::PRESS &&
+              ev.mouse_button == 0 && ev.mouse_col == 15 && ev.mouse_row == 4, "parse SGR left click");
+        CHECK(newt::parse_escape_sequence("[<64;20;10M", ev) &&
+              ev.key == newt::tui_key::MOUSE &&
+              ev.mouse_action == newt::tui_mouse_action::SCROLL_UP, "parse SGR scroll up");
+        CHECK(newt::parse_escape_sequence("[<65;20;10M", ev) &&
+              ev.key == newt::tui_key::MOUSE &&
+              ev.mouse_action == newt::tui_mouse_action::SCROLL_DOWN, "parse SGR scroll down");
+    }
+
+    // 2. Virtual double-buffered diffing & TrueColor
+    {
+        newt::tui_screen scr;
+        scr.init_virtual(60, 16, newt::color_depth::TRUECOLOR);
+        scr.begin_frame();
+        scr.draw_panel(1, 1, 60, 16, "Test Panel", "Right", true, false);
+        scr.put_text(3, 3, 20, "Hello 日本語", { scr.palette().fg_primary, scr.palette().bg_panel, newt::ATTR_BOLD });
+        // Out-of-bounds calls must be safe no-ops
+        scr.put_text(-5, 999, 50, "OOB", { scr.palette().fg_primary, scr.palette().bg_panel, 0 });
+        scr.flush();
+
+        const std::string f1 = scr.last_frame_ansi();
+        CHECK(f1.find("\033[?2026h") != std::string::npos, "flush must emit DEC sync begin");
+        CHECK(f1.find("\033[?2026l") != std::string::npos, "flush must emit DEC sync end");
+        CHECK(f1.find("\033[38;2;") != std::string::npos, "TRUECOLOR must emit 24-bit RGB SGR");
+        CHECK(newt::utf8_display_width(scr.row_text(3)) == 60, "row with wide CJK must preserve exact screen width");
+
+        // Second identical frame must emit minimal diff (zero cell updates)
+        scr.begin_frame();
+        scr.draw_panel(1, 1, 60, 16, "Test Panel", "Right", true, false);
+        scr.put_text(3, 3, 20, "Hello 日本語", { scr.palette().fg_primary, scr.palette().bg_panel, newt::ATTR_BOLD });
+        scr.flush();
+        const std::string f2 = scr.last_frame_ansi();
+        CHECK(f2.size() < 40, "identical second frame must produce empty diff (got " + std::to_string(f2.size()) + " bytes)");
+    }
+
+    // 3. NO_COLOR mode emits zero ANSI color codes
+    {
+        newt::tui_screen scr;
+        scr.init_virtual(50, 14, newt::color_depth::NONE);
+        scr.begin_frame();
+        scr.draw_panel(1, 1, 50, 14, "NoColor", "", true, false);
+        scr.flush();
+        const std::string f = scr.last_frame_ansi();
+        CHECK(f.find("38;2;") == std::string::npos && f.find("38;5;") == std::string::npos,
+              "color_depth::NONE must not emit color escape sequences");
+    }
+}
+
+void test_config_persistence(const fs::path & tmp) {
+    const fs::path cfg_path = tmp / "config.json";
+    newt::newt_config cfg;
+    cfg.theme = "midnight";
+    cfg.sort_mode = "size";
+    cfg.default_port = 9090;
+    cfg.show_thinking = false;
+    cfg.extra_dirs = { "/data/models-a", "/data/models-b" };
+
+    newt::model_launch_profile p;
+    p.ctx_size = 32768;
+    p.n_gpu_layers = 40;
+    p.flash_attn = 1;
+    p.spec_mode = "zaya";
+    p.draft_max = 7;
+    p.reasoning_budget = 2048;
+    p.temperature = 0.4;
+    p.port = 8088;
+    cfg.model_profiles["/data/models-a/test.gguf"] = p;
+
+    newt::bench_cache_entry b;
+    b.pp_tps = 1512.4;
+    b.tg_tps = 186.9;
+    b.file_size = 4800000000ull;
+    b.timestamp = "2026-01-01 12:00";
+    cfg.bench_cache["/data/models-a/test.gguf"] = b;
+
+    CHECK(newt::save_config(cfg, cfg_path.string()), "save_config should succeed");
+    const auto loaded = newt::load_config(cfg_path.string());
+    CHECK(loaded.theme == "midnight", "theme round-trip");
+    CHECK(loaded.sort_mode == "size", "sort_mode round-trip");
+    CHECK(loaded.default_port == 9090, "default_port round-trip");
+    CHECK(!loaded.show_thinking, "show_thinking round-trip");
+    CHECK(loaded.extra_dirs.size() == 2 && loaded.extra_dirs[1] == "/data/models-b", "extra_dirs round-trip");
+    CHECK(loaded.model_profiles.count("/data/models-a/test.gguf") == 1, "model_profiles round-trip");
+    CHECK(loaded.model_profiles.at("/data/models-a/test.gguf").ctx_size == 32768, "profile ctx_size round-trip");
+    CHECK(loaded.bench_cache.count("/data/models-a/test.gguf") == 1, "bench_cache round-trip");
+    CHECK(std::abs(loaded.bench_cache.at("/data/models-a/test.gguf").tg_tps - 186.9) < 0.01, "bench tg_tps round-trip");
+
+    const auto extra = p.to_extra_args(false);
+    CHECK(!extra.empty(), "to_extra_args should emit CLI overrides");
+}
+
+void test_chat_sse_and_think_parser() {
+    // 1. SSE parsing
+    {
+        const auto d1 = newt::parse_sse_chat_line(
+            R"(data: {"choices":[{"delta":{"content":"Hello","reasoning_content":"Plan"}}],"timings":{"predicted_per_second":142.5,"predicted_n":32}})");
+        CHECK(d1.valid && !d1.is_done, "valid SSE delta");
+        CHECK(d1.content == "Hello", "SSE content parsed");
+        CHECK(d1.reasoning == "Plan", "SSE reasoning_content parsed");
+        CHECK(std::abs(d1.predicted_per_second - 142.5) < 0.01 && d1.predicted_n == 32, "SSE timings parsed");
+
+        const auto d_done = newt::parse_sse_chat_line("data: [DONE]");
+        CHECK(d_done.valid && d_done.is_done, "SSE [DONE] parsed");
+
+        const auto d_comment = newt::parse_sse_chat_line(": keepalive");
+        CHECK(!d_comment.valid, "SSE comment ignored");
+    }
+
+    // 2. Inline <think> separation
+    {
+        std::string think, ans;
+        newt::split_inline_think_tags("<think>step 1\nstep 2</think>\nFinal answer.", think, ans);
+        CHECK(think == "step 1\nstep 2", "explicit <think> extracted");
+        CHECK(ans == "Final answer.", "answer after </think> extracted");
+
+        newt::split_inline_think_tags("implicit reasoning</think>\nDone!", think, ans);
+        CHECK(think == "implicit reasoning", "implicit opening think extracted");
+        CHECK(ans == "Done!", "answer after implicit </think> extracted");
+
+        newt::split_inline_think_tags("No think tags at all.", think, ans);
+        CHECK(think.empty() && ans == "No think tags at all.", "plain response untouched");
+    }
+}
+
+void test_model_removal(const fs::path & tmp) {
+    const fs::path rm_dir = tmp / "removal";
+    const auto bytes = build_synthetic_gguf(synth_opts{});
+    const fs::path s1 = rm_dir / "rmtest-00001-of-00002.gguf";
+    const fs::path s2 = rm_dir / "rmtest-00002-of-00002.gguf";
+    write_bytes(s1, bytes);
+    write_bytes(s2, bytes);
+
+    newt::hardware_info hw;
+    hw.host_ram_total = 32ULL << 30;
+    hw.host_ram_available = 24ULL << 30;
+    const auto models = newt::discover_local_models(hw, { rm_dir.string() }, false);
+    CHECK(models.size() == 1, "should discover 1 sharded model for removal");
+    if (!models.empty()) {
+        size_t n_rm = 0;
+        uint64_t freed = 0;
+        std::string err;
+        CHECK(newt::remove_local_model(models[0], n_rm, freed, err), "remove_local_model should remove split shards: " + err);
+        CHECK(n_rm == 2 && freed == bytes.size() * 2, "should remove both shards");
+        CHECK(!fs::exists(s1) && !fs::exists(s2), "both shard files should be deleted");
+    }
+
+    // Ollama-managed models must be protected from direct file deletion
+    newt::local_model ollama_m;
+    ollama_m.source = "ollama";
+    ollama_m.name = "test:latest";
+    ollama_m.path = s1.string();
+    size_t n_rm = 0;
+    uint64_t freed = 0;
+    std::string err;
+    CHECK(!newt::remove_local_model(ollama_m, n_rm, freed, err), "ollama models must refuse direct deletion");
+}
+
+void test_headless_tui_all_views_and_sizes() {
+    newt::hardware_info hw;
+    hw.os_name = "Linux";
+    hw.arch_name = "x86_64";
+    hw.cpu_physical_cores = 16;
+    hw.cpu_threads = 32;
+    hw.host_ram_total = 64ULL << 30;
+    hw.host_ram_available = 48ULL << 30;
+    hw.total_vram = 24ULL << 30;
+    hw.free_vram = 20ULL << 30;
+    hw.backend_summary = "Test GPU (24.0 GiB)";
+    newt::hardware_device dev;
+    dev.name = "GPU0";
+    dev.description = "Test GPU 24GB";
+    dev.type = "GPU";
+    dev.is_gpu = true;
+    dev.memory_total = 24ULL << 30;
+    dev.memory_free = 20ULL << 30;
+    hw.devices.push_back(dev);
+
+    newt::local_model m;
+    m.name = "TestModel-8B-Q4_K_M";
+    m.source = "newt";
+    m.path = "/models/test-8b.gguf";
+    m.info.magic_ok = true;
+    m.info.version = 3;
+    m.info.architecture = "llama";
+    m.info.quant_label = "Q4_K_M";
+    m.info.file_size = 4800ULL * 1024 * 1024;
+    m.info.total_shards_size = m.info.file_size;
+    m.info.param_count = 8000000000ull;
+    m.info.n_layers = 32;
+    m.info.context_length = 16384;
+    m.info.has_chat_template = true;
+    m.info.has_zaya_diff = true;
+    m.info.kv_preview.push_back({ "general.architecture", "llama" });
+    m.info.kv_preview.push_back({ "llama.context_length", "16384" });
+    m.info.tensors.push_back({ "blk.0.attn_q.weight", { 4096, 4096 }, GGML_TYPE_Q4_K, 0, 9437184 });
+    m.fit = newt::check_model_fit(m.info, hw, 8192, false);
+
+    newt::server_record srv;
+    srv.pid = 4242;
+    srv.model_name = m.name;
+    srv.model_path = m.path;
+    srv.host = "127.0.0.1";
+    srv.port = 8080;
+    srv.url = "http://127.0.0.1:8080";
+    srv.alive = true;
+    srv.healthy = true;
+
+    const std::vector<std::pair<int, int>> sizes = { { 60, 20 }, { 80, 24 }, { 120, 36 }, { 160, 44 } };
+    for (const auto & [w, h] : sizes) {
+        for (int tab = 0; tab < 5; ++tab) {
+            newt::tui_preview_options opts;
+            opts.width = w;
+            opts.height = h;
+            opts.tab = tab;
+            opts.theme = static_cast<newt::tui_theme_id>(tab % 4);
+            const auto res = newt::render_tui_preview(opts, hw, { m }, { srv });
+            CHECK(static_cast<int>(res.rows.size()) == h, "rendered row count matches height");
+            CHECK(res.rows[0].find("newt") != std::string::npos, "header contains newt brand mark");
+            for (int r = 0; r < h; ++r) {
+                CHECK(static_cast<int>(newt::utf8_display_width(res.rows[static_cast<size_t>(r)])) == w,
+                      "row display width must match terminal width at " + std::to_string(w) + "x" + std::to_string(h) + " tab=" + std::to_string(tab));
+            }
+        }
+    }
+
+    // Verify Doctor KV & Tensor sub-views + all 3 power modals
+    for (int sub = 0; sub < 3; ++sub) {
+        newt::tui_preview_options opts;
+        opts.width = 120;
+        opts.height = 36;
+        opts.tab = 3;
+        opts.doctor_subtab = sub;
+        const auto res = newt::render_tui_preview(opts, hw, { m }, { srv });
+        CHECK(static_cast<int>(res.rows.size()) == 36, "doctor subtab rendered cleanly");
+    }
+    for (int m_i = 0; m_i < 3; ++m_i) {
+        newt::tui_preview_options opts;
+        opts.width = 120;
+        opts.height = 36;
+        opts.open_palette       = (m_i == 0);
+        opts.open_launch_config = (m_i == 1);
+        opts.open_help          = (m_i == 2);
+        const auto res = newt::render_tui_preview(opts, hw, { m }, { srv });
+        CHECK(static_cast<int>(res.rows.size()) == 36, "modal rendered cleanly");
+    }
 }
 
 } // namespace
@@ -469,6 +743,11 @@ int main() {
     test_hardware_fit();
     test_aliases_and_discovery(tmp);
     test_tui_utf8_helpers();
+    test_tui_screen_engine();
+    test_config_persistence(tmp);
+    test_chat_sse_and_think_parser();
+    test_model_removal(tmp);
+    test_headless_tui_all_views_and_sizes();
 
     fs::remove_all(tmp, ec);
 

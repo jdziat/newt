@@ -122,6 +122,7 @@ std::string builtin_chat_template(const std::string & arch_or_preset);
 std::string format_bytes(uint64_t bytes);
 std::string format_params(uint64_t params);
 std::string gguf_file_type_label(uint32_t file_type);
+std::string gguf_tensor_type_name(uint32_t tensor_type);
 
 // Detect split GGUF filename pattern `...-00001-of-00004.gguf`.
 bool parse_split_filename(const std::string & path, std::string & prefix, uint32_t & idx_1based, uint32_t & total);

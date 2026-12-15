@@ -1,5 +1,9 @@
 set(CORE_TARGET newt-core)
 add_library(${CORE_TARGET} STATIC
+    newt-chat.h
+    newt-chat.cpp
+    newt-config.h
+    newt-config.cpp
     newt-gguf.h
     newt-gguf.cpp
     newt-hardware.h
