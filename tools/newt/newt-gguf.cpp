@@ -855,6 +855,8 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     bool dup_tensor = false;
     bool misaligned = false;
     bool bad_tensor_type = false;
+    bool has_trunk_blk0 = false;
+    bool has_nextn_eh_proj = false;
 
     for (uint64_t i = 0; i < res.n_tensors; ++i) {
         gguf_tensor_record tr;
@@ -905,10 +907,19 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
         if (!seen_tensors.insert(tr.name).second) {
             dup_tensor = true;
         }
+        if (tr.name == "per_layer_token_embd.weight") {
+            res.ple_weight_bytes = tr.byte_size;
+        } else if (tr.name == "blk.0.attn_norm.weight" || tr.name == "blk.0.hc_attn_norm.weight") {
+            has_trunk_blk0 = true;
+        } else if (tr.name.size() >= 20 &&
+                   tr.name.compare(tr.name.size() - 20, 20, "nextn.eh_proj.weight") == 0) {
+            has_nextn_eh_proj = true;
+        }
         total_params += ne;
         res.tensors.push_back(std::move(tr));
     }
 
+    res.is_mtp_only = has_nextn_eh_proj && !has_trunk_blk0;
     res.param_count = total_params;
     res.header_end = r.pos;
     res.data_offset = align_up(r.pos, res.alignment);

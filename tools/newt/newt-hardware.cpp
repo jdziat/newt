@@ -307,7 +307,9 @@ model_fit_report check_model_fit(
     const gguf_inspection & info,
     const hardware_info & hw,
     uint32_t target_ctx,
-    bool try_llama_fit) {
+    bool try_llama_fit,
+    const std::string & mtp_draft_path,
+    uint64_t mtp_draft_bytes) {
 
     model_fit_report r;
     r.model_bytes = info.total_shards_size > 0 ? info.total_shards_size : info.file_size;
@@ -396,6 +398,12 @@ model_fit_report check_model_fit(
                           / static_cast<double>(hw.host_ram_total);
     }
 
+    const uint64_t mtp_extra_vram = (!mtp_draft_path.empty() && mtp_draft_bytes > 0)
+        ? (mtp_draft_bytes + (384ULL * 1024ULL * 1024ULL))
+        : 0;
+    const bool has_ple = info.ple_weight_bytes > 0 && info.ple_weight_bytes < r.total_required_bytes;
+    const uint64_t required_without_ple = has_ple ? (r.total_required_bytes - info.ple_weight_bytes) : r.total_required_bytes;
+
     if (hw.has_gpu() && r.total_required_bytes <= vram_budget) {
         r.verdict = fit_verdict::FITS_GPU;
         if (!r.used_llama_fit) {
@@ -405,6 +413,17 @@ model_fit_report check_model_fit(
         r.headline = "Fits fully in GPU VRAM (" + format_bytes(r.total_required_bytes) + " / "
                      + format_bytes(usable_vram) + " free)";
         r.advice = "Optimal speed: all layers offloaded to GPU with Flash Attention.";
+    } else if (hw.has_gpu() && !hw.unified_memory && has_ple &&
+               required_without_ple <= vram_budget && info.ple_weight_bytes <= ram_budget) {
+        // Offloading only per_layer_token_embd.weight to CPU keeps all compute layers on GPU
+        // (far faster than partial layer offload on 16-24 GiB GPUs).
+        r.verdict = fit_verdict::FITS_GPU;
+        r.offload_ple_to_cpu = true;
+        r.n_gpu_layers = 999;
+        r.use_flash_attn = true;
+        r.headline = "Fits on GPU with PLE table in RAM (" + format_bytes(required_without_ple)
+                     + " VRAM + " + format_bytes(info.ple_weight_bytes) + " RAM)";
+        r.advice = "All compute layers stay on GPU; per_layer_token_embd.weight is offloaded to CPU RAM.";
     } else if (hw.has_gpu() && !hw.unified_memory && r.total_required_bytes <= combined_budget && vram_budget > r.overhead_bytes + r.kv_cache_bytes) {
         r.verdict = fit_verdict::PARTIAL_OFFLOAD;
         const uint64_t vram_for_weights = vram_budget - (r.overhead_bytes + std::min(r.kv_cache_bytes, vram_budget / 3));
@@ -456,6 +475,10 @@ model_fit_report check_model_fit(
         r.recommended_args.push_back("-fa");
         r.recommended_args.push_back("on");
     }
+    if (r.offload_ple_to_cpu) {
+        r.recommended_args.push_back("-ot");
+        r.recommended_args.push_back("per_layer_token_embd.weight=CPU");
+    }
     if (r.verdict == fit_verdict::CPU_ONLY || r.verdict == fit_verdict::PARTIAL_OFFLOAD) {
         r.recommended_args.push_back("-t");
         r.recommended_args.push_back(std::to_string(r.recommended_threads));
@@ -467,6 +490,28 @@ model_fit_report check_model_fit(
         r.recommended_args.push_back("7");
         r.recommended_args.push_back("--draft-p-min");
         r.recommended_args.push_back("0");
+    } else if (!mtp_draft_path.empty() && r.verdict == fit_verdict::FITS_GPU) {
+        const uint64_t gpu_used = r.offload_ple_to_cpu ? required_without_ple : r.total_required_bytes;
+        bool mtp_fits = (gpu_used + mtp_extra_vram <= vram_budget);
+        if (!mtp_fits && !r.offload_ple_to_cpu && has_ple &&
+            (required_without_ple + mtp_extra_vram <= vram_budget) && info.ple_weight_bytes <= ram_budget) {
+            r.offload_ple_to_cpu = true;
+            r.recommended_args.push_back("-ot");
+            r.recommended_args.push_back("per_layer_token_embd.weight=CPU");
+            mtp_fits = true;
+        }
+        if (mtp_fits) {
+            r.recommended_args.push_back("--model-draft");
+            r.recommended_args.push_back(mtp_draft_path);
+            r.recommended_args.push_back("--spec-type");
+            r.recommended_args.push_back("mtp");
+            r.recommended_args.push_back("--draft-min");
+            r.recommended_args.push_back("1");
+            r.recommended_args.push_back("--draft-max");
+            r.recommended_args.push_back("2");
+            r.recommended_args.push_back("-ngld");
+            r.recommended_args.push_back("99");
+        }
     }
 
     return r;

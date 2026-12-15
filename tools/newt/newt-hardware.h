@@ -57,6 +57,7 @@ struct model_fit_report {
     int32_t n_gpu_layers = 0;   // -1 / 999 => all layers
     uint32_t total_layers = 0;
     bool use_flash_attn = true;
+    bool offload_ple_to_cpu = false;
     int32_t recommended_threads = 4;
 
     double vram_usage_pct = 0.0;
@@ -76,7 +77,9 @@ model_fit_report check_model_fit(
     const gguf_inspection & info,
     const hardware_info & hw,
     uint32_t target_ctx = 4096,
-    bool try_llama_fit = false);
+    bool try_llama_fit = false,
+    const std::string & mtp_draft_path = "",
+    uint64_t mtp_draft_bytes = 0);
 
 // Fast pre-download fit estimate using only file size (used in Hugging Face Discover & quant picker).
 model_fit_report estimate_fit_from_size(

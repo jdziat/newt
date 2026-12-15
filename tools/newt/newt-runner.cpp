@@ -634,6 +634,51 @@ int run_process_capture(const std::string & exe, const std::vector<std::string> 
 #endif
 }
 
+namespace {
+
+void append_recommended_args_respecting_overrides(
+    std::vector<std::string> & dst,
+    const std::vector<std::string> & rec,
+    const std::vector<std::string> & extra) {
+
+    auto has_flag = [&](const std::string & f) {
+        return std::find(extra.begin(), extra.end(), f) != extra.end();
+    };
+    const bool user_spec  = has_flag("--spec-type") || has_flag("--model-draft") || has_flag("-md");
+    const bool user_ctx   = has_flag("-c") || has_flag("--ctx-size");
+    const bool user_ngl   = has_flag("-ngl") || has_flag("--gpu-layers") || has_flag("--n-gpu-layers");
+    const bool user_ot    = has_flag("-ot") || has_flag("--override-tensor");
+    const bool user_fa    = has_flag("-fa") || has_flag("--flash-attn");
+    const bool user_dmax  = has_flag("--draft-max") || has_flag("--draft");
+    const bool user_dmin  = has_flag("--draft-min");
+    const bool user_dpmin = has_flag("--draft-p-min");
+
+    for (size_t i = 0; i < rec.size(); ++i) {
+        const std::string & k = rec[i];
+        const bool has_val = (i + 1 < rec.size() && !rec[i + 1].empty() && rec[i + 1][0] != '-');
+        bool skip = false;
+        if (k == "-c" && user_ctx) skip = true;
+        else if (k == "-ngl" && user_ngl) skip = true;
+        else if (k == "-ot" && user_ot) skip = true;
+        else if (k == "-fa" && user_fa) skip = true;
+        else if ((k == "--model-draft" || k == "--spec-type" || k == "-ngld") && user_spec) skip = true;
+        else if (k == "--draft-max" && (user_dmax || user_spec)) skip = true;
+        else if (k == "--draft-min" && (user_dmin || user_spec)) skip = true;
+        else if (k == "--draft-p-min" && (user_dpmin || user_spec)) skip = true;
+
+        if (skip) {
+            if (has_val) ++i;
+            continue;
+        }
+        dst.push_back(k);
+        if (has_val) {
+            dst.push_back(rec[++i]);
+        }
+    }
+}
+
+} // namespace
+
 int run_chat(
     const std::string & argv0,
     const local_model & model,
@@ -652,7 +697,7 @@ int run_chat(
         args.push_back("-mm");
         args.push_back(model.mmproj_path);
     }
-    args.insert(args.end(), fit.recommended_args.begin(), fit.recommended_args.end());
+    append_recommended_args_respecting_overrides(args, fit.recommended_args, extra_args);
     args.insert(args.end(), extra_args.begin(), extra_args.end());
 
     // Ensure Ctrl+C inside `newt run` exits llama-cli cleanly (freeing VRAM) instead of only interrupting a turn.
@@ -706,7 +751,7 @@ bool start_server(
         args.push_back("--mmproj");
         args.push_back(model.mmproj_path);
     }
-    args.insert(args.end(), fit.recommended_args.begin(), fit.recommended_args.end());
+    append_recommended_args_respecting_overrides(args, fit.recommended_args, extra_args);
     args.insert(args.end(), extra_args.begin(), extra_args.end());
 
     if (foreground) {
