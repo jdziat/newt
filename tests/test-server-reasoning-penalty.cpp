@@ -747,8 +747,8 @@ static void test_reasoning_budget_sampler() {
     // 3. CLI flag --reasoning-budget accepts positive token budgets (e.g. 500) alongside -1 and 0.
     {
         common_params params;
-        const char * argv[] = { "llama-cli", "--reasoning-budget", "500" };
-        const bool ok = common_params_parse(3, const_cast<char **>(argv), params, LLAMA_EXAMPLE_CLI);
+        const char * argv[] = { "llama-cli", "-m", "dummy.gguf", "--reasoning-budget", "500" };
+        const bool ok = common_params_parse(5, const_cast<char **>(argv), params, LLAMA_EXAMPLE_CLI);
         CHECK(ok);
         CHECK(params.reasoning_budget == 500);
         CHECK(params.sampling.reasoning_budget == 500);
