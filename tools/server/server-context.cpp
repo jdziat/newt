@@ -168,11 +168,19 @@ struct server_slot {
     // ref: https://github.com/ggml-org/llama.cpp/pull/17808
     std::vector<int32_t> i_batch_dft;
 
-    // ZAYA1.5 Single-Forward self-speculative state (verify + bidirectional mask canvas in 1 pass)
+    // ZAYA1.5 Single-Forward self-speculative state + online throughput-adaptive bs=1 <-> SF controller
     llama_tokens zaya_sf_pending_draft;
-    int32_t      zaya_sf_n_verify  = 0;
-    int32_t      zaya_sf_n_canvas  = 0;
-    int32_t      zaya_sf_draft_len = 0;
+    int32_t      zaya_sf_n_verify    = 0;
+    int32_t      zaya_sf_n_canvas    = 0;
+    int32_t      zaya_sf_draft_len   = 0;
+    bool         zaya_sf_bs1_step    = false;
+    bool         zaya_sf_bypass      = false;
+    int32_t      zaya_sf_bypass_rem  = 0;
+    int32_t      zaya_sf_cooldown    = 32;
+    int32_t      zaya_sf_steps       = 0;
+    int32_t      zaya_bs1_steps      = 0;
+    double       zaya_sf_ema_tps     = 0.0;
+    double       zaya_bs1_ema_tps    = 0.0;
 
     std::vector<completion_token_output> generated_token_probs;
 
@@ -311,9 +319,17 @@ struct server_slot {
         drafted.clear();
         i_batch_dft.clear();
         zaya_sf_pending_draft.clear();
-        zaya_sf_n_verify  = 0;
-        zaya_sf_n_canvas  = 0;
-        zaya_sf_draft_len = 0;
+        zaya_sf_n_verify    = 0;
+        zaya_sf_n_canvas    = 0;
+        zaya_sf_draft_len   = 0;
+        zaya_sf_bs1_step    = false;
+        zaya_sf_bypass      = false;
+        zaya_sf_bypass_rem  = 0;
+        zaya_sf_cooldown    = 32;
+        zaya_sf_steps       = 0;
+        zaya_bs1_steps      = 0;
+        zaya_sf_ema_tps     = 0.0;
+        zaya_bs1_ema_tps    = 0.0;
         generated_tokens.clear();
         generated_token_probs.clear();
 
@@ -3340,6 +3356,20 @@ private:
                 }
             }
 
+            slot.zaya_sf_bs1_step = false;
+            const bool zaya_sf_avail = (n_draft_max > 0 && common_speculative_is_zaya_sf(slot.spec) && !server_bench_rows::get() && batch.n_tokens == 0);
+            static const bool zaya_sf_adaptive = []() {
+                const char * e = getenv("LLAMA_ZAYA_SF_ADAPTIVE");
+                return !e || e[0] != '0';
+            }();
+            if (zaya_sf_avail && zaya_sf_adaptive && (slot.zaya_bs1_steps < 4 || slot.zaya_sf_bypass)) {
+                // Run pure bs=1 decode either to calibrate steady-state bs=1 throughput (first 4 tokens:
+                // 2 warmup/graph-capture + 2 steady-state) or during an adaptive cooldown window.
+                slot.zaya_sf_bs1_step = true;
+                slot.zaya_sf_pending_draft.clear();
+                n_draft_max = 0;
+            }
+
             if (n_draft_max > 0 && common_speculative_is_zaya_sf(slot.spec) && !server_bench_rows::get() && batch.n_tokens == 0) {
                 if (mctx) {
                     GGML_ABORT("not supported by multimodal");
@@ -4172,6 +4202,7 @@ private:
                 batch.logits   + i,
             };
 
+            const int64_t t_zaya_step_start = ggml_time_us();
             llama_set_zaya_single_forward(ctx, (batch_zaya_sf_nv > 0 && i == 0 && n_tokens == batch.n_tokens) ? batch_zaya_sf_nv : 0);
             const int ret = llama_decode(ctx, batch_view);
             if (batch_zaya_sf_nv > 0) {
@@ -4380,6 +4411,26 @@ private:
                 // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
                 const int64_t t_current = ggml_time_us();
 
+                if (slot.zaya_sf_bs1_step) {
+                    slot.zaya_sf_bs1_step = false;
+                    // Skip steps 0..1 (warmup + one-time CUDA/HIP graph capture) when calibrating steady-state bs=1 speed.
+                    if (slot.zaya_bs1_steps >= 2) {
+                        const double step_tps = 1e6 / (double) std::max<int64_t>(1, t_current - t_zaya_step_start);
+                        slot.zaya_bs1_ema_tps = (slot.zaya_bs1_steps == 2)
+                            ? step_tps
+                            : (0.25 * step_tps + 0.75 * slot.zaya_bs1_ema_tps);
+                    }
+                    slot.zaya_bs1_steps++;
+                    if (slot.zaya_sf_bypass) {
+                        if (--slot.zaya_sf_bypass_rem <= 0) {
+                            slot.zaya_sf_bypass  = false;
+                            slot.zaya_sf_steps   = 0;
+                            slot.zaya_sf_ema_tps = 0.0;
+                            SLT_DBG(slot, "zaya_sf adaptive: re-probing Single-Forward (bs1=%.1f t/s)\n", slot.zaya_bs1_ema_tps);
+                        }
+                    }
+                }
+
                 slot.n_decoded += 1;
 
                 if (slot.n_decoded == 1) {
@@ -4561,6 +4612,27 @@ private:
                         /*n_accepted=*/  (int32_t) n_accepted,
                         /*id_last=*/     slot.sampled,
                         /*n_draft=*/     sf_k);
+
+                    if (sf_nv > 1 && slot.zaya_bs1_ema_tps > 0.0) {
+                        const int64_t dt_us    = std::max<int64_t>(1, ggml_time_us() - t_zaya_step_start);
+                        const double  step_tps = (double) (1 + n_accepted) * 1e6 / (double) dt_us;
+                        slot.zaya_sf_ema_tps = (slot.zaya_sf_steps == 0)
+                            ? step_tps
+                            : (0.35 * step_tps + 0.65 * slot.zaya_sf_ema_tps);
+                        slot.zaya_sf_steps++;
+                        if (slot.zaya_sf_steps >= 3) {
+                            if (slot.zaya_sf_ema_tps < 0.96 * slot.zaya_bs1_ema_tps) {
+                                slot.zaya_sf_bypass     = true;
+                                slot.zaya_sf_bypass_rem = slot.zaya_sf_cooldown;
+                                slot.zaya_sf_cooldown   = std::min<int32_t>(96, slot.zaya_sf_cooldown + 32);
+                                slot.zaya_sf_pending_draft.clear();
+                                SLT_DBG(slot, "zaya_sf adaptive: switching to bs=1 for %d tokens (sf=%.1f < bs1=%.1f t/s)\n",
+                                        slot.zaya_sf_bypass_rem, slot.zaya_sf_ema_tps, slot.zaya_bs1_ema_tps);
+                            } else {
+                                slot.zaya_sf_cooldown = 32;
+                            }
+                        }
+                    }
                 }
 
                 SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());

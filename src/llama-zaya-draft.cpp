@@ -61,7 +61,39 @@ struct llama_zaya_draft {
     bool                      step_has_probs = false;
     bool                      step_ready     = false;
 
+    // Persistent single-shot GPU Markov rollout graph (for p_min <= 0):
+    // Runs base = diff_output @ h_in + all n_draft Markov steps in ONE graph compute with 0 inter-step syncs.
+    std::vector<uint8_t>      fast_gbuf;
+    ggml_context *            fast_gctx    = nullptr;
+    ggml_cgraph *             fast_gf      = nullptr;
+    ggml_tensor *             fast_h_in    = nullptr;
+    ggml_tensor *             fast_tok0_in = nullptr;
+    ggml_tensor *             fast_out_all = nullptr;
+    int32_t                   fast_n_hidden = 0;
+    int32_t                   fast_n_draft  = 0;
+    bool                      fast_ready    = false;
+
+    void reset_fast_graph() {
+        if (sched) {
+            ggml_backend_sched_reset(sched);
+        }
+        if (fast_gctx) {
+            ggml_free(fast_gctx);
+            fast_gctx = nullptr;
+        }
+        fast_gf       = nullptr;
+        fast_h_in     = nullptr;
+        fast_tok0_in  = nullptr;
+        fast_out_all  = nullptr;
+        fast_n_hidden = 0;
+        fast_n_draft  = 0;
+        fast_ready    = false;
+    }
+
     void reset_step_graph() {
+        if (sched) {
+            ggml_backend_sched_reset(sched);
+        }
         if (step_gctx) {
             ggml_free(step_gctx);
             step_gctx = nullptr;
@@ -75,6 +107,7 @@ struct llama_zaya_draft {
     }
 
     ~llama_zaya_draft() {
+        reset_fast_graph();
         reset_step_graph();
         if (sched) {
             ggml_backend_sched_free(sched);
@@ -145,7 +178,8 @@ static bool zaya_draft_build_w2_t(llama_zaya_draft * d) {
     if (!d->ctx_w2) {
         return false;
     }
-    d->w2_t = ggml_new_tensor_2d(d->ctx_w2, GGML_TYPE_F16, mr, n_vocab);
+    const ggml_type w2_t_type = (mr % 32 == 0) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    d->w2_t = ggml_new_tensor_2d(d->ctx_w2, w2_t_type, mr, n_vocab);
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(d->backend_main);
     d->buf_w2 = ggml_backend_alloc_ctx_tensors_from_buft(d->ctx_w2, buft);
     if (!d->buf_w2) {
@@ -234,7 +268,7 @@ struct llama_zaya_draft * llama_zaya_draft_init(struct llama_context * ctx_tgt) 
     if (d->backend_cpu && d->backend_cpu != d->backend_main) {
         backends.push_back(d->backend_cpu);
     }
-    d->sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 64, false, true);
+    d->sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 256, false, true);
     if (!d->sched) {
         return nullptr;
     }
@@ -273,8 +307,86 @@ int32_t llama_zaya_draft_step(
     if (!draft || !hidden || !out_tokens || n_hidden <= 0 || n_draft <= 0) {
         return 0;
     }
-    const int64_t n_embd  = draft->n_embd;
-    const int64_t n_vocab = draft->n_vocab;
+    const int64_t n_embd     = draft->n_embd;
+    const int64_t n_vocab    = draft->n_vocab;
+    const bool    has_markov = (draft->w2_t != nullptr && draft->model->zaya_diff_markov_w1 != nullptr);
+    const bool    need_probs = (p_min > 0.0f);
+    const int32_t eff_draft  = (!has_markov && n_hidden == 1) ? 1 : n_draft;
+
+    // Fast path (p_min <= 0): run diff_output @ hidden + all eff_draft Markov steps in ONE persistent
+    // GPU graph with zero inter-step host syncs, zero base_buf copy, and automatic CUDA/HIP graph capture.
+    if (!need_probs) {
+        if (!draft->fast_ready || draft->fast_n_hidden != n_hidden || draft->fast_n_draft != eff_draft) {
+            draft->reset_fast_graph();
+            const size_t n_nodes_est = (size_t) (16 + eff_draft * 8);
+            draft->fast_gbuf.resize(ggml_tensor_overhead() * (n_nodes_est + 16) + ggml_graph_overhead_custom(n_nodes_est + 16, false));
+            ggml_init_params gp{ draft->fast_gbuf.size(), draft->fast_gbuf.data(), true };
+            draft->fast_gctx = ggml_init(gp);
+            draft->fast_gf   = ggml_new_graph_custom(draft->fast_gctx, n_nodes_est + 16, false);
+
+            draft->fast_h_in = ggml_new_tensor_2d(draft->fast_gctx, GGML_TYPE_F32, n_embd, n_hidden);
+            ggml_set_input(draft->fast_h_in);
+            ggml_tensor * base = ggml_mul_mat(draft->fast_gctx, draft->model->zaya_diff_output, draft->fast_h_in); // [n_vocab, n_hidden]
+
+            ggml_tensor * prev_tok = nullptr;
+            if (has_markov) {
+                draft->fast_tok0_in = ggml_new_tensor_1d(draft->fast_gctx, GGML_TYPE_I32, 1);
+                ggml_set_input(draft->fast_tok0_in);
+                prev_tok = draft->fast_tok0_in;
+            }
+
+            ggml_tensor * out_cat = nullptr;
+            for (int32_t i = 0; i < eff_draft; ++i) {
+                const int32_t col = std::min(i, n_hidden - 1);
+                ggml_tensor * base_i = ggml_view_2d(
+                        draft->fast_gctx, base, n_vocab, 1, base->nb[1], (size_t) col * base->nb[1]);
+                ggml_tensor * logits = base_i;
+                if (has_markov) {
+                    ggml_tensor * e    = ggml_get_rows(draft->fast_gctx, draft->model->zaya_diff_markov_w1, prev_tok); // [mr, 1]
+                    ggml_tensor * bias = ggml_mul_mat(draft->fast_gctx, draft->w2_t, e);                               // [n_vocab, 1]
+                    // Put bias first so ggml-cuda fuses mul_mat_vec_q + add_bias into one kernel.
+                    logits = ggml_add(draft->fast_gctx, bias, base_i);
+                }
+                ggml_tensor * tok_i = ggml_argmax(draft->fast_gctx, logits); // [1] I32
+                prev_tok = tok_i;
+                out_cat  = out_cat ? ggml_concat(draft->fast_gctx, out_cat, tok_i, 0) : tok_i;
+            }
+
+            draft->fast_out_all = out_cat;
+            ggml_set_output(draft->fast_out_all);
+            ggml_build_forward_expand(draft->fast_gf, draft->fast_out_all);
+
+            ggml_backend_sched_reset(draft->sched);
+            if (!ggml_backend_sched_alloc_graph(draft->sched, draft->fast_gf)) {
+                draft->reset_fast_graph();
+                return 0;
+            }
+            draft->fast_n_hidden = n_hidden;
+            draft->fast_n_draft  = eff_draft;
+            draft->fast_ready    = true;
+        }
+
+        ggml_backend_tensor_set(draft->fast_h_in, hidden, 0, (size_t) n_embd * (size_t) n_hidden * sizeof(float));
+        if (draft->fast_tok0_in) {
+            const int32_t prev0 = std::clamp<int32_t>(id_last, 0, (int32_t) n_vocab - 1);
+            ggml_backend_tensor_set(draft->fast_tok0_in, &prev0, 0, sizeof(int32_t));
+        }
+
+        const ggml_status st = ggml_backend_sched_graph_compute(draft->sched, draft->fast_gf);
+        if (st != GGML_STATUS_SUCCESS) {
+            return 0;
+        }
+
+        std::vector<int32_t> raw_out((size_t) eff_draft, 0);
+        ggml_backend_tensor_get(draft->fast_out_all, raw_out.data(), 0, (size_t) eff_draft * sizeof(int32_t));
+        for (int32_t i = 0; i < eff_draft; ++i) {
+            out_tokens[i] = (llama_token) std::clamp<int32_t>(raw_out[(size_t) i], 0, (int32_t) n_vocab - 1);
+        }
+        return eff_draft;
+    }
+
+    // Slow/prob-gated path (p_min > 0): invalidates fast_ready since both share draft->sched
+    draft->fast_ready = false;
     if (!zaya_draft_ensure_base_buf(draft, n_hidden)) {
         return 0;
     }
@@ -307,11 +419,9 @@ int32_t llama_zaya_draft_step(
         }
     }
 
-    // 2. Autoregressive Markov chain across draft steps i = 0 .. n_draft - 1:
+    // 2. Autoregressive Markov chain across draft steps i = 0 .. n_draft - 1 (p_min > 0 path):
     //    logits_i = base[:, min(i, n_hidden - 1)] + w2_T @ w1[prev]
     //    100% GPU-resident persistent graph: zero per-token realloc and zero 262k D2H copy/CPU exp().
-    const bool has_markov = (draft->w2_t != nullptr && draft->model->zaya_diff_markov_w1 != nullptr);
-    const bool need_probs = (p_min > 0.0f);
 
     // Build persistent step graph once (rebuilt only if need_probs mode changes or base_buf was resized).
     if (!draft->step_ready || draft->step_has_probs != need_probs) {

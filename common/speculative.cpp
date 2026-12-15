@@ -40,11 +40,13 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_DFLASH,
     COMMON_SPECULATIVE_TYPE_DEAGLE,
     COMMON_SPECULATIVE_TYPE_DSPARK,
-    COMMON_SPECULATIVE_TYPE_ZAYA_DIFF
+    COMMON_SPECULATIVE_TYPE_ZAYA_DIFF,
+    COMMON_SPECULATIVE_TYPE_AUTO
 };
 
 const std::map<std::string, enum common_speculative_type> common_speculative_type_from_name_map = {
     {"none",           COMMON_SPECULATIVE_TYPE_NONE},
+    {"auto",           COMMON_SPECULATIVE_TYPE_AUTO},
     {"draft",          COMMON_SPECULATIVE_TYPE_DRAFT},
     {"eagle3",         COMMON_SPECULATIVE_TYPE_EAGLE3},
     {"ngram_simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
@@ -2475,6 +2477,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DEAGLE:       return "deagle";
         case COMMON_SPECULATIVE_TYPE_DSPARK:       return "dspark";
         case COMMON_SPECULATIVE_TYPE_ZAYA_DIFF:    return "zaya_diff";
+        case COMMON_SPECULATIVE_TYPE_AUTO:         return "auto";
         default:                                    return "unknown";
     }
 }
@@ -2571,7 +2574,9 @@ common_speculative * common_speculative_init(
         bool has_deagle        = !params.deagle_model_path.empty() ||
                                   (params.type == COMMON_SPECULATIVE_TYPE_DEAGLE);
         bool has_dspark        = (params.type == COMMON_SPECULATIVE_TYPE_DSPARK);
-        bool has_zaya_diff     = (params.type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF);
+        bool has_zaya_diff     = (params.type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF) ||
+                                 (params.type == COMMON_SPECULATIVE_TYPE_AUTO &&
+                                  llama_model_has_zaya_diff_heads(llama_get_model(ctx_tgt)));
 
         // In a more complex implementation we could use the same implementation but with different parameters.
         // This was initially used in PR-18471 but removed to simplify the code.

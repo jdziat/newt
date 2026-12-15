@@ -760,6 +760,8 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
             res.split_no = static_cast<uint32_t>(uval);
         } else if (key == "split.count") {
             if (uval > res.split_count) res.split_count = static_cast<uint32_t>(uval);
+        } else if (key == "zaya.single_forward.mask_token_id" || key == "zaya.single_forward.block_size") {
+            res.has_zaya_diff = true;
         }
 
         if (vtype == GGUF_TYPE_UINT32 || vtype == GGUF_TYPE_INT32 ||
