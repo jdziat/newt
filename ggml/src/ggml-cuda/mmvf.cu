@@ -356,9 +356,9 @@ static __global__ void mul_mat_vec_f(
     }
 }
 
-// Vectorized BF16 x F32 matvec fast path for ncols_dst == 1 (8 BF16 elements = 16B uint4 per thread per iter).
-// Avoids shared-memory syncs when ncols <= 512 (1 warp/row, 4 rows/block) and maximizes HBM bandwidth for wide rows.
-template <int ROWS_PER_BLOCK, int WARPS_PER_ROW>
+// Vectorized BF16 x F32 matvec fast path for ncols_dst in 1..5 (8 BF16 elements = 16B uint4 per thread per iter).
+// Reads BF16 weights once per row across all ncols_dst columns, avoiding shared-memory syncs when ncols <= 512.
+template <int ROWS_PER_BLOCK, int WARPS_PER_ROW, int NCOLS_DST>
 static __global__ void mul_mat_vec_bf16_vec8(
         const nv_bfloat16 * __restrict__ x,
         const float       * __restrict__ y,
@@ -366,6 +366,8 @@ static __global__ void mul_mat_vec_bf16_vec8(
         const int ncols8,
         const int nrows,
         const int stride_row8,
+        const int stride_col_y4,
+        const int stride_col_dst,
         const uint3 channel_ratio,
         const int stride_channel_x8,
         const int stride_channel_y4,
@@ -392,56 +394,94 @@ static __global__ void mul_mat_vec_bf16_vec8(
             return;
         }
         const uint4 * x8 = x8_base + (int64_t) row * stride_row8;
-        float sum = 0.0f;
-        for (int col8 = lane; col8 < ncols8; col8 += warp_size) {
-            const uint4  w  = x8[col8];
-            const float4 y0 = y4[col8 * 2 + 0];
-            const float4 y1 = y4[col8 * 2 + 1];
-            sum = fmaf(__uint_as_float(w.x << 16),        y0.x, sum);
-            sum = fmaf(__uint_as_float(w.x & 0xFFFF0000u), y0.y, sum);
-            sum = fmaf(__uint_as_float(w.y << 16),        y0.z, sum);
-            sum = fmaf(__uint_as_float(w.y & 0xFFFF0000u), y0.w, sum);
-            sum = fmaf(__uint_as_float(w.z << 16),        y1.x, sum);
-            sum = fmaf(__uint_as_float(w.z & 0xFFFF0000u), y1.y, sum);
-            sum = fmaf(__uint_as_float(w.w << 16),        y1.z, sum);
-            sum = fmaf(__uint_as_float(w.w & 0xFFFF0000u), y1.w, sum);
+        float sum[NCOLS_DST];
+        #pragma unroll
+        for (int j = 0; j < NCOLS_DST; ++j) {
+            sum[j] = 0.0f;
         }
-        sum = warp_reduce_sum<warp_size>(sum);
-        if (lane == 0) {
-            dst_p[row] = sum;
+        for (int col8 = lane; col8 < ncols8; col8 += warp_size) {
+            const uint4 w  = x8[col8];
+            const float w0 = __uint_as_float(w.x << 16);
+            const float w1 = __uint_as_float(w.x & 0xFFFF0000u);
+            const float w2 = __uint_as_float(w.y << 16);
+            const float w3 = __uint_as_float(w.y & 0xFFFF0000u);
+            const float w4 = __uint_as_float(w.z << 16);
+            const float w5 = __uint_as_float(w.z & 0xFFFF0000u);
+            const float w6 = __uint_as_float(w.w << 16);
+            const float w7 = __uint_as_float(w.w & 0xFFFF0000u);
+            #pragma unroll
+            for (int j = 0; j < NCOLS_DST; ++j) {
+                const float4 y0 = y4[(int64_t) j * stride_col_y4 + col8 * 2 + 0];
+                const float4 y1 = y4[(int64_t) j * stride_col_y4 + col8 * 2 + 1];
+                sum[j] = fmaf(w0, y0.x, sum[j]);
+                sum[j] = fmaf(w1, y0.y, sum[j]);
+                sum[j] = fmaf(w2, y0.z, sum[j]);
+                sum[j] = fmaf(w3, y0.w, sum[j]);
+                sum[j] = fmaf(w4, y1.x, sum[j]);
+                sum[j] = fmaf(w5, y1.y, sum[j]);
+                sum[j] = fmaf(w6, y1.z, sum[j]);
+                sum[j] = fmaf(w7, y1.w, sum[j]);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < NCOLS_DST; ++j) {
+            sum[j] = warp_reduce_sum<warp_size>(sum[j]);
+            if (lane == 0) {
+                dst_p[(int64_t) j * stride_col_dst + row] = sum[j];
+            }
         }
     } else {
         constexpr int block_size = WARPS_PER_ROW * warp_size;
         const int row = blockIdx.x;
         const int tid = threadIdx.x;
         const uint4 * x8 = x8_base + (int64_t) row * stride_row8;
-        float sum = 0.0f;
-        for (int col8 = tid; col8 < ncols8; col8 += block_size) {
-            const uint4  w  = x8[col8];
-            const float4 y0 = y4[col8 * 2 + 0];
-            const float4 y1 = y4[col8 * 2 + 1];
-            sum = fmaf(__uint_as_float(w.x << 16),        y0.x, sum);
-            sum = fmaf(__uint_as_float(w.x & 0xFFFF0000u), y0.y, sum);
-            sum = fmaf(__uint_as_float(w.y << 16),        y0.z, sum);
-            sum = fmaf(__uint_as_float(w.y & 0xFFFF0000u), y0.w, sum);
-            sum = fmaf(__uint_as_float(w.z << 16),        y1.x, sum);
-            sum = fmaf(__uint_as_float(w.z & 0xFFFF0000u), y1.y, sum);
-            sum = fmaf(__uint_as_float(w.w << 16),        y1.z, sum);
-            sum = fmaf(__uint_as_float(w.w & 0xFFFF0000u), y1.w, sum);
+        float sum[NCOLS_DST];
+        #pragma unroll
+        for (int j = 0; j < NCOLS_DST; ++j) {
+            sum[j] = 0.0f;
         }
-        sum = warp_reduce_sum<warp_size>(sum);
-        __shared__ float s_sum[WARPS_PER_ROW];
-        if ((tid & (warp_size - 1)) == 0) {
-            s_sum[tid / warp_size] = sum;
+        for (int col8 = tid; col8 < ncols8; col8 += block_size) {
+            const uint4 w  = x8[col8];
+            const float w0 = __uint_as_float(w.x << 16);
+            const float w1 = __uint_as_float(w.x & 0xFFFF0000u);
+            const float w2 = __uint_as_float(w.y << 16);
+            const float w3 = __uint_as_float(w.y & 0xFFFF0000u);
+            const float w4 = __uint_as_float(w.z << 16);
+            const float w5 = __uint_as_float(w.z & 0xFFFF0000u);
+            const float w6 = __uint_as_float(w.w << 16);
+            const float w7 = __uint_as_float(w.w & 0xFFFF0000u);
+            #pragma unroll
+            for (int j = 0; j < NCOLS_DST; ++j) {
+                const float4 y0 = y4[(int64_t) j * stride_col_y4 + col8 * 2 + 0];
+                const float4 y1 = y4[(int64_t) j * stride_col_y4 + col8 * 2 + 1];
+                sum[j] = fmaf(w0, y0.x, sum[j]);
+                sum[j] = fmaf(w1, y0.y, sum[j]);
+                sum[j] = fmaf(w2, y0.z, sum[j]);
+                sum[j] = fmaf(w3, y0.w, sum[j]);
+                sum[j] = fmaf(w4, y1.x, sum[j]);
+                sum[j] = fmaf(w5, y1.y, sum[j]);
+                sum[j] = fmaf(w6, y1.z, sum[j]);
+                sum[j] = fmaf(w7, y1.w, sum[j]);
+            }
+        }
+        __shared__ float s_sum[WARPS_PER_ROW][NCOLS_DST];
+        const int warp_id = tid / warp_size;
+        const int lane    = tid & (warp_size - 1);
+        #pragma unroll
+        for (int j = 0; j < NCOLS_DST; ++j) {
+            sum[j] = warp_reduce_sum<warp_size>(sum[j]);
+            if (lane == 0) {
+                s_sum[warp_id][j] = sum[j];
+            }
         }
         __syncthreads();
-        if (tid == 0) {
+        if (tid < NCOLS_DST) {
             float total = 0.0f;
             #pragma unroll
             for (int w = 0; w < WARPS_PER_ROW; ++w) {
-                total += s_sum[w];
+                total += s_sum[w][tid];
             }
-            dst_p[row] = total;
+            dst_p[(int64_t) tid * stride_col_dst + row] = total;
         }
     }
 }
@@ -511,9 +551,10 @@ void launch_mul_mat_vec_f_cuda(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
-    if constexpr (std::is_same_v<T, nv_bfloat16> && ncols_dst == 1) {
+    if constexpr (std::is_same_v<T, nv_bfloat16> && ncols_dst <= 5) {
         if (!has_fusion && ids == nullptr &&
             (ncols & 7) == 0 && (stride_row & 7) == 0 &&
+            (stride_col_y & 3) == 0 &&
             (stride_channel_x & 7) == 0 && (stride_sample_x & 7) == 0 &&
             (stride_channel_y & 3) == 0 && (stride_sample_y & 3) == 0 &&
             ((((uintptr_t) x) & 15) == 0) && ((((uintptr_t) y) & 15) == 0)) {
@@ -521,16 +562,18 @@ void launch_mul_mat_vec_f_cuda(
                 constexpr int ROWS_PER_BLOCK = 4;
                 const dim3 grid((unsigned) ((nrows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) nchannels_dst, (unsigned) nsamples_dst);
                 const dim3 block((unsigned) (ROWS_PER_BLOCK * warp_size), 1, 1);
-                mul_mat_vec_bf16_vec8<ROWS_PER_BLOCK, 1><<<grid, block, 0, stream>>>(
+                mul_mat_vec_bf16_vec8<ROWS_PER_BLOCK, 1, ncols_dst><<<grid, block, 0, stream>>>(
                     x, y, dst, (int) (ncols >> 3), (int) nrows, (int) (stride_row >> 3),
+                    (int) (stride_col_y >> 2), (int) stride_col_dst,
                     channel_ratio_fd, (int) (stride_channel_x >> 3), (int) (stride_channel_y >> 2), (int) stride_channel_dst,
                     sample_ratio_fd,  (int) (stride_sample_x  >> 3), (int) (stride_sample_y  >> 2), (int) stride_sample_dst);
             } else {
                 constexpr int WARPS_PER_ROW = 4;
                 const dim3 grid((unsigned) nrows, (unsigned) nchannels_dst, (unsigned) nsamples_dst);
                 const dim3 block((unsigned) (WARPS_PER_ROW * warp_size), 1, 1);
-                mul_mat_vec_bf16_vec8<1, WARPS_PER_ROW><<<grid, block, 0, stream>>>(
+                mul_mat_vec_bf16_vec8<1, WARPS_PER_ROW, ncols_dst><<<grid, block, 0, stream>>>(
                     x, y, dst, (int) (ncols >> 3), (int) nrows, (int) (stride_row >> 3),
+                    (int) (stride_col_y >> 2), (int) stride_col_dst,
                     channel_ratio_fd, (int) (stride_channel_x >> 3), (int) (stride_channel_y >> 2), (int) stride_channel_dst,
                     sample_ratio_fd,  (int) (stride_sample_x  >> 3), (int) (stride_sample_y  >> 2), (int) stride_sample_dst);
             }
@@ -915,6 +958,9 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
                 return ne11 <= 8;
             } else if (GGML_CUDA_CC_IS_AMD(cc)) {
                 if (bf16_mma_hardware_available(cc)) {
+                    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+                        return ne11 <= 5;
+                    }
                     return ne11 <= 3;
                 }
                 return ne11 <= 8;

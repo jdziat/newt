@@ -2321,6 +2321,77 @@ static void ggml_cuda_mul_mat_batched_cublas_impl(ggml_backend_cuda_context & ct
                     cu_compute_type,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         }
+#if defined(GGML_USE_HIP)
+    } else if (r2 > 1 && r3 == 1 && ne03 == 1 && ne13 == 1 &&
+               (nb02 % nb00) == 0 && (src1->type != src0_type || (nb12 % ts_src1) == 0)) {
+        // On ROCm/hipBLAS, pointer-array hipblasGemmBatchedEx triggers per-call host staging
+        // and Tensile heuristic overhead. For GQA (r2 > 1, ne03 == ne13 == 1), split into r2
+        // strided-batched GEMMs (batch_count = ne02) using hipBLASLt / strided-batched hipBLAS.
+        const int64_t sma = nb02 / nb00;
+        const int64_t smb = r2 * s12;
+        const int64_t smc = r2 * ne1 * ne0;
+        const size_t  ts_dst = (cu_data_type == CUDA_R_32F) ? sizeof(float) : sizeof(cuda_t);
+        for (int64_t g = 0; g < r2; ++g) {
+            const cuda_t * src1_g = src1_ptr + g * s12;
+            char         * dst_g  = dst_t + g * (size_t) (ne1 * ne0) * ts_dst;
+            bool blaslt_ok = false;
+            if (ggml_cuda_blaslt_is_enabled()) {
+                ggml_blaslt_gemm_params lp{};
+                lp.trans_a     = true;
+                lp.trans_b     = false;
+                lp.m           = ne01;
+                lp.n           = ne11;
+                lp.k           = ne10;
+                lp.lda         = nb01 / nb00;
+                lp.ldb         = s11;
+                lp.ldc         = ne0;
+                lp.ldd         = ne0;
+                lp.batch_count = (int32_t) ne02;
+                lp.stride_a    = sma;
+                lp.stride_b    = smb;
+                lp.stride_c    = smc;
+                lp.stride_d    = smc;
+                if constexpr (src0_type == GGML_TYPE_F32) {
+                    lp.dtype_a = GGML_BLASLT_DTYPE_F32;
+                    lp.dtype_b = GGML_BLASLT_DTYPE_F32;
+                } else if constexpr (src0_type == GGML_TYPE_BF16) {
+                    lp.dtype_a = GGML_BLASLT_DTYPE_BF16;
+                    lp.dtype_b = GGML_BLASLT_DTYPE_BF16;
+                } else {
+                    lp.dtype_a = GGML_BLASLT_DTYPE_F16;
+                    lp.dtype_b = GGML_BLASLT_DTYPE_F16;
+                }
+                const bool out_f32 = (dst_t == (char *) dst_ddf);
+                lp.dtype_c = out_f32 ? GGML_BLASLT_DTYPE_F32 : lp.dtype_a;
+                lp.dtype_d = lp.dtype_c;
+                if (cu_compute_type == CUBLAS_COMPUTE_16F) {
+                    lp.compute = GGML_BLASLT_COMPUTE_16F;
+                } else if (src0_type == GGML_TYPE_F32 && !full_f32_math) {
+                    lp.compute = GGML_BLASLT_COMPUTE_32F_FAST_TF32;
+                } else {
+                    lp.compute = GGML_BLASLT_COMPUTE_32F;
+                }
+                lp.alpha = 1.0f;
+                lp.beta  = 0.0f;
+                lp.A     = src0_ptr;
+                lp.B     = src1_g;
+                lp.C     = dst_g;
+                lp.D     = dst_g;
+                blaslt_ok = ggml_cuda_blaslt_gemm_ctx(ctx, id, lp, main_stream);
+            }
+            if (!blaslt_ok) {
+                CUBLAS_CHECK(
+                cublasGemmStridedBatchedEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, ne11, ne10,
+                        alpha, src0_ptr, cu_data_type_a, nb01/nb00, sma,
+                               src1_g,   cu_data_type_b, s11,       smb,
+                        beta,  dst_g,    cu_data_type,   ne0,       smc,
+                        ne02,
+                        cu_compute_type,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        }
+#endif
     } else {
         // use cublasGemmBatchedEx
         const int64_t ne23 = ne12*ne13;
@@ -3833,12 +3904,17 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * out_h
             continue;
         }
 
-        // Multi-token QTIP MoE batches (prefill / ZAYA Single-Forward) run dynamic grouped expert
-        // routing where graph capture overhead outweighs replay benefit; keep them eager so bs=1
-        // decode retains its captured CUDA/HIP graph undisturbed.
-        if (node->op == GGML_OP_QTIP_MUL_MAT_ID && node->ne[2] > 1) {
-            use_cuda_graph = false;
-            break;
+        // Large multi-token QTIP MoE batches (prefill) have varying shapes where graph capture
+        // overhead outweighs replay benefit; small decode/verify batches (<= 8 tokens) stay
+        // graph-captured so speculative verify steps avoid per-kernel CPU launch overhead.
+        if (node->op == GGML_OP_QTIP_MUL_MAT_ID) {
+            if (node->ne[2] > 8) {
+                use_cuda_graph = false;
+                break;
+            }
+            if (node->ne[2] > 1) {
+                has_pool_ops = true;
+            }
         }
 
         // RECURRENT STATE OPS ARE NOT CAPTURED.
@@ -4065,7 +4141,27 @@ static bool ggml_cuda_graph_node_properties_match(ggml_tensor * node, ggml_cuda_
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    uintptr_t h = (uintptr_t) cgraph->nodes[0];
+    if (cgraph->n_nodes > 0) {
+        const ggml_tensor * n0 = cgraph->nodes[0];
+        // Differentiate small batch sizes (<= 8, i.e., decode + speculative verify + MTP catch-up)
+        // and empty-vs-active recurrent snapshot views (e.g., full-accept vs rollback in qwen4exp)
+        // so each small-batch shape keeps its own cached graph without thrashing re-captures.
+        const uint64_t b0 = (uint64_t) ((n0->ne[0] <= 8) ? n0->ne[0] : 9);
+        const uint64_t b1 = (uint64_t) ((n0->ne[1] <= 8) ? n0->ne[1] : 9);
+        const uint64_t b2 = (uint64_t) ((n0->ne[2] <= 8) ? n0->ne[2] : 9);
+        uint64_t empty_mask = 0;
+        const int lim = cgraph->n_nodes < 16 ? cgraph->n_nodes : 16;
+        for (int i = 0; i < lim; ++i) {
+            if (ggml_is_empty(cgraph->nodes[i])) {
+                empty_mask |= (1ULL << i);
+            }
+        }
+        const uint64_t mix = ((uint64_t) (uint32_t) cgraph->n_nodes << 28) ^
+                             (empty_mask << 12) ^ (b2 << 8) ^ (b1 << 4) ^ b0;
+        h ^= (uintptr_t) (mix * 0x9e3779b97f4a7c15ULL);
+    }
+    return (const void *) h;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {

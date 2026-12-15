@@ -1108,17 +1108,23 @@ struct common_speculative_state_mtp_head : public common_speculative_state {
     int argmax_last(float * p_top) const {
         const float * logits = llama_get_logits_ith(ctx_dft, -1);
         int best = 0;
+        float best_val = logits[0];
         for (int v = 1; v < n_vocab; ++v) {
-            if (logits[v] > logits[best]) {
+            if (logits[v] > best_val) {
+                best_val = logits[v];
                 best = v;
             }
         }
         if (p_top) {
-            double sum = 0.0;
+            const float thresh = best_val - 20.0f;
+            float sum = 0.0f;
             for (int v = 0; v < n_vocab; ++v) {
-                sum += std::exp((double) logits[v] - logits[best]);
+                const float lv = logits[v];
+                if (lv > thresh) {
+                    sum += std::exp(lv - best_val);
+                }
             }
-            *p_top = (float) (1.0 / sum);
+            *p_top = 1.0f / sum;
         }
         return best;
     }

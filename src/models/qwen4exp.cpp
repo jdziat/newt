@@ -364,7 +364,8 @@ int64_t llm_build_qwen4exp::spec_row0(llm_graph_input_rs * inp) const {
 // writes `part` ([len]) into columns [col0, col0 + len) of snapshot row `row` of the recurrent r rows (`states_all`)
 void llm_build_qwen4exp::store_snapshot_part(ggml_tensor * states_all, int64_t row, ggml_tensor * part, int64_t col0, int64_t n_embd_row) {
     const size_t es = ggml_element_size(states_all);
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, part),
+    ggml_tensor * src = ggml_is_contiguous(part) ? part : ggml_cont(ctx0, part);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, src,
         ggml_view_1d(ctx0, states_all, ggml_nelements(part), (row*n_embd_row + col0)*es)));
 }
 
@@ -651,13 +652,16 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(llm_graph_input_rs * i
         ggml_tensor * st = state;
         ggml_tensor * out_all = nullptr;
         for (int64_t t = 0; t < n_seq_tokens; ++t) {
-            auto tok4 = [&](ggml_tensor * x) {   // [a, b, T, 1] -> [a, b, 1, 1], token t
-                return ggml_cont(ctx0, ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], 1, x->ne[3], x->nb[1], x->nb[2], x->nb[3], t*x->nb[2]));
+            auto make_cont = [&](ggml_tensor * v) {
+                return ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
             };
-            auto gate_t = ggml_cont(ctx0, ggml_view_3d(ctx0, gate, gate->ne[0], 1, gate->ne[2], gate->nb[1], gate->nb[2], t*gate->nb[1]));   // [H, T, n_seqs] -> [H, 1, n_seqs]
-            auto beta_t = ggml_cont(ctx0, ggml_view_4d(ctx0, beta, beta->ne[0], 1, 1, beta->ne[3], beta->nb[1], beta->nb[2], beta->nb[3], t*beta->nb[2]));
+            auto tok4 = [&](ggml_tensor * x) {   // [a, b, T, 1] -> [a, b, 1, 1], token t
+                return make_cont(ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], 1, x->ne[3], x->nb[1], x->nb[2], x->nb[3], t*x->nb[2]));
+            };
+            auto gate_t = make_cont(ggml_view_3d(ctx0, gate, gate->ne[0], 1, gate->ne[2], gate->nb[1], gate->nb[2], t*gate->nb[1]));   // [H, T, n_seqs] -> [H, 1, n_seqs]
+            auto beta_t = make_cont(ggml_view_4d(ctx0, beta, beta->ne[0], 1, 1, beta->ne[3], beta->nb[1], beta->nb[2], beta->nb[3], t*beta->nb[2]));
             auto r = build_delta_net_autoregressive(tok4(q_conv), tok4(k_conv), tok4(v_conv), gate_t, beta_t, st, il);
-            ggml_tensor * o_t = ggml_reshape_3d(ctx0, ggml_cont(ctx0, r.first), head_v_dim, num_v_heads, 1);
+            ggml_tensor * o_t = ggml_reshape_3d(ctx0, make_cont(r.first), head_v_dim, num_v_heads, 1);
             out_all = out_all ? ggml_concat(ctx0, out_all, o_t, 2) : o_t;
             st = r.second;
             if (t + 1 < n_seq_tokens) {

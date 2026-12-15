@@ -536,7 +536,7 @@ static void test_qtip_2d(ggml_backend_t backend, const char * bname) {
         // Verify per-row packing matches flat packing since (d_in * R) % 8 == 0
         CHECK(qt.packed_bits.size() == (size_t) d_out * (size_t) row_bytes, "qtip packed size mismatch");
 
-        for (int n_tok : { 1, 7 }) {
+        for (int n_tok : { 1, 7, 16, 64 }) {
             auto X = make_random_f32((size_t) n_tok * (size_t) d_in, 9300u + (uint32_t) n_tok * 23u);
             std::vector<double> ref((size_t) n_tok * (size_t) d_out, 0.0);
             for (int t = 0; t < n_tok; ++t) {
@@ -576,7 +576,10 @@ static void test_qtip_2d(ggml_backend_t backend, const char * bname) {
             std::vector<float> got = run_graph_f32(backend, gf, y);
             char lbl[128];
             std::snprintf(lbl, sizeof(lbl), "[%s] qtip_2d L=%d R=%d gs=%d n_tok=%d", bname, L, R, gs, n_tok);
-            compare_f32_vs_f64(lbl, got, ref, 2e-4, 1e-4);
+            const bool   is_gpu = (std::strcmp(bname, "CPU") != 0);
+            const double atol   = (is_gpu && n_tok >= 8) ? 2e-3 : 2e-4;
+            const double rtol   = (is_gpu && n_tok >= 8) ? 1.5e-3 : 1e-4;
+            compare_f32_vs_f64(lbl, got, ref, atol, rtol);
 
             ggml_free(gctx);
             ggml_backend_buffer_free(buf);
@@ -645,7 +648,9 @@ static void test_qtip_id(ggml_backend_t backend, const char * bname) {
         }
 
         const int nx_list[2] = { 1, n_used };
-        const int nt_list[2] = { 1, (d_in == 512) ? 13 : 5 };
+        const std::vector<int> nt_list = (d_in == 512)
+            ? std::vector<int>{ 1, 13, 33, 64 }
+            : ((d_in == 256) ? std::vector<int>{ 1, 5, 64 } : std::vector<int>{ 1, 5 });
         for (int n_x : nx_list) {
             for (int n_tok : nt_list) {
                 auto X = make_random_f32((size_t) n_tok * (size_t) n_x * (size_t) d_in,
@@ -722,7 +727,10 @@ static void test_qtip_id(ggml_backend_t backend, const char * bname) {
                 char lbl[160];
                 std::snprintf(lbl, sizeof(lbl), "[%s] qtip_id d_in=%d gs=%d bias=%d n_x=%d n_tok=%d",
                               bname, d_in, gs, cfg.with_bias ? 1 : 0, n_x, n_tok);
-                compare_f32_vs_f64(lbl, got, ref, 3e-4, 2e-4);
+                const bool   is_gpu = (std::strcmp(bname, "CPU") != 0);
+                const double atol   = (is_gpu && n_tok >= 2) ? 2e-3 : 3e-4;
+                const double rtol   = (is_gpu && n_tok >= 2) ? 1.5e-3 : 2e-4;
+                compare_f32_vs_f64(lbl, got, ref, atol, rtol);
 
                 ggml_free(gctx);
                 ggml_backend_buffer_free(buf);
