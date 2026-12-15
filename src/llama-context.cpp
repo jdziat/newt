@@ -241,7 +241,7 @@ llama_context::llama_context(
     cparams.attn_topk_ratio  = params.attn_topk_ratio;
     // glm-dsa: snapshot rows of the recurrent state (8 at most). deepseek4: the rollback capacity R of the window / compressor rings (extra ring slots, see
     // llama-memory-dsv4.h; 0 = the memory's default of 64), bounded by the context.
-    cparams.n_spec_rollback  = model.arch == LLM_ARCH_DEEPSEEK4 ? std::min<uint32_t>(params.n_spec_rollback, 4096) : std::min<uint32_t>(params.n_spec_rollback, 8);
+    cparams.n_spec_rollback  = model.arch == LLM_ARCH_DEEPSEEK4 ? std::min<uint32_t>(params.n_spec_rollback, 4096) : std::min<uint32_t>(params.n_spec_rollback, 32);
     cparams.loop_kv_mode     = params.loop_kv_mode;
 
     // intialized later

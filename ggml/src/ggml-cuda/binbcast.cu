@@ -668,6 +668,152 @@ void ggml_cuda_op_fused_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     }
 }
 
+template <int k_experts, bool has_residual, bool use_vec4>
+static __global__ void k_moe_weighted_sum_f32(
+        const float * __restrict__ experts,
+        const float * __restrict__ probs,
+        const float * __restrict__ residual,
+        float * __restrict__       dst,
+        const int64_t              ne0,
+        const int                  n_experts_var,
+        const int64_t              n_tok,
+        const int64_t              se1,
+        const int64_t              se2,
+        const int64_t              sp1,
+        const int64_t              sp2,
+        const int64_t              sr1,
+        const int64_t              sd1) {
+    const int n_exp = k_experts > 0 ? k_experts : n_experts_var;
+    const int64_t tok = blockIdx.y;
+    if (tok >= n_tok) {
+        return;
+    }
+
+    const float * p_tok = probs + tok * sp2;
+    const float * e_tok = experts + tok * se2;
+    float * d_tok       = dst + tok * sd1;
+
+    if constexpr (use_vec4) {
+        const int64_t c4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+        const int64_t n4 = ne0 >> 2;
+        if (c4 >= n4) {
+            return;
+        }
+        float4 acc = has_residual
+            ? ((const float4 *) (residual + tok * sr1))[c4]
+            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        if constexpr (k_experts > 0) {
+#pragma unroll
+            for (int e = 0; e < k_experts; ++e) {
+                const float  w = p_tok[e * sp1];
+                const float4 v = ((const float4 *) (e_tok + e * se1))[c4];
+                acc.x = fmaf(v.x, w, acc.x);
+                acc.y = fmaf(v.y, w, acc.y);
+                acc.z = fmaf(v.z, w, acc.z);
+                acc.w = fmaf(v.w, w, acc.w);
+            }
+        } else {
+            for (int e = 0; e < n_exp; ++e) {
+                const float  w = p_tok[e * sp1];
+                const float4 v = ((const float4 *) (e_tok + e * se1))[c4];
+                acc.x = fmaf(v.x, w, acc.x);
+                acc.y = fmaf(v.y, w, acc.y);
+                acc.z = fmaf(v.z, w, acc.z);
+                acc.w = fmaf(v.w, w, acc.w);
+            }
+        }
+        ((float4 *) d_tok)[c4] = acc;
+    } else {
+        const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+        if (c >= ne0) {
+            return;
+        }
+        float acc = has_residual ? residual[tok * sr1 + c] : 0.0f;
+        if constexpr (k_experts > 0) {
+#pragma unroll
+            for (int e = 0; e < k_experts; ++e) {
+                acc = fmaf(e_tok[e * se1 + c], p_tok[e * sp1], acc);
+            }
+        } else {
+            for (int e = 0; e < n_exp; ++e) {
+                acc = fmaf(e_tok[e * se1 + c], p_tok[e * sp1], acc);
+            }
+        }
+        d_tok[c] = acc;
+    }
+}
+
+template <int k_experts, bool has_residual>
+static void launch_moe_weighted_sum_f32(
+        const float * experts, const float * probs, const float * residual, float * dst,
+        const int64_t ne0, const int n_experts_var, const int64_t n_tok,
+        const int64_t se1, const int64_t se2, const int64_t sp1, const int64_t sp2,
+        const int64_t sr1, const int64_t sd1, const bool vec4, cudaStream_t stream) {
+    constexpr int block_size = 256;
+    if (vec4) {
+        const int64_t n4 = ne0 >> 2;
+        const dim3 grid((unsigned int) ((n4 + block_size - 1) / block_size), (unsigned int) n_tok, 1);
+        k_moe_weighted_sum_f32<k_experts, has_residual, true><<<grid, block_size, 0, stream>>>(
+            experts, probs, residual, dst, ne0, n_experts_var, n_tok, se1, se2, sp1, sp2, sr1, sd1);
+    } else {
+        const dim3 grid((unsigned int) ((ne0 + block_size - 1) / block_size), (unsigned int) n_tok, 1);
+        k_moe_weighted_sum_f32<k_experts, has_residual, false><<<grid, block_size, 0, stream>>>(
+            experts, probs, residual, dst, ne0, n_experts_var, n_tok, se1, se2, sp1, sp2, sr1, sd1);
+    }
+}
+
+void ggml_cuda_op_moe_weighted_sum(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * experts,
+        const ggml_tensor * probs,
+        const ggml_tensor * residual,
+        ggml_tensor * dst) {
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 && probs->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(!residual || residual->type == GGML_TYPE_F32);
+
+    const int64_t ne0   = experts->ne[0];
+    const int     n_exp = (int) experts->ne[1];
+    const int64_t n_tok = experts->ne[2];
+
+    const int64_t se1 = experts->nb[1] / sizeof(float);
+    const int64_t se2 = experts->nb[2] / sizeof(float);
+    const int64_t sp1 = probs->nb[1]   / sizeof(float);
+    const int64_t sp2 = probs->nb[2]   / sizeof(float);
+    const int64_t sr1 = residual ? (residual->nb[1] / sizeof(float)) : 0;
+    const int64_t sd1 = dst->nb[1]     / sizeof(float);
+
+    const float * exp_d = (const float *) experts->data;
+    const float * prb_d = (const float *) probs->data;
+    const float * res_d = residual ? (const float *) residual->data : nullptr;
+    float *       dst_d = (float *) dst->data;
+
+    const bool vec4 = (ne0 % 4 == 0) &&
+        (((uintptr_t) exp_d & 15u) == 0u) && (se1 % 4 == 0) && (se2 % 4 == 0) &&
+        (((uintptr_t) dst_d & 15u) == 0u) && (sd1 % 4 == 0) &&
+        (!residual || ((((uintptr_t) res_d & 15u) == 0u) && (sr1 % 4 == 0)));
+
+    cudaStream_t stream = ctx.stream();
+    if (residual != nullptr) {
+        switch (n_exp) {
+            case 2:  launch_moe_weighted_sum_f32<2,  true>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+            case 4:  launch_moe_weighted_sum_f32<4,  true>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+            case 6:  launch_moe_weighted_sum_f32<6,  true>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+            case 8:  launch_moe_weighted_sum_f32<8,  true>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+            default: launch_moe_weighted_sum_f32<0,  true>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+        }
+    } else {
+        switch (n_exp) {
+            case 2:  launch_moe_weighted_sum_f32<2,  false>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+            case 4:  launch_moe_weighted_sum_f32<4,  false>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+            case 6:  launch_moe_weighted_sum_f32<6,  false>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+            case 8:  launch_moe_weighted_sum_f32<8,  false>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+            default: launch_moe_weighted_sum_f32<0,  false>(exp_d, prb_d, res_d, dst_d, ne0, n_exp, n_tok, se1, se2, sp1, sp2, sr1, sd1, vec4, stream); break;
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_op_repeat_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 

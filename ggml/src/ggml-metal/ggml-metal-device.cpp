@@ -290,6 +290,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_glu(ggml_metal_l
                 case GGML_GLU_OP_GEGLU:        op_str = "geglu";        break;
                 case GGML_GLU_OP_SWIGLU:       op_str = "swiglu";       break;
                 case GGML_GLU_OP_SWIGLU_OAI:   op_str = "swiglu_oai";   break;
+                case GGML_GLU_OP_SWIGLU_LIMIT: op_str = "swiglu_limit"; break;
                 case GGML_GLU_OP_GEGLU_ERF:    op_str = "geglu_erf";    break;
                 case GGML_GLU_OP_GEGLU_QUICK:  op_str = "geglu_quick";  break;
                 default: GGML_ABORT("fatal error");
@@ -634,10 +635,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
-    const bool bc_out = op->ne[0] % 64 != 0 || op->ne[1] % 32 != 0;
+    const bool use_tensor = ggml_metal_library_has_tensor(lib) && op->ne[1] >= 48;
 
-    snprintf(base, 256, "kernel_mul_mm_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    const int nr0 = 64;
+    const int nr1 = use_tensor ? 64 : 32;
+    const int nk  = use_tensor ? 64 : 32;
+
+    const bool bc_inp = op->src[0]->ne[0] % nk != 0;
+    const bool bc_out = op->ne[0] % nr0 != 0 || op->ne[1] % nr1 != 0;
+
+    snprintf(base, 256, "kernel_mul_mm%s_%s_%s", use_tensor ? "_tensor" : "", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
     snprintf(name, 256, "%s_bci=%d_bco=%d", base, bc_inp, bc_out);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -652,8 +659,84 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         ggml_metal_cv_free(cv);
     }
 
-    // when the output size is not multiple of 64x32, we need extra smem to prevent out-of-bounds writes
-    res.smem = bc_out ? 8192 : 4096 + 2048;
+    res.nr0 = nr0;
+    res.nr1 = nr1;
+    res.smem = use_tensor ? 16384 : (bc_out ? 8192 : 4096 + 2048);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_tensor_f16(ggml_metal_library_t lib, const ggml_tensor * op) {
+    char base[256];
+    char name[256];
+
+    const ggml_type tsrc0 = op->src[0]->type;
+
+    const int nr0 = 64;
+    const int nr1 = 128;
+
+    const bool bc_out = op->ne[0] % nr0 != 0 || op->ne[1] % nr1 != 0;
+
+    snprintf(base, 256, "kernel_mul_mm_nax_f16_%s", ggml_type_name(tsrc0));
+    snprintf(name, 256, "%s_bco=%d", base, bc_out);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool(cv, false,  FC_MUL_MM + 0);
+        ggml_metal_cv_set_bool(cv, bc_out, FC_MUL_MM + 1);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = nr0;
+    res.nr1  = nr1;
+    // sa = 64*(64+8)*2 = 9216B (fits 3 TGs/core in 32KB Apple TG mem; covers boundary tail sc = 32*64*4 = 8192B)
+    res.smem = 9216;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_tensor_f16_epi(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op,
+        int32_t epi_mode,
+        bool write_f32,
+        bool write_f16) {
+    char base[256];
+    char name[256];
+
+    const ggml_type tsrc0 = op->src[0]->type;
+
+    const int nr0 = 64;
+    const int nr1 = 128;
+
+    const bool bc_out = op->ne[0] % nr0 != 0 || op->ne[1] % nr1 != 0;
+
+    snprintf(base, 256, "kernel_mul_mm_nax_f16_epi_%s", ggml_type_name(tsrc0));
+    snprintf(name, 256, "%s_bco=%d_m=%d_f32=%d_f16=%d", base, bc_out, epi_mode, write_f32, write_f16);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool (cv, false,     FC_MUL_MM + 0);
+        ggml_metal_cv_set_bool (cv, bc_out,    FC_MUL_MM + 1);
+        ggml_metal_cv_set_int32(cv, epi_mode,  FC_MUL_MM + 2);
+        ggml_metal_cv_set_bool (cv, write_f32, FC_MUL_MM + 3);
+        ggml_metal_cv_set_bool (cv, write_f16, FC_MUL_MM + 4);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = nr0;
+    res.nr1  = nr1;
+    res.smem = 9216;
 
     return res;
 }
@@ -856,9 +939,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+    const bool use_tensor = ggml_metal_library_has_tensor(lib) && op->src[2]->ne[1] >= 64;
 
-    snprintf(base, 256, "kernel_mul_mm_id_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    const int nr0 = 64;
+    const int nr1 = use_tensor ? 64 : 32;
+    const int nk  = use_tensor ? 64 : 32;
+
+    const bool bc_inp = op->src[0]->ne[0] % nk != 0;
+
+    snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s", use_tensor ? "_tensor" : "", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
     snprintf(name, 256, "%s_bci=%d", base, bc_inp);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -872,7 +961,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         ggml_metal_cv_free(cv);
     }
 
-    res.smem = 8192;
+    res.nr0  = nr0;
+    res.nr1  = nr1;
+    res.smem = use_tensor ? 16384 : 8192;
 
     return res;
 }
@@ -1313,6 +1404,67 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         ggml_metal_cv_set_int32(cv, ns10, FC_FLASH_ATTN_EXT + 20);
         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT + 21);
         ggml_metal_cv_set_int32(cv, nsg,  FC_FLASH_ATTN_EXT + 22);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_tensor(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op,
+        bool    has_mask,
+        bool    has_sinks,
+        bool    has_bias,
+        bool    has_scap,
+        bool    has_kvpad,
+        bool    write_f16) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    char base[256];
+    char name[256];
+
+    const int32_t dk = (int32_t) op->src[1]->ne[0];
+    const int32_t dv = (int32_t) op->src[2]->ne[0];
+
+    const int32_t ns10 = op->src[1]->nb[1]/op->src[1]->nb[0];
+    const int32_t ns20 = op->src[2]->nb[1]/op->src[2]->nb[0];
+
+    const bool bc_mask = op->src[3] && (op->src[3]->ne[1] % 16 != 0);
+
+    snprintf(base, 256, "kernel_flash_attn_ext_tensor_f16_dk%d_dv%d", dk, dv);
+
+    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_f16=%d_bcm=%d_ns10=%d_ns20=%d",
+            base,
+            has_mask,
+            has_sinks,
+            has_bias,
+            has_scap,
+            has_kvpad,
+            write_f16,
+            bc_mask,
+            ns10,
+            ns20);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT + 0);
+        ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT + 1);
+        ggml_metal_cv_set_bool(cv, has_bias,  FC_FLASH_ATTN_EXT + 2);
+        ggml_metal_cv_set_bool(cv, has_scap,  FC_FLASH_ATTN_EXT + 3);
+        ggml_metal_cv_set_bool(cv, has_kvpad, FC_FLASH_ATTN_EXT + 4);
+        ggml_metal_cv_set_bool(cv, write_f16, FC_FLASH_ATTN_EXT + 5);
+
+        ggml_metal_cv_set_bool(cv, bc_mask, FC_FLASH_ATTN_EXT + 10);
+
+        ggml_metal_cv_set_int32(cv, ns10, FC_FLASH_ATTN_EXT + 20);
+        ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT + 21);
+        ggml_metal_cv_set_int32(cv, 4,    FC_FLASH_ATTN_EXT + 22);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

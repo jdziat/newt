@@ -97,6 +97,10 @@ struct lb_col {
     const float   * x;
 };
 
+static __device__ __forceinline__ float lb_signed(const float v, const uint32_t bit) {
+    return __int_as_float(__float_as_int(v) ^ ((int) (((~bit) & 1u) << 31)));
+}
+
 static __device__ __forceinline__ lb_col lb_column(const lb_params & p, const int64_t c) {
     lb_col q;
     if (p.ids == nullptr) {
@@ -179,7 +183,7 @@ static __global__ void lb_p1_partial(const lb_params p, float * __restrict__ par
                 const float t = xg[c * slice_len + ii];
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    acc[c][k] += ((byte >> k) & 1u) ? t : -t;
+                    acc[c][k] += lb_signed(t, byte >> k);
                 }
             }
         }
@@ -282,14 +286,14 @@ static __global__ void lb_p2(const lb_params p, const float * __restrict__ a, co
             for (int c = 0; c < NB; ++c) {
                 const float4 a0 = *reinterpret_cast<const float4 *>(sa + c * pstride + jb * 8);
                 const float4 a1 = *reinterpret_cast<const float4 *>(sa + c * pstride + jb * 8 + 4);
-                acc[c] += ((byte >> 0) & 1u) ? a0.x : -a0.x;
-                acc[c] += ((byte >> 1) & 1u) ? a0.y : -a0.y;
-                acc[c] += ((byte >> 2) & 1u) ? a0.z : -a0.z;
-                acc[c] += ((byte >> 3) & 1u) ? a0.w : -a0.w;
-                acc[c] += ((byte >> 4) & 1u) ? a1.x : -a1.x;
-                acc[c] += ((byte >> 5) & 1u) ? a1.y : -a1.y;
-                acc[c] += ((byte >> 6) & 1u) ? a1.z : -a1.z;
-                acc[c] += ((byte >> 7) & 1u) ? a1.w : -a1.w;
+                acc[c] += lb_signed(a0.x, byte >> 0);
+                acc[c] += lb_signed(a0.y, byte >> 1);
+                acc[c] += lb_signed(a0.z, byte >> 2);
+                acc[c] += lb_signed(a0.w, byte >> 3);
+                acc[c] += lb_signed(a1.x, byte >> 4);
+                acc[c] += lb_signed(a1.y, byte >> 5);
+                acc[c] += lb_signed(a1.z, byte >> 6);
+                acc[c] += lb_signed(a1.w, byte >> 7);
             }
         }
     }

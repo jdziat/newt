@@ -89,15 +89,13 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             ggml_tensor * k_proj = build_lora_mm(lw.wk, cur); // [n_embd_k, n_tokens]
 
             // Residual path:
-            //   q_res = (q_proj + repeat_kv(k_proj)) * 0.5
+            //   q_res = (q_proj + broadcast_kv(k_proj)) * 0.5
             //   k_res = mean_over_group(q_res)
-            ggml_tensor * q_res = ggml_reshape_3d(ctx0, q_proj, n_embd_head, n_head_0, n_tokens);
-            ggml_tensor * k_4d  = ggml_reshape_4d(ctx0, k_proj, n_embd_head, 1, n_head_kv0, n_tokens);
-            ggml_tensor * k_rep = ggml_repeat_4d(ctx0, k_4d, n_embd_head, n_kv_groups, n_head_kv0, n_tokens);
-            k_rep = ggml_reshape_3d(ctx0, k_rep, n_embd_head, n_head_0, n_tokens);
-            q_res = ggml_scale(ctx0, ggml_add(ctx0, q_res, k_rep), 0.5f);
+            ggml_tensor * q_4d     = ggml_reshape_4d(ctx0, q_proj, n_embd_head, n_kv_groups, n_head_kv0, n_tokens);
+            ggml_tensor * k_4d     = ggml_reshape_4d(ctx0, k_proj, n_embd_head, 1, n_head_kv0, n_tokens);
+            ggml_tensor * q_res_4d = ggml_scale(ctx0, ggml_add(ctx0, q_4d, k_4d), 0.5f);
+            ggml_tensor * q_res    = ggml_reshape_3d(ctx0, q_res_4d, n_embd_head, n_head_0, n_tokens);
 
-            ggml_tensor * q_res_4d = ggml_reshape_4d(ctx0, q_res, n_embd_head, n_kv_groups, n_head_kv0, n_tokens);
             // Put n_kv_groups on ne[0] for ggml_mean -> [1, n_embd_head, n_head_kv0, n_tokens]
             ggml_tensor * k_res_p  = ggml_cont(ctx0, ggml_permute(ctx0, q_res_4d, 1, 0, 2, 3));
             ggml_tensor * k_res    = ggml_reshape_3d(ctx0, ggml_mean(ctx0, k_res_p), n_embd_head, n_head_kv0, n_tokens);
@@ -107,7 +105,12 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             ggml_tensor * qk_3d   = ggml_reshape_3d(ctx0, qk_flat, conv_ch, n_seq_tok, n_seqs);
 
             ggml_tensor * conv_state = mctx_recr->get_r_l(il);
-            ggml_tensor * conv_rs    = build_rs(inp_recr, conv_state, hparams.n_embd_r(), n_seqs);
+            const uint32_t rs_rows   = mctx_recr->get_size() + mctx_recr->get_n_spec();
+            const bool     spec_snap = mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && n_seq_tok >= 2;
+            const int64_t  srow0     = spec_snap ? (int64_t) mctx_recr->get_size() : -1;
+            ggml_tensor * conv_rs    = build_rs(
+                conv_state, inp_recr->s_copy_main, inp_recr->s_copy_extra,
+                hparams.n_embd_r(), n_seqs, mctx_recr->get_n_rs(), kv_head, rs_rows, mctx_recr->get_rs_z());
             ggml_tensor * prev_conv  = ggml_reshape_3d(ctx0, conv_rs, conv_ch, conv_k, n_seqs);
 
             ggml_tensor * qk_pad = ggml_concat(ctx0, prev_conv, qk_3d, 1); // [conv_ch, conv_k + n_seq_tok, n_seqs]
@@ -126,6 +129,22 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                     ggml_view_1d(
                         ctx0, conv_state, ggml_nelements(new_conv),
                         (size_t) kv_head * conv_k * conv_ch * ggml_element_size(new_conv))));
+            if (spec_snap) {
+                // Speculative rollback snapshots: conv state after token t is columns (t + 1 .. t + conv_k) of qk_pad
+                for (int64_t t = 0; t + 1 < n_seq_tok; ++t) {
+                    ggml_tensor * snap = ggml_view_2d(
+                        ctx0, qk_pad, conv_ch, conv_k, qk_pad->nb[1],
+                        (size_t) (t + 1) * qk_pad->nb[1]);
+                    ggml_build_forward_expand(
+                        gf,
+                        ggml_cpy(
+                            ctx0,
+                            snap,
+                            ggml_view_1d(
+                                ctx0, conv_state, conv_ch * conv_k,
+                                (size_t) (srow0 + t) * hparams.n_embd_r() * ggml_element_size(conv_state))));
+                }
+            }
 
             // Step A: Depthwise causal Conv1d (kernel d_k) -> [conv_ch, L_mid, n_seqs] where L_mid = (g_k - 1) + n_seq_tok.
             // Implemented directly with ggml_mul + ggml_add so any cca_time0 (including d_k=2) runs natively on CUDA/Vulkan/CPU/Metal.
@@ -181,8 +200,12 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                 h_grp = ggml_add(ctx0, h_grp, zw.attn_conv_grp_b);
             }
 
-            ggml_tensor * q_conv = ggml_cont(ctx0, ggml_view_2d(ctx0, h_grp, n_embd_q, n_tokens, h_grp->nb[1], 0));
-            ggml_tensor * k_conv = ggml_cont(ctx0, ggml_view_2d(ctx0, h_grp, n_embd_k, n_tokens, h_grp->nb[1], (size_t) n_embd_q * ggml_element_size(h_grp)));
+            ggml_tensor * q_conv = ggml_view_2d(ctx0, h_grp, n_embd_q, n_tokens, h_grp->nb[1], 0);
+            ggml_tensor * k_conv = ggml_view_2d(ctx0, h_grp, n_embd_k, n_tokens, h_grp->nb[1], (size_t) n_embd_q * ggml_element_size(h_grp));
+            if (n_tokens > 1) {
+                q_conv = ggml_cont(ctx0, q_conv);
+                k_conv = ggml_cont(ctx0, k_conv);
+            }
 
             ggml_tensor * Qcur = ggml_add(ctx0, ggml_reshape_3d(ctx0, q_conv, n_embd_head, n_head_0,   n_tokens), q_res);
             ggml_tensor * Kcur = ggml_add(ctx0, ggml_reshape_3d(ctx0, k_conv, n_embd_head, n_head_kv0, n_tokens), k_res);
@@ -195,7 +218,9 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             ggml_tensor * v_del_3d = ggml_reshape_3d(ctx0, v_del_2d, v_half, n_seq_tok, n_seqs);
 
             ggml_tensor * v_state  = mctx_recr->get_s_l(il);
-            ggml_tensor * v_rs     = build_rs(inp_recr, v_state, hparams.n_embd_s(), n_seqs);
+            ggml_tensor * v_rs     = build_rs(
+                v_state, inp_recr->s_copy_main, inp_recr->s_copy_extra,
+                hparams.n_embd_s(), n_seqs, mctx_recr->get_n_rs(), kv_head, rs_rows, mctx_recr->get_rs_z());
             ggml_tensor * v_prev   = ggml_reshape_3d(ctx0, v_rs, v_half, 1, n_seqs);
 
             ggml_tensor * v_del_shifted = v_prev;
@@ -220,6 +245,21 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                     ggml_view_1d(
                         ctx0, v_state, ggml_nelements(v_last),
                         (size_t) kv_head * v_half * ggml_element_size(v_last))));
+            if (spec_snap) {
+                // Speculative rollback snapshots: delayed-value state after token t is v_del_3d[:, t]
+                for (int64_t t = 0; t + 1 < n_seq_tok; ++t) {
+                    ggml_tensor * v_snap = ggml_view_1d(
+                        ctx0, v_del_3d, v_half, (size_t) t * v_del_3d->nb[1]);
+                    ggml_build_forward_expand(
+                        gf,
+                        ggml_cpy(
+                            ctx0,
+                            v_snap,
+                            ggml_view_1d(
+                                ctx0, v_state, v_half,
+                                (size_t) (srow0 + t) * hparams.n_embd_s() * ggml_element_size(v_state))));
+                }
+            }
 
             ggml_tensor * v_full = ggml_concat(ctx0, v_cur_3d, v_del_shifted, 0); // [n_embd_v, n_seq_tok, n_seqs]
             ggml_tensor * Vcur   = ggml_reshape_3d(ctx0, v_full, n_embd_head, n_head_kv0, n_tokens);
@@ -299,12 +339,19 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             ggml_tensor * gate   = build_lora_mm_id(lw.ffn_gate_exps, cur_3d, safe_idx);
             ggml_tensor * par    = ggml_swiglu_split(ctx0, gate, up);
             ggml_tensor * exps   = build_lora_mm_id(lw.ffn_down_exps, par, safe_idx);
-            exps = ggml_mul(ctx0, exps, weights);
-
-            ggml_tensor * moe_out = ggml_view_2d(ctx0, exps, n_embd, n_tokens, exps->nb[2], 0);
-            for (int64_t k = 1; k < n_expert_used; ++k) {
-                ggml_tensor * ek = ggml_view_2d(ctx0, exps, n_embd, n_tokens, exps->nb[2], (size_t) k * exps->nb[1]);
-                moe_out = ggml_add(ctx0, moe_out, ek);
+            ggml_tensor * moe_out = nullptr;
+            if (n_expert_used == 1) {
+                moe_out = ggml_reshape_2d(ctx0, ggml_mul(ctx0, exps, weights), n_embd, n_tokens);
+            } else if (!cparams.kv_grad_passthrough) {
+                moe_out = ggml_dsv4_moe_wsum(ctx0, exps, weights);
+            } else {
+                ggml_tensor * weighted = ggml_mul(ctx0, exps, weights);
+                for (int e = 0; e < n_expert_used; ++e) {
+                    ggml_tensor * slice = ggml_view_2d(
+                        ctx0, weighted, n_embd, n_tokens,
+                        weighted->nb[2], (size_t) e * weighted->nb[1]);
+                    moe_out = (e == 0) ? slice : ggml_add(ctx0, moe_out, slice);
+                }
             }
             cur = moe_out;
             cb(cur, "ffn_moe_out", il);
@@ -326,6 +373,13 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    if (model.zaya_diff_output != nullptr || cparams.n_spec_rollback > 0) {
+        ggml_tensor * embd_raw = ggml_cont(ctx0, cur);
+        cb(embd_raw, "result_embd_raw", -1);
+        res->t_embd_raw = embd_raw;
+        ggml_build_forward_expand(gf, embd_raw);
+    }
 
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);

@@ -1257,6 +1257,25 @@ extern "C" {
     // t_{i+1}): data is [n_embd * n_tokens] F32, row j for the j-th token of the NEXT llama_decode batch (which must fit one ubatch).
     LLAMA_API void llama_set_input_hidden(struct llama_context * ctx, const float * data, int32_t n_tokens);
 
+    // Native ZAYA1.5 self-speculative diffusion + rank-R Markov draft heads (diff_output, diff_markov_w1, diff_markov_w2).
+    // Reuses the already-loaded model weights on the target backend with zero external draft model.
+    struct llama_zaya_draft;
+    LLAMA_API bool     llama_model_has_zaya_diff_heads(const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_zaya_diff_block_size(const struct llama_model * model);
+    LLAMA_API int32_t  llama_model_zaya_diff_mask_token(const struct llama_model * model);
+    LLAMA_API struct llama_zaya_draft * llama_zaya_draft_init(struct llama_context * ctx_tgt);
+    LLAMA_API void     llama_zaya_draft_free(struct llama_zaya_draft * draft);
+    // Draft up to n_draft tokens from `hidden` ([n_embd * n_hidden] F32) conditioned on `id_last`.
+    // Returns number of drafted tokens written to `out_tokens`.
+    LLAMA_API int32_t  llama_zaya_draft_step(
+            struct llama_zaya_draft * draft,
+            const float                  * hidden,
+            int32_t                        n_hidden,
+            llama_token               id_last,
+            int32_t                        n_draft,
+            float                          p_min,
+            llama_token             * out_tokens);
+
     // EAGLE3: Configure layer indices whose hidden states should be captured during decode.
     // Must be called before the first decode. layer_indices is an array of n_layers layer numbers.
     // Returns 0 on success, -1 on error.

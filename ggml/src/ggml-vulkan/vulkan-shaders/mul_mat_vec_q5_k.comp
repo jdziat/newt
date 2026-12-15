@@ -12,6 +12,27 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
     const uint y1_idx = i * QUANT_K + y_offset;
     const uint y2_idx = y1_idx + 128;
 
+    vec4 by10_16_0, by132_48_0, by20_16_0, by232_48_0;
+    FLOAT_TYPE s10_0, s132_0, s20_0, s232_0;
+    if (NUM_COLS == 1) {
+        vec2 by10  = vec2(data_b_v2[(BOFF(0) + b_offset + y1_idx) / 2     ]);
+        vec2 by116 = vec2(data_b_v2[(BOFF(0) + b_offset + y1_idx) / 2 +  8]);
+        vec2 by132 = vec2(data_b_v2[(BOFF(0) + b_offset + y1_idx) / 2 + 16]);
+        vec2 by148 = vec2(data_b_v2[(BOFF(0) + b_offset + y1_idx) / 2 + 24]);
+        vec2 by20  = vec2(data_b_v2[(BOFF(0) + b_offset + y2_idx) / 2     ]);
+        vec2 by216 = vec2(data_b_v2[(BOFF(0) + b_offset + y2_idx) / 2 +  8]);
+        vec2 by232 = vec2(data_b_v2[(BOFF(0) + b_offset + y2_idx) / 2 + 16]);
+        vec2 by248 = vec2(data_b_v2[(BOFF(0) + b_offset + y2_idx) / 2 + 24]);
+        by10_16_0  = vec4(by10,  by116);
+        by132_48_0 = vec4(by132, by148);
+        by20_16_0  = vec4(by20,  by216);
+        by232_48_0 = vec4(by232, by248);
+        s10_0  = FLOAT_TYPE(by10.x  + by10.y  + by116.x + by116.y);
+        s132_0 = FLOAT_TYPE(by132.x + by132.y + by148.x + by148.y);
+        s20_0  = FLOAT_TYPE(by20.x  + by20.y  + by216.x + by216.y);
+        s232_0 = FLOAT_TYPE(by232.x + by232.y + by248.x + by248.y);
+    }
+
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib0 = a_offset + (first_row+n)*num_blocks_per_row;
         const FLOAT_TYPE_VEC2 dm = FLOAT_TYPE_VEC2(data_a[ib0 + i].dm);
@@ -59,59 +80,35 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const vec4 qs0_16_hi4 = vec4(unpack8(qs0_16_u32_hi4));
         const vec4 qs64_80_hi4 = vec4(unpack8(qs64_80_u32_hi4));
 
-        const FLOAT_TYPE q4_0  = qs0_16_lo4.x;
-        const FLOAT_TYPE q4_1  = qs0_16_lo4.y;
-        const FLOAT_TYPE q4_2  = qs0_16_lo4.z;
-        const FLOAT_TYPE q4_3  = qs0_16_lo4.w;
-        const FLOAT_TYPE q4_4  = qs0_16_hi4.x;
-        const FLOAT_TYPE q4_5  = qs0_16_hi4.y;
-        const FLOAT_TYPE q4_6  = qs0_16_hi4.z;
-        const FLOAT_TYPE q4_7  = qs0_16_hi4.w;
-        const FLOAT_TYPE q4_8  = qs64_80_lo4.x;
-        const FLOAT_TYPE q4_9  = qs64_80_lo4.y;
-        const FLOAT_TYPE q4_10 = qs64_80_lo4.z;
-        const FLOAT_TYPE q4_11 = qs64_80_lo4.w;
-        const FLOAT_TYPE q4_12 = qs64_80_hi4.x;
-        const FLOAT_TYPE q4_13 = qs64_80_hi4.y;
-        const FLOAT_TYPE q4_14 = qs64_80_hi4.z;
-        const FLOAT_TYPE q4_15 = qs64_80_hi4.w;
+        if (NUM_COLS == 1) {
+            const FLOAT_TYPE sx = dot(by10_16_0,  qs0_16_lo4);
+            const FLOAT_TYPE sy = dot(by132_48_0, qs0_16_hi4);
+            const FLOAT_TYPE sz = dot(by20_16_0,  qs64_80_lo4);
+            const FLOAT_TYPE sw = dot(by232_48_0, qs64_80_hi4);
+            const FLOAT_TYPE smin = fma(s10_0, sc2, fma(s132_0, sc3, fma(s20_0, sc6, s232_0 * sc7)));
+            temp[0][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[0][n]));
+        } else {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                vec2 by10 =  vec2(data_b_v2[(BOFF(j) + b_offset + y1_idx) / 2     ]);
+                vec2 by116 = vec2(data_b_v2[(BOFF(j) + b_offset + y1_idx) / 2 +  8]);
+                vec2 by132 = vec2(data_b_v2[(BOFF(j) + b_offset + y1_idx) / 2 + 16]);
+                vec2 by148 = vec2(data_b_v2[(BOFF(j) + b_offset + y1_idx) / 2 + 24]);
+                vec2 by20 =  vec2(data_b_v2[(BOFF(j) + b_offset + y2_idx) / 2     ]);
+                vec2 by216 = vec2(data_b_v2[(BOFF(j) + b_offset + y2_idx) / 2 +  8]);
+                vec2 by232 = vec2(data_b_v2[(BOFF(j) + b_offset + y2_idx) / 2 + 16]);
+                vec2 by248 = vec2(data_b_v2[(BOFF(j) + b_offset + y2_idx) / 2 + 24]);
 
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            vec2 by10 =  vec2(data_b_v2[(BOFF(j) + b_offset + y1_idx) / 2     ]);
-            vec2 by116 = vec2(data_b_v2[(BOFF(j) + b_offset + y1_idx) / 2 +  8]);
-            vec2 by132 = vec2(data_b_v2[(BOFF(j) + b_offset + y1_idx) / 2 + 16]);
-            vec2 by148 = vec2(data_b_v2[(BOFF(j) + b_offset + y1_idx) / 2 + 24]);
-            vec2 by20 =  vec2(data_b_v2[(BOFF(j) + b_offset + y2_idx) / 2     ]);
-            vec2 by216 = vec2(data_b_v2[(BOFF(j) + b_offset + y2_idx) / 2 +  8]);
-            vec2 by232 = vec2(data_b_v2[(BOFF(j) + b_offset + y2_idx) / 2 + 16]);
-            vec2 by248 = vec2(data_b_v2[(BOFF(j) + b_offset + y2_idx) / 2 + 24]);
-
-            const FLOAT_TYPE sx =
-              fma(FLOAT_TYPE(by10.x), q4_0,
-              fma(FLOAT_TYPE(by10.y), q4_1,
-              fma(FLOAT_TYPE(by116.x), q4_2,
-                 FLOAT_TYPE(by116.y) * q4_3)));
-            const FLOAT_TYPE sy =
-              fma(FLOAT_TYPE(by132.x), q4_4,
-              fma(FLOAT_TYPE(by132.y), q4_5,
-              fma(FLOAT_TYPE(by148.x), q4_6,
-                 FLOAT_TYPE(by148.y) * q4_7)));
-            const FLOAT_TYPE sz =
-              fma(FLOAT_TYPE(by20.x), q4_8,
-              fma(FLOAT_TYPE(by20.y), q4_9,
-              fma(FLOAT_TYPE(by216.x), q4_10,
-                 FLOAT_TYPE(by216.y) * q4_11)));
-            const FLOAT_TYPE sw =
-              fma(FLOAT_TYPE(by232.x), q4_12,
-              fma(FLOAT_TYPE(by232.y), q4_13,
-              fma(FLOAT_TYPE(by248.x), q4_14,
-                 FLOAT_TYPE(by248.y) * q4_15)));
-            const FLOAT_TYPE smin =
-              fma(FLOAT_TYPE(by10.x) + FLOAT_TYPE(by10.y) + FLOAT_TYPE(by116.x) + FLOAT_TYPE(by116.y), sc2,
-              fma(FLOAT_TYPE(by132.x) + FLOAT_TYPE(by132.y) + FLOAT_TYPE(by148.x) + FLOAT_TYPE(by148.y), sc3,
-              fma(FLOAT_TYPE(by20.x) + FLOAT_TYPE(by20.y) + FLOAT_TYPE(by216.x) + FLOAT_TYPE(by216.y), sc6,
-                  (FLOAT_TYPE(by232.x) + FLOAT_TYPE(by232.y) + FLOAT_TYPE(by248.x) + FLOAT_TYPE(by248.y)) * sc7)));
-            temp[j][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[j][n]));
+                const FLOAT_TYPE sx = dot(vec4(by10,  by116), qs0_16_lo4);
+                const FLOAT_TYPE sy = dot(vec4(by132, by148), qs0_16_hi4);
+                const FLOAT_TYPE sz = dot(vec4(by20,  by216), qs64_80_lo4);
+                const FLOAT_TYPE sw = dot(vec4(by232, by248), qs64_80_hi4);
+                const FLOAT_TYPE smin =
+                  fma(FLOAT_TYPE(by10.x) + FLOAT_TYPE(by10.y) + FLOAT_TYPE(by116.x) + FLOAT_TYPE(by116.y), sc2,
+                  fma(FLOAT_TYPE(by132.x) + FLOAT_TYPE(by132.y) + FLOAT_TYPE(by148.x) + FLOAT_TYPE(by148.y), sc3,
+                  fma(FLOAT_TYPE(by20.x) + FLOAT_TYPE(by20.y) + FLOAT_TYPE(by216.x) + FLOAT_TYPE(by216.y), sc6,
+                      (FLOAT_TYPE(by232.x) + FLOAT_TYPE(by232.y) + FLOAT_TYPE(by248.x) + FLOAT_TYPE(by248.y)) * sc7)));
+                temp[j][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[j][n]));
+            }
         }
     }
 }

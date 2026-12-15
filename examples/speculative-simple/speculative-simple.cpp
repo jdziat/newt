@@ -214,6 +214,7 @@ int main(int argc, char ** argv) {
         n_drafted += draft.size(); // note: we ignore the discarded small drafts
         n_accept  += ids.size() - 1;
         n_predict += ids.size();
+        common_speculative_accept(spec, (uint16_t) (ids.size() - 1));
 
         // Adaptive draft-n: EMA of accept rate, recompute n_max every N iters.
         // EMA (vs reset-every-window) damps single-iter spikes — single

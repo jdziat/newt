@@ -4416,6 +4416,118 @@ static __global__ void mul_mat_q_stream_k_fixup(
         return;
     }
 
+    constexpr bool use_vec4 = (warp_size == 32) && (mmq_y == 128) && !need_check;
+    if constexpr (use_vec4) {
+        float4 sum4[mmq_x / nwarps];
+#pragma unroll
+        for (int k = 0; k < mmq_x / nwarps; ++k) {
+            sum4[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        bool any_fixup = false;
+        int64_t bidx = bidx0 - 1;
+        int64_t kbc_stop = kbc0;
+        while (true) {
+            int64_t kbc = bidx*nsamples_y*nchannels_y*ntx*nty*blocks_per_ne00 / gridDim.x;
+            kbc -= (kbc % blocks_per_ne00) % blocks_per_iter;
+
+            if (kbc == kbc_stop) {
+                bidx--;
+                kbc_stop = kbc;
+                continue;
+            }
+
+            any_fixup = true;
+            const float4 * tile4 = (const float4 *) (tmp_last_tile + bidx*(mmq_x*mmq_y));
+#pragma unroll
+            for (int j0 = 0; j0 < mmq_x; j0 += nwarps) {
+                const int j = j0 + threadIdx.y;
+                const float4 v = tile4[j*(mmq_y/4) + threadIdx.x];
+                float4 & s = sum4[j0/nwarps];
+                s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+            }
+
+            if (kbc % blocks_per_ne00 == 0 || kbc/blocks_per_ne00 < kbc0/blocks_per_ne00) {
+                break;
+            }
+            bidx--;
+            kbc_stop = kbc;
+        }
+
+        if (!any_fixup) {
+            return;
+        }
+
+        int tmp = kbc0;
+        const int it = tmp / (nsamples_y*nchannels_y*ntx*blocks_per_ne00);
+        tmp -= it * (nsamples_y*nchannels_y*ntx*blocks_per_ne00);
+        const int wt = tmp / (nchannels_y*ntx*blocks_per_ne00);
+        tmp -= wt * (nchannels_y*ntx*blocks_per_ne00);
+        const int zt = tmp / (ntx*blocks_per_ne00);
+        tmp -= zt * (ntx*blocks_per_ne00);
+        const int jt = tmp / blocks_per_ne00;
+
+        if (!ids_dst) {
+            const int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*mmq_x*stride_col_dst + it*mmq_y;
+            dst += offset_dst;
+            const int j_max = ncols_dst - jt*mmq_x - 1;
+            const bool aligned4 = (stride_col_dst % 4 == 0) && (((uintptr_t) dst & 15u) == 0u);
+#pragma unroll
+            for (int j0 = 0; j0 < mmq_x; j0 += nwarps) {
+                const int j = j0 + threadIdx.y;
+                if (j > j_max) {
+                    return;
+                }
+                const float4 s = sum4[j0/nwarps];
+                if (aligned4) {
+                    float4 * d4 = (float4 *) (dst + j*stride_col_dst);
+                    float4 v = d4[threadIdx.x];
+                    v.x += s.x; v.y += s.y; v.z += s.z; v.w += s.w;
+                    d4[threadIdx.x] = v;
+                } else {
+                    float * row = dst + j*stride_col_dst + 4*threadIdx.x;
+                    row[0] += s.x; row[1] += s.y; row[2] += s.z; row[3] += s.w;
+                }
+            }
+            return;
+        }
+
+        __shared__ int ids_dst_shared[mmq_x];
+        const int col_low  = expert_bounds[zt + 0];
+        const int col_high = expert_bounds[zt + 1];
+        const int col_diff = col_high - col_low;
+
+        for (int j = threadIdx.y*warp_size + threadIdx.x; j < mmq_x; j += nwarps*warp_size) {
+            ids_dst_shared[j] = ids_dst[col_low + jt*mmq_x + j];
+        }
+        __syncthreads();
+
+        dst += it*mmq_y;
+        const int j_max = col_diff - jt*mmq_x - 1;
+        const bool aligned4 = (stride_col_dst % 4 == 0) && (((uintptr_t) dst & 15u) == 0u);
+#pragma unroll
+        for (int j0 = 0; j0 < mmq_x; j0 += nwarps) {
+            const int j = j0 + threadIdx.y;
+            if (j > j_max) {
+                return;
+            }
+            const float4 s = sum4[j0/nwarps];
+            float * row = dst + ids_dst_shared[j]*stride_col_dst;
+            if (aligned4) {
+                float4 * d4 = (float4 *) row;
+                float4 v = d4[threadIdx.x];
+                v.x += s.x; v.y += s.y; v.z += s.z; v.w += s.w;
+                d4[threadIdx.x] = v;
+            } else {
+                row[4*threadIdx.x + 0] += s.x;
+                row[4*threadIdx.x + 1] += s.y;
+                row[4*threadIdx.x + 2] += s.z;
+                row[4*threadIdx.x + 3] += s.w;
+            }
+        }
+        return;
+    }
+
     bool any_fixup = false;
 
     // Iterate over previous blocks and sum up partial sums written to fixup buffer.

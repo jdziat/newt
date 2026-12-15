@@ -1598,7 +1598,7 @@ def solve_hybrid_layer_plan(
         raise ValueError("all param_counts must be > 0")
 
     tier_list = sorted(
-        list(default_hybrid_tiers() if tiers is None else tiers),
+        list(default_hybrid_tiers(include_bitcos=False) if tiers is None else tiers),
         key=lambda t: t.effective_bpw,
     )
     K = len(tier_list)

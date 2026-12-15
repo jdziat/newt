@@ -751,6 +751,7 @@ static void ggml_gallocr_pin_fusion_candidates(struct ggml_cgraph * graph) {
         struct ggml_tensor * n_a = graph->nodes[i];
         if (n_a->op != GGML_OP_MUL_MAT) continue;
         if (!n_a->src[0] || !n_a->src[1]) continue;
+        if (n_a->src[0]->type != GGML_TYPE_PQ4_1) continue; // only CUDA PQ4_1 QKV-triple fusion needs pinning
         if (n_a->src[1]->ne[1] != 1) continue;     // single-token only
         if (n_a->src[2]) continue;                  // MoE has ids in src[2]
 
@@ -764,6 +765,7 @@ static void ggml_gallocr_pin_fusion_candidates(struct ggml_cgraph * graph) {
             struct ggml_tensor * nn = graph->nodes[j];
             if (nn->op != GGML_OP_MUL_MAT) continue;
             if (!nn->src[0] || nn->src[1] != n_a->src[1]) continue;
+            if (nn->src[0]->type != GGML_TYPE_PQ4_1) continue;
             if (nn->src[2]) continue;
             if (nn->src[0]->ne[0] != n_a->src[0]->ne[0]) continue;
             sibling_idx[sibling_count++] = j;

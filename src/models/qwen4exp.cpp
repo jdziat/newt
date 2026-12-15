@@ -302,11 +302,20 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(ggml_tensor * R, ggml_tensor * w_
 
     ggml_tensor * gated = ggml_reshape_3d(ctx0, ggml_mul(ctx0, xn, gate), n_embd, hc, nt);
     ggml_tensor * x = nullptr;
-    for (int64_t c = 0; c < hc; ++c) {
-        ggml_tensor * s = ggml_view_2d(ctx0, gated, n_embd, nt, gated->nb[2], c*gated->nb[1]);
-        x = x ? ggml_add(ctx0, x, s) : ggml_cont(ctx0, s);
+    if (!cparams.kv_grad_passthrough && hc > 1) {
+        if (!hc_mean_w_cache || hc_mean_w_nt != nt) {
+            hc_mean_w_cache = ggml_fill_inplace(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, hc, nt), 1.0f / (float) hc);
+            ggml_build_forward_expand(gf, hc_mean_w_cache);
+            hc_mean_w_nt = nt;
+        }
+        x = ggml_dsv4_moe_wsum(ctx0, gated, hc_mean_w_cache);
+    } else {
+        for (int64_t c = 0; c < hc; ++c) {
+            ggml_tensor * s = ggml_view_2d(ctx0, gated, n_embd, nt, gated->nb[2], c*gated->nb[1]);
+            x = x ? ggml_add(ctx0, x, s) : ggml_cont(ctx0, s);
+        }
+        x = ggml_scale(ctx0, x, 1.0f/(float) hc);
     }
-    x = ggml_scale(ctx0, x, 1.0f/(float) hc);
     cb(x, "hc_mixed", il);
 
     if (inject) {
@@ -743,17 +752,17 @@ ggml_tensor * llm_build_qwen4exp::build_ple(llm_graph_input_rs * inp, ggml_tenso
         }
     }
 
+    ggml_tensor * ple_w_f32 = layer.q4x_ple_conv1d->type == GGML_TYPE_F32
+        ? layer.q4x_ple_conv1d
+        : ggml_cast(ctx0, layer.q4x_ple_conv1d, GGML_TYPE_F32);
     ggml_tensor * conv = nullptr;
     for (int64_t k = 0; k < K; ++k) {
         const int64_t start = hist - (K - 1 - k)*dil;
         ggml_tensor * sh = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
                 padded->nb[1], padded->nb[2], ggml_row_size(padded->type, start))));                                   // [hc_dim, n_seq_tokens, n_seqs]
-        ggml_tensor * wk = ggml_cont(ctx0, ggml_view_2d(ctx0, layer.q4x_ple_conv1d, 1, hc_dim, layer.q4x_ple_conv1d->nb[1],
-                k*layer.q4x_ple_conv1d->nb[0]));
+        ggml_tensor * wk = ggml_cont(ctx0, ggml_view_2d(ctx0, ple_w_f32, 1, hc_dim, ple_w_f32->nb[1],
+                k*ple_w_f32->nb[0]));
         wk = ggml_reshape_1d(ctx0, wk, hc_dim);
-        if (wk->type != GGML_TYPE_F32) {
-            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
-        }
         ggml_tensor * term = ggml_mul(ctx0, sh, wk);
         conv = conv ? ggml_add(ctx0, conv, term) : term;
     }
@@ -899,10 +908,29 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_qwen4exp::build_delta_net_chun
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_qwen4exp::build_delta_net_autoregressive(ggml_tensor * q, ggml_tensor * k,
         ggml_tensor * v, ggml_tensor * g, ggml_tensor * beta, ggml_tensor * state, int il) {
-    const int64_t H_k = q->ne[1], n_tokens = q->ne[2], n_seqs = q->ne[3];
+    const int64_t S_k = q->ne[0], H_k = q->ne[1], n_tokens = q->ne[2], n_seqs = q->ne[3];
     const int64_t S_v = v->ne[0], H_v = v->ne[1];
     GGML_ASSERT(n_tokens == 1 && H_k == H_v);
     GGML_UNUSED(il);
+
+    const char * gdn_env = getenv("LLAMA_GDN_FUSED");
+    const bool gdn_fused = !(gdn_env && (strcmp(gdn_env, "0") == 0 || strcmp(gdn_env, "false") == 0));
+    if (gdn_fused && !cparams.kv_grad_passthrough && S_k == S_v &&
+            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+            g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32 &&
+            q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) &&
+            ggml_is_contiguous(state) && ggml_is_contiguous(g) && ggml_is_contiguous(beta)) {
+        ggml_tensor * s4    = ggml_reshape_4d(ctx0, state, S_v, S_k, H_v, n_seqs);
+        ggml_tensor * g4    = ggml_reshape_4d(ctx0, g,     1,   H_v, 1,   n_seqs);
+        ggml_tensor * beta4 = ggml_reshape_4d(ctx0, beta,  H_v, 1,   1,   n_seqs);
+        ggml_tensor * packed = ggml_kda_step(ctx0, s4, q, k, v, g4, beta4, hparams.f_norm_rms_eps, 1.0f / sqrtf((float) S_v));
+        const size_t es = sizeof(float);
+        ggml_tensor * out = ggml_view_4d(ctx0, packed, S_v, 1, H_v, n_seqs,
+                S_v * es, S_v * es, S_v * H_v * es, 0);
+        ggml_tensor * new_state = ggml_view_4d(ctx0, packed, S_v, S_k, H_v, n_seqs,
+                S_v * es, S_v * S_k * es, S_v * S_k * H_v * es, S_v * H_v * n_seqs * es);
+        return {out, new_state};
+    }
 
     q = q4x_l2_norm(ctx0, q, hparams.f_norm_rms_eps, 1.0f/sqrtf(S_v));
     k = q4x_l2_norm(ctx0, k, hparams.f_norm_rms_eps);

@@ -1930,10 +1930,11 @@ class EPShardedTQ158Experts(nn.Module):
             d["w_lat"] = w_lat.to(lat_dt)
 
             if self.live_latents:
-                b_base = getattr(self, f"{tag}_tq_bias_base", None)
-                if b_base is not None:
-                    d["tq_bias_base"] = b_base.detach().float().clone()
-            else:
+                if w_override is None:
+                    b_base = getattr(self, f"{tag}_tq_bias_base", None)
+                    if b_base is not None:
+                        d["tq_bias_base"] = b_base.detach().float().clone()
+            elif w_override is None:
                 tq_b = getattr(self, f"{tag}_tq_bias", None)
                 if tq_b is not None:
                     d["tq_bias_base"] = tq_b.detach().float().clone()

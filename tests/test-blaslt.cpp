@@ -58,9 +58,15 @@
 #    define CUBLAS_OP_T                  HIPBLAS_OP_T
 #    define CUBLAS_OP_N                  HIPBLAS_OP_N
 #    define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT
-#    define CUDA_R_16F                   HIPBLAS_R_16F
-#    define CUDA_R_32F                   HIPBLAS_R_32F
-#    define CUBLAS_COMPUTE_32F           HIPBLAS_R_32F
+#    if HIP_VERSION >= 60500000
+#        define CUDA_R_16F               HIP_R_16F
+#        define CUDA_R_32F               HIP_R_32F
+#        define CUBLAS_COMPUTE_32F       HIPBLAS_COMPUTE_32F
+#    else
+#        define CUDA_R_16F               HIPBLAS_R_16F
+#        define CUDA_R_32F               HIPBLAS_R_32F
+#        define CUBLAS_COMPUTE_32F       HIPBLAS_R_32F
+#    endif
 #elif defined(GGML_USE_CUDA)
 #    include <cuda_runtime.h>
 #    include <cublas_v2.h>

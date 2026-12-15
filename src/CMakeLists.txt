@@ -38,6 +38,7 @@ add_library(llama
             llama-memory-dsv4-draft.cpp
             llama-spec-dsv4.cpp
             llama-spec-dsv4-c.cpp
+            llama-zaya-draft.cpp
             ../include/llama-spec-escalate.h
             llama-spec-escalate.cpp
             ../include/llama-dynaexq.h

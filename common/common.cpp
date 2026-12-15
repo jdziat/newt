@@ -1909,7 +1909,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         setenv("LLAMA_DSV4_DSPARK_HIDDEN", "1", 0);
 #endif
     } else if (params.speculative.type != COMMON_SPECULATIVE_TYPE_NONE) {
-        cparams.n_spec_rollback = (uint32_t) std::clamp(params.speculative.n_max, 0, 3);
+        const int max_rb = (params.speculative.type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF) ? 32 : 8;
+        cparams.n_spec_rollback = (uint32_t) std::clamp(params.speculative.n_max, 0, max_rb);
     }
 
     cparams.type_k = params.cache_type_k;

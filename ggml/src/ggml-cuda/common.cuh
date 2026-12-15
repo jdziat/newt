@@ -1531,6 +1531,70 @@ struct ggml_backend_cuda_context {
         return fwht_tmp_buf;
     }
 
+    // Persistent activation Q8_1 quantization cache across consecutive MUL_MAT ops sharing src1
+    // (e.g. Q/K/V and Gate/Up). Pre-allocated outside CUDA graph capture; invalidated whenever
+    // any op writes to a byte range overlapping the cached src1 tensor.
+    bool   in_graph_capture = false;
+    void * q8_1_cache_buf   = nullptr;
+    size_t q8_1_cache_cap   = 0;
+
+    struct q8_1_cache_key {
+        bool         valid      = false;
+        const void * src1_data  = nullptr;
+        uintptr_t    base_start = 0;
+        uintptr_t    base_end   = 0;
+        int64_t      ne10       = 0;
+        int64_t      ne11       = 0;
+        int64_t      ne12       = 0;
+        int64_t      ne13       = 0;
+        int64_t      s11        = 0;
+        int64_t      s12        = 0;
+        int64_t      s13        = 0;
+        int          mode       = -1; // 0 = mmvq row_q8_1, 1+ds_layout = mmq q8_1
+    } q8_1_cache;
+
+    void invalidate_q8_1_cache() {
+        q8_1_cache.valid = false;
+    }
+
+    void invalidate_q8_1_if_overlaps(const ggml_tensor * t) {
+        if (!q8_1_cache.valid || !t || !t->data) {
+            return;
+        }
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        const uintptr_t s = (uintptr_t) base->data;
+        const uintptr_t e = s + ggml_nbytes(base);
+        if (s < q8_1_cache.base_end && q8_1_cache.base_start < e) {
+            q8_1_cache.valid = false;
+        }
+    }
+
+    void * get_q8_1_cache_buf(size_t needed_bytes) {
+        static constexpr size_t MAX_Q8_1_CACHE_BYTES = 32ULL << 20; // 32 MiB cap
+        if (curr_stream_no != 0 || needed_bytes == 0 || needed_bytes > MAX_Q8_1_CACHE_BYTES) {
+            return nullptr;
+        }
+        if (needed_bytes > q8_1_cache_cap) {
+            if (in_graph_capture) {
+                return nullptr;
+            }
+#ifdef USE_CUDA_GRAPH
+            if (q8_1_cache_buf != nullptr && any_cuda_graph_has_instance()) {
+                return nullptr;
+            }
+#endif
+            if (q8_1_cache_buf != nullptr) {
+                CUDA_CHECK(cudaFree(q8_1_cache_buf));
+                q8_1_cache_buf = nullptr;
+                q8_1_cache_cap = 0;
+            }
+            const size_t alloc_bytes = std::max(needed_bytes, (size_t) (4ULL << 20));
+            CUDA_CHECK(cudaMalloc(&q8_1_cache_buf, alloc_bytes));
+            q8_1_cache_cap = alloc_bytes;
+        }
+        return q8_1_cache_buf;
+    }
+
     explicit ggml_backend_cuda_context(int device) :
         device(device),
         name(GGML_CUDA_NAME + std::to_string(device)) {

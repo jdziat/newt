@@ -294,6 +294,9 @@ def test_end_to_end_v3_and_cpp_parity() -> None:
 
         # Reconstruct exact PyTorch Stage-2 student with packed TQ1_58 + merged Healing LoRA + routers + loop gates
         pt_stu = adapter.load_non_expert_backbone(str(hf_dir))
+        assert getattr(pt_stu, "use_kernels", False) is False, "use_kernels must be disabled to avoid HF Hub calls on train()/eval()"
+        pt_stu.train()
+        pt_stu.eval()
         attach_artifact_to_model(
             adapter, pt_stu, str(s2_art), 0, 4, device,
             tq158_layers="0-5", tequila_lambda=1e-3,

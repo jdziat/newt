@@ -308,6 +308,34 @@ typedef struct {
 } ggml_metal_kargs_rope;
 
 typedef struct {
+    int32_t  d_head;
+    int32_t  n_head_q;
+    int32_t  n_head_kv;
+    int32_t  n_tokens;
+    int32_t  n_dims;
+    int32_t  n_ctx_orig;
+    int32_t  mode;
+    int32_t  idx_i64;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+    uint64_t nb_q_in1;
+    uint64_t nb_q_in2;
+    uint64_t nb_q_out1;
+    uint64_t nb_q_out2;
+    uint64_t nb_k_in1;
+    uint64_t nb_k_in2;
+    uint64_t nb_v_in1;
+    uint64_t nb_kc1;
+    uint64_t nb_vc1;
+    uint64_t nb_idx_k0;
+    uint64_t nb_idx_v0;
+} ggml_metal_kargs_rope_kv;
+
+typedef struct {
     int32_t  ne11;
     int32_t  ne_12_2; // assume K and V are same shape
     int32_t  ne_12_3;
@@ -426,6 +454,17 @@ typedef struct {
     int16_t  r2;
     int16_t  r3;
 } ggml_metal_kargs_mul_mm;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne01_pad;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+} ggml_metal_kargs_cast_f32_f16;
 
 typedef struct {
     int32_t  ne00;
@@ -1292,5 +1331,116 @@ typedef struct {
     uint64_t nb_d1;
     uint64_t nb_d2;
 } ggml_metal_kargs_qtip;
+
+typedef struct {
+    int64_t  n_embd;
+    int64_t  n_tokens;
+    int64_t  hc;
+    int64_t  n_part;
+    uint64_t znb1;
+    uint64_t znb2;
+    float    rms_eps;
+    float    hc_eps;
+    int32_t  iters;
+    int32_t  pad;
+} ggml_metal_kargs_mhc_pre;
+
+typedef struct {
+    int64_t  n_embd;
+    int64_t  hc;
+    int64_t  n_tokens;
+    uint64_t anb1;
+} ggml_metal_kargs_mhc_post;
+
+typedef struct {
+    uint32_t n_pool;
+    uint32_t n_head;
+    uint32_t n_tok;
+    float    scale;
+} ggml_metal_kargs_dsa_idx_reduce;
+
+typedef struct {
+    uint64_t q_nb1;
+    uint64_t q_nb3;
+    uint64_t k_nb1;
+    uint64_t k_nb3;
+    uint64_t v_nb1;
+    uint64_t v_nb3;
+    uint32_t S_v;
+    uint32_t S_k;
+    uint32_t n_head;
+    uint32_t n_seq;
+    float    eps;
+    float    scale;
+    float    lower_bound;
+    uint32_t gated;
+    uint32_t scalar_g;
+    uint32_t l2_clamp;
+} ggml_metal_kargs_kda_step;
+
+typedef struct {
+    uint32_t d_conv;
+    uint32_t d_inner;
+    uint32_t n_t;
+    uint32_t n_seqs;
+    uint32_t n_snap;
+} ggml_metal_kargs_kda_conv;
+
+typedef struct {
+    uint32_t lora;
+    uint32_t n_head;
+    uint32_t n_tok;
+    uint32_t width;
+    uint32_t n_cells;
+    uint32_t hg;
+    uint64_t qa_nb1;
+    uint64_t qa_nb2;
+    uint64_t ck_nb1;
+    uint64_t ix_nb1;
+    uint64_t d_nb1;
+    uint64_t d_nb2;
+    float    scale;
+    uint32_t pad;
+} ggml_metal_kargs_dsa_attn;
+
+typedef struct {
+    int64_t  ne0;
+    int64_t  ne1;
+    int64_t  ne2;
+    int64_t  nrows;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  block;
+    int32_t  fp8;
+    int32_t  pow2;
+    uint32_t floor_bits;
+    float    max_val;
+    float    inv_max;
+} ggml_metal_kargs_dsv4_actq;
+
+typedef struct {
+    int64_t ne;
+    int64_t n_used;
+    int64_t n_tok;
+} ggml_metal_kargs_dsv4_moe_wsum;
+
+typedef struct {
+    int64_t  dh;
+    int64_t  n_vis;
+    int64_t  nh;
+    int64_t  Tq;
+    uint64_t knb1;
+    uint64_t knb2;
+    int32_t  has_slots;
+    int32_t  pad;
+} ggml_metal_kargs_dsv4_idx_score;
+
+typedef struct {
+    int64_t  n;
+    uint64_t nb1;
+    int32_t  k;
+    int32_t  idx_bits;
+} ggml_metal_kargs_dsv4_topk;
 
 #endif // GGML_METAL_IMPL

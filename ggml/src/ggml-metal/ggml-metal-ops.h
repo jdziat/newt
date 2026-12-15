@@ -36,6 +36,10 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);
 // id map [n_tokens, n_expert]
 size_t ggml_metal_op_mul_mat_id_extra_ids(const struct ggml_tensor * op);
 
+// F16 activation cast scratch for Metal 4 NAX direct-F16 GEMM
+bool   ggml_metal_op_mul_mat_use_f16_cast(const struct ggml_tensor * op);
+size_t ggml_metal_op_mul_mat_extra_tmp   (const struct ggml_tensor * op);
+
 // return true if we should use the FA vector kernel for this op
 bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
 
@@ -102,6 +106,16 @@ int ggml_metal_op_super_expert_route(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_nestquant_e8      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_flute_lut         (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_qtip              (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_mhc_pre           (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_mhc_post          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dsa_idx_reduce    (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dsa_attn          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_kda_step          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_kda_conv          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dsv4_actq         (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dsv4_moe_wsum     (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dsv4_idx_score    (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dsv4_topk         (ggml_metal_op_t ctx, int idx);
 
 #ifdef __cplusplus
 }

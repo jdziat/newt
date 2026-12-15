@@ -784,7 +784,7 @@ static __global__ void flash_attn_mask_to_KV_min(
 }
 
 template<int D, int ncols1, int ncols2> // D == head size
-__launch_bounds__(D, 1)
+__launch_bounds__(D, 2)
 static __global__ void flash_attn_stream_k_fixup(
         float * __restrict__ dst, const float2 * __restrict__ dst_fixup, float * __restrict__ dst_lse,
         const int ne01, const int ne02, const int ne03,
@@ -792,9 +792,7 @@ static __global__ void flash_attn_stream_k_fixup(
     constexpr int ncols = ncols1*ncols2;
 
     const int bidx0 = blockIdx.x;
-    const int j     = blockIdx.y;
-    const int c     = blockIdx.z;
-    const int jc    = j*ncols2 + c;
+    const int c     = blockIdx.y;
     const int tid   = threadIdx.x;
 
     const float * dst_fixup_data = ((const float *) dst_fixup) + gridDim.x*(2*2*ncols);
@@ -805,8 +803,9 @@ static __global__ void flash_attn_stream_k_fixup(
     const int iter_j     = (ne01      + (ncols1    - 1)) / ncols1;
     const int iter_z_gqa = (gqa_ratio + (ncols2    - 1)) / ncols2;
 
-    const int kbc0      = int64_t(bidx0 + 0)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
-    const int kbc0_stop = int64_t(bidx0 + 1)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
+    const int64_t total_work = (int64_t) iter_k * iter_j * iter_z_gqa * ne12 * ne03;
+    const int kbc0      = (int) ((int64_t) (bidx0 + 0) * total_work / gridDim.x);
+    const int kbc0_stop = (int) ((int64_t) (bidx0 + 1) * total_work / gridDim.x);
 
     const bool did_not_have_any_data   = kbc0 == kbc0_stop;
     const bool wrote_beginning_of_tile = kbc0 % iter_k == 0;
@@ -821,71 +820,60 @@ static __global__ void flash_attn_stream_k_fixup(
     const int zt_gqa   = (kbc0 - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV)/(iter_k*iter_j);
     const int jt       = (kbc0 - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV - iter_k*iter_j * zt_gqa) / iter_k;
 
-    const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
-
-    if (jt*ncols1 + j >= ne01 || zt_gqa*ncols2 + c >= gqa_ratio) {
+    if (zt_gqa*ncols2 + c >= gqa_ratio) {
         return;
     }
 
-    dst += sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
+    const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
+    const int j_max = min(ncols1, ne01 - jt * ncols1);
+    float * dst_base = dst + (int64_t) sequence*ne02*ne01*D + (int64_t) jt*ne02*(ncols1*D) + (int64_t) (zt_Q + c)*D + tid;
 
-    // Load the partial result that needs a fixup:
-    float dst_val = 0.0f;
-    float max_val = 0.0f;
-    float rowsum  = 0.0f;
-    {
-        dst_val = *dst;
+    for (int j = 0; j < j_max; ++j) {
+        const int jc = j*ncols2 + c;
+        float * dst_p = dst_base + (int64_t) j * ne02 * D;
 
-        const float2 tmp = dst_fixup[bidx0*ncols + jc];
-        max_val = tmp.x;
-        rowsum  = tmp.y;
-    }
+        float dst_val = *dst_p;
+        const float2 tmp0 = dst_fixup[bidx0*ncols + jc];
+        float max_val = tmp0.x;
+        float rowsum  = tmp0.y;
 
-    // Iterate over previous blocks and compute the combined results.
-    // All CUDA blocks that get here must have a previous block that needs a fixup.
-    int bidx = bidx0 - 1;
-    int kbc_stop = kbc0;
-    while(true) {
-        const int kbc = int64_t(bidx)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
-        if (kbc == kbc_stop) { // Did not have any data.
+        int bidx = bidx0 - 1;
+        int kbc_stop = kbc0;
+        while (true) {
+            const int kbc = (int) ((int64_t) bidx * total_work / gridDim.x);
+            if (kbc == kbc_stop) { // Did not have any data.
+                bidx--;
+                kbc_stop = kbc;
+                continue;
+            }
+
+            const float dst_add = dst_fixup_data[((int64_t) bidx*ncols + jc)*D + tid];
+            const float2 tmp = dst_fixup[(gridDim.x + bidx)*ncols + jc];
+
+            const float max_val_new = fmaxf(max_val, tmp.x);
+            const float diff_val = max_val - max_val_new;
+            const float diff_add = tmp.x   - max_val_new;
+
+            const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? __expf(diff_val) : 0.0f;
+            const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? __expf(diff_add) : 0.0f;
+
+            dst_val = scale_val*dst_val + scale_add*dst_add;
+            rowsum  = scale_val*rowsum  + scale_add*tmp.y;
+            max_val = max_val_new;
+
+            if (kbc % iter_k == 0 || kbc/iter_k < kbc0/iter_k) {
+                break;
+            }
             bidx--;
             kbc_stop = kbc;
-            continue;
         }
 
-        const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
+        *dst_p = dst_val / rowsum;
 
-        const float2 tmp = dst_fixup[(gridDim.x + bidx)*ncols + jc];
-
-        // Scale the current and new value accumulators depending on the max. values.
-        const float max_val_new = fmaxf(max_val, tmp.x);
-
-        const float diff_val = max_val - max_val_new;
-        const float diff_add = tmp.x   - max_val_new;
-
-        const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
-        const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
-
-        dst_val = scale_val*dst_val + scale_add*dst_add;
-        rowsum  = scale_val*rowsum  + scale_add*tmp.y;
-
-        max_val = max_val_new;
-
-        // If this block started in a previous tile we are done and don't need to combine additional partial results.
-        if (kbc % iter_k == 0 || kbc/iter_k < kbc0/iter_k) {
-            break;
+        if (dst_lse && tid == 0) {
+            const int col_idx = (sequence*ne01 + jt*ncols1 + j)*ne02 + (zt_Q + c);
+            dst_lse[col_idx] = max_val + logf(rowsum);
         }
-        bidx--;
-        kbc_stop = kbc;
-    }
-
-    // Write back final result:
-    *dst = dst_val / rowsum;
-
-    // Write LSE for backward (one thread per column)
-    if (dst_lse && tid == 0) {
-        const int col_idx = (sequence*ne01 + jt*ncols1 + j)*ne02 + (zt_Q + c);
-        dst_lse[col_idx] = max_val + logf(rowsum);
     }
 }
 
@@ -1118,28 +1106,33 @@ void launch_fattn(
     } else {
         const int ntiles_KQ = (K->ne[1] + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by tensor size.
 
-        // parallel_blocks must not be larger than what the tensor size allows:
-        parallel_blocks = std::min(parallel_blocks, ntiles_KQ);
+        if (ntiles_KQ <= 4) {
+            // For short KV lengths (<= 4 tiles), split-K launch + combine kernel overhead outweighs splitting.
+            parallel_blocks = 1;
+        } else {
+            // parallel_blocks must not be larger than what the tensor size allows:
+            parallel_blocks = std::min(parallel_blocks, ntiles_KQ);
 
-        // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
-        // Test whether parallel_blocks can be set to a higher value for better efficiency.
-        const int blocks_per_wave = nsm * max_blocks_per_sm;
-        int nwaves_best = 0;
-        int efficiency_percent_best = 0;
-        for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KQ; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_total * parallel_blocks_test;
-            const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
-            const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
+            // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
+            // Test whether parallel_blocks can be set to a higher value for better efficiency.
+            const int blocks_per_wave = nsm * max_blocks_per_sm;
+            int nwaves_best = 0;
+            int efficiency_percent_best = 0;
+            for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KQ; ++parallel_blocks_test) {
+                const int nblocks_total = ntiles_total * parallel_blocks_test;
+                const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
+                const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 
-            // Stop trying configurations with more waves if we already have good efficiency to avoid excessive overhead.
-            if (efficiency_percent_best >= 95 && nwaves > nwaves_best) {
-                break;
-            }
+                // Stop trying configurations with more waves if we already have good efficiency to avoid excessive overhead.
+                if (efficiency_percent_best >= 95 && nwaves > nwaves_best) {
+                    break;
+                }
 
-            if (efficiency_percent > efficiency_percent_best) {
-                nwaves_best = nwaves;
-                efficiency_percent_best = efficiency_percent;
-                parallel_blocks = parallel_blocks_test;
+                if (efficiency_percent > efficiency_percent_best) {
+                    nwaves_best = nwaves;
+                    efficiency_percent_best = efficiency_percent;
+                    parallel_blocks = parallel_blocks_test;
+                }
             }
         }
 
@@ -1196,7 +1189,7 @@ void launch_fattn(
     if (stream_k) {
         if (ntiles_total % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
             const dim3 block_dim_combine(DV, 1, 1);
-            const dim3 blocks_num_combine = {blocks_num.x, ncols1, ncols2};
+            const dim3 blocks_num_combine = {blocks_num.x, ncols2, 1};
 
             flash_attn_stream_k_fixup<DV, ncols1, ncols2>
                 <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>

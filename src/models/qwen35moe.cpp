@@ -393,11 +393,32 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_qwen35moe::build_delta_net_aut
     GGML_ASSERT(H_k == H_v);  // we did a repeat to make sure this is the case
 
     const float eps_norm = hparams.f_norm_rms_eps;
+    const float scale    = 1.0f / sqrtf(S_v);
+
+    const char * gdn_env = getenv("LLAMA_GDN_FUSED");
+    const bool gdn_fused = !(gdn_env && (strcmp(gdn_env, "0") == 0 || strcmp(gdn_env, "false") == 0));
+    if (gdn_fused && S_k == S_v &&
+            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+            g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32 &&
+            q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) &&
+            ggml_is_contiguous(state) && ggml_is_contiguous(g) && ggml_is_contiguous(beta)) {
+        ggml_tensor * s4     = ggml_reshape_4d(ctx0, state, S_v, S_k, H_v, n_seqs);
+        ggml_tensor * g4     = ggml_reshape_4d(ctx0, g,     1,   H_v, 1,   n_seqs);
+        ggml_tensor * beta4  = ggml_reshape_4d(ctx0, beta,  H_v, 1,   1,   n_seqs);
+        ggml_tensor * packed = ggml_kda_step(ctx0, s4, q, k, v, g4, beta4, eps_norm, scale);
+        packed->op_params[4] = 1; // l2_clamp = 1 for ggml_l2_norm parity
+        const size_t es = sizeof(float);
+        ggml_tensor * core_attn_out = ggml_view_4d(ctx0, packed, S_v, 1, H_v, n_seqs,
+                S_v * es, S_v * es, S_v * H_v * es, 0);
+        ggml_tensor * new_state = ggml_view_4d(ctx0, packed, S_v, S_k, H_v, n_seqs,
+                S_v * es, S_v * S_k * es, S_v * S_k * H_v * es, S_v * H_v * n_seqs * es);
+        cb(core_attn_out, "output_tokens", il);
+        cb(new_state, "new_state", il);
+        return {core_attn_out, new_state};
+    }
 
     q = ggml_l2_norm(ctx0, q, eps_norm);
     k = ggml_l2_norm(ctx0, k, eps_norm);
-
-    const float scale = 1.0f / sqrtf(S_v);
 
     q    = ggml_scale(ctx0, q, scale);
     beta = ggml_sigmoid(ctx0, beta);
@@ -604,10 +625,14 @@ ggml_tensor * llm_build_qwen35moe ::build_layer_attn_linear(
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
-    // bool use_precomputed_states = n_seq_tokens == 1 && mctx_cur->has_previous_state();
+    const uint32_t rs_rows   = mctx_cur->get_size() + mctx_cur->get_n_spec();
+    const bool     spec_snap = mctx_cur->spec_rows_active(ubatch) && n_seqs == 1 && n_seq_tokens >= 2;
+    const int64_t  srow0     = spec_snap ? (int64_t) mctx_cur->get_size() : -1;
 
-    // Build the convolution states tensor
-    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+    // Build the convolution states tensor (sees snapshot rows when n_spec > 0)
+    ggml_tensor * conv_states = build_rs(
+        conv_states_all, inp->s_copy_main, inp->s_copy_extra,
+        hparams.n_embd_r(), n_seqs, mctx_cur->get_n_rs(), kv_head, rs_rows, mctx_cur->get_rs_z());
     cb(conv_states, "conv_states", il);
 
     // Calculate convolution kernel size
@@ -636,6 +661,22 @@ ggml_tensor * llm_build_qwen35moe ::build_layer_attn_linear(
     cb(state_update_target, "state_update_target", il);
 
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, last_conv_states, state_update_target));
+    if (spec_snap) {
+        const int64_t conv_len = (conv_kernel_size - 1) * conv_channels;
+        for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
+            ggml_tensor * snap = ggml_view_2d(
+                ctx0, conv_input, conv_kernel_size - 1, conv_channels, conv_input->nb[1],
+                (size_t) (t + 1) * ggml_element_size(conv_input));
+            ggml_build_forward_expand(
+                gf,
+                ggml_cpy(
+                    ctx0,
+                    snap,
+                    ggml_view_1d(
+                        ctx0, conv_states_all, conv_len,
+                        (size_t) (srow0 + t) * hparams.n_embd_r() * ggml_element_size(conv_states_all))));
+        }
+    }
     cb(conv_states_all, "conv_states_updated", il);
 
     // Apply SSM convolution
@@ -669,7 +710,9 @@ ggml_tensor * llm_build_qwen35moe ::build_layer_attn_linear(
     k_conv = ggml_cont_4d(ctx0, k_conv, head_k_dim, num_k_heads, n_seq_tokens, n_seqs);
     v_conv = ggml_cont_4d(ctx0, v_conv, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    ggml_tensor * state = build_rs(
+        ssm_states_all, inp->s_copy_main, inp->s_copy_extra,
+        hparams.n_embd_s(), n_seqs, mctx_cur->get_n_rs(), kv_head, rs_rows, mctx_cur->get_rs_z());
     state               = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim * num_v_heads, 1, n_seqs);
     cb(state, "state_predelta", il);
 
@@ -685,9 +728,37 @@ ggml_tensor * llm_build_qwen35moe ::build_layer_attn_linear(
     cb(k_conv, "k_conv_predelta", il);
     cb(v_conv, "v_conv_predelta", il);
 
-    // Choose between build_delta_net_chunking, build_delta_net_recurrent, and build_delta_net_autoregressive based on n_tokens
+    // Choose between speculative step-by-step snapshots, autoregressive decode, and chunked prefill
     std::pair<ggml_tensor *, ggml_tensor *> attn_out; // pair of (output, new_state)
-    if (n_seq_tokens == 1) {
+    if (spec_snap) {
+        ggml_tensor * st = state;
+        ggml_tensor * out_all = nullptr;
+        for (int64_t t = 0; t < n_seq_tokens; ++t) {
+            auto tok4 = [&](ggml_tensor * x) {
+                return ggml_cont(ctx0, ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], 1, x->ne[3],
+                        x->nb[1], x->nb[2], x->nb[3], (size_t) t * x->nb[2]));
+            };
+            ggml_tensor * gate_t = ggml_cont(ctx0, ggml_view_3d(ctx0, gate, gate->ne[0], 1, gate->ne[2],
+                    gate->nb[1], gate->nb[2], (size_t) t * gate->nb[1]));
+            ggml_tensor * beta_t = ggml_cont(ctx0, ggml_view_4d(ctx0, beta, beta->ne[0], 1, 1, beta->ne[3],
+                    beta->nb[1], beta->nb[2], beta->nb[3], (size_t) t * beta->nb[2]));
+            auto r = build_delta_net_autoregressive(tok4(q_conv), tok4(k_conv), tok4(v_conv), gate_t, beta_t, st, il);
+            ggml_tensor * o_t = ggml_reshape_3d(ctx0, ggml_cont(ctx0, r.first), head_v_dim, num_v_heads, 1);
+            out_all = out_all ? ggml_concat(ctx0, out_all, o_t, 2) : o_t;
+            st = ggml_reshape_4d(ctx0, r.second, head_v_dim, head_v_dim * num_v_heads, 1, n_seqs);
+            if (t + 1 < n_seq_tokens) {
+                ggml_build_forward_expand(
+                    gf,
+                    ggml_cpy(
+                        ctx0,
+                        r.second,
+                        ggml_view_1d(
+                            ctx0, ssm_states_all, hparams.n_embd_s(),
+                            (size_t) (srow0 + t) * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+            }
+        }
+        attn_out = { out_all, st };
+    } else if (n_seq_tokens == 1) {
         attn_out = build_delta_net_autoregressive(q_conv, k_conv, v_conv, gate, beta, state, il);
     } else {
         attn_out = build_delta_net_chunking(q_conv, k_conv, v_conv, gate, beta, state, causal_mask, identity, diag_mask, il);

@@ -10565,6 +10565,8 @@ void ggml_compute_forward_kda_step(
     memcpy(&scale,       (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&lower_bound, (const float *) dst->op_params + 2, sizeof(float));
     memcpy(&gated,       (const float *) dst->op_params + 3, sizeof(float));
+    const bool scalar_g = gk->ne[0] == 1;
+    const bool l2_clamp = (ggml_get_op_params_i32(dst, 4) & 1) != 0;
     const float * dtp = gated != 0.0f ? (const float *) dst->src[6]->data : nullptr;
     const float * ap  = gated != 0.0f ? (const float *) dst->src[7]->data : nullptr;
 
@@ -10580,7 +10582,7 @@ void ggml_compute_forward_kda_step(
         const float * qp = (const float *) ((const char *) q->data + h*q->nb[1] + b*q->nb[3]);
         const float * kp = (const float *) ((const char *) k->data + h*k->nb[1] + b*k->nb[3]);
         const float * vp = (const float *) ((const char *) v->data + h*v->nb[1] + b*v->nb[3]);
-        const float * gp = (const float *) gk->data + (b*H + h)*S_k;
+        const float * gp = (const float *) gk->data + (b*H + h)*(scalar_g ? 1 : S_k);
         const float   bt = 1.0f / (1.0f + expf(-((const float *) beta->data)[b*H + h]));
 
         float * so = s_out + (b*H + h)*S_v*S_k;
@@ -10591,13 +10593,16 @@ void ggml_compute_forward_kda_step(
             qq += qp[i]*qp[i];
             kk += kp[i]*kp[i];
         }
-        const float qs = scale / sqrtf(qq + eps);
-        const float ks = 1.0f / sqrtf(kk + eps);
+        const float q_den = l2_clamp ? fmaxf(sqrtf(qq), eps) : sqrtf(qq + eps);
+        const float k_den = l2_clamp ? fmaxf(sqrtf(kk), eps) : sqrtf(kk + eps);
+        const float qs = scale / q_den;
+        const float ks = 1.0f / k_den;
 
         std::vector<float> eg(S_k), kn(S_k), qn(S_k);
+        const float eg_s = scalar_g ? expf(gp[0]) : 0.0f;
         for (int64_t i = 0; i < S_k; ++i) {
             // gated: gk = lower_bound * sigmoid(-(a_h * (x + dt))), the same formula as the graph chain ADD, MUL, NEG, SIGMOID, SCALE
-            eg[i] = expf(dtp ? lower_bound * (1.0f / (1.0f + expf(ap[h] * (gp[i] + dtp[h*S_k + i])))) : gp[i]);
+            eg[i] = scalar_g ? eg_s : expf(dtp ? lower_bound * (1.0f / (1.0f + expf(ap[h] * (gp[i] + dtp[h*S_k + i])))) : gp[i]);
             kn[i] = kp[i]*ks;
             qn[i] = qp[i]*qs;
         }
