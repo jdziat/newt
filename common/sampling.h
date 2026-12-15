@@ -128,7 +128,21 @@ llama_sampler * llama_sampler_init_think_branch_penalty_from_pieces(
 void llama_sampler_think_branch_penalty_set_in_think(llama_sampler * smpl, bool in_think);
 bool llama_sampler_think_branch_penalty_get_in_think(const llama_sampler * smpl);
 
-// Set initial/current in-think state on any think-branch-penalty sampler attached to `gsmpl`.
+// Token-count budget sampler for reasoning blocks: after `budget` tokens inside <think>...</think>,
+// masks all other logits to force the closing think token (e.g. `</think>`).
+llama_sampler * llama_sampler_init_reasoning_budget(
+        const llama_vocab * vocab,
+        int32_t budget);
+
+// Variant built from explicit token-piece strings (indexed by token id), useful for standalone testing without a GGUF vocab.
+llama_sampler * llama_sampler_init_reasoning_budget_from_pieces(
+        const std::vector<std::string> & vocab_pieces,
+        int32_t budget);
+
+void llama_sampler_reasoning_budget_set_in_think(llama_sampler * smpl, bool in_think);
+bool llama_sampler_reasoning_budget_get_in_think(const llama_sampler * smpl);
+
+// Set initial/current in-think state on any think-aware samplers attached to `gsmpl`.
 void common_sampler_set_in_think(struct common_sampler * gsmpl, bool in_think);
 
 struct common_sampler_deleter {

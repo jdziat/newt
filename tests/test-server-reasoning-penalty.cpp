@@ -677,12 +677,93 @@ static void test_reasoning_effort_endpoints() {
     std::cout << "[test-server-reasoning-penalty] reasoning_effort + chat_template_kwargs + Qwen4 unclosed-think tests passed!" << std::endl;
 }
 
+static void test_reasoning_budget_sampler() {
+    const std::vector<std::string> pieces = {
+        "<think>", "</think>", "The", " answer", " is", " 42",
+    };
+
+    // 1. Forced-open thinking capped at 3 tokens: tokens 0..2 unaffected, token 3 forces </think> (id=1).
+    {
+        llama_sampler * smpl = llama_sampler_init_reasoning_budget_from_pieces(pieces, 3);
+        llama_sampler_reasoning_budget_set_in_think(smpl, true);
+        CHECK(llama_sampler_reasoning_budget_get_in_think(smpl));
+
+        for (int step = 0; step < 3; ++step) {
+            auto cur = make_candidates(pieces.size(), 2.0f);
+            llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+            llama_sampler_apply(smpl, &cur_p);
+            for (size_t i = 0; i < cur.size(); ++i) {
+                CHECK_NEAR(cur[i].logit, 2.0f, 1e-6f);
+            }
+            llama_sampler_accept(smpl, 2);
+        }
+
+        // At budget (3 tokens accepted inside <think>), only </think> (id=1) remains finite.
+        {
+            auto cur = make_candidates(pieces.size(), 2.0f);
+            llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+            llama_sampler_apply(smpl, &cur_p);
+            CHECK(std::isfinite(cur[1].logit));
+            for (size_t i = 0; i < cur.size(); ++i) {
+                if (i != 1) {
+                    CHECK(cur[i].logit == -INFINITY);
+                }
+            }
+        }
+
+        // Accepting </think> exits thinking; subsequent answer tokens are completely unrestricted.
+        llama_sampler_accept(smpl, 1);
+        CHECK(!llama_sampler_reasoning_budget_get_in_think(smpl));
+        {
+            auto cur = make_candidates(pieces.size(), 3.0f);
+            llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+            llama_sampler_apply(smpl, &cur_p);
+            for (size_t i = 0; i < cur.size(); ++i) {
+                CHECK_NEAR(cur[i].logit, 3.0f, 1e-6f);
+            }
+        }
+        llama_sampler_free(smpl);
+    }
+
+    // 2. Dynamic <think> entry + early </think> before budget never forces another </think>.
+    {
+        llama_sampler * smpl = llama_sampler_init_reasoning_budget_from_pieces(pieces, 2);
+        CHECK(!llama_sampler_reasoning_budget_get_in_think(smpl));
+        llama_sampler_accept(smpl, 0); // <think>
+        CHECK(llama_sampler_reasoning_budget_get_in_think(smpl));
+        llama_sampler_accept(smpl, 2); // 1 thought token
+        llama_sampler_accept(smpl, 1); // </think> early
+        CHECK(!llama_sampler_reasoning_budget_get_in_think(smpl));
+
+        auto cur = make_candidates(pieces.size(), 4.0f);
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(smpl, &cur_p);
+        for (size_t i = 0; i < cur.size(); ++i) {
+            CHECK_NEAR(cur[i].logit, 4.0f, 1e-6f);
+        }
+        llama_sampler_free(smpl);
+    }
+
+    // 3. CLI flag --reasoning-budget accepts positive token budgets (e.g. 500) alongside -1 and 0.
+    {
+        common_params params;
+        const char * argv[] = { "llama-cli", "--reasoning-budget", "500" };
+        const bool ok = common_params_parse(3, const_cast<char **>(argv), params, LLAMA_EXAMPLE_CLI);
+        CHECK(ok);
+        CHECK(params.reasoning_budget == 500);
+        CHECK(params.sampling.reasoning_budget == 500);
+    }
+
+    std::cout << "[test-server-reasoning-penalty] reasoning_budget sampler & CLI tests passed!" << std::endl;
+}
+
 int main() {
     common_log_set_verbosity_thold(-1);
 
     test_think_branch_penalty_state_machine();
     test_real_vocab_and_cli_arg();
     test_reasoning_effort_endpoints();
+    test_reasoning_budget_sampler();
 
     std::cout << "[test-server-reasoning-penalty] All tests passed!" << std::endl;
     return 0;

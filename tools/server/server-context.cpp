@@ -1945,8 +1945,8 @@ private:
             // TODO: getting post/pre sampling logits is not yet supported with backend sampling
             backend_sampling &= !need_logits;
 
-            // think-branch-penalty is a CPU sampler
-            backend_sampling &= !(sampling.think_branch_penalty > 0.0f);
+            // think-branch-penalty and reasoning-budget are CPU samplers
+            backend_sampling &= !(sampling.think_branch_penalty > 0.0f || sampling.reasoning_budget > 0);
 
             // TODO: tmp until backend sampling is fully implemented
             if (backend_sampling) {
