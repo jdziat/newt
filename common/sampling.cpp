@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <unordered_map>
+#include <functional>
 #include <unordered_set>
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
