@@ -17,6 +17,8 @@
 #   define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 const char * LLAMA_ASCII_LOGO = R"(
@@ -30,20 +32,32 @@ const char * LLAMA_ASCII_LOGO = R"(
 )";
 
 static std::atomic<bool> g_is_interrupted = false;
+static std::atomic<bool> g_force_exit     = false;
+static std::atomic<bool> g_sigint_exits   = false;
 static bool should_stop() {
     return g_is_interrupted.load();
 }
 
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__)) || defined (_WIN32)
-static void signal_handler(int) {
-    if (g_is_interrupted.load()) {
-        // second Ctrl+C - exit immediately
-        // make sure to clear colors before exiting (not using LOG or console.cpp here to avoid deadlock)
+static void signal_handler(int sig) {
+    const bool already_interrupted = g_is_interrupted.exchange(true);
+    if (sig != SIGINT || g_sigint_exits.load()) {
+        g_force_exit.store(true);
+    }
+    if (already_interrupted) {
+        // second signal - force immediate exit using async-signal-safe primitives
+#if defined(_WIN32)
         fprintf(stdout, "\033[0m\n");
         fflush(stdout);
-        std::exit(130);
+        _exit(130);
+#else
+        const char seq[] = "\033[0m\n";
+        if (write(STDOUT_FILENO, seq, sizeof(seq) - 1) < 0) {
+            // best effort
+        }
+        _exit(130);
+#endif
     }
-    g_is_interrupted.store(true);
 }
 #endif
 
@@ -227,6 +241,10 @@ int main(int argc, char ** argv) {
 
     console::set_display(DISPLAY_TYPE_RESET);
 
+    if (const char * env_sigint = std::getenv("LLAMA_CLI_SIGINT_EXITS")) {
+        g_sigint_exits.store(env_sigint[0] == '1' || env_sigint[0] == 't' || env_sigint[0] == 'T');
+    }
+
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
     struct sigaction sigint_action;
     sigint_action.sa_handler = signal_handler;
@@ -234,9 +252,18 @@ int main(int argc, char ** argv) {
     sigint_action.sa_flags = 0;
     sigaction(SIGINT, &sigint_action, NULL);
     sigaction(SIGTERM, &sigint_action, NULL);
+    sigaction(SIGHUP, &sigint_action, NULL);
 #elif defined (_WIN32)
     auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
-        return (ctrl_type == CTRL_C_EVENT) ? (signal_handler(SIGINT), true) : false;
+        if (ctrl_type == CTRL_C_EVENT) {
+            signal_handler(SIGINT);
+            return true;
+        }
+        if (ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+            signal_handler(SIGTERM);
+            return true;
+        }
+        return false;
     };
     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
@@ -251,6 +278,12 @@ int main(int argc, char ** argv) {
 
     console::spinner::stop();
     console::log("\n");
+
+    if (should_stop()) {
+        console::set_display(DISPLAY_TYPE_RESET);
+        console::log("\nExiting...\n");
+        return 0;
+    }
 
     std::thread inference_thread([&ctx_cli]() {
         ctx_cli.ctx_server.start_loop();
@@ -329,17 +362,22 @@ int main(int argc, char ** argv) {
         console::set_display(DISPLAY_TYPE_RESET);
         console::log("\n");
 
-        if (should_stop()) {
+        if (should_stop() || g_force_exit.load()) {
             g_is_interrupted.store(false);
             break;
         }
 
+        // console::readline appends '\n' for normal Enter; an empty buffer here means EOF / Ctrl+D
+        if (buffer.empty()) {
+            break;
+        }
+
         // remove trailing newline
-        if (!buffer.empty() &&buffer.back() == '\n') {
+        if (buffer.back() == '\n') {
             buffer.pop_back();
         }
 
-        // skip empty messages
+        // skip blank Enter
         if (buffer.empty()) {
             continue;
         }
@@ -347,7 +385,7 @@ int main(int argc, char ** argv) {
         bool add_user_msg = true;
 
         // process commands
-        if (string_starts_with(buffer, "/exit")) {
+        if (string_starts_with(buffer, "/exit") || string_starts_with(buffer, "/quit") || string_starts_with(buffer, "/bye")) {
             break;
         } else if (string_starts_with(buffer, "/regen")) {
             if (ctx_cli.messages.size() >= 2) {
@@ -401,6 +439,9 @@ int main(int argc, char ** argv) {
         }
         result_timings timings;
         std::string assistant_content = ctx_cli.generate_completion(timings);
+        if (g_force_exit.load()) {
+            break;
+        }
         ctx_cli.messages.push_back({
             {"role",    "assistant"},
             {"content", assistant_content}

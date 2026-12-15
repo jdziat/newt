@@ -68,6 +68,7 @@ json task_params::to_json(bool only_metrics) const {
             {"eos_ramp_entropy_smoothing",   sampling.eos_ramp_entropy_smoothing},
             {"think_branch_penalty",      sampling.think_branch_penalty},
             {"think_branch_markers",      sampling.think_branch_markers},
+            {"reasoning_budget",          sampling.reasoning_budget},
             {"mirostat",                  sampling.mirostat},
             {"mirostat_tau",              sampling.mirostat_tau},
             {"mirostat_eta",              sampling.mirostat_eta},
@@ -135,6 +136,7 @@ json task_params::to_json(bool only_metrics) const {
         {"eos_ramp_entropy_smoothing",   sampling.eos_ramp_entropy_smoothing},
         {"think_branch_penalty",      sampling.think_branch_penalty},
         {"think_branch_markers",      sampling.think_branch_markers},
+        {"reasoning_budget",          sampling.reasoning_budget},
         {"dry_sequence_breakers",     sampling.dry_sequence_breakers},
         {"mirostat",                  sampling.mirostat},
         {"mirostat_tau",              sampling.mirostat_tau},
@@ -268,6 +270,7 @@ task_params server_task::params_from_json_cmpl(
     params.sampling.eos_ramp_entropy_threshold = json_value(data, "eos_ramp_entropy_threshold", defaults.sampling.eos_ramp_entropy_threshold);
     params.sampling.eos_ramp_entropy_smoothing = json_value(data, "eos_ramp_entropy_smoothing", defaults.sampling.eos_ramp_entropy_smoothing);
     params.sampling.think_branch_penalty       = json_value(data, "think_branch_penalty",       defaults.sampling.think_branch_penalty);
+    params.sampling.reasoning_budget           = json_value(data, "reasoning_budget",           defaults.sampling.reasoning_budget);
     params.sampling.mirostat           = json_value(data, "mirostat",            defaults.sampling.mirostat);
     params.sampling.mirostat_tau       = json_value(data, "mirostat_tau",        defaults.sampling.mirostat_tau);
     params.sampling.mirostat_eta       = json_value(data, "mirostat_eta",        defaults.sampling.mirostat_eta);
@@ -350,6 +353,10 @@ task_params server_task::params_from_json_cmpl(
 
     if (params.sampling.think_branch_penalty < 0.0f) {
         throw std::runtime_error("Error: think_branch_penalty must be >= 0.0");
+    }
+
+    if (params.sampling.reasoning_budget < -1) {
+        throw std::runtime_error("Error: reasoning_budget must be >= -1");
     }
 
     if (data.contains("think_branch_markers") && !data.at("think_branch_markers").is_null()) {

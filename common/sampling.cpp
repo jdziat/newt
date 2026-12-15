@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <unordered_map>
+#include <functional>
 #include <unordered_set>
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
@@ -686,6 +687,211 @@ bool llama_sampler_think_branch_penalty_get_in_think(const llama_sampler * smpl)
     return ctx->in_think;
 }
 
+// =================================================================================================
+// Reasoning-budget sampler: caps thinking tokens inside <think>...</think> and forces </think>.
+// =================================================================================================
+
+struct llama_sampler_reasoning_budget {
+    const llama_vocab * vocab = nullptr;
+    std::vector<std::string> vocab_pieces;
+    int32_t budget = -1;
+
+    std::vector<llama_token> think_open_tokens;
+    std::vector<llama_token> think_close_tokens;
+    llama_token force_close_token = LLAMA_TOKEN_NULL;
+
+    bool in_think = false;
+    int32_t think_tokens = 0;
+    std::string recent_text;
+};
+
+static const char * llama_sampler_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
+    return "reasoning-budget";
+}
+
+static void llama_sampler_reasoning_budget_accept(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (llama_sampler_reasoning_budget *) smpl->ctx;
+
+    if (std::binary_search(ctx->think_open_tokens.begin(), ctx->think_open_tokens.end(), token)) {
+        ctx->in_think = true;
+        ctx->think_tokens = 0;
+        ctx->recent_text.clear();
+        return;
+    }
+
+    if (std::binary_search(ctx->think_close_tokens.begin(), ctx->think_close_tokens.end(), token)) {
+        ctx->in_think = false;
+        ctx->recent_text.clear();
+        return;
+    }
+
+    if (ctx->in_think) {
+        ++ctx->think_tokens;
+    }
+
+    std::string piece;
+    if (ctx->vocab != nullptr) {
+        if (token >= 0 && token < llama_vocab_n_tokens(ctx->vocab)) {
+            piece = common_token_to_piece(ctx->vocab, token, /*special=*/ true);
+        }
+    } else if (token >= 0 && (size_t) token < ctx->vocab_pieces.size()) {
+        piece = ctx->vocab_pieces[token];
+    }
+
+    if (piece.empty()) {
+        return;
+    }
+
+    ctx->recent_text += tbp_ascii_lower(piece);
+    constexpr size_t k_max_recent = 64;
+    if (ctx->recent_text.size() > k_max_recent) {
+        ctx->recent_text.erase(0, ctx->recent_text.size() - k_max_recent);
+    }
+
+    static const std::string k_open  = "<think>";
+    static const std::string k_close = "</think>";
+    const size_t pos_open  = ctx->recent_text.rfind(k_open);
+    const size_t pos_close = ctx->recent_text.rfind(k_close);
+
+    if (pos_open != std::string::npos || pos_close != std::string::npos) {
+        if (pos_close != std::string::npos && (pos_open == std::string::npos || pos_close > pos_open)) {
+            ctx->in_think = false;
+            ctx->recent_text.erase(0, pos_close + k_close.size());
+        } else {
+            ctx->in_think = true;
+            ctx->think_tokens = 0;
+            ctx->recent_text.erase(0, pos_open + k_open.size());
+        }
+    }
+}
+
+static void llama_sampler_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * ctx = (llama_sampler_reasoning_budget *) smpl->ctx;
+    if (!ctx->in_think || ctx->budget <= 0 || ctx->think_tokens < ctx->budget || ctx->force_close_token == LLAMA_TOKEN_NULL) {
+        return;
+    }
+
+    bool found = false;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        if (cur_p->data[i].id == ctx->force_close_token) {
+            cur_p->data[i].logit = 0.0f;
+            found = true;
+        } else {
+            cur_p->data[i].logit = -INFINITY;
+        }
+    }
+    if (found) {
+        cur_p->sorted = false;
+    }
+}
+
+static void llama_sampler_reasoning_budget_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_reasoning_budget *) smpl->ctx;
+    ctx->in_think = false;
+    ctx->think_tokens = 0;
+    ctx->recent_text.clear();
+}
+
+static struct llama_sampler * llama_sampler_reasoning_budget_clone(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_reasoning_budget *) smpl->ctx;
+    auto * copy = new llama_sampler_reasoning_budget(*ctx);
+    return llama_sampler_init(smpl->iface, copy);
+}
+
+static void llama_sampler_reasoning_budget_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_reasoning_budget *) smpl->ctx;
+}
+
+static struct llama_sampler_i llama_sampler_reasoning_budget_i = {
+    /* .name              = */ llama_sampler_reasoning_budget_name,
+    /* .accept            = */ llama_sampler_reasoning_budget_accept,
+    /* .apply             = */ llama_sampler_reasoning_budget_apply,
+    /* .reset             = */ llama_sampler_reasoning_budget_reset,
+    /* .clone             = */ llama_sampler_reasoning_budget_clone,
+    /* .free              = */ llama_sampler_reasoning_budget_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+};
+
+static llama_sampler_reasoning_budget * rb_build_ctx(
+        int32_t n_vocab,
+        const std::function<std::string(llama_token)> & get_piece,
+        int32_t budget) {
+    auto * ctx = new llama_sampler_reasoning_budget();
+    ctx->budget = budget;
+
+    llama_token preferred_close = LLAMA_TOKEN_NULL;
+    llama_token fallback_close  = LLAMA_TOKEN_NULL;
+
+    for (llama_token tid = 0; tid < n_vocab; ++tid) {
+        const std::string piece = get_piece(tid);
+        if (piece.empty()) {
+            continue;
+        }
+        const std::string lower = tbp_ascii_lower(piece);
+        if (lower == "<think>" || lower == "<|start_thinking|>" || lower == "<seed:think>" || lower == "[think]") {
+            ctx->think_open_tokens.push_back(tid);
+        } else if (lower == "</think>" || lower == "<|end_thinking|>" || lower == "</seed:think>" || lower == "[/think]") {
+            ctx->think_close_tokens.push_back(tid);
+            if (lower == "</think>" && preferred_close == LLAMA_TOKEN_NULL) {
+                preferred_close = tid;
+            } else if (fallback_close == LLAMA_TOKEN_NULL) {
+                fallback_close = tid;
+            }
+        }
+    }
+
+    std::sort(ctx->think_open_tokens.begin(), ctx->think_open_tokens.end());
+    std::sort(ctx->think_close_tokens.begin(), ctx->think_close_tokens.end());
+    ctx->force_close_token = preferred_close != LLAMA_TOKEN_NULL ? preferred_close : fallback_close;
+    return ctx;
+}
+
+llama_sampler * llama_sampler_init_reasoning_budget(const llama_vocab * vocab, int32_t budget) {
+    const int32_t n_vocab = vocab ? llama_vocab_n_tokens(vocab) : 0;
+    auto * ctx = rb_build_ctx(
+            n_vocab,
+            [vocab](llama_token tid) {
+                return common_token_to_piece(vocab, tid, /*special=*/ true);
+            },
+            budget);
+    ctx->vocab = vocab;
+    return llama_sampler_init(&llama_sampler_reasoning_budget_i, ctx);
+}
+
+llama_sampler * llama_sampler_init_reasoning_budget_from_pieces(
+        const std::vector<std::string> & vocab_pieces,
+        int32_t budget) {
+    auto * ctx = rb_build_ctx(
+            (int32_t) vocab_pieces.size(),
+            [&vocab_pieces](llama_token tid) {
+                return vocab_pieces[tid];
+            },
+            budget);
+    ctx->vocab_pieces = vocab_pieces;
+    return llama_sampler_init(&llama_sampler_reasoning_budget_i, ctx);
+}
+
+void llama_sampler_reasoning_budget_set_in_think(llama_sampler * smpl, bool in_think) {
+    if (!smpl || smpl->iface != &llama_sampler_reasoning_budget_i) {
+        return;
+    }
+    auto * ctx = (llama_sampler_reasoning_budget *) smpl->ctx;
+    ctx->in_think = in_think;
+    ctx->think_tokens = 0;
+    ctx->recent_text.clear();
+}
+
+bool llama_sampler_reasoning_budget_get_in_think(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_reasoning_budget_i) {
+        return false;
+    }
+    const auto * ctx = (const llama_sampler_reasoning_budget *) smpl->ctx;
+    return ctx->in_think;
+}
+
 void common_sampler_set_in_think(struct common_sampler * gsmpl, bool in_think) {
     if (!gsmpl || !gsmpl->chain) {
         return;
@@ -695,6 +901,8 @@ void common_sampler_set_in_think(struct common_sampler * gsmpl, bool in_think) {
         llama_sampler * smpl = llama_sampler_chain_get(gsmpl->chain, i);
         if (smpl && smpl->iface == &llama_sampler_think_branch_penalty_i) {
             llama_sampler_think_branch_penalty_set_in_think(smpl, in_think);
+        } else if (smpl && smpl->iface == &llama_sampler_reasoning_budget_i) {
+            llama_sampler_reasoning_budget_set_in_think(smpl, in_think);
         }
     }
 }
@@ -779,6 +987,10 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
 
     if (params.think_branch_penalty > 0.0f) {
         samplers.push_back(llama_sampler_init_think_branch_penalty(vocab, params.think_branch_penalty, params.think_branch_markers));
+    }
+
+    if (params.reasoning_budget > 0) {
+        samplers.push_back(llama_sampler_init_reasoning_budget(vocab, params.reasoning_budget));
     }
 
     if (params.mirostat == 0) {
@@ -875,8 +1087,8 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if ((grmr || params.think_branch_penalty > 0.0f) && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with grammar or think_branch_penalty, disabling\n", __func__);
+    if ((grmr || params.think_branch_penalty > 0.0f || params.reasoning_budget > 0) && params.backend_sampling) {
+        LOG_WRN("%s: backend sampling is not compatible with grammar, think_branch_penalty, or reasoning_budget, disabling\n", __func__);
 
         params.backend_sampling = false;
     }

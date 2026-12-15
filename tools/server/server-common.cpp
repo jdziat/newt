@@ -1839,7 +1839,7 @@ json convert_anthropic_to_oai(const json & body) {
     }
 
     // Pass through common params
-    for (const auto & key : {"temperature", "top_p", "top_k", "stream", "think_branch_penalty", "think_branch_markers"}) {
+    for (const auto & key : {"temperature", "top_p", "top_k", "stream", "think_branch_penalty", "think_branch_markers", "reasoning_budget"}) {
         if (body.contains(key)) {
             oai_body[key] = body.at(key);
         }
