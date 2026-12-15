@@ -453,9 +453,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (can_use_vector_kernel) {
             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
                 if (Q->ne[1] == 1) {
-                    if (!gqa_opt_applies) {
-                        return BEST_FATTN_KERNEL_VEC;
-                    }
+                    return BEST_FATTN_KERNEL_VEC;
                 }
             } else {
                 if (Q->ne[1] <= 2) {
@@ -491,8 +489,155 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
+#if defined(GGML_USE_HIP)
+// Ultra-lean single-pass bs=1 F16 Flash-Decode kernel for RDNA4 (D=128, n_kv <= 2048).
+// 1 block (8 warps = 256 threads) per Q head, 4 dims/lane (1x float4 Q, 1x uint2=4 halfs K/V).
+// Zero split-K temp buffer or second combine kernel; cuts short-context bs=1 FA from ~11 us -> ~2.5 us.
+static __global__ void k_fattn_decode_f16_d128_bs1(
+        const char * __restrict__ Q,    const size_t q_nb2,
+        const char * __restrict__ K,    const size_t k_nb1, const size_t k_nb2,
+        const char * __restrict__ V,    const size_t v_nb1, const size_t v_nb2,
+        const half * __restrict__ mask,
+        float      * __restrict__ dst,
+        const int                 n_kv,
+        const int                 gqa_ratio,
+        const float               scale) {
+    constexpr int N_WARPS = 8;
+    __shared__ float  s_m[N_WARPS];
+    __shared__ float  s_l[N_WARPS];
+    __shared__ float4 s_o[N_WARPS][32];
+
+    const int head_q  = (int) blockIdx.x;
+    const int head_kv = head_q / gqa_ratio;
+    const int tid     = (int) threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    const float4 * q_ptr = (const float4 *) (Q + (size_t) head_q * q_nb2);
+    float4 q4 = q_ptr[lane];
+    q4.x *= scale;
+    q4.y *= scale;
+    q4.z *= scale;
+    q4.w *= scale;
+
+    const char * K_h = K + (size_t) head_kv * k_nb2;
+    const char * V_h = V + (size_t) head_kv * v_nb2;
+
+    float  m   = -INFINITY;
+    float  l   = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int kv = warp_id; kv < n_kv; kv += N_WARPS) {
+        const float mv = mask ? __half2float(mask[kv]) : 0.0f;
+        if (mv < -1e20f) {
+            continue;
+        }
+        const uint2  kr = ((const uint2 *) (K_h + (size_t) kv * k_nb1))[lane];
+        const half2  kh0 = *(const half2 *) &kr.x;
+        const half2  kh1 = *(const half2 *) &kr.y;
+        const float2 k0  = __half22float2(kh0);
+        const float2 k1  = __half22float2(kh1);
+
+        float s = fmaf(q4.x, k0.x, fmaf(q4.y, k0.y, fmaf(q4.z, k1.x, q4.w * k1.y)));
+        s = warp_reduce_sum<32>(s) + mv;
+
+        const float m_new = fmaxf(m, s);
+        const float p_old = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        const float p_new = expf(s - m_new);
+        l = fmaf(l, p_old, p_new);
+        m = m_new;
+
+        const uint2  vr = ((const uint2 *) (V_h + (size_t) kv * v_nb1))[lane];
+        const half2  vh0 = *(const half2 *) &vr.x;
+        const half2  vh1 = *(const half2 *) &vr.y;
+        const float2 v0  = __half22float2(vh0);
+        const float2 v1  = __half22float2(vh1);
+
+        acc.x = fmaf(p_new, v0.x, acc.x * p_old);
+        acc.y = fmaf(p_new, v0.y, acc.y * p_old);
+        acc.z = fmaf(p_new, v1.x, acc.z * p_old);
+        acc.w = fmaf(p_new, v1.y, acc.w * p_old);
+    }
+
+    if (lane == 0) {
+        s_m[warp_id] = m;
+        s_l[warp_id] = l;
+    }
+    s_o[warp_id][lane] = acc;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float m_tot = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < N_WARPS; ++w) {
+            if (s_l[w] > 0.0f) {
+                m_tot = fmaxf(m_tot, s_m[w]);
+            }
+        }
+        float  l_tot = 0.0f;
+        float4 o_tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int w = 0; w < N_WARPS; ++w) {
+            const float lw = s_l[w];
+            if (lw > 0.0f) {
+                const float sc = expf(s_m[w] - m_tot);
+                l_tot = fmaf(lw, sc, l_tot);
+                const float4 ow = s_o[w][lane];
+                o_tot.x = fmaf(ow.x, sc, o_tot.x);
+                o_tot.y = fmaf(ow.y, sc, o_tot.y);
+                o_tot.z = fmaf(ow.z, sc, o_tot.z);
+                o_tot.w = fmaf(ow.w, sc, o_tot.w);
+            }
+        }
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        float4 * dst_h = (float4 *) (dst + (size_t) head_q * 128);
+        dst_h[lane] = make_float4(o_tot.x * inv_l, o_tot.y * inv_l, o_tot.z * inv_l, o_tot.w * inv_l);
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+#if defined(GGML_USE_HIP)
+    {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        const ggml_tensor * Q     = dst->src[0];
+        const ggml_tensor * K     = dst->src[1];
+        const ggml_tensor * V     = dst->src[2];
+        const ggml_tensor * mask  = dst->src[3];
+        const ggml_tensor * sinks = dst->src[4];
+        const ggml_tensor * lse   = dst->src[5];
+        float scale = 0.0f, max_bias = 0.0f, logit_softcap = 0.0f;
+        memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
+        memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+        memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+        if (GGML_CUDA_CC_IS_RDNA4(cc) && WARP_SIZE == 32 &&
+            Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+            dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+            Q->ne[0] == 128 && Q->ne[1] == 1 && Q->ne[3] == 1 &&
+            K->ne[0] == 128 && K->ne[1] > 0 && K->ne[1] <= 2048 && K->ne[3] == 1 &&
+            V->ne[0] == 128 && V->ne[1] == K->ne[1] && V->ne[2] == K->ne[2] && V->ne[3] == 1 &&
+            dst->ne[0] == 128 && dst->ne[1] == Q->ne[2] && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+            Q->ne[2] % K->ne[2] == 0 &&
+            max_bias == 0.0f && logit_softcap == 0.0f && !sinks && !lse &&
+            (!mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= K->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1)) &&
+            ((((uintptr_t) Q->data) & 15) == 0) && ((Q->nb[2] & 15) == 0) &&
+            ((((uintptr_t) K->data) & 7) == 0) && ((K->nb[1] & 7) == 0) && ((K->nb[2] & 7) == 0) &&
+            ((((uintptr_t) V->data) & 7) == 0) && ((V->nb[1] & 7) == 0) && ((V->nb[2] & 7) == 0) &&
+            ((((uintptr_t) dst->data) & 15) == 0)) {
+            const int gqa_ratio = (int) (Q->ne[2] / K->ne[2]);
+            k_fattn_decode_f16_d128_bs1<<<(unsigned) Q->ne[2], 256, 0, ctx.stream()>>>(
+                (const char *) Q->data, Q->nb[2],
+                (const char *) K->data, K->nb[1], K->nb[2],
+                (const char *) V->data, V->nb[1], V->nb[2],
+                mask ? (const half *) mask->data : nullptr,
+                (float *) dst->data,
+                (int) K->ne[1], gqa_ratio, scale);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+#endif
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");

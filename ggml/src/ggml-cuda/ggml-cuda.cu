@@ -5789,6 +5789,193 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 *cuda_ctx, node, csr_n, bias_w, out_se, se_slot->src[1], y_se->src[0]);
                         };
 
+                        // Helper to parse a 14-node Pattern 1-SE-a block (QTIP + CSR + bias + SE bypass) starting at `b`.
+                        struct qtip_se_a_block {
+                            const ggml_tensor * qtip    = nullptr;
+                            const ggml_tensor * csr     = nullptr;
+                            const ggml_tensor * bias    = nullptr;
+                            const ggml_tensor * se_ids  = nullptr;
+                            const ggml_tensor * se_w    = nullptr;
+                            ggml_tensor       * out     = nullptr;
+                        };
+                        auto match_qtip_se_a = [&](int b, qtip_se_a_block & blk) -> bool {
+                            if (b + 13 >= cgraph->n_nodes) {
+                                return false;
+                            }
+                            static const ggml_op exp_ops[14] = {
+                                GGML_OP_QTIP_MUL_MAT_ID, GGML_OP_SPARSE_CSR_MUL_MAT_ID, GGML_OP_ADD,
+                                GGML_OP_RESHAPE, GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_ADD,
+                                GGML_OP_SUPER_EXPERT_ROUTE, GGML_OP_MUL_MAT_ID, GGML_OP_SUPER_EXPERT_ROUTE,
+                                GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL, GGML_OP_ADD,
+                            };
+                            for (int p = 0; p < 14; ++p) {
+                                if (cgraph->nodes[b + p]->op != exp_ops[p]) {
+                                    return false;
+                                }
+                            }
+                            const ggml_tensor * qtip     = cgraph->nodes[b + 0];
+                            const ggml_tensor * csr      = cgraph->nodes[b + 1];
+                            const ggml_tensor * add1     = cgraph->nodes[b + 2];
+                            const ggml_tensor * ids_flat = cgraph->nodes[b + 3];
+                            const ggml_tensor * bias_sel = cgraph->nodes[b + 4];
+                            const ggml_tensor * bias_3d  = cgraph->nodes[b + 5];
+                            const ggml_tensor * add2     = cgraph->nodes[b + 6];
+                            const ggml_tensor * se_slot  = cgraph->nodes[b + 7];
+                            const ggml_tensor * y_se     = cgraph->nodes[b + 8];
+                            const ggml_tensor * se_mask  = cgraph->nodes[b + 9];
+                            const ggml_tensor * m_se     = cgraph->nodes[b + 10];
+                            const ggml_tensor * inv_mask = cgraph->nodes[b + 11];
+                            const ggml_tensor * m_low    = cgraph->nodes[b + 12];
+                            ggml_tensor       * out_se   = cgraph->nodes[b + 13];
+                            int32_t m0 = -1, m1 = -1;
+                            memcpy(&m0, se_slot->op_params, sizeof(m0));
+                            memcpy(&m1, se_mask->op_params, sizeof(m1));
+                            float sc = 0.0f, sb = 0.0f;
+                            memcpy(&sc, (const float *) inv_mask->op_params + 0, sizeof(float));
+                            memcpy(&sb, (const float *) inv_mask->op_params + 1, sizeof(float));
+                            const bool ok =
+                                m0 == 0 && m1 == 1 && sc == -1.0f && sb == 1.0f &&
+                                ((add1->src[0] == qtip && add1->src[1] == csr) ||
+                                 (add1->src[1] == qtip && add1->src[0] == csr)) &&
+                                ids_flat->src[0] == qtip->src[5] &&
+                                bias_sel->src[1] == ids_flat &&
+                                bias_3d->src[0]  == bias_sel &&
+                                ((add2->src[0] == add1 && add2->src[1] == bias_3d) ||
+                                 (add2->src[1] == add1 && add2->src[0] == bias_3d)) &&
+                                se_slot->src[0]  == qtip->src[5] &&
+                                se_mask->src[0]  == qtip->src[5] &&
+                                se_mask->src[1]  == se_slot->src[1] &&
+                                y_se->src[1]     == qtip->src[4] &&
+                                y_se->src[2]     == se_slot &&
+                                inv_mask->src[0] == se_mask &&
+                                ((m_se->src[0]  == y_se && m_se->src[1]  == se_mask)  || (m_se->src[1]  == y_se && m_se->src[0]  == se_mask)) &&
+                                ((m_low->src[0] == add2 && m_low->src[1] == inv_mask) || (m_low->src[1] == add2 && m_low->src[0] == inv_mask)) &&
+                                ((out_se->src[0] == m_se && out_se->src[1] == m_low)  || (out_se->src[1] == m_se && out_se->src[0] == m_low));
+                            if (!ok) {
+                                return false;
+                            }
+                            blk.qtip   = qtip;
+                            blk.csr    = csr;
+                            blk.bias   = bias_sel->src[0];
+                            blk.se_ids = se_slot->src[1];
+                            blk.se_w   = y_se->src[0];
+                            blk.out    = out_se;
+                            return true;
+                        };
+
+                        // Pattern 1-SE-GateUpSwiGLU: QTIP-SE-a(up/gate) + QTIP-SE-a(gate/up) + SWIGLU_SPLIT (29 nodes -> 1 kernel)
+                        if (i + 28 < cgraph->n_nodes && cgraph->nodes[i + 28]->op == GGML_OP_GLU) {
+                            ggml_tensor * glu = cgraph->nodes[i + 28];
+                            if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                                glu->src[1] != nullptr &&
+                                ggml_get_op_params_i32(glu, 1) == 0) {
+                                qtip_se_a_block b0, b1;
+                                if (match_qtip_se_a(i, b0) && match_qtip_se_a(i + 14, b1)) {
+                                    const bool b0_is_up   = (glu->src[0] == b1.out && glu->src[1] == b0.out);
+                                    const bool b0_is_gate = (glu->src[0] == b0.out && glu->src[1] == b1.out);
+                                    if (b0_is_up || b0_is_gate) {
+                                        int     idxs[27];
+                                        ggml_op ops[27];
+                                        static const int rel_skip[13] = { 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+                                        for (int p = 0; p < 13; ++p) {
+                                            idxs[p]      = i + rel_skip[p];
+                                            ops[p]       = cgraph->nodes[idxs[p]]->op;
+                                            idxs[13 + p] = i + 14 + rel_skip[p];
+                                            ops[13 + p]  = cgraph->nodes[idxs[13 + p]]->op;
+                                        }
+                                        idxs[26] = i + 28;
+                                        ops[26]  = GGML_OP_GLU;
+                                        const int out_idx = i + 28;
+                                        if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 27, ops, &out_idx, 1)) {
+                                            const qtip_se_a_block & up_b = b0_is_up ? b0 : b1;
+                                            const qtip_se_a_block & gt_b = b0_is_up ? b1 : b0;
+                                            if (ggml_cuda_op_qtip_mul_mat_id_gate_up_swiglu(
+                                                    *cuda_ctx,
+                                                    up_b.qtip, up_b.csr, up_b.bias, up_b.se_ids, up_b.se_w,
+                                                    gt_b.qtip, gt_b.csr, gt_b.bias, gt_b.se_ids, gt_b.se_w,
+                                                    glu)) {
+                                                i += 28;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Pattern 1-SE-DownWRes: QTIP-SE-a(down, n_used=1) + MUL(weights) + RESHAPE + 5-op affine_res_blend (21 nodes -> 1 kernel)
+                        if (i + 20 < cgraph->n_nodes &&
+                            cgraph->nodes[i + 14]->op == GGML_OP_MUL &&
+                            cgraph->nodes[i + 15]->op == GGML_OP_RESHAPE &&
+                            cgraph->nodes[i + 16]->op == GGML_OP_ADD &&
+                            cgraph->nodes[i + 17]->op == GGML_OP_MUL &&
+                            cgraph->nodes[i + 18]->op == GGML_OP_ADD &&
+                            cgraph->nodes[i + 19]->op == GGML_OP_MUL &&
+                            cgraph->nodes[i + 20]->op == GGML_OP_ADD) {
+                            qtip_se_a_block bd;
+                            if (match_qtip_se_a(i, bd) && bd.qtip->ne[1] == 1) {
+                                const ggml_tensor * mul_w   = cgraph->nodes[i + 14];
+                                const ggml_tensor * moe_out = cgraph->nodes[i + 15];
+                                const ggml_tensor * a1      = cgraph->nodes[i + 16];
+                                const ggml_tensor * m1      = cgraph->nodes[i + 17];
+                                const ggml_tensor * a2      = cgraph->nodes[i + 18];
+                                const ggml_tensor * m2      = cgraph->nodes[i + 19];
+                                ggml_tensor       * out     = cgraph->nodes[i + 20];
+                                const ggml_tensor * weights = (mul_w->src[0] == bd.out) ? mul_w->src[1]
+                                                            : (mul_w->src[1] == bd.out ? mul_w->src[0] : nullptr);
+                                const bool out_ok =
+                                    weights != nullptr &&
+                                    moe_out->src[0] == mul_w &&
+                                    out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) &&
+                                    out->ne[2] == 1 && out->ne[3] == 1 &&
+                                    ((out->src[0] == m1 && out->src[1] == m2) ||
+                                     (out->src[1] == m1 && out->src[0] == m2));
+                                if (out_ok) {
+                                    auto is_vec_param = [&](const ggml_tensor * t) {
+                                        return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+                                               (t->ne[0] == out->ne[0] || t->ne[0] == 1) &&
+                                               t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1;
+                                    };
+                                    auto is_main_act = [&](const ggml_tensor * t) {
+                                        return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+                                               ggml_are_same_shape(t, out);
+                                    };
+                                    const ggml_tensor * hb = (a1->src[0] == moe_out) ? a1->src[1]
+                                                           : (a1->src[1] == moe_out ? a1->src[0] : nullptr);
+                                    const ggml_tensor * hs = (m1->src[0] == a1) ? m1->src[1]
+                                                           : (m1->src[1] == a1 ? m1->src[0] : nullptr);
+                                    const ggml_tensor * r  = is_main_act(a2->src[0]) ? a2->src[0]
+                                                           : (is_main_act(a2->src[1]) ? a2->src[1] : nullptr);
+                                    const ggml_tensor * rb = (r == a2->src[0]) ? a2->src[1] : a2->src[0];
+                                    const ggml_tensor * rs = (m2->src[0] == a2) ? m2->src[1]
+                                                           : (m2->src[1] == a2 ? m2->src[0] : nullptr);
+                                    if (hb && r && is_vec_param(hb) && is_vec_param(hs) && is_vec_param(rb) && is_vec_param(rs)) {
+                                        int     idxs[20];
+                                        ggml_op ops[20];
+                                        static const int rel_skip[13] = { 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+                                        for (int p = 0; p < 13; ++p) {
+                                            idxs[p] = i + rel_skip[p];
+                                            ops[p]  = cgraph->nodes[idxs[p]]->op;
+                                        }
+                                        for (int p = 0; p < 7; ++p) {
+                                            idxs[13 + p] = i + 14 + p;
+                                            ops[13 + p]  = cgraph->nodes[idxs[13 + p]]->op;
+                                        }
+                                        const int out_idx = i + 20;
+                                        if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 20, ops, &out_idx, 1)) {
+                                            if (ggml_cuda_op_qtip_mul_mat_id_down_w_res(
+                                                    *cuda_ctx,
+                                                    bd.qtip, bd.csr, bd.bias, bd.se_ids, bd.se_w,
+                                                    weights, hb, hs, r, rb, rs, out)) {
+                                                i += 20;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Pattern 1-SE-a: QTIP + CSR + ADD + RESHAPE(ids) + GET_ROWS(bias) + RESHAPE + ADD + SE bypass (contiguous ids)
                         if (i + 13 < cgraph->n_nodes &&
                             cgraph->nodes[i + 1]->op == GGML_OP_SPARSE_CSR_MUL_MAT_ID &&
@@ -6188,6 +6375,203 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 if (h && r && is_vec_param(hb) && is_vec_param(hs) && is_vec_param(rb) && is_vec_param(rs)) {
                                     ggml_cuda_op_affine_res_blend(*cuda_ctx, h, hb, hs, r, rb, rs, out);
                                     i += 4;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    if (node->op == GGML_OP_GET_ROWS) {
+                        // Pattern 6-CCA-QK-BS1: Fused bs=1 ZAYA CCA QK mega-kernel (51 nodes -> 1 kernel).
+                        // Collapses conv_state read/update + qk_flat + qk_pad + DW/Grp F16 Conv1d + QK norm + Q RoPE.
+                        if (i + 50 < cgraph->n_nodes &&
+                            cgraph->nodes[i + 2]->op  == GGML_OP_CONCAT &&
+                            cgraph->nodes[i + 4]->op  == GGML_OP_CONCAT &&
+                            cgraph->nodes[i + 7]->op  == GGML_OP_CPY &&
+                            cgraph->nodes[i + 10]->op == GGML_OP_CPY &&
+                            cgraph->nodes[i + 30]->op == GGML_OP_ADD &&
+                            cgraph->nodes[i + 40]->op == GGML_OP_ROPE &&
+                            cgraph->nodes[i + 50]->op == GGML_OP_MUL) {
+                            static const int t_idxs[44] = {
+                                 0,  1,  2,  3,  4,  5,  7,
+                                 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30,
+                                33, 34, 35, 36, 37, 38, 39, 40,
+                                41, 42, 43, 44, 45, 46, 47, 48,
+                            };
+                            int     idxs[45];
+                            ggml_op ops[45];
+                            for (int p = 0; p < 44; ++p) {
+                                idxs[p] = i + t_idxs[p];
+                                ops[p]  = cgraph->nodes[idxs[p]]->op;
+                            }
+                            idxs[44] = i + 50;
+                            ops[44]  = GGML_OP_MUL;
+                            const int outs3[3] = { i + 7, i + 40, i + 50 };
+                            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 45, ops, outs3, 3)) {
+                                const ggml_tensor * conv_rs   = cgraph->nodes[i + 0];
+                                const ggml_tensor * prev_conv = cgraph->nodes[i + 1];
+                                const ggml_tensor * qk_flat   = cgraph->nodes[i + 2];
+                                const ggml_tensor * qk_3d     = cgraph->nodes[i + 3];
+                                const ggml_tensor * qk_pad    = cgraph->nodes[i + 4];
+                                const ggml_tensor * new_conv  = cgraph->nodes[i + 5];
+                                ggml_tensor       * dst_conv  = cgraph->nodes[i + 6];
+                                const ggml_tensor * cpy_conv  = cgraph->nodes[i + 7];
+                                const ggml_tensor * w0        = cgraph->nodes[i + 8];
+                                const ggml_tensor * x_dw0     = cgraph->nodes[i + 9];
+                                const ggml_tensor * cast_dw   = cgraph->nodes[i + 10];
+                                const ggml_tensor * tr_dw     = cgraph->nodes[i + 11];
+                                const ggml_tensor * cont_dw   = cgraph->nodes[i + 12];
+                                const ggml_tensor * w_dw0     = cgraph->nodes[i + 13];
+                                const ggml_tensor * mul0      = cgraph->nodes[i + 14];
+                                const ggml_tensor * x_dw1     = cgraph->nodes[i + 15];
+                                const ggml_tensor * w_dw1     = cgraph->nodes[i + 16];
+                                const ggml_tensor * mul1      = cgraph->nodes[i + 17];
+                                const ggml_tensor * add_dw    = cgraph->nodes[i + 18];
+                                const ggml_tensor * h_dw      = cgraph->nodes[i + 19];
+                                const ggml_tensor * hd4       = cgraph->nodes[i + 20];
+                                const ggml_tensor * sl0       = cgraph->nodes[i + 21];
+                                const ggml_tensor * mm0       = cgraph->nodes[i + 23];
+                                const ggml_tensor * w1        = cgraph->nodes[i + 24];
+                                const ggml_tensor * sl1       = cgraph->nodes[i + 25];
+                                const ggml_tensor * mm1       = cgraph->nodes[i + 27];
+                                const ggml_tensor * add01     = cgraph->nodes[i + 28];
+                                const ggml_tensor * hout      = cgraph->nodes[i + 29];
+                                const ggml_tensor * h_grp     = cgraph->nodes[i + 30];
+                                const ggml_tensor * q_4d      = cgraph->nodes[i + 31];
+                                const ggml_tensor * k_4d      = cgraph->nodes[i + 32];
+                                const ggml_tensor * add_qk    = cgraph->nodes[i + 33];
+                                const ggml_tensor * sc_qk     = cgraph->nodes[i + 34];
+                                const ggml_tensor * q_res     = cgraph->nodes[i + 35];
+                                const ggml_tensor * q_conv_v  = cgraph->nodes[i + 36];
+                                const ggml_tensor * q_conv_3d = cgraph->nodes[i + 37];
+                                const ggml_tensor * add_q     = cgraph->nodes[i + 38];
+                                const ggml_tensor * q_norm    = cgraph->nodes[i + 39];
+                                ggml_tensor       * out_q     = cgraph->nodes[i + 40];
+                                const ggml_tensor * perm_k    = cgraph->nodes[i + 41];
+                                const ggml_tensor * cont_k    = cgraph->nodes[i + 42];
+                                const ggml_tensor * mean_k    = cgraph->nodes[i + 43];
+                                const ggml_tensor * k_res     = cgraph->nodes[i + 44];
+                                const ggml_tensor * k_conv_v  = cgraph->nodes[i + 45];
+                                const ggml_tensor * k_conv_3d = cgraph->nodes[i + 46];
+                                const ggml_tensor * add_k     = cgraph->nodes[i + 47];
+                                const ggml_tensor * k_norm    = cgraph->nodes[i + 48];
+                                const ggml_tensor * qk_t_3d   = cgraph->nodes[i + 49];
+                                ggml_tensor       * out_k     = cgraph->nodes[i + 50];
+
+                                const ggml_tensor * conv_states = conv_rs->src[0];
+                                const ggml_tensor * s_copy_main = conv_rs->src[1];
+                                const ggml_tensor * q_proj      = qk_flat->src[0];
+                                const ggml_tensor * k_proj      = qk_flat->src[1];
+                                const ggml_tensor * w_dw        = cast_dw->src[0];
+                                const ggml_tensor * dw_bias     = (h_dw->src[0] == add_dw) ? h_dw->src[1] : ((h_dw->src[1] == add_dw) ? h_dw->src[0] : nullptr);
+                                const ggml_tensor * w_grp       = (w0->op == GGML_OP_VIEW) ? w0->src[0] : nullptr;
+                                const ggml_tensor * grp_bias    = (h_grp->src[0] == hout) ? h_grp->src[1] : ((h_grp->src[1] == hout) ? h_grp->src[0] : nullptr);
+                                const ggml_tensor * qk_tmp      = (qk_t_3d->op == GGML_OP_RESHAPE) ? qk_t_3d->src[0] : nullptr;
+                                const ggml_tensor * inp_pos     = out_q->src[1];
+
+                                float s_mul = 0.0f, s_bias = 0.0f, eps_q = 0.0f, eps_k = 0.0f;
+                                memcpy(&s_mul,  (const float *) sc_qk->op_params + 0, sizeof(float));
+                                memcpy(&s_bias, (const float *) sc_qk->op_params + 1, sizeof(float));
+                                memcpy(&eps_q,  q_norm->op_params, sizeof(float));
+                                memcpy(&eps_k,  k_norm->op_params, sizeof(float));
+                                const int n_rot      = ((const int32_t *) out_q->op_params)[1];
+                                const int rope_mode  = ((const int32_t *) out_q->op_params)[2];
+                                float freq_base = 0.0f, freq_scale = 0.0f, ext_factor = 0.0f, attn_factor = 0.0f;
+                                memcpy(&freq_base,   (const int32_t *) out_q->op_params + 5, sizeof(float));
+                                memcpy(&freq_scale,  (const int32_t *) out_q->op_params + 6, sizeof(float));
+                                memcpy(&ext_factor,  (const int32_t *) out_q->op_params + 7, sizeof(float));
+                                memcpy(&attn_factor, (const int32_t *) out_q->op_params + 8, sizeof(float));
+
+                                const bool ok =
+                                    conv_states && s_copy_main && q_proj && k_proj && w_dw && w_grp && qk_tmp && inp_pos &&
+                                    conv_states->type == GGML_TYPE_F32 && s_copy_main->type == GGML_TYPE_I32 && s_copy_main->ne[0] == 1 &&
+                                    prev_conv->src[0] == conv_rs && qk_3d->src[0] == qk_flat &&
+                                    qk_pad->src[0] == prev_conv && qk_pad->src[1] == qk_3d &&
+                                    qk_pad->ne[1] == 3 && qk_pad->ne[2] == 1 &&
+                                    new_conv->src[0] == qk_pad && new_conv->view_offs == qk_pad->nb[1] &&
+                                    dst_conv->op == GGML_OP_VIEW && cpy_conv->src[0] == new_conv && cpy_conv->src[1] == dst_conv &&
+                                    ggml_is_contiguous(dst_conv) && dst_conv->type == GGML_TYPE_F32 &&
+                                    x_dw0->src[0] == qk_pad && x_dw0->view_offs == 0 &&
+                                    x_dw1->src[0] == qk_pad && x_dw1->view_offs == qk_pad->nb[1] &&
+                                    tr_dw->src[0] == cast_dw && cont_dw->src[0] == tr_dw &&
+                                    w_dw0->src[0] == cont_dw && w_dw1->src[0] == cont_dw &&
+                                    w_dw0->view_offs == 0 && w_dw1->view_offs == cont_dw->nb[1] &&
+                                    ((mul0->src[0] == x_dw0 && mul0->src[1] == w_dw0) || (mul0->src[1] == x_dw0 && mul0->src[0] == w_dw0)) &&
+                                    ((mul1->src[0] == x_dw1 && mul1->src[1] == w_dw1) || (mul1->src[1] == x_dw1 && mul1->src[0] == w_dw1)) &&
+                                    ((add_dw->src[0] == mul0 && add_dw->src[1] == mul1) || (add_dw->src[1] == mul0 && add_dw->src[0] == mul1)) &&
+                                    hd4->src[0] == h_dw && sl0->src[0] == hd4 && sl1->src[0] == hd4 &&
+                                    sl0->view_offs == 0 && sl1->view_offs == hd4->nb[2] &&
+                                    w0->view_offs == 0 && w1->op == GGML_OP_VIEW && w1->src[0] == w_grp && w1->view_offs == w_grp->nb[3] &&
+                                    mm0->src[0] == w0 && mm1->src[0] == w1 &&
+                                    ((add01->src[0] == mm0 && add01->src[1] == mm1) || (add01->src[1] == mm0 && add01->src[0] == mm1)) &&
+                                    hout->src[0] == add01 &&
+                                    q_4d->op == GGML_OP_RESHAPE && q_4d->src[0] == q_proj &&
+                                    k_4d->op == GGML_OP_RESHAPE && k_4d->src[0] == k_proj &&
+                                    add_qk->src[0] == q_4d && add_qk->src[1] == k_4d &&
+                                    sc_qk->src[0] == add_qk && s_mul == 0.5f && s_bias == 0.0f &&
+                                    q_res->src[0] == sc_qk && q_conv_v->src[0] == h_grp && q_conv_v->view_offs == 0 &&
+                                    q_conv_3d->src[0] == q_conv_v &&
+                                    ((add_q->src[0] == q_res && add_q->src[1] == q_conv_3d) || (add_q->src[1] == q_res && add_q->src[0] == q_conv_3d)) &&
+                                    q_norm->src[0] == add_q && out_q->src[0] == q_norm && out_q->src[2] == nullptr &&
+                                    rope_mode == GGML_ROPE_TYPE_NEOX && ext_factor == 0.0f && attn_factor == 1.0f &&
+                                    perm_k->src[0] == sc_qk && cont_k->src[0] == perm_k && mean_k->src[0] == cont_k &&
+                                    k_res->src[0] == mean_k && k_conv_v->src[0] == h_grp &&
+                                    k_conv_v->view_offs == (size_t) (out_q->ne[0] * out_q->ne[1]) * sizeof(float) &&
+                                    k_conv_3d->src[0] == k_conv_v &&
+                                    ((add_k->src[0] == k_res && add_k->src[1] == k_conv_3d) || (add_k->src[1] == k_res && add_k->src[0] == k_conv_3d)) &&
+                                    k_norm->src[0] == add_k &&
+                                    ((out_k->src[0] == k_norm && out_k->src[1] == qk_t_3d) || (out_k->src[1] == k_norm && out_k->src[0] == qk_t_3d)) &&
+                                    eps_q == eps_k &&
+                                    w_dw->type == GGML_TYPE_F16 && ggml_is_contiguous(w_dw) && w_dw->ne[0] == 2 &&
+                                    w_grp->type == GGML_TYPE_F16 && ggml_is_contiguous(w_grp) && w_grp->ne[3] == 2 &&
+                                    !(w_dw->buffer  && ggml_backend_buft_is_cuda_split(w_dw->buffer->buft)) &&
+                                    !(w_grp->buffer && ggml_backend_buft_is_cuda_split(w_grp->buffer->buft)) &&
+                                    q_proj->type == GGML_TYPE_F32 && ggml_is_contiguous(q_proj) &&
+                                    k_proj->type == GGML_TYPE_F32 && ggml_is_contiguous(k_proj) &&
+                                    qk_tmp->type == GGML_TYPE_F32 && ggml_is_contiguous(qk_tmp) &&
+                                    out_q->type == GGML_TYPE_F32 && ggml_is_contiguous(out_q) &&
+                                    out_k->type == GGML_TYPE_F32 && ggml_is_contiguous(out_k);
+                                if (ok && ggml_cuda_op_zaya_cca_qk_bs1(
+                                        *cuda_ctx, conv_states, s_copy_main, q_proj, k_proj,
+                                        w_dw, dw_bias, w_grp, grp_bias, qk_tmp, inp_pos,
+                                        eps_q, n_rot, freq_base, freq_scale, dst_conv, out_q, out_k)) {
+                                    i += 50;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // Pattern 6-CCA-V-BS1: Fused bs=1 ZAYA CCA Delayed-V state read + in-place update + concat (8 nodes -> 1 kernel).
+                        if (i + 7 < cgraph->n_nodes &&
+                            cgraph->nodes[i + 4]->op == GGML_OP_CPY &&
+                            cgraph->nodes[i + 6]->op == GGML_OP_RESHAPE &&
+                            cgraph->nodes[i + 7]->op == GGML_OP_CONCAT) {
+                            const int idxs4[4] = { i + 0, i + 4, i + 6, i + 7 };
+                            static const ggml_op ops4[4] = {
+                                GGML_OP_GET_ROWS, GGML_OP_CPY, GGML_OP_RESHAPE, GGML_OP_CONCAT,
+                            };
+                            const int outs2[2] = { i + 4, i + 7 };
+                            if (ggml_can_fuse_subgraph_ext(cgraph, idxs4, 4, ops4, outs2, 2)) {
+                                const ggml_tensor * v_rs     = cgraph->nodes[i + 0];
+                                const ggml_tensor * v_del_3d = cgraph->nodes[i + 1];
+                                const ggml_tensor * v_last   = cgraph->nodes[i + 2];
+                                ggml_tensor       * v_dst    = cgraph->nodes[i + 3];
+                                const ggml_tensor * cpy_v    = cgraph->nodes[i + 4];
+                                const ggml_tensor * v_cur_3d = cgraph->nodes[i + 5];
+                                const ggml_tensor * v_prev   = cgraph->nodes[i + 6];
+                                ggml_tensor       * v_full   = cgraph->nodes[i + 7];
+                                const int32_t concat_dim = ggml_get_op_params_i32(v_full, 0);
+                                const bool ok =
+                                    v_del_3d->op == GGML_OP_RESHAPE && v_last->op == GGML_OP_VIEW &&
+                                    v_dst->op == GGML_OP_VIEW && v_cur_3d->op == GGML_OP_RESHAPE &&
+                                    v_last->src[0] == v_del_3d && v_last->view_offs == 0 &&
+                                    cpy_v->src[0] == v_last && cpy_v->src[1] == v_dst &&
+                                    v_prev->src[0] == v_rs &&
+                                    v_full->src[0] == v_cur_3d && v_full->src[1] == v_prev && concat_dim == 0;
+                                if (ok && ggml_cuda_op_zaya_cca_v_bs1(
+                                        *cuda_ctx, v_rs->src[0], v_rs->src[1],
+                                        v_cur_3d->src[0], v_del_3d->src[0], v_dst, v_full)) {
+                                    i += 7;
                                     continue;
                                 }
                             }
@@ -6626,6 +7010,57 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
 
                     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes) {
+                        // Pattern 4-WoRes: Fused Q8_0 DP4A wo projection + 5-op affine residual blend (6 nodes -> 1 kernel).
+                        // Eliminates quantize_q8_1 + mul_mat_vec_q(wo) + k_affine_res_blend_f32 (-80 launches/tok).
+                        if (i + 5 < cgraph->n_nodes &&
+                            node->src[0] && node->src[0]->type == GGML_TYPE_Q8_0 &&
+                            !(node->src[0]->buffer && ggml_backend_buft_is_cuda_split(node->src[0]->buffer->buft)) &&
+                            node->src[1] && node->src[1]->ne[1] <= 8) {
+                            static const ggml_op ops6w[6] = {
+                                GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL, GGML_OP_ADD,
+                            };
+                            const int out6w = i + 5;
+                            if (ggml_can_fuse_subgraph(cgraph, i, 6, ops6w, &out6w, 1)) {
+                                const ggml_tensor * mm  = cgraph->nodes[i + 0];
+                                const ggml_tensor * a1  = cgraph->nodes[i + 1];
+                                const ggml_tensor * m1  = cgraph->nodes[i + 2];
+                                const ggml_tensor * a2  = cgraph->nodes[i + 3];
+                                const ggml_tensor * m2  = cgraph->nodes[i + 4];
+                                ggml_tensor       * out = cgraph->nodes[i + 5];
+                                const bool out_ok = out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) &&
+                                                    out->ne[2] == 1 && out->ne[3] == 1 &&
+                                                    ((out->src[0] == m1 && out->src[1] == m2) ||
+                                                     (out->src[1] == m1 && out->src[0] == m2));
+                                if (out_ok) {
+                                    auto is_vec_param = [&](const ggml_tensor * t) {
+                                        return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+                                               (t->ne[0] == out->ne[0] || t->ne[0] == 1) &&
+                                               t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1;
+                                    };
+                                    auto is_main_act = [&](const ggml_tensor * t) {
+                                        return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+                                               ggml_are_same_shape(t, out);
+                                    };
+                                    const ggml_tensor * hb = (a1->src[0] == mm) ? a1->src[1]
+                                                           : (a1->src[1] == mm ? a1->src[0] : nullptr);
+                                    const ggml_tensor * hs = (m1->src[0] == a1) ? m1->src[1]
+                                                           : (m1->src[1] == a1 ? m1->src[0] : nullptr);
+                                    const ggml_tensor * r  = is_main_act(a2->src[0]) ? a2->src[0]
+                                                           : (is_main_act(a2->src[1]) ? a2->src[1] : nullptr);
+                                    const ggml_tensor * rb = (r == a2->src[0]) ? a2->src[1] : a2->src[0];
+                                    const ggml_tensor * rs = (m2->src[0] == a2) ? m2->src[1]
+                                                           : (m2->src[1] == a2 ? m2->src[0] : nullptr);
+                                    if (hb && r && is_vec_param(hb) && is_vec_param(hs) && is_vec_param(rb) && is_vec_param(rs)) {
+                                        if (ggml_cuda_op_zaya_wo_res_q8_0(
+                                                *cuda_ctx, mm->src[0], mm->src[1], hb, hs, r, rb, rs, out)) {
+                                            i += 5;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Pattern 4: Fused ZAYA router down-projection:
                         //   4a (layers 1..39): (cur @ W^T + bias) + (prev_h * eda_scale)
                         //   4b (layer 0):       cur @ W^T + bias
@@ -6711,7 +7146,124 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                     }
 
-                    if (node->op == GGML_OP_RMS_NORM && i + 8 < cgraph->n_nodes) {
+                    if (node->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes) {
+                        // Pattern 5-NormQKV: Fused RMSNorm + 4x Q8_0 DP4A projections (wq, wk, wv_cur, wv_del).
+                        // Collapses rms_norm + quantize_q8_1 + 4x mul_mat_vec_q into 1 kernel (-200 launches/tok).
+                        if (i + 5 < cgraph->n_nodes &&
+                            cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                            cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT &&
+                            cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT &&
+                            cgraph->nodes[i + 4]->op == GGML_OP_MUL_MAT &&
+                            cgraph->nodes[i + 5]->op == GGML_OP_MUL_MAT) {
+                            static const ggml_op ops6qkv[6] = {
+                                GGML_OP_RMS_NORM, GGML_OP_MUL,
+                                GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT,
+                            };
+                            const int outs4[4] = { i + 2, i + 3, i + 4, i + 5 };
+                            if (ggml_can_fuse_subgraph(cgraph, i, 6, ops6qkv, outs4, 4)) {
+                                const ggml_tensor * n_rms = cgraph->nodes[i + 0];
+                                const ggml_tensor * n_mul = cgraph->nodes[i + 1];
+                                ggml_tensor       * n_q   = cgraph->nodes[i + 2];
+                                ggml_tensor       * n_k   = cgraph->nodes[i + 3];
+                                ggml_tensor       * n_vc  = cgraph->nodes[i + 4];
+                                ggml_tensor       * n_vd  = cgraph->nodes[i + 5];
+                                const ggml_tensor * x      = n_rms->src[0];
+                                const ggml_tensor * norm_w = (n_mul->src[0] == n_rms) ? n_mul->src[1]
+                                                           : (n_mul->src[1] == n_rms ? n_mul->src[0] : nullptr);
+                                const bool edges_ok =
+                                    x != nullptr && norm_w != nullptr &&
+                                    n_q->src[1] == n_mul && n_k->src[1] == n_mul &&
+                                    n_vc->src[1] == n_mul && n_vd->src[1] == n_mul &&
+                                    !(n_q->src[0]->buffer  && ggml_backend_buft_is_cuda_split(n_q->src[0]->buffer->buft)) &&
+                                    !(n_k->src[0]->buffer  && ggml_backend_buft_is_cuda_split(n_k->src[0]->buffer->buft)) &&
+                                    !(n_vc->src[0]->buffer && ggml_backend_buft_is_cuda_split(n_vc->src[0]->buffer->buft)) &&
+                                    !(n_vd->src[0]->buffer && ggml_backend_buft_is_cuda_split(n_vd->src[0]->buffer->buft));
+                                if (edges_ok) {
+                                    float eps = 0.0f;
+                                    memcpy(&eps, n_rms->op_params, sizeof(float));
+                                    if (ggml_cuda_op_zaya_norm_qkv_q8_0(
+                                            *cuda_ctx, x, norm_w, eps,
+                                            n_q->src[0], n_k->src[0], n_vc->src[0], n_vd->src[0],
+                                            n_q, n_k, n_vc, n_vd)) {
+                                        i += 5;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Pattern 5-NormRouterDown: Fused FFN RMSNorm + ZAYA router down-projection (2 outputs: norm + r_h, bs=1).
+                        // Eliminates 40 rms_norm_f32_vec4 launches/tok. Guarded against router MLP's square fc1 + gelu_erf.
+                        if (cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                            cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT &&
+                            cgraph->nodes[i + 3]->op == GGML_OP_ADD &&
+                            !(i + 4 < cgraph->n_nodes && cgraph->nodes[i + 4]->op == GGML_OP_UNARY)) {
+                            const ggml_tensor * n_rms = cgraph->nodes[i + 0];
+                            ggml_tensor       * n_mul = cgraph->nodes[i + 1];
+                            const ggml_tensor * mm    = cgraph->nodes[i + 2];
+                            const ggml_tensor * add_b = cgraph->nodes[i + 3];
+                            const ggml_tensor * x      = n_rms->src[0];
+                            const ggml_tensor * norm_w = (n_mul->src[0] == n_rms) ? n_mul->src[1]
+                                                       : (n_mul->src[1] == n_rms ? n_mul->src[0] : nullptr);
+                            const ggml_tensor * w      = mm->src[0];
+                            const ggml_tensor * bias   = (add_b->src[0] == mm) ? add_b->src[1]
+                                                       : (add_b->src[1] == mm ? add_b->src[0] : nullptr);
+                            const bool base_ok =
+                                x && norm_w && w && bias && mm->src[1] == n_mul &&
+                                x->ne[1] == 1 && w->type == GGML_TYPE_F32 && w->ne[1] <= 512 && w->ne[0] > w->ne[1] &&
+                                !(w->buffer && ggml_backend_buft_is_cuda_split(w->buffer->buft)) &&
+                                bias->ne[0] == w->ne[1] && bias->ne[1] == 1;
+                            if (base_ok) {
+                                float eps = 0.0f;
+                                memcpy(&eps, n_rms->op_params, sizeof(float));
+                                bool fused_nrd = false;
+                                if (i + 5 < cgraph->n_nodes &&
+                                    cgraph->nodes[i + 4]->op == GGML_OP_MUL &&
+                                    cgraph->nodes[i + 5]->op == GGML_OP_ADD) {
+                                    static const ggml_op ops6rd[6] = {
+                                        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_MUL, GGML_OP_ADD,
+                                    };
+                                    const int outs2[2] = { i + 1, i + 5 };
+                                    if (ggml_can_fuse_subgraph(cgraph, i, 6, ops6rd, outs2, 2)) {
+                                        const ggml_tensor * eda_mul = cgraph->nodes[i + 4];
+                                        ggml_tensor       * out_rh  = cgraph->nodes[i + 5];
+                                        if ((out_rh->src[0] == add_b && out_rh->src[1] == eda_mul) ||
+                                            (out_rh->src[1] == add_b && out_rh->src[0] == eda_mul)) {
+                                            const ggml_tensor * m0 = eda_mul->src[0];
+                                            const ggml_tensor * m1 = eda_mul->src[1];
+                                            const ggml_tensor * prev_h = (m0 && ggml_are_same_shape(m0, out_rh)) ? m0
+                                                                       : ((m1 && ggml_are_same_shape(m1, out_rh)) ? m1 : nullptr);
+                                            const ggml_tensor * eda_sc = (prev_h == m0) ? m1 : m0;
+                                            if (prev_h && eda_sc && (eda_sc->ne[0] == out_rh->ne[0] || eda_sc->ne[0] == 1) &&
+                                                eda_sc->ne[1] == 1 && eda_sc->ne[2] == 1 && eda_sc->ne[3] == 1) {
+                                                if (ggml_cuda_op_zaya_norm_router_down(
+                                                        *cuda_ctx, x, norm_w, eps, w, bias, prev_h, eda_sc, n_mul, out_rh)) {
+                                                    i += 5;
+                                                    fused_nrd = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (fused_nrd) {
+                                    continue;
+                                }
+                                {
+                                    static const ggml_op ops4rd[4] = {
+                                        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_ADD,
+                                    };
+                                    const int outs2[2] = { i + 1, i + 3 };
+                                    if (ggml_can_fuse_subgraph(cgraph, i, 4, ops4rd, outs2, 2)) {
+                                        if (ggml_cuda_op_zaya_norm_router_down(
+                                                *cuda_ctx, x, norm_w, eps, w, bias, nullptr, nullptr, n_mul, cgraph->nodes[i + 3])) {
+                                            i += 3;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Pattern 5-TopK1: Fused ZAYA Router MLP + Softmax + BalBias + TopK(k=1) + Skip-Mask.
                         // Collapses 22 graph nodes (10+ kernels/layer, 400 launches/step) into 1 kernel.
                         if (i + 21 < cgraph->n_nodes && cgraph->nodes[i + 9]->op == GGML_OP_SOFT_MAX &&
