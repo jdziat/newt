@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Prevented `0/0` NaN device-split crashes when a GPU reports 0 free VRAM (#11).
 - Fixed cross-token and cross-block `ggml_gallocr` buffer-aliasing races in `ggml_cuda_op_moe_weighted_sum` and `k_inkling_relpos_sink_softmax_f32`, plus `grid.x == 0` crashes in `ggml_cuda_mul_mat_id` when Super-Expert routing has zero active slots (#17).
 - Resolved all npm/WebUI, Python, and GitHub Actions Dependabot security advisories and upgraded WebUI to SvelteKit 3 / Vite 8 / Vitest 4 (#6).
+- Added include guard to `ggml/src/ggml-vulkan/vulkan-shaders/rte.glsl` to prevent duplicate `RoundingModeRTE` SPIR-V execution modes with Vulkan SDK 1.4+ `glslc`.
 
 ## [0.1.0] - 2026-12-13
 

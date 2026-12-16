@@ -342,6 +342,7 @@ jobs:
       - name: Build & install
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cmake -B build `
             -DCMAKE_BUILD_TYPE="$env:CMAKE_BUILD_TYPE" `
             -DGGML_NATIVE=OFF `
