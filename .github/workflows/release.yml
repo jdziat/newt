@@ -93,6 +93,7 @@ jobs:
         env:
           CUDA_ARCHS: ${{ matrix.archs }}
         run: |
+          git config --global --add safe.directory '*'
           export LIBRARY_PATH=/usr/local/cuda/lib64/stubs
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/lib/x86_64-linux-gnu/libcuda.so.1
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/lib/x86_64-linux-gnu/libcuda.so
@@ -129,6 +130,14 @@ jobs:
   linux-x86_64-rocm:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rocm: '7.2'
+            image: 'rocm/dev-ubuntu-24.04:7.2'
+          - rocm: '6.4'
+            image: 'rocm/dev-ubuntu-24.04:6.4.1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,6 +151,7 @@ jobs:
       - name: Build in ROCm container
         env:
           BUILD_TYPE: ${{ env.CMAKE_BUILD_TYPE }}
+          ROCM_IMAGE: ${{ matrix.image }}
         run: |
           docker run --rm \
             -e BUILD_TYPE="${BUILD_TYPE}" \
@@ -149,8 +159,9 @@ jobs:
             -e HIP_PATH=/opt/rocm \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -w /workspace \
-            rocm/dev-ubuntu-24.04:6.4.1 \
+            "${ROCM_IMAGE}" \
             bash -euo pipefail -c '
+              git config --global --add safe.directory /workspace
               apt-get update
               apt-get install -y --no-install-recommends \
                 cmake ninja-build git build-essential libcurl4-openssl-dev libssl-dev \
@@ -170,14 +181,15 @@ jobs:
       - name: Package
         env:
           REF_NAME: ${{ github.ref_name || 'dev' }}
+          ROCM_VER: ${{ matrix.rocm }}
         run: |
           SAFE_REF="$(printf '%s' "${REF_NAME}" | tr '/' '-')"
-          tar czf "newt-${SAFE_REF}-linux-x86_64-rocm.tar.gz" -C install .
+          tar czf "newt-${SAFE_REF}-linux-x86_64-rocm${ROCM_VER}.tar.gz" -C install .
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: newt-linux-x86_64-rocm
+          name: newt-linux-x86_64-rocm${{ matrix.rocm }}
           path: newt-*.tar.gz
 
   # ---------------------------------------------------------------------------
@@ -247,6 +259,7 @@ jobs:
             -w /workspace \
             "nvidia/cuda:${CUDA_VER}.0-devel-ubuntu24.04" \
             bash -euo pipefail -c '
+              git config --global --add safe.directory /workspace
               export LIBRARY_PATH=/usr/local/cuda/lib64/stubs
               apt-get update
               apt-get install -y --no-install-recommends cmake ninja-build git build-essential libcurl4-openssl-dev libssl-dev
@@ -299,11 +312,23 @@ jobs:
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
             -DGGML_METAL=ON \
+            -DOPENSSL_USE_STATIC_LIBS=ON \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DCMAKE_INSTALL_PREFIX=install
           cmake --build build -j"$(sysctl -n hw.ncpu)"
           cmake --install build
+
+      - name: Verify relocatable binaries
+        run: |
+          bad="$(otool -L install/bin/* install/lib/*.dylib 2>/dev/null | grep -E '/opt/homebrew|/usr/local' || true)"
+          if [ -n "${bad}" ]; then
+            echo "ERROR: non-relocatable external dylib dependency detected:"
+            echo "${bad}"
+            exit 1
+          fi
+          ./install/bin/newt --version
+          ./install/bin/llama-cli --list-devices
 
       - name: Package
         env:
@@ -358,8 +383,15 @@ jobs:
         env:
           REF_NAME: ${{ github.ref_name || 'dev' }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $safeRef = $env:REF_NAME -replace '/', '-'
-          Compress-Archive -Path install\* -DestinationPath "newt-$safeRef-windows-x64-vulkan.zip"
+          $archive = "newt-$safeRef-windows-x64-vulkan.zip"
+          Compress-Archive -Path install\* -DestinationPath $archive
+          Expand-Archive -Path $archive -DestinationPath smoke -Force
+          .\smoke\bin\newt.exe --version
+          .\smoke\bin\newt.exe doctor
+          .\smoke\bin\llama-cli.exe --list-devices
+          Remove-Item -Recurse -Force smoke
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

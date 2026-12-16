@@ -40,9 +40,15 @@ Pre-built binaries and `SHA256SUMS.txt` checksums are published on [GitHub Relea
       </tr>
       <tr>
         <td class="newt-table__platform">Linux x86_64</td>
+        <td><span class="newt-badge">ROCm 7.2</span></td>
+        <td class="newt-table__target">AMD RDNA 2&ndash;4 &amp; Strix Halo <span class="newt-table__arch">gfx1030&ndash;1201</span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-rocm7.2.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-x86_64-rocm7.2.tar.gz"><span data-asset-name>newt-v0.2.0-linux-x86_64-rocm7.2.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+      </tr>
+      <tr>
+        <td class="newt-table__platform">Linux x86_64</td>
         <td><span class="newt-badge">ROCm 6.4</span></td>
         <td class="newt-table__target">AMD RDNA 2&ndash;4 &amp; Strix Halo <span class="newt-table__arch">gfx1030&ndash;1201</span></td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-rocm.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-x86_64-rocm.tar.gz"><span data-asset-name>newt-v0.2.0-linux-x86_64-rocm.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-rocm6.4.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-x86_64-rocm6.4.tar.gz"><span data-asset-name>newt-v0.2.0-linux-x86_64-rocm6.4.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
         <td class="newt-table__platform">Linux x86_64</td>
@@ -59,7 +65,7 @@ Pre-built binaries and `SHA256SUMS.txt` checksums are published on [GitHub Relea
       <tr>
         <td class="newt-table__platform">macOS ARM64</td>
         <td><span class="newt-badge">Metal</span></td>
-        <td class="newt-table__target">Apple Silicon M1&ndash;M4</td>
+        <td class="newt-table__target">Apple Silicon M1&ndash;M5</td>
         <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="macos-arm64-metal.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-macos-arm64-metal.tar.gz"><span data-asset-name>newt-v0.2.0-macos-arm64-metal.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
@@ -104,7 +110,7 @@ Measured directly on clean Ubuntu 24.04 Vast.ai GPU hosts using unmodified relea
 ## Runtime Dependencies
 
 - **Linux CUDA**: NVIDIA driver compatible with CUDA 12.6+ / 12.8+ and standard OS packages (`libgomp1`, `libcurl4`, `libssl3`).
-- **Linux ROCm**: ROCm 6.4+ runtime (`rocblas`, `hipblas`).
+- **Linux ROCm**: ROCm 7.2 runtime (`linux-x86_64-rocm7.2`) or ROCm 6.4 runtime (`linux-x86_64-rocm6.4`) with `rocblas` and `hipblas`.
 - **Linux Vulkan**: Vulkan loader + vendor ICD (`libvulkan1`).
 - **macOS / Windows**: Self-contained (Windows Vulkan requires a current Vulkan GPU driver).
 

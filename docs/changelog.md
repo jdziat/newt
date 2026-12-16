@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Fixed cross-token and cross-block `ggml_gallocr` buffer-aliasing races in `ggml_cuda_op_moe_weighted_sum` and `k_inkling_relpos_sink_softmax_f32`, plus `grid.x == 0` crashes in `ggml_cuda_mul_mat_id` when Super-Expert routing has zero active slots (#17).
 - Resolved all npm/WebUI, Python, and GitHub Actions Dependabot security advisories and upgraded WebUI to SvelteKit 3 / Vite 8 / Vitest 4 (#6).
 - Added include guard to `ggml/src/ggml-vulkan/vulkan-shaders/rte.glsl` to prevent duplicate `RoundingModeRTE` SPIR-V execution modes with Vulkan SDK 1.4+ `glslc`.
+- Added dedicated **ROCm 7.2** release archives alongside **ROCm 6.4**, statically linked OpenSSL on macOS release binaries for zero-Homebrew relocatability, fixed container git metadata (`safe.directory`), and added Windows packaged-archive smoke tests.
 
 ## [0.1.0] - 2026-12-13
 
