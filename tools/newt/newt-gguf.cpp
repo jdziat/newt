@@ -529,6 +529,16 @@ std::string gguf_file_type_label(uint32_t ft) {
     }
 }
 
+std::string gguf_tensor_type_name(uint32_t tensor_type) {
+    if (tensor_type < static_cast<uint32_t>(GGML_TYPE_COUNT)) {
+        const char * name = ggml_type_name(static_cast<ggml_type>(tensor_type));
+        if (name && name[0] != '\0') {
+            return name;
+        }
+    }
+    return "T" + std::to_string(tensor_type);
+}
+
 bool parse_split_filename(const std::string & path, std::string & prefix, uint32_t & idx_1based, uint32_t & total) {
     static const std::regex re(R"((.+)-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
     std::smatch m;
@@ -770,10 +780,10 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
             uint_kvs[key] = uval;
         }
 
-        if (res.kv_preview.size() < 40 && vtype != GGUF_TYPE_ARRAY) {
+        if (res.kv_preview.size() < 512) {
             std::string short_val = preview;
-            if (short_val.size() > 72) {
-                short_val = short_val.substr(0, 69) + "...";
+            if (short_val.size() > 160) {
+                short_val = short_val.substr(0, 157) + "...";
             }
             for (char & c : short_val) {
                 if (c == '\n' || c == '\r' || c == '\t') c = ' ';

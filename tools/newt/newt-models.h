@@ -110,4 +110,11 @@ pull_result pull_model(
     const std::string & dest_dir = "",
     const std::function<void(const std::string &)> & status_cb = nullptr);
 
+// Remove a local GGUF model (and all sibling shards if split). Does not remove Ollama manifests.
+bool remove_local_model(
+    const local_model & model,
+    size_t & files_removed_out,
+    uint64_t & bytes_freed_out,
+    std::string & err_out);
+
 } // namespace newt

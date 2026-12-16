@@ -790,4 +790,51 @@ pull_result pull_model(
     return res;
 }
 
+bool remove_local_model(
+    const local_model & model,
+    size_t & files_removed_out,
+    uint64_t & bytes_freed_out,
+    std::string & err_out) {
+
+    files_removed_out = 0;
+    bytes_freed_out = 0;
+    err_out.clear();
+
+    if (model.source == "ollama") {
+        err_out = "Model is managed by Ollama; remove it via `ollama rm " + model.name + "`.";
+        return false;
+    }
+
+    std::vector<std::string> targets;
+    if (!model.info.shard_paths.empty()) {
+        targets = model.info.shard_paths;
+    } else if (!model.path.empty()) {
+        targets.push_back(model.path);
+    }
+    if (targets.empty()) {
+        err_out = "No file path associated with model.";
+        return false;
+    }
+
+    std::error_code ec;
+    for (const auto & p : targets) {
+        if (!fs::exists(p, ec)) {
+            continue;
+        }
+        const uint64_t sz = fs::file_size(p, ec);
+        if (fs::remove(p, ec)) {
+            ++files_removed_out;
+            bytes_freed_out += sz;
+        } else {
+            err_out = "Failed to remove " + p + ": " + ec.message();
+            return false;
+        }
+    }
+    if (files_removed_out == 0) {
+        err_out = "Model file not found on disk.";
+        return false;
+    }
+    return true;
+}
+
 } // namespace newt

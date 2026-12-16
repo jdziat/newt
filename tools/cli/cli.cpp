@@ -101,6 +101,20 @@ struct cli_context {
             if (!chat_params.parser.empty()) {
                 task.params.chat_parser_params.parser.load(chat_params.parser);
             }
+            if (const llama_model * model = ctx_server.get_model()) {
+                const llama_vocab * vocab = llama_model_get_vocab(model);
+                for (const auto & t : chat_params.preserved_tokens) {
+                    const auto ids = common_tokenize(vocab, t, /* add_special = */ false, /* parse_special = */ true);
+                    if (ids.size() == 1) {
+                        task.params.sampling.preserved_tokens.insert(ids[0]);
+                    }
+                }
+            }
+            for (const auto & stop : chat_params.additional_stops) {
+                if (!stop.empty()) {
+                    task.params.antiprompt.push_back(stop);
+                }
+            }
 
             rd.post_task({std::move(task)});
         }
@@ -130,6 +144,15 @@ struct cli_context {
             if (res_partial) {
                 out_timings = std::move(res_partial->timings);
                 for (const auto & diff : res_partial->oaicompat_msg_diffs) {
+                    if (!diff.reasoning_content_delta.empty()) {
+                        console::set_display(DISPLAY_TYPE_REASONING);
+                        if (!is_thinking) {
+                            console::log("[Start thinking]\n");
+                        }
+                        is_thinking = true;
+                        console::log("%s", diff.reasoning_content_delta.c_str());
+                        console::flush();
+                    }
                     if (!diff.content_delta.empty()) {
                         if (is_thinking) {
                             console::log("\n[End thinking]\n\n");
@@ -140,15 +163,6 @@ struct cli_context {
                         console::log("%s", diff.content_delta.c_str());
                         console::flush();
                     }
-                    if (!diff.reasoning_content_delta.empty()) {
-                        console::set_display(DISPLAY_TYPE_REASONING);
-                        if (!is_thinking) {
-                            console::log("[Start thinking]\n");
-                        }
-                        is_thinking = true;
-                        console::log("%s", diff.reasoning_content_delta.c_str());
-                        console::flush();
-                    }
                 }
             }
             auto res_final = dynamic_cast<server_task_result_cmpl_final *>(result.get());
@@ -157,6 +171,10 @@ struct cli_context {
                 break;
             }
             result = rd.next(should_stop);
+        }
+        if (is_thinking) {
+            console::log("\n[End thinking]\n");
+            console::set_display(DISPLAY_TYPE_RESET);
         }
         g_is_interrupted.store(false);
         // server_response_reader automatically cancels pending tasks upon destruction
