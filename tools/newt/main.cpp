@@ -265,11 +265,15 @@ int cmd_check(const std::vector<std::string> & args) {
     }
 
     const auto info = scan_weights ? newt::inspect_gguf(m.path, true) : m.info;
-    const auto fit = newt::check_model_fit(info, hw, ctx, exact);
+    const uint32_t use_ctx = (ctx != 4096) ? ctx : m.fit.context_length;
+    const auto fit = newt::check_model_fit(info, hw, use_ctx, exact, m.mtp_draft_path, m.mtp_draft_bytes);
 
     std::cout << c.bold << "Model:     " << c.reset << m.name << "\n"
-              << c.bold << "Path:      " << c.reset << m.path << "\n"
-              << c.bold << "Verdict:   " << verdict_col(c, fit.verdict) << newt::verdict_badge(fit.verdict)
+              << c.bold << "Path:      " << c.reset << m.path << "\n";
+    if (!m.mtp_draft_path.empty()) {
+        std::cout << c.bold << "MTP Draft: " << c.reset << m.mtp_draft_path << "\n";
+    }
+    std::cout << c.bold << "Verdict:   " << verdict_col(c, fit.verdict) << newt::verdict_badge(fit.verdict)
               << " — " << fit.headline << c.reset << "\n"
               << "Advice:    " << fit.advice << "\n\n";
 

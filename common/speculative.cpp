@@ -1108,17 +1108,23 @@ struct common_speculative_state_mtp_head : public common_speculative_state {
     int argmax_last(float * p_top) const {
         const float * logits = llama_get_logits_ith(ctx_dft, -1);
         int best = 0;
+        float best_val = logits[0];
         for (int v = 1; v < n_vocab; ++v) {
-            if (logits[v] > logits[best]) {
+            if (logits[v] > best_val) {
+                best_val = logits[v];
                 best = v;
             }
         }
         if (p_top) {
-            double sum = 0.0;
+            const float thresh = best_val - 20.0f;
+            float sum = 0.0f;
             for (int v = 0; v < n_vocab; ++v) {
-                sum += std::exp((double) logits[v] - logits[best]);
+                const float lv = logits[v];
+                if (lv > thresh) {
+                    sum += std::exp(lv - best_val);
+                }
             }
-            *p_top = (float) (1.0 / sum);
+            *p_top = 1.0f / sum;
         }
         return best;
     }
@@ -2902,8 +2908,9 @@ int32_t common_speculative_zaya_sf_draft_len(const common_speculative * spec, in
     if (!z || n_draft_max <= 0) {
         return 0;
     }
-    // Optimal Single-Forward draft count: up to 7 (canvas = min(2*K + 1, block_size) <= 16)
-    int32_t k = std::min<int32_t>(n_draft_max, std::max<int32_t>(1, std::min<int32_t>(7, (z->block_size - 1) / 2)));
+    // Optimal Single-Forward draft count: up to 6 (canvas = min(2*K + 1, block_size) <= 13),
+    // maximizing net tokens/sec across both code and prose without excess canvas batch overhead.
+    int32_t k = std::min<int32_t>(n_draft_max, std::max<int32_t>(1, std::min<int32_t>(6, (z->block_size - 1) / 2)));
     const int32_t rb_max = llama_memory_spec_rollback_max(llama_get_memory(z->ctx_tgt));
     if (rb_max > 0) {
         k = std::min<int32_t>(k, rb_max);

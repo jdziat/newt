@@ -24,6 +24,8 @@ struct local_model {
     std::string source;       // "newt", "hf-cache", "ollama", "lmstudio", "local"
     std::string path;         // absolute or resolved path to primary GGUF / shard 1
     std::string mmproj_path;  // optional paired multimodal projector GGUF
+    std::string mtp_draft_path; // optional paired sibling MTP draft head GGUF
+    uint64_t mtp_draft_bytes = 0;
     gguf_inspection info;
     model_fit_report fit;
 };

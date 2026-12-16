@@ -79,7 +79,27 @@ static __global__ void concat_f32_dim2(const float * x, const float * y, float *
     }
 }
 
+static __global__ void concat_f32_dim0_flat(const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst, const int64_t ne0, const int64_t ne00, const int64_t total) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row  = idx / ne0;
+    const int64_t nidx = idx - row * ne0;
+    if (nidx < ne00) {
+        dst[idx] = x[row * ne00 + nidx];
+    } else {
+        dst[idx] = y[row * (ne0 - ne00) + (nidx - ne00)];
+    }
+}
+
 static void concat_f32_cuda(const float * x, const float * y, float * dst, int ne00, int ne01, int ne02, int ne0, int ne1, int ne2, int dim, cudaStream_t stream) {
+    if (dim == 0 && ne0 <= 32) {
+        const int64_t total = (int64_t) ne0 * ne1 * ne2;
+        const int num_blocks = (int) ((total + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE);
+        concat_f32_dim0_flat<<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst, ne0, ne00, total);
+        return;
+    }
     int num_blocks = (ne0 + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE;
     dim3 gridDim(num_blocks, ne1, ne2);
     if (dim == 0) {
@@ -91,6 +111,30 @@ static void concat_f32_cuda(const float * x, const float * y, float * dst, int n
         return;
     }
     concat_f32_dim2<<<gridDim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst, ne0, ne02);
+}
+
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+    concat_f32_non_cont_dim0_flat(
+        const char * __restrict__ src0,
+        const char * __restrict__ src1,
+        float      * __restrict__ dst,
+        int64_t  ne00,
+        uint64_t nb00, uint64_t nb01, uint64_t nb02,
+        uint64_t nb10, uint64_t nb11, uint64_t nb12,
+        int64_t  ne0,  int64_t  ne1,  int64_t  total) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row  = idx / ne0;
+    const int64_t i0   = idx - row * ne0;
+    const int64_t i2   = row / ne1;
+    const int64_t i1   = row - i2 * ne1;
+    if (i0 < ne00) {
+        dst[idx] = *(const float *) (src0 + i2 * nb02 + i1 * nb01 + i0 * nb00);
+    } else {
+        dst[idx] = *(const float *) (src1 + i2 * nb12 + i1 * nb11 + (i0 - ne00) * nb10);
+    }
 }
 
 // non-contiguous kernel (slow)
@@ -189,6 +233,17 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             CUDA_CHECK(cudaMemcpyAsync(dst_d + size0/4, src1_d, size1, cudaMemcpyDeviceToDevice, stream));
         }
     } else {
+        if (dim == 0 && dst->ne[0] <= 32 && dst->ne[3] == 1 && ggml_is_contiguous(dst)) {
+            const int64_t total = dst->ne[0] * dst->ne[1] * dst->ne[2];
+            const int num_blocks = (int) ((total + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE);
+            concat_f32_non_cont_dim0_flat<<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
+                src0->ne[0],
+                src0->nb[0], src0->nb[1], src0->nb[2],
+                src1->nb[0], src1->nb[1], src1->nb[2],
+                dst->ne[0], dst->ne[1], total);
+            return;
+        }
         dim3 grid_dim(dst->ne[1], dst->ne[2], dst->ne[3]);
         auto launch_kernel = [&](auto dim) {
             concat_f32_non_cont<dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(

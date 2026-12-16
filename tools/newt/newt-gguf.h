@@ -66,6 +66,8 @@ struct gguf_inspection {
     bool has_chat_template = false;
     std::string chat_template;
     bool has_zaya_diff = false;
+    bool is_mtp_only = false;
+    uint64_t ple_weight_bytes = 0;
 
     // Split shard info
     uint32_t split_no = 0;

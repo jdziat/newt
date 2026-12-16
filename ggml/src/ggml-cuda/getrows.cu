@@ -155,6 +155,25 @@ static void get_rows_cuda_float(
         s10, s11, s12/*, s13*/);
 }
 
+static __global__ void k_get_rows_f32_vec4(
+        const float * __restrict__ src0, const int32_t * __restrict__ src1, float * __restrict__ dst,
+        const int64_t ne00_4, const int64_t ne11, const int64_t ne12,
+        const size_t s1_4, const size_t s2_4, const size_t s3_4,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+    for (int64_t z = blockIdx.z; z < ne11*ne12; z += gridDim.z) {
+        const int i10 = blockIdx.x;
+        const int i11 = z / ne12;
+        const int i12 = z % ne12;
+        const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+        float4 * dst_row = (float4 *) dst + i10*s1_4 + i11*s2_4 + i12*s3_4;
+        const float4 * src0_row = (const float4 *) ((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03);
+        for (int64_t i00 = (int64_t) blockIdx.y*blockDim.x + threadIdx.x; i00 < ne00_4; i00 += (int64_t) gridDim.y*blockDim.x) {
+            dst_row[i00] = src0_row[i00];
+        }
+    }
+}
+
 template <typename dst_t>
 static void ggml_cuda_get_rows_switch_src0_type(
         const void * src0_d, const ggml_type src0_type, const int32_t * src1_d, dst_t * dst_d,
@@ -168,6 +187,23 @@ static void ggml_cuda_get_rows_switch_src0_type(
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_F32:
+            if constexpr (std::is_same_v<dst_t, float>) {
+                if ((ne00 & 3) == 0 && ((((uintptr_t) src0_d) & 15) == 0) && ((((uintptr_t) dst_d) & 15) == 0) &&
+                    ((nb01 & 15) == 0) && ((nb02 & 15) == 0) && ((nb03 & 15) == 0) &&
+                    ((nb1 & 15) == 0) && ((nb2 & 15) == 0) && ((nb3 & 15) == 0)) {
+                    const int64_t ne00_4 = ne00 >> 2;
+                    const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
+                    const int block_num_y = (int) ((ne00_4 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE);
+                    const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
+                    k_get_rows_f32_vec4<<<block_nums, block_dims, 0, stream>>>(
+                        (const float *) src0_d, src1_d, dst_d,
+                        ne00_4, ne11, ne12,
+                        nb1 >> 4, nb2 >> 4, nb3 >> 4,
+                        nb01, nb02, nb03,
+                        nb10 / sizeof(int32_t), nb11 / sizeof(int32_t), nb12 / sizeof(int32_t));
+                    break;
+                }
+            }
             get_rows_cuda_float((const float *) src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;

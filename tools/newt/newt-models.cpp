@@ -102,6 +102,41 @@ std::string find_sibling_mmproj(const fs::path & model_path) {
     return "";
 }
 
+std::pair<std::string, uint64_t> find_sibling_mtp_draft(const fs::path & model_path, const gguf_inspection & main_info) {
+    if (main_info.is_mtp_only || main_info.architecture.empty()) {
+        return { "", 0 };
+    }
+    std::error_code ec;
+    const fs::path dir = model_path.parent_path();
+    if (!fs::is_directory(dir, ec)) {
+        return { "", 0 };
+    }
+    const std::string self_canon = canonical_or_lex(model_path);
+    for (const auto & entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) {
+            continue;
+        }
+        const std::string fn = entry.path().filename().string();
+        const std::string low = to_lower(fn);
+        if (!string_ends_with(low, ".gguf") || is_mmproj_filename(fn)) {
+            continue;
+        }
+        if (low.find("mtp") == std::string::npos) {
+            continue;
+        }
+        const std::string cand = canonical_or_lex(entry.path());
+        if (cand == self_canon) {
+            continue;
+        }
+        const gguf_inspection d_info = inspect_gguf(cand, false);
+        if (d_info.valid() && d_info.is_mtp_only && d_info.architecture == main_info.architecture) {
+            const uint64_t sz = d_info.total_shards_size > 0 ? d_info.total_shards_size : d_info.file_size;
+            return { cand, sz };
+        }
+    }
+    return { "", 0 };
+}
+
 void scan_directory_for_ggufs(
     const fs::path & dir,
     const std::string & source,
@@ -141,6 +176,9 @@ void scan_directory_for_ggufs(
             display = fs::path(prefix).filename().string();
         }
         local_model m = load_local_model_info(canon, hw, source, display);
+        if (m.info.is_mtp_only) {
+            return;
+        }
         m.mmproj_path = find_sibling_mmproj(p);
         out.push_back(std::move(m));
     };
@@ -361,7 +399,18 @@ local_model load_local_model_info(
     m.path = path;
     m.source = source;
     m.info = inspect_gguf(path, false);
-    m.fit = check_model_fit(m.info, hw, 4096, false);
+    if (!m.info.is_mtp_only) {
+        const auto mtp = find_sibling_mtp_draft(fs::path(path), m.info);
+        m.mtp_draft_path = mtp.first;
+        m.mtp_draft_bytes = mtp.second;
+    }
+    // Use 16K default context when GPU has ample VRAM headroom (e.g. >= 24 GiB) and model supports it.
+    uint32_t default_ctx = 4096;
+    if (hw.has_gpu() && (hw.free_vram >= (20ULL << 30) || hw.total_vram >= (24ULL << 30)) &&
+        m.info.context_length >= 16384) {
+        default_ctx = 16384;
+    }
+    m.fit = check_model_fit(m.info, hw, default_ctx, false, m.mtp_draft_path, m.mtp_draft_bytes);
 
     if (!display_name.empty()) {
         m.name = display_name;

@@ -293,6 +293,10 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
             topk_moe_cuda<128, has_bias><<<grid_dims, block_dims, 0, stream>>>(logits, weights, ids, bias, n_rows, n_expert_used,
                                                                      clamp_val, scale_val, config);
             break;
+        case 192:
+            topk_moe_cuda<192, has_bias><<<grid_dims, block_dims, 0, stream>>>(logits, weights, ids, bias, n_rows, n_expert_used,
+                                                                     clamp_val, scale_val, config);
+            break;
         case 256:
             topk_moe_cuda<256, has_bias><<<grid_dims, block_dims, 0, stream>>>(logits, weights, ids, bias, n_rows, n_expert_used,
                                                                      clamp_val, scale_val, config);
@@ -363,7 +367,7 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * logits,
                                    const ggml_tensor * ids) {
     const int n_expert = ids->nb[1] / ids->nb[0];
-    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 576) {
+    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 192 && n_expert != 576) {
         return false;
     }
 

@@ -143,5 +143,36 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
         const ggml_tensor         * qtip_node,
         const ggml_tensor         * csr_node,
         const ggml_tensor         * bias_src,
+        ggml_tensor               * dst,
+        const ggml_tensor         * se_ids     = nullptr,
+        const ggml_tensor         * se_weights = nullptr);
+
+bool ggml_cuda_op_qtip_mul_mat_id_gate_up_swiglu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * up_qtip,
+        const ggml_tensor         * up_csr,
+        const ggml_tensor         * up_bias,
+        const ggml_tensor         * up_se_ids,
+        const ggml_tensor         * up_se_weights,
+        const ggml_tensor         * gate_qtip,
+        const ggml_tensor         * gate_csr,
+        const ggml_tensor         * gate_bias,
+        const ggml_tensor         * gate_se_ids,
+        const ggml_tensor         * gate_se_weights,
+        ggml_tensor               * dst);
+
+bool ggml_cuda_op_qtip_mul_mat_id_down_w_res(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * qtip_node,
+        const ggml_tensor         * csr_node,
+        const ggml_tensor         * bias_src,
+        const ggml_tensor         * se_ids,
+        const ggml_tensor         * se_weights,
+        const ggml_tensor         * weights,
+        const ggml_tensor         * hb,
+        const ggml_tensor         * hs,
+        const ggml_tensor         * res,
+        const ggml_tensor         * rb,
+        const ggml_tensor         * rs,
         ggml_tensor               * dst);
 #endif

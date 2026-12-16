@@ -577,6 +577,9 @@ struct tui_app {
         if (!m->mmproj_path.empty()) {
             line("  Vision:   ✓ mmproj paired", st.green);
         }
+        if (!m->mtp_draft_path.empty()) {
+            line("  MTP:      ✓ draft head paired", st.green);
+        }
         row++;
 
         if (!m->fit.recommended_args.empty()) {
