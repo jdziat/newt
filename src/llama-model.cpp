@@ -10667,7 +10667,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* n_spec            */ arch == LLM_ARCH_INKLING2_LOOP ? cparams.n_spec_rollback : 0);
                     } else if (arch == LLM_ARCH_GLM_DSA) {
                         // glm-dsa: KDA layers -> recurrent state; DSA layers -> a small F32 cache of the MLA latent (K) and the indexer's
                         // per-token pack (V), see models/glm-dsa.cpp. Never quantized (the cache is 33.8 KB/token over 11 layers and its

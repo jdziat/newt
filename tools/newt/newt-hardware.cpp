@@ -512,6 +512,13 @@ model_fit_report check_model_fit(
             r.recommended_args.push_back("-ngld");
             r.recommended_args.push_back("99");
         }
+    } else if (info.architecture == "inkling2_loop" && r.verdict == fit_verdict::FITS_GPU) {
+        r.recommended_args.push_back("--spec-type");
+        r.recommended_args.push_back("ngram-simple");
+        r.recommended_args.push_back("--draft-min");
+        r.recommended_args.push_back("2");
+        r.recommended_args.push_back("--draft-max");
+        r.recommended_args.push_back("8");
     }
 
     return r;

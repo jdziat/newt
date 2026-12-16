@@ -38,7 +38,8 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                 uint32_t   n_spec = 0);
 
     ~llama_memory_hybrid_iswa() = default;
 
@@ -75,12 +76,25 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    bool supports_checkpoint_rollback() const override { return true; }
+
     //
     // llama_memory_hybrid_iswa specific API
     //
 
     llama_kv_cache_iswa * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
+
+    // speculative decoding: checkpoint/restore for rollback
+    struct state_checkpoint {
+        llama_memory_recurrent::state_checkpoint recr_cp;
+    };
+
+    state_checkpoint checkpoint_seq(llama_seq_id seq_id) const;
+    void restore_seq(const state_checkpoint & cp);
+
+    // rollback KV cache layers only (recurrent state handled via checkpoint/restore)
+    bool seq_rm_attn_only(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
 private:
     const llama_hparams & hparams;

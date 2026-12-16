@@ -28,7 +28,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+                 uint32_t   n_spec) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache_iswa(
         model,
@@ -56,7 +57,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         n_seq_max,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recurrent(il); }
-            : filter_recr
+            : filter_recr,
+        n_spec
     )) {}
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -198,6 +200,21 @@ llama_kv_cache_iswa * llama_memory_hybrid_iswa::get_mem_attn() const {
 
 llama_memory_recurrent * llama_memory_hybrid_iswa::get_mem_recr() const {
     return mem_recr.get();
+}
+
+llama_memory_hybrid_iswa::state_checkpoint
+llama_memory_hybrid_iswa::checkpoint_seq(llama_seq_id seq_id) const {
+    state_checkpoint cp;
+    cp.recr_cp = mem_recr->checkpoint_cell(seq_id);
+    return cp;
+}
+
+void llama_memory_hybrid_iswa::restore_seq(const state_checkpoint & cp) {
+    mem_recr->restore_cell(cp.recr_cp);
+}
+
+bool llama_memory_hybrid_iswa::seq_rm_attn_only(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    return mem_attn->seq_rm(seq_id, p0, p1);
 }
 
 //

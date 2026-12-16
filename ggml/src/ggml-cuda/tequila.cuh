@@ -215,3 +215,214 @@ extern "C" GGML_BACKEND_API int ggml_cuda_bitcos_matvec_f32(
         int64_t          n_tok,
         bool             per_row_scale,
         void           * stream);
+
+// Fused BITCOS_MUL_MAT_ID + optional Sparse CSR residual + optional Super-Expert dense bypass.
+// Eliminates up to 9 extra kernel launches per MoE projection and skips BITCOS+CSR entirely for SE slots.
+bool ggml_cuda_op_bitcos_mul_mat_id_fused(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * bitcos,
+        const ggml_tensor         * csr,
+        ggml_tensor               * dst,
+        const ggml_tensor         * se_ids = nullptr,
+        const ggml_tensor         * se_w   = nullptr);
+
+// Fused L2Clip along dim 0: y = (x [* w]) / clamp(sqrt(sum((x [* w])^2)) * sc + sb, cmin, cmax).
+bool ggml_cuda_op_l2_clip(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * x,
+        const ggml_tensor         * mul_w,
+        float                       sc,
+        float                       sb,
+        float                       cmin,
+        float                       cmax,
+        ggml_tensor               * dst);
+
+// Fused dual unweighted RMSNorm + dim-0 concat: concat(rms_norm(a, eps_a), rms_norm(b, eps_b), dim=0).
+bool ggml_cuda_op_dual_rms_norm_concat0(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * a,
+        float                       eps_a,
+        const ggml_tensor         * b,
+        float                       eps_b,
+        ggml_tensor               * dst);
+
+// Fused Inkling2LoopMessageGate tail: (h - tanh(fg_raw) * h) + tanh(mg_raw) * msg.
+bool ggml_cuda_op_inkling_msg_gate(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * h,
+        const ggml_tensor         * msg,
+        const ggml_tensor         * fg_raw,
+        const ggml_tensor         * mg_raw,
+        ggml_tensor               * dst);
+
+// Fused Inkling2LoopMessageGate down-projection: w_down @ concat(rms_norm(h), rms_norm(msg), dim=0).
+bool ggml_cuda_op_inkling_msg_down(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * h,
+        float                       eps_h,
+        const ggml_tensor         * msg,
+        float                       eps_m,
+        const ggml_tensor         * w_down,
+        ggml_tensor               * dst);
+
+// Fused Inkling2LoopMessageGate up-projections + gate update:
+//   (h - tanh(w_fg @ low) * h) + tanh(w_mg @ low) * msg
+bool ggml_cuda_op_inkling_msg_gate_proj(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * h,
+        const ggml_tensor         * msg,
+        const ggml_tensor         * low,
+        const ggml_tensor         * w_fg,
+        const ggml_tensor         * w_mg,
+        ggml_tensor               * dst);
+
+// Fused Inkling static causal ShortConv + recurrent state write (+ optional spec snapshots) + residual scale (+ optional residual add).
+bool ggml_cuda_op_inkling_static_sconv(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * conv_prev,
+        const ggml_tensor         * x,
+        const ggml_tensor         * conv_w,
+        float                       res_scale,
+        ggml_tensor               * dst_slice,
+        ggml_tensor               * dst_out,
+        ggml_tensor               * snap_dst0       = nullptr,
+        size_t                      snap_row_stride = 0,
+        const ggml_tensor         * add_res         = nullptr);
+
+// Fused Inkling dynamic causal ShortConv (Full attention K/V) + recurrent state write (+ optional spec snapshots) + residual scale.
+bool ggml_cuda_op_inkling_dynamic_sconv(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * conv_prev,
+        const ggml_tensor         * x,
+        const ggml_tensor         * static_w,
+        const ggml_tensor         * dyn_w,
+        int64_t                     nh_kv,
+        int64_t                     hd,
+        float                       res_scale,
+        ggml_tensor               * dst_slice,
+        ggml_tensor               * dst_out,
+        ggml_tensor               * snap_dst0       = nullptr,
+        size_t                      snap_row_stride = 0);
+
+// Fused Inkling scaled QK + relative position bias gather/mask + causal mask + per-token sink softmax.
+bool ggml_cuda_op_inkling_relpos_sink_softmax(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * kq_raw,
+        float                       kq_scale,
+        const ggml_tensor         * rel_logits,
+        const ggml_tensor         * rel_idx,
+        const ggml_tensor         * rel_valid,
+        const ggml_tensor         * kq_mask,
+        const ggml_tensor         * sink_raw,
+        ggml_tensor               * probs);
+
+// Fused Inkling bs=1 Flash-Attention decode:
+//   QK^T + rel_proj @ rel_states + relpos gather/valid + mask + per-token sink online softmax + V @ probs -> [hd*nh, 1]
+bool ggml_cuda_op_inkling_flash_attn_bs1(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * K_p,
+        const ggml_tensor         * Q_p,
+        const ggml_tensor         * V_p,
+        float                       kq_scale,
+        const ggml_tensor         * rel_proj,
+        const ggml_tensor         * rel_states,
+        const ggml_tensor         * rel_idx,
+        const ggml_tensor         * rel_valid,
+        const ggml_tensor         * kq_mask,
+        const ggml_tensor         * sink_raw,
+        ggml_tensor               * attn_out);
+
+// Fused BF16 matvec + sigmoid + elementwise mul: dst = other * sigmoid(W_bf16 @ x)
+bool ggml_cuda_op_bf16_matvec_sigmoid_mul(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * w_bf16,
+        const ggml_tensor         * x,
+        const ggml_tensor         * other,
+        ggml_tensor               * dst);
+
+// Fused shared-input multi-output matvec (2..5 BF16/F32 weight matrices sharing the same F32 input x).
+bool ggml_cuda_op_bf16_multi_matvec(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * x,
+        const ggml_tensor * const * weights,
+        ggml_tensor       * const * dsts,
+        int                         n_proj);
+
+// Fused Inkling BlockAttentionResidual / MessageAttentionResidual with pre-normalized blocks
+// (+ optional trailing weighted RMSNorm for n_q == 1):
+// rms_norm(partial) + concat(blocks_norm, partial_norm) + dot(q) * scale + softmax + weighted sum (+ rms_norm * norm_w).
+bool ggml_cuda_op_inkling_attn_res(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * blocks_norm,
+        const ggml_tensor         * partial,
+        const ggml_tensor         * query_w,
+        float                       eps,
+        float                       scale,
+        ggml_tensor               * dst,
+        const ggml_tensor         * norm_w   = nullptr,
+        float                       norm_eps = 0.0f);
+
+// Fused MoE Gate + Up (BITCOS+CSR+SE) + Inkling Softcapped SwiGLU:
+//   out = (g_cap * tanh(gate * inv_g_cap) * sigmoid(gate)) * (u_cap * tanh(up * inv_u_cap))
+bool ggml_cuda_op_bitcos_gate_up_swiglu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * g_bitcos,
+        const ggml_tensor         * g_csr,
+        const ggml_tensor         * g_se_ids,
+        const ggml_tensor         * g_se_w,
+        float                       inv_g_cap,
+        float                       g_cap,
+        const ggml_tensor         * u_bitcos,
+        const ggml_tensor         * u_csr,
+        const ggml_tensor         * u_se_ids,
+        const ggml_tensor         * u_se_w,
+        float                       inv_u_cap,
+        float                       u_cap,
+        ggml_tensor               * dst);
+
+// Fused Inkling bs=1 post-projection Q/rel_states/K->cache/V->cache prep:
+//   Qcur       = l2_clip(Qlin * q_scale) [* log_scale]
+//   rel_states = l2_clip(rel_lin * rel_scale) [* log_scale]
+//   K_cache[k_idxs] = f16(l2_clip(Kconv))
+//   V_cache[v_idxs] = f16(rms_norm(Vconv))
+bool ggml_cuda_op_inkling_qkv_prep_bs1(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * Qlin,
+        const ggml_tensor         * q_scale,
+        float                       q_sc,
+        float                       q_sb,
+        float                       q_cmin,
+        float                       q_cmax,
+        const ggml_tensor         * q_log_scale,
+        ggml_tensor               * Qcur,
+        const ggml_tensor         * rel_lin,
+        const ggml_tensor         * rel_scale,
+        float                       r_sc,
+        float                       r_sb,
+        float                       r_cmin,
+        float                       r_cmax,
+        const ggml_tensor         * r_log_scale,
+        ggml_tensor               * rel_states,
+        const ggml_tensor         * Kconv,
+        float                       k_sc,
+        float                       k_sb,
+        float                       k_cmin,
+        float                       k_cmax,
+        const ggml_tensor         * k_idxs,
+        ggml_tensor               * k_cache,
+        const ggml_tensor         * Vconv,
+        float                       v_rms_eps,
+        const ggml_tensor         * v_idxs,
+        ggml_tensor               * v_cache);
+
+// Fused Inkling bs=1 MoE weighted expert sum + static causal ShortConv (k=4) + optional residual add.
+bool ggml_cuda_op_inkling_moe_wsum_sconv_bs1(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * experts,
+        const ggml_tensor         * weights,
+        const ggml_tensor         * conv_prev,
+        const ggml_tensor         * conv_w,
+        float                       res_scale,
+        ggml_tensor               * dst_slice,
+        ggml_tensor               * dst_out,
+        const ggml_tensor         * add_res = nullptr);
