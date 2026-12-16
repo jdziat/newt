@@ -161,11 +161,11 @@ jobs:
             -w /workspace \
             "${ROCM_IMAGE}" \
             bash -euo pipefail -c '
-              git config --global --add safe.directory /workspace
               apt-get update
               apt-get install -y --no-install-recommends \
                 cmake ninja-build git build-essential libcurl4-openssl-dev libssl-dev \
                 rocblas-dev hipblas-dev
+              git config --global --add safe.directory /workspace
               cmake -B build -G Ninja \
                 -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
                 -DGGML_NATIVE=OFF \
@@ -259,10 +259,10 @@ jobs:
             -w /workspace \
             "nvidia/cuda:${CUDA_VER}.0-devel-ubuntu24.04" \
             bash -euo pipefail -c '
-              git config --global --add safe.directory /workspace
               export LIBRARY_PATH=/usr/local/cuda/lib64/stubs
               apt-get update
               apt-get install -y --no-install-recommends cmake ninja-build git build-essential libcurl4-openssl-dev libssl-dev
+              git config --global --add safe.directory /workspace
               ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/lib/aarch64-linux-gnu/libcuda.so.1
               ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/lib/aarch64-linux-gnu/libcuda.so
               ldconfig
