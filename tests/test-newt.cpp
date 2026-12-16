@@ -398,6 +398,40 @@ void test_hardware_fit() {
         const auto fit = newt::check_model_fit(broken, hw, 4096, false);
         CHECK(fit.verdict == newt::fit_verdict::BROKEN_GGUF, "broken GGUF must yield BROKEN_GGUF verdict");
     }
+
+    // Case F: Inkling2-Loop on discrete GPU -> auto-recommends ngram-simple speculative decoding
+    {
+        newt::gguf_inspection ink = m8b;
+        ink.architecture = "inkling2_loop";
+        newt::hardware_info hw;
+        hw.total_vram = 24ULL * 1024 * 1024 * 1024;
+        hw.free_vram  = 22ULL * 1024 * 1024 * 1024;
+        hw.host_ram_total = 64ULL * 1024 * 1024 * 1024;
+        hw.host_ram_available = 48ULL * 1024 * 1024 * 1024;
+        hw.cpu_physical_cores = 16;
+
+        const auto fit = newt::check_model_fit(ink, hw, 4096, false);
+        CHECK(fit.verdict == newt::fit_verdict::FITS_GPU, "inkling2_loop must fit 24 GiB GPU");
+        bool has_ngram_simple = false;
+        for (size_t i = 0; i + 1 < fit.recommended_args.size(); ++i) {
+            if (fit.recommended_args[i] == "--spec-type" && fit.recommended_args[i + 1] == "ngram-simple") {
+                has_ngram_simple = true;
+            }
+        }
+        CHECK(has_ngram_simple, "inkling2_loop GPU fit must recommend --spec-type ngram-simple");
+
+        newt::model_launch_profile prof;
+        prof.spec_mode = "ngram";
+        prof.draft_max = 8;
+        const auto args = prof.to_extra_args(false);
+        bool prof_has_ngram_simple = false;
+        for (size_t i = 0; i + 1 < args.size(); ++i) {
+            if (args[i] == "--spec-type" && args[i + 1] == "ngram-simple") {
+                prof_has_ngram_simple = true;
+            }
+        }
+        CHECK(prof_has_ngram_simple, "launch profile spec_mode=ngram must emit --spec-type ngram-simple");
+    }
 }
 
 void test_aliases_and_discovery(const fs::path & tmp) {

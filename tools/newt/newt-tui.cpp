@@ -586,6 +586,9 @@ private:
         } else if (!m.mtp_draft_path.empty()) {
             p.spec_mode = "mtp";
             p.draft_max = 2;
+        } else if (m.info.architecture == "inkling2_loop") {
+            p.spec_mode = "ngram";
+            p.draft_max = 8;
         }
         return p;
     }
@@ -2159,10 +2162,10 @@ private:
                 launch_profile_.flash_attn = (launch_profile_.flash_attn == 1) ? 0 : 1;
                 break;
             case 3: { // Speculative decoding
-                static const char * kModes[4] = { "auto", "zaya", "mtp", "off" };
+                static const char * kModes[5] = { "auto", "zaya", "mtp", "ngram", "off" };
                 int idx = 0;
-                for (int i = 0; i < 4; ++i) if (launch_profile_.spec_mode == kModes[i]) idx = i;
-                idx = (idx + 4 + dir) % 4;
+                for (int i = 0; i < 5; ++i) if (launch_profile_.spec_mode == kModes[i]) idx = i;
+                idx = (idx + 5 + dir) % 5;
                 launch_profile_.spec_mode = kModes[idx];
                 break;
             }
@@ -2607,6 +2610,7 @@ private:
         // Paired capabilities
         std::string caps;
         if (m->info.has_zaya_diff) caps += "◈ ZAYA Diffusion Spec  ";
+        if (m->info.architecture == "inkling2_loop") caps += "⚡ Inkling Snapshot Spec  ";
         if (!m->mtp_draft_path.empty()) caps += "⚡ MTP Draft (" + format_bytes(m->mtp_draft_bytes) + ")  ";
         if (!m->mmproj_path.empty()) caps += "● Vision mmproj  ";
         if (m->fit.offload_ple_to_cpu) caps += "PLE->CPU  ";
@@ -3426,7 +3430,7 @@ private:
                 { "Context Length (-c)",  std::to_string(eff_ctx) + " tokens",                                       "←/→ cycle 2K..128K" },
                 { "GPU Layers (-ngl)",    launch_profile_.n_gpu_layers >= 999 || launch_profile_.n_gpu_layers < 0 ? "All GPU (999)" : std::to_string(launch_profile_.n_gpu_layers), "←/→ adjust layers" },
                 { "Flash Attention (-fa)",launch_profile_.flash_attn == 1 ? "ON" : "OFF",                             "Space toggle" },
-                { "Speculative Mode",     launch_profile_.spec_mode,                                                 "auto / zaya / mtp / off" },
+                { "Speculative Mode",     launch_profile_.spec_mode,                                                 "auto / zaya / mtp / ngram / off" },
                 { "PLE CPU Offload (-ot)",launch_profile_.ple_offload < 0 ? "Auto" : (launch_profile_.ple_offload ? "ON" : "OFF"), "Keep dense compute on GPU" },
                 { "Reasoning Budget",     launch_profile_.reasoning_budget < 0 ? "Unrestricted (-1)" : (launch_profile_.reasoning_budget == 0 ? "Off (0)" : std::to_string(launch_profile_.reasoning_budget) + " tok"), "←/→ cycle budget" },
                 { "Temperature",          temp_ss.str(),                                                              "←/→ step 0.1" },

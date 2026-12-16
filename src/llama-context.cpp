@@ -11,6 +11,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-dsv4.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache.h"
@@ -5219,6 +5220,9 @@ bool llama_memory_spec_rollback_single_seq(llama_memory_t mem) {
     if (auto * hmem = dynamic_cast<llama_memory_hybrid *>(mem)) {
         return hmem->get_mem_recr()->get_n_spec() > 0;
     }
+    if (auto * himem = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return himem->get_mem_recr()->get_n_spec() > 0;
+    }
     if (auto * rmem = dynamic_cast<llama_memory_recurrent *>(mem)) {
         return rmem->get_n_spec() > 0;
     }
@@ -5231,6 +5235,9 @@ int32_t llama_memory_spec_rollback_max(llama_memory_t mem) {
     }
     if (auto * hmem = dynamic_cast<llama_memory_hybrid *>(mem)) {
         return (int32_t) hmem->get_mem_recr()->get_n_spec();
+    }
+    if (auto * himem = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return (int32_t) himem->get_mem_recr()->get_n_spec();
     }
     if (auto * rmem = dynamic_cast<llama_memory_recurrent *>(mem)) {
         return (int32_t) rmem->get_n_spec();
@@ -5588,9 +5595,10 @@ bool llama_memory_supports_checkpoint(llama_memory_t mem) {
 
 // opaque wrapper for checkpoint data
 struct llama_memory_checkpoint {
-    enum { TYPE_HYBRID, TYPE_RECURRENT } type;
-    llama_memory_hybrid::state_checkpoint   hybrid_cp;
-    llama_memory_recurrent::state_checkpoint recr_cp;
+    enum { TYPE_HYBRID, TYPE_HYBRID_ISWA, TYPE_RECURRENT } type;
+    llama_memory_hybrid::state_checkpoint      hybrid_cp;
+    llama_memory_hybrid_iswa::state_checkpoint hybrid_iswa_cp;
+    llama_memory_recurrent::state_checkpoint   recr_cp;
 };
 
 void * llama_memory_checkpoint_save(llama_memory_t mem, llama_seq_id seq_id) {
@@ -5604,6 +5612,14 @@ void * llama_memory_checkpoint_save(llama_memory_t mem, llama_seq_id seq_id) {
         auto * cp = new llama_memory_checkpoint();
         cp->type = llama_memory_checkpoint::TYPE_HYBRID;
         cp->hybrid_cp = hmem->checkpoint_seq(seq_id);
+        return cp;
+    }
+
+    auto * himem = dynamic_cast<llama_memory_hybrid_iswa *>(mem);
+    if (himem) {
+        auto * cp = new llama_memory_checkpoint();
+        cp->type = llama_memory_checkpoint::TYPE_HYBRID_ISWA;
+        cp->hybrid_iswa_cp = himem->checkpoint_seq(seq_id);
         return cp;
     }
 
@@ -5630,6 +5646,11 @@ void llama_memory_checkpoint_restore(llama_memory_t mem, void * checkpoint) {
         auto * hmem = dynamic_cast<llama_memory_hybrid *>(mem);
         if (hmem) {
             hmem->restore_seq(cp->hybrid_cp);
+        }
+    } else if (cp->type == llama_memory_checkpoint::TYPE_HYBRID_ISWA) {
+        auto * himem = dynamic_cast<llama_memory_hybrid_iswa *>(mem);
+        if (himem) {
+            himem->restore_seq(cp->hybrid_iswa_cp);
         }
     } else if (cp->type == llama_memory_checkpoint::TYPE_RECURRENT) {
         auto * rmem = dynamic_cast<llama_memory_recurrent *>(mem);
@@ -5662,6 +5683,11 @@ bool llama_memory_seq_rm_attn_only(
     auto * hmem = dynamic_cast<llama_memory_hybrid *>(mem);
     if (hmem) {
         return hmem->seq_rm_attn_only(seq_id, p0, p1);
+    }
+
+    auto * himem = dynamic_cast<llama_memory_hybrid_iswa *>(mem);
+    if (himem) {
+        return himem->seq_rm_attn_only(seq_id, p0, p1);
     }
 
     // for pure recurrent models, there's no KV cache to roll back

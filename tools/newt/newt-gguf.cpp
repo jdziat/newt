@@ -383,13 +383,6 @@ bool read_kv_raw(bin_reader & r, uint32_t type, std::vector<uint8_t> * raw_le_ou
 }
 
 std::string infer_arch_from_keys(const std::vector<std::string> & keys) {
-    static const std::vector<std::string> known = {
-        "llama", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen4exp", "gemma", "gemma2",
-        "gemma3", "gemma4", "phi3", "mistral", "deepseek2", "deepseek4", "glm4", "granite",
-        "granitemoe", "starcoder2", "command-r", "falcon", "mpt", "gpt2", "bloom", "internlm2",
-        "baichuan", "olmo", "olmo2", "smollm", "cohere2", "llama4", "nemotron", "exaone",
-        "minicpm", "mamba", "rwkv6", "ltx2", "krea2", "flux", "sd3", "chronos"
-    };
     std::unordered_map<std::string, int> counts;
     for (const auto & k : keys) {
         const auto dot = k.find('.');
@@ -410,7 +403,6 @@ std::string infer_arch_from_keys(const std::vector<std::string> & keys) {
             best = kv.first;
         }
     }
-    (void) known;
     return best;
 }
 
