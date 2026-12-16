@@ -191,7 +191,7 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                         n_embd_head, conv_grp, slice_tok, n_seqs,
                         h_dw_4d->nb[1], h_dw_4d->nb[2], h_dw_4d->nb[3],
                         (size_t) dt * h_dw_4d->nb[2]);
-                    ggml_tensor * h_dt = (slice_tok == 1)
+                    ggml_tensor * h_dt = (slice_tok == 1 && n_seqs == 1)
                         ? ggml_reshape_4d(ctx0, h_sl, n_embd_head, 1, conv_grp, n_seqs)
                         : ggml_cont(ctx0, ggml_permute(ctx0, h_sl, 0, 2, 1, 3));
                     ggml_tensor * w_dt = ggml_view_3d(

@@ -11,13 +11,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - **newt TUI & CLI (`tools/newt/`)**: Zero-dependency 5-tab TrueColor interactive TUI (**Models**, **Chat**, **Discover**, **Doctor**, **Ops**) with live streaming chat, `Ctrl+K` Command Palette, 4 persistent themes (`emerald`, `midnight`, `amber`, `mono`), non-destructive GGUF v2/v3 inspection & repair, hardware fit scoring (`--exact`, `--scan-weights`), `newt doctor`, `newt rm`, `newt bench`, managed `llama-server` lifecycle, and double-`Ctrl+C` exit guard (#7, #12, #16).
 - **Inkling-2-Loop (`inkling2_loop`)**: Full recurrent-loop architecture support with BITCOS + LittleBit sparse CSR + F16 Super-Expert MoE, RDNA4 WMMA grouped BITCOS GEMMs, branchless `__constant__` LUT decode, fused MoE Gate+Up+Softcapped SwiGLU, fused Block/Message Attention Residuals, fused MessageGate M1+M2, GQA-3 Split-KV bs=1 Flash-Attention decode, fused Q/Rel/K/V prep & MoE weighted-sum ShortConv, and lossless ShortConv + ISWA speculative rollback (#9, #17).
-- **ZAYA1.5 (`zaya`)**: CCA + MoE architecture, TQ1_58/QTIP + Super-Expert kernels, native Single-Forward diffusion self-speculation with auto-adaptive controller, and fused CUDA/HIP kernels (#8, #13, #14).
+- **ZAYA1.5 (`zaya`)**: CCA + MoE architecture, TQ1_58/QTIP (`QTIP2B`, `QTIP4B`)/FLUTE (`FLUTE4B` + SVDQuant) + SpQR/KBVQ + Super-Expert kernels, native `<zyphra_tool_call>` XML tool-call parsing & grammar support (`COMMON_CHAT_FORMAT_ZAYA_XML`), `--think-branch-penalty` defaults in `newt`, native Single-Forward diffusion self-speculation with auto-adaptive controller, and fused CUDA/HIP kernels (#8, #13, #14, #18).
 - **Qwen4 / QTIP / NestQuant / FLUTE & Multi-Backend Kernels**: Sub-group QTIP R2, strided GDN GEMMs, fused HC ops, DynaExq, Metal 4 NAX fusions, and trifecta CUDA/HIP/Vulkan optimizations (#9, #13, #15).
 - **Reasoning & CLI UX**: Positive `--reasoning-budget N` token caps, proper `<think>` / `</think>` termination in content-only templates and `llama-cli`, and graceful Ctrl+C shutdown (#10, #12, #16).
 
 ### Fixed
 - Prevented `0/0` NaN device-split crashes when a GPU reports 0 free VRAM (#11).
 - Fixed cross-token and cross-block `ggml_gallocr` buffer-aliasing races in `ggml_cuda_op_moe_weighted_sum` and `k_inkling_relpos_sink_softmax_f32`, plus `grid.x == 0` crashes in `ggml_cuda_mul_mat_id` when Super-Expert routing has zero active slots (#17).
+- Fixed multi-sequence (`-np > 1` / `llama-server` default) `GGML_ASSERT(ggml_is_contiguous(a))` crash in `src/models/zaya.cpp` CCA convolution reshape (#18).
 - Resolved all npm/WebUI, Python, and GitHub Actions Dependabot security advisories and upgraded WebUI to SvelteKit 3 / Vite 8 / Vitest 4 (#6).
 - Added include guard to `ggml/src/ggml-vulkan/vulkan-shaders/rte.glsl` to prevent duplicate `RoundingModeRTE` SPIR-V execution modes with Vulkan SDK 1.4+ `glslc`.
 - Added dedicated **ROCm 7.2** release archives alongside **ROCm 6.4**, statically linked OpenSSL on macOS release binaries for zero-Homebrew relocatability, fixed container git metadata (`safe.directory`), and added Windows packaged-archive smoke tests.

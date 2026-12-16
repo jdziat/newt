@@ -850,6 +850,37 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     res.expert_count      = get_arch_u32("expert_count");
     res.expert_used_count = get_arch_u32("expert_used_count");
 
+    // Detect Newt ultra-low-bit custom quantization formats when general.file_type is generic (F16/BF16/F32)
+    if (res.quant_label.empty() || res.quant_label == "F16" || res.quant_label == "BF16" || res.quant_label == "F32") {
+        uint32_t qtip_r = 0;
+        uint32_t flute_bits = 0;
+        bool has_qtip = false;
+        bool has_flute = false;
+        bool has_bitcos = false;
+        for (const auto & kv : uint_kvs) {
+            if (kv.first.rfind("qtip.", 0) == 0) {
+                has_qtip = true;
+                if (kv.first.size() > 2 && kv.first.compare(kv.first.size() - 2, 2, ".R") == 0) {
+                    qtip_r = static_cast<uint32_t>(kv.second);
+                }
+            } else if (kv.first.rfind("flute.", 0) == 0) {
+                has_flute = true;
+                if (kv.first.size() > 5 && kv.first.compare(kv.first.size() - 5, 5, ".bits") == 0) {
+                    flute_bits = static_cast<uint32_t>(kv.second);
+                }
+            } else if (kv.first.rfind("bitcos.", 0) == 0) {
+                has_bitcos = true;
+            }
+        }
+        if (has_qtip) {
+            res.quant_label = qtip_r > 0 ? ("QTIP" + std::to_string(qtip_r) + "B") : "QTIP";
+        } else if (has_flute) {
+            res.quant_label = flute_bits > 0 ? ("FLUTE" + std::to_string(flute_bits) + "B") : "FLUTE";
+        } else if (has_bitcos) {
+            res.quant_label = "BITCOS";
+        }
+    }
+
     // Parse tensor info table
     res.tensors.reserve(static_cast<size_t>(res.n_tensors));
     uint64_t total_params = 0;

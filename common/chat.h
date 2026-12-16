@@ -136,6 +136,7 @@ enum common_chat_format {
     COMMON_CHAT_FORMAT_GEMMA4,
     COMMON_CHAT_FORMAT_DEEPSEEK_V4, // DSML tool calls (<｜DSML｜tool_calls>), parsed by common_chat_parse_deepseek_v4
     COMMON_CHAT_FORMAT_QWEN4_XML,   // Qwen4-35B-A3B: Qwen3-Coder XML calls with exact parameter text (no trimming), typed by the tool schemas
+    COMMON_CHAT_FORMAT_ZAYA_XML,    // ZAYA1.5: <zyphra_tool_call><function=...><parameter=...> XML tool calls with <think> reasoning
 
     // These are intended to be parsed by the PEG parser
     COMMON_CHAT_FORMAT_PEG_SIMPLE,

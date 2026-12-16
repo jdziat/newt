@@ -483,7 +483,12 @@ model_fit_report check_model_fit(
         r.recommended_args.push_back("-t");
         r.recommended_args.push_back(std::to_string(r.recommended_threads));
     }
-    if (info.has_zaya_diff && r.verdict == fit_verdict::FITS_GPU) {
+    if (info.architecture == "zaya") {
+        r.recommended_args.push_back("--think-branch-penalty");
+        r.recommended_args.push_back("1.5");
+    }
+    const bool zaya_4b_quant = (info.quant_label == "QTIP4B" || info.quant_label == "FLUTE4B");
+    if (info.has_zaya_diff && !zaya_4b_quant && r.verdict == fit_verdict::FITS_GPU) {
         r.recommended_args.push_back("--spec-type");
         r.recommended_args.push_back("auto");
         r.recommended_args.push_back("--draft-max");
