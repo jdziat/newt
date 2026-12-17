@@ -2262,6 +2262,15 @@ target_link_libraries(test-pearl-peagle-spec PRIVATE llama Threads::Threads)
 add_test(NAME test-pearl-peagle-spec COMMAND $<TARGET_FILE:test-pearl-peagle-spec>)
 set_property(TEST test-pearl-peagle-spec PROPERTY LABELS main)
 
+add_executable(test-tdmoe-flatquant-nvfp4 test-tdmoe-flatquant-nvfp4.cpp)
+target_compile_features(test-tdmoe-flatquant-nvfp4 PRIVATE cxx_std_17)
+target_include_directories(test-tdmoe-flatquant-nvfp4 PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-tdmoe-flatquant-nvfp4 PRIVATE llama ggml Threads::Threads)
+add_test(NAME test-tdmoe-flatquant-nvfp4 COMMAND $<TARGET_FILE:test-tdmoe-flatquant-nvfp4>)
+set_property(TEST test-tdmoe-flatquant-nvfp4 PROPERTY LABELS main)
+
 add_executable(test-fattn-tq-qjl-duo test-fattn-tq-qjl-duo.cpp)
 target_compile_features(test-fattn-tq-qjl-duo PRIVATE cxx_std_17)
 target_include_directories(test-fattn-tq-qjl-duo PRIVATE

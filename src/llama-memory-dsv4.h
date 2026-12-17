@@ -164,7 +164,10 @@ public:
     uint32_t n_layer()     const { return (uint32_t) states.size(); }
     const dsv4_attn_state * layer_states() const { return states.data(); }   // persistent tensors only (no per-ubatch inputs)
     int64_t  window_ring_cap() const { return window_ + rollback_; }
-    int64_t  comp_ring_cap(uint32_t ratio) const { return (ratio == 4 ? 8 : (int64_t) ratio) + rollback_; }
+    int64_t  comp_ring_cap(uint32_t ratio) const { return ratio <= 1 ? 0 : ((ratio == 4 ? 8 : (int64_t) ratio) + rollback_); }
+    // V4.1 Engram: record raw tokens into slot's compressed-token history and compute exact NgramHashState hash ids
+    void     record_engram_tokens(llama_seq_id s, int64_t pos0, const llama_token * tokens, int64_t n);
+    void     compute_engram_hashes(llama_seq_id s, int64_t pos0, int64_t n, int engram_li, int32_t * out_ids) const;
     // sharded sizing later (TP): bytes of one layer, and the total
     size_t   layer_bytes(uint32_t il) const;     // all slots
     size_t   total_bytes() const;                // all slots
@@ -197,6 +200,8 @@ private:
         uint64_t uid   = 0;
         uint64_t epoch = 0;
         std::vector<int64_t> forks;
+        // V4.1 Engram compressed token history [0..n_ctx-1] (-1 = DEAD)
+        std::vector<int32_t> engram_tokens;
     };
     static constexpr uint64_t EPOCH_RING = 4096;
     std::vector<slot_t> slots_;

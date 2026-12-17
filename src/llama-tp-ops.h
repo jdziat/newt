@@ -53,7 +53,8 @@ enum tp_site_kind : int {
     TP_SITE_TRAIN_ENTER   = 9,  // tp_enter: identity forward, all-reduce of the gradient backward (layer = the call site index)
     TP_SITE_TRAIN_LOGITS  = 10, // tp_logits_all: the full logits on every rank
     TP_SITE_TRAIN_GRAD    = 11, // tp_grad_sum / tp_scalar_sum: optimizer-graph reductions
-    TP_SITE_KINDS         = 12,
+    TP_SITE_ENGRAM        = 12, // deepseek4 v41: all-reduce of row-sharded Engram embedding lookup
+    TP_SITE_KINDS         = 13,
 };
 static constexpr int TP_MAX_LAYERS = 512;
 // Reductions over more tokens than this are prefill ones: they may use the 8-bit wire (--tp-wire q8) and, in the graph builders,

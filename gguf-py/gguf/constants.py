@@ -249,6 +249,27 @@ class Keys:
         DSPARK_TARGET_LAYER_IDS = "{arch}.dspark.target_layer_ids"
         DSPARK_MARKOV_RANK   = "{arch}.dspark.markov_rank"
         DSPARK_ONLY          = "{arch}.dspark.only"
+        # DeepSeek-V4.1-Flash-1214 (v41 mode, CSA2, Engram, DSpark expert counts)
+        V41                       = "{arch}.v41"
+        KV_SOURCE_LAYER_IDS       = "{arch}.kv_source_layer_ids"
+        INDEX_SOURCE_LAYER_IDS    = "{arch}.index_source_layer_ids"
+        CANDIDATE_SOURCE_LAYER_ID = "{arch}.candidate_source_layer_id"
+        CANDIDATE_TOPK_BLOCKS     = "{arch}.candidate_topk_blocks"
+        CANDIDATE_BLOCK_SIZE      = "{arch}.candidate_block_size"
+        DSPARK_EXPERT_COUNT       = "{arch}.dspark.expert_count"
+        DSPARK_EXPERT_USED_COUNT  = "{arch}.dspark.expert_used_count"
+        ENGRAM_LAYER_IDS             = "{arch}.engram.layer_ids"
+        ENGRAM_NUM_EMBEDDINGS        = "{arch}.engram.num_embeddings"
+        ENGRAM_MAX_NGRAM_SIZE        = "{arch}.engram.max_ngram_size"
+        ENGRAM_VOCAB_SIZE            = "{arch}.engram.vocab_size"
+        ENGRAM_N_HEADS               = "{arch}.engram.n_heads"
+        ENGRAM_HEAD_DIM              = "{arch}.engram.head_dim"
+        ENGRAM_PAD_TOKEN_ID          = "{arch}.engram.pad_token_id"
+        ENGRAM_COMPRESSED_VOCAB_SIZE = "{arch}.engram.compressed_vocab_size"
+        ENGRAM_TOKEN_MAP             = "{arch}.engram.token_map"
+        ENGRAM_PRIMES                = "{arch}.engram.primes"
+        ENGRAM_OFFSETS               = "{arch}.engram.offsets"
+        ENGRAM_MULTIPLIERS           = "{arch}.engram.multipliers"
 
     class Qwen4Exp:
         # qwen4exp (Qwen3.8-Flash-Next); names as written by llama.cpp PR #27742 and the public GGUFs
@@ -796,6 +817,12 @@ class MODEL_TENSOR(IntEnum):
     DSV4_DSPARK_MARKOV_W1 = auto()
     DSV4_DSPARK_MARKOV_W2 = auto()
     DSV4_DSPARK_CONF_PROJ = auto()
+    DSV4_IDX_WK = auto()
+    DSV4_IDX_K_NORM = auto()
+    DSV4_ENGRAM_EMBED = auto()
+    DSV4_ENGRAM_WKV = auto()
+    DSV4_ENGRAM_Q_WEIGHT = auto()
+    DSV4_ENGRAM_K_WEIGHT = auto()
     TIME_MIX_W0          = auto()
     TIME_MIX_W1          = auto()
     TIME_MIX_W2          = auto()
@@ -1382,6 +1409,12 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DSV4_DSPARK_MARKOV_W1: "blk.{bid}.dspark.markov_w1",
     MODEL_TENSOR.DSV4_DSPARK_MARKOV_W2: "blk.{bid}.dspark.markov_w2",
     MODEL_TENSOR.DSV4_DSPARK_CONF_PROJ: "blk.{bid}.dspark.confidence_proj",
+    MODEL_TENSOR.DSV4_IDX_WK: "blk.{bid}.indexer.wk",
+    MODEL_TENSOR.DSV4_IDX_K_NORM: "blk.{bid}.indexer.k_norm",
+    MODEL_TENSOR.DSV4_ENGRAM_EMBED: "blk.{bid}.engram_embed",
+    MODEL_TENSOR.DSV4_ENGRAM_WKV: "blk.{bid}.engram_wkv",
+    MODEL_TENSOR.DSV4_ENGRAM_Q_WEIGHT: "blk.{bid}.engram_q_weight",
+    MODEL_TENSOR.DSV4_ENGRAM_K_WEIGHT: "blk.{bid}.engram_k_weight",
     MODEL_TENSOR.TIME_MIX_W0:               "blk.{bid}.time_mix_w0",
     MODEL_TENSOR.TIME_MIX_W1:               "blk.{bid}.time_mix_w1",
     MODEL_TENSOR.TIME_MIX_W2:               "blk.{bid}.time_mix_w2",
@@ -4324,6 +4357,12 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DSV4_DSPARK_MARKOV_W1,
         MODEL_TENSOR.DSV4_DSPARK_MARKOV_W2,
         MODEL_TENSOR.DSV4_DSPARK_CONF_PROJ,
+        MODEL_TENSOR.DSV4_IDX_WK,
+        MODEL_TENSOR.DSV4_IDX_K_NORM,
+        MODEL_TENSOR.DSV4_ENGRAM_EMBED,
+        MODEL_TENSOR.DSV4_ENGRAM_WKV,
+        MODEL_TENSOR.DSV4_ENGRAM_Q_WEIGHT,
+        MODEL_TENSOR.DSV4_ENGRAM_K_WEIGHT,
     ],
     # TODO
 }

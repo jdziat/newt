@@ -3512,8 +3512,8 @@ static common_chat_params common_chat_templates_apply_jinja(
         }
     }
 
-    // DeepSeek V4 (DSML): the marker is the tool-call block the template teaches the model. Checked before V3.1 / R1 (none of their markers occur in it).
-    if (src.find("<｜DSML｜tool_calls>") != std::string::npos) {
+    // DeepSeek V4 / V4.1 (DSML): the marker is the tool-call block the template teaches the model. Checked before V3.1 / R1 (none of their markers occur in it).
+    if (src.find("<｜DSML｜tool_calls>") != std::string::npos || src.find("<｜DSML｜ calls>") != std::string::npos) {
         workaround::func_args_object_lenient(params.messages);
         return common_chat_params_init_deepseek_v4(tmpl, params);
     }

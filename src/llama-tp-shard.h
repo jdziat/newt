@@ -128,6 +128,8 @@ std::vector<int64_t> tp_group_counts(int n_group, int n_ranks, const std::vector
 int64_t              tp_ff_granule(int64_t n_ff);
 std::vector<int64_t> tp_ff_counts(int64_t n_ff, int n_ranks, const std::vector<double> & shares);
 std::vector<int64_t> tp_q4x_ff_counts(int64_t n_ff, int n_ranks, const std::vector<double> & shares);   // qwen4exp: like tp_ff_counts, but never leaves a rank empty when 32-blocks allow it
+// deepseek4 v41: Engram embedding table row counts per rank (granule 1: num_embeddings is a sum of primes, split proportional to shares).
+std::vector<int64_t> tp_engram_counts(int64_t num_embeddings, int n_ranks, const std::vector<double> & shares);
 
 // Plans the shard of tensor `name` (GGUF name, e.g. "blk.3.ffn_down_exps.weight") for `rank`.
 // n_ranks = shares.size(); one rank = everything replicated. `n_head` is the attention head count

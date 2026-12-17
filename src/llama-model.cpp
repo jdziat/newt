@@ -2956,6 +2956,25 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     throw std::runtime_error(format("deepseek4: rope.dimension_count %u must be even and smaller than the head dim %u",
                         hparams.n_rot, hparams.n_embd_head_k));
                 }
+                // DeepSeek-V4.1-Flash-1214 (v41 mode): optional bool key; absent = V4.0
+                ml.get_key(LLM_KV_DSV4_V41, hparams.dsv4_v41, false);
+                if (hparams.dsv4_v41) {
+                    std::vector<uint32_t> kv_src, idx_src;
+                    ml.get_arr(LLM_KV_DSV4_KV_SOURCE_LAYER_IDS,    kv_src,  false);
+                    ml.get_arr(LLM_KV_DSV4_INDEX_SOURCE_LAYER_IDS, idx_src, false);
+                    for (uint32_t l : kv_src) {
+                        if (l < LLAMA_MAX_LAYERS) { hparams.dsv4_is_kv_source_arr[l] = true; }
+                    }
+                    for (uint32_t l : idx_src) {
+                        if (l < LLAMA_MAX_LAYERS) { hparams.dsv4_is_index_source_arr[l] = true; }
+                    }
+                    ml.get_key(LLM_KV_DSV4_CANDIDATE_SOURCE_LAYER_ID, hparams.dsv4_candidate_source_layer, false);
+                    ml.get_key(LLM_KV_DSV4_CANDIDATE_TOPK_BLOCKS,     hparams.dsv4_candidate_topk_blocks,  false);
+                    ml.get_key(LLM_KV_DSV4_CANDIDATE_BLOCK_SIZE,      hparams.dsv4_candidate_block_size,   false);
+                    ml.get_key(LLM_KV_DSV4_DSPARK_EXPERT_COUNT,       hparams.dsv4_dspark_n_expert,        false);
+                    ml.get_key(LLM_KV_DSV4_DSPARK_EXPERT_USED_COUNT,  hparams.dsv4_dspark_n_expert_used,   false);
+                }
+
                 // DSpark keys are optional (a GGUF converted from a checkpoint without the stages has none)
                 ml.get_key(LLM_KV_DSV4_DSPARK_BLOCK_SIZE,     hparams.dsv4_dspark_block_size,  false);
                 ml.get_key(LLM_KV_DSV4_DSPARK_NOISE_TOKEN_ID, hparams.dsv4_dspark_noise_token, false);
@@ -2987,7 +3006,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     throw std::runtime_error(format("deepseek4: n_hash_layers %u exceeds block_count %u", hparams.dsv4_n_hash_layers, hparams.n_layer));
                 }
 
-                // compress_ratios: one entry per main layer, then one per mtp / DSpark stage (46 entries for the 43-layer model)
+                // compress_ratios: one entry per main layer, then one per mtp / DSpark stage (V4.0: 0/4/128; V4.1: 0/1/2)
                 std::vector<uint32_t> ratios;
                 ml.get_arr(LLM_KV_DSV4_COMPRESS_RATIOS, ratios);
                 if (ratios.size() < hparams.n_layer) {
@@ -2995,8 +3014,14 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                         ratios.size(), hparams.n_layer));
                 }
                 auto check_ratio = [&](size_t idx) {
-                    if (ratios[idx] != 0 && ratios[idx] != 4 && ratios[idx] != 128) {
-                        throw std::runtime_error(format("deepseek4: unsupported compress ratio %u at index %zu (expected 0, 4 or 128)", ratios[idx], idx));
+                    if (hparams.dsv4_v41) {
+                        if (ratios[idx] != 0 && ratios[idx] != 1 && ratios[idx] != 2) {
+                            throw std::runtime_error(format("deepseek4 (v41): unsupported compress ratio %u at index %zu (expected 0, 1 or 2)", ratios[idx], idx));
+                        }
+                    } else {
+                        if (ratios[idx] != 0 && ratios[idx] != 4 && ratios[idx] != 128) {
+                            throw std::runtime_error(format("deepseek4: unsupported compress ratio %u at index %zu (expected 0, 4 or 128)", ratios[idx], idx));
+                        }
                     }
                 };
                 for (uint32_t i = 0; i < hparams.n_layer; ++i) {
@@ -3025,28 +3050,107 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     }
                 }
 
-                // YaRN of the compressed layers (model.py:482: factor 16, original context 65536, betas 32 / 1). The generic loader defaults
-                // (no scaling, n_ctx_orig = n_ctx_train, betas) would switch YaRN off silently, so a GGUF with compressed layers must carry the keys.
+                // YaRN of the compressed layers (V4.0 requires YaRN keys; V4.1 enables YaRN only when original_context_length > 0 and factor > 1)
                 bool any_compressed = false;
                 for (uint32_t i = 0; i < hparams.n_layer; ++i) {
                     any_compressed = any_compressed || hparams.dsv4_compress_ratio[i] != 0;
                 }
                 if (any_compressed) {
                     float factor = 0.0f;
-                    if (!ml.get_key(LLM_KV_ROPE_SCALING_FACTOR, factor, false) || !(factor > 1.0f)) {
-                        throw std::runtime_error("deepseek4: compressed layers need the YaRN key deepseek4.rope.scaling.factor (> 1; 16 in the real model)");
-                    }
                     uint32_t orig_ctx = 0;
-                    if (!ml.get_key(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN, orig_ctx, false) || orig_ctx == 0) {
-                        throw std::runtime_error("deepseek4: compressed layers need the YaRN key deepseek4.rope.scaling.original_context_length");
+                    const bool has_factor = ml.get_key(LLM_KV_ROPE_SCALING_FACTOR, factor, false) && (factor > 1.0f);
+                    const bool has_orig   = ml.get_key(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN, orig_ctx, false) && (orig_ctx > 0);
+                    if (!hparams.dsv4_v41) {
+                        if (!has_factor) {
+                            throw std::runtime_error("deepseek4: compressed layers need the YaRN key deepseek4.rope.scaling.factor (> 1; 16 in the real model)");
+                        }
+                        if (!has_orig) {
+                            throw std::runtime_error("deepseek4: compressed layers need the YaRN key deepseek4.rope.scaling.original_context_length");
+                        }
+                        if (hparams.rope_scaling_type_train != LLAMA_ROPE_SCALING_TYPE_YARN) {
+                            throw std::runtime_error("deepseek4: deepseek4.rope.scaling.type must be yarn");
+                        }
+                        hparams.rope_freq_scale_train = 1.0f / factor;
+                        hparams.n_ctx_orig_yarn       = orig_ctx;
+                        ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, hparams.yarn_beta_fast);
+                        ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW, hparams.yarn_beta_slow);
+                    } else if (has_factor && has_orig && hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_YARN) {
+                        hparams.rope_freq_scale_train = 1.0f / factor;
+                        hparams.n_ctx_orig_yarn       = orig_ctx;
+                        ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, hparams.yarn_beta_fast, false);
+                        ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW, hparams.yarn_beta_slow, false);
                     }
-                    if (hparams.rope_scaling_type_train != LLAMA_ROPE_SCALING_TYPE_YARN) {
-                        throw std::runtime_error("deepseek4: deepseek4.rope.scaling.type must be yarn");
+                }
+
+                // Engram metadata (V4.1 optional n-gram hash tables)
+                if (hparams.dsv4_v41) {
+                    std::vector<uint32_t> eng_lids;
+                    ml.get_arr(LLM_KV_DSV4_ENGRAM_LAYER_IDS, eng_lids, false);
+                    if (!eng_lids.empty()) {
+                        if (eng_lids.size() > llama_hparams::DSV4_MAX_ENGRAM_LAYERS) {
+                            throw std::runtime_error(format("deepseek4 (v41): engram.layer_ids has %zu entries (max %u)",
+                                eng_lids.size(), llama_hparams::DSV4_MAX_ENGRAM_LAYERS));
+                        }
+                        std::vector<uint32_t> eng_nemb;
+                        ml.get_arr(LLM_KV_DSV4_ENGRAM_NUM_EMBEDDINGS, eng_nemb);
+                        ml.get_key(LLM_KV_DSV4_ENGRAM_MAX_NGRAM_SIZE, hparams.dsv4_engram_max_ngram_size);
+                        ml.get_key(LLM_KV_DSV4_ENGRAM_VOCAB_SIZE,     hparams.dsv4_engram_vocab_size);
+                        ml.get_key(LLM_KV_DSV4_ENGRAM_N_HEADS,        hparams.dsv4_engram_n_heads);
+                        ml.get_key(LLM_KV_DSV4_ENGRAM_HEAD_DIM,       hparams.dsv4_engram_head_dim);
+                        ml.get_key(LLM_KV_DSV4_ENGRAM_PAD_TOKEN_ID,   hparams.dsv4_engram_pad_token_id);
+                        ml.get_key(LLM_KV_DSV4_ENGRAM_COMPRESSED_VOCAB_SIZE, hparams.dsv4_engram_compressed_vocab_size);
+
+                        const size_t n_eng = eng_lids.size();
+                        if (eng_nemb.size() != n_eng ||
+                            hparams.dsv4_engram_max_ngram_size < 2 ||
+                            hparams.dsv4_engram_n_heads == 0 ||
+                            hparams.dsv4_engram_head_dim == 0) {
+                            throw std::runtime_error("deepseek4 (v41): invalid Engram metadata sizes");
+                        }
+                        hparams.dsv4_n_engram_layers = (uint32_t) n_eng;
+                        std::copy(eng_lids.begin(), eng_lids.end(), hparams.dsv4_engram_layer_ids.begin());
+                        std::copy(eng_nemb.begin(), eng_nemb.end(), hparams.dsv4_engram_num_embeddings.begin());
+
+                        auto read_i64_arr = [&](enum llm_kv k, size_t n_expected) -> std::vector<int64_t> {
+                            const std::string key = ml.llm_kv(k);
+                            const int kid = gguf_find_key(ml.meta.get(), key.c_str());
+                            if (kid < 0 || gguf_get_kv_type(ml.meta.get(), kid) != GGUF_TYPE_ARRAY) {
+                                throw std::runtime_error(format("deepseek4 (v41): missing array key %s", key.c_str()));
+                            }
+                            const size_t n = gguf_get_arr_n(ml.meta.get(), kid);
+                            if (n_expected > 0 && n != n_expected) {
+                                throw std::runtime_error(format("deepseek4 (v41): %s has %zu entries, expected %zu", key.c_str(), n, n_expected));
+                            }
+                            std::vector<int64_t> out(n);
+                            const enum gguf_type at = gguf_get_arr_type(ml.meta.get(), kid);
+                            const void * data = gguf_get_arr_data(ml.meta.get(), kid);
+                            if (at == GGUF_TYPE_INT64) {
+                                const int64_t * p = (const int64_t *) data;
+                                for (size_t i = 0; i < n; ++i) out[i] = p[i];
+                            } else if (at == GGUF_TYPE_UINT64) {
+                                const uint64_t * p = (const uint64_t *) data;
+                                for (size_t i = 0; i < n; ++i) out[i] = (int64_t) p[i];
+                            } else if (at == GGUF_TYPE_INT32) {
+                                const int32_t * p = (const int32_t *) data;
+                                for (size_t i = 0; i < n; ++i) out[i] = (int64_t) p[i];
+                            } else if (at == GGUF_TYPE_UINT32) {
+                                const uint32_t * p = (const uint32_t *) data;
+                                for (size_t i = 0; i < n; ++i) out[i] = (int64_t) p[i];
+                            } else {
+                                throw std::runtime_error(format("deepseek4 (v41): %s has unsupported array type %d", key.c_str(), (int) at));
+                            }
+                            return out;
+                        };
+                        const auto tmap64 = read_i64_arr(LLM_KV_DSV4_ENGRAM_TOKEN_MAP, 0);
+                        dsv4_engram.token_map.resize(tmap64.size());
+                        for (size_t i = 0; i < tmap64.size(); ++i) {
+                            dsv4_engram.token_map[i] = (int32_t) tmap64[i];
+                        }
+                        const size_t n_cols = (size_t) (hparams.dsv4_engram_max_ngram_size - 1) * hparams.dsv4_engram_n_heads;
+                        dsv4_engram.primes      = read_i64_arr(LLM_KV_DSV4_ENGRAM_PRIMES,      n_eng * n_cols);
+                        dsv4_engram.offsets     = read_i64_arr(LLM_KV_DSV4_ENGRAM_OFFSETS,     n_eng * n_cols);
+                        dsv4_engram.multipliers = read_i64_arr(LLM_KV_DSV4_ENGRAM_MULTIPLIERS, n_eng * hparams.dsv4_engram_max_ngram_size);
                     }
-                    hparams.rope_freq_scale_train = 1.0f / factor;
-                    hparams.n_ctx_orig_yarn       = orig_ctx;
-                    ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, hparams.yarn_beta_fast);
-                    ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW, hparams.yarn_beta_slow);
                 }
 
                 // mtp / DSpark stage blocks blk.<n_layer + k> are loaded when present (as extra layers past n_layer), never required
@@ -3409,6 +3513,24 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
     ggml_context_ptr mapped_ctx;   // EP: the frozen PLE table (see tp_shard_context::map_frozen); empty otherwise
+    // Post-load sharding records for Tier-2 CSR residuals and EP Super-Expert IDs (populated when TP/EP is active on QTIP/FLUTE linears)
+    struct pending_csr_shard_t {
+        ggml_tensor * ph = nullptr;
+        tp_shard      base_sh;
+        int64_t       d_in_full = 0, d_out_full = 0, n_expert_full = 1;
+        bool          stack = false;
+        bool          is_ep = false;
+        int           ep_rank = 0, ep_n_ranks = 1;
+        bool          ep_interleaved = false;
+    };
+    struct pending_ep_se_remap_t {
+        ggml_tensor * ph = nullptr;
+        int64_t       n_expert_full = 1;
+        int           ep_rank = 0, ep_n_ranks = 1;
+        bool          ep_interleaved = false;
+    };
+    std::vector<pending_csr_shard_t>   pending_csr_shards;
+    std::vector<pending_ep_se_remap_t> pending_ep_se_remaps;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
@@ -3646,6 +3768,85 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             return ml.create_tensor(wctx, tname, dims, 0);
         };
 
+        // Plan a logical base linear [d_in, d_out, (n_expert)] under TP or EP for any rank r.
+        // Returns empty function when TP/EP is not active or n_ranks <= 1.
+        auto make_linear_base_plan = [&](const std::string & base, bool stack, int64_t d_in, int64_t d_out, int64_t n_expert) -> std::function<tp_shard(int)> {
+            if (!ml.tp_active() || ml.tp->n_ranks <= 1) {
+                return {};
+            }
+            tp_tensor_shape base_full{};
+            base_full.ne[0] = d_in;
+            base_full.ne[1] = d_out;
+            base_full.ne[2] = stack ? n_expert : 1;
+            base_full.ne[3] = 1;
+            base_full.type  = GGML_TYPE_F16;
+            const bool   is_ep       = ml.tp->ep;
+            const int    n_ranks     = ml.tp->n_ranks;
+            const bool   interleaved = ml.tp->ep_interleaved;
+            const auto   shares      = ml.tp->effective_shares();
+            const int    n_head      = ml.tp->n_head > 0 ? ml.tp->n_head : 64;
+            const int    n_main      = ml.tp->n_main_layers;
+            const int    n_group     = ml.tp->n_group;
+            const bool   has_q4x     = ml.tp->has_q4x;
+            const auto   q4x_copy    = ml.tp->q4x;
+            return [=](int r) -> tp_shard {
+                if (is_ep) {
+                    return ep_plan_shard(base, base_full, r, n_ranks, interleaved);
+                }
+                return tp_plan_shard(base, base_full, r, shares, GGML_TYPE_F16, n_head, n_main, n_group, has_q4x ? &q4x_copy : nullptr);
+            };
+        };
+
+        // Derive a sub-tensor's per-rank tp_shard from the base linear's tp_shard:
+        //   - When base_sh splits `match_base_dim`, map its [begin, count) onto `sub_dim` scaled by num / den.
+        //   - Otherwise replicate (NONE), or propagate EXCLUDED.
+        auto derive_sub_plan = [&](const std::function<tp_shard(int)> & base_plan,
+                                   int match_base_dim, int sub_dim, int64_t num, int64_t den, int64_t sub_full_dim,
+                                   bool zero_other_ranks_on_dim0 = false) -> std::function<tp_shard(int)> {
+            if (!base_plan) {
+                return {};
+            }
+            return [=](int r) -> tp_shard {
+                const tp_shard bsh = base_plan(r);
+                tp_shard s;
+                if (bsh.kind == tp_split::EXCLUDED) {
+                    s.kind = tp_split::EXCLUDED;
+                    return s;
+                }
+                if (zero_other_ranks_on_dim0 && bsh.kind != tp_split::NONE && bsh.dim == 0) {
+                    s.absent = (r != 0);
+                    return s;
+                }
+                if (bsh.kind == tp_split::NONE || bsh.dim != match_base_dim) {
+                    return s; // NONE (replicated)
+                }
+                GGML_ASSERT((bsh.begin * num) % den == 0 && (bsh.count * num) % den == 0);
+                s.kind     = bsh.kind;
+                s.dim      = sub_dim;
+                s.begin    = (bsh.begin * num) / den;
+                s.count    = (bsh.count * num) / den;
+                s.full_dim = sub_full_dim;
+                for (const auto & sg : bsh.segs) {
+                    GGML_ASSERT((sg.first * num) % den == 0 && (sg.second * num) % den == 0);
+                    s.segs.push_back({ (sg.first * num) / den, (sg.second * num) / den });
+                }
+                return s;
+            };
+        };
+
+        auto replicate_or_exclude_plan = [&](const std::function<tp_shard(int)> & base_plan) -> std::function<tp_shard(int)> {
+            if (!base_plan) {
+                return {};
+            }
+            return [=](int r) -> tp_shard {
+                tp_shard s;
+                if (base_plan(r).kind == tp_split::EXCLUDED) {
+                    s.kind = tp_split::EXCLUDED;
+                }
+                return s;
+            };
+        };
+
         // Optional Tier-2 enhancements shared by LittleBit, Tequila, NextGen, and native 3D MoE linears:
         //   - <base>.lb.bias: KBVQ-MoE channel-wise affine bias correction (F32/F16 [d_out] or [d_out, n_expert])
         //   - <base>.lb.sparse_{row_ptr,col_idx,val}: SpQR / Apple Super-Weights sparse CSR residual
@@ -3659,15 +3860,37 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 int64_t d_out,
                 int64_t n_expert,
                 ggml_context * ctx,
-                llama_littlebit_linear & lb) {
+                llama_littlebit_linear & lb,
+                const std::function<tp_shard(int)> & base_plan = {},
+                bool * needs_csr_shard_out = nullptr,
+                bool * needs_ep_se_remap_out = nullptr) {
+            const tp_shard bsh = base_plan ? base_plan(ml.tp->rank) : tp_shard{};
+            const bool     is_ep = base_plan && ml.tp_active() && ml.tp->ep;
             if (ml.get_tensor_meta((base + ".lb.bias").c_str())) {
-                if (stack) {
-                    lb.bias = ml.create_tensor(ctx, base + ".lb.bias", { d_out, n_expert }, 0);
-                } else {
-                    lb.bias = ml.create_tensor(ctx, base + ".lb.bias", { d_out }, 0);
+                // Under TP dim-1 (gate/up): bias [d_out, (n_expert)] splits dim 0 (d_out).
+                // Under TP dim-0 (down): bias is added once after partial sum -> absent on workers (only rank 0 applies it).
+                // Under EP dim-2 (n_expert): bias [d_out, n_expert] splits dim 1 (n_expert).
+                std::function<tp_shard(int)> bias_plan;
+                if (base_plan) {
+                    if (is_ep && stack) {
+                        bias_plan = derive_sub_plan(base_plan, 2, 1, 1, 1, n_expert);
+                    } else {
+                        bias_plan = derive_sub_plan(base_plan, 1, 0, 1, 1, d_out, /*zero_other_ranks_on_dim0=*/true);
+                    }
                 }
-                if (lb.bias->type != GGML_TYPE_F32 && lb.bias->type != GGML_TYPE_F16) {
-                    throw std::runtime_error(format("littlebit: '%s.lb.bias' must be F32 or F16", base.c_str()));
+                if (stack) {
+                    lb.bias = ml.create_tensor_with_plan(ctx, base + ".lb.bias", { d_out, n_expert }, 0, bias_plan);
+                } else {
+                    lb.bias = ml.create_tensor_with_plan(ctx, base + ".lb.bias", { d_out }, 0, bias_plan);
+                }
+                if (lb.bias) {
+                    if (lb.bias->type != GGML_TYPE_F32 && lb.bias->type != GGML_TYPE_F16) {
+                        throw std::runtime_error(format("littlebit: '%s.lb.bias' must be F32 or F16", base.c_str()));
+                    }
+                    // On TP dim-0 workers, bias is absent (1-row stub): detach so graph skips adding bias on workers
+                    if (base_plan && !is_ep && bsh.kind != tp_split::NONE && bsh.dim == 0 && ml.tp->rank != 0) {
+                        lb.bias = nullptr;
+                    }
                 }
             }
             if (const ggml_tensor * rp_meta = ml.get_tensor_meta((base + ".lb.sparse_row_ptr").c_str())) {
@@ -3685,12 +3908,18 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     throw std::runtime_error(format("littlebit: '%s.lb.sparse_row_ptr' length %lld != expected %lld",
                             base.c_str(), (long long) rp_meta->ne[0], (long long) expected_rp));
                 }
-                lb.sparse_row_ptr = ml.create_tensor(ctx, base + ".lb.sparse_row_ptr", { expected_rp }, 0);
-                lb.sparse_col_idx = ml.create_tensor(ctx, base + ".lb.sparse_col_idx", { ci_meta->ne[0] }, 0);
-                lb.sparse_val     = ml.create_tensor(ctx, base + ".lb.sparse_val",     { vl_meta->ne[0] }, 0);
-                if (lb.sparse_row_ptr->type != GGML_TYPE_I32 || lb.sparse_col_idx->type != GGML_TYPE_I32 ||
-                    (lb.sparse_val->type != GGML_TYPE_F16 && lb.sparse_val->type != GGML_TYPE_F32)) {
-                    throw std::runtime_error(format("littlebit: '%s' sparse CSR tensors have wrong types (want I32/I32/F16|F32)", base.c_str()));
+                auto rep_plan = replicate_or_exclude_plan(base_plan);
+                lb.sparse_row_ptr = ml.create_tensor_with_plan(ctx, base + ".lb.sparse_row_ptr", { expected_rp },   0, rep_plan);
+                lb.sparse_col_idx = ml.create_tensor_with_plan(ctx, base + ".lb.sparse_col_idx", { ci_meta->ne[0] }, 0, rep_plan);
+                lb.sparse_val     = ml.create_tensor_with_plan(ctx, base + ".lb.sparse_val",     { vl_meta->ne[0] }, 0, rep_plan);
+                if (lb.sparse_row_ptr) {
+                    if (lb.sparse_row_ptr->type != GGML_TYPE_I32 || lb.sparse_col_idx->type != GGML_TYPE_I32 ||
+                        (lb.sparse_val->type != GGML_TYPE_F16 && lb.sparse_val->type != GGML_TYPE_F32)) {
+                        throw std::runtime_error(format("littlebit: '%s' sparse CSR tensors have wrong types (want I32/I32/F16|F32)", base.c_str()));
+                    }
+                    if (base_plan && bsh.kind != tp_split::NONE && bsh.kind != tp_split::EXCLUDED && needs_csr_shard_out) {
+                        *needs_csr_shard_out = true;
+                    }
                 }
             }
             if (stack) {
@@ -3704,8 +3933,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         throw std::runtime_error(format("littlebit: '%s.se_ids' has invalid count %lld (n_expert=%lld)",
                                 base.c_str(), (long long) n_se, (long long) n_expert));
                     }
-                    lb.se_ids = ml.create_tensor(ctx, base + ".se_ids", { n_se }, 0);
-                    if (lb.se_ids->type != GGML_TYPE_I32) {
+                    auto rep_plan = replicate_or_exclude_plan(base_plan);
+                    lb.se_ids = ml.create_tensor_with_plan(ctx, base + ".se_ids", { n_se }, 0, rep_plan);
+                    if (lb.se_ids && lb.se_ids->type != GGML_TYPE_I32) {
                         throw std::runtime_error(format("littlebit: '%s.se_ids' must be I32", base.c_str()));
                     }
                     buft_list_t * se_buft_list = layer_buft_list(tn);
@@ -3722,7 +3952,22 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         se_buft = ggml_backend_dev_buffer_type(cpu_dev);
                     }
                     ggml_context * se_ctx = ctx_for_buft(se_buft);
-                    lb.se_weights = ml.create_tensor(se_ctx, base + ".se_weights", { d_in, d_out, n_se }, 0);
+                    // Under TP: se_weights [d_in, d_out, n_se] shards on dim 0 (down) or dim 1 (gate/up) identically to base.
+                    // Under EP: load replicated and compact to owned super-experts post-load.
+                    std::function<tp_shard(int)> se_w_plan;
+                    if (base_plan) {
+                        if (is_ep) {
+                            se_w_plan = rep_plan;
+                        } else if (bsh.kind != tp_split::NONE && bsh.kind != tp_split::EXCLUDED && (bsh.dim == 0 || bsh.dim == 1)) {
+                            se_w_plan = derive_sub_plan(base_plan, bsh.dim, bsh.dim, 1, 1, bsh.dim == 0 ? d_in : d_out);
+                        } else {
+                            se_w_plan = rep_plan;
+                        }
+                    }
+                    lb.se_weights = ml.create_tensor_with_plan(se_ctx, base + ".se_weights", { d_in, d_out, n_se }, 0, se_w_plan);
+                    if (lb.se_ids && lb.se_weights && is_ep && needs_ep_se_remap_out) {
+                        *needs_ep_se_remap_out = true;
+                    }
                 }
 
                 // Optional 3D/4D Cross-Expert & Cross-Layer Tucker Shared-Subspace Overlay:
@@ -3733,6 +3978,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 ggml_tensor * ue_meta   = ml.get_tensor_meta((base + ".tucker.u_e").c_str());
                 ggml_tensor * core_meta = tucker_resolve_meta(tn, base, "core", core_name, core_shared);
                 if (core_meta) {
+                    if (base_plan && ml.tp_active() && ml.tp->n_ranks > 1) {
+                        const tp_shard bsh = base_plan(ml.tp->rank);
+                        if (bsh.kind != tp_split::NONE && bsh.kind != tp_split::EXCLUDED) {
+                            throw std::runtime_error(format("tucker: '%s' does not yet support active TP/EP sharding", base.c_str()));
+                        }
+                    }
                     ggml_tensor * u_in_meta  = tucker_resolve_meta(tn, base, "u_in",  u_in_name,  u_in_shared);
                     ggml_tensor * u_out_meta = tucker_resolve_meta(tn, base, "u_out", u_out_name, u_out_shared);
                     if (!u_in_meta || !u_out_meta) {
@@ -3788,6 +4039,45 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     }
                 } else if (ue_meta) {
                     throw std::runtime_error(format("tucker: '%s.tucker.u_e' found without matching core tensor", base.c_str()));
+                }
+            }
+            if (const ggml_tensor * pl_meta = ml.get_tensor_meta((base + ".fq.pl").c_str())) {
+                if (base_plan && ml.tp_active() && ml.tp->n_ranks > 1 && !ml.tp->ep) {
+                    const tp_shard bsh = base_plan(ml.tp->rank);
+                    if (bsh.kind != tp_split::NONE && bsh.kind != tp_split::EXCLUDED && bsh.dim == 0) {
+                        throw std::runtime_error(format("flatquant: '%s' cannot be combined with TP dim-0 (input) sharding", base.c_str()));
+                    }
+                }
+                const ggml_tensor * pr_meta = ml.get_tensor_meta((base + ".fq.pr").c_str());
+                if (!pr_meta) {
+                    throw std::runtime_error(format("flatquant: '%s.fq.pl' requires '%s.fq.pr'", base.c_str(), base.c_str()));
+                }
+                const int64_t d_l = pl_meta->ne[0];
+                const int64_t d_r = pr_meta->ne[0];
+                if (d_l <= 0 || d_r <= 0 || pl_meta->ne[1] != d_l || pr_meta->ne[1] != d_r || d_l * d_r != d_in) {
+                    throw std::runtime_error(format("flatquant: '%s' invalid Kronecker factors (%lldx%lld, %lldx%lld) for d_in=%lld",
+                            base.c_str(), (long long) pl_meta->ne[0], (long long) pl_meta->ne[1],
+                            (long long) pr_meta->ne[0], (long long) pr_meta->ne[1], (long long) d_in));
+                }
+                const auto fq_plan = replicate_or_exclude_plan(base_plan);
+                lb.flatquant.pl = ml.create_tensor_with_plan(ctx, base + ".fq.pl", { d_l, d_l }, 0, fq_plan);
+                lb.flatquant.pr = ml.create_tensor_with_plan(ctx, base + ".fq.pr", { d_r, d_r }, 0, fq_plan);
+                if (lb.flatquant.pl && lb.flatquant.pr) {
+                    if (lb.flatquant.pl->type != GGML_TYPE_F32 || lb.flatquant.pr->type != GGML_TYPE_F32) {
+                        throw std::runtime_error(format("flatquant: '%s.fq.pl' and '.fq.pr' must be F32", base.c_str()));
+                    }
+                    if (ml.get_tensor_meta((base + ".ost.scale").c_str())) {
+                        lb.flatquant.ost_scale = ml.create_tensor_with_plan(ctx, base + ".ost.scale", { d_in }, 0, fq_plan);
+                        if (lb.flatquant.ost_scale && lb.flatquant.ost_scale->type != GGML_TYPE_F32) {
+                            throw std::runtime_error(format("flatquant: '%s.ost.scale' must be F32", base.c_str()));
+                        }
+                    }
+                    if (ml.get_tensor_meta((base + ".ost.pre_scale").c_str())) {
+                        lb.flatquant.ost_pre_scale = ml.create_tensor_with_plan(ctx, base + ".ost.pre_scale", { d_in }, 0, fq_plan);
+                        if (lb.flatquant.ost_pre_scale && lb.flatquant.ost_pre_scale->type != GGML_TYPE_F32) {
+                            throw std::runtime_error(format("flatquant: '%s.ost.pre_scale' must be F32", base.c_str()));
+                        }
+                    }
                 }
             }
         };
@@ -4004,7 +4294,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                                         const std::string & meta_prefix,
                                         bool stack, int64_t d_in, int64_t d_out, int64_t n_expert,
                                         ggml_context * ctx,
-                                        ggml_tensor *& l1_out, ggml_tensor *& l2_out, int32_t & rank_out) {
+                                        ggml_tensor *& l1_out, ggml_tensor *& l2_out, int32_t & rank_out,
+                                        const std::function<tp_shard(int)> & base_plan = {}) {
             ggml_tensor * l1_meta = ml.get_tensor_meta((base + ".svdq.l1").c_str());
             ggml_tensor * l2_meta = ml.get_tensor_meta((base + ".svdq.l2").c_str());
             const int64_t meta_rank = read_gguf_int_opt(meta_prefix + "." + base + ".rank", -1);
@@ -4031,17 +4322,31 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 throw std::runtime_error(format("%s: '%s' metadata rank=%lld != svdq.l1 ne[0]=%lld",
                         meta_prefix.c_str(), base.c_str(), (long long) meta_rank, (long long) r));
             }
-            if (stack) {
-                l1_out = ml.create_tensor(ctx, base + ".svdq.l1", { r, d_out, n_expert }, 0);
-                l2_out = ml.create_tensor(ctx, base + ".svdq.l2", { d_in, r, n_expert }, 0);
-            } else {
-                l1_out = ml.create_tensor(ctx, base + ".svdq.l1", { r, d_out }, 0);
-                l2_out = ml.create_tensor(ctx, base + ".svdq.l2", { d_in, r }, 0);
+            // TP dim-1: l1 [r, d_out, (E)] splits dim 1, l2 [d_in, r, (E)] replicated.
+            // TP dim-0: l1 replicated, l2 splits dim 0.
+            // EP dim-2: both split dim 2.
+            std::function<tp_shard(int)> l1_plan, l2_plan;
+            if (base_plan) {
+                const bool is_ep = ml.tp_active() && ml.tp->ep;
+                if (is_ep && stack) {
+                    l1_plan = derive_sub_plan(base_plan, 2, 2, 1, 1, n_expert);
+                    l2_plan = derive_sub_plan(base_plan, 2, 2, 1, 1, n_expert);
+                } else {
+                    l1_plan = derive_sub_plan(base_plan, 1, 1, 1, 1, d_out);
+                    l2_plan = derive_sub_plan(base_plan, 0, 0, 1, 1, d_in);
+                }
             }
-            if (l1_out->type != GGML_TYPE_F16 || l2_out->type != GGML_TYPE_F16) {
+            if (stack) {
+                l1_out = ml.create_tensor_with_plan(ctx, base + ".svdq.l1", { r, d_out, n_expert }, 0, l1_plan);
+                l2_out = ml.create_tensor_with_plan(ctx, base + ".svdq.l2", { d_in, r, n_expert }, 0, l2_plan);
+            } else {
+                l1_out = ml.create_tensor_with_plan(ctx, base + ".svdq.l1", { r, d_out }, 0, l1_plan);
+                l2_out = ml.create_tensor_with_plan(ctx, base + ".svdq.l2", { d_in, r }, 0, l2_plan);
+            }
+            if (l1_out && (l1_out->type != GGML_TYPE_F16 || l2_out->type != GGML_TYPE_F16)) {
                 throw std::runtime_error(format("%s: '%s.svdq.l1/.l2' must be F16", meta_prefix.c_str(), base.c_str()));
             }
-            rank_out = (int32_t) r;
+            rank_out = l1_out ? (int32_t) r : 0;
         };
 
         auto register_littlebit_placeholder = [&](const std::string & base, bool stack,
@@ -4267,30 +4572,78 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         base.c_str(), (long long) gs_val, (long long) d_in));
             }
 
+            const auto base_plan = make_linear_base_plan(base, stack, d_in, d_out, n_expert);
+            const tp_shard bsh   = base_plan ? base_plan(ml.tp->rank) : tp_shard{};
+            if (base_plan && bsh.kind != tp_split::NONE && bsh.kind != tp_split::EXCLUDED && bsh.dim == 0) {
+                for (int r = 0; r < ml.tp->n_ranks; ++r) {
+                    const tp_shard rsh = base_plan(r);
+                    if (rsh.begin % gs_val != 0 || rsh.count % gs_val != 0 ||
+                        rsh.begin % vals_per_byte != 0 || rsh.count % vals_per_byte != 0) {
+                        throw std::runtime_error(format("flute: TP dim-0 shard of '%s' rank %d [%lld, +%lld) is not aligned to group_size=%lld",
+                                base.c_str(), r, (long long) rsh.begin, (long long) rsh.count, (long long) gs_val));
+                    }
+                }
+            }
+
             ggml_backend_buffer_type_t buft = littlebit_buft(tn, s_meta);
             ggml_context * ctx = ctx_for_buft(buft);
 
             llama_littlebit_linear lb;
             auto & fl = lb.flute;
-            fl.bits       = (int32_t) bits_val;
-            fl.group_size = (int32_t) gs_val;
-            fl.d_in       = d_in;
             const int64_t k_bytes  = d_in / vals_per_byte;
             const int64_t n_groups = d_in / gs_val;
-            if (stack) {
-                fl.packed = ml.create_tensor(ctx, base + ".flute.packed", { k_bytes,  d_out, n_expert }, 0);
-                fl.scales = ml.create_tensor(ctx, base + ".flute.scales", { n_groups, d_out, n_expert }, 0);
-            } else {
-                fl.packed = ml.create_tensor(ctx, base + ".flute.packed", { k_bytes,  d_out }, 0);
-                fl.scales = ml.create_tensor(ctx, base + ".flute.scales", { n_groups, d_out }, 0);
+            std::function<tp_shard(int)> p_plan, s_plan, lut_plan;
+            if (base_plan) {
+                if (bsh.kind == tp_split::EXCLUDED) {
+                    p_plan = s_plan = lut_plan = replicate_or_exclude_plan(base_plan);
+                } else if (bsh.kind != tp_split::NONE && bsh.dim == 0) {
+                    p_plan   = derive_sub_plan(base_plan, 0, 0, 1, vals_per_byte, k_bytes);
+                    s_plan   = derive_sub_plan(base_plan, 0, 0, 1, gs_val,        n_groups);
+                    lut_plan = replicate_or_exclude_plan(base_plan);
+                } else if (bsh.kind != tp_split::NONE && bsh.dim == 1) {
+                    p_plan   = derive_sub_plan(base_plan, 1, 1, 1, 1, d_out);
+                    s_plan   = derive_sub_plan(base_plan, 1, 1, 1, 1, d_out);
+                    lut_plan = replicate_or_exclude_plan(base_plan);
+                } else if (bsh.kind != tp_split::NONE && bsh.dim == 2 && stack) {
+                    p_plan   = derive_sub_plan(base_plan, 2, 2, 1, 1, n_expert);
+                    s_plan   = derive_sub_plan(base_plan, 2, 2, 1, 1, n_expert);
+                    lut_plan = replicate_or_exclude_plan(base_plan);
+                } else {
+                    p_plan = s_plan = lut_plan = replicate_or_exclude_plan(base_plan);
+                }
             }
-            fl.vec_lut = ml.create_tensor(ctx, base + ".flute.vec_lut", { 256 * vals_per_byte }, 0);
+            if (stack) {
+                fl.packed = ml.create_tensor_with_plan(ctx, base + ".flute.packed", { k_bytes,  d_out, n_expert }, 0, p_plan);
+                fl.scales = ml.create_tensor_with_plan(ctx, base + ".flute.scales", { n_groups, d_out, n_expert }, 0, s_plan);
+            } else {
+                fl.packed = ml.create_tensor_with_plan(ctx, base + ".flute.packed", { k_bytes,  d_out }, 0, p_plan);
+                fl.scales = ml.create_tensor_with_plan(ctx, base + ".flute.scales", { n_groups, d_out }, 0, s_plan);
+            }
+            fl.vec_lut = ml.create_tensor_with_plan(ctx, base + ".flute.vec_lut", { 256 * vals_per_byte }, 0, lut_plan);
+
+            bool needs_csr = false, needs_ep_se = false;
+            load_svdquant_branch(base, "flute", stack, d_in, d_out, n_expert, ctx, fl.l1, fl.l2, fl.rank, base_plan);
+            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb, base_plan, &needs_csr, &needs_ep_se);
+            if (bsh.kind == tp_split::EXCLUDED) {
+                return nullptr;
+            }
             if (fl.packed->type != GGML_TYPE_I8 || fl.scales->type != GGML_TYPE_F16 || fl.vec_lut->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("flute: '%s' tensors have wrong types (want I8 packed, F16 scales, F32 vec_lut)", base.c_str()));
             }
-            load_svdquant_branch(base, "flute", stack, d_in, d_out, n_expert, ctx, fl.l1, fl.l2, fl.rank);
-            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb);
-            return register_littlebit_placeholder(base, stack, d_in, d_out, n_expert, lb);
+            const int64_t d_in_loc     = fl.packed->ne[0] * vals_per_byte;
+            const int64_t d_out_loc    = fl.packed->ne[1];
+            const int64_t n_expert_loc = stack ? fl.packed->ne[2] : 1;
+            fl.bits       = (int32_t) bits_val;
+            fl.group_size = (int32_t) gs_val;
+            fl.d_in       = d_in_loc;
+            ggml_tensor * ph = register_littlebit_placeholder(base, stack, d_in_loc, d_out_loc, n_expert_loc, lb);
+            if (needs_csr) {
+                pending_csr_shards.push_back({ ph, bsh, d_in, d_out, n_expert, stack, ml.tp->ep, ml.tp->rank, ml.tp->n_ranks, ml.tp->ep_interleaved });
+            }
+            if (needs_ep_se) {
+                pending_ep_se_remaps.push_back({ ph, n_expert, ml.tp->rank, ml.tp->n_ranks, ml.tp->ep_interleaved });
+            }
+            return ph;
         };
 
         // QTIP Viterbi bitshift trellis VQ linear / MoE stack: "<name>.qtip.{packed,scales,init_states,codebook}"
@@ -4335,34 +4688,81 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         base.c_str(), (long long) gs_val, (long long) d_in));
             }
 
+            const auto base_plan = make_linear_base_plan(base, stack, d_in, d_out, n_expert);
+            const tp_shard bsh   = base_plan ? base_plan(ml.tp->rank) : tp_shard{};
+            if (base_plan && bsh.kind != tp_split::NONE && bsh.kind != tp_split::EXCLUDED && bsh.dim == 0) {
+                for (int r = 0; r < ml.tp->n_ranks; ++r) {
+                    const tp_shard rsh = base_plan(r);
+                    if (rsh.begin % gs_val != 0 || rsh.count % gs_val != 0 ||
+                        (rsh.begin * R_val) % 8 != 0 || (rsh.count * R_val) % 8 != 0) {
+                        throw std::runtime_error(format("qtip: TP dim-0 shard of '%s' rank %d [%lld, +%lld) is not aligned to group_size=%lld (R=%lld)",
+                                base.c_str(), r, (long long) rsh.begin, (long long) rsh.count, (long long) gs_val, (long long) R_val));
+                    }
+                }
+            }
+
             ggml_backend_buffer_type_t buft = littlebit_buft(tn, s_meta);
             ggml_context * ctx = ctx_for_buft(buft);
 
             llama_littlebit_linear lb;
             auto & qt = lb.qtip;
-            qt.d_in       = d_in;
-            qt.L          = (int32_t) L_val;
-            qt.R          = (int32_t) R_val;
-            qt.group_size = (int32_t) gs_val;
             const int64_t row_bytes = (d_in * R_val + 7) / 8;
             const int64_t n_groups  = d_in / gs_val;
             const int64_t cb_size   = (int64_t) 1 << L_val;
-            if (stack) {
-                qt.packed_bits = ml.create_tensor(ctx, base + ".qtip.packed",      { row_bytes, d_out, n_expert }, 0);
-                qt.scales      = ml.create_tensor(ctx, base + ".qtip.scales",      { n_groups,  d_out, n_expert }, 0);
-                qt.init_states = ml.create_tensor(ctx, base + ".qtip.init_states", { n_groups,  d_out, n_expert }, 0);
-            } else {
-                qt.packed_bits = ml.create_tensor(ctx, base + ".qtip.packed",      { row_bytes, d_out }, 0);
-                qt.scales      = ml.create_tensor(ctx, base + ".qtip.scales",      { n_groups,  d_out }, 0);
-                qt.init_states = ml.create_tensor(ctx, base + ".qtip.init_states", { n_groups,  d_out }, 0);
+            std::function<tp_shard(int)> p_plan, s_plan, cb_plan;
+            if (base_plan) {
+                if (bsh.kind == tp_split::EXCLUDED) {
+                    p_plan = s_plan = cb_plan = replicate_or_exclude_plan(base_plan);
+                } else if (bsh.kind != tp_split::NONE && bsh.dim == 0) {
+                    p_plan  = derive_sub_plan(base_plan, 0, 0, R_val, 8,      row_bytes);
+                    s_plan  = derive_sub_plan(base_plan, 0, 0, 1,     gs_val, n_groups);
+                    cb_plan = replicate_or_exclude_plan(base_plan);
+                } else if (bsh.kind != tp_split::NONE && bsh.dim == 1) {
+                    p_plan  = derive_sub_plan(base_plan, 1, 1, 1, 1, d_out);
+                    s_plan  = derive_sub_plan(base_plan, 1, 1, 1, 1, d_out);
+                    cb_plan = replicate_or_exclude_plan(base_plan);
+                } else if (bsh.kind != tp_split::NONE && bsh.dim == 2 && stack) {
+                    p_plan  = derive_sub_plan(base_plan, 2, 2, 1, 1, n_expert);
+                    s_plan  = derive_sub_plan(base_plan, 2, 2, 1, 1, n_expert);
+                    cb_plan = replicate_or_exclude_plan(base_plan);
+                } else {
+                    p_plan = s_plan = cb_plan = replicate_or_exclude_plan(base_plan);
+                }
             }
-            qt.codebook = ml.create_tensor(ctx, base + ".qtip.codebook", { cb_size }, 0);
+            if (stack) {
+                qt.packed_bits = ml.create_tensor_with_plan(ctx, base + ".qtip.packed",      { row_bytes, d_out, n_expert }, 0, p_plan);
+                qt.scales      = ml.create_tensor_with_plan(ctx, base + ".qtip.scales",      { n_groups,  d_out, n_expert }, 0, s_plan);
+                qt.init_states = ml.create_tensor_with_plan(ctx, base + ".qtip.init_states", { n_groups,  d_out, n_expert }, 0, s_plan);
+            } else {
+                qt.packed_bits = ml.create_tensor_with_plan(ctx, base + ".qtip.packed",      { row_bytes, d_out }, 0, p_plan);
+                qt.scales      = ml.create_tensor_with_plan(ctx, base + ".qtip.scales",      { n_groups,  d_out }, 0, s_plan);
+                qt.init_states = ml.create_tensor_with_plan(ctx, base + ".qtip.init_states", { n_groups,  d_out }, 0, s_plan);
+            }
+            qt.codebook = ml.create_tensor_with_plan(ctx, base + ".qtip.codebook", { cb_size }, 0, cb_plan);
+            bool needs_csr = false, needs_ep_se = false;
+            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb, base_plan, &needs_csr, &needs_ep_se);
+            if (bsh.kind == tp_split::EXCLUDED) {
+                return nullptr;
+            }
             if (qt.packed_bits->type != GGML_TYPE_I8 || qt.scales->type != GGML_TYPE_F16 ||
                 qt.init_states->type != GGML_TYPE_I16 || qt.codebook->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("qtip: '%s' tensors have wrong types (want I8 packed, F16 scales, I16 init_states, F32 codebook)", base.c_str()));
             }
-            load_tier2_enhancements(tn, base, stack, d_in, d_out, n_expert, ctx, lb);
-            return register_littlebit_placeholder(base, stack, d_in, d_out, n_expert, lb);
+            const int64_t d_in_loc     = qt.scales->ne[0] * gs_val;
+            const int64_t d_out_loc    = qt.packed_bits->ne[1];
+            const int64_t n_expert_loc = stack ? qt.packed_bits->ne[2] : 1;
+            qt.d_in       = d_in_loc;
+            qt.L          = (int32_t) L_val;
+            qt.R          = (int32_t) R_val;
+            qt.group_size = (int32_t) gs_val;
+            ggml_tensor * ph = register_littlebit_placeholder(base, stack, d_in_loc, d_out_loc, n_expert_loc, lb);
+            if (needs_csr) {
+                pending_csr_shards.push_back({ ph, bsh, d_in, d_out, n_expert, stack, ml.tp->ep, ml.tp->rank, ml.tp->n_ranks, ml.tp->ep_interleaved });
+            }
+            if (needs_ep_se) {
+                pending_ep_se_remaps.push_back({ ph, n_expert, ml.tp->rank, ml.tp->n_ranks, ml.tp->ep_interleaved });
+            }
+            return ph;
         };
 
         // Standalone 3D/4D Cross-Expert & Cross-Layer Tucker MoE linear (used when no base quantized residual
@@ -4392,6 +4792,61 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             if (!lb.tucker.is_active()) {
                 return nullptr;
             }
+            return register_littlebit_placeholder(base, /*stack=*/true, d_in, d_out, n_expert, lb);
+        };
+
+        // TD-MoE 3D Cross-Expert Tucker Decomposition: "<name>.tdmoe.{v,core,u}"
+        auto create_tdmoe_linear = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) -> ggml_tensor * {
+            const std::string base = tn.str();
+            ggml_tensor * c_meta = ml.get_tensor_meta((base + ".tdmoe.core").c_str());
+            if (!c_meta) {
+                return nullptr;
+            }
+            if (ne.size() != 3) {
+                throw std::runtime_error(format("tdmoe: '%s' requires a 3D expert stack", base.c_str()));
+            }
+            if (ml.tp_active() && ml.tp->n_ranks > 1) {
+                throw std::runtime_error(format("tdmoe: '%s' does not yet support multi-rank TP/EP sharding", base.c_str()));
+            }
+            const int64_t d_in     = *ne.begin();
+            const int64_t d_out    = *(ne.begin() + 1);
+            const int64_t n_expert = *(ne.begin() + 2);
+            ggml_tensor * v_meta = ml.get_tensor_meta((base + ".tdmoe.v").c_str());
+            ggml_tensor * u_meta = ml.get_tensor_meta((base + ".tdmoe.u").c_str());
+            if (!v_meta || !u_meta) {
+                throw std::runtime_error(format("tdmoe: '%s.tdmoe.core' requires '.tdmoe.v' and '.tdmoe.u'", base.c_str()));
+            }
+            const int64_t r_in  = c_meta->ne[0];
+            const int64_t r_out = c_meta->ne[1];
+            if (r_in <= 0 || r_out <= 0 || c_meta->ne[2] != n_expert ||
+                v_meta->ne[0] != d_in || v_meta->ne[1] != r_in || v_meta->ne[2] != 1 ||
+                u_meta->ne[0] != r_out || u_meta->ne[1] != d_out || u_meta->ne[2] != 1) {
+                throw std::runtime_error(format("tdmoe: '%s' shape mismatch (d_in=%lld d_out=%lld E=%lld, r_in=%lld r_out=%lld)",
+                        base.c_str(), (long long) d_in, (long long) d_out, (long long) n_expert,
+                        (long long) r_in, (long long) r_out));
+            }
+            buft_list_t * bl = layer_buft_list(tn);
+            auto pick_buft = [&](ggml_tensor * meta, ggml_op op) -> ggml_context * {
+                ggml_backend_buffer_type_t bt = select_weight_buft(hparams, meta, op, *bl);
+                if (!bt) {
+                    throw std::runtime_error(format("tdmoe: no compatible buffer type for '%s'", meta->name));
+                }
+                auto * dev = ggml_backend_buft_get_device(bt);
+                if (ml.use_mmap && dev && bt == ggml_backend_dev_host_buffer_type(dev)) {
+                    auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                    if (!cpu_dev) {
+                        throw std::runtime_error("no CPU backend found");
+                    }
+                    bt = ggml_backend_dev_buffer_type(cpu_dev);
+                }
+                return ctx_for_buft(bt);
+            };
+            llama_littlebit_linear lb{};
+            lb.tdmoe.v    = ml.create_tensor(pick_buft(v_meta, GGML_OP_MUL_MAT),    base + ".tdmoe.v",    { d_in,  r_in            }, 0);
+            lb.tdmoe.core = ml.create_tensor(pick_buft(c_meta, GGML_OP_MUL_MAT_ID), base + ".tdmoe.core", { r_in,  r_out, n_expert }, 0);
+            lb.tdmoe.u    = ml.create_tensor(pick_buft(u_meta, GGML_OP_MUL_MAT),    base + ".tdmoe.u",    { r_out, d_out           }, 0);
+            ggml_backend_buffer_type_t aux_buft = littlebit_buft(tn, v_meta);
+            load_tier2_enhancements(tn, base, /*stack=*/true, d_in, d_out, n_expert, ctx_for_buft(aux_buft), lb);
             return register_littlebit_placeholder(base, /*stack=*/true, d_in, d_out, n_expert, lb);
         };
 
@@ -4434,6 +4889,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 }
                 // Standalone 3D/4D Cross-Expert / Cross-Layer Tucker MoE: "<name>.tucker.*" / "tucker_group.{g}.*"
                 if (ggml_tensor * ph = create_tucker_linear(tn, ne)) {
+                    return ph;
+                }
+                // TD-MoE 3D Cross-Expert Tucker decomposition: "<name>.tdmoe.*"
+                if (ggml_tensor * ph = create_tdmoe_linear(tn, ne)) {
                     return ph;
                 }
                 if (flags & TENSOR_NOT_REQUIRED) {
@@ -4595,31 +5054,35 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             if (created && zero3_dev_of) {
                 zero3_dev[created] = zero3_dev_of;
             }
-            // Optional Tier-2 overlays (.se_ids/.se_weights, .lb.bias, .lb.sparse_*, .tucker.*) on standard native
-            // GGML quantized/dense 3D MoE expert tensors (e.g. Q4_K blk.{L}.ffn_{gate,up,down}_exps.weight).
-            if (created && ne.size() == 3 && littlebit.find(created) == littlebit.end()) {
+            // Optional Tier-2 overlays (.se_ids/.se_weights, .lb.bias, .lb.sparse_*, .tucker.*, .fq.pl/.fq.pr) on standard native
+            // GGML quantized/dense 2D or 3D tensors (e.g. Q4_K blk.{L}.ffn_{gate,up,down}_exps.weight).
+            if (created && (ne.size() == 2 || ne.size() == 3) && littlebit.find(created) == littlebit.end()) {
+                const bool stack = (ne.size() == 3);
                 const std::string base = tn.str();
-                ggml_tensor * t2_meta = ml.get_tensor_meta((base + ".se_ids").c_str());
+                ggml_tensor * t2_meta = stack ? ml.get_tensor_meta((base + ".se_ids").c_str()) : nullptr;
                 if (!t2_meta) {
                     t2_meta = ml.get_tensor_meta((base + ".lb.bias").c_str());
                 }
                 if (!t2_meta) {
                     t2_meta = ml.get_tensor_meta((base + ".lb.sparse_row_ptr").c_str());
                 }
-                if (!t2_meta) {
+                if (!t2_meta && stack) {
                     std::string core_name;
                     bool core_shared = false;
                     t2_meta = tucker_resolve_meta(tn, base, "core", core_name, core_shared);
                 }
-                if (!t2_meta) {
+                if (!t2_meta && stack) {
                     t2_meta = ml.get_tensor_meta((base + ".tucker.u_e").c_str());
+                }
+                if (!t2_meta) {
+                    t2_meta = ml.get_tensor_meta((base + ".fq.pl").c_str());
                 }
                 if (t2_meta) {
                     ggml_backend_buffer_type_t t2_buft = littlebit_buft(tn, t2_meta);
                     ggml_context * t2_ctx = ctx_for_buft(t2_buft);
                     llama_littlebit_linear lb{};
                     lb.dense_weight = created;
-                    load_tier2_enhancements(tn, base, /*stack=*/true, created->ne[0], created->ne[1], created->ne[2], t2_ctx, lb);
+                    load_tier2_enhancements(tn, base, stack, created->ne[0], created->ne[1], stack ? created->ne[2] : 1, t2_ctx, lb);
                     littlebit.emplace(created, lb);
                 }
             }
@@ -9818,11 +10281,13 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     const int64_t n_ff_exp = hparams.n_ff_exp;
                     const int64_t n_ff_shexp = n_ff_exp * std::max<uint32_t>(hparams.n_expert_shared, 1);
 
-                    // final head mHC mix
+                    // final head mHC mix (V4.0 only; V4.1 uses pipelined mHC pre_mix and has no hc_head_*)
                     if (!dspark_only) {
-                        dsv4_hc_head_fn    = create_tensor(tn(LLM_TENSOR_DSV4_HC_HEAD_FN,    "weight"), {hc_mult * n_embd, hc_mult}, 0);
-                        dsv4_hc_head_base  = create_tensor(tn(LLM_TENSOR_DSV4_HC_HEAD_BASE,  "weight"), {hc_mult}, 0);
-                        dsv4_hc_head_scale = create_tensor(tn(LLM_TENSOR_DSV4_HC_HEAD_SCALE, "weight"), {1}, 0);
+                        if (!hparams.dsv4_v41) {
+                            dsv4_hc_head_fn    = create_tensor(tn(LLM_TENSOR_DSV4_HC_HEAD_FN,    "weight"), {hc_mult * n_embd, hc_mult}, 0);
+                            dsv4_hc_head_base  = create_tensor(tn(LLM_TENSOR_DSV4_HC_HEAD_BASE,  "weight"), {hc_mult}, 0);
+                            dsv4_hc_head_scale = create_tensor(tn(LLM_TENSOR_DSV4_HC_HEAD_SCALE, "weight"), {1}, 0);
+                        }
                     } else {
                         // a stage-only file must not carry any main-model tensor: it would be silently ignored, and a file with main layers is not stage-only
                         for (int i = 0; i < n_layer; ++i) {
@@ -9878,24 +10343,56 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         w.wo_a      = mk(tn(LLM_TENSOR_DSV4_ATTN_O_A,     "weight", i), {n_head * hd / og, og * olr}, 0, mtp);
                         w.wo_b      = mk(tn(LLM_TENSOR_DSV4_ATTN_O_B,     "weight", i), {og * olr, n_embd}, 0, mtp);
 
-                        if (ratio != 0) {
-                            const int64_t coff = ratio == 4 ? 2 : 1;   // ratio 4 pools overlapping blocks
-                            w.comp_wkv   = mk(tn(LLM_TENSOR_DSV4_COMP_WKV,   "weight", i), {n_embd, coff * hd}, 0, mtp);
-                            w.comp_wgate = mk(tn(LLM_TENSOR_DSV4_COMP_WGATE, "weight", i), {n_embd, coff * hd}, 0, mtp);
-                            w.comp_ape   = mk(tn(LLM_TENSOR_DSV4_COMP_APE,   "weight", i), {coff * hd, (int64_t) ratio}, 0, mtp);
-                            w.comp_norm  = mk(tn(LLM_TENSOR_DSV4_COMP_NORM,  "weight", i), {hd}, 0, mtp);
-                        }
-                        if (ratio == 4) {
-                            w.idx_wq_b         = mk(tn(LLM_TENSOR_DSV4_IDX_WQ_B,         "weight", i), {n_lora_q, idx_heads * idx_dim}, 0, mtp);
-                            w.idx_weights_proj = mk(tn(LLM_TENSOR_DSV4_IDX_WEIGHTS_PROJ, "weight", i), {n_embd, idx_heads}, 0, mtp);
-                            w.idx_wkv          = mk(tn(LLM_TENSOR_DSV4_IDX_WKV,          "weight", i), {n_embd, 2 * idx_dim}, 0, mtp);
-                            w.idx_wgate        = mk(tn(LLM_TENSOR_DSV4_IDX_WGATE,        "weight", i), {n_embd, 2 * idx_dim}, 0, mtp);
-                            w.idx_ape          = mk(tn(LLM_TENSOR_DSV4_IDX_APE,          "weight", i), {2 * idx_dim, 4}, 0, mtp);
-                            w.idx_norm         = mk(tn(LLM_TENSOR_DSV4_IDX_NORM,         "weight", i), {idx_dim}, 0, mtp);
+                        if (hparams.dsv4_v41) {
+                            if (!mtp && hparams.dsv4_is_kv_source(i)) {
+                                w.comp_wkv  = mk(tn(LLM_TENSOR_DSV4_COMP_WKV,  "weight", i), {n_embd, hd}, 0, mtp);
+                                if (ratio > 1) {
+                                    w.comp_wgate = mk(tn(LLM_TENSOR_DSV4_COMP_WGATE, "weight", i), {n_embd, hd}, 0, mtp);
+                                }
+                                w.comp_norm = mk(tn(LLM_TENSOR_DSV4_COMP_NORM, "weight", i), {hd}, 0, mtp);
+                            }
+                            if (!mtp && hparams.dsv4_is_index_source(i)) {
+                                w.idx_wq_b         = mk(tn(LLM_TENSOR_DSV4_IDX_WQ_B,         "weight", i), {n_lora_q, idx_heads * idx_dim}, 0, mtp);
+                                w.idx_weights_proj = mk(tn(LLM_TENSOR_DSV4_IDX_WEIGHTS_PROJ, "weight", i), {n_embd, idx_heads}, 0, mtp);
+                                if (hparams.dsv4_is_kv_source(i)) {
+                                    w.idx_wk     = mk(tn(LLM_TENSOR_DSV4_IDX_WK,     "weight", i), {hd, idx_dim}, 0, mtp);
+                                    w.idx_k_norm = mk(tn(LLM_TENSOR_DSV4_IDX_K_NORM, "weight", i), {idx_dim}, 0, mtp);
+                                }
+                            }
+                            if (!mtp) {
+                                const int eng_idx = hparams.dsv4_engram_index(i);
+                                if (eng_idx >= 0) {
+                                    const int64_t eng_rows = (int64_t) hparams.dsv4_engram_num_embeddings[eng_idx];
+                                    const int64_t eng_hd   = (int64_t) hparams.dsv4_engram_head_dim;
+                                    const int64_t eng_cols = (int64_t) hparams.dsv4_engram_n_hash_cols();
+                                    w.engram_embed    = mk(tn(LLM_TENSOR_DSV4_ENGRAM_EMBED,    "weight", i), {eng_hd, eng_rows}, 0, mtp);
+                                    w.engram_wkv      = mk(tn(LLM_TENSOR_DSV4_ENGRAM_WKV,      "weight", i), {eng_cols * eng_hd, (hc_mult + 1) * n_embd}, 0, mtp);
+                                    w.engram_q_weight = mk(tn(LLM_TENSOR_DSV4_ENGRAM_Q_WEIGHT, "weight", i), {n_embd, hc_mult}, 0, mtp);
+                                    w.engram_k_weight = mk(tn(LLM_TENSOR_DSV4_ENGRAM_K_WEIGHT, "weight", i), {n_embd, hc_mult}, 0, mtp);
+                                }
+                            }
+                        } else {
+                            if (ratio != 0) {
+                                const int64_t coff = ratio == 4 ? 2 : 1;   // ratio 4 pools overlapping blocks
+                                w.comp_wkv   = mk(tn(LLM_TENSOR_DSV4_COMP_WKV,   "weight", i), {n_embd, coff * hd}, 0, mtp);
+                                w.comp_wgate = mk(tn(LLM_TENSOR_DSV4_COMP_WGATE, "weight", i), {n_embd, coff * hd}, 0, mtp);
+                                w.comp_ape   = mk(tn(LLM_TENSOR_DSV4_COMP_APE,   "weight", i), {coff * hd, (int64_t) ratio}, 0, mtp);
+                                w.comp_norm  = mk(tn(LLM_TENSOR_DSV4_COMP_NORM,  "weight", i), {hd}, 0, mtp);
+                            }
+                            if (ratio == 4) {
+                                w.idx_wq_b         = mk(tn(LLM_TENSOR_DSV4_IDX_WQ_B,         "weight", i), {n_lora_q, idx_heads * idx_dim}, 0, mtp);
+                                w.idx_weights_proj = mk(tn(LLM_TENSOR_DSV4_IDX_WEIGHTS_PROJ, "weight", i), {n_embd, idx_heads}, 0, mtp);
+                                w.idx_wkv          = mk(tn(LLM_TENSOR_DSV4_IDX_WKV,          "weight", i), {n_embd, 2 * idx_dim}, 0, mtp);
+                                w.idx_wgate        = mk(tn(LLM_TENSOR_DSV4_IDX_WGATE,        "weight", i), {n_embd, 2 * idx_dim}, 0, mtp);
+                                w.idx_ape          = mk(tn(LLM_TENSOR_DSV4_IDX_APE,          "weight", i), {2 * idx_dim, 4}, 0, mtp);
+                                w.idx_norm         = mk(tn(LLM_TENSOR_DSV4_IDX_NORM,         "weight", i), {idx_dim}, 0, mtp);
+                            }
                         }
 
                         // router: hash layers look the experts up by token id and carry no score bias; the others carry the bias
-                        w.gate_inp = mk(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0, mtp);
+                        // V4.1 MTP layers may have a different routed expert count (dsv4_dspark_n_expert)
+                        const int64_t layer_n_expert = (mtp && hparams.dsv4_dspark_n_expert > 0) ? (int64_t) hparams.dsv4_dspark_n_expert : n_expert;
+                        w.gate_inp = mk(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, layer_n_expert}, 0, mtp);
                         if (hash) {
                             if (ml.get_weight(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i).str().c_str()) != nullptr) {
                                 throw std::runtime_error(format("deepseek4: hash-routed layer %d (n_hash_layers = %u) must not carry exp_probs_b",
@@ -9907,17 +10404,17 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                                 throw std::runtime_error(format("deepseek4: layer %d is not hash-routed (n_hash_layers = %u) but carries ffn_gate_tid2eid",
                                     i, hparams.dsv4_n_hash_layers));
                             }
-                            w.exp_probs_b = mk(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0, mtp);
+                            w.exp_probs_b = mk(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {layer_n_expert}, 0, mtp);
                         }
-                        w.ffn_gate_exps = mk(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0, mtp);
-                        w.ffn_down_exps = mk(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0, mtp);
-                        w.ffn_up_exps   = mk(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0, mtp);
+                        w.ffn_gate_exps = mk(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, layer_n_expert}, 0, mtp);
+                        w.ffn_down_exps = mk(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, layer_n_expert}, 0, mtp);
+                        w.ffn_up_exps   = mk(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, layer_n_expert}, 0, mtp);
                         w.ffn_gate_shexp = mk(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, 0, mtp);
                         w.ffn_down_shexp = mk(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0, mtp);
                         w.ffn_up_shexp   = mk(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0, mtp);
 
                         if (mtp) {
-                            // per-stage extras (model.py DSparkBlock.__init__): stage 0 owns main_proj / main_norm, the LAST stage owns the output side (norm, hc_head,
+                            // per-stage extras (model.py DSparkBlock.__init__): stage 0 owns main_proj / main_norm, the LAST stage owns the output side (norm, [V4.0 hc_head],
                             // both Markov matrices, the confidence head); a one-stage draft owns both. Everything else carries none, and a stray extra is an error.
                             const int      k      = i - n_layer;
                             const bool     first  = k == 0, last = k == (int) hparams.dsv4_n_mtp - 1;
@@ -9939,9 +10436,11 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             }
                             if (last) {
                                 w.dspark_norm          = mk(tn(LLM_TENSOR_DSV4_DSPARK_NORM,          "weight", i), {n_embd}, 0, true);
-                                w.dspark_hc_head_fn    = mk(tn(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_FN,    "weight", i), {hc_mult * n_embd, hc_mult}, 0, true);
-                                w.dspark_hc_head_base  = mk(tn(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_BASE,  "weight", i), {hc_mult}, 0, true);
-                                w.dspark_hc_head_scale = mk(tn(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_SCALE, "weight", i), {1}, 0, true);
+                                if (!hparams.dsv4_v41) {
+                                    w.dspark_hc_head_fn    = mk(tn(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_FN,    "weight", i), {hc_mult * n_embd, hc_mult}, 0, true);
+                                    w.dspark_hc_head_base  = mk(tn(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_BASE,  "weight", i), {hc_mult}, 0, true);
+                                    w.dspark_hc_head_scale = mk(tn(LLM_TENSOR_DSV4_DSPARK_HC_HEAD_SCALE, "weight", i), {1}, 0, true);
+                                }
                                 w.dspark_markov_w1     = mk(tn(LLM_TENSOR_DSV4_DSPARK_MARKOV_W1,     "weight", i), {rank, n_vocab}, 0, true);          // [vocab, rank]
                                 w.dspark_markov_w2     = mk(tn(LLM_TENSOR_DSV4_DSPARK_MARKOV_W2,     "weight", i), {rank, n_vocab}, 0, true);
                                 w.dspark_confidence_proj = mk(tn(LLM_TENSOR_DSV4_DSPARK_CONF_PROJ,   "weight", i), {n_embd + rank, 1}, 0, true);        // [1, dim + rank]
@@ -10109,6 +10608,162 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         throw std::runtime_error("tp: failed to finish streaming shards to the workers");
     }
     ml.tp_recv_all(); // worker: receive this rank's tensors from rank 0 (no-op elsewhere)
+
+    // Post-load TP/EP sharding for Tier-2 sparse CSR residuals and EP Super-Expert IDs/weights
+    for (const auto & item : pending_csr_shards) {
+        auto & lb = littlebit.at(item.ph);
+        if (!lb.sparse_row_ptr || !lb.sparse_col_idx || !lb.sparse_val) {
+            continue;
+        }
+        const int64_t n_rp_full = lb.sparse_row_ptr->ne[0];
+        const int64_t nnz_full  = lb.sparse_col_idx->ne[0];
+        const size_t  val_es    = ggml_element_size(lb.sparse_val);
+        if (n_rp_full < 1 || nnz_full < 0) {
+            throw std::runtime_error("tp: invalid CSR tensor dimensions during post-load sharding");
+        }
+        std::vector<int32_t> rp_full((size_t) n_rp_full);
+        std::vector<int32_t> ci_full((size_t) nnz_full);
+        std::vector<uint8_t> vl_full((size_t) nnz_full * val_es);
+        ggml_backend_tensor_get(lb.sparse_row_ptr, rp_full.data(), 0, (size_t) n_rp_full * sizeof(int32_t));
+        if (rp_full[0] != 0 || (int64_t) rp_full.back() != nnz_full) {
+            throw std::runtime_error("tp: corrupt CSR row_ptr endpoints during post-load sharding");
+        }
+        for (int64_t i = 0; i + 1 < n_rp_full; ++i) {
+            if (rp_full[(size_t) i] < 0 || rp_full[(size_t) (i + 1)] < rp_full[(size_t) i] || (int64_t) rp_full[(size_t) (i + 1)] > nnz_full) {
+                throw std::runtime_error("tp: non-monotone or out-of-range CSR row_ptr during post-load sharding");
+            }
+        }
+        if (nnz_full > 0) {
+            ggml_backend_tensor_get(lb.sparse_col_idx, ci_full.data(), 0, (size_t) nnz_full * sizeof(int32_t));
+            ggml_backend_tensor_get(lb.sparse_val,     vl_full.data(), 0, (size_t) nnz_full * val_es);
+        }
+        std::vector<int32_t> new_rp;
+        std::vector<int32_t> new_ci;
+        std::vector<uint8_t> new_vl;
+        new_rp.push_back(0);
+        auto append_row_runs = [&](int64_t grow, const std::vector<std::pair<int64_t, int64_t>> & col_runs) {
+            if (grow < 0 || grow + 1 >= n_rp_full) {
+                throw std::runtime_error("tp: CSR row index out of range during post-load sharding");
+            }
+            const int32_t beg = rp_full[(size_t) grow];
+            const int32_t end = rp_full[(size_t) (grow + 1)];
+            int64_t loc_off = 0;
+            for (const auto & run : col_runs) {
+                const int64_t col_lo = run.first;
+                const int64_t col_hi = run.first + run.second;
+                for (int32_t k = beg; k < end; ++k) {
+                    const int32_t col = ci_full[(size_t) k];
+                    if (col >= col_lo && col < col_hi) {
+                        new_ci.push_back((int32_t) (loc_off + (col - col_lo)));
+                        const uint8_t * vp = vl_full.data() + (size_t) k * val_es;
+                        new_vl.insert(new_vl.end(), vp, vp + val_es);
+                    }
+                }
+                loc_off += run.second;
+            }
+            new_rp.push_back((int32_t) new_ci.size());
+        };
+        const std::vector<std::pair<int64_t, int64_t>> full_col_run = { { 0, item.d_in_full } };
+        if (item.is_ep && item.stack) {
+            const ep_layout lay{ item.n_expert_full, item.ep_n_ranks, item.ep_rank, item.ep_interleaved };
+            const int64_t n_loc = lay.count(item.ep_rank);
+            for (int64_t le = 0; le < n_loc; ++le) {
+                const int64_t ge = lay.global(item.ep_rank, le);
+                for (int64_t r = 0; r < item.d_out_full; ++r) {
+                    append_row_runs(ge * item.d_out_full + r, full_col_run);
+                }
+            }
+        } else if (item.base_sh.dim == 1) {
+            const int64_t n_exp = item.stack ? item.n_expert_full : 1;
+            const auto runs = item.base_sh.segs.empty()
+                ? std::vector<std::pair<int64_t, int64_t>>{ { item.base_sh.begin, item.base_sh.count } }
+                : item.base_sh.segs;
+            for (int64_t e = 0; e < n_exp; ++e) {
+                for (const auto & run : runs) {
+                    for (int64_t r = run.first; r < run.first + run.second; ++r) {
+                        append_row_runs(e * item.d_out_full + r, full_col_run);
+                    }
+                }
+            }
+        } else if (item.base_sh.dim == 0) {
+            const int64_t total_rows = item.stack ? (item.d_out_full * item.n_expert_full) : item.d_out_full;
+            const auto col_runs = item.base_sh.segs.empty()
+                ? std::vector<std::pair<int64_t, int64_t>>{ { item.base_sh.begin, item.base_sh.count } }
+                : item.base_sh.segs;
+            for (int64_t grow = 0; grow < total_rows; ++grow) {
+                append_row_runs(grow, col_runs);
+            }
+        }
+        if (new_ci.empty()) {
+            lb.sparse_row_ptr = nullptr;
+            lb.sparse_col_idx = nullptr;
+            lb.sparse_val     = nullptr;
+        } else {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(lb.sparse_row_ptr->buffer);
+            ggml_init_params ip = { ggml_tensor_overhead() * 4 + 256, nullptr, true };
+            ggml_context_ptr c_ptr(ggml_init(ip));
+            ggml_tensor * t_rp = ggml_new_tensor_1d(c_ptr.get(), GGML_TYPE_I32, (int64_t) new_rp.size());
+            ggml_tensor * t_ci = ggml_new_tensor_1d(c_ptr.get(), GGML_TYPE_I32, (int64_t) new_ci.size());
+            ggml_tensor * t_vl = ggml_new_tensor_1d(c_ptr.get(), lb.sparse_val->type, (int64_t) new_ci.size());
+            ggml_backend_buffer_ptr b_ptr(ggml_backend_alloc_ctx_tensors_from_buft(c_ptr.get(), buft));
+            ggml_backend_tensor_set(t_rp, new_rp.data(), 0, new_rp.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(t_ci, new_ci.data(), 0, new_ci.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(t_vl, new_vl.data(), 0, new_vl.size());
+            lb.sparse_row_ptr = t_rp;
+            lb.sparse_col_idx = t_ci;
+            lb.sparse_val     = t_vl;
+            std::vector<ggml_backend_buffer_ptr> bv;
+            bv.push_back(std::move(b_ptr));
+            pimpl->ctxs_bufs.emplace_back(std::move(c_ptr), std::move(bv));
+        }
+    }
+    for (const auto & item : pending_ep_se_remaps) {
+        auto & lb = littlebit.at(item.ph);
+        if (!lb.se_ids || !lb.se_weights) {
+            continue;
+        }
+        const ep_layout lay{ item.n_expert_full, item.ep_n_ranks, item.ep_rank, item.ep_interleaved };
+        const int64_t n_se = lb.se_ids->ne[0];
+        std::vector<int32_t> old_ids((size_t) n_se);
+        ggml_backend_tensor_get(lb.se_ids, old_ids.data(), 0, (size_t) n_se * sizeof(int32_t));
+        std::vector<int32_t> keep_slots;
+        std::vector<int32_t> new_local_ids;
+        for (int64_t k = 0; k < n_se; ++k) {
+            const int32_t ge = old_ids[(size_t) k];
+            if (ge >= 0 && ge < item.n_expert_full && lay.owner(ge) == item.ep_rank) {
+                keep_slots.push_back((int32_t) k);
+                new_local_ids.push_back((int32_t) lay.local(ge));
+            }
+        }
+        if (keep_slots.empty()) {
+            lb.se_ids     = nullptr;
+            lb.se_weights = nullptr;
+        } else {
+            const size_t slice_bytes = lb.se_weights->nb[2];
+            std::vector<uint8_t> new_w((size_t) keep_slots.size() * slice_bytes);
+            for (size_t i = 0; i < keep_slots.size(); ++i) {
+                ggml_backend_tensor_get(lb.se_weights, new_w.data() + i * slice_bytes, (size_t) keep_slots[i] * slice_bytes, slice_bytes);
+            }
+            ggml_backend_buffer_type_t id_buft = ggml_backend_buffer_get_type(lb.se_ids->buffer);
+            ggml_backend_buffer_type_t w_buft  = ggml_backend_buffer_get_type(lb.se_weights->buffer);
+            ggml_init_params ip = { ggml_tensor_overhead() * 4 + 256, nullptr, true };
+            ggml_context_ptr c_id(ggml_init(ip));
+            ggml_tensor * t_id = ggml_new_tensor_1d(c_id.get(), GGML_TYPE_I32, (int64_t) new_local_ids.size());
+            ggml_backend_buffer_ptr b_id(ggml_backend_alloc_ctx_tensors_from_buft(c_id.get(), id_buft));
+            ggml_backend_tensor_set(t_id, new_local_ids.data(), 0, new_local_ids.size() * sizeof(int32_t));
+            ggml_context_ptr c_w(ggml_init(ip));
+            ggml_tensor * t_w = ggml_new_tensor_3d(c_w.get(), lb.se_weights->type, lb.se_weights->ne[0], lb.se_weights->ne[1], (int64_t) keep_slots.size());
+            ggml_backend_buffer_ptr b_w(ggml_backend_alloc_ctx_tensors_from_buft(c_w.get(), w_buft));
+            ggml_backend_tensor_set(t_w, new_w.data(), 0, new_w.size());
+            lb.se_ids     = t_id;
+            lb.se_weights = t_w;
+            std::vector<ggml_backend_buffer_ptr> bv_id, bv_w;
+            bv_id.push_back(std::move(b_id));
+            bv_w.push_back(std::move(b_w));
+            pimpl->ctxs_bufs.emplace_back(std::move(c_id), std::move(bv_id));
+            pimpl->ctxs_bufs.emplace_back(std::move(c_w),  std::move(bv_w));
+        }
+    }
 
     // Validate loaded Tier-2 index tensors (sparse CSR row_ptr/col_idx and Super-Expert se_ids)
     // once their data has been populated, so corrupt GGUF indices fail cleanly at load time.

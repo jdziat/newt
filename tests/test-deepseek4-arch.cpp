@@ -65,6 +65,12 @@ static const tensor_case TENSORS[] = {
     { LLM_TENSOR_DSV4_DSPARK_MARKOV_W1,    "blk.%d.dspark.markov_w1" },
     { LLM_TENSOR_DSV4_DSPARK_MARKOV_W2,    "blk.%d.dspark.markov_w2" },
     { LLM_TENSOR_DSV4_DSPARK_CONF_PROJ,    "blk.%d.dspark.confidence_proj" },
+    { LLM_TENSOR_DSV4_IDX_WK,              "blk.%d.indexer.wk" },
+    { LLM_TENSOR_DSV4_IDX_K_NORM,          "blk.%d.indexer.k_norm" },
+    { LLM_TENSOR_DSV4_ENGRAM_EMBED,        "blk.%d.engram_embed" },
+    { LLM_TENSOR_DSV4_ENGRAM_WKV,          "blk.%d.engram_wkv" },
+    { LLM_TENSOR_DSV4_ENGRAM_Q_WEIGHT,     "blk.%d.engram_q_weight" },
+    { LLM_TENSOR_DSV4_ENGRAM_K_WEIGHT,     "blk.%d.engram_k_weight" },
 };
 
 static const kv_case KVS[] = {
@@ -89,6 +95,26 @@ static const kv_case KVS[] = {
     { LLM_KV_DSV4_DSPARK_TARGET_LAYER_IDS, "deepseek4.dspark.target_layer_ids" },
     { LLM_KV_DSV4_DSPARK_MARKOV_RANK,   "deepseek4.dspark.markov_rank" },
     { LLM_KV_DSV4_DSPARK_ONLY,          "deepseek4.dspark.only" },
+    { LLM_KV_DSV4_V41,                       "deepseek4.v41" },
+    { LLM_KV_DSV4_KV_SOURCE_LAYER_IDS,       "deepseek4.kv_source_layer_ids" },
+    { LLM_KV_DSV4_INDEX_SOURCE_LAYER_IDS,    "deepseek4.index_source_layer_ids" },
+    { LLM_KV_DSV4_CANDIDATE_SOURCE_LAYER_ID, "deepseek4.candidate_source_layer_id" },
+    { LLM_KV_DSV4_CANDIDATE_TOPK_BLOCKS,     "deepseek4.candidate_topk_blocks" },
+    { LLM_KV_DSV4_CANDIDATE_BLOCK_SIZE,      "deepseek4.candidate_block_size" },
+    { LLM_KV_DSV4_DSPARK_EXPERT_COUNT,       "deepseek4.dspark.expert_count" },
+    { LLM_KV_DSV4_DSPARK_EXPERT_USED_COUNT,  "deepseek4.dspark.expert_used_count" },
+    { LLM_KV_DSV4_ENGRAM_LAYER_IDS,             "deepseek4.engram.layer_ids" },
+    { LLM_KV_DSV4_ENGRAM_NUM_EMBEDDINGS,        "deepseek4.engram.num_embeddings" },
+    { LLM_KV_DSV4_ENGRAM_MAX_NGRAM_SIZE,        "deepseek4.engram.max_ngram_size" },
+    { LLM_KV_DSV4_ENGRAM_VOCAB_SIZE,            "deepseek4.engram.vocab_size" },
+    { LLM_KV_DSV4_ENGRAM_N_HEADS,               "deepseek4.engram.n_heads" },
+    { LLM_KV_DSV4_ENGRAM_HEAD_DIM,              "deepseek4.engram.head_dim" },
+    { LLM_KV_DSV4_ENGRAM_PAD_TOKEN_ID,          "deepseek4.engram.pad_token_id" },
+    { LLM_KV_DSV4_ENGRAM_COMPRESSED_VOCAB_SIZE, "deepseek4.engram.compressed_vocab_size" },
+    { LLM_KV_DSV4_ENGRAM_TOKEN_MAP,             "deepseek4.engram.token_map" },
+    { LLM_KV_DSV4_ENGRAM_PRIMES,                "deepseek4.engram.primes" },
+    { LLM_KV_DSV4_ENGRAM_OFFSETS,               "deepseek4.engram.offsets" },
+    { LLM_KV_DSV4_ENGRAM_MULTIPLIERS,           "deepseek4.engram.multipliers" },
 };
 
 int main() {

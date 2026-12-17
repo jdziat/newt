@@ -1117,6 +1117,7 @@ struct dsv4_hc_weights {
 // comb: [hc (j), hc (i), n_tokens] (element comb[i, j] of the reference at ne0 = j, ne1 = i; columns sum to 1, rows to ~1).
 struct dsv4_hc {
     ggml_tensor * x    = nullptr;
+    ggml_tensor * pre  = nullptr;   // V4.1 pipelined mHC: [hc, n_tokens] pre mix yielded for the NEXT sublayer
     ggml_tensor * post = nullptr;
     ggml_tensor * comb = nullptr;
     ggml_tensor * packed = nullptr; // fused path only: the GGML_OP_MHC_PRE result, input of ggml_mhc_post
@@ -1134,6 +1135,10 @@ dsv4_hc build_dsv4_hc_pre(const dsv4_graph_ctx & g, int il, ggml_tensor * X, con
 ggml_tensor * build_dsv4_hc_post(const dsv4_graph_ctx & g, ggml_tensor * sub_out, ggml_tensor * X, const dsv4_hc & h);
 // final head mix (no Sinkhorn): fn [hc*n_embd, hc], base [hc], scale [1]. Returns [n_embd, n_tokens]; the caller applies the output norm.
 ggml_tensor * build_dsv4_hc_head(const dsv4_graph_ctx & g, ggml_tensor * X, const dsv4_hc_weights & w);
+// V4.1 pipelined mHC collapse: sum_n pre_mix[n, t] * X[:, n, t] -> [n_embd, T]. pre_mix == nullptr means initial one-hot [1, 0, ..., 0] (slice 0).
+ggml_tensor * build_dsv4_hc_collapse(ggml_context * ctx0, ggml_tensor * X, ggml_tensor * pre_mix);
+// V4.1 Engram layer: lookup hash_ids in engram_embed (+ TP mask & allreduce), wkv, normalized dot product + signed-sqrt sigmoid gate + add to X.
+ggml_tensor * build_dsv4_engram(const dsv4_graph_ctx & g, int il, ggml_tensor * X, ggml_tensor * hash_ids, ggml_tensor * tp_mask = nullptr);
 // x * rsqrt(mean(x^2) + hparams.f_norm_rms_eps) * weight (attn_norm, ffn_norm, q/kv norms, output norm)
 ggml_tensor * build_dsv4_norm(const dsv4_graph_ctx & g, ggml_tensor * x, ggml_tensor * weight);
 
@@ -1169,6 +1174,7 @@ struct dsv4_comp_inputs {
     ggml_tensor * write_idx  = nullptr;   // I64 [nb]           entry index b, scratch column for unused slots
     ggml_tensor * ring_idx   = nullptr;   // I64 [min(n, rows)] ring slot of each of the LAST min(n, rows) tokens
     ggml_tensor * vis_mask   = nullptr;   // F32 [n_vis, n]     additive: 0 when entry s is complete at the query's position ((q + 1) / ratio > s), else -inf
+    ggml_tensor * vis_len    = nullptr;   // I32 [n]            V4.1 candidate blocks: exact (q + 1) / ratio per query
     int64_t       n_vis      = 0;         // WIDTH of the entry view and of vis_mask: the entries complete after this ubatch, (pos0 + n) / ratio (0: no compressed
                                               // entry exists yet), or the bucket >= that of the graph-shape contract (columns >= the complete entries are -inf in vis_mask)
 };
@@ -1176,7 +1182,7 @@ struct dsv4_comp_inputs {
 struct dsv4_comp_host_inputs {
     int64_t nb = 0, rows = 0, n_vis = 0, ring_cap = 0;
     int64_t n_pad = 0;   // width of the entry view / vis_mask the graph uses: n_vis, or the bucket the caller asked for (>= n_vis)
-    std::vector<int32_t> ape_idx, gather_idx, comp_pos;
+    std::vector<int32_t> ape_idx, gather_idx, comp_pos, vis_len;
     std::vector<float>   pool_mask, vis_mask;
     std::vector<int64_t> write_idx, ring_idx;
 };
@@ -1239,6 +1245,7 @@ struct dsv4_batch_class_inputs {
     ggml_tensor * ring_src    = nullptr;    // I32 [n_ring]               row of X holding each ring write
     ggml_tensor * ring_dst    = nullptr;    // I64 [n_ring]               row of the flat ring slab
     ggml_tensor * vis_mask    = nullptr;    // F32 [n_pad, Tmax * B]      (null when n_pad == 0)
+    ggml_tensor * vis_len     = nullptr;    // I32 [Tmax * B]             V4.1 candidate blocks: exact (q + 1) / ratio per padded row
     ggml_tensor * ent_gather  = nullptr;    // I32 [n_pad * B]            row of the flat entry slab: slot_b * (n_comp_max + 1) + j (dense ratio-128 keys; the plain indexer's keys)
     ggml_tensor * ent_off     = nullptr;    // F32 [1, Tmax * B]          slot_b * (n_comp_max + 1) of each padded row (the ratio-4 top-k -> slab row offset)
     ggml_tensor * slots       = nullptr;    // I32 [B]                    slot of each sequence (the batched indexer score op)
@@ -1262,7 +1269,7 @@ struct dsv4_batch_class_geo {
 };
 struct dsv4_batch_host_class {
     int64_t n_pad = 0, nb = 0, rows = 0;
-    std::vector<int32_t> ape_idx, ring_gather, gather_idx, comp_pos, ring_src, ent_gather, slots;
+    std::vector<int32_t> ape_idx, ring_gather, gather_idx, comp_pos, ring_src, ent_gather, slots, vis_len;
     std::vector<float>   pool_mask, vis_mask, ent_off;
     std::vector<int64_t> write_idx, ring_dst;
 };
@@ -1355,7 +1362,8 @@ void dsv4_train_upload(const dsv4_train_inputs & in, const llama_hparams & hp, i
 // u: [n_embd, n_tokens] normed attention input (attn_norm applied by the caller). Returns [n_embd, n_tokens] (the block's attention output,
 // before hc_post). Window-only (compress ratio 0) layers: hparams.n_rot RoPE dims at hparams.rope_freq_base_train, no YaRN.
 // Also adds the ring write to g.gf (after the returned tensor's subgraph).
-ggml_tensor * build_dsv4_attn_layer(const dsv4_graph_ctx & g, int il, ggml_tensor * u, dsv4_attn_state * st);
+struct dsv4_v41_shared_attn;
+ggml_tensor * build_dsv4_attn_layer(const dsv4_graph_ctx & g, int il, ggml_tensor * u, dsv4_attn_state * st, dsv4_v41_shared_attn * shared = nullptr);
 
 // Compressor for the layer's tokens u [n_embd, n_tokens]: pools every completed block into st->out (set_rows into the persistent array,
 // ring updated as well) and returns the set_rows result (st->written). indexer_branch: the indexer's compressor (weights idx_*, head
@@ -1410,10 +1418,33 @@ ggml_tensor * build_dsv4_moe(const dsv4_graph_ctx & g, int il, ggml_tensor * u, 
 // as graph outputs and appended to dump_out; nothing else changes (one extra copy node per dumped layer for the expert ids).
 // dspark_taps (optional): resized to hparams.dsv4_dspark_n_target; entry i = the mean over the hc streams of target layer i, [n_embd, T], built right after
 // that layer and marked as a graph OUTPUT (Task 16D: a late read of the residual raced on Vulkan). layer_out is never changed by it.
+// V4.1 per-ubatch Engram graph inputs: one I32 [n_hash_cols * T] tensor (plus optional F32 [1, n_hash_cols * T] TP ownership mask) per Engram layer.
+struct dsv4_v41_engram_inputs {
+    std::vector<ggml_tensor *> ids;
+    std::vector<ggml_tensor *> mask;
+};
+
+// V4.1 shared CSA2 runtime tensors handed down from kv_source / index_source / candidate_source layers to downstream consumers in one graph build.
+struct dsv4_v41_shared_attn {
+    // Per-group (single-seq uses index 0, multi-seq unrolled uses group index, batched uses index 0)
+    struct slot_t {
+        ggml_tensor * compress_kv = nullptr;   // [hd, n_vis] (or flat slab in batched mode)
+        ggml_tensor * index_k     = nullptr;   // [idx_dim, n_vis] (or flat slab in batched mode)
+        ggml_tensor * topk_idxs   = nullptr;   // I32 [k, T] (or [k, TB] in batched mode)
+        ggml_tensor * topk_mask   = nullptr;   // F32 [k, T] (or [k, TB] in batched mode)
+        ggml_tensor * candidates  = nullptr;   // F32 [n_vis, T] (0 kept / -inf pruned)
+        uint32_t      cand_ratio  = 0;         // compress_ratio of the candidate source layer
+        int64_t       comp_n_max  = 0;         // n_comp_max of the kv source (batched mode)
+    };
+    std::vector<slot_t> slots;
+    slot_t & at(size_t idx) { if (slots.size() <= idx) slots.resize(idx + 1); return slots[idx]; }
+};
+
 ggml_tensor * build_dsv4_model_graph(const dsv4_graph_ctx & g, ggml_tensor * tok_ids, ggml_tensor * inp_embd, ggml_tensor * out_ids,
                                      dsv4_attn_state * states, std::vector<ggml_tensor *> * layer_out = nullptr,
                                      const dsv4_dump_cfg * dump_cfg = nullptr, std::vector<dsv4_dump_tensor> * dump_out = nullptr,
-                                     std::vector<ggml_tensor *> * dspark_taps = nullptr);
+                                     std::vector<ggml_tensor *> * dspark_taps = nullptr,
+                                     const dsv4_v41_engram_inputs * engram_in = nullptr);
 
 // The persistent attention states (hparams.n_layer of them, window ring + Compressor / Indexer tensors, per-ubatch input pointers null) of the V4 memory
 // behind params.mctx (llama_memory_dsv4); nullptr when the graph has another memory. llm_build_deepseek4 copies them and adds the per-ubatch inputs.

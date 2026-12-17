@@ -222,9 +222,13 @@ struct dsv4_layer_weights {
     struct ggml_tensor * wo_a = nullptr, * wo_b = nullptr;                          // [n_head*head_dim/o_groups, o_groups*o_lora] / [o_groups*o_lora, n_embd]
     // compressor (ratio > 0): coff = 2 for ratio 4 (overlap), else 1
     struct ggml_tensor * comp_wkv = nullptr, * comp_wgate = nullptr, * comp_ape = nullptr, * comp_norm = nullptr; // [n_embd, coff*hd] x2 / [coff*hd, ratio] / [hd]
-    // indexer (ratio 4) and its own compressor (head dim index_head_dim, coff 2)
+    // indexer (V4.0: ratio 4 with its own compressor; V4.1: index_source_layers with wk/k_norm on kv_source_layers)
     struct ggml_tensor * idx_wq_b = nullptr, * idx_weights_proj = nullptr;          // [q_lora, idx_heads*idx_dim] / [n_embd, idx_heads]
     struct ggml_tensor * idx_wkv = nullptr, * idx_wgate = nullptr, * idx_ape = nullptr, * idx_norm = nullptr;
+    struct ggml_tensor * idx_wk = nullptr, * idx_k_norm = nullptr;                  // V4.1: [hd, idx_dim] / [idx_dim]
+    // Engram (V4.1, present on engram.layer_ids)
+    struct ggml_tensor * engram_embed = nullptr, * engram_wkv = nullptr;            // [engram_hd, num_emb] / [n_hash_cols*engram_hd, (hc+1)*n_embd]
+    struct ggml_tensor * engram_q_weight = nullptr, * engram_k_weight = nullptr;    // [n_embd, hc_mult] x2
     // router: hash layers carry tid2eid [n_expert_used, n_vocab] (I32) and no bias; the others carry exp_probs_b [n_expert]
     struct ggml_tensor * gate_inp = nullptr, * gate_tid2eid = nullptr, * exp_probs_b = nullptr;
     struct ggml_tensor * ffn_gate_exps = nullptr, * ffn_down_exps = nullptr, * ffn_up_exps = nullptr;   // experts: MXFP4 in the converter output
@@ -637,6 +641,14 @@ struct llama_model {
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
+
+    // DeepSeek-V4.1 Engram precomputed hash tables (kept out of hparams so hparams stays trivially copyable)
+    struct dsv4_engram_tables {
+        std::vector<int32_t> token_map;
+        std::vector<int64_t> primes;      // [n_engram_layers * (max_ngram_size - 1) * n_heads]
+        std::vector<int64_t> offsets;     // [n_engram_layers * (max_ngram_size - 1) * n_heads]
+        std::vector<int64_t> multipliers; // [n_engram_layers * max_ngram_size]
+    } dsv4_engram;
 
     // Tensor parallelism: null = off. Owned by the model; the custom-op userdata of every graph points into it, so it
     // lives exactly as long as the model (graphs and contexts never outlive their model).

@@ -17,7 +17,7 @@
 static int64_t dsv4_coff(uint32_t ratio) { return ratio == 4 ? 2 : 1; }
 
 dsv4_layer_bytes dsv4_memory_layer_bytes(uint32_t ratio, int64_t head_dim, int64_t idx_head_dim, int64_t window, int64_t rollback, int64_t n_ctx) {
-    GGML_ASSERT(ratio == 0 || ratio == 4 || ratio == 128);
+    GGML_ASSERT(ratio == 0 || ratio == 1 || ratio == 2 || ratio == 4 || ratio == 128);
     const size_t f = sizeof(float);
     dsv4_layer_bytes b;
     b.window_ring = (size_t) (window + rollback) * head_dim * f;
@@ -26,10 +26,12 @@ dsv4_layer_bytes dsv4_memory_layer_bytes(uint32_t ratio, int64_t head_dim, int64
     }
     const int64_t coff = dsv4_coff(ratio), rows = coff * ratio, cap = rows + rollback;
     b.n_comp_max = std::max<int64_t>(1, n_ctx / ratio);
-    b.comp_ring  = (size_t) (2 * coff * head_dim * cap) * f;
+    b.comp_ring  = ratio > 1 ? (size_t) (2 * coff * head_dim * cap) * f : 0;
     b.comp_entry = (size_t) head_dim * f;
     if (ratio == 4) {
         b.idx_ring  = (size_t) (2 * coff * idx_head_dim * cap) * f;
+        b.idx_entry = (size_t) idx_head_dim * f;
+    } else if (ratio == 1 || ratio == 2) {
         b.idx_entry = (size_t) idx_head_dim * f;
     }
     return b;
@@ -101,7 +103,7 @@ static bool dsv4_truncate_ok(int64_t p0, int64_t hw, int64_t window, int64_t rol
         }
     }
     for (uint32_t r : ratios) {
-        if (r == 0) {
+        if (r == 0 || r == 1) {
             continue;
         }
         const int64_t rows = dsv4_coff(r) * r;
@@ -151,6 +153,9 @@ llama_memory_dsv4::llama_memory_dsv4(const llama_model & model, uint32_t n_ctx, 
         for (auto & sl : slots_) {
             sl.uid = ((uint64_t) rd() << 32) ^ rd();
             sl.forks.assign(EPOCH_RING, 0);
+            if (hp.dsv4_engram_enabled()) {
+                sl.engram_tokens.assign(n_ctx_, -1);
+            }
         }
     }
     if (n_ctx_ == 0 || window_ == 0) {
@@ -189,7 +194,11 @@ llama_memory_dsv4::llama_memory_dsv4(const llama_model & model, uint32_t n_ctx, 
         GGML_ASSERT(w.wkv && "deepseek4 memory: layer without attention weights");
         const int64_t hd = w.wkv->ne[1];
         const uint32_t ratio = ratio_of(il);
-        GGML_ASSERT(ratio == 0 || ratio == 4 || ratio == 128);
+        if (hp.dsv4_v41) {
+            GGML_ASSERT(ratio == 0 || ratio == 1 || ratio == 2);
+        } else {
+            GGML_ASSERT(ratio == 0 || ratio == 4 || ratio == 128);
+        }
 
         auto & st = states[il];
         // n_seq_max == 1 keeps the 2-D tensors of the single-sequence memory (the graph is then exactly the old one); S > 1 adds the slot as the last dimension
@@ -201,7 +210,25 @@ llama_memory_dsv4::llama_memory_dsv4(const llama_model & model, uint32_t n_ctx, 
         st.win_kv   = new_t(hd, st.n_window);
         ggml_format_name(st.win_kv, "dsv4_win_kv_l%u", il);
         st.n_topk   = hp.index_topk;
-        if (ratio) {
+        if (hp.dsv4_v41) {
+            if (ratio != 0 && hp.dsv4_is_kv_source(il)) {
+                const int64_t n_max = std::max<int64_t>(1, n_ctx_ / ratio);
+                st.comp.ratio = ratio; st.comp.head_dim = hd; st.comp.n_comp_max = n_max;
+                st.comp.out  = new_t(hd, n_max + 1);
+                ggml_format_name(st.comp.out, "dsv4_comp_out_l%u", il);
+                if (ratio > 1) {
+                    const int64_t cap = comp_ring_cap(ratio);
+                    st.comp.ring = new_t(2 * hd, cap);
+                    ggml_format_name(st.comp.ring, "dsv4_comp_ring_l%u", il);
+                }
+                if (hp.dsv4_is_index_source(il)) {
+                    const int64_t id = hp.indexer_head_dim;
+                    st.idx.ratio = ratio; st.idx.head_dim = id; st.idx.n_comp_max = n_max;
+                    st.idx.out   = new_t(id, n_max + 1);
+                    ggml_format_name(st.idx.out, "dsv4_idx_out_l%u", il);
+                }
+            }
+        } else if (ratio) {
             const int64_t coff = dsv4_coff(ratio), n_max = std::max<int64_t>(1, n_ctx_ / ratio), cap = comp_ring_cap(ratio);
             st.comp.ratio = ratio; st.comp.head_dim = hd; st.comp.n_comp_max = n_max;
             st.comp.ring = new_t(2 * coff * hd, cap);
@@ -314,6 +341,76 @@ void llama_memory_dsv4::clear_slot(llama_seq_id s) {
     sl.last_pos0 = -1;
     sl.last_n = 0;
     sl.poisoned = false;
+    if (!sl.engram_tokens.empty()) {
+        std::fill(sl.engram_tokens.begin(), sl.engram_tokens.end(), -1);
+    }
+}
+
+void llama_memory_dsv4::record_engram_tokens(llama_seq_id s, int64_t pos0, const llama_token * tokens, int64_t n) {
+    const auto & hp = model.hparams;
+    if (!hp.dsv4_engram_enabled() || !tokens || n <= 0) {
+        return;
+    }
+    auto & sl = slot(s);
+    if (sl.engram_tokens.empty()) {
+        sl.engram_tokens.assign(n_ctx_, -1);
+    }
+    const auto & tmap = model.dsv4_engram.token_map;
+    const int32_t pad_comp = (hp.dsv4_engram_pad_token_id < tmap.size()) ? tmap[hp.dsv4_engram_pad_token_id] : 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t p = pos0 + i;
+        if (p >= 0 && (size_t) p < sl.engram_tokens.size()) {
+            const int32_t tid = (int32_t) tokens[i];
+            sl.engram_tokens[(size_t) p] = (tid >= 0 && (size_t) tid < tmap.size()) ? tmap[(size_t) tid] : pad_comp;
+        }
+    }
+}
+
+void llama_memory_dsv4::compute_engram_hashes(llama_seq_id s, int64_t pos0, int64_t n, int engram_li, int32_t * out_ids) const {
+    const auto & hp = model.hparams;
+    GGML_ASSERT(hp.dsv4_engram_enabled() && engram_li >= 0 && (uint32_t) engram_li < hp.dsv4_n_engram_layers);
+    const uint32_t max_ng  = hp.dsv4_engram_max_ngram_size;
+    const uint32_t n_heads = hp.dsv4_engram_n_heads;
+    const uint32_t n_cols  = hp.dsv4_engram_n_hash_cols();
+    const auto &   tmap    = model.dsv4_engram.token_map;
+    const int64_t  pad_id  = (hp.dsv4_engram_pad_token_id < tmap.size()) ? (int64_t) tmap[hp.dsv4_engram_pad_token_id] : 0;
+    const int64_t * mults   = model.dsv4_engram.multipliers.data() + (size_t) engram_li * max_ng;
+    const int64_t * primes  = model.dsv4_engram.primes.data()      + (size_t) engram_li * n_cols;
+    const int64_t * offsets = model.dsv4_engram.offsets.data()     + (size_t) engram_li * n_cols;
+    const auto & sl = slot(s);
+
+    for (int64_t t = 0; t < n; ++t) {
+        const int64_t p = pos0 + t;
+        bool blocked = false;
+        int64_t rolling = 0;
+        for (uint32_t shift = 0; shift < max_ng; ++shift) {
+            int64_t tok = pad_id;
+            if (!blocked) {
+                if (p < (int64_t) shift || (size_t) (p - (int64_t) shift) >= sl.engram_tokens.size()) {
+                    blocked = true;
+                } else {
+                    const int32_t src = sl.engram_tokens[(size_t) (p - (int64_t) shift)];
+                    if (src < 0) { // DEAD (-1)
+                        blocked = true;
+                    } else {
+                        tok = (int64_t) src;
+                    }
+                }
+            }
+            const int64_t prod = tok * mults[shift];
+            if (shift == 0) {
+                rolling = prod;
+            } else {
+                rolling ^= prod;
+                const uint32_t ng_off = (shift - 1) * n_heads;
+                for (uint32_t h = 0; h < n_heads; ++h) {
+                    const uint32_t col = ng_off + h;
+                    const uint64_t mod = (uint64_t) rolling % (uint64_t) primes[col];
+                    out_ids[(size_t) t * n_cols + col] = (int32_t) (mod + (uint64_t) offsets[col]);
+                }
+            }
+        }
+    }
 }
 
 void llama_memory_dsv4::clear(bool data) {
@@ -431,8 +528,10 @@ void llama_memory_dsv4::seq_cp(llama_seq_id src, llama_seq_id dst, llama_pos p0,
             dsv4_copy_range(vctx.get(), t, slab_off(t, src), slab_off(t, dst), bytes);
         };
         copy_slab(st.win_kv, slab_bytes(st.win_kv));
-        if (ratio) {
-            copy_slab(st.comp.ring, slab_bytes(st.comp.ring));
+        if (ratio && st.comp.out) {
+            if (st.comp.ring) {
+                copy_slab(st.comp.ring, slab_bytes(st.comp.ring));
+            }
             if (st.idx.ring) {
                 copy_slab(st.idx.ring, slab_bytes(st.idx.ring));
             }
@@ -444,6 +543,10 @@ void llama_memory_dsv4::seq_cp(llama_seq_id src, llama_seq_id dst, llama_pos p0,
                 }
             }
         }
+    }
+    if (!a.engram_tokens.empty() && !d.engram_tokens.empty()) {
+        std::fill(d.engram_tokens.begin(), d.engram_tokens.end(), -1);
+        std::copy(a.engram_tokens.begin(), a.engram_tokens.begin() + (size_t) n, d.engram_tokens.begin());
     }
     d.n = n;
     d.hw = a.hw;
@@ -653,8 +756,10 @@ void llama_memory_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id, 
         const int64_t geo[3] = { (int64_t) ratio, st.win_kv->ne[0], st.idx.head_dim };
         io.write(geo, sizeof(geo));
         io.write_tensor(st.win_kv, slab_off(st.win_kv, seq_id), slab_bytes(st.win_kv));
-        if (ratio) {
-            io.write_tensor(st.comp.ring, slab_off(st.comp.ring, seq_id), slab_bytes(st.comp.ring));
+        if (ratio && st.comp.out) {
+            if (st.comp.ring) {
+                io.write_tensor(st.comp.ring, slab_off(st.comp.ring, seq_id), slab_bytes(st.comp.ring));
+            }
             if (st.idx.ring) {
                 io.write_tensor(st.idx.ring, slab_off(st.idx.ring, seq_id), slab_bytes(st.idx.ring));
             }
@@ -668,6 +773,9 @@ void llama_memory_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id, 
                 }
             }
         }
+    }
+    if (!sl.engram_tokens.empty() && sl.n > 0) {
+        io.write(sl.engram_tokens.data(), (size_t) sl.n * sizeof(int32_t));
     }
 }
 
@@ -720,8 +828,10 @@ void llama_memory_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, ll
                 ggml_backend_tensor_set(t, io.read(bytes), slab_off(t, seq_id), bytes);
             };
             load(st.win_kv, slab_bytes(st.win_kv));
-            if (ratio) {
-                load(st.comp.ring, slab_bytes(st.comp.ring));
+            if (ratio && st.comp.out) {
+                if (st.comp.ring) {
+                    load(st.comp.ring, slab_bytes(st.comp.ring));
+                }
                 if (st.idx.ring) {
                     load(st.idx.ring, slab_bytes(st.idx.ring));
                 }
@@ -734,6 +844,12 @@ void llama_memory_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, ll
                         }
                     }
                 }
+            }
+        }
+        if (!sl.engram_tokens.empty()) {
+            std::fill(sl.engram_tokens.begin(), sl.engram_tokens.end(), -1);
+            if (n > 0) {
+                io.read_to(sl.engram_tokens.data(), (size_t) n * sizeof(int32_t));
             }
         }
     } catch (...) {
@@ -794,6 +910,9 @@ bool llama_memory_dsv4_context::apply() {
     }
     for (const auto & g : groups) {
         auto & sl = mem_->slot(g.slot);
+        if (ub.token && mem_->model.hparams.dsv4_engram_enabled()) {
+            mem_->record_engram_tokens(g.slot, g.pos0, ub.token + g.row0, g.n);
+        }
         sl.last_pos0 = sl.n;
         sl.last_n    = g.n;
         sl.n        += g.n;

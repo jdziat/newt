@@ -413,6 +413,7 @@ namespace GGUFMeta {
 
     template bool llama_model_loader::get_key<bool>       (enum llm_kv kid, bool & result,        bool required);
     template bool llama_model_loader::get_key<float>      (enum llm_kv kid, float & result,       bool required);
+    template bool llama_model_loader::get_key<int32_t>    (enum llm_kv kid, int32_t & result,     bool required);
     template bool llama_model_loader::get_key<uint32_t>   (enum llm_kv kid, uint32_t & result,    bool required);
     template bool llama_model_loader::get_key<std::string>(enum llm_kv kid, std::string & result, bool required);
 
@@ -900,7 +901,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(struct ggml_context * ctx
         } else {
             tensor = ggml_dup_tensor(ctx, cur);
         }
-        tp_tensors[tensor] = tp_entry{plan_name, sh};
+        tp_tensors[tensor] = tp_entry{plan_name, sh, {}};
     } else {
         tensor = ggml_dup_tensor(ctx, cur);
     }
@@ -914,6 +915,46 @@ struct ggml_tensor * llama_model_loader::create_tensor(struct ggml_context * ctx
 
     return tensor;
 
+}
+
+struct ggml_tensor * llama_model_loader::create_tensor_with_plan(
+        struct ggml_context * ctx, const std::string & name, const std::initializer_list<int64_t> & ne, int flags,
+        std::function<tp_shard(int)> plan_for_rank) {
+    if (!tp_active() || !plan_for_rank) {
+        return create_tensor(ctx, name, ne, flags);
+    }
+    LLAMA_LOG_DEBUG("%s: loading sharded tensor %s\n", __func__, name.c_str());
+    const struct ggml_tensor * cur = check_tensor_dims(name, ne, !(flags & TENSOR_NOT_REQUIRED));
+    if (cur == NULL) {
+        return NULL;
+    }
+    const bool duplicated = flags & TENSOR_DUPLICATED;
+    tp_tensor_shape full{};
+    for (int i = 0; i < 4; i++) {
+        full.ne[i] = cur->ne[i];
+    }
+    full.type = cur->type;
+    const tp_shard sh = plan_for_rank(tp->rank);
+    if (sh.kind == tp_split::EXCLUDED) {
+        size_data -= ggml_nbytes(cur);
+        n_created++;
+        return nullptr;
+    }
+    struct ggml_tensor * tensor = nullptr;
+    if (sh.kind != tp_split::NONE || sh.absent) {
+        const tp_tensor_shape ss = tp_shard_shape(sh, full);
+        tensor = ggml_new_tensor(ctx, cur->type, GGML_MAX_DIMS, ss.ne);
+    } else {
+        tensor = ggml_dup_tensor(ctx, cur);
+    }
+    tp_tensors[tensor] = tp_entry{name, sh, std::move(plan_for_rank)};
+    ggml_set_name(tensor, ggml_get_name(cur));
+    if (duplicated) {
+        size_data += ggml_nbytes(cur);
+    } else {
+        n_created++;
+    }
+    return tensor;
 }
 
 struct ggml_tensor * llama_model_loader::create_tensor_as_view(struct ggml_context * ctx, struct ggml_tensor * base, const std::string & name, const std::initializer_list<int64_t> & ne, size_t offset, bool required) {
@@ -1087,7 +1128,9 @@ void llama_model_loader::tp_stream_one(const ggml_tensor * cur, const llama_tens
     const auto            shares = tp->effective_shares();
     tp_loader_file_source src(files.at(w.idx).get());
     for (int r = 1; r < tp->n_ranks; r++) {
-        const tp_shard sh = tp_plan_shard(te->plan_name, full, r, shares, full.type, tp->n_head > 0 ? tp->n_head : 64, 0, tp->n_group, tp->q4x_ptr());
+        const tp_shard sh = te->plan_for_rank
+            ? te->plan_for_rank(r)
+            : tp_plan_shard(te->plan_name, full, r, shares, full.type, tp->n_head > 0 ? tp->n_head : 64, 0, tp->n_group, tp->q4x_ptr());
         if (sh.absent) {
             continue;
         }

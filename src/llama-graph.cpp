@@ -1077,27 +1077,74 @@ ggml_tensor * llm_graph_context::build_tequila_mm_id(
     return ggml_tequila_mul_mat_id(ctx0, tq.packed, tq.scales, tq.bias, cur, ids, tq.d_in);
 }
 
+static ggml_tensor * apply_flatquant_ost(
+        ggml_context * ctx0,
+        const llama_flatquant_ost & fq,
+        ggml_tensor * cur) {
+    if (!fq.pl || !fq.pr) {
+        return cur;
+    }
+    const int64_t ne0 = cur->ne[0];
+    const int64_t ne1 = cur->ne[1];
+    const int64_t ne2 = cur->ne[2];
+    const int64_t ne3 = cur->ne[3];
+    const int64_t d_l = fq.pl->ne[0];
+    const int64_t d_r = fq.pr->ne[0];
+    GGML_ASSERT(d_l * d_r == ne0);
+    ggml_tensor * x = cur;
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) {
+        x = ggml_cont(ctx0, ggml_cast(ctx0, x, GGML_TYPE_F32));
+    }
+    if (fq.ost_pre_scale) {
+        x = ggml_mul(ctx0, x, fq.ost_pre_scale);
+    }
+    const int64_t n_batch = ne1 * ne2 * ne3;
+    // x_mat: [d_r, d_l, n_batch] (row-major [n_batch, d_l, d_r]) -> (P_L (x) P_R) x = vec(P_L @ X @ P_R^T)
+    ggml_tensor * xm = ggml_reshape_3d(ctx0, x, d_r, d_l, n_batch);
+    ggml_tensor * y1 = ggml_mul_mat(ctx0, fq.pr, xm);                            // [d_r, d_l, n_batch]
+    ggml_tensor * yt = ggml_cont(ctx0, ggml_permute(ctx0, y1, 1, 0, 2, 3));      // [d_l, d_r, n_batch]
+    ggml_tensor * y2 = ggml_mul_mat(ctx0, fq.pl, yt);                            // [d_l, d_r, n_batch]
+    ggml_tensor * y  = ggml_cont(ctx0, ggml_permute(ctx0, y2, 1, 0, 2, 3));      // [d_r, d_l, n_batch]
+    if (ne3 > 1) {
+        y = ggml_reshape_4d(ctx0, y, ne0, ne1, ne2, ne3);
+    } else if (ne2 > 1) {
+        y = ggml_reshape_3d(ctx0, y, ne0, ne1, ne2);
+    } else {
+        y = ggml_reshape_2d(ctx0, y, ne0, ne1);
+    }
+    if (fq.ost_scale) {
+        y = ggml_mul(ctx0, y, fq.ost_scale);
+    }
+    return y;
+}
+
 ggml_tensor * llm_graph_context::build_littlebit_mm(
         const llama_littlebit_linear & lb,
         ggml_tensor * cur) const {
     // the op wants F32 activations with contiguous rows and a 2D shape [d_in, n]
+    const bool is_dense        = (lb.dense_weight != nullptr);
     const bool is_bitcos       = lb.tequila.is_bitcos();
     const bool is_tequila      = (lb.tequila.packed != nullptr);
     const bool is_nestquant_e8 = (lb.nestquant_e8.codes != nullptr);
     const bool is_flute        = (lb.flute.packed != nullptr);
     const bool is_qtip         = (lb.qtip.packed_bits != nullptr);
-    const int64_t d_in  = (is_bitcos || is_tequila) ? lb.tequila.d_in
+    const int64_t d_in  = is_dense                  ? lb.dense_weight->ne[0]
+                        : (is_bitcos || is_tequila) ? lb.tequila.d_in
                         : is_nestquant_e8           ? lb.nestquant_e8.d_in
                         : is_flute                  ? lb.flute.d_in
                         : is_qtip                   ? lb.qtip.d_in
                         : lb.primary.v->ne[1];
-    const int64_t d_out = is_bitcos       ? lb.tequila.bitcos_bitmap->ne[1]
+    const int64_t d_out = is_dense        ? lb.dense_weight->ne[1]
+                        : is_bitcos       ? lb.tequila.bitcos_bitmap->ne[1]
                         : is_tequila      ? lb.tequila.packed->ne[1]
                         : is_nestquant_e8 ? lb.nestquant_e8.codes->ne[1]
                         : is_flute        ? lb.flute.packed->ne[1]
                         : is_qtip         ? lb.qtip.packed_bits->ne[1]
                         : lb.primary.u->ne[1];
     GGML_ASSERT(cur->ne[0] == d_in);
+    if (lb.flatquant.pl) {
+        cur = apply_flatquant_ost(ctx0, lb.flatquant, cur);
+    }
     if (cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) {
         cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
     }
@@ -1105,7 +1152,9 @@ ggml_tensor * llm_graph_context::build_littlebit_mm(
     ggml_tensor * x = (cur->ne[2] != 1 || cur->ne[3] != 1) ? ggml_reshape_2d(ctx0, cur, d_in, n) : cur;
 
     ggml_tensor * y = nullptr;
-    if (is_bitcos) {
+    if (is_dense) {
+        y = ggml_mul_mat(ctx0, lb.dense_weight, x);
+    } else if (is_bitcos) {
         y = ggml_bitcos_mul_mat(ctx0, lb.tequila.bitcos_bitmap, lb.tequila.bitcos_signs,
                                 lb.tequila.bitcos_row_nz_off, lb.tequila.bitcos_scales,
                                 lb.tequila.bitcos_bias, x, d_in);
@@ -1357,8 +1406,8 @@ void llm_graph_context::build_tucker_gate_up_pre(
     y_tk_gate = nullptr;
     const llama_littlebit_linear * up_lb   = find_littlebit_linear(up_w);
     const llama_littlebit_linear * gate_lb = find_littlebit_linear(gate_w);
-    const bool up_has_tk   = (up_lb   && up_lb->tucker.is_active());
-    const bool gate_has_tk = (gate_lb && gate_lb->tucker.is_active());
+    const bool up_has_tk   = (up_lb   && up_lb->tucker.is_active()   && up_lb->flatquant.pl   == nullptr);
+    const bool gate_has_tk = (gate_lb && gate_lb->tucker.is_active() && gate_lb->flatquant.pl == nullptr);
     if (!up_has_tk && !gate_has_tk) {
         return;
     }
@@ -1396,11 +1445,12 @@ ggml_tensor * llm_graph_context::build_tucker_down_hoist(
         return nullptr;
     }
     const llama_littlebit_linear * down_lb = find_littlebit_linear(down_w);
-    if (!down_lb || !down_lb->tucker.is_active()) {
+    if (!down_lb || !down_lb->tucker.is_active() || down_lb->flatquant.pl != nullptr) {
         return nullptr;
     }
     // Keep standalone Tucker-only linears on the normal path
-    const bool has_base = (down_lb->dense_weight != nullptr) || down_lb->tequila.is_bitcos() ||
+    const bool has_base = (down_lb->dense_weight != nullptr) || (down_lb->tdmoe.core != nullptr) ||
+                          down_lb->tequila.is_bitcos() ||
                           (down_lb->tequila.packed != nullptr) || (down_lb->nestquant_e8.codes != nullptr) ||
                           (down_lb->flute.packed != nullptr) || (down_lb->qtip.packed_bits != nullptr) ||
                           (down_lb->primary.u != nullptr);
@@ -1436,19 +1486,24 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
         ggml_tensor * ids,
         bool skip_tucker,
         ggml_tensor * tucker_y_pre) const {
+    if (lb.flatquant.pl) {
+        cur = apply_flatquant_ost(ctx0, lb.flatquant, cur);
+    }
     // the op wants F32 activations [d_in, n_x, n_tokens] with contiguous rows
     if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float)) {
         cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
     }
     const bool is_dense        = (lb.dense_weight != nullptr);
+    const bool is_tdmoe        = (lb.tdmoe.core != nullptr);
     const bool is_bitcos       = lb.tequila.is_bitcos();
     const bool is_tequila      = (lb.tequila.packed != nullptr);
     const bool is_nestquant_e8 = (lb.nestquant_e8.codes != nullptr);
     const bool is_flute        = (lb.flute.packed != nullptr);
     const bool is_qtip         = (lb.qtip.packed_bits != nullptr);
-    const bool is_tucker_only  = !is_dense && !is_bitcos && !is_tequila && !is_nestquant_e8 &&
+    const bool is_tucker_only  = !is_dense && !is_tdmoe && !is_bitcos && !is_tequila && !is_nestquant_e8 &&
                                  !is_flute && !is_qtip && (lb.primary.u == nullptr) && lb.tucker.is_active();
     const int64_t d_out = is_dense        ? lb.dense_weight->ne[1]
+                        : is_tdmoe        ? lb.tdmoe.u->ne[1]
                         : is_bitcos       ? lb.tequila.bitcos_bitmap->ne[1]
                         : is_tequila      ? lb.tequila.packed->ne[1]
                         : is_nestquant_e8 ? lb.nestquant_e8.codes->ne[1]
@@ -1472,6 +1527,14 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
     bool fused_tequila_overlays = false;
     if (is_dense) {
         y = ggml_mul_mat_id(ctx0, lb.dense_weight, cur, ids);
+    } else if (is_tdmoe) {
+        // Amortized 3-step TD-MoE Tucker contraction:
+        //   1) x_proj = V_shared @ x         (computed ONCE when cur->ne[1] == 1!)
+        //   2) z      = Core[e]  @ x_proj    (tiny per-expert core MUL_MAT_ID)
+        //   3) y      = U_shared @ z         (shared output projection)
+        ggml_tensor * x_proj = ggml_mul_mat(ctx0, lb.tdmoe.v, cur);
+        ggml_tensor * z      = ggml_mul_mat_id(ctx0, lb.tdmoe.core, x_proj, ids);
+        y                    = ggml_mul_mat(ctx0, lb.tdmoe.u, z);
     } else if (is_bitcos) {
         y = ggml_bitcos_mul_mat_id(ctx0, lb.tequila.bitcos_bitmap, lb.tequila.bitcos_signs,
                                    lb.tequila.bitcos_row_nz_off, lb.tequila.bitcos_scales,

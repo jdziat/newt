@@ -10,6 +10,7 @@
 #include "ggml-cpp.h"
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
@@ -102,6 +103,7 @@ struct llama_model_loader {
     struct tp_entry {
         std::string plan_name; // name the shard was planned under (a duplicated token_embd plans as output.weight)
         tp_shard    shard;
+        std::function<tp_shard(int)> plan_for_rank; // optional custom per-rank shard planner (QTIP/FLUTE/Tier-2 sub-tensors)
     };
     std::unordered_map<const ggml_tensor *, tp_entry> tp_tensors; // created tensor -> its shard
     bool tp_active() const { return tp && tp->enabled; }
@@ -176,6 +178,8 @@ struct llama_model_loader {
     const struct ggml_tensor * check_tensor_dims(const std::string & name, const std::vector<int64_t> & ne, bool required) const;
 
     struct ggml_tensor * create_tensor(struct ggml_context * ctx, const std::string & name, const std::initializer_list<int64_t> & ne, int flags = 0);
+    struct ggml_tensor * create_tensor_with_plan(struct ggml_context * ctx, const std::string & name, const std::initializer_list<int64_t> & ne, int flags,
+                                                 std::function<tp_shard(int)> plan_for_rank);
 
     // a row slice [row0, row0 + n_rows) of a fused weight already created with create_tensor (not a file tensor, so not counted)
     struct ggml_tensor * create_row_view(struct ggml_context * ctx, struct ggml_tensor * fused, const std::string & name, int64_t row0, int64_t n_rows);

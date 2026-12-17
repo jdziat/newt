@@ -1,0 +1,140 @@
+{#- DeepSeek-V4.1 chat template (DSML tool calling). Port of encoding_dsv41.py:
+    - Leading-space DSML tags: <｜DSML｜ calls>, <｜DSML｜ invoke>, <｜DSML｜ parameter>
+    - <｜System｜> leading token when system message or reasoning effort is present, and for mid-conversation system messages
+    - Numeric reasoning effort: "Reasoning Effort: {budget} (range 1-100, ...)" (int 1..100 or low=50 / high=75 / max=100; default high) -#}
+{{- bos_token -}}
+{%- macro text_of(c, sep) -%}
+{%- if c is string -%}{{- c -}}
+{%- elif c is not none -%}{%- for p in c -%}{%- if p['type'] != 'text' -%}{{- raise_exception('deepseek41 chat template: only text content parts are supported, got ' + p['type']) -}}{%- endif -%}{{- (sep if not loop.first else '') + p['text'] -}}{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+{%- set think = enable_thinking is defined and enable_thinking -%}
+{%- set has_tools = tools is defined and tools is not none and tools | length > 0 -%}
+{%- set drop_thinking = not has_tools -%}
+{%- set raw_effort = reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none) else 'high' -%}
+{%- if raw_effort == 'low' -%}{%- set budget = 50 -%}
+{%- elif raw_effort == 'high' -%}{%- set budget = 75 -%}
+{%- elif raw_effort == 'max' -%}{%- set budget = 100 -%}
+{%- elif raw_effort is integer and raw_effort >= 1 and raw_effort <= 100 -%}{%- set budget = raw_effort -%}
+{%- else -%}{{- raise_exception('deepseek41 chat template: reasoning_effort must be int in [1,100] or low/high/max, got ' + raw_effort | string) -}}{%- endif -%}
+{%- set effort_prompt = ('Reasoning Effort: ' + (budget | string) + ' (range 1-100, the higher the value, the more thorough the reasoning)\n\n') if think else '' -%}
+{%- set tools_block -%}
+{{- '## Tools\n\nYou have access to a set of tools to help answer the user\'s question. You can invoke tools by writing a "<｜DSML｜ calls>" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="$TOOL_NAME">\n<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name="$TOOL_NAME2">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n' -}}
+{%- if has_tools -%}{%- for t in tools -%}{{- t['function'] | tojson -}}{%- if not loop.last -%}{{- '\n' -}}{%- endif -%}{%- endfor -%}{%- endif -%}
+{{- '\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n' -}}
+{%- endset -%}
+{%- set ns = namespace(last_user=-1, in_run=false, run_start=0, run_end=0, n_tools=0, slot=0, key=0, rank=0, pick=-1, last_tc=[], args='', calls='', part='', go=true, sys_done=false) -%}
+{%- for m in messages -%}
+{%- if m['role'] in ['user', 'tool'] or (m['role'] == 'system' and loop.index0 > 0) -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- if effort_prompt or (messages | length > 0 and messages[0]['role'] == 'system') or has_tools -%}{{- '<｜System｜>' -}}{%- endif -%}
+{{- effort_prompt -}}
+{%- if has_tools and (messages | length == 0 or messages[0]['role'] != 'system') -%}{{- '\n\n' + tools_block -}}{%- set ns.sys_done = true -%}{%- endif -%}
+{%- for m in messages -%}
+{%- set i = loop.index0 -%}
+{%- set role = m['role'] -%}
+{%- if role == 'system' -%}
+{%- if i > 0 -%}{{- '<｜System｜>' -}}{%- endif -%}
+{{- text_of(m['content'], '\n') -}}
+{%- if has_tools and not ns.sys_done -%}{{- '\n\n' + tools_block -}}{%- set ns.sys_done = true -%}{%- endif -%}
+{%- set ns.in_run = false -%}
+{%- if i > 0 -%}
+{%- set nxt = messages[i + 1] if i + 1 < messages | length else none -%}
+{%- if (nxt is none and add_generation_prompt) or (nxt is not none and nxt['role'] == 'assistant') -%}
+{{- '<｜Assistant｜>' -}}
+{%- if think and (not drop_thinking or i >= ns.last_user) -%}{{- '<think>' -}}{%- else -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}
+{%- endif -%}
+{%- elif role == 'user' or role == 'tool' -%}
+{%- if not ns.in_run -%}
+{%- set ns.in_run = true -%}
+{%- set ns.run_start = i -%}
+{%- set ns.run_end = i -%}
+{%- set ns.n_tools = 0 -%}
+{%- set ns.slot = 0 -%}
+{%- set ns.go = true -%}
+{%- for r in messages -%}
+{%- if loop.index0 > i and ns.go -%}
+{%- if r['role'] in ['user', 'tool'] -%}{%- set ns.run_end = loop.index0 -%}{%- else -%}{%- set ns.go = false -%}{%- endif -%}
+{%- endif -%}
+{%- endfor -%}
+{%- for r in messages -%}
+{%- if loop.index0 >= ns.run_start and loop.index0 <= ns.run_end and r['role'] == 'tool' -%}{%- set ns.n_tools = ns.n_tools + 1 -%}{%- endif -%}
+{%- endfor -%}
+{{- '<｜User｜>' -}}
+{%- else -%}
+{{- '\n\n' -}}
+{%- endif -%}
+{%- if role == 'user' -%}
+{{- text_of(m['content'], '\n') -}}
+{%- else -%}
+{%- set ns.pick = i -%}
+{%- if ns.n_tools > 1 -%}
+{%- set ns.pick = -1 -%}
+{%- for cand in messages -%}
+{%- set ci = loop.index0 -%}
+{%- if ci >= ns.run_start and ci <= ns.run_end and cand['role'] == 'tool' and ns.pick < 0 -%}
+{%- set ns.key = 0 -%}
+{%- for tc in ns.last_tc -%}{%- if tc['id'] is defined and tc['id'] and tc['id'] == cand['tool_call_id'] -%}{%- set ns.key = loop.index0 -%}{%- endif -%}{%- endfor -%}
+{%- set ns.rank = 0 -%}
+{%- for other in messages -%}
+{%- set oi = loop.index0 -%}
+{%- if oi >= ns.run_start and oi <= ns.run_end and other['role'] == 'tool' and oi != ci -%}
+{%- set ons = namespace(k=0) -%}
+{%- for tc in ns.last_tc -%}{%- if tc['id'] is defined and tc['id'] and tc['id'] == other['tool_call_id'] -%}{%- set ons.k = loop.index0 -%}{%- endif -%}{%- endfor -%}
+{%- if ons.k < ns.key or (ons.k == ns.key and oi < ci) -%}{%- set ns.rank = ns.rank + 1 -%}{%- endif -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if ns.rank == ns.slot -%}{%- set ns.pick = ci -%}{%- endif -%}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- set tm = messages[ns.pick] -%}
+{{- '<tool_result>' + text_of(tm['content'], '\n\n') + '</tool_result>' -}}
+{%- set ns.slot = ns.slot + 1 -%}
+{%- endif -%}
+{%- if i == ns.run_end -%}
+{%- set nxt = messages[i + 1] if i + 1 < messages | length else none -%}
+{%- if (nxt is none and add_generation_prompt) or (nxt is not none and nxt['role'] == 'assistant') -%}
+{{- '<｜Assistant｜>' -}}
+{%- if think and (not drop_thinking or i >= ns.last_user) -%}{{- '<think>' -}}{%- else -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}
+{%- set ns.in_run = false -%}
+{%- endif -%}
+{%- elif role == 'assistant' -%}
+{%- set ns.in_run = false -%}
+{%- if think and (not drop_thinking or i > ns.last_user) -%}
+{{- (m['reasoning_content'] if (m['reasoning_content'] is defined and m['reasoning_content'] is string) else '') + '</think>' -}}
+{%- endif -%}
+{{- text_of(m['content'], '\n') -}}
+{%- if m['tool_calls'] is defined and m['tool_calls'] is not none and m['tool_calls'] | length > 0 -%}
+{%- set ns.calls = '' -%}
+{%- for tc in m['tool_calls'] -%}
+{%- set f = tc['function'] -%}
+{%- set a = f['arguments'] -%}
+{%- set ns.args = '' -%}
+{%- if a is mapping -%}
+{%- for k, v in a.items() -%}
+{%- if v is string -%}{%- set ns.part = '<｜DSML｜ parameter name="' + k + '" string="true">' + v + '</｜DSML｜ parameter>' -%}
+{%- else -%}{%- set ns.part = '<｜DSML｜ parameter name="' + k + '" string="false">' + (v | tojson) + '</｜DSML｜ parameter>' -%}{%- endif -%}
+{%- set ns.args = ns.args + ('\n' if not loop.first else '') + ns.part -%}
+{%- endfor -%}
+{%- elif a is string -%}
+{%- if a | trim | length == 0 -%}{%- set ns.args = '' -%}
+{%- else -%}{%- set ns.args = '<｜DSML｜ parameter name="arguments" string="true">' + a + '</｜DSML｜ parameter>' -%}{%- endif -%}
+{%- else -%}
+{{- raise_exception('deepseek41 chat template: tool call arguments must be a JSON object') -}}
+{%- endif -%}
+{%- set ns.calls = ns.calls + ('\n' if not loop.first else '') + '<｜DSML｜ invoke name="' + f['name'] + '">\n' + ns.args + '\n</｜DSML｜ invoke>' -%}
+{%- endfor -%}
+{{- '\n\n<｜DSML｜ calls>\n' + ns.calls + '\n</｜DSML｜ calls>' -}}
+{%- set ns.last_tc = m['tool_calls'] -%}
+{%- endif -%}
+{{- eos_token -}}
+{%- else -%}
+{{- raise_exception('deepseek41 chat template: unsupported role ' + role + ' (only system, user, assistant, tool)') -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt and messages | length > 0 and messages[messages | length - 1]['role'] not in ['user', 'tool'] and not (messages[messages | length - 1]['role'] == 'system' and messages | length > 1) -%}
+{{- '<｜Assistant｜>' -}}{%- if think -%}{{- '<think>' -}}{%- else -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}
