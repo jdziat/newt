@@ -41,6 +41,8 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_DEAGLE,
     COMMON_SPECULATIVE_TYPE_DSPARK,
     COMMON_SPECULATIVE_TYPE_ZAYA_DIFF,
+    COMMON_SPECULATIVE_TYPE_PEARL,
+    COMMON_SPECULATIVE_TYPE_PEAGLE,
     COMMON_SPECULATIVE_TYPE_AUTO
 };
 
@@ -60,7 +62,13 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"deagle",         COMMON_SPECULATIVE_TYPE_DEAGLE},
     {"dspark",         COMMON_SPECULATIVE_TYPE_DSPARK},
     {"zaya_diff",      COMMON_SPECULATIVE_TYPE_ZAYA_DIFF},
-    {"single_forward", COMMON_SPECULATIVE_TYPE_ZAYA_DIFF}
+    {"single_forward", COMMON_SPECULATIVE_TYPE_ZAYA_DIFF},
+    {"pearl",          COMMON_SPECULATIVE_TYPE_PEARL},
+    {"pearl_spec",     COMMON_SPECULATIVE_TYPE_PEARL},
+    {"pearl-spec",     COMMON_SPECULATIVE_TYPE_PEARL},
+    {"peagle",         COMMON_SPECULATIVE_TYPE_PEAGLE},
+    {"p_eagle",        COMMON_SPECULATIVE_TYPE_PEAGLE},
+    {"p-eagle",        COMMON_SPECULATIVE_TYPE_PEAGLE}
 };
 
 struct common_speculative_config {
@@ -1374,7 +1382,13 @@ struct common_speculative_state_zaya_diff : public common_speculative_state {
         mask_token = llama_model_zaya_diff_mask_token(model);
         const char * em = getenv("LLAMA_ZAYA_DIFF_MASK");
         use_mask_block = (em && em[0] == '1' && mask_token >= 0);
-        const char * esf = getenv("LLAMA_ZAYA_DIFF_SINGLE_FORWARD");
+        const char * esf = getenv("LLAMA_ZAYA_SINGLE_FORWARD");
+        if (!esf) {
+            esf = getenv("LLAMA_ZAYA_DIFF_SF");
+        }
+        if (!esf) {
+            esf = getenv("LLAMA_ZAYA_DIFF_SINGLE_FORWARD");
+        }
         use_single_fwd = (mask_token >= 0) && (!esf || esf[0] != '0');
     }
 
@@ -2429,6 +2443,521 @@ struct common_speculative_state_ngram_cache : public common_speculative_state {
     }
 };
 
+// ---------------------------------------------------------------------------
+// PEARL Async Draft-Verify Overlap Speculative State (Liu et al. ICLR 2025/2026)
+// ---------------------------------------------------------------------------
+struct common_speculative_state_pearl : public common_speculative_state {
+    llama_context                         * ctx_tgt = nullptr;
+    std::unique_ptr<common_speculative_state>    inner;
+    llama_pearl_engine                    * engine  = nullptr;
+    common_params_speculative                    bg_params;
+    int32_t                                      last_n_drafted        = 0;
+    bool                                         async_overlap_enabled = false;
+    bool                                         has_predicted_tail    = false;
+    llama_token                             last_predicted_tail   = 0;
+
+    // Only independent-context drafters (separate ctx_dft or pure-CPU n-gram drafters)
+    // may execute on the background worker thread concurrently with target verification.
+    // Drafters that touch ctx_tgt (peagle, zaya_diff, eagle3, dflash, mtp, etc.) must
+    // run synchronously on the caller thread.
+    static bool is_async_safe_inner(const common_speculative_state * st) {
+        if (!st) {
+            return false;
+        }
+        switch (st->type) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT:
+                return static_cast<const common_speculative_state_draft *>(st)->vocab_cmpt;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static int32_t pearl_bg_draft_cb(
+            const llama_token * prefix_tokens,
+            int32_t                  n_prefix,
+            int32_t                  n_past,
+            int32_t                  n_draft,
+            llama_token       * out_tokens,
+            float                  * out_probs,
+            const void             * cancel_token,
+            void                   * user_data) {
+        GGML_UNUSED(n_past);
+        GGML_UNUSED(out_probs);
+        auto * self = static_cast<common_speculative_state_pearl *>(user_data);
+        if (!self || !self->inner || !self->async_overlap_enabled || !prefix_tokens || n_prefix <= 0 || n_draft <= 0) {
+            return 0;
+        }
+        if (llama_pearl_is_cancelled(cancel_token)) {
+            return 0;
+        }
+        common_params_speculative p = self->bg_params;
+        p.n_max = n_draft;
+        llama_tokens prompt_pref;
+        if (n_prefix > 1) {
+            prompt_pref.assign(prefix_tokens, prefix_tokens + (n_prefix - 1));
+        }
+        const llama_token anchor = prefix_tokens[n_prefix - 1];
+        llama_tokens drafted;
+        self->inner->draft(p, prompt_pref, anchor, drafted);
+        if (llama_pearl_is_cancelled(cancel_token)) {
+            return 0;
+        }
+        const int32_t k = std::min<int32_t>((int32_t) drafted.size(), n_draft);
+        for (int32_t i = 0; i < k; ++i) {
+            out_tokens[i] = drafted[(size_t) i];
+        }
+        return k;
+    }
+
+    common_speculative_state_pearl(
+            enum common_speculative_type              type,
+            llama_context                      * ctx_tgt,
+            std::unique_ptr<common_speculative_state> inner_drafter,
+            const common_params_speculative         & params)
+        : common_speculative_state(type)
+        , ctx_tgt(ctx_tgt)
+        , inner(std::move(inner_drafter))
+        , bg_params(params) {
+        const auto * model = llama_get_model(ctx_tgt);
+        const auto * vocab = llama_model_get_vocab(model);
+        const int32_t n_vocab = std::max<int32_t>(1, llama_vocab_n_tokens(vocab));
+        async_overlap_enabled = is_async_safe_inner(inner.get());
+        if (inner && !async_overlap_enabled) {
+            LOG_WRN("%s: PEARL inner drafter '%s' uses target context ctx_tgt; disabling async background worker overlap and running synchronously\n",
+                    __func__, common_speculative_type_to_str(inner->type).c_str());
+        }
+        llama_pearl_config cfg = llama_pearl_config_default(n_vocab);
+        cfg.gamma_max      = std::max<int32_t>(cfg.gamma_min, std::min<int32_t>(12, params.n_max > 0 ? params.n_max : 12));
+        cfg.gamma_init     = std::clamp<int32_t>(4, cfg.gamma_min, cfg.gamma_max);
+        cfg.enable_overlap = async_overlap_enabled;
+        engine = llama_pearl_create(
+                &cfg,
+                async_overlap_enabled ? &common_speculative_state_pearl::pearl_bg_draft_cb : nullptr,
+                nullptr,
+                nullptr,
+                this);
+    }
+
+    ~common_speculative_state_pearl() override {
+        if (engine) {
+            llama_pearl_stats st{};
+            llama_pearl_get_stats(engine, &st);
+            LOG_INF("%s: PEARL stats: steps=%llu, hits=%llu, cancels=%llu, pre_rejects=%llu, mean_acc=%.2f, gamma=%d, overlapped=%.1f ms\n",
+                    __func__,
+                    (unsigned long long) st.total_steps,
+                    (unsigned long long) st.overlap_hits,
+                    (unsigned long long) st.overlap_cancels,
+                    (unsigned long long) st.pre_verify_rejects,
+                    st.mean_accept_len,
+                    st.current_gamma,
+                    st.overlapped_ms);
+            // Always destroy engine BEFORE inner so the background worker thread joins cleanly.
+            llama_pearl_destroy(engine);
+            engine = nullptr;
+        }
+    }
+
+    void begin(const llama_tokens & prompt) override {
+        if (engine) {
+            llama_pearl_reset(engine);
+        }
+        if (inner) {
+            inner->begin(prompt);
+        }
+        last_n_drafted      = 0;
+        has_predicted_tail  = false;
+        last_predicted_tail = 0;
+    }
+
+    void draft(
+            const common_params_speculative & params,
+            const llama_tokens         & prompt_tgt,
+            llama_token                  id_last,
+            llama_tokens               & result) override {
+        result.clear();
+        if (!engine || !inner) {
+            return;
+        }
+        const int32_t n_past = (int32_t) prompt_tgt.size();
+        const int32_t gamma  = std::clamp<int32_t>(
+                llama_pearl_get_gamma(engine), 1, std::max<int32_t>(1, params.n_max));
+
+        // 1. Attempt zero-bubble overlap hit from the background post-verify worker (async-safe drafters only).
+        //    take_prefetch validates bg_out_tokens[0] == id_last (target bonus token) and returns bg_out_tokens[1..].
+        if (async_overlap_enabled) {
+            const bool tail_matches = !prompt_tgt.empty() && has_predicted_tail && prompt_tgt.back() == last_predicted_tail;
+            if (tail_matches) {
+                result.resize((size_t) gamma);
+                const int32_t hit = llama_pearl_take_prefetch(engine, id_last, n_past, result.data(), gamma);
+                if (hit > 0) {
+                    result.resize((size_t) hit);
+                } else {
+                    result.clear();
+                }
+            } else {
+                llama_pearl_cancel_prefetch(engine);
+            }
+        }
+
+        if (result.empty()) {
+            if (async_overlap_enabled) {
+                llama_pearl_cancel_prefetch(engine);
+            }
+            common_params_speculative p = params;
+            p.n_max = gamma;
+            inner->draft(p, prompt_tgt, id_last, result);
+            if ((int32_t) result.size() > gamma) {
+                result.resize((size_t) gamma);
+            }
+        }
+
+        has_predicted_tail = false;
+        last_n_drafted     = (int32_t) result.size();
+
+        // 2. Launch async post-verify speculative continuation while target verifies this draft:
+        //    prefetch 1 + gamma tokens starting after `result` so slot 0 predicts the target bonus token
+        //    (validated against next step's `id_last`) and slots 1..gamma provide the next draft.
+        if (async_overlap_enabled && !result.empty()) {
+            bg_params = params;
+            llama_tokens predicted;
+            predicted.reserve(prompt_tgt.size() + 1 + result.size());
+            predicted.insert(predicted.end(), prompt_tgt.begin(), prompt_tgt.end());
+            predicted.push_back(id_last);
+            predicted.insert(predicted.end(), result.begin(), result.end());
+            const int32_t prefetch_gamma = std::clamp<int32_t>(
+                    llama_pearl_get_gamma(engine), 1, std::max<int32_t>(1, params.n_max));
+            if (llama_pearl_prefetch_async(
+                        engine,
+                        predicted.data(),
+                        (int32_t) predicted.size(),
+                        n_past + 1 + (int32_t) result.size(),
+                        1 + prefetch_gamma)) {
+                last_predicted_tail = result.back();
+                has_predicted_tail  = true;
+            }
+        }
+    }
+
+    void accept(uint16_t n_accepted) override {
+        if (engine) {
+            if (async_overlap_enabled) {
+                if (last_n_drafted > 0 && (int32_t) n_accepted < last_n_drafted) {
+                    // Any rejection invalidates the speculative continuation: cancel & drain worker immediately.
+                    llama_pearl_cancel_prefetch(engine);
+                    has_predicted_tail = false;
+                } else {
+                    // Always drain background worker to idle before calling inner->accept() so
+                    // inner->draft() and inner->accept() can never race.
+                    llama_pearl_wait_prefetch(engine);
+                }
+            }
+            llama_pearl_observe_accept(engine, last_n_drafted, (int32_t) n_accepted);
+        }
+        if (inner && n_accepted > 0) {
+            inner->accept(n_accepted);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// P-EAGLE Single-Pass Parallel Block Drafting State
+// ---------------------------------------------------------------------------
+struct common_speculative_state_peagle : public common_speculative_state {
+    llama_context        * ctx_tgt               = nullptr;
+    llama_eagle3         * eagle3_head           = nullptr;
+    llama_dflash         * dflash_head           = nullptr;
+    llama_peagle_drafter * drafter               = nullptr;
+    int32_t                     n_vocab               = 0;
+    int32_t                     n_embd                = 0;
+    int32_t                     block_size            = 8;
+    bool                        dflash_features_stale = true;
+    std::vector<float>          features_buf;
+
+    void materialize_dflash_features() {
+        if (!dflash_head || dflash_features_stale) {
+            return;
+        }
+        dflash_features_stale = true;
+
+        const int n_feat        = llama_dflash_get_n_feature_layers(dflash_head);
+        const int32_t * indices = llama_dflash_get_layer_indices(dflash_head);
+        const int df_n_embd     = llama_dflash_get_n_embd(dflash_head);
+        if (!indices || n_feat <= 0 || df_n_embd <= 0) {
+            return;
+        }
+
+        const int n_captured = llama_get_layer_output_n_tokens(ctx_tgt, indices[0]);
+        if (n_captured <= 0) {
+            return;
+        }
+
+        const int feat_dim = n_feat * df_n_embd;
+        std::vector<float> features((size_t) feat_dim * (size_t) n_captured, 0.0f);
+        for (int t = 0; t < n_captured; ++t) {
+            for (int j = 0; j < n_feat; ++j) {
+                float * lh = llama_get_layer_output(ctx_tgt, indices[j]);
+                if (lh) {
+                    std::memcpy(
+                            features.data() + (size_t) t * (size_t) feat_dim + (size_t) j * (size_t) df_n_embd,
+                            lh + (size_t) t * (size_t) df_n_embd,
+                            (size_t) df_n_embd * sizeof(float));
+                }
+            }
+        }
+
+        const int kv_len = llama_dflash_get_kv_len(dflash_head);
+        std::vector<int32_t> positions((size_t) n_captured);
+        for (int i = 0; i < n_captured; ++i) {
+            positions[(size_t) i] = kv_len + i;
+        }
+
+        llama_dflash_materialize(dflash_head, features.data(), positions.data(), n_captured);
+    }
+
+    static bool peagle_forward_cb(
+            const llama_token * block_tokens,
+            const float            * block_queries,
+            const float            * attn_mask,
+            int32_t                  n_past,
+            int32_t                  block_len,
+            float                  * out_logits,
+            void                   * user_data) {
+        GGML_UNUSED(block_queries);
+        GGML_UNUSED(attn_mask);
+        auto * self = static_cast<common_speculative_state_peagle *>(user_data);
+        if (!self || !block_tokens || block_len <= 0 || !out_logits) {
+            return false;
+        }
+        if (self->eagle3_head) {
+            float * h_last = llama_get_embeddings_last(self->ctx_tgt);
+            if (!h_last) {
+                return false;
+            }
+            const int32_t d_vocab = llama_eagle3_get_draft_vocab_size(self->eagle3_head);
+            const int32_t * d2t   = llama_eagle3_get_d2t(self->eagle3_head);
+            if (d_vocab > 0 && d_vocab != self->n_vocab && !d2t) {
+                // Compressed draft vocab without a d2t mapping cannot be safely expanded to target vocab.
+                return false;
+            }
+            const int n_feat = llama_eagle3_get_n_feature_layers(self->eagle3_head);
+            if (n_feat <= 0) {
+                return false;
+            }
+            const int32_t * indices = llama_eagle3_get_layer_indices(self->eagle3_head);
+            self->features_buf.resize((size_t) n_feat * (size_t) self->n_embd);
+            for (int j = 0; j < n_feat; ++j) {
+                float * lh = indices ? llama_get_layer_output(self->ctx_tgt, indices[j]) : nullptr;
+                std::memcpy(
+                        self->features_buf.data() + (size_t) j * (size_t) self->n_embd,
+                        lh ? lh : h_last,
+                        (size_t) self->n_embd * sizeof(float));
+            }
+            llama_eagle3_reset(self->eagle3_head);
+            float * all_logits = llama_eagle3_eval_multistep(
+                    self->eagle3_head,
+                    self->features_buf.data(),
+                    block_tokens[0],
+                    block_len > 1 ? block_tokens[1] : 0,
+                    block_len);
+            if (!all_logits) {
+                return false;
+            }
+            int32_t step_vocab = self->n_vocab;
+            if (block_len >= 2) {
+                const float * r0 = llama_eagle3_get_multistep_logits(self->eagle3_head, 0);
+                const float * r1 = llama_eagle3_get_multistep_logits(self->eagle3_head, 1);
+                if (!r0 || !r1 || r1 <= r0) {
+                    return false;
+                }
+                step_vocab = (int32_t) (r1 - r0);
+            }
+            if (step_vocab == self->n_vocab) {
+                for (int32_t s = 0; s < block_len; ++s) {
+                    const float * step_logits = llama_eagle3_get_multistep_logits(self->eagle3_head, s);
+                    if (!step_logits) {
+                        return false;
+                    }
+                    std::memcpy(
+                            out_logits + (size_t) s * (size_t) self->n_vocab,
+                            step_logits,
+                            (size_t) self->n_vocab * sizeof(float));
+                }
+                return true;
+            }
+            if (d_vocab > 0 && step_vocab == d_vocab && d2t != nullptr) {
+                for (int32_t s = 0; s < block_len; ++s) {
+                    const float * step_logits = llama_eagle3_get_multistep_logits(self->eagle3_head, s);
+                    if (!step_logits) {
+                        return false;
+                    }
+                    float * dst = out_logits + (size_t) s * (size_t) self->n_vocab;
+                    std::fill(dst, dst + self->n_vocab, -INFINITY);
+                    for (int32_t i = 0; i < d_vocab; ++i) {
+                        const int32_t tgt_idx = i + d2t[i];
+                        if (tgt_idx >= 0 && tgt_idx < self->n_vocab) {
+                            const float b = step_logits[i];
+                            if (dst[tgt_idx] == -INFINITY) {
+                                dst[tgt_idx] = b;
+                            } else {
+                                const float a = dst[tgt_idx];
+                                dst[tgt_idx] = (a > b) ? a + std::log1p(std::exp(b - a))
+                                                       : b + std::log1p(std::exp(a - b));
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+        if (self->dflash_head) {
+            const int kv_len = llama_dflash_get_kv_len(self->dflash_head);
+            if (kv_len <= 0) {
+                return false;
+            }
+            const int df_blk = llama_dflash_get_block_size(self->dflash_head);
+            if (df_blk < 2) {
+                return false;
+            }
+            const int32_t mask_id = llama_dflash_get_mask_token_id(self->dflash_head);
+            std::vector<llama_token> df_toks((size_t) df_blk, mask_id > 0 ? mask_id : block_tokens[0]);
+            df_toks[0] = block_tokens[0];
+            float * df_logits = llama_dflash_decode(self->dflash_head, df_toks.data(), kv_len);
+            if (!df_logits) {
+                return false;
+            }
+            const int n_copy = std::min<int>(block_len, df_blk - 1);
+            // DFlash positions 1..n_copy predict the continuation tokens after anchor.
+            std::memcpy(
+                    out_logits,
+                    df_logits + (size_t) self->n_vocab,
+                    (size_t) n_copy * (size_t) self->n_vocab * sizeof(float));
+            for (int j = n_copy; j < block_len; ++j) {
+                std::memcpy(
+                        out_logits + (size_t) j * (size_t) self->n_vocab,
+                        df_logits + (size_t) n_copy * (size_t) self->n_vocab,
+                        (size_t) self->n_vocab * sizeof(float));
+            }
+            GGML_UNUSED(n_past);
+            return true;
+        }
+        return false;
+    }
+
+    common_speculative_state_peagle(
+            enum common_speculative_type      type,
+            llama_context              * ctx_tgt,
+            const common_params_speculative & params)
+        : common_speculative_state(type), ctx_tgt(ctx_tgt) {
+        const auto * model = llama_get_model(ctx_tgt);
+        const auto * vocab = llama_model_get_vocab(model);
+        n_vocab    = std::max<int32_t>(1, llama_vocab_n_tokens(vocab));
+        n_embd     = std::max<int32_t>(0, llama_model_n_embd(model));
+        block_size = std::clamp<int32_t>(params.n_max > 0 ? params.n_max : 8, 1, 16);
+
+        if (!params.eagle3_model_paths.empty()) {
+            eagle3_head = llama_eagle3_init(params.eagle3_model_paths[0].c_str(), ctx_tgt);
+            if (eagle3_head) {
+                const int32_t * idx = llama_eagle3_get_layer_indices(eagle3_head);
+                const int n_layers  = llama_eagle3_get_n_feature_layers(eagle3_head);
+                llama_set_layer_output_indices(ctx_tgt, idx, n_layers);
+            }
+        } else if (!params.dflash_model_path.empty()) {
+            dflash_head = llama_dflash_init(params.dflash_model_path.c_str(), ctx_tgt);
+            if (dflash_head) {
+                const int32_t * idx = llama_dflash_get_layer_indices(dflash_head);
+                const int n_layers  = llama_dflash_get_n_feature_layers(dflash_head);
+                llama_set_layer_output_indices(ctx_tgt, idx, n_layers);
+                llama_set_layer_output_all_tokens(ctx_tgt, true);
+                block_size = std::max<int32_t>(1, llama_dflash_get_block_size(dflash_head) - 1);
+                dflash_features_stale = true;
+            }
+        }
+
+        llama_peagle_config cfg = llama_peagle_config_default(n_vocab, n_embd, block_size);
+        cfg.p_min = params.p_min > 0.0f ? params.p_min : 0.0f;
+        drafter   = llama_peagle_create(&cfg, &common_speculative_state_peagle::peagle_forward_cb, this);
+    }
+
+    ~common_speculative_state_peagle() override {
+        if (drafter) {
+            llama_peagle_stats st{};
+            llama_peagle_get_stats(drafter, &st);
+            LOG_INF("%s: P-EAGLE stats: blocks=%llu, forward_calls=%llu, mean_block=%.2f, total_ms=%.1f\n",
+                    __func__,
+                    (unsigned long long) st.total_blocks,
+                    (unsigned long long) st.total_forward_calls,
+                    st.mean_block_len,
+                    st.total_draft_ms);
+            llama_peagle_destroy(drafter);
+            drafter = nullptr;
+        }
+        if (eagle3_head) {
+            llama_eagle3_free(eagle3_head);
+        }
+        if (dflash_head) {
+            llama_dflash_free(dflash_head);
+        }
+    }
+
+    void begin(const llama_tokens & prompt) override {
+        GGML_UNUSED(prompt);
+        if (drafter) {
+            llama_peagle_reset(drafter);
+        }
+        if (eagle3_head) {
+            llama_eagle3_reset(eagle3_head);
+        }
+        if (dflash_head) {
+            llama_dflash_reset(dflash_head);
+            dflash_features_stale = true;
+        }
+    }
+
+    void draft(
+            const common_params_speculative & params,
+            const llama_tokens         & prompt_tgt,
+            llama_token                  id_last,
+            llama_tokens               & result) override {
+        result.clear();
+        if (!drafter || (!eagle3_head && !dflash_head)) {
+            return;
+        }
+        if (dflash_head && llama_dflash_get_kv_len(dflash_head) <= 0) {
+            dflash_features_stale = false;
+            materialize_dflash_features();
+        }
+        const int32_t n_req = std::min<int32_t>(block_size, std::max<int32_t>(1, params.n_max));
+        result.resize((size_t) n_req);
+        const float * h_last = llama_get_embeddings_last(ctx_tgt);
+        const int32_t k = llama_peagle_draft_block(
+                drafter,
+                id_last,
+                h_last,
+                nullptr,
+                (int32_t) prompt_tgt.size(),
+                n_req,
+                result.data(),
+                nullptr,
+                nullptr);
+        result.resize((size_t) std::max<int32_t>(0, k));
+    }
+
+    void accept(uint16_t n_accepted) override {
+        if (dflash_head) {
+            dflash_features_stale = false;
+            materialize_dflash_features();
+        }
+        GGML_UNUSED(n_accepted);
+    }
+};
+
 struct common_speculative {
     std::vector<std::unique_ptr<common_speculative_state>> impls; // list of implementations to use and their states
     common_speculative_state * curr_impl = nullptr; // current implementation in use (for stats)
@@ -2481,9 +3010,11 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_MTP:           return "mtp";
         case COMMON_SPECULATIVE_TYPE_DFLASH:        return "dflash";
         case COMMON_SPECULATIVE_TYPE_DEAGLE:       return "deagle";
-        case COMMON_SPECULATIVE_TYPE_DSPARK:       return "dspark";
-        case COMMON_SPECULATIVE_TYPE_ZAYA_DIFF:    return "zaya_diff";
-        case COMMON_SPECULATIVE_TYPE_AUTO:         return "auto";
+        case COMMON_SPECULATIVE_TYPE_DSPARK:        return "dspark";
+        case COMMON_SPECULATIVE_TYPE_ZAYA_DIFF:     return "zaya_diff";
+        case COMMON_SPECULATIVE_TYPE_PEARL:         return "pearl";
+        case COMMON_SPECULATIVE_TYPE_PEAGLE:        return "peagle";
+        case COMMON_SPECULATIVE_TYPE_AUTO:          return "auto";
         default:                                    return "unknown";
     }
 }
@@ -2542,14 +3073,20 @@ common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt,
         int32_t                          seq_id) {
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_dft_guard(nullptr, &llama_free);
     llama_context * ctx_dft = nullptr;
-    // DSpark (Task 16D): --model-draft is the stage-only GGUF; the draft is a llama_dsv4_draft on the host, not a context (a stage-only model cannot create one)
-    if (params.model_dft && params.type != COMMON_SPECULATIVE_TYPE_DSPARK) {
+    // DSpark: --model-draft is the stage-only GGUF; the draft is a llama_dsv4_draft on the host, not a context.
+    // PEAGLE and ZAYA_DIFF do not consume a separate draft llama_context.
+    if (params.model_dft &&
+        params.type != COMMON_SPECULATIVE_TYPE_DSPARK &&
+        params.type != COMMON_SPECULATIVE_TYPE_PEAGLE &&
+        params.type != COMMON_SPECULATIVE_TYPE_ZAYA_DIFF) {
         ctx_dft = llama_init_from_model(params.model_dft, params.cparams_dft);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s", "failed to create draft context\n");
             return nullptr;
         }
+        ctx_dft_guard.reset(ctx_dft);
 
         // Apply LoRA adapters to draft context
         for (const auto & la : params.lora_adapters_dft) {
@@ -2583,6 +3120,8 @@ common_speculative * common_speculative_init(
         bool has_zaya_diff     = (params.type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF) ||
                                  (params.type == COMMON_SPECULATIVE_TYPE_AUTO &&
                                   llama_model_has_zaya_diff_heads(llama_get_model(ctx_tgt)));
+        bool has_pearl         = (params.type == COMMON_SPECULATIVE_TYPE_PEARL);
+        bool has_peagle        = (params.type == COMMON_SPECULATIVE_TYPE_PEAGLE);
 
         // In a more complex implementation we could use the same implementation but with different parameters.
         // This was initially used in PR-18471 but removed to simplify the code.
@@ -2616,30 +3155,36 @@ common_speculative * common_speculative_init(
         if (has_ngram_cache) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE, params));
         }
-        if (has_draft && !has_mtp && !has_dspark) {
+        if (has_draft && !has_mtp && !has_dspark && !has_pearl && !has_peagle) {
             // with --spec-type mtp the draft model is the MTP head (an MTP-only GGUF), see common_speculative_state_mtp_head
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT, params));
         }
-        if (has_draft_eagle3) {
+        if (has_draft_eagle3 && !has_peagle && !has_pearl) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_EAGLE3, params));
         }
         if (has_mtp) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_MTP, params));
         }
-        if (has_medusa) {
+        if (has_medusa && !has_peagle && !has_pearl) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_MEDUSA, params));
         }
-        if (has_dflash) {
+        if (has_dflash && !has_peagle && !has_pearl) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DFLASH, params));
         }
-        if (has_deagle) {
+        if (has_deagle && !has_peagle && !has_pearl) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DEAGLE, params));
         }
         if (has_dspark) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DSPARK, params));
         }
-        if (has_zaya_diff) {
+        if (has_zaya_diff && !has_pearl) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_ZAYA_DIFF, params));
+        }
+        if (has_pearl) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_PEARL, params));
+        }
+        if (has_peagle) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_PEAGLE, params));
         }
     }
 
@@ -2647,15 +3192,42 @@ common_speculative * common_speculative_init(
 
     for (const common_speculative_config & config : configs) {
         LOG_DBG("%s: adding implementation %s\n", __func__, common_speculative_type_to_str(config.type).c_str());
+        if (config.type == COMMON_SPECULATIVE_TYPE_PEARL) {
+            std::unique_ptr<common_speculative_state> inner;
+            if (ctx_dft) {
+                inner = std::make_unique<common_speculative_state_draft>(
+                        COMMON_SPECULATIVE_TYPE_DRAFT, ctx_tgt, ctx_dft_guard.release(), params.replacements);
+                ctx_dft = nullptr;
+            } else if (!params.eagle3_model_paths.empty() || !params.dflash_model_path.empty()) {
+                inner = std::make_unique<common_speculative_state_peagle>(
+                        COMMON_SPECULATIVE_TYPE_PEAGLE, ctx_tgt, params);
+            } else if (llama_model_has_zaya_diff_heads(llama_get_model(ctx_tgt))) {
+                inner = std::make_unique<common_speculative_state_zaya_diff>(
+                        COMMON_SPECULATIVE_TYPE_ZAYA_DIFF, ctx_tgt, seq_id);
+            } else {
+                common_ngram_simple_config ncfg{ params.ngram_size_n, params.ngram_size_m };
+                inner = std::make_unique<common_speculative_state_ngram_simple>(
+                        COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, ncfg);
+            }
+            impls.push_back(std::make_unique<common_speculative_state_pearl>(
+                    config.type, ctx_tgt, std::move(inner), params));
+            continue;
+        }
+        if (config.type == COMMON_SPECULATIVE_TYPE_PEAGLE) {
+            impls.push_back(std::make_unique<common_speculative_state_peagle>(
+                    config.type, ctx_tgt, params));
+            continue;
+        }
         switch (config.type) {
             case COMMON_SPECULATIVE_TYPE_NONE:
                 break;
             case COMMON_SPECULATIVE_TYPE_DRAFT: {
                 impls.push_back(std::make_unique<common_speculative_state_draft>(config.type,
                     /* .ctx_tgt      = */ ctx_tgt,
-                    /* .ctx_dft      = */ ctx_dft,
+                    /* .ctx_dft      = */ ctx_dft_guard.release(),
                     /* .replacements = */ params.replacements
                 ));
+                ctx_dft = nullptr;
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_EAGLE3: {
@@ -2673,10 +3245,9 @@ common_speculative * common_speculative_init(
                         LOG_ERR("%s: --spec-type mtp with --model-draft '%s' (%s): expected an MTP-only GGUF (glm-dsa, or the qwen4exp head) "
                                 "(convert_hf_to_gguf.py --mtp-only), got a model that is not one\n",
                                 __func__, params.mparams_dft.path.c_str(), desc);
-                        llama_free(ctx_dft);
                         return nullptr;
                     }
-                    impls.push_back(std::make_unique<common_speculative_state_mtp_head>(config.type, ctx_tgt, ctx_dft));
+                    impls.push_back(std::make_unique<common_speculative_state_mtp_head>(config.type, ctx_tgt, ctx_dft_guard.release()));
                     ctx_dft = nullptr; // owned by the state
                 } else {
                     impls.push_back(std::make_unique<common_speculative_state_mtp>(config.type, ctx_tgt));
@@ -2831,11 +3402,20 @@ llama_tokens common_speculative_draft(
 }
 
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted) {
-    if (n_accepted == 0) {
+    if (spec == nullptr) {
         return;
     }
 
     common_speculative_state * impl = spec->curr_impl;
+
+    if (n_accepted == 0) {
+        if (impl != nullptr && impl->type == COMMON_SPECULATIVE_TYPE_PEARL) {
+            common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
+            impl->accept(0);
+            impl->n_call_accept++;
+        }
+        return;
+    }
 
     GGML_ASSERT(impl);
 
@@ -2950,4 +3530,86 @@ llama_tokens common_speculative_zaya_sf_draft_from_canvas(
         }
     }
     return res;
+}
+
+llama_zaya_sf_layout common_speculative_zaya_prepare_sf_batch(
+        const common_speculative * spec,
+        llama_batch              & batch,
+        llama_token                id_last,
+        const llama_tokens       & draft_tokens,
+        int32_t                    fixed_n_draft,
+        llama_pos                  n_past,
+        llama_seq_id               seq_id) {
+    llama_zaya_sf_layout layout{};
+    auto * z = find_zaya_sf_impl(spec);
+    if (!z || !z->use_single_fwd || fixed_n_draft <= 0) {
+        return layout;
+    }
+    layout = llama_zaya_sf_plan(fixed_n_draft, z->block_size, (llama_token) z->mask_token, n_past);
+    if (layout.total_tokens <= 0) {
+        return llama_zaya_sf_layout{};
+    }
+    std::vector<llama_token> toks((size_t) layout.total_tokens);
+    std::vector<llama_pos>   poss((size_t) layout.total_tokens);
+    std::vector<int8_t>      lmask((size_t) layout.total_tokens);
+    const int32_t built = llama_zaya_sf_build_batch(
+            &layout,
+            id_last,
+            draft_tokens.empty() ? nullptr : draft_tokens.data(),
+            (int32_t) draft_tokens.size(),
+            toks.data(),
+            poss.data(),
+            lmask.data());
+    if (built != layout.total_tokens) {
+        return llama_zaya_sf_layout{};
+    }
+    common_batch_clear(batch);
+    for (int32_t i = 0; i < layout.total_tokens; ++i) {
+        common_batch_add(batch, toks[(size_t) i], poss[(size_t) i], { seq_id }, lmask[(size_t) i] != 0);
+    }
+    llama_set_zaya_single_forward(z->ctx_tgt, layout.n_verify);
+    return layout;
+}
+
+llama_tokens common_speculative_zaya_single_forward(
+        common_speculative              * spec,
+        const common_params_speculative & params,
+        int32_t                           n_verify,
+        int32_t                           n_accepted,
+        llama_token                       t_bonus,
+        int32_t                           n_draft) {
+    auto * z = find_zaya_sf_impl(spec);
+    if (!z) {
+        return {};
+    }
+    const int32_t n_raw    = llama_get_embeddings_raw_n_tokens(z->ctx_tgt);
+    const int32_t n_canvas = std::max<int32_t>(0, n_raw - n_verify);
+    return common_speculative_zaya_sf_draft_from_canvas(
+            spec, params, n_verify, n_canvas, n_accepted, t_bonus, n_draft);
+}
+
+static common_speculative_state_pearl * find_pearl_impl(const common_speculative * spec) {
+    if (!spec) {
+        return nullptr;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_PEARL) {
+            return static_cast<common_speculative_state_pearl *>(impl.get());
+        }
+    }
+    return nullptr;
+}
+
+bool common_speculative_is_pearl(const common_speculative * spec) {
+    auto * p = find_pearl_impl(spec);
+    return p != nullptr && p->engine != nullptr;
+}
+
+bool common_speculative_pearl_stats(const common_speculative * spec, llama_pearl_stats * out_stats) {
+    auto * p = find_pearl_impl(spec);
+    if (!p || !p->engine || !out_stats) {
+        return false;
+    }
+    llama_pearl_get_stats(p->engine, out_stats);
+    return true;
 }

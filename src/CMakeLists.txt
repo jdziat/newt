@@ -55,6 +55,10 @@ add_library(llama
             llama-moe-skip.cpp
             ../include/llama-tp-overlap.h
             llama-tp-overlap.cpp
+            ../include/llama-sinkstate.h
+            llama-sinkstate.cpp
+            ../include/llama-pearl-spec.h
+            llama-pearl-spec.cpp
             llama-mmap.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp

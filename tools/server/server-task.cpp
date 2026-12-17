@@ -3,6 +3,7 @@
 
 #include "common.h"
 #include "llama.h"
+#include "llama-sinkstate.h"
 #include "chat.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -2121,3 +2122,560 @@ void server_prompt_cache::update() {
                 (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
     }
 }
+
+// =================================================================================================
+
+server_radix_prefix_cache::server_radix_prefix_cache(size_t limit_bytes)
+    : root_(std::make_unique<node>())
+    , limit_bytes_(limit_bytes) {
+}
+
+server_radix_prefix_cache::~server_radix_prefix_cache() = default;
+server_radix_prefix_cache::server_radix_prefix_cache(server_radix_prefix_cache &&) noexcept = default;
+server_radix_prefix_cache & server_radix_prefix_cache::operator=(server_radix_prefix_cache &&) noexcept = default;
+
+void server_radix_prefix_cache::set_limit_bytes(size_t limit_bytes) {
+    limit_bytes_ = limit_bytes;
+    if (limit_bytes_ > 0 && total_bytes_ > limit_bytes_) {
+        evict_to_budget(limit_bytes_);
+    }
+}
+
+uint64_t server_radix_prefix_cache::hash_tokens(const llama_token * data, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL ^ (uint64_t) len;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t) (uint32_t) data[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+bool server_radix_prefix_cache::validate_recurrent_blob(const std::vector<uint8_t> & blob) {
+    if (blob.size() < 4u) {
+        return false;
+    }
+    const uint32_t magic = (uint32_t) blob[0]
+        | ((uint32_t) blob[1] << 8)
+        | ((uint32_t) blob[2] << 16)
+        | ((uint32_t) blob[3] << 24);
+    if (magic != LLAMA_SINKSTATE_MAGIC) {
+        return false;
+    }
+    return llama_sinkstate_validate(blob.data(), blob.size(), nullptr);
+}
+
+bool server_radix_prefix_cache::has_descendant_ckpt(const node * n) {
+    if (!n) {
+        return false;
+    }
+    for (const auto & ch : n->children) {
+        if (ch->has_any_ckpt() || has_descendant_ckpt(ch.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t server_radix_prefix_cache::compute_turn_boundary_depth(const node * n) {
+    uint32_t depth = 1u;
+    const node * p = n ? n->parent : nullptr;
+    while (p && p->parent != nullptr) {
+        if (p->turn_boundary_depth > 0u || p->kv_meta.is_turn_boundary || p->hybrid_kv_meta.is_turn_boundary) {
+            depth++;
+        }
+        p = p->parent;
+    }
+    return depth;
+}
+
+void server_radix_prefix_cache::refresh_descendant_turn_depths(node * n) {
+    if (!n) {
+        return;
+    }
+    for (const auto & ch : n->children) {
+        if (ch->kv_meta.is_turn_boundary || ch->hybrid_kv_meta.is_turn_boundary) {
+            ch->turn_boundary_depth = compute_turn_boundary_depth(ch.get());
+        } else {
+            ch->turn_boundary_depth = 0u;
+        }
+        refresh_descendant_turn_depths(ch.get());
+    }
+}
+
+double server_radix_prefix_cache::keep_score(const node * n) const {
+    if (!n || !n->has_any_ckpt()) {
+        return 0.0;
+    }
+    const double age_steps = (clock_ >= n->lru_ts) ? (double) (clock_ - n->lru_ts) : 0.0;
+    const double recency   = 1.0 / (1.0 + 0.05 * age_steps);
+
+    // Protect branch points (shared repo / system prefixes) and repeatedly matched nodes.
+    const double branch_mult = (n->children.size() > 1) ? (4.0 * (double) n->children.size()) : 1.0;
+    const double reuse_mult  = 1.0 + std::log2(1.0 + (double) n->hit_count);
+    const double shared_prot = branch_mult * reuse_mult;
+
+    // Protect natural system-prompt / tool-call turn boundaries during eviction.
+    const bool   is_turn     = n->kv_meta.is_turn_boundary || n->hybrid_kv_meta.is_turn_boundary || (n->turn_boundary_depth > 0u);
+    const double turn_factor = is_turn
+        ? (4.0 + 2.0 / (double) std::max<uint32_t>(1u, n->turn_boundary_depth))
+        : 1.0;
+
+    // Deprioritize superseded intermediate states along a single non-branching conversation chain
+    // (turn boundaries are exempt so multi-turn anchors survive eviction over non-boundary strides).
+    const bool   is_superseded     = (n->children.size() == 1) && (n->hit_count <= 1) && !is_turn && has_descendant_ckpt(n);
+    const double superseded_factor = is_superseded ? 0.15 : 1.0;
+
+    const double size_mib = std::max<double>(0.25, (double) n->payload_bytes() / (1024.0 * 1024.0));
+
+    return (recency * shared_prot * superseded_factor * turn_factor) / size_mib;
+}
+
+void server_radix_prefix_cache::collect_ckpt_nodes(node * n, std::vector<node *> & out) const {
+    if (!n) {
+        return;
+    }
+    if (n->has_any_ckpt()) {
+        out.push_back(n);
+    }
+    for (const auto & ch : n->children) {
+        collect_ckpt_nodes(ch.get(), out);
+    }
+}
+
+void server_radix_prefix_cache::prune_empty_ancestors(node * n) {
+    while (n && n->parent != nullptr && !n->has_any_ckpt() && !n->has_kv_prefix && n->children.empty()) {
+        node * p = n->parent;
+        auto & siblings = p->children;
+        siblings.erase(
+            std::remove_if(siblings.begin(), siblings.end(),
+                [n](const std::unique_ptr<node> & ptr) { return ptr.get() == n; }),
+            siblings.end());
+        n = p;
+    }
+}
+
+size_t server_radix_prefix_cache::count_nodes(const node * n) const {
+    if (!n) {
+        return 0;
+    }
+    size_t cnt = 1;
+    for (const auto & ch : n->children) {
+        cnt += count_nodes(ch.get());
+    }
+    return cnt;
+}
+
+size_t server_radix_prefix_cache::num_nodes() const {
+    return root_ ? count_nodes(root_.get()) : 0;
+}
+
+void server_radix_prefix_cache::clear() {
+    root_            = std::make_unique<node>();
+    total_bytes_     = 0;
+    num_checkpoints_ = 0;
+}
+
+size_t server_radix_prefix_cache::evict_to_budget(size_t target_bytes) {
+    return evict_to_budget_internal(target_bytes, nullptr);
+}
+
+size_t server_radix_prefix_cache::evict_to_budget_internal(size_t target_bytes, const node * protected_node) {
+    size_t n_evicted = 0;
+    while (total_bytes_ > target_bytes) {
+        std::vector<node *> cands;
+        collect_ckpt_nodes(root_.get(), cands);
+        node * victim = nullptr;
+        double v_score = 0.0;
+        for (node * cur : cands) {
+            if (cur == protected_node) {
+                continue;
+            }
+            const double c_score = keep_score(cur);
+            if (!victim || c_score < v_score - 1e-12 ||
+                (std::fabs(c_score - v_score) <= 1e-12 && cur->lru_ts < victim->lru_ts)) {
+                victim  = cur;
+                v_score = c_score;
+            }
+        }
+        if (!victim) {
+            break;
+        }
+        const size_t freed_bytes = victim->payload_bytes();
+        const bool was_turn_boundary = (victim->turn_boundary_depth > 0u) ||
+            victim->kv_meta.is_turn_boundary || victim->hybrid_kv_meta.is_turn_boundary;
+        total_bytes_ = (total_bytes_ >= freed_bytes) ? (total_bytes_ - freed_bytes) : 0;
+        victim->ckpt_blob.clear();
+        victim->ckpt_blob.shrink_to_fit();
+        victim->recurrent_state_blob.clear();
+        victim->recurrent_state_blob.shrink_to_fit();
+        victim->has_kv_prefix                   = false;
+        victim->turn_boundary_depth             = 0;
+        victim->kv_meta.state_type              = SERVER_RADIX_STATE_NONE;
+        victim->kv_meta.is_turn_boundary        = false;
+        victim->hybrid_kv_meta.state_type       = SERVER_RADIX_STATE_NONE;
+        victim->hybrid_kv_meta.is_turn_boundary = false;
+        if (was_turn_boundary) {
+            refresh_descendant_turn_depths(victim);
+        }
+        if (num_checkpoints_ > 0) {
+            num_checkpoints_--;
+        }
+        evictions_++;
+        n_evicted++;
+        prune_empty_ancestors(victim);
+    }
+    return n_evicted;
+}
+
+server_radix_prefix_cache::node * server_radix_prefix_cache::insert_path(
+        const std::vector<llama_token> & tokens) {
+    node * cur = root_.get();
+    size_t pos = 0;
+    const size_t total_len = tokens.size();
+
+    while (pos < total_len) {
+        const size_t rem       = total_len - pos;
+        const size_t block_len = std::min<size_t>(BLOCK_SIZE, rem);
+        const llama_token * seg = tokens.data() + pos;
+
+        // Find the child with the longest common prefix (handles block edges sharing first token).
+        node * match_child = nullptr;
+        size_t match_lcp   = 0;
+        for (const auto & ch : cur->children) {
+            if (!ch->block_tokens.empty() && ch->block_tokens[0] == seg[0]) {
+                const size_t lim = std::min(ch->block_tokens.size(), block_len);
+                size_t lcp = 0;
+                while (lcp < lim && ch->block_tokens[lcp] == seg[lcp]) {
+                    ++lcp;
+                }
+                if (lcp > match_lcp) {
+                    match_child = ch.get();
+                    match_lcp   = lcp;
+                }
+            }
+        }
+
+        if (!match_child) {
+            auto fresh = std::make_unique<node>();
+            fresh->block_tokens.assign(seg, seg + block_len);
+            fresh->block_hash   = hash_tokens(seg, block_len);
+            fresh->depth_tokens = pos + block_len;
+            fresh->lru_ts       = ++clock_;
+            fresh->parent       = cur;
+            cur->children.push_back(std::move(fresh));
+            cur = cur->children.back().get();
+            pos += block_len;
+            continue;
+        }
+
+        if (match_lcp == match_child->block_tokens.size()) {
+            // Existing child edge is fully matched (either full 256-token block or shorter split block).
+            cur = match_child;
+            cur->lru_ts = ++clock_;
+            pos += match_lcp;
+            continue;
+        }
+
+        // Split `match_child` at `match_lcp` so the shared prefix becomes a branch parent node.
+        auto mid = std::make_unique<node>();
+        mid->block_tokens.assign(match_child->block_tokens.begin(), match_child->block_tokens.begin() + (ptrdiff_t) match_lcp);
+        mid->block_hash   = hash_tokens(mid->block_tokens.data(), mid->block_tokens.size());
+        mid->depth_tokens = pos + match_lcp;
+        mid->lru_ts       = ++clock_;
+        mid->hit_count    = match_child->hit_count;
+        mid->parent       = cur;
+
+        // Extract unique_ptr for match_child from cur->children
+        std::unique_ptr<node> old_owned;
+        for (auto it = cur->children.begin(); it != cur->children.end(); ++it) {
+            if (it->get() == match_child) {
+                old_owned = std::move(*it);
+                cur->children.erase(it);
+                break;
+            }
+        }
+        old_owned->block_tokens.erase(old_owned->block_tokens.begin(), old_owned->block_tokens.begin() + (ptrdiff_t) match_lcp);
+        old_owned->block_hash = hash_tokens(old_owned->block_tokens.data(), old_owned->block_tokens.size());
+        old_owned->parent     = mid.get();
+
+        node * mid_raw = mid.get();
+        mid_raw->children.push_back(std::move(old_owned));
+        cur->children.push_back(std::move(mid));
+        cur = mid_raw;
+        pos += match_lcp;
+    }
+
+    return cur;
+}
+
+bool server_radix_prefix_cache::insert_prefix(
+        const std::vector<llama_token> & tokens,
+        std::vector<uint8_t>                  ckpt_blob,
+        const server_radix_kv_meta &          kv_meta) {
+    if (!root_ || tokens.empty() || ckpt_blob.empty()) {
+        return false;
+    }
+    const size_t new_bytes = ckpt_blob.size();
+    if (limit_bytes_ > 0 && new_bytes > limit_bytes_) {
+        return false;
+    }
+
+    node * cur = insert_path(tokens);
+    if (limit_bytes_ > 0 && cur->recurrent_bytes() + new_bytes > limit_bytes_) {
+        prune_empty_ancestors(cur);
+        return false;
+    }
+
+    const size_t old_bytes = cur->ckpt_blob.size();
+    const bool   had_any   = cur->has_any_ckpt();
+    total_bytes_ = (total_bytes_ >= old_bytes) ? (total_bytes_ - old_bytes) : 0;
+    if (!had_any) {
+        num_checkpoints_++;
+    }
+    cur->ckpt_blob     = std::move(ckpt_blob);
+    cur->kv_meta       = kv_meta;
+    cur->has_kv_prefix = true;
+    if (cur->kv_meta.pos_max < 0) {
+        cur->kv_meta.pos_max = (llama_pos) (tokens.size() - 1);
+    }
+    if (cur->kv_meta.is_turn_boundary && cur->turn_boundary_depth == 0u) {
+        cur->turn_boundary_depth = compute_turn_boundary_depth(cur);
+    }
+    cur->lru_ts    = ++clock_;
+    total_bytes_  += new_bytes;
+
+    if (limit_bytes_ > 0 && total_bytes_ > limit_bytes_) {
+        evict_to_budget_internal(limit_bytes_, cur);
+    }
+    return true;
+}
+
+bool server_radix_prefix_cache::insert_hybrid_prefix(
+        const std::vector<llama_token> & tokens,
+        const server_radix_kv_meta &          kv_meta,
+        std::vector<uint8_t>                  recurrent_blob,
+        bool                                  is_turn_boundary) {
+    if (!root_ || tokens.empty()) {
+        return false;
+    }
+    const bool has_blob = !recurrent_blob.empty();
+    if (has_blob) {
+        if (!validate_recurrent_blob(recurrent_blob)) {
+            return false;
+        }
+        if (limit_bytes_ > 0 && recurrent_blob.size() > limit_bytes_) {
+            return false;
+        }
+    }
+
+    node * cur = insert_path(tokens);
+    const bool turn_mark = is_turn_boundary || kv_meta.is_turn_boundary;
+
+    if (has_blob) {
+        const size_t new_bytes = recurrent_blob.size();
+        if (limit_bytes_ > 0 && cur->ckpt_blob.size() + new_bytes > limit_bytes_) {
+            prune_empty_ancestors(cur);
+            return false;
+        }
+
+        const bool had_any = cur->has_any_ckpt();
+        const size_t prev_rec_bytes = cur->recurrent_bytes();
+        total_bytes_ = (total_bytes_ >= prev_rec_bytes) ? (total_bytes_ - prev_rec_bytes) : 0;
+        if (!had_any) {
+            num_checkpoints_++;
+        }
+
+        const bool prev_turn = cur->kv_meta.is_turn_boundary || cur->hybrid_kv_meta.is_turn_boundary;
+        cur->recurrent_state_blob            = std::move(recurrent_blob);
+        cur->has_kv_prefix                   = true;
+        cur->hybrid_kv_meta                  = kv_meta;
+        cur->hybrid_kv_meta.is_turn_boundary = turn_mark;
+        if (cur->hybrid_kv_meta.state_type == SERVER_RADIX_STATE_NONE) {
+            cur->hybrid_kv_meta.state_type = SERVER_RADIX_STATE_RECURRENT_CKPT;
+        }
+        if (cur->hybrid_kv_meta.pos_max < 0) {
+            cur->hybrid_kv_meta.pos_max = (llama_pos) (tokens.size() - 1);
+        }
+        const bool now_turn = cur->kv_meta.is_turn_boundary || cur->hybrid_kv_meta.is_turn_boundary;
+        cur->turn_boundary_depth = now_turn ? compute_turn_boundary_depth(cur) : 0u;
+        if (now_turn != prev_turn) {
+            refresh_descendant_turn_depths(cur);
+        }
+        cur->lru_ts              = ++clock_;
+        total_bytes_            += cur->recurrent_bytes();
+
+        if (limit_bytes_ > 0 && total_bytes_ > limit_bytes_) {
+            evict_to_budget_internal(limit_bytes_, cur);
+        }
+    } else {
+        const bool prev_turn = cur->kv_meta.is_turn_boundary || cur->hybrid_kv_meta.is_turn_boundary;
+        cur->has_kv_prefix = true;
+        if (!cur->has_recurrent_ckpt()) {
+            cur->hybrid_kv_meta                  = kv_meta;
+            cur->hybrid_kv_meta.is_turn_boundary = turn_mark;
+        } else if (turn_mark) {
+            cur->hybrid_kv_meta.is_turn_boundary = true;
+        }
+        if (cur->hybrid_kv_meta.pos_max < 0) {
+            cur->hybrid_kv_meta.pos_max = (llama_pos) (tokens.size() - 1);
+        }
+        const bool now_turn = cur->kv_meta.is_turn_boundary || cur->hybrid_kv_meta.is_turn_boundary;
+        if (now_turn && cur->turn_boundary_depth == 0u) {
+            cur->turn_boundary_depth = compute_turn_boundary_depth(cur);
+        } else if (!now_turn) {
+            cur->turn_boundary_depth = 0u;
+        }
+        if (now_turn != prev_turn) {
+            refresh_descendant_turn_depths(cur);
+        }
+        cur->lru_ts = ++clock_;
+    }
+
+    return true;
+}
+
+server_radix_hybrid_match server_radix_prefix_cache::match_hybrid_with_suffix_replay(
+        const std::vector<llama_token> & tokens,
+        size_t                                max_replay_tokens) {
+    server_radix_hybrid_match res;
+    res.suffix_replay_len = tokens.size();
+    if (!root_ || tokens.empty()) {
+        return res;
+    }
+
+    const size_t total_len = tokens.size();
+    node * cur       = root_.get();
+    node * best_ckpt = nullptr;
+    size_t pos       = 0;
+
+    while (pos < total_len) {
+        const llama_token next_tok = tokens[pos];
+        node * matched = nullptr;
+        size_t lcp     = 0;
+
+        for (const auto & ch : cur->children) {
+            if (!ch->block_tokens.empty() && ch->block_tokens[0] == next_tok) {
+                const size_t edge_lim = std::min(ch->block_tokens.size(), total_len - pos);
+                size_t cand_lcp = 0;
+                while (cand_lcp < edge_lim && ch->block_tokens[cand_lcp] == tokens[pos + cand_lcp]) {
+                    ++cand_lcp;
+                }
+                if (cand_lcp > lcp) {
+                    lcp     = cand_lcp;
+                    matched = ch.get();
+                }
+            }
+        }
+
+        if (!matched) {
+            break;
+        }
+
+        pos += lcp;
+        res.kv_matched_pos = pos;
+
+        if (lcp < matched->block_tokens.size()) {
+            // Partial match inside an edge: refresh LRU recency, cannot restore checkpoint at edge end.
+            matched->lru_ts = ++clock_;
+            break;
+        }
+
+        cur = matched;
+        cur->lru_ts = ++clock_;
+        cur->hit_count++;
+
+        if (cur->has_recurrent_ckpt() &&
+            cur->depth_tokens <= total_len &&
+            validate_recurrent_blob(cur->recurrent_state_blob)) {
+            best_ckpt = cur;
+        }
+    }
+
+    if (best_ckpt != nullptr) {
+        res.found               = true;
+        res.ckpt_pos            = best_ckpt->depth_tokens;
+        res.suffix_replay_start = best_ckpt->depth_tokens;
+        res.suffix_replay_len   = total_len - best_ckpt->depth_tokens;
+        res.can_suffix_replay   = (res.suffix_replay_len <= max_replay_tokens);
+        res.kv_meta             = best_ckpt->hybrid_kv_meta;
+        res.recurrent_blob      = best_ckpt->recurrent_state_blob;
+    }
+
+    return res;
+}
+
+bool server_radix_prefix_cache::should_snapshot_hybrid_turn(
+        size_t prev_ckpt_pos,
+        size_t cur_pos,
+        bool   is_turn_boundary,
+        size_t stride_tokens) {
+    if (cur_pos == 0 || cur_pos <= prev_ckpt_pos) {
+        return false;
+    }
+    if (is_turn_boundary) {
+        return true;
+    }
+    return stride_tokens > 0 && (cur_pos - prev_ckpt_pos) >= stride_tokens;
+}
+
+server_radix_match server_radix_prefix_cache::match_longest_with_checkpoint(
+        const std::vector<llama_token> & tokens,
+        size_t                                max_tokens) {
+    server_radix_match res;
+    if (!root_ || tokens.empty() || max_tokens == 0) {
+        return res;
+    }
+
+    const size_t lim = std::min(tokens.size(), max_tokens);
+    node * cur = root_.get();
+    size_t pos = 0;
+
+    while (pos < lim) {
+        const llama_token next_tok = tokens[pos];
+        node * matched = nullptr;
+        size_t lcp     = 0;
+
+        for (const auto & ch : cur->children) {
+            if (!ch->block_tokens.empty() && ch->block_tokens[0] == next_tok) {
+                const size_t edge_lim = std::min(ch->block_tokens.size(), lim - pos);
+                size_t cand_lcp = 0;
+                while (cand_lcp < edge_lim && ch->block_tokens[cand_lcp] == tokens[pos + cand_lcp]) {
+                    ++cand_lcp;
+                }
+                if (cand_lcp > lcp) {
+                    lcp     = cand_lcp;
+                    matched = ch.get();
+                }
+            }
+        }
+
+        if (!matched) {
+            break;
+        }
+
+        pos += lcp;
+        res.matched_tokens = pos;
+
+        if (lcp < matched->block_tokens.size()) {
+            // Partial match inside an edge: refresh LRU recency, cannot use checkpoint stored at end of edge.
+            matched->lru_ts = ++clock_;
+            break;
+        }
+
+        cur = matched;
+        cur->lru_ts = ++clock_;
+        cur->hit_count++;
+
+        if (!cur->ckpt_blob.empty() && cur->depth_tokens <= lim) {
+            res.ckpt_tokens = cur->depth_tokens;
+            res.ckpt_blob   = &cur->ckpt_blob;
+            res.kv_meta     = cur->kv_meta;
+        }
+    }
+
+    return res;
+}
+
+//
+// server_prompt_cache
+//

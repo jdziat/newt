@@ -283,9 +283,24 @@ enum slot_state : uint32_t {
 };
 
 enum promo_req_kind : uint8_t {
-    REQ_PROMOTE = 0,
-    REQ_PIN     = 1,
-    REQ_UNPIN   = 2,
+    REQ_PROMOTE   = 0,
+    REQ_PIN       = 1,
+    REQ_UNPIN     = 2,
+    REQ_LOOKAHEAD = 3,
+};
+
+constexpr size_t DYNAEXQ_LOOKAHEAD_RING_CAP  = 256;
+constexpr size_t DYNAEXQ_LOOKAHEAD_RING_MASK = DYNAEXQ_LOOKAHEAD_RING_CAP - 1;
+
+struct lookahead_ring_slot {
+    std::atomic<uint64_t> seq{0};
+    int32_t               layer  = -1;
+    int32_t               expert = -1;
+};
+
+struct dynaexq_lookahead_cookie {
+    struct llama_dynaexq_manager * mgr   = nullptr;
+    int32_t                             layer = -1;
 };
 
 struct promo_req {
@@ -300,10 +315,11 @@ struct slot_entry {
     std::atomic<uint64_t> last_access_tick{0};
 
     // Worker-owned fields:
-    int32_t layer      = -1;
-    int32_t expert     = -1;
-    bool    pinned     = false;
-    void  * device_ptr = nullptr;
+    int32_t layer          = -1;
+    int32_t expert         = -1;
+    bool    pinned         = false;
+    bool    from_lookahead = false;
+    void  * device_ptr     = nullptr;
     std::chrono::steady_clock::time_point ready_time{};
 #if LLAMA_DYNAEXQ_CUDA
     cudaEvent_t copy_event = nullptr;
@@ -319,6 +335,7 @@ struct expert_entry {
     // record_routing() updates neither lose EWMA increments nor regress last_routing_step.
     std::atomic<uint64_t>     ewma_state{0};
     std::atomic<bool>         enqueued{false};
+    std::atomic<bool>         lookahead_enqueued{false};
 
     // Worker-owned field:
     int32_t inflight_slot = -1;
@@ -328,6 +345,113 @@ struct host_layer_slab {
     std::atomic<uint8_t *> ptr{nullptr};
     bool                   cuda_pinned = false;
 };
+
+// =================================================================================================
+// ST-MoE Compact Sparse Cross-Layer Transition Predictor (Top-8 per (layer, expert))
+// =================================================================================================
+
+constexpr int32_t DYNAEXQ_STMOE_TOP_K      = 8;
+constexpr int32_t DYNAEXQ_STMOE_MAX_ACTIVE = 32;
+constexpr float   DYNAEXQ_STMOE_DECAY      = 0.92f;
+constexpr float   DYNAEXQ_STMOE_ALPHA      = 0.08f;
+
+struct stmoe_transition_entry {
+    int32_t next_expert = -1;
+    float   weight      = 0.0f;
+};
+
+struct stmoe_transition_row {
+    stmoe_transition_entry entries[DYNAEXQ_STMOE_TOP_K];
+};
+
+struct stmoe_layer_state {
+    int32_t active[DYNAEXQ_STMOE_MAX_ACTIVE];
+    int32_t n_active = 0;
+};
+
+struct scored_expert_cand {
+    int32_t expert = -1;
+    float   score  = 0.0f;
+};
+
+void stmoe_sort_row(stmoe_transition_row & row) {
+    for (int32_t i = 1; i < DYNAEXQ_STMOE_TOP_K; ++i) {
+        const stmoe_transition_entry key = row.entries[i];
+        int32_t j = i - 1;
+        while (j >= 0) {
+            const stmoe_transition_entry & cur = row.entries[j];
+            const bool cur_valid = (cur.next_expert >= 0 && cur.weight > 0.0f);
+            const bool key_valid = (key.next_expert >= 0 && key.weight > 0.0f);
+            bool key_before_cur = false;
+            if (key_valid && !cur_valid) {
+                key_before_cur = true;
+            } else if (key_valid && cur_valid) {
+                if (key.weight > cur.weight + 1e-7f) {
+                    key_before_cur = true;
+                } else if (std::fabs(key.weight - cur.weight) <= 1e-7f && key.next_expert < cur.next_expert) {
+                    key_before_cur = true;
+                }
+            }
+            if (!key_before_cur) {
+                break;
+            }
+            row.entries[j + 1] = cur;
+            --j;
+        }
+        row.entries[j + 1] = key;
+    }
+}
+
+void stmoe_update_row(stmoe_transition_row & row, const int32_t * dst_ids, int32_t n_dst) {
+    // 1. Apply bounded EWMA decay to existing transition entries.
+    for (int32_t k = 0; k < DYNAEXQ_STMOE_TOP_K; ++k) {
+        if (row.entries[k].next_expert >= 0) {
+            row.entries[k].weight *= DYNAEXQ_STMOE_DECAY;
+            if (row.entries[k].weight < 1e-6f) {
+                row.entries[k].next_expert = -1;
+                row.entries[k].weight      = 0.0f;
+            }
+        }
+    }
+
+    // 2. Bump observed transitions from `dst_ids`, evicting lowest-weight stale slot when full.
+    for (int32_t i = 0; i < n_dst; ++i) {
+        const int32_t dst_e = dst_ids[i];
+        int32_t match_slot = -1;
+        int32_t free_slot  = -1;
+        int32_t min_slot   = 0;
+        float   min_weight = std::numeric_limits<float>::infinity();
+
+        for (int32_t k = 0; k < DYNAEXQ_STMOE_TOP_K; ++k) {
+            const auto & ent = row.entries[k];
+            if (ent.next_expert == dst_e) {
+                match_slot = k;
+                break;
+            }
+            if (ent.next_expert < 0) {
+                if (free_slot < 0) {
+                    free_slot = k;
+                }
+            } else if (ent.weight < min_weight) {
+                min_weight = ent.weight;
+                min_slot   = k;
+            }
+        }
+
+        if (match_slot >= 0) {
+            row.entries[match_slot].weight = std::min(1.0f, row.entries[match_slot].weight + DYNAEXQ_STMOE_ALPHA);
+        } else if (free_slot >= 0) {
+            row.entries[free_slot].next_expert = dst_e;
+            row.entries[free_slot].weight      = DYNAEXQ_STMOE_ALPHA;
+        } else if (min_weight < DYNAEXQ_STMOE_ALPHA) {
+            row.entries[min_slot].next_expert = dst_e;
+            row.entries[min_slot].weight      = DYNAEXQ_STMOE_ALPHA;
+        }
+    }
+
+    // 3. Keep the 8-entry row sorted descending by weight.
+    stmoe_sort_row(row);
+}
 
 } // namespace
 
@@ -348,11 +472,28 @@ struct llama_dynaexq_manager::impl {
     cudaStream_t copy_stream = nullptr;
 #endif
 
-    std::unique_ptr<slot_entry[]>            slots;
-    std::unique_ptr<expert_entry[]>          experts;
-    std::unique_ptr<std::atomic<uint64_t>[]> layer_steps;
-    std::unique_ptr<host_layer_slab[]>       host_slabs;
-    std::mutex                               host_slab_mtx;
+    std::unique_ptr<slot_entry[]>                 slots;
+    std::unique_ptr<expert_entry[]>               experts;
+    std::unique_ptr<std::atomic<uint64_t>[]>      layer_steps;
+    std::unique_ptr<host_layer_slab[]>            host_slabs;
+    std::unique_ptr<dynaexq_lookahead_cookie[]>   lookahead_cookies;
+    std::mutex                                    host_slab_mtx;
+
+    // SPICE Router-Lookahead lock-free bounded MPSC prefetch ring (drained ahead of normal_queue).
+    lookahead_ring_slot   lookahead_ring[DYNAEXQ_LOOKAHEAD_RING_CAP];
+    std::atomic<uint64_t> lookahead_tail{0};
+    uint64_t              lookahead_head = 0; // worker-only
+    std::atomic<uint64_t> lookahead_pending{0};
+    std::atomic<uint64_t> lookahead_enqueued_total{0};
+    std::atomic<uint64_t> lookahead_promotions_total{0};
+    std::atomic<bool>     worker_sleeping{false};
+
+    // ST-MoE compact sparse cross-layer transition predictor & MoE-SpeQ speculative telemetry:
+    mutable std::unique_ptr<std::mutex[]>    stmoe_layer_mtx;
+    std::unique_ptr<stmoe_layer_state[]>     stmoe_last_active;
+    std::unique_ptr<stmoe_transition_row[]>  stmoe_transitions; // (n_layer - 1) * n_expert rows
+    std::atomic<uint64_t>                    stmoe_predictions_total{0};
+    std::atomic<uint64_t>                    spec_prefetch_total{0};
 
     // Telemetry counters:
     std::atomic<uint64_t> access_clock{0};
@@ -380,10 +521,18 @@ struct llama_dynaexq_manager::impl {
     std::vector<int32_t> evicting_slots;
     int32_t              worker_pinned_slots = 0;
 
-    bool init(const llama_dynaexq_params & cfg) {
+    bool init(llama_dynaexq_manager * owner, const llama_dynaexq_params & cfg) {
         if (cfg.n_layer <= 0 || cfg.n_expert <= 0 || cfg.expert_bytes == 0) {
             return false;
         }
+        for (size_t i = 0; i < DYNAEXQ_LOOKAHEAD_RING_CAP; ++i) {
+            lookahead_ring[i].seq.store((uint64_t) i, std::memory_order_relaxed);
+            lookahead_ring[i].layer  = -1;
+            lookahead_ring[i].expert = -1;
+        }
+        lookahead_tail.store(0, std::memory_order_relaxed);
+        lookahead_head = 0;
+        lookahead_pending.store(0, std::memory_order_relaxed);
         params = cfg;
         if (params.ewma_alpha <= 0.0f || params.ewma_alpha >= 1.0f) {
             params.ewma_alpha = 0.05f;
@@ -420,14 +569,27 @@ struct llama_dynaexq_manager::impl {
 #endif
 
         const size_t total_experts = (size_t) params.n_layer * (size_t) params.n_expert;
-        experts     = std::unique_ptr<expert_entry[]>(new (std::nothrow) expert_entry[total_experts]);
-        layer_steps = std::unique_ptr<std::atomic<uint64_t>[]>(new (std::nothrow) std::atomic<uint64_t>[params.n_layer]);
-        host_slabs  = std::unique_ptr<host_layer_slab[]>(new (std::nothrow) host_layer_slab[params.n_layer]);
-        if (!experts || !layer_steps || !host_slabs) {
+        experts           = std::unique_ptr<expert_entry[]>(new (std::nothrow) expert_entry[total_experts]);
+        layer_steps       = std::unique_ptr<std::atomic<uint64_t>[]>(new (std::nothrow) std::atomic<uint64_t>[params.n_layer]);
+        host_slabs        = std::unique_ptr<host_layer_slab[]>(new (std::nothrow) host_layer_slab[params.n_layer]);
+        lookahead_cookies = std::unique_ptr<dynaexq_lookahead_cookie[]>(new (std::nothrow) dynaexq_lookahead_cookie[params.n_layer]);
+        stmoe_layer_mtx   = std::unique_ptr<std::mutex[]>(new (std::nothrow) std::mutex[params.n_layer]);
+        stmoe_last_active = std::unique_ptr<stmoe_layer_state[]>(new (std::nothrow) stmoe_layer_state[params.n_layer]);
+        if (!experts || !layer_steps || !host_slabs || !lookahead_cookies || !stmoe_layer_mtx || !stmoe_last_active) {
             return false;
+        }
+        if (params.n_layer > 1) {
+            const size_t n_trans_rows = (size_t) (params.n_layer - 1) * (size_t) params.n_expert;
+            stmoe_transitions = std::unique_ptr<stmoe_transition_row[]>(new (std::nothrow) stmoe_transition_row[n_trans_rows]);
+            if (!stmoe_transitions) {
+                return false;
+            }
         }
         for (int32_t l = 0; l < params.n_layer; ++l) {
             layer_steps[l].store(0, std::memory_order_relaxed);
+            lookahead_cookies[l].mgr   = owner;
+            lookahead_cookies[l].layer = l;
+            stmoe_last_active[l].n_active = 0;
         }
 
         if (n_slots > 0) {
@@ -546,6 +708,75 @@ struct llama_dynaexq_manager::impl {
 
     inline int64_t expert_index(int32_t layer, int32_t expert) const {
         return (int64_t) layer * (int64_t) params.n_expert + (int64_t) expert;
+    }
+
+    // Caller must hold `stmoe_layer_mtx[layer]`.
+    int32_t predict_next_layer_locked(
+            int32_t         layer,
+            const int32_t * src_experts,
+            int32_t         n_src,
+            int32_t       * out_next_experts,
+            int32_t         max_out) const {
+        if (!stmoe_transitions || layer < 0 || layer + 1 >= params.n_layer || n_src <= 0 || max_out <= 0) {
+            return 0;
+        }
+
+        scored_expert_cand stack_cands[DYNAEXQ_STMOE_MAX_ACTIVE * DYNAEXQ_STMOE_TOP_K];
+        std::vector<scored_expert_cand> heap_cands;
+        const size_t max_cands = (size_t) n_src * (size_t) DYNAEXQ_STMOE_TOP_K;
+        scored_expert_cand * cands = stack_cands;
+        if (max_cands > (size_t) (DYNAEXQ_STMOE_MAX_ACTIVE * DYNAEXQ_STMOE_TOP_K)) {
+            heap_cands.resize(max_cands);
+            cands = heap_cands.data();
+        }
+        int32_t n_cands = 0;
+
+        for (int32_t i = 0; i < n_src; ++i) {
+            const int32_t src_e = src_experts[i];
+            if (src_e < 0 || src_e >= params.n_expert) {
+                continue;
+            }
+            const stmoe_transition_row & row = stmoe_transitions[(size_t) layer * (size_t) params.n_expert + (size_t) src_e];
+            for (int32_t k = 0; k < DYNAEXQ_STMOE_TOP_K; ++k) {
+                const auto & ent = row.entries[k];
+                if (ent.next_expert < 0 || ent.weight <= 0.0f) {
+                    break; // row is kept sorted descending
+                }
+                bool merged = false;
+                for (int32_t c = 0; c < n_cands; ++c) {
+                    if (cands[c].expert == ent.next_expert) {
+                        cands[c].score += ent.weight;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    cands[n_cands++] = scored_expert_cand{ent.next_expert, ent.weight};
+                }
+            }
+        }
+
+        if (n_cands == 0) {
+            return 0;
+        }
+
+        const int32_t count = std::min(n_cands, max_out);
+        auto cmp = [](const scored_expert_cand & a, const scored_expert_cand & b) {
+            if (std::fabs(a.score - b.score) > 1e-7f) {
+                return a.score > b.score;
+            }
+            return a.expert < b.expert;
+        };
+        if (count < n_cands) {
+            std::partial_sort(cands, cands + count, cands + n_cands, cmp);
+        } else {
+            std::sort(cands, cands + n_cands, cmp);
+        }
+
+        for (int32_t i = 0; i < count; ++i) {
+            out_next_experts[i] = cands[i].expert;
+        }
+        return count;
     }
 
     uint8_t * ensure_host_layer_slab(int32_t layer) {
@@ -696,6 +927,9 @@ struct llama_dynaexq_manager::impl {
                 slots[s].state.store(SLOT_RESIDENT, std::memory_order_release);
                 experts[idx].resident_slot.store(s, std::memory_order_seq_cst);
                 promotions_completed.fetch_add(1, std::memory_order_relaxed);
+                if (slots[s].from_lookahead) {
+                    lookahead_promotions_total.fetch_add(1, std::memory_order_relaxed);
+                }
             }
 
             inflight_slots[i] = inflight_slots.back();
@@ -705,11 +939,51 @@ struct llama_dynaexq_manager::impl {
         inflight_count.store((uint32_t) inflight_slots.size(), std::memory_order_release);
     }
 
+    // Lock-free MPSC push onto the SPICE router-lookahead prefetch ring.
+    bool try_push_lookahead(int32_t layer, int32_t expert) {
+        uint64_t pos = lookahead_tail.load(std::memory_order_relaxed);
+        for (;;) {
+            lookahead_ring_slot & cell = lookahead_ring[pos & DYNAEXQ_LOOKAHEAD_RING_MASK];
+            const uint64_t seq = cell.seq.load(std::memory_order_acquire);
+            const int64_t diff = (int64_t) seq - (int64_t) pos;
+            if (diff == 0) {
+                if (lookahead_tail.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+                    cell.layer  = layer;
+                    cell.expert = expert;
+                    cell.seq.store(pos + 1, std::memory_order_release);
+                    lookahead_pending.fetch_add(1, std::memory_order_seq_cst);
+                    return true;
+                }
+            } else if (diff < 0) {
+                // Ring full: drop cleanly without blocking inference thread.
+                return false;
+            } else {
+                pos = lookahead_tail.load(std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // Worker-only single-consumer pop from the SPICE router-lookahead prefetch ring.
+    bool try_pop_lookahead(promo_req & out) {
+        lookahead_ring_slot & cell = lookahead_ring[lookahead_head & DYNAEXQ_LOOKAHEAD_RING_MASK];
+        const uint64_t seq = cell.seq.load(std::memory_order_acquire);
+        if (seq != lookahead_head + 1) {
+            return false;
+        }
+        out.layer  = cell.layer;
+        out.expert = cell.expert;
+        out.kind   = REQ_LOOKAHEAD;
+        cell.seq.store(lookahead_head + DYNAEXQ_LOOKAHEAD_RING_CAP, std::memory_order_release);
+        lookahead_head++;
+        lookahead_pending.fetch_sub(1, std::memory_order_seq_cst);
+        return true;
+    }
+
     // Worker-only: find a FREE slot, reclaim an idle EVICTING slot, or evict the lowest-priority
-    // unpinned RESIDENT slot (respecting admission hysteresis for non-pin promotions).
+    // unpinned RESIDENT slot (respecting admission hysteresis for non-pin/non-lookahead promotions).
     // Sets `out_deferred = true` if a high-priority pin must wait briefly for an unpinned
     // IN_FLIGHT / EVICTING slot to settle.
-    int32_t acquire_slot_for_promotion(int32_t cand_layer, int32_t cand_expert, bool cand_is_pin, bool & out_deferred) {
+    int32_t acquire_slot_for_promotion(int32_t cand_layer, int32_t cand_expert, bool cand_is_pin, bool cand_is_lookahead, bool & out_deferred) {
         out_deferred = false;
         if (n_slots <= 0) {
             return -1;
@@ -742,6 +1016,7 @@ struct llama_dynaexq_manager::impl {
         }
 
         // 3. Find the coldest unpinned RESIDENT victim (lowest EWMA+SE score, ties broken by LRU tick).
+        // Lookahead candidates bypass the admission-hysteresis threshold below, so no artificial bonus is needed here.
         const float cand_score = compute_priority_score(cand_layer, cand_expert)
             + (cand_is_pin ? params.super_expert_bonus : 0.0f);
 
@@ -789,8 +1064,8 @@ struct llama_dynaexq_manager::impl {
             return -1;
         }
 
-        // Admission control for non-pin promotions: do not evict a hotter expert for a colder one.
-        if (!cand_is_pin) {
+        // Admission control for non-pin/non-lookahead promotions: do not evict a hotter expert for a colder one.
+        if (!cand_is_pin && !cand_is_lookahead) {
             const float threshold = best_score * params.admission_hysteresis;
             if (cand_score <= threshold) {
                 return -1;
@@ -881,8 +1156,9 @@ struct llama_dynaexq_manager::impl {
             return;
         }
 
+        const bool is_lookahead = (req.kind == REQ_LOOKAHEAD);
         bool deferred = false;
-        const int32_t s = acquire_slot_for_promotion(req.layer, req.expert, want_pin, deferred);
+        const int32_t s = acquire_slot_for_promotion(req.layer, req.expert, want_pin, is_lookahead, deferred);
         if (s < 0) {
             if (deferred && want_pin) {
                 out_requeue_pin = true;
@@ -890,9 +1166,10 @@ struct llama_dynaexq_manager::impl {
             return;
         }
 
-        slots[s].layer  = req.layer;
-        slots[s].expert = req.expert;
-        slots[s].pinned = want_pin;
+        slots[s].layer          = req.layer;
+        slots[s].expert         = req.expert;
+        slots[s].pinned         = want_pin;
+        slots[s].from_lookahead = is_lookahead;
         if (want_pin) {
             worker_pinned_slots++;
             pinned_super_experts.store((uint64_t) worker_pinned_slots, std::memory_order_relaxed);
@@ -960,10 +1237,21 @@ struct llama_dynaexq_manager::impl {
             bool has_req = false;
             bool short_wait = false;
 
+            // Fast-path drain of high-priority SPICE lookahead ring without taking queue_mtx
+            // unless we need to check pin_queue or go to sleep.
             {
                 std::unique_lock<std::mutex> lk(queue_mtx);
-                while (!stop && pin_queue.empty() && normal_queue.empty()) {
+                while (!stop && pin_queue.empty() &&
+                       lookahead_pending.load(std::memory_order_seq_cst) == 0 &&
+                       normal_queue.empty()) {
                     worker_processing = false;
+                    worker_sleeping.store(true, std::memory_order_seq_cst);
+                    // Dekker re-check after advertising worker_sleeping so lock-free lookahead
+                    // producers can never miss a wakeup.
+                    if (lookahead_pending.load(std::memory_order_seq_cst) > 0) {
+                        worker_sleeping.store(false, std::memory_order_relaxed);
+                        break;
+                    }
                     if (inflight_slots.empty() && evicting_slots.empty()) {
                         drain_cv.notify_all();
                         worker_cv.wait(lk);
@@ -975,10 +1263,14 @@ struct llama_dynaexq_manager::impl {
                             drain_cv.notify_all();
                         }
                         worker_cv.wait_for(lk, std::chrono::microseconds(50));
+                        worker_sleeping.store(false, std::memory_order_relaxed);
                         break;
                     }
+                    worker_sleeping.store(false, std::memory_order_relaxed);
                 }
-                if (stop && pin_queue.empty() && normal_queue.empty()) {
+                if (stop && pin_queue.empty() &&
+                    lookahead_pending.load(std::memory_order_seq_cst) == 0 &&
+                    normal_queue.empty()) {
                     worker_processing = false;
                     drain_cv.notify_all();
                     break;
@@ -988,6 +1280,12 @@ struct llama_dynaexq_manager::impl {
                     pin_queue.pop_front();
                     has_req = true;
                     worker_processing = true;
+                } else if (try_pop_lookahead(req)) {
+                    has_req = true;
+                    worker_processing = true;
+                    if (valid_coords(req.layer, req.expert)) {
+                        experts[expert_index(req.layer, req.expert)].lookahead_enqueued.store(false, std::memory_order_release);
+                    }
                 } else if (!normal_queue.empty()) {
                     req = normal_queue.front();
                     normal_queue.pop_front();
@@ -1055,7 +1353,7 @@ struct llama_dynaexq_manager * llama_dynaexq_create(
         delete mgr;
         return nullptr;
     }
-    if (!mgr->pimpl->init(*params)) {
+    if (!mgr->pimpl->init(mgr, *params)) {
         delete mgr->pimpl;
         delete mgr;
         return nullptr;
@@ -1359,6 +1657,317 @@ void llama_dynaexq_record_routing(
     }
 }
 
+int32_t llama_dynaexq_prefetch_lookahead(
+        struct llama_dynaexq_manager * mgr,
+        int32_t                             next_layer,
+        const int32_t                     * expert_ids,
+        int32_t                             n_ids) {
+    if (!mgr || !mgr->pimpl || !expert_ids || n_ids <= 0 ||
+        next_layer < 0 || next_layer >= mgr->pimpl->params.n_layer) {
+        return 0;
+    }
+    auto * p = mgr->pimpl;
+    if (p->n_slots <= 0) {
+        return 0;
+    }
+
+    int32_t pushed = 0;
+    for (int32_t i = 0; i < n_ids; ++i) {
+        const int32_t e = expert_ids[i];
+        if (e < 0 || e >= p->params.n_expert) {
+            continue;
+        }
+        expert_entry & entry = p->experts[p->expert_index(next_layer, e)];
+        if (entry.resident_slot.load(std::memory_order_acquire) >= 0) {
+            continue;
+        }
+        if (!entry.host_ready.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (entry.lookahead_enqueued.exchange(true, std::memory_order_acq_rel)) {
+            continue;
+        }
+        if (p->try_push_lookahead(next_layer, e)) {
+            p->lookahead_enqueued_total.fetch_add(1, std::memory_order_relaxed);
+            pushed++;
+        } else {
+            entry.lookahead_enqueued.store(false, std::memory_order_release);
+            break;
+        }
+    }
+
+    if (pushed > 0 && p->worker_sleeping.load(std::memory_order_seq_cst)) {
+        std::lock_guard<std::mutex> lk(p->queue_mtx);
+        p->worker_cv.notify_one();
+    }
+    return pushed;
+}
+
+uint64_t llama_dynaexq_lookahead_enqueued_count(
+        const struct llama_dynaexq_manager * mgr) {
+    return (mgr && mgr->pimpl) ? mgr->pimpl->lookahead_enqueued_total.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t llama_dynaexq_lookahead_promotions_count(
+        const struct llama_dynaexq_manager * mgr) {
+    return (mgr && mgr->pimpl) ? mgr->pimpl->lookahead_promotions_total.load(std::memory_order_relaxed) : 0;
+}
+
+int32_t llama_dynaexq_record_layer_routing(
+        struct llama_dynaexq_manager * mgr,
+        int32_t                             layer,
+        const int32_t                     * expert_ids,
+        int32_t                             n_ids) {
+    if (!mgr || !mgr->pimpl || !expert_ids || n_ids <= 0 ||
+        layer < 0 || layer >= mgr->pimpl->params.n_layer) {
+        return 0;
+    }
+    auto * p = mgr->pimpl;
+
+    // Filter and deduplicate active expert IDs for this layer (stack fast-path up to 32, heap fallback beyond).
+    int32_t stack_cur[DYNAEXQ_STMOE_MAX_ACTIVE];
+    std::vector<int32_t> heap_cur;
+    int32_t * cur_ids = stack_cur;
+    if (n_ids > DYNAEXQ_STMOE_MAX_ACTIVE) {
+        heap_cur.resize((size_t) n_ids);
+        cur_ids = heap_cur.data();
+    }
+    int32_t n_cur = 0;
+    for (int32_t i = 0; i < n_ids; ++i) {
+        const int32_t e = expert_ids[i];
+        if (e < 0 || e >= p->params.n_expert) {
+            continue;
+        }
+        bool dup = false;
+        for (int32_t j = 0; j < n_cur; ++j) {
+            if (cur_ids[j] == e) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            cur_ids[n_cur++] = e;
+        }
+    }
+    if (n_cur == 0) {
+        return 0;
+    }
+
+    // Lock invariant: `stmoe_layer_mtx[k]` guards both `stmoe_last_active[k]` and
+    // transition rows `stmoe_transitions[k * n_expert .. (k + 1) * n_expert - 1]`
+    // (outgoing transitions from layer `k` to layer `k + 1`).
+    // 1. Update sparse EWMA transitions from `(layer - 1)`'s active experts to `layer`'s active experts.
+    if (layer > 0 && p->stmoe_transitions) {
+        const int32_t prev_layer = layer - 1;
+        std::lock_guard<std::mutex> lk(p->stmoe_layer_mtx[prev_layer]);
+        const stmoe_layer_state & prev = p->stmoe_last_active[prev_layer];
+        for (int32_t i = 0; i < prev.n_active; ++i) {
+            const int32_t src_e = prev.active[i];
+            if (src_e >= 0 && src_e < p->params.n_expert) {
+                stmoe_transition_row & row = p->stmoe_transitions[(size_t) prev_layer * (size_t) p->params.n_expert + (size_t) src_e];
+                stmoe_update_row(row, cur_ids, n_cur);
+            }
+        }
+    }
+
+    // 2. Store `layer`'s active experts and predict top-k_prefetch experts for `layer + 1`.
+    int32_t pred_ids[DYNAEXQ_STMOE_TOP_K];
+    int32_t n_pred = 0;
+    const int32_t k_prefetch = (p->params.promote_top_k > 0)
+        ? std::min(p->params.promote_top_k, DYNAEXQ_STMOE_TOP_K)
+        : DYNAEXQ_STMOE_TOP_K;
+    {
+        std::lock_guard<std::mutex> lk(p->stmoe_layer_mtx[layer]);
+        stmoe_layer_state & st = p->stmoe_last_active[layer];
+        const int32_t n_store = std::min(n_cur, DYNAEXQ_STMOE_MAX_ACTIVE);
+        st.n_active = n_store;
+        for (int32_t i = 0; i < n_store; ++i) {
+            st.active[i] = cur_ids[i];
+        }
+        if (layer + 1 < p->params.n_layer) {
+            n_pred = p->predict_next_layer_locked(layer, cur_ids, n_cur, pred_ids, k_prefetch);
+        }
+    }
+
+    if (n_pred <= 0) {
+        return 0;
+    }
+    p->stmoe_predictions_total.fetch_add((uint64_t) n_pred, std::memory_order_relaxed);
+    return llama_dynaexq_prefetch_lookahead(mgr, layer + 1, pred_ids, n_pred);
+}
+
+int32_t llama_dynaexq_predict_next_layer(
+        const struct llama_dynaexq_manager * mgr,
+        int32_t                                   layer,
+        const int32_t                           * expert_ids,
+        int32_t                                   n_ids,
+        int32_t                                 * out_next_experts,
+        int32_t                                   max_out) {
+    if (!mgr || !mgr->pimpl || !expert_ids || !out_next_experts ||
+        n_ids <= 0 || max_out <= 0 ||
+        layer < 0 || layer + 1 >= mgr->pimpl->params.n_layer) {
+        return 0;
+    }
+    const auto * p = mgr->pimpl;
+
+    // Deduplicate input experts so duplicate IDs do not skew transition scores.
+    int32_t stack_src[DYNAEXQ_STMOE_MAX_ACTIVE];
+    std::vector<int32_t> heap_src;
+    int32_t * src = stack_src;
+    if (n_ids > DYNAEXQ_STMOE_MAX_ACTIVE) {
+        heap_src.resize((size_t) n_ids);
+        src = heap_src.data();
+    }
+    int32_t n_src = 0;
+    for (int32_t i = 0; i < n_ids; ++i) {
+        const int32_t e = expert_ids[i];
+        if (e < 0 || e >= p->params.n_expert) {
+            continue;
+        }
+        bool dup = false;
+        for (int32_t j = 0; j < n_src; ++j) {
+            if (src[j] == e) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            src[n_src++] = e;
+        }
+    }
+    if (n_src == 0) {
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lk(p->stmoe_layer_mtx[layer]);
+    return p->predict_next_layer_locked(layer, src, n_src, out_next_experts, max_out);
+}
+
+int32_t llama_dynaexq_prefetch_speculative(
+        struct llama_dynaexq_manager * mgr,
+        int32_t                             start_layer,
+        int32_t                             n_layers,
+        const int32_t                     * draft_expert_ids,
+        int32_t                             n_experts_per_layer,
+        int32_t                             n_draft_tokens) {
+    if (!mgr || !mgr->pimpl || !draft_expert_ids ||
+        start_layer < 0 || n_layers <= 0 || n_experts_per_layer <= 0 || n_draft_tokens <= 0) {
+        return 0;
+    }
+    auto * p = mgr->pimpl;
+    if (p->n_slots <= 0 || start_layer >= p->params.n_layer) {
+        return 0;
+    }
+
+    const int32_t end_layer = std::min(p->params.n_layer,
+        (start_layer <= p->params.n_layer - n_layers) ? (start_layer + n_layers) : p->params.n_layer);
+    const int32_t active_layers = end_layer - start_layer;
+    if (active_layers <= 0) {
+        return 0;
+    }
+
+    int32_t total_pushed = 0;
+    std::vector<scored_expert_cand> cands;
+    std::vector<int32_t> sorted_ids;
+
+    // Enqueue earlier layers first so target verification hits prefetched experts in execution order.
+    for (int32_t l_off = 0; l_off < active_layers; ++l_off) {
+        cands.clear();
+        float token_conf = 1.0f; // geometric draft acceptance decay across speculative positions
+
+        for (int32_t t = 0; t < n_draft_tokens; ++t) {
+            const size_t base = ((size_t) t * (size_t) n_layers + (size_t) l_off) * (size_t) n_experts_per_layer;
+            for (int32_t k = 0; k < n_experts_per_layer; ++k) {
+                const int32_t e = draft_expert_ids[base + (size_t) k];
+                if (e < 0 || e >= p->params.n_expert) {
+                    continue;
+                }
+                // Slight position bonus for top-ranked router picks within the same draft token.
+                const float pick_score = token_conf * (1.0f - 0.01f * (float) std::min<int32_t>(k, 32));
+                bool found = false;
+                for (auto & c : cands) {
+                    if (c.expert == e) {
+                        c.score += pick_score;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    cands.push_back(scored_expert_cand{e, pick_score});
+                }
+            }
+            token_conf *= 0.85f;
+        }
+
+        if (cands.empty()) {
+            continue;
+        }
+
+        std::sort(cands.begin(), cands.end(), [](const scored_expert_cand & a, const scored_expert_cand & b) {
+            if (std::fabs(a.score - b.score) > 1e-7f) {
+                return a.score > b.score;
+            }
+            return a.expert < b.expert;
+        });
+
+        sorted_ids.resize(cands.size());
+        for (size_t i = 0; i < cands.size(); ++i) {
+            sorted_ids[i] = cands[i].expert;
+        }
+
+        const int32_t pushed = llama_dynaexq_prefetch_lookahead(
+            mgr, start_layer + l_off, sorted_ids.data(), (int32_t) sorted_ids.size());
+        total_pushed += pushed;
+    }
+
+    if (total_pushed > 0) {
+        p->spec_prefetch_total.fetch_add((uint64_t) total_pushed, std::memory_order_relaxed);
+    }
+    return total_pushed;
+}
+
+uint64_t llama_dynaexq_stmoe_predictions_count(
+        const struct llama_dynaexq_manager * mgr) {
+    return (mgr && mgr->pimpl) ? mgr->pimpl->stmoe_predictions_total.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t llama_dynaexq_spec_prefetch_count(
+        const struct llama_dynaexq_manager * mgr) {
+    return (mgr && mgr->pimpl) ? mgr->pimpl->spec_prefetch_total.load(std::memory_order_relaxed) : 0;
+}
+
+void * llama_dynaexq_get_lookahead_cookie(
+        struct llama_dynaexq_manager * mgr,
+        int32_t                             layer) {
+    if (!mgr || !mgr->pimpl || layer < 0 || layer >= mgr->pimpl->params.n_layer) {
+        return nullptr;
+    }
+    return (void *) &mgr->pimpl->lookahead_cookies[layer];
+}
+
+void llama_dynaexq_lookahead_ggml_custom_cb(
+        struct ggml_tensor       * dst,
+        const struct ggml_tensor * a,
+        int                        ith,
+        int                        nth,
+        void                     * userdata) {
+    (void) dst;
+    (void) nth;
+    if (ith != 0 || !a || !a->data || !userdata || a->type != GGML_TYPE_I32) {
+        return;
+    }
+    const auto * cookie = (const dynaexq_lookahead_cookie *) userdata;
+    if (!cookie->mgr || cookie->layer < 0) {
+        return;
+    }
+    const int64_t n_elems = ggml_nelements(a);
+    if (n_elems <= 0) {
+        return;
+    }
+    const int32_t n_ids = (int32_t) std::min<int64_t>(n_elems, 64);
+    llama_dynaexq_prefetch_lookahead(cookie->mgr, cookie->layer, (const int32_t *) a->data, n_ids);
+}
+
 int32_t llama_dynaexq_probe_resident_slots(
         struct llama_dynaexq_manager * mgr,
         int32_t                             layer,
@@ -1494,6 +2103,7 @@ void llama_dynaexq_drain_promotions(struct llama_dynaexq_manager * mgr) {
     p->drain_cv.wait(lk, [p]() {
         return p->stop ||
                (p->pin_queue.empty() &&
+                p->lookahead_pending.load(std::memory_order_acquire) == 0 &&
                 p->normal_queue.empty() &&
                 !p->worker_processing &&
                 p->inflight_count.load(std::memory_order_acquire) == 0);

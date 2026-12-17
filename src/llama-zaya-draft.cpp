@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 // Native ZAYA1.5 Diffusion + Rank-R Markov Draft Head runtime.
@@ -21,17 +23,61 @@
 //   bias[v]    = sum_r e[r] * diff_markov_w2[v, r]            (diff_markov_w2: [n_vocab, mr])
 //   logits[v]  = base[v, i] + bias[v]
 //
-// To avoid transposing w2 on every token and to support any GGUF quantization of w2,
-// w2 is transposed once at init into a persistent [mr, n_vocab] F16 tensor on the same
-// backend device as diff_output. Both diff_output and diff_markov_w1 are reused in-place
-// from the loaded llama_model (zero weight duplication).
+// Performance design:
+//   - w2 is transposed once at init into a persistent [mr, n_vocab] F16 tensor on backend_main.
+//   - Base-logits graph (`diff_output @ h_in -> base_buf`) is cached by `n_hidden` and reused
+//     across steps without rebuilding or reallocating buffers.
+//   - Single-step Markov + GPU argmax (and optional GPU softmax max-prob for `p_min > 0`) graphs
+//     are built and allocated ONCE at init using `ggml_get_rows(base_buf, col_in)`.
+//   - Per drafted token, only 4 bytes (`tok_id`) or 8 bytes (`tok_id + p_top`) are copied D2H —
+//     zero 1 MB logit downloads and zero CPU `std::exp()` loops.
+
+struct zaya_cached_graph {
+    std::vector<uint8_t>  gbuf;
+    ggml_context        * gctx   = nullptr;
+    ggml_cgraph         * gf     = nullptr;
+    ggml_gallocr_t        galloc = nullptr;
+
+    ggml_tensor         * h_in    = nullptr; // [n_embd, n_hidden] F32 (base / fast graph)
+    ggml_tensor         * col_in  = nullptr; // [1] I32 (step graph)
+    ggml_tensor         * tok_in  = nullptr; // [1] I32 (step / fast graph, optional)
+    ggml_tensor         * argmax  = nullptr; // [1] I32 (step graph)
+    ggml_tensor         * p_top   = nullptr; // [1, 1] F32 (step prob graph)
+    ggml_tensor         * out_all = nullptr; // [n_draft] I32 (single-shot fast rollout graph)
+    ggml_tensor         * p_all   = nullptr; // [n_draft - 1] F32 (single-shot fast prob rollout graph)
+
+    int32_t               cached_n_hidden = 0;
+    int32_t               cached_n_draft  = 0;
+    bool                  direct_backend  = false;
+
+    void reset() {
+        if (galloc) {
+            ggml_gallocr_free(galloc);
+            galloc = nullptr;
+        }
+        if (gctx) {
+            ggml_free(gctx);
+            gctx = nullptr;
+        }
+        gf = nullptr;
+        h_in = col_in = tok_in = argmax = p_top = out_all = p_all = nullptr;
+        cached_n_hidden = 0;
+        cached_n_draft  = 0;
+        direct_backend = false;
+    }
+
+    ~zaya_cached_graph() {
+        reset();
+    }
+};
 
 struct llama_zaya_draft {
     const llama_model * model = nullptr;
 
-    ggml_backend_t            backend_main = nullptr; // non-owning (owned by ctx_tgt)
+    ggml_backend_t            backend_main = nullptr; // dedicated backend instance (avoids thrashing ctx_tgt's CUDA/HIP graph!)
+    bool                      owns_main    = false;
     ggml_backend_t            backend_cpu  = nullptr; // non-owning (owned by ctx_tgt)
-    ggml_backend_sched_t      sched        = nullptr;
+    ggml_backend_sched_t      sched        = nullptr; // fallback for split-device weights
 
     // Optional pre-transposed w2_T [mr, n_vocab] F16 for fast ggml_mul_mat(w2_T, e)
     ggml_context *            ctx_w2       = nullptr;
@@ -44,71 +90,38 @@ struct llama_zaya_draft {
     ggml_tensor *             base_buf     = nullptr;
     int32_t                   max_n_hidden = 0;
 
+    // Persistent pre-allocated compute graphs (zero per-token rebuilds/allocs;
+    // base graph is cached per n_hidden; single-shot rollout graphs for both p_min<=0 (argmax-only)
+    // and p_min>0 (fused argmax + top-1 softmax prob) are cached per (n_hidden, n_draft)).
+    static constexpr size_t ZAYA_FAST_CACHE_MAX_ENTRIES = 8;
+
+    std::unordered_map<int32_t, std::unique_ptr<zaya_cached_graph>>  gr_base_cache;
+    std::unordered_map<uint64_t, std::unique_ptr<zaya_cached_graph>> gr_fast_cache;
+    std::unordered_map<uint64_t, std::unique_ptr<zaya_cached_graph>> gr_fast_prob_cache;
+    std::vector<uint64_t>                                            gr_fast_order;
+    std::vector<uint64_t>                                            gr_fast_prob_order;
+    zaya_cached_graph         gr_step_argmax;
+    zaya_cached_graph         gr_step_prob;
+
+    bool                      weights_on_main = false;
+
     int64_t                   n_embd       = 0;
     int64_t                   n_vocab      = 0;
     int64_t                   markov_rank  = 0;
     uint32_t                  block_size   = 16;
     int32_t                   mask_token   = 4;
 
-    // Persistent GPU Markov rollout graph (allocated once per need_probs mode, zero per-token realloc)
-    std::vector<uint8_t>      step_gbuf;
-    ggml_context *            step_gctx    = nullptr;
-    ggml_cgraph *             step_gf      = nullptr;
-    ggml_tensor *             step_col_in  = nullptr;
-    ggml_tensor *             step_tok_in  = nullptr;
-    ggml_tensor *             step_argmax  = nullptr;
-    ggml_tensor *             step_ptop    = nullptr;
-    bool                      step_has_probs = false;
-    bool                      step_ready     = false;
-
-    // Persistent single-shot GPU Markov rollout graph (for p_min <= 0):
-    // Runs base = diff_output @ h_in + all n_draft Markov steps in ONE graph compute with 0 inter-step syncs.
-    std::vector<uint8_t>      fast_gbuf;
-    ggml_context *            fast_gctx    = nullptr;
-    ggml_cgraph *             fast_gf      = nullptr;
-    ggml_tensor *             fast_h_in    = nullptr;
-    ggml_tensor *             fast_tok0_in = nullptr;
-    ggml_tensor *             fast_out_all = nullptr;
-    int32_t                   fast_n_hidden = 0;
-    int32_t                   fast_n_draft  = 0;
-    bool                      fast_ready    = false;
-
-    void reset_fast_graph() {
-        if (sched) {
-            ggml_backend_sched_reset(sched);
-        }
-        if (fast_gctx) {
-            ggml_free(fast_gctx);
-            fast_gctx = nullptr;
-        }
-        fast_gf       = nullptr;
-        fast_h_in     = nullptr;
-        fast_tok0_in  = nullptr;
-        fast_out_all  = nullptr;
-        fast_n_hidden = 0;
-        fast_n_draft  = 0;
-        fast_ready    = false;
-    }
-
-    void reset_step_graph() {
-        if (sched) {
-            ggml_backend_sched_reset(sched);
-        }
-        if (step_gctx) {
-            ggml_free(step_gctx);
-            step_gctx = nullptr;
-        }
-        step_gf     = nullptr;
-        step_col_in = nullptr;
-        step_tok_in = nullptr;
-        step_argmax = nullptr;
-        step_ptop   = nullptr;
-        step_ready  = false;
-    }
-
     ~llama_zaya_draft() {
-        reset_fast_graph();
-        reset_step_graph();
+        if (sched) {
+            ggml_backend_sched_reset(sched);
+        }
+        gr_fast_prob_cache.clear();
+        gr_fast_prob_order.clear();
+        gr_fast_cache.clear();
+        gr_fast_order.clear();
+        gr_step_prob.reset();
+        gr_step_argmax.reset();
+        gr_base_cache.clear();
         if (sched) {
             ggml_backend_sched_free(sched);
         }
@@ -124,15 +137,109 @@ struct llama_zaya_draft {
         if (ctx_w2) {
             ggml_free(ctx_w2);
         }
+        if (owns_main && backend_main) {
+            ggml_backend_free(backend_main);
+        }
     }
 };
+
+static bool zaya_tensor_on_backend(const ggml_tensor * t, ggml_backend_t be) {
+    if (!t || !t->buffer || !be) {
+        return false;
+    }
+    ggml_backend_dev_t tdev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    ggml_backend_dev_t bdev = ggml_backend_get_device(be);
+    return tdev != nullptr && tdev == bdev;
+}
+
+static bool zaya_graph_all_supported(ggml_backend_t be, ggml_cgraph * gf) {
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        if (!ggml_backend_supports_op(be, node)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool zaya_draft_build_step_graph(llama_zaya_draft * d, zaya_cached_graph & gr, bool with_prob) {
+    gr.reset();
+    if (!d->base_buf) {
+        return false;
+    }
+    const bool has_markov = (d->w2_t != nullptr && d->model->zaya_diff_markov_w1 != nullptr);
+
+    gr.gbuf.resize(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+    ggml_init_params gp{ gr.gbuf.size(), gr.gbuf.data(), true };
+    gr.gctx = ggml_init(gp);
+    if (!gr.gctx) {
+        return false;
+    }
+    gr.gf = ggml_new_graph(gr.gctx);
+
+    gr.col_in = ggml_new_tensor_1d(gr.gctx, GGML_TYPE_I32, 1);
+    ggml_set_input(gr.col_in);
+
+    ggml_tensor * base_col = ggml_get_rows(gr.gctx, d->base_buf, gr.col_in); // [n_vocab, 1] F32
+    ggml_tensor * logits   = base_col;
+
+    if (has_markov) {
+        gr.tok_in = ggml_new_tensor_1d(gr.gctx, GGML_TYPE_I32, 1);
+        ggml_set_input(gr.tok_in);
+        ggml_tensor * e    = ggml_get_rows(gr.gctx, d->model->zaya_diff_markov_w1, gr.tok_in); // [mr, 1] F32
+        ggml_tensor * bias = ggml_mul_mat(gr.gctx, d->w2_t, e);                                // [n_vocab, 1] F32
+        // Put bias first so ggml-cuda fuses mul_mat_vec_q + add_bias into one kernel.
+        logits = ggml_add(gr.gctx, bias, base_col);
+    }
+
+    gr.argmax = ggml_argmax(gr.gctx, logits); // [1] I32
+    ggml_set_output(gr.argmax);
+    ggml_build_forward_expand(gr.gf, gr.argmax);
+
+    if (with_prob) {
+        ggml_tensor * probs    = ggml_soft_max(gr.gctx, logits);                               // [n_vocab, 1] F32
+        ggml_tensor * probs_2d = ggml_reshape_2d(gr.gctx, probs, 1, d->n_vocab);               // [1, n_vocab] F32
+        gr.p_top = ggml_get_rows(gr.gctx, probs_2d, gr.argmax);                                // [1, 1] F32
+        ggml_set_output(gr.p_top);
+        ggml_build_forward_expand(gr.gf, gr.p_top);
+    }
+
+    const bool markov_on_main = !has_markov || zaya_tensor_on_backend(d->model->zaya_diff_markov_w1, d->backend_main);
+    if (d->weights_on_main && markov_on_main && zaya_graph_all_supported(d->backend_main, gr.gf)) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(d->backend_main);
+        gr.galloc = ggml_gallocr_new(buft);
+        if (gr.galloc && ggml_gallocr_alloc_graph(gr.galloc, gr.gf)) {
+            gr.direct_backend = true;
+            return true;
+        }
+        if (gr.galloc) {
+            ggml_gallocr_free(gr.galloc);
+            gr.galloc = nullptr;
+        }
+    }
+
+    gr.direct_backend = false;
+    return true;
+}
 
 static bool zaya_draft_ensure_base_buf(llama_zaya_draft * d, int32_t n_hidden) {
     if (d->base_buf && d->max_n_hidden >= n_hidden) {
         return true;
     }
+    // Rebuilding base_buf invalidates cached graphs that reference base_buf
+    if (d->sched) {
+        ggml_backend_sched_reset(d->sched);
+    }
+    d->gr_step_prob.reset();
+    d->gr_step_argmax.reset();
+    d->gr_base_cache.clear();
+    d->gr_fast_cache.clear();
+    d->gr_fast_order.clear();
+    d->gr_fast_prob_cache.clear();
+    d->gr_fast_prob_order.clear();
+
     if (d->buf_base) {
-        d->reset_step_graph();
         ggml_backend_buffer_free(d->buf_base);
         d->buf_base = nullptr;
     }
@@ -156,7 +263,181 @@ static bool zaya_draft_ensure_base_buf(llama_zaya_draft * d, int32_t n_hidden) {
         return false;
     }
     d->max_n_hidden = n_hidden;
+
+    // Pre-build persistent single-step graphs bound to the new base_buf
+    if (!zaya_draft_build_step_graph(d, d->gr_step_argmax, false)) {
+        return false;
+    }
+    if (!zaya_draft_build_step_graph(d, d->gr_step_prob, true)) {
+        return false;
+    }
     return true;
+}
+
+static zaya_cached_graph * zaya_draft_get_base_graph(llama_zaya_draft * d, int32_t n_hidden) {
+    auto it = d->gr_base_cache.find(n_hidden);
+    if (it != d->gr_base_cache.end() && it->second && it->second->gf) {
+        return it->second.get();
+    }
+    auto gr = std::make_unique<zaya_cached_graph>();
+    gr->gbuf.resize(ggml_tensor_overhead() * 16 + ggml_graph_overhead());
+    ggml_init_params gp{ gr->gbuf.size(), gr->gbuf.data(), true };
+    gr->gctx = ggml_init(gp);
+    if (!gr->gctx) {
+        return nullptr;
+    }
+    gr->gf = ggml_new_graph(gr->gctx);
+
+    gr->h_in = ggml_new_tensor_2d(gr->gctx, GGML_TYPE_F32, d->n_embd, n_hidden);
+    ggml_set_input(gr->h_in);
+    ggml_tensor * base = ggml_mul_mat(gr->gctx, d->model->zaya_diff_output, gr->h_in);
+    ggml_tensor * dst_view = ggml_view_2d(
+            gr->gctx, d->base_buf, d->n_vocab, n_hidden, d->base_buf->nb[1], 0);
+    ggml_tensor * cpy = ggml_cpy(gr->gctx, base, dst_view);
+    ggml_build_forward_expand(gr->gf, cpy);
+
+    if (d->weights_on_main && zaya_graph_all_supported(d->backend_main, gr->gf)) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(d->backend_main);
+        gr->galloc = ggml_gallocr_new(buft);
+        if (gr->galloc && ggml_gallocr_alloc_graph(gr->galloc, gr->gf)) {
+            gr->direct_backend = true;
+            gr->cached_n_hidden = n_hidden;
+            zaya_cached_graph * ptr = gr.get();
+            d->gr_base_cache[n_hidden] = std::move(gr);
+            return ptr;
+        }
+        if (gr->galloc) {
+            ggml_gallocr_free(gr->galloc);
+            gr->galloc = nullptr;
+        }
+    }
+
+    gr->direct_backend = false;
+    gr->cached_n_hidden = n_hidden;
+    zaya_cached_graph * ptr = gr.get();
+    d->gr_base_cache[n_hidden] = std::move(gr);
+    return ptr;
+}
+
+static zaya_cached_graph * zaya_draft_get_fast_graph(
+        llama_zaya_draft * d,
+        int32_t                 n_hidden,
+        int32_t                 eff_draft,
+        bool                    with_prob) {
+    const uint64_t key = ((uint64_t) (uint32_t) n_hidden << 32) | (uint32_t) eff_draft;
+    auto & cache = with_prob ? d->gr_fast_prob_cache : d->gr_fast_cache;
+    auto & order = with_prob ? d->gr_fast_prob_order : d->gr_fast_order;
+    auto it = cache.find(key);
+    if (it != cache.end() && it->second && it->second->gf) {
+        return it->second.get();
+    }
+
+    const bool has_markov = (d->w2_t != nullptr && d->model->zaya_diff_markov_w1 != nullptr);
+    const size_t n_nodes_est = (size_t) (16 + eff_draft * (with_prob ? 14 : 8));
+
+    auto gr = std::make_unique<zaya_cached_graph>();
+    gr->gbuf.resize(ggml_tensor_overhead() * (n_nodes_est + 16) + ggml_graph_overhead_custom(n_nodes_est + 16, false));
+    ggml_init_params gp{ gr->gbuf.size(), gr->gbuf.data(), true };
+    gr->gctx = ggml_init(gp);
+    if (!gr->gctx) {
+        return nullptr;
+    }
+    gr->gf = ggml_new_graph_custom(gr->gctx, n_nodes_est + 16, false);
+
+    gr->h_in = ggml_new_tensor_2d(gr->gctx, GGML_TYPE_F32, d->n_embd, n_hidden);
+    ggml_set_input(gr->h_in);
+    ggml_tensor * base = ggml_mul_mat(gr->gctx, d->model->zaya_diff_output, gr->h_in); // [n_vocab, n_hidden]
+
+    ggml_tensor * prev_tok = nullptr;
+    if (has_markov) {
+        gr->tok_in = ggml_new_tensor_1d(gr->gctx, GGML_TYPE_I32, 1);
+        ggml_set_input(gr->tok_in);
+        prev_tok = gr->tok_in;
+    }
+
+    ggml_tensor * out_cat  = nullptr;
+    ggml_tensor * prob_cat = nullptr;
+    for (int32_t i = 0; i < eff_draft; ++i) {
+        const int32_t col = std::min(i, n_hidden - 1);
+        ggml_tensor * base_i = ggml_view_2d(
+                gr->gctx, base, d->n_vocab, 1, base->nb[1], (size_t) col * base->nb[1]);
+        ggml_tensor * logits = base_i;
+        if (has_markov) {
+            ggml_tensor * e    = ggml_get_rows(gr->gctx, d->model->zaya_diff_markov_w1, prev_tok); // [mr, 1]
+            ggml_tensor * bias = ggml_mul_mat(gr->gctx, d->w2_t, e);                               // [n_vocab, 1]
+            // Put bias first so ggml-cuda fuses mul_mat_vec_q + add_bias into one kernel.
+            logits = ggml_add(gr->gctx, bias, base_i);
+        }
+        ggml_tensor * tok_i = ggml_argmax(gr->gctx, logits); // [1] I32
+        prev_tok = tok_i;
+        out_cat  = out_cat ? ggml_concat(gr->gctx, out_cat, tok_i, 0) : tok_i;
+
+        // Fused on-device top-1 softmax probability check (no 262K logit D2H copy or CPU exp loop).
+        if (with_prob && i > 0) {
+            ggml_tensor * probs_i  = ggml_soft_max(gr->gctx, logits);                  // [n_vocab, 1] F32
+            ggml_tensor * probs_2d = ggml_reshape_2d(gr->gctx, probs_i, 1, d->n_vocab); // [1, n_vocab] F32
+            ggml_tensor * p_i_2d   = ggml_get_rows(gr->gctx, probs_2d, tok_i);         // [1, 1] F32
+            ggml_tensor * p_i      = ggml_reshape_1d(gr->gctx, p_i_2d, 1);             // [1] F32
+            prob_cat = prob_cat ? ggml_concat(gr->gctx, prob_cat, p_i, 0) : p_i;
+        }
+    }
+
+    gr->out_all = out_cat;
+    ggml_set_output(gr->out_all);
+    ggml_build_forward_expand(gr->gf, gr->out_all);
+
+    if (prob_cat) {
+        gr->p_all = prob_cat;
+        ggml_set_output(gr->p_all);
+        ggml_build_forward_expand(gr->gf, gr->p_all);
+    }
+
+    auto insert_cache = [&](std::unique_ptr<zaya_cached_graph> entry) -> zaya_cached_graph * {
+        while (cache.size() >= llama_zaya_draft::ZAYA_FAST_CACHE_MAX_ENTRIES) {
+            if (!order.empty()) {
+                const uint64_t oldest = order.front();
+                order.erase(order.begin());
+                auto old_it = cache.find(oldest);
+                if (old_it != cache.end()) {
+                    if (old_it->second && !old_it->second->direct_backend && d->sched) {
+                        ggml_backend_sched_reset(d->sched);
+                    }
+                    cache.erase(old_it);
+                }
+            } else {
+                if (d->sched) {
+                    ggml_backend_sched_reset(d->sched);
+                }
+                cache.clear();
+                break;
+            }
+        }
+        zaya_cached_graph * ptr = entry.get();
+        cache[key] = std::move(entry);
+        order.push_back(key);
+        return ptr;
+    };
+
+    const bool markov_on_main = !has_markov || zaya_tensor_on_backend(d->model->zaya_diff_markov_w1, d->backend_main);
+    if (d->weights_on_main && markov_on_main && zaya_graph_all_supported(d->backend_main, gr->gf)) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(d->backend_main);
+        gr->galloc = ggml_gallocr_new(buft);
+        if (gr->galloc && ggml_gallocr_alloc_graph(gr->galloc, gr->gf)) {
+            gr->direct_backend  = true;
+            gr->cached_n_hidden = n_hidden;
+            gr->cached_n_draft  = eff_draft;
+            return insert_cache(std::move(gr));
+        }
+        if (gr->galloc) {
+            ggml_gallocr_free(gr->galloc);
+            gr->galloc = nullptr;
+        }
+    }
+
+    gr->direct_backend  = false;
+    gr->cached_n_hidden = n_hidden;
+    gr->cached_n_draft  = eff_draft;
+    return insert_cache(std::move(gr));
 }
 
 static bool zaya_draft_build_w2_t(llama_zaya_draft * d) {
@@ -186,6 +467,44 @@ static bool zaya_draft_build_w2_t(llama_zaya_draft * d) {
         return false;
     }
 
+    // One-time transpose: w2 [n_vocab, mr] -> w2_t [mr, n_vocab] Q8_0 (or F16).
+    // Quantized w2 (e.g. Q8_0 from --dense-q8) is dequantized on host once at init so it works
+    // identically across CUDA/Vulkan/Metal/CPU without relying on quantized GGML_OP_CAST support.
+    if (ggml_is_quantized(w2->type)) {
+        const auto * traits = ggml_get_type_traits(w2->type);
+        if (!traits || !traits->to_float) {
+            return false;
+        }
+        std::vector<uint8_t> raw(ggml_nbytes(w2));
+        ggml_backend_tensor_get(w2, raw.data(), 0, raw.size());
+        const size_t n_el = (size_t) n_vocab * (size_t) mr;
+        std::vector<float> w2_f32(n_el);
+        traits->to_float(raw.data(), w2_f32.data(), (int64_t) n_el);
+        if (w2_t_type == GGML_TYPE_Q8_0) {
+            std::vector<float> w2_t_f32(n_el);
+            for (int64_t r = 0; r < mr; ++r) {
+                const float * src_row = w2_f32.data() + (size_t) r * (size_t) n_vocab;
+                for (int64_t v = 0; v < n_vocab; ++v) {
+                    w2_t_f32[(size_t) v * (size_t) mr + (size_t) r] = src_row[v];
+                }
+            }
+            std::vector<uint8_t> qbuf(ggml_nbytes(d->w2_t));
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, w2_t_f32.data(), qbuf.data(), 0, n_vocab, mr, nullptr);
+            ggml_backend_tensor_set(d->w2_t, qbuf.data(), 0, qbuf.size());
+        } else {
+            std::vector<ggml_fp16_t> w2_t_f16(n_el);
+            for (int64_t r = 0; r < mr; ++r) {
+                const float * src_row = w2_f32.data() + (size_t) r * (size_t) n_vocab;
+                for (int64_t v = 0; v < n_vocab; ++v) {
+                    w2_t_f16[(size_t) v * (size_t) mr + (size_t) r] = ggml_fp32_to_fp16(src_row[v]);
+                }
+            }
+            ggml_backend_tensor_set(d->w2_t, w2_t_f16.data(), 0, w2_t_f16.size() * sizeof(ggml_fp16_t));
+        }
+        d->markov_rank = mr;
+        return true;
+    }
+
     // One-time graph: w2 [n_vocab, mr] -> F32 -> transpose [mr, n_vocab] -> F16 -> copy into w2_t
     std::vector<uint8_t> gbuf(ggml_tensor_overhead() * 16 + ggml_graph_overhead());
     ggml_init_params gp{ gbuf.size(), gbuf.data(), true };
@@ -199,11 +518,13 @@ static bool zaya_draft_build_w2_t(llama_zaya_draft * d) {
 
     ggml_backend_sched_reset(d->sched);
     if (!ggml_backend_sched_alloc_graph(d->sched, gf)) {
+        ggml_backend_sched_reset(d->sched);
         ggml_free(gctx);
         return false;
     }
     const ggml_status st = ggml_backend_sched_graph_compute(d->sched, gf);
     ggml_backend_sched_synchronize(d->sched);
+    ggml_backend_sched_reset(d->sched);
     ggml_free(gctx);
     if (st != GGML_STATUS_SUCCESS) {
         return false;
@@ -248,27 +569,37 @@ struct llama_zaya_draft * llama_zaya_draft_init(struct llama_context * ctx_tgt) 
     d->block_size = llama_model_zaya_diff_block_size(&model);
     d->mask_token = llama_model_zaya_diff_mask_token(&model);
 
-    // Reuse the target context's backend where diff_output resides, with CPU fallback
+    // Create a dedicated backend instance on diff_output's device so draft-head compute
+    // never invalidates or thrashes ctx_tgt's captured CUDA/HIP graph.
     d->backend_cpu = ctx_tgt->get_backend_cpu();
     ggml_backend_t main_be = nullptr;
+    bool owns_main = false;
     if (model.zaya_diff_output->buffer) {
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(
                 ggml_backend_buffer_get_type(model.zaya_diff_output->buffer));
-        if (dev) {
+        if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            main_be = ggml_backend_dev_init(dev, nullptr);
+            if (main_be) {
+                owns_main = true;
+            }
+        }
+        if (!main_be && dev) {
             main_be = ctx_tgt->backend_of_device(dev);
         }
     }
     if (!main_be) {
         main_be = d->backend_cpu;
     }
-    d->backend_main = main_be;
+    d->backend_main    = main_be;
+    d->owns_main       = owns_main;
+    d->weights_on_main = zaya_tensor_on_backend(model.zaya_diff_output, d->backend_main);
 
     std::vector<ggml_backend_t> backends;
     backends.push_back(d->backend_main);
     if (d->backend_cpu && d->backend_cpu != d->backend_main) {
         backends.push_back(d->backend_cpu);
     }
-    d->sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 256, false, true);
+    d->sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 1024, false, true);
     if (!d->sched) {
         return nullptr;
     }
@@ -285,9 +616,10 @@ struct llama_zaya_draft * llama_zaya_draft_init(struct llama_context * ctx_tgt) 
         return nullptr;
     }
 
-    LLAMA_LOG_INFO("%s: ZAYA1.5 diffusion draft heads ready (n_embd=%lld, n_vocab=%lld, markov_rank=%lld, block_size=%u, mask_token=%d, backend=%s)\n",
+    LLAMA_LOG_INFO("%s: ZAYA1.5 diffusion draft heads ready (n_embd=%lld, n_vocab=%lld, markov_rank=%lld, block_size=%u, mask_token=%d, backend=%s, direct=%d)\n",
             __func__, (long long) d->n_embd, (long long) d->n_vocab, (long long) d->markov_rank,
-            d->block_size, d->mask_token, ggml_backend_name(d->backend_main));
+            d->block_size, d->mask_token, ggml_backend_name(d->backend_main),
+            d->gr_step_argmax.direct_backend ? 1 : 0);
 
     return d.release();
 }
@@ -313,107 +645,76 @@ int32_t llama_zaya_draft_step(
     const bool    need_probs = (p_min > 0.0f);
     const int32_t eff_draft  = (!has_markov && n_hidden == 1) ? 1 : n_draft;
 
-    // Fast path (p_min <= 0): run diff_output @ hidden + all eff_draft Markov steps in ONE persistent
-    // GPU graph with zero inter-step host syncs, zero base_buf copy, and automatic CUDA/HIP graph capture.
-    if (!need_probs) {
-        if (!draft->fast_ready || draft->fast_n_hidden != n_hidden || draft->fast_n_draft != eff_draft) {
-            draft->reset_fast_graph();
-            const size_t n_nodes_est = (size_t) (16 + eff_draft * 8);
-            draft->fast_gbuf.resize(ggml_tensor_overhead() * (n_nodes_est + 16) + ggml_graph_overhead_custom(n_nodes_est + 16, false));
-            ggml_init_params gp{ draft->fast_gbuf.size(), draft->fast_gbuf.data(), true };
-            draft->fast_gctx = ggml_init(gp);
-            draft->fast_gf   = ggml_new_graph_custom(draft->fast_gctx, n_nodes_est + 16, false);
-
-            draft->fast_h_in = ggml_new_tensor_2d(draft->fast_gctx, GGML_TYPE_F32, n_embd, n_hidden);
-            ggml_set_input(draft->fast_h_in);
-            ggml_tensor * base = ggml_mul_mat(draft->fast_gctx, draft->model->zaya_diff_output, draft->fast_h_in); // [n_vocab, n_hidden]
-
-            ggml_tensor * prev_tok = nullptr;
-            if (has_markov) {
-                draft->fast_tok0_in = ggml_new_tensor_1d(draft->fast_gctx, GGML_TYPE_I32, 1);
-                ggml_set_input(draft->fast_tok0_in);
-                prev_tok = draft->fast_tok0_in;
+    // Single-shot GPU fast path (for both p_min <= 0 argmax-only AND p_min > 0 fused argmax + top-1 prob):
+    // runs diff_output @ hidden + all eff_draft Markov steps in ONE persistent GPU graph on our
+    // dedicated backend_main with zero inter-step host syncs, zero base_buf copy, zero 262K logit D2H copy.
+    {
+        const bool with_prob_graph = (need_probs && eff_draft > 1);
+        zaya_cached_graph * gf_ptr = zaya_draft_get_fast_graph(draft, n_hidden, eff_draft, with_prob_graph);
+        if (gf_ptr) {
+            auto & gf = *gf_ptr;
+            bool alloc_ok = gf.direct_backend;
+            if (!alloc_ok) {
+                ggml_backend_sched_reset(draft->sched);
+                alloc_ok = ggml_backend_sched_alloc_graph(draft->sched, gf.gf);
             }
-
-            ggml_tensor * out_cat = nullptr;
-            for (int32_t i = 0; i < eff_draft; ++i) {
-                const int32_t col = std::min(i, n_hidden - 1);
-                ggml_tensor * base_i = ggml_view_2d(
-                        draft->fast_gctx, base, n_vocab, 1, base->nb[1], (size_t) col * base->nb[1]);
-                ggml_tensor * logits = base_i;
-                if (has_markov) {
-                    ggml_tensor * e    = ggml_get_rows(draft->fast_gctx, draft->model->zaya_diff_markov_w1, prev_tok); // [mr, 1]
-                    ggml_tensor * bias = ggml_mul_mat(draft->fast_gctx, draft->w2_t, e);                               // [n_vocab, 1]
-                    // Put bias first so ggml-cuda fuses mul_mat_vec_q + add_bias into one kernel.
-                    logits = ggml_add(draft->fast_gctx, bias, base_i);
+            if (alloc_ok) {
+                ggml_backend_tensor_set(gf.h_in, hidden, 0, (size_t) n_embd * (size_t) n_hidden * sizeof(float));
+                if (gf.tok_in) {
+                    const int32_t prev0 = std::clamp<int32_t>(id_last, 0, (int32_t) n_vocab - 1);
+                    ggml_backend_tensor_set(gf.tok_in, &prev0, 0, sizeof(int32_t));
                 }
-                ggml_tensor * tok_i = ggml_argmax(draft->fast_gctx, logits); // [1] I32
-                prev_tok = tok_i;
-                out_cat  = out_cat ? ggml_concat(draft->fast_gctx, out_cat, tok_i, 0) : tok_i;
+
+                const ggml_status st = gf.direct_backend
+                    ? ggml_backend_graph_compute(draft->backend_main, gf.gf)
+                    : ggml_backend_sched_graph_compute(draft->sched, gf.gf);
+                if (st == GGML_STATUS_SUCCESS) {
+                    std::vector<int32_t> raw_out((size_t) eff_draft, 0);
+                    ggml_backend_tensor_get(gf.out_all, raw_out.data(), 0, (size_t) eff_draft * sizeof(int32_t));
+
+                    std::vector<float> raw_probs;
+                    if (with_prob_graph && gf.p_all) {
+                        raw_probs.resize((size_t) (eff_draft - 1), 0.0f);
+                        ggml_backend_tensor_get(gf.p_all, raw_probs.data(), 0, raw_probs.size() * sizeof(float));
+                    }
+
+                    int32_t n_out = 0;
+                    for (int32_t i = 0; i < eff_draft; ++i) {
+                        if (with_prob_graph && i > 0 && !raw_probs.empty() && raw_probs[(size_t) (i - 1)] < p_min) {
+                            break;
+                        }
+                        out_tokens[n_out++] = (llama_token) std::clamp<int32_t>(raw_out[(size_t) i], 0, (int32_t) n_vocab - 1);
+                    }
+                    return n_out;
+                }
             }
-
-            draft->fast_out_all = out_cat;
-            ggml_set_output(draft->fast_out_all);
-            ggml_build_forward_expand(draft->fast_gf, draft->fast_out_all);
-
-            ggml_backend_sched_reset(draft->sched);
-            if (!ggml_backend_sched_alloc_graph(draft->sched, draft->fast_gf)) {
-                draft->reset_fast_graph();
-                return 0;
-            }
-            draft->fast_n_hidden = n_hidden;
-            draft->fast_n_draft  = eff_draft;
-            draft->fast_ready    = true;
         }
-
-        ggml_backend_tensor_set(draft->fast_h_in, hidden, 0, (size_t) n_embd * (size_t) n_hidden * sizeof(float));
-        if (draft->fast_tok0_in) {
-            const int32_t prev0 = std::clamp<int32_t>(id_last, 0, (int32_t) n_vocab - 1);
-            ggml_backend_tensor_set(draft->fast_tok0_in, &prev0, 0, sizeof(int32_t));
-        }
-
-        const ggml_status st = ggml_backend_sched_graph_compute(draft->sched, draft->fast_gf);
-        if (st != GGML_STATUS_SUCCESS) {
+        if (!need_probs) {
             return 0;
         }
-
-        std::vector<int32_t> raw_out((size_t) eff_draft, 0);
-        ggml_backend_tensor_get(draft->fast_out_all, raw_out.data(), 0, (size_t) eff_draft * sizeof(int32_t));
-        for (int32_t i = 0; i < eff_draft; ++i) {
-            out_tokens[i] = (llama_token) std::clamp<int32_t>(raw_out[(size_t) i], 0, (int32_t) n_vocab - 1);
-        }
-        return eff_draft;
     }
 
-    // Slow/prob-gated path (p_min > 0): invalidates fast_ready since both share draft->sched
-    draft->fast_ready = false;
     if (!zaya_draft_ensure_base_buf(draft, n_hidden)) {
+        return 0;
+    }
+    zaya_cached_graph * gb_ptr = zaya_draft_get_base_graph(draft, n_hidden);
+    if (!gb_ptr) {
         return 0;
     }
 
     // 1. Compute base diffusion logits: base = diff_output @ hidden [n_vocab, n_hidden]
     {
-        std::vector<uint8_t> gbuf(ggml_tensor_overhead() * 16 + ggml_graph_overhead());
-        ggml_init_params gp{ gbuf.size(), gbuf.data(), true };
-        ggml_context * gctx = ggml_init(gp);
-        ggml_cgraph * gf = ggml_new_graph(gctx);
-
-        ggml_tensor * h_in = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_embd, n_hidden);
-        ggml_set_input(h_in);
-        ggml_tensor * base = ggml_mul_mat(gctx, draft->model->zaya_diff_output, h_in);
-        ggml_tensor * dst_view = ggml_view_2d(
-                gctx, draft->base_buf, n_vocab, n_hidden, draft->base_buf->nb[1], 0);
-        ggml_tensor * cpy = ggml_cpy(gctx, base, dst_view);
-        ggml_build_forward_expand(gf, cpy);
-
-        ggml_backend_sched_reset(draft->sched);
-        if (!ggml_backend_sched_alloc_graph(draft->sched, gf)) {
-            ggml_free(gctx);
-            return 0;
+        auto & gb = *gb_ptr;
+        if (!gb.direct_backend) {
+            ggml_backend_sched_reset(draft->sched);
+            if (!ggml_backend_sched_alloc_graph(draft->sched, gb.gf)) {
+                return 0;
+            }
         }
-        ggml_backend_tensor_set(h_in, hidden, 0, (size_t) n_embd * (size_t) n_hidden * sizeof(float));
-        const ggml_status st = ggml_backend_sched_graph_compute(draft->sched, gf);
-        ggml_free(gctx);
+        ggml_backend_tensor_set(gb.h_in, hidden, 0, (size_t) n_embd * (size_t) n_hidden * sizeof(float));
+        const ggml_status st = gb.direct_backend
+            ? ggml_backend_graph_compute(draft->backend_main, gb.gf)
+            : ggml_backend_sched_graph_compute(draft->sched, gb.gf);
         if (st != GGML_STATUS_SUCCESS) {
             return 0;
         }
@@ -421,75 +722,39 @@ int32_t llama_zaya_draft_step(
 
     // 2. Autoregressive Markov chain across draft steps i = 0 .. n_draft - 1 (p_min > 0 path):
     //    logits_i = base[:, min(i, n_hidden - 1)] + w2_T @ w1[prev]
-    //    100% GPU-resident persistent graph: zero per-token realloc and zero 262k D2H copy/CPU exp().
-
-    // Build persistent step graph once (rebuilt only if need_probs mode changes or base_buf was resized).
-    if (!draft->step_ready || draft->step_has_probs != need_probs) {
-        draft->reset_step_graph();
-        draft->step_gbuf.resize(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
-        ggml_init_params gp{ draft->step_gbuf.size(), draft->step_gbuf.data(), true };
-        draft->step_gctx = ggml_init(gp);
-        draft->step_gf   = ggml_new_graph(draft->step_gctx);
-
-        draft->step_col_in = ggml_new_tensor_1d(draft->step_gctx, GGML_TYPE_I32, 1);
-        ggml_set_input(draft->step_col_in);
-        ggml_tensor * base_col = ggml_get_rows(draft->step_gctx, draft->base_buf, draft->step_col_in); // [n_vocab, 1]
-
-        ggml_tensor * logits = base_col;
-        if (has_markov) {
-            draft->step_tok_in = ggml_new_tensor_1d(draft->step_gctx, GGML_TYPE_I32, 1);
-            ggml_set_input(draft->step_tok_in);
-            ggml_tensor * e    = ggml_get_rows(draft->step_gctx, draft->model->zaya_diff_markov_w1, draft->step_tok_in); // [mr, 1]
-            ggml_tensor * bias = ggml_mul_mat(draft->step_gctx, draft->w2_t, e);                                         // [n_vocab, 1]
-            logits = ggml_add(draft->step_gctx, base_col, bias);
-        }
-
-        draft->step_argmax = ggml_argmax(draft->step_gctx, logits); // [1] I32
-        ggml_build_forward_expand(draft->step_gf, draft->step_argmax);
-
-        if (need_probs) {
-            ggml_tensor * probs   = ggml_soft_max(draft->step_gctx, logits); // [n_vocab, 1]
-            ggml_tensor * probs2d = ggml_reshape_2d(draft->step_gctx, probs, 1, n_vocab);
-            draft->step_ptop      = ggml_get_rows(draft->step_gctx, probs2d, draft->step_argmax); // [1, 1] F32
-            ggml_build_forward_expand(draft->step_gf, draft->step_ptop);
-        }
-
-        ggml_backend_sched_reset(draft->sched);
-        if (!ggml_backend_sched_alloc_graph(draft->sched, draft->step_gf)) {
-            draft->reset_step_graph();
-            return 0;
-        }
-        draft->step_has_probs = need_probs;
-        draft->step_ready     = true;
-    } else {
-        // Re-allocate once after the base_buf graph ran on the shared scheduler
-        ggml_backend_sched_reset(draft->sched);
-        if (!ggml_backend_sched_alloc_graph(draft->sched, draft->step_gf)) {
-            return 0;
-        }
-    }
+    //    All argmax and optional top-1 softmax probability run 100% on GPU (4 or 8 bytes D2H).
 
     int32_t n_out = 0;
     int32_t prev  = std::clamp<int32_t>(id_last, 0, (int32_t) n_vocab - 1);
 
     for (int32_t i = 0; i < n_draft; ++i) {
         const int32_t col = std::min(i, n_hidden - 1);
-        ggml_backend_tensor_set(draft->step_col_in, &col, 0, sizeof(int32_t));
-        if (draft->step_tok_in) {
-            ggml_backend_tensor_set(draft->step_tok_in, &prev, 0, sizeof(int32_t));
-        }
+        const bool check_prob = (need_probs && i > 0);
+        auto & gs = check_prob ? draft->gr_step_prob : draft->gr_step_argmax;
 
-        const ggml_status st = ggml_backend_sched_graph_compute(draft->sched, draft->step_gf);
+        if (!gs.direct_backend) {
+            ggml_backend_sched_reset(draft->sched);
+            if (!ggml_backend_sched_alloc_graph(draft->sched, gs.gf)) {
+                break;
+            }
+        }
+        ggml_backend_tensor_set(gs.col_in, &col, 0, sizeof(int32_t));
+        if (gs.tok_in) {
+            ggml_backend_tensor_set(gs.tok_in, &prev, 0, sizeof(int32_t));
+        }
+        const ggml_status st = gs.direct_backend
+            ? ggml_backend_graph_compute(draft->backend_main, gs.gf)
+            : ggml_backend_sched_graph_compute(draft->sched, gs.gf);
         if (st != GGML_STATUS_SUCCESS) {
             break;
         }
 
         int32_t next_tok = 0;
-        ggml_backend_tensor_get(draft->step_argmax, &next_tok, 0, sizeof(int32_t));
+        ggml_backend_tensor_get(gs.argmax, &next_tok, 0, sizeof(int32_t));
 
-        if (need_probs && i > 0) {
+        if (check_prob && gs.p_top) {
             float p_top = 0.0f;
-            ggml_backend_tensor_get(draft->step_ptop, &p_top, 0, sizeof(float));
+            ggml_backend_tensor_get(gs.p_top, &p_top, 0, sizeof(float));
             if (p_top < p_min) {
                 break;
             }

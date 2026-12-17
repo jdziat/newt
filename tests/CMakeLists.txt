@@ -2253,6 +2253,37 @@ endif()
 add_test(NAME test-dynaexq-e2e COMMAND $<TARGET_FILE:test-dynaexq-e2e>)
 set_property(TEST test-dynaexq-e2e PROPERTY LABELS main)
 
+add_executable(test-pearl-peagle-spec test-pearl-peagle-spec.cpp)
+target_compile_features(test-pearl-peagle-spec PRIVATE cxx_std_17)
+target_include_directories(test-pearl-peagle-spec PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-pearl-peagle-spec PRIVATE llama Threads::Threads)
+add_test(NAME test-pearl-peagle-spec COMMAND $<TARGET_FILE:test-pearl-peagle-spec>)
+set_property(TEST test-pearl-peagle-spec PROPERTY LABELS main)
+
+add_executable(test-fattn-tq-qjl-duo test-fattn-tq-qjl-duo.cpp)
+target_compile_features(test-fattn-tq-qjl-duo PRIVATE cxx_std_17)
+target_include_directories(test-fattn-tq-qjl-duo PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+target_link_libraries(test-fattn-tq-qjl-duo PRIVATE llama ggml Threads::Threads)
+if (NOT GGML_BACKEND_DL)
+    if (GGML_CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        target_link_libraries(test-fattn-tq-qjl-duo PRIVATE ggml-cuda CUDA::cudart)
+        target_compile_definitions(test-fattn-tq-qjl-duo PRIVATE GGML_USE_CUDA)
+    elseif (GGML_HIP)
+        find_package(hip REQUIRED)
+        target_link_libraries(test-fattn-tq-qjl-duo PRIVATE ggml-hip hip::host)
+        target_compile_definitions(test-fattn-tq-qjl-duo PRIVATE GGML_USE_HIP __HIP_PLATFORM_AMD__)
+    endif()
+endif()
+add_test(NAME test-fattn-tq-qjl-duo COMMAND $<TARGET_FILE:test-fattn-tq-qjl-duo>)
+set_property(TEST test-fattn-tq-qjl-duo PROPERTY LABELS main)
+
 if (LLAMA_HTTPLIB)
     add_executable(test-server-spec-escalate test-server-spec-escalate.cpp)
     target_include_directories(test-server-spec-escalate PRIVATE
@@ -2264,6 +2295,18 @@ if (LLAMA_HTTPLIB)
     target_link_libraries(test-server-spec-escalate PRIVATE server-context common cpp-httplib Threads::Threads)
     add_test(NAME test-server-spec-escalate COMMAND $<TARGET_FILE:test-server-spec-escalate>)
     set_property(TEST test-server-spec-escalate PROPERTY LABELS main)
+
+    add_executable(test-hybrid-radix-sinkstate-prefetch test-hybrid-radix-sinkstate-prefetch.cpp)
+    target_compile_features(test-hybrid-radix-sinkstate-prefetch PRIVATE cxx_std_17)
+    target_include_directories(test-hybrid-radix-sinkstate-prefetch PRIVATE
+        ${PROJECT_SOURCE_DIR}/tools/server
+        ${PROJECT_SOURCE_DIR}/tools/mtmd
+        ${PROJECT_SOURCE_DIR}/common
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test-hybrid-radix-sinkstate-prefetch PRIVATE server-context llama common cpp-httplib Threads::Threads)
+    add_test(NAME test-hybrid-radix-sinkstate-prefetch COMMAND $<TARGET_FILE:test-hybrid-radix-sinkstate-prefetch>)
+    set_property(TEST test-hybrid-radix-sinkstate-prefetch PROPERTY LABELS main)
 endif()
 
 if (GGML_CUDA OR GGML_HIP)
