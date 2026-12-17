@@ -1593,12 +1593,33 @@ static void common_chat_parse_content_only(common_chat_msg_parser & builder) {
 // the whole message plain content (the caller falls back to content only), it is never half executed.
 namespace dsv4 {
 
-static const std::string TC_OPEN    = "<｜DSML｜tool_calls>";
-static const std::string TC_CLOSE   = "</｜DSML｜tool_calls>";
-static const std::string INV_OPEN   = "<｜DSML｜invoke name=\"";
-static const std::string INV_CLOSE  = "</｜DSML｜invoke>";
-static const std::string PAR_OPEN   = "<｜DSML｜parameter name=\"";
-static const std::string PAR_CLOSE  = "</｜DSML｜parameter>";
+struct tag_set {
+    std::string tc_open;
+    std::string tc_close;
+    std::string inv_open;
+    std::string inv_close;
+    std::string par_open;
+    std::string par_close;
+};
+
+static const tag_set TAGS_V40 = {
+    "<｜DSML｜tool_calls>",
+    "</｜DSML｜tool_calls>",
+    "<｜DSML｜invoke name=\"",
+    "</｜DSML｜invoke>",
+    "<｜DSML｜parameter name=\"",
+    "</｜DSML｜parameter>",
+};
+
+static const tag_set TAGS_V41 = {
+    "<｜DSML｜ calls>",
+    "</｜DSML｜ calls>",
+    "<｜DSML｜ invoke name=\"",
+    "</｜DSML｜ invoke>",
+    "<｜DSML｜ parameter name=\"",
+    "</｜DSML｜ parameter>",
+};
+
 static const std::string ATTR_TRUE  = "\" string=\"true\">";
 static const std::string ATTR_FALSE = "\" string=\"false\">";
 static const std::string ATTR_NONE  = "\">";
@@ -1663,25 +1684,25 @@ struct call {
 
 enum class state { done, need_more, malformed };
 
-// Parses the invoke blocks after TC_OPEN. `pos` ends after TC_CLOSE when the result is `done`.
-static state parse_block(const std::string & s, size_t & pos, bool is_partial, std::vector<call> & calls) {
+// Parses the invoke blocks after tc_open. `pos` ends after tc_close when the result is `done`.
+static state parse_block(const std::string & s, size_t & pos, bool is_partial, const tag_set & tags, std::vector<call> & calls) {
     const auto incomplete = [&]() { return is_partial ? state::need_more : state::malformed; };
     while (true) {
         pos = skip_ws(s, pos);
-        if (const auto m = match_at(s, pos, INV_OPEN); m == match::partial) {
+        if (const auto m = match_at(s, pos, tags.inv_open); m == match::partial) {
             return incomplete();
         } else if (m == match::no) {
             if (pos >= s.size()) {
                 return incomplete();
             }
-            const auto c = match_at(s, pos, TC_CLOSE);
+            const auto c = match_at(s, pos, tags.tc_close);
             if (c == match::full) {
-                pos += TC_CLOSE.size();
+                pos += tags.tc_close.size();
                 return state::done;
             }
             return c == match::partial ? incomplete() : state::malformed;
         }
-        pos += INV_OPEN.size();
+        pos += tags.inv_open.size();
 
         // invoke name: up to `">`
         const size_t q = s.find('"', pos);
@@ -1701,20 +1722,20 @@ static state parse_block(const std::string & s, size_t & pos, bool is_partial, s
             if (pos >= s.size()) {
                 return incomplete();
             }
-            const auto ic = match_at(s, pos, INV_CLOSE);
+            const auto ic = match_at(s, pos, tags.inv_close);
             if (ic == match::full) {
-                pos += INV_CLOSE.size();
+                pos += tags.inv_close.size();
                 c.done = true;
                 break;
             }
-            const auto po = match_at(s, pos, PAR_OPEN);
+            const auto po = match_at(s, pos, tags.par_open);
             if (po == match::partial || (ic == match::partial && po == match::no)) {
                 return incomplete();
             }
             if (po == match::no) {
                 return state::malformed;
             }
-            pos += PAR_OPEN.size();
+            pos += tags.par_open.size();
             const size_t kq = s.find('"', pos);
             if (kq == std::string::npos) {
                 return incomplete();
@@ -1746,12 +1767,12 @@ static state parse_block(const std::string & s, size_t & pos, bool is_partial, s
                 }
             }
 
-            const size_t close = s.find(PAR_CLOSE, pos);
+            const size_t close = s.find(tags.par_close, pos);
             if (close == std::string::npos) {
                 if (is_partial && is_str) {
                     // stream the string: hold back a possible start of the closing tag and an unfinished UTF-8 sequence
                     std::string rest = s.substr(pos);
-                    const size_t hold = string_find_partial_stop(rest, PAR_CLOSE);
+                    const size_t hold = string_find_partial_stop(rest, tags.par_close);
                     if (hold != std::string::npos) {
                         rest.resize(hold);
                     }
@@ -1762,7 +1783,7 @@ static state parse_block(const std::string & s, size_t & pos, bool is_partial, s
                 return incomplete();
             }
             const std::string value = s.substr(pos, close - pos);
-            pos = close + PAR_CLOSE.size();
+            pos = close + tags.par_close.size();
             c.open_member.clear();
             if (is_str) {
                 c.members.push_back(member_head + json_str(value));
@@ -1785,13 +1806,26 @@ struct parsed {
 static parsed parse_tools(const std::string & text, bool is_partial) {
     parsed out;
     size_t pos = 0;
-    const size_t open = text.find(TC_OPEN);
+    const size_t open40 = text.find(TAGS_V40.tc_open);
+    const size_t open41 = text.find(TAGS_V41.tc_open);
+    const tag_set * tags = nullptr;
+    size_t open = std::string::npos;
+    if (open40 != std::string::npos && (open41 == std::string::npos || open40 <= open41)) {
+        open = open40;
+        tags = &TAGS_V40;
+    } else if (open41 != std::string::npos) {
+        open = open41;
+        tags = &TAGS_V41;
+    }
     std::string before;
     if (open == std::string::npos) {
         size_t end = text.size();
         if (is_partial) {
-            if (const size_t hold = string_find_partial_stop(text, TC_OPEN); hold != std::string::npos) {
-                end = hold;
+            if (const size_t h40 = string_find_partial_stop(text, TAGS_V40.tc_open); h40 != std::string::npos) {
+                end = std::min(end, h40);
+            }
+            if (const size_t h41 = string_find_partial_stop(text, TAGS_V41.tc_open); h41 != std::string::npos) {
+                end = std::min(end, h41);
             }
         }
         before = text.substr(0, end);
@@ -1809,20 +1843,27 @@ static parsed parse_tools(const std::string & text, bool is_partial) {
         before.pop_back();
     }
     out.content = before;
-    pos = open + TC_OPEN.size();
+    pos = open + tags->tc_open.size();
     while (true) {
-        out.st = parse_block(text, pos, is_partial, out.calls);
+        out.st = parse_block(text, pos, is_partial, *tags, out.calls);
         if (out.st != state::done) {
             return out;
         }
         // another block, or text after the last one
         const size_t next = skip_ws(text, pos);
-        const auto m = match_at(text, next, TC_OPEN);
-        if (m == match::full) {
-            pos = next + TC_OPEN.size();
+        const auto m40 = match_at(text, next, TAGS_V40.tc_open);
+        const auto m41 = match_at(text, next, TAGS_V41.tc_open);
+        if (m40 == match::full) {
+            tags = &TAGS_V40;
+            pos = next + tags->tc_open.size();
             continue;
         }
-        if (m == match::partial && is_partial) {
+        if (m41 == match::full) {
+            tags = &TAGS_V41;
+            pos = next + tags->tc_open.size();
+            continue;
+        }
+        if ((m40 == match::partial || m41 == match::partial) && is_partial) {
             out.st = state::need_more;
             return out;
         }

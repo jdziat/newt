@@ -639,6 +639,27 @@ struct ggml_tensor * llama_build_tucker_mm_id(
 
 using llama_tequila_map = std::unordered_map<const struct ggml_tensor *, llama_tequila_linear>;
 
+// TD-MoE 3D Cross-Expert Tucker Decomposition (ICLR 2026):
+//   W[e] ~= U_shared @ Core[e] @ V_shared^T
+//   v:    [d_in,  r_in]         (row-major [r_in, d_in], projected ONCE for all active experts when cur->ne[1] == 1)
+//   core: [r_in,  r_out, E]     (row-major [E, r_out, r_in], F16 / Q8_0 / Q4_K)
+//   u:    [r_out, d_out]        (row-major [d_out, r_out], F16 / BF16 / F32)
+struct llama_tdmoe_linear {
+    struct ggml_tensor * v    = nullptr;
+    struct ggml_tensor * core = nullptr;
+    struct ggml_tensor * u    = nullptr;
+};
+
+// FlatQuant + OSTQuant Learnable Kronecker Affine Outlier Flattening (ICML 2025/2026):
+//   x' = ost_scale * ((pl (x) pr) (ost_pre_scale * x))
+//   pl: [d_l, d_l] (F32), pr: [d_r, d_r] (F32), d_l * d_r == d_in
+struct llama_flatquant_ost {
+    struct ggml_tensor * pl            = nullptr;
+    struct ggml_tensor * pr            = nullptr;
+    struct ggml_tensor * ost_scale     = nullptr;
+    struct ggml_tensor * ost_pre_scale = nullptr;
+};
+
 struct llama_littlebit_linear {
     llama_littlebit_path primary;
     llama_littlebit_path residual; // residual.u == nullptr when the layer has no residual path
@@ -664,8 +685,12 @@ struct llama_littlebit_linear {
     llama_nestquant_e8_linear nestquant_e8;
     llama_flute_linear        flute;
     llama_qtip_linear         qtip;
-    // Optional native GGML weight (e.g. Q4_K / Q5_K / Q6_K) when Tier-2 overlays (.se_ids/.se_weights, .lb.bias, .lb.sparse_*, .tucker.*)
-    // are attached directly to a standard 3D MoE expert stack (used when primary.u == nullptr).
+    // Optional TD-MoE 3D Cross-Expert Tucker linear (used when primary.u == nullptr)
+    llama_tdmoe_linear        tdmoe;
+    // Optional FlatQuant + OSTQuant online Kronecker activation flattening (orthogonal to weight format)
+    llama_flatquant_ost       flatquant;
+    // Optional native GGML weight (e.g. Q4_K / Q5_K / Q6_K) when Tier-2 overlays (.se_ids/.se_weights, .lb.bias, .lb.sparse_*, .tucker.*, .fq.*)
+    // are attached directly to a standard 2D/3D tensor (used when primary.u == nullptr).
     struct ggml_tensor * dense_weight     = nullptr;
     // Optional 3D/4D cross-expert & cross-layer Tucker shared-subspace branch (composable with any residual quantizer or standalone).
     llama_tucker_linear tucker;

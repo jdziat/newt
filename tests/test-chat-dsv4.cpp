@@ -389,6 +389,56 @@ static void test_legacy_template_untouched() {
     std::cerr << "  [PASS] legacy template untouched" << std::endl;
 }
 
+static void test_v41_dsml_and_template() {
+    auto inv41 = [&](const std::string & name, const std::string & params) {
+        return "<" + D + " invoke name=\"" + name + "\">\n" + params + (params.empty() ? "" : "\n") + "</" + D + " invoke>";
+    };
+    auto par41 = [&](const std::string & k, bool is_string, const std::string & v) {
+        return "<" + D + " parameter name=\"" + k + "\" string=\"" + (is_string ? "true" : "false") + "\">" + v + "</" + D + " parameter>";
+    };
+    auto blk41 = [&](const std::vector<std::string> & invokes) {
+        std::string out = "<" + D + " calls>\n";
+        for (size_t i = 0; i < invokes.size(); ++i) {
+            out += (i ? "\n" : "") + invokes[i];
+        }
+        return out + "\n</" + D + " calls>";
+    };
+
+    // basic V4.1 DSML tool call parsing
+    {
+        const std::string text = "plan</think>Calling now.\n\n" + blk41({
+            inv41("get_weather", par41("city", true, "Tokyo") + "\n" + par41("days", false, "5")),
+            inv41("ping", ""),
+        });
+        const auto m = parse(text, false, true);
+        check_eq(std::string("plan"), m.reasoning_content, "v41 reasoning");
+        check_eq(std::string("Calling now."), m.content, "v41 content");
+        CHECK(m.tool_calls.size() == 2);
+        check_eq(std::string("get_weather"), m.tool_calls[0].name, "v41 call 0 name");
+        check_eq(std::string("{\"city\": \"Tokyo\", \"days\": 5}"), m.tool_calls[0].arguments, "v41 call 0 args");
+        check_eq(std::string("ping"), m.tool_calls[1].name, "v41 call 1 name");
+        check_eq(std::string("{}"), m.tool_calls[1].arguments, "v41 call 1 args");
+        check_streaming(text, true, "v41 streaming");
+    }
+
+    // V4.1 Jinja template detection & rendering
+    {
+        auto tmpls41 = common_chat_templates_ptr(common_chat_templates_init(
+            nullptr, read_file("models/templates/deepseek-ai-DeepSeek-V4.1-Flash.jinja"),
+            "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"));
+        auto in = base_inputs();
+        in.messages = { msg("system", "Be concise."), msg("user", "Hi") };
+        in.tools = common_chat_tools_parse_oaicompat(json::parse(R"([
+            {"type":"function","function":{"name":"echo","description":"Echo text","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}
+        ])"));
+        const auto params = common_chat_templates_apply(tmpls41.get(), in);
+        CHECK(params.format == COMMON_CHAT_FORMAT_DEEPSEEK_V4);
+        CHECK(params.prompt.find("<｜System｜>") != std::string::npos);
+        CHECK(params.prompt.find("<｜DSML｜ calls>") != std::string::npos);
+    }
+    std::cerr << "  [PASS] v41 dsml and template" << std::endl;
+}
+
 int main() {
     common_log_set_verbosity_thold(-1);
     test_goldens();
@@ -397,6 +447,7 @@ int main() {
     test_parser_streaming();
     test_template_extras();
     test_legacy_template_untouched();
+    test_v41_dsml_and_template();
     std::cout << "\n[chat-dsv4] All tests passed!" << std::endl;
     return 0;
 }

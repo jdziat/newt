@@ -2947,7 +2947,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_DEEPSEEK4) {
         // the V4 decode graph is ~340 nodes per ratio-4 layer (10743 for the 43-layer model) and does not grow with the
         // tensor count; 8 x n_tensors left the tiny test model within 2 percent of its reserve graph (the debug dump's extra outputs overflowed the scheduler's hash set)
-        res = std::max<uint32_t>(res, 1024u + 450u * (model.hparams.n_layer + model.hparams.dsv4_n_mtp));
+        res = std::max<uint32_t>(res, 1024u + 450u * (model.hparams.n_layer + model.hparams.dsv4_n_mtp) + 64u * model.hparams.dsv4_n_engram_layers);
         // Task 25A: the attention core is unrolled per sequence of a ubatch, up to n_seq_max
         // sequences: every sequence beyond the first adds its own compressor / indexer / sparse-attention nodes to every layer
         // Task 25B: the default core is batched (its node count does not depend on the number of sequences); the unrolled reference (LLAMA_DSV4_MS_UNROLLED=1) still grows

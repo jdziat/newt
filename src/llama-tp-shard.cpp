@@ -91,6 +91,8 @@ bool find_role(const std::string & base, role * out) {
         {"attn_sink.weight",         {tp_split::HEADS, 0, true}},
         {"attn_o_a.weight",          {tp_split::COL, 1, false, true}},
         {"attn_o_b.weight",          {tp_split::ROW, 0, false, true}},
+        // deepseek4 v41 Engram table: row-sharded along dim 1 across TP ranks (granule 1)
+        {"engram_embed.weight",      {tp_split::VOCAB, 1, false}},
     };
     for (const auto & e : table) {
         if (base == e.n) {
@@ -116,7 +118,7 @@ bool dsv4_replicated(const std::string & base) {
             return true;
         }
     }
-    return base.rfind("compressor.", 0) == 0 || base.rfind("indexer.", 0) == 0 || base.rfind("dspark.", 0) == 0;
+    return base.rfind("compressor.", 0) == 0 || base.rfind("indexer.", 0) == 0 || base.rfind("dspark.", 0) == 0 || base.rfind("engram_", 0) == 0;
 }
 
 int64_t prod_from(const int64_t * ne, int from, int to) { // product of ne[from..to)
@@ -293,6 +295,10 @@ int64_t tp_ff_granule(int64_t n_ff) {
 
 std::vector<int64_t> tp_ff_counts(int64_t n_ff, int n_ranks, const std::vector<double> & shares) {
     return tp_split_counts(n_ff, n_ranks, tp_ff_shares(shares), tp_ff_granule(n_ff));
+}
+
+std::vector<int64_t> tp_engram_counts(int64_t num_embeddings, int n_ranks, const std::vector<double> & shares) {
+    return tp_split_counts(num_embeddings, n_ranks, shares, 1);
 }
 
 // ---- qwen4exp ------------------------------------------------------------------------------------------------------------------
@@ -529,6 +535,8 @@ tp_shard tp_plan_shard(const std::string & name, const tp_tensor_shape & full, i
         }
         unit    = total / n_group; // o_lora_rank per group
         granule = 1;
+    } else if (base == "engram_embed.weight") {
+        granule = 1; // Engram tables have prime-sum row counts; always split at granule 1 (matches tp_engram_counts)
     } else if (r.kind == tp_split::VOCAB && total % 256 != 0) {
         granule = 1; // logits slices have no block constraint
     } else {

@@ -23,6 +23,27 @@ kv deepseek4.dspark.noise_token_id
 kv deepseek4.dspark.target_layer_ids
 kv deepseek4.dspark.markov_rank
 kv deepseek4.dspark.only
+# DeepSeek-V4.1-Flash-1214 (v41 mode, CSA2, Engram, DSpark expert counts)
+kv deepseek4.v41
+kv deepseek4.kv_source_layer_ids
+kv deepseek4.index_source_layer_ids
+kv deepseek4.candidate_source_layer_id
+kv deepseek4.candidate_topk_blocks
+kv deepseek4.candidate_block_size
+kv deepseek4.dspark.expert_count
+kv deepseek4.dspark.expert_used_count
+kv deepseek4.engram.layer_ids
+kv deepseek4.engram.num_embeddings
+kv deepseek4.engram.max_ngram_size
+kv deepseek4.engram.vocab_size
+kv deepseek4.engram.n_heads
+kv deepseek4.engram.head_dim
+kv deepseek4.engram.pad_token_id
+kv deepseek4.engram.compressed_vocab_size
+kv deepseek4.engram.token_map
+kv deepseek4.engram.primes
+kv deepseek4.engram.offsets
+kv deepseek4.engram.multipliers
 # top level
 tensor token_embd
 tensor output_norm
@@ -78,3 +99,10 @@ tensor blk.%d.dspark.hc_head_scale
 tensor blk.%d.dspark.markov_w1
 tensor blk.%d.dspark.markov_w2
 tensor blk.%d.dspark.confidence_proj
+# V4.1 CSA2 indexer key projection + Engram
+tensor blk.%d.indexer.wk
+tensor blk.%d.indexer.k_norm
+tensor blk.%d.engram_embed
+tensor blk.%d.engram_wkv
+tensor blk.%d.engram_q_weight
+tensor blk.%d.engram_k_weight

@@ -1560,6 +1560,10 @@ static const dsv4_expect DSV4_EXPECT[] = {
     {"compressor.wkv.weight", tp_split::NONE, 0}, {"compressor.wgate.weight", tp_split::NONE, 0}, {"compressor.ape.weight", tp_split::NONE, 0}, {"compressor.norm.weight", tp_split::NONE, 0},
     {"indexer.wq_b.weight", tp_split::NONE, 0}, {"indexer.weights_proj.weight", tp_split::NONE, 0}, {"indexer.wkv.weight", tp_split::NONE, 0},
     {"indexer.wgate.weight", tp_split::NONE, 0}, {"indexer.ape.weight", tp_split::NONE, 0}, {"indexer.norm.weight", tp_split::NONE, 0},
+    // V4.1 CSA2 & Engram
+    {"indexer.wk.weight", tp_split::NONE, 0}, {"indexer.k_norm.weight", tp_split::NONE, 0},
+    {"engram_embed.weight", tp_split::VOCAB, 1}, {"engram_wkv.weight", tp_split::NONE, 0},
+    {"engram_q_weight.weight", tp_split::NONE, 0}, {"engram_k_weight.weight", tp_split::NONE, 0},
 };
 
 static std::string strip_layer(const std::string & n) {
@@ -1590,6 +1594,31 @@ static void test_dsv4_every_tensor_has_a_rule() {
             if (!ex) continue;
             CHECK(s.kind == ex->kind && (ex->kind == tp_split::NONE || s.dim == ex->dim), "%s rank %d plan kind %d dim %d, want %d/%d", n.c_str(), r, (int) s.kind, s.dim, (int) ex->kind, ex->dim);
             if (r == 0) { (ex->kind == tp_split::NONE ? n_repl : n_sharded)++; seen_base.insert(base); }
+        }
+    }
+    // V4.1 tensors (not present in the V4.0 tiny GGUF): verify tp_plan_shard directly
+    {
+        struct v41_probe { const char * name; tp_tensor_shape shape; tp_split kind; int dim; };
+        const v41_probe probes[] = {
+            {"blk.1.indexer.wk.weight",       mk_shape({64, 32},    GGML_TYPE_F32), tp_split::NONE, 0},
+            {"blk.1.indexer.k_norm.weight",   mk_shape({32},        GGML_TYPE_F32), tp_split::NONE, 0},
+            {"blk.1.engram_embed.weight",     mk_shape({32, 10007}, GGML_TYPE_F32), tp_split::VOCAB, 1},
+            {"blk.1.engram_wkv.weight",       mk_shape({128, 320},  GGML_TYPE_F32), tp_split::NONE, 0},
+            {"blk.1.engram_q_weight.weight",  mk_shape({64, 4},     GGML_TYPE_F32), tp_split::NONE, 0},
+            {"blk.1.engram_k_weight.weight",  mk_shape({64, 4},     GGML_TYPE_F32), tp_split::NONE, 0},
+        };
+        for (const auto & p : probes) {
+            int64_t total_eng = 0;
+            for (int r = 0; r < 3; ++r) {
+                tp_shard s = tp_plan_shard(p.name, p.shape, r, EQ3, GGML_TYPE_F32, 12, 6, 3);
+                CHECK(s.kind == p.kind && (p.kind == tp_split::NONE || s.dim == p.dim),
+                      "v41 %s rank %d plan kind %d dim %d, want %d/%d", p.name, r, (int) s.kind, s.dim, (int) p.kind, p.dim);
+                if (p.kind == tp_split::VOCAB) total_eng += s.count;
+            }
+            if (p.kind == tp_split::VOCAB) {
+                CHECK(total_eng == 10007, "v41 engram_embed 3-rank partition sums to prime 10007 (got %lld)", (long long) total_eng);
+            }
+            seen_base.insert(strip_layer(p.name));
         }
     }
     // the shared name list (tests/deepseek4/gguf_names.txt) must be fully covered by the tiny mtp GGUF + this table

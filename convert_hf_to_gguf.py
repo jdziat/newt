@@ -13248,6 +13248,8 @@ class DeepseekV4Model(TextModel):
                 raise ValueError("deepseek4: --mtp-only and --layers cannot be combined (the stage-only GGUF has no main layers; block_count stays the main layer count)")
             self.include_mtp = True   # instance attribute: the stages are what --mtp-only writes
         super().__init__(dir_model, ftype, *args, **kwargs)
+        if isinstance(self.hparams.get("text_config"), dict):
+            self.hparams = {**self.hparams, **self.hparams["text_config"]}
         # a real file, not SpooledTemporaryFile: that keeps up to 256 MiB of output in RAM before spilling
         if self.gguf_writer.temp_file is not None:   # none is open yet (GGUFWriter creates it lazily); never orphan one if that changes
             self.gguf_writer.temp_file.close()
@@ -13264,6 +13266,7 @@ class DeepseekV4Model(TextModel):
             raise ValueError(f"deepseek4: --small-dtype {self.small_dtype!r} is not one of {sorted(self._SMALL_QTYPES)}")
         self.small_qtype = self._SMALL_QTYPES[self.small_dtype]
         self.n_experts = self.hparams["n_routed_experts"]
+        self.dspark_n_experts = int(self.hparams.get("dspark_n_routed_experts") or self.n_experts)
         if self.hparams.get("expert_dtype", "fp4") != "fp4":
             raise NotImplementedError(f"deepseek4: expert_dtype {self.hparams.get('expert_dtype')!r} is not supported, only fp4")
         self.attn_qtype = self._ATTN_QTYPES[self.attn_type] if self.attn_type else self._FTYPE_QTYPES[self.ftype]
@@ -13437,18 +13440,34 @@ class DeepseekV4Model(TextModel):
             q, qt = self._quantize_2d(lambda a0, a1: self._f32_rows(dt, sf.read(hf_name, a0, a1)[1], lut), rows, cols, self.out_qtype, hf_name)
             self._add(gg_name, q, qt, dt)
         elif kind == "fp8":
+            rows, cols = shape
             if dt != "F8_E4M3":
-                raise ValueError(f"deepseek4: {hf_name} is {dt}, expected F8_E4M3")
+                # Some V4.1 checkpoints store attn.wo_a or synthetic weights as BF16/F16/F32 without a scale
+                if (hf_name[: -len(".weight")] + ".scale") in self._where:
+                    raise ValueError(f"deepseek4: {hf_name} is {dt} but has a .scale tensor")
+                q, qt = self._quantize_2d(lambda a0, a1: self._f32_rows(dt, sf.read(hf_name, a0, a1)[1], lut), rows, cols, self.attn_qtype, hf_name)
+                self._add(gg_name, q, qt, dt)
+                return
             sdt, sc = self._find_scale(hf_name)
             sc = self._scale_to_f32(sdt, sc)
-            rows, cols = shape
-            if sc.shape != (-(-rows // 128), -(-cols // 128)):
-                raise ValueError(f"deepseek4: {hf_name}: scale shape {sc.shape} does not match weight {shape} with 128x128 blocks")
-            scale_full = np.repeat(np.repeat(sc, 128, axis=1)[:, :cols], 128, axis=0)  # [ceil(rows/128)*128, cols]
+            if sc.shape == (-(-rows // 128), -(-cols // 128)):
+                blk_r, blk_c = 128, 128
+            elif sc.shape == (-(-rows // 32), -(-cols // 32)):
+                blk_r, blk_c = 32, 32
+            elif sc.shape == (rows, -(-cols // 32)):
+                blk_r, blk_c = 1, 32
+            else:
+                raise ValueError(f"deepseek4: {hf_name}: scale shape {sc.shape} does not match weight {shape} with 128x128, 32x32, or 1x32 blocks")
 
-            def produce(a0, a1, hf_name=hf_name, scale_full=scale_full):
+            def produce(a0, a1, hf_name=hf_name, sc=sc, blk_r=blk_r, blk_c=blk_c, cols=cols):
                 w = lut[sf.read(hf_name, a0, a1)[1]]
-                out = w * scale_full[a0:a1]   # same product as the reference dequant: e4m3 value * block scale in f32
+                sb0 = a0 // blk_r
+                sb1 = -(-a1 // blk_r)
+                sc_blk = np.repeat(sc[sb0:sb1], blk_c, axis=1)[:, :cols]
+                if blk_r > 1:
+                    r_off = a0 - sb0 * blk_r
+                    sc_blk = np.repeat(sc_blk, blk_r, axis=0)[r_off : r_off + (a1 - a0)]
+                out = w * sc_blk   # same product as the reference dequant: e4m3 value * block scale in f32
                 if not np.isfinite(out).all():
                     raise ValueError(f"deepseek4: {hf_name}: dequantized values overflow float32 (scale byte too large) in rows {a0}..{a1}")
                 return out
@@ -13458,15 +13477,19 @@ class DeepseekV4Model(TextModel):
         else:
             raise AssertionError(kind)
 
+    def _n_experts_for_block(self, bid: int) -> int:
+        return self.dspark_n_experts if bid >= self.n_main else self.n_experts
+
     def _convert_expert(self, sf: _SafetensorsFile, hf_name: str, bid: int, eid: int, which: str):
         dt, packed = sf.read(hf_name)
         if dt not in ("I8", "U8"):
             raise ValueError(f"deepseek4: expert tensor {hf_name} is {dt}, expected packed fp4 stored as I8")
         sdt, sc = self._find_scale(hf_name)
         laid = self._relayout_mxfp4(packed, self._scale_to_e8m0(sdt, sc))
+        n_exp = self._n_experts_for_block(bid)
         key = (bid, which)
         if key not in self._expert_buf:
-            self._expert_buf[key] = (np.empty((self.n_experts,) + laid.shape, dtype=np.uint8), np.zeros(self.n_experts, dtype=bool))
+            self._expert_buf[key] = (np.empty((n_exp,) + laid.shape, dtype=np.uint8), np.zeros(n_exp, dtype=bool))
         buf, seen = self._expert_buf[key]
         if laid.shape != buf.shape[1:]:
             raise ValueError(f"deepseek4: {hf_name}: shape {laid.shape} differs from the other experts {buf.shape[1:]}")
@@ -13653,6 +13676,447 @@ class DeepseekV4Model(TextModel):
                 raise ValueError("deepseek4: --mtp-only: config.json has no dspark_* keys (this checkpoint has no DSpark stages)")
             # block_count stays the MAIN layer count: the stages are blk.<block_count + k> and the DSpark target ids are main layer ids; the main layers are absent
             w.add_bool(self._key(K.DSPARK_ONLY), True)
+        w.add_file_type(self.ftype)
+
+
+@ModelBase.register("DeepseekV41ForCausalLM")
+class DeepseekV41Model(DeepseekV4Model):
+    """DeepSeek-V4.1-Flash-1214: extends DeepseekV4Model with CSA2 (ratio 0/1/2, shared KV/indexer,
+    two-level candidate blocks), pipelined single-pass mHC, [32, 32] UE8M0 FP8 block scales,
+    stream-quantized Engram hash tables, and V4.1 DSML chat format."""
+
+    model_arch = gguf.MODEL_ARCH.DEEPSEEK4
+    engram_type: str = "q4_k"
+
+    _ENGRAM_QTYPES = {
+        "q4_k": gguf.GGMLQuantizationType.Q4_K,
+        "q2_k": gguf.GGMLQuantizationType.Q2_K,
+        "q8_0": gguf.GGMLQuantizationType.Q8_0,
+        "f16": gguf.GGMLQuantizationType.F16,
+    }
+
+    _T = gguf.MODEL_TENSOR
+    _BLOCK_MAP = DeepseekV4Model._BLOCK_MAP + [
+        (r"attn\.indexer\.wk\.weight", _T.DSV4_IDX_WK, ".weight", "small"),
+        (r"attn\.indexer\.k_norm\.weight", _T.DSV4_IDX_K_NORM, ".weight", "f32"),
+        (r"engram\.embed\.weight", _T.DSV4_ENGRAM_EMBED, ".weight", "engram_embed"),
+        (r"engram\.wkv\.weight", _T.DSV4_ENGRAM_WKV, ".weight", "fp8"),
+        (r"engram\.q_weight", _T.DSV4_ENGRAM_Q_WEIGHT, ".weight", "f32"),
+        (r"engram\.k_weight", _T.DSV4_ENGRAM_K_WEIGHT, ".weight", "f32"),
+    ]
+    _DSPARK_MAP = DeepseekV4Model._DSPARK_MAP + [
+        (r"markov_head\.embed\.weight", _T.DSV4_DSPARK_MARKOV_W1, ".weight", "f16"),
+        (r"markov_head\.head\.weight", _T.DSV4_DSPARK_MARKOV_W2, ".weight", "f16"),
+    ]
+    del _T
+
+    _CHAT_TEMPLATE_V41_FILE = Path(__file__).resolve().parent / "models" / "templates" / "deepseek-ai-DeepSeek-V4.1-Flash.jinja"
+
+    def find_n_blocks(self) -> int:
+        h = self.hparams.get("text_config", self.hparams)
+        return int(h["num_hidden_layers"] if "num_hidden_layers" in h else h["n_layers"])
+
+    def __init__(self, dir_model: Path, ftype: gguf.LlamaFileType, *args, **kwargs):
+        if self.engram_type != "none" and self.engram_type not in self._ENGRAM_QTYPES:
+            raise ValueError(f"deepseek41: --engram-type {self.engram_type!r} must be one of {sorted(self._ENGRAM_QTYPES) + ['none']}")
+        super().__init__(dir_model, ftype, *args, **kwargs)
+        self.engram_qtype = None if self.engram_type == "none" else self._ENGRAM_QTYPES[self.engram_type]
+
+    @staticmethod
+    def _is_prime_64(n: int) -> bool:
+        try:
+            from sympy import isprime
+            return bool(isprime(n))
+        except ImportError:
+            pass
+        if n < 2:
+            return False
+        for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+            if n == p:
+                return True
+            if n % p == 0:
+                return False
+        d, s = n - 1, 0
+        while (d & 1) == 0:
+            d >>= 1
+            s += 1
+        for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+            if a >= n:
+                continue
+            x = pow(a, d, n)
+            if x == 1 or x == n - 1:
+                continue
+            for _ in range(s - 1):
+                x = (x * x) % n
+                if x == n - 1:
+                    break
+            else:
+                return False
+        return True
+
+    @classmethod
+    def _find_next_prime(cls, start: int, seen: set[int]) -> int:
+        cand = start + 1
+        while not cls._is_prime_64(cand) or cand in seen:
+            cand += 1
+        return cand
+
+    def _build_compressed_token_map(self, vocab_size: int) -> tuple[list[int], int]:
+        """Exact match of engram.py:build_compressed_token_map using tokenizer.json directly."""
+        from tokenizers import Regex, Tokenizer, normalizers
+
+        sentinel = "\ue000"
+        normalizer = normalizers.Sequence(
+            [
+                normalizers.NFKC(),
+                normalizers.NFD(),
+                normalizers.StripAccents(),
+                normalizers.Lowercase(),
+                normalizers.Replace(Regex(r"[ \t\r\n]+"), " "),
+                normalizers.Replace(Regex(r"^ $"), sentinel),
+                normalizers.Strip(),
+                normalizers.Replace(sentinel, " "),
+            ]
+        )
+        backend = Tokenizer.from_file(str(self.dir_model / "tokenizer.json"))
+        n_tok = backend.get_vocab_size(with_added_tokens=True)
+        key_to_new: dict[str, int] = {}
+        lookup = [0] * n_tok
+        for token_id in range(n_tok):
+            text = backend.decode([token_id], skip_special_tokens=False)
+            if "\ufffd" in text:
+                key = backend.id_to_token(token_id)
+            else:
+                normalized = normalizer.normalize_str(text)
+                key = normalized if normalized else text
+            new_id = key_to_new.get(key)
+            if new_id is None:
+                new_id = len(key_to_new)
+                key_to_new[key] = new_id
+            lookup[token_id] = new_id
+        # Pad if config vocab_size > tokenizer vocab_size (rare alignment padding)
+        if vocab_size > n_tok:
+            pad_raw = int(self.hparams.get("engram_pad_id", self.hparams.get("engram_pad_token_id", 2)))
+            pad_comp = lookup[pad_raw] if pad_raw < n_tok else 0
+            lookup.extend([pad_comp] * (vocab_size - n_tok))
+        return lookup, len(key_to_new)
+
+    @staticmethod
+    def _is_vl_tensor(name: str) -> bool:
+        return (
+            name.startswith(("vision.", "aligner.", "image_"))
+            or name.endswith(".bias_vl")
+            or name.endswith(".bias_vl.scale")
+        )
+
+    def _route(self, raw_name: str):
+        name = self._normalize(raw_name)
+        if self._is_vl_tensor(name):
+            return ("drop",)
+        if self.engram_qtype is None and re.search(r"^layers\.\d+\.engram\.", name):
+            return ("drop",)
+        return super()._route(raw_name)
+
+    def _stream_quantize_engram_embed(self, sf: _SafetensorsFile, hf_name: str, gg_name: str, lut: np.ndarray):
+        """Stream-quantize engram.embed [rows, cols] in row chunks straight to temp_file so peak RAM stays bounded
+        even for 384M-row tables."""
+        h = sf.header[hf_name]
+        rows, cols = int(h["shape"][0]), int(h["shape"][1])
+        dt = h["dtype"]
+        qtype = self.engram_qtype
+        assert qtype is not None
+        block, type_size = gguf.GGML_QUANT_SIZES[qtype]
+        if cols % block != 0:
+            if qtype in (gguf.GGMLQuantizationType.Q4_K, gguf.GGMLQuantizationType.Q2_K) and cols % 32 == 0:
+                fallback = gguf.GGMLQuantizationType.Q4_0
+            elif cols % 32 == 0:
+                fallback = gguf.GGMLQuantizationType.Q8_0
+            else:
+                fallback = gguf.GGMLQuantizationType.F16
+            logger.warning(f"deepseek41: {hf_name}: head_dim {cols} is not a multiple of {block}, storing as {fallback.name} instead of {qtype.name}")
+            qtype = fallback
+            block, type_size = gguf.GGML_QUANT_SIZES[qtype]
+
+        sname = hf_name[: -len(".weight")] + ".scale"
+        sf_sc: _SafetensorsFile | None = None
+        sc_dt = ""
+        sc_blk_r, sc_blk_c = 1, 32
+        if dt == "F8_E4M3":
+            if sname not in self._where:
+                raise ValueError(f"deepseek41: {hf_name} is F8_E4M3 but has no {sname}")
+            self.consumed_scales.add(sname)
+            sf_sc = self._files[self._where[sname]]
+            sh = sf_sc.header[sname]
+            sc_dt = sh["dtype"]
+            sc_shape = tuple(int(x) for x in sh["shape"])
+            if sc_shape == (rows, -(-cols // 32)):
+                sc_blk_r, sc_blk_c = 1, 32
+            elif sc_shape == (-(-rows // 32), -(-cols // 32)):
+                sc_blk_r, sc_blk_c = 32, 32
+            elif sc_shape == (-(-rows // 128), -(-cols // 128)):
+                sc_blk_r, sc_blk_c = 128, 128
+            else:
+                raise ValueError(f"deepseek41: {hf_name}: scale shape {sc_shape} does not match {rows}x{cols}")
+
+        row_bytes = (cols // block) * type_size
+        total_nbytes = rows * row_bytes
+        if qtype == gguf.GGMLQuantizationType.F16:
+            info_shape = (rows, cols)
+            info_dtype = np.dtype(np.float16)
+        elif qtype == gguf.GGMLQuantizationType.F32:
+            info_shape = (rows, cols)
+            info_dtype = np.dtype(np.float32)
+        else:
+            info_shape = (rows, row_bytes)
+            info_dtype = np.dtype(np.uint8)
+
+        shape_str = f"{{{cols}, {rows}}}"
+        logger.info(f"{gg_name + ',':<48} {dt} --> {qtype.name} (streamed), shape = {shape_str}")
+        self.gguf_writer.add_tensor_info(gg_name, info_shape, info_dtype, total_nbytes, raw_dtype=qtype)
+        self.emitted.append(gg_name)
+
+        # ~32 MiB F32 chunk working buffer, aligned to sc_blk_r
+        step = max(sc_blk_r, ((1 << 23) // max(cols, 1) // sc_blk_r) * sc_blk_r)
+        fp = self.gguf_writer.temp_file
+        assert fp is not None
+        written = 0
+        for r0 in range(0, rows, step):
+            r1 = min(rows, r0 + step)
+            if dt == "F8_E4M3":
+                assert sf_sc is not None
+                w_chunk = lut[sf.read(hf_name, r0, r1)[1]]
+                sb0 = r0 // sc_blk_r
+                sb1 = -(-r1 // sc_blk_r)
+                _, sc_raw = sf_sc.read(sname, sb0, sb1)
+                if sc_dt in ("F8_E8M0", "U8", "I8") and (sc_raw == 255).any():
+                    raise ValueError(f"deepseek41: {sname} contains e8m0 NaN byte 255 in rows {r0}..{r1}")
+                sc_f32 = self._scale_to_f32(sc_dt, sc_raw)
+                sc_f32 = np.repeat(sc_f32, sc_blk_c, axis=1)[:, :cols]
+                if sc_blk_r > 1:
+                    r_off = r0 - sb0 * sc_blk_r
+                    sc_f32 = np.repeat(sc_f32, sc_blk_r, axis=0)[r_off : r_off + (r1 - r0)]
+                f32_rows = np.ascontiguousarray(w_chunk * sc_f32, dtype=np.float32)
+            else:
+                f32_rows = np.ascontiguousarray(self._f32_rows(dt, sf.read(hf_name, r0, r1)[1], lut), dtype=np.float32)
+
+            if qtype == gguf.GGMLQuantizationType.F16:
+                q_chunk = f32_rows.astype(np.float16)
+            elif qtype == gguf.GGMLQuantizationType.F32:
+                q_chunk = f32_rows
+            else:
+                q_chunk = gguf.quants.quantize(f32_rows, qtype)
+            if self.gguf_writer.endianess != gguf.GGUFEndian.LITTLE:
+                raise NotImplementedError("deepseek41: --bigendian is not supported for streamed Engram embeddings")
+            q_chunk.tofile(fp)
+            written += q_chunk.nbytes
+        assert written == total_nbytes, (written, total_nbytes)
+        self.gguf_writer.write_padding(fp, total_nbytes)
+
+    def _convert_tensor(self, sf: _SafetensorsFile, hf_name: str, mapped, lut):
+        key, bid, suffix, kind = mapped
+        if kind == "engram_embed":
+            gg_name = self.format_tensor_name(key, bid, suffix)
+            self._stream_quantize_engram_embed(sf, hf_name, gg_name, lut)
+            return
+        super()._convert_tensor(sf, hf_name, mapped, lut)
+
+    def prepare_tensors(self):
+        # Filter VL (and dropped Engram) scales out before parent's leftover check
+        orig_where = self._where
+        try:
+            super().prepare_tensors()
+        except ValueError as e:
+            # Handle the case where VL or dropped engram scales triggered parent's leftover check
+            if "scale tensors without a weight" not in str(e):
+                raise
+            all_scales = {self._normalize(n) for n in orig_where if self._normalize(n).endswith(".scale")}
+            all_scales = {s for s in all_scales if not self._is_vl_tensor(s)}
+            if self.engram_qtype is None:
+                all_scales = {s for s in all_scales if not re.search(r"^layers\.\d+\.engram\.", s)}
+            if not self.include_mtp:
+                all_scales = {s for s in all_scales if not s.startswith("mtp.")}
+            if self.sel is not None:
+                all_scales = {s for s in all_scales if not (m := re.match(r"layers\.(\d+)\.", s)) or int(m[1]) in self.layer_remap}
+            if self.mtp_only:
+                all_scales = {s for s in all_scales if s.startswith("mtp.")}
+            leftover = all_scales - {self._normalize(s) for s in self.consumed_scales}
+            if leftover:
+                raise ValueError(f"deepseek41: scale tensors without a weight: {sorted(leftover)[:5]}") from None
+
+    def set_vocab(self):
+        if self.mtp_only:
+            self.gguf_writer.add_tokenizer_model("no_vocab")
+            return
+        self._set_vocab_gpt2()
+        ct_jinja = self.dir_model / "chat_template.jinja"
+        if gguf.SpecialVocab(self.dir_model, load_merges=False).chat_template is None:
+            if ct_jinja.is_file():
+                self.gguf_writer.add_chat_template(ct_jinja.read_text(encoding="utf-8"))
+            else:
+                self.gguf_writer.add_chat_template(self._CHAT_TEMPLATE_V41_FILE.read_text(encoding="utf-8"))
+
+    def set_gguf_parameters(self):
+        h = self.hparams
+        w = self.gguf_writer
+        K = gguf.Keys.DSV4
+        w.add_block_count(self.block_count)
+        w.add_context_length(int(h.get("max_position_embeddings", h.get("max_seq_len", 131072))))
+        w.add_embedding_length(int(h.get("hidden_size", h.get("dim"))))
+        vocab_size = int(h["vocab_size"])
+        w.add_vocab_size(vocab_size)
+        w.add_head_count(int(h.get("num_attention_heads", h.get("n_heads"))))
+        w.add_head_count_kv(int(h.get("num_key_value_heads", 1)))
+        w.add_key_length(int(h["head_dim"]))
+        w.add_value_length(int(h["head_dim"]))
+        w.add_rope_dimension_count(int(h.get("qk_rope_head_dim", h.get("rope_head_dim"))))
+        w.add_layer_norm_rms_eps(float(h.get("rms_norm_eps", h.get("norm_eps", 1e-20))))
+        w.add_expert_count(int(h["n_routed_experts"]))
+        w.add_expert_used_count(int(h.get("num_experts_per_tok", h.get("n_activated_experts"))))
+        w.add_expert_shared_count(int(h.get("n_shared_experts", 1)))
+        w.add_expert_feed_forward_length(int(h.get("moe_intermediate_size", h.get("moe_inter_dim"))))
+        w.add_expert_weights_norm(bool(h.get("norm_topk_prob", True)))
+        score_func = h.get("scoring_func", h.get("score_func", "sqrtsoftplus"))
+        if score_func != "sqrtsoftplus":
+            raise NotImplementedError(f"deepseek41: scoring_func {score_func!r}")
+        w.add_rope_freq_base(float(h.get("rope_theta", 10000.0)))
+        w.add_float32(self._key(K.COMPRESS_ROPE_THETA), float(h.get("compress_rope_theta", 40000.0)))
+        rs = h.get("rope_scaling") or {}
+        if rs.get("type", rs.get("rope_type")) == "yarn":
+            w.add_rope_scaling_type(gguf.RopeScalingType.YARN)
+            w.add_rope_scaling_factor(float(rs["factor"]))
+            w.add_rope_scaling_orig_ctx_len(int(rs["original_max_position_embeddings"]))
+            w.add_rope_scaling_yarn_beta_fast(float(rs["beta_fast"]))
+            w.add_rope_scaling_yarn_beta_slow(float(rs["beta_slow"]))
+        elif int(h.get("original_seq_len", 0)) > 0:
+            w.add_rope_scaling_type(gguf.RopeScalingType.YARN)
+            w.add_rope_scaling_factor(float(h.get("rope_factor", 40.0)))
+            w.add_rope_scaling_orig_ctx_len(int(h["original_seq_len"]))
+            w.add_rope_scaling_yarn_beta_fast(float(h.get("beta_fast", 32.0)))
+            w.add_rope_scaling_yarn_beta_slow(float(h.get("beta_slow", 1.0)))
+        w.add_uint32(self._key(K.SLIDING_WINDOW), int(h.get("sliding_window", h.get("window_size"))))
+        ratios = [int(r) for r in h["compress_ratios"]]
+        if self.sel is not None:
+            ratios = [ratios[o] for o in self.sel] + ratios[self.n_orig_main:]
+        w.add_array(self._key(K.COMPRESS_RATIOS), ratios)
+        w.add_uint32(self._key(K.HC_MULT), int(h.get("hc_mult", 4)))
+        w.add_uint32(self._key(K.HC_SINKHORN_ITERS), int(h.get("hc_sinkhorn_iters", 20)))
+        w.add_float32(self._key(K.HC_EPS), float(h.get("hc_eps", 1e-6)))
+        w.add_uint32(self._key(K.O_GROUPS), int(h["o_groups"]))
+        w.add_uint32(self._key(K.O_LORA_RANK), int(h["o_lora_rank"]))
+        w.add_uint32(self._key(K.Q_LORA_RANK), int(h["q_lora_rank"]))
+        n_hash_layers = int(h.get("num_hash_layers", 0))
+        if self.sel is not None:
+            n_hash_layers = sum(1 for o in self.sel if o < n_hash_layers)
+        w.add_uint32(self._key(K.N_HASH_LAYERS), n_hash_layers)
+        if self.sel is not None:
+            w.add_array(self._key(K.ORIGINAL_LAYER_IDS), self.sel)
+        w.add_float32(self._key(K.SWIGLU_LIMIT), float(h.get("swiglu_limit", 0.0)))
+        w.add_float32(self._key(K.ROUTE_SCALE), float(h.get("routed_scaling_factor", h.get("route_scale", 1.0))))
+        w.add_uint32(self._key(K.INDEXER_N_HEAD), int(h["index_n_heads"]))
+        w.add_uint32(self._key(K.INDEXER_HEAD_DIM), int(h["index_head_dim"]))
+        w.add_uint32(self._key(K.INDEXER_TOP_K), int(h["index_topk"]))
+
+        # V4.1 mode & CSA2 source layer routing
+        w.add_bool(self._key(K.V41), True)
+        kv_sources = [int(i) for i in h.get("kv_source_layer_ids", h.get("kv_source_layers", []))]
+        idx_sources = [int(i) for i in h.get("index_source_layer_ids", h.get("index_source_layers", []))]
+        cand_src = int(h.get("candidate_source_layer_id", h.get("candidate_source_layer", -1)))
+        if self.sel is not None:
+            kv_sources = [self.layer_remap[i] for i in kv_sources if i in self.layer_remap]
+            idx_sources = [self.layer_remap[i] for i in idx_sources if i in self.layer_remap]
+            cand_src = self.layer_remap[cand_src] if cand_src in self.layer_remap else -1
+        if kv_sources:
+            w.add_array(self._key(K.KV_SOURCE_LAYER_IDS), kv_sources)
+        if idx_sources:
+            w.add_array(self._key(K.INDEX_SOURCE_LAYER_IDS), idx_sources)
+        w.add_int32(self._key(K.CANDIDATE_SOURCE_LAYER_ID), cand_src)
+        w.add_uint32(self._key(K.CANDIDATE_TOPK_BLOCKS), int(h.get("candidate_topk_blocks", 0)))
+        w.add_uint32(self._key(K.CANDIDATE_BLOCK_SIZE), int(h.get("candidate_block_size", 0)))
+
+        # DSpark metadata + V4.1 MTP expert counts
+        if int(h.get("dspark_block_size", 0)) > 0:
+            w.add_uint32(self._key(K.DSPARK_BLOCK_SIZE), int(h["dspark_block_size"]))
+            w.add_uint32(self._key(K.DSPARK_NOISE_TOKEN_ID), int(h.get("dspark_noise_token_id", 0)))
+            targets = [int(i) for i in h.get("dspark_target_layer_ids", [])]
+            if self.sel is not None and self.include_mtp and any(i not in self.layer_remap for i in targets):
+                gone = [i for i in targets if i not in self.layer_remap]
+                raise ValueError(f"deepseek41: --include-mtp with --layers {self.layers_spec!r}: DSpark target layer {gone[0]} is not kept")
+            if self.sel is not None:
+                targets = [self.layer_remap[i] for i in targets if i in self.layer_remap]
+            if targets:
+                w.add_array(self._key(K.DSPARK_TARGET_LAYER_IDS), targets)
+            w.add_uint32(self._key(K.DSPARK_MARKOV_RANK), int(h.get("dspark_markov_rank", 256)))
+            if int(h.get("dspark_n_routed_experts", 0)) > 0:
+                w.add_uint32(self._key(K.DSPARK_EXPERT_COUNT), int(h["dspark_n_routed_experts"]))
+            if int(h.get("dspark_n_activated_experts", 0)) > 0:
+                w.add_uint32(self._key(K.DSPARK_EXPERT_USED_COUNT), int(h["dspark_n_activated_experts"]))
+        if self.mtp_only:
+            if int(h.get("dspark_block_size", 0)) == 0:
+                raise ValueError("deepseek41: --mtp-only: config.json has no dspark_block_size")
+            w.add_bool(self._key(K.DSPARK_ONLY), True)
+
+        # Engram metadata (precomputed token_map, primes, offsets, multipliers matching engram.py)
+        orig_engram_layers = [int(i) for i in h.get("engram_layer_ids", [])]
+        orig_engram_num_emb = [int(x) for x in h.get("engram_num_embeddings", [])]
+        if orig_engram_layers and self.engram_qtype is not None and not self.mtp_only:
+            max_ngram = int(h["engram_max_ngram_size"])
+            eng_vocab = int(h["engram_vocab_size"])
+            eng_heads = int(h["engram_n_heads"])
+            eng_hdim = int(h["engram_head_dim"])
+            eng_pad = int(h.get("engram_pad_id", h.get("engram_pad_token_id", 2)))
+            token_map, comp_vocab = self._build_compressed_token_map(vocab_size)
+            cfg_comp_vocab = int(h.get("engram_compressed_vocab_size", 0))
+            if cfg_comp_vocab > 0 and comp_vocab != cfg_comp_vocab:
+                raise ValueError(f"deepseek41: compressed tokenizer vocab size {comp_vocab} != config engram_compressed_vocab_size {cfg_comp_vocab}")
+
+            # Primes and multipliers are drawn in ORIGINAL engram_layer_ids order (matching engram.py)
+            seen_primes: set[int] = set()
+            all_primes: list[list[int]] = []
+            all_offsets: list[list[int]] = []
+            for _ in orig_engram_layers:
+                flat_p: list[int] = []
+                for _ in range(max_ngram - 1):
+                    cur = eng_vocab - 1
+                    for _ in range(eng_heads):
+                        cur = self._find_next_prime(cur, seen_primes)
+                        seen_primes.add(cur)
+                        flat_p.append(cur)
+                offs = np.cumsum([0, *flat_p[:-1]], dtype=np.int64).tolist()
+                all_primes.append(flat_p)
+                all_offsets.append(offs)
+
+            max_long = int(np.iinfo(np.int64).max)
+            mult_bound = max(1, (max_long // comp_vocab) // 2)
+            all_mults: list[list[int]] = []
+            for orig_lid in orig_engram_layers:
+                rng = np.random.default_rng(10007 * orig_lid)
+                vals = rng.integers(low=0, high=mult_bound, size=(max_ngram,), dtype=np.int64)
+                all_mults.append((vals * 2 + 1).tolist())
+
+            kept_indices = [
+                idx for idx, orig_lid in enumerate(orig_engram_layers)
+                if self.sel is None or orig_lid in self.layer_remap
+            ]
+            if kept_indices:
+                kept_lids = [self._new_block(orig_engram_layers[i]) for i in kept_indices]
+                kept_nemb = [orig_engram_num_emb[i] for i in kept_indices]
+                flat_primes = [int(p) for i in kept_indices for p in all_primes[i]]
+                flat_offsets = [int(o) for i in kept_indices for o in all_offsets[i]]
+                flat_mults = [int(m) for i in kept_indices for m in all_mults[i]]
+
+                w.add_array(self._key(K.ENGRAM_LAYER_IDS), kept_lids)
+                w.add_array(self._key(K.ENGRAM_NUM_EMBEDDINGS), kept_nemb)
+                w.add_uint32(self._key(K.ENGRAM_MAX_NGRAM_SIZE), max_ngram)
+                w.add_uint32(self._key(K.ENGRAM_VOCAB_SIZE), eng_vocab)
+                w.add_uint32(self._key(K.ENGRAM_N_HEADS), eng_heads)
+                w.add_uint32(self._key(K.ENGRAM_HEAD_DIM), eng_hdim)
+                w.add_uint32(self._key(K.ENGRAM_PAD_TOKEN_ID), eng_pad)
+                w.add_uint32(self._key(K.ENGRAM_COMPRESSED_VOCAB_SIZE), comp_vocab)
+                w.add_key_value(self._key(K.ENGRAM_TOKEN_MAP), token_map, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT32)
+                w.add_key_value(self._key(K.ENGRAM_PRIMES), flat_primes, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.INT64)
+                w.add_key_value(self._key(K.ENGRAM_OFFSETS), flat_offsets, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.INT64)
+                w.add_key_value(self._key(K.ENGRAM_MULTIPLIERS), flat_mults, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.INT64)
+
         w.add_file_type(self.ftype)
 
 
@@ -14231,6 +14695,10 @@ def parse_args() -> argparse.Namespace:
         "--include-mtp", action="store_true",
         help="deepseek4: also convert the mtp / DSpark stage tensors (mtp.N.*) as blocks after the main layers; skipped (with a warning) by default",
     )
+    parser.add_argument(
+        "--engram-type", type=str, choices=["q4_k", "q2_k", "q8_0", "f16", "none"], default="q4_k",
+        help="deepseek41: storage type for Engram n-gram hash tables (engram.embed.weight); 'none' strips Engram completely",
+    )
 
     parser.add_argument(
         "--sentence-transformers-dense-modules", action="store_true",
@@ -14370,8 +14838,8 @@ def main() -> None:
             model_class = MistralModel
 
         if args.mtp_only:
-            if model_class.__name__ == "DeepseekV4Model":
-                DeepseekV4Model.mtp_only = True
+            if issubclass(model_class, DeepseekV4Model):
+                model_class.mtp_only = True
             elif model_class.__name__ not in ("GlmDsaModel", "Qwen4ExpTextModel"):
                 logger.error(f"--mtp-only is not supported for {model_class.__name__}")
                 sys.exit(1)
@@ -14379,13 +14847,19 @@ def main() -> None:
                 ModelBase.mtp_only = True
 
         if args.attn_type is not None or args.include_mtp or args.layers is not None or args.small_dtype != "f32":
-            if model_class.__name__ != "DeepseekV4Model":
+            if not issubclass(model_class, DeepseekV4Model):
                 logger.error(f"--attn-type / --include-mtp / --layers / --small-dtype are not supported for {model_class.__name__}")
                 sys.exit(1)
-            DeepseekV4Model.attn_type = args.attn_type
-            DeepseekV4Model.include_mtp = args.include_mtp
-            DeepseekV4Model.layers_spec = args.layers
-            DeepseekV4Model.small_dtype = args.small_dtype
+            model_class.attn_type = args.attn_type
+            model_class.include_mtp = args.include_mtp
+            model_class.layers_spec = args.layers
+            model_class.small_dtype = args.small_dtype
+
+        if issubclass(model_class, DeepseekV41Model):
+            model_class.engram_type = args.engram_type
+        elif args.engram_type != "q4_k":
+            logger.error(f"--engram-type is only supported for DeepseekV41Model (got {model_class.__name__})")
+            sys.exit(1)
 
         model_instance = model_class(dir_model, output_type, fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,

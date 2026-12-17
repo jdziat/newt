@@ -403,6 +403,36 @@ class Q8_0(__Quant, qtype=GGMLQuantizationType.Q8_0):
 
 class Q2_K(__Quant, qtype=GGMLQuantizationType.Q2_K):
     @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        # 16 sub-blocks of 16 elements: x ≈ d*sc*q - dmin*m, q in [0, 3], 4-bit sc / m packed in scales[16],
+        # followed by qs[64] (4 x 2-bit values per byte across 2 groups of 128), d (f16), dmin (f16).
+        n_blocks = blocks.shape[0]
+        x = blocks.reshape((n_blocks, 16, 16)).astype(np.float32)
+        mn = np.minimum(x.min(axis=-1), 0.0)
+        mx = x.max(axis=-1)
+        scale = (mx - mn) / 3.0
+        m = -mn
+        d = scale.max(axis=-1, keepdims=True) / 15.0
+        dmin = m.max(axis=-1, keepdims=True) / 15.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sc = np.where(d > 0, np.rint(scale / d), 0).clip(0, 15).astype(np.uint8)
+            mm = np.where(dmin > 0, np.rint(m / dmin), 0).clip(0, 15).astype(np.uint8)
+        d16, dmin16 = d.astype(np.float16), dmin.astype(np.float16)
+        dl = d16.astype(np.float32) * sc.astype(np.float32)
+        dm = dmin16.astype(np.float32) * mm.astype(np.float32)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            q = np.where(dl[..., None] > 0, np.rint((x + dm[..., None]) / dl[..., None]), 0).clip(0, 3).astype(np.uint8)
+        scales = (sc & np.uint8(0x0F)) | ((mm & np.uint8(0x0F)) << np.uint8(4))
+        q = q.reshape((n_blocks, 2, 4, 32))
+        qs = (
+            q[:, :, 0]
+            | (q[:, :, 1] << np.uint8(2))
+            | (q[:, :, 2] << np.uint8(4))
+            | (q[:, :, 3] << np.uint8(6))
+        ).reshape((n_blocks, 64))
+        return np.concatenate([scales, qs, d16.view(np.uint8), dmin16.view(np.uint8)], axis=-1)
+
+    @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n_blocks = blocks.shape[0]
 

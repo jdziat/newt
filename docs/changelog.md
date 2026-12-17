@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **GPU MoE Decode/Prefill Kernels & Runtime Compression (#19)**:
+  - **MonoMoE**: Fused Gate+Up+SwiGLU and Down+Weighted-Sum MoE decode kernels across CUDA, ROCm HIP, and Apple Metal 4.
+  - **Dynamic MoE-Skip**: Training-free Top-P and Beta expert skipping with sentinel `exp_id == -1` zeroing across CPU/CUDA/HIP/Metal and portable `ggml_backend_reg_get_proc_address` GPU config propagation.
+  - **Blackwell NVFP4 MoE, RDNA3/4 WMMA QTIP/FLUTE Prefill & Overlapped MoE-TP**: W4A16 NVFP4 MoE kernels (`nvfp4-moe`), ScaleSearch NVFP4 runtime, RDNA3/4 WMMA grouped QTIP `R=4` and FLUTE 4-bit prefill (preserving Tucker `add_ext` / CSR / SE bypass), and ring/direct overlapped MoE tensor-parallel reduction.
+  - **Persistent MoE-Block Megakernel, Blackwell PDL & Metal 4 Skinny-M NAX**: Single-pass MoE decode megakernel with context-owned per-stream scratchpad, Metal 4 Skinny-M NAX (`n_tok = 4..32`), and TurboQuant-QJL + DuoAttention/ShadowKV runtimes.
+- **Long-Context KV Attention, Serving Cache & Async Speculative Decoding (#20)**:
+  - **GPU-Native FA-TurboQuant-QJL, DuoAttention & RDNA3.5 D=256 WMMA**: Fused 2/3-bit TurboQuant+QJL FlashAttention decode with in-kernel DuoAttention streaming/retrieval dispatch and RDNA3/3.5/4 D=256 split-WMMA prefill.
+  - **SinkState, Hybrid RadixGraph+SuffixReplay & ST-MoE/MoE-SpeQ Prefetch**: Online low-rank recurrent state compression, 256-token hybrid radix prefix cache with SuffixReplay, and cross-layer ST-MoE + speculative draft lookahead prefetch for DynaExq.
+  - **PEARL Async Overlap, P-EAGLE Parallel Drafting & ZAYA1.5 Single-Forward**: Lossless greedy/stochastic PEARL async draft-verify overlap, P-EAGLE single-pass parallel block drafting, and cached single-shot ZAYA1.5 probability rollout graphs (`--spec-type pearl|peagle`).
+- **Quantization Training Pipelines & DeepSeek-V4.1-Flash-1214**:
+  - **TD-MoE, FlatQuant+OSTQuant, ScaleSearch NVFP4 & QDA+WinQ**: 3D cross-expert Tucker MoE linear (`tdmoe`), online Kronecker affine outlier flattening (`flatquant`/`ost`), and training/quantization pipelines (`scripts/littlebit/{td_moe,flatquant,nvfp4_scalesearch,qda_winq}.py`).
+  - **DeepSeek-V4.1-Flash-1214 (`deepseek4`)**: Full architecture support for CSA2, pipelined mHC, Engram memory layers, QTIP/FLUTE tensor-parallel sharding, `convert_hf_to_gguf.py` conversion, Jinja chat template (`deepseek-ai-DeepSeek-V4.1-Flash.jinja`), and parity tests.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

@@ -202,10 +202,42 @@ struct llama_hparams {
     uint32_t dsv4_dspark_markov_rank = 0;
     uint32_t dsv4_dspark_n_target = 0;
     std::array<uint32_t, 8> dsv4_dspark_target_layers{};   // layers whose output feeds the DSpark stages (40,41,42 in the real model)
+    // DeepSeek-V4.1-Flash-1214 (v41 mode): pipelined mHC, CSA2 (ratio 0/1/2, shared KV/indexer, two-level candidates), Engram, MTP expert counts
+    static constexpr uint32_t DSV4_MAX_ENGRAM_LAYERS = 16;
+    bool     dsv4_v41                     = false;
+    std::array<bool, LLAMA_MAX_LAYERS> dsv4_is_kv_source_arr{};
+    std::array<bool, LLAMA_MAX_LAYERS> dsv4_is_index_source_arr{};
+    int32_t  dsv4_candidate_source_layer  = -1;
+    uint32_t dsv4_candidate_topk_blocks   = 0;
+    uint32_t dsv4_candidate_block_size    = 0;
+    uint32_t dsv4_dspark_n_expert         = 0;
+    uint32_t dsv4_dspark_n_expert_used    = 0;
+    // Engram scalar/fixed metadata (large tables live on llama_model::dsv4_engram to keep hparams trivially copyable)
+    uint32_t dsv4_n_engram_layers = 0;
+    std::array<uint32_t, DSV4_MAX_ENGRAM_LAYERS> dsv4_engram_layer_ids{};
+    std::array<uint32_t, DSV4_MAX_ENGRAM_LAYERS> dsv4_engram_num_embeddings{};
+    uint32_t dsv4_engram_max_ngram_size        = 0;
+    uint32_t dsv4_engram_vocab_size            = 0;
+    uint32_t dsv4_engram_n_heads               = 0;
+    uint32_t dsv4_engram_head_dim              = 0;
+    uint32_t dsv4_engram_pad_token_id          = 0;
+    uint32_t dsv4_engram_compressed_vocab_size = 0;
 
     uint32_t compress_ratio(uint32_t il) const { return il < LLAMA_MAX_LAYERS ? dsv4_compress_ratio[il] : 0; }
     bool     dsv4_is_hash_layer(uint32_t il) const { return il < dsv4_n_hash_layers; }
     uint32_t dsv4_original_layer(uint32_t il) const { return il < LLAMA_MAX_LAYERS ? dsv4_orig_layer[il] : il; }
+    bool     dsv4_is_kv_source(uint32_t il) const { return il < LLAMA_MAX_LAYERS && dsv4_is_kv_source_arr[il]; }
+    bool     dsv4_is_index_source(uint32_t il) const { return il < LLAMA_MAX_LAYERS && dsv4_is_index_source_arr[il]; }
+    int      dsv4_engram_index(uint32_t il) const {
+        for (uint32_t i = 0; i < dsv4_n_engram_layers; ++i) {
+            if (dsv4_engram_layer_ids[i] == il) { return (int) i; }
+        }
+        return -1;
+    }
+    bool     dsv4_engram_enabled() const { return dsv4_n_engram_layers > 0; }
+    uint32_t dsv4_engram_n_hash_cols() const {
+        return dsv4_engram_max_ngram_size > 1 ? (dsv4_engram_max_ngram_size - 1) * dsv4_engram_n_heads : 0;
+    }
 
     // Inkling-2-Loop (ThinkingMachines Inkling-2-Mini): 3-pass looped MoE with block attention residuals,
     // hidden-conditioned relative position bias, per-token attention sinks, static/dynamic short convs, and softcapped SwiGLU.

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -36,9 +37,17 @@ ggml_tensor * dspark_rope_tail(const dsv4_graph_ctx & g, ggml_tensor * x, ggml_t
 
 // kv_norm(wkv u) with the RoPE at `pos` and the fp8 simulation: [hd, T]
 ggml_tensor * dspark_kv_rows(const dsv4_graph_ctx & g, const dsv4_layer_weights & w, ggml_tensor * u, ggml_tensor * pos) {
+    const auto & hp = g.model.hparams;
     const int64_t hd = w.wkv->ne[1], T = u->ne[1];
     ggml_tensor * kv = build_dsv4_norm(g, ggml_mul_mat(g.ctx0, w.wkv, u), w.kv_norm);
     const bool sim = (dsv4_act_sim_mode(g) & DSV4_ACT_SIM_FP8) != 0;
+    if (hp.dsv4_v41) {
+        kv = ggml_reshape_2d(g.ctx0, dspark_rope_tail(g, ggml_reshape_3d(g.ctx0, kv, hd, 1, T), pos, false), hd, T);
+        if (sim) {
+            kv = ggml_dsv4_actq(g.ctx0, kv, GGML_DSV4_ACTQ_FP8_E4M3, (int) std::gcd<int64_t, int64_t>(hd, 32), true);
+        }
+        return kv;
+    }
     return ggml_reshape_2d(g.ctx0, dspark_rope_tail(g, ggml_reshape_3d(g.ctx0, kv, hd, 1, T), pos, sim), hd, T);
 }
 
@@ -57,13 +66,20 @@ ggml_tensor * dspark_attn(const dsv4_graph_ctx & g, int il, ggml_tensor * u, ggm
     GGML_ASSERT(in.mask->ne[0] == ring->ne[1] + B && in.mask->ne[1] == B && in.pos->ne[0] == B && in.neg_pos->ne[0] == B);
 
     ggml_tensor * qr = build_dsv4_norm(g, ggml_mul_mat(ctx0, w.wq_a, u), w.q_a_norm);
-    ggml_tensor * q  = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, w.wq_b, qr), hd, H, B), hp.f_norm_rms_eps);
+    ggml_tensor * q  = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, w.wq_b, qr), hd, H, B);
+    if (!hp.dsv4_v41) {
+        q = ggml_rms_norm(ctx0, q, hp.f_norm_rms_eps);
+    }
     q = dspark_rope_tail(g, q, in.pos, false);
     ggml_tensor * kv = dspark_kv_rows(g, w, u, in.pos);                                  // [hd, B]: recomputed every call, never cached
     ggml_tensor * K  = ggml_concat(ctx0, ring, kv, 1);                                   // [hd, win + B]
     ggml_tensor * o  = build_dsv4_sparse_attn(g, q, K, in.mask, nullptr, nullptr, nullptr, w.attn_sink, 1.0f / std::sqrt((float) hd));   // [hd, H, B]
     o = dspark_rope_tail(g, o, in.neg_pos, false);                                       // inverse RoPE
-    ggml_tensor * og = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, o, hd * (H / G), G, B), 0, 2, 1, 3));      // [in, B, G]
+    ggml_tensor * o3 = ggml_reshape_3d(ctx0, o, hd * (H / G), G, B);
+    if (hp.dsv4_v41 && (dsv4_act_sim_mode(g) & DSV4_ACT_SIM_FP8)) {
+        o3 = ggml_dsv4_actq(ctx0, o3, GGML_DSV4_ACTQ_FP8_E4M3, (int) std::gcd<int64_t, int64_t>(hd * (H / G), 32), true);
+    }
+    ggml_tensor * og = ggml_cont(ctx0, ggml_permute(ctx0, o3, 0, 2, 1, 3));                                                 // [in, B, G]
     ggml_tensor * wa = ggml_view_3d(ctx0, w.wo_a, w.wo_a->ne[0], olr, G, w.wo_a->nb[1], w.wo_a->nb[1] * olr, 0);          // [in, olr, G]
     ggml_tensor * oa = ggml_cont(ctx0, ggml_permute(ctx0, build_dsv4_grouped_wo_a(g, wa, og), 0, 2, 1, 3));              // [olr, G, B]
     return ggml_mul_mat(ctx0, w.wo_b, ggml_reshape_2d(ctx0, oa, G * olr, B));
@@ -210,26 +226,36 @@ dsv4_dspark_draft_out build_dsv4_dspark_draft(const dsv4_graph_ctx & g_in, const
     const int64_t B = hp.dsv4_dspark_block_size, n_embd = hp.n_embd, hc = hp.hc_mult;
     GGML_ASSERT(m.tok_embd && m.output && (int) st.ring.size() == n_stage && in.ids->ne[0] == B);
     const dsv4_layer_weights & wl = m.layers[hp.n_layer + n_stage - 1].dsv4;
-    GGML_ASSERT(wl.dspark_norm && wl.dspark_hc_head_fn && wl.dspark_hc_head_base && wl.dspark_hc_head_scale && wl.dspark_markov_w1 && wl.dspark_markov_w2 && wl.dspark_confidence_proj);
+    GGML_ASSERT(wl.dspark_norm && wl.dspark_markov_w1 && wl.dspark_markov_w2 && wl.dspark_confidence_proj);
+    if (!hp.dsv4_v41) {
+        GGML_ASSERT(wl.dspark_hc_head_fn && wl.dspark_hc_head_base && wl.dspark_hc_head_scale);
+    }
 
     // forward_embed: embed(draft ids), repeated over the hc streams
     ggml_tensor * emb = ggml_get_rows(ctx0, m.tok_embd, in.ids);                                        // [n_embd, B]
     ggml_tensor * X = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, emb, n_embd, 1, B), n_embd, hc, B, 1);
     dsv4_dspark_draft_out out;
+    ggml_tensor * pre_mix = nullptr; // V4.1 pipelined mHC (nullptr = identity [1, 0, ..., 0])
     for (int k = 0; k < n_stage; ++k) {
         const int il = (int) hp.n_layer + k;
         const dsv4_layer_weights & w = m.layers[il].dsv4;
         dsv4_hc h = build_dsv4_hc_pre(g, il, X, { w.hc_attn_fn, w.hc_attn_base, w.hc_attn_scale });
-        ggml_tensor * a = dspark_attn(g, il, build_dsv4_norm(g, h.x, w.attn_norm), st.ring[k], in);
+        ggml_tensor * attn_in = hp.dsv4_v41 ? build_dsv4_hc_collapse(ctx0, X, pre_mix) : h.x;
+        ggml_tensor * a = dspark_attn(g, il, build_dsv4_norm(g, attn_in, w.attn_norm), st.ring[k], in);
         X = build_dsv4_hc_post(g, a, X, h);
+        ggml_tensor * attn_pre = h.pre;
         h = build_dsv4_hc_pre(g, il, X, { w.hc_ffn_fn, w.hc_ffn_base, w.hc_ffn_scale });
-        ggml_tensor * f = build_dsv4_moe(g, il, build_dsv4_norm(g, h.x, w.ffn_norm), nullptr);          // stages are never hash layers
+        ggml_tensor * ffn_in = hp.dsv4_v41 ? build_dsv4_hc_collapse(ctx0, X, attn_pre) : h.x;
+        ggml_tensor * f = build_dsv4_moe(g, il, build_dsv4_norm(g, ffn_in, w.ffn_norm), nullptr);        // stages are never hash layers
         X = build_dsv4_hc_post(g, f, X, h);
+        pre_mix = h.pre;
         out.stage_out.push_back(X);
     }
 
-    // forward_head: hc_head, the LAST stage's norm, the main head
-    ggml_tensor * hid    = build_dsv4_hc_head(g, X, { wl.dspark_hc_head_fn, wl.dspark_hc_head_base, wl.dspark_hc_head_scale });   // [n_embd, B]
+    // forward_head: V4.0 hc_head or V4.1 final hc_pre(X, pre_mix), then the LAST stage's norm and main head
+    ggml_tensor * hid    = hp.dsv4_v41
+        ? build_dsv4_hc_collapse(ctx0, X, pre_mix)
+        : build_dsv4_hc_head(g, X, { wl.dspark_hc_head_fn, wl.dspark_hc_head_base, wl.dspark_hc_head_scale });   // [n_embd, B]
     ggml_tensor * normed = build_dsv4_norm(g, hid, wl.dspark_norm);
     ggml_tensor * logits = ggml_mul_mat(ctx0, m.output, normed);                                        // [n_vocab, B]
     const int64_t V = logits->ne[0];

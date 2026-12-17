@@ -584,13 +584,15 @@ void tp_hash_check_cb(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) 
 static void tp_register_training_backwards();
 
 ggml_tensor * tp_allreduce(ggml_context * ctx, ggml_tensor * partial, tp_graph_state * st, int layer, int kind) {
-    GGML_ASSERT(st && st->active() && (kind == TP_SITE_ATTN || kind == TP_SITE_FFN));
+    GGML_ASSERT(st && st->active() && (kind == TP_SITE_ATTN || kind == TP_SITE_FFN || kind == TP_SITE_ENGRAM));
     GGML_ASSERT(partial->type == GGML_TYPE_F32);
     tp_register_training_backwards();   // the backward (identity) is only read when a backward graph is built over this node
     ggml_tensor * args[1] = { partial };
     ggml_tensor * r = ggml_custom_4d(ctx, GGML_TYPE_F32, partial->ne[0], partial->ne[1], partial->ne[2], partial->ne[3], args, 1,
                                      tp_allreduce_cb, 1, st->site(kind, layer));
-    ggml_format_name(r, kind == TP_SITE_ATTN ? "tp_allreduce_attn-%d" : "tp_allreduce_ffn-%d", layer);
+    ggml_format_name(r, kind == TP_SITE_ATTN ? "tp_allreduce_attn-%d"
+                      : kind == TP_SITE_ENGRAM ? "tp_allreduce_engram-%d"
+                      : "tp_allreduce_ffn-%d", layer);
     return r;
 }
 
