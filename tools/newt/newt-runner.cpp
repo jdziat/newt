@@ -854,16 +854,63 @@ bench_result run_benchmark(
         args.push_back("-fa");
         args.push_back("1");
     }
+    if (fit.offload_ple_to_cpu) {
+        args.push_back("-ot");
+        args.push_back("per_layer_token_embd.weight=CPU");
+    }
+    if ((fit.verdict == fit_verdict::CPU_ONLY || fit.verdict == fit_verdict::PARTIAL_OFFLOAD) &&
+        fit.recommended_threads > 0) {
+        args.push_back("-t");
+        args.push_back(std::to_string(fit.recommended_threads));
+    }
 
     std::string err;
     const int rc = run_process_capture(exe, args, br.raw_output, err);
     if (rc != 0) {
-        br.error = err.empty() ? ("llama-bench exited with code " + std::to_string(rc)) : err;
+        if (!err.empty()) {
+            br.error = err;
+        } else {
+            std::string detail;
+            std::istringstream iss(br.raw_output);
+            std::string line;
+            while (std::getline(iss, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+                    line.pop_back();
+                }
+                if (!line.empty()) {
+                    detail = line;
+                }
+            }
+            if (!detail.empty()) {
+                if (detail.size() > 160) {
+                    detail = detail.substr(0, 157) + "...";
+                }
+                br.error = "llama-bench exited with code " + std::to_string(rc) + ": " + detail;
+            } else {
+                br.error = "llama-bench exited with code " + std::to_string(rc);
+            }
+        }
         return br;
     }
 
-    // Parse JSON array emitted by llama-bench (find first '[' in case backend logs preceded stdout).
-    const size_t pos = br.raw_output.find('[');
+    // Parse JSON array emitted by llama-bench (skip backend log lines that may contain '[').
+    size_t pos = std::string::npos;
+    for (size_t i = 0; i < br.raw_output.size(); ++i) {
+        if (br.raw_output[i] == '[' && (i == 0 || br.raw_output[i - 1] == '\n')) {
+            size_t j = i + 1;
+            while (j < br.raw_output.size() && (br.raw_output[j] == ' ' || br.raw_output[j] == '\t' ||
+                                                br.raw_output[j] == '\r' || br.raw_output[j] == '\n')) {
+                ++j;
+            }
+            if (j < br.raw_output.size() && (br.raw_output[j] == '{' || br.raw_output[j] == ']')) {
+                pos = i;
+                break;
+            }
+        }
+    }
+    if (pos == std::string::npos) {
+        pos = br.raw_output.find('[');
+    }
     if (pos != std::string::npos) {
         try {
             json arr = json::parse(br.raw_output.substr(pos));
