@@ -2,6 +2,7 @@
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
+#include "fattn-tq-qjl.cuh"
 #include "fattn-vec.cuh"
 #include "fattn-wmma-f16.cuh"
 #include "fattn.cuh"
@@ -281,11 +282,12 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
-    BEST_FATTN_KERNEL_NONE     =   0,
-    BEST_FATTN_KERNEL_TILE     = 200,
-    BEST_FATTN_KERNEL_VEC      = 100,
-    BEST_FATTN_KERNEL_WMMA_F16 = 300,
-    BEST_FATTN_KERNEL_MMA_F16  = 400,
+    BEST_FATTN_KERNEL_NONE             =   0,
+    BEST_FATTN_KERNEL_VEC              = 100,
+    BEST_FATTN_KERNEL_TILE             = 200,
+    BEST_FATTN_KERNEL_WMMA_F16         = 300,
+    BEST_FATTN_KERNEL_RDNA35_D256_WMMA = 350,
+    BEST_FATTN_KERNEL_MMA_F16          = 400,
 };
 
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
@@ -412,6 +414,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_TILE;
     }
 
+    const auto env_enabled = [](const char * name) -> bool {
+        const char * val = std::getenv(name);
+        return val != nullptr && val[0] != '\0' && std::atoi(val) != 0;
+    };
+    const bool rdna35_d256_wmma_eligible =
+        Q->ne[0] == 256 && V->ne[0] == 256 &&
+        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+        Q->ne[1] >= 4 && !has_2d_sinks && !(mask && mask->ne[2] > 1) &&
+        !env_enabled("LLAMA_RDNA35_D256_WMMA_DISABLE");
+
+    if (rdna35_d256_wmma_eligible && env_enabled("LLAMA_RDNA35_D256_WMMA_FORCE")) {
+        return BEST_FATTN_KERNEL_RDNA35_D256_WMMA;
+    }
+
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if (can_use_vector_kernel) {
@@ -454,7 +470,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // Use the WMMA kernel if possible (1D sinks and 2D mask only; 2D per-token sinks / 3D per-head mask use VEC / MMA_F16 / TILE).
     // ROCm 7.2.x rocWMMA v2.2 on RDNA3.5 (gfx1151) produces wrong attention outputs at head_dim=256 when ncols > 2 (prefill / MTP verify);
-    // fall through to the exact VEC / TILE kernels for D >= 256 on RDNA3.5.
+    // dispatch to our native __builtin_amdgcn_wmma_f32_16x16x16_f16_w32 split-tile D=256 WMMA kernel instead of falling back to slow scalar tile FA.
+    // Avoid CU underutilization on speculative verify at long KV (n_q < 32 && n_kv > 2048) by
+    // falling back to Split-K fattn-tile; use split-tile WMMA when n_q >= 32 or n_kv <= 2048.
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && rdna35_d256_wmma_eligible && (Q->ne[1] >= 32 || K->ne[1] <= 2048)) {
+        return BEST_FATTN_KERNEL_RDNA35_D256_WMMA;
+    }
     const bool wmma_rdna35_d256_bug = GGML_CUDA_CC_IS_RDNA3_5(cc) && Q->ne[0] >= 256;
     if (!wmma_rdna35_d256_bug && !has_2d_sinks && !(mask && mask->ne[2] > 1) && ggml_cuda_should_use_wmma_fattn(cc) && K->ne[1] % FATTN_KQ_STRIDE == 0 && Q->ne[0] != 40 && Q->ne[0] != 72 && Q->ne[0] != 512 && Q->ne[0] != 576) {
         if (can_use_vector_kernel && Q->ne[1] <= 2) {
@@ -663,6 +684,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_WMMA_F16:
             ggml_cuda_flash_attn_ext_wmma_f16(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_RDNA35_D256_WMMA:
+            if (!ggml_cuda_fattn_rdna35_d256_wmma(ctx, dst)) {
+                ggml_cuda_flash_attn_ext_tile(ctx, dst);
+            }
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);

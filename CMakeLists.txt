@@ -261,7 +261,9 @@ set(LLAMA_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-nvfp4-scalesearch.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-tp-overlap.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-turboquant-qjl.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-duo-shadowkv.h)
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-duo-shadowkv.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-sinkstate.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-pearl-spec.h)
 
 set_target_properties(llama
     PROPERTIES

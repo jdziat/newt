@@ -166,6 +166,80 @@ LLAMA_API void llama_dynaexq_record_routing(
     const int32_t                     * expert_ids,
     int32_t                             n_ids);
 
+// SPICE Router-Lookahead high-priority lock-free prefetch:
+// Enqueues predicted experts for `next_layer` (1-2 layers ahead) onto a bounded lock-free
+// high-priority prefetch ring drained ahead of reactive EWMA promotions on `copy_stream`.
+// Never blocks inference threads. Returns number of experts enqueued onto the lookahead ring.
+LLAMA_API int32_t llama_dynaexq_prefetch_lookahead(
+    struct llama_dynaexq_manager * mgr,
+    int32_t                             next_layer,
+    const int32_t                     * expert_ids,
+    int32_t                             n_ids);
+
+// Lookahead prefetch telemetry counters (separate from `llama_dynaexq_stats` to preserve C ABI).
+LLAMA_API uint64_t llama_dynaexq_lookahead_enqueued_count(
+    const struct llama_dynaexq_manager * mgr);
+LLAMA_API uint64_t llama_dynaexq_lookahead_promotions_count(
+    const struct llama_dynaexq_manager * mgr);
+
+// ST-MoE Cross-Layer Spatio-Temporal Transition Predictor:
+// Updates sparse EWMA transition statistics from `layer - 1`'s active experts to `layer`'s active
+// experts (`expert_ids[0..n_ids-1]`), then immediately predicts and enqueues the top most likely
+// experts for `layer + 1` onto the lock-free high-priority lookahead ring.
+// Returns the number of predicted `layer + 1` experts enqueued onto the lookahead ring.
+LLAMA_API int32_t llama_dynaexq_record_layer_routing(
+    struct llama_dynaexq_manager * mgr,
+    int32_t                             layer,
+    const int32_t                     * expert_ids,
+    int32_t                             n_ids);
+
+// Predict up to `max_out` most likely `layer + 1` experts given active `expert_ids[0..n_ids-1]`
+// at `layer`, sorted descending by combined ST-MoE transition score.
+// Returns the number of predicted expert IDs written into `out_next_experts`.
+LLAMA_API int32_t llama_dynaexq_predict_next_layer(
+    const struct llama_dynaexq_manager * mgr,
+    int32_t                                   layer,
+    const int32_t                           * expert_ids,
+    int32_t                                   n_ids,
+    int32_t                                 * out_next_experts,
+    int32_t                                   max_out);
+
+// MoE-SpeQ / SPICE Speculative Draft Lookahead:
+// Accepts drafted expert IDs across `n_draft_tokens` speculative tokens and `n_layers` starting
+// at `start_layer` in contiguous row-major layout `[n_draft_tokens, n_layers, n_experts_per_layer]`.
+// Deduplicates per layer, scores by frequency & draft-position confidence, and enqueues onto the
+// lock-free high-priority lookahead ring ahead of target verification.
+// Returns total experts enqueued onto the lookahead ring.
+LLAMA_API int32_t llama_dynaexq_prefetch_speculative(
+    struct llama_dynaexq_manager * mgr,
+    int32_t                             start_layer,
+    int32_t                             n_layers,
+    const int32_t                     * draft_expert_ids,
+    int32_t                             n_experts_per_layer,
+    int32_t                             n_draft_tokens);
+
+// ST-MoE and speculative draft prefetch telemetry counters (separate from `llama_dynaexq_stats`
+// to preserve C ABI).
+LLAMA_API uint64_t llama_dynaexq_stmoe_predictions_count(
+    const struct llama_dynaexq_manager * mgr);
+LLAMA_API uint64_t llama_dynaexq_spec_prefetch_count(
+    const struct llama_dynaexq_manager * mgr);
+
+// Returns an opaque lifetime-tied `(mgr, layer)` cookie owned by `mgr` for zero-allocation GGML
+// lookahead graph callbacks (`ggml_map_custom1`), or nullptr if coordinates are invalid.
+LLAMA_API void * llama_dynaexq_get_lookahead_cookie(
+    struct llama_dynaexq_manager * mgr,
+    int32_t                             layer);
+
+// `ggml_custom1_op_t`-compatible callback that reads predicted I32 expert IDs from `a` on `ith == 0`
+// and forwards them to `llama_dynaexq_prefetch_lookahead` via the cookie in `userdata`.
+LLAMA_API void llama_dynaexq_lookahead_ggml_custom_cb(
+    struct ggml_tensor       * dst,
+    const struct ggml_tensor * a,
+    int                        ith,
+    int                        nth,
+    void                     * userdata);
+
 // O(1) lock-free residency probe for `expert_ids[0..n_ids-1]` (safe under concurrent eviction:
 // does not hand out un-refcounted pointers). Writes 1 to `out_is_resident[i]` if RESIDENT,
 // 0 if uncached / still in-flight (`out_is_resident` may be nullptr to query count only).
@@ -356,6 +430,49 @@ struct llama_dynaexq_manager {
 
     void record_routing(int32_t layer, const int32_t * expert_ids, int32_t n_ids) {
         llama_dynaexq_record_routing(this, layer, expert_ids, n_ids);
+    }
+
+    int32_t prefetch_lookahead(int32_t next_layer, const int32_t * expert_ids, int32_t n_ids) {
+        return llama_dynaexq_prefetch_lookahead(this, next_layer, expert_ids, n_ids);
+    }
+
+    uint64_t lookahead_enqueued_count() const {
+        return llama_dynaexq_lookahead_enqueued_count(this);
+    }
+
+    uint64_t lookahead_promotions_count() const {
+        return llama_dynaexq_lookahead_promotions_count(this);
+    }
+
+    int32_t record_layer_routing(int32_t layer, const int32_t * expert_ids, int32_t n_ids) {
+        return llama_dynaexq_record_layer_routing(this, layer, expert_ids, n_ids);
+    }
+
+    int32_t predict_next_layer(
+            int32_t layer,
+            const int32_t * expert_ids,
+            int32_t n_ids,
+            int32_t * out_next_experts,
+            int32_t max_out) const {
+        return llama_dynaexq_predict_next_layer(this, layer, expert_ids, n_ids, out_next_experts, max_out);
+    }
+
+    int32_t prefetch_speculative(
+            int32_t start_layer,
+            int32_t n_layers,
+            const int32_t * draft_expert_ids,
+            int32_t n_experts_per_layer,
+            int32_t n_draft_tokens) {
+        return llama_dynaexq_prefetch_speculative(
+            this, start_layer, n_layers, draft_expert_ids, n_experts_per_layer, n_draft_tokens);
+    }
+
+    uint64_t stmoe_predictions_count() const {
+        return llama_dynaexq_stmoe_predictions_count(this);
+    }
+
+    uint64_t spec_prefetch_count() const {
+        return llama_dynaexq_spec_prefetch_count(this);
     }
 
     int32_t probe_resident_slots(int32_t layer, const int32_t * expert_ids, int32_t n_ids, uint8_t * out_is_resident = nullptr) {

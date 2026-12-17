@@ -3938,7 +3938,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
-        {"--spec-type"}, "[none|auto|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|eagle3|medusa|dflash|mtp|dspark|zaya_diff]",
+        {"--spec-type"}, "[none|auto|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|eagle3|medusa|dflash|mtp|dspark|zaya_diff|pearl|peagle]",
         string_format("type of speculative decoding to use when no draft model is provided (default: %s)\n",
             common_speculative_type_to_str(params.speculative.type).c_str()),
         [](common_params & params, const std::string & value) {
@@ -3971,6 +3971,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else if (value == "zaya_diff" || value == "zaya-diff" || value == "single_forward" || value == "single-forward") {
                 // ZAYA1.5 native self-speculative diffusion + rank-R Markov draft heads (built into the main GGUF)
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_ZAYA_DIFF;
+            } else if (value == "pearl" || value == "pearl_spec" || value == "pearl-spec") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_PEARL;
+            } else if (value == "peagle" || value == "p_eagle" || value == "p-eagle") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_PEAGLE;
             } else {
                 throw std::invalid_argument("unknown speculative decoding type without draft model");
             }

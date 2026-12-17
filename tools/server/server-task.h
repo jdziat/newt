@@ -665,10 +665,181 @@ struct server_prompt_cache_state {
     }
 };
 
+// =================================================================================================
+// Unified Hybrid Radix Prefix Cache
+// =================================================================================================
+// 256-token block Radix tree storing typed state payloads (pinned-RAM recurrent/SWA checkpoints
+// captured at 512-token & turn boundaries or full slot states) with LRU + state-cost eviction
+// that deprioritizes superseded intermediate states while protecting shared repo/system prefixes.
+
+enum server_radix_state_type {
+    SERVER_RADIX_STATE_NONE           = 0,
+    SERVER_RADIX_STATE_RECURRENT_CKPT = 1, // PARTIAL_ONLY recurrent r_l/s_l + SWA tail checkpoint
+    SERVER_RADIX_STATE_FULL           = 2, // full sequence state blob
+};
+
+struct server_radix_kv_meta {
+    llama_pos          pos_min          = 0;
+    llama_pos          pos_max          = -1;
+    size_t                  kv_bytes         = 0;
+    bool                    is_turn_boundary = false;
+    int32_t                 slot_hint        = -1;
+    server_radix_state_type state_type       = SERVER_RADIX_STATE_RECURRENT_CKPT;
+};
+
+struct server_radix_match {
+    size_t                        matched_tokens = 0;
+    size_t                        ckpt_tokens    = 0;
+    const std::vector<uint8_t> *  ckpt_blob      = nullptr;
+    server_radix_kv_meta          kv_meta{};
+
+    bool has_checkpoint() const {
+        return ckpt_blob != nullptr && !ckpt_blob->empty() && ckpt_tokens > 0;
+    }
+};
+
+// Hybrid RadixGraph + SuffixReplay match result.
+// Owns a safe copy of `recurrent_blob` so callers face zero lifetime hazards across evictions.
+struct server_radix_hybrid_match {
+    bool                 found               = false;
+    size_t               ckpt_pos            = 0;
+    size_t               kv_matched_pos      = 0;
+    size_t               suffix_replay_start = 0;
+    size_t               suffix_replay_len   = 0;
+    bool                 can_suffix_replay   = false;
+    server_radix_kv_meta kv_meta{};
+    std::vector<uint8_t> recurrent_blob;
+
+    const std::vector<uint8_t> * recurrent_blob_ptr() const {
+        return recurrent_blob.empty() ? nullptr : &recurrent_blob;
+    }
+};
+
+class server_radix_prefix_cache {
+public:
+    static constexpr size_t BLOCK_SIZE    = 256;
+    static constexpr size_t CKPT_BOUNDARY = 512;
+
+    explicit server_radix_prefix_cache(size_t limit_bytes = 0);
+    ~server_radix_prefix_cache();
+
+    server_radix_prefix_cache(const server_radix_prefix_cache &) = delete;
+    server_radix_prefix_cache & operator=(const server_radix_prefix_cache &) = delete;
+    server_radix_prefix_cache(server_radix_prefix_cache &&) noexcept;
+    server_radix_prefix_cache & operator=(server_radix_prefix_cache &&) noexcept;
+
+    void set_limit_bytes(size_t limit_bytes);
+    size_t limit_bytes() const { return limit_bytes_; }
+
+    // Insert (or update) a prefix token sequence along with its checkpoint payload & KV metadata.
+    // Automatically enforces `limit_bytes_` via state-cost eviction (superseded intermediate states
+    // evicted before shared repo/system prefixes).
+    bool insert_prefix(
+        const std::vector<llama_token> & tokens,
+        std::vector<uint8_t>                  ckpt_blob,
+        const server_radix_kv_meta &          kv_meta = {});
+
+    // Walk the Radix tree along `tokens` (up to `max_tokens`) and return the deepest node `<= P`
+    // that holds a valid recurrent/full checkpoint blob (updating LRU & hit counts).
+    server_radix_match match_longest_with_checkpoint(
+        const std::vector<llama_token> & tokens,
+        size_t                                max_tokens = SIZE_MAX);
+
+    // Hybrid RadixGraph + SuffixReplay:
+    // Insert or update a prefix node with coupled KV metadata and an optional SinkState-compressed
+    // recurrent-state snapshot, respecting `limit_bytes_` and favoring turn boundaries during eviction.
+    // Passing an empty `recurrent_blob` records KV-prefix structure only.
+    // Non-empty blobs must pass strict SinkState header + CRC-32 validation (returns false otherwise).
+    // Turn-boundary status is the logical OR of `is_turn_boundary` and `kv_meta.is_turn_boundary`
+    // (either flag marks the node as a protected turn boundary).
+    bool insert_hybrid_prefix(
+        const std::vector<llama_token> & tokens,
+        const server_radix_kv_meta &          kv_meta,
+        std::vector<uint8_t>                  recurrent_blob,
+        bool                                  is_turn_boundary = false);
+
+    // Walk the Radix tree along `tokens`, tracking both the deepest KV prefix match
+    // (`kv_matched_pos`) and the deepest valid recurrent checkpoint (`ckpt_pos`) for SuffixReplay.
+    server_radix_hybrid_match match_hybrid_with_suffix_replay(
+        const std::vector<llama_token> & tokens,
+        size_t                                max_replay_tokens = CKPT_BOUNDARY);
+
+    // Policy helper deciding when the server should capture a coupled hybrid recurrent checkpoint
+    // (at natural turn boundaries and periodic token strides without blowing cache memory).
+    static bool should_snapshot_hybrid_turn(
+        size_t prev_ckpt_pos,
+        size_t cur_pos,
+        bool   is_turn_boundary,
+        size_t stride_tokens = CKPT_BOUNDARY);
+
+    // Evict lowest-value checkpoint payloads until `total_bytes() <= target_bytes`.
+    // Returns number of checkpoint payloads evicted.
+    size_t evict_to_budget(size_t target_bytes);
+
+    void   clear();
+    size_t total_bytes() const { return total_bytes_; }
+    size_t num_checkpoints() const { return num_checkpoints_; }
+    size_t num_nodes() const;
+    uint64_t evictions() const { return evictions_; }
+
+private:
+    struct node {
+        std::vector<llama_token>      block_tokens;
+        uint64_t                           block_hash   = 0;
+        size_t                             depth_tokens = 0;
+        std::vector<uint8_t>               ckpt_blob;
+        server_radix_kv_meta               kv_meta{};
+        server_radix_kv_meta               hybrid_kv_meta{};
+        bool                               has_kv_prefix        = false;
+        std::vector<uint8_t>               recurrent_state_blob;
+        uint32_t                           turn_boundary_depth  = 0;
+        uint64_t                           lru_ts    = 0;
+        uint64_t                           hit_count = 0;
+        node *                             parent    = nullptr;
+        std::vector<std::unique_ptr<node>> children;
+
+        size_t recurrent_bytes() const {
+            return recurrent_state_blob.size();
+        }
+
+        bool has_recurrent_ckpt() const {
+            return !recurrent_state_blob.empty();
+        }
+
+        size_t payload_bytes() const {
+            return ckpt_blob.size() + recurrent_state_blob.size();
+        }
+
+        bool has_any_ckpt() const {
+            return !ckpt_blob.empty() || !recurrent_state_blob.empty();
+        }
+    };
+
+    static uint64_t hash_tokens(const llama_token * data, size_t len);
+    static bool     validate_recurrent_blob(const std::vector<uint8_t> & blob);
+    static bool     has_descendant_ckpt(const node * n);
+    static uint32_t compute_turn_boundary_depth(const node * n);
+    static void     refresh_descendant_turn_depths(node * n);
+    node *          insert_path(const std::vector<llama_token> & tokens);
+    double          keep_score(const node * n) const;
+    void            collect_ckpt_nodes(node * n, std::vector<node *> & out) const;
+    void            prune_empty_ancestors(node * n);
+    size_t          count_nodes(const node * n) const;
+    size_t          evict_to_budget_internal(size_t target_bytes, const node * protected_node);
+
+    std::unique_ptr<node> root_;
+    size_t                limit_bytes_     = 0;
+    size_t                total_bytes_     = 0;
+    size_t                num_checkpoints_ = 0;
+    uint64_t              clock_           = 0;
+    uint64_t              evictions_       = 0;
+};
+
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens)
+        : limit_size(1024ull * 1024ull * (limit_size_mib < 0 ? 0 : limit_size_mib))
+        , limit_tokens(limit_tokens)
+        , radix_cache(limit_size) {
     }
 
     std::list<server_prompt_cache_state> states;
@@ -678,6 +849,9 @@ struct server_prompt_cache {
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
+
+    // Unified 256-token block Radix prefix cache for hybrid/recurrent checkpoints
+    server_radix_prefix_cache radix_cache;
 
     size_t size() const;
 

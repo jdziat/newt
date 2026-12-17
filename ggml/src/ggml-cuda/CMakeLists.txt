@@ -104,6 +104,7 @@ if (CUDAToolkit_FOUND)
         "${CMAKE_CURRENT_SOURCE_DIR}/nestquant-flute.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/dynaexq.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/monomoe.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fattn-tq-qjl.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/nvfp4-moe.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/moe-megakernel.cuh")
     list(REMOVE_DUPLICATES GGML_HEADERS_CUDA)
@@ -114,6 +115,7 @@ if (CUDAToolkit_FOUND)
         "${CMAKE_CURRENT_SOURCE_DIR}/nestquant-flute.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/dynaexq.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/monomoe.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fattn-tq-qjl.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/nvfp4-moe.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/moe-megakernel.cu")
     list(REMOVE_DUPLICATES GGML_SOURCES_CUDA)
