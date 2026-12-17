@@ -2147,6 +2147,92 @@ target_link_libraries(test-tucker-moe PRIVATE llama ggml Threads::Threads)
 add_test(NAME test-tucker-moe COMMAND $<TARGET_FILE:test-tucker-moe>)
 set_property(TEST test-tucker-moe PROPERTY LABELS main)
 
+add_executable(test-turboquant-duo-shadowkv test-turboquant-duo-shadowkv.cpp)
+target_compile_features(test-turboquant-duo-shadowkv PRIVATE cxx_std_17)
+target_include_directories(test-turboquant-duo-shadowkv PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-turboquant-duo-shadowkv PRIVATE llama ggml Threads::Threads)
+add_test(NAME test-turboquant-duo-shadowkv COMMAND $<TARGET_FILE:test-turboquant-duo-shadowkv>)
+set_property(TEST test-turboquant-duo-shadowkv PROPERTY LABELS main)
+
+add_executable(test-monomoe test-monomoe.cpp)
+target_compile_features(test-monomoe PRIVATE cxx_std_17)
+target_include_directories(test-monomoe PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+target_link_libraries(test-monomoe PRIVATE ggml Threads::Threads)
+if (NOT GGML_BACKEND_DL)
+    if (GGML_CUDA)
+        target_link_libraries(test-monomoe PRIVATE ggml-cuda)
+        target_compile_definitions(test-monomoe PRIVATE GGML_USE_CUDA)
+    elseif (GGML_HIP)
+        target_link_libraries(test-monomoe PRIVATE ggml-hip)
+        target_compile_definitions(test-monomoe PRIVATE GGML_USE_CUDA GGML_USE_HIP)
+    endif()
+endif()
+add_test(NAME test-monomoe COMMAND $<TARGET_FILE:test-monomoe>)
+set_property(TEST test-monomoe PROPERTY LABELS main)
+
+add_executable(test-moe-skip test-moe-skip.cpp)
+target_compile_features(test-moe-skip PRIVATE cxx_std_17)
+target_include_directories(test-moe-skip PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-moe-skip PRIVATE llama ggml Threads::Threads)
+if (UNIX)
+    target_link_libraries(test-moe-skip PRIVATE ${CMAKE_DL_LIBS})
+endif()
+add_test(NAME test-moe-skip COMMAND $<TARGET_FILE:test-moe-skip>)
+set_property(TEST test-moe-skip PROPERTY LABELS main)
+
+add_executable(test-nvfp4-moe-tp-overlap test-nvfp4-moe-tp-overlap.cpp)
+target_compile_features(test-nvfp4-moe-tp-overlap PRIVATE cxx_std_17)
+target_include_directories(test-nvfp4-moe-tp-overlap PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+target_link_libraries(test-nvfp4-moe-tp-overlap PRIVATE llama ggml Threads::Threads)
+if (NOT GGML_BACKEND_DL)
+    if (GGML_CUDA)
+        target_link_libraries(test-nvfp4-moe-tp-overlap PRIVATE ggml-cuda)
+        target_compile_definitions(test-nvfp4-moe-tp-overlap PRIVATE GGML_USE_CUDA)
+    elseif (GGML_HIP)
+        target_link_libraries(test-nvfp4-moe-tp-overlap PRIVATE ggml-hip)
+        target_compile_definitions(test-nvfp4-moe-tp-overlap PRIVATE GGML_USE_CUDA GGML_USE_HIP)
+    endif()
+endif()
+add_test(NAME test-nvfp4-moe-tp-overlap COMMAND $<TARGET_FILE:test-nvfp4-moe-tp-overlap>)
+set_property(TEST test-nvfp4-moe-tp-overlap PROPERTY LABELS main)
+
+add_executable(test-moe-megakernel test-moe-megakernel.cpp)
+target_compile_features(test-moe-megakernel PRIVATE cxx_std_17)
+target_include_directories(test-moe-megakernel PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
+target_link_libraries(test-moe-megakernel PRIVATE llama ggml Threads::Threads)
+if (NOT GGML_BACKEND_DL)
+    if (GGML_CUDA)
+        target_link_libraries(test-moe-megakernel PRIVATE ggml-cuda)
+        target_compile_definitions(test-moe-megakernel PRIVATE GGML_USE_CUDA)
+    elseif (GGML_HIP)
+        target_link_libraries(test-moe-megakernel PRIVATE ggml-hip)
+        target_compile_definitions(test-moe-megakernel PRIVATE GGML_USE_CUDA GGML_USE_HIP)
+    endif()
+    if (GGML_METAL)
+        target_link_libraries(test-moe-megakernel PRIVATE ggml-metal)
+        target_compile_definitions(test-moe-megakernel PRIVATE GGML_USE_METAL)
+    endif()
+endif()
+add_test(NAME test-moe-megakernel COMMAND $<TARGET_FILE:test-moe-megakernel>)
+set_property(TEST test-moe-megakernel PROPERTY LABELS main)
+
 add_executable(test-dynaexq-e2e test-dynaexq-e2e.cpp)
 target_compile_features(test-dynaexq-e2e PRIVATE cxx_std_17)
 target_include_directories(test-dynaexq-e2e PRIVATE

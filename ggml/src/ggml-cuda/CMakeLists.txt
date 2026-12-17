@@ -102,14 +102,20 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/tequila.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/nestquant-flute.cuh"
-        "${CMAKE_CURRENT_SOURCE_DIR}/dynaexq.cuh")
+        "${CMAKE_CURRENT_SOURCE_DIR}/dynaexq.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/monomoe.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/nvfp4-moe.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/moe-megakernel.cuh")
     list(REMOVE_DUPLICATES GGML_HEADERS_CUDA)
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
     list(APPEND GGML_SOURCES_CUDA
         "${CMAKE_CURRENT_SOURCE_DIR}/tequila.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/nestquant-flute.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/dynaexq.cu")
+        "${CMAKE_CURRENT_SOURCE_DIR}/dynaexq.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/monomoe.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/nvfp4-moe.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/moe-megakernel.cu")
     list(REMOVE_DUPLICATES GGML_SOURCES_CUDA)
     file(GLOB   SRCS "template-instances/fattn-tile*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
