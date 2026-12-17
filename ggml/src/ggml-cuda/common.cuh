@@ -1318,6 +1318,7 @@ struct ggml_cuda_graph {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
     size_t num_nodes = 0;
+    uint64_t moe_skip_gen = 0;
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool disable_due_to_too_many_updates = false;
@@ -1613,6 +1614,35 @@ struct ggml_backend_cuda_context {
     bool   in_graph_capture = false;
     void * q8_1_cache_buf   = nullptr;
     size_t q8_1_cache_cap   = 0;
+    void * moe_mega_scratch_buf[GGML_CUDA_MAX_STREAMS] = { nullptr };
+    size_t moe_mega_scratch_cap[GGML_CUDA_MAX_STREAMS] = { 0 };
+
+    void * get_moe_mega_scratch_buf(size_t needed_bytes, bool stream_capturing = false) {
+        if (needed_bytes == 0 || curr_stream_no < 0 || curr_stream_no >= GGML_CUDA_MAX_STREAMS) {
+            return nullptr;
+        }
+        void * & buf = moe_mega_scratch_buf[curr_stream_no];
+        size_t & cap = moe_mega_scratch_cap[curr_stream_no];
+        if (needed_bytes > cap) {
+            if (in_graph_capture || stream_capturing) {
+                return nullptr;
+            }
+            ggml_cuda_set_device(device);
+            if (buf != nullptr) {
+                CUDA_CHECK(cudaFree(buf));
+                buf = nullptr;
+                cap = 0;
+            }
+            void * ptr = nullptr;
+            if (cudaMalloc(&ptr, needed_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            buf = ptr;
+            cap = needed_bytes;
+        }
+        return buf;
+    }
 
     struct q8_1_cache_key {
         bool         valid      = false;

@@ -5,6 +5,8 @@
 #include "ggml-impl.h"
 
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -628,6 +630,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext(ggml_
     return res;
 }
 
+static bool ggml_metal_skinny_nax_enabled(void) {
+    const char * env = std::getenv("LLAMA_METAL_SKINNY_NAX_DISABLE");
+    return !(env != nullptr && env[0] != '\0' &&
+             std::strcmp(env, "0") != 0 &&
+             std::strcmp(env, "false") != 0 &&
+             std::strcmp(env, "off") != 0);
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];
@@ -635,33 +645,42 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
 
-    const bool use_tensor = ggml_metal_library_has_tensor(lib) && op->ne[1] >= 48;
+    const bool has_tensor        = ggml_metal_library_has_tensor(lib);
+    const bool use_skinny_tensor = has_tensor && ggml_metal_skinny_nax_enabled() && op->ne[1] >= 12 && op->ne[1] < 48;
+    const bool use_tensor        = has_tensor && op->ne[1] >= 48;
 
     const int nr0 = 64;
-    const int nr1 = use_tensor ? 64 : 32;
-    const int nk  = use_tensor ? 64 : 32;
+    const int nr1 = use_skinny_tensor ? 16 : (use_tensor ? 64 : 32);
+    const int nk  = (use_skinny_tensor || use_tensor) ? 64 : 32;
 
     const bool bc_inp = op->src[0]->ne[0] % nk != 0;
     const bool bc_out = op->ne[0] % nr0 != 0 || op->ne[1] % nr1 != 0;
 
-    snprintf(base, 256, "kernel_mul_mm%s_%s_%s", use_tensor ? "_tensor" : "", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
-    snprintf(name, 256, "%s_bci=%d_bco=%d", base, bc_inp, bc_out);
+    if (use_skinny_tensor) {
+        snprintf(base, 256, "kernel_mul_mm_tensor_skinny_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+        snprintf(name, 256, "%s_bci=%d", base, bc_inp);
+    } else {
+        snprintf(base, 256, "kernel_mul_mm%s_%s_%s", use_tensor ? "_tensor" : "", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+        snprintf(name, 256, "%s_bci=%d_bco=%d", base, bc_inp, bc_out);
+    }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
         ggml_metal_cv_set_bool(cv, bc_inp, FC_MUL_MM + 0);
-        ggml_metal_cv_set_bool(cv, bc_out, FC_MUL_MM + 1);
+        if (!use_skinny_tensor) {
+            ggml_metal_cv_set_bool(cv, bc_out, FC_MUL_MM + 1);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
         ggml_metal_cv_free(cv);
     }
 
-    res.nr0 = nr0;
-    res.nr1 = nr1;
-    res.smem = use_tensor ? 16384 : (bc_out ? 8192 : 4096 + 2048);
+    res.nr0  = nr0;
+    res.nr1  = nr1;
+    res.smem = use_skinny_tensor ? 10240 : (use_tensor ? 16384 : (bc_out ? 8192 : 4096 + 2048));
 
     return res;
 }
@@ -945,15 +964,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
 
-    const bool use_tensor = ggml_metal_library_has_tensor(lib) && op->src[2]->ne[1] >= 64;
+    const bool has_tensor        = ggml_metal_library_has_tensor(lib);
+    const bool use_skinny_tensor = has_tensor && ggml_metal_skinny_nax_enabled() && op->src[2]->ne[1] >= 12 && op->src[2]->ne[1] < 64;
+    const bool use_tensor        = has_tensor && op->src[2]->ne[1] >= 64;
 
     const int nr0 = 64;
-    const int nr1 = use_tensor ? 64 : 32;
-    const int nk  = use_tensor ? 64 : 32;
+    const int nr1 = use_skinny_tensor ? 16 : (use_tensor ? 64 : 32);
+    const int nk  = (use_skinny_tensor || use_tensor) ? 64 : 32;
 
     const bool bc_inp = op->src[0]->ne[0] % nk != 0;
 
-    snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s", use_tensor ? "_tensor" : "", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    if (use_skinny_tensor) {
+        snprintf(base, 256, "kernel_mul_mm_id_tensor_skinny_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    } else {
+        snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s", use_tensor ? "_tensor" : "", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    }
     snprintf(name, 256, "%s_bci=%d", base, bc_inp);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -969,7 +994,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     res.nr0  = nr0;
     res.nr1  = nr1;
-    res.smem = use_tensor ? 16384 : 8192;
+    res.smem = use_skinny_tensor ? 10240 : (use_tensor ? 16384 : 8192);
 
     return res;
 }

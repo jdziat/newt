@@ -750,6 +750,31 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
                 i = ne_idx[3];
                 custom_packed = true;
             }
+        } else if (node.op() == GGML_OP_MUL_MAT_ID) {
+            // Pack MonoMoE Gate + Up + SwiGLU (3 ops) or Down + DSV4_MOE_WSUM (2 ops)
+            int ne_idx[4];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 3; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            if (ne_cnt >= 3 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_MUL_MAT_ID &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_GLU) {
+                for (int k = i + 1; k <= ne_idx[2]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[2];
+                custom_packed = true;
+            } else if (ne_cnt >= 2 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_DSV4_MOE_WSUM) {
+                for (int k = i + 1; k <= ne_idx[1]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[1];
+                custom_packed = true;
+            }
         } else if (node.op() == GGML_OP_UNARY && ggml_get_unary_op(node.node) == GGML_UNARY_OP_SIGMOID) {
             // Pack Sigmoid + [Bias] + Argsort + GetRows + SumRows + Clamp + Div + [Scale] (Inkling2 / DeepSeek MoE router)
             int ne_idx[9];

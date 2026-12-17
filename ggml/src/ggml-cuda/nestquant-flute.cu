@@ -6527,6 +6527,859 @@ static __global__ void nqf_qtip_mul_mat_id_r2_wmma_gfx12_kernel(
     NO_DEVICE_CODE;
 #endif
 }
+
+// RDNA3/3.5 (gfx1100/gfx1151) + RDNA4 (gfx1200/gfx1201) FP16-WMMA QTIP R4 grouped prefill kernel
+// (L == 10, R == 4, group_size in {64, 128, 192, 256}, d_in % 64 == 0).
+// Targets ZAYA1.5 v9.5 QTIP 4b & Qwen4 QTIP 4b with zero host sync and zero VRAM dequantization.
+template <int SE_KIND>
+static __global__ void nqf_qtip_mul_mat_id_r4_wmma_rdna_kernel(
+        const char *    __restrict__ packed_bits,
+        const char *    __restrict__ scales,
+        const char *    __restrict__ init_states,
+        const float *   __restrict__ codebook,
+        const char *    __restrict__ x,
+        char *          __restrict__ dst,
+        int64_t                      d_in,
+        int64_t                      d_out,
+        int64_t                      n_x,
+        int32_t                      group_size,
+        size_t                       p_nb1,
+        size_t                       p_nb2,
+        size_t                       s_nb1,
+        size_t                       s_nb2,
+        size_t                       is_nb1,
+        size_t                       is_nb2,
+        size_t                       x_nb1,
+        size_t                       x_nb2,
+        size_t                       dst_nb1,
+        size_t                       dst_nb2,
+        const int32_t * __restrict__ offsets,
+        const int32_t * __restrict__ sorted_s,
+        const int32_t * __restrict__ sorted_t,
+        const int32_t * __restrict__ invalid_count,
+        const int32_t * __restrict__ invalid_s,
+        const int32_t * __restrict__ invalid_t,
+        const int32_t * __restrict__ csr_row_ptr,
+        const int32_t * __restrict__ csr_col_idx,
+        const char    * __restrict__ csr_val,
+        bool                         csr_val_f16,
+        const char    * __restrict__ bias,
+        size_t                       bias_nb1,
+        const int32_t * __restrict__ se_ids,
+        int32_t                      n_se,
+        const char    * __restrict__ se_weights,
+        size_t                       se_nb1,
+        size_t                       se_nb2) {
+#if defined(RDNA4) || defined(RDNA3)
+#if defined(RDNA4)
+    using half_frag_t = __attribute__((ext_vector_type(8))) _Float16;
+#else
+    using half_frag_t = __attribute__((ext_vector_type(16))) _Float16;
+#endif
+    using floatx8_t   = __attribute__((ext_vector_type(8))) float;
+
+    constexpr int BLOCK_THREADS = 128; // 4 wave32 warps -> 64 output rows per block (16 rows/warp)
+    const int32_t e       = (int32_t) blockIdx.y;
+    const int     tid     = (int) threadIdx.x;
+    const int     warp_id = tid >> 5;
+    const int     lane    = tid & 31;
+    const int64_t m_block = (int64_t) blockIdx.x * 64;
+    const int64_t m_warp  = m_block + (int64_t) warp_id * 16;
+
+    if (e == 0) {
+        const int32_t n_inv = *invalid_count;
+        if (n_inv > 0 && tid < 64) {
+            const int64_t r = m_block + tid;
+            if (r < d_out) {
+                for (int32_t i = 0; i < n_inv; ++i) {
+                    float * dst_p = (float *) (dst + (size_t) invalid_s[i] * dst_nb1 + (size_t) invalid_t[i] * dst_nb2);
+                    dst_p[r] = 0.0f;
+                }
+            }
+        }
+    }
+
+    const int32_t p_start = offsets[e];
+    const int32_t p_end   = offsets[e + 1];
+    if (p_start >= p_end) {
+        return;
+    }
+
+    alignas(16) __shared__ float    s_cb[1024];       // 4 KiB (L == 10 codebook)
+    alignas(16) __shared__ uint32_t s_packed[64][32]; // 8 KiB (up to group_size=256 at R=4 -> 32 words/row)
+    alignas(16) __shared__ half     s_W[64][72];      // 9 KiB (64x64 FP16 tile, stride 72 halfs = 144B)
+    __shared__ uint16_t             s_init[64];
+    __shared__ float                s_sc[64];
+
+    const int n_local = lane & 15;
+    const int half_id = lane >> 4;
+    const int r_deq   = tid >> 1; // 0..63
+    const int half_k  = tid & 1;  // 0..1 (32 weights = 4 uint32 words per thread)
+
+    auto load_a_frag = [&](int ks) -> half_frag_t {
+        half_frag_t a;
+#if defined(RDNA4)
+        const uint4 a_u4 = *(const uint4 *) &s_W[warp_id * 16 + n_local][ks + half_id * 8];
+        memcpy(&a, &a_u4, sizeof(a));
+#else
+        const uint4 a_u4_0 = *(const uint4 *) &s_W[warp_id * 16 + n_local][ks + 0];
+        const uint4 a_u4_1 = *(const uint4 *) &s_W[warp_id * 16 + n_local][ks + 8];
+        uint4 pair_u4[2] = { a_u4_0, a_u4_1 };
+        memcpy(&a, pair_u4, sizeof(a));
+#endif
+        return a;
+    };
+
+    auto load_b_frag = [&](const float * xp, int64_t k_off) -> half_frag_t {
+#if defined(RDNA4)
+        if (xp == nullptr) {
+            return { 0, 0, 0, 0, 0, 0, 0, 0 };
+        }
+        const float4 x0 = ((const float4 *) (xp + k_off))[0];
+        const float4 x1 = ((const float4 *) (xp + k_off))[1];
+        return { (_Float16) x0.x, (_Float16) x0.y, (_Float16) x0.z, (_Float16) x0.w,
+                 (_Float16) x1.x, (_Float16) x1.y, (_Float16) x1.z, (_Float16) x1.w };
+#else
+        if (xp == nullptr) {
+            return { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        }
+        const float4 x0 = ((const float4 *) (xp + k_off))[0];
+        const float4 x1 = ((const float4 *) (xp + k_off))[1];
+        const float4 x2 = ((const float4 *) (xp + k_off))[2];
+        const float4 x3 = ((const float4 *) (xp + k_off))[3];
+        return { (_Float16) x0.x, (_Float16) x0.y, (_Float16) x0.z, (_Float16) x0.w,
+                 (_Float16) x1.x, (_Float16) x1.y, (_Float16) x1.z, (_Float16) x1.w,
+                 (_Float16) x2.x, (_Float16) x2.y, (_Float16) x2.z, (_Float16) x2.w,
+                 (_Float16) x3.x, (_Float16) x3.y, (_Float16) x3.z, (_Float16) x3.w };
+#endif
+    };
+
+    auto run_wmma = [&](const half_frag_t & a, const half_frag_t & b, floatx8_t acc) -> floatx8_t {
+#if defined(RDNA4)
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+#else
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+#endif
+    };
+
+    auto row_for_lane = [&](int l) -> int64_t {
+#if defined(RDNA4)
+        return m_warp + (int64_t) half_id * 8 + l;
+#else
+        return m_warp + (int64_t) (l * 2 + half_id);
+#endif
+    };
+
+    // Inline RDNA3/3.5/4 WMMA Q8_0 super-expert bypass.
+    if constexpr (SE_KIND == NQF_SE_Q8_0) {
+        int se_slot = -1;
+        for (int k = 0; k < n_se; ++k) {
+            if (se_ids[k] == e) {
+                se_slot = k;
+                break;
+            }
+        }
+        if (se_slot >= 0) {
+            const char * se_exp = se_weights + (size_t) se_slot * se_nb2;
+            const int64_t r_deq_glob = m_block + r_deq;
+            const block_q8_0 * se_row = (r_deq_glob < d_out)
+                ? (const block_q8_0 *) (se_exp + (size_t) r_deq_glob * se_nb1)
+                : nullptr;
+
+            for (int32_t base = p_start; base < p_end; base += 64) {
+                const int32_t mt     = (p_end - base < 64) ? (p_end - base) : 64;
+                const bool    has_n1 = (mt > 16);
+                const bool    has_n2 = (mt > 32);
+                const bool    has_n3 = (mt > 48);
+
+                int32_t       s_tok[4] = { 0, 0, 0, 0 };
+                int32_t       t_tok[4] = { 0, 0, 0, 0 };
+                const float * x_ptr[4] = { nullptr, nullptr, nullptr, nullptr };
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int32_t idx = ni * 16 + n_local;
+                    if (idx < mt) {
+                        s_tok[ni] = sorted_s[base + idx];
+                        t_tok[ni] = sorted_t[base + idx];
+                        const int64_t ix1 = (n_x == 1) ? 0 : ((int64_t) s_tok[ni] % n_x);
+                        x_ptr[ni] = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t_tok[ni] * x_nb2);
+                    }
+                }
+
+                floatx8_t acc0 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+                floatx8_t acc1 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+                floatx8_t acc2 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+                floatx8_t acc3 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+
+                for (int64_t kb = 0; kb < d_in; kb += 64) {
+                    uint4 * dst_w4 = (uint4 *) &s_W[r_deq][half_k * 32];
+                    if (se_row != nullptr) {
+                        const block_q8_0 & blk = se_row[(kb >> 5) + half_k];
+                        const float d = __half2float(blk.d);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            uint32_t qw0, qw1;
+                            memcpy(&qw0, blk.qs + j * 8 + 0, sizeof(qw0));
+                            memcpy(&qw1, blk.qs + j * 8 + 4, sizeof(qw1));
+                            half2 h2[4];
+                            h2[0] = __floats2half2_rn(d * (float) (int8_t) ( qw0        & 0xFFu), d * (float) (int8_t) ((qw0 >>  8) & 0xFFu));
+                            h2[1] = __floats2half2_rn(d * (float) (int8_t) ((qw0 >> 16) & 0xFFu), d * (float) (int8_t) ((qw0 >> 24) & 0xFFu));
+                            h2[2] = __floats2half2_rn(d * (float) (int8_t) ( qw1        & 0xFFu), d * (float) (int8_t) ((qw1 >>  8) & 0xFFu));
+                            h2[3] = __floats2half2_rn(d * (float) (int8_t) ((qw1 >> 16) & 0xFFu), d * (float) (int8_t) ((qw1 >> 24) & 0xFFu));
+                            uint4 v;
+                            memcpy(&v, h2, sizeof(v));
+                            dst_w4[j] = v;
+                        }
+                    } else {
+                        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                        dst_w4[0] = z; dst_w4[1] = z; dst_w4[2] = z; dst_w4[3] = z;
+                    }
+                    __syncthreads();
+
+#if defined(RDNA4)
+                    const int64_t g_kbase = kb + (int64_t) half_id * 8;
+#else
+                    const int64_t g_kbase = kb;
+#endif
+                    #pragma unroll
+                    for (int ks = 0; ks < 64; ks += 16) {
+                        const half_frag_t a = load_a_frag(ks);
+                        const int64_t k_off = g_kbase + ks;
+                        acc0 = run_wmma(a, load_b_frag(x_ptr[0], k_off), acc0);
+                        if (has_n1) { acc1 = run_wmma(a, load_b_frag(x_ptr[1], k_off), acc1); }
+                        if (has_n2) { acc2 = run_wmma(a, load_b_frag(x_ptr[2], k_off), acc2); }
+                        if (has_n3) { acc3 = run_wmma(a, load_b_frag(x_ptr[3], k_off), acc3); }
+                    }
+                    __syncthreads();
+                }
+
+                auto store_se = [&](int ni, const floatx8_t & res) {
+                    if (x_ptr[ni] == nullptr) {
+                        return;
+                    }
+                    float * dst_p = (float *) (dst + (size_t) s_tok[ni] * dst_nb1 + (size_t) t_tok[ni] * dst_nb2);
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        const int64_t r = row_for_lane(l);
+                        if (r < d_out) {
+                            dst_p[r] = res[l];
+                        }
+                    }
+                };
+                store_se(0, acc0);
+                if (has_n1) { store_se(1, acc1); }
+                if (has_n2) { store_se(2, acc2); }
+                if (has_n3) { store_se(3, acc3); }
+            }
+            return;
+        }
+    } else {
+        GGML_UNUSED_VARS(se_ids, n_se, se_weights, se_nb1, se_nb2);
+    }
+
+    if ((((uintptr_t) codebook) & 15) == 0) {
+        const float4 * cb4 = (const float4 *) codebook;
+        float4 *       sc4 = (float4 *) s_cb;
+        for (int i = tid; i < 256; i += BLOCK_THREADS) {
+            sc4[i] = cb4[i];
+        }
+    } else {
+        for (int i = tid; i < 1024; i += BLOCK_THREADS) {
+            s_cb[i] = codebook[i];
+        }
+    }
+    __syncthreads();
+
+    const int64_t  n_groups        = d_in / group_size;
+    const int32_t  words_per_group = group_size >> 3;      // R=4 -> 8 weights/uint32 (8..32 words/group)
+    const int32_t  n_vec4          = words_per_group >> 2; // 2 (gs=64), 4 (gs=128), 6 (gs=192), 8 (gs=256)
+    const int32_t  total_vec4      = 64 * n_vec4;
+    const char *   p_exp           = packed_bits + (size_t) e * p_nb2;
+    const char *   s_exp           = scales      + (size_t) e * s_nb2;
+    const char *   i_exp           = init_states + (size_t) e * is_nb2;
+    const float *  bias_e          = (bias != nullptr) ? (const float *) (bias + (size_t) e * bias_nb1) : nullptr;
+
+    for (int32_t base = p_start; base < p_end; base += 64) {
+        const int32_t mt     = (p_end - base < 64) ? (p_end - base) : 64;
+        const bool    has_n1 = (mt > 16);
+        const bool    has_n2 = (mt > 32);
+        const bool    has_n3 = (mt > 48);
+
+        int32_t       s_tok[4] = { 0, 0, 0, 0 };
+        int32_t       t_tok[4] = { 0, 0, 0, 0 };
+        const float * x_ptr[4] = { nullptr, nullptr, nullptr, nullptr };
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int32_t idx = ni * 16 + n_local;
+            if (idx < mt) {
+                s_tok[ni] = sorted_s[base + idx];
+                t_tok[ni] = sorted_t[base + idx];
+                const int64_t ix1 = (n_x == 1) ? 0 : ((int64_t) s_tok[ni] % n_x);
+                x_ptr[ni] = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t_tok[ni] * x_nb2);
+            }
+        }
+
+        floatx8_t acc0 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        floatx8_t acc1 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        floatx8_t acc2 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        floatx8_t acc3 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const size_t g_byte_off = (size_t) g * (size_t) words_per_group * sizeof(uint32_t);
+            for (int idx = tid; idx < total_vec4; idx += BLOCK_THREADS) {
+                const int     r_loc  = idx / n_vec4;
+                const int     v4     = idx - r_loc * n_vec4;
+                const int64_t r_glob = m_block + r_loc;
+                if (r_glob < d_out) {
+                    const uint4 * src4 = (const uint4 *) (p_exp + (size_t) r_glob * p_nb1 + g_byte_off);
+                    ((uint4 *) s_packed[r_loc])[v4] = src4[v4];
+                } else {
+                    ((uint4 *) s_packed[r_loc])[v4] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            if (tid < 64) {
+                const int64_t r_glob = m_block + tid;
+                if (r_glob < d_out) {
+                    s_init[tid] = ((const uint16_t *) (i_exp + (size_t) r_glob * is_nb1))[g];
+                    s_sc[tid]   = __half2float(((const half *) (s_exp + (size_t) r_glob * s_nb1))[g]);
+                } else {
+                    s_init[tid] = 0u;
+                    s_sc[tid]   = 0.0f;
+                }
+            }
+            __syncthreads();
+
+            const float sc_deq = s_sc[r_deq];
+            for (int32_t w_base = 0; w_base < words_per_group; w_base += 8) {
+                // Cooperative K-parallel dequant of 64 rows x 64 weights (4 uint32 words = 32 weights per thread).
+                const int32_t w_off = w_base + half_k * 4;
+                uint32_t st = (w_off == 0)
+                    ? (((uint32_t) s_init[r_deq]) & 1023u)
+                    : nqf_qtip_r4_state_from_prev_word(s_packed[r_deq][w_off - 1], 1023u);
+                uint4 * dst_w4 = (uint4 *) &s_W[r_deq][half_k * 32];
+
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    uint32_t word = s_packed[r_deq][w_off + wi];
+                    half2    h2[4];
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const uint32_t st0 = ((st  << 4) | (word & 0xFu)) & 1023u; word >>= 4;
+                        const uint32_t st1 = ((st0 << 4) | (word & 0xFu)) & 1023u; word >>= 4;
+                        st = st1;
+                        h2[p] = __floats2half2_rn(sc_deq * s_cb[st0], sc_deq * s_cb[st1]);
+                    }
+                    uint4 v0;
+                    memcpy(&v0, &h2[0], sizeof(v0));
+                    dst_w4[wi] = v0;
+                }
+                __syncthreads();
+
+#if defined(RDNA4)
+                const int64_t g_kbase = g * (int64_t) group_size + (int64_t) w_base * 8 + (int64_t) half_id * 8;
+#else
+                const int64_t g_kbase = g * (int64_t) group_size + (int64_t) w_base * 8;
+#endif
+                #pragma unroll
+                for (int ks = 0; ks < 64; ks += 16) {
+                    const half_frag_t a = load_a_frag(ks);
+                    const int64_t k_off = g_kbase + ks;
+                    acc0 = run_wmma(a, load_b_frag(x_ptr[0], k_off), acc0);
+                    if (has_n1) { acc1 = run_wmma(a, load_b_frag(x_ptr[1], k_off), acc1); }
+                    if (has_n2) { acc2 = run_wmma(a, load_b_frag(x_ptr[2], k_off), acc2); }
+                    if (has_n3) { acc3 = run_wmma(a, load_b_frag(x_ptr[3], k_off), acc3); }
+                }
+                __syncthreads();
+            }
+        }
+
+        auto store_tile = [&](int ni, const floatx8_t & res) {
+            const float * xp = x_ptr[ni];
+            if (xp == nullptr) {
+                return;
+            }
+            float * dst_p = (float *) (dst + (size_t) s_tok[ni] * dst_nb1 + (size_t) t_tok[ni] * dst_nb2);
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int64_t r = row_for_lane(l);
+                if (r < d_out) {
+                    float v = res[l];
+                    if (csr_row_ptr != nullptr) {
+                        const int64_t gr = (int64_t) e * d_out + r;
+                        const int32_t p0 = csr_row_ptr[gr];
+                        const int32_t p1 = csr_row_ptr[gr + 1];
+                        for (int32_t p = p0; p < p1; ++p) {
+                            const int32_t c  = csr_col_idx[p];
+                            const float   cv = csr_val_f16
+                                ? __half2float(((const half *) csr_val)[p])
+                                : ((const float *) csr_val)[p];
+                            v = fmaf(cv, xp[c], v);
+                        }
+                    }
+                    if (bias_e != nullptr) {
+                        v += bias_e[r];
+                    }
+                    dst_p[r] = v;
+                }
+            }
+        };
+
+        store_tile(0, acc0);
+        if (has_n1) { store_tile(1, acc1); }
+        if (has_n2) { store_tile(2, acc2); }
+        if (has_n3) { store_tile(3, acc3); }
+    }
+#else
+    GGML_UNUSED_VARS(packed_bits, scales, init_states, codebook, x, dst,
+                     d_in, d_out, n_x, group_size, p_nb1, p_nb2, s_nb1, s_nb2, is_nb1, is_nb2,
+                     x_nb1, x_nb2, dst_nb1, dst_nb2, offsets, sorted_s, sorted_t,
+                     invalid_count, invalid_s, invalid_t, csr_row_ptr, csr_col_idx, csr_val,
+                     csr_val_f16, bias, bias_nb1, se_ids, n_se, se_weights, se_nb1, se_nb2);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// RDNA3/3.5 (gfx1100/gfx1151) + RDNA4 (gfx1200/gfx1201) FP16-WMMA FLUTE 4-bit grouped prefill kernel
+// (bits == 4, group_size in {64, 128}, d_in % 64 == 0).
+// Supports fused SVDQuant L1 @ Z, CSR sparse outliers, bias, and inline Q8_0 super-expert bypass
+// with zero host sync and zero VRAM dequantization.
+template <int SE_KIND>
+static __global__ void nqf_flute4b_mul_mat_id_wmma_rdna_kernel(
+        const char *    __restrict__ packed,
+        const char *    __restrict__ scales,
+        const float *   __restrict__ vec_lut,
+        const char *    __restrict__ x,
+        const float *   __restrict__ Z,
+        const char *    __restrict__ l1,
+        char *          __restrict__ dst,
+        int64_t                      d_in,
+        int64_t                      d_out,
+        int64_t                      n_used,
+        int64_t                      n_x,
+        int32_t                      group_size,
+        int32_t                      rank,
+        size_t                       p_nb1,
+        size_t                       p_nb2,
+        size_t                       s_nb1,
+        size_t                       s_nb2,
+        size_t                       x_nb1,
+        size_t                       x_nb2,
+        size_t                       l1_nb1,
+        size_t                       l1_nb2,
+        size_t                       dst_nb1,
+        size_t                       dst_nb2,
+        const int32_t * __restrict__ offsets,
+        const int32_t * __restrict__ sorted_s,
+        const int32_t * __restrict__ sorted_t,
+        const int32_t * __restrict__ invalid_count,
+        const int32_t * __restrict__ invalid_s,
+        const int32_t * __restrict__ invalid_t,
+        const int32_t * __restrict__ csr_row_ptr,
+        const int32_t * __restrict__ csr_col_idx,
+        const char    * __restrict__ csr_val,
+        bool                         csr_val_f16,
+        const char    * __restrict__ bias,
+        size_t                       bias_nb1,
+        const int32_t * __restrict__ se_ids,
+        int32_t                      n_se,
+        const char    * __restrict__ se_weights,
+        size_t                       se_nb1,
+        size_t                       se_nb2,
+        const char    * __restrict__ add_ext,
+        size_t                       add_ext_nb1,
+        size_t                       add_ext_nb2) {
+#if defined(RDNA4) || defined(RDNA3)
+#if defined(RDNA4)
+    using half_frag_t = __attribute__((ext_vector_type(8))) _Float16;
+#else
+    using half_frag_t = __attribute__((ext_vector_type(16))) _Float16;
+#endif
+    using floatx8_t   = __attribute__((ext_vector_type(8))) float;
+
+    constexpr int BLOCK_THREADS = 128; // 4 wave32 warps -> 64 output rows per block (16 rows/warp)
+    const int32_t e       = (int32_t) blockIdx.y;
+    const int     tid     = (int) threadIdx.x;
+    const int     warp_id = tid >> 5;
+    const int     lane    = tid & 31;
+    const int64_t m_block = (int64_t) blockIdx.x * 64;
+    const int64_t m_warp  = m_block + (int64_t) warp_id * 16;
+
+    if (e == 0) {
+        const int32_t n_inv = *invalid_count;
+        if (n_inv > 0 && tid < 64) {
+            const int64_t r = m_block + tid;
+            if (r < d_out) {
+                for (int32_t i = 0; i < n_inv; ++i) {
+                    const int32_t is_i = invalid_s[i];
+                    const int32_t it_i = invalid_t[i];
+                    float * dst_p = (float *) (dst + (size_t) is_i * dst_nb1 + (size_t) it_i * dst_nb2);
+                    const float ae = add_ext
+                        ? ((const float *) (add_ext + (size_t) is_i * add_ext_nb1 + (size_t) it_i * add_ext_nb2))[r]
+                        : 0.0f;
+                    dst_p[r] = ae;
+                }
+            }
+        }
+    }
+
+    const int32_t p_start = offsets[e];
+    const int32_t p_end   = offsets[e + 1];
+    if (p_start >= p_end) {
+        return;
+    }
+
+    alignas(16) __shared__ float2   s_lut2[256];      // 2 KiB (256 byte-codes -> 2 FP32 weights each)
+    alignas(16) __shared__ uint32_t s_packed[64][16]; // 4 KiB (up to group_size=128 at 4-bit -> 16 words/row)
+    alignas(16) __shared__ half     s_W[64][72];      // 9 KiB (64x64 FP16 tile, stride 72 halfs = 144B)
+    __shared__ float                s_sc[64];
+
+    const int n_local = lane & 15;
+    const int half_id = lane >> 4;
+    const int r_deq   = tid >> 1; // 0..63
+    const int half_k  = tid & 1;  // 0..1 (32 weights = 4 uint32 words per thread)
+
+    auto load_a_frag = [&](int ks) -> half_frag_t {
+        half_frag_t a;
+#if defined(RDNA4)
+        const uint4 a_u4 = *(const uint4 *) &s_W[warp_id * 16 + n_local][ks + half_id * 8];
+        memcpy(&a, &a_u4, sizeof(a));
+#else
+        const uint4 a_u4_0 = *(const uint4 *) &s_W[warp_id * 16 + n_local][ks + 0];
+        const uint4 a_u4_1 = *(const uint4 *) &s_W[warp_id * 16 + n_local][ks + 8];
+        uint4 pair_u4[2] = { a_u4_0, a_u4_1 };
+        memcpy(&a, pair_u4, sizeof(a));
+#endif
+        return a;
+    };
+
+    auto load_b_frag = [&](const float * xp, int64_t k_off) -> half_frag_t {
+#if defined(RDNA4)
+        if (xp == nullptr) {
+            return { 0, 0, 0, 0, 0, 0, 0, 0 };
+        }
+        const float4 x0 = ((const float4 *) (xp + k_off))[0];
+        const float4 x1 = ((const float4 *) (xp + k_off))[1];
+        return { (_Float16) x0.x, (_Float16) x0.y, (_Float16) x0.z, (_Float16) x0.w,
+                 (_Float16) x1.x, (_Float16) x1.y, (_Float16) x1.z, (_Float16) x1.w };
+#else
+        if (xp == nullptr) {
+            return { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        }
+        const float4 x0 = ((const float4 *) (xp + k_off))[0];
+        const float4 x1 = ((const float4 *) (xp + k_off))[1];
+        const float4 x2 = ((const float4 *) (xp + k_off))[2];
+        const float4 x3 = ((const float4 *) (xp + k_off))[3];
+        return { (_Float16) x0.x, (_Float16) x0.y, (_Float16) x0.z, (_Float16) x0.w,
+                 (_Float16) x1.x, (_Float16) x1.y, (_Float16) x1.z, (_Float16) x1.w,
+                 (_Float16) x2.x, (_Float16) x2.y, (_Float16) x2.z, (_Float16) x2.w,
+                 (_Float16) x3.x, (_Float16) x3.y, (_Float16) x3.z, (_Float16) x3.w };
+#endif
+    };
+
+    auto run_wmma = [&](const half_frag_t & a, const half_frag_t & b, floatx8_t acc) -> floatx8_t {
+#if defined(RDNA4)
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+#else
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+#endif
+    };
+
+    auto row_for_lane = [&](int l) -> int64_t {
+#if defined(RDNA4)
+        return m_warp + (int64_t) half_id * 8 + l;
+#else
+        return m_warp + (int64_t) (l * 2 + half_id);
+#endif
+    };
+
+    // Inline RDNA3/3.5/4 WMMA Q8_0 super-expert bypass.
+    if constexpr (SE_KIND == NQF_SE_Q8_0) {
+        int se_slot = -1;
+        for (int k = 0; k < n_se; ++k) {
+            if (se_ids[k] == e) {
+                se_slot = k;
+                break;
+            }
+        }
+        if (se_slot >= 0) {
+            const char * se_exp = se_weights + (size_t) se_slot * se_nb2;
+            const int64_t r_deq_glob = m_block + r_deq;
+            const block_q8_0 * se_row = (r_deq_glob < d_out)
+                ? (const block_q8_0 *) (se_exp + (size_t) r_deq_glob * se_nb1)
+                : nullptr;
+
+            for (int32_t base = p_start; base < p_end; base += 64) {
+                const int32_t mt     = (p_end - base < 64) ? (p_end - base) : 64;
+                const bool    has_n1 = (mt > 16);
+                const bool    has_n2 = (mt > 32);
+                const bool    has_n3 = (mt > 48);
+
+                int32_t       s_tok[4] = { 0, 0, 0, 0 };
+                int32_t       t_tok[4] = { 0, 0, 0, 0 };
+                const float * x_ptr[4] = { nullptr, nullptr, nullptr, nullptr };
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int32_t idx = ni * 16 + n_local;
+                    if (idx < mt) {
+                        s_tok[ni] = sorted_s[base + idx];
+                        t_tok[ni] = sorted_t[base + idx];
+                        const int64_t ix1 = (n_x == 1) ? 0 : ((int64_t) s_tok[ni] % n_x);
+                        x_ptr[ni] = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t_tok[ni] * x_nb2);
+                    }
+                }
+
+                floatx8_t acc0 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+                floatx8_t acc1 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+                floatx8_t acc2 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+                floatx8_t acc3 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+
+                for (int64_t kb = 0; kb < d_in; kb += 64) {
+                    uint4 * dst_w4 = (uint4 *) &s_W[r_deq][half_k * 32];
+                    if (se_row != nullptr) {
+                        const block_q8_0 & blk = se_row[(kb >> 5) + half_k];
+                        const float d = __half2float(blk.d);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            uint32_t qw0, qw1;
+                            memcpy(&qw0, blk.qs + j * 8 + 0, sizeof(qw0));
+                            memcpy(&qw1, blk.qs + j * 8 + 4, sizeof(qw1));
+                            half2 h2[4];
+                            h2[0] = __floats2half2_rn(d * (float) (int8_t) ( qw0        & 0xFFu), d * (float) (int8_t) ((qw0 >>  8) & 0xFFu));
+                            h2[1] = __floats2half2_rn(d * (float) (int8_t) ((qw0 >> 16) & 0xFFu), d * (float) (int8_t) ((qw0 >> 24) & 0xFFu));
+                            h2[2] = __floats2half2_rn(d * (float) (int8_t) ( qw1        & 0xFFu), d * (float) (int8_t) ((qw1 >>  8) & 0xFFu));
+                            h2[3] = __floats2half2_rn(d * (float) (int8_t) ((qw1 >> 16) & 0xFFu), d * (float) (int8_t) ((qw1 >> 24) & 0xFFu));
+                            uint4 v;
+                            memcpy(&v, h2, sizeof(v));
+                            dst_w4[j] = v;
+                        }
+                    } else {
+                        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                        dst_w4[0] = z; dst_w4[1] = z; dst_w4[2] = z; dst_w4[3] = z;
+                    }
+                    __syncthreads();
+
+#if defined(RDNA4)
+                    const int64_t g_kbase = kb + (int64_t) half_id * 8;
+#else
+                    const int64_t g_kbase = kb;
+#endif
+                    #pragma unroll
+                    for (int ks = 0; ks < 64; ks += 16) {
+                        const half_frag_t a = load_a_frag(ks);
+                        const int64_t k_off = g_kbase + ks;
+                        acc0 = run_wmma(a, load_b_frag(x_ptr[0], k_off), acc0);
+                        if (has_n1) { acc1 = run_wmma(a, load_b_frag(x_ptr[1], k_off), acc1); }
+                        if (has_n2) { acc2 = run_wmma(a, load_b_frag(x_ptr[2], k_off), acc2); }
+                        if (has_n3) { acc3 = run_wmma(a, load_b_frag(x_ptr[3], k_off), acc3); }
+                    }
+                    __syncthreads();
+                }
+
+                auto store_se = [&](int ni, const floatx8_t & res) {
+                    if (x_ptr[ni] == nullptr) {
+                        return;
+                    }
+                    float * dst_p = (float *) (dst + (size_t) s_tok[ni] * dst_nb1 + (size_t) t_tok[ni] * dst_nb2);
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        const int64_t r = row_for_lane(l);
+                        if (r < d_out) {
+                            dst_p[r] = res[l];
+                        }
+                    }
+                };
+                store_se(0, acc0);
+                if (has_n1) { store_se(1, acc1); }
+                if (has_n2) { store_se(2, acc2); }
+                if (has_n3) { store_se(3, acc3); }
+            }
+            return;
+        }
+    } else {
+        GGML_UNUSED_VARS(se_ids, n_se, se_weights, se_nb1, se_nb2);
+    }
+
+    if ((((uintptr_t) vec_lut) & 15) == 0) {
+        const float4 * lut4 = (const float4 *) vec_lut;
+        float4 *       sl4  = (float4 *) s_lut2;
+        sl4[tid] = lut4[tid]; // 128 threads x float4 = 512 floats = 256 float2
+    } else {
+        float * sl_raw = (float *) s_lut2;
+        for (int i = tid; i < 512; i += BLOCK_THREADS) {
+            sl_raw[i] = vec_lut[i];
+        }
+    }
+    __syncthreads();
+
+    const int64_t  n_groups        = d_in / group_size;
+    const int32_t  words_per_group = group_size >> 3;      // 4-bit -> 8 weights/uint32 (8 for gs=64, 16 for gs=128)
+    const int32_t  n_vec4          = words_per_group >> 2; // 2 (gs=64) or 4 (gs=128)
+    const int32_t  total_vec4      = 64 * n_vec4;
+    const char *   p_exp           = packed + (size_t) e * p_nb2;
+    const char *   s_exp           = scales + (size_t) e * s_nb2;
+    const float *  bias_e          = (bias != nullptr) ? (const float *) (bias + (size_t) e * bias_nb1) : nullptr;
+    const bool     has_svdq        = (Z != nullptr && l1 != nullptr && rank > 0);
+
+    for (int32_t base = p_start; base < p_end; base += 64) {
+        const int32_t mt     = (p_end - base < 64) ? (p_end - base) : 64;
+        const bool    has_n1 = (mt > 16);
+        const bool    has_n2 = (mt > 32);
+        const bool    has_n3 = (mt > 48);
+
+        int32_t       s_tok[4] = { 0, 0, 0, 0 };
+        int32_t       t_tok[4] = { 0, 0, 0, 0 };
+        const float * x_ptr[4] = { nullptr, nullptr, nullptr, nullptr };
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int32_t idx = ni * 16 + n_local;
+            if (idx < mt) {
+                s_tok[ni] = sorted_s[base + idx];
+                t_tok[ni] = sorted_t[base + idx];
+                const int64_t ix1 = (n_x == 1) ? 0 : ((int64_t) s_tok[ni] % n_x);
+                x_ptr[ni] = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t_tok[ni] * x_nb2);
+            }
+        }
+
+        floatx8_t acc0 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        floatx8_t acc1 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        floatx8_t acc2 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        floatx8_t acc3 = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const size_t g_byte_off = (size_t) g * (size_t) words_per_group * sizeof(uint32_t);
+            for (int idx = tid; idx < total_vec4; idx += BLOCK_THREADS) {
+                const int     r_loc  = idx / n_vec4;
+                const int     v4     = idx - r_loc * n_vec4;
+                const int64_t r_glob = m_block + r_loc;
+                if (r_glob < d_out) {
+                    const uint4 * src4 = (const uint4 *) (p_exp + (size_t) r_glob * p_nb1 + g_byte_off);
+                    ((uint4 *) s_packed[r_loc])[v4] = src4[v4];
+                } else {
+                    ((uint4 *) s_packed[r_loc])[v4] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            if (tid < 64) {
+                const int64_t r_glob = m_block + tid;
+                if (r_glob < d_out) {
+                    s_sc[tid] = __half2float(((const half *) (s_exp + (size_t) r_glob * s_nb1))[g]);
+                } else {
+                    s_sc[tid] = 0.0f;
+                }
+            }
+            __syncthreads();
+
+            const float sc_deq = s_sc[r_deq];
+            for (int32_t w_base = 0; w_base < words_per_group; w_base += 8) {
+                // Cooperative K-parallel FLUTE 4-bit LUT dequant of 64x64 tile (4 words = 32 weights/thread).
+                const int32_t w_off = w_base + half_k * 4;
+                uint4 * dst_w4 = (uint4 *) &s_W[r_deq][half_k * 32];
+
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const uint32_t word = s_packed[r_deq][w_off + wi];
+                    const float2 f0 = s_lut2[ word        & 0xFFu];
+                    const float2 f1 = s_lut2[(word >>  8) & 0xFFu];
+                    const float2 f2 = s_lut2[(word >> 16) & 0xFFu];
+                    const float2 f3 = s_lut2[(word >> 24) & 0xFFu];
+                    half2 h2[4];
+                    h2[0] = __floats2half2_rn(sc_deq * f0.x, sc_deq * f0.y);
+                    h2[1] = __floats2half2_rn(sc_deq * f1.x, sc_deq * f1.y);
+                    h2[2] = __floats2half2_rn(sc_deq * f2.x, sc_deq * f2.y);
+                    h2[3] = __floats2half2_rn(sc_deq * f3.x, sc_deq * f3.y);
+                    uint4 v0;
+                    memcpy(&v0, &h2[0], sizeof(v0));
+                    dst_w4[wi] = v0;
+                }
+                __syncthreads();
+
+#if defined(RDNA4)
+                const int64_t g_kbase = g * (int64_t) group_size + (int64_t) w_base * 8 + (int64_t) half_id * 8;
+#else
+                const int64_t g_kbase = g * (int64_t) group_size + (int64_t) w_base * 8;
+#endif
+                #pragma unroll
+                for (int ks = 0; ks < 64; ks += 16) {
+                    const half_frag_t a = load_a_frag(ks);
+                    const int64_t k_off = g_kbase + ks;
+                    acc0 = run_wmma(a, load_b_frag(x_ptr[0], k_off), acc0);
+                    if (has_n1) { acc1 = run_wmma(a, load_b_frag(x_ptr[1], k_off), acc1); }
+                    if (has_n2) { acc2 = run_wmma(a, load_b_frag(x_ptr[2], k_off), acc2); }
+                    if (has_n3) { acc3 = run_wmma(a, load_b_frag(x_ptr[3], k_off), acc3); }
+                }
+                __syncthreads();
+            }
+        }
+
+        auto store_tile = [&](int ni, const floatx8_t & res) {
+            const float * xp = x_ptr[ni];
+            if (xp == nullptr) {
+                return;
+            }
+            float * dst_p = (float *) (dst + (size_t) s_tok[ni] * dst_nb1 + (size_t) t_tok[ni] * dst_nb2);
+            const float * ae_p = add_ext
+                ? (const float *) (add_ext + (size_t) s_tok[ni] * add_ext_nb1 + (size_t) t_tok[ni] * add_ext_nb2)
+                : nullptr;
+            const float * z_row = has_svdq
+                ? (Z + ((int64_t) t_tok[ni] * n_used + (int64_t) s_tok[ni]) * (int64_t) rank)
+                : nullptr;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int64_t r = row_for_lane(l);
+                if (r < d_out) {
+                    float v = res[l];
+                    if (has_svdq) {
+                        const half * l1_row = (const half *) (l1 + (size_t) r * l1_nb1 + (size_t) e * l1_nb2);
+                        for (int32_t j = 0; j < rank; ++j) {
+                            v = fmaf(z_row[j], __half2float(l1_row[j]), v);
+                        }
+                    }
+                    if (csr_row_ptr != nullptr) {
+                        const int64_t gr = (int64_t) e * d_out + r;
+                        const int32_t p0 = csr_row_ptr[gr];
+                        const int32_t p1 = csr_row_ptr[gr + 1];
+                        for (int32_t p = p0; p < p1; ++p) {
+                            const int32_t c  = csr_col_idx[p];
+                            const float   cv = csr_val_f16
+                                ? __half2float(((const half *) csr_val)[p])
+                                : ((const float *) csr_val)[p];
+                            v = fmaf(cv, xp[c], v);
+                        }
+                    }
+                    if (bias_e != nullptr) {
+                        v += bias_e[r];
+                    }
+                    if (ae_p != nullptr) {
+                        v += ae_p[r];
+                    }
+                    dst_p[r] = v;
+                }
+            }
+        };
+
+        store_tile(0, acc0);
+        if (has_n1) { store_tile(1, acc1); }
+        if (has_n2) { store_tile(2, acc2); }
+        if (has_n3) { store_tile(3, acc3); }
+    }
+#else
+    GGML_UNUSED_VARS(packed, scales, vec_lut, x, Z, l1, dst,
+                     d_in, d_out, n_used, n_x, group_size, rank,
+                     p_nb1, p_nb2, s_nb1, s_nb2, x_nb1, x_nb2, l1_nb1, l1_nb2,
+                     dst_nb1, dst_nb2, offsets, sorted_s, sorted_t,
+                     invalid_count, invalid_s, invalid_t, csr_row_ptr, csr_col_idx, csr_val,
+                     csr_val_f16, bias, bias_nb1, se_ids, n_se, se_weights, se_nb1, se_nb2,
+                     add_ext, add_ext_nb1, add_ext_nb2);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static inline bool nqf_rdna_wmma_disabled() {
+    const char * env = std::getenv("LLAMA_RDNA_WMMA_DISABLE");
+    return env != nullptr && env[0] != '\0' &&
+           std::strcmp(env, "0") != 0 &&
+           std::strcmp(env, "false") != 0 &&
+           std::strcmp(env, "off") != 0;
+}
 #endif // defined(GGML_USE_HIP)
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -8384,9 +9237,28 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
 
     const int    dev_cc       = ggml_cuda_info().devices[ctx.device].cc;
     const size_t smpb         = ggml_cuda_info().devices[ctx.device].smpb;
-    const bool   use_moe_gemm = (n_tok >= 8) && !ctx.in_graph_capture &&
-                                fast_fp16_hardware_available(dev_cc) &&
-                                (n_pairs >= n_expert * 2) && (n_expert <= 65535);
+    const bool   x_vec4_ok    = ((((uintptr_t) x->data) & 15) == 0) &&
+                                ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
+#if defined(GGML_USE_HIP)
+    const bool   has_amd_wmma_flute  = (GGML_CUDA_CC_IS_RDNA4(dev_cc) || GGML_CUDA_CC_IS_RDNA3(dev_cc)) &&
+                                       (ggml_cuda_info().devices[ctx.device].warp_size == 32);
+    const bool   p_vec4_ok_flute     = ((((uintptr_t) packed->data) & 15) == 0) &&
+                                       ((packed->nb[1] & 15) == 0) && ((packed->nb[2] & 15) == 0);
+    const bool   wmma_flute_shape_ok = !nqf_rdna_wmma_disabled() && has_amd_wmma_flute &&
+                                       (bits == 4) && (n_tok >= 16) && (n_expert <= 65535) &&
+                                       (group_size == 64 || group_size == 128) &&
+                                       ((d_in & 63) == 0) && ((d_in % group_size) == 0) &&
+                                       p_vec4_ok_flute && x_vec4_ok;
+    const bool   wmma_flute_se_ok    = (se_weights_ptr == nullptr) || se_is_q8_0;
+    const bool   use_wmma_flute      = wmma_flute_shape_ok && wmma_flute_se_ok;
+#else
+    const bool   use_wmma_flute      = false;
+#endif
+    const int64_t flute_gemm_min_mt  = use_wmma_flute ? 32 : 2;
+    const bool    use_moe_gemm       = (n_tok >= 8) && !ctx.in_graph_capture &&
+                                       fast_fp16_hardware_available(dev_cc) &&
+                                       (n_pairs >= n_expert * flute_gemm_min_mt) && (n_expert <= 65535) &&
+                                       !(use_wmma_flute && se_weights_ptr != nullptr);
     if (use_moe_gemm && se_weights_ptr != nullptr) {
         // Let large-batch GEMM prefill with SE fall back to separate FLUTE GEMM + MMQ/cuBLAS SE + blend.
         return false;
@@ -8394,13 +9266,12 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
 
     const size_t lut_bytes   = (size_t) (256 * (8 / bits)) * sizeof(float);
     const bool   use_sx      = (lut_bytes + (size_t) d_in * sizeof(float)) <= smpb;
-    const bool   x_vec4_ok   = ((((uintptr_t) x->data) & 15) == 0) &&
-                               ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
     const size_t se_q8_shmem = (se_weights_ptr != nullptr && se_is_q8_0 && d_in <= 4096)
         ? ((size_t) (d_in >> 2) * sizeof(int) + (size_t) (d_in / QK8_0) * sizeof(float))
         : 0;
     const size_t shmem_dec   = std::max<size_t>(lut_bytes + (use_sx ? (size_t) d_in * sizeof(float) : 0), se_q8_shmem);
-    if (!use_moe_gemm && ((!use_sx && !x_vec4_ok) || (se_weights_ptr != nullptr && !x_vec4_ok) || shmem_dec > smpb)) {
+    if (!use_moe_gemm && !use_wmma_flute &&
+        ((!use_sx && !x_vec4_ok) || (se_weights_ptr != nullptr && !x_vec4_ok) || shmem_dec > smpb)) {
         return false;
     }
 
@@ -8415,6 +9286,54 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
             d_in, n_used, n_x, n_expert, rank,
             x->nb[1], x->nb[2], l2->nb[1], l2->nb[2], ids->nb[0], ids->nb[1]);
     }
+
+#if defined(GGML_USE_HIP)
+    if (use_wmma_flute && !use_moe_gemm) {
+        const size_t n_ints = (size_t) (2 * n_expert + 2) + (size_t) (4 * n_pairs);
+        ggml_cuda_pool_alloc<int32_t> ws_alloc(ctx.pool(), n_ints);
+        int32_t *    ws              = ws_alloc.get();
+        int32_t *    d_offsets       = ws;
+        int32_t *    d_cursor        = d_offsets + (n_expert + 1);
+        int32_t *    d_invalid_count = d_cursor  + n_expert;
+        int32_t *    d_sorted_s      = d_invalid_count + 1;
+        int32_t *    d_sorted_t      = d_sorted_s + n_pairs;
+        int32_t *    d_invalid_s     = d_sorted_t + n_pairs;
+        int32_t *    d_invalid_t     = d_invalid_s + n_pairs;
+
+        nqf_qtip_group_pairs_kernel<<<1, 256, 0, stream>>>(
+            (const char *) ids->data, n_used, n_tok, n_expert,
+            ids->nb[0], ids->nb[1],
+            d_offsets, d_cursor, d_invalid_count,
+            d_sorted_s, d_sorted_t, d_invalid_s, d_invalid_t);
+
+        const dim3 grid((unsigned) ((d_out + 63) / 64), (unsigned) n_expert);
+        if (se_weights_ptr != nullptr && se_is_q8_0) {
+            nqf_flute4b_mul_mat_id_wmma_rdna_kernel<NQF_SE_Q8_0><<<grid, 128, 0, stream>>>(
+                (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+                (const char *) x->data, d_Z, l1 ? (const char *) l1->data : nullptr, (char *) dst->data,
+                d_in, d_out, n_used, n_x, group_size, rank,
+                packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2],
+                x->nb[1], x->nb[2], l1 ? l1->nb[1] : 0, l1 ? l1->nb[2] : 0, dst->nb[1], dst->nb[2],
+                d_offsets, d_sorted_s, d_sorted_t, d_invalid_count, d_invalid_s, d_invalid_t,
+                csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+                se_ids_ptr, n_se, se_weights_ptr, se_nb1, se_nb2,
+                add_ext_ptr, add_ext_nb1, add_ext_nb2);
+        } else {
+            nqf_flute4b_mul_mat_id_wmma_rdna_kernel<NQF_SE_NONE><<<grid, 128, 0, stream>>>(
+                (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+                (const char *) x->data, d_Z, l1 ? (const char *) l1->data : nullptr, (char *) dst->data,
+                d_in, d_out, n_used, n_x, group_size, rank,
+                packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2],
+                x->nb[1], x->nb[2], l1 ? l1->nb[1] : 0, l1 ? l1->nb[2] : 0, dst->nb[1], dst->nb[2],
+                d_offsets, d_sorted_s, d_sorted_t, d_invalid_count, d_invalid_s, d_invalid_t,
+                csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+                nullptr, 0, nullptr, 0, 0,
+                add_ext_ptr, add_ext_nb1, add_ext_nb2);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+#endif
 
     if (use_moe_gemm) {
         const size_t n_ints = (size_t) (2 * n_expert + 2) + (size_t) (4 * n_pairs);
@@ -9278,11 +10197,77 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
             const char * env = std::getenv("GGML_QTIP_GEMM_MIN_MT");
             return env ? std::max<int64_t>(1, std::atoll(env)) : -1;
         }();
-        const int64_t gemm_min_mt_r4 = (gemm_min_mt_env_r4 > 0) ? gemm_min_mt_env_r4 : 2;
+#if defined(GGML_USE_HIP)
+        const bool has_amd_wmma_r4  = (GGML_CUDA_CC_IS_RDNA4(dev_cc) || GGML_CUDA_CC_IS_RDNA3(dev_cc)) &&
+                                      (ggml_cuda_info().devices[ctx.device].warp_size == 32);
+        const bool p_vec4_ok_r4     = ((((uintptr_t) packed_bits->data) & 15) == 0) &&
+                                      ((packed_bits->nb[1] & 15) == 0) && ((packed_bits->nb[2] & 15) == 0);
+        const bool x_vec4_ok_wmma   = ((((uintptr_t) x->data) & 15) == 0) &&
+                                      ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
+        const bool wmma_r4_shape_ok = !nqf_rdna_wmma_disabled() && has_amd_wmma_r4 && L == 10 &&
+                                      (n_tok >= 16) && (n_expert <= 65535) &&
+                                      group_size >= 64 && group_size <= 256 && (group_size & 63) == 0 &&
+                                      (d_in & 63) == 0 && (d_in % group_size) == 0 &&
+                                      p_vec4_ok_r4 && x_vec4_ok_wmma;
+        const bool wmma_r4_se_ok    = (se_weights_ptr == nullptr) || se_is_q8_0;
+        const bool use_wmma_r4      = wmma_r4_shape_ok && wmma_r4_se_ok;
+#else
+        const bool use_wmma_r4      = false;
+#endif
+        const int64_t gemm_min_mt_r4  = (gemm_min_mt_env_r4 > 0) ? gemm_min_mt_env_r4 : (use_wmma_r4 ? 32 : 2);
         const bool    use_moe_gemm_r4 = (n_tok >= 8) && !ctx.in_graph_capture &&
                                         fast_fp16_hardware_available(dev_cc) &&
                                         (n_pairs >= n_expert * gemm_min_mt_r4) &&
-                                        (n_expert <= 65535);
+                                        (n_expert <= 65535) &&
+                                        !(use_wmma_r4 && se_weights_ptr != nullptr);
+#if defined(GGML_USE_HIP)
+        if (use_wmma_r4 && !use_moe_gemm_r4) {
+            cudaStream_t stream = ctx.stream();
+            const size_t n_ints = (size_t) (2 * n_expert + 2) + (size_t) (4 * n_pairs);
+            ggml_cuda_pool_alloc<int32_t> ws_alloc(ctx.pool(), n_ints);
+            int32_t *    ws              = ws_alloc.get();
+            int32_t *    d_offsets       = ws;
+            int32_t *    d_cursor        = d_offsets + (n_expert + 1);
+            int32_t *    d_invalid_count = d_cursor  + n_expert;
+            int32_t *    d_sorted_s      = d_invalid_count + 1;
+            int32_t *    d_sorted_t      = d_sorted_s + n_pairs;
+            int32_t *    d_invalid_s     = d_sorted_t + n_pairs;
+            int32_t *    d_invalid_t     = d_invalid_s + n_pairs;
+
+            nqf_qtip_group_pairs_kernel<<<1, 256, 0, stream>>>(
+                (const char *) ids->data, n_used, n_tok, n_expert,
+                ids->nb[0], ids->nb[1],
+                d_offsets, d_cursor, d_invalid_count,
+                d_sorted_s, d_sorted_t, d_invalid_s, d_invalid_t);
+
+            const dim3 grid((unsigned) ((d_out + 63) / 64), (unsigned) n_expert);
+            if (se_weights_ptr != nullptr && se_is_q8_0) {
+                nqf_qtip_mul_mat_id_r4_wmma_rdna_kernel<NQF_SE_Q8_0><<<grid, 128, 0, stream>>>(
+                    (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                    (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
+                    d_in, d_out, n_x, group_size,
+                    packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
+                    init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
+                    dst->nb[1], dst->nb[2],
+                    d_offsets, d_sorted_s, d_sorted_t, d_invalid_count, d_invalid_s, d_invalid_t,
+                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+                    se_ids_ptr, n_se, se_weights_ptr, se_nb1, se_nb2);
+            } else {
+                nqf_qtip_mul_mat_id_r4_wmma_rdna_kernel<NQF_SE_NONE><<<grid, 128, 0, stream>>>(
+                    (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                    (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
+                    d_in, d_out, n_x, group_size,
+                    packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
+                    init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
+                    dst->nb[1], dst->nb[2],
+                    d_offsets, d_sorted_s, d_sorted_t, d_invalid_count, d_invalid_s, d_invalid_t,
+                    csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+                    nullptr, 0, nullptr, 0, 0);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+#endif
         if (use_moe_gemm_r4) {
             if (se_weights_ptr != nullptr) {
                 // Let large-batch R==4 GEMM prefill with SE fall back to separate GEMM + MMQ/cuBLAS SE + blend.
@@ -9492,7 +10477,7 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
             const char * env = std::getenv("GGML_QTIP_WMMA_MIN_MT");
             return env ? std::max<int64_t>(1, std::atoll(env)) : 4;
         }();
-        const bool wmma_shape_ok = has_amd_wmma && L == 10 &&
+        const bool wmma_shape_ok = !nqf_rdna_wmma_disabled() && has_amd_wmma && L == 10 &&
                                    n_pairs >= n_expert * wmma_min_mt_env &&
                                    group_size >= 64 && group_size <= 256 && (group_size & 63) == 0 &&
                                    (d_in & 63) == 0 && p_vec4_ok;

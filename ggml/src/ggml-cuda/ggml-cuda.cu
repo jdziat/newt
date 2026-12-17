@@ -79,6 +79,7 @@
 #include "ggml-cuda/nestquant-flute.cuh"
 #include "ggml-cuda/dynaexq.cuh"
 #include "ggml-cuda/dsv4.cuh"
+#include "ggml-cuda/monomoe.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml.h"
 
@@ -576,6 +577,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     if (q8_1_cache_buf != nullptr) {
         cudaFree(q8_1_cache_buf);
+    }
+    for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+        if (moe_mega_scratch_buf[j] != nullptr) {
+            if (cudaSetDevice(device) == cudaSuccess) {
+                (void) cudaFree(moe_mega_scratch_buf[j]);
+            }
+            moe_mega_scratch_buf[j] = nullptr;
+            moe_mega_scratch_cap[j] = 0;
+        }
     }
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -4214,6 +4224,12 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     }
 
     // Check if the graph size has changed
+    const uint64_t cur_moe_skip_gen = ggml_cuda_moe_skip_get_generation();
+    if (graph->moe_skip_gen != cur_moe_skip_gen) {
+        graph->moe_skip_gen = cur_moe_skip_gen;
+        res = true;
+    }
+
     if (graph->props.size() != (size_t)cgraph->n_nodes) {
         res = true;
         graph->props.resize(cgraph->n_nodes);
@@ -4691,7 +4707,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         node_idx++;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+    if (node_idx < n_nodes && nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
         args.scale = true;
     }
 
@@ -10101,6 +10117,95 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                     }
 
+                    // MonoMoE Weight-Major Fused MoE Decode (Q4_K / Q8_0):
+                    // MonoMoE Down+WSUM fusion: MUL_MAT_ID(down) + DSV4_MOE_WSUM (or legacy MUL+VIEW*k+ADD*(k-1))
+                    if (node->op == GGML_OP_MUL_MAT_ID) {
+                        // Pattern 2a: Fused Down + DSV4_MOE_WSUM
+                        if (i + 1 < cgraph->n_nodes &&
+                            cgraph->nodes[i + 1]->op == GGML_OP_DSV4_MOE_WSUM) {
+                            static const ggml_op ops2[2] = {
+                                GGML_OP_MUL_MAT_ID,
+                                GGML_OP_DSV4_MOE_WSUM,
+                            };
+                            const int out2 = i + 1;
+                            if (ggml_can_fuse_subgraph(cgraph, i, 2, ops2, &out2, 1)) {
+                                const ggml_tensor * mm_dn = cgraph->nodes[i];
+                                ggml_tensor       * wsum  = cgraph->nodes[i + 1];
+                                const bool has_split =
+                                    (mm_dn->src[0] && mm_dn->src[0]->buffer && ggml_backend_buft_is_cuda_split(mm_dn->src[0]->buffer->buft)) ||
+                                    (mm_dn->src[1] && mm_dn->src[1]->buffer && ggml_backend_buft_is_cuda_split(mm_dn->src[1]->buffer->buft));
+                                if (!has_split && wsum->src[0] == mm_dn && wsum->src[1] != nullptr &&
+                                    !ggml_cuda_tensors_overlap(wsum, mm_dn->src[0]) &&
+                                    !ggml_cuda_tensors_overlap(wsum, mm_dn->src[1]) &&
+                                    !ggml_cuda_tensors_overlap(wsum, mm_dn->src[2]) &&
+                                    !ggml_cuda_tensors_overlap(wsum, wsum->src[1]) &&
+                                    ggml_cuda_op_monomoe_down_wsum(*cuda_ctx, mm_dn, wsum->src[1], wsum)) {
+                                    cuda_ctx->invalidate_q8_1_if_overlaps(wsum);
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // Pattern 2b: Fused Down + MUL(weights) + VIEW*k + ADD*(k-1) (legacy MoE weighted sum)
+                        if (i + 1 < cgraph->n_nodes &&
+                            cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                            node->ne[1] >= 2 && node->ne[1] <= 16) {
+                            const int k = (int) node->ne[1];
+                            const int total_nodes = 2 + k + (k - 1); // mm_dn + mul + k views + (k-1) adds
+                            if (i + total_nodes <= cgraph->n_nodes) {
+                                const ggml_tensor * mul = cgraph->nodes[i + 1];
+                                const ggml_tensor * w_t = (mul->src[0] == node) ? mul->src[1]
+                                                        : ((mul->src[1] == node) ? mul->src[0] : nullptr);
+                                bool chain_ok = (w_t != nullptr);
+                                ggml_op ops_leg[34]; // max 2 + 16 + 15 = 33
+                                ops_leg[0] = GGML_OP_MUL_MAT_ID;
+                                ops_leg[1] = GGML_OP_MUL;
+                                for (int u = 0; u < k && chain_ok; ++u) {
+                                    const ggml_tensor * vw = cgraph->nodes[i + 2 + u];
+                                    ops_leg[2 + u] = GGML_OP_VIEW;
+                                    if (vw->op != GGML_OP_VIEW || vw->view_src != mul ||
+                                        vw->ne[0] != node->ne[0] || vw->ne[1] != node->ne[2] ||
+                                        vw->ne[2] != 1 || vw->ne[3] != 1 ||
+                                        vw->view_offs != (size_t) u * mul->nb[1] ||
+                                        vw->nb[0] != sizeof(float) || vw->nb[1] != mul->nb[2]) {
+                                        chain_ok = false;
+                                    }
+                                }
+                                const ggml_tensor * acc_prev = chain_ok ? cgraph->nodes[i + 2] : nullptr;
+                                for (int u = 1; u < k && chain_ok; ++u) {
+                                    const ggml_tensor * add_u = cgraph->nodes[i + 2 + k + (u - 1)];
+                                    const ggml_tensor * vw_u  = cgraph->nodes[i + 2 + u];
+                                    ops_leg[2 + k + (u - 1)] = GGML_OP_ADD;
+                                    if (add_u->op != GGML_OP_ADD ||
+                                        !((add_u->src[0] == acc_prev && add_u->src[1] == vw_u) ||
+                                          (add_u->src[1] == acc_prev && add_u->src[0] == vw_u))) {
+                                        chain_ok = false;
+                                    }
+                                    acc_prev = add_u;
+                                }
+                                if (chain_ok) {
+                                    const int out_leg = i + total_nodes - 1;
+                                    ggml_tensor * dst_leg = cgraph->nodes[out_leg];
+                                    const bool has_split =
+                                        (node->src[0] && node->src[0]->buffer && ggml_backend_buft_is_cuda_split(node->src[0]->buffer->buft)) ||
+                                        (node->src[1] && node->src[1]->buffer && ggml_backend_buft_is_cuda_split(node->src[1]->buffer->buft));
+                                    if (!has_split &&
+                                        ggml_can_fuse_subgraph(cgraph, i, total_nodes, ops_leg, &out_leg, 1) &&
+                                        !ggml_cuda_tensors_overlap(dst_leg, node->src[0]) &&
+                                        !ggml_cuda_tensors_overlap(dst_leg, node->src[1]) &&
+                                        !ggml_cuda_tensors_overlap(dst_leg, node->src[2]) &&
+                                        !ggml_cuda_tensors_overlap(dst_leg, w_t) &&
+                                        ggml_cuda_op_monomoe_down_wsum(*cuda_ctx, node, w_t, dst_leg)) {
+                                        cuda_ctx->invalidate_q8_1_if_overlaps(dst_leg);
+                                        i += total_nodes - 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     bool fused_mul_mat_vec = false;
                     int fused_node_count = 0;
 
@@ -10225,6 +10330,47 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (fused_mul_mat_vec) {
                         i += fused_node_count - 1;
                         continue;
+                    }
+
+                    // MonoMoE multi-token (n_tok=2..4, e.g. MTP / speculative verify) fused Gate + Up + SwiGLU
+                    // fallback when single-token arch-tuned mmvq fusion did not trigger.
+                    if (node->op == GGML_OP_MUL_MAT_ID &&
+                        i + 2 < cgraph->n_nodes &&
+                        cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID &&
+                        cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+                        static const ggml_op ops3[3] = {
+                            GGML_OP_MUL_MAT_ID,
+                            GGML_OP_MUL_MAT_ID,
+                            GGML_OP_GLU,
+                        };
+                        const int out3 = i + 2;
+                        if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out3, 1)) {
+                            const ggml_tensor * m0  = cgraph->nodes[i];
+                            const ggml_tensor * m1  = cgraph->nodes[i + 1];
+                            ggml_tensor       * glu = cgraph->nodes[i + 2];
+                            if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                                ggml_get_op_params_i32(glu, 1) == 0 &&
+                                glu->src[1] != nullptr &&
+                                ((glu->src[0] == m0 && glu->src[1] == m1) ||
+                                 (glu->src[0] == m1 && glu->src[1] == m0))) {
+                                const ggml_tensor * gate_n = glu->src[0];
+                                const ggml_tensor * up_n   = glu->src[1];
+                                const bool has_split =
+                                    (gate_n->src[0] && gate_n->src[0]->buffer && ggml_backend_buft_is_cuda_split(gate_n->src[0]->buffer->buft)) ||
+                                    (up_n->src[0]   && up_n->src[0]->buffer   && ggml_backend_buft_is_cuda_split(up_n->src[0]->buffer->buft)) ||
+                                    (gate_n->src[1] && gate_n->src[1]->buffer && ggml_backend_buft_is_cuda_split(gate_n->src[1]->buffer->buft));
+                                if (!has_split &&
+                                    !ggml_cuda_tensors_overlap(glu, gate_n->src[0]) &&
+                                    !ggml_cuda_tensors_overlap(glu, up_n->src[0]) &&
+                                    !ggml_cuda_tensors_overlap(glu, gate_n->src[1]) &&
+                                    !ggml_cuda_tensors_overlap(glu, gate_n->src[2]) &&
+                                    ggml_cuda_op_monomoe_gate_up_swiglu(*cuda_ctx, gate_n, up_n, glu)) {
+                                    cuda_ctx->invalidate_q8_1_if_overlaps(glu);
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                        }
                     }
 
                     fused_mul_mat_vec = false;
@@ -12023,6 +12169,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_littlebit_launch_count") == 0) {
         return (void *)ggml_cuda_littlebit_launch_count;
+    }
+    if (strcmp(name, "ggml_cuda_moe_skip_set_runtime") == 0) {
+        return (void *)ggml_cuda_moe_skip_set_runtime;
+    }
+    if (strcmp(name, "ggml_cuda_moe_skip_get_generation") == 0) {
+        return (void *)ggml_cuda_moe_skip_get_generation;
+    }
+    if (strcmp(name, "ggml_cuda_moe_skip_is_active") == 0) {
+        return (void *)ggml_cuda_moe_skip_is_active;
     }
     return nullptr;
 }

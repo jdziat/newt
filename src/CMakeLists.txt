@@ -45,6 +45,16 @@ add_library(llama
             llama-dynaexq.cpp
             llama-dynaexq-gguf.h
             llama-dynaexq-gguf.cpp
+            ../include/llama-turboquant-qjl.h
+            llama-turboquant-qjl.cpp
+            ../include/llama-duo-shadowkv.h
+            llama-duo-shadowkv.cpp
+            ../include/llama-nvfp4-scalesearch.h
+            llama-nvfp4-scalesearch.cpp
+            ../include/llama-moe-skip.h
+            llama-moe-skip.cpp
+            ../include/llama-tp-overlap.h
+            llama-tp-overlap.cpp
             llama-mmap.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp

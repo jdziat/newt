@@ -72,9 +72,10 @@ static __global__ void quantize_mmq_nvfp4(const float * __restrict__ x,
     const int64_t i2 = blockIdx.z % ne2;
     const int64_t i3 = blockIdx.z / ne2;
 
-    const int64_t i01 = ids ? ids[i1] : i1;
-    const int64_t i02 = i2;
-    const int64_t i03 = i3;
+    const int32_t raw_i01 = ids ? ids[i1] : (int32_t) i1;
+    const int64_t i01     = raw_i01 >= 0 ? (int64_t) raw_i01 : 0;
+    const int64_t i02     = i2;
+    const int64_t i03     = i3;
 
     block_fp4_mmq * y = (block_fp4_mmq *) vy;
 
@@ -406,8 +407,13 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne_get_rows = ne12 * n_expert_used;
     GGML_ASSERT(ne1 == n_expert_used);
 
+    // Skipped (MoE-Skip sentinel exp_id < 0) rows are already zeroed by ggml_cuda_mmid_zero_skipped
+    // in ggml_cuda_mul_mat_id before dispatching to ggml_cuda_mul_mat_q.
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
-    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
+    // Pad ids_dst by get_mmq_x_max_host(cc) because mul_mat_q loads a full mmq_x tile of ids_dst_shared,
+    // and zero the padded tail so mul_mat_q never reads uninitialized pool memory.
+    const int64_t ids_dst_pad = get_mmq_x_max_host(cc);
+    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + ids_dst_pad);
     ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
 
     {
@@ -418,6 +424,9 @@ void ggml_cuda_mul_mat_q(
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
             ne02, ne12, n_expert_used, ne11, si1, sis1, stream);
         CUDA_CHECK(cudaGetLastError());
+        if (ids_dst_pad > 0) {
+            CUDA_CHECK(cudaMemsetAsync(ids_dst.get() + ne_get_rows, 0, (size_t) ids_dst_pad * sizeof(int32_t), stream));
+        }
     }
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * sizeof(block_q8_1)/QK8_1 +

@@ -1870,4 +1870,144 @@ typedef struct {
     int32_t rs_vec;
 } ggml_metal_kargs_zaya_wmul_res_scale;
 
+typedef struct {
+    uint64_t nbi1;
+    uint64_t nb01_g;
+    uint64_t nb02_g;
+    uint64_t nb01_u;
+    uint64_t nb02_u;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;
+    uint64_t nb2;
+    int32_t  nei0;
+    int32_t  nei1;
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne11;
+    int32_t  ne0;
+    int32_t  ne1;
+} ggml_metal_kargs_monomoe_gate_up_swiglu;
+
+typedef struct {
+    uint64_t nbi1;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb11;
+    uint64_t nb12;
+    int32_t  nei0;
+    int32_t  nei1;
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne11;
+} ggml_metal_kargs_monomoe_down_wsum;
+
+// Metal 4 Fused FlashAttention + TurboQuant-QJL (2/3-bit Lloyd-Max + 1-bit QJL) + DuoAttention
+typedef struct {
+    int32_t  head_dim;           // Power of 2 in [8, 256]
+    int32_t  n_heads_q;          // Number of query heads
+    int32_t  n_heads_kv;         // Number of KV heads (n_heads_q % n_heads_kv == 0)
+    int32_t  n_kv;               // Sequence length in packed K/V buffers
+    int32_t  k_bits;             // 2 or 3
+    int32_t  v_bits;             // 2 or 3
+    int32_t  k_with_qjl;         // 0 or 1
+    int32_t  v_with_qjl;         // 0 or 1
+    int32_t  k_stride;           // Bytes per packed K vector
+    int32_t  v_stride;           // Bytes per packed V vector
+    int32_t  layer;              // Transformer layer index (for per-head seed derivation)
+    int32_t  use_explicit_seeds; // 0: derive from (base_seed, layer, kv_head); 1: use explicit seeds below
+    int32_t  duo_has_mask;       // 0: all retrieval; 1: read duo_is_retrieval[kv_head] (1=retrieval, 0=streaming)
+    int32_t  duo_n_sink;         // Number of permanent initial sink tokens
+    int32_t  duo_n_window;       // Sliding window size for streaming heads
+    int32_t  q_pos;              // Causal query position (< 0 defaults to n_kv - 1)
+    float    scale;              // Attention logit scale (e.g. 1 / sqrt(head_dim))
+    uint32_t pad0;
+    uint64_t base_seed;
+    uint64_t k_rot_seed;
+    uint64_t k_jl_seed;
+    uint64_t v_rot_seed;
+    uint64_t v_jl_seed;
+    uint64_t q_nb1;              // Stride in bytes between query heads
+    uint64_t k_head_stride;      // Stride in bytes between KV heads in packed_k
+    uint64_t v_head_stride;      // Stride in bytes between KV heads in packed_v
+    uint64_t dst_nb1;            // Stride in bytes between output heads
+} ggml_metal_kargs_fattn_tq_qjl;
+
+// Metal 4 Single-Pass MoE-Block Megakernel (n_tok = 1 decode: Q4_K / Q8_0)
+// Fuses RMSNorm -> Router -> TopK(+MoE-Skip) -> Gate+Up+SwiGLU -> Down+WSUM + Residual
+typedef struct {
+    int32_t  d_in;
+    int32_t  n_ff;
+    int32_t  d_out;
+    int32_t  n_expert;
+    int32_t  n_used;
+    int32_t  has_norm;
+    int32_t  norm_is_f16;
+    int32_t  apply_rmsnorm;
+    int32_t  router_is_f16;
+    int32_t  has_router_bias;
+    int32_t  use_sigmoid;
+    int32_t  delayed_softmax;
+    int32_t  renormalize;
+    int32_t  min_k;
+    int32_t  has_residual;
+    int32_t  has_out_route;
+    float    rms_eps;
+    float    norm_clamp;
+    float    routed_scaling_factor;
+    float    skip_top_p;
+    float    skip_beta;
+    uint32_t pad0;
+    uint64_t nb_r1;
+    uint64_t nb_g1;
+    uint64_t nb_g2;
+    uint64_t nb_u1;
+    uint64_t nb_u2;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+} ggml_metal_kargs_moe_megakernel;
+
+#ifndef __METAL_VERSION__
+#include "ggml-backend.h"
+#include <stdbool.h>
+struct ggml_tensor;
+struct ggml_metal_device;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Host C/C++ launcher for Metal 4 Fused FA-TurboQuant-QJL + DuoAttention decode.
+GGML_BACKEND_API bool ggml_metal_fattn_tq_qjl_decode(
+        struct ggml_metal_device            * dev,
+        const ggml_metal_kargs_fattn_tq_qjl * args,
+        const struct ggml_tensor            * q,
+        const struct ggml_tensor            * k_packed,
+        const struct ggml_tensor            * v_packed,
+        const struct ggml_tensor            * duo_is_retrieval,
+        struct ggml_tensor                  * dst);
+
+// Host C/C++ launcher for Metal 4 Single-Pass MoE-Block Megakernel (Q4_K / Q8_0).
+GGML_BACKEND_API bool ggml_metal_moe_megakernel_decode(
+        struct ggml_metal_device              * dev,
+        const ggml_metal_kargs_moe_megakernel * args,
+        const struct ggml_tensor              * x,
+        const struct ggml_tensor              * w_norm,
+        const struct ggml_tensor              * w_router,
+        const struct ggml_tensor              * router_bias,
+        const struct ggml_tensor              * w_gate,
+        const struct ggml_tensor              * w_up,
+        const struct ggml_tensor              * w_down,
+        const struct ggml_tensor              * residual,
+        struct ggml_tensor                    * dst,
+        struct ggml_tensor                    * out_ids,
+        struct ggml_tensor                    * out_weights);
+
+#ifdef __cplusplus
+}
+#endif
+#endif // __METAL_VERSION__
+
 #endif // GGML_METAL_IMPL
