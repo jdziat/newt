@@ -635,6 +635,7 @@ extern "C" {
         GGML_OP_DYNAEXQ_OVERRIDE_ID,      // DynaExq post-floor hot-expert FP8/F16 override (replaces resident hot experts, keeps 1-bit floor for cold)
         GGML_OP_BITCOS_MUL_MAT,           // BITCOS zero-density ternary linear (~1.48 bpw): bitmap + compacted signs + row_nz_off + scales + optional bias, see ggml_bitcos_mul_mat
         GGML_OP_BITCOS_MUL_MAT_ID,        // BITCOS zero-density ternary expert stack (MoE), selected per (slot, token) by ids, see ggml_bitcos_mul_mat_id
+        GGML_OP_TUCKER_CONTRACT,          // 3D/4D Tucker core contraction (mode 0: direct core*z_in*u_e*scale; mode 1: mode-3 reduce all_c*u_e*scale)
 
         GGML_OP_COUNT,
     };
@@ -1192,6 +1193,19 @@ extern "C" {
             struct ggml_tensor  * ids,
             int64_t               d_in);
 
+    // Extended TQ1_58 MoE op fusing optional KBVQ channel bias (lb_bias) and inline Super-Expert bypass (se_ids/se_weights).
+    GGML_API struct ggml_tensor * ggml_tequila_mul_mat_id_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * lb_bias,
+            struct ggml_tensor  * se_ids,
+            struct ggml_tensor  * se_weights,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            int64_t               d_in);
+
     // BITCOS zero-density ternary linear (~1.48 bpw): LSB-first presence bitmap + compacted sign stream.
     //   bitmap:     I8 [(d_in + 7) / 8, d_out] (LSB-first presence bit: 1 = nonzero)
     //   signs:      I8 [max(1, (total_nz + 7) / 8)] (1D LSB-first compacted sign stream: 1 = +1, 0 = -1)
@@ -1230,6 +1244,35 @@ extern "C" {
             struct ggml_tensor  * x,
             struct ggml_tensor  * ids,
             int64_t               d_in);
+
+    // 3D/4D Tucker core contraction (direct mode, op_params[0] = 0):
+    //   core:  F16/F32/Q8_0 [r_in, r_out, r_e]
+    //   z_in:  F32          [r_in, n_x, n_tok] (n_x == 1 or n_x == n_used)
+    //   ids:   I32          [n_used, n_tok]
+    //   u_e:   optional F32/F16 [r_e, n_expert] (NULL -> direct core[:,:,e], n_expert = r_e)
+    //   scale: optional F32/F16 [n_expert]      (NULL -> 1.0)
+    //   dst:   F32          [r_out, n_used, n_tok]
+    GGML_API struct ggml_tensor * ggml_tucker_core_contract(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * core,
+            struct ggml_tensor  * z_in,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * u_e,
+            struct ggml_tensor  * scale);
+
+    // 3D/4D Tucker mode-3/4 reduction (prefill mode, op_params[0] = 1):
+    //   all_c: F32          [r_out * r_e, n_x, n_tok] (from MUL_MAT(core_2d, z_in))
+    //   u_e:   F32/F16      [r_e, n_expert]
+    //   ids:   I32          [n_used, n_tok]
+    //   scale: optional F32/F16 [n_expert] (NULL -> 1.0)
+    //   dst:   F32          [r_out, n_used, n_tok]
+    GGML_API struct ggml_tensor * ggml_tucker_mode3_reduce(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * all_c,
+            struct ggml_tensor  * u_e,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * scale,
+            int64_t               r_out);
 
     // Sparse CSR residual linear (SpQR / Apple Super Weights):
     //   y[r, t] = sum_{p = row_ptr[r] .. row_ptr[r+1]-1} val[p] * x[col_idx[p], t]
@@ -3099,11 +3142,38 @@ extern "C" {
             float                 eps,
             float                 scale);
 
+    // Same as ggml_kda_step, but only writes the final state after token T-1 (layout: [o (S_v*H*T*B) | final state (S_v*S_k*H*B)]).
+    GGML_API struct ggml_tensor * ggml_kda_step_last_state(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gk,
+            struct ggml_tensor  * beta,
+            float                 eps,
+            float                 scale);
+
     // ggml_kda_step with the forget-gate nonlinearity folded in: gk is the RAW gate projection x [S_k, H, 1, B], and the log-decay is
     //   gk_h,k = lower_bound * sigmoid(-(a_h * (x_h,k + dt_h,k)))        (GLM-5.3: ssm_a = -exp(A_log), lower_bound = -5)
     //   dt [S_k * H] F32 contiguous (the dt bias), a [H] F32 contiguous (per-head A)
     // replacing the ADD, MUL, NEG, SIGMOID, SCALE chain between the f_b projection and the recurrence
     GGML_API struct ggml_tensor * ggml_kda_step_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gk_raw,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * a,
+            float                 eps,
+            float                 scale,
+            float                 lower_bound);
+
+    // Same as ggml_kda_step_gated, but only writes the final state after token T-1 (layout: [o (S_v*H*T*B) | final state (S_v*S_k*H*B)]).
+    GGML_API struct ggml_tensor * ggml_kda_step_gated_last_state(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
             struct ggml_tensor  * q,
@@ -3133,6 +3203,18 @@ extern "C" {
             struct ggml_tensor  * wq,
             struct ggml_tensor  * wk,
             struct ggml_tensor  * wv,
+            int                   n_snap);
+
+    // Single-stream variant of ggml_kda_conv for unified QKV conv (e.g., Qwen4 / Qwen3.5 GDN):
+    //   state [(d_conv-1)*d_inner, B]  F32, nb[0] == 4 (nb[1] may be strided across sequences)
+    //   x     [d_inner, T*B]           F32 contiguous
+    //   w     [d_conv, d_inner]        F32 contiguous
+    // result: flat F32, [y [d_inner, T, B] | new state [(d_conv-1)*d_inner, B] | n_snap snapshot rows]
+    GGML_API struct ggml_tensor * ggml_kda_conv_1(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w,
             int                   n_snap);
 
     // partition into non-overlapping windows with padding if needed

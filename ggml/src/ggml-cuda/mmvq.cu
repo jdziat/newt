@@ -142,28 +142,18 @@ static constexpr __host__ __device__ int calc_nwarps(int ncols_dst, mmvq_paramet
                 return 1;
         }
     } else if (table_id == MMVQ_PARAMETERS_RDNA3) {
-        // experimental gfx1151/RDNA3.5 tuning: the RDNA2 table left nwarps=1 for
-        // decode; give RDNA3 more warps per block (mirrors GENERIC).
-        switch (ncols_dst) {
-            case 1:
-            case 2:
-            case 3:
-            case 4:
-                return 4;
-            case 5:
-            case 6:
-            case 7:
-            case 8:
-                return 2;
-            default:
-                return 1;
+        // RDNA3/3.5 (gfx1151) wave32 saturates 40 CUs with 1 warp/row without __syncthreads LDS barriers;
+        // match RDNA4 tuning (nwarps=2 only for Q6_K small batch, nwarps=1 otherwise).
+        if (type == GGML_TYPE_Q6_K && ncols_dst <= 5) {
+            return 2;
         }
+        return 1;
     }
     return 1;
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int table_id) {
-    if (table_id == MMVQ_PARAMETERS_RDNA4) {
+    if (table_id == MMVQ_PARAMETERS_RDNA4 || table_id == MMVQ_PARAMETERS_RDNA3) {
         return (ncols_dst >= 2 && ncols_dst <= 5) ? 2 : 1;
     }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN) {

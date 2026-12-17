@@ -48,6 +48,14 @@ static int q4x_test_ms_red() {
     return v;
 }
 
+static bool q4x_gdn_fused_enabled() {
+    const char * gdn_env = getenv("LLAMA_GDN_FUSED");
+    if (!gdn_env) {
+        gdn_env = getenv("LLAMA_GDN_FUSED");
+    }
+    return !(gdn_env && (strcmp(gdn_env, "0") == 0 || strcmp(gdn_env, "false") == 0));
+}
+
 // [a, b, c, n_seqs] -> every sequence gets the first one's slice (RED hooks only)
 static ggml_tensor * q4x_red_first_seq(ggml_context * ctx, ggml_tensor * t) {
     ggml_tensor * first = ggml_view_4d(ctx, t, t->ne[0], t->ne[1], t->ne[2], 1, t->nb[1], t->nb[2], t->nb[3], 0);
@@ -201,6 +209,28 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
     ggml_build_forward_expand(gf, identity);
     ggml_build_forward_expand(gf, diag_mask);
 
+    // Hoist single-device PLE n-gram row gather before layer 0 so a host-resident tok_embd_per_layer
+    // executes once at graph entry alongside tok_embd instead of splitting the GPU graph after layer 0.
+    ggml_tensor * ple_pre_emb = nullptr;
+    if (!tp && hparams.q4x_ple_layer >= 0 && hparams.q4x_ple_layer < n_layer && model.tok_embd_per_layer) {
+        const int64_t n_heads = hparams.q4x_ple_n_heads;
+        auto pi = std::make_unique<llm_graph_input_q4x_ple>(hparams, inp->get_attn()->mctx);
+        pi->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads*n_tokens);
+        pi->n_tokens_saved = n_tokens;
+        ggml_set_input(pi->rows);
+        ggml_tensor * idx = pi->rows;
+        res->add_input(std::move(pi));
+
+        ggml_tensor * ple_rows = ggml_get_rows(ctx0, model.tok_embd_per_layer, idx);
+        if (model.tok_embd_per_layer->buffer &&
+                ggml_backend_buffer_is_host(model.tok_embd_per_layer->buffer) &&
+                sched && backend_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, ple_rows, backend_cpu);
+        }
+        ple_pre_emb = ggml_reshape_2d(ctx0, ple_rows, hparams.q4x_ple_head_dim*n_heads, n_tokens);
+        ggml_build_forward_expand(gf, ple_pre_emb);
+    }
+
     // the wide residual starts as hc identical copies of the embedding
     ggml_tensor * R = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
     cb(R, "hc_init", -1);
@@ -208,15 +238,30 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
-        // one gather of this layer's recurrent rows: the GDN conv state and (layer q4x_ple_layer) the PLE history share them
+        // one gather of this layer's recurrent rows: the GDN conv state and (layer q4x_ple_layer) the PLE history share them.
+        // Skip GET_ROWS on non-PLE GDN layers during steady-state single-token decode when fused KDA_CONV reads r_l[head] directly.
         ggml_tensor * rows = nullptr;
         if (hparams.is_recurrent(il)) {
-            rows = build_rs_spec(inp->get_recr(), inp->get_recr()->mctx->get_r_l(il), hparams.n_embd_r(), ubatch.n_seqs);
-            cb(rows, "rs_rows", il);
+            auto * r_inp = inp->get_recr();
+            ggml_tensor * r_l  = r_inp->mctx->get_r_l(il);
+            const bool skip_rows_gather =
+                il != hparams.q4x_ple_layer &&
+                q4x_gdn_fused_enabled() &&
+                !cparams.gradient_checkpointing &&
+                !cparams.kv_grad_passthrough &&
+                r_inp->direct_head &&
+                ubatch.n_seqs == 1 &&
+                ubatch.n_seq_tokens == 1 &&
+                layer.ssm_conv1d && layer.ssm_conv1d->type == GGML_TYPE_F32 && ggml_is_contiguous(layer.ssm_conv1d) &&
+                r_l && r_l->type == GGML_TYPE_F32;
+            if (!skip_rows_gather) {
+                rows = build_rs_spec(r_inp, r_l, hparams.n_embd_r(), ubatch.n_seqs);
+                cb(rows, "rs_rows", il);
+            }
         }
 
         if (il == hparams.q4x_ple_layer) {
-            R = build_ple(inp->get_recr(), rows, inp->get_attn(), R, il);
+            R = build_ple(inp->get_recr(), rows, inp->get_attn(), R, ple_pre_emb, il);
         }
 
         ggml_tensor * inject = nullptr;
@@ -311,17 +356,20 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(ggml_tensor * R, ggml_tensor * w_
         ggml_build_forward_expand(gf, *inject);
     }
 
-    ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(w_up, lo));
-    cb(gate, "hc_gate", il);
-
-    ggml_tensor * gated = ggml_reshape_3d(ctx0, ggml_mul(ctx0, xn, gate), n_embd, hc, nt);
-    ggml_tensor * x = nullptr;
     if (!cparams.kv_grad_passthrough && hc > 1) {
         if (!hc_mean_w_cache || hc_mean_w_nt != nt) {
             hc_mean_w_cache = ggml_fill_inplace(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, hc, nt), 1.0f / (float) hc);
             ggml_build_forward_expand(gf, hc_mean_w_cache);
             hc_mean_w_nt = nt;
         }
+    }
+
+    ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(w_up, lo));
+    cb(gate, "hc_gate", il);
+
+    ggml_tensor * gated = ggml_reshape_3d(ctx0, ggml_mul(ctx0, xn, gate), n_embd, hc, nt);
+    ggml_tensor * x = nullptr;
+    if (!cparams.kv_grad_passthrough && hc > 1) {
         x = ggml_dsv4_moe_wsum(ctx0, gated, hc_mean_w_cache);
     } else {
         for (int64_t c = 0; c < hc; ++c) {
@@ -338,9 +386,11 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(ggml_tensor * R, ggml_tensor * w_
 ggml_tensor * llm_build_qwen4exp::build_hc_combine(ggml_tensor * R, ggml_tensor * y, ggml_tensor * inject, int il) {
     const int64_t hc = hparams.hc_mult;
     const int64_t nt = R->ne[2];
+    ggml_tensor * y_3d = ggml_reshape_3d(ctx0, y, n_embd, 1, nt);
+    ggml_build_forward_expand(gf, y_3d);
     ggml_tensor * w = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_scale(ctx0, inject, 1.0f/(float) hc)), 2.0f);
     w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
-    ggml_tensor * b = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, y, n_embd, 1, nt), n_embd, hc, nt, 1);
+    ggml_tensor * b = ggml_repeat_4d(ctx0, y_3d, n_embd, hc, nt, 1);
     ggml_tensor * out = ggml_add(ctx0, R, ggml_mul(ctx0, b, w));
     cb(out, "hc_combine", il);
     return out;
@@ -361,9 +411,11 @@ ggml_tensor * llm_build_qwen4exp::build_rs_spec(llm_graph_input_rs * inp, ggml_t
     return rows;
 }
 
-// the first row of the snapshot rows when this ubatch has the speculative shape (one sequence, 2 <= T <= n_spec + 1), else -1
+// the first row of the snapshot slab for the head cell when this ubatch has the speculative shape, else -1
 int64_t llm_build_qwen4exp::spec_row0(llm_graph_input_rs * inp) const {
-    return inp->mctx->spec_rows_active(ubatch) ? (int64_t) inp->mctx->get_size() : -1;
+    return inp->mctx->spec_rows_active(ubatch)
+        ? inp->mctx->get_spec_row_base_for_cell(inp->mctx->get_head())
+        : -1;
 }
 
 // writes `part` ([len]) into columns [col0, col0 + len) of snapshot row `row` of the recurrent r rows (`states_all`)
@@ -492,8 +544,19 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn(llm_graph_input_attn_kv * inp
     const int64_t n_head = hparams.tp_n_head_local ? (int64_t) hparams.tp_n_head_local : (int64_t) hparams.n_head(il);
     GGML_ASSERT(layer.wq->ne[1] == n_embd_head * n_head * 2 && "qwen4exp TP: attn_q slice != hparams.tp_n_head_local");
 
-    // [q | gate] per head
+    // [q | gate] per head — expand all cur-sharing projections back-to-back so the GPU Q8_1 activation cache hits across them.
     ggml_tensor * Qcur_full = build_lora_mm(layer.wq, cur);
+    ggml_tensor * Kcur_raw  = build_lora_mm(layer.wk, cur);
+    ggml_tensor * Vcur_raw  = build_lora_mm(layer.wv, cur);
+    ggml_tensor * k_raw     = qsa ? build_lora_mm(layer.q4x_idx_k_proj, cur) : nullptr;
+    ggml_build_forward_expand(gf, Qcur_full);
+    ggml_build_forward_expand(gf, Kcur_raw);
+    ggml_build_forward_expand(gf, Vcur_raw);
+    if (k_raw) {
+        cb(k_raw, "indexer_k_raw", il);
+        ggml_build_forward_expand(gf, k_raw);
+    }
+
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
             ggml_element_size(Qcur_full)*n_embd_head*2, ggml_element_size(Qcur_full)*n_embd_head*2*n_head, 0);
     Qcur = build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
@@ -502,9 +565,9 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn(llm_graph_input_attn_kv * inp
             ggml_element_size(Qcur_full)*n_embd_head);
     gate = ggml_cont_2d(ctx0, gate, n_embd_head*n_head, n_tokens);
 
-    ggml_tensor * Kcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wk, cur), n_embd_head, n_head_kv, n_tokens);
+    ggml_tensor * Kcur = ggml_reshape_3d(ctx0, Kcur_raw, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
-    ggml_tensor * Vcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wv, cur), n_embd_head, n_head_kv, n_tokens);
+    ggml_tensor * Vcur = ggml_reshape_3d(ctx0, Vcur_raw, n_embd_head, n_head_kv, n_tokens);
 
     Qcur = ggml_rope_multi(ctx0, Qcur, inp_pos, nullptr, n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
                            ext_factor, attn_factor, beta_fast, beta_slow);
@@ -519,8 +582,6 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn(llm_graph_input_attn_kv * inp
     ggml_tensor * k_store = Kcur;
     if (qsa) {
         // the K row of a QSA layer is [keys of the kv heads | raw indexer key]
-        ggml_tensor * k_raw = build_lora_mm(layer.q4x_idx_k_proj, cur);                                   // [D, T]
-        cb(k_raw, "indexer_k_raw", il);
         k_store = ggml_concat(ctx0, ggml_cont_2d(ctx0, Kcur, n_embd_head*n_head_kv, n_tokens), k_raw, 0);
         k_store = ggml_reshape_3d(ctx0, k_store, k_store->ne[0], 1, n_tokens);
     }
@@ -581,14 +642,19 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(llm_graph_input_rs * i
 
     GGML_ASSERT(n_seqs != 0 && ubatch.equal_seqs() && ubatch.n_tokens == n_seq_tokens*n_seqs);
 
-    ggml_tensor * qkv_mixed = ggml_reshape_3d(ctx0, build_lora_mm(layer.wqkv, cur), 2*head_k_dim*num_k_heads + d_inner, n_seq_tokens, n_seqs);
-    ggml_tensor * z = build_lora_mm(layer.wqkv_gate, cur);
-    // Materialize z right after wqkv while cur's Q8_1 cache is hot, and keep rms_norm(o2)*sigmoid(z2) adjacent below.
-    ggml_build_forward_expand(gf, z);
-
-    ggml_tensor * beta  = ggml_reshape_4d(ctx0, build_lora_mm(layer.ssm_beta, cur), num_v_heads, 1, n_seq_tokens, n_seqs);
+    // Materialize all cur-sharing GDN projections back-to-back while cur's Q8_1 cache is hot.
+    ggml_tensor * qkv_raw   = build_lora_mm(layer.wqkv, cur);
+    ggml_tensor * z         = build_lora_mm(layer.wqkv_gate, cur);
+    ggml_tensor * beta_raw  = build_lora_mm(layer.ssm_beta, cur);
     ggml_tensor * alpha_raw = build_lora_mm(layer.ssm_alpha, cur);
-    ggml_tensor * alpha = ggml_is_contiguous(alpha_raw)
+    ggml_build_forward_expand(gf, qkv_raw);
+    ggml_build_forward_expand(gf, z);
+    ggml_build_forward_expand(gf, beta_raw);
+    ggml_build_forward_expand(gf, alpha_raw);
+
+    ggml_tensor * qkv_mixed = ggml_reshape_3d(ctx0, qkv_raw, 2*head_k_dim*num_k_heads + d_inner, n_seq_tokens, n_seqs);
+    ggml_tensor * beta      = ggml_reshape_4d(ctx0, beta_raw, num_v_heads, 1, n_seq_tokens, n_seqs);
+    ggml_tensor * alpha     = ggml_is_contiguous(alpha_raw)
         ? ggml_reshape_3d(ctx0, alpha_raw, num_v_heads, n_seq_tokens, n_seqs)
         : ggml_cont_3d(ctx0, alpha_raw, num_v_heads, n_seq_tokens, n_seqs);
     ggml_tensor * gate  = ggml_mul(ctx0, ggml_softplus(ctx0, ggml_add(ctx0, alpha, layer.ssm_dt)), layer.ssm_a); // -exp(A_log) * softplus
@@ -601,40 +667,111 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(llm_graph_input_rs * i
     const int64_t conv_kernel_size = conv_kernel->ne[0];
     const int64_t conv_channels    = d_inner + 2*num_k_heads*hparams.ssm_d_state;
     const int64_t conv_len         = (conv_kernel_size - 1)*conv_channels;
+    const bool    gdn_fused_l      = q4x_gdn_fused_enabled();
+    const int64_t srow0            = spec_row0(inp);
+    const bool    spec             = srow0 >= 0 && n_seq_tokens >= 2;
 
-    // the GDN conv state is the front of the row
-    ggml_tensor * conv_states_v = ggml_view_3d(ctx0, rows, conv_kernel_size - 1, conv_channels, n_seqs,
-            ggml_row_size(rows->type, conv_kernel_size - 1), rows->nb[1], 0);
-    ggml_tensor * conv_states = ggml_is_contiguous(conv_states_v) ? conv_states_v : ggml_cont(ctx0, conv_states_v);
-    ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, ggml_permute(ctx0, qkv_mixed, 1, 0, 2, 3), 0);
-    cb(conv_input, "conv_input", il);
+    const bool use_kda_conv_1 = gdn_fused_l && !cparams.kv_grad_passthrough &&
+        n_seq_tokens <= 16 && (!spec || n_seqs == 1) &&
+        conv_kernel->type == GGML_TYPE_F32 && conv_states_all->type == GGML_TYPE_F32 &&
+        qkv_raw->type == GGML_TYPE_F32 && ggml_is_contiguous(qkv_raw) &&
+        ggml_is_contiguous(conv_kernel);
 
-    ggml_tensor * last_conv_states = ggml_view_3d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, n_seqs, conv_input->nb[1],
-            conv_input->nb[2], (conv_input->ne[0] - (conv_kernel_size - 1))*ggml_element_size(conv_input));
-    store_rs_part(inp, conv_states_all, ggml_reshape_2d(ctx0, ggml_cont(ctx0, last_conv_states), conv_len, n_seqs), 0, conv_len);
-    const int64_t srow0 = spec_row0(inp);
-    const bool spec = srow0 >= 0 && n_seqs == 1 && n_seq_tokens >= 2;
-    if (spec) {
-        // the conv state after token t = the last (K - 1) columns of [state | tokens 0..t]: columns t + 1 .. t + K - 1 of conv_input
-        for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
-            ggml_tensor * after = ggml_view_2d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, conv_input->nb[1], (t + 1)*ggml_element_size(conv_input));
-            store_snapshot_part(conv_states_all, srow0 + t, after, 0, hparams.n_embd_r());
+    ggml_tensor * conv_qkv_mix = nullptr;
+    if (use_kda_conv_1) {
+        const size_t es = sizeof(float);
+        ggml_tensor * conv_st_2d = nullptr;
+        if (rows == nullptr) {
+            // Direct single-token view into conv_states_all[head]: zero GET_ROWS copy.
+            const size_t r_row = ggml_row_size(conv_states_all->type, hparams.n_embd_r());
+            conv_st_2d = ggml_view_2d(ctx0, conv_states_all, conv_len, 1, r_row, (size_t) mctx_cur->get_head() * r_row);
+        } else {
+            conv_st_2d = ggml_view_2d(ctx0, rows, conv_len, n_seqs, rows->nb[1], 0);
         }
+        const int n_snap = (spec && n_seqs == 1) ? (int) (n_seq_tokens - 1) : 0;
+        ggml_tensor * conv_packed = ggml_kda_conv_1(ctx0, conv_st_2d, qkv_raw, conv_kernel, n_snap);
+        const int64_t n_tok_all = n_seq_tokens * n_seqs;
+        conv_qkv_mix = ggml_view_2d(ctx0, conv_packed, conv_channels, n_tok_all, (size_t) conv_channels * es, 0);
+        ggml_tensor * new_conv_st = ggml_view_2d(ctx0, conv_packed, conv_len, n_seqs,
+                (size_t) conv_len * es, (size_t) conv_channels * (size_t) n_tok_all * es);
+        store_rs_part(inp, conv_states_all, new_conv_st, 0, conv_len);
+        if (n_snap > 0) {
+            const size_t snap_base_off = (size_t) (conv_channels * n_tok_all + conv_len * n_seqs) * es;
+            for (int64_t t = 0; t < n_snap; ++t) {
+                ggml_tensor * snap_t = ggml_view_1d(ctx0, conv_packed, conv_len, snap_base_off + (size_t) t * (size_t) conv_len * es);
+                store_snapshot_part(conv_states_all, srow0 + t, snap_t, 0, hparams.n_embd_r());
+            }
+        }
+    } else {
+        GGML_ASSERT(rows != nullptr);
+        // the GDN conv state is the front of the row
+        ggml_tensor * conv_states_v = ggml_view_3d(ctx0, rows, conv_kernel_size - 1, conv_channels, n_seqs,
+                ggml_row_size(rows->type, conv_kernel_size - 1), rows->nb[1], 0);
+        ggml_tensor * conv_states = ggml_is_contiguous(conv_states_v) ? conv_states_v : ggml_cont(ctx0, conv_states_v);
+        ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, ggml_permute(ctx0, qkv_mixed, 1, 0, 2, 3), 0);
+        cb(conv_input, "conv_input", il);
+
+        ggml_tensor * last_conv_states = ggml_view_3d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, n_seqs, conv_input->nb[1],
+                conv_input->nb[2], (conv_input->ne[0] - (conv_kernel_size - 1))*ggml_element_size(conv_input));
+        store_rs_part(inp, conv_states_all, ggml_reshape_2d(ctx0, ggml_cont(ctx0, last_conv_states), conv_len, n_seqs), 0, conv_len);
+        if (spec) {
+            // the conv state after token t = the last (K - 1) columns of [state | tokens 0..t]: columns t + 1 .. t + K - 1 of conv_input
+            const uint32_t kv_head_s = mctx_cur->get_head();
+            for (int64_t s = 0; s < n_seqs; ++s) {
+                const int64_t srow_s = mctx_cur->get_spec_row_base_for_cell(kv_head_s + (uint32_t) s);
+                if (srow_s < 0) {
+                    continue;
+                }
+                for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
+                    ggml_tensor * after = ggml_view_2d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, conv_input->nb[1],
+                            (size_t) (t + 1)*ggml_element_size(conv_input) + (size_t) s*conv_input->nb[2]);
+                    store_snapshot_part(conv_states_all, srow_s + t, after, 0, hparams.n_embd_r());
+                }
+            }
+        }
+        conv_qkv_mix = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_input, conv_kernel));
     }
 
-    ggml_tensor * conv_qkv_mix = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_input, conv_kernel));
     const int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);
-    const char * gdn_env_l = getenv("LLAMA_GDN_FUSED");
-    const bool gdn_fused_l = !(gdn_env_l && (strcmp(gdn_env_l, "0") == 0 || strcmp(gdn_env_l, "false") == 0));
-    const bool spec_kda_fused = spec && gdn_fused_l && !cparams.kv_grad_passthrough &&
-        head_k_dim == head_v_dim && conv_qkv_mix->type == GGML_TYPE_F32 &&
-        gate->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32;
+    ggml_tensor * state = nullptr;
+    if (!cparams.gradient_checkpointing && inp->direct_head && n_seqs == 1 &&
+        ssm_states_all->type == GGML_TYPE_F32 && n_seq_tokens == 1) {
+        // Steady-state single-token view directly into cache_s_l[head]: eliminates 30 x 2.1 MB GET_ROWS copy/token.
+        const size_t es = sizeof(float);
+        state = ggml_view_4d(ctx0, ssm_states_all,
+                head_v_dim, head_v_dim * num_v_heads, 1, 1,
+                head_v_dim * es,
+                (size_t) hparams.n_embd_s() * es,
+                (size_t) hparams.n_embd_s() * es,
+                (size_t) mctx_cur->get_head() * (size_t) hparams.n_embd_s() * es);
+    } else {
+        state = build_rs_spec(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+        state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim*num_v_heads, 1, n_seqs);
+    }
+    if (q4x_test_ms_red() == 1 && n_seqs > 1) {
+        state = q4x_red_first_seq(ctx0, state);
+    }
+
+    ggml_backend_dev_t layer_dev = model.dev_layer(il);
+    const char * dev_name = layer_dev != nullptr ? ggml_backend_dev_name(layer_dev) : nullptr;
+    const bool dev_is_metal = dev_name != nullptr && strncmp(dev_name, "Metal", 5) == 0;
+    const bool dev_is_gpu_small_kda = dev_name != nullptr &&
+            (strncmp(dev_name, "Vulkan", 6) == 0 || strncmp(dev_name, "ROCm", 4) == 0 || strncmp(dev_name, "CUDA", 4) == 0) &&
+            n_seq_tokens <= 16;
+    const bool kda_common_ok = gdn_fused_l && !cparams.kv_grad_passthrough &&
+            head_k_dim == head_v_dim && conv_qkv_mix->type == GGML_TYPE_F32 &&
+            gate->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(state) && ggml_is_contiguous(gate) && ggml_is_contiguous(beta);
+    const bool spec_kda_fused    = spec && n_seqs == 1 && kda_common_ok;
+    const bool prefill_kda_fused = !spec && n_seq_tokens > 1 && head_k_dim == 128 &&
+            (dev_is_metal || dev_is_gpu_small_kda) && kda_common_ok;
+    const bool use_strided_qkv   = spec_kda_fused || prefill_kda_fused || (!spec && n_seq_tokens == 1 && kda_common_ok);
 
     ggml_tensor * q_conv = nullptr;
     ggml_tensor * k_conv = nullptr;
     ggml_tensor * v_conv = nullptr;
-    if (spec_kda_fused) {
-        // Direct strided 4D views into conv_qkv_mix [conv_channels, T, 1] -> zero ggml_cont copies!
+    if (use_strided_qkv) {
+        // Direct strided 4D views into conv_qkv_mix [conv_channels, T*B] -> zero ggml_cont copies!
         const size_t es = ggml_element_size(conv_qkv_mix);
         q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
                 head_k_dim * es, nb1_qkv, nb1_qkv * n_seq_tokens, 0);
@@ -659,23 +796,16 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(llm_graph_input_rs * i
             : ggml_cont_4d   (ctx0, v_conv, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
     }
 
-    ggml_tensor * state = build_rs_spec(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim*num_v_heads, 1, n_seqs);
-    if (q4x_test_ms_red() == 1 && n_seqs > 1) {
-        state = q4x_red_first_seq(ctx0, state);
-    }
-
     // V heads are in tiled order (converter), so a tiled repeat of q/k gives the reference's repeat_interleave.
-    // The autoregressive fused ggml_kda_step natively handles GQA (H % H_k == 0) via h % H_k, avoiding 2 repeat ops/layer.
-    if (num_k_heads != num_v_heads && !(n_seq_tokens == 1 || spec)) {
+    // The fused ggml_kda_step natively handles GQA (H % H_k == 0) via h % H_k, avoiding 2 repeat ops/layer.
+    if (num_k_heads != num_v_heads && !(n_seq_tokens == 1 || spec || prefill_kda_fused)) {
         GGML_ASSERT(num_v_heads % num_k_heads == 0);
         q_conv = ggml_repeat_4d(ctx0, q_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
         k_conv = ggml_repeat_4d(ctx0, k_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
     }
 
     std::pair<ggml_tensor *, ggml_tensor *> attn_out;
-    if (spec_kda_fused && state->type == GGML_TYPE_F32 && ggml_is_contiguous(state) &&
-            ggml_is_contiguous(gate) && ggml_is_contiguous(beta)) {
+    if (spec_kda_fused) {
         // Multi-token fused KDA step: reads state once from DRAM, evolves in registers across all T tokens,
         // writes contiguous [S_v, H_v, T] output and contiguous [T-1] snapshots + final state in 1 launch.
         ggml_tensor * s4    = ggml_reshape_4d(ctx0, state, head_v_dim, head_k_dim, num_v_heads, n_seqs);
@@ -698,31 +828,64 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(llm_graph_input_rs * i
                 (size_t) (out_elems + (n_seq_tokens - 1) * state_elems) * es);
         attn_out = { out_all, st_final };
     } else if (spec) {
-        // token by token (the one-token delta rule, as single-token decode): the state after every token but the last goes to its snapshot row
+        // token by token (the one-token delta rule, as single-token decode): the state after every token but the last goes to each cell's snapshot slab
+        const uint32_t kv_head_s = mctx_cur->get_head();
         ggml_tensor * st = state;
         ggml_tensor * out_all = nullptr;
         for (int64_t t = 0; t < n_seq_tokens; ++t) {
             auto make_cont = [&](ggml_tensor * v) {
                 return ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
             };
-            auto tok4 = [&](ggml_tensor * x) {   // [a, b, T, 1] -> [a, b, 1, 1], token t
+            auto tok4 = [&](ggml_tensor * x) {   // [a, b, T, n_seqs] -> [a, b, 1, n_seqs], token t
                 return make_cont(ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], 1, x->ne[3], x->nb[1], x->nb[2], x->nb[3], t*x->nb[2]));
             };
             auto gate_t = make_cont(ggml_view_3d(ctx0, gate, gate->ne[0], 1, gate->ne[2], gate->nb[1], gate->nb[2], t*gate->nb[1]));   // [H, T, n_seqs] -> [H, 1, n_seqs]
             auto beta_t = make_cont(ggml_view_4d(ctx0, beta, beta->ne[0], 1, 1, beta->ne[3], beta->nb[1], beta->nb[2], beta->nb[3], t*beta->nb[2]));
             auto r = build_delta_net_autoregressive(tok4(q_conv), tok4(k_conv), tok4(v_conv), gate_t, beta_t, st, il);
-            ggml_tensor * o_t = ggml_reshape_3d(ctx0, make_cont(r.first), head_v_dim, num_v_heads, 1);
+            ggml_tensor * o_t = (n_seqs == 1)
+                ? ggml_reshape_3d(ctx0, make_cont(r.first), head_v_dim, num_v_heads, 1)
+                : ggml_reshape_4d(ctx0, make_cont(r.first), head_v_dim, num_v_heads, 1, n_seqs);
             out_all = out_all ? ggml_concat(ctx0, out_all, o_t, 2) : o_t;
             st = r.second;
             if (t + 1 < n_seq_tokens) {
-                store_snapshot_part(ssm_states_all, srow0 + t, st, 0, hparams.n_embd_s());
+                if (n_seqs == 1) {
+                    store_snapshot_part(ssm_states_all, srow0 + t, st, 0, hparams.n_embd_s());
+                } else {
+                    ggml_tensor * st_cont = make_cont(st);
+                    const int64_t n_s = hparams.n_embd_s();
+                    const size_t  es  = ggml_element_size(st_cont);
+                    for (int64_t s = 0; s < n_seqs; ++s) {
+                        const int64_t srow_s = mctx_cur->get_spec_row_base_for_cell(kv_head_s + (uint32_t) s);
+                        if (srow_s < 0) {
+                            continue;
+                        }
+                        ggml_tensor * st_s = ggml_view_1d(ctx0, st_cont, n_s, (size_t) s * (size_t) n_s * es);
+                        store_snapshot_part(ssm_states_all, srow_s + t, st_s, 0, n_s);
+                    }
+                }
             }
         }
         attn_out = { out_all, st };
     } else {
-        attn_out = n_seq_tokens == 1
-            ? build_delta_net_autoregressive(q_conv, k_conv, v_conv, gate, beta, state, il)
-            : build_delta_net_chunking(q_conv, k_conv, v_conv, gate, beta, state, causal_mask, identity, diag_mask, il);
+        if (n_seq_tokens == 1) {
+            attn_out = build_delta_net_autoregressive(q_conv, k_conv, v_conv, gate, beta, state, il);
+        } else if (prefill_kda_fused) {
+            ggml_tensor * s4     = ggml_reshape_4d(ctx0, state, head_v_dim, head_k_dim, num_v_heads, n_seqs);
+            ggml_tensor * g4     = ggml_reshape_4d(ctx0, gate,  1, num_v_heads, n_seq_tokens, n_seqs);
+            ggml_tensor * beta4  = ggml_reshape_4d(ctx0, beta,  num_v_heads, 1, n_seq_tokens, n_seqs);
+            ggml_tensor * packed = ggml_kda_step_last_state(ctx0, s4, q_conv, k_conv, v_conv, g4, beta4,
+                    hparams.f_norm_rms_eps, 1.0f / sqrtf((float) head_v_dim));
+            const size_t  es        = sizeof(float);
+            const int64_t out_elems = head_v_dim * num_v_heads * n_seq_tokens * n_seqs;
+            ggml_tensor * out_all   = ggml_view_4d(ctx0, packed, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                    head_v_dim * es, head_v_dim * num_v_heads * es, head_v_dim * num_v_heads * n_seq_tokens * es, 0);
+            ggml_tensor * st_final  = ggml_view_4d(ctx0, packed, head_v_dim, head_k_dim, num_v_heads, n_seqs,
+                    head_v_dim * es, head_v_dim * head_k_dim * es, head_v_dim * head_k_dim * num_v_heads * es,
+                    (size_t) out_elems * es);
+            attn_out = { out_all, st_final };
+        } else {
+            attn_out = build_delta_net_chunking(q_conv, k_conv, v_conv, gate, beta, state, causal_mask, identity, diag_mask, il);
+        }
     }
     ggml_tensor * output    = attn_out.first;
     ggml_tensor * new_state = attn_out.second;
@@ -741,14 +904,14 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(llm_graph_input_rs * i
     cb(cur, "linear_attn_out", il);
     return ggml_is_contiguous(cur)
         ? ggml_reshape_2d(ctx0, cur, n_embd, n_seq_tokens*n_seqs)
-        : ggml_cont_2d   (ctx0, cur, n_embd, n_seq_tokens*n_seqs);
+        : ggml_cont_2d(ctx0, cur, n_embd, n_seq_tokens*n_seqs);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // n-gram embedding layer (transformers Qwen4ExpTextPLELayer)
 
 ggml_tensor * llm_build_qwen4exp::build_ple(llm_graph_input_rs * inp, ggml_tensor * rows, llm_graph_input_attn_kv * inp_attn,
-                                            ggml_tensor * R, int il) {
+                                            ggml_tensor * R, ggml_tensor * pre_emb, int il) {
     const auto & layer = model.layers[il];
     const int64_t hc      = hparams.hc_mult;
     const int64_t hc_dim  = hc*n_embd;
@@ -756,8 +919,8 @@ ggml_tensor * llm_build_qwen4exp::build_ple(llm_graph_input_rs * inp, ggml_tenso
 
     // the n-gram rows: under TP only rank 0 holds the table (26.8 GiB at UD-Q4_K_XL) and hashes; it broadcasts the gathered rows
     // [n_heads * head_dim = n_embd, T], everything after them is replicated arithmetic on every rank
-    ggml_tensor * emb = nullptr;
-    if (!tp || tp->rank == 0) {
+    ggml_tensor * emb = pre_emb;
+    if (!emb && (!tp || tp->rank == 0)) {
         auto pi = std::make_unique<llm_graph_input_q4x_ple>(hparams, inp_attn->mctx);
         pi->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads*n_tokens);
         pi->n_tokens_saved = n_tokens;
@@ -828,11 +991,19 @@ ggml_tensor * llm_build_qwen4exp::build_ple(llm_graph_input_rs * inp, ggml_tenso
     ggml_tensor * tail = ggml_view_3d(ctx0, padded, hist, hc_dim, n_seqs, padded->nb[1], padded->nb[2],
                                       ggml_row_size(padded->type, padded->ne[0] - hist));
     store_rs_part(inp, inp->mctx->get_r_l(il), ggml_reshape_2d(ctx0, ggml_cont(ctx0, tail), hist*hc_dim, n_seqs), col0, hist*hc_dim);
-    if (const int64_t srow0 = spec_row0(inp); srow0 >= 0 && n_seqs == 1 && n_seq_tokens >= 2) {
+    if (const int64_t srow0 = spec_row0(inp); srow0 >= 0 && n_seq_tokens >= 2) {
         // the history after token t = the last `hist` columns of [history | tokens 0..t]: columns t + 1 .. t + hist of padded
-        for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
-            ggml_tensor * after = ggml_view_2d(ctx0, padded, hist, hc_dim, padded->nb[1], ggml_row_size(padded->type, t + 1));
-            store_snapshot_part(inp->mctx->get_r_l(il), srow0 + t, after, col0, hparams.n_embd_r());
+        const uint32_t kv_head_p = inp->mctx->get_head();
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            const int64_t srow_s = inp->mctx->get_spec_row_base_for_cell(kv_head_p + (uint32_t) s);
+            if (srow_s < 0) {
+                continue;
+            }
+            for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
+                ggml_tensor * after = ggml_view_2d(ctx0, padded, hist, hc_dim, padded->nb[1],
+                        ggml_row_size(padded->type, t + 1) + (size_t) s * padded->nb[2]);
+                store_snapshot_part(inp->mctx->get_r_l(il), srow_s + t, after, col0, hparams.n_embd_r());
+            }
         }
     }
 
@@ -863,6 +1034,7 @@ ggml_tensor * llm_build_qwen4exp::build_layer_ffn(ggml_tensor * cur, const int i
     ggml_tensor * moe_out = build_moe_ffn(cur, layer.ffn_gate_inp, layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps,
             nullptr, n_expert, n_expert_used, LLM_FFN_SILU, true, false, 0.0, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il);
     cb(moe_out, "ffn_moe_out", il);
+    ggml_build_forward_expand(gf, moe_out);
 
     ggml_tensor * shexp = build_ffn(cur, layer.ffn_up_shexp, NULL, NULL, layer.ffn_gate_shexp, NULL, NULL, layer.ffn_down_shexp,
             NULL, NULL, NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
@@ -997,8 +1169,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_qwen4exp::build_delta_net_auto
     GGML_ASSERT(n_tokens == 1 && H_k > 0 && H_v % H_k == 0);
     GGML_UNUSED(il);
 
-    const char * gdn_env = getenv("LLAMA_GDN_FUSED");
-    const bool gdn_fused = !(gdn_env && (strcmp(gdn_env, "0") == 0 || strcmp(gdn_env, "false") == 0));
+    const bool gdn_fused = q4x_gdn_fused_enabled();
     if (gdn_fused && !cparams.kv_grad_passthrough && S_k == S_v &&
             q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
             g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32 &&
@@ -1026,8 +1197,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_qwen4exp::build_delta_net_auto
     beta = ggml_sigmoid(ctx0, beta);
 
     state = ggml_reshape_4d(ctx0, state, S_v, S_v, H_v, n_seqs);
-    ggml_tensor * g_t    = ggml_exp(ctx0, ggml_reshape_4d(ctx0, ggml_transpose(ctx0, g), 1, 1, H_k, n_seqs));
-    ggml_tensor * beta_t = ggml_reshape_4d(ctx0, ggml_transpose(ctx0, beta), 1, 1, H_k, n_seqs);
+    ggml_tensor * g_t    = ggml_exp(ctx0, ggml_reshape_4d(ctx0, ggml_transpose(ctx0, g), 1, 1, H_v, n_seqs));
+    ggml_tensor * beta_t = ggml_reshape_4d(ctx0, ggml_transpose(ctx0, beta), 1, 1, H_v, n_seqs);
 
     state = ggml_mul(ctx0, state, g_t);
     ggml_tensor * k_t = ggml_reshape_4d(ctx0, k, 1, S_v, H_v, n_seqs);

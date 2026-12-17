@@ -577,9 +577,97 @@ static int lb_max_slices(const lb_params & p) {
     return (int) std::max<int64_t>(16, p.d_in * p.rb / 4096);
 }
 
+// Persistent single-kernel fused LittleBit decode for n_tok == 1 (d_in <= 8192, rank <= 64):
+// Computes Phase 1 (latent vector s_z[0..rank-1] via shared-memory fixed-order reduction),
+// synchronizes once, and immediately executes Phase 2 persistently across all d_out rows in ONE launch,
+// eliminating 2 kernel launches and the intermediate VRAM round-trip.
+template <bool ACCUM>
+static __global__ void __launch_bounds__(256) k_littlebit_fused_decode_f32(const lb_params p) {
+    constexpr int BLOCK_THREADS = 256;
+    constexpr int P1_IL         = 32; // 32 row lanes x 8 rank bytes = 256 threads
+    constexpr int MAX_RANK      = 64;
+
+    __shared__ float s_red[P1_IL][MAX_RANK]; // 8 KiB
+    alignas(16) __shared__ float s_z[MAX_RANK];
+
+    const int tid = (int) threadIdx.x;
+    const int il  = tid >> 3; // 0..31
+    const int jb  = tid & 7;  // 0..7
+
+    GGML_CUDA_PDL_WAIT();
+
+    // Phase 1: accumulate s(V[i][j]) * g[i] * x[i] over d_in in 32-row stripes
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    if (jb < p.rb) {
+        const uint8_t * vp = p.v + jb;
+        for (int64_t i = il; i < p.d_in; i += P1_IL) {
+            const float    xg   = p.x[i] * __half2float(p.g[i]);
+            const uint32_t byte = vp[i * p.v_stride];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc[k] += lb_signed(xg, byte >> k);
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        s_red[il][jb * 8 + k] = acc[k];
+    }
+    __syncthreads();
+
+    if (tid < MAX_RANK) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int ly = 0; ly < P1_IL; ++ly) {
+            sum += s_red[ly][tid];
+        }
+        s_z[tid] = (tid < p.r) ? (sum * __half2float(p.l[tid])) : 0.0f;
+    }
+    __syncthreads();
+
+    // Phase 2: persistent stride over output rows k = 0..d_out-1
+    const int64_t stride_k = (int64_t) gridDim.x * BLOCK_THREADS;
+    for (int64_t k = (int64_t) blockIdx.x * BLOCK_THREADS + tid; k < p.d_out; k += stride_k) {
+        const uint8_t * up  = p.u + k * p.u_stride;
+        float           sum = 0.0f;
+        for (int64_t b = 0; b < p.rb; ++b) {
+            const uint32_t byte = up[b];
+            const float4   a0   = *reinterpret_cast<const float4 *>(s_z + b * 8);
+            const float4   a1   = *reinterpret_cast<const float4 *>(s_z + b * 8 + 4);
+            sum += lb_signed(a0.x, byte >> 0);
+            sum += lb_signed(a0.y, byte >> 1);
+            sum += lb_signed(a0.z, byte >> 2);
+            sum += lb_signed(a0.w, byte >> 3);
+            sum += lb_signed(a1.x, byte >> 4);
+            sum += lb_signed(a1.y, byte >> 5);
+            sum += lb_signed(a1.z, byte >> 6);
+            sum += lb_signed(a1.w, byte >> 7);
+        }
+        const float out = sum * __half2float(p.h[k]);
+        if constexpr (ACCUM) {
+            p.y[k] += out;
+        } else {
+            p.y[k] = out;
+        }
+    }
+    GGML_CUDA_PDL_TRIGGER();
+}
+
 template <int NB, bool ACCUM = false>
 static void lb_mv_run(ggml_backend_cuda_context & ctx, const lb_params & p, int nslices_target) {
     cudaStream_t stream = ctx.stream();
+    if constexpr (NB == 1) {
+        if (p.ids == nullptr && p.n == 1 && p.d_in <= 8192 && p.r <= 64 && lb_fuse_enabled()) {
+            const unsigned n_blocks = (unsigned) std::max<int64_t>(
+                1, std::min<int64_t>((int64_t) lb_sm_count() * 2, (p.d_out + 255) / 256));
+            ggml_cuda_launch_kernel_pdl(
+                dim3(n_blocks), dim3(256u), 0, stream,
+                k_littlebit_fused_decode_f32<ACCUM>, p);
+            CUDA_CHECK(cudaGetLastError());
+            lb_launch_count++;
+            return;
+        }
+    }
     const int coltiles = (int) ((p.n + NB - 1) / NB);
     const int nblk_x   = (int) ((p.rb + LB_P1_JT - 1) / LB_P1_JT);
     int nslices = std::max(1, nslices_target / std::max(1, nblk_x * coltiles));

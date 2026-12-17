@@ -661,7 +661,7 @@ private:
                                  int * sections, int il);
     ggml_tensor * build_layer_attn_linear(llm_graph_input_rs * inp, ggml_tensor * rows, ggml_tensor * cur, ggml_tensor * causal_mask,
                                           ggml_tensor * identity, ggml_tensor * diag_mask, int il);
-    ggml_tensor * build_ple(llm_graph_input_rs * inp, ggml_tensor * rows, llm_graph_input_attn_kv * inp_attn, ggml_tensor * R, int il);
+    ggml_tensor * build_ple(llm_graph_input_rs * inp, ggml_tensor * rows, llm_graph_input_attn_kv * inp_attn, ggml_tensor * R, ggml_tensor * pre_emb, int il);
     ggml_tensor * build_layer_ffn(ggml_tensor * cur, int il);
     // the NextN / MTP draft head (a model with hparams.nextn_only)
     void build_mtp(const llama_model & model);

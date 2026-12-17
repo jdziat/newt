@@ -27,8 +27,10 @@ bool ggml_cuda_mhc_supported(const ggml_tensor * op);
 
 // GGML_OP_KDA_STEP / GGML_OP_KDA_CONV (GLM-5.3 KDA + Qwen4 / Qwen3.5 GDN scalar-decay decode)
 void ggml_cuda_op_kda_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_op_kda_step_fused_cpy(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * s_dst);
 bool ggml_cuda_kda_step_supported(const ggml_tensor * op);
 void ggml_cuda_op_kda_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_op_kda_conv_fused_cpy(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * s_dst);
 bool ggml_cuda_kda_conv_supported(const ggml_tensor * op);
 
 // GGML_OP_DSA_IDX_REDUCE / GGML_OP_DSA_ATTN (GLM-5.3 DSA sparse latent attention & indexer reduction)
@@ -55,7 +57,7 @@ bool ggml_cuda_op_q4x_hc_gate_mean(
     const ggml_tensor         * w,
     ggml_tensor               * dst);
 
-// Fused Qwen4Exp HC down projection + scale + SiLU + optional inject projection (BF16 weights, F32 activations, nt <= 8)
+// Fused Qwen4Exp HC down projection + scale + SiLU + optional inject projection (BF16/F16/Q8_0 weights, F32 activations, nt <= 8)
 bool ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor         * w_down,
@@ -65,7 +67,7 @@ bool ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
     const ggml_tensor         * w_inject,
     ggml_tensor               * inj_dst);
 
-// Fused Qwen4Exp HC up projection + sigmoid + gated mean reduction (BF16 weights, F32 activations, nt <= 8)
+// Fused Qwen4Exp HC up projection + sigmoid + gated mean reduction (BF16/F16/Q8_0 weights, F32 activations, nt <= 8)
 bool ggml_cuda_op_q4x_hc_up_gate_mean_bf16(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor         * w_up,
@@ -104,4 +106,17 @@ bool ggml_cuda_op_q4x_moe_shexp_add(
     const ggml_tensor         * moe,
     const ggml_tensor         * shexp,
     const ggml_tensor         * sgate_raw,
+    ggml_tensor               * dst);
+
+// Fused MoE + gated shared expert add + HC residual combine:
+// dst[e, c, t] = R[e, c, t] + (s2 * sigmoid(s1 * inject[c, t])) * (moe[e, t] + shexp[e, t] * sigmoid(sgate[0, t]))
+bool ggml_cuda_op_q4x_moe_shexp_hc_combine(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * R,
+    const ggml_tensor         * moe,
+    const ggml_tensor         * shexp,
+    const ggml_tensor         * sgate_raw,
+    const ggml_tensor         * inject,
+    float                       s1_scale,
+    float                       s2_scale,
     ggml_tensor               * dst);

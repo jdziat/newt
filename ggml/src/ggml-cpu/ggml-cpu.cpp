@@ -828,6 +828,44 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             }
             return true;
         }
+        case GGML_OP_TUCKER_CONTRACT: {
+            if (op->type != GGML_TYPE_F32 || op->nb[0] != sizeof(float) || op->ne[3] != 1) {
+                return false;
+            }
+            int32_t op_p[2] = { 0, 0 };
+            memcpy(op_p, op->op_params, sizeof(op_p));
+            const int32_t mode = op_p[0];
+            if (mode == 0) {
+                const ggml_tensor * core  = op->src[0];
+                const ggml_tensor * z_in  = op->src[1];
+                const ggml_tensor * ids   = op->src[2];
+                const ggml_tensor * u_e   = op->src[3];
+                const ggml_tensor * scale = op->src[4];
+                if (!core || !z_in || !ids) return false;
+                if (core->buffer && ggml_backend_cpu_is_extra_buffer_type(ggml_backend_buffer_get_type(core->buffer))) return false;
+                if (core->type != GGML_TYPE_F16 && core->type != GGML_TYPE_F32 && core->type != GGML_TYPE_Q8_0) return false;
+                if (core->type == GGML_TYPE_Q8_0 && (core->ne[0] % QK8_0) != 0) return false;
+                if (!ggml_is_contiguous_rows(core)) return false;
+                if (z_in->type != GGML_TYPE_F32 || z_in->nb[0] != sizeof(float) || z_in->ne[0] != core->ne[0]) return false;
+                if (ids->type != GGML_TYPE_I32 || ids->ne[0] != op->ne[1] || ids->ne[1] != op->ne[2]) return false;
+                if (u_e && ((u_e->type != GGML_TYPE_F32 && u_e->type != GGML_TYPE_F16) || !ggml_is_contiguous_rows(u_e) || u_e->ne[0] != core->ne[2])) return false;
+                if (scale && ((scale->type != GGML_TYPE_F32 && scale->type != GGML_TYPE_F16) || !ggml_is_contiguous(scale))) return false;
+                return op->ne[0] == core->ne[1];
+            }
+            if (mode == 1) {
+                const ggml_tensor * all_c = op->src[0];
+                const ggml_tensor * u_e   = op->src[1];
+                const ggml_tensor * ids   = op->src[2];
+                const ggml_tensor * scale = op->src[3];
+                if (!all_c || !u_e || !ids) return false;
+                if (all_c->type != GGML_TYPE_F32 || all_c->nb[0] != sizeof(float)) return false;
+                if ((u_e->type != GGML_TYPE_F32 && u_e->type != GGML_TYPE_F16) || !ggml_is_contiguous_rows(u_e)) return false;
+                if (ids->type != GGML_TYPE_I32 || ids->ne[0] != op->ne[1] || ids->ne[1] != op->ne[2]) return false;
+                if (scale && ((scale->type != GGML_TYPE_F32 && scale->type != GGML_TYPE_F16) || !ggml_is_contiguous(scale))) return false;
+                return all_c->ne[0] == op->ne[0] * u_e->ne[0];
+            }
+            return false;
+        }
         default:
             return true;
     }

@@ -34,6 +34,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 const char * llm_type_name(llm_type type) {
     switch (type) {
@@ -3498,10 +3499,158 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             return buft;
         };
 
-        // Optional Tier-2 enhancements shared by LittleBit and Tequila linears:
+        auto read_gguf_int_opt = [&](const std::string & key, int64_t def_val) -> int64_t {
+            const int kd = gguf_find_key(ml.meta.get(), key.c_str());
+            if (kd < 0) {
+                return def_val;
+            }
+            const enum gguf_type kt = gguf_get_kv_type(ml.meta.get(), kd);
+            if (kt == GGUF_TYPE_UINT32) {
+                return (int64_t) gguf_get_val_u32(ml.meta.get(), kd);
+            }
+            if (kt == GGUF_TYPE_INT32) {
+                return (int64_t) gguf_get_val_i32(ml.meta.get(), kd);
+            }
+            if (kt == GGUF_TYPE_UINT64) {
+                const uint64_t v = gguf_get_val_u64(ml.meta.get(), kd);
+                if (v > (uint64_t) INT64_MAX) {
+                    throw std::runtime_error(format("gguf metadata '%s' overflows int64", key.c_str()));
+                }
+                return (int64_t) v;
+            }
+            if (kt == GGUF_TYPE_INT64) {
+                return gguf_get_val_i64(ml.meta.get(), kd);
+            }
+            throw std::runtime_error(format("gguf metadata '%s' has non-integer type %d", key.c_str(), (int) kt));
+        };
+
+        // 3D/4D cross-expert & cross-layer Tucker shared tensor cache: ensures shared tensors
+        // (`tucker_group.{g}.{proj}.*` and joint Gate+Up `ffn_gu_exps.weight.tucker.u_in`) are allocated
+        // once per device buffer type so pointer equality (`gate.u_in == up.u_in`) triggers U_in reuse.
+        const int64_t tucker_layer_group_size = read_gguf_int_opt("tucker.layer_group_size", 0);
+        std::unordered_map<std::string, ggml_tensor *> tucker_shared_cache;
+        std::unordered_set<std::string>                tucker_created_names;
+
+        auto tucker_strip_blk_prefix = [](const std::string & base) -> std::string {
+            if (base.rfind("blk.", 0) == 0) {
+                const size_t dot2 = base.find('.', 4);
+                if (dot2 != std::string::npos && dot2 + 1 < base.size()) {
+                    return base.substr(dot2 + 1);
+                }
+            }
+            return base;
+        };
+
+        auto tucker_joint_gu_base = [](const std::string & base) -> std::string {
+            size_t pos = base.find("ffn_gate_exps");
+            if (pos != std::string::npos) {
+                std::string out = base;
+                out.replace(pos, std::strlen("ffn_gate_exps"), "ffn_gu_exps");
+                return out;
+            }
+            pos = base.find("ffn_up_exps");
+            if (pos != std::string::npos) {
+                std::string out = base;
+                out.replace(pos, std::strlen("ffn_up_exps"), "ffn_gu_exps");
+                return out;
+            }
+            return {};
+        };
+
+        auto tucker_group_id_for = [&](const LLM_TN_IMPL & tn, const std::string & base) -> int64_t {
+            int64_t g = read_gguf_int_opt("tucker.group." + base, -1);
+            if (g < 0) {
+                g = read_gguf_int_opt(base + ".tucker.group", -1);
+            }
+            if (g < 0 && tucker_layer_group_size > 0 && tn.bid >= 0) {
+                g = (int64_t) tn.bid / tucker_layer_group_size;
+            }
+            return g;
+        };
+
+        auto tucker_resolve_meta = [&](const LLM_TN_IMPL & tn, const std::string & base, const char * suffix, std::string & resolved_name, bool & is_shared) -> ggml_tensor * {
+            const std::string local_name = base + ".tucker." + suffix;
+            if (ggml_tensor * m = ml.get_tensor_meta(local_name.c_str())) {
+                resolved_name = local_name;
+                is_shared = false;
+                return m;
+            }
+            const int64_t g = tucker_group_id_for(tn, base);
+            if (g >= 0) {
+                const std::string shared_name = format("tucker_group.%lld.%s.%s", (long long) g, tucker_strip_blk_prefix(base).c_str(), suffix);
+                if (ggml_tensor * m = ml.get_tensor_meta(shared_name.c_str())) {
+                    resolved_name = shared_name;
+                    is_shared = true;
+                    return m;
+                }
+            }
+            // Joint Gate+Up shared U_in fallback: blk.{L}.ffn_gu_exps.weight.tucker.u_in or tucker_group.{g}.ffn_gu_exps.weight.u_in
+            if (std::strcmp(suffix, "u_in") == 0) {
+                const std::string gu_base = tucker_joint_gu_base(base);
+                if (!gu_base.empty()) {
+                    const std::string gu_local = gu_base + ".tucker.u_in";
+                    if (ggml_tensor * m = ml.get_tensor_meta(gu_local.c_str())) {
+                        resolved_name = gu_local;
+                        is_shared = true;
+                        return m;
+                    }
+                    if (g >= 0) {
+                        const std::string gu_shared = format("tucker_group.%lld.%s.u_in", (long long) g, tucker_strip_blk_prefix(gu_base).c_str());
+                        if (ggml_tensor * m = ml.get_tensor_meta(gu_shared.c_str())) {
+                            resolved_name = gu_shared;
+                            is_shared = true;
+                            return m;
+                        }
+                    }
+                }
+            }
+            resolved_name.clear();
+            is_shared = false;
+            return nullptr;
+        };
+
+        auto tucker_create_weight = [&](const LLM_TN_IMPL & tn, const std::string & tname, ggml_tensor * t_meta, ggml_op op, const std::initializer_list<int64_t> & dims, bool is_shared, bool forbid_cpu_extra = false) -> ggml_tensor * {
+            buft_list_t * buft_list = layer_buft_list(tn);
+            ggml_backend_buffer_type_t buft = select_weight_buft(hparams, t_meta, op, *buft_list);
+            if (!buft) {
+                throw std::runtime_error(format("tucker: no compatible buffer type for '%s'", tname.c_str()));
+            }
+            auto * dev = ggml_backend_buft_get_device(buft);
+            if (ml.use_mmap && dev && buft == ggml_backend_dev_host_buffer_type(dev)) {
+                auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (!cpu_dev) {
+                    throw std::runtime_error("no CPU backend found");
+                }
+                buft = ggml_backend_dev_buffer_type(cpu_dev);
+                dev = cpu_dev;
+            }
+            // GGML_OP_TUCKER_CONTRACT reads raw F16/F32/Q8_0 blocks on CPU and does not accept CPU_REPACK extra bufts.
+            if (forbid_cpu_extra && dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                buft != ggml_backend_dev_buffer_type(dev)) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+            if (is_shared) {
+                const std::string ckey = std::to_string((uintptr_t) buft) + ":" + tname;
+                auto it = tucker_shared_cache.find(ckey);
+                if (it != tucker_shared_cache.end()) {
+                    return it->second;
+                }
+                const int dup_flag = (tucker_created_names.find(tname) != tucker_created_names.end()) ? TENSOR_DUPLICATED : 0;
+                ggml_context * wctx = ctx_for_buft(buft);
+                ggml_tensor * t = ml.create_tensor(wctx, tname, dims, dup_flag);
+                tucker_created_names.insert(tname);
+                tucker_shared_cache.emplace(ckey, t);
+                return t;
+            }
+            ggml_context * wctx = ctx_for_buft(buft);
+            return ml.create_tensor(wctx, tname, dims, 0);
+        };
+
+        // Optional Tier-2 enhancements shared by LittleBit, Tequila, NextGen, and native 3D MoE linears:
         //   - <base>.lb.bias: KBVQ-MoE channel-wise affine bias correction (F32/F16 [d_out] or [d_out, n_expert])
         //   - <base>.lb.sparse_{row_ptr,col_idx,val}: SpQR / Apple Super-Weights sparse CSR residual
         //   - <base>.se_ids + <base>.se_weights: intra-layer Super-Expert mixed-precision dense bypass (3D stacks)
+        //   - <base>.tucker.* / tucker_group.{g}.{proj}.*: 3D/4D cross-expert & cross-layer Tucker shared-subspace overlay
         auto load_tier2_enhancements = [&](
                 const LLM_TN_IMPL & tn,
                 const std::string & base,
@@ -3574,6 +3723,71 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     }
                     ggml_context * se_ctx = ctx_for_buft(se_buft);
                     lb.se_weights = ml.create_tensor(se_ctx, base + ".se_weights", { d_in, d_out, n_se }, 0);
+                }
+
+                // Optional 3D/4D Cross-Expert & Cross-Layer Tucker Shared-Subspace Overlay:
+                // Triggered when per-layer `<base>.tucker.core` or `<base>.tucker.u_e` exists, or when
+                // standalone/4D shared `tucker_group.{g}.{proj}.*` tensors exist for this layer.
+                std::string u_in_name, u_out_name, core_name;
+                bool u_in_shared = false, u_out_shared = false, core_shared = false;
+                ggml_tensor * ue_meta   = ml.get_tensor_meta((base + ".tucker.u_e").c_str());
+                ggml_tensor * core_meta = tucker_resolve_meta(tn, base, "core", core_name, core_shared);
+                if (core_meta) {
+                    ggml_tensor * u_in_meta  = tucker_resolve_meta(tn, base, "u_in",  u_in_name,  u_in_shared);
+                    ggml_tensor * u_out_meta = tucker_resolve_meta(tn, base, "u_out", u_out_name, u_out_shared);
+                    if (!u_in_meta || !u_out_meta) {
+                        throw std::runtime_error(format("tucker: '%s' has core '%s' but is missing u_in or u_out",
+                                base.c_str(), core_name.c_str()));
+                    }
+                    const int64_t r_in  = core_meta->ne[0];
+                    const int64_t r_out = core_meta->ne[1];
+                    const int64_t r_e   = core_meta->ne[2];
+                    if (r_in <= 0 || r_out <= 0 || r_e <= 0) {
+                        throw std::runtime_error(format("tucker: '%s' invalid core shape [%lld,%lld,%lld]",
+                                core_name.c_str(), (long long) r_in, (long long) r_out, (long long) r_e));
+                    }
+                    if (u_in_meta->ne[0] != d_in || u_in_meta->ne[1] != r_in || u_in_meta->ne[2] != 1) {
+                        throw std::runtime_error(format("tucker: '%s' shape [%lld,%lld] != expected [%lld,%lld]",
+                                u_in_name.c_str(), (long long) u_in_meta->ne[0], (long long) u_in_meta->ne[1],
+                                (long long) d_in, (long long) r_in));
+                    }
+                    if (u_out_meta->ne[0] != r_out || u_out_meta->ne[1] != d_out || u_out_meta->ne[2] != 1) {
+                        throw std::runtime_error(format("tucker: '%s' shape [%lld,%lld] != expected [%lld,%lld]",
+                                u_out_name.c_str(), (long long) u_out_meta->ne[0], (long long) u_out_meta->ne[1],
+                                (long long) r_out, (long long) d_out));
+                    }
+                    if (ue_meta) {
+                        if (ue_meta->ne[0] != r_e || ue_meta->ne[1] != n_expert || ue_meta->ne[2] != 1) {
+                            throw std::runtime_error(format("tucker: '%s.tucker.u_e' shape [%lld,%lld] != expected [%lld,%lld]",
+                                    base.c_str(), (long long) ue_meta->ne[0], (long long) ue_meta->ne[1],
+                                    (long long) r_e, (long long) n_expert));
+                        }
+                        if (ue_meta->type != GGML_TYPE_F32 && ue_meta->type != GGML_TYPE_F16) {
+                            throw std::runtime_error(format("tucker: '%s.tucker.u_e' must be F32 or F16", base.c_str()));
+                        }
+                        lb.tucker.u_e = ml.create_tensor(ctx, base + ".tucker.u_e", { r_e, n_expert }, 0);
+                    } else if (r_e != n_expert) {
+                        throw std::runtime_error(format("tucker: '%s' core ne[2]=%lld != n_expert=%lld without '%s.tucker.u_e'",
+                                core_name.c_str(), (long long) r_e, (long long) n_expert, base.c_str()));
+                    }
+                    const ggml_op core_op = ue_meta ? GGML_OP_MUL_MAT : GGML_OP_MUL_MAT_ID;
+                    lb.tucker.u_in  = tucker_create_weight(tn, u_in_name,  u_in_meta,  GGML_OP_MUL_MAT, { d_in, r_in },       u_in_shared);
+                    lb.tucker.u_out = tucker_create_weight(tn, u_out_name, u_out_meta, GGML_OP_MUL_MAT, { r_out, d_out },     u_out_shared);
+                    lb.tucker.core  = tucker_create_weight(tn, core_name,  core_meta,  core_op,         { r_in, r_out, r_e }, core_shared, /*forbid_cpu_extra=*/true);
+                    lb.tucker.d_in  = d_in;
+                    lb.tucker.d_out = d_out;
+                    if (ggml_tensor * sc_meta = ml.get_tensor_meta((base + ".tucker.scale").c_str())) {
+                        if (sc_meta->ne[0] != n_expert || sc_meta->ne[1] != 1) {
+                            throw std::runtime_error(format("tucker: '%s.tucker.scale' length %lld != n_expert=%lld",
+                                    base.c_str(), (long long) sc_meta->ne[0], (long long) n_expert));
+                        }
+                        if (sc_meta->type != GGML_TYPE_F32 && sc_meta->type != GGML_TYPE_F16) {
+                            throw std::runtime_error(format("tucker: '%s.tucker.scale' must be F32 or F16", base.c_str()));
+                        }
+                        lb.tucker.scale = ml.create_tensor(ctx, base + ".tucker.scale", { n_expert }, 0);
+                    }
+                } else if (ue_meta) {
+                    throw std::runtime_error(format("tucker: '%s.tucker.u_e' found without matching core tensor", base.c_str()));
                 }
             }
         };
@@ -3784,31 +3998,6 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             ggml_set_name(ph, base.c_str());
             littlebit.emplace(ph, lb);
             return ph;
-        };
-
-        auto read_gguf_int_opt = [&](const std::string & key, int64_t def_val) -> int64_t {
-            const int kd = gguf_find_key(ml.meta.get(), key.c_str());
-            if (kd < 0) {
-                return def_val;
-            }
-            const enum gguf_type kt = gguf_get_kv_type(ml.meta.get(), kd);
-            if (kt == GGUF_TYPE_UINT32) {
-                return (int64_t) gguf_get_val_u32(ml.meta.get(), kd);
-            }
-            if (kt == GGUF_TYPE_INT32) {
-                return (int64_t) gguf_get_val_i32(ml.meta.get(), kd);
-            }
-            if (kt == GGUF_TYPE_UINT64) {
-                const uint64_t v = gguf_get_val_u64(ml.meta.get(), kd);
-                if (v > (uint64_t) INT64_MAX) {
-                    throw std::runtime_error(format("gguf metadata '%s' overflows int64", key.c_str()));
-                }
-                return (int64_t) v;
-            }
-            if (kt == GGUF_TYPE_INT64) {
-                return gguf_get_val_i64(ml.meta.get(), kd);
-            }
-            throw std::runtime_error(format("gguf metadata '%s' has non-integer type %d", key.c_str(), (int) kt));
         };
 
         auto load_svdquant_branch = [&](const std::string & base,
@@ -4176,6 +4365,36 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             return register_littlebit_placeholder(base, stack, d_in, d_out, n_expert, lb);
         };
 
+        // Standalone 3D/4D Cross-Expert & Cross-Layer Tucker MoE linear (used when no base quantized residual
+        // weight is stored and the expert stack is represented purely by Tucker + optional SpQR/bias/Super-Expert).
+        auto create_tucker_linear = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) -> ggml_tensor * {
+            if (ne.size() != 3) {
+                return nullptr;
+            }
+            const std::string base = tn.str();
+            std::string core_name;
+            bool core_shared = false;
+            ggml_tensor * core_meta = tucker_resolve_meta(tn, base, "core", core_name, core_shared);
+            if (!core_meta) {
+                return nullptr;
+            }
+            const int64_t d_in     = *ne.begin();
+            const int64_t d_out    = *(ne.begin() + 1);
+            const int64_t n_expert = *(ne.begin() + 2);
+            ggml_tensor * aux_meta = ml.get_tensor_meta((base + ".tucker.u_e").c_str());
+            if (!aux_meta) {
+                aux_meta = core_meta;
+            }
+            ggml_backend_buffer_type_t buft = littlebit_buft(tn, aux_meta);
+            ggml_context * ctx = ctx_for_buft(buft);
+            llama_littlebit_linear lb{};
+            load_tier2_enhancements(tn, base, /*stack=*/true, d_in, d_out, n_expert, ctx, lb);
+            if (!lb.tucker.is_active()) {
+                return nullptr;
+            }
+            return register_littlebit_placeholder(base, /*stack=*/true, d_in, d_out, n_expert, lb);
+        };
+
         // Which tensors base-weight ZeRO-3 may keep as a host mapping: the weights a full fine-tune trains (not the token embedding or the rope tables, which the trainer never
         // trains), and only in the architectures whose graph builders read them through the model slots. Quantized tensors are frozen and stay on the device.
         auto zero3_shard_eligible = [&](llm_tensor which, const ggml_tensor * t_meta, int duplicated) {
@@ -4211,6 +4430,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 }
                 // QTIP Viterbi bitshift trellis VQ: "<name>.qtip.*"
                 if (ggml_tensor * ph = create_qtip_linear(tn, ne)) {
+                    return ph;
+                }
+                // Standalone 3D/4D Cross-Expert / Cross-Layer Tucker MoE: "<name>.tucker.*" / "tucker_group.{g}.*"
+                if (ggml_tensor * ph = create_tucker_linear(tn, ne)) {
                     return ph;
                 }
                 if (flags & TENSOR_NOT_REQUIRED) {
@@ -4371,6 +4594,34 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             ggml_tensor * created = ml.create_tensor(ctx, tn, ne, flags);
             if (created && zero3_dev_of) {
                 zero3_dev[created] = zero3_dev_of;
+            }
+            // Optional Tier-2 overlays (.se_ids/.se_weights, .lb.bias, .lb.sparse_*, .tucker.*) on standard native
+            // GGML quantized/dense 3D MoE expert tensors (e.g. Q4_K blk.{L}.ffn_{gate,up,down}_exps.weight).
+            if (created && ne.size() == 3 && littlebit.find(created) == littlebit.end()) {
+                const std::string base = tn.str();
+                ggml_tensor * t2_meta = ml.get_tensor_meta((base + ".se_ids").c_str());
+                if (!t2_meta) {
+                    t2_meta = ml.get_tensor_meta((base + ".lb.bias").c_str());
+                }
+                if (!t2_meta) {
+                    t2_meta = ml.get_tensor_meta((base + ".lb.sparse_row_ptr").c_str());
+                }
+                if (!t2_meta) {
+                    std::string core_name;
+                    bool core_shared = false;
+                    t2_meta = tucker_resolve_meta(tn, base, "core", core_name, core_shared);
+                }
+                if (!t2_meta) {
+                    t2_meta = ml.get_tensor_meta((base + ".tucker.u_e").c_str());
+                }
+                if (t2_meta) {
+                    ggml_backend_buffer_type_t t2_buft = littlebit_buft(tn, t2_meta);
+                    ggml_context * t2_ctx = ctx_for_buft(t2_buft);
+                    llama_littlebit_linear lb{};
+                    lb.dense_weight = created;
+                    load_tier2_enhancements(tn, base, /*stack=*/true, created->ne[0], created->ne[1], created->ne[2], t2_ctx, lb);
+                    littlebit.emplace(created, lb);
+                }
             }
             return created;
         };
@@ -9522,7 +9773,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.ssm_f_a  = create_tensor(tn(LLM_TENSOR_SSM_F_A,  "weight", i), {n_embd, head_kda}, 0);
                             layer.ssm_f_b  = create_tensor(tn(LLM_TENSOR_SSM_F_B,  "weight", i), {head_kda, d_inner}, 0);
                             layer.ssm_beta = create_tensor(tn(LLM_TENSOR_SSM_BETA, "weight", i), {n_embd, n_head}, 0);
-                            layer.ssm_a    = create_tensor(tn(LLM_TENSOR_SSM_A, i), {1, n_head, 1, 1}, 0); // -exp(A_log), converted
+                            layer.ssm_a    = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN, i), {1, n_head, 1, 1}, 0); // -exp(A_log), converted
                             layer.ssm_dt_b = create_tensor(tn(LLM_TENSOR_SSM_DT, "bias", i), {d_inner}, 0);
                             layer.ssm_g_a  = create_tensor(tn(LLM_TENSOR_SSM_G_A,  "weight", i), {n_embd, head_kda}, 0);
                             layer.ssm_g_b  = create_tensor(tn(LLM_TENSOR_SSM_G_B,  "weight", i), {head_kda, d_inner}, 0);
@@ -10136,10 +10387,17 @@ void llama_model::build_glm_dsa_absorb_weights() {
         const int64_t lora = w->ne[0], nh = w->ne[1] / (hk + hv);
 
         const bool need_v = w->type != GGML_TYPE_F32; // F32 wkv_b: the V side uses views of it directly
+        // Store derived absorbed weights in F16 for non-F32 wkv_b (halves VRAM and decode read bandwidth;
+        // F16's 11-bit mantissa is exact for F16 weights and adds <= 2^-11 relative rounding on quantized wkv_b).
+        // Set LLAMA_GLM_DSA_ABSORB_F32=1 to keep exact F32.
+        const char * f32_env = getenv("LLAMA_GLM_DSA_ABSORB_F32");
+        const bool use_f16 = (w->type != GGML_TYPE_F32) && !(f32_env && f32_env[0] != '\0' && strcmp(f32_env, "0") != 0);
+        const ggml_type absorb_type = use_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
         ggml_init_params ip = { ggml_tensor_overhead() * 3 + 1024, nullptr, true };
         ggml_context_ptr ctx_ptr(ggml_init(ip));
-        ggml_tensor * t  = ggml_new_tensor_3d(ctx_ptr.get(), GGML_TYPE_F32, hk, lora, nh);
-        ggml_tensor * tv = need_v ? ggml_new_tensor_3d(ctx_ptr.get(), GGML_TYPE_F32, lora, hv, nh) : nullptr;
+        ggml_tensor * t  = ggml_new_tensor_3d(ctx_ptr.get(), absorb_type, hk, lora, nh);
+        ggml_tensor * tv = need_v ? ggml_new_tensor_3d(ctx_ptr.get(), absorb_type, lora, hv, nh) : nullptr;
         ggml_set_name(t, format("blk.%u.attn_k_b_absorb.weight", il).c_str());
         if (tv) ggml_set_name(tv, format("blk.%u.attn_v_b_absorb.weight", il).c_str());
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), ggml_backend_buffer_get_type(w->buffer));
@@ -10149,17 +10407,21 @@ void llama_model::build_glm_dsa_absorb_weights() {
         }
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+        // Bulk transfer the entire wkv_b tensor once instead of nh*(hk+hv) per-row GPU->CPU copies (32k syncs/layer).
         const size_t row_bytes = ggml_row_size(w->type, lora);
-        std::vector<uint8_t> raw(row_bytes);
-        std::vector<float>   row((size_t) lora);
-        std::vector<float>   out((size_t) hk * lora * nh), outv(need_v ? (size_t) lora * hv * nh : 0);
+        const size_t n_rows    = (size_t) nh * (size_t) (hk + hv);
+        std::vector<uint8_t> raw_all(n_rows * row_bytes);
+        ggml_backend_tensor_get(w, raw_all.data(), 0, raw_all.size());
+
+        std::vector<float> row((size_t) lora);
+        std::vector<float> out((size_t) hk * lora * nh), outv(need_v ? (size_t) lora * hv * nh : 0);
         for (int64_t h = 0; h < nh; ++h) {
             for (int64_t d = 0; d < hk + hv; ++d) {
-                ggml_backend_tensor_get(w, raw.data(), (size_t) (h * (hk + hv) + d) * row_bytes, row_bytes);
+                const uint8_t * raw_row = raw_all.data() + (size_t) (h * (hk + hv) + d) * row_bytes;
                 if (w->type == GGML_TYPE_F32) {
-                    memcpy(row.data(), raw.data(), row_bytes);
+                    memcpy(row.data(), raw_row, row_bytes);
                 } else {
-                    tr->to_float(raw.data(), row.data(), lora);
+                    tr->to_float(raw_row, row.data(), lora);
                 }
                 if (d >= hk) { // V rows are already [lora] contiguous: [lora, hv, n_head]
                     if (need_v) memcpy(outv.data() + (size_t) (h * hv + (d - hk)) * lora, row.data(), (size_t) lora * sizeof(float));
@@ -10170,10 +10432,22 @@ void llama_model::build_glm_dsa_absorb_weights() {
                 }
             }
         }
-        ggml_backend_tensor_set(t, out.data(), 0, out.size() * sizeof(float));
-        if (tv) {
-            ggml_backend_tensor_set(tv, outv.data(), 0, outv.size() * sizeof(float));
-            layer.wv_b = tv;
+        if (use_f16) {
+            std::vector<ggml_fp16_t> out_f16(out.size());
+            ggml_fp32_to_fp16_row(out.data(), out_f16.data(), (int64_t) out.size());
+            ggml_backend_tensor_set(t, out_f16.data(), 0, out_f16.size() * sizeof(ggml_fp16_t));
+            if (tv) {
+                std::vector<ggml_fp16_t> outv_f16(outv.size());
+                ggml_fp32_to_fp16_row(outv.data(), outv_f16.data(), (int64_t) outv.size());
+                ggml_backend_tensor_set(tv, outv_f16.data(), 0, outv_f16.size() * sizeof(ggml_fp16_t));
+                layer.wv_b = tv;
+            }
+        } else {
+            ggml_backend_tensor_set(t, out.data(), 0, out.size() * sizeof(float));
+            if (tv) {
+                ggml_backend_tensor_set(tv, outv.data(), 0, outv.size() * sizeof(float));
+                layer.wv_b = tv;
+            }
         }
         layer.wk_b = t;
         std::vector<ggml_backend_buffer_ptr> bufs;

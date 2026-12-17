@@ -1,0 +1,300 @@
+#version 450
+
+// Subgroup-cooperative chunked-LDS GGML_OP_BITCOS_MUL_MAT and GGML_OP_BITCOS_MUL_MAT_ID (decode / small-batch):
+// 8 virtual warps of 32 lanes (256 threads), 4 output rows per virtual warp = 32 rows/workgroup.
+// Each 1024-float chunk of x is cooperatively loaded ONCE into a 4.1 KiB bank-conflict-free LDS tile
+// (stride 33 per 32-element word), then reused across all 32 output rows.
+// Prefetches all 4 rows' bitmap words upfront, then runs a 4-way unrolled zero-skipping loop that
+// issues 4 independent LDS loads back-to-back with branchless IEEE-754 sign-bit XOR (4x LDS latency hiding).
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+#define LANE_W        32u
+#define ROWS_PER_WARP 4u
+#define ROWS_PER_BLK  32u
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0)  readonly buffer BM0  { uint  bmw[];  };
+layout(binding = 1)  readonly buffer SG0  { uint  sgw[];  };
+layout(binding = 2)  readonly buffer OFF0 { int   offw[]; };
+layout(binding = 3)  readonly buffer SC0  { uint  scw[];  };
+layout(binding = 4)  readonly buffer X0   { float xv[];   };
+layout(binding = 5)  readonly buffer IDS0 { int   idsv[]; };
+layout(binding = 6)  readonly buffer B0   { uint  bw[];   };
+layout(binding = 7)  readonly buffer RP0  { int   rpw[];  };
+layout(binding = 8)  readonly buffer CI0  { int   ciw[];  };
+layout(binding = 9)  readonly buffer CV0  { uint  cvw[];  };
+layout(binding = 10) buffer          D0   { float dv[];   };
+
+layout(push_constant) uniform PushConstants {
+    uint d_out, d_in, bm_row_bytes, flags;
+    uint n_used, n_x, n_expert, c0;
+    uint bm_off, bm_nb1, bm_nb2;
+    uint sg_off, sg_words;
+    uint off_off;
+    uint sc_off, sc_nb1;
+    uint b_off, b_nb1;
+    uint x_off, x_nb1, x_nb2;
+    uint ids_off, ids_s0, ids_s1;
+    uint rp_off, ci_off, cv_off;
+    uint d_off;
+};
+
+shared float sh_x[32u * 33u]; // 4,224 B bank-conflict-free 1024-float activation chunk
+
+uint byte_at_bm(const uint byte_pos) {
+    return (bmw[byte_pos >> 2] >> (8u * (byte_pos & 3u))) & 0xFFu;
+}
+
+float read_scale(const uint byte_pos, const uint is_f16) {
+    if (is_f16 != 0u) {
+        const vec2 p = unpackHalf2x16(scw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(scw[byte_pos >> 2]);
+}
+
+float read_bias(const uint byte_pos, const uint is_f16) {
+    if (is_f16 != 0u) {
+        const vec2 p = unpackHalf2x16(bw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(bw[byte_pos >> 2]);
+}
+
+float read_csr_val(const uint p_idx, const uint is_f16) {
+    if (is_f16 != 0u) {
+        const uint byte_pos = cv_off + p_idx * 2u;
+        const vec2 p = unpackHalf2x16(cvw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(cvw[(cv_off >> 2) + p_idx]);
+}
+
+uint warp_prefix_inc32(uint v, const uint lane) {
+    uint t;
+    t = subgroupShuffleUp(v, 1u);  if (lane >= 1u)  v += t;
+    t = subgroupShuffleUp(v, 2u);  if (lane >= 2u)  v += t;
+    t = subgroupShuffleUp(v, 4u);  if (lane >= 4u)  v += t;
+    t = subgroupShuffleUp(v, 8u);  if (lane >= 8u)  v += t;
+    t = subgroupShuffleUp(v, 16u); if (lane >= 16u) v += t;
+    return v;
+}
+
+float warp_reduce_sum32(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    const uint lane    = gl_LocalInvocationID.x; // 0..31
+    const uint warp_id = gl_LocalInvocationID.y; // 0..7
+    const uint tid     = warp_id * 32u + lane;   // 0..255
+    const uint gc      = c0 + gl_WorkGroupID.y;
+    const uint r_blk   = gl_WorkGroupID.x * ROWS_PER_BLK;
+    const uint r_base  = r_blk + warp_id * ROWS_PER_WARP;
+
+    const uint is_id         = (flags >> 0) & 1u;
+    const uint per_row_scale = (flags >> 1) & 1u;
+    const uint scale_f16     = (flags >> 2) & 1u;
+    const uint has_bias      = (flags >> 3) & 1u;
+    const uint bias_f16      = (flags >> 4) & 1u;
+    const uint has_csr       = (flags >> 5) & 1u;
+    const uint csr_f16       = (flags >> 6) & 1u;
+
+    const uint tok  = gc / n_used;
+    const uint slot = gc % n_used;
+
+    uint e = 0u;
+    if (is_id != 0u) {
+        const int e_i = idsv[ids_off + tok * ids_s1 + slot * ids_s0];
+        if (e_i < 0 || uint(e_i) >= n_expert) {
+            if (tid < ROWS_PER_BLK) {
+                const uint r = r_blk + tid;
+                if (r < d_out) {
+                    dv[d_off + gc * d_out + r] = 0.0;
+                }
+            }
+            return;
+        }
+        e = uint(e_i);
+    }
+
+    if (r_blk >= d_out) {
+        return;
+    }
+
+    const uint x_base   = x_off + ((is_id != 0u) ? (tok * x_nb2 + (slot % n_x) * x_nb1) : (tok * x_nb1));
+    const uint last_id  = gl_SubgroupInvocationID | 31u;
+    const uint n_words  = (d_in + 31u) >> 5;
+    const uint sh_w_off = lane * 33u;
+
+    uint  nz_base[ROWS_PER_WARP];
+    bool  r_active[ROWS_PER_WARP];
+    uint  bm_row[ROWS_PER_WARP];
+    bool  bm_al[ROWS_PER_WARP];
+    float acc[ROWS_PER_WARP];
+
+    [[unroll]] for (uint k = 0u; k < ROWS_PER_WARP; ++k) {
+        const uint rk = r_base + k;
+        acc[k] = 0.0;
+        if (rk < d_out) {
+            const uint ridx = e * d_out + rk;
+            const uint s0   = uint(offw[off_off + ridx]);
+            const uint s1   = uint(offw[off_off + ridx + 1u]);
+            nz_base[k]  = s0;
+            r_active[k] = (s0 < s1);
+            bm_row[k]   = bm_off + e * bm_nb2 + rk * bm_nb1;
+            bm_al[k]    = ((bm_row[k] & 3u) == 0u);
+        } else {
+            nz_base[k]  = 0u;
+            r_active[k] = false;
+            bm_row[k]   = 0u;
+            bm_al[k]    = false;
+        }
+    }
+
+    // Cooperative chunked-LDS loop: 1024 floats (32 bitmap words) per chunk
+    const uint ld_w   = tid >> 3;        // 0..31
+    const uint ld_sub = (tid & 7u) << 2; // 0, 4, ..., 28
+    const uint sh_ld  = ld_w * 33u + ld_sub;
+
+    for (uint w0 = 0u; w0 < n_words; w0 += LANE_W) {
+        const uint col_ld = (w0 << 5) + (tid << 2);
+        if (col_ld + 4u <= d_in) {
+            sh_x[sh_ld + 0u] = xv[x_base + col_ld + 0u];
+            sh_x[sh_ld + 1u] = xv[x_base + col_ld + 1u];
+            sh_x[sh_ld + 2u] = xv[x_base + col_ld + 2u];
+            sh_x[sh_ld + 3u] = xv[x_base + col_ld + 3u];
+        } else {
+            sh_x[sh_ld + 0u] = (col_ld + 0u < d_in) ? xv[x_base + col_ld + 0u] : 0.0;
+            sh_x[sh_ld + 1u] = (col_ld + 1u < d_in) ? xv[x_base + col_ld + 1u] : 0.0;
+            sh_x[sh_ld + 2u] = (col_ld + 2u < d_in) ? xv[x_base + col_ld + 2u] : 0.0;
+            sh_x[sh_ld + 3u] = (col_ld + 3u < d_in) ? xv[x_base + col_ld + 3u] : 0.0;
+        }
+        barrier();
+
+        const uint w    = w0 + lane;
+        const uint col0 = w << 5;
+        const uint b0   = w << 2;
+        const bool w_ok = (w < n_words);
+        const uint rem_bits = w_ok ? (d_in - col0) : 0u;
+
+        // Prefetch all 4 rows' bitmap words upfront so global DRAM latency overlaps
+        uint masks[ROWS_PER_WARP];
+        [[unroll]] for (uint k = 0u; k < ROWS_PER_WARP; ++k) {
+            uint m = 0u;
+            if (r_active[k] && w_ok) {
+                if (bm_al[k] && b0 + 4u <= bm_row_bytes) {
+                    m = bmw[(bm_row[k] >> 2) + w];
+                } else {
+                    const uint rem_b = min(4u, bm_row_bytes - b0);
+                    for (uint bi = 0u; bi < rem_b; ++bi) {
+                        m |= byte_at_bm(bm_row[k] + b0 + bi) << (bi << 3);
+                    }
+                }
+                if (rem_bits < 32u) {
+                    m &= (1u << rem_bits) - 1u;
+                }
+            }
+            masks[k] = m;
+        }
+
+        // Compute prefix sums & prefetch all 4 rows' sign windows before the LDS loops
+        uint pops[ROWS_PER_WARP];
+        uint signs_w[ROWS_PER_WARP];
+        [[unroll]] for (uint k = 0u; k < ROWS_PER_WARP; ++k) {
+            if (!r_active[k]) {
+                pops[k]    = 0u;
+                signs_w[k] = 0u;
+                continue;
+            }
+            const uint pop     = uint(bitCount(masks[k]));
+            const uint incl    = warp_prefix_inc32(pop, lane);
+            const uint excl    = incl - pop;
+            const uint warp_nz = subgroupShuffle(incl, last_id);
+            pops[k] = pop;
+            uint sw = 0u;
+            if (pop != 0u) {
+                const uint nz_pos = nz_base[k] + excl;
+                const uint sb0    = sg_off + (nz_pos >> 3);
+                const uint sw0    = sb0 >> 2;
+                const uint sbit0  = ((sb0 & 3u) << 3) + (nz_pos & 7u);
+                const uint lo     = (sw0 < sg_words) ? sgw[sw0] : 0u;
+                const uint hi     = (sw0 + 1u < sg_words) ? sgw[sw0 + 1u] : 0u;
+                sw = (sbit0 == 0u) ? lo : ((lo >> sbit0) | (hi << (32u - sbit0)));
+            }
+            signs_w[k]  = sw;
+            nz_base[k] += warp_nz;
+        }
+
+        // 4-way unrolled zero-skipping accumulation over bank-conflict-free LDS with sign-bit XOR
+        [[unroll]] for (uint k = 0u; k < ROWS_PER_WARP; ++k) {
+            uint rem = pops[k];
+            if (rem == 0u) {
+                continue;
+            }
+            uint  mask = masks[k];
+            uint  ns   = ~signs_w[k];
+            float a    = acc[k];
+            while (rem >= 4u) {
+                const uint b0i = uint(findLSB(mask)); mask &= mask - 1u;
+                const uint b1i = uint(findLSB(mask)); mask &= mask - 1u;
+                const uint b2i = uint(findLSB(mask)); mask &= mask - 1u;
+                const uint b3i = uint(findLSB(mask)); mask &= mask - 1u;
+                const float x0 = uintBitsToFloat(floatBitsToUint(sh_x[sh_w_off + b0i]) ^ (ns << 31u));
+                const float x1 = uintBitsToFloat(floatBitsToUint(sh_x[sh_w_off + b1i]) ^ ((ns << 30u) & 0x80000000u));
+                const float x2 = uintBitsToFloat(floatBitsToUint(sh_x[sh_w_off + b2i]) ^ ((ns << 29u) & 0x80000000u));
+                const float x3 = uintBitsToFloat(floatBitsToUint(sh_x[sh_w_off + b3i]) ^ ((ns << 28u) & 0x80000000u));
+                a += (x0 + x1) + (x2 + x3);
+                ns  >>= 4u;
+                rem  -= 4u;
+            }
+            while (mask != 0u) {
+                const uint  bi = uint(findLSB(mask));
+                mask &= mask - 1u;
+                a += uintBitsToFloat(floatBitsToUint(sh_x[sh_w_off + bi]) ^ (ns << 31u));
+                ns >>= 1u;
+            }
+            acc[k] = a;
+        }
+        barrier();
+    }
+
+    const uint sc_elem = (scale_f16 != 0u) ? 2u : 4u;
+    const uint b_elem  = (bias_f16 != 0u) ? 2u : 4u;
+
+    [[unroll]] for (uint k = 0u; k < ROWS_PER_WARP; ++k) {
+        const uint rk = r_base + k;
+        if (rk >= d_out) {
+            continue;
+        }
+        const float dot_val = r_active[k] ? warp_reduce_sum32(acc[k]) : 0.0;
+        float csr_v = 0.0;
+        if (has_csr != 0u) {
+            const uint ridx = e * d_out + rk;
+            const int  p0   = rpw[rp_off + ridx];
+            const int  p1   = rpw[rp_off + ridx + 1u];
+            float c_acc = 0.0;
+            for (int p = p0 + int(lane); p < p1; p += int(LANE_W)) {
+                const uint col = uint(ciw[ci_off + uint(p)]);
+                c_acc = fma(read_csr_val(uint(p), csr_f16), xv[x_base + col], c_acc);
+            }
+            csr_v = warp_reduce_sum32(c_acc);
+        }
+        if (lane == 0u) {
+            const uint  sc_idx = (per_row_scale != 0u) ? rk : 0u;
+            const float sc     = read_scale(sc_off + e * sc_nb1 + sc_idx * sc_elem, scale_f16);
+            const float bv     = (has_bias != 0u) ? read_bias(b_off + e * b_nb1 + rk * b_elem, bias_f16) : 0.0;
+            dv[d_off + gc * d_out + rk] = fma(sc, dot_val, bv) + csr_v;
+        }
+    }
+}

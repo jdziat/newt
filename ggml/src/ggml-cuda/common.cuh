@@ -25,8 +25,10 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(GGML_USE_HIP)
@@ -410,14 +412,27 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
+template <int width>
+static __device__ __forceinline__ unsigned ggml_cuda_subwarp_mask() {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (width < WARP_SIZE) {
+        unsigned lane;
+        asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+        return ((1u << width) - 1u) << (lane & ~(unsigned)(width - 1));
+    }
+#endif
+    return 0xffffffffu;
+}
+
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
+    const unsigned mask = ggml_cuda_subwarp_mask<width>();
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    return __reduce_add_sync(0xffffffff, x);
+    return __reduce_add_sync(mask, x);
 #else
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
-        x += __shfl_xor_sync(0xffffffff, x, offset, width);
+        x += __shfl_xor_sync(mask, x, offset, width);
     }
     return x;
 #endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
@@ -425,19 +440,21 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
+    const unsigned mask = ggml_cuda_subwarp_mask<width>();
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
-        x += __shfl_xor_sync(0xffffffff, x, offset, width);
+        x += __shfl_xor_sync(mask, x, offset, width);
     }
     return x;
 }
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
+    const unsigned mask = ggml_cuda_subwarp_mask<width>();
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
-        a.x += __shfl_xor_sync(0xffffffff, a.x, offset, width);
-        a.y += __shfl_xor_sync(0xffffffff, a.y, offset, width);
+        a.x += __shfl_xor_sync(mask, a.x, offset, width);
+        a.y += __shfl_xor_sync(mask, a.y, offset, width);
     }
     return a;
 }
@@ -445,9 +462,10 @@ static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ half2 warp_reduce_sum(half2 a) {
 #ifdef FP16_AVAILABLE
+    const unsigned mask = ggml_cuda_subwarp_mask<width>();
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
-        a = __hadd2(a, __shfl_xor_sync(0xffffffff, a, offset, width));
+        a = __hadd2(a, __shfl_xor_sync(mask, a, offset, width));
     }
     return a;
 
@@ -462,9 +480,10 @@ static __device__ __forceinline__ int warp_reduce_all(int x) {
     if (width == ggml_cuda_get_physical_warp_size()) {
         return __all_sync(0xffffffff, x);
     } else {
+        const unsigned mask = ggml_cuda_subwarp_mask<width>();
 #pragma unroll
         for (int offset = width/2; offset > 0; offset >>= 1) {
-            x = __shfl_xor_sync(0xffffffff, x, offset, width) && x;
+            x = __shfl_xor_sync(mask, x, offset, width) && x;
         }
         return x;
     }
@@ -475,9 +494,10 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
     if (width == ggml_cuda_get_physical_warp_size()) {
         return __any_sync(0xffffffff, x);
     } else {
+        const unsigned mask = ggml_cuda_subwarp_mask<width>();
 #pragma unroll
         for (int offset = width/2; offset > 0; offset >>= 1) {
-            x = __shfl_xor_sync(0xffffffff, x, offset, width) || x;
+            x = __shfl_xor_sync(mask, x, offset, width) || x;
         }
         return x;
     }
@@ -485,9 +505,10 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
+    const unsigned mask = ggml_cuda_subwarp_mask<width>();
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
-        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, width));
+        x = fmaxf(x, __shfl_xor_sync(mask, x, offset, width));
     }
     return x;
 }
@@ -495,9 +516,10 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 template<typename T, int width = WARP_SIZE>
 static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
     const int lane_id = threadIdx.x % width;
+    const unsigned mask = ggml_cuda_subwarp_mask<width>();
 #pragma unroll
     for (int offset = 1; offset < width; offset <<= 1) {
-        const T t = __shfl_up_sync(0xffffffff, x, offset, width);
+        const T t = __shfl_up_sync(mask, x, offset, width);
         if (lane_id >= offset) {
             x += t;
         }
@@ -1151,6 +1173,60 @@ const ggml_cuda_device_info & ggml_cuda_info();
 
 void ggml_cuda_set_device(int device);
 int ggml_cuda_get_device();
+
+// CUDA Programmatic Dependent Launch (PDL) for Hopper (sm_90+) / Blackwell (sm_120a):
+// Overlaps dependent decode kernel launch + weight/LUT preamble with preceding kernel epilogue.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define GGML_CUDA_PDL_WAIT()    asm volatile("griddepcontrol.wait;\n" ::: "memory")
+#define GGML_CUDA_PDL_TRIGGER() asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory")
+#else
+#define GGML_CUDA_PDL_WAIT()    do {} while (0)
+#define GGML_CUDA_PDL_TRIGGER() do {} while (0)
+#endif
+
+static inline bool ggml_cuda_pdl_enabled(const int dev = -1) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    static const int env_pdl = []() -> int {
+        const char * env = std::getenv("LLAMA_CUDA_PDL");
+        if (env == nullptr || env[0] == '\0') {
+            return 1; // default ON on sm_90+ / sm_120a
+        }
+        return (std::atoi(env) != 0) ? 1 : 0;
+    }();
+    if (!env_pdl) {
+        return false;
+    }
+    const int d  = (dev >= 0) ? dev : ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[d].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 900;
+#else
+    GGML_UNUSED(dev);
+    return false;
+#endif
+}
+
+template <typename KernelFunc, typename... Args>
+static inline void ggml_cuda_launch_kernel_pdl(
+        const dim3 & grid, const dim3 & block, size_t smem, cudaStream_t stream,
+        KernelFunc kernel, Args &&... args) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    if (ggml_cuda_pdl_enabled()) {
+        cudaLaunchAttribute attr = {};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t config = {};
+        config.gridDim          = grid;
+        config.blockDim         = block;
+        config.dynamicSmemBytes = smem;
+        config.stream           = stream;
+        config.attrs            = &attr;
+        config.numAttrs         = 1;
+        CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...));
+        return;
+    }
+#endif
+    kernel<<<grid, block, smem, stream>>>(std::forward<Args>(args)...);
+}
 
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;

@@ -95,7 +95,7 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
     weights += n_expert_used * row;
     ids += n_experts * row;
 
-    constexpr int experts_per_thread = (n_experts > WARP_SIZE) ? n_experts / WARP_SIZE : 1;
+    constexpr int experts_per_thread = (n_experts + WARP_SIZE - 1) / WARP_SIZE;
 
     float wt[experts_per_thread];
 
@@ -112,10 +112,11 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
     }
 
     if (!config.delayed_softmax) {
+        constexpr bool use_limit = (n_experts % WARP_SIZE != 0);
         if (config.use_sigmoid) {
-           sigmoid_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
+           sigmoid_warp_inplace<experts_per_thread, use_limit>(wt, n_experts, threadIdx.x);
         } else {
-           softmax_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
+           softmax_warp_inplace<experts_per_thread, use_limit>(wt, n_experts, threadIdx.x);
         }
     }
 
@@ -301,6 +302,10 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
             topk_moe_cuda<256, has_bias><<<grid_dims, block_dims, 0, stream>>>(logits, weights, ids, bias, n_rows, n_expert_used,
                                                                      clamp_val, scale_val, config);
             break;
+        case 288:
+            topk_moe_cuda<288, has_bias><<<grid_dims, block_dims, 0, stream>>>(logits, weights, ids, bias, n_rows, n_expert_used,
+                                                                     clamp_val, scale_val, config);
+            break;
         case 512:
             topk_moe_cuda<512, has_bias><<<grid_dims, block_dims, 0, stream>>>(logits, weights, ids, bias, n_rows, n_expert_used,
                                                                      clamp_val, scale_val, config);
@@ -367,7 +372,7 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * logits,
                                    const ggml_tensor * ids) {
     const int n_expert = ids->nb[1] / ids->nb[0];
-    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 192 && n_expert != 576) {
+    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 192 && n_expert != 288 && n_expert != 576) {
         return false;
     }
 

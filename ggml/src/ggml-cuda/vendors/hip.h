@@ -48,7 +48,6 @@ typedef hipblasLtHandle_t ggml_blaslt_handle_t;
 #define __SHFL_XOR_SYNC_4(mask, var, laneMask, width) __shfl_xor(var, laneMask, width)
 #define __SHFL_XOR_GET(_1, _2, _3, _4, NAME, ...) NAME
 #define __shfl_xor_sync(...) __SHFL_XOR_GET(__VA_ARGS__, __SHFL_XOR_SYNC_4, __SHFL_XOR_SYNC_3)(__VA_ARGS__)
-#define __ballot_sync(mask, pred) ((uint32_t) __ballot(pred))
 #define __all_sync(mask, var) __all(var)
 #define __any_sync(mask, var) __any(var)
 #define __ballot_sync(mask, var) __ballot(var)

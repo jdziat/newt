@@ -1,0 +1,22 @@
+#version 450
+
+// Fused SCALE -> SILU: dst[i] = silu(scale * x[i] + bias)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X0 { float xv[]; };
+layout(binding = 1) buffer          D0 { float dv[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  n, x_off, d_off; // misalignment in floats
+    float scale, bias;
+};
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= n) {
+        return;
+    }
+    const float v = xv[x_off + gid] * scale + bias;
+    dv[d_off + gid] = v / (1.0 + exp(-v));
+}

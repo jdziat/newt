@@ -13,13 +13,17 @@ Newt preserves upstream `libllama` APIs, `llama-*` binary names, and CMake targe
 
 ## Key Enhancements over Upstream `llama.cpp`
 
-### Ultra-Low-Bit Quantization & QAT (LittleBit)
-- **LittleBit & Track 1 kernels**: fused primary+residual kernels, compact schedules, cross-expert shared basis, and OCP MXINT8 (`G=32`) popcount paths across CPU, CUDA, ROCm/HIP, and Vulkan.
+### Interactive TUI & Ollama-Style CLI (`newt`)
+- **Zero-dependency 5-tab TrueColor TUI (`newt`)**: Models, Live Streaming Chat, Discover & Pull (Hugging Face + Starter Catalog), Doctor (non-destructive GGUF v2/v3 inspector & repairer + environment diagnostics), and Ops (GPU/RAM telemetry, managed `llama-server` lifecycle, and live log tails), with `Ctrl+K` Command Palette, 4 themes, mouse support, and double-`Ctrl+C` exit guard (`docs/tui.md`).
+- **Auto-fit & auto-speculation**: `newt run`, `newt serve`, and `newt check --exact` detect CUDA, ROCm, Metal, Vulkan, and CPU resources and automatically select optimal offload, Flash Attention, and speculative decoding presets.
+
+### Ultra-Low-Bit Quantization & QAT (LittleBit / BITCOS / QTIP / FLUTE)
+- **LittleBit, BITCOS & NestQuant/QTIP/FLUTE kernels**: fused primary+residual kernels, branchless LUT BITCOS + LittleBit sparse CSR + F16 Super-Expert bypass, RDNA4 WMMA grouped GEMMs, sub-group QTIP R2, and OCP MXINT8 (`G=32`) popcount paths across CPU, CUDA, ROCm/HIP, Metal, and Vulkan.
 - **Native QAT toolchain (`llama-lbqat`)**: whitened Dual-SVID initialization, chunked JSD/skew-KL divergences, GSQ binary annealing, QuEST/FWHT rotations, per-expert RCO bit-allocation, and GGUF repackers (`docs/littlebit/`).
 
 ### GPU Backend Optimizations & Architectures
-- **CUDA / Vulkan / ROCm / NPU**: Vulkan MoE token reordering & mixed KV cache, PQ4 MMQ kernels, FlashAttention backward & argsort/top-k correctness fixes, HIP portability fixes, and NPU backend scaffolding.
-- **Extended model coverage**: Qwen4 (dense, MoE, PLE, vision, MTP), GLM-DSA, DeepSeek-V4, Gemma4 (ISWA/audio), and extended GGUF converters.
+- **CUDA / ROCm / Metal / Vulkan / NPU**: fused CUDA/HIP kernels for ZAYA1.5, Qwen4, and Inkling-2-Loop (GQA-grouped Split-KV decode, fused MoE Gate+Up+SwiGLU, fused Block/Message Attention Residuals & MessageGate, fused ShortConv), Metal 4 NAX fusions, Vulkan MoE token reordering & mixed KV cache, PQ4 MMQ kernels, and NPU backend scaffolding.
+- **Extended model coverage**: **Inkling-2-Loop** (recurrent loop layers, ShortConv, BITCOS + Super-Experts, lossless speculative rollback), **ZAYA1.5** (CCA + MoE, native Single-Forward diffusion self-speculation), **Qwen4** (dense, MoE, PLE, GDN, vision, MTP), GLM-DSA, DeepSeek-V4, Gemma4 (ISWA/audio), and extended GGUF converters.
 
 ### Distributed Collectives, Multi-Node Serving & Native Training
 - **Collectives & Parallelism**: TCP and NCCL collectives with ring/star/mesh topologies, Tensor Parallelism (`llama-tp-worker`), Expert Parallelism (EP), and Data Parallelism (DP).

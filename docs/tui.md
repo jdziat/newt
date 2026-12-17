@@ -12,14 +12,19 @@ Run `newt` with no arguments to open the full-screen terminal interface:
 newt
 ```
 
-Navigate across the four views using `1`–`4` or `Tab` / `Shift+Tab`, and press `?` at any time for the shortcut overlay:
+Navigate across the five views using `1`–`5` or `Tab` / `Shift+Tab`, open the **Command Palette** with `Ctrl+K` (or `:`), press `?` for the full shortcut overlay, and press `q` or double-`Ctrl+C` to exit cleanly:
 
 | View | Key | What It Does |
 |---|---|---|
-| **Models** | `1` | Auto-discovers local GGUFs from `~/.newt/models`, Hugging Face cache, Ollama (`~/.ollama/models`), LM Studio, and `./*.gguf`. Shows live hardware fit badges (`✓ GPU`, `~ Partial`, `~ CPU`, `✗ Too Big`, `! Broken`), VRAM/RAM usage bars, and one-key Chat (`Enter`), Serve (`s`), Exact Fit (`f`), Inspect (`i`), and Benchmark (`b`). |
-| **Discover & Pull** | `2` | Shows a starter catalog of popular models pre-scored against your hardware, plus live Hugging Face GGUF search (`/`). Drill into any repo (`v` or `Enter`) to pick a quantization with pre-download fit badges before downloading. |
-| **Inspect & Repair** | `3` | Safely parses any GGUF header (including damaged, big-endian, or truncated files) without crashing, lists every structural error/warning, and runs non-destructive repairs (`r`), chat template injection (`t`), NaN/Inf weight scanning (`w`), and split-shard merging (`m`). |
-| **Server & Hardware** | `4` | Displays detected GPUs/iGPUs, unified memory status, host RAM, CPU cores, running Newt-managed `llama-server` instances with live `/health` probes, stop controls (`x` / `X`), and live server log tails. |
+| **Models** | `1` | Auto-discovers local GGUFs from `~/.newt/models`, Hugging Face cache, Ollama (`~/.ollama/models`), LM Studio, and `./*.gguf`. Shows live hardware fit badges (`✓ GPU`, `~ Partial`, `~ CPU`, `✗ Too Big`, `! Broken`), VRAM/RAM usage bars, and one-key Live Chat (`Enter`), Serve (`s`), Exact Fit (`f`), Inspect (`i`), Benchmark (`b`), and safe Delete (`d`). |
+| **Chat** | `2` | Built-in live streaming chat inside the TUI with markdown formatting, collapsible `<think>` reasoning display, live tok/s telemetry, prompt/generation timing, and model switching without leaving the terminal. |
+| **Discover** | `3` | Shows a starter catalog of popular models pre-scored against your hardware, plus live Hugging Face GGUF search (`/`). Drill into any repo (`v` or `Enter`) to pick a quantization with pre-download fit badges before pulling. |
+| **Doctor** | `4` | Safely parses any GGUF header (including damaged, big-endian, or truncated files) without crashing, lists every structural error/warning, runs non-destructive repairs (`r`), chat template injection (`t`), NaN/Inf weight scanning (`w`), split-shard merging (`m`), and full environment/backend diagnostics. |
+| **Ops** | `5` | Displays detected GPUs/iGPUs, unified memory status, host RAM, CPU cores, running Newt-managed `llama-server` instances with live `/health` probes, stop controls (`x` / `X`), and live server log tails. |
+
+### Themes & Customization
+
+Switch between 4 built-in TrueColor themes (`emerald`, `midnight`, `amber`, `mono`) from the Command Palette (`Ctrl+K`) or CLI (`newt theme midnight`); preferences persist in `~/.newt/config.json`.
 
 ## Ollama-Style CLI Commands
 
@@ -32,17 +37,21 @@ newt ls
 # Inspect detected GPUs, VRAM, Unified Memory, CPU, and RAM
 newt hw
 
+# Run full environment, binary, GPU, and library diagnostics
+newt doctor
+
 # Browse the Starter Catalog (pre-checked against your hardware) or search Hugging Face
 newt search
 newt search qwen3
 newt search bartowski/Llama-3.2-3B-Instruct-GGUF   # inspect quant sizes & fit before pulling
 
-# Pull a model by short alias or Hugging Face repo[:quant]
+# Pull or remove a model
 newt pull llama3.2
 newt pull qwen3:Q8_0
 newt pull bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M
+newt rm llama3.2
 
-# Chat immediately (auto-pulls aliases if missing, auto-fits -ngl / -c / -fa)
+# Chat immediately (auto-pulls aliases if missing, auto-fits -ngl / -c / -fa / spec presets)
 newt run llama3.2
 
 # Check if a local model fits your hardware & validate GGUF integrity
@@ -54,10 +63,12 @@ newt repair ./model.gguf
 newt repair ./model.gguf --chat-template auto
 newt repair ./model.gguf --out ./fixed.gguf --set general.name="My Model"
 
-# Start, list, and stop background OpenAI-compatible servers (llama-server + WebUI)
+# Benchmark, manage servers, or switch TUI themes
+newt bench qwen3
 newt serve qwen3 --port 8080
 newt ps
 newt stop
+newt theme midnight
 ```
 
 ## Hardware Fit Verdicts ("Can I Run This?")

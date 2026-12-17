@@ -1,0 +1,51 @@
+#version 450
+
+// Fused Super-Expert Blend:
+//   Replaces the 5-op sequence emitted by build_littlebit_mm_id / build_tequila_mm_id:
+//     se_mask  = SUPER_EXPERT_ROUTE(ids, se_ids, mode=1)
+//     m_se     = MUL(y_se, se_mask)
+//     inv_mask = SCALE(se_mask, -1.0, +1.0)
+//     m_low    = MUL(y_low, inv_mask)
+//     dst      = ADD(m_se, m_low)
+//   with one streaming select dispatch: dst[r, s, t] = is_se(ids[s, t]) ? y_se[r, s, t] : y_low[r, s, t].
+
+#define WG 256
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer IDS0  { int   idsv[];  };
+layout(binding = 1) readonly buffer SE0   { int   sev[];   };
+layout(binding = 2) readonly buffer YSE0  { float ysev[];  };
+layout(binding = 3) readonly buffer YLOW0 { float ylowv[]; };
+layout(binding = 4) buffer          D0    { float dv[];    };
+
+layout(push_constant) uniform PushConstants {
+    uint d_out, n_used, n_tok, n_se;
+    uint ids_off, ids_s0, ids_s1;
+    uint se_off;
+    uint yse_off, ylow_off, d_off;
+    uint c0;
+};
+
+void main() {
+    const uint r  = gl_WorkGroupID.x * WG + gl_LocalInvocationID.x;
+    const uint gc = c0 + gl_WorkGroupID.y;
+    if (r >= d_out) {
+        return;
+    }
+
+    const uint s = gc % n_used;
+    const uint t = gc / n_used;
+    const int  e = idsv[ids_off + s * ids_s0 + t * ids_s1];
+
+    bool is_se = false;
+    for (uint k = 0u; k < n_se; ++k) {
+        if (sev[se_off + k] == e) {
+            is_se = true;
+            break;
+        }
+    }
+
+    const uint idx = gc * d_out + r;
+    dv[d_off + idx] = is_se ? ysev[yse_off + idx] : ylowv[ylow_off + idx];
+}

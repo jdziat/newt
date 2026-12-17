@@ -265,6 +265,7 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+    bool direct_head = false;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -604,6 +605,38 @@ struct llama_qtip_linear {
     int32_t              group_size  = 256;
 };
 
+// Cross-expert (3D [E, d_out, d_in]) and cross-layer (4D [L, E, d_out, d_in]) Tucker shared-subspace overlay.
+// Computes y_tucker(x, e) = scale[e] * U_out @ C[e] @ (U_in^T @ x), where:
+//   - Direct per-expert core (u_e == nullptr): core [r_in, r_out, n_expert]
+//   - Factorized mode-3/4 core (u_e != nullptr): sum_{k=0}^{r_e-1} u_e[k, e] * core[:, :, k] with core [r_in, r_out, r_e]
+// U_in, U_out (and optionally core) may be shared across layers in a 4D layer group (`tucker_group.{g}.{proj}.*`),
+// and U_in may be shared across gate and up projections (`ffn_gu_exps.weight.tucker.u_in`).
+struct llama_tucker_linear {
+    struct ggml_tensor * u_in  = nullptr; // [d_in, r_in]        (F16 / Q8_0 / F32)
+    struct ggml_tensor * u_out = nullptr; // [r_out, d_out]      (F16 / Q8_0 / F32)
+    struct ggml_tensor * core  = nullptr; // [r_in, r_out, r_e]  (F16 / Q8_0 / Q4_K / F32)
+    struct ggml_tensor * u_e   = nullptr; // optional [r_e, n_expert] (F32 / F16)
+    struct ggml_tensor * scale = nullptr; // optional [n_expert]      (F32 / F16)
+    int64_t              d_in  = 0;
+    int64_t              d_out = 0;
+
+    bool is_active() const { return u_in != nullptr && u_out != nullptr && core != nullptr; }
+};
+
+struct ggml_tensor * llama_build_tucker_core_id(
+        struct ggml_context * ctx0,
+        const llama_tucker_linear & tucker,
+        struct ggml_tensor * cur,
+        struct ggml_tensor * ids,
+        struct ggml_tensor * z_in_cached = nullptr);
+
+struct ggml_tensor * llama_build_tucker_mm_id(
+        struct ggml_context * ctx0,
+        const llama_tucker_linear & tucker,
+        struct ggml_tensor * cur,
+        struct ggml_tensor * ids,
+        struct ggml_tensor * z_in_cached = nullptr);
+
 using llama_tequila_map = std::unordered_map<const struct ggml_tensor *, llama_tequila_linear>;
 
 struct llama_littlebit_linear {
@@ -631,6 +664,11 @@ struct llama_littlebit_linear {
     llama_nestquant_e8_linear nestquant_e8;
     llama_flute_linear        flute;
     llama_qtip_linear         qtip;
+    // Optional native GGML weight (e.g. Q4_K / Q5_K / Q6_K) when Tier-2 overlays (.se_ids/.se_weights, .lb.bias, .lb.sparse_*, .tucker.*)
+    // are attached directly to a standard 3D MoE expert stack (used when primary.u == nullptr).
+    struct ggml_tensor * dense_weight     = nullptr;
+    // Optional 3D/4D cross-expert & cross-layer Tucker shared-subspace branch (composable with any residual quantizer or standalone).
+    llama_tucker_linear tucker;
     int act_bits = 16;                  // activation precision (GGUF key littlebit.act_bits; 16: none), plain linears only
 };
 
@@ -954,7 +992,9 @@ struct llm_graph_context {
     ggml_tensor * build_littlebit_mm_id(
             const llama_littlebit_linear & lb,
             ggml_tensor * cur,
-            ggml_tensor * ids) const;
+            ggml_tensor * ids,
+            bool skip_tucker = false,
+            ggml_tensor * tucker_y_pre = nullptr) const;
 
     // y = W x for a LittleBit linear: ggml_littlebit_mul_mat per path, residual path added
     ggml_tensor * build_littlebit_mm(
@@ -981,7 +1021,29 @@ struct llm_graph_context {
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
-              ggml_tensor * ids) const;
+              ggml_tensor * ids,
+              bool          skip_tucker  = false,
+              ggml_tensor * tucker_y_pre = nullptr) const;
+
+    const llama_littlebit_linear * find_littlebit_linear(const ggml_tensor * w) const;
+
+    // Pre-expand Tucker residuals for MoE gate+up (sharing U_in when gate and up point to the same u_in)
+    // so downstream FLUTE/QTIP Gate+Up+SwiGLU kernels remain contiguous and fuse into a single launch.
+    void build_tucker_gate_up_pre(
+              ggml_tensor * up_w,
+              ggml_tensor * gate_w,
+              ggml_tensor * cur,
+              ggml_tensor * ids,
+              ggml_tensor *& y_tk_up,
+              ggml_tensor *& y_tk_gate) const;
+
+    // Hoist shared ffn_down.tucker.u_out outside the MoE weighted sum:
+    // U_out @ (sum_s w_s * (1 - se_mask[s]) * z_core[s]), cutting down.u_out work by n_expert_used.
+    ggml_tensor * build_tucker_down_hoist(
+              ggml_tensor * down_w,
+              ggml_tensor * cur,
+              ggml_tensor * ids,
+              ggml_tensor * weights) const;
 
     ggml_tensor * build_norm(
              ggml_tensor * cur,

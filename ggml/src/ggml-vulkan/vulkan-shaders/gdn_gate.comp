@@ -1,0 +1,28 @@
+#version 450
+
+// Fused Qwen4 / Qwen3.5 GDN gate computation:
+//   dst[i] = softplus(alpha[i] + dt[i % ne0]) * a[i % ne0]
+// Replaces ADD -> SOFTPLUS -> MUL (3 dispatches -> 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer ALPHA0 { float av[];  };
+layout(binding = 1) readonly buffer DT0    { float dtv[]; };
+layout(binding = 2) readonly buffer A0     { float smv[]; };
+layout(binding = 3) buffer          D0     { float dv[];  };
+
+layout(push_constant) uniform PushConstants {
+    uint ne0, n_elem;
+    uint alpha_off, dt_off, a_off, d_off; // misalignment in floats
+};
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= n_elem) {
+        return;
+    }
+    const uint i0 = gid % ne0;
+    const float x = av[alpha_off + gid] + dtv[dt_off + i0];
+    const float sp = (x > 20.0f) ? x : (x < -16.0f) ? exp(x) : log(1.0f + exp(x));
+    dv[d_off + gid] = sp * smv[a_off + i0];
+}

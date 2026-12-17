@@ -819,6 +819,7 @@ const char * common_chat_format_name(common_chat_format format) {
         case COMMON_CHAT_FORMAT_GEMMA4: return "Gemma 4";
         case COMMON_CHAT_FORMAT_DEEPSEEK_V4: return "DeepSeek V4";
         case COMMON_CHAT_FORMAT_QWEN4_XML: return "Qwen4 XML";
+        case COMMON_CHAT_FORMAT_ZAYA_XML: return "ZAYA XML";
         case COMMON_CHAT_FORMAT_PEG_SIMPLE: return "peg-simple";
         case COMMON_CHAT_FORMAT_PEG_NATIVE: return "peg-native";
         case COMMON_CHAT_FORMAT_PEG_CONSTRUCTED: return "peg-constructed";
@@ -2025,6 +2026,47 @@ static common_chat_params common_chat_params_init_qwen3_coder_xml(const common_c
         /* form.val_end     = */ "\n</parameter>\n",
         /* form.tool_end    = */ "</function>\n",
         /* form.scope_end   = */ "</tool_call>",
+    };
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
+
+    return data;
+}
+
+static common_chat_params common_chat_params_init_zaya_xml(const common_chat_template & tmpl, const struct templates_params & params) {
+    common_chat_params data;
+    data.grammar_lazy = params.tools.is_array() && !params.tools.empty() && params.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    data.format       = COMMON_CHAT_FORMAT_ZAYA_XML;
+
+    if (!params.extra_context.contains("enable_thinking")) {
+        data.prompt = apply(tmpl, params, std::nullopt, std::nullopt, json{{"enable_thinking", params.enable_thinking}});
+    } else {
+        data.prompt = apply(tmpl, params);
+    }
+
+    if (string_ends_with(data.prompt, "<think>\n") || string_ends_with(data.prompt, "<think>")) {
+        data.thinking_forced_open = true;
+    }
+
+    data.preserved_tokens = {
+        "<think>",
+        "</think>",
+        "<zyphra_tool_call>",
+        "</zyphra_tool_call>",
+        "<function=",
+        "</function>",
+        "<parameter=",
+        "</parameter>",
+    };
+
+    static const xml_tool_call_format form {
+        /* form.scope_start = */ "<zyphra_tool_call>\n",
+        /* form.tool_start  = */ "<function=",
+        /* form.tool_sep    = */ ">\n",
+        /* form.key_start   = */ "<parameter=",
+        /* form.key_val_sep = */ ">\n",
+        /* form.val_end     = */ "\n</parameter>\n",
+        /* form.tool_end    = */ "</function>\n",
+        /* form.scope_end   = */ "</zyphra_tool_call>",
     };
     build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
@@ -3512,6 +3554,14 @@ static common_chat_params common_chat_templates_apply_jinja(
             params.extra_context["clear_thinking"] = false;
         }
         return common_chat_params_init_glm_4_5(tmpl, params);
+    }
+
+    // ZAYA1.5 XML format detection (<zyphra_tool_call> + <function= + <parameter=)
+    if (src.find("<zyphra_tool_call>") != std::string::npos &&
+        src.find("<function=") != std::string::npos &&
+        src.find("<parameter=") != std::string::npos) {
+        workaround::func_args_not_string(params.messages);
+        return common_chat_params_init_zaya_xml(tmpl, params);
     }
 
     // Qwen3-Coder XML format detection (must come before Hermes 2 Pro)

@@ -175,6 +175,29 @@ static __device__ __forceinline__ float dynaexq_decode_fp8_e4m3(const uint8_t co
     return __uint_as_float(bits);
 }
 
+// Hardware-accelerated FP8 E4M3FN x2 -> FP32 x2 conversion on Ada/Hopper/Blackwell (sm_89+/sm_120a)
+// via PTX cvt.rn.f16x2.e4m3x2 (bit-identical to OCP E4M3FN software decoder, since every finite
+// E4M3FN value is exact in IEEE-754 FP16). Clean software fallback on older CUDA arches and HIP.
+static __device__ __forceinline__ float2 dynaexq_decode_fp8x2_e4m3(const uint16_t codes2) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2_bits;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(codes2));
+    half2 h2;
+    memcpy(&h2, &h2_bits, sizeof(h2));
+    return __half22float2(h2);
+#else
+    return make_float2(
+        dynaexq_decode_fp8_e4m3((uint8_t) (codes2 & 0xFFu)),
+        dynaexq_decode_fp8_e4m3((uint8_t) (codes2 >> 8u)));
+#endif
+}
+
+static __device__ __forceinline__ float dynaexq_dot_fp8x4_f32(const uint32_t w4_bits, const float4 xv) {
+    const float2 w01 = dynaexq_decode_fp8x2_e4m3((uint16_t) (w4_bits & 0xFFFFu));
+    const float2 w23 = dynaexq_decode_fp8x2_e4m3((uint16_t) (w4_bits >> 16u));
+    return fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, w23.y * xv.w)));
+}
+
 // =================================================================================================
 // Warp-Parallel FP8 E4M3 Hot-Expert Override Kernel
 // =================================================================================================
@@ -219,19 +242,28 @@ static __global__ void k_dynaexq_override_fp8_f32(
     const float   * x_col  = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t * x_nb2);
 
     float acc = 0.0f;
-    if (((d_in & 3) == 0) &&
-        (((uintptr_t) w_row & 3u) == 0u) &&
+    if (((d_in & 15) == 0) &&
+        (((uintptr_t) w_row & 15u) == 0u) &&
         (((uintptr_t) x_col & 15u) == 0u)) {
-        const int64_t  d_in4 = d_in >> 2;
-        const uchar4 * w4    = (const uchar4 *) w_row;
-        const float4 * x4    = (const float4 *) x_col;
+        const int64_t  d_in16 = d_in >> 4;
+        const uint4  * w16    = (const uint4  *) w_row;
+        const float4 * x4     = (const float4 *) x_col;
+        for (int64_t i16 = lane_id; i16 < d_in16; i16 += WARP_SIZE) {
+            const uint4  wv = w16[i16];
+            const int64_t xbase = i16 << 2;
+            acc += dynaexq_dot_fp8x4_f32(wv.x, x4[xbase + 0]);
+            acc += dynaexq_dot_fp8x4_f32(wv.y, x4[xbase + 1]);
+            acc += dynaexq_dot_fp8x4_f32(wv.z, x4[xbase + 2]);
+            acc += dynaexq_dot_fp8x4_f32(wv.w, x4[xbase + 3]);
+        }
+    } else if (((d_in & 3) == 0) &&
+               (((uintptr_t) w_row & 3u) == 0u) &&
+               (((uintptr_t) x_col & 15u) == 0u)) {
+        const int64_t    d_in4 = d_in >> 2;
+        const uint32_t * w4    = (const uint32_t *) w_row;
+        const float4   * x4    = (const float4   *) x_col;
         for (int64_t i4 = lane_id; i4 < d_in4; i4 += WARP_SIZE) {
-            const uchar4 wc = w4[i4];
-            const float4 xv = x4[i4];
-            acc += dynaexq_decode_fp8_e4m3(wc.x) * xv.x
-                 + dynaexq_decode_fp8_e4m3(wc.y) * xv.y
-                 + dynaexq_decode_fp8_e4m3(wc.z) * xv.z
-                 + dynaexq_decode_fp8_e4m3(wc.w) * xv.w;
+            acc += dynaexq_dot_fp8x4_f32(w4[i4], x4[i4]);
         }
     } else {
         for (int64_t i = lane_id; i < d_in; i += WARP_SIZE) {

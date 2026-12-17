@@ -189,6 +189,11 @@ llama_context::llama_context(
         // glm-dsa: one cell per position of ONE live sequence (the DSA layers read cell index as token position), so a single
         // unified stream; decode() rejects batches that would break that.
         cparams.kv_unified = true;
+        if (cparams.n_seq_max > 1) {
+            LLAMA_LOG_WARN("%s: glm-dsa: clamping n_seq_max %u to 1 (DSA cache holds one live sequence at a time)\n",
+                    __func__, cparams.n_seq_max);
+            cparams.n_seq_max = 1;
+        }
 
         // DSA cache = 33.8 KB per token (F32, 11 layers): n_ctx is capped at GLM_DSA_MAX_CTX (1.1 GB). One ubatch materialises
         // attention scores of [n_ctx, n_ubatch, 64] per layer, so n_ubatch * n_ctx is capped too (GLM_DSA_MAX_WINDOW_ELEMS;
@@ -342,7 +347,7 @@ llama_context::llama_context(
 
         // graph outputs buffer
         {
-            if (output_reserve(params.n_seq_max) < params.n_seq_max) {
+            if (output_reserve(cparams.n_seq_max) < cparams.n_seq_max) {
                 throw std::runtime_error("failed to reserve initial output buffer");
             }
 

@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // GGML_OP_DSV4_ACTQ
@@ -527,7 +528,6 @@ static __global__ void __launch_bounds__(256) mhc_pre_kernel(const mhc_pre_param
     __shared__ float zsum[MHC_MAX_M];
     __shared__ float wsh[MHC_MAX_M];
     __shared__ float red[256 / WARP_SIZE];
-    __shared__ float inv_sh;
 
     const int64_t t   = blockIdx.x;
     const int     tid = threadIdx.x;
@@ -543,21 +543,76 @@ static __global__ void __launch_bounds__(256) mhc_pre_kernel(const mhc_pre_param
     }
 
     float ss = 0.0f;
-    for (int64_t i = tid; i < K; i += blockDim.x) {
-        ss += xt[i] * xt[i];
+    if ((K & 3) == 0 && ((((uintptr_t) xt) & 15u) == 0u)) {
+        const float4 * x4 = (const float4 *) xt;
+        const int64_t  K4 = K >> 2;
+        for (int64_t i = tid; i < K4; i += blockDim.x) {
+            const float4 v = x4[i];
+            ss = fmaf(v.x, v.x, ss);
+            ss = fmaf(v.y, v.y, ss);
+            ss = fmaf(v.z, v.z, ss);
+            ss = fmaf(v.w, v.w, ss);
+        }
+    } else {
+        for (int64_t i = tid; i < K; i += blockDim.x) {
+            ss = fmaf(xt[i], xt[i], ss);
+        }
     }
     ss = warp_reduce_sum(ss);
     if (tid % WARP_SIZE == 0) {
         red[tid / WARP_SIZE] = ss;
     }
     __syncthreads();
-    if (tid == 0) {
+
+    if (hc == 4) {
+        // Fast warp-parallel path for hc=4 (GLM-5.3 / DeepSeek-V4):
+        // 16 lanes compute the 4x4 softmax + Sinkhorn-Knopp iterations in parallel using warp shuffles
+        // instead of 640 serial FP32 divisions on a single ALU lane.
+        if (tid < 16) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < (int) (256 / WARP_SIZE); ++i) {
+                s += red[i];
+            }
+            const float inv = rsqrtf(s / (float) K + p.rms_eps);
+            const float * b  = p.base;
+            const float * sc = p.scale;
+
+            if (tid < 4) {
+                wsh[tid]     = 1.0f / (1.0f + expf(-((zsum[tid]     * inv) * sc[0] + b[tid])))     + p.hc_eps;
+                wsh[4 + tid] = 2.0f / (1.0f + expf(-((zsum[4 + tid] * inv) * sc[1] + b[4 + tid])));
+            }
+
+            float c = (zsum[8 + tid] * inv) * sc[2] + b[8 + tid];
+            float mx = c;
+            mx = fmaxf(mx, __shfl_xor_sync(0x0000FFFFu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0x0000FFFFu, mx, 2));
+            c = expf(c - mx);
+            float rsum = c;
+            rsum += __shfl_xor_sync(0x0000FFFFu, rsum, 1);
+            rsum += __shfl_xor_sync(0x0000FFFFu, rsum, 2);
+            c = c * (1.0f / rsum) + p.hc_eps;
+
+            for (int it = 0; it < p.iters; ++it) {
+                if (it > 0) {
+                    float rs = c;
+                    rs += __shfl_xor_sync(0x0000FFFFu, rs, 1);
+                    rs += __shfl_xor_sync(0x0000FFFFu, rs, 2);
+                    c *= 1.0f / (rs + p.hc_eps);
+                }
+                float cs = c;
+                cs += __shfl_xor_sync(0x0000FFFFu, cs, 4);
+                cs += __shfl_xor_sync(0x0000FFFFu, cs, 8);
+                c *= 1.0f / (cs + p.hc_eps);
+            }
+            wsh[8 + tid] = c;
+        }
+    } else if (tid == 0) {
         float s = 0.0f;
         for (int i = 0; i < (int) (blockDim.x / WARP_SIZE); ++i) {
             s += red[i];
         }
         const float inv = 1.0f / sqrtf(s / (float) K + p.rms_eps);
-        inv_sh = inv;
 
         const float * b  = p.base;
         const float * sc = p.scale;
@@ -580,8 +635,9 @@ static __global__ void __launch_bounds__(256) mhc_pre_kernel(const mhc_pre_param
                 row[j] = expf(row[j] - mx);
                 sum += row[j];
             }
+            const float inv_sum = 1.0f / sum;
             for (int64_t j = 0; j < hc; ++j) {
-                row[j] = row[j] / sum + p.hc_eps;
+                row[j] = row[j] * inv_sum + p.hc_eps;
             }
         }
         for (int it = 0; it < p.iters; ++it) {
@@ -589,13 +645,15 @@ static __global__ void __launch_bounds__(256) mhc_pre_kernel(const mhc_pre_param
                 for (int64_t i = 0; i < hc; ++i) {   // row normalisation
                     float sum = 0.0f;
                     for (int64_t j = 0; j < hc; ++j) sum += C[i * hc + j];
-                    for (int64_t j = 0; j < hc; ++j) C[i * hc + j] /= (sum + p.hc_eps);
+                    const float inv_s = 1.0f / (sum + p.hc_eps);
+                    for (int64_t j = 0; j < hc; ++j) C[i * hc + j] *= inv_s;
                 }
             }
             for (int64_t j = 0; j < hc; ++j) {       // column normalisation
                 float sum = 0.0f;
                 for (int64_t i = 0; i < hc; ++i) sum += C[i * hc + j];
-                for (int64_t i = 0; i < hc; ++i) C[i * hc + j] /= (sum + p.hc_eps);
+                const float inv_s = 1.0f / (sum + p.hc_eps);
+                for (int64_t i = 0; i < hc; ++i) C[i * hc + j] *= inv_s;
             }
         }
     }
@@ -606,12 +664,30 @@ static __global__ void __launch_bounds__(256) mhc_pre_kernel(const mhc_pre_param
         wt[tid] = wsh[tid];
     }
     float * ut = p.dst + t * p.n_embd;
-    for (int64_t e = tid; e < p.n_embd; e += blockDim.x) {
-        float acc = 0.0f;
-        for (int64_t n = 0; n < hc; ++n) {
-            acc += wsh[n] * xt[n * p.n_embd + e];
+    if ((p.n_embd & 3) == 0 && ((((uintptr_t) ut) & 15u) == 0u) && ((((uintptr_t) xt) & 15u) == 0u)) {
+        const int64_t E4 = p.n_embd >> 2;
+        float4 * ut4 = (float4 *) ut;
+        const float4 * xt4 = (const float4 *) xt;
+        for (int64_t e4 = tid; e4 < E4; e4 += blockDim.x) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int64_t n = 0; n < hc; ++n) {
+                const float  wn = wsh[n];
+                const float4 xv = xt4[n * E4 + e4];
+                acc.x = fmaf(wn, xv.x, acc.x);
+                acc.y = fmaf(wn, xv.y, acc.y);
+                acc.z = fmaf(wn, xv.z, acc.z);
+                acc.w = fmaf(wn, xv.w, acc.w);
+            }
+            ut4[e4] = acc;
         }
-        ut[e] = acc;
+    } else {
+        for (int64_t e = tid; e < p.n_embd; e += blockDim.x) {
+            float acc = 0.0f;
+            for (int64_t n = 0; n < hc; ++n) {
+                acc = fmaf(wsh[n], xt[n * p.n_embd + e], acc);
+            }
+            ut[e] = acc;
+        }
     }
 }
 
@@ -685,6 +761,17 @@ void ggml_cuda_op_mhc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         (const float *) x->data, (const char *) a->data, (const float *) w->data, (float *) dst->data, x->ne[0], x->ne[1], x->ne[2], a->nb[1]);
 }
 
+static bool dsv4_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
 static __global__ void k_q4x_hc_combine_vec4(
         const float4 * __restrict__ R,
         const float4 * __restrict__ y,
@@ -744,6 +831,11 @@ bool ggml_cuda_op_q4x_hc_combine(
         ((((uintptr_t) R->data) & 15) != 0) ||
         ((((uintptr_t) y->data) & 15) != 0) ||
         ((((uintptr_t) dst->data) & 15) != 0)) {
+        return false;
+    }
+    if ((dst->data != R->data && dsv4_tensors_overlap(dst, R)) ||
+        dsv4_tensors_overlap(dst, y) ||
+        dsv4_tensors_overlap(dst, inject)) {
         return false;
     }
     const int64_t n4    = n_embd >> 2;
@@ -824,6 +916,11 @@ bool ggml_cuda_op_q4x_hc_gate_mean(
         ((((uintptr_t) dst->data) & 15) != 0)) {
         return false;
     }
+    if (dsv4_tensors_overlap(dst, xn) ||
+        dsv4_tensors_overlap(dst, up) ||
+        dsv4_tensors_overlap(dst, w)) {
+        return false;
+    }
     const int64_t n4    = n_embd >> 2;
     const int64_t total = n4 * nt;
     if (total <= 0) {
@@ -837,14 +934,62 @@ bool ggml_cuda_op_q4x_hc_gate_mean(
     return true;
 }
 
-template <int NCOLS_DST>
-static __global__ void k_q4x_hc_down_silu_inject_bf16(
-        const uint4  * __restrict__ w_down8,
-        const uint4  * __restrict__ w_inj8,
+// Helper: dot 8 weights (BF16 or F16) packed in uint4 against 2x float4 activations.
+template <bool IS_F16>
+static __device__ __forceinline__ float q4x_hc_dot8_16b(uint4 w, float4 y0, float4 y1) {
+    if constexpr (IS_F16) {
+        const half2 h0 = *reinterpret_cast<const half2 *>(&w.x);
+        const half2 h1 = *reinterpret_cast<const half2 *>(&w.y);
+        const half2 h2 = *reinterpret_cast<const half2 *>(&w.z);
+        const half2 h3 = *reinterpret_cast<const half2 *>(&w.w);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        const float2 f2 = __half22float2(h2);
+        const float2 f3 = __half22float2(h3);
+        return fmaf(f0.x, y0.x, fmaf(f0.y, y0.y,
+               fmaf(f1.x, y0.z, fmaf(f1.y, y0.w,
+               fmaf(f2.x, y1.x, fmaf(f2.y, y1.y,
+               fmaf(f3.x, y1.z,      f3.y * y1.w)))))));
+    } else {
+        const float w0 = __uint_as_float(w.x << 16);
+        const float w1 = __uint_as_float(w.x & 0xFFFF0000u);
+        const float w2 = __uint_as_float(w.y << 16);
+        const float w3 = __uint_as_float(w.y & 0xFFFF0000u);
+        const float w4 = __uint_as_float(w.z << 16);
+        const float w5 = __uint_as_float(w.z & 0xFFFF0000u);
+        const float w6 = __uint_as_float(w.w << 16);
+        const float w7 = __uint_as_float(w.w & 0xFFFF0000u);
+        return fmaf(w0, y0.x, fmaf(w1, y0.y,
+               fmaf(w2, y0.z, fmaf(w3, y0.w,
+               fmaf(w4, y1.x, fmaf(w5, y1.y,
+               fmaf(w6, y1.z,      w7 * y1.w)))))));
+    }
+}
+
+// Helper: dot 1 block_q8_0 (32 int8 weights + f16 scale) against 8x float4 activations.
+static __device__ __forceinline__ float q4x_hc_dot32_q8_0(const block_q8_0 & bk, const float4 * __restrict__ y4) {
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float4 yv = y4[i];
+        const int    o  = i * 4;
+        acc = fmaf((float) bk.qs[o + 0], yv.x, acc);
+        acc = fmaf((float) bk.qs[o + 1], yv.y, acc);
+        acc = fmaf((float) bk.qs[o + 2], yv.z, acc);
+        acc = fmaf((float) bk.qs[o + 3], yv.w, acc);
+    }
+    return acc * __half2float(bk.d);
+}
+
+// Weight kind: 0 = BF16, 1 = F16, 2 = Q8_0
+template <int NCOLS_DST, int DOWN_KIND, int INJ_KIND>
+static __global__ void k_q4x_hc_down_silu_inject(
+        const void   * __restrict__ w_down_ptr,
+        const void   * __restrict__ w_inj_ptr,
         const float4 * __restrict__ xn4,
         float        * __restrict__ lo,
         float        * __restrict__ inj,
-        const int    ncols8,
+        const int    K,
         const int    n_down,
         const int    n_inj,
         const float  scale) {
@@ -854,40 +999,45 @@ static __global__ void k_q4x_hc_down_silu_inject_bf16(
 
     const int row    = blockIdx.x;
     const bool is_inj = row >= n_down;
-    const uint4 * w8 = is_inj
-        ? (w_inj8  + (int64_t) (row - n_down) * ncols8)
-        : (w_down8 + (int64_t) row * ncols8);
+    const int stride_x4 = K >> 2;
 
-    const int stride_x4 = ncols8 * 2;
     float sum[NCOLS_DST];
     #pragma unroll
     for (int j = 0; j < NCOLS_DST; ++j) {
         sum[j] = 0.0f;
     }
 
-    for (int col8 = threadIdx.x; col8 < ncols8; col8 += block_threads) {
-        const uint4 w  = w8[col8];
-        const float w0 = __uint_as_float(w.x << 16);
-        const float w1 = __uint_as_float(w.x & 0xFFFF0000u);
-        const float w2 = __uint_as_float(w.y << 16);
-        const float w3 = __uint_as_float(w.y & 0xFFFF0000u);
-        const float w4 = __uint_as_float(w.z << 16);
-        const float w5 = __uint_as_float(w.z & 0xFFFF0000u);
-        const float w6 = __uint_as_float(w.w << 16);
-        const float w7 = __uint_as_float(w.w & 0xFFFF0000u);
-        #pragma unroll
-        for (int j = 0; j < NCOLS_DST; ++j) {
-            const float4 y0 = xn4[(int64_t) j * stride_x4 + col8 * 2 + 0];
-            const float4 y1 = xn4[(int64_t) j * stride_x4 + col8 * 2 + 1];
-            sum[j] = fmaf(w0, y0.x, sum[j]);
-            sum[j] = fmaf(w1, y0.y, sum[j]);
-            sum[j] = fmaf(w2, y0.z, sum[j]);
-            sum[j] = fmaf(w3, y0.w, sum[j]);
-            sum[j] = fmaf(w4, y1.x, sum[j]);
-            sum[j] = fmaf(w5, y1.y, sum[j]);
-            sum[j] = fmaf(w6, y1.z, sum[j]);
-            sum[j] = fmaf(w7, y1.w, sum[j]);
+    auto dot_row = [&](auto kind_tag, const void * w_base, int r_idx) {
+        constexpr int WK = decltype(kind_tag)::value;
+        if constexpr (WK == 2) {
+            const int n_blk = K / QK8_0;
+            const block_q8_0 * wb = (const block_q8_0 *) w_base + (int64_t) r_idx * n_blk;
+            for (int b = threadIdx.x; b < n_blk; b += block_threads) {
+                const block_q8_0 & bk = wb[b];
+                #pragma unroll
+                for (int j = 0; j < NCOLS_DST; ++j) {
+                    sum[j] += q4x_hc_dot32_q8_0(bk, xn4 + (int64_t) j * stride_x4 + b * 8);
+                }
+            }
+        } else {
+            const int ncols8 = K >> 3;
+            const uint4 * w8 = (const uint4 *) w_base + (int64_t) r_idx * ncols8;
+            for (int col8 = threadIdx.x; col8 < ncols8; col8 += block_threads) {
+                const uint4 w = w8[col8];
+                #pragma unroll
+                for (int j = 0; j < NCOLS_DST; ++j) {
+                    const float4 y0 = xn4[(int64_t) j * stride_x4 + col8 * 2 + 0];
+                    const float4 y1 = xn4[(int64_t) j * stride_x4 + col8 * 2 + 1];
+                    sum[j] += q4x_hc_dot8_16b<WK == 1>(w, y0, y1);
+                }
+            }
         }
+    };
+
+    if (is_inj) {
+        dot_row(std::integral_constant<int, INJ_KIND>{}, w_inj_ptr, row - n_down);
+    } else {
+        dot_row(std::integral_constant<int, DOWN_KIND>{}, w_down_ptr, row);
     }
 
     __shared__ float smem[nwarps][NCOLS_DST];
@@ -918,6 +1068,13 @@ static __global__ void k_q4x_hc_down_silu_inject_bf16(
     }
 }
 
+static int q4x_hc_weight_kind(ggml_type t) {
+    if (t == GGML_TYPE_BF16) return 0;
+    if (t == GGML_TYPE_F16)  return 1;
+    if (t == GGML_TYPE_Q8_0) return 2;
+    return -1;
+}
+
 bool ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor         * w_down,
@@ -929,7 +1086,8 @@ bool ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
     if (!w_down || !xn || !lo_dst) {
         return false;
     }
-    if (w_down->type != GGML_TYPE_BF16 || xn->type != GGML_TYPE_F32 || lo_dst->type != GGML_TYPE_F32) {
+    const int down_kind = q4x_hc_weight_kind(w_down->type);
+    if (down_kind < 0 || xn->type != GGML_TYPE_F32 || lo_dst->type != GGML_TYPE_F32) {
         return false;
     }
     if (!ggml_is_contiguous(w_down) || !ggml_is_contiguous(xn) || !ggml_is_contiguous(lo_dst)) {
@@ -943,61 +1101,83 @@ bool ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
     const int64_t n_down = w_down->ne[1];
     const int64_t nt     = xn->ne[1];
     if (xn->ne[0] != K || lo_dst->ne[0] != n_down || lo_dst->ne[1] != nt ||
-        nt < 1 || nt > 8 || (K & 7) != 0 || n_down <= 0) {
+        nt < 1 || nt > 8 || (K & 7) != 0 || (down_kind == 2 && (K % QK8_0) != 0) || n_down <= 0) {
         return false;
     }
-    if ((((uintptr_t) w_down->data) & 15) != 0 || (((uintptr_t) xn->data) & 15) != 0) {
+    if ((down_kind != 2 && (((uintptr_t) w_down->data) & 15) != 0) || (((uintptr_t) xn->data) & 15) != 0) {
+        return false;
+    }
+    if (dsv4_tensors_overlap(lo_dst, xn) || dsv4_tensors_overlap(lo_dst, w_down)) {
         return false;
     }
     int64_t n_inj = 0;
-    const uint4 * w_inj8 = nullptr;
+    int     inj_kind = down_kind;
+    const void * w_inj_ptr = nullptr;
     float * inj_ptr = nullptr;
     if (w_inject || inj_dst) {
-        if (!w_inject || !inj_dst ||
-            w_inject->type != GGML_TYPE_BF16 || inj_dst->type != GGML_TYPE_F32 ||
-            !ggml_is_contiguous(w_inject) || !ggml_is_contiguous(inj_dst) ||
-            w_inject->ne[0] != K || w_inject->ne[2] != 1 || w_inject->ne[3] != 1 ||
-            inj_dst->ne[0] != w_inject->ne[1] || inj_dst->ne[1] != nt ||
-            inj_dst->ne[2] != 1 || inj_dst->ne[3] != 1 ||
-            (((uintptr_t) w_inject->data) & 15) != 0) {
+        if (!w_inject || !inj_dst) {
             return false;
         }
-        n_inj   = w_inject->ne[1];
-        w_inj8  = (const uint4 *) w_inject->data;
-        inj_ptr = (float *) inj_dst->data;
+        inj_kind = q4x_hc_weight_kind(w_inject->type);
+        if (inj_kind < 0 || inj_dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(w_inject) || !ggml_is_contiguous(inj_dst) ||
+            w_inject->ne[0] != K || w_inject->ne[2] != 1 || w_inject->ne[3] != 1 ||
+            (inj_kind == 2 && (K % QK8_0) != 0) ||
+            inj_dst->ne[0] != w_inject->ne[1] || inj_dst->ne[1] != nt ||
+            inj_dst->ne[2] != 1 || inj_dst->ne[3] != 1 ||
+            (inj_kind != 2 && (((uintptr_t) w_inject->data) & 15) != 0) ||
+            dsv4_tensors_overlap(inj_dst, xn) || dsv4_tensors_overlap(inj_dst, w_down) ||
+            dsv4_tensors_overlap(inj_dst, w_inject) || dsv4_tensors_overlap(lo_dst, inj_dst) ||
+            dsv4_tensors_overlap(lo_dst, w_inject)) {
+            return false;
+        }
+        n_inj     = w_inject->ne[1];
+        w_inj_ptr = w_inject->data;
+        inj_ptr   = (float *) inj_dst->data;
     }
 
-    const int ncols8 = (int) (K >> 3);
     const unsigned grid = (unsigned) (n_down + n_inj);
-    auto launch = [&](auto tag) {
-        constexpr int NC = decltype(tag)::value;
-        k_q4x_hc_down_silu_inject_bf16<NC><<<grid, 256, 0, ctx.stream()>>>(
-            (const uint4 *) w_down->data, w_inj8, (const float4 *) xn->data,
-            (float *) lo_dst->data, inj_ptr, ncols8, (int) n_down, (int) n_inj, scale);
+    auto launch_k = [&](auto nc_tag, auto dk_tag, auto ik_tag) {
+        constexpr int NC = decltype(nc_tag)::value;
+        constexpr int DK = decltype(dk_tag)::value;
+        constexpr int IK = decltype(ik_tag)::value;
+        k_q4x_hc_down_silu_inject<NC, DK, IK><<<grid, 256, 0, ctx.stream()>>>(
+            w_down->data, w_inj_ptr, (const float4 *) xn->data,
+            (float *) lo_dst->data, inj_ptr, (int) K, (int) n_down, (int) n_inj, scale);
+    };
+    auto dispatch_ik = [&](auto nc_tag, auto dk_tag) {
+        if (inj_kind == 0)      launch_k(nc_tag, dk_tag, std::integral_constant<int, 0>{});
+        else if (inj_kind == 1) launch_k(nc_tag, dk_tag, std::integral_constant<int, 1>{});
+        else                    launch_k(nc_tag, dk_tag, std::integral_constant<int, 2>{});
+    };
+    auto dispatch_dk = [&](auto nc_tag) {
+        if (down_kind == 0)      dispatch_ik(nc_tag, std::integral_constant<int, 0>{});
+        else if (down_kind == 1) dispatch_ik(nc_tag, std::integral_constant<int, 1>{});
+        else                     dispatch_ik(nc_tag, std::integral_constant<int, 2>{});
     };
     switch (nt) {
-        case 1: launch(std::integral_constant<int, 1>{}); break;
-        case 2: launch(std::integral_constant<int, 2>{}); break;
-        case 3: launch(std::integral_constant<int, 3>{}); break;
-        case 4: launch(std::integral_constant<int, 4>{}); break;
-        case 5: launch(std::integral_constant<int, 5>{}); break;
-        case 6: launch(std::integral_constant<int, 6>{}); break;
-        case 7: launch(std::integral_constant<int, 7>{}); break;
-        case 8: launch(std::integral_constant<int, 8>{}); break;
+        case 1: dispatch_dk(std::integral_constant<int, 1>{}); break;
+        case 2: dispatch_dk(std::integral_constant<int, 2>{}); break;
+        case 3: dispatch_dk(std::integral_constant<int, 3>{}); break;
+        case 4: dispatch_dk(std::integral_constant<int, 4>{}); break;
+        case 5: dispatch_dk(std::integral_constant<int, 5>{}); break;
+        case 6: dispatch_dk(std::integral_constant<int, 6>{}); break;
+        case 7: dispatch_dk(std::integral_constant<int, 7>{}); break;
+        case 8: dispatch_dk(std::integral_constant<int, 8>{}); break;
         default: return false;
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
 
-template <int NCOLS_DST>
-static __global__ void k_q4x_hc_up_gate_mean_bf16(
-        const uint4  * __restrict__ w_up8,
+template <int NCOLS_DST, int UP_KIND>
+static __global__ void k_q4x_hc_up_gate_mean(
+        const void   * __restrict__ w_up_ptr,
         const float4 * __restrict__ lo4,
         const float  * __restrict__ xn,
         const float  * __restrict__ w_mean,
         float        * __restrict__ dst,
-        const int    ncols8,
+        const int    K,
         const int    n_embd,
         const int    hc) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -1012,8 +1192,8 @@ static __global__ void k_q4x_hc_up_gate_mean_bf16(
         return;
     }
 
-    const int stride_lo4 = ncols8 * 2;
-    const uint4 * row_w  = w_up8 + (int64_t) (c * n_embd + e) * ncols8;
+    const int stride_lo4 = K >> 2;
+    const int row_idx    = c * n_embd + e;
 
     float dot[NCOLS_DST];
     #pragma unroll
@@ -1021,28 +1201,40 @@ static __global__ void k_q4x_hc_up_gate_mean_bf16(
         dot[j] = 0.0f;
     }
 
-    for (int col8 = lane; col8 < ncols8; col8 += warp_size) {
-        const uint4 w  = row_w[col8];
-        const float w0 = __uint_as_float(w.x << 16);
-        const float w1 = __uint_as_float(w.x & 0xFFFF0000u);
-        const float w2 = __uint_as_float(w.y << 16);
-        const float w3 = __uint_as_float(w.y & 0xFFFF0000u);
-        const float w4 = __uint_as_float(w.z << 16);
-        const float w5 = __uint_as_float(w.z & 0xFFFF0000u);
-        const float w6 = __uint_as_float(w.w << 16);
-        const float w7 = __uint_as_float(w.w & 0xFFFF0000u);
-        #pragma unroll
-        for (int j = 0; j < NCOLS_DST; ++j) {
-            const float4 y0 = lo4[(int64_t) j * stride_lo4 + col8 * 2 + 0];
-            const float4 y1 = lo4[(int64_t) j * stride_lo4 + col8 * 2 + 1];
-            dot[j] = fmaf(w0, y0.x, dot[j]);
-            dot[j] = fmaf(w1, y0.y, dot[j]);
-            dot[j] = fmaf(w2, y0.z, dot[j]);
-            dot[j] = fmaf(w3, y0.w, dot[j]);
-            dot[j] = fmaf(w4, y1.x, dot[j]);
-            dot[j] = fmaf(w5, y1.y, dot[j]);
-            dot[j] = fmaf(w6, y1.z, dot[j]);
-            dot[j] = fmaf(w7, y1.w, dot[j]);
+    if constexpr (UP_KIND == 2) {
+        // 4 lanes per Q8_0 block (8 int8 weights = 2x float4 per lane) for full warp utilization even at K = 256 (8 blocks).
+        const int n_blk  = K / QK8_0;
+        const int n_q8_8 = n_blk * 4;
+        const block_q8_0 * row_w = (const block_q8_0 *) w_up_ptr + (int64_t) row_idx * n_blk;
+        for (int q = lane; q < n_q8_8; q += warp_size) {
+            const int b   = q >> 2;
+            const int sub = q & 3;
+            const block_q8_0 & bk = row_w[b];
+            const float d = __half2float(bk.d);
+            const int   o = sub * 8;
+            #pragma unroll
+            for (int j = 0; j < NCOLS_DST; ++j) {
+                const float4 y0 = lo4[(int64_t) j * stride_lo4 + b * 8 + sub * 2 + 0];
+                const float4 y1 = lo4[(int64_t) j * stride_lo4 + b * 8 + sub * 2 + 1];
+                const float part =
+                    fmaf((float) bk.qs[o + 0], y0.x, fmaf((float) bk.qs[o + 1], y0.y,
+                    fmaf((float) bk.qs[o + 2], y0.z, fmaf((float) bk.qs[o + 3], y0.w,
+                    fmaf((float) bk.qs[o + 4], y1.x, fmaf((float) bk.qs[o + 5], y1.y,
+                    fmaf((float) bk.qs[o + 6], y1.z,      (float) bk.qs[o + 7] * y1.w)))))));
+                dot[j] = fmaf(d, part, dot[j]);
+            }
+        }
+    } else {
+        const int ncols8    = K >> 3;
+        const uint4 * row_w = (const uint4 *) w_up_ptr + (int64_t) row_idx * ncols8;
+        for (int col8 = lane; col8 < ncols8; col8 += warp_size) {
+            const uint4 w = row_w[col8];
+            #pragma unroll
+            for (int j = 0; j < NCOLS_DST; ++j) {
+                const float4 y0 = lo4[(int64_t) j * stride_lo4 + col8 * 2 + 0];
+                const float4 y1 = lo4[(int64_t) j * stride_lo4 + col8 * 2 + 1];
+                dot[j] += q4x_hc_dot8_16b<UP_KIND == 1>(w, y0, y1);
+            }
         }
     }
 
@@ -1079,7 +1271,8 @@ bool ggml_cuda_op_q4x_hc_up_gate_mean_bf16(
     if (!w_up || !lo || !xn || !w_mean || !dst) {
         return false;
     }
-    if (w_up->type != GGML_TYPE_BF16 || lo->type != GGML_TYPE_F32 ||
+    const int up_kind = q4x_hc_weight_kind(w_up->type);
+    if (up_kind < 0 || lo->type != GGML_TYPE_F32 ||
         xn->type != GGML_TYPE_F32 || w_mean->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
@@ -1098,34 +1291,64 @@ bool ggml_cuda_op_q4x_hc_up_gate_mean_bf16(
         dst->ne[2] != 1 || dst->ne[3] != 1) {
         return false;
     }
-    if (nt < 1 || nt > 8 || hc < 1 || hc > 8 || (K & 7) != 0 || n_embd <= 0) {
+    if (nt < 1 || nt > 8 || hc < 1 || hc > 8 || (K & 7) != 0 || (up_kind == 2 && (K % QK8_0) != 0) || n_embd <= 0) {
         return false;
     }
-    if ((((uintptr_t) w_up->data) & 15) != 0 || (((uintptr_t) lo->data) & 15) != 0) {
+    if ((up_kind != 2 && (((uintptr_t) w_up->data) & 15) != 0) || (((uintptr_t) lo->data) & 15) != 0) {
+        return false;
+    }
+    if (dsv4_tensors_overlap(dst, xn) ||
+        dsv4_tensors_overlap(dst, w_mean) ||
+        dsv4_tensors_overlap(dst, w_up)) {
         return false;
     }
 
-    const int ncols8    = (int) (K >> 3);
+    // ggml-alloc frees `lo` immediately after mm_up (its last use in the unfused graph) and often
+    // places `dst` (wsum) on top of `lo`'s slot. Copy the tiny `lo` vector (<= 8 KiB) into pool
+    // scratch so all blocks read uncorrupted `lo` while keeping the fusion active on every layer.
+    const float4 * lo_ptr = (const float4 *) lo->data;
+    ggml_cuda_pool_alloc<float> lo_scratch(ctx.pool());
+    if (dsv4_tensors_overlap(dst, lo)) {
+        const int64_t lo_elems = K * nt;
+        if (lo_elems > 65536) {
+            return false;
+        }
+        lo_scratch.alloc((size_t) lo_elems);
+        if ((((uintptr_t) lo_scratch.get()) & 15) != 0) {
+            return false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            lo_scratch.get(), lo->data, (size_t) lo_elems * sizeof(float),
+            cudaMemcpyDeviceToDevice, ctx.stream()));
+        lo_ptr = (const float4 *) lo_scratch.get();
+    }
+
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     const unsigned grid  = (unsigned) n_embd;
     const unsigned block = (unsigned) (hc * warp_size);
 
-    auto launch = [&](auto tag) {
-        constexpr int NC = decltype(tag)::value;
-        k_q4x_hc_up_gate_mean_bf16<NC><<<grid, block, 0, ctx.stream()>>>(
-            (const uint4 *) w_up->data, (const float4 *) lo->data,
+    auto launch_k = [&](auto nc_tag, auto uk_tag) {
+        constexpr int NC = decltype(nc_tag)::value;
+        constexpr int UK = decltype(uk_tag)::value;
+        k_q4x_hc_up_gate_mean<NC, UK><<<grid, block, 0, ctx.stream()>>>(
+            w_up->data, lo_ptr,
             (const float *) xn->data, (const float *) w_mean->data,
-            (float *) dst->data, ncols8, (int) n_embd, (int) hc);
+            (float *) dst->data, (int) K, (int) n_embd, (int) hc);
+    };
+    auto dispatch_uk = [&](auto nc_tag) {
+        if (up_kind == 0)      launch_k(nc_tag, std::integral_constant<int, 0>{});
+        else if (up_kind == 1) launch_k(nc_tag, std::integral_constant<int, 1>{});
+        else                   launch_k(nc_tag, std::integral_constant<int, 2>{});
     };
     switch (nt) {
-        case 1: launch(std::integral_constant<int, 1>{}); break;
-        case 2: launch(std::integral_constant<int, 2>{}); break;
-        case 3: launch(std::integral_constant<int, 3>{}); break;
-        case 4: launch(std::integral_constant<int, 4>{}); break;
-        case 5: launch(std::integral_constant<int, 5>{}); break;
-        case 6: launch(std::integral_constant<int, 6>{}); break;
-        case 7: launch(std::integral_constant<int, 7>{}); break;
-        case 8: launch(std::integral_constant<int, 8>{}); break;
+        case 1: dispatch_uk(std::integral_constant<int, 1>{}); break;
+        case 2: dispatch_uk(std::integral_constant<int, 2>{}); break;
+        case 3: dispatch_uk(std::integral_constant<int, 3>{}); break;
+        case 4: dispatch_uk(std::integral_constant<int, 4>{}); break;
+        case 5: dispatch_uk(std::integral_constant<int, 5>{}); break;
+        case 6: dispatch_uk(std::integral_constant<int, 6>{}); break;
+        case 7: dispatch_uk(std::integral_constant<int, 7>{}); break;
+        case 8: dispatch_uk(std::integral_constant<int, 8>{}); break;
         default: return false;
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1164,7 +1387,8 @@ bool ggml_cuda_op_scale_silu(
     }
     const int64_t ne = ggml_nelements(dst);
     if (ne != ggml_nelements(x) || (ne & 3) != 0 ||
-        ((((uintptr_t) x->data) & 15) != 0) || ((((uintptr_t) dst->data) & 15) != 0)) {
+        ((((uintptr_t) x->data) & 15) != 0) || ((((uintptr_t) dst->data) & 15) != 0) ||
+        (dst->data != x->data && dsv4_tensors_overlap(dst, x))) {
         return false;
     }
     const int64_t n4 = ne >> 2;
@@ -1220,6 +1444,11 @@ bool ggml_cuda_op_add_softplus_mul(
     const int64_t n  = ggml_nelements(dst);
     if ((b->ne[0] != a->ne[0] && b->ne[0] != 1) || b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1 ||
         (c->ne[0] != a->ne[0] && c->ne[0] != 1) || c->ne[1] != 1 || c->ne[2] != 1 || c->ne[3] != 1) {
+        return false;
+    }
+    if ((dst->data != a->data && dsv4_tensors_overlap(dst, a)) ||
+        dsv4_tensors_overlap(dst, b) ||
+        dsv4_tensors_overlap(dst, c)) {
         return false;
     }
     if (n <= 0) {
@@ -1306,6 +1535,11 @@ bool ggml_cuda_op_rms_norm_mul_sigmoid(
         (((uintptr_t) z->data) & 15) != 0 || (((uintptr_t) dst->data) & 15) != 0) {
         return false;
     }
+    if ((dst->data != x->data && dsv4_tensors_overlap(dst, x)) ||
+        (dst->data != z->data && dsv4_tensors_overlap(dst, z)) ||
+        dsv4_tensors_overlap(dst, w)) {
+        return false;
+    }
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     k_rms_norm_mul_sigmoid_vec4<<<(unsigned) nrows, (unsigned) warp_size, 0, ctx.stream()>>>(
         (const float4 *) x->data, (const float4 *) w->data,
@@ -1368,6 +1602,11 @@ bool ggml_cuda_op_q4x_moe_shexp_add(
         (((uintptr_t) dst->data) & 15) != 0) {
         return false;
     }
+    if ((dst->data != moe->data && dsv4_tensors_overlap(dst, moe)) ||
+        (dst->data != shexp->data && dsv4_tensors_overlap(dst, shexp)) ||
+        dsv4_tensors_overlap(dst, sgate_raw)) {
+        return false;
+    }
     const int64_t n4    = n_embd >> 2;
     const int64_t total = n4 * nt;
     constexpr int threads = 256;
@@ -1378,13 +1617,106 @@ bool ggml_cuda_op_q4x_moe_shexp_add(
     return true;
 }
 
+static __global__ void k_q4x_moe_shexp_hc_combine_vec4(
+        const float4 * __restrict__ R4,
+        const float4 * __restrict__ moe4,
+        const float4 * __restrict__ shexp4,
+        const float  * __restrict__ sgate_raw,
+        const float  * __restrict__ inject,
+        float4       * __restrict__ dst4,
+        const int64_t n4,
+        const int64_t hc,
+        const int64_t nt,
+        const float   s1_scale,
+        const float   s2_scale) {
+    const int64_t id = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= n4 * hc * nt) {
+        return;
+    }
+    const int64_t e4  = id % n4;
+    const int64_t ct  = id / n4;
+    const int64_t c   = ct % hc;
+    const int64_t t   = ct / hc;
+    const float g_sh  = 1.0f / (1.0f + expf(-sgate_raw[t]));
+    const float g_hc  = s2_scale / (1.0f + expf(-s1_scale * inject[t * hc + c]));
+    const int64_t yi  = t * n4 + e4;
+    const float4 mv   = moe4[yi];
+    const float4 sv   = shexp4[yi];
+    const float4 rv   = R4[id];
+    const float  y0   = fmaf(sv.x, g_sh, mv.x);
+    const float  y1   = fmaf(sv.y, g_sh, mv.y);
+    const float  y2   = fmaf(sv.z, g_sh, mv.z);
+    const float  y3   = fmaf(sv.w, g_sh, mv.w);
+    dst4[id] = make_float4(
+        fmaf(y0, g_hc, rv.x),
+        fmaf(y1, g_hc, rv.y),
+        fmaf(y2, g_hc, rv.z),
+        fmaf(y3, g_hc, rv.w));
+}
+
+bool ggml_cuda_op_q4x_moe_shexp_hc_combine(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * R,
+        const ggml_tensor         * moe,
+        const ggml_tensor         * shexp,
+        const ggml_tensor         * sgate_raw,
+        const ggml_tensor         * inject,
+        const float                 s1_scale,
+        const float                 s2_scale,
+        ggml_tensor               * dst) {
+    if (!R || !moe || !shexp || !sgate_raw || !inject || !dst) {
+        return false;
+    }
+    if (R->type != GGML_TYPE_F32 || moe->type != GGML_TYPE_F32 || shexp->type != GGML_TYPE_F32 ||
+        sgate_raw->type != GGML_TYPE_F32 || inject->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(R) || !ggml_is_contiguous(moe) || !ggml_is_contiguous(shexp) ||
+        !ggml_is_contiguous(sgate_raw) || !ggml_is_contiguous(inject) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(R, dst) || !ggml_are_same_shape(moe, shexp)) {
+        return false;
+    }
+    const int64_t n_embd = dst->ne[0];
+    const int64_t hc     = dst->ne[1];
+    const int64_t nt     = dst->ne[2];
+    if (dst->ne[3] != 1 ||
+        moe->ne[0] != n_embd || moe->ne[1] != nt || moe->ne[2] != 1 || moe->ne[3] != 1 ||
+        sgate_raw->ne[0] != 1 || sgate_raw->ne[1] != nt || sgate_raw->ne[2] != 1 || sgate_raw->ne[3] != 1 ||
+        inject->ne[0] != hc || inject->ne[1] != nt || inject->ne[2] != 1 || inject->ne[3] != 1 ||
+        (n_embd & 3) != 0 || n_embd <= 0 || hc <= 0 || nt <= 0) {
+        return false;
+    }
+    if ((((uintptr_t) R->data) & 15) != 0 || (((uintptr_t) moe->data) & 15) != 0 ||
+        (((uintptr_t) shexp->data) & 15) != 0 || (((uintptr_t) dst->data) & 15) != 0) {
+        return false;
+    }
+    if ((dst->data != R->data && dsv4_tensors_overlap(dst, R)) ||
+        dsv4_tensors_overlap(dst, moe) ||
+        dsv4_tensors_overlap(dst, shexp) ||
+        dsv4_tensors_overlap(dst, sgate_raw) ||
+        dsv4_tensors_overlap(dst, inject)) {
+        return false;
+    }
+    const int64_t n4    = n_embd >> 2;
+    const int64_t total = n4 * hc * nt;
+    constexpr int threads = 256;
+    k_q4x_moe_shexp_hc_combine_vec4<<<(unsigned) ((total + threads - 1) / threads), threads, 0, ctx.stream()>>>(
+        (const float4 *) R->data, (const float4 *) moe->data, (const float4 *) shexp->data,
+        (const float *) sgate_raw->data, (const float *) inject->data,
+        (float4 *) dst->data, n4, hc, nt, s1_scale, s2_scale);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // GGML_OP_KDA_STEP: single-pass register-resident KDA / GDN autoregressive step.
 // Supports both GLM-5.3 KDA (per-element decay gk[S_k, H, 1, B], optional gated decay)
 // and Qwen4 / Qwen3.5 GDN (per-head scalar decay gk[1, H, 1, B], optional l2_clamp).
 
 struct kda_step_params {
-    const float * s;
+    const void  * s;
     const char  * q;
     const char  * k;
     const char  * v;
@@ -1393,6 +1725,7 @@ struct kda_step_params {
     const float * dt;
     const float * a;
     float       * dst;
+    float       * s_dst; // optional direct state write (fused KDA_STEP + CPY)
     size_t        q_nb1, q_nb2, q_nb3;
     size_t        k_nb1, k_nb2, k_nb3;
     size_t        v_nb1, v_nb2, v_nb3;
@@ -1400,8 +1733,19 @@ struct kda_step_params {
     size_t        beta_nb0, beta_nb2, beta_nb3;
     int64_t       S_v, S_k, H, H_k, T, B;
     float         eps, scale, lower_bound;
-    bool          gated, scalar_g, l2_clamp;
+    int32_t       s_type; // 0 = F32, 1 = F16 (DAMP), 2 = BF16 (DAMP)
+    bool          gated, scalar_g, l2_clamp, last_state_only;
 };
+
+static __device__ __forceinline__ float kda_load_state_f32(const void * s_base, const int64_t idx, const int32_t s_type) {
+    if (s_type == 1) {
+        return __half2float(((const half *) s_base)[idx]);
+    }
+    if (s_type == 2) {
+        return __uint_as_float((uint32_t) ((const uint16_t *) s_base)[idx] << 16u);
+    }
+    return ((const float *) s_base)[idx];
+}
 
 static __global__ void __launch_bounds__(128) kda_step_f32_s128_kernel(const kda_step_params p) {
     constexpr int S = 128;
@@ -1423,12 +1767,14 @@ static __global__ void __launch_bounds__(128) kda_step_f32_s128_kernel(const kda
     __shared__ float sh_e[S];
     __shared__ float sh_red[4][32];
 
-    // Load initial state tile once into registers across all T tokens (eliminates T-1 DRAM state reloads).
-    const float * sp = p.s + (int64_t) (b * p.H + h) * (S * S) + row;
+    GGML_CUDA_PDL_WAIT();
+
+    // Load initial state tile once into F32 registers across all T tokens (supports F32 + DAMP F16/BF16 state).
+    const int64_t s_head_off = (int64_t) (b * p.H + h) * (S * S) + row;
     float s_reg[32];
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
-        s_reg[i] = sp[(c0 + i) * S];
+        s_reg[i] = kda_load_state_f32(p.s, s_head_off + (int64_t) (c0 + i) * S, p.s_type);
     }
 
     const int64_t s_base_offset = (int64_t) S * p.H * p.T * p.B;
@@ -1497,14 +1843,20 @@ static __global__ void __launch_bounds__(128) kda_step_f32_s128_kernel(const kda
         const float coef   = beta * (vp[row] - kstate);
 
         float * o_out = p.dst + (int64_t) ((b * p.T + t) * p.H + h) * S;
-        float * s_out = p.dst + s_base_offset + (int64_t) ((b * p.T + t) * p.H + h) * (S * S) + row;
+        const bool write_s = !p.last_state_only || (t + 1 == p.T);
+        float * s_out = (p.s_dst != nullptr)
+            ? (p.s_dst + (int64_t) (b * p.H + h) * (S * S) + row)
+            : (p.dst + s_base_offset +
+               (int64_t) (p.last_state_only ? (b * p.H + h) : ((b * p.T + t) * p.H + h)) * (S * S) + row);
         float out_part = 0.0f;
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
             const int c = c0 + i;
             const float ns = fmaf(coef, sh_k[c], s_reg[i]);
             s_reg[i] = ns;
-            s_out[c * S] = ns;
+            if (write_s) {
+                s_out[c * S] = ns;
+            }
             out_part = fmaf(ns, sh_q[c], out_part);
         }
         __syncthreads();
@@ -1518,6 +1870,7 @@ static __global__ void __launch_bounds__(128) kda_step_f32_s128_kernel(const kda
             __syncthreads();
         }
     }
+    GGML_CUDA_PDL_TRIGGER();
 }
 
 static __global__ void __launch_bounds__(128) kda_step_f32_gen_kernel(const kda_step_params p) {
@@ -1534,7 +1887,8 @@ static __global__ void __launch_bounds__(128) kda_step_f32_gen_kernel(const kda_
     __shared__ float sh_e[256];
     __shared__ float sh_red[4][2];
 
-    const float * sp_cur = p.s + (int64_t) (b * p.H + h) * p.S_v * p.S_k;
+    const int64_t s0_head_off = (int64_t) (b * p.H + h) * p.S_v * p.S_k;
+    const float * sp_prev_f32 = nullptr;
     const int64_t s_base_offset = p.S_v * p.H * p.T * p.B;
 
     for (int64_t t = 0; t < p.T; ++t) {
@@ -1581,23 +1935,30 @@ static __global__ void __launch_bounds__(128) kda_step_f32_gen_kernel(const kda_
         const float beta_raw = *(const float *) (p.beta + h * p.beta_nb0 + t * p.beta_nb2 + b * p.beta_nb3);
         const float beta     = 1.0f / (1.0f + __expf(-beta_raw));
         float * o_out = p.dst + (int64_t) ((b * p.T + t) * p.H + h) * p.S_v;
-        float * s_out = p.dst + s_base_offset + (int64_t) ((b * p.T + t) * p.H + h) * p.S_v * p.S_k;
+        float * s_out = p.dst + s_base_offset +
+            (int64_t) (p.last_state_only ? (b * p.H + h) : ((b * p.T + t) * p.H + h)) * p.S_v * p.S_k;
 
         for (int r = tid; r < (int) p.S_v; r += 128) {
             float kstate = 0.0f;
             for (int c = 0; c < (int) p.S_k; ++c) {
-                kstate = fmaf(sp_cur[r + c * p.S_v] * sh_e[c], sh_k[c], kstate);
+                const float sv = (t == 0)
+                    ? kda_load_state_f32(p.s, s0_head_off + r + c * p.S_v, p.s_type)
+                    : sp_prev_f32[r + c * p.S_v];
+                kstate = fmaf(sv * sh_e[c], sh_k[c], kstate);
             }
             const float coef = beta * (vp[r] - kstate);
             float acc = 0.0f;
             for (int c = 0; c < (int) p.S_k; ++c) {
-                const float ns = fmaf(coef, sh_k[c], sp_cur[r + c * p.S_v] * sh_e[c]);
+                const float sv = (t == 0)
+                    ? kda_load_state_f32(p.s, s0_head_off + r + c * p.S_v, p.s_type)
+                    : sp_prev_f32[r + c * p.S_v];
+                const float ns = fmaf(coef, sh_k[c], sv * sh_e[c]);
                 s_out[r + c * p.S_v] = ns;
                 acc = fmaf(ns, sh_q[c], acc);
             }
             o_out[r] = acc;
         }
-        sp_cur = s_out;
+        sp_prev_f32 = s_out;
         if (t + 1 < p.T) {
             __syncthreads();
         }
@@ -1606,12 +1967,13 @@ static __global__ void __launch_bounds__(128) kda_step_f32_gen_kernel(const kda_
 
 bool ggml_cuda_kda_step_supported(const ggml_tensor * op) {
     const ggml_tensor * s = op->src[0];
-    return s && s->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+    const bool s_type_ok = s && (s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_BF16);
+    return s_type_ok && op->type == GGML_TYPE_F32 &&
            s->ne[0] > 0 && s->ne[0] <= 256 && s->ne[1] > 0 && s->ne[1] <= 256 &&
            s->ne[2] <= 16383 && s->ne[3] <= 65535;
 }
 
-void ggml_cuda_op_kda_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void ggml_cuda_op_kda_step_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * s_dst) {
     GGML_ASSERT(ggml_cuda_kda_step_supported(dst));
     const ggml_tensor * s    = dst->src[0];
     const ggml_tensor * q    = dst->src[1];
@@ -1621,13 +1983,15 @@ void ggml_cuda_op_kda_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * beta = dst->src[5];
 
     kda_step_params p{};
-    p.s           = (const float *) s->data;
+    p.s           = s->data;
+    p.s_type      = (s->type == GGML_TYPE_F16) ? 1 : (s->type == GGML_TYPE_BF16 ? 2 : 0);
     p.q           = (const char *) q->data;
     p.k           = (const char *) k->data;
     p.v           = (const char *) v->data;
     p.gk          = (const char *) gk->data;
     p.beta        = (const char *) beta->data;
     p.dst         = (float *) dst->data;
+    p.s_dst       = s_dst;
     p.q_nb1       = q->nb[1];    p.q_nb2    = q->nb[2];    p.q_nb3    = q->nb[3];
     p.k_nb1       = k->nb[1];    p.k_nb2    = k->nb[2];    p.k_nb3    = k->nb[3];
     p.v_nb1       = v->nb[1];    p.v_nb2    = v->nb[2];    p.v_nb3    = v->nb[3];
@@ -1644,7 +2008,9 @@ void ggml_cuda_op_kda_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     p.lower_bound = ggml_get_op_params_f32(dst, 2);
     p.gated       = ggml_get_op_params_f32(dst, 3) != 0.0f;
     p.scalar_g    = gk->ne[0] == 1;
-    p.l2_clamp    = (ggml_get_op_params_i32(dst, 4) & 1) != 0;
+    const int32_t kda_flags = ggml_get_op_params_i32(dst, 4);
+    p.l2_clamp        = (kda_flags & 1) != 0;
+    p.last_state_only = (kda_flags & 2) != 0 || (s_dst != nullptr);
     p.dt          = p.gated ? (const float *) dst->src[6]->data : nullptr;
     p.a           = p.gated ? (const float *) dst->src[7]->data : nullptr;
 
@@ -1654,11 +2020,50 @@ void ggml_cuda_op_kda_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (p.S_v == 128 && p.S_k == 128) {
         dim3 grid((unsigned) (p.H * 4), (unsigned) p.B, 1);
         dim3 block(32, 4, 1);
-        kda_step_f32_s128_kernel<<<grid, block, 0, ctx.stream()>>>(p);
+        ggml_cuda_launch_kernel_pdl(grid, block, 0, ctx.stream(), kda_step_f32_s128_kernel, p);
     } else {
+        GGML_ASSERT(s_dst == nullptr);
         dim3 grid((unsigned) p.H, (unsigned) p.B, 1);
         kda_step_f32_gen_kernel<<<grid, 128, 0, ctx.stream()>>>(p);
     }
+}
+
+void ggml_cuda_op_kda_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_op_kda_step_impl(ctx, dst, nullptr);
+}
+
+bool ggml_cuda_op_kda_step_fused_cpy(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * s_dst) {
+    if (!dst || !s_dst || !ggml_cuda_kda_step_supported(dst)) {
+        return false;
+    }
+    const ggml_tensor * s = dst->src[0];
+    const ggml_tensor * q = dst->src[1];
+    const bool last_only  = (ggml_get_op_params_i32(dst, 4) & 2) != 0;
+    if (s->ne[0] != 128 || s->ne[1] != 128 || (q->ne[2] != 1 && !last_only)) {
+        return false;
+    }
+    if (s_dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(s_dst)) {
+        return false;
+    }
+    const int64_t state_elems = s->ne[0] * s->ne[1] * s->ne[2] * s->ne[3];
+    if (ggml_nelements(s_dst) != state_elems) {
+        return false;
+    }
+    // Safe in-place when s_dst == s (each thread loads its 32 disjoint s_reg elements before writing),
+    // or completely disjoint; reject partial overlap or overlap with dst/inputs.
+    if (s_dst->data != s->data && dsv4_tensors_overlap(s_dst, s)) {
+        return false;
+    }
+    if (dsv4_tensors_overlap(s_dst, dst)) {
+        return false;
+    }
+    for (int m = 1; m < GGML_MAX_SRC; ++m) {
+        if (dst->src[m] && dsv4_tensors_overlap(s_dst, dst->src[m])) {
+            return false;
+        }
+    }
+    ggml_cuda_op_kda_step_impl(ctx, dst, (float *) s_dst->data);
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
@@ -1669,13 +2074,14 @@ struct kda_conv_params {
     const float * xs[3];
     const float * ws[3];
     float       * dst;
-    int64_t       d_conv, d_inner, n_t, n_seqs, n_snap;
+    float       * s_dst; // optional direct state write (fused KDA_CONV + CPY)
+    int64_t       d_conv, d_inner, n_t, n_seqs, n_snap, n_streams, st_stride, s_dst_stride;
 };
 
 static __global__ void __launch_bounds__(128) kda_conv_f32_kernel(const kda_conv_params p) {
     const int64_t item = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t s    = (int64_t) blockIdx.y;
-    if (item >= 3 * p.d_inner || s >= p.n_seqs) {
+    if (item >= p.n_streams * p.d_inner || s >= p.n_seqs) {
         return;
     }
     const int64_t qkv    = item / p.d_inner;
@@ -1683,14 +2089,16 @@ static __global__ void __launch_bounds__(128) kda_conv_f32_kernel(const kda_conv
     const int64_t n_tok  = p.n_t * p.n_seqs;
     const int64_t hist   = p.d_conv - 1;
     const int64_t cs     = hist * p.d_inner;
-    const int64_t n_r    = 3 * cs;
+    const int64_t n_r    = p.n_streams * cs;
 
     const float * x      = p.xs[qkv];
     const float * w      = p.ws[qkv] + ch * p.d_conv;
-    const float * sbase  = p.st + s * n_r + qkv * cs + ch * hist;
+    const float * sbase  = p.st + s * p.st_stride + qkv * cs + ch * hist;
     float * y_base       = p.dst + qkv * p.d_inner * n_tok;
-    float * snew_base    = p.dst + 3 * p.d_inner * n_tok + s * n_r + qkv * cs + ch * hist;
-    float * snap_base    = p.dst + 3 * p.d_inner * n_tok + n_r * p.n_seqs + qkv * cs + ch * hist;
+    float * snew_base    = (p.s_dst != nullptr)
+        ? (p.s_dst + s * p.s_dst_stride + qkv * cs + ch * hist)
+        : (p.dst + p.n_streams * p.d_inner * n_tok + s * n_r + qkv * cs + ch * hist);
+    float * snap_base    = p.dst + p.n_streams * p.d_inner * n_tok + n_r * p.n_seqs + qkv * cs + ch * hist;
 
     if (p.d_conv <= 8) {
         float wr[8];
@@ -1746,30 +2154,78 @@ static __global__ void __launch_bounds__(128) kda_conv_f32_kernel(const kda_conv
 
 bool ggml_cuda_kda_conv_supported(const ggml_tensor * op) {
     return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+           op->src[0]->nb[0] == sizeof(float) && (op->src[0]->nb[1] % sizeof(float)) == 0 &&
            op->src[0]->ne[1] <= 65535;
 }
 
-void ggml_cuda_op_kda_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void ggml_cuda_op_kda_conv_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * s_dst, int64_t s_dst_stride) {
     GGML_ASSERT(ggml_cuda_kda_conv_supported(dst));
     kda_conv_params p{};
-    p.st      = (const float *) dst->src[0]->data;
-    p.xs[0]   = (const float *) dst->src[1]->data;
-    p.xs[1]   = (const float *) dst->src[2]->data;
-    p.xs[2]   = (const float *) dst->src[3]->data;
-    p.ws[0]   = (const float *) dst->src[4]->data;
-    p.ws[1]   = (const float *) dst->src[5]->data;
-    p.ws[2]   = (const float *) dst->src[6]->data;
-    p.dst     = (float *) dst->data;
-    p.d_conv  = dst->src[4]->ne[0];
-    p.d_inner = dst->src[4]->ne[1];
-    p.n_seqs  = dst->src[0]->ne[1];
-    p.n_t     = dst->src[1]->ne[1] / p.n_seqs;
-    p.n_snap  = ggml_get_op_params_i32(dst, 0);
+    p.st           = (const float *) dst->src[0]->data;
+    p.xs[0]        = (const float *) dst->src[1]->data;
+    p.xs[1]        = (const float *) dst->src[2]->data;
+    p.xs[2]        = (const float *) dst->src[3]->data;
+    p.ws[0]        = (const float *) dst->src[4]->data;
+    p.ws[1]        = (const float *) dst->src[5]->data;
+    p.ws[2]        = (const float *) dst->src[6]->data;
+    p.dst          = (float *) dst->data;
+    p.s_dst        = s_dst;
+    p.d_conv       = dst->src[4]->ne[0];
+    p.d_inner      = dst->src[4]->ne[1];
+    p.n_seqs       = dst->src[0]->ne[1];
+    p.n_t          = dst->src[1]->ne[1] / p.n_seqs;
+    p.n_snap       = ggml_get_op_params_i32(dst, 0);
+    p.n_streams    = (ggml_get_op_params_i32(dst, 1) == 1) ? 1 : 3;
+    p.st_stride    = (int64_t) (dst->src[0]->nb[1] / sizeof(float));
+    p.s_dst_stride = s_dst_stride;
     if (p.d_inner == 0 || p.n_seqs == 0) {
         return;
     }
-    dim3 grid((unsigned) ((3 * p.d_inner + 127) / 128), (unsigned) p.n_seqs, 1);
+    dim3 grid((unsigned) ((p.n_streams * p.d_inner + 127) / 128), (unsigned) p.n_seqs, 1);
     kda_conv_f32_kernel<<<grid, 128, 0, ctx.stream()>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_op_kda_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_op_kda_conv_impl(ctx, dst, nullptr, 0);
+}
+
+bool ggml_cuda_op_kda_conv_fused_cpy(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * s_dst) {
+    if (!dst || !s_dst || !ggml_cuda_kda_conv_supported(dst)) {
+        return false;
+    }
+    const ggml_tensor * st = dst->src[0];
+    const int64_t d_conv   = dst->src[4]->ne[0];
+    const int64_t n_r      = st->ne[0];
+    const int64_t n_seqs   = st->ne[1];
+    if (s_dst->type != GGML_TYPE_F32 || s_dst->nb[0] != sizeof(float) || (s_dst->nb[1] % sizeof(float)) != 0 ||
+        s_dst->ne[2] != 1 || s_dst->ne[3] != 1) {
+        return false;
+    }
+    int64_t s_dst_stride = 0;
+    if (s_dst->ne[0] == n_r && s_dst->ne[1] == n_seqs) {
+        s_dst_stride = (int64_t) (s_dst->nb[1] / sizeof(float));
+    } else if (ggml_is_contiguous(s_dst) && ggml_nelements(s_dst) == n_r * n_seqs) {
+        s_dst_stride = n_r;
+    } else {
+        return false;
+    }
+    // Safe in-place when d_conv <= 8 and exact same layout/address (each thread loads win[0..hist-1] into registers before writing).
+    const bool exact_inplace = (s_dst->data == st->data && (n_seqs == 1 || s_dst_stride == (int64_t) (st->nb[1] / sizeof(float))) && d_conv <= 8);
+    if (!exact_inplace && dsv4_tensors_overlap(s_dst, st)) {
+        return false;
+    }
+    if (dsv4_tensors_overlap(s_dst, dst) ||
+        dsv4_tensors_overlap(s_dst, dst->src[1]) ||
+        dsv4_tensors_overlap(s_dst, dst->src[2]) ||
+        dsv4_tensors_overlap(s_dst, dst->src[3]) ||
+        dsv4_tensors_overlap(s_dst, dst->src[4]) ||
+        dsv4_tensors_overlap(s_dst, dst->src[5]) ||
+        dsv4_tensors_overlap(s_dst, dst->src[6])) {
+        return false;
+    }
+    ggml_cuda_op_kda_conv_impl(ctx, dst, (float *) s_dst->data, s_dst_stride);
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------

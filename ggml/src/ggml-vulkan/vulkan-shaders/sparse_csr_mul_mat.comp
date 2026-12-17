@@ -1,0 +1,69 @@
+#version 450
+
+// GGML_OP_SPARSE_CSR_MUL_MAT and GGML_OP_SPARSE_CSR_MUL_MAT_ID
+// Sparse CSR FP16/F32 super-weight residual Y = W_csr * X (2D dense and 3D MoE expert-routed).
+
+#define WG 128
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer RP0  { int   rpw[];  }; // row_ptr I32
+layout(binding = 1) readonly buffer CI0  { int   ciw[];  }; // col_idx I32
+layout(binding = 2) readonly buffer CV0  { uint  cvw[];  }; // val F16 or F32
+layout(binding = 3) readonly buffer X0   { float xv[];   }; // activations F32
+layout(binding = 4) readonly buffer IDS0 { int   idsv[]; }; // expert ids I32 (dummy when 2D)
+layout(binding = 5) buffer          D0   { float dv[];   }; // output F32
+
+layout(push_constant) uniform PushConstants {
+    uint d_out, d_in, n_used, n_x, n_expert, c0, flags;
+    uint rp_off, ci_off, cv_off;  // ints, ints, bytes
+    uint x_off, x_nb1, x_nb2;     // floats
+    uint ids_off, ids_s0, ids_s1; // ints
+    uint d_off;                   // floats
+};
+
+float read_val(const uint p_idx, const uint val_f16) {
+    if (val_f16 != 0u) {
+        const uint byte_pos = cv_off + p_idx * 2u;
+        const vec2 p = unpackHalf2x16(cvw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(cvw[(cv_off >> 2) + p_idx]);
+}
+
+void main() {
+    const uint r = gl_WorkGroupID.x * WG + gl_LocalInvocationID.x;
+    if (r >= d_out) {
+        return;
+    }
+
+    const uint gc      = c0 + gl_WorkGroupID.y;
+    const uint is_id   = (flags >> 0) & 1u;
+    const uint val_f16 = (flags >> 1) & 1u;
+
+    const uint tok  = gc / n_used;
+    const uint slot = gc % n_used;
+
+    uint e = 0u;
+    if (is_id != 0u) {
+        const int e_i = idsv[ids_off + tok * ids_s1 + slot * ids_s0];
+        if (e_i < 0 || uint(e_i) >= n_expert) {
+            dv[d_off + gc * d_out + r] = 0.0;
+            return;
+        }
+        e = uint(e_i);
+    }
+
+    const uint gr = e * d_out + r;
+    const int p0  = rpw[rp_off + gr];
+    const int p1  = rpw[rp_off + gr + 1u];
+
+    const uint x_base = x_off + ((is_id != 0u) ? (tok * x_nb2 + (slot % n_x) * x_nb1) : (tok * x_nb1));
+    float acc = 0.0;
+    for (int p = p0; p < p1; ++p) {
+        const uint col = uint(ciw[ci_off + uint(p)]);
+        acc = fma(read_val(uint(p), val_f16), xv[x_base + col], acc);
+    }
+
+    dv[d_off + gc * d_out + r] = acc;
+}

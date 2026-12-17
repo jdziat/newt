@@ -910,6 +910,23 @@ static void common_chat_parse_qwen3_coder_xml(common_chat_msg_parser & builder) 
     builder.consume_reasoning_with_xml_tool_calls(form);
 }
 
+static void common_chat_parse_zaya_xml(common_chat_msg_parser & builder) {
+    static const xml_tool_call_format form = ([]() {
+        xml_tool_call_format form {};
+        form.scope_start = "<zyphra_tool_call>";
+        form.tool_start  = "<function=";
+        form.tool_sep    = ">";
+        form.key_start   = "<parameter=";
+        form.key_val_sep = ">";
+        form.val_end     = "</parameter>";
+        form.tool_end    = "</function>";
+        form.scope_end   = "</zyphra_tool_call>";
+        form.trim_raw_argval = true;
+        return form;
+    })();
+    builder.consume_reasoning_with_xml_tool_calls(form);
+}
+
 // Qwen4-35B-A3B: <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>. The reference parser
 // (qwen4_detector.py, encoding_qwen4.py) takes VALUE exactly as written between ">\n" and "\n</parameter>" (no trimming), so the form
 // carries the newlines and trim_raw_argval stays off; typed arguments come from common_chat_parser_params::arg_types.
@@ -1931,6 +1948,9 @@ static void common_chat_parse(common_chat_msg_parser & builder) {
             break;
         case COMMON_CHAT_FORMAT_QWEN4_XML:
             common_chat_parse_qwen4_xml(builder);
+            break;
+        case COMMON_CHAT_FORMAT_ZAYA_XML:
+            common_chat_parse_zaya_xml(builder);
             break;
         case COMMON_CHAT_FORMAT_APRIEL_1_5:
             common_chat_parse_apriel_1_5(builder);

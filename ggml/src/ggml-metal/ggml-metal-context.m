@@ -416,6 +416,85 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
+        const char * prof_env = getenv("GGML_METAL_OP_PROF");
+        if (prof_env != NULL && gf->n_nodes > 500) {
+            static int prof_calls = 0;
+            const int prof_mode = atoi(prof_env);
+            if (++prof_calls == 2) { // profile the first decode graph (after prefill)
+                double op_ms[GGML_OP_COUNT] = { 0 };
+                int    op_cnt[GGML_OP_COUNT] = { 0 };
+                double mm_ms[GGML_TYPE_COUNT] = { 0 };
+                int    mm_cnt[GGML_TYPE_COUNT] = { 0 };
+                int idx = 0;
+                int dumped = 0;
+                while (idx < gf->n_nodes) {
+                    struct ggml_tensor * nd = gf->nodes[idx];
+                    if (ggml_is_empty(nd) || nd->op == GGML_OP_NONE || nd->op == GGML_OP_RESHAPE ||
+                        nd->op == GGML_OP_VIEW || nd->op == GGML_OP_TRANSPOSE || nd->op == GGML_OP_PERMUTE) {
+                        idx++;
+                        continue;
+                    }
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+                        ggml_metal_op_t cop = ggml_metal_op_init(ctx->dev, cb, gf, idx, gf->n_nodes,
+                                ctx->use_fusion, false, false, 0, 0);
+                        int res = (ggml_metal_op_n_nodes(cop) > 0) ? ggml_metal_op_encode(cop, 0) : 1;
+                        ggml_metal_op_free(cop);
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        double dt = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                        if (prof_mode >= 2 && dumped < 160) {
+                            fprintf(stderr, "  [%3d] %-20s fuse=%2d  %6.1f us  name=%-32s src0=%s[%lld,%lld,%lld]\n",
+                                    dumped, ggml_op_name(nd->op), res, dt * 1000.0, nd->name,
+                                    nd->src[0] ? ggml_type_name(nd->src[0]->type) : "-",
+                                    (long long)(nd->src[0] ? nd->src[0]->ne[0] : 0),
+                                    (long long)(nd->src[0] ? nd->src[0]->ne[1] : 0),
+                                    (long long)(nd->src[0] ? nd->src[0]->ne[2] : 0));
+                            dumped++;
+                        }
+                        if (dt > 0.0) {
+                            op_ms[nd->op] += dt;
+                            op_cnt[nd->op] += 1;
+                            if (nd->op == GGML_OP_MUL_MAT && nd->src[0]) {
+                                mm_ms[nd->src[0]->type] += dt;
+                                mm_cnt[nd->src[0]->type] += 1;
+                            }
+                        }
+                        int adv = 0;
+                        int skipped = 0;
+                        while (idx + adv < gf->n_nodes && skipped < MAX(1, res)) {
+                            struct ggml_tensor * t = gf->nodes[idx + adv];
+                            adv++;
+                            if (!ggml_is_empty(t) && t->op != GGML_OP_NONE && t->op != GGML_OP_RESHAPE &&
+                                t->op != GGML_OP_VIEW && t->op != GGML_OP_TRANSPOSE && t->op != GGML_OP_PERMUTE) {
+                                skipped++;
+                            }
+                        }
+                        idx += adv;
+                    }
+                }
+                double tot = 0.0;
+                for (int o = 0; o < GGML_OP_COUNT; ++o) { tot += op_ms[o]; }
+                fprintf(stderr, "\n=== GGML_METAL_OP_PROF (total GPU kernel time = %.2f ms) ===\n", tot);
+                for (int o = 0; o < GGML_OP_COUNT; ++o) {
+                    if (op_cnt[o] > 0 && op_ms[o] >= 0.05) {
+                        fprintf(stderr, "  %-22s %4d calls  %6.2f ms  (%5.1f us/call, %4.1f%%)\n",
+                                ggml_op_name((enum ggml_op) o), op_cnt[o], op_ms[o],
+                                op_ms[o] * 1000.0 / op_cnt[o], 100.0 * op_ms[o] / MAX(tot, 1e-9));
+                    }
+                }
+                fprintf(stderr, "--- MUL_MAT by weight type ---\n");
+                for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+                    if (mm_cnt[t] > 0) {
+                        fprintf(stderr, "  MUL_MAT %-14s %4d calls  %6.2f ms  (%5.1f us/call)\n",
+                                ggml_type_name((enum ggml_type) t), mm_cnt[t], mm_ms[t], mm_ms[t] * 1000.0 / mm_cnt[t]);
+                    }
+                }
+                ctx->cmd_buf_last = nil;
+                return GGML_STATUS_SUCCESS;
+            }
+        }
+
         // the main thread commits the first few commands immediately
         // cmd_buf[n_cb]
         {

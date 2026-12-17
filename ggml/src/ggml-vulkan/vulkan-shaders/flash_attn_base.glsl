@@ -64,6 +64,7 @@ layout (push_constant) uniform parameter {
 } p;
 
 #define SINK_ENABLE_BIT (1<<24)
+#define SINK_2D_BIT     (1<<25)
 #define N_LOG2_MASK 0xFFFF
 
 layout (binding = 4) readonly buffer S {float data_s[];};
@@ -171,17 +172,20 @@ ACC_TYPE perElemOpComputeSlope(const in uint32_t r, const in uint32_t c, const i
     return ACC_TYPE(pow(base, ACC_TYPE(exph)));
 }
 
-// Load the sink value, indexed by Q's dimension 2.
-ACC_TYPE perElemOpGetSink(const in uint32_t r, const in uint32_t c, const in ACC_TYPE elem, const in uint32_t iq2)
-{
-    const uint32_t h = iq2 + (r % p.gqa_ratio);
-
-    return ACC_TYPE(data_s[h]);
-}
-
 uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
          gqa_iq1, iq2, iq3, rk2, rk3, rv2, rv3, ik2, ik3, iv2, iv3,
          q_stride, k_stride, v_stride, m_stride;
+
+// Load the sink value, indexed by Q's dimension 2 (1D static [nh]) or per-token 2D/3D [nh, n_tps, n_stream].
+ACC_TYPE perElemOpGetSink(const in uint32_t r, const in uint32_t c, const in ACC_TYPE elem, const in uint32_t iq2)
+{
+    const uint32_t h = iq2 + (r % p.gqa_ratio);
+    if ((p.mask_n_head_log2 & SINK_2D_BIT) != 0) {
+        const uint32_t q_row = min((p.gqa_ratio > 1) ? gqa_iq1 : (i * Br + r), p.ne2 - 1u);
+        return ACC_TYPE(data_s[(iq3 * p.ne2 + q_row) * p.ne1 + h]);
+    }
+    return ACC_TYPE(data_s[h]);
+}
 
 void init_indices()
 {

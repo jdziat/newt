@@ -1,0 +1,48 @@
+#version 450
+
+// GGML_OP_SUPER_EXPERT_ROUTE
+// Maps routed expert ids [n_used, n_tok] against super-expert table se_ids [n_se]:
+//   mode == 0 (remap): I32 [n_used, n_tok]    -> matched slot index k in [0..n_se-1], or -1 if not a super-expert
+//   mode == 1 (mask):  F32 [1, n_used, n_tok] -> 1.0f if super-expert, else 0.0f
+
+#define WG 128
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer IDS0 { int idsv[]; };
+layout(binding = 1) readonly buffer SE0  { int sev[];  };
+layout(binding = 2) buffer          D0   { int dv[];   };
+
+layout(push_constant) uniform PushConstants {
+    uint n_used, n_tok, n_se, mode;
+    uint ids_off, ids_s0, ids_s1;
+    uint se_off;
+    uint d_off, d_s0, d_s1;
+};
+
+void main() {
+    const uint idx = gl_WorkGroupID.x * WG + gl_LocalInvocationID.x;
+    const uint total = n_used * n_tok;
+    if (idx >= total) {
+        return;
+    }
+
+    const uint s = idx % n_used;
+    const uint t = idx / n_used;
+    const int e  = idsv[ids_off + s * ids_s0 + t * ids_s1];
+
+    int match = -1;
+    for (uint k = 0u; k < n_se; ++k) {
+        if (sev[se_off + k] == e) {
+            match = int(k);
+            break;
+        }
+    }
+
+    const uint d_idx = d_off + s * d_s0 + t * d_s1;
+    if (mode == 0u) {
+        dv[d_idx] = match;
+    } else {
+        dv[d_idx] = (match >= 0) ? floatBitsToInt(1.0) : 0;
+    }
+}

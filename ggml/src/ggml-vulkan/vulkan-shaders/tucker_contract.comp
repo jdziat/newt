@@ -1,0 +1,170 @@
+#version 450
+
+// GGML_OP_TUCKER_CONTRACT:
+//   mode == 0 (Direct): z_core[o, s, t] = sc[e] * sum_k ue[k, e] * dot(core[:, o, k], z_in[:, xs, t])
+//                       Supports F16 (core_kind=0), F32 (core_kind=1), and Q8_0 (core_kind=2).
+//   mode == 1 (Reduce): z_core[o, s, t] = sc[e] * sum_k ue[k, e] * all_c[o + k * r_out, xs, t]
+//                       Eliminates global transpose + ggml_cont + tiny-K batched GEMM during prefill.
+//
+// Portable across Wave32 / Wave64 / llvmpipe (zero subgroup extensions, zero aliased bindings).
+
+#define WG 128
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer C0   { uint  cw[];   }; // core (mode 0, bytes) or all_c (mode 1, floats via uintBitsToFloat)
+layout(binding = 1) readonly buffer Z0   { float zv[];   }; // z_in (mode 0, floats)
+layout(binding = 2) readonly buffer IDS0 { int   idsv[]; }; // ids [n_used, n_tok]
+layout(binding = 3) readonly buffer UE0  { uint  uew[];  }; // optional u_e [r_e, n_expert] (F32 or F16)
+layout(binding = 4) readonly buffer SC0  { uint  scw[];  }; // optional scale [n_expert] (F32 or F16)
+layout(binding = 5) buffer          D0   { float dv[];   }; // dst [r_out, n_used, n_tok]
+
+layout(push_constant) uniform PushConstants {
+    uint mode, r_in, r_out, r_e;
+    uint n_expert, n_used, n_x, c0;
+    uint core_kind, flags;
+    uint c_off, c_nb1, c_nb2;     // bytes (mode 0) or floats (mode 1)
+    uint z_off, z_nb1, z_nb2;     // floats
+    uint ids_off, ids_s0, ids_s1; // ints
+    uint ue_off, ue_nb1;          // bytes
+    uint sc_off;                  // bytes
+    uint d_off, d_nb1, d_nb2;     // floats
+};
+
+shared float sh_red[WG];
+
+float f16_at_c(const uint byte_pos) {
+    const vec2 p = unpackHalf2x16(cw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+float sbyte_at_c(const uint byte_pos) {
+    const uint word = cw[byte_pos >> 2];
+    const int  sb   = bitfieldExtract(int(word), int((byte_pos & 3u) * 8u), 8);
+    return float(sb);
+}
+
+float read_ue(const uint byte_pos, const uint ue_f16) {
+    if (ue_f16 != 0u) {
+        const vec2 p = unpackHalf2x16(uew[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(uew[byte_pos >> 2]);
+}
+
+float read_sc(const uint byte_pos, const uint sc_f16) {
+    if (sc_f16 != 0u) {
+        const vec2 p = unpackHalf2x16(scw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(scw[byte_pos >> 2]);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint gc  = c0 + gl_WorkGroupID.y;
+    const uint s   = gc % n_used;
+    const uint t   = gc / n_used;
+    const uint xs  = (n_x == 1u) ? 0u : s;
+
+    const uint has_ue    = (flags >> 0) & 1u;
+    const uint ue_f16    = (flags >> 1) & 1u;
+    const uint has_scale = (flags >> 2) & 1u;
+    const uint scale_f16 = (flags >> 3) & 1u;
+
+    const int e_i = idsv[ids_off + s * ids_s0 + t * ids_s1];
+    const bool valid_e = (e_i >= 0 && uint(e_i) < n_expert);
+    const uint e = valid_e ? uint(e_i) : 0u;
+
+    float sc = 1.0;
+    if (valid_e && has_scale != 0u) {
+        const uint sc_elem = (scale_f16 != 0u) ? 2u : 4u;
+        sc = read_sc(sc_off + e * sc_elem, scale_f16);
+    }
+    const bool zero_out = (!valid_e) || (sc == 0.0);
+    const uint d_base = d_off + s * d_nb1 + t * d_nb2;
+
+    if (mode != 0u) {
+        // Prefill mode-3/4 reduction: 128 threads cover 128 output elements directly.
+        const uint o = gl_WorkGroupID.x * WG + tid;
+        if (o < r_out) {
+            if (zero_out) {
+                dv[d_base + o] = 0.0;
+            } else {
+                const uint c_base  = c_off + xs * c_nb1 + t * c_nb2;
+                const uint ue_base = ue_off + e * ue_nb1;
+                const uint ue_elem = (ue_f16 != 0u) ? 2u : 4u;
+                float acc = 0.0;
+                for (uint k = 0u; k < r_e; ++k) {
+                    const float uk = read_ue(ue_base + k * ue_elem, ue_f16);
+                    acc = fma(uk, uintBitsToFloat(cw[c_base + o + k * r_out]), acc);
+                }
+                dv[d_base + o] = acc * sc;
+            }
+        }
+    } else {
+        // Direct mode: 4 row-groups x 32 lanes = 128 threads per workgroup.
+        const uint lx = tid & 31u;
+        const uint ry = tid >> 5u;
+        const uint o  = gl_WorkGroupID.x * 4u + ry;
+
+        float sum = 0.0;
+        if (o < r_out && !zero_out) {
+            const uint z_base  = z_off + xs * z_nb1 + t * z_nb2;
+            const uint ue_base = ue_off + e * ue_nb1;
+            const uint ue_elem = (ue_f16 != 0u) ? 2u : 4u;
+            const uint k_begin = (has_ue != 0u) ? 0u : e;
+            const uint k_end   = (has_ue != 0u) ? r_e : (e + 1u);
+
+            for (uint k = k_begin; k < k_end; ++k) {
+                float uk = 1.0;
+                if (has_ue != 0u) {
+                    uk = read_ue(ue_base + k * ue_elem, ue_f16);
+                    if (uk == 0.0) {
+                        continue;
+                    }
+                }
+                const uint row_byte = c_off + o * c_nb1 + k * c_nb2;
+                float acc = 0.0;
+                if (core_kind == 0u) {
+                    // F16
+                    for (uint i = lx; i < r_in; i += 32u) {
+                        acc = fma(f16_at_c(row_byte + i * 2u), zv[z_base + i], acc);
+                    }
+                } else if (core_kind == 1u) {
+                    // F32
+                    for (uint i = lx; i < r_in; i += 32u) {
+                        acc = fma(uintBitsToFloat(cw[(row_byte >> 2) + i]), zv[z_base + i], acc);
+                    }
+                } else {
+                    // Q8_0 (34 bytes per 32-element block: 2B f16 scale + 32B int8 quants)
+                    const uint nb = r_in >> 5u;
+                    for (uint b = lx; b < nb; b += 32u) {
+                        const uint bp = row_byte + b * 34u;
+                        const float d = f16_at_c(bp);
+                        const uint zb = z_base + (b << 5u);
+                        float bacc = 0.0;
+                        for (uint j = 0u; j < 32u; ++j) {
+                            bacc = fma(sbyte_at_c(bp + 2u + j), zv[zb + j], bacc);
+                        }
+                        acc = fma(d, bacc, acc);
+                    }
+                }
+                sum = fma(uk, acc, sum);
+            }
+        }
+
+        sh_red[tid] = sum;
+        barrier();
+        for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lx < stride) {
+                sh_red[tid] += sh_red[tid + stride];
+            }
+            barrier();
+        }
+
+        if (lx == 0u && o < r_out) {
+            dv[d_base + o] = zero_out ? 0.0 : (sh_red[ry * 32u] * sc);
+        }
+    }
+}

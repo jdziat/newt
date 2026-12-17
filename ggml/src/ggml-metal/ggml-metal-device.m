@@ -1151,6 +1151,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (op->src[1]->type != op->src[2]->type) {
                 return false;
             }
+            if (op->src[4] != NULL) {
+                const struct ggml_tensor * sinks = op->src[4];
+                if (sinks->type != GGML_TYPE_F32 || sinks->nb[0] != sizeof(float) ||
+                    sinks->ne[0] != op->src[0]->ne[2] ||
+                    sinks->ne[2] != 1 || sinks->ne[3] != 1 ||
+                    (sinks->ne[1] > 1 && (sinks->ne[1] != op->src[0]->ne[1] || (sinks->nb[1] % sizeof(float)) != 0))) {
+                    return false;
+                }
+            }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
@@ -1371,9 +1380,38 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 return false;
             }
             if (op->src[4] != NULL) {
-                return (op->src[4]->type == GGML_TYPE_F32 || op->src[4]->type == GGML_TYPE_F16) &&
-                       op->src[4]->ne[0] == op->ne[0] && op->src[4]->ne[1] == op->src[0]->ne[2] &&
-                       ggml_is_contiguous_rows(op->src[4]);
+                if (!((op->src[4]->type == GGML_TYPE_F32 || op->src[4]->type == GGML_TYPE_F16) &&
+                      op->src[4]->ne[0] == op->ne[0] && op->src[4]->ne[1] == op->src[0]->ne[2] &&
+                      ggml_is_contiguous_rows(op->src[4]))) {
+                    return false;
+                }
+            }
+            if (op->src[5] != NULL) {
+                if (!((op->src[5]->type == GGML_TYPE_F32 || op->src[5]->type == GGML_TYPE_F16) &&
+                      op->src[5]->ne[0] == op->ne[0] && op->src[5]->ne[1] == op->src[0]->ne[2] &&
+                      ggml_is_contiguous_rows(op->src[5]))) {
+                    return false;
+                }
+            }
+            if ((op->src[6] == NULL) != (op->src[7] == NULL)) {
+                return false;
+            }
+            if (op->src[6] != NULL) {
+                const struct ggml_tensor * se_ids = op->src[6];
+                const struct ggml_tensor * se_w   = op->src[7];
+                if (!(se_ids->type == GGML_TYPE_I32 && se_ids->ne[0] > 0 && ggml_is_contiguous(se_ids) &&
+                      se_w->ne[0] == d_in && se_w->ne[1] == op->ne[0] && se_w->ne[2] == se_ids->ne[0] &&
+                      se_w->ne[3] == 1 && ggml_is_contiguous_rows(se_w))) {
+                    return false;
+                }
+                const bool type_ok =
+                    se_w->type == GGML_TYPE_F32 ||
+                    se_w->type == GGML_TYPE_F16 ||
+                    (se_w->type == GGML_TYPE_Q8_0 && d_in % 32 == 0) ||
+                    (se_w->type == GGML_TYPE_Q4_K && d_in % 256 == 0);
+                if (!type_ok) {
+                    return false;
+                }
             }
             return true;
         }
@@ -1428,6 +1466,41 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                        ggml_is_contiguous_rows(op->src[6]);
             }
             return true;
+        }
+        case GGML_OP_TUCKER_CONTRACT: {
+            if (!has_simdgroup_reduction) return false;
+            if (op->type != GGML_TYPE_F32 || op->nb[0] != sizeof(float) || op->ne[3] != 1) return false;
+            int32_t op_p[2] = { 0, 0 };
+            memcpy(op_p, op->op_params, sizeof(op_p));
+            const int32_t mode = op_p[0];
+            if (mode == 0) {
+                const struct ggml_tensor * core  = op->src[0];
+                const struct ggml_tensor * z_in  = op->src[1];
+                const struct ggml_tensor * ids   = op->src[2];
+                const struct ggml_tensor * u_e   = op->src[3];
+                const struct ggml_tensor * scale = op->src[4];
+                if (!core || !z_in || !ids) return false;
+                if (core->type != GGML_TYPE_F16 && core->type != GGML_TYPE_F32 && core->type != GGML_TYPE_Q8_0) return false;
+                if (core->type == GGML_TYPE_Q8_0 && (core->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0)) != 0) return false;
+                if (!ggml_is_contiguous_rows(core)) return false;
+                if (z_in->type != GGML_TYPE_F32 || z_in->nb[0] != sizeof(float)) return false;
+                if (ids->type != GGML_TYPE_I32) return false;
+                if (u_e && ((u_e->type != GGML_TYPE_F32 && u_e->type != GGML_TYPE_F16) || !ggml_is_contiguous_rows(u_e))) return false;
+                if (scale && ((scale->type != GGML_TYPE_F32 && scale->type != GGML_TYPE_F16) || !ggml_is_contiguous(scale))) return false;
+                return true;
+            } else if (mode == 1) {
+                const struct ggml_tensor * all_c = op->src[0];
+                const struct ggml_tensor * u_e   = op->src[1];
+                const struct ggml_tensor * ids   = op->src[2];
+                const struct ggml_tensor * scale = op->src[3];
+                if (!all_c || !u_e || !ids) return false;
+                if (all_c->type != GGML_TYPE_F32 || all_c->nb[0] != sizeof(float)) return false;
+                if ((u_e->type != GGML_TYPE_F32 && u_e->type != GGML_TYPE_F16) || !ggml_is_contiguous_rows(u_e)) return false;
+                if (ids->type != GGML_TYPE_I32) return false;
+                if (scale && ((scale->type != GGML_TYPE_F32 && scale->type != GGML_TYPE_F16) || !ggml_is_contiguous(scale))) return false;
+                return true;
+            }
+            return false;
         }
         case GGML_OP_SPARSE_CSR_MUL_MAT:
             return has_simdgroup_reduction &&
@@ -1661,12 +1734,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         }
         case GGML_OP_KDA_STEP: {
             const struct ggml_tensor * s = op->src[0];
-            return s && s->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+            return s && (s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16) && op->type == GGML_TYPE_F32 &&
                    s->ne[0] > 0 && s->ne[0] <= 256 && s->ne[1] > 0 && s->ne[1] <= 256 &&
                    s->ne[2] <= 16383 && s->ne[3] <= 65535;
         }
         case GGML_OP_KDA_CONV: {
             return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   op->src[0]->nb[0] == sizeof(float) && (op->src[0]->nb[1] % sizeof(float)) == 0 &&
                    op->src[0]->ne[1] <= 65535;
         }
         case GGML_OP_DSA_ATTN: {

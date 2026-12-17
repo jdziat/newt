@@ -1,0 +1,309 @@
+#version 450
+
+// Wave32/64 Coalesced Register-Reused FLUTE SRAM-LUT MatMul (GGML_OP_FLUTE_LUT_MUL_MAT and GGML_OP_FLUTE_LUT_MUL_MAT_ID)
+// Supports both bits == 2 (4 vals/byte, 1024-float LUT) and bits == 4 (2 vals/byte, 512-float LUT),
+// both 2D dense and 3D MoE expert-routed layouts, optional fused SVDQuant L1 @ Z branch,
+// optional fused bias (F32/F16) and SpQR CSR (F16/F32) epilogue, and invalid expert ID zeroing.
+//
+// Workgroup layout: (32 contiguous lanes, 4 row-groups) = 128 threads (2 wave64s on RDNA3.5).
+// Each thread computes RPT = 4 output rows simultaneously (16 rows/WG):
+// - 4 KB sh_lut (512 vec2) in LDS (fits 16 WGs/CU), loaded once per 16 rows.
+// - Zero sh_x LDS array: vec4 activation loads reused across all 4 rows in registers.
+// - Fast 32-bit word path (when packed rows are 4-byte aligned and group_size / d_in align to word width)
+//   plus general byte-safe fallback for arbitrary alignment / group_size % 4 == 0.
+// - Barrier-free 32-lane row reduction via subgroupShuffleXor (including parallelized SVDQuant L1 @ Z).
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define WG_X 32
+#define WG_Y 4
+#define RPT  4
+#define ROWS_PER_WG (WG_Y * RPT)
+#define WG   (WG_X * WG_Y)
+
+layout(local_size_x = WG_X, local_size_y = WG_Y, local_size_z = 1) in;
+
+layout(binding = 0)  readonly buffer P0   { uint  pw[];   }; // packed I8 bytes / U32 words
+layout(binding = 1)  readonly buffer S0   { uint  sw[];   }; // scales F16 pairs
+layout(binding = 2)  readonly buffer L0   { float lutv[]; }; // vec_lut F32 [256 * vals_per_byte]
+layout(binding = 3)  readonly buffer X0   { float xv[];   }; // activations F32
+layout(binding = 4)  readonly buffer IDS0 { int   idsv[]; }; // expert ids I32 [n_used, n_tok]
+layout(binding = 5)  readonly buffer L10  { uint  l1w[];  }; // optional SVDQuant L1 F16 [rank, d_out(, n_expert)]
+layout(binding = 6)  readonly buffer Z0   { float zv[];   }; // optional SVDQuant Z F32 [rank, n_pairs]
+layout(binding = 7)  readonly buffer B0   { uint  bw[];   }; // optional bias F32 or F16
+layout(binding = 8)  readonly buffer RP0  { int   rpw[];  }; // optional CSR row_ptr I32
+layout(binding = 9)  readonly buffer CI0  { int   ciw[];  }; // optional CSR col_idx I32
+layout(binding = 10) readonly buffer CV0  { uint  cvw[];  }; // optional CSR val F16 or F32
+layout(binding = 11) buffer          D0   { float dv[];   }; // output F32
+
+layout(push_constant) uniform PushConstants {
+    uint d_out, d_in, group_size, flags;
+    uint rank, n_used, n_x, n_expert, c0;
+    uint p_off, p_nb1, p_nb2;     // bytes
+    uint s_off, s_nb1, s_nb2;     // bytes
+    uint lut_off;                 // floats
+    uint x_off, x_nb1, x_nb2;     // floats
+    uint ids_off, ids_s0, ids_s1; // ints
+    uint l1_off, l1_nb1, l1_nb2;  // bytes
+    uint b_off, b_nb1;            // bytes
+    uint rp_off, ci_off, cv_off;  // ints, ints, bytes
+    uint d_off;                   // floats
+};
+
+// 512 vec2 = 1024 floats = 4 KB (bits == 4 uses [0..255], bits == 2 uses [0..511])
+shared vec2 sh_lut[512];
+
+uint byte_at_p(const uint byte_pos) {
+    return (pw[byte_pos >> 2] >> (8u * (byte_pos & 3u))) & 0xFFu;
+}
+
+float f16_at_s(const uint byte_pos) {
+    const vec2 p = unpackHalf2x16(sw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+float f16_at_l1(const uint byte_pos) {
+    const vec2 p = unpackHalf2x16(l1w[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+float read_bias(const uint byte_pos, const uint bias_f16) {
+    if (bias_f16 != 0u) {
+        const vec2 p = unpackHalf2x16(bw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(bw[byte_pos >> 2]);
+}
+
+float read_csr_val(const uint p_idx, const uint csr_f16) {
+    if (csr_f16 != 0u) {
+        const uint byte_pos = cv_off + p_idx * 2u;
+        const vec2 p = unpackHalf2x16(cvw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(cvw[(cv_off >> 2) + p_idx]);
+}
+
+void main() {
+    const uint lx   = gl_LocalInvocationID.x;
+    const uint ry   = gl_LocalInvocationID.y;
+    const uint tid  = ry * WG_X + lx;
+    const uint tile = gl_WorkGroupID.x;
+    const uint gc   = c0 + gl_WorkGroupID.y;
+
+    const uint is_4bit   = (flags >> 0) & 1u;
+    const uint is_id     = (flags >> 1) & 1u;
+    const uint has_bias  = (flags >> 2) & 1u;
+    const uint has_csr   = (flags >> 3) & 1u;
+    const uint csr_f16   = (flags >> 4) & 1u;
+    const uint bias_f16  = (flags >> 5) & 1u;
+    const uint fast_word = (flags >> 6) & 1u;
+
+    const uint tok  = gc / n_used;
+    const uint slot = gc % n_used;
+    const uint r0   = tile * ROWS_PER_WG + ry;
+
+    // Load LUT unconditionally before any early return so every workgroup lane hits barrier() uniformly.
+    const uint lut_v2 = (is_4bit != 0u) ? 256u : 512u;
+    for (uint j = tid; j < lut_v2; j += WG) {
+        sh_lut[j] = vec2(lutv[lut_off + j * 2u], lutv[lut_off + j * 2u + 1u]);
+    }
+    barrier();
+
+    uint e = 0u;
+    if (is_id != 0u) {
+        const int e_i = idsv[ids_off + tok * ids_s1 + slot * ids_s0];
+        if (e_i < 0 || uint(e_i) >= n_expert) {
+            if (lx == 0u) {
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out) {
+                        dv[d_off + gc * d_out + r] = 0.0;
+                    }
+                }
+            }
+            return;
+        }
+        e = uint(e_i);
+    }
+
+    const uint x_base   = x_off + ((is_id != 0u) ? (tok * x_nb2 + (slot % n_x) * x_nb1) : (tok * x_nb1));
+    const uint s_e_byte = s_off + e * s_nb2;
+
+    float acc[RPT];
+    [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+        acc[m] = 0.0;
+    }
+
+    if (fast_word != 0u) {
+        const uint p_e_word = (p_off + e * p_nb2) >> 2;
+        const uint p_nb1_w  = p_nb1 >> 2;
+
+        if (is_4bit != 0u) {
+            const uint n_words       = d_in >> 3;
+            const uint words_per_grp = group_size >> 3;
+            const uint n_iters       = (n_words + WG_X - 1u) >> 5;
+
+            for (uint it = 0u; it < n_iters; ++it) {
+                const uint wi = it * WG_X + lx;
+                const bool w_valid = wi < n_words;
+
+                vec4 x0 = vec4(0.0), x1 = vec4(0.0);
+                if (w_valid) {
+                    const uint k0 = x_base + (wi << 3);
+                    x0 = vec4(xv[k0 + 0u], xv[k0 + 1u], xv[k0 + 2u], xv[k0 + 3u]);
+                    x1 = vec4(xv[k0 + 4u], xv[k0 + 5u], xv[k0 + 6u], xv[k0 + 7u]);
+                }
+
+                const uint g_byte = (wi / words_per_grp) * 2u;
+
+                uint w_arr[RPT];
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    w_arr[m] = (r < d_out && w_valid) ? pw[p_e_word + r * p_nb1_w + wi] : 0u;
+                }
+
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out && w_valid) {
+                        const uint w  = w_arr[m];
+                        const uint b0 = (w       ) & 0xFFu;
+                        const uint b1 = (w >>  8u) & 0xFFu;
+                        const uint b2 = (w >> 16u) & 0xFFu;
+                        const uint b3 = (w >> 24u);
+                        const vec4 c0 = vec4(sh_lut[b0], sh_lut[b1]);
+                        const vec4 c1 = vec4(sh_lut[b2], sh_lut[b3]);
+                        const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
+                        acc[m] = fma(sc, dot(x0, c0) + dot(x1, c1), acc[m]);
+                    }
+                }
+            }
+        } else {
+            const uint n_words       = d_in >> 4;
+            const uint words_per_grp = group_size >> 4;
+            const uint n_iters       = (n_words + WG_X - 1u) >> 5;
+
+            for (uint it = 0u; it < n_iters; ++it) {
+                const uint wi = it * WG_X + lx;
+                const bool w_valid = wi < n_words;
+
+                vec4 x0 = vec4(0.0), x1 = vec4(0.0), x2 = vec4(0.0), x3 = vec4(0.0);
+                if (w_valid) {
+                    const uint k0 = x_base + (wi << 4);
+                    x0 = vec4(xv[k0 +  0u], xv[k0 +  1u], xv[k0 +  2u], xv[k0 +  3u]);
+                    x1 = vec4(xv[k0 +  4u], xv[k0 +  5u], xv[k0 +  6u], xv[k0 +  7u]);
+                    x2 = vec4(xv[k0 +  8u], xv[k0 +  9u], xv[k0 + 10u], xv[k0 + 11u]);
+                    x3 = vec4(xv[k0 + 12u], xv[k0 + 13u], xv[k0 + 14u], xv[k0 + 15u]);
+                }
+
+                const uint g_byte = (wi / words_per_grp) * 2u;
+
+                uint w_arr[RPT];
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    w_arr[m] = (r < d_out && w_valid) ? pw[p_e_word + r * p_nb1_w + wi] : 0u;
+                }
+
+                for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out && w_valid) {
+                        const uint w  = w_arr[m];
+                        const uint b0 = (w       ) & 0xFFu;
+                        const uint b1 = (w >>  8u) & 0xFFu;
+                        const uint b2 = (w >> 16u) & 0xFFu;
+                        const uint b3 = (w >> 24u);
+                        float d = dot(x0, vec4(sh_lut[b0 * 2u], sh_lut[b0 * 2u + 1u]));
+                        d += dot(x1, vec4(sh_lut[b1 * 2u], sh_lut[b1 * 2u + 1u]));
+                        d += dot(x2, vec4(sh_lut[b2 * 2u], sh_lut[b2 * 2u + 1u]));
+                        d += dot(x3, vec4(sh_lut[b3 * 2u], sh_lut[b3 * 2u + 1u]));
+                        const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
+                        acc[m] = fma(sc, d, acc[m]);
+                    }
+                }
+            }
+        }
+    } else {
+        const uint p_e_byte = p_off + e * p_nb2;
+        if (is_4bit != 0u) {
+            const uint n_bytes   = d_in >> 1;
+            const uint grp_bytes = group_size >> 1;
+            for (uint bi = lx; bi < n_bytes; bi += WG_X) {
+                const uint k0 = x_base + (bi << 1);
+                const vec2 x2 = vec2(xv[k0], xv[k0 + 1u]);
+                const uint g_byte = (bi / grp_bytes) * 2u;
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out) {
+                        const uint b = byte_at_p(p_e_byte + r * p_nb1 + bi);
+                        const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
+                        acc[m] = fma(sc, dot(x2, sh_lut[b]), acc[m]);
+                    }
+                }
+            }
+        } else {
+            const uint n_bytes   = d_in >> 2;
+            const uint grp_bytes = group_size >> 2;
+            for (uint bi = lx; bi < n_bytes; bi += WG_X) {
+                const uint k0 = x_base + (bi << 2);
+                const vec4 x4 = vec4(xv[k0 + 0u], xv[k0 + 1u], xv[k0 + 2u], xv[k0 + 3u]);
+                const uint g_byte = (bi / grp_bytes) * 2u;
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out) {
+                        const uint b = byte_at_p(p_e_byte + r * p_nb1 + bi);
+                        const vec4 c0 = vec4(sh_lut[b * 2u], sh_lut[b * 2u + 1u]);
+                        const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
+                        acc[m] = fma(sc, dot(x4, c0), acc[m]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional fused SVDQuant low-rank outlier epilogue: L1[e, r, :] @ Z[gc, :]
+    if (rank > 0u) {
+        const uint z_base    = gc * rank;
+        const uint l1_e_byte = l1_off + e * l1_nb2;
+        for (uint j = lx; j < rank; j += WG_X) {
+            const float zj = zv[z_base + j];
+            [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                const uint r = r0 + m * WG_Y;
+                if (r < d_out) {
+                    acc[m] = fma(zj, f16_at_l1(l1_e_byte + r * l1_nb1 + j * 2u), acc[m]);
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+        acc[m] += subgroupShuffleXor(acc[m], 16u);
+        acc[m] += subgroupShuffleXor(acc[m], 8u);
+        acc[m] += subgroupShuffleXor(acc[m], 4u);
+        acc[m] += subgroupShuffleXor(acc[m], 2u);
+        acc[m] += subgroupShuffleXor(acc[m], 1u);
+    }
+
+    if (lx == 0u) {
+        [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+            const uint r = r0 + m * WG_Y;
+            if (r < d_out) {
+                float total = acc[m];
+                if (has_bias != 0u) {
+                    const uint b_elem = (bias_f16 != 0u) ? 2u : 4u;
+                    total += read_bias(b_off + e * b_nb1 + r * b_elem, bias_f16);
+                }
+                if (has_csr != 0u) {
+                    const uint gr = e * d_out + r;
+                    const int p0 = rpw[rp_off + gr];
+                    const int p1 = rpw[rp_off + gr + 1u];
+                    for (int p = p0; p < p1; ++p) {
+                        total = fma(read_csr_val(uint(p), csr_f16), xv[x_base + uint(ciw[ci_off + uint(p)])], total);
+                    }
+                }
+                dv[d_off + gc * d_out + r] = total;
+            }
+        }
+    }
+}

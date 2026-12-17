@@ -46,6 +46,43 @@ typedef void (* fattn_kernel_t)(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int32_t nb32, const int64_t nb33);
 
+// Extended FlashAttention kernel signature supporting 2D per-token sinks [nh, n_q_tokens]
+// (sinks_nb1_f32 == 0 for 1D [nh] sinks, sinks->nb[1]/sizeof(float) for 2D sinks)
+// and runtime flags (bit 0: TurboQuant-3.5 Lloyd-Max non-uniform 3-bit centroids).
+typedef void (* fattn_kernel_sinks_t)(
+        const char * __restrict__ Q,
+        const char * __restrict__ K,
+        const char * __restrict__ V,
+        const char * __restrict__ mask,
+        const char * __restrict__ sinks,
+        const int  * __restrict__ KV_max,
+        const int  * __restrict__ KV_min,
+        float      * __restrict__ dst,
+        float2     * __restrict__ dst_meta,
+        float      * __restrict__ dst_lse,
+        const float scale,
+        const float max_bias,
+        const float m0,
+        const float m1,
+        const uint32_t n_head_log2,
+        const float logit_softcap,
+        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
+                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
+                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
+                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
+                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+                            const int64_t sinks_nb1_f32, const uint32_t fattn_flags);
+
+static inline bool ggml_cuda_tq3_lloyd_max_enabled() {
+    static const bool enabled = []() -> bool {
+        const char * env = std::getenv("LLAMA_TQ3_LLOYD_MAX");
+        return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
 
@@ -262,16 +299,20 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     return sum;
 }
 
-template <int D, int nthreads>
+template <int D, int nthreads, bool LLOYD_MAX = false>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_tq3_0(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
 
     const block_tq3_0 * K_tq3 = (const block_tq3_0 *) K_c;
     GGML_UNUSED(Q_v);
 
+    constexpr float k_tq3_lloyd_max[8] = {
+        -2.152f, -1.344f, -0.756f, -0.245f, 0.245f, 0.756f, 1.344f, 2.152f
+    };
+
     float sum = 0.0f;
 
-    // TQ3_0: uniform 3-bit, val = (idx - 4) * d.
+    // TQ3_0: uniform 3-bit val = (idx - 3.5) * d, or TurboQuant-3.5 Gaussian Lloyd-Max LUT when LLOYD_MAX=true.
     // Scalar implementation for cross-platform correctness.
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
@@ -281,7 +322,6 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_tq3_0(
         const int ib   = elem / QK_TQ3_0;
         const int j0   = elem % QK_TQ3_0;
 
-        // Symmetric: val = (idx - 3.5) * d
         const float K_d = __half2float(K_tq3[ib].d);
         const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
         const int u = Q_q8[k_KQ_0/nthreads];
@@ -293,7 +333,9 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_tq3_0(
             const int jj = j0 + j;
             const int lo = (K_tq3[ib].qs[jj/4] >> (2*(jj%4))) & 0x3;
             const int hi = (K_tq3[ib].qh[jj/8] >> (jj%8)) & 0x1;
-            const float K_val = ((float)(lo | (hi << 2)) - 3.5f) * K_d;
+            const int idx = lo | (hi << 2);
+            const float centroid = LLOYD_MAX ? k_tq3_lloyd_max[idx] : ((float) idx - 3.5f);
+            const float K_val = centroid * K_d;
             local_sum += K_val * (float)q8[j] * Q_ds.x;
         }
         sum += local_sum;
@@ -589,9 +631,13 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict
     }
 }
 
-template <typename T, int ne>
+template <typename T, int ne, bool LLOYD_MAX = false>
 static __device__ __forceinline__ void dequantize_V_tq3_0(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
     const block_tq3_0 * x = (const block_tq3_0 *) vx;
+
+    constexpr float k_tq3_lloyd_max[8] = {
+        -2.152f, -1.344f, -0.756f, -0.245f, 0.245f, 0.756f, 1.344f, 2.152f
+    };
 
     const int64_t ib  = i0 / QK_TQ3_0;
     const int     iqs = i0 % QK_TQ3_0;
@@ -611,8 +657,10 @@ static __device__ __forceinline__ void dequantize_V_tq3_0(const void * __restric
             const int8_t hi0 = (x[ib].qh[j0/8] >> (j0%8)) & 0x1;
             const int8_t lo1 = (x[ib].qs[j1/4] >> (2*(j1%4))) & 0x3;
             const int8_t hi1 = (x[ib].qh[j1/8] >> (j1%8)) & 0x1;
-            const float v0 = (float)(lo0 | (hi0 << 2)) - 3.5f;
-            const float v1 = (float)(lo1 | (hi1 << 2)) - 3.5f;
+            const int idx0 = lo0 | (hi0 << 2);
+            const int idx1 = lo1 | (hi1 << 2);
+            const float v0 = LLOYD_MAX ? k_tq3_lloyd_max[idx0] : ((float) idx0 - 3.5f);
+            const float v1 = LLOYD_MAX ? k_tq3_lloyd_max[idx1] : ((float) idx1 - 3.5f);
             ((half2 *) dst)[l0/2] = d * make_half2(v0, v1);
         }
     } else
@@ -625,7 +673,9 @@ static __device__ __forceinline__ void dequantize_V_tq3_0(const void * __restric
             const int j = iqs + l;
             const int8_t lo = (x[ib].qs[j/4] >> (2*(j%4))) & 0x3;
             const int8_t hi = (x[ib].qh[j/8] >> (j%8)) & 0x1;
-            ((float *) dst)[l] = d * ((float)(lo | (hi << 2)) - 3.5f);
+            const int idx = lo | (hi << 2);
+            const float v = LLOYD_MAX ? k_tq3_lloyd_max[idx] : ((float) idx - 3.5f);
+            ((float *) dst)[l] = d * v;
         }
     } else {
         static_assert(std::is_same_v<T, void>, "unsupported type");
@@ -936,9 +986,9 @@ static __global__ void flash_attn_combine_results(
     }
 }
 
-template <int DV, int ncols1, int ncols2>
+template <int DV, int ncols1, int ncols2, typename KernelT = fattn_kernel_t>
 void launch_fattn(
-    ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
+    ggml_backend_cuda_context & ctx, ggml_tensor * dst, KernelT fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const int warp_size = WARP_SIZE
 ) {
     constexpr int ncols = ncols1 * ncols2;
@@ -1058,7 +1108,7 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int s31 = mask->nb[1] / sizeof(half2);
         const int s33 = mask->nb[3] / sizeof(half2);
 
@@ -1088,13 +1138,15 @@ void launch_fattn(
     dim3 blocks_num;
     if (stream_k) {
         // For short contexts it can be faster to have the SMs work on whole tiles because this lets us skip the fixup.
+        const int ntiles_KQ = (K->ne[1] + nbatch_fa - 1) / nbatch_fa;
         const int max_blocks = max_blocks_per_sm*nsm;
         const int tiles_nwaves = (ntiles_total + max_blocks - 1) / max_blocks;
         const int tiles_efficiency_percent = 100 * ntiles_total / (max_blocks*tiles_nwaves);
 
-        const int nblocks_stream_k = max_blocks;
+        const int nblocks_stream_k = std::min(max_blocks, std::max(ntiles_total, ntiles_total * ntiles_KQ));
 
-        const bool use_stream_k = cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75;
+        const bool use_stream_k = ntiles_KQ > 4 &&
+            (cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75);
 
         blocks_num.x = use_stream_k ? nblocks_stream_k : ntiles_total;
         blocks_num.y = 1;
@@ -1166,24 +1218,47 @@ void launch_fattn(
 
     // TODO other tensor dimensions after removal of WMMA kernel:
     const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
+    const int64_t sinks_nb1_f32 = (sinks && sinks->ne[1] > 1) ? (int64_t) (sinks->nb[1] / sizeof(float)) : 0;
+    const uint32_t fattn_flags  = ggml_cuda_tq3_lloyd_max_enabled() ? 1u : 0u;
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
-    fattn_kernel<<<blocks_num, block_dim, nbytes_shared, main_stream>>>(
-        (const char *) Q->data,
-        K_data,
-        V_data,
-        mask ? ((const char *) mask->data) : nullptr,
-        sinks ? ((const char *) sinks->data) : nullptr,
-        KV_max.ptr,
-        KV_min.ptr,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr, dst_lse,
-        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
-        Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
-        K->ne[0], K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13,
-        nb21, nb22, nb23,
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
-    );
+    if constexpr (std::is_same_v<KernelT, fattn_kernel_sinks_t>) {
+        fattn_kernel<<<blocks_num, block_dim, nbytes_shared, main_stream>>>(
+            (const char *) Q->data,
+            K_data,
+            V_data,
+            mask ? ((const char *) mask->data) : nullptr,
+            sinks ? ((const char *) sinks->data) : nullptr,
+            KV_max.ptr,
+            KV_min.ptr,
+            !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr, dst_lse,
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
+            K->ne[0], K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13,
+            nb21, nb22, nb23,
+            mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+            mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+            sinks_nb1_f32, fattn_flags
+        );
+    } else {
+        GGML_UNUSED_VARS(sinks_nb1_f32, fattn_flags);
+        fattn_kernel<<<blocks_num, block_dim, nbytes_shared, main_stream>>>(
+            (const char *) Q->data,
+            K_data,
+            V_data,
+            mask ? ((const char *) mask->data) : nullptr,
+            sinks ? ((const char *) sinks->data) : nullptr,
+            KV_max.ptr,
+            KV_min.ptr,
+            !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr, dst_lse,
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
+            K->ne[0], K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13,
+            nb21, nb22, nb23,
+            mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+            mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        );
+    }
     CUDA_CHECK(cudaGetLastError());
 
     if (stream_k) {

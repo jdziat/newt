@@ -3794,6 +3794,60 @@ Hey there!<|im_end|>
     }
 
     {
+        // ZAYA1.5 v9.5 XML tool calling (<zyphra_tool_call><function=...><parameter=...>) + hybrid <think>
+        const std::string zaya_tmpl =
+            "{%- set enable_thinking = enable_thinking if enable_thinking is defined else 'hybrid' -%}"
+            "{%- for message in messages -%}"
+            "<|im_start|>{{ message.role }}\n{{ message.content }}"
+            "{%- if message.tool_calls is defined -%}"
+            "{%- for tc in message.tool_calls -%}"
+            "<zyphra_tool_call>\n<function={{ tc.function.name }}>\n"
+            "{%- for k, v in tc.function.arguments|items -%}"
+            "<parameter={{ k }}>\n{{ v }}\n</parameter>\n"
+            "{%- endfor -%}</function>\n</zyphra_tool_call>\n"
+            "{%- endfor -%}{%- endif -%}<|im_end|>\n"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}"
+            "{%- if enable_thinking is string and enable_thinking == 'hybrid' -%}"
+            "{{- '<|im_start|>assistant\\n<think>' }}"
+            "{%- elif enable_thinking -%}"
+            "{{- '<|im_start|>assistant\\n<think>\\n' }}"
+            "{%- else -%}"
+            "{{- '<|im_start|>assistant\\n<think></think>\\n\\n' }}"
+            "{%- endif -%}{%- endif -%}";
+        auto tmpls = common_chat_templates_init(/* model= */ nullptr, zaya_tmpl);
+
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.tools = { special_function_tool };
+        inputs.enable_thinking = true;
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_ZAYA_XML, params.format);
+        assert_equals(true, params.thinking_forced_open);
+        assert_equals(true, string_ends_with(params.prompt, "<|im_start|>assistant\n<think>\n"));
+        assert_equals(true, common_chat_templates_support_enable_thinking(tmpls.get()));
+
+        common_chat_templates_inputs off = inputs;
+        off.enable_thinking = false;
+        const auto p_off = common_chat_templates_apply(tmpls.get(), off);
+        assert_equals(false, p_off.thinking_forced_open);
+        assert_equals(true, string_ends_with(p_off.prompt, "<|im_start|>assistant\n<think></think>\n\n"));
+
+        common_chat_parser_params pp;
+        pp.format               = COMMON_CHAT_FORMAT_ZAYA_XML;
+        pp.reasoning_format     = COMMON_REASONING_FORMAT_AUTO;
+        pp.thinking_forced_open = true;
+        assert_msg_equals(
+            simple_assist_msg("", "Need to call tool.\n", "special_function", "{\"arg1\":1}"),
+            common_chat_parse(
+                "Need to call tool.\n</think>\n\n<zyphra_tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</zyphra_tool_call>",
+                /* is_partial= */ false, pp));
+        assert_msg_equals(
+            simple_assist_msg("Done.", "Quick thought.\n"),
+            common_chat_parse("Quick thought.\n</think>\n\nDone.", /* is_partial= */ false, pp));
+    }
+
+    {
         // A TEMPLATE WITHOUT THE BARE TAGS IS STILL QWEN3-CODER XML.
         //
         // The detector used to demand <function> and <parameters> as well as

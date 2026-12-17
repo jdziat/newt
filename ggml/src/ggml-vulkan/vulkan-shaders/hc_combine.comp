@@ -1,0 +1,35 @@
+#version 450
+
+// Fused Qwen4 hyper-connection residual write (build_hc_combine):
+//   dst[e, c, t] = R[e, c, t] + (sc2 * sigmoid(sc1 * inject[c, t])) * y[e, t]
+// Replaces SCALE -> SIGMOID -> SCALE -> RESHAPE -> REPEAT -> MUL -> ADD (6 dispatches -> 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer R0   { float rv[];   };
+layout(binding = 1) readonly buffer Y0   { float yv[];   };
+layout(binding = 2) readonly buffer INJ0 { float injv[]; };
+layout(binding = 3) buffer          D0   { float dv[];   };
+
+layout(push_constant) uniform PushConstants {
+    uint  n_embd, hc, nt;
+    uint  r_off, y_off, inj_off, d_off; // misalignment in floats
+    float sc1, sc2;
+};
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint total = n_embd * hc * nt;
+    if (gid >= total) {
+        return;
+    }
+    const uint hc_embd = n_embd * hc;
+    const uint t   = gid / hc_embd;
+    const uint rem = gid - t * hc_embd;
+    const uint c   = rem / n_embd;
+    const uint e   = rem - c * n_embd;
+
+    const float x = sc1 * injv[inj_off + t * hc + c];
+    const float w = sc2 / (1.0 + exp(-x));
+    dv[d_off + gid] = rv[r_off + gid] + yv[y_off + t * n_embd + e] * w;
+}

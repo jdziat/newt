@@ -180,22 +180,20 @@ static __global__ void mmid_zero_skipped_kernel(
         const char * __restrict__ ids, const int64_t ids_nb0, const int64_t ids_nb1,
         const int64_t n_used, const int64_t n_pairs,
         char * __restrict__ out, const int64_t nb_out0, const int64_t nb_out1, const int64_t row_len) {
-    const int64_t p = (int64_t) blockIdx.y;
-    if (p >= n_pairs) {
-        return;
-    }
-    const int64_t slot = p % n_used;
-    const int64_t tok  = p / n_used;
-    if (*(const int32_t *) (ids + slot * ids_nb0 + tok * ids_nb1) >= 0) {
-        return;
-    }
-    float * row = (float *) (out + slot * nb_out0 + tok * nb_out1);
     const int64_t idx4 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    if (idx4 + 3 < row_len && ((((uintptr_t) row) & 15) == 0)) {
-        *(float4 *) (row + idx4) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    } else {
-        for (int64_t i = idx4; i < idx4 + 4 && i < row_len; ++i) {
-            row[i] = 0.0f;
+    for (int64_t p = (int64_t) blockIdx.y; p < n_pairs; p += (int64_t) gridDim.y) {
+        const int64_t slot = p % n_used;
+        const int64_t tok  = p / n_used;
+        if (*(const int32_t *) (ids + slot * ids_nb0 + tok * ids_nb1) >= 0) {
+            continue;
+        }
+        float * row = (float *) (out + slot * nb_out0 + tok * nb_out1);
+        if (idx4 + 3 < row_len && ((((uintptr_t) row) & 15) == 0)) {
+            *(float4 *) (row + idx4) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            for (int64_t i = idx4; i < idx4 + 4 && i < row_len; ++i) {
+                row[i] = 0.0f;
+            }
         }
     }
 }
@@ -209,7 +207,8 @@ void ggml_cuda_mmid_zero_skipped(
     }
     const int64_t n_vec4 = (row_len + 3) / 4;
     constexpr int block_size = 128;
-    const dim3 grid((unsigned int) ((n_vec4 + block_size - 1) / block_size), (unsigned int) n_pairs);
+    const unsigned int grid_y = (unsigned int) (n_pairs < 65535 ? n_pairs : 65535);
+    const dim3 grid((unsigned int) ((n_vec4 + block_size - 1) / block_size), grid_y);
     mmid_zero_skipped_kernel<<<grid, block_size, 0, stream>>>(
         ids, ids_nb0, ids_nb1, n_used, n_pairs, out, nb_out0, nb_out1, row_len);
     CUDA_CHECK(cudaGetLastError());

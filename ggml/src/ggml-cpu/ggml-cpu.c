@@ -2039,6 +2039,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_bitcos_mul_mat_id(params, tensor);
             } break;
+        case GGML_OP_TUCKER_CONTRACT:
+            {
+                ggml_compute_forward_tucker_contract(params, tensor);
+            } break;
         case GGML_OP_SPARSE_CSR_MUL_MAT:
             {
                 ggml_compute_forward_sparse_csr_mul_mat(params, tensor);
@@ -2694,6 +2698,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_TEQUILA_MUL_MAT_ID:
         case GGML_OP_BITCOS_MUL_MAT:
         case GGML_OP_BITCOS_MUL_MAT_ID:
+        case GGML_OP_TUCKER_CONTRACT:
         case GGML_OP_SPARSE_CSR_MUL_MAT:
         case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
         case GGML_OP_SUPER_EXPERT_ROUTE:
@@ -3297,6 +3302,7 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_TEQUILA_MUL_MAT_ID:
                 case GGML_OP_BITCOS_MUL_MAT:
                 case GGML_OP_BITCOS_MUL_MAT_ID:
+                case GGML_OP_TUCKER_CONTRACT:
                 case GGML_OP_SPARSE_CSR_MUL_MAT:
                 case GGML_OP_SPARSE_CSR_MUL_MAT_ID:
                 case GGML_OP_SUPER_EXPERT_ROUTE:
