@@ -29,7 +29,6 @@ layout(binding = 0)  readonly buffer P0   { uint  pw[];   }; // packed I8 bytes 
 layout(binding = 1)  readonly buffer S0   { uint  sw[];   }; // scales F16 pairs
 layout(binding = 2)  readonly buffer L0   { float lutv[]; }; // vec_lut F32 [256 * vals_per_byte]
 layout(binding = 3)  readonly buffer X0   { float xv[];   }; // activations F32
-layout(binding = 3)  readonly buffer X0V4 { vec4  xv4[];  }; // activations vec4 view (when x_base % 4 == 0)
 layout(binding = 4)  readonly buffer IDS0 { int   idsv[]; }; // expert ids I32 [n_used, n_tok]
 layout(binding = 5)  readonly buffer L10  { uint  l1w[];  }; // optional SVDQuant L1 F16 [rank, d_out(, n_expert)]
 layout(binding = 6)  readonly buffer Z0   { float zv[];   }; // optional SVDQuant Z F32 [rank, n_pairs]
@@ -106,6 +105,13 @@ void main() {
     const uint slot = gc % n_used;
     const uint r0   = tile * ROWS_PER_WG + ry;
 
+    // Load LUT unconditionally before any early return so every workgroup lane hits barrier() uniformly.
+    const uint lut_v2 = (is_4bit != 0u) ? 256u : 512u;
+    for (uint j = tid; j < lut_v2; j += WG) {
+        sh_lut[j] = vec2(lutv[lut_off + j * 2u], lutv[lut_off + j * 2u + 1u]);
+    }
+    barrier();
+
     uint e = 0u;
     if (is_id != 0u) {
         const int e_i = idsv[ids_off + tok * ids_s1 + slot * ids_s0];
@@ -123,14 +129,7 @@ void main() {
         e = uint(e_i);
     }
 
-    const uint lut_v2 = (is_4bit != 0u) ? 256u : 512u;
-    for (uint j = tid; j < lut_v2; j += WG) {
-        sh_lut[j] = vec2(lutv[lut_off + j * 2u], lutv[lut_off + j * 2u + 1u]);
-    }
-    barrier();
-
     const uint x_base   = x_off + ((is_id != 0u) ? (tok * x_nb2 + (slot % n_x) * x_nb1) : (tok * x_nb1));
-    const bool x_vec4   = (x_base & 3u) == 0u;
     const uint s_e_byte = s_off + e * s_nb2;
 
     float acc[RPT];
@@ -153,15 +152,9 @@ void main() {
 
                 vec4 x0 = vec4(0.0), x1 = vec4(0.0);
                 if (w_valid) {
-                    if (x_vec4) {
-                        const uint v4_base = (x_base >> 2) + (wi << 1);
-                        x0 = xv4[v4_base + 0u];
-                        x1 = xv4[v4_base + 1u];
-                    } else {
-                        const uint k0 = x_base + (wi << 3);
-                        x0 = vec4(xv[k0 + 0u], xv[k0 + 1u], xv[k0 + 2u], xv[k0 + 3u]);
-                        x1 = vec4(xv[k0 + 4u], xv[k0 + 5u], xv[k0 + 6u], xv[k0 + 7u]);
-                    }
+                    const uint k0 = x_base + (wi << 3);
+                    x0 = vec4(xv[k0 + 0u], xv[k0 + 1u], xv[k0 + 2u], xv[k0 + 3u]);
+                    x1 = vec4(xv[k0 + 4u], xv[k0 + 5u], xv[k0 + 6u], xv[k0 + 7u]);
                 }
 
                 const uint g_byte = (wi / words_per_grp) * 2u;
@@ -198,19 +191,11 @@ void main() {
 
                 vec4 x0 = vec4(0.0), x1 = vec4(0.0), x2 = vec4(0.0), x3 = vec4(0.0);
                 if (w_valid) {
-                    if (x_vec4) {
-                        const uint v4_base = (x_base >> 2) + (wi << 2);
-                        x0 = xv4[v4_base + 0u];
-                        x1 = xv4[v4_base + 1u];
-                        x2 = xv4[v4_base + 2u];
-                        x3 = xv4[v4_base + 3u];
-                    } else {
-                        const uint k0 = x_base + (wi << 4);
-                        x0 = vec4(xv[k0 +  0u], xv[k0 +  1u], xv[k0 +  2u], xv[k0 +  3u]);
-                        x1 = vec4(xv[k0 +  4u], xv[k0 +  5u], xv[k0 +  6u], xv[k0 +  7u]);
-                        x2 = vec4(xv[k0 +  8u], xv[k0 +  9u], xv[k0 + 10u], xv[k0 + 11u]);
-                        x3 = vec4(xv[k0 + 12u], xv[k0 + 13u], xv[k0 + 14u], xv[k0 + 15u]);
-                    }
+                    const uint k0 = x_base + (wi << 4);
+                    x0 = vec4(xv[k0 +  0u], xv[k0 +  1u], xv[k0 +  2u], xv[k0 +  3u]);
+                    x1 = vec4(xv[k0 +  4u], xv[k0 +  5u], xv[k0 +  6u], xv[k0 +  7u]);
+                    x2 = vec4(xv[k0 +  8u], xv[k0 +  9u], xv[k0 + 10u], xv[k0 + 11u]);
+                    x3 = vec4(xv[k0 + 12u], xv[k0 + 13u], xv[k0 + 14u], xv[k0 + 15u]);
                 }
 
                 const uint g_byte = (wi / words_per_grp) * 2u;
@@ -221,7 +206,7 @@ void main() {
                     w_arr[m] = (r < d_out && w_valid) ? pw[p_e_word + r * p_nb1_w + wi] : 0u;
                 }
 
-                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                for (uint m = 0u; m < RPT; ++m) {
                     const uint r = r0 + m * WG_Y;
                     if (r < d_out && w_valid) {
                         const uint w  = w_arr[m];
@@ -229,12 +214,12 @@ void main() {
                         const uint b1 = (w >>  8u) & 0xFFu;
                         const uint b2 = (w >> 16u) & 0xFFu;
                         const uint b3 = (w >> 24u);
-                        const vec4 c0 = vec4(sh_lut[b0 * 2u], sh_lut[b0 * 2u + 1u]);
-                        const vec4 c1 = vec4(sh_lut[b1 * 2u], sh_lut[b1 * 2u + 1u]);
-                        const vec4 c2 = vec4(sh_lut[b2 * 2u], sh_lut[b2 * 2u + 1u]);
-                        const vec4 c3 = vec4(sh_lut[b3 * 2u], sh_lut[b3 * 2u + 1u]);
+                        float d = dot(x0, vec4(sh_lut[b0 * 2u], sh_lut[b0 * 2u + 1u]));
+                        d += dot(x1, vec4(sh_lut[b1 * 2u], sh_lut[b1 * 2u + 1u]));
+                        d += dot(x2, vec4(sh_lut[b2 * 2u], sh_lut[b2 * 2u + 1u]));
+                        d += dot(x3, vec4(sh_lut[b3 * 2u], sh_lut[b3 * 2u + 1u]));
                         const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
-                        acc[m] = fma(sc, (dot(x0, c0) + dot(x1, c1)) + (dot(x2, c2) + dot(x3, c3)), acc[m]);
+                        acc[m] = fma(sc, d, acc[m]);
                     }
                 }
             }
