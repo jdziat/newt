@@ -1159,9 +1159,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DYNAEXQ_OVERRIDE_ID",
     "BITCOS_MUL_MAT",
     "BITCOS_MUL_MAT_ID",
+    "TUCKER_CONTRACT",
 };
 
-static_assert(GGML_OP_COUNT == 140, "GGML_OP_COUNT != 140");
+static_assert(GGML_OP_COUNT == 141, "GGML_OP_COUNT != 141");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1315,9 +1316,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dynaexq_override_id(y,x,ids)",
     "bitcos_mul_mat(bm,sg,off,s,x,b)",
     "bitcos_mul_mat_id(bm,sg,off,s,x,ids,b)",
+    "tucker_contract(c,z,ids,ue,sc)",
 };
 
-static_assert(GGML_OP_COUNT == 140, "GGML_OP_COUNT != 140");
+static_assert(GGML_OP_COUNT == 141, "GGML_OP_COUNT != 141");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2980,6 +2982,87 @@ struct ggml_tensor * ggml_qtip_mul_mat(
     result->src[4] = x;
     const int32_t params[4] = { d_in, L, R, group_size };
     memcpy(result->op_params, params, sizeof(params));
+    return result;
+}
+
+// ggml_tucker_core_contract
+
+struct ggml_tensor * ggml_tucker_core_contract(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * core,
+        struct ggml_tensor  * z_in,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * u_e,
+        struct ggml_tensor  * scale) {
+    GGML_ASSERT(core != NULL && z_in != NULL && ids != NULL);
+    GGML_ASSERT(core->type == GGML_TYPE_F16 || core->type == GGML_TYPE_F32 || core->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(z_in->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    const int64_t r_in   = core->ne[0];
+    const int64_t r_out  = core->ne[1];
+    const int64_t r_e    = core->ne[2];
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    GGML_ASSERT(r_in > 0 && r_out > 0 && r_out <= INT32_MAX && r_e > 0 && core->ne[3] == 1);
+    GGML_ASSERT(core->type != GGML_TYPE_Q8_0 || (r_in % QK8_0) == 0);
+    GGML_ASSERT(z_in->ne[0] == r_in && (z_in->ne[1] == 1 || z_in->ne[1] == n_used) && z_in->ne[2] == n_tok && z_in->ne[3] == 1);
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
+    const int64_t n_expert = u_e ? u_e->ne[1] : r_e;
+    if (u_e) {
+        GGML_ASSERT(u_e->type == GGML_TYPE_F32 || u_e->type == GGML_TYPE_F16);
+        GGML_ASSERT(u_e->ne[0] == r_e && u_e->ne[1] > 0 && u_e->ne[2] == 1 && u_e->ne[3] == 1);
+    }
+    if (scale) {
+        GGML_ASSERT(scale->type == GGML_TYPE_F32 || scale->type == GGML_TYPE_F16);
+        GGML_ASSERT(scale->ne[0] == n_expert && scale->ne[1] == 1 && scale->ne[2] == 1 && scale->ne[3] == 1);
+    }
+    const int64_t ne[4] = { r_out, n_used, n_tok, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    result->op     = GGML_OP_TUCKER_CONTRACT;
+    result->src[0] = core;
+    result->src[1] = z_in;
+    result->src[2] = ids;
+    result->src[3] = u_e;
+    result->src[4] = scale;
+    const int32_t op_p[2] = { 0, (int32_t) r_out };
+    memcpy(result->op_params, op_p, sizeof(op_p));
+    return result;
+}
+
+// ggml_tucker_mode3_reduce
+
+struct ggml_tensor * ggml_tucker_mode3_reduce(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * all_c,
+        struct ggml_tensor  * u_e,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * scale,
+        int64_t               r_out) {
+    GGML_ASSERT(all_c != NULL && u_e != NULL && ids != NULL);
+    GGML_ASSERT(all_c->type == GGML_TYPE_F32);
+    GGML_ASSERT(u_e->type == GGML_TYPE_F32 || u_e->type == GGML_TYPE_F16);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    const int64_t r_e      = u_e->ne[0];
+    const int64_t n_expert = u_e->ne[1];
+    const int64_t n_used   = ids->ne[0];
+    const int64_t n_tok    = ids->ne[1];
+    GGML_ASSERT(r_out > 0 && r_out <= INT32_MAX && r_e > 0 && n_expert > 0);
+    GGML_ASSERT(all_c->ne[0] == r_out * r_e && (all_c->ne[1] == 1 || all_c->ne[1] == n_used) && all_c->ne[2] == n_tok && all_c->ne[3] == 1);
+    GGML_ASSERT(u_e->ne[2] == 1 && u_e->ne[3] == 1);
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
+    if (scale) {
+        GGML_ASSERT(scale->type == GGML_TYPE_F32 || scale->type == GGML_TYPE_F16);
+        GGML_ASSERT(scale->ne[0] == n_expert && scale->ne[1] == 1 && scale->ne[2] == 1 && scale->ne[3] == 1);
+    }
+    const int64_t ne[4] = { r_out, n_used, n_tok, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    result->op     = GGML_OP_TUCKER_CONTRACT;
+    result->src[0] = all_c;
+    result->src[1] = u_e;
+    result->src[2] = ids;
+    result->src[3] = scale;
+    const int32_t op_p[2] = { 1, (int32_t) r_out };
+    memcpy(result->op_params, op_p, sizeof(op_p));
     return result;
 }
 

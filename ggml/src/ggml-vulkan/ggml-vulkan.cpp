@@ -844,6 +844,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_sparse_csr_mul_mat_f32;
     vk_pipeline pipeline_super_expert_route;
     vk_pipeline pipeline_super_expert_blend_f32;
+    vk_pipeline pipeline_tucker_contract_f32;
     vk_pipeline pipeline_hc_combine_f32;
     vk_pipeline pipeline_hc_gate_mean_f32;
     vk_pipeline pipeline_scale_silu_f32;
@@ -1694,6 +1695,20 @@ struct vk_op_super_expert_blend_push_constants {
     uint32_t yse_off, ylow_off, d_off;
     uint32_t c0;
 };
+
+// GGML_OP_TUCKER_CONTRACT (tucker_contract.comp): direct core contraction (mode 0) and mode-3/4 reduce (mode 1)
+struct vk_op_tucker_contract_push_constants {
+    uint32_t mode, r_in, r_out, r_e;
+    uint32_t n_expert, n_used, n_x, c0;
+    uint32_t core_kind, flags;
+    uint32_t c_off, c_nb1, c_nb2;     // bytes (mode 0) or floats (mode 1)
+    uint32_t z_off, z_nb1, z_nb2;     // floats
+    uint32_t ids_off, ids_s0, ids_s1; // ints
+    uint32_t ue_off, ue_nb1;          // bytes
+    uint32_t sc_off;                  // bytes
+    uint32_t d_off, d_nb1, d_nb2;     // floats
+};
+static_assert(sizeof(vk_op_tucker_contract_push_constants) <= 128, "sizeof(vk_op_tucker_contract_push_constants) must be <= 128");
 static_assert(sizeof(vk_op_super_expert_route_push_constants) <= 128, "sizeof(vk_op_super_expert_route_push_constants) must be <= 128");
 
 // Fused Qwen4 HC Combine (hc_combine.comp): 256 threads/workgroup
@@ -5271,6 +5286,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_sparse_csr_mul_mat_f32, "sparse_csr_mul_mat_f32", sparse_csr_mul_mat_f32_len, sparse_csr_mul_mat_f32_data, "main", 6, sizeof(vk_op_sparse_csr_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_super_expert_route, "super_expert_route", super_expert_route_len, super_expert_route_data, "main", 3, sizeof(vk_op_super_expert_route_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_super_expert_blend_f32, "super_expert_blend_f32", super_expert_blend_f32_len, super_expert_blend_f32_data, "main", 5, sizeof(vk_op_super_expert_blend_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_tucker_contract_f32, "tucker_contract_f32", tucker_contract_f32_len, tucker_contract_f32_data, "main", 6, sizeof(vk_op_tucker_contract_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_hc_combine_f32, "hc_combine_f32", hc_combine_f32_len, hc_combine_f32_data, "main", 4, sizeof(vk_op_hc_combine_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_hc_gate_mean_f32, "hc_gate_mean_f32", hc_gate_mean_f32_len, hc_gate_mean_f32_data, "main", 4, sizeof(vk_op_hc_gate_mean_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_scale_silu_f32, "scale_silu_f32", scale_silu_f32_len, scale_silu_f32_data, "main", 2, sizeof(vk_op_scale_silu_push_constants), {1, 1, 1}, {}, 1);
@@ -9204,6 +9220,11 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                 ctx->prealloc_y_last_tensor_used = src1;
             }
         }
+        // Super-Expert route IDs use -1 for non-SE slots, which matmul_id skips without writing.
+        // Zero dst beforehand so skipped slots never retain stale VRAM NaNs when SE blend is unfused.
+        if (ids->op == GGML_OP_SUPER_EXPERT_ROUTE && d_sz > 0) {
+            subctx->s->buffer.fillBuffer(d_D->buffer, d_buf_offset, d_sz, 0);
+        }
         ggml_vk_sync_buffers(ctx, subctx);
 
         uint32_t stride_batch_x = ne00*ne01;
@@ -9605,6 +9626,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, ctx->prealloc_moe_b_sorted, 0), ggml_vk_subbuffer(ctx, d_Y, 0), (uint32_t)sorted_b_ne);
         ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
         ctx->prealloc_y_last_tensor_used = src1;
+    }
+    if (ids->op == GGML_OP_SUPER_EXPERT_ROUTE && d_sz > 0) {
+        subctx->s->buffer.fillBuffer(d_D->buffer, d_buf_offset, d_sz, 0);
     }
     ggml_vk_sync_buffers(ctx, subctx);
 
@@ -12933,6 +12957,75 @@ static void ggml_vk_super_expert_route(ggml_backend_vk_context * ctx, vk_context
         ggml_vk_tensor_subbuffer(ctx, dst, true),
     };
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {bufs[0], bufs[1], bufs[2]}, pc, { CEIL_DIV(total, 128u), 1u, 1u });
+}
+
+static void ggml_vk_tucker_contract(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    int32_t op_p[2] = { 0, 0 };
+    memcpy(op_p, dst->op_params, sizeof(op_p));
+    const uint32_t mode    = (uint32_t) op_p[0];
+    const uint32_t r_out   = (uint32_t) dst->ne[0];
+    const uint32_t n_used  = (uint32_t) dst->ne[1];
+    const uint32_t n_tok   = (uint32_t) dst->ne[2];
+    const uint32_t n_pairs = n_used * n_tok;
+    if (r_out == 0u || n_pairs == 0u) {
+        return;
+    }
+
+    auto mb = [&](const ggml_tensor * t) { return (uint32_t) get_misalign_bytes(ctx, t); };
+    auto mf = [&](const ggml_tensor * t) { return (uint32_t) (get_misalign_bytes(ctx, t) / sizeof(float)); };
+    auto mi = [&](const ggml_tensor * t) { return (uint32_t) (get_misalign_bytes(ctx, t) / sizeof(int32_t)); };
+
+    const ggml_tensor * c_t   = dst->src[0];
+    const ggml_tensor * z_t   = (mode == 0u) ? dst->src[1] : nullptr;
+    const ggml_tensor * ids   = dst->src[2];
+    const ggml_tensor * u_e   = (mode == 0u) ? dst->src[3] : dst->src[1];
+    const ggml_tensor * scale = (mode == 0u) ? dst->src[4] : dst->src[3];
+
+    const uint32_t r_in     = (mode == 0u) ? (uint32_t) c_t->ne[0] : 0u;
+    const uint32_t r_e      = (mode == 0u) ? (uint32_t) c_t->ne[2] : (uint32_t) u_e->ne[0];
+    const uint32_t n_expert = u_e ? (uint32_t) u_e->ne[1] : r_e;
+    const uint32_t n_x      = (mode == 0u) ? (uint32_t) z_t->ne[1] : (uint32_t) c_t->ne[1];
+    const uint32_t ckind    = (mode == 0u)
+        ? ((c_t->type == GGML_TYPE_F16) ? 0u : ((c_t->type == GGML_TYPE_F32) ? 1u : 2u))
+        : 0u;
+    const uint32_t flags = (u_e ? (1u << 0) : 0u) |
+                           ((u_e && u_e->type == GGML_TYPE_F16) ? (1u << 1) : 0u) |
+                           (scale ? (1u << 2) : 0u) |
+                           ((scale && scale->type == GGML_TYPE_F16) ? (1u << 3) : 0u);
+
+    const uint32_t max_y    = std::min<uint32_t>(65535u, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+    const uint32_t n_chunks = CEIL_DIV(n_pairs, max_y);
+
+    vk_pipeline pipeline = ctx->device->pipeline_tucker_contract_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, n_chunks);
+
+    const vk_subbuffer c_buf   = (mode == 0u) ? ggml_vk_subbuffer_u32(ctx, c_t) : ggml_vk_tensor_subbuffer(ctx, c_t, true);
+    const vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids, true);
+    const vk_subbuffer z_buf   = z_t   ? ggml_vk_tensor_subbuffer(ctx, z_t, true) : ids_buf;
+    const vk_subbuffer ue_buf  = u_e   ? ggml_vk_subbuffer_u32(ctx, u_e)          : ids_buf;
+    const vk_subbuffer sc_buf  = scale ? ggml_vk_subbuffer_u32(ctx, scale)        : ids_buf;
+    const vk_subbuffer d_buf   = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    const uint32_t gx = (mode == 0u) ? CEIL_DIV(r_out, 4u) : CEIL_DIV(r_out, 128u);
+    for (uint32_t c0 = 0; c0 < n_pairs; c0 += max_y) {
+        const uint32_t chunk = std::min<uint32_t>(max_y, n_pairs - c0);
+        const vk_op_tucker_contract_push_constants pc = {
+            mode, r_in, r_out, r_e,
+            n_expert, n_used, n_x, c0,
+            ckind, flags,
+            (mode == 0u) ? mb(c_t) : mf(c_t),
+            (mode == 0u) ? (uint32_t) c_t->nb[1] : (uint32_t) (c_t->nb[1] / sizeof(float)),
+            (mode == 0u) ? (uint32_t) c_t->nb[2] : (uint32_t) (c_t->nb[2] / sizeof(float)),
+            z_t ? mf(z_t) : 0u,
+            z_t ? (uint32_t) (z_t->nb[1] / sizeof(float)) : 0u,
+            z_t ? (uint32_t) (z_t->nb[2] / sizeof(float)) : 0u,
+            mi(ids), (uint32_t) (ids->nb[0] / sizeof(int32_t)), (uint32_t) (ids->nb[1] / sizeof(int32_t)),
+            u_e ? mb(u_e) : 0u, u_e ? (uint32_t) u_e->nb[1] : 0u,
+            scale ? mb(scale) : 0u,
+            mf(dst), (uint32_t) (dst->nb[1] / sizeof(float)), (uint32_t) (dst->nb[2] / sizeof(float)),
+        };
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {c_buf, z_buf, ids_buf, ue_buf, sc_buf, d_buf}, pc, { gx, chunk, 1u });
+    }
 }
 
 static void ggml_vk_super_expert_blend(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx) {
@@ -16408,6 +16501,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         } else {
             ggml_vk_super_expert_route(ctx, compute_ctx, node);
         }
+        break;
+    case GGML_OP_TUCKER_CONTRACT:
+        ggml_vk_tucker_contract(ctx, compute_ctx, node);
         break;
     case GGML_OP_DSV4_TOPK:
         ggml_vk_dsv4_topk(ctx, compute_ctx, node);
@@ -20576,6 +20672,64 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 const uint64_t total = (uint64_t) ids->ne[0] * (uint64_t) ids->ne[1];
                 return total > 0 && CEIL_DIV(total, 128ull) <= device->properties.limits.maxComputeWorkGroupCount[0];
             }
+        case GGML_OP_TUCKER_CONTRACT:
+            {
+                if (!device->pipeline_tucker_contract_f32 || op->type != GGML_TYPE_F32 ||
+                    op->nb[0] != sizeof(float) || op->ne[3] != 1 ||
+                    op->nb[1] % sizeof(float) != 0 || op->nb[2] % sizeof(float) != 0) {
+                    return false;
+                }
+                int32_t op_p[2] = { 0, 0 };
+                memcpy(op_p, op->op_params, sizeof(op_p));
+                const int32_t mode = op_p[0];
+                const uint64_t off_align = device->properties.limits.minStorageBufferOffsetAlignment;
+                auto fits_32b = [&](const ggml_tensor * t) { return t && (ggml_nbytes(t) + off_align < (1ull << 32)); };
+                auto mis_ok   = [&](const ggml_tensor * t, uint64_t unit) { return ((uint64_t) t->view_offs & (off_align - 1)) % unit == 0; };
+                if (!mis_ok(op, 4) || !fits_32b(op)) {
+                    return false;
+                }
+                if (mode == 0) {
+                    const ggml_tensor * core  = op->src[0];
+                    const ggml_tensor * z_in  = op->src[1];
+                    const ggml_tensor * ids   = op->src[2];
+                    const ggml_tensor * u_e   = op->src[3];
+                    const ggml_tensor * scale = op->src[4];
+                    if (!core || !z_in || !ids) return false;
+                    if (core->type != GGML_TYPE_F16 && core->type != GGML_TYPE_F32 && core->type != GGML_TYPE_Q8_0) return false;
+                    if (core->type == GGML_TYPE_Q8_0 && (core->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0)) != 0) return false;
+                    if (!ggml_is_contiguous_rows(core) || !fits_32b(core)) return false;
+                    if (core->type == GGML_TYPE_F32 && (!mis_ok(core, 4) || (core->nb[1] & 3) != 0 || (core->nb[2] & 3) != 0)) return false;
+                    if (core->type == GGML_TYPE_F16 && (!mis_ok(core, 2) || (core->nb[1] & 1) != 0 || (core->nb[2] & 1) != 0)) return false;
+                    if (core->type == GGML_TYPE_Q8_0 && (!mis_ok(core, 2) || (core->nb[1] & 1) != 0 || (core->nb[2] & 1) != 0)) return false;
+                    if (z_in->type != GGML_TYPE_F32 || z_in->nb[0] != sizeof(float) ||
+                        z_in->nb[1] % sizeof(float) != 0 || z_in->nb[2] % sizeof(float) != 0 ||
+                        !mis_ok(z_in, 4) || !fits_32b(z_in)) return false;
+                    if (ids->type != GGML_TYPE_I32 || ids->nb[0] % sizeof(int32_t) != 0 || ids->nb[1] % sizeof(int32_t) != 0 ||
+                        !mis_ok(ids, 4) || !fits_32b(ids)) return false;
+                    if (u_e && ((u_e->type != GGML_TYPE_F32 && u_e->type != GGML_TYPE_F16) || !ggml_is_contiguous_rows(u_e) ||
+                        !mis_ok(u_e, u_e->type == GGML_TYPE_F16 ? 2 : 4) || !fits_32b(u_e))) return false;
+                    if (scale && ((scale->type != GGML_TYPE_F32 && scale->type != GGML_TYPE_F16) || !ggml_is_contiguous(scale) ||
+                        !mis_ok(scale, scale->type == GGML_TYPE_F16 ? 2 : 4) || !fits_32b(scale))) return false;
+                    return CEIL_DIV((uint64_t) op->ne[0], 4ull) <= device->properties.limits.maxComputeWorkGroupCount[0];
+                } else if (mode == 1) {
+                    const ggml_tensor * all_c = op->src[0];
+                    const ggml_tensor * u_e   = op->src[1];
+                    const ggml_tensor * ids   = op->src[2];
+                    const ggml_tensor * scale = op->src[3];
+                    if (!all_c || !u_e || !ids) return false;
+                    if (all_c->type != GGML_TYPE_F32 || all_c->nb[0] != sizeof(float) ||
+                        all_c->nb[1] % sizeof(float) != 0 || all_c->nb[2] % sizeof(float) != 0 ||
+                        !mis_ok(all_c, 4) || !fits_32b(all_c)) return false;
+                    if ((u_e->type != GGML_TYPE_F32 && u_e->type != GGML_TYPE_F16) || !ggml_is_contiguous_rows(u_e) ||
+                        !mis_ok(u_e, u_e->type == GGML_TYPE_F16 ? 2 : 4) || !fits_32b(u_e)) return false;
+                    if (ids->type != GGML_TYPE_I32 || ids->nb[0] % sizeof(int32_t) != 0 || ids->nb[1] % sizeof(int32_t) != 0 ||
+                        !mis_ok(ids, 4) || !fits_32b(ids)) return false;
+                    if (scale && ((scale->type != GGML_TYPE_F32 && scale->type != GGML_TYPE_F16) || !ggml_is_contiguous(scale) ||
+                        !mis_ok(scale, scale->type == GGML_TYPE_F16 ? 2 : 4) || !fits_32b(scale))) return false;
+                    return CEIL_DIV((uint64_t) op->ne[0], 128ull) <= device->properties.limits.maxComputeWorkGroupCount[0];
+                }
+                return false;
+            }
         case GGML_OP_DSV4_TOPK:
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 && op->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(op) && op->ne[0] <= 512 &&
                    op->src[0]->ne[1] <= 65535 && device->properties.limits.maxComputeWorkGroupInvocations >= 512 && getenv("LLAMA_VK_NO_DSV4_TOPK") == nullptr;
@@ -21514,6 +21668,12 @@ static void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph *
             tensor_clone = (mode == 0)
                 ? ggml_super_expert_route_ids(ggml_ctx, src_clone[0], src_clone[1])
                 : ggml_super_expert_route_mask(ggml_ctx, src_clone[0], src_clone[1]);
+        } else if (tensor->op == GGML_OP_TUCKER_CONTRACT) {
+            int32_t op_p[2] = { 0, 0 };
+            memcpy(op_p, tensor->op_params, sizeof(op_p));
+            tensor_clone = (op_p[0] == 0)
+                ? ggml_tucker_core_contract(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3], src_clone[4])
+                : ggml_tucker_mode3_reduce(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3], op_p[1]);
         }
         else {
             std::cerr << "Missing vk_check_results OP: " << ggml_op_name(tensor->op) << std::endl;

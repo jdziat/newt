@@ -635,6 +635,7 @@ extern "C" {
         GGML_OP_DYNAEXQ_OVERRIDE_ID,      // DynaExq post-floor hot-expert FP8/F16 override (replaces resident hot experts, keeps 1-bit floor for cold)
         GGML_OP_BITCOS_MUL_MAT,           // BITCOS zero-density ternary linear (~1.48 bpw): bitmap + compacted signs + row_nz_off + scales + optional bias, see ggml_bitcos_mul_mat
         GGML_OP_BITCOS_MUL_MAT_ID,        // BITCOS zero-density ternary expert stack (MoE), selected per (slot, token) by ids, see ggml_bitcos_mul_mat_id
+        GGML_OP_TUCKER_CONTRACT,          // 3D/4D Tucker core contraction (mode 0: direct core*z_in*u_e*scale; mode 1: mode-3 reduce all_c*u_e*scale)
 
         GGML_OP_COUNT,
     };
@@ -1243,6 +1244,35 @@ extern "C" {
             struct ggml_tensor  * x,
             struct ggml_tensor  * ids,
             int64_t               d_in);
+
+    // 3D/4D Tucker core contraction (direct mode, op_params[0] = 0):
+    //   core:  F16/F32/Q8_0 [r_in, r_out, r_e]
+    //   z_in:  F32          [r_in, n_x, n_tok] (n_x == 1 or n_x == n_used)
+    //   ids:   I32          [n_used, n_tok]
+    //   u_e:   optional F32/F16 [r_e, n_expert] (NULL -> direct core[:,:,e], n_expert = r_e)
+    //   scale: optional F32/F16 [n_expert]      (NULL -> 1.0)
+    //   dst:   F32          [r_out, n_used, n_tok]
+    GGML_API struct ggml_tensor * ggml_tucker_core_contract(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * core,
+            struct ggml_tensor  * z_in,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * u_e,
+            struct ggml_tensor  * scale);
+
+    // 3D/4D Tucker mode-3/4 reduction (prefill mode, op_params[0] = 1):
+    //   all_c: F32          [r_out * r_e, n_x, n_tok] (from MUL_MAT(core_2d, z_in))
+    //   u_e:   F32/F16      [r_e, n_expert]
+    //   ids:   I32          [n_used, n_tok]
+    //   scale: optional F32/F16 [n_expert] (NULL -> 1.0)
+    //   dst:   F32          [r_out, n_used, n_tok]
+    GGML_API struct ggml_tensor * ggml_tucker_mode3_reduce(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * all_c,
+            struct ggml_tensor  * u_e,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * scale,
+            int64_t               r_out);
 
     // Sparse CSR residual linear (SpQR / Apple Super Weights):
     //   y[r, t] = sum_{p = row_ptr[r] .. row_ptr[r+1]-1} val[p] * x[col_idx[p], t]

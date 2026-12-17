@@ -716,6 +716,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_super_expert_route(ctx, idx);
             } break;
+        case GGML_OP_TUCKER_CONTRACT:
+            {
+                n_fuse = ggml_metal_op_tucker_contract(ctx, idx);
+            } break;
         case GGML_OP_NESTQUANT_E8_MUL_MAT:
         case GGML_OP_NESTQUANT_E8_MUL_MAT_ID:
             {
@@ -10060,5 +10064,91 @@ int ggml_metal_op_dsv4_topk(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op), 2);
     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (int) rows, 1, 1, 256, 1, 1);
 
+    return 1;
+}
+
+int ggml_metal_op_tucker_contract(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    int32_t op_p[2] = { 0, 0 };
+    memcpy(op_p, op->op_params, sizeof(op_p));
+    const int32_t mode    = op_p[0];
+    const int32_t r_out   = (int32_t) op->ne[0];
+    const int32_t n_used  = (int32_t) op->ne[1];
+    const int32_t n_tok   = (int32_t) op->ne[2];
+    const int32_t n_pairs = n_used * n_tok;
+    if (r_out <= 0 || n_pairs <= 0) {
+        return 1;
+    }
+
+    if (mode == 0) {
+        const ggml_tensor * core  = op->src[0];
+        const ggml_tensor * z_in  = op->src[1];
+        const ggml_tensor * ids   = op->src[2];
+        const ggml_tensor * u_e   = op->src[3];
+        const ggml_tensor * scale = op->src[4];
+        const int32_t r_in     = (int32_t) core->ne[0];
+        const int32_t r_e      = (int32_t) core->ne[2];
+        const int32_t n_expert = u_e ? (int32_t) u_e->ne[1] : r_e;
+        const int32_t n_x      = (int32_t) z_in->ne[1];
+        const int32_t ckind    = (core->type == GGML_TYPE_F16) ? 0 : ((core->type == GGML_TYPE_F32) ? 1 : 2);
+        const int32_t flags    = (u_e ? 1 : 0) |
+                                 ((u_e && u_e->type == GGML_TYPE_F16) ? 2 : 0) |
+                                 (scale ? 4 : 0) |
+                                 ((scale && scale->type == GGML_TYPE_F16) ? 8 : 0);
+
+        ggml_metal_kargs_tucker_contract args = {
+            r_in, r_out, r_e, n_expert, n_used, n_x, ckind, flags,
+            (uint64_t) core->nb[1], (uint64_t) core->nb[2],
+            (uint64_t) z_in->nb[1], (uint64_t) z_in->nb[2],
+            (uint64_t) ids->nb[0],  (uint64_t) ids->nb[1],
+            u_e ? (uint64_t) u_e->nb[1] : 0,
+            (uint64_t) op->nb[1],   (uint64_t) op->nb[2],
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_named(lib, "kernel_tucker_core_direct");
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(core),              1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(z_in),              2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),               3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(u_e ? u_e : ids),   4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale ? scale : ids), 5);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),                6);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (r_out + 3) / 4, n_pairs, 1, 32, 4, 1);
+    } else {
+        const ggml_tensor * all_c = op->src[0];
+        const ggml_tensor * u_e   = op->src[1];
+        const ggml_tensor * ids   = op->src[2];
+        const ggml_tensor * scale = op->src[3];
+        const int32_t r_e      = (int32_t) u_e->ne[0];
+        const int32_t n_expert = (int32_t) u_e->ne[1];
+        const int32_t n_x      = (int32_t) all_c->ne[1];
+        const int32_t flags    = 1 |
+                                 ((u_e->type == GGML_TYPE_F16) ? 2 : 0) |
+                                 (scale ? 4 : 0) |
+                                 ((scale && scale->type == GGML_TYPE_F16) ? 8 : 0);
+
+        ggml_metal_kargs_tucker_contract args = {
+            0, r_out, r_e, n_expert, n_used, n_x, 0, flags,
+            (uint64_t) all_c->nb[1], (uint64_t) all_c->nb[2],
+            0, 0,
+            (uint64_t) ids->nb[0], (uint64_t) ids->nb[1],
+            (uint64_t) u_e->nb[1],
+            (uint64_t) op->nb[1],  (uint64_t) op->nb[2],
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_named(lib, "kernel_tucker_mode3_reduce");
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(all_c),             1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(u_e),               2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),               3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale ? scale : ids), 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),                5);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (r_out + 255) / 256, n_pairs, 1, 256, 1, 1);
+    }
     return 1;
 }

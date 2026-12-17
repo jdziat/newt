@@ -1108,6 +1108,7 @@ void process_shaders() {
     string_to_spv("sparse_csr_mul_mat_f32", "sparse_csr_mul_mat.comp", {});
     string_to_spv("super_expert_route", "super_expert_route.comp", {});
     string_to_spv("super_expert_blend_f32", "super_expert_blend.comp", {});
+    string_to_spv("tucker_contract_f32", "tucker_contract.comp", {});
     string_to_spv("hc_combine_f32", "hc_combine.comp", {});
     string_to_spv("hc_gate_mean_f32", "hc_gate_mean.comp", {});
     string_to_spv("scale_silu_f32", "scale_silu.comp", {});

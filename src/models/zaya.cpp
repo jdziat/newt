@@ -425,14 +425,20 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
 
             // Routed SwiGLU experts via build_lora_mm_id -> dispatches natively to GGML_OP_LITTLEBIT_MUL_MAT_ID!
             ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
-            ggml_tensor * up     = build_lora_mm_id(lw.ffn_up_exps,   cur_3d, safe_idx);
-            ggml_tensor * gate   = build_lora_mm_id(lw.ffn_gate_exps, cur_3d, safe_idx);
+            ggml_tensor * y_tk_up   = nullptr;
+            ggml_tensor * y_tk_gate = nullptr;
+            build_tucker_gate_up_pre(lw.ffn_up_exps, lw.ffn_gate_exps, cur_3d, safe_idx, y_tk_up, y_tk_gate);
+            ggml_tensor * up     = build_lora_mm_id(lw.ffn_up_exps,   cur_3d, safe_idx, /*skip_tucker=*/false, y_tk_up);
+            ggml_tensor * gate   = build_lora_mm_id(lw.ffn_gate_exps, cur_3d, safe_idx, /*skip_tucker=*/false, y_tk_gate);
             ggml_tensor * par    = ggml_swiglu_split(ctx0, gate, up);
             ggml_build_forward_expand(gf, par);
-            // Keep ffn_norm live across par allocation so fused GateUpSwiGLU never aliases its input.
+            // Keep ffn_norm and pre-expanded Tucker residuals live across par allocation so fused GateUpSwiGLU never aliases its inputs.
             ggml_build_forward_expand(gf, ggml_view_1d(ctx0, cur, 1, 0));
+            if (y_tk_up)   { ggml_build_forward_expand(gf, ggml_view_1d(ctx0, y_tk_up,   1, 0)); }
+            if (y_tk_gate) { ggml_build_forward_expand(gf, ggml_view_1d(ctx0, y_tk_gate, 1, 0)); }
             ffn_par = par;
-            ggml_tensor * exps   = build_lora_mm_id(lw.ffn_down_exps, par, safe_idx);
+            ggml_tensor * y_tk_down = build_tucker_down_hoist(lw.ffn_down_exps, par, safe_idx, weights);
+            ggml_tensor * exps   = build_lora_mm_id(lw.ffn_down_exps, par, safe_idx, /*skip_tucker=*/(y_tk_down != nullptr));
             ggml_tensor * moe_out = nullptr;
             if (n_expert_used == 1) {
                 moe_out = ggml_reshape_2d(ctx0, ggml_mul(ctx0, exps, weights), n_embd, n_tokens);
@@ -446,6 +452,9 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                         weighted->nb[2], (size_t) e * weighted->nb[1]);
                     moe_out = (e == 0) ? slice : ggml_add(ctx0, moe_out, slice);
                 }
+            }
+            if (y_tk_down) {
+                moe_out = ggml_add(ctx0, moe_out, y_tk_down);
             }
             cur = moe_out;
             cb(cur, "ffn_moe_out", il);

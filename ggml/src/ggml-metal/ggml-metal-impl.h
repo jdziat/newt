@@ -1364,6 +1364,26 @@ typedef struct {
 } ggml_metal_kargs_super_expert_blend;
 
 typedef struct {
+    int32_t  r_in;
+    int32_t  r_out;
+    int32_t  r_e;
+    int32_t  n_expert;
+    int32_t  n_used;
+    int32_t  n_x;
+    int32_t  core_kind;  // 0 = F16, 1 = F32, 2 = Q8_0 (mode 0 only)
+    int32_t  flags;      // bit0: has_ue, bit1: ue_f16, bit2: has_scale, bit3: scale_f16
+    uint64_t nb_c1;
+    uint64_t nb_c2;
+    uint64_t nb_z1;
+    uint64_t nb_z2;
+    uint64_t nb_i0;
+    uint64_t nb_i1;
+    uint64_t nb_ue1;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+} ggml_metal_kargs_tucker_contract;
+
+typedef struct {
     int32_t  d_in;
     int32_t  rank;
     int32_t  n_pairs;

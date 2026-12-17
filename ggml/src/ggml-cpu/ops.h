@@ -155,6 +155,7 @@ size_t ggml_opt_step_ex_work_floats(int rule, const int64_t ne[4], int block);  
 void ggml_compute_forward_opt_step_ex(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_opt_step_sgd(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dynaexq_override_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_tucker_contract(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 #ifdef __cplusplus
 }
 #endif

@@ -2139,6 +2139,14 @@ endif()
 add_test(NAME test-nestquant-flute-ggml COMMAND $<TARGET_FILE:test-nestquant-flute-ggml>)
 set_property(TEST test-nestquant-flute-ggml PROPERTY LABELS main)
 
+add_executable(test-tucker-moe test-tucker-moe.cpp)
+target_include_directories(test-tucker-moe PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-tucker-moe PRIVATE llama ggml Threads::Threads)
+add_test(NAME test-tucker-moe COMMAND $<TARGET_FILE:test-tucker-moe>)
+set_property(TEST test-tucker-moe PROPERTY LABELS main)
+
 add_executable(test-dynaexq-e2e test-dynaexq-e2e.cpp)
 target_compile_features(test-dynaexq-e2e PRIVATE cxx_std_17)
 target_include_directories(test-dynaexq-e2e PRIVATE

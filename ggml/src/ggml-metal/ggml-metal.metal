@@ -20655,3 +20655,143 @@ kernel void kernel_zaya_wmul_res_scale_f32(
     const float rsv = (args.rs_vec != 0) ? rs[d] : rs[0];
     dst[idx] = fma(hv + hbv, hsv, (r[idx] + rbv) * rsv);
 }
+
+// 3D/4D Tucker direct core contraction (F16, F32, Q8_0) with optional u_e and scale.
+kernel void kernel_tucker_core_direct(
+        constant ggml_metal_kargs_tucker_contract & args,
+        device const char * core,
+        device const char * z_in,
+        device const char * ids,
+        device const char * u_e,
+        device const char * scale,
+        device       char * dst,
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        uint2 tpitg [[thread_position_in_threadgroup]]) {
+    const int pair = int(tgpig.y);
+    const int s    = pair % args.n_used;
+    const int t    = pair / args.n_used;
+    const int lane = int(tpitg.x);
+    const int row  = int(tpitg.y);
+    const int o    = int(tgpig.x) * 4 + row;
+
+    const int e = *(device const int *) (ids + uint64_t(s) * args.nb_i0 + uint64_t(t) * args.nb_i1);
+    device float * dst_p = (device float *) (dst + uint64_t(s) * args.nb_d1 + uint64_t(t) * args.nb_d2);
+
+    if (o >= args.r_out) {
+        return;
+    }
+    if (e < 0 || e >= args.n_expert) {
+        if (lane == 0) {
+            dst_p[o] = 0.0f;
+        }
+        return;
+    }
+    const bool has_ue    = (args.flags & 1) != 0;
+    const bool ue_f16    = (args.flags & 2) != 0;
+    const bool has_scale = (args.flags & 4) != 0;
+    const bool scale_f16 = (args.flags & 8) != 0;
+
+    float sc = 1.0f;
+    if (has_scale) {
+        sc = scale_f16 ? float(((device const half *) scale)[e]) : ((device const float *) scale)[e];
+    }
+    if (sc == 0.0f) {
+        if (lane == 0) {
+            dst_p[o] = 0.0f;
+        }
+        return;
+    }
+
+    const int xs = (args.n_x == 1) ? 0 : s;
+    device const float * z_col = (device const float *) (z_in + uint64_t(xs) * args.nb_z1 + uint64_t(t) * args.nb_z2);
+    device const char  * ue_e  = has_ue ? (u_e + uint64_t(e) * args.nb_ue1) : nullptr;
+
+    float sum = 0.0f;
+    const int k_begin = has_ue ? 0 : e;
+    const int k_end   = has_ue ? args.r_e : (e + 1);
+    for (int k = k_begin; k < k_end; ++k) {
+        float uk = 1.0f;
+        if (has_ue) {
+            uk = ue_f16 ? float(((device const half *) ue_e)[k]) : ((device const float *) ue_e)[k];
+            if (uk == 0.0f) {
+                continue;
+            }
+        }
+        device const char * row_p = core + uint64_t(o) * args.nb_c1 + uint64_t(k) * args.nb_c2;
+        float acc = 0.0f;
+        if (args.core_kind == 0) {
+            device const half * w = (device const half *) row_p;
+            for (int i = lane; i < args.r_in; i += 32) {
+                acc = fma(float(w[i]), z_col[i], acc);
+            }
+        } else if (args.core_kind == 1) {
+            device const float * w = (device const float *) row_p;
+            for (int i = lane; i < args.r_in; i += 32) {
+                acc = fma(w[i], z_col[i], acc);
+            }
+        } else {
+            device const block_q8_0 * blks = (device const block_q8_0 *) row_p;
+            const int nb = args.r_in / QK8_0;
+            for (int b = lane; b < nb; b += 32) {
+                const float d = float(blks[b].d);
+                device const int8_t * qs = blks[b].qs;
+                device const float  * zb = z_col + b * QK8_0;
+                float bacc = 0.0f;
+                for (int j = 0; j < QK8_0; ++j) {
+                    bacc = fma(float(qs[j]), zb[j], bacc);
+                }
+                acc = fma(d, bacc, acc);
+            }
+        }
+        sum = fma(uk, acc, sum);
+    }
+
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        dst_p[o] = sum * sc;
+    }
+}
+
+// 3D/4D Tucker prefill mode-3/4 reduction (eliminates transpose + cont + tiny-K batched GEMM).
+kernel void kernel_tucker_mode3_reduce(
+        constant ggml_metal_kargs_tucker_contract & args,
+        device const char * all_c,
+        device const char * u_e,
+        device const char * ids,
+        device const char * scale,
+        device       char * dst,
+        uint2 gid [[thread_position_in_grid]]) {
+    const int o    = int(gid.x);
+    const int pair = int(gid.y);
+    if (o >= args.r_out) {
+        return;
+    }
+    const int s = pair % args.n_used;
+    const int t = pair / args.n_used;
+    const int e = *(device const int *) (ids + uint64_t(s) * args.nb_i0 + uint64_t(t) * args.nb_i1);
+    device float * dst_p = (device float *) (dst + uint64_t(s) * args.nb_d1 + uint64_t(t) * args.nb_d2);
+    if (e < 0 || e >= args.n_expert) {
+        dst_p[o] = 0.0f;
+        return;
+    }
+    const bool ue_f16    = (args.flags & 2) != 0;
+    const bool has_scale = (args.flags & 4) != 0;
+    const bool scale_f16 = (args.flags & 8) != 0;
+    float sc = 1.0f;
+    if (has_scale) {
+        sc = scale_f16 ? float(((device const half *) scale)[e]) : ((device const float *) scale)[e];
+    }
+    if (sc == 0.0f) {
+        dst_p[o] = 0.0f;
+        return;
+    }
+    const int xs = (args.n_x == 1) ? 0 : s;
+    device const float * c_col = (device const float *) (all_c + uint64_t(xs) * args.nb_c1 + uint64_t(t) * args.nb_c2);
+    device const char  * ue_e  = u_e + uint64_t(e) * args.nb_ue1;
+    float acc = 0.0f;
+    for (int k = 0; k < args.r_e; ++k) {
+        const float uk = ue_f16 ? float(((device const half *) ue_e)[k]) : ((device const float *) ue_e)[k];
+        acc = fma(uk, c_col[o + k * args.r_out], acc);
+    }
+    dst_p[o] = acc * sc;
+}

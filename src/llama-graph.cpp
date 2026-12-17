@@ -1244,10 +1244,198 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+ggml_tensor * llama_build_tucker_core_id(
+        ggml_context * ctx0,
+        const llama_tucker_linear & tucker,
+        ggml_tensor * cur,
+        ggml_tensor * ids,
+        ggml_tensor * z_in_cached) {
+    GGML_ASSERT(tucker.is_active());
+    if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float)) {
+        cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
+    }
+    const int64_t d_in   = cur->ne[0];
+    const int64_t n_x    = cur->ne[1];
+    const int64_t n_tok  = cur->ne[2];
+    const int64_t n_used = ids->ne[0];
+    const int64_t r_in   = tucker.core->ne[0];
+    const int64_t r_out  = tucker.core->ne[1];
+    const int64_t r_e    = tucker.core->ne[2];
+
+    // Step 1: Shared input projection z_in = U_in^T @ x -> [r_in, n_x, n_tok] (reused when shared across Gate+Up)
+    ggml_tensor * z_in    = z_in_cached;
+    ggml_tensor * z_in_2d = nullptr;
+    if (z_in) {
+        GGML_ASSERT(z_in->ne[0] == r_in && z_in->ne[1] == n_x && z_in->ne[2] == n_tok);
+        z_in_2d = ggml_reshape_2d(ctx0, z_in, r_in, n_x * n_tok);
+    } else {
+        ggml_tensor * cur_2d = ggml_reshape_2d(ctx0, cur, d_in, n_x * n_tok);
+        z_in_2d              = ggml_mul_mat(ctx0, tucker.u_in, cur_2d);
+        z_in                 = ggml_reshape_3d(ctx0, z_in_2d, r_in, n_x, n_tok);
+    }
+
+    ggml_tensor * ids_c = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids);
+    const bool core_direct_type = (tucker.core->type == GGML_TYPE_F16 ||
+                                   tucker.core->type == GGML_TYPE_F32 ||
+                                   tucker.core->type == GGML_TYPE_Q8_0);
+
+    // Step 2: Core contraction -> z_core [r_out, n_used, n_tok] (with fused optional per-expert scale)
+    ggml_tensor * z_core = nullptr;
+    bool scale_applied = false;
+    if (tucker.u_e == nullptr) {
+        // Direct per-expert core [r_in, r_out, n_expert]:
+        // Decode (small n_tok): single-pass GGML_OP_TUCKER_CONTRACT caches z_in in shared memory & fuses scale.
+        // Prefill (larger n_tok) or non-F16/F32/Q8_0 core: tensor-core batched MUL_MAT_ID.
+        if (n_tok <= 4 && core_direct_type && r_in <= 1024) {
+            z_core = ggml_tucker_core_contract(ctx0, tucker.core, z_in, ids_c, nullptr, tucker.scale);
+            scale_applied = true;
+        } else {
+            z_core = ggml_mul_mat_id(ctx0, tucker.core, z_in, ids_c);
+        }
+    } else {
+        // Mode-3/4 factorized core [r_in, r_out, r_e] + u_e [r_e, n_expert]:
+        // Decode (small n_tok): single-pass direct contraction (no all_c intermediate, smem-cached z_in + u_e, fused scale).
+        // Prefill (larger n_tok) or large r_e: GEMM all_c = core_2d @ z_in_2d followed by single-pass fused mode-3 reduce.
+        if (n_tok <= 4 && core_direct_type && r_in <= 1024 && r_e <= 64) {
+            z_core = ggml_tucker_core_contract(ctx0, tucker.core, z_in, ids_c, tucker.u_e, tucker.scale);
+            scale_applied = true;
+        } else {
+            ggml_tensor * core_2d  = ggml_reshape_2d(ctx0, tucker.core, r_in, r_out * r_e);
+            ggml_tensor * all_c_2d = ggml_mul_mat(ctx0, core_2d, z_in_2d);
+            ggml_tensor * all_c_3d = ggml_reshape_3d(ctx0, all_c_2d, r_out * r_e, n_x, n_tok);
+            z_core = ggml_tucker_mode3_reduce(ctx0, all_c_3d, tucker.u_e, ids_c, tucker.scale, r_out);
+            scale_applied = true;
+        }
+    }
+
+    if (tucker.scale && !scale_applied) {
+        ggml_tensor * ids_flat = ggml_reshape_1d(ctx0, ids_c, n_used * n_tok);
+        ggml_tensor * sc_2d    = ggml_reshape_2d(ctx0, tucker.scale, 1, tucker.scale->ne[0]);
+        ggml_tensor * sc_sel   = ggml_get_rows(ctx0, sc_2d, ids_flat);
+        if (sc_sel->type != GGML_TYPE_F32) {
+            sc_sel = ggml_cast(ctx0, sc_sel, GGML_TYPE_F32);
+        }
+        sc_sel = ggml_reshape_3d(ctx0, sc_sel, 1, n_used, n_tok);
+        z_core = ggml_mul(ctx0, z_core, sc_sel);
+    }
+
+    return z_core;
+}
+
+ggml_tensor * llama_build_tucker_mm_id(
+        ggml_context * ctx0,
+        const llama_tucker_linear & tucker,
+        ggml_tensor * cur,
+        ggml_tensor * ids,
+        ggml_tensor * z_in_cached) {
+    ggml_tensor * z_core    = llama_build_tucker_core_id(ctx0, tucker, cur, ids, z_in_cached);
+    const int64_t r_out     = z_core->ne[0];
+    const int64_t n_used    = z_core->ne[1];
+    const int64_t n_tok     = z_core->ne[2];
+    const int64_t d_out     = tucker.u_out->ne[1];
+    ggml_tensor * z_core_2d = ggml_reshape_2d(ctx0, z_core, r_out, n_used * n_tok);
+    ggml_tensor * y_2d      = ggml_mul_mat(ctx0, tucker.u_out, z_core_2d);
+    return ggml_reshape_3d(ctx0, y_2d, d_out, n_used, n_tok);
+}
+
+const llama_littlebit_linear * llm_graph_context::find_littlebit_linear(const ggml_tensor * w) const {
+    if (!w || !littlebit || littlebit->empty()) {
+        return nullptr;
+    }
+    auto it = littlebit->find(w);
+    return (it != littlebit->end()) ? &it->second : nullptr;
+}
+
+void llm_graph_context::build_tucker_gate_up_pre(
+        ggml_tensor * up_w,
+        ggml_tensor * gate_w,
+        ggml_tensor * cur,
+        ggml_tensor * ids,
+        ggml_tensor *& y_tk_up,
+        ggml_tensor *& y_tk_gate) const {
+    y_tk_up   = nullptr;
+    y_tk_gate = nullptr;
+    const llama_littlebit_linear * up_lb   = find_littlebit_linear(up_w);
+    const llama_littlebit_linear * gate_lb = find_littlebit_linear(gate_w);
+    const bool up_has_tk   = (up_lb   && up_lb->tucker.is_active());
+    const bool gate_has_tk = (gate_lb && gate_lb->tucker.is_active());
+    if (!up_has_tk && !gate_has_tk) {
+        return;
+    }
+    ggml_tensor * cur_f32 = cur;
+    if (cur_f32->type != GGML_TYPE_F32 || cur_f32->nb[0] != sizeof(float)) {
+        cur_f32 = ggml_cont(ctx0, ggml_cast(ctx0, cur_f32, GGML_TYPE_F32));
+    }
+    // Share U_in^T @ x across gate and up when both reference the same joint u_in tensor
+    ggml_tensor * z_in_shared = nullptr;
+    if (up_has_tk && gate_has_tk && up_lb->tucker.u_in == gate_lb->tucker.u_in) {
+        const int64_t d_in  = cur_f32->ne[0];
+        const int64_t n_x   = cur_f32->ne[1];
+        const int64_t n_tok = cur_f32->ne[2];
+        const int64_t r_in  = up_lb->tucker.u_in->ne[1];
+        ggml_tensor * cur_2d = ggml_reshape_2d(ctx0, cur_f32, d_in, n_x * n_tok);
+        ggml_tensor * z_2d   = ggml_mul_mat(ctx0, up_lb->tucker.u_in, cur_2d);
+        z_in_shared          = ggml_reshape_3d(ctx0, z_2d, r_in, n_x, n_tok);
+    }
+    if (up_has_tk) {
+        y_tk_up = llama_build_tucker_mm_id(ctx0, up_lb->tucker, cur_f32, ids, z_in_shared);
+        ggml_build_forward_expand(gf, y_tk_up);
+    }
+    if (gate_has_tk) {
+        y_tk_gate = llama_build_tucker_mm_id(ctx0, gate_lb->tucker, cur_f32, ids, z_in_shared);
+        ggml_build_forward_expand(gf, y_tk_gate);
+    }
+}
+
+ggml_tensor * llm_graph_context::build_tucker_down_hoist(
+        ggml_tensor * down_w,
+        ggml_tensor * cur,
+        ggml_tensor * ids,
+        ggml_tensor * weights) const {
+    if (cparams.kv_grad_passthrough || !ids || ids->ne[0] <= 1) {
+        return nullptr;
+    }
+    const llama_littlebit_linear * down_lb = find_littlebit_linear(down_w);
+    if (!down_lb || !down_lb->tucker.is_active()) {
+        return nullptr;
+    }
+    // Keep standalone Tucker-only linears on the normal path
+    const bool has_base = (down_lb->dense_weight != nullptr) || down_lb->tequila.is_bitcos() ||
+                          (down_lb->tequila.packed != nullptr) || (down_lb->nestquant_e8.codes != nullptr) ||
+                          (down_lb->flute.packed != nullptr) || (down_lb->qtip.packed_bits != nullptr) ||
+                          (down_lb->primary.u != nullptr);
+    if (!has_base) {
+        return nullptr;
+    }
+    if (dynaexq) {
+        llama_dynaexq_projection_binding binding{};
+        if (dynaexq->get_binding_by_tensor(down_w, &binding)) {
+            return nullptr;
+        }
+    }
+    ggml_tensor * cur_f32 = cur;
+    if (cur_f32->type != GGML_TYPE_F32 || cur_f32->nb[0] != sizeof(float)) {
+        cur_f32 = ggml_cont(ctx0, ggml_cast(ctx0, cur_f32, GGML_TYPE_F32));
+    }
+    ggml_tensor * z_core = llama_build_tucker_core_id(ctx0, down_lb->tucker, cur_f32, ids);
+    ggml_tensor * w_tk   = weights;
+    if (down_lb->se_ids && down_lb->se_weights) {
+        ggml_tensor * se_mask  = ggml_super_expert_route_mask(ctx0, ids, down_lb->se_ids);
+        ggml_tensor * inv_mask = ggml_scale_bias(ctx0, se_mask, -1.0f, 1.0f);
+        w_tk = ggml_mul(ctx0, weights, inv_mask);
+    }
+    ggml_tensor * z_sum  = ggml_dsv4_moe_wsum(ctx0, z_core, w_tk);
+    ggml_tensor * y_tk_down = ggml_mul_mat(ctx0, down_lb->tucker.u_out, z_sum);
+    ggml_build_forward_expand(gf, y_tk_down);
+    return y_tk_down;
+}
+
 ggml_tensor * llm_graph_context::build_littlebit_mm_id(
         const llama_littlebit_linear & lb,
         ggml_tensor * cur,
-        ggml_tensor * ids) const {
+        ggml_tensor * ids,
+        bool skip_tucker,
+        ggml_tensor * tucker_y_pre) const {
     // the op wants F32 activations [d_in, n_x, n_tokens] with contiguous rows
     if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float)) {
         cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
@@ -1258,13 +1446,28 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
     const bool is_nestquant_e8 = (lb.nestquant_e8.codes != nullptr);
     const bool is_flute        = (lb.flute.packed != nullptr);
     const bool is_qtip         = (lb.qtip.packed_bits != nullptr);
+    const bool is_tucker_only  = !is_dense && !is_bitcos && !is_tequila && !is_nestquant_e8 &&
+                                 !is_flute && !is_qtip && (lb.primary.u == nullptr) && lb.tucker.is_active();
     const int64_t d_out = is_dense        ? lb.dense_weight->ne[1]
                         : is_bitcos       ? lb.tequila.bitcos_bitmap->ne[1]
                         : is_tequila      ? lb.tequila.packed->ne[1]
                         : is_nestquant_e8 ? lb.nestquant_e8.codes->ne[1]
                         : is_flute        ? lb.flute.packed->ne[1]
                         : is_qtip         ? lb.qtip.packed_bits->ne[1]
+                        : is_tucker_only  ? lb.tucker.d_out
                         : lb.primary.u->ne[1];
+    const bool apply_tucker = lb.tucker.is_active() && (!skip_tucker || is_tucker_only);
+    // Pre-expand Tucker before FLUTE/QTIP (the only projections with fused add_ext GPU kernels) so the
+    // downstream FLUTE/QTIP + CSR + bias + Tucker + SE block stays strictly contiguous in cgraph->nodes.
+    ggml_tensor * y_tk = nullptr;
+    if (apply_tucker && !is_tucker_only) {
+        if (tucker_y_pre) {
+            y_tk = tucker_y_pre;
+        } else if (is_flute || is_qtip) {
+            y_tk = llama_build_tucker_mm_id(ctx0, lb.tucker, cur, ids);
+            ggml_build_forward_expand(gf, y_tk);
+        }
+    }
     ggml_tensor * y = nullptr;
     bool fused_tequila_overlays = false;
     if (is_dense) {
@@ -1274,7 +1477,7 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
                                    lb.tequila.bitcos_row_nz_off, lb.tequila.bitcos_scales,
                                    lb.tequila.bitcos_bias, cur, ids, lb.tequila.d_in);
     } else if (is_tequila) {
-        if (lb.bias || lb.se_ids) {
+        if ((lb.bias || lb.se_ids) && !(lb.se_ids && apply_tucker)) {
             y = ggml_tequila_mul_mat_id_ext(ctx0, lb.tequila.packed, lb.tequila.scales, lb.tequila.bias,
                                             lb.bias, lb.se_ids, lb.se_weights, cur, ids, lb.tequila.d_in);
             fused_tequila_overlays = true;
@@ -1292,6 +1495,8 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
     } else if (is_qtip) {
         y = ggml_qtip_mul_mat_id(ctx0, lb.qtip.packed_bits, lb.qtip.scales, lb.qtip.init_states, lb.qtip.codebook, cur, ids,
                                  (int32_t) lb.qtip.d_in, lb.qtip.L, lb.qtip.R, lb.qtip.group_size);
+    } else if (is_tucker_only) {
+        y = tucker_y_pre ? tucker_y_pre : llama_build_tucker_mm_id(ctx0, lb.tucker, cur, ids);
     } else {
         const auto & p = lb.primary;
         if (lb.residual.u && !getenv("LLAMA_LITTLEBIT_UNFUSED")) {
@@ -1365,6 +1570,14 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
         bias_sel = ggml_reshape_3d(ctx0, bias_sel, d_out, n_used, n_tok);
         y = ggml_add(ctx0, y, bias_sel);
     }
+    // Optional 3D/4D Cross-Expert & Cross-Layer Tucker shared-subspace overlay:
+    // y += scale[e] * U_out @ C[e] @ (U_in^T @ x) (added before Super-Expert bypass so SE replaces full low-bit + Tucker output).
+    if (apply_tucker && !is_tucker_only) {
+        if (!y_tk) {
+            y_tk = llama_build_tucker_mm_id(ctx0, lb.tucker, cur, ids);
+        }
+        y = ggml_add(ctx0, y, y_tk);
+    }
     // Optional intra-layer Super-Expert mixed-precision dense bypass (100% CUDA-graph safe, zero host sync):
     // For routed experts present in se_ids, replace low-bit output with exact high-precision dense MUL_MAT_ID output.
     if (lb.se_ids && lb.se_weights && !fused_tequila_overlays) {
@@ -1378,6 +1591,11 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
         y = ggml_add(ctx0, ggml_mul(ctx0, y_se, se_mask), ggml_mul(ctx0, y, inv_mask));
         // Keep the blend subgraph contiguous with y_se before the next sibling projection (e.g. ffn_gate after ffn_up).
         ggml_build_forward_expand(gf, y);
+        if (y_tk && !tucker_y_pre) {
+            // Single-projection path: keep local Tucker residual live across SE blend so fused FLUTE+Tucker+SE never aliases it.
+            // Callers passing tucker_y_pre (Gate+Up+SwiGLU) emit their keep-alive views AFTER swiglu_split so up/gate/glu stay contiguous.
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, y_tk, 1, 0));
+        }
     }
     return y;
 }
@@ -1385,7 +1603,9 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
-          ggml_tensor * ids) const {
+          ggml_tensor * ids,
+          bool          skip_tucker,
+          ggml_tensor * tucker_y_pre) const {
     ggml_tensor * res = nullptr;
     if (tequila && !tequila->empty()) {
         auto it = tequila->find(w);
@@ -1396,7 +1616,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     if (!res && littlebit && !littlebit->empty()) {
         auto it = littlebit->find(w);
         if (it != littlebit->end()) {
-            res = build_littlebit_mm_id(it->second, cur, ids);
+            res = build_littlebit_mm_id(it->second, cur, ids, skip_tucker, tucker_y_pre);
         }
     }
     if (!res) {
@@ -1868,7 +2088,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_weighted", il);
     }
 
-    ggml_tensor * up = build_lora_mm_id(up_exps, cur, selected_experts); // [n_ff, n_expert_used, n_tokens]
+    ggml_tensor * y_tk_up   = nullptr;
+    ggml_tensor * y_tk_gate = nullptr;
+    build_tucker_gate_up_pre(up_exps, gate_exps, cur, selected_experts, y_tk_up, y_tk_gate);
+
+    ggml_tensor * up = build_lora_mm_id(up_exps, cur, selected_experts, /*skip_tucker=*/false, y_tk_up); // [n_ff, n_expert_used, n_tokens]
     cb(up, "ffn_moe_up", il);
 
     if (up_exps_b) {
@@ -1878,7 +2102,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     ggml_tensor * experts = nullptr;
     if (gate_exps) {
-        cur = build_lora_mm_id(gate_exps, cur, selected_experts); // [n_ff, n_expert_used, n_tokens]
+        cur = build_lora_mm_id(gate_exps, cur, selected_experts, /*skip_tucker=*/false, y_tk_gate); // [n_ff, n_expert_used, n_tokens]
         cb(cur, "ffn_moe_gate", il);
     } else {
         cur = up;
@@ -1967,7 +2191,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
 
-    experts = build_lora_mm_id(down_exps, cur, selected_experts); // [n_embd, n_expert_used, n_tokens]
+    if (y_tk_up || y_tk_gate) {
+        ggml_build_forward_expand(gf, cur);
+        if (y_tk_up)   { ggml_build_forward_expand(gf, ggml_view_1d(ctx0, y_tk_up,   1, 0)); }
+        if (y_tk_gate) { ggml_build_forward_expand(gf, ggml_view_1d(ctx0, y_tk_gate, 1, 0)); }
+    }
+
+    ggml_tensor * y_tk_down = !weight_before_ffn
+        ? build_tucker_down_hoist(down_exps, cur, selected_experts, weights)
+        : nullptr;
+
+    experts = build_lora_mm_id(down_exps, cur, selected_experts, /*skip_tucker=*/(y_tk_down != nullptr)); // [n_embd, n_expert_used, n_tokens]
     cb(experts, "ffn_moe_down", il);
 
     if (down_exps_b) {
@@ -2004,6 +2238,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (hparams.n_expert_used == 1) {
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
+    }
+
+    if (y_tk_down) {
+        moe_out = ggml_add(ctx0, moe_out, y_tk_down);
     }
 
     cb(moe_out, "ffn_moe_out", il);

@@ -3664,6 +3664,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_BITCOS_MUL_MAT_ID:
             ggml_cuda_op_bitcos_mul_mat_id(ctx, dst);
             break;
+        case GGML_OP_TUCKER_CONTRACT:
+            ggml_cuda_op_tucker_contract(ctx, dst);
+            break;
         case GGML_OP_SPARSE_CSR_MUL_MAT:
             ggml_cuda_op_sparse_csr_mul_mat(ctx, dst);
             break;
@@ -6278,18 +6281,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             return true;
                         };
 
-                        // Generalized block parser: QTIP [+ CSR] [+ bias (contiguous/strided)] [+ SE bypass].
+                        // Generalized block parser: QTIP [+ CSR] [+ bias (contiguous/strided)] [+ ADD ext (e.g. Tucker)] [+ SE bypass].
                         struct qtip_gen_block {
-                            const ggml_tensor * base   = nullptr;
-                            const ggml_tensor * csr    = nullptr;
-                            const ggml_tensor * bias   = nullptr;
-                            const ggml_tensor * se_ids = nullptr;
-                            const ggml_tensor * se_w   = nullptr;
-                            ggml_tensor       * out    = nullptr;
-                            int                 next_i = 0;
-                            int                 n_idxs = 0;
-                            int                 idxs[16];
-                            ggml_op             ops[16];
+                            const ggml_tensor * base    = nullptr;
+                            const ggml_tensor * csr     = nullptr;
+                            const ggml_tensor * bias    = nullptr;
+                            const ggml_tensor * add_ext = nullptr;
+                            const ggml_tensor * se_ids  = nullptr;
+                            const ggml_tensor * se_w    = nullptr;
+                            ggml_tensor       * out     = nullptr;
+                            int                 next_i  = 0;
+                            int                 n_idxs  = 0;
+                            int                 idxs[18];
+                            ggml_op             ops[18];
                         };
                         auto parse_qtip_block = [&](int b, qtip_gen_block & blk) -> bool {
                             if (b >= cgraph->n_nodes || cgraph->nodes[b]->op != GGML_OP_QTIP_MUL_MAT_ID) {
@@ -6368,6 +6372,30 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                     p += 5;
                                 }
                             }
+                            // Optional external pre-SE residual ADD (e.g. 3D/4D Tucker overlay)
+                            if (p < cgraph->n_nodes && cgraph->nodes[p]->op == GGML_OP_ADD) {
+                                ggml_tensor * add = cgraph->nodes[p];
+                                const ggml_tensor * ext = (add->src[0] == y_cur) ? add->src[1]
+                                                        : (add->src[1] == y_cur) ? add->src[0] : nullptr;
+                                bool ext_internal = false;
+                                if (ext != nullptr) {
+                                    for (int q = 0; q < blk.n_idxs; ++q) {
+                                        if (cgraph->nodes[blk.idxs[q]] == ext) {
+                                            ext_internal = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (ext != nullptr && ext != y_cur && !ext_internal &&
+                                    ext->type == GGML_TYPE_F32 && ggml_is_contiguous(ext) &&
+                                    ext->ne[0] == y_cur->ne[0] && ext->ne[1] == y_cur->ne[1] &&
+                                    ext->ne[2] == y_cur->ne[2] && ext->ne[3] == 1) {
+                                    blk.add_ext = ext;
+                                    blk.idxs[blk.n_idxs] = p; blk.ops[blk.n_idxs] = GGML_OP_ADD; ++blk.n_idxs;
+                                    y_cur = add;
+                                    p += 1;
+                                }
+                            }
                             // Optional SE bypass (7 nodes)
                             if (p + 6 < cgraph->n_nodes &&
                                 cgraph->nodes[p + 0]->op == GGML_OP_SUPER_EXPERT_ROUTE &&
@@ -6430,8 +6458,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                     const bool b0_is_up   = (glu->src[0] == b1.out && glu->src[1] == b0.out);
                                     const bool b0_is_gate = (glu->src[0] == b0.out && glu->src[1] == b1.out);
                                     if (b0_is_up || b0_is_gate) {
-                                        int     idxs[34];
-                                        ggml_op ops[34];
+                                        int     idxs[38];
+                                        ggml_op ops[38];
                                         int     n_all = 0;
                                         for (int p = 0; p < b0.n_idxs; ++p) { idxs[n_all] = b0.idxs[p]; ops[n_all] = b0.ops[p]; ++n_all; }
                                         for (int p = 0; p < b1.n_idxs; ++p) { idxs[n_all] = b1.idxs[p]; ops[n_all] = b1.ops[p]; ++n_all; }
@@ -6446,7 +6474,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                                     *cuda_ctx,
                                                     up_b.base, up_b.csr, up_b.bias, up_b.se_ids, up_b.se_w,
                                                     gt_b.base, gt_b.csr, gt_b.bias, gt_b.se_ids, gt_b.se_w,
-                                                    glu)) {
+                                                    glu, up_b.add_ext, gt_b.add_ext)) {
                                                 i = b1.next_i;
                                                 continue;
                                             }
@@ -7139,19 +7167,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 *cuda_ctx, node, csr_n, bias_w, out_se, se_slot->src[1], y_se->src[0]);
                         };
 
-                        // Generalized FLUTE Gate + Up + SwiGLU fusion (handles plain FLUTE and any combo of CSR / bias / SE bypass):
+                        // Generalized FLUTE Gate + Up + SwiGLU fusion (handles plain FLUTE and any combo of CSR / bias / Tucker ADD / SE bypass):
                         {
                             struct flute_gen_block {
-                                const ggml_tensor * base   = nullptr;
-                                const ggml_tensor * csr    = nullptr;
-                                const ggml_tensor * bias   = nullptr;
-                                const ggml_tensor * se_ids = nullptr;
-                                const ggml_tensor * se_w   = nullptr;
-                                ggml_tensor       * out    = nullptr;
-                                int                 next_i = 0;
-                                int                 n_idxs = 0;
-                                int                 idxs[16];
-                                ggml_op             ops[16];
+                                const ggml_tensor * base    = nullptr;
+                                const ggml_tensor * csr     = nullptr;
+                                const ggml_tensor * bias    = nullptr;
+                                const ggml_tensor * add_ext = nullptr;
+                                const ggml_tensor * se_ids  = nullptr;
+                                const ggml_tensor * se_w    = nullptr;
+                                ggml_tensor       * out     = nullptr;
+                                int                 next_i  = 0;
+                                int                 n_idxs  = 0;
+                                int                 idxs[18];
+                                ggml_op             ops[18];
                             };
                             auto parse_flute_block = [&](int b, flute_gen_block & blk) -> bool {
                                 if (b >= cgraph->n_nodes || cgraph->nodes[b]->op != GGML_OP_FLUTE_LUT_MUL_MAT_ID) {
@@ -7228,6 +7257,30 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                         p += 5;
                                     }
                                 }
+                                // Optional external pre-SE residual ADD (e.g. 3D/4D Tucker overlay)
+                                if (p < cgraph->n_nodes && cgraph->nodes[p]->op == GGML_OP_ADD) {
+                                    ggml_tensor * add = cgraph->nodes[p];
+                                    const ggml_tensor * ext = (add->src[0] == y_cur) ? add->src[1]
+                                                            : (add->src[1] == y_cur) ? add->src[0] : nullptr;
+                                    bool ext_internal = false;
+                                    if (ext != nullptr) {
+                                        for (int q = 0; q < blk.n_idxs; ++q) {
+                                            if (cgraph->nodes[blk.idxs[q]] == ext) {
+                                                ext_internal = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (ext != nullptr && ext != y_cur && !ext_internal &&
+                                        ext->type == GGML_TYPE_F32 && ggml_is_contiguous(ext) &&
+                                        ext->ne[0] == y_cur->ne[0] && ext->ne[1] == y_cur->ne[1] &&
+                                        ext->ne[2] == y_cur->ne[2] && ext->ne[3] == 1) {
+                                        blk.add_ext = ext;
+                                        blk.idxs[blk.n_idxs] = p; blk.ops[blk.n_idxs] = GGML_OP_ADD; ++blk.n_idxs;
+                                        y_cur = add;
+                                        p += 1;
+                                    }
+                                }
                                 if (p + 6 < cgraph->n_nodes &&
                                     cgraph->nodes[p + 0]->op == GGML_OP_SUPER_EXPERT_ROUTE &&
                                     cgraph->nodes[p + 1]->op == GGML_OP_MUL_MAT_ID &&
@@ -7276,38 +7329,50 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             };
 
                             flute_gen_block fb0, fb1;
-                            if (parse_flute_block(i, fb0) &&
-                                parse_flute_block(fb0.next_i, fb1) &&
-                                fb1.next_i < cgraph->n_nodes &&
-                                cgraph->nodes[fb1.next_i]->op == GGML_OP_GLU) {
-                                ggml_tensor * glu = cgraph->nodes[fb1.next_i];
-                                if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
-                                    glu->src[1] != nullptr &&
-                                    ggml_get_op_params_i32(glu, 1) == 0) {
-                                    const bool b0_is_up   = (glu->src[0] == fb1.out && glu->src[1] == fb0.out);
-                                    const bool b0_is_gate = (glu->src[0] == fb0.out && glu->src[1] == fb1.out);
-                                    if (b0_is_up || b0_is_gate) {
-                                        int     idxs[34];
-                                        ggml_op ops[34];
-                                        int     n_all = 0;
-                                        for (int p = 0; p < fb0.n_idxs; ++p) { idxs[n_all] = fb0.idxs[p]; ops[n_all] = fb0.ops[p]; ++n_all; }
-                                        for (int p = 0; p < fb1.n_idxs; ++p) { idxs[n_all] = fb1.idxs[p]; ops[n_all] = fb1.ops[p]; ++n_all; }
-                                        idxs[n_all] = fb1.next_i;
-                                        ops [n_all] = GGML_OP_GLU;
-                                        ++n_all;
-                                        const int out_idx = fb1.next_i;
-                                        if (ggml_can_fuse_subgraph_ext(cgraph, idxs, n_all, ops, &out_idx, 1)) {
-                                            const flute_gen_block & up_b = b0_is_up ? fb0 : fb1;
-                                            const flute_gen_block & gt_b = b0_is_up ? fb1 : fb0;
-                                            if (ggml_cuda_op_flute_lut_mul_mat_id_gate_up_swiglu(
-                                                    *cuda_ctx,
-                                                    up_b.base, up_b.csr, up_b.bias, up_b.se_ids, up_b.se_w,
-                                                    gt_b.base, gt_b.csr, gt_b.bias, gt_b.se_ids, gt_b.se_w,
-                                                    glu)) {
-                                                i = fb1.next_i;
-                                                continue;
+                            if (parse_flute_block(i, fb0)) {
+                                if (parse_flute_block(fb0.next_i, fb1) &&
+                                    fb1.next_i < cgraph->n_nodes &&
+                                    cgraph->nodes[fb1.next_i]->op == GGML_OP_GLU) {
+                                    ggml_tensor * glu = cgraph->nodes[fb1.next_i];
+                                    if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                                        glu->src[1] != nullptr &&
+                                        ggml_get_op_params_i32(glu, 1) == 0) {
+                                        const bool b0_is_up   = (glu->src[0] == fb1.out && glu->src[1] == fb0.out);
+                                        const bool b0_is_gate = (glu->src[0] == fb0.out && glu->src[1] == fb1.out);
+                                        if (b0_is_up || b0_is_gate) {
+                                            int     idxs[38];
+                                            ggml_op ops[38];
+                                            int     n_all = 0;
+                                            for (int p = 0; p < fb0.n_idxs; ++p) { idxs[n_all] = fb0.idxs[p]; ops[n_all] = fb0.ops[p]; ++n_all; }
+                                            for (int p = 0; p < fb1.n_idxs; ++p) { idxs[n_all] = fb1.idxs[p]; ops[n_all] = fb1.ops[p]; ++n_all; }
+                                            idxs[n_all] = fb1.next_i;
+                                            ops [n_all] = GGML_OP_GLU;
+                                            ++n_all;
+                                            const int out_idx = fb1.next_i;
+                                            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, n_all, ops, &out_idx, 1)) {
+                                                const flute_gen_block & up_b = b0_is_up ? fb0 : fb1;
+                                                const flute_gen_block & gt_b = b0_is_up ? fb1 : fb0;
+                                                if (ggml_cuda_op_flute_lut_mul_mat_id_gate_up_swiglu(
+                                                        *cuda_ctx,
+                                                        up_b.base, up_b.csr, up_b.bias, up_b.se_ids, up_b.se_w,
+                                                        gt_b.base, gt_b.csr, gt_b.bias, gt_b.se_ids, gt_b.se_w,
+                                                        glu, up_b.add_ext, gt_b.add_ext)) {
+                                                    i = fb1.next_i;
+                                                    continue;
+                                                }
                                             }
                                         }
+                                    }
+                                }
+                                // Single-projection FLUTE [+CSR] [+bias] + ADD ext (Tucker) [+SE] -> 1 fused kernel
+                                if (fb0.add_ext != nullptr && fb0.n_idxs > 1) {
+                                    const int out_idx = fb0.next_i - 1;
+                                    if (ggml_can_fuse_subgraph_ext(cgraph, fb0.idxs, fb0.n_idxs, fb0.ops, &out_idx, 1) &&
+                                        flute_out_no_overlap(fb0.out, fb0.csr, fb0.bias, fb0.se_ids, fb0.se_w) &&
+                                        ggml_cuda_op_flute_lut_mul_mat_id_fused(
+                                            *cuda_ctx, fb0.base, fb0.csr, fb0.bias, fb0.out, fb0.se_ids, fb0.se_w, fb0.add_ext)) {
+                                        i = fb0.next_i - 1;
+                                        continue;
                                     }
                                 }
                             }
@@ -11662,6 +11727,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_bitcos_mul_mat_supported(op);
         case GGML_OP_BITCOS_MUL_MAT_ID:
             return ggml_cuda_bitcos_mul_mat_id_supported(op);
+        case GGML_OP_TUCKER_CONTRACT:
+            return ggml_cuda_tucker_contract_supported(op);
         case GGML_OP_SPARSE_CSR_MUL_MAT:
             return ggml_cuda_sparse_csr_mul_mat_supported(op);
         case GGML_OP_SPARSE_CSR_MUL_MAT_ID:

@@ -1467,6 +1467,41 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             }
             return true;
         }
+        case GGML_OP_TUCKER_CONTRACT: {
+            if (!has_simdgroup_reduction) return false;
+            if (op->type != GGML_TYPE_F32 || op->nb[0] != sizeof(float) || op->ne[3] != 1) return false;
+            int32_t op_p[2] = { 0, 0 };
+            memcpy(op_p, op->op_params, sizeof(op_p));
+            const int32_t mode = op_p[0];
+            if (mode == 0) {
+                const struct ggml_tensor * core  = op->src[0];
+                const struct ggml_tensor * z_in  = op->src[1];
+                const struct ggml_tensor * ids   = op->src[2];
+                const struct ggml_tensor * u_e   = op->src[3];
+                const struct ggml_tensor * scale = op->src[4];
+                if (!core || !z_in || !ids) return false;
+                if (core->type != GGML_TYPE_F16 && core->type != GGML_TYPE_F32 && core->type != GGML_TYPE_Q8_0) return false;
+                if (core->type == GGML_TYPE_Q8_0 && (core->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0)) != 0) return false;
+                if (!ggml_is_contiguous_rows(core)) return false;
+                if (z_in->type != GGML_TYPE_F32 || z_in->nb[0] != sizeof(float)) return false;
+                if (ids->type != GGML_TYPE_I32) return false;
+                if (u_e && ((u_e->type != GGML_TYPE_F32 && u_e->type != GGML_TYPE_F16) || !ggml_is_contiguous_rows(u_e))) return false;
+                if (scale && ((scale->type != GGML_TYPE_F32 && scale->type != GGML_TYPE_F16) || !ggml_is_contiguous(scale))) return false;
+                return true;
+            } else if (mode == 1) {
+                const struct ggml_tensor * all_c = op->src[0];
+                const struct ggml_tensor * u_e   = op->src[1];
+                const struct ggml_tensor * ids   = op->src[2];
+                const struct ggml_tensor * scale = op->src[3];
+                if (!all_c || !u_e || !ids) return false;
+                if (all_c->type != GGML_TYPE_F32 || all_c->nb[0] != sizeof(float)) return false;
+                if ((u_e->type != GGML_TYPE_F32 && u_e->type != GGML_TYPE_F16) || !ggml_is_contiguous_rows(u_e)) return false;
+                if (ids->type != GGML_TYPE_I32) return false;
+                if (scale && ((scale->type != GGML_TYPE_F32 && scale->type != GGML_TYPE_F16) || !ggml_is_contiguous(scale))) return false;
+                return true;
+            }
+            return false;
+        }
         case GGML_OP_SPARSE_CSR_MUL_MAT:
             return has_simdgroup_reduction &&
                    op->ne[0] > 0 && op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&

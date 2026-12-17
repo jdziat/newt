@@ -103,6 +103,7 @@ int ggml_metal_op_tequila_mul_mat   (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_bitcos_mul_mat    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_sparse_csr_mul_mat(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_super_expert_route(ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_tucker_contract   (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_nestquant_e8      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_flute_lut         (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_qtip              (ggml_metal_op_t ctx, int idx);
