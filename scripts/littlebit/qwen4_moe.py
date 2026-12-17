@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native Llama Qwen4-MoE (`qwen4exp`) Hybrid GGUF Repacker & Converter.
+"""Native Newt Qwen4-MoE (`qwen4exp`) Hybrid GGUF Repacker & Converter.
 
 Supports full per-layer hybrid precision mixing across routed-expert stacks (`blk.N.ffn_{gate,up,down}_exps.weight`):
   - `LittleBit` (pri + optional res + Sub-MoE K-group shared basis `lb_shared.group_ids` + KBVQ `lb.bias`)
@@ -55,11 +55,13 @@ LB_EXPERT_RE = re.compile(
 ROUTER_RE = re.compile(r"^blk\.(\d+)\.(ffn_gate_inp\.weight|exp_probs_b\.bias)$")
 
 # Sensitive Qwen4 non-expert tensors that must never be re-quantized by --dense-quant / --dense-type
-# (embeddings, PLE table, norms, biases, routers, shared-expert gate, QSA/indexer, and ssm_* recurrent scalars).
+# (embeddings, PLE table, norms, biases, routers, shared-expert gate, QSA/indexer, HC mixers, and ssm_* recurrent scalars).
 _KEEP_DENSE_RE = re.compile(
     r"(\.bias$|norm|token_embd|per_layer_token_embd|ffn_gate_inp|exp_probs|shexp_gate|qsa_|indexer|"
-    r"ssm_(a|dt|conv1d|norm|d|state|beta|alpha)(\.|$))"
+    r"(^|\.)(output_)?hc_|ssm_(a|dt|conv1d|norm|d|state|beta|alpha)(\.|$))"
 )
+# Large Hyper-Connection bottleneck projections eligible for --hc-quant q8_0 (tiny [8192, 4] *_inject stays BF16).
+_HC_QUANT_RE = re.compile(r"^(?:blk\.\d+\.hc_(?:attn|ffn)|output_hc)_(?:down|up)\.weight$")
 
 # HF Healing LoRA full module names -> GGUF qwen4exp tensor leaf names
 _HF_TO_GGUF_LEAF = {
@@ -103,7 +105,7 @@ def _reorder_v_heads_np(
     num_v_per_k: int,
     head_dim: int,
 ) -> np.ndarray:
-    """Bit-exact NumPy port of Llama `convert_hf_to_gguf._LinearAttentionVReorderBase._reorder_v_heads`."""
+    """Bit-exact NumPy port of Newt `convert_hf_to_gguf._LinearAttentionVReorderBase._reorder_v_heads`."""
     shape = list(arr.shape)
     if axis < 0:
         axis += len(shape)
@@ -146,18 +148,26 @@ def _should_requant_dense(name: str, tensor: Any, qtype: Any) -> bool:
 
 
 def _quantize_dense_2d(name: str, w_f32: np.ndarray, mode: str):
-    """Quantize a 2D dense weight array to `q8_0`, `q6_k`, or `q4_k` (keeping `output.weight` >= `q6_k`)."""
+    """Quantize a 2D dense weight array to `q8_0`, `q6_k`, `q5_k`, or `q4_k` (keeping `output.weight` >= `q6_k`)."""
     import gguf
 
     w_c = np.ascontiguousarray(w_f32, dtype=np.float32)
     d_in = int(w_c.shape[-1])
     eff_mode = mode.lower()
-    if eff_mode == "q4_k" and name == "output.weight":
+    if eff_mode in ("q4_k", "q5_k") and name == "output.weight":
         eff_mode = "q6_k"
-    if eff_mode in ("q4_k", "q6_k") and d_in % 256 != 0:
+    if eff_mode in ("q4_k", "q5_k", "q6_k") and d_in % 256 != 0:
         eff_mode = "q8_0"
     qtype = common._ggml_qtype(eff_mode)
     return gguf.quants.quantize(w_c, qtype), qtype
+
+
+def _should_requant_hc(name: str, tensor: Any, hc_mode: str | None) -> bool:
+    if not hc_mode or hc_mode == "keep" or len(tensor.shape) != 2:
+        return False
+    if not _HC_QUANT_RE.match(name):
+        return False
+    return int(tensor.shape[0]) % 32 == 0
 
 
 def _has_kv(writer: Any, key: str) -> bool:
@@ -452,6 +462,63 @@ def _merge_tier2_into_pack(pack: dict[str, Any], extras: dict[str, np.ndarray]) 
     return merged
 
 
+def _write_tier2_overlays(
+    writer,
+    gguf_base: str,
+    pack: dict[str, Any],
+    *,
+    emit_separate_lb_bias: bool = True,
+    se_quant: str = "f16",
+) -> tuple[int, bool, bool, bool]:
+    """Write optional Tier-2 overlays (lb.bias, SpQR sparse CSR, Super-Expert se_ids/se_weights)."""
+    import gguf
+
+    bytes_written = 0
+    has_lb_bias = False
+    if emit_separate_lb_bias and "bias" in pack:
+        lb_b = np.ascontiguousarray(pack["bias"], dtype=np.float32)
+        writer.add_tensor(f"{gguf_base}.lb.bias", lb_b)
+        bytes_written += lb_b.nbytes
+        has_lb_bias = True
+
+    has_sparse = False
+    if "sparse" in pack:
+        sp = pack["sparse"]
+        rp = np.ascontiguousarray(sp["row_ptr"], dtype=np.int32)
+        ci = np.ascontiguousarray(sp["col_idx"], dtype=np.int32)
+        vl = np.ascontiguousarray(sp["val"], dtype=np.float16)
+        writer.add_tensor(f"{gguf_base}.lb.sparse_row_ptr", rp)
+        writer.add_tensor(f"{gguf_base}.lb.sparse_col_idx", ci)
+        writer.add_tensor(f"{gguf_base}.lb.sparse_val", vl)
+        bytes_written += rp.nbytes + ci.nbytes + vl.nbytes
+        has_sparse = True
+
+    has_se = False
+    if "se" in pack and len(pack["se"]["se_ids"]) > 0:
+        se = pack["se"]
+        se_ids = np.ascontiguousarray(se["se_ids"], dtype=np.int32)
+        se_w_raw = np.ascontiguousarray(se["se_weights"])
+        writer.add_tensor(f"{gguf_base}.se_ids", se_ids)
+        if se_quant == "q4_k" and se_w_raw.ndim == 3 and int(se_w_raw.shape[-1]) % 256 == 0:
+            se_q = gguf.quants.quantize(se_w_raw.astype(np.float32), gguf.GGMLQuantizationType.Q4_K)
+            writer.add_tensor(f"{gguf_base}.se_weights", se_q, raw_dtype=gguf.GGMLQuantizationType.Q4_K)
+            bytes_written += se_ids.nbytes + se_q.nbytes
+        elif se_quant == "q8_0" and se_w_raw.ndim == 3 and int(se_w_raw.shape[-1]) % 32 == 0:
+            se_q = gguf.quants.quantize(se_w_raw.astype(np.float32), gguf.GGMLQuantizationType.Q8_0)
+            writer.add_tensor(f"{gguf_base}.se_weights", se_q, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+            bytes_written += se_ids.nbytes + se_q.nbytes
+        else:
+            se_f16 = se_w_raw.astype(np.float16)
+            writer.add_tensor(f"{gguf_base}.se_weights", se_f16)
+            bytes_written += se_ids.nbytes + se_f16.nbytes
+        se_kv_key = f"littlebit.{gguf_base}.n_super_experts"
+        if not _has_kv(writer, se_kv_key):
+            writer.add_uint32(se_kv_key, int(len(se_ids)))
+        has_se = True
+
+    return bytes_written, has_lb_bias, has_sparse, has_se
+
+
 def _write_lb_stack(
     writer,
     gguf_base,
@@ -567,41 +634,14 @@ def _write_lb_stack(
                 sh_groups = int(sh_l.shape[0]) if sh_l.ndim == 2 else 1
                 writer.add_uint32(f"littlebit.{gguf_base}.shared_groups", sh_groups)
 
-    has_lb_bias = False
-    if emit_separate_lb_bias:
-        lb_b = np.ascontiguousarray(pack["bias"], dtype=np.float32)
-        writer.add_tensor(f"{gguf_base}.lb.bias", lb_b)
-        bytes_written += lb_b.nbytes
-        has_lb_bias = True
-
-    has_sparse = False
-    if "sparse" in pack:
-        sp = pack["sparse"]
-        rp = np.ascontiguousarray(sp["row_ptr"], dtype=np.int32)
-        ci = np.ascontiguousarray(sp["col_idx"], dtype=np.int32)
-        vl = np.ascontiguousarray(sp["val"], dtype=np.float16)
-        writer.add_tensor(f"{gguf_base}.lb.sparse_row_ptr", rp)
-        writer.add_tensor(f"{gguf_base}.lb.sparse_col_idx", ci)
-        writer.add_tensor(f"{gguf_base}.lb.sparse_val", vl)
-        bytes_written += rp.nbytes + ci.nbytes + vl.nbytes
-        has_sparse = True
-
-    has_se = False
-    if "se" in pack and len(pack["se"]["se_ids"]) > 0:
-        se = pack["se"]
-        se_ids = np.ascontiguousarray(se["se_ids"], dtype=np.int32)
-        se_w_raw = np.ascontiguousarray(se["se_weights"])
-        writer.add_tensor(f"{gguf_base}.se_ids", se_ids)
-        if se_quant == "q4_k" and se_w_raw.ndim == 3 and int(se_w_raw.shape[-1]) % 256 == 0:
-            se_q = gguf.quants.quantize(se_w_raw.astype(np.float32), gguf.GGMLQuantizationType.Q4_K)
-            writer.add_tensor(f"{gguf_base}.se_weights", se_q, raw_dtype=gguf.GGMLQuantizationType.Q4_K)
-            bytes_written += se_ids.nbytes + se_q.nbytes
-        else:
-            se_f16 = se_w_raw.astype(np.float16)
-            writer.add_tensor(f"{gguf_base}.se_weights", se_f16)
-            bytes_written += se_ids.nbytes + se_f16.nbytes
-        writer.add_uint32(f"littlebit.{gguf_base}.n_super_experts", int(len(se_ids)))
-        has_se = True
+    t2_bytes, has_lb_bias, has_sparse, has_se = _write_tier2_overlays(
+        writer,
+        gguf_base,
+        pack,
+        emit_separate_lb_bias=emit_separate_lb_bias,
+        se_quant=se_quant,
+    )
+    bytes_written += t2_bytes
 
     return {
         "format": fmt_written,
@@ -733,18 +773,28 @@ def _add_quantized(writer, name, t, qtype):
     return int(q.nbytes)
 
 
-def _copy_non_lb_kv(reader, writer, skip_keys=()):
-    """Copy all non-GGUF / non-architecture / non-littlebit / non-tequila / non-bitcos KV pairs."""
+def _copy_non_lb_kv(reader, writer, skip_keys=(), preserve_lb_kv: bool = False, preserve_lb_layers: set[int] | None = None):
+    """Copy GGUF KV pairs (preserving donor littlebit/tequila/bitcos KV for untouched donor LB layers)."""
     import gguf
 
-    skip_prefixes = ("GGUF.", "general.architecture", "littlebit.", "tequila.", "bitcos.")
+    lb_prefixes = ("littlebit.", "tequila.", "bitcos.")
     skip_set = set(skip_keys)
+    blk_re = re.compile(r"\bblk\.(\d+)\.")
     for field in reader.fields.values():
-        if field.name in skip_set or any(field.name.startswith(p) for p in skip_prefixes):
+        nm = field.name
+        if nm in skip_set or nm.startswith("GGUF.") or nm == "general.architecture":
             continue
+        if any(nm.startswith(p) for p in lb_prefixes):
+            if not preserve_lb_kv:
+                if preserve_lb_layers:
+                    bm = blk_re.search(nm)
+                    if not bm or int(bm.group(1)) not in preserve_lb_layers:
+                        continue
+                else:
+                    continue
         val_type = field.types[0]
         sub_type = field.types[-1] if val_type == gguf.GGUFValueType.ARRAY else None
-        writer.add_key_value(field.name, field.contents(), val_type, sub_type=sub_type)
+        writer.add_key_value(nm, field.contents(), val_type, sub_type=sub_type)
 
 
 def _pack_desc(info, paths):
@@ -858,6 +908,7 @@ def repack(
     healed_fp32: str | None = None,
     healed_cos_min: float = 0.90,
     dense_quant: str | None = None,
+    hc_quant: str | None = None,
     log=print,
 ) -> dict[str, Any]:
     """Repack a dense, skeleton, or donor `qwen4exp` GGUF with hybrid LittleBit / TQ1_58 / BITCOS / NestQuant E8 / Q4_K experts."""
@@ -926,19 +977,6 @@ def repack(
         healed_map = {k: _transform_healed_for_gguf(k, v, ssm_cfg) for k, v in healed_map.items()}
         log(f"applied qwen4exp GDN V-head reorder (nk={nk}, nv={nv}, hk={hk}, hv={ssm_cfg['head_v_dim']}) to {len(healed_map)} healed weights")
 
-    writer = gguf.GGUFWriter(out_path, arch)
-    _copy_non_lb_kv(reader, writer, skip_keys=(f"{arch}.expert_count",) if n_kept_rco is not None else ())
-    if n_kept_rco is not None:
-        writer.add_uint32(f"{arch}.expert_count", n_kept_rco)
-        writer.add_bool("littlebit.rco_pruned", True)
-    if bpw is not None:
-        writer.add_float32("littlebit.bpw", float(bpw))
-    writer.add_bool("littlebit.residual", any_res)
-    writer.add_string("littlebit.source", "qwen4-trained-artifact")
-    if layer_formats:
-        writer.add_bool("littlebit.hybrid", True)
-        writer.add_string("littlebit.hybrid_plan", json.dumps({str(k): v for k, v in sorted(layer_formats.items())}))
-
     eff_dense_mode: str | None = None
     if dense_quant is not None:
         dq = dense_quant.lower()
@@ -949,11 +987,59 @@ def repack(
         if dt not in ("", "keep"):
             eff_dense_mode = dt
 
+    eff_hc_mode: str | None = None
+    if hc_quant is not None:
+        hq = hc_quant.lower()
+        if hq not in ("", "keep"):
+            eff_hc_mode = hq
+
+    writer = gguf.GGUFWriter(out_path, arch)
+    preserve_donor_experts = (not stacks and not layer_formats and rco_keep is None)
+    untouched_donor_lb_layers: set[int] = set()
+    for t in reader.tensors:
+        lb_m = LB_EXPERT_RE.match(t.name)
+        if lb_m:
+            lid = int(lb_m.group(1))
+            if lid not in stacks and lid not in layer_formats:
+                untouched_donor_lb_layers.add(lid)
+    skip_kv: list[str] = []
+    if n_kept_rco is not None:
+        skip_kv.append(f"{arch}.expert_count")
+    if ple_type is not None:
+        skip_kv.append("littlebit.ple_type")
+    if eff_dense_mode is not None:
+        skip_kv.append("littlebit.dense_type")
+    if eff_hc_mode is not None:
+        skip_kv.append("littlebit.hc_type")
+    for lid_e, kind_e in extras_map:
+        if "se_ids" in extras_map[(lid_e, kind_e)]:
+            skip_kv.append(f"littlebit.blk.{lid_e}.ffn_{kind_e}_exps.weight.n_super_experts")
+    _copy_non_lb_kv(
+        reader,
+        writer,
+        skip_keys=tuple(skip_kv),
+        preserve_lb_kv=preserve_donor_experts,
+        preserve_lb_layers=untouched_donor_lb_layers,
+    )
+    if n_kept_rco is not None:
+        writer.add_uint32(f"{arch}.expert_count", n_kept_rco)
+        writer.add_bool("littlebit.rco_pruned", True)
+    if not preserve_donor_experts:
+        if bpw is not None:
+            writer.add_float32("littlebit.bpw", float(bpw))
+        writer.add_bool("littlebit.residual", any_res)
+        writer.add_string("littlebit.source", "qwen4-trained-artifact")
+        if layer_formats:
+            writer.add_bool("littlebit.hybrid", True)
+            writer.add_string("littlebit.hybrid_plan", json.dumps({str(k): v for k, v in sorted(layer_formats.items())}))
+
     ple_qtype = common._ggml_qtype(ple_type) if ple_type else None
     dense_qtype = common._ggml_qtype(eff_dense_mode) if eff_dense_mode else None
+    hc_qtype = common._ggml_qtype(eff_hc_mode) if eff_hc_mode else None
 
     ple_quantized = False
     dense_quantized = 0
+    hc_quantized = 0
     routers_replaced = 0
     healed_replaced = 0
     written_gate_up: set[int] = set()
@@ -977,9 +1063,26 @@ def repack(
         if meta.get("has_sparse"):
             spqr_stacks += 1
 
+    copied_donor_lb_kinds: set[str] = set()
     for t in reader.tensors:
         nm = t.name
-        if LB_EXPERT_RE.match(nm):
+        lb_m = LB_EXPERT_RE.match(nm)
+        if lb_m:
+            lb_layer = int(lb_m.group(1))
+            lb_kind = lb_m.group(2)
+            lb_suffix = lb_m.group(3)
+            if lb_layer in stacks or lb_layer in layer_formats:
+                continue
+            if (lb_layer, lb_kind) in extras_map and lb_suffix in extras_map[(lb_layer, lb_kind)]:
+                continue
+            writer.add_tensor(nm, t.data, raw_dtype=t.tensor_type)
+            vram_bytes["experts_teacher"] += int(t.n_bytes)
+            if ".tq158." in nm:
+                copied_donor_lb_kinds.add("tq158")
+            elif ".bitcos." in nm:
+                copied_donor_lb_kinds.add("bitcos")
+            elif ".lb." in nm:
+                copied_donor_lb_kinds.add("littlebit")
             continue
         m = EXPERT_RE.match(nm)
         shape_rm = tuple(int(x) for x in reversed(t.shape))
@@ -1020,7 +1123,12 @@ def repack(
                     raise ValueError(
                         f"Healed tensor {nm} layout mismatch vs teacher (cos={cos:.4f} < {healed_cos_min:.2f})"
                     )
-                if eff_dense_mode and _should_requant_dense(nm, t, dense_qtype):
+                if eff_hc_mode and hc_qtype is not None and _should_requant_hc(nm, t, eff_hc_mode):
+                    q_arr = gguf.quants.quantize(w_h, hc_qtype)
+                    writer.add_tensor(nm, q_arr, raw_dtype=hc_qtype)
+                    vram_bytes["dense"] += q_arr.nbytes
+                    hc_quantized += 1
+                elif eff_dense_mode and _should_requant_dense(nm, t, dense_qtype):
                     q_arr, qtype = _quantize_dense_2d(nm, w_h, eff_dense_mode)
                     writer.add_tensor(nm, q_arr, raw_dtype=qtype)
                     vram_bytes["dense"] += q_arr.nbytes
@@ -1047,6 +1155,13 @@ def repack(
                     log(f"{nm}: quantized to {ple_type}")
                     continue
                 log(f"WARNING: {nm} shape {tuple(int(x) for x in t.shape)} incompatible with --ple-type {ple_type}; copied verbatim")
+            if eff_hc_mode and hc_qtype is not None and _should_requant_hc(nm, t, eff_hc_mode):
+                w_f32 = _dequant_to_f32(t)
+                q_arr = gguf.quants.quantize(np.ascontiguousarray(w_f32, dtype=np.float32), hc_qtype)
+                writer.add_tensor(nm, q_arr, raw_dtype=hc_qtype)
+                vram_bytes["dense"] += q_arr.nbytes
+                hc_quantized += 1
+                continue
             if eff_dense_mode and _should_requant_dense(nm, t, dense_qtype):
                 w_f32 = _dequant_to_f32(t)
                 q_arr, qtype = _quantize_dense_2d(nm, w_f32, eff_dense_mode)
@@ -1084,6 +1199,14 @@ def repack(
                 bucket = "q4_k" if (fmt_override == "q4_k" or t.tensor_type == gguf.GGMLQuantizationType.Q4_K) else "teacher"
                 stack_counts[bucket] += 1
                 vram_bytes["experts_q4k" if bucket == "q4_k" else "experts_teacher"] += nb
+            if (layer, kind) in extras_map:
+                t2_pack = _merge_tier2_into_pack({}, extras_map[(layer, kind)])
+                t2_bytes, _, has_sp, has_se = _write_tier2_overlays(writer, nm, t2_pack, se_quant=se_quant)
+                vram_bytes["experts_q4k" if fmt_override == "q4_k" else "experts_teacher"] += t2_bytes
+                if has_se:
+                    se_stacks += 1
+                if has_sp:
+                    spqr_stacks += 1
             written_layers.add(layer)
             log(f"{nm}: emitted as hybrid {fmt_override}")
             continue
@@ -1116,6 +1239,14 @@ def repack(
             writer.add_tensor(nm, t.data, raw_dtype=t.tensor_type)
             stack_counts["teacher"] += 1
             vram_bytes["experts_teacher"] += int(t.n_bytes)
+            if (layer, kind) in extras_map:
+                t2_pack = _merge_tier2_into_pack({}, extras_map[(layer, kind)])
+                t2_bytes, _, has_sp, has_se = _write_tier2_overlays(writer, nm, t2_pack, se_quant=se_quant)
+                vram_bytes["experts_teacher"] += t2_bytes
+                if has_se:
+                    se_stacks += 1
+                if has_sp:
+                    spqr_stacks += 1
             continue
 
         use_bitcos = bool(bitcos) or (fmt_override == "bitcos")
@@ -1169,9 +1300,9 @@ def repack(
             _record_meta(meta)
         written_layers.add(layer)
 
-    has_tq158 = stack_counts["tq158"] > 0
-    has_bitcos = stack_counts["bitcos"] > 0
-    has_lb = stack_counts["littlebit"] > 0
+    has_tq158 = stack_counts["tq158"] > 0 or "tq158" in copied_donor_lb_kinds
+    has_bitcos = stack_counts["bitcos"] > 0 or "bitcos" in copied_donor_lb_kinds
+    has_lb = stack_counts["littlebit"] > 0 or "littlebit" in copied_donor_lb_kinds
     if has_tq158 and not _has_kv(writer, "tequila.enabled"):
         writer.add_bool("tequila.enabled", True)
     if has_bitcos and not _has_kv(writer, "bitcos.enabled"):
@@ -1186,6 +1317,8 @@ def repack(
             log(f"WARNING: --ple-type {ple_type} requested, but per_layer_token_embd.weight was not quantized")
     if eff_dense_mode is not None and dense_quantized > 0:
         writer.add_string("littlebit.dense_type", eff_dense_mode.lower())
+    if eff_hc_mode is not None and hc_quantized > 0:
+        writer.add_string("littlebit.hc_type", eff_hc_mode.lower())
 
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
@@ -1216,6 +1349,7 @@ def repack(
         "routers_replaced": routers_replaced,
         "healed_replaced": healed_replaced,
         "dense_quantized": dense_quantized,
+        "hc_quantized": hc_quantized,
         "elapsed_s": round(elapsed, 2),
     }
 
@@ -1251,12 +1385,14 @@ def main(argv=None):
     rp.add_argument("--svdquant-rank", type=int, default=0)
     rp.add_argument("--hybrid-plan", default=None, help="optional JSON per-layer hybrid plan")
     rp.add_argument("--tier2-extras", default=None, help="optional Tier-2 overlay safetensors (SE / SpQR / KBVQ bias)")
-    rp.add_argument("--se-quant", default="f16", choices=["f16", "q4_k"], help="storage dtype for Super-Expert weights")
+    rp.add_argument("--se-quant", default="f16", choices=["f16", "q8_0", "q4_k"], help="storage dtype for Super-Expert weights")
     rp.add_argument("--routers", default=None, help="optional trained routers safetensors override")
     rp.add_argument("--healed-fp32", default=None, help="optional FP32-merged Healing LoRA safetensors override")
     rp.add_argument("--healed-cos-min", type=float, default=0.90, help="minimum cosine similarity guard for healed weights")
-    rp.add_argument("--dense-quant", default=None, choices=["keep", "q8_0", "q6_k", "q4_k"],
-                    help="quantize eligible 2D dense non-expert weights (keeps embeddings, PLE, norms, ssm_* scalars safe)")
+    rp.add_argument("--dense-quant", default=None, choices=["keep", "q8_0", "q6_k", "q5_k", "q4_k"],
+                    help="quantize eligible 2D dense non-expert weights (keeps embeddings, PLE, norms, HC mixers, ssm_* scalars safe)")
+    rp.add_argument("--hc-quant", default=None, choices=["keep", "q8_0"],
+                    help="quantize large 2D Hyper-Connection down/up weights to Q8_0 (keeps tiny *_inject in BF16)")
     rp.add_argument("--dense-type", default=None, help="alias for --dense-quant")
     rp.add_argument("--ple-type", default=None, help="quantize per_layer_token_embd.weight to this ggml type")
     rp.add_argument("--bpw", type=float, default=None, help="optional littlebit.bpw KV value to record in output GGUF")
@@ -1300,6 +1436,7 @@ def main(argv=None):
             healed_fp32=a.healed_fp32,
             healed_cos_min=a.healed_cos_min,
             dense_quant=a.dense_quant,
+            hc_quant=a.hc_quant,
         )
         print(
             f"wrote {a.out}: {st['layers']} layers, stacks={st['stack_counts']}, "

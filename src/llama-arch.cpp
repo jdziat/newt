@@ -2919,7 +2919,7 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_SSM_F_A,
                 LLM_TENSOR_SSM_F_B,
                 LLM_TENSOR_SSM_BETA,
-                LLM_TENSOR_SSM_A,
+                LLM_TENSOR_SSM_A_NOSCAN,
                 LLM_TENSOR_SSM_G_A,
                 LLM_TENSOR_SSM_G_B,
                 LLM_TENSOR_SSM_DT,

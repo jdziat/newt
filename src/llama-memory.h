@@ -131,6 +131,10 @@ struct llama_memory_i {
     // returns true if the memory supports checkpoint-based rollback for speculative decoding
     // (used by recurrent/hybrid models that can't do partial seq_rm)
     virtual bool supports_checkpoint_rollback() const { return false; }
+
+    // returns true if the memory allocates independent per-slot speculative snapshot slabs
+    // so multiple concurrent sequences can roll back independently
+    virtual bool supports_multi_slot_spec() const { return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

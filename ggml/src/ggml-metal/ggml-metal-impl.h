@@ -397,6 +397,7 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    uint32_t sinks_stride;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -432,6 +433,7 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    uint32_t sinks_stride;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -795,6 +797,8 @@ typedef struct {
     uint64_t nb0;
     uint64_t nb1;
     uint64_t nb2;
+    int32_t  apply_silu;
+    int32_t  pad;
 } ggml_metal_kargs_ssm_conv;
 
 typedef struct {
@@ -1090,7 +1094,7 @@ typedef struct {
     int64_t  np;
 } ggml_metal_kargs_opt_step_sgd;
 
-// Llama custom inference op kernel argument structs
+// Newt custom inference op kernel argument structs
 
 typedef struct {
     int64_t  n;
@@ -1173,18 +1177,71 @@ typedef struct {
     int32_t  per_row_scale;
     int32_t  has_bias;
     int32_t  bias_is_f16;
-    int32_t  pad;
+    int32_t  has_lb_bias;
+    int32_t  lb_bias_is_f16;
+    int32_t  n_se;
+    int32_t  se_type;
+    int32_t  use_shmem;
     uint64_t nb_p1;
     uint64_t nb_p2;
     uint64_t nb_s1;
     uint64_t nb_b1;
+    uint64_t nb_lb1;
+    uint64_t nb_se1;
+    uint64_t nb_se2;
     uint64_t nb_x1;
     uint64_t nb_x2;
     uint64_t nb_i0;
     uint64_t nb_i1;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    int32_t  n_tok;
 } ggml_metal_kargs_tequila;
+
+typedef struct {
+    int32_t  d_in;
+    int32_t  d_out;
+    int32_t  n_pairs;
+    int32_t  n_used;
+    int32_t  n_x;
+    int32_t  n_expert;
+    int32_t  g_scale_f16;
+    int32_t  g_per_row;
+    int32_t  g_has_bias;
+    int32_t  g_bias_f16;
+    int32_t  g_has_lb;
+    int32_t  g_lb_f16;
+    int32_t  u_scale_f16;
+    int32_t  u_per_row;
+    int32_t  u_has_bias;
+    int32_t  u_bias_f16;
+    int32_t  u_has_lb;
+    int32_t  u_lb_f16;
+    int32_t  n_se;
+    int32_t  g_se_type;
+    int32_t  u_se_type;
+    int32_t  use_shmem;
+    uint64_t nb_gp1;
+    uint64_t nb_gp2;
+    uint64_t nb_gs1;
+    uint64_t nb_gb1;
+    uint64_t nb_glb1;
+    uint64_t nb_gse1;
+    uint64_t nb_gse2;
+    uint64_t nb_up1;
+    uint64_t nb_up2;
+    uint64_t nb_us1;
+    uint64_t nb_ub1;
+    uint64_t nb_ulb1;
+    uint64_t nb_use1;
+    uint64_t nb_use2;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_i0;
+    uint64_t nb_i1;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+} ggml_metal_kargs_tequila_swiglu;
 
 typedef struct {
     int32_t  d_in;
@@ -1198,7 +1255,9 @@ typedef struct {
     int32_t  per_row_scale;
     int32_t  has_bias;
     int32_t  bias_is_f16;
-    int32_t  pad;
+    int32_t  has_csr;
+    int32_t  csr_val_f16;
+    int32_t  n_se;
     uint64_t nb_bm1;
     uint64_t nb_bm2;
     uint64_t nb_s1;
@@ -1209,7 +1268,54 @@ typedef struct {
     uint64_t nb_i1;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    uint64_t nb_se1;
+    uint64_t nb_se2;
 } ggml_metal_kargs_bitcos;
+
+typedef struct {
+    int32_t  d_in;
+    int32_t  d_out;
+    int32_t  n_pairs;
+    int32_t  n_used;
+    int32_t  n_x;
+    int32_t  n_expert;
+    int32_t  up_scale_f16;
+    int32_t  up_per_row_s;
+    int32_t  up_has_bias;
+    int32_t  up_bias_f16;
+    int32_t  up_has_csr;
+    int32_t  up_csr_f16;
+    int32_t  up_n_se;
+    int32_t  gt_scale_f16;
+    int32_t  gt_per_row_s;
+    int32_t  gt_has_bias;
+    int32_t  gt_bias_f16;
+    int32_t  gt_has_csr;
+    int32_t  gt_csr_f16;
+    int32_t  gt_n_se;
+    float    inv_g_cap;
+    float    g_cap;
+    float    inv_u_cap;
+    float    u_cap;
+    uint64_t up_nb_bm1;
+    uint64_t up_nb_bm2;
+    uint64_t up_nb_s1;
+    uint64_t up_nb_b1;
+    uint64_t up_nb_se1;
+    uint64_t up_nb_se2;
+    uint64_t gt_nb_bm1;
+    uint64_t gt_nb_bm2;
+    uint64_t gt_nb_s1;
+    uint64_t gt_nb_b1;
+    uint64_t gt_nb_se1;
+    uint64_t gt_nb_se2;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_i0;
+    uint64_t nb_i1;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+} ggml_metal_kargs_bitcos_gate_up_softcap;
 
 typedef struct {
     int32_t  d_in;
@@ -1226,6 +1332,8 @@ typedef struct {
     uint64_t nb_i1;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    int32_t  accum_dst;
+    int32_t  pad;
 } ggml_metal_kargs_sparse_csr;
 
 typedef struct {
@@ -1239,6 +1347,21 @@ typedef struct {
     uint64_t nb_d1;
     uint64_t nb_d2;
 } ggml_metal_kargs_super_expert_route;
+
+typedef struct {
+    int32_t  d_out;
+    int32_t  n_used;
+    int32_t  n_pairs;
+    int32_t  n_se;
+    uint64_t nb_i0;
+    uint64_t nb_i1;
+    uint64_t nb_l1;
+    uint64_t nb_l2;
+    uint64_t nb_s1;
+    uint64_t nb_s2;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+} ggml_metal_kargs_super_expert_blend;
 
 typedef struct {
     int32_t  d_in;
@@ -1330,7 +1453,61 @@ typedef struct {
     uint64_t nb_i1;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    int32_t  has_bias;
+    int32_t  has_csr;
+    int32_t  csr_val_f16;
+    int32_t  n_se;
+    uint64_t nb_b1;
+    int32_t  se_type; // 0=none, 1=F16, 2=F32, 8=Q8_0, 12=Q4_K
+    int32_t  pad;
+    uint64_t nb_se1;
+    uint64_t nb_se2;
 } ggml_metal_kargs_qtip;
+
+typedef struct {
+    int32_t  d_in;
+    int32_t  d_out;
+    int32_t  group_size;
+    int32_t  n_pairs;
+    int32_t  n_used;
+    int32_t  n_x;
+    int32_t  n_expert;
+    int32_t  up_has_bias;
+    int32_t  up_has_csr;
+    int32_t  up_csr_f16;
+    int32_t  up_n_se;
+    int32_t  up_se_type;
+    int32_t  gt_has_bias;
+    int32_t  gt_has_csr;
+    int32_t  gt_csr_f16;
+    int32_t  gt_n_se;
+    int32_t  gt_se_type;
+    int32_t  pad;
+    uint64_t up_nb_p1;
+    uint64_t up_nb_p2;
+    uint64_t up_nb_s1;
+    uint64_t up_nb_s2;
+    uint64_t up_nb_st1;
+    uint64_t up_nb_st2;
+    uint64_t up_nb_b1;
+    uint64_t up_nb_se1;
+    uint64_t up_nb_se2;
+    uint64_t gt_nb_p1;
+    uint64_t gt_nb_p2;
+    uint64_t gt_nb_s1;
+    uint64_t gt_nb_s2;
+    uint64_t gt_nb_st1;
+    uint64_t gt_nb_st2;
+    uint64_t gt_nb_b1;
+    uint64_t gt_nb_se1;
+    uint64_t gt_nb_se2;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_i0;
+    uint64_t nb_i1;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+} ggml_metal_kargs_qtip_gate_up;
 
 typedef struct {
     int64_t  n_embd;
@@ -1361,14 +1538,25 @@ typedef struct {
 
 typedef struct {
     uint64_t q_nb1;
+    uint64_t q_nb2;
     uint64_t q_nb3;
     uint64_t k_nb1;
+    uint64_t k_nb2;
     uint64_t k_nb3;
     uint64_t v_nb1;
+    uint64_t v_nb2;
     uint64_t v_nb3;
+    uint64_t gk_nb1;
+    uint64_t gk_nb2;
+    uint64_t gk_nb3;
+    uint64_t beta_nb0;
+    uint64_t beta_nb2;
+    uint64_t beta_nb3;
     uint32_t S_v;
     uint32_t S_k;
     uint32_t n_head;
+    uint32_t n_head_k;
+    uint32_t n_tok;
     uint32_t n_seq;
     float    eps;
     float    scale;
@@ -1376,6 +1564,7 @@ typedef struct {
     uint32_t gated;
     uint32_t scalar_g;
     uint32_t l2_clamp;
+    uint32_t s_is_f16;
 } ggml_metal_kargs_kda_step;
 
 typedef struct {
@@ -1384,6 +1573,10 @@ typedef struct {
     uint32_t n_t;
     uint32_t n_seqs;
     uint32_t n_snap;
+    uint32_t n_streams;
+    uint32_t st_stride;
+    uint32_t s_dst_stride;
+    uint32_t direct_s;
 } ggml_metal_kargs_kda_conv;
 
 typedef struct {
@@ -1442,5 +1635,219 @@ typedef struct {
     int32_t  k;
     int32_t  idx_bits;
 } ggml_metal_kargs_dsv4_topk;
+
+typedef struct {
+    int64_t n;
+    float   s0;
+    float   s1;
+    int32_t kind; // 0 = silu, 1 = sigmoid
+} ggml_metal_kargs_scale_unary;
+
+typedef struct {
+    int64_t ne0;
+    int64_t hc;
+    int64_t nt;
+} ggml_metal_kargs_hc_fused;
+
+typedef struct {
+    int64_t ne0;
+    int64_t hc;
+    int64_t nt;
+    float   s1_scale;
+    float   s2_scale;
+} ggml_metal_kargs_q4x_hc_combine;
+
+typedef struct {
+    int64_t ne0;
+    int64_t n_tok;
+    int32_t has_hb;
+    int32_t hb_bcast;
+    int32_t hs_bcast;
+    int32_t rb_bcast;
+    int32_t rs_bcast;
+    int32_t pad;
+} ggml_metal_kargs_affine_res_blend;
+
+typedef struct {
+    int32_t  n_exp;
+    int32_t  k;
+    int32_t  n_tok;
+    int32_t  pad;
+    uint64_t logits_nb1;
+    uint64_t ids_nb1;
+    uint64_t w_nb1;
+    float    clamp_min;
+    float    clamp_max;
+} ggml_metal_kargs_topk_moe;
+
+typedef struct {
+    int32_t ne0;
+    int32_t nrows;
+    float   scale;
+    float   bias;
+    float   cmin;
+    float   cmax;
+} ggml_metal_kargs_l2_clip;
+
+typedef struct {
+    int32_t  N0;
+    int32_t  NC;
+    int32_t  NA;
+    int32_t  NB;
+    uint64_t s0;
+    uint64_t sA;
+    uint64_t sB;
+    uint64_t dC;
+    uint64_t dA;
+    uint64_t dB;
+} ggml_metal_kargs_transpose_tile;
+
+typedef struct {
+    int64_t n;
+    float   scale;
+    float   bias;
+} ggml_metal_kargs_add_scale;
+
+typedef struct {
+    int64_t n;
+    int64_t nb;
+    int64_t nc;
+} ggml_metal_kargs_add_softplus_mul;
+
+typedef struct {
+    int64_t ne0;
+    int64_t nt;
+} ggml_metal_kargs_moe_shexp_add;
+
+typedef struct {
+    int32_t ncols4;
+    int32_t n_down;
+    int32_t n_inj;
+    int32_t nt;
+    float   scale;
+    int32_t down_kind; // 0 = F16, 1 = BF16, 2 = Q8_0
+    int32_t inj_kind;  // 0 = F16, 1 = BF16, 2 = Q8_0
+    int32_t pad;
+} ggml_metal_kargs_q4x_hc_down;
+
+typedef struct {
+    int32_t ncols4;
+    int32_t n_embd;
+    int32_t hc;
+    int32_t nt;
+    int32_t up_kind;   // 0 = F16, 1 = BF16, 2 = Q8_0
+    int32_t pad;
+} ggml_metal_kargs_q4x_hc_up;
+
+typedef struct {
+    int32_t  d_in;
+    int32_t  n_q;
+    int32_t  n_k;
+    int32_t  n_vc;
+    int32_t  n_vd;
+    float    eps;
+    uint64_t wq_nb1;
+    uint64_t wk_nb1;
+    uint64_t wvc_nb1;
+    uint64_t wvd_nb1;
+} ggml_metal_kargs_zaya_norm_qkv;
+
+typedef struct {
+    int32_t  d_in;
+    int32_t  d_out;
+    int32_t  has_hb;
+    int32_t  hb_vec;
+    int32_t  hs_vec;
+    int32_t  rb_vec;
+    int32_t  rs_vec;
+    int32_t  pad;
+    uint64_t wo_nb1;
+} ggml_metal_kargs_zaya_wo_res;
+
+typedef struct {
+    int32_t n_out;
+    float   eps;
+} ggml_metal_kargs_zaya_router_mlp_topk1;
+
+typedef struct {
+    int32_t n_head_q;
+    int32_t n_head_kv;
+    int32_t n_kv_grp;
+    float   eps;
+} ggml_metal_kargs_zaya_cca_qk_norm;
+
+typedef struct {
+    int32_t  n_grp;
+    int32_t  pad_len;
+    int32_t  slice_tok;
+    int32_t  has_dw_bias;
+    int32_t  has_grp_bias;
+    int32_t  pad;
+    uint64_t w_nb1;
+    uint64_t w_nb2;
+    uint64_t w_nb3;
+} ggml_metal_kargs_zaya_cca_conv_dw_grp;
+
+typedef struct {
+    int32_t  n_exp;
+    int32_t  k;
+    int32_t  n_tok;
+    int32_t  has_bias;
+    uint64_t logits_nb1;
+    uint64_t ids_nb1;
+    uint64_t w_nb1;
+    float    clamp_min;
+    float    clamp_max;
+    float    w_scale;
+    float    pad;
+} ggml_metal_kargs_topk_moe_sigmoid;
+
+typedef struct {
+    int32_t d_in;
+    int32_t d_out;
+    int32_t n_tok;
+    int32_t has_eda;
+    int32_t eda_vec;
+    int32_t pad;
+} ggml_metal_kargs_zaya_router_down;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_prev;
+    int32_t  n_tok;
+    int32_t  norm_last;
+    float    eps;
+    float    scale;
+    uint64_t prev_nb1;
+    uint64_t prev_nb2;
+    uint64_t last_nb1;
+    uint64_t out_nb1;
+} ggml_metal_kargs_inkling_block_attn_res;
+
+typedef struct {
+    int32_t  C;
+    int32_t  n_seqs;
+    float    scale;
+    int32_t  has_scale;
+    uint64_t prev_nb1;
+    uint64_t prev_nb2;
+    uint64_t x_nb1;
+    uint64_t dst_st_nb1;
+    uint64_t dst_st_nb2;
+    uint64_t out_nb1;
+} ggml_metal_kargs_inkling_shortconv_step;
+
+typedef struct {
+    int32_t ne;
+} ggml_metal_kargs_sigmoid_mul;
+
+typedef struct {
+    int32_t n_embd;
+    int32_t n_tok;
+    int32_t hb_vec;
+    int32_t hs_vec;
+    int32_t rb_vec;
+    int32_t rs_vec;
+} ggml_metal_kargs_zaya_wmul_res_scale;
 
 #endif // GGML_METAL_IMPL

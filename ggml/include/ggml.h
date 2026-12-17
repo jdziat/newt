@@ -1192,6 +1192,19 @@ extern "C" {
             struct ggml_tensor  * ids,
             int64_t               d_in);
 
+    // Extended TQ1_58 MoE op fusing optional KBVQ channel bias (lb_bias) and inline Super-Expert bypass (se_ids/se_weights).
+    GGML_API struct ggml_tensor * ggml_tequila_mul_mat_id_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * lb_bias,
+            struct ggml_tensor  * se_ids,
+            struct ggml_tensor  * se_weights,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            int64_t               d_in);
+
     // BITCOS zero-density ternary linear (~1.48 bpw): LSB-first presence bitmap + compacted sign stream.
     //   bitmap:     I8 [(d_in + 7) / 8, d_out] (LSB-first presence bit: 1 = nonzero)
     //   signs:      I8 [max(1, (total_nz + 7) / 8)] (1D LSB-first compacted sign stream: 1 = +1, 0 = -1)
@@ -3099,11 +3112,38 @@ extern "C" {
             float                 eps,
             float                 scale);
 
+    // Same as ggml_kda_step, but only writes the final state after token T-1 (layout: [o (S_v*H*T*B) | final state (S_v*S_k*H*B)]).
+    GGML_API struct ggml_tensor * ggml_kda_step_last_state(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gk,
+            struct ggml_tensor  * beta,
+            float                 eps,
+            float                 scale);
+
     // ggml_kda_step with the forget-gate nonlinearity folded in: gk is the RAW gate projection x [S_k, H, 1, B], and the log-decay is
     //   gk_h,k = lower_bound * sigmoid(-(a_h * (x_h,k + dt_h,k)))        (GLM-5.3: ssm_a = -exp(A_log), lower_bound = -5)
     //   dt [S_k * H] F32 contiguous (the dt bias), a [H] F32 contiguous (per-head A)
     // replacing the ADD, MUL, NEG, SIGMOID, SCALE chain between the f_b projection and the recurrence
     GGML_API struct ggml_tensor * ggml_kda_step_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gk_raw,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * a,
+            float                 eps,
+            float                 scale,
+            float                 lower_bound);
+
+    // Same as ggml_kda_step_gated, but only writes the final state after token T-1 (layout: [o (S_v*H*T*B) | final state (S_v*S_k*H*B)]).
+    GGML_API struct ggml_tensor * ggml_kda_step_gated_last_state(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
             struct ggml_tensor  * q,
@@ -3133,6 +3173,18 @@ extern "C" {
             struct ggml_tensor  * wq,
             struct ggml_tensor  * wk,
             struct ggml_tensor  * wv,
+            int                   n_snap);
+
+    // Single-stream variant of ggml_kda_conv for unified QKV conv (e.g., Qwen4 / Qwen3.5 GDN):
+    //   state [(d_conv-1)*d_inner, B]  F32, nb[0] == 4 (nb[1] may be strided across sequences)
+    //   x     [d_inner, T*B]           F32 contiguous
+    //   w     [d_conv, d_inner]        F32 contiguous
+    // result: flat F32, [y [d_inner, T, B] | new state [(d_conv-1)*d_inner, B] | n_snap snapshot rows]
+    GGML_API struct ggml_tensor * ggml_kda_conv_1(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w,
             int                   n_snap);
 
     // partition into non-overlapping windows with padding if needed

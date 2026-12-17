@@ -1,11 +1,11 @@
 #version 450
 
-// Single-pass register-resident fused KDA / GDN decode step (see ggml_kda_step):
-//   state decay, delta-rule update and output read.
+// Single-pass register-resident fused KDA / GDN step (see ggml_kda_step):
+//   state decay, delta-rule update and output read across T >= 1 sequential steps.
 // Workgroup (32, 4) = 128 threads owns 32 rows (tx = 0..31) of one head's [128, 128] state,
-// split across 4 column tiles (ty = 0..3, 32 columns/thread). Each state element is read ONCE
-// into registers and written ONCE, achieving 100% theoretical memory-bandwidth efficiency.
-// Supports per-element decay (KDA: scalar_g == 0), gated decay (KDA: gated != 0),
+// split across 4 column tiles (ty = 0..3, 32 columns/thread). Initial state is loaded ONCE
+// into registers and updated in-register across all T steps (writing each step's snapshot and output).
+// Supports GQA (hk = h % n_head_k), per-element decay (KDA: scalar_g == 0), gated decay (KDA: gated != 0),
 // per-head scalar decay (Qwen4 / Qwen3.5 GDN: scalar_g != 0), and l2_clamp norm mode.
 
 #extension GL_EXT_control_flow_attributes : require
@@ -25,17 +25,19 @@ layout(binding = 5) readonly buffer B0 { float bt[]; };
 layout(binding = 6) buffer D0 { float dst[]; };
 layout(binding = 7) readonly buffer T0 { float dtb[]; }; // gate bias [S * H] (bound to gk when not gated)
 layout(binding = 8) readonly buffer A0 { float ah[]; };  // per-head A [H]
+layout(binding = 9) buffer S1 { float st_dst[]; };       // direct final-state target when (flags & 16) != 0
 
 layout(push_constant) uniform PushConstants {
-    uint q_nb1, q_nb3, k_nb1, k_nb3, v_nb1, v_nb3; // strides in floats
+    uint q_nb1, q_nb2, q_nb3;
+    uint k_nb1, k_nb2, k_nb3;
+    uint v_nb1, v_nb2, v_nb3; // strides in floats
     uint s_off, q_off, k_off, v_off, g_off, b_off, d_off; // misalignment in floats
-    uint n_head, n_seq;
+    uint n_head, n_head_k, n_t, n_seq;
     float eps, scale;
     uint dt_off, a_off;
     float lower_bound;
-    uint gated;
-    uint scalar_g;
-    uint l2_clamp;
+    uint flags; // bit 0 = gated, bit 1 = scalar_g, bit 2 = l2_clamp, bit 3 = last_state_only, bit 4 = direct_s
+    uint s_dst_off;
 };
 
 shared float sh_k[S];
@@ -54,91 +56,122 @@ void main() {
     if (h >= n_head || b >= n_seq) {
         return;
     }
-    const uint row = blk * 32u + tx;
 
-    const float q_raw = qv[q_off + h * q_nb1 + b * q_nb3 + tid];
-    const float k_raw = kv[k_off + h * k_nb1 + b * k_nb3 + tid];
-    sh_q[tid] = q_raw;
-    sh_k[tid] = k_raw;
+    const uint gated           = (flags >> 0) & 1u;
+    const uint scalar_g        = (flags >> 1) & 1u;
+    const uint l2_clamp        = (flags >> 2) & 1u;
+    const uint last_state_only = (flags >> 3) & 1u;
+    const uint direct_s        = (flags >> 4) & 1u;
+    const uint hk       = h % n_head_k;
+    const uint row      = blk * 32u + tx;
+    const uint c0       = ty * 32u;
 
-    float e_scalar = 1.0;
-    if (scalar_g != 0u) {
-        e_scalar = exp(gk[g_off + b * n_head + h]);
-    } else {
-        const float g = gk[g_off + (b * n_head + h) * S + tid];
-        sh_e[tid] = gated != 0u
-            ? exp(lower_bound / (1.0 + exp(ah[a_off + h] * (g + dtb[dt_off + h * S + tid]))))
-            : exp(g);
-    }
-
-    sh_red[ty][tx]  = q_raw * q_raw;
-    sh_red2[ty][tx] = k_raw * k_raw;
-    barrier();
-
-    if (ty == 0u) {
-        sh_red[0][tx]  += sh_red[1][tx]  + sh_red[2][tx]  + sh_red[3][tx];
-        sh_red2[0][tx] += sh_red2[1][tx] + sh_red2[2][tx] + sh_red2[3][tx];
-    }
-    barrier();
-
-    if (tid == 0u) {
-        float qq = 0.0;
-        float kk = 0.0;
-        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-            qq += sh_red[0][i];
-            kk += sh_red2[0][i];
-        }
-        const float q_den = l2_clamp != 0u ? max(sqrt(qq), eps) : sqrt(qq + eps);
-        const float k_den = l2_clamp != 0u ? max(sqrt(kk), eps) : sqrt(kk + eps);
-        sh_red[1][0] = scale / q_den;
-        sh_red[1][1] = 1.0 / k_den;
-    }
-    barrier();
-
-    sh_q[tid] = q_raw * sh_red[1][0];
-    sh_k[tid] = k_raw * sh_red[1][1];
-    barrier();
-
-    const float beta = 1.0 / (1.0 + exp(-bt[b_off + b * n_head + h]));
+    // Load initial state ONCE into registers
     const uint sbase = s_off + (b * n_head + h) * (S * S) + row;
-    const uint c0    = ty * 32u;
-
     float s_reg[32];
-    float kstate_part = 0.0;
-    if (scalar_g != 0u) {
-        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-            const uint c = c0 + i;
-            const float sv = st[sbase + c * S] * e_scalar;
-            s_reg[i] = sv;
-            kstate_part = fma(sv, sh_k[c], kstate_part);
-        }
-    } else {
-        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-            const uint c = c0 + i;
-            const float sv = st[sbase + c * S] * sh_e[c];
-            s_reg[i] = sv;
-            kstate_part = fma(sv, sh_k[c], kstate_part);
-        }
-    }
-    sh_red[ty][tx] = kstate_part;
-    barrier();
-
-    const float kstate = sh_red[0][tx] + sh_red[1][tx] + sh_red[2][tx] + sh_red[3][tx];
-    const float coef   = beta * (vv[v_off + h * v_nb1 + b * v_nb3 + row] - kstate);
-
-    const uint obase = d_off + S * n_head * n_seq + (b * n_head + h) * (S * S) + row;
-    float out_part = 0.0;
     [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-        const uint c  = c0 + i;
-        const float ns = fma(coef, sh_k[c], s_reg[i]);
-        dst[obase + c * S] = ns;
-        out_part = fma(ns, sh_q[c], out_part);
+        s_reg[i] = st[sbase + (c0 + i) * S];
     }
-    sh_red2[ty][tx] = out_part;
-    barrier();
 
-    if (ty == 0u) {
-        dst[d_off + (b * n_head + h) * S + row] =
-            sh_red2[0][tx] + sh_red2[1][tx] + sh_red2[2][tx] + sh_red2[3][tx];
+    const uint state_out_off = d_off + S * n_head * n_t * n_seq;
+    const float a_h_val = (gated != 0u) ? ah[a_off + h] : 0.0;
+    const float dt_val  = (gated != 0u) ? dtb[dt_off + h * S + tid] : 0.0;
+
+    for (uint t = 0u; t < n_t; ++t) {
+        const float q_raw = qv[q_off + hk * q_nb1 + t * q_nb2 + b * q_nb3 + tid];
+        const float k_raw = kv[k_off + hk * k_nb1 + t * k_nb2 + b * k_nb3 + tid];
+        sh_q[tid] = q_raw;
+        sh_k[tid] = k_raw;
+
+        const uint bth = (b * n_t + t) * n_head + h;
+        float e_scalar = 1.0;
+        if (scalar_g != 0u) {
+            e_scalar = exp(gk[g_off + bth]);
+        } else {
+            const float g = gk[g_off + bth * S + tid];
+            sh_e[tid] = (gated != 0u)
+                ? exp(lower_bound / (1.0 + exp(a_h_val * (g + dt_val))))
+                : exp(g);
+        }
+
+        sh_red[ty][tx]  = q_raw * q_raw;
+        sh_red2[ty][tx] = k_raw * k_raw;
+        barrier();
+
+        if (ty == 0u) {
+            sh_red[0][tx]  += sh_red[1][tx]  + sh_red[2][tx]  + sh_red[3][tx];
+            sh_red2[0][tx] += sh_red2[1][tx] + sh_red2[2][tx] + sh_red2[3][tx];
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float qq = 0.0;
+            float kk = 0.0;
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+                qq += sh_red[0][i];
+                kk += sh_red2[0][i];
+            }
+            const float q_den = (l2_clamp != 0u) ? max(sqrt(qq), eps) : sqrt(qq + eps);
+            const float k_den = (l2_clamp != 0u) ? max(sqrt(kk), eps) : sqrt(kk + eps);
+            sh_red[1][0] = scale / q_den;
+            sh_red[1][1] = 1.0 / k_den;
+        }
+        barrier();
+
+        sh_q[tid] = q_raw * sh_red[1][0];
+        sh_k[tid] = k_raw * sh_red[1][1];
+        barrier();
+
+        const float beta = 1.0 / (1.0 + exp(-bt[b_off + bth]));
+
+        float kstate_part = 0.0;
+        if (scalar_g != 0u) {
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+                const uint c = c0 + i;
+                const float sv = s_reg[i] * e_scalar;
+                s_reg[i] = sv;
+                kstate_part = fma(sv, sh_k[c], kstate_part);
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+                const uint c = c0 + i;
+                const float sv = s_reg[i] * sh_e[c];
+                s_reg[i] = sv;
+                kstate_part = fma(sv, sh_k[c], kstate_part);
+            }
+        }
+        sh_red[ty][tx] = kstate_part;
+        barrier();
+
+        const float kstate = sh_red[0][tx] + sh_red[1][tx] + sh_red[2][tx] + sh_red[3][tx];
+        const float coef   = beta * (vv[v_off + h * v_nb1 + t * v_nb2 + b * v_nb3 + row] - kstate);
+
+        const bool write_s = (last_state_only == 0u && direct_s == 0u) || (t + 1u == n_t);
+        const uint s_slot  = (last_state_only != 0u || direct_s != 0u) ? (b * n_head + h) : bth;
+        const uint obase   = (direct_s != 0u ? s_dst_off : state_out_off) + s_slot * (S * S) + row;
+        float out_part = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            const uint c  = c0 + i;
+            const float ns = fma(coef, sh_k[c], s_reg[i]);
+            s_reg[i] = ns;
+            if (write_s) {
+                if (direct_s != 0u) {
+                    st_dst[obase + c * S] = ns;
+                } else {
+                    dst[obase + c * S] = ns;
+                }
+            }
+            out_part = fma(ns, sh_q[c], out_part);
+        }
+        sh_red2[ty][tx] = out_part;
+        barrier();
+
+        if (ty == 0u) {
+            dst[d_off + bth * S + row] =
+                sh_red2[0][tx] + sh_red2[1][tx] + sh_red2[2][tx] + sh_red2[3][tx];
+        }
+        if (t + 1u < n_t) {
+            barrier();
+        }
     }
 }

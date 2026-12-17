@@ -265,6 +265,7 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+    bool direct_head = false;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -631,6 +632,9 @@ struct llama_littlebit_linear {
     llama_nestquant_e8_linear nestquant_e8;
     llama_flute_linear        flute;
     llama_qtip_linear         qtip;
+    // Optional native GGML weight (e.g. Q4_K / Q5_K / Q6_K) when Tier-2 overlays (.se_ids/.se_weights, .lb.bias, .lb.sparse_*)
+    // are attached directly to a standard 3D MoE expert stack (used when primary.u == nullptr).
+    struct ggml_tensor * dense_weight     = nullptr;
     int act_bits = 16;                  // activation precision (GGUF key littlebit.act_bits; 16: none), plain linears only
 };
 

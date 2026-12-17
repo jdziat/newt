@@ -307,6 +307,10 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
 
+    const bool cur_direct_head = (mctx->get_n_rs() == 1 && params.ubatch.n_seqs == 1 && params.ubatch.n_tokens == 1 &&
+                                  mctx->get_rs_z() < 0 && mctx->s_copy(0) == (int32_t) mctx->get_head());
+    res &= direct_head == cur_direct_head;
+
     return res;
 }
 
@@ -605,6 +609,11 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
 
+    const auto * mrecr = mctx->get_recr();
+    const bool cur_direct_head = (mrecr->get_n_rs() == 1 && params.ubatch.n_seqs == 1 && params.ubatch.n_tokens == 1 &&
+                                  mrecr->get_rs_z() < 0 && mrecr->s_copy(0) == (int32_t) mrecr->get_head());
+    res &= inp_rs->direct_head == cur_direct_head;
+
     return res;
 }
 
@@ -648,6 +657,11 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+
+    const auto * mrecr = mctx->get_recr();
+    const bool cur_direct_head = (mrecr->get_n_rs() == 1 && params.ubatch.n_seqs == 1 && params.ubatch.n_tokens == 1 &&
+                                  mrecr->get_rs_z() < 0 && mrecr->s_copy(0) == (int32_t) mrecr->get_head());
+    res &= inp_rs->direct_head == cur_direct_head;
 
     return res;
 }
@@ -718,6 +732,11 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+
+    const auto * mrecr = mctx->get_recr();
+    const bool cur_direct_head = (mrecr->get_n_rs() == 1 && params.ubatch.n_seqs == 1 && params.ubatch.n_tokens == 1 &&
+                                  mrecr->get_rs_z() < 0 && mrecr->s_copy(0) == (int32_t) mrecr->get_head());
+    res &= inp_rs->direct_head == cur_direct_head;
 
     return res;
 }
@@ -1233,24 +1252,35 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
     if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float)) {
         cur = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
     }
+    const bool is_dense        = (lb.dense_weight != nullptr);
     const bool is_bitcos       = lb.tequila.is_bitcos();
     const bool is_tequila      = (lb.tequila.packed != nullptr);
     const bool is_nestquant_e8 = (lb.nestquant_e8.codes != nullptr);
     const bool is_flute        = (lb.flute.packed != nullptr);
     const bool is_qtip         = (lb.qtip.packed_bits != nullptr);
-    const int64_t d_out = is_bitcos       ? lb.tequila.bitcos_bitmap->ne[1]
+    const int64_t d_out = is_dense        ? lb.dense_weight->ne[1]
+                        : is_bitcos       ? lb.tequila.bitcos_bitmap->ne[1]
                         : is_tequila      ? lb.tequila.packed->ne[1]
                         : is_nestquant_e8 ? lb.nestquant_e8.codes->ne[1]
                         : is_flute        ? lb.flute.packed->ne[1]
                         : is_qtip         ? lb.qtip.packed_bits->ne[1]
                         : lb.primary.u->ne[1];
     ggml_tensor * y = nullptr;
-    if (is_bitcos) {
+    bool fused_tequila_overlays = false;
+    if (is_dense) {
+        y = ggml_mul_mat_id(ctx0, lb.dense_weight, cur, ids);
+    } else if (is_bitcos) {
         y = ggml_bitcos_mul_mat_id(ctx0, lb.tequila.bitcos_bitmap, lb.tequila.bitcos_signs,
                                    lb.tequila.bitcos_row_nz_off, lb.tequila.bitcos_scales,
                                    lb.tequila.bitcos_bias, cur, ids, lb.tequila.d_in);
     } else if (is_tequila) {
-        y = ggml_tequila_mul_mat_id(ctx0, lb.tequila.packed, lb.tequila.scales, lb.tequila.bias, cur, ids, lb.tequila.d_in);
+        if (lb.bias || lb.se_ids) {
+            y = ggml_tequila_mul_mat_id_ext(ctx0, lb.tequila.packed, lb.tequila.scales, lb.tequila.bias,
+                                            lb.bias, lb.se_ids, lb.se_weights, cur, ids, lb.tequila.d_in);
+            fused_tequila_overlays = true;
+        } else {
+            y = ggml_tequila_mul_mat_id(ctx0, lb.tequila.packed, lb.tequila.scales, lb.tequila.bias, cur, ids, lb.tequila.d_in);
+        }
     } else if (is_nestquant_e8) {
         y = ggml_nestquant_e8_mul_mat_id(ctx0, lb.nestquant_e8.codes, lb.nestquant_e8.scales, cur, ids,
                                          lb.nestquant_e8.l1, lb.nestquant_e8.l2,
@@ -1323,7 +1353,7 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
         y = ggml_add(ctx0, y, ggml_sparse_csr_mul_mat_id(ctx0, lb.sparse_row_ptr, lb.sparse_col_idx, lb.sparse_val, cur, ids, d_out));
     }
     // Optional KBVQ-MoE channel-wise affine bias correction: y += bias[:, e]
-    if (lb.bias) {
+    if (lb.bias && !fused_tequila_overlays) {
         const int64_t n_used = ids->ne[0];
         const int64_t n_tok  = cur->ne[2];
         ggml_tensor * ids_c = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids);
@@ -1337,7 +1367,7 @@ ggml_tensor * llm_graph_context::build_littlebit_mm_id(
     }
     // Optional intra-layer Super-Expert mixed-precision dense bypass (100% CUDA-graph safe, zero host sync):
     // For routed experts present in se_ids, replace low-bit output with exact high-precision dense MUL_MAT_ID output.
-    if (lb.se_ids && lb.se_weights) {
+    if (lb.se_ids && lb.se_weights && !fused_tequila_overlays) {
         ggml_tensor * se_slot_ids = ggml_super_expert_route_ids (ctx0, ids, lb.se_ids);
         ggml_tensor * y_se        = ggml_mul_mat_id(ctx0, lb.se_weights, cur, se_slot_ids);
         // Ensure both branches are materialized before the blend subgraph so CUDA/HIP can fuse it cleanly.
@@ -3004,6 +3034,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
+    inp->direct_head = (n_rs == 1 && n_seqs == 1 && ubatch.n_tokens == 1 && inp->rs_z < 0 && mctx_cur->s_copy(0) == (int32_t) inp->head);
 
     return inp;
 }

@@ -4372,6 +4372,26 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             if (created && zero3_dev_of) {
                 zero3_dev[created] = zero3_dev_of;
             }
+            // Optional Tier-2 overlays (.se_ids/.se_weights, .lb.bias, .lb.sparse_*) on standard native
+            // GGML quantized/dense 3D MoE expert tensors (e.g. Q4_K blk.{L}.ffn_{gate,up,down}_exps.weight).
+            if (created && ne.size() == 3 && littlebit.find(created) == littlebit.end()) {
+                const std::string base = tn.str();
+                ggml_tensor * t2_meta = ml.get_tensor_meta((base + ".se_ids").c_str());
+                if (!t2_meta) {
+                    t2_meta = ml.get_tensor_meta((base + ".lb.bias").c_str());
+                }
+                if (!t2_meta) {
+                    t2_meta = ml.get_tensor_meta((base + ".lb.sparse_row_ptr").c_str());
+                }
+                if (t2_meta) {
+                    ggml_backend_buffer_type_t t2_buft = littlebit_buft(tn, t2_meta);
+                    ggml_context * t2_ctx = ctx_for_buft(t2_buft);
+                    llama_littlebit_linear lb{};
+                    lb.dense_weight = created;
+                    load_tier2_enhancements(tn, base, /*stack=*/true, created->ne[0], created->ne[1], created->ne[2], t2_ctx, lb);
+                    littlebit.emplace(created, lb);
+                }
+            }
             return created;
         };
 
@@ -9522,7 +9542,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.ssm_f_a  = create_tensor(tn(LLM_TENSOR_SSM_F_A,  "weight", i), {n_embd, head_kda}, 0);
                             layer.ssm_f_b  = create_tensor(tn(LLM_TENSOR_SSM_F_B,  "weight", i), {head_kda, d_inner}, 0);
                             layer.ssm_beta = create_tensor(tn(LLM_TENSOR_SSM_BETA, "weight", i), {n_embd, n_head}, 0);
-                            layer.ssm_a    = create_tensor(tn(LLM_TENSOR_SSM_A, i), {1, n_head, 1, 1}, 0); // -exp(A_log), converted
+                            layer.ssm_a    = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN, i), {1, n_head, 1, 1}, 0); // -exp(A_log), converted
                             layer.ssm_dt_b = create_tensor(tn(LLM_TENSOR_SSM_DT, "bias", i), {d_inner}, 0);
                             layer.ssm_g_a  = create_tensor(tn(LLM_TENSOR_SSM_G_A,  "weight", i), {n_embd, head_kda}, 0);
                             layer.ssm_g_b  = create_tensor(tn(LLM_TENSOR_SSM_G_B,  "weight", i), {head_kda, d_inner}, 0);
@@ -10136,10 +10156,17 @@ void llama_model::build_glm_dsa_absorb_weights() {
         const int64_t lora = w->ne[0], nh = w->ne[1] / (hk + hv);
 
         const bool need_v = w->type != GGML_TYPE_F32; // F32 wkv_b: the V side uses views of it directly
+        // Store derived absorbed weights in F16 for non-F32 wkv_b (halves VRAM and decode read bandwidth;
+        // F16's 11-bit mantissa is exact for F16 weights and adds <= 2^-11 relative rounding on quantized wkv_b).
+        // Set LLAMA_GLM_DSA_ABSORB_F32=1 to keep exact F32.
+        const char * f32_env = getenv("LLAMA_GLM_DSA_ABSORB_F32");
+        const bool use_f16 = (w->type != GGML_TYPE_F32) && !(f32_env && f32_env[0] != '\0' && strcmp(f32_env, "0") != 0);
+        const ggml_type absorb_type = use_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
         ggml_init_params ip = { ggml_tensor_overhead() * 3 + 1024, nullptr, true };
         ggml_context_ptr ctx_ptr(ggml_init(ip));
-        ggml_tensor * t  = ggml_new_tensor_3d(ctx_ptr.get(), GGML_TYPE_F32, hk, lora, nh);
-        ggml_tensor * tv = need_v ? ggml_new_tensor_3d(ctx_ptr.get(), GGML_TYPE_F32, lora, hv, nh) : nullptr;
+        ggml_tensor * t  = ggml_new_tensor_3d(ctx_ptr.get(), absorb_type, hk, lora, nh);
+        ggml_tensor * tv = need_v ? ggml_new_tensor_3d(ctx_ptr.get(), absorb_type, lora, hv, nh) : nullptr;
         ggml_set_name(t, format("blk.%u.attn_k_b_absorb.weight", il).c_str());
         if (tv) ggml_set_name(tv, format("blk.%u.attn_v_b_absorb.weight", il).c_str());
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), ggml_backend_buffer_get_type(w->buffer));
@@ -10149,17 +10176,21 @@ void llama_model::build_glm_dsa_absorb_weights() {
         }
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+        // Bulk transfer the entire wkv_b tensor once instead of nh*(hk+hv) per-row GPU->CPU copies (32k syncs/layer).
         const size_t row_bytes = ggml_row_size(w->type, lora);
-        std::vector<uint8_t> raw(row_bytes);
-        std::vector<float>   row((size_t) lora);
-        std::vector<float>   out((size_t) hk * lora * nh), outv(need_v ? (size_t) lora * hv * nh : 0);
+        const size_t n_rows    = (size_t) nh * (size_t) (hk + hv);
+        std::vector<uint8_t> raw_all(n_rows * row_bytes);
+        ggml_backend_tensor_get(w, raw_all.data(), 0, raw_all.size());
+
+        std::vector<float> row((size_t) lora);
+        std::vector<float> out((size_t) hk * lora * nh), outv(need_v ? (size_t) lora * hv * nh : 0);
         for (int64_t h = 0; h < nh; ++h) {
             for (int64_t d = 0; d < hk + hv; ++d) {
-                ggml_backend_tensor_get(w, raw.data(), (size_t) (h * (hk + hv) + d) * row_bytes, row_bytes);
+                const uint8_t * raw_row = raw_all.data() + (size_t) (h * (hk + hv) + d) * row_bytes;
                 if (w->type == GGML_TYPE_F32) {
-                    memcpy(row.data(), raw.data(), row_bytes);
+                    memcpy(row.data(), raw_row, row_bytes);
                 } else {
-                    tr->to_float(raw.data(), row.data(), lora);
+                    tr->to_float(raw_row, row.data(), lora);
                 }
                 if (d >= hk) { // V rows are already [lora] contiguous: [lora, hv, n_head]
                     if (need_v) memcpy(outv.data() + (size_t) (h * hv + (d - hk)) * lora, row.data(), (size_t) lora * sizeof(float));
@@ -10170,10 +10201,22 @@ void llama_model::build_glm_dsa_absorb_weights() {
                 }
             }
         }
-        ggml_backend_tensor_set(t, out.data(), 0, out.size() * sizeof(float));
-        if (tv) {
-            ggml_backend_tensor_set(tv, outv.data(), 0, outv.size() * sizeof(float));
-            layer.wv_b = tv;
+        if (use_f16) {
+            std::vector<ggml_fp16_t> out_f16(out.size());
+            ggml_fp32_to_fp16_row(out.data(), out_f16.data(), (int64_t) out.size());
+            ggml_backend_tensor_set(t, out_f16.data(), 0, out_f16.size() * sizeof(ggml_fp16_t));
+            if (tv) {
+                std::vector<ggml_fp16_t> outv_f16(outv.size());
+                ggml_fp32_to_fp16_row(outv.data(), outv_f16.data(), (int64_t) outv.size());
+                ggml_backend_tensor_set(tv, outv_f16.data(), 0, outv_f16.size() * sizeof(ggml_fp16_t));
+                layer.wv_b = tv;
+            }
+        } else {
+            ggml_backend_tensor_set(t, out.data(), 0, out.size() * sizeof(float));
+            if (tv) {
+                ggml_backend_tensor_set(tv, outv.data(), 0, outv.size() * sizeof(float));
+                layer.wv_b = tv;
+            }
         }
         layer.wk_b = t;
         std::vector<ggml_backend_buffer_ptr> bufs;

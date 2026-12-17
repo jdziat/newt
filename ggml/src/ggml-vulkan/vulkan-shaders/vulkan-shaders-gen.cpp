@@ -713,6 +713,8 @@ void process_shaders() {
         if (tname == "q4_k") {
             // fused expert gate+up+swiglu_limit mat-vec-id (subgroup-only reduction)
             string_to_spv("mul_mat_vec_id_glu_q4_k_f32_f32_subgroup_no_shmem", "mul_mat_vec_id_glu_q4_k.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPE_VEC2", "vec2"}, {"B_TYPE_VEC4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        } else if (tname == "q5_k") {
+            string_to_spv("mul_mat_vec_id_glu_q5_k_f32_f32_subgroup_no_shmem", "mul_mat_vec_id_glu_q5_k.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPE_VEC2", "vec2"}, {"B_TYPE_VEC4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
 
         // mul mat vec with integer dot product
@@ -1094,6 +1096,23 @@ void process_shaders() {
     string_to_spv("dsv4_topk_f32", "dsv4_topk.comp", {});
     string_to_spv("littlebit_mul_mat_f32", "littlebit_mul_mat.comp", {});
     string_to_spv("littlebit_mul_mat_id_f32", "littlebit_mul_mat_id.comp", {});
+    string_to_spv("qtip_mul_mat_f32", "qtip_mul_mat.comp", {});
+    string_to_spv("qtip_mul_mat_r2_f32", "qtip_mul_mat_r2.comp", {});
+    string_to_spv("qtip_mul_mat_r4_f32", "qtip_mul_mat_r4.comp", {});
+    string_to_spv("svdquant_l2_f32", "svdquant_l2.comp", {});
+    string_to_spv("flute_lut_mul_mat_f32", "flute_lut_mul_mat.comp", {});
+    string_to_spv("bitcos_mul_mat_f32", "bitcos_mul_mat.comp", {});
+    string_to_spv("bitcos_mul_mat_warp_f32", "bitcos_mul_mat_warp.comp", {});
+    string_to_spv("bitcos_group_pairs", "bitcos_group_pairs.comp", {});
+    string_to_spv("bitcos_mul_mat_id_grouped_f32", "bitcos_mul_mat_id_grouped.comp", {});
+    string_to_spv("sparse_csr_mul_mat_f32", "sparse_csr_mul_mat.comp", {});
+    string_to_spv("super_expert_route", "super_expert_route.comp", {});
+    string_to_spv("super_expert_blend_f32", "super_expert_blend.comp", {});
+    string_to_spv("hc_combine_f32", "hc_combine.comp", {});
+    string_to_spv("hc_gate_mean_f32", "hc_gate_mean.comp", {});
+    string_to_spv("scale_silu_f32", "scale_silu.comp", {});
+    string_to_spv("gdn_gate_f32", "gdn_gate.comp", {});
+    string_to_spv("l2_clip_f32", "l2_clip.comp", {});
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("dsv4_idx_score_f32", "dsv4_idx_score_cm1.comp", {}, true, true);   // -> dsv4_idx_score_f32_cm1
 #endif

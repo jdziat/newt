@@ -57,7 +57,7 @@ public:
     bool prepare(const std::vector<llama_ubatch> & ubatches);
 
     // find a contiguous slot of memory cells and emplace the ubatch there
-    bool find_slot(const llama_ubatch & ubatch);
+    bool find_slot(const llama_ubatch & ubatch, bool dry_run = false);
 
     bool get_can_shift() const override;
 
@@ -117,22 +117,163 @@ public:
     void restore_cell(const state_checkpoint & cp);
 
     bool supports_checkpoint_rollback() const override { return true; }
+    bool supports_multi_slot_spec()     const override { return n_spec > 0 && n_spec_slots > 1; }
 
-    // Speculative-decoding rollback without re-decoding (glm-dsa). The r_l / s_l tensors hold n_spec extra rows after the
-    // `size` cell rows. A graph that processes a ubatch of 2 <= n <= n_spec + 1 tokens of ONE sequence (spec_rows_active)
-    // writes the state after each of its first n - 1 tokens into rows size + 0 .. size + n - 2. seq_rm(seq, p0, -1) that cuts
-    // into that last ubatch then succeeds: the cell keeps position p0 - 1 and its src points at snapshot row size + (p0 - 1 - pos0),
-    // so the next graph gathers the state from there (the s_copy input; no copy, no re-decode, same graph). The snapshot rows
-    // are overwritten by the next such ubatch; anything that reads the cell rows directly first materializes the redirect.
-    uint32_t get_n_spec() const { return n_spec; }
+    // Speculative-decoding rollback without re-decoding (per-slot snapshot slabs).
+    // The r_l / s_l tensors hold `n_spec_slots * n_spec` extra rows after the `size` cell rows:
+    // cell c (0 <= c < n_spec_slots) owns snapshot rows [size + c * n_spec, size + (c + 1) * n_spec).
+    // For single-slot configs (n_spec_slots == 1), cell 0 uses [size, size + n_spec) — backward-compatible.
+    // A graph that processes a ubatch of 2 <= n <= n_spec + 1 tokens writes the state after each of its
+    // first n - 1 tokens into each participating cell's snapshot slab. seq_rm(seq, p0, -1) that cuts into
+    // that ubatch restores the cell's src to its own slab row so the next graph gathers from there with
+    // zero copy and zero re-decode.
+    uint32_t get_n_spec()       const { return n_spec; }
+    uint32_t get_n_spec_slots() const { return n_spec_slots; }
+    uint32_t get_n_spec_total() const { return n_spec_slots * n_spec; }
+
+    // Absolute row base in r_l / s_l for cell `cell_id`'s snapshot slab, or -1 if unavailable.
+    int64_t get_spec_row_base_for_cell(uint32_t cell_id) const {
+        if (n_spec == 0 || n_spec_slots == 0 || cell_id >= n_spec_slots) {
+            return -1;
+        }
+        return (int64_t) size + (int64_t) cell_id * (int64_t) n_spec;
+    }
+
     // the graph writes snapshot rows for this ubatch shape (must match find_slot's rule)
     bool spec_rows_active(const llama_ubatch & ubatch) const {
-        const uint32_t eff = (ubatch.zaya_sf_n_verify > 0 && ubatch.n_seqs == 1 && (int32_t) ubatch.n_seq_tokens > ubatch.zaya_sf_n_verify)
-            ? (uint32_t) ubatch.zaya_sf_n_verify : ubatch.n_seq_tokens;
-        return n_spec > 0 && ubatch.n_seqs == 1 && eff >= 2 && eff <= n_spec + 1;
+        if (n_spec == 0 || n_spec_slots == 0) {
+            return false;
+        }
+        const uint32_t n_eff = (ubatch.zaya_sf_n_verify > 0 && ubatch.n_seqs == 1 && (uint32_t) ubatch.zaya_sf_n_verify < ubatch.n_seq_tokens)
+            ? (uint32_t) ubatch.zaya_sf_n_verify
+            : ubatch.n_seq_tokens;
+        if (n_eff < 2 || n_eff > n_spec + 1) {
+            return false;
+        }
+        if (ubatch.n_seqs == 1) {
+            return true;
+        }
+        return multi_seq_ubatch_spec && ubatch.n_seqs <= n_spec_slots;
     }
     // copy pending snapshot redirects into the cell rows (host round trip; rare paths only)
     void spec_materialize();
+    void spec_materialize_cell(uint32_t cell_id);
+
+    // ReplaySSM (arXiv:2610.13778): lightweight per-cell input-buffer ring rollback option.
+    // Enabled via LLAMA_REPLAY_SSM=1 (or set_replay_ssm_enabled(true)); falls back to
+    // VRAM snapshot rows by default.
+    struct replay_ssm_entry {
+        llama_token token = 0;
+        llama_pos   pos   = -1;
+    };
+
+    struct replay_ssm_ring {
+        uint32_t       capacity = 0;
+        uint32_t       head     = 0;
+        uint32_t       count    = 0;
+        llama_pos ckpt_pos = -1;
+        bool           has_ckpt = false;
+        std::vector<replay_ssm_entry> entries;
+
+        void init(uint32_t cap) {
+            capacity = cap;
+            head     = 0;
+            count    = 0;
+            ckpt_pos = -1;
+            has_ckpt = false;
+            entries.assign(cap, replay_ssm_entry{});
+        }
+
+        void clear() {
+            head     = 0;
+            count    = 0;
+            ckpt_pos = -1;
+            has_ckpt = false;
+        }
+
+        void set_checkpoint(llama_pos pos) {
+            head     = 0;
+            count    = 0;
+            ckpt_pos = pos;
+            has_ckpt = true;
+        }
+
+        bool push(llama_token tok, llama_pos pos) {
+            if (capacity == 0) {
+                return false;
+            }
+            if (count == capacity) {
+                head     = (head + 1) % capacity;
+                has_ckpt = false;
+            } else {
+                count++;
+            }
+            const uint32_t idx = (head + count - 1) % capacity;
+            entries[idx] = { tok, pos };
+            return true;
+        }
+
+        uint32_t commit(llama_pos commit_pos) {
+            uint32_t dropped = 0;
+            while (count > 0 && entries[head].pos <= commit_pos) {
+                head = (head + 1) % capacity;
+                count--;
+                dropped++;
+            }
+            ckpt_pos = commit_pos;
+            has_ckpt = true;
+            return dropped;
+        }
+
+        bool rollback(llama_pos keep_pos, std::vector<llama_token> * out_replay_tokens = nullptr) {
+            if (!has_ckpt || keep_pos < ckpt_pos) {
+                return false;
+            }
+            while (count > 0) {
+                const uint32_t last_idx = (head + count - 1) % capacity;
+                if (entries[last_idx].pos > keep_pos) {
+                    count--;
+                } else {
+                    break;
+                }
+            }
+            if (out_replay_tokens) {
+                out_replay_tokens->clear();
+                out_replay_tokens->reserve(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    const auto & e = entries[(head + i) % capacity];
+                    if (e.pos > ckpt_pos && e.pos <= keep_pos) {
+                        out_replay_tokens->push_back(e.token);
+                    }
+                }
+            }
+            return true;
+        }
+
+        llama_pos last_pos() const {
+            if (count == 0) {
+                return has_ckpt ? ckpt_pos : -1;
+            }
+            return entries[(head + count - 1) % capacity].pos;
+        }
+    };
+
+    bool is_replay_ssm_enabled() const { return replay_ssm_enabled; }
+    void set_replay_ssm_enabled(bool enable, uint32_t ring_cap = 64);
+    replay_ssm_ring &       get_replay_ring(uint32_t cell_id)       { return replay_rings.at(cell_id); }
+    const replay_ssm_ring & get_replay_ring(uint32_t cell_id) const { return replay_rings.at(cell_id); }
+    const std::vector<llama_token> & get_last_replay_tokens(uint32_t cell_id) const {
+        return pending_replay_tokens.at(cell_id);
+    }
+    bool has_pending_replay(uint32_t cell_id) const {
+        return cell_id < replay_pending.size() && replay_pending[cell_id];
+    }
+    void clear_pending_replay(uint32_t cell_id) {
+        if (cell_id < replay_pending.size()) {
+            replay_pending[cell_id] = false;
+            pending_replay_tokens[cell_id].clear();
+        }
+    }
 
 private:
     //const llama_model & model;
@@ -140,14 +281,23 @@ private:
 
     const uint32_t n_seq_max = 1;
 
-    const uint32_t n_spec = 0; // snapshot rows after the cell rows (0 = no rollback without re-decode)
+    const uint32_t n_spec = 0; // per-slot snapshot rows after the cell rows (0 = no rollback without re-decode)
+    uint32_t       n_spec_slots = 0; // number of cells that own a VRAM snapshot slab (<= 16 by default)
+    bool           multi_seq_ubatch_spec = false; // true when multi-sequence ubatches write per-cell snapshots
     struct spec_info {
-        bool           valid = false;
-        int32_t        cell  = -1;  // cell the last spec-shaped ubatch was placed in
-        llama_pos pos0  = -1;  // position of its first token
-        uint32_t       n     = 0;   // its token count
+        bool           valid    = false;
+        int32_t        cell     = -1; // cell the last spec-shaped ubatch was placed in
+        int64_t        row_base = -1; // absolute first snapshot row in r_l / s_l
+        llama_pos pos0     = -1; // position of its first token
+        uint32_t       n        = 0;  // its token count
     };
-    spec_info spec;
+    std::vector<spec_info> spec_by_cell;
+
+    // ReplaySSM lightweight per-cell input-buffer rings (opt-in via LLAMA_REPLAY_SSM=1)
+    bool replay_ssm_enabled = false;
+    std::vector<replay_ssm_ring>               replay_rings;
+    std::vector<std::vector<llama_token>> pending_replay_tokens;
+    std::vector<uint8_t>                       replay_pending;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
@@ -198,8 +348,12 @@ public:
     uint32_t get_head() const;
     int32_t  get_rs_z() const;
     uint32_t get_size() const;
-    // speculative snapshot rows after the get_size() cell rows (the r_l / s_l tensors have get_size() + get_n_spec() rows)
+    // total speculative snapshot rows after the get_size() cell rows (r_l / s_l tensors have get_size() + get_n_spec() rows)
     uint32_t get_n_spec() const;
+    uint32_t get_n_spec_per_slot() const;
+    uint32_t get_n_spec_slots() const;
+    int64_t  get_spec_row_base_for_cell(uint32_t cell_id) const;
+    bool     supports_multi_slot_spec() const;
     // whether the graph of ubatch writes the snapshot rows (llama_memory_recurrent::spec_rows_active)
     bool spec_rows_active(const llama_ubatch & ubatch) const;
 

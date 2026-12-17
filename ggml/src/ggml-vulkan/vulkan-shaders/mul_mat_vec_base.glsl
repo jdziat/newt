@@ -54,12 +54,13 @@ uint col_boff[NUM_COLS];
 uint col_doff[NUM_COLS];
 bool col_valid[NUM_COLS];
 bool mmid_skip;
+bool mmid_zero;
 // ids of all tokens in the group, staged once per workgroup (<= 64 entries, host-enforced)
 shared int mmid_ids[64];
 #define BOFF(j) (col_boff[j])
 #define DOFF(j) (col_doff[j])
 #define COL_VALID(j) (col_valid[j])
-#define MMID_SKIP_RETURN if (mmid_skip) { return; }
+#define MMID_SKIP_RETURN if (mmid_skip) { if (mmid_zero && gl_LocalInvocationID.x < num_rows) { data_d[d_offset + first_row + gl_LocalInvocationID.x] = D_TYPE(0.0); } return; }
 #else
 #define BOFF(j) ((j)*p.batch_stride_b)
 #define DOFF(j) ((j)*p.batch_stride_d)
@@ -70,6 +71,7 @@ shared int mmid_ids[64];
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #ifdef MUL_MAT_ID
     mmid_skip = false;
+    mmid_zero = false;
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         col_boff[j] = 0;
         col_doff[j] = 0;
@@ -81,7 +83,14 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
     if (p.group_mode == 0) {
         slot = gl_GlobalInvocationID.y;
         tok = p.expert_i1;
-        expert_id = data_ids[slot + tok * p.nbi1];
+        const int eid_i = data_ids[slot + tok * p.nbi1];
+        if (eid_i < 0) {
+            mmid_skip = true;
+            mmid_zero = true;
+            expert_id = 0u;
+        } else {
+            expert_id = uint(eid_i);
+        }
     } else {
         // stage every token's expert ids in shared memory with one parallel load, then scan locally
         {
@@ -95,42 +104,49 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
         // gl_WorkGroupID is known workgroup-uniform (local_size_y == 1): keeps the id scan on the scalar unit
         tok = gl_WorkGroupID.y / p.nei0;
         slot = gl_WorkGroupID.y % p.nei0;
-        expert_id = mmid_ids[slot + tok * p.nei0];
-
-        bool earlier = false;
-        uint nlater = 0;
-        for (uint t = 0; t < p.expert_i1; ++t) {
-            if (t == tok) {
-                continue;
-            }
-            int found = -1;
-            for (uint s = 0; s < p.nei0; ++s) {
-                if (uint(mmid_ids[s + t * p.nei0]) == expert_id) {
-                    found = int(s);
-                    break;
-                }
-            }
-            if (found < 0) {
-                continue;
-            }
-            if (t < tok) {
-                earlier = true;
-            } else {
-                nlater++;
-                if (nlater < NUM_COLS) {
-                    const uint j = nlater;
-                    col_boff[j] = ((uint(found) % p.ne11) * p.stride_b + t * p.batch_stride_b) - ((slot % p.ne11) * p.stride_b + tok * p.batch_stride_b);
-                    col_doff[j] = (uint(found) * p.stride_d + t * p.batch_stride_d) - (slot * p.stride_d + tok * p.batch_stride_d);
-                    col_valid[j] = true;
-                }
-            }
-        }
-        if (p.group_mode == 1) {
-            // exclusive: only experts selected by exactly one token run here
-            mmid_skip = earlier || nlater != 0;
+        const int eid_i = mmid_ids[slot + tok * p.nei0];
+        if (eid_i < 0) {
+            mmid_skip = true;
+            mmid_zero = (p.group_mode == 1);
+            expert_id = 0u;
         } else {
-            // shared: run once per shared expert, at its first (owner) token
-            mmid_skip = earlier || nlater == 0;
+            expert_id = uint(eid_i);
+
+            bool earlier = false;
+            uint nlater = 0;
+            for (uint t = 0; t < p.expert_i1; ++t) {
+                if (t == tok) {
+                    continue;
+                }
+                int found = -1;
+                for (uint s = 0; s < p.nei0; ++s) {
+                    if (mmid_ids[s + t * p.nei0] == eid_i) {
+                        found = int(s);
+                        break;
+                    }
+                }
+                if (found < 0) {
+                    continue;
+                }
+                if (t < tok) {
+                    earlier = true;
+                } else {
+                    nlater++;
+                    if (nlater < NUM_COLS) {
+                        const uint j = nlater;
+                        col_boff[j] = ((uint(found) % p.ne11) * p.stride_b + t * p.batch_stride_b) - ((slot % p.ne11) * p.stride_b + tok * p.batch_stride_b);
+                        col_doff[j] = (uint(found) * p.stride_d + t * p.batch_stride_d) - (slot * p.stride_d + tok * p.batch_stride_d);
+                        col_valid[j] = true;
+                    }
+                }
+            }
+            if (p.group_mode == 1) {
+                // exclusive: only experts selected by exactly one token run here
+                mmid_skip = earlier || nlater != 0;
+            } else {
+                // shared: run once per shared expert, at its first (owner) token
+                mmid_skip = earlier || nlater == 0;
+            }
         }
     }
 #else

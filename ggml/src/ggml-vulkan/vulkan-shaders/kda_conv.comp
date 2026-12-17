@@ -17,10 +17,12 @@ layout(binding = 4) readonly buffer Wq { float wq[]; };
 layout(binding = 5) readonly buffer Wk { float wk[]; };
 layout(binding = 6) readonly buffer Wv { float wv[]; };
 layout(binding = 7) buffer D0 { float dst[]; };
+layout(binding = 8) buffer StDst { float st_dst[]; };
 
 layout(push_constant) uniform PushConstants {
     uint st_off, xq_off, xk_off, xv_off, wq_off, wk_off, wv_off, d_off; // misalignment in floats
     uint d_conv, d_inner, n_t, n_seqs, n_snap;
+    uint n_streams, st_stride, s_dst_off, s_dst_stride, direct_s;
 };
 
 float xval(uint qkv, uint idx) {
@@ -37,39 +39,85 @@ float wval(uint qkv, uint idx) {
 
 void main() {
     const uint item = gl_GlobalInvocationID.x;
-    if (item >= 3 * d_inner) {
+    if (item >= n_streams * d_inner) {
         return;
     }
     const uint qkv = item / d_inner;
     const uint ch  = item % d_inner;
 
     const uint n_tok = n_t * n_seqs;
-    const uint cs    = (d_conv - 1) * d_inner;
-    const uint n_r   = 3 * cs;
+    const uint hist  = d_conv - 1u;
+    const uint cs    = hist * d_inner;
+    const uint n_r   = n_streams * cs;
     const uint y_base    = d_off;
-    const uint snew_base = d_off + 3 * d_inner * n_tok;
+    const uint snew_base = d_off + n_streams * d_inner * n_tok;
     const uint snap_base = snew_base + n_r * n_seqs;
 
     for (uint s = 0; s < n_seqs; ++s) {
-        const uint sbase = st_off + s * n_r + qkv * cs + ch * (d_conv - 1);
-        const uint obase = qkv * cs + ch * (d_conv - 1);
-        for (uint t = 0; t < n_t; ++t) {
-            float sum = 0.0;
-            for (uint i = 0; i < d_conv; ++i) {
-                const uint j = t + i;
-                const float c = j < d_conv - 1 ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - (d_conv - 1))) * d_inner);
-                sum += wval(qkv, ch * d_conv + i) * c;
+        const uint sbase = st_off + s * st_stride + qkv * cs + ch * hist;
+        const uint obase = qkv * cs + ch * hist;
+        if (d_conv <= 8u) {
+            float wr[8];
+            float win[8];
+            for (uint i = 0u; i < d_conv; ++i) {
+                wr[i] = wval(qkv, ch * d_conv + i);
             }
-            dst[y_base + qkv * d_inner * n_tok + ch + (s * n_t + t) * d_inner] = sum / (1.0 + exp(-sum));
-        }
-        for (uint i = 0; i < d_conv - 1; ++i) {
-            const uint j = n_t + i;
-            dst[snew_base + s * n_r + obase + i] = j < d_conv - 1 ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - (d_conv - 1))) * d_inner);
-        }
-        for (uint t = 0; t < n_snap; ++t) {
-            for (uint i = 0; i < d_conv - 1; ++i) {
-                const uint j = t + 1 + i;
-                dst[snap_base + t * n_r + obase + i] = j < d_conv - 1 ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - (d_conv - 1))) * d_inner);
+            for (uint i = 0u; i < hist; ++i) {
+                win[i] = st[sbase + i];
+            }
+            for (uint t = 0u; t < n_t; ++t) {
+                win[hist] = xval(qkv, ch + (s * n_t + t) * d_inner);
+                float sum = 0.0;
+                for (uint i = 0u; i < d_conv; ++i) {
+                    sum = fma(wr[i], win[i], sum);
+                }
+                dst[y_base + qkv * d_inner * n_tok + ch + (s * n_t + t) * d_inner] = sum / (1.0 + exp(-sum));
+                for (uint i = 0u; i < hist; ++i) {
+                    win[i] = win[i + 1u];
+                }
+                if (t < n_snap) {
+                    for (uint i = 0u; i < hist; ++i) {
+                        dst[snap_base + t * n_r + obase + i] = win[i];
+                    }
+                }
+            }
+            if (direct_s != 0u) {
+                const uint dbase = s_dst_off + s * s_dst_stride + obase;
+                for (uint i = 0u; i < hist; ++i) {
+                    st_dst[dbase + i] = win[i];
+                }
+            } else {
+                for (uint i = 0u; i < hist; ++i) {
+                    dst[snew_base + s * n_r + obase + i] = win[i];
+                }
+            }
+        } else {
+            for (uint t = 0u; t < n_t; ++t) {
+                float sum = 0.0;
+                for (uint i = 0u; i < d_conv; ++i) {
+                    const uint j = t + i;
+                    const float c = j < hist ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - hist)) * d_inner);
+                    sum += wval(qkv, ch * d_conv + i) * c;
+                }
+                dst[y_base + qkv * d_inner * n_tok + ch + (s * n_t + t) * d_inner] = sum / (1.0 + exp(-sum));
+            }
+            if (direct_s != 0u) {
+                const uint dbase = s_dst_off + s * s_dst_stride + obase;
+                for (uint i = 0u; i < hist; ++i) {
+                    const uint j = n_t + i;
+                    st_dst[dbase + i] = j < hist ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - hist)) * d_inner);
+                }
+            } else {
+                for (uint i = 0u; i < hist; ++i) {
+                    const uint j = n_t + i;
+                    dst[snew_base + s * n_r + obase + i] = j < hist ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - hist)) * d_inner);
+                }
+            }
+            for (uint t = 0u; t < n_snap; ++t) {
+                for (uint i = 0u; i < hist; ++i) {
+                    const uint j = t + 1u + i;
+                    dst[snap_base + t * n_r + obase + i] = j < hist ? st[sbase + j] : xval(qkv, ch + (s * n_t + (j - hist)) * d_inner);
+                }
             }
         }
     }

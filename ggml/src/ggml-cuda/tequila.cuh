@@ -47,6 +47,15 @@ void ggml_cuda_op_affine_res_blend(
         const ggml_tensor         * r_scale,
         ggml_tensor               * dst);
 
+// Fused ADD + SCALE: dst = (a + b) * scale + bias
+void ggml_cuda_op_add_scale(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * a,
+        const ggml_tensor         * b,
+        float                       scale,
+        float                       bias,
+        ggml_tensor               * dst);
+
 // Fused ZAYA router down-projection: dst = x @ W^T + bias [+ prev_h * eda_scale]
 void ggml_cuda_op_zaya_router_down(
         ggml_backend_cuda_context & ctx,

@@ -1,0 +1,70 @@
+#version 450
+
+// GPU expert pair grouping for BITCOS prefill (1 workgroup of 256 threads, zero host sync):
+//   offw[0..n_expert]         = expert CSR offsets
+//   offw[n_expert+1..2*n_expert] = scratch cursor
+//   offw[2*n_expert+1]        = invalid_count
+//   pairw[0..n_pairs-1]       = valid packed (tok << 16) | slot
+//   pairw[n_pairs..2*n_pairs-1] = invalid packed (tok << 16) | slot
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer IDS0  { int  idsv[];  };
+layout(binding = 1) buffer          OFF0  { uint offw[];  };
+layout(binding = 2) buffer          PAIR0 { uint pairw[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_used, n_tok, n_expert;
+    uint ids_off, ids_s0, ids_s1;
+};
+
+void main() {
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint n_pairs = n_used * n_tok;
+    const uint cur_off = n_expert + 1u;
+    const uint inv_idx = 2u * n_expert + 1u;
+
+    for (uint e = tid; e <= n_expert; e += 256u) {
+        offw[e] = 0u;
+    }
+    if (tid == 0u) {
+        offw[inv_idx] = 0u;
+    }
+    barrier();
+
+    for (uint p = tid; p < n_pairs; p += 256u) {
+        const uint slot = p % n_used;
+        const uint tok  = p / n_used;
+        const int  e_i  = idsv[ids_off + tok * ids_s1 + slot * ids_s0];
+        if (e_i >= 0 && uint(e_i) < n_expert) {
+            atomicAdd(offw[uint(e_i) + 1u], 1u);
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint e = 0u; e < n_expert; ++e) {
+            const uint cnt = offw[e + 1u];
+            offw[e]           = acc;
+            offw[cur_off + e] = acc;
+            acc += cnt;
+        }
+        offw[n_expert] = acc;
+    }
+    barrier();
+
+    for (uint p = tid; p < n_pairs; p += 256u) {
+        const uint slot   = p % n_used;
+        const uint tok    = p / n_used;
+        const uint packed = (tok << 16) | slot;
+        const int  e_i    = idsv[ids_off + tok * ids_s1 + slot * ids_s0];
+        if (e_i >= 0 && uint(e_i) < n_expert) {
+            const uint pos = atomicAdd(offw[cur_off + uint(e_i)], 1u);
+            pairw[pos] = packed;
+        } else {
+            const uint pos = atomicAdd(offw[inv_idx], 1u);
+            pairw[n_pairs + pos] = packed;
+        }
+    }
+}

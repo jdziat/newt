@@ -2522,11 +2522,14 @@ struct ggml_tensor * ggml_tequila_mul_mat(
 
 // ggml_tequila_mul_mat_id
 
-struct ggml_tensor * ggml_tequila_mul_mat_id(
+struct ggml_tensor * ggml_tequila_mul_mat_id_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * packed,
         struct ggml_tensor  * scales,
         struct ggml_tensor  * bias,
+        struct ggml_tensor  * lb_bias,
+        struct ggml_tensor  * se_ids,
+        struct ggml_tensor  * se_weights,
         struct ggml_tensor  * x,
         struct ggml_tensor  * ids,
         int64_t               d_in) {
@@ -2544,6 +2547,15 @@ struct ggml_tensor * ggml_tequila_mul_mat_id(
         GGML_ASSERT(bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_F16);
         GGML_ASSERT(bias->ne[0] == d_out && bias->ne[1] == n_expert && bias->ne[2] == 1 && bias->ne[3] == 1);
     }
+    if (lb_bias != NULL) {
+        GGML_ASSERT(lb_bias->type == GGML_TYPE_F32 || lb_bias->type == GGML_TYPE_F16);
+        GGML_ASSERT(lb_bias->ne[0] == d_out && lb_bias->ne[1] == n_expert && lb_bias->ne[2] == 1 && lb_bias->ne[3] == 1);
+    }
+    GGML_ASSERT((se_ids == NULL) == (se_weights == NULL));
+    if (se_ids != NULL) {
+        GGML_ASSERT(se_ids->type == GGML_TYPE_I32 && se_ids->ne[0] > 0);
+        GGML_ASSERT(se_weights->ne[0] == d_in && se_weights->ne[1] == d_out && se_weights->ne[2] == se_ids->ne[0] && se_weights->ne[3] == 1);
+    }
 
     const int64_t ne[4] = { d_out, ids->ne[0], x->ne[2], 1 };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
@@ -2553,9 +2565,23 @@ struct ggml_tensor * ggml_tequila_mul_mat_id(
     result->src[2] = x;
     result->src[3] = ids;
     result->src[4] = bias;
+    result->src[5] = lb_bias;
+    result->src[6] = se_ids;
+    result->src[7] = se_weights;
     const int32_t d_in_i32 = (int32_t) d_in;
     memcpy(result->op_params, &d_in_i32, sizeof(d_in_i32));
     return result;
+}
+
+struct ggml_tensor * ggml_tequila_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * bias,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        int64_t               d_in) {
+    return ggml_tequila_mul_mat_id_ext(ctx, packed, scales, bias, NULL, NULL, NULL, x, ids, d_in);
 }
 
 // ggml_bitcos_mul_mat
@@ -7085,7 +7111,8 @@ struct ggml_tensor * ggml_kda_step(
         struct ggml_tensor  * beta,
         float                 eps,
         float                 scale) {
-    GGML_ASSERT(s->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 &&
+    GGML_ASSERT((s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_BF16) &&
+                q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 &&
                 v->type == GGML_TYPE_F32 && gk->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(s) && ggml_is_contiguous(gk) && ggml_is_contiguous(beta));
     GGML_ASSERT(q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float));
@@ -7120,6 +7147,52 @@ struct ggml_tensor * ggml_kda_step(
     return result;
 }
 
+struct ggml_tensor * ggml_kda_step_last_state(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gk,
+        struct ggml_tensor  * beta,
+        float                 eps,
+        float                 scale) {
+    GGML_ASSERT((s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_BF16) &&
+                q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 &&
+                v->type == GGML_TYPE_F32 && gk->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(s) && ggml_is_contiguous(gk) && ggml_is_contiguous(beta));
+    GGML_ASSERT(q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float));
+
+    const int64_t S_v = s->ne[0];
+    const int64_t S_k = s->ne[1];
+    const int64_t H   = s->ne[2];
+    const int64_t B   = s->ne[3];
+    const int64_t T   = q->ne[2];
+
+    GGML_ASSERT(T >= 1);
+    GGML_ASSERT(q->ne[0] == S_k && q->ne[1] > 0 && H % q->ne[1] == 0 && q->ne[2] == T && q->ne[3] == B);
+    GGML_ASSERT(k->ne[0] == S_k && k->ne[1] == q->ne[1] && k->ne[2] == T && k->ne[3] == B);
+    GGML_ASSERT(v->ne[0] == S_v && v->ne[1] == H && v->ne[2] == T && v->ne[3] == B);
+    GGML_ASSERT((gk->ne[0] == S_k || gk->ne[0] == 1) && gk->ne[1] == H && gk->ne[2] == T && gk->ne[3] == B);
+    GGML_ASSERT(beta->ne[0] == H && beta->ne[1] == 1 && beta->ne[2] == T && beta->ne[3] == B);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S_v*H*T*B + S_v*S_k*H*B);
+
+    float params[4] = { eps, scale, 0.0f, 0.0f };
+    ggml_set_op_params(result, params, sizeof(params));
+    ggml_set_op_params_i32(result, 4, 2); // bit 1 = last_state_only
+
+    result->op     = GGML_OP_KDA_STEP;
+    result->src[0] = s;
+    result->src[1] = q;
+    result->src[2] = k;
+    result->src[3] = v;
+    result->src[4] = gk;
+    result->src[5] = beta;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_kda_step_gated(
         struct ggml_context * ctx,
         struct ggml_tensor  * s,
@@ -7137,6 +7210,31 @@ struct ggml_tensor * ggml_kda_step_gated(
     GGML_ASSERT(ggml_nelements(dt) == gk_raw->ne[0]*gk_raw->ne[1] && ggml_nelements(a) == gk_raw->ne[1]);
 
     struct ggml_tensor * result = ggml_kda_step(ctx, s, q, k, v, gk_raw, beta, eps, scale);
+    ggml_set_op_params_f32(result, 2, lower_bound);
+    ggml_set_op_params_f32(result, 3, 1.0f);
+    result->src[6] = dt;
+    result->src[7] = a;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_kda_step_gated_last_state(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gk_raw,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * dt,
+        struct ggml_tensor  * a,
+        float                 eps,
+        float                 scale,
+        float                 lower_bound) {
+    GGML_ASSERT(dt->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && ggml_is_contiguous(dt) && ggml_is_contiguous(a));
+    GGML_ASSERT(ggml_nelements(dt) == gk_raw->ne[0]*gk_raw->ne[1] && ggml_nelements(a) == gk_raw->ne[1]);
+
+    struct ggml_tensor * result = ggml_kda_step_last_state(ctx, s, q, k, v, gk_raw, beta, eps, scale);
     ggml_set_op_params_f32(result, 2, lower_bound);
     ggml_set_op_params_f32(result, 3, 1.0f);
     result->src[6] = dt;
@@ -7177,6 +7275,7 @@ struct ggml_tensor * ggml_kda_conv(
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3*d_inner*n_tok + state->ne[0]*n_seqs + (int64_t) n_snap*state->ne[0]);
 
     ggml_set_op_params_i32(result, 0, n_snap);
+    ggml_set_op_params_i32(result, 1, 0);
 
     result->op     = GGML_OP_KDA_CONV;
     result->src[0] = state;
@@ -7186,6 +7285,43 @@ struct ggml_tensor * ggml_kda_conv(
     result->src[4] = wq;
     result->src[5] = wk;
     result->src[6] = wv;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_kda_conv_1(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w,
+        int                   n_snap) {
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && state->nb[0] == sizeof(float) && state->nb[1] % sizeof(float) == 0);
+    GGML_ASSERT(state->ne[2] == 1 && state->ne[3] == 1);
+
+    const int64_t d_conv  = w->ne[0];
+    const int64_t d_inner = w->ne[1];
+    const int64_t n_seqs  = state->ne[1];
+    const int64_t n_tok   = x->ne[1];
+    GGML_ASSERT(d_conv >= 2);
+    GGML_ASSERT(state->ne[0] == (d_conv - 1)*d_inner);
+    GGML_ASSERT(n_tok % n_seqs == 0);
+    GGML_ASSERT(n_snap >= 0 && (n_snap == 0 || (n_seqs == 1 && n_snap < n_tok)));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == d_inner && x->ne[1] == n_tok);
+    GGML_ASSERT(w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && w->ne[0] == d_conv && w->ne[1] == d_inner);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_inner*n_tok + state->ne[0]*n_seqs + (int64_t) n_snap*state->ne[0]);
+
+    ggml_set_op_params_i32(result, 0, n_snap);
+    ggml_set_op_params_i32(result, 1, 1);
+
+    result->op     = GGML_OP_KDA_CONV;
+    result->src[0] = state;
+    result->src[1] = x;
+    result->src[2] = x;
+    result->src[3] = x;
+    result->src[4] = w;
+    result->src[5] = w;
+    result->src[6] = w;
 
     return result;
 }

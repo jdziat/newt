@@ -95,7 +95,7 @@ int ggml_metal_op_opt_step_adamw    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_opt_step_sgd      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_count_equal       (ggml_metal_op_t ctx, int idx);
 
-// Llama custom inference ops
+// Newt custom inference ops
 int ggml_metal_op_add_scaled        (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_littlebit_unpack  (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_littlebit_mul_mat (ggml_metal_op_t ctx, int idx);

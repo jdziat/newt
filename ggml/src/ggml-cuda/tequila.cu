@@ -5058,6 +5058,7 @@ bool ggml_cuda_op_inkling_dynamic_sconv(
 }
 
 
+
 template <int BLOCK_SIZE>
 static __global__ void k_inkling_relpos_sink_softmax_f32(
         const float   * __restrict__ kq_raw,
@@ -7596,4 +7597,35 @@ bool ggml_cuda_op_inkling_moe_wsum_sconv_bs1(
         res_scale);
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+static __global__ void k_add_scale_f32(
+        const float * __restrict__ a,
+        const float * __restrict__ b,
+        float       * __restrict__ dst,
+        const int64_t              n,
+        const float                scale,
+        const float                bias) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    dst[i] = (a[i] + b[i]) * scale + bias;
+}
+
+void ggml_cuda_op_add_scale(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * a,
+        const ggml_tensor         * b,
+        float                       scale,
+        float                       bias,
+        ggml_tensor               * dst) {
+    const int64_t n = ggml_nelements(dst);
+    if (n <= 0) {
+        return;
+    }
+    k_add_scale_f32<<<(unsigned int) ((n + 255) / 256), 256u, 0, ctx.stream()>>>(
+        (const float *) a->data, (const float *) b->data,
+        (float *) dst->data, n, scale, bias);
+    CUDA_CHECK(cudaGetLastError());
 }

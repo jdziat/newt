@@ -14,7 +14,8 @@ static __global__ void dequantize_tq3_0_tile_to_fp16_kernel(
         const int64_t ne3,
         const size_t  nb1,
         const size_t  nb2,
-        const size_t  nb3) {
+        const size_t  nb3,
+        const bool    use_lloyd_max) {
     const int lane = threadIdx.x; // 0..31 (one full warp per QK_TQ3_0 == 32 block)
     const int64_t nb_per_row   = ne0 / QK_TQ3_0;
     const int64_t total_blocks = nb_per_row * ne1 * ne2 * ne3;
@@ -37,7 +38,15 @@ static __global__ void dequantize_tq3_0_tile_to_fp16_kernel(
         const uint8_t lo  = (x->qs[lane / 4] >> (2 * (lane % 4))) & 0x3;
         const uint8_t hi  = (x->qh[lane / 8] >> (lane % 8)) & 0x1;
         const int     idx = (int) (lo | (hi << 2));
-        float         val = ((float) idx - 3.5f) * d;
+        float         val;
+        if (use_lloyd_max) {
+            constexpr float k_tq3_lloyd[8] = {
+                -2.152f, -1.344f, -0.756f, -0.245f, 0.245f, 0.756f, 1.344f, 2.152f
+            };
+            val = k_tq3_lloyd[idx] * d;
+        } else {
+            val = ((float) idx - 3.5f) * d;
+        }
 
         // PolarQuant: if pad contains non-zero FP16 L2 norm, apply inverse FWHT + denormalize
         ggml_half r_fp16;
@@ -81,7 +90,8 @@ static void dequantize_tq3_0_tensor_to_fp16_cuda(
         (const char *) src->data,
         dst,
         ne0, ne1, ne2, ne3,
-        src->nb[1], src->nb[2], src->nb[3]);
+        src->nb[1], src->nb[2], src->nb[3],
+        ggml_cuda_tq3_lloyd_max_enabled());
     CUDA_CHECK(cudaGetLastError());
 }
 

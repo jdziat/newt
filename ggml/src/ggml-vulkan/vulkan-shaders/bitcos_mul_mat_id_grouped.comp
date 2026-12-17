@@ -1,0 +1,390 @@
+#version 450
+
+// Zero-sync, zero-VRAM-dequant 1-pass BN=16 FP16-LDS grouped multi-token BITCOS MoE prefill shader:
+// Grid: (CEIL_DIV(d_out, 64), n_expert, 1), local_size = (256, 1, 1).
+// - Phase A: 4 threads/row (16 contiguous bitmap bytes/row, 2-shuffle 4-lane prefix sum) decode 64x128
+//   BITCOS weights directly into FP16-packed uint32 LDS (0x3C00 / 0xBC00 / 0x0000, zero float-to-half ops).
+// - Phase B: Coalesced load of mt<=16 token activations (128 floats/tok) into bank-conflict-free vec4 LDS
+//   (1 single weight decode pass covers ALL mt<=16 — eliminating the 2x weight re-read on pp512!).
+// - Phase C: 4-row outer-product LDS matmul with adaptive split-K across 16-lane sub-warps:
+//     * mt > 8 (pp512): 4 rows x 2 tokens x split-K=2 (32 FMAs per 6 LDS loads, 100% threads active!)
+//     * mt <= 8 (pp128): 4 rows x 1 token x split-K=2..4 (100% threads active down to mt=4!)
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+#define BM 64u
+#define BN 16u
+#define BK 128u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0)  readonly buffer BM0      { uint  bmw[];    };
+layout(binding = 1)  readonly buffer SG0      { uint  sgw[];    };
+layout(binding = 2)  readonly buffer OFF0     { int   offw[];   };
+layout(binding = 3)  readonly buffer SC0      { uint  scw[];    };
+layout(binding = 4)  readonly buffer X0       { float xv[];     };
+layout(binding = 5)  readonly buffer MOEOFF0  { uint  moffw[];  };
+layout(binding = 6)  readonly buffer B0       { uint  bw[];     };
+layout(binding = 7)  readonly buffer RP0      { int   rpw[];    };
+layout(binding = 8)  readonly buffer CI0      { int   ciw[];    };
+layout(binding = 9)  readonly buffer CV0      { uint  cvw[];    };
+layout(binding = 10) buffer          D0       { float dv[];     };
+layout(binding = 11) readonly buffer MOEPAIR0 { uint  mpairw[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint d_out, d_in, bm_row_bytes, flags;
+    uint n_used, n_x, n_expert, n_pairs;
+    uint bm_off, bm_nb1, bm_nb2;
+    uint sg_off, sg_words;
+    uint off_off;
+    uint sc_off, sc_nb1;
+    uint b_off, b_nb1;
+    uint x_off, x_nb1, x_nb2;
+    uint ids_off, ids_s0, ids_s1;
+    uint rp_off, ci_off, cv_off;
+    uint d_off;
+};
+
+shared uint sh_W[BM][66]; // 64 rows x 66 packed half2s (16,896 B, bank-conflict-free stride)
+shared vec4 sh_X[BN][33]; // 16 toks x 33 vec4s         ( 8,448 B, bank-conflict-free stride)
+shared uint sh_xbase[BN];
+shared uint sh_dbase[BN];
+
+uint byte_at_bm(const uint byte_pos) {
+    return (bmw[byte_pos >> 2] >> (8u * (byte_pos & 3u))) & 0xFFu;
+}
+
+float read_scale(const uint byte_pos, const uint is_f16) {
+    if (is_f16 != 0u) {
+        const vec2 p = unpackHalf2x16(scw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(scw[byte_pos >> 2]);
+}
+
+float read_bias(const uint byte_pos, const uint is_f16) {
+    if (is_f16 != 0u) {
+        const vec2 p = unpackHalf2x16(bw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(bw[byte_pos >> 2]);
+}
+
+float read_csr_val(const uint p_idx, const uint is_f16) {
+    if (is_f16 != 0u) {
+        const uint byte_pos = cv_off + p_idx * 2u;
+        const vec2 p = unpackHalf2x16(cvw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(cvw[(cv_off >> 2) + p_idx]);
+}
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint e     = gl_WorkGroupID.y;
+    const uint r_blk = gl_WorkGroupID.x * BM;
+
+    if (e == 0u) {
+        const uint n_inv = moffw[2u * n_expert + 1u];
+        if (n_inv > 0u && tid < BM) {
+            const uint r = r_blk + tid;
+            if (r < d_out) {
+                for (uint i = 0u; i < n_inv; ++i) {
+                    const uint packed = mpairw[n_pairs + i];
+                    const uint tok    = packed >> 16;
+                    const uint slot   = packed & 0xFFFFu;
+                    dv[d_off + (tok * n_used + slot) * d_out + r] = 0.0;
+                }
+            }
+        }
+    }
+
+    const uint p_start = moffw[e];
+    const uint p_end   = moffw[e + 1u];
+    if (p_start >= p_end || r_blk >= d_out) {
+        return;
+    }
+
+    const uint per_row_scale = (flags >> 1) & 1u;
+    const uint scale_f16     = (flags >> 2) & 1u;
+    const uint has_bias      = (flags >> 3) & 1u;
+    const uint bias_f16      = (flags >> 4) & 1u;
+    const uint has_csr       = (flags >> 5) & 1u;
+    const uint csr_f16       = (flags >> 6) & 1u;
+    const uint sc_elem       = (scale_f16 != 0u) ? 2u : 4u;
+    const uint b_elem        = (bias_f16 != 0u) ? 2u : 4u;
+
+    // 4 threads per row for decode (deq_row = 0..63, lane4 = 0..3 => 32 weights/thread, 128 weights/row)
+    const uint deq_row  = tid >> 2;
+    const uint lane4    = tid & 3u;
+    const uint r_deq    = r_blk + deq_row;
+    const uint last4_id = gl_SubgroupInvocationID | 3u;
+    uint  s0_init = 0u;
+    bool  r_act   = false;
+    uint  bm_r    = 0u;
+    bool  bm_al   = false;
+    if (r_deq < d_out) {
+        const uint ridx = e * d_out + r_deq;
+        s0_init = uint(offw[off_off + ridx]);
+        r_act   = (s0_init < uint(offw[off_off + ridx + 1u]));
+        bm_r    = bm_off + e * bm_nb2 + r_deq * bm_nb1;
+        bm_al   = ((bm_r & 3u) == 0u);
+    }
+
+    const uint w_dst_off = lane4 * 16u;
+
+    // Phase C thread layout: 16 row groups (4 rows each) x 16 lanes/row-group
+    const uint rm     = tid >> 4;  // 0..15 -> rows rm*4 + 0..3
+    const uint lane16 = tid & 15u; // 0..15 within aligned 16-lane sub-warp
+    const uint r0_loc = rm * 4u;
+
+    for (uint base = p_start; base < p_end; base += BN) {
+        const uint mt = min(BN, p_end - base);
+        if (tid < BN) {
+            if (tid < mt) {
+                const uint packed = mpairw[base + tid];
+                const uint tok    = packed >> 16;
+                const uint slot   = packed & 0xFFFFu;
+                sh_xbase[tid] = x_off + tok * x_nb2 + (slot % n_x) * x_nb1;
+                sh_dbase[tid] = d_off + (tok * n_used + slot) * d_out;
+            } else {
+                sh_xbase[tid] = 0u;
+                sh_dbase[tid] = 0u;
+            }
+        }
+        barrier();
+
+        // Adaptive split-K across the 16-lane sub-warp:
+        //   mt > 8 : 2-col outer-product, split-K=2 (c0=lane8*2, c1=c0+1, kh=lane16>>3)
+        //   mt <= 8: 1-col, split-K=2 (mt>4) or split-K=4 (mt>2) or split-K=8 (mt>1) or split-K=16 (mt==1)
+        const bool two_col = (mt > 8u);
+        const uint split_k = two_col ? 2u
+                           : ((mt <= 1u) ? 16u : ((mt <= 2u) ? 8u : ((mt <= 4u) ? 4u : 2u)));
+        const uint n_slots = 16u / split_k;
+        const uint slot_i  = lane16 & (n_slots - 1u);
+        const uint kp      = lane16 / n_slots;
+        const uint c0      = two_col ? (slot_i * 2u) : slot_i;
+        const uint c1      = c0 + 1u;
+        const bool has_c0  = (c0 < mt);
+        const bool has_c1  = two_col && (c1 < mt);
+
+        float acc00 = 0.0, acc01 = 0.0;
+        float acc10 = 0.0, acc11 = 0.0;
+        float acc20 = 0.0, acc21 = 0.0;
+        float acc30 = 0.0, acc31 = 0.0;
+
+        uint nz_cur = s0_init;
+
+        for (uint kb = 0u; kb < d_in; kb += BK) {
+            // Phase A: 4 threads/row decode 64x128 BITCOS tile into FP16-packed sh_W[64][66]
+            const uint w_idx = (kb >> 5) + lane4;
+            const uint col0  = w_idx << 5;
+            const uint b0    = w_idx << 2;
+            uint mask = 0u;
+            if (r_act && col0 < d_in) {
+                if (bm_al && b0 + 4u <= bm_row_bytes) {
+                    mask = bmw[(bm_r >> 2) + w_idx];
+                } else {
+                    const uint rem_b = min(4u, bm_row_bytes - b0);
+                    for (uint i = 0u; i < rem_b; ++i) {
+                        mask |= byte_at_bm(bm_r + b0 + i) << (i << 3);
+                    }
+                }
+                const uint rem_bits = d_in - col0;
+                if (rem_bits < 32u) {
+                    mask &= (1u << rem_bits) - 1u;
+                }
+            }
+            const uint cnt = uint(bitCount(mask));
+            uint incl = cnt;
+            uint t_sh;
+            t_sh = subgroupShuffleUp(incl, 1u); if (lane4 >= 1u) incl += t_sh;
+            t_sh = subgroupShuffleUp(incl, 2u); if (lane4 >= 2u) incl += t_sh;
+            const uint excl   = incl - cnt;
+            const uint row_nz = subgroupShuffle(incl, last4_id);
+            const uint nz_pos = nz_cur + excl;
+            nz_cur += row_nz;
+
+            if (mask == 0u) {
+                [[unroll]] for (uint g = 0u; g < 16u; ++g) {
+                    sh_W[deq_row][w_dst_off + g] = 0u;
+                }
+            } else {
+                const uint sb0   = sg_off + (nz_pos >> 3);
+                const uint sw0   = sb0 >> 2;
+                const uint sbit0 = ((sb0 & 3u) << 3) + (nz_pos & 7u);
+                const uint lo    = (sw0 < sg_words) ? sgw[sw0] : 0u;
+                const uint hi    = (sw0 + 1u < sg_words) ? sgw[sw0 + 1u] : 0u;
+                uint sw = (sbit0 == 0u) ? lo : ((lo >> sbit0) | (hi << (32u - sbit0)));
+
+                [[unroll]] for (uint g = 0u; g < 16u; ++g) {
+                    const uint m0 = mask & 1u;
+                    const uint h0 = (m0 != 0u) ? (((sw & 1u) != 0u) ? 0x3C00u : 0xBC00u) : 0u;
+                    sw >>= m0; mask >>= 1u;
+                    const uint m1 = mask & 1u;
+                    const uint h1 = (m1 != 0u) ? (((sw & 1u) != 0u) ? 0x3C00u : 0xBC00u) : 0u;
+                    sw >>= m1; mask >>= 1u;
+                    sh_W[deq_row][w_dst_off + g] = h0 | (h1 << 16);
+                }
+            }
+
+            // Phase B: coalesced load of mt x 128 activation tile into sh_X[16][33]
+            const uint total_x4 = mt * 32u;
+            for (uint idx = tid; idx < total_x4; idx += 256u) {
+                const uint ti  = idx >> 5;
+                const uint k4  = idx & 31u;
+                const uint col = kb + (k4 << 2);
+                const uint xb  = sh_xbase[ti];
+                vec4 v = vec4(0.0);
+                if (col + 4u <= d_in) {
+                    v = vec4(xv[xb + col], xv[xb + col + 1u], xv[xb + col + 2u], xv[xb + col + 3u]);
+                } else {
+                    if (col + 0u < d_in) v.x = xv[xb + col + 0u];
+                    if (col + 1u < d_in) v.y = xv[xb + col + 1u];
+                    if (col + 2u < d_in) v.z = xv[xb + col + 2u];
+                }
+                sh_X[ti][k4] = v;
+            }
+            barrier();
+
+            // Phase C: 4-row outer-product LDS matmul (2-col when mt>8, 1-col with split-K when mt<=8)
+            if (has_c0) {
+                if (two_col) {
+                    const uint c1_s = has_c1 ? c1 : c0;
+                    for (uint k4 = kp; k4 < 32u; k4 += 2u) {
+                        const vec4 vx0 = sh_X[c0][k4];
+                        const vec4 vx1 = has_c1 ? sh_X[c1_s][k4] : vec4(0.0);
+                        const uint k2  = k4 * 2u;
+
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 1u]);
+                            acc00 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc00))));
+                            acc01 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc01))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 1u]);
+                            acc10 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc10))));
+                            acc11 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc11))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 1u]);
+                            acc20 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc20))));
+                            acc21 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc21))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 1u]);
+                            acc30 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc30))));
+                            acc31 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc31))));
+                        }
+                    }
+                } else {
+                    for (uint k4 = kp; k4 < 32u; k4 += split_k) {
+                        const vec4 vx0 = sh_X[c0][k4];
+                        const uint k2  = k4 * 2u;
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 1u]);
+                            acc00 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc00))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 1u]);
+                            acc10 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc10))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 1u]);
+                            acc20 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc20))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 1u]);
+                            acc30 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc30))));
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+
+        // Workgroup-uniform split-K reduction across the 16-lane sub-warp
+        if (split_k >= 2u) {
+            acc00 += subgroupShuffleXor(acc00, 8u);
+            acc10 += subgroupShuffleXor(acc10, 8u);
+            acc20 += subgroupShuffleXor(acc20, 8u);
+            acc30 += subgroupShuffleXor(acc30, 8u);
+            if (two_col) {
+                acc01 += subgroupShuffleXor(acc01, 8u);
+                acc11 += subgroupShuffleXor(acc11, 8u);
+                acc21 += subgroupShuffleXor(acc21, 8u);
+                acc31 += subgroupShuffleXor(acc31, 8u);
+            }
+        }
+        if (split_k >= 4u) {
+            acc00 += subgroupShuffleXor(acc00, 4u);
+            acc10 += subgroupShuffleXor(acc10, 4u);
+            acc20 += subgroupShuffleXor(acc20, 4u);
+            acc30 += subgroupShuffleXor(acc30, 4u);
+        }
+        if (split_k >= 8u) {
+            acc00 += subgroupShuffleXor(acc00, 2u);
+            acc10 += subgroupShuffleXor(acc10, 2u);
+            acc20 += subgroupShuffleXor(acc20, 2u);
+            acc30 += subgroupShuffleXor(acc30, 2u);
+        }
+        if (split_k >= 16u) {
+            acc00 += subgroupShuffleXor(acc00, 1u);
+            acc10 += subgroupShuffleXor(acc10, 1u);
+            acc20 += subgroupShuffleXor(acc20, 1u);
+            acc30 += subgroupShuffleXor(acc30, 1u);
+        }
+
+        // Epilogue: per-row scale + bias + inline SpQR CSR + scatter to dst
+        if (kp == 0u && has_c0) {
+            const uint xb0 = sh_xbase[c0];
+            const uint xb1 = has_c1 ? sh_xbase[c1] : 0u;
+            const uint db0 = sh_dbase[c0];
+            const uint db1 = has_c1 ? sh_dbase[c1] : 0u;
+
+            float a0[4] = float[4](acc00, acc10, acc20, acc30);
+            float a1[4] = float[4](acc01, acc11, acc21, acc31);
+
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const uint rk = r_blk + r0_loc + i;
+                if (rk >= d_out) {
+                    continue;
+                }
+                const uint  sc_idx = (per_row_scale != 0u) ? rk : 0u;
+                const float sc     = read_scale(sc_off + e * sc_nb1 + sc_idx * sc_elem, scale_f16);
+                const float bv     = (has_bias != 0u) ? read_bias(b_off + e * b_nb1 + rk * b_elem, bias_f16) : 0.0;
+                float v0 = fma(sc, a0[i], bv);
+                float v1 = has_c1 ? fma(sc, a1[i], bv) : 0.0;
+                if (has_csr != 0u) {
+                    const uint ridx = e * d_out + rk;
+                    const int  p0   = rpw[rp_off + ridx];
+                    const int  p1   = rpw[rp_off + ridx + 1u];
+                    for (int p = p0; p < p1; ++p) {
+                        const uint  col = uint(ciw[ci_off + uint(p)]);
+                        const float wv  = read_csr_val(uint(p), csr_f16);
+                        v0 = fma(wv, xv[xb0 + col], v0);
+                        if (has_c1) {
+                            v1 = fma(wv, xv[xb1 + col], v1);
+                        }
+                    }
+                }
+                dv[db0 + rk] = v0;
+                if (has_c1) {
+                    dv[db1 + rk] = v1;
+                }
+            }
+        }
+        barrier();
+    }
+}

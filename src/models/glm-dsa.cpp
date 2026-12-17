@@ -150,6 +150,13 @@ static bool glm_kda_fused_enabled() {
     return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
 }
 
+// multi-token prefill KDA recurrence as one register-resident GGML_OP_KDA_STEP (last_state_only) node instead of the ~60-node chunking graph
+// (default on for n_seq_tokens <= 512; LLAMA_GLM_KDA_PREFILL_FUSED=0 restores llm_kda_chunking)
+static bool glm_kda_prefill_fused_enabled() {
+    const char * v = getenv("LLAMA_GLM_KDA_PREFILL_FUSED");
+    return v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+}
+
 static int g_glm_kda_gate_fused = -1; // see glm_set_kda_gate_fused
 void glm_set_kda_gate_fused(int mode) { g_glm_kda_gate_fused = mode; }
 static bool glm_kda_gate_fused_enabled() {
@@ -315,14 +322,22 @@ ggml_tensor * build_glm_moe(const glm_graph_ctx & g, int il, ggml_tensor * u, gl
 // one decode token through the fused op; same results as llm_kda_autoregressive(.., l2_eps_in_sum = true).
 // q,k,v [S,H,1,B] (any strides, nb[0] = 4), gk [S,H,1,B], beta_raw [H,1,1,B], state [S,S,H,B]; returns {o [S,1,H,B] (as the graph path), new state}
 static std::pair<ggml_tensor *, ggml_tensor *> glm_kda_step(ggml_context * ctx0, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
-        ggml_tensor * gk, ggml_tensor * beta_raw, ggml_tensor * state, ggml_tensor * gate_dt = nullptr, ggml_tensor * gate_a = nullptr) {
-    const int64_t S = q->ne[0], H = q->ne[1], B = q->ne[3];
+        ggml_tensor * gk, ggml_tensor * beta_raw, ggml_tensor * state, ggml_tensor * gate_dt = nullptr, ggml_tensor * gate_a = nullptr,
+        bool last_state_only = false) {
+    const int64_t S = q->ne[0], H = q->ne[1], T = q->ne[2], B = q->ne[3];
     // gate_dt / gate_a given: gk is the raw f_b projection and the op applies lower_bound * sigmoid(-(a * (gk + dt))) itself
-    ggml_tensor * r = gate_dt ? ggml_kda_step_gated(ctx0, state, q, k, v, gk, beta_raw, gate_dt, gate_a, GLM_KDA_QK_L2_EPS, 1.0f / sqrtf((float) v->ne[0]), GLM_KDA_GATE_LOWER_BOUND)
-                              : ggml_kda_step(ctx0, state, q, k, v, gk, beta_raw, GLM_KDA_QK_L2_EPS, 1.0f / sqrtf((float) v->ne[0]));
-    ggml_tensor * o = ggml_view_4d(ctx0, r, v->ne[0], 1, H, B, v->ne[0]*sizeof(float), v->ne[0]*sizeof(float), v->ne[0]*H*sizeof(float), 0);
-    ggml_tensor * ns = ggml_view_4d(ctx0, r, v->ne[0], S, H, B, v->ne[0]*sizeof(float), v->ne[0]*S*sizeof(float), v->ne[0]*S*H*sizeof(float),
-                                    v->ne[0]*H*B*sizeof(float));
+    ggml_tensor * r;
+    if (last_state_only) {
+        r = gate_dt ? ggml_kda_step_gated_last_state(ctx0, state, q, k, v, gk, beta_raw, gate_dt, gate_a, GLM_KDA_QK_L2_EPS, 1.0f / sqrtf((float) v->ne[0]), GLM_KDA_GATE_LOWER_BOUND)
+                    : ggml_kda_step_last_state(ctx0, state, q, k, v, gk, beta_raw, GLM_KDA_QK_L2_EPS, 1.0f / sqrtf((float) v->ne[0]));
+    } else {
+        r = gate_dt ? ggml_kda_step_gated(ctx0, state, q, k, v, gk, beta_raw, gate_dt, gate_a, GLM_KDA_QK_L2_EPS, 1.0f / sqrtf((float) v->ne[0]), GLM_KDA_GATE_LOWER_BOUND)
+                    : ggml_kda_step(ctx0, state, q, k, v, gk, beta_raw, GLM_KDA_QK_L2_EPS, 1.0f / sqrtf((float) v->ne[0]));
+    }
+    const size_t fs = sizeof(float);
+    ggml_tensor * o  = ggml_view_4d(ctx0, r, v->ne[0], H, T, B, v->ne[0]*fs, v->ne[0]*H*fs, v->ne[0]*H*T*fs, 0);
+    ggml_tensor * ns = ggml_view_4d(ctx0, r, v->ne[0], S, H, B, v->ne[0]*fs, v->ne[0]*S*fs, v->ne[0]*S*H*fs,
+                                    (size_t) v->ne[0]*H*T*B*fs);
     return { o, ns };
 }
 
@@ -455,9 +470,11 @@ ggml_tensor * build_glm_kda_layer(const glm_graph_ctx & g, int il, ggml_tensor *
     const bool fused = glm_kda_fused_enabled() && q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
         q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) && ggml_is_contiguous(state) &&
         ggml_is_contiguous(gk) && ggml_is_contiguous(beta) && state->ne[0] == v->ne[0] && state->ne[1] == q->ne[0];
-    // the step op (T = 1, or the token loop of the speculative path) applies the gate itself; the chunked prefill recurrence and the
-    // non-fused fallback need the finished log-decay
-    const bool op_gate = gate_fold && fused && (spec || n_seq_tokens == 1);
+    // the step op (T = 1, speculative token loop, or fused register-resident prefill for T <= 512) applies the gate itself;
+    // the chunked prefill recurrence and the non-fused fallback need the finished log-decay
+    const bool prefill_kda_fused = fused && !spec && n_seq_tokens > 1 && n_seq_tokens <= 512 && glm_kda_prefill_fused_enabled() &&
+        !st->dbg && glm_layer_dev(g, il) != nullptr && ggml_backend_dev_type(glm_layer_dev(g, il)) != GGML_BACKEND_DEVICE_TYPE_CPU;
+    const bool op_gate = gate_fold && fused && (spec || n_seq_tokens == 1 || prefill_kda_fused);
     if (gate_fold && !op_gate) {
         gk = ggml_reshape_4d(ctx0, gate_chain(gate_x), head_dim, n_head, n_seq_tokens, n_seqs);
     }
@@ -487,6 +504,8 @@ ggml_tensor * build_glm_kda_layer(const glm_graph_ctx & g, int il, ggml_tensor *
     } else if (n_seq_tokens == 1) {
         r = fused ? glm_kda_step(ctx0, q, k, v, gk, beta, state, gdt, ga)
                   : llm_kda_autoregressive(ctx0, cb, GLM_KDA_QK_L2_EPS, q, k, v, gk, beta, state, il, true, elide);
+    } else if (prefill_kda_fused) {
+        r = glm_kda_step(ctx0, q, k, v, gk, beta, state, gdt, ga, /*last_state_only=*/true);
     } else {
         ggml_tensor * causal = ggml_tri(ctx0, ggml_fill_inplace(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, GLM_KDA_CHUNK_SIZE, GLM_KDA_CHUNK_SIZE), 1.0f), GGML_TRI_TYPE_LOWER);
         ggml_tensor * ident  = ggml_diag(ctx0, ggml_fill_inplace(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, GLM_KDA_CHUNK_SIZE), 1.0f));
@@ -726,8 +745,19 @@ static ggml_tensor * glm_indexer_f32(const glm_graph_ctx & g, int il, ggml_tenso
         // masked_fill(~visible, finfo.min)
         scores = ggml_add(ctx0, ggml_mul(ctx0, scores, vis), sh.vis_off);
 
-        // top (n_topk / P) pools, best first (full descending argsort + view)
-        ggml_tensor * sel = ggml_argsort_top_k(ctx0, scores, (int) sel_k);                           // [sel_k, T] I32
+        // top (n_topk / P) pools: prefer GGML_OP_TOP_K when supported by the layer's device (avoids >1024 ARGSORT
+        // CPU fallbacks on ROCm/HIP at n_ctx > 4096 and CUB DeviceSegmentedSort scratch/sync on CUDA); fall back
+        // to ggml_argsort_top_k when the device does not support large-K GGML_OP_TOP_K (e.g. Vulkan).
+        ggml_tensor * sel = nullptr;
+        if (ggml_backend_dev_t dev = glm_layer_dev(g, il); dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            ggml_tensor * cand = ggml_top_k(ctx0, scores, (int) sel_k);
+            if (ggml_backend_dev_supports_op(dev, cand)) {
+                sel = cand;
+            }
+        }
+        if (!sel) {
+            sel = ggml_argsort_top_k(ctx0, scores, (int) sel_k);                                      // [sel_k, T] I32
+        }
         ggml_tensor * sel_valid = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, vis, 1, n_pool, T), sel); // [1, sel_k, T]
 
         // expand each pool to its P raw token ids; invalid pools become -1. Ids are exact in F32 (< 2^24).
@@ -1551,7 +1581,9 @@ llm_build_glm_dsa::llm_build_glm_dsa(const llama_model & model, const llm_graph_
     // the state tensors have get_size() cell rows + get_n_spec() speculative snapshot rows; a rolled-back cell gathers its state
     // from a snapshot row through s_copy (llama_memory_recurrent::seq_rm), so the gather sees all rows
     const uint32_t rs_rows   = mctx_cur->get_size() + mctx_cur->get_n_spec();
-    const int64_t  spec_row0 = mctx_cur->spec_rows_active(ubatch) ? (int64_t) mctx_cur->get_size() : -1;
+    const int64_t  spec_row0 = mctx_cur->spec_rows_active(ubatch)
+        ? mctx_cur->get_spec_row_base_for_cell(mctx_cur->get_head())
+        : -1;
     const glm_kda_state_fn kda_state = [&](int il, glm_kda_state & st) {
         st.conv_states_all = mctx_cur->get_r_l(il);
         st.conv_state_in   = build_rs(st.conv_states_all, inp_rs->s_copy_main, inp_rs->s_copy_extra, hparams.n_embd_r(), n_seqs,

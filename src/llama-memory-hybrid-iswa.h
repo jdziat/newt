@@ -77,6 +77,7 @@ public:
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
     bool supports_checkpoint_rollback() const override { return true; }
+    bool supports_multi_slot_spec()     const override { return mem_recr && mem_recr->supports_multi_slot_spec(); }
 
     //
     // llama_memory_hybrid_iswa specific API

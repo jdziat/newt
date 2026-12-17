@@ -1,0 +1,38 @@
+#version 450
+
+// Fused Qwen4 hyper-connection gated stream reduction (build_hc_mix tail):
+//   dst[e, t] = sum_{c=0..hc-1} (xn[e, c, t] * sigmoid(g[e, c, t])) * w[c, t]
+// Replaces SIGMOID -> MUL -> RESHAPE -> DSV4_MOE_WSUM (3 dispatches -> 1, zero intermediate DRAM writes).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer XN0 { float xnv[]; };
+layout(binding = 1) readonly buffer GL0 { float glv[]; };
+layout(binding = 2) readonly buffer W0  { float wv[];  };
+layout(binding = 3) buffer          D0  { float dv[];  };
+
+layout(push_constant) uniform PushConstants {
+    uint n_embd, hc, nt;
+    uint xn_off, gate_off, w_off, d_off; // misalignment in floats
+};
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= n_embd * nt) {
+        return;
+    }
+    const uint t = gid / n_embd;
+    const uint e = gid - t * n_embd;
+    const uint base = t * n_embd * hc + e;
+    const uint wb   = w_off + t * hc;
+
+    const float g0 = 1.0 / (1.0 + exp(-glv[gate_off + base]));
+    precise float acc = (xnv[xn_off + base] * g0) * wv[wb];
+    for (uint c = 1u; c < hc; ++c) {
+        const uint idx = base + c * n_embd;
+        const float gc = 1.0 / (1.0 + exp(-glv[gate_off + idx]));
+        precise float term = (xnv[xn_off + idx] * gc) * wv[wb + c];
+        acc = acc + term;
+    }
+    dv[d_off + gid] = acc;
+}

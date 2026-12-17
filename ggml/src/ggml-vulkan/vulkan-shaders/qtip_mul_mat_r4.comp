@@ -1,0 +1,266 @@
+#version 450
+
+// Wave32/64 Coalesced Register-Reused Bit-Parallel QTIP4B (GGML_OP_QTIP_MUL_MAT and GGML_OP_QTIP_MUL_MAT_ID)
+// Specialized fast path for R == 4, L in [1..12], d_in % 8 == 0, group_size % 8 == 0,
+// and 4-byte aligned packed_bits rows.
+//
+// Workgroup layout: (32 contiguous word lanes, 4 row-groups) = 128 threads (2 wave64s on RDNA3.5).
+// Each thread computes RPT = 4 output rows simultaneously (16 rows/WG):
+// - Zero sh_x LDS array: 2 vec4 activation loads reused across all 4 rows in registers.
+// - 4 KB sh_cb in LDS for L <= 10 (fits 16 WGs/CU), loaded once per 16 rows.
+// - 4-wide burst LDS codebook reads (s0..s3 computed upfront -> 4 ds_read_b32 in flight -> dot(x, c))
+//   to hide LDS latency on RDNA3.5.
+// - Barrier-free 32-lane row reduction via subgroupShuffleXor.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+#define WG_X 32
+#define WG_Y 4
+#define RPT  4
+#define ROWS_PER_WG (WG_Y * RPT)
+#define WG   (WG_X * WG_Y)
+#define SH_CB_MAX 1024
+
+layout(local_size_x = WG_X, local_size_y = WG_Y, local_size_z = 1) in;
+
+layout(binding = 0)  readonly buffer P0   { uint  pw[];   }; // packed_bits U32 words (4-byte aligned rows)
+layout(binding = 1)  readonly buffer S0   { uint  sw[];   }; // scales F16 pairs
+layout(binding = 2)  readonly buffer I0   { uint  iw[];   }; // init_states I16 pairs
+layout(binding = 3)  readonly buffer CB0  { float cbv[];  }; // codebook F32 [1 << L]
+layout(binding = 4)  readonly buffer X0   { float xv[];   }; // activations F32
+layout(binding = 4)  readonly buffer X0V4 { vec4  xv4[];  }; // activations vec4 view (when x_base % 4 == 0)
+layout(binding = 5)  readonly buffer IDS0 { int   idsv[]; }; // expert ids I32 [n_used, n_tok]
+layout(binding = 6)  readonly buffer B0   { uint  bw[];   }; // optional bias F32 or F16
+layout(binding = 7)  readonly buffer RP0  { int   rpw[];  }; // optional CSR row_ptr I32
+layout(binding = 8)  readonly buffer CI0  { int   ciw[];  }; // optional CSR col_idx I32
+layout(binding = 9)  readonly buffer CV0  { uint  cvw[];  }; // optional CSR val F16 or F32
+layout(binding = 10) buffer          D0   { float dv[];   }; // output F32
+
+layout(push_constant) uniform PushConstants {
+    uint d_out, d_in, group_size, lrf;
+    uint n_used, n_x, n_expert, c0;
+    uint p_off, p_nb1, p_nb2;     // bytes
+    uint s_off, s_nb1, s_nb2;     // bytes
+    uint i_off, i_nb1, i_nb2;     // bytes
+    uint cb_off;                  // floats
+    uint x_off, x_nb1, x_nb2;     // floats
+    uint ids_off, ids_s0, ids_s1; // ints
+    uint b_off, b_nb1;            // bytes
+    uint rp_off, ci_off, cv_off;  // ints, ints, bytes
+    uint d_off;                   // floats
+};
+
+shared float sh_cb[SH_CB_MAX];
+
+float f16_at_s(const uint byte_pos) {
+    const vec2 p = unpackHalf2x16(sw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+uint u16_at_i(const uint byte_pos) {
+    const uint w = iw[byte_pos >> 2];
+    return ((byte_pos & 2u) != 0u) ? (w >> 16) : (w & 0xFFFFu);
+}
+
+float read_bias(const uint byte_pos, const uint bias_f16) {
+    if (bias_f16 != 0u) {
+        const vec2 p = unpackHalf2x16(bw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(bw[byte_pos >> 2]);
+}
+
+float read_csr_val(const uint p_idx, const uint csr_f16) {
+    if (csr_f16 != 0u) {
+        const uint byte_pos = cv_off + p_idx * 2u;
+        const vec2 p = unpackHalf2x16(cvw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(cvw[(cv_off >> 2) + p_idx]);
+}
+
+uint state_from_prev_word_r4(const uint w_prev, const uint state_mask) {
+    const uint hi = w_prev >> 20u;
+    const uint st = (((hi      ) & 0xFu) << 8u)
+                  | (((hi >> 4u) & 0xFu) << 4u)
+                  | (((hi >> 8u) & 0xFu));
+    return st & state_mask;
+}
+
+float decode_word_shcb(const uint w, uint st, const uint state_mask, const vec4 x0, const vec4 x1) {
+    uint s0, s1, s2, s3;
+    s0 = ((st << 4u) | ((w       ) & 0xFu)) & state_mask;
+    s1 = ((s0 << 4u) | ((w >>  4u) & 0xFu)) & state_mask;
+    s2 = ((s1 << 4u) | ((w >>  8u) & 0xFu)) & state_mask;
+    s3 = ((s2 << 4u) | ((w >> 12u) & 0xFu)) & state_mask;
+    const vec4 c0 = vec4(sh_cb[s0], sh_cb[s1], sh_cb[s2], sh_cb[s3]);
+
+    s0 = ((s3 << 4u) | ((w >> 16u) & 0xFu)) & state_mask;
+    s1 = ((s0 << 4u) | ((w >> 20u) & 0xFu)) & state_mask;
+    s2 = ((s1 << 4u) | ((w >> 24u) & 0xFu)) & state_mask;
+    s3 = ((s2 << 4u) | ((w >> 28u) & 0xFu)) & state_mask;
+    const vec4 c1 = vec4(sh_cb[s0], sh_cb[s1], sh_cb[s2], sh_cb[s3]);
+
+    return dot(x0, c0) + dot(x1, c1);
+}
+
+float decode_word_gcb(const uint w, uint st, const uint state_mask, const vec4 x0, const vec4 x1) {
+    uint s0, s1, s2, s3;
+    s0 = ((st << 4u) | ((w       ) & 0xFu)) & state_mask;
+    s1 = ((s0 << 4u) | ((w >>  4u) & 0xFu)) & state_mask;
+    s2 = ((s1 << 4u) | ((w >>  8u) & 0xFu)) & state_mask;
+    s3 = ((s2 << 4u) | ((w >> 12u) & 0xFu)) & state_mask;
+    const vec4 c0 = vec4(cbv[cb_off + s0], cbv[cb_off + s1], cbv[cb_off + s2], cbv[cb_off + s3]);
+
+    s0 = ((s3 << 4u) | ((w >> 16u) & 0xFu)) & state_mask;
+    s1 = ((s0 << 4u) | ((w >> 20u) & 0xFu)) & state_mask;
+    s2 = ((s1 << 4u) | ((w >> 24u) & 0xFu)) & state_mask;
+    s3 = ((s2 << 4u) | ((w >> 28u) & 0xFu)) & state_mask;
+    const vec4 c1 = vec4(cbv[cb_off + s0], cbv[cb_off + s1], cbv[cb_off + s2], cbv[cb_off + s3]);
+
+    return dot(x0, c0) + dot(x1, c1);
+}
+
+void main() {
+    const uint lx   = gl_LocalInvocationID.x;
+    const uint ry   = gl_LocalInvocationID.y;
+    const uint tid  = ry * WG_X + lx;
+    const uint tile = gl_WorkGroupID.x;
+    const uint gc   = c0 + gl_WorkGroupID.y;
+
+    const uint L        = lrf & 0xFu;
+    const uint is_id    = (lrf >> 8) & 1u;
+    const uint has_bias = (lrf >> 9) & 1u;
+    const uint has_csr  = (lrf >> 10) & 1u;
+    const uint csr_f16  = (lrf >> 11) & 1u;
+    const uint bias_f16 = (lrf >> 12) & 1u;
+
+    const uint tok  = gc / n_used;
+    const uint slot = gc % n_used;
+    const uint r0   = tile * ROWS_PER_WG + ry;
+
+    uint e = 0u;
+    if (is_id != 0u) {
+        const int e_i = idsv[ids_off + tok * ids_s1 + slot * ids_s0];
+        if (e_i < 0 || uint(e_i) >= n_expert) {
+            if (lx == 0u) {
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out) {
+                        dv[d_off + gc * d_out + r] = 0.0;
+                    }
+                }
+            }
+            return;
+        }
+        e = uint(e_i);
+    }
+
+    const uint x_base    = x_off + ((is_id != 0u) ? (tok * x_nb2 + (slot % n_x) * x_nb1) : (tok * x_nb1));
+    const bool x_vec4    = (x_base & 3u) == 0u;
+    const uint cb_size   = 1u << L;
+    const bool use_sh_cb = (L <= 10u);
+
+    if (use_sh_cb) {
+        for (uint j = tid; j < cb_size; j += WG) {
+            sh_cb[j] = cbv[cb_off + j];
+        }
+        barrier();
+    }
+
+    const uint n_words       = d_in >> 3;
+    const uint words_per_grp = group_size >> 3;
+    const uint state_mask    = cb_size - 1u;
+    const uint n_iters       = (n_words + WG_X - 1u) >> 5;
+
+    const uint p_e_word = (p_off + e * p_nb2) >> 2;
+    const uint s_e_byte = s_off + e * s_nb2;
+    const uint i_e_byte = i_off + e * i_nb2;
+    const uint p_nb1_w  = p_nb1 >> 2;
+
+    float acc[RPT];
+    [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+        acc[m] = 0.0;
+    }
+
+    for (uint it = 0u; it < n_iters; ++it) {
+        const uint wi = it * WG_X + lx;
+        const bool w_valid = wi < n_words;
+
+        vec4 x0 = vec4(0.0), x1 = vec4(0.0);
+        if (w_valid) {
+            if (x_vec4) {
+                const uint v4_base = (x_base >> 2) + (wi << 1);
+                x0 = xv4[v4_base + 0u];
+                x1 = xv4[v4_base + 1u];
+            } else {
+                const uint k0 = x_base + (wi << 3);
+                x0 = vec4(xv[k0 + 0u], xv[k0 + 1u], xv[k0 + 2u], xv[k0 + 3u]);
+                x1 = vec4(xv[k0 + 4u], xv[k0 + 5u], xv[k0 + 6u], xv[k0 + 7u]);
+            }
+        }
+
+        const uint g          = wi / words_per_grp;
+        const uint pos_in_grp = wi - g * words_per_grp;
+        const uint g_byte     = g * 2u;
+
+        // Pre-issue all 4 row word loads together to overlap global memory latency
+        uint w_arr[RPT];
+        [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+            const uint r = r0 + m * WG_Y;
+            w_arr[m] = (r < d_out && w_valid) ? pw[p_e_word + r * p_nb1_w + wi] : 0u;
+        }
+
+        [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+            const uint r = r0 + m * WG_Y;
+            const uint w_shuf = subgroupShuffleUp(w_arr[m], 1u);
+            if (r < d_out && w_valid) {
+                uint st;
+                if (pos_in_grp == 0u) {
+                    st = u16_at_i(i_e_byte + r * i_nb1 + g_byte) & state_mask;
+                } else {
+                    const uint w_prev = (lx == 0u) ? pw[p_e_word + r * p_nb1_w + wi - 1u] : w_shuf;
+                    st = state_from_prev_word_r4(w_prev, state_mask);
+                }
+                const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
+                const float gsum = use_sh_cb
+                    ? decode_word_shcb(w_arr[m], st, state_mask, x0, x1)
+                    : decode_word_gcb (w_arr[m], st, state_mask, x0, x1);
+                acc[m] = fma(sc, gsum, acc[m]);
+            }
+        }
+    }
+
+    [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+        acc[m] += subgroupShuffleXor(acc[m], 16u);
+        acc[m] += subgroupShuffleXor(acc[m], 8u);
+        acc[m] += subgroupShuffleXor(acc[m], 4u);
+        acc[m] += subgroupShuffleXor(acc[m], 2u);
+        acc[m] += subgroupShuffleXor(acc[m], 1u);
+    }
+
+    if (lx == 0u) {
+        [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+            const uint r = r0 + m * WG_Y;
+            if (r < d_out) {
+                float total = acc[m];
+                if (has_bias != 0u) {
+                    const uint b_elem = (bias_f16 != 0u) ? 2u : 4u;
+                    total += read_bias(b_off + e * b_nb1 + r * b_elem, bias_f16);
+                }
+                if (has_csr != 0u) {
+                    const uint gr = e * d_out + r;
+                    const int p0 = rpw[rp_off + gr];
+                    const int p1 = rpw[rp_off + gr + 1u];
+                    for (int p = p0; p < p1; ++p) {
+                        total = fma(read_csr_val(uint(p), csr_f16), xv[x_base + uint(ciw[ci_off + uint(p)])], total);
+                    }
+                }
+                dv[d_off + gc * d_out + r] = total;
+            }
+        }
+    }
+}

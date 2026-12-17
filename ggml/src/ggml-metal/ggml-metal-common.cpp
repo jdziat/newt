@@ -217,7 +217,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             }
         }
 
-        // keep track of the sources of the fused nodes as well
+        // keep track of the sources and destinations of all fused nodes (including multi-output fusions)
         for (const auto * fused : node.fused) {
             for (int i = 0; i < GGML_MAX_SRC; i++) {
                 if (fused->src[i]) {
@@ -228,7 +228,15 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             }
         }
 
-        return ggml_mem_ranges_add_dst(mrs, node.dst());
+        if (!ggml_mem_ranges_add_dst(mrs, node.node)) {
+            return false;
+        }
+        for (const auto * fused : node.fused) {
+            if (!ggml_mem_ranges_add_dst(mrs, fused)) {
+                return false;
+            }
+        }
+        return true;
     };
 
     // helper to check if a node can run concurrently with the existing set of nodes
@@ -251,7 +259,15 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             }
         }
 
-        return ggml_mem_ranges_check_dst(mrs, node.dst());
+        if (!ggml_mem_ranges_check_dst(mrs, node.node)) {
+            return false;
+        }
+        for (const auto * fused : node.fused) {
+            if (!ggml_mem_ranges_check_dst(mrs, fused)) {
+                return false;
+            }
+        }
+        return true;
     };
 
     // perform reorders only across these types of ops
@@ -371,6 +387,67 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
     std::vector<node_info> nodes;
     nodes.reserve(gf->n_nodes);
 
+    // helper: skip empty ops starting from index k, returning next non-empty index or n
+    const auto next_non_empty = [&](int k) {
+        while (k < n && (ggml_op_is_empty(gf->nodes[k]->op) || ggml_is_empty(gf->nodes[k]))) {
+            ++k;
+        }
+        return k;
+    };
+
+    // helper: scan a QTIP / BITCOS block (op + optional CSR+ADD + optional [CONT+]GET_ROWS+ADD + optional 7-op SE bypass)
+    // returning the exclusive end index in gf->nodes (at least i0 + 1).
+    const auto scan_moe_ulb_block = [&](int i0) {
+        int cur = i0 + 1;
+        // Optional SPARSE_CSR_MUL_MAT_ID + ADD
+        {
+            int k0 = next_non_empty(cur);
+            if (k0 < n && gf->nodes[k0]->op == GGML_OP_SPARSE_CSR_MUL_MAT_ID) {
+                int k1 = next_non_empty(k0 + 1);
+                if (k1 < n && gf->nodes[k1]->op == GGML_OP_ADD) {
+                    cur = k1 + 1;
+                }
+            }
+        }
+        // Optional [CONT +] GET_ROWS + ADD (lb.bias)
+        {
+            int k0 = next_non_empty(cur);
+            if (k0 < n && gf->nodes[k0]->op == GGML_OP_CONT) {
+                int k1 = next_non_empty(k0 + 1);
+                int k2 = (k1 < n) ? next_non_empty(k1 + 1) : n;
+                if (k1 < n && k2 < n && gf->nodes[k1]->op == GGML_OP_GET_ROWS && gf->nodes[k2]->op == GGML_OP_ADD) {
+                    cur = k2 + 1;
+                }
+            } else if (k0 < n && gf->nodes[k0]->op == GGML_OP_GET_ROWS) {
+                int k1 = next_non_empty(k0 + 1);
+                if (k1 < n && gf->nodes[k1]->op == GGML_OP_ADD) {
+                    cur = k1 + 1;
+                }
+            }
+        }
+        // Optional 7-op Super-Expert bypass: SE_ROUTE + MUL_MAT_ID + SE_ROUTE + MUL + SCALE + MUL + ADD
+        {
+            static const ggml_op se7[7] = {
+                GGML_OP_SUPER_EXPERT_ROUTE, GGML_OP_MUL_MAT_ID, GGML_OP_SUPER_EXPERT_ROUTE,
+                GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL, GGML_OP_ADD,
+            };
+            int k = cur;
+            bool ok = true;
+            for (int p = 0; p < 7; ++p) {
+                k = next_non_empty(k);
+                if (k >= n || gf->nodes[k]->op != se7[p]) {
+                    ok = false;
+                    break;
+                }
+                ++k;
+            }
+            if (ok) {
+                cur = k;
+            }
+        }
+        return cur;
+    };
+
     // fuse nodes:
     // we don't want to make reorders that break fusing, so we first pack all fusable tensors
     //   and perform the reorder over the fused nodes. after the reorder is done, we unfuse
@@ -380,11 +457,445 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
             /*.fused =*/ {},
         };
 
+        // Pack custom multi-op Metal fusion patterns so reordering never splits them apart:
+        // 1. ZAYA Norm + 4x Q/K/V_cur/V_del (RMS_NORM + MUL + 4x MUL_MAT)
+        // 2. ZAYA Router MLP + TopK1 + Skip-Mask (19 non-empty ops starting at RMS_NORM with +9=SOFT_MAX, +11=ARGSORT)
+        // 3. GDN output (RMS_NORM + MUL + UNARY(SIGMOID) + MUL)
+        bool custom_packed = false;
+        if (node.op() == GGML_OP_RMS_NORM) {
+            int ne_idx[20];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 19; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            // ZAYA Router MLP (19 non-empty ops)
+            if (ne_cnt == 19 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[9]]->op == GGML_OP_SOFT_MAX &&
+                gf->nodes[ne_idx[11]]->op == GGML_OP_ARGSORT &&
+                gf->nodes[ne_idx[18]]->op == GGML_OP_CPY) {
+                for (int k = i + 1; k <= ne_idx[18]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[18];
+                custom_packed = true;
+            }
+            // ZAYA Norm + 4x QKV (6 non-empty ops)
+            if (!custom_packed && ne_cnt >= 6 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_MUL_MAT &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_MUL_MAT &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_MUL_MAT &&
+                gf->nodes[ne_idx[5]]->op == GGML_OP_MUL_MAT) {
+                for (int k = i + 1; k <= ne_idx[5]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[5];
+                custom_packed = true;
+            }
+            // GDN output (RMS_NORM + MUL + UNARY + MUL)
+            if (!custom_packed && ne_cnt >= 4 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_UNARY &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_MUL) {
+                for (int k = i + 1; k <= ne_idx[3]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[3];
+                custom_packed = true;
+            }
+        } else if (node.op() == GGML_OP_CPY &&
+                   node.node->src[0] && node.node->src[0]->type == GGML_TYPE_F16 &&
+                   node.node->type == GGML_TYPE_F32 && node.node->src[0]->ne[0] == 2) {
+            // ZAYA CCA DW+Grp Conv1d (10 or 13 non-empty ops starting at CPY)
+            int ne_idx[14];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 13; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            if (ne_cnt >= 10 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_CONT &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[5]]->op == GGML_OP_ADD) {
+                int end_k = -1;
+                if (gf->nodes[ne_idx[6]]->op == GGML_OP_MUL_MAT &&
+                    gf->nodes[ne_idx[7]]->op == GGML_OP_MUL_MAT &&
+                    gf->nodes[ne_idx[8]]->op == GGML_OP_ADD &&
+                    gf->nodes[ne_idx[9]]->op == GGML_OP_ADD) {
+                    end_k = ne_idx[9];
+                } else if (ne_cnt == 13 &&
+                    gf->nodes[ne_idx[6]]->op == GGML_OP_CONT &&
+                    gf->nodes[ne_idx[7]]->op == GGML_OP_MUL_MAT &&
+                    gf->nodes[ne_idx[8]]->op == GGML_OP_CONT &&
+                    gf->nodes[ne_idx[9]]->op == GGML_OP_MUL_MAT &&
+                    gf->nodes[ne_idx[10]]->op == GGML_OP_ADD &&
+                    gf->nodes[ne_idx[11]]->op == GGML_OP_CONT &&
+                    gf->nodes[ne_idx[12]]->op == GGML_OP_ADD) {
+                    end_k = ne_idx[12];
+                }
+                if (end_k > i) {
+                    for (int k = i + 1; k <= end_k; ++k) {
+                        node.add_fused(gf->nodes[k]);
+                    }
+                    i = end_k;
+                    custom_packed = true;
+                }
+            }
+        } else if (node.op() == GGML_OP_ADD) {
+            // 1. ZAYA CCA QK Norm:
+            //    ADD -> SCALE -> ADD -> RMS_NORM -> [ROPE ->] CONT -> MEAN -> ADD -> RMS_NORM -> MUL
+            //    (or prefill: ADD -> SCALE -> CONT -> MEAN -> ADD -> ADD -> RMS_NORM -> RMS_NORM -> MUL)
+            // 2. ZAYA Post-MLP ResScale (5 non-empty ops):
+            //    ADD -> MUL -> ADD -> MUL -> ADD
+            int ne_idx[12];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 10; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            int end_k = -1;
+            if (ne_cnt >= 9 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_SCALE &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_RMS_NORM) {
+                if (ne_cnt >= 10 &&
+                    gf->nodes[ne_idx[4]]->op == GGML_OP_ROPE &&
+                    gf->nodes[ne_idx[5]]->op == GGML_OP_CONT &&
+                    gf->nodes[ne_idx[6]]->op == GGML_OP_MEAN &&
+                    gf->nodes[ne_idx[7]]->op == GGML_OP_ADD &&
+                    gf->nodes[ne_idx[8]]->op == GGML_OP_RMS_NORM &&
+                    gf->nodes[ne_idx[9]]->op == GGML_OP_MUL) {
+                    end_k = ne_idx[9];
+                } else if (gf->nodes[ne_idx[4]]->op == GGML_OP_CONT &&
+                           gf->nodes[ne_idx[5]]->op == GGML_OP_MEAN &&
+                           gf->nodes[ne_idx[6]]->op == GGML_OP_ADD &&
+                           gf->nodes[ne_idx[7]]->op == GGML_OP_RMS_NORM &&
+                           gf->nodes[ne_idx[8]]->op == GGML_OP_MUL) {
+                    end_k = ne_idx[8];
+                }
+            } else if (ne_cnt >= 9 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_SCALE &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_CONT &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_MEAN &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[5]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[6]]->op == GGML_OP_RMS_NORM &&
+                gf->nodes[ne_idx[7]]->op == GGML_OP_RMS_NORM &&
+                gf->nodes[ne_idx[8]]->op == GGML_OP_MUL) {
+                end_k = ne_idx[8];
+            } else if (ne_cnt >= 5 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_ADD) {
+                end_k = ne_idx[4];
+            }
+            if (end_k > i) {
+                for (int k = i + 1; k <= end_k; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = end_k;
+                custom_packed = true;
+            }
+        } else if (node.op() == GGML_OP_QTIP_MUL_MAT_ID || node.op() == GGML_OP_BITCOS_MUL_MAT_ID) {
+            // Pack QTIP/BITCOS + CSR/bias/SE bypass, and if paired with second block + GLU (or Inkling2 9-op softcap), pack whole Gate+Up!
+            const ggml_op ulb_op = node.op();
+            int end1 = scan_moe_ulb_block(i);
+            int next_b = next_non_empty(end1);
+            int final_end = end1;
+            if (next_b < n && gf->nodes[next_b]->op == ulb_op) {
+                int end2 = scan_moe_ulb_block(next_b);
+                int k_act = next_non_empty(end2);
+                if (k_act < n && gf->nodes[k_act]->op == GGML_OP_GLU) {
+                    final_end = k_act + 1;
+                } else if (ulb_op == GGML_OP_BITCOS_MUL_MAT_ID && k_act < n) {
+                    // Inkling2 9-op swiglu_softcap: SCALE, UNARY(TANH), SCALE, UNARY(SIGMOID), MUL, SCALE, UNARY(TANH), SCALE, MUL
+                    static const ggml_op sc9[9] = {
+                        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+                        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL,
+                    };
+                    int ks = k_act;
+                    bool sc_ok = true;
+                    for (int p = 0; p < 9; ++p) {
+                        ks = next_non_empty(ks);
+                        if (ks >= n || gf->nodes[ks]->op != sc9[p]) {
+                            sc_ok = false;
+                            break;
+                        }
+                        ++ks;
+                    }
+                    if (sc_ok) {
+                        final_end = ks;
+                    }
+                }
+            }
+            if (final_end > i + 1) {
+                for (int k = i + 1; k < final_end; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = final_end - 1;
+                custom_packed = true;
+            }
+        } else if (node.op() == GGML_OP_REPEAT) {
+            // Pack Qwen4Exp gated residual write: REPEAT + SCALE + UNARY(SIGMOID) + SCALE + MUL + ADD (6 non-empty ops)
+            int ne_idx[7];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 6; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            if (ne_cnt == 6 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_SCALE &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_UNARY &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_SCALE &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[5]]->op == GGML_OP_ADD) {
+                for (int k = i + 1; k <= ne_idx[5]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[5];
+                custom_packed = true;
+            }
+        } else if (node.op() == GGML_OP_MUL_MAT) {
+            // Pack:
+            //  - ZAYA wo_res: MUL_MAT + [ADD] + MUL + ADD + MUL + ADD (5 or 6 non-empty ops)
+            //  - Qwen4 hc_down_silu_inject: MUL_MAT + SCALE + UNARY/MUL_MAT [+ MUL_MAT/UNARY] (3 or 4 non-empty ops)
+            //  - Qwen4 hc_up_gate_mean: MUL_MAT + UNARY(SIGMOID) + MUL + DSV4_MOE_WSUM (4 non-empty ops)
+            //  - Metal 4 NAX epilogue: MUL_MAT + GLU
+            int ne_idx[7];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 6; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            if (ne_cnt >= 6 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[5]]->op == GGML_OP_ADD) {
+                for (int k = i + 1; k <= ne_idx[5]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[5];
+                custom_packed = true;
+            } else if (ne_cnt >= 5 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_ADD) {
+                for (int k = i + 1; k <= ne_idx[4]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[4];
+                custom_packed = true;
+            } else if (ne_cnt >= 4 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_SCALE &&
+                ((gf->nodes[ne_idx[2]]->op == GGML_OP_UNARY && gf->nodes[ne_idx[3]]->op == GGML_OP_MUL_MAT) ||
+                 (gf->nodes[ne_idx[2]]->op == GGML_OP_MUL_MAT && gf->nodes[ne_idx[3]]->op == GGML_OP_UNARY))) {
+                for (int k = i + 1; k <= ne_idx[3]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[3];
+                custom_packed = true;
+            } else if (ne_cnt >= 3 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_SCALE &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_UNARY) {
+                for (int k = i + 1; k <= ne_idx[2]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[2];
+                custom_packed = true;
+            } else if (ne_cnt >= 4 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_UNARY &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_DSV4_MOE_WSUM) {
+                for (int k = i + 1; k <= ne_idx[3]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[3];
+                custom_packed = true;
+            } else if (ne_cnt >= 2 && gf->nodes[ne_idx[1]]->op == GGML_OP_GLU) {
+                for (int k = i + 1; k <= ne_idx[1]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[1];
+                custom_packed = true;
+            } else if (ne_cnt >= 3 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_MUL_MAT &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_GLU) {
+                // Pack dense FFN Gate + Up + SwiGLU (Qwen4 shared expert, etc.)
+                for (int k = i + 1; k <= ne_idx[2]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[2];
+                custom_packed = true;
+            } else if (ne_cnt >= 4 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_ADD) {
+                // Pack ZAYA Router Down + Bias + EDA skip (4 ops)
+                for (int k = i + 1; k <= ne_idx[3]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[3];
+                custom_packed = true;
+            }
+        } else if (node.op() == GGML_OP_UNARY && ggml_get_unary_op(node.node) == GGML_UNARY_OP_SIGMOID) {
+            // Pack Sigmoid + [Bias] + Argsort + GetRows + SumRows + Clamp + Div + [Scale] (Inkling2 / DeepSeek MoE router)
+            int ne_idx[9];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 8; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            const int off = (ne_cnt >= 2 && gf->nodes[ne_idx[1]]->op == GGML_OP_ADD) ? 1 : 0;
+            if (ne_cnt >= 6 + off &&
+                gf->nodes[ne_idx[1 + off]]->op == GGML_OP_ARGSORT &&
+                gf->nodes[ne_idx[2 + off]]->op == GGML_OP_GET_ROWS &&
+                gf->nodes[ne_idx[3 + off]]->op == GGML_OP_SUM_ROWS &&
+                gf->nodes[ne_idx[4 + off]]->op == GGML_OP_CLAMP &&
+                gf->nodes[ne_idx[5 + off]]->op == GGML_OP_DIV) {
+                int end_k = ne_idx[5 + off];
+                if (ne_cnt >= 7 + off && gf->nodes[ne_idx[6 + off]]->op == GGML_OP_SCALE) {
+                    end_k = ne_idx[6 + off];
+                }
+                for (int k = i + 1; k <= end_k; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = end_k;
+                custom_packed = true;
+            } else if (ne_cnt >= 2 && gf->nodes[ne_idx[1]]->op == GGML_OP_MUL) {
+                // Pack SIGMOID + MUL (gated attention output)
+                for (int k = i + 1; k <= ne_idx[1]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[1];
+                custom_packed = true;
+            }
+        } else if (node.op() == GGML_OP_RMS_NORM) {
+            // Pack Inkling2 BlockAttnRes (6-op): RMS_NORM + CONCAT + MUL_MAT + SCALE + SOFT_MAX + DSV4_MOE_WSUM
+            int ne_idx[7];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 6; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            if (ne_cnt == 6 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_CONCAT &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_MUL_MAT &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_SCALE &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_SOFT_MAX &&
+                gf->nodes[ne_idx[5]]->op == GGML_OP_DSV4_MOE_WSUM) {
+                for (int k = i + 1; k <= ne_idx[5]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[5];
+                custom_packed = true;
+            }
+        } else if (node.op() == GGML_OP_CONCAT) {
+            // Pack Inkling2 BlockAttnRes (5-op) and Static ShortConv (4-5 ops)
+            int ne_idx[6];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 5; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            if (ne_cnt == 5 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_MUL_MAT &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_SCALE &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_SOFT_MAX &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_DSV4_MOE_WSUM) {
+                for (int k = i + 1; k <= ne_idx[4]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[4];
+                custom_packed = true;
+            } else if (ne_cnt >= 4 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_CPY &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_SSM_CONV &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_ADD) {
+                int end_k = ne_idx[3];
+                if (ne_cnt >= 5 && gf->nodes[ne_idx[4]]->op == GGML_OP_SCALE) {
+                    end_k = ne_idx[4];
+                }
+                for (int k = i + 1; k <= end_k; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = end_k;
+                custom_packed = true;
+            }
+        } else if (node.op() == GGML_OP_KDA_STEP || node.op() == GGML_OP_KDA_CONV) {
+            // Pack KDA_STEP / KDA_CONV + CPY(st_final -> cache) for zero-copy in-place state update
+            int k_next = next_non_empty(i + 1);
+            if (k_next < n && gf->nodes[k_next]->op == GGML_OP_CPY) {
+                for (int k = i + 1; k <= k_next; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = k_next;
+                custom_packed = true;
+            }
+        } else if (node.op() == GGML_OP_MUL) {
+            // Pack ZAYA post-MLP expert weight MUL + 5-op ZayaResidualScaling (6 ops)
+            int ne_idx[7];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 6; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            if (ne_cnt == 6 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[3]]->op == GGML_OP_ADD &&
+                gf->nodes[ne_idx[4]]->op == GGML_OP_MUL &&
+                gf->nodes[ne_idx[5]]->op == GGML_OP_ADD) {
+                for (int k = i + 1; k <= ne_idx[5]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[5];
+                custom_packed = true;
+            }
+        }
+
+        // Pack Qwen4 GDN softplus gate: ADD + UNARY(SOFTPLUS) + MUL (3 non-empty ops)
+        if (!custom_packed && node.op() == GGML_OP_ADD) {
+            int ne_idx[4];
+            int ne_cnt = 0;
+            for (int k = i; k < n && ne_cnt < 3; ++k) {
+                if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                    ne_idx[ne_cnt++] = k;
+                }
+            }
+            if (ne_cnt == 3 &&
+                gf->nodes[ne_idx[1]]->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(gf->nodes[ne_idx[1]]) == GGML_UNARY_OP_SOFTPLUS &&
+                gf->nodes[ne_idx[2]]->op == GGML_OP_MUL) {
+                for (int k = i + 1; k <= ne_idx[2]; ++k) {
+                    node.add_fused(gf->nodes[k]);
+                }
+                i = ne_idx[2];
+                custom_packed = true;
+            }
+        }
+
         // fuse only ops that start with these operations
         // can be expanded when needed
-        if (node.op() == GGML_OP_ADD ||
+        if (!custom_packed && (node.op() == GGML_OP_ADD ||
             node.op() == GGML_OP_NORM ||
-            node.op() == GGML_OP_RMS_NORM) {
+            node.op() == GGML_OP_RMS_NORM)) {
             ops[0] = node.op();
 
             int f = i + 1;
@@ -415,7 +926,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
                 // the .dst() becomes the last fused tensor
                 node.add_fused(gf->nodes[i]);
             }
-        } else if (node.op() == GGML_OP_MUL_MAT && i + 1 < n && gf->nodes[i + 1]->op == GGML_OP_ADD) {
+        } else if (!custom_packed && node.op() == GGML_OP_MUL_MAT && i + 1 < n && gf->nodes[i + 1]->op == GGML_OP_ADD) {
             ops[0] = GGML_OP_MUL_MAT;
             ops[1] = GGML_OP_ADD;
             if (ggml_can_fuse(gf, i, ops, 2)) {

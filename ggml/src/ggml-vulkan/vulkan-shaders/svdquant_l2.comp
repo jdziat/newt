@@ -1,0 +1,95 @@
+#version 450
+
+// SVDQuant Stage-1 Low-Rank Projection: Z[pair * rank + r] = dot(x[pair], L2[e, r, :])
+// Supports both 2D dense (is_id == 0) and 3D MoE expert-routed (is_id == 1) layouts.
+// Handles invalid/out-of-range expert IDs (e < 0 || e >= n_expert) by writing 0.0.
+//
+// Dispatch grid: (rank, chunk, 1) where gc = c0 + gl_WorkGroupID.y, r = gl_WorkGroupID.x.
+// Workgroup layout: 128 threads = 4 x 32-lane reduction groups (Wave32 & Wave64 safe).
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define WG 128
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X0   { float xv[];   }; // activations F32
+layout(binding = 0) readonly buffer X0V4 { vec4  xv4[];  }; // activations vec4 view
+layout(binding = 1) readonly buffer L20  { uint  l2w[];  }; // L2 F16 [d_in, rank(, n_expert)]
+layout(binding = 2) readonly buffer IDS0 { int   idsv[]; }; // expert ids I32 [n_used, n_tok]
+layout(binding = 3) buffer          Z0   { float zv[];   }; // output Z F32 [rank, n_pairs]
+
+layout(push_constant) uniform PushConstants {
+    uint d_in, rank, n_used, n_x, n_expert, c0, is_id;
+    uint x_off, x_nb1, x_nb2;     // floats
+    uint l2_off, l2_nb1, l2_nb2;  // bytes
+    uint ids_off, ids_s0, ids_s1; // ints
+    uint z_off;                   // floats
+};
+
+shared float sh_red[4];
+
+void main() {
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint lane32 = tid & 31u;
+    const uint grp    = tid >> 5u;
+    const uint r      = gl_WorkGroupID.x;
+    const uint gc     = c0 + gl_WorkGroupID.y;
+
+    const uint tok  = gc / n_used;
+    const uint slot = gc % n_used;
+
+    uint e = 0u;
+    if (is_id != 0u) {
+        const int e_i = idsv[ids_off + tok * ids_s1 + slot * ids_s0];
+        if (e_i < 0 || uint(e_i) >= n_expert) {
+            if (tid == 0u) {
+                zv[z_off + gc * rank + r] = 0.0;
+            }
+            return;
+        }
+        e = uint(e_i);
+    }
+
+    const uint x_base      = x_off + ((is_id != 0u) ? (tok * x_nb2 + (slot % n_x) * x_nb1) : (tok * x_nb1));
+    const uint l2_row_byte = l2_off + e * l2_nb2 + r * l2_nb1;
+
+    float sum = 0.0;
+    if (((d_in & 3u) == 0u) && ((x_base & 3u) == 0u) && ((l2_row_byte & 3u) == 0u)) {
+        const uint n_quads = d_in >> 2;
+        const uint x_v4    = x_base >> 2;
+        const uint l2_w    = l2_row_byte >> 2;
+        for (uint q = tid; q < n_quads; q += WG) {
+            const vec4 xq = xv4[x_v4 + q];
+            const vec2 w0 = unpackHalf2x16(l2w[l2_w + (q << 1)]);
+            const vec2 w1 = unpackHalf2x16(l2w[l2_w + (q << 1) + 1u]);
+            sum = fma(xq.x, w0.x, sum);
+            sum = fma(xq.y, w0.y, sum);
+            sum = fma(xq.z, w1.x, sum);
+            sum = fma(xq.w, w1.y, sum);
+        }
+    } else {
+        for (uint k = tid; k < d_in; k += WG) {
+            const uint bp = l2_row_byte + k * 2u;
+            const vec2 p  = unpackHalf2x16(l2w[bp >> 2]);
+            const float w = ((bp & 2u) != 0u) ? p.y : p.x;
+            sum = fma(xv[x_base + k], w, sum);
+        }
+    }
+
+    sum += subgroupShuffleXor(sum, 16u);
+    sum += subgroupShuffleXor(sum, 8u);
+    sum += subgroupShuffleXor(sum, 4u);
+    sum += subgroupShuffleXor(sum, 2u);
+    sum += subgroupShuffleXor(sum, 1u);
+
+    if (lane32 == 0u) {
+        sh_red[grp] = sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        zv[z_off + gc * rank + r] = (sh_red[0] + sh_red[1]) + (sh_red[2] + sh_red[3]);
+    }
+}

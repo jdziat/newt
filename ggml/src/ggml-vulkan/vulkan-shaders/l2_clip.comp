@@ -1,0 +1,58 @@
+#version 450
+
+// Fused L2Clip along dim 0 (Inkling2 Q/K/rel):
+//   SQR -> SUM_ROWS -> SQRT -> SCALE(scale, bias) -> CLAMP(cmin, cmax) -> DIV(x, denom)
+//   y[row, i] = x[row, i] / clamp(sqrt(sum_j x[row, j]^2) * scale + bias, cmin, cmax)
+//
+// 4 rows per workgroup, 32 threads per row (128 threads/WG); wave-size agnostic (Wave32 & Wave64 safe).
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X0 { float xv[]; };
+layout(binding = 1) buffer          D0 { float dv[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  ne0, nrows, grid_x;
+    uint  x_off, d_off;
+    float scale, bias, cmin, cmax;
+};
+
+shared float sh_sum[4][32];
+
+void main() {
+    const uint tx  = gl_LocalInvocationID.x;
+    const uint ty  = gl_LocalInvocationID.y;
+    const uint row = (gl_WorkGroupID.y * grid_x + gl_WorkGroupID.x) * 4u + ty;
+
+    float sum_sq = 0.0;
+    if (row < nrows) {
+        const uint x_base = x_off + row * ne0;
+        for (uint i = tx; i < ne0; i += 32u) {
+            const float v = xv[x_base + i];
+            sum_sq = fma(v, v, sum_sq);
+        }
+    }
+
+    sh_sum[ty][tx] = sum_sq;
+    barrier();
+
+    [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tx < s) {
+            sh_sum[ty][tx] += sh_sum[ty][tx + s];
+        }
+        barrier();
+    }
+
+    if (row < nrows) {
+        float denom = fma(sqrt(sh_sum[ty][0]), scale, bias);
+        if (denom < cmin) { denom = cmin; }
+        if (denom > cmax) { denom = cmax; }
+        const uint x_base = x_off + row * ne0;
+        const uint d_base = d_off + row * ne0;
+        for (uint i = tx; i < ne0; i += 32u) {
+            dv[d_base + i] = xv[x_base + i] / denom;
+        }
+    }
+}
