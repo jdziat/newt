@@ -1378,6 +1378,15 @@ struct common_speculative_state_zaya_diff : public common_speculative_state {
             LOG_WRN("%s: model has no ZAYA diffusion draft heads (diff_output), zaya_diff disabled\n", __func__);
             return;
         }
+        if (llama_zaya_draft_is_cpu(zdft)) {
+            const char * allow_cpu = getenv("LLAMA_ZAYA_DIFF_ALLOW_CPU");
+            if (!allow_cpu || allow_cpu[0] == '0') {
+                LOG_WRN("%s: zaya_diff draft head is on CPU; disabling zaya_diff (sparse MoE verify/canvas is slower than bs=1 on CPU; set LLAMA_ZAYA_DIFF_ALLOW_CPU=1 to force)\n", __func__);
+                llama_zaya_draft_free(zdft);
+                zdft = nullptr;
+                return;
+            }
+        }
         block_size = std::max<int32_t>(2, (int32_t) llama_model_zaya_diff_block_size(model));
         mask_token = llama_model_zaya_diff_mask_token(model);
         const char * em = getenv("LLAMA_ZAYA_DIFF_MASK");
