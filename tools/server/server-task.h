@@ -684,7 +684,7 @@ struct server_radix_kv_meta {
     size_t                  kv_bytes         = 0;
     bool                    is_turn_boundary = false;
     int32_t                 slot_hint        = -1;
-    server_radix_state_type state_type       = SERVER_RADIX_STATE_RECURRENT_CKPT;
+    server_radix_state_type state_type       = SERVER_RADIX_STATE_NONE;
 };
 
 struct server_radix_match {
@@ -785,7 +785,6 @@ public:
 private:
     struct node {
         std::vector<llama_token>      block_tokens;
-        uint64_t                           block_hash   = 0;
         size_t                             depth_tokens = 0;
         std::vector<uint8_t>               ckpt_blob;
         server_radix_kv_meta               kv_meta{};
@@ -815,7 +814,8 @@ private:
         }
     };
 
-    static uint64_t hash_tokens(const llama_token * data, size_t len);
+    static constexpr size_t MAX_KV_ONLY_NODES = 4096;
+
     static bool     validate_recurrent_blob(const std::vector<uint8_t> & blob);
     static bool     has_descendant_ckpt(const node * n);
     static uint32_t compute_turn_boundary_depth(const node * n);
@@ -823,14 +823,22 @@ private:
     node *          insert_path(const std::vector<llama_token> & tokens);
     double          keep_score(const node * n) const;
     void            collect_ckpt_nodes(node * n, std::vector<node *> & out) const;
+    void            collect_kv_only_leaves(node * n, std::vector<node *> & out) const;
     void            prune_empty_ancestors(node * n);
+    void            evict_kv_only_leaves_if_needed(const node * protected_node);
     size_t          count_nodes(const node * n) const;
     size_t          evict_to_budget_internal(size_t target_bytes, const node * protected_node);
+
+    static bool     is_kv_only_leaf(const node * n) {
+        return n != nullptr && n->parent != nullptr && n->has_kv_prefix && !n->has_any_ckpt() && n->children.empty();
+    }
 
     std::unique_ptr<node> root_;
     size_t                limit_bytes_     = 0;
     size_t                total_bytes_     = 0;
     size_t                num_checkpoints_ = 0;
+    size_t                total_nodes_     = 1;
+    size_t                kv_only_leaves_  = 0;
     uint64_t              clock_           = 0;
     uint64_t              evictions_       = 0;
 };

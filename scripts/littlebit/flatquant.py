@@ -400,12 +400,19 @@ def calibrate_flatquant_ost(
         opt.zero_grad()
         y_q = module(xf, quantize=True)
         loss = (y_ref - y_q).pow(2).mean()
-        loss.backward()
-        opt.step()
-        sched.step()
         l_val = float(loss.detach().item())
         if l_val < best_loss:
             best_loss = l_val
+            best_state = {k: v.detach().clone() for k, v in module.transform.state_dict().items()}
+        loss.backward()
+        opt.step()
+        sched.step()
+
+    with torch.no_grad():
+        y_final = module(xf, quantize=True)
+        l_final = float((y_ref - y_final).pow(2).mean().item())
+        if l_final < best_loss:
+            best_loss = l_final
             best_state = {k: v.detach().clone() for k, v in module.transform.state_dict().items()}
 
     if best_state is not None:

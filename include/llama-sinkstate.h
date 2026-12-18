@@ -26,7 +26,7 @@
 extern "C" {
 #endif
 
-#define LLAMA_SINKSTATE_MAGIC        0x534B5354u // "SKST"
+#define LLAMA_SINKSTATE_MAGIC        0x534B5354u // little-endian bytes "TSKS" (big-endian ASCII "SKST")
 #define LLAMA_SINKSTATE_VERSION      1u
 #define LLAMA_SINKSTATE_HEADER_BYTES 32u
 

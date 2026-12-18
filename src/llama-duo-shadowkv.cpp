@@ -198,14 +198,19 @@ struct llama_duo_attn_state * llama_duo_attn_create(
     if (st == nullptr) {
         return nullptr;
     }
-    st->cfg            = *cfg;
-    st->total_kv_heads = (int32_t) total64;
-    st->scores.assign((size_t) st->total_kv_heads, 0.0f);
-    st->outside_mass_sum.assign((size_t) st->total_kv_heads, 0.0);
-    st->total_mass_sum.assign((size_t) st->total_kv_heads, 0.0);
-    st->is_retrieval.assign((size_t) st->total_kv_heads, 0U);
+    try {
+        st->cfg            = *cfg;
+        st->total_kv_heads = (int32_t) total64;
+        st->scores.assign((size_t) st->total_kv_heads, 0.0f);
+        st->outside_mass_sum.assign((size_t) st->total_kv_heads, 0.0);
+        st->total_mass_sum.assign((size_t) st->total_kv_heads, 0.0);
+        st->is_retrieval.assign((size_t) st->total_kv_heads, 0U);
+        llama_duo_attn_reclassify(st);
+    } catch (...) {
+        delete st;
+        return nullptr;
+    }
 
-    llama_duo_attn_reclassify(st);
     return st;
 }
 

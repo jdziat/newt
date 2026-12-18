@@ -40,11 +40,17 @@ import torch.nn.functional as F
 from torch import nn
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "gguf-py"))
-sys.path.insert(0, str(ROOT / "tests" / "deepseek4"))
 
-import gguf
-import make_tiny_checkpoint as mtc
+
+def _load_local_modules():
+    sys.path.insert(0, str(ROOT / "gguf-py"))
+    sys.path.insert(0, str(ROOT / "tests" / "deepseek4"))
+    import gguf as _gguf
+    import make_tiny_checkpoint as _mtc
+    return _gguf, _mtc
+
+
+gguf, mtc = _load_local_modules()
 
 PY = sys.executable
 BUILD_BIN = Path(os.environ.get("DSV4_BUILD_BIN", str(ROOT / "build-cpu" / "bin")))
@@ -1201,7 +1207,7 @@ def test_v41_pytorch_vs_llama_and_3rank_tp_and_qtip_flute(tmp_path: Path):
                 "DSV4_CHUNK": str(len(tokens) - n_decode),
                 "LLAMA_DSV4_ACT_SIM": "none",
                 "LLAMA_DSV4_FUSED": "1",
-                "LLAMA_DSV4_MULTISEQ_UNROLLED": unrolled,
+                "LLAMA_DSV4_MS_UNROLLED": unrolled,
             }
         )
         r2 = subprocess.run(

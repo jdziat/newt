@@ -622,6 +622,8 @@ static __global__ void moe_mega_split_norm_route_kernel(const moe_mega_kernel_ar
 
     __shared__ float s_red[MEGA_NWARPS];
 
+    GGML_CUDA_PDL_WAIT();
+
     moe_mega_phase1_rmsnorm_q8_1(a, tid, warp_id, lane, s_red);
     __syncthreads();
 

@@ -357,7 +357,7 @@ def test_qda_recipe_search_and_winq():
     kl_curves = build_kl_curves_from_sensitivity(sens)
     searcher = QDARecipeSearcher()
 
-    # Budget allows ~2.45 bpw average (~0.915 GiB experts + 0.25 GiB overhead = 1.165 GiB)
+    # Budget allows ~2.42 bpw average (~0.90 GiB experts + 0.25 GiB overhead = 1.15 GiB)
     budget_gib = 1.15
     fixed_overhead_gib = 0.25
     plan = searcher.search_optimal_recipe(

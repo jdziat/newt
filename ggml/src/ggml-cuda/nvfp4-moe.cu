@@ -337,14 +337,14 @@ static __global__ void nvfp4_moe_mul_mat_id_kernel(
         acc1 = warp_reduce_sum<WARP_SIZE>(acc1);
     }
 
-    GGML_CUDA_PDL_TRIGGER();
-
     if (lane == 0) {
         dst_row[r0] = acc0;
         if (has_r1) {
             dst_row[r0 + 1] = acc1;
         }
     }
+
+    GGML_CUDA_PDL_TRIGGER();
 }
 
 // ============================================================================
@@ -449,14 +449,14 @@ static __global__ void nvfp4_moe_gate_up_swiglu_kernel(
         u1 = warp_reduce_sum<WARP_SIZE>(u1);
     }
 
-    GGML_CUDA_PDL_TRIGGER();
-
     if (lane == 0) {
         dst_row[r0] = ggml_cuda_op_silu_single(g0) * u0;
         if (has_r1) {
             dst_row[r0 + 1] = ggml_cuda_op_silu_single(g1) * u1;
         }
     }
+
+    GGML_CUDA_PDL_TRIGGER();
 }
 
 // ============================================================================

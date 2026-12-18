@@ -137,6 +137,7 @@ struct llama_moe_skip_config llama_moe_skip_get_config(void) {
     if (!g_config_initialized) {
         g_config             = llama_moe_skip_config_from_env();
         g_config_initialized = true;
+        propagate_config_to_gpu(g_config);
     }
     return g_config;
 }

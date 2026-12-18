@@ -39,7 +39,7 @@ static int g_fail = 0;
 
 static void set_monomoe_disable(bool disable) {
 #if defined(_WIN32)
-    _putenv_s("LLAMA_MONOMOE_DISABLE", disable ? "1" : "");
+    _putenv_s("LLAMA_MONOMOE_DISABLE", disable ? "1" : "0");
 #else
     if (disable) {
         setenv("LLAMA_MONOMOE_DISABLE", "1", 1);

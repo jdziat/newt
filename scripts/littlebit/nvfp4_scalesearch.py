@@ -324,7 +324,7 @@ def nvfp4_scalesearch_quantize(
     best_sse = float("inf")
     best_res: tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None = None
     for sg in global_candidates:
-        if sg <= 1e-30:
+        if sg <= 0.0:
             continue
         dq_b, nib, sc, sse = _scalesearch_for_global_scale(blocks, sg, alphas, chunk_blocks=chunk_blocks)
         if sse < best_sse:

@@ -2963,10 +2963,16 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     ml.get_arr(LLM_KV_DSV4_KV_SOURCE_LAYER_IDS,    kv_src,  false);
                     ml.get_arr(LLM_KV_DSV4_INDEX_SOURCE_LAYER_IDS, idx_src, false);
                     for (uint32_t l : kv_src) {
-                        if (l < LLAMA_MAX_LAYERS) { hparams.dsv4_is_kv_source_arr[l] = true; }
+                        if (l >= hparams.n_layer || l >= LLAMA_MAX_LAYERS) {
+                            throw std::runtime_error(format("deepseek4 (v41): kv_source_layer_id %u out of range (block_count=%u)", l, hparams.n_layer));
+                        }
+                        hparams.dsv4_is_kv_source_arr[l] = true;
                     }
                     for (uint32_t l : idx_src) {
-                        if (l < LLAMA_MAX_LAYERS) { hparams.dsv4_is_index_source_arr[l] = true; }
+                        if (l >= hparams.n_layer || l >= LLAMA_MAX_LAYERS) {
+                            throw std::runtime_error(format("deepseek4 (v41): index_source_layer_id %u out of range (block_count=%u)", l, hparams.n_layer));
+                        }
+                        hparams.dsv4_is_index_source_arr[l] = true;
                     }
                     ml.get_key(LLM_KV_DSV4_CANDIDATE_SOURCE_LAYER_ID, hparams.dsv4_candidate_source_layer, false);
                     ml.get_key(LLM_KV_DSV4_CANDIDATE_TOPK_BLOCKS,     hparams.dsv4_candidate_topk_blocks,  false);
@@ -2998,6 +3004,18 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
                 if (hparams.n_expert == 0 || hparams.n_expert_used == 0) {
                     throw std::runtime_error("deepseek4: expert_count and expert_used_count are required");
+                }
+                if (hparams.dsv4_dspark_n_expert > 0 || hparams.dsv4_dspark_n_expert_used > 0) {
+                    const uint32_t eff_dspark_n_expert = hparams.dsv4_dspark_n_expert > 0
+                        ? hparams.dsv4_dspark_n_expert
+                        : hparams.n_expert;
+                    const uint32_t eff_dspark_n_used = hparams.dsv4_dspark_n_expert_used > 0
+                        ? hparams.dsv4_dspark_n_expert_used
+                        : hparams.n_expert_used;
+                    if (eff_dspark_n_used > eff_dspark_n_expert) {
+                        throw std::runtime_error(format("deepseek4 (v41): effective dspark expert_used_count %u exceeds expert_count %u",
+                            eff_dspark_n_used, eff_dspark_n_expert));
+                    }
                 }
                 if (hparams.dsv4_o_groups == 0 || hparams.n_head() % hparams.dsv4_o_groups != 0) {
                     throw std::runtime_error(format("deepseek4: o_groups %u must divide head_count %u", hparams.dsv4_o_groups, hparams.n_head()));
@@ -3074,7 +3092,10 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                         hparams.n_ctx_orig_yarn       = orig_ctx;
                         ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, hparams.yarn_beta_fast);
                         ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW, hparams.yarn_beta_slow);
-                    } else if (has_factor && has_orig && hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_YARN) {
+                    } else if (has_factor && has_orig) {
+                        if (hparams.rope_scaling_type_train != LLAMA_ROPE_SCALING_TYPE_YARN) {
+                            throw std::runtime_error("deepseek4 (v41): deepseek4.rope.scaling.type must be yarn when YaRN scaling keys are set");
+                        }
                         hparams.rope_freq_scale_train = 1.0f / factor;
                         hparams.n_ctx_orig_yarn       = orig_ctx;
                         ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, hparams.yarn_beta_fast, false);
@@ -3106,6 +3127,16 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                             hparams.dsv4_engram_n_heads == 0 ||
                             hparams.dsv4_engram_head_dim == 0) {
                             throw std::runtime_error("deepseek4 (v41): invalid Engram metadata sizes");
+                        }
+                        for (size_t i = 0; i < n_eng; ++i) {
+                            if (eng_lids[i] >= hparams.n_layer) {
+                                throw std::runtime_error(format("deepseek4 (v41): engram.layer_ids[%zu]=%u out of range (block_count=%u)", i, eng_lids[i], hparams.n_layer));
+                            }
+                            for (size_t j = 0; j < i; ++j) {
+                                if (eng_lids[i] == eng_lids[j]) {
+                                    throw std::runtime_error(format("deepseek4 (v41): duplicate engram.layer_id %u", eng_lids[i]));
+                                }
+                            }
                         }
                         hparams.dsv4_n_engram_layers = (uint32_t) n_eng;
                         std::copy(eng_lids.begin(), eng_lids.end(), hparams.dsv4_engram_layer_ids.begin());
@@ -3144,12 +3175,28 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                         const auto tmap64 = read_i64_arr(LLM_KV_DSV4_ENGRAM_TOKEN_MAP, 0);
                         dsv4_engram.token_map.resize(tmap64.size());
                         for (size_t i = 0; i < tmap64.size(); ++i) {
+                            if (tmap64[i] < std::numeric_limits<int32_t>::min() ||
+                                tmap64[i] > std::numeric_limits<int32_t>::max()) {
+                                throw std::runtime_error(format("deepseek4 (v41): engram.token_map[%zu]=%lld overflows int32", i, (long long) tmap64[i]));
+                            }
                             dsv4_engram.token_map[i] = (int32_t) tmap64[i];
                         }
                         const size_t n_cols = (size_t) (hparams.dsv4_engram_max_ngram_size - 1) * hparams.dsv4_engram_n_heads;
                         dsv4_engram.primes      = read_i64_arr(LLM_KV_DSV4_ENGRAM_PRIMES,      n_eng * n_cols);
                         dsv4_engram.offsets     = read_i64_arr(LLM_KV_DSV4_ENGRAM_OFFSETS,     n_eng * n_cols);
                         dsv4_engram.multipliers = read_i64_arr(LLM_KV_DSV4_ENGRAM_MULTIPLIERS, n_eng * hparams.dsv4_engram_max_ngram_size);
+                        for (size_t li = 0; li < n_eng; ++li) {
+                            const uint64_t limit = (uint64_t) eng_nemb[li];
+                            for (size_t col = 0; col < n_cols; ++col) {
+                                const int64_t pr = dsv4_engram.primes[li * n_cols + col];
+                                const int64_t of = dsv4_engram.offsets[li * n_cols + col];
+                                if (pr <= 0 || of < 0 || (uint64_t) of >= limit || (uint64_t) (pr - 1) >= limit - (uint64_t) of) {
+                                    throw std::runtime_error(format(
+                                        "deepseek4 (v41): engram layer %zu col %zu prime=%lld offset=%lld exceeds num_embeddings=%llu",
+                                        li, col, (long long) pr, (long long) of, (unsigned long long) limit));
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -10681,6 +10728,17 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             for (int64_t e = 0; e < n_exp; ++e) {
                 for (const auto & run : runs) {
                     for (int64_t r = run.first; r < run.first + run.second; ++r) {
+                        append_row_runs(e * item.d_out_full + r, full_col_run);
+                    }
+                }
+            }
+        } else if (item.base_sh.dim == 2 && item.stack) {
+            const auto exp_runs = item.base_sh.segs.empty()
+                ? std::vector<std::pair<int64_t, int64_t>>{ { item.base_sh.begin, item.base_sh.count } }
+                : item.base_sh.segs;
+            for (const auto & run : exp_runs) {
+                for (int64_t e = run.first; e < run.first + run.second; ++e) {
+                    for (int64_t r = 0; r < item.d_out_full; ++r) {
                         append_row_runs(e * item.d_out_full + r, full_col_run);
                     }
                 }
