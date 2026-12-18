@@ -11,10 +11,12 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -23,6 +25,21 @@ namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 namespace {
+
+bool parse_int64_strict(const std::string & s, int64_t min_v, int64_t max_v, int64_t & out) {
+    if (s.empty()) {
+        return false;
+    }
+    int64_t val = 0;
+    const char * begin = s.data();
+    const char * end = s.data() + s.size();
+    const auto res = std::from_chars(begin, end, val);
+    if (res.ec != std::errc{} || res.ptr != end || val < min_v || val > max_v) {
+        return false;
+    }
+    out = val;
+    return true;
+}
 
 struct cli_colors {
     std::string reset;
@@ -98,7 +115,7 @@ void print_usage() {
         << "  newt repair <path> [opts]         Inspect & safely repair a GGUF file (creates .bak)\n"
         << "  newt serve <model> [opts]         Start OpenAI-compatible llama-server + WebUI\n"
         << "  newt ps [--json]                  Show running Newt-managed servers\n"
-        << "  newt stop [pid|--all]             Stop a running server (or all)\n"
+        << "  newt stop <pid|--all>             Stop a running server (or all)\n"
         << "  newt bench <model>                Run a quick prompt/generation benchmark\n"
         << "  newt hw [--json]                  Show detected GPUs, VRAM, CPU, and RAM\n"
         << "  newt doctor [--json]              Run full environment, backend & model diagnostics\n"
@@ -459,13 +476,24 @@ int cmd_check(const std::vector<std::string> & args) {
         return 1;
     }
     const std::string query = args[0];
-    uint32_t ctx = 4096;
+    uint32_t ctx = 0;
+    bool ctx_explicit = false;
     bool exact = false;
     bool scan_weights = false;
     bool as_json = false;
     for (size_t i = 1; i < args.size(); ++i) {
-        if ((args[i] == "--ctx" || args[i] == "-c") && i + 1 < args.size()) {
-            ctx = static_cast<uint32_t>(std::stoul(args[++i]));
+        if (args[i] == "--ctx" || args[i] == "-c") {
+            if (i + 1 >= args.size()) {
+                std::cerr << c.red << "Missing value for " << args[i] << c.reset << "\n";
+                return 1;
+            }
+            int64_t parsed = 0;
+            if (!parse_int64_strict(args[++i], 1, std::numeric_limits<uint32_t>::max(), parsed)) {
+                std::cerr << c.red << "Invalid context size: " << args[i] << c.reset << "\n";
+                return 1;
+            }
+            ctx = static_cast<uint32_t>(parsed);
+            ctx_explicit = true;
         } else if (args[i] == "--exact") {
             exact = true;
         } else if (args[i] == "--scan-weights") {
@@ -484,7 +512,7 @@ int cmd_check(const std::vector<std::string> & args) {
     }
 
     const auto info = scan_weights ? newt::inspect_gguf(m.path, true) : m.info;
-    const uint32_t use_ctx = (ctx != 4096) ? ctx : m.fit.context_length;
+    const uint32_t use_ctx = ctx_explicit ? ctx : m.fit.context_length;
     const auto fit = newt::check_model_fit(info, hw, use_ctx, exact, m.mtp_draft_path, m.mtp_draft_bytes);
 
     if (as_json) {
@@ -698,8 +726,17 @@ int cmd_serve(const std::string & argv0, const std::vector<std::string> & args) 
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "--host" && i + 1 < args.size()) {
             host = args[++i];
-        } else if ((args[i] == "--port" || args[i] == "-p") && i + 1 < args.size()) {
-            port = std::stoi(args[++i]);
+        } else if (args[i] == "--port" || args[i] == "-p") {
+            if (i + 1 >= args.size()) {
+                std::cerr << c.red << "Missing value for " << args[i] << c.reset << "\n";
+                return 1;
+            }
+            int64_t parsed = 0;
+            if (!parse_int64_strict(args[++i], 1, 65535, parsed)) {
+                std::cerr << c.red << "Invalid port (must be 1..65535): " << args[i] << c.reset << "\n";
+                return 1;
+            }
+            port = static_cast<int>(parsed);
         } else if (args[i] == "--fg" || args[i] == "--foreground") {
             fg = true;
         } else if (args[i] != "--") {
@@ -779,12 +816,14 @@ int cmd_ps(const std::vector<std::string> & args) {
 
 int cmd_stop(const std::vector<std::string> & args) {
     const auto c = make_colors();
+    if (args.empty()) {
+        std::cerr << "Usage: newt stop <pid | --all>\n";
+        return 1;
+    }
     int64_t pid = 0;
-    if (!args.empty() && args[0] != "--all" && args[0] != "-a") {
-        try {
-            pid = std::stoll(args[0]);
-        } catch (...) {
-            std::cerr << "Usage: newt stop [pid | --all]\n";
+    if (args[0] != "--all" && args[0] != "-a") {
+        if (!parse_int64_strict(args[0], 1, std::numeric_limits<int64_t>::max(), pid)) {
+            std::cerr << "Usage: newt stop <pid | --all>\n";
             return 1;
         }
     }

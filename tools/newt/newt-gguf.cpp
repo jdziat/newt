@@ -16,6 +16,13 @@
 #include <sstream>
 #include <unordered_map>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace newt {
@@ -917,7 +924,18 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
                 });
                 return res;
             }
-            ne *= static_cast<uint64_t>(tr.dims[d]);
+            const uint64_t dim_u = static_cast<uint64_t>(tr.dims[d]);
+            if (dim_u > 0 && ne > std::numeric_limits<uint64_t>::max() / dim_u) {
+                res.issues.push_back({
+                    gguf_issue_severity::ERR,
+                    "INVALID_TENSOR_DIM",
+                    "Dimension product overflows uint64 on tensor '" + tr.name + "'.",
+                    "Header tensor table is corrupt; re-download.",
+                    false
+                });
+                return res;
+            }
+            ne *= dim_u;
         }
         if (!r.u32(tr.type) || !r.u64(tr.offset)) {
             res.issues.push_back({
@@ -948,7 +966,11 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
                    tr.name.compare(tr.name.size() - 20, 20, "nextn.eh_proj.weight") == 0) {
             has_nextn_eh_proj = true;
         }
-        total_params += ne;
+        if (total_params > std::numeric_limits<uint64_t>::max() - ne) {
+            total_params = std::numeric_limits<uint64_t>::max();
+        } else {
+            total_params += ne;
+        }
         res.tensors.push_back(std::move(tr));
     }
 
@@ -1208,27 +1230,33 @@ gguf_repair_result repair_gguf(const std::string & path, const gguf_repair_optio
         buf.resize(8 + val.size());
         std::memcpy(buf.data(), &len, 8);
         if (!val.empty()) std::memcpy(buf.data() + 8, val.data(), val.size());
+        bool updated = false;
         for (auto & kv : kvs) {
             if (kv.key == k) {
                 kv.type = GGUF_TYPE_STRING;
-                kv.payload_le = std::move(buf);
-                return;
+                kv.payload_le = buf;
+                updated = true;
             }
         }
-        kvs.push_back({k, GGUF_TYPE_STRING, std::move(buf)});
+        if (!updated) {
+            kvs.push_back({k, GGUF_TYPE_STRING, std::move(buf)});
+        }
     };
 
     auto set_u32_kv = [&](const std::string & k, uint32_t val) {
         std::vector<uint8_t> buf(4);
         std::memcpy(buf.data(), &val, 4);
+        bool updated = false;
         for (auto & kv : kvs) {
             if (kv.key == k) {
                 kv.type = GGUF_TYPE_UINT32;
-                kv.payload_le = std::move(buf);
-                return;
+                kv.payload_le = buf;
+                updated = true;
             }
         }
-        kvs.push_back({k, GGUF_TYPE_UINT32, std::move(buf)});
+        if (!updated) {
+            kvs.push_back({k, GGUF_TYPE_UINT32, std::move(buf)});
+        }
     };
 
     // 1. Deduplicate KV keys (keep last occurrence, matching gguf spec precedence)
@@ -1289,6 +1317,18 @@ gguf_repair_result repair_gguf(const std::string & path, const gguf_repair_optio
             result.modified = true;
         }
         if (iss.code == "BIG_ENDIAN") {
+            for (const auto & t : info.tensors) {
+                const auto gt = static_cast<ggml_type>(t.type);
+                const bool scalar_type =
+                    gt == GGML_TYPE_F32 || gt == GGML_TYPE_F16 || gt == GGML_TYPE_BF16 ||
+                    gt == GGML_TYPE_F64 || gt == GGML_TYPE_I8  || gt == GGML_TYPE_I16  ||
+                    gt == GGML_TYPE_I32 || gt == GGML_TYPE_I64;
+                if (!scalar_type) {
+                    result.error = "Cannot safely convert big-endian GGUF containing quantized tensor '" + t.name +
+                                   "' (block-internal scales require type-specific byte swapping).";
+                    return result;
+                }
+            }
             result.actions.push_back("Converted GGUF header/metadata from big-endian to little-endian");
             result.modified = true;
         }
@@ -1359,7 +1399,7 @@ gguf_repair_result repair_gguf(const std::string & path, const gguf_repair_optio
         }
         bin_writer w{out, 0};
 
-        // Write GGUF v3 little-endian header
+        // Write little-endian GGUF header (preserving v2/v3 version)
         if (!w.write_bytes("GGUF", 4) ||
             !w.u32(info.version >= 2 ? info.version : 3u) ||
             !w.i64(static_cast<int64_t>(info.tensors.size())) ||
@@ -1460,38 +1500,60 @@ gguf_repair_result repair_gguf(const std::string & path, const gguf_repair_optio
         return result;
     }
 
+    auto atomic_replace = [](const std::string & src, const std::string & dst, std::string & err_msg) -> bool {
+#if defined(_WIN32)
+        const std::wstring w_src = fs::path(src).wstring();
+        const std::wstring w_dst = fs::path(dst).wstring();
+        if (!MoveFileExW(w_src.c_str(), w_dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            err_msg = "MoveFileExW failed (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        return true;
+#else
+        std::error_code rec;
+        fs::rename(src, dst, rec);
+        if (rec) {
+            err_msg = rec.message();
+            return false;
+        }
+        return true;
+#endif
+    };
+
     std::error_code ec;
     if (opts.output_path.empty()) {
         if (opts.create_backup) {
             std::string bak = path + ".bak";
-            if (fs::exists(bak, ec)) {
-                fs::remove(bak, ec);
-            }
-            fs::rename(path, bak, ec);
-            if (ec) {
+            std::string bak_err;
+            if (!atomic_replace(path, bak, bak_err)) {
                 fs::remove(tmp_out, ec);
-                result.error = "Failed to move original to backup '" + bak + "': " + ec.message();
+                result.error = "Failed to move original to backup '" + bak + "': " + bak_err;
                 return result;
             }
             result.backup_path = bak;
-        } else {
-            fs::remove(path, ec);
         }
-        fs::rename(tmp_out, path, ec);
-        if (ec) {
+        std::string rep_err;
+        if (!atomic_replace(tmp_out, path, rep_err)) {
+            std::error_code rm_ec;
+            fs::remove(tmp_out, rm_ec);
+            result.error = "Failed to move repaired file into place: " + rep_err;
             if (!result.backup_path.empty()) {
-                fs::rename(result.backup_path, path, ec);
+                std::string restore_err;
+                if (atomic_replace(result.backup_path, path, restore_err)) {
+                    result.backup_path.clear();
+                } else {
+                    result.error += "; failed to restore original from backup '" + result.backup_path +
+                                    "': " + restore_err;
+                }
             }
-            result.error = "Failed to move repaired file into place: " + ec.message();
             return result;
         }
     } else {
-        if (fs::exists(final_out, ec)) {
-            fs::remove(final_out, ec);
-        }
-        fs::rename(tmp_out, final_out, ec);
-        if (ec) {
-            result.error = "Failed to finalize output file '" + final_out + "': " + ec.message();
+        std::string rep_err;
+        if (!atomic_replace(tmp_out, final_out, rep_err)) {
+            std::error_code rm_ec;
+            fs::remove(tmp_out, rm_ec);
+            result.error = "Failed to finalize output file '" + final_out + "': " + rep_err;
             return result;
         }
     }

@@ -170,6 +170,18 @@ color_depth detect_color_depth() {
     if (wt_session && wt_session[0] != '\0') {
         return color_depth::TRUECOLOR;
     }
+    const char * term_prog = std::getenv("TERM_PROGRAM");
+    if (term_prog) {
+        const std::string tp = to_lower_ascii(term_prog);
+        if (tp.find("iterm") != std::string::npos ||
+            tp.find("wezterm") != std::string::npos ||
+            tp.find("ghostty") != std::string::npos ||
+            tp.find("vscode") != std::string::npos ||
+            tp.find("warp") != std::string::npos ||
+            tp.find("hyper") != std::string::npos) {
+            return color_depth::TRUECOLOR;
+        }
+    }
     if (term) {
         const std::string t = to_lower_ascii(term);
         if (t.find("kitty") != std::string::npos ||
@@ -177,12 +189,13 @@ color_depth detect_color_depth() {
             t.find("alacritty") != std::string::npos ||
             t.find("ghostty") != std::string::npos ||
             t.find("foot") != std::string::npos ||
-            t.find("direct") != std::string::npos) {
+            t.find("direct") != std::string::npos ||
+            t.find("truecolor") != std::string::npos) {
             return color_depth::TRUECOLOR;
         }
         if (t.find("256color") != std::string::npos || t.find("xterm") != std::string::npos ||
             t.find("screen") != std::string::npos || t.find("tmux") != std::string::npos) {
-            return color_depth::TRUECOLOR; // Modern xterm/tmux/screen broadly support 24-bit; fallback below
+            return color_depth::ANSI256;
         }
     }
     return color_depth::ANSI256;
@@ -1066,18 +1079,18 @@ tui_event tui_screen::poll_event(int timeout_ms) {
         default: break;
     }
 
-    if (c == 27) {
-        auto wait_byte = [](unsigned char & out_b, int us_wait) -> bool {
-            fd_set efds;
-            FD_ZERO(&efds);
-            FD_SET(STDIN_FILENO, &efds);
-            struct timeval etv{ 0, us_wait };
-            if (select(STDIN_FILENO + 1, &efds, nullptr, nullptr, &etv) <= 0) {
-                return false;
-            }
-            return read(STDIN_FILENO, &out_b, 1) == 1;
-        };
+    auto wait_byte = [](unsigned char & out_b, int us_wait) -> bool {
+        fd_set efds;
+        FD_ZERO(&efds);
+        FD_SET(STDIN_FILENO, &efds);
+        struct timeval etv{ 0, us_wait };
+        if (select(STDIN_FILENO + 1, &efds, nullptr, nullptr, &etv) <= 0) {
+            return false;
+        }
+        return read(STDIN_FILENO, &out_b, 1) == 1;
+    };
 
+    if (c == 27) {
         unsigned char b0 = 0;
         if (!wait_byte(b0, 25000)) {
             ev.key = tui_key::ESC;
@@ -1131,7 +1144,11 @@ tui_event tui_screen::poll_event(int timeout_ms) {
         std::string utf(1, static_cast<char>(c));
         for (size_t i = 1; i < total_bytes; ++i) {
             unsigned char cont = 0;
-            if (read(STDIN_FILENO, &cont, 1) == 1) {
+            if (!pending_input_.empty()) {
+                cont = pending_input_.front();
+                pending_input_.pop_front();
+                utf.push_back(static_cast<char>(cont));
+            } else if (wait_byte(cont, 20000)) {
                 utf.push_back(static_cast<char>(cont));
             } else {
                 break;
@@ -1217,11 +1234,12 @@ int tui_screen::put_text(int row, int col, int max_w, const std::string & text, 
     }
     int start_col = col;
     int avail = max_w;
+    int left_skip = 0;
     if (start_col < 1) {
-        // Clip left edge gracefully
-        const int skip = 1 - start_col;
-        if (skip >= avail) return 0;
-        avail -= skip;
+        // Clip left edge gracefully by skipping leading display columns
+        left_skip = 1 - start_col;
+        if (left_skip >= avail) return 0;
+        avail -= left_skip;
         start_col = 1;
     }
     avail = std::min(avail, width_ - start_col + 1);
@@ -1229,7 +1247,37 @@ int tui_screen::put_text(int row, int col, int max_w, const std::string & text, 
         return 0;
     }
 
-    const std::string clipped = utf8_truncate(text, static_cast<size_t>(avail));
+    std::string visible_text;
+    if (left_skip > 0) {
+        int skipped = 0;
+        size_t pos = 0;
+        while (pos < text.size() && skipped < left_skip) {
+            if (text[pos] == '\033' && pos + 1 < text.size() && text[pos + 1] == '[') {
+                pos += 2;
+                while (pos < text.size() && !(text[pos] >= '@' && text[pos] <= '~')) {
+                    ++pos;
+                }
+                if (pos < text.size()) ++pos;
+                continue;
+            }
+            size_t consumed = 0;
+            const uint32_t cp = utf8_decode_one(text, pos, consumed);
+            const size_t step = std::max<size_t>(1, consumed);
+            const int cw = codepoint_display_width(cp);
+            pos += step;
+            skipped += cw;
+        }
+        if (skipped > left_skip) {
+            // A double-width glyph straddled the left clip boundary; pad its visible trailing cell.
+            visible_text.push_back(' ');
+        }
+        if (pos < text.size()) {
+            visible_text.append(text, pos, std::string::npos);
+        }
+    }
+
+    const std::string & src_text = left_skip > 0 ? visible_text : text;
+    const std::string clipped = utf8_truncate(src_text, static_cast<size_t>(avail));
     int cur_c = start_col;
     int written = 0;
 
@@ -1490,8 +1538,12 @@ void tui_screen::draw_text_input(
     const size_t clamped_cur = std::min(cursor_byte_pos, value.size());
     const int cur_col_in_str = static_cast<int>(utf8_display_width(value.substr(0, clamped_cur)));
     int scroll_cols = 0;
-    if (cur_col_in_str >= inner_w - 1) {
-        scroll_cols = cur_col_in_str - (inner_w - 2);
+    if (focused) {
+        if (inner_w == 1) {
+            scroll_cols = cur_col_in_str;
+        } else if (cur_col_in_str >= inner_w - 1) {
+            scroll_cols = cur_col_in_str - (inner_w - 2);
+        }
     }
 
     // Walk UTF-8 codepoints and draw visible slice
