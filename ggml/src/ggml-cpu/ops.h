@@ -82,6 +82,36 @@ void ggml_compute_forward_moe_overlay_fused(
         const struct ggml_tensor * se_ids,
         const struct ggml_tensor * se_weights,
         struct ggml_tensor * dst);
+void ggml_compute_forward_moe_gate_up_swiglu_fused(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * gate_base,
+        struct ggml_tensor * gate_csr,
+        const struct ggml_tensor * gate_bias,
+        const struct ggml_tensor * gate_se_ids,
+        const struct ggml_tensor * gate_se_weights,
+        struct ggml_tensor * up_base,
+        struct ggml_tensor * up_csr,
+        const struct ggml_tensor * up_bias,
+        const struct ggml_tensor * up_se_ids,
+        const struct ggml_tensor * up_se_weights,
+        struct ggml_tensor * dst);
+void ggml_compute_forward_flatquant_ost_fused(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * x,
+        const struct ggml_tensor * pr,
+        const struct ggml_tensor * pl,
+        const struct ggml_tensor * pre_scale,
+        const struct ggml_tensor * ost_scale,
+        struct ggml_tensor * dst);
+void ggml_compute_forward_zaya_res_scale_fused(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * h,
+        const struct ggml_tensor * h_bias,
+        const struct ggml_tensor * h_scale,
+        const struct ggml_tensor * r,
+        const struct ggml_tensor * r_bias,
+        const struct ggml_tensor * r_scale,
+        struct ggml_tensor * dst);
 void ggml_compute_forward_dsa_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_mhc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_mhc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
