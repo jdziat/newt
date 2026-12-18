@@ -3487,6 +3487,17 @@ struct ggml_cpu_moe_overlay_match {
     int end_idx;
 };
 
+static bool ggml_cpu_tensors_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
 static bool ggml_cpu_match_moe_overlay(
         const struct ggml_cgraph * cgraph,
         int node_n,
@@ -3679,7 +3690,9 @@ static bool ggml_cpu_match_moe_overlay(
     }
     if (cur_y->type != GGML_TYPE_F32 || cur_y->nb[0] != sizeof(float) ||
         cur_y->ne[0] != base->ne[0] || cur_y->ne[1] != base->ne[1] || cur_y->ne[2] != base->ne[2] ||
-        cur_y->data == x->data) {
+        ggml_cpu_tensors_overlap(cur_y, x) || ggml_cpu_tensors_overlap(cur_y, ids) ||
+        ggml_cpu_tensors_overlap(cur_y, bias_tbl) || ggml_cpu_tensors_overlap(cur_y, se_ids) ||
+        ggml_cpu_tensors_overlap(cur_y, se_weights)) {
         return false;
     }
 
@@ -3768,7 +3781,10 @@ static bool ggml_cpu_match_moe_gate_up_swiglu(
         m1.dst->ne[2] != m2.dst->ne[2] || m1.dst->ne[3] != 1 || m2.dst->ne[3] != 1 ||
         n_glu->ne[0] != m1.dst->ne[0] || n_glu->ne[1] != m1.dst->ne[1] ||
         n_glu->ne[2] != m1.dst->ne[2] || n_glu->ne[3] != 1 ||
-        n_glu->data == x1->data || n_glu->data == ids1->data) {
+        ggml_cpu_tensors_overlap(n_glu, x1) || ggml_cpu_tensors_overlap(n_glu, ids1) ||
+        ggml_cpu_tensors_overlap(n_glu, m1.bias_tbl) || ggml_cpu_tensors_overlap(n_glu, m2.bias_tbl) ||
+        ggml_cpu_tensors_overlap(n_glu, m1.se_ids) || ggml_cpu_tensors_overlap(n_glu, m2.se_ids) ||
+        ggml_cpu_tensors_overlap(n_glu, m1.se_weights) || ggml_cpu_tensors_overlap(n_glu, m2.se_weights)) {
         return false;
     }
     if ((m1.dst->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
@@ -3956,6 +3972,12 @@ static bool ggml_cpu_match_flatquant_ost(
         }
     }
 
+    if (ggml_cpu_tensors_overlap(dst, pr) || ggml_cpu_tensors_overlap(dst, pl) ||
+        ggml_cpu_tensors_overlap(dst, pre_scale) || ggml_cpu_tensors_overlap(dst, osc) ||
+        (dst->data != x_in->data && ggml_cpu_tensors_overlap(dst, x_in))) {
+        return false;
+    }
+
     out->x         = x_in;
     out->pr        = pr;
     out->pl        = pl;
@@ -4061,6 +4083,13 @@ static bool ggml_cpu_match_zaya_res_scale(
     } else if (t4->src[1] == t3 && ggml_cpu_is_1d_f32_vec(t4->src[0], d)) {
         rs = t4->src[0];
     } else {
+        return false;
+    }
+
+    if (ggml_cpu_tensors_overlap(t5, hb) || ggml_cpu_tensors_overlap(t5, hs) ||
+        ggml_cpu_tensors_overlap(t5, rb) || ggml_cpu_tensors_overlap(t5, rs) ||
+        (t5->data != h->data && ggml_cpu_tensors_overlap(t5, h)) ||
+        (t5->data != r->data && ggml_cpu_tensors_overlap(t5, r))) {
         return false;
     }
 
