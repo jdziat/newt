@@ -1627,9 +1627,20 @@ struct ggml_backend_cuda_context {
             if (in_graph_capture || stream_capturing) {
                 return nullptr;
             }
+#ifdef USE_CUDA_GRAPH
+            if (buf != nullptr && any_cuda_graph_has_instance()) {
+                return nullptr;
+            }
+#endif
             ggml_cuda_set_device(device);
             if (buf != nullptr) {
-                CUDA_CHECK(cudaFree(buf));
+                const cudaError_t free_err = cudaFree(buf);
+                if (free_err != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    GGML_LOG_WARN("%s: cudaFree failed (%s); preserving existing scratch buffer\n",
+                            __func__, cudaGetErrorString(free_err));
+                    return nullptr;
+                }
                 buf = nullptr;
                 cap = 0;
             }

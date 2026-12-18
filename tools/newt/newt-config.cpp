@@ -6,11 +6,23 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -186,12 +198,81 @@ bool save_config(const newt_config & cfg, const std::string & path_override) {
     }
     j["bench_cache"] = std::move(cache);
 
-    std::ofstream ofs(path, std::ios::trunc);
-    if (!ofs.is_open()) {
+    static std::atomic<uint64_t> tmp_seq{ 0 };
+    const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string payload = j.dump(2) + "\n";
+#if defined(_WIN32)
+    const std::string tmp_path = path + "." + std::to_string(GetCurrentProcessId()) + "." + std::to_string(seq) + ".tmp";
+#else
+    const std::string tmp_path = path + "." + std::to_string(static_cast<long long>(getpid())) + "." + std::to_string(seq) + ".tmp";
+#endif
+
+#if defined(_WIN32)
+    const std::wstring w_tmp = fs::path(tmp_path).wstring();
+    const std::wstring w_dst = fs::path(path).wstring();
+    if (w_tmp.empty() || w_dst.empty()) {
         return false;
     }
-    ofs << j.dump(2) << "\n";
-    return ofs.good();
+    HANDLE h = CreateFileW(w_tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    size_t written_total = 0;
+    bool write_ok = true;
+    while (written_total < payload.size()) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(payload.size() - written_total, 1u << 20));
+        DWORD nwritten = 0;
+        if (!WriteFile(h, payload.data() + written_total, chunk, &nwritten, nullptr) || nwritten == 0) {
+            write_ok = false;
+            break;
+        }
+        written_total += nwritten;
+    }
+    const bool flush_ok = write_ok && (FlushFileBuffers(h) != 0);
+    CloseHandle(h);
+    if (!flush_ok) {
+        DeleteFileW(w_tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(w_tmp.c_str(), w_dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(w_tmp.c_str());
+        return false;
+    }
+    return true;
+#else
+    const int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    size_t written_total = 0;
+    bool write_ok = true;
+    while (written_total < payload.size()) {
+        const ssize_t n = write(fd, payload.data() + written_total, payload.size() - written_total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            write_ok = false;
+            break;
+        }
+        written_total += static_cast<size_t>(n);
+    }
+    const bool sync_ok = write_ok && (fsync(fd) == 0);
+    const bool close_ok = (close(fd) == 0);
+    if (!sync_ok || !close_ok) {
+        std::error_code rm_ec;
+        fs::remove(tmp_path, rm_ec);
+        return false;
+    }
+    std::error_code ec;
+    fs::rename(tmp_path, path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp_path, rm_ec);
+        return false;
+    }
+    return true;
+#endif
 }
 
 } // namespace newt

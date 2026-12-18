@@ -18,6 +18,7 @@ struct server_record {
     std::string url;
     std::string log_path;
     std::string started_at;
+    uint64_t proc_start_id = 0; // 0 means unknown (legacy state or unsupported platform); PID-reuse check is skipped
     bool alive = false;
     bool healthy = false;
 };
@@ -33,6 +34,9 @@ struct bench_result {
 // Locate a sibling binary (e.g. "llama-cli", "llama-server", "llama-bench", "llama-gguf-split")
 // next to argv0 first, then falling back to PATH.
 std::string find_sibling_binary(const std::string & argv0, const std::string & base_name);
+
+// Cancel any active child process launched by run_process_capture (e.g. llama-bench).
+void cancel_active_child();
 
 // Run an interactive foreground process (no shell interpolation). Returns exit code.
 int run_process_interactive(const std::string & exe, const std::vector<std::string> & args, std::string & err_out);

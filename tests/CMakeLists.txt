@@ -2292,6 +2292,7 @@ if (NOT GGML_BACKEND_DL)
 endif()
 add_test(NAME test-fattn-tq-qjl-duo COMMAND $<TARGET_FILE:test-fattn-tq-qjl-duo>)
 set_property(TEST test-fattn-tq-qjl-duo PROPERTY LABELS main)
+set_property(TEST test-fattn-tq-qjl-duo PROPERTY SKIP_REGULAR_EXPRESSION "No CUDA/ROCm GPU detected at runtime")
 
 if (LLAMA_HTTPLIB)
     add_executable(test-server-spec-escalate test-server-spec-escalate.cpp)

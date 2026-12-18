@@ -2867,6 +2867,9 @@ struct common_speculative_state_peagle : public common_speculative_state {
                 const int32_t * idx = llama_eagle3_get_layer_indices(eagle3_head);
                 const int n_layers  = llama_eagle3_get_n_feature_layers(eagle3_head);
                 llama_set_layer_output_indices(ctx_tgt, idx, n_layers);
+            } else {
+                LOG_WRN("%s: failed to initialize P-EAGLE EAGLE3 head from '%s'\n",
+                        __func__, params.eagle3_model_paths[0].c_str());
             }
         } else if (!params.dflash_model_path.empty()) {
             dflash_head = llama_dflash_init(params.dflash_model_path.c_str(), ctx_tgt);
@@ -2877,6 +2880,9 @@ struct common_speculative_state_peagle : public common_speculative_state {
                 llama_set_layer_output_all_tokens(ctx_tgt, true);
                 block_size = std::max<int32_t>(1, llama_dflash_get_block_size(dflash_head) - 1);
                 dflash_features_stale = true;
+            } else {
+                LOG_WRN("%s: failed to initialize P-EAGLE DFlash head from '%s'\n",
+                        __func__, params.dflash_model_path.c_str());
             }
         }
 
@@ -2936,6 +2942,10 @@ struct common_speculative_state_peagle : public common_speculative_state {
         const int32_t n_req = std::min<int32_t>(block_size, std::max<int32_t>(1, params.n_max));
         result.resize((size_t) n_req);
         const float * h_last = llama_get_embeddings_last(ctx_tgt);
+        if (!h_last) {
+            result.clear();
+            return;
+        }
         const int32_t k = llama_peagle_draft_block(
                 drafter,
                 id_last,

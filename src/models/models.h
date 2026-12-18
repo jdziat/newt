@@ -1426,7 +1426,8 @@ struct dsv4_v41_engram_inputs {
 
 // V4.1 shared CSA2 runtime tensors handed down from kv_source / index_source / candidate_source layers to downstream consumers in one graph build.
 struct dsv4_v41_shared_attn {
-    // Per-group (single-seq uses index 0, multi-seq unrolled uses group index, batched uses index 0)
+    // Indexed per compression-ratio class (dsv4_ratio_slot(ratio): 1 for ratio 128, 0 otherwise):
+    // single-seq and batched modes use `ratio_slot`, while multi-seq unrolled mode uses `group * 2 + ratio_slot`.
     struct slot_t {
         ggml_tensor * compress_kv = nullptr;   // [hd, n_vis] (or flat slab in batched mode)
         ggml_tensor * index_k     = nullptr;   // [idx_dim, n_vis] (or flat slab in batched mode)
@@ -1435,6 +1436,7 @@ struct dsv4_v41_shared_attn {
         ggml_tensor * candidates  = nullptr;   // F32 [n_vis, T] (0 kept / -inf pruned)
         uint32_t      cand_ratio  = 0;         // compress_ratio of the candidate source layer
         int64_t       comp_n_max  = 0;         // n_comp_max of the kv source (batched mode)
+        int64_t       idx_n_max   = 0;         // n_comp_max of the index source (batched mode)
     };
     std::vector<slot_t> slots;
     slot_t & at(size_t idx) { if (slots.size() <= idx) slots.resize(idx + 1); return slots[idx]; }

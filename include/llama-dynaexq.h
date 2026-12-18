@@ -231,8 +231,9 @@ LLAMA_API void * llama_dynaexq_get_lookahead_cookie(
     struct llama_dynaexq_manager * mgr,
     int32_t                             layer);
 
-// `ggml_custom1_op_t`-compatible callback that reads predicted I32 expert IDs from `a` on `ith == 0`
-// and forwards them to `llama_dynaexq_prefetch_lookahead` via the cookie in `userdata`.
+// `ggml_custom1_op_t`-compatible callback that reads predicted I32 expert IDs from host tensor `a`
+// on `ith == 0` and forwards them to `llama_dynaexq_prefetch_lookahead` via the cookie in `userdata`.
+// Non-host device tensors are ignored to avoid racing async GPU streams.
 LLAMA_API void llama_dynaexq_lookahead_ggml_custom_cb(
     struct ggml_tensor       * dst,
     const struct ggml_tensor * a,

@@ -584,13 +584,15 @@ class tinyBLAS {
         const int64_t jj_BN = (NB_BN - (NB_BN * SIZE_BN - xtiles));
         const int64_t nb_job = ytiles * NB_BN;
 
-        if (params->ith == 0) {
-            GGML_ASSERT( jj_BN * SIZE_BN + (NB_BN - jj_BN) * (SIZE_BN - 1) == xtiles);
-            // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-            ggml_threadpool_chunk_set(params->threadpool, params->nth);
-        }
+        if (params->nth > 1) {
+            if (params->ith == 0) {
+                GGML_ASSERT( jj_BN * SIZE_BN + (NB_BN - jj_BN) * (SIZE_BN - 1) == xtiles);
+                // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
+                ggml_threadpool_chunk_set(params->threadpool, params->nth);
+            }
 
-        ggml_barrier(params->threadpool);
+            ggml_barrier(params->threadpool);
+        }
 
         int64_t job = params->ith;
         while (job < nb_job) {
@@ -616,10 +618,12 @@ class tinyBLAS {
                 GGML_ASSERT(jj == jj2);
             }
 
-            job = ggml_threadpool_chunk_add(params->threadpool, 1);
+            job = (params->nth > 1) ? ggml_threadpool_chunk_add(params->threadpool, 1) : (job + 1);
         }
 
-        ggml_barrier(params->threadpool);
+        if (params->nth > 1) {
+            ggml_barrier(params->threadpool);
+        }
         return;
     }
 
@@ -1150,13 +1154,15 @@ class tinyBLAS_RVV {
         const int64_t jj_BN = (NB_BN - (NB_BN * SIZE_BN - xtiles));
         const int64_t nb_job = ytiles * NB_BN;
 
-        if (params->ith == 0) {
-            GGML_ASSERT( jj_BN * SIZE_BN + (NB_BN - jj_BN) * (SIZE_BN - 1) == xtiles);
-            // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-            ggml_threadpool_chunk_set(params->threadpool, params->nth);
-        }
+        if (params->nth > 1) {
+            if (params->ith == 0) {
+                GGML_ASSERT( jj_BN * SIZE_BN + (NB_BN - jj_BN) * (SIZE_BN - 1) == xtiles);
+                // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
+                ggml_threadpool_chunk_set(params->threadpool, params->nth);
+            }
 
-        ggml_barrier(params->threadpool);
+            ggml_barrier(params->threadpool);
+        }
 
         int64_t job = params->ith;
         while (job < nb_job) {
@@ -1182,10 +1188,12 @@ class tinyBLAS_RVV {
                 GGML_ASSERT(jj == jj2);
             }
 
-            job = ggml_threadpool_chunk_add(params->threadpool, 1);
+            job = (params->nth > 1) ? ggml_threadpool_chunk_add(params->threadpool, 1) : (job + 1);
         }
 
-        ggml_barrier(params->threadpool);
+        if (params->nth > 1) {
+            ggml_barrier(params->threadpool);
+        }
         return;
     }
 

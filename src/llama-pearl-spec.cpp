@@ -584,8 +584,10 @@ struct llama_pearl_engine * llama_pearl_create(
     eng->rng_state           = eng->cfg.seed ? eng->cfg.seed : UINT64_C(42);
     eng->stats.current_gamma = eng->current_gamma;
 
-    // Launch persistent async draft worker thread.
-    eng->worker = std::thread(&llama_pearl_engine::worker_loop, eng);
+    // Launch persistent async draft worker thread only when overlap is enabled with a draft callback.
+    if (eng->cfg.enable_overlap && eng->draft_fn) {
+        eng->worker = std::thread(&llama_pearl_engine::worker_loop, eng);
+    }
     return eng;
 }
 
@@ -620,7 +622,8 @@ bool llama_pearl_prefetch_async(
         int32_t                          n_prefix,
         int32_t                          n_past,
         int32_t                          n_draft) {
-    if (!engine || !predicted_prefix || n_prefix <= 0 || n_draft <= 0) {
+    if (!engine || !engine->cfg.enable_overlap || !engine->draft_fn ||
+        !predicted_prefix || n_prefix <= 0 || n_draft <= 0) {
         return false;
     }
     const bool need_probs = (engine->cfg.temperature > 0.0f);
@@ -985,19 +988,28 @@ bool llama_pearl_step(
             }
 
             if (post_verify_hit && bg_toks.size() > 1) {
-                // Zero-bubble handoff: cache slots [1..] for the next verify step!
+                // Zero-bubble handoff: cache slots [1..] for the next verify step.
+                // In stochastic mode, only cache when matching draft probabilities are available.
                 const size_t n_next = bg_toks.size() - 1;
-                engine->cached_tokens.assign(bg_toks.begin() + 1, bg_toks.end());
-                if (stochastic && bg_probs.size() >= (1 + n_next) * (size_t) n_vocab) {
+                if (!stochastic) {
+                    engine->cached_tokens.assign(bg_toks.begin() + 1, bg_toks.end());
+                    engine->cached_probs.clear();
+                    engine->cached_anchor = out_emitted[n_accepted];
+                    engine->cached_n_past = n_past + n_draft + 1;
+                    engine->cached_ready  = true;
+                } else if (bg_probs.size() >= (1 + n_next) * (size_t) n_vocab) {
+                    engine->cached_tokens.assign(bg_toks.begin() + 1, bg_toks.end());
                     engine->cached_probs.assign(
                             bg_probs.begin() + (ptrdiff_t) n_vocab,
                             bg_probs.begin() + (ptrdiff_t) ((1 + n_next) * (size_t) n_vocab));
+                    engine->cached_anchor = out_emitted[n_accepted];
+                    engine->cached_n_past = n_past + n_draft + 1;
+                    engine->cached_ready  = true;
                 } else {
+                    engine->cached_tokens.clear();
                     engine->cached_probs.clear();
+                    engine->cached_ready = false;
                 }
-                engine->cached_anchor = out_emitted[n_accepted];
-                engine->cached_n_past = n_past + n_draft + 1;
-                engine->cached_ready  = true;
             } else if (!post_verify_hit) {
                 bg_cancelled = true;
             }

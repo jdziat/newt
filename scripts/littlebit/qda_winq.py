@@ -129,7 +129,7 @@ def reasoning_weighted_kl(
         valid = torch.ones((n_tok,), dtype=torch.bool, device=t_flat.device)
 
     if not bool(valid.any().item()):
-        details = {"weighted_kl": 0.0, "unweighted_kl": 0.0, "fork_kl": 0.0, "mean_entropy": 0.0}
+        details = {"weighted_kl": 0.0, "unweighted_kl": 0.0, "fork_kl": 0.0, "mean_entropy": 0.0, "fork_frac": 0.0}
         return (0.0, details) if return_details else 0.0
 
     ent_valid = ent_tok[valid]
@@ -138,9 +138,11 @@ def reasoning_weighted_kl(
     norm_ent = (ent_tok + 1e-4) / (mean_ent + 1e-4)
     weights = norm_ent.pow(float(entropy_power))
 
-    # Upweight high-entropy reasoning fork/branch tokens
+    # Upweight high-entropy reasoning fork/branch tokens (sort avoids torch.quantile's 2^24 element limit)
     q_clamped = min(max(float(fork_quantile), 0.0), 1.0)
-    fork_thresh = torch.quantile(ent_valid, q_clamped)
+    sorted_ent, _ = torch.sort(ent_valid)
+    idx_q = min(int(q_clamped * (sorted_ent.numel() - 1)), sorted_ent.numel() - 1)
+    fork_thresh = sorted_ent[idx_q]
     is_fork = (ent_tok >= fork_thresh) & valid
     weights = torch.where(is_fork, weights * float(fork_boost), weights)
 

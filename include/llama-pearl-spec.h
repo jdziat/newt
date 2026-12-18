@@ -380,6 +380,7 @@ LLAMA_API bool llama_zaya_fast_top1(
 #ifdef __cplusplus
 } // extern "C"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <vector>

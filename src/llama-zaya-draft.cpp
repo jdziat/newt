@@ -96,6 +96,7 @@ struct llama_zaya_draft {
     static constexpr size_t ZAYA_FAST_CACHE_MAX_ENTRIES = 8;
 
     std::unordered_map<int32_t, std::unique_ptr<zaya_cached_graph>>  gr_base_cache;
+    std::vector<int32_t>                                             gr_base_order;
     std::unordered_map<uint64_t, std::unique_ptr<zaya_cached_graph>> gr_fast_cache;
     std::unordered_map<uint64_t, std::unique_ptr<zaya_cached_graph>> gr_fast_prob_cache;
     std::vector<uint64_t>                                            gr_fast_order;
@@ -122,6 +123,7 @@ struct llama_zaya_draft {
         gr_step_prob.reset();
         gr_step_argmax.reset();
         gr_base_cache.clear();
+        gr_base_order.clear();
         if (sched) {
             ggml_backend_sched_free(sched);
         }
@@ -234,6 +236,7 @@ static bool zaya_draft_ensure_base_buf(llama_zaya_draft * d, int32_t n_hidden) {
     d->gr_step_prob.reset();
     d->gr_step_argmax.reset();
     d->gr_base_cache.clear();
+    d->gr_base_order.clear();
     d->gr_fast_cache.clear();
     d->gr_fast_order.clear();
     d->gr_fast_prob_cache.clear();
@@ -264,11 +267,18 @@ static bool zaya_draft_ensure_base_buf(llama_zaya_draft * d, int32_t n_hidden) {
     }
     d->max_n_hidden = n_hidden;
 
-    // Pre-build persistent single-step graphs bound to the new base_buf
-    if (!zaya_draft_build_step_graph(d, d->gr_step_argmax, false)) {
-        return false;
-    }
-    if (!zaya_draft_build_step_graph(d, d->gr_step_prob, true)) {
+    // Pre-build persistent single-step graphs bound to the new base_buf; roll back base_buf on failure
+    // so subsequent calls cannot observe a non-null base_buf paired with null step graphs.
+    if (!zaya_draft_build_step_graph(d, d->gr_step_argmax, false) ||
+        !zaya_draft_build_step_graph(d, d->gr_step_prob, true)) {
+        d->gr_step_argmax.reset();
+        d->gr_step_prob.reset();
+        ggml_backend_buffer_free(d->buf_base);
+        d->buf_base = nullptr;
+        ggml_free(d->ctx_base);
+        d->ctx_base = nullptr;
+        d->base_buf = nullptr;
+        d->max_n_hidden = 0;
         return false;
     }
     return true;
@@ -279,6 +289,23 @@ static zaya_cached_graph * zaya_draft_get_base_graph(llama_zaya_draft * d, int32
     if (it != d->gr_base_cache.end() && it->second && it->second->gf) {
         return it->second.get();
     }
+    auto store_base = [&](std::unique_ptr<zaya_cached_graph> g) -> zaya_cached_graph * {
+        while (d->gr_base_order.size() >= llama_zaya_draft::ZAYA_FAST_CACHE_MAX_ENTRIES) {
+            const int32_t victim = d->gr_base_order.front();
+            d->gr_base_order.erase(d->gr_base_order.begin());
+            auto vit = d->gr_base_cache.find(victim);
+            if (vit != d->gr_base_cache.end()) {
+                if (d->sched && vit->second && !vit->second->direct_backend) {
+                    ggml_backend_sched_reset(d->sched);
+                }
+                d->gr_base_cache.erase(vit);
+            }
+        }
+        zaya_cached_graph * ptr = g.get();
+        d->gr_base_cache[n_hidden] = std::move(g);
+        d->gr_base_order.push_back(n_hidden);
+        return ptr;
+    };
     auto gr = std::make_unique<zaya_cached_graph>();
     gr->gbuf.resize(ggml_tensor_overhead() * 16 + ggml_graph_overhead());
     ggml_init_params gp{ gr->gbuf.size(), gr->gbuf.data(), true };
@@ -302,9 +329,7 @@ static zaya_cached_graph * zaya_draft_get_base_graph(llama_zaya_draft * d, int32
         if (gr->galloc && ggml_gallocr_alloc_graph(gr->galloc, gr->gf)) {
             gr->direct_backend = true;
             gr->cached_n_hidden = n_hidden;
-            zaya_cached_graph * ptr = gr.get();
-            d->gr_base_cache[n_hidden] = std::move(gr);
-            return ptr;
+            return store_base(std::move(gr));
         }
         if (gr->galloc) {
             ggml_gallocr_free(gr->galloc);
@@ -314,9 +339,7 @@ static zaya_cached_graph * zaya_draft_get_base_graph(llama_zaya_draft * d, int32
 
     gr->direct_backend = false;
     gr->cached_n_hidden = n_hidden;
-    zaya_cached_graph * ptr = gr.get();
-    d->gr_base_cache[n_hidden] = std::move(gr);
-    return ptr;
+    return store_base(std::move(gr));
 }
 
 static zaya_cached_graph * zaya_draft_get_fast_graph(

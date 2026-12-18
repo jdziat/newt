@@ -1030,7 +1030,8 @@ dsv4_batch_host_inputs dsv4_batch_make_inputs(const std::vector<dsv4_seq_group> 
     for (const auto & c : classes) {
         dsv4_batch_host_class h;
         const int64_t ratio = c.ratio, ncm = c.n_comp_max, rc = c.ring_cap, rows = (ratio == 4 ? 2 : 1) * ratio;
-        const int64_t nbm = (Tmax + ratio - 1) / ratio, nbT = B * nbm, nwr = rc > 0 ? std::min(Tmax, rc) : 0;
+        const bool has_ring = ratio > 1 && rc > 0;
+        const int64_t nbm = (Tmax + ratio - 1) / ratio, nbT = B * nbm, nwr = has_ring ? std::min(Tmax, rc) : 0;
         const int64_t min_bucket = dsv4_vis_min_bucket((uint32_t) ratio, c.n_topk);
         std::vector<int64_t> pad_b(B);
         for (int64_t b = 0; b < B; ++b) {
@@ -1039,7 +1040,7 @@ dsv4_batch_host_inputs dsv4_batch_make_inputs(const std::vector<dsv4_seq_group> 
         }
         h.nb = nbT;
         h.rows = rows;
-        if (rc > 0) {
+        if (has_ring) {
             h.ring_gather.resize((size_t) (rc * B));
             h.gather_idx.assign((size_t) (rows * nbT), 0);
             h.pool_mask.assign((size_t) (rows * nbT), 0.0f);
@@ -1057,8 +1058,10 @@ dsv4_batch_host_inputs dsv4_batch_make_inputs(const std::vector<dsv4_seq_group> 
             const auto & g = groups[b];
             const int64_t eb = g.slot * (ncm + 1);   // first row of this slot in the flat entry slab
             h.slots[b] = g.slot;
-            for (int64_t i = 0; i < rc; ++i) {
-                h.ring_gather[b * rc + i] = (int32_t) (g.slot * rc + i);
+            if (has_ring) {
+                for (int64_t i = 0; i < rc; ++i) {
+                    h.ring_gather[b * rc + i] = (int32_t) (g.slot * rc + i);
+                }
             }
             for (int64_t t = 0; t < Tmax; ++t) {
                 h.ent_off[b * Tmax + t] = (float) eb;
@@ -1066,13 +1069,13 @@ dsv4_batch_host_inputs dsv4_batch_make_inputs(const std::vector<dsv4_seq_group> 
             for (int64_t j = 0; j < h.n_pad; ++j) {
                 h.ent_gather[b * h.n_pad + j] = (int32_t) (eb + j);
             }
-            const auto ci = dsv4_comp_make_inputs(ratio, ncm, g.pos0, g.n, rc, pad_b[b]);
+            const auto ci = dsv4_comp_make_inputs(ratio, ncm, g.pos0, g.n, has_ring ? rc : 0, pad_b[b]);
             GGML_ASSERT(ci.nb <= nbm);
             for (int64_t j = 0; j < nbm; ++j) {
                 const int64_t jj = b * nbm + j;
                 if (j >= ci.nb) {
                     h.write_idx[jj] = eb + ncm;                // the slot's scratch column
-                    if (rc > 0) {
+                    if (has_ring) {
                         for (int64_t k = 0; k < rows; ++k) {
                             h.gather_idx[jj * rows + k] = (int32_t) (b * rc);   // finite, unmasked, written nowhere
                         }
@@ -1081,7 +1084,7 @@ dsv4_batch_host_inputs dsv4_batch_make_inputs(const std::vector<dsv4_seq_group> 
                 }
                 h.write_idx[jj] = eb + ci.write_idx[j];
                 h.comp_pos[jj]  = ci.comp_pos[j];
-                if (rc > 0) {
+                if (has_ring) {
                     for (int64_t k = 0; k < rows; ++k) {
                         const int32_t g0 = ci.gather_idx[j * rows + k];
                         h.pool_mask[jj * rows + k]  = ci.pool_mask[j * rows + k];
@@ -1246,7 +1249,7 @@ static ggml_tensor * build_dsv4_attn_core_batched(const dsv4_graph_ctx & g, int 
         const dsv4_batch_class_inputs & ci = bi.cls[dsv4_ratio_slot(ratio)];
         if (hp.dsv4_v41) {
             GGML_ASSERT(shared != nullptr);
-            auto & sh = shared->at(0);
+            auto & sh = shared->at((size_t) dsv4_ratio_slot(ratio));
             const bool strided_views = (dsv4_fuse_mode(g) & DSV4_FUSE_VIEWS) != 0;
             const dsv4_rope rope = dsv4_rope_for(hp, ratio);
             const int sim = dsv4_act_sim_mode(g);
@@ -1279,8 +1282,8 @@ static ggml_tensor * build_dsv4_attn_core_batched(const dsv4_graph_ctx & g, int 
                     }
                     st->idx.written = ggml_set_rows(ctx0, idx_out_flat, ik, ci.write_idx);
                     ggml_build_forward_expand(g.gf, st->idx.written);
-                    sh.index_k = st->idx.written;
-                    sh.comp_n_max = st->idx.n_comp_max;
+                    sh.index_k   = st->idx.written;
+                    sh.idx_n_max = st->idx.n_comp_max;
                 }
                 ggml_tensor * comp_out_flat = ggml_reshape_2d(ctx0, st->comp.out, hd, (st->comp.n_comp_max + 1) * S);
                 ggml_tensor * ck = ggml_reshape_2d(ctx0, dsv4_rope_tail(ctx0, ggml_reshape_3d(ctx0, latent, hd, 1, nbT), ci.comp_pos, (int) hp.n_rot, rope, false, strided_views), hd, nbT);
@@ -1306,7 +1309,7 @@ static ggml_tensor * build_dsv4_attn_core_batched(const dsv4_graph_ctx & g, int 
                     ggml_tensor * wp  = ggml_reshape_3d(ctx0, dsv4_pack_rows(ctx0, wgt, bi.pack_idx), nh, Tmax, B);
                     ggml_tensor * sc;
                     if (dsv4_fuse_mode(g) & DSV4_FUSE_IDXSCORE) {
-                        const size_t slab = (size_t) (sh.comp_n_max + 1) * sh.index_k->nb[1];
+                        const size_t slab = (size_t) (sh.idx_n_max + 1) * sh.index_k->nb[1];
                         ggml_tensor * Ki = ggml_view_3d(ctx0, sh.index_k, dh, n_pad, S, sh.index_k->nb[1], slab, 0);
                         sc = ggml_reshape_2d(ctx0, ggml_dsv4_idx_score_batched(ctx0, Ki, qip, wp, ggml_reshape_3d(ctx0, ci.vis_mask, n_pad, Tmax, B), ci.slots), n_pad, TB);
                     } else {
@@ -1463,7 +1466,7 @@ static ggml_tensor * build_dsv4_attn_layer_groups(const dsv4_graph_ctx & g, int 
             in.pos = rows_of(st->pos, 0, gr.row0, gr.n);
             if (hp.dsv4_v41) {
                 GGML_ASSERT(shared != nullptr);
-                auto & sh = shared->at(gi_idx);
+                auto & sh = shared->at(gi_idx * 2u + (size_t) dsv4_ratio_slot(ratio));
                 if (hp.dsv4_is_kv_source((uint32_t) il)) {
                     dsv4_comp_state comp = slot_comp(st->comp, gr.slot);
                     dsv4_comp_state idx  = st->idx.out ? slot_comp(st->idx, gr.slot) : st->idx;
@@ -1610,7 +1613,7 @@ ggml_tensor * build_dsv4_attn_layer(const dsv4_graph_ctx & g, int il, ggml_tenso
     } else if (ratio != 0) {
         if (hp.dsv4_v41) {
             GGML_ASSERT(shared != nullptr);
-            auto & sh = shared->at(0);
+            auto & sh = shared->at((size_t) dsv4_ratio_slot(ratio));
             st->comp_in.pos = st->pos;
             if (hp.dsv4_is_kv_source((uint32_t) il)) {
                 dsv4_v41_kv_source_step(g, il, ratio, u, &st->comp, &st->idx, st->comp_in, sh);

@@ -2141,15 +2141,6 @@ void server_radix_prefix_cache::set_limit_bytes(size_t limit_bytes) {
     }
 }
 
-uint64_t server_radix_prefix_cache::hash_tokens(const llama_token * data, size_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL ^ (uint64_t) len;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (uint64_t) (uint32_t) data[i];
-        h *= 0x100000001b3ULL;
-    }
-    return h;
-}
-
 bool server_radix_prefix_cache::validate_recurrent_blob(const std::vector<uint8_t> & blob) {
     if (blob.size() < 4u) {
         return false;
@@ -2242,14 +2233,74 @@ void server_radix_prefix_cache::collect_ckpt_nodes(node * n, std::vector<node *>
     }
 }
 
+void server_radix_prefix_cache::collect_kv_only_leaves(node * n, std::vector<node *> & out) const {
+    if (!n) {
+        return;
+    }
+    if (n->parent != nullptr && n->has_kv_prefix && !n->has_any_ckpt() && n->children.empty()) {
+        out.push_back(n);
+    }
+    for (const auto & ch : n->children) {
+        collect_kv_only_leaves(ch.get(), out);
+    }
+}
+
+void server_radix_prefix_cache::evict_kv_only_leaves_if_needed(const node * protected_node) {
+    if (kv_only_leaves_ <= MAX_KV_ONLY_NODES) {
+        return;
+    }
+    while (kv_only_leaves_ > MAX_KV_ONLY_NODES) {
+        std::vector<node *> leaves;
+        collect_kv_only_leaves(root_.get(), leaves);
+        if (leaves.empty()) {
+            kv_only_leaves_ = 0;
+            break;
+        }
+        std::sort(leaves.begin(), leaves.end(), [](const node * a, const node * b) {
+            return a->lru_ts < b->lru_ts;
+        });
+        bool evicted_any = false;
+        for (node * victim : leaves) {
+            if (kv_only_leaves_ <= MAX_KV_ONLY_NODES) {
+                break;
+            }
+            if (victim == protected_node || !is_kv_only_leaf(victim)) {
+                continue;
+            }
+            if (kv_only_leaves_ > 0) {
+                kv_only_leaves_--;
+            }
+            victim->has_kv_prefix = false;
+            victim->turn_boundary_depth = 0;
+            victim->kv_meta.state_type = SERVER_RADIX_STATE_NONE;
+            victim->kv_meta.is_turn_boundary = false;
+            victim->hybrid_kv_meta.state_type = SERVER_RADIX_STATE_NONE;
+            victim->hybrid_kv_meta.is_turn_boundary = false;
+            prune_empty_ancestors(victim);
+            evicted_any = true;
+        }
+        if (!evicted_any) {
+            break;
+        }
+    }
+}
+
 void server_radix_prefix_cache::prune_empty_ancestors(node * n) {
     while (n && n->parent != nullptr && !n->has_any_ckpt() && !n->has_kv_prefix && n->children.empty()) {
         node * p = n->parent;
         auto & siblings = p->children;
+        const size_t prev_sz = siblings.size();
         siblings.erase(
             std::remove_if(siblings.begin(), siblings.end(),
                 [n](const std::unique_ptr<node> & ptr) { return ptr.get() == n; }),
             siblings.end());
+        if (siblings.size() < prev_sz && total_nodes_ > 1) {
+            total_nodes_--;
+        }
+        if (is_kv_only_leaf(p)) {
+            kv_only_leaves_++;
+            break;
+        }
         n = p;
     }
 }
@@ -2266,13 +2317,15 @@ size_t server_radix_prefix_cache::count_nodes(const node * n) const {
 }
 
 size_t server_radix_prefix_cache::num_nodes() const {
-    return root_ ? count_nodes(root_.get()) : 0;
+    return root_ ? total_nodes_ : 0;
 }
 
 void server_radix_prefix_cache::clear() {
     root_            = std::make_unique<node>();
     total_bytes_     = 0;
     num_checkpoints_ = 0;
+    total_nodes_     = 1;
+    kv_only_leaves_  = 0;
 }
 
 size_t server_radix_prefix_cache::evict_to_budget(size_t target_bytes) {
@@ -2358,11 +2411,14 @@ server_radix_prefix_cache::node * server_radix_prefix_cache::insert_path(
         if (!match_child) {
             auto fresh = std::make_unique<node>();
             fresh->block_tokens.assign(seg, seg + block_len);
-            fresh->block_hash   = hash_tokens(seg, block_len);
             fresh->depth_tokens = pos + block_len;
             fresh->lru_ts       = ++clock_;
             fresh->parent       = cur;
+            if (is_kv_only_leaf(cur) && kv_only_leaves_ > 0) {
+                kv_only_leaves_--;
+            }
             cur->children.push_back(std::move(fresh));
+            total_nodes_++;
             cur = cur->children.back().get();
             pos += block_len;
             continue;
@@ -2379,7 +2435,6 @@ server_radix_prefix_cache::node * server_radix_prefix_cache::insert_path(
         // Split `match_child` at `match_lcp` so the shared prefix becomes a branch parent node.
         auto mid = std::make_unique<node>();
         mid->block_tokens.assign(match_child->block_tokens.begin(), match_child->block_tokens.begin() + (ptrdiff_t) match_lcp);
-        mid->block_hash   = hash_tokens(mid->block_tokens.data(), mid->block_tokens.size());
         mid->depth_tokens = pos + match_lcp;
         mid->lru_ts       = ++clock_;
         mid->hit_count    = match_child->hit_count;
@@ -2395,12 +2450,12 @@ server_radix_prefix_cache::node * server_radix_prefix_cache::insert_path(
             }
         }
         old_owned->block_tokens.erase(old_owned->block_tokens.begin(), old_owned->block_tokens.begin() + (ptrdiff_t) match_lcp);
-        old_owned->block_hash = hash_tokens(old_owned->block_tokens.data(), old_owned->block_tokens.size());
         old_owned->parent     = mid.get();
 
         node * mid_raw = mid.get();
         mid_raw->children.push_back(std::move(old_owned));
         cur->children.push_back(std::move(mid));
+        total_nodes_++;
         cur = mid_raw;
         pos += match_lcp;
     }
@@ -2426,15 +2481,22 @@ bool server_radix_prefix_cache::insert_prefix(
         return false;
     }
 
-    const size_t old_bytes = cur->ckpt_blob.size();
-    const bool   had_any   = cur->has_any_ckpt();
+    const size_t old_bytes   = cur->ckpt_blob.size();
+    const bool   had_any     = cur->has_any_ckpt();
+    const bool   was_leaf    = is_kv_only_leaf(cur);
     total_bytes_ = (total_bytes_ >= old_bytes) ? (total_bytes_ - old_bytes) : 0;
     if (!had_any) {
         num_checkpoints_++;
     }
+    if (was_leaf && kv_only_leaves_ > 0) {
+        kv_only_leaves_--;
+    }
     cur->ckpt_blob     = std::move(ckpt_blob);
     cur->kv_meta       = kv_meta;
     cur->has_kv_prefix = true;
+    if (cur->kv_meta.state_type == SERVER_RADIX_STATE_NONE) {
+        cur->kv_meta.state_type = SERVER_RADIX_STATE_RECURRENT_CKPT;
+    }
     if (cur->kv_meta.pos_max < 0) {
         cur->kv_meta.pos_max = (llama_pos) (tokens.size() - 1);
     }
@@ -2478,11 +2540,15 @@ bool server_radix_prefix_cache::insert_hybrid_prefix(
             return false;
         }
 
-        const bool had_any = cur->has_any_ckpt();
+        const bool had_any     = cur->has_any_ckpt();
+        const bool was_leaf    = is_kv_only_leaf(cur);
         const size_t prev_rec_bytes = cur->recurrent_bytes();
         total_bytes_ = (total_bytes_ >= prev_rec_bytes) ? (total_bytes_ - prev_rec_bytes) : 0;
         if (!had_any) {
             num_checkpoints_++;
+        }
+        if (was_leaf && kv_only_leaves_ > 0) {
+            kv_only_leaves_--;
         }
 
         const bool prev_turn = cur->kv_meta.is_turn_boundary || cur->hybrid_kv_meta.is_turn_boundary;
@@ -2509,7 +2575,11 @@ bool server_radix_prefix_cache::insert_hybrid_prefix(
         }
     } else {
         const bool prev_turn = cur->kv_meta.is_turn_boundary || cur->hybrid_kv_meta.is_turn_boundary;
+        const bool was_leaf  = is_kv_only_leaf(cur);
         cur->has_kv_prefix = true;
+        if (!was_leaf && is_kv_only_leaf(cur)) {
+            kv_only_leaves_++;
+        }
         if (!cur->has_recurrent_ckpt()) {
             cur->hybrid_kv_meta                  = kv_meta;
             cur->hybrid_kv_meta.is_turn_boundary = turn_mark;
@@ -2529,6 +2599,7 @@ bool server_radix_prefix_cache::insert_hybrid_prefix(
             refresh_descendant_turn_depths(cur);
         }
         cur->lru_ts = ++clock_;
+        evict_kv_only_leaves_if_needed(cur);
     }
 
     return true;

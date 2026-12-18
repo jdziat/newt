@@ -285,7 +285,25 @@ void scan_ollama_store(
                 }
             }
             out.push_back(std::move(m));
+        } catch (const std::exception & e) {
+            std::error_code log_ec;
+            const fs::path log_dir = get_newt_logs_dir();
+            fs::create_directories(log_dir, log_ec);
+            std::ofstream lof(log_dir / "discover.log", std::ios::app);
+            if (lof.is_open()) {
+                lof << "Skipping unreadable Ollama manifest " << it->path().string()
+                    << ": " << e.what() << "\n";
+            }
+            continue;
         } catch (...) {
+            std::error_code log_ec;
+            const fs::path log_dir = get_newt_logs_dir();
+            fs::create_directories(log_dir, log_ec);
+            std::ofstream lof(log_dir / "discover.log", std::ios::app);
+            if (lof.is_open()) {
+                lof << "Skipping unreadable Ollama manifest " << it->path().string()
+                    << ": unknown exception\n";
+            }
             continue;
         }
     }

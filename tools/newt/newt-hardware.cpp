@@ -5,6 +5,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <mutex>
@@ -27,6 +28,13 @@
 namespace newt {
 
 namespace {
+
+std::string to_lower_ascii(std::string s) {
+    for (char & c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
 
 void ensure_llama_backend_initialized() {
     static std::once_flag once;
@@ -315,6 +323,12 @@ model_fit_report check_model_fit(
     r.model_bytes = info.total_shards_size > 0 ? info.total_shards_size : info.file_size;
     r.total_layers = info.n_layers;
     r.recommended_threads = std::max<int32_t>(1, hw.cpu_physical_cores);
+    const std::string arch_lower = to_lower_ascii(info.architecture);
+    // High-core-count CPUs (>48 physical cores) suffer cross-CCD barrier contention on tiny
+    // per-token decode ops in top-1 MoE architectures like ZAYA; cap decode threads at 48.
+    if (arch_lower == "zaya" && r.recommended_threads > 48) {
+        r.recommended_threads = 48;
+    }
 
     if (target_ctx == 0) {
         target_ctx = 4096;
@@ -483,7 +497,7 @@ model_fit_report check_model_fit(
         r.recommended_args.push_back("-t");
         r.recommended_args.push_back(std::to_string(r.recommended_threads));
     }
-    if (info.architecture == "zaya") {
+    if (arch_lower == "zaya") {
         r.recommended_args.push_back("--think-branch-penalty");
         r.recommended_args.push_back("1.5");
     }

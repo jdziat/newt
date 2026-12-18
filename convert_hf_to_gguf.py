@@ -13327,9 +13327,10 @@ class DeepseekV4Model(TextModel):
 
     @staticmethod
     def _scale_to_f32(dt: str, a: np.ndarray) -> np.ndarray:
-        if dt in ("F8_E8M0", "U8"):   # raw ue8m0 byte: 2**(b-127), 255 = NaN
-            out = np.ldexp(np.float32(1.0), a.astype(np.int32) - 127).astype(np.float32)
-            out[a == 255] = np.nan
+        if dt in ("F8_E8M0", "U8", "I8"):   # raw ue8m0 byte: 2**(b-127), 255 = NaN
+            u8 = a.view(np.uint8)
+            out = np.ldexp(np.float32(1.0), u8.astype(np.int32) - 127).astype(np.float32)
+            out[u8 == 255] = np.nan
             return out
         if dt == "BF16":
             return (a.astype(np.uint32) << 16).view(np.float32)
@@ -13888,7 +13889,7 @@ class DeepseekV41Model(DeepseekV4Model):
                 sb0 = r0 // sc_blk_r
                 sb1 = -(-r1 // sc_blk_r)
                 _, sc_raw = sf_sc.read(sname, sb0, sb1)
-                if sc_dt in ("F8_E8M0", "U8", "I8") and (sc_raw == 255).any():
+                if sc_dt in ("F8_E8M0", "U8", "I8") and (sc_raw.view(np.uint8) == 255).any():
                     raise ValueError(f"deepseek41: {sname} contains e8m0 NaN byte 255 in rows {r0}..{r1}")
                 sc_f32 = self._scale_to_f32(sc_dt, sc_raw)
                 sc_f32 = np.repeat(sc_f32, sc_blk_c, axis=1)[:, :cols]
@@ -13900,6 +13901,8 @@ class DeepseekV41Model(DeepseekV4Model):
                 f32_rows = np.ascontiguousarray(self._f32_rows(dt, sf.read(hf_name, r0, r1)[1], lut), dtype=np.float32)
 
             if qtype == gguf.GGMLQuantizationType.F16:
+                if not np.isfinite(f32_rows).all() or float(np.max(np.abs(f32_rows))) > float(np.finfo(np.float16).max):
+                    raise ValueError(f"deepseek41: {hf_name}: values do not fit float16 (|x| > 65504), refusing to store as F16")
                 q_chunk = f32_rows.astype(np.float16)
             elif qtype == gguf.GGMLQuantizationType.F32:
                 q_chunk = f32_rows
@@ -13959,21 +13962,27 @@ class DeepseekV41Model(DeepseekV4Model):
         h = self.hparams
         w = self.gguf_writer
         K = gguf.Keys.DSV4
+        def req_int(*keys: str) -> int:
+            for k in keys:
+                if k in h and h[k] is not None:
+                    return int(h[k])
+            raise KeyError(f"deepseek41: missing required config key (tried {', '.join(keys)})")
+
         w.add_block_count(self.block_count)
         w.add_context_length(int(h.get("max_position_embeddings", h.get("max_seq_len", 131072))))
-        w.add_embedding_length(int(h.get("hidden_size", h.get("dim"))))
+        w.add_embedding_length(req_int("hidden_size", "dim"))
         vocab_size = int(h["vocab_size"])
         w.add_vocab_size(vocab_size)
-        w.add_head_count(int(h.get("num_attention_heads", h.get("n_heads"))))
+        w.add_head_count(req_int("num_attention_heads", "n_heads"))
         w.add_head_count_kv(int(h.get("num_key_value_heads", 1)))
         w.add_key_length(int(h["head_dim"]))
         w.add_value_length(int(h["head_dim"]))
-        w.add_rope_dimension_count(int(h.get("qk_rope_head_dim", h.get("rope_head_dim"))))
+        w.add_rope_dimension_count(req_int("qk_rope_head_dim", "rope_head_dim"))
         w.add_layer_norm_rms_eps(float(h.get("rms_norm_eps", h.get("norm_eps", 1e-20))))
         w.add_expert_count(int(h["n_routed_experts"]))
-        w.add_expert_used_count(int(h.get("num_experts_per_tok", h.get("n_activated_experts"))))
+        w.add_expert_used_count(req_int("num_experts_per_tok", "n_activated_experts"))
         w.add_expert_shared_count(int(h.get("n_shared_experts", 1)))
-        w.add_expert_feed_forward_length(int(h.get("moe_intermediate_size", h.get("moe_inter_dim"))))
+        w.add_expert_feed_forward_length(req_int("moe_intermediate_size", "moe_inter_dim"))
         w.add_expert_weights_norm(bool(h.get("norm_topk_prob", True)))
         score_func = h.get("scoring_func", h.get("score_func", "sqrtsoftplus"))
         if score_func != "sqrtsoftplus":
@@ -13993,7 +14002,7 @@ class DeepseekV41Model(DeepseekV4Model):
             w.add_rope_scaling_orig_ctx_len(int(h["original_seq_len"]))
             w.add_rope_scaling_yarn_beta_fast(float(h.get("beta_fast", 32.0)))
             w.add_rope_scaling_yarn_beta_slow(float(h.get("beta_slow", 1.0)))
-        w.add_uint32(self._key(K.SLIDING_WINDOW), int(h.get("sliding_window", h.get("window_size"))))
+        w.add_uint32(self._key(K.SLIDING_WINDOW), req_int("sliding_window", "window_size"))
         ratios = [int(r) for r in h["compress_ratios"]]
         if self.sel is not None:
             ratios = [ratios[o] for o in self.sel] + ratios[self.n_orig_main:]
@@ -14022,6 +14031,14 @@ class DeepseekV41Model(DeepseekV4Model):
         idx_sources = [int(i) for i in h.get("index_source_layer_ids", h.get("index_source_layers", []))]
         cand_src = int(h.get("candidate_source_layer_id", h.get("candidate_source_layer", -1)))
         if self.sel is not None:
+            dropped_kv = [i for i in kv_sources if i not in self.layer_remap]
+            dropped_idx = [i for i in idx_sources if i not in self.layer_remap]
+            if dropped_kv or dropped_idx or (cand_src >= 0 and cand_src not in self.layer_remap):
+                logger.warning(
+                    "deepseek41: --layers %r dropped CSA2 source layers (kv=%s, idx=%s, cand=%s)",
+                    self.layers_spec, dropped_kv, dropped_idx,
+                    cand_src if (cand_src >= 0 and cand_src not in self.layer_remap) else None,
+                )
             kv_sources = [self.layer_remap[i] for i in kv_sources if i in self.layer_remap]
             idx_sources = [self.layer_remap[i] for i in idx_sources if i in self.layer_remap]
             cand_src = self.layer_remap[cand_src] if cand_src in self.layer_remap else -1

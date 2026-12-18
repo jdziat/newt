@@ -1870,7 +1870,13 @@ static void ggml_cuda_op_mul_mat(
             }
 
             const bool is_tq4 = (src0->type == GGML_TYPE_TQ4_0);
-            const bool can_cache_q8 = !split && id == ctx.device && src1_on_device && src1_is_contiguous && !is_tq4 &&
+            const bool is_rotated_q8 =
+                is_tq4 ||
+                src0->type == GGML_TYPE_PQ5_0 ||
+                src0->type == GGML_TYPE_PQ3_0 ||
+                src0->type == GGML_TYPE_PQ4_0 ||
+                src0->type == GGML_TYPE_PQ4_1;
+            const bool can_cache_q8 = !split && id == ctx.device && src1_on_device && src1_is_contiguous && !is_rotated_q8 &&
                 (quantize_src1 == quantize_row_q8_1_cuda || quantize_src1 == quantize_mmq_q8_1_cuda);
             void * cache_ptr = can_cache_q8 ? ctx.get_q8_1_cache_buf(src_1_ddq_size) : nullptr;
 
@@ -1908,8 +1914,11 @@ static void ggml_cuda_op_mul_mat(
             } else {
                 dev[id].src1_ddq = dev[id].src1_ddq_alloc.alloc(ctx.pool(id), src_1_ddq_size);
 
-                // TQ4_0: set FWHT buffer before quantize callback
-                if (is_tq4) {
+                // TQ4_0 and non-fused MMQ PolarQuant types (PQ3_0/PQ5_0) require the FWHT scratch buffer.
+                const bool needs_fwht_scratch = is_tq4 ||
+                    (quantize_src1 == quantize_mmq_q8_1_cuda &&
+                     (src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0));
+                if (needs_fwht_scratch) {
                     const size_t fwht_needed = nrows1 * src1_padded_col_size * sizeof(float);
                     set_fwht_buffer(ctx.get_fwht_tmp(fwht_needed), fwht_needed);
                 }
@@ -1922,7 +1931,7 @@ static void ggml_cuda_op_mul_mat(
                     CUDA_CHECK(cudaGetLastError());
                 }
 
-                if (is_tq4) {
+                if (needs_fwht_scratch) {
                     set_fwht_buffer(nullptr, 0);
                 }
             }
@@ -2018,10 +2027,20 @@ static void ggml_cuda_op_mul_mat(
                 }
 
                 if (quantize_src1 && !src1_is_contiguous) {
+                    const bool needs_fwht_scratch = (src0->type == GGML_TYPE_TQ4_0) ||
+                        (quantize_src1 == quantize_mmq_q8_1_cuda &&
+                         (src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0));
+                    if (needs_fwht_scratch) {
+                        const size_t fwht_needed = (size_t) src1_ncols * (size_t) src1_padded_col_size * sizeof(float);
+                        set_fwht_buffer(ctx.get_fwht_tmp(fwht_needed), fwht_needed);
+                    }
                     quantize_src1(
                         src1_ddf_i, nullptr, src1_ddq_i, src0->type, ne10, ne10, ne11*ne10, ne12*ne11*ne10,
                         src1_padded_col_size, src1_ncols, 1, 1, stream);
                     CUDA_CHECK(cudaGetLastError());
+                    if (needs_fwht_scratch) {
+                        set_fwht_buffer(nullptr, 0);
+                    }
                 }
 
                 if (src1_col_0 == 0 && !src0_is_contiguous && i03 % i03_divisor == 0 && i02 % i02_divisor == 0) {
@@ -4031,9 +4050,13 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * out_h
             node->op == GGML_OP_MUL_MAT_LORA) {
             has_pool_ops = true;
         }
-        // TQ4_0/PQ4_1 mmq/custom dispatch allocates FWHT buffer on first call
+        // TQ4_0 / PolarQuant mmq/custom dispatch allocates FWHT scratch/cache buffers on first call
         if (node->op == GGML_OP_MUL_MAT && node->src[0] &&
-                (node->src[0]->type == GGML_TYPE_TQ4_0 || node->src[0]->type == GGML_TYPE_PQ4_1)) {
+                (node->src[0]->type == GGML_TYPE_TQ4_0 ||
+                 node->src[0]->type == GGML_TYPE_PQ3_0 ||
+                 node->src[0]->type == GGML_TYPE_PQ4_0 ||
+                 node->src[0]->type == GGML_TYPE_PQ4_1 ||
+                 node->src[0]->type == GGML_TYPE_PQ5_0)) {
             has_pool_ops = true;
         }
 
@@ -10133,8 +10156,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 ggml_tensor       * wsum  = cgraph->nodes[i + 1];
                                 const bool has_split =
                                     (mm_dn->src[0] && mm_dn->src[0]->buffer && ggml_backend_buft_is_cuda_split(mm_dn->src[0]->buffer->buft)) ||
-                                    (mm_dn->src[1] && mm_dn->src[1]->buffer && ggml_backend_buft_is_cuda_split(mm_dn->src[1]->buffer->buft));
-                                if (!has_split && wsum->src[0] == mm_dn && wsum->src[1] != nullptr &&
+                                    (mm_dn->src[1] && mm_dn->src[1]->buffer && ggml_backend_buft_is_cuda_split(mm_dn->src[1]->buffer->buft)) ||
+                                    (mm_dn->src[2] && mm_dn->src[2]->buffer && ggml_backend_buft_is_cuda_split(mm_dn->src[2]->buffer->buft)) ||
+                                    (wsum->src[1]  && wsum->src[1]->buffer  && ggml_backend_buft_is_cuda_split(wsum->src[1]->buffer->buft));
+                                if (!has_split && wsum->src[0] == mm_dn && wsum->src[1] != nullptr && wsum->src[2] == nullptr &&
                                     !ggml_cuda_tensors_overlap(wsum, mm_dn->src[0]) &&
                                     !ggml_cuda_tensors_overlap(wsum, mm_dn->src[1]) &&
                                     !ggml_cuda_tensors_overlap(wsum, mm_dn->src[2]) &&
@@ -10358,12 +10383,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 const bool has_split =
                                     (gate_n->src[0] && gate_n->src[0]->buffer && ggml_backend_buft_is_cuda_split(gate_n->src[0]->buffer->buft)) ||
                                     (up_n->src[0]   && up_n->src[0]->buffer   && ggml_backend_buft_is_cuda_split(up_n->src[0]->buffer->buft)) ||
-                                    (gate_n->src[1] && gate_n->src[1]->buffer && ggml_backend_buft_is_cuda_split(gate_n->src[1]->buffer->buft));
+                                    (gate_n->src[1] && gate_n->src[1]->buffer && ggml_backend_buft_is_cuda_split(gate_n->src[1]->buffer->buft)) ||
+                                    (up_n->src[1]   && up_n->src[1]->buffer   && ggml_backend_buft_is_cuda_split(up_n->src[1]->buffer->buft)) ||
+                                    (gate_n->src[2] && gate_n->src[2]->buffer && ggml_backend_buft_is_cuda_split(gate_n->src[2]->buffer->buft)) ||
+                                    (up_n->src[2]   && up_n->src[2]->buffer   && ggml_backend_buft_is_cuda_split(up_n->src[2]->buffer->buft));
                                 if (!has_split &&
                                     !ggml_cuda_tensors_overlap(glu, gate_n->src[0]) &&
                                     !ggml_cuda_tensors_overlap(glu, up_n->src[0]) &&
                                     !ggml_cuda_tensors_overlap(glu, gate_n->src[1]) &&
                                     !ggml_cuda_tensors_overlap(glu, gate_n->src[2]) &&
+                                    !ggml_cuda_tensors_overlap(glu, up_n->src[1]) &&
+                                    !ggml_cuda_tensors_overlap(glu, up_n->src[2]) &&
                                     ggml_cuda_op_monomoe_gate_up_swiglu(*cuda_ctx, gate_n, up_n, glu)) {
                                     cuda_ctx->invalidate_q8_1_if_overlaps(glu);
                                     i += 2;

@@ -406,7 +406,10 @@ void llama_memory_dsv4::compute_engram_hashes(llama_seq_id s, int64_t pos0, int6
                 for (uint32_t h = 0; h < n_heads; ++h) {
                     const uint32_t col = ng_off + h;
                     const uint64_t mod = (uint64_t) rolling % (uint64_t) primes[col];
-                    out_ids[(size_t) t * n_cols + col] = (int32_t) (mod + (uint64_t) offsets[col]);
+                    const int64_t  hid = (int64_t) (mod + (uint64_t) offsets[col]);
+                    GGML_ASSERT(hid >= 0 && hid < (int64_t) hp.dsv4_engram_num_embeddings[engram_li] &&
+                                "deepseek4 (v41): engram hash id outside its embedding table");
+                    out_ids[(size_t) t * n_cols + col] = (int32_t) hid;
                 }
             }
         }
@@ -544,9 +547,15 @@ void llama_memory_dsv4::seq_cp(llama_seq_id src, llama_seq_id dst, llama_pos p0,
             }
         }
     }
-    if (!a.engram_tokens.empty() && !d.engram_tokens.empty()) {
-        std::fill(d.engram_tokens.begin(), d.engram_tokens.end(), -1);
+    if (!a.engram_tokens.empty()) {
+        if (d.engram_tokens.empty()) {
+            d.engram_tokens.assign((size_t) n_ctx_, -1);
+        } else {
+            std::fill(d.engram_tokens.begin(), d.engram_tokens.end(), -1);
+        }
         std::copy(a.engram_tokens.begin(), a.engram_tokens.begin() + (size_t) n, d.engram_tokens.begin());
+    } else if (!d.engram_tokens.empty()) {
+        std::fill(d.engram_tokens.begin(), d.engram_tokens.end(), -1);
     }
     d.n = n;
     d.hw = a.hw;
@@ -721,7 +730,7 @@ llama_memory_context_ptr llama_memory_dsv4::init_update(llama_context *, bool) {
 //
 
 static const uint32_t DSV4_STATE_MAGIC   = 0x34565344u;   // "DSV4"
-static const uint32_t DSV4_STATE_VERSION = 2;
+static const uint32_t DSV4_STATE_VERSION = 3;
 
 // The snapshot of ONE slot, in the byte layout of the single-sequence memory (a one-slot memory's snapshots are unchanged). seq_id -1: the only slot of a one-slot memory.
 static llama_seq_id dsv4_snapshot_slot(llama_seq_id seq_id, size_t n_slots) {
@@ -774,7 +783,9 @@ void llama_memory_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id, 
             }
         }
     }
-    if (!sl.engram_tokens.empty() && sl.n > 0) {
+    const uint32_t has_engram = (!sl.engram_tokens.empty() && sl.n > 0) ? 1u : 0u;
+    io.write(&has_engram, sizeof(has_engram));
+    if (has_engram) {
         io.write(sl.engram_tokens.data(), (size_t) sl.n * sizeof(int32_t));
     }
 }
@@ -794,9 +805,10 @@ void llama_memory_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, ll
     io.read_to(pos, sizeof(pos));
     uint64_t lineage[2];
     io.read_to(lineage, sizeof(lineage));
-    if (hdr[0] != DSV4_STATE_MAGIC || hdr[1] != DSV4_STATE_VERSION) {
+    if (hdr[0] != DSV4_STATE_MAGIC || (hdr[1] != 2u && hdr[1] != DSV4_STATE_VERSION)) {
         throw std::runtime_error("deepseek4: not a deepseek4 state snapshot");
     }
+    const uint32_t snap_version = hdr[1];
     if ((hdr[2] != 0) != partial) {
         throw std::runtime_error("deepseek4: snapshot kind (full / PARTIAL_ONLY) does not match the restore flags");
     }
@@ -846,7 +858,25 @@ void llama_memory_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, ll
                 }
             }
         }
-        if (!sl.engram_tokens.empty()) {
+        if (snap_version >= 3u) {
+            uint32_t has_engram = 0u;
+            io.read_to(&has_engram, sizeof(has_engram));
+            if (has_engram > 1u) {
+                throw std::runtime_error("deepseek4: corrupt snapshot engram-token flag");
+            }
+            if (has_engram) {
+                if (sl.engram_tokens.empty()) {
+                    sl.engram_tokens.assign((size_t) n_ctx_, -1);
+                } else {
+                    std::fill(sl.engram_tokens.begin(), sl.engram_tokens.end(), -1);
+                }
+                if (n > 0) {
+                    io.read_to(sl.engram_tokens.data(), (size_t) n * sizeof(int32_t));
+                }
+            } else if (!sl.engram_tokens.empty()) {
+                std::fill(sl.engram_tokens.begin(), sl.engram_tokens.end(), -1);
+            }
+        } else if (!sl.engram_tokens.empty()) {
             std::fill(sl.engram_tokens.begin(), sl.engram_tokens.end(), -1);
             if (n > 0) {
                 io.read_to(sl.engram_tokens.data(), (size_t) n * sizeof(int32_t));

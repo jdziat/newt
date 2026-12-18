@@ -303,13 +303,32 @@ struct chat_render_line {
 };
 
 // ============================================================================
-// Main World-Class TUI Application Controller
+// Main TUI Application Controller
 // ============================================================================
+
+struct bg_job_state {
+    std::mutex mu;
+    std::atomic<bool> running{ false };
+    std::atomic<bool> finished{ false };
+    std::string label;
+    std::vector<std::string> logs;
+    std::chrono::steady_clock::time_point started{};
+};
+
+struct telemetry_state {
+    std::mutex mu;
+    std::atomic<bool> running{ false };
+    std::atomic<bool> finished{ false };
+    hardware_info hw_pending;
+    std::vector<server_record> servers_pending;
+};
 
 class newt_tui_app {
 public:
     newt_tui_app(std::string argv0, std::vector<std::string> extra_dirs, bool headless = false)
-        : argv0_(std::move(argv0)), cli_extra_dirs_(std::move(extra_dirs)), headless_(headless) {
+        : argv0_(std::move(argv0)), cli_extra_dirs_(std::move(extra_dirs)), headless_(headless),
+          bg_state_(std::make_shared<bg_job_state>()),
+          telemetry_state_(std::make_shared<telemetry_state>()) {
         if (!headless_) {
             cfg_ = load_config();
             scr_.set_theme(parse_theme_id(cfg_.theme));
@@ -328,11 +347,31 @@ public:
         if (chat_thread_.joinable()) {
             chat_thread_.join();
         }
+        cancel_active_child();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
         if (bg_thread_.joinable()) {
-            bg_thread_.join();
+            while (bg_state_->running.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (!bg_state_->running.load(std::memory_order_acquire)) {
+                bg_thread_.join();
+            } else {
+                // Safe to detach: worker only references its shared_ptr<bg_job_state>, never `this`.
+                bg_thread_.detach();
+            }
         }
         if (telemetry_thread_.joinable()) {
-            telemetry_thread_.join();
+            while (telemetry_state_->running.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (!telemetry_state_->running.load(std::memory_order_acquire)) {
+                telemetry_thread_.join();
+            } else {
+                // Safe to detach: worker only references its shared_ptr<telemetry_state>, never `this`.
+                telemetry_thread_.detach();
+            }
         }
     }
 
@@ -432,7 +471,9 @@ public:
 
             render();
 
-            const bool animating = bg_running_.load() || chat_streaming_.load() || !toasts_.empty();
+            const bool animating = bg_state_->running.load(std::memory_order_acquire) ||
+                                   chat_streaming_.load(std::memory_order_acquire) ||
+                                   !toasts_.empty();
             const int poll_ms = animating ? 65 : 150;
             const tui_event ev = scr_.poll_event(poll_ms);
             if (ev.key != tui_key::NONE) {
@@ -440,9 +481,9 @@ public:
             }
         }
 
-        stop_async_workers();
         scr_.leave();
         save_config(cfg_);
+        stop_async_workers();
         return 0;
     }
 
@@ -580,7 +621,8 @@ private:
         p.n_gpu_layers = m.fit.n_gpu_layers;
         p.flash_attn = m.fit.use_flash_attn ? 1 : 0;
         p.ple_offload = m.fit.offload_ple_to_cpu ? 1 : -1;
-        if (m.info.has_zaya_diff) {
+        const bool zaya_4b_quant = (m.info.quant_label == "QTIP4B" || m.info.quant_label == "FLUTE4B");
+        if (m.info.has_zaya_diff && !zaya_4b_quant && m.fit.verdict == fit_verdict::FITS_GPU) {
             p.spec_mode = "zaya";
             p.draft_max = 7;
         } else if (!m.mtp_draft_path.empty()) {
@@ -643,66 +685,81 @@ private:
     // Async Background Job Runner
     // ========================================================================
 
-    bool start_bg_job(const std::string & label, std::function<void()> work, std::function<void()> on_done) {
-        if (bg_running_.load()) {
-            push_toast(toast_level::WARN, "Another task is already running: " + bg_label_);
+    static void append_bg_log_to(const std::shared_ptr<bg_job_state> & st, const std::string & line) {
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->logs.push_back(line);
+        if (st->logs.size() > 80) {
+            st->logs.erase(st->logs.begin());
+        }
+    }
+
+    bool start_bg_job(
+            const std::string & label,
+            std::function<void(const std::shared_ptr<bg_job_state> &)> work,
+            std::function<void()> on_done) {
+        if (bg_state_->running.load(std::memory_order_acquire)) {
+            std::string cur_label;
+            {
+                std::lock_guard<std::mutex> lk(bg_state_->mu);
+                cur_label = bg_state_->label;
+            }
+            push_toast(toast_level::WARN, "Another task is already running: " + cur_label);
             return false;
         }
+        // Drain any callback that finished since the last loop iteration before overwriting state.
+        drain_bg_completion();
         if (bg_thread_.joinable()) {
             bg_thread_.join();
         }
-        {
-            std::lock_guard<std::mutex> lk(bg_mu_);
-            bg_label_ = label;
-            bg_logs_.clear();
-            bg_done_cb_ = std::move(on_done);
-            bg_started_ = std::chrono::steady_clock::now();
-        }
-        bg_finished_.store(false);
-        bg_running_.store(true);
-        bg_thread_ = std::thread([this, w = std::move(work)]() {
+        auto st = std::make_shared<bg_job_state>();
+        st->label = label;
+        st->started = std::chrono::steady_clock::now();
+        st->running.store(true, std::memory_order_release);
+        bg_state_ = st;
+        bg_done_cb_ = std::move(on_done);
+        bg_thread_ = std::thread([st, w = std::move(work)]() {
             try {
-                w();
+                w(st);
             } catch (const std::exception & e) {
-                append_bg_log(std::string("Error: ") + e.what());
+                append_bg_log_to(st, std::string("Error: ") + e.what());
             } catch (...) {
-                append_bg_log("Unexpected error in background task.");
+                append_bg_log_to(st, "Unexpected error in background task.");
             }
-            bg_running_.store(false);
-            bg_finished_.store(true);
+            st->finished.store(true, std::memory_order_release);
+            st->running.store(false, std::memory_order_release);
         });
         return true;
     }
 
+    bool start_bg_job(const std::string & label, std::function<void()> work, std::function<void()> on_done) {
+        return start_bg_job(
+            label,
+            [w = std::move(work)](const std::shared_ptr<bg_job_state> &) { w(); },
+            std::move(on_done));
+    }
+
     void append_bg_log(const std::string & line) {
-        std::lock_guard<std::mutex> lk(bg_mu_);
-        bg_logs_.push_back(line);
-        if (bg_logs_.size() > 80) {
-            bg_logs_.erase(bg_logs_.begin());
-        }
+        append_bg_log_to(bg_state_, line);
     }
 
     void drain_bg_completion() {
-        if (!bg_finished_.exchange(false)) {
+        if (!bg_state_->finished.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
         if (bg_thread_.joinable()) {
             bg_thread_.join();
         }
-        std::function<void()> cb;
-        {
-            std::lock_guard<std::mutex> lk(bg_mu_);
-            cb = std::move(bg_done_cb_);
-        }
+        std::function<void()> cb = std::move(bg_done_cb_);
         if (cb) {
             cb();
         }
     }
 
     void maybe_schedule_telemetry_refresh() {
-        if (headless_ || telemetry_running_.load()) {
+        if (headless_ || telemetry_state_->running.load(std::memory_order_acquire)) {
             return;
         }
+        drain_telemetry_completion();
         const auto now = std::chrono::steady_clock::now();
         const int interval_ms = (tab_ == tui_tab::OPS || tab_ == tui_tab::CHAT) ? 2000 : 5000;
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_telemetry_at_).count() < interval_ms) {
@@ -712,32 +769,33 @@ private:
             telemetry_thread_.join();
         }
         last_telemetry_at_ = now;
-        telemetry_running_.store(true);
-        telemetry_finished_.store(false);
-        telemetry_thread_ = std::thread([this]() {
+        auto st = std::make_shared<telemetry_state>();
+        st->running.store(true, std::memory_order_release);
+        telemetry_state_ = st;
+        telemetry_thread_ = std::thread([st]() {
             hardware_info hw_new = detect_hardware(false);
             std::vector<server_record> srv_new = list_servers(true);
             {
-                std::lock_guard<std::mutex> lk(telemetry_mu_);
-                telemetry_hw_pending_ = std::move(hw_new);
-                telemetry_servers_pending_ = std::move(srv_new);
+                std::lock_guard<std::mutex> lk(st->mu);
+                st->hw_pending = std::move(hw_new);
+                st->servers_pending = std::move(srv_new);
             }
-            telemetry_running_.store(false);
-            telemetry_finished_.store(true);
+            st->finished.store(true, std::memory_order_release);
+            st->running.store(false, std::memory_order_release);
         });
     }
 
     void drain_telemetry_completion() {
-        if (!telemetry_finished_.exchange(false)) {
+        if (!telemetry_state_->finished.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
         if (telemetry_thread_.joinable()) {
             telemetry_thread_.join();
         }
         {
-            std::lock_guard<std::mutex> lk(telemetry_mu_);
-            hw_ = std::move(telemetry_hw_pending_);
-            servers_ = std::move(telemetry_servers_pending_);
+            std::lock_guard<std::mutex> lk(telemetry_state_->mu);
+            hw_ = std::move(telemetry_state_->hw_pending);
+            servers_ = std::move(telemetry_state_->servers_pending);
         }
         record_telemetry_sample(hw_);
         refresh_selected_server_logs();
@@ -933,17 +991,18 @@ private:
     }
 
     void action_pull_in_tui(const std::string & spec, const std::string & explicit_file = "") {
-        pull_spec_label_ = explicit_file.empty() ? spec : (spec + " / " + explicit_file);
-        modal_ = modal_kind::PULL_PROGRESS;
         auto res = std::make_shared<pull_result>();
 
-        start_bg_job(
+        const bool started = start_bg_job(
             "Pulling " + spec,
-            [this, spec, explicit_file, res]() {
-                append_bg_log("Target directory: " + get_newt_models_dir());
-                *res = pull_model(spec, explicit_file, "", [this](const std::string & msg) {
-                    append_bg_log(msg);
-                });
+            [spec, explicit_file, res](const std::shared_ptr<bg_job_state> & st) {
+                auto log_fn = [st](const std::string & msg) {
+                    if (st) {
+                        append_bg_log_to(st, msg);
+                    }
+                };
+                log_fn("Target directory: " + get_newt_models_dir());
+                *res = pull_model(spec, explicit_file, "", log_fn);
             },
             [this, res]() {
                 if (res->ok) {
@@ -959,6 +1018,10 @@ private:
                     push_toast(toast_level::ERR, "Pull failed: " + res->error);
                 }
             });
+        if (started) {
+            pull_spec_label_ = explicit_file.empty() ? spec : (spec + " / " + explicit_file);
+            modal_ = modal_kind::PULL_PROGRESS;
+        }
     }
 
     void action_deep_scan() {
@@ -1127,10 +1190,12 @@ private:
             push_toast(toast_level::WARN, "Server is still loading model — wait for ● Healthy then try again.");
             return;
         }
-        if (chat_streaming_.load()) {
+        if (chat_streaming_.load(std::memory_order_acquire)) {
             push_toast(toast_level::WARN, "Already generating — press [Esc] to stop current stream.");
             return;
         }
+        // Drain a just-completed reply before appending the next user prompt.
+        drain_chat_completion();
 
         chat_message user_msg;
         user_msg.role = "user";
@@ -1157,9 +1222,9 @@ private:
             chat_stream_started_ = std::chrono::steady_clock::now();
             chat_pending_result_ = chat_stream_result{};
         }
-        chat_cancel_.store(false);
-        chat_finished_.store(false);
-        chat_streaming_.store(true);
+        chat_cancel_.store(false, std::memory_order_release);
+        chat_finished_.store(false, std::memory_order_release);
+        chat_streaming_.store(true, std::memory_order_release);
 
         chat_thread_ = std::thread([this, req]() {
             chat_stream_result res = stream_chat_completion(
@@ -1175,8 +1240,8 @@ private:
                 std::lock_guard<std::mutex> lk(chat_mu_);
                 chat_pending_result_ = std::move(res);
             }
-            chat_streaming_.store(false);
-            chat_finished_.store(true);
+            chat_finished_.store(true, std::memory_order_release);
+            chat_streaming_.store(false, std::memory_order_release);
         });
     }
 
@@ -2059,7 +2124,7 @@ private:
             }
 
             case modal_kind::PULL_PROGRESS:
-                if (!bg_running_.load() && (ev.key == tui_key::ESC || ev.key == tui_key::ENTER)) {
+                if (!bg_state_->running.load(std::memory_order_acquire) && (ev.key == tui_key::ESC || ev.key == tui_key::ENTER)) {
                     modal_ = modal_kind::NONE;
                 }
                 return;
@@ -2323,7 +2388,7 @@ private:
         scr_.fill_rect(H, 1, W, 1, { p.fg_primary, p.bg_header, ATTR_NONE });
 
         const bool ctrl_c_prompt = ctrl_c_armed_ && std::chrono::steady_clock::now() <= ctrl_c_armed_until_;
-        const int right_reserve = ctrl_c_prompt ? 32 : (bg_running_.load() ? 36 : (chat_streaming_.load() ? 26 : 22));
+        const int right_reserve = ctrl_c_prompt ? 32 : (bg_state_->running.load(std::memory_order_acquire) ? 36 : (chat_streaming_.load(std::memory_order_acquire) ? 26 : 22));
         int col = 2;
         int max_left = std::max(2, W - right_reserve - 2);
         auto hint = [&](const char * k, const char * lbl) {
@@ -2389,13 +2454,13 @@ private:
         // Right-aligned live background job status, double-Ctrl+C warning, or theme badge
         if (ctrl_c_armed_ && std::chrono::steady_clock::now() <= ctrl_c_armed_until_) {
             scr_.put_text_right(H, std::max(2, W - 32), 31, "⚠ Press Ctrl+C again to quit", { p.warn, p.bg_header, ATTR_BOLD });
-        } else if (bg_running_.load()) {
+        } else if (bg_state_->running.load(std::memory_order_acquire)) {
             std::string lbl;
             double secs = 0.0;
             {
-                std::lock_guard<std::mutex> lk(bg_mu_);
-                lbl = bg_label_;
-                secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - bg_started_).count();
+                std::lock_guard<std::mutex> lk(bg_state_->mu);
+                lbl = bg_state_->label;
+                secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - bg_state_->started).count();
             }
             std::ostringstream oss;
             oss << spinner_glyph(tick_) << " " << lbl << " " << std::fixed << std::setprecision(1) << secs << "s";
@@ -3577,7 +3642,7 @@ private:
             const int mh = std::min(H - 4, 14);
             const int mr = std::max(2, (H - mh) / 2);
             const int mc = std::max(2, (W - mw) / 2);
-            const bool active = bg_running_.load();
+            const bool active = bg_state_->running.load(std::memory_order_acquire);
             scr_.draw_panel(mr, mc, mw, mh,
                 active ? (std::string(spinner_glyph(tick_)) + " Pulling Model") : "Pull Complete",
                 active ? "Downloading…" : "Enter / Esc close", true, true);
@@ -3585,8 +3650,8 @@ private:
             scr_.draw_hline(mr + 2, mc + 1, mw - 2, p.border_muted);
             std::vector<std::string> logs;
             {
-                std::lock_guard<std::mutex> lk(bg_mu_);
-                logs = bg_logs_;
+                std::lock_guard<std::mutex> lk(bg_state_->mu);
+                logs = bg_state_->logs;
             }
             const int vis = std::max(1, mh - 5);
             const size_t start = logs.size() > static_cast<size_t>(vis) ? (logs.size() - static_cast<size_t>(vis)) : 0;
@@ -3781,12 +3846,7 @@ private:
 
     // Background worker
     std::thread bg_thread_;
-    std::mutex bg_mu_;
-    std::atomic<bool> bg_running_{ false };
-    std::atomic<bool> bg_finished_{ false };
-    std::string bg_label_;
-    std::vector<std::string> bg_logs_;
-    std::chrono::steady_clock::time_point bg_started_{};
+    std::shared_ptr<bg_job_state> bg_state_;
     std::function<void()> bg_done_cb_;
 
     // Streaming chat worker
@@ -3803,12 +3863,8 @@ private:
 
     // Periodic live telemetry worker
     std::thread telemetry_thread_;
-    std::mutex telemetry_mu_;
-    std::atomic<bool> telemetry_running_{ false };
-    std::atomic<bool> telemetry_finished_{ false };
+    std::shared_ptr<telemetry_state> telemetry_state_;
     std::chrono::steady_clock::time_point last_telemetry_at_{};
-    hardware_info telemetry_hw_pending_;
-    std::vector<server_record> telemetry_servers_pending_;
 };
 
 } // namespace

@@ -762,7 +762,7 @@ struct llama_dynaexq_manager::impl {
 
         const int32_t count = std::min(n_cands, max_out);
         auto cmp = [](const scored_expert_cand & a, const scored_expert_cand & b) {
-            if (std::fabs(a.score - b.score) > 1e-7f) {
+            if (a.score != b.score) {
                 return a.score > b.score;
             }
             return a.expert < b.expert;
@@ -1904,7 +1904,7 @@ int32_t llama_dynaexq_prefetch_speculative(
         }
 
         std::sort(cands.begin(), cands.end(), [](const scored_expert_cand & a, const scored_expert_cand & b) {
-            if (std::fabs(a.score - b.score) > 1e-7f) {
+            if (a.score != b.score) {
                 return a.score > b.score;
             }
             return a.expert < b.expert;
@@ -1964,7 +1964,12 @@ void llama_dynaexq_lookahead_ggml_custom_cb(
     if (n_elems <= 0) {
         return;
     }
-    const int32_t n_ids = (int32_t) std::min<int64_t>(n_elems, 64);
+    const int32_t n_ids = (int32_t) std::min<int64_t>(n_elems, 1024);
+    if (a->buffer && !ggml_backend_buffer_is_host(a->buffer)) {
+        // Custom ops execute on CPU; reading a non-host device tensor via ggml_backend_tensor_get
+        // without owning the producing GPU stream would race async compute and stall inference.
+        return;
+    }
     llama_dynaexq_prefetch_lookahead(cookie->mgr, cookie->layer, (const int32_t *) a->data, n_ids);
 }
 

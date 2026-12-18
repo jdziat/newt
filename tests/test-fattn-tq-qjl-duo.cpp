@@ -56,6 +56,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -652,19 +653,17 @@ static void test_gpu_duo_attention_and_bench(cudaStream_t stream, ggml_backend_t
         ggml_backend_tensor_set(V, v_f16.data(), 0, v_f16.size() * sizeof(ggml_fp16_t));
 
         for (int it = 0; it < N_WARMUP; ++it) {
-            ggml_backend_graph_compute(gpu_backend, gf);
+            CHECK(ggml_backend_graph_compute(gpu_backend, gf) == GGML_STATUS_SUCCESS, "fp16 warmup compute");
         }
         ggml_backend_synchronize(gpu_backend);
 
-        CHECK(cudaEventRecord(ev_start, 0) == cudaSuccess, "record fp16 start");
+        const auto t0_fp16 = std::chrono::steady_clock::now();
         for (int it = 0; it < N_ITERS; ++it) {
-            ggml_backend_graph_compute(gpu_backend, gf);
+            CHECK(ggml_backend_graph_compute_async(gpu_backend, gf) == GGML_STATUS_SUCCESS, "fp16 async compute");
         }
-        CHECK(cudaEventRecord(ev_stop, 0) == cudaSuccess, "record fp16 stop");
-        CHECK(cudaEventSynchronize(ev_stop) == cudaSuccess, "sync fp16 stop");
-        float ms_fp16 = 0.0f;
-        CHECK(cudaEventElapsedTime(&ms_fp16, ev_start, ev_stop) == cudaSuccess, "elapsed fp16");
-        us_dense_fp16 = (ms_fp16 * 1000.0f) / (float) N_ITERS;
+        ggml_backend_synchronize(gpu_backend);
+        const auto t1_fp16 = std::chrono::steady_clock::now();
+        us_dense_fp16 = std::chrono::duration<float, std::micro>(t1_fp16 - t0_fp16).count() / (float) N_ITERS;
 
         ggml_backend_buffer_free(bbuf);
         ggml_free(ctx);
@@ -674,7 +673,7 @@ static void test_gpu_duo_attention_and_bench(cudaStream_t stream, ggml_backend_t
     std::printf("    DuoAttention + TQ3-QJL : %.2f us\n", us_duo_tq);
     std::printf("    Dense TQ3-QJL          : %.2f us (Duo speedup = %.2fx)\n",
                 us_dense_tq, (us_duo_tq > 0.0f) ? (us_dense_tq / us_duo_tq) : 0.0f);
-    if (us_dense_fp16 > 0.0f) {
+    if (us_dense_fp16 > 0.0f && us_duo_tq > 0.0f) {
         std::printf("    Dense FP16 FA (ggml)   : %.2f us (Duo+TQ3-QJL speedup = %.2fx)\n",
                     us_dense_fp16, us_dense_fp16 / us_duo_tq);
     }

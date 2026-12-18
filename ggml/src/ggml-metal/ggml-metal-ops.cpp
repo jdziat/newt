@@ -10608,6 +10608,12 @@ bool ggml_metal_moe_megakernel_decode(
         w_router->ne[0] != args->d_in || w_router->ne[1] != args->n_expert || w_router->ne[2] != 1 || w_router->ne[3] != 1) {
         return false;
     }
+    if ((args->has_norm != 0 && w_norm == nullptr) ||
+        (args->has_router_bias != 0 && router_bias == nullptr) ||
+        (args->has_residual != 0 && residual == nullptr) ||
+        (args->has_out_route != 0 && out_ids == nullptr && out_weights == nullptr)) {
+        return false;
+    }
     if (w_norm != nullptr && (w_norm->ne[0] != args->d_in || w_norm->ne[1] != 1 || w_norm->ne[2] != 1 || w_norm->ne[3] != 1)) {
         return false;
     }

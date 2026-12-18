@@ -398,14 +398,20 @@ struct llama_tp_overlap_ctx {
                 dt_ms = elapsed_ms(t0, t1);
             }
 
-            bool should_abort = false;
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                if (rc != 0) {
+            if (rc != 0) {
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
                     if (last_comm_err == 0) {
                         last_comm_err = rc;
                     }
-                    should_abort = true;
+                }
+                // Signal abort BEFORE decrementing pending_jobs so llama_tp_overlap_execute
+                // cannot return and start a subsequent call while this abort is still firing.
+                trigger_abort_unlocked();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                if (rc != 0) {
                     while (!job_queue.empty()) {
                         const ChunkJob dropped = job_queue.front();
                         job_queue.pop_front();
@@ -418,11 +424,7 @@ struct llama_tp_overlap_ctx {
                 slot_busy[job.slot] = false;
                 pending_jobs -= 1;
             }
-            if (should_abort) {
-                trigger_abort_unlocked();
-            } else {
-                cv_main.notify_all();
-            }
+            cv_main.notify_all();
         }
     }
 };
