@@ -588,6 +588,7 @@ struct ggml_state {
 static struct ggml_state g_state = {0};
 
 void ggml_barrier(struct ggml_threadpool * tp) {
+    GGML_ASSERT(tp != NULL);
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
         return;
@@ -1385,6 +1386,8 @@ void ggml_compute_forward_mul_mat(
     //   compute by src0 rows
 
     // TODO: extract to "extra_op"
+    const bool is_serial_subset = (params->threadpool == NULL);
+
 #if GGML_USE_LLAMAFILE
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
@@ -1392,7 +1395,7 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    if (src1_cont) {
+    if (!is_serial_subset && src1_cont) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1412,7 +1415,9 @@ void ggml_compute_forward_mul_mat(
 UseGgmlGemm1:;
 #endif
 
-    if (src1->type != vec_dot_type) {
+    const bool need_convert = (src1->type != vec_dot_type);
+
+    if (need_convert) {
         char * wdata = params->wdata;
 
         const size_t nbw0 = ggml_type_size(vec_dot_type);
@@ -1449,37 +1454,6 @@ UseGgmlGemm1:;
     #endif
     }
 
-    if (ith == 0) {
-        // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
-    }
-
-    ggml_barrier(params->threadpool);
-
-#if GGML_USE_LLAMAFILE
-    if (src1->type != vec_dot_type) {
-        const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-
-        for (int64_t i13 = 0; i13 < ne13; i13++)
-            for (int64_t i12 = 0; i12 < ne12; i12++)
-                if (!llamafile_sgemm(params,
-                                     ne01, ne11, ne00/ggml_blck_size(src0->type),
-                                     (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
-                                     nb01/ggml_type_size(src0->type),
-                                     (const char *)wdata + (i12*ne11 + i13*ne12*ne11)*row_size,
-                                     row_size/ggml_type_size(vec_dot_type),
-                                     (char *)dst->data + i12*nb2 + i13*nb3,
-                                     nb1/ggml_type_size(dst->type),
-                                     src0->type,
-                                     vec_dot_type,
-                                     dst->type))
-                    goto UseGgmlGemm2;
-        return;
-    }
-UseGgmlGemm2:;
-#endif
-
     // This is the size of the first dimension of the result, so we can iterate that way. (see the ASSERT above, these are the same numbers)
     const int64_t nr0 = ne0;
 
@@ -1503,11 +1477,45 @@ UseGgmlGemm2:;
     // If the chunking is poor for the number of threads on this setup, scrap the whole plan.  Re-chunk it by thread.
     //   Also, chunking by thread was measured to have perform better on NUMA systems.  See https://github.com/ggml-org/llama.cpp/pull/6915
     //   In theory, chunking should be just as useful on NUMA and non NUMA systems, but testing disagreed with that.
-    if (nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {
+    if (nth == 1 || nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {
         // distribute the thread work across the inner or outer loop based on which one is larger
         nchunk0 = nr0 > nr1 ? nth : 1; // parallelize by src0 rows
         nchunk1 = nr0 > nr1 ? 1 : nth; // parallelize by src1 rows
     }
+
+    const bool need_chunk_ctr = (nth < nchunk0 * nchunk1);
+    if (need_chunk_ctr && ith == 0) {
+        // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
+        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+    }
+
+    if (nth > 1 && (need_convert || need_chunk_ctr)) {
+        ggml_barrier(params->threadpool);
+    }
+
+#if GGML_USE_LLAMAFILE
+    if (!is_serial_subset && need_convert) {
+        const void* wdata = params->wdata;
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+
+        for (int64_t i13 = 0; i13 < ne13; i13++)
+            for (int64_t i12 = 0; i12 < ne12; i12++)
+                if (!llamafile_sgemm(params,
+                                     ne01, ne11, ne00/ggml_blck_size(src0->type),
+                                     (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
+                                     nb01/ggml_type_size(src0->type),
+                                     (const char *)wdata + (i12*ne11 + i13*ne12*ne11)*row_size,
+                                     row_size/ggml_type_size(vec_dot_type),
+                                     (char *)dst->data + i12*nb2 + i13*nb3,
+                                     nb1/ggml_type_size(dst->type),
+                                     src0->type,
+                                     vec_dot_type,
+                                     dst->type))
+                    goto UseGgmlGemm2;
+        return;
+    }
+UseGgmlGemm2:;
+#endif
 
     // The number of elements in each chunk
     const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
@@ -1657,6 +1665,38 @@ static void ggml_compute_forward_mul_mat_id(
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
+
+    // Fast path: if every (token, slot) id is negative (e.g. super-expert bypass miss or EP padding),
+    // zero dst directly and skip src1 quantization, metadata setup, and the internal barrier.
+    {
+        bool any_active = false;
+        for (int64_t iid1 = 0; iid1 < ids->ne[1] && !any_active; ++iid1) {
+            for (int id = 0; id < n_ids; ++id) {
+                if (*(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]) >= 0) {
+                    any_active = true;
+                    break;
+                }
+            }
+        }
+        if (!any_active) {
+            const int64_t total_pairs = ids->ne[1] * n_ids;
+            if (total_pairs == 1) {
+                const int64_t dr = (ne0 + nth - 1) / nth;
+                const int64_t r0 = dr * ith;
+                const int64_t r1 = MIN(r0 + dr, ne0);
+                if (r0 < r1) {
+                    memset((float *) dst->data + r0, 0, (size_t)(r1 - r0) * sizeof(float));
+                }
+            } else {
+                for (int64_t q = ith; q < total_pairs; q += nth) {
+                    const int64_t iid1 = q / n_ids;
+                    const int64_t id   = q % n_ids;
+                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, (size_t) ne0 * sizeof(float));
+                }
+            }
+            return;
+        }
+    }
 
     void * wdata_cur = params->wdata;
 
@@ -3397,6 +3437,446 @@ struct ggml_cplan ggml_graph_plan(
     return cplan;
 }
 
+static int ggml_cpu_next_compute_node(const struct ggml_cgraph * cgraph, int start_idx) {
+    for (int k = start_idx + 1; k < cgraph->n_nodes; ++k) {
+        const struct ggml_tensor * n = cgraph->nodes[k];
+        if (!ggml_op_is_empty(n->op) && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+static int32_t ggml_cpu_tensor_use_count(const struct ggml_cgraph * cgraph, const struct ggml_tensor * t) {
+    if (!t || !cgraph->use_counts || !cgraph->visited_hash_set.keys || cgraph->visited_hash_set.size == 0) {
+        return -1;
+    }
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
+    if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(cgraph->visited_hash_set.used, pos)) {
+        return -1;
+    }
+    return cgraph->use_counts[pos];
+}
+
+struct ggml_cpu_moe_overlay_match {
+    struct ggml_tensor * csr;
+    const struct ggml_tensor * bias_tbl;
+    const struct ggml_tensor * se_ids;
+    const struct ggml_tensor * se_weights;
+    struct ggml_tensor * dst;
+    int end_idx;
+};
+
+static bool ggml_cpu_match_moe_overlay(
+        const struct ggml_cgraph * cgraph,
+        int node_n,
+        struct ggml_cpu_moe_overlay_match * out) {
+    struct ggml_tensor * base = cgraph->nodes[node_n];
+    if (base->op != GGML_OP_FLUTE_LUT_MUL_MAT_ID && base->op != GGML_OP_QTIP_MUL_MAT_ID) {
+        return false;
+    }
+    const bool is_flute = (base->op == GGML_OP_FLUTE_LUT_MUL_MAT_ID);
+    const struct ggml_tensor * x   = is_flute ? base->src[3] : base->src[4];
+    const struct ggml_tensor * ids = is_flute ? base->src[4] : base->src[5];
+    if (!x || !ids ||
+        x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) ||
+        ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    const int64_t d_in     = x->ne[0];
+    const int64_t d_out    = base->ne[0];
+    const int64_t n_expert = base->src[0]->ne[2];
+
+    struct ggml_tensor * cur_y = base;
+    struct ggml_tensor * csr_node = NULL;
+    const struct ggml_tensor * bias_tbl = NULL;
+    const struct ggml_tensor * se_ids = NULL;
+    const struct ggml_tensor * se_weights = NULL;
+    int end_idx = node_n;
+
+    // Optional CSR + ADD
+    {
+        const int i1 = ggml_cpu_next_compute_node(cgraph, end_idx);
+        const int i2 = (i1 >= 0) ? ggml_cpu_next_compute_node(cgraph, i1) : -1;
+        if (i1 >= 0 && i2 >= 0) {
+            struct ggml_tensor * n1 = cgraph->nodes[i1];
+            struct ggml_tensor * n2 = cgraph->nodes[i2];
+            if (n1->op == GGML_OP_SPARSE_CSR_MUL_MAT_ID &&
+                n1->src[0] != NULL && n1->src[1] != NULL && n1->src[2] != NULL &&
+                n1->src[0]->type == GGML_TYPE_I32 &&
+                n1->src[1]->type == GGML_TYPE_I32 &&
+                (n1->src[2]->type == GGML_TYPE_F16 || n1->src[2]->type == GGML_TYPE_F32) &&
+                ggml_is_contiguous(n1->src[0]) &&
+                ggml_is_contiguous(n1->src[1]) &&
+                ggml_is_contiguous(n1->src[2]) &&
+                n1->src[0]->ne[0] == n_expert * d_out + 1 &&
+                n1->src[1]->ne[0] == n1->src[2]->ne[0] &&
+                n1->src[3] == x && n1->src[4] == ids &&
+                n2->op == GGML_OP_ADD &&
+                ((n2->src[0] == cur_y && n2->src[1] == n1) || (n2->src[0] == n1 && n2->src[1] == cur_y)) &&
+                (cur_y->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (n1->flags    & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                ggml_cpu_tensor_use_count(cgraph, cur_y) == 1 &&
+                ggml_cpu_tensor_use_count(cgraph, n1)    == 1) {
+                csr_node = n1;
+                cur_y    = n2;
+                end_idx  = i2;
+            }
+        }
+    }
+
+    // Optional Bias (GET_ROWS + ADD)
+    {
+        const int i1 = ggml_cpu_next_compute_node(cgraph, end_idx);
+        const int i2 = (i1 >= 0) ? ggml_cpu_next_compute_node(cgraph, i1) : -1;
+        if (i1 >= 0 && i2 >= 0) {
+            struct ggml_tensor * n1 = cgraph->nodes[i1];
+            struct ggml_tensor * n2 = cgraph->nodes[i2];
+            const bool ids_match =
+                n1->src[1] == ids ||
+                (n1->src[1] != NULL && n1->src[1]->view_src == ids &&
+                 n1->src[1]->view_offs == 0 &&
+                 ggml_nelements(n1->src[1]) == ggml_nelements(ids) &&
+                 ggml_is_contiguous(ids));
+            if (n1->op == GGML_OP_GET_ROWS &&
+                n1->src[0] != NULL && n1->src[1] != NULL &&
+                n1->src[0]->type == GGML_TYPE_F32 &&
+                n1->src[0]->ne[0] == d_out &&
+                n1->src[0]->ne[1] == n_expert &&
+                ggml_is_contiguous(n1->src[0]) &&
+                ids_match &&
+                n2->op == GGML_OP_ADD) {
+                const struct ggml_tensor * other = (n2->src[0] == cur_y) ? n2->src[1]
+                                                 : (n2->src[1] == cur_y) ? n2->src[0] : NULL;
+                const bool bias_other_match =
+                    other != NULL &&
+                    (other == n1 ||
+                     (other->view_src == n1 &&
+                      other->view_offs == 0 &&
+                      ggml_nelements(other) == ggml_nelements(n1) &&
+                      ggml_is_contiguous(other)));
+                if (bias_other_match &&
+                    (cur_y->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    (n1->flags    & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    (other->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    ggml_cpu_tensor_use_count(cgraph, cur_y) == 1 &&
+                    ggml_cpu_tensor_use_count(cgraph, n1)    == 1 &&
+                    (other == n1 || ggml_cpu_tensor_use_count(cgraph, other) == 1)) {
+                    bias_tbl = n1->src[0];
+                    cur_y    = n2;
+                    end_idx  = i2;
+                }
+            }
+        }
+    }
+
+    // Optional Super-Expert bypass (supports both topological orders of m_se and inv_mask):
+    //   Order A: SE_ROUTE(0) -> MUL_MAT_ID -> SE_ROUTE(1) -> MUL(y_se, mask) -> SCALE(-1,+1) -> MUL(y, inv) -> ADD
+    //   Order B: SE_ROUTE(0) -> MUL_MAT_ID -> SE_ROUTE(1) -> SCALE(-1,+1) -> MUL -> MUL -> ADD
+    {
+        const int i_r0  = ggml_cpu_next_compute_node(cgraph, end_idx);
+        const int i_se  = (i_r0 >= 0) ? ggml_cpu_next_compute_node(cgraph, i_r0) : -1;
+        const int i_r1  = (i_se >= 0) ? ggml_cpu_next_compute_node(cgraph, i_se) : -1;
+        const int i_a   = (i_r1 >= 0) ? ggml_cpu_next_compute_node(cgraph, i_r1) : -1;
+        const int i_b   = (i_a  >= 0) ? ggml_cpu_next_compute_node(cgraph, i_a)  : -1;
+        const int i_c   = (i_b  >= 0) ? ggml_cpu_next_compute_node(cgraph, i_b)  : -1;
+        const int i_add = (i_c  >= 0) ? ggml_cpu_next_compute_node(cgraph, i_c)  : -1;
+        if (i_add >= 0) {
+            struct ggml_tensor * n_r0  = cgraph->nodes[i_r0];
+            struct ggml_tensor * n_se  = cgraph->nodes[i_se];
+            struct ggml_tensor * n_r1  = cgraph->nodes[i_r1];
+            struct ggml_tensor * n_a   = cgraph->nodes[i_a];
+            struct ggml_tensor * n_b   = cgraph->nodes[i_b];
+            struct ggml_tensor * n_c   = cgraph->nodes[i_c];
+            struct ggml_tensor * n_add = cgraph->nodes[i_add];
+
+            struct ggml_tensor * n_inv = NULL;
+            struct ggml_tensor * n_m1  = NULL;
+            struct ggml_tensor * n_m2  = NULL;
+            if (n_a->op == GGML_OP_MUL && n_b->op == GGML_OP_SCALE && n_c->op == GGML_OP_MUL) {
+                n_m1 = n_a; n_inv = n_b; n_m2 = n_c;
+            } else if (n_a->op == GGML_OP_SCALE && n_b->op == GGML_OP_MUL && n_c->op == GGML_OP_MUL) {
+                n_inv = n_a; n_m1 = n_b; n_m2 = n_c;
+            }
+
+            if (n_inv && n_m1 && n_m2 && n_add->op == GGML_OP_ADD &&
+                n_r0->op == GGML_OP_SUPER_EXPERT_ROUTE && n_r1->op == GGML_OP_SUPER_EXPERT_ROUTE &&
+                n_se->op == GGML_OP_MUL_MAT_ID) {
+                int32_t mode0 = -1, mode1 = -1;
+                memcpy(&mode0, n_r0->op_params, sizeof(mode0));
+                memcpy(&mode1, n_r1->op_params, sizeof(mode1));
+                const float sc_s = ggml_get_op_params_f32(n_inv, 0);
+                const float sc_b = ggml_get_op_params_f32(n_inv, 1);
+
+                size_t se_extra_sz = 0;
+                if (mode0 == 0 && mode1 == 1 &&
+                    n_r0->src[0] == ids && n_r0->src[1] != NULL &&
+                    n_r0->src[1]->type == GGML_TYPE_I32 &&
+                    ggml_is_contiguous(n_r0->src[1]) &&
+                    n_se->src[0] != NULL && n_se->src[1] == x && n_se->src[2] == n_r0 &&
+                    n_se->src[0]->extra == NULL &&
+                    n_se->src[0]->ne[0] == d_in &&
+                    n_se->src[0]->ne[1] == d_out &&
+                    n_r0->src[1]->ne[0] <= n_se->src[0]->ne[2] &&
+                    n_se->src[0]->nb[0] == ggml_type_size(n_se->src[0]->type) &&
+                    type_traits_cpu[n_se->src[0]->type].vec_dot != NULL &&
+                    !ggml_cpu_extra_work_size(1, n_se, &se_extra_sz) &&
+                    n_r1->src[0] == ids && n_r1->src[1] == n_r0->src[1] &&
+                    n_inv->src[0] == n_r1 && sc_s == -1.0f && sc_b == 1.0f) {
+                    const bool m1_is_se = (n_m1->src[0] == n_se && n_m1->src[1] == n_r1) || (n_m1->src[0] == n_r1 && n_m1->src[1] == n_se);
+                    const bool m2_is_y  = (n_m2->src[0] == cur_y && n_m2->src[1] == n_inv) || (n_m2->src[0] == n_inv && n_m2->src[1] == cur_y);
+                    const bool m1_is_y  = (n_m1->src[0] == cur_y && n_m1->src[1] == n_inv) || (n_m1->src[0] == n_inv && n_m1->src[1] == cur_y);
+                    const bool m2_is_se = (n_m2->src[0] == n_se && n_m2->src[1] == n_r1) || (n_m2->src[0] == n_r1 && n_m2->src[1] == n_se);
+                    const bool add_ok   = (n_add->src[0] == n_m1 && n_add->src[1] == n_m2) || (n_add->src[0] == n_m2 && n_add->src[1] == n_m1);
+                    if (((m1_is_se && m2_is_y) || (m1_is_y && m2_is_se)) && add_ok &&
+                        (cur_y->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        (n_r0->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        (n_se->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        (n_r1->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        (n_inv->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        (n_m1->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        (n_m2->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_cpu_tensor_use_count(cgraph, cur_y) == 1 &&
+                        ggml_cpu_tensor_use_count(cgraph, n_r0)  == 1 &&
+                        ggml_cpu_tensor_use_count(cgraph, n_se)  == 1 &&
+                        ggml_cpu_tensor_use_count(cgraph, n_r1)  == 2 &&
+                        ggml_cpu_tensor_use_count(cgraph, n_inv) == 1 &&
+                        ggml_cpu_tensor_use_count(cgraph, n_m1)  == 1 &&
+                        ggml_cpu_tensor_use_count(cgraph, n_m2)  == 1) {
+                        se_ids     = n_r0->src[1];
+                        se_weights = n_se->src[0];
+                        cur_y      = n_add;
+                        end_idx    = i_add;
+                    }
+                }
+            }
+        }
+    }
+
+    if (end_idx == node_n) {
+        return false;
+    }
+    if (cur_y->type != GGML_TYPE_F32 || cur_y->nb[0] != sizeof(float) ||
+        cur_y->ne[0] != base->ne[0] || cur_y->ne[1] != base->ne[1] || cur_y->ne[2] != base->ne[2] ||
+        cur_y->data == x->data) {
+        return false;
+    }
+
+    out->csr        = csr_node;
+    out->bias_tbl   = bias_tbl;
+    out->se_ids     = se_ids;
+    out->se_weights = se_weights;
+    out->dst        = cur_y;
+    out->end_idx    = end_idx;
+    return true;
+}
+
+static bool ggml_cpu_try_shared_src1_mul_mat(
+        const struct ggml_cgraph * cgraph,
+        int node_n,
+        struct ggml_compute_params * params,
+        int * out_end_idx) {
+    struct ggml_tensor * m0 = cgraph->nodes[node_n];
+    if (m0->op != GGML_OP_MUL_MAT || m0->type != GGML_TYPE_F32 || !ggml_is_contiguous(m0)) {
+        return false;
+    }
+    const struct ggml_tensor * s1 = m0->src[1];
+    const struct ggml_tensor * w0 = m0->src[0];
+    if (!w0 || !s1 || s1->type != GGML_TYPE_F32 || !ggml_is_contiguous(s1)) {
+        return false;
+    }
+    if (s1->ne[1] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1) {
+        return false;
+    }
+    const enum ggml_type wtype = w0->type;
+    const enum ggml_type vdtype = type_traits_cpu[wtype].vec_dot_type;
+    const ggml_vec_dot_t vec_dot = type_traits_cpu[wtype].vec_dot;
+    const ggml_from_float_t from_float = type_traits_cpu[vdtype].from_float;
+    if (!vec_dot || vdtype == GGML_TYPE_F32 || !from_float) {
+        return false;
+    }
+    if (w0->ne[2] != 1 || w0->ne[3] != 1 || w0->nb[0] != ggml_type_size(wtype) || w0->extra != NULL || m0->data == s1->data) {
+        return false;
+    }
+    size_t extra_sz = 0;
+    if (ggml_cpu_extra_work_size(1, m0, &extra_sz)) {
+        return false;
+    }
+
+    struct ggml_tensor * mats[4];
+    mats[0] = m0;
+    int n_mats = 1;
+    int end_idx = node_n;
+
+    for (int k = node_n + 1; k < cgraph->n_nodes && n_mats < 4; ++k) {
+        struct ggml_tensor * mk = cgraph->nodes[k];
+        if (ggml_op_is_empty(mk->op) || (mk->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (mk->op != GGML_OP_MUL_MAT || mk->type != GGML_TYPE_F32 || !ggml_is_contiguous(mk) ||
+            mk->src[1] != s1 || mk->src[0] == NULL || mk->src[0]->type != wtype ||
+            mk->src[0]->ne[2] != 1 || mk->src[0]->ne[3] != 1 ||
+            mk->src[0]->nb[0] != ggml_type_size(wtype) || mk->src[0]->extra != NULL ||
+            mk->data == s1->data) {
+            break;
+        }
+        size_t ex = 0;
+        if (ggml_cpu_extra_work_size(1, mk, &ex)) {
+            break;
+        }
+        mats[n_mats++] = mk;
+        end_idx = k;
+    }
+
+    if (n_mats < 2) {
+        return false;
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t ne10 = s1->ne[0];
+    const size_t bs = ggml_blck_size(vdtype);
+    const size_t nbw0 = ggml_type_size(vdtype);
+    const int64_t b0 = (ith * (ne10 / (int64_t) bs)) / nth;
+    const int64_t b1 = ((ith + 1) * (ne10 / (int64_t) bs)) / nth;
+    if (b0 < b1) {
+        from_float((const float *) s1->data + b0 * (int64_t) bs,
+                   (char *) params->wdata + (size_t) b0 * nbw0,
+                   (b1 - b0) * (int64_t) bs);
+    }
+
+    if (nth > 1) {
+        ggml_barrier(params->threadpool);
+    }
+
+    int64_t row_off[5];
+    row_off[0] = 0;
+    for (int j = 0; j < n_mats; ++j) {
+        row_off[j + 1] = row_off[j] + mats[j]->ne[0];
+    }
+    const int64_t total_rows = row_off[n_mats];
+    const int64_t dr = (total_rows + nth - 1) / nth;
+    const int64_t gr0 = dr * ith;
+    const int64_t gr1 = MIN(gr0 + dr, total_rows);
+
+    for (int j = 0; j < n_mats; ++j) {
+        const int64_t lo = MAX(gr0, row_off[j]);
+        const int64_t hi = MIN(gr1, row_off[j + 1]);
+        if (lo >= hi) {
+            continue;
+        }
+        const struct ggml_tensor * wj = mats[j]->src[0];
+        float * dst_j = (float *) mats[j]->data;
+        const char * w_data = (const char *) wj->data;
+        const size_t nb01 = wj->nb[1];
+        for (int64_t r = lo - row_off[j]; r < hi - row_off[j]; ++r) {
+            vec_dot((int) ne10, &dst_j[r], 0, w_data + (size_t) r * nb01, 0, params->wdata, 0, 1);
+        }
+    }
+
+    *out_end_idx = end_idx;
+    return true;
+}
+
+// Returns true ONLY for small ops whose CPU forward implementation is verified
+// to never invoke ggml_barrier() (or only invokes it when params->nth > 1, as in
+// ggml_compute_forward_mul_mat). Every op added here runs solely on thread 0 with
+// params.nth = 1 while other pool threads wait at the trailing end-of-run barrier.
+static bool ggml_cpu_is_tiny_serial_op(const struct ggml_tensor * node) {
+    if (ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    if (node->extra != NULL) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (node->src[i] && node->src[i]->extra != NULL) {
+            return false;
+        }
+    }
+    const int64_t ne = ggml_nelements(node);
+    switch (node->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SCALE:
+        case GGML_OP_CLAMP:
+        case GGML_OP_UNARY:
+        case GGML_OP_GLU:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_NORM:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_MEAN:
+        case GGML_OP_SUM:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_ROPE:
+        case GGML_OP_CONCAT:
+        case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K:
+        case GGML_OP_REPEAT:
+        case GGML_OP_SUPER_EXPERT_ROUTE: {
+            if (ne > 4096 || ggml_is_quantized(node->type)) {
+                return false;
+            }
+            if (node->src[0] && (ggml_is_quantized(node->src[0]->type) || ggml_nelements(node->src[0]) > 8192)) {
+                return false;
+            }
+            if (node->src[1] && (ggml_is_quantized(node->src[1]->type) || ggml_nelements(node->src[1]) > 8192)) {
+                return false;
+            }
+            size_t extra_sz = 0;
+            return !ggml_cpu_extra_work_size(1, node, &extra_sz);
+        }
+        case GGML_OP_DUP:
+        case GGML_OP_CPY:
+        case GGML_OP_CONT: {
+            if (ne > 4096 || ggml_is_quantized(node->type)) {
+                return false;
+            }
+            if (!node->src[0] || ggml_is_quantized(node->src[0]->type) || ggml_nelements(node->src[0]) > 8192) {
+                return false;
+            }
+            if (node->src[1] && ggml_is_quantized(node->src[1]->type)) {
+                return false;
+            }
+            return true;
+        }
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_SET_ROWS:
+            return ne <= 4096;
+        case GGML_OP_MUL_MAT: {
+            const struct ggml_tensor * s0 = node->src[0];
+            const struct ggml_tensor * s1 = node->src[1];
+            if (!s0 || !s1 || node->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (s0->type != GGML_TYPE_F32 && s0->type != GGML_TYPE_F16) {
+                return false;
+            }
+            // Only serialize L1-resident weight matrices (<= 32 KiB) so larger projections
+            // (e.g. 256 KiB router MLP / 320 KiB CCA conv_grp) stay parallel across cores.
+            if (ggml_nbytes(s0) > 32768) {
+                return false;
+            }
+            const int64_t nr1 = s1->ne[1] * s1->ne[2] * s1->ne[3];
+            if (nr1 > 64 || s0->ne[0] > 2048 || s0->ne[1] > 2048) {
+                return false;
+            }
+            const int64_t macs = s0->ne[0] * s0->ne[1] * nr1;
+            if (macs > 131072) {
+                return false;
+            }
+            size_t extra_sz = 0;
+            return !ggml_cpu_extra_work_size(1, node, &extra_sz);
+        }
+        default:
+            return false;
+    }
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3426,6 +3906,84 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+
+        // Coalesce consecutive tiny single-threadable ops onto thread 0 with a single trailing barrier,
+        // eliminating cross-core barrier overhead and L1/L2 cache-line bouncing on small decode ops.
+        if (params.nth > 1 && ggml_cpu_is_tiny_serial_op(node)) {
+            int run_end = node_n;
+            for (int k = node_n + 1; k < cgraph->n_nodes; ++k) {
+                struct ggml_tensor * next = cgraph->nodes[k];
+                if (ggml_op_is_empty(next->op) || (next->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    run_end = k;
+                    continue;
+                }
+                if (!ggml_cpu_is_tiny_serial_op(next)) {
+                    break;
+                }
+                run_end = k;
+            }
+
+            if (state->ith == 0) {
+                struct ggml_compute_params params_1t = params;
+                params_1t.ith        = 0;
+                params_1t.nth        = 1;
+                params_1t.threadpool = NULL;
+                for (int k = node_n; k <= run_end; ++k) {
+                    struct ggml_tensor * cur_node = cgraph->nodes[k];
+                    if (ggml_op_is_empty(cur_node->op) || (cur_node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                        continue;
+                    }
+                    ggml_compute_forward(&params_1t, cur_node);
+                    if (cplan->abort_callback && cplan->abort_callback(cplan->abort_callback_data)) {
+                        atomic_store_explicit(&tp->abort, run_end + 1, memory_order_relaxed);
+                        tp->ec = GGML_STATUS_ABORTED;
+                        break;
+                    }
+                }
+            }
+
+            node_n = run_end;
+            if (node_n + 1 < cgraph->n_nodes) {
+                ggml_barrier(state->threadpool);
+            }
+            continue;
+        }
+
+        // Fuse FLUTE/QTIP MoE projection + optional CSR residual + bias + Super-Expert bypass into a single pass
+        if (node->op == GGML_OP_FLUTE_LUT_MUL_MAT_ID || node->op == GGML_OP_QTIP_MUL_MAT_ID) {
+            struct ggml_cpu_moe_overlay_match moe_m;
+            if (ggml_cpu_match_moe_overlay(cgraph, node_n, &moe_m)) {
+                ggml_compute_forward_moe_overlay_fused(
+                    &params, node, moe_m.csr, moe_m.bias_tbl, moe_m.se_ids, moe_m.se_weights, moe_m.dst);
+                if (state->ith == 0 && cplan->abort_callback &&
+                        cplan->abort_callback(cplan->abort_callback_data)) {
+                    atomic_store_explicit(&tp->abort, moe_m.end_idx + 1, memory_order_relaxed);
+                    tp->ec = GGML_STATUS_ABORTED;
+                }
+                node_n = moe_m.end_idx;
+                if (node_n + 1 < cgraph->n_nodes) {
+                    ggml_barrier(state->threadpool);
+                }
+                continue;
+            }
+        }
+
+        // Batch consecutive single-vector quantized MUL_MAT ops sharing the same src1 (e.g. Q/K/V_cur/V_del)
+        if (node->op == GGML_OP_MUL_MAT) {
+            int mm_end = node_n;
+            if (ggml_cpu_try_shared_src1_mul_mat(cgraph, node_n, &params, &mm_end)) {
+                if (state->ith == 0 && cplan->abort_callback &&
+                        cplan->abort_callback(cplan->abort_callback_data)) {
+                    atomic_store_explicit(&tp->abort, mm_end + 1, memory_order_relaxed);
+                    tp->ec = GGML_STATUS_ABORTED;
+                }
+                node_n = mm_end;
+                if (node_n + 1 < cgraph->n_nodes) {
+                    ggml_barrier(state->threadpool);
+                }
+                continue;
+            }
         }
 
         ggml_compute_forward(&params, node);

@@ -74,6 +74,14 @@ void ggml_compute_forward_flute_lut_mul_mat(const struct ggml_compute_params * p
 void ggml_compute_forward_flute_lut_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_qtip_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_qtip_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_moe_overlay_fused(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * base,
+        struct ggml_tensor * csr,
+        const struct ggml_tensor * bias_tbl,
+        const struct ggml_tensor * se_ids,
+        const struct ggml_tensor * se_weights,
+        struct ggml_tensor * dst);
 void ggml_compute_forward_dsa_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_mhc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_mhc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
