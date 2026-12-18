@@ -10,9 +10,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // Native ZAYA1.5 Diffusion + Rank-R Markov Draft Head runtime.
@@ -105,12 +108,19 @@ struct llama_zaya_draft {
     zaya_cached_graph         gr_step_prob;
 
     bool                      weights_on_main = false;
+    bool                      is_cpu          = false;
 
     int64_t                   n_embd       = 0;
     int64_t                   n_vocab      = 0;
     int64_t                   markov_rank  = 0;
     uint32_t                  block_size   = 16;
     int32_t                   mask_token   = 4;
+
+    // Reusable scratch buffers for CPU shortlisted Markov rollout (zero per-step heap allocations)
+    std::vector<std::pair<float, int32_t>> cpu_cand;
+    std::vector<float>                     cpu_cand_logits;
+    std::vector<float>                     cpu_e;
+    std::vector<float>                     cpu_w_row;
 
     ~llama_zaya_draft() {
         if (sched) {
@@ -616,6 +626,7 @@ struct llama_zaya_draft * llama_zaya_draft_init(struct llama_context * ctx_tgt) 
     d->backend_main    = main_be;
     d->owns_main       = owns_main;
     d->weights_on_main = zaya_tensor_on_backend(model.zaya_diff_output, d->backend_main);
+    d->is_cpu          = (d->backend_main == nullptr || ggml_backend_is_cpu(d->backend_main));
 
     std::vector<ggml_backend_t> backends;
     backends.push_back(d->backend_main);
@@ -651,6 +662,249 @@ void llama_zaya_draft_free(struct llama_zaya_draft * draft) {
     delete draft;
 }
 
+bool llama_zaya_draft_is_cpu(const struct llama_zaya_draft * draft) {
+    return draft != nullptr && draft->is_cpu;
+}
+
+static int32_t zaya_draft_cpu_shortlist_k() {
+    static const int32_t k = []() -> int32_t {
+        const char * env = std::getenv("LLAMA_ZAYA_DIFF_CPU_SHORTLIST");
+        if (!env || !env[0]) {
+            return 1024;
+        }
+        char * end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end == env || *end != '\0' || v < 0) {
+            return 1024;
+        }
+        return (int32_t) std::min<long>(v, 65536);
+    }();
+    return k;
+}
+
+static bool zaya_draft_read_row_f32(const ggml_tensor * t, int64_t row, float * dst, int64_t n) {
+    const char * src = (const char *) t->data + (size_t) row * t->nb[1];
+    if (t->type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, (size_t) n * sizeof(float));
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    if (!traits || !traits->to_float) {
+        return false;
+    }
+    traits->to_float(src, dst, n);
+    return true;
+}
+
+static int32_t zaya_draft_cpu_rollout(
+        llama_zaya_draft * draft,
+        const float      * hidden,
+        int32_t            n_hidden,
+        llama_token        id_last,
+        int32_t            eff_draft,
+        float              p_min,
+        int32_t            shortlist_k,
+        llama_token      * out_tokens) {
+    const int64_t n_embd     = draft->n_embd;
+    const int64_t n_vocab    = draft->n_vocab;
+    if (n_vocab <= 0) {
+        return 0;
+    }
+    const bool    has_markov = (draft->w2_t != nullptr && draft->model->zaya_diff_markov_w1 != nullptr);
+    const bool    need_probs = (p_min > 0.0f);
+
+    const ggml_tensor * w1   = has_markov ? draft->model->zaya_diff_markov_w1 : nullptr;
+    const ggml_tensor * w2_t = has_markov ? draft->w2_t : nullptr;
+    const int64_t       mr   = draft->markov_rank;
+
+    if (has_markov) {
+        const auto * w1_tr = ggml_get_type_traits(w1->type);
+        const auto * w2_tr = ggml_get_type_traits(w2_t->type);
+        const bool w1_ok = w1->data != nullptr && w1->buffer != nullptr &&
+                           ggml_backend_buffer_is_host(w1->buffer) &&
+                           w1->ne[0] == mr && w1->ne[1] == n_vocab &&
+                           (w1->type == GGML_TYPE_F32 || (w1_tr && w1_tr->to_float));
+        const bool w2_ok = w2_t->data != nullptr && w2_t->buffer != nullptr &&
+                           ggml_backend_buffer_is_host(w2_t->buffer) &&
+                           w2_t->ne[0] == mr && w2_t->ne[1] == n_vocab &&
+                           (w2_t->type == GGML_TYPE_F32 || (w2_tr && w2_tr->to_float));
+        if (!w1_ok || !w2_ok) {
+            return -1;
+        }
+    }
+
+    if (!zaya_draft_ensure_base_buf(draft, n_hidden)) {
+        return -1;
+    }
+    if (!draft->base_buf || !draft->base_buf->data || !draft->base_buf->buffer ||
+        !ggml_backend_buffer_is_host(draft->base_buf->buffer)) {
+        return -1;
+    }
+
+    zaya_cached_graph * gb_ptr = zaya_draft_get_base_graph(draft, n_hidden);
+    if (!gb_ptr) {
+        return -1;
+    }
+    {
+        auto & gb = *gb_ptr;
+        if (!gb.direct_backend) {
+            ggml_backend_sched_reset(draft->sched);
+            if (!ggml_backend_sched_alloc_graph(draft->sched, gb.gf)) {
+                return -1;
+            }
+        }
+        ggml_backend_tensor_set(gb.h_in, hidden, 0, (size_t) n_embd * (size_t) n_hidden * sizeof(float));
+        const ggml_status st = gb.direct_backend
+            ? ggml_backend_graph_compute(draft->backend_main, gb.gf)
+            : ggml_backend_sched_graph_compute(draft->sched, gb.gf);
+        if (st != GGML_STATUS_SUCCESS) {
+            return -1;
+        }
+    }
+
+    const int32_t cand_limit = (int32_t) std::min<int64_t>((int64_t) shortlist_k, n_vocab);
+    if (has_markov) {
+        draft->cpu_e.resize((size_t) mr);
+        draft->cpu_w_row.resize((size_t) mr);
+    }
+
+    auto & cand        = draft->cpu_cand;
+    auto & cand_logits = draft->cpu_cand_logits;
+    const auto cand_better = [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+
+    int32_t cached_col = -1;
+    int32_t n_out      = 0;
+    int32_t prev       = std::clamp<int32_t>(id_last, 0, (int32_t) n_vocab - 1);
+
+    for (int32_t i = 0; i < eff_draft; ++i) {
+        const int32_t col = std::min(i, n_hidden - 1);
+        const float * base_col = (const float *) ((const char *) draft->base_buf->data + (size_t) col * draft->base_buf->nb[1]);
+
+        if (!has_markov) {
+            int32_t best_v = 0;
+            float   best_l = base_col[0];
+            for (int32_t v = 1; v < (int32_t) n_vocab; ++v) {
+                if (base_col[v] > best_l) {
+                    best_l = base_col[v];
+                    best_v = v;
+                }
+            }
+            if (need_probs && i > 0) {
+                const float thresh = best_l - 20.0f;
+                float sum_exp = 0.0f;
+                for (int32_t v = 0; v < (int32_t) n_vocab; ++v) {
+                    if (base_col[v] > thresh) {
+                        sum_exp += std::exp(base_col[v] - best_l);
+                    }
+                }
+                const float p_top = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+                if (p_top < p_min) {
+                    break;
+                }
+            }
+            out_tokens[n_out++] = (llama_token) best_v;
+            prev = best_v;
+            continue;
+        }
+
+        if (col != cached_col) {
+            float max_b = -std::numeric_limits<float>::infinity();
+            for (int32_t v = 0; v < (int32_t) n_vocab; ++v) {
+                if (base_col[v] > max_b) {
+                    max_b = base_col[v];
+                }
+            }
+            cand.clear();
+            const float margins[2] = { 10.0f, 20.0f };
+            for (float margin : margins) {
+                cand.clear();
+                const float cutoff = max_b - margin;
+                for (int32_t v = 0; v < (int32_t) n_vocab; ++v) {
+                    if (base_col[v] >= cutoff) {
+                        cand.emplace_back(base_col[v], v);
+                    }
+                }
+                if ((int32_t) cand.size() >= cand_limit) {
+                    break;
+                }
+            }
+            if ((int32_t) cand.size() < cand_limit) {
+                cand.clear();
+                cand.reserve((size_t) n_vocab);
+                for (int32_t v = 0; v < (int32_t) n_vocab; ++v) {
+                    cand.emplace_back(base_col[v], v);
+                }
+            }
+            if ((int32_t) cand.size() > cand_limit) {
+                std::nth_element(cand.begin(), cand.begin() + cand_limit, cand.end(), cand_better);
+                cand.resize((size_t) cand_limit);
+            }
+            cached_col = col;
+        }
+
+        if (!zaya_draft_read_row_f32(w1, prev, draft->cpu_e.data(), mr)) {
+            return -1;
+        }
+
+        const size_t n_cand = cand.size();
+        if (n_cand == 0) {
+            break;
+        }
+        cand_logits.resize(n_cand);
+
+        const float * e_ptr  = draft->cpu_e.data();
+        float       * wr_ptr = draft->cpu_w_row.data();
+        const bool    w2_f32 = (w2_t->type == GGML_TYPE_F32);
+        const auto    w2_to_float = w2_f32 ? nullptr : ggml_get_type_traits(w2_t->type)->to_float;
+
+        int32_t best_v = cand[0].second;
+        float   best_l = -std::numeric_limits<float>::infinity();
+
+        for (size_t c = 0; c < n_cand; ++c) {
+            const int32_t v    = cand[c].second;
+            const char  * rowp = (const char *) w2_t->data + (size_t) v * w2_t->nb[1];
+            const float * wp   = nullptr;
+            if (w2_f32) {
+                wp = (const float *) rowp;
+            } else {
+                w2_to_float(rowp, wr_ptr, mr);
+                wp = wr_ptr;
+            }
+            float dot = 0.0f;
+            for (int64_t r = 0; r < mr; ++r) {
+                dot += e_ptr[r] * wp[r];
+            }
+            const float logit = cand[c].first + dot;
+            cand_logits[c] = logit;
+            if (logit > best_l || (logit == best_l && v < best_v)) {
+                best_l = logit;
+                best_v = v;
+            }
+        }
+
+        if (need_probs && i > 0) {
+            const float thresh = best_l - 20.0f;
+            float sum_exp = 0.0f;
+            for (size_t c = 0; c < n_cand; ++c) {
+                if (cand_logits[c] > thresh) {
+                    sum_exp += std::exp(cand_logits[c] - best_l);
+                }
+            }
+            const float p_top = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+            if (p_top < p_min) {
+                break;
+            }
+        }
+
+        out_tokens[n_out++] = (llama_token) best_v;
+        prev = best_v;
+    }
+
+    return n_out;
+}
+
 int32_t llama_zaya_draft_step(
         struct llama_zaya_draft * draft,
         const float                  * hidden,
@@ -664,9 +918,27 @@ int32_t llama_zaya_draft_step(
     }
     const int64_t n_embd     = draft->n_embd;
     const int64_t n_vocab    = draft->n_vocab;
+    if (n_vocab <= 0) {
+        return 0;
+    }
     const bool    has_markov = (draft->w2_t != nullptr && draft->model->zaya_diff_markov_w1 != nullptr);
     const bool    need_probs = (p_min > 0.0f);
     const int32_t eff_draft  = (!has_markov && n_hidden == 1) ? 1 : n_draft;
+
+    // On CPU, scanning the full 262K-row w2_t (71 MB) and full-vocab softmax on every draft token
+    // costs >1 GB of DRAM bandwidth per step. Evaluate Markov bias + softmax over the top-K base
+    // candidates in L2 cache instead (~250x less memory traffic; set LLAMA_ZAYA_DIFF_CPU_SHORTLIST=0
+    // for exact full-vocab evaluation).
+    if (draft->is_cpu) {
+        const int32_t shortlist_k = zaya_draft_cpu_shortlist_k();
+        if (shortlist_k > 0) {
+            const int32_t n_cpu = zaya_draft_cpu_rollout(
+                    draft, hidden, n_hidden, id_last, eff_draft, p_min, shortlist_k, out_tokens);
+            if (n_cpu >= 0) {
+                return n_cpu;
+            }
+        }
+    }
 
     // Single-shot GPU fast path (for both p_min <= 0 argmax-only AND p_min > 0 fused argmax + top-1 prob):
     // runs diff_output @ hidden + all eff_draft Markov steps in ONE persistent GPU graph on our

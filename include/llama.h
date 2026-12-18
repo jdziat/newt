@@ -1265,6 +1265,7 @@ extern "C" {
     LLAMA_API int32_t  llama_model_zaya_diff_mask_token(const struct llama_model * model);
     LLAMA_API struct llama_zaya_draft * llama_zaya_draft_init(struct llama_context * ctx_tgt);
     LLAMA_API void     llama_zaya_draft_free(struct llama_zaya_draft * draft);
+    LLAMA_API bool     llama_zaya_draft_is_cpu(const struct llama_zaya_draft * draft);
     // Draft up to n_draft tokens from `hidden` ([n_embd * n_hidden] F32) conditioned on `id_last`.
     // Returns number of drafted tokens written to `out_tokens`.
     LLAMA_API int32_t  llama_zaya_draft_step(
