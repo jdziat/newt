@@ -448,13 +448,13 @@ int main() {
 
         std::vector<raw_buffer> files;
 
-        // reasoning_effort="medium" (nitpick deep-review default) maps to "high" without crashing and includes </think> prefix
+        // reasoning_effort="medium" (nitpick deep-review default) maps to "low" without crashing and includes </think> prefix
         json med_body = base_body;
         med_body["reasoning_effort"] = "medium";
         const auto out_med = oaicompat_chat_params_parse(med_body, p, files);
         CHECK(out_med.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_QWEN4_XML);
         CHECK(out_med.at("thinking_forced_open").get<bool>());
-        CHECK(out_med.at("prompt").get<std::string>().find("Reasoning effort is set to high.") != std::string::npos);
+        CHECK(out_med.at("prompt").get<std::string>().find("Reasoning effort is set to low.") != std::string::npos);
         CHECK(out_med.at("grammar").get<std::string>().find("submit_grades") != std::string::npos);
         CHECK(out_med.at("grammar").get<std::string>().find("read_file") == std::string::npos);
         CHECK(out_med.at("grammar").get<std::string>().find("think-body") != std::string::npos);
