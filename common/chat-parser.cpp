@@ -1576,6 +1576,126 @@ static void common_chat_parse_exaone_moe(common_chat_msg_parser & builder) {
     }
 }
 
+static void common_chat_parse_inkling2(common_chat_msg_parser & builder) {
+    static const std::string k_msg_model = "<|message_model|>";
+    static const std::string k_thinking  = "<|content_thinking|>";
+    static const std::string k_text      = "<|content_text|>";
+    static const std::string k_tool_json = "<|content_invoke_tool_json|>";
+    static const std::string k_end_msg   = "<|end_message|>";
+    static const std::string k_end_samp  = "<|content_model_end_sampling|>";
+
+    const std::string & input = builder.input();
+    size_t pos = builder.pos();
+
+    auto strip_trailing_end_sampling = [&](const std::string & s) -> std::string {
+        const size_t p = s.find(k_end_samp);
+        return p == std::string::npos ? s : s.substr(0, p);
+    };
+
+    // If the prompt prefilled `<|message_model|><|content_text|>` (no-think mode), the output
+    // starts directly with content until `<|end_message|>` or `<|content_model_end_sampling|>`.
+    if (pos < input.size() &&
+        input.compare(pos, k_msg_model.size(), k_msg_model) != 0 &&
+        input.compare(pos, k_thinking.size(), k_thinking) != 0 &&
+        input.compare(pos, k_text.size(), k_text) != 0 &&
+        input.compare(pos, k_tool_json.size(), k_tool_json) != 0) {
+        const size_t next_end = input.find(k_end_msg, pos);
+        const size_t next_blk = input.find(k_msg_model, pos);
+        size_t stop = std::min(next_end, next_blk);
+        if (stop == std::string::npos) {
+            builder.add_content(strip_trailing_end_sampling(input.substr(pos)));
+            builder.move_to(input.size());
+            return;
+        }
+        builder.add_content(strip_trailing_end_sampling(input.substr(pos, stop - pos)));
+        pos = (stop == next_end) ? (stop + k_end_msg.size()) : stop;
+        builder.move_to(pos);
+    }
+
+    while (pos < input.size()) {
+        if (input.compare(pos, k_end_samp.size(), k_end_samp) == 0) {
+            pos += k_end_samp.size();
+            builder.move_to(pos);
+            break;
+        }
+        if (input.compare(pos, k_end_msg.size(), k_end_msg) == 0) {
+            pos += k_end_msg.size();
+            builder.move_to(pos);
+            continue;
+        }
+
+        std::string channel_name;
+        if (input.compare(pos, k_msg_model.size(), k_msg_model) == 0) {
+            pos += k_msg_model.size();
+            const size_t next_tag = input.find("<|content_", pos);
+            if (next_tag == std::string::npos) {
+                if (builder.is_partial()) {
+                    builder.move_to(input.size());
+                    return;
+                }
+                builder.add_content(strip_trailing_end_sampling(input.substr(pos)));
+                builder.move_to(input.size());
+                return;
+            }
+            channel_name = input.substr(pos, next_tag - pos);
+            pos = next_tag;
+        }
+
+        const bool is_think = input.compare(pos, k_thinking.size(), k_thinking) == 0;
+        const bool is_text  = input.compare(pos, k_text.size(), k_text) == 0;
+        const bool is_tool  = input.compare(pos, k_tool_json.size(), k_tool_json) == 0;
+        if (!is_think && !is_text && !is_tool) {
+            const size_t next_m = input.find(k_msg_model, pos);
+            if (next_m == std::string::npos) {
+                builder.add_content(strip_trailing_end_sampling(input.substr(pos)));
+                builder.move_to(input.size());
+                return;
+            }
+            builder.add_content(strip_trailing_end_sampling(input.substr(pos, next_m - pos)));
+            pos = next_m;
+            builder.move_to(pos);
+            continue;
+        }
+
+        pos += is_think ? k_thinking.size() : (is_text ? k_text.size() : k_tool_json.size());
+        const size_t end_pos = input.find(k_end_msg, pos);
+        const std::string body = strip_trailing_end_sampling(
+            end_pos == std::string::npos ? input.substr(pos) : input.substr(pos, end_pos - pos));
+        pos = (end_pos == std::string::npos) ? input.size() : (end_pos + k_end_msg.size());
+        builder.move_to(pos);
+
+        if (is_think) {
+            if (builder.syntax().reasoning_format != COMMON_REASONING_FORMAT_NONE) {
+                builder.add_reasoning_content(body);
+            } else {
+                builder.add_content(body);
+            }
+        } else if (is_text) {
+            builder.add_content(body);
+        } else if (is_tool) {
+            try {
+                auto j = json::parse(body);
+                std::string name = j.contains("name") && j.at("name").is_string()
+                    ? j.at("name").get<std::string>()
+                    : channel_name;
+                std::string args_str = "{}";
+                if (j.contains("args")) {
+                    args_str = j.at("args").is_string() ? j.at("args").get<std::string>() : j.at("args").dump();
+                } else if (j.contains("arguments")) {
+                    args_str = j.at("arguments").is_string() ? j.at("arguments").get<std::string>() : j.at("arguments").dump();
+                }
+                if (!name.empty()) {
+                    builder.add_tool_call(name, "", args_str);
+                }
+            } catch (const std::exception &) {
+                if (!builder.is_partial()) {
+                    builder.add_content(body);
+                }
+            }
+        }
+    }
+}
+
 static void common_chat_parse_content_only(common_chat_msg_parser & builder) {
     builder.try_parse_reasoning("<think>", "</think>");
     builder.add_content(builder.consume_rest());
@@ -2007,6 +2127,9 @@ static void common_chat_parse(common_chat_msg_parser & builder) {
             break;
         case COMMON_CHAT_FORMAT_DEEPSEEK_V4:
             common_chat_parse_deepseek_v4(builder);
+            break;
+        case COMMON_CHAT_FORMAT_INKLING2:
+            common_chat_parse_inkling2(builder);
             break;
         default:
             throw std::runtime_error(std::string("Unsupported format: ") + common_chat_format_name(builder.syntax().format));

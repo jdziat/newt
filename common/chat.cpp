@@ -820,6 +820,7 @@ const char * common_chat_format_name(common_chat_format format) {
         case COMMON_CHAT_FORMAT_DEEPSEEK_V4: return "DeepSeek V4";
         case COMMON_CHAT_FORMAT_QWEN4_XML: return "Qwen4 XML";
         case COMMON_CHAT_FORMAT_ZAYA_XML: return "ZAYA XML";
+        case COMMON_CHAT_FORMAT_INKLING2: return "Inkling 2";
         case COMMON_CHAT_FORMAT_PEG_SIMPLE: return "peg-simple";
         case COMMON_CHAT_FORMAT_PEG_NATIVE: return "peg-native";
         case COMMON_CHAT_FORMAT_PEG_CONSTRUCTED: return "peg-constructed";
@@ -3237,6 +3238,62 @@ static common_chat_params common_chat_params_init_deepseek_v4(const common_chat_
     return data;
 }
 
+static common_chat_params common_chat_params_init_inkling2(const common_chat_template & tmpl, const struct templates_params & inputs) {
+    common_chat_params data;
+    std::optional<json> additional_context;
+
+    // Inkling-2 chat_template.jinja accepts effort_map keys: none, minimal, low, medium, high, xhigh, max (or float in [0.0, 0.99]).
+    // Map OpenAI/Qwen4-style "off" -> "none", and honor enable_thinking=false when no explicit reasoning_effort was provided.
+    bool thinking_disabled = !inputs.enable_thinking;
+    if (inputs.extra_context.is_object() && inputs.extra_context.contains("reasoning_effort") &&
+        !inputs.extra_context.at("reasoning_effort").is_null()) {
+        const auto & re = inputs.extra_context.at("reasoning_effort");
+        if (re.is_string()) {
+            const std::string s = re.get<std::string>();
+            if (s == "off" || s == "none") {
+                thinking_disabled = true;
+                if (s == "off") {
+                    additional_context = json { {"reasoning_effort", "none"} };
+                }
+            } else {
+                thinking_disabled = false;
+            }
+        } else if (re.is_number()) {
+            thinking_disabled = (re.get<double>() <= 0.0);
+        }
+    } else if (thinking_disabled) {
+        additional_context = json { {"reasoning_effort", "none"} };
+    }
+
+    data.prompt = apply(tmpl, inputs, /* messages_override =*/ std::nullopt, /* tools_override =*/ std::nullopt, additional_context);
+    if (inputs.add_generation_prompt && thinking_disabled) {
+        data.prompt += "<|message_model|><|content_text|>";
+    }
+
+    data.format = COMMON_CHAT_FORMAT_INKLING2;
+    data.grammar_lazy = false;
+    data.preserved_tokens = {
+        "<|message_model|>",
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    };
+    data.additional_stops = {
+        "<|content_model_end_sampling|>",
+    };
+    if (!inputs.json_schema.is_null()) {
+        if (!inputs.grammar.empty()) {
+            throw std::runtime_error("Either \"json_schema\" or \"grammar\" can be specified, but not both");
+        }
+        data.grammar = json_schema_to_grammar(inputs.json_schema);
+    } else {
+        data.grammar = inputs.grammar;
+    }
+    return data;
+}
+
 static common_chat_params common_chat_params_init_without_tools(const common_chat_template & tmpl, const struct templates_params & inputs) {
     common_chat_params data;
     std::optional<json> additional_context;
@@ -3679,6 +3736,13 @@ static common_chat_params common_chat_templates_apply_jinja(
         src.find("<tool_calls>[") != std::string::npos &&
         src.find("]</tool_calls>") != std::string::npos) {
         return common_chat_params_init_apriel_1_5(tmpl, params);
+    }
+
+    // Inkling-2-Mini native channel format (<|message_model|><|content_thinking|>/<|content_text|>/<|content_invoke_tool_json|>)
+    if (src.find("<|content_thinking|>") != std::string::npos &&
+        src.find("<|content_text|>") != std::string::npos &&
+        src.find("<|message_model|>") != std::string::npos) {
+        return common_chat_params_init_inkling2(tmpl, params);
     }
 
     // Gemma-4 native tool calling (NOT Gemma-3 pythonic tool_code). Detect by the exact

@@ -362,18 +362,39 @@ void llama_sampler_think_branch_penalty_accept(struct llama_sampler * smpl, llam
         ctx->recent_text.erase(0, ctx->recent_text.size() - k_max_recent);
     }
 
-    static const std::string k_open  = "<think>";
-    static const std::string k_close = "</think>";
-    const size_t pos_open  = ctx->recent_text.rfind(k_open);
-    const size_t pos_close = ctx->recent_text.rfind(k_close);
+    static const std::string k_open      = "<think>";
+    static const std::string k_close     = "</think>";
+    static const std::string k_open_ink  = "<|content_thinking|>";
+    static const std::string k_close_ink = "<|end_message|>";
+    static const std::string k_text_ink  = "<|content_text|>";
+
+    size_t pos_open = std::string::npos;
+    size_t len_open = 0;
+    for (const auto * tag : { &k_open, &k_open_ink }) {
+        const size_t p = ctx->recent_text.rfind(*tag);
+        if (p != std::string::npos && (pos_open == std::string::npos || p > pos_open)) {
+            pos_open = p;
+            len_open = tag->size();
+        }
+    }
+
+    size_t pos_close = std::string::npos;
+    size_t len_close = 0;
+    for (const auto * tag : { &k_close, &k_close_ink, &k_text_ink }) {
+        const size_t p = ctx->recent_text.rfind(*tag);
+        if (p != std::string::npos && (pos_close == std::string::npos || p > pos_close)) {
+            pos_close = p;
+            len_close = tag->size();
+        }
+    }
 
     if (pos_open != std::string::npos || pos_close != std::string::npos) {
         if (pos_close != std::string::npos && (pos_open == std::string::npos || pos_close > pos_open)) {
             ctx->in_think = false;
-            ctx->recent_text.erase(0, pos_close + k_close.size());
+            ctx->recent_text.erase(0, pos_close + len_close);
         } else {
             ctx->in_think = true;
-            ctx->recent_text.erase(0, pos_open + k_open.size());
+            ctx->recent_text.erase(0, pos_open + len_open);
         }
     }
 }
@@ -585,11 +606,11 @@ llama_sampler_think_branch_penalty * tbp_build_ctx(
         }
         if (piece.find('<') != std::string::npos) {
             const std::string tl = tbp_trim_ws(tbp_ascii_lower(piece));
-            if (tl == "<think>") {
+            if (tl == "<think>" || tl == "<|content_thinking|>") {
                 ctx->think_open_tokens.push_back(tok);
                 continue;
             }
-            if (tl == "</think>") {
+            if (tl == "</think>" || tl == "<|end_message|>" || tl == "<|content_text|>") {
                 ctx->think_close_tokens.push_back(tok);
                 continue;
             }
@@ -831,13 +852,17 @@ static llama_sampler_reasoning_budget * rb_build_ctx(
             continue;
         }
         const std::string lower = tbp_ascii_lower(piece);
-        if (lower == "<think>" || lower == "<|start_thinking|>" || lower == "<seed:think>" || lower == "[think]") {
+        if (lower == "<think>" || lower == "<|start_thinking|>" || lower == "<seed:think>" || lower == "[think]" ||
+            lower == "<|content_thinking|>") {
             ctx->think_open_tokens.push_back(tid);
-        } else if (lower == "</think>" || lower == "<|end_thinking|>" || lower == "</seed:think>" || lower == "[/think]") {
+        } else if (lower == "</think>" || lower == "<|end_thinking|>" || lower == "</seed:think>" || lower == "[/think]" ||
+                   lower == "<|end_message|>") {
             ctx->think_close_tokens.push_back(tid);
             if (lower == "</think>" && preferred_close == LLAMA_TOKEN_NULL) {
                 preferred_close = tid;
-            } else if (fallback_close == LLAMA_TOKEN_NULL) {
+            } else if (lower != "<|end_message|>" && fallback_close == LLAMA_TOKEN_NULL) {
+                fallback_close = tid;
+            } else if (lower == "<|end_message|>" && fallback_close == LLAMA_TOKEN_NULL) {
                 fallback_close = tid;
             }
         }
