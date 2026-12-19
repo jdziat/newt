@@ -158,6 +158,22 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_gate_up_swiglu(
         const ggml_tensor         * up_add_ext   = nullptr,
         const ggml_tensor         * gate_add_ext = nullptr);
 
+bool ggml_cuda_op_flute_lut_mul_mat_id_down_w_res(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * flute_node,
+        const ggml_tensor         * csr_node,
+        const ggml_tensor         * bias_src,
+        const ggml_tensor         * se_ids,
+        const ggml_tensor         * se_weights,
+        const ggml_tensor         * weights,
+        const ggml_tensor         * hb,
+        const ggml_tensor         * hs,
+        const ggml_tensor         * res,
+        const ggml_tensor         * rb,
+        const ggml_tensor         * rs,
+        ggml_tensor               * dst,
+        const ggml_tensor         * add_ext = nullptr);
+
 void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_qtip_mul_mat_supported(const ggml_tensor * op);
 

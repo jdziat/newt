@@ -435,3 +435,16 @@ bool ggml_cuda_op_inkling_moe_wsum_sconv_bs1(
         ggml_tensor               * dst_slice,
         ggml_tensor               * dst_out,
         const ggml_tensor         * add_res = nullptr);
+
+// Fused FlatQuant Kronecker OST rotation:
+//   Y[t] = (P_L @ (X[t] * pre_scale) @ P_R^T) * ost_scale
+// Collapses [optional MUL(pre_scale)] -> MUL_MAT(P_R) -> CONT(PERMUTE) -> MUL_MAT(P_L) -> CONT(PERMUTE) -> [optional MUL(ost_scale)]
+// into a single LDS kernel (1 block/token, zero global intermediates).
+bool ggml_cuda_op_flatquant_ost(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * x,
+        const ggml_tensor         * pr,
+        const ggml_tensor         * pl,
+        const ggml_tensor         * pre_scale,
+        const ggml_tensor         * ost_scale,
+        ggml_tensor               * dst);

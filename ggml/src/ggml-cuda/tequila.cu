@@ -789,8 +789,8 @@ static bool zaya_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
 // Eliminates 40 rms_norm_f32_vec4 kernel launches + barriers per token.
 // ------------------------------------------------------------------------------------------------
 
-// 64 blocks (4 rows/block, 2 warps/row on wave32 = 256 threads/block):
-// Cuts redundant residual+norm_w L2 reads 4x (64 blocks vs 256) while saturating all 64 CUs.
+// Dynamic LDS s_xn (8 KiB for d_in=2048 instead of 16 KiB static) + 2-row/block (128 blocks = 2 blocks/CU
+// on R9700, 128 threads = 4 warps/block = 8 waves/CU) with 2x unrolled float4 dot loop.
 static __global__ void k_zaya_norm_router_down_f32_bs1(
         const float * __restrict__ x,
         const float * __restrict__ norm_w,
@@ -804,12 +804,12 @@ static __global__ void k_zaya_norm_router_down_f32_bs1(
         const int64_t              d_in,
         const int64_t              d_out,
         const bool                 eda_scalar) {
-    constexpr int BLOCK_THREADS = 256;
+    constexpr int BLOCK_THREADS = 128;
     constexpr int N_WARPS       = BLOCK_THREADS / WARP_SIZE;
-    constexpr int ROWS_PER_BLK  = 4;
+    constexpr int ROWS_PER_BLK  = 2;
     constexpr int THREADS_ROW   = BLOCK_THREADS / ROWS_PER_BLK; // 64 threads/row
     constexpr int WARPS_ROW     = THREADS_ROW / WARP_SIZE;      // 2 warps/row on wave32, 1 on wave64
-    __shared__ float s_xn[4096]; // normalized x (up to d_in = 4096 -> 16 KiB, zero re-reads!)
+    extern __shared__ float s_xn[];                             // dynamic d_in floats (8 KiB for d_in=2048)
     __shared__ float s_red[N_WARPS];
 
     const int     tid     = (int) threadIdx.x;
@@ -821,13 +821,13 @@ static __global__ void k_zaya_norm_router_down_f32_bs1(
     const float4 * nw4 = (const float4 *) norm_w;
     const int64_t  d4  = d_in >> 2;
 
-    // 1. Load x once into registers (for d_in <= 2048 -> 2 float4s/thread!), compute inv_rms
-    float4 x_reg[2];
-    const bool use_reg = (d4 <= 2 * BLOCK_THREADS);
+    // 1. Load x once into registers (for d_in <= 2048 -> 4 float4s/thread!), compute inv_rms
+    float4 x_reg[4];
+    const bool use_reg = (d4 <= 4 * BLOCK_THREADS);
     float ss = 0.0f;
     if (use_reg) {
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 4; ++i) {
             const int64_t k = (int64_t) i * BLOCK_THREADS + tid;
             if (k < d4) {
                 const float4 xv = x4[k];
@@ -867,7 +867,7 @@ static __global__ void k_zaya_norm_router_down_f32_bs1(
     float4 * out_norm4 = (blockIdx.x == 0) ? (float4 *) out_norm : nullptr;
     if (use_reg) {
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 4; ++i) {
             const int64_t k = (int64_t) i * BLOCK_THREADS + tid;
             if (k < d4) {
                 const float4 xv = x_reg[i];
@@ -900,20 +900,18 @@ static __global__ void k_zaya_norm_router_down_f32_bs1(
     }
     __syncthreads();
 
-    // 3. 4 rows/block, 64 threads/row reading s_xn from LDS and w coalesced from GDDR6
+    // 3. 2 rows/block, 64 threads/row reading s_xn from LDS and w coalesced from GDDR6
     const int     row_local = tid / THREADS_ROW;
     const int     row_tid   = tid & (THREADS_ROW - 1);
     const int64_t r         = r_base + row_local;
     float acc = 0.0f;
     if (r < d_out) {
         const float4 * w4 = (const float4 *) (w + r * d_in);
+        #pragma unroll 2
         for (int64_t k = row_tid; k < d4; k += THREADS_ROW) {
             const float4 wv = w4[k];
             const float4 xn = s_xn4[k];
-            acc = fmaf(wv.x, xn.x, acc);
-            acc = fmaf(wv.y, xn.y, acc);
-            acc = fmaf(wv.z, xn.z, acc);
-            acc = fmaf(wv.w, xn.w, acc);
+            acc = fmaf(wv.x, xn.x, fmaf(wv.y, xn.y, fmaf(wv.z, xn.z, fmaf(wv.w, xn.w, acc))));
         }
     }
     acc = warp_reduce_sum<WARP_SIZE>(acc);
@@ -978,8 +976,9 @@ bool ggml_cuda_op_zaya_norm_router_down(
         return false;
     }
     const bool eda_scalar = (eda_scale != nullptr && eda_scale->ne[0] == 1);
-    const unsigned grid = (unsigned) ((d_out + 3) / 4);
-    k_zaya_norm_router_down_f32_bs1<<<grid, 256, 0, ctx.stream()>>>(
+    const unsigned grid = (unsigned) ((d_out + 1) / 2);
+    const size_t shmem = (size_t) d_in * sizeof(float);
+    k_zaya_norm_router_down_f32_bs1<<<grid, 128, shmem, ctx.stream()>>>(
         (const float *) x->data, (const float *) norm_w->data, eps,
         (const float *) w->data,
         bias ? (const float *) bias->data : nullptr,
@@ -1041,7 +1040,7 @@ static __global__ void k_zaya_norm_qkv_q8_0_f32(
     const int     warp_id = tid / WARP_SIZE;
     const int     lane    = tid & (WARP_SIZE - 1);
     const int64_t tok     = (int64_t) blockIdx.y;
-    const int64_t r       = (int64_t) blockIdx.x * N_WARPS + (int64_t) warp_id;
+    const int64_t r0      = ((int64_t) blockIdx.x * N_WARPS + (int64_t) warp_id) * 2;
     const int64_t total_r = n_q + n_k + n_vc + n_vd;
 
     const float4 * x4    = (const float4 *) (x + tok * d_in);
@@ -1148,43 +1147,63 @@ static __global__ void k_zaya_norm_qkv_q8_0_f32(
     }
     __syncthreads();
 
-    if (r >= total_r) {
+    if (r0 >= total_r) {
         return;
     }
 
-    // 3. Dispatch 1 row per warp (384 blocks = 6 blocks/CU on RDNA4) and execute coalesced Q8_0 DP4A matvec
-    const block_q8_0 * w_row = nullptr;
-    float            * dst_p = nullptr;
-    if (r < n_q) {
-        w_row = (const block_q8_0 *) (wq + (size_t) r * wq_nb1);
-        dst_p = out_q + tok * n_q + r;
-    } else if (r < n_q + n_k) {
-        const int64_t lr = r - n_q;
-        w_row = (const block_q8_0 *) (wk + (size_t) lr * wk_nb1);
-        dst_p = out_k + tok * n_k + lr;
-    } else if (r < n_q + n_k + n_vc) {
-        const int64_t lr = r - n_q - n_k;
-        w_row = (const block_q8_0 *) (wv_cur + (size_t) lr * wvc_nb1);
-        dst_p = out_vc + tok * n_vc + lr;
-    } else {
-        const int64_t lr = r - n_q - n_k - n_vc;
-        w_row = (const block_q8_0 *) (wv_del + (size_t) lr * wvd_nb1);
-        dst_p = out_vd + tok * n_vd + lr;
+    // 3. Dispatch 2 rows per warp (192 blocks = 3 blocks/CU on RDNA4):
+    // cuts redundant RMSNorm + Q8_0 quantization passes 2x and reuses s_xq/s_xd across 2 rows.
+    auto resolve_row = [&](int64_t rr, const block_q8_0 *& w_row, float *& dst_p) {
+        if (rr < n_q) {
+            w_row = (const block_q8_0 *) (wq + (size_t) rr * wq_nb1);
+            dst_p = out_q + tok * n_q + rr;
+        } else if (rr < n_q + n_k) {
+            const int64_t lr = rr - n_q;
+            w_row = (const block_q8_0 *) (wk + (size_t) lr * wk_nb1);
+            dst_p = out_k + tok * n_k + lr;
+        } else if (rr < n_q + n_k + n_vc) {
+            const int64_t lr = rr - n_q - n_k;
+            w_row = (const block_q8_0 *) (wv_cur + (size_t) lr * wvc_nb1);
+            dst_p = out_vc + tok * n_vc + lr;
+        } else {
+            const int64_t lr = rr - n_q - n_k - n_vc;
+            w_row = (const block_q8_0 *) (wv_del + (size_t) lr * wvd_nb1);
+            dst_p = out_vd + tok * n_vd + lr;
+        }
+    };
+
+    const bool has1 = (r0 + 1 < total_r);
+    const block_q8_0 * w_row0 = nullptr;
+    const block_q8_0 * w_row1 = nullptr;
+    float            * dst_p0 = nullptr;
+    float            * dst_p1 = nullptr;
+    resolve_row(r0, w_row0, dst_p0);
+    if (has1) {
+        resolve_row(r0 + 1, w_row1, dst_p1);
     }
 
     const int b_lane = lane >> 3;
     const int j      = lane & 7;
-    float acc = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
     for (int b = b_lane; b < n_blk; b += B_STEP) {
-        const block_q8_0 & blk = w_row[b];
-        const int wq4 = zaya_get_int_b2(blk.qs, j);
-        const int xq4 = s_xq[b * 8 + j];
-        const int dot = ggml_cuda_dp4a(wq4, xq4, 0);
-        acc = fmaf(__half2float(blk.d) * s_xd[b], (float) dot, acc);
+        const int   xq4 = s_xq[b * 8 + j];
+        const float xd  = s_xd[b];
+        const block_q8_0 & blk0 = w_row0[b];
+        acc0 = fmaf(__half2float(blk0.d) * xd, (float) ggml_cuda_dp4a(zaya_get_int_b2(blk0.qs, j), xq4, 0), acc0);
+        if (has1) {
+            const block_q8_0 & blk1 = w_row1[b];
+            acc1 = fmaf(__half2float(blk1.d) * xd, (float) ggml_cuda_dp4a(zaya_get_int_b2(blk1.qs, j), xq4, 0), acc1);
+        }
     }
-    acc = warp_reduce_sum<WARP_SIZE>(acc);
+    acc0 = warp_reduce_sum<WARP_SIZE>(acc0);
+    if (has1) {
+        acc1 = warp_reduce_sum<WARP_SIZE>(acc1);
+    }
     if (lane == 0) {
-        *dst_p = acc;
+        *dst_p0 = acc0;
+        if (has1) {
+            *dst_p1 = acc1;
+        }
     }
 }
 
@@ -1232,9 +1251,10 @@ bool ggml_cuda_op_zaya_norm_qkv_q8_0(
     const int64_t n_vc    = wv_cur->ne[1];
     const int64_t n_vd    = wv_del->ne[1];
     const int64_t total_r = n_q + n_k + n_vc + n_vd;
-    constexpr int BLOCK_THREADS = 256;
-    constexpr int N_WARPS       = BLOCK_THREADS / WARP_SIZE;
-    const dim3 grid((unsigned) ((total_r + N_WARPS - 1) / N_WARPS), (unsigned) n_tok);
+    constexpr int BLOCK_THREADS  = 256;
+    constexpr int N_WARPS        = BLOCK_THREADS / WARP_SIZE;
+    constexpr int ROWS_PER_BLOCK = N_WARPS * 2;
+    const dim3 grid((unsigned) ((total_r + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
 
     k_zaya_norm_qkv_q8_0_f32<<<grid, BLOCK_THREADS, 0, ctx.stream()>>>(
         (const float *) x->data, (const float *) norm_w->data, eps,
@@ -1261,7 +1281,7 @@ static __global__ void k_zaya_wo_res_q8_0_f32(
         float       * __restrict__ dst,
         const int64_t              d_in,
         const int64_t              d_out) {
-    constexpr int BLOCK_THREADS = 128;
+    constexpr int BLOCK_THREADS = 256;
     constexpr int N_WARPS       = BLOCK_THREADS / WARP_SIZE;
     constexpr int B_STEP        = WARP_SIZE >> 3;
     __shared__ int   s_xq[1024]; // up to d_in = 4096
@@ -1276,7 +1296,7 @@ static __global__ void k_zaya_wo_res_q8_0_f32(
     const float4 * x4    = (const float4 *) (x + tok * d_in);
     const int      n_blk = (int) (d_in / QK8_0);
 
-    // 1. Quantize attn_out into Q8_0 LDS blocks (4 consecutive threads / 32-elem block)
+    // 1. Quantize attn_out into Q8_0 LDS blocks (256 threads = 64 blocks in 1 pass for d_in=2048!)
     const int grp = tid >> 2;
     const int sub = tid & 3;
     for (int b = grp; b < n_blk; b += (BLOCK_THREADS >> 2)) {
@@ -1367,7 +1387,7 @@ bool ggml_cuda_op_zaya_wo_res_q8_0(
         (dst->data != res->data && zaya_tensors_overlap(dst, res))) {
         return false;
     }
-    constexpr int BLOCK_THREADS  = 128;
+    constexpr int BLOCK_THREADS  = 256;
     constexpr int N_WARPS        = BLOCK_THREADS / WARP_SIZE;
     constexpr int ROWS_PER_BLOCK = N_WARPS * 2;
     const dim3 grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
@@ -1524,6 +1544,117 @@ static __global__ void k_zaya_router_down_f32_bs1(
     }
 }
 
+// Tiled 32x32 FP32 GEMM + fused bias + EDA residual for prefill (n_tok >= 32, d_in % 16 == 0).
+// Replaces slow hipBLASLt MT8x8x16 on skinny [2048, 256] x [2048, n_tok] F32 router gate_down (~10x faster).
+static __global__ void k_zaya_router_down_tiled_f32(
+        const float * __restrict__ w,
+        const float * __restrict__ x,
+        const float * __restrict__ bias,
+        const float * __restrict__ prev_h,
+        const float * __restrict__ eda_scale,
+        float       * __restrict__ dst,
+        const int64_t              d_in,
+        const int64_t              d_out,
+        const int64_t              n_tok,
+        const bool                 eda_scalar) {
+    __shared__ float s_W[32][17]; // 2.18 KiB, stride 17 -> zero bank conflicts
+    __shared__ float s_X[32][17]; // 2.18 KiB, stride 17 -> zero bank conflicts
+
+    const int     tid = (int) threadIdx.x; // 0..63 (8x8 threads, 4x4 outputs/thread)
+    const int     tr  = tid >> 3;          // 0..7
+    const int     tc  = tid & 7;           // 0..7
+    const int64_t r0  = (int64_t) blockIdx.x * 32;
+    const int64_t t0  = (int64_t) blockIdx.y * 32;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni] = 0.0f;
+        }
+    }
+
+    for (int64_t kb = 0; kb < d_in; kb += 16) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int     idx  = tid + i * 64; // 0..127
+            const int     row  = idx >> 2;     // 0..31
+            const int     col4 = idx & 3;      // 0..3 -> k_off = col4 * 4
+            const int     koff = col4 << 2;
+            const int64_t rg   = r0 + row;
+            if (rg < d_out) {
+                const float4 wv = ((const float4 *) (w + rg * d_in + kb))[col4];
+                s_W[row][koff + 0] = wv.x;
+                s_W[row][koff + 1] = wv.y;
+                s_W[row][koff + 2] = wv.z;
+                s_W[row][koff + 3] = wv.w;
+            } else {
+                s_W[row][koff + 0] = 0.0f;
+                s_W[row][koff + 1] = 0.0f;
+                s_W[row][koff + 2] = 0.0f;
+                s_W[row][koff + 3] = 0.0f;
+            }
+            const int64_t tg = t0 + row;
+            if (tg < n_tok) {
+                const float4 xv = ((const float4 *) (x + tg * d_in + kb))[col4];
+                s_X[row][koff + 0] = xv.x;
+                s_X[row][koff + 1] = xv.y;
+                s_X[row][koff + 2] = xv.z;
+                s_X[row][koff + 3] = xv.w;
+            } else {
+                s_X[row][koff + 0] = 0.0f;
+                s_X[row][koff + 1] = 0.0f;
+                s_X[row][koff + 2] = 0.0f;
+                s_X[row][koff + 3] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float w0 = s_W[tr +  0][kk];
+            const float w1 = s_W[tr +  8][kk];
+            const float w2 = s_W[tr + 16][kk];
+            const float w3 = s_W[tr + 24][kk];
+            const float x0 = s_X[tc +  0][kk];
+            const float x1 = s_X[tc +  8][kk];
+            const float x2 = s_X[tc + 16][kk];
+            const float x3 = s_X[tc + 24][kk];
+            acc[0][0] = fmaf(w0, x0, acc[0][0]); acc[0][1] = fmaf(w0, x1, acc[0][1]);
+            acc[0][2] = fmaf(w0, x2, acc[0][2]); acc[0][3] = fmaf(w0, x3, acc[0][3]);
+            acc[1][0] = fmaf(w1, x0, acc[1][0]); acc[1][1] = fmaf(w1, x1, acc[1][1]);
+            acc[1][2] = fmaf(w1, x2, acc[1][2]); acc[1][3] = fmaf(w1, x3, acc[1][3]);
+            acc[2][0] = fmaf(w2, x0, acc[2][0]); acc[2][1] = fmaf(w2, x1, acc[2][1]);
+            acc[2][2] = fmaf(w2, x2, acc[2][2]); acc[2][3] = fmaf(w2, x3, acc[2][3]);
+            acc[3][0] = fmaf(w3, x0, acc[3][0]); acc[3][1] = fmaf(w3, x1, acc[3][1]);
+            acc[3][2] = fmaf(w3, x2, acc[3][2]); acc[3][3] = fmaf(w3, x3, acc[3][3]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const int64_t r = r0 + tr + mi * 8;
+        if (r >= d_out) {
+            continue;
+        }
+        const float b_val = bias ? bias[r] : 0.0f;
+        const float e_val = (prev_h && eda_scale) ? (eda_scalar ? eda_scale[0] : eda_scale[r]) : 0.0f;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int64_t t = t0 + tc + ni * 8;
+            if (t < n_tok) {
+                float out = acc[mi][ni] + b_val;
+                if (prev_h != nullptr) {
+                    out = fmaf(prev_h[t * d_out + r], e_val, out);
+                }
+                dst[t * d_out + r] = out;
+            }
+        }
+    }
+}
+
 void ggml_cuda_op_zaya_router_down(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor         * w,
@@ -1539,6 +1670,18 @@ void ggml_cuda_op_zaya_router_down(
         return;
     }
     const bool eda_scalar = (eda_scale != nullptr && eda_scale->ne[0] == 1);
+
+    if (n_tok >= 32 && (d_in & 15) == 0) {
+        const dim3 grid((unsigned) ((d_out + 31) / 32), (unsigned) ((n_tok + 31) / 32));
+        k_zaya_router_down_tiled_f32<<<grid, 64, 0, ctx.stream()>>>(
+            (const float *) w->data, (const float *) x->data,
+            bias ? (const float *) bias->data : nullptr,
+            prev_h ? (const float *) prev_h->data : nullptr,
+            eda_scale ? (const float *) eda_scale->data : nullptr,
+            (float *) dst->data, d_in, d_out, n_tok, eda_scalar);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     if (n_tok == 1 && (d_in & 3) == 0) {
         k_zaya_router_down_f32_bs1<<<(unsigned) d_out, 128, 0, ctx.stream()>>>(
@@ -1635,12 +1778,8 @@ static __device__ __forceinline__ void zaya_router_linear_gelu_f32(
         }
         acc = warp_reduce_sum<SUB_WARP>(acc);
         if (sub_lane == 0) {
-            s_out[r] = acc;
+            s_out[r] = zaya_gelu_erf_f32(acc + b[r]);
         }
-    }
-    __syncthreads();
-    if (tid < D) {
-        s_out[tid] = zaya_gelu_erf_f32(s_out[tid] + b[tid]);
     }
     __syncthreads();
 }
@@ -1854,7 +1993,7 @@ static __global__ void k_zaya_router_mlp_topk1_f32(
         for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
             max_l = fmaxf(max_l, __shfl_xor_sync(0xFFFFFFFFu, max_l, mask));
         }
-        const float ex   = (lane < n_out) ? expf(logit - max_l) : 0.0f;
+        const float ex   = (lane < n_out) ? __expf(logit - max_l) : 0.0f;
         const float sum  = warp_reduce_sum<WARP_SIZE>(ex);
         const float prob = (lane < n_out) ? (ex / sum) : 0.0f;
 
@@ -7628,4 +7767,401 @@ void ggml_cuda_op_add_scale(
         (const float *) a->data, (const float *) b->data,
         (float *) dst->data, n, scale, bias);
     CUDA_CHECK(cudaGetLastError());
+}
+
+static __global__ void k_flatquant_ost_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ pr,
+        const float * __restrict__ pl,
+        const float * __restrict__ pre_scale,
+        const float * __restrict__ ost_scale,
+        float       * __restrict__ dst,
+        const int                  d_l,
+        const int                  d_r) {
+    constexpr int BLOCK_THREADS = 256;
+    const int tid  = (int) threadIdx.x;
+    const int t    = (int) blockIdx.x;
+    const int d_in = d_l * d_r;
+
+    const float * xt = x   + (size_t) t * (size_t) d_in;
+    float       * yt = dst + (size_t) t * (size_t) d_in;
+
+    extern __shared__ float smem[];
+    float * s_x   = smem;
+    float * s_mat = smem + d_in;
+
+    // Cooperatively load x[t] (applying optional pre_scale) into s_x[d_l * d_r]
+    if ((((uintptr_t) xt) & 15) == 0 && (d_in & 3) == 0 &&
+        (pre_scale == nullptr || (((uintptr_t) pre_scale) & 15) == 0)) {
+        const float4 * x4  = (const float4 *) xt;
+        float4       * sx4 = (float4 *) s_x;
+        const int      n4  = d_in >> 2;
+        if (pre_scale != nullptr) {
+            const float4 * ps4 = (const float4 *) pre_scale;
+            for (int i = tid; i < n4; i += BLOCK_THREADS) {
+                const float4 xv = x4[i];
+                const float4 pv = ps4[i];
+                sx4[i] = make_float4(xv.x * pv.x, xv.y * pv.y, xv.z * pv.z, xv.w * pv.w);
+            }
+        } else {
+            for (int i = tid; i < n4; i += BLOCK_THREADS) {
+                sx4[i] = x4[i];
+            }
+        }
+    } else {
+        if (pre_scale != nullptr) {
+            for (int i = tid; i < d_in; i += BLOCK_THREADS) {
+                s_x[i] = xt[i] * pre_scale[i];
+            }
+        } else {
+            for (int i = tid; i < d_in; i += BLOCK_THREADS) {
+                s_x[i] = xt[i];
+            }
+        }
+    }
+
+    // Load P_R transposed into s_mat[k * d_r + j] = pr[j * d_r + k] for unit-stride Step 1 reads
+    const int pr_n = d_r * d_r;
+    for (int idx = tid; idx < pr_n; idx += BLOCK_THREADS) {
+        const int j = idx / d_r;
+        const int k = idx - j * d_r;
+        s_mat[k * d_r + j] = pr[idx];
+    }
+    __syncthreads();
+
+#if WARP_SIZE == 32
+    if ((d_r == 32 || d_r == 64) && d_l <= 64) {
+        const int wid  = tid >> 5;
+        const int lane = tid & 31;
+        constexpr int N_WARPS = BLOCK_THREADS / 32; // 8
+
+        float r0[8];
+        float r1[8];
+        int n_rows = 0;
+        for (int row = wid; row < d_l; row += N_WARPS) {
+            r0[n_rows] = 0.0f;
+            r1[n_rows] = 0.0f;
+            ++n_rows;
+        }
+
+        // Step 1: tmp[row, j] = sum_k s_x[row, k] * s_mat[k, j]
+        if (d_r == 32) {
+            for (int k = 0; k < 32; ++k) {
+                const float p0 = s_mat[k * 32 + lane];
+                #pragma unroll
+                for (int ri = 0; ri < 8; ++ri) {
+                    if (ri < n_rows) {
+                        r0[ri] = fmaf(s_x[(wid + ri * N_WARPS) * 32 + k], p0, r0[ri]);
+                    }
+                }
+            }
+        } else {
+            for (int k = 0; k < 64; ++k) {
+                const float p0 = s_mat[k * 64 + lane];
+                const float p1 = s_mat[k * 64 + lane + 32];
+                #pragma unroll
+                for (int ri = 0; ri < 8; ++ri) {
+                    if (ri < n_rows) {
+                        const float xv = s_x[(wid + ri * N_WARPS) * 64 + k];
+                        r0[ri] = fmaf(xv, p0, r0[ri]);
+                        r1[ri] = fmaf(xv, p1, r1[ri]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // Store tmp into s_x and load P_L (row-major) into s_mat
+        if (d_r == 32) {
+            for (int ri = 0; ri < n_rows; ++ri) {
+                s_x[(wid + ri * N_WARPS) * 32 + lane] = r0[ri];
+            }
+        } else {
+            for (int ri = 0; ri < n_rows; ++ri) {
+                const int base = (wid + ri * N_WARPS) * 64;
+                s_x[base + lane]      = r0[ri];
+                s_x[base + lane + 32] = r1[ri];
+            }
+        }
+        const int pl_n = d_l * d_l;
+        if ((((uintptr_t) pl) & 15) == 0 && (pl_n & 3) == 0) {
+            const float4 * pl4 = (const float4 *) pl;
+            float4       * sm4 = (float4 *) s_mat;
+            for (int i = tid; i < (pl_n >> 2); i += BLOCK_THREADS) {
+                sm4[i] = pl4[i];
+            }
+        } else {
+            for (int i = tid; i < pl_n; i += BLOCK_THREADS) {
+                s_mat[i] = pl[i];
+            }
+        }
+        __syncthreads();
+
+        // Step 2: y[row, j] = (sum_m s_mat[row, m] * s_x[m, j]) * ost_scale[row, j]
+        #pragma unroll
+        for (int ri = 0; ri < 8; ++ri) {
+            r0[ri] = 0.0f;
+            r1[ri] = 0.0f;
+        }
+        if (d_r == 32) {
+            for (int m = 0; m < d_l; ++m) {
+                const float t0 = s_x[m * 32 + lane];
+                #pragma unroll
+                for (int ri = 0; ri < 8; ++ri) {
+                    if (ri < n_rows) {
+                        r0[ri] = fmaf(s_mat[(wid + ri * N_WARPS) * d_l + m], t0, r0[ri]);
+                    }
+                }
+            }
+            for (int ri = 0; ri < n_rows; ++ri) {
+                const int idx = (wid + ri * N_WARPS) * 32 + lane;
+                float v0 = r0[ri];
+                if (ost_scale != nullptr) {
+                    v0 *= ost_scale[idx];
+                }
+                yt[idx] = v0;
+            }
+        } else {
+            for (int m = 0; m < d_l; ++m) {
+                const float t0 = s_x[m * 64 + lane];
+                const float t1 = s_x[m * 64 + lane + 32];
+                #pragma unroll
+                for (int ri = 0; ri < 8; ++ri) {
+                    if (ri < n_rows) {
+                        const float lv = s_mat[(wid + ri * N_WARPS) * d_l + m];
+                        r0[ri] = fmaf(lv, t0, r0[ri]);
+                        r1[ri] = fmaf(lv, t1, r1[ri]);
+                    }
+                }
+            }
+            for (int ri = 0; ri < n_rows; ++ri) {
+                const int base = (wid + ri * N_WARPS) * 64;
+                float v0 = r0[ri];
+                float v1 = r1[ri];
+                if (ost_scale != nullptr) {
+                    v0 *= ost_scale[base + lane];
+                    v1 *= ost_scale[base + lane + 32];
+                }
+                yt[base + lane]      = v0;
+                yt[base + lane + 32] = v1;
+            }
+        }
+        return;
+    }
+#endif
+
+    // General path for arbitrary d_l, d_r <= 64 (d_l * d_r <= 4096 -> <= 16 outputs/thread)
+    float reg[16];
+    int n_out = 0;
+    for (int idx = tid; idx < d_in; idx += BLOCK_THREADS) {
+        const int i = idx / d_r;
+        const int j = idx - i * d_r;
+        const float * xi = s_x + i * d_r;
+        float acc = 0.0f;
+        for (int k = 0; k < d_r; ++k) {
+            acc = fmaf(xi[k], s_mat[k * d_r + j], acc);
+        }
+        reg[n_out++] = acc;
+    }
+    __syncthreads();
+
+    n_out = 0;
+    for (int idx = tid; idx < d_in; idx += BLOCK_THREADS) {
+        s_x[idx] = reg[n_out++];
+    }
+    const int pl_n = d_l * d_l;
+    for (int i = tid; i < pl_n; i += BLOCK_THREADS) {
+        s_mat[i] = pl[i];
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < d_in; idx += BLOCK_THREADS) {
+        const int i = idx / d_r;
+        const int j = idx - i * d_r;
+        const float * li = s_mat + i * d_l;
+        float acc = 0.0f;
+        for (int m = 0; m < d_l; ++m) {
+            acc = fmaf(li[m], s_x[m * d_r + j], acc);
+        }
+        if (ost_scale != nullptr) {
+            acc *= ost_scale[idx];
+        }
+        yt[idx] = acc;
+    }
+}
+
+// Small-batch (n_batch <= 8) multi-CU FlatQuant Kronecker OST kernel:
+// Exploits associativity Y[i, :] = (P_L[i, :] @ X) @ P_R^T so output rows i are 100% independent.
+// Launches (d_l / 2) blocks per token (32 CUs active at T=1 for d_l=64) with 100% coalesced global reads.
+template <int D_R>
+static __global__ void k_flatquant_ost_small_t_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ pr,
+        const float * __restrict__ pl,
+        const float * __restrict__ pre_scale,
+        const float * __restrict__ ost_scale,
+        float       * __restrict__ dst,
+        const int                  d_l) {
+    constexpr int BLOCK_THREADS = 256;
+    constexpr int ROWS_PER_BLK  = 2;
+    const int tid  = (int) threadIdx.x;
+    const int r0   = (int) blockIdx.x * ROWS_PER_BLK;
+    const int t    = (int) blockIdx.y;
+    const int d_in = d_l * D_R;
+
+    const float * xt = x   + (size_t) t * (size_t) d_in;
+    float       * yt = dst + (size_t) t * (size_t) d_in;
+
+    extern __shared__ float smem[];
+    float * s_x = smem;               // [d_l * D_R]
+    float * s_v = smem + d_in;        // [ROWS_PER_BLK * D_R]
+
+    // Cooperatively load X[t] * pre_scale into s_x (coalesced float4)
+    if ((((uintptr_t) xt) & 15) == 0 && (d_in & 3) == 0 &&
+        (pre_scale == nullptr || (((uintptr_t) pre_scale) & 15) == 0)) {
+        const float4 * x4  = (const float4 *) xt;
+        float4       * sx4 = (float4 *) s_x;
+        const int      n4  = d_in >> 2;
+        if (pre_scale != nullptr) {
+            const float4 * ps4 = (const float4 *) pre_scale;
+            for (int i = tid; i < n4; i += BLOCK_THREADS) {
+                const float4 xv = x4[i];
+                const float4 pv = ps4[i];
+                sx4[i] = make_float4(xv.x * pv.x, xv.y * pv.y, xv.z * pv.z, xv.w * pv.w);
+            }
+        } else {
+            for (int i = tid; i < n4; i += BLOCK_THREADS) {
+                sx4[i] = x4[i];
+            }
+        }
+    } else {
+        if (pre_scale != nullptr) {
+            for (int i = tid; i < d_in; i += BLOCK_THREADS) {
+                s_x[i] = xt[i] * pre_scale[i];
+            }
+        } else {
+            for (int i = tid; i < d_in; i += BLOCK_THREADS) {
+                s_x[i] = xt[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    // Step A: v[ri, k] = sum_m P_L[r0 + ri, m] * s_x[m, k]
+    // 2 * D_R <= 128 threads compute all outputs directly (1 thread per (ri, k), unit-stride s_x reads)
+    if (tid < ROWS_PER_BLK * D_R) {
+        const int ri = tid / D_R;
+        const int k  = tid - ri * D_R;
+        const int r  = r0 + ri;
+        if (r < d_l) {
+            const float * pl_row = pl + (size_t) r * (size_t) d_l;
+            float acc = 0.0f;
+            for (int m = 0; m < d_l; ++m) {
+                acc = fmaf(pl_row[m], s_x[m * D_R + k], acc);
+            }
+            s_v[tid] = acc;
+        }
+    }
+    __syncthreads();
+
+    // Step B: y[r0 + ri, j] = (sum_k s_v[ri, k] * P_R[j, k]) * ost_scale[r0 + ri, j]
+    // Each Wave32 warp computes 1 column j at a time with 100% coalesced reads of P_R[j, :]
+    const int wid    = tid / WARP_SIZE;
+    const int lane   = tid & (WARP_SIZE - 1);
+    const int n_warp = BLOCK_THREADS / WARP_SIZE;
+
+    for (int j = wid; j < D_R; j += n_warp) {
+        const float * pr_row = pr + (size_t) j * (size_t) D_R;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        for (int k = lane; k < D_R; k += WARP_SIZE) {
+            const float pv = pr_row[k];
+            acc0 = fmaf(s_v[k], pv, acc0);
+            if (r0 + 1 < d_l) {
+                acc1 = fmaf(s_v[D_R + k], pv, acc1);
+            }
+        }
+        acc0 = warp_reduce_sum<WARP_SIZE>(acc0);
+        if (r0 + 1 < d_l) {
+            acc1 = warp_reduce_sum<WARP_SIZE>(acc1);
+        }
+        if (lane == 0) {
+            const int idx0 = r0 * D_R + j;
+            yt[idx0] = ost_scale ? (acc0 * ost_scale[idx0]) : acc0;
+            if (r0 + 1 < d_l) {
+                const int idx1 = (r0 + 1) * D_R + j;
+                yt[idx1] = ost_scale ? (acc1 * ost_scale[idx1]) : acc1;
+            }
+        }
+    }
+}
+
+bool ggml_cuda_op_flatquant_ost(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * x,
+        const ggml_tensor         * pr,
+        const ggml_tensor         * pl,
+        const ggml_tensor         * pre_scale,
+        const ggml_tensor         * ost_scale,
+        ggml_tensor               * dst) {
+    if (!x || !pr || !pl || !dst ||
+        x->type != GGML_TYPE_F32 || pr->type != GGML_TYPE_F32 ||
+        pl->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(pr) ||
+        !ggml_is_contiguous(pl) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t d_r  = pr->ne[0];
+    const int64_t d_l  = pl->ne[0];
+    const int64_t d_in = d_l * d_r;
+    if (d_r <= 0 || d_l <= 0 || d_r > 64 || d_l > 64 || d_in > 4096 ||
+        pr->ne[1] != d_r || pl->ne[1] != d_l) {
+        return false;
+    }
+    const int64_t n_elems = ggml_nelements(dst);
+    if (n_elems <= 0 || (n_elems % d_in) != 0 || ggml_nelements(x) != n_elems) {
+        return false;
+    }
+    const int64_t n_batch = n_elems / d_in;
+    if (n_batch > 65535) {
+        return false;
+    }
+    const size_t smpb = ggml_cuda_info().devices[ctx.device].smpb;
+    if (n_batch <= 8 && dst->data != x->data && (d_r == 32 || d_r == 64)) {
+        const size_t shmem_sm = ((size_t) d_in + (size_t) (2 * d_r)) * sizeof(float);
+        if (shmem_sm <= smpb) {
+            const dim3 grid((unsigned int) ((d_l + 1) / 2), (unsigned int) n_batch, 1u);
+            if (d_r == 64) {
+                k_flatquant_ost_small_t_f32<64><<<grid, 256u, shmem_sm, ctx.stream()>>>(
+                    (const float *) x->data, (const float *) pr->data, (const float *) pl->data,
+                    pre_scale ? (const float *) pre_scale->data : nullptr,
+                    ost_scale ? (const float *) ost_scale->data : nullptr,
+                    (float *) dst->data, (int) d_l);
+            } else {
+                k_flatquant_ost_small_t_f32<32><<<grid, 256u, shmem_sm, ctx.stream()>>>(
+                    (const float *) x->data, (const float *) pr->data, (const float *) pl->data,
+                    pre_scale ? (const float *) pre_scale->data : nullptr,
+                    ost_scale ? (const float *) ost_scale->data : nullptr,
+                    (float *) dst->data, (int) d_l);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+    }
+    const size_t mat_elems = (size_t) std::max<int64_t>(d_r * d_r, d_l * d_l);
+    const size_t shmem     = ((size_t) d_in + mat_elems) * sizeof(float);
+    if (shmem > smpb) {
+        return false;
+    }
+    k_flatquant_ost_f32<<<(unsigned int) n_batch, 256u, shmem, ctx.stream()>>>(
+        (const float *) x->data,
+        (const float *) pr->data,
+        (const float *) pl->data,
+        pre_scale ? (const float *) pre_scale->data : nullptr,
+        ost_scale ? (const float *) ost_scale->data : nullptr,
+        (float *) dst->data,
+        (int) d_l,
+        (int) d_r);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
