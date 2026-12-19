@@ -885,7 +885,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     if (cmd == "-v" || cmd == "--version" || cmd == "version") {
-        std::cout << "newt v1.0.0 (llama.cpp build " << llama_build_number() << " " << llama_commit() << ")\n";
+        std::cout << "newt v1.1.0 (llama.cpp build " << llama_build_number() << " " << llama_commit() << ")\n";
         return 0;
     }
     if (cmd == "ls" || cmd == "list") {
