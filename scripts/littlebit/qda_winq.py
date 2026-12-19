@@ -138,11 +138,16 @@ def reasoning_weighted_kl(
     norm_ent = (ent_tok + 1e-4) / (mean_ent + 1e-4)
     weights = norm_ent.pow(float(entropy_power))
 
-    # Upweight high-entropy reasoning fork/branch tokens (sort avoids torch.quantile's 2^24 element limit)
+    # Upweight high-entropy reasoning fork/branch tokens (sort avoids torch.quantile's 2^24 element limit,
+    # preserving torch.quantile linear interpolation between adjacent order statistics)
     q_clamped = min(max(float(fork_quantile), 0.0), 1.0)
     sorted_ent, _ = torch.sort(ent_valid)
-    idx_q = min(int(q_clamped * (sorted_ent.numel() - 1)), sorted_ent.numel() - 1)
-    fork_thresh = sorted_ent[idx_q]
+    n_ent = sorted_ent.numel()
+    pos = q_clamped * (n_ent - 1)
+    lo = min(int(math.floor(pos)), n_ent - 1)
+    hi = min(lo + 1, n_ent - 1)
+    frac = pos - lo
+    fork_thresh = sorted_ent[lo] + frac * (sorted_ent[hi] - sorted_ent[lo])
     is_fork = (ent_tok >= fork_thresh) & valid
     weights = torch.where(is_fork, weights * float(fork_boost), weights)
 
