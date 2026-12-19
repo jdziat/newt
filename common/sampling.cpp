@@ -788,6 +788,34 @@ static void llama_sampler_reasoning_budget_accept(struct llama_sampler * smpl, l
 
 static void llama_sampler_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_reasoning_budget *) smpl->ctx;
+    if (ctx->budget == 0) {
+        if (ctx->think_open_tokens.empty()) {
+            return;
+        }
+        bool has_other = false;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            if (cur_p->data[i].logit > -INFINITY &&
+                !std::binary_search(ctx->think_open_tokens.begin(), ctx->think_open_tokens.end(), cur_p->data[i].id)) {
+                has_other = true;
+                break;
+            }
+        }
+        if (!has_other) {
+            return;
+        }
+        bool modified = false;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            if (cur_p->data[i].logit > -INFINITY &&
+                std::binary_search(ctx->think_open_tokens.begin(), ctx->think_open_tokens.end(), cur_p->data[i].id)) {
+                cur_p->data[i].logit = -INFINITY;
+                modified = true;
+            }
+        }
+        if (modified) {
+            cur_p->sorted = false;
+        }
+        return;
+    }
     if (!ctx->in_think || ctx->budget <= 0 || ctx->think_tokens < ctx->budget || ctx->force_close_token == LLAMA_TOKEN_NULL) {
         return;
     }
@@ -1014,7 +1042,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         samplers.push_back(llama_sampler_init_think_branch_penalty(vocab, params.think_branch_penalty, params.think_branch_markers));
     }
 
-    if (params.reasoning_budget > 0) {
+    if (params.reasoning_budget >= 0) {
         samplers.push_back(llama_sampler_init_reasoning_budget(vocab, params.reasoning_budget));
     }
 
@@ -1112,7 +1140,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if ((grmr || params.think_branch_penalty > 0.0f || params.reasoning_budget > 0) && params.backend_sampling) {
+    if ((grmr || params.think_branch_penalty > 0.0f || params.reasoning_budget >= 0) && params.backend_sampling) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, think_branch_penalty, or reasoning_budget, disabling\n", __func__);
 
         params.backend_sampling = false;

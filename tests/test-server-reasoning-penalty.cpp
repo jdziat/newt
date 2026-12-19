@@ -805,6 +805,23 @@ static void test_inkling2_reasoning_and_chat_format() {
         llama_sampler_free(smpl);
     }
 
+    // 2b. reasoning_budget == 0 hard-masks <|content_thinking|> while preserving tool/text tokens
+    {
+        std::vector<std::string> pieces = {
+            "<|content_thinking|>", // 0
+            "<|content_text|>",     // 1
+            "read_file",            // 2
+        };
+        llama_sampler * smpl = llama_sampler_init_reasoning_budget_from_pieces(pieces, 0);
+        auto cur = make_candidates(pieces.size(), 3.0f);
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(smpl, &cur_p);
+        CHECK(cur[0].logit == -INFINITY); // <|content_thinking|> blocked
+        CHECK(cur[1].logit > -INFINITY);  // <|content_text|> preserved
+        CHECK(cur[2].logit > -INFINITY);  // tool name preserved
+        llama_sampler_free(smpl);
+    }
+
     // 3. COMMON_CHAT_FORMAT_INKLING2 parses thinking + text + tool calls cleanly
     {
         common_chat_parser_params syntax;
