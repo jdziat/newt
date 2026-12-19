@@ -3665,7 +3665,9 @@ static common_chat_params common_chat_templates_apply_jinja(
         params.json_schema = json::parse(inputs.json_schema);
     }
 
-    if (inputs.parallel_tool_calls && !tmpl.original_caps().supports_parallel_tool_calls) {
+    const bool is_qwen4_tmpl = src.find("<|im_start|>tool") != std::string::npos &&
+                               src.find("Reasoning effort is set to") != std::string::npos;
+    if (inputs.parallel_tool_calls && !tmpl.original_caps().supports_parallel_tool_calls && !is_qwen4_tmpl) {
         LOG_DBG("Disabling parallel_tool_calls because the template does not support it\n");
         params.parallel_tool_calls = false;
     } else {
