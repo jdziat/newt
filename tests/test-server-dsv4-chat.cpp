@@ -414,6 +414,80 @@ int main() {
         }
     }
 
+    // Qwen4 XML: OpenAI reasoning_effort alias normalization (medium/none/minimal/max), thinking.type=disabled, and named tool_choice
+    {
+        const std::string qwen4_tmpl =
+            "{%- set enable_thinking = enable_thinking | default(none) -%}"
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+            "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+            "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}"
+            "{%- endif -%}"
+            "{%- if enable_thinking is none -%}{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+            "{%- elif enable_thinking -%}{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+            "{%- else -%}{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}{%- set effort = 'off' -%}{%- endif -%}"
+            "{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.' -}}"
+            "{%- if tools -%}<tools>{{ tools | tojson }}</tools><tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>{%- endif -%}"
+            "{{- '<|im_end|>\n' -}}"
+            "{%- for m in messages -%}"
+            "{%- if m.role == 'tool' -%}<|im_start|>tool\n{{ m.content }}\n<|im_end|>\n"
+            "{%- else -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>{%- if effort == 'off' -%}</think>{%- endif -%}{%- endif -%}";
+        auto p = make_params(qwen4_tmpl, "qwen4exp");
+        p.enable_thinking = true;
+
+        json base_body = json::parse(R"({
+            "model": "qwen4-35b-a3b-modelE-v3",
+            "messages": [{"role": "user", "content": "grade comments"}],
+            "tools": [
+                {"type": "function", "function": {"name": "read_file", "description": "Read file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+                {"type": "function", "function": {"name": "submit_grades", "description": "Submit grades", "parameters": {"type": "object", "properties": {"grades": {"type": "array", "items": {"type": "object"}}}, "required": ["grades"]}}}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "submit_grades"}}
+        })");
+
+        std::vector<raw_buffer> files;
+
+        // reasoning_effort="medium" (nitpick deep-review default) maps to "high" without crashing and includes </think> prefix
+        json med_body = base_body;
+        med_body["reasoning_effort"] = "medium";
+        const auto out_med = oaicompat_chat_params_parse(med_body, p, files);
+        CHECK(out_med.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_QWEN4_XML);
+        CHECK(out_med.at("thinking_forced_open").get<bool>());
+        CHECK(out_med.at("prompt").get<std::string>().find("Reasoning effort is set to high.") != std::string::npos);
+        CHECK(out_med.at("grammar").get<std::string>().find("submit_grades") != std::string::npos);
+        CHECK(out_med.at("grammar").get<std::string>().find("read_file") == std::string::npos);
+        CHECK(out_med.at("grammar").get<std::string>().find("think-body") != std::string::npos);
+
+        // reasoning_effort="none" maps to "off" and disables thinking
+        json none_body = base_body;
+        none_body["reasoning_effort"] = "none";
+        const auto out_none = oaicompat_chat_params_parse(none_body, p, files);
+        CHECK(!out_none.at("thinking_forced_open").get<bool>());
+        CHECK(out_none.at("prompt").get<std::string>().find("Reasoning effort is set to off.") != std::string::npos);
+        CHECK(out_none.at("grammar").get<std::string>().find("think-body") == std::string::npos);
+
+        // thinking: {"type": "disabled"} (llm-go-sdk config.ReasoningOff) disables thinking cleanly even if effort was passed
+        json off_body = base_body;
+        off_body["thinking"] = json{{"type", "disabled"}};
+        const auto out_off = oaicompat_chat_params_parse(off_body, p, files);
+        CHECK(!out_off.at("thinking_forced_open").get<bool>());
+        CHECK(out_off.at("prompt").get<std::string>().find("Reasoning effort is set to off.") != std::string::npos);
+        CHECK(out_off.at("grammar").get<std::string>().find("submit_grades") != std::string::npos);
+        CHECK(out_off.at("grammar").get<std::string>().find("think-body") == std::string::npos);
+
+        // minimal -> low, max -> xhigh
+        json min_body = base_body;
+        min_body["reasoning_effort"] = "minimal";
+        const auto out_min = oaicompat_chat_params_parse(min_body, p, files);
+        CHECK(out_min.at("prompt").get<std::string>().find("Reasoning effort is set to low.") != std::string::npos);
+
+        json max_body = base_body;
+        max_body["reasoning_effort"] = "max";
+        const auto out_max = oaicompat_chat_params_parse(max_body, p, files);
+        CHECK(out_max.at("prompt").get<std::string>().find("Reasoning effort is set to xhigh.") != std::string::npos);
+    }
+
     std::cout << "[server-dsv4-chat] All tests passed!" << std::endl;
     return 0;
 }

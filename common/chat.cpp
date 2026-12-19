@@ -1972,12 +1972,34 @@ static common_chat_params common_chat_params_init_qwen3_coder_xml(const common_c
     common_chat_params data;
     data.grammar_lazy = params.tools.is_array() && !params.tools.empty() && params.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
 
-    data.prompt = apply(tmpl, params);
     // Qwen4-35B-A3B (tool results in their own <|im_start|>tool turn, "Reasoning effort is set to" in the system block): the same call syntax, but
     // the reference keeps parameter text exactly (no trimming) and types each value by the tool schema
     const auto & q_src = tmpl.source();
     const bool is_qwen4 = q_src.find("<|im_start|>tool") != std::string::npos && q_src.find("Reasoning effort is set to") != std::string::npos;
     data.format = is_qwen4 ? COMMON_CHAT_FORMAT_QWEN4_XML : COMMON_CHAT_FORMAT_QWEN3_CODER_XML;
+
+    // Qwen4's Jinja template strictly validates reasoning_effort in ('xhigh', 'high', 'low', 'off') and raises on OpenAI aliases
+    // like 'medium', 'none', 'minimal', or 'max'. Normalize them before applying the template.
+    std::optional<json> qwen4_extra;
+    if (is_qwen4 && params.extra_context.is_object() &&
+            params.extra_context.contains("reasoning_effort") && params.extra_context.at("reasoning_effort").is_string()) {
+        const std::string eff = params.extra_context.at("reasoning_effort").get<std::string>();
+        std::string mapped;
+        if (eff == "none") {
+            mapped = "off";
+        } else if (eff == "minimal") {
+            mapped = "low";
+        } else if (eff == "medium") {
+            mapped = "high";
+        } else if (eff == "max") {
+            mapped = "xhigh";
+        }
+        if (!mapped.empty()) {
+            qwen4_extra = json{{"reasoning_effort", mapped}};
+        }
+    }
+
+    data.prompt = apply(tmpl, params, std::nullopt, std::nullopt, qwen4_extra);
 
     // Qwen4-35B-A3B: the template reads the VARIABLE enable_thinking (undefined = thinking on, effort high) and the generation prompt ends in
     // "<think>" (open) or "<think></think>" (closed), with no newline. The server and the CLI pass enable_thinking as the flag (the support probe, the
