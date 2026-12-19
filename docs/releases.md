@@ -7,7 +7,7 @@ hide:
 
 Pre-built binaries and `SHA256SUMS.txt` checksums are published on [GitHub Releases](https://github.com/jdziat/newt/releases) for every `v*` tag. The matrix below refreshes automatically from the latest GitHub Release.
 
-## Release Matrix (<span data-release-tag>v0.2.0</span>)
+## Release Matrix (<span data-release-tag>v1.0.0</span>)
 
 <div class="newt-table-wrap">
   <table class="newt-table">
@@ -24,55 +24,55 @@ Pre-built binaries and `SHA256SUMS.txt` checksums are published on [GitHub Relea
         <td class="newt-table__platform">Linux x86_64</td>
         <td><span class="newt-badge">CUDA 12.8</span></td>
         <td class="newt-table__target">NVIDIA Turing&ndash;Blackwell <span class="newt-table__arch">sm_75&ndash;120</span></td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-cuda12.8.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-x86_64-cuda12.8.tar.gz"><span data-asset-name>newt-v0.2.0-linux-x86_64-cuda12.8.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-cuda12.8.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v1.0.0-linux-x86_64-cuda12.8.tar.gz"><span data-asset-name>newt-v1.0.0-linux-x86_64-cuda12.8.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
         <td class="newt-table__platform">Linux x86_64</td>
         <td><span class="newt-badge">CUDA 12.6</span></td>
         <td class="newt-table__target">NVIDIA Turing&ndash;Hopper <span class="newt-table__arch">sm_75&ndash;90</span></td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-cuda12.6.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-x86_64-cuda12.6.tar.gz"><span data-asset-name>newt-v0.2.0-linux-x86_64-cuda12.6.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-cuda12.6.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v1.0.0-linux-x86_64-cuda12.6.tar.gz"><span data-asset-name>newt-v1.0.0-linux-x86_64-cuda12.6.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
         <td class="newt-table__platform">Linux ARM64</td>
         <td><span class="newt-badge">CUDA 12.8</span></td>
         <td class="newt-table__target">NVIDIA Grace / DGX Spark <span class="newt-table__arch">sm_100, sm_120</span></td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-aarch64-cuda12.8.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-aarch64-cuda12.8.tar.gz"><span data-asset-name>newt-v0.2.0-linux-aarch64-cuda12.8.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-aarch64-cuda12.8.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v1.0.0-linux-aarch64-cuda12.8.tar.gz"><span data-asset-name>newt-v1.0.0-linux-aarch64-cuda12.8.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
         <td class="newt-table__platform">Linux x86_64</td>
         <td><span class="newt-badge">ROCm 7.2</span></td>
         <td class="newt-table__target">AMD RDNA 2&ndash;4 &amp; Strix Halo <span class="newt-table__arch">gfx1030&ndash;1201</span></td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-rocm7.2.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-x86_64-rocm7.2.tar.gz"><span data-asset-name>newt-v0.2.0-linux-x86_64-rocm7.2.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-rocm7.2.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v1.0.0-linux-x86_64-rocm7.2.tar.gz"><span data-asset-name>newt-v1.0.0-linux-x86_64-rocm7.2.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
         <td class="newt-table__platform">Linux x86_64</td>
         <td><span class="newt-badge">ROCm 6.4</span></td>
         <td class="newt-table__target">AMD RDNA 2&ndash;4 &amp; Strix Halo <span class="newt-table__arch">gfx1030&ndash;1201</span></td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-rocm6.4.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-x86_64-rocm6.4.tar.gz"><span data-asset-name>newt-v0.2.0-linux-x86_64-rocm6.4.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-rocm6.4.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v1.0.0-linux-x86_64-rocm6.4.tar.gz"><span data-asset-name>newt-v1.0.0-linux-x86_64-rocm6.4.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
         <td class="newt-table__platform">Linux x86_64</td>
         <td><span class="newt-badge">Vulkan</span></td>
         <td class="newt-table__target">AMD, NVIDIA &amp; Intel GPUs + CPU</td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-vulkan.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-x86_64-vulkan.tar.gz"><span data-asset-name>newt-v0.2.0-linux-x86_64-vulkan.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-x86_64-vulkan.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v1.0.0-linux-x86_64-vulkan.tar.gz"><span data-asset-name>newt-v1.0.0-linux-x86_64-vulkan.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
         <td class="newt-table__platform">Linux ARM64</td>
         <td><span class="newt-badge">CPU NEON</span></td>
         <td class="newt-table__target">ARM64 servers &amp; workstations</td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-aarch64-cpu.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-linux-aarch64-cpu.tar.gz"><span data-asset-name>newt-v0.2.0-linux-aarch64-cpu.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="linux-aarch64-cpu.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v1.0.0-linux-aarch64-cpu.tar.gz"><span data-asset-name>newt-v1.0.0-linux-aarch64-cpu.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
         <td class="newt-table__platform">macOS ARM64</td>
         <td><span class="newt-badge">Metal</span></td>
         <td class="newt-table__target">Apple Silicon M1&ndash;M5</td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="macos-arm64-metal.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-macos-arm64-metal.tar.gz"><span data-asset-name>newt-v0.2.0-macos-arm64-metal.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="macos-arm64-metal.tar.gz" href="https://github.com/jdziat/newt/releases/latest/download/newt-v1.0.0-macos-arm64-metal.tar.gz"><span data-asset-name>newt-v1.0.0-macos-arm64-metal.tar.gz</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
       <tr>
         <td class="newt-table__platform">Windows x86_64</td>
         <td><span class="newt-badge">Vulkan</span></td>
         <td class="newt-table__target">Self-contained <code>bin/*.exe</code> + <code>*.dll</code></td>
-        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="windows-x64-vulkan.zip" href="https://github.com/jdziat/newt/releases/latest/download/newt-v0.2.0-windows-x64-vulkan.zip"><span data-asset-name>newt-v0.2.0-windows-x64-vulkan.zip</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
+        <td><span class="newt-table__archive"><a class="newt-dl-link" data-release-asset="windows-x64-vulkan.zip" href="https://github.com/jdziat/newt/releases/latest/download/newt-v1.0.0-windows-x64-vulkan.zip"><span data-asset-name>newt-v1.0.0-windows-x64-vulkan.zip</span> &darr;</a><span class="newt-asset-size" data-asset-size hidden></span></span></td>
       </tr>
     </tbody>
   </table>
@@ -93,7 +93,7 @@ All Linux and macOS archives bundle every core and Newt extension shared library
 
 ```bash
 mkdir -p newt
-tar xzf newt-v0.2.0-linux-x86_64-cuda12.8.tar.gz -C newt
+tar xzf newt-v1.0.0-linux-x86_64-cuda12.8.tar.gz -C newt
 ./newt/bin/newt doctor
 ./newt/bin/newt
 ```

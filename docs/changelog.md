@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-18
+
+### Added
+- **ZAYA v10 Inference — FR-Spec 32k, Zero-Compute Skip Expert & 6-bit/8-bit FLUTE/QTIP (#29)**:
+  - **FR-Spec 32k vocabulary mapping (`diff_vocab_map`)**: GGUF tensor/arch/model loader support, on-device GPU mapping (`vocab_map_f32`, `w1_trimmed`, mask-token OOV fallback), `LLAMA_ZAYA_DIFF_SURV_MIN`, CPU shortlisted rollout (`zaya_draft_cpu_rollout`), and Adaptive Draft Length (`LLAMA_ZAYA_DIFF_ADL`) with zero-accept feedback in `common/speculative.cpp`.
+  - **Zero-compute skip expert (`-1` sentinel)**: `LLAMA_ZAYA_SKIP_BIAS` and guarded `can_zero_compute_skip`, extended CUDA/HIP `Pattern 5-TopK1` and `k_zaya_router_mlp_topk1_f32` to fuse both 24-node zero-compute skip (`-1`) and 22-node clamped skip router subgraphs, plus `e < 0 || e >= n_expert` guards across CPU, CUDA/HIP, Metal, and Vulkan.
+  - **6-bit & 8-bit FLUTE and `R=6,8` QTIP**: Full tensor loading, ggml validation, and multi-backend compute support across CPU, CUDA/HIP (`nqf_flute_{6,8}bit_gemm_kernel`, `nqf_qtip_mul_mat{_id}_r68_kernel`, MoE prefill), Metal, and Vulkan, with expanded unit tests covering `bits=2,4,6,8`, `R=2,4,6,8`, MoE fusion, and negative skip-expert sentinels.
+- **ZAYA GPU Kernel Overhaul (#27)**:
+  - Vectorized `uint2` FLUTE 4-bit decode, RDNA3/4 WMMA grouped prefill, wave-coalesced QTIP `R=4` decode, SVDQuant L2 fusion, and FlatQuant online Kronecker kernels across CUDA/ROCm HIP (up to `4,909 t/s` pp512 and `158–174 t/s` tg128 on RDNA4).
+- **Consumer & Workstation CPU Overhaul for ZAYA (#23, #24, #25, #26, #30)**:
+  - **6-bit & 8-bit FLUTE and `R=6,8` QTIP CPU SIMD (#30)**: AVX-512 zero-gather 4-ZMM `vpermt2ps` FLUTE 6-bit kernels, AVX2+FMA 6-bit/8-bit FLUTE and `R=6,8` QTIP kernels (decode, multi-token `K_TOK=2..8`, and tiled prefill) across standalone and fused MoE paths — delivering ~10× faster CPU decode on `flute_6b` (`4.7 → 47–48 t/s` on 16 threads, `37.4 t/s` on 8 threads; `43.2 / 26.4 t/s` on pure AVX2) and 2.2–2.6× faster CPU decode on `qtip_6b` (`14.8 → 31.8–38.4 t/s`).
+  - **4-bit & 2-bit CPU SIMD + Fused MoE (#23, #24, #25, #26)**: AVX-512 and AVX2 `pshufb` FLUTE4, 2×256-bit QTIP4, QTIP2 `R=2` SIMD, register-tiled prefill (`nqf_cpu_run_tiled_rows_simd`), weighted MoE thread partitioning, FlatQuant CPU acceleration, and fused CPU MoE Gate+Up+SwiGLU and overlay ops.
+  - **CPU speculative decoding guardrails (#24)**: Auto-disables `--spec-type zaya_diff` on CPU by default (override via `LLAMA_ZAYA_DIFF_ALLOW_CPU=1`) and adds top-K Markov shortlist rollout.
+- **CI & Review Automation (#28)**:
+  - Added `.nitpick.yaml`, nitpick review/autofix/fix/learn/respond workflows, Conventional Commits policy workflow, and C++ build-skip rules for docs/CI-only PRs.
+
+### Fixed
+- Guarded fused CPU MoE matchers against partial input/output buffer overlap (#26).
+- Skipped `llamafile_sgemm` barriers when `nth == 1` for tiny-serial determinism (#23).
+- Hardened `newt` CLI/TUI durability, process management, ZAYA CPU defaults, and resolved deep-review correctness, concurrency, and safety findings across core, backends, and server (#23).
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
