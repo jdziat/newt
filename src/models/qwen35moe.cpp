@@ -626,8 +626,10 @@ ggml_tensor * llm_build_qwen35moe ::build_layer_attn_linear(
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
     const uint32_t rs_rows   = mctx_cur->get_size() + mctx_cur->get_n_spec();
-    const bool     spec_snap = mctx_cur->spec_rows_active(ubatch) && n_seqs == 1 && n_seq_tokens >= 2;
-    const int64_t  srow0     = spec_snap ? (int64_t) mctx_cur->get_size() : -1;
+    const int64_t  srow0     = (mctx_cur->spec_rows_active(ubatch) && n_seqs == 1 && n_seq_tokens >= 2)
+                               ? mctx_cur->get_spec_row_base_for_cell(kv_head)
+                               : -1;
+    const bool     spec_snap = srow0 >= 0;
 
     // Build the convolution states tensor (sees snapshot rows when n_spec > 0)
     ggml_tensor * conv_states = build_rs(

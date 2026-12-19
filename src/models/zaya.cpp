@@ -106,8 +106,10 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             ggml_tensor * conv_state = mctx_recr->get_r_l(il);
             const uint32_t rs_rows   = mctx_recr->get_size() + mctx_recr->get_n_spec();
             const int64_t  eff_tok   = sf_nv > 0 ? sf_nv : n_seq_tok;
-            const bool     spec_snap = mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && eff_tok >= 2;
-            const int64_t  srow0     = spec_snap ? (int64_t) mctx_recr->get_size() : -1;
+            const int64_t  srow0     = (mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && eff_tok >= 2)
+                                       ? mctx_recr->get_spec_row_base_for_cell(kv_head)
+                                       : -1;
+            const bool     spec_snap = srow0 >= 0;
             const bool     cca_bs1   = (n_seqs == 1 && n_seq_tok == 1 && sf_nv == 0 &&
                                         mctx_recr->get_rs_z() < 0 && mctx_recr->get_n_rs() == 1);
             ggml_tensor * conv_rs    = nullptr;

@@ -3339,6 +3339,7 @@ private:
                 }
                 if (n_busy > 1) {
                     n_draft_max = 0;
+                    slot.zaya_sf_pending_draft.clear();
                 }
             }
 

@@ -122,7 +122,8 @@ public:
     // Speculative-decoding rollback without re-decoding (per-slot snapshot slabs).
     // The r_l / s_l tensors hold `n_spec_slots * n_spec` extra rows after the `size` cell rows:
     // cell c (0 <= c < n_spec_slots) owns snapshot rows [size + c * n_spec, size + (c + 1) * n_spec).
-    // For single-slot configs (n_spec_slots == 1), cell 0 uses [size, size + n_spec) — backward-compatible.
+    // For single-slot configs (n_spec_slots == 1), all cells share slab [size, size + n_spec) with
+    // invalidation/materialization in find_slot() before overwrite.
     // A graph that processes a ubatch of 2 <= n <= n_spec + 1 tokens writes the state after each of its
     // first n - 1 tokens into each participating cell's snapshot slab. seq_rm(seq, p0, -1) that cuts into
     // that ubatch restores the cell's src to its own slab row so the next graph gathers from there with
@@ -133,7 +134,13 @@ public:
 
     // Absolute row base in r_l / s_l for cell `cell_id`'s snapshot slab, or -1 if unavailable.
     int64_t get_spec_row_base_for_cell(uint32_t cell_id) const {
-        if (n_spec == 0 || n_spec_slots == 0 || cell_id >= n_spec_slots) {
+        if (n_spec == 0 || n_spec_slots == 0 || cell_id >= size) {
+            return -1;
+        }
+        if (n_spec_slots == 1) {
+            return (int64_t) size;
+        }
+        if (cell_id >= n_spec_slots) {
             return -1;
         }
         return (int64_t) size + (int64_t) cell_id * (int64_t) n_spec;
