@@ -1838,7 +1838,7 @@ static common_chat_params common_chat_params_init_deepseek_r1(const common_chat_
             builder.add_rule("root",
                 std::string(data.thinking_forced_open ? "( \"</think>\" space )? " : "") +
                 "( \"<｜tool▁calls▁begin｜>\" | \"<｜tool_calls_begin｜>\" | \"<｜tool calls begin｜>\" | \"<｜tool\\\\_calls\\\\_begin｜>\" | \"<｜tool▁calls｜>\" ) "
-                "(" + string_join(tool_rules, " | ") + ")" + (inputs.parallel_tool_calls ? "*" : "") + " "
+                "(" + string_join(tool_rules, " | ") + ")" + (inputs.parallel_tool_calls ? "+" : "") + " "
                 "\"<｜tool▁calls▁end｜>\""
                 " space");
             data.grammar_triggers.push_back({
@@ -1902,7 +1902,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_1(const common_cha
             builder.add_rule("root",
                 std::string(data.thinking_forced_open ? "( \"</think>\" space )? " : "") +
                 "( \"<｜tool▁calls▁begin｜>\" | \"<｜tool_calls_begin｜>\" | \"<｜tool calls begin｜>\" | \"<｜tool\\\\_calls\\\\_begin｜>\" | \"<｜tool▁calls｜>\" ) "
-                "(" + string_join(tool_rules, " | ") + ")" + (inputs.parallel_tool_calls ? "*" : "") + " "
+                "(" + string_join(tool_rules, " | ") + ")" + (inputs.parallel_tool_calls ? "+" : "") + " "
                 "\"<｜tool▁calls▁end｜>\""
                 " space");
             data.grammar_triggers.push_back({
@@ -1963,7 +1963,7 @@ static common_chat_params common_chat_params_init_minimax_m2(const common_chat_t
         /* form.tool_end    = */ "</invoke>\n",
         /* form.scope_end   = */ "</minimax:tool_call>",
     };
-    build_grammar_xml_tool_call(data, params.tools, form);
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
     return data;
 }
@@ -2133,7 +2133,7 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
         form.last_val_end = "";
         return form;
     })();
-    build_grammar_xml_tool_call(data, params.tools, form);
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
     return data;
 }
@@ -2168,7 +2168,7 @@ static common_chat_params common_chat_params_init_apriel_1_5(const common_chat_t
         form.last_tool_end = "}";
         return form;
     })();
-    build_grammar_xml_tool_call(data, params.tools, form);
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
     return data;
 }
@@ -2200,7 +2200,7 @@ static common_chat_params common_chat_params_init_xiaomi_mimo(const common_chat_
         form.last_val_end = "";
         return form;
     })();
-    build_grammar_xml_tool_call(data, params.tools, form);
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
     return data;
 }
@@ -2424,7 +2424,7 @@ static common_chat_params common_chat_params_init_glm_4_5(const common_chat_temp
         /* form.tool_end    = */ "</tool_call>\n",
         /* form.scope_end   = */ "",
     };
-    build_grammar_xml_tool_call(data, inputs.tools, form);
+    build_grammar_xml_tool_call(data, inputs.tools, form, inputs.parallel_tool_calls);
 
     data.prompt = prompt;
     data.format = COMMON_CHAT_FORMAT_GLM_4_5;
@@ -2744,7 +2744,10 @@ static common_chat_params common_chat_params_init_granite(const common_chat_temp
             });
 
             auto tool_call = builder.add_rule("tool_call", string_join(tool_rules, " | "));
-            auto tool_list = builder.add_rule("tool_list", "\"[\" space " + tool_call + " (\",\" space " + tool_call + ")* space \"]\"");
+            auto tool_list = builder.add_rule("tool_list",
+                inputs.parallel_tool_calls
+                    ? "\"[\" space " + tool_call + " (\",\" space " + tool_call + ")* space \"]\""
+                    : "\"[\" space " + tool_call + " space \"]\"");
 
             if (data.thinking_forced_open) {
                 builder.add_rule("root", "\"</think>\" space \"<response>\" space [^<]* \"</response>\" space \"<|tool_call|>\" space " + tool_list);
@@ -3490,7 +3493,8 @@ static common_chat_params common_chat_params_init_seed_oss(
                 "<function=",   "</function>",   "<parameter=",      "</parameter>",
             };
 
-            builder.add_rule("root", string_join(tool_rules, " | "));
+            auto tool_call = builder.add_rule("tool-call", string_join(tool_rules, " | "));
+            builder.add_rule("root", params.parallel_tool_calls ? "(" + tool_call + " space)+" : tool_call);
         });
     }
     return data;

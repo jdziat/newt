@@ -462,6 +462,15 @@ int main() {
         CHECK(out_med.at("grammar").get<std::string>().find("think-body") != std::string::npos);
         // OpenAI default parallel_tool_calls=true permits batched XML tool_call blocks when omitted
         CHECK(out_med.at("grammar").get<std::string>().find("root-scope") != std::string::npos);
+        CHECK(out_med.at("grammar").get<std::string>().find("root-tool-call-more") != std::string::npos);
+
+        // Explicit parallel_tool_calls=false restricts XML grammar strictly to a single tool call
+        json serial_body = med_body;
+        serial_body["parallel_tool_calls"] = false;
+        const auto out_serial = oaicompat_chat_params_parse(serial_body, p, files);
+        CHECK(out_serial.at("grammar").get<std::string>().find("root-scope") == std::string::npos);
+        CHECK(out_serial.at("grammar").get<std::string>().find("root-tool-call-more") == std::string::npos);
+        CHECK(out_serial.at("grammar").get<std::string>().find("root-tool-call-with-end") != std::string::npos);
 
         // reasoning_effort="none" maps to "off" and disables thinking
         json none_body = base_body;
@@ -490,6 +499,114 @@ int main() {
         max_body["reasoning_effort"] = "max";
         const auto out_max = oaicompat_chat_params_parse(max_body, p, files);
         CHECK(out_max.at("prompt").get<std::string>().find("Reasoning effort is set to xhigh.") != std::string::npos);
+    }
+
+    // Parallel tool call grammar coverage across XML formats (MiniMax-M2, Kimi-K2, Apriel-1.5, Xiaomi-MiMo, GLM-4.5),
+    // Granite, Seed-OSS, and DeepSeek R1/V3.1: default true enables multi-call, explicit false restricts to 1 call.
+    {
+        const json two_tools = json::parse(R"([
+            {"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+            {"type": "function", "function": {"name": "write_file", "description": "Write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}
+        ])");
+        const std::string tc_loop =
+            "{%- for m in messages -%}{{ m.role }}:{{ m.content }}"
+            "{%- if m.tool_calls -%}{%- for tc in m.tool_calls -%}{{ tc.function.name }}{%- endfor -%}{%- endif -%}\n"
+            "{%- endfor -%}";
+
+        auto run_req = [&](const std::string & tmpl_str, const char * arch, std::optional<bool> parallel) {
+            auto p = make_params(tmpl_str, arch);
+            std::vector<raw_buffer> files;
+            json body = {
+                {"model", arch},
+                {"messages", json::array({{{"role", "user"}, {"content", "run both"}}})},
+                {"tools", two_tools},
+                {"tool_choice", "required"},
+            };
+            if (parallel.has_value()) {
+                body["parallel_tool_calls"] = *parallel;
+            }
+            return oaicompat_chat_params_parse(body, p, files);
+        };
+
+        // 1. XML formats that previously omitted parallel_tool_calls (scoped + unscoped)
+        struct xml_case {
+            const char * name;
+            common_chat_format fmt;
+            std::string marker;
+            bool has_scope;
+        };
+        const std::vector<xml_case> xml_cases = {
+            {"minimax_m2",  COMMON_CHAT_FORMAT_MINIMAX_M2,  "]~!b[]~b]", true},
+            {"kimi_k2",     COMMON_CHAT_FORMAT_KIMI_K2,     "<|im_system|>tool_declare<|im_middle|><|tool_calls_section_begin|>## Return of", true},
+            {"apriel_1_5",  COMMON_CHAT_FORMAT_APRIEL_1_5,  "<thinking></thinking><available_tools><|assistant|><|tool_result|><tool_calls>[]</tool_calls>", true},
+            {"xiaomi_mimo", COMMON_CHAT_FORMAT_XIAOMI_MIMO, "<tools># Tools</tools><tool_calls></tool_calls><tool_response>", false},
+            {"glm_4_5",     COMMON_CHAT_FORMAT_GLM_4_5,     "[gMASK]<sop><arg_key><arg_value>", false},
+        };
+        for (const auto & c : xml_cases) {
+            const std::string tmpl_str = c.marker + "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
+            const auto out_par = run_req(tmpl_str, c.name, std::nullopt);
+            const auto out_ser = run_req(tmpl_str, c.name, false);
+            CHECK(out_par.at("chat_format").get<int>() == (int) c.fmt);
+            CHECK(out_ser.at("chat_format").get<int>() == (int) c.fmt);
+            const std::string g_par = out_par.at("grammar").get<std::string>();
+            const std::string g_ser = out_ser.at("grammar").get<std::string>();
+            CHECK(g_par.find("root-tool-call-more") != std::string::npos);
+            CHECK(g_par.find("space root-tool-call-once") != std::string::npos);
+            if (c.has_scope) {
+                CHECK(g_par.find("root-scope") != std::string::npos);
+            }
+            CHECK(g_ser.find("root-tool-call-more") == std::string::npos);
+            CHECK(g_ser.find("root-scope") == std::string::npos);
+            CHECK(g_ser.find("root-tool-call-with-end") != std::string::npos);
+        }
+
+        // 2. Granite: tool_list honors parallel_tool_calls
+        {
+            const std::string granite_tmpl =
+                "{%- if false -%}x{%- elif thinking -%}t{%- endif -%}<|tool_call|>"
+                "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
+            const auto out_par = run_req(granite_tmpl, "granite", std::nullopt);
+            const auto out_ser = run_req(granite_tmpl, "granite", false);
+            CHECK(out_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_GRANITE);
+            CHECK(out_par.at("grammar").get<std::string>().find("(\",\" space tool-call)*") != std::string::npos);
+            CHECK(out_ser.at("grammar").get<std::string>().find("(\",\" space tool-call)*") == std::string::npos);
+        }
+
+        // 3. Seed-OSS: allows multiple <seed:tool_call> blocks when parallel_tool_calls=true
+        {
+            const std::string seed_tmpl =
+                "<seed:think></seed:think>"
+                "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
+            const auto out_par = run_req(seed_tmpl, "seed_oss", std::nullopt);
+            const auto out_ser = run_req(seed_tmpl, "seed_oss", false);
+            CHECK(out_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_SEED_OSS);
+            CHECK(out_par.at("grammar").get<std::string>().find("(tool-call space)+") != std::string::npos);
+            CHECK(out_ser.at("grammar").get<std::string>().find("(tool-call space)+") == std::string::npos);
+        }
+
+        // 4. DeepSeek R1 & V3.1: require >=1 call (+) when parallel_tool_calls=true, not 0+ (*)
+        {
+            const std::string dsr1_tmpl =
+                "<｜tool▁calls▁begin｜>"
+                "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
+            const auto out_par = run_req(dsr1_tmpl, "deepseek_r1", std::nullopt);
+            const auto out_ser = run_req(dsr1_tmpl, "deepseek_r1", false);
+            CHECK(out_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_DEEPSEEK_R1);
+            CHECK(out_par.at("grammar").get<std::string>().find("read-file-call | write-file-call)+") != std::string::npos);
+            CHECK(out_par.at("grammar").get<std::string>().find("read-file-call | write-file-call)*") == std::string::npos);
+            CHECK(out_ser.at("grammar").get<std::string>().find("read-file-call | write-file-call)+") == std::string::npos);
+
+            const std::string dsv31_tmpl =
+                "{%- set message = {'prefix': false} -%}{%- set thinking = false -%}"
+                "{%- if message['prefix'] is defined and message['prefix'] and thinking -%}{%- endif -%}"
+                "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
+            const auto out_v31_par = run_req(dsv31_tmpl, "deepseek_v3_1", std::nullopt);
+            const auto out_v31_ser = run_req(dsv31_tmpl, "deepseek_v3_1", false);
+            CHECK(out_v31_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_DEEPSEEK_V3_1);
+            CHECK(out_v31_par.at("grammar").get<std::string>().find("read-file-call | write-file-call)+") != std::string::npos);
+            CHECK(out_v31_par.at("grammar").get<std::string>().find("read-file-call | write-file-call)*") == std::string::npos);
+            CHECK(out_v31_ser.at("grammar").get<std::string>().find("read-file-call | write-file-call)+") == std::string::npos);
+        }
     }
 
     std::cout << "[server-dsv4-chat] All tests passed!" << std::endl;

@@ -1557,7 +1557,7 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `parse_tool_calls`: Whether to parse the generated tool call.
 
-`parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
+`parallel_tool_calls` : Whether to enable parallel/multiple tool calls (default: `true` per OpenAI spec; automatically disabled when the Jinja chat template does not support multiple tool calls).
 
 *Examples:*
 

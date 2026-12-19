@@ -277,12 +277,17 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
             }
 
             auto tool_call_once = builder.add_rule("root-tool-call-once", string_join(tool_rules, " | "));
-            auto tool_call_more = builder.add_rule("root-tool-call-more", gbnf_format_literal(form.tool_end) + " " + tool_call_once);
             auto call_end = builder.add_rule("root-call-end", form.last_tool_end ? gbnf_format_literal(*form.last_tool_end) : gbnf_format_literal(form.tool_end));
-            auto tool_call_multiple_with_end = builder.add_rule("root-tool-call-multiple-with-end", tool_call_once + " " + tool_call_more + "* " + call_end);
+            std::string tool_call_body;
+            if (parallel) {
+                auto tool_call_more = builder.add_rule("root-tool-call-more", gbnf_format_literal(form.tool_end) + " space " + tool_call_once);
+                tool_call_body = builder.add_rule("root-tool-call-multiple-with-end", tool_call_once + " " + tool_call_more + "* " + call_end);
+            } else {
+                tool_call_body = builder.add_rule("root-tool-call-with-end", tool_call_once + " " + call_end);
+            }
             auto single_scope =
                 (form.scope_start.empty() ? "" : gbnf_format_literal(form.scope_start) + " ") +
-                tool_call_multiple_with_end  +
+                tool_call_body +
                 // tool_choice "required" (a grammar that is not lazy) must produce a call: with the call optional, "<tool_call>\n</tool_call>" satisfied it
                 // (the random Qwen4 test model wrote exactly that and the reply carried no tool call). A lazy grammar starts at the trigger, after the scope opens.
                 (data.grammar_lazy ? "?" : "") +

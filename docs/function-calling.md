@@ -21,7 +21,7 @@ Function calling is supported for all models (see https://github.com/ggml-org/ll
   - Use `--chat-template-file` to override the template when appropriate (see examples below)
   - Generic support may consume more tokens and be less efficient than a model's native format.
 
-- Multiple/parallel tool calling is supported on some models but disabled by default, enable it by passing `"parallel_tool_calls": true` in the completion endpoint payload.
+- Multiple/parallel tool calling is enabled by default per the OpenAI spec when supported by the model's Jinja chat template; pass `"parallel_tool_calls": false` in the completion endpoint payload to restrict generation to a single tool call.
 
 <details>
 <summary>Show some common templates and which format handler they use</summary>
