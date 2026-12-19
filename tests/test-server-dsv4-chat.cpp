@@ -216,6 +216,204 @@ int main() {
         CHECK(what.find("tool_choice") != std::string::npos);
     }
 
+    // Inkling-2 native channel format: tool calling (auto/required/named/none),
+    // non-thinking prefill gating, multi-turn string tool arguments, and json_schema
+    {
+        const std::string inkling2_tmpl = R"jinja(
+{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}
+{%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}
+{%- macro emit_thinking_effort() -%}
+{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}
+{%- set num = effort_map[eff | trim] if eff is string else (eff | float) -%}
+{{- "<|message_system|><|content_text|>Thinking effort level: " ~ (0 if num == 0.0 else num) ~ "<|end_message|>" -}}
+{%- endmacro -%}
+{%- if tools -%}
+{{- "<|message_system|>tool_declare<|content_xml|>" ~ (tools | tojson(sort_keys=true, separators=(",", ":"))) ~ "<|end_message|>" -}}
+{%- endif -%}
+{%- set state = namespace(effort_emitted=false) -%}
+{%- for message in messages -%}
+{%- if not state.effort_emitted and message.role != "system" -%}{{- emit_thinking_effort() -}}{%- set state.effort_emitted = true -%}{%- endif -%}
+{%- set header = namespace(text=role_token[message.role]) -%}
+{%- if message.role == "tool" and message.tool_call_id is defined -%}
+{%- for prev in messages -%}{%- if prev.role == "assistant" and prev.tool_calls -%}{%- for tc in prev.tool_calls -%}{%- if tc.id == message.tool_call_id -%}{%- set header.text = header.text ~ tc.function.name -%}{%- endif -%}{%- endfor -%}{%- endif -%}{%- endfor -%}
+{%- endif -%}
+{%- if message.role == "assistant" and message.reasoning_content is defined and message.reasoning_content -%}
+{{- header.text ~ "<|content_thinking|>" ~ message.reasoning_content ~ "<|end_message|>" -}}
+{%- endif -%}
+{%- if message.content is string and (message.content or not (message.role == "assistant" and (message.tool_calls or message.reasoning_content))) -%}
+{{- header.text ~ "<|content_text|>" ~ message.content ~ "<|end_message|>" -}}
+{%- endif -%}
+{%- if message.role == "assistant" and message.tool_calls -%}
+{%- for tc in message.tool_calls -%}
+{%- set fn = tc.function -%}
+{%- set args = fn.arguments if fn.arguments is defined and fn.arguments else {} -%}
+{%- if args is string -%}{{- raise_exception("tool call arguments must be a parsed object, not a JSON string") -}}{%- endif -%}
+{{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>{\"name\":" ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ",\"args\":" ~ (args | tojson(sort_keys=true, separators=(",", ":"))) ~ "}<|end_message|>" -}}
+{%- endfor -%}
+{%- endif -%}
+{%- if message.role == "assistant" -%}{{- "<|content_model_end_sampling|>" -}}{%- endif -%}
+{%- endfor -%}
+{%- if not state.effort_emitted -%}{{- emit_thinking_effort() -}}{%- endif -%}
+)jinja";
+        auto p = make_params(inkling2_tmpl, "inkling2_loop");
+        p.enable_thinking = true;
+        std::vector<raw_buffer> files;
+
+        const json ink_tools = json::parse(R"([
+            {"type": "function", "function": {"name": "read_file", "description": "Read file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+            {"type": "function", "function": {"name": "submit_grades", "description": "Submit grades", "parameters": {"type": "object", "properties": {"grades": {"type": "array", "items": {"type": "object"}}}, "required": ["grades"]}}}
+        ])");
+
+        // 1. Non-thinking without tools prefills <|message_model|><|content_text|>
+        {
+            json req = {
+                {"model", "inkling2"},
+                {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
+                {"reasoning_effort", "none"},
+            };
+            const auto out = oaicompat_chat_params_parse(req, p, files);
+            CHECK(out.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_INKLING2);
+            const std::string prompt = out.at("prompt").get<std::string>();
+            CHECK(prompt.find("Thinking effort level: 0") != std::string::npos);
+            CHECK(string_ends_with(prompt, "<|message_model|><|content_text|>"));
+        }
+
+        // 2. Non-thinking with tools + tool_choice="none" still prefills <|message_model|><|content_text|>
+        {
+            json req = {
+                {"model", "inkling2"},
+                {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
+                {"tools", ink_tools},
+                {"tool_choice", "none"},
+                {"reasoning_effort", "none"},
+            };
+            const auto out = oaicompat_chat_params_parse(req, p, files);
+            CHECK(string_ends_with(out.at("prompt").get<std::string>(), "<|message_model|><|content_text|>"));
+            CHECK(!out.contains("grammar") || out.at("grammar").get<std::string>().empty());
+        }
+
+        // 3. Non-thinking with tools + tool_choice="auto" does NOT prefill <|content_text|> and installs lazy grammar
+        {
+            json req = {
+                {"model", "inkling2"},
+                {"messages", json::array({{{"role", "user"}, {"content", "read main.go"}}})},
+                {"tools", ink_tools},
+                {"tool_choice", "auto"},
+                {"reasoning_effort", "none"},
+            };
+            const auto out = oaicompat_chat_params_parse(req, p, files);
+            const std::string prompt = out.at("prompt").get<std::string>();
+            CHECK(prompt.find("Thinking effort level: 0") != std::string::npos);
+            CHECK(!string_ends_with(prompt, "<|content_text|>"));
+            CHECK(out.at("parse_tool_calls").get<bool>());
+            CHECK(out.at("grammar_lazy").get<bool>());
+            const std::string gram = out.at("grammar").get<std::string>();
+            CHECK(gram.find("<|content_invoke_tool_json|>") != std::string::npos);
+            CHECK(gram.find("read_file") != std::string::npos);
+            CHECK(gram.find("submit_grades") != std::string::npos);
+            CHECK(out.at("grammar_triggers").size() == 1);
+            CHECK(out.at("grammar_triggers")[0].at("value").get<std::string>() == "<|content_invoke_tool_json|>");
+        }
+
+        // 4. Named-function tool_choice with thinking enabled forces submit_grades with optional think-block
+        {
+            json req = {
+                {"model", "inkling2"},
+                {"messages", json::array({{{"role", "user"}, {"content", "grade these"}}})},
+                {"tools", ink_tools},
+                {"tool_choice", json{{"type", "function"}, {"function", {{"name", "submit_grades"}}}}},
+                {"reasoning_effort", "low"},
+            };
+            const auto out = oaicompat_chat_params_parse(req, p, files);
+            CHECK(out.at("parse_tool_calls").get<bool>());
+            CHECK(!out.at("grammar_lazy").get<bool>());
+            const std::string gram = out.at("grammar").get<std::string>();
+            CHECK(gram.find("submit_grades") != std::string::npos);
+            CHECK(gram.find("read_file") == std::string::npos);
+            CHECK(gram.find("think-block") != std::string::npos);
+            CHECK(gram.find("<|content_thinking|>") != std::string::npos);
+        }
+
+        // 5. Named-function tool_choice with thinking disabled omits think-block and does NOT prefill <|content_text|>
+        {
+            json req = {
+                {"model", "inkling2"},
+                {"messages", json::array({{{"role", "user"}, {"content", "grade these"}}})},
+                {"tools", ink_tools},
+                {"tool_choice", json{{"type", "function"}, {"function", {{"name", "submit_grades"}}}}},
+                {"chat_template_kwargs", json{{"enable_thinking", false}}},
+            };
+            const auto out = oaicompat_chat_params_parse(req, p, files);
+            CHECK(!string_ends_with(out.at("prompt").get<std::string>(), "<|content_text|>"));
+            CHECK(!out.at("grammar_lazy").get<bool>());
+            const std::string gram = out.at("grammar").get<std::string>();
+            CHECK(gram.find("submit_grades") != std::string::npos);
+            CHECK(gram.find("read_file") == std::string::npos);
+            CHECK(gram.find("think-block") == std::string::npos);
+        }
+
+        // 6. Multi-turn history with JSON-string tool_calls[].function.arguments canonicalizes cleanly
+        {
+            json req = {
+                {"model", "inkling2"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "read main.go"}},
+                    {
+                        {"role", "assistant"},
+                        {"content", ""},
+                        {"tool_calls", json::array({
+                            {
+                                {"id", "call_1"},
+                                {"type", "function"},
+                                {"function", {{"name", "read_file"}, {"arguments", "{\"path\":\"main.go\"}"}}}
+                            }
+                        })}
+                    },
+                    {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "package main"}},
+                })},
+                {"tools", ink_tools},
+                {"reasoning_effort", "low"},
+            };
+            const auto out = oaicompat_chat_params_parse(req, p, files);
+            const std::string prompt = out.at("prompt").get<std::string>();
+            CHECK(prompt.find("<|message_model|>read_file<|content_invoke_tool_json|>") != std::string::npos);
+            CHECK(prompt.find("\"path\":\"main.go\"") != std::string::npos);
+            CHECK(prompt.find("<|message_tool|>read_file<|content_text|>package main<|end_message|>") != std::string::npos);
+        }
+
+        // 7. response_format json_schema wraps with optional think-block when thinking enabled, raw schema when disabled
+        {
+            json req = {
+                {"model", "inkling2"},
+                {"messages", json::array({{{"role", "user"}, {"content", "return findings"}}})},
+                {"response_format", {
+                    {"type", "json_schema"},
+                    {"json_schema", {
+                        {"name", "review"},
+                        {"schema", {
+                            {"type", "object"},
+                            {"properties", {{"ok", {{"type", "boolean"}}}}},
+                            {"required", json::array({"ok"})}
+                        }}
+                    }}
+                }},
+                {"reasoning_effort", "low"},
+            };
+            const auto out_t = oaicompat_chat_params_parse(req, p, files);
+            const std::string gram_t = out_t.at("grammar").get<std::string>();
+            CHECK(!out_t.at("grammar_lazy").get<bool>());
+            CHECK(gram_t.find("think-block") != std::string::npos);
+            CHECK(gram_t.find("<|message_model|><|content_text|>") != std::string::npos);
+
+            req["reasoning_effort"] = "none";
+            const auto out_nt = oaicompat_chat_params_parse(req, p, files);
+            const std::string gram_nt = out_nt.at("grammar").get<std::string>();
+            CHECK(string_ends_with(out_nt.at("prompt").get<std::string>(), "<|message_model|><|content_text|>"));
+            CHECK(gram_nt.find("think-block") == std::string::npos);
+            CHECK(gram_nt.find("<|message_model|><|content_text|>") == std::string::npos);
+        }
+    }
+
     std::cout << "[server-dsv4-chat] All tests passed!" << std::endl;
     return 0;
 }

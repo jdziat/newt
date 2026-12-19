@@ -3265,8 +3265,14 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
         additional_context = json { {"reasoning_effort", "none"} };
     }
 
+    const bool has_tools = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool tools_enabled = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+
     data.prompt = apply(tmpl, inputs, /* messages_override =*/ std::nullopt, /* tools_override =*/ std::nullopt, additional_context);
-    if (inputs.add_generation_prompt && thinking_disabled) {
+    // Only prefill <|message_model|><|content_text|> when tools are not active;
+    // when tools are enabled, forcing <|content_text|> steers the model away from
+    // <|message_model|><fn><|content_invoke_tool_json|> and conflicts with forced tool grammars.
+    if (inputs.add_generation_prompt && thinking_disabled && !tools_enabled) {
         data.prompt += "<|message_model|><|content_text|>";
     }
 
@@ -3283,11 +3289,93 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
     data.additional_stops = {
         "<|content_model_end_sampling|>",
     };
-    if (!inputs.json_schema.is_null()) {
-        if (!inputs.grammar.empty()) {
-            throw std::runtime_error("Either \"json_schema\" or \"grammar\" can be specified, but not both");
-        }
-        data.grammar = json_schema_to_grammar(inputs.json_schema);
+    if (!inputs.json_schema.is_null() && !inputs.grammar.empty()) {
+        throw std::runtime_error("Either \"json_schema\" or \"grammar\" can be specified, but not both");
+    }
+
+    if (tools_enabled && inputs.json_schema.is_null()) {
+        data.grammar_lazy = inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            const std::string ws = builder.add_rule("inkling-ws", "[ \\t\\n\\r]*");
+            std::vector<std::string> tool_json_rules;
+            std::vector<std::string> tool_call_rules;
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto & function = tool.at("function");
+                const std::string name = function.at("name");
+                json parameters = function.contains("parameters") ? function.at("parameters") : json{{"type", "object"}};
+                if (parameters.is_null() || (parameters.is_object() && parameters.empty())) {
+                    parameters = json{{"type", "object"}};
+                }
+                builder.resolve_refs(parameters);
+                const std::string args_rule = builder.add_schema(name + "-args", parameters);
+                const std::string json_rule = builder.add_rule(
+                    name + "-json",
+                    "\"{\" " + ws + " \"\\\"name\\\"\" " + ws + " \":\" " + ws + " " +
+                        gbnf_format_literal(json(name).dump()) + " " + ws + " \",\" " + ws +
+                        " \"\\\"args\\\"\" " + ws + " \":\" " + ws + " " + args_rule + " " + ws + " \"}\""
+                );
+                tool_json_rules.push_back(json_rule);
+                tool_call_rules.push_back(builder.add_rule(
+                    name + "-call",
+                    "\"<|message_model|>\" (" + gbnf_format_literal(name) + ")? \"<|content_invoke_tool_json|>\" " +
+                        json_rule + " \"<|end_message|>\""
+                ));
+            });
+
+            const std::string any_tool_json = builder.add_rule("any-tool-json", string_join(tool_json_rules, " | "));
+            const std::string any_tool_call = builder.add_rule("any-tool-call", string_join(tool_call_rules, " | "));
+
+            if (data.grammar_lazy) {
+                std::string lazy_root = "\"<|content_invoke_tool_json|>\" " + any_tool_json + " \"<|end_message|>\"";
+                if (inputs.parallel_tool_calls) {
+                    lazy_root += " (" + any_tool_call + ")*";
+                }
+                lazy_root += " (\"<|content_model_end_sampling|>\")?";
+                builder.add_rule("root", lazy_root);
+                data.grammar_triggers.push_back({
+                    COMMON_GRAMMAR_TRIGGER_TYPE_WORD,
+                    "<|content_invoke_tool_json|>",
+                });
+            } else {
+                std::string think_prefix;
+                if (!thinking_disabled) {
+                    const std::string think_body = builder.add_rule("think-body", make_gbnf_excluding({"<|end_message|>"}));
+                    const std::string think_block = builder.add_rule(
+                        "think-block",
+                        "\"<|message_model|><|content_thinking|>\" " + think_body + " \"<|end_message|>\""
+                    );
+                    think_prefix = "(" + think_block + ")? ";
+                }
+                const std::string calls = inputs.parallel_tool_calls
+                    ? "(" + any_tool_call + ")+"
+                    : any_tool_call;
+                builder.add_rule("root", think_prefix + calls + " (\"<|content_model_end_sampling|>\")?");
+            }
+        });
+    } else if (!inputs.json_schema.is_null()) {
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            json schema = inputs.json_schema;
+            builder.resolve_refs(schema);
+            const std::string body = builder.add_schema("response", schema);
+            if (!thinking_disabled || tools_enabled) {
+                std::string think_prefix;
+                if (!thinking_disabled) {
+                    const std::string think_body = builder.add_rule("think-body", make_gbnf_excluding({"<|end_message|>"}));
+                    const std::string think_block = builder.add_rule(
+                        "think-block",
+                        "\"<|message_model|><|content_thinking|>\" " + think_body + " \"<|end_message|>\""
+                    );
+                    think_prefix = "(" + think_block + ")? ";
+                }
+                builder.add_rule(
+                    "root",
+                    think_prefix + "\"<|message_model|><|content_text|>\" " + body +
+                        " (\"<|end_message|>\")? (\"<|content_model_end_sampling|>\")?"
+                );
+            } else {
+                builder.add_rule("root", body + " (\"<|end_message|>\")? (\"<|content_model_end_sampling|>\")?");
+            }
+        });
     } else {
         data.grammar = inputs.grammar;
     }
@@ -3742,6 +3830,8 @@ static common_chat_params common_chat_templates_apply_jinja(
     if (src.find("<|content_thinking|>") != std::string::npos &&
         src.find("<|content_text|>") != std::string::npos &&
         src.find("<|message_model|>") != std::string::npos) {
+        // Inkling-2's chat_template raises if assistant tool_calls[].function.arguments is a JSON string.
+        workaround::func_args_object_lenient(params.messages);
         return common_chat_params_init_inkling2(tmpl, params);
     }
 
