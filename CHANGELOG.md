@@ -23,9 +23,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   - Added `.nitpick.yaml`, nitpick review/autofix/fix/learn/respond workflows, Conventional Commits policy workflow, and C++ build-skip rules for docs/CI-only PRs.
 
 ### Fixed
-- Guarded fused CPU MoE matchers against partial input/output buffer overlap (#26).
-- Skipped `llamafile_sgemm` barriers when `nth == 1` for tiny-serial determinism (#23).
-- Hardened `newt` CLI/TUI durability, process management, ZAYA CPU defaults, and resolved deep-review correctness, concurrency, and safety findings across core, backends, and server (#23).
+- **Jinja2 & Chat/Tool-Calling Compatibility**:
+  - Supported `**kwargs` unpacking, `dict()` builtin, chained comparisons, and `tojson(sort_keys=true)` in `common/jinja/` so DeepSeek-V4.1-Flash-1214 and other modern HuggingFace chat templates render cleanly with `--jinja`.
+  - Enabled DeepSeek-V4.1-Flash `<｜DSML｜ calls>` tool recognition in `llama-server`, tightened V4.1 CSA2 batched `sh.index_k`/`comp_n_max` handling, deduplicated `LLM_TENSOR_INDEXER_K_NORM`, and polled GPU bridge errors in CPU TP callbacks.
+  - Added full Inkling-2 (`COMMON_CHAT_FORMAT_INKLING2`) channel parsing (`<|content_thinking|>`/`<|content_text|>`/`<|content_invoke_tool_json|>`), tool-calling grammars, multi-turn tool args, `--reasoning-budget 0` hard-masking, and `inkling2_loop` prefix reuse.
+  - Normalized Qwen4 `reasoning_effort` aliases (`thinking.type`/`reasoning.enabled`, `medium → low`), defaulted `parallel_tool_calls` to `true` per OpenAI spec, enforced `parallel_tool_calls` across XML, Granite, Seed-OSS, DeepSeek, and Qwen4 grammars, and supported OpenAI named-function `tool_choice` objects.
+- **Backend, Server & Quantization Hardening**:
+  - Marked batched `GGML_OP_BITCOS_MUL_MAT_ID` as pool-allocating for safe CUDA/HIP graph capture.
+  - Handled `ncclInProgress` on non-blocking NCCL launches and polled before `cudaStreamQuery`.
+  - Fixed radix prefix-cache KV-only leaf eviction, CPU tiny-serial op barrier safety, `qda_winq.py` quantile linear interpolation, and DeepSeek-V4.1-Flash generation prompt handling.
+  - Guarded fused CPU MoE matchers against partial input/output buffer overlap (#26).
+  - Skipped `llamafile_sgemm` barriers when `nth == 1` for tiny-serial determinism (#23).
+  - Hardened `newt` CLI/TUI durability, process management, ZAYA CPU defaults, and resolved deep-review correctness, concurrency, and safety findings across core, backends, and server (#23).
 
 ## [0.2.0] - 2026-12-17
 
