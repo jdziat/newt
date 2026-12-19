@@ -518,7 +518,7 @@ struct loaded {
 
 static std::vector<std::string> subset_names(const std::string & path, bool with_head) {
     std::vector<std::string> splits;
-    llama_model_loader  ml(path, splits, 0, false, false, true, nullptr, nullptr);
+    llama_model_loader  ml(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE, true, false, false, nullptr, nullptr);
     std::vector<std::string> out;
     for (auto & kv : ml.weights_map) {
         const std::string & n = kv.first;
@@ -533,7 +533,7 @@ static std::vector<std::string> subset_names(const std::string & path, bool with
 
 static void load_subset(loaded & L, const std::string & path, tp_shard_context * tp, const std::vector<std::string> & names) {
     std::vector<std::string> splits;
-    L.ml = std::make_unique<llama_model_loader>(path, splits, 0, false, false, true, nullptr, nullptr);
+    L.ml = std::make_unique<llama_model_loader>(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE, true, false, false, nullptr, nullptr);
     L.ml->tp = tp;
     ggml_init_params ip{ ggml_tensor_overhead() * (names.size() + 8), nullptr, true };
     L.ctx = ggml_init(ip);
@@ -547,7 +547,7 @@ static void load_subset(loaded & L, const std::string & path, tp_shard_context *
     L.buf = ggml_backend_alloc_ctx_tensors_from_buft(L.ctx, ggml_backend_cpu_buffer_type());
     CHECK(L.buf != nullptr, "alloc");
     L.ml->init_mappings(false);
-    llama_buf_map bufs;
+    std::vector<ggml_backend_buffer_t> bufs;
     bool ok = L.ml->load_all_data(L.ctx, bufs, nullptr, nullptr, nullptr);
     CHECK(ok, "load_all_data");
 }
@@ -907,7 +907,7 @@ static void test_nextn_excluded() {
     {
         // TP off: all five tensors are created, the count check passes, nothing is excluded
         std::vector<std::string> splits;
-        llama_model_loader  off(path, splits, 0, false, false, true, nullptr, nullptr);
+        llama_model_loader  off(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE, true, false, false, nullptr, nullptr);
         ggml_init_params         ip{ ggml_tensor_overhead() * 16, nullptr, true };
         ggml_context *           c = ggml_init(ip);
         int                      made = 0;
@@ -927,7 +927,7 @@ static void test_nextn_excluded() {
             tp_shard_context ctx;
             ctx.enabled = true; ctx.rank = rank; ctx.n_ranks = 2; ctx.shares = {1, 1}; ctx.n_main_layers = 1; ctx.n_head = 4;
             std::vector<std::string> splits;
-            llama_model_loader  ml(path, splits, 0, false, false, true, nullptr, nullptr);
+            llama_model_loader  ml(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE, true, false, false, nullptr, nullptr);
             ml.tp = &ctx;
             ggml_init_params ip{ ggml_tensor_overhead() * 16, nullptr, true };
             ggml_context *   c = ggml_init(ip);
@@ -949,7 +949,7 @@ static void test_nextn_excluded() {
             ml.init_mappings(false);
             // only what is loaded counts: blk.0 shexp (full size, 16 x 768 x 4) + blk.0 norm
             CHECK(ml.size_data == (size_t) (16 * 768 * 4 + 16 * 4), "size_data counts only non-excluded tensors: %zu", ml.size_data);
-            llama_buf_map bufs;
+            std::vector<ggml_backend_buffer_t> bufs;
             CHECK(ml.load_all_data(c, bufs, nullptr, nullptr, nullptr), "load");
             CHECK(ml.size_done == ml.size_data, "load completes: %zu of %zu", ml.size_done, ml.size_data);
             ggml_backend_buffer_free(buf);
@@ -1678,7 +1678,7 @@ static std::vector<uint8_t> reassemble(const tp_tensor_shape & full, const std::
 
 static void load_all(loaded & L, const std::string & path, tp_shard_context * tp, const std::vector<std::string> & names) {
     std::vector<std::string> splits;
-    L.ml = std::make_unique<llama_model_loader>(path, splits, 0, false, false, true, nullptr, nullptr);
+    L.ml = std::make_unique<llama_model_loader>(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE, true, false, false, nullptr, nullptr);
     L.ml->tp = tp;
     ggml_init_params ip{ ggml_tensor_overhead() * (names.size() + 8), nullptr, true };
     L.ctx = ggml_init(ip);
@@ -1691,7 +1691,7 @@ static void load_all(loaded & L, const std::string & path, tp_shard_context * tp
     L.buf = ggml_backend_alloc_ctx_tensors_from_buft(L.ctx, ggml_backend_cpu_buffer_type());
     CHECK(L.buf != nullptr, "alloc");
     L.ml->init_mappings(false);
-    llama_buf_map bufs;
+    std::vector<ggml_backend_buffer_t> bufs;
     CHECK(L.ml->load_all_data(L.ctx, bufs, nullptr, nullptr, nullptr), "load_all_data");
 }
 

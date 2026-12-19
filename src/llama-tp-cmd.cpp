@@ -1325,7 +1325,7 @@ bool tp_worker_bringup(tp_comm & comm, const tp_worker_config & cfg, tp_worker_s
     mc.meta_size = blob.size();
     llama_model_params mp = cfg.mparams;
     mp.tp        = &mc;
-    mp.use_mmap  = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
     out.model    = llama_model_load_from_file("<gguf metadata from tp rank 0>", mp);
     if (!out.model) {
         return fail("loading the model from rank 0's metadata and shards failed (see the log above)");

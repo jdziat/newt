@@ -36,7 +36,7 @@ static void quiet_log(ggml_log_level level, const char * text, void *) { if (lev
 static llama_model * load(const std::string & path) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     CHECK(m != nullptr);
     return m;
@@ -117,7 +117,7 @@ static void test_budget(llama_model * m) {
     const auto & hp = m->hparams;
     for (uint32_t R : { 0u, 8u, 64u }) {
         llama_dsv4_draft d(*m, R, nullptr, g_threads);
-        const int64_t hd = m->layers[hp.n_layer].dsv4.wkv->ne[1];
+        const int64_t hd = m->layers[hp.n_layer()].dsv4.wkv->ne[1];
         const size_t want = llama_dsv4_draft::budget_bytes(hp.dsv4_n_mtp, hd, hp.dsv4_window, R);
         CHECK(d.bytes() >= want && d.bytes() <= want + 4096 * hp.dsv4_n_mtp);   // buffer alignment padding only
         CHECK(d.slots() == (int64_t) hp.dsv4_window + R && d.min_truncate_pos() == 0);

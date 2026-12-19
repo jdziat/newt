@@ -146,8 +146,8 @@ static void chronos_winsor_apply(std::vector<float> & v, float lo, float hi) {
     }
 }
 
-// Emit a float as JSON (non-finite → null), e.g. for building nlohmann JSON values
-static nlohmann::ordered_json float_to_json(float v) {
+// Emit a float as JSON (non-finite -> null)
+static json float_to_json(float v) {
     if (!std::isfinite(v)) {
         return nullptr;  // JSON null
     }
@@ -1030,7 +1030,7 @@ server_chronos_routes::server_chronos_routes(chronos_model_pool & pool)
         res->data     = safe_json_to_str(response);
         return res;
 
-        } catch (const nlohmann::json::exception & e) {
+        } catch (const common_json_error & e) {
             return make_error(std::string("invalid request json: ") + e.what(), 400);
         }
     };

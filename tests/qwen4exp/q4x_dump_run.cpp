@@ -166,7 +166,7 @@ int main(int argc, char ** argv) {
     llama_log_set(log_cb, nullptr);
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
-    mp.use_mmap = ngl == 0;
+    mp.load_mode = ngl == 0 ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
     model_t * m = llama_model_load_from_file(model_path.c_str(), mp);
     if (!m) { fprintf(stderr, "cannot load %s\n", model_path.c_str()); return 1; }
     llama_context_params cp = llama_context_default_params();

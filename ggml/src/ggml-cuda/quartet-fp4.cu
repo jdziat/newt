@@ -1,6 +1,11 @@
 #include "quartet-fp4.cuh"
+#include "common-float.cuh"
+#include "common-reduce.cuh"
 #include "blaslt.cuh"
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-math.cuh"
+#include "common-arch.cuh"
 #include "mma.cuh"
 #include "../ggml-mxfp4-eden.h"
 
@@ -191,7 +196,7 @@ static __global__ void quartet_quantize_nvfp4_kernel(
             v = ((signs >> lane16) & 1u) ? v : -v;
 #pragma unroll
             for (int delta = 1; delta < 16; delta <<= 1) {
-                const float peer = __shfl_xor_sync(0xFFFFFFFF, v, delta, 16);
+                const float peer = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v, delta, 16);
                 v = ((lane16 & delta) == 0) ? (v + peer) : (peer - v);
             }
             v *= 0.25f; // 1 / sqrt(16)
@@ -201,7 +206,7 @@ static __global__ void quartet_quantize_nvfp4_kernel(
         float amax = fabsf(v);
 #pragma unroll
         for (int mask = 8; mask > 0; mask >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, 16));
+            amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, mask, 16));
         }
 
         uint8_t nib     = 0u;
@@ -213,7 +218,7 @@ static __global__ void quartet_quantize_nvfp4_kernel(
 
             // Quartet II MS-EDEN radial projection: s_eden = s0 * (u^T u) / (u^T (s0 * q))
             // Use the active half-warp mask so a zero sibling half-warp never violates CUDA shuffle mask semantics.
-            const unsigned half_mask = (half_id == 0) ? 0x0000FFFFu : 0xFFFF0000u;
+            const ggml_cuda_thread_mask_t half_mask = (half_id == 0) ? (ggml_cuda_thread_mask_t) 0x0000FFFFu : (ggml_cuda_thread_mask_t) 0xFFFF0000u;
             float u2 = v * v;
             float uq = v * (s0 * qi);
 #pragma unroll
@@ -230,16 +235,16 @@ static __global__ void quartet_quantize_nvfp4_kernel(
 
         // Pack 8 consecutive E2M1 nibbles into 1 uint32 via 3 warp shuffles.
         uint32_t packed = ((uint32_t) nib) << ((lane & 7) * 4);
-        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 1, 8);
-        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 2, 8);
-        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 4, 8);
+        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 1, 8);
+        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 2, 8);
+        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 4, 8);
         if ((lane & 7) == 0) {
             const int q_idx = b * 4 + (lane >> 3); // 0..7
             out_q[(int64_t) r * (K_pad >> 3) + (int64_t) k_blk64 * 8 + q_idx] = packed;
         }
 
         scales[2 * b + 0] = sc_code;
-        scales[2 * b + 1] = (uint8_t) __shfl_sync(0xFFFFFFFF, (int) sc_code, 16, WARP_SIZE);
+        scales[2 * b + 1] = (uint8_t) __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, (int) sc_code, 16, WARP_SIZE);
     }
 
     if (lane == 0) {
@@ -296,7 +301,7 @@ static __global__ void quartet_quantize_mxfp4_kernel(
             v = ((signs >> lane) & 1u) ? v : -v;
 #pragma unroll
             for (int delta = 1; delta < 32; delta <<= 1) {
-                const float peer = __shfl_xor_sync(0xFFFFFFFF, v, delta, 32);
+                const float peer = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v, delta, 32);
                 v = ((lane & delta) == 0) ? (v + peer) : (peer - v);
             }
             v *= 0.17677669529663689f; // 1 / sqrt(32)
@@ -305,7 +310,7 @@ static __global__ void quartet_quantize_mxfp4_kernel(
         float amax = fabsf(v);
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, 32));
+            amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, mask, 32));
         }
 
         uint8_t nib     = 0u;
@@ -322,8 +327,8 @@ static __global__ void quartet_quantize_mxfp4_kernel(
                 float uq = v * (s_e8m0 * qi);
 #pragma unroll
                 for (int mask = 16; mask > 0; mask >>= 1) {
-                    u2 += __shfl_xor_sync(0xFFFFFFFF, u2, mask, 32);
-                    uq += __shfl_xor_sync(0xFFFFFFFF, uq, mask, 32);
+                    u2 += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, u2, mask, 32);
+                    uq += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, uq, mask, 32);
                 }
                 u2_64 += u2;
                 uq_64 += uq;
@@ -331,9 +336,9 @@ static __global__ void quartet_quantize_mxfp4_kernel(
         }
 
         uint32_t packed = ((uint32_t) nib) << ((lane & 7) * 4);
-        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 1, 8);
-        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 2, 8);
-        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 4, 8);
+        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 1, 8);
+        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 2, 8);
+        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 4, 8);
         if ((lane & 7) == 0) {
             const int q_idx = b * 4 + (lane >> 3);
             out_q[(int64_t) r * (K_pad >> 3) + (int64_t) k_blk64 * 8 + q_idx] = packed;
@@ -627,8 +632,8 @@ static __global__ void quartet_fp4_gemm_fallback_kernel(
             if constexpr (IS_NVFP4) {
 #pragma unroll
                 for (int sub = 0; sub < 4; ++sub) {
-                    const float sa = ggml_cuda_ue4m3_to_fp32((sa_pack >> (8 * sub)) & 0xFFu);
-                    const float sb = ggml_cuda_ue4m3_to_fp32((sb_pack >> (8 * sub)) & 0xFFu);
+                    const float sa = 2.0f * ggml_cuda_ue4m3_to_fp32((sa_pack >> (8 * sub)) & 0xFFu);
+                    const float sb = 2.0f * ggml_cuda_ue4m3_to_fp32((sb_pack >> (8 * sub)) & 0xFFu);
                     float dot = 0.0f;
 #pragma unroll
                     for (int w = 0; w < 2; ++w) {

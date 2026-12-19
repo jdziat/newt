@@ -34,6 +34,10 @@
 
 #include <unistd.h>
 
+static int32_t test_set_adapter_lora(llama_context * ctx, llama_adapter_lora * adapter, float scale) {
+    return llama_set_adapters_lora(ctx, &adapter, 1, &scale);
+}
+
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); exit(1); } } while (0)
 
 static int N_TRAIN = 24;   // tokens per training window (the fixture prompt has 40: N_TRAIN + 1 are used)
@@ -67,7 +71,7 @@ static bool node_dump_cb(struct ggml_tensor * t, bool ask, void *) {
 static llama_model * load(const std::string & path) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = getenv("QWEN4EXP_TRAIN_NGL") ? atoi(getenv("QWEN4EXP_TRAIN_NGL")) : 0;
-    mp.use_mmap     = getenv("QWEN4EXP_TRAIN_MMAP") != nullptr;   // the real 59 GB Q8_0 file is mapped, the tiny fixtures are read
+    mp.load_mode    = getenv("QWEN4EXP_TRAIN_MMAP") != nullptr ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;   // the real 59 GB Q8_0 file is mapped, the tiny fixtures are read
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     CHECK(m != nullptr);
     return m;
@@ -260,7 +264,7 @@ static double train_graph_loss(const std::string & path, const std::vector<int32
                                                : llama_adapter_lora_create(m, 4, 4.0f, ALL_TARGETS, NT(ALL_TARGETS), adapter_buft(m));
     CHECK(a != nullptr);
     llama_context * ctx = make_ctx(m);
-    llama_set_adapter_lora(ctx, a, 1.0f);
+    test_set_adapter_lora(ctx, a, 1.0f);
     {
         const auto lg = inference_logits(ctx, std::vector<int32_t>(tok.begin(), tok.begin() + N_TRAIN));
         const std::vector<int32_t> labels(tok.begin() + 1, tok.begin() + N_TRAIN + 1);
@@ -310,7 +314,7 @@ static void test_fd_gradients(const char * label, const std::string & path, cons
     }
     llama_adapter_lora * a = make_adapter(m, 4, getenv("QWEN4EXP_TRAIN_SCALE") ? (float) atof(getenv("QWEN4EXP_TRAIN_SCALE")) : 0.05f, targets, n_targets);
     llama_context * ctx = make_ctx(m);
-    llama_set_adapter_lora(ctx, a, 1.0f);
+    test_set_adapter_lora(ctx, a, 1.0f);
     pars_t pars = { 1.0f, 0.0f };   // x <- x - 1.0 * grad: the parameter delta IS the gradient
     llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
     ggml_opt_dataset_t ds = make_dataset(g_tokens);
@@ -438,7 +442,7 @@ static void test_loss_decreases_and_reload() {
         llama_model * m = shared_model ? shared_model : load(path);
         llama_adapter_lora * a = make_adapter(m, 4, 0.02f, ALL_TARGETS, NT(ALL_TARGETS), 3);
         llama_context * ctx = make_ctx(m);
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
         pars_t pars = { lr, 0.0f };
         llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW));
         ggml_opt_dataset_t ds = make_dataset(g_tokens);
@@ -494,7 +498,7 @@ static void test_loss_decreases_and_reload() {
     llama_adapter_lora * a2 = llama_adapter_lora_init(m2, adapter_path.c_str());
     CHECK(a2 != nullptr);
     llama_context * c2 = make_ctx(m2);
-    llama_set_adapter_lora(c2, a2, 1.0f);
+    test_set_adapter_lora(c2, a2, 1.0f);
     const auto logits_re = inference_logits(c2, std::vector<int32_t>(g_tokens.begin(), g_tokens.begin() + N_TRAIN));
     llama_context * c0 = make_ctx(m2);   // the same model without the adapter: the control that the adapter changes the logits
     m2->loras.clear();

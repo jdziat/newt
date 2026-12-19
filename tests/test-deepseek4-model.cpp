@@ -31,28 +31,28 @@ static llama_model * load(const std::string & path) {
     g_log.clear();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     return llama_model_load_from_file(path.c_str(), mp);
 }
 
 static void check_main(const llama_model * m, uint32_t n_mtp) {
     const auto & hp = m->hparams;
     CHECK(m->arch == LLM_ARCH_DEEPSEEK4);
-    CHECK((int) hp.n_layer == N_LAYER);
-    CHECK(hp.n_embd == N_EMBD && hp.n_head() == N_HEAD && hp.n_head_kv() == 1 && hp.n_embd_head_k == HEAD_DIM);
+    CHECK((int) hp.n_layer() == N_LAYER);
+    CHECK(hp.n_embd == N_EMBD && hp.n_head() == N_HEAD && hp.n_head_kv() == 1 && hp.n_embd_head_k() == HEAD_DIM);
     CHECK(hp.hc_mult == 4 && hp.hc_sinkhorn_iters == 20 && hp.hc_eps == 1e-6f);
     CHECK(hp.dsv4_window == 16 && hp.dsv4_o_groups == O_GROUPS && hp.dsv4_o_lora_rank == O_LORA && hp.n_lora_q == 96);
     CHECK(hp.dsv4_n_hash_layers == (uint32_t) N_HASH && hp.dsv4_swiglu_limit == 10.0f && hp.expert_weights_scale == 1.5f);
     CHECK(hp.dsv4_compress_rope_theta == 160000.0f);
     // RoPE / YaRN plumbing of the compressed layers (make_tiny_checkpoint.py rope_scaling: factor 16, original context 256, betas 32 / 1):
     // dropping any of these silently turns YaRN off in dsv4_rope_for(), so the loader must have taken every one from the file
-    CHECK(hp.n_rot == 12 && hp.n_embd_head_k == HEAD_DIM);
+    CHECK(hp.n_rot() == 12 && hp.n_embd_head_k() == HEAD_DIM);
     CHECK(hp.rope_freq_base_train == 10000.0f);
     CHECK(hp.rope_freq_scale_train == 1.0f / 16.0f && hp.n_ctx_orig_yarn == 256);
     CHECK(hp.yarn_beta_fast == 32.0f && hp.yarn_beta_slow == 1.0f);
     CHECK(hp.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_YARN);
     CHECK(hp.indexer_n_head == 3 && hp.indexer_head_dim == 32 && hp.index_topk == 4);
-    CHECK(hp.n_expert == (uint32_t) N_EXPERT && hp.n_expert_used == (uint32_t) N_USED && hp.n_expert_shared == 1);
+    CHECK(hp.n_expert == (uint32_t) N_EXPERT && hp.n_expert_used() == (uint32_t) N_USED && hp.n_expert_shared == 1);
     CHECK(hp.dsv4_n_mtp == n_mtp);
     CHECK((int) m->layers.size() == N_LAYER + (int) n_mtp);
 
@@ -215,7 +215,7 @@ int main() {
         if (!m) { fprintf(stderr, "load failed: %s\n", g_log.c_str()); }
         CHECK(m != nullptr);
         const auto & hp = m->hparams;
-        CHECK(hp.n_layer == 3 && hp.dsv4_n_mtp == 3 && (int) m->layers.size() == 6);
+        CHECK(hp.n_layer() == 3 && hp.dsv4_n_mtp == 3 && (int) m->layers.size() == 6);
         CHECK(hp.dsv4_dspark_n_target == 3 && hp.dsv4_dspark_target_layers[0] == 0 && hp.dsv4_dspark_target_layers[1] == 1 && hp.dsv4_dspark_target_layers[2] == 2);
         CHECK(m->layers[3].dsv4.dspark_main_proj && m->layers[3].dsv4.dspark_main_proj->ne[0] == 3 * N_EMBD && m->layers[5].dsv4.dspark_confidence_proj);
         llama_model_free(m);
@@ -228,7 +228,7 @@ int main() {
         if (!m) { fprintf(stderr, "%s: load failed: %s\n", file, g_log.c_str()); }
         CHECK(m != nullptr);
         const auto & hp = m->hparams;
-        CHECK(hp.dsv4_dspark_only && hp.n_layer == (uint32_t) N_LAYER && hp.dsv4_n_mtp == 3 && (int) m->layers.size() == N_LAYER + 3);
+        CHECK(hp.dsv4_dspark_only && hp.n_layer() == (uint32_t) N_LAYER && hp.dsv4_n_mtp == 3 && (int) m->layers.size() == N_LAYER + 3);
         CHECK(m->tok_embd && m->output && m->tok_embd->ne[0] == N_EMBD && m->tok_embd->ne[1] == VOCAB && m->output->ne[0] == N_EMBD && m->output->ne[1] == VOCAB);
         CHECK(m->output_norm == nullptr && m->dsv4_hc_head_fn == nullptr && m->dsv4_hc_head_base == nullptr && m->dsv4_hc_head_scale == nullptr);
         for (int i = 0; i < N_LAYER; ++i) {
@@ -321,7 +321,7 @@ int main() {
         if (!m) { fprintf(stderr, "load failed: %s\n", g_log.c_str()); }
         CHECK(m != nullptr);
         const auto & hp = m->hparams;
-        CHECK(hp.n_layer == 4 && (int) m->layers.size() == 4 && hp.dsv4_n_mtp == 0);
+        CHECK(hp.n_layer() == 4 && (int) m->layers.size() == 4 && hp.dsv4_n_mtp == 0);
         const uint32_t ratios[4] = { 0, 4, 4, 128 }, orig[4] = { 1, 2, 4, 5 };
         for (uint32_t i = 0; i < 4; ++i) {
             CHECK(hp.compress_ratio(i) == ratios[i]);
@@ -341,7 +341,7 @@ int main() {
     {   // the full model is not a subset and reports the identity mapping
         llama_model * m = load(d + "dsv4-tiny.gguf");
         CHECK(m && !m->hparams.dsv4_is_subset);
-        for (uint32_t i = 0; i < m->hparams.n_layer; ++i) CHECK(m->hparams.dsv4_original_layer(i) == i);
+        for (uint32_t i = 0; i < m->hparams.n_layer(); ++i) CHECK(m->hparams.dsv4_original_layer(i) == i);
         llama_model_free(m);
     }
 

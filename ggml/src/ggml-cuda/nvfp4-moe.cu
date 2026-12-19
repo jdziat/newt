@@ -1,5 +1,10 @@
 #include "nvfp4-moe.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-float.cuh"
+#include "common-arch.cuh"
 #include "unary.cuh"
 
 #if defined(BLACKWELL_MMA_AVAILABLE) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080

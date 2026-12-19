@@ -9,6 +9,7 @@ struct ggml_backend_cuda_context;
 #endif
 
 #include <cstdint>
+#include "common-context.cuh"
 
 // Single-Launch Cooperative MoE-Block Megakernel + Universal PDL (CUDA & ROCm HIP)
 //

@@ -1082,7 +1082,7 @@ static bool init_gpu_state(
                 ggml_permute(gs.ctx_compute, k_expanded, 0, 2, 1, 3));   // [D, T_kv, H, B]
 
             ggml_tensor * kq = ggml_mul_mat(gs.ctx_compute, k_perm, q_perm); // [T_kv, T_q=1, H, B]
-            ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+            ggml_prec_set_acc(kq, GGML_PREC_F32);
             ggml_tensor * kq_soft = ggml_soft_max_ext(gs.ctx_compute, kq, /*mask*/ nullptr, kq_scale, 0.0f);
 
             // V_perm permute: src v_expanded ne = [D, H, T_kv, B] -> want [T_kv, D, H, B]

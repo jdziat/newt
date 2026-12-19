@@ -30,7 +30,7 @@ static bool count_cb(struct ggml_tensor * t, bool ask, void * ud) {
 static bool count_nodes(const std::string & path, int n_tok, mm_count * out) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     if (!m) { fprintf(stderr, "cannot load %s\n", path.c_str()); return false; }
     mm_count c;

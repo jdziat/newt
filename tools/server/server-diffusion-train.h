@@ -3,7 +3,7 @@
 #include "server-http.h"
 #include "server-training.h"   // training_sse_queue -- reused verbatim, not re-invented
 
-#include <nlohmann/json.hpp>
+#include "json.h"
 
 #include <atomic>
 #include <cstdint>
@@ -70,7 +70,7 @@ struct diffusion_train_store {
     // per affected item, indexed within THIS call's `items` array).
     // On the first hard validation failure, nothing is written, `err` is set
     // naming the problem and the item index, and -1 is returned.
-    int append(const std::string & id, const nlohmann::ordered_json & items,
+    int append(const std::string & id, const common_json & items,
                std::string & err, std::vector<std::string> & warnings);
 
     // Look up a batch by id. Returns false (out untouched) if not found.
@@ -188,7 +188,7 @@ inline constexpr const char * TRAIN_IMAGE_PREPROCESSING = "bucket-cover-v2";
 // Keep this small validation independent of model loading so both rejected
 // legacy plans and accepted current plans can be checked without a GPU.
 inline bool diffusion_train_validate_latent_encoding(
-    const nlohmann::ordered_json & plan, std::string & err
+    const common_json & plan, std::string & err
 ) {
     if (!plan.is_object() || !plan.contains("latent_encoding") ||
         !plan["latent_encoding"].is_string() ||
@@ -226,7 +226,7 @@ struct diffusion_train_bucket { int w = 0; int h = 0; };
 // out of range for the recorded set. This helper validates geometry only:
 // before consuming cached latents, callers must also validate latent_encoding.
 bool diffusion_train_plan_buckets(
-    const nlohmann::ordered_json & plan,
+    const common_json & plan,
     std::vector<diffusion_train_bucket> & buckets,
     std::vector<int> & item_buckets,
     std::string & err);
@@ -352,7 +352,7 @@ struct diffusion_train_job {
     std::string batch_id;
     std::string base_model;    // ABSOLUTE path to the base GGUF the trainer loads
     std::string output_name;   // <models_dir>/gen/loras/<output_name>.gguf
-    nlohmann::ordered_json config;   // the validated request body, echoed back
+    common_json config;   // the validated request body, echoed back
 
     int64_t created = 0;
 
@@ -407,7 +407,7 @@ struct diffusion_train_job {
     std::string              job_dir;
     std::string              training_backend;   // see lora_pairs above
     // Latest successful step, kept independently of the bounded SSE replay.
-    nlohmann::ordered_json   telemetry = nullptr;
+    common_json   telemetry = nullptr;
 
     std::shared_ptr<training_sse_queue> sse;
     std::atomic<int64_t> event_seq{0};
@@ -523,7 +523,7 @@ private:
     // The real (non-dry-run) POST /v1/diffusion/training/jobs path: validate
     // every field, claim exclusivity, spawn the worker. `body` has already been
     // parsed and `batch_id` pulled out of it.
-    server_http_res_ptr start_job_(const nlohmann::ordered_json & body,
+    server_http_res_ptr start_job_(const common_json & body,
                                    const std::string & batch_id);
 
     // The worker thread entry point: an exception barrier around run_job_body_,
@@ -539,7 +539,7 @@ private:
     void write_state_(const diffusion_train_job & job) const;
     void load_jobs_from_disk_();
 
-    void push_event_(diffusion_train_job & job, const nlohmann::ordered_json & ev,
+    void push_event_(diffusion_train_job & job, const common_json & ev,
                      bool backlog = true);
 
     // CHECKPOINT PRUNING. Keeps the newest `keep` entries of `job->checkpoints`

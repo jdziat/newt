@@ -1166,7 +1166,7 @@ static void ggml_opt_zero_setup(ggml_opt_context_t oc) {
         ggml_format_name(s.g, "zero grad %s", param->name);
         if (ggml_opt_uses_ex(oc, param)) {
             enum ggml_type types[4]; int64_t nn[4];
-            const int ns = ggml_opt_step_ex_state_layout(rule, s.ne, oc->q8_block, types, nn);
+            const int ns = ggml_opt_step_ex_state_layout(rule, s.ne, ggml_opt_ex_block(oc, rule), types, nn);
             for (int k = 0; k < ns; ++k) {
                 s.ex.st[k] = ggml_new_tensor_1d(ctx_be, types[k], nn[k]);
                 ggml_format_name(s.ex.st[k], "zero %s %s", ggml_opt_ex_key(rule, k), param->name);
@@ -1322,7 +1322,7 @@ static void ggml_opt_zero_add_slices(ggml_opt_context_t oc, const std::string & 
     if (m) add("m", -1, 0, GGML_TYPE_F32, ggml_nelements(full_param), m);
     if (v) add("v", -1, 1, GGML_TYPE_F32, ggml_nelements(full_param), v);
     enum ggml_type types[4]; int64_t nn[4];
-    const int ns = ggml_opt_step_ex_state_layout(rule, full_param->ne, oc->q8_block, types, nn);
+    const int ns = ggml_opt_step_ex_state_layout(rule, full_param->ne, ggml_opt_ex_block(oc, rule), types, nn);
     for (int k = 0; k < 4; ++k) {
         if (ex.st[k] && k < ns) add(ggml_opt_ex_key(rule, k), rule, k, types[k], nn[k], ex.st[k]);
     }

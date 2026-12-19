@@ -351,12 +351,14 @@ static size_t       fake_dev_buft_align(ggml_backend_buffer_type_t) { return 32;
 // what a real device buffer type reports.
 static struct ggml_backend_buffer_type fake_dev_buft = {
     /* .iface = */ {
-        /* .get_name       = */ fake_dev_buft_name,
-        /* .alloc_buffer   = */ nullptr,
-        /* .get_alignment  = */ fake_dev_buft_align,
-        /* .get_max_size   = */ nullptr,
-        /* .get_alloc_size = */ nullptr,
-        /* .is_host        = */ nullptr,
+        /* .get_name         = */ fake_dev_buft_name,
+        /* .alloc_buffer     = */ nullptr,
+        /* .alloc_buffer_n   = */ nullptr,
+        /* .get_alignment    = */ fake_dev_buft_align,
+        /* .get_max_size     = */ nullptr,
+        /* .get_alloc_size   = */ nullptr,
+        /* .get_alloc_size_n = */ nullptr,
+        /* .is_host          = */ nullptr,
     },
     /* .device  = */ nullptr,
     /* .context = */ nullptr,
@@ -419,9 +421,14 @@ static int test_lora_device_target_is_not_dereferenced_by_the_host() {
         /* .memset_tensor = */ nullptr,
         /* .set_tensor    = */ fake_dev_set_tensor,
         /* .get_tensor    = */ fake_dev_get_tensor,
+        /* .set_tensor_2d = */ nullptr,
+        /* .get_tensor_2d = */ nullptr,
         /* .cpy_tensor    = */ nullptr,
         /* .clear         = */ fake_dev_clear,
         /* .reset         = */ nullptr,
+        /* .set_tensor_n  = */ nullptr,
+        /* .get_tensor_n  = */ nullptr,
+        /* .cpy_tensor_n  = */ nullptr,
     };
     ggml_backend_buffer_t buf = ggml_backend_buffer_init(&fake_dev_buft, iface, &fb, nbytes);
     TEST_ASSERT(buf != nullptr, "could not build the fake device buffer");

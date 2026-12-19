@@ -162,7 +162,7 @@ struct rig {
             r[i].comm->set_spin_us(200);
             r[i].cfg.comm = r[i].comm.get(); r[i].cfg.rank = i; r[i].cfg.n_ranks = n; r[i].cfg.shares = shares;
             llama_model_params mp = llama_model_default_params();
-            mp.use_mmap = false; mp.n_gpu_layers = TP_NGL; mp.tp = &r[i].cfg;
+            mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = TP_NGL; mp.tp = &r[i].cfg;
             r[i].model = llama_model_load_from_file(path.c_str(), mp);
             CHECK(r[i].model);
         });
@@ -278,11 +278,11 @@ int main() {
 
     // the single process (no TP) and its own gap to the float64 reference
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
     llama_model * single = llama_model_load_from_file(path.c_str(), mp);
     CHECK(single);
     // --geometry tp: 12 query heads, FF 160; --geometry qwen4tp: the Qwen4 ratios (16 query heads over 2 KV heads of 256, FF 512, V:K 2)
-    CHECK(((single->hparams.n_head() == 12 && single->hparams.n_ff_exp == 160) || (single->hparams.n_head() == 16 && single->hparams.n_ff_exp == 512)) &&
+    CHECK(((single->hparams.n_head() == 12 && single->hparams.n_ff_exp() == 160) || (single->hparams.n_head() == 16 && single->hparams.n_ff_exp() == 512)) &&
           single->hparams.ssm_n_group == 4 && "QWEN4EXP_TP_TEST_DIR must be made with --geometry tp or qwen4tp");
     auto ref_at = [&](size_t t, int64_t v) { return ref[t][v]; };
     const auto s40 = run_single(single, toks, 40, V);
@@ -334,7 +334,7 @@ int main() {
             // (token embedding, n-gram rows) per ubatch
             tp_graph_state * st = llama_model_tp_state(g.r[1].model);
             CHECK(st);
-            const int64_t n_layer = (int64_t) g.r[1].model->hparams.n_layer;
+            const int64_t n_layer = (int64_t) g.r[1].model->hparams.n_layer();
             int64_t n_attn = 0, n_ffn = 0;
             for (int64_t il = 0; il < n_layer; ++il) { n_attn += st->site(TP_SITE_ATTN, (int) il)->calls; n_ffn += st->site(TP_SITE_FFN, (int) il)->calls; }
             const int64_t ubatches = 1 + (40 + 6) / 7 + 40;   // the three runs above

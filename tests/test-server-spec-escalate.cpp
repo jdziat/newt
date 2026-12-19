@@ -240,17 +240,17 @@ static void test_verify_tree_json_roundtrip() {
         server_spec_verify_tree_request bad;
         std::string err;
         const json j_bad_root = {
-            {"prefix_tokens", {1, 2}},
-            {"tree_tokens",   {10, 11}},
-            {"tree_parents",  {0, 0}},
+            {"prefix_tokens", json::array({1, 2})},
+            {"tree_tokens",   json::array({10, 11})},
+            {"tree_parents",  json::array({0, 0})},
         };
         CHECK(!server_spec_verify_tree_request_from_json(j_bad_root, bad, err),
               "expected invalid root parent to be rejected");
 
         const json j_bad_topo = {
-            {"prefix_tokens", {1, 2}},
-            {"tree_tokens",   {10, 11, 12}},
-            {"tree_parents",  {-1, 2, 0}},
+            {"prefix_tokens", json::array({1, 2})},
+            {"tree_tokens",   json::array({10, 11, 12})},
+            {"tree_parents",  json::array({-1, 2, 0})},
         };
         CHECK(!server_spec_verify_tree_request_from_json(j_bad_topo, bad, err),
               "expected non-topological parent to be rejected");
@@ -547,17 +547,14 @@ static void test_loopback_http_verifier_end_to_end() {
               "expected effective_speedup_est > 1.0, got %.3f",
               tjson.at("effective_speedup_est").get<double>());
 
-        result_timings timings;
-        timings.cache_n                = 0;
-        timings.prompt_n               = 4;
-        timings.prompt_ms              = 5.0;
-        timings.prompt_per_token_ms    = 1.25;
-        timings.prompt_per_second      = 800.0;
-        timings.predicted_n            = N_GEN;
-        timings.predicted_ms           = 100.0;
-        timings.predicted_per_token_ms = 100.0 / N_GEN;
-        timings.predicted_per_second   = N_GEN * 10.0;
-        timings.spec_escalate          = tjson;
+        server_slot_stats timings;
+        timings.n_prompt_cached    = 0;
+        timings.n_prompt_processed = 4;
+        timings.n_gen              = N_GEN;
+        timings.t_start            = 1000;
+        timings.t_prompt_last      = 6000;
+        timings.t_gen_last         = 106000;
+        timings.spec_escalate      = tjson;
 
         const json timings_json = timings.to_json();
         CHECK(timings_json.contains("spec_escalate"), "result_timings::to_json missing spec_escalate");

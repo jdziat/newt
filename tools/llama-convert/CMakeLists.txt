@@ -14,7 +14,7 @@ add_executable(${TARGET}
 
 target_link_libraries(${TARGET} PRIVATE
     ggml
-    common
+    llama-common
     ${CMAKE_THREAD_LIBS_INIT}
 )
 

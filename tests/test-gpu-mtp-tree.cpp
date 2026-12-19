@@ -706,9 +706,10 @@ static void test_gpu_mtp_backend_and_draft_chain() {
     const std::vector<float> h0 = set_rand(h_dev_input, 0.8f);
 
     // Wire up synthetic llama_model with 1 trunk layer + 1 NextN MTP layer
-    llama_model model(llama_model_default_params());
-    model.hparams.n_layer              = 2;
-    model.hparams.nextn_predict_layers = 1;
+    std::unique_ptr<llama_model> model_ptr(llama_model_create(LLM_ARCH_GLM_DSA, llama_model_default_params()));
+    llama_model & model = *model_ptr;
+    model.hparams.n_layer_all   = 2;
+    model.hparams.n_layer_nextn = 1;
     model.hparams.n_embd               = E;
     model.hparams.f_norm_rms_eps       = 1e-5f;
     model.tok_embd                     = tok_embd;

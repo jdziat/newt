@@ -53,6 +53,10 @@
 #include <random>
 #include <unistd.h>
 
+static int32_t test_set_adapter_lora(llama_context * ctx, llama_adapter_lora * adapter, float scale) {
+    return llama_set_adapters_lora(ctx, &adapter, 1, &scale);
+}
+
 #define CHECK(cond) EP_CHECK(cond)
 
 static const int N_TRAIN = 24;
@@ -184,7 +188,7 @@ struct single_run {
     ggml_opt_dataset_t ds = nullptr;
     void load(const std::string & path) {
         llama_model_params mp = llama_model_default_params();
-        mp.n_gpu_layers = g_ngl; mp.use_mmap = false;
+        mp.n_gpu_layers = g_ngl; mp.load_mode = LLAMA_LOAD_MODE_NONE;
         m = llama_model_load_from_file(path.c_str(), mp);
         CHECK(m);
     }
@@ -224,7 +228,7 @@ static void rig_create(rig & g, const std::string & path, int n, bool interleave
         R.dp->cfg.rank = i; R.dp->cfg.world = n;
         R.cfg.rank = i; R.cfg.n_ranks = n; R.cfg.interleaved = interleaved;
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = g_ngl; if (use_ep) { mp.ep = &R.cfg; }
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = g_ngl; if (use_ep) { mp.ep = &R.cfg; }
         if (g_ngl != 0) {
             // one device per rank (rank i on GPU i) when the host has enough of them: each rank's scheduler, weights, gradients and optimizer state then live on its own device,
             // not split over every device (8 ranks x all 8 GPUs); with fewer GPUs than ranks the default selection stays
@@ -321,7 +325,7 @@ static void test_loss_equals(int n, bool interleaved) {
     // the single process on each window separately (eval pass: split = 0 means everything is eval data)
     std::vector<double> ref(n);
     s.ctx = make_ctx(s.m, 1);
-    llama_set_adapter_lora(s.ctx, s.full, 1.0f);
+    test_set_adapter_lora(s.ctx, s.full, 1.0f);
     llama_opt_init(s.ctx, s.m, make_opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
     for (int w = 0; w < n; ++w) {
         s.ds = make_dataset({ wins[w] });
@@ -336,7 +340,7 @@ static void test_loss_equals(int n, bool interleaved) {
         R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, nullptr);
         copy_adapter(s.full, R.adapter);
         R.ctx = make_ctx(R.model, 1);
-        llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+        test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
         llama_opt_init(R.ctx, R.model, make_opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
         llama_opt_set_ep(R.ctx, true);
         R.ds = make_dataset({ wins[i] });
@@ -371,7 +375,7 @@ static void train_rig(rig & g, llama_adapter_lora * init, const std::vector<std:
         R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, nullptr);
         copy_adapter(init, R.adapter);
         R.ctx = make_ctx(R.model, 1);
-        llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+        test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
         llama_opt_init(R.ctx, R.model, make_opt_params(pars, ot));
         if (use_ep) { llama_opt_set_ep(R.ctx, true); } else { llama_opt_set_dp(R.ctx, R.dp.get()); }
         R.ds = make_dataset({ wins[i] });
@@ -622,7 +626,7 @@ static void test_fullweight(int n, bool interleaved, ep_mode mode) {
         for (size_t k = 0; k < kv.second.size() / 4; ++k) { unchanged_ref = std::max(unchanged_ref, (double) std::fabs(a[k] - c[k])); }
     }
     printf("  %zu expert tensors; largest move of any expert weight %.3e; worst |ep shard - reference slice| %.3e\n", n_t, moved, worst);
-    CHECK(n_t == 3 * (size_t) s.m->hparams.n_layer);   // gate, up, down of every layer
+    CHECK(n_t == 3 * (size_t) s.m->hparams.n_layer());   // gate, up, down of every layer
     CHECK(moved > 1e-6);            // the experts really trained (a frozen expert would make the comparison vacuous)
     CHECK(worst < 1e-3 * moved);    // wrong world scale or a missing contribution changes the move by tens of percent
     // the replicated tensors were not trained: a router, attention, ... tensor of rank 0 equals the start (they are not in the filter)
@@ -867,7 +871,7 @@ static void os_run(rig & g, const os_cfg & c, const std::vector<std::vector<int3
         ggml_opt_context_t oc = llama_opt_get_context(R.ctx);
         std::vector<ggml_tensor *> tr((size_t) llama_opt_trainables(R.ctx, nullptr, 0));
         llama_opt_trainables(R.ctx, tr.data(), (int) tr.size());
-        CHECK(tr.size() == 3 * (size_t) R.model->hparams.n_layer);
+        CHECK(tr.size() == 3 * (size_t) R.model->hparams.n_layer());
         if (c.matrix != GGML_OPT_OPTIMIZER_TYPE_COUNT) { for (ggml_tensor * t : tr) { ggml_opt_set_param_optimizer(oc, t, c.matrix); } }
         if (use_ep) { llama_opt_set_ep(R.ctx, true); } else { llama_opt_set_dp(R.ctx, R.dp.get()); }
         if (!load_dir.empty()) {
@@ -1281,7 +1285,7 @@ static void test_failure() {
         R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, nullptr);
         copy_adapter(init, R.adapter);
         R.ctx = make_ctx(R.model, 1);
-        llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+        test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
         llama_opt_init(R.ctx, R.model, make_opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW));
         llama_opt_set_ep(R.ctx, true);
         R.ds = make_dataset({ wins[i] });

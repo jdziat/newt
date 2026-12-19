@@ -377,7 +377,11 @@ bool spawn_detached(
     std::string & err_out) {
 
     pid_out = 0;
-    fs_create_directory_with_parents(fs::path(log_path).parent_path().string());
+    const fs::path log_parent = fs::path(log_path).parent_path();
+    if (!log_parent.empty()) {
+        std::error_code ec;
+        fs::create_directories(log_parent, ec);
+    }
 
 #if defined(_WIN32)
     SECURITY_ATTRIBUTES sa{};
@@ -598,7 +602,10 @@ std::vector<server_record> load_state_records() {
 }
 
 bool save_state_records(const std::vector<server_record> & recs) {
-    fs_create_directory_with_parents(get_newt_home_dir());
+    {
+        std::error_code ec;
+        fs::create_directories(get_newt_home_dir(), ec);
+    }
     json j;
     j["servers"] = json::array();
     for (const auto & r : recs) {

@@ -131,17 +131,17 @@ static void test_hparams_are_production(yarn_ctx & Y) {
     const auto & h = Y.model->hparams;
     printf("    loaded: n_ctx_train %u, rope_freq_base %.1f, compress_rope_theta %.1f, freq_scale %.6f (1/%.1f), n_ctx_orig_yarn %u, beta %.1f / %.1f, n_rot override %u\n",
            h.n_ctx_train, h.rope_freq_base_train, h.dsv4_compress_rope_theta, h.rope_freq_scale_train, 1.0 / h.rope_freq_scale_train, h.n_ctx_orig_yarn,
-           h.yarn_beta_fast, h.yarn_beta_slow, Y.hp.n_rot);
+           h.yarn_beta_fast, h.yarn_beta_slow, Y.hp.n_rot());
     CHECK(h.n_ctx_train == 1048576);
     CHECK(h.rope_freq_base_train == 10000.0f);
     CHECK(h.dsv4_compress_rope_theta == 160000.0f);
     CHECK(std::fabs(1.0 / h.rope_freq_scale_train - 16.0) < 1e-6);
     CHECK(h.n_ctx_orig_yarn == 65536);
     CHECK(h.yarn_beta_fast == 32.0f && h.yarn_beta_slow == 1.0f);
-    CHECK(Y.hp.n_rot == 64);
+    CHECK(Y.hp.n_rot() == 64);
     // the loaded model really has compressed layers (otherwise the loader would not have kept the YaRN keys)
     bool any = false;
-    for (uint32_t i = 0; i < h.n_layer; ++i) any = any || h.dsv4_compress_ratio[i] != 0;
+    for (uint32_t i = 0; i < h.n_layer(); ++i) any = any || h.dsv4_compress_ratio[i] != 0;
     CHECK(any);
 }
 
@@ -209,11 +209,11 @@ int main() {
     CHECK((Y.pos == std::vector<int>{ 0, 1, 255, 65535, 65536, 262143 }));
 
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0; mp.vocab_only = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.vocab_only = false;
     Y.model = llama_model_load_from_file((Y.dir + "/dsv4-prodrope.gguf").c_str(), mp);
     CHECK(Y.model);
     Y.hp = Y.model->hparams;
-    Y.hp.n_rot = 64;   // the tiny head_dim (48) caps the loader's rope.dimension_count; the production value, applied to the otherwise loader-derived hparams
+    Y.hp.n_rot_full = Y.hp.n_rot_swa = 64;   // the tiny head_dim (48) caps the loader's rope.dimension_count; the production value, applied to the otherwise loader-derived hparams
 
     if (want("hparams")) test_hparams_are_production(Y);
     if (want("yarn_production")) test_yarn_production(Y);

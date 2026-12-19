@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 // MonoMoE Weight-Major Fused MoE Decode Kernels (CUDA & ROCm HIP):
 //   1. ggml_cuda_op_monomoe_gate_up_swiglu:

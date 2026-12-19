@@ -497,7 +497,9 @@ static struct ggml_tensor * text_enc_build_attention(
 
     // Apply causal mask for CLIP (GPT-2 style: each position attends only to previous positions)
     if (causal) {
-        attn_scores = ggml_diag_mask_inf(ctx, attn_scores, 0);
+        struct ggml_tensor * ones = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, seq_len, seq_len), 1.0f);
+        struct ggml_tensor * mask = ggml_log(ctx, ggml_tri(ctx, ones, GGML_TRI_TYPE_LOWER_DIAG));
+        attn_scores = ggml_add(ctx, attn_scores, mask);
     }
     attn_scores = ggml_soft_max(ctx, attn_scores);
 

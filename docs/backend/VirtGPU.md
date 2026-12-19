@@ -32,7 +32,7 @@ graph TD
     %% Nodes
 
  subgraph GuestVM ["Guest VM - Frontend"]
-        App([GGML Application<br/>llama, etc.])
+        App([GGML Application<br/>llama.cpp, etc.])
 
         direction TB
         Interface[GGML Backend Interface]
@@ -152,7 +152,9 @@ Commands and data are serialized using a custom binary protocol with:
 - **VM-specific**: Only works in virtual machines with virtio-gpu support
 - **Host dependency**: Requires properly configured host-side backend
 - **Latency**: Small overhead from VM escaping for each operation
-
+- **Shared-memory size**: with the `libkrun` hypervisor, the RAM + VRAM
+  addressable memory is limited to 64 GB. So the maximum GPU memory
+  will be `64GB - RAM`, regardless of the hardware VRAM size.
 
 * This work is pending upstream changes in the VirglRenderer
   project.
@@ -170,7 +172,7 @@ Commands and data are serialized using a custom binary protocol with:
     `ggml-virtgpu` backend to use the APIR capset. This will become
     the default when the relevant hypervisors have been patched.
 
-* This work focused on improving the performance of llama running
+* This work focused on improving the performance of llama.cpp running
   on MacOS containers, and is mainly tested on this platform. The
   linux support (via `krun`) is in progress.
 

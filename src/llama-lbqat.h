@@ -71,7 +71,7 @@ static inline ggml_tensor * llama_lb_linear_train_ex(
         ggml_tensor * sv = ggml_cont(ctx, ggml_transpose(ctx, sv_raw));   // [d_in, r]: the first GEMM reads V^T rows
         ggml_tensor * a  = ggml_mul_mat(ctx, sv, ggml_mul(ctx, x, p.g));  // (x g) V        [r, n]
         ggml_tensor * b  = ggml_mul_mat(ctx, su, ggml_mul(ctx, a, p.l));
-        if (ste.exact_f32) { ggml_mul_mat_set_prec(a, GGML_PREC_F32); ggml_mul_mat_set_prec(b, GGML_PREC_F32); }
+        if (ste.exact_f32) { ggml_prec_set_acc(a, GGML_PREC_F32); ggml_prec_set_acc(b, GGML_PREC_F32); }
         ggml_tensor * yp = ggml_mul(ctx, b, p.h);                         // ((.. l) U^T) h [d_out, n]
         y = y ? ggml_add(ctx, y, yp) : yp;
     }
@@ -98,13 +98,13 @@ static inline ggml_tensor * llama_lb_linear_with_sparse_residual(
     ggml_tensor * y = llama_lb_linear_train_ex(ctx, paths, x, ste, layer_salt);
     if (sparse_w) {
         ggml_tensor * ys = ggml_mul_mat(ctx, sparse_w, x);
-        if (ste.exact_f32) ggml_mul_mat_set_prec(ys, GGML_PREC_F32);
+        if (ste.exact_f32) ggml_prec_set_acc(ys, GGML_PREC_F32);
         y = ggml_add(ctx, y, ys);
     }
     if (dense_skip && relax_alpha > 0.0f) {
         const float a = std::max(0.0f, std::min(1.0f, relax_alpha));
         ggml_tensor * yd = ggml_mul_mat(ctx, dense_skip, x);
-        if (ste.exact_f32) ggml_mul_mat_set_prec(yd, GGML_PREC_F32);
+        if (ste.exact_f32) ggml_prec_set_acc(yd, GGML_PREC_F32);
         y = ggml_add(ctx, ggml_scale(ctx, y, 1.0f - a), ggml_scale(ctx, yd, a));
     }
     return y;
@@ -263,8 +263,8 @@ static inline ggml_tensor * llama_lb_distill_loss_chunked(
         ggml_tensor * th = (len == T) ? t_hidden : ggml_view_2d(ctx, t_hidden, n_embd, len, t_hidden->nb[1], (size_t) t0 * t_hidden->nb[1]);
         ggml_tensor * s_lg = ggml_mul_mat(ctx, head_w, sh);
         ggml_tensor * t_lg = ggml_mul_mat(ctx, head_w, th);
-        ggml_mul_mat_set_prec(s_lg, GGML_PREC_F32);
-        ggml_mul_mat_set_prec(t_lg, GGML_PREC_F32);
+        ggml_prec_set_acc(s_lg, GGML_PREC_F32);
+        ggml_prec_set_acc(t_lg, GGML_PREC_F32);
         ggml_tensor * d_chunk = llama_lb_divergence(ctx, s_lg, t_lg, loss_type, jsd_beta, skew_alpha);
         const float w = (loss_norm == LB_NORM_OFFICIAL) ? (float) len : ((float) len / (float) T);
         ggml_tensor * d_weighted = ggml_scale(ctx, d_chunk, w);
@@ -345,7 +345,7 @@ static inline ggml_tensor * llama_lb_topk_tail_kl_loss_chunked(
         ggml_tensor * idx = (len == T) ? topk_idx : ggml_view_2d(ctx, topk_idx, K, len, topk_idx->nb[1], (size_t) t0 * topk_idx->nb[1]);
         ggml_tensor * lpt = (len == T) ? topk_logp_t : ggml_view_2d(ctx, topk_logp_t, K, len, topk_logp_t->nb[1], (size_t) t0 * topk_logp_t->nb[1]);
         ggml_tensor * s_lg = ggml_mul_mat(ctx, head_w, sh);
-        ggml_mul_mat_set_prec(s_lg, GGML_PREC_F32);
+        ggml_prec_set_acc(s_lg, GGML_PREC_F32);
         ggml_tensor * k_c = ggml_topk_tail_kl(ctx, s_lg, idx, lpt);
         const float kw = (loss_norm == LB_NORM_OFFICIAL) ? (float) len : ((float) len / (float) T);
         ggml_tensor * kw_t = ggml_scale(ctx, k_c, kw);

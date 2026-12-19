@@ -1,4 +1,8 @@
 #include "littlebit.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-float.cuh"
+#include "common-arch.cuh"
 #include "mmid.cuh"
 
 #include <atomic>
@@ -993,13 +997,13 @@ static const lb_w32_entry * lb_w32_get_or_build(
 
 static __device__ __forceinline__ float lb_mx_warp_max_f32(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v, o));
     return v;
 }
 
 static __device__ __forceinline__ int32_t lb_mx_warp_sum_i32(int32_t v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v, o);
     return v;
 }
 
@@ -1059,7 +1063,7 @@ static __global__ void __launch_bounds__(256) lb_mxint_p1_kslice(
         const uint32_t qb = (uint32_t) (uint8_t) qi;
 #pragma unroll
         for (int bp = 0; bp < P; ++bp) {
-            const uint32_t mask = __ballot_sync(0xffffffffu, (i < p.d_in) && (((qb >> bp) & 1u) != 0));
+            const uint32_t mask = __ballot_sync(GGML_CUDA_FULL_THREAD_MASK, (i < p.d_in) && (((qb >> bp) & 1u) != 0));
             if (lane == 0) planes[path][w][bp] = mask;
         }
         const int32_t sq = lb_mx_warp_sum_i32((int32_t) qi);
@@ -1154,8 +1158,8 @@ static __global__ void __launch_bounds__(256) lb_mxint_p2_fused(
                 acc += ((wb >> bit) & 1u) ? av : -av;
             }
         }
-        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
-        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+        acc += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, acc, 1);
+        acc += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, acc, 2);
         if (sub == 0) {
             const half * hp = (path == 0) ? (p.h + e * p.h_es) : (p.h_r + e * p.h_r_es);
             y_sum += acc * __half2float(hp[k]);
@@ -1307,7 +1311,7 @@ static __global__ void __launch_bounds__(256) lb_build_tile_schedule(
         int32_t incl = nt;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int32_t t = __shfl_up_sync(0xffffffffu, incl, o);
+            const int32_t t = __shfl_up_sync(GGML_CUDA_FULL_THREAD_MASK, incl, o);
             if (lane >= o) {
                 incl += t;
             }
@@ -1838,7 +1842,7 @@ static __global__ void __launch_bounds__(128) lb_bmma_quant_pack_g256(
         const uint32_t qb = (uint32_t) (uint8_t) qi;
 #pragma unroll
         for (int bp = 0; bp < P; ++bp) {
-            const uint32_t mask = __ballot_sync(0xffffffffu, (gk < K) && (((qb >> bp) & 1u) != 0));
+            const uint32_t mask = __ballot_sync(GGML_CUDA_FULL_THREAD_MASK, (gk < K) && (((qb >> bp) & 1u) != 0));
             if (lane == 0) {
                 dst_p[bp * BW + w] = mask;
             }
@@ -2382,7 +2386,7 @@ static __device__ __forceinline__ float lb_q_block_max(float v) {
     __shared__ float red[32];
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        v = fmaxf(v, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v, o));
     }
     const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
     if (lane == 0) {
@@ -2392,7 +2396,7 @@ static __device__ __forceinline__ float lb_q_block_max(float v) {
     v = lane < (int) (blockDim.x >> 5) ? red[lane] : 0.0f;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        v = fmaxf(v, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v, o));
     }
     __syncthreads();   // red is reused by the next call
     return v;
@@ -2510,7 +2514,7 @@ static __global__ void lb_q_p2(const lb_params p, const int8_t * __restrict__ qa
     for (int c = 0; c < LB_Q2_NB; ++c) {
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], o);
+            acc[c] += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, acc[c], o);
         }
     }
     if (threadIdx.x == 0) {
@@ -2783,7 +2787,7 @@ static __global__ void __launch_bounds__(LB_SORT_THREADS) lb_ids_sort(const int3
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        below += __shfl_xor_sync(0xffffffffu, below, o);
+        below += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, below, o);
     }
     if (lane == 0) {
         wsum[wid] = below;
@@ -2815,7 +2819,7 @@ static __global__ void __launch_bounds__(LB_SORT_THREADS) lb_ids_sort(const int3
         int incl = match;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int t = __shfl_up_sync(0xffffffffu, incl, o);
+            const int t = __shfl_up_sync(GGML_CUDA_FULL_THREAD_MASK, incl, o);
             if (lane >= o) {
                 incl += t;
             }

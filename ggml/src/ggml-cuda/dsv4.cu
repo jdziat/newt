@@ -1,4 +1,9 @@
 #include "dsv4.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
+#include "common-arch.cuh"
 
 #include <cmath>
 #include <cstring>
@@ -585,24 +590,25 @@ static __global__ void __launch_bounds__(256) mhc_pre_kernel(const mhc_pre_param
 
             float c = (zsum[8 + tid] * inv) * sc[2] + b[8 + tid];
             float mx = c;
-            mx = fmaxf(mx, __shfl_xor_sync(0x0000FFFFu, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0x0000FFFFu, mx, 2));
+            const ggml_cuda_thread_mask_t hc_mask = (ggml_cuda_thread_mask_t) 0x0000FFFFu;
+            mx = fmaxf(mx, __shfl_xor_sync(hc_mask, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(hc_mask, mx, 2));
             c = expf(c - mx);
             float rsum = c;
-            rsum += __shfl_xor_sync(0x0000FFFFu, rsum, 1);
-            rsum += __shfl_xor_sync(0x0000FFFFu, rsum, 2);
+            rsum += __shfl_xor_sync(hc_mask, rsum, 1);
+            rsum += __shfl_xor_sync(hc_mask, rsum, 2);
             c = c * (1.0f / rsum) + p.hc_eps;
 
             for (int it = 0; it < p.iters; ++it) {
                 if (it > 0) {
                     float rs = c;
-                    rs += __shfl_xor_sync(0x0000FFFFu, rs, 1);
-                    rs += __shfl_xor_sync(0x0000FFFFu, rs, 2);
+                    rs += __shfl_xor_sync(hc_mask, rs, 1);
+                    rs += __shfl_xor_sync(hc_mask, rs, 2);
                     c *= 1.0f / (rs + p.hc_eps);
                 }
                 float cs = c;
-                cs += __shfl_xor_sync(0x0000FFFFu, cs, 4);
-                cs += __shfl_xor_sync(0x0000FFFFu, cs, 8);
+                cs += __shfl_xor_sync(hc_mask, cs, 4);
+                cs += __shfl_xor_sync(hc_mask, cs, 8);
                 c *= 1.0f / (cs + p.hc_eps);
             }
             wsh[8 + tid] = c;

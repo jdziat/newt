@@ -147,14 +147,21 @@ static int test_flow_ancestral_eta_zero_matches_scheduler() {
         llama_flow_ancestral ancestral(0,0);
         ggml_set_f32(x,2);
         ggml_set_f32(v,.4f);
+        int n_sigmas = 0;
+        const float * sigmas = llama_scheduler_get_sigmas(scheduler, &n_sigmas);
         for (int i=0;i<steps;++i) {
             const int ti=llama_scheduler_get_timestep(scheduler,i);
-            const float t=ti/1000.0f;
-            const float next=i+1<steps?llama_scheduler_get_timestep(scheduler,i+1)/1000.0f:0;
+            int idx = i;
+            for (int j = 0; j < steps; ++j) {
+                if (llama_scheduler_get_timestep(scheduler, j) == ti) { idx = j; break; }
+            }
+            const float t_round = ti / 1000.0f;
+            const float t = (idx < n_sigmas && fabsf(t_round - sigmas[idx]) > 1e-6f) ? sigmas[idx] : t_round;
+            const float next = (idx + 1 < n_sigmas) ? sigmas[idx + 1] : 0.0f;
             float actual;
-            TEST_ASSERT(ancestral.step(&actual,(float *)x->data,(float *)v->data,1,t,next), "rounded schedule valid");
+            TEST_ASSERT(ancestral.step(&actual,(float *)x->data,(float *)v->data,1,t,next), "schedule valid");
             llama_scheduler_step(scheduler,v,ti,x,out,0,0);
-            TEST_ASSERT(actual==*(float *)out->data, "eta0 bit-identical at every rounded model time");
+            TEST_ASSERT(actual==*(float *)out->data, "eta0 bit-identical at every scheduler step");
             *(float *)x->data=actual;
         }
         llama_scheduler_free(scheduler);

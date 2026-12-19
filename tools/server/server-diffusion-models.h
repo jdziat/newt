@@ -1,13 +1,13 @@
 #pragma once
 
-#include <nlohmann/json.hpp>
+#include "json.h"
 
 #include <string>
 #include <vector>
 #include <mutex>
 #include <unordered_map>
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 //
 // Diffusion model category

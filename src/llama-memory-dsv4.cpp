@@ -161,7 +161,7 @@ llama_memory_dsv4::llama_memory_dsv4(const llama_model & model, uint32_t n_ctx, 
     if (n_ctx_ == 0 || window_ == 0) {
         throw std::runtime_error("deepseek4 memory: n_ctx and the sliding window must be > 0");
     }
-    const uint32_t n_layer = hp.n_layer;   // NOT model.layers.size(): the stage blocks (mtp / DSpark) past n_layer get no memory here
+    const uint32_t n_layer = hp.n_layer();   // NOT model.layers.size(): the stage blocks (mtp / DSpark) past n_layer get no memory here
 
     struct buft_cmp {
         bool operator()(const ggml_backend_buffer_type_t & a, const ggml_backend_buffer_type_t & b) const {
@@ -800,11 +800,11 @@ void llama_memory_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, ll
 
     // header: validated before anything is touched
     uint32_t hdr[6];
-    io.read_to(hdr, sizeof(hdr));
+    io.read(hdr, sizeof(hdr));
     int64_t pos[3];
-    io.read_to(pos, sizeof(pos));
+    io.read(pos, sizeof(pos));
     uint64_t lineage[2];
-    io.read_to(lineage, sizeof(lineage));
+    io.read(lineage, sizeof(lineage));
     if (hdr[0] != DSV4_STATE_MAGIC || (hdr[1] != 2u && hdr[1] != DSV4_STATE_VERSION)) {
         throw std::runtime_error("deepseek4: not a deepseek4 state snapshot");
     }
@@ -832,12 +832,12 @@ void llama_memory_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, ll
             auto & st = states[il];
             const uint32_t ratio = ratio_of(il);
             int64_t geo[3];
-            io.read_to(geo, sizeof(geo));
+            io.read(geo, sizeof(geo));
             if (geo[0] != (int64_t) ratio || geo[1] != st.win_kv->ne[0] || geo[2] != st.idx.head_dim) {
                 throw std::runtime_error("deepseek4: snapshot layer geometry differs from this memory");
             }
             auto load = [&](ggml_tensor * t, size_t bytes) {
-                ggml_backend_tensor_set(t, io.read(bytes), slab_off(t, seq_id), bytes);
+                io.read_tensor(t, slab_off(t, seq_id), bytes);
             };
             load(st.win_kv, slab_bytes(st.win_kv));
             if (ratio && st.comp.out) {
@@ -860,7 +860,7 @@ void llama_memory_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, ll
         }
         if (snap_version >= 3u) {
             uint32_t has_engram = 0u;
-            io.read_to(&has_engram, sizeof(has_engram));
+            io.read(&has_engram, sizeof(has_engram));
             if (has_engram > 1u) {
                 throw std::runtime_error("deepseek4: corrupt snapshot engram-token flag");
             }
@@ -871,7 +871,7 @@ void llama_memory_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, ll
                     std::fill(sl.engram_tokens.begin(), sl.engram_tokens.end(), -1);
                 }
                 if (n > 0) {
-                    io.read_to(sl.engram_tokens.data(), (size_t) n * sizeof(int32_t));
+                    io.read(sl.engram_tokens.data(), (size_t) n * sizeof(int32_t));
                 }
             } else if (!sl.engram_tokens.empty()) {
                 std::fill(sl.engram_tokens.begin(), sl.engram_tokens.end(), -1);
@@ -879,7 +879,7 @@ void llama_memory_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, ll
         } else if (!sl.engram_tokens.empty()) {
             std::fill(sl.engram_tokens.begin(), sl.engram_tokens.end(), -1);
             if (n > 0) {
-                io.read_to(sl.engram_tokens.data(), (size_t) n * sizeof(int32_t));
+                io.read(sl.engram_tokens.data(), (size_t) n * sizeof(int32_t));
             }
         }
     } catch (...) {

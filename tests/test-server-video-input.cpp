@@ -23,18 +23,15 @@
 static const char * TEMPLATE = "{%- for m in messages -%}{{- m['role'] + ': ' + m['content'] + '\\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}assistant: {%- endif -%}";
 
 static server_chat_params make_params(bool allow_video) {
-    server_chat_params p {
-        /* use_jinja             */ true,
-        /* prefill_assistant     */ true,
-        /* reasoning_format      */ COMMON_REASONING_FORMAT_NONE,
-        /* chat_template_kwargs  */ {},
-        /* tmpls                 */ common_chat_templates_ptr(common_chat_templates_init(nullptr, TEMPLATE, "<s>", "</s>")),
-        /* allow_image           */ true,
-        /* allow_audio           */ false,
-        /* enable_thinking       */ false,
-        /* media_path            */ "",
-    };
-    p.allow_video = allow_video;
+    server_chat_params p;
+    p.use_jinja         = true;
+    p.prefill_assistant = true;
+    p.reasoning_format  = COMMON_REASONING_FORMAT_NONE;
+    p.tmpls             = common_chat_templates_ptr(common_chat_templates_init(nullptr, TEMPLATE, "<s>", "</s>"));
+    p.allow_image       = true;
+    p.allow_audio       = false;
+    p.allow_video       = allow_video;
+    p.enable_thinking   = false;
     return p;
 }
 
@@ -48,8 +45,9 @@ static json body_with(const json & part) {
 static std::string error_of(const json & part, const server_chat_params & opt) {
     json b = body_with(part);
     std::vector<raw_buffer> files;
+    common_chat_session session;
     try {
-        oaicompat_chat_params_parse(b, opt, files);
+        oaicompat_chat_params_parse(nullptr, b, opt, files, session);
     } catch (const std::exception & e) {
         return e.what();
     }
@@ -64,10 +62,11 @@ int main() {
     for (const char * type : { "video_url", "video" }) {
         json b = body_with(json{{"type", type}, {type, json{{"frames", frames}, {"fps", 2.0}}}});
         std::vector<raw_buffer> files;
-        json out = oaicompat_chat_params_parse(b, make_params(true), files);
+        common_chat_session session;
+        json out = oaicompat_chat_params_parse(nullptr, b, make_params(true), files, session);
         CHECK(files.size() == 1);
         const std::string prompt = out.at("prompt").get<std::string>();
-        const std::string marker = mtmd_default_marker();
+        const std::string marker = session.media_marker();
         CHECK(prompt.find(marker) != std::string::npos);
         CHECK(prompt.find(marker, prompt.find(marker) + 1) == std::string::npos);   // one marker for the whole clip
         server_video v;
@@ -80,16 +79,17 @@ int main() {
     {
         json b = body_with(json{{"type", "video_url"}, {"video_url", json{{"frames", frames}, {"fps", 24}, {"frame_indices", json::array({0, 12, 24})}}}});
         std::vector<raw_buffer> files;
-        oaicompat_chat_params_parse(b, make_params(true), files);
+        common_chat_session session;
+        oaicompat_chat_params_parse(nullptr, b, make_params(true), files, session);
         server_video v;
         CHECK(server_video_unpack(files[0], v));
         CHECK(v.fps == 24.0f && v.frame_indices == (std::vector<int64_t>{0, 12, 24}));
     }
 
-    // 3. refusals, each with its own message: no support, no frames (an mp4 url: no container decoder), no fps, one frame, bad indices, bad frame
+    // 3. refusals
     const auto ok = make_params(true);
     CHECK(error_of(json{{"type", "video_url"}, {"video_url", json{{"frames", frames}, {"fps", 2}}}}, make_params(false)).find("video input is not supported") != std::string::npos);
-    CHECK(error_of(json{{"type", "video_url"}, {"video_url", json{{"url", "https://example.com/a.mp4"}}}}, ok).find("frames") != std::string::npos);
+    CHECK(error_of(json{{"type", "video"}, {"video", json{{"url", "https://example.com/a.mp4"}}}}, ok).find("frames") != std::string::npos);
     CHECK(error_of(json{{"type", "video_url"}, {"video_url", json{{"frames", frames}}}}, ok).find("fps") != std::string::npos);
     CHECK(error_of(json{{"type", "video_url"}, {"video_url", json{{"frames", frames}, {"fps", 0}}}}, ok).find("fps") != std::string::npos);
     CHECK(error_of(json{{"type", "video_url"}, {"video_url", json{{"frames", json::array({PNG_URI})}, {"fps", 2}}}}, ok).find("at least 2 frames") != std::string::npos);

@@ -78,10 +78,8 @@ static inline float op_expm1(float x) {
     return expf(x) - 1.0f;
 }
 
-// Task 24: for x < -16 the float expression log(1 + exp(x)) has lost the whole answer (1 + exp(x) rounds to 1 or to 1 + one ulp: the result is 0 below -16.6 and off by up to 2x
-// above it). softplus(x) is exp(x) to float precision there (the next term is exp(2x) / 2 < 6e-8 relative). x >= -16 keeps the original expression, bit for bit.
 static inline float op_softplus(float x) {
-    return (x > 20.0f) ? x : (x < -16.0f) ? expf(x) : logf(1.0f + expf(x));
+    return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
 static inline float op_floor(float x) {

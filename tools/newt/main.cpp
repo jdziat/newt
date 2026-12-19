@@ -6,6 +6,7 @@
 #include "newt-tui.h"
 #include "tui-screen.h"
 
+#include "build-info.h"
 #include "common.h"
 
 #include <nlohmann/json.hpp>
@@ -884,7 +885,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     if (cmd == "-v" || cmd == "--version" || cmd == "version") {
-        std::cout << "newt v1.0.0 (llama.cpp build " << LLAMA_BUILD_NUMBER << " " << LLAMA_COMMIT << ")\n";
+        std::cout << "newt v1.1.0 (llama.cpp build " << llama_build_number() << " " << llama_commit() << ")\n";
         return 0;
     }
     if (cmd == "ls" || cmd == "list") {

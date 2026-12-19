@@ -1,6 +1,12 @@
 #include "nestquant-flute.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "blaslt.cuh"
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-math.cuh"
+#include "common-float.cuh"
+#include "common-arch.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -3805,7 +3811,7 @@ static __global__ void nqf_qtip_mul_mat_id_r2_row4_l10_kernel(
     const int32_t slice_in_g  = sub_lane & slices_mask;
     const int     warp_lane   = tid & (WARP_SIZE - 1);
     const int     grp_leader  = warp_lane & ~slices_mask;
-    const unsigned sub_mask   = (SUB_WARP < WARP_SIZE)
+    const ggml_cuda_thread_mask_t sub_mask   = (SUB_WARP < WARP_SIZE)
         ? (((1u << SUB_WARP) - 1u) << (warp_lane & ~(SUB_WARP - 1)))
         : 0xFFFFFFFFu;
     const float4 * x4         = (const float4 *) (x_col + (int64_t) sub_lane * (SLICE_WORDS * 16));
@@ -4132,7 +4138,7 @@ static __device__ __forceinline__ void nqf_qtip_r2_l10_row2_val(
     const bool    has1 = (r0 + 1 < d_out);
     const int64_t r1   = has1 ? (r0 + 1) : r0;
     const int     warp_lane = ((int) threadIdx.x) & (WARP_SIZE - 1);
-    const unsigned sub_mask = (SUB_WARP < WARP_SIZE)
+    const ggml_cuda_thread_mask_t sub_mask = (SUB_WARP < WARP_SIZE)
         ? (((1u << SUB_WARP) - 1u) << (warp_lane & ~(SUB_WARP - 1)))
         : 0xFFFFFFFFu;
 
@@ -4260,7 +4266,7 @@ static __device__ __forceinline__ void nqf_quantize_x_q8_0_lds(
         int                         tid) {
     const int grp = tid >> 2;
     const int sub = tid & 3;
-    const unsigned q_mask = 0xFu << ((tid & (WARP_SIZE - 1)) & ~3);
+    const ggml_cuda_thread_mask_t q_mask = (ggml_cuda_thread_mask_t) (0xFu << ((tid & (WARP_SIZE - 1)) & ~3));
     for (int b = grp; b < n_blk; b += (BLOCK_THREADS >> 2)) {
         const int idx0 = b * 8 + sub * 2;
         const float4 xv0 = x4_col[idx0 + 0];
@@ -4476,7 +4482,7 @@ static __global__ void nqf_qtip_mul_mat_id_r2_gate_up_swiglu_l10_kernel(
     const int32_t slice_in_g  = sub_lane & slices_mask;
     const int     warp_lane   = tid & (WARP_SIZE - 1);
     const int     grp_leader  = warp_lane & ~slices_mask;
-    const unsigned sub_mask   = (SUB_WARP < WARP_SIZE)
+    const ggml_cuda_thread_mask_t sub_mask   = (SUB_WARP < WARP_SIZE)
         ? (((1u << SUB_WARP) - 1u) << (warp_lane & ~(SUB_WARP - 1)))
         : 0xFFFFFFFFu;
     const float4 * x4         = (const float4 *) (x_col + (int64_t) sub_lane * (SLICE_WORDS * 16));
@@ -5173,7 +5179,7 @@ static __global__ void nqf_qtip_mul_mat_id_r4_kernel(
     }
 }
 
-static __device__ __forceinline__ void nqf_sync_subwarp(unsigned mask) {
+static __device__ __forceinline__ void nqf_sync_subwarp(ggml_cuda_thread_mask_t mask) {
 #if defined(GGML_USE_HIP)
     GGML_UNUSED(mask);
     __builtin_amdgcn_wave_barrier();
@@ -5212,7 +5218,7 @@ static __device__ __forceinline__ void nqf_qtip_r4_l10_row2_val(
     const bool     has1      = (r0 + 1 < d_out);
     const int64_t  r1        = has1 ? (r0 + 1) : r0;
     const int      warp_lane = ((int) threadIdx.x) & (WARP_SIZE - 1);
-    const unsigned sub_mask  = (SUB_WARP < WARP_SIZE)
+    const ggml_cuda_thread_mask_t sub_mask  = (SUB_WARP < WARP_SIZE)
         ? (((1u << SUB_WARP) - 1u) << (warp_lane & ~(SUB_WARP - 1)))
         : 0xFFFFFFFFu;
 
@@ -5528,7 +5534,7 @@ static __global__ void nqf_qtip_mul_mat_id_r4_gate_up_swiglu_l10_kernel(
     const int32_t  slice_in_g  = sub_lane & slices_mask;
     const int      warp_lane   = tid & (WARP_SIZE - 1);
     const int      grp_leader  = sub_lane & ~slices_mask;
-    const unsigned sub_mask    = (SUB_WARP < WARP_SIZE)
+    const ggml_cuda_thread_mask_t sub_mask    = (SUB_WARP < WARP_SIZE)
         ? (((1u << SUB_WARP) - 1u) << (warp_lane & ~(SUB_WARP - 1)))
         : 0xFFFFFFFFu;
     const float4 * x4          = (const float4 *) (x_col + (int64_t) sub_lane * (SLICE_WORDS * 8));
@@ -7193,7 +7199,7 @@ static __global__ void nqf_qtip_mul_mat_id_r2_grouped_row2_l10_kernel(
     const int32_t slice_in_g  = sub_lane & slices_mask;
     const int     warp_lane   = tid & (WARP_SIZE - 1);
     const int     grp_leader  = warp_lane & ~slices_mask;
-    const unsigned sub_mask   = (SUB_WARP < WARP_SIZE)
+    const ggml_cuda_thread_mask_t sub_mask   = (SUB_WARP < WARP_SIZE)
         ? (((1u << SUB_WARP) - 1u) << (warp_lane & ~(SUB_WARP - 1)))
         : 0xFFFFFFFFu;
     const int64_t x_sl_off    = (int64_t) sub_lane * (SLICE_WORDS * 16);

@@ -145,7 +145,7 @@ static void pipeline_push_event(server_db_ctx * db, const std::string & id,
         json & history = it->second["workflow_events"];
         if (!history.is_array()) history = json::array();
         history.push_back(text);
-        while (history.size() > 1000) history.erase(history.begin());
+        while (history.size() > 1000) history.erase((size_t) 0);
         snapshot = it->second;
     }
     // Save OUTSIDE the pipeline mutex: a slow or hung DB call must never
@@ -181,7 +181,7 @@ static std::string semanta_submit_workflow(const json & pipeline, std::string & 
     auto response = cli.Post(path.c_str(), headers, spec.dump(), "application/json");
     if (!response) { error = "Semanta workflow submission failed: " + httplib::to_string(response.error()); return {}; }
     if (response->status < 200 || response->status >= 300) { error = "Semanta workflow submission returned HTTP " + std::to_string(response->status); return {}; }
-    json body = json::parse(response->body, nullptr, false);
+    json body = json::parse_no_throw(response->body);
     if (body.is_discarded() || !body.is_object()) { error = "Semanta workflow response was not JSON"; return {}; }
     const std::string id = json_value(body, "workflow_id", json_value(body, "id", std::string()));
     if (id.empty()) { error = "Semanta workflow response did not contain workflow_id"; return {}; }
@@ -193,7 +193,7 @@ static std::string semanta_submit_workflow(const json & pipeline, std::string & 
 // to that file). A missing or null key yields the default and succeeds; a key
 // of the wrong JSON type FAILS with a message naming the field. json_value does
 // the first half and silently does the wrong thing for the second.
-static const char * video_json_type_word(const nlohmann::ordered_json & v) {
+static const char * video_json_type_word(const json & v) {
     if (v.is_string())  return "a string";
     if (v.is_boolean()) return "a boolean";
     if (v.is_array())   return "an array";
@@ -203,7 +203,7 @@ static const char * video_json_type_word(const nlohmann::ordered_json & v) {
     return "an unexpected type";
 }
 
-static bool video_req_str(const nlohmann::ordered_json & b, const char * key, const std::string & def,
+static bool video_req_str(const json & b, const char * key, const std::string & def,
                           std::string & out, std::string & err) {
     out = def;
     if (!b.contains(key) || b.at(key).is_null()) { return true; }
@@ -213,7 +213,7 @@ static bool video_req_str(const nlohmann::ordered_json & b, const char * key, co
     return false;
 }
 
-static bool video_req_float(const nlohmann::ordered_json & b, const char * key, float def,
+static bool video_req_float(const json & b, const char * key, float def,
                             float & out, std::string & err) {
     out = def;
     if (!b.contains(key) || b.at(key).is_null()) { return true; }
@@ -366,7 +366,7 @@ static void refresh_checkpoint_urls(json & pipeline,
 // The mp4 a /v1/videos/generations response carries: inline b64_json, or
 // the retained artifact its url names. Empty when neither is present.
 static std::string pipeline_response_mp4(const server_http_res & res, const server_video_artifacts * artifacts) {
-    json doc = json::parse(res.data, nullptr, false);
+    json doc = json::parse_no_throw(res.data);
     if (doc.is_discarded() || !doc.contains("data") || !doc["data"].is_array() || doc["data"].empty()) return std::string();
     const json & v = doc["data"][0];
     std::string out;
@@ -572,16 +572,16 @@ static json pipeline_audit_segment(const server_http_context::handler_t & chat,
     body["json_schema"] = json::parse(R"({"type":"object","properties":{"frames":{"type":"array","items":{"type":"object","properties":{"frame":{"type":"integer"},"description":{"type":"string"},"artifacts":{"type":"array","items":{"type":"string"}},"characters":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"sword":{"type":"string","enum":["held in hand","sheathed","out of frame","lying on the ground","missing","broken or bent","floating","duplicated","merged with body"]}},"required":["name","sword"]}},"props":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"as_written":{"type":"boolean"},"seen":{"type":"string"}},"required":["name","as_written","seen"]}},"framing_as_written":{"type":"boolean"},"action_match":{"type":"integer"},"mismatch":{"type":"string"}},"required":["frame","description","artifacts","characters","props","framing_as_written","action_match","mismatch"]}}},"required":["frames"]})");
     if (!chat_model.empty()) body["model"] = chat_model;
     static const std::function<bool()> never = [] { return false; };
-    server_http_req req{{}, {}, "/v1/chat/completions", body.dump(), never};
+    server_http_req req{{}, {}, "/v1/chat/completions", {}, body.dump(), {}, never};
     auto res = chat(req);
     drain_stream_body(res);
     if (!res || res->status < 200 || res->status >= 300) { out["reason"] = "audit chat call failed"; return out; }
-    json doc = json::parse(res->data, nullptr, false);
+    json doc = json::parse_no_throw(res->data);
     std::string text;
     if (!doc.is_discarded() && doc.contains("choices") && doc["choices"].is_array() && !doc["choices"].empty())
         text = json_value(doc["choices"][0]["message"], "content", std::string());
     const size_t brace = text.find('{');
-    json verdict = brace == std::string::npos ? json() : json::parse(text.substr(brace), nullptr, false);
+    json verdict = brace == std::string::npos ? json() : json::parse_no_throw(text.substr(brace));
     if (verdict.is_discarded() || !verdict.is_object() || !verdict.contains("frames") || !verdict["frames"].is_array()) {
         out["reason"] = "audit answer was not JSON"; return out;
     }
@@ -792,11 +792,11 @@ server_http_res_ptr server_video_routes::plan_pipeline_with_chat(
     std::string chat_model = json_value(body, "model", std::string());
     if (chat_model.empty()) chat_model = pipeline.value("chat_model", std::string());
     if (!chat_model.empty()) chat_body["model"] = chat_model;
-    server_http_req chat_req{{}, {}, "/v1/chat/completions", chat_body.dump(), should_stop};
+    server_http_req chat_req{{}, {}, "/v1/chat/completions", {}, chat_body.dump(), {}, should_stop};
     auto chat_res = chat_generator(chat_req);
     drain_stream_body(chat_res);
     if (!chat_res || chat_res->status < 200 || chat_res->status >= 300) return make_error("chat planning failed", 502);
-    json chat_doc = json::parse(chat_res->data, nullptr, false);
+    json chat_doc = json::parse_no_throw(chat_res->data);
     std::string content;
     if (!chat_doc.is_discarded() && chat_doc.contains("choices") && chat_doc["choices"].is_array() && !chat_doc["choices"].empty()) {
         const json & choice = chat_doc["choices"][0];
@@ -808,7 +808,7 @@ server_http_res_ptr server_video_routes::plan_pipeline_with_chat(
     if (content.rfind(fence, 0) == 0) { const size_t first = content.find('\n'); if (first != std::string::npos) content = content.substr(first + 1); const size_t fence_end = content.rfind(fence); if (fence_end != std::string::npos) content = content.substr(0, fence_end); }
     const size_t brace = content.find('{');
     if (brace != std::string::npos) content = content.substr(brace);
-    json plan = json::parse(content, nullptr, false);
+    json plan = json::parse_no_throw(content);
     if (plan.is_discarded() || !plan.is_object() || !plan.contains("shots") || !plan["shots"].is_array() || plan["shots"].empty() || plan["shots"].size() > 32)
         return make_error("chat model did not return a usable shots plan", 502);
     // Clip once with the loop-local cursor; the raw model output can list shot
@@ -880,7 +880,7 @@ server_http_res_ptr server_video_routes::plan_pipeline_with_chat(
     }
     // Reuse the manual-plan handler verbatim: validated shots in, same
     // checkpoint derivation, same persistence, same response shape.
-    server_http_req plan_req{{{"id", id}}, {}, "/v1/video-pipelines/:id/plan", plan.dump(), should_stop};
+    server_http_req plan_req{{{"id", id}}, {}, "/v1/video-pipelines/:id/plan", {}, plan.dump(), {}, should_stop};
     return post_video_pipeline_plan(plan_req);
 }
 
@@ -1415,7 +1415,7 @@ server_video_routes::server_video_routes(const common_params & params)
     : params(params) {
 
     post_video_pipelines = [this](const server_http_req & req) -> server_http_res_ptr {
-        json b = json::parse(req.body, nullptr, false);
+        json b = json::parse_no_throw(req.body);
         if (b.is_discarded() || !b.is_object()) return make_error("pipeline body must be an object", 400);
         std::string description = json_value(b, "description", std::string());
         if (description.empty()) return make_error("description is required", 400);
@@ -1573,7 +1573,7 @@ server_video_routes::server_video_routes(const common_params & params)
     post_video_pipeline_plan = [this](const server_http_req & req) -> server_http_res_ptr {
         std::lock_guard<std::mutex> lock(g_pipeline_mtx); auto it = g_video_pipelines.find(req.get_param("id"));
         if (it == g_video_pipelines.end()) return make_error("pipeline not found", 404);
-        json b = json::parse(req.body, nullptr, false);
+        json b = json::parse_no_throw(req.body);
         if (b.is_discarded() || !b.is_object() || !b.contains("shots") || !b["shots"].is_array() || b["shots"].empty()) return make_error("plan requires a non-empty shots array", 400);
         it->second["shots"] = b["shots"]; it->second["revision"] = it->second.value("revision", 1) + 1; it->second["status"] = "planned";
         json cps = json::array(); int n = 0; int shot_index = 0;
@@ -1618,7 +1618,7 @@ server_video_routes::server_video_routes(const common_params & params)
     // silently kept and stitched into a video the new model never saw. The
     // response reports how many were reset so the UI can say so.
     post_video_pipeline_settings = [this](const server_http_req & req) -> server_http_res_ptr {
-        json b = json::parse(req.body, nullptr, false);
+        json b = json::parse_no_throw(req.body);
         if (b.is_discarded() || !b.is_object()) return make_error("settings body must be an object", 400);
         // String settings (model/adapter names, and the render-quality prompt
         // text) versus numeric settings (the render-quality knobs). They are
@@ -1721,7 +1721,7 @@ server_video_routes::server_video_routes(const common_params & params)
     // handler so a chat plan and a hand-written plan land in the same shape.
     post_video_pipeline_plan_generate = [this](const server_http_req & req) -> server_http_res_ptr {
         if (!chat_generator) return make_error("chat model is unavailable for planning", 503);
-        json b = json::parse(req.body, nullptr, false);
+        json b = json::parse_no_throw(req.body);
         if (b.is_discarded() || !b.is_object()) return make_error("plan body must be an object", 400);
         const std::string id = req.get_param("id");
         json pipeline = pipeline_snapshot(id);
@@ -1736,7 +1736,7 @@ server_video_routes::server_video_routes(const common_params & params)
     };
     post_video_pipeline_plan_revise = [this](const server_http_req & req) -> server_http_res_ptr {
         if (!chat_generator) return make_error("chat model is unavailable for planning", 503);
-        json b = json::parse(req.body, nullptr, false);
+        json b = json::parse_no_throw(req.body);
         if (b.is_discarded() || !b.is_object()) return make_error("revise body must be an object", 400);
         const std::string message = json_value(b, "message", std::string());
         if (message.empty()) return make_error("'message' is required: describe the change you want", 400);
@@ -1753,11 +1753,16 @@ server_video_routes::server_video_routes(const common_params & params)
     post_video_pipeline_checkpoints = [this](const server_http_req & req) -> server_http_res_ptr {
         std::unique_lock<std::mutex> lock(g_pipeline_mtx); auto it = g_video_pipelines.find(req.get_param("id")); if (it == g_video_pipelines.end()) return make_error("pipeline not found", 404);
         if (!image_generator) return make_error("image generation is unavailable", 503);
-        json options = json::parse(req.body, nullptr, false);
+        json options = json::parse_no_throw(req.body);
         if (options.is_discarded() || !options.is_object()) options = json::object();
         const std::string only_checkpoint_id = json_value(options, "checkpoint_id", std::string());
         json snapshot = it->second;
-        std::vector<json> checkpoints = snapshot.value("checkpoints", json::array());
+        std::vector<json> checkpoints;
+        if (snapshot.contains("checkpoints") && snapshot["checkpoints"].is_array()) {
+            for (const auto & cp : snapshot["checkpoints"]) {
+                checkpoints.push_back(cp);
+            }
+        }
         std::vector<size_t> checkpoint_indexes;
         for (size_t i = 0; i < checkpoints.size(); ++i)
             if (only_checkpoint_id.empty() || json_value(checkpoints[i], "id", std::string()) == only_checkpoint_id)
@@ -2073,7 +2078,7 @@ server_video_routes::server_video_routes(const common_params & params)
                     }
                 }
             }
-            server_http_req image_req{{}, {}, image_route, request.dump(), req.should_stop};
+            server_http_req image_req{{}, {}, image_route, {}, request.dump(), {}, req.should_stop};
             // ROUTE ON WHAT THE REQUEST ACTUALLY IS, not on ref_payload alone.
             // image_route (and whether request["images"] was populated) is
             // decided above by "has references OR a chain anchor" -- a
@@ -2099,7 +2104,7 @@ server_video_routes::server_video_routes(const common_params & params)
                 SRV_WRN("video pipeline %s: checkpoint image request failed with status %s: %s\n", pipeline_id.c_str(), image_res ? std::to_string(image_res->status).c_str() : "no-response", image_res ? image_res->data.substr(0, 300).c_str() : "");
                 return fail_pipeline("checkpoint image generation failed", 502);
             }
-            json image_doc = json::parse(image_res->data, nullptr, false);
+            json image_doc = json::parse_no_throw(image_res->data);
             std::string png_b64;
             if (!image_doc.is_discarded() && image_doc.contains("data") && image_doc["data"].is_array() && !image_doc["data"].empty()) png_b64 = json_value(image_doc["data"][0], "b64_json", std::string());
             if (png_b64.empty()) return fail_pipeline("checkpoint response did not contain an image", 502);
@@ -2155,7 +2160,7 @@ server_video_routes::server_video_routes(const common_params & params)
     };
     post_video_pipeline_checkpoint_regenerate = [this](const server_http_req & req) -> server_http_res_ptr {
         json body = {{"checkpoint_id", req.get_param("checkpoint_id")}};
-        server_http_req regenerate_req{req.params, req.headers, req.path, body.dump(), req.should_stop};
+        server_http_req regenerate_req{req.params, req.headers, req.path, req.query_string, body.dump(), {}, req.should_stop};
         return post_video_pipeline_checkpoints(regenerate_req);
     };
     delete_video_pipeline_checkpoint = [this](const server_http_req & req) -> server_http_res_ptr {
@@ -2228,7 +2233,7 @@ server_video_routes::server_video_routes(const common_params & params)
         std::unique_lock<std::mutex> lock(g_pipeline_mtx); auto it = g_video_pipelines.find(req.get_param("id")); if (it == g_video_pipelines.end()) return make_error("pipeline not found", 404);
         for (const auto & cp : it->second["checkpoints"]) if (json_value(cp, "approval", std::string("pending")) != "approved") return make_error("all checkpoints must be approved before rendering", 409);
         if (!video_generator) return make_error("video generation is unavailable", 503);
-        json render_options = json::parse(req.body, nullptr, false);
+        json render_options = json::parse_no_throw(req.body);
         if (render_options.is_discarded() || !render_options.is_object()) render_options = json::object();
         json snapshot = it->second; const std::string pipeline_id = it->first;
         std::string semanta_error; const std::string external_workflow = semanta_submit_workflow(snapshot, semanta_error);
@@ -2603,7 +2608,7 @@ server_video_routes::server_video_routes(const common_params & params)
             }
             if (!image.empty()) request["image"] = image;
             static const std::function<bool()> never_stop = [] { return false; };
-            server_http_req video_req{{}, {}, "/v1/videos/generations", request.dump(), never_stop};
+            server_http_req video_req{{}, {}, "/v1/videos/generations", {}, request.dump(), {}, never_stop};
             auto video_res = video_generator(video_req);
             drain_stream_body(video_res);
             // Identity references are not optional degradation. A retry that
@@ -2657,7 +2662,7 @@ server_video_routes::server_video_routes(const common_params & params)
                         retry["seed"] = fresh_seed + (first_as_cut ? 0 : 7919LL * (chain_previous ? attempt - 1 : attempt));
                         SRV_WRN("video pipeline %s: segment %d incoherent (head %.1f, peak %.1f); re-rendering as a cut, seed %lld",
                                 id_copy.c_str(), index, (double) jm.head, (double) jm.peak, (long long) retry["seed"].get<long long>());
-                        server_http_req retry_req{{}, {}, "/v1/videos/generations", retry.dump(), never_stop};
+                        server_http_req retry_req{{}, {}, "/v1/videos/generations", {}, retry.dump(), {}, never_stop};
                         auto retry_res = video_generator(retry_req);
                         drain_stream_body(retry_res);
                         if (!retry_res || retry_res->status < 200 || retry_res->status >= 300) {
@@ -2672,7 +2677,7 @@ server_video_routes::server_video_routes(const common_params & params)
                 }
             }
             const std::string segment_id = id_copy + "-segment-" + std::to_string(index++);
-            json video_doc = json::parse(video_res->data, nullptr, false);
+            json video_doc = json::parse_no_throw(video_res->data);
             std::string mp4_b64;
             std::string retained_gen_id;
             if (!video_doc.is_discarded() && video_doc.contains("data") && video_doc["data"].is_array() && !video_doc["data"].empty()) {
@@ -2842,7 +2847,7 @@ server_video_routes::server_video_routes(const common_params & params)
         const std::string expected = std::string("Bearer ") + (token ? token : "");
         if (!token || !*token || (req.get_param("token") != token && bearer != expected)) return make_error("workflow event authentication failed", 401);
         const std::string id = req.get_param("id");
-        json body = json::parse(req.body, nullptr, false);
+        json body = json::parse_no_throw(req.body);
         if (body.is_discarded() || !body.is_object()) return make_error("workflow event must be an object", 400);
         const std::string event_id = json_value(body, "event_id", std::string());
         const std::string type = json_value(body, "type", std::string());
@@ -2935,7 +2940,7 @@ server_video_routes::server_video_routes(const common_params & params)
     };
 
     post_ltx2_training_asset = [this](const server_http_req & req) -> server_http_res_ptr {
-        json body = json::parse(req.body, nullptr, false);
+        json body = json::parse_no_throw(req.body);
         if (body.is_discarded() || !body.is_object()) return make_error("asset body must be a JSON object", 400);
         const std::string id = json_value(body, "id", std::string());
         const std::string sha = json_value(body, "sha256", std::string());
@@ -2985,7 +2990,7 @@ server_video_routes::server_video_routes(const common_params & params)
     };
     get_ltx2_training_assets = [this](const server_http_req &) -> server_http_res_ptr {
         ltx2_asset_store store(this->params.models_dir); json data = json::array();
-        for (const auto & id : store.list()) { auto m = store.metadata(id); if (m) data.push_back(json::parse(*m, nullptr, false)); }
+        for (const auto & id : store.list()) { auto m = store.metadata(id); if (m) data.push_back(json::parse_no_throw(*m)); }
         auto res = std::make_unique<server_http_res>(); res->status = 200; res->data = safe_json_to_str(json{{"data",data}}); return res;
     };
     get_ltx2_training_asset = [this](const server_http_req & req) -> server_http_res_ptr {
@@ -2993,7 +2998,7 @@ server_video_routes::server_video_routes(const common_params & params)
         ltx2_asset_store store(this->params.models_dir);
         const auto meta = store.metadata(id); if (!meta) return make_error("asset not found", 404);
         const auto payload = store.payload(id); if (!payload) return make_error("asset payload missing", 500);
-        json m = json::parse(*meta, nullptr, false); if (m.is_discarded()) return make_error("asset metadata is corrupt", 500);
+        json m = json::parse_no_throw(*meta); if (m.is_discarded()) return make_error("asset metadata is corrupt", 500);
         m["payload"] = base64::encode(payload->data(), payload->size());
         auto res = std::make_unique<server_http_res>(); res->status = 200; res->data = safe_json_to_str(m); return res;
     };
@@ -3005,7 +3010,7 @@ server_video_routes::server_video_routes(const common_params & params)
         for (const auto & dataset_id : datasets.list()) {
             const auto document = datasets.read(dataset_id);
             if (!document) return make_error("cannot verify dataset references", 409);
-            const auto dataset = json::parse(*document, nullptr, false);
+            const auto dataset = json::parse_no_throw(*document);
             if (dataset.is_discarded() || !dataset.is_object()) return make_error("cannot verify corrupt dataset references", 409);
             if (!dataset.contains("schema_version") || dataset["schema_version"] != 1)
                 return make_error("legacy dataset must be recreated before deleting assets", 409);
@@ -3022,7 +3027,7 @@ server_video_routes::server_video_routes(const common_params & params)
         auto res = std::make_unique<server_http_res>(); res->status = 200; res->data = safe_json_to_str(json{{"id",id},{"deleted",true}}); return res;
     };
     post_ltx2_training_dataset = [this](const server_http_req & req) -> server_http_res_ptr {
-        json b = json::parse(req.body, nullptr, false); if (b.is_discarded() || !b.is_object()) return make_error("dataset body must be a JSON object",400);
+        json b = json::parse_no_throw(req.body); if (b.is_discarded() || !b.is_object()) return make_error("dataset body must be a JSON object",400);
         ltx2_dataset d; d.id=json_value(b,"id",std::string()); d.base_hash=json_value(b,"base_model_sha256",std::string()); d.encoder_hash=json_value(b,"encoder_sha256",std::string()); d.vae_hash=json_value(b,"vae_sha256",std::string());
         if (b.contains("reference_ids")) {
             if (!b["reference_ids"].is_array()) return make_error("reference_ids must be an array of strings", 400);
@@ -3041,7 +3046,7 @@ server_video_routes::server_video_routes(const common_params & params)
         auto validate_asset = [&](const std::string & id, ltx2_asset_role role, bool target) {
             const auto document = assets.metadata(id);
             if (!document) { err = "dataset asset not found: " + id; return false; }
-            const auto asset = json::parse(*document, nullptr, false);
+            const auto asset = json::parse_no_throw(*document);
             if (!asset.is_object()) { err = "corrupt asset metadata: " + id; return false; }
             if (json_value(asset, "base_model_sha256", std::string()) != d.base_hash ||
                 json_value(asset, "encoder_sha256", std::string()) != d.encoder_hash ||
@@ -3066,10 +3071,10 @@ server_video_routes::server_video_routes(const common_params & params)
         ltx2_dataset_store ds(this->params.models_dir); if(!ds.create(d,frames,fps,err)) return make_error(err,400); auto res=std::make_unique<server_http_res>();res->status=201;res->data=safe_json_to_str(json{{"id",d.id},{"status","retained"}});return res;
     };
     get_ltx2_training_datasets = [this](const server_http_req &) -> server_http_res_ptr {
-        ltx2_dataset_store ds(this->params.models_dir); json a=json::array(); for(const auto &id:ds.list()){auto x=ds.read(id);if(x){auto j=json::parse(*x,nullptr,false);if(!j.is_discarded())a.push_back(j);}} auto res=std::make_unique<server_http_res>();res->status=200;res->data=safe_json_to_str(json{{"data",a}});return res;
+        ltx2_dataset_store ds(this->params.models_dir); json a=json::array(); for(const auto &id:ds.list()){auto x=ds.read(id);if(x){auto j=json::parse_no_throw(*x);if(!j.is_discarded())a.push_back(j);}} auto res=std::make_unique<server_http_res>();res->status=200;res->data=safe_json_to_str(json{{"data",a}});return res;
     };
     get_ltx2_training_dataset = [this](const server_http_req & req) -> server_http_res_ptr {
-        ltx2_dataset_store ds(this->params.models_dir); auto x=ds.read(req.get_param("id")); if(!x)return make_error("dataset not found",404); auto j=json::parse(*x,nullptr,false); if(j.is_discarded())return make_error("dataset manifest is corrupt",500); auto res=std::make_unique<server_http_res>();res->status=200;res->data=safe_json_to_str(j);return res;
+        ltx2_dataset_store ds(this->params.models_dir); auto x=ds.read(req.get_param("id")); if(!x)return make_error("dataset not found",404); auto j=json::parse_no_throw(*x); if(j.is_discarded())return make_error("dataset manifest is corrupt",500); auto res=std::make_unique<server_http_res>();res->status=200;res->data=safe_json_to_str(j);return res;
     };
 
     // TEST HOOK, the mirror of LLAMA_TEST_FAKE_TRAINING_JOB. Latches the

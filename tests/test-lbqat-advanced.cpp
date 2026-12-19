@@ -397,8 +397,8 @@ static void test_divergences_chunked_and_router(ggml_backend_t be, const char * 
             if (chunk_size > 0) {
                 loss = llama_lb_distill_loss_chunked(ctx, s_h, t_h, w, { s_h }, { t_h }, 0.0f, chunk_size, lt, 0.5f, 0.1f);
             } else {
-                ggml_tensor * sl = ggml_mul_mat(ctx, w, s_h); ggml_mul_mat_set_prec(sl, GGML_PREC_F32);
-                ggml_tensor * tl = ggml_mul_mat(ctx, w, t_h); ggml_mul_mat_set_prec(tl, GGML_PREC_F32);
+                ggml_tensor * sl = ggml_mul_mat(ctx, w, s_h); ggml_prec_set_acc(sl, GGML_PREC_F32);
+                ggml_tensor * tl = ggml_mul_mat(ctx, w, t_h); ggml_prec_set_acc(tl, GGML_PREC_F32);
                 loss = llama_lb_distill_loss_ex(ctx, sl, { s_h }, tl, { t_h }, 0.0f, lt, 0.5f, 0.1f);
             }
             run_fwd_bwd(be, ctx, s_h, loss, { { s_h, sh }, { t_h, th }, { w, hw } }, loss_v, grad_sh);

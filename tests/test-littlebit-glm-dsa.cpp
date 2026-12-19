@@ -284,7 +284,7 @@ std::string write_model(const char * fname, const glm_spec & spec, bool as_dense
 
 std::vector<float> run_logits(const std::string & path, bool token_by_token, int ngl) {
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
     mp.n_gpu_layers = ngl;
     llama_model * model = llama_model_load_from_file(path.c_str(), mp);
     CHECK(model != nullptr);

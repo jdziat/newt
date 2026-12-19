@@ -30,7 +30,7 @@ static int g_fail = 0;
 static llama_model * load(const std::string & path) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = getenv("QWEN4EXP_TEST_NGL") ? atoi(getenv("QWEN4EXP_TEST_NGL")) : 0;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     return llama_model_load_from_file(path.c_str(), mp);
 }
 
@@ -141,7 +141,7 @@ int main() {
         expect(m->arch == LLM_ARCH_QWEN4EXP, "arch qwen4exp");
         const bool q4 = fx.value("family", "qwen4exp") == "qwen4";
         const uint32_t n_layer = q4 ? 40 : 8, low_rank = q4 ? 16 : 8, hd = q4 ? 256 : 32, idx_d = q4 ? 128 : 16, n_kv_h = 2;
-        expect(hp.n_layer == n_layer && hp.hc_mult == 4 && hp.q4x_hc_low_rank == low_rank, q4 ? "40 layers, 4 streams, low rank 16" : "8 layers, 4 streams, low rank 8");
+        expect(hp.n_layer() == n_layer && hp.hc_mult == 4 && hp.q4x_hc_low_rank == low_rank, q4 ? "40 layers, 4 streams, low rank 16" : "8 layers, 4 streams, low rank 8");
         expect(hp.q4x_ple_layer == 1 && hp.q4x_ple_ngram == 3 && hp.q4x_ple_n_heads == 4 && hp.q4x_ple_head_dim == 16,
                "PLE on layer 1, 3-grams, 4 heads of 16");
         expect(hp.q4x_ple_vocab[0] == 53 && hp.q4x_ple_vocab[3] == 67 && hp.q4x_ple_offset[3] == 173, "PLE head primes and offsets");
@@ -157,10 +157,10 @@ int main() {
         if (q4) {
             // the Qwen4-35B-A3B ratios the plan (W2) names: GQA 16:2 of 256, GDN V:K = 2 (4 K / 8 V heads of 128 here, 16 / 32 in the real model), top-8 of 256
             // experts, 25 % partial rotary (64 of 256) with the interleaved mrope sections [11, 11, 10], and the 1,048,576-token context of config.json
-            expect(hp.n_head(3) == 16 && hp.n_head_kv(3) == 2 && hp.n_embd_head_k == 256 && hp.n_embd_head_v == 256, "16 query / 2 KV heads of 256");
+            expect(hp.n_head(3) == 16 && hp.n_head_kv(3) == 2 && hp.n_embd_head_k() == 256 && hp.n_embd_head_v() == 256, "16 query / 2 KV heads of 256");
             expect(hp.ssm_dt_rank == 2*hp.ssm_n_group && hp.ssm_d_state == 128, "GDN V:K head ratio 2, head dim 128");
-            expect(hp.n_expert == 256 && hp.n_expert_used == 8 && hp.n_ff_exp == 32 && hp.n_ff_shexp == 32, "256 experts, top-8, shared expert");
-            expect(hp.n_rot == 64 && hp.rope_sections[0] == 11 && hp.rope_sections[1] == 11 && hp.rope_sections[2] == 10, "partial rotary 64, mrope [11, 11, 10]");
+            expect(hp.n_expert == 256 && hp.n_expert_used() == 8 && hp.n_ff_exp() == 32 && hp.n_ff_shexp == 32, "256 experts, top-8, shared expert");
+            expect(hp.n_rot() == 64 && hp.rope_sections[0] == 11 && hp.rope_sections[1] == 11 && hp.rope_sections[2] == 10, "partial rotary 64, mrope [11, 11, 10]");
             expect(hp.n_ctx_train == 1048576u, "n_ctx_train 1,048,576");
             expect(hp.indexer_n_head == 4 && hp.indexer_head_dim == 128 && hp.q4x_idx_top_k == (uint32_t) fx.value("idx_budget", 0), "indexer 4 heads of 128, budget as written");
         }

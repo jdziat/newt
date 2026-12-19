@@ -45,8 +45,8 @@ The backend requires patches that are currently under review:
 
 ```bash
 # Build the backend that runs natively on macOS
-mkdir llama
-cd llama
+mkdir llama.cpp
+cd llama.cpp
 git clone https://github.com/ggml-org/llama.cpp.git src
 cd src
 
@@ -55,7 +55,8 @@ LLAMA_MAC_BUILD=$PWD/build/ggml-virtgpu-backend
 cmake -S . -B $LLAMA_MAC_BUILD \
       -DGGML_NATIVE=OFF \
       -DLLAMA_CURL=ON \
-      -DGGML_REMOTINGBACKEND=ONLY \
+      -DGGML_VIRTGPU=ON \
+      -DGGML_VIRTGPU_BACKEND=ONLY \
       -DGGML_METAL=ON
 
 TARGETS="ggml-metal"
@@ -71,6 +72,7 @@ cmake --build $LLAMA_MAC_BUILD --parallel 8 --target $EXTRA_TARGETS
 ```bash
 # Build virglrenderer with APIR support
 mkdir virglrenderer
+cd virglrenderer
 git clone https://gitlab.freedesktop.org/kpouget/virglrenderer -b main-macos src
 cd src
 
@@ -91,11 +93,11 @@ Option A: Build from a script:
 
 ```bash
 # Inside a Linux container
-mkdir llama
+mkdir llama.cpp
 git clone https://github.com/ggml-org/llama.cpp.git src
 cd src
 
-LLAMA_LINUX_BUILD=$PWD//build-virtgpu
+LLAMA_LINUX_BUILD=$PWD/build-virtgpu
 
 cmake -S . -B $LLAMA_LINUX_BUILD \
       -DGGML_VIRTGPU=ON
@@ -133,7 +135,7 @@ ENTRYPOINT ["/app/remoting/src/build/bin/llama-server"]
 EOF
 
 mkdir -p empty_dir
-podman build -f remoting.containerfile ./empty_dir -t localhost/llama.virtgpu
+podman build -f remoting.containerfile ./empty_dir -t localhost/llama-cpp.virtgpu
 ```
 
 ### Environment Setup
@@ -143,7 +145,7 @@ podman build -f remoting.containerfile ./empty_dir -t localhost/llama.virtgpu
 ```bash
 # Define the base directories (adapt these paths to your system)
 VIRGL_BUILD_DIR=$HOME/remoting/virglrenderer/build
-LLAMA_MAC_BUILD=$HOME/remoting/llama/build-backend
+LLAMA_MAC_BUILD=$HOME/remoting/llama.cpp/build-backend
 
 # For krunkit to load the custom virglrenderer library
 export DYLD_LIBRARY_PATH=$VIRGL_BUILD_DIR/src
@@ -151,7 +153,7 @@ export DYLD_LIBRARY_PATH=$VIRGL_BUILD_DIR/src
 # For Virglrenderer to load the ggml-remotingbackend library
 export VIRGL_APIR_BACKEND_LIBRARY="$LLAMA_MAC_BUILD/bin/libggml-virtgpu-backend.dylib"
 
-# For llama remotingbackend to load the ggml-metal backend
+# For llama.cpp remotingbackend to load the ggml-metal backend
 export APIR_LLAMA_CPP_GGML_LIBRARY_PATH="$LLAMA_MAC_BUILD/bin/libggml-metal.dylib"
 export APIR_LLAMA_CPP_GGML_LIBRARY_REG=ggml_backend_metal_reg
 ```
@@ -183,10 +185,10 @@ lsof -c krunkit | grep virglrenderer
 mkdir -p models
 PODMAN_CACHE_ARGS="-v models:/models --user root:root --cgroupns host --security-opt label=disable -w /models"
 
-podman run $PODMAN_CACHE_ARGS -it --rm --device /dev/dri localhost/llama.virtgpu
+podman run $PODMAN_CACHE_ARGS -it --rm --device /dev/dri localhost/llama-cpp.virtgpu
 ```
 
-#### Test llama in Container
+#### Test llama.cpp in Container
 
 ```bash
 

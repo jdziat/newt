@@ -219,7 +219,7 @@ std::string write_model(const char * name, const model_spec & spec, const write_
 
 llama_model * load(const std::string & path, int ngl) {
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
     mp.n_gpu_layers = ngl;
     return llama_model_load_from_file(path.c_str(), mp);
 }

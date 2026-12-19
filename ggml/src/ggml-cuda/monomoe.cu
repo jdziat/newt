@@ -1,4 +1,8 @@
 #include "monomoe.cuh"
+#include "common-reduce.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
+#include "common-arch.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"

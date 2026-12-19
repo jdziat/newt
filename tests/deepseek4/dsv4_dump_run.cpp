@@ -50,7 +50,7 @@ int main(int argc, char ** argv) {
     llama_log_set(log_cb, nullptr);
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
-    mp.use_mmap = true;
+    mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     llama_model * m = llama_model_load_from_file(model_path.c_str(), mp);
     if (!m) { fprintf(stderr, "cannot load %s\n", model_path.c_str()); return 1; }
     if (m->arch != LLM_ARCH_DEEPSEEK4) { fprintf(stderr, "%s is not a deepseek4 model\n", model_path.c_str()); return 1; }

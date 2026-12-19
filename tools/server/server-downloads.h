@@ -11,10 +11,9 @@
 #include <string>
 #include <thread>
 
-#define JSON_ASSERT GGML_ASSERT
-#include <nlohmann/json.hpp>
+#include "json.h"
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 enum class download_status {
     DOWNLOADING,
@@ -136,13 +135,13 @@ public:
                         c = '_';
                     }
                 }
-                pm.path = fs_get_cache_file(filename);
+                pm.path = fs_get_cache_file(filename).string();
                 state->local_path = pm.path;
 
-                // Try to get file size via HEAD request before downloading
-                // (common_download_model will handle the actual download with retries)
-
-                bool ok = common_download_model(pm, hf_token, false);
+                common_download_opts dl_opts;
+                dl_opts.bearer_token = hf_token;
+                int dl_status = common_download_file_single(pm.url, pm.path, dl_opts);
+                bool ok = (dl_status >= 200 && dl_status < 400);
 
                 if (state->cancel_requested.load()) {
                     state->status = download_status::CANCELLED;

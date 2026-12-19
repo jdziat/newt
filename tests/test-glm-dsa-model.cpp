@@ -54,17 +54,18 @@ static std::string write_gguf(const char * name, std::vector<const char *> * lay
     return path;
 }
 
-static void load_hparams(const std::string & path, llama_model & model) {
+static std::unique_ptr<llama_model> load_hparams(const std::string & path, const llama_model_params & mp) {
     std::vector<std::string> splits;
-    llama_model_loader ml(path, splits, 0, false, false, true, nullptr, nullptr);
-    model.load_arch(ml);
-    model.load_hparams(ml);
+    llama_model_loader ml(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE, false, true, false, nullptr, nullptr);
+    std::unique_ptr<llama_model> model(llama_model_create(ml, mp));
+    model->load_hparams(ml);
+    return model;
 }
 
 int main() {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
 
     // layer_types is authoritative: DSA at 2 and 5, which is NOT the idx % 4 == 3 rule
     std::vector<const char *> types(N_LAYER, "linear_attention");
@@ -72,13 +73,13 @@ int main() {
     types[5] = "deepseek_sparse_attention";
     {
         const std::string path = write_gguf("glm-dsa-test-a.gguf", &types, nullptr);
-        llama_model model(mp);
-        load_hparams(path, model);
+        auto model_ptr = load_hparams(path, mp);
+        const auto & model = *model_ptr;
         const auto & hp = model.hparams;
         CHECK(model.arch == LLM_ARCH_GLM_DSA);
         CHECK(hp.hc_mult == 4 && hp.hc_sinkhorn_iters == 20 && hp.hc_eps == 1e-6f);
         CHECK(hp.index_topk == 32 && hp.indexer_n_head == 2 && hp.indexer_head_dim == 8 && hp.indexer_pool_size == 4);
-        CHECK(hp.n_expert == 6 && hp.n_expert_used == 2 && hp.n_expert_shared == 1);
+        CHECK(hp.n_expert == 6 && hp.n_expert_used() == 2 && hp.n_expert_shared == 1);
         CHECK(hp.n_embd_head_kda == 16 && hp.n_lora_kv == 12 && hp.n_lora_q == 24);
         for (int i = 0; i < N_LAYER; ++i) {
             const bool dsa = i == 2 || i == 5;
@@ -93,8 +94,8 @@ int main() {
     // no layer_types: stride rule idx % 4 == 3 -> DSA at 3 and 7
     {
         const std::string path = write_gguf("glm-dsa-test-b.gguf", nullptr, nullptr);
-        llama_model model(mp);
-        load_hparams(path, model);
+        auto model_ptr = load_hparams(path, mp);
+        const auto & model = *model_ptr;
         for (int i = 0; i < N_LAYER; ++i) {
             CHECK(model.hparams.dsa_layer_arr[i] == (i % 4 == 3));
             CHECK(model.hparams.recurrent_layer_arr[i] == (i % 4 != 3));
@@ -105,9 +106,8 @@ int main() {
     // a missing key surfaces from the model path, naming the key
     {
         const std::string path = write_gguf("glm-dsa-test-c.gguf", nullptr, "glm-dsa.expert_count");
-        llama_model model(mp);
         bool threw = false;
-        try { load_hparams(path, model); } catch (const std::runtime_error & e) {
+        try { (void) load_hparams(path, mp); } catch (const std::runtime_error & e) {
             threw = std::string(e.what()).find("glm-dsa.expert_count") != std::string::npos;
         }
         CHECK(threw);
@@ -118,13 +118,12 @@ int main() {
     {
         const std::string path = write_gguf("glm-dsa-test-d.gguf", nullptr, nullptr);
         std::vector<std::string> splits;
-        llama_model model(mp);
-        llama_model_loader ml(path, splits, 0, false, false, true, nullptr, nullptr);
-        model.load_arch(ml);
-        model.load_hparams(ml);
+        llama_model_loader ml(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE, false, true, false, nullptr, nullptr);
+        std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, mp));
+        model_ptr->load_hparams(ml);
         std::string msg;
-        try { model.load_tensors(ml); } catch (const std::runtime_error & e) { msg = e.what(); }
-        CHECK(msg.find("missing tensor") != std::string::npos);
+        try { model_ptr->load_tensors(ml); } catch (const std::runtime_error & e) { msg = e.what(); }
+        CHECK(msg.find("missing tensor") != std::string::npos || msg.find("not found") != std::string::npos);
         remove(path.c_str());
     }
 

@@ -165,7 +165,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
             comm->set_spin_us(200);
             tp_worker_config wc;
             wc.mparams = llama_model_default_params();
-            wc.mparams.use_mmap = false; wc.mparams.n_gpu_layers = 0;
+            wc.mparams.load_mode = LLAMA_LOAD_MODE_NONE; wc.mparams.n_gpu_layers = 0;
             wc.n_threads = g_nt; wc.n_threads_batch = g_nt;
             std::string e;
             const bool ok = tp_worker_run(*comm, wc, &g.hooks[r - 1], &e);
@@ -183,7 +183,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
     if (!tp_hub_send_bringup(*g.hub, path, cp, &e)) { if (err) *err = e; return false; }
     g.cfg0.comm = g.hub.get(); g.cfg0.rank = 0; g.cfg0.n_ranks = 3; g.cfg0.shares = shares; g.cfg0.stream_to_workers = true;
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
     g.model = llama_model_load_from_file(path.c_str(), mp);
     CHECK(g.model);
     g.ctx = llama_init_from_model(g.model, cp);
@@ -221,7 +221,7 @@ int main() {
     const std::string path = dir + "/qwen4exp-tiny-f32.gguf";
 
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
     llama_model * single = llama_model_load_from_file(path.c_str(), mp);
     CHECK(single);
     llama_context * sctx = llama_init_from_model(single, make_cp(3));
@@ -246,7 +246,7 @@ int main() {
         expect(gguf_opens == 0 && g_untracked_gguf_opens.load() > untracked_before, what);
     }
     CHECK(tp_hub_ping(g.model) == 0);
-    if (g.model->hparams.n_layer >= 40) TOL_SINGLE = 5e-4;
+    if (g.model->hparams.n_layer() >= 40) TOL_SINGLE = 5e-4;
     // --geometry tp: 12 query heads over 2 KV heads = 2 per group per rank = 4; --geometry qwen4tp: 16 over 2 = 8 per group, 3/3/2 over 3 ranks = 6 on rank 0
     CHECK(g.model->hparams.tp_n_head_local == (g.model->hparams.n_head() == 16 ? 6u : 4u) && g.model->hparams.tp_q4x_gdn_k_local == 2);
 

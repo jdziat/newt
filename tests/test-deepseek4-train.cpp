@@ -33,6 +33,10 @@
 #include <string>
 #include <vector>
 
+static int32_t test_set_adapter_lora(llama_context * ctx, llama_adapter_lora * adapter, float scale) {
+    return llama_set_adapters_lora(ctx, &adapter, 1, &scale);
+}
+
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); exit(1); } } while (0)
 
 static int g_threads = getenv("DSV4_TEST_THREADS") ? atoi(getenv("DSV4_TEST_THREADS")) : 8;
@@ -47,7 +51,7 @@ static void quiet_log(ggml_log_level level, const char * text, void *) {
 static llama_model * load(const std::string & path, int ngl = -1) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl >= 0 ? ngl : getenv("DSV4_TEST_NGL") ? atoi(getenv("DSV4_TEST_NGL")) : 0;   // DSV4_TEST_NGL=99: the same tests on the GPU backend
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     CHECK(m != nullptr);
     return m;
@@ -220,7 +224,7 @@ static void test_gate() {
         const char * t[] = { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" };
         llama_adapter_lora * a = make_adapter(m, 4, 0.02f, 11, t, 3);
         llama_context * ctx = make_ctx(m);
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
         sgd_pars p2 = { 1e-2f, 0.0f };
         llama_opt_init(ctx, m, opt_params(&p2, GGML_OPT_OPTIMIZER_TYPE_ADAMW));
         llama_opt_cleanup(ctx);
@@ -231,7 +235,7 @@ static void test_gate() {
         const char * t[] = { "ffn_gate_inp" };
         llama_adapter_lora * a = make_adapter(m, 4, 0.02f, 11, t, 1);
         llama_context * ctx = make_ctx(m);
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
         CHECK(throws_with([&] { llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW)); }, "ffn_gate_inp"));
         llama_free(ctx);
         m->loras.erase(a); delete a;
@@ -241,7 +245,7 @@ static void test_gate() {
             const char * t[] = { name };
             llama_adapter_lora * a = make_adapter(m, 4, 0.02f, 11, t, 1);
             llama_context * ctx = make_ctx(m);
-            llama_set_adapter_lora(ctx, a, 1.0f);
+            test_set_adapter_lora(ctx, a, 1.0f);
             CHECK(throws_with([&] { llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW)); }, name));
             llama_free(ctx);
             m->loras.erase(a); delete a;
@@ -250,7 +254,7 @@ static void test_gate() {
     {   // ubatch smaller than the training context: the graph has no ring state, a second ubatch would not see the first
         llama_adapter_lora * a = make_adapter(m, 4, 0.02f);
         llama_context * ctx = make_ctx(m, N_TRAIN, 64);
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
         CHECK(throws_with([&] { llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW)); }, "ubatch"));
         llama_free(ctx);
         m->loras.erase(a); delete a;
@@ -258,7 +262,7 @@ static void test_gate() {
     {   // batch-parallel windows
         llama_adapter_lora * a = make_adapter(m, 4, 0.02f);
         llama_context * ctx = make_ctx(m);
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
         llama_opt_params p = opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW);
         p.n_batch_attn = 2;
         CHECK(throws_with([&] { llama_opt_init(ctx, m, p); }, "batch"));
@@ -268,7 +272,7 @@ static void test_gate() {
     {   // the supported configuration is accepted
         llama_adapter_lora * a = make_adapter(m, 4, 0.02f);
         llama_context * ctx = make_ctx(m);
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
         llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW));
         llama_opt_cleanup(ctx);
         llama_free(ctx);
@@ -381,7 +385,7 @@ static std::vector<float> train_graph_logits(llama_model & m, ggml_backend_t cpu
     ggml_cgraph * gf = ggml_new_graph_custom(ctx0, 131072, false);
     ggml_tensor * tt = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, T);
     ggml_set_input(tt);
-    std::vector<dsv4_attn_state> st(m.hparams.n_layer);
+    std::vector<dsv4_attn_state> st(m.hparams.n_layer());
     dsv4_train_inputs in = dsv4_train_make_inputs(ctx0, m.hparams, T, st.data());
     dsv4_graph_ctx g{ m, ctx0, gf };
     g.training = true;
@@ -530,9 +534,9 @@ static void test_adapter_loss_inference_vs_train() {
     llama_adapter_lora * a = make_adapter(m, 4, 0.2f);
     // inference loss, adapter attached
     llama_context * ictx = make_ctx(m);
-    llama_set_adapter_lora(ictx, a, 1.0f);
+    test_set_adapter_lora(ictx, a, 1.0f);
     const auto lg  = inference_logits(ictx, std::vector<int32_t>(tok.begin(), tok.begin() + N_TRAIN));
-    const auto lg0 = [&] { llama_clear_adapter_lora(ictx); return inference_logits(ictx, std::vector<int32_t>(tok.begin(), tok.begin() + N_TRAIN)); }();
+    const auto lg0 = [&] { llama_set_adapters_lora(ictx, nullptr, 0, nullptr); return inference_logits(ictx, std::vector<int32_t>(tok.begin(), tok.begin() + N_TRAIN)); }();
     const int64_t V = m->vocab.n_tokens();
     const std::vector<int32_t> labels(tok.begin() + 1, tok.begin() + 1 + N_TRAIN);
     const double l_inf = mean_ce(lg, V, labels), l_base = mean_ce(lg0, V, labels);
@@ -541,7 +545,7 @@ static void test_adapter_loss_inference_vs_train() {
     llama_free(ictx);
     // training eval pass
     llama_context * tctx = make_ctx(m);
-    llama_set_adapter_lora(tctx, a, 1.0f);
+    test_set_adapter_lora(tctx, a, 1.0f);
     sgd_pars pars = { 1e-3f, 0.0f };
     llama_opt_init(tctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
     ggml_opt_dataset_t ds = make_dataset(tok);
@@ -584,7 +588,7 @@ static void test_trace_train_step() {
     const char * only_exp = getenv("DSV4_TEST_TRACE_EXPERTS");
     llama_adapter_lora * a = only_exp ? make_adapter(m, 4, 0.05f, 11, EXPERT_TARGETS, 3) : make_adapter(m, 4, 0.05f, 11);
     llama_context * ctx = make_ctx(m);
-    llama_set_adapter_lora(ctx, a, 1.0f);
+    test_set_adapter_lora(ctx, a, 1.0f);
     llama_set_eval_callback(ctx, trace_node, f);
     sgd_pars pars = { 1.0f, 0.0f };
     llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
@@ -675,7 +679,7 @@ static void test_grad_report() {
         for (auto & p : params) if (p.first.size() > 2 && p.first.compare(p.first.size() - 2, 2, ".B") == 0) { std::vector<float> z(ggml_nelements(p.second), 0.0f); set_f32(p.second, z); }
     }
     llama_context * ctx = make_ctx(m);
-    llama_set_adapter_lora(ctx, a, 1.0f);
+    test_set_adapter_lora(ctx, a, 1.0f);
     sgd_pars pars = { 1.0f, 0.0f };
     llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
     ggml_opt_dataset_t ds = make_dataset(tok);
@@ -743,7 +747,7 @@ static void test_gradients_match_finite_diff_t(const char * label, const char **
     const auto tok = make_tokens(N_TRAIN + 1, (int) m->vocab.n_tokens());
     llama_adapter_lora * a = make_adapter(m, 4, 0.05f, 11, targets, n_targets);
     llama_context * ctx = make_ctx(m);
-    llama_set_adapter_lora(ctx, a, 1.0f);
+    test_set_adapter_lora(ctx, a, 1.0f);
     sgd_pars pars = { 1.0f, 0.0f };   // x <- x - 1.0 * grad: the parameter delta IS the gradient
     llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
     ggml_opt_dataset_t ds = make_dataset(tok);
@@ -864,7 +868,7 @@ static void test_eval_changes_nothing() {
         for (int variant = 0; variant < (device ? 3 : 2); ++variant) {
             llama_adapter_lora * a = make_adapter(m, 4, 0.05f);
             llama_context * ctx = make_ctx(m);
-            llama_set_adapter_lora(ctx, a, 1.0f);
+            test_set_adapter_lora(ctx, a, 1.0f);
             sgd_pars pars = { adamw ? 2e-2f : 0.5f, 0.0f };   // large: an eval that stepped would move the adapter visibly
             llama_opt_init(ctx, m, opt_params(&pars, adamw ? GGML_OPT_OPTIMIZER_TYPE_ADAMW : GGML_OPT_OPTIMIZER_TYPE_SGD));
             ggml_opt_dataset_t ds = make_dataset(tok);
@@ -919,7 +923,7 @@ static void test_loss_decreases_t(const char * label, const char ** targets, int
     for (int control = 0; control < 2; ++control) {
         llama_adapter_lora * a = make_adapter(m, 4, 0.02f, 11, targets, n_targets);
         llama_context * ctx = make_ctx(m);
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
         sgd_pars pars = { control ? 0.0f : 2e-2f, 0.0f };
         llama_opt_params op = opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW);
         if (control) {
@@ -962,7 +966,7 @@ static void test_cautious_adamw4bit_loss_decreases() {
     auto run_one = [&](bool cautious, int q8_block, double * out_l0) -> double {
         llama_adapter_lora * a = make_adapter(m, 4, 0.02f, 11, EXPERT_TARGETS, 3);
         llama_context * ctx = make_ctx(m);
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
         sgd_pars pars = { 2e-2f, 0.0f };
         llama_opt_params op = opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT);
         op.cautious = cautious;

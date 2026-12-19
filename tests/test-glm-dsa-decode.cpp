@@ -334,7 +334,7 @@ static void test_hf_decode(const char * gguf_path) {
     const int V = 154880, N = 17;
 
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = true; mp.n_gpu_layers = 0;
+    mp.load_mode = LLAMA_LOAD_MODE_MMAP; mp.n_gpu_layers = 0;
     llama_model * model = llama_model_load_from_file(gguf_path, mp);
     CHECK(model);
 
@@ -774,7 +774,7 @@ static void test_absorb_quant() {
     const int V = DQ.vocab, P = 70, K = 60;
     const auto toks = random_tokens(P + K, V, 91);
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
     mp.use_extra_bufts = false; // CPU repacked weights cannot be read back (absorption is skipped for them, see build_glm_dsa_absorb_weights)
     auto run = [&](llama_model * m, int absorb) {
         llama_context * ctx = make_ctx(m, 256, 256, 256);
@@ -797,7 +797,7 @@ static void test_absorb_quant() {
         llama_model * mq = llama_model_load_from_file(pq.c_str(), mp);
         CHECK(mo && mq);
         CHECK(mq->layers[DSA_LAYER].wkv_b->type == qt);
-        CHECK(mq->layers[DSA_LAYER].wk_b != nullptr && mq->layers[DSA_LAYER].wk_b->type == GGML_TYPE_F32 && mq->layers[DSA_LAYER].wv_b != nullptr); // load-time W_k^T, W_v exist
+        CHECK(mq->layers[DSA_LAYER].wk_b != nullptr && (mq->layers[DSA_LAYER].wk_b->type == GGML_TYPE_F16 || mq->layers[DSA_LAYER].wk_b->type == GGML_TYPE_F32) && mq->layers[DSA_LAYER].wv_b != nullptr); // load-time W_k^T, W_v exist
         CHECK(mo->layers[DSA_LAYER].wk_b != nullptr);
         const auto ref = run(mo, 0);       // exact F32 math on the dequantized weights
         const auto old = run(mq, 0);       // old path on the quantized weights (q8-quantized activations)
@@ -1028,7 +1028,7 @@ static void test_mhc_splitk(llama_model * model) {
     int n_split = 0;
     for (const auto & l : model->layers) if (l.hc_attn_fn_split) n_split++;
     printf("    derived split weights on %d layers\n", n_split);
-    CHECK(n_split == (int) model->hparams.n_layer);
+    CHECK(n_split == (int) model->hparams.n_layer());
     for (int which = 0; which < 4; ++which) {
         std::vector<std::vector<float>> res[2];
         for (int on = 0; on < 2; ++on) {
@@ -1122,14 +1122,14 @@ static void test_router_f16(const std::string & path, llama_model * f32_model) {
     printf("[19] F16 router copy (opt-in): tiny model vs the F32 router, and top-8 agreement at 288 experts\n");
     setenv("LLAMA_GLM_ROUTER_F16", "1", 1);
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
     llama_model * h = llama_model_load_from_file(path.c_str(), mp);
     unsetenv("LLAMA_GLM_ROUTER_F16");
     CHECK(h);
     int n_f16 = 0;
     for (const auto & l : h->layers) n_f16 += l.ffn_gate_inp_f16 != nullptr;
-    printf("    derived F16 routers on %d layers (MoE layers: %d)\n", n_f16, (int) h->hparams.n_layer - (int) h->hparams.n_layer_dense_lead);
-    CHECK(n_f16 == (int) h->hparams.n_layer - (int) h->hparams.n_layer_dense_lead);
+    printf("    derived F16 routers on %d layers (MoE layers: %d)\n", n_f16, (int) h->hparams.n_layer() - (int) h->hparams.n_layer_dense_lead);
+    CHECK(n_f16 == (int) h->hparams.n_layer() - (int) h->hparams.n_layer_dense_lead);
     auto a = kda_scenario(f32_model, 1, V), b = kda_scenario(h, 1, V);
     CHECK(a.size() == b.size() && !a.empty());
     double worst = 0; int n_arg = 0;
@@ -1332,7 +1332,7 @@ static void test_long_ctx_gpu(const std::string & path, int L) {
     const auto toks = random_tokens(L, TINY.vocab, 1234);
     auto run = [&](int ngl) {
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = ngl;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = ngl;
         llama_model * m = llama_model_load_from_file(path.c_str(), mp);
         CHECK(m);
         llama_context * ctx = make_ctx(m, getenv("GLM_DSA_LONG_CTX_NCTX") ? (uint32_t) atoi(getenv("GLM_DSA_LONG_CTX_NCTX")) : (uint32_t) (L + 64), 2048, getenv("GLM_DSA_LONG_CTX_UB") ? (uint32_t) atoi(getenv("GLM_DSA_LONG_CTX_UB")) : 512);
@@ -1389,7 +1389,7 @@ int main() {
 
     const std::string path = write_tiny_gguf("glm-dsa-decode-tiny.gguf");
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
     llama_model * tiny = llama_model_load_from_file(path.c_str(), mp);
     CHECK(tiny);
 

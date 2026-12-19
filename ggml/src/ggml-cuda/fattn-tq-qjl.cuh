@@ -17,6 +17,7 @@
 // =================================================================================================
 
 #include "ggml.h"
+#include "common-context.cuh"
 #include "ggml-backend.h"
 
 #include <stdbool.h>

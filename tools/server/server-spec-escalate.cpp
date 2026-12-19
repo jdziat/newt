@@ -471,7 +471,8 @@ bool server_spec_http_verify_tree(
         }
 #endif
 
-        httplib::Client cli(parts.scheme + "://" + parts.host);
+        const std::string origin = parts.scheme + "://" + common_http_format_host(parts.host) + ":" + std::to_string(parts.port);
+        httplib::Client cli(origin);
         if (!parts.user.empty()) {
             cli.set_basic_auth(parts.user, parts.password);
         }
@@ -490,11 +491,11 @@ bool server_spec_http_verify_tree(
         }
 
         const std::string endpoint = normalize_verify_tree_path(parts.path);
-        const std::string payload  = server_spec_verify_tree_request_to_json(req).dump(-1, ' ', false, json::error_handler_t::replace);
+        const std::string payload  = server_spec_verify_tree_request_to_json(req).dump_safe();
 
         auto res = cli.Post(endpoint, headers, payload, "application/json");
         if (!res) {
-            err = "HTTP POST " + parts.scheme + "://" + parts.host + endpoint +
+            err = "HTTP POST " + origin + endpoint +
                   " failed: " + httplib::to_string(res.error());
             return false;
         }
@@ -582,7 +583,7 @@ bool server_spec_divergence_logger::log(
         row["model"] = model_name;
     }
 
-    const std::string line = row.dump(-1, ' ', false, json::error_handler_t::replace);
+    const std::string line = row.dump_safe(-1);
 
     std::lock_guard<std::mutex> lock(mtx_);
     if (!ofs_.is_open()) {

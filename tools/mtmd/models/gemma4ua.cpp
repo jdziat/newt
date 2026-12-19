@@ -1,7 +1,7 @@
 #include "models.h"
 #include <cmath>
 
-ggml_cgraph * clip_graph_gemma4ua::build() {
+ggml_cgraph * mtmd_graph_gemma4ua::build() {
     ggml_tensor * inp = build_inp_raw(1);
 
     auto cur = ggml_cont(ctx0, ggml_permute(ctx0, inp, 1, 0, 2, 3));
@@ -10,7 +10,7 @@ ggml_cgraph * clip_graph_gemma4ua::build() {
     {
         // embedding_pre_projection_norm
         cur = ggml_rms_norm(ctx0, cur, hparams.eps);
-        cur = ggml_mul_mat(ctx0, model.mm_input_proj_w, cur);
+        cur = build_mm(model.mm_input_proj_w, cur);
         cb(cur, "projected", -1);
     }
 

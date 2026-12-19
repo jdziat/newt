@@ -427,7 +427,7 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
     struct ggml_tensor * attn_out;
     if (use_flash_attn) {
         attn_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(attn_out, GGML_PREC_F32);
+        ggml_prec_set_acc(attn_out, GGML_PREC_F32);
         attn_out = ggml_reshape_3d(ctx, attn_out, inner, seq_q, batch);
     } else {
         q = ggml_cont(ctx, q);   // permuted tensors must be contiguous for ggml_scale

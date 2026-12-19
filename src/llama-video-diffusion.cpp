@@ -7762,7 +7762,7 @@ struct llama_cogvideo_dit_ctx * llama_cogvideo_dit_load(const char * path) {
                 struct ggml_tensor * pk = ggml_new_tensor_3d(pc, GGML_TYPE_F32, hd, 64, nh);
                 struct ggml_tensor * pv = ggml_new_tensor_3d(pc, GGML_TYPE_F32, hd, 64, nh);
                 struct ggml_tensor * pn = ggml_flash_attn_ext(pc, pq, pk, pv, nullptr, 1.0f, 0.0f, 0.0f);
-                ggml_flash_attn_ext_set_prec(pn, GGML_PREC_F32);
+                ggml_prec_set_acc(pn, GGML_PREC_F32);
                 fa = pn && ggml_backend_supports_op(ctx->backend, pn);
                 if (!fa) why = "backend cannot do GGML_OP_FLASH_ATTN_EXT at head_dim %d";
                 ggml_free(pc);
@@ -8535,7 +8535,7 @@ struct ggml_tensor * llama_cogvideo_dit_forward(
             // gymnastics, and no chance of the two branches disagreeing on
             // memory order: the reshape_2d after this point is shared.
             ao = ggml_flash_attn_ext(g, q, k, v, nullptr, attn_scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(ao, GGML_PREC_F32);
+            ggml_prec_set_acc(ao, GGML_PREC_F32);
         } else {
             q = ggml_cont(g, q);
             k = ggml_cont(g, k);

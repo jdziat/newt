@@ -19,15 +19,28 @@ import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Inherited upstream docs / bundled minified assets with benign matches
+# Inherited upstream docs / bundled minified assets / upstream unit tests with benign matches
 ALLOWLIST_FILES = {
     "scripts/check-public-hygiene.py",
     "tools/rpc/README.md",
     "tools/server/assets/docs.html",
     "docs/build.md",
     "docs/ops.md",
+    "docs/backend/snapdragon/linux.md",
+    "examples/sycl/update-ops-doc.sh",
     "scripts/create_ops_docs.py",
+    "skills/code-review/SKILL.md",
     "tests/deepseek4/data/ppl_text_build_md.txt",
+    "tests/test-model-resolution.cpp",
+    "tools/server/tests/unit/test_proxy.py",
+    "ui/apps/chat/src/lib/utils/url.ts",
+    "ui/apps/chat/tests/client/chat-mention-attachments.svelte.test.ts",
+    "ui/apps/chat/tests/unit/conversation-title.test.ts",
+    "ui/apps/chat/tests/unit/glob-search-children.test.ts",
+    "ui/apps/chat/tests/unit/mention-badge.test.ts",
+    "ui/apps/chat/tests/unit/tool-calls.test.ts",
+    "ui/apps/chat/tests/unit/working-directory.test.ts",
+    "ui/lib/huggingface/tests/client.test.ts",
 }
 
 # Official documentation / RFC test vectors
@@ -35,6 +48,7 @@ ALLOWLIST_SUBSTRINGS = (
     "AKIAIOSFODNN7EXAMPLE",
     "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+    "192.168.0.0/16",
 )
 
 RULES: list[tuple[str, re.Pattern[str]]] = [

@@ -86,7 +86,7 @@ int main(int argc, char ** argv) {
 
     tp_worker_config wc;
     wc.mparams           = common_model_params_to_llama(params);
-    wc.mparams.use_mmap  = false;
+    wc.mparams.load_mode = LLAMA_LOAD_MODE_NONE;
     wc.n_threads         = params.cpuparams.n_threads;
     wc.n_threads_batch   = params.cpuparams_batch.n_threads == -1 ? params.cpuparams.n_threads : params.cpuparams_batch.n_threads;
     wc.bringup_timeout_ms = params.tp_timeout_ms;

@@ -68,7 +68,7 @@ static void quiet_log(ggml_log_level level, const char * text, void *) {
 static llama_model * load(const std::string & path) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = getenv("DSV4_TEST_NGL") ? atoi(getenv("DSV4_TEST_NGL")) : 0;   // DSV4_TEST_NGL=99: a device backend (Task 26A: LLAMA_GRAPH_OPLIST on Vulkan)
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     CHECK(m != nullptr);
     return m;
@@ -304,9 +304,9 @@ static void test_nseq1_bit_identity(llama_model * m) {
 static dsv4_memory_dims dims_of(llama_model * m, int64_t n_seq) {
     const auto & hp = m->hparams;
     dsv4_memory_dims d;
-    d.n_layer = hp.n_layer; d.head_dim = m->layers[0].dsv4.wkv->ne[1]; d.idx_head_dim = hp.indexer_head_dim;
+    d.n_layer = hp.n_layer(); d.head_dim = m->layers[0].dsv4.wkv->ne[1]; d.idx_head_dim = hp.indexer_head_dim;
     d.window = hp.dsv4_window; d.rollback = ROLLBACK; d.n_ctx = N_SEQ_CTX; d.n_seq = n_seq;
-    for (uint32_t il = 0; il < hp.n_layer; ++il) d.ratio.push_back(hp.compress_ratio(il));
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) d.ratio.push_back(hp.compress_ratio(il));
     return d;
 }
 
@@ -846,7 +846,7 @@ static std::pair<int, int> reserve_nodes(llama_model * m, uint32_t S, uint32_t n
 // Fused (production) and plain graphs.
 static void test_graph_nodes_43(llama_model * m43) {
     printf("graph_nodes_43\n");
-    CHECK(m43->hparams.n_layer == 43);
+    CHECK(m43->hparams.n_layer() == 43);
     for (const char * fused : { "1", "0" }) {
         setenv("LLAMA_DSV4_FUSED", fused, 1);
         const auto one = reserve_nodes(m43, 1, 64);

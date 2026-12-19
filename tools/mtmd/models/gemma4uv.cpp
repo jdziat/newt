@@ -1,7 +1,7 @@
 #include "models.h"
 #include <cmath>
 
-ggml_cgraph * clip_graph_gemma4uv::build() {
+ggml_cgraph * mtmd_graph_gemma4uv::build() {
     ggml_tensor * inp_raw = build_inp_raw();
 
     // Gemma4UnifiedVisionEmbedder uses default pytorch LayerNorm, not RMSNorm
@@ -62,9 +62,7 @@ ggml_cgraph * clip_graph_gemma4uv::build() {
     {
         // embedding_pre_projection_norm
         cur = ggml_rms_norm(ctx0, cur, hparams.eps);
-        // Upstream routes this through Gemma4ClippableLinear; this fork uses
-        // the plain matmul for the same reason gemma4a.cpp documents.
-        cur = ggml_mul_mat(ctx0, model.mm_input_proj_w, cur);
+        cur = build_mm(model.mm_input_proj_w, cur);
         cb(cur, "projected", -1);
     }
 

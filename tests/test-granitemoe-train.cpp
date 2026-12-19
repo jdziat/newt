@@ -35,6 +35,10 @@
 
 #include <unistd.h>
 
+static int32_t test_set_adapter_lora(llama_context * ctx, llama_adapter_lora * adapter, float scale) {
+    return llama_set_adapters_lora(ctx, &adapter, 1, &scale);
+}
+
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); exit(1); } } while (0)
 
 static const int N_LAYER = 2, N_EMBD = 48, N_HEAD = 4, N_HEAD_KV = 2, N_FF = 32, N_EXPERT = 4, N_USED = 2, VOCAB = 96, N_SHEXP_FF = 24;
@@ -239,7 +243,7 @@ static std::vector<double> reference_logits(const weight_map & W, const fixture_
 static llama_model * load(const std::string & path, int ngl = -1) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl >= 0 ? ngl : getenv("GRANITE_TEST_NGL") ? atoi(getenv("GRANITE_TEST_NGL")) : 0;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     CHECK(m != nullptr);
     return m;
@@ -462,7 +466,7 @@ static void test_router_gradient() {
     static const char * R[] = { "ffn_gate_inp" };
     llama_adapter_lora * a = make_adapter(m, 4, 0.05f, R, 1);
     llama_context * ctx = make_ctx(m);
-    llama_set_adapter_lora(ctx, a, 1.0f);
+    test_set_adapter_lora(ctx, a, 1.0f);
     pars_t pars = { 1.0f, 0.0f };
     llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
     ggml_opt_dataset_t ds = make_dataset(tok);
@@ -498,7 +502,7 @@ static double train_graph_loss(const std::string & path, const std::vector<int32
     llama_model * m = load(path);
     llama_adapter_lora * a = with_adapter ? make_adapter(m, 4, 0.08f, ALL_TARGETS, NT(ALL_TARGETS)) : nullptr;
     llama_context * ctx = make_ctx(m);
-    if (a) llama_set_adapter_lora(ctx, a, 1.0f);
+    if (a) test_set_adapter_lora(ctx, a, 1.0f);
     // the inference loss first (the opt init resizes the scheduler and clears the training graph state on cleanup)
     {
         const auto lg = inference_logits(ctx, std::vector<int32_t>(tok.begin(), tok.begin() + N_TRAIN));
@@ -559,7 +563,7 @@ static void test_gradients_match_finite_diff_t(const char * label, bool shared, 
     const auto tok = make_tokens(N_TRAIN + 1, VOCAB);
     llama_adapter_lora * a = make_adapter(m, 4, 0.05f, targets, n_targets);
     llama_context * ctx = make_ctx(m);
-    llama_set_adapter_lora(ctx, a, 1.0f);
+    test_set_adapter_lora(ctx, a, 1.0f);
     pars_t pars = { 1.0f, 0.0f };   // x <- x - 1.0 * grad: the parameter delta IS the gradient
     llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
     ggml_opt_dataset_t ds = make_dataset(tok);
@@ -711,7 +715,7 @@ static void test_loss_decreases_t(const char * label, bool shared, const char **
     for (int control = 0; control < 2; ++control) {
         llama_adapter_lora * a = make_adapter(m, 4, 0.02f, targets, n_targets);
         llama_context * ctx = make_ctx(m);
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
         pars_t pars = { control ? 1e-12f : 6e-2f, 0.0f };   // lr 0 is refused by the optimizer (alpha > 0): an lr this small is the frozen-adapter control
         llama_opt_init(ctx, m, opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW));
         ggml_opt_dataset_t ds = make_dataset(tok);

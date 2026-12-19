@@ -247,8 +247,8 @@ static attn_run_cfg get_attn_cfg(const fixtures & f) {
 }
 
 static void set_attn_hparams(llama_model & model, const attn_run_cfg & c) {
-    model.hparams.n_layer = 1;
-    model.hparams.n_rot = (uint32_t) c.rd;
+    model.hparams.n_layer_all = 1;
+    model.hparams.n_rot_full = model.hparams.n_rot_swa = (uint32_t) c.rd;
     model.hparams.rope_freq_base_train = c.theta;
     model.hparams.f_norm_rms_eps = c.eps;
     model.hparams.dsv4_o_groups = (uint32_t) c.G;
@@ -1147,7 +1147,8 @@ int main() {
     ggml_backend_cpu_set_n_threads(cpu, nt);
 
     const fixtures f = load_fixtures(dir);
-    llama_model model(llama_model_default_params());
+    std::unique_ptr<llama_model> model_ptr(llama_model_create(LLM_ARCH_DEEPSEEK4, llama_model_default_params()));
+    llama_model & model = *model_ptr;
     set_hparams(model, f);
     if (want("test_hc_pre_matches_reference")) test_hc_pre_matches_reference(model, cpu, f);
     if (want("test_hc_post_matches_reference")) test_hc_post_matches_reference(model, cpu, f);

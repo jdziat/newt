@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "common-context.cuh"
 
 void ggml_cuda_mul_mat_pq4_1(
     ggml_backend_cuda_context & ctx,

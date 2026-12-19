@@ -504,7 +504,7 @@ static bool build_hydra_attn_graph(llama_medusa * m) {
 
         // QK = K^T · Q → [n_kv, 1, n_head] (GQA: broadcast n_head_kv → n_head)
         ggml_tensor * kq = ggml_mul_mat(ctx0, K, Q);  // [n_kv, 1, n_head]
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
         kq = ggml_soft_max_ext(ctx0, kq, nullptr, attn_scale, 0.0f);
 
         // KQV = V · softmax(QK) → [head_dim, 1, n_head]

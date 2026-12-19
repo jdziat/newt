@@ -2169,7 +2169,8 @@ server_training_routes::server_training_routes(common_params & params, server_co
         }
 
         // Persist to database
-        db_training_job_upsert(this->db, job_to_json(*job), this->params.model_alias);
+        const std::string primary_alias = this->params.model_alias.empty() ? std::string() : *this->params.model_alias.begin();
+        db_training_job_upsert(this->db, job_to_json(*job), primary_alias);
 
         if (tp_mode) {
             auto * tctx = &this->training_ctx;
@@ -2398,7 +2399,7 @@ server_training_routes::server_training_routes(common_params & params, server_co
             common_params original_params = *params_ptr;
 
             {
-                bool needs_mmap_off  = !use_lora && params_ptr->use_mmap;
+                bool needs_mmap_off  = !use_lora && (params_ptr->load_mode == LLAMA_LOAD_MODE_MMAP || params_ptr->load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || params_ptr->load_mode == LLAMA_LOAD_MODE_AUTO);
                 bool needs_f32_cache = (params_ptr->cache_type_k != GGML_TYPE_F32 ||
                                         params_ptr->cache_type_v != GGML_TYPE_F32);
                 bool needs_ctx_resize = (actual_n_ctx != initial_train_n_ctx);
@@ -2412,17 +2413,17 @@ server_training_routes::server_training_routes(common_params & params, server_co
                     std::string ctx_msg;
                     if (needs_ctx_resize) {
                         ctx_msg = ", n_ctx=" + std::to_string(actual_n_ctx) +
-                                  "→" + std::to_string(initial_train_n_ctx);
+                                  "->" + std::to_string(initial_train_n_ctx);
                     }
                     LOG_INF("training: reloading model with training-compatible settings "
-                            "(mmap=%s, cache=%s→f32%s)\n",
-                            needs_mmap_off ? "on→off" : (use_lora ? "on(kept for LoRA)" : "off"),
+                            "(mmap=%s, cache=%s->f32%s)\n",
+                            needs_mmap_off ? "on->off" : (use_lora ? "on(kept for LoRA)" : "off"),
                             needs_f32_cache ? "non-f32" : "f32",
                             ctx_msg.c_str());
 
                     common_params training_params = *params_ptr;
                     if (needs_mmap_off) {
-                        training_params.use_mmap = false;
+                        training_params.load_mode = LLAMA_LOAD_MODE_NONE;
                     }
                     training_params.cache_type_k    = GGML_TYPE_F32;
                     training_params.cache_type_v    = GGML_TYPE_F32;
@@ -2762,7 +2763,8 @@ server_training_routes::server_training_routes(common_params & params, server_co
                         throw std::runtime_error("Failed to create LoRA adapter");
                     }
 
-                    int32_t rc = llama_set_adapter_lora(lctx, training_lora, 1.0f);
+                    float training_lora_scale = 1.0f;
+                    int32_t rc = llama_set_adapters_lora(lctx, &training_lora, 1, &training_lora_scale);
                     if (rc != 0) {
                         throw std::runtime_error("Failed to attach LoRA adapter to context");
                     }
@@ -3851,7 +3853,7 @@ server_training_routes::server_training_routes(common_params & params, server_co
                         int router_port = std::atoi(router_port_str);
                         if (router_port > 0) {
                             try {
-                                std::string alias = params_ptr->model_alias;
+                                std::string alias = params_ptr->model_alias.empty() ? std::string() : *params_ptr->model_alias.begin();
                                 if (alias.empty()) {
                                     // Fall back to model filename without extension
                                     std::string mp = params_ptr->model.path;
@@ -3917,7 +3919,7 @@ server_training_routes::server_training_routes(common_params & params, server_co
             if (training_lora) {
                 llama_context * lctx = server_ctx_ptr->get_llama_context();
                 if (lctx) {
-                    llama_rm_adapter_lora(lctx, training_lora);
+                    llama_set_adapters_lora(lctx, nullptr, 0, nullptr);
                 }
                 training_lora = nullptr;
             }
@@ -3999,7 +4001,8 @@ server_training_routes::server_training_routes(common_params & params, server_co
                     json lora_req = json::array();
                     lora_req.push_back({{"path", job->saved_path}, {"scale", 1.0}});
 
-                    httplib::Client cli(params_ptr->hostname, params_ptr->port);
+                    const std::string host = params_ptr->hostnames.empty() ? std::string("127.0.0.1") : params_ptr->hostnames.front();
+                    httplib::Client cli(host, params_ptr->port);
                     cli.set_connection_timeout(10, 0);
                     cli.set_read_timeout(30, 0);
                     auto result = cli.Post("/lora-adapters",
@@ -4157,7 +4160,8 @@ server_training_routes::server_training_routes(common_params & params, server_co
                     in_memory_ids.insert(id);
                 }
             }
-            auto db_jobs = db_training_jobs_list(this->db, this->params.model_alias);
+            const std::string primary_alias = this->params.model_alias.empty() ? std::string() : *this->params.model_alias.begin();
+            auto db_jobs = db_training_jobs_list(this->db, primary_alias);
             for (auto & dj : db_jobs) {
                 std::string dj_id = dj.value("id", "");
                 if (in_memory_ids.count(dj_id) == 0) {
@@ -4645,7 +4649,8 @@ server_training_routes::server_training_routes(common_params & params, server_co
             json lora_req = json::array();
             lora_req.push_back({{"path", adapter_path}, {"scale", 1.0}});
 
-            httplib::Client cli(this->params.hostname, this->params.port);
+            const std::string host = this->params.hostnames.empty() ? std::string("127.0.0.1") : this->params.hostnames.front();
+            httplib::Client cli(host, this->params.port);
             cli.set_connection_timeout(10, 0);
             cli.set_read_timeout(30, 0);
             auto result = cli.Post("/lora-adapters", lora_req.dump(), "application/json");
@@ -4746,7 +4751,7 @@ server_training_routes::server_training_routes(common_params & params, server_co
         dir = canonical_dir.string();
 
         // List directory entries
-        json entries = json::array();
+        std::vector<json> entries_vec;
         std::error_code ec;
         std::filesystem::directory_iterator it(dir, ec);
         if (ec) {
@@ -4768,16 +4773,21 @@ server_training_routes::server_training_routes(common_params & params, server_co
                 {"size",     (int64_t)st.st_size},
                 {"modified", (int64_t)st.st_mtime},
             };
-            entries.push_back(entry);
+            entries_vec.push_back(std::move(entry));
         }
 
         // Sort: directories first, then alphabetical
-        std::sort(entries.begin(), entries.end(), [](const json & a, const json & b) {
+        std::sort(entries_vec.begin(), entries_vec.end(), [](const json & a, const json & b) {
             bool a_dir = a["type"] == "dir";
             bool b_dir = b["type"] == "dir";
             if (a_dir != b_dir) return a_dir;
             return a["name"].get<std::string>() < b["name"].get<std::string>();
         });
+
+        json entries = json::array();
+        for (auto & e : entries_vec) {
+            entries.push_back(std::move(e));
+        }
 
         auto res = std::make_unique<server_http_res>();
         res->status = 200;
@@ -5074,7 +5084,9 @@ server_training_routes::server_training_routes(common_params & params, server_co
                     {}, // params
                     {}, // headers
                     "/v1/fine-tuning/jobs", // path
+                    {}, // query_string
                     trigger_body.dump(), // body
+                    {}, // files
                     never_stop, // should_stop
                 };
                 auto trigger_res = this->post_finetuning_jobs(syn_req);

@@ -1157,7 +1157,7 @@ json db_image_record_get(server_db_ctx * db, const std::string & id) {
     auto * res = exec_params(conn, "SELECT record FROM image_gallery_records WHERE id=$1", {id});
     json record = nullptr;
     if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1)
-        record = json::parse(PQgetvalue(res, 0, 0), nullptr, false);
+        record = json::parse_no_throw(PQgetvalue(res, 0, 0));
     PQclear(res);
     return record.is_discarded() ? json(nullptr) : record;
 }
@@ -1170,7 +1170,7 @@ std::vector<json> db_image_records_list(server_db_ctx * db, int limit) {
         {std::to_string(limit)});
     if (PQresultStatus(res) == PGRES_TUPLES_OK) {
         for (int i = 0; i < PQntuples(res); ++i) {
-            auto row = json::parse(PQgetvalue(res, i, 0), nullptr, false);
+            auto row = json::parse_no_throw(PQgetvalue(res, i, 0));
             if (!row.is_discarded()) records.push_back(std::move(row));
         }
     }
@@ -1223,7 +1223,7 @@ json db_video_pipeline_get(server_db_ctx * db, const std::string & id) {
     if (!conn) return nullptr;
     auto * res = exec_params(conn, "SELECT document FROM video_pipelines WHERE id=$1", {id});
     json out = nullptr;
-    if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1) out = json::parse(PQgetvalue(res, 0, 0), nullptr, false);
+    if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1) out = json::parse_no_throw(PQgetvalue(res, 0, 0));
     PQclear(res); return out.is_discarded() ? json(nullptr) : out;
 }
 
@@ -1238,7 +1238,7 @@ std::vector<json> db_video_pipelines_list(server_db_ctx * db, int limit) {
         {std::to_string(limit)});
     if (PQresultStatus(res) == PGRES_TUPLES_OK) {
         for (int row = 0; row < PQntuples(res); ++row) {
-            json document = json::parse(PQgetvalue(res, row, 0), nullptr, false);
+            json document = json::parse_no_throw(PQgetvalue(res, row, 0));
             if (!document.is_discarded() && document.is_object()) out.push_back(std::move(document));
         }
     }

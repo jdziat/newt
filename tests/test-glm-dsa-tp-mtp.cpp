@@ -285,7 +285,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
             g.wcomm[r - 1] = comm.get();
             tp_worker_config wc;
             wc.mparams = llama_model_default_params();
-            wc.mparams.use_mmap = false; wc.mparams.n_gpu_layers = 0;
+            wc.mparams.load_mode = LLAMA_LOAD_MODE_NONE; wc.mparams.n_gpu_layers = 0;
             wc.n_threads = g_nt; wc.n_threads_batch = g_nt;
             if (g.idle_ms > 0) wc.idle_timeout_ms = g.idle_ms;
             if (g.bringup_ms > 0) wc.bringup_timeout_ms = g.bringup_ms;
@@ -310,7 +310,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
     }
     g.cfg0.comm = g.hub.get(); g.cfg0.rank = 0; g.cfg0.n_ranks = 3; g.cfg0.shares = shares; g.cfg0.stream_to_workers = true;
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
     g.model = llama_model_load_from_file(path.c_str(), mp);
     CHECK(g.model);
     g.ctx = llama_init_from_model(g.model, cp);
@@ -437,7 +437,7 @@ static gen_result greedy_spec(llama_context * ctx, const std::vector<llama_token
     const int V = TINY.vocab;
     auto * mem = llama_get_memory(ctx);
     llama_memory_clear(mem, true);
-    if (spec) common_speculative_begin(spec, prompt);
+    if (spec) common_speculative_begin(spec, 0, prompt);
     gen_result r;
     llama_tokens cache(prompt.begin(), prompt.end());
     CHECK(dec(ctx, prompt, 0) == 0);
@@ -466,7 +466,7 @@ static gen_result greedy_spec(llama_context * ctx, const std::vector<llama_token
         r.n_steps++;
         r.n_drafted  += (int) draft.size();
         r.n_accepted += acc;
-        if (spec) common_speculative_accept(spec, (uint16_t) acc);
+        if (spec) common_speculative_accept(spec, 0, (uint16_t) acc);
         cache.push_back(id_last);
         for (int i = 0; i < acc; ++i) { cache.push_back(draft[i]); r.toks.push_back(draft[i]); }
         if (acc < (int) draft.size()) {
@@ -486,17 +486,35 @@ static int first_diff(const std::vector<llama_token> & a, const std::vector<llam
     return -1;
 }
 
-static common_params_speculative make_sp(llama_model * head, int n_draft) {
+static llama_context * make_dft_ctx(llama_model * head) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 256; cp.n_batch = 256; cp.n_ubatch = 256;
+    cp.n_threads = g_nt; cp.n_threads_batch = g_nt;
+    return llama_init_from_model(head, cp);
+}
+
+static common_params_speculative make_sp(llama_context * ctx_tgt, llama_context * ctx_dft, int n_draft) {
     common_params_speculative sp;
-    sp.type  = COMMON_SPECULATIVE_TYPE_MTP;
-    sp.n_max = n_draft;
-    sp.n_min = 0;
-    sp.p_min = 0.0f;
-    sp.model_dft = head;
-    sp.cparams_dft = llama_context_default_params();
-    sp.cparams_dft.n_ctx = 256; sp.cparams_dft.n_batch = 256; sp.cparams_dft.n_ubatch = 256;
-    sp.cparams_dft.n_threads = g_nt; sp.cparams_dft.n_threads_batch = g_nt;
+    sp.types = { COMMON_SPECULATIVE_TYPE_MTP };
+    sp.draft.n_max = n_draft;
+    sp.draft.n_min = 0;
+    sp.draft.p_min = 0.0f;
+    sp.draft.ctx_tgt = ctx_tgt;
+    sp.draft.ctx_dft = ctx_dft;
     return sp;
+}
+
+static llama_tokens spec_draft_one(common_speculative * spec, const common_params_speculative & sp, const llama_tokens & cache, llama_token id_last) {
+    llama_tokens draft;
+    auto & dp = common_speculative_get_draft_params(spec, 0);
+    dp.drafting = true;
+    dp.n_max    = sp.draft.n_max;
+    dp.pos0     = (llama_pos) cache.size();
+    dp.id_last  = id_last;
+    dp.prompt   = &cache;
+    dp.result   = &draft;
+    common_speculative_draft(spec);
+    return draft;
 }
 
 static tp_graph_state * tp_state_of(llama_context * ctx) { return ctx->get_model().tp_state.get(); }
@@ -511,7 +529,7 @@ static void run_tp_session(const char * label, bool wire_f32, int n_spec, const 
     auto t0 = sclk::now();
     CHECKF(lrig_up(g, full_path, make_cp(n_spec), { 1, 1, 1 }, &err, wire_f32), "bring-up failed: %s", err.c_str());
     printf("    bring-up %.1f s (target = FULL GGUF with a NextN layer; the TP group excludes it)\n", since(t0));
-    CHECK(g.model->hparams.nextn_predict_layers == 1);
+    CHECK(g.model->hparams.n_layer_nextn == 1);
     tp_graph_state * st = tp_state_of(g.ctx);
     CHECK(st && st->check_every == 1);
     int n_pass = 0;
@@ -524,10 +542,12 @@ static void run_tp_session(const char * label, bool wire_f32, int n_spec, const 
         // [1] MTP via common_speculative
         for (int nd : { 1, 3 }) {
             if (nd > n_spec) continue; // the memory rolls back at most n_spec_rollback drafted tokens
-            common_params_speculative sp = make_sp(head, nd);
-            common_speculative * spec = common_speculative_init(sp, g.ctx);
+            llama_context * ctx_dft = make_dft_ctx(head);
+            CHECK(ctx_dft);
+            common_params_speculative sp = make_sp(g.ctx, ctx_dft, nd);
+            common_speculative * spec = common_speculative_init(sp, 1);
             CHECK(spec);
-            draft_fn_t mtp = [&](const llama_tokens & cache, llama_token id_last, int) { return common_speculative_draft(spec, sp, cache, id_last); };
+            draft_fn_t mtp = [&](const llama_tokens & cache, llama_token id_last, int) { return spec_draft_one(spec, sp, cache, id_last); };
             const auto before = llama_perf_context(g.ctx).n_reused;
             gen_result s;
             run_with_watchdog("mtp spec decode", 120, [&]() { s = greedy_spec(g.ctx, prompt, n_gen, nd, mtp, plain, spec, &sp); });
@@ -542,6 +562,7 @@ static void run_tp_session(const char * label, bool wire_f32, int n_spec, const 
             }
             CHECK(!st->failed.load());
             common_speculative_free(spec);
+            llama_free(ctx_dft);
             n_pass++;
         }
         // [2] scripted drafts: accept a of 3 drafted tokens, a rotating 0,1,2,3 (a draft token is made wrong by +1 mod V)
@@ -636,12 +657,15 @@ static void test_embd_raw_inputs(const char * label, bool wire_f32, const std::s
     };
     // MTP draft from each context (a fresh head context per side): same proposed ids?
     auto drafts = [&](llama_context * c, const llama_tokens & cache, llama_token id_last, int nd) {
-        common_params_speculative sp = make_sp(head, nd);
-        common_speculative * spec = common_speculative_init(sp, c);
+        llama_context * ctx_dft = make_dft_ctx(head);
+        CHECK(ctx_dft);
+        common_params_speculative sp = make_sp(c, ctx_dft, nd);
+        common_speculative * spec = common_speculative_init(sp, 1);
         CHECK(spec);
-        common_speculative_begin(spec, cache);
-        auto d = common_speculative_draft(spec, sp, cache, id_last);
+        common_speculative_begin(spec, 0, cache);
+        auto d = spec_draft_one(spec, sp, cache, id_last);
         common_speculative_free(spec);
+        llama_free(ctx_dft);
         return d;
     };
     auto both = [&](const std::vector<llama_token> & t, int p0) { CHECK(dec(g.ctx, t, p0) == 0); CHECK(dec(rc, t, p0) == 0); };
@@ -731,28 +755,28 @@ static bool parse(common_params & p, std::vector<std::string> args) {
 
 static void test_guards() {
     printf("== guards ==\n");
-    // MTP + f16 + draft model + --draft-max 8: kept, draft-max clamped to 3
+    // MTP + f16 + draft model + --spec-draft-n-max 8: kept, draft-max clamped to 3
     {
         common_params p;
-        CHECK(parse(p, { "--tp", "3", "--tp-wire", "f16", "--spec-type", "mtp", "--model-draft", "/tmp/x.gguf", "--draft-max", "8" }));
-        CHECK(p.speculative.type == COMMON_SPECULATIVE_TYPE_MTP);
+        CHECK(parse(p, { "--tp", "3", "--tp-wire", "f16", "--spec-type", "mtp", "--model-draft", "/tmp/x.gguf", "--spec-draft-n-max", "8" }));
+        CHECK(p.speculative.types.size() == 1 && p.speculative.types[0] == COMMON_SPECULATIVE_TYPE_MTP);
         tp_apply_server_guards(p);
-        CHECK(p.speculative.type == COMMON_SPECULATIVE_TYPE_MTP && p.speculative.n_max == 3);
+        CHECK(p.speculative.types.size() == 1 && p.speculative.types[0] == COMMON_SPECULATIVE_TYPE_MTP && p.speculative.draft.n_max == 3);
         CHECK(tp_apply_server_guards(p) == 0);
     }
     // F32 wire: refused (type off)
     {
         common_params p;
-        CHECK(parse(p, { "--tp", "3", "--spec-type", "mtp", "--model-draft", "/tmp/x.gguf", "--draft-max", "1" }));
+        CHECK(parse(p, { "--tp", "3", "--spec-type", "mtp", "--model-draft", "/tmp/x.gguf", "--spec-draft-n-max", "1" }));
         tp_apply_server_guards(p);
-        CHECK(p.speculative.type == COMMON_SPECULATIVE_TYPE_NONE);
+        CHECK(p.speculative.types.size() == 1 && p.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE);
     }
     // no draft model: refused
     {
         common_params p;
         CHECK(parse(p, { "--tp", "3", "--tp-wire", "f16", "--spec-type", "mtp" }));
         tp_apply_server_guards(p);
-        CHECK(p.speculative.type == COMMON_SPECULATIVE_TYPE_NONE);
+        CHECK(p.speculative.types.size() == 1 && p.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE);
     }
     // other spec types and the full-state prompt cache stay refused; prompt reuse + checkpoints are on (Task 19) unless LLAMA_TP_CKPT=0
     {
@@ -761,12 +785,12 @@ static void test_guards() {
         common_params p;
         CHECK(parse(p, { "--tp", "3", "--tp-wire", "f16", "--cache-ram", "4096", "--ctx-checkpoints", "8" }));
         setenv("LLAMA_TP_CKPT", "1", 1); // pinned on: an exported =0 must not change what this block checks
-        p.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+        p.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
         tp_apply_server_guards(p);
-        CHECK(p.speculative.type == COMMON_SPECULATIVE_TYPE_NONE && p.cache_ram_mib == 0 && p.n_ctx_checkpoints == 8 && p.cache_prompt);
+        CHECK(p.speculative.types.size() == 1 && p.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE && p.cache_ram_mib == 0 && p.n_ctx_checkpoints == 8 && p.cache_prompt);
         common_params p2;
         CHECK(parse(p2, { "--tp", "3", "--tp-wire", "f16", "--cache-ram", "4096", "--ctx-checkpoints", "8" }));
-        p2.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+        p2.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
         setenv("LLAMA_TP_CKPT", "0", 1);
         tp_apply_server_guards(p2);
         CHECK(p2.n_ctx_checkpoints == 0 && !p2.cache_prompt);
@@ -775,8 +799,8 @@ static void test_guards() {
     // without --tp nothing changes
     {
         common_params p;
-        CHECK(parse(p, { "--spec-type", "mtp", "--draft-max", "4" }));
-        CHECK(tp_apply_server_guards(p) == 0 && p.speculative.type == COMMON_SPECULATIVE_TYPE_MTP && p.speculative.n_max == 4);
+        CHECK(parse(p, { "--spec-type", "mtp", "--spec-draft-n-max", "4" }));
+        CHECK(tp_apply_server_guards(p) == 0 && p.speculative.types.size() == 1 && p.speculative.types[0] == COMMON_SPECULATIVE_TYPE_MTP && p.speculative.draft.n_max == 4);
     }
 }
 

@@ -6,7 +6,7 @@
 // 3-node cluster a cold prefill of C++ source text failed that way at 8.6k tokens and took down all three units.
 //
 //   softplus_tail_matches_double     x = -40 .. 30: relative error against log1p(exp(x)) in double (bound 2e-6 for x <= -17: a device exp() is a few ulp; the tail must be accurate, not just nonzero)
-//   softplus_keeps_original_bits     x >= -16 (the range the old expression served): bit-identical to logf(1 + expf(x)) / x
+//   softplus_keeps_original_bits     x >= -16: bit-identical to log1pf(expf(x)) / x (the canonical float expression)
 //   router_weights_finite            six selected logits of -17.5 .. -30: weights = scores / sum(scores) are finite and sum to 1 (the production NaN, in a 6-element graph)
 // Runs on the CPU backend and on a device backend when one is present (env SOFTPLUS_TEST_BACKEND, default: the first non-CPU device); the device half prints SKIP without one.
 #include "ggml.h"
@@ -80,12 +80,12 @@ static void test_backend(ggml_backend_t be, const char * name) {
         size_t n_same = 0, n_checked = 0;
         for (size_t i = 0; i < x.size(); ++i) {
             if (x[i] < -16.0f) continue;
-            const float old = (x[i] > 20.0f) ? x[i] : logf(1.0f + expf(x[i]));
+            const float ref = (x[i] > 20.0f) ? x[i] : log1pf(expf(x[i]));
             n_checked++;
-            if (std::memcmp(&old, &sp[i], sizeof(float)) == 0) n_same++;
+            if (std::memcmp(&ref, &sp[i], sizeof(float)) == 0) n_same++;
         }
-        printf("  softplus_keeps_original_bits: %zu of %zu values with x >= -16 identical to logf(1 + expf(x))\n", n_same, n_checked);
-        CHECK(n_same == n_checked, "the original range changed bits");
+        printf("  softplus_keeps_original_bits: %zu of %zu values with x >= -16 identical to log1pf(expf(x))\n", n_same, n_checked);
+        CHECK(n_same == n_checked, "the x >= -16 range changed bits");
     }
     // 2. the production NaN: six selected experts, every logit far negative; plus a mix with a normal one
     for (float base : { -17.5f, -20.0f, -30.0f }) {

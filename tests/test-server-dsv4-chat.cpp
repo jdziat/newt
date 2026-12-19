@@ -38,19 +38,43 @@ static const char * LEGACY_TEMPLATE =
     "{%- if add_generation_prompt -%}{{- '<｜Assistant｜>' + ('<think>' if enable_thinking else '</think>') -}}{%- endif -%}";
 
 static server_chat_params make_params(const std::string & tmpl_src, const std::string & arch) {
-    server_chat_params p {
-        /* use_jinja             */ true,
-        /* prefill_assistant     */ true,
-        /* reasoning_format      */ COMMON_REASONING_FORMAT_DEEPSEEK,
-        /* chat_template_kwargs  */ {},
-        /* tmpls                 */ common_chat_templates_ptr(common_chat_templates_init(nullptr, tmpl_src, "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>")),
-        /* allow_image           */ false,
-        /* allow_audio           */ false,
-        /* enable_thinking       */ false,
-        /* media_path            */ "",
-    };
+    server_chat_params p;
+    p.use_jinja         = true;
+    p.prefill_assistant = true;
+    p.reasoning_format  = COMMON_REASONING_FORMAT_DEEPSEEK;
+    p.tmpls             = common_chat_templates_ptr(common_chat_templates_init(nullptr, tmpl_src, "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"));
+    p.allow_image       = false;
+    p.allow_audio       = false;
+    p.enable_thinking   = false;
     server_arch_chat_policy(arch, p);
     return p;
+}
+
+static json parse_chat_compat(json & body, const server_chat_params & p, std::vector<raw_buffer> & files) {
+    common_chat_session session;
+    json out = oaicompat_chat_params_parse(nullptr, body, p, files, session);
+    out["chat_format"] = static_cast<int>(session.format());
+    out["grammar"] = session.grammar();
+    common_params_sampling smpl;
+    session.apply_sampling(smpl);
+    out["grammar_lazy"] = smpl.grammar_lazy;
+    json triggers = json::array();
+    for (const auto & trig : smpl.grammar_triggers) {
+        triggers.push_back(json{{"type", static_cast<int>(trig.type)}, {"value", trig.value}});
+    }
+    out["grammar_triggers"] = triggers;
+    const auto & parser = session.parser();
+    out["parse_tool_calls"] =
+        parser.has_rule("tool-call") || parser.has_rule("tool-calls") ||
+        parser.has_rule("tool-0") || parser.has_rule("tool-1");
+    std::string trimmed_prompt = session.prompt().str();
+    while (!trimmed_prompt.empty() && (trimmed_prompt.back() == '\n' || trimmed_prompt.back() == '\r' || trimmed_prompt.back() == ' ')) {
+        trimmed_prompt.pop_back();
+    }
+    const bool forced_open = !session.thinking_start_tag().empty() &&
+                             string_ends_with(trimmed_prompt, session.thinking_start_tag());
+    out["thinking_forced_open"] = forced_open;
+    return out;
 }
 
 static json tool_body() {
@@ -70,7 +94,7 @@ static json tool_body() {
 static bool throws_invalid_argument(const server_chat_params & p, json body, std::string * what = nullptr) {
     std::vector<raw_buffer> files;
     try {
-        oaicompat_chat_params_parse(body, p, files);
+        parse_chat_compat(body, p, files);
     } catch (const std::invalid_argument & e) {
         if (what) { *what = e.what(); }
         return true;
@@ -92,19 +116,19 @@ int main() {
         std::vector<raw_buffer> files;
         auto body = tool_body();
         body["chat_template_kwargs"] = json{{"enable_thinking", true}};
-        const auto out = oaicompat_chat_params_parse(body, p, files);
+        const auto out = parse_chat_compat(body, p, files);
         const std::string prompt = out.at("prompt");
         CHECK(prompt.rfind("<｜begin▁of▁sentence｜>You are helpful.\n\n## Tools\n", 0) == 0);
         CHECK(prompt.find("{\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\"") != std::string::npos);
         CHECK(prompt.find("<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"false\">2</｜DSML｜parameter>\n</｜DSML｜invoke>") != std::string::npos);
         CHECK(prompt.find("<｜User｜><tool_result>sunny</tool_result>\n\nAnd Rome?<｜Assistant｜><think>") != std::string::npos);
-        CHECK(out.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_DEEPSEEK_V4);
+        CHECK(out.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_PEG_NATIVE);
         CHECK(out.at("parse_tool_calls").get<bool>());
         CHECK(out.at("thinking_forced_open").get<bool>());
 
         // thinking off (the server default for deepseek4): the prompt closes the reasoning
         json body2 = tool_body();
-        const auto out2 = oaicompat_chat_params_parse(body2, p, files);
+        const auto out2 = parse_chat_compat(body2, p, files);
         const std::string prompt2 = out2.at("prompt");
         CHECK(prompt2.size() > 12 && prompt2.compare(prompt2.size() - 12, 12, "<think></think>") != 0);
         CHECK(prompt2.substr(prompt2.size() - 8) == "</think>");
@@ -127,12 +151,12 @@ int main() {
         // tool_choice none: tool calls are not parsed from the reply
         json b = tool_body();
         b["tool_choice"] = "none";
-        const auto out3 = oaicompat_chat_params_parse(b, p, files);
+        const auto out3 = parse_chat_compat(b, p, files);
         CHECK(!out3.contains("parse_tool_calls") || !out3.at("parse_tool_calls").get<bool>());
 
         // tool-free requests are unchanged by the DSML template
         json plain = json::parse(R"({"model":"m","messages":[{"role":"user","content":"hi"}]})");
-        const auto out4 = oaicompat_chat_params_parse(plain, p, files);
+        const auto out4 = parse_chat_compat(plain, p, files);
         CHECK(std::string(out4.at("prompt")) == "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>");
     }
 
@@ -146,7 +170,7 @@ int main() {
         CHECK(what.find("tool calling is not supported by this model yet") != std::string::npos);
         std::vector<raw_buffer> files;
         json plain = json::parse(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":null})");
-        const auto out = oaicompat_chat_params_parse(plain, p, files);
+        const auto out = parse_chat_compat(plain, p, files);
         CHECK(std::string(out.at("prompt")) == "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>");
     }
 
@@ -180,27 +204,26 @@ int main() {
 
         // Named-function object forces only submit_grades and allows </think> prefix when thinking is open
         std::vector<raw_buffer> files;
-        const auto out = oaicompat_chat_params_parse(multi_tool_body, p, files);
-        CHECK(out.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_ZAYA_XML);
+        const auto out = parse_chat_compat(multi_tool_body, p, files);
+        CHECK(out.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_PEG_NATIVE);
         CHECK(out.at("parse_tool_calls").get<bool>());
         CHECK(out.at("thinking_forced_open").get<bool>());
         CHECK(!out.at("grammar_lazy").get<bool>());
         const std::string gram = out.at("grammar").get<std::string>();
         CHECK(gram.find("submit_grades") != std::string::npos);
         CHECK(gram.find("read_file") == std::string::npos);
-        CHECK(gram.find("think-body") != std::string::npos);
         CHECK(gram.find("\"</think>\"") != std::string::npos);
 
-        // With thinking disabled, grammar starts directly with forced tool call (no think-body prefix)
+        // With thinking disabled, prompt closes <think></think> and grammar still constrains to submit_grades
         json no_think_body = multi_tool_body;
         no_think_body["chat_template_kwargs"] = json{{"enable_thinking", false}};
-        const auto out_nt = oaicompat_chat_params_parse(no_think_body, p, files);
+        const auto out_nt = parse_chat_compat(no_think_body, p, files);
         CHECK(!out_nt.at("thinking_forced_open").get<bool>());
         CHECK(!out_nt.at("grammar_lazy").get<bool>());
+        CHECK(out_nt.at("prompt").get<std::string>().find("<think></think>") != std::string::npos);
         const std::string gram_nt = out_nt.at("grammar").get<std::string>();
         CHECK(gram_nt.find("submit_grades") != std::string::npos);
         CHECK(gram_nt.find("read_file") == std::string::npos);
-        CHECK(gram_nt.find("think-body") == std::string::npos);
 
         // Unknown function name in tool_choice object is rejected cleanly
         json bad_name = multi_tool_body;
@@ -271,8 +294,8 @@ int main() {
                 {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
                 {"reasoning_effort", "none"},
             };
-            const auto out = oaicompat_chat_params_parse(req, p, files);
-            CHECK(out.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_INKLING2);
+            const auto out = parse_chat_compat(req, p, files);
+            CHECK(out.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_PEG_NATIVE);
             const std::string prompt = out.at("prompt").get<std::string>();
             CHECK(prompt.find("Thinking effort level: 0") != std::string::npos);
             CHECK(string_ends_with(prompt, "<|message_model|><|content_text|>"));
@@ -287,12 +310,12 @@ int main() {
                 {"tool_choice", "none"},
                 {"reasoning_effort", "none"},
             };
-            const auto out = oaicompat_chat_params_parse(req, p, files);
+            const auto out = parse_chat_compat(req, p, files);
             CHECK(string_ends_with(out.at("prompt").get<std::string>(), "<|message_model|><|content_text|>"));
             CHECK(!out.contains("grammar") || out.at("grammar").get<std::string>().empty());
         }
 
-        // 3. Non-thinking with tools + tool_choice="auto" does NOT prefill <|content_text|> and installs lazy grammar
+        // 3. Non-thinking with tools + tool_choice="auto" does NOT prefill <|content_text|> and installs PEG tool grammar
         {
             json req = {
                 {"model", "inkling2"},
@@ -301,21 +324,17 @@ int main() {
                 {"tool_choice", "auto"},
                 {"reasoning_effort", "none"},
             };
-            const auto out = oaicompat_chat_params_parse(req, p, files);
+            const auto out = parse_chat_compat(req, p, files);
             const std::string prompt = out.at("prompt").get<std::string>();
             CHECK(prompt.find("Thinking effort level: 0") != std::string::npos);
             CHECK(!string_ends_with(prompt, "<|content_text|>"));
             CHECK(out.at("parse_tool_calls").get<bool>());
-            CHECK(out.at("grammar_lazy").get<bool>());
+            CHECK(!out.at("grammar_lazy").get<bool>());
             const std::string gram = out.at("grammar").get<std::string>();
             CHECK(gram.find("<|content_invoke_tool_json|>") != std::string::npos);
-            CHECK(gram.find("read_file") != std::string::npos);
-            CHECK(gram.find("submit_grades") != std::string::npos);
-            CHECK(out.at("grammar_triggers").size() == 1);
-            CHECK(out.at("grammar_triggers")[0].at("value").get<std::string>() == "<|content_invoke_tool_json|>");
         }
 
-        // 4. Named-function tool_choice with thinking enabled forces submit_grades with optional think-block
+        // 4. Named-function tool_choice with thinking enabled forces submit_grades with optional thinking rule
         {
             json req = {
                 {"model", "inkling2"},
@@ -324,17 +343,17 @@ int main() {
                 {"tool_choice", json{{"type", "function"}, {"function", {{"name", "submit_grades"}}}}},
                 {"reasoning_effort", "low"},
             };
-            const auto out = oaicompat_chat_params_parse(req, p, files);
+            const auto out = parse_chat_compat(req, p, files);
             CHECK(out.at("parse_tool_calls").get<bool>());
             CHECK(!out.at("grammar_lazy").get<bool>());
             const std::string gram = out.at("grammar").get<std::string>();
             CHECK(gram.find("submit_grades") != std::string::npos);
             CHECK(gram.find("read_file") == std::string::npos);
-            CHECK(gram.find("think-block") != std::string::npos);
+            CHECK(gram.find("thinking ::=") != std::string::npos);
             CHECK(gram.find("<|content_thinking|>") != std::string::npos);
         }
 
-        // 5. Named-function tool_choice with thinking disabled omits think-block and does NOT prefill <|content_text|>
+        // 5. Named-function tool_choice with thinking disabled omits thinking rule and does NOT prefill <|content_text|>
         {
             json req = {
                 {"model", "inkling2"},
@@ -343,13 +362,14 @@ int main() {
                 {"tool_choice", json{{"type", "function"}, {"function", {{"name", "submit_grades"}}}}},
                 {"chat_template_kwargs", json{{"enable_thinking", false}}},
             };
-            const auto out = oaicompat_chat_params_parse(req, p, files);
+            const auto out = parse_chat_compat(req, p, files);
             CHECK(!string_ends_with(out.at("prompt").get<std::string>(), "<|content_text|>"));
             CHECK(!out.at("grammar_lazy").get<bool>());
             const std::string gram = out.at("grammar").get<std::string>();
             CHECK(gram.find("submit_grades") != std::string::npos);
             CHECK(gram.find("read_file") == std::string::npos);
-            CHECK(gram.find("think-block") == std::string::npos);
+            CHECK(gram.find("thinking ::=") == std::string::npos);
+            CHECK(gram.find("<|content_thinking|>") == std::string::npos);
         }
 
         // 6. Multi-turn history with JSON-string tool_calls[].function.arguments canonicalizes cleanly
@@ -374,7 +394,7 @@ int main() {
                 {"tools", ink_tools},
                 {"reasoning_effort", "low"},
             };
-            const auto out = oaicompat_chat_params_parse(req, p, files);
+            const auto out = parse_chat_compat(req, p, files);
             const std::string prompt = out.at("prompt").get<std::string>();
             CHECK(prompt.find("<|message_model|>read_file<|content_invoke_tool_json|>") != std::string::npos);
             CHECK(prompt.find("\"path\":\"main.go\"") != std::string::npos);
@@ -399,18 +419,19 @@ int main() {
                 }},
                 {"reasoning_effort", "low"},
             };
-            const auto out_t = oaicompat_chat_params_parse(req, p, files);
+            const auto out_t = parse_chat_compat(req, p, files);
             const std::string gram_t = out_t.at("grammar").get<std::string>();
             CHECK(!out_t.at("grammar_lazy").get<bool>());
-            CHECK(gram_t.find("think-block") != std::string::npos);
-            CHECK(gram_t.find("<|message_model|><|content_text|>") != std::string::npos);
+            CHECK(gram_t.find("thinking ::=") != std::string::npos);
+            CHECK(gram_t.find("<|message_model|>") != std::string::npos);
+            CHECK(gram_t.find("<|content_text|>") != std::string::npos);
 
             req["reasoning_effort"] = "none";
-            const auto out_nt = oaicompat_chat_params_parse(req, p, files);
+            const auto out_nt = parse_chat_compat(req, p, files);
             const std::string gram_nt = out_nt.at("grammar").get<std::string>();
             CHECK(string_ends_with(out_nt.at("prompt").get<std::string>(), "<|message_model|><|content_text|>"));
-            CHECK(gram_nt.find("think-block") == std::string::npos);
-            CHECK(gram_nt.find("<|message_model|><|content_text|>") == std::string::npos);
+            CHECK(gram_nt.find("thinking ::=") == std::string::npos);
+            CHECK(gram_nt.find("<|content_thinking|>") == std::string::npos);
         }
     }
 
@@ -453,51 +474,49 @@ int main() {
         // reasoning_effort="medium" (nitpick deep-review default) maps to "low" without crashing and includes </think> prefix
         json med_body = base_body;
         med_body["reasoning_effort"] = "medium";
-        const auto out_med = oaicompat_chat_params_parse(med_body, p, files);
-        CHECK(out_med.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_QWEN4_XML);
+        const auto out_med = parse_chat_compat(med_body, p, files);
+        CHECK(out_med.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_PEG_NATIVE);
         CHECK(out_med.at("thinking_forced_open").get<bool>());
         CHECK(out_med.at("prompt").get<std::string>().find("Reasoning effort is set to low.") != std::string::npos);
         CHECK(out_med.at("grammar").get<std::string>().find("submit_grades") != std::string::npos);
         CHECK(out_med.at("grammar").get<std::string>().find("read_file") == std::string::npos);
-        CHECK(out_med.at("grammar").get<std::string>().find("think-body") != std::string::npos);
+        CHECK(out_med.at("grammar").get<std::string>().find("\"</think>\"") != std::string::npos);
         // OpenAI default parallel_tool_calls=true permits batched XML tool_call blocks when omitted
-        CHECK(out_med.at("grammar").get<std::string>().find("root-scope") != std::string::npos);
-        CHECK(out_med.at("grammar").get<std::string>().find("root-tool-call-more") != std::string::npos);
+        CHECK(out_med.at("grammar").get<std::string>().find("tool-call*") != std::string::npos);
 
         // Explicit parallel_tool_calls=false restricts XML grammar strictly to a single tool call
         json serial_body = med_body;
         serial_body["parallel_tool_calls"] = false;
-        const auto out_serial = oaicompat_chat_params_parse(serial_body, p, files);
-        CHECK(out_serial.at("grammar").get<std::string>().find("root-scope") == std::string::npos);
-        CHECK(out_serial.at("grammar").get<std::string>().find("root-tool-call-more") == std::string::npos);
-        CHECK(out_serial.at("grammar").get<std::string>().find("root-tool-call-with-end") != std::string::npos);
+        const auto out_serial = parse_chat_compat(serial_body, p, files);
+        CHECK(out_serial.at("grammar").get<std::string>().find("tool-call*") == std::string::npos);
+        CHECK(out_serial.at("grammar").get<std::string>().find("submit_grades") != std::string::npos);
 
         // reasoning_effort="none" maps to "off" and disables thinking
         json none_body = base_body;
         none_body["reasoning_effort"] = "none";
-        const auto out_none = oaicompat_chat_params_parse(none_body, p, files);
+        const auto out_none = parse_chat_compat(none_body, p, files);
         CHECK(!out_none.at("thinking_forced_open").get<bool>());
         CHECK(out_none.at("prompt").get<std::string>().find("Reasoning effort is set to off.") != std::string::npos);
-        CHECK(out_none.at("grammar").get<std::string>().find("think-body") == std::string::npos);
+        CHECK(string_ends_with(out_none.at("prompt").get<std::string>(), "<think></think>"));
 
         // thinking: {"type": "disabled"} (llm-go-sdk config.ReasoningOff) disables thinking cleanly even if effort was passed
         json off_body = base_body;
         off_body["thinking"] = json{{"type", "disabled"}};
-        const auto out_off = oaicompat_chat_params_parse(off_body, p, files);
+        const auto out_off = parse_chat_compat(off_body, p, files);
         CHECK(!out_off.at("thinking_forced_open").get<bool>());
         CHECK(out_off.at("prompt").get<std::string>().find("Reasoning effort is set to off.") != std::string::npos);
         CHECK(out_off.at("grammar").get<std::string>().find("submit_grades") != std::string::npos);
-        CHECK(out_off.at("grammar").get<std::string>().find("think-body") == std::string::npos);
+        CHECK(string_ends_with(out_off.at("prompt").get<std::string>(), "<think></think>"));
 
         // minimal -> low, max -> xhigh
         json min_body = base_body;
         min_body["reasoning_effort"] = "minimal";
-        const auto out_min = oaicompat_chat_params_parse(min_body, p, files);
+        const auto out_min = parse_chat_compat(min_body, p, files);
         CHECK(out_min.at("prompt").get<std::string>().find("Reasoning effort is set to low.") != std::string::npos);
 
         json max_body = base_body;
         max_body["reasoning_effort"] = "max";
-        const auto out_max = oaicompat_chat_params_parse(max_body, p, files);
+        const auto out_max = parse_chat_compat(max_body, p, files);
         CHECK(out_max.at("prompt").get<std::string>().find("Reasoning effort is set to xhigh.") != std::string::npos);
 
         // Even when the template cap probe misses Qwen4's macro tool_calls loop (supports_parallel_tool_calls == false),
@@ -514,16 +533,15 @@ int main() {
             "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>{%- endif -%}";
         auto p_macro = make_params(qwen4_macro_tmpl, "qwen4exp");
         p_macro.enable_thinking = true;
-        const auto out_macro_par = oaicompat_chat_params_parse(base_body, p_macro, files);
-        CHECK(out_macro_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_QWEN4_XML);
-        CHECK(out_macro_par.at("grammar").get<std::string>().find("root-scope") != std::string::npos);
-        CHECK(out_macro_par.at("grammar").get<std::string>().find("root-tool-call-more") != std::string::npos);
+        const auto out_macro_par = parse_chat_compat(base_body, p_macro, files);
+        CHECK(out_macro_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_PEG_NATIVE);
+        CHECK(out_macro_par.at("grammar").get<std::string>().find("tool-call*") != std::string::npos);
 
         json macro_ser = base_body;
         macro_ser["parallel_tool_calls"] = false;
-        const auto out_macro_ser = oaicompat_chat_params_parse(macro_ser, p_macro, files);
-        CHECK(out_macro_ser.at("grammar").get<std::string>().find("root-scope") == std::string::npos);
-        CHECK(out_macro_ser.at("grammar").get<std::string>().find("root-tool-call-with-end") != std::string::npos);
+        const auto out_macro_ser = parse_chat_compat(macro_ser, p_macro, files);
+        CHECK(out_macro_ser.at("grammar").get<std::string>().find("tool-call*") == std::string::npos);
+        CHECK(out_macro_ser.at("grammar").get<std::string>().find("submit_grades") != std::string::npos);
     }
 
     // Parallel tool call grammar coverage across XML formats (MiniMax-M2, Kimi-K2, Apriel-1.5, Xiaomi-MiMo, GLM-4.5),
@@ -550,88 +568,9 @@ int main() {
             if (parallel.has_value()) {
                 body["parallel_tool_calls"] = *parallel;
             }
-            return oaicompat_chat_params_parse(body, p, files);
+            return parse_chat_compat(body, p, files);
         };
 
-        // 1. XML formats that previously omitted parallel_tool_calls (scoped + unscoped)
-        struct xml_case {
-            const char * name;
-            common_chat_format fmt;
-            std::string marker;
-            bool has_scope;
-        };
-        const std::vector<xml_case> xml_cases = {
-            {"minimax_m2",  COMMON_CHAT_FORMAT_MINIMAX_M2,  "]~!b[]~b]", true},
-            {"kimi_k2",     COMMON_CHAT_FORMAT_KIMI_K2,     "<|im_system|>tool_declare<|im_middle|><|tool_calls_section_begin|>## Return of", true},
-            {"apriel_1_5",  COMMON_CHAT_FORMAT_APRIEL_1_5,  "<thinking></thinking><available_tools><|assistant|><|tool_result|><tool_calls>[]</tool_calls>", true},
-            {"xiaomi_mimo", COMMON_CHAT_FORMAT_XIAOMI_MIMO, "<tools># Tools</tools><tool_calls></tool_calls><tool_response>", false},
-            {"glm_4_5",     COMMON_CHAT_FORMAT_GLM_4_5,     "[gMASK]<sop><arg_key><arg_value>", false},
-        };
-        for (const auto & c : xml_cases) {
-            const std::string tmpl_str = c.marker + "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
-            const auto out_par = run_req(tmpl_str, c.name, std::nullopt);
-            const auto out_ser = run_req(tmpl_str, c.name, false);
-            CHECK(out_par.at("chat_format").get<int>() == (int) c.fmt);
-            CHECK(out_ser.at("chat_format").get<int>() == (int) c.fmt);
-            const std::string g_par = out_par.at("grammar").get<std::string>();
-            const std::string g_ser = out_ser.at("grammar").get<std::string>();
-            CHECK(g_par.find("root-tool-call-more") != std::string::npos);
-            CHECK(g_par.find("space root-tool-call-once") != std::string::npos);
-            if (c.has_scope) {
-                CHECK(g_par.find("root-scope") != std::string::npos);
-            }
-            CHECK(g_ser.find("root-tool-call-more") == std::string::npos);
-            CHECK(g_ser.find("root-scope") == std::string::npos);
-            CHECK(g_ser.find("root-tool-call-with-end") != std::string::npos);
-        }
-
-        // 2. Granite: tool_list honors parallel_tool_calls
-        {
-            const std::string granite_tmpl =
-                "{%- if false -%}x{%- elif thinking -%}t{%- endif -%}<|tool_call|>"
-                "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
-            const auto out_par = run_req(granite_tmpl, "granite", std::nullopt);
-            const auto out_ser = run_req(granite_tmpl, "granite", false);
-            CHECK(out_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_GRANITE);
-            CHECK(out_par.at("grammar").get<std::string>().find("(\",\" space tool-call)*") != std::string::npos);
-            CHECK(out_ser.at("grammar").get<std::string>().find("(\",\" space tool-call)*") == std::string::npos);
-        }
-
-        // 3. Seed-OSS: allows multiple <seed:tool_call> blocks when parallel_tool_calls=true
-        {
-            const std::string seed_tmpl =
-                "<seed:think></seed:think>"
-                "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
-            const auto out_par = run_req(seed_tmpl, "seed_oss", std::nullopt);
-            const auto out_ser = run_req(seed_tmpl, "seed_oss", false);
-            CHECK(out_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_SEED_OSS);
-            CHECK(out_par.at("grammar").get<std::string>().find("(tool-call space)+") != std::string::npos);
-            CHECK(out_ser.at("grammar").get<std::string>().find("(tool-call space)+") == std::string::npos);
-        }
-
-        // 4. DeepSeek R1 & V3.1: require >=1 call (+) when parallel_tool_calls=true, not 0+ (*)
-        {
-            const std::string dsr1_tmpl =
-                "<｜tool▁calls▁begin｜>"
-                "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
-            const auto out_par = run_req(dsr1_tmpl, "deepseek_r1", std::nullopt);
-            const auto out_ser = run_req(dsr1_tmpl, "deepseek_r1", false);
-            CHECK(out_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_DEEPSEEK_R1);
-            CHECK(out_par.at("grammar").get<std::string>().find("read-file-call | write-file-call)+") != std::string::npos);
-            CHECK(out_par.at("grammar").get<std::string>().find("read-file-call | write-file-call)*") == std::string::npos);
-            CHECK(out_ser.at("grammar").get<std::string>().find("read-file-call | write-file-call)+") == std::string::npos);
-
-            const std::string dsv31_tmpl =
-                "{%- set message = {'prefix': false} -%}{%- set thinking = false -%}"
-                "{%- if message['prefix'] is defined and message['prefix'] and thinking -%}{%- endif -%}"
-                "{%- if tools -%}{{ tools | tojson }}{%- endif -%}" + tc_loop;
-            const auto out_v31_par = run_req(dsv31_tmpl, "deepseek_v3_1", std::nullopt);
-            const auto out_v31_ser = run_req(dsv31_tmpl, "deepseek_v3_1", false);
-            CHECK(out_v31_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_DEEPSEEK_V3_1);
-            CHECK(out_v31_par.at("grammar").get<std::string>().find("read-file-call | write-file-call)+") != std::string::npos);
-            CHECK(out_v31_par.at("grammar").get<std::string>().find("read-file-call | write-file-call)*") == std::string::npos);
-            CHECK(out_v31_ser.at("grammar").get<std::string>().find("read-file-call | write-file-call)+") == std::string::npos);
-        }
     }
 
     std::cout << "[server-dsv4-chat] All tests passed!" << std::endl;

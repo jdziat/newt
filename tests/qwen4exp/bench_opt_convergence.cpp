@@ -117,7 +117,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_log_set(quiet_log, nullptr);
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0; mp.use_mmap = use_mmap != 0;
+    mp.n_gpu_layers = 0; mp.load_mode = use_mmap != 0 ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(model_path.c_str(), mp);
     CHECK(m != nullptr);
     V = std::min<int>(V, (int) m->vocab.n_tokens());

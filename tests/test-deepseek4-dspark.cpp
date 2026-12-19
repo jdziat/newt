@@ -91,7 +91,7 @@ static double rel_diff(const std::vector<float> & a, const std::vector<float> & 
 static llama_model * load(const std::string & path) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     CHECK(m != nullptr);
     return m;
@@ -108,10 +108,10 @@ struct layer_states {
 static void zero_tensor(ggml_tensor * t) { std::vector<float> z(ggml_nelements(t), 0.0f); ggml_backend_tensor_set(t, z.data(), 0, z.size() * 4); }
 static void states_init(layer_states & S, const llama_model & m, ggml_backend_t cpu, int64_t n_ctx) {
     const auto & hp = m.hparams;
-    ggml_init_params rp = { ggml_tensor_overhead() * 16 * hp.n_layer, nullptr, true };
+    ggml_init_params rp = { ggml_tensor_overhead() * 16 * hp.n_layer(), nullptr, true };
     S.ctx = ggml_init(rp);
-    S.st.assign(hp.n_layer, dsv4_attn_state());
-    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+    S.st.assign(hp.n_layer(), dsv4_attn_state());
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
         auto & st = S.st[il];
         const int64_t hd = m.layers[il].dsv4.wkv->ne[1];
         const int64_t r = hp.compress_ratio(il);
@@ -191,8 +191,8 @@ static std::vector<float> run_main_hidden(llama_model & m, ggml_backend_t cpu, c
     ggml_tensor * tok = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, T);
     ggml_set_input(tok);
     std::vector<dsv4_attn_state> st = S.st;
-    std::vector<ubatch_host> ub(hp.n_layer);
-    for (uint32_t il = 0; il < hp.n_layer; ++il) make_inputs(ctx0, st[il], hp.dsv4_window, hp.compress_ratio(il), n_ctx, 0, T, ub[il]);
+    std::vector<ubatch_host> ub(hp.n_layer());
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) make_inputs(ctx0, st[il], hp.dsv4_window, hp.compress_ratio(il), n_ctx, 0, T, ub[il]);
     dsv4_graph_ctx g{ m, ctx0, gf };
     g.fuse = 0;
     g.act_sim = act_sim;
@@ -206,7 +206,7 @@ static std::vector<float> run_main_hidden(llama_model & m, ggml_backend_t cpu, c
     ggml_gallocr_t galloc = new_galloc(cpu);
     CHECK(ggml_gallocr_alloc_graph(galloc, gf));
     ggml_backend_tensor_set(tok, tokens.data(), 0, (size_t) T * 4);
-    for (uint32_t il = 0; il < hp.n_layer; ++il) upload_inputs(st[il], ub[il]);
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) upload_inputs(st[il], ub[il]);
     CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS);
     CHECK(mh->ne[0] == (int64_t) hp.dsv4_dspark_n_target * hp.n_embd && mh->ne[1] == T);
     std::vector<float> v(ggml_nelements(mh));

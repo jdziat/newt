@@ -420,7 +420,7 @@ common_prompt_enhancer_result common_prompt_enhance(struct common_prompt_enhance
         usr.content = user_msg(attempt);
         tin.messages = { sys, usr };
         try {
-            out = common_chat_templates_apply(pe->tmpls.get(), tin).prompt;
+            out = common_chat_templates_apply(pe->tmpls.get(), tin).prompt.str();
         } catch (const std::exception & e) {
             LOG_WRN("%s: chat template failed (%s); falling back to the raw prompt\n", __func__, e.what());
             return false;

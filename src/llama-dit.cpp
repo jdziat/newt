@@ -2110,7 +2110,7 @@ static struct ggml_tensor * dit_linear(
     x = dit_mm(ctx, lora_owner, weight, x);
     if (scale != 1.0f) {
         // Force F32 accumulation for Vulkan/CUDA backends when precision scaling is active
-        ggml_mul_mat_set_prec(x, GGML_PREC_F32);
+        ggml_prec_set_acc(x, GGML_PREC_F32);
         x = ggml_scale(ctx, x, 1.0f / scale);
     }
     if (bias) {
@@ -3516,7 +3516,7 @@ static struct ggml_tensor * dit_build_attention(
         // Fused flash attention
         // Output: [head_dim, num_heads, seq, batch] (contiguous)
         x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+        ggml_prec_set_acc(x, GGML_PREC_F32);
         x = ggml_reshape_3d(ctx, x, hidden, seq, batch);
     } else {
         // Manual attention: scale Q, QK^T, softmax, AV
@@ -3648,7 +3648,7 @@ static struct ggml_tensor * dit_build_cross_attention(
     if (use_flash_attn) {
         // Flash attention handles cross-attention (seq_q != seq_k) natively
         attn_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(attn_out, GGML_PREC_F32);
+        ggml_prec_set_acc(attn_out, GGML_PREC_F32);
         attn_out = ggml_reshape_3d(ctx, attn_out, q_hidden, seq_x, batch);
     } else {
         // Manual attention: scale Q, QK^T, softmax, AV
@@ -3819,7 +3819,7 @@ static struct ggml_tensor * dit_build_cross_attn_block(
 
         if (use_flash_attn) {
             x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+            ggml_prec_set_acc(x, GGML_PREC_F32);
             x = ggml_reshape_3d(ctx, x, hidden_size, seq_len, batch);
         } else {
             q = ggml_cont(ctx, q);  // permuted tensor must be contiguous for ggml_scale
@@ -3984,7 +3984,7 @@ static struct ggml_tensor * dit_build_wan_block(
 
         if (use_flash_attn) {
             x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+            ggml_prec_set_acc(x, GGML_PREC_F32);
             x = ggml_reshape_3d(ctx, x, hidden_size, seq_len, batch);
         } else {
             q = ggml_cont(ctx, q);  // permuted tensor must be contiguous for ggml_scale
@@ -4138,7 +4138,7 @@ static struct ggml_tensor * dit_build_pixart_block(
 
         if (use_flash_attn) {
             x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+            ggml_prec_set_acc(x, GGML_PREC_F32);
             x = ggml_reshape_3d(ctx, x, hidden_size, seq_len, batch);
         } else {
             q = ggml_cont(ctx, q);
@@ -4324,7 +4324,7 @@ static struct ggml_tensor * dit_build_opensora_block(
         struct ggml_tensor * attn_out;
         if (use_flash_attn) {
             attn_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(attn_out, GGML_PREC_F32);
+            ggml_prec_set_acc(attn_out, GGML_PREC_F32);
             attn_out = ggml_reshape_3d(ctx, attn_out, hidden_size, seq_s, batch_s);
         } else {
             q = ggml_cont(ctx, q);
@@ -4391,7 +4391,7 @@ static struct ggml_tensor * dit_build_opensora_block(
         struct ggml_tensor * cross_out;
         if (use_flash_attn) {
             cross_out = ggml_flash_attn_ext(ctx, cq, ck, cv, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(cross_out, GGML_PREC_F32);
+            ggml_prec_set_acc(cross_out, GGML_PREC_F32);
             cross_out = ggml_reshape_3d(ctx, cross_out, hidden_size, seq_x, batch);
         } else {
             cq = ggml_cont(ctx, cq);
@@ -4467,7 +4467,7 @@ static struct ggml_tensor * dit_build_opensora_block(
         struct ggml_tensor * temp_out;
         if (use_flash_attn) {
             temp_out = ggml_flash_attn_ext(ctx, tq, tk, tv, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(temp_out, GGML_PREC_F32);
+            ggml_prec_set_acc(temp_out, GGML_PREC_F32);
             temp_out = ggml_reshape_3d(ctx, temp_out, hidden_size, seq_t, batch_t);
         } else {
             tq = ggml_cont(ctx, tq);
@@ -4622,7 +4622,7 @@ static struct ggml_tensor * dit_build_ltx_video_block(
 
         if (use_flash_attn) {
             x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+            ggml_prec_set_acc(x, GGML_PREC_F32);
             x = ggml_reshape_3d(ctx, x, hidden_size, seq_len, batch);
         } else {
             q = ggml_cont(ctx, q);
@@ -4762,7 +4762,7 @@ static struct ggml_tensor * dit_build_latte_temporal_block(
 
         if (use_flash_attn) {
             x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+            ggml_prec_set_acc(x, GGML_PREC_F32);
             x = ggml_reshape_3d(ctx, x, hidden_size, seq_len, batch);
         } else {
             q = ggml_cont(ctx, q);
@@ -4930,7 +4930,7 @@ static struct ggml_tensor * dit_build_hunyuan_dit_block(
 
         if (use_flash_attn) {
             x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+            ggml_prec_set_acc(x, GGML_PREC_F32);
             x = ggml_reshape_3d(ctx, x, hidden_size, seq_len, batch);
         } else {
             q = ggml_cont(ctx, q);
@@ -5006,7 +5006,7 @@ static struct ggml_tensor * dit_build_hunyuan_dit_block(
         struct ggml_tensor * cross_out;
         if (use_flash_attn) {
             cross_out = ggml_flash_attn_ext(ctx, cq, ck, cv, nullptr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(cross_out, GGML_PREC_F32);
+            ggml_prec_set_acc(cross_out, GGML_PREC_F32);
             cross_out = ggml_reshape_3d(ctx, cross_out, hidden_size, seq_len, batch);
         } else {
             cq = ggml_cont(ctx, cq);
@@ -5196,9 +5196,9 @@ static void dit_build_qwen_joint_attention(
         // Flash attention: fused QK^T + softmax + AV
         // q/k/v: [head_dim, seq, num_heads, batch], V is NOT transposed
         img_out = ggml_flash_attn_ext(ctx, img_q, all_k, all_v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(img_out, GGML_PREC_F32);
+        ggml_prec_set_acc(img_out, GGML_PREC_F32);
         txt_out = ggml_flash_attn_ext(ctx, txt_q, all_k, all_v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(txt_out, GGML_PREC_F32);
+        ggml_prec_set_acc(txt_out, GGML_PREC_F32);
 
         // Flash attn output: [head_dim, num_heads, seq, batch] (already contiguous)
         auto reshape_fa_output = [&](struct ggml_tensor * t, int64_t seq) {
@@ -5719,7 +5719,7 @@ static struct ggml_tensor * dit_build_z_image_block(
         // flash_attn_ext handles non-contiguous (permuted) inputs natively
         // Output: [head_dim, num_heads, seq_len, batch] (contiguous)
         x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+        ggml_prec_set_acc(x, GGML_PREC_F32);
         x = ggml_reshape_2d(ctx, x, hidden_size, seq_len);
     } else {
         q = ggml_cont(ctx, q);  // permuted tensor must be contiguous for ggml_scale
@@ -5862,7 +5862,7 @@ static struct ggml_tensor * dit_build_qwen21_block(
         // kernel accepts as an F16 matrix (the manual path materializes the
         // full O(seq^2) score tensor and is the Qwen 2.1 bottleneck).
         x = ggml_flash_attn_ext(ctx, q, k, v, fa_mask, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+        ggml_prec_set_acc(x, GGML_PREC_F32);
         x = ggml_reshape_2d(ctx, x, hidden, seq);
     } else {
         q = ggml_cont(ctx, q); k = ggml_cont(ctx, k);
@@ -6042,7 +6042,7 @@ struct ggml_tensor * dit_build_krea2_block(
     // (it wants a materialised, padded [kv, q] mask instead).
     if (use_flash_attn && !attn_bias) {
         x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+        ggml_prec_set_acc(x, GGML_PREC_F32);
         x = ggml_reshape_2d(ctx, x, num_heads * head_dim, seq_len * batch);
     } else {
         q = ggml_cont(ctx, q);
@@ -6558,7 +6558,7 @@ static struct ggml_tensor * dit_build_lumina2_block(
     // Scaled dot-product attention
     if (use_flash_attn) {
         x = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(x, GGML_PREC_F32);
+        ggml_prec_set_acc(x, GGML_PREC_F32);
         x = ggml_reshape_2d(ctx, x, num_heads * head_dim, seq_len * batch);
     } else {
         q = ggml_cont(ctx, q);
@@ -6793,11 +6793,11 @@ static void dit_build_mochi_block(
     struct ggml_tensor * attn_x, * attn_y;
     if (use_flash_attn) {
         attn_x = ggml_flash_attn_ext(ctx, q_x, k_concat, v_concat, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(attn_x, GGML_PREC_F32);
+        ggml_prec_set_acc(attn_x, GGML_PREC_F32);
         attn_x = ggml_reshape_2d(ctx, attn_x, attn_dim, seq_x * batch);
 
         attn_y = ggml_flash_attn_ext(ctx, q_y, k_concat, v_concat, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(attn_y, GGML_PREC_F32);
+        ggml_prec_set_acc(attn_y, GGML_PREC_F32);
         attn_y = ggml_reshape_2d(ctx, attn_y, attn_dim, seq_y * batch);
     } else {
         // Manual attention for visual
@@ -7268,9 +7268,9 @@ static void dit_build_double_block_joint(
 
     if (use_flash_attn) {
         img_attn_out = ggml_flash_attn_ext(ctx, img_q, all_k, all_v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(img_attn_out, GGML_PREC_F32);
+        ggml_prec_set_acc(img_attn_out, GGML_PREC_F32);
         txt_attn_out = ggml_flash_attn_ext(ctx, txt_q, all_k, all_v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(txt_attn_out, GGML_PREC_F32);
+        ggml_prec_set_acc(txt_attn_out, GGML_PREC_F32);
 
         // Flash attn output: [head_dim, num_heads, seq, batch]
         img_attn_out = ggml_reshape_3d(ctx, img_attn_out, hidden, img_seq, batch);
@@ -7622,7 +7622,7 @@ static struct ggml_tensor * dit_build_sana_block(
         struct ggml_tensor * cross_out;
         if (use_flash_attn) {
             cross_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, cross_scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(cross_out, GGML_PREC_F32);
+            ggml_prec_set_acc(cross_out, GGML_PREC_F32);
             cross_out = ggml_reshape_3d(ctx, cross_out, cross_hidden, seq_q, batch);
         } else {
             q = ggml_cont(ctx, q);
@@ -7834,7 +7834,7 @@ static struct ggml_tensor * dit_build_single_block(
     struct ggml_tensor * attn_out;
     if (use_flash_attn) {
         attn_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(attn_out, GGML_PREC_F32);
+        ggml_prec_set_acc(attn_out, GGML_PREC_F32);
         attn_out = ggml_reshape_3d(ctx, attn_out, hidden, seq, batch);
     } else {
         q = ggml_cont(ctx, q);
@@ -7974,9 +7974,9 @@ static void dit_build_auraflow_joint_block(
 
     if (use_flash_attn) {
         img_attn_out = ggml_flash_attn_ext(ctx, img_q, all_k, all_v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(img_attn_out, GGML_PREC_F32);
+        ggml_prec_set_acc(img_attn_out, GGML_PREC_F32);
         txt_attn_out = ggml_flash_attn_ext(ctx, txt_q, all_k, all_v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(txt_attn_out, GGML_PREC_F32);
+        ggml_prec_set_acc(txt_attn_out, GGML_PREC_F32);
 
         img_attn_out = ggml_reshape_3d(ctx, img_attn_out, hidden, img_seq, batch);
         txt_attn_out = ggml_reshape_3d(ctx, txt_attn_out, hidden, txt_seq, batch);
@@ -8082,7 +8082,7 @@ static struct ggml_tensor * dit_build_auraflow_single_block(
     struct ggml_tensor * attn_out;
     if (use_flash_attn) {
         attn_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(attn_out, GGML_PREC_F32);
+        ggml_prec_set_acc(attn_out, GGML_PREC_F32);
         attn_out = ggml_reshape_3d(ctx, attn_out, hidden, seq, batch);
     } else {
         q = ggml_cont(ctx, q);

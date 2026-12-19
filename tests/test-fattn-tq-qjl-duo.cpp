@@ -763,7 +763,7 @@ static void run_d256_prefill_case(
             : nullptr;
 
         ggml_tensor * O = ggml_flash_attn_ext(ctx, Q, K, V, M, scale, max_bias, logit_softcap);
-        ggml_flash_attn_ext_set_prec(O, GGML_PREC_F32);
+        ggml_prec_set_acc(O, GGML_PREC_F32);
         if (S != nullptr) {
             ggml_flash_attn_ext_add_sinks(O, S);
         }

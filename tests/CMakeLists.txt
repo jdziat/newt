@@ -1,10 +1,24 @@
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+find_package(Threads REQUIRED)
+
+
 llama_add_compile_flags()
 
+# Optional args:
+# - LINK: libraries to link against (defaults to llama-common, which also brings llama)
 function(llama_build source)
-    set(TEST_SOURCES ${source} ${ARGN})
+    set(options)
+    set(oneValueArgs)
+    set(multiValueArgs LINK)
+    cmake_parse_arguments(LLAMA_BUILD "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+    set(TEST_SOURCES ${source} ${LLAMA_BUILD_UNPARSED_ARGUMENTS})
+
+    if (NOT LLAMA_BUILD_LINK)
+        set(LLAMA_BUILD_LINK llama-common)
+    endif()
 
     if (DEFINED LLAMA_TEST_NAME)
         set(TEST_TARGET ${LLAMA_TEST_NAME})
@@ -13,10 +27,12 @@ function(llama_build source)
     endif()
 
     add_executable(${TEST_TARGET} ${TEST_SOURCES})
-    target_link_libraries(${TEST_TARGET} PRIVATE common)
+    target_compile_features(${TEST_TARGET} PRIVATE cxx_std_17)
+    target_link_libraries(${TEST_TARGET} PRIVATE ${LLAMA_BUILD_LINK})
     if (LLAMA_TESTS_INSTALL)
         install(TARGETS ${TEST_TARGET} RUNTIME)
     endif()
+
 endfunction()
 
 function(llama_test target)
@@ -83,14 +99,19 @@ endfunction()
 # - LABEL: label for the test (defaults to main)
 # - ARGS: arguments to pass to the test executable
 # - WORKING_DIRECTORY
+# - LINK: libraries to link against (defaults to llama-common, which also brings llama)
 function(llama_build_and_test source)
     include(CMakeParseArguments)
     set(options)
     set(oneValueArgs NAME LABEL WORKING_DIRECTORY)
-    set(multiValueArgs ARGS)
+    set(multiValueArgs ARGS LINK)
     cmake_parse_arguments(LLAMA_TEST "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
-    set(TEST_SOURCES ${source} ${LLAMA_TEST_UNPARSED_ARGUMENTS} get-model.cpp)
+    set(TEST_SOURCES ${source} ${LLAMA_TEST_UNPARSED_ARGUMENTS})
+
+    if (NOT LLAMA_TEST_LINK)
+        set(LLAMA_TEST_LINK llama-common)
+    endif()
 
     if (NOT DEFINED LLAMA_TEST_LABEL)
         set(LLAMA_TEST_LABEL "main")
@@ -105,10 +126,12 @@ function(llama_build_and_test source)
     endif()
 
     add_executable(${TEST_TARGET} ${TEST_SOURCES})
+    target_compile_features(${TEST_TARGET} PRIVATE cxx_std_17)
     if (LLAMA_TESTS_INSTALL)
         install(TARGETS ${TEST_TARGET} RUNTIME)
     endif()
-    target_link_libraries(${TEST_TARGET} PRIVATE common)
+    target_link_libraries(${TEST_TARGET} PRIVATE ${LLAMA_TEST_LINK})
+
 
     add_test(
         NAME ${TEST_TARGET}
@@ -122,139 +145,253 @@ endfunction()
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)
 
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-bert-bge          ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-command-r         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-command-r.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-deepseek-coder    ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-coder.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-deepseek-llm      ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-llm.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-falcon            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-falcon.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-gpt-2             ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-llama-bpe         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-llama-spm         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-mpt               ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-mpt.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-phi-3             ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-phi-3.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen2             ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-refact            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-starcoder         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-bert-bge        LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-command-r       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-command-r.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-deepseek-coder  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-coder.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-deepseek-llm    LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-llm.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-falcon          LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-falcon.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-gemma-4         LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf --check-decode)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-gpt-2           LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-llama-bpe       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-llama-spm       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-mpt             LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-mpt.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-phi-3           LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-phi-3.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen2           LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35          LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-refact          LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-starcoder       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
 
 if (NOT WIN32)
     llama_test_cmd(
         ${CMAKE_CURRENT_SOURCE_DIR}/test-tokenizers-repo.sh
         NAME test-tokenizers-ggml-vocabs
+        LABEL behavior
         WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-        ARGS https://huggingface.co/ggml-org/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
+        ARGS https://huggingface.co/ggml-org-dev/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
     )
 endif()
 
 if (LLAMA_LLGUIDANCE)
-    llama_build_and_test(test-grammar-llguidance.cpp ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+    llama_build_and_test(test-grammar-llguidance.cpp  LABEL "main behavior"  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
 endif ()
+
+# llama_context state tests: KV and recurrent state save, load, copy, rollback
+set(LLAMA_CONTEXT_TEST_SRC
+    test-llama-context.cpp
+    llama-context/cases-kv.cpp
+    llama-context/cases-rs.cpp
+    llama-context/test-case.cpp
+    llama-context/test-log.cpp
+    llama-context/test-runner.cpp
+    llama-context/test-util.cpp
+)
+llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-    llama_build_and_test(test-sampling.cpp)
+    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
+    llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
+    llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
+    llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+    target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-chat PRIVATE server-context)
+    llama_build_and_test(test-server-component.cpp  LABEL behavior)
+    target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-component PRIVATE server-context)
+    llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
     llama_build_and_test(test-dflash2.cpp)
-    llama_build_and_test(test-grammar-parser.cpp)
-    llama_build_and_test(test-grammar-integration.cpp)
-    llama_build_and_test(test-llama-grammar.cpp)
-    llama_build_and_test(test-chat.cpp)
-    # TODO: disabled on loongarch64 because the ggml-ci node lacks Python 3.8
-    if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "loongarch64")
-        llama_build_and_test(test-json-schema-to-grammar.cpp   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-        target_include_directories(test-json-schema-to-grammar PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-    endif()
+
 
     if (NOT GGML_BACKEND_DL)
         llama_build(test-quantize-stats.cpp)
     endif()
 
-    llama_build(test-gbnf-validator.cpp)
+    llama_build(test-gbnf-validator.cpp LINK llama)
 
     # build test-tokenizer-1-bpe target once and add many tests
     llama_build(test-tokenizer-1-bpe.cpp)
 
     # TODO: disabled due to slowness
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-aquila    ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-aquila.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-falcon    ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-falcon.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-gpt-2     ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-gpt-neox  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-neox.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-llama-bpe ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf --ignore-merges)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-mpt       ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-mpt.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-refact    ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-starcoder ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-aquila     LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-aquila.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-falcon     LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-falcon.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-gpt-2      LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-gpt-neox   LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-neox.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-llama-bpe  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf --ignore-merges)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-mpt        LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-mpt.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-refact     LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-starcoder  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
 
     # build test-tokenizer-1-spm target once and add many tests
     llama_build(test-tokenizer-1-spm.cpp)
 
-    llama_test(test-tokenizer-1-spm  NAME test-tokenizer-1-llama-spm ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
-    #llama_test(test-tokenizer-1-spm  NAME test-tokenizer-1-baichuan  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-baichuan.gguf)
+    llama_test(test-tokenizer-1-spm  NAME test-tokenizer-1-llama-spm  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+    #llama_test(test-tokenizer-1-spm  NAME test-tokenizer-1-baichuan  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-baichuan.gguf)
 
     # llama_build_and_test(test-double-float.cpp) # SLOW
+
 endif()
 
-llama_build_and_test(test-chat-parser.cpp)
-llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
-llama_build_and_test(test-chat-template.cpp)
-llama_build_and_test(test-chat-dsv4.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+llama_build(test-llama-archs.cpp)
+if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+    llama_build(test-fp8.cpp)
+    set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
+    file(MAKE_DIRECTORY "${FP8_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-fp8-models LABEL "main behavior backend"
+        ARGS -a llama -s 1 -o "${FP8_MODEL_DIR}")
+    set_tests_properties(test-generate-fp8-models PROPERTIES FIXTURES_SETUP fp8-models)
+    llama_test(test-fp8 NAME test-fp8-requantize LABEL "main behavior backend"
+        ARGS --models "${FP8_MODEL_DIR}")
+    set(FP8_KV_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8-kv")
+    file(MAKE_DIRECTORY "${FP8_KV_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-fp8-kv-models LABEL "main behavior backend"
+        ARGS -a "^(llama|gemma3)$" -s 1 -o "${FP8_KV_MODEL_DIR}")
+    set_tests_properties(test-generate-fp8-kv-models PROPERTIES FIXTURES_SETUP fp8-kv-models)
+    llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend"
+        ARGS --models "${FP8_KV_MODEL_DIR}" --kv)
+    set_tests_properties(test-fp8-requantize PROPERTIES FIXTURES_REQUIRED fp8-models)
+    set_tests_properties(test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-kv-models)
+endif()
+
+set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
+file(MAKE_DIRECTORY "${MODEL_DIR}")
+
+llama_test(
+    test-llama-archs
+    NAME test-generate-models
+    LABEL "main behavior backend"
+    ARGS -o "${MODEL_DIR}"
+)
+set_tests_properties(test-generate-models PROPERTIES
+    FIXTURES_SETUP generate-models
+)
+
+# Target model for test-speculative-rejection-sampling
+set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
+file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
+llama_test(
+    test-llama-archs
+    NAME test-generate-speculative-target
+    LABEL main
+    ARGS -a llama -s 999 -o "${SPEC_TARGET_DIR}"
+)
+set_tests_properties(
+    test-generate-speculative-target
+    PROPERTIES FIXTURES_SETUP speculative-model
+)
+
+# To avoid recreating the model use the fixture exclude any option:
+# -FA "^speculative-model$"
+llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+
+# Test context state handling across all architectures, using the generated dummy models
+llama_test(
+    test-llama-context
+    LABEL "main behavior backend"
+    ARGS --models "${MODEL_DIR}"
+)
+# abort on graph reallocations that the initial reserve should have covered
+set_tests_properties(test-llama-context PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
+)
+
+llama_build(test-fusion.cpp)
+
+llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
+llama_build_and_test(test-jinja.cpp  LABEL behavior)
+llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
+llama_test_cmd(python3
+    NAME test-conversion-fp8
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
+)
+llama_test_cmd(python3
+    NAME test-kv-cache-scales
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
+)
+llama_build_and_test(test-json-schema.cpp  LABEL behavior)
+llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+llama_build_and_test(test-chat-template.cpp  LABEL behavior)
+# debug tool for chat template differential analysis (not registered as a test, run it manually)
+llama_build(test-chat-analysis.cpp)
+llama_build_and_test(test-log.cpp  LABEL behavior)
 if (LLAMA_BUILD_SERVER)
-    # the server's request path (tools/server/server-common.cpp) for DeepSeek V4 tool calls
     llama_build_and_test(test-server-dsv4-chat.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_link_libraries(test-server-dsv4-chat PRIVATE server-context)
     target_include_directories(test-server-dsv4-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
     llama_build_and_test(test-server-reasoning-penalty.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_link_libraries(test-server-reasoning-penalty PRIVATE server-context)
     target_include_directories(test-server-reasoning-penalty PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
-    # the video content part of /v1/chat/completions (frames + fps) and its envelope (W8d)
     llama_build_and_test(test-server-video-input.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_link_libraries(test-server-video-input PRIVATE server-context)
     target_include_directories(test-server-video-input PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
 endif()
-llama_build_and_test(test-jinja.cpp)
-# Qwen4 chat template: the repo jinja engine against python jinja2 goldens (see the file header); needs the repo root as cwd for the fixtures
 llama_build_and_test(test-qwen4-chat-template.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-# Qwen4 tool calls: common_chat_parse (QWEN4_XML, schema-typed arguments, whole and streamed) against the reference parser goldens (tests/fixtures/qwen4-toolcall)
-llama_build_and_test(test-qwen4-toolcall.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
-llama_build_and_test(test-json-partial.cpp)
-llama_build_and_test(test-log.cpp)
+
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp
     peg-parser/test-basic.cpp
     peg-parser/test-gbnf-generation.cpp
     peg-parser/test-json-parser.cpp
-    peg-parser/test-json-serialization.cpp
+    peg-parser/test-python-dict-parser.cpp
     peg-parser/test-unicode.cpp
     peg-parser/tests.h
+    LABEL behavior
 )
-llama_build_and_test(test-regex-partial.cpp)
 
 if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
-    set(MODEL_NAME "tinyllamas/stories15M-q4_0.gguf")
+    set(MODEL_NAME "stories15M-q4_0.gguf")
     set(MODEL_HASH "SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739")
 else()
-    set(MODEL_NAME "tinyllamas/stories15M-be.Q4_0.gguf")
+    set(MODEL_NAME "stories15M-be.Q4_0.gguf")
     set(MODEL_HASH "SHA256=9aec857937849d976f30397e97eb1cabb53eb9dcb1ce4611ba8247fb5f44c65d")
 endif()
 set(MODEL_DEST "${CMAKE_BINARY_DIR}/${MODEL_NAME}")
 
 add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
+    -DREPO=ggml-org-dev/stories15M
     -DDEST=${MODEL_DEST}
     -DNAME=${MODEL_NAME}
     -DHASH=${MODEL_HASH}
-    -P ${CMAKE_SOURCE_DIR}/cmake/download-models.cmake
+    -P ${PROJECT_SOURCE_DIR}/cmake/download-models.cmake
 )
 set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download-model)
 
-llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
+# the context state cases against a real model, the sweep above uses the generated dummy ones
+llama_test(test-llama-context  NAME test-llama-context-model  LABEL "model behavior backend"  ARGS -m "${MODEL_DEST}")
+set_tests_properties(test-llama-context-model PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
-llama_build_and_test(test-arg-parser.cpp)
-# tensor parallelism flags and server restrictions (Task 3)
+llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
+llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
+# the test serves its repos from an httplib server, and the library links it privately
+target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 llama_build_and_test(test-tp-guards.cpp)
+
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
-  llama_build_and_test(test-opt.cpp)
+  llama_build_and_test(test-opt.cpp  LABEL "main behavior backend"  LINK ggml)
+endif()
+if (GGML_METAL AND NOT GGML_BACKEND_DL)
+    # calls the Metal backend's graph optimizer and fusion table directly
+    llama_build_and_test(test-metal-graph-optimize.cpp  LABEL "main behavior backend"  LINK ggml ggml-metal)
+    target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 # test-opt-multi-device - optimizer state (grad accumulators, AdamW m / v) on the device of each parameter (two devices; SKIP with one)
 llama_build_and_test(test-opt-step-ex.cpp)
@@ -270,7 +407,6 @@ set_property(TEST test-opt-multi-device PROPERTY SKIP_REGULAR_EXPRESSION "SKIP \
 # test-opt-fake-devices - the optimizer step of a parameter on a device other than scheduler backend 0 (two fake devices with the CUDA source-device rule; no GPU needed)
 llama_build_and_test(test-opt-fake-devices.cpp)
 target_include_directories(test-opt-fake-devices PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
-llama_build_and_test(test-gguf.cpp)
 
 # test-ep-a2a - expert parallel primitives: the partition and ep_all_to_all_v (N = 2, 3, 4 loopback ranks) bit-exact vs the single-process permutation
 add_executable(test-ep-a2a test-ep-a2a.cpp)
@@ -433,14 +569,14 @@ set_property(TEST test-tp-shard-groupenv PROPERTY LABELS main)
 set_property(TEST test-tp-shard-groupenv PROPERTY ENVIRONMENT "LLAMA_TP_GROUP_SHARES=3,2,3")
 
 # test-glm-dsa-arch - glm-dsa arch registration (compiles the arch table directly, no model needed)
-add_executable(test-glm-dsa-arch test-glm-dsa-arch.cpp ${PROJECT_SOURCE_DIR}/src/llama-arch.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp)
+add_executable(test-glm-dsa-arch test-glm-dsa-arch.cpp ${PROJECT_SOURCE_DIR}/src/llama-arch.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp)
 target_include_directories(test-glm-dsa-arch PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test-glm-dsa-arch PRIVATE ggml)
 add_test(NAME test-glm-dsa-arch COMMAND $<TARGET_FILE:test-glm-dsa-arch>)
 set_property(TEST test-glm-dsa-arch PROPERTY LABELS main)
 
 # test-deepseek4-arch - deepseek4 arch registration (compiles the arch table directly, no model needed)
-add_executable(test-deepseek4-arch test-deepseek4-arch.cpp ${PROJECT_SOURCE_DIR}/src/llama-arch.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp)
+add_executable(test-deepseek4-arch test-deepseek4-arch.cpp ${PROJECT_SOURCE_DIR}/src/llama-arch.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp)
 target_include_directories(test-deepseek4-arch PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(test-deepseek4-arch PRIVATE DSV4_NAMES_FILE="${CMAKE_CURRENT_SOURCE_DIR}/deepseek4/gguf_names.txt")
 target_link_libraries(test-deepseek4-arch PRIVATE ggml)
@@ -489,7 +625,6 @@ target_compile_definitions(test-glm-dsa-mhc PRIVATE GLM_DSA_FIXTURE_DIR="${CMAKE
 target_link_libraries(test-glm-dsa-mhc PRIVATE llama)
 add_test(NAME test-glm-dsa-mhc COMMAND $<TARGET_FILE:test-glm-dsa-mhc>)
 set_property(TEST test-glm-dsa-mhc PROPERTY LABELS main)
-llama_build_and_test(test-backend-ops.cpp)
 llama_build_and_test(test-littlebit.cpp)
 llama_build_and_test(test-littlebit-id.cpp)
 llama_build(bench-littlebit.cpp)
@@ -540,33 +675,103 @@ llama_build_and_test(test-get-rows-3d-grad.cpp)
 llama_build_and_test(test-mul-mat-broadcast-grad.cpp)
 llama_build_and_test(test-moe-router-grad.cpp)
 
-llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
-llama_build_and_test(test-autorelease.cpp       LABEL "model")
-llama_build_and_test(test-backend-sampler.cpp   LABEL "model")
+set(LLAMA_TEST_NAME test-backend-ops)
+llama_build(test-backend-ops/main.cpp
+            test-backend-ops/common.cpp
+            test-backend-ops/gemm.cpp
+            test-backend-ops/conv.cpp
+            test-backend-ops/attention.cpp
+            test-backend-ops/recurrent.cpp
+            test-backend-ops/fusion.cpp
+            test-backend-ops/other.cpp
+            test-backend-ops/example.cpp
+            LINK ggml Threads::Threads)
+# every test case must be registered from the file of its group
+llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
+unset(LLAMA_TEST_NAME)
+llama_build(test-backend-allreduce.cpp LINK ggml)
 
-# Test for state restore with fragmented KV cache
-# Requires a model, uses same args pattern as test-thread-safety
-llama_build_and_test(test-state-restore-fragmented.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
-set_tests_properties(test-state-restore-fragmented PROPERTIES FIXTURES_REQUIRED test-download-model)
+# MoE cache internal ops and compute buffer borrowing
+llama_build_and_test(test-moe-cache-ops.cpp)
 
-if (NOT GGML_BACKEND_DL)
+llama_build_and_test(test-sleep.cpp LINK ggml)
+llama_build_and_test(test-backend-sched.cpp LINK ggml)
+
+if (BUILD_SHARED_LIBS)
+    llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
+    target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
+else()
+    llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
+endif()
+
+llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
+llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
+llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
+llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
+
+if (APPLE)
+    llama_build(test-rset-release.cpp)
+    llama_build_and_test(test-host-buffer-release.cpp LINK ggml)
+endif()
+
+if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
-    llama_build_and_test(test-barrier.cpp)
-    llama_build_and_test(test-quantize-fns.cpp)
-    llama_build_and_test(test-quantize-perf.cpp)
-    llama_build_and_test(test-rope.cpp)
+    llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-vk-phase-prof.cpp)
+
 endif()
 
 # libmtmd
-set(LLAMA_TEST_NAME test-mtmd-c-api)
-llama_build_and_test(test-mtmd-c-api.c)
-target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
+llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
+
+llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
+
+# GGUF model data fetcher library for tests that need real model metadata
+# Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
+if (TARGET cpp-httplib)
+    get_target_property(_cpp_httplib_defs cpp-httplib INTERFACE_COMPILE_DEFINITIONS)
+    if (_cpp_httplib_defs MATCHES "CPPHTTPLIB_OPENSSL_SUPPORT")
+        add_library(gguf-model-data STATIC gguf-model-data.cpp)
+        target_link_libraries(gguf-model-data PRIVATE llama-common cpp-httplib)
+        target_include_directories(gguf-model-data PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+        add_executable(test-gguf-model-data test-gguf-model-data.cpp)
+        target_link_libraries(test-gguf-model-data PRIVATE gguf-model-data llama-common)
+        llama_test(test-gguf-model-data  LABEL "model behavior")
+
+        # test-quant-type-selection requires gguf-model-data for remote model metadata
+        llama_build_and_test(test-quant-type-selection.cpp  LABEL "model behavior"  LINK llama)
+        target_link_libraries(test-quant-type-selection PRIVATE gguf-model-data)
+        target_compile_definitions(test-quant-type-selection PRIVATE
+            SNAPSHOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/snapshots")
+    endif()
+endif()
 
 # dummy executable - not installed
 get_filename_component(TEST_TARGET test-c.c NAME_WE)
 add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
+
+if (NOT LLAMA_USE_SYSTEM_GGML)
+    # Need non-public ggml{,-backend}-impl.h
+    llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
+    llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+    llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+endif()
+
+llama_build(test-export-graph-ops.cpp)
+if (TARGET gguf-model-data)
+    target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+    target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
+endif()
 
 # test-media - tests for llama-media library
 add_executable(test-media test-media.cpp)
@@ -699,7 +904,7 @@ set_property(TEST test-ltx2-littlebit-train PROPERTY LABELS main)
 # still run and the live one skips; set, the real model must land in the
 # 150-220 word band.
 add_executable(test-prompt-enhancer test-prompt-enhancer.cpp)
-target_link_libraries(test-prompt-enhancer PRIVATE common)
+target_link_libraries(test-prompt-enhancer PRIVATE llama-common)
 target_compile_definitions(test-prompt-enhancer PRIVATE LTX2_ENHANCER_GGUF="${LTX2_ENHANCER_GGUF}")
 add_test(NAME test-prompt-enhancer COMMAND $<TARGET_FILE:test-prompt-enhancer>)
 set_property(TEST test-prompt-enhancer PROPERTY LABELS main)
@@ -815,7 +1020,7 @@ set_property(TEST test-flux2 PROPERTY LABELS main)
 # Model-free validation of the training latent-cache representation contract.
 add_executable(test-server-training-cache test-server-training-cache.cpp)
 target_include_directories(test-server-training-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-target_link_libraries(test-server-training-cache PRIVATE common)
+target_link_libraries(test-server-training-cache PRIVATE llama-common)
 add_test(NAME test-server-training-cache COMMAND $<TARGET_FILE:test-server-training-cache>)
 set_property(TEST test-server-training-cache PROPERTY LABELS main)
 
@@ -828,7 +1033,7 @@ add_executable(test-server-model-select test-server-model-select.cpp)
 target_include_directories(test-server-model-select PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/server
     ${PROJECT_SOURCE_DIR}/vendor)
-target_link_libraries(test-server-model-select PRIVATE common)
+target_link_libraries(test-server-model-select PRIVATE llama-common)
 add_test(NAME test-server-model-select COMMAND $<TARGET_FILE:test-server-model-select>)
 set_property(TEST test-server-model-select PROPERTY LABELS main)
 
@@ -843,7 +1048,7 @@ add_executable(test-server-video-artifacts test-server-video-artifacts.cpp
 target_include_directories(test-server-video-artifacts PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/server
     ${PROJECT_SOURCE_DIR}/vendor)
-target_link_libraries(test-server-video-artifacts PRIVATE common)
+target_link_libraries(test-server-video-artifacts PRIVATE llama-common)
 add_test(NAME test-server-video-artifacts COMMAND $<TARGET_FILE:test-server-video-artifacts>)
 set_property(TEST test-server-video-artifacts PROPERTY LABELS main)
 
@@ -856,7 +1061,7 @@ add_executable(test-server-device-eviction test-server-device-eviction.cpp)
 target_include_directories(test-server-device-eviction PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/server
     ${PROJECT_SOURCE_DIR}/vendor)
-target_link_libraries(test-server-device-eviction PRIVATE common)
+target_link_libraries(test-server-device-eviction PRIVATE llama-common)
 add_test(NAME test-server-device-eviction COMMAND $<TARGET_FILE:test-server-device-eviction>)
 set_property(TEST test-server-device-eviction PROPERTY LABELS main)
 
@@ -870,7 +1075,7 @@ add_executable(test-server-image-warnings test-server-image-warnings.cpp)
 target_include_directories(test-server-image-warnings PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/server
     ${PROJECT_SOURCE_DIR}/vendor)
-target_link_libraries(test-server-image-warnings PRIVATE common)
+target_link_libraries(test-server-image-warnings PRIVATE llama-common)
 add_test(NAME test-server-image-warnings COMMAND $<TARGET_FILE:test-server-image-warnings>)
 set_property(TEST test-server-image-warnings PROPERTY LABELS main)
 
@@ -886,7 +1091,7 @@ target_include_directories(test-server-model-kind PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
     ${CMAKE_CURRENT_SOURCE_DIR}/../common
     ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
-target_link_libraries(test-server-model-kind PRIVATE common)
+target_link_libraries(test-server-model-kind PRIVATE llama-common)
 add_test(NAME test-server-model-kind COMMAND $<TARGET_FILE:test-server-model-kind>)
 set_property(TEST test-server-model-kind PROPERTY LABELS main)
 
@@ -906,7 +1111,7 @@ if(PostgreSQL_FOUND)
         ${CMAKE_CURRENT_SOURCE_DIR}/../common
         ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
     target_link_libraries(test-server-db-reconcile PRIVATE
-        common PostgreSQL::PostgreSQL)
+        llama-common PostgreSQL::PostgreSQL)
     target_compile_definitions(test-server-db-reconcile PRIVATE LLAMA_USE_POSTGRES)
     add_test(NAME test-server-db-reconcile COMMAND $<TARGET_FILE:test-server-db-reconcile>)
     set_property(TEST test-server-db-reconcile PROPERTY LABELS main)
@@ -1150,8 +1355,6 @@ target_link_libraries(test-photomaker PRIVATE llama-photomaker)
 add_test(NAME test-photomaker COMMAND $<TARGET_FILE:test-photomaker>)
 set_property(TEST test-photomaker PROPERTY LABELS main)
 
-llama_build_and_test(test-alloc.cpp)
-target_include_directories(test-alloc PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 
 # VAE inference test
 add_executable(test-vae-inference test-vae-inference.cpp)
@@ -1200,20 +1403,20 @@ set_property(TEST test-embed-infonce-grad PROPERTY LABELS main)
 
 # test-embed-train-data - triplet JSONL loader + group-aware bin packer
 add_executable(test-embed-train-data test-embed-train-data.cpp)
-target_link_libraries(test-embed-train-data PRIVATE common llama-embed)
+target_link_libraries(test-embed-train-data PRIVATE llama-common llama-embed)
 add_test(NAME test-embed-train-data COMMAND $<TARGET_FILE:test-embed-train-data>)
 set_property(TEST test-embed-train-data PROPERTY LABELS main)
 
 # test-embed-train-e2e - end-to-end embedding fine-tuning through the model graph
 # (gated: skips unless LLAMA_TEST_EMBED_MODEL points at a GGUF model)
 add_executable(test-embed-train-e2e test-embed-train-e2e.cpp)
-target_link_libraries(test-embed-train-e2e PRIVATE common llama-embed)
+target_link_libraries(test-embed-train-e2e PRIVATE llama-common llama-embed)
 add_test(NAME test-embed-train-e2e COMMAND $<TARGET_FILE:test-embed-train-e2e>)
 set_property(TEST test-embed-train-e2e PROPERTY LABELS main)
 
 # test-embed-eval - retrieval metrics (recall@k, MRR)
 add_executable(test-embed-eval test-embed-eval.cpp)
-target_link_libraries(test-embed-eval PRIVATE common)
+target_link_libraries(test-embed-eval PRIVATE llama-common)
 add_test(NAME test-embed-eval COMMAND $<TARGET_FILE:test-embed-eval>)
 set_property(TEST test-embed-eval PROPERTY LABELS main)
 
@@ -1226,8 +1429,8 @@ set_property(TEST test-diffusion-cancel PROPERTY LABELS main)
 
 # Durable image recovery without GPU/model fixtures.
 add_executable(test-image-artifacts test-image-artifacts.cpp ../tools/server/server-image-artifacts.cpp ../tools/server/server-thumbnails.cpp)   # server_thumbnail_warm: called by the artifacts store since 171dd445dc
-target_include_directories(test-image-artifacts PRIVATE ../vendor)
-target_link_libraries(test-image-artifacts PRIVATE Threads::Threads)
+target_include_directories(test-image-artifacts PRIVATE ../vendor ${PROJECT_SOURCE_DIR}/common)
+target_link_libraries(test-image-artifacts PRIVATE llama-common Threads::Threads)
 add_test(NAME test-image-artifacts COMMAND $<TARGET_FILE:test-image-artifacts>)
 set_property(TEST test-image-artifacts PROPERTY LABELS main)
 
@@ -1244,21 +1447,21 @@ set_property(TEST test-glm-dsa-model-graph PROPERTY LABELS main)
 # (seq_rm without re-decode), the MTP head draft context and common_speculative greedy identity. No weights file needed.
 add_executable(test-glm-dsa-mtp test-glm-dsa-mtp.cpp)
 target_include_directories(test-glm-dsa-mtp PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common)
-target_link_libraries(test-glm-dsa-mtp PRIVATE common llama)
+target_link_libraries(test-glm-dsa-mtp PRIVATE llama-common llama)
 add_test(NAME test-glm-dsa-mtp COMMAND $<TARGET_FILE:test-glm-dsa-mtp>)
 set_property(TEST test-glm-dsa-mtp PROPERTY LABELS main)
 
 # test-glm-dsa-tp-ckpt - prefix reuse under tensor parallelism (Task 19): KDA checkpoints gathered to / scattered from rank 0, CPU loopback
 add_executable(test-glm-dsa-tp-ckpt test-glm-dsa-tp-ckpt.cpp)
 target_include_directories(test-glm-dsa-tp-ckpt PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/vendor)
-target_link_libraries(test-glm-dsa-tp-ckpt PRIVATE common llama)
+target_link_libraries(test-glm-dsa-tp-ckpt PRIVATE llama-common llama)
 add_test(NAME test-glm-dsa-tp-ckpt COMMAND $<TARGET_FILE:test-glm-dsa-tp-ckpt>)
 set_property(TEST test-glm-dsa-tp-ckpt PROPERTY LABELS main)
 
 # test-glm-dsa-tp-mtp - MTP speculative decoding under tensor parallelism (Task 10), CPU loopback with tiny synthetic models
 add_executable(test-glm-dsa-tp-mtp test-glm-dsa-tp-mtp.cpp)
 target_include_directories(test-glm-dsa-tp-mtp PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/vendor)
-target_link_libraries(test-glm-dsa-tp-mtp PRIVATE common llama)
+target_link_libraries(test-glm-dsa-tp-mtp PRIVATE llama-common llama)
 add_test(NAME test-glm-dsa-tp-mtp COMMAND $<TARGET_FILE:test-glm-dsa-tp-mtp>)
 set_property(TEST test-glm-dsa-tp-mtp PROPERTY LABELS main)
 
@@ -1432,7 +1635,7 @@ endif()
 # test-lr-schedule - the step-level learning-rate schedule (warmup, cosine) shared by the single process, data parallel and tensor parallel training paths: exact values
 add_executable(test-lr-schedule test-lr-schedule.cpp)
 target_include_directories(test-lr-schedule PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(test-lr-schedule PRIVATE common)
+target_link_libraries(test-lr-schedule PRIVATE llama-common)
 add_test(NAME test-lr-schedule COMMAND $<TARGET_FILE:test-lr-schedule>)
 set_property(TEST test-lr-schedule PROPERTY LABELS main)
 # test-dp-train - data-parallel training (gradient all-reduce over forked loopback ranks) vs one process on the combined batch; ranks bit-identical; param sync modes
@@ -1476,7 +1679,7 @@ set_property(TEST test-deepseek4-tp PROPERTY TIMEOUT 900)
 # running tp_worker_bringup + tp_worker_loop; refusal consistency, speculative rollback, snapshot refusal, and the result-comparison mutations.
 add_executable(test-deepseek4-lockstep test-deepseek4-lockstep.cpp)
 target_include_directories(test-deepseek4-lockstep PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/vendor)
-target_link_libraries(test-deepseek4-lockstep PRIVATE llama common)
+target_link_libraries(test-deepseek4-lockstep PRIVATE llama llama-common)
 add_test(NAME test-deepseek4-lockstep COMMAND $<TARGET_FILE:test-deepseek4-lockstep>)
 set_property(TEST test-deepseek4-lockstep PROPERTY LABELS main)
 set_property(TEST test-deepseek4-lockstep PROPERTY SKIP_REGULAR_EXPRESSION "SKIP \\(DSV4_TEST_GGUF")
@@ -1527,7 +1730,7 @@ target_link_libraries(dsv4-dspark-run PRIVATE llama)
 # dsv4-tp-logits - per-stream per-row logits through common_init_from_params: single process or rank 0 of a --tp group (Task 13 parity gate on real weights)
 add_executable(dsv4-tp-logits deepseek4/dsv4_tp_logits.cpp)
 target_include_directories(dsv4-tp-logits PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(dsv4-tp-logits PRIVATE common llama ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(dsv4-tp-logits PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(dsv4-tp-logits PRIVATE cxx_std_17)
 
 # deepseek4 fixtures: the three deepseek4 tests above need the tiny GGUFs and the reference fixtures, which tests/deepseek4/*.py generate (HF-named tiny
@@ -1716,7 +1919,7 @@ target_link_libraries(q4x-dump-run PRIVATE llama)
 # (transformers Qwen4MoeVisionModel, float32) writes; compared by tests/qwen4exp/vision/compare_vision.py
 add_executable(q4v-dump-run qwen4exp/vision/q4v_dump_run.cpp)
 target_include_directories(q4v-dump-run PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd ${PROJECT_SOURCE_DIR}/vendor)
-target_link_libraries(q4v-dump-run PRIVATE mtmd ggml)
+target_link_libraries(q4v-dump-run PRIVATE mtmd ggml vendor::wuffs)
 
 # test-mtmd-qwen4-video - Qwen4 video input through mtmd (W8d): frame preprocessing sizes and the prompt expansion vs the cases video_cases.py derives from the HF code
 # (Q4V_TEST_TEXT, Q4V_TEST_MMPROJ, Q4V_TEST_CASES; prints SKIP without them; tests/qwen4exp/vision/run_video_tests.sh sets them up)
@@ -1904,10 +2107,10 @@ set_property(TEST test-train-ckpt-cli PROPERTY TIMEOUT 600)
 
 # test-s3-backup - AWS SigV4 against the published test vectors, then the S3 client / checkpoint uploader / restore against the LOCAL fake server tests/ckpt/fake_s3.py
 # (127.0.0.1 only, verifies signatures + checksums, injects failures). Never contacts a real object store. Needs python3.
-if (LLAMA_HTTPLIB)
+if (TARGET cpp-httplib)
     add_executable(test-s3-backup test-s3-backup.cpp)
     target_include_directories(test-s3-backup PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/vendor/cpp-httplib)
-    target_link_libraries(test-s3-backup PRIVATE common llama cpp-httplib Threads::Threads)
+    target_link_libraries(test-s3-backup PRIVATE llama-common llama cpp-httplib Threads::Threads)
     add_test(NAME test-s3-backup COMMAND $<TARGET_FILE:test-s3-backup> ${PROJECT_SOURCE_DIR}/tests/ckpt/fake_s3.py)
     set_property(TEST test-s3-backup PROPERTY LABELS main)
     set_property(TEST test-s3-backup PROPERTY TIMEOUT 600)
@@ -2004,7 +2207,7 @@ add_executable(test-newt
     ${PROJECT_SOURCE_DIR}/tools/newt/newt-tui.cpp
 )
 target_include_directories(test-newt PRIVATE ${PROJECT_SOURCE_DIR}/tools/newt)
-target_link_libraries(test-newt PRIVATE common llama Threads::Threads)
+target_link_libraries(test-newt PRIVATE llama-common llama Threads::Threads)
 target_compile_features(test-newt PRIVATE cxx_std_17)
 add_test(NAME test-newt COMMAND $<TARGET_FILE:test-newt>)
 set_property(TEST test-newt PROPERTY LABELS main)
@@ -2031,7 +2234,7 @@ set_property(TEST test-lbqat-moe-pipeline PROPERTY LABELS main)
 
 add_executable(test-gpu-mtp-tree test-gpu-mtp-tree.cpp)
 target_include_directories(test-gpu-mtp-tree PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common)
-target_link_libraries(test-gpu-mtp-tree PRIVATE common llama Threads::Threads)
+target_link_libraries(test-gpu-mtp-tree PRIVATE llama-common llama Threads::Threads)
 add_test(NAME test-gpu-mtp-tree COMMAND $<TARGET_FILE:test-gpu-mtp-tree>)
 set_property(TEST test-gpu-mtp-tree PROPERTY LABELS main)
 
@@ -2208,6 +2411,16 @@ endif()
 add_test(NAME test-nvfp4-moe-tp-overlap COMMAND $<TARGET_FILE:test-nvfp4-moe-tp-overlap>)
 set_property(TEST test-nvfp4-moe-tp-overlap PROPERTY LABELS main)
 
+if (GGML_HIP AND NOT GGML_CUDA)
+    if (AMDGPU_TARGETS AND NOT GPU_TARGETS)
+        set(GPU_TARGETS ${AMDGPU_TARGETS})
+    endif()
+    if (GPU_TARGETS AND NOT CMAKE_HIP_ARCHITECTURES)
+        set(CMAKE_HIP_ARCHITECTURES ${GPU_TARGETS})
+    endif()
+    enable_language(HIP)
+endif()
+
 add_executable(test-moe-megakernel test-moe-megakernel.cpp)
 target_compile_features(test-moe-megakernel PRIVATE cxx_std_17)
 target_include_directories(test-moe-megakernel PRIVATE
@@ -2219,10 +2432,13 @@ target_include_directories(test-moe-megakernel PRIVATE
 target_link_libraries(test-moe-megakernel PRIVATE llama ggml Threads::Threads)
 if (NOT GGML_BACKEND_DL)
     if (GGML_CUDA)
-        target_link_libraries(test-moe-megakernel PRIVATE ggml-cuda)
+        find_package(CUDAToolkit REQUIRED)
+        target_link_libraries(test-moe-megakernel PRIVATE ggml-cuda CUDA::cudart)
         target_compile_definitions(test-moe-megakernel PRIVATE GGML_USE_CUDA)
     elseif (GGML_HIP)
-        target_link_libraries(test-moe-megakernel PRIVATE ggml-hip)
+        find_package(hip REQUIRED)
+        set_source_files_properties(test-moe-megakernel.cpp PROPERTIES LANGUAGE HIP)
+        target_link_libraries(test-moe-megakernel PRIVATE ggml-hip hip::host)
         target_compile_definitions(test-moe-megakernel PRIVATE GGML_USE_CUDA GGML_USE_HIP)
     endif()
     if (GGML_METAL)
@@ -2247,6 +2463,7 @@ if (GGML_CUDA)
     target_compile_definitions(test-dynaexq-e2e PRIVATE GGML_USE_CUDA)
 elseif (GGML_HIP)
     find_package(hip REQUIRED)
+    set_source_files_properties(test-dynaexq-e2e.cpp PROPERTIES LANGUAGE HIP)
     target_link_libraries(test-dynaexq-e2e PRIVATE ggml-hip hip::host)
     target_compile_definitions(test-dynaexq-e2e PRIVATE GGML_USE_HIP)
 endif()
@@ -2286,6 +2503,7 @@ if (NOT GGML_BACKEND_DL)
         target_compile_definitions(test-fattn-tq-qjl-duo PRIVATE GGML_USE_CUDA)
     elseif (GGML_HIP)
         find_package(hip REQUIRED)
+        set_source_files_properties(test-fattn-tq-qjl-duo.cpp PROPERTIES LANGUAGE HIP)
         target_link_libraries(test-fattn-tq-qjl-duo PRIVATE ggml-hip hip::host)
         target_compile_definitions(test-fattn-tq-qjl-duo PRIVATE GGML_USE_HIP __HIP_PLATFORM_AMD__)
     endif()
@@ -2294,7 +2512,7 @@ add_test(NAME test-fattn-tq-qjl-duo COMMAND $<TARGET_FILE:test-fattn-tq-qjl-duo>
 set_property(TEST test-fattn-tq-qjl-duo PROPERTY LABELS main)
 set_property(TEST test-fattn-tq-qjl-duo PROPERTY SKIP_REGULAR_EXPRESSION "No CUDA/ROCm GPU detected at runtime")
 
-if (LLAMA_HTTPLIB)
+if (LLAMA_BUILD_SERVER AND TARGET cpp-httplib)
     add_executable(test-server-spec-escalate test-server-spec-escalate.cpp)
     target_include_directories(test-server-spec-escalate PRIVATE
         ${PROJECT_SOURCE_DIR}/tools/server
@@ -2302,7 +2520,7 @@ if (LLAMA_HTTPLIB)
         ${PROJECT_SOURCE_DIR}/common
         ${PROJECT_SOURCE_DIR}/include
         ${PROJECT_SOURCE_DIR}/src)
-    target_link_libraries(test-server-spec-escalate PRIVATE server-context common cpp-httplib Threads::Threads)
+    target_link_libraries(test-server-spec-escalate PRIVATE server-context llama-common cpp-httplib Threads::Threads)
     add_test(NAME test-server-spec-escalate COMMAND $<TARGET_FILE:test-server-spec-escalate>)
     set_property(TEST test-server-spec-escalate PROPERTY LABELS main)
 
@@ -2314,7 +2532,7 @@ if (LLAMA_HTTPLIB)
         ${PROJECT_SOURCE_DIR}/common
         ${PROJECT_SOURCE_DIR}/include
         ${PROJECT_SOURCE_DIR}/src)
-    target_link_libraries(test-hybrid-radix-sinkstate-prefetch PRIVATE server-context llama common cpp-httplib Threads::Threads)
+    target_link_libraries(test-hybrid-radix-sinkstate-prefetch PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
     add_test(NAME test-hybrid-radix-sinkstate-prefetch COMMAND $<TARGET_FILE:test-hybrid-radix-sinkstate-prefetch>)
     set_property(TEST test-hybrid-radix-sinkstate-prefetch PROPERTY LABELS main)
 endif()
@@ -2333,6 +2551,7 @@ if (GGML_CUDA OR GGML_HIP)
     elseif (GGML_HIP)
         find_package(hip REQUIRED)
         find_package(hipblas REQUIRED)
+        set_source_files_properties(test-blaslt.cpp PROPERTIES LANGUAGE HIP)
         target_link_libraries(test-blaslt PRIVATE ggml-hip hip::host roc::hipblas)
         target_compile_definitions(test-blaslt PRIVATE GGML_USE_HIP)
     endif()
@@ -2340,3 +2559,4 @@ if (GGML_CUDA OR GGML_HIP)
     set_property(TEST test-blaslt PROPERTY LABELS main)
     set_property(TEST test-blaslt PROPERTY SKIP_RETURN_CODE 77)
 endif()
+

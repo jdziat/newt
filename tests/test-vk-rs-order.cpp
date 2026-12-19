@@ -92,7 +92,7 @@ static bool run(ggml_backend_t be, const rs_case & c, const std::vector<int32_t>
     ggml_backend_tensor_set(x, xv.data(), 0, xv.size()*sizeof(float));
 
     if (c.optimize && be->iface.graph_optimize) {
-        be->iface.graph_optimize(be, gf);
+        be->iface.graph_optimize(be, gf, nullptr);
     }
     if (order) {
         order->assign(4, -1);

@@ -142,7 +142,7 @@ static inline ggml_tensor * llama_tequila_ternary_linear(
     ggml_tensor * w_eff  = llama_tequila_ternary_weight(ctx, w, cfg, &m_dead, nullptr);
     ggml_tensor * y      = ggml_mul_mat(ctx, w_eff, x);
     if (cfg.exact_f32) {
-        ggml_mul_mat_set_prec(y, GGML_PREC_F32);
+        ggml_prec_set_acc(y, GGML_PREC_F32);
     }
     if (cfg.bias_mode && cfg.lambda != 0.0f) {
         ggml_tensor * w_dead = ggml_mul(ctx, w, m_dead);                       // [d_in, d_out]
@@ -182,8 +182,8 @@ static inline ggml_tensor * llama_tequila_dual_svid_linear(
         ggml_tensor * a = ggml_mul_mat(ctx, tv, ggml_mul(ctx, x, p.g));                   // [r, n_tokens]
         ggml_tensor * b = ggml_mul_mat(ctx, tu, ggml_mul(ctx, a, p.l));                   // [d_out, n_tokens]
         if (cfg.exact_f32) {
-            ggml_mul_mat_set_prec(a, GGML_PREC_F32);
-            ggml_mul_mat_set_prec(b, GGML_PREC_F32);
+            ggml_prec_set_acc(a, GGML_PREC_F32);
+            ggml_prec_set_acc(b, GGML_PREC_F32);
         }
         ggml_tensor * yp = ggml_mul(ctx, b, p.h);                                         // [d_out, n_tokens]
         y = y ? ggml_add(ctx, y, yp) : yp;
@@ -653,7 +653,7 @@ static inline ggml_tensor * llama_paretoq_linear(
     ggml_tensor * w_q = llama_paretoq_quantize_weight(ctx, w, alpha, zero_point, cfg);
     ggml_tensor * y   = ggml_mul_mat(ctx, w_q, x);
     if (cfg.exact_f32) {
-        ggml_mul_mat_set_prec(y, GGML_PREC_F32);
+        ggml_prec_set_acc(y, GGML_PREC_F32);
     }
     return y;
 }

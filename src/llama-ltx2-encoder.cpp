@@ -176,9 +176,11 @@ static llama_vocab * ltx2_encoder_vocab(struct ltx2_ctx * ctx) {
         std::vector<std::string> splits;
         // no_alloc: the vocabulary lives in KV, so nothing here needs tensor
         // data -- important, because the encoder file is 26 GB.
-        llama_model_loader ml(path, splits, /*mmap_mode=*/LLAMA_MMAP_AUTO, /*use_direct_io=*/false,
-                                   /*check_tensors=*/false, /*no_alloc=*/true,
-                                   nullptr, nullptr);
+        llama_model_loader ml(/*metadata=*/nullptr, /*set_tensor_data=*/nullptr, /*set_tensor_data_ud=*/nullptr,
+                              path, splits, /*file=*/nullptr,
+                              /*load_mode=*/LLAMA_LOAD_MODE_AUTO,
+                              /*check_tensors=*/false, /*no_alloc=*/true, /*load_mtp=*/false,
+                              nullptr, nullptr);
         v = new llama_vocab();
         v->load(ml, ml.llm_kv);
     } catch (const std::exception & e) {

@@ -714,12 +714,12 @@ static inline ggml_tensor * llama_draft_head_forward(
         GGML_ASSERT(head.eh_proj_w && "MTP draft head with next_tok_embd requires eh_proj_w");
         x = ggml_mul_mat(ctx, head.eh_proj_w, cat);
         if (exact_f32) {
-            ggml_mul_mat_set_prec(x, GGML_PREC_F32);
+            ggml_prec_set_acc(x, GGML_PREC_F32);
         }
     } else if (head.eh_proj_w) {
         x = ggml_mul_mat(ctx, head.eh_proj_w, h);
         if (exact_f32) {
-            ggml_mul_mat_set_prec(x, GGML_PREC_F32);
+            ggml_prec_set_acc(x, GGML_PREC_F32);
         }
     }
 
@@ -729,7 +729,7 @@ static inline ggml_tensor * llama_draft_head_forward(
 
     ggml_tensor * draft_logits = ggml_mul_mat(ctx, head.lm_head_w, x);
     if (exact_f32) {
-        ggml_mul_mat_set_prec(draft_logits, GGML_PREC_F32);
+        ggml_prec_set_acc(draft_logits, GGML_PREC_F32);
     }
     return draft_logits;
 }

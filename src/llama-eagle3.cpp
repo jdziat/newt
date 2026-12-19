@@ -413,7 +413,7 @@ static bool build_decoder_graph(llama_eagle3 * e3) {
         ggml_tensor * k_perm = ggml_permute(ctx0, k_cache, 0, 2, 1, 3);
 
         ggml_tensor * kq = ggml_mul_mat(ctx0, k_perm, q_perm);  // [n_kv, 1, H] via GQA broadcast
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
         kq = ggml_soft_max_ext(ctx0, kq, nullptr, kq_scale, 0.0f);
 
         // V permuted so T_kv is in axis 0 for reduction: [n_kv, D, Hkv]
@@ -766,7 +766,7 @@ llama_eagle3 * llama_eagle3_init(const char * model_path, llama_context * ctx_tg
     // EAGLE3 default: [n_layers/4, n_layers/2, 3*n_layers/4]
     {
         const llama_model * model = llama_get_model(ctx_tgt);
-        int n_layers = (int)model->hparams.n_layer;
+        int n_layers = (int)model->hparams.n_layer();
         e3->n_feature_layers = 3;
         e3->layer_indices[0] = n_layers / 4;
         e3->layer_indices[1] = n_layers / 2;

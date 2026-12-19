@@ -317,7 +317,7 @@ static void rig_create(rig & g, const std::string & path, int n, const std::vect
         g.r[i].comm->set_spin_us(200);
         g.r[i].cfg.comm = g.r[i].comm.get(); g.r[i].cfg.rank = i; g.r[i].cfg.n_ranks = n; g.r[i].cfg.shares = shares;
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &g.r[i].cfg;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &g.r[i].cfg;
         g.r[i].model = llama_model_load_from_file(path.c_str(), mp);
         CHECK(g.r[i].model);
     });
@@ -359,7 +359,7 @@ struct single_ref {
     int V = 0;
     void load(const std::string & path) {
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = true; mp.n_gpu_layers = 0;
+        mp.load_mode = LLAMA_LOAD_MODE_MMAP; mp.n_gpu_layers = 0;
         model = llama_model_load_from_file(path.c_str(), mp);
         CHECK(model);
         V = n_vocab_of(model);
@@ -638,7 +638,7 @@ static void test_identity_config(const char * label, single_ref & ref, const std
 
     tp_model_config cfg; // comm = nullptr, rank 0 of 1
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &cfg;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &cfg;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     CHECK(m);
     CHECK(llama_model_tp_state(m) && !llama_model_tp_state(m)->active());

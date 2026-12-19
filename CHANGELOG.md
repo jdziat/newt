@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-19
+
+### Added
+- **Upstream `llama.cpp` Sync (`6e5718293`)**:
+  - Synced full upstream `ggml-org/llama.cpp` through `6e5718293` while preserving all Newt quantization (LittleBit, QTIP, FLUTE, NestQuant, Tucker, FlatQuant, BitCos, TurboQuant-QJL), MoE, speculative decoding, distributed TP/EP/ZeRO training, diffusion/video/Chronos, and `newt` CLI/TUI subsystems.
+  - Absorbed upstream model architectures, PEG/auto chat parsers (`common/parsers/`), Jinja engine improvements, unified `llama_process`/`llama_batch_ext` APIs, FlashAttention sparse/dequant-KV/tensor paths, Vulkan MoE fusions, and Metal 4 tensor kernels.
+
+### Fixed
+- **Apple Silicon Metal 4**:
+  - Switched `littlebit_buft` weight buffer selection in `src/llama-model.cpp` to `GGML_OP_CPY` so QTIP, FLUTE, NestQuant, and LittleBit `F16` scale/weight tensors stay on `MTL0` instead of falling back to `CPU_Mapped` under upstream's tightened `GGML_OP_MUL` type check.
+  - Made `ggml_graph_optimize` custom packing shape-independent (removing `ggml_is_empty` checks), fixing `rollback_bound` reallocations on `clover_moe`, `deepseek4`, `qwen35moe`, and `qwen4exp`.
+  - Fixed `MUL_MAT_PREC_SRC1_BF16` (skip FP16-`src1` skinny NAX GEMM when `GGML_PREC_BF16` is requested), `FLASH_ATTN_EXT` quantized KV strides (`ns10`/`ns20`) in `ggml_metal_library_get_pipeline_flash_attn_ext_tensor_f16`, `kernel_mul_mv_q{4,6}_K_f32_add` function constants, `rope_yarn_fwd` function constants, and view-use-count hazard tracking in `encode_impl`.
+- **NVIDIA CUDA & AMD ROCm HIP**:
+  - Replaced an `nvcc 12.8`-miscompiled shift loop in `flash_attn_mask_to_sparse_indices` (`ggml/src/ggml-cuda/fattn.cu`) with a `uint32_t` OR-reduction, guarded `KV_min` bounds in `fattn-mma-f16.cuh`, and fixed `ARGMAX` `-INFINITY`/strides (`argmax.cu`).
+  - Added `GGML_USE_HIP` `N`-chunking (`max_hip_n_chunk = 524288`) in `ggml_cuda_mul_mat_cublas` to prevent rocBLAS/hipBLASLt 16-bit grid dimension overflow for very large `N` (`2105344`).
+- **AMD Vulkan & CPU**:
+  - Fixed `GLU_SWIGLU_LIMIT` (6) vs `GLU_SWIGLU_CLAMP` (7) enum alignment in `mul_mat_vec_moe.comp` and added an `F32` destination guard in `ggml_vk_moe_tensors_ok` to prevent 4-byte float writes into `BF16` MoE destination tensors.
+  - Delegated CPU `GGML_GLU_OP_SWIGLU_LIMIT` to `ggml_compute_forward_swiglu_clamp` for full `F32`/`F16`/`BF16` support.
+- **Core, Speculative Decoding & Server**:
+  - Restored `slot.state = SLOT_STATE_DONE_PROMPT` in `tools/server/server-context.cpp`, fixed `inkling2-mini` `get_k_rot()`/`get_v_rot()` sizing, fixed `zaya` concurrent `-np >= 2` `build_rs` gathered state, and fixed Newt `qwen4exp` + `--mtp-only` speculative drafting (`supports_rs_rollback()`, zero-hidden probe init, and `n_max` clamping in `common_speculative_state`).
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

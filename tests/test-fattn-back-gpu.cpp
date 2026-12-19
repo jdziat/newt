@@ -175,7 +175,7 @@ static gpu_out run_gpu(ggml_backend_t be, const problem & p, const data & x, con
         // the forward kernel takes an F16 mask, the backward kernel an F32 one (the graph builder casts)
         mask16 = mask ? ggml_new_tensor_2d(ctx, GGML_TYPE_F16, p.M, x.Npad) : nullptr;
         fwd = ggml_flash_attn_ext(ctx, q, k, v, mask16, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(fwd, GGML_PREC_F32);
+        ggml_prec_set_acc(fwd, GGML_PREC_F32);
         if (!ggml_backend_supports_op(be, fwd)) { ggml_free(ctx); out.why = "forward unsupported"; return out; }
         lse = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) p.N*p.nh*p.B);
         ggml_set_output(lse);

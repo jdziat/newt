@@ -1,4 +1,5 @@
 #include "cross-entropy-loss-chunked.cuh"
+#include "common-reduce.cuh"
 #include "sum.cuh"
 
 #include <cstdint>

@@ -736,7 +736,10 @@ pull_result pull_model(
 
     const std::string token = get_hf_token();
     const std::string target_dir = dest_dir.empty() ? get_newt_models_dir() : dest_dir;
-    fs_create_directory_with_parents(target_dir);
+    {
+        std::error_code ec;
+        fs::create_directories(target_dir, ec);
+    }
 
     try {
         std::string repo;
@@ -750,10 +753,15 @@ pull_result pull_model(
             if (status_cb) {
                 status_cb("Resolving " + resolved + " on Hugging Face...");
             }
-            common_hf_file_res hf = common_get_hf_file(resolved, token, false);
-            repo = hf.repo;
-            gguf_file = hf.ggufFile;
-            mmproj_file = hf.mmprojFile;
+            common_params_model pm_resolve;
+            pm_resolve.hf_repo = resolved;
+            common_download_opts resolve_opts;
+            resolve_opts.bearer_token = token;
+            resolve_opts.download_mmproj = true;
+            const common_download_hf_plan plan = common_download_get_hf_plan(pm_resolve, resolve_opts);
+            repo = plan.primary.repo_id;
+            gguf_file = plan.primary.path;
+            mmproj_file = plan.mmproj.path;
         }
 
         if (gguf_file.empty()) {
@@ -763,21 +771,27 @@ pull_result pull_model(
 
         const std::string base_name = fs::path(gguf_file).filename().string();
         const std::string local_path = (fs::path(target_dir) / base_name).string();
-        const std::string url = get_model_endpoint() + repo + "/resolve/main/" + gguf_file;
+        const std::string url = common_get_model_endpoint() + repo + "/resolve/main/" + gguf_file;
 
         if (status_cb) {
             status_cb("Downloading " + repo + "/" + gguf_file + " -> " + local_path);
         }
 
-        common_params_model pm;
-        pm.hf_repo = repo;
-        pm.hf_file = gguf_file;
-        pm.url = url;
-        pm.path = local_path;
+        common_download_opts dl_opts;
+        dl_opts.bearer_token = token;
 
-        if (!common_download_model(pm, token, false)) {
-            res.error = "Download failed for " + url;
-            return res;
+        const auto url_parts = common_download_get_all_parts(url);
+        for (const auto & part_url : url_parts) {
+            const auto slash = part_url.rfind('/');
+            const std::string part_name = (slash == std::string::npos) ? base_name : part_url.substr(slash + 1);
+            const std::string part_local = (url_parts.size() == 1)
+                ? local_path
+                : (fs::path(target_dir) / part_name).string();
+            const int dl_status = common_download_file_single(part_url, part_local, dl_opts);
+            if (dl_status < 200 || dl_status >= 400) {
+                res.error = "Download failed for " + part_url;
+                return res;
+            }
         }
 
         res.ok = true;
@@ -788,16 +802,12 @@ pull_result pull_model(
         // Download paired multimodal projector if present.
         if (!mmproj_file.empty()) {
             const std::string mm_local = (fs::path(target_dir) / fs::path(mmproj_file).filename()).string();
-            const std::string mm_url = get_model_endpoint() + repo + "/resolve/main/" + mmproj_file;
+            const std::string mm_url = common_get_model_endpoint() + repo + "/resolve/main/" + mmproj_file;
             if (status_cb) {
                 status_cb("Downloading vision projector " + mmproj_file + "...");
             }
-            common_params_model mm;
-            mm.hf_repo = repo;
-            mm.hf_file = mmproj_file;
-            mm.url = mm_url;
-            mm.path = mm_local;
-            if (common_download_model(mm, token, false)) {
+            const int mm_status = common_download_file_single(mm_url, mm_local, dl_opts);
+            if (mm_status >= 200 && mm_status < 400) {
                 res.mmproj_path = mm_local;
             }
         }

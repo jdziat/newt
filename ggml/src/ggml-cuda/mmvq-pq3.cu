@@ -1,4 +1,6 @@
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-math.cuh"
 #include "quantize.cuh"
 #include "fwht.cuh"
 
@@ -65,7 +67,7 @@ static __global__ void mul_mat_vec_pq3_0_q8(
 
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        sumf += __shfl_xor_sync(0xFFFFFFFF, sumf, offset);
+        sumf += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sumf, offset);
     if (lane == 0) dst[row] = sumf;
 }
 

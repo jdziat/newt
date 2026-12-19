@@ -87,7 +87,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
 
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
     const char * ngl_env = getenv("ZAYA_NGL");
     mp.n_gpu_layers = ngl_env ? std::atoi(ngl_env) : 0;
     llama_model * model = llama_model_load_from_file(argv[1], mp);

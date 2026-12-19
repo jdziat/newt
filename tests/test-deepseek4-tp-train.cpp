@@ -53,6 +53,10 @@
 
 #include <unistd.h>
 
+static int32_t test_set_adapter_lora(llama_context * ctx, llama_adapter_lora * adapter, float scale) {
+    return llama_set_adapters_lora(ctx, &adapter, 1, &scale);
+}
+
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); fflush(stderr); _exit(1); } } while (0)
 
 static const int N_TRAIN = 160;
@@ -66,7 +70,7 @@ static int test_ngl() { return getenv("DSV4_TEST_NGL") ? atoi(getenv("DSV4_TEST_
 static bool on_device() { return test_ngl() > 0; }
 // like the server: a model with GPU layers gets its adapter in device memory (a host adapter makes every LoRA input a cross-backend copy)
 static ggml_backend_buffer_type_t adapter_buft(llama_model * m) {
-    if (m->n_gpu_layers() > 0 && !m->devices.empty()) return ggml_backend_dev_buffer_type(m->devices[0]);
+    if (m->n_gpu_layers() > 0 && !m->devices.empty()) return ggml_backend_dev_buffer_type(m->devices[0].dev);
     return nullptr;
 }
 static bool want(const char * name) { const char * o = getenv("DSV4_TEST_ONLY"); return !o || !*o || strstr(name, o) != nullptr; }
@@ -127,7 +131,7 @@ static void rig_create(rig & g, const std::string & path, int n, const std::vect
         g.r[i].comm->set_spin_us(200);
         g.r[i].cfg.comm = g.r[i].comm.get(); g.r[i].cfg.rank = i; g.r[i].cfg.n_ranks = n; g.r[i].cfg.shares = shares;
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = test_ngl(); mp.tp = &g.r[i].cfg;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = test_ngl(); mp.tp = &g.r[i].cfg;
         g.r[i].model = llama_model_load_from_file(path.c_str(), mp);
         CHECK(g.r[i].model);
     });
@@ -295,7 +299,7 @@ struct single_run {
     ggml_opt_dataset_t ds = nullptr;
     void load(const std::string & path) {
         llama_model_params mp = llama_model_default_params();
-        mp.n_gpu_layers = test_ngl(); mp.use_mmap = false;
+        mp.n_gpu_layers = test_ngl(); mp.load_mode = LLAMA_LOAD_MODE_NONE;
         m = llama_model_load_from_file(path.c_str(), mp);
         CHECK(m);
     }
@@ -350,7 +354,7 @@ struct step_result {
 static step_result single_step(single_run & s, const std::vector<int32_t> & tok, ggml_opt_optimizer_type type, float lr) {
     static opt_pars pars; pars = { lr, 0.0f };
     s.ctx = make_ctx(s.m);
-    llama_set_adapter_lora(s.ctx, s.full, 1.0f);
+    test_set_adapter_lora(s.ctx, s.full, 1.0f);
     llama_opt_init(s.ctx, s.m, make_opt_params(&pars, type));
     s.ds = make_dataset(tok);
     step_result r;
@@ -378,7 +382,7 @@ static std::vector<step_result> rig_step(rig & g, llama_model * full_model, sing
         CHECK(R.adapter);
         load_rank_adapter(full_model, s.full, R.adapter, R.model->tp_state.get(), i);
         R.ctx = make_ctx(R.model);
-        llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+        test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
         llama_opt_init(R.ctx, R.model, make_opt_params(&pars, type));
         R.ds = make_dataset(tok);
         auto ps = named_params(R.adapter);
@@ -503,7 +507,7 @@ static void test_loss_decreases(const char * label, int n, const std::vector<dou
     // single process
     {
         s.ctx = make_ctx(s.m);
-        llama_set_adapter_lora(s.ctx, s.full, 1.0f);
+        test_set_adapter_lora(s.ctx, s.full, 1.0f);
         llama_opt_init(s.ctx, s.m, make_opt_params(&pars, otype, max_grad_norm));
         s.ds = make_dataset(tok);
         for (int k = 0; k < STEPS; ++k) single_curve.push_back(epoch_loss(s.ctx, s.ds, 1));
@@ -517,7 +521,7 @@ static void test_loss_decreases(const char * label, int n, const std::vector<dou
         R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, adapter_buft(R.model));
         load_rank_adapter(s.m, init, R.adapter, R.model->tp_state.get(), i);
         R.ctx = make_ctx(R.model);
-        llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+        test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
         llama_opt_init(R.ctx, R.model, make_opt_params(&pars, otype, max_grad_norm));
         R.ds = make_dataset(tok);
         for (int k = 0; k < STEPS; ++k) tp_curve[i].push_back(epoch_loss(R.ctx, R.ds, 1));
@@ -533,7 +537,7 @@ static void test_loss_decreases(const char * label, int n, const std::vector<dou
             R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, adapter_buft(R.model));
             load_rank_adapter(s.m, init, R.adapter, R.model->tp_state.get(), i);
             R.ctx = make_ctx(R.model);
-            llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+            test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
             llama_opt_init(R.ctx, R.model, make_opt_params(&cp, otype, max_grad_norm));
             R.ds = make_dataset(tok);
             for (int k = 0; k < STEPS; ++k) cc[i].push_back(epoch_loss(R.ctx, R.ds, 1));
@@ -581,7 +585,7 @@ static void test_gate() {
             auto & R = g.r[i];
             R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, adapter_buft(R.model));
             R.ctx = make_ctx(R.model);
-            llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+            test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
             llama_adapter_loras attached;
             attached[R.adapter] = 1.0f;
             const std::string w = llama_opt_unsupported_reason(*R.model, &attached, true, N_TRAIN, N_TRAIN, 0);
@@ -599,7 +603,7 @@ static void test_gate() {
             auto & R = g.r[i];
             R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, adapter_buft(R.model));
             R.ctx = make_ctx(R.model);
-            llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+            test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
             llama_adapter_loras attached;
             attached[R.adapter] = 1.0f;
             const std::string w = llama_opt_unsupported_reason(*R.model, &attached, true, N_TRAIN, N_TRAIN, 0);
