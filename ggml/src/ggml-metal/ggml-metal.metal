@@ -10278,7 +10278,7 @@ kernel void kernel_mul_mm_id_map0(
             short sel = 0;
             #pragma unroll(ne20)
             for (short i20 = 0; i20 < ne20; i20++) {
-                sel += (sids[i20] == ide)*(i20 + 1);
+                sel = (sids[i20] == ide) ? (i20 + 1) : sel;
             }
 
             ids_i32[n_all] = (i21 + t)*ne20 + sel - 1;
