@@ -2107,7 +2107,7 @@ set_property(TEST test-train-ckpt-cli PROPERTY TIMEOUT 600)
 
 # test-s3-backup - AWS SigV4 against the published test vectors, then the S3 client / checkpoint uploader / restore against the LOCAL fake server tests/ckpt/fake_s3.py
 # (127.0.0.1 only, verifies signatures + checksums, injects failures). Never contacts a real object store. Needs python3.
-if (LLAMA_HTTPLIB)
+if (TARGET cpp-httplib)
     add_executable(test-s3-backup test-s3-backup.cpp)
     target_include_directories(test-s3-backup PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/vendor/cpp-httplib)
     target_link_libraries(test-s3-backup PRIVATE llama-common llama cpp-httplib Threads::Threads)
@@ -2512,7 +2512,7 @@ add_test(NAME test-fattn-tq-qjl-duo COMMAND $<TARGET_FILE:test-fattn-tq-qjl-duo>
 set_property(TEST test-fattn-tq-qjl-duo PROPERTY LABELS main)
 set_property(TEST test-fattn-tq-qjl-duo PROPERTY SKIP_REGULAR_EXPRESSION "No CUDA/ROCm GPU detected at runtime")
 
-if (LLAMA_HTTPLIB)
+if (LLAMA_BUILD_SERVER AND TARGET cpp-httplib)
     add_executable(test-server-spec-escalate test-server-spec-escalate.cpp)
     target_include_directories(test-server-spec-escalate PRIVATE
         ${PROJECT_SOURCE_DIR}/tools/server
