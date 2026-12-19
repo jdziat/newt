@@ -499,6 +499,31 @@ int main() {
         max_body["reasoning_effort"] = "max";
         const auto out_max = oaicompat_chat_params_parse(max_body, p, files);
         CHECK(out_max.at("prompt").get<std::string>().find("Reasoning effort is set to xhigh.") != std::string::npos);
+
+        // Even when the template cap probe misses Qwen4's macro tool_calls loop (supports_parallel_tool_calls == false),
+        // Qwen4 XML preserves parallel_tool_calls=true by default while still honoring explicit parallel_tool_calls=false.
+        const std::string qwen4_macro_tmpl =
+            "{%- macro render_tcs(tcs) -%}{%- for tc in tcs -%}<tool_call>\n<function={{ tc.function.name }}>\n</function>\n</tool_call>{%- endfor -%}{%- endmacro -%}"
+            "{{- '<|im_start|>system\nReasoning effort is set to high.' -}}"
+            "{%- if tools -%}<tools>{{ tools | tojson }}</tools><tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>{%- endif -%}"
+            "{{- '<|im_end|>\n' -}}"
+            "{%- for m in messages -%}"
+            "{%- if m.role == 'tool' -%}<|im_start|>tool\n{{ m.content }}\n<|im_end|>\n"
+            "{%- else -%}<|im_start|>{{ m.role }}\n{{ m.content }}{%- if m.tool_calls and false -%}{{ render_tcs(m.tool_calls) }}{%- endif -%}<|im_end|>\n{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>{%- endif -%}";
+        auto p_macro = make_params(qwen4_macro_tmpl, "qwen4exp");
+        p_macro.enable_thinking = true;
+        const auto out_macro_par = oaicompat_chat_params_parse(base_body, p_macro, files);
+        CHECK(out_macro_par.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_QWEN4_XML);
+        CHECK(out_macro_par.at("grammar").get<std::string>().find("root-scope") != std::string::npos);
+        CHECK(out_macro_par.at("grammar").get<std::string>().find("root-tool-call-more") != std::string::npos);
+
+        json macro_ser = base_body;
+        macro_ser["parallel_tool_calls"] = false;
+        const auto out_macro_ser = oaicompat_chat_params_parse(macro_ser, p_macro, files);
+        CHECK(out_macro_ser.at("grammar").get<std::string>().find("root-scope") == std::string::npos);
+        CHECK(out_macro_ser.at("grammar").get<std::string>().find("root-tool-call-with-end") != std::string::npos);
     }
 
     // Parallel tool call grammar coverage across XML formats (MiniMax-M2, Kimi-K2, Apriel-1.5, Xiaomi-MiMo, GLM-4.5),
