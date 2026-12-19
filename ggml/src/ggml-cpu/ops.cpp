@@ -15585,6 +15585,564 @@ static inline void nqf_cpu_dequant_flute2_grp_avx2(
     }
 }
 
+// --- 6-bit & 8-bit FLUTE and QTIP SIMD kernels (AVX-512 + AVX2) ---
+
+static inline void nqf_cpu_unpack16_6bit_avx2(const uint8_t * p, __m256i & idx0, __m256i & idx1) {
+    uint64_t lo8 = 0;
+    uint32_t hi4 = 0;
+    memcpy(&lo8, p, 8);
+    memcpy(&hi4, p + 8, 4);
+    const __m128i raw     = _mm_set_epi64x((long long) hi4, (long long) lo8);
+    const __m128i shuf_q4 = _mm_setr_epi8(
+        0, 1, 2, -1,  3, 4, 5, -1,  6, 7, 8, -1,  9, 10, 11, -1);
+    const __m128i q4      = _mm_shuffle_epi8(raw, shuf_q4);
+    const __m256i q4_256  = _mm256_castsi128_si256(q4);
+    const __m256i q01     = _mm256_permutevar8x32_epi32(q4_256, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
+    const __m256i q23     = _mm256_permutevar8x32_epi32(q4_256, _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3));
+    const __m256i shft6   = _mm256_setr_epi32(0, 6, 12, 18, 0, 6, 12, 18);
+    const __m256i m63     = _mm256_set1_epi32(63);
+    idx0 = _mm256_and_si256(_mm256_srlv_epi32(q01, shft6), m63);
+    idx1 = _mm256_and_si256(_mm256_srlv_epi32(q23, shft6), m63);
+}
+
+#if defined(__AVX512F__)
+static inline __m512i nqf_cpu_unpack16_6bit_avx512(const uint8_t * p) {
+    uint64_t lo8 = 0;
+    uint32_t hi4 = 0;
+    memcpy(&lo8, p, 8);
+    memcpy(&hi4, p + 8, 4);
+    const __m128i raw     = _mm_set_epi64x((long long) hi4, (long long) lo8);
+    const __m128i shuf_q4 = _mm_setr_epi8(
+        0, 1, 2, -1,  3, 4, 5, -1,  6, 7, 8, -1,  9, 10, 11, -1);
+    const __m128i q4      = _mm_shuffle_epi8(raw, shuf_q4);
+    const __m512i rep4    = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const __m512i shft6   = _mm512_setr_epi32(0, 6, 12, 18, 0, 6, 12, 18, 0, 6, 12, 18, 0, 6, 12, 18);
+    const __m512i m63     = _mm512_set1_epi32(63);
+    return _mm512_and_si512(
+        _mm512_srlv_epi32(_mm512_permutexvar_epi32(rep4, _mm512_castsi128_si512(q4)), shft6),
+        m63);
+}
+
+static inline __m512 nqf_cpu_flute6_lut_avx512(
+        __m512i idx16,
+        __m512  lut0,
+        __m512  lut1,
+        __m512  lut2,
+        __m512  lut3) {
+    const __m512    lo32 = _mm512_permutex2var_ps(lut0, idx16, lut1);
+    const __m512    hi32 = _mm512_permutex2var_ps(lut2, idx16, lut3);
+    const __mmask16 k_hi = _mm512_test_epi32_mask(idx16, _mm512_set1_epi32(32));
+    return _mm512_mask_mov_ps(lo32, k_hi, hi32);
+}
+
+static inline float nqf_cpu_flute6_dot_row_avx512(
+        const uint8_t *     w_row,
+        const ggml_fp16_t * scales_row,
+        __m512              lut0,
+        __m512              lut1,
+        __m512              lut2,
+        __m512              lut3,
+        const float *       x_col,
+        int64_t             d_in,
+        int32_t             group_size) {
+    const int64_t n_groups  = d_in / group_size;
+    const int64_t grp_bytes = ((int64_t) group_size * 3) / 4;
+    __m512 total_acc = _mm512_setzero_ps();
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m512    vsc = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(scales_row[g]));
+        const uint8_t * wg  = w_row + g * grp_bytes;
+        const float   * xg  = x_col + g * group_size;
+        __m512 gacc0 = _mm512_setzero_ps();
+        __m512 gacc1 = _mm512_setzero_ps();
+        int64_t k = 0;
+        int64_t b = 0;
+        for (; k + 32 <= group_size; k += 32, b += 24) {
+            const __m512 w0 = nqf_cpu_flute6_lut_avx512(nqf_cpu_unpack16_6bit_avx512(wg + b),      lut0, lut1, lut2, lut3);
+            const __m512 w1 = nqf_cpu_flute6_lut_avx512(nqf_cpu_unpack16_6bit_avx512(wg + b + 12), lut0, lut1, lut2, lut3);
+            gacc0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xg + k),      gacc0);
+            gacc1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xg + k + 16), gacc1);
+        }
+        for (; k + 16 <= group_size; k += 16, b += 12) {
+            const __m512 w0 = nqf_cpu_flute6_lut_avx512(nqf_cpu_unpack16_6bit_avx512(wg + b), lut0, lut1, lut2, lut3);
+            gacc0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xg + k), gacc0);
+        }
+        total_acc = _mm512_fmadd_ps(vsc, _mm512_add_ps(gacc0, gacc1), total_acc);
+    }
+    return _mm512_reduce_add_ps(total_acc);
+}
+
+template <int K_TOK>
+static inline void nqf_cpu_flute6_dot_row_multi_avx512(
+        const uint8_t *     w_row,
+        const ggml_fp16_t * scales_row,
+        __m512              lut0,
+        __m512              lut1,
+        __m512              lut2,
+        __m512              lut3,
+        const float * const x_ptrs[K_TOK],
+        int64_t             d_in,
+        int32_t             group_size,
+        float               out[K_TOK]) {
+    const int64_t n_groups  = d_in / group_size;
+    const int64_t grp_bytes = ((int64_t) group_size * 3) / 4;
+    __m512 tot[K_TOK];
+    for (int j = 0; j < K_TOK; ++j) {
+        tot[j] = _mm512_setzero_ps();
+    }
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m512    vsc = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(scales_row[g]));
+        const uint8_t * wg  = w_row + g * grp_bytes;
+        const int64_t   off = g * group_size;
+        __m512 gacc[K_TOK];
+        for (int j = 0; j < K_TOK; ++j) {
+            gacc[j] = _mm512_setzero_ps();
+        }
+        for (int64_t k = 0, b = 0; k + 16 <= group_size; k += 16, b += 12) {
+            const __m512 w0 = nqf_cpu_flute6_lut_avx512(nqf_cpu_unpack16_6bit_avx512(wg + b), lut0, lut1, lut2, lut3);
+            const int64_t k0 = off + k;
+            for (int j = 0; j < K_TOK; ++j) {
+                gacc[j] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x_ptrs[j] + k0), gacc[j]);
+            }
+        }
+        for (int j = 0; j < K_TOK; ++j) {
+            tot[j] = _mm512_fmadd_ps(vsc, gacc[j], tot[j]);
+        }
+    }
+    for (int j = 0; j < K_TOK; ++j) {
+        out[j] = _mm512_reduce_add_ps(tot[j]);
+    }
+}
+
+static inline void nqf_cpu_dequant_flute6_grp_avx512(
+        const uint8_t * wg,
+        float           sc,
+        __m512          lut0,
+        __m512          lut1,
+        __m512          lut2,
+        __m512          lut3,
+        int32_t         group_size,
+        float *         wbuf) {
+    const __m512 vsc = _mm512_set1_ps(sc);
+    for (int64_t k = 0, b = 0; k + 16 <= group_size; k += 16, b += 12) {
+        const __m512 w0 = nqf_cpu_flute6_lut_avx512(nqf_cpu_unpack16_6bit_avx512(wg + b), lut0, lut1, lut2, lut3);
+        _mm512_store_ps(wbuf + k, _mm512_mul_ps(vsc, w0));
+    }
+}
+#else
+static inline float nqf_cpu_flute6_dot_row_avx2(
+        const uint8_t *     w_row,
+        const ggml_fp16_t * scales_row,
+        const float *       vec_lut,
+        const float *       x_col,
+        int64_t             d_in,
+        int32_t             group_size) {
+    const int64_t n_groups  = d_in / group_size;
+    const int64_t grp_bytes = ((int64_t) group_size * 3) / 4;
+    __m256 total_acc = _mm256_setzero_ps();
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m256    vsc = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(scales_row[g]));
+        const uint8_t * wg  = w_row + g * grp_bytes;
+        const float   * xg  = x_col + g * group_size;
+        __m256 gacc0 = _mm256_setzero_ps();
+        __m256 gacc1 = _mm256_setzero_ps();
+        for (int64_t k = 0, b = 0; k + 16 <= group_size; k += 16, b += 12) {
+            __m256i idx0, idx1;
+            nqf_cpu_unpack16_6bit_avx2(wg + b, idx0, idx1);
+            gacc0 = _mm256_fmadd_ps(_mm256_i32gather_ps(vec_lut, idx0, 4), _mm256_loadu_ps(xg + k),     gacc0);
+            gacc1 = _mm256_fmadd_ps(_mm256_i32gather_ps(vec_lut, idx1, 4), _mm256_loadu_ps(xg + k + 8), gacc1);
+        }
+        total_acc = _mm256_fmadd_ps(vsc, _mm256_add_ps(gacc0, gacc1), total_acc);
+    }
+    return nqf_cpu_hsum256_ps(total_acc);
+}
+
+template <int K_TOK>
+static inline void nqf_cpu_flute6_dot_row_multi_avx2(
+        const uint8_t *     w_row,
+        const ggml_fp16_t * scales_row,
+        const float *       vec_lut,
+        const float * const x_ptrs[K_TOK],
+        int64_t             d_in,
+        int32_t             group_size,
+        float               out[K_TOK]) {
+    const int64_t n_groups  = d_in / group_size;
+    const int64_t grp_bytes = ((int64_t) group_size * 3) / 4;
+    __m256 tot[K_TOK];
+    for (int j = 0; j < K_TOK; ++j) {
+        tot[j] = _mm256_setzero_ps();
+    }
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m256    vsc = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(scales_row[g]));
+        const uint8_t * wg  = w_row + g * grp_bytes;
+        const int64_t   off = g * group_size;
+        __m256 gacc[K_TOK];
+        for (int j = 0; j < K_TOK; ++j) {
+            gacc[j] = _mm256_setzero_ps();
+        }
+        for (int64_t k = 0, b = 0; k + 16 <= group_size; k += 16, b += 12) {
+            __m256i idx0, idx1;
+            nqf_cpu_unpack16_6bit_avx2(wg + b, idx0, idx1);
+            const __m256 w0 = _mm256_i32gather_ps(vec_lut, idx0, 4);
+            const __m256 w1 = _mm256_i32gather_ps(vec_lut, idx1, 4);
+            const int64_t k0 = off + k;
+            for (int j = 0; j < K_TOK; ++j) {
+                gacc[j] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x_ptrs[j] + k0),     gacc[j]);
+                gacc[j] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x_ptrs[j] + k0 + 8), gacc[j]);
+            }
+        }
+        for (int j = 0; j < K_TOK; ++j) {
+            tot[j] = _mm256_fmadd_ps(vsc, gacc[j], tot[j]);
+        }
+    }
+    for (int j = 0; j < K_TOK; ++j) {
+        out[j] = nqf_cpu_hsum256_ps(tot[j]);
+    }
+}
+
+static inline void nqf_cpu_dequant_flute6_grp_avx2(
+        const uint8_t * wg,
+        float           sc,
+        const float *   vec_lut,
+        int32_t         group_size,
+        float *         wbuf) {
+    const __m256 vsc = _mm256_set1_ps(sc);
+    for (int64_t k = 0, b = 0; k + 16 <= group_size; k += 16, b += 12) {
+        __m256i idx0, idx1;
+        nqf_cpu_unpack16_6bit_avx2(wg + b, idx0, idx1);
+        _mm256_store_ps(wbuf + k,     _mm256_mul_ps(vsc, _mm256_i32gather_ps(vec_lut, idx0, 4)));
+        _mm256_store_ps(wbuf + k + 8, _mm256_mul_ps(vsc, _mm256_i32gather_ps(vec_lut, idx1, 4)));
+    }
+}
+#endif // __AVX512F__
+
+static inline float nqf_cpu_qtip_r6_dot_row_avx2(
+        const uint8_t *     p_row,
+        const ggml_fp16_t * scales_row,
+        const uint16_t *    init_row,
+        const float *       codebook,
+        const float *       x_col,
+        int64_t             d_in,
+        int32_t             L,
+        int32_t             group_size) {
+    const int64_t  n_groups   = d_in / group_size;
+    const int64_t  grp_bytes  = ((int64_t) group_size * 3) / 4;
+    const uint32_t state_mask = (1u << (unsigned) L) - 1u;
+    const __m256i  vmask      = _mm256_set1_epi32((int) state_mask);
+    __m256 total_acc = _mm256_setzero_ps();
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const float     sc   = GGML_CPU_FP16_TO_FP32(scales_row[g]);
+        const uint32_t  init = ((uint32_t) init_row[g]) & state_mask;
+        const uint8_t * pg   = p_row + g * grp_bytes;
+        const float   * xg   = x_col + g * group_size;
+        __m256i prev_cur1 = _mm256_set1_epi32((int) (init & 0x3Fu));
+        __m256 gacc0 = _mm256_setzero_ps();
+        __m256 gacc1 = _mm256_setzero_ps();
+        for (int64_t k = 0, b = 0; k + 16 <= group_size; k += 16, b += 12) {
+            __m256i cur0, cur1;
+            nqf_cpu_unpack16_6bit_avx2(pg + b, cur0, cur1);
+            const __m256i br0   = _mm256_permute2x128_si256(prev_cur1, cur0, 0x21);
+            const __m256i prev0 = _mm256_alignr_epi8(cur0, br0, 12);
+            const __m256i br1   = _mm256_permute2x128_si256(cur0, cur1, 0x21);
+            const __m256i prev1 = _mm256_alignr_epi8(cur1, br1, 12);
+            prev_cur1 = cur1;
+            const __m256i st0 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(prev0, 6), cur0), vmask);
+            const __m256i st1 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(prev1, 6), cur1), vmask);
+            gacc0 = _mm256_fmadd_ps(_mm256_i32gather_ps(codebook, st0, 4), _mm256_loadu_ps(xg + k),     gacc0);
+            gacc1 = _mm256_fmadd_ps(_mm256_i32gather_ps(codebook, st1, 4), _mm256_loadu_ps(xg + k + 8), gacc1);
+        }
+        total_acc = _mm256_fmadd_ps(_mm256_set1_ps(sc), _mm256_add_ps(gacc0, gacc1), total_acc);
+    }
+    return nqf_cpu_hsum256_ps(total_acc);
+}
+
+template <int K_TOK>
+static inline void nqf_cpu_qtip_r6_dot_row_multi_avx2(
+        const uint8_t *     p_row,
+        const ggml_fp16_t * scales_row,
+        const uint16_t *    init_row,
+        const float *       codebook,
+        const float * const x_ptrs[K_TOK],
+        int64_t             d_in,
+        int32_t             L,
+        int32_t             group_size,
+        float               out[K_TOK]) {
+    const int64_t  n_groups   = d_in / group_size;
+    const int64_t  grp_bytes  = ((int64_t) group_size * 3) / 4;
+    const uint32_t state_mask = (1u << (unsigned) L) - 1u;
+    const __m256i  vmask      = _mm256_set1_epi32((int) state_mask);
+    __m256 tot[K_TOK];
+    for (int j = 0; j < K_TOK; ++j) {
+        tot[j] = _mm256_setzero_ps();
+    }
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m256    sc   = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(scales_row[g]));
+        const uint32_t  init = ((uint32_t) init_row[g]) & state_mask;
+        const uint8_t * pg   = p_row + g * grp_bytes;
+        const int64_t   off  = g * group_size;
+        __m256i prev_cur1 = _mm256_set1_epi32((int) (init & 0x3Fu));
+        __m256 gacc[K_TOK];
+        for (int j = 0; j < K_TOK; ++j) {
+            gacc[j] = _mm256_setzero_ps();
+        }
+        for (int64_t k = 0, b = 0; k + 16 <= group_size; k += 16, b += 12) {
+            __m256i cur0, cur1;
+            nqf_cpu_unpack16_6bit_avx2(pg + b, cur0, cur1);
+            const __m256i br0   = _mm256_permute2x128_si256(prev_cur1, cur0, 0x21);
+            const __m256i prev0 = _mm256_alignr_epi8(cur0, br0, 12);
+            const __m256i br1   = _mm256_permute2x128_si256(cur0, cur1, 0x21);
+            const __m256i prev1 = _mm256_alignr_epi8(cur1, br1, 12);
+            prev_cur1 = cur1;
+            const __m256i st0 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(prev0, 6), cur0), vmask);
+            const __m256i st1 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(prev1, 6), cur1), vmask);
+            const __m256  w0  = _mm256_i32gather_ps(codebook, st0, 4);
+            const __m256  w1  = _mm256_i32gather_ps(codebook, st1, 4);
+            const int64_t k0  = off + k;
+            for (int j = 0; j < K_TOK; ++j) {
+                gacc[j] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x_ptrs[j] + k0),     gacc[j]);
+                gacc[j] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x_ptrs[j] + k0 + 8), gacc[j]);
+            }
+        }
+        for (int j = 0; j < K_TOK; ++j) {
+            tot[j] = _mm256_fmadd_ps(sc, gacc[j], tot[j]);
+        }
+    }
+    for (int j = 0; j < K_TOK; ++j) {
+        out[j] = nqf_cpu_hsum256_ps(tot[j]);
+    }
+}
+
+static inline void nqf_cpu_dequant_qtip_r6_grp_avx2(
+        const uint8_t * pg,
+        float           sc,
+        uint32_t        init,
+        const float *   codebook,
+        uint32_t        state_mask,
+        int32_t         group_size,
+        float *         wbuf) {
+    const __m256i vmask = _mm256_set1_epi32((int) state_mask);
+    const __m256  vsc   = _mm256_set1_ps(sc);
+    __m256i prev_cur1   = _mm256_set1_epi32((int) (init & 0x3Fu));
+    for (int64_t k = 0, b = 0; k + 16 <= group_size; k += 16, b += 12) {
+        __m256i cur0, cur1;
+        nqf_cpu_unpack16_6bit_avx2(pg + b, cur0, cur1);
+        const __m256i br0   = _mm256_permute2x128_si256(prev_cur1, cur0, 0x21);
+        const __m256i prev0 = _mm256_alignr_epi8(cur0, br0, 12);
+        const __m256i br1   = _mm256_permute2x128_si256(cur0, cur1, 0x21);
+        const __m256i prev1 = _mm256_alignr_epi8(cur1, br1, 12);
+        prev_cur1 = cur1;
+        const __m256i st0 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(prev0, 6), cur0), vmask);
+        const __m256i st1 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(prev1, 6), cur1), vmask);
+        _mm256_store_ps(wbuf + k,     _mm256_mul_ps(vsc, _mm256_i32gather_ps(codebook, st0, 4)));
+        _mm256_store_ps(wbuf + k + 8, _mm256_mul_ps(vsc, _mm256_i32gather_ps(codebook, st1, 4)));
+    }
+}
+
+static inline float nqf_cpu_flute8_dot_row_avx2(
+        const uint8_t *     w_row,
+        const ggml_fp16_t * scales_row,
+        const float *       vec_lut,
+        const float *       x_col,
+        int64_t             d_in,
+        int32_t             group_size) {
+    const int64_t n_groups = d_in / group_size;
+    __m256 total_acc = _mm256_setzero_ps();
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m256    vsc = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(scales_row[g]));
+        const uint8_t * wg  = w_row + g * group_size;
+        const float   * xg  = x_col + g * group_size;
+        __m256 gacc0 = _mm256_setzero_ps();
+        __m256 gacc1 = _mm256_setzero_ps();
+        for (int64_t k = 0; k + 16 <= group_size; k += 16) {
+            const __m128i raw  = _mm_loadu_si128((const __m128i *) (wg + k));
+            const __m256i idx0 = _mm256_cvtepu8_epi32(raw);
+            const __m256i idx1 = _mm256_cvtepu8_epi32(_mm_srli_si128(raw, 8));
+            gacc0 = _mm256_fmadd_ps(_mm256_i32gather_ps(vec_lut, idx0, 4), _mm256_loadu_ps(xg + k),     gacc0);
+            gacc1 = _mm256_fmadd_ps(_mm256_i32gather_ps(vec_lut, idx1, 4), _mm256_loadu_ps(xg + k + 8), gacc1);
+        }
+        total_acc = _mm256_fmadd_ps(vsc, _mm256_add_ps(gacc0, gacc1), total_acc);
+    }
+    return nqf_cpu_hsum256_ps(total_acc);
+}
+
+template <int K_TOK>
+static inline void nqf_cpu_flute8_dot_row_multi_avx2(
+        const uint8_t *     w_row,
+        const ggml_fp16_t * scales_row,
+        const float *       vec_lut,
+        const float * const x_ptrs[K_TOK],
+        int64_t             d_in,
+        int32_t             group_size,
+        float               out[K_TOK]) {
+    const int64_t n_groups = d_in / group_size;
+    __m256 tot[K_TOK];
+    for (int j = 0; j < K_TOK; ++j) {
+        tot[j] = _mm256_setzero_ps();
+    }
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m256    vsc = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(scales_row[g]));
+        const uint8_t * wg  = w_row + g * group_size;
+        const int64_t   off = g * group_size;
+        __m256 gacc[K_TOK];
+        for (int j = 0; j < K_TOK; ++j) {
+            gacc[j] = _mm256_setzero_ps();
+        }
+        for (int64_t k = 0; k + 16 <= group_size; k += 16) {
+            const __m128i raw  = _mm_loadu_si128((const __m128i *) (wg + k));
+            const __m256  w0   = _mm256_i32gather_ps(vec_lut, _mm256_cvtepu8_epi32(raw), 4);
+            const __m256  w1   = _mm256_i32gather_ps(vec_lut, _mm256_cvtepu8_epi32(_mm_srli_si128(raw, 8)), 4);
+            const int64_t k0   = off + k;
+            for (int j = 0; j < K_TOK; ++j) {
+                gacc[j] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x_ptrs[j] + k0),     gacc[j]);
+                gacc[j] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x_ptrs[j] + k0 + 8), gacc[j]);
+            }
+        }
+        for (int j = 0; j < K_TOK; ++j) {
+            tot[j] = _mm256_fmadd_ps(vsc, gacc[j], tot[j]);
+        }
+    }
+    for (int j = 0; j < K_TOK; ++j) {
+        out[j] = nqf_cpu_hsum256_ps(tot[j]);
+    }
+}
+
+static inline void nqf_cpu_dequant_flute8_grp_avx2(
+        const uint8_t * wg,
+        float           sc,
+        const float *   vec_lut,
+        int32_t         group_size,
+        float *         wbuf) {
+    const __m256 vsc = _mm256_set1_ps(sc);
+    for (int64_t k = 0; k + 16 <= group_size; k += 16) {
+        const __m128i raw = _mm_loadu_si128((const __m128i *) (wg + k));
+        _mm256_store_ps(wbuf + k,     _mm256_mul_ps(vsc, _mm256_i32gather_ps(vec_lut, _mm256_cvtepu8_epi32(raw), 4)));
+        _mm256_store_ps(wbuf + k + 8, _mm256_mul_ps(vsc, _mm256_i32gather_ps(vec_lut, _mm256_cvtepu8_epi32(_mm_srli_si128(raw, 8)), 4)));
+    }
+}
+
+static inline float nqf_cpu_qtip_r8_dot_row_avx2(
+        const uint8_t *     p_row,
+        const ggml_fp16_t * scales_row,
+        const uint16_t *    init_row,
+        const float *       codebook,
+        const float *       x_col,
+        int64_t             d_in,
+        int32_t             L,
+        int32_t             group_size) {
+    const int64_t  n_groups   = d_in / group_size;
+    const uint32_t state_mask = (1u << (unsigned) L) - 1u;
+    const __m128i  mask16     = _mm_set1_epi16((short) state_mask);
+    __m256 total_acc = _mm256_setzero_ps();
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const float     sc   = GGML_CPU_FP16_TO_FP32(scales_row[g]);
+        const uint32_t  init = ((uint32_t) init_row[g]) & state_mask;
+        const uint8_t * pg   = p_row + g * group_size;
+        const float   * xg   = x_col + g * group_size;
+        __m128i prev16 = _mm_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            (char) (init & 0xFFu));
+        __m256 gacc0 = _mm256_setzero_ps();
+        __m256 gacc1 = _mm256_setzero_ps();
+        for (int64_t k = 0; k + 16 <= group_size; k += 16) {
+            const __m128i cur16 = _mm_loadu_si128((const __m128i *) (pg + k));
+            const __m128i prev  = _mm_alignr_epi8(cur16, prev16, 15);
+            prev16 = cur16;
+            const __m256i st0   = _mm256_cvtepu16_epi32(_mm_and_si128(_mm_unpacklo_epi8(cur16, prev), mask16));
+            const __m256i st1   = _mm256_cvtepu16_epi32(_mm_and_si128(_mm_unpackhi_epi8(cur16, prev), mask16));
+            gacc0 = _mm256_fmadd_ps(_mm256_i32gather_ps(codebook, st0, 4), _mm256_loadu_ps(xg + k),     gacc0);
+            gacc1 = _mm256_fmadd_ps(_mm256_i32gather_ps(codebook, st1, 4), _mm256_loadu_ps(xg + k + 8), gacc1);
+        }
+        total_acc = _mm256_fmadd_ps(_mm256_set1_ps(sc), _mm256_add_ps(gacc0, gacc1), total_acc);
+    }
+    return nqf_cpu_hsum256_ps(total_acc);
+}
+
+template <int K_TOK>
+static inline void nqf_cpu_qtip_r8_dot_row_multi_avx2(
+        const uint8_t *     p_row,
+        const ggml_fp16_t * scales_row,
+        const uint16_t *    init_row,
+        const float *       codebook,
+        const float * const x_ptrs[K_TOK],
+        int64_t             d_in,
+        int32_t             L,
+        int32_t             group_size,
+        float               out[K_TOK]) {
+    const int64_t  n_groups   = d_in / group_size;
+    const uint32_t state_mask = (1u << (unsigned) L) - 1u;
+    const __m128i  mask16     = _mm_set1_epi16((short) state_mask);
+    __m256 tot[K_TOK];
+    for (int j = 0; j < K_TOK; ++j) {
+        tot[j] = _mm256_setzero_ps();
+    }
+
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m256    sc   = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(scales_row[g]));
+        const uint32_t  init = ((uint32_t) init_row[g]) & state_mask;
+        const uint8_t * pg   = p_row + g * group_size;
+        const int64_t   off  = g * group_size;
+        __m128i prev16 = _mm_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            (char) (init & 0xFFu));
+        __m256 gacc[K_TOK];
+        for (int j = 0; j < K_TOK; ++j) {
+            gacc[j] = _mm256_setzero_ps();
+        }
+        for (int64_t k = 0; k + 16 <= group_size; k += 16) {
+            const __m128i cur16 = _mm_loadu_si128((const __m128i *) (pg + k));
+            const __m128i prev  = _mm_alignr_epi8(cur16, prev16, 15);
+            prev16 = cur16;
+            const __m256i st0   = _mm256_cvtepu16_epi32(_mm_and_si128(_mm_unpacklo_epi8(cur16, prev), mask16));
+            const __m256i st1   = _mm256_cvtepu16_epi32(_mm_and_si128(_mm_unpackhi_epi8(cur16, prev), mask16));
+            const __m256  w0    = _mm256_i32gather_ps(codebook, st0, 4);
+            const __m256  w1    = _mm256_i32gather_ps(codebook, st1, 4);
+            const int64_t k0    = off + k;
+            for (int j = 0; j < K_TOK; ++j) {
+                gacc[j] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x_ptrs[j] + k0),     gacc[j]);
+                gacc[j] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x_ptrs[j] + k0 + 8), gacc[j]);
+            }
+        }
+        for (int j = 0; j < K_TOK; ++j) {
+            tot[j] = _mm256_fmadd_ps(sc, gacc[j], tot[j]);
+        }
+    }
+    for (int j = 0; j < K_TOK; ++j) {
+        out[j] = nqf_cpu_hsum256_ps(tot[j]);
+    }
+}
+
+static inline void nqf_cpu_dequant_qtip_r8_grp_avx2(
+        const uint8_t * pg,
+        float           sc,
+        uint32_t        init,
+        const float *   codebook,
+        uint32_t        state_mask,
+        int32_t         group_size,
+        float *         wbuf) {
+    const __m128i mask16 = _mm_set1_epi16((short) state_mask);
+    const __m256  vsc    = _mm256_set1_ps(sc);
+    __m128i prev16 = _mm_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        (char) (init & 0xFFu));
+    for (int64_t k = 0; k + 16 <= group_size; k += 16) {
+        const __m128i cur16 = _mm_loadu_si128((const __m128i *) (pg + k));
+        const __m128i prev  = _mm_alignr_epi8(cur16, prev16, 15);
+        prev16 = cur16;
+        const __m256i st0   = _mm256_cvtepu16_epi32(_mm_and_si128(_mm_unpacklo_epi8(cur16, prev), mask16));
+        const __m256i st1   = _mm256_cvtepu16_epi32(_mm_and_si128(_mm_unpackhi_epi8(cur16, prev), mask16));
+        _mm256_store_ps(wbuf + k,     _mm256_mul_ps(vsc, _mm256_i32gather_ps(codebook, st0, 4)));
+        _mm256_store_ps(wbuf + k + 8, _mm256_mul_ps(vsc, _mm256_i32gather_ps(codebook, st1, 4)));
+    }
+}
+
 #if defined(__AVX512F__)
 static inline void nqf_cpu_dequant_flute4_sep_grp_avx512(
         const uint8_t * wg,
@@ -16278,15 +16836,22 @@ void ggml_compute_forward_flute_lut_mul_mat(
     float lut16_arr[16];
     const bool use_avx512_sep = (bits == 4 && (group_size % 16) == 0 && nqf_cpu_flute_extract_lut16(lut_ptr, lut16_arr));
     const __m512 lut16_v = use_avx512_sep ? _mm512_loadu_ps(lut16_arr) : _mm512_setzero_ps();
+    const bool use_flute6_avx512 = (bits == 6 && (group_size % 16) == 0);
+    const __m512 lut6_0 = use_flute6_avx512 ? _mm512_loadu_ps(lut_ptr +  0) : _mm512_setzero_ps();
+    const __m512 lut6_1 = use_flute6_avx512 ? _mm512_loadu_ps(lut_ptr + 16) : _mm512_setzero_ps();
+    const __m512 lut6_2 = use_flute6_avx512 ? _mm512_loadu_ps(lut_ptr + 32) : _mm512_setzero_ps();
+    const __m512 lut6_3 = use_flute6_avx512 ? _mm512_loadu_ps(lut_ptr + 48) : _mm512_setzero_ps();
 #elif defined(__AVX2__) && defined(__FMA__)
     float lut16_arr[16];
     const bool use_avx2_sep = (bits == 4 && (group_size % 16) == 0 && nqf_cpu_flute_extract_lut16(lut_ptr, lut16_arr));
     const __m256 lut_lo_v = use_avx2_sep ? _mm256_loadu_ps(lut16_arr)     : _mm256_setzero_ps();
     const __m256 lut_hi_v = use_avx2_sep ? _mm256_loadu_ps(lut16_arr + 8) : _mm256_setzero_ps();
     const nqf_cpu_flute4_pshufb_avx2 ptbl = use_avx2_sep ? nqf_cpu_flute4_pshufb_build(lut16_arr) : nqf_cpu_flute4_pshufb_avx2{};
+    const bool use_flute6_avx2 = (bits == 6 && (group_size % 16) == 0);
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
     const bool use_flute2_avx2 = (bits == 2 && (group_size % 8) == 0);
+    const bool use_flute8_avx2 = (bits == 8 && (group_size % 16) == 0);
 #endif
 
     float z_stack[64 * 8];
@@ -16309,8 +16874,8 @@ void ggml_compute_forward_flute_lut_mul_mat(
 
     const int64_t n_groups_fl = d_in / group_size;
 #if defined(__AVX512F__)
-    if (use_avx512_sep && n_tok > 8 && group_size <= 1024) {
-        const int64_t grp_bytes = group_size / 2;
+    if ((use_avx512_sep || use_flute6_avx512 || use_flute8_avx2) && n_tok > 8 && group_size <= 1024) {
+        const int64_t grp_bytes = ((int64_t) group_size * (int64_t) bits) / 8;
         for (int64_t t0 = 0; t0 < n_tok; t0 += NQF_CPU_MAX_BATCH) {
             const int32_t cnt = (int32_t) MIN((int64_t) NQF_CPU_MAX_BATCH, n_tok - t0);
             const float * xp[NQF_CPU_MAX_BATCH];
@@ -16324,7 +16889,14 @@ void ggml_compute_forward_flute_lut_mul_mat(
                 [&](int64_t r, int64_t g, float * wbuf) {
                     const uint8_t     * w_row = (const uint8_t *)     ((const char *) packed->data + (size_t) r * packed->nb[1]);
                     const ggml_fp16_t * s_row = (const ggml_fp16_t *) ((const char *) scales->data + (size_t) r * scales->nb[1]);
-                    nqf_cpu_dequant_flute4_sep_grp_avx512(w_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), lut16_v, group_size, wbuf);
+                    const float sc = GGML_CPU_FP16_TO_FP32(s_row[g]);
+                    if (use_avx512_sep) {
+                        nqf_cpu_dequant_flute4_sep_grp_avx512(w_row + g * grp_bytes, sc, lut16_v, group_size, wbuf);
+                    } else if (use_flute6_avx512) {
+                        nqf_cpu_dequant_flute6_grp_avx512(w_row + g * grp_bytes, sc, lut6_0, lut6_1, lut6_2, lut6_3, group_size, wbuf);
+                    } else {
+                        nqf_cpu_dequant_flute8_grp_avx2(w_row + g * grp_bytes, sc, lut_ptr, group_size, wbuf);
+                    }
                 },
                 [&](int64_t r, const float * res) {
                     const ggml_fp16_t * l1_row = (rank > 0) ? (const ggml_fp16_t *) ((const char *) l1->data + (size_t) r * l1->nb[1]) : nullptr;
@@ -16340,8 +16912,8 @@ void ggml_compute_forward_flute_lut_mul_mat(
         return;
     }
 #elif defined(__AVX2__) && defined(__FMA__)
-    if (use_avx2_sep && n_tok > 8 && group_size <= 1024) {
-        const int64_t grp_bytes = group_size / 2;
+    if ((use_avx2_sep || use_flute6_avx2 || use_flute8_avx2) && n_tok > 8 && group_size <= 1024) {
+        const int64_t grp_bytes = ((int64_t) group_size * (int64_t) bits) / 8;
         for (int64_t t0 = 0; t0 < n_tok; t0 += NQF_CPU_MAX_BATCH) {
             const int32_t cnt = (int32_t) MIN((int64_t) NQF_CPU_MAX_BATCH, n_tok - t0);
             const float * xp[NQF_CPU_MAX_BATCH];
@@ -16355,7 +16927,14 @@ void ggml_compute_forward_flute_lut_mul_mat(
                 [&](int64_t r, int64_t g, float * wbuf) {
                     const uint8_t     * w_row = (const uint8_t *)     ((const char *) packed->data + (size_t) r * packed->nb[1]);
                     const ggml_fp16_t * s_row = (const ggml_fp16_t *) ((const char *) scales->data + (size_t) r * scales->nb[1]);
-                    nqf_cpu_dequant_flute4_sep_grp_avx2(w_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), ptbl, lut_lo_v, lut_hi_v, group_size, wbuf);
+                    const float sc = GGML_CPU_FP16_TO_FP32(s_row[g]);
+                    if (use_avx2_sep) {
+                        nqf_cpu_dequant_flute4_sep_grp_avx2(w_row + g * grp_bytes, sc, ptbl, lut_lo_v, lut_hi_v, group_size, wbuf);
+                    } else if (use_flute6_avx2) {
+                        nqf_cpu_dequant_flute6_grp_avx2(w_row + g * grp_bytes, sc, lut_ptr, group_size, wbuf);
+                    } else {
+                        nqf_cpu_dequant_flute8_grp_avx2(w_row + g * grp_bytes, sc, lut_ptr, group_size, wbuf);
+                    }
                 },
                 [&](int64_t r, const float * res) {
                     const ggml_fp16_t * l1_row = (rank > 0) ? (const ggml_fp16_t *) ((const char *) l1->data + (size_t) r * l1->nb[1]) : nullptr;
@@ -16426,6 +17005,92 @@ void ggml_compute_forward_flute_lut_mul_mat(
             for (; t < n_tok; ++t) {
                 const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
                 float acc = nqf_cpu_flute4_sep_dot_row_avx2(w_row, s_row, ptbl, lut_lo_v, lut_hi_v, x_col, d_in, group_size);
+                if (rank > 0) {
+                    acc += nqf_cpu_svdquant_epilogue_l1_f32(z_mat + (size_t) t * (size_t) rank, l1_row, rank);
+                }
+                ((float *) ((char *) dst->data + (size_t) t * dst->nb[1]))[r] = acc;
+            }
+            continue;
+        }
+#endif
+#if defined(__AVX512F__)
+        if (use_flute6_avx512) {
+            int64_t t = 0;
+            for (; t + 8 <= n_tok; t += 8) {
+                const float * xp[8];
+                for (int j = 0; j < 8; ++j) {
+                    xp[j] = (const float *) ((const char *) x->data + (size_t) (t + j) * x->nb[1]);
+                }
+                float res[8];
+                nqf_cpu_flute6_dot_row_multi_avx512<8>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, xp, d_in, group_size, res);
+                for (int j = 0; j < 8; ++j) {
+                    float acc = res[j];
+                    if (rank > 0) {
+                        acc += nqf_cpu_svdquant_epilogue_l1_f32(z_mat + (size_t) (t + j) * (size_t) rank, l1_row, rank);
+                    }
+                    ((float *) ((char *) dst->data + (size_t) (t + j) * dst->nb[1]))[r] = acc;
+                }
+            }
+            for (; t < n_tok; ++t) {
+                const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+                float acc = nqf_cpu_flute6_dot_row_avx512(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_col, d_in, group_size);
+                if (rank > 0) {
+                    acc += nqf_cpu_svdquant_epilogue_l1_f32(z_mat + (size_t) t * (size_t) rank, l1_row, rank);
+                }
+                ((float *) ((char *) dst->data + (size_t) t * dst->nb[1]))[r] = acc;
+            }
+            continue;
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
+        if (use_flute6_avx2) {
+            int64_t t = 0;
+            for (; t + 8 <= n_tok; t += 8) {
+                const float * xp[8];
+                for (int j = 0; j < 8; ++j) {
+                    xp[j] = (const float *) ((const char *) x->data + (size_t) (t + j) * x->nb[1]);
+                }
+                float res[8];
+                nqf_cpu_flute6_dot_row_multi_avx2<8>(w_row, s_row, lut_ptr, xp, d_in, group_size, res);
+                for (int j = 0; j < 8; ++j) {
+                    float acc = res[j];
+                    if (rank > 0) {
+                        acc += nqf_cpu_svdquant_epilogue_l1_f32(z_mat + (size_t) (t + j) * (size_t) rank, l1_row, rank);
+                    }
+                    ((float *) ((char *) dst->data + (size_t) (t + j) * dst->nb[1]))[r] = acc;
+                }
+            }
+            for (; t < n_tok; ++t) {
+                const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+                float acc = nqf_cpu_flute6_dot_row_avx2(w_row, s_row, lut_ptr, x_col, d_in, group_size);
+                if (rank > 0) {
+                    acc += nqf_cpu_svdquant_epilogue_l1_f32(z_mat + (size_t) t * (size_t) rank, l1_row, rank);
+                }
+                ((float *) ((char *) dst->data + (size_t) t * dst->nb[1]))[r] = acc;
+            }
+            continue;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (use_flute8_avx2) {
+            int64_t t = 0;
+            for (; t + 8 <= n_tok; t += 8) {
+                const float * xp[8];
+                for (int j = 0; j < 8; ++j) {
+                    xp[j] = (const float *) ((const char *) x->data + (size_t) (t + j) * x->nb[1]);
+                }
+                float res[8];
+                nqf_cpu_flute8_dot_row_multi_avx2<8>(w_row, s_row, lut_ptr, xp, d_in, group_size, res);
+                for (int j = 0; j < 8; ++j) {
+                    float acc = res[j];
+                    if (rank > 0) {
+                        acc += nqf_cpu_svdquant_epilogue_l1_f32(z_mat + (size_t) (t + j) * (size_t) rank, l1_row, rank);
+                    }
+                    ((float *) ((char *) dst->data + (size_t) (t + j) * dst->nb[1]))[r] = acc;
+                }
+            }
+            for (; t < n_tok; ++t) {
+                const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+                float acc = nqf_cpu_flute8_dot_row_avx2(w_row, s_row, lut_ptr, x_col, d_in, group_size);
                 if (rank > 0) {
                     acc += nqf_cpu_svdquant_epilogue_l1_f32(z_mat + (size_t) t * (size_t) rank, l1_row, rank);
                 }
@@ -16520,15 +17185,22 @@ void ggml_compute_forward_flute_lut_mul_mat_id(
     float lut16_arr[16];
     const bool use_avx512_sep = (bits == 4 && (group_size % 16) == 0 && nqf_cpu_flute_extract_lut16(lut_ptr, lut16_arr));
     const __m512 lut16_v = use_avx512_sep ? _mm512_loadu_ps(lut16_arr) : _mm512_setzero_ps();
+    const bool use_flute6_avx512 = (bits == 6 && (group_size % 16) == 0);
+    const __m512 lut6_0 = use_flute6_avx512 ? _mm512_loadu_ps(lut_ptr +  0) : _mm512_setzero_ps();
+    const __m512 lut6_1 = use_flute6_avx512 ? _mm512_loadu_ps(lut_ptr + 16) : _mm512_setzero_ps();
+    const __m512 lut6_2 = use_flute6_avx512 ? _mm512_loadu_ps(lut_ptr + 32) : _mm512_setzero_ps();
+    const __m512 lut6_3 = use_flute6_avx512 ? _mm512_loadu_ps(lut_ptr + 48) : _mm512_setzero_ps();
 #elif defined(__AVX2__) && defined(__FMA__)
     float lut16_arr[16];
     const bool use_avx2_sep = (bits == 4 && (group_size % 16) == 0 && nqf_cpu_flute_extract_lut16(lut_ptr, lut16_arr));
     const __m256 lut_lo_v = use_avx2_sep ? _mm256_loadu_ps(lut16_arr)     : _mm256_setzero_ps();
     const __m256 lut_hi_v = use_avx2_sep ? _mm256_loadu_ps(lut16_arr + 8) : _mm256_setzero_ps();
     const nqf_cpu_flute4_pshufb_avx2 ptbl = use_avx2_sep ? nqf_cpu_flute4_pshufb_build(lut16_arr) : nqf_cpu_flute4_pshufb_avx2{};
+    const bool use_flute6_avx2 = (bits == 6 && (group_size % 16) == 0);
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
     const bool use_flute2_avx2 = (bits == 2 && (group_size % 8) == 0);
+    const bool use_flute8_avx2 = (bits == 8 && (group_size % 16) == 0);
 #endif
 
     const int ith = params->ith;
@@ -16582,6 +17254,50 @@ void ggml_compute_forward_flute_lut_mul_mat_id(
                 const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
                 const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
                 float acc = nqf_cpu_flute4_sep_dot_row_avx2(w_row, s_row, ptbl, lut_lo_v, lut_hi_v, x_col, d_in, group_size);
+                if (rank > 0) {
+                    const ggml_fp16_t * l1_row = (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]);
+                    acc += nqf_cpu_svdquant_epilogue_l1_f32(z_ptr, l1_row, rank);
+                }
+                y_col[r] = acc;
+            }
+            return;
+        }
+#endif
+#if defined(__AVX512F__)
+        if (use_flute6_avx512) {
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                float acc = nqf_cpu_flute6_dot_row_avx512(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_col, d_in, group_size);
+                if (rank > 0) {
+                    const ggml_fp16_t * l1_row = (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]);
+                    acc += nqf_cpu_svdquant_epilogue_l1_f32(z_ptr, l1_row, rank);
+                }
+                y_col[r] = acc;
+            }
+            return;
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
+        if (use_flute6_avx2) {
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                float acc = nqf_cpu_flute6_dot_row_avx2(w_row, s_row, lut_ptr, x_col, d_in, group_size);
+                if (rank > 0) {
+                    const ggml_fp16_t * l1_row = (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]);
+                    acc += nqf_cpu_svdquant_epilogue_l1_f32(z_ptr, l1_row, rank);
+                }
+                y_col[r] = acc;
+            }
+            return;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (use_flute8_avx2) {
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                float acc = nqf_cpu_flute8_dot_row_avx2(w_row, s_row, lut_ptr, x_col, d_in, group_size);
                 if (rank > 0) {
                     const ggml_fp16_t * l1_row = (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]);
                     acc += nqf_cpu_svdquant_epilogue_l1_f32(z_ptr, l1_row, rank);
@@ -16802,6 +17518,176 @@ void ggml_compute_forward_flute_lut_mul_mat_id(
             continue;
         }
 #endif
+#if defined(__AVX512F__)
+        if (use_flute6_avx512) {
+            if (cnt > 8 && group_size <= 1024) {
+                const int64_t n_groups_fl = d_in / group_size;
+                const int64_t grp_bytes   = ((int64_t) group_size * 3) / 4;
+                nqf_cpu_run_tiled_rows_simd(
+                    r0, r1, n_groups_fl, group_size, x_ptrs, cnt,
+                    [&](int64_t r, int64_t g, float * wbuf) {
+                        const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
+                        const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                        nqf_cpu_dequant_flute6_grp_avx512(w_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), lut6_0, lut6_1, lut6_2, lut6_3, group_size, wbuf);
+                    },
+                    [&](int64_t r, const float * res) {
+                        if (rank > 0) {
+                            const ggml_fp16_t * l1_row = (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]);
+                            for (int32_t j = 0; j < cnt; ++j) {
+                                y_ptrs[j][r] = res[j] + nqf_cpu_svdquant_epilogue_l1_f32(z_batch + (size_t) j * (size_t) rank, l1_row, rank);
+                            }
+                        } else {
+                            for (int32_t j = 0; j < cnt; ++j) {
+                                y_ptrs[j][r] = res[j];
+                            }
+                        }
+                    });
+                continue;
+            }
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                const ggml_fp16_t * l1_row = (rank > 0) ? (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]) : nullptr;
+                for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                    const int32_t k = MIN(8, cnt - j0);
+                    float res[8];
+                    switch (k) {
+                        case 1: res[0] = nqf_cpu_flute6_dot_row_avx512(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs[j0], d_in, group_size); break;
+                        case 2: nqf_cpu_flute6_dot_row_multi_avx512<2>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, group_size, res); break;
+                        case 3: nqf_cpu_flute6_dot_row_multi_avx512<3>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, group_size, res); break;
+                        case 4: nqf_cpu_flute6_dot_row_multi_avx512<4>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, group_size, res); break;
+                        case 5: nqf_cpu_flute6_dot_row_multi_avx512<5>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, group_size, res); break;
+                        case 6: nqf_cpu_flute6_dot_row_multi_avx512<6>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, group_size, res); break;
+                        case 7: nqf_cpu_flute6_dot_row_multi_avx512<7>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, group_size, res); break;
+                        default: nqf_cpu_flute6_dot_row_multi_avx512<8>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, group_size, res); break;
+                    }
+                    if (rank > 0) {
+                        for (int32_t j = 0; j < k; ++j) {
+                            y_ptrs[j0 + j][r] = res[j] + nqf_cpu_svdquant_epilogue_l1_f32(z_batch + (size_t) (j0 + j) * (size_t) rank, l1_row, rank);
+                        }
+                    } else {
+                        for (int32_t j = 0; j < k; ++j) {
+                            y_ptrs[j0 + j][r] = res[j];
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
+        if (use_flute6_avx2) {
+            if (cnt > 8 && group_size <= 1024) {
+                const int64_t n_groups_fl = d_in / group_size;
+                const int64_t grp_bytes   = ((int64_t) group_size * 3) / 4;
+                nqf_cpu_run_tiled_rows_simd(
+                    r0, r1, n_groups_fl, group_size, x_ptrs, cnt,
+                    [&](int64_t r, int64_t g, float * wbuf) {
+                        const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
+                        const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                        nqf_cpu_dequant_flute6_grp_avx2(w_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), lut_ptr, group_size, wbuf);
+                    },
+                    [&](int64_t r, const float * res) {
+                        if (rank > 0) {
+                            const ggml_fp16_t * l1_row = (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]);
+                            for (int32_t j = 0; j < cnt; ++j) {
+                                y_ptrs[j][r] = res[j] + nqf_cpu_svdquant_epilogue_l1_f32(z_batch + (size_t) j * (size_t) rank, l1_row, rank);
+                            }
+                        } else {
+                            for (int32_t j = 0; j < cnt; ++j) {
+                                y_ptrs[j][r] = res[j];
+                            }
+                        }
+                    });
+                continue;
+            }
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                const ggml_fp16_t * l1_row = (rank > 0) ? (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]) : nullptr;
+                for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                    const int32_t k = MIN(8, cnt - j0);
+                    float res[8];
+                    switch (k) {
+                        case 1: res[0] = nqf_cpu_flute6_dot_row_avx2(w_row, s_row, lut_ptr, x_ptrs[j0], d_in, group_size); break;
+                        case 2: nqf_cpu_flute6_dot_row_multi_avx2<2>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 3: nqf_cpu_flute6_dot_row_multi_avx2<3>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 4: nqf_cpu_flute6_dot_row_multi_avx2<4>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 5: nqf_cpu_flute6_dot_row_multi_avx2<5>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 6: nqf_cpu_flute6_dot_row_multi_avx2<6>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 7: nqf_cpu_flute6_dot_row_multi_avx2<7>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        default: nqf_cpu_flute6_dot_row_multi_avx2<8>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                    }
+                    if (rank > 0) {
+                        for (int32_t j = 0; j < k; ++j) {
+                            y_ptrs[j0 + j][r] = res[j] + nqf_cpu_svdquant_epilogue_l1_f32(z_batch + (size_t) (j0 + j) * (size_t) rank, l1_row, rank);
+                        }
+                    } else {
+                        for (int32_t j = 0; j < k; ++j) {
+                            y_ptrs[j0 + j][r] = res[j];
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (use_flute8_avx2) {
+            if (cnt > 8 && group_size <= 1024) {
+                const int64_t n_groups_fl = d_in / group_size;
+                const int64_t grp_bytes   = group_size;
+                nqf_cpu_run_tiled_rows_simd(
+                    r0, r1, n_groups_fl, group_size, x_ptrs, cnt,
+                    [&](int64_t r, int64_t g, float * wbuf) {
+                        const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
+                        const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                        nqf_cpu_dequant_flute8_grp_avx2(w_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), lut_ptr, group_size, wbuf);
+                    },
+                    [&](int64_t r, const float * res) {
+                        if (rank > 0) {
+                            const ggml_fp16_t * l1_row = (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]);
+                            for (int32_t j = 0; j < cnt; ++j) {
+                                y_ptrs[j][r] = res[j] + nqf_cpu_svdquant_epilogue_l1_f32(z_batch + (size_t) j * (size_t) rank, l1_row, rank);
+                            }
+                        } else {
+                            for (int32_t j = 0; j < cnt; ++j) {
+                                y_ptrs[j][r] = res[j];
+                            }
+                        }
+                    });
+                continue;
+            }
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * packed->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                const ggml_fp16_t * l1_row = (rank > 0) ? (const ggml_fp16_t *) (l1_e + (size_t) r * l1->nb[1]) : nullptr;
+                for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                    const int32_t k = MIN(8, cnt - j0);
+                    float res[8];
+                    switch (k) {
+                        case 1: res[0] = nqf_cpu_flute8_dot_row_avx2(w_row, s_row, lut_ptr, x_ptrs[j0], d_in, group_size); break;
+                        case 2: nqf_cpu_flute8_dot_row_multi_avx2<2>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 3: nqf_cpu_flute8_dot_row_multi_avx2<3>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 4: nqf_cpu_flute8_dot_row_multi_avx2<4>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 5: nqf_cpu_flute8_dot_row_multi_avx2<5>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 6: nqf_cpu_flute8_dot_row_multi_avx2<6>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        case 7: nqf_cpu_flute8_dot_row_multi_avx2<7>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                        default: nqf_cpu_flute8_dot_row_multi_avx2<8>(w_row, s_row, lut_ptr, x_ptrs + j0, d_in, group_size, res); break;
+                    }
+                    if (rank > 0) {
+                        for (int32_t j = 0; j < k; ++j) {
+                            y_ptrs[j0 + j][r] = res[j] + nqf_cpu_svdquant_epilogue_l1_f32(z_batch + (size_t) (j0 + j) * (size_t) rank, l1_row, rank);
+                        }
+                    } else {
+                        for (int32_t j = 0; j < k; ++j) {
+                            y_ptrs[j0 + j][r] = res[j];
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+#endif
 #if defined(__AVX2__) && defined(__FMA__)
         if (use_flute2_avx2) {
             if (cnt > 8 && group_size <= 1024) {
@@ -16917,9 +17803,11 @@ void ggml_compute_forward_qtip_mul_mat(
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
     const bool use_avx2_r2   = (R == 2 && L <= 12 && (group_size % 16) == 0);
-    if ((R == 4 || R == 2) && L <= 12 && (group_size % 16) == 0 && n_tok >= 4 && group_size <= 1024) {
+    const bool use_avx2_r6   = (R == 6 && L <= 12 && (group_size % 16) == 0);
+    const bool use_avx2_r8   = (R == 8 && L <= 12 && (group_size % 16) == 0);
+    if ((R == 4 || R == 2 || R == 6 || R == 8) && L <= 12 && (group_size % 16) == 0 && n_tok >= 4 && group_size <= 1024) {
         const uint32_t state_mask = (1u << (unsigned) L) - 1u;
-        const int64_t  grp_bytes  = (R == 4) ? (group_size / 2) : (group_size / 4);
+        const int64_t  grp_bytes  = ((int64_t) group_size * (int64_t) R) / 8;
         for (int64_t t0 = 0; t0 < n_tok; t0 += NQF_CPU_MAX_BATCH) {
             const int32_t cnt = (int32_t) MIN((int64_t) NQF_CPU_MAX_BATCH, n_tok - t0);
             const float * xp[NQF_CPU_MAX_BATCH];
@@ -16934,10 +17822,16 @@ void ggml_compute_forward_qtip_mul_mat(
                     const uint8_t     * p_row = (const uint8_t *)     ((const char *) packed_bits->data + (size_t) r * packed_bits->nb[1]);
                     const ggml_fp16_t * s_row = (const ggml_fp16_t *) ((const char *) scales->data      + (size_t) r * scales->nb[1]);
                     const uint16_t    * i_row = (const uint16_t *)    ((const char *) init_states->data + (size_t) r * init_states->nb[1]);
+                    const float    sc   = GGML_CPU_FP16_TO_FP32(s_row[g]);
+                    const uint32_t init = ((uint32_t) i_row[g]) & state_mask;
                     if (R == 4) {
-                        nqf_cpu_dequant_qtip_r4_grp_avx2(p_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), ((uint32_t) i_row[g]) & state_mask, cb_ptr, state_mask, group_size, wbuf);
+                        nqf_cpu_dequant_qtip_r4_grp_avx2(p_row + g * grp_bytes, sc, init, cb_ptr, state_mask, group_size, wbuf);
+                    } else if (R == 2) {
+                        nqf_cpu_dequant_qtip_r2_grp_avx2(p_row + g * grp_bytes, sc, init, cb_ptr, state_mask, group_size, wbuf);
+                    } else if (R == 6) {
+                        nqf_cpu_dequant_qtip_r6_grp_avx2(p_row + g * grp_bytes, sc, init, cb_ptr, state_mask, group_size, wbuf);
                     } else {
-                        nqf_cpu_dequant_qtip_r2_grp_avx2(p_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), ((uint32_t) i_row[g]) & state_mask, cb_ptr, state_mask, group_size, wbuf);
+                        nqf_cpu_dequant_qtip_r8_grp_avx2(p_row + g * grp_bytes, sc, init, cb_ptr, state_mask, group_size, wbuf);
                     }
                 },
                 [&](int64_t r, const float * res) {
@@ -16993,6 +17887,50 @@ void ggml_compute_forward_qtip_mul_mat(
                 const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
                 ((float *) ((char *) dst->data + (size_t) t * dst->nb[1]))[r] =
                     nqf_cpu_qtip_r4_dot_row_avx2(p_row, s_row, i_row, cb_ptr, x_col, d_in, L, group_size);
+            }
+            continue;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (use_avx2_r6) {
+            int64_t t = 0;
+            for (; t + 8 <= n_tok; t += 8) {
+                const float * xp[8];
+                for (int j = 0; j < 8; ++j) {
+                    xp[j] = (const float *) ((const char *) x->data + (size_t) (t + j) * x->nb[1]);
+                }
+                float res[8];
+                nqf_cpu_qtip_r6_dot_row_multi_avx2<8>(p_row, s_row, i_row, cb_ptr, xp, d_in, L, group_size, res);
+                for (int j = 0; j < 8; ++j) {
+                    ((float *) ((char *) dst->data + (size_t) (t + j) * dst->nb[1]))[r] = res[j];
+                }
+            }
+            for (; t < n_tok; ++t) {
+                const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+                ((float *) ((char *) dst->data + (size_t) t * dst->nb[1]))[r] =
+                    nqf_cpu_qtip_r6_dot_row_avx2(p_row, s_row, i_row, cb_ptr, x_col, d_in, L, group_size);
+            }
+            continue;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (use_avx2_r8) {
+            int64_t t = 0;
+            for (; t + 8 <= n_tok; t += 8) {
+                const float * xp[8];
+                for (int j = 0; j < 8; ++j) {
+                    xp[j] = (const float *) ((const char *) x->data + (size_t) (t + j) * x->nb[1]);
+                }
+                float res[8];
+                nqf_cpu_qtip_r8_dot_row_multi_avx2<8>(p_row, s_row, i_row, cb_ptr, xp, d_in, L, group_size, res);
+                for (int j = 0; j < 8; ++j) {
+                    ((float *) ((char *) dst->data + (size_t) (t + j) * dst->nb[1]))[r] = res[j];
+                }
+            }
+            for (; t < n_tok; ++t) {
+                const float * x_col = (const float *) ((const char *) x->data + (size_t) t * x->nb[1]);
+                ((float *) ((char *) dst->data + (size_t) t * dst->nb[1]))[r] =
+                    nqf_cpu_qtip_r8_dot_row_avx2(p_row, s_row, i_row, cb_ptr, x_col, d_in, L, group_size);
             }
             continue;
         }
@@ -17069,6 +18007,8 @@ void ggml_compute_forward_qtip_mul_mat_id(
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
     const bool use_avx2_r2   = (R == 2 && L <= 12 && (group_size % 16) == 0);
+    const bool use_avx2_r6   = (R == 6 && L <= 12 && (group_size % 16) == 0);
+    const bool use_avx2_r8   = (R == 8 && L <= 12 && (group_size % 16) == 0);
 #endif
 
     const int ith = params->ith;
@@ -17108,6 +18048,28 @@ void ggml_compute_forward_qtip_mul_mat_id(
                 const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
                 const uint16_t    * i_row = (const uint16_t *)    (i_e + (size_t) r * init_states->nb[1]);
                 y_col[r] = nqf_cpu_qtip_r4_dot_row_avx2(p_row, s_row, i_row, cb_ptr, x_col, d_in, L, group_size);
+            }
+            return;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (use_avx2_r6) {
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * p_row = (const uint8_t *)     (p_e + (size_t) r * packed_bits->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                const uint16_t    * i_row = (const uint16_t *)    (i_e + (size_t) r * init_states->nb[1]);
+                y_col[r] = nqf_cpu_qtip_r6_dot_row_avx2(p_row, s_row, i_row, cb_ptr, x_col, d_in, L, group_size);
+            }
+            return;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (use_avx2_r8) {
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * p_row = (const uint8_t *)     (p_e + (size_t) r * packed_bits->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                const uint16_t    * i_row = (const uint16_t *)    (i_e + (size_t) r * init_states->nb[1]);
+                y_col[r] = nqf_cpu_qtip_r8_dot_row_avx2(p_row, s_row, i_row, cb_ptr, x_col, d_in, L, group_size);
             }
             return;
         }
@@ -17188,19 +18150,25 @@ void ggml_compute_forward_qtip_mul_mat_id(
         const char * i_e = (const char *) init_states->data + (size_t) e * init_states->nb[2];
 
 #if defined(__AVX2__) && defined(__FMA__)
-        if ((R == 4 || R == 2) && L <= 12 && (group_size % 16) == 0 && cnt >= 4 && group_size <= 1024) {
+        if ((R == 4 || R == 2 || R == 6 || R == 8) && L <= 12 && (group_size % 16) == 0 && cnt >= 4 && group_size <= 1024) {
             const uint32_t state_mask = (1u << (unsigned) L) - 1u;
-            const int64_t  grp_bytes  = (R == 4) ? (group_size / 2) : (group_size / 4);
+            const int64_t  grp_bytes  = ((int64_t) group_size * (int64_t) R) / 8;
             nqf_cpu_run_tiled_rows_simd(
                 r0, r1, n_groups, group_size, x_ptrs, cnt,
                 [&](int64_t r, int64_t g, float * wbuf) {
                     const uint8_t     * p_row = (const uint8_t *)     (p_e + (size_t) r * packed_bits->nb[1]);
                     const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
                     const uint16_t    * i_row = (const uint16_t *)    (i_e + (size_t) r * init_states->nb[1]);
+                    const float    sc   = GGML_CPU_FP16_TO_FP32(s_row[g]);
+                    const uint32_t init = ((uint32_t) i_row[g]) & state_mask;
                     if (R == 4) {
-                        nqf_cpu_dequant_qtip_r4_grp_avx2(p_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), ((uint32_t) i_row[g]) & state_mask, cb_ptr, state_mask, group_size, wbuf);
+                        nqf_cpu_dequant_qtip_r4_grp_avx2(p_row + g * grp_bytes, sc, init, cb_ptr, state_mask, group_size, wbuf);
+                    } else if (R == 2) {
+                        nqf_cpu_dequant_qtip_r2_grp_avx2(p_row + g * grp_bytes, sc, init, cb_ptr, state_mask, group_size, wbuf);
+                    } else if (R == 6) {
+                        nqf_cpu_dequant_qtip_r6_grp_avx2(p_row + g * grp_bytes, sc, init, cb_ptr, state_mask, group_size, wbuf);
                     } else {
-                        nqf_cpu_dequant_qtip_r2_grp_avx2(p_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), ((uint32_t) i_row[g]) & state_mask, cb_ptr, state_mask, group_size, wbuf);
+                        nqf_cpu_dequant_qtip_r8_grp_avx2(p_row + g * grp_bytes, sc, init, cb_ptr, state_mask, group_size, wbuf);
                     }
                 },
                 [&](int64_t r, const float * res) {
@@ -17255,6 +18223,60 @@ void ggml_compute_forward_qtip_mul_mat_id(
                         case 6: nqf_cpu_qtip_r4_dot_row_multi_avx2<6>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
                         case 7: nqf_cpu_qtip_r4_dot_row_multi_avx2<7>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
                         default: nqf_cpu_qtip_r4_dot_row_multi_avx2<8>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                    }
+                    for (int32_t j = 0; j < k; ++j) {
+                        y_ptrs[j0 + j][r] = res[j];
+                    }
+                }
+            }
+            continue;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (use_avx2_r6) {
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * p_row = (const uint8_t *)     (p_e + (size_t) r * packed_bits->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                const uint16_t    * i_row = (const uint16_t *)    (i_e + (size_t) r * init_states->nb[1]);
+                for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                    const int32_t k = MIN(8, cnt - j0);
+                    float res[8];
+                    switch (k) {
+                        case 1: res[0] = nqf_cpu_qtip_r6_dot_row_avx2(p_row, s_row, i_row, cb_ptr, x_ptrs[j0], d_in, L, group_size); break;
+                        case 2: nqf_cpu_qtip_r6_dot_row_multi_avx2<2>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 3: nqf_cpu_qtip_r6_dot_row_multi_avx2<3>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 4: nqf_cpu_qtip_r6_dot_row_multi_avx2<4>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 5: nqf_cpu_qtip_r6_dot_row_multi_avx2<5>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 6: nqf_cpu_qtip_r6_dot_row_multi_avx2<6>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 7: nqf_cpu_qtip_r6_dot_row_multi_avx2<7>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        default: nqf_cpu_qtip_r6_dot_row_multi_avx2<8>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                    }
+                    for (int32_t j = 0; j < k; ++j) {
+                        y_ptrs[j0 + j][r] = res[j];
+                    }
+                }
+            }
+            continue;
+        }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if (use_avx2_r8) {
+            for (int64_t r = r0; r < r1; ++r) {
+                const uint8_t     * p_row = (const uint8_t *)     (p_e + (size_t) r * packed_bits->nb[1]);
+                const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * scales->nb[1]);
+                const uint16_t    * i_row = (const uint16_t *)    (i_e + (size_t) r * init_states->nb[1]);
+                for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                    const int32_t k = MIN(8, cnt - j0);
+                    float res[8];
+                    switch (k) {
+                        case 1: res[0] = nqf_cpu_qtip_r8_dot_row_avx2(p_row, s_row, i_row, cb_ptr, x_ptrs[j0], d_in, L, group_size); break;
+                        case 2: nqf_cpu_qtip_r8_dot_row_multi_avx2<2>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 3: nqf_cpu_qtip_r8_dot_row_multi_avx2<3>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 4: nqf_cpu_qtip_r8_dot_row_multi_avx2<4>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 5: nqf_cpu_qtip_r8_dot_row_multi_avx2<5>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 6: nqf_cpu_qtip_r8_dot_row_multi_avx2<6>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        case 7: nqf_cpu_qtip_r8_dot_row_multi_avx2<7>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
+                        default: nqf_cpu_qtip_r8_dot_row_multi_avx2<8>(p_row, s_row, i_row, cb_ptr, x_ptrs + j0, d_in, L, group_size, res); break;
                     }
                     for (int32_t j = 0; j < k; ++j) {
                         y_ptrs[j0 + j][r] = res[j];
@@ -17364,19 +18386,28 @@ struct nqf_cpu_moe_proj_desc {
     int32_t qt_L = 0, qt_R = 0, qt_gs = 0;
 
 #if defined(__AVX512F__)
-    bool   use_fl_avx512 = false;
-    __m512 lut16_v       = _mm512_setzero_ps();
-    bool   use_qt_avx512 = false;
+    bool   use_fl_avx512   = false;
+    __m512 lut16_v         = _mm512_setzero_ps();
+    bool   use_fl6_avx512  = false;
+    __m512 lut6_0          = _mm512_setzero_ps();
+    __m512 lut6_1          = _mm512_setzero_ps();
+    __m512 lut6_2          = _mm512_setzero_ps();
+    __m512 lut6_3          = _mm512_setzero_ps();
+    bool   use_qt_avx512   = false;
 #elif defined(__AVX2__) && defined(__FMA__)
-    bool   use_fl_avx2 = false;
-    __m256 lut_lo_v    = _mm256_setzero_ps();
-    __m256 lut_hi_v    = _mm256_setzero_ps();
+    bool   use_fl_avx2   = false;
+    __m256 lut_lo_v      = _mm256_setzero_ps();
+    __m256 lut_hi_v      = _mm256_setzero_ps();
     nqf_cpu_flute4_pshufb_avx2 ptbl{};
-    bool   use_qt_avx2 = false;
+    bool   use_fl6_avx2  = false;
+    bool   use_qt_avx2   = false;
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
     bool   use_fl2_avx2   = false;
+    bool   use_fl8_avx2   = false;
     bool   use_qt_r2_avx2 = false;
+    bool   use_qt_r6_avx2 = false;
+    bool   use_qt_r8_avx2 = false;
 #endif
 
     void init(
@@ -17431,20 +18462,29 @@ struct nqf_cpu_moe_proj_desc {
 
 #if defined(__AVX512F__)
         float lut16_arr[16];
-        use_fl_avx512 = is_flute && fl_bits == 4 && (fl_gs % 16) == 0 && nqf_cpu_flute_extract_lut16(fl_lut_ptr, lut16_arr);
-        lut16_v       = use_fl_avx512 ? _mm512_loadu_ps(lut16_arr) : _mm512_setzero_ps();
-        use_qt_avx512 = !is_flute && qt_R == 4 && qt_L <= 12 && (qt_gs % 16) == 0;
+        use_fl_avx512    = is_flute && fl_bits == 4 && (fl_gs % 16) == 0 && nqf_cpu_flute_extract_lut16(fl_lut_ptr, lut16_arr);
+        lut16_v          = use_fl_avx512 ? _mm512_loadu_ps(lut16_arr) : _mm512_setzero_ps();
+        use_fl6_avx512   = is_flute && fl_bits == 6 && (fl_gs % 16) == 0 && fl_lut_ptr != nullptr;
+        lut6_0           = use_fl6_avx512 ? _mm512_loadu_ps(fl_lut_ptr +  0) : _mm512_setzero_ps();
+        lut6_1           = use_fl6_avx512 ? _mm512_loadu_ps(fl_lut_ptr + 16) : _mm512_setzero_ps();
+        lut6_2           = use_fl6_avx512 ? _mm512_loadu_ps(fl_lut_ptr + 32) : _mm512_setzero_ps();
+        lut6_3           = use_fl6_avx512 ? _mm512_loadu_ps(fl_lut_ptr + 48) : _mm512_setzero_ps();
+        use_qt_avx512    = !is_flute && qt_R == 4 && qt_L <= 12 && (qt_gs % 16) == 0;
 #elif defined(__AVX2__) && defined(__FMA__)
         float lut16_arr[16];
-        use_fl_avx2 = is_flute && fl_bits == 4 && (fl_gs % 16) == 0 && nqf_cpu_flute_extract_lut16(fl_lut_ptr, lut16_arr);
-        lut_lo_v    = use_fl_avx2 ? _mm256_loadu_ps(lut16_arr)     : _mm256_setzero_ps();
-        lut_hi_v    = use_fl_avx2 ? _mm256_loadu_ps(lut16_arr + 8) : _mm256_setzero_ps();
-        ptbl        = use_fl_avx2 ? nqf_cpu_flute4_pshufb_build(lut16_arr) : nqf_cpu_flute4_pshufb_avx2{};
-        use_qt_avx2 = !is_flute && qt_R == 4 && qt_L <= 12 && (qt_gs % 16) == 0;
+        use_fl_avx2    = is_flute && fl_bits == 4 && (fl_gs % 16) == 0 && nqf_cpu_flute_extract_lut16(fl_lut_ptr, lut16_arr);
+        lut_lo_v       = use_fl_avx2 ? _mm256_loadu_ps(lut16_arr)     : _mm256_setzero_ps();
+        lut_hi_v       = use_fl_avx2 ? _mm256_loadu_ps(lut16_arr + 8) : _mm256_setzero_ps();
+        ptbl           = use_fl_avx2 ? nqf_cpu_flute4_pshufb_build(lut16_arr) : nqf_cpu_flute4_pshufb_avx2{};
+        use_fl6_avx2   = is_flute && fl_bits == 6 && (fl_gs % 16) == 0 && fl_lut_ptr != nullptr;
+        use_qt_avx2    = !is_flute && qt_R == 4 && qt_L <= 12 && (qt_gs % 16) == 0;
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
         use_fl2_avx2   = is_flute && fl_bits == 2 && (fl_gs % 8) == 0;
+        use_fl8_avx2   = is_flute && fl_bits == 8 && (fl_gs % 16) == 0 && fl_lut_ptr != nullptr;
         use_qt_r2_avx2 = !is_flute && qt_R == 2 && qt_L <= 12 && (qt_gs % 16) == 0;
+        use_qt_r6_avx2 = !is_flute && qt_R == 6 && qt_L <= 12 && (qt_gs % 16) == 0;
+        use_qt_r8_avx2 = !is_flute && qt_R == 8 && qt_L <= 12 && (qt_gs % 16) == 0;
 #endif
 
         GGML_ASSERT(!csr || (csr->src[0] != nullptr && csr->src[1] != nullptr && csr->src[2] != nullptr &&
@@ -17514,14 +18554,20 @@ struct nqf_cpu_moe_proj_desc {
 #if defined(__AVX512F__)
                 if (use_fl_avx512) {
                     acc = nqf_cpu_flute4_sep_dot_row_avx512(w_row, s_row, lut16_v, x_col, d_in, fl_gs);
+                } else if (use_fl6_avx512) {
+                    acc = nqf_cpu_flute6_dot_row_avx512(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_col, d_in, fl_gs);
                 } else
 #elif defined(__AVX2__) && defined(__FMA__)
                 if (use_fl_avx2) {
                     acc = nqf_cpu_flute4_sep_dot_row_avx2(w_row, s_row, ptbl, lut_lo_v, lut_hi_v, x_col, d_in, fl_gs);
+                } else if (use_fl6_avx2) {
+                    acc = nqf_cpu_flute6_dot_row_avx2(w_row, s_row, fl_lut_ptr, x_col, d_in, fl_gs);
                 } else
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
-                if (use_fl2_avx2) {
+                if (use_fl8_avx2) {
+                    acc = nqf_cpu_flute8_dot_row_avx2(w_row, s_row, fl_lut_ptr, x_col, d_in, fl_gs);
+                } else if (use_fl2_avx2) {
                     acc = nqf_cpu_flute2_dot_row_avx2(w_row, s_row, fl_lut_ptr, x_col, d_in, fl_gs);
                 } else
 #endif
@@ -17559,7 +18605,11 @@ struct nqf_cpu_moe_proj_desc {
                 } else
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
-                if (use_qt_r2_avx2) {
+                if (use_qt_r6_avx2) {
+                    acc = nqf_cpu_qtip_r6_dot_row_avx2(p_row, s_row, i_row, qt_cb_ptr, x_col, d_in, qt_L, qt_gs);
+                } else if (use_qt_r8_avx2) {
+                    acc = nqf_cpu_qtip_r8_dot_row_avx2(p_row, s_row, i_row, qt_cb_ptr, x_col, d_in, qt_L, qt_gs);
+                } else if (use_qt_r2_avx2) {
                     acc = nqf_cpu_qtip_r2_dot_row_avx2(p_row, s_row, i_row, qt_cb_ptr, x_col, d_in, qt_L, qt_gs);
                 } else
 #endif
@@ -17714,29 +18764,43 @@ struct nqf_cpu_moe_proj_desc {
             };
 
 #if defined(__AVX512F__)
-            if (use_fl_avx512 && cnt > 8 && fl_gs <= 1024) {
+            if ((use_fl_avx512 || use_fl6_avx512 || use_fl8_avx2) && cnt > 8 && fl_gs <= 1024) {
                 const int64_t n_groups_fl = d_in / fl_gs;
-                const int64_t grp_bytes   = fl_gs / 2;
+                const int64_t grp_bytes   = ((int64_t) fl_gs * (int64_t) fl_bits) / 8;
                 nqf_cpu_run_tiled_rows_simd(
                     r0, r1, n_groups_fl, fl_gs, x_ptrs, cnt,
                     [&](int64_t r, int64_t g, float * wbuf) {
                         const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * fl_packed->nb[1]);
                         const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * fl_scales->nb[1]);
-                        nqf_cpu_dequant_flute4_sep_grp_avx512(w_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), lut16_v, fl_gs, wbuf);
+                        const float sc = GGML_CPU_FP16_TO_FP32(s_row[g]);
+                        if (use_fl_avx512) {
+                            nqf_cpu_dequant_flute4_sep_grp_avx512(w_row + g * grp_bytes, sc, lut16_v, fl_gs, wbuf);
+                        } else if (use_fl6_avx512) {
+                            nqf_cpu_dequant_flute6_grp_avx512(w_row + g * grp_bytes, sc, lut6_0, lut6_1, lut6_2, lut6_3, fl_gs, wbuf);
+                        } else {
+                            nqf_cpu_dequant_flute8_grp_avx2(w_row + g * grp_bytes, sc, fl_lut_ptr, fl_gs, wbuf);
+                        }
                     },
                     write_fl_row);
                 return;
             }
 #elif defined(__AVX2__) && defined(__FMA__)
-            if (use_fl_avx2 && cnt > 8 && fl_gs <= 1024) {
+            if ((use_fl_avx2 || use_fl6_avx2 || use_fl8_avx2) && cnt > 8 && fl_gs <= 1024) {
                 const int64_t n_groups_fl = d_in / fl_gs;
-                const int64_t grp_bytes   = fl_gs / 2;
+                const int64_t grp_bytes   = ((int64_t) fl_gs * (int64_t) fl_bits) / 8;
                 nqf_cpu_run_tiled_rows_simd(
                     r0, r1, n_groups_fl, fl_gs, x_ptrs, cnt,
                     [&](int64_t r, int64_t g, float * wbuf) {
                         const uint8_t     * w_row = (const uint8_t *)     (p_e + (size_t) r * fl_packed->nb[1]);
                         const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * fl_scales->nb[1]);
-                        nqf_cpu_dequant_flute4_sep_grp_avx2(w_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), ptbl, lut_lo_v, lut_hi_v, fl_gs, wbuf);
+                        const float sc = GGML_CPU_FP16_TO_FP32(s_row[g]);
+                        if (use_fl_avx2) {
+                            nqf_cpu_dequant_flute4_sep_grp_avx2(w_row + g * grp_bytes, sc, ptbl, lut_lo_v, lut_hi_v, fl_gs, wbuf);
+                        } else if (use_fl6_avx2) {
+                            nqf_cpu_dequant_flute6_grp_avx2(w_row + g * grp_bytes, sc, fl_lut_ptr, fl_gs, wbuf);
+                        } else {
+                            nqf_cpu_dequant_flute8_grp_avx2(w_row + g * grp_bytes, sc, fl_lut_ptr, fl_gs, wbuf);
+                        }
                     },
                     write_fl_row);
                 return;
@@ -17794,8 +18858,55 @@ struct nqf_cpu_moe_proj_desc {
                     }
                 } else
 #endif
+#if defined(__AVX512F__)
+                if (use_fl6_avx512) {
+                    for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                        const int32_t k = MIN(8, cnt - j0);
+                        switch (k) {
+                            case 1: res[j0] = nqf_cpu_flute6_dot_row_avx512(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs[j0], d_in, fl_gs); break;
+                            case 2: nqf_cpu_flute6_dot_row_multi_avx512<2>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 3: nqf_cpu_flute6_dot_row_multi_avx512<3>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 4: nqf_cpu_flute6_dot_row_multi_avx512<4>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 5: nqf_cpu_flute6_dot_row_multi_avx512<5>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 6: nqf_cpu_flute6_dot_row_multi_avx512<6>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 7: nqf_cpu_flute6_dot_row_multi_avx512<7>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            default: nqf_cpu_flute6_dot_row_multi_avx512<8>(w_row, s_row, lut6_0, lut6_1, lut6_2, lut6_3, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                        }
+                    }
+                } else
+#elif defined(__AVX2__) && defined(__FMA__)
+                if (use_fl6_avx2) {
+                    for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                        const int32_t k = MIN(8, cnt - j0);
+                        switch (k) {
+                            case 1: res[j0] = nqf_cpu_flute6_dot_row_avx2(w_row, s_row, fl_lut_ptr, x_ptrs[j0], d_in, fl_gs); break;
+                            case 2: nqf_cpu_flute6_dot_row_multi_avx2<2>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 3: nqf_cpu_flute6_dot_row_multi_avx2<3>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 4: nqf_cpu_flute6_dot_row_multi_avx2<4>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 5: nqf_cpu_flute6_dot_row_multi_avx2<5>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 6: nqf_cpu_flute6_dot_row_multi_avx2<6>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 7: nqf_cpu_flute6_dot_row_multi_avx2<7>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            default: nqf_cpu_flute6_dot_row_multi_avx2<8>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                        }
+                    }
+                } else
+#endif
 #if defined(__AVX2__) && defined(__FMA__)
-                if (use_fl2_avx2) {
+                if (use_fl8_avx2) {
+                    for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                        const int32_t k = MIN(8, cnt - j0);
+                        switch (k) {
+                            case 1: res[j0] = nqf_cpu_flute8_dot_row_avx2(w_row, s_row, fl_lut_ptr, x_ptrs[j0], d_in, fl_gs); break;
+                            case 2: nqf_cpu_flute8_dot_row_multi_avx2<2>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 3: nqf_cpu_flute8_dot_row_multi_avx2<3>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 4: nqf_cpu_flute8_dot_row_multi_avx2<4>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 5: nqf_cpu_flute8_dot_row_multi_avx2<5>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 6: nqf_cpu_flute8_dot_row_multi_avx2<6>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            case 7: nqf_cpu_flute8_dot_row_multi_avx2<7>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                            default: nqf_cpu_flute8_dot_row_multi_avx2<8>(w_row, s_row, fl_lut_ptr, x_ptrs + j0, d_in, fl_gs, res + j0); break;
+                        }
+                    }
+                } else if (use_fl2_avx2) {
                     for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
                         const int32_t k = MIN(8, cnt - j0);
                         switch (k) {
@@ -17850,20 +18961,26 @@ struct nqf_cpu_moe_proj_desc {
             };
 
 #if defined(__AVX2__) && defined(__FMA__)
-            if ((qt_R == 4 || qt_R == 2) && qt_L <= 12 && (qt_gs % 16) == 0 && cnt >= 4 && qt_gs <= 1024) {
+            if ((qt_R == 4 || qt_R == 2 || qt_R == 6 || qt_R == 8) && qt_L <= 12 && (qt_gs % 16) == 0 && cnt >= 4 && qt_gs <= 1024) {
                 const int64_t  n_groups_qt = d_in / qt_gs;
                 const uint32_t state_mask  = (1u << (unsigned) qt_L) - 1u;
-                const int64_t  grp_bytes   = (qt_R == 4) ? (qt_gs / 2) : (qt_gs / 4);
+                const int64_t  grp_bytes   = ((int64_t) qt_gs * (int64_t) qt_R) / 8;
                 nqf_cpu_run_tiled_rows_simd(
                     r0, r1, n_groups_qt, qt_gs, x_ptrs, cnt,
                     [&](int64_t r, int64_t g, float * wbuf) {
                         const uint8_t     * p_row = (const uint8_t *)     (p_e + (size_t) r * qt_packed->nb[1]);
                         const ggml_fp16_t * s_row = (const ggml_fp16_t *) (s_e + (size_t) r * qt_scales->nb[1]);
                         const uint16_t    * i_row = (const uint16_t *)    (i_e + (size_t) r * qt_init->nb[1]);
+                        const float    sc   = GGML_CPU_FP16_TO_FP32(s_row[g]);
+                        const uint32_t init = ((uint32_t) i_row[g]) & state_mask;
                         if (qt_R == 4) {
-                            nqf_cpu_dequant_qtip_r4_grp_avx2(p_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), ((uint32_t) i_row[g]) & state_mask, qt_cb_ptr, state_mask, qt_gs, wbuf);
+                            nqf_cpu_dequant_qtip_r4_grp_avx2(p_row + g * grp_bytes, sc, init, qt_cb_ptr, state_mask, qt_gs, wbuf);
+                        } else if (qt_R == 2) {
+                            nqf_cpu_dequant_qtip_r2_grp_avx2(p_row + g * grp_bytes, sc, init, qt_cb_ptr, state_mask, qt_gs, wbuf);
+                        } else if (qt_R == 6) {
+                            nqf_cpu_dequant_qtip_r6_grp_avx2(p_row + g * grp_bytes, sc, init, qt_cb_ptr, state_mask, qt_gs, wbuf);
                         } else {
-                            nqf_cpu_dequant_qtip_r2_grp_avx2(p_row + g * grp_bytes, GGML_CPU_FP16_TO_FP32(s_row[g]), ((uint32_t) i_row[g]) & state_mask, qt_cb_ptr, state_mask, qt_gs, wbuf);
+                            nqf_cpu_dequant_qtip_r8_grp_avx2(p_row + g * grp_bytes, sc, init, qt_cb_ptr, state_mask, qt_gs, wbuf);
                         }
                     },
                     write_qt_row);
@@ -17909,7 +19026,35 @@ struct nqf_cpu_moe_proj_desc {
                 } else
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
-                if (use_qt_r2_avx2) {
+                if (use_qt_r6_avx2) {
+                    for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                        const int32_t k = MIN(8, cnt - j0);
+                        switch (k) {
+                            case 1: res[j0] = nqf_cpu_qtip_r6_dot_row_avx2(p_row, s_row, i_row, qt_cb_ptr, x_ptrs[j0], d_in, qt_L, qt_gs); break;
+                            case 2: nqf_cpu_qtip_r6_dot_row_multi_avx2<2>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 3: nqf_cpu_qtip_r6_dot_row_multi_avx2<3>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 4: nqf_cpu_qtip_r6_dot_row_multi_avx2<4>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 5: nqf_cpu_qtip_r6_dot_row_multi_avx2<5>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 6: nqf_cpu_qtip_r6_dot_row_multi_avx2<6>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 7: nqf_cpu_qtip_r6_dot_row_multi_avx2<7>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            default: nqf_cpu_qtip_r6_dot_row_multi_avx2<8>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                        }
+                    }
+                } else if (use_qt_r8_avx2) {
+                    for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
+                        const int32_t k = MIN(8, cnt - j0);
+                        switch (k) {
+                            case 1: res[j0] = nqf_cpu_qtip_r8_dot_row_avx2(p_row, s_row, i_row, qt_cb_ptr, x_ptrs[j0], d_in, qt_L, qt_gs); break;
+                            case 2: nqf_cpu_qtip_r8_dot_row_multi_avx2<2>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 3: nqf_cpu_qtip_r8_dot_row_multi_avx2<3>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 4: nqf_cpu_qtip_r8_dot_row_multi_avx2<4>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 5: nqf_cpu_qtip_r8_dot_row_multi_avx2<5>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 6: nqf_cpu_qtip_r8_dot_row_multi_avx2<6>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            case 7: nqf_cpu_qtip_r8_dot_row_multi_avx2<7>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                            default: nqf_cpu_qtip_r8_dot_row_multi_avx2<8>(p_row, s_row, i_row, qt_cb_ptr, x_ptrs + j0, d_in, qt_L, qt_gs, res + j0); break;
+                        }
+                    }
+                } else if (use_qt_r2_avx2) {
                     for (int32_t j0 = 0; j0 < cnt; j0 += 8) {
                         const int32_t k = MIN(8, cnt - j0);
                         switch (k) {
