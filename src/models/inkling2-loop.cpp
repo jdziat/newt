@@ -49,7 +49,24 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
+        if (params.mctx == nullptr) {
+            return false;
+        }
+        const bool use_iswa = (hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+        mctx_base = use_iswa
+                ? static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx)->get_attn()->get_base()
+                : static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_attn();
+        mctx_swa = use_iswa
+                ? static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx)->get_attn()->get_swa()
+                : nullptr;
+
         if ((int64_t) params.ubatch.n_tokens != n_tokens_built) {
+            return false;
+        }
+        if ((mctx_base != nullptr) != (rel_idx_base != nullptr)) {
+            return false;
+        }
+        if ((mctx_swa != nullptr) != (rel_idx_swa != nullptr)) {
             return false;
         }
         if (mctx_base != nullptr && mctx_base->get_n_kv() != n_kv_base_built) {
@@ -272,14 +289,16 @@ llm_build_inkling2_loop::llm_build_inkling2_loop(const llama_model & model, cons
                 (kv_head * n_embd_r_total + off) * sizeof(float));
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_conv, dst_slice));
         if (mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && n_seq_tokens >= 2) {
-            const int64_t srow0 = (int64_t) mctx_recr->get_size();
-            for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
-                ggml_tensor * snap = ggml_view_2d(
-                        ctx0, bx, d_conv, C, bx->nb[1], (size_t) (t + 1) * bx->nb[0]);
-                ggml_tensor * snap_dst = ggml_view_2d(
-                        ctx0, conv_state, d_conv, C, d_conv * sizeof(float),
-                        (size_t) ((srow0 + t) * n_embd_r_total + off) * sizeof(float));
-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, snap, snap_dst));
+            const int64_t srow0 = mctx_recr->get_spec_row_base_for_cell(kv_head);
+            if (srow0 >= 0) {
+                for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
+                    ggml_tensor * snap = ggml_view_2d(
+                            ctx0, bx, d_conv, C, bx->nb[1], (size_t) (t + 1) * bx->nb[0]);
+                    ggml_tensor * snap_dst = ggml_view_2d(
+                            ctx0, conv_state, d_conv, C, d_conv * sizeof(float),
+                            (size_t) ((srow0 + t) * n_embd_r_total + off) * sizeof(float));
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, snap, snap_dst));
+                }
             }
         }
 
@@ -324,14 +343,16 @@ llm_build_inkling2_loop::llm_build_inkling2_loop(const llama_model & model, cons
                 (kv_head * n_embd_r_total + off) * sizeof(float));
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_conv, dst_slice));
         if (mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && n_seq_tokens >= 2) {
-            const int64_t srow0 = (int64_t) mctx_recr->get_size();
-            for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
-                ggml_tensor * snap = ggml_view_2d(
-                        ctx0, bx, d_conv, C, bx->nb[1], (size_t) (t + 1) * bx->nb[0]);
-                ggml_tensor * snap_dst = ggml_view_2d(
-                        ctx0, conv_state, d_conv, C, d_conv * sizeof(float),
-                        (size_t) ((srow0 + t) * n_embd_r_total + off) * sizeof(float));
-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, snap, snap_dst));
+            const int64_t srow0 = mctx_recr->get_spec_row_base_for_cell(kv_head);
+            if (srow0 >= 0) {
+                for (int64_t t = 0; t + 1 < n_seq_tokens; ++t) {
+                    ggml_tensor * snap = ggml_view_2d(
+                            ctx0, bx, d_conv, C, bx->nb[1], (size_t) (t + 1) * bx->nb[0]);
+                    ggml_tensor * snap_dst = ggml_view_2d(
+                            ctx0, conv_state, d_conv, C, d_conv * sizeof(float),
+                            (size_t) ((srow0 + t) * n_embd_r_total + off) * sizeof(float));
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, snap, snap_dst));
+                }
             }
         }
 
