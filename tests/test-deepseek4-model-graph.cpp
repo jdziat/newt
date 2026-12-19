@@ -123,7 +123,7 @@ static fixtures load_fixtures(const std::string & dir) {
 static llama_model * load(const std::string & path) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = g_dev ? 99 : 0;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     CHECK(m != nullptr);
     return m;
@@ -311,10 +311,10 @@ static void zero_tensor(ggml_tensor * t) { std::vector<float> z(ggml_nelements(t
 // persistent state of every main layer (window ring; Compressor ring + entries; the Indexer's, ratio 4), sized for n_ctx positions
 static void states_init(layer_states & S, const llama_model & m, ggml_backend_t cpu, int64_t n_ctx) {
     const auto & hp = m.hparams;
-    ggml_init_params rp = { ggml_tensor_overhead() * 16 * hp.n_layer, nullptr, true };
+    ggml_init_params rp = { ggml_tensor_overhead() * 16 * hp.n_layer(), nullptr, true };
     S.ctx = ggml_init(rp);
-    S.st.assign(hp.n_layer, dsv4_attn_state());
-    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+    S.st.assign(hp.n_layer(), dsv4_attn_state());
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
         auto & st = S.st[il];
         const int64_t hd = m.layers[il].dsv4.wkv->ne[1];
         const int64_t r = hp.compress_ratio(il);
@@ -389,7 +389,7 @@ static void upload_inputs(const dsv4_attn_state & st, const ubatch_host & ub) {
 // ---- graph-node census (Task 12.5 step 4) ------------------------------------------------------------------------------------------------------------
 // ggml_graph_n_nodes of the V4 decode graph, by layer type and by builder section, plus an op histogram. Nodes depend on the layer TYPE (ratio 0 / 4 / 128, hash or bias
 // router) and not on the dimensions (asserted: the 16-head / 8-group model has the same counts), so the production count is the type counts times the production
-// layer mix (43 = 2 ratio-0 hash + 1 ratio-4 hash + 20 ratio-4 + 20 ratio-128). Direct builds of build_dsv4_model_graph (no backend compute): hparams.n_layer is truncated
+// layer mix (43 = 2 ratio-0 hash + 1 ratio-4 hash + 20 ratio-4 + 20 ratio-128). Direct builds of build_dsv4_model_graph (no backend compute): hparams.n_layer() is truncated
 // to k layers and the counts are differenced. DSV4_CENSUS=1 prints the table.
 struct census {
     int total = 0, compute = 0;                 // compute = without VIEW / RESHAPE / PERMUTE / TRANSPOSE / NONE (no kernel launch)
@@ -412,8 +412,8 @@ static census census_of(const ggml_cgraph * gf, int from = 0) {
 // the whole model graph of the first n_layers layers for T tokens at pos0 (state capacity n_ctx), padded = the buckets of the graph-shape contract
 static census model_census(llama_model & m, ggml_backend_t cpu, int n_layers, int64_t pos0, int T, bool padded, int64_t n_ctx = 192) {
     auto & hp = m.hparams;
-    const uint32_t save = hp.n_layer;
-    hp.n_layer = (uint32_t) n_layers;
+    const uint32_t save = hp.n_layer_all;
+    hp.n_layer_all = (uint32_t) n_layers + hp.n_layer_nextn;
     layer_states S;
     if (n_layers > 0) states_init(S, m, cpu, n_ctx);   // zero layers (the embedding + head base graph) have no state tensors to allocate
     ggml_init_params ip = { 256u * 1024 * 1024, nullptr, true };
@@ -438,7 +438,7 @@ static census model_census(llama_model & m, ggml_backend_t cpu, int n_layers, in
     }
     ggml_free(ctx0);
     if (n_layers > 0) states_free(S);
-    hp.n_layer = save;
+    hp.n_layer_all = save;
     return c;
 }
 
@@ -488,7 +488,7 @@ static void test_graph_node_census(llama_model & f32, llama_model & g8, ggml_bac
     printf("graph_node_census\n");
     const bool show = getenv("DSV4_CENSUS") != nullptr;
     auto & hp = f32.hparams;
-    CHECK(hp.n_layer == 6 && hp.compress_ratio(0) == 0 && hp.compress_ratio(1) == 0 && hp.compress_ratio(2) == 4 && hp.compress_ratio(3) == 128);
+    CHECK(hp.n_layer() == 6 && hp.compress_ratio(0) == 0 && hp.compress_ratio(1) == 0 && hp.compress_ratio(2) == 4 && hp.compress_ratio(3) == 128);
     const int64_t n_ctx = 192;
     const int64_t POS = 150;                      // decode at position 150: ratio 4 has 37 complete entries, ratio 128 has 1 (the compressed branches exist)
     struct row { const char * what; int il; };
@@ -536,13 +536,14 @@ static void test_graph_node_census(llama_model & f32, llama_model & g8, ggml_bac
     // The one dimension a layer's node count depends on: the routed-expert sum is a loop over n_expert_used (a VIEW and an ADD per used expert). Measured, not assumed:
     // MoE section of a bias-routed layer (2: ratio 4, 3: ratio 128) with n_expert_used forced from 2 to 6 (the production top-k; the tiny model has 6 experts). The hash
     // layers cannot be forced (tid2eid is [2, vocab]) but share the loop. The result is the same for every layer type.
-    const uint32_t used_save = f32.hparams.n_expert_used;
+    const auto used_save_arr = f32.hparams.n_expert_used_arr;
+    const uint32_t used_save = f32.hparams.n_expert_used();
     const int moe2 = section_census(f32, cpu, 3, 3, POS, 1).total;
     const int moe2_l2 = section_census(f32, cpu, 2, 3, POS, 1).total;
-    f32.hparams.n_expert_used = 6;
+    f32.hparams.n_expert_used_arr.fill(6);
     const int moe6 = section_census(f32, cpu, 3, 3, POS, 1).total;
     const int moe6_l2 = section_census(f32, cpu, 2, 3, POS, 1).total;
-    f32.hparams.n_expert_used = used_save;
+    f32.hparams.n_expert_used_arr = used_save_arr;
     const int d_used = moe6 - moe2;
     // with the MOESUM fusion (the default) the routed sum is ONE node whatever n_expert_used is, so the node count no longer depends on the top-k at all
     const bool wsum = (dsv4_fuse_from_env() & DSV4_FUSE_MOESUM) != 0;
@@ -638,8 +639,8 @@ static std::vector<float> run_model(llama_model & m, ggml_backend_t cpu, const s
         ggml_tensor * tok = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, T);
         ggml_set_input(tok);
         std::vector<dsv4_attn_state> st = S.st;
-        std::vector<ubatch_host> ub(hp.n_layer);
-        for (uint32_t il = 0; il < hp.n_layer; ++il) make_inputs(ctx0, st[il], hp.dsv4_window, hp.compress_ratio(il), n_ctx, pos0, T, ub[il]);
+        std::vector<ubatch_host> ub(hp.n_layer());
+        for (uint32_t il = 0; il < hp.n_layer(); ++il) make_inputs(ctx0, st[il], hp.dsv4_window, hp.compress_ratio(il), n_ctx, pos0, T, ub[il]);
         dsv4_graph_ctx g = make_g(m, ctx0, gf, rc.fuse);
         g.fused_mhc = rc.fused;
         g.act_sim = rc.act_sim;
@@ -666,15 +667,15 @@ static std::vector<float> run_model(llama_model & m, ggml_backend_t cpu, const s
             }
         } else { CHECK(ggml_gallocr_alloc_graph(galloc, gf)); }
         ggml_backend_tensor_set(tok, tokens.data() + pos0, 0, (size_t) T * 4);
-        for (uint32_t il = 0; il < hp.n_layer; ++il) upload_inputs(st[il], ub[il]);
+        for (uint32_t il = 0; il < hp.n_layer(); ++il) upload_inputs(st[il], ub[il]);
         CHECK((sched ? ggml_backend_sched_graph_compute(sched, gf) : ggml_backend_graph_compute(cpu, gf)) == GGML_STATUS_SUCCESS);
         std::vector<float> v(ggml_nelements(logits));
         ggml_backend_tensor_get(logits, v.data(), 0, v.size() * 4);
         out.insert(out.end(), v.begin(), v.end());
         if (rc.layers) {
-            CHECK(lo.size() == hp.n_layer);
-            rc.layers->resize(hp.n_layer);
-            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            CHECK(lo.size() == hp.n_layer());
+            rc.layers->resize(hp.n_layer());
+            for (uint32_t il = 0; il < hp.n_layer(); ++il) {
                 std::vector<float> h(ggml_nelements(lo[il]));
                 ggml_backend_tensor_get(lo[il], h.data(), 0, h.size() * 4);
                 auto & dst = (*rc.layers)[il];
@@ -770,8 +771,8 @@ static void test_dspark_taps_keep_layer_out(llama_model & f32, ggml_backend_t cp
     run_cfg rc; rc.layers = &layers; rc.taps = &taps;
     const auto got = run_model(f32, cpu, tok, single((int) T), rc);
     expect_close("logits with the taps requested", got, f["f32.base20.logits"], F32_TOL);
-    CHECK(layers.size() == hp.n_layer && taps.size() == hp.dsv4_dspark_n_target);
-    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+    CHECK(layers.size() == hp.n_layer() && taps.size() == hp.dsv4_dspark_n_target);
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
         CHECK((int64_t) layers[il].size() == E * hc * T);
         CHECK(rel_diff(layers[il], f["f32.base20.layer" + std::to_string(il)]) < F32_TOL);
     }
@@ -1361,7 +1362,7 @@ static void test_decode_equals_prefill_logits(llama_model & f32, ggml_backend_t 
 // layers (RefModel.forward(layers=[1,2,4,5]), f32 control weights). Layer 0 of the subset is the original hash layer 1, so a wrong per-layer hash flag fails here.
 static void test_layer_subset_matches_reference(llama_model & sub, ggml_backend_t cpu, const fixtures & f) {
     printf("layer_subset_matches_reference\n");
-    CHECK(sub.hparams.n_layer == 4 && sub.hparams.dsv4_is_subset);
+    CHECK(sub.hparams.n_layer() == 4 && sub.hparams.dsv4_is_subset);
     const auto tok = tokens_of(f, "tok20");
     std::vector<std::vector<float>> layers;
     run_cfg rc; rc.layers = &layers;
@@ -1484,9 +1485,9 @@ static void test_dump_layers_equals_layer_out(llama_model & m, ggml_backend_t cp
     CHECK(man["format"] == "llama-dsv4-dump-1" && man["dtype"] == "float32");
     CHECK(man["n_embd"] == (int64_t) hp.n_embd && man["hc"] == (int64_t) hp.hc_mult && man["n_tokens"] == (int64_t) tok.size());
     CHECK(man["tokens"].get<std::vector<int32_t>>() == tok);
-    CHECK(man["layers"].size() == hp.n_layer && man["ubatches"].size() == chunks.size());
+    CHECK(man["layers"].size() == hp.n_layer() && man["ubatches"].size() == chunks.size());
     const size_t stride = (size_t) hp.hc_mult * hp.n_embd;
-    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
         const auto & L = man["layers"][il];
         CHECK(L["index"] == (int) il && L["original_id"] == (int) hp.dsv4_original_layer(il));
         const auto raw = slurp(dir + "/" + L["residual"].get<std::string>());
@@ -1499,9 +1500,9 @@ static void test_dump_layers_equals_layer_out(llama_model & m, ggml_backend_t cp
         snprintf(b, sizeof b, "dumped layer %u vs reference", il);
         expect_close(b, got, f["f32.base20.layer" + std::to_string(il)], F32_TOL);
         const auto ids = slurp(dir + "/" + L["experts"].get<std::string>());
-        CHECK(ids.size() == tok.size() * hp.n_expert_used * 4);
+        CHECK(ids.size() == tok.size() * hp.n_expert_used() * 4);
         const int32_t * e = (const int32_t *) ids.data();
-        for (size_t i = 0; i < tok.size() * hp.n_expert_used; ++i) CHECK(e[i] >= 0 && e[i] < (int32_t) hp.n_expert);
+        for (size_t i = 0; i < tok.size() * hp.n_expert_used(); ++i) CHECK(e[i] >= 0 && e[i] < (int32_t) hp.n_expert);
         // the build's indexer selection: ratio-4 layers only; per token, the complete entries (idx < (t + 1) / 4) are ALL selected while there are <= K of them, else exactly K
         CHECK(man["act_sim"] == "none");                                   // the RESOLVED mode (the environment of this test), never the raw string
         if (hp.compress_ratio(il) == 4) {
@@ -1523,7 +1524,7 @@ static void test_dump_layers_equals_layer_out(llama_model & m, ggml_backend_t cp
             std::vector<int32_t> tab((size_t) ggml_nelements(t2e));
             ggml_backend_tensor_get(t2e, tab.data(), 0, tab.size() * 4);
             for (size_t i = 0; i < tok.size(); ++i) {
-                for (uint32_t k = 0; k < hp.n_expert_used; ++k) CHECK(e[i * hp.n_expert_used + k] == tab[(size_t) tok[i] * hp.n_expert_used + k]);
+                for (uint32_t k = 0; k < hp.n_expert_used(); ++k) CHECK(e[i * hp.n_expert_used() + k] == tab[(size_t) tok[i] * hp.n_expert_used() + k]);
             }
         }
     }

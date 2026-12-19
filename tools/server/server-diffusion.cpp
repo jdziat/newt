@@ -232,7 +232,7 @@ static void krea2_isolate_reference_subject(struct llama_image & im) {
 
 static void warn_if_cfg_scale_ignored(
     json & warnings,
-    const nlohmann::ordered_json & body,
+    const json & body,
     enum llama_diffusion_type type,
     float cfg_scale
 ) {
@@ -854,13 +854,13 @@ static json lora_params_record(const server_diffusion_model_registry & registry,
 static void annotate_history_lora(json & row) {
     json name  = nullptr;
     json scale = nullptr;
-    const auto params = row.find("params");
-    if (params != row.end() && params->is_object()) {
-        const auto lora = params->find("lora");
-        if (lora != params->end() && lora->is_object()) {
-            std::string id = lora->value("name", std::string());
+    if (row.contains("params") && row["params"].is_object()) {
+        const auto & params = row["params"];
+        if (params.contains("lora") && params["lora"].is_object()) {
+            const auto & lora = params["lora"];
+            std::string id = lora.value("name", std::string());
             if (id.empty()) {
-                const std::string path = lora->value("path", std::string());
+                const std::string path = lora.value("path", std::string());
                 if (!path.empty()) {
                     id = std::filesystem::path(path).filename().string();
                 }
@@ -869,8 +869,7 @@ static void annotate_history_lora(json & row) {
                 name = id;
                 // The recorded number VERBATIM, not re-read through a float:
                 // round-tripping 0.8 through float prints 0.800000011920929.
-                const auto s = lora->find("scale");
-                scale = (s != lora->end() && s->is_number()) ? *s : json(1.0);
+                scale = (lora.contains("scale") && lora["scale"].is_number()) ? lora["scale"] : json(1.0);
             }
         }
     }
@@ -1063,12 +1062,12 @@ server_diffusion_routes::server_diffusion_routes(const common_params & params,
             return make_error("'eta' must be finite and in [0,1]", 400);
         }
         if (body.contains("seed") && (!body["seed"].is_number_integer() ||
-            (body["seed"].is_number_unsigned() && body["seed"].get<uint64_t>() > (uint64_t)INT64_MAX))) {
+            (body["seed"].dump()[0] != '-' && body["seed"].get<uint64_t>() > (uint64_t)INT64_MAX))) {
             return make_error("'seed' must be an int64 integer", 400);
         }
         int64_t seed = json_value(body, "seed", (int64_t)-1);
-        if (body.contains("n") && (!body["n"].is_number_integer() || body["n"] < 1 ||
-                                   body["n"] > MAX_IMAGES_PER_REQUEST)) {
+        if (body.contains("n") && (!body["n"].is_number_integer() || body["n"].get<int64_t>() < 1 ||
+                                   body["n"].get<int64_t>() > MAX_IMAGES_PER_REQUEST)) {
             return make_error("'n' must be an integer between 1 and " + std::to_string(MAX_IMAGES_PER_REQUEST), 400);
         }
         int n = json_value(body, "n", 1);
@@ -2712,7 +2711,7 @@ server_diffusion_routes::server_diffusion_routes(const common_params & params,
         if (const std::string tjob = diffusion_train_active_job(); !tjob.empty()) {
             return diffusion_training_busy(tjob);
         }
-        json body = json::parse(req.body, nullptr, false);
+        json body = json::parse_no_throw(req.body);
         if (body.is_discarded()) {
             return make_error("Invalid JSON body", 400);
         }
@@ -3003,7 +3002,7 @@ server_diffusion_routes::server_diffusion_routes(const common_params & params,
         if (const std::string tjob = diffusion_train_active_job(); !tjob.empty()) {
             return diffusion_training_busy(tjob);
         }
-        json body = json::parse(req.body, nullptr, false);
+        json body = json::parse_no_throw(req.body);
         if (body.is_discarded()) {
             return make_error("Invalid JSON body", 400);
         }
@@ -3124,7 +3123,7 @@ server_diffusion_routes::server_diffusion_routes(const common_params & params,
         if (const std::string tjob = diffusion_train_active_job(); !tjob.empty()) {
             return diffusion_training_busy(tjob);
         }
-        json body = json::parse(req.body, nullptr, false);
+        json body = json::parse_no_throw(req.body);
         if (body.is_discarded()) {
             return make_error("Invalid JSON body", 400);
         }
@@ -3186,7 +3185,7 @@ server_diffusion_routes::server_diffusion_routes(const common_params & params,
         if (const std::string tjob = diffusion_train_active_job(); !tjob.empty()) {
             return diffusion_training_busy(tjob);
         }
-        json body = json::parse(req.body, nullptr, false);
+        json body = json::parse_no_throw(req.body);
         if (body.is_discarded()) {
             return make_error("Invalid JSON body", 400);
         }
@@ -4049,7 +4048,7 @@ json server_diffusion_routes::auto_download_missing_components(
                 c = '_';
             }
         }
-        std::string cache_path = fs_get_cache_directory() + cache_filename;
+        std::string cache_path = (fs_get_cache_directory() / cache_filename).string();
         if (std::filesystem::exists(cache_path)) {
             LOG_INF("auto_download: %s already in cache: %s\n", comp.description.c_str(), cache_path.c_str());
 

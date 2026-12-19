@@ -156,7 +156,7 @@ struct single_ref {
     int                  V     = 0;
     void load(const std::string & path, const llama_context_params & cp) {
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = 0;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
         model = llama_model_load_from_file(path.c_str(), mp);
         CHECK(model);
         V = n_vocab_of(model);
@@ -222,7 +222,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
             comm->set_spin_us(200);
             tp_worker_config wc;
             wc.mparams = llama_model_default_params();
-            wc.mparams.use_mmap = false; wc.mparams.n_gpu_layers = 0;
+            wc.mparams.load_mode = LLAMA_LOAD_MODE_NONE; wc.mparams.n_gpu_layers = 0;
             wc.n_threads = g_nt; wc.n_threads_batch = g_nt;
             std::string e;
             tp_worker_session sess;
@@ -246,7 +246,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
     if (!tp_hub_send_bringup(*g.hub, path, cp, &e)) { if (err) *err = e; return false; }
     g.cfg0.comm = g.hub.get(); g.cfg0.rank = 0; g.cfg0.n_ranks = 3; g.cfg0.shares = shares; g.cfg0.stream_to_workers = true;
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
     g.model = llama_model_load_from_file(path.c_str(), mp);
     CHECK(g.model);
     g.ctx = llama_init_from_model(g.model, cp);
@@ -933,7 +933,7 @@ static std::vector<int32_t> dspark_flow(llama_context * ctx, common_speculative 
     }
     int32_t id = dsv4_spec_argmax(tgt->logits(0), V);
     int64_t last_s0 = (int64_t) prompt.size() - 1, last_n = 1;     // the output rows of the last decode: positions last_s0 .. last_s0 + last_n - 1
-    if (spec) common_speculative_begin(spec, llama_tokens(prompt.begin(), prompt.end()));
+    if (spec) common_speculative_begin(spec, 0, llama_tokens(prompt.begin(), prompt.end()));
     while ((int) out.size() < n_gen) {
         std::vector<int32_t> draft;
         if (expected && h2) {   // the INDEPENDENT reference: a second draft state fed from the context's output rows (llama_get_embeddings_raw_ith), not from the host ring
@@ -953,11 +953,20 @@ static std::vector<int32_t> dspark_flow(llama_context * ctx, common_speculative 
             std::vector<int32_t> ids((size_t) llama_dsv4_draft_block(h2));
             std::vector<float> conf(ids.size());
             CHECK(llama_dsv4_draft_run(h2, id, ids.data(), conf.data()));
-            ids.resize((size_t) std::min<int>((int) ids.size(), sp.n_max));
+            ids.resize((size_t) std::min<int>((int) ids.size(), sp.draft.n_max));
             expected->push_back(ids);
         }
         if (spec) {
-            const llama_tokens d = common_speculative_draft(spec, sp, llama_tokens(hist.begin(), hist.end()), id);
+            llama_tokens htoks(hist.begin(), hist.end());
+            llama_tokens d;
+            auto & dp = common_speculative_get_draft_params(spec, 0);
+            dp.drafting = true;
+            dp.n_max    = sp.draft.n_max;
+            dp.pos0     = (llama_pos) htoks.size();
+            dp.id_last  = id;
+            dp.prompt   = &htoks;
+            dp.result   = &d;
+            common_speculative_draft(spec);
             draft.assign(d.begin(), d.end());
             if (drafts) drafts->push_back(draft);
         }
@@ -971,7 +980,7 @@ static std::vector<int32_t> dspark_flow(llama_context * ctx, common_speculative 
         hist.push_back(id); out.push_back(id);
         for (int i = 0; i < n_acc; ++i) { hist.push_back(draft[(size_t) i]); out.push_back(draft[(size_t) i]); }
         if (n_acc < (int) draft.size()) CHECKF(tgt->seq_rm((int64_t) hist.size()), "seq_rm of the rejected tail");
-        if (spec) common_speculative_accept(spec, (uint16_t) n_acc);
+        if (spec) common_speculative_accept(spec, 0, (uint16_t) n_acc);
         if (st) { st->steps++; st->drafted += draft.size(); st->accepted += (uint64_t) n_acc; st->rows += batch.size(); }
         id = bonus;
     }
@@ -987,13 +996,18 @@ static void test_tp_dspark_spec_flow() {
     setenv("LLAMA_DSPARK_THREADS", "2", 1);
     fixture f; f.up();
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
     llama_model * dft = llama_model_load_from_file((g_dir + "/dsv4-tiny-stages-f32.gguf").c_str(), mp);
     CHECK(dft);
+    llama_context_params cp_dft = llama_context_default_params();
+    cp_dft.n_ctx = 64; cp_dft.n_batch = 64; cp_dft.n_ubatch = 64;
+    llama_context * ctx_dft = llama_init_from_model(dft, cp_dft);
+    CHECK(ctx_dft);
     common_params_speculative sp;
-    sp.type = COMMON_SPECULATIVE_TYPE_DSPARK;
-    sp.n_max = 5;
-    sp.model_dft = dft;
+    sp.types = { COMMON_SPECULATIVE_TYPE_DSPARK };
+    sp.draft.n_max = 5;
+    sp.draft.ctx_tgt = f.g.ctx;
+    sp.draft.ctx_dft = ctx_dft;
     const auto p32 = random_tokens(24, f.V, 47);
     const std::vector<int32_t> prompt(p32.begin(), p32.end());
     const int N = 200;
@@ -1002,7 +1016,7 @@ static void test_tp_dspark_spec_flow() {
     llama_memory_clear(f.mtp(), true);
     // the block-equality checks below need the full block of every step: Task 16E's adaptive length / gate off for them (an adaptive flow follows at the end)
     setenv("LLAMA_DSPARK_ADAPT", "0", 1);
-    common_speculative * spec = common_speculative_init(sp, f.g.ctx);
+    common_speculative * spec = common_speculative_init(sp, 1);
     CHECK(spec);
     dspark_flow_stats st;
     std::vector<std::vector<int32_t>> drafts_tp, expected_tp;
@@ -1017,6 +1031,7 @@ static void test_tp_dspark_spec_flow() {
     if (got != plain) {
         size_t i = 0; while (i < got.size() && got[i] == plain[i]) i++;
         printf("    spec output differs from plain TP greedy at token %zu (a near-tie flip of the verify-batch shape)\n", i);
+        llama_free(ctx_dft);
         llama_model_free(dft);
         throw near_tie_flip{ g_flip_band * 0.5 };
     }
@@ -1031,12 +1046,13 @@ static void test_tp_dspark_spec_flow() {
     }
     {   // the SAME flow on the single process: the draft state fed from the single-process host ring proposes the same blocks as the one fed from the TP rank-0 ring
         llama_memory_clear(f.mref(), true);
-        common_speculative * spec1 = common_speculative_init(sp, f.ref.ctx);
+        sp.draft.ctx_tgt = f.ref.ctx;
+        common_speculative * spec1 = common_speculative_init(sp, 1);
         CHECK(spec1);
         std::vector<std::vector<int32_t>> drafts_1;
         const auto got1 = dspark_flow(f.ref.ctx, spec1, sp, prompt, N, nullptr, &drafts_1);
         common_speculative_free(spec1);
-        if (got1 != got) { printf("    single-process spec output differs from the TP one (a near-tie flip of this stream)\n"); llama_model_free(dft); throw near_tie_flip{ g_flip_band * 0.5 }; }
+        if (got1 != got) { printf("    single-process spec output differs from the TP one (a near-tie flip of this stream)\n"); llama_free(ctx_dft); llama_model_free(dft); throw near_tie_flip{ g_flip_band * 0.5 }; }
         CHECK(drafts_1.size() == drafts_tp.size());
         size_t same = 0;
         for (size_t i = 0; i < drafts_tp.size(); ++i) same += drafts_tp[i] == drafts_1[i];
@@ -1047,17 +1063,19 @@ static void test_tp_dspark_spec_flow() {
         // confidence / cost rule cuts blocks and the gate closes: strictly fewer drafted tokens than the always-draft flow above)
         unsetenv("LLAMA_DSPARK_ADAPT");
         llama_memory_clear(f.mtp(), true);
-        common_speculative * spec_a = common_speculative_init(sp, f.g.ctx);
+        sp.draft.ctx_tgt = f.g.ctx;
+        common_speculative * spec_a = common_speculative_init(sp, 1);
         CHECK(spec_a);
         dspark_flow_stats sa;
         const auto got_a = dspark_flow(f.g.ctx, spec_a, sp, prompt, N, &sa);
         common_speculative_free(spec_a);
         printf("    adaptive: %llu verify steps, %llu drafted (always-draft: %llu), %llu accepted\n", (unsigned long long) sa.steps, (unsigned long long) sa.drafted,
                (unsigned long long) st.drafted, (unsigned long long) sa.accepted);
-        if (got_a != plain) { printf("    adaptive spec output differs from plain TP greedy (a near-tie flip of the verify-batch shape)\n"); llama_model_free(dft); throw near_tie_flip{ g_flip_band * 0.5 }; }
+        if (got_a != plain) { printf("    adaptive spec output differs from plain TP greedy (a near-tie flip of the verify-batch shape)\n"); llama_free(ctx_dft); llama_model_free(dft); throw near_tie_flip{ g_flip_band * 0.5 }; }
         CHECKF(sa.drafted < st.drafted, "the adaptive policy did not reduce the drafted tokens (%llu vs %llu)", (unsigned long long) sa.drafted, (unsigned long long) st.drafted);
         check_in_step(f.g, "after the adaptive dspark flow");
     }
+    llama_free(ctx_dft);
     llama_model_free(dft);
     f.down();
     unsetenv("LLAMA_DSV4_DSPARK_HIDDEN");

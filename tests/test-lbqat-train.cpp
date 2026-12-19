@@ -141,7 +141,7 @@ static std::vector<std::vector<float>> attention_grads(ggml_backend_t be, int va
     ggml_tensor * qp = ggml_permute(x, q, 0, 2, 1, 3), * kp = ggml_permute(x, k, 0, 2, 1, 3), * vp = ggml_permute(x, v, 0, 2, 1, 3);
     if (kv_f16 && variant == 0) { kp = ggml_cast(x, kp, GGML_TYPE_F16); vp = ggml_cast(x, vp, GGML_TYPE_F16); }
     ggml_tensor * a;
-    if (variant == 0) { a = ggml_flash_attn_ext(x, qp, kp, vp, mask, 1.0f/std::sqrt((float) D), 0.0f, 0.0f); ggml_flash_attn_ext_set_prec(a, GGML_PREC_F32); }
+    if (variant == 0) { a = ggml_flash_attn_ext(x, qp, kp, vp, mask, 1.0f/std::sqrt((float) D), 0.0f, 0.0f); ggml_prec_set_acc(a, GGML_PREC_F32); }
     else {
         ggml_tensor * kq = ggml_soft_max_ext(x, ggml_mul_mat(x, kp, qp), mask, 1.0f/std::sqrt((float) D), 0.0f);
         a = ggml_cont(x, ggml_permute(x, ggml_mul_mat(x, ggml_cont(x, ggml_permute(x, vp, 1, 0, 2, 3)), kq), 0, 2, 1, 3));
@@ -212,7 +212,7 @@ struct env {
 
 // library logits of a GGUF for the first SEQ ids
 static std::vector<float> library_logits(const std::string & path, const std::vector<int32_t> & ids) {
-    llama_model_params mp = llama_model_default_params(); mp.use_mmap = false;
+    llama_model_params mp = llama_model_default_params(); mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = g_gpu ? -1 : 0;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     if (!m) { fprintf(stderr, "cannot load %s\n", path.c_str()); exit(2); }
     llama_context_params cp = llama_context_default_params();
@@ -241,7 +241,7 @@ static std::vector<float> native_logits(env & e, const lbq_student * st, const s
     lbq_graph_in in = { tok, pos, mask };
     lbq_graph_out o = lbq_forward(x, e.dense, in, [&](int il, int w, ggml_tensor * h) {
         if (st) return llama_lb_linear_train(x, st->path[il][w], h, 100.0f, true);
-        ggml_tensor * y = ggml_mul_mat(x, e.dense.layer[il].lin[w], h); ggml_mul_mat_set_prec(y, GGML_PREC_F32); return y;
+        ggml_tensor * y = ggml_mul_mat(x, e.dense.layer[il].lin[w], h); ggml_prec_set_acc(y, GGML_PREC_F32); return y;
     }, false, false);
     ggml_set_output(o.logits);
     ggml_cgraph * gf = ggml_new_graph_custom(x, nodes, false);

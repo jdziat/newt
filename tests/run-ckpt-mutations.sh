@@ -20,6 +20,6 @@ g++ -std=c++17 -O1 -I"$W" "$ROOT/tests/test-ckpt.cpp" "$W/ckpt.cpp" "$ROOT/src/l
 mutate "verify-ignores-sha256"   's/if \(hex != f\.sha256\)/if (false \&\& hex != f.sha256)/'
 mutate "verify-ignores-size"     's/if \(sz != f\.size\)/if (false \&\& sz != f.size)/'
 mutate "manifest-trailer-unchecked" 's/if \(sal_sha256_hex\(body\) != want\)/if (false \&\& sal_sha256_hex(body) != want)/'
-mutate "save-writes-in-place"    's#const std::string tmp_dir = opt.root \+ "/\.tmp-ckpt-" \+ std::to_string\(step\) \+ "-" \+ std::to_string\(\(long\) getpid\(\)\);#const std::string tmp_dir = opt.root + "/" + sckp_dir_name(step);#'
+mutate "save-writes-in-place"    's#const std::string tmp_dir = opt.root \+ "/\.tmp-ckpt-" \+ std::to_string\(step\) \+ "-" \+ std::to_string\(sckp_getpid\(\)\);#const std::string tmp_dir = opt.root + "/" + sckp_dir_name(step);#'
 mutate "latest-trusts-newest"    's/if \(sckp_verify\(root \+ "\/" \+ \*it, nullptr, &why\)\)/if (true)/'
 exit $fail

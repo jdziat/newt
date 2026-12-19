@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 // DeepSeek V4 ops on CUDA. The CPU kernels in ggml-cpu/ops.cpp are the reference; see each function for the contract.
 

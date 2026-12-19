@@ -33,23 +33,157 @@ static ggml_tensor * build_zaya_res_scale(
     return ggml_add(ctx0, hs, rs);
 }
 
-llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params & params) :
-    llm_graph_context(params),
-    model(model) {
-    const int64_t n_embd_head = hparams.n_embd_head_k;
+void llama_model_zaya::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    if (!ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false)) {
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            hparams.n_ff_exp_arr[il] = hparams.n_ff(il);
+        }
+    }
+    ml.get_key(LLM_KV_ZAYA_CCA_TIME0,              hparams.zaya_cca_time0,        false);
+    ml.get_key(LLM_KV_ZAYA_CCA_TIME1,              hparams.zaya_cca_time1,        false);
+    ml.get_key(LLM_KV_ZAYA_ROUTER_HIDDEN_SIZE,     hparams.zaya_router_hidden,    false);
+    ml.get_key(LLM_KV_ZAYA_DIFF_BLOCK_SIZE,        hparams.zaya_diff_block_size,  false);
+    ml.get_key(LLM_KV_ZAYA_DIFF_MARKOV_RANK,       hparams.zaya_diff_markov_rank, false);
+    ml.get_key(LLM_KV_ZAYA_DIFF_MASK_TOKEN_ID,     hparams.zaya_diff_mask_token,  false);
+
+    if (hparams.zaya_cca_time0 == 0)     { hparams.zaya_cca_time0     = 2; }
+    if (hparams.zaya_cca_time1 == 0)     { hparams.zaya_cca_time1     = 2; }
+    if (hparams.zaya_router_hidden == 0) { hparams.zaya_router_hidden = 256; }
+
+    std::fill(hparams.is_recr_impl.begin(), hparams.is_recr_impl.end(), true);
+
+    switch (hparams.n_layer()) {
+        case 40: type = LLM_TYPE_8B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_zaya::load_arch_tensors(llama_model_loader & ml) {
+    LLAMA_LOAD_LOCALS;
+
+    const int64_t n_head_0   = hparams.n_head(0);
+    const int64_t n_head_kv0 = hparams.n_head_kv(0);
+    const int64_t n_embd_q   = n_head_0   * n_embd_head_k;
+    const int64_t n_embd_k   = n_head_kv0 * n_embd_head_k;
+    const int64_t n_embd_v   = n_head_kv0 * n_embd_head_v;
+    const int64_t conv_ch    = n_embd_q + n_embd_k;
+    const int64_t conv_grp   = n_head_0 + n_head_kv0;
+    const int64_t r_hid      = hparams.zaya_router_hidden;
+    const int64_t n_rcls     = n_expert + 1; // +1 skip expert
+    const int64_t n_ff_exp   = hparams.n_ff_exp();
+
+    tok_embd      = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,    "weight"), {n_embd, n_vocab}, 0);
+    zaya_in_scale = create_tensor(tn(LLM_TENSOR_ZAYA_IN_SCALE, "weight"), {n_embd}, 0);
+    zaya_in_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_IN_BIAS,  "weight"), {n_embd}, 0);
+    output_norm   = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,   "weight"), {n_embd}, 0);
+    output        = create_tensor(tn(LLM_TENSOR_OUTPUT,        "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    int64_t n_diff_vocab = n_vocab;
+    {
+        const std::string vmap_name = tn(LLM_TENSOR_ZAYA_DIFF_VOCAB_MAP);
+        if (const ggml_tensor * vmap_meta = ml.get_tensor_meta(vmap_name.c_str())) {
+            if (vmap_meta->ne[0] > 0 && vmap_meta->ne[0] <= n_vocab) {
+                zaya_diff_vocab_map = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_VOCAB_MAP), {vmap_meta->ne[0]}, TENSOR_NOT_REQUIRED);
+                if (zaya_diff_vocab_map) {
+                    n_diff_vocab = vmap_meta->ne[0];
+                }
+            }
+        }
+    }
+    zaya_diff_output = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_OUTPUT, "weight"), {n_embd, n_diff_vocab}, TENSOR_NOT_REQUIRED);
+    if (hparams.zaya_diff_markov_rank > 0) {
+        const int64_t mr = hparams.zaya_diff_markov_rank;
+        int64_t n_w1_vocab = n_vocab;
+        const std::string w1_name = tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W1, "weight");
+        if (const ggml_tensor * w1_meta = ml.get_tensor_meta(w1_name.c_str())) {
+            if (w1_meta->ne[1] == n_diff_vocab) {
+                n_w1_vocab = n_diff_vocab;
+            }
+        }
+        zaya_diff_markov_w1 = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W1, "weight"), {mr, n_w1_vocab}, TENSOR_NOT_REQUIRED);
+        zaya_diff_markov_w2 = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W2, "weight"), {n_diff_vocab, mr}, TENSOR_NOT_REQUIRED);
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+        auto & zw    = layer.zaya;
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+        layer.wq        = create_tensor(tn(LLM_TENSOR_ATTN_Q,    "weight", i), {n_embd, n_embd_q}, 0);
+        layer.wk        = create_tensor(tn(LLM_TENSOR_ATTN_K,    "weight", i), {n_embd, n_embd_k}, 0);
+        layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), {n_embd_q, n_embd}, 0);
+
+        zw.attn_v_cur      = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_V_CUR,    "weight", i), {n_embd, n_embd_v / 2}, 0);
+        zw.attn_v_del      = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_V_DEL,    "weight", i), {n_embd, n_embd_v / 2}, 0);
+        zw.attn_conv_dw    = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_CONV_DW,  "weight", i), {hparams.zaya_cca_time0, conv_ch}, 0);
+        zw.attn_conv_dw_b  = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_CONV_DW,  "bias",   i), {conv_ch}, TENSOR_NOT_REQUIRED);
+        zw.attn_conv_grp   = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_CONV_GRP, "weight", i), {n_embd_head_k, n_embd_head_k, conv_grp, hparams.zaya_cca_time1}, TENSOR_NO_SCALE);
+        zw.attn_conv_grp_b = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_CONV_GRP, "bias",   i), {conv_ch}, TENSOR_NOT_REQUIRED);
+        zw.attn_qk_temp    = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_QK_TEMP,  "weight", i), {n_head_kv0}, 0);
+
+        zw.attn_res_h_scale = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_RES_H_SCALE, "weight", i), {n_embd}, 0);
+        zw.attn_res_h_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_RES_H_BIAS,  "weight", i), {n_embd}, 0);
+        zw.attn_res_r_scale = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_RES_R_SCALE, "weight", i), {n_embd}, 0);
+        zw.attn_res_r_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_ATTN_RES_R_BIAS,  "weight", i), {n_embd}, 0);
+
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+        zw.ffn_res_h_scale = create_tensor(tn(LLM_TENSOR_ZAYA_FFN_RES_H_SCALE, "weight", i), {n_embd}, 0);
+        zw.ffn_res_h_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_FFN_RES_H_BIAS,  "weight", i), {n_embd}, 0);
+        zw.ffn_res_r_scale = create_tensor(tn(LLM_TENSOR_ZAYA_FFN_RES_R_SCALE, "weight", i), {n_embd}, 0);
+        zw.ffn_res_r_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_FFN_RES_R_BIAS,  "weight", i), {n_embd}, 0);
+
+        zw.gate_down      = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_DOWN,     "weight", i), {n_embd, r_hid}, 0);
+        zw.gate_down_b    = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_DOWN,     "bias",   i), {r_hid}, 0);
+        if (i > 0) {
+            zw.gate_eda_scale = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_EDA_SCALE, "weight", i), {r_hid}, 0);
+        }
+        zw.gate_mlp_norm  = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_NORM, "weight", i), {r_hid}, 0);
+        zw.gate_mlp_fc1   = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_FC1,  "weight", i), {r_hid, r_hid}, 0);
+        zw.gate_mlp_fc1_b = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_FC1,  "bias",   i), {r_hid}, 0);
+        zw.gate_mlp_fc2   = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_FC2,  "weight", i), {r_hid, r_hid}, 0);
+        zw.gate_mlp_fc2_b = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_FC2,  "bias",   i), {r_hid}, 0);
+        zw.gate_mlp_out   = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_MLP_OUT,  "weight", i), {r_hid, n_rcls}, 0);
+        zw.gate_bal_bias  = create_tensor(tn(LLM_TENSOR_ZAYA_GATE_BAL_BIAS, "weight", i), {n_rcls}, 0);
+
+        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+    }
+}
+
+llama_model::memory_layers llama_model_zaya::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+    res.attn = [](uint32_t) { return true; };
+    res.recr = [](uint32_t) { return true; };
+    return res;
+}
+
+std::unique_ptr<llm_graph_context> llama_model_zaya::build_arch_graph(const llm_graph_params & params) const {
+    return std::make_unique<graph>(*this, params);
+}
+
+llama_model_zaya::graph::graph(const llama_model & model, const llm_graph_params & params) :
+    llm_graph_context(params) {
+    (void) model;
+    const int64_t n_embd_head = hparams.n_embd_head_k();
     const int64_t n_head_0    = hparams.n_head(0);
     const int64_t n_head_kv0  = hparams.n_head_kv(0);
     const int64_t n_kv_groups = n_head_0 / n_head_kv0;
     const int64_t n_embd_q    = n_head_0   * n_embd_head;
     const int64_t n_embd_k    = n_head_kv0 * n_embd_head;
-    const int64_t n_embd_v    = n_head_kv0 * hparams.n_embd_head_v;
+    const int64_t n_embd_v    = n_head_kv0 * hparams.n_embd_head_v();
     const int64_t conv_ch     = n_embd_q + n_embd_k;
     const int64_t conv_grp    = n_head_0 + n_head_kv0;
     const int64_t d_k         = hparams.zaya_cca_time0;
     const int64_t g_k         = hparams.zaya_cca_time1;
     const int64_t conv_k      = (d_k - 1) + (g_k - 1);
 
-    GGML_ASSERT(n_embd_head == hparams.n_embd_head_v);
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_v());
     GGML_ASSERT(n_head_0 % n_head_kv0 == 0);
     GGML_ASSERT(n_embd_v % 2 == 0);
 
@@ -104,7 +238,7 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             ggml_tensor * qk_3d   = ggml_reshape_3d(ctx0, qk_flat, conv_ch, n_seq_tok, n_seqs);
 
             ggml_tensor * conv_state = mctx_recr->get_r_l(il);
-            const uint32_t rs_rows   = mctx_recr->get_size() + mctx_recr->get_n_spec();
+            const uint32_t rs_rows   = (uint32_t) conv_state->ne[1];
             const int64_t  eff_tok   = sf_nv > 0 ? sf_nv : n_seq_tok;
             const int64_t  srow0     = (mctx_recr->spec_rows_active(ubatch) && n_seqs == 1 && eff_tok >= 2)
                                        ? mctx_recr->get_spec_row_base_for_cell(kv_head)
@@ -118,9 +252,7 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                 conv_rs = ggml_get_rows(ctx0, states, inp_recr->s_copy_main);
                 ggml_build_forward_expand(gf, conv_rs);
             } else {
-                conv_rs = build_rs(
-                    conv_state, inp_recr->s_copy_main, inp_recr->s_copy_extra,
-                    hparams.n_embd_r(), n_seqs, mctx_recr->get_n_rs(), kv_head, rs_rows, mctx_recr->get_rs_z());
+                conv_rs = build_rs(inp_recr, conv_state, hparams.n_embd_r(), n_seqs);
             }
             ggml_tensor * prev_conv  = ggml_reshape_3d(ctx0, conv_rs, conv_ch, conv_k, n_seqs);
 
@@ -295,9 +427,8 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
                 v_rs = ggml_get_rows(ctx0, v_states, inp_recr->s_copy_main);
                 ggml_build_forward_expand(gf, v_rs);
             } else {
-                v_rs = build_rs(
-                    v_state, inp_recr->s_copy_main, inp_recr->s_copy_extra,
-                    hparams.n_embd_s(), n_seqs, mctx_recr->get_n_rs(), kv_head, rs_rows, mctx_recr->get_rs_z());
+                // gathered=true prevents v_state overwrite below from clobbering v_prev when eff_tok == 1
+                v_rs = build_rs(inp_recr, v_state, hparams.n_embd_s(), n_seqs, nullptr, true);
             }
             ggml_tensor * v_prev   = ggml_reshape_3d(ctx0, v_rs, v_half, 1, n_seqs);
 

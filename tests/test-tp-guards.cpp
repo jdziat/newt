@@ -60,11 +60,11 @@ int main() {
         common_params q; CHECK(parse(q, { "--tp", "3", "--tp-wire", "q8" }) && q.tp_wire == "q8");
         common_params q2; CHECK(parse(q2, { "--tp", "3", "--tp-wire", "q8f32" }) && q2.tp_wire == "q8f32");
         // MTP works with the q8 wire (F16 decode wire) and is switched off with q8f32 (F32 decode wire)
-        q.speculative.type = COMMON_SPECULATIVE_TYPE_MTP; q2.speculative.type = COMMON_SPECULATIVE_TYPE_MTP;
-        q.speculative.mparams_dft.path = "mtp.gguf"; q2.speculative.mparams_dft.path = "mtp.gguf";
+        q.speculative.types = { COMMON_SPECULATIVE_TYPE_MTP }; q2.speculative.types = { COMMON_SPECULATIVE_TYPE_MTP };
+        q.speculative.draft.mparams.path = "mtp.gguf"; q2.speculative.draft.mparams.path = "mtp.gguf";
         tp_apply_server_guards(q); tp_apply_server_guards(q2);
-        CHECK(q.speculative.type == COMMON_SPECULATIVE_TYPE_MTP);
-        CHECK(q2.speculative.type == COMMON_SPECULATIVE_TYPE_NONE);
+        CHECK(q.speculative.types.size() == 1 && q.speculative.types[0] == COMMON_SPECULATIVE_TYPE_MTP);
+        CHECK(q2.speculative.types.size() == 1 && q2.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE);
     }
     CHECK(!common_tp_build_hash().empty());
 
@@ -72,7 +72,7 @@ int main() {
     {
         common_params p;
         CHECK(parse(p, { "--tp", "3", "--cache-ram", "4096", "--parallel", "4", "--context-shift", "--cache-reuse", "64", "--ctx-checkpoints", "8" }));
-        p.speculative.type = COMMON_SPECULATIVE_TYPE_MTP;
+        p.speculative.types = { COMMON_SPECULATIVE_TYPE_MTP };
         p.warmup = true; p.embedding = true; p.sampling.backend_sampling = true; p.cache_prompt = true; p.kv_unified = true;
         common_adapter_lora_info l; l.path = "x.gguf"; l.scale = 1.f; p.lora_adapters.push_back(l);
         setenv("LLAMA_TP_CKPT", "1", 1); // the feature is on by default; the test pins it so an exported =0 cannot change the result
@@ -82,7 +82,7 @@ int main() {
         CHECK(p.cache_ram_mib == 0 && !p.ctx_shift && p.n_cache_reuse == 0);
         CHECK(p.cache_prompt && p.n_ctx_checkpoints == 8); // Task 19: prefix reuse through rank-0 KDA checkpoints
         CHECK(p.n_parallel == 1 && !p.kv_unified && !p.warmup && !p.embedding && !p.sampling.backend_sampling && p.lora_adapters.empty());
-        CHECK(p.speculative.type == COMMON_SPECULATIVE_TYPE_NONE);
+        CHECK(p.speculative.types.size() == 1 && p.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE);
         CHECK(tp_apply_server_guards(p) == 0); // idempotent: a second call changes nothing
     }
     // kill switch LLAMA_TP_CKPT=0: the old guards (prompt reuse and checkpoints off)

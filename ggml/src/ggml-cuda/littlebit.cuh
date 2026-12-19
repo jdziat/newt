@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 // GGML_OP_LITTLEBIT_MUL_MAT (docs/littlebit/format.md), one factor path:
 //   y[b][k] = h[k] * sum_j U[k][j] * ( l[j] * sum_i V[i][j] * g[i] * x[b][i] )

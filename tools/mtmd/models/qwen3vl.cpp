@@ -1,6 +1,6 @@
 #include "models.h"
 
-ggml_cgraph * clip_graph_qwen3vl::build() {
+ggml_cgraph * mtmd_graph_qwen3vl::build() {
     GGML_ASSERT(model.patch_bias != nullptr);
     GGML_ASSERT(model.position_embeddings != nullptr);
     GGML_ASSERT(model.class_embedding == nullptr);
@@ -13,19 +13,10 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
 
     int mrope_sections[4] = {d_head/4, d_head/4, d_head/4, d_head/4};
 
-    ggml_tensor * inp_raw = build_inp_raw();
-    ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+    ggml_tensor * inp = build_inp_temporal_merge();
 
-    GGML_ASSERT(img.nx % (patch_size * 2) == 0);
-    GGML_ASSERT(img.ny % (patch_size * 2) == 0);
-
-    // second conv dimension: the second frame of the temporal patch. An image repeats its single frame (HF Qwen2VLImageProcessor); a Qwen4 video clip
-    // brings its own (img.buf2, fed as "inp_raw_1": temporal patch = two consecutive frames, Qwen3VLVideoProcessor)
+    // spatial merge
     {
-        ggml_tensor * inp_raw_1 = (proj_type == PROJECTOR_TYPE_QWEN4VL && !img.buf2.empty()) ? build_inp_raw(3, "inp_raw_1") : inp_raw;
-        auto inp_1 = ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw_1, patch_size, patch_size, 0, 0, 1, 1);
-        inp = ggml_add(ctx0, inp, inp_1);
-
         inp = ggml_permute(ctx0, inp, 1, 2, 0, 3);  // [w, h, c, b] -> [c, w, h, b]
         inp = ggml_cont_4d(
             ctx0, inp,
@@ -45,14 +36,8 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
         cb(inp, "patch_bias", -1);
     }
 
-    // Qwen4 resamples the learned square grid with F.interpolate(bilinear, align_corners=True) and no antialiasing (transformers
-    // Qwen4MoeVisionModel: interpolation_align_corners); Qwen3-VL keeps the default of this builder
-    const bool is_qwen4 = proj_type == PROJECTOR_TYPE_QWEN4VL;
-
     // calculate absolute position embedding and apply
-    ggml_tensor * learned_pos_embd = is_qwen4 ?
-        resize_position_embeddings(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS) :
-        resize_position_embeddings();
+    ggml_tensor * learned_pos_embd = resize_position_embeddings(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
     learned_pos_embd = ggml_cont_4d(
         ctx0, learned_pos_embd,
         n_embd * 2, n_patches_x / 2, n_patches_y, batch_size);
@@ -93,7 +78,7 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
 
         // self-attention
         {
-            cur = ggml_mul_mat(ctx0, layer.qkv_w, cur);
+            cur = build_mm(layer.qkv_w, cur);
             cur = ggml_add(ctx0, cur, layer.qkv_b);
 
             ggml_tensor * Qcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
@@ -188,7 +173,7 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
         model.mm_0_w, model.mm_0_b,
         nullptr, nullptr,
         model.mm_1_w, model.mm_1_b,
-        is_qwen4 ? ffn_op_type::FFN_GELU_ERF : ffn_op_type::FFN_GELU, -1);   // Qwen4 merger is nn.GELU() (erf); its ViT blocks use gelu_pytorch_tanh
+        ffn_op_type::FFN_GELU, -1);
 
     if (deepstack_features) {
         embeddings = ggml_concat(ctx0, embeddings, deepstack_features, 0);

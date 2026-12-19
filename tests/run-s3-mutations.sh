@@ -6,7 +6,7 @@ ROOT="$1"; BUILD="$2"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 LIBS="$BUILD/vendor/cpp-httplib/libcpp-httplib.a"
 [ -f "$LIBS" ] || { echo "no $LIBS"; exit 1; }
-CXXFLAGS="-std=c++17 -O1 -DLLAMA_USE_HTTPLIB -DCPPHTTPLIB_OPENSSL_SUPPORT -I$ROOT/common -I$ROOT/src -I$ROOT/vendor -I$ROOT/vendor/cpp-httplib"
+CXXFLAGS="-std=c++17 -O1 -DLLAMA_USE_HTTPLIB -DCPPHTTPLIB_OPENSSL_SUPPORT -I$ROOT/common -I$ROOT/src -I$ROOT/include -I$ROOT/ggml/include -I$ROOT/vendor -I$ROOT/vendor/cpp-httplib"
 build() {  # $1 = s3-backup.cpp to use
     g++ $CXXFLAGS "$ROOT/tests/test-s3-backup.cpp" "$1" "$ROOT/src/llama-hash.cpp" "$ROOT/src/llama-ckpt.cpp" "$LIBS" -lssl -lcrypto -lpthread -o "$W/t" 2> "$W/err"
 }

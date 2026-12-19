@@ -26,7 +26,7 @@ int dsv4_dspark_n_stage(const llama_hparams & hp) {
 ggml_tensor * dspark_rope_tail(const dsv4_graph_ctx & g, ggml_tensor * x, ggml_tensor * pos, bool fp8_sim) {
     ggml_context * ctx0 = g.ctx0;
     const auto & hp = g.model.hparams;
-    const int64_t hd = x->ne[0], rd = hp.n_rot;
+    const int64_t hd = x->ne[0], rd = hp.n_rot();
     const size_t  es = ggml_element_size(x);
     ggml_tensor * nope = ggml_view_3d(ctx0, x, hd - rd, x->ne[1], x->ne[2], x->nb[1], x->nb[2], 0);
     ggml_tensor * tail = ggml_view_3d(ctx0, x, rd,      x->ne[1], x->ne[2], x->nb[1], x->nb[2], (hd - rd) * es);
@@ -57,7 +57,7 @@ ggml_tensor * dspark_attn(const dsv4_graph_ctx & g, int il, ggml_tensor * u, ggm
     const auto & hp = g.model.hparams;
     const dsv4_layer_weights & w = g.model.layers[il].dsv4;
     GGML_ASSERT(w.wq_a && w.q_a_norm && w.wq_b && w.wkv && w.kv_norm && w.attn_sink && w.wo_a && w.wo_b);
-    const int64_t hd = w.wkv->ne[1], H = w.attn_sink->ne[0], B = u->ne[1], rd = hp.n_rot;
+    const int64_t hd = w.wkv->ne[1], H = w.attn_sink->ne[0], B = u->ne[1], rd = hp.n_rot();
     const int64_t G  = hp.tp_dsv4_o_groups();
     const int64_t olr = w.wo_a->ne[1] / G;
     GGML_ASSERT(!g.tp && "deepseek4: the DSpark draft has no tensor-parallel graph yet (Task 16 T7)");
@@ -94,7 +94,7 @@ dsv4_dspark_state dsv4_dspark_state_new(ggml_context * ctx, const llama_model & 
     GGML_ASSERT(slots == 0 || slots >= (int64_t) hp.dsv4_window);
     st.win = slots > 0 ? slots : hp.dsv4_window;
     for (int k = 0; k < n; ++k) {
-        const int64_t hd = model.layers[hp.n_layer + k].dsv4.wkv->ne[1];
+        const int64_t hd = model.layers[hp.n_layer() + k].dsv4.wkv->ne[1];
         st.ring.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, st.win));
     }
     return st;
@@ -105,7 +105,7 @@ ggml_tensor * build_dsv4_dspark_hidden(const dsv4_graph_ctx & g, const std::vect
     ggml_context * ctx0 = g.ctx0;
     const auto & hp = g.model.hparams;
     // the tap needs the dspark keys only (target layer ids), not the stage tensors (Task 16D: the production main GGUF has none)
-    GGML_ASSERT(hp.dsv4_dspark_block_size > 0 && hp.dsv4_dspark_n_target > 0 && layer_out.size() >= hp.n_layer);
+    GGML_ASSERT(hp.dsv4_dspark_block_size > 0 && hp.dsv4_dspark_n_target > 0 && layer_out.size() >= hp.n_layer());
     GGML_ASSERT(!taps || taps->size() == hp.dsv4_dspark_n_target);
     ggml_tensor * out = nullptr;
     for (uint32_t i = 0; i < hp.dsv4_dspark_n_target; ++i) {
@@ -155,14 +155,14 @@ void build_dsv4_dspark_ctx_update(const dsv4_graph_ctx & g, const dsv4_dspark_st
     ggml_context * ctx0 = g.ctx0;
     const auto & hp = g.model.hparams;
     const int n_stage = dsv4_dspark_n_stage(hp);
-    const dsv4_layer_weights & s0 = g.model.layers[hp.n_layer].dsv4;
+    const dsv4_layer_weights & s0 = g.model.layers[hp.n_layer()].dsv4;
     GGML_ASSERT(s0.dspark_main_proj && s0.dspark_main_norm && (int) st.ring.size() == n_stage);
     GGML_ASSERT(main_hidden->ne[0] == s0.dspark_main_proj->ne[0] && main_hidden->ne[1] == in.pos->ne[0]);
     const int64_t n = main_hidden->ne[1], win = st.win, nw = std::min(n, win);
     // DSparkBlock.forward_embed: main_x = main_norm(main_proj(main_hidden)), shared by every stage
     ggml_tensor * main_x = build_dsv4_norm(g, ggml_mul_mat(ctx0, s0.dspark_main_proj, main_hidden), s0.dspark_main_norm);
     for (int k = 0; k < n_stage; ++k) {
-        const dsv4_layer_weights & w = g.model.layers[hp.n_layer + k].dsv4;
+        const dsv4_layer_weights & w = g.model.layers[hp.n_layer() + k].dsv4;
         ggml_tensor * kv  = dspark_kv_rows(g, w, main_x, in.pos);                                               // the stage's OWN wkv on the shared main_x
         ggml_tensor * src = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, kv->ne[0], nw, kv->nb[1], (n - nw) * kv->nb[1]));
         ggml_build_forward_expand(g.gf, ggml_set_rows(ctx0, st.ring[k], src, in.ring_idx));
@@ -225,7 +225,7 @@ dsv4_dspark_draft_out build_dsv4_dspark_draft(const dsv4_graph_ctx & g_in, const
     const int n_stage = dsv4_dspark_n_stage(hp);
     const int64_t B = hp.dsv4_dspark_block_size, n_embd = hp.n_embd, hc = hp.hc_mult;
     GGML_ASSERT(m.tok_embd && m.output && (int) st.ring.size() == n_stage && in.ids->ne[0] == B);
-    const dsv4_layer_weights & wl = m.layers[hp.n_layer + n_stage - 1].dsv4;
+    const dsv4_layer_weights & wl = m.layers[hp.n_layer() + n_stage - 1].dsv4;
     GGML_ASSERT(wl.dspark_norm && wl.dspark_markov_w1 && wl.dspark_markov_w2 && wl.dspark_confidence_proj);
     if (!hp.dsv4_v41) {
         GGML_ASSERT(wl.dspark_hc_head_fn && wl.dspark_hc_head_base && wl.dspark_hc_head_scale);
@@ -237,7 +237,7 @@ dsv4_dspark_draft_out build_dsv4_dspark_draft(const dsv4_graph_ctx & g_in, const
     dsv4_dspark_draft_out out;
     ggml_tensor * pre_mix = nullptr; // V4.1 pipelined mHC (nullptr = identity [1, 0, ..., 0])
     for (int k = 0; k < n_stage; ++k) {
-        const int il = (int) hp.n_layer + k;
+        const int il = (int) hp.n_layer() + k;
         const dsv4_layer_weights & w = m.layers[il].dsv4;
         dsv4_hc h = build_dsv4_hc_pre(g, il, X, { w.hc_attn_fn, w.hc_attn_base, w.hc_attn_scale });
         ggml_tensor * attn_in = hp.dsv4_v41 ? build_dsv4_hc_collapse(ctx0, X, pre_mix) : h.x;

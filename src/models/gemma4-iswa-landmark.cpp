@@ -37,8 +37,8 @@ ggml_tensor * llm_build_gemma4_iswa_landmark::get_per_layer_inputs() {
     // abort the process inside mtmd_helper_decode_image_chunk. Same resolution
     // as gemma3n-iswa: take the PADDING token's per-layer row and broadcast it.
     if (!ubatch.token) {
-        const int64_t embd_size = model.tok_embd_per_layer->ne[0];  // n_embd_ple * n_layer
-        ggml_tensor * padding = ggml_view_1d(ctx0, model.tok_embd_per_layer, embd_size, 0);
+        const int64_t embd_size = model.per_layer_tok_embd->ne[0];  // n_embd_ple * n_layer
+        ggml_tensor * padding = ggml_view_1d(ctx0, model.per_layer_tok_embd, embd_size, 0);
         ggml_tensor * vis = ggml_cast(ctx0, padding, GGML_TYPE_F32);
         vis = ggml_reshape_3d(ctx0, vis, n_embd_ple, n_layer, 1);
         cb(vis, "inp_per_layer_vision", -1);
@@ -47,7 +47,7 @@ ggml_tensor * llm_build_gemma4_iswa_landmark::get_per_layer_inputs() {
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
     ggml_set_input(inp->tokens);
     res->t_inp_tokens = inp->tokens;
-    inp_per_layer = ggml_get_rows(ctx0, model.tok_embd_per_layer, inp->tokens);
+    inp_per_layer = ggml_get_rows(ctx0, model.per_layer_tok_embd, inp->tokens);
     inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_ple, n_layer, n_tokens);
     inp_per_layer = ggml_scale(ctx0, inp_per_layer, sqrtf((float) n_embd_ple));
     cb(inp_per_layer, "inp_per_layer_selected", -1);
@@ -80,7 +80,7 @@ llm_build_gemma4_iswa_landmark::llm_build_gemma4_iswa_landmark(
         const llama_model & model, const llm_graph_params & params) :
     llm_graph_context(params),
     model(model),
-    n_embd_ple(model.hparams.n_embd_altup),
+    n_embd_ple(model.hparams.n_embd_per_layer ? model.hparams.n_embd_per_layer : model.hparams.n_embd_altup),
     landmark_block_size([]{
         const char * e = getenv("LLAMA_LANDMARK_BLOCK_SIZE");
         return e ? std::max(64, atoi(e)) : 1024;
@@ -108,7 +108,7 @@ llm_build_gemma4_iswa_landmark::llm_build_gemma4_iswa_landmark(
     auto * inp_attn = build_attn_inp_kv_iswa();
 
     ggml_tensor * inp_per_layer = nullptr;
-    if (n_embd_ple > 0 && model.tok_embd_per_layer) {
+    if (n_embd_ple > 0 && model.per_layer_tok_embd) {
         inp_per_layer = project_per_layer_inputs(inpL, get_per_layer_inputs());
     }
 
@@ -121,12 +121,9 @@ llm_build_gemma4_iswa_landmark::llm_build_gemma4_iswa_landmark(
         const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
 
         const bool  is_swa_l       = hparams.is_swa(il);
-        const int64_t n_embd_head_k_l = is_swa_l && hparams.n_embd_head_k_swa > 0
-            ? hparams.n_embd_head_k_swa : hparams.n_embd_head_k;
-        const int64_t n_embd_head_v_l = is_swa_l && hparams.n_embd_head_v_swa > 0
-            ? hparams.n_embd_head_v_swa : hparams.n_embd_head_v;
-        const int64_t n_rot_l = is_swa_l && hparams.n_rot_swa > 0
-            ? hparams.n_rot_swa : n_rot;
+        const int64_t n_embd_head_k_l = hparams.n_embd_head_k(il);
+        const int64_t n_embd_head_v_l = hparams.n_embd_head_v(il);
+        const int64_t n_rot_l         = hparams.n_rot(il);
 
         const int64_t n_head_l    = hparams.n_head(il);
         const int64_t n_head_kv_l = hparams.n_head_kv(il);
@@ -205,7 +202,7 @@ llm_build_gemma4_iswa_landmark::llm_build_gemma4_iswa_landmark(
                 // mask into the forward graph even though the landmark path
                 // doesn't consume it — its backing tensor is filled in
                 // set_input_kq_mask and MUST have an allocated buffer.
-                const auto & kq_mask = inp_attn->get_kq_mask();
+                const auto & kq_mask = inp_attn->self_attn_mask.raw;
                 ggml_build_forward_expand(gf, kq_mask);
 
                 ggml_tensor * q = Qcur;
@@ -237,8 +234,10 @@ llm_build_gemma4_iswa_landmark::llm_build_gemma4_iswa_landmark(
                 // landmark selection only for single-token decode, where the
                 // mask penalty below excludes blocks that are not fully past.
                 if (n_tokens > 1 || n_blocks < 1) {
-                    cur = build_attn_mha(q, k, v, nullptr, kq_mask, nullptr, nullptr,
-                                         hparams.f_attention_scale, il);
+                    const auto & kv_rows = inp_attn->self_attn_mask.rows;
+                    cur = build_attn_mha(q, k, v, kq_mask, kv_rows, nullptr, nullptr, nullptr, nullptr, 0,
+                                         hparams.f_attention_scale, il,
+                                         mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
                 } else {
                 // Clamp top_k to available blocks.  When n_blocks <= top_k,
                 // all blocks are selected → sparse == dense (bit-identical).
@@ -522,9 +521,8 @@ llm_build_gemma4_iswa_landmark::llm_build_gemma4_iswa_landmark(
                     ggml_tensor * mask_sparse = ggml_concat(ctx0, mask_sel, mask_local, 0);
                     cb(mask_sparse, "kq_mask_sparse", il);
 
-                    cur = build_attn_mha(q, k_sparse, v_sparse, nullptr,
-                                         mask_sparse,
-                                         nullptr, nullptr,
+                    cur = build_attn_mha(q, k_sparse, v_sparse, mask_sparse,
+                                         nullptr, nullptr, nullptr, nullptr, nullptr, 0,
                                          scale, il);
                 } // end else (n_blocks >= 2 → landmark path)
                 cb(cur, "kqv_out", il);
@@ -572,7 +570,7 @@ llm_build_gemma4_iswa_landmark::llm_build_gemma4_iswa_landmark(
         cur = build_norm(sa_out, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
         if (layer.ffn_gate_inp) {
-            const int64_t n_ff_exp = hparams.n_ff_exp;
+            const int64_t n_ff_exp = hparams.n_ff_exp(il);
             ggml_tensor * gate_exps = ggml_view_3d(ctx0, layer.ffn_gate_up_exps,
                 layer.ffn_gate_up_exps->ne[0], n_ff_exp, n_expert,
                 layer.ffn_gate_up_exps->nb[1],
@@ -584,13 +582,13 @@ llm_build_gemma4_iswa_landmark::llm_build_gemma4_iswa_landmark(
                 ggml_row_size(layer.ffn_gate_up_exps->type, layer.ffn_gate_up_exps->ne[0]) * n_ff_exp);
             cur = build_moe_ffn(cur, layer.ffn_gate_inp,
                 up_exps, gate_exps, layer.ffn_down_exps, nullptr,
-                n_expert, n_expert_used, LLM_FFN_GELU, false, false, 0.0f,
+                n_expert, n_expert_used, LLM_FFN_GELU, false, 0.0f,
                 (llama_expert_gating_func_type) hparams.expert_gating_func, il);
             cb(cur, "ffn_moe_out", il);
         } else {
             cur = build_ffn(cur,
-                layer.ffn_up, NULL, NULL, layer.ffn_gate, NULL, NULL,
-                layer.ffn_down, NULL, NULL, NULL,
+                layer.ffn_up, NULL, layer.ffn_gate, NULL,
+                layer.ffn_down, NULL, NULL,
                 LLM_FFN_GELU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         }

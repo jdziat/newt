@@ -4,7 +4,6 @@
 #include "llama.h"
 
 #include "mtmd.h"
-#include "clip.h"
 #include "llama-adapter.h"
 
 #include "vlm-dataset.h"
@@ -119,10 +118,10 @@ int main(int argc, char ** argv) {
 
     // --- Force settings for training ---
 
-    if (params.use_mmap) {
-        LOG_INF("%s: force disabling memory mapping because it would result in read-only pointers to the weights\n",
+    if (params.load_mode != LLAMA_LOAD_MODE_NONE) {
+        LOG_INF("%s: forcing load_mode = none to enable writable pointers to the weights\n",
                 __func__);
-        params.use_mmap = false;
+        params.load_mode = LLAMA_LOAD_MODE_NONE;
     }
 
     // When flash attention is disabled, the standard attention backward uses OUT_PROD
@@ -209,16 +208,14 @@ int main(int argc, char ** argv) {
     // --- Create or load vision LoRA adapter (optional) ---
     llama_adapter_lora * vision_lora = nullptr;
     if (!vision_lora_in.empty()) {
-        // Load pre-trained vision LoRA from file
-        struct clip_ctx * clip = mtmd_get_clip_ctx_v(mtmd_ctx);
-        if (!clip) {
-            LOG_ERR("%s: failed to get clip context from mtmd\n", __func__);
+        if (!mtmd_support_vision(mtmd_ctx)) {
+            LOG_ERR("%s: loaded mmproj does not support vision\n", __func__);
             mtmd_free(mtmd_ctx);
             llama_backend_free();
             return 1;
         }
 
-        vision_lora = clip_adapter_lora_load(clip, vision_lora_in.c_str(), 1.0f);
+        vision_lora = mtmd_vision_adapter_lora_load(mtmd_ctx, vision_lora_in.c_str(), 1.0f);
         if (!vision_lora) {
             LOG_ERR("%s: failed to load vision LoRA from %s\n", __func__, vision_lora_in.c_str());
             mtmd_free(mtmd_ctx);
@@ -228,10 +225,8 @@ int main(int argc, char ** argv) {
         LOG_INF("%s: loaded vision LoRA from %s (%u weight pairs)\n",
                 __func__, vision_lora_in.c_str(), (uint32_t)vision_lora->ab_map.size());
     } else if (vision_lora_rank > 0) {
-        // Create new vision LoRA with random initialization
-        struct clip_ctx * clip = mtmd_get_clip_ctx_v(mtmd_ctx);
-        if (!clip) {
-            LOG_ERR("%s: failed to get clip context from mtmd\n", __func__);
+        if (!mtmd_support_vision(mtmd_ctx)) {
+            LOG_ERR("%s: loaded mmproj does not support vision\n", __func__);
             mtmd_free(mtmd_ctx);
             llama_backend_free();
             return 1;
@@ -243,7 +238,7 @@ int main(int argc, char ** argv) {
         };
 
         float alpha = vision_lora_alpha > 0 ? vision_lora_alpha : (float)vision_lora_rank;
-        vision_lora = clip_adapter_lora_create(clip, vision_lora_rank, alpha,
+        vision_lora = mtmd_vision_adapter_lora_create(mtmd_ctx, vision_lora_rank, alpha,
             targets, 7, nullptr);
 
         if (!vision_lora) {
@@ -253,7 +248,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
 
-        clip_set_lora(clip, vision_lora, 1.0f);
+        mtmd_vision_set_lora(mtmd_ctx, vision_lora, 1.0f);
         LOG_INF("%s: created vision LoRA (rank=%d, alpha=%.1f) with %u weight pairs\n",
                 __func__, vision_lora_rank, alpha, (uint32_t)vision_lora->ab_map.size());
     }
@@ -299,10 +294,9 @@ int main(int argc, char ** argv) {
             __func__, ggml_type_name(tok_embd->type),
             (long long)tok_embd->ne[0], (long long)tok_embd->ne[1]);
 
-    // Extract clip_ctx for vision backward passes (if needed)
-    struct clip_ctx * clip_for_training = nullptr;
-    if (vision_lora || (full_finetune && !freeze_vision)) {
-        clip_for_training = mtmd_get_clip_ctx_v(mtmd_ctx);
+    const bool train_vision = !freeze_vision && mtmd_support_vision(mtmd_ctx)
+                              && (vision_lora != nullptr || full_finetune);
+    if (train_vision) {
         LOG_INF("%s: keeping vision context alive for vision backward passes\n", __func__);
     }
 
@@ -331,7 +325,11 @@ int main(int argc, char ** argv) {
             llama_backend_free();
             return 1;
         }
-        llama_set_adapter_lora(ctx, created_llm_lora, 1.0f);
+        {
+            llama_adapter_lora * adapters[1] = { created_llm_lora };
+            float scales[1] = { 1.0f };
+            llama_set_adapters_lora(ctx, adapters, 1, scales);
+        }
         LOG_INF("%s: created LLM LoRA (rank=%d, alpha=%.1f)\n",
                 __func__, llm_lora_rank, (double)alpha);
     }
@@ -349,7 +347,11 @@ int main(int argc, char ** argv) {
             llama_backend_free();
             return 1;
         }
-        llama_set_adapter_lora(ctx, dummy_llm_lora, 1.0f);
+        {
+            llama_adapter_lora * adapters[1] = { dummy_llm_lora };
+            float scales[1] = { 1.0f };
+            llama_set_adapters_lora(ctx, adapters, 1, scales);
+        }
     }
 
     struct lr_opt & lr = params.lr;
@@ -358,17 +360,16 @@ int main(int argc, char ** argv) {
             (double) lr.lr_min, (double) lr.decay_epochs,
             (unsigned) lr.epochs, (double) params.val_split);
 
-    struct llama_opt_params lopt_params{
-        /*n_ctx_train     =*/0,
-        /*param_filter    =*/full_finetune ? llama_opt_param_filter_all : lora_only_param_filter,
-        /*param_filter_ud =*/nullptr,
-        /*get_opt_pars    =*/common_opt_lr_pars,
-        /*get_opt_pars_ud =*/&params.lr,
-        /*optimizer_type  =*/params.optimizer,
-        /*gradient_checkpointing =*/params.gradient_checkpointing,
-        /*max_grad_norm   =*/1.0f,
-        /*n_batch_attn    =*/0,
-    };
+    struct llama_opt_params lopt_params = {};
+    lopt_params.n_ctx_train            = 0;
+    lopt_params.param_filter           = full_finetune ? llama_opt_param_filter_all : lora_only_param_filter;
+    lopt_params.param_filter_ud        = nullptr;
+    lopt_params.get_opt_pars           = common_opt_lr_pars;
+    lopt_params.get_opt_pars_ud        = &params.lr;
+    lopt_params.optimizer_type         = params.optimizer;
+    lopt_params.gradient_checkpointing = params.gradient_checkpointing;
+    lopt_params.max_grad_norm          = 1.0f;
+    lopt_params.n_batch_attn           = 0;
     llama_opt_init(ctx, model, lopt_params);
 
     LOG_INF("%s: training on %zu samples, validating on %zu samples (streaming mode)\n",
@@ -381,10 +382,10 @@ int main(int argc, char ** argv) {
     // Set up optional vision training parameters (LoRA or full finetune)
     vlm_vision_training_params vision_train_params;
     const vlm_vision_training_params * vtp = nullptr;
-    if (!freeze_vision && clip_for_training) {
-        vision_train_params.clip      = clip_for_training;
-        vision_train_params.vision_lr = lr.lr0;
-        vision_train_params.n_threads = params.cpuparams.n_threads;
+    if (train_vision) {
+        vision_train_params.mtmd_ctx      = mtmd_ctx;
+        vision_train_params.vision_lr     = lr.lr0;
+        vision_train_params.n_threads     = params.cpuparams.n_threads;
         vision_train_params.full_finetune = full_finetune && !vision_lora;
         vtp = &vision_train_params;
         LOG_INF("%s: vision %s training enabled (lr=%.2e)\n",
@@ -451,8 +452,7 @@ int main(int argc, char ** argv) {
             // Save vision LoRA checkpoint
             if (vision_lora && !vision_lora_out.empty()) {
                 std::string ckpt = make_checkpoint_path(vision_lora_out, epoch_num);
-                struct clip_ctx * clip = mtmd_get_clip_ctx_v(mtmd_ctx);
-                if (clip_adapter_lora_save(clip, ckpt.c_str())) {
+                if (mtmd_vision_adapter_lora_save(mtmd_ctx, ckpt.c_str())) {
                     LOG_INF("%s: checkpoint: saved vision LoRA to %s\n", __func__, ckpt.c_str());
                 } else {
                     LOG_ERR("%s: checkpoint: failed to save vision LoRA to %s\n", __func__, ckpt.c_str());
@@ -481,7 +481,7 @@ int main(int argc, char ** argv) {
     }
 
     // Save vision model if full finetune was used
-    if (full_finetune && !freeze_vision && clip_for_training) {
+    if (full_finetune && train_vision) {
         std::string vision_out = params.out_file;
         auto dot = vision_out.rfind('.');
         if (dot != std::string::npos) {
@@ -489,15 +489,14 @@ int main(int argc, char ** argv) {
         } else {
             vision_out += "-mmproj.gguf";
         }
-        // TODO: implement clip_save_to_gguf() for full ViT weight saving
+        // TODO: implement save-to-gguf for full ViT weight saving
         LOG_INF("%s: vision model weights updated in-memory (save-to-gguf not yet implemented)\n", __func__);
         LOG_INF("%s: would save to: %s\n", __func__, vision_out.c_str());
     }
 
     // Save vision LoRA if requested
     if (vision_lora && !vision_lora_out.empty()) {
-        struct clip_ctx * clip = mtmd_get_clip_ctx_v(mtmd_ctx);
-        if (clip_adapter_lora_save(clip, vision_lora_out.c_str())) {
+        if (mtmd_vision_adapter_lora_save(mtmd_ctx, vision_lora_out.c_str())) {
             LOG_INF("%s: vision LoRA saved to %s\n", __func__, vision_lora_out.c_str());
         } else {
             LOG_ERR("%s: failed to save vision LoRA to %s\n", __func__, vision_lora_out.c_str());
@@ -509,24 +508,21 @@ int main(int argc, char ** argv) {
     // --- Cleanup ---
 
     if (vision_lora) {
-        // Clear LoRA from clip_ctx before freeing the adapter
-        if (clip_for_training) {
-            clip_set_lora(clip_for_training, nullptr, 0.0f);
-        }
-        delete vision_lora;
+        mtmd_vision_set_lora(mtmd_ctx, nullptr, 0.0f);
+        mtmd_vision_adapter_lora_free(vision_lora);
         vision_lora = nullptr;
     }
 
     // Free created LLM LoRA
     if (created_llm_lora) {
-        llama_rm_adapter_lora(ctx, created_llm_lora);
+        llama_set_adapters_lora(ctx, nullptr, 0, nullptr);
         delete created_llm_lora;
         created_llm_lora = nullptr;
     }
 
     // Free dummy LLM LoRA if created for vision-only training
     if (dummy_llm_lora) {
-        llama_rm_adapter_lora(ctx, dummy_llm_lora);
+        llama_set_adapters_lora(ctx, nullptr, 0, nullptr);
         delete dummy_llm_lora;
         dummy_llm_lora = nullptr;
     }

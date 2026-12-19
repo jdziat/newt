@@ -551,7 +551,7 @@ struct cleanup_guard {
     ~cleanup_guard() {
         if (opt) llama_opt_cleanup(ctx);
         if (adapter) {
-            ctx->rm_adapter_lora(adapter);
+            ctx->set_adapters_lora(nullptr, 0, nullptr);
             llama_model * m = const_cast<llama_model *>(&ctx->get_model());
             m->loras.erase(adapter);
             delete adapter;
@@ -735,7 +735,7 @@ int32_t tp_train_run(llama_context * ctx, tp_comm & comm, const tp_train_job * r
         // A model with GPU layers needs its adapter in device memory too: a host adapter makes every LoRA input of the training graph a cross-backend copy, and one scheduler
         // split then holds more than GGML_SCHED_MAX_SPLIT_INPUTS of them (an abort; the server and the DS4 tests place the adapter on the device for the same reason).
         ggml_backend_buffer_type_t lora_buft = nullptr;
-        if (model->n_gpu_layers() > 0 && !model->devices.empty()) lora_buft = ggml_backend_dev_buffer_type(model->devices[0]);
+        if (model->n_gpu_layers() > 0 && !model->devices.empty()) lora_buft = ggml_backend_dev_buffer_type(model->devices[0].dev);
         llama_adapter_lora_set_train_dtype((ggml_type) job.adapter_dtype);
         adapter = llama_adapter_lora_create(model, job.lora_rank, job.lora_alpha > 0 ? job.lora_alpha : (float) job.lora_rank, tp.data(), (int) tp.size(), lora_buft);
         if (!adapter) throw std::runtime_error("cannot create the LoRA adapter (rank " + std::to_string(job.lora_rank) + ")");
@@ -755,7 +755,8 @@ int32_t tp_train_run(llama_context * ctx, tp_comm & comm, const tp_train_job * r
         }
         // the context member, not the public call: the public call is refused on a rank 0 under the command layer (a rank-0-only change would desync a decode). Here every rank
         // attaches (and later detaches) the same adapter inside one lockstep command, and nothing decodes in between.
-        ctx->set_adapter_lora(adapter, 1.0f);
+        float scale = 1.0f;
+        ctx->set_adapters_lora(&adapter, 1, &scale);
         llama_opt_params p{};
         p.n_ctx_train = (uint32_t) n_ctx;
         p.param_filter = no_base_params;

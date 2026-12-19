@@ -1,5 +1,6 @@
 #include "blaslt.cuh"
 #include "common.cuh"
+#include "common-context.cuh"
 
 #include <algorithm>
 #include <array>
@@ -401,34 +402,44 @@ static bool blaslt_get_standalone(
     }
     std::lock_guard<std::mutex> lock(g_standalone_mutex);
     auto & sd = g_standalone_devs[(size_t) device];
-    if (sd.handle == nullptr) {
-        ggml_cuda_set_device(device);
+    if (sd.handle == nullptr || sd.workspace == nullptr || sd.d_zero == nullptr) {
+        ggml_cuda_no_capture_guard guard;
+        if (sd.handle == nullptr) {
+            ggml_cuda_set_device(device);
 #if defined(GGML_USE_HIPBLASLT)
-        if (hipblasLtCreate(&sd.handle) != HIPBLAS_STATUS_SUCCESS) {
-            sd.handle = nullptr;
-            return false;
-        }
+            if (hipblasLtCreate(&sd.handle) != HIPBLAS_STATUS_SUCCESS) {
+                sd.handle = nullptr;
+                return false;
+            }
 #else
-        if (cublasLtCreate(&sd.handle) != CUBLAS_STATUS_SUCCESS) {
-            sd.handle = nullptr;
-            return false;
-        }
+            if (cublasLtCreate(&sd.handle) != CUBLAS_STATUS_SUCCESS) {
+                sd.handle = nullptr;
+                return false;
+            }
 #endif
-    }
-    if (sd.workspace == nullptr) {
-        ggml_cuda_set_device(device);
-        if (cudaMalloc(&sd.workspace, ggml_backend_cuda_context::CUBLAS_WORKSPACE_SIZE) != cudaSuccess) {
-            sd.workspace = nullptr;
-            return false;
         }
-    }
-    if (sd.d_zero == nullptr) {
-        ggml_cuda_set_device(device);
-        if (cudaMalloc(&sd.d_zero, sizeof(float)) != cudaSuccess) {
-            sd.d_zero = nullptr;
-            return false;
+        if (sd.workspace == nullptr) {
+            ggml_cuda_set_device(device);
+            if (cudaMalloc(&sd.workspace, ggml_backend_cuda_context::CUBLAS_WORKSPACE_SIZE) != cudaSuccess) {
+                sd.workspace = nullptr;
+                return false;
+            }
         }
-        (void) cudaMemset(sd.d_zero, 0, sizeof(float));
+        if (sd.d_zero == nullptr) {
+            ggml_cuda_set_device(device);
+            if (cudaMalloc(&sd.d_zero, sizeof(float)) != cudaSuccess) {
+                sd.d_zero = nullptr;
+                return false;
+            }
+            cudaStream_t s = nullptr;
+            if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess) {
+                (void) cudaMemsetAsync(sd.d_zero, 0, sizeof(float), s);
+                (void) cudaStreamSynchronize(s);
+                (void) cudaStreamDestroy(s);
+            } else {
+                (void) cudaMemset(sd.d_zero, 0, sizeof(float));
+            }
+        }
     }
     out_handle   = sd.handle;
     out_ws       = sd.workspace;

@@ -114,7 +114,7 @@ static graph_out build_graph(model & m, float k, float lam) {
     for (auto & kv : m.p) ggml_set_param(kv.second);
     ggml_tensor * h1 = llama_lb_linear_train(g.ctx, m.path[0], g.x, k, true);
     ggml_tensor * h2 = llama_lb_linear_train(g.ctx, m.path[1], h1, k, true);
-    auto mm = [&](ggml_tensor * a, ggml_tensor * b) { ggml_tensor * r = ggml_mul_mat(g.ctx, a, b); ggml_mul_mat_set_prec(r, GGML_PREC_F32); return r; };
+    auto mm = [&](ggml_tensor * a, ggml_tensor * b) { ggml_tensor * r = ggml_mul_mat(g.ctx, a, b); ggml_prec_set_acc(r, GGML_PREC_F32); return r; };
     g.logits = mm(m.head, h2);
     ggml_tensor * t1 = mm(m.w1, g.x), * t2 = mm(m.w2, t1);
     g.t_logits = mm(m.head, t2);

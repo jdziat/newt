@@ -1,4 +1,5 @@
 #include "dynaexq.cuh"
+#include "common-reduce.cuh"
 #include "blaslt.cuh"
 
 #include <algorithm>

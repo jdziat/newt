@@ -158,7 +158,8 @@ bool save_config(const newt_config & cfg, const std::string & path_override) {
     const std::string path = path_override.empty() ? get_newt_config_path() : path_override;
     const fs::path parent = fs::path(path).parent_path();
     if (!parent.empty()) {
-        fs_create_directory_with_parents(parent.string());
+        std::error_code ec;
+        fs::create_directories(parent, ec);
     }
 
     json j;

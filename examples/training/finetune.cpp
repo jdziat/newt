@@ -15,6 +15,7 @@
 #include <string>
 
 #include <atomic>
+#include <clocale>
 #include <sys/stat.h>
 #include <cmath>
 #include <csignal>
@@ -446,8 +447,12 @@ static int run_tp_training(common_params & params, ft_args & ft, llama_context *
 }
 
 int main(int argc, char ** argv) {
+    std::setlocale(LC_NUMERIC, "C");
+
     common_params params;
     params.escape = false;
+
+    common_init();
 
     ft_args ft;
     std::vector<char *> filtered_argv;
@@ -627,13 +632,12 @@ int main(int argc, char ** argv) {
     if (zero3_base && params.n_gpu_layers != 0 && ft.dp.world >= 2) {
         // base-weight ZeRO-3 on a device: the trainable weights stay a read-only lazy mapping and each rank uploads only its own slice of them
         params.zero3_shard_load = true;
-        params.use_mmap         = LLAMA_MMAP_ON;
+        params.load_mode        = LLAMA_LOAD_MODE_MMAP;
         LOG_INF("%s: base-weight ZeRO-3 on a device: shard-at-load (the trainable weights are not uploaded whole)\n", __func__);
     }
-    if (params.use_mmap && !params.zero3_shard_load) {
-        LOG_INF("%s: force disabling memory mapping because it would result in-read-only pointers to the weights\n",
-                __func__);
-        params.use_mmap = false;
+    if (params.load_mode != LLAMA_LOAD_MODE_NONE && !params.zero3_shard_load) {
+        LOG_INF("%s: forcing load_mode = none to enable writable pointers to the weights\n", __func__);
+        params.load_mode = LLAMA_LOAD_MODE_NONE;
     }
     // Training requires an F32 KV cache regardless of flash attention.
     //
@@ -657,7 +661,6 @@ int main(int argc, char ** argv) {
         params.cache_type_v = GGML_TYPE_F32;
     }
 
-    common_init();
     llama_backend_init();
     llama_numa_init(params.numa);
     // load the model and apply lora adapter, if any
@@ -759,7 +762,11 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         }
-        llama_set_adapter_lora(ctx, new_lora, 1.0f);
+        {
+            llama_adapter_lora * adapters[1] = { new_lora };
+            float scales[1] = { 1.0f };
+            llama_set_adapters_lora(ctx, adapters, 1, scales);
+        }
     }
 
     {

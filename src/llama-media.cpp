@@ -3,6 +3,7 @@
 
 #include "ggml.h"
 
+#include <cstdio>
 #include <cstring>
 #include <climits>
 #include <cstdlib>
@@ -18,10 +19,8 @@
 #include <strings.h>
 #endif
 
-// stb_image implementation
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_FAILURE_STRINGS
-#include "../vendor/stb/stb_image.h"
+// wuffs image decoder (replaces stb_image)
+#include "wuffs/wuffs-image.h"
 
 // stb_image_write implementation
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -101,25 +100,32 @@ struct llama_image llama_image_load_channels(const char * path, int channels) {
         return image;
     }
 
-    int w = 0;
-    int h = 0;
-    int c = 0;
-    unsigned char * data = stbi_load(path, &w, &h, &c, channels);
-
-    if (data == nullptr) {
-        LLAMA_LOG_ERROR("%s: failed to load image from '%s'\n", __func__, path);
+    FILE * f = fopen(path, "rb");
+    if (!f) {
+        LLAMA_LOG_ERROR("%s: failed to open image '%s'\n", __func__, path);
         return image;
     }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return image;
+    }
+    long fsize = ftell(f);
+    if (fsize <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return image;
+    }
+    std::vector<unsigned char> buf((size_t) fsize);
+    if (fread(buf.data(), 1, buf.size(), f) != buf.size()) {
+        fclose(f);
+        return image;
+    }
+    fclose(f);
 
-    image.width    = w;
-    image.height   = h;
-    image.channels = (channels > 0) ? channels : c;
-    image.format   = channels_to_format(image.channels);
-    image.data     = data;
-
-    LLAMA_LOG_DEBUG("%s: loaded image '%s' (%dx%d, %d channels)\n",
-                         __func__, path, image.width, image.height, image.channels);
-
+    image = llama_image_load_from_memory_channels(buf.data(), buf.size(), channels);
+    if (image.data != nullptr) {
+        LLAMA_LOG_DEBUG("%s: loaded image '%s' (%dx%d, %d channels)\n",
+                             __func__, path, image.width, image.height, image.channels);
+    }
     return image;
 }
 
@@ -128,13 +134,11 @@ struct llama_image llama_image_load_from_memory(const unsigned char * buffer, si
 }
 
 // Header-only dimension probe: parses the image header WITHOUT decoding pixel
-// data, so a caller can refuse a decompression bomb before stbi allocates
-// w*h*channels for it (img2vid review F6: the cap used to fire only after the
-// full decode had already spiked memory).
+// data, so a caller can refuse a decompression bomb before allocating w*h*channels.
 bool llama_image_info_from_memory(
         const unsigned char * buffer, size_t size, int * width, int * height) {
-    int w = 0, h = 0, comp = 0;
-    if (buffer == nullptr || size == 0 || !stbi_info_from_memory(buffer, (int) size, &w, &h, &comp)) {
+    int w = 0, h = 0;
+    if (buffer == nullptr || size == 0 || !wuffs_image_info_from_memory(buffer, size, &w, &h)) {
         return false;
     }
     if (width)  { *width  = w; }
@@ -153,17 +157,44 @@ struct llama_image llama_image_load_from_memory_channels(
 
     int w = 0;
     int h = 0;
-    int c = 0;
-    unsigned char * data = stbi_load_from_memory(buffer, (int)size, &w, &h, &c, channels);
+    unsigned char * rgb = wuffs_image_load_rgb_from_memory(buffer, size, &w, &h);
 
-    if (data == nullptr) {
+    if (rgb == nullptr) {
         LLAMA_LOG_ERROR("%s: failed to load image from memory\n", __func__);
         return image;
     }
 
+    const int out_ch = (channels > 0) ? channels : 3;
+    unsigned char * data = rgb;
+    if (out_ch != 3) {
+        const size_t n_pixels = (size_t) w * (size_t) h;
+        data = (unsigned char *) malloc(n_pixels * (size_t) out_ch);
+        if (data == nullptr) {
+            wuffs_image_free(rgb);
+            return image;
+        }
+        for (size_t i = 0; i < n_pixels; ++i) {
+            const unsigned char r = rgb[3 * i + 0];
+            const unsigned char g = rgb[3 * i + 1];
+            const unsigned char b = rgb[3 * i + 2];
+            if (out_ch == 1) {
+                data[i] = (unsigned char) ((77 * r + 150 * g + 29 * b) >> 8);
+            } else if (out_ch == 2) {
+                data[2 * i + 0] = (unsigned char) ((77 * r + 150 * g + 29 * b) >> 8);
+                data[2 * i + 1] = 255;
+            } else if (out_ch == 4) {
+                data[4 * i + 0] = r;
+                data[4 * i + 1] = g;
+                data[4 * i + 2] = b;
+                data[4 * i + 3] = 255;
+            }
+        }
+        wuffs_image_free(rgb);
+    }
+
     image.width    = w;
     image.height   = h;
-    image.channels = (channels > 0) ? channels : c;
+    image.channels = out_ch;
     image.format   = channels_to_format(image.channels);
     image.data     = data;
 
@@ -390,7 +421,7 @@ bool llama_image_save_with_metadata(
 
 void llama_image_free(struct llama_image * image) {
     if (image != nullptr && image->data != nullptr) {
-        stbi_image_free(image->data);
+        wuffs_image_free(image->data);
         image->data     = nullptr;
         image->width    = 0;
         image->height   = 0;

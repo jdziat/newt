@@ -98,6 +98,9 @@ try:
     rc, out = run(["--lora-out", "ref.gguf", "--loss-log", "ref.log"])
     check(rc == 0, "reference failed: " + out[-300:])
     ref_crc = crc(os.path.join(W, "ref.log"))
+    ref_steps = [int(l.split()[1]) for l in open(os.path.join(W, "ref.log")) if l.startswith("step ")]
+    total = max(ref_steps) if ref_steps else 90
+    check(total >= 60, "expected >= 60 reference steps, got %d" % total)
 
     # 1. backup, async
     rc, out = run(["--lora-out", "a.gguf", "--loss-log", "a.log", "--ckpt-dir", "ck", "--save-every", "30", "--keep-last", "1", "--backup-s3", "s3://bk/run", "--backup-async"] + base)
@@ -105,7 +108,7 @@ try:
     no_secret(out, "the program output")
     objs = srv.objects()
     keys = sorted(k for k in objs if k.startswith("run/"))
-    check(any(k.endswith("ckpt-%010d/manifest.json" % 30) for k in keys) and any(k.endswith("ckpt-%010d/manifest.json" % 90) for k in keys), "checkpoints at the store: %s" % keys)
+    check(any(k.endswith("ckpt-%010d/manifest.json" % 30) for k in keys) and any(k.endswith("ckpt-%010d/manifest.json" % total) for k in keys), "checkpoints at the store: %s" % keys)
     check(crc(os.path.join(W, "a.log")) == ref_crc, "the backup changed the training result")
     # the local copy of the files at the store is byte-identical
     last = sorted(d for d in os.listdir(os.path.join(W, "ck")) if d.startswith("ckpt-"))[-1]
@@ -129,13 +132,13 @@ try:
     # restore with only the prefix: the newest checkpoint
     rc, out = run(["--lora-out", "r2.gguf", "--ckpt-dir", "ck-restored2", "--restore-s3", "s3://bk/run"] + base)
     check(rc == 0 and "restored" in out, "prefix restore: rc=%d %s" % (rc, out[-400:]))
-    check(os.path.isdir(os.path.join(W, "ck-restored2", "ckpt-%010d" % 90)), "the prefix restore did not pick the newest checkpoint")
+    check(os.path.isdir(os.path.join(W, "ck-restored2", "ckpt-%010d" % total)), "the prefix restore did not pick the newest checkpoint")
 
     # 3. remote retention
     rc, out = run(["--lora-out", "k.gguf", "--ckpt-dir", "ck3", "--save-every", "20", "--backup-s3", "s3://bk/keep", "--backup-keep", "2"] + base)
     check(rc == 0, "keep run failed " + out[-300:])
     kept = sorted(set(k.split("/")[1] for k in srv.objects() if k.startswith("keep/")))
-    check(len(kept) == 2 and kept[-1] == "ckpt-%010d" % 90, "remote retention kept %s" % kept)
+    check(len(kept) == 2 and kept[-1] == "ckpt-%010d" % total, "remote retention kept %s" % kept)
 
     # 4. failures never lose the training result
     rc, out = run(["--lora-out", "f1.gguf", "--ckpt-dir", "ck4", "--save-every", "40", "--backup-s3", "s3://bk/dead", "--backup-retries", "2", "--backup-endpoint", "http://127.0.0.1:1", "--backup-part-mb", "5"])
@@ -177,7 +180,7 @@ try:
             rc, out = run(["--lora-out", "t1.gguf", "--loss-log", "t1.log", "--ckpt-dir", "tck1", "--save-every", "30", "--backup-s3", "s3://bk/tls1", "--backup-ca-file", os.path.join(pki, "ca.pem")] + tbase)
             check(rc == 0, "https backup with the CA failed: rc=%d %s" % (rc, out[-500:]))
             no_secret(out, "the https backup output")
-            check(any(k.endswith("ckpt-%010d/manifest.json" % 90) for k in tsrv.objects() if k.startswith("tls1/")), "the https backup stored nothing: %s" % [k for k in tsrv.objects()][:6])
+            check(any(k.endswith("ckpt-%010d/manifest.json" % total) for k in tsrv.objects() if k.startswith("tls1/")), "the https backup stored nothing: %s" % [k for k in tsrv.objects()][:6])
             rc, out = run(["--lora-out", "t2.gguf", "--loss-log", "t2.log", "--ckpt-dir", "tck2", "--restore-s3", "s3://bk/tls1/ckpt-%010d" % 30, "--backup-ca-file", os.path.join(pki, "ca.pem")] + tbase)
             check(rc == 0 and crc(os.path.join(W, "t2.log")) == ref_crc, "restore over https did not end at the uninterrupted adapter: rc=%d %s" % (rc, out[-500:]))
             rc, out = run(["--lora-out", "t3.gguf", "--ckpt-dir", "tck3", "--restore-s3", "s3://bk/tls1"] + tbase)

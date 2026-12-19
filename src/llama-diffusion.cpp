@@ -7783,7 +7783,6 @@ static struct ggml_tensor * encode_prompt_krea2_grounded(
 
     // ---- chunks -> encoder segments ----------------------------------------
     const bool use_mrope   = mtmd_decode_use_mrope(ctx->mmproj);
-    const bool non_causal  = mtmd_decode_use_non_causal(ctx->mmproj);
     const int  n_embd_inp  = llama_model_n_embd_inp(te_model);
     const size_t n_chunks  = mtmd_input_chunks_size(chunks);
 
@@ -7827,7 +7826,7 @@ static struct ggml_tensor * encode_prompt_krea2_grounded(
             seg.n_pos    = (int32_t)mtmd_input_chunk_get_n_pos(chunk);
             seg.grid_nx  = it ? (int32_t)mtmd_image_tokens_get_nx(it) : 0;
             seg.grid_ny  = it ? (int32_t)mtmd_image_tokens_get_ny(it) : 0;
-            seg.non_causal = non_causal ? 1 : 0;
+            seg.non_causal = mtmd_decode_use_non_causal(ctx->mmproj, chunk) ? 1 : 0;
             // The visual rows have no token ids; record the marker-replaced span
             // as the image-pad token so out_tokens stays row-aligned.
             all_tokens.insert(all_tokens.end(), (size_t)n_img, -1);
@@ -8262,7 +8261,7 @@ static struct ggml_tensor * encode_prompt_qwen_image_multimodal(
             };
 
             // Handle non-causal attention if needed
-            bool use_non_causal = mtmd_decode_use_non_causal(ctx->mmproj);
+            bool use_non_causal = mtmd_decode_use_non_causal(ctx->mmproj, chunk);
             if (use_non_causal) {
                 llama_set_causal_attn(ctx->vlm_ctx, false);
             }

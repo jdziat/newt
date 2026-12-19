@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "acc.cuh"
 
 // dst = src0 with src1 added into the view (ne10..ne13, strides s1..s3 in elements, offset) of it.

@@ -1296,7 +1296,7 @@ static bool build_decoder_graph(llama_dflash * df, int ctx_len) {
 
         // KQ = K^T @ Q: [kv_len, block_size, n_head, 1]
         ggml_tensor * kq = ggml_mul_mat(ctx0, k4, q4);
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
 
         // Scale + mask + softmax
         kq = ggml_scale(ctx0, kq, attn_scale);
@@ -1445,7 +1445,7 @@ llama_dflash * llama_dflash_init(const char * model_path, llama_context * ctx_tg
     // Default layer indices
     {
         const llama_model * model = llama_get_model(ctx_tgt);
-        int n_layers = (int)model->hparams.n_layer;
+        int n_layers = (int)model->hparams.n_layer();
         df->n_feature_layers = 5;
         for (int i = 0; i < 5; i++) {
             df->layer_indices[i] = (int)((float)(i + 1) * n_layers / 6.0f);

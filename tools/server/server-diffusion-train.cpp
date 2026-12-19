@@ -1,5 +1,6 @@
 #include "server-diffusion-train.h"
 #include "server-common.h"
+#include "build-info.h"
 #include "base64.hpp"
 #include "common.h"
 #include "log.h"
@@ -191,7 +192,7 @@ constexpr size_t MAX_B64_CHARS        = ((MAX_COMPRESSED_BYTES + 2) / 3) * 4 + 4
 //
 // An integer accepts a JSON float with an integral value (a client that writes
 // 32.0 means 32), and refuses a fractional one rather than truncating it.
-static const char * json_type_word(const nlohmann::ordered_json & v) {
+static const char * json_type_word(const common_json & v) {
     if (v.is_string())  return "a string";
     if (v.is_boolean()) return "a boolean";
     if (v.is_array())   return "an array";
@@ -201,7 +202,7 @@ static const char * json_type_word(const nlohmann::ordered_json & v) {
     return "an unexpected type";
 }
 
-static bool req_int(const nlohmann::ordered_json & b, const char * key, int def,
+static bool req_int(const common_json & b, const char * key, int def,
                     int & out, std::string & err) {
     out = def;
     if (!b.contains(key) || b.at(key).is_null()) { return true; }
@@ -223,7 +224,7 @@ static bool req_int(const nlohmann::ordered_json & b, const char * key, int def,
     return false;
 }
 
-static bool req_float(const nlohmann::ordered_json & b, const char * key, float def,
+static bool req_float(const common_json & b, const char * key, float def,
                       float & out, std::string & err) {
     out = def;
     if (!b.contains(key) || b.at(key).is_null()) { return true; }
@@ -233,7 +234,7 @@ static bool req_float(const nlohmann::ordered_json & b, const char * key, float 
     return false;
 }
 
-static bool req_bool(const nlohmann::ordered_json & b, const char * key, bool def,
+static bool req_bool(const common_json & b, const char * key, bool def,
                      bool & out, std::string & err) {
     out = def;
     if (!b.contains(key) || b.at(key).is_null()) { return true; }
@@ -243,7 +244,7 @@ static bool req_bool(const nlohmann::ordered_json & b, const char * key, bool de
     return false;
 }
 
-static bool req_str(const nlohmann::ordered_json & b, const char * key, const std::string & def,
+static bool req_str(const common_json & b, const char * key, const std::string & def,
                     std::string & out, std::string & err) {
     out = def;
     if (!b.contains(key) || b.at(key).is_null()) { return true; }
@@ -301,8 +302,9 @@ void diffusion_train_store::load_from_disk_() {
         std::ifstream meta_in(meta_path);
         if (meta_in.good()) {
             try {
-                nlohmann::ordered_json meta;
-                meta_in >> meta;
+                std::ostringstream meta_ss;
+                meta_ss << meta_in.rdbuf();
+                common_json meta = common_json::parse(meta_ss.str());
                 b.name                    = meta.value("name", b.id);
                 b.created                 = meta.value("created", b.created);
                 b.resolution_default      = meta.value("resolution", 512);
@@ -325,7 +327,7 @@ void diffusion_train_store::load_from_disk_() {
             while (std::getline(manifest_in, line)) {
                 if (line.empty()) { continue; }
                 try {
-                    nlohmann::ordered_json j = nlohmann::ordered_json::parse(line);
+                    common_json j = common_json::parse(line);
                     diffusion_train_item item;
                     item.file   = j.value("file", std::string());
                     item.caption = j.value("caption", std::string());
@@ -369,7 +371,7 @@ const diffusion_train_batch * diffusion_train_store::find_(const std::string & i
 }
 
 void diffusion_train_store::write_meta_(const diffusion_train_batch & b) const {
-    nlohmann::ordered_json meta = {
+    common_json meta = {
         {"name", b.name},
         {"created", b.created},
         {"resolution", b.resolution_default},
@@ -381,7 +383,7 @@ void diffusion_train_store::write_meta_(const diffusion_train_batch & b) const {
 }
 
 void diffusion_train_store::append_manifest_line_(const diffusion_train_batch & b, const diffusion_train_item & item) const {
-    nlohmann::ordered_json j = {
+    common_json j = {
         {"file", item.file},
         {"caption", item.caption},
         {"references", item.references},
@@ -406,8 +408,10 @@ std::string diffusion_train_store::create(const std::string & name, int resoluti
     // fs_create_directory_with_parents() only creates directories UP TO the
     // last '/' in its argument (it never mkdir()s the final segment unless
     // the path ends in a separator) -- trailing slashes below are load-bearing.
-    fs_create_directory_with_parents(batch_dir_(b.id) + "/");
-    fs_create_directory_with_parents((fs::path(batch_dir_(b.id)) / "items").string() + "/");
+    {
+        std::error_code ec;
+        fs::create_directories(fs::path(batch_dir_(b.id)) / "items", ec);
+    }
     // Touch an empty manifest so a batch with zero items still has one on disk.
     std::ofstream(fs::path(batch_dir_(b.id)) / "manifest.jsonl", std::ios::app);
     write_meta_(b);
@@ -470,7 +474,7 @@ void diffusion_train_store::set_token_counter(token_counter_t fn) {
     token_counter_ = std::move(fn);
 }
 
-int diffusion_train_store::append(const std::string & id, const nlohmann::ordered_json & items,
+int diffusion_train_store::append(const std::string & id, const common_json & items,
                                    std::string & err, std::vector<std::string> & warnings) {
     std::lock_guard<std::mutex> lock(mtx_);
 
@@ -652,7 +656,10 @@ int diffusion_train_store::append(const std::string & id, const nlohmann::ordere
     // Pass 2: everything validated -- write files + manifest lines, then
     // commit to the in-memory batch.
     fs::path items_dir = fs::path(batch_dir_(b->id)) / "items";
-    fs_create_directory_with_parents(items_dir.string() + "/");
+    {
+        std::error_code ec;
+        fs::create_directories(items_dir, ec);
+    }
 
     for (size_t k = 0; k < pending.size(); k++) {
         pending_item & p = pending[k];
@@ -1054,69 +1061,69 @@ server_diffusion_train_routes::server_diffusion_train_routes(const std::string &
         const json recipes = json::array({
             json{
                 {"id", "krea2-lora"},
-                {"model_families", {"krea2-base", "krea2-turbo"}},
+                {"model_families", json::array({"krea2-base", "krea2-turbo"})},
                 {"status", "implemented"},
                 {"endpoint", "/v1/diffusion/training/jobs"},
-                {"procedure", {
+                {"procedure", json::array({
                     "Create a batch of image/caption pairs",
                     "Load a Krea-2 model with no LoRA merged",
                     "Run dry_run preprocessing and retain its plan.json",
                     "Launch the LoRA job with an explicit recipe",
                     "Evaluate the adapter against fixed controls before acceptance"
-                }},
+                })},
                 {"defaults", {
                     {"rank", 32}, {"alpha", 32}, {"learning_rate", 0.0001},
                     {"batch_size", 4}, {"resolution", 512}, {"scope", "official"},
                     {"cache_mode", "fused"}, {"caption_dropout", 0.1}
                 }},
-                {"requirements", {
+                {"requirements", json::array({
                     "Krea-2 DiT GGUF, Qwen3-VL-4B text encoder, Qwen image VAE, and matching caches"
-                }},
+                })},
                 {"encoder_compatibility", {
                     {"architecture", "qwen3_vl"},
                     {"hidden_size", 2560},
                     {"min_hidden_layers", 35},
-                    {"capture_layers", {1,4,7,10,13,16,19,22,25,28,31,34}},
+                    {"capture_layers", json::array({1,4,7,10,13,16,19,22,25,28,31,34})},
                     {"tap_width", 30720},
                     {"tokenizer", "Qwen3-VL vocabulary and chat template"}
                 }},
-                {"encoder_replacement", {
+                {"encoder_replacement", json::array({
                     "Convert the complete HF Qwen3-VL checkpoint to GGUF, verify the compatibility fields, set LLAMA_KREA2_TEXT_ENCODER, regenerate tap caches, and compare fixed-seed outputs before deployment."
-                }},
-                {"limitations", {
+                })},
+                {"limitations", json::array({
                     "This trains image LoRAs only; it does not train LTX-2.5 or replace the Qwen encoder."
-                }}
+                })}
             },
             json{
                 {"id", "ltx2-lora"},
-                {"model_families", {"ltx-2.5"}},
+                {"model_families", json::array({"ltx-2.5"})},
                 // This is a contract and capability declaration while the
                 // upstream LTX-2 trainer is integrated.  Keeping it explicit
                 // prevents clients from accidentally routing video jobs into
                 // the image/Krea trainer.
                 {"status", "planned"},
                 {"endpoint", nullptr},
-                {"procedure", {
+                {"procedure", json::array({
                     "Pin compatible LTX-2.5 checkpoint, encoder, VAE and trainer revisions",
                     "Register content-addressed clips, reference images and checkpoint frames",
                     "Validate latent frame positions and reject collisions before training",
                     "Run the upstream temporal LoRA trainer and persist checkpoint manifests",
                     "Validate tensor mapping and fixed-seed held-out renders before serving"
-                }},
-                {"requirements", {
+                })},
+                {"requirements", json::array({
                     "Compatible LTX-2.5 PyTorch/GGUF model and Gemma-4 conditioning contract",
                     "Content-addressed video/reference/checkpoint-frame manifest",
                     "Upstream Lightricks LTX-2 trainer integration"
-                }},
-                {"validation", {
+                })},
+                {"validation", json::array({
                     "tiny single-subject overfit with finite gradients and nonzero adapter deltas",
                     "checkpoint resume equivalence and fixed-seed held-out comparison",
                     "start/middle/end keyframe conditioned generation"
-                }},
-                {"limitations", {
+                })},
+                {"limitations", json::array({
                     "Planning contract only; no training endpoint is enabled yet",
                     "Do not submit LTX-2.5 to the Krea-2 image training endpoint."
-                }}
+                })}
             }
         });
         const std::string model = req.get_param("model");
@@ -1699,7 +1706,7 @@ bool write_text_line(const std::string & path, const std::string & line, std::st
 } // namespace
 
 bool diffusion_train_plan_buckets(
-    const nlohmann::ordered_json & plan,
+    const common_json & plan,
     std::vector<diffusion_train_bucket> & buckets,
     std::vector<int> & item_buckets,
     std::string & err
@@ -1828,9 +1835,11 @@ bool diffusion_train_preprocess(
     // last '/', so every path here carries a trailing slash (same gotcha the
     // batch store works around).
     const fs::path root = fs::path(job_dir);
-    fs_create_directory_with_parents(root.string() + "/");
-    fs_create_directory_with_parents((root / "latents").string() + "/");
-    fs_create_directory_with_parents((root / "text").string() + "/");
+    {
+        std::error_code ec;
+        fs::create_directories(root / "latents", ec);
+        fs::create_directories(root / "text", ec);
+    }
 
     out.job_dir      = root.string();
     out.plan_path    = (root / "plan.json").string();
@@ -2349,7 +2358,9 @@ void server_diffusion_train_routes::load_jobs_from_disk_() {
         json st;
         try {
             std::ifstream f(state_path);
-            st = json::parse(f);
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            st = json::parse(ss.str());
         } catch (const std::exception & e) {
             LOG_WRN("%s: ignoring unreadable %s (%s)\n", __func__, state_path.c_str(), e.what());
             continue;
@@ -2841,11 +2852,16 @@ void server_diffusion_train_routes::run_job_body_(const std::shared_ptr<diffusio
     std::vector<int>                    item_buckets;
     {
         std::ifstream pf(pp.plan_path);
-        nlohmann::ordered_json plan;
+        common_json plan;
         std::string berr;
         bool ok = false;
         if (pf) {
-            try { pf >> plan; ok = true; } catch (const std::exception & e) { berr = e.what(); }
+            try {
+                std::ostringstream pss;
+                pss << pf.rdbuf();
+                plan = common_json::parse(pss.str());
+                ok = true;
+            } catch (const std::exception & e) { berr = e.what(); }
         } else {
             berr = "could not open " + pp.plan_path;
         }
@@ -3791,7 +3807,7 @@ server_http_res_ptr server_diffusion_train_routes::start_job_(const json & body,
         eff["grad_type_policy"] = dp.grad_type == LLAMA_DIT_TRAIN_GRAD_F32  ? "f32"
                                 : dp.grad_type == LLAMA_DIT_TRAIN_GRAD_BF16 ? "bf16"
                                                                                  : "auto";
-        eff["build"]         = build_info;
+        eff["build"]         = llama_build_info();
         eff["latent_encoding"] = TRAIN_LATENT_ENCODING;
         cfg["effective"]     = eff;
     }

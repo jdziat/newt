@@ -1,4 +1,6 @@
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-math.cuh"
 #include "quantize.cuh"
 
 // PQ5_0 dp4a matmul-vec kernel. INT8 weights stored directly — zero unpack cost.
@@ -56,7 +58,7 @@ static __global__ void mul_mat_vec_pq5_0_dp4a(
     // Warp reduction
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        sumf += __shfl_xor_sync(0xFFFFFFFF, sumf, offset);
+        sumf += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sumf, offset);
     }
 
     if (lane == 0) {

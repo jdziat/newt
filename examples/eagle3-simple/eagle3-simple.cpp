@@ -60,7 +60,7 @@ int main(int argc, char ** argv) {
         head_path = params.speculative.medusa_model_path;
     }
 
-    const bool spec_dec = !head_path.empty() && params.speculative.n_max != 0;
+    const bool spec_dec = !head_path.empty() && params.speculative.draft.n_max != 0;
 
     llama_backend_init();
     llama_numa_init(params.numa);

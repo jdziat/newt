@@ -46,6 +46,10 @@
 
 #include <unistd.h>
 
+static int32_t test_set_adapter_lora(llama_context * ctx, llama_adapter_lora * adapter, float scale) {
+    return llama_set_adapters_lora(ctx, &adapter, 1, &scale);
+}
+
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); fflush(stderr); _exit(1); } } while (0)
 #define CHECKF(cond, ...) do { if (!(cond)) { fprintf(stderr, "CHECK failed: %s (%s:%d): ", #cond, __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); _exit(1); } } while (0)
 
@@ -124,7 +128,7 @@ static void rig_create(rig & g, const std::string & path, int n, const std::vect
         g.r[i].comm->set_spin_us(200);
         g.r[i].cfg.comm = g.r[i].comm.get(); g.r[i].cfg.rank = i; g.r[i].cfg.n_ranks = n; g.r[i].cfg.shares = shares;
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &g.r[i].cfg;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &g.r[i].cfg;
         g.r[i].model = llama_model_load_from_file(path.c_str(), mp);
         CHECK(g.r[i].model);
         g.r[i].ctx = llama_init_from_model(g.r[i].model, ctx_params());
@@ -166,7 +170,7 @@ static bool no_base(const ggml_tensor *, void *) { return false; }
 // the full adapter file the runs start from: random A and B on the single model (names / shapes of the model), written by the driver's own file writer
 static tp_full_lora make_init_file(const std::string & gguf, const char * path, uint32_t seed, float scale) {
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0; mp.use_mmap = false;
+    mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(gguf.c_str(), mp);
     CHECK(m);
     std::vector<const char *> tp;
@@ -201,7 +205,7 @@ static tp_full_lora make_init_file(const std::string & gguf, const char * path, 
 // the single process: the same schedule (windows in order, one step each), the same initial adapter
 static tp_full_lora single_train(const std::string & gguf, const tp_full_lora & init, const std::vector<int32_t> & corpus, int stride, int epochs, float lr, int stop_after = -1) {
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0; mp.use_mmap = false;
+    mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(gguf.c_str(), mp);
     CHECK(m);
     std::vector<const char *> tp;
@@ -215,7 +219,7 @@ static tp_full_lora single_train(const std::string & gguf, const tp_full_lora & 
     }
     llama_context * ctx = llama_init_from_model(m, ctx_params());
     CHECK(ctx);
-    llama_set_adapter_lora(ctx, a, 1.0f);
+    test_set_adapter_lora(ctx, a, 1.0f);
     static opt_pars pars; pars = { lr };
     llama_opt_params p{};
     p.n_ctx_train = N_TRAIN; p.param_filter = no_base; p.get_opt_pars = get_pars; p.get_opt_pars_ud = &pars;
@@ -263,7 +267,7 @@ static tp_full_lora single_train(const std::string & gguf, const tp_full_lora & 
 // the held-out loss of an adapter on windows of `corpus` (forward only, one process): mean over the windows, as the driver reports it
 static double single_eval(const std::string & gguf, const tp_full_lora & ad, const std::vector<int32_t> & corpus, const std::vector<int> & windows, int stride) {
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0; mp.use_mmap = false;
+    mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(gguf.c_str(), mp);
     CHECK(m);
     std::vector<const char *> tp;
@@ -277,7 +281,7 @@ static double single_eval(const std::string & gguf, const tp_full_lora & ad, con
     }
     llama_context * ctx = llama_init_from_model(m, ctx_params());
     CHECK(ctx);
-    llama_set_adapter_lora(ctx, a, 1.0f);
+    test_set_adapter_lora(ctx, a, 1.0f);
     static opt_pars pars; pars = { 1e-3f };   // never stepped (evaluation only), but the optimizer asserts a positive rate
     llama_opt_params p{};
     p.n_ctx_train = N_TRAIN; p.param_filter = no_base; p.get_opt_pars = get_pars; p.get_opt_pars_ud = &pars;
@@ -378,7 +382,7 @@ static void equals_single_case(const char * label, int epochs, float lr, double 
 static void test_equals_single() {
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     const auto corpus = make_corpus(vocab);
     const std::string init_path = tmpfile_of("init.gguf");
     const tp_full_lora init = make_init_file(path_of(g_vocab_gguf.c_str()), init_path.c_str(), 11, 0.05f);
@@ -391,7 +395,7 @@ static void test_eval() {
     printf("drv_eval: held-out loss on TP=3 == a single-process forward pass, and evaluating does not change the trained adapter\n");
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     // five blocks: windows 0, 1 (seeds 7, 8) are trained on, windows 2, 3 (seeds 9, 10) are held out (val_split 0.5)
     std::vector<int32_t> corpus;
     for (uint32_t seed : { 7u, 8u, 9u, 10u, 11u }) { const auto t = make_tokens(N_TRAIN + 1, vocab, seed); corpus.insert(corpus.end(), t.begin(), t.end()); }
@@ -469,7 +473,7 @@ static void test_generate() {
     printf("drv_generate: per-window loss and greedy generation with the base model (fresh adapter) and with the adapter, in one run, equal to single-process references\n");
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     std::vector<int32_t> corpus;
     for (uint32_t seed : { 7u, 8u, 9u, 10u, 11u }) { const auto t = make_tokens(N_TRAIN + 1, vocab, seed); corpus.insert(corpus.end(), t.begin(), t.end()); }
     const std::string init_path = tmpfile_of("geninit.gguf");
@@ -568,7 +572,7 @@ static void test_window_order() {
     // end to end: 3 windows, SGD (the order matters for a non-linear sequence of steps), seed 0 vs a seed that really reorders them
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     std::vector<int32_t> corpus;
     for (uint32_t seed : { 7u, 8u, 9u }) { const auto t = make_tokens(N_TRAIN + 1, vocab, seed); corpus.insert(corpus.end(), t.begin(), t.end()); }
     uint64_t ws = 1;
@@ -593,7 +597,7 @@ static void test_clip() {
     printf("drv_clip: the global-norm clip bounds the update norm under TP=3 (acting on the all-reduced gradient, identically on every rank)\n");
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     std::vector<int32_t> corpus;
     for (uint32_t seed : { 7u, 8u }) { const auto t = make_tokens(N_TRAIN + 1, vocab, seed); corpus.insert(corpus.end(), t.begin(), t.end()); }   // exactly one window
     const std::string init_path = tmpfile_of("clipinit.gguf");
@@ -637,7 +641,7 @@ static void test_schedule() {
     printf("drv_schedule: warmup and cosine through the TP job: the reported rate is exact per step and the optimizer really takes it\n");
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     std::vector<int32_t> corpus;
     for (uint32_t seed : { 7u, 8u }) { const auto t = make_tokens(N_TRAIN + 1, vocab, seed); corpus.insert(corpus.end(), t.begin(), t.end()); }   // one window: epochs == steps
     const std::string init_path = tmpfile_of("schedinit.gguf");
@@ -669,7 +673,7 @@ static void test_cancel_resume() {
     printf("drv_cancel_resume\n");
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     const auto corpus = make_corpus(vocab);
     const std::string init_path = tmpfile_of("init.gguf");
     { std::string e; tp_full_lora t; if (!tp_full_lora_read(init_path, &t, &e)) make_init_file(path_of(g_vocab_gguf.c_str()), init_path.c_str(), 11, 0.05f); }
@@ -747,7 +751,7 @@ static void test_kill_rank(bool hang) {
     printf("drv_kill_rank (%s)\n", hang ? "a rank hangs: peers hit the collective timeout" : "a rank dies: its sockets close");
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     const auto corpus = make_corpus(vocab);
     const std::string init_path = tmpfile_of("init.gguf");
     { std::string e; tp_full_lora t; if (!tp_full_lora_read(init_path, &t, &e)) make_init_file(path_of(g_vocab_gguf.c_str()), init_path.c_str(), 11, 0.05f); }
@@ -817,7 +821,7 @@ static void test_replica_check() {
     printf("drv_replica_check: a rank whose replicated adapter tensors drifted is caught at the checkpoint\n");
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     const auto corpus = make_corpus(vocab);
     const std::string init_path = tmpfile_of("init.gguf");
     { std::string e; tp_full_lora t; if (!tp_full_lora_read(init_path, &t, &e)) make_init_file(path_of(g_vocab_gguf.c_str()), init_path.c_str(), 11, 0.05f); }
@@ -854,7 +858,7 @@ static void test_local_failure() {
     printf("drv_local_failure: rank 0 cannot write a checkpoint, the peers (blocked in the next collective, sockets still open) must fail at once, not at the timeout\n");
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     const auto corpus = make_corpus(vocab);
     const std::string init_path = tmpfile_of("init.gguf");
     { std::string e; tp_full_lora t; if (!tp_full_lora_read(init_path, &t, &e)) make_init_file(path_of(g_vocab_gguf.c_str()), init_path.c_str(), 11, 0.05f); }
@@ -874,7 +878,7 @@ static void test_local_failure() {
 static void test_refusals() {
     printf("drv_refusals\n");
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     const auto corpus = make_corpus(vocab);
     const std::string init_path = tmpfile_of("init.gguf");
     { std::string e; tp_full_lora t; if (!tp_full_lora_read(init_path, &t, &e)) make_init_file(path_of(g_vocab_gguf.c_str()), init_path.c_str(), 11, 0.05f); }
@@ -927,7 +931,7 @@ static bool lrig_up(lrig & g, const std::string & path) {
             comm->set_spin_us(200);
             tp_worker_config wc;
             wc.mparams = llama_model_default_params();
-            wc.mparams.use_mmap = false; wc.mparams.n_gpu_layers = 0;
+            wc.mparams.load_mode = LLAMA_LOAD_MODE_NONE; wc.mparams.n_gpu_layers = 0;
             wc.n_threads = g_nt; wc.n_threads_batch = g_nt;
             std::string e;
             const bool ok = tp_worker_run(*comm, wc, nullptr, &e);
@@ -946,7 +950,7 @@ static bool lrig_up(lrig & g, const std::string & path) {
     if (!tp_hub_send_bringup(*g.hub, path, cp, &e)) { fprintf(stderr, "bringup: %s\n", e.c_str()); return false; }
     g.cfg0.comm = g.hub.get(); g.cfg0.rank = 0; g.cfg0.n_ranks = 3; g.cfg0.stream_to_workers = true;
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
     g.model = llama_model_load_from_file(path.c_str(), mp);
     CHECK(g.model);
     g.ctx = llama_init_from_model(g.model, cp);
@@ -967,7 +971,7 @@ static void test_hub_command() {
     printf("drv_hub_command (rank 0 tp_hub_train + 2 worker loops, workers never see the job except through the driver's own broadcasts)\n");
     setenv("LLAMA_DSV4_ACT_SIM", "none", 1);
     int vocab = 0;
-    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.use_mmap = false; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
+    { llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_NONE; llama_model * m = llama_model_load_from_file(path_of(g_vocab_gguf.c_str()).c_str(), mp); CHECK(m); vocab = (int) m->vocab.n_tokens(); llama_model_free(m); }
     const auto corpus = make_corpus(vocab);
     const std::string init_path = tmpfile_of("init.gguf");
     { std::string e; tp_full_lora t; if (!tp_full_lora_read(init_path, &t, &e)) make_init_file(path_of(g_vocab_gguf.c_str()), init_path.c_str(), 11, 0.05f); }

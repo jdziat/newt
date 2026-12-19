@@ -1,5 +1,10 @@
 #include "fattn-tq-qjl.cuh"
+#include "common-reduce.cuh"
+#include "common-float.cuh"
+#include "common-arch.cuh"
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-math.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -1125,7 +1130,7 @@ static __device__ __forceinline__ void tq_wmma_f32_16x16x16_f16(
         float sum = acc[l];
         #pragma unroll
         for (int k = 0; k < 16; ++k) {
-            const float ak = __shfl_sync(0xFFFFFFFF, __half2float(a.x[k]), src_lane, 32);
+            const float ak = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, __half2float(a.x[k]), src_lane, 32);
             sum = fmaf(ak, bf[k], sum);
         }
         acc[l] = sum;
@@ -1268,7 +1273,7 @@ static __global__ void k_fattn_rdna35_d256_wmma(
                     break;
                 }
             }
-            if (__any_sync(0xFFFFFFFF, local_valid) && lane == 0) {
+            if (__any_sync(GGML_CUDA_FULL_THREAD_MASK, local_valid) && lane == 0) {
                 atomicOr(&s_any_valid, 1);
             }
             __syncthreads();
@@ -1346,7 +1351,7 @@ static __global__ void k_fattn_rdna35_d256_wmma(
         }
 
         // Exact max across both half-warps holding query `q = lane_i` (1 shuffle!)
-        tile_max = fmaxf(tile_max, __shfl_xor_sync(0xFFFFFFFF, tile_max, 16, 32));
+        tile_max = fmaxf(tile_max, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, tile_max, 16, 32));
 
         float P0[8];
         float P1[8];
@@ -1372,7 +1377,7 @@ static __global__ void k_fattn_rdna35_d256_wmma(
             }
         }
         // Unconditional warp shuffle (required by NVIDIA SM70+/SM120 Independent Thread Scheduling).
-        p_sum += __shfl_xor_sync(0xFFFFFFFF, p_sum, 16, 32);
+        p_sum += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, p_sum, 16, 32);
 
         if (tile_valid) {
             l_q = fmaf(l_q, alpha, p_sum);
@@ -1398,14 +1403,14 @@ static __global__ void k_fattn_rdna35_d256_wmma(
         #pragma unroll
         for (int l = 0; l < 8; ++l) {
             const float mine0  = P0[l];
-            const float other0 = __shfl_xor_sync(0xFFFFFFFF, mine0, 16, 32);
+            const float other0 = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, mine0, 16, 32);
             const float even0  = (half_id == 0) ? mine0 : other0;
             const float odd0   = (half_id == 0) ? other0 : mine0;
             p_frag0.x[2 * l + 0] = __float2half(even0);
             p_frag0.x[2 * l + 1] = __float2half(odd0);
 
             const float mine1  = P1[l];
-            const float other1 = __shfl_xor_sync(0xFFFFFFFF, mine1, 16, 32);
+            const float other1 = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, mine1, 16, 32);
             const float even1  = (half_id == 0) ? mine1 : other1;
             const float odd1   = (half_id == 0) ? other1 : mine1;
             p_frag1.x[2 * l + 0] = __float2half(even1);

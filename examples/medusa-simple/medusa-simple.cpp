@@ -207,8 +207,8 @@ int main(int argc, char ** argv) {
     // In tree mode we require at least one head — anchor-only speculation
     // would be equivalent to draft=0.
     const int max_draft = tree_mode
-        ? std::min(n_heads, std::max(1, params.speculative.n_max))
-        : std::min(n_heads, std::max(0, params.speculative.n_max));
+        ? std::min(n_heads, std::max(1, params.speculative.draft.n_max))
+        : std::min(n_heads, std::max(0, params.speculative.draft.n_max));
     const int tree_depth = max_draft;  // alias used throughout the tree path
 
     if (tree_mode) {

@@ -434,7 +434,7 @@ static fattn_run_result run_fattn_backend(
 
     const float scale = 1.0f / std::sqrt((float) D);
     ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f);
-    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
 
     if (!ggml_backend_supports_op(be, out)) {
         ggml_free(ctx);
@@ -590,12 +590,23 @@ static void test_tq3_flash_attn_prefill() {
         ggml_backend_free(cpu_be);
     }
 
-    // Verify GPU (CUDA) tiled FlashAttention kernel when available
+    // Verify GPU tiled FlashAttention kernel when supported by the detected GPU backend
     ggml_backend_t gpu_be = nullptr;
     std::string gpu_name;
     for (size_t i = 0; i < ggml_backend_dev_count() && !gpu_be; ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            ggml_context * probe_ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+            ggml_tensor * pq = ggml_new_tensor_4d(probe_ctx, GGML_TYPE_F32, 64, 32, 4, 1);
+            ggml_tensor * pk = ggml_new_tensor_4d(probe_ctx, GGML_TYPE_TQ3_0, 64, 256, 2, 1);
+            ggml_tensor * pv = ggml_new_tensor_4d(probe_ctx, GGML_TYPE_TQ3_0, 64, 256, 2, 1);
+            ggml_tensor * pf = ggml_flash_attn_ext(probe_ctx, pq, pk, pv, nullptr, 1.0f / std::sqrt(64.0f), 0.0f, 0.0f);
+            const bool tq3_ok = ggml_backend_dev_supports_op(dev, pf);
+            ggml_free(probe_ctx);
+            if (!tq3_ok) {
+                std::printf("  [GPU] %s does not support TQ3_0 FlashAttention - skipping.\n", ggml_backend_dev_name(dev));
+                continue;
+            }
             gpu_be = ggml_backend_dev_init(dev, nullptr);
             if (gpu_be) {
                 gpu_name = ggml_backend_dev_name(dev);

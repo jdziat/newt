@@ -758,7 +758,7 @@ static bool init_gpu(gpu_state & gs, int gpu_id, ggml_backend_t backend_cpu,
         ggml_tensor * v4 = ggml_permute(c, v_full, 0, 2, 1, 3);   // [hd, kv, nh, B]
 
         ggml_tensor * kq = ggml_mul_mat(c, k4, q4);  // [kv, bs, nh, B]
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
         kq = ggml_scale(c, kq, attn_scale);
         kq = ggml_add(c, kq, causal_mask);  // causal within block
         kq = ggml_soft_max(c, kq);

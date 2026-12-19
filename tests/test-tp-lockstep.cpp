@@ -375,7 +375,7 @@ struct single_ref {
     int                  V     = 0;
     void load(const std::string & path, const llama_context_params & cp) {
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = true; mp.n_gpu_layers = 0;
+        mp.load_mode = LLAMA_LOAD_MODE_MMAP; mp.n_gpu_layers = 0;
         model = llama_model_load_from_file(path.c_str(), mp);
         CHECK(model);
         V = n_vocab_of(model);
@@ -447,7 +447,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
             g.wcomm[r - 1] = comm.get();
             tp_worker_config wc;
             wc.mparams = llama_model_default_params();
-            wc.mparams.use_mmap = false; wc.mparams.n_gpu_layers = 0;
+            wc.mparams.load_mode = LLAMA_LOAD_MODE_NONE; wc.mparams.n_gpu_layers = 0;
             wc.n_threads = g_nt; wc.n_threads_batch = g_nt;
             if (g.idle_ms > 0) wc.idle_timeout_ms = g.idle_ms;
             if (g.bringup_ms > 0) wc.bringup_timeout_ms = g.bringup_ms;
@@ -472,7 +472,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
     }
     g.cfg0.comm = g.hub.get(); g.cfg0.rank = 0; g.cfg0.n_ranks = 3; g.cfg0.shares = shares; g.cfg0.stream_to_workers = true;
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
     g.model = llama_model_load_from_file(path.c_str(), mp);
     CHECK(g.model);
     g.ctx = llama_init_from_model(g.model, cp);
@@ -1003,7 +1003,6 @@ static void test_unsupported_call_fails_loudly() {
         { "llama_state_load_file",     [&]() { size_t n = 0; return !llama_state_load_file(g.ctx, "/tmp/tp-lockstep-unsupported.bin", nullptr, 0, &n); } },
         { "llama_state_seq_save_file", [&]() { return llama_state_seq_save_file(g.ctx, "/tmp/tp-lockstep-unsupported.bin", 0, toks.data(), 4) == 0; } },
         { "llama_state_seq_load_file", [&]() { size_t n = 0; return llama_state_seq_load_file(g.ctx, "/tmp/tp-lockstep-unsupported.bin", 0, nullptr, 0, &n) == 0; } },
-        { "llama_set_warmup",          [&]() { llama_set_warmup(g.ctx, true); return true; } },
         { "llama_set_embeddings",      [&]() { llama_set_embeddings(g.ctx, true); return true; } },
         { "llama_set_causal_attn",     [&]() { llama_set_causal_attn(g.ctx, false); return true; } },
         // per-request backend sampling attaches sampler nodes to rank 0's graph only (review I1)

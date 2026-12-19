@@ -118,7 +118,7 @@ struct single_ref {
     int V = 0;
     void load(const std::string & path) {
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = 0;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
         model = llama_model_load_from_file(path.c_str(), mp);
         CHECK(model);
         V = n_vocab_of(model);
@@ -189,7 +189,7 @@ static void rig_create(rig & g, const std::string & path, int n, const std::vect
         g.r[i].comm->set_spin_us(200);
         g.r[i].cfg.comm = g.r[i].comm.get(); g.r[i].cfg.rank = i; g.r[i].cfg.n_ranks = n; g.r[i].cfg.shares = shares;
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &g.r[i].cfg;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &g.r[i].cfg;
         g.r[i].model = llama_model_load_from_file(path.c_str(), mp);
         CHECK(g.r[i].model);
     });
@@ -562,8 +562,8 @@ static void test_tp_local_counts(rig & g, single_ref & ref) {
     const int n_head = (int) hp0.n_head(), n_group = (int) hp0.dsv4_o_groups;
     const auto heads  = tp_head_counts(n_head, g.n, g.shares, n_group);
     const auto groups = tp_group_counts(n_group, g.n, g.shares);
-    const auto ffe    = tp_ff_counts(hp0.n_ff_exp, g.n, g.shares);
-    const auto ffs    = tp_ff_counts((int64_t) hp0.n_ff_exp * hp0.n_expert_shared, g.n, g.shares);
+    const auto ffe    = tp_ff_counts(hp0.n_ff_exp(), g.n, g.shares);
+    const auto ffs    = tp_ff_counts((int64_t) hp0.n_ff_exp() * hp0.n_expert_shared, g.n, g.shares);
     int64_t s_h = 0, s_g = 0, s_e = 0, s_s = 0;
     for (int i = 0; i < g.n; ++i) {
         const auto & m = *g.r[i].model;
@@ -583,7 +583,7 @@ static void test_tp_local_counts(rig & g, single_ref & ref) {
         s_h += heads[i]; s_g += groups[i]; s_e += ffe[i]; s_s += ffs[i];
         printf("    rank %d: %lld heads, %lld groups, ff %lld / shared %lld\n", i, (long long) heads[i], (long long) groups[i], (long long) ffe[i], (long long) ffs[i]);
     }
-    CHECK(s_h == n_head && s_g == n_group && s_e == (int64_t) hp0.n_ff_exp && s_s == (int64_t) hp0.n_ff_exp * hp0.n_expert_shared);
+    CHECK(s_h == n_head && s_g == n_group && s_e == (int64_t) hp0.n_ff_exp() && s_s == (int64_t) hp0.n_ff_exp() * hp0.n_expert_shared);
     (void) ref;
 }
 
@@ -896,7 +896,7 @@ static void test_skip_ar_hook(single_ref & ref, rig & g) {
 // every rank, and a corrupted hash on rank 1 fails the group with the layer it was found at.
 static void test_hash_check_layers(single_ref & ref) {
     printf("hash_check_layers\n");
-    const int L = (int) ref.model->hparams.n_layer;
+    const int L = (int) ref.model->hparams.n_layer();
     const std::vector<llama_token> toks = random_tokens(24, ref.V, 41);
     const char * keep_c = getenv("LLAMA_TP_CHECK"), * keep_l = getenv("LLAMA_TP_CHECK_LAYERS");
     const std::string kc = keep_c ? keep_c : "", kl = keep_l ? keep_l : "";
@@ -972,7 +972,7 @@ static void test_unsupported_arch_message() {
     CHECK(dsv4_test_write_llama_gguf(p.c_str()));
     tp_model_config cfg; cfg.rank = 0; cfg.n_ranks = 1;
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &cfg;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &cfg;
     llama_model * m = llama_model_load_from_file(p.c_str(), mp);
     llama_log_set(quiet_log, nullptr);
     remove(p.c_str());

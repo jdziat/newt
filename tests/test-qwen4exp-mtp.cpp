@@ -31,7 +31,7 @@ static double g_worst = 0.0;
 static llama_model * load(const std::string & path) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = getenv("QWEN4EXP_TEST_NGL") ? atoi(getenv("QWEN4EXP_TEST_NGL")) : 0;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     return llama_model_load_from_file(path.c_str(), mp);
 }
 

@@ -9,13 +9,13 @@
 #include <memory>
 #include <functional>
 
-#include <nlohmann/json.hpp>
+#include "json.h"
 
 #ifdef LLAMA_USE_POSTGRES
 #include <libpq-fe.h>
 #endif
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 struct server_db_ctx;
 

@@ -56,7 +56,7 @@ static bool check_world(const std::string & path, int n, bool interleaved, bool 
         cfg.rank = i; cfg.n_ranks = n; cfg.interleaved = interleaved;
         cfg.map_ple = !(getenv("EP_SHARDLOAD_NOMAP") && *getenv("EP_SHARDLOAD_NOMAP") == '1');
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = 0;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
         if (!whole) { mp.ep = &cfg; }
         llama_model * m = llama_model_load_from_file(path.c_str(), mp);
         CHECK(m != nullptr);

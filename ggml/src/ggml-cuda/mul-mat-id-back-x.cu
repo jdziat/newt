@@ -1,4 +1,7 @@
 #include "mul-mat-id-back-x.cuh"
+#include "common-float.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "mmid.cuh"
 
 // dst[:, r, t] = sum over slots s of token t with s % n_b_used == r of  sum_j grad[j, s, t] * W[ids[s, t]][j, :]

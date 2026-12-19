@@ -1,4 +1,6 @@
 #include "sparse-attn.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 
 // ---------------------------------------------------------------------------
 // KV element access policies. Each KV_T provides:

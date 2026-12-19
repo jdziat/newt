@@ -128,7 +128,7 @@ int main(int argc, char ** argv) {
         auto & R = S[i];
         R.cfg.rank = i; R.cfg.n_ranks = world; R.cfg.interleaved = inter;
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = 0;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
         if (use_ep) { mp.ep = &R.cfg; }
         R.m = llama_model_load_from_file(model.c_str(), mp);
         CHECK(R.m);

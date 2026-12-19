@@ -1,4 +1,8 @@
 #include "common.cuh"
+#include "vecdotq.cuh"
+#include "common-context.cuh"
+#include "common-math.cuh"
+#include "common-arch.cuh"
 #include "quantize.cuh"
 #include "fwht.cuh"
 #include "mma.cuh"
@@ -104,7 +108,7 @@ static __global__ void mul_mat_vec_pq4_1_dp4a(
     // Warp reduction
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        sumf += __shfl_xor_sync(0xFFFFFFFF, sumf, offset);
+        sumf += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sumf, offset);
 
     if (lane == 0) dst[expert_col * stride_col_dst + row] = sumf;
 }
@@ -169,7 +173,7 @@ static __global__ void mul_mat_vec_pq4_1_dp4a_qkv(
     }
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        sumf += __shfl_xor_sync(0xFFFFFFFF, sumf, offset);
+        sumf += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sumf, offset);
     if (lane == 0) dst[row] = sumf;
 }
 
@@ -242,8 +246,8 @@ static __global__ void mul_mat_vec_pq4_1_dp4a_ffn_geglu(
     // Warp reduction
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        sum_gate += __shfl_xor_sync(0xFFFFFFFF, sum_gate, offset);
-        sum_up   += __shfl_xor_sync(0xFFFFFFFF, sum_up,   offset);
+        sum_gate += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum_gate, offset);
+        sum_up   += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum_up,   offset);
     }
 
     if (lane == 0) {
@@ -569,7 +573,7 @@ mul_mat_vec_pq4_1_fused(
     // Warp reduce
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        sumf += __shfl_xor_sync(0xFFFFFFFF, sumf, offset);
+        sumf += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sumf, offset);
     }
 
     if (lane == 0 && row < nrows) {
@@ -617,7 +621,7 @@ static __global__ void pq4_1_fwht_128_to_q8_1(
     float amax = fabsf(val);
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset));
+        amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, offset));
     }
 
     const float d = amax / 127.0f;
@@ -627,7 +631,7 @@ static __global__ void pq4_1_fwht_128_to_q8_1(
     float qsum = (float)q;
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        qsum += __shfl_xor_sync(0xFFFFFFFF, qsum, offset);
+        qsum += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, qsum, offset);
     }
 
     const int q8_idx = blk * 4 + q8_blk;

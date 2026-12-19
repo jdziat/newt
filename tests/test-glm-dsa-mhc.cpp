@@ -183,7 +183,8 @@ static void test_pure_math(ggml_backend_t cpu) {
     for (auto & v : a) v = nd(rng);
 
     for (uint32_t iters : { 1u, 3u, 20u }) {
-        llama_model model(llama_model_default_params());
+        std::unique_ptr<llama_model> model_ptr(llama_model_create(LLM_ARCH_GLM_DSA, llama_model_default_params()));
+        llama_model & model = *model_ptr;
         model.hparams.hc_mult = hc; model.hparams.hc_sinkhorn_iters = iters; model.hparams.hc_eps = 1e-6f; model.hparams.f_norm_rms_eps = 1e-5f;
         const auto ref = mhc_reference(X, fn, base, scale, T, hc, E, 1e-5, 1e-6, (int) iters);
         std::vector<float> ref_u = to_f32(ref.u), ref_post = to_f32(ref.post), ref_pre = to_f32(ref.pre), ref_C = to_f32(ref.C);
@@ -328,7 +329,7 @@ int main() {
     const std::string dir = fix_dir ? fix_dir : GLM_DSA_FIXTURE_DIR;
 
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap     = true;
+    mp.load_mode     = LLAMA_LOAD_MODE_MMAP;
     mp.n_gpu_layers = 0;
     llama_model * model = llama_model_load_from_file(gguf_path, mp);
     CHECK(model != nullptr);

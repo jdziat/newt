@@ -1,5 +1,5 @@
 set(TARGET llama-shortcut-calibrate)
 add_executable(${TARGET} shortcut-calibrate.cpp)
 install(TARGETS ${TARGET} RUNTIME)
-target_link_libraries(${TARGET} PRIVATE common llama llama-medusa ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PRIVATE llama-common llama llama-medusa ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)

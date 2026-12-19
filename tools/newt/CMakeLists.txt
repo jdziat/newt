@@ -18,7 +18,7 @@ add_library(${CORE_TARGET} STATIC
     newt-tui.cpp
 )
 target_include_directories(${CORE_TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(${CORE_TARGET} PUBLIC common llama ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${CORE_TARGET} PUBLIC llama-common llama ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${CORE_TARGET} PUBLIC cxx_std_17)
 if (BUILD_SHARED_LIBS)
     set_target_properties(${CORE_TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)

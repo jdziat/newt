@@ -1,6 +1,6 @@
 #pragma once
 
-#include <nlohmann/json.hpp>
+#include "json.h"
 #include <filesystem>
 #include <cstdint>
 #include <mutex>
@@ -11,7 +11,7 @@
 // Local durable image outputs. Paths are never accepted from HTTP callers.
 class server_image_artifacts {
 public:
-    using json = nlohmann::ordered_json;
+    using json = common_json;
     struct database_storage {
         std::function<bool(const json &)> save_record;
         std::function<json(const std::string &)> get_record;

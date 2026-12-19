@@ -59,11 +59,11 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_log_set(quiet_log, nullptr);
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0; mp.use_mmap = true;
+    mp.n_gpu_layers = 0; mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     llama_model * m = llama_model_load_from_file(argv[1], mp);
     if (!m) { fprintf(stderr, "cannot load\n"); return 1; }
     state st;
-    st.n_layer = (int) m->hparams.n_layer; st.K = (int) m->hparams.n_expert_used; st.W = W;
+    st.n_layer = (int) m->hparams.n_layer(); st.K = (int) m->hparams.n_expert_used(); st.W = W;
     const int E = (int) m->hparams.n_expert;
     st.ids.assign((size_t) st.n_layer * W * st.K, 0);
 

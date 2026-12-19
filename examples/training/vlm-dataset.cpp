@@ -98,7 +98,12 @@ vlm_encoded_sample vlm_encode_sample(
     result.image_path      = sample.image_path;
 
     // 1. Load image via mtmd helper
-    mtmd_bitmap * bmp = mtmd_helper_bitmap_init_from_file(mtmd_ctx, sample.image_path.c_str());
+    mtmd_helper_bitmap_wrapper bmp_wrap = mtmd_helper_bitmap_init_from_file(
+        mtmd_ctx, sample.image_path.c_str(), false, mtmd_helper_init_opt_default());
+    if (bmp_wrap.video_ctx) {
+        mtmd_helper_video_free(bmp_wrap.video_ctx);
+    }
+    mtmd_bitmap * bmp = bmp_wrap.bitmap;
     if (!bmp) {
         fprintf(stderr, "%s: failed to load image: %s\n", __func__, sample.image_path.c_str());
         return result;
@@ -111,6 +116,7 @@ vlm_encoded_sample vlm_encode_sample(
 
     mtmd_input_text text_input;
     text_input.text          = full_prompt.c_str();
+    text_input.text_len      = full_prompt.size();
     text_input.add_special   = true;   // allow BOS
     text_input.parse_special = true;   // parse special tokens like the media marker
 

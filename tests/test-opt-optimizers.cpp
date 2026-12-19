@@ -10,6 +10,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-opt.h"
+#include "../ggml/src/ggml-opt-step.h"
 
 #include <algorithm>
 #include <cmath>
@@ -223,6 +224,53 @@ static size_t expected_state(const cfg & c) {
     return 2 * (per + per_param_master);
 }
 
+static bool backend_supports_opt_rule(ggml_backend_t be, ggml_opt_optimizer_type opt, ggml_type ptype = GGML_TYPE_F32) {
+    if (ggml_backend_is_cpu(be)) {
+        return true;
+    }
+    if (opt == GGML_OPT_OPTIMIZER_TYPE_SGD && ptype == GGML_TYPE_F32) {
+        return true;
+    }
+    int rule = -1;
+    switch (opt) {
+        case GGML_OPT_OPTIMIZER_TYPE_ADAMW:         rule = GGML_OPT_STEP_RULE_ADAMW;         break;
+        case GGML_OPT_OPTIMIZER_TYPE_SGD:
+        case GGML_OPT_OPTIMIZER_TYPE_SGDM:          rule = GGML_OPT_STEP_RULE_SGDM;          break;
+        case GGML_OPT_OPTIMIZER_TYPE_LION:          rule = GGML_OPT_STEP_RULE_LION;          break;
+        case GGML_OPT_OPTIMIZER_TYPE_ADAFACTOR:     rule = GGML_OPT_STEP_RULE_ADAFACTOR;     break;
+        case GGML_OPT_OPTIMIZER_TYPE_ADAMW8BIT:     rule = GGML_OPT_STEP_RULE_ADAMW8BIT;     break;
+        case GGML_OPT_OPTIMIZER_TYPE_ADAMW4BIT:     rule = GGML_OPT_STEP_RULE_ADAMW4BIT;     break;
+        case GGML_OPT_OPTIMIZER_TYPE_LION8BIT:      rule = GGML_OPT_STEP_RULE_LION8BIT;      break;
+        case GGML_OPT_OPTIMIZER_TYPE_LION4BIT:      rule = GGML_OPT_STEP_RULE_LION4BIT;      break;
+        case GGML_OPT_OPTIMIZER_TYPE_MEQMUON:       rule = GGML_OPT_STEP_RULE_MEQMUON;       break;
+        case GGML_OPT_OPTIMIZER_TYPE_NORMUON:       rule = GGML_OPT_STEP_RULE_NORMUON;       break;
+        case GGML_OPT_OPTIMIZER_TYPE_RESQADAM:      rule = GGML_OPT_STEP_RULE_RESQADAM;      break;
+        case GGML_OPT_OPTIMIZER_TYPE_ADOPT:         rule = GGML_OPT_STEP_RULE_ADOPT;         break;
+        case GGML_OPT_OPTIMIZER_TYPE_APOLLO:        rule = GGML_OPT_STEP_RULE_APOLLO;        break;
+        case GGML_OPT_OPTIMIZER_TYPE_DION:          rule = GGML_OPT_STEP_RULE_DION;          break;
+        case GGML_OPT_OPTIMIZER_TYPE_DION3:         rule = GGML_OPT_STEP_RULE_DION3;         break;
+        case GGML_OPT_OPTIMIZER_TYPE_MARS_M:        rule = GGML_OPT_STEP_RULE_MARS_M;        break;
+        case GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE: rule = GGML_OPT_STEP_RULE_SCHEDULE_FREE; break;
+        default: return true;
+    }
+    ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+    ggml_tensor * a = ggml_new_tensor_2d(ctx, ptype, N, N);
+    ggml_set_param(a);
+    ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, N);
+    ggml_tensor * p = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, GGML_OPT_STEP_N_PARS);
+    ggml_type st_types[4] = {};
+    int64_t   st_n[4]     = {};
+    const int n_st = ggml_opt_step_ex_state_layout(rule, a->ne, 32, st_types, st_n);
+    ggml_tensor * st[4] = { nullptr, nullptr, nullptr, nullptr };
+    for (int i = 0; i < n_st; ++i) {
+        st[i] = ggml_new_tensor_1d(ctx, st_types[i], st_n[i]);
+    }
+    ggml_tensor * probe = ggml_opt_step_ex(ctx, a, g, p, nullptr, st[0], st[1], st[2], st[3], rule, 0, 1, 0, 0, 32);
+    const bool ok = ggml_backend_supports_op(be, probe);
+    ggml_free(ctx);
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
     std::vector<std::pair<ggml_backend_t, std::string>> bes = { { ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr), "CPU" } };
@@ -243,12 +291,20 @@ int main() {
     for (auto & [be, bname] : bes) {
         printf("backend %s\n", bname.c_str());
         for (const oc & o : opts) {
+            if (!backend_supports_opt_rule(be, o.o)) {
+                printf("  %-9s SKIP (unsupported on %s)\n", oname(o.o), bname.c_str());
+                continue;
+            }
             cfg base; base.opt = o.o; base.lr = o.lr; base.steps = 80;
             result f32 = train(be, base);
             CHECK(f32.loss.back() < 0.6f * f32.loss.front(), "[%s] %s F32: loss %.4f -> %.4f does not fall", bname.c_str(), oname(o.o), f32.loss.front(), f32.loss.back());
             CHECK(f32.state_bytes == expected_state(base), "[%s] %s F32 state %zu B, expected %zu B", bname.c_str(), oname(o.o), f32.state_bytes, expected_state(base));
             printf("  %-9s F32           loss %.4f -> %.4f  state %6zu B\n", oname(o.o), f32.loss.front(), f32.loss.back(), f32.state_bytes);
             for (ggml_type t : { GGML_TYPE_BF16, GGML_TYPE_F16 }) {
+                if (!backend_supports_opt_rule(be, o.o, t)) {
+                    printf("  %-9s %-4s          SKIP (unsupported on %s)\n", oname(o.o), ggml_type_name(t), bname.c_str());
+                    continue;
+                }
                 for (int master = 0; master < 2; ++master) {
                     cfg c = base; c.ptype = t; c.master = master;
                     result r = train(be, c);
@@ -260,7 +316,7 @@ int main() {
                 }
             }
             // DP ranks: identical inputs and seed -> identical bits, whatever the thread count
-            {
+            if (backend_supports_opt_rule(be, o.o, GGML_TYPE_BF16)) {
                 cfg c = base; c.ptype = GGML_TYPE_BF16; c.steps = 25;
                 result a = train(be, c);
                 c.threads = 4;
@@ -271,6 +327,7 @@ int main() {
                 CHECK(train(be, d).params != a.params, "[%s] %s: the seed does not reach the rounding", bname.c_str(), oname(o.o));
             }
             // checkpoint: 12 steps, save, restore into a fresh context, 12 more == 24 uninterrupted
+            if (backend_supports_opt_rule(be, o.o, GGML_TYPE_BF16))
             for (int master = 0; master < 2; ++master) {
                 cfg full = base; full.ptype = GGML_TYPE_BF16; full.master = master; full.steps = 24;
                 cfg half = full; half.steps = 12;
@@ -284,6 +341,10 @@ int main() {
         }
         // updates far below one ulp: round to nearest never moves a bf16 weight, stochastic rounding does
         for (ggml_opt_optimizer_type ot : { GGML_OPT_OPTIMIZER_TYPE_LION, GGML_OPT_OPTIMIZER_TYPE_SGDM, GGML_OPT_OPTIMIZER_TYPE_ADAMW }) {
+            if (!backend_supports_opt_rule(be, ot, GGML_TYPE_BF16)) {
+                printf("  tiny updates %-7s: SKIP (unsupported on %s)\n", oname(ot), bname.c_str());
+                continue;
+            }
             cfg c; c.opt = ot; c.ptype = GGML_TYPE_BF16; c.steps = 300; c.lr = ot == GGML_OPT_OPTIMIZER_TYPE_SGDM ? 1e-4f : 5e-5f;   // bf16 ulp at 0.3 is 2e-3
             result sr = train(be, c);
             c.round_nearest = true;
@@ -320,6 +381,10 @@ int main() {
     // QAT layout: the 2-D latents on a matrix rule, a 1-D scale vector on AdamW, in one context
     for (auto & [be, bname] : bes) {
         for (ggml_opt_optimizer_type mo : { GGML_OPT_OPTIMIZER_TYPE_MEQMUON, GGML_OPT_OPTIMIZER_TYPE_NORMUON, GGML_OPT_OPTIMIZER_TYPE_RESQADAM }) {
+            if (!backend_supports_opt_rule(be, mo)) {
+                printf("  mixed adamw+%-8s SKIP (unsupported on %s)\n", oname(mo), bname.c_str());
+                continue;
+            }
             cfg c; c.opt = GGML_OPT_OPTIMIZER_TYPE_ADAMW; c.matrix_opt = mo; c.use_scale = true; c.lr = 0.01f; c.matrix_lr = 7e-3f; c.steps = 80;
             result r = train(be, c);
             CHECK(r.loss.back() < 0.7f * r.loss.front(), "[%s] mixed adamw + %s: loss %.4f -> %.4f does not fall", bname.c_str(), oname(mo), r.loss.front(), r.loss.back());
@@ -356,7 +421,7 @@ int main() {
             CHECK(rz.params.at("s") != r0.params.at("s"), "[%s] mixed %s: the AdamW scale did not train", bname.c_str(), oname(mo));
         }
         // Next-gen toggles: Cautious Weight Decay (CWD) and Polar Express on MeqMuon/NorMuon
-        {
+        if (backend_supports_opt_rule(be, GGML_OPT_OPTIMIZER_TYPE_ADAMW)) {
             cfg c_std; c_std.opt = GGML_OPT_OPTIMIZER_TYPE_ADAMW; c_std.lr = 0.01f; c_std.wd = 0.2f; c_std.steps = 60;
             cfg c_cwd = c_std; c_cwd.cautious_wd = true;
             result r_std = train(be, c_std), r_cwd = train(be, c_cwd);
@@ -364,6 +429,9 @@ int main() {
             CHECK(r_cwd.params != r_std.params, "[%s] adamw + CWD produced identical params to standard WD", bname.c_str());
         }
         for (ggml_opt_optimizer_type mo : { GGML_OPT_OPTIMIZER_TYPE_MEQMUON, GGML_OPT_OPTIMIZER_TYPE_NORMUON }) {
+            if (!backend_supports_opt_rule(be, mo)) {
+                continue;
+            }
             cfg c_ns; c_ns.opt = GGML_OPT_OPTIMIZER_TYPE_ADAMW; c_ns.matrix_opt = mo; c_ns.use_scale = true; c_ns.lr = 0.01f; c_ns.matrix_lr = 7e-3f; c_ns.steps = 60;
             cfg c_pe = c_ns; c_pe.polar_express = true;
             result r_ns = train(be, c_ns), r_pe = train(be, c_pe);
@@ -371,7 +439,7 @@ int main() {
             CHECK(r_pe.params != r_ns.params, "[%s] mixed %s + PolarExpress produced identical params to NS5", bname.c_str(), oname(mo));
         }
         // Schedule-Free eval/train mode switch round-trip
-        {
+        if (backend_supports_opt_rule(be, GGML_OPT_OPTIMIZER_TYPE_SCHEDULE_FREE)) {
             ggml_backend_t be_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
             std::vector<ggml_backend_t> backends = { be };
             if (be != be_cpu && !ggml_backend_is_cpu(be)) backends.push_back(be_cpu);

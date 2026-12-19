@@ -311,7 +311,10 @@ static std::vector<std::string> s3_xml_find_all(const std::string & xml, const s
 s3_client::s3_client(const s3_config & config) : cfg(config) {
     common_http_url parts = common_http_parse_url(cfg.endpoint);
     scheme = parts.scheme;
-    host   = parts.host;
+    host   = common_http_format_host(parts.host);
+    if ((scheme == "http" && parts.port != 80) || (scheme == "https" && parts.port != 443)) {
+        host += ":" + std::to_string(parts.port);
+    }
 
     LOG_DBG("%s: S3 client initialized: endpoint=%s bucket=%s region=%s\n",
             __func__, cfg.endpoint.c_str(), cfg.bucket.c_str(), cfg.region.c_str());

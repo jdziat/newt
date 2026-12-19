@@ -959,7 +959,7 @@ int main(int argc, char ** argv) {
             // use_opt head dims get the MMA backward; 168 goes to fallback).
             ggml_tensor * attn_fa = ggml_flash_attn_ext(ctx_compute, Q, K_accum, V_accum,
                                                          nullptr, attn_scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(attn_fa, GGML_PREC_F32);
+            ggml_prec_set_acc(attn_fa, GGML_PREC_F32);
             // attn_fa: [head_dim, n_head, n_tokens=1, batch]. n_tokens=1 means
             // memory is already packed (d, h, b) so reshape_2d is safe.
             ggml_tensor * attn_result = ggml_reshape_2d(ctx_compute, attn_fa,

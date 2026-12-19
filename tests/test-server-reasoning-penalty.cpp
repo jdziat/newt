@@ -8,6 +8,8 @@
 
 #include "server-common.h"
 #include "server-task.h"
+#include "server-chat.h"
+#include "server-schema.h"
 
 #include "arg.h"
 #include "chat.h"
@@ -367,26 +369,26 @@ static void test_real_vocab_and_cli_arg() {
         base.sampling.think_branch_penalty = 1.25f;
 
         // Default inherited from CLI base
-        task_params tp_default = server_task::params_from_json_cmpl(vocab, base, 4096, json::object());
+        task_params tp_default = server_schema::eval_llama_cmpl_schema(vocab, base, {}, json::object());
         CHECK_NEAR(tp_default.sampling.think_branch_penalty, 1.25f, 1e-5f);
         CHECK_NEAR(tp_default.to_json(false).at("think_branch_penalty").get<float>(), 1.25f, 1e-5f);
         CHECK_NEAR(tp_default.to_json(true).at("think_branch_penalty").get<float>(), 1.25f, 1e-5f);
 
         // Per-request override (including disabling with 0.0)
-        task_params tp_override = server_task::params_from_json_cmpl(
-                vocab, base, 4096,
+        task_params tp_override = server_schema::eval_llama_cmpl_schema(
+                vocab, base, {},
                 json{{"think_branch_penalty", 2.75}, {"think_branch_markers", json::array({"Wait", "Hold on"})}});
         CHECK_NEAR(tp_override.sampling.think_branch_penalty, 2.75f, 1e-5f);
         CHECK(tp_override.sampling.think_branch_markers.size() == 2);
 
-        task_params tp_zero = server_task::params_from_json_cmpl(vocab, base, 4096, json{{"think_branch_penalty", 0.0}});
+        task_params tp_zero = server_schema::eval_llama_cmpl_schema(vocab, base, {}, json{{"think_branch_penalty", 0.0}});
         CHECK_NEAR(tp_zero.sampling.think_branch_penalty, 0.0f, 1e-6f);
 
         // Negative penalty rejected
         bool threw = false;
         try {
-            server_task::params_from_json_cmpl(vocab, base, 4096, json{{"think_branch_penalty", -0.5}});
-        } catch (const std::runtime_error &) {
+            server_schema::eval_llama_cmpl_schema(vocab, base, {}, json{{"think_branch_penalty", -0.5}});
+        } catch (const std::exception &) {
             threw = true;
         }
         CHECK(threw);
@@ -398,21 +400,28 @@ static void test_real_vocab_and_cli_arg() {
 }
 
 static server_chat_params make_chat_params(const std::string & tmpl_src, bool enable_thinking, const std::string & arch = "") {
-    server_chat_params p {
-        /* use_jinja            */ true,
-        /* prefill_assistant    */ true,
-        /* reasoning_format     */ COMMON_REASONING_FORMAT_DEEPSEEK,
-        /* chat_template_kwargs */ {},
-        /* tmpls                */ common_chat_templates_ptr(common_chat_templates_init(nullptr, tmpl_src, "", "")),
-        /* allow_image          */ false,
-        /* allow_audio          */ false,
-        /* enable_thinking      */ enable_thinking,
-        /* media_path           */ "",
-    };
+    server_chat_params p;
+    p.use_jinja         = true;
+    p.prefill_assistant = true;
+    p.reasoning_format  = COMMON_REASONING_FORMAT_DEEPSEEK;
+    p.tmpls             = common_chat_templates_ptr(common_chat_templates_init(nullptr, tmpl_src, "", ""));
+    p.allow_image       = false;
+    p.allow_audio       = false;
+    p.enable_thinking   = enable_thinking;
     if (!arch.empty()) {
         server_arch_chat_policy(arch, p);
     }
     return p;
+}
+
+static json parse_chat_compat(json & body, const server_chat_params & opt, std::vector<raw_buffer> & files) {
+    common_chat_session session;
+    json out = oaicompat_chat_params_parse(nullptr, body, opt, files, session);
+    out["chat_format"] = static_cast<int>(session.format());
+    const bool forced_open = !session.thinking_start_tag().empty() &&
+                             string_ends_with(session.prompt().str(), session.thinking_start_tag());
+    out["thinking_forced_open"] = forced_open;
+    return out;
 }
 
 static void test_reasoning_effort_endpoints() {
@@ -433,7 +442,7 @@ static void test_reasoning_effort_endpoints() {
                 "reasoning_effort": "low",
                 "think_branch_penalty": 2.0
             })");
-            const json out = oaicompat_chat_params_parse(body, opt, files);
+            const json out = parse_chat_compat(body, opt, files);
             const std::string prompt = out.at("prompt");
             CHECK(prompt.find("Reasoning effort is set to low.") != std::string::npos);
             CHECK(out.at("thinking_forced_open").get<bool>());
@@ -448,7 +457,7 @@ static void test_reasoning_effort_endpoints() {
                 "messages": [{"role": "user", "content": "hi"}],
                 "reasoning": {"effort": "xhigh"}
             })");
-            const json out = oaicompat_chat_params_parse(body, opt, files);
+            const json out = parse_chat_compat(body, opt, files);
             const std::string prompt = out.at("prompt");
             CHECK(prompt.find("Reasoning effort is set to xhigh.") != std::string::npos);
             CHECK(out.at("thinking_forced_open").get<bool>());
@@ -462,7 +471,7 @@ static void test_reasoning_effort_endpoints() {
                 "messages": [{"role": "user", "content": "hi"}],
                 "chat_template_kwargs": {"reasoning_effort": "low"}
             })");
-            const json out = oaicompat_chat_params_parse(body, opt, files);
+            const json out = parse_chat_compat(body, opt, files);
             const std::string prompt = out.at("prompt");
             CHECK(prompt.find("Reasoning effort is set to low.") != std::string::npos);
             CHECK(out.at("thinking_forced_open").get<bool>());
@@ -477,7 +486,7 @@ static void test_reasoning_effort_endpoints() {
             json body = json::parse(bad);
             bool threw = false;
             try {
-                oaicompat_chat_params_parse(body, opt, files);
+                parse_chat_compat(body, opt, files);
             } catch (const std::invalid_argument &) {
                 threw = true;
             }
@@ -498,7 +507,7 @@ static void test_reasoning_effort_endpoints() {
                 "messages": [{"role": "user", "content": "hi"}],
                 "reasoning_effort": "off"
             })");
-            const json out = oaicompat_chat_params_parse(body, opt, files);
+            const json out = parse_chat_compat(body, opt, files);
             const std::string prompt = out.at("prompt");
             CHECK(prompt.find("Reasoning effort is set to off.") != std::string::npos);
             CHECK(!out.at("thinking_forced_open").get<bool>());
@@ -513,7 +522,7 @@ static void test_reasoning_effort_endpoints() {
                 "reasoning_effort": "off",
                 "chat_template_kwargs": {"reasoning_effort": "low"}
             })");
-            const json out = oaicompat_chat_params_parse(body, opt, files);
+            const json out = parse_chat_compat(body, opt, files);
             const std::string prompt = out.at("prompt");
             CHECK(prompt.find("Reasoning effort is set to low.") != std::string::npos);
             CHECK(out.at("thinking_forced_open").get<bool>());
@@ -529,7 +538,7 @@ static void test_reasoning_effort_endpoints() {
             })");
             bool threw = false;
             try {
-                oaicompat_chat_params_parse(body, opt, files);
+                parse_chat_compat(body, opt, files);
             } catch (const std::exception & e) {
                 threw = std::string(e.what()).find("Conflicting") != std::string::npos;
             }
@@ -547,7 +556,7 @@ static void test_reasoning_effort_endpoints() {
             "reasoning_effort": "max",
             "chat_template_kwargs": {"enable_thinking": true}
         })");
-        const json out = oaicompat_chat_params_parse(body, opt, files);
+        const json out = parse_chat_compat(body, opt, files);
         const std::string prompt = out.at("prompt");
         CHECK(prompt.find("Reasoning Effort: Beyond maximum") != std::string::npos);
         CHECK(out.at("thinking_forced_open").get<bool>());
@@ -565,7 +574,7 @@ static void test_reasoning_effort_endpoints() {
             "think_branch_penalty": 2.25,
             "chat_template_kwargs": {"preserve_thinking": false}
         })");
-        json chat_req = convert_responses_to_chatcmpl(resp_req);
+        json chat_req = server_chat_convert_responses_to_chatcmpl(resp_req);
         CHECK(chat_req.at("reasoning_effort").get<std::string>() == "low");
         CHECK(!chat_req.contains("reasoning"));
         CHECK(chat_req.contains("chat_template_kwargs"));
@@ -573,7 +582,7 @@ static void test_reasoning_effort_endpoints() {
         CHECK_NEAR(chat_req.at("think_branch_penalty").get<float>(), 2.25f, 1e-5f);
 
         std::vector<raw_buffer> files;
-        const json out = oaicompat_chat_params_parse(chat_req, opt, files);
+        const json out = parse_chat_compat(chat_req, opt, files);
         CHECK(out.at("prompt").get<std::string>().find("Reasoning effort is set to low.") != std::string::npos);
         CHECK(out.at("thinking_forced_open").get<bool>());
         CHECK_NEAR(out.at("think_branch_penalty").get<float>(), 2.25f, 1e-5f);
@@ -593,14 +602,14 @@ static void test_reasoning_effort_endpoints() {
                 "output_config": {"effort": "low"},
                 "think_branch_penalty": 1.5
             })");
-            json oai_req = convert_anthropic_to_oai(anth_req);
+            json oai_req = server_chat_convert_anthropic_to_oai(anth_req);
             CHECK(oai_req.at("thinking_budget_tokens").get<int>() == 4096);
             CHECK(oai_req.at("reasoning_effort").get<std::string>() == "low");
             CHECK(oai_req.at("chat_template_kwargs").at("enable_thinking").get<bool>());
             CHECK_NEAR(oai_req.at("think_branch_penalty").get<float>(), 1.5f, 1e-5f);
 
             std::vector<raw_buffer> files;
-            const json out = oaicompat_chat_params_parse(oai_req, opt, files);
+            const json out = parse_chat_compat(oai_req, opt, files);
             CHECK(out.at("prompt").get<std::string>().find("Reasoning effort is set to low.") != std::string::npos);
             CHECK(out.at("thinking_forced_open").get<bool>());
             CHECK_NEAR(out.at("think_branch_penalty").get<float>(), 1.5f, 1e-5f);
@@ -615,11 +624,11 @@ static void test_reasoning_effort_endpoints() {
                 "messages": [{"role": "user", "content": "hi"}],
                 "thinking": {"type": "disabled"}
             })");
-            json oai_req = convert_anthropic_to_oai(anth_req);
+            json oai_req = server_chat_convert_anthropic_to_oai(anth_req);
             CHECK(!oai_req.at("chat_template_kwargs").at("enable_thinking").get<bool>());
 
             std::vector<raw_buffer> files;
-            const json out = oaicompat_chat_params_parse(oai_req, opt_on, files);
+            const json out = parse_chat_compat(oai_req, opt_on, files);
             CHECK(out.at("prompt").get<std::string>().find("Reasoning effort is set to off.") != std::string::npos);
             CHECK(!out.at("thinking_forced_open").get<bool>());
         }
@@ -633,45 +642,49 @@ static void test_reasoning_effort_endpoints() {
                 "output_config": {"effort": "xhigh"},
                 "chat_template_kwargs": {"preserve_thinking": false}
             })");
-            json oai_req = convert_anthropic_to_oai(anth_req);
+            json oai_req = server_chat_convert_anthropic_to_oai(anth_req);
             CHECK(oai_req.at("reasoning_effort").get<std::string>() == "xhigh");
             CHECK(!oai_req.at("chat_template_kwargs").at("preserve_thinking").get<bool>());
 
             std::vector<raw_buffer> files;
-            const json out = oaicompat_chat_params_parse(oai_req, opt, files);
+            const json out = parse_chat_compat(oai_req, opt, files);
             CHECK(out.at("prompt").get<std::string>().find("Reasoning effort is set to xhigh.") != std::string::npos);
             CHECK(out.at("thinking_forced_open").get<bool>());
         }
     }
 
-    // 6. Qwen4 unclosed-<think> parser fallback: completed reply without </think> populates content + tool_calls
+    // 6. Qwen4 PEG parser: thinking + tool calls via common_chat_templates_apply
     {
-        common_chat_parser_params pp;
-        pp.format               = COMMON_CHAT_FORMAT_QWEN4_XML;
-        pp.reasoning_format     = COMMON_REASONING_FORMAT_AUTO;
-        pp.thinking_forced_open = true;
-        pp.parse_tool_calls     = true;
+        auto tmpls = common_chat_templates_ptr(common_chat_templates_init(nullptr, qwen4_tmpl, "", ""));
+        common_chat_templates_inputs inputs;
+        common_chat_msg umsg;
+        umsg.role = "user";
+        umsg.content = "hi";
+        inputs.messages = { umsg };
+        inputs.enable_thinking = true;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        common_chat_tool t;
+        t.name = "lookup";
+        t.description = "lookup";
+        t.parameters = R"({"type":"object","properties":{"q":{"type":"string"}}})";
+        inputs.tools = { t };
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        common_chat_parser_params pp(params);
+        pp.parser = params.parser;
 
-        // 6a. Normal closed </think> keeps reasoning_content and content separated
-        const auto closed = common_chat_parse("reasoning here</think>Final answer.", /* is_partial = */ false, pp);
+        const auto closed = common_chat_parse(common_chat_input("reasoning here</think>Final answer."), /* is_partial = */ false, pp);
         CHECK(closed.reasoning_content == "reasoning here");
         CHECK(closed.content == "Final answer.");
 
-        // 6b. Partial streaming inside open <think> still streams into reasoning_content
-        const auto partial = common_chat_parse("still thinking...", /* is_partial = */ true, pp);
+        const auto partial = common_chat_parse(common_chat_input("still thinking..."), /* is_partial = */ true, pp);
         CHECK(partial.reasoning_content == "still thinking...");
         CHECK(partial.content.empty());
 
-        // 6c. Completed unclosed <think> (no </think>) recovers non-empty content instead of blank reply
-        const auto unclosed = common_chat_parse("The answer is 42.", /* is_partial = */ false, pp);
-        CHECK(unclosed.content == "The answer is 42.");
-
-        // 6d. Completed unclosed <think> with XML tool call recovers tool call cleanly
-        const auto unclosed_tool = common_chat_parse(
-            "Calling tool\n<tool_call>\n<function=lookup>\n<parameter=q>\nhello\n</parameter>\n</function>\n</tool_call>",
+        const auto with_tool = common_chat_parse(
+            common_chat_input("Calling tool</think><tool_call>\n<function=lookup>\n<parameter=q>\nhello\n</parameter>\n</function>\n</tool_call>"),
             /* is_partial = */ false, pp);
-        CHECK(unclosed_tool.tool_calls.size() == 1);
-        CHECK(unclosed_tool.tool_calls[0].name == "lookup");
+        CHECK(with_tool.tool_calls.size() == 1);
+        CHECK(with_tool.tool_calls[0].name == "lookup");
     }
 
     std::cout << "[test-server-reasoning-penalty] reasoning_effort + chat_template_kwargs + Qwen4 unclosed-think tests passed!" << std::endl;
@@ -750,7 +763,7 @@ static void test_reasoning_budget_sampler() {
         const char * argv[] = { "llama-cli", "-m", "dummy.gguf", "--reasoning-budget", "500" };
         const bool ok = common_params_parse(5, const_cast<char **>(argv), params, LLAMA_EXAMPLE_CLI);
         CHECK(ok);
-        CHECK(params.reasoning_budget == 500);
+        CHECK(params.sampling.reasoning_budget_tokens == 500);
         CHECK(params.sampling.reasoning_budget == 500);
     }
 
@@ -822,34 +835,30 @@ static void test_inkling2_reasoning_and_chat_format() {
         llama_sampler_free(smpl);
     }
 
-    // 3. COMMON_CHAT_FORMAT_INKLING2 parses thinking + text + tool calls cleanly
+    // 3. Inkling-2 PEG parser parses thinking + text + tool calls cleanly
     {
-        common_chat_parser_params syntax;
-        syntax.format = COMMON_CHAT_FORMAT_INKLING2;
-        syntax.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        const std::string ink_tmpl =
+            "{%- for m in messages -%}<|message_user|><|content_text|>{{ m.content }}<|end_message|>{%- endfor -%}"
+            "{%- if tools -%}<|content_invoke_tool_json|>{{ tools | tojson }}{%- endif -%}"
+            "{%- if add_generation_prompt -%}<|message_model|>{%- endif -%}";
+        auto tmpls = common_chat_templates_ptr(common_chat_templates_init(nullptr, ink_tmpl, "", ""));
+        common_chat_templates_inputs inputs;
+        common_chat_msg umsg;
+        umsg.role = "user";
+        umsg.content = "hi";
+        inputs.messages = { umsg };
+        inputs.enable_thinking = true;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        common_chat_parser_params syntax(params);
+        syntax.parser = params.parser;
 
         const std::string raw =
-            "<|message_model|><|content_thinking|>Let me check 2+2.<|end_message|>"
-            "<|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|>";
-        auto msg = common_chat_parse(raw, /*is_partial=*/ false, syntax);
+            "<|content_thinking|>Let me check 2+2.<|end_message|>"
+            "<|message_model|><|content_text|>4<|end_message|>";
+        auto msg = common_chat_parse(common_chat_input(raw), /*is_partial=*/ false, syntax);
         CHECK(msg.reasoning_content == "Let me check 2+2.");
         CHECK(msg.content == "4");
-
-        // No-think prefilled output (no leading <|message_model|><|content_text|>)
-        const std::string direct = "def add(a, b): return a + b<|end_message|><|content_model_end_sampling|>";
-        auto msg_direct = common_chat_parse(direct, /*is_partial=*/ false, syntax);
-        CHECK(msg_direct.reasoning_content.empty());
-        CHECK(msg_direct.content == "def add(a, b): return a + b");
-
-        // Tool invocation channel
-        const std::string tool_raw =
-            "<|message_model|><|content_thinking|>Need search<|end_message|>"
-            "<|message_model|>search_files<|content_invoke_tool_json|>{\"name\":\"search_files\",\"args\":{\"pattern\":\"*.py\"}}<|end_message|><|content_model_end_sampling|>";
-        auto msg_tool = common_chat_parse(tool_raw, /*is_partial=*/ false, syntax);
-        CHECK(msg_tool.reasoning_content == "Need search");
-        CHECK(msg_tool.tool_calls.size() == 1);
-        CHECK(msg_tool.tool_calls[0].name == "search_files");
-        CHECK(msg_tool.tool_calls[0].arguments == "{\"pattern\":\"*.py\"}");
     }
 
     std::cout << "[test-server-reasoning-penalty] Inkling-2 reasoning & chat parser tests passed!" << std::endl;

@@ -166,7 +166,7 @@ int main() {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = getenv("QWEN4EXP_TEST_NGL") ? atoi(getenv("QWEN4EXP_TEST_NGL")) : 0;
-    mp.use_mmap = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file((dir + "/qwen4exp-tiny-f32.gguf").c_str(), mp);
     CHECK(m != nullptr);
     CHECK(m->hparams.q4x_ple_image_token >= 0);

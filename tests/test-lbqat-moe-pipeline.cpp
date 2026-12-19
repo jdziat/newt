@@ -464,7 +464,7 @@ static void test_3_healing_lora_merge_parity(ggml_backend_t be, const char * bna
     llama_healing_lora_ggml g_lora = { g_A, g_B, lora.scale };
     ggml_tensor * g_y_unmerged = llama_healing_lora_forward(ctx, g_wd, g_lora, g_x);
     ggml_tensor * g_y_merged   = ggml_mul_mat(ctx, g_wh, g_x);
-    ggml_mul_mat_set_prec(g_y_merged, GGML_PREC_F32);
+    ggml_prec_set_acc(g_y_merged, GGML_PREC_F32);
     ggml_set_output(g_y_unmerged);
     ggml_set_output(g_y_merged);
 

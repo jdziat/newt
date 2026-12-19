@@ -768,9 +768,9 @@ int main(int argc, char ** argv) {
 
         ggml_tensor * p = ggml_sigmoid(ctx, scores);
         // p + eps (avoid log(0))
-        ggml_tensor * p_eps = ggml_add1(ctx, p, t_eps);
+        ggml_tensor * p_eps = ggml_add(ctx, p, t_eps);
         // (1 - p) + eps = -(p) + (1 + eps)
-        ggml_tensor * one_minus_p_eps = ggml_add1(ctx,
+        ggml_tensor * one_minus_p_eps = ggml_add(ctx,
             ggml_neg(ctx, p), t_one_plus_eps);
 
         ggml_tensor * log_p  = ggml_log(ctx, p_eps);
@@ -785,7 +785,7 @@ int main(int argc, char ** argv) {
         // loss_pos = -labels * log(p + eps)
         ggml_tensor * loss_pos = ggml_neg(ctx, ggml_mul(ctx, t_lbl, log_p));
         // neg_weight = 1 - labels / pos_weight = -(labels / pos_weight) + 1
-        ggml_tensor * neg_weight = ggml_add1(ctx,
+        ggml_tensor * neg_weight = ggml_add(ctx,
             ggml_scale(ctx, t_lbl, -1.0f / pos_weight),
             t_one);
         // loss_neg = -neg_weight * log(1 - p + eps)

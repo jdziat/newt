@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <map>
 #include <limits>
 #include <stdexcept>
@@ -104,7 +105,7 @@ void server_image_artifacts::set_database(database_storage storage) {
             throw std::runtime_error("Cannot migrate image gallery record");
         for (const auto & artifact : record.at("artifacts")) {
             std::string bytes;
-            const int index = artifact.at("index");
+            const int index = artifact.at("index").get<int>();
             if (storage.read_png(id, index, bytes)) continue;
             if (read_png(id, index, bytes) && !storage.save_png(id, index, bytes))
                 throw std::runtime_error("Cannot migrate image gallery PNG");
@@ -236,7 +237,10 @@ server_image_artifacts::json server_image_artifacts::get(const std::string & id)
         }
         const auto file = directory(id) / "manifest.json";
         if (!fs::is_regular_file(fs::symlink_status(file)) || fs::file_size(file) > 1024 * 1024) return nullptr;
-        std::ifstream in(file); json record; in >> record;
+        std::ifstream in(file);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        json record = json::parse(ss.str());
         if (record.value("id", "") != id || !record.contains("artifacts") || !record["artifacts"].is_array()) return nullptr;
         if (!record.contains("created_at") || !record["created_at"].is_number_integer()) return nullptr;
         return record;
@@ -273,11 +277,11 @@ bool server_image_artifacts::read_png(const std::string & id, int index, std::st
         const auto found = std::find_if(entries.begin(), entries.end(), [index](const json & e) { return e.value("index", -1) == index; });
         if (found == entries.end()) return false;
         if (database.read_png && database.read_png(id, index, bytes))
-            return bytes.size() == found->at("bytes").get<uint64_t>();
+            return bytes.size() == (*found).at("bytes").get<uint64_t>();
         const auto file = directory(id) / (std::to_string(index) + ".png");
         if (!fs::is_regular_file(fs::symlink_status(file))) return false;
         const auto size = fs::file_size(file);
-        if (size == 0 || size > 128 * 1024 * 1024 || size != found->at("bytes").get<uint64_t>()) return false;
+        if (size == 0 || size > 128 * 1024 * 1024 || size != (*found).at("bytes").get<uint64_t>()) return false;
         std::ifstream in(file, std::ios::binary);
         bytes.resize(size); in.read(&bytes[0], size);
         if (!in) { bytes.clear(); return false; }

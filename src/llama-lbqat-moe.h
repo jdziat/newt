@@ -315,14 +315,14 @@ static inline ggml_tensor * llama_healing_lora_forward(
         const llama_healing_lora_ggml & lora,
         ggml_tensor * x) {
     ggml_tensor * y_base = ggml_mul_mat(ctx, w_dense, x);
-    ggml_mul_mat_set_prec(y_base, GGML_PREC_F32);
+    ggml_prec_set_acc(y_base, GGML_PREC_F32);
     if (!lora.A || !lora.B || lora.scale == 0.0f) {
         return y_base;
     }
     ggml_tensor * ax  = ggml_mul_mat(ctx, lora.A, x);
     ggml_tensor * bax = ggml_mul_mat(ctx, lora.B, ax);
-    ggml_mul_mat_set_prec(ax,  GGML_PREC_F32);
-    ggml_mul_mat_set_prec(bax, GGML_PREC_F32);
+    ggml_prec_set_acc(ax,  GGML_PREC_F32);
+    ggml_prec_set_acc(bax, GGML_PREC_F32);
     ggml_tensor * delta = (lora.scale == 1.0f) ? bax : ggml_scale(ctx, bax, lora.scale);
     return ggml_add(ctx, y_base, delta);
 }
@@ -1031,7 +1031,7 @@ static inline llama_lb_moe_forward_out llama_lb_moe_forward(
             throw std::invalid_argument("llama_lb_moe_forward: topk_ids/topk_w or router_w required");
         }
         ggml_tensor * r_logits = ggml_mul_mat(ctx, layer.router_w, x); // [E, T]
-        ggml_mul_mat_set_prec(r_logits, GGML_PREC_F32);
+        ggml_prec_set_acc(r_logits, GGML_PREC_F32);
         out.router_logits = r_logits;
         ggml_tensor * probs = ggml_soft_max(ctx, r_logits); // [E, T]
         topk_ids = ggml_cont(ctx, ggml_argsort_top_k(ctx, probs, (int) layer.top_k)); // I32 [top_k, T]

@@ -176,7 +176,7 @@ static struct ggml_tensor * vae_conv_3d_f32acc(
                                 im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
                 ggml_reshape_2d(ctx, a, (a->ne[0] * a->ne[1] * a->ne[2] * IC), OC));
     if (!result) { return nullptr; }
-    ggml_mul_mat_set_prec(result, GGML_PREC_F32);          // <-- the one added line
+    ggml_prec_set_acc(result, GGML_PREC_F32);          // <-- the one added line
 
     const int64_t OD = im2col->ne[3] / N;
     result = ggml_reshape_4d(ctx, result, im2col->ne[1]*im2col->ne[2], OD, N, OC);

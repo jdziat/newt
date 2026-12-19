@@ -34,6 +34,10 @@
 #include <map>
 #include <random>
 
+static int32_t test_set_adapter_lora(llama_context * ctx, llama_adapter_lora * adapter, float scale) {
+    return llama_set_adapters_lora(ctx, &adapter, 1, &scale);
+}
+
 #define CHECK(cond) EP_CHECK(cond)
 
 static const int N_TRAIN = 160;
@@ -159,7 +163,7 @@ struct single_run {
     ggml_opt_dataset_t ds = nullptr;
     void load(const std::string & path) {
         llama_model_params mp = llama_model_default_params();
-        mp.n_gpu_layers = g_ngl; mp.use_mmap = false;
+        mp.n_gpu_layers = g_ngl; mp.load_mode = LLAMA_LOAD_MODE_NONE;
         m = llama_model_load_from_file(path.c_str(), mp);
         CHECK(m);
     }
@@ -198,7 +202,7 @@ static void rig_create(rig & g, const std::string & path, int n, bool interleave
         R.dp->cfg.rank = i; R.dp->cfg.world = n;
         R.cfg.rank = i; R.cfg.n_ranks = n; R.cfg.interleaved = interleaved;
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false; mp.n_gpu_layers = g_ngl; if (use_ep) { mp.ep = &R.cfg; }
+        mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = g_ngl; if (use_ep) { mp.ep = &R.cfg; }
         R.model = llama_model_load_from_file(path.c_str(), mp);
         CHECK(R.model);
     });
@@ -285,7 +289,7 @@ static void test_loss_equals(int n, bool interleaved) {
     // the single process on each window separately (eval pass: split = 0 means everything is eval data)
     std::vector<double> ref(n);
     s.ctx = make_ctx(s.m, 1);
-    llama_set_adapter_lora(s.ctx, s.full, 1.0f);
+    test_set_adapter_lora(s.ctx, s.full, 1.0f);
     llama_opt_init(s.ctx, s.m, make_opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
     for (int w = 0; w < n; ++w) {
         s.ds = make_dataset({ wins[w] });
@@ -300,7 +304,7 @@ static void test_loss_equals(int n, bool interleaved) {
         R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, nullptr);
         copy_adapter(s.full, R.adapter);
         R.ctx = make_ctx(R.model, 1);
-        llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+        test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
         llama_opt_init(R.ctx, R.model, make_opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_SGD));
         llama_opt_set_ep(R.ctx, true);
         R.ds = make_dataset({ wins[i] });
@@ -335,7 +339,7 @@ static void train_rig(rig & g, llama_adapter_lora * init, const std::vector<std:
         R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, nullptr);
         copy_adapter(init, R.adapter);
         R.ctx = make_ctx(R.model, 1);
-        llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+        test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
         llama_opt_init(R.ctx, R.model, make_opt_params(pars, ot));
         if (use_ep) { llama_opt_set_ep(R.ctx, true); } else { llama_opt_set_dp(R.ctx, R.dp.get()); }
         R.ds = make_dataset({ wins[i] });
@@ -453,7 +457,7 @@ static void test_failure() {
         R.adapter = llama_adapter_lora_create(R.model, 4, 4.0f, LORA_TARGETS, N_TARGETS, nullptr);
         copy_adapter(init, R.adapter);
         R.ctx = make_ctx(R.model, 1);
-        llama_set_adapter_lora(R.ctx, R.adapter, 1.0f);
+        test_set_adapter_lora(R.ctx, R.adapter, 1.0f);
         llama_opt_init(R.ctx, R.model, make_opt_params(&pars, GGML_OPT_OPTIMIZER_TYPE_ADAMW));
         llama_opt_set_ep(R.ctx, true);
         R.ds = make_dataset({ wins[i] });

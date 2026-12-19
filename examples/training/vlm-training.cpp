@@ -18,14 +18,16 @@
 #include "vlm-training.h"
 #include "vlm-dataset.h"
 
-// Access private members of llama_context for training integration.
-// This is necessary because the training loop requires access to:
-//   - opt_ctx (optimizer context)
-//   - memory (KV cache)
-//   - balloc (batch allocator)
-//   - gf_res_prev (graph result for set_inputs)
-//   - sched, backend_ptrs, etc.
-// These are all private in llama_context.
+// Include standard and transitive headers before opening llama_context access
+// so standard library classes are not affected by the macro.
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
+
+#include "llama-batch.h"
+#include "llama-graph.h"
+#include "llama-model.h"
+
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wkeyword-macro"
@@ -39,12 +41,9 @@
 #pragma clang diagnostic pop
 #endif
 
-#include "llama-batch.h"
-#include "llama-model.h"
-
-// Vision encoder headers for optional vision LoRA backward pass
-#include "clip.h"
-#include "stb/stb_image.h"
+// Vision encoder headers for optional vision LoRA / full ViT backward pass
+#include "mtmd.h"
+#include "mtmd-helper.h"
 
 #include "ggml.h"
 #include "ggml-opt.h"
@@ -56,68 +55,39 @@
 #include <map>
 #include <vector>
 
-// Load an image from file, preprocess it for the clip model, and run
-// clip_backward_lora_step to update vision LoRA parameters.
-//
-// embd_grad: gradient of LLM loss w.r.t. vision embeddings [n_visual_tokens * n_embd]
-// Returns true on success.
+// Load an image from file and run a vision backward step to update vision parameters.
+// embd_grad: gradient of LLM loss w.r.t. vision embeddings [n_visual_tokens * n_embd].
 static bool vlm_vision_backward_step(
         const vlm_vision_training_params & vp,
         const vlm_encoded_sample         & sample,
         const float                      * embd_grad) {
 
-    if (!vp.clip || sample.image_path.empty() || sample.n_visual_tokens <= 0) {
+    if (!vp.mtmd_ctx || sample.image_path.empty() || sample.n_visual_tokens <= 0) {
         return false;
     }
 
-    // Load raw image pixels using stb_image
-    int nx = 0, ny = 0, nc = 0;
-    unsigned char * pixels = stbi_load(sample.image_path.c_str(), &nx, &ny, &nc, 3);
-    if (!pixels) {
+    mtmd_helper_bitmap_wrapper bmp_wrap = mtmd_helper_bitmap_init_from_file(
+        vp.mtmd_ctx, sample.image_path.c_str(), false, mtmd_helper_init_opt_default());
+    if (bmp_wrap.video_ctx) {
+        mtmd_helper_video_free(bmp_wrap.video_ctx);
+    }
+    if (!bmp_wrap.bitmap) {
         fprintf(stderr, "%s: failed to load image: %s\n", __func__, sample.image_path.c_str());
         return false;
     }
 
-    // Build clip_image_u8 from raw pixels
-    struct clip_image_u8 * u8_img = clip_image_u8_init();
-    clip_build_img_from_pixels(pixels, nx, ny, u8_img);
-    stbi_image_free(pixels);
-
-    // Preprocess for the clip model (resize, normalize, etc.)
-    struct clip_image_f32_batch * f32_batch = clip_image_f32_batch_init();
-    if (!clip_image_preprocess(vp.clip, u8_img, f32_batch)) {
-        fprintf(stderr, "%s: failed to preprocess image: %s\n", __func__, sample.image_path.c_str());
-        clip_image_u8_free(u8_img);
-        clip_image_f32_batch_free(f32_batch);
-        return false;
-    }
-    clip_image_u8_free(u8_img);
-
-    // Get the preprocessed image
-    if (clip_image_f32_batch_n_images(f32_batch) == 0) {
-        fprintf(stderr, "%s: preprocessing produced no images for: %s\n",
-                __func__, sample.image_path.c_str());
-        clip_image_f32_batch_free(f32_batch);
-        return false;
-    }
-
-    struct clip_image_f32 * f32_img = clip_image_f32_get_img(f32_batch, 0);
-
-    // Run clip backward: re-encodes image, builds proxy loss from embd_grad,
-    // computes backward, applies optimizer update to vision parameters.
-    bool ok;
+    bool ok = false;
     if (vp.full_finetune) {
-        ok = clip_backward_full_step(
-            vp.clip, vp.n_threads, f32_img,
+        ok = mtmd_vision_backward_full_step(
+            vp.mtmd_ctx, vp.n_threads, bmp_wrap.bitmap,
             embd_grad, sample.n_visual_tokens, vp.vision_lr);
     } else {
-        ok = clip_backward_lora_step(
-            vp.clip, vp.n_threads, f32_img,
+        ok = mtmd_vision_backward_lora_step(
+            vp.mtmd_ctx, vp.n_threads, bmp_wrap.bitmap,
             embd_grad, sample.n_visual_tokens, vp.vision_lr);
     }
 
-    clip_image_f32_batch_free(f32_batch);
-
+    mtmd_bitmap_free(bmp_wrap.bitmap);
     return ok;
 }
 
@@ -159,7 +129,7 @@ static void vlm_opt_iter(
         return;
     }
 
-    const bool do_vision_backward = train && vision_params && vision_params->clip
+    const bool do_vision_backward = train && vision_params && vision_params->mtmd_ctx
                                     && sample.n_visual_tokens > 0
                                     && sample.img_start_pos >= 0;
 
@@ -195,34 +165,32 @@ static void vlm_opt_iter(
     // We process the sample in one batch (no chunking across n_ctx windows).
     // VLM samples are typically shorter than n_ctx.
     {
-        // Create embedding-mode batch
-        struct llama_batch batch = llama_batch_init(n_batch, n_embd, 1);
-        batch.n_tokens = n_batch;
-
-        // Fill embedding data for actual tokens
-        memcpy(batch.embd, sample.embeddings.data(),
-               (size_t)n_tokens * n_embd * sizeof(float));
-
-        // Zero-fill padding positions
-        if ((uint32_t)n_tokens < n_batch) {
-            memset(batch.embd + (size_t)n_tokens * n_embd, 0,
-                   ((size_t)n_batch - n_tokens) * n_embd * sizeof(float));
+        struct llama_batch_ext * batch = llama_batch_ext_init(ctx);
+        if (!batch) {
+            fprintf(stderr, "%s: failed to create batch_ext\n", __func__);
+            return;
         }
 
-        // Fill positions, seq_ids, logits
+        std::vector<float> zero_embd(n_embd, 0.0f);
         for (uint32_t i = 0; i < n_batch; i++) {
-            batch.pos[i]       = (llama_pos)i;
-            batch.n_seq_id[i]  = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i]    = 1;  // all positions output (for training)
+            const float * row = (i < (uint32_t) n_tokens)
+                ? (sample.embeddings.data() + (size_t) i * n_embd)
+                : zero_embd.data();
+            struct llama_embd embd_in = { row, 1, (size_t) n_embd };
+            int32_t idx = llama_batch_ext_add_embd(batch, 0, embd_in);
+            if (idx < 0) {
+                fprintf(stderr, "%s: failed to add embedding token %u\n", __func__, i);
+                llama_batch_ext_free(batch);
+                return;
+            }
+            llama_pos pos[GGML_MROPE_SECTIONS] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+            llama_batch_ext_set_pos(batch, idx, pos);
+            llama_batch_ext_set_output_logits(batch, idx, true);
         }
 
-        // Initialize batch allocator
-        const uint32_t batch_n_seq = LLAMA_MAX_SEQ;
-        if (!ctx->balloc->init(batch, ctx->model.vocab, nullptr,
-                               ctx->model.hparams.n_embd_inp(), batch_n_seq, true)) {
+        if (!ctx->balloc->init(*batch, ctx->model.vocab, true)) {
             fprintf(stderr, "%s: failed to initialize batch\n", __func__);
-            llama_batch_free(batch);
+            llama_batch_ext_free(batch);
             return;
         }
 
@@ -235,7 +203,7 @@ static void vlm_opt_iter(
         auto mctx = ctx->memory->init_batch(*ctx->balloc, n_ubatch, true);
         if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
             fprintf(stderr, "%s: could not initialize batch\n", __func__);
-            llama_batch_free(batch);
+            llama_batch_ext_free(batch);
             return;
         }
 
@@ -243,7 +211,7 @@ static void vlm_opt_iter(
         if (ctx->output_reserve(n_outputs_all) < n_outputs_all) {
             fprintf(stderr, "%s: could not reserve space for %u outputs\n",
                     __func__, n_outputs_all);
-            llama_batch_free(batch);
+            llama_batch_ext_free(batch);
             return;
         }
 
@@ -258,12 +226,13 @@ static void vlm_opt_iter(
                 break;
             }
 
-            auto * res = ctx->gf_res_prev.get();
+            auto * res = ctx->get_gf_res_prev();
 
             if (!ctx->opt_graph_cached) {
                 // FIRST TIME: build forward + backward graphs, cache for reuse.
                 const auto gparams = ctx->graph_params(res, ubatch, mctx.get(), LLM_GRAPH_TYPE_DEFAULT);
 
+                ctx->gf_res_prev_active = nullptr;
                 res->reset();
 
                 auto * gf = ctx->model.build_graph(gparams);
@@ -310,7 +279,7 @@ static void vlm_opt_iter(
                     ctx->opt_cached_ctx   = nullptr;
                     ctx->opt_graph_cached = false;
                     fprintf(stderr, "%s: training graph allocation failed (GPU OOM)\n", __func__);
-                    llama_batch_free(batch);
+                    llama_batch_ext_free(batch);
                     return;
                 }
 
@@ -375,18 +344,12 @@ static void vlm_opt_iter(
             ggml_opt_eval(ctx->opt_ctx, result);
             if (ggml_opt_last_compute_status(ctx->opt_ctx) != GGML_STATUS_SUCCESS) {
                 LLAMA_LOG_ERROR("%s: backend compute failed; stopping VLM training\n", __func__);
-                llama_batch_free(batch);
+                llama_batch_ext_free(batch);
                 return;
             }
 
-            // --- Vision backward pass ---
-            // After the LLM forward+backward+optimizer step, the gradient accumulator
-            // for the embedding input contains ∂L/∂embd. Extract the gradient at image
-            // positions and propagate it through the vision encoder to update
-            // vision parameters (LoRA or full finetune).
-            //
-            // For DeepStack models, we marked the view_src (contiguous n_embd_inp-wide
-            // tensor) as PARAM, so we must look up the grad_acc for that same tensor.
+            // Extract dL/d(embd) at image positions and run vision backward pass.
+            // For DeepStack models, view_src holds the contiguous n_embd_inp-wide tensor.
             if (do_vision_backward && res->t_inp_embd) {
                 ggml_tensor * embd_param = res->t_inp_embd;
                 if (embd_param->view_src) {
@@ -394,23 +357,16 @@ static void vlm_opt_iter(
                 }
                 struct ggml_tensor * embd_grad_acc = ggml_opt_grad_acc(ctx->opt_ctx, embd_param);
                 if (embd_grad_acc) {
-                    // Extract gradient for image positions only
-                    const int n_mmproj_embd = clip_n_mmproj_embd(vision_params->clip);
+                    const int n_mmproj_embd = mtmd_vision_n_mmproj_embd(vision_params->mtmd_ctx);
                     const int grad_embd_dim = (int)embd_grad_acc->ne[0];
                     const int n_vis = sample.n_visual_tokens;
                     const int img_start = sample.img_start_pos;
 
-                    // The grad_acc has shape [n_embd_inp, n_batch] (contiguous).
-                    // We need the gradient at image positions: [img_start, img_start + n_vis).
-                    // clip_backward_*_step expects [n_vis * n_mmproj_embd] floats.
-                    if (grad_embd_dim >= n_mmproj_embd && img_start >= 0 &&
+                    if (n_mmproj_embd > 0 && grad_embd_dim >= n_mmproj_embd && img_start >= 0 &&
                         img_start + n_vis <= (int)embd_grad_acc->ne[1]) {
 
                         std::vector<float> vis_grad(n_vis * n_mmproj_embd);
 
-                        // Read gradient row by row (each row is one token's gradient)
-                        // Only read the first n_mmproj_embd elements of each row
-                        // (n_embd_inp may be larger due to DeepStack padding)
                         for (int t = 0; t < n_vis; t++) {
                             ggml_backend_tensor_get(
                                 embd_grad_acc,
@@ -432,7 +388,7 @@ static void vlm_opt_iter(
             pos_batch += ubatch.n_tokens;
         } while (mctx->next());
 
-        llama_batch_free(batch);
+        llama_batch_ext_free(batch);
     }
 }
 
@@ -451,7 +407,7 @@ void vlm_opt_epoch(
 
     fprintf(stderr, "%s: training on %lld samples, validating on %lld samples",
             __func__, (long long)n_train, (long long)n_val);
-    if (vision_params && vision_params->clip) {
+    if (vision_params && vision_params->mtmd_ctx) {
         fprintf(stderr, " (vision %s lr=%.2e)",
                 vision_params->full_finetune ? "full" : "LoRA",
                 (double)vision_params->vision_lr);
@@ -496,7 +452,7 @@ void vlm_opt_epoch_streaming(
 
     fprintf(stderr, "%s: training on %lld samples, validating on %lld (streaming mode)",
             __func__, (long long)n_train, (long long)n_val);
-    if (vision_params && vision_params->clip) {
+    if (vision_params && vision_params->mtmd_ctx) {
         fprintf(stderr, " (vision %s lr=%.2e)",
                 vision_params->full_finetune ? "full" : "LoRA",
                 (double)vision_params->vision_lr);

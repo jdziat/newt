@@ -302,7 +302,7 @@ int main() {
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap     = false;  // the negative check rewrites a bias tensor in place
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;  // the negative check rewrites a bias tensor in place
     mp.n_gpu_layers = 0;
     llama_model * model = llama_model_load_from_file(gguf_path, mp);
     CHECK(model != nullptr);

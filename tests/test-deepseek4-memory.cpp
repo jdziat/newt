@@ -95,7 +95,7 @@ static fixtures load_fixtures(const std::string & dir) {
 static llama_model * load(const std::string & path) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     CHECK(m != nullptr);
     return m;
@@ -773,21 +773,21 @@ static void test_memory_bytes_match_budget(llama_model * m) {
         llama_context * a = make_ctx(m);
         auto * mem = mem_of(a);
         dsv4_memory_dims d;
-        d.n_layer = hp.n_layer; d.head_dim = m->layers[0].dsv4.wkv->ne[1]; d.idx_head_dim = hp.indexer_head_dim;
+        d.n_layer = hp.n_layer(); d.head_dim = m->layers[0].dsv4.wkv->ne[1]; d.idx_head_dim = hp.indexer_head_dim;
         d.window = hp.dsv4_window; d.rollback = ROLLBACK; d.n_ctx = N_CTX;
-        for (uint32_t il = 0; il < hp.n_layer; ++il) d.ratio.push_back(hp.compress_ratio(il));
+        for (uint32_t il = 0; il < hp.n_layer(); ++il) d.ratio.push_back(hp.compress_ratio(il));
         const auto b = dsv4_memory_budget(d);
-        printf("  tiny model: %u layers, window %u + %u, n_ctx %u: budget %zu B, tensors %zu B\n", hp.n_layer, d.window, ROLLBACK, N_CTX, b.total(), mem->total_bytes());
+        printf("  tiny model: %u layers, window %u + %u, n_ctx %u: budget %zu B, tensors %zu B\n", hp.n_layer(), d.window, ROLLBACK, N_CTX, b.total(), mem->total_bytes());
         CHECK(b.total() == mem->total_bytes());
-        CHECK(mem->n_layer() == hp.n_layer);
+        CHECK(mem->n_layer() == hp.n_layer());
         size_t per_layer = 0;
-        for (uint32_t il = 0; il < hp.n_layer; ++il) per_layer += mem->layer_bytes(il);
+        for (uint32_t il = 0; il < hp.n_layer(); ++il) per_layer += mem->layer_bytes(il);
         CHECK(per_layer == mem->total_bytes());
         size_t buf = 0;
         for (const auto & kv : mem->memory_breakdown()) buf += kv.second;
-        CHECK(buf >= mem->total_bytes() && buf <= mem->total_bytes() + 5 * hp.n_layer * 64);    // allocator padding only
+        CHECK(buf >= mem->total_bytes() && buf <= mem->total_bytes() + 5 * hp.n_layer() * 64);    // allocator padding only
         // ring capacities: window + R slots, rows + R slots
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        for (uint32_t il = 0; il < hp.n_layer(); ++il) {
             const auto & st = mem->layer_states()[il];
             CHECK(st.win_kv->ne[1] == (int64_t) (hp.dsv4_window + ROLLBACK));
             if (hp.compress_ratio(il) == 4) CHECK(st.comp.ring->ne[1] == 8 + (int64_t) ROLLBACK && st.idx.ring->ne[1] == 8 + (int64_t) ROLLBACK);
@@ -843,9 +843,9 @@ static void test_no_memory_for_stage_layers(const std::string & dir) {
         return;
     }
     llama_model * mm = load(path);
-    CHECK(mm->hparams.dsv4_n_mtp > 0 && mm->layers.size() > mm->hparams.n_layer);
+    CHECK(mm->hparams.dsv4_n_mtp > 0 && mm->layers.size() > mm->hparams.n_layer());
     llama_context * a = make_ctx(mm);
-    CHECK(mem_of(a)->n_layer() == mm->hparams.n_layer);
+    CHECK(mem_of(a)->n_layer() == mm->hparams.n_layer());
     printf("  %zu blocks in the model (%u stage), memory holds %u layers\n", mm->layers.size(), mm->hparams.dsv4_n_mtp, mem_of(a)->n_layer());
     llama_free(a);
     llama_model_free(mm);

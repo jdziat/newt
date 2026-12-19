@@ -516,7 +516,7 @@ static bool alloc_state_tensors(llama_mtp * mtp, ggml_backend_t primary_be) {
 }
 
 bool llama_model_has_mtp(const llama_model * model) {
-    return model != nullptr && model->hparams.nextn_predict_layers > 0;
+    return model != nullptr && model->hparams.n_layer_nextn > 0;
 }
 
 bool llama_mtp_is_gpu(const llama_mtp * mtp) {
@@ -532,7 +532,7 @@ llama_mtp * llama_mtp_init_ex(const llama_model * model, bool prefer_gpu) {
     mtp->model         = model;
     mtp->n_embd        = (int) model->hparams.n_embd;
     mtp->n_vocab       = (int) model->vocab.n_tokens();
-    mtp->mtp_layer_idx = (int) (model->hparams.n_layer - model->hparams.nextn_predict_layers);
+    mtp->mtp_layer_idx = (int) model->hparams.n_layer();
 
     if (!resolve_mtp_weights(mtp, mtp->weights)) {
         delete mtp;

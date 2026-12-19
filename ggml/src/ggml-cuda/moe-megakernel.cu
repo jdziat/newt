@@ -1,4 +1,6 @@
 #include "moe-megakernel.cuh"
+#include "common-reduce.cuh"
+#include "common-launch.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -309,9 +311,9 @@ static __device__ __forceinline__ void moe_mega_phase2b_topk_skip(
 
 #pragma unroll
         for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
-            const float os = __shfl_xor_sync(0xFFFFFFFFu, best_s, mask, WARP_SIZE);
-            const float ow = __shfl_xor_sync(0xFFFFFFFFu, best_w, mask, WARP_SIZE);
-            const int   oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, mask, WARP_SIZE);
+            const float os = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, best_s, mask, WARP_SIZE);
+            const float ow = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, best_w, mask, WARP_SIZE);
+            const int   oe = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, best_e, mask, WARP_SIZE);
             if (os > best_s || (os == best_s && oe < best_e)) {
                 best_s = os;
                 best_w = ow;

@@ -497,7 +497,7 @@ static inline void lbq_cache_teacher(const lbq_dense & teacher, const lbq_cfg & 
     lbq_graph_in in = { tok, pos, mask };
     lbq_graph_out o = lbq_forward(x, teacher, in, [&](int il, int w, ggml_tensor * h) {
         ggml_tensor * y = ggml_mul_mat(x, teacher.layer[il].lin[w], h);
-        ggml_mul_mat_set_prec(y, GGML_PREC_F32);
+        ggml_prec_set_acc(y, GGML_PREC_F32);
         return y;
     }, false, c.kv_f16, c.softmax_attn);
     ggml_set_output(o.logits);
@@ -624,7 +624,7 @@ static inline std::unique_ptr<lbq_train_graph> lbq_build_train_graph(const lbq_d
         if (!teacher) throw std::runtime_error("lbqat: live teacher model required when --topk-cache is not set");
         lbq_graph_out t_out = lbq_forward(x, *teacher, in, [&](int il, int w, ggml_tensor * h) {
             ggml_tensor * y = ggml_mul_mat(x, teacher->layer[il].lin[w], h);
-            ggml_mul_mat_set_prec(y, GGML_PREC_F32);
+            ggml_prec_set_acc(y, GGML_PREC_F32);
             return y;
         }, false, c.kv_f16, c.softmax_attn, /*skip_lm_head=*/chunked);
         if (chunked) {
@@ -667,7 +667,7 @@ static inline double lbq_eval_nll(const lbq_dense & d, const lbq_student * st, c
             return llama_lb_linear_with_sparse_residual(x, st->path[il][w], h, sw, ste, 0u);
         }
         ggml_tensor * y = ggml_mul_mat(x, d.layer[il].lin[w], h);
-        ggml_mul_mat_set_prec(y, GGML_PREC_F32);
+        ggml_prec_set_acc(y, GGML_PREC_F32);
         return y;
     }, false, c.kv_f16, c.softmax_attn);
     ggml_tensor * p = ggml_soft_max(x, o.logits);

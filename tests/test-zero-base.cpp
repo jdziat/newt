@@ -54,6 +54,10 @@
 #include <string>
 #include <vector>
 
+static int32_t test_set_adapter_lora(llama_context * ctx, llama_adapter_lora * adapter, float scale) {
+    return llama_set_adapters_lora(ctx, &adapter, 1, &scale);
+}
+
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); _exit(2); } } while (0)
 
 struct dims { int layers = 2, embd = 64, ff = 96, vocab = 96, head = 4, head_kv = 2; };
@@ -218,7 +222,7 @@ static int run_rank(const run_cfg & c, int rank, const dims & d) {
     mp.n_gpu_layers = g_ngl;
     mp.mmap_lazy    = getenv("P4_PREFETCH") == nullptr;
     mp.zero3_shard_load = c.mode == MODE_Z3 && g_ngl != 0 && !c.full_upload;   // a device run: the trainable weights stay a host mapping, each rank uploads its own slice
-    mp.use_mmap     = c.mode == MODE_Z3;   // sharded: the file stays mapped read-only (a sharded weight only touches the pages of its owned slice); the unsharded reference updates its weights in place, so it owns a writable copy
+    mp.load_mode    = c.mode == MODE_Z3 ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;   // sharded: the file stays mapped read-only (a sharded weight only touches the pages of its owned slice); the unsharded reference updates its weights in place, so it owns a writable copy
     llama_model * m = llama_model_load_from_file(c.model.c_str(), mp);
     CHECK(m != nullptr);
     fprintf(tr, "pid %d\n", (int) getpid());
@@ -235,7 +239,7 @@ static int run_rank(const run_cfg & c, int rank, const dims & d) {
         llama_adapter_lora * a = llama_adapter_lora_create(m, c.adapter_rank, (float) c.adapter_rank, targets, 2, nullptr);
         CHECK(a != nullptr);
         float one = 1.0f;
-        CHECK(llama_set_adapter_lora(ctx, a, one) == 0);
+        CHECK(test_set_adapter_lora(ctx, a, one) == 0);
     }
     pars_t pars = { 2e-3f, 0.0f };
     llama_opt_params op{};

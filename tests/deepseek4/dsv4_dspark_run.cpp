@@ -57,7 +57,7 @@ int main(int argc, char ** argv) {
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
-    mp.use_mmap     = mmap;
+    mp.load_mode    = mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(argv[1], mp);
     if (!m) { fprintf(stderr, "model load failed\n"); return 1; }
     const auto & hp = m->hparams;

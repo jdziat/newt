@@ -602,7 +602,7 @@ static bool build_decoder_graph(llama_deagle * de) {
 
         // KQ = K^T @ Q
         ggml_tensor * kq = ggml_mul_mat(ctx0, k4, q4);
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
         kq = ggml_scale(ctx0, kq, attn_scale);
 
         // Causal attention within block — each position sees context + preceding positions
@@ -685,7 +685,7 @@ llama_deagle * llama_deagle_init(const char * model_path, llama_context * ctx_tg
     // Default layer indices (EAGLE3 style: 1/4, 1/2, 3/4)
     {
         const llama_model * model = llama_get_model(ctx_tgt);
-        int n_layers = (int)model->hparams.n_layer;
+        int n_layers = (int)model->hparams.n_layer();
         de->n_feature_layers = 3;
         de->layer_indices[0] = n_layers / 4;
         de->layer_indices[1] = n_layers / 2;

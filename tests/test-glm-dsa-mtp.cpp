@@ -281,7 +281,7 @@ static std::vector<std::vector<float>> full_pass(llama_context * ctx, const std:
 static void test_nextn_ignored(llama_model * plain, llama_model * with_mtp) {
     printf("[1] trunk with and without the NextN layer in the GGUF\n");
     const int V = TINY.vocab, L = 40;
-    CHECK(with_mtp->hparams.n_layer == TINY.n_layer + 1 && with_mtp->hparams.nextn_predict_layers == 1 && !with_mtp->hparams.nextn_only);
+    CHECK(with_mtp->hparams.n_layer_all == TINY.n_layer + 1 && with_mtp->hparams.n_layer_nextn == 1 && !with_mtp->hparams.nextn_only);
     CHECK(with_mtp->layers[TINY.n_layer].nextn.eh_proj != nullptr);
     const auto toks = random_tokens(L, V, 11);
     llama_context * a = make_ctx(plain, 128, 0);
@@ -476,21 +476,25 @@ static gen_result greedy_plain(llama_model * model, const std::vector<llama_toke
 static gen_result greedy_spec(llama_model * model, llama_model * mtp, const std::vector<llama_token> & prompt, int n_gen,
         int n_draft, const std::vector<std::vector<float>> & ref_logits) {
     const int V = TINY.vocab;
-    common_params_speculative sp;
-    sp.type  = COMMON_SPECULATIVE_TYPE_MTP;
-    sp.n_max = n_draft;
-    sp.n_min = 0;
-    sp.p_min = 0.0f;
-    sp.model_dft = mtp;
-    sp.cparams_dft = llama_context_default_params();
-    sp.cparams_dft.n_ctx = 256; sp.cparams_dft.n_batch = 256; sp.cparams_dft.n_ubatch = 256;
-    sp.cparams_dft.n_threads = g_nt; sp.cparams_dft.n_threads_batch = g_nt;
-
     llama_context * ctx = make_ctx(model, 256, (uint32_t) n_draft);
+    llama_context_params cp_dft = llama_context_default_params();
+    cp_dft.n_ctx = 256; cp_dft.n_batch = 256; cp_dft.n_ubatch = 256;
+    cp_dft.n_threads = g_nt; cp_dft.n_threads_batch = g_nt;
+    llama_context * ctx_dft = llama_init_from_model(mtp, cp_dft);
+    CHECK(ctx_dft);
+
+    common_params_speculative sp;
+    sp.types = { COMMON_SPECULATIVE_TYPE_MTP };
+    sp.draft.n_max = n_draft;
+    sp.draft.n_min = 0;
+    sp.draft.p_min = 0.0f;
+    sp.draft.ctx_tgt = ctx;
+    sp.draft.ctx_dft = ctx_dft;
+
     auto * mem = llama_get_memory(ctx);
-    common_speculative * spec = common_speculative_init(sp, ctx);
+    common_speculative * spec = common_speculative_init(sp, 1);
     CHECK(spec);
-    common_speculative_begin(spec, prompt);
+    common_speculative_begin(spec, 0, prompt);
 
     gen_result r;
     llama_tokens cache(prompt.begin(), prompt.end());
@@ -498,7 +502,17 @@ static gen_result greedy_spec(llama_model * model, llama_model * mtp, const std:
     llama_token id_last = argmax(row(ctx, (int) prompt.size() - 1, V));
     r.toks.push_back(id_last);
     while ((int) r.toks.size() < n_gen) {
-        llama_tokens draft = common_speculative_draft(spec, sp, cache, id_last);
+        llama_tokens draft;
+        {
+            auto & dp = common_speculative_get_draft_params(spec, 0);
+            dp.drafting = true;
+            dp.n_max    = sp.draft.n_max;
+            dp.pos0     = (llama_pos) cache.size();
+            dp.id_last  = id_last;
+            dp.prompt   = &cache;
+            dp.result   = &draft;
+            common_speculative_draft(spec);
+        }
         CHECK((int) draft.size() <= n_draft);
         const int P = (int) cache.size();
         std::vector<llama_token> b = { id_last };
@@ -522,7 +536,7 @@ static gen_result greedy_spec(llama_model * model, llama_model * mtp, const std:
         }
         r.n_drafted  += (int) draft.size();
         r.n_accepted += acc;
-        common_speculative_accept(spec, (uint16_t) acc);
+        common_speculative_accept(spec, 0, (uint16_t) acc);
         cache.push_back(id_last);
         for (int i = 0; i < acc; ++i) { cache.push_back(draft[i]); r.toks.push_back(draft[i]); }
         if (acc < (int) draft.size()) {
@@ -534,6 +548,7 @@ static gen_result greedy_spec(llama_model * model, llama_model * mtp, const std:
     }
     r.toks.resize(n_gen);
     common_speculative_free(spec);
+    llama_free(ctx_dft);
     llama_free(ctx);
     return r;
 }
@@ -566,18 +581,18 @@ static void test_tp_excludes_nextn(const std::string & path) {
     printf("[5] TP on: NextN tensors are not created; TP off still loads them\n");
     for (int rank = 0; rank < 2; ++rank) {
         llama_model_params mp = llama_model_default_params();
-        mp.use_mmap = false;
-        llama_model         model(mp);
+        mp.load_mode = LLAMA_LOAD_MODE_NONE;
         std::vector<std::string> splits;
-        llama_model_loader  ml(path, splits, 0, false, false, false, nullptr, nullptr);
+        llama_model_loader  ml(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE, false, false, true, nullptr, nullptr);
+        std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, mp));
+        llama_model & model = *model_ptr;
         tp_shard_context         tc;
         tc.enabled = true; tc.rank = rank; tc.n_ranks = 2; tc.shares = {1, 1};
         ml.tp = &tc;
-        model.load_arch(ml);
         model.load_hparams(ml);
         model.load_vocab(ml);
         model.load_stats(ml);
-        CHECKM(model.hparams.nextn_predict_layers == 1);
+        CHECKM(model.hparams.n_layer_nextn == 1);
         CHECKM(model.load_tensors(ml));
         CHECKM(tc.n_main_layers == (int) TINY.n_layer, "n_main_layers = %d", tc.n_main_layers);
         const auto & nx = model.layers[TINY.n_layer];

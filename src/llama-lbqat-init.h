@@ -918,7 +918,7 @@ inline lbq_calib_stats lbq_collect_calib_stats(
         ggml_set_output(h);
         captured[(size_t) il][(size_t) w] = h;
         ggml_tensor * y = ggml_mul_mat(ctx, d.layer[(size_t) il].lin[w], h);
-        ggml_mul_mat_set_prec(y, GGML_PREC_F32);
+        ggml_prec_set_acc(y, GGML_PREC_F32);
         if (attn_hessian && (w == LBQ_Q || w == LBQ_K)) {
             ggml_set_output(y);
             if (w == LBQ_Q) cap_q[(size_t) il] = y; else cap_k[(size_t) il] = y;

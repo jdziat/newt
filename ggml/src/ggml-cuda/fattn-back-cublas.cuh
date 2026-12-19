@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 #if !defined(GGML_USE_HIP)
 #include <cublas_v2.h>
 #endif

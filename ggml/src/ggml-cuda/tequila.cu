@@ -1,4 +1,9 @@
 #include "tequila.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "common-float.cuh"
+#include "common-arch.cuh"
+#include "common-launch.cuh"
 
 #include <cstring>
 
@@ -1104,8 +1109,8 @@ static __global__ void k_zaya_norm_qkv_q8_0_f32(
 
             float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
             amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, 2));
 
             const float d  = amax * (1.0f / 127.0f);
             const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -1133,8 +1138,8 @@ static __global__ void k_zaya_norm_qkv_q8_0_f32(
 
             float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
             amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, 2));
 
             const float d  = amax * (1.0f / 127.0f);
             const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -1305,8 +1310,8 @@ static __global__ void k_zaya_wo_res_q8_0_f32(
         const float4 xv1 = x4[idx0 + 1];
         float amax = fmaxf(fmaxf(fabsf(xv0.x), fabsf(xv0.y)), fmaxf(fabsf(xv0.z), fabsf(xv0.w)));
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(xv1.x), fabsf(xv1.y)), fmaxf(fabsf(xv1.z), fabsf(xv1.w))));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, 2));
 
         const float d  = amax * (1.0f / 127.0f);
         const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -1992,7 +1997,7 @@ static __global__ void k_zaya_router_mlp_topk1_f32(
         float max_l = logit;
         #pragma unroll
         for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
-            max_l = fmaxf(max_l, __shfl_xor_sync(0xFFFFFFFFu, max_l, mask));
+            max_l = fmaxf(max_l, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, max_l, mask));
         }
         const float ex   = (lane < n_out) ? __expf(logit - max_l) : 0.0f;
         const float sum  = warp_reduce_sum<WARP_SIZE>(ex);
@@ -2002,14 +2007,14 @@ static __global__ void k_zaya_router_mlp_topk1_f32(
         int   best_i = lane;
         #pragma unroll
         for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, mask);
-            const int   oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, mask);
+            const float ov = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, best_v, mask);
+            const int   oi = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, best_i, mask);
             if (ov > best_v || (ov == best_v && oi < best_i)) {
                 best_v = ov;
                 best_i = oi;
             }
         }
-        const float win_prob = __shfl_sync(0xFFFFFFFFu, prob, best_i);
+        const float win_prob = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, prob, best_i);
         if (lane == 0) {
             const int32_t n_exp   = (int32_t) n_out - 1;
             const bool    is_skip = (best_i >= n_exp);
@@ -2684,7 +2689,7 @@ template <int SW>
 static __device__ __forceinline__ int bitcos_subwarp_prefix_inclusive_sum(int val, int sub_lane) {
     #pragma unroll
     for (int off = 1; off < SW; off <<= 1) {
-        const int up = __shfl_up_sync(0xFFFFFFFFu, val, off, SW);
+        const int up = __shfl_up_sync(GGML_CUDA_FULL_THREAD_MASK, val, off, SW);
         if (sub_lane >= off) {
             val += up;
         }
@@ -2696,7 +2701,7 @@ template <int SW>
 static __device__ __forceinline__ float bitcos_subwarp_reduce_sum(float val) {
     #pragma unroll
     for (int off = SW >> 1; off > 0; off >>= 1) {
-        val += __shfl_xor_sync(0xFFFFFFFFu, val, off, SW);
+        val += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, val, off, SW);
     }
     return val;
 }
@@ -2705,7 +2710,7 @@ template <int SW>
 static __device__ __forceinline__ float bitcos_subwarp_reduce_max(float val) {
     #pragma unroll
     for (int off = SW >> 1; off > 0; off >>= 1) {
-        val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, off, SW));
+        val = fmaxf(val, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, val, off, SW));
     }
     return val;
 }
@@ -2823,7 +2828,7 @@ static __device__ __forceinline__ float bitcos_dot_row_subwarp(
         const int cnt     = (int) __popc(mask);
         const int incl    = bitcos_subwarp_prefix_inclusive_sum<SW>(cnt, sub_lane);
         const int excl    = incl - cnt;
-        const int sw_nz   = __shfl_sync(0xFFFFFFFFu, incl, SW - 1, SW);
+        const int sw_nz   = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, incl, SW - 1, SW);
 
         if (mask != 0u) {
             const uint32_t s_bits = bitcos_load_sign_bits(signs, signs_nbytes, nz_base + (uint32_t) excl, cnt);
@@ -3522,7 +3527,7 @@ static __global__ void k_bitcos_mul_mat_id_fused_sw_f32(
                 const int      cnt   = (int) __popc(mask);
                 const int      incl  = bitcos_subwarp_prefix_inclusive_sum<SW>(cnt, sub_lane);
                 const int      excl  = incl - cnt;
-                const int      sw_nz = __shfl_sync(0xFFFFFFFFu, incl, SW - 1, SW);
+                const int      sw_nz = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, incl, SW - 1, SW);
                 if (mask != 0u) {
                     uint32_t s_bits = bitcos_load_sign_bits(signs, signs_nbytes, nz_base + (uint32_t) excl, cnt);
                     const float4 * xw4 = &s_x4[w * 9];
@@ -3925,7 +3930,7 @@ static __global__ void k_bitcos_grouped_gemm_wmma_gfx12_f32(
         const int64_t  w         = (kb >> 5) + half_k;
         const uint32_t mask      = has_nz_deq ? bitcos_load_bm_word(bm_row_deq, w, bm_row_bytes, d_in) : 0u;
         const int      cnt       = (int) __popc(mask);
-        const int      other_cnt = __shfl_xor_sync(0xFFFFFFFFu, cnt, 1);
+        const int      other_cnt = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, cnt, 1);
         const uint32_t my_nz_off = nz_base + (half_k ? (uint32_t) other_cnt : 0u);
         nz_base += (uint32_t) (cnt + other_cnt);
 
@@ -4208,7 +4213,7 @@ static __global__ void k_bitcos_grouped_gemm_f32(
                 const int     cnt   = (int) __popc(mask);
                 const int     incl  = bitcos_subwarp_prefix_inclusive_sum<SW>(cnt, sub_lane);
                 const int     excl  = incl - cnt;
-                const int     sw_nz = __shfl_sync(0xFFFFFFFFu, incl, SW - 1, SW);
+                const int     sw_nz = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, incl, SW - 1, SW);
 
                 if (mask != 0u) {
                     uint32_t s_bits = bitcos_load_sign_bits(signs, signs_nbytes, nz_base + (uint32_t) excl, cnt);
@@ -6068,12 +6073,12 @@ static __global__ void k_bitcos_gate_up_swiglu_sw_f32(
             const int g_cnt   = (int) __popc(g_mask);
             const int g_incl  = bitcos_subwarp_prefix_inclusive_sum<SW>(g_cnt, sub_lane);
             const int g_excl  = g_incl - g_cnt;
-            const int g_sw_nz = __shfl_sync(0xFFFFFFFFu, g_incl, SW - 1, SW);
+            const int g_sw_nz = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, g_incl, SW - 1, SW);
 
             const int u_cnt   = (int) __popc(u_mask);
             const int u_incl  = bitcos_subwarp_prefix_inclusive_sum<SW>(u_cnt, sub_lane);
             const int u_excl  = u_incl - u_cnt;
-            const int u_sw_nz = __shfl_sync(0xFFFFFFFFu, u_incl, SW - 1, SW);
+            const int u_sw_nz = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, u_incl, SW - 1, SW);
 
             uint32_t g_sbits = (g_mask != 0u) ? bitcos_load_sign_bits(g_signs, g_signs_nbytes, g_nz_base + (uint32_t) g_excl, g_cnt) : 0u;
             uint32_t u_sbits = (u_mask != 0u) ? bitcos_load_sign_bits(u_signs, u_signs_nbytes, u_nz_base + (uint32_t) u_excl, u_cnt) : 0u;
@@ -6221,7 +6226,7 @@ static __global__ void k_bitcos_gate_up_swiglu_sw_f32(
                     const int      cnt   = (int) __popc(mask);
                     const int      incl  = bitcos_subwarp_prefix_inclusive_sum<SW>(cnt, sub_lane);
                     const int      excl  = incl - cnt;
-                    const int      sw_nz = __shfl_sync(0xFFFFFFFFu, incl, SW - 1, SW);
+                    const int      sw_nz = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, incl, SW - 1, SW);
                     if (mask != 0u) {
                         uint32_t sb = bitcos_load_sign_bits(signs, s_nbytes, nz_base + (uint32_t) excl, cnt);
                         const float4 * xw4 = &s_x4[w * 9];

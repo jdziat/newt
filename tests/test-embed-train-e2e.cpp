@@ -27,7 +27,7 @@ int main() {
 
     llama_backend_init();
     auto mparams = llama_model_default_params();
-    mparams.use_mmap = false; // training writes to weights; mmap'd weights are read-only
+    mparams.load_mode = LLAMA_LOAD_MODE_NONE; // training writes to weights; mmap'd weights are read-only
     llama_model * model = llama_model_load_from_file(model_path, mparams);
     if (!model) { fprintf(stderr, "FAIL: model load\n"); return 1; }
 

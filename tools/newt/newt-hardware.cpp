@@ -1,6 +1,7 @@
 #include "newt-hardware.h"
 
 #include "common.h"
+#include "fit.h"
 #include "ggml-backend.h"
 #include "llama.h"
 
@@ -217,7 +218,7 @@ hardware_info detect_hardware(bool init_backend) {
     hw.os_name = detect_os_name();
     hw.arch_name = detect_arch_name();
     hw.cpu_threads = static_cast<int32_t>(std::max<unsigned int>(1, std::thread::hardware_concurrency()));
-    hw.cpu_physical_cores = std::max<int32_t>(1, cpu_get_num_physical_cores());
+    hw.cpu_physical_cores = std::max<int32_t>(1, common_cpu_get_num_physical_cores());
     detect_host_memory(hw.host_ram_total, hw.host_ram_available);
 
     if (init_backend) {
@@ -374,17 +375,19 @@ model_fit_report check_model_fit(
         std::vector<size_t> margins(llama_max_devices(), 512ULL * 1024ULL * 1024ULL);
 
         const uint32_t min_ctx = std::min<uint32_t>(r.context_length, 2048);
-        const llama_params_fit_status status = llama_params_fit(
-            info.path.c_str(),
+        const std::vector<std::string> model_paths = { info.path };
+        const common_params_fit_status status = common_fit_params(
+            model_paths,
             &mparams,
             &cparams,
             tensor_split.data(),
             buft_overrides.data(),
             margins.data(),
             min_ctx,
+            nullptr,
             GGML_LOG_LEVEL_NONE);
 
-        if (status == LLAMA_PARAMS_FIT_STATUS_SUCCESS) {
+        if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             r.used_llama_fit = true;
             r.context_length = cparams.n_ctx > 0 ? cparams.n_ctx : r.context_length;
             r.n_gpu_layers = mparams.n_gpu_layers;

@@ -8,19 +8,19 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
-void calc_superblock(const uint a_offset, const uint b_offset, const uint s_offset, const uint ql_offset, const uint qh_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+void calc_superblock(const uint a_offset, const uint b_offset, const uint s_offset, const uint ql_offset, const uint qh_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     const uint y_idx = i * QUANT_K + y_offset;
 
     vec4 by0_0, by32_0, by64_0, by96_0;
     if (NUM_COLS == 1) {
-        by0_0  = vec4(data_b_v4[(BOFF(0) + b_offset + y_idx) / 4     ]);
-        by32_0 = vec4(data_b_v4[(BOFF(0) + b_offset + y_idx) / 4 +  8]);
-        by64_0 = vec4(data_b_v4[(BOFF(0) + b_offset + y_idx) / 4 + 16]);
-        by96_0 = vec4(data_b_v4[(BOFF(0) + b_offset + y_idx) / 4 + 24]);
+        by0_0  = load_b_vec4((BOFF(0) + b_offset + y_idx) / 4     );
+        by32_0 = load_b_vec4((BOFF(0) + b_offset + y_idx) / 4 +  8);
+        by64_0 = load_b_vec4((BOFF(0) + b_offset + y_idx) / 4 + 16);
+        by96_0 = load_b_vec4((BOFF(0) + b_offset + y_idx) / 4 + 24);
     }
 
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint ib0 = a_offset + (first_row+n)*num_blocks_per_row;
+        const uint ib0 = a_offset + (first_row + n*row_stride)*num_blocks_per_row;
 
         const uint32_t ql0_u32 =  uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2]) | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 1]) << 16);
         const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 16]) | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 17]) << 16);
@@ -60,10 +60,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint s_offs
             temp[0][n] = fma(fma(s0, sc0, fma(s1, sc2, fma(s2, sc4, s3 * sc6))), d, temp[0][n]);
         } else {
             [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-                vec4 by0  = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4     ]);
-                vec4 by32 = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4 +  8]);
-                vec4 by64 = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4 + 16]);
-                vec4 by96 = vec4(data_b_v4[(BOFF(j) + b_offset + y_idx) / 4 + 24]);
+                vec4 by0  = load_b_vec4((BOFF(j) + b_offset + y_idx) / 4     );
+                vec4 by32 = load_b_vec4((BOFF(j) + b_offset + y_idx) / 4 +  8);
+                vec4 by64 = load_b_vec4((BOFF(j) + b_offset + y_idx) / 4 + 16);
+                vec4 by96 = load_b_vec4((BOFF(j) + b_offset + y_idx) / 4 + 24);
 
                 const FLOAT_TYPE s0 = dot(by0,  q0);
                 const FLOAT_TYPE s1 = dot(by32, q1);
@@ -105,8 +105,16 @@ void compute_outputs(const uint first_row, const uint num_rows) {
         }
     }
 
+    const uint row_groups = mmv_row_groups(num_blocks_per_row, it_size, num_rows);
+    if (row_groups > 1) {
+        const uint rs = ix / num_blocks_per_row;
+        calc_superblock(a_offset, b_offset, s_offset, ql_offset, qh_offset, y_offset, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups);
+        reduce_result_row_groups(temp, row_groups, rs, d_offset, first_row, tid);
+        return;
+    }
+
     [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
-        calc_superblock(a_offset, b_offset, s_offset, ql_offset, qh_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+        calc_superblock(a_offset, b_offset, s_offset, ql_offset, qh_offset, y_offset, i, num_blocks_per_row, first_row, num_rows, 1);
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }

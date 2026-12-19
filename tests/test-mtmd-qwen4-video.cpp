@@ -3,8 +3,6 @@
 //   Q4V_TEST_TEXT   = a Qwen4 text GGUF (its vocabulary and width are used: the tiny fixture of tests/qwen4exp/make_fixtures.py works)
 //   Q4V_TEST_MMPROJ = the matching Qwen4 mmproj GGUF, Q4V_TEST_CASES = video_cases.json written for that tower's patch / merge sizes
 // Prints SKIP when one is missing. Q4V_TEST_RED=1 is the RED half: the clips are tokenized at half the frame rate, which MUST make the comparison fail.
-#include "clip.h"
-#include "clip-impl.h"
 #include "mtmd.h"
 #include "llama.h"
 
@@ -50,7 +48,7 @@ int main() {
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
     llama_model * model = llama_model_load_from_file(text, mp);
     if (!model) { fprintf(stderr, "cannot load %s\n", text); return 1; }
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -66,7 +64,7 @@ int main() {
     {
         std::vector<unsigned char> px(8 * 8 * 3 * 4, 7);
         mtmd_bitmap * ok = mtmd_bitmap_init_from_video(8, 8, 4, px.data(), 2.0f, nullptr);
-        expect(ok && mtmd_bitmap_is_video(ok) && mtmd_bitmap_get_n_frames(ok) == 4 && mtmd_bitmap_get_fps(ok) == 2.0f, "a 4-frame bitmap is a video");
+        expect(ok && mtmd_bitmap_is_video(ok), "a 4-frame bitmap is a video");
         mtmd_bitmap_free(ok);
         expect(mtmd_bitmap_init_from_video(8, 8, 1, px.data(), 2.0f, nullptr) == nullptr, "one frame is not a clip");
         expect(mtmd_bitmap_init_from_video(8, 8, 4, px.data(), 0.0f, nullptr) == nullptr, "fps 0 is refused");
@@ -89,8 +87,8 @@ int main() {
 
         // the target size is the HF smart_resize (plus the runtime group cap) of the clip
         const auto tgt = c["target"].get<std::vector<int>>();
-        const clip_image_size sz = clip_video_target_size(mtmd_get_clip_ctx_v(ctx), (size_t) n, w, h);
-        expect(sz.width == tgt[0] && sz.height == tgt[1], "target size " + std::to_string(sz.width) + "x" + std::to_string(sz.height) + " == HF " + std::to_string(tgt[0]) + "x" + std::to_string(tgt[1]));
+        const mtmd_video_config vcfg = mtmd_get_video_config(ctx, w, h, n, 2.0f);
+        expect(vcfg.frame_width == tgt[0] && vcfg.frame_height == tgt[1], "target size " + std::to_string(vcfg.frame_width) + "x" + std::to_string(vcfg.frame_height) + " == HF " + std::to_string(tgt[0]) + "x" + std::to_string(tgt[1]));
 
         std::vector<unsigned char> px((size_t) n * w * h * 3);
         for (size_t i = 0; i < px.size(); ++i) px[i] = (unsigned char) ((i * 2654435761u) >> 13);
@@ -129,7 +127,7 @@ int main() {
                 text_ok = text_ok && mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_TEXT && nt == want.size() && std::equal(want.begin(), want.end(), t);
             } else {
                 const mtmd_image_tokens * im = mtmd_input_chunk_get_tokens_image(ch);
-                grid_ok = grid_ok && im && mtmd_image_tokens_is_video(im) && (int) (mtmd_image_tokens_get_nx(im) * mtmd_image_tokens_get_ny(im)) == c["tokens_per_group"].get<int>()
+                grid_ok = grid_ok && im && (int) (mtmd_image_tokens_get_nx(im) * mtmd_image_tokens_get_ny(im)) == c["tokens_per_group"].get<int>()
                           && mtmd_input_chunk_get_n_tokens(ch) == (size_t) c["tokens_per_group"].get<int>();
                 // one temporal position per group, like an image: max(nx, ny)
                 pos_ok = pos_ok && (size_t) mtmd_input_chunk_get_n_pos(ch) == std::max(mtmd_image_tokens_get_nx(im), mtmd_image_tokens_get_ny(im));

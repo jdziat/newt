@@ -56,13 +56,16 @@ public:
             for (size_t i = 0; i < n; ++i) out[i] = x[i];
             return true; // No velocity arithmetic or RNG consumption for zero dt.
         }
-        const float ratio = next / t;
+        if (eta_ == 0) {
+            // Match flow_match_step's exact flow Euler update: x + (next - t) * v.
+            const float delta = next - t;
+            for (size_t i = 0; i < n; ++i) out[i] = x[i] + delta * velocity[i];
+            return true;
+        }
         for (size_t i = 0; i < n; ++i) {
             const float denoised = x[i] - t * velocity[i];
-            // Preserve the existing flow Euler arithmetic exactly for eta=0.
             // Final time zero never draws noise (and t=1 never divides by 1-t).
             if (next == 0) out[i] = denoised;
-            else if (eta_ == 0) out[i] = ratio*x[i] + (1.0f-ratio)*denoised;
             else {
                 const double r = c.down / t;
                 out[i] = (float)(c.rescale * (r*x[i] + (1.0-r)*denoised) +

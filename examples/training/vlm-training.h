@@ -7,20 +7,16 @@
 #include <vector>
 
 // Forward declaration
-struct clip_ctx;
+struct mtmd_context;
 
-// Parameters for optional vision encoder LoRA training.
-// When clip is non-null and a vision LoRA is attached to the clip_ctx,
-// the training loop will:
-//   1. Mark the embedding input tensor as PARAM to capture LLM loss gradients
-//   2. After each LLM training step, extract ∂L/∂embd for image positions
-//   3. Load the original image, re-run clip forward with LoRA, build backward
-//   4. Apply SGD to vision LoRA A/B parameters using the extracted gradient
+// Parameters for optional vision encoder LoRA or full ViT training.
+// When mtmd_ctx is non-null, the training loop captures dL/d(embd) at image
+// positions and runs a backward pass through the vision encoder.
 struct vlm_vision_training_params {
-    struct clip_ctx * clip = nullptr;  // clip context with vision LoRA (nullptr = disabled)
-    float vision_lr   = 1e-4f;        // learning rate for vision LoRA SGD
-    int   n_threads   = 4;            // threads for clip graph computation
-    bool  full_finetune = false;      // true = train all ViT weights, false = LoRA only
+    struct mtmd_context * mtmd_ctx = nullptr; // mtmd context (nullptr = disabled)
+    float vision_lr   = 1e-4f;                // learning rate for vision update
+    int   n_threads   = 4;                    // threads for vision graph computation
+    bool  full_finetune = false;              // true = train all ViT weights, false = LoRA only
 };
 
 // Run one epoch of VLM training using embedding-mode batches.

@@ -2,6 +2,9 @@
 #include "fattn-back-mma.cuh"
 #include "fattn-back-cublas.cuh"
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-float.cuh"
+#include "common-arch.cuh"
 
 #include <cmath>
 
@@ -17,14 +20,14 @@
 static __device__ void warp_reduce_max_f32(float & val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val = fmaxf(val, __shfl_xor_sync(0xffffffff, val, offset));
+        val = fmaxf(val, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, val, offset));
     }
 }
 
 static __device__ void warp_reduce_sum_f32(float & val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_xor_sync(0xffffffff, val, offset);
+        val += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, val, offset);
     }
 }
 

@@ -21,7 +21,7 @@ llama_dsv4_draft::llama_dsv4_draft(const llama_model & model, uint32_t rollback,
     ggml_backend_dev_t dev = nullptr;
     bool any_host = false;
     for (uint32_t k = 0; k < hp.dsv4_n_mtp; ++k) {
-        const auto & w = model.layers[hp.n_layer + k].dsv4;
+        const auto & w = model.layers[hp.n_layer() + k].dsv4;
         if (!w.wkv || !w.wkv->buffer) {
             throw std::runtime_error("llama_dsv4_draft: the DSpark stage weights are not loaded");
         }

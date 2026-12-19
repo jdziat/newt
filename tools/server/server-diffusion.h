@@ -359,7 +359,7 @@ private:
     // 503 rather than being reported as a LoRA problem.
     //
     // Returns nullptr on success (with `out` filled), or the refusal to send.
-    server_http_res_ptr resolve_lora_selection(const nlohmann::ordered_json & body,
+    server_http_res_ptr resolve_lora_selection(const json & body,
                                                const diffusion_model_info * target,
                                                lora_selection & out);
 

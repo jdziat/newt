@@ -268,7 +268,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
             g.wcomm[r - 1] = comm.get();
             tp_worker_config wc;
             wc.mparams = llama_model_default_params();
-            wc.mparams.use_mmap = false; wc.mparams.n_gpu_layers = 0;
+            wc.mparams.load_mode = LLAMA_LOAD_MODE_NONE; wc.mparams.n_gpu_layers = 0;
             wc.n_threads = g_nt; wc.n_threads_batch = g_nt;
             if (g.idle_ms > 0) wc.idle_timeout_ms = g.idle_ms;
             if (g.bringup_ms > 0) wc.bringup_timeout_ms = g.bringup_ms;
@@ -293,7 +293,7 @@ static bool lrig_up(lrig & g, const std::string & path, const llama_context_para
     }
     g.cfg0.comm = g.hub.get(); g.cfg0.rank = 0; g.cfg0.n_ranks = 3; g.cfg0.shares = shares; g.cfg0.stream_to_workers = true;
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0; mp.tp = &g.cfg0;
     g.model = llama_model_load_from_file(path.c_str(), mp);
     CHECK(g.model);
     g.ctx = llama_init_from_model(g.model, cp);
@@ -416,17 +416,35 @@ static int first_diff(const std::vector<llama_token> & a, const std::vector<llam
     return -1;
 }
 
-static common_params_speculative make_sp(llama_model * head, int n_draft) {
+static llama_context * make_dft_ctx(llama_model * head) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 256; cp.n_batch = 256; cp.n_ubatch = 256;
+    cp.n_threads = g_nt; cp.n_threads_batch = g_nt;
+    return llama_init_from_model(head, cp);
+}
+
+static common_params_speculative make_sp(llama_context * ctx_tgt, llama_context * ctx_dft, int n_draft) {
     common_params_speculative sp;
-    sp.type  = COMMON_SPECULATIVE_TYPE_MTP;
-    sp.n_max = n_draft;
-    sp.n_min = 0;
-    sp.p_min = 0.0f;
-    sp.model_dft = head;
-    sp.cparams_dft = llama_context_default_params();
-    sp.cparams_dft.n_ctx = 256; sp.cparams_dft.n_batch = 256; sp.cparams_dft.n_ubatch = 256;
-    sp.cparams_dft.n_threads = g_nt; sp.cparams_dft.n_threads_batch = g_nt;
+    sp.types = { COMMON_SPECULATIVE_TYPE_MTP };
+    sp.draft.n_max = n_draft;
+    sp.draft.n_min = 0;
+    sp.draft.p_min = 0.0f;
+    sp.draft.ctx_tgt = ctx_tgt;
+    sp.draft.ctx_dft = ctx_dft;
     return sp;
+}
+
+static llama_tokens spec_draft_one(common_speculative * spec, const common_params_speculative & sp, const llama_tokens & cache, llama_token id_last) {
+    llama_tokens draft;
+    auto & dp = common_speculative_get_draft_params(spec, 0);
+    dp.drafting = true;
+    dp.n_max    = sp.draft.n_max;
+    dp.pos0     = (llama_pos) cache.size();
+    dp.id_last  = id_last;
+    dp.prompt   = &cache;
+    dp.result   = &draft;
+    common_speculative_draft(spec);
+    return draft;
 }
 
 static tp_graph_state * tp_state_of(llama_context * ctx) { return ctx->get_model().tp_state.get(); }
@@ -587,16 +605,18 @@ static void test_restore_mtp(lrig & g, llama_model * head) {
         for (int i = 0; i < n_gen; ++i) { plain.push_back(id); CHECK(dec(ctx, { id }, pos++) == 0); id = argmax(row(ctx, 0, V)); }
     }
     for (int nd : { 1, 3 }) {
-        common_params_speculative sp = make_sp(head, nd);
-        common_speculative * spec = common_speculative_init(sp, g.ctx);
+        llama_context * ctx_dft = make_dft_ctx(head);
+        CHECK(ctx_dft);
+        common_params_speculative sp = make_sp(g.ctx, ctx_dft, nd);
+        common_speculative * spec = common_speculative_init(sp, 1);
         CHECK(spec);
         llama_token id_last = start(true);
-        common_speculative_begin(spec, prompt);
+        common_speculative_begin(spec, 0, prompt);
         llama_tokens cache(prompt.begin(), prompt.end());
         std::vector<llama_token> got = { id_last };
         int drafted = 0, accepted = 0;
         while ((int) got.size() < n_gen) {
-            llama_tokens draft = common_speculative_draft(spec, sp, cache, id_last);
+            llama_tokens draft = spec_draft_one(spec, sp, cache, id_last);
             const int P = (int) cache.size();
             std::vector<llama_token> b = { id_last };
             b.insert(b.end(), draft.begin(), draft.end());
@@ -609,7 +629,7 @@ static void test_restore_mtp(lrig & g, llama_model * head) {
                 break;
             }
             drafted += (int) draft.size(); accepted += acc;
-            common_speculative_accept(spec, (uint16_t) acc);
+            common_speculative_accept(spec, 0, (uint16_t) acc);
             cache.push_back(id_last);
             for (int i = 0; i < acc; ++i) { cache.push_back(draft[i]); got.push_back(draft[i]); }
             if (acc < (int) draft.size()) CHECK(llama_memory_seq_rm(mem, 0, (llama_pos) cache.size(), -1));
@@ -621,6 +641,7 @@ static void test_restore_mtp(lrig & g, llama_model * head) {
         printf("    draft max %d: %d drafted, %d accepted, first difference vs MTP-off %d\n", nd, drafted, accepted, fd);
         CHECK(fd < 0);
         common_speculative_free(spec);
+        llama_free(ctx_dft);
     }
 }
 

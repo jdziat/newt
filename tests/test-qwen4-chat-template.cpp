@@ -7,14 +7,14 @@
 #include <sstream>
 #include <string>
 
-#include <nlohmann/json.hpp>
+#include "json.h"
 
 #include "jinja/lexer.h"
 #include "jinja/parser.h"
 #include "jinja/runtime.h"
 #include "jinja/utils.h"
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 static std::string slurp(const std::string & path) {
     std::ifstream f(path, std::ios::binary);

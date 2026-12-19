@@ -4,24 +4,25 @@
 //        --frame2: the second frame of a video temporal patch (the same CHW float32 layout); --ignore-frame2 is the RED control: it is read and then dropped, so the
 //        tower sees the one frame repeated, as for an image
 //   env Q4V_FA=1 turns flash attention on (default off: the float32 softmax path), Q4V_NODES=A:B dumps graph nodes A..B-1 as node_<index>_<op>.bin
-//   q4v-dump-run MMPROJ.gguf --image FILE.jpg OUT_DIR [threads] [--gpu]    the C++ preprocessing (clip_image_preprocess) on a picture; writes
+//   q4v-dump-run MMPROJ.gguf --image FILE.jpg OUT_DIR [threads] [--gpu]    the C++ preprocessing on a picture; writes
 //                                                       image_f32.bin (CHW, what the tower is fed), grid.txt, pixel_values.bin (HF patch order) and the stages
 //   q4v-dump-run MMPROJ.gguf --video FRAMES.u8 W H N OUT_DIR [threads] [--gpu]    a clip of N RGB uint8 frames (W x H, one after the other, as a raw file): the C++ video
-//                                                       preprocessing (clip_video_preprocess) and the tower on every temporal patch. Writes frame_size.txt (w h of the resized
+//                                                       preprocessing and the tower on every temporal patch. Writes frame_size.txt (w h of the resized
 //                                                       frames), grid.txt ("G h w" in patches), pixel_values.bin (every group in the HF pixel_values_videos layout, patch order of
 //                                                       the merge blocks, [G*h*w, 3*2*p*p]) and merged.bin (the embeddings of the groups, one after the other)
 // Stages are captured with the ggml scheduler eval callback from the named graph tensors; all values are float32 [tokens, features].
-#include "clip.h"
-#include "clip-impl.h"
+#include "mtmd-image.h"
+#include "mtmd-model.h"
+#include "mtmd-subcontext.h"
 #include "ggml.h"
 #include "ggml-backend.h"
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb/stb_image.h"
+#include "wuffs/wuffs-image.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -92,11 +93,40 @@ static void write_f32(const std::string & f, const float * p, size_t n) {
 }
 
 // the HF pixel_values layout of one temporal patch: [(H/p)*(W/p), 3*2*p*p], patches in merge-block order, (channel, t, py, px) inside a patch
-static void hf_pixel_values(const clip_image_f32 & g, int p, std::vector<float> & px) {
-    const int m = 2, w = g.nx, h = g.ny, gh = h / p, gw = w / p;
+static void hf_pixel_values(const mtmd_image_f32 & g0, const mtmd_image_f32 & g1, int p, std::vector<float> & px) {
+    const int m = 2, w = g0.nx(), h = g0.ny(), gh = h / p, gw = w / p;
+    const auto & b0 = g0.get_ro_buf();
+    const auto & b1 = g1.get_ro_buf();
     for (int by = 0; by < gh/m; ++by) for (int bx = 0; bx < gw/m; ++bx) for (int iy = 0; iy < m; ++iy) for (int ix = 0; ix < m; ++ix)
         for (int k = 0; k < 3; ++k) for (int t = 0; t < 2; ++t) for (int yy = 0; yy < p; ++yy) for (int xx = 0; xx < p; ++xx)
-            px.push_back((t == 0 ? g.buf : g.buf2)[3*((size_t) ((by*m + iy)*p + yy)*w + (bx*m + ix)*p + xx) + k]);
+            px.push_back((t == 0 ? b0 : b1)[3*((size_t) ((by*m + iy)*p + yy)*w + (bx*m + ix)*p + xx) + k]);
+}
+
+static bool load_vision(const char * path, bool gpu, int nt, stages * st,
+                        std::unique_ptr<mtmd_backends> & backends,
+                        mtmd_models & models,
+                        std::unique_ptr<mtmd_subcontext> & subctx) {
+    ggml_backend_dev_t dev = mtmd_select_device(gpu, nullptr);
+    backends = std::make_unique<mtmd_backends>(dev, nt, 8192, st ? cb_eval : nullptr, st);
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backends->backend);
+    mtmd_model_params mp{};
+    mp.image_min_tokens = -1;
+    mp.image_max_tokens = -1;
+    try {
+        models = mtmd_model_load(path, mp, buft);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "mtmd_model_load failed: %s\n", e.what());
+        return false;
+    }
+    if (!models.v) {
+        fprintf(stderr, "mmproj has no vision tower\n");
+        return false;
+    }
+    mtmd_subctx_params sp{};
+    sp.flash_attn_type = getenv("Q4V_FA") ? MTMD_FLASH_ATTN_TYPE_ENABLED : MTMD_FLASH_ATTN_TYPE_DISABLED;
+    sp.warmup = false;
+    subctx = std::make_unique<mtmd_subcontext>(*models.v, *backends, sp);
+    return true;
 }
 
 static int run_video(int argc, char ** argv) {
@@ -109,26 +139,20 @@ static int run_video(int argc, char ** argv) {
     const int nt = argc > 8 && argv[8][0] != '-' ? atoi(argv[8]) : 8;
     bool gpu = false;
     for (int i = 8; i < argc; ++i) { gpu = gpu || !strcmp(argv[i], "--gpu"); }
-    stages st{out_dir};
-    clip_context_params cp{};
-    cp.use_gpu = gpu;
-    cp.flash_attn_type = getenv("Q4V_FA") ? CLIP_FLASH_ATTN_TYPE_ENABLED : CLIP_FLASH_ATTN_TYPE_DISABLED;
-    cp.warmup = false;
-    clip_init_result r = clip_init(argv[1], cp);
-    if (!r.ctx_v || !clip_has_video(r.ctx_v)) {
-        fprintf(stderr, "clip_init failed or the tower has no video support\n");
+    std::unique_ptr<mtmd_backends> backends;
+    mtmd_models models;
+    std::unique_ptr<mtmd_subcontext> subctx;
+    if (!load_vision(argv[1], gpu, nt, nullptr, backends, models, subctx)) {
         return 1;
     }
-    std::vector<clip_image_u8_ptr> frames;
-    std::vector<const clip_image_u8 *> ptrs;
+    std::vector<mtmd_image_u8> frames;
     FILE * fp = fopen(argv[3], "rb");
     for (int i = 0; fp && i < n; ++i) {
-        clip_image_u8_ptr f(clip_image_u8_init());
-        f->nx = w;
-        f->ny = h;
-        f->buf.resize((size_t) 3*w*h);
-        if (fread(f->buf.data(), 1, f->buf.size(), fp) != f->buf.size()) { fclose(fp); fp = nullptr; break; }
-        ptrs.push_back(f.get());
+        std::vector<uint8_t> raw((size_t) 3*w*h);
+        if (fread(raw.data(), 1, raw.size(), fp) != raw.size()) { fclose(fp); fp = nullptr; break; }
+        mtmd_image_u8 f;
+        f.set_size({w, h}, false);
+        f.cpy_buf(raw);
         frames.push_back(std::move(f));
     }
     if (!fp) {
@@ -136,18 +160,33 @@ static int run_video(int argc, char ** argv) {
         return 1;
     }
     fclose(fp);
-    clip_image_f32_batch groups;
-    if (!clip_video_preprocess(r.ctx_v, ptrs.data(), ptrs.size(), &groups)) {
-        fprintf(stderr, "clip_video_preprocess failed\n");
-        return 1;
+    mtmd_image_preprocessor_qwen3vl preproc(models.v.get());
+    mtmd_image_size tgt{w, h};
+    preproc.get_video_frame_size(n, w, h, tgt);
+    std::vector<mtmd_image_f32> resized;
+    resized.reserve(frames.size());
+    for (const auto & f : frames) {
+        mtmd_image_preproc_out po = preproc.resize_to(f, tgt);
+        if (po.entries.empty()) {
+            fprintf(stderr, "video frame preprocess failed\n");
+            return 1;
+        }
+        resized.push_back(std::move(po.entries[0]));
     }
-    const int p = clip_get_patch_size(r.ctx_v), n_embd = clip_n_mmproj_embd(r.ctx_v);
-    const clip_image_f32 & g0 = *groups.entries[0];
+    const int p = models.v->hparams.patch_size;
+    const int n_embd = models.v->n_mmproj_embd();
+    const size_t n_groups = (resized.size() + 1) / 2;
     std::vector<float> px, all;
-    for (const auto & g : groups.entries) {
-        hf_pixel_values(*g, p, px);
-        std::vector<float> out((size_t) clip_n_output_tokens(r.ctx_v, g.get()) * n_embd);
-        if (!clip_image_encode(r.ctx_v, nt, g.get(), out.data())) {
+    for (size_t gi = 0; gi < n_groups; ++gi) {
+        const mtmd_image_f32 & f0 = resized[gi * 2];
+        const mtmd_image_f32 & f1 = resized[std::min(gi * 2 + 1, resized.size() - 1)];
+        hf_pixel_values(f0, f1, p, px);
+        mtmd_image_f32_batch batch;
+        batch.is_video = true;
+        batch.entries.push_back(f0);
+        batch.entries.push_back(f1);
+        std::vector<float> out((size_t) models.v->n_output_tokens(&f0, true) * n_embd);
+        if (!subctx->encode_batch(nt, &batch, out)) {
             fprintf(stderr, "encode failed\n");
             return 1;
         }
@@ -157,10 +196,9 @@ static int run_video(int argc, char ** argv) {
     write_f32(out_dir + "/merged.bin", all.data(), all.size());
     FILE * gt = fopen((out_dir + "/grid.txt").c_str(), "w");
     GGML_ASSERT(gt && "cannot open grid.txt");
-    fprintf(gt, "%zu %d %d\n", groups.entries.size(), g0.ny / p, g0.nx / p);
+    fprintf(gt, "%zu %d %d\n", n_groups, resized[0].ny() / p, resized[0].nx() / p);
     fclose(gt);
-    printf("clip %d frames %dx%d -> %zu groups of %dx%d, %zu embeddings of %d\n", n, w, h, groups.entries.size(), g0.nx, g0.ny, all.size() / n_embd, n_embd);
-    clip_free(r.ctx_v);
+    printf("clip %d frames %dx%d -> %zu groups of %dx%d, %zu embeddings of %d\n", n, w, h, n_groups, resized[0].nx(), resized[0].ny(), all.size() / n_embd, n_embd);
     return 0;
 }
 
@@ -184,56 +222,67 @@ int main(int argc, char ** argv) {
     }
     stages st{argv[from_image ? 4 : 5]};
 
-    clip_context_params cp{};
-    cp.use_gpu = gpu;
-    cp.flash_attn_type = getenv("Q4V_FA") ? CLIP_FLASH_ATTN_TYPE_ENABLED : CLIP_FLASH_ATTN_TYPE_DISABLED;   // Q4V_FA=1: the flash attention path (F16 K and V) a server picks on a GPU
-    cp.image_min_tokens = 0;
-    cp.image_max_tokens = 0;
-    cp.warmup = false;
-    cp.cb_eval = cb_eval;
-    cp.cb_eval_user_data = &st;
-    clip_init_result r = clip_init(argv[1], cp);
-    if (!r.ctx_v) {
-        fprintf(stderr, "clip_init failed\n");
+    std::unique_ptr<mtmd_backends> backends;
+    mtmd_models models;
+    std::unique_ptr<mtmd_subcontext> subctx;
+    if (!load_vision(argv[1], gpu, nt, &st, backends, models, subctx)) {
         return 1;
     }
 
-    clip_image_f32 * img = clip_image_f32_init();   // interleaved HWC (clip_image_batch_encode de-interleaves into the CHW inp_raw)
+    mtmd_image_f32_batch batch;
     int w = 0, h = 0;
     if (from_image) {
-        int c = 0;
-        unsigned char * data = stbi_load(argv[3], &w, &h, &c, 3);
+        FILE * fp = fopen(argv[3], "rb");
+        if (!fp) {
+            fprintf(stderr, "cannot open %s\n", argv[3]);
+            return 1;
+        }
+        fseek(fp, 0, SEEK_END);
+        const long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        std::vector<unsigned char> file_buf(sz > 0 ? (size_t) sz : 0);
+        if (sz <= 0 || fread(file_buf.data(), 1, file_buf.size(), fp) != file_buf.size()) {
+            fclose(fp);
+            fprintf(stderr, "cannot read %s\n", argv[3]);
+            return 1;
+        }
+        fclose(fp);
+        unsigned char * data = wuffs_image_load_rgb_from_memory(file_buf.data(), file_buf.size(), &w, &h);
         if (!data) {
             fprintf(stderr, "cannot decode %s\n", argv[3]);
             return 1;
         }
-        clip_image_u8 * u8 = clip_image_u8_init();
-        u8->nx = w;
-        u8->ny = h;
-        u8->buf.assign(data, data + (size_t) 3*w*h);
-        stbi_image_free(data);
-        clip_image_f32_batch * batch = clip_image_f32_batch_init();
-        if (!clip_image_preprocess(r.ctx_v, u8, batch) || clip_image_f32_batch_n_images(batch) != 1) {
-            fprintf(stderr, "preprocess failed or produced %zu images\n", clip_image_f32_batch_n_images(batch));
+        mtmd_image_u8 u8;
+        u8.set_size({w, h}, false);
+        u8.cpy_buf(std::vector<uint8_t>(data, data + (size_t) 3*w*h));
+        wuffs_image_free(data);
+
+        mtmd_image_preprocessor_qwen3vl preproc(models.v.get());
+        mtmd_image_preproc_out po = preproc.preprocess(u8);
+        if (po.entries.size() != 1) {
+            fprintf(stderr, "preprocess produced %zu images\n", po.entries.size());
             return 1;
         }
-        *img = *clip_image_f32_get_img(batch, 0);
-        w = img->nx;
-        h = img->ny;
+        const mtmd_image_f32 & img = po.entries[0];
+        w = img.nx();
+        h = img.ny();
+        const auto & ibuf = img.get_ro_buf();
         std::vector<float> chw((size_t) 3*w*h);
-        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) for (int k = 0; k < 3; ++k) chw[(size_t) k*w*h + (size_t) y*w + x] = img->buf[3*((size_t) y*w + x) + k];
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) for (int k = 0; k < 3; ++k) chw[(size_t) k*w*h + (size_t) y*w + x] = ibuf[3*((size_t) y*w + x) + k];
         write_f32(st.dir + "/image_f32.bin", chw.data(), chw.size());
         FILE * g = fopen((st.dir + "/grid.txt").c_str(), "w");
         GGML_ASSERT(g && "cannot open grid.txt");
-        fprintf(g, "1 %d %d\n", h / clip_get_patch_size(r.ctx_v), w / clip_get_patch_size(r.ctx_v));
+        const int p = models.v->hparams.patch_size;
+        fprintf(g, "1 %d %d\n", h / p, w / p);
         fclose(g);
         // pixel_values of the HF processor: [(H/p)*(W/p), 3*2*p*p], patches in merge-block order, one frame repeated over the temporal patch
-        const int p = clip_get_patch_size(r.ctx_v), m = 2, gh = h / p, gw = w / p;
+        const int m = 2, gh = h / p, gw = w / p;
         std::vector<float> px; px.reserve((size_t) gh*gw*3*2*p*p);
         for (int by = 0; by < gh/m; ++by) for (int bx = 0; bx < gw/m; ++bx) for (int iy = 0; iy < m; ++iy) for (int ix = 0; ix < m; ++ix)
             for (int k = 0; k < 3; ++k) for (int t = 0; t < 2; ++t) for (int yy = 0; yy < p; ++yy) for (int xx = 0; xx < p; ++xx)
                 px.push_back(chw[(size_t) k*w*h + (size_t) ((by*m + iy)*p + yy)*w + (bx*m + ix)*p + xx]);
         write_f32(st.dir + "/pixel_values.bin", px.data(), px.size());
+        batch.entries.push_back(img);
     } else {
         w = atoi(argv[3]);
         h = atoi(argv[4]);
@@ -245,10 +294,12 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "cannot read image\n");
             return 1;
         }
-        img->nx = w;
-        img->ny = h;
-        img->buf.resize((size_t) 3*w*h);
-        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) for (int c = 0; c < 3; ++c) img->buf[3*((size_t) y*w + x) + c] = chw[(size_t) c*w*h + (size_t) y*w + x];
+        std::vector<float> hwc((size_t) 3*w*h);
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) for (int c = 0; c < 3; ++c) hwc[3*((size_t) y*w + x) + c] = chw[(size_t) c*w*h + (size_t) y*w + x];
+        mtmd_image_f32 img;
+        img.set_size({w, h}, false, false);
+        img.cpy_buf(hwc);
+        batch.entries.push_back(std::move(img));
         if (frame2) {
             std::vector<float> chw2((size_t) 3*w*h);
             FILE * f2 = fopen(frame2, "rb");
@@ -259,20 +310,24 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             if (!ignore_frame2) {
-                img->buf2.resize((size_t) 3*w*h);
-                for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) for (int c = 0; c < 3; ++c) img->buf2[3*((size_t) y*w + x) + c] = chw2[(size_t) c*w*h + (size_t) y*w + x];
+                std::vector<float> hwc2((size_t) 3*w*h);
+                for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) for (int c = 0; c < 3; ++c) hwc2[3*((size_t) y*w + x) + c] = chw2[(size_t) c*w*h + (size_t) y*w + x];
+                mtmd_image_f32 img2;
+                img2.set_size({w, h}, false, false);
+                img2.cpy_buf(hwc2);
+                batch.is_video = true;
+                batch.entries.push_back(std::move(img2));
             }
         }
     }
-    const int n_tok = clip_n_output_tokens(r.ctx_v, img);
-    const int n_embd = clip_n_mmproj_embd(r.ctx_v);
+    const int n_tok = models.v->n_output_tokens(&batch.entries[0], batch.is_video);
+    const int n_embd = models.v->n_mmproj_embd();
     std::vector<float> out((size_t) n_tok * n_embd);
-    if (!clip_image_encode(r.ctx_v, nt, img, out.data())) {
+    if (!subctx->encode_batch(nt, &batch, out)) {
         fprintf(stderr, "encode failed\n");
         return 1;
     }
     write_f32(st.dir + "/merged.bin", out.data(), out.size());
     printf("image %dx%d tokens %d embd %d\n", w, h, n_tok, n_embd);
-    clip_free(r.ctx_v);
     return 0;
 }

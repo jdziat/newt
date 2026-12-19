@@ -291,21 +291,22 @@ static void test_node_budget() {
     printf("[1] 45-layer graph node budget (synthetic hparams, no weights)\n");
     if (const char * c = getenv("GLM_CENSUS")) g_census_level = atoi(c);
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false;
-    llama_model model(mp);
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
+    std::unique_ptr<llama_model> model_ptr;
     {
         gguf_context * g = make_kv(REAL);
         const std::string path = "/tmp/glm-dsa-real-kv.gguf";
         CHECK(gguf_write_to_file(g, path.c_str(), true));
         gguf_free(g);
         std::vector<std::string> splits;
-        llama_model_loader ml(path, splits, 0, false, false, true, nullptr, nullptr);
-        model.load_arch(ml);
-        model.load_hparams(ml);
+        llama_model_loader ml(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE, false, true, false, nullptr, nullptr);
+        model_ptr.reset(llama_model_create(ml, mp));
+        model_ptr->load_hparams(ml);
         remove(path.c_str());
     }
+    llama_model & model = *model_ptr;
     const auto & hp = model.hparams;
-    CHECK(hp.n_layer == 45);
+    CHECK(hp.n_layer() == 45);
     int n_dsa = 0;
     for (uint32_t il = 0; il < 45; ++il) {
         const bool dsa = il % 4 == 3;
@@ -546,7 +547,7 @@ static void test_tiny_context(int nt) {
     printf("[2] tiny synthetic model: context clamps, prefill, continuation, unsupported requests\n");
     const std::string path = write_tiny_gguf("glm-dsa-tiny.gguf");
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = false; mp.n_gpu_layers = 0;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.n_gpu_layers = 0;
     llama_model * model = llama_model_load_from_file(path.c_str(), mp);
     CHECK(model);
     const int V = TINY.vocab;
@@ -651,7 +652,7 @@ static void test_fixture(const char * gguf_path, int nt) {
     const auto & logits_ref = lg.at("logits");
 
     llama_model_params mp = llama_model_default_params();
-    mp.use_mmap = true; mp.n_gpu_layers = 0;
+    mp.load_mode = LLAMA_LOAD_MODE_MMAP; mp.n_gpu_layers = 0;
     llama_model * model = llama_model_load_from_file(gguf_path, mp);
     CHECK(model);
     CHECK((int) llama_model_n_embd(model) == E);

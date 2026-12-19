@@ -41,6 +41,10 @@
 
 #include <unistd.h>
 
+static int32_t test_set_adapter_lora(llama_context * ctx, llama_adapter_lora * adapter, float scale) {
+    return llama_set_adapters_lora(ctx, &adapter, 1, &scale);
+}
+
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); exit(1); } } while (0)
 
 static int  g_splits = -1;   // "N graph splits" of the last training graph, from the info log
@@ -177,7 +181,7 @@ struct run_spec {
 static run_result run_training(const run_spec & rs) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = rs.n_gpu_layers;
-    mp.use_mmap     = false;
+    mp.load_mode     = LLAMA_LOAD_MODE_NONE;
     llama_model * m = llama_model_load_from_file(rs.model_path, mp);
     CHECK(m != nullptr);
 
@@ -207,7 +211,7 @@ static run_result run_training(const run_spec & rs) {
                 ggml_backend_tensor_set(t, v.data(), 0, v.size() * 4);
             }
         }
-        llama_set_adapter_lora(ctx, a, 1.0f);
+        test_set_adapter_lora(ctx, a, 1.0f);
     }
 
     sgd_pars pars = { rs.lr };

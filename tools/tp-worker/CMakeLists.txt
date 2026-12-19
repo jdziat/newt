@@ -12,7 +12,7 @@ endif()
 set(TARGET llama-tp-worker)
 add_executable(${TARGET} tp-worker.cpp)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(${TARGET} PRIVATE common llama ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
 if(LLAMA_TOOLS_INSTALL)

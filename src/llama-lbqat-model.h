@@ -168,7 +168,7 @@ static inline lbq_graph_out lbq_forward(ggml_context * ctx, const lbq_dense & d,
             a = ggml_cont(ctx, ggml_permute(ctx, ggml_mul_mat(ctx, vt, kq), 0, 2, 1, 3));
         } else {
             a = ggml_flash_attn_ext(ctx, qp, kp, vp, in.mask, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(a, GGML_PREC_F32);
+            ggml_prec_set_acc(a, GGML_PREC_F32);
         }
         a = ggml_reshape_2d(ctx, a, hp.head_dim*hp.n_head, T);
         ggml_tensor * ao = lin(il, LBQ_O, a);
@@ -186,7 +186,7 @@ static inline lbq_graph_out lbq_forward(ggml_context * ctx, const lbq_dense & d,
     if (!skip_lm_head) {
         ggml_tensor * head = d.output ? d.output : d.tok_embd;
         ggml_tensor * lg = ggml_mul_mat(ctx, head, xn);
-        ggml_mul_mat_set_prec(lg, GGML_PREC_F32);
+        ggml_prec_set_acc(lg, GGML_PREC_F32);
         out.logits = lg;
     }
     return out;

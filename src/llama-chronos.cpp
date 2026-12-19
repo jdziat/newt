@@ -55,7 +55,7 @@ static struct ggml_tensor * chronos_mul_mat(
         struct ggml_tensor  * a,
         struct ggml_tensor  * b) {
     struct ggml_tensor * t = ggml_mul_mat(gctx, a, b);
-    ggml_mul_mat_set_prec(t, GGML_PREC_F32);
+    ggml_prec_set_acc(t, GGML_PREC_F32);
     return t;
 }
 

@@ -3,7 +3,7 @@
 #include <cstdio>
 
 int main() {
-    using json = nlohmann::ordered_json;
+    using json = common_json;
     // Old plans can have valid bucket geometry and the same model hash; neither
     // establishes that their latent bytes use the corrected encoder contract.
     const json base = {{"resolution", 512}, {"items", json::array()},
