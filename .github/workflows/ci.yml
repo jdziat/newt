@@ -46,7 +46,7 @@ jobs:
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
-              docs/*|*.md|mkdocs.yml|.github/workflows/pages.yml|tools/server/webui/*|requirements/*|pyproject.toml|poetry.lock|.github/dependabot.yml|.github/CODEOWNERS|LICENSE*|licenses/*)
+              docs/*|*.md|mkdocs.yml|.nitpick.yaml|.github/workflows/pages.yml|.github/workflows/nitpick*.yml|.github/workflows/commits.yml|tools/server/webui/*|requirements/*|pyproject.toml|poetry.lock|.github/dependabot.yml|.github/CODEOWNERS|LICENSE*|licenses/*)
                 ;;
               *)
                 run_cpp=true

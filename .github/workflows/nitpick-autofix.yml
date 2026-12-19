@@ -1,0 +1,66 @@
+---
+# nitpick fixing published findings automatically as a draft PR.
+# Gated by both repository variable NITPICK_AUTOFIX=true and .nitpick.yaml.
+name: Autofix
+
+"on":
+  workflow_run:
+    workflows: [Review]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: >-
+    nitpick-autofix-${{ github.event.workflow_run.pull_requests[0].number
+    || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  autofix:
+    runs-on: ubuntu-latest
+    if: >-
+      vars.NITPICK_AUTOFIX == 'true' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name ==
+      github.repository &&
+      !startsWith(github.event.workflow_run.head_branch, 'nitpick/fix/') &&
+      github.event.workflow_run.pull_requests[0].number != null
+    env:
+      NITPICK_APP_ID: ${{ secrets.NITPICK_APP_ID }}
+
+    steps:
+      # yamllint disable-line rule:line-length
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Token for the review app
+        id: app
+        # yamllint disable-line rule:line-length
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          app-id: ${{ env.NITPICK_APP_ID }}
+          private-key: ${{ secrets.NITPICK_APP_PRIVATE_KEY }}
+
+      - name: Autofix published findings
+        # yamllint disable-line rule:line-length
+        uses: nitpick-oss/nitpick@2811ebd9373b13fb72ac1e130eb83ac93bce7322  # v3.16.0
+        with:
+          version: v3.16.0
+          command: autofix
+          pr-number: ${{ github.event.workflow_run.pull_requests[0].number }}
+          github-token: ${{ steps.app.outputs.token }}
+          app-installation-id: ${{ steps.app.outputs.installation-id }}
+          app-private-key: ${{ secrets.NITPICK_APP_PRIVATE_KEY }}
+          bot-login: >-
+            ${{ steps.app.outputs.app-slug
+            && format('{0}[bot]', steps.app.outputs.app-slug)
+            || 'github-actions[bot]' }}
+          provider: openrouter
+          model: z-ai/glm-5.3-flash
+          api-key: ${{ secrets.OPENROUTER_API_KEY || secrets.LLM_API_KEY }}

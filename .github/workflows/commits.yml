@@ -1,0 +1,54 @@
+---
+# Enforce Conventional Commits on pull request commits and squash title.
+name: Commit policy
+
+"on":
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: commit-policy-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  commits:
+    runs-on: ubuntu-latest
+    steps:
+      # yamllint disable-line rule:line-length
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install nitpick CLI
+        shell: bash
+        env:
+          VERSION: v3.16.0
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/nitpick-bin"
+          mkdir -p "$bin"
+          asset="nitpick_${VERSION}_linux_amd64"
+          base="https://github.com/nitpick-oss/nitpick/releases/download"
+          url="${base}/${VERSION}"
+          curl -fsSL -o "$bin/nitpick" "$url/$asset"
+          curl -fsSL -o "$bin/checksums.txt" "$url/checksums.txt"
+          expected="$(
+            grep " ${asset}\$" "$bin/checksums.txt" | awk '{print $1}'
+          )"
+          actual="$(sha256sum "$bin/nitpick" | awk '{print $1}')"
+          test -n "$expected" && test "$expected" = "$actual"
+          chmod +x "$bin/nitpick"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Check branch commits and squash title
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: >-
+          nitpick commits -base "$BASE_SHA" -head "$HEAD_SHA"
+          -title "$PR_TITLE" -check

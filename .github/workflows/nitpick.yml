@@ -1,0 +1,70 @@
+---
+# Automated pull request review powered by nitpick.
+name: Review
+
+"on":
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: nitpick-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    # Never run with secrets on forked PRs, and skip dependabot[bot] which does
+    # not receive repository secrets.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
+    env:
+      NITPICK_APP_ID: ${{ secrets.NITPICK_APP_ID }}
+
+    steps:
+      # yamllint disable-line rule:line-length
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Token for the review app
+        id: app
+        if: env.NITPICK_APP_ID != ''
+        # yamllint disable-line rule:line-length
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          app-id: ${{ env.NITPICK_APP_ID }}
+          private-key: ${{ secrets.NITPICK_APP_PRIVATE_KEY }}
+
+      - name: Review pull request
+        # yamllint disable-line rule:line-length
+        uses: nitpick-oss/nitpick@2811ebd9373b13fb72ac1e130eb83ac93bce7322  # v3.16.0
+        with:
+          version: v3.16.0
+          analyzers: auto
+          github-token: ${{ steps.app.outputs.token || github.token }}
+          app-installation-id: ${{ steps.app.outputs.installation-id }}
+          app-private-key: ${{ secrets.NITPICK_APP_PRIVATE_KEY }}
+          bot-login: >-
+            ${{ steps.app.outputs.app-slug
+            && format('{0}[bot]', steps.app.outputs.app-slug)
+            || 'github-actions[bot]' }}
+          provider: openrouter
+          model: z-ai/glm-5.3-flash
+          api-key: ${{ secrets.OPENROUTER_API_KEY || secrets.LLM_API_KEY }}
+          fail-on: none
+          skip-drafts: true
+          notary-url: ${{ vars.NITPICK_NOTARY_URL }}
+          notary-oidc-audience: ${{ vars.NITPICK_NOTARY_OIDC_AUDIENCE }}
+          insights-url: ${{ vars.NITPICK_INSIGHTS_URL }}
+          insights-token: ${{ secrets.NITPICK_INSIGHTS_TOKEN }}
+          observability-exporter: >-
+            ${{ secrets.LANGFUSE_SECRET_KEY && 'langfuse' || '' }}
+          langfuse-public-key: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          langfuse-secret-key: ${{ secrets.LANGFUSE_SECRET_KEY }}
