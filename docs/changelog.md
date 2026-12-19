@@ -29,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   - Added full Inkling-2 (`COMMON_CHAT_FORMAT_INKLING2`) channel parsing (`<|content_thinking|>`/`<|content_text|>`/`<|content_invoke_tool_json|>`), tool-calling grammars, multi-turn tool args, `--reasoning-budget 0` hard-masking, and `inkling2_loop` prefix reuse.
   - Normalized Qwen4 `reasoning_effort` aliases (`thinking.type`/`reasoning.enabled`, `medium → low`), defaulted `parallel_tool_calls` to `true` per OpenAI spec, enforced `parallel_tool_calls` across XML, Granite, Seed-OSS, DeepSeek, and Qwen4 grammars, and supported OpenAI named-function `tool_choice` objects.
 - **Backend, Server & Quantization Hardening**:
+  - Hardened Metal `kernel_mul_mm_id_map0` against duplicate-expert slot-index overflow and updated `test-nestquant-flute-ggml` to generate distinct Top-K expert IDs (fixing Metal 4 Skinny-M NAX verification on Apple M5 Pro).
   - Fixed multi-slot (`-np >= 2`) speculative rollback failures for ZAYA, Inkling-2-Loop, and Qwen3.5 MoE by mapping single-slab fallback to row `size` for all cells, wiring per-cell snapshot slabs via `get_spec_row_base_for_cell(kv_head)`, and clearing pending `zaya_sf` drafts during concurrent multi-slot steps.
   - Fixed a use-after-free SIGSEGV in `llm_graph_input_inkling::can_reuse` by refreshing `mctx_base`/`mctx_swa` from `params.mctx` on cached graph reuse.
   - Marked batched `GGML_OP_BITCOS_MUL_MAT_ID` as pool-allocating for safe CUDA/HIP graph capture.
