@@ -66,7 +66,7 @@ static const tensor_case TENSORS[] = {
     { LLM_TENSOR_DSV4_DSPARK_MARKOV_W2,    "blk.%d.dspark.markov_w2" },
     { LLM_TENSOR_DSV4_DSPARK_CONF_PROJ,    "blk.%d.dspark.confidence_proj" },
     { LLM_TENSOR_DSV4_IDX_WK,              "blk.%d.indexer.wk" },
-    { LLM_TENSOR_DSV4_IDX_K_NORM,          "blk.%d.indexer.k_norm" },
+    { LLM_TENSOR_INDEXER_K_NORM,           "blk.%d.indexer.k_norm" },
     { LLM_TENSOR_DSV4_ENGRAM_EMBED,        "blk.%d.engram_embed" },
     { LLM_TENSOR_DSV4_ENGRAM_WKV,          "blk.%d.engram_wkv" },
     { LLM_TENSOR_DSV4_ENGRAM_Q_WEIGHT,     "blk.%d.engram_q_weight" },

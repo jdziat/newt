@@ -941,9 +941,11 @@ static void handle_media(
 // used by /chat/completions endpoint
 void server_arch_chat_policy(const std::string & arch, server_chat_params & opt) {
     if (arch == "deepseek4") {
-        // a template that carries the DSML tool prompt (models/templates/deepseek-ai-DeepSeek-V4-Flash.jinja, written into the GGUF by the converter or by
-        // scripts/dsv4-patch-chat-template.py) takes tools; the older simple template in already converted files raises on them, so those keep the 400
-        const bool dsml = opt.tmpls && common_chat_templates_source(opt.tmpls.get()).find("<｜DSML｜tool_calls>") != std::string::npos;
+        // a template that carries the DSML tool prompt (V4.0 <｜DSML｜tool_calls> or V4.1 <｜DSML｜ calls>) takes tools;
+        // the older simple template in already converted files raises on them, so those keep the 400
+        const std::string tmpl_src = opt.tmpls ? common_chat_templates_source(opt.tmpls.get()) : "";
+        const bool dsml = tmpl_src.find("<｜DSML｜tool_calls>") != std::string::npos ||
+                          tmpl_src.find("<｜DSML｜ calls>") != std::string::npos;
         opt.refuse_tools             = !dsml;
         opt.refuse_forced_tool_choice = dsml;   // no grammar constrains the DSML format, so "required" / a named function could not be honoured
         opt.explicit_enable_thinking = true;

@@ -10427,7 +10427,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                                 w.idx_weights_proj = mk(tn(LLM_TENSOR_DSV4_IDX_WEIGHTS_PROJ, "weight", i), {n_embd, idx_heads}, 0, mtp);
                                 if (hparams.dsv4_is_kv_source(i)) {
                                     w.idx_wk     = mk(tn(LLM_TENSOR_DSV4_IDX_WK,     "weight", i), {hd, idx_dim}, 0, mtp);
-                                    w.idx_k_norm = mk(tn(LLM_TENSOR_DSV4_IDX_K_NORM, "weight", i), {idx_dim}, 0, mtp);
+                                    w.idx_k_norm = mk(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {idx_dim}, 0, mtp);
                                 }
                             }
                             if (!mtp) {
