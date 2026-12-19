@@ -1357,7 +1357,7 @@ private:
                     hyb_per_slot_reset = params_base.n_parallel > 1 && (llama_model_is_hybrid(model) || llama_model_is_recurrent(model));
                     {
                         const char * e = getenv("LLAMA_Q4X_PREFIX_REUSE");
-                        q4x_prefix_reuse = strcmp(arch, "qwen4exp") == 0 && !(e && strcmp(e, "0") == 0);
+                        q4x_prefix_reuse = (strcmp(arch, "qwen4exp") == 0 || strcmp(arch, "inkling2_loop") == 0) && !(e && strcmp(e, "0") == 0);
                     }
                     if (strcmp(arch, "deepseek4") == 0) {
                         const char * e = getenv("LLAMA_DSV4_PREFIX_REUSE");
@@ -3339,6 +3339,7 @@ private:
                 }
                 if (n_busy > 1) {
                     n_draft_max = 0;
+                    slot.zaya_sf_pending_draft.clear();
                 }
             }
 

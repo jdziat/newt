@@ -277,23 +277,35 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
             }
 
             auto tool_call_once = builder.add_rule("root-tool-call-once", string_join(tool_rules, " | "));
-            auto tool_call_more = builder.add_rule("root-tool-call-more", gbnf_format_literal(form.tool_end) + " " + tool_call_once);
             auto call_end = builder.add_rule("root-call-end", form.last_tool_end ? gbnf_format_literal(*form.last_tool_end) : gbnf_format_literal(form.tool_end));
-            auto tool_call_multiple_with_end = builder.add_rule("root-tool-call-multiple-with-end", tool_call_once + " " + tool_call_more + "* " + call_end);
+            std::string tool_call_body;
+            if (parallel) {
+                auto tool_call_more = builder.add_rule("root-tool-call-more", gbnf_format_literal(form.tool_end) + " space " + tool_call_once);
+                tool_call_body = builder.add_rule("root-tool-call-multiple-with-end", tool_call_once + " " + tool_call_more + "* " + call_end);
+            } else {
+                tool_call_body = builder.add_rule("root-tool-call-with-end", tool_call_once + " " + call_end);
+            }
             auto single_scope =
                 (form.scope_start.empty() ? "" : gbnf_format_literal(form.scope_start) + " ") +
-                tool_call_multiple_with_end  +
+                tool_call_body +
                 // tool_choice "required" (a grammar that is not lazy) must produce a call: with the call optional, "<tool_call>\n</tool_call>" satisfied it
                 // (the random Qwen4 test model wrote exactly that and the reply carried no tool call). A lazy grammar starts at the trigger, after the scope opens.
                 (data.grammar_lazy ? "?" : "") +
                 (form.scope_end.empty() ? "" : " " + gbnf_format_literal(form.scope_end));
+            // When tool_choice is required and the prompt left <think> open, allow thinking text
+            // and require </think> before the forced XML tool call so the call lands outside reasoning.
+            std::string think_prefix;
+            if (!data.grammar_lazy && data.thinking_forced_open) {
+                auto think_body = builder.add_rule("think-body", make_gbnf_excluding({"</think>"}));
+                think_prefix = think_body + " \"</think>\" space ";
+            }
             if (parallel && !form.scope_start.empty() && !form.scope_end.empty()) {
                 // Allow multiple scope blocks for parallel tool calls
                 // e.g. <tool_call>...<function=A>...</function>...</tool_call>\n<tool_call>...<function=B>...</function>...</tool_call>
                 auto scope_rule = builder.add_rule("root-scope", single_scope);
-                builder.add_rule("root", "(" + scope_rule + " space)+");
+                builder.add_rule("root", think_prefix + "(" + scope_rule + " space)+");
             } else {
-                builder.add_rule("root", single_scope);
+                builder.add_rule("root", think_prefix + single_scope);
             }
         });
 

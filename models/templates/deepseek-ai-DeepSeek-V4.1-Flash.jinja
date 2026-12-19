@@ -135,6 +135,6 @@
 {{- raise_exception('deepseek41 chat template: unsupported role ' + role + ' (only system, user, assistant, tool)') -}}
 {%- endif -%}
 {%- endfor -%}
-{%- if add_generation_prompt and messages | length == 1 and messages[0]['role'] == 'system' -%}
+{%- if add_generation_prompt and messages | length > 0 and messages[messages | length - 1]['role'] not in ['user', 'tool'] and not (messages[messages | length - 1]['role'] == 'system' and messages | length > 1) -%}
 {{- '<｜Assistant｜>' -}}{%- if think -%}{{- '<think>' -}}{%- else -%}{{- '</think>' -}}{%- endif -%}
 {%- endif -%}

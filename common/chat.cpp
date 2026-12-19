@@ -820,6 +820,7 @@ const char * common_chat_format_name(common_chat_format format) {
         case COMMON_CHAT_FORMAT_DEEPSEEK_V4: return "DeepSeek V4";
         case COMMON_CHAT_FORMAT_QWEN4_XML: return "Qwen4 XML";
         case COMMON_CHAT_FORMAT_ZAYA_XML: return "ZAYA XML";
+        case COMMON_CHAT_FORMAT_INKLING2: return "Inkling 2";
         case COMMON_CHAT_FORMAT_PEG_SIMPLE: return "peg-simple";
         case COMMON_CHAT_FORMAT_PEG_NATIVE: return "peg-native";
         case COMMON_CHAT_FORMAT_PEG_CONSTRUCTED: return "peg-constructed";
@@ -1837,7 +1838,7 @@ static common_chat_params common_chat_params_init_deepseek_r1(const common_chat_
             builder.add_rule("root",
                 std::string(data.thinking_forced_open ? "( \"</think>\" space )? " : "") +
                 "( \"<｜tool▁calls▁begin｜>\" | \"<｜tool_calls_begin｜>\" | \"<｜tool calls begin｜>\" | \"<｜tool\\\\_calls\\\\_begin｜>\" | \"<｜tool▁calls｜>\" ) "
-                "(" + string_join(tool_rules, " | ") + ")" + (inputs.parallel_tool_calls ? "*" : "") + " "
+                "(" + string_join(tool_rules, " | ") + ")" + (inputs.parallel_tool_calls ? "+" : "") + " "
                 "\"<｜tool▁calls▁end｜>\""
                 " space");
             data.grammar_triggers.push_back({
@@ -1901,7 +1902,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_1(const common_cha
             builder.add_rule("root",
                 std::string(data.thinking_forced_open ? "( \"</think>\" space )? " : "") +
                 "( \"<｜tool▁calls▁begin｜>\" | \"<｜tool_calls_begin｜>\" | \"<｜tool calls begin｜>\" | \"<｜tool\\\\_calls\\\\_begin｜>\" | \"<｜tool▁calls｜>\" ) "
-                "(" + string_join(tool_rules, " | ") + ")" + (inputs.parallel_tool_calls ? "*" : "") + " "
+                "(" + string_join(tool_rules, " | ") + ")" + (inputs.parallel_tool_calls ? "+" : "") + " "
                 "\"<｜tool▁calls▁end｜>\""
                 " space");
             data.grammar_triggers.push_back({
@@ -1962,7 +1963,7 @@ static common_chat_params common_chat_params_init_minimax_m2(const common_chat_t
         /* form.tool_end    = */ "</invoke>\n",
         /* form.scope_end   = */ "</minimax:tool_call>",
     };
-    build_grammar_xml_tool_call(data, params.tools, form);
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
     return data;
 }
@@ -1971,12 +1972,32 @@ static common_chat_params common_chat_params_init_qwen3_coder_xml(const common_c
     common_chat_params data;
     data.grammar_lazy = params.tools.is_array() && !params.tools.empty() && params.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
 
-    data.prompt = apply(tmpl, params);
     // Qwen4-35B-A3B (tool results in their own <|im_start|>tool turn, "Reasoning effort is set to" in the system block): the same call syntax, but
     // the reference keeps parameter text exactly (no trimming) and types each value by the tool schema
     const auto & q_src = tmpl.source();
     const bool is_qwen4 = q_src.find("<|im_start|>tool") != std::string::npos && q_src.find("Reasoning effort is set to") != std::string::npos;
     data.format = is_qwen4 ? COMMON_CHAT_FORMAT_QWEN4_XML : COMMON_CHAT_FORMAT_QWEN3_CODER_XML;
+
+    // Qwen4's Jinja template strictly validates reasoning_effort in ('xhigh', 'high', 'low', 'off') and raises on OpenAI aliases
+    // like 'medium', 'none', 'minimal', or 'max'. Normalize them before applying the template.
+    std::optional<json> qwen4_extra;
+    if (is_qwen4 && params.extra_context.is_object() &&
+            params.extra_context.contains("reasoning_effort") && params.extra_context.at("reasoning_effort").is_string()) {
+        const std::string eff = params.extra_context.at("reasoning_effort").get<std::string>();
+        std::string mapped;
+        if (eff == "none") {
+            mapped = "off";
+        } else if (eff == "minimal" || eff == "medium") {
+            mapped = "low";
+        } else if (eff == "max") {
+            mapped = "xhigh";
+        }
+        if (!mapped.empty()) {
+            qwen4_extra = json{{"reasoning_effort", mapped}};
+        }
+    }
+
+    data.prompt = apply(tmpl, params, std::nullopt, std::nullopt, qwen4_extra);
 
     // Qwen4-35B-A3B: the template reads the VARIABLE enable_thinking (undefined = thinking on, effort high) and the generation prompt ends in
     // "<think>" (open) or "<think></think>" (closed), with no newline. The server and the CLI pass enable_thinking as the flag (the support probe, the
@@ -2112,7 +2133,7 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
         form.last_val_end = "";
         return form;
     })();
-    build_grammar_xml_tool_call(data, params.tools, form);
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
     return data;
 }
@@ -2147,7 +2168,7 @@ static common_chat_params common_chat_params_init_apriel_1_5(const common_chat_t
         form.last_tool_end = "}";
         return form;
     })();
-    build_grammar_xml_tool_call(data, params.tools, form);
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
     return data;
 }
@@ -2179,7 +2200,7 @@ static common_chat_params common_chat_params_init_xiaomi_mimo(const common_chat_
         form.last_val_end = "";
         return form;
     })();
-    build_grammar_xml_tool_call(data, params.tools, form);
+    build_grammar_xml_tool_call(data, params.tools, form, params.parallel_tool_calls);
 
     return data;
 }
@@ -2403,7 +2424,7 @@ static common_chat_params common_chat_params_init_glm_4_5(const common_chat_temp
         /* form.tool_end    = */ "</tool_call>\n",
         /* form.scope_end   = */ "",
     };
-    build_grammar_xml_tool_call(data, inputs.tools, form);
+    build_grammar_xml_tool_call(data, inputs.tools, form, inputs.parallel_tool_calls);
 
     data.prompt = prompt;
     data.format = COMMON_CHAT_FORMAT_GLM_4_5;
@@ -2723,7 +2744,10 @@ static common_chat_params common_chat_params_init_granite(const common_chat_temp
             });
 
             auto tool_call = builder.add_rule("tool_call", string_join(tool_rules, " | "));
-            auto tool_list = builder.add_rule("tool_list", "\"[\" space " + tool_call + " (\",\" space " + tool_call + ")* space \"]\"");
+            auto tool_list = builder.add_rule("tool_list",
+                inputs.parallel_tool_calls
+                    ? "\"[\" space " + tool_call + " (\",\" space " + tool_call + ")* space \"]\""
+                    : "\"[\" space " + tool_call + " space \"]\"");
 
             if (data.thinking_forced_open) {
                 builder.add_rule("root", "\"</think>\" space \"<response>\" space [^<]* \"</response>\" space \"<|tool_call|>\" space " + tool_list);
@@ -3237,6 +3261,150 @@ static common_chat_params common_chat_params_init_deepseek_v4(const common_chat_
     return data;
 }
 
+static common_chat_params common_chat_params_init_inkling2(const common_chat_template & tmpl, const struct templates_params & inputs) {
+    common_chat_params data;
+    std::optional<json> additional_context;
+
+    // Inkling-2 chat_template.jinja accepts effort_map keys: none, minimal, low, medium, high, xhigh, max (or float in [0.0, 0.99]).
+    // Map OpenAI/Qwen4-style "off" -> "none", and honor enable_thinking=false when no explicit reasoning_effort was provided.
+    bool thinking_disabled = !inputs.enable_thinking;
+    if (inputs.extra_context.is_object() && inputs.extra_context.contains("reasoning_effort") &&
+        !inputs.extra_context.at("reasoning_effort").is_null()) {
+        const auto & re = inputs.extra_context.at("reasoning_effort");
+        if (re.is_string()) {
+            const std::string s = re.get<std::string>();
+            if (s == "off" || s == "none") {
+                thinking_disabled = true;
+                if (s == "off") {
+                    additional_context = json { {"reasoning_effort", "none"} };
+                }
+            } else {
+                thinking_disabled = false;
+            }
+        } else if (re.is_number()) {
+            thinking_disabled = (re.get<double>() <= 0.0);
+        }
+    } else if (thinking_disabled) {
+        additional_context = json { {"reasoning_effort", "none"} };
+    }
+
+    const bool has_tools = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool tools_enabled = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+
+    data.prompt = apply(tmpl, inputs, /* messages_override =*/ std::nullopt, /* tools_override =*/ std::nullopt, additional_context);
+    // Only prefill <|message_model|><|content_text|> when tools are not active;
+    // when tools are enabled, forcing <|content_text|> steers the model away from
+    // <|message_model|><fn><|content_invoke_tool_json|> and conflicts with forced tool grammars.
+    if (inputs.add_generation_prompt && thinking_disabled && !tools_enabled) {
+        data.prompt += "<|message_model|><|content_text|>";
+    }
+
+    data.format = COMMON_CHAT_FORMAT_INKLING2;
+    data.grammar_lazy = false;
+    data.preserved_tokens = {
+        "<|message_model|>",
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    };
+    data.additional_stops = {
+        "<|content_model_end_sampling|>",
+    };
+    if (!inputs.json_schema.is_null() && !inputs.grammar.empty()) {
+        throw std::runtime_error("Either \"json_schema\" or \"grammar\" can be specified, but not both");
+    }
+
+    if (tools_enabled && inputs.json_schema.is_null()) {
+        data.grammar_lazy = inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            const std::string ws = builder.add_rule("inkling-ws", "[ \\t\\n\\r]*");
+            std::vector<std::string> tool_json_rules;
+            std::vector<std::string> tool_call_rules;
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto & function = tool.at("function");
+                const std::string name = function.at("name");
+                json parameters = function.contains("parameters") ? function.at("parameters") : json{{"type", "object"}};
+                if (parameters.is_null() || (parameters.is_object() && parameters.empty())) {
+                    parameters = json{{"type", "object"}};
+                }
+                builder.resolve_refs(parameters);
+                const std::string args_rule = builder.add_schema(name + "-args", parameters);
+                const std::string json_rule = builder.add_rule(
+                    name + "-json",
+                    "\"{\" " + ws + " \"\\\"name\\\"\" " + ws + " \":\" " + ws + " " +
+                        gbnf_format_literal(json(name).dump()) + " " + ws + " \",\" " + ws +
+                        " \"\\\"args\\\"\" " + ws + " \":\" " + ws + " " + args_rule + " " + ws + " \"}\""
+                );
+                tool_json_rules.push_back(json_rule);
+                tool_call_rules.push_back(builder.add_rule(
+                    name + "-call",
+                    "\"<|message_model|>\" (" + gbnf_format_literal(name) + ")? \"<|content_invoke_tool_json|>\" " +
+                        json_rule + " \"<|end_message|>\""
+                ));
+            });
+
+            const std::string any_tool_json = builder.add_rule("any-tool-json", string_join(tool_json_rules, " | "));
+            const std::string any_tool_call = builder.add_rule("any-tool-call", string_join(tool_call_rules, " | "));
+
+            if (data.grammar_lazy) {
+                std::string lazy_root = "\"<|content_invoke_tool_json|>\" " + any_tool_json + " \"<|end_message|>\"";
+                if (inputs.parallel_tool_calls) {
+                    lazy_root += " (" + any_tool_call + ")*";
+                }
+                lazy_root += " (\"<|content_model_end_sampling|>\")?";
+                builder.add_rule("root", lazy_root);
+                data.grammar_triggers.push_back({
+                    COMMON_GRAMMAR_TRIGGER_TYPE_WORD,
+                    "<|content_invoke_tool_json|>",
+                });
+            } else {
+                std::string think_prefix;
+                if (!thinking_disabled) {
+                    const std::string think_body = builder.add_rule("think-body", make_gbnf_excluding({"<|end_message|>"}));
+                    const std::string think_block = builder.add_rule(
+                        "think-block",
+                        "\"<|message_model|><|content_thinking|>\" " + think_body + " \"<|end_message|>\""
+                    );
+                    think_prefix = "(" + think_block + ")? ";
+                }
+                const std::string calls = inputs.parallel_tool_calls
+                    ? "(" + any_tool_call + ")+"
+                    : any_tool_call;
+                builder.add_rule("root", think_prefix + calls + " (\"<|content_model_end_sampling|>\")?");
+            }
+        });
+    } else if (!inputs.json_schema.is_null()) {
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            json schema = inputs.json_schema;
+            builder.resolve_refs(schema);
+            const std::string body = builder.add_schema("response", schema);
+            if (!thinking_disabled || tools_enabled) {
+                std::string think_prefix;
+                if (!thinking_disabled) {
+                    const std::string think_body = builder.add_rule("think-body", make_gbnf_excluding({"<|end_message|>"}));
+                    const std::string think_block = builder.add_rule(
+                        "think-block",
+                        "\"<|message_model|><|content_thinking|>\" " + think_body + " \"<|end_message|>\""
+                    );
+                    think_prefix = "(" + think_block + ")? ";
+                }
+                builder.add_rule(
+                    "root",
+                    think_prefix + "\"<|message_model|><|content_text|>\" " + body +
+                        " (\"<|end_message|>\")? (\"<|content_model_end_sampling|>\")?"
+                );
+            } else {
+                builder.add_rule("root", body + " (\"<|end_message|>\")? (\"<|content_model_end_sampling|>\")?");
+            }
+        });
+    } else {
+        data.grammar = inputs.grammar;
+    }
+    return data;
+}
+
 static common_chat_params common_chat_params_init_without_tools(const common_chat_template & tmpl, const struct templates_params & inputs) {
     common_chat_params data;
     std::optional<json> additional_context;
@@ -3325,7 +3493,8 @@ static common_chat_params common_chat_params_init_seed_oss(
                 "<function=",   "</function>",   "<parameter=",      "</parameter>",
             };
 
-            builder.add_rule("root", string_join(tool_rules, " | "));
+            auto tool_call = builder.add_rule("tool-call", string_join(tool_rules, " | "));
+            builder.add_rule("root", params.parallel_tool_calls ? "(" + tool_call + " space)+" : tool_call);
         });
     }
     return data;
@@ -3496,7 +3665,9 @@ static common_chat_params common_chat_templates_apply_jinja(
         params.json_schema = json::parse(inputs.json_schema);
     }
 
-    if (inputs.parallel_tool_calls && !tmpl.original_caps().supports_parallel_tool_calls) {
+    const bool is_qwen4_tmpl = src.find("<|im_start|>tool") != std::string::npos &&
+                               src.find("Reasoning effort is set to") != std::string::npos;
+    if (inputs.parallel_tool_calls && !tmpl.original_caps().supports_parallel_tool_calls && !is_qwen4_tmpl) {
         LOG_DBG("Disabling parallel_tool_calls because the template does not support it\n");
         params.parallel_tool_calls = false;
     } else {
@@ -3679,6 +3850,15 @@ static common_chat_params common_chat_templates_apply_jinja(
         src.find("<tool_calls>[") != std::string::npos &&
         src.find("]</tool_calls>") != std::string::npos) {
         return common_chat_params_init_apriel_1_5(tmpl, params);
+    }
+
+    // Inkling-2-Mini native channel format (<|message_model|><|content_thinking|>/<|content_text|>/<|content_invoke_tool_json|>)
+    if (src.find("<|content_thinking|>") != std::string::npos &&
+        src.find("<|content_text|>") != std::string::npos &&
+        src.find("<|message_model|>") != std::string::npos) {
+        // Inkling-2's chat_template raises if assistant tool_calls[].function.arguments is a JSON string.
+        workaround::func_args_object_lenient(params.messages);
+        return common_chat_params_init_inkling2(tmpl, params);
     }
 
     // Gemma-4 native tool calling (NOT Gemma-3 pythonic tool_code). Detect by the exact

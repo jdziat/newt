@@ -757,6 +757,104 @@ static void test_reasoning_budget_sampler() {
     std::cout << "[test-server-reasoning-penalty] reasoning_budget sampler & CLI tests passed!" << std::endl;
 }
 
+static void test_inkling2_reasoning_and_chat_format() {
+    // 1. think_branch_penalty triggers on Inkling-2 <|content_thinking|> and exits on <|end_message|>
+    {
+        std::vector<std::string> pieces = {
+            "<|content_thinking|>", // 0
+            "<|end_message|>",      // 1
+            "<|content_text|>",     // 2
+            " Wait",                // 3
+            " hello",               // 4
+        };
+        llama_sampler * smpl = llama_sampler_init_think_branch_penalty_from_pieces(pieces, 2.0f);
+        CHECK(!llama_sampler_think_branch_penalty_get_in_think(smpl));
+        llama_sampler_accept(smpl, 0); // <|content_thinking|>
+        CHECK(llama_sampler_think_branch_penalty_get_in_think(smpl));
+
+        auto cur = make_candidates(pieces.size(), 5.0f);
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(smpl, &cur_p);
+        CHECK_NEAR(cur[3].logit, 3.0f, 1e-5f); // " Wait" penalized
+        CHECK_NEAR(cur[4].logit, 5.0f, 1e-5f); // " hello" untouched
+
+        llama_sampler_accept(smpl, 1); // <|end_message|>
+        CHECK(!llama_sampler_think_branch_penalty_get_in_think(smpl));
+        llama_sampler_free(smpl);
+    }
+
+    // 2. reasoning_budget caps <|content_thinking|> and forces <|end_message|>
+    {
+        std::vector<std::string> pieces = {
+            "<|content_thinking|>", // 0
+            "<|end_message|>",      // 1
+            " step",                // 2
+            " done",                // 3
+        };
+        llama_sampler * smpl = llama_sampler_init_reasoning_budget_from_pieces(pieces, 2);
+        llama_sampler_accept(smpl, 0); // enter thinking
+        llama_sampler_accept(smpl, 2); // token 1
+        llama_sampler_accept(smpl, 2); // token 2 -> budget exhausted
+
+        auto cur = make_candidates(pieces.size(), 3.0f);
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(smpl, &cur_p);
+        CHECK(cur[1].logit > -INFINITY);      // <|end_message|> preserved
+        CHECK(cur[2].logit == -INFINITY);     // non-close masked out
+        CHECK(cur[3].logit == -INFINITY);
+        llama_sampler_free(smpl);
+    }
+
+    // 2b. reasoning_budget == 0 hard-masks <|content_thinking|> while preserving tool/text tokens
+    {
+        std::vector<std::string> pieces = {
+            "<|content_thinking|>", // 0
+            "<|content_text|>",     // 1
+            "read_file",            // 2
+        };
+        llama_sampler * smpl = llama_sampler_init_reasoning_budget_from_pieces(pieces, 0);
+        auto cur = make_candidates(pieces.size(), 3.0f);
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(smpl, &cur_p);
+        CHECK(cur[0].logit == -INFINITY); // <|content_thinking|> blocked
+        CHECK(cur[1].logit > -INFINITY);  // <|content_text|> preserved
+        CHECK(cur[2].logit > -INFINITY);  // tool name preserved
+        llama_sampler_free(smpl);
+    }
+
+    // 3. COMMON_CHAT_FORMAT_INKLING2 parses thinking + text + tool calls cleanly
+    {
+        common_chat_parser_params syntax;
+        syntax.format = COMMON_CHAT_FORMAT_INKLING2;
+        syntax.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+        const std::string raw =
+            "<|message_model|><|content_thinking|>Let me check 2+2.<|end_message|>"
+            "<|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|>";
+        auto msg = common_chat_parse(raw, /*is_partial=*/ false, syntax);
+        CHECK(msg.reasoning_content == "Let me check 2+2.");
+        CHECK(msg.content == "4");
+
+        // No-think prefilled output (no leading <|message_model|><|content_text|>)
+        const std::string direct = "def add(a, b): return a + b<|end_message|><|content_model_end_sampling|>";
+        auto msg_direct = common_chat_parse(direct, /*is_partial=*/ false, syntax);
+        CHECK(msg_direct.reasoning_content.empty());
+        CHECK(msg_direct.content == "def add(a, b): return a + b");
+
+        // Tool invocation channel
+        const std::string tool_raw =
+            "<|message_model|><|content_thinking|>Need search<|end_message|>"
+            "<|message_model|>search_files<|content_invoke_tool_json|>{\"name\":\"search_files\",\"args\":{\"pattern\":\"*.py\"}}<|end_message|><|content_model_end_sampling|>";
+        auto msg_tool = common_chat_parse(tool_raw, /*is_partial=*/ false, syntax);
+        CHECK(msg_tool.reasoning_content == "Need search");
+        CHECK(msg_tool.tool_calls.size() == 1);
+        CHECK(msg_tool.tool_calls[0].name == "search_files");
+        CHECK(msg_tool.tool_calls[0].arguments == "{\"pattern\":\"*.py\"}");
+    }
+
+    std::cout << "[test-server-reasoning-penalty] Inkling-2 reasoning & chat parser tests passed!" << std::endl;
+}
+
 int main() {
     common_log_set_verbosity_thold(-1);
 
@@ -764,6 +862,7 @@ int main() {
     test_real_vocab_and_cli_arg();
     test_reasoning_effort_endpoints();
     test_reasoning_budget_sampler();
+    test_inkling2_reasoning_and_chat_format();
 
     std::cout << "[test-server-reasoning-penalty] All tests passed!" << std::endl;
     return 0;

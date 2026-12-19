@@ -6,6 +6,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-18
+
+### Added
+- **ZAYA v10 Inference — FR-Spec 32k, Zero-Compute Skip Expert & 6-bit/8-bit FLUTE/QTIP (#29)**:
+  - **FR-Spec 32k vocabulary mapping (`diff_vocab_map`)**: GGUF tensor/arch/model loader support, on-device GPU mapping (`vocab_map_f32`, `w1_trimmed`, mask-token OOV fallback), `LLAMA_ZAYA_DIFF_SURV_MIN`, CPU shortlisted rollout (`zaya_draft_cpu_rollout`), and Adaptive Draft Length (`LLAMA_ZAYA_DIFF_ADL`) with zero-accept feedback in `common/speculative.cpp`.
+  - **Zero-compute skip expert (`-1` sentinel)**: `LLAMA_ZAYA_SKIP_BIAS` and guarded `can_zero_compute_skip`, extended CUDA/HIP `Pattern 5-TopK1` and `k_zaya_router_mlp_topk1_f32` to fuse both 24-node zero-compute skip (`-1`) and 22-node clamped skip router subgraphs, plus `e < 0 || e >= n_expert` guards across CPU, CUDA/HIP, Metal, and Vulkan.
+  - **6-bit & 8-bit FLUTE and `R=6,8` QTIP**: Full tensor loading, ggml validation, and multi-backend compute support across CPU, CUDA/HIP (`nqf_flute_{6,8}bit_gemm_kernel`, `nqf_qtip_mul_mat{_id}_r68_kernel`, MoE prefill), Metal, and Vulkan, with expanded unit tests covering `bits=2,4,6,8`, `R=2,4,6,8`, MoE fusion, and negative skip-expert sentinels.
+- **ZAYA GPU Kernel Overhaul (#27)**:
+  - Vectorized `uint2` FLUTE 4-bit decode, RDNA3/4 WMMA grouped prefill, wave-coalesced QTIP `R=4` decode, SVDQuant L2 fusion, and FlatQuant online Kronecker kernels across CUDA/ROCm HIP (up to `4,909 t/s` pp512 and `158–174 t/s` tg128 on RDNA4).
+- **Consumer & Workstation CPU Overhaul for ZAYA (#23, #24, #25, #26, #30)**:
+  - **6-bit & 8-bit FLUTE and `R=6,8` QTIP CPU SIMD (#30)**: AVX-512 zero-gather 4-ZMM `vpermt2ps` FLUTE 6-bit kernels, AVX2+FMA 6-bit/8-bit FLUTE and `R=6,8` QTIP kernels (decode, multi-token `K_TOK=2..8`, and tiled prefill) across standalone and fused MoE paths — delivering ~10× faster CPU decode on `flute_6b` (`4.7 → 47–48 t/s` on 16 threads, `37.4 t/s` on 8 threads; `43.2 / 26.4 t/s` on pure AVX2) and 2.2–2.6× faster CPU decode on `qtip_6b` (`14.8 → 31.8–38.4 t/s`).
+  - **4-bit & 2-bit CPU SIMD + Fused MoE (#23, #24, #25, #26)**: AVX-512 and AVX2 `pshufb` FLUTE4, 2×256-bit QTIP4, QTIP2 `R=2` SIMD, register-tiled prefill (`nqf_cpu_run_tiled_rows_simd`), weighted MoE thread partitioning, FlatQuant CPU acceleration, and fused CPU MoE Gate+Up+SwiGLU and overlay ops.
+  - **CPU speculative decoding guardrails (#24)**: Auto-disables `--spec-type zaya_diff` on CPU by default (override via `LLAMA_ZAYA_DIFF_ALLOW_CPU=1`) and adds top-K Markov shortlist rollout.
+- **CI & Review Automation (#28)**:
+  - Added `.nitpick.yaml`, nitpick review/autofix/fix/learn/respond workflows, Conventional Commits policy workflow, and C++ build-skip rules for docs/CI-only PRs.
+
+### Fixed
+- **Jinja2 & Chat/Tool-Calling Compatibility**:
+  - Supported `**kwargs` unpacking, `dict()` builtin, chained comparisons, and `tojson(sort_keys=true)` in `common/jinja/` so DeepSeek-V4.1-Flash-1214 and other modern HuggingFace chat templates render cleanly with `--jinja`.
+  - Enabled DeepSeek-V4.1-Flash `<｜DSML｜ calls>` tool recognition in `llama-server`, tightened V4.1 CSA2 batched `sh.index_k`/`comp_n_max` handling, deduplicated `LLM_TENSOR_INDEXER_K_NORM`, and polled GPU bridge errors in CPU TP callbacks.
+  - Added full Inkling-2 (`COMMON_CHAT_FORMAT_INKLING2`) channel parsing (`<|content_thinking|>`/`<|content_text|>`/`<|content_invoke_tool_json|>`), tool-calling grammars, multi-turn tool args, `--reasoning-budget 0` hard-masking, and `inkling2_loop` prefix reuse.
+  - Normalized Qwen4 `reasoning_effort` aliases (`thinking.type`/`reasoning.enabled`, `medium → low`), defaulted `parallel_tool_calls` to `true` per OpenAI spec, enforced `parallel_tool_calls` across XML, Granite, Seed-OSS, DeepSeek, and Qwen4 grammars, and supported OpenAI named-function `tool_choice` objects.
+- **Backend, Server & Quantization Hardening**:
+  - Hardened Metal `kernel_mul_mm_id_map0` against duplicate-expert slot-index overflow and updated `test-nestquant-flute-ggml` to generate distinct Top-K expert IDs (fixing Metal 4 Skinny-M NAX verification on Apple M5 Pro).
+  - Fixed multi-slot (`-np >= 2`) speculative rollback failures for ZAYA, Inkling-2-Loop, and Qwen3.5 MoE by mapping single-slab fallback to row `size` for all cells, wiring per-cell snapshot slabs via `get_spec_row_base_for_cell(kv_head)`, and clearing pending `zaya_sf` drafts during concurrent multi-slot steps.
+  - Fixed a use-after-free SIGSEGV in `llm_graph_input_inkling::can_reuse` by refreshing `mctx_base`/`mctx_swa` from `params.mctx` on cached graph reuse.
+  - Marked batched `GGML_OP_BITCOS_MUL_MAT_ID` as pool-allocating for safe CUDA/HIP graph capture.
+  - Handled `ncclInProgress` on non-blocking NCCL launches and polled before `cudaStreamQuery`.
+  - Fixed radix prefix-cache KV-only leaf eviction, CPU tiny-serial op barrier safety, `qda_winq.py` quantile linear interpolation, and DeepSeek-V4.1-Flash generation prompt handling.
+  - Guarded fused CPU MoE matchers against partial input/output buffer overlap (#26).
+  - Skipped `llamafile_sgemm` barriers when `nth == 1` for tiny-serial determinism (#23).
+  - Hardened `newt` CLI/TUI durability, process management, ZAYA CPU defaults, and resolved deep-review correctness, concurrency, and safety findings across core, backends, and server (#23).
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

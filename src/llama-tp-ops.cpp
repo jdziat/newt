@@ -213,7 +213,7 @@ void tp_allreduce_cb(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
     GGML_ASSERT(src && src->type == GGML_TYPE_F32 && ggml_is_contiguous(src) && ggml_are_same_shape(src, dst));
     float * out = (float *) dst->data;
     memcpy(out, src->data, ggml_nbytes(src));
-    if (st->failed.load()) {
+    if (st->poll_gpu_error() || st->failed.load()) {
         return; // the comm is broken; the context aborts the graph after this node
     }
     // n_tokens comes from dst->ne at call time: the same node serves decode and prefill ubatches
@@ -440,7 +440,7 @@ void tp_allgather_cb(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
     float * out = (float *) dst->data;
     // The zero fill of the full-vocab result (~0.6 MB per decode) is only needed on a failure path or for workers (whose
     // result is never read): it is NOT done up front, so it stays off the critical path (workers zero AFTER their send).
-    if (st->failed.load()) {
+    if (st->poll_gpu_error() || st->failed.load()) {
         memset(out, 0, ggml_nbytes(dst));
         return;
     }

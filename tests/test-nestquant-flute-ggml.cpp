@@ -941,7 +941,7 @@ static void test_qtip_id_se_bias(ggml_backend_t backend, const char * bname) {
             std::vector<int32_t> ids((size_t) n_tok * (size_t) n_used);
             for (int t = 0; t < n_tok; ++t) {
                 for (int s = 0; s < n_used; ++s) {
-                    ids[(size_t) t * (size_t) n_used + (size_t) s] = (t * 3 + s * 2) % n_expert;
+                    ids[(size_t) t * (size_t) n_used + (size_t) s] = (t * 3 + s) % n_expert;
                 }
             }
 

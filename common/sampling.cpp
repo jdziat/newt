@@ -362,18 +362,39 @@ void llama_sampler_think_branch_penalty_accept(struct llama_sampler * smpl, llam
         ctx->recent_text.erase(0, ctx->recent_text.size() - k_max_recent);
     }
 
-    static const std::string k_open  = "<think>";
-    static const std::string k_close = "</think>";
-    const size_t pos_open  = ctx->recent_text.rfind(k_open);
-    const size_t pos_close = ctx->recent_text.rfind(k_close);
+    static const std::string k_open      = "<think>";
+    static const std::string k_close     = "</think>";
+    static const std::string k_open_ink  = "<|content_thinking|>";
+    static const std::string k_close_ink = "<|end_message|>";
+    static const std::string k_text_ink  = "<|content_text|>";
+
+    size_t pos_open = std::string::npos;
+    size_t len_open = 0;
+    for (const auto * tag : { &k_open, &k_open_ink }) {
+        const size_t p = ctx->recent_text.rfind(*tag);
+        if (p != std::string::npos && (pos_open == std::string::npos || p > pos_open)) {
+            pos_open = p;
+            len_open = tag->size();
+        }
+    }
+
+    size_t pos_close = std::string::npos;
+    size_t len_close = 0;
+    for (const auto * tag : { &k_close, &k_close_ink, &k_text_ink }) {
+        const size_t p = ctx->recent_text.rfind(*tag);
+        if (p != std::string::npos && (pos_close == std::string::npos || p > pos_close)) {
+            pos_close = p;
+            len_close = tag->size();
+        }
+    }
 
     if (pos_open != std::string::npos || pos_close != std::string::npos) {
         if (pos_close != std::string::npos && (pos_open == std::string::npos || pos_close > pos_open)) {
             ctx->in_think = false;
-            ctx->recent_text.erase(0, pos_close + k_close.size());
+            ctx->recent_text.erase(0, pos_close + len_close);
         } else {
             ctx->in_think = true;
-            ctx->recent_text.erase(0, pos_open + k_open.size());
+            ctx->recent_text.erase(0, pos_open + len_open);
         }
     }
 }
@@ -585,11 +606,11 @@ llama_sampler_think_branch_penalty * tbp_build_ctx(
         }
         if (piece.find('<') != std::string::npos) {
             const std::string tl = tbp_trim_ws(tbp_ascii_lower(piece));
-            if (tl == "<think>") {
+            if (tl == "<think>" || tl == "<|content_thinking|>") {
                 ctx->think_open_tokens.push_back(tok);
                 continue;
             }
-            if (tl == "</think>") {
+            if (tl == "</think>" || tl == "<|end_message|>" || tl == "<|content_text|>") {
                 ctx->think_close_tokens.push_back(tok);
                 continue;
             }
@@ -767,6 +788,34 @@ static void llama_sampler_reasoning_budget_accept(struct llama_sampler * smpl, l
 
 static void llama_sampler_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_reasoning_budget *) smpl->ctx;
+    if (ctx->budget == 0) {
+        if (ctx->think_open_tokens.empty()) {
+            return;
+        }
+        bool has_other = false;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            if (cur_p->data[i].logit > -INFINITY &&
+                !std::binary_search(ctx->think_open_tokens.begin(), ctx->think_open_tokens.end(), cur_p->data[i].id)) {
+                has_other = true;
+                break;
+            }
+        }
+        if (!has_other) {
+            return;
+        }
+        bool modified = false;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            if (cur_p->data[i].logit > -INFINITY &&
+                std::binary_search(ctx->think_open_tokens.begin(), ctx->think_open_tokens.end(), cur_p->data[i].id)) {
+                cur_p->data[i].logit = -INFINITY;
+                modified = true;
+            }
+        }
+        if (modified) {
+            cur_p->sorted = false;
+        }
+        return;
+    }
     if (!ctx->in_think || ctx->budget <= 0 || ctx->think_tokens < ctx->budget || ctx->force_close_token == LLAMA_TOKEN_NULL) {
         return;
     }
@@ -831,13 +880,17 @@ static llama_sampler_reasoning_budget * rb_build_ctx(
             continue;
         }
         const std::string lower = tbp_ascii_lower(piece);
-        if (lower == "<think>" || lower == "<|start_thinking|>" || lower == "<seed:think>" || lower == "[think]") {
+        if (lower == "<think>" || lower == "<|start_thinking|>" || lower == "<seed:think>" || lower == "[think]" ||
+            lower == "<|content_thinking|>") {
             ctx->think_open_tokens.push_back(tid);
-        } else if (lower == "</think>" || lower == "<|end_thinking|>" || lower == "</seed:think>" || lower == "[/think]") {
+        } else if (lower == "</think>" || lower == "<|end_thinking|>" || lower == "</seed:think>" || lower == "[/think]" ||
+                   lower == "<|end_message|>") {
             ctx->think_close_tokens.push_back(tid);
             if (lower == "</think>" && preferred_close == LLAMA_TOKEN_NULL) {
                 preferred_close = tid;
-            } else if (fallback_close == LLAMA_TOKEN_NULL) {
+            } else if (lower != "<|end_message|>" && fallback_close == LLAMA_TOKEN_NULL) {
+                fallback_close = tid;
+            } else if (lower == "<|end_message|>" && fallback_close == LLAMA_TOKEN_NULL) {
                 fallback_close = tid;
             }
         }
@@ -989,7 +1042,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         samplers.push_back(llama_sampler_init_think_branch_penalty(vocab, params.think_branch_penalty, params.think_branch_markers));
     }
 
-    if (params.reasoning_budget > 0) {
+    if (params.reasoning_budget >= 0) {
         samplers.push_back(llama_sampler_init_reasoning_budget(vocab, params.reasoning_budget));
     }
 
@@ -1087,7 +1140,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if ((grmr || params.think_branch_penalty > 0.0f || params.reasoning_budget > 0) && params.backend_sampling) {
+    if ((grmr || params.think_branch_penalty > 0.0f || params.reasoning_budget >= 0) && params.backend_sampling) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, think_branch_penalty, or reasoning_budget, disabling\n", __func__);
 
         params.backend_sampling = false;

@@ -1271,6 +1271,7 @@ static ggml_tensor * build_dsv4_attn_core_batched(const dsv4_graph_ctx & g, int 
                     latent = dsv4_v41_comp_pool_pre_rope(g, G, 2, hd, nbT, ci.pool_mask, w.comp_norm);
                     ggml_build_forward_expand(g.gf, ggml_set_rows(ctx0, ring_flat, ggml_get_rows(ctx0, Xc, ci.ring_src), ci.ring_dst));
                 }
+                sh.index_k = nullptr;
                 if (hp.dsv4_is_index_source((uint32_t) il) && w.idx_wk && w.idx_k_norm) {
                     GGML_ASSERT(st->idx.out);
                     const int64_t idx_dh = hp.indexer_head_dim;
@@ -1293,7 +1294,6 @@ static ggml_tensor * build_dsv4_attn_core_batched(const dsv4_graph_ctx & g, int 
                 st->comp.written = ggml_set_rows(ctx0, comp_out_flat, ck, ci.write_idx);
                 ggml_build_forward_expand(g.gf, st->comp.written);
                 sh.compress_kv = st->comp.written;
-                sh.comp_n_max  = st->comp.n_comp_max;
             }
             if (ci.n_pad > 0) {
                 if (hp.dsv4_is_index_source((uint32_t) il)) {

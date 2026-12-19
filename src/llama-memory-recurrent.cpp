@@ -45,8 +45,8 @@ llama_memory_recurrent::llama_memory_recurrent(
             max_slots = parsed > 0 ? (uint32_t) parsed : 1u;
         }
         // Architectures whose graph builders index snapshot rows per cell get dedicated per-slot slabs.
-        // Architectures that still hardcode single-slot row `size` (zaya, qwen35moe) keep 1 slab for compatibility.
-        const bool arch_per_cell = (model.arch != LLM_ARCH_ZAYA && model.arch != LLM_ARCH_QWEN35MOE);
+        // qwen35moe keeps 1 shared slab to bound large SSM state VRAM; get_spec_row_base_for_cell() maps all cells to row `size`.
+        const bool arch_per_cell = (model.arch != LLM_ARCH_QWEN35MOE);
         if (arch_per_cell) {
             const uint32_t seq_cap = std::max<uint32_t>(1u, n_seq_max);
             n_spec_slots = std::min<uint32_t>(mem_size, std::min<uint32_t>(seq_cap, max_slots));
@@ -54,9 +54,13 @@ llama_memory_recurrent::llama_memory_recurrent(
         } else {
             n_spec_slots = 1u;
         }
-        // Multi-sequence verify ubatches write per-cell snapshots for qwen4exp, inkling2-loop, and generic/test models.
-        // glm-dsa KDA kernel writes single-seq snapshots per call but still benefits from per-cell slabs across interleaved slots.
-        multi_seq_ubatch_spec = (n_spec_slots > 1u) && (model.arch != LLM_ARCH_GLM_DSA);
+        // Multi-sequence verify ubatches write per-cell snapshots for qwen4exp and generic/test models.
+        // glm-dsa, zaya, inkling2-loop, and qwen35moe write single-seq snapshots per call but still use per-cell/shared slabs across interleaved slots.
+        multi_seq_ubatch_spec = (n_spec_slots > 1u) &&
+            (model.arch != LLM_ARCH_GLM_DSA &&
+             model.arch != LLM_ARCH_ZAYA &&
+             model.arch != LLM_ARCH_INKLING2_LOOP &&
+             model.arch != LLM_ARCH_QWEN35MOE);
     } else {
         n_spec_slots = 0;
         multi_seq_ubatch_spec = false;

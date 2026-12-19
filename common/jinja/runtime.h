@@ -393,6 +393,20 @@ struct binary_expression : public expression {
     value execute_impl(context & ctx) override;
 };
 
+struct chained_comparison_expression : public expression {
+    std::vector<token> ops;
+    statements operands;
+
+    chained_comparison_expression(std::vector<token> && ops, statements && operands)
+        : ops(std::move(ops)), operands(std::move(operands)) {
+        for (const auto & opnd : this->operands) {
+            chk_type<expression>(opnd);
+        }
+    }
+    std::string type() const override { return "ChainedComparisonExpression"; }
+    value execute_impl(context & ctx) override;
+};
+
 /**
  * An operation with two sides, separated by the | operator.
  * Operator precedence: https://github.com/pallets/jinja/issues/379#issuecomment-168076202
@@ -525,6 +539,20 @@ struct spread_expression : public expression {
         chk_type<expression>(this->argument);
     }
     std::string type() const override { return "SpreadExpression"; }
+    value execute_impl(context &) override {
+        throw std::runtime_error("must be handled by CallExpression");
+    }
+};
+
+struct kwarg_spread_expression : public expression {
+    statement_ptr argument;
+    explicit kwarg_spread_expression(statement_ptr && argument) : argument(std::move(argument)) {
+        chk_type<expression>(this->argument);
+    }
+    std::string type() const override { return "KwArgSpreadExpression"; }
+    value execute_impl(context &) override {
+        throw std::runtime_error("must be handled by CallExpression");
+    }
 };
 
 struct call_statement : public statement {

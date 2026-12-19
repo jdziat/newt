@@ -4262,24 +4262,8 @@ static bool ggml_cpu_is_tiny_serial_op(const struct ggml_tensor * node) {
             size_t extra_sz = 0;
             return !ggml_cpu_extra_work_size(1, node, &extra_sz);
         }
-        case GGML_OP_DUP:
-        case GGML_OP_CPY:
-        case GGML_OP_CONT: {
-            if (ne > 4096 || ggml_is_quantized(node->type)) {
-                return false;
-            }
-            if (!node->src[0] || ggml_is_quantized(node->src[0]->type) || ggml_nelements(node->src[0]) > 8192) {
-                return false;
-            }
-            if (node->src[1] && ggml_is_quantized(node->src[1]->type)) {
-                return false;
-            }
-            return true;
-        }
         case GGML_OP_GET_ROWS:
             return ne <= 4096;
-        case GGML_OP_SET_ROWS:
-            return node->src[0] != NULL && ggml_nelements(node->src[0]) <= 4096;
         case GGML_OP_MUL_MAT: {
             const struct ggml_tensor * s0 = node->src[0];
             const struct ggml_tensor * s1 = node->src[1];

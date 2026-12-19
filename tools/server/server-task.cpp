@@ -2377,6 +2377,7 @@ size_t server_radix_prefix_cache::evict_to_budget_internal(size_t target_bytes, 
         n_evicted++;
         prune_empty_ancestors(victim);
     }
+    evict_kv_only_leaves_if_needed(protected_node);
     return n_evicted;
 }
 
