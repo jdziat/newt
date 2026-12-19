@@ -118,48 +118,47 @@ public:
     }
     bool group_end(comm * c, std::string * why) override { auto * r = (real_comm *) c; cudaSetDevice(r->device); return settle(r->c, ncclGroupEnd(), "ncclGroupEnd", why); }
 
+    static bool accept_launch(ncclResult_t e, const char * what, std::string * why) {
+        if (e == ncclSuccess || e == ncclInProgress) return true;
+        if (why) *why = std::string(what) + ": " + ncclGetErrorString(e);
+        return false;
+    }
+
     bool all_reduce(comm * c, float * buf, size_t n, std::string * why) override {
         auto * r = (real_comm *) c;
         cudaSetDevice(r->device);   // the progress thread is not the thread that joined the communicator
-        NC(ncclAllReduce(buf, buf, n, ncclFloat, ncclSum, r->c, r->s), "ncclAllReduce");
-        return true;
+        return accept_launch(ncclAllReduce(buf, buf, n, ncclFloat, ncclSum, r->c, r->s), "ncclAllReduce", why);
     }
     bool reduce_scatter_equal(comm * c, const float * in, float * out, size_t per, std::string * why) override {
         auto * r = (real_comm *) c;
         cudaSetDevice(r->device);   // the progress thread is not the thread that joined the communicator
-        NC(ncclReduceScatter(in, out, per, ncclFloat, ncclSum, r->c, r->s), "ncclReduceScatter");
-        return true;
+        return accept_launch(ncclReduceScatter(in, out, per, ncclFloat, ncclSum, r->c, r->s), "ncclReduceScatter", why);
     }
     bool reduce(comm * c, const float * in, float * out, size_t n, int root, std::string * why) override {
         auto * r = (real_comm *) c;
         cudaSetDevice(r->device);   // the progress thread is not the thread that joined the communicator
-        NC(ncclReduce(in, out, n, ncclFloat, ncclSum, root, r->c, r->s), "ncclReduce");
-        return true;
+        return accept_launch(ncclReduce(in, out, n, ncclFloat, ncclSum, root, r->c, r->s), "ncclReduce", why);
     }
     bool all_gather_equal(comm * c, const float * mine, float * all, size_t per, std::string * why) override {
         auto * r = (real_comm *) c;
         cudaSetDevice(r->device);   // the progress thread is not the thread that joined the communicator
-        NC(ncclAllGather(mine, all, per, ncclFloat, r->c, r->s), "ncclAllGather");
-        return true;
+        return accept_launch(ncclAllGather(mine, all, per, ncclFloat, r->c, r->s), "ncclAllGather", why);
     }
     bool broadcast(comm * c, void * buf, size_t bytes, int root, std::string * why) override {
         auto * r = (real_comm *) c;
         cudaSetDevice(r->device);   // the progress thread is not the thread that joined the communicator
-        NC(ncclBroadcast(buf, buf, bytes, ncclUint8, root, r->c, r->s), "ncclBroadcast");
-        return true;
+        return accept_launch(ncclBroadcast(buf, buf, bytes, ncclUint8, root, r->c, r->s), "ncclBroadcast", why);
     }
 
     bool send(comm * c, const void * buf, size_t bytes, int peer, std::string * why) override {
         auto * r = (real_comm *) c;
         cudaSetDevice(r->device);
-        { const ncclResult_t e = ncclSend(buf, bytes, ncclUint8, peer, r->c, r->s); if (e != ncclSuccess && e != ncclInProgress) { if (why) *why = std::string("ncclSend: ") + ncclGetErrorString(e); return false; } }
-        return true;
+        return accept_launch(ncclSend(buf, bytes, ncclUint8, peer, r->c, r->s), "ncclSend", why);
     }
     bool recv(comm * c, void * buf, size_t bytes, int peer, std::string * why) override {
         auto * r = (real_comm *) c;
         cudaSetDevice(r->device);
-        { const ncclResult_t e = ncclRecv(buf, bytes, ncclUint8, peer, r->c, r->s); if (e != ncclSuccess && e != ncclInProgress) { if (why) *why = std::string("ncclRecv: ") + ncclGetErrorString(e); return false; } }
-        return true;
+        return accept_launch(ncclRecv(buf, bytes, ncclUint8, peer, r->c, r->s), "ncclRecv", why);
     }
     bool copy_device(comm * c, void * dst, const void * src, size_t bytes, std::string * why) override {
         auto * r = (real_comm *) c;
@@ -175,7 +174,8 @@ public:
         ncclResult_t st = ncclSuccess;
         ncclResult_t ar = ncclCommGetAsyncError(r->c, &st);
         if (ar != ncclSuccess) st = ar;
-        if (st != ncclSuccess && st != ncclInProgress) { if (why) *why = std::string("communicator error: ") + ncclGetErrorString(st); return -1; }
+        if (st == ncclInProgress) return 0;   // non-blocking communicator is still launching onto r->s; stream query would falsely see empty stream
+        if (st != ncclSuccess) { if (why) *why = std::string("communicator error: ") + ncclGetErrorString(st); return -1; }
         cudaError_t e = cudaStreamQuery(r->s);
         if (e == cudaSuccess) return 1;
         if (e == cudaErrorNotReady) return 0;
