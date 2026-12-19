@@ -2864,15 +2864,16 @@ struct ggml_tensor * ggml_flute_lut_mul_mat(
         struct ggml_tensor  * l2,
         int32_t               bits,
         int32_t               group_size) {
-    GGML_ASSERT(bits == 2 || bits == 4);
-    const int64_t vals_per_byte = 8 / bits;
-    const int64_t d_in  = x->ne[0];
-    const int64_t d_out = packed->ne[1];
+    GGML_ASSERT(bits == 2 || bits == 4 || bits == 6 || bits == 8);
+    const int64_t d_in      = x->ne[0];
+    const int64_t d_out     = packed->ne[1];
+    const int64_t k_bytes   = (d_in * bits) / 8;
+    const int64_t lut_elems = (bits == 2) ? (256 * 4) : (bits == 4) ? (256 * 2) : (bits == 6) ? 64 : 256;
     GGML_ASSERT(group_size > 0 && (group_size % 4) == 0);
     GGML_ASSERT(d_in > 0 && d_out > 0 && (d_in % group_size) == 0);
-    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == d_in / vals_per_byte && packed->ne[2] == 1 && packed->ne[3] == 1);
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == k_bytes && packed->ne[2] == 1 && packed->ne[3] == 1);
     GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && scales->ne[2] == 1 && scales->ne[3] == 1);
-    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte && vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1);
+    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems && vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1);
     GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1);
     GGML_ASSERT((l1 == NULL) == (l2 == NULL));
     int32_t rank = 0;
@@ -2910,16 +2911,17 @@ struct ggml_tensor * ggml_flute_lut_mul_mat_id(
         struct ggml_tensor  * l2,
         int32_t               bits,
         int32_t               group_size) {
-    GGML_ASSERT(bits == 2 || bits == 4);
-    const int64_t vals_per_byte = 8 / bits;
-    const int64_t d_in     = x->ne[0];
-    const int64_t d_out    = packed->ne[1];
-    const int64_t n_expert = packed->ne[2];
+    GGML_ASSERT(bits == 2 || bits == 4 || bits == 6 || bits == 8);
+    const int64_t d_in      = x->ne[0];
+    const int64_t d_out     = packed->ne[1];
+    const int64_t n_expert  = packed->ne[2];
+    const int64_t k_bytes   = (d_in * bits) / 8;
+    const int64_t lut_elems = (bits == 2) ? (256 * 4) : (bits == 4) ? (256 * 2) : (bits == 6) ? 64 : 256;
     GGML_ASSERT(group_size > 0 && (group_size % 4) == 0);
     GGML_ASSERT(d_in > 0 && d_out > 0 && n_expert > 0 && (d_in % group_size) == 0);
-    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == d_in / vals_per_byte && packed->ne[3] == 1);
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == k_bytes && packed->ne[3] == 1);
     GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && scales->ne[2] == n_expert && scales->ne[3] == 1);
-    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte && vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1);
+    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems && vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1);
     GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] > 0 && x->ne[3] == 1);
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
     GGML_ASSERT(ids->ne[1] == x->ne[2] && ids->ne[0] % x->ne[1] == 0);
@@ -2962,7 +2964,7 @@ struct ggml_tensor * ggml_qtip_mul_mat(
         int32_t               R,
         int32_t               group_size) {
     const int64_t d_out = packed_bits->ne[1];
-    GGML_ASSERT(d_in > 0 && d_out > 0 && R >= 1 && R <= 4 && L >= R && L <= 12);
+    GGML_ASSERT(d_in > 0 && d_out > 0 && R >= 1 && R <= 8 && L >= R && L <= 12);
     GGML_ASSERT(group_size > 0 && (d_in % group_size) == 0);
     const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
     const int64_t n_groups  = (int64_t) d_in / group_size;
@@ -3082,7 +3084,7 @@ struct ggml_tensor * ggml_qtip_mul_mat_id(
         int32_t               group_size) {
     const int64_t d_out    = packed_bits->ne[1];
     const int64_t n_expert = packed_bits->ne[2];
-    GGML_ASSERT(d_in > 0 && d_out > 0 && n_expert > 0 && R >= 1 && R <= 4 && L >= R && L <= 12);
+    GGML_ASSERT(d_in > 0 && d_out > 0 && n_expert > 0 && R >= 1 && R <= 8 && L >= R && L <= 12);
     GGML_ASSERT(group_size > 0 && (d_in % group_size) == 0);
     const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
     const int64_t n_groups  = (int64_t) d_in / group_size;

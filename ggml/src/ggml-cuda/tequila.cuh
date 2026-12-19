@@ -133,7 +133,8 @@ void ggml_cuda_op_zaya_router_mlp_topk1(
         const ggml_tensor         * out_w,
         const ggml_tensor         * bal_bias,
         ggml_tensor               * out_weights,
-        ggml_tensor               * out_safe_idx);
+        ggml_tensor               * out_safe_idx,
+        bool                        skip_sentinel_neg1 = false);
 
 // Fused ZAYA CCA grouped temporal Conv1d (g_k = 2, F16 weights, F32 activations + optional bias):
 //   h_dw: [head_dim * n_grp, l_mid, n_seqs] F32, w_grp: [head_dim, head_dim, n_grp, 2] F16, bias: [head_dim * n_grp] F32

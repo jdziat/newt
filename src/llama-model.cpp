@@ -4606,12 +4606,17 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 throw std::runtime_error(format("flute: missing or invalid scales/vec_lut tensors for '%s'", base.c_str()));
             }
 
-            const int64_t bits_def = (p_meta->ne[0] * 4 == d_in) ? 2 : 4;
+            const int64_t bits_def = (p_meta->ne[0] * 4 == d_in)     ? 2
+                                   : (p_meta->ne[0] * 2 == d_in)     ? 4
+                                   : (p_meta->ne[0] * 4 == d_in * 3) ? 6
+                                   : (p_meta->ne[0]     == d_in)     ? 8 : 4;
             const int64_t bits_val = read_gguf_int_opt("flute." + base + ".bits", bits_def);
-            if (bits_val != 2 && bits_val != 4) {
-                throw std::runtime_error(format("flute: '%s' invalid bits=%lld (expected 2 or 4)", base.c_str(), (long long) bits_val));
+            if (bits_val != 2 && bits_val != 4 && bits_val != 6 && bits_val != 8) {
+                throw std::runtime_error(format("flute: '%s' invalid bits=%lld (expected 2, 4, 6, or 8)", base.c_str(), (long long) bits_val));
             }
-            const int64_t vals_per_byte = 8 / bits_val;
+            const int64_t lut_ne0 = (bits_val == 2) ? (256 * 4)
+                                  : (bits_val == 4) ? (256 * 2)
+                                  : (bits_val == 6) ? 64 : 256;
             const int64_t gs_def = d_in / s_meta->ne[0];
             const int64_t gs_val = read_gguf_int_opt("flute." + base + ".group_size", gs_def);
             if (gs_val <= 0 || (gs_val % 4) != 0 || (d_in % gs_val) != 0 || s_meta->ne[0] != d_in / gs_val) {
@@ -4625,7 +4630,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 for (int r = 0; r < ml.tp->n_ranks; ++r) {
                     const tp_shard rsh = base_plan(r);
                     if (rsh.begin % gs_val != 0 || rsh.count % gs_val != 0 ||
-                        rsh.begin % vals_per_byte != 0 || rsh.count % vals_per_byte != 0) {
+                        (rsh.begin * bits_val) % 8 != 0 || (rsh.count * bits_val) % 8 != 0) {
                         throw std::runtime_error(format("flute: TP dim-0 shard of '%s' rank %d [%lld, +%lld) is not aligned to group_size=%lld",
                                 base.c_str(), r, (long long) rsh.begin, (long long) rsh.count, (long long) gs_val));
                     }
@@ -4637,15 +4642,15 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
             llama_littlebit_linear lb;
             auto & fl = lb.flute;
-            const int64_t k_bytes  = d_in / vals_per_byte;
+            const int64_t k_bytes  = (d_in * bits_val) / 8;
             const int64_t n_groups = d_in / gs_val;
             std::function<tp_shard(int)> p_plan, s_plan, lut_plan;
             if (base_plan) {
                 if (bsh.kind == tp_split::EXCLUDED) {
                     p_plan = s_plan = lut_plan = replicate_or_exclude_plan(base_plan);
                 } else if (bsh.kind != tp_split::NONE && bsh.dim == 0) {
-                    p_plan   = derive_sub_plan(base_plan, 0, 0, 1, vals_per_byte, k_bytes);
-                    s_plan   = derive_sub_plan(base_plan, 0, 0, 1, gs_val,        n_groups);
+                    p_plan   = derive_sub_plan(base_plan, 0, 0, bits_val, 8,      k_bytes);
+                    s_plan   = derive_sub_plan(base_plan, 0, 0, 1,        gs_val, n_groups);
                     lut_plan = replicate_or_exclude_plan(base_plan);
                 } else if (bsh.kind != tp_split::NONE && bsh.dim == 1) {
                     p_plan   = derive_sub_plan(base_plan, 1, 1, 1, 1, d_out);
@@ -4666,7 +4671,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 fl.packed = ml.create_tensor_with_plan(ctx, base + ".flute.packed", { k_bytes,  d_out }, 0, p_plan);
                 fl.scales = ml.create_tensor_with_plan(ctx, base + ".flute.scales", { n_groups, d_out }, 0, s_plan);
             }
-            fl.vec_lut = ml.create_tensor_with_plan(ctx, base + ".flute.vec_lut", { 256 * vals_per_byte }, 0, lut_plan);
+            fl.vec_lut = ml.create_tensor_with_plan(ctx, base + ".flute.vec_lut", { lut_ne0 }, 0, lut_plan);
 
             bool needs_csr = false, needs_ep_se = false;
             load_svdquant_branch(base, "flute", stack, d_in, d_out, n_expert, ctx, fl.l1, fl.l2, fl.rank, base_plan);
@@ -4677,7 +4682,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             if (fl.packed->type != GGML_TYPE_I8 || fl.scales->type != GGML_TYPE_F16 || fl.vec_lut->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("flute: '%s' tensors have wrong types (want I8 packed, F16 scales, F32 vec_lut)", base.c_str()));
             }
-            const int64_t d_in_loc     = fl.packed->ne[0] * vals_per_byte;
+            const int64_t d_in_loc     = (fl.packed->ne[0] * 8) / bits_val;
             const int64_t d_out_loc    = fl.packed->ne[1];
             const int64_t n_expert_loc = stack ? fl.packed->ne[2] : 1;
             fl.bits       = (int32_t) bits_val;
@@ -4726,7 +4731,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             const int64_t R_val  = read_gguf_int_opt("qtip." + base + ".R", 2);
             const int64_t gs_def = d_in / s_meta->ne[0];
             const int64_t gs_val = read_gguf_int_opt("qtip." + base + ".group_size", gs_def);
-            if (R_val < 1 || R_val > 4 || L_val < R_val || L_val > 12 || cb_meta->ne[0] != ((int64_t) 1 << L_val)) {
+            if (R_val < 1 || R_val > 8 || L_val < R_val || L_val > 12 || cb_meta->ne[0] != ((int64_t) 1 << L_val)) {
                 throw std::runtime_error(format("qtip: '%s' invalid L=%lld R=%lld codebook_ne0=%lld",
                         base.c_str(), (long long) L_val, (long long) R_val, (long long) cb_meta->ne[0]));
             }
@@ -8851,12 +8856,31 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
                     }
 
-                    // Optional self-speculative diffusion draft heads (dspark_markov)
-                    zaya_diff_output = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    // Optional self-speculative diffusion draft heads (dspark_markov), with optional FR-Spec / VocabTrim diff_vocab_map
+                    int64_t n_diff_vocab = n_vocab;
+                    {
+                        const std::string vmap_name = tn(LLM_TENSOR_ZAYA_DIFF_VOCAB_MAP);
+                        if (const ggml_tensor * vmap_meta = ml.get_tensor_meta(vmap_name.c_str())) {
+                            if (vmap_meta->ne[0] > 0 && vmap_meta->ne[0] <= n_vocab) {
+                                zaya_diff_vocab_map = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_VOCAB_MAP), {vmap_meta->ne[0]}, TENSOR_NOT_REQUIRED);
+                                if (zaya_diff_vocab_map) {
+                                    n_diff_vocab = vmap_meta->ne[0];
+                                }
+                            }
+                        }
+                    }
+                    zaya_diff_output = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_OUTPUT, "weight"), {n_embd, n_diff_vocab}, TENSOR_NOT_REQUIRED);
                     if (hparams.zaya_diff_markov_rank > 0) {
                         const int64_t mr = hparams.zaya_diff_markov_rank;
-                        zaya_diff_markov_w1 = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W1, "weight"), {mr, n_vocab}, TENSOR_NOT_REQUIRED);
-                        zaya_diff_markov_w2 = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W2, "weight"), {n_vocab, mr}, TENSOR_NOT_REQUIRED);
+                        int64_t n_w1_vocab = n_vocab;
+                        const std::string w1_name = tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W1, "weight");
+                        if (const ggml_tensor * w1_meta = ml.get_tensor_meta(w1_name.c_str())) {
+                            if (w1_meta->ne[1] == n_diff_vocab) {
+                                n_w1_vocab = n_diff_vocab;
+                            }
+                        }
+                        zaya_diff_markov_w1 = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W1, "weight"), {mr, n_w1_vocab}, TENSOR_NOT_REQUIRED);
+                        zaya_diff_markov_w2 = create_tensor(tn(LLM_TENSOR_ZAYA_DIFF_MARKOV_W2, "weight"), {n_diff_vocab, mr}, TENSOR_NOT_REQUIRED);
                     }
 
                     for (int i = 0; i < n_layer; ++i) {

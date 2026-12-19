@@ -969,6 +969,7 @@ enum llm_tensor {
     LLM_TENSOR_ZAYA_DIFF_OUTPUT,
     LLM_TENSOR_ZAYA_DIFF_MARKOV_W1,
     LLM_TENSOR_ZAYA_DIFF_MARKOV_W2,
+    LLM_TENSOR_ZAYA_DIFF_VOCAB_MAP,
 };
 
 enum llm_tensor_layer {

@@ -14925,8 +14925,8 @@ kernel void kernel_flute_lut_mm(
         ushort tiitg [[thread_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    // Cooperatively load LUT into threadgroup SRAM (1024 floats = 4 KB for 2-bit, 512 floats = 2 KB for 4-bit)
-    const int lut_elems = (args.bits == 2) ? 1024 : 512;
+    // Cooperatively load LUT into threadgroup SRAM (2b: 1024, 4b: 512, 6b: 64, 8b: 256 floats)
+    const int lut_elems = (args.bits == 2) ? 1024 : (args.bits == 4) ? 512 : (args.bits == 6) ? 64 : 256;
     for (int i = int(tiitg); i < lut_elems; i += 128) {
         s_lut[i] = vec_lut[i];
     }
@@ -14981,7 +14981,7 @@ kernel void kernel_flute_lut_mm(
                 acc[r] += sc * dot(xv, lut4[code]);
             }
         }
-    } else {
+    } else if (args.bits == 4) {
         const int grp_bytes = args.group_size / 2;
         const int n_groups  = args.d_in / args.group_size;
         threadgroup const float2 * lut2 = (threadgroup const float2 *) s_lut;
@@ -15075,6 +15075,37 @@ kernel void kernel_flute_lut_mm(
                 }
             }
         }
+    } else if (args.bits == 6) {
+        const int n_quads   = args.d_in / 4;
+        const int grp_quads = args.group_size / 4;
+        device const float4 * x4 = (device const float4 *) x_col;
+        for (int qi = int(tiisg); qi < n_quads; qi += 32) {
+            const int g = qi / grp_quads;
+            const float4 xv = x4[qi];
+            for (int r = 0; r < nr; ++r) {
+                const float sc = float(((device const half *)(s_base + uint64_t(r) * args.nb_s1))[g]);
+                device const uchar * wp = (device const uchar *)(w_base + uint64_t(r) * args.nb_p1) + qi * 3;
+                const uint u = uint(wp[0]) | (uint(wp[1]) << 8) | (uint(wp[2]) << 16);
+                const float4 wv = float4(s_lut[ u        & 63u], s_lut[(u >>  6) & 63u],
+                                         s_lut[(u >> 12) & 63u], s_lut[(u >> 18) & 63u]);
+                acc[r] = fma(sc, dot(xv, wv), acc[r]);
+            }
+        }
+    } else {
+        // 8-bit: 1 weight per byte, 4 weights per float4
+        const int n_quads   = args.d_in / 4;
+        const int grp_quads = args.group_size / 4;
+        device const float4 * x4 = (device const float4 *) x_col;
+        for (int qi = int(tiisg); qi < n_quads; qi += 32) {
+            const int g = qi / grp_quads;
+            const float4 xv = x4[qi];
+            for (int r = 0; r < nr; ++r) {
+                const float sc = float(((device const half *)(s_base + uint64_t(r) * args.nb_s1))[g]);
+                device const uchar * wp = (device const uchar *)(w_base + uint64_t(r) * args.nb_p1) + qi * 4;
+                const float4 wv = float4(s_lut[wp[0]], s_lut[wp[1]], s_lut[wp[2]], s_lut[wp[3]]);
+                acc[r] = fma(sc, dot(xv, wv), acc[r]);
+            }
+        }
     }
 
     if (args.rank > 0) {
@@ -15124,7 +15155,7 @@ kernel void kernel_flute_lut_mm_nax(
     threadgroup float * sc    = (threadgroup float *)(shmem);
     threadgroup float * s_lut = (threadgroup float *)(shmem + 16384);
 
-    const int lut_elems = (args.bits == 2) ? 1024 : 512;
+    const int lut_elems = (args.bits == 2) ? 1024 : (args.bits == 4) ? 512 : (args.bits == 6) ? 64 : 256;
     for (int i = int(tiitg); i < lut_elems; i += 128) {
         s_lut[i] = vec_lut[i];
     }
@@ -15172,11 +15203,24 @@ kernel void kernel_flute_lut_mm_nax(
                 FOR_UNROLL (int c = 0; c < 4; ++c) {
                     d4[c] = sc_v * half4(lut4[w_row[b0 + c]]);
                 }
-            } else {
+            } else if (args.bits == 4) {
                 const int b0 = (k >> 1) + half_k * 8;
                 threadgroup half2 * d2 = (threadgroup half2 *) d4;
                 FOR_UNROLL (int c = 0; c < 8; ++c) {
                     d2[c] = sc_v * half2(lut2[w_row[b0 + c]]);
+                }
+            } else if (args.bits == 6) {
+                const int b0 = ((k >> 2) * 3) + half_k * 12;
+                FOR_UNROLL (int q = 0; q < 4; ++q) {
+                    const uint u = uint(w_row[b0 + q * 3 + 0]) | (uint(w_row[b0 + q * 3 + 1]) << 8) | (uint(w_row[b0 + q * 3 + 2]) << 16);
+                    d4[q] = sc_v * half4(s_lut[ u        & 63u], s_lut[(u >>  6) & 63u],
+                                         s_lut[(u >> 12) & 63u], s_lut[(u >> 18) & 63u]);
+                }
+            } else {
+                const int b0 = k + half_k * 16;
+                FOR_UNROLL (int q = 0; q < 4; ++q) {
+                    d4[q] = sc_v * half4(s_lut[w_row[b0 + q * 4 + 0]], s_lut[w_row[b0 + q * 4 + 1]],
+                                         s_lut[w_row[b0 + q * 4 + 2]], s_lut[w_row[b0 + q * 4 + 3]]);
                 }
             }
         }
@@ -15312,7 +15356,7 @@ kernel void kernel_flute_lut_id_nax(
     }
     bool lut_loaded = false;
 
-    const int   lut_elems = (args.bits == 2) ? 1024 : 512;
+    const int   lut_elems = (args.bits == 2) ? 1024 : (args.bits == 4) ? 512 : (args.bits == 6) ? 64 : 256;
     const short sg_m2     = sgitg & 1;
     const short sg_n2     = sgitg >> 1;
 
@@ -15464,7 +15508,7 @@ kernel void kernel_flute_lut_id_nax(
                                 sa4[c] = sc_v * lut4[w_row[b0 + c]];
                             }
                         }
-                    } else {
+                    } else if (args.bits == 4) {
                         if (p_u32_ok) {
                             device const uint * p32 = (device const uint *) w_row;
                             const int w_base = k >> 3;
@@ -15483,6 +15527,18 @@ kernel void kernel_flute_lut_id_nax(
                             FOR_UNROLL (int c = 0; c < 16; ++c) {
                                 sa2[c] = sc_v * lut2[w_row[b0 + c]];
                             }
+                        }
+                    } else if (args.bits == 6) {
+                        const int b0 = (k >> 2) * 3;
+                        FOR_UNROLL (int q = 0; q < 8; ++q) {
+                            const uint u = uint(w_row[b0 + q * 3 + 0]) | (uint(w_row[b0 + q * 3 + 1]) << 8) | (uint(w_row[b0 + q * 3 + 2]) << 16);
+                            sa4[q] = sc_v * half4(s_lut[ u        & 63u], s_lut[(u >>  6) & 63u],
+                                                  s_lut[(u >> 12) & 63u], s_lut[(u >> 18) & 63u]);
+                        }
+                    } else {
+                        FOR_UNROLL (int q = 0; q < 8; ++q) {
+                            sa4[q] = sc_v * half4(s_lut[w_row[k + q * 4 + 0]], s_lut[w_row[k + q * 4 + 1]],
+                                                  s_lut[w_row[k + q * 4 + 2]], s_lut[w_row[k + q * 4 + 3]]);
                         }
                     }
                 }

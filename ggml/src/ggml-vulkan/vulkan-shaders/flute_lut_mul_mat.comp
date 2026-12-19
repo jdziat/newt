@@ -1,7 +1,8 @@
 #version 450
 
 // Wave32/64 Coalesced Register-Reused FLUTE SRAM-LUT MatMul (GGML_OP_FLUTE_LUT_MUL_MAT and GGML_OP_FLUTE_LUT_MUL_MAT_ID)
-// Supports both bits == 2 (4 vals/byte, 1024-float LUT) and bits == 4 (2 vals/byte, 512-float LUT),
+// Supports bits == 2 (4 vals/byte, 1024-float LUT), bits == 4 (2 vals/byte, 512-float LUT),
+// bits == 6 (4 vals/3 bytes, 64-float LUT), and bits == 8 (1 val/byte, 256-float LUT),
 // both 2D dense and 3D MoE expert-routed layouts, optional fused SVDQuant L1 @ Z branch,
 // optional fused bias (F32/F16) and SpQR CSR (F16/F32) epilogue, and invalid expert ID zeroing.
 //
@@ -52,8 +53,13 @@ layout(push_constant) uniform PushConstants {
     uint d_off;                   // floats
 };
 
-// 512 vec2 = 1024 floats = 4 KB (bits == 4 uses [0..255], bits == 2 uses [0..511])
+// 512 vec2 = 1024 floats = 4 KB (2b: 512 vec2, 4b: 256 vec2, 6b: 32 vec2, 8b: 128 vec2)
 shared vec2 sh_lut[512];
+
+float lut_scalar(const uint idx) {
+    const vec2 v = sh_lut[idx >> 1];
+    return ((idx & 1u) != 0u) ? v.y : v.x;
+}
 
 uint byte_at_p(const uint byte_pos) {
     return (pw[byte_pos >> 2] >> (8u * (byte_pos & 3u))) & 0xFFu;
@@ -93,7 +99,7 @@ void main() {
     const uint tile = gl_WorkGroupID.x;
     const uint gc   = c0 + gl_WorkGroupID.y;
 
-    const uint is_4bit   = (flags >> 0) & 1u;
+    const uint bits_mode = ((flags >> 0) & 1u) | (((flags >> 7) & 1u) << 1); // 0=2b, 1=4b, 2=6b, 3=8b
     const uint is_id     = (flags >> 1) & 1u;
     const uint has_bias  = (flags >> 2) & 1u;
     const uint has_csr   = (flags >> 3) & 1u;
@@ -106,7 +112,9 @@ void main() {
     const uint r0   = tile * ROWS_PER_WG + ry;
 
     // Load LUT unconditionally before any early return so every workgroup lane hits barrier() uniformly.
-    const uint lut_v2 = (is_4bit != 0u) ? 256u : 512u;
+    const uint lut_v2 = (bits_mode == 0u) ? 512u
+                      : (bits_mode == 1u) ? 256u
+                      : (bits_mode == 2u) ?  32u : 128u;
     for (uint j = tid; j < lut_v2; j += WG) {
         sh_lut[j] = vec2(lutv[lut_off + j * 2u], lutv[lut_off + j * 2u + 1u]);
     }
@@ -141,7 +149,7 @@ void main() {
         const uint p_e_word = (p_off + e * p_nb2) >> 2;
         const uint p_nb1_w  = p_nb1 >> 2;
 
-        if (is_4bit != 0u) {
+        if (bits_mode == 1u) {
             const uint n_words       = d_in >> 3;
             const uint words_per_grp = group_size >> 3;
             const uint n_iters       = (n_words + WG_X - 1u) >> 5;
@@ -180,7 +188,7 @@ void main() {
                     }
                 }
             }
-        } else {
+        } else if (bits_mode == 0u) {
             const uint n_words       = d_in >> 4;
             const uint words_per_grp = group_size >> 4;
             const uint n_iters       = (n_words + WG_X - 1u) >> 5;
@@ -223,10 +231,86 @@ void main() {
                     }
                 }
             }
+        } else if (bits_mode == 2u) {
+            // 6-bit: 16 weights = 3 uint32 words (12 bytes)
+            const uint n_chunks       = d_in >> 4;
+            const uint chunks_per_grp = group_size >> 4;
+            const uint n_iters        = (n_chunks + WG_X - 1u) >> 5;
+
+            for (uint it = 0u; it < n_iters; ++it) {
+                const uint ci = it * WG_X + lx;
+                const bool c_valid = ci < n_chunks;
+
+                vec4 x0 = vec4(0.0), x1 = vec4(0.0), x2 = vec4(0.0), x3 = vec4(0.0);
+                if (c_valid) {
+                    const uint k0 = x_base + (ci << 4);
+                    x0 = vec4(xv[k0 +  0u], xv[k0 +  1u], xv[k0 +  2u], xv[k0 +  3u]);
+                    x1 = vec4(xv[k0 +  4u], xv[k0 +  5u], xv[k0 +  6u], xv[k0 +  7u]);
+                    x2 = vec4(xv[k0 +  8u], xv[k0 +  9u], xv[k0 + 10u], xv[k0 + 11u]);
+                    x3 = vec4(xv[k0 + 12u], xv[k0 + 13u], xv[k0 + 14u], xv[k0 + 15u]);
+                }
+
+                const uint g_byte = (ci / chunks_per_grp) * 2u;
+
+                for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out && c_valid) {
+                        const uint wb = p_e_word + r * p_nb1_w + ci * 3u;
+                        const uint w0 = pw[wb + 0u];
+                        const uint w1 = pw[wb + 1u];
+                        const uint w2 = pw[wb + 2u];
+                        const vec4 c0 = vec4(lut_scalar( w0        & 63u), lut_scalar((w0 >>  6u) & 63u),
+                                             lut_scalar((w0 >> 12u) & 63u), lut_scalar((w0 >> 18u) & 63u));
+                        const vec4 c1 = vec4(lut_scalar((w0 >> 24u) & 63u), lut_scalar(((w0 >> 30u) | (w1 << 2u)) & 63u),
+                                             lut_scalar((w1 >>  4u) & 63u), lut_scalar((w1 >> 10u) & 63u));
+                        const vec4 c2 = vec4(lut_scalar((w1 >> 16u) & 63u), lut_scalar((w1 >> 22u) & 63u),
+                                             lut_scalar(((w1 >> 28u) | (w2 << 4u)) & 63u), lut_scalar((w2 >>  2u) & 63u));
+                        const vec4 c3 = vec4(lut_scalar((w2 >>  8u) & 63u), lut_scalar((w2 >> 14u) & 63u),
+                                             lut_scalar((w2 >> 20u) & 63u), lut_scalar((w2 >> 26u) & 63u));
+                        const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
+                        acc[m] = fma(sc, dot(x0, c0) + dot(x1, c1) + dot(x2, c2) + dot(x3, c3), acc[m]);
+                    }
+                }
+            }
+        } else {
+            // 8-bit: 4 weights = 1 uint32 word (4 bytes)
+            const uint n_words       = d_in >> 2;
+            const uint words_per_grp = group_size >> 2;
+            const uint n_iters       = (n_words + WG_X - 1u) >> 5;
+
+            for (uint it = 0u; it < n_iters; ++it) {
+                const uint wi = it * WG_X + lx;
+                const bool w_valid = wi < n_words;
+
+                vec4 x0 = vec4(0.0);
+                if (w_valid) {
+                    const uint k0 = x_base + (wi << 2);
+                    x0 = vec4(xv[k0 + 0u], xv[k0 + 1u], xv[k0 + 2u], xv[k0 + 3u]);
+                }
+
+                const uint g_byte = (wi / words_per_grp) * 2u;
+
+                uint w_arr[RPT];
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    w_arr[m] = (r < d_out && w_valid) ? pw[p_e_word + r * p_nb1_w + wi] : 0u;
+                }
+
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out && w_valid) {
+                        const uint w  = w_arr[m];
+                        const vec4 c0 = vec4(lut_scalar( w        & 0xFFu), lut_scalar((w >>  8u) & 0xFFu),
+                                             lut_scalar((w >> 16u) & 0xFFu), lut_scalar( w >> 24u));
+                        const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
+                        acc[m] = fma(sc, dot(x0, c0), acc[m]);
+                    }
+                }
+            }
         }
     } else {
         const uint p_e_byte = p_off + e * p_nb2;
-        if (is_4bit != 0u) {
+        if (bits_mode == 1u) {
             const uint n_bytes   = d_in >> 1;
             const uint grp_bytes = group_size >> 1;
             for (uint bi = lx; bi < n_bytes; bi += WG_X) {
@@ -242,7 +326,7 @@ void main() {
                     }
                 }
             }
-        } else {
+        } else if (bits_mode == 0u) {
             const uint n_bytes   = d_in >> 2;
             const uint grp_bytes = group_size >> 2;
             for (uint bi = lx; bi < n_bytes; bi += WG_X) {
@@ -256,6 +340,38 @@ void main() {
                         const vec4 c0 = vec4(sh_lut[b * 2u], sh_lut[b * 2u + 1u]);
                         const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
                         acc[m] = fma(sc, dot(x4, c0), acc[m]);
+                    }
+                }
+            }
+        } else if (bits_mode == 2u) {
+            const uint n_quads   = d_in >> 2;
+            const uint grp_quads = group_size >> 2;
+            for (uint qi = lx; qi < n_quads; qi += WG_X) {
+                const uint k0 = x_base + (qi << 2);
+                const vec4 x4 = vec4(xv[k0 + 0u], xv[k0 + 1u], xv[k0 + 2u], xv[k0 + 3u]);
+                const uint g_byte = (qi / grp_quads) * 2u;
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out) {
+                        const uint bpos = p_e_byte + r * p_nb1 + qi * 3u;
+                        const uint u = byte_at_p(bpos) | (byte_at_p(bpos + 1u) << 8u) | (byte_at_p(bpos + 2u) << 16u);
+                        const vec4 c0 = vec4(lut_scalar( u        & 63u), lut_scalar((u >>  6u) & 63u),
+                                             lut_scalar((u >> 12u) & 63u), lut_scalar((u >> 18u) & 63u));
+                        const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
+                        acc[m] = fma(sc, dot(x4, c0), acc[m]);
+                    }
+                }
+            }
+        } else {
+            for (uint ki = lx; ki < d_in; ki += WG_X) {
+                const float xval = xv[x_base + ki];
+                const uint g_byte = (ki / group_size) * 2u;
+                [[unroll]] for (uint m = 0u; m < RPT; ++m) {
+                    const uint r = r0 + m * WG_Y;
+                    if (r < d_out) {
+                        const uint b = byte_at_p(p_e_byte + r * p_nb1 + ki);
+                        const float sc = f16_at_s(s_e_byte + r * s_nb1 + g_byte);
+                        acc[m] = fma(sc, xval * lut_scalar(b), acc[m]);
                     }
                 }
             }

@@ -1085,6 +1085,7 @@ class MODEL_TENSOR(IntEnum):
     ZAYA_DIFF_OUTPUT       = auto()
     ZAYA_DIFF_MARKOV_W1    = auto()
     ZAYA_DIFF_MARKOV_W2    = auto()
+    ZAYA_DIFF_VOCAB_MAP    = auto()
     # inkling2_loop
     INKLING_FINAL_RES_Q        = auto()
     INKLING_LOOP_MSG_Q         = auto()
@@ -1678,6 +1679,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ZAYA_DIFF_OUTPUT:          "diff_output",
     MODEL_TENSOR.ZAYA_DIFF_MARKOV_W1:       "diff_markov_w1",
     MODEL_TENSOR.ZAYA_DIFF_MARKOV_W2:       "diff_markov_w2",
+    MODEL_TENSOR.ZAYA_DIFF_VOCAB_MAP:       "diff_vocab_map",
     # Inkling-2-Loop
     MODEL_TENSOR.INKLING_FINAL_RES_Q:        "attn_res_final_q",
     MODEL_TENSOR.INKLING_LOOP_MSG_Q:         "loop_msg_q",
@@ -4250,6 +4252,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.ZAYA_DIFF_OUTPUT,
         MODEL_TENSOR.ZAYA_DIFF_MARKOV_W1,
         MODEL_TENSOR.ZAYA_DIFF_MARKOV_W2,
+        MODEL_TENSOR.ZAYA_DIFF_VOCAB_MAP,
     ],
     MODEL_ARCH.GLM_DSA: [
         MODEL_TENSOR.TOKEN_EMBD,

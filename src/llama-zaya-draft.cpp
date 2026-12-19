@@ -107,14 +107,25 @@ struct llama_zaya_draft {
     zaya_cached_graph         gr_step_argmax;
     zaya_cached_graph         gr_step_prob;
 
+    // Optional FR-Spec / VocabTrim vocabulary map: maps draft-local token [0, n_vocab) -> global token [0, n_vocab_full)
+    ggml_context *                       ctx_vmap      = nullptr;
+    ggml_backend_buffer_t                buf_vmap      = nullptr;
+    ggml_tensor *                        vocab_map_f32 = nullptr; // [1, n_vocab] F32 on backend_main (exact for <= 2^24)
+    std::vector<int32_t>                 vocab_map;
+    std::unordered_map<int32_t, int32_t> global_to_local;
+    bool                                 w1_trimmed    = false;
+    int32_t                              w1_oov_idx    = 0;
+
     bool                      weights_on_main = false;
     bool                      is_cpu          = false;
 
     int64_t                   n_embd       = 0;
-    int64_t                   n_vocab      = 0;
+    int64_t                   n_vocab      = 0; // draft output vocab (V_draft <= n_vocab_full)
+    int64_t                   n_vocab_full = 0; // full model target vocab
     int64_t                   markov_rank  = 0;
     uint32_t                  block_size   = 16;
     int32_t                   mask_token   = 4;
+    float                     surv_min     = 0.0f; // SVIP cumulative chain-survival floor (LLAMA_ZAYA_DIFF_SURV_MIN)
 
     // Reusable scratch buffers for CPU shortlisted Markov rollout (zero per-step heap allocations)
     std::vector<std::pair<float, int32_t>> cpu_cand;
@@ -136,6 +147,12 @@ struct llama_zaya_draft {
         gr_base_order.clear();
         if (sched) {
             ggml_backend_sched_free(sched);
+        }
+        if (buf_vmap) {
+            ggml_backend_buffer_free(buf_vmap);
+        }
+        if (ctx_vmap) {
+            ggml_free(ctx_vmap);
         }
         if (buf_base) {
             ggml_backend_buffer_free(buf_base);
@@ -366,7 +383,11 @@ static zaya_cached_graph * zaya_draft_get_fast_graph(
     }
 
     const bool has_markov = (d->w2_t != nullptr && d->model->zaya_diff_markov_w1 != nullptr);
-    const size_t n_nodes_est = (size_t) (16 + eff_draft * (with_prob ? 14 : 8));
+    if (has_markov && !d->vocab_map.empty() && !d->w1_trimmed && !d->vocab_map_f32) {
+        return nullptr;
+    }
+    const bool map_prev_on_dev = (has_markov && d->vocab_map_f32 != nullptr && !d->w1_trimmed);
+    const size_t n_nodes_est = (size_t) (16 + eff_draft * (with_prob ? 18 : 12));
 
     auto gr = std::make_unique<zaya_cached_graph>();
     gr->gbuf.resize(ggml_tensor_overhead() * (n_nodes_est + 16) + ggml_graph_overhead_custom(n_nodes_est + 16, false));
@@ -402,7 +423,7 @@ static zaya_cached_graph * zaya_draft_get_fast_graph(
             logits = ggml_add(gr->gctx, bias, base_i);
         }
         ggml_tensor * tok_i = ggml_argmax(gr->gctx, logits); // [1] I32
-        prev_tok = tok_i;
+        ggml_build_forward_expand(gr->gf, tok_i);
         out_cat  = out_cat ? ggml_concat(gr->gctx, out_cat, tok_i, 0) : tok_i;
 
         // Fused on-device top-1 softmax probability check (no 262K logit D2H copy or CPU exp loop).
@@ -412,6 +433,14 @@ static zaya_cached_graph * zaya_draft_get_fast_graph(
             ggml_tensor * p_i_2d   = ggml_get_rows(gr->gctx, probs_2d, tok_i);         // [1, 1] F32
             ggml_tensor * p_i      = ggml_reshape_1d(gr->gctx, p_i_2d, 1);             // [1] F32
             prob_cat = prob_cat ? ggml_concat(gr->gctx, prob_cat, p_i, 0) : p_i;
+        }
+
+        if (map_prev_on_dev && i + 1 < eff_draft) {
+            // Map draft-local token id [0, V_draft) -> global token id [0, n_vocab_full) for full-vocab w1 lookup
+            ggml_tensor * mapped_2d = ggml_get_rows(gr->gctx, d->vocab_map_f32, tok_i); // [1, 1] F32
+            prev_tok = ggml_cast(gr->gctx, ggml_reshape_1d(gr->gctx, mapped_2d, 1), GGML_TYPE_I32);
+        } else {
+            prev_tok = tok_i;
         }
     }
 
@@ -596,11 +625,17 @@ struct llama_zaya_draft * llama_zaya_draft_init(struct llama_context * ctx_tgt) 
     }
 
     auto d = std::make_unique<llama_zaya_draft>();
-    d->model      = &model;
-    d->n_embd     = model.zaya_diff_output->ne[0];
-    d->n_vocab    = model.zaya_diff_output->ne[1];
-    d->block_size = llama_model_zaya_diff_block_size(&model);
-    d->mask_token = llama_model_zaya_diff_mask_token(&model);
+    d->model        = &model;
+    d->n_embd       = model.zaya_diff_output->ne[0];
+    d->n_vocab      = model.zaya_diff_output->ne[1];
+    d->n_vocab_full = model.vocab.n_tokens() > 0 ? (int64_t) model.vocab.n_tokens() : d->n_vocab;
+    d->block_size   = llama_model_zaya_diff_block_size(&model);
+    d->mask_token   = llama_model_zaya_diff_mask_token(&model);
+    if (const char * es = std::getenv("LLAMA_ZAYA_DIFF_SURV_MIN")) {
+        if (es[0] != '\0') {
+            d->surv_min = std::clamp(std::strtof(es, nullptr), 0.0f, 1.0f);
+        }
+    }
 
     // Create a dedicated backend instance on diff_output's device so draft-head compute
     // never invalidates or thrashes ctx_tgt's captured CUDA/HIP graph.
@@ -646,13 +681,51 @@ struct llama_zaya_draft * llama_zaya_draft_init(struct llama_context * ctx_tgt) 
         d->markov_rank = 0;
     }
 
+    // Optional FR-Spec / VocabTrim diff_vocab_map setup
+    if (model.zaya_diff_vocab_map && model.zaya_diff_vocab_map->ne[0] == d->n_vocab &&
+        model.zaya_diff_vocab_map->type == GGML_TYPE_I32) {
+        d->vocab_map.resize((size_t) d->n_vocab);
+        ggml_backend_tensor_get(model.zaya_diff_vocab_map, d->vocab_map.data(), 0, (size_t) d->n_vocab * sizeof(int32_t));
+        d->global_to_local.reserve((size_t) d->n_vocab);
+        std::vector<float> vmap_f32((size_t) d->n_vocab);
+        for (int64_t i = 0; i < d->n_vocab; ++i) {
+            const int32_t gid = std::clamp<int32_t>(d->vocab_map[(size_t) i], 0, (int32_t) d->n_vocab_full - 1);
+            d->vocab_map[(size_t) i] = gid;
+            d->global_to_local.emplace(gid, (int32_t) i);
+            vmap_f32[(size_t) i] = (float) gid;
+        }
+        d->w1_trimmed = (model.zaya_diff_markov_w1 != nullptr && model.zaya_diff_markov_w1->ne[1] == d->n_vocab &&
+                         d->n_vocab < d->n_vocab_full);
+        if (d->w1_trimmed) {
+            auto it_mask = d->global_to_local.find(d->mask_token);
+            d->w1_oov_idx = (it_mask != d->global_to_local.end()) ? it_mask->second : 0;
+        }
+        if (!d->w1_trimmed && d->w2_t != nullptr && model.zaya_diff_markov_w1 != nullptr) {
+            const size_t vctx_size = ggml_tensor_overhead() * 4;
+            ggml_init_params vip{ vctx_size, nullptr, true };
+            d->ctx_vmap = ggml_init(vip);
+            if (d->ctx_vmap) {
+                d->vocab_map_f32 = ggml_new_tensor_2d(d->ctx_vmap, GGML_TYPE_F32, 1, d->n_vocab);
+                ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(d->backend_main);
+                d->buf_vmap = ggml_backend_alloc_ctx_tensors_from_buft(d->ctx_vmap, buft);
+                if (d->buf_vmap) {
+                    ggml_backend_tensor_set(d->vocab_map_f32, vmap_f32.data(), 0, vmap_f32.size() * sizeof(float));
+                } else {
+                    ggml_free(d->ctx_vmap);
+                    d->ctx_vmap = nullptr;
+                    d->vocab_map_f32 = nullptr;
+                }
+            }
+        }
+    }
+
     if (!zaya_draft_ensure_base_buf(d.get(), (int32_t) std::max<uint32_t>(1, d->block_size))) {
         return nullptr;
     }
 
-    LLAMA_LOG_INFO("%s: ZAYA1.5 diffusion draft heads ready (n_embd=%lld, n_vocab=%lld, markov_rank=%lld, block_size=%u, mask_token=%d, backend=%s, direct=%d)\n",
-            __func__, (long long) d->n_embd, (long long) d->n_vocab, (long long) d->markov_rank,
-            d->block_size, d->mask_token, ggml_backend_name(d->backend_main),
+    LLAMA_LOG_INFO("%s: ZAYA1.5 diffusion draft heads ready (n_embd=%lld, n_vocab=%lld/%lld, markov_rank=%lld, block_size=%u, mask_token=%d, surv_min=%.3f, backend=%s, direct=%d)\n",
+            __func__, (long long) d->n_embd, (long long) d->n_vocab, (long long) d->n_vocab_full, (long long) d->markov_rank,
+            d->block_size, d->mask_token, d->surv_min, ggml_backend_name(d->backend_main),
             d->gr_step_argmax.direct_backend ? 1 : 0);
 
     return d.release();
@@ -710,8 +783,24 @@ static int32_t zaya_draft_cpu_rollout(
     if (n_vocab <= 0) {
         return 0;
     }
+    const int64_t w1_vocab   = (draft->model->zaya_diff_markov_w1 != nullptr)
+            ? draft->model->zaya_diff_markov_w1->ne[1] : n_vocab;
+    const bool    has_vmap   = !draft->vocab_map.empty();
     const bool    has_markov = (draft->w2_t != nullptr && draft->model->zaya_diff_markov_w1 != nullptr);
-    const bool    need_probs = (p_min > 0.0f);
+    const float   surv_min   = draft->surv_min;
+    const bool    need_probs = (p_min > 0.0f || surv_min > 0.0f);
+
+    auto to_w1_idx = [&](int32_t global_tok) -> int32_t {
+        if (draft->w1_trimmed && has_vmap) {
+            auto it = draft->global_to_local.find(global_tok);
+            return (it != draft->global_to_local.end()) ? it->second : draft->w1_oov_idx;
+        }
+        return std::clamp<int32_t>(global_tok, 0, (int32_t) w1_vocab - 1);
+    };
+    auto to_global_tok = [&](int32_t local_tok) -> llama_token {
+        const int32_t idx = std::clamp<int32_t>(local_tok, 0, (int32_t) n_vocab - 1);
+        return (llama_token) (has_vmap ? draft->vocab_map[(size_t) idx] : idx);
+    };
 
     const ggml_tensor * w1   = has_markov ? draft->model->zaya_diff_markov_w1 : nullptr;
     const ggml_tensor * w2_t = has_markov ? draft->w2_t : nullptr;
@@ -722,7 +811,7 @@ static int32_t zaya_draft_cpu_rollout(
         const auto * w2_tr = ggml_get_type_traits(w2_t->type);
         const bool w1_ok = w1->data != nullptr && w1->buffer != nullptr &&
                            ggml_backend_buffer_is_host(w1->buffer) &&
-                           w1->ne[0] == mr && w1->ne[1] == n_vocab &&
+                           w1->ne[0] == mr && w1->ne[1] == w1_vocab &&
                            (w1->type == GGML_TYPE_F32 || (w1_tr && w1_tr->to_float));
         const bool w2_ok = w2_t->data != nullptr && w2_t->buffer != nullptr &&
                            ggml_backend_buffer_is_host(w2_t->buffer) &&
@@ -776,7 +865,8 @@ static int32_t zaya_draft_cpu_rollout(
 
     int32_t cached_col = -1;
     int32_t n_out      = 0;
-    int32_t prev       = std::clamp<int32_t>(id_last, 0, (int32_t) n_vocab - 1);
+    int32_t prev       = to_w1_idx(id_last);
+    float   cum_surv   = 1.0f;
 
     for (int32_t i = 0; i < eff_draft; ++i) {
         const int32_t col = std::min(i, n_hidden - 1);
@@ -800,12 +890,14 @@ static int32_t zaya_draft_cpu_rollout(
                     }
                 }
                 const float p_top = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-                if (p_top < p_min) {
+                cum_surv *= p_top;
+                if ((p_min > 0.0f && p_top < p_min) || (surv_min > 0.0f && cum_surv < surv_min)) {
                     break;
                 }
             }
-            out_tokens[n_out++] = (llama_token) best_v;
-            prev = best_v;
+            const llama_token global_tok = to_global_tok(best_v);
+            out_tokens[n_out++] = global_tok;
+            prev = to_w1_idx(global_tok);
             continue;
         }
 
@@ -893,13 +985,15 @@ static int32_t zaya_draft_cpu_rollout(
                 }
             }
             const float p_top = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-            if (p_top < p_min) {
+            cum_surv *= p_top;
+            if ((p_min > 0.0f && p_top < p_min) || (surv_min > 0.0f && cum_surv < surv_min)) {
                 break;
             }
         }
 
-        out_tokens[n_out++] = (llama_token) best_v;
-        prev = best_v;
+        const llama_token global_tok = to_global_tok(best_v);
+        out_tokens[n_out++] = global_tok;
+        prev = to_w1_idx(global_tok);
     }
 
     return n_out;
@@ -921,9 +1015,25 @@ int32_t llama_zaya_draft_step(
     if (n_vocab <= 0) {
         return 0;
     }
+    const int64_t w1_vocab   = (draft->model->zaya_diff_markov_w1 != nullptr)
+            ? draft->model->zaya_diff_markov_w1->ne[1] : n_vocab;
+    const bool    has_vmap   = !draft->vocab_map.empty();
     const bool    has_markov = (draft->w2_t != nullptr && draft->model->zaya_diff_markov_w1 != nullptr);
-    const bool    need_probs = (p_min > 0.0f);
+    const float   surv_min   = draft->surv_min;
+    const bool    need_probs = (p_min > 0.0f || surv_min > 0.0f);
     const int32_t eff_draft  = (!has_markov && n_hidden == 1) ? 1 : n_draft;
+
+    auto to_w1_idx = [&](int32_t global_tok) -> int32_t {
+        if (draft->w1_trimmed && has_vmap) {
+            auto it = draft->global_to_local.find(global_tok);
+            return (it != draft->global_to_local.end()) ? it->second : draft->w1_oov_idx;
+        }
+        return std::clamp<int32_t>(global_tok, 0, (int32_t) w1_vocab - 1);
+    };
+    auto to_global_tok = [&](int32_t local_tok) -> llama_token {
+        const int32_t idx = std::clamp<int32_t>(local_tok, 0, (int32_t) n_vocab - 1);
+        return (llama_token) (has_vmap ? draft->vocab_map[(size_t) idx] : idx);
+    };
 
     // On CPU, scanning the full 262K-row w2_t (71 MB) and full-vocab softmax on every draft token
     // costs >1 GB of DRAM bandwidth per step. Evaluate Markov bias + softmax over the top-K base
@@ -940,7 +1050,7 @@ int32_t llama_zaya_draft_step(
         }
     }
 
-    // Single-shot GPU fast path (for both p_min <= 0 argmax-only AND p_min > 0 fused argmax + top-1 prob):
+    // Single-shot GPU fast path (for both p_min <= 0 argmax-only AND p_min/surv_min > 0 fused argmax + top-1 prob):
     // runs diff_output @ hidden + all eff_draft Markov steps in ONE persistent GPU graph on our
     // dedicated backend_main with zero inter-step host syncs, zero base_buf copy, zero 262K logit D2H copy.
     {
@@ -956,7 +1066,7 @@ int32_t llama_zaya_draft_step(
             if (alloc_ok) {
                 ggml_backend_tensor_set(gf.h_in, hidden, 0, (size_t) n_embd * (size_t) n_hidden * sizeof(float));
                 if (gf.tok_in) {
-                    const int32_t prev0 = std::clamp<int32_t>(id_last, 0, (int32_t) n_vocab - 1);
+                    const int32_t prev0 = to_w1_idx(id_last);
                     ggml_backend_tensor_set(gf.tok_in, &prev0, 0, sizeof(int32_t));
                 }
 
@@ -974,18 +1084,20 @@ int32_t llama_zaya_draft_step(
                     }
 
                     int32_t n_out = 0;
+                    float cum_surv = 1.0f;
                     for (int32_t i = 0; i < eff_draft; ++i) {
-                        if (with_prob_graph && i > 0 && !raw_probs.empty() && raw_probs[(size_t) (i - 1)] < p_min) {
-                            break;
+                        if (with_prob_graph && i > 0 && !raw_probs.empty()) {
+                            const float p_step = raw_probs[(size_t) (i - 1)];
+                            cum_surv *= p_step;
+                            if ((p_min > 0.0f && p_step < p_min) || (surv_min > 0.0f && cum_surv < surv_min)) {
+                                break;
+                            }
                         }
-                        out_tokens[n_out++] = (llama_token) std::clamp<int32_t>(raw_out[(size_t) i], 0, (int32_t) n_vocab - 1);
+                        out_tokens[n_out++] = to_global_tok(raw_out[(size_t) i]);
                     }
                     return n_out;
                 }
             }
-        }
-        if (!need_probs) {
-            return 0;
         }
     }
 
@@ -1019,8 +1131,9 @@ int32_t llama_zaya_draft_step(
     //    logits_i = base[:, min(i, n_hidden - 1)] + w2_T @ w1[prev]
     //    All argmax and optional top-1 softmax probability run 100% on GPU (4 or 8 bytes D2H).
 
-    int32_t n_out = 0;
-    int32_t prev  = std::clamp<int32_t>(id_last, 0, (int32_t) n_vocab - 1);
+    int32_t n_out    = 0;
+    int32_t prev     = to_w1_idx(id_last);
+    float   cum_surv = 1.0f;
 
     for (int32_t i = 0; i < n_draft; ++i) {
         const int32_t col = std::min(i, n_hidden - 1);
@@ -1050,14 +1163,15 @@ int32_t llama_zaya_draft_step(
         if (check_prob && gs.p_top) {
             float p_top = 0.0f;
             ggml_backend_tensor_get(gs.p_top, &p_top, 0, sizeof(float));
-            if (p_top < p_min) {
+            cum_surv *= p_top;
+            if ((p_min > 0.0f && p_top < p_min) || (surv_min > 0.0f && cum_surv < surv_min)) {
                 break;
             }
         }
 
-        next_tok = std::clamp<int32_t>(next_tok, 0, (int32_t) n_vocab - 1);
-        out_tokens[n_out++] = (llama_token) next_tok;
-        prev = next_tok;
+        const llama_token global_tok = to_global_tok(next_tok);
+        out_tokens[n_out++] = global_tok;
+        prev = to_w1_idx(global_tok);
 
         // Without Markov conditioning and with a single hidden vector, further steps would repeat identically
         if (!has_markov && n_hidden == 1) {

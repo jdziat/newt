@@ -937,6 +937,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_ZAYA_DIFF_OUTPUT,                       "diff_output" },
     { LLM_TENSOR_ZAYA_DIFF_MARKOV_W1,                    "diff_markov_w1" },
     { LLM_TENSOR_ZAYA_DIFF_MARKOV_W2,                    "diff_markov_w2" },
+    { LLM_TENSOR_ZAYA_DIFF_VOCAB_MAP,                    "diff_vocab_map" },
 };
 
 static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
@@ -3143,6 +3144,7 @@ static std::set<llm_tensor> llm_get_tensor_names(llm_arch arch) {
                 LLM_TENSOR_ZAYA_DIFF_OUTPUT,
                 LLM_TENSOR_ZAYA_DIFF_MARKOV_W1,
                 LLM_TENSOR_ZAYA_DIFF_MARKOV_W2,
+                LLM_TENSOR_ZAYA_DIFF_VOCAB_MAP,
             };
         case LLM_ARCH_INKLING2_LOOP:
             return {
@@ -3560,6 +3562,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_ZAYA_DIFF_OUTPUT,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ZAYA_DIFF_MARKOV_W1,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     {LLM_TENSOR_ZAYA_DIFF_MARKOV_W2,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ZAYA_DIFF_VOCAB_MAP,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
 };
 
 LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}

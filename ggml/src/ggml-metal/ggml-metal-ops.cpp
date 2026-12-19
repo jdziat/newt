@@ -9115,7 +9115,7 @@ int ggml_metal_op_flute_lut(ggml_metal_op_t ctx, int idx) {
     const bool skinny_flute = ggml_metal_skinny_nax_enabled();
     const bool use_flute_id_nax =
         ggml_metal_library_has_tensor(lib) && is_id &&
-        (bits == 2 || bits == 4) &&
+        (bits == 2 || bits == 4 || bits == 6 || bits == 8) &&
         ((n_tok >= 16) || (skinny_flute && n_tok >= 12 && n_pairs >= n_expert)) &&
         (d_in % 32 == 0) && (group_size % 32 == 0) &&
         ((bid_x.offs & 15u) == 0u) && ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);

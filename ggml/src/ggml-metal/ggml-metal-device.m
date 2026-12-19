@@ -1604,20 +1604,21 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             int32_t params[3] = { 0, 0, 0 };
             memcpy(params, op->op_params, sizeof(params));
             const int32_t bits = params[0], group_size = params[1], rank = params[2];
-            const int64_t vpb = (bits == 2) ? 4 : ((bits == 4) ? 2 : 0);
+            const bool bits_ok = (bits == 2 || bits == 4 || bits == 6 || bits == 8);
+            const int64_t lut_elems = (bits == 2) ? (256 * 4) : (bits == 4) ? (256 * 2) : (bits == 6) ? 64 : 256;
             const struct ggml_tensor * packed  = op->src[0];
             const struct ggml_tensor * scales  = op->src[1];
             const struct ggml_tensor * vec_lut = op->src[2];
             const struct ggml_tensor * x       = op->src[3];
             const struct ggml_tensor * l1      = op->src[4];
             const struct ggml_tensor * l2      = op->src[5];
-            if (!(packed && scales && vec_lut && x && vpb > 0 && group_size > 0 && (group_size % 4) == 0 && rank >= 0 &&
+            if (!(packed && scales && vec_lut && x && bits_ok && group_size > 0 && (group_size % 4) == 0 && rank >= 0 &&
                   op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) && op->ne[0] > 0 && op->ne[2] == 1 && op->ne[3] == 1 &&
                   x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[0] > 0 && (x->ne[0] % group_size) == 0 &&
                   x->ne[1] == op->ne[1] && x->ne[2] == 1 && x->ne[3] == 1 &&
-                  packed->type == GGML_TYPE_I8 && packed->ne[0] == x->ne[0] / vpb && packed->ne[1] == op->ne[0] &&
+                  packed->type == GGML_TYPE_I8 && packed->ne[0] == (x->ne[0] * bits) / 8 && packed->ne[1] == op->ne[0] &&
                   scales->type == GGML_TYPE_F16 && scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] &&
-                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vpb &&
+                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems &&
                   ggml_is_contiguous_rows(packed) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous(vec_lut))) {
                 return false;
             }
@@ -1632,7 +1633,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             int32_t params[3] = { 0, 0, 0 };
             memcpy(params, op->op_params, sizeof(params));
             const int32_t bits = params[0], group_size = params[1], rank = params[2];
-            const int64_t vpb = (bits == 2) ? 4 : ((bits == 4) ? 2 : 0);
+            const bool bits_ok = (bits == 2 || bits == 4 || bits == 6 || bits == 8);
+            const int64_t lut_elems = (bits == 2) ? (256 * 4) : (bits == 4) ? (256 * 2) : (bits == 6) ? 64 : 256;
             const struct ggml_tensor * packed  = op->src[0];
             const struct ggml_tensor * scales  = op->src[1];
             const struct ggml_tensor * vec_lut = op->src[2];
@@ -1640,14 +1642,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             const struct ggml_tensor * ids     = op->src[4];
             const struct ggml_tensor * l1      = op->src[5];
             const struct ggml_tensor * l2      = op->src[6];
-            if (!(packed && scales && vec_lut && x && ids && vpb > 0 && group_size > 0 && (group_size % 4) == 0 && rank >= 0 &&
+            if (!(packed && scales && vec_lut && x && ids && bits_ok && group_size > 0 && (group_size % 4) == 0 && rank >= 0 &&
                   op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) && op->ne[0] > 0 && op->ne[3] == 1 &&
                   x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[0] > 0 && (x->ne[0] % group_size) == 0 &&
                   x->ne[1] > 0 && x->ne[2] == op->ne[2] && x->ne[3] == 1 &&
                   ids->type == GGML_TYPE_I32 && ids->ne[0] == op->ne[1] && ids->ne[1] == op->ne[2] && ids->ne[0] % x->ne[1] == 0 &&
-                  packed->type == GGML_TYPE_I8 && packed->ne[0] == x->ne[0] / vpb && packed->ne[1] == op->ne[0] && packed->ne[2] > 0 &&
+                  packed->type == GGML_TYPE_I8 && packed->ne[0] == (x->ne[0] * bits) / 8 && packed->ne[1] == op->ne[0] && packed->ne[2] > 0 &&
                   scales->type == GGML_TYPE_F16 && scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] && scales->ne[2] == packed->ne[2] &&
-                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vpb &&
+                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems &&
                   ggml_is_contiguous_rows(packed) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous(vec_lut))) {
                 return false;
             }
@@ -1668,7 +1670,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             const struct ggml_tensor * codebook    = op->src[3];
             const struct ggml_tensor * x           = op->src[4];
             if (!(packed_bits && scales && init_states && codebook && x &&
-                  d_in > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0)) {
+                  d_in > 0 && R >= 1 && R <= 8 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0)) {
                 return false;
             }
             return op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) && op->ne[0] > 0 && op->ne[2] == 1 && op->ne[3] == 1 &&
@@ -1691,7 +1693,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             const struct ggml_tensor * x           = op->src[4];
             const struct ggml_tensor * ids         = op->src[5];
             if (!(packed_bits && scales && init_states && codebook && x && ids &&
-                  d_in > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0)) {
+                  d_in > 0 && R >= 1 && R <= 8 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0)) {
                 return false;
             }
             return op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) && op->ne[0] > 0 && op->ne[3] == 1 &&

@@ -664,8 +664,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             const ggml_tensor * x       = op->src[3];
             const ggml_tensor * l1      = op->src[4];
             const ggml_tensor * l2      = op->src[5];
-            const int64_t vals_per_byte = (bits == 2) ? 4 : ((bits == 4) ? 2 : 0);
-            if (!(packed && scales && vec_lut && x && vals_per_byte > 0 &&
+            const int64_t lut_elems = (bits == 2) ? (256 * 4) : (bits == 4) ? (256 * 2) : (bits == 6) ? 64 : (bits == 8) ? 256 : 0;
+            if (!(packed && scales && vec_lut && x && lut_elems > 0 &&
                   group_size > 0 && (group_size % 4) == 0 && rank >= 0 &&
                   op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
                   op->ne[0] > 0 && op->ne[2] == 1 && op->ne[3] == 1 &&
@@ -673,10 +673,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                   x->ne[0] > 0 && (x->ne[0] % group_size) == 0 &&
                   x->ne[1] == op->ne[1] && x->ne[2] == 1 && x->ne[3] == 1 &&
                   packed->type == GGML_TYPE_I8 &&
-                  packed->ne[0] == x->ne[0] / vals_per_byte && packed->ne[1] == op->ne[0] && packed->ne[2] == 1 && packed->ne[3] == 1 &&
+                  packed->ne[0] == (x->ne[0] * bits) / 8 && packed->ne[1] == op->ne[0] && packed->ne[2] == 1 && packed->ne[3] == 1 &&
                   scales->type == GGML_TYPE_F16 &&
                   scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] && scales->ne[2] == 1 && scales->ne[3] == 1 &&
-                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte &&
+                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems &&
                   vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1 &&
                   ggml_is_contiguous_rows(packed) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous(vec_lut))) {
                 return false;
@@ -701,8 +701,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             const ggml_tensor * ids     = op->src[4];
             const ggml_tensor * l1      = op->src[5];
             const ggml_tensor * l2      = op->src[6];
-            const int64_t vals_per_byte = (bits == 2) ? 4 : ((bits == 4) ? 2 : 0);
-            if (!(packed && scales && vec_lut && x && ids && vals_per_byte > 0 &&
+            const int64_t lut_elems = (bits == 2) ? (256 * 4) : (bits == 4) ? (256 * 2) : (bits == 6) ? 64 : (bits == 8) ? 256 : 0;
+            if (!(packed && scales && vec_lut && x && ids && lut_elems > 0 &&
                   group_size > 0 && (group_size % 4) == 0 && rank >= 0 &&
                   op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
                   op->ne[0] > 0 && op->ne[3] == 1 &&
@@ -712,10 +712,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                   ids->type == GGML_TYPE_I32 && ids->ne[0] == op->ne[1] && ids->ne[1] == op->ne[2] &&
                   ids->ne[2] == 1 && ids->ne[3] == 1 && ids->ne[0] % x->ne[1] == 0 &&
                   packed->type == GGML_TYPE_I8 &&
-                  packed->ne[0] == x->ne[0] / vals_per_byte && packed->ne[1] == op->ne[0] && packed->ne[2] > 0 && packed->ne[3] == 1 &&
+                  packed->ne[0] == (x->ne[0] * bits) / 8 && packed->ne[1] == op->ne[0] && packed->ne[2] > 0 && packed->ne[3] == 1 &&
                   scales->type == GGML_TYPE_F16 &&
                   scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] && scales->ne[2] == packed->ne[2] && scales->ne[3] == 1 &&
-                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte &&
+                  vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems &&
                   vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1 &&
                   ggml_is_contiguous_rows(packed) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous(vec_lut))) {
                 return false;
@@ -739,7 +739,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             const ggml_tensor * codebook    = op->src[3];
             const ggml_tensor * x           = op->src[4];
             if (!(packed_bits && scales && init_states && codebook && x &&
-                  d_in > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 &&
+                  d_in > 0 && R >= 1 && R <= 8 && L >= R && L <= 12 &&
                   group_size > 0 && (d_in % group_size) == 0)) {
                 return false;
             }
@@ -766,7 +766,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             const ggml_tensor * x           = op->src[4];
             const ggml_tensor * ids         = op->src[5];
             if (!(packed_bits && scales && init_states && codebook && x && ids &&
-                  d_in > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 &&
+                  d_in > 0 && R >= 1 && R <= 8 && L >= R && L <= 12 &&
                   group_size > 0 && (d_in % group_size) == 0)) {
                 return false;
             }

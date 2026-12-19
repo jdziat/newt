@@ -620,7 +620,7 @@ struct llama_model {
         f(tok_embd); f(type_embd); f(pos_embd); f(tok_norm); f(tok_norm_b); f(output_norm); f(output_norm_b); f(output); f(output_b);
         f(output_norm_enc); f(cls); f(cls_b); f(cls_out); f(cls_out_b);
         f(q4x_hc_head_norm); f(q4x_hc_head_down); f(q4x_hc_head_up);   // qwen4exp's final hyper-connection mixer (null elsewhere)
-        f(zaya_in_scale); f(zaya_in_bias); f(zaya_diff_output); f(zaya_diff_markov_w1); f(zaya_diff_markov_w2);
+        f(zaya_in_scale); f(zaya_in_bias); f(zaya_diff_output); f(zaya_diff_markov_w1); f(zaya_diff_markov_w2); f(zaya_diff_vocab_map);
         f(inkling_final_res_q); f(inkling_loop_msg_q);                  // inkling2_loop global residual & loop-message queries
         for (auto & layer : layers) {
             auto * ptrs = reinterpret_cast<struct ggml_tensor **>(&layer);
@@ -694,6 +694,7 @@ struct llama_model {
     struct ggml_tensor * zaya_diff_output    = nullptr;
     struct ggml_tensor * zaya_diff_markov_w1 = nullptr;
     struct ggml_tensor * zaya_diff_markov_w2 = nullptr;
+    struct ggml_tensor * zaya_diff_vocab_map = nullptr;
 
     // inkling2_loop global block-attention-residual final query & loop message queries
     struct ggml_tensor * inkling_final_res_q = nullptr;
