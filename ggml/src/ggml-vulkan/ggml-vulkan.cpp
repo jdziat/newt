@@ -12607,24 +12607,25 @@ static void ggml_vk_flute_lut_mul_mat(ggml_backend_vk_context * ctx, vk_context&
     auto mf = [&](const ggml_tensor * t) { return (uint32_t) (get_misalign_bytes(ctx, t) / sizeof(float)); };
     auto mi = [&](const ggml_tensor * t) { return (uint32_t) (get_misalign_bytes(ctx, t) / sizeof(int32_t)); };
 
-    const bool is_4bit   = (bits == 4u);
+    const uint32_t bits_mode = (bits == 2u) ? 0u : (bits == 4u) ? 1u : (bits == 6u) ? 2u : 3u;
     const bool has_svdq  = (rank > 0u && l1 != nullptr && l2 != nullptr);
     const bool has_bias  = bias != nullptr;
     const bool bias_f16  = has_bias && bias->type == GGML_TYPE_F16;
     const bool has_csr   = csr != nullptr && csr->src[1]->ne[0] > 0;
     const bool csr_f16   = has_csr && csr->src[2]->type == GGML_TYPE_F16;
-    const uint32_t vpw   = is_4bit ? 8u : 16u;
+    const uint32_t vpw   = (bits == 2u) ? 16u : (bits == 4u) ? 8u : (bits == 6u) ? 16u : 4u;
     const bool fast_word = (d_in % vpw) == 0u && (group_size % vpw) == 0u &&
                            (mb(packed) & 3u) == 0u &&
                            ((uint32_t) packed->nb[1] & 3u) == 0u &&
                            (!is_id || ((uint32_t) packed->nb[2] & 3u) == 0u);
-    const uint32_t flags = (is_4bit   ? (1u << 0) : 0u) |
-                           (is_id     ? (1u << 1) : 0u) |
-                           (has_bias  ? (1u << 2) : 0u) |
-                           (has_csr   ? (1u << 3) : 0u) |
-                           (csr_f16   ? (1u << 4) : 0u) |
-                           (bias_f16  ? (1u << 5) : 0u) |
-                           (fast_word ? (1u << 6) : 0u);
+    const uint32_t flags = ((bits_mode & 1u) << 0) |
+                           (is_id            ? (1u << 1) : 0u) |
+                           (has_bias         ? (1u << 2) : 0u) |
+                           (has_csr          ? (1u << 3) : 0u) |
+                           (csr_f16          ? (1u << 4) : 0u) |
+                           (bias_f16         ? (1u << 5) : 0u) |
+                           (fast_word        ? (1u << 6) : 0u) |
+                           (((bits_mode >> 1) & 1u) << 7);
 
     const uint32_t max_y    = std::min<uint32_t>(65535u, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     const uint32_t n_chunks = CEIL_DIV(n_pairs, max_y);
@@ -20435,7 +20436,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 int32_t op_p[4] = { 0, 0, 0, 0 };
                 memcpy(op_p, op->op_params, sizeof(op_p));
                 const int32_t d_in = op_p[0], L = op_p[1], R = op_p[2], gs = op_p[3];
-                if (d_in <= 0 || L < R || L > 12 || R < 1 || R > 4 || gs <= 0 || (d_in % gs) != 0) {
+                if (d_in <= 0 || L < R || L > 12 || R < 1 || R > 8 || gs <= 0 || (d_in % gs) != 0) {
                     return false;
                 }
                 const uint64_t off_align = device->properties.limits.minStorageBufferOffsetAlignment;
@@ -20487,8 +20488,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 int32_t op_p[3] = { 0, 0, 0 };
                 memcpy(op_p, op->op_params, sizeof(op_p));
                 const int32_t bits = op_p[0], gs = op_p[1], rank = op_p[2];
-                const int64_t vpb = (bits == 2) ? 4 : ((bits == 4) ? 2 : 0);
-                if (vpb == 0 || gs <= 0 || (gs % 4) != 0 || rank < 0 || rank > 65535) {
+                const bool bits_ok = (bits == 2 || bits == 4 || bits == 6 || bits == 8);
+                const int64_t lut_elems = (bits == 2) ? (256 * 4) : (bits == 4) ? (256 * 2) : (bits == 6) ? 64 : 256;
+                if (!bits_ok || gs <= 0 || (gs % 4) != 0 || rank < 0 || rank > 65535) {
                     return false;
                 }
                 if (rank > 0 && !device->pipeline_svdquant_l2_f32) {
@@ -20501,9 +20503,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || op->ne[0] <= 0 || op->ne[3] != 1 || (!is_id && op->ne[2] != 1) ||
                     x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 ||
                     x->ne[0] <= 0 || (x->ne[0] % gs) != 0 || x->ne[3] != 1 ||
-                    packed->type != GGML_TYPE_I8 || packed->ne[0] != x->ne[0] / vpb || packed->ne[1] != op->ne[0] || packed->ne[3] != 1 ||
+                    packed->type != GGML_TYPE_I8 || packed->ne[0] != (x->ne[0] * bits) / 8 || packed->ne[1] != op->ne[0] || packed->ne[3] != 1 ||
                     scales->type != GGML_TYPE_F16 || scales->ne[0] != x->ne[0] / gs || scales->ne[1] != op->ne[0] || scales->ne[3] != 1 ||
-                    vec_lut->type != GGML_TYPE_F32 || vec_lut->ne[0] != 256 * vpb || vec_lut->ne[1] != 1 || vec_lut->ne[2] != 1 || vec_lut->ne[3] != 1 ||
+                    vec_lut->type != GGML_TYPE_F32 || vec_lut->ne[0] != lut_elems || vec_lut->ne[1] != 1 || vec_lut->ne[2] != 1 || vec_lut->ne[3] != 1 ||
                     !ggml_is_contiguous_rows(packed) || !ggml_is_contiguous_rows(scales) || !ggml_is_contiguous(vec_lut) ||
                     scales->nb[1] % sizeof(ggml_fp16_t) != 0 ||
                     !mis_ok(scales, 2) || !mis_ok(vec_lut, 4) || !mis_ok(x, 4) || !mis_ok(op, 4) ||

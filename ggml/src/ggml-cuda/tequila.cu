@@ -1919,7 +1919,8 @@ static __global__ void k_zaya_router_mlp_topk1_f32(
         const float * __restrict__ bal_bias,
         float       * __restrict__ out_weights,
         int32_t     * __restrict__ out_safe_idx,
-        const int64_t              n_out) {
+        const int64_t              n_out,
+        const int32_t              skip_idx_val) {
     constexpr int N_WARPS  = BLOCK_THREADS / WARP_SIZE;
     constexpr int SUB_WARP = 8;
     constexpr int N_SUB    = BLOCK_THREADS / SUB_WARP;
@@ -2013,7 +2014,7 @@ static __global__ void k_zaya_router_mlp_topk1_f32(
             const int32_t n_exp   = (int32_t) n_out - 1;
             const bool    is_skip = (best_i >= n_exp);
             out_weights[tok]      = is_skip ? 0.0f : win_prob;
-            out_safe_idx[tok]     = is_skip ? (n_exp - 1) : (int32_t) best_i;
+            out_safe_idx[tok]     = is_skip ? skip_idx_val : (int32_t) best_i;
         }
     }
 }
@@ -2030,34 +2031,36 @@ void ggml_cuda_op_zaya_router_mlp_topk1(
         const ggml_tensor         * out_w,
         const ggml_tensor         * bal_bias,
         ggml_tensor               * out_weights,
-        ggml_tensor               * out_safe_idx) {
+        ggml_tensor               * out_safe_idx,
+        bool                        skip_sentinel_neg1) {
     const int64_t d     = x->ne[0];
     const int64_t n_tok = x->ne[1];
     const int64_t n_out = out_w->ne[1];
     if (n_tok <= 0 || n_out <= 1 || n_out > WARP_SIZE) {
         return;
     }
+    const int32_t skip_idx_val = skip_sentinel_neg1 ? -1 : ((int32_t) n_out - 2);
     if (d == 256) {
         k_zaya_router_mlp_topk1_f32<256, 512><<<(unsigned) n_tok, 512, 0, ctx.stream()>>>(
             (const float *) x->data, (const float *) norm_w->data, eps,
             (const float *) fc1->data, (const float *) fc1_b->data,
             (const float *) fc2->data, (const float *) fc2_b->data,
             (const float *) out_w->data, (const float *) bal_bias->data,
-            (float *) out_weights->data, (int32_t *) out_safe_idx->data, n_out);
+            (float *) out_weights->data, (int32_t *) out_safe_idx->data, n_out, skip_idx_val);
     } else if (d == 128) {
         k_zaya_router_mlp_topk1_f32<128, 256><<<(unsigned) n_tok, 256, 0, ctx.stream()>>>(
             (const float *) x->data, (const float *) norm_w->data, eps,
             (const float *) fc1->data, (const float *) fc1_b->data,
             (const float *) fc2->data, (const float *) fc2_b->data,
             (const float *) out_w->data, (const float *) bal_bias->data,
-            (float *) out_weights->data, (int32_t *) out_safe_idx->data, n_out);
+            (float *) out_weights->data, (int32_t *) out_safe_idx->data, n_out, skip_idx_val);
     } else if (d == 512) {
         k_zaya_router_mlp_topk1_f32<512, 512><<<(unsigned) n_tok, 512, 0, ctx.stream()>>>(
             (const float *) x->data, (const float *) norm_w->data, eps,
             (const float *) fc1->data, (const float *) fc1_b->data,
             (const float *) fc2->data, (const float *) fc2_b->data,
             (const float *) out_w->data, (const float *) bal_bias->data,
-            (float *) out_weights->data, (int32_t *) out_safe_idx->data, n_out);
+            (float *) out_weights->data, (int32_t *) out_safe_idx->data, n_out, skip_idx_val);
     }
     CUDA_CHECK(cudaGetLastError());
 }

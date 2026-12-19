@@ -440,6 +440,182 @@ static __global__ void nqf_flute_4bit_gemm_kernel(
     }
 }
 
+template <int BN>
+static __global__ void nqf_flute_6bit_gemm_kernel(
+        const float *    __restrict__ X,
+        const uint8_t *  __restrict__ W_packed,
+        const uint16_t * __restrict__ W_scales_f16,
+        const float *    __restrict__ vec_lut,
+        const float *    __restrict__ Z,
+        const uint16_t * __restrict__ L1_f16,
+        float *          __restrict__ Y,
+        int                           M,
+        int                           N,
+        int                           K,
+        int                           group_size,
+        int                           rank) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    __shared__ float s_lut[64]; // 256 B scalar LUT in SRAM
+
+    for (int i = (int) threadIdx.x; i < 64; i += (int) blockDim.x) {
+        s_lut[i] = vec_lut[i];
+    }
+    __syncthreads();
+
+    const int  warp_id = (int) threadIdx.x / WARP_SIZE;
+    const int  lane    = (int) threadIdx.x & (WARP_SIZE - 1);
+    const int  m       = (int) blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    const int  n_base  = (int) blockIdx.y * BN;
+    const bool valid_m = (m < M);
+
+    float acc[BN];
+#pragma unroll
+    for (int bi = 0; bi < BN; ++bi) {
+        acc[bi] = 0.0f;
+    }
+
+    if (valid_m) {
+        const int k_quads   = K >> 2;
+        const int grp_quads = group_size >> 2;
+        const int k_bytes   = k_quads * 3;
+        const int n_groups  = K / group_size;
+
+        const float4 *  X4    = reinterpret_cast<const float4 *>(X);
+        const uint8_t * w_row = W_packed + (int64_t) m * (int64_t) k_bytes;
+        const half *    s_row = reinterpret_cast<const half *>(W_scales_f16) + (int64_t) m * (int64_t) n_groups;
+
+        for (int q = lane; q < k_quads; q += WARP_SIZE) {
+            const float    sc = __half2float(s_row[q / grp_quads]);
+            const int      b0 = q * 3;
+            const uint32_t u  = (uint32_t) w_row[b0] | ((uint32_t) w_row[b0 + 1] << 8) | ((uint32_t) w_row[b0 + 2] << 16);
+            const float    w0 = s_lut[ u        & 63u];
+            const float    w1 = s_lut[(u >>  6) & 63u];
+            const float    w2 = s_lut[(u >> 12) & 63u];
+            const float    w3 = s_lut[(u >> 18) & 63u];
+
+#pragma unroll
+            for (int bi = 0; bi < BN; ++bi) {
+                const int n = n_base + bi;
+                if (n < N) {
+                    const float4 xv = X4[(int64_t) n * (int64_t) k_quads + q];
+                    const float  d4 = fmaf(xv.x, w0, fmaf(xv.y, w1, fmaf(xv.z, w2, xv.w * w3)));
+                    acc[bi] = fmaf(sc, d4, acc[bi]);
+                }
+            }
+        }
+
+        if (Z != nullptr && L1_f16 != nullptr && rank > 0) {
+            const half * l1_row = reinterpret_cast<const half *>(L1_f16) + (int64_t) m * (int64_t) rank;
+            for (int r = lane; r < rank; r += WARP_SIZE) {
+                const float l1v = __half2float(l1_row[r]);
+#pragma unroll
+                for (int bi = 0; bi < BN; ++bi) {
+                    const int n = n_base + bi;
+                    if (n < N) {
+                        acc[bi] = fmaf(Z[(int64_t) n * (int64_t) rank + r], l1v, acc[bi]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int bi = 0; bi < BN; ++bi) {
+        const float sum = warp_reduce_sum<WARP_SIZE>(acc[bi]);
+        const int   n   = n_base + bi;
+        if (valid_m && lane == 0 && n < N) {
+            Y[(int64_t) n * (int64_t) M + m] = sum;
+        }
+    }
+}
+
+template <int BN>
+static __global__ void nqf_flute_8bit_gemm_kernel(
+        const float *    __restrict__ X,
+        const uint8_t *  __restrict__ W_packed,
+        const uint16_t * __restrict__ W_scales_f16,
+        const float *    __restrict__ vec_lut,
+        const float *    __restrict__ Z,
+        const uint16_t * __restrict__ L1_f16,
+        float *          __restrict__ Y,
+        int                           M,
+        int                           N,
+        int                           K,
+        int                           group_size,
+        int                           rank) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    __shared__ float s_lut[256]; // 1 KB scalar LUT in SRAM
+
+    for (int i = (int) threadIdx.x; i < 256; i += (int) blockDim.x) {
+        s_lut[i] = vec_lut[i];
+    }
+    __syncthreads();
+
+    const int  warp_id = (int) threadIdx.x / WARP_SIZE;
+    const int  lane    = (int) threadIdx.x & (WARP_SIZE - 1);
+    const int  m       = (int) blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    const int  n_base  = (int) blockIdx.y * BN;
+    const bool valid_m = (m < M);
+
+    float acc[BN];
+#pragma unroll
+    for (int bi = 0; bi < BN; ++bi) {
+        acc[bi] = 0.0f;
+    }
+
+    if (valid_m) {
+        const int k_quads   = K >> 2;
+        const int grp_quads = group_size >> 2;
+        const int n_groups  = K / group_size;
+
+        const float4 *  X4    = reinterpret_cast<const float4 *>(X);
+        const uint8_t * w_row = W_packed + (int64_t) m * (int64_t) K;
+        const half *    s_row = reinterpret_cast<const half *>(W_scales_f16) + (int64_t) m * (int64_t) n_groups;
+
+        for (int q = lane; q < k_quads; q += WARP_SIZE) {
+            const float   sc = __half2float(s_row[q / grp_quads]);
+            const int     b0 = q << 2;
+            const float   w0 = s_lut[w_row[b0 + 0]];
+            const float   w1 = s_lut[w_row[b0 + 1]];
+            const float   w2 = s_lut[w_row[b0 + 2]];
+            const float   w3 = s_lut[w_row[b0 + 3]];
+
+#pragma unroll
+            for (int bi = 0; bi < BN; ++bi) {
+                const int n = n_base + bi;
+                if (n < N) {
+                    const float4 xv = X4[(int64_t) n * (int64_t) k_quads + q];
+                    const float  d4 = fmaf(xv.x, w0, fmaf(xv.y, w1, fmaf(xv.z, w2, xv.w * w3)));
+                    acc[bi] = fmaf(sc, d4, acc[bi]);
+                }
+            }
+        }
+
+        if (Z != nullptr && L1_f16 != nullptr && rank > 0) {
+            const half * l1_row = reinterpret_cast<const half *>(L1_f16) + (int64_t) m * (int64_t) rank;
+            for (int r = lane; r < rank; r += WARP_SIZE) {
+                const float l1v = __half2float(l1_row[r]);
+#pragma unroll
+                for (int bi = 0; bi < BN; ++bi) {
+                    const int n = n_base + bi;
+                    if (n < N) {
+                        acc[bi] = fmaf(Z[(int64_t) n * (int64_t) rank + r], l1v, acc[bi]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int bi = 0; bi < BN; ++bi) {
+        const float sum = warp_reduce_sum<WARP_SIZE>(acc[bi]);
+        const int   n   = n_base + bi;
+        if (valid_m && lane == 0 && n < N) {
+            Y[(int64_t) n * (int64_t) M + m] = sum;
+        }
+    }
+}
+
 // ============================================================================
 // Kernel 2: NestQuant 8D Gosset E8 Packed Lattice GEMV/GEMM
 //   - q == 2 (1.0 bpw): 256-entry [256, 8] E8/2E8 coset table in __shared__ SRAM
@@ -1090,6 +1266,79 @@ static __global__ void nqf_e8_id_kernel(
     }
 }
 
+constexpr __host__ __device__ int nqf_flute_lut_floats(int bits) {
+    return (bits == 2) ? 1024 : (bits == 4) ? 512 : (bits == 6) ? 64 : (bits == 8) ? 256 : 0;
+}
+
+constexpr __host__ __device__ int nqf_flute_chunk_vals(int bits) {
+    return (bits == 2) ? 16 : (bits == 4) ? 8 : (bits == 6) ? 16 : (bits == 8) ? 4 : 0;
+}
+
+template <int BITS>
+static __device__ __forceinline__ float nqf_flute_dot_chunk(
+        const uint32_t * __restrict__ p_u32,
+        const float    * __restrict__ s_lut_f,
+        const float4   * __restrict__ x4,
+        int64_t                       c_idx) {
+    if constexpr (BITS == 2) {
+        const uint32_t word   = p_u32[c_idx];
+        const float4 * s_lut4 = (const float4 *) s_lut_f;
+        const float4   xv0    = x4[c_idx * 4 + 0];
+        const float4   xv1    = x4[c_idx * 4 + 1];
+        const float4   xv2    = x4[c_idx * 4 + 2];
+        const float4   xv3    = x4[c_idx * 4 + 3];
+        const float4   a0     = s_lut4[ word        & 0xFFu];
+        const float4   a1     = s_lut4[(word >>  8) & 0xFFu];
+        const float4   a2     = s_lut4[(word >> 16) & 0xFFu];
+        const float4   a3     = s_lut4[(word >> 24) & 0xFFu];
+        return fmaf(xv0.x, a0.x, fmaf(xv0.y, a0.y, fmaf(xv0.z, a0.z, xv0.w * a0.w))) +
+               fmaf(xv1.x, a1.x, fmaf(xv1.y, a1.y, fmaf(xv1.z, a1.z, xv1.w * a1.w))) +
+               fmaf(xv2.x, a2.x, fmaf(xv2.y, a2.y, fmaf(xv2.z, a2.z, xv2.w * a2.w))) +
+               fmaf(xv3.x, a3.x, fmaf(xv3.y, a3.y, fmaf(xv3.z, a3.z, xv3.w * a3.w)));
+    } else if constexpr (BITS == 4) {
+        const uint32_t word   = p_u32[c_idx];
+        const float2 * s_lut2 = (const float2 *) s_lut_f;
+        const float4   xv0    = x4[c_idx * 2 + 0];
+        const float4   xv1    = x4[c_idx * 2 + 1];
+        const float2   a0     = s_lut2[ word        & 0xFFu];
+        const float2   a1     = s_lut2[(word >>  8) & 0xFFu];
+        const float2   a2     = s_lut2[(word >> 16) & 0xFFu];
+        const float2   a3     = s_lut2[(word >> 24) & 0xFFu];
+        return fmaf(xv0.x, a0.x, fmaf(xv0.y, a0.y,
+               fmaf(xv0.z, a1.x, fmaf(xv0.w, a1.y,
+               fmaf(xv1.x, a2.x, fmaf(xv1.y, a2.y,
+               fmaf(xv1.z, a3.x,      xv1.w * a3.y)))))));
+    } else if constexpr (BITS == 6) {
+        const int64_t  wb  = c_idx * 3;
+        const uint32_t w0  = p_u32[wb + 0];
+        const uint32_t w1  = p_u32[wb + 1];
+        const uint32_t w2  = p_u32[wb + 2];
+        const float4   xv0 = x4[c_idx * 4 + 0];
+        const float4   xv1 = x4[c_idx * 4 + 1];
+        const float4   xv2 = x4[c_idx * 4 + 2];
+        const float4   xv3 = x4[c_idx * 4 + 3];
+        return fmaf(xv0.x, s_lut_f[ w0        & 63u],
+               fmaf(xv0.y, s_lut_f[(w0 >>  6) & 63u],
+               fmaf(xv0.z, s_lut_f[(w0 >> 12) & 63u], xv0.w * s_lut_f[(w0 >> 18) & 63u]))) +
+               fmaf(xv1.x, s_lut_f[(w0 >> 24) & 63u],
+               fmaf(xv1.y, s_lut_f[((w0 >> 30) | (w1 << 2)) & 63u],
+               fmaf(xv1.z, s_lut_f[(w1 >>  4) & 63u], xv1.w * s_lut_f[(w1 >> 10) & 63u]))) +
+               fmaf(xv2.x, s_lut_f[(w1 >> 16) & 63u],
+               fmaf(xv2.y, s_lut_f[(w1 >> 22) & 63u],
+               fmaf(xv2.z, s_lut_f[((w1 >> 28) | (w2 << 4)) & 63u], xv2.w * s_lut_f[(w2 >> 2) & 63u]))) +
+               fmaf(xv3.x, s_lut_f[(w2 >>  8) & 63u],
+               fmaf(xv3.y, s_lut_f[(w2 >> 14) & 63u],
+               fmaf(xv3.z, s_lut_f[(w2 >> 20) & 63u], xv3.w * s_lut_f[(w2 >> 26) & 63u])));
+    } else {
+        const uint32_t word = p_u32[c_idx];
+        const float4   xv   = x4[c_idx];
+        return fmaf(xv.x, s_lut_f[ word        & 0xFFu],
+               fmaf(xv.y, s_lut_f[(word >>  8) & 0xFFu],
+               fmaf(xv.z, s_lut_f[(word >> 16) & 0xFFu],
+                    xv.w * s_lut_f[(word >> 24) & 0xFFu])));
+    }
+}
+
 template <int BITS>
 static __global__ void nqf_flute_id_kernel(
         const char *  __restrict__ packed,
@@ -1121,10 +1370,10 @@ static __global__ void nqf_flute_id_kernel(
         size_t                     dst_nb1,
         size_t                     dst_nb2) {
     constexpr int WARPS_PER_BLOCK = 4;
-    constexpr int VALS_PER_BYTE   = 8 / BITS;
-    __shared__ float s_lut[256 * VALS_PER_BYTE];
+    constexpr int LUT_FLOATS      = nqf_flute_lut_floats(BITS);
+    __shared__ float s_lut[LUT_FLOATS];
 
-    for (int i = (int) threadIdx.x; i < 256 * VALS_PER_BYTE; i += (int) blockDim.x) {
+    for (int i = (int) threadIdx.x; i < LUT_FLOATS; i += (int) blockDim.x) {
         s_lut[i] = vec_lut[i];
     }
     __syncthreads();
@@ -1154,21 +1403,42 @@ static __global__ void nqf_flute_id_kernel(
     const uint8_t * w_row   = (const uint8_t *) (packed + (size_t) r   * p_nb1 + (size_t) e * p_nb2);
     const half *    s_row   = (const half *)    (scales + (size_t) r   * s_nb1 + (size_t) e * s_nb2);
 
-    const int64_t k_bytes   = d_in / VALS_PER_BYTE;
-    const int64_t grp_bytes = group_size / VALS_PER_BYTE;
-
     float acc = 0.0f;
-    for (int64_t b = lane; b < k_bytes; b += WARP_SIZE) {
-        const float   sc   = __half2float(s_row[b / grp_bytes]);
-        const uint8_t code = w_row[b];
-        const float * lv   = s_lut + (int) code * VALS_PER_BYTE;
-        const float * xv   = x_col + b * VALS_PER_BYTE;
-        if constexpr (BITS == 2) {
-            const float d4 = fmaf(xv[0], lv[0], fmaf(xv[1], lv[1], fmaf(xv[2], lv[2], xv[3] * lv[3])));
+    if constexpr (BITS == 2 || BITS == 4) {
+        constexpr int VALS_PER_BYTE = 8 / BITS;
+        const int64_t k_bytes   = d_in / VALS_PER_BYTE;
+        const int64_t grp_bytes = group_size / VALS_PER_BYTE;
+        for (int64_t b = lane; b < k_bytes; b += WARP_SIZE) {
+            const float   sc   = __half2float(s_row[b / grp_bytes]);
+            const uint8_t code = w_row[b];
+            const float * lv   = s_lut + (int) code * VALS_PER_BYTE;
+            const float * xv   = x_col + b * VALS_PER_BYTE;
+            if constexpr (BITS == 2) {
+                const float d4 = fmaf(xv[0], lv[0], fmaf(xv[1], lv[1], fmaf(xv[2], lv[2], xv[3] * lv[3])));
+                acc = fmaf(sc, d4, acc);
+            } else {
+                const float d2 = fmaf(xv[0], lv[0], xv[1] * lv[1]);
+                acc = fmaf(sc, d2, acc);
+            }
+        }
+    } else if constexpr (BITS == 6) {
+        const int64_t k_quads   = d_in >> 2;
+        const int64_t grp_quads = group_size >> 2;
+        for (int64_t q = lane; q < k_quads; q += WARP_SIZE) {
+            const float    sc = __half2float(s_row[q / grp_quads]);
+            const int64_t  b0 = q * 3;
+            const uint32_t u  = (uint32_t) w_row[b0] | ((uint32_t) w_row[b0 + 1] << 8) | ((uint32_t) w_row[b0 + 2] << 16);
+            const float *  xv = x_col + (q << 2);
+            const float    d4 = fmaf(xv[0], s_lut[ u        & 63u],
+                                fmaf(xv[1], s_lut[(u >>  6) & 63u],
+                                fmaf(xv[2], s_lut[(u >> 12) & 63u],
+                                     xv[3] * s_lut[(u >> 18) & 63u])));
             acc = fmaf(sc, d4, acc);
-        } else {
-            const float d2 = fmaf(xv[0], lv[0], xv[1] * lv[1]);
-            acc = fmaf(sc, d2, acc);
+        }
+    } else {
+        for (int64_t k = lane; k < d_in; k += WARP_SIZE) {
+            const float sc = __half2float(s_row[k / group_size]);
+            acc = fmaf(sc, x_col[k] * s_lut[w_row[k]], acc);
         }
     }
 
@@ -1571,6 +1841,172 @@ static __global__ void nqf_qtip_mul_mat_r4_kernel(
     }
 }
 
+static __device__ __forceinline__ uint32_t nqf_qtip_r6_state_from_prev_w2(
+        uint32_t prev_w2,
+        uint32_t state_mask) {
+    uint32_t st = (prev_w2 >> 20) & 0x3Fu;
+    st = (st << 6) | ((prev_w2 >> 26) & 0x3Fu);
+    return st & state_mask;
+}
+
+static __device__ __forceinline__ uint32_t nqf_qtip_r8_state_from_prev_word(
+        uint32_t prev,
+        uint32_t state_mask) {
+    uint32_t st = (prev >> 16) & 0xFFu;
+    st = (st << 8) | ((prev >> 24) & 0xFFu);
+    return st & state_mask;
+}
+
+static __device__ __forceinline__ float nqf_qtip_r6_dot_chunk(
+        const uint32_t * __restrict__ pg3,
+        const float4   * __restrict__ x4,
+        const float    * __restrict__ s_cb,
+        uint32_t                    & st,
+        uint32_t                      state_mask) {
+    const uint32_t w0 = pg3[0];
+    const uint32_t w1 = pg3[1];
+    const uint32_t w2 = pg3[2];
+    const float4   xv0 = x4[0];
+    const float4   xv1 = x4[1];
+    const float4   xv2 = x4[2];
+    const float4   xv3 = x4[3];
+    float acc = 0.0f;
+    st = ((st << 6) | ( w0        & 63u)) & state_mask; acc = fmaf(xv0.x, s_cb[st], acc);
+    st = ((st << 6) | ((w0 >>  6) & 63u)) & state_mask; acc = fmaf(xv0.y, s_cb[st], acc);
+    st = ((st << 6) | ((w0 >> 12) & 63u)) & state_mask; acc = fmaf(xv0.z, s_cb[st], acc);
+    st = ((st << 6) | ((w0 >> 18) & 63u)) & state_mask; acc = fmaf(xv0.w, s_cb[st], acc);
+    st = ((st << 6) | ((w0 >> 24) & 63u)) & state_mask; acc = fmaf(xv1.x, s_cb[st], acc);
+    st = ((st << 6) | (((w0 >> 30) | (w1 << 2)) & 63u)) & state_mask; acc = fmaf(xv1.y, s_cb[st], acc);
+    st = ((st << 6) | ((w1 >>  4) & 63u)) & state_mask; acc = fmaf(xv1.z, s_cb[st], acc);
+    st = ((st << 6) | ((w1 >> 10) & 63u)) & state_mask; acc = fmaf(xv1.w, s_cb[st], acc);
+    st = ((st << 6) | ((w1 >> 16) & 63u)) & state_mask; acc = fmaf(xv2.x, s_cb[st], acc);
+    st = ((st << 6) | ((w1 >> 22) & 63u)) & state_mask; acc = fmaf(xv2.y, s_cb[st], acc);
+    st = ((st << 6) | (((w1 >> 28) | (w2 << 4)) & 63u)) & state_mask; acc = fmaf(xv2.z, s_cb[st], acc);
+    st = ((st << 6) | ((w2 >>  2) & 63u)) & state_mask; acc = fmaf(xv2.w, s_cb[st], acc);
+    st = ((st << 6) | ((w2 >>  8) & 63u)) & state_mask; acc = fmaf(xv3.x, s_cb[st], acc);
+    st = ((st << 6) | ((w2 >> 14) & 63u)) & state_mask; acc = fmaf(xv3.y, s_cb[st], acc);
+    st = ((st << 6) | ((w2 >> 20) & 63u)) & state_mask; acc = fmaf(xv3.z, s_cb[st], acc);
+    st = ((st << 6) | ((w2 >> 26) & 63u)) & state_mask; acc = fmaf(xv3.w, s_cb[st], acc);
+    return acc;
+}
+
+static __device__ __forceinline__ float nqf_qtip_r8_dot_word(
+        uint32_t                      word,
+        const float4                & xv,
+        const float    * __restrict__ s_cb,
+        uint32_t                    & st,
+        uint32_t                      state_mask) {
+    const uint32_t st0 = ((st  << 8) | ( word        & 0xFFu)) & state_mask;
+    const uint32_t st1 = ((st0 << 8) | ((word >>  8) & 0xFFu)) & state_mask;
+    const uint32_t st2 = ((st1 << 8) | ((word >> 16) & 0xFFu)) & state_mask;
+    const uint32_t st3 = ((st2 << 8) | ((word >> 24) & 0xFFu)) & state_mask;
+    st = st3;
+    return fmaf(xv.x, s_cb[st0], fmaf(xv.y, s_cb[st1], fmaf(xv.z, s_cb[st2], xv.w * s_cb[st3])));
+}
+
+template <int R_VAL, int SUB_WARP>
+static __global__ void nqf_qtip_mul_mat_r68_kernel(
+        const char *  __restrict__ packed_bits,
+        const char *  __restrict__ scales,
+        const char *  __restrict__ init_states,
+        const float * __restrict__ codebook,
+        const char *  __restrict__ x,
+        char *        __restrict__ dst,
+        int64_t                    d_in,
+        int64_t                    d_out,
+        int32_t                    L,
+        int32_t                    group_size,
+        int32_t                    slices_shift,
+        size_t                     p_nb1,
+        size_t                     s_nb1,
+        size_t                     is_nb1,
+        size_t                     x_nb1,
+        size_t                     dst_nb1) {
+    constexpr int BLOCK_THREADS  = 128;
+    constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
+    extern __shared__ float smem[];
+
+    const int     cb_size = 1 << L;
+    float *       s_cb    = smem;
+    float *       s_x     = smem + cb_size;
+
+    const int64_t tok     = (int64_t) blockIdx.y;
+    const float * x_col   = (const float *) (x + (size_t) tok * x_nb1);
+
+    if ((((uintptr_t) codebook) & 15) == 0 && (cb_size & 3) == 0) {
+        const float4 * cb4 = (const float4 *) codebook;
+        float4 *       sc4 = (float4 *) s_cb;
+        for (int i = (int) threadIdx.x; i < (cb_size >> 2); i += BLOCK_THREADS) {
+            sc4[i] = cb4[i];
+        }
+    } else {
+        for (int i = (int) threadIdx.x; i < cb_size; i += BLOCK_THREADS) {
+            s_cb[i] = codebook[i];
+        }
+    }
+    if ((((uintptr_t) x_col) & 15) == 0 && (d_in & 3) == 0) {
+        const float4 * x4_in = (const float4 *) x_col;
+        float4 *       sx4   = (float4 *) s_x;
+        for (int64_t i = (int64_t) threadIdx.x; i < (d_in >> 2); i += BLOCK_THREADS) {
+            sx4[i] = x4_in[i];
+        }
+    } else {
+        for (int64_t i = (int64_t) threadIdx.x; i < d_in; i += BLOCK_THREADS) {
+            s_x[i] = x_col[i];
+        }
+    }
+    __syncthreads();
+
+    const int     sub_id   = (int) threadIdx.x / SUB_WARP;
+    const int     sub_lane = (int) threadIdx.x & (SUB_WARP - 1);
+    const int64_t r        = (int64_t) blockIdx.x * ROWS_PER_BLOCK + sub_id;
+    if (r >= d_out) {
+        return;
+    }
+
+    const uint32_t * p_u32 = (const uint32_t *) (packed_bits + (size_t) r * p_nb1);
+    const half *     s_row = (const half *)     (scales      + (size_t) r * s_nb1);
+    const uint16_t * i_row = (const uint16_t *) (init_states + (size_t) r * is_nb1);
+
+    constexpr int  CHUNK_SHIFT      = (R_VAL == 6) ? 4 : 2;
+    constexpr int  WORDS_PER_CHUNK  = (R_VAL == 6) ? 3 : 1;
+    const int64_t  n_groups         = d_in / group_size;
+    const int32_t  chunks_per_group = group_size >> CHUNK_SHIFT;
+    const int32_t  slices_mask      = (1 << slices_shift) - 1;
+    const int32_t  slice_chunks     = chunks_per_group >> slices_shift;
+    const int64_t  n_slices         = n_groups << slices_shift;
+    const uint32_t state_mask       = (uint32_t) (cb_size - 1);
+
+    float acc = 0.0f;
+    for (int64_t sl = sub_lane; sl < n_slices; sl += SUB_WARP) {
+        const int64_t    g  = sl >> slices_shift;
+        const int32_t    c0 = (int32_t) (sl & (int64_t) slices_mask) * slice_chunks;
+        const float      sc = __half2float(s_row[g]);
+        const uint32_t * pg = p_u32 + g * (int64_t) chunks_per_group * WORDS_PER_CHUNK;
+        uint32_t         st = (c0 == 0)
+            ? (((uint32_t) i_row[g]) & state_mask)
+            : ((R_VAL == 6)
+                ? nqf_qtip_r6_state_from_prev_w2(pg[(c0 - 1) * 3 + 2], state_mask)
+                : nqf_qtip_r8_state_from_prev_word(pg[c0 - 1], state_mask));
+        const uint32_t * ps = pg + (int64_t) c0 * WORDS_PER_CHUNK;
+        const float4 *   x4 = (const float4 *) (s_x + g * (int64_t) group_size + ((int64_t) c0 << CHUNK_SHIFT));
+        float            gsum = 0.0f;
+        for (int32_t c = 0; c < slice_chunks; ++c) {
+            if constexpr (R_VAL == 6) {
+                gsum += nqf_qtip_r6_dot_chunk(ps + c * 3, x4 + c * 4, s_cb, st, state_mask);
+            } else {
+                gsum += nqf_qtip_r8_dot_word(ps[c], x4[c], s_cb, st, state_mask);
+            }
+        }
+        acc = fmaf(sc, gsum, acc);
+    }
+
+    acc = warp_reduce_sum<SUB_WARP>(acc);
+    if (sub_lane == 0) {
+        ((float *) (dst + (size_t) tok * dst_nb1))[r] = acc;
+    }
+}
+
 // ============================================================================
 // Batched / GEMM Prefill Helpers for QTIP (2D dense + 3D MoE)
 // ============================================================================
@@ -1888,8 +2324,122 @@ static __global__ void nqf_qtip_dequant_r4_f16_kernel(
     }
 }
 
+// Fast coalesced R == 6 and R == 8 QTIP dequantizer -> FP16 [d_in, d_out] (or chunk of active experts).
+template <int R_VAL>
+static __global__ void nqf_qtip_dequant_r68_f16_kernel(
+        const char    * __restrict__ packed_bits,
+        const char    * __restrict__ scales,
+        const char    * __restrict__ init_states,
+        const float   * __restrict__ codebook,
+        half          * __restrict__ dst_f16,
+        int64_t                      d_in,
+        int64_t                      d_out,
+        int32_t                      L,
+        int32_t                      group_size,
+        size_t                       p_nb1,
+        size_t                       p_nb2,
+        size_t                       s_nb1,
+        size_t                       s_nb2,
+        size_t                       is_nb1,
+        size_t                       is_nb2,
+        const int32_t * __restrict__ active_experts) {
+    constexpr int BLOCK_THREADS  = 128;
+    constexpr int ROWS_PER_BLOCK = 4;
+
+    extern __shared__ float s_cb[];
+    const int cb_size = 1 << L;
+    const int tid     = (int) threadIdx.x;
+    if ((((uintptr_t) codebook) & 15) == 0 && (cb_size & 3) == 0) {
+        const float4 * cb4 = (const float4 *) codebook;
+        float4 *       sc4 = (float4 *) s_cb;
+        for (int i = tid; i < (cb_size >> 2); i += BLOCK_THREADS) {
+            sc4[i] = cb4[i];
+        }
+    } else {
+        for (int i = tid; i < cb_size; i += BLOCK_THREADS) {
+            s_cb[i] = codebook[i];
+        }
+    }
+    __syncthreads();
+
+    constexpr int  CHUNK_SHIFT      = (R_VAL == 6) ? 4 : 2;
+    const int32_t  ci               = (int32_t) blockIdx.y;
+    const int32_t  e                = (active_experts != nullptr) ? active_experts[ci] : 0;
+    const uint32_t state_mask       = (uint32_t) (cb_size - 1);
+    const int32_t  chunks_per_group = group_size >> CHUNK_SHIFT;
+    const int64_t  chunks_per_row   = d_in >> CHUNK_SHIFT;
+
+    const char * p_exp = packed_bits + (size_t) e * p_nb2;
+    const char * s_exp = scales      + (size_t) e * s_nb2;
+    const char * i_exp = init_states + (size_t) e * is_nb2;
+    half       * d_exp = dst_f16     + (int64_t) ci * d_out * d_in;
+
+    const int64_t r_base = (int64_t) blockIdx.x * ROWS_PER_BLOCK;
+    #pragma unroll
+    for (int ri = 0; ri < ROWS_PER_BLOCK; ++ri) {
+        const int64_t r = r_base + ri;
+        if (r >= d_out) {
+            break;
+        }
+        const uint32_t * p_u32 = (const uint32_t *) (p_exp + (size_t) r * p_nb1);
+        const half     * s_row = (const half     *) (s_exp + (size_t) r * s_nb1);
+        const uint16_t * i_row = (const uint16_t *) (i_exp + (size_t) r * is_nb1);
+        half           * d_row = d_exp + r * d_in;
+
+        for (int64_t c_idx = (int64_t) tid; c_idx < chunks_per_row; c_idx += BLOCK_THREADS) {
+            const int64_t  g      = c_idx / chunks_per_group;
+            const int32_t  c_in_g = (int32_t) (c_idx - g * chunks_per_group);
+            const float    sc     = __half2float(s_row[g]);
+            if constexpr (R_VAL == 6) {
+                uint32_t st = (c_in_g == 0)
+                    ? (((uint32_t) i_row[g]) & state_mask)
+                    : nqf_qtip_r6_state_from_prev_w2(p_u32[(c_idx - 1) * 3 + 2], state_mask);
+                const uint32_t w0 = p_u32[c_idx * 3 + 0];
+                const uint32_t w1 = p_u32[c_idx * 3 + 1];
+                const uint32_t w2 = p_u32[c_idx * 3 + 2];
+                auto step2 = [&](uint32_t sym0, uint32_t sym1) -> half2 {
+                    const uint32_t st0 = ((st  << 6) | sym0) & state_mask;
+                    const uint32_t st1 = ((st0 << 6) | sym1) & state_mask;
+                    st = st1;
+                    return __floats2half2_rn(sc * s_cb[st0], sc * s_cb[st1]);
+                };
+                half2 h2[8];
+                h2[0] = step2( w0        & 63u, (w0 >>  6) & 63u);
+                h2[1] = step2((w0 >> 12) & 63u, (w0 >> 18) & 63u);
+                h2[2] = step2((w0 >> 24) & 63u, ((w0 >> 30) | (w1 << 2)) & 63u);
+                h2[3] = step2((w1 >>  4) & 63u, (w1 >> 10) & 63u);
+                h2[4] = step2((w1 >> 16) & 63u, (w1 >> 22) & 63u);
+                h2[5] = step2(((w1 >> 28) | (w2 << 4)) & 63u, (w2 >> 2) & 63u);
+                h2[6] = step2((w2 >>  8) & 63u, (w2 >> 14) & 63u);
+                h2[7] = step2((w2 >> 20) & 63u, (w2 >> 26) & 63u);
+                uint4 v0, v1;
+                memcpy(&v0, &h2[0], sizeof(v0));
+                memcpy(&v1, &h2[4], sizeof(v1));
+                uint4 * dst4 = (uint4 *) (d_row + c_idx * 16);
+                dst4[0] = v0;
+                dst4[1] = v1;
+            } else {
+                uint32_t st = (c_in_g == 0)
+                    ? (((uint32_t) i_row[g]) & state_mask)
+                    : nqf_qtip_r8_state_from_prev_word(p_u32[c_idx - 1], state_mask);
+                const uint32_t word = p_u32[c_idx];
+                const uint32_t st0  = ((st  << 8) | ( word        & 0xFFu)) & state_mask;
+                const uint32_t st1  = ((st0 << 8) | ((word >>  8) & 0xFFu)) & state_mask;
+                const uint32_t st2  = ((st1 << 8) | ((word >> 16) & 0xFFu)) & state_mask;
+                const uint32_t st3  = ((st2 << 8) | ((word >> 24) & 0xFFu)) & state_mask;
+                half2 h2[2];
+                h2[0] = __floats2half2_rn(sc * s_cb[st0], sc * s_cb[st1]);
+                h2[1] = __floats2half2_rn(sc * s_cb[st2], sc * s_cb[st3]);
+                uint2 v0;
+                memcpy(&v0, &h2[0], sizeof(v0));
+                *((uint2 *) (d_row + c_idx * 4)) = v0;
+            }
+        }
+    }
+}
+
 // Fast coalesced FLUTE dequantizer -> FP16 [d_in, d_out, n_active] using shared vec_lut.
-// Loads 32-bit words (4 bytes = 8 weights for BITS==4, 16 weights for BITS==2) and writes 16-byte uint4 FP16 stores.
+// Loads coalesced 32-bit words (2b: 1w=16, 4b: 1w=8, 6b: 3w=16, 8b: 1w=4 weights) and writes vectorized FP16 stores.
 template <int BITS>
 static __global__ void nqf_flute_dequant_f16_kernel(
         const char    * __restrict__ packed,
@@ -1906,8 +2456,8 @@ static __global__ void nqf_flute_dequant_f16_kernel(
         const int32_t * __restrict__ active_experts) {
     constexpr int BLOCK_THREADS  = 128;
     constexpr int ROWS_PER_BLOCK = 4;
-    constexpr int VALS_PER_BYTE  = 8 / BITS;
-    constexpr int LUT_FLOATS     = 256 * VALS_PER_BYTE;
+    constexpr int LUT_FLOATS     = nqf_flute_lut_floats(BITS);
+    constexpr int CHUNK_VALS     = nqf_flute_chunk_vals(BITS);
 
     __shared__ float4 s_lut_vec[LUT_FLOATS / 4];
     float * s_lut_raw = (float *) s_lut_vec;
@@ -1927,9 +2477,8 @@ static __global__ void nqf_flute_dequant_f16_kernel(
     const int32_t ci = (int32_t) blockIdx.y;
     const int32_t e  = (active_experts != nullptr) ? active_experts[ci] : 0;
 
-    constexpr int VALS_PER_WORD = VALS_PER_BYTE * 4;
-    const int32_t words_per_group = group_size / VALS_PER_WORD;
-    const int64_t words_per_row   = d_in / VALS_PER_WORD;
+    const int32_t chunks_per_group = group_size / CHUNK_VALS;
+    const int64_t chunks_per_row   = d_in / CHUNK_VALS;
 
     const char * p_exp = packed  + (size_t) e * p_nb2;
     const char * s_exp = scales  + (size_t) e * s_nb2;
@@ -1946,20 +2495,16 @@ static __global__ void nqf_flute_dequant_f16_kernel(
         const half     * s_row = (const half     *) (s_exp + (size_t) r * s_nb1);
         half           * d_row = d_exp + r * d_in;
 
-        for (int64_t w_idx = (int64_t) tid; w_idx < words_per_row; w_idx += BLOCK_THREADS) {
-            const int64_t  g    = w_idx / words_per_group;
-            const float    sc   = __half2float(s_row[g]);
-            const uint32_t word = p_u32[w_idx];
-            const uint32_t c0   =  word        & 0xFFu;
-            const uint32_t c1   = (word >>  8) & 0xFFu;
-            const uint32_t c2   = (word >> 16) & 0xFFu;
-            const uint32_t c3   = (word >> 24) & 0xFFu;
+        for (int64_t c_idx = (int64_t) tid; c_idx < chunks_per_row; c_idx += BLOCK_THREADS) {
+            const int64_t g  = c_idx / chunks_per_group;
+            const float   sc = __half2float(s_row[g]);
             if constexpr (BITS == 4) {
+                const uint32_t word = p_u32[c_idx];
                 const float2 * s_lut2 = (const float2 *) s_lut_raw;
-                const float2   f0 = s_lut2[c0];
-                const float2   f1 = s_lut2[c1];
-                const float2   f2 = s_lut2[c2];
-                const float2   f3 = s_lut2[c3];
+                const float2   f0 = s_lut2[ word        & 0xFFu];
+                const float2   f1 = s_lut2[(word >>  8) & 0xFFu];
+                const float2   f2 = s_lut2[(word >> 16) & 0xFFu];
+                const float2   f3 = s_lut2[(word >> 24) & 0xFFu];
                 half2 h2[4];
                 h2[0] = __floats2half2_rn(sc * f0.x, sc * f0.y);
                 h2[1] = __floats2half2_rn(sc * f1.x, sc * f1.y);
@@ -1967,13 +2512,14 @@ static __global__ void nqf_flute_dequant_f16_kernel(
                 h2[3] = __floats2half2_rn(sc * f3.x, sc * f3.y);
                 uint4 v0;
                 memcpy(&v0, &h2[0], sizeof(v0));
-                *((uint4 *) (d_row + w_idx * 8)) = v0;
-            } else {
+                *((uint4 *) (d_row + c_idx * 8)) = v0;
+            } else if constexpr (BITS == 2) {
+                const uint32_t word = p_u32[c_idx];
                 const float4 * s_lut4 = (const float4 *) s_lut_raw;
-                const float4   f0 = s_lut4[c0];
-                const float4   f1 = s_lut4[c1];
-                const float4   f2 = s_lut4[c2];
-                const float4   f3 = s_lut4[c3];
+                const float4   f0 = s_lut4[ word        & 0xFFu];
+                const float4   f1 = s_lut4[(word >>  8) & 0xFFu];
+                const float4   f2 = s_lut4[(word >> 16) & 0xFFu];
+                const float4   f3 = s_lut4[(word >> 24) & 0xFFu];
                 half2 h2[8];
                 h2[0] = __floats2half2_rn(sc * f0.x, sc * f0.y);
                 h2[1] = __floats2half2_rn(sc * f0.z, sc * f0.w);
@@ -1986,9 +2532,37 @@ static __global__ void nqf_flute_dequant_f16_kernel(
                 uint4 v0, v1;
                 memcpy(&v0, &h2[0], sizeof(v0));
                 memcpy(&v1, &h2[4], sizeof(v1));
-                uint4 * dst4 = (uint4 *) (d_row + w_idx * 16);
+                uint4 * dst4 = (uint4 *) (d_row + c_idx * 16);
                 dst4[0] = v0;
                 dst4[1] = v1;
+            } else if constexpr (BITS == 6) {
+                const int64_t  wb = c_idx * 3;
+                const uint32_t w0 = p_u32[wb + 0];
+                const uint32_t w1 = p_u32[wb + 1];
+                const uint32_t w2 = p_u32[wb + 2];
+                half2 h2[8];
+                h2[0] = __floats2half2_rn(sc * s_lut_raw[ w0        & 63u], sc * s_lut_raw[(w0 >>  6) & 63u]);
+                h2[1] = __floats2half2_rn(sc * s_lut_raw[(w0 >> 12) & 63u], sc * s_lut_raw[(w0 >> 18) & 63u]);
+                h2[2] = __floats2half2_rn(sc * s_lut_raw[(w0 >> 24) & 63u], sc * s_lut_raw[((w0 >> 30) | (w1 << 2)) & 63u]);
+                h2[3] = __floats2half2_rn(sc * s_lut_raw[(w1 >>  4) & 63u], sc * s_lut_raw[(w1 >> 10) & 63u]);
+                h2[4] = __floats2half2_rn(sc * s_lut_raw[(w1 >> 16) & 63u], sc * s_lut_raw[(w1 >> 22) & 63u]);
+                h2[5] = __floats2half2_rn(sc * s_lut_raw[((w1 >> 28) | (w2 << 4)) & 63u], sc * s_lut_raw[(w2 >> 2) & 63u]);
+                h2[6] = __floats2half2_rn(sc * s_lut_raw[(w2 >>  8) & 63u], sc * s_lut_raw[(w2 >> 14) & 63u]);
+                h2[7] = __floats2half2_rn(sc * s_lut_raw[(w2 >> 20) & 63u], sc * s_lut_raw[(w2 >> 26) & 63u]);
+                uint4 v0, v1;
+                memcpy(&v0, &h2[0], sizeof(v0));
+                memcpy(&v1, &h2[4], sizeof(v1));
+                uint4 * dst4 = (uint4 *) (d_row + c_idx * 16);
+                dst4[0] = v0;
+                dst4[1] = v1;
+            } else {
+                const uint32_t word = p_u32[c_idx];
+                half2 h2[2];
+                h2[0] = __floats2half2_rn(sc * s_lut_raw[ word        & 0xFFu], sc * s_lut_raw[(word >>  8) & 0xFFu]);
+                h2[1] = __floats2half2_rn(sc * s_lut_raw[(word >> 16) & 0xFFu], sc * s_lut_raw[(word >> 24) & 0xFFu]);
+                uint2 v0;
+                memcpy(&v0, &h2[0], sizeof(v0));
+                *((uint2 *) (d_row + c_idx * 4)) = v0;
             }
         }
     }
@@ -5315,6 +5889,276 @@ static __global__ void nqf_qtip_mul_mat_id_r4_down_w_res_l10_kernel(
     }
 }
 
+// Fast QTIP R == 6 and R == 8 MoE decode kernel (2 rows/sub-warp, fused CSR + bias + SE bypass).
+template <int R_VAL, int SUB_WARP, int SE_KIND, bool USE_SX>
+static __global__ void nqf_qtip_mul_mat_id_r68_kernel(
+        const char *  __restrict__ packed_bits,
+        const char *  __restrict__ scales,
+        const char *  __restrict__ init_states,
+        const float * __restrict__ codebook,
+        const char *  __restrict__ x,
+        const char *  __restrict__ ids,
+        char *        __restrict__ dst,
+        int64_t                    d_in,
+        int64_t                    d_out,
+        int64_t                    n_used,
+        int64_t                    n_x,
+        int64_t                    n_expert,
+        int32_t                    L,
+        int32_t                    group_size,
+        int32_t                    slices_shift,
+        size_t                     p_nb1,
+        size_t                     p_nb2,
+        size_t                     s_nb1,
+        size_t                     s_nb2,
+        size_t                     is_nb1,
+        size_t                     is_nb2,
+        size_t                     x_nb1,
+        size_t                     x_nb2,
+        size_t                     ids_nb0,
+        size_t                     ids_nb1,
+        size_t                     dst_nb1,
+        size_t                     dst_nb2,
+        const int32_t * __restrict__ csr_row_ptr,
+        const int32_t * __restrict__ csr_col_idx,
+        const char    * __restrict__ csr_val,
+        bool                         csr_val_f16,
+        const char    * __restrict__ bias,
+        size_t                       bias_nb1,
+        const int32_t * __restrict__ se_ids,
+        int32_t                      n_se,
+        const char    * __restrict__ se_weights,
+        size_t                       se_nb1,
+        size_t                       se_nb2) {
+    constexpr int BLOCK_THREADS    = 128;
+    constexpr int SUBWARPS_PER_B   = BLOCK_THREADS / SUB_WARP;
+    constexpr int ROWS_PER_SUBWARP = 2;
+    constexpr int ROWS_PER_BLOCK   = SUBWARPS_PER_B * ROWS_PER_SUBWARP;
+
+    const int64_t pair     = (int64_t) blockIdx.y;
+    const int64_t s        = pair % n_used;
+    const int64_t t        = pair / n_used;
+    const int32_t e        = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+    const int     tid      = (int) threadIdx.x;
+    const int     sub_id   = tid / SUB_WARP;
+    const int     sub_lane = tid & (SUB_WARP - 1);
+    const int64_t r0       = (int64_t) blockIdx.x * ROWS_PER_BLOCK + (int64_t) sub_id * ROWS_PER_SUBWARP;
+    const bool    has0     = (r0 < d_out);
+    const bool    has1     = (r0 + 1 < d_out);
+    const int64_t r1       = has1 ? (r0 + 1) : r0;
+    float *       dst_p    = (float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2);
+
+    if (e < 0 || e >= n_expert) {
+        if (sub_lane == 0) {
+            if (has0) dst_p[r0] = 0.0f;
+            if (has1) dst_p[r1] = 0.0f;
+        }
+        return;
+    }
+
+    const int64_t  ix1    = s % n_x;
+    const float *  x_col  = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t * x_nb2);
+    const float4 * x4_col = (const float4 *) x_col;
+    extern __shared__ float smem[];
+
+    if constexpr (SE_KIND != NQF_SE_NONE) {
+        int se_slot = -1;
+        for (int k = 0; k < n_se; ++k) {
+            if (se_ids[k] == e) {
+                se_slot = k;
+                break;
+            }
+        }
+        if (se_slot >= 0) {
+            if constexpr (SE_KIND == NQF_SE_Q8_0) {
+                if (d_in <= 4096) {
+                    const int n_blk = (int) (d_in / QK8_0);
+                    int   * s_xq = (int *) smem;
+                    float * s_xd = (float *) (s_xq + (d_in >> 2));
+                    nqf_quantize_x_q8_0_lds<BLOCK_THREADS>(x4_col, s_xq, s_xd, n_blk, tid);
+                    if (!has0) {
+                        return;
+                    }
+                    constexpr int B_STEP = SUB_WARP >> 3;
+                    const int b_lane = sub_lane >> 3;
+                    const int j      = sub_lane & 7;
+                    const char * se_e = se_weights + (size_t) se_slot * se_nb2;
+                    const block_q8_0 * b0 = (const block_q8_0 *) (se_e + (size_t) r0 * se_nb1);
+                    const block_q8_0 * b1 = (const block_q8_0 *) (se_e + (size_t) r1 * se_nb1);
+                    float acc0 = 0.0f, acc1 = 0.0f;
+                    for (int b = b_lane; b < n_blk; b += B_STEP) {
+                        const int   xq4 = s_xq[b * 8 + j];
+                        const float xd  = s_xd[b];
+                        const block_q8_0 & bk0 = b0[b];
+                        acc0 = fmaf(__half2float(bk0.d) * xd, (float) ggml_cuda_dp4a(nqf_get_int_b2(bk0.qs, j), xq4, 0), acc0);
+                        if (has1) {
+                            const block_q8_0 & bk1 = b1[b];
+                            acc1 = fmaf(__half2float(bk1.d) * xd, (float) ggml_cuda_dp4a(nqf_get_int_b2(bk1.qs, j), xq4, 0), acc1);
+                        }
+                    }
+                    acc0 = warp_reduce_sum<SUB_WARP>(acc0);
+                    if (has1) acc1 = warp_reduce_sum<SUB_WARP>(acc1);
+                    if (sub_lane == 0) {
+                        dst_p[r0] = acc0;
+                        if (has1) dst_p[r1] = acc1;
+                    }
+                    return;
+                }
+            }
+            if (!has0) {
+                return;
+            }
+            float y0, y1;
+            nqf_se_row2_val<SUB_WARP, SE_KIND>(
+                se_weights + (size_t) se_slot * se_nb2, se_nb1,
+                x4_col, d_in, d_out, r0, sub_lane, y0, y1);
+            if (sub_lane == 0) {
+                dst_p[r0] = y0;
+                if (has1) dst_p[r1] = y1;
+            }
+            return;
+        }
+    } else {
+        GGML_UNUSED_VARS(se_ids, n_se, se_weights, se_nb1, se_nb2, x4_col);
+    }
+
+    const int cb_size = 1 << L;
+    float *   s_cb    = smem;
+    float *   s_x     = smem + cb_size;
+
+    if ((((uintptr_t) codebook) & 15) == 0 && (cb_size & 3) == 0) {
+        const float4 * cb4 = (const float4 *) codebook;
+        float4 *       sc4 = (float4 *) s_cb;
+        for (int i = tid; i < (cb_size >> 2); i += BLOCK_THREADS) {
+            sc4[i] = cb4[i];
+        }
+    } else {
+        for (int i = tid; i < cb_size; i += BLOCK_THREADS) {
+            s_cb[i] = codebook[i];
+        }
+    }
+    if constexpr (USE_SX) {
+        if ((((uintptr_t) x_col) & 15) == 0 && (d_in & 3) == 0) {
+            const float4 * x4_in = (const float4 *) x_col;
+            float4 *       sx4   = (float4 *) s_x;
+            for (int64_t i = (int64_t) tid; i < (d_in >> 2); i += BLOCK_THREADS) {
+                sx4[i] = x4_in[i];
+            }
+        } else {
+            for (int64_t i = (int64_t) tid; i < d_in; i += BLOCK_THREADS) {
+                s_x[i] = x_col[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (!has0) {
+        return;
+    }
+
+    const float *    x_src   = USE_SX ? s_x : x_col;
+    const char *     p_exp   = packed_bits + (size_t) e * p_nb2;
+    const char *     s_exp   = scales      + (size_t) e * s_nb2;
+    const char *     i_exp   = init_states + (size_t) e * is_nb2;
+    const uint32_t * p_u32_0 = (const uint32_t *) (p_exp + (size_t) r0 * p_nb1);
+    const uint32_t * p_u32_1 = (const uint32_t *) (p_exp + (size_t) r1 * p_nb1);
+    const half *     s_row_0 = (const half *)     (s_exp + (size_t) r0 * s_nb1);
+    const half *     s_row_1 = (const half *)     (s_exp + (size_t) r1 * s_nb1);
+    const uint16_t * i_row_0 = (const uint16_t *) (i_exp + (size_t) r0 * is_nb1);
+    const uint16_t * i_row_1 = (const uint16_t *) (i_exp + (size_t) r1 * is_nb1);
+    const float *    bias_e  = (bias != nullptr) ? (const float *) (bias + (size_t) e * bias_nb1) : nullptr;
+
+    constexpr int  CHUNK_SHIFT      = (R_VAL == 6) ? 4 : 2;
+    constexpr int  WORDS_PER_CHUNK  = (R_VAL == 6) ? 3 : 1;
+    const int64_t  n_groups         = d_in / group_size;
+    const int32_t  chunks_per_group = group_size >> CHUNK_SHIFT;
+    const int32_t  slices_mask      = (1 << slices_shift) - 1;
+    const int32_t  slice_chunks     = chunks_per_group >> slices_shift;
+    const int64_t  n_slices         = n_groups << slices_shift;
+    const uint32_t state_mask       = (uint32_t) (cb_size - 1);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int64_t sl = sub_lane; sl < n_slices; sl += SUB_WARP) {
+        const int64_t    g   = sl >> slices_shift;
+        const int32_t    c0  = (int32_t) (sl & (int64_t) slices_mask) * slice_chunks;
+        const float      sc0 = __half2float(s_row_0[g]);
+        const float      sc1 = __half2float(s_row_1[g]);
+        const uint32_t * pg0 = p_u32_0 + g * (int64_t) chunks_per_group * WORDS_PER_CHUNK;
+        const uint32_t * pg1 = p_u32_1 + g * (int64_t) chunks_per_group * WORDS_PER_CHUNK;
+        uint32_t         st0 = (c0 == 0)
+            ? (((uint32_t) i_row_0[g]) & state_mask)
+            : ((R_VAL == 6)
+                ? nqf_qtip_r6_state_from_prev_w2(pg0[(c0 - 1) * 3 + 2], state_mask)
+                : nqf_qtip_r8_state_from_prev_word(pg0[c0 - 1], state_mask));
+        uint32_t         st1 = (c0 == 0)
+            ? (((uint32_t) i_row_1[g]) & state_mask)
+            : ((R_VAL == 6)
+                ? nqf_qtip_r6_state_from_prev_w2(pg1[(c0 - 1) * 3 + 2], state_mask)
+                : nqf_qtip_r8_state_from_prev_word(pg1[c0 - 1], state_mask));
+        const uint32_t * ps0 = pg0 + (int64_t) c0 * WORDS_PER_CHUNK;
+        const uint32_t * ps1 = pg1 + (int64_t) c0 * WORDS_PER_CHUNK;
+        const float4 *   x4  = (const float4 *) (x_src + g * (int64_t) group_size + ((int64_t) c0 << CHUNK_SHIFT));
+        float gsum0 = 0.0f, gsum1 = 0.0f;
+        for (int32_t c = 0; c < slice_chunks; ++c) {
+            if constexpr (R_VAL == 6) {
+                gsum0 += nqf_qtip_r6_dot_chunk(ps0 + c * 3, x4 + c * 4, s_cb, st0, state_mask);
+                if (has1) {
+                    gsum1 += nqf_qtip_r6_dot_chunk(ps1 + c * 3, x4 + c * 4, s_cb, st1, state_mask);
+                }
+            } else {
+                const float4 xv = x4[c];
+                gsum0 += nqf_qtip_r8_dot_word(ps0[c], xv, s_cb, st0, state_mask);
+                if (has1) {
+                    gsum1 += nqf_qtip_r8_dot_word(ps1[c], xv, s_cb, st1, state_mask);
+                }
+            }
+        }
+        acc0 = fmaf(sc0, gsum0, acc0);
+        if (has1) {
+            acc1 = fmaf(sc1, gsum1, acc1);
+        }
+    }
+
+    if (csr_row_ptr != nullptr) {
+        {
+            const int64_t gr = (int64_t) e * d_out + r0;
+            const int32_t p0 = csr_row_ptr[gr];
+            const int32_t p1 = csr_row_ptr[gr + 1];
+            for (int32_t p = p0 + sub_lane; p < p1; p += SUB_WARP) {
+                const float v = csr_val_f16
+                    ? __half2float(((const half *) csr_val)[p])
+                    : ((const float *) csr_val)[p];
+                acc0 = fmaf(v, x_src[csr_col_idx[p]], acc0);
+            }
+        }
+        if (has1) {
+            const int64_t gr = (int64_t) e * d_out + r1;
+            const int32_t p0 = csr_row_ptr[gr];
+            const int32_t p1 = csr_row_ptr[gr + 1];
+            for (int32_t p = p0 + sub_lane; p < p1; p += SUB_WARP) {
+                const float v = csr_val_f16
+                    ? __half2float(((const half *) csr_val)[p])
+                    : ((const float *) csr_val)[p];
+                acc1 = fmaf(v, x_src[csr_col_idx[p]], acc1);
+            }
+        }
+    }
+
+    acc0 = warp_reduce_sum<SUB_WARP>(acc0);
+    if (has1) {
+        acc1 = warp_reduce_sum<SUB_WARP>(acc1);
+    }
+    if (sub_lane == 0) {
+        if (bias_e != nullptr) {
+            acc0 += bias_e[r0];
+            if (has1) acc1 += bias_e[r1];
+        }
+        dst_p[r0] = acc0;
+        if (has1) dst_p[r1] = acc1;
+    }
+}
+
 // ============================================================================
 // FLUTE Coalesced MoE Decode Kernel (with SVDQ + CSR + Bias + SE Bypass)
 // ============================================================================
@@ -5379,9 +6223,8 @@ static __global__ void nqf_flute_id_fast_kernel(
     constexpr int SUBWARPS_PER_B   = BLOCK_THREADS / SUB_WARP;
     constexpr int ROWS_PER_SUBWARP = 2;
     constexpr int ROWS_PER_BLOCK   = SUBWARPS_PER_B * ROWS_PER_SUBWARP;
-    constexpr int VALS_PER_BYTE    = 8 / BITS;
-    constexpr int VALS_PER_WORD    = VALS_PER_BYTE * 4;
-    constexpr int LUT_FLOATS       = 256 * VALS_PER_BYTE;
+    constexpr int VALS_PER_WORD    = nqf_flute_chunk_vals(BITS);
+    constexpr int LUT_FLOATS       = nqf_flute_lut_floats(BITS);
 
     const int64_t pair     = (int64_t) blockIdx.y;
     const int64_t s        = pair % n_used;
@@ -5537,61 +6380,8 @@ static __global__ void nqf_flute_id_fast_kernel(
     float acc1 = 0.0f;
 
     auto accum_word_pair = [&](int64_t w_idx, float sc0, float sc1) {
-        const uint32_t word0 = p_u32_0[w_idx];
-        const uint32_t word1 = p_u32_1[w_idx];
-        if constexpr (BITS == 4) {
-            const float2 * s_lut2 = (const float2 *) s_lut_f;
-            const float4   xv0    = x4[w_idx * 2 + 0];
-            const float4   xv1    = x4[w_idx * 2 + 1];
-
-            const float2 a0 = s_lut2[ word0        & 0xFFu];
-            const float2 a1 = s_lut2[(word0 >>  8) & 0xFFu];
-            const float2 a2 = s_lut2[(word0 >> 16) & 0xFFu];
-            const float2 a3 = s_lut2[(word0 >> 24) & 0xFFu];
-            const float  d0 = fmaf(xv0.x, a0.x, fmaf(xv0.y, a0.y,
-                              fmaf(xv0.z, a1.x, fmaf(xv0.w, a1.y,
-                              fmaf(xv1.x, a2.x, fmaf(xv1.y, a2.y,
-                              fmaf(xv1.z, a3.x,      xv1.w * a3.y)))))));
-            acc0 = fmaf(sc0, d0, acc0);
-
-            const float2 b0 = s_lut2[ word1        & 0xFFu];
-            const float2 b1 = s_lut2[(word1 >>  8) & 0xFFu];
-            const float2 b2 = s_lut2[(word1 >> 16) & 0xFFu];
-            const float2 b3 = s_lut2[(word1 >> 24) & 0xFFu];
-            const float  d1 = fmaf(xv0.x, b0.x, fmaf(xv0.y, b0.y,
-                              fmaf(xv0.z, b1.x, fmaf(xv0.w, b1.y,
-                              fmaf(xv1.x, b2.x, fmaf(xv1.y, b2.y,
-                              fmaf(xv1.z, b3.x,      xv1.w * b3.y)))))));
-            acc1 = fmaf(sc1, d1, acc1);
-        } else {
-            const float4 * s_lut4 = (const float4 *) s_lut_f;
-            const float4   xv0    = x4[w_idx * 4 + 0];
-            const float4   xv1    = x4[w_idx * 4 + 1];
-            const float4   xv2    = x4[w_idx * 4 + 2];
-            const float4   xv3    = x4[w_idx * 4 + 3];
-
-            const float4 a0 = s_lut4[ word0        & 0xFFu];
-            const float4 a1 = s_lut4[(word0 >>  8) & 0xFFu];
-            const float4 a2 = s_lut4[(word0 >> 16) & 0xFFu];
-            const float4 a3 = s_lut4[(word0 >> 24) & 0xFFu];
-            const float  d0 =
-                fmaf(xv0.x, a0.x, fmaf(xv0.y, a0.y, fmaf(xv0.z, a0.z, xv0.w * a0.w))) +
-                fmaf(xv1.x, a1.x, fmaf(xv1.y, a1.y, fmaf(xv1.z, a1.z, xv1.w * a1.w))) +
-                fmaf(xv2.x, a2.x, fmaf(xv2.y, a2.y, fmaf(xv2.z, a2.z, xv2.w * a2.w))) +
-                fmaf(xv3.x, a3.x, fmaf(xv3.y, a3.y, fmaf(xv3.z, a3.z, xv3.w * a3.w)));
-            acc0 = fmaf(sc0, d0, acc0);
-
-            const float4 b0 = s_lut4[ word1        & 0xFFu];
-            const float4 b1 = s_lut4[(word1 >>  8) & 0xFFu];
-            const float4 b2 = s_lut4[(word1 >> 16) & 0xFFu];
-            const float4 b3 = s_lut4[(word1 >> 24) & 0xFFu];
-            const float  d1 =
-                fmaf(xv0.x, b0.x, fmaf(xv0.y, b0.y, fmaf(xv0.z, b0.z, xv0.w * b0.w))) +
-                fmaf(xv1.x, b1.x, fmaf(xv1.y, b1.y, fmaf(xv1.z, b1.z, xv1.w * b1.w))) +
-                fmaf(xv2.x, b2.x, fmaf(xv2.y, b2.y, fmaf(xv2.z, b2.z, xv2.w * b2.w))) +
-                fmaf(xv3.x, b3.x, fmaf(xv3.y, b3.y, fmaf(xv3.z, b3.z, xv3.w * b3.w)));
-            acc1 = fmaf(sc1, d1, acc1);
-        }
+        acc0 = fmaf(sc0, nqf_flute_dot_chunk<BITS>(p_u32_0, s_lut_f, x4, w_idx), acc0);
+        acc1 = fmaf(sc1, nqf_flute_dot_chunk<BITS>(p_u32_1, s_lut_f, x4, w_idx), acc1);
     };
 
     if (wpg_shift >= 0) {
@@ -5803,9 +6593,8 @@ static __global__ void nqf_flute_id_gate_up_swiglu_kernel(
     constexpr int SUBWARPS_PER_B   = BLOCK_THREADS / SUB_WARP;
     constexpr int ROWS_PER_SUBWARP = 2;
     constexpr int ROWS_PER_BLOCK   = SUBWARPS_PER_B * ROWS_PER_SUBWARP;
-    constexpr int VALS_PER_BYTE    = 8 / BITS;
-    constexpr int VALS_PER_WORD    = VALS_PER_BYTE * 4;
-    constexpr int LUT_FLOATS       = 256 * VALS_PER_BYTE;
+    constexpr int VALS_PER_WORD    = nqf_flute_chunk_vals(BITS);
+    constexpr int LUT_FLOATS       = nqf_flute_lut_floats(BITS);
 
     const int64_t pair     = (int64_t) blockIdx.y;
     const int64_t s        = pair % n_used;
@@ -5976,53 +6765,10 @@ static __global__ void nqf_flute_id_gate_up_swiglu_kernel(
     float acc_g0 = 0.0f, acc_g1 = 0.0f;
 
     auto accum_both = [&](int64_t w_idx, float us0, float us1, float gs0, float gs1) {
-        const uint32_t uw0 = up_w0[w_idx];
-        const uint32_t uw1 = up_w1[w_idx];
-        const uint32_t gw0 = gt_w0[w_idx];
-        const uint32_t gw1 = gt_w1[w_idx];
-        if constexpr (BITS == 4) {
-            const float2 * lu2 = (const float2 *) s_lut_up;
-            const float2 * lg2 = (const float2 *) s_lut_gt;
-            const float4   xv0 = x4[w_idx * 2 + 0];
-            const float4   xv1 = x4[w_idx * 2 + 1];
-
-            auto dot_w4 = [&](uint32_t word, const float2 * lut2) -> float {
-                const float2 a0 = lut2[ word        & 0xFFu];
-                const float2 a1 = lut2[(word >>  8) & 0xFFu];
-                const float2 a2 = lut2[(word >> 16) & 0xFFu];
-                const float2 a3 = lut2[(word >> 24) & 0xFFu];
-                return fmaf(xv0.x, a0.x, fmaf(xv0.y, a0.y,
-                       fmaf(xv0.z, a1.x, fmaf(xv0.w, a1.y,
-                       fmaf(xv1.x, a2.x, fmaf(xv1.y, a2.y,
-                       fmaf(xv1.z, a3.x,      xv1.w * a3.y)))))));
-            };
-            acc_u0 = fmaf(us0, dot_w4(uw0, lu2), acc_u0);
-            acc_u1 = fmaf(us1, dot_w4(uw1, lu2), acc_u1);
-            acc_g0 = fmaf(gs0, dot_w4(gw0, lg2), acc_g0);
-            acc_g1 = fmaf(gs1, dot_w4(gw1, lg2), acc_g1);
-        } else {
-            const float4 * lu4 = (const float4 *) s_lut_up;
-            const float4 * lg4 = (const float4 *) s_lut_gt;
-            const float4   xv0 = x4[w_idx * 4 + 0];
-            const float4   xv1 = x4[w_idx * 4 + 1];
-            const float4   xv2 = x4[w_idx * 4 + 2];
-            const float4   xv3 = x4[w_idx * 4 + 3];
-
-            auto dot_w2 = [&](uint32_t word, const float4 * lut4) -> float {
-                const float4 a0 = lut4[ word        & 0xFFu];
-                const float4 a1 = lut4[(word >>  8) & 0xFFu];
-                const float4 a2 = lut4[(word >> 16) & 0xFFu];
-                const float4 a3 = lut4[(word >> 24) & 0xFFu];
-                return fmaf(xv0.x, a0.x, fmaf(xv0.y, a0.y, fmaf(xv0.z, a0.z, xv0.w * a0.w))) +
-                       fmaf(xv1.x, a1.x, fmaf(xv1.y, a1.y, fmaf(xv1.z, a1.z, xv1.w * a1.w))) +
-                       fmaf(xv2.x, a2.x, fmaf(xv2.y, a2.y, fmaf(xv2.z, a2.z, xv2.w * a2.w))) +
-                       fmaf(xv3.x, a3.x, fmaf(xv3.y, a3.y, fmaf(xv3.z, a3.z, xv3.w * a3.w)));
-            };
-            acc_u0 = fmaf(us0, dot_w2(uw0, lu4), acc_u0);
-            acc_u1 = fmaf(us1, dot_w2(uw1, lu4), acc_u1);
-            acc_g0 = fmaf(gs0, dot_w2(gw0, lg4), acc_g0);
-            acc_g1 = fmaf(gs1, dot_w2(gw1, lg4), acc_g1);
-        }
+        acc_u0 = fmaf(us0, nqf_flute_dot_chunk<BITS>(up_w0, s_lut_up, x4, w_idx), acc_u0);
+        acc_u1 = fmaf(us1, nqf_flute_dot_chunk<BITS>(up_w1, s_lut_up, x4, w_idx), acc_u1);
+        acc_g0 = fmaf(gs0, nqf_flute_dot_chunk<BITS>(gt_w0, s_lut_gt, x4, w_idx), acc_g0);
+        acc_g1 = fmaf(gs1, nqf_flute_dot_chunk<BITS>(gt_w1, s_lut_gt, x4, w_idx), acc_g1);
     };
 
     if (wpg_shift >= 0) {
@@ -9032,7 +9778,7 @@ GGML_BACKEND_API int ggml_cuda_flute_lut_gemm_f32(
     if (M <= 0 || N <= 0 || K <= 0 || group_size <= 0 || (group_size % 4) != 0 || (K % group_size) != 0) {
         return -2;
     }
-    if (bits != 2 && bits != 4) {
+    if (bits != 2 && bits != 4 && bits != 6 && bits != 8) {
         return -3;
     }
     if (rank < 0) {
@@ -9059,7 +9805,7 @@ GGML_BACKEND_API int ggml_cuda_flute_lut_gemm_f32(
             nqf_flute_2bit_gemm_kernel<BN><<<grid, block, 0, stream>>>(
                 X, W_packed, W_scales_f16, vec_lut, d_Z, L1_f16, Y, M, N, K, group_size, eff_rank);
         }
-    } else {
+    } else if (bits == 4) {
         if (N == 1) {
             const dim3 grid((unsigned) ((M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK), 1u);
             nqf_flute_4bit_gemm_kernel<1><<<grid, block, 0, stream>>>(
@@ -9069,6 +9815,30 @@ GGML_BACKEND_API int ggml_cuda_flute_lut_gemm_f32(
             const dim3 grid((unsigned) ((M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK),
                             (unsigned) ((N + BN - 1) / BN));
             nqf_flute_4bit_gemm_kernel<BN><<<grid, block, 0, stream>>>(
+                X, W_packed, W_scales_f16, vec_lut, d_Z, L1_f16, Y, M, N, K, group_size, eff_rank);
+        }
+    } else if (bits == 6) {
+        if (N == 1) {
+            const dim3 grid((unsigned) ((M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK), 1u);
+            nqf_flute_6bit_gemm_kernel<1><<<grid, block, 0, stream>>>(
+                X, W_packed, W_scales_f16, vec_lut, d_Z, L1_f16, Y, M, N, K, group_size, eff_rank);
+        } else {
+            constexpr int BN = 4;
+            const dim3 grid((unsigned) ((M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK),
+                            (unsigned) ((N + BN - 1) / BN));
+            nqf_flute_6bit_gemm_kernel<BN><<<grid, block, 0, stream>>>(
+                X, W_packed, W_scales_f16, vec_lut, d_Z, L1_f16, Y, M, N, K, group_size, eff_rank);
+        }
+    } else {
+        if (N == 1) {
+            const dim3 grid((unsigned) ((M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK), 1u);
+            nqf_flute_8bit_gemm_kernel<1><<<grid, block, 0, stream>>>(
+                X, W_packed, W_scales_f16, vec_lut, d_Z, L1_f16, Y, M, N, K, group_size, eff_rank);
+        } else {
+            constexpr int BN = 4;
+            const dim3 grid((unsigned) ((M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK),
+                            (unsigned) ((N + BN - 1) / BN));
+            nqf_flute_8bit_gemm_kernel<BN><<<grid, block, 0, stream>>>(
                 X, W_packed, W_scales_f16, vec_lut, d_Z, L1_f16, Y, M, N, K, group_size, eff_rank);
         }
     }
@@ -9482,8 +10252,8 @@ bool ggml_cuda_flute_lut_mul_mat_supported(const ggml_tensor * op) {
     const ggml_tensor * x       = op->src[3];
     const ggml_tensor * l1      = op->src[4];
     const ggml_tensor * l2      = op->src[5];
-    const int64_t vals_per_byte = (bits == 2) ? 4 : ((bits == 4) ? 2 : 0);
-    if (!(packed && scales && vec_lut && x && vals_per_byte > 0 &&
+    const int64_t lut_elems = nqf_flute_lut_floats(bits);
+    if (!(packed && scales && vec_lut && x && lut_elems > 0 &&
           group_size > 0 && (group_size % 4) == 0 && rank >= 0 && rank <= 65535 &&
           op->type == GGML_TYPE_F32 && op->ne[0] > 0 && op->ne[0] <= INT32_MAX &&
           op->ne[1] >= 0 && op->ne[1] <= INT32_MAX && op->ne[2] == 1 && op->ne[3] == 1 &&
@@ -9492,12 +10262,12 @@ bool ggml_cuda_flute_lut_mul_mat_supported(const ggml_tensor * op) {
           (x->ne[0] % group_size) == 0 && x->ne[1] == op->ne[1] && x->ne[2] == 1 && x->ne[3] == 1 &&
           ggml_is_contiguous(x) &&
           packed->type == GGML_TYPE_I8 &&
-          packed->ne[0] == x->ne[0] / vals_per_byte && packed->ne[1] == op->ne[0] && packed->ne[2] == 1 && packed->ne[3] == 1 &&
+          packed->ne[0] == (x->ne[0] * bits) / 8 && packed->ne[1] == op->ne[0] && packed->ne[2] == 1 && packed->ne[3] == 1 &&
           ggml_is_contiguous(packed) &&
           scales->type == GGML_TYPE_F16 &&
           scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] && scales->ne[2] == 1 && scales->ne[3] == 1 &&
           ggml_is_contiguous(scales) &&
-          vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte &&
+          vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems &&
           vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1 &&
           ggml_is_contiguous(vec_lut))) {
         return false;
@@ -9558,8 +10328,8 @@ bool ggml_cuda_flute_lut_mul_mat_id_supported(const ggml_tensor * op) {
     const ggml_tensor * ids     = op->src[4];
     const ggml_tensor * l1      = op->src[5];
     const ggml_tensor * l2      = op->src[6];
-    const int64_t vals_per_byte = (bits == 2) ? 4 : ((bits == 4) ? 2 : 0);
-    if (!(packed && scales && vec_lut && x && ids && vals_per_byte > 0 &&
+    const int64_t lut_elems = nqf_flute_lut_floats(bits);
+    if (!(packed && scales && vec_lut && x && ids && lut_elems > 0 &&
           group_size > 0 && (group_size % 4) == 0 && rank >= 0 && rank <= 65535 &&
           op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) &&
           op->ne[0] > 0 && op->ne[3] == 1 &&
@@ -9569,10 +10339,10 @@ bool ggml_cuda_flute_lut_mul_mat_id_supported(const ggml_tensor * op) {
           ids->type == GGML_TYPE_I32 && ids->ne[0] == op->ne[1] && ids->ne[1] == op->ne[2] &&
           ids->ne[2] == 1 && ids->ne[3] == 1 && ids->ne[0] % x->ne[1] == 0 &&
           packed->type == GGML_TYPE_I8 &&
-          packed->ne[0] == x->ne[0] / vals_per_byte && packed->ne[1] == op->ne[0] && packed->ne[2] > 0 && packed->ne[3] == 1 &&
+          packed->ne[0] == (x->ne[0] * bits) / 8 && packed->ne[1] == op->ne[0] && packed->ne[2] > 0 && packed->ne[3] == 1 &&
           scales->type == GGML_TYPE_F16 &&
           scales->ne[0] == x->ne[0] / group_size && scales->ne[1] == op->ne[0] && scales->ne[2] == packed->ne[2] && scales->ne[3] == 1 &&
-          vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte &&
+          vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems &&
           vec_lut->ne[1] == 1 && vec_lut->ne[2] == 1 && vec_lut->ne[3] == 1 &&
           ggml_is_contiguous_rows(packed) && ggml_is_contiguous_rows(scales) && ggml_is_contiguous(vec_lut))) {
         return false;
@@ -9663,7 +10433,7 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
         return true;
     }
 
-    const int32_t vals_per_word = (bits == 4) ? 8 : ((bits == 2) ? 16 : 0);
+    const int32_t vals_per_word = nqf_flute_chunk_vals(bits);
     if (vals_per_word == 0 ||
         (d_in % vals_per_word) != 0 || (group_size % vals_per_word) != 0 ||
         (packed->nb[1] & 3) != 0 || (packed->nb[2] & 3) != 0 ||
@@ -9769,7 +10539,7 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
         return false;
     }
 
-    const size_t lut_bytes   = (size_t) (256 * (8 / bits)) * sizeof(float);
+    const size_t lut_bytes   = (size_t) nqf_flute_lut_floats(bits) * sizeof(float);
     // For 4-bit FLUTE with large d_in (>2048, e.g. down_proj d_in=4096), skip staging 16 KiB s_x in LDS
     // when x is 16-byte aligned: keeps LDS at 2 KiB for maximum wave occupancy and streams x from L1/L2.
     const bool   prefer_nosx = (bits == 4 && d_in > 2048 && x_vec4_ok);
@@ -9935,8 +10705,20 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
                         w_chunk_f16.get(), d_in, d_out, group_size,
                         packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2],
                         d_active_e + base_i);
-                } else {
+                } else if (bits == 2) {
                     nqf_flute_dequant_f16_kernel<2><<<grid_deq, 128u, 0, stream>>>(
+                        (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+                        w_chunk_f16.get(), d_in, d_out, group_size,
+                        packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2],
+                        d_active_e + base_i);
+                } else if (bits == 6) {
+                    nqf_flute_dequant_f16_kernel<6><<<grid_deq, 128u, 0, stream>>>(
+                        (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+                        w_chunk_f16.get(), d_in, d_out, group_size,
+                        packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2],
+                        d_active_e + base_i);
+                } else {
+                    nqf_flute_dequant_f16_kernel<8><<<grid_deq, 128u, 0, stream>>>(
                         (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
                         w_chunk_f16.get(), d_in, d_out, group_size,
                         packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2],
@@ -10019,8 +10801,12 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
     };
     if (bits == 4) {
         dispatch_se(std::integral_constant<int, 4>{});
-    } else {
+    } else if (bits == 2) {
         dispatch_se(std::integral_constant<int, 2>{});
+    } else if (bits == 6) {
+        dispatch_se(std::integral_constant<int, 6>{});
+    } else {
+        dispatch_se(std::integral_constant<int, 8>{});
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -10058,7 +10844,8 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_down_w_res(
     const int32_t bits       = op_p[0];
     const int32_t group_size = op_p[1];
     const int32_t rank       = op_p[2];
-    if ((bits != 2 && bits != 4) || group_size <= 0) {
+    const int32_t vals_per_word = nqf_flute_chunk_vals(bits);
+    if (vals_per_word == 0 || group_size <= 0) {
         return false;
     }
 
@@ -10068,7 +10855,6 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_down_w_res(
     const int64_t n_tok         = flute_node->ne[2];
     const int64_t n_x           = x->ne[1];
     const int64_t n_expert      = packed->ne[2];
-    const int32_t vals_per_word = (8 / bits) * 4;
 
     // Only use fast decode kernel for n_used == 1 and small decode/verify batches (n_tok <= 8);
     // larger prefill batches fall back to WMMA/GEMM + affine_res_blend.
@@ -10171,7 +10957,7 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_down_w_res(
     const size_t smpb        = ggml_cuda_info().devices[ctx.device].smpb;
     const bool   x_vec4_ok   = ((((uintptr_t) x->data) & 15) == 0) &&
                                ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
-    const size_t lut_bytes   = (size_t) (256 * (8 / bits)) * sizeof(float);
+    const size_t lut_bytes   = (size_t) nqf_flute_lut_floats(bits) * sizeof(float);
     const bool   prefer_nosx = (bits == 4 && d_in > 2048 && x_vec4_ok);
     const bool   use_sx      = !prefer_nosx && ((lut_bytes + (size_t) d_in * sizeof(float)) <= smpb);
     const size_t se_q8_shmem = (se_weights_ptr != nullptr && se_is_q8_0 && d_in <= 4096)
@@ -10251,8 +11037,12 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_down_w_res(
     };
     if (bits == 4) {
         dispatch_se(std::integral_constant<int, 4>{});
-    } else {
+    } else if (bits == 2) {
         dispatch_se(std::integral_constant<int, 2>{});
+    } else if (bits == 6) {
+        dispatch_se(std::integral_constant<int, 6>{});
+    } else {
+        dispatch_se(std::integral_constant<int, 8>{});
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -10362,7 +11152,7 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_gate_up_swiglu(
         return false;
     }
 
-    const int32_t vals_per_word = (bits == 4) ? 8 : ((bits == 2) ? 16 : 0);
+    const int32_t vals_per_word = nqf_flute_chunk_vals(bits);
     if (vals_per_word == 0 ||
         (d_in % vals_per_word) != 0 || (group_size % vals_per_word) != 0 ||
         (up_p->nb[1] & 3) != 0 || (up_p->nb[2] & 3) != 0 || ((((uintptr_t) up_p->data) & 3) != 0) ||
@@ -10457,7 +11247,7 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_gate_up_swiglu(
     const int se_kind = (up_se_kind != NQF_SE_NONE) ? up_se_kind : gt_se_kind;
 
     const size_t smpb        = ggml_cuda_info().devices[ctx.device].smpb;
-    const size_t lut2_bytes  = 2u * (size_t) (256 * (8 / bits)) * sizeof(float);
+    const size_t lut2_bytes  = 2u * (size_t) nqf_flute_lut_floats(bits) * sizeof(float);
     const bool   use_sx      = (lut2_bytes + (size_t) d_in * sizeof(float)) <= smpb;
     const bool   x_vec4_ok   = ((((uintptr_t) x->data) & 15) == 0) &&
                                ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
@@ -10550,8 +11340,10 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_gate_up_swiglu(
         else if (se_kind == NQF_SE_Q8_0) dispatch_sx(bits_tag, std::integral_constant<int, NQF_SE_Q8_0>{});
         else                             dispatch_sx(bits_tag, std::integral_constant<int, NQF_SE_Q4_K>{});
     };
-    if (bits == 4) dispatch_se(std::integral_constant<int, 4>{});
-    else           dispatch_se(std::integral_constant<int, 2>{});
+    if (bits == 4)      dispatch_se(std::integral_constant<int, 4>{});
+    else if (bits == 2) dispatch_se(std::integral_constant<int, 2>{});
+    else if (bits == 6) dispatch_se(std::integral_constant<int, 6>{});
+    else                dispatch_se(std::integral_constant<int, 8>{});
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -10613,8 +11405,26 @@ void ggml_cuda_op_flute_lut_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_ten
             packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2],
             x->nb[1], x->nb[2], ids->nb[0], ids->nb[1],
             l1 ? l1->nb[1] : 0, l1 ? l1->nb[2] : 0, dst->nb[1], dst->nb[2]);
-    } else {
+    } else if (bits == 4) {
         nqf_flute_id_kernel<4><<<grid, block, 0, stream>>>(
+            (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+            (const char *) x->data, (const char *) ids->data,
+            d_Z, l1 ? (const char *) l1->data : nullptr, (char *) dst->data,
+            d_in, d_out, n_used, n_tok, n_x, n_expert, group_size, rank,
+            packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2],
+            x->nb[1], x->nb[2], ids->nb[0], ids->nb[1],
+            l1 ? l1->nb[1] : 0, l1 ? l1->nb[2] : 0, dst->nb[1], dst->nb[2]);
+    } else if (bits == 6) {
+        nqf_flute_id_kernel<6><<<grid, block, 0, stream>>>(
+            (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+            (const char *) x->data, (const char *) ids->data,
+            d_Z, l1 ? (const char *) l1->data : nullptr, (char *) dst->data,
+            d_in, d_out, n_used, n_tok, n_x, n_expert, group_size, rank,
+            packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2],
+            x->nb[1], x->nb[2], ids->nb[0], ids->nb[1],
+            l1 ? l1->nb[1] : 0, l1 ? l1->nb[2] : 0, dst->nb[1], dst->nb[2]);
+    } else {
+        nqf_flute_id_kernel<8><<<grid, block, 0, stream>>>(
             (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
             (const char *) x->data, (const char *) ids->data,
             d_Z, l1 ? (const char *) l1->data : nullptr, (char *) dst->data,
@@ -10636,7 +11446,7 @@ bool ggml_cuda_qtip_mul_mat_supported(const ggml_tensor * op) {
     const ggml_tensor * codebook    = op->src[3];
     const ggml_tensor * x           = op->src[4];
     if (!(packed_bits && scales && init_states && codebook && x &&
-          d_in > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 &&
+          d_in > 0 && R >= 1 && R <= 8 && L >= R && L <= 12 &&
           group_size > 0 && (d_in % group_size) == 0)) {
         return false;
     }
@@ -10699,6 +11509,10 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                                ((packed_bits->nb[1] & 3) == 0) && ((((uintptr_t) packed_bits->data) & 3) == 0);
         const bool deq_r4_ok = (R == 4) && (L <= 12) && ((group_size & 7) == 0) && ((d_in & 7) == 0) &&
                                ((packed_bits->nb[1] & 3) == 0) && ((((uintptr_t) packed_bits->data) & 3) == 0);
+        const bool deq_r6_ok = (R == 6) && (L <= 12) && ((group_size & 15) == 0) && ((d_in & 15) == 0) &&
+                               ((packed_bits->nb[1] & 3) == 0) && ((((uintptr_t) packed_bits->data) & 3) == 0);
+        const bool deq_r8_ok = (R == 8) && (L <= 12) && ((group_size & 3) == 0) && ((d_in & 3) == 0) &&
+                               ((packed_bits->nb[1] & 3) == 0) && ((((uintptr_t) packed_bits->data) & 3) == 0);
         if (deq_r2_ok) {
             const dim3 grid_deq((unsigned) ((d_out + 3) / 4), 1u);
             nqf_qtip_dequant_r2_f16_kernel<<<grid_deq, 128u, shmem_cb, stream>>>(
@@ -10709,6 +11523,20 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         } else if (deq_r4_ok) {
             const dim3 grid_deq((unsigned) ((d_out + 3) / 4), 1u);
             nqf_qtip_dequant_r4_f16_kernel<<<grid_deq, 128u, shmem_cb, stream>>>(
+                (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                (const float *) codebook->data, w_f16.get(),
+                d_in, d_out, L, group_size,
+                packed_bits->nb[1], 0, scales->nb[1], 0, init_states->nb[1], 0, nullptr);
+        } else if (deq_r6_ok) {
+            const dim3 grid_deq((unsigned) ((d_out + 3) / 4), 1u);
+            nqf_qtip_dequant_r68_f16_kernel<6><<<grid_deq, 128u, shmem_cb, stream>>>(
+                (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                (const float *) codebook->data, w_f16.get(),
+                d_in, d_out, L, group_size,
+                packed_bits->nb[1], 0, scales->nb[1], 0, init_states->nb[1], 0, nullptr);
+        } else if (deq_r8_ok) {
+            const dim3 grid_deq((unsigned) ((d_out + 3) / 4), 1u);
+            nqf_qtip_dequant_r68_f16_kernel<8><<<grid_deq, 128u, shmem_cb, stream>>>(
                 (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                 (const float *) codebook->data, w_f16.get(),
                 d_in, d_out, L, group_size,
@@ -10807,6 +11635,53 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         return;
     }
 
+    const bool    can_r6      = (R == 6) && (L <= 12) && ((group_size & 15) == 0) && ((d_in & 15) == 0) &&
+                                ((packed_bits->nb[1] & 3) == 0) &&
+                                ((((uintptr_t) packed_bits->data) & 3) == 0) &&
+                                (n_tok <= 65535) &&
+                                (shmem_r2 <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+    const bool    can_r8      = (R == 8) && (L <= 12) && ((group_size & 3) == 0) && ((d_in & 3) == 0) &&
+                                ((packed_bits->nb[1] & 3) == 0) &&
+                                ((((uintptr_t) packed_bits->data) & 3) == 0) &&
+                                (n_tok <= 65535) &&
+                                (shmem_r2 <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+
+    if (can_r6 || can_r8) {
+        constexpr int BLOCK_THREADS    = 128;
+        const int     chunk_shift      = can_r6 ? 4 : 2;
+        const int32_t chunks_per_group = group_size >> chunk_shift;
+        const int64_t total_chunks     = (int64_t) d_in >> chunk_shift;
+        const bool    use_sw32         = (n_groups > 16) || ((total_chunks >= 64) && ((chunks_per_group & 1) == 0));
+        const int     sub_warp         = use_sw32 ? WARP_SIZE : 16;
+        int32_t       slices_shift     = 0;
+        if (n_groups < sub_warp) {
+            while ((n_groups << (slices_shift + 1)) <= sub_warp &&
+                   (chunks_per_group % (1 << (slices_shift + 1))) == 0) {
+                ++slices_shift;
+            }
+        }
+        auto launch_r68 = [&](auto r_tag, auto sw_tag) {
+            constexpr int R_VAL          = decltype(r_tag)::value;
+            constexpr int SUB_WARP       = decltype(sw_tag)::value;
+            constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
+            const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
+            nqf_qtip_mul_mat_r68_kernel<R_VAL, SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
+                (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
+                d_in, d_out, L, group_size, slices_shift,
+                packed_bits->nb[1], scales->nb[1], init_states->nb[1], x->nb[1], dst->nb[1]);
+        };
+        if (can_r6) {
+            if (!use_sw32) launch_r68(std::integral_constant<int, 6>{}, std::integral_constant<int, 16>{});
+            else           launch_r68(std::integral_constant<int, 6>{}, std::integral_constant<int, WARP_SIZE>{});
+        } else {
+            if (!use_sw32) launch_r68(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{});
+            else           launch_r68(std::integral_constant<int, 8>{}, std::integral_constant<int, WARP_SIZE>{});
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     constexpr int WARPS_PER_BLOCK = 4;
     const dim3    block(WARPS_PER_BLOCK * WARP_SIZE);
     const dim3    grid((unsigned) ((total_warps + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK));
@@ -10831,7 +11706,7 @@ bool ggml_cuda_qtip_mul_mat_id_supported(const ggml_tensor * op) {
     const ggml_tensor * x           = op->src[4];
     const ggml_tensor * ids         = op->src[5];
     if (!(packed_bits && scales && init_states && codebook && x && ids &&
-          d_in > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 &&
+          d_in > 0 && R >= 1 && R <= 8 && L >= R && L <= 12 &&
           group_size > 0 && (d_in % group_size) == 0)) {
         return false;
     }
@@ -10912,7 +11787,17 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
                             ((((uintptr_t) packed_bits->data) & 3) == 0) &&
                             (n_pairs <= 65535) &&
                             (shmem_cb <= smpb);
-    if (!can_r2 && !can_r4) {
+    const bool   can_r6   = (R == 6) && (L <= 12) && ((group_size & 15) == 0) && ((d_in & 15) == 0) &&
+                            ((packed_bits->nb[1] & 3) == 0) && ((packed_bits->nb[2] & 3) == 0) &&
+                            ((((uintptr_t) packed_bits->data) & 3) == 0) &&
+                            (n_pairs <= 65535) &&
+                            (shmem_cb <= smpb);
+    const bool   can_r8   = (R == 8) && (L <= 12) && ((group_size & 3) == 0) && ((d_in & 3) == 0) &&
+                            ((packed_bits->nb[1] & 3) == 0) && ((packed_bits->nb[2] & 3) == 0) &&
+                            ((((uintptr_t) packed_bits->data) & 3) == 0) &&
+                            (n_pairs <= 65535) &&
+                            (shmem_cb <= smpb);
+    if (!can_r2 && !can_r4 && !can_r6 && !can_r8) {
         return false;
     }
 
@@ -10975,6 +11860,175 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
         se_nb1         = se_weights->nb[1];
         se_nb2         = se_weights->nb[2];
         se_is_q8_0     = (se_weights->type == GGML_TYPE_Q8_0);
+    }
+
+    if (can_r6 || can_r8) {
+        const int dev_cc = ggml_cuda_info().devices[ctx.device].cc;
+        const bool use_moe_gemm_r68 = (n_tok >= 8) && !ctx.in_graph_capture &&
+                                      fast_fp16_hardware_available(dev_cc) &&
+                                      (n_pairs >= n_expert * 2) &&
+                                      (n_expert <= 65535);
+        if (use_moe_gemm_r68) {
+            if (se_weights_ptr != nullptr) {
+                return false;
+            }
+            cudaStream_t stream = ctx.stream();
+            const size_t n_ints = (size_t) (2 * n_expert + 2) + (size_t) (4 * n_pairs);
+            ggml_cuda_pool_alloc<int32_t> ws_alloc(ctx.pool(), n_ints);
+            int32_t *    ws              = ws_alloc.get();
+            int32_t *    d_offsets       = ws;
+            int32_t *    d_cursor        = d_offsets + (n_expert + 1);
+            int32_t *    d_invalid_count = d_cursor  + n_expert;
+            int32_t *    d_sorted_s      = d_invalid_count + 1;
+            int32_t *    d_sorted_t      = d_sorted_s + n_pairs;
+            int32_t *    d_invalid_s     = d_sorted_t + n_pairs;
+            int32_t *    d_invalid_t     = d_invalid_s + n_pairs;
+
+            nqf_qtip_group_pairs_kernel<<<1, 256, 0, stream>>>(
+                (const char *) ids->data, n_used, n_tok, n_expert,
+                ids->nb[0], ids->nb[1],
+                d_offsets, d_cursor, d_invalid_count,
+                d_sorted_s, d_sorted_t, d_invalid_s, d_invalid_t);
+
+            std::vector<int32_t> h_offsets((size_t) n_expert + 1);
+            CUDA_CHECK(cudaMemcpyAsync(h_offsets.data(), d_offsets, ((size_t) n_expert + 1) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            const int64_t n_valid_pairs = (int64_t) h_offsets[(size_t) n_expert];
+            ggml_cuda_pool_alloc<half>  x_sorted_f16(ctx.pool(), (size_t) std::max<int64_t>(1, n_valid_pairs) * (size_t) d_in);
+            ggml_cuda_pool_alloc<float> y_sorted_f32(ctx.pool(), (size_t) std::max<int64_t>(1, n_valid_pairs) * (size_t) d_out);
+
+            if (n_valid_pairs > 0) {
+                const int64_t x_items = ((d_in & 3) == 0) ? (d_in >> 2) : d_in;
+                const dim3    grid_gx((unsigned) std::min<int64_t>((x_items + 255) / 256, 65535), (unsigned) n_valid_pairs);
+                nqf_qtip_gather_x_f16_kernel<<<grid_gx, 256u, 0, stream>>>(
+                    (const char *) x->data, x_sorted_f16.get(), d_in, n_x, n_valid_pairs,
+                    x->nb[1], x->nb[2], d_sorted_s, d_sorted_t);
+
+                std::vector<int32_t> active_e;
+                active_e.reserve((size_t) n_expert);
+                for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
+                    if (h_offsets[(size_t) e + 1] > h_offsets[(size_t) e]) {
+                        active_e.push_back(e);
+                    }
+                }
+
+                const size_t w_exp_elems = (size_t) d_out * (size_t) d_in;
+                const size_t w_exp_bytes = w_exp_elems * sizeof(half);
+                const size_t max_chunk   = std::max<size_t>(1, (32ULL << 20) / std::max<size_t>(1, w_exp_bytes));
+                const size_t chunk_cap   = std::min<size_t>(max_chunk, active_e.size());
+                ggml_cuda_pool_alloc<half> w_chunk_f16(ctx.pool(), chunk_cap * w_exp_elems);
+
+                int32_t * d_active_e = d_cursor;
+                CUDA_CHECK(cudaMemcpyAsync(d_active_e, active_e.data(), active_e.size() * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream));
+
+                for (size_t base_i = 0; base_i < active_e.size(); base_i += chunk_cap) {
+                    const size_t cur_chunk = std::min<size_t>(chunk_cap, active_e.size() - base_i);
+                    const dim3   grid_deq((unsigned) ((d_out + 3) / 4), (unsigned) cur_chunk);
+                    if (can_r6) {
+                        nqf_qtip_dequant_r68_f16_kernel<6><<<grid_deq, 128u, shmem_cb, stream>>>(
+                            (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                            (const float *) codebook->data, w_chunk_f16.get(),
+                            d_in, d_out, L, group_size,
+                            packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
+                            init_states->nb[1], init_states->nb[2], d_active_e + base_i);
+                    } else {
+                        nqf_qtip_dequant_r68_f16_kernel<8><<<grid_deq, 128u, shmem_cb, stream>>>(
+                            (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                            (const float *) codebook->data, w_chunk_f16.get(),
+                            d_in, d_out, L, group_size,
+                            packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
+                            init_states->nb[1], init_states->nb[2], d_active_e + base_i);
+                    }
+
+                    for (size_t ci = 0; ci < cur_chunk; ++ci) {
+                        const int32_t e       = active_e[base_i + ci];
+                        const int64_t p_start = (int64_t) h_offsets[(size_t) e];
+                        const int64_t mt      = (int64_t) h_offsets[(size_t) e + 1] - p_start;
+                        nqf_gemm_f16_f32(
+                            ctx, stream,
+                            w_chunk_f16.get() + ci * w_exp_elems,
+                            x_sorted_f16.get() + p_start * d_in,
+                            y_sorted_f32.get() + p_start * d_out,
+                            d_out, mt, d_in, d_out);
+                    }
+                }
+            }
+
+            const dim3 grid_sc((unsigned) ((d_out + 255) / 256), (unsigned) std::max<int64_t>(1, n_valid_pairs));
+            nqf_qtip_scatter_y_f32_kernel<<<grid_sc, 256u, 0, stream>>>(
+                y_sorted_f32.get(), (const char *) x->data, (const char *) ids->data, (char *) dst->data,
+                d_out, n_x, n_valid_pairs,
+                x->nb[1], x->nb[2], ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
+                d_sorted_s, d_sorted_t, d_invalid_count, d_invalid_s, d_invalid_t,
+                csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1);
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+
+        const bool   use_sx      = (shmem_cb + (size_t) d_in * sizeof(float)) <= smpb;
+        const bool   x_vec4_ok   = ((((uintptr_t) x->data) & 15) == 0) &&
+                                   ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
+        const size_t se_q8_shmem = (se_weights_ptr != nullptr && se_is_q8_0 && d_in <= 4096)
+            ? ((size_t) (d_in >> 2) * sizeof(int) + (size_t) (d_in / QK8_0) * sizeof(float))
+            : 0;
+        const size_t shmem_r68   = std::max<size_t>(shmem_cb + (use_sx ? (size_t) d_in * sizeof(float) : 0), se_q8_shmem);
+        if ((!use_sx && !x_vec4_ok) || (se_weights_ptr != nullptr && !x_vec4_ok) || shmem_r68 > smpb) {
+            return false;
+        }
+
+        constexpr int BLOCK_THREADS    = 128;
+        const int     chunk_shift      = can_r6 ? 4 : 2;
+        const int32_t chunks_per_group = group_size >> chunk_shift;
+        const int64_t total_chunks     = (int64_t) d_in >> chunk_shift;
+        const bool    use_sw32         = (n_groups > 16) || ((total_chunks >= 64) && ((chunks_per_group & 1) == 0));
+        const int     sub_warp         = use_sw32 ? WARP_SIZE : 16;
+
+        int32_t slices_shift = 0;
+        if (n_groups < sub_warp) {
+            while ((n_groups << (slices_shift + 1)) <= sub_warp &&
+                   (chunks_per_group % (1 << (slices_shift + 1))) == 0) {
+                ++slices_shift;
+            }
+        }
+
+        const int se_kind = (se_weights_ptr == nullptr) ? NQF_SE_NONE : (se_is_q8_0 ? NQF_SE_Q8_0 : NQF_SE_Q4_K);
+        auto launch_r68 = [&](auto r_tag, auto sw_tag, auto se_tag, auto sx_tag) {
+            constexpr int  R_VAL          = decltype(r_tag)::value;
+            constexpr int  SUB_WARP       = decltype(sw_tag)::value;
+            constexpr int  SE_KIND        = decltype(se_tag)::value;
+            constexpr bool USE_SX         = decltype(sx_tag)::value;
+            constexpr int  ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * 2;
+            const dim3     grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
+            nqf_qtip_mul_mat_id_r68_kernel<R_VAL, SUB_WARP, SE_KIND, USE_SX><<<grid, BLOCK_THREADS, shmem_r68, ctx.stream()>>>(
+                (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
+                (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
+                d_in, d_out, n_used, n_x, n_expert, L, group_size, slices_shift,
+                packed_bits->nb[1], packed_bits->nb[2], scales->nb[1], scales->nb[2],
+                init_states->nb[1], init_states->nb[2], x->nb[1], x->nb[2],
+                ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2],
+                csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+                se_ids_ptr, n_se, se_weights_ptr, se_nb1, se_nb2);
+        };
+        auto dispatch_sx = [&](auto r_tag, auto sw_tag, auto se_tag) {
+            if (use_sx) launch_r68(r_tag, sw_tag, se_tag, std::integral_constant<bool, true>{});
+            else        launch_r68(r_tag, sw_tag, se_tag, std::integral_constant<bool, false>{});
+        };
+        auto dispatch_se = [&](auto r_tag, auto sw_tag) {
+            if      (se_kind == NQF_SE_NONE) dispatch_sx(r_tag, sw_tag, std::integral_constant<int, NQF_SE_NONE>{});
+            else if (se_kind == NQF_SE_Q8_0) dispatch_sx(r_tag, sw_tag, std::integral_constant<int, NQF_SE_Q8_0>{});
+            else                             dispatch_sx(r_tag, sw_tag, std::integral_constant<int, NQF_SE_Q4_K>{});
+        };
+        auto dispatch_sw = [&](auto r_tag) {
+            if (!use_sw32) dispatch_se(r_tag, std::integral_constant<int, 16>{});
+            else           dispatch_se(r_tag, std::integral_constant<int, WARP_SIZE>{});
+        };
+        if (can_r6) dispatch_sw(std::integral_constant<int, 6>{});
+        else        dispatch_sw(std::integral_constant<int, 8>{});
+        CUDA_CHECK(cudaGetLastError());
+        return true;
     }
 
     if (can_r4) {

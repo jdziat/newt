@@ -13453,7 +13453,6 @@ void ggml_compute_forward_littlebit_mul_mat_id(
     auto expert_of = [&](int64_t pair) {
         const int64_t s = pair % n_used, t = pair / n_used;
         const int32_t e = *(const int32_t *) ((const char *) ids->data + s * ids->nb[0] + t * ids->nb[1]);
-        GGML_ASSERT(e >= 0 && e < n_expert);
         return (int64_t) e;
     };
 
@@ -13470,6 +13469,12 @@ void ggml_compute_forward_littlebit_mul_mat_id(
             const int64_t pair = item / prb;
             const int64_t jb   = item % prb;
             const int64_t e    = expert_of(pair);
+            if (e < 0 || e >= n_expert) {
+                for (int bit = 0; bit < 8; ++bit) {
+                    a[pair * pstride + jb * 8 + bit] = 0.0f;
+                }
+                continue;
+            }
             const int64_t s = pair % n_used, t = pair / n_used;
             const float * xb = (const float *) ((const char *) x->data + (s % n_x) * x->nb[1] + t * x->nb[2]);
             const uint8_t * vb = (const uint8_t *) pv->data + e * pv->nb[2];
@@ -13497,6 +13502,12 @@ void ggml_compute_forward_littlebit_mul_mat_id(
             const int64_t pair = item / d_out;
             const int64_t k    = item % d_out;
             const int64_t e    = expert_of(pair);
+            if (e < 0 || e >= n_expert) {
+                if (!accum) {
+                    ((float *) dst->data)[pair * d_out + k] = 0.0f;
+                }
+                continue;
+            }
             const uint8_t * urow = (const uint8_t *) pu->data + e * pu->nb[2] + k * pu->nb[1];
             const float hk = GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) ((const char *) ph->data + e * ph->nb[1]))[k]);
             const float * ab = a + pair * pstride;
@@ -14055,7 +14066,10 @@ void ggml_compute_forward_tequila_mul_mat_id(
         const int64_t s    = pair % n_used;
         const int64_t t    = pair / n_used;
         const int32_t e    = *(const int32_t *) ((const char *) ids->data + s * ids->nb[0] + t * ids->nb[1]);
-        GGML_ASSERT(e >= 0 && e < n_expert);
+        if (e < 0 || e >= n_expert) {
+            ((float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]))[r] = 0.0f;
+            continue;
+        }
         const int64_t ix1  = s % n_x;
         const float   * x_col = (const float   *) ((const char *) x->data + ix1 * x->nb[1] + t * x->nb[2]);
         const uint8_t * p_row = (const uint8_t *) ((const char *) packed->data + r * packed->nb[1] + (int64_t) e * packed->nb[2]);
@@ -14283,11 +14297,10 @@ void ggml_compute_forward_sparse_csr_mul_mat_id(
         }
         const int32_t e     = *(const int32_t *) ids->data;
         float       * y_col = (float *) dst->data;
-        if (e < 0) {
+        if (e < 0 || e >= n_expert) {
             memset(y_col + r0, 0, (size_t) (r1 - r0) * sizeof(float));
             return;
         }
-        GGML_ASSERT(e < n_expert);
         const int32_t * rp_e  = rp + (int64_t) e * d_out;
         const float   * x_col = (const float *) x->data;
         if (is_f16) {
@@ -14334,12 +14347,11 @@ void ggml_compute_forward_sparse_csr_mul_mat_id(
         const int64_t t    = pair / n_used;
         const int32_t e    = *(const int32_t *) ((const char *) ids->data + s * ids->nb[0] + t * ids->nb[1]);
         float       * y_col = (float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]);
-        if (e < 0) {
+        if (e < 0 || e >= n_expert) {
             memset(y_col + r0, 0, (size_t) (r1 - r0) * sizeof(float));
             w += (r1 - r0);
             continue;
         }
-        GGML_ASSERT(e < n_expert);
         const int32_t * rp_e  = rp + (int64_t) e * d_out;
         const int64_t   ix1   = s % n_x;
         const float   * x_col = (const float *) ((const char *) x->data + ix1 * x->nb[1] + t * x->nb[2]);
@@ -14884,9 +14896,8 @@ static inline double nqf_cpu_flute_dot_row(
         int64_t             d_in,
         int32_t             bits,
         int32_t             group_size) {
-    const int64_t vals_per_byte = 8 / bits;
-    const int64_t n_groups      = d_in / group_size;
-    const int64_t grp_bytes     = group_size / vals_per_byte;
+    const int64_t n_groups  = d_in / group_size;
+    const int64_t grp_bytes = ((int64_t) group_size * (int64_t) bits) / 8;
     double acc = 0.0;
 
     if (bits == 2) {
@@ -14902,7 +14913,7 @@ static inline double nqf_cpu_flute_dot_row(
             }
             acc += sc * gsum;
         }
-    } else {
+    } else if (bits == 4) {
         for (int64_t g = 0; g < n_groups; ++g) {
             const double sc = (double) GGML_CPU_FP16_TO_FP32(scales_row[g]);
             double gsum = 0.0;
@@ -14911,6 +14922,36 @@ static inline double nqf_cpu_flute_dot_row(
                 const float * lv = vec_lut + (size_t) w_row[bi] * 2;
                 const float * x2 = x_col + bi * 2;
                 gsum += (double) x2[0] * (double) lv[0] + (double) x2[1] * (double) lv[1];
+            }
+            acc += sc * gsum;
+        }
+    } else if (bits == 6) {
+        const int64_t grp_quads = group_size / 4;
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const double sc = (double) GGML_CPU_FP16_TO_FP32(scales_row[g]);
+            const uint8_t * wg = w_row + g * grp_bytes;
+            const float *   xg = x_col + g * group_size;
+            double gsum = 0.0;
+            for (int64_t q = 0; q < grp_quads; ++q) {
+                const uint32_t u = (uint32_t) wg[q * 3 + 0] |
+                                  ((uint32_t) wg[q * 3 + 1] << 8) |
+                                  ((uint32_t) wg[q * 3 + 2] << 16);
+                const float * x4 = xg + q * 4;
+                gsum += (double) x4[0] * (double) vec_lut[ u        & 63u]
+                      + (double) x4[1] * (double) vec_lut[(u >>  6) & 63u]
+                      + (double) x4[2] * (double) vec_lut[(u >> 12) & 63u]
+                      + (double) x4[3] * (double) vec_lut[(u >> 18) & 63u];
+            }
+            acc += sc * gsum;
+        }
+    } else {
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const double sc = (double) GGML_CPU_FP16_TO_FP32(scales_row[g]);
+            const uint8_t * wg = w_row + g * group_size;
+            const float *   xg = x_col + g * group_size;
+            double gsum = 0.0;
+            for (int64_t k = 0; k < group_size; ++k) {
+                gsum += (double) xg[k] * (double) vec_lut[wg[k]];
             }
             acc += sc * gsum;
         }
@@ -15987,11 +16028,10 @@ static inline void nqf_cpu_build_expert_batches(
     for (int64_t t = 0; t < n_tok; ++t) {
         for (int64_t s = 0; s < n_used; ++s) {
             const int32_t e = *(const int32_t *) ((const char *) ids->data + (size_t) s * ids->nb[0] + (size_t) t * ids->nb[1]);
-            if (e < 0) {
+            if (e < 0 || e >= n_expert) {
                 skipped_pairs.push_back(t * n_used + s);
                 continue;
             }
-            GGML_ASSERT(e < n_expert);
             counts[e]++;
             active_total++;
         }
@@ -16014,7 +16054,7 @@ static inline void nqf_cpu_build_expert_batches(
     for (int64_t t = 0; t < n_tok; ++t) {
         for (int64_t s = 0; s < n_used; ++s) {
             const int32_t e = *(const int32_t *) ((const char *) ids->data + (size_t) s * ids->nb[0] + (size_t) t * ids->nb[1]);
-            if (e >= 0) {
+            if (e >= 0 && e < n_expert) {
                 grouped[cursor[e]++] = t * n_used + s;
             }
         }
@@ -16165,7 +16205,10 @@ void ggml_compute_forward_nestquant_e8_mul_mat_id(
         const int64_t s    = pair % n_used;
         const int64_t t    = pair / n_used;
         const int32_t e    = *(const int32_t *) ((const char *) ids->data + (size_t) s * ids->nb[0] + (size_t) t * ids->nb[1]);
-        GGML_ASSERT(e >= 0 && e < n_expert);
+        if (e < 0 || e >= n_expert) {
+            ((float *) ((char *) dst->data + (size_t) s * dst->nb[1] + (size_t) t * dst->nb[2]))[r] = 0.0f;
+            continue;
+        }
         const int64_t ix1  = s % n_x;
         const float * x_col = (const float *) ((const char *) x->data + (size_t) ix1 * x->nb[1] + (size_t) t * x->nb[2]);
         const void *        c_row = (const void *)        ((const char *) codes->data  + (size_t) r * codes->nb[1]  + (size_t) e * codes->nb[2]);
@@ -16204,13 +16247,14 @@ void ggml_compute_forward_flute_lut_mul_mat(
     const int64_t d_in  = x->ne[0];
     const int64_t d_out = dst->ne[0];
     const int64_t n_tok = dst->ne[1];
-    GGML_ASSERT(bits == 2 || bits == 4);
-    const int64_t vals_per_byte = 8 / bits;
+    GGML_ASSERT(bits == 2 || bits == 4 || bits == 6 || bits == 8);
+    const int64_t k_bytes   = (d_in * bits) / 8;
+    const int64_t lut_elems = (bits == 2) ? (256 * 4) : (bits == 4) ? (256 * 2) : (bits == 6) ? 64 : 256;
     GGML_ASSERT(group_size > 0 && (group_size % 4) == 0 && d_in > 0 && (d_in % group_size) == 0 && d_out > 0 && rank >= 0);
     GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[2] == 1 && dst->ne[3] == 1);
-    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == d_in / vals_per_byte && packed->ne[1] == d_out && ggml_is_contiguous_rows(packed));
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == k_bytes && packed->ne[1] == d_out && ggml_is_contiguous_rows(packed));
     GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && ggml_is_contiguous_rows(scales));
-    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte && ggml_is_contiguous(vec_lut));
+    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems && ggml_is_contiguous(vec_lut));
     GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] == n_tok && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float));
     if (rank > 0) {
         GGML_ASSERT(l1 && l2 && l1->type == GGML_TYPE_F16 && l2->type == GGML_TYPE_F16);
@@ -16453,13 +16497,14 @@ void ggml_compute_forward_flute_lut_mul_mat_id(
     const int64_t n_tok    = dst->ne[2];
     const int64_t n_expert = packed->ne[2];
     const int64_t n_x      = x->ne[1];
-    GGML_ASSERT(bits == 2 || bits == 4);
-    const int64_t vals_per_byte = 8 / bits;
+    GGML_ASSERT(bits == 2 || bits == 4 || bits == 6 || bits == 8);
+    const int64_t k_bytes   = (d_in * bits) / 8;
+    const int64_t lut_elems = (bits == 2) ? (256 * 4) : (bits == 4) ? (256 * 2) : (bits == 6) ? 64 : 256;
     GGML_ASSERT(group_size > 0 && (group_size % 4) == 0 && d_in > 0 && (d_in % group_size) == 0 && d_out > 0 && n_expert > 0 && n_x > 0 && rank >= 0);
     GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[3] == 1);
-    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == d_in / vals_per_byte && packed->ne[1] == d_out && ggml_is_contiguous_rows(packed));
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && packed->ne[0] == k_bytes && packed->ne[1] == d_out && ggml_is_contiguous_rows(packed));
     GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == d_in / group_size && scales->ne[1] == d_out && scales->ne[2] == n_expert && ggml_is_contiguous_rows(scales));
-    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == 256 * vals_per_byte && ggml_is_contiguous(vec_lut));
+    GGML_ASSERT(vec_lut->type == GGML_TYPE_F32 && vec_lut->ne[0] == lut_elems && ggml_is_contiguous(vec_lut));
     GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[2] == n_tok && x->ne[3] == 1 && x->nb[0] == sizeof(float));
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_used && ids->ne[1] == n_tok && ids->ne[0] % n_x == 0);
     if (rank > 0) {
@@ -16499,11 +16544,10 @@ void ggml_compute_forward_flute_lut_mul_mat_id(
         }
         const int32_t e = *(const int32_t *) ids->data;
         float * y_col = (float *) dst->data;
-        if (e < 0) {
+        if (e < 0 || e >= n_expert) {
             memset(y_col + r0, 0, (size_t) (r1 - r0) * sizeof(float));
             return;
         }
-        GGML_ASSERT(e < n_expert);
         const float * x_col = (const float *) x->data;
         const char  * p_e   = (const char *) packed->data + (size_t) e * packed->nb[2];
         const char  * s_e   = (const char *) scales->data + (size_t) e * scales->nb[2];
@@ -16851,7 +16895,7 @@ void ggml_compute_forward_qtip_mul_mat(
     const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
     const int64_t n_groups  = (int64_t) d_in / group_size;
     const int64_t cb_size   = (int64_t) 1 << L;
-    GGML_ASSERT(d_in > 0 && d_out > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0);
+    GGML_ASSERT(d_in > 0 && d_out > 0 && R >= 1 && R <= 8 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0);
     GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[2] == 1 && dst->ne[3] == 1);
     GGML_ASSERT(packed_bits->type == GGML_TYPE_I8 && packed_bits->ne[0] == row_bytes && packed_bits->ne[1] == d_out && ggml_is_contiguous_rows(packed_bits));
     GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == n_groups && scales->ne[1] == d_out && ggml_is_contiguous_rows(scales));
@@ -17008,7 +17052,7 @@ void ggml_compute_forward_qtip_mul_mat_id(
     const int64_t row_bytes = ((int64_t) d_in * R + 7) / 8;
     const int64_t n_groups  = (int64_t) d_in / group_size;
     const int64_t cb_size   = (int64_t) 1 << L;
-    GGML_ASSERT(d_in > 0 && d_out > 0 && n_expert > 0 && n_x > 0 && R >= 1 && R <= 4 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0);
+    GGML_ASSERT(d_in > 0 && d_out > 0 && n_expert > 0 && n_x > 0 && R >= 1 && R <= 8 && L >= R && L <= 12 && group_size > 0 && (d_in % group_size) == 0);
     GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[3] == 1);
     GGML_ASSERT(packed_bits->type == GGML_TYPE_I8 && packed_bits->ne[0] == row_bytes && packed_bits->ne[1] == d_out && ggml_is_contiguous_rows(packed_bits));
     GGML_ASSERT(scales->type == GGML_TYPE_F16 && scales->ne[0] == n_groups && scales->ne[1] == d_out && scales->ne[2] == n_expert && ggml_is_contiguous_rows(scales));
@@ -17039,11 +17083,10 @@ void ggml_compute_forward_qtip_mul_mat_id(
         }
         const int32_t e = *(const int32_t *) ids->data;
         float * y_col = (float *) dst->data;
-        if (e < 0) {
+        if (e < 0 || e >= n_expert) {
             memset(y_col + r0, 0, (size_t) (r1 - r0) * sizeof(float));
             return;
         }
-        GGML_ASSERT(e < n_expert);
         const float * x_col = (const float *) x->data;
         const char  * p_e   = (const char *) packed_bits->data + (size_t) e * packed_bits->nb[2];
         const char  * s_e   = (const char *) scales->data      + (size_t) e * scales->nb[2];
@@ -17917,11 +17960,10 @@ static void nqf_cpu_build_moe_batches(
     for (int64_t t = 0; t < n_tok; ++t) {
         for (int64_t s = 0; s < n_used; ++s) {
             const int32_t e = *(const int32_t *) ((const char *) ids->data + (size_t) s * ids->nb[0] + (size_t) t * ids->nb[1]);
-            if (e < 0) {
+            if (e < 0 || e >= n_expert) {
                 skipped_pairs.push_back(t * n_used + s);
                 continue;
             }
-            GGML_ASSERT(e < n_expert);
             counts[e]++;
             total++;
         }
@@ -17945,7 +17987,7 @@ static void nqf_cpu_build_moe_batches(
     for (int64_t t = 0; t < n_tok; ++t) {
         for (int64_t s = 0; s < n_used; ++s) {
             const int32_t e = *(const int32_t *) ((const char *) ids->data + (size_t) s * ids->nb[0] + (size_t) t * ids->nb[1]);
-            if (e < 0) {
+            if (e < 0 || e >= n_expert) {
                 continue;
             }
             grp[cur[e]++] = t * n_used + s;
@@ -18007,11 +18049,10 @@ void ggml_compute_forward_moe_overlay_fused(
         }
         const int32_t e = *(const int32_t *) ids->data;
         float * y_col = (float *) dst->data;
-        if (e < 0) {
+        if (e < 0 || e >= proj.n_expert) {
             memset(y_col + r0, 0, (size_t) (r1 - r0) * sizeof(float));
             return;
         }
-        GGML_ASSERT(e < proj.n_expert);
         const float * x_col = (const float *) x->data;
         const int32_t se_slot = proj.find_se_slot(e);
 
@@ -18151,11 +18192,10 @@ void ggml_compute_forward_moe_gate_up_swiglu_fused(
         }
         const int32_t e = *(const int32_t *) ids->data;
         float * y_col = (float *) dst->data;
-        if (e < 0) {
+        if (e < 0 || e >= gate.n_expert) {
             memset(y_col + r0, 0, (size_t) (r1 - r0) * sizeof(float));
             return;
         }
-        GGML_ASSERT(e < gate.n_expert);
         const float * x_col = (const float *) x->data;
         const int32_t g_se = gate.find_se_slot(e);
         const int32_t u_se = up.find_se_slot(e);

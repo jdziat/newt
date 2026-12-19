@@ -1013,7 +1013,7 @@ static inline llama_qtip_trellis_packed llama_qtip_trellis_quantize(
         int           group_size    = 256,
         uint64_t      codebook_seed = 0x51544950ULL) {
     llama_qtip_trellis_packed out;
-    if (W == nullptr || d_out <= 0 || d_in <= 0 || L < R || L > 12 || R < 1 || R > 4 ||
+    if (W == nullptr || d_out <= 0 || d_in <= 0 || L < R || L > 12 || R < 1 || R > 8 ||
         group_size <= 0 || (d_in % group_size) != 0) {
         return out;
     }
@@ -1039,6 +1039,9 @@ static inline llama_qtip_trellis_packed llama_qtip_trellis_quantize(
 
     std::vector<float>    dp_prev(n_states);
     std::vector<float>    dp_curr(n_states);
+    const size_t          n_low = n_states >> (unsigned) R;
+    std::vector<float>    best_c_low(n_low);
+    std::vector<uint16_t> best_p_low(n_low);
     std::vector<uint16_t> backptr((size_t) group_size * n_states);
     std::vector<uint8_t>  seq_syms((size_t) group_size);
     std::vector<float>    seq_vals((size_t) group_size);
@@ -1074,10 +1077,9 @@ static inline llama_qtip_trellis_packed llama_qtip_trellis_quantize(
                     const float y_t = grp[t] * inv_sc;
                     uint16_t * bp_t = backptr.data() + (size_t) t * n_states;
 
-                    for (size_t s_next = 0; s_next < n_states; ++s_next) {
-                        const size_t base_prev = s_next >> (unsigned) R;
+                    for (size_t base_prev = 0; base_prev < n_low; ++base_prev) {
                         float    best_c = std::numeric_limits<float>::infinity();
-                        uint16_t best_p = 0;
+                        uint16_t best_p = (uint16_t) base_prev;
                         for (int h = 0; h < n_branch; ++h) {
                             const size_t ps = base_prev | ((size_t) h << (unsigned) hi_shift);
                             const float  c  = dp_prev[ps];
@@ -1086,9 +1088,15 @@ static inline llama_qtip_trellis_packed llama_qtip_trellis_quantize(
                                 best_p = (uint16_t) ps;
                             }
                         }
-                        const float diff = y_t - out.codebook[s_next];
-                        dp_curr[s_next] = best_c + diff * diff;
-                        bp_t[s_next]    = best_p;
+                        best_c_low[base_prev] = best_c;
+                        best_p_low[base_prev] = best_p;
+                    }
+
+                    for (size_t s_next = 0; s_next < n_states; ++s_next) {
+                        const size_t base_prev = s_next >> (unsigned) R;
+                        const float  diff      = y_t - out.codebook[s_next];
+                        dp_curr[s_next] = best_c_low[base_prev] + diff * diff;
+                        bp_t[s_next]    = best_p_low[base_prev];
                     }
                     std::swap(dp_prev, dp_curr);
                 }
@@ -1147,7 +1155,7 @@ static inline llama_qtip_trellis_packed llama_qtip_greedy_quantize(
         int           group_size    = 256,
         uint64_t      codebook_seed = 0x51544950ULL) {
     llama_qtip_trellis_packed out;
-    if (W == nullptr || d_out <= 0 || d_in <= 0 || L < R || L > 12 || R < 1 || R > 4 ||
+    if (W == nullptr || d_out <= 0 || d_in <= 0 || L < R || L > 12 || R < 1 || R > 8 ||
         group_size <= 0 || (d_in % group_size) != 0) {
         return out;
     }
@@ -1217,7 +1225,7 @@ static inline void llama_qtip_trellis_dequant(
         float *                                W_out) {
     if (W_out == nullptr || packed.d_out <= 0 || packed.d_in <= 0 ||
         packed.group_size <= 0 || (packed.d_in % packed.group_size) != 0 ||
-        packed.L < packed.R || packed.L > 12 || packed.R < 1 || packed.R > 4) {
+        packed.L < packed.R || packed.L > 12 || packed.R < 1 || packed.R > 8) {
         return;
     }
     const int    d_out      = packed.d_out;
@@ -1251,21 +1259,37 @@ static inline void llama_qtip_trellis_dequant(
 }
 
 // ============================================================================
-// 5. FLUTE-Style Pre-Expanded SRAM-LUT Packing (2-bit & 4-bit)
+// 5. FLUTE-Style Pre-Expanded SRAM-LUT Packing (2-bit, 4-bit, 6-bit & 8-bit)
 // ============================================================================
+
+static inline bool llama_flute_valid_bits(int bits) {
+    return bits == 2 || bits == 4 || bits == 6 || bits == 8;
+}
+
+static inline size_t llama_flute_lut_elems(int bits) {
+    if (bits == 2) return 256u * 4u;
+    if (bits == 4) return 256u * 2u;
+    if (bits == 6) return 64u;
+    if (bits == 8) return 256u;
+    return 0u;
+}
+
+static inline int llama_flute_row_bytes(int d_in, int bits) {
+    return (int) (((int64_t) d_in * (int64_t) bits) / 8);
+}
 
 struct llama_flute_packed {
     int d_out      = 0;
     int d_in       = 0;
-    int bits       = 2;   // 2 (4 weights/byte, vec_lut [256, 4]) or 4 (2 weights/byte, vec_lut [256, 2])
+    int bits       = 2;   // 2 (4 w/B, lut 1024), 4 (2 w/B, lut 512), 6 (4 w/3B, lut 64), or 8 (1 w/B, lut 256)
     int group_size = 128; // multiple of 4, divides d_in
 
     std::vector<float>    scalar_lut;     // [2^bits]
-    std::vector<float>    vec_lut;        // [256 * (8 / bits)] pre-expanded byte -> vector LUT
+    std::vector<float>    vec_lut;        // [lut_elems(bits)] pre-expanded byte -> vector LUT (or scalar LUT for 6/8-bit)
     std::vector<uint8_t>  packed_weights; // [d_out, d_in * bits / 8]
     std::vector<uint16_t> scales_f16;     // [d_out, d_in / group_size]
 
-    int vals_per_byte() const { return 8 / bits; }
+    int vals_per_byte() const { return (bits == 2) ? 4 : (bits == 4) ? 2 : (bits == 8) ? 1 : 0; }
 };
 
 static inline std::vector<float> llama_flute_default_codebook(int bits) {
@@ -1273,13 +1297,63 @@ static inline std::vector<float> llama_flute_default_codebook(int bits) {
         // Exact 2-bit Gaussian Lloyd-Max optimal centroids (Max 1960)
         return { -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f };
     }
-    // Exact 4-bit Gaussian Lloyd-Max optimal centroids (Max 1960, 16 levels)
-    return {
-        -2.7325900f, -2.0690100f, -1.6180400f, -1.2562000f,
-        -0.9423400f, -0.6567600f, -0.3880500f, -0.1284000f,
-         0.1284000f,  0.3880500f,  0.6567600f,  0.9423400f,
-         1.2562000f,  1.6180400f,  2.0690100f,  2.7325900f
+    if (bits == 4) {
+        // Exact 4-bit Gaussian Lloyd-Max optimal centroids (Max 1960, 16 levels)
+        return {
+            -2.7325900f, -2.0690100f, -1.6180400f, -1.2562000f,
+            -0.9423400f, -0.6567600f, -0.3880500f, -0.1284000f,
+             0.1284000f,  0.3880500f,  0.6567600f,  0.9423400f,
+             1.2562000f,  1.6180400f,  2.0690100f,  2.7325900f
+        };
+    }
+    // Exact 6-bit (64-level) or 8-bit (256-level) Gaussian Lloyd-Max optimal centroids
+    const int K = 1 << bits;
+    std::vector<double> c((size_t) K);
+    for (int i = 0; i < K; ++i) {
+        c[(size_t) i] = llama_nq_detail::inv_norm_cdf(((double) i + 0.5) / (double) K);
+    }
+    constexpr double inv_sqrt2   = 0.70710678118654752440;
+    constexpr double inv_sqrt2pi = 0.39894228040143267794;
+    auto norm_prob_interval = [&](double a, double b, bool a_neg_inf, bool b_pos_inf) -> double {
+        if (a_neg_inf) {
+            return (b <= 0.0) ? (0.5 * std::erfc(-b * inv_sqrt2)) : (1.0 - 0.5 * std::erfc(b * inv_sqrt2));
+        }
+        if (b_pos_inf) {
+            return (a >= 0.0) ? (0.5 * std::erfc(a * inv_sqrt2)) : (1.0 - 0.5 * std::erfc(-a * inv_sqrt2));
+        }
+        if (a >= 0.0) {
+            return 0.5 * (std::erfc(a * inv_sqrt2) - std::erfc(b * inv_sqrt2));
+        }
+        if (b <= 0.0) {
+            return 0.5 * (std::erfc(-b * inv_sqrt2) - std::erfc(-a * inv_sqrt2));
+        }
+        return 1.0 - 0.5 * std::erfc(-a * inv_sqrt2) - 0.5 * std::erfc(b * inv_sqrt2);
     };
+    std::vector<double> t((size_t) K + 1, 0.0);
+    for (int iter = 0; iter < 40; ++iter) {
+        for (int i = 1; i < K; ++i) {
+            t[(size_t) i] = 0.5 * (c[(size_t) i - 1] + c[(size_t) i]);
+        }
+        for (int i = 0; i < K; ++i) {
+            const bool a_inf = (i == 0);
+            const bool b_inf = (i == K - 1);
+            const double a   = t[(size_t) i];
+            const double b   = t[(size_t) i + 1];
+            const double pa  = a_inf ? 0.0 : (inv_sqrt2pi * std::exp(-0.5 * a * a));
+            const double pb  = b_inf ? 0.0 : (inv_sqrt2pi * std::exp(-0.5 * b * b));
+            const double mass = norm_prob_interval(a, b, a_inf, b_inf);
+            if (mass > 1e-15) {
+                c[(size_t) i] = (pa - pb) / mass;
+            }
+        }
+    }
+    std::vector<float> out((size_t) K);
+    for (int i = 0; i < K / 2; ++i) {
+        const double sym = 0.5 * (c[(size_t) (K - 1 - i)] - c[(size_t) i]);
+        out[(size_t) i]           = (float) (-sym);
+        out[(size_t) (K - 1 - i)] = (float) ( sym);
+    }
+    return out;
 }
 
 static inline std::vector<float> llama_flute_build_vec_lut(const float * scalar_lut, int bits) {
@@ -1293,12 +1367,21 @@ static inline std::vector<float> llama_flute_build_vec_lut(const float * scalar_
         }
         return v;
     }
-    std::vector<float> v(256 * 2);
-    for (int b = 0; b < 256; ++b) {
-        v[(size_t) b * 2 + 0] = scalar_lut[(b >> 0) & 15];
-        v[(size_t) b * 2 + 1] = scalar_lut[(b >> 4) & 15];
+    if (bits == 4) {
+        std::vector<float> v(256 * 2);
+        for (int b = 0; b < 256; ++b) {
+            v[(size_t) b * 2 + 0] = scalar_lut[(b >> 0) & 15];
+            v[(size_t) b * 2 + 1] = scalar_lut[(b >> 4) & 15];
+        }
+        return v;
     }
-    return v;
+    if (bits == 6) {
+        return std::vector<float>(scalar_lut, scalar_lut + 64);
+    }
+    if (bits == 8) {
+        return std::vector<float>(scalar_lut, scalar_lut + 256);
+    }
+    return {};
 }
 
 static inline llama_flute_packed llama_flute_pack_lut_weights(
@@ -1309,7 +1392,7 @@ static inline llama_flute_packed llama_flute_pack_lut_weights(
         int           group_size = 128,
         const float * custom_lut = nullptr) {
     llama_flute_packed out;
-    if (W == nullptr || d_out <= 0 || d_in <= 0 || (bits != 2 && bits != 4) ||
+    if (W == nullptr || d_out <= 0 || d_in <= 0 || !llama_flute_valid_bits(bits) ||
         group_size <= 0 || (group_size % 4) != 0 || (d_in % group_size) != 0) {
         return out;
     }
@@ -1326,10 +1409,9 @@ static inline llama_flute_packed llama_flute_pack_lut_weights(
     }
     out.vec_lut = llama_flute_build_vec_lut(out.scalar_lut.data(), bits);
 
-    const int vals_per_byte = 8 / bits;
-    const int k_bytes       = d_in / vals_per_byte;
-    const int n_groups      = d_in / group_size;
-    const int grp_bytes     = group_size / vals_per_byte;
+    const int k_bytes   = llama_flute_row_bytes(d_in, bits);
+    const int n_groups  = d_in / group_size;
+    const int grp_bytes = llama_flute_row_bytes(group_size, bits);
 
     out.packed_weights.assign((size_t) d_out * (size_t) k_bytes, 0);
     out.scales_f16.assign((size_t) d_out * (size_t) n_groups, 0);
@@ -1424,10 +1506,26 @@ static inline llama_flute_packed llama_flute_pack_lut_weights(
                                        ((idx_buf[(size_t) b * 4 + 2] & 3u) << 4) |
                                        ((idx_buf[(size_t) b * 4 + 3] & 3u) << 6));
                 }
-            } else {
+            } else if (bits == 4) {
                 for (int b = 0; b < grp_bytes; ++b) {
                     dst[b] = (uint8_t) ((idx_buf[(size_t) b * 2 + 0] & 15u) |
                                        ((idx_buf[(size_t) b * 2 + 1] & 15u) << 4));
+                }
+            } else if (bits == 6) {
+                const int n_quads = group_size / 4;
+                for (int q = 0; q < n_quads; ++q) {
+                    const uint32_t u =
+                         ((uint32_t) (idx_buf[(size_t) q * 4 + 0] & 63u)) |
+                        (((uint32_t) (idx_buf[(size_t) q * 4 + 1] & 63u)) << 6) |
+                        (((uint32_t) (idx_buf[(size_t) q * 4 + 2] & 63u)) << 12) |
+                        (((uint32_t) (idx_buf[(size_t) q * 4 + 3] & 63u)) << 18);
+                    dst[q * 3 + 0] = (uint8_t) ( u        & 0xFFu);
+                    dst[q * 3 + 1] = (uint8_t) ((u >>  8) & 0xFFu);
+                    dst[q * 3 + 2] = (uint8_t) ((u >> 16) & 0xFFu);
+                }
+            } else {
+                for (int b = 0; b < grp_bytes; ++b) {
+                    dst[b] = idx_buf[(size_t) b];
                 }
             }
         }
@@ -1440,17 +1538,17 @@ static inline void llama_flute_dequant(
         const llama_flute_packed & packed,
         float *                         W_out) {
     if (W_out == nullptr || packed.d_out <= 0 || packed.d_in <= 0 ||
-        (packed.bits != 2 && packed.bits != 4) ||
+        !llama_flute_valid_bits(packed.bits) ||
         packed.group_size <= 0 || (packed.group_size % 4) != 0 || (packed.d_in % packed.group_size) != 0) {
         return;
     }
-    const int vals_per_byte = packed.vals_per_byte();
-    const int k_bytes       = packed.d_in / vals_per_byte;
-    const int n_groups      = packed.d_in / packed.group_size;
-    const int grp_bytes     = packed.group_size / vals_per_byte;
+    const int    k_bytes   = llama_flute_row_bytes(packed.d_in, packed.bits);
+    const int    n_groups  = packed.d_in / packed.group_size;
+    const int    grp_bytes = llama_flute_row_bytes(packed.group_size, packed.bits);
+    const size_t req_lut   = llama_flute_lut_elems(packed.bits);
     if (packed.packed_weights.size() < (size_t) packed.d_out * (size_t) k_bytes ||
         packed.scales_f16.size() < (size_t) packed.d_out * (size_t) n_groups ||
-        packed.vec_lut.size() < 256u * (size_t) vals_per_byte) {
+        packed.vec_lut.size() < req_lut) {
         return;
     }
 
@@ -1461,12 +1559,28 @@ static inline void llama_flute_dequant(
         for (int g = 0; g < n_groups; ++g) {
             const float sc = llama_nq_fp16_to_fp32(
                 packed.scales_f16[(size_t) m * (size_t) n_groups + (size_t) g]);
-            for (int b = 0; b < grp_bytes; ++b) {
-                const uint8_t code = src_row[(size_t) g * (size_t) grp_bytes + (size_t) b];
-                const float * lv   = packed.vec_lut.data() + (size_t) code * (size_t) vals_per_byte;
-                float *       outp = dst_row + (size_t) (g * grp_bytes + b) * (size_t) vals_per_byte;
-                for (int j = 0; j < vals_per_byte; ++j) {
-                    outp[j] = sc * lv[j];
+            if (packed.bits == 6) {
+                const int n_quads = packed.group_size / 4;
+                const uint8_t * src_g = src_row + (size_t) g * (size_t) grp_bytes;
+                float *         dst_g = dst_row + (size_t) g * (size_t) packed.group_size;
+                for (int q = 0; q < n_quads; ++q) {
+                    const uint32_t u = (uint32_t) src_g[q * 3 + 0] |
+                                      ((uint32_t) src_g[q * 3 + 1] << 8) |
+                                      ((uint32_t) src_g[q * 3 + 2] << 16);
+                    dst_g[q * 4 + 0] = sc * packed.vec_lut[ u        & 63u];
+                    dst_g[q * 4 + 1] = sc * packed.vec_lut[(u >>  6) & 63u];
+                    dst_g[q * 4 + 2] = sc * packed.vec_lut[(u >> 12) & 63u];
+                    dst_g[q * 4 + 3] = sc * packed.vec_lut[(u >> 18) & 63u];
+                }
+            } else {
+                const int vals_per_byte = packed.vals_per_byte();
+                for (int b = 0; b < grp_bytes; ++b) {
+                    const uint8_t code = src_row[(size_t) g * (size_t) grp_bytes + (size_t) b];
+                    const float * lv   = packed.vec_lut.data() + (size_t) code * (size_t) vals_per_byte;
+                    float *       outp = dst_row + (size_t) (g * grp_bytes + b) * (size_t) vals_per_byte;
+                    for (int j = 0; j < vals_per_byte; ++j) {
+                        outp[j] = sc * lv[j];
+                    }
                 }
             }
         }
@@ -1480,17 +1594,17 @@ static inline void llama_flute_matmul_ref(
         int                             N,
         double *                        Y_f64) {
     if (X == nullptr || Y_f64 == nullptr || N <= 0 || packed.d_out <= 0 || packed.d_in <= 0 ||
-        (packed.bits != 2 && packed.bits != 4) ||
+        !llama_flute_valid_bits(packed.bits) ||
         packed.group_size <= 0 || (packed.group_size % 4) != 0 || (packed.d_in % packed.group_size) != 0) {
         return;
     }
-    const int vals_per_byte = packed.vals_per_byte();
-    const int k_bytes       = packed.d_in / vals_per_byte;
-    const int n_groups      = packed.d_in / packed.group_size;
-    const int grp_bytes     = packed.group_size / vals_per_byte;
+    const int    k_bytes   = llama_flute_row_bytes(packed.d_in, packed.bits);
+    const int    n_groups  = packed.d_in / packed.group_size;
+    const int    grp_bytes = llama_flute_row_bytes(packed.group_size, packed.bits);
+    const size_t req_lut   = llama_flute_lut_elems(packed.bits);
     if (packed.packed_weights.size() < (size_t) packed.d_out * (size_t) k_bytes ||
         packed.scales_f16.size() < (size_t) packed.d_out * (size_t) n_groups ||
-        packed.vec_lut.size() < 256u * (size_t) vals_per_byte) {
+        packed.vec_lut.size() < req_lut) {
         return;
     }
 
@@ -1503,12 +1617,28 @@ static inline void llama_flute_matmul_ref(
                 const double sc = (double) llama_nq_fp16_to_fp32(
                     packed.scales_f16[(size_t) m * (size_t) n_groups + (size_t) g]);
                 double gsum = 0.0;
-                for (int b = 0; b < grp_bytes; ++b) {
-                    const uint8_t code = w_row[(size_t) g * (size_t) grp_bytes + (size_t) b];
-                    const float * lv   = packed.vec_lut.data() + (size_t) code * (size_t) vals_per_byte;
-                    const float * xv   = x_row + (size_t) (g * grp_bytes + b) * (size_t) vals_per_byte;
-                    for (int j = 0; j < vals_per_byte; ++j) {
-                        gsum += (double) xv[j] * (double) lv[j];
+                if (packed.bits == 6) {
+                    const int n_quads = packed.group_size / 4;
+                    const uint8_t * wg = w_row + (size_t) g * (size_t) grp_bytes;
+                    const float *   xg = x_row + (size_t) g * (size_t) packed.group_size;
+                    for (int q = 0; q < n_quads; ++q) {
+                        const uint32_t u = (uint32_t) wg[q * 3 + 0] |
+                                          ((uint32_t) wg[q * 3 + 1] << 8) |
+                                          ((uint32_t) wg[q * 3 + 2] << 16);
+                        gsum += (double) xg[q * 4 + 0] * (double) packed.vec_lut[ u        & 63u]
+                              + (double) xg[q * 4 + 1] * (double) packed.vec_lut[(u >>  6) & 63u]
+                              + (double) xg[q * 4 + 2] * (double) packed.vec_lut[(u >> 12) & 63u]
+                              + (double) xg[q * 4 + 3] * (double) packed.vec_lut[(u >> 18) & 63u];
+                    }
+                } else {
+                    const int vals_per_byte = packed.vals_per_byte();
+                    for (int b = 0; b < grp_bytes; ++b) {
+                        const uint8_t code = w_row[(size_t) g * (size_t) grp_bytes + (size_t) b];
+                        const float * lv   = packed.vec_lut.data() + (size_t) code * (size_t) vals_per_byte;
+                        const float * xv   = x_row + (size_t) (g * grp_bytes + b) * (size_t) vals_per_byte;
+                        for (int j = 0; j < vals_per_byte; ++j) {
+                            gsum += (double) xv[j] * (double) lv[j];
+                        }
                     }
                 }
                 acc += sc * gsum;

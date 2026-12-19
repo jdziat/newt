@@ -1364,6 +1364,9 @@ struct common_speculative_state_zaya_diff : public common_speculative_state {
     int32_t  mask_token      = 4;
     bool     use_mask_block  = false;
     bool     use_single_fwd  = false;
+    bool     use_adl         = false;
+    bool     adl_has_obs     = false;
+    float    adl_ema_acc     = 4.0f;
     int32_t  last_n_draft    = 0;
     int32_t  last_n_accepted = -1;
 
@@ -1399,6 +1402,8 @@ struct common_speculative_state_zaya_diff : public common_speculative_state {
             esf = getenv("LLAMA_ZAYA_DIFF_SINGLE_FORWARD");
         }
         use_single_fwd = (mask_token >= 0) && (!esf || esf[0] != '0');
+        const char * eadl = getenv("LLAMA_ZAYA_DIFF_ADL");
+        use_adl = (eadl && eadl[0] != '\0' && eadl[0] != '0');
     }
 
     llama_tokens draft_from_canvas(
@@ -1450,6 +1455,8 @@ struct common_speculative_state_zaya_diff : public common_speculative_state {
         GGML_UNUSED(prompt);
         last_n_draft    = 0;
         last_n_accepted = -1;
+        adl_has_obs     = false;
+        adl_ema_acc     = std::max<float>(2.0f, 0.5f * (float) std::max<int32_t>(2, block_size - 1));
     }
 
     void draft(
@@ -1464,6 +1471,10 @@ struct common_speculative_state_zaya_diff : public common_speculative_state {
         }
 
         int32_t n_draft = std::min<int32_t>(params.n_max, block_size - 1);
+        if (use_adl && adl_has_obs) {
+            const int32_t adl_target = std::clamp<int32_t>((int32_t) std::ceil(adl_ema_acc) + 2, 2, block_size - 1);
+            n_draft = std::min<int32_t>(n_draft, adl_target);
+        }
         const int32_t rb_max = llama_memory_spec_rollback_max(llama_get_memory(ctx_tgt));
         if (rb_max > 0) {
             n_draft = std::min<int32_t>(n_draft, rb_max);
@@ -1536,6 +1547,10 @@ struct common_speculative_state_zaya_diff : public common_speculative_state {
 
     void accept(uint16_t n_accepted) override {
         last_n_accepted = (int32_t) n_accepted;
+        if (use_adl) {
+            adl_ema_acc = adl_has_obs ? (0.7f * adl_ema_acc + 0.3f * (float) n_accepted) : (float) n_accepted;
+            adl_has_obs = true;
+        }
     }
 };
 
@@ -3428,7 +3443,8 @@ void common_speculative_accept(common_speculative * spec, uint16_t n_accepted) {
     common_speculative_state * impl = spec->curr_impl;
 
     if (n_accepted == 0) {
-        if (impl != nullptr && impl->type == COMMON_SPECULATIVE_TYPE_PEARL) {
+        if (impl != nullptr && (impl->type == COMMON_SPECULATIVE_TYPE_PEARL ||
+                                impl->type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF)) {
             common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
             impl->accept(0);
             impl->n_call_accept++;
@@ -3513,6 +3529,10 @@ int32_t common_speculative_zaya_sf_draft_len(const common_speculative * spec, in
     const int32_t rb_max = llama_memory_spec_rollback_max(llama_get_memory(z->ctx_tgt));
     if (rb_max > 0) {
         k = std::min<int32_t>(k, rb_max);
+    }
+    if (z->use_adl && z->adl_has_obs && k > 1) {
+        const int32_t adl_cap = std::clamp<int32_t>((int32_t) std::lround(z->adl_ema_acc + 1.5f), 1, k);
+        k = std::min<int32_t>(k, adl_cap);
     }
     return k;
 }

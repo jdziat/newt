@@ -331,12 +331,13 @@ static void test_flute_2d(ggml_backend_t backend, const char * bname) {
     const int d_out = 96;
 
     struct cfg_t { int bits; int gs; };
-    const cfg_t cfgs[] = { { 2, 128 }, { 2, 64 }, { 4, 64 } };
+    const cfg_t cfgs[] = { { 2, 128 }, { 2, 64 }, { 4, 64 }, { 6, 128 }, { 6, 64 }, { 8, 128 }, { 8, 64 } };
 
     for (const auto & cfg : cfgs) {
-        const int bits = cfg.bits;
-        const int gs   = cfg.gs;
-        const int vpb  = 8 / bits;
+        const int bits      = cfg.bits;
+        const int gs        = cfg.gs;
+        const int k_bytes   = llama_flute_row_bytes(d_in, bits);
+        const int lut_elems = (int) llama_flute_lut_elems(bits);
 
         for (int rank : { 0, 16 }) {
             for (int n_tok : { 1, 9 }) {
@@ -357,9 +358,9 @@ static void test_flute_2d(ggml_backend_t backend, const char * bname) {
                 ggml_init_params p = { 4u * 1024 * 1024, nullptr, true };
                 ggml_context * ctx = ggml_init(p);
 
-                ggml_tensor * t_packed = ggml_new_tensor_2d(ctx, GGML_TYPE_I8,  d_in / vpb, d_out);
-                ggml_tensor * t_scales = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, d_in / gs,  d_out);
-                ggml_tensor * t_lut    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256 * vpb);
+                ggml_tensor * t_packed = ggml_new_tensor_2d(ctx, GGML_TYPE_I8,  k_bytes,   d_out);
+                ggml_tensor * t_scales = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, d_in / gs, d_out);
+                ggml_tensor * t_lut    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, lut_elems);
                 ggml_tensor * t_x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_in, n_tok);
                 ggml_tensor * t_l1     = rank > 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F16, rank, d_out) : nullptr;
                 ggml_tensor * t_l2     = rank > 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F16, d_in, rank)  : nullptr;
@@ -392,7 +393,7 @@ static void test_flute_2d(ggml_backend_t backend, const char * bname) {
             }
         }
     }
-    std::printf("  [%s] 3. GGML_OP_FLUTE_LUT_MUL_MAT (bits=2,4; gs=64,128; svdq r=0,16): ok\n", bname);
+    std::printf("  [%s] 3. GGML_OP_FLUTE_LUT_MUL_MAT (bits=2,4,6,8; gs=64,128; svdq r=0,16): ok\n", bname);
 }
 
 // ============================================================================
@@ -406,14 +407,14 @@ static void test_flute_id(ggml_backend_t backend, const char * bname) {
     const int n_used   = 4;
     const int gs       = 128;
 
-    for (int bits : { 2, 4 }) {
-        const int vpb     = 8 / bits;
-        const size_t k_b  = (size_t) (d_in / vpb);
-        const size_t n_g  = (size_t) (d_in / gs);
+    for (int bits : { 2, 4, 6, 8 }) {
+        const size_t k_b       = (size_t) llama_flute_row_bytes(d_in, bits);
+        const int    lut_elems = (int) llama_flute_lut_elems(bits);
+        const size_t n_g       = (size_t) (d_in / gs);
 
         for (int rank : { 0, 8 }) {
             for (int n_x : { 1, 4 }) {
-                for (int n_tok : { 1, 5 }) {
+                for (int n_tok : { 1, 5, 16 }) {
                     std::vector<llama_flute_packed> experts((size_t) n_expert);
                     std::vector<uint8_t>  packed_all((size_t) n_expert * (size_t) d_out * k_b);
                     std::vector<uint16_t> scales_all((size_t) n_expert * (size_t) d_out * n_g);
@@ -466,9 +467,9 @@ static void test_flute_id(ggml_backend_t backend, const char * bname) {
                     ggml_init_params p = { 4u * 1024 * 1024, nullptr, true };
                     ggml_context * ctx = ggml_init(p);
 
-                    ggml_tensor * t_packed = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  d_in / vpb, d_out, n_expert);
-                    ggml_tensor * t_scales = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d_in / gs,  d_out, n_expert);
-                    ggml_tensor * t_lut    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256 * vpb);
+                    ggml_tensor * t_packed = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  (int64_t) k_b, d_out, n_expert);
+                    ggml_tensor * t_scales = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d_in / gs,     d_out, n_expert);
+                    ggml_tensor * t_lut    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, lut_elems);
                     ggml_tensor * t_x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_in, n_x, n_tok);
                     ggml_tensor * t_ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
                     ggml_tensor * t_l1     = rank > 0 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F16, rank, d_out, n_expert) : nullptr;
@@ -509,7 +510,7 @@ static void test_flute_id(ggml_backend_t backend, const char * bname) {
             }
         }
     }
-    std::printf("  [%s] 4. GGML_OP_FLUTE_LUT_MUL_MAT_ID (bits=2,4; svdq r=0,8; n_x=1,4): ok\n", bname);
+    std::printf("  [%s] 4. GGML_OP_FLUTE_LUT_MUL_MAT_ID (bits=2,4,6,8; svdq r=0,8; n_x=1,4; n_tok=1,5,16): ok\n", bname);
 }
 
 // ============================================================================
@@ -521,6 +522,10 @@ static void test_qtip_2d(ggml_backend_t backend, const char * bname) {
     const qcfg_t cfgs[] = {
         { 256, 48, 10, 2, 128 },
         { 256, 48, 10, 4, 128 },
+        { 256, 48, 10, 6, 128 },
+        { 128, 32,  8, 6,  64 },
+        { 256, 48, 10, 8, 128 },
+        { 128, 32,  8, 8,  64 },
         { 128, 32,  8, 3,  64 },
     };
 
@@ -592,7 +597,7 @@ static void test_qtip_2d(ggml_backend_t backend, const char * bname) {
             ggml_free(ctx);
         }
     }
-    std::printf("  [%s] 5. GGML_OP_QTIP_MUL_MAT (L=10/R=2 & L=8/R=3): ok\n", bname);
+    std::printf("  [%s] 5. GGML_OP_QTIP_MUL_MAT (L=10/R=2,4,6,8 & L=8/R=3,6,8): ok\n", bname);
 }
 
 // ============================================================================
@@ -614,6 +619,8 @@ static void test_qtip_id(ggml_backend_t backend, const char * bname) {
     const qid_cfg_t cfgs[] = {
         {  256, 32,  8, 4, 10, 2, 128, false, false },
         {  512, 48, 16, 8, 10, 2, 256, true,  true  },
+        {  256, 32,  8, 4, 10, 6, 128, true,  true  },
+        {  256, 32,  8, 4, 10, 8, 128, true,  true  },
         { 1024, 32,  8, 4, 10, 2, 128, false, false },
         { 2048, 32, 16, 8, 10, 2, 256, true,  false },
     };
@@ -744,7 +751,7 @@ static void test_qtip_id(ggml_backend_t backend, const char * bname) {
             }
         }
     }
-    std::printf("  [%s] 6. GGML_OP_QTIP_MUL_MAT_ID (L=10/R=2; gs=128,256; d_in=256..2048; bias): ok\n", bname);
+    std::printf("  [%s] 6. GGML_OP_QTIP_MUL_MAT_ID (L=10/R=2,6,8; gs=128,256; d_in=256..2048; bias): ok\n", bname);
 }
 
 // ============================================================================
@@ -1474,7 +1481,7 @@ static void test_flute_4b_zaya_v95(ggml_backend_t backend, const char * bname) {
 }
 
 // ============================================================================
-// 11. FLUTE 4b MoE Gate+Up+SwiGLU Fusion (Plain Model E & + bias + Q8_0 SE)
+// 11. FLUTE 4b/6b/8b MoE Gate+Up+SwiGLU Fusion (Plain Model E & + bias + Q8_0 SE)
 // ============================================================================
 
 static void test_flute_4b_gate_up_swiglu(ggml_backend_t backend, const char * bname) {
@@ -1483,11 +1490,12 @@ static void test_flute_4b_gate_up_swiglu(ggml_backend_t backend, const char * bn
     const int n_expert  = 8;
     const int n_used    = 4;
     const int n_se      = 2;
-    const int bits      = 4;
     const int gs        = 64;
-    const int packed_c  = (d_in * bits) / 8;
     const int n_groups  = d_in / gs;
-    const int lut_elems = 256 * (8 / bits);
+
+    for (int bits : { 4, 6, 8 }) {
+    const int packed_c  = (d_in * bits) / 8;
+    const int lut_elems = (int) llama_flute_lut_elems(bits);
 
     auto build_flute_stack = [&](uint32_t seed,
                                  std::vector<uint8_t> & packed_all,
@@ -1646,7 +1654,7 @@ static void test_flute_4b_gate_up_swiglu(ggml_backend_t backend, const char * bn
 
             std::vector<float> got = run_graph_f32(backend, gf, out);
             char lbl[160];
-            std::snprintf(lbl, sizeof(lbl), "[%s] flute_4b_gate_up_swiglu overlays=%d n_tok=%d", bname, (int) with_overlays, n_tok);
+            std::snprintf(lbl, sizeof(lbl), "[%s] flute_%db_gate_up_swiglu overlays=%d n_tok=%d", bname, bits, (int) with_overlays, n_tok);
             compare_f32_vs_f64(lbl, got, ref, with_overlays ? 2.5e-2 : 5e-3, with_overlays ? 2.5e-2 : 5e-3);
 
             ggml_free(gctx);
@@ -1654,7 +1662,8 @@ static void test_flute_4b_gate_up_swiglu(ggml_backend_t backend, const char * bn
             ggml_free(ctx);
         }
     }
-    std::printf("  [%s] 11. FLUTE 4b MoE Gate+Up+SwiGLU Fusion (Plain & +bias+Q8_0 SE): ok\n", bname);
+    }
+    std::printf("  [%s] 11. FLUTE 4b/6b/8b MoE Gate+Up+SwiGLU Fusion (Plain & +bias+Q8_0 SE): ok\n", bname);
 }
 
 // ============================================================================
@@ -2287,6 +2296,186 @@ static void test_native_q4k_moe_se_and_bias(ggml_backend_t backend, const char *
     std::printf("  [%s] 15. Native Q4_K 3D MoE + Q8_0 Super-Expert Bypass + lb.bias: ok\n", bname);
 }
 
+// ============================================================================
+// 16. Zero-Compute Skip-Expert Negative ID Sentinel (e == -1) on FLUTE, QTIP, E8
+// ============================================================================
+
+static void test_skip_expert_neg_id(ggml_backend_t backend, const char * bname) {
+    const int d_in = 128, d_out = 32, n_expert = 4, n_used = 2, n_tok = 3, gs = 64;
+    const auto X = make_random_f32((size_t) n_tok * d_in, 8801u);
+    const std::vector<int32_t> ids = { 0, -1, -1, 2, 3, -1 };
+
+    // (a) FLUTE 4b & 6b with e = -1 skip sentinel
+    for (int bits : { 4, 6 }) {
+        const int packed_c  = (d_in * bits) / 8;
+        const int n_groups  = d_in / gs;
+        const int lut_elems = (int) llama_flute_lut_elems(bits);
+        std::vector<uint8_t>  packed_all((size_t) n_expert * d_out * packed_c);
+        std::vector<uint16_t> scales_all((size_t) n_expert * d_out * n_groups);
+        std::vector<float>    vec_lut;
+        std::vector<std::vector<float>> W_hat((size_t) n_expert);
+        for (int e = 0; e < n_expert; ++e) {
+            auto We = make_random_f32((size_t) d_out * d_in, 8810u + (uint32_t) e + (uint32_t) bits * 31u);
+            auto fl = llama_flute_pack_lut_weights(We.data(), d_out, d_in, bits, gs, nullptr);
+            if (e == 0) vec_lut = fl.vec_lut;
+            std::memcpy(packed_all.data() + (size_t) e * d_out * packed_c, fl.packed_weights.data(), (size_t) d_out * packed_c);
+            std::memcpy(scales_all.data() + (size_t) e * d_out * n_groups, fl.scales_f16.data(), (size_t) d_out * n_groups * sizeof(uint16_t));
+            W_hat[(size_t) e].resize((size_t) d_out * d_in);
+            llama_flute_dequant(fl, W_hat[(size_t) e].data());
+        }
+        std::vector<double> ref((size_t) n_tok * n_used * d_out, 0.0);
+        for (int t = 0; t < n_tok; ++t) {
+            for (int s = 0; s < n_used; ++s) {
+                const int e = ids[(size_t) t * n_used + s];
+                if (e < 0 || e >= n_expert) continue;
+                for (int r = 0; r < d_out; ++r) {
+                    double acc = 0.0;
+                    for (int c = 0; c < d_in; ++c) {
+                        acc += (double) W_hat[(size_t) e][(size_t) r * d_in + c] * (double) X[(size_t) t * d_in + c];
+                    }
+                    ref[((size_t) t * n_used + s) * d_out + r] = acc;
+                }
+            }
+        }
+        ggml_init_params p = { 8u * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * tp   = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  packed_c, d_out, n_expert);
+        ggml_tensor * ts   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_groups, d_out, n_expert);
+        ggml_tensor * tlut = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, lut_elems);
+        ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_in, 1, n_tok);
+        ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(tp,   packed_all.data(), 0, packed_all.size());
+        ggml_backend_tensor_set(ts,   scales_all.data(), 0, scales_all.size() * sizeof(uint16_t));
+        ggml_backend_tensor_set(tlut, vec_lut.data(),    0, vec_lut.size() * sizeof(float));
+        ggml_backend_tensor_set(tx,   X.data(),          0, X.size() * sizeof(float));
+        ggml_backend_tensor_set(tids, ids.data(),        0, ids.size() * sizeof(int32_t));
+        ggml_context * gctx = ggml_init(p);
+        ggml_cgraph  * gf   = ggml_new_graph(gctx);
+        ggml_tensor  * y    = ggml_flute_lut_mul_mat_id(gctx, tp, ts, tlut, tx, tids, nullptr, nullptr, bits, gs);
+        ggml_build_forward_expand(gf, y);
+        std::vector<float> got = run_graph_f32(backend, gf, y);
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "[%s] skip_neg_id flute_%db", bname, bits);
+        compare_f32_vs_f64(lbl, got, ref, 1e-3, 1e-3);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // (b) QTIP R=4 & R=6 with e = -1 skip sentinel
+    for (int R : { 4, 6 }) {
+        const int L = 10, qgs = 128;
+        const int row_bytes = (d_in * R + 7) / 8;
+        const int n_groups  = d_in / qgs;
+        std::vector<uint8_t>  packed_all((size_t) n_expert * d_out * row_bytes);
+        std::vector<uint16_t> scales_all((size_t) n_expert * d_out * n_groups);
+        std::vector<uint16_t> init_all  ((size_t) n_expert * d_out * n_groups);
+        std::vector<float>    cb;
+        std::vector<std::vector<float>> W_hat((size_t) n_expert);
+        for (int e = 0; e < n_expert; ++e) {
+            auto We = make_random_f32((size_t) d_out * d_in, 8910u + (uint32_t) e * 13u + (uint32_t) R * 7u);
+            auto qt = llama_qtip_trellis_quantize(We.data(), d_out, d_in, L, R, qgs);
+            if (e == 0) cb = qt.codebook;
+            std::memcpy(packed_all.data() + (size_t) e * d_out * row_bytes, qt.packed_bits.data(), (size_t) d_out * row_bytes);
+            std::memcpy(scales_all.data() + (size_t) e * d_out * n_groups,  qt.scales_f16.data(),  (size_t) d_out * n_groups * sizeof(uint16_t));
+            std::memcpy(init_all.data()   + (size_t) e * d_out * n_groups,  qt.init_states.data(), (size_t) d_out * n_groups * sizeof(uint16_t));
+            W_hat[(size_t) e].resize((size_t) d_out * d_in);
+            llama_qtip_trellis_dequant(qt, W_hat[(size_t) e].data());
+        }
+        std::vector<double> ref((size_t) n_tok * n_used * d_out, 0.0);
+        for (int t = 0; t < n_tok; ++t) {
+            for (int s = 0; s < n_used; ++s) {
+                const int e = ids[(size_t) t * n_used + s];
+                if (e < 0 || e >= n_expert) continue;
+                for (int r = 0; r < d_out; ++r) {
+                    double acc = 0.0;
+                    for (int c = 0; c < d_in; ++c) {
+                        acc += (double) W_hat[(size_t) e][(size_t) r * d_in + c] * (double) X[(size_t) t * d_in + c];
+                    }
+                    ref[((size_t) t * n_used + s) * d_out + r] = acc;
+                }
+            }
+        }
+        ggml_init_params p = { 8u * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * tp   = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  row_bytes, d_out, n_expert);
+        ggml_tensor * ts   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_groups,  d_out, n_expert);
+        ggml_tensor * ti   = ggml_new_tensor_3d(ctx, GGML_TYPE_I16, n_groups,  d_out, n_expert);
+        ggml_tensor * tcb  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) cb.size());
+        ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_in, 1, n_tok);
+        ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(tp,   packed_all.data(), 0, packed_all.size());
+        ggml_backend_tensor_set(ts,   scales_all.data(), 0, scales_all.size() * sizeof(uint16_t));
+        ggml_backend_tensor_set(ti,   init_all.data(),   0, init_all.size() * sizeof(uint16_t));
+        ggml_backend_tensor_set(tcb,  cb.data(),         0, cb.size() * sizeof(float));
+        ggml_backend_tensor_set(tx,   X.data(),          0, X.size() * sizeof(float));
+        ggml_backend_tensor_set(tids, ids.data(),        0, ids.size() * sizeof(int32_t));
+        ggml_context * gctx = ggml_init(p);
+        ggml_cgraph  * gf   = ggml_new_graph(gctx);
+        ggml_tensor  * y    = ggml_qtip_mul_mat_id(gctx, tp, ts, ti, tcb, tx, tids, d_in, L, R, qgs);
+        ggml_build_forward_expand(gf, y);
+        std::vector<float> got = run_graph_f32(backend, gf, y);
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "[%s] skip_neg_id qtip_r%d", bname, R);
+        compare_f32_vs_f64(lbl, got, ref, 1e-3, 1e-3);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // (c) NestQuant E8 q=2 with e = -1 skip sentinel (non-Vulkan backends)
+    if (std::strncmp(bname, "Vulkan", 6) != 0) {
+        const int q = 2, e8_gs = 64;
+        const int n_blks8  = d_in / 8;
+        const int n_groups = d_in / e8_gs;
+        std::vector<llama_nestquant_e8_packed> experts((size_t) n_expert);
+        std::vector<uint8_t>  codes_all((size_t) n_expert * d_out * n_blks8);
+        std::vector<uint16_t> scales_all((size_t) n_expert * d_out * n_groups);
+        for (int e = 0; e < n_expert; ++e) {
+            auto We = make_random_f32((size_t) d_out * d_in, 8960u + (uint32_t) e * 17u);
+            experts[(size_t) e] = llama_nestquant_e8_pack(We.data(), d_out, d_in, q, e8_gs, 0);
+            std::memcpy(codes_all.data()  + (size_t) e * d_out * n_blks8,  experts[(size_t) e].codes_q2.data(),   (size_t) d_out * n_blks8);
+            std::memcpy(scales_all.data() + (size_t) e * d_out * n_groups, experts[(size_t) e].scales_f16.data(), (size_t) d_out * n_groups * sizeof(uint16_t));
+        }
+        std::vector<double> ref((size_t) n_tok * n_used * d_out, 0.0);
+        for (int t = 0; t < n_tok; ++t) {
+            for (int s = 0; s < n_used; ++s) {
+                const int e = ids[(size_t) t * n_used + s];
+                if (e < 0 || e >= n_expert) continue;
+                std::vector<double> y_e((size_t) d_out, 0.0);
+                llama_nestquant_e8_matmul_ref(experts[(size_t) e], X.data() + (size_t) t * d_in, 1, y_e.data(), true);
+                std::memcpy(ref.data() + ((size_t) t * n_used + s) * d_out, y_e.data(), (size_t) d_out * sizeof(double));
+            }
+        }
+        ggml_init_params p = { 8u * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * tc   = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,  n_blks8,  d_out, n_expert);
+        ggml_tensor * ts   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_groups, d_out, n_expert);
+        ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_in, 1, n_tok);
+        ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(tc,   codes_all.data(),  0, codes_all.size());
+        ggml_backend_tensor_set(ts,   scales_all.data(), 0, scales_all.size() * sizeof(uint16_t));
+        ggml_backend_tensor_set(tx,   X.data(),          0, X.size() * sizeof(float));
+        ggml_backend_tensor_set(tids, ids.data(),        0, ids.size() * sizeof(int32_t));
+        ggml_context * gctx = ggml_init(p);
+        ggml_cgraph  * gf   = ggml_new_graph(gctx);
+        ggml_tensor  * y    = ggml_nestquant_e8_mul_mat_id(gctx, tc, ts, tx, tids, nullptr, nullptr, q, e8_gs, 0);
+        ggml_build_forward_expand(gf, y);
+        std::vector<float> got = run_graph_f32(backend, gf, y);
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "[%s] skip_neg_id nestquant_e8_q2", bname);
+        compare_f32_vs_f64(lbl, got, ref, 1e-3, 1e-3);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    std::printf("  [%s] 16. Zero-Compute Skip-Expert Negative ID Sentinel (e=-1 on FLUTE 4b/6b, QTIP R=4/6 & NestQuant E8): ok\n", bname);
+}
+
 static void run_all_on_backend(ggml_backend_t backend, const char * bname) {
     std::printf("Running NestQuant E8 + FLUTE + QTIP + SVDQuant GGML op tests on backend: %s\n", bname);
     const bool is_vulkan = (std::strncmp(bname, "Vulkan", 6) == 0);
@@ -2307,6 +2496,7 @@ static void run_all_on_backend(ggml_backend_t backend, const char * bname) {
     test_kda_conv_1_and_inplace_kda_step(backend, bname);
     test_q4x_hc_q8_0_and_moe_shexp_hc_combine(backend, bname);
     test_native_q4k_moe_se_and_bias(backend, bname);
+    test_skip_expert_neg_id(backend, bname);
 }
 
 int main() {

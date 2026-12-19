@@ -3,6 +3,7 @@
 #include "../llama-memory-hybrid.h"
 
 #include <cmath>
+#include <cstdlib>
 
 // Exact ZAYA1.5-8B-Diffusion forward graph (modeling_zaya.py):
 //   - Input residual scaling: (embed_tokens + in_bias) * in_scale
@@ -408,18 +409,62 @@ llm_build_zaya::llm_build_zaya(const llama_model & model, const llm_graph_params
             ggml_tensor * r_probs  = ggml_soft_max(ctx0, r_logits);
             ggml_tensor * r_biased = ggml_add(ctx0, r_probs, zw.gate_bal_bias);
 
+            // Optional ZEDA/CASE calibrated skip-expert #16 bias (default 0.0 = 100% lossless)
+            static const float zaya_skip_bias = []() -> float {
+                const char * e = std::getenv("LLAMA_ZAYA_SKIP_BIAS");
+                return (e && e[0] != '\0') ? std::strtof(e, nullptr) : 0.0f;
+            }();
+            if (zaya_skip_bias != 0.0f && r_biased->ne[0] == n_expert + 1) {
+                ggml_tensor * skip_row = ggml_view_2d(
+                        ctx0, r_biased, 1, n_tokens, r_biased->nb[1], (size_t) n_expert * sizeof(float));
+                ggml_tensor * skip_shifted = ggml_scale_bias(ctx0, skip_row, 1.0f, zaya_skip_bias);
+                r_biased = ggml_set_2d(
+                        ctx0, r_biased, skip_shifted, r_biased->nb[1], (size_t) n_expert * sizeof(float));
+            }
+
             ggml_tensor * selected = ggml_argsort_top_k(ctx0, r_biased, n_expert_used); // [n_expert_used, n_tokens] I32
             ggml_tensor * weights  = ggml_get_rows(
                 ctx0,
                 ggml_reshape_3d(ctx0, r_probs, 1, n_expert + 1, n_tokens),
                 selected); // [1, n_expert_used, n_tokens]
 
-            // Mask trailing skip expert (idx == n_expert -> weight = 0, idx clamped to [0, n_expert - 1])
-            ggml_tensor * idx_f   = ggml_cast(ctx0, selected, GGML_TYPE_F32);
-            ggml_tensor * valid_f = ggml_clamp(ctx0, ggml_scale_bias(ctx0, idx_f, -1.0f, float(n_expert)), 0.0f, 1.0f);
-            valid_f = ggml_reshape_3d(ctx0, valid_f, 1, n_expert_used, n_tokens);
+            // Mask trailing skip expert (idx == n_expert -> weight = 0).
+            // When all 3 MoE projections use FLUTE, QTIP, or NestQuant-E8 (whose CPU/CUDA/HIP/Metal/Vulkan
+            // kernels all short-circuit e < 0 -> 0.0f without touching weights) and have no get_rows overlays,
+            // emit sentinel idx = -1 for true zero-compute skip-expert execution; otherwise clamp to [0, n_expert - 1].
+            auto zaya_exps_skip_safe = [&](const ggml_tensor * w) -> bool {
+                if (tequila && tequila->find(w) != tequila->end()) {
+                    return false;
+                }
+                const llama_littlebit_linear * lb = find_littlebit_linear(w);
+                if (!lb) {
+                    return false;
+                }
+                if (lb->bias || lb->shared.u || lb->se_ids || lb->se_weights ||
+                    lb->tucker.is_active() || lb->primary.u ||
+                    lb->tequila.packed || lb->tequila.is_bitcos() || lb->tdmoe.core) {
+                    return false;
+                }
+                return lb->flute.packed != nullptr ||
+                       lb->qtip.packed_bits != nullptr || lb->nestquant_e8.codes != nullptr;
+            };
+            const bool can_zero_compute_skip =
+                zaya_exps_skip_safe(lw.ffn_up_exps) &&
+                zaya_exps_skip_safe(lw.ffn_gate_exps) &&
+                zaya_exps_skip_safe(lw.ffn_down_exps);
+
+            ggml_tensor * idx_f    = ggml_cast(ctx0, selected, GGML_TYPE_F32);
+            ggml_tensor * valid_2d = ggml_clamp(ctx0, ggml_scale_bias(ctx0, idx_f, -1.0f, float(n_expert)), 0.0f, 1.0f);
+            ggml_tensor * valid_f  = ggml_reshape_3d(ctx0, valid_2d, 1, n_expert_used, n_tokens);
             weights = ggml_mul(ctx0, weights, valid_f);
-            ggml_tensor * safe_idx = ggml_cast(ctx0, ggml_clamp(ctx0, idx_f, 0.0f, float(n_expert - 1)), GGML_TYPE_I32);
+            ggml_tensor * safe_idx = nullptr;
+            if (can_zero_compute_skip) {
+                // idx < n_expert => valid_2d=1 => idx*1 + 0 = idx; idx == n_expert => valid_2d=0 => 0 + (-1) = -1
+                ggml_tensor * skip_f = ggml_add(ctx0, ggml_mul(ctx0, idx_f, valid_2d), ggml_scale_bias(ctx0, valid_2d, 1.0f, -1.0f));
+                safe_idx = ggml_cast(ctx0, skip_f, GGML_TYPE_I32);
+            } else {
+                safe_idx = ggml_cast(ctx0, ggml_clamp(ctx0, idx_f, 0.0f, float(n_expert - 1)), GGML_TYPE_I32);
+            }
             ggml_build_forward_expand(gf, weights);
             ggml_build_forward_expand(gf, safe_idx);
 

@@ -10105,9 +10105,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
 
                         // Pattern 5-TopK1: Fused ZAYA Router MLP + Softmax + BalBias + TopK(k=1) + Skip-Mask.
-                        // Collapses 22 graph nodes (10+ kernels/layer, 400 launches/step) into 1 kernel.
+                        // Supports both 24-node zero-compute skip (-1 sentinel) and 22-node clamped skip (n_exp-1).
+                        // Collapses 22-24 graph nodes (10+ kernels/layer, 400 launches/step) into 1 kernel.
                         if (i + 21 < cgraph->n_nodes && cgraph->nodes[i + 9]->op == GGML_OP_SOFT_MAX &&
                             cgraph->nodes[i + 12]->op == GGML_OP_ARGSORT) {
+                            static const ggml_op ops24[24] = {
+                                GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY,
+                                GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL_MAT,
+                                GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_ARGSORT, GGML_OP_VIEW,
+                                GGML_OP_GET_ROWS, GGML_OP_CPY, GGML_OP_SCALE, GGML_OP_CLAMP, GGML_OP_RESHAPE,
+                                GGML_OP_MUL, GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_ADD, GGML_OP_CPY,
+                            };
                             static const ggml_op ops22[22] = {
                                 GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY,
                                 GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL_MAT,
@@ -10115,8 +10123,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 GGML_OP_GET_ROWS, GGML_OP_CPY, GGML_OP_SCALE, GGML_OP_CLAMP, GGML_OP_RESHAPE,
                                 GGML_OP_MUL, GGML_OP_CLAMP, GGML_OP_CPY,
                             };
-                            const int outs2[2] = { i + 19, i + 21 };
-                            if (ggml_can_fuse_subgraph(cgraph, i, 22, ops22, outs2, 2)) {
+                            const int outs24[2] = { i + 19, i + 23 };
+                            const int outs22[2] = { i + 19, i + 21 };
+                            const bool match24 = (i + 23 < cgraph->n_nodes) &&
+                                                 ggml_can_fuse_subgraph(cgraph, i, 24, ops24, outs24, 2);
+                            const bool match22 = !match24 &&
+                                                 ggml_can_fuse_subgraph(cgraph, i, 22, ops22, outs22, 2);
+                            if (match24 || match22) {
                                 const ggml_tensor * n_rms   = cgraph->nodes[i + 0];
                                 const ggml_tensor * n_mul   = cgraph->nodes[i + 1];
                                 const ggml_tensor * n_fc1   = cgraph->nodes[i + 2];
@@ -10137,8 +10150,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 const ggml_tensor * n_vcl   = cgraph->nodes[i + 17];
                                 const ggml_tensor * n_vf    = cgraph->nodes[i + 18];
                                 ggml_tensor       * out_w_t = cgraph->nodes[i + 19];
-                                const ggml_tensor * n_icl   = cgraph->nodes[i + 20];
-                                ggml_tensor       * out_i_t = cgraph->nodes[i + 21];
+                                ggml_tensor       * out_i_t = cgraph->nodes[match24 ? (i + 23) : (i + 21)];
 
                                 const ggml_tensor * x      = n_rms->src[0];
                                 const ggml_tensor * norm_w = (n_mul->src[0] == n_rms) ? n_mul->src[1] : ((n_mul->src[1] == n_rms) ? n_mul->src[0] : nullptr);
@@ -10149,19 +10161,43 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 const ggml_tensor * out_w  = (n_g2->src[0]  == n_b2 && n_out->src[1] == n_g2) ? n_out->src[0] : nullptr;
                                 const ggml_tensor * bal_b  = (n_bias->src[0] == n_sm) ? n_bias->src[1] : ((n_bias->src[1] == n_sm) ? n_bias->src[0] : nullptr);
 
-                                float sc_m = 0.0f, sc_b = 0.0f, c0_min = 0.0f, c0_max = 0.0f, c1_min = 0.0f, c1_max = 0.0f;
+                                float sc_m = 0.0f, sc_b = 0.0f, c0_min = 0.0f, c0_max = 0.0f;
                                 memcpy(&sc_m,   (const float *) n_vsc->op_params + 0, sizeof(float));
                                 memcpy(&sc_b,   (const float *) n_vsc->op_params + 1, sizeof(float));
                                 memcpy(&c0_min, (const float *) n_vcl->op_params + 0, sizeof(float));
                                 memcpy(&c0_max, (const float *) n_vcl->op_params + 1, sizeof(float));
-                                memcpy(&c1_min, (const float *) n_icl->op_params + 0, sizeof(float));
-                                memcpy(&c1_max, (const float *) n_icl->op_params + 1, sizeof(float));
                                 int32_t sort_order = -1;
                                 memcpy(&sort_order, n_as->op_params, sizeof(sort_order));
 
-                                const int64_t d     = x ? x->ne[0] : 0;
+                                const int64_t d       = x ? x->ne[0] : 0;
                                 const int64_t n_out_c = out_w ? out_w->ne[1] : 0;
+                                bool idx_tail_ok = false;
+                                if (match24) {
+                                    const ggml_tensor * n_imul = cgraph->nodes[i + 20];
+                                    const ggml_tensor * n_sneg = cgraph->nodes[i + 21];
+                                    const ggml_tensor * n_sadd = cgraph->nodes[i + 22];
+                                    float s1_m = 0.0f, s1_b = 0.0f;
+                                    memcpy(&s1_m, (const float *) n_sneg->op_params + 0, sizeof(float));
+                                    memcpy(&s1_b, (const float *) n_sneg->op_params + 1, sizeof(float));
+                                    idx_tail_ok =
+                                        ((n_imul->src[0] == n_idxf && n_imul->src[1] == n_vcl) ||
+                                         (n_imul->src[1] == n_idxf && n_imul->src[0] == n_vcl)) &&
+                                        n_sneg->src[0] == n_vcl && s1_m == 1.0f && s1_b == -1.0f &&
+                                        ((n_sadd->src[0] == n_imul && n_sadd->src[1] == n_sneg) ||
+                                         (n_sadd->src[1] == n_imul && n_sadd->src[0] == n_sneg)) &&
+                                        out_i_t->src[0] == n_sadd && out_i_t->type == GGML_TYPE_I32;
+                                } else {
+                                    const ggml_tensor * n_icl = cgraph->nodes[i + 20];
+                                    float c1_min = 0.0f, c1_max = 0.0f;
+                                    memcpy(&c1_min, (const float *) n_icl->op_params + 0, sizeof(float));
+                                    memcpy(&c1_max, (const float *) n_icl->op_params + 1, sizeof(float));
+                                    idx_tail_ok =
+                                        n_icl->src[0] == n_idxf && c1_min == 0.0f && c1_max == float(n_out_c - 2) &&
+                                        out_i_t->src[0] == n_icl && out_i_t->type == GGML_TYPE_I32;
+                                }
+
                                 const bool ok =
+                                    idx_tail_ok &&
                                     x && norm_w && fc1 && fc1_b && fc2 && fc2_b && out_w && bal_b &&
                                     (d == 128 || d == 256 || d == 512) &&
                                     n_out_c >= 2 && n_out_c <= WARP_SIZE &&
@@ -10175,8 +10211,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                     n_vf->src[0] == n_vcl &&
                                     ((out_w_t->src[0] == n_gr && out_w_t->src[1] == n_vf) ||
                                      (out_w_t->src[1] == n_gr && out_w_t->src[0] == n_vf)) &&
-                                    n_icl->src[0] == n_idxf && c1_min == 0.0f && c1_max == float(n_out_c - 2) &&
-                                    out_i_t->src[0] == n_icl && out_i_t->type == GGML_TYPE_I32 &&
                                     out_w_t->type == GGML_TYPE_F32 && ggml_is_contiguous(out_w_t) && ggml_is_contiguous(out_i_t) &&
                                     x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
                                     x->ne[1] <= 4096 && x->ne[2] == 1 && x->ne[3] == 1 &&
@@ -10202,8 +10236,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                     float eps = 0.0f;
                                     memcpy(&eps, n_rms->op_params, sizeof(float));
                                     ggml_cuda_op_zaya_router_mlp_topk1(
-                                        *cuda_ctx, x, norm_w, eps, fc1, fc1_b, fc2, fc2_b, out_w, bal_b, out_w_t, out_i_t);
-                                    i += 21;
+                                        *cuda_ctx, x, norm_w, eps, fc1, fc1_b, fc2, fc2_b, out_w, bal_b, out_w_t, out_i_t, match24);
+                                    i += match24 ? 23 : 21;
                                     continue;
                                 }
                             }
