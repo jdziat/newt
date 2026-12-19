@@ -430,7 +430,9 @@ int main() {
             "{{- '<|im_end|>\n' -}}"
             "{%- for m in messages -%}"
             "{%- if m.role == 'tool' -%}<|im_start|>tool\n{{ m.content }}\n<|im_end|>\n"
-            "{%- else -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endif -%}"
+            "{%- else -%}<|im_start|>{{ m.role }}\n{{ m.content }}"
+            "{%- if m.tool_calls -%}{%- for tc in m.tool_calls -%}<tool_call>\n<function={{ tc.function.name }}>\n</function>\n</tool_call>{%- endfor -%}{%- endif -%}"
+            "<|im_end|>\n{%- endif -%}"
             "{%- endfor -%}"
             "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>{%- if effort == 'off' -%}</think>{%- endif -%}{%- endif -%}";
         auto p = make_params(qwen4_tmpl, "qwen4exp");
@@ -458,6 +460,8 @@ int main() {
         CHECK(out_med.at("grammar").get<std::string>().find("submit_grades") != std::string::npos);
         CHECK(out_med.at("grammar").get<std::string>().find("read_file") == std::string::npos);
         CHECK(out_med.at("grammar").get<std::string>().find("think-body") != std::string::npos);
+        // OpenAI default parallel_tool_calls=true permits batched XML tool_call blocks when omitted
+        CHECK(out_med.at("grammar").get<std::string>().find("root-scope") != std::string::npos);
 
         // reasoning_effort="none" maps to "off" and disables thinking
         json none_body = base_body;
