@@ -1680,7 +1680,7 @@ static void test_qtip_gen_gate_up_swiglu(ggml_backend_t backend, const char * bn
     const int gs       = 256;
     const int cb_size  = 1 << L;
 
-    for (int R : { 2, 4 }) {
+    for (int R : { 2, 4, 6, 8 }) {
         const int row_bytes = (d_in * R) / 8;
         const int n_groups  = d_in / gs;
         auto build_qtip_stack = [&](uint32_t seed,
@@ -1840,7 +1840,7 @@ static void test_qtip_gen_gate_up_swiglu(ggml_backend_t backend, const char * bn
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
     }
-    std::printf("  [%s] 12. Generalized QTIP R=2 & R=4 MoE Gate+Up+SwiGLU (+bias+SE, no CSR): ok\n", bname);
+    std::printf("  [%s] 12. Generalized QTIP R=2,4,6,8 MoE Gate+Up+SwiGLU (+bias+SE, no CSR): ok\n", bname);
 }
 
 // ============================================================================
