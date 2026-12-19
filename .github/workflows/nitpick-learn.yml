@@ -1,0 +1,75 @@
+---
+# nitpick accepting a drafted learning on @nitpick-review learn accept.
+# Separate from nitpick-respond.yml so only this workflow has contents: write.
+name: Learn
+
+"on":
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: >-
+    nitpick-learn-${{
+      github.event.issue.number || github.event.pull_request.number
+    }}
+
+jobs:
+  learn:
+    runs-on: ubuntu-latest
+    if: >-
+      (
+        contains(github.event.comment.body, '@nitpick-review learn accept') ||
+        contains(github.event.comment.body, '@open-nitpick learn accept') ||
+        contains(github.event.comment.body, '/nitpick learn accept')
+      ) &&
+      github.event.comment.user.type != 'Bot' &&
+      (
+        github.event_name == 'pull_request_review_comment' ||
+        github.event.issue.pull_request != null
+      ) &&
+      contains(
+        fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
+        github.event.comment.author_association
+      )
+    env:
+      NITPICK_APP_ID: ${{ secrets.NITPICK_APP_ID }}
+
+    steps:
+      # yamllint disable-line rule:line-length
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Token for the review app
+        id: app
+        # yamllint disable-line rule:line-length
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          app-id: ${{ env.NITPICK_APP_ID }}
+          private-key: ${{ secrets.NITPICK_APP_PRIVATE_KEY }}
+
+      - name: Accept learning draft
+        # yamllint disable-line rule:line-length
+        uses: nitpick-oss/nitpick@2811ebd9373b13fb72ac1e130eb83ac93bce7322  # v3.16.0
+        env:
+          NITPICK_RESPOND_ONLY: accept-learning
+        with:
+          version: v3.16.0
+          command: respond
+          github-token: ${{ steps.app.outputs.token }}
+          app-installation-id: ${{ steps.app.outputs.installation-id }}
+          app-private-key: ${{ secrets.NITPICK_APP_PRIVATE_KEY }}
+          bot-login: >-
+            ${{ steps.app.outputs.app-slug
+            && format('{0}[bot]', steps.app.outputs.app-slug)
+            || 'github-actions[bot]' }}
+          provider: openrouter
+          model: z-ai/glm-5.3-flash
+          api-key: ${{ secrets.OPENROUTER_API_KEY || secrets.LLM_API_KEY }}

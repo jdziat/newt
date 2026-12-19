@@ -1,0 +1,99 @@
+---
+# nitpick review configuration for newt.
+
+models:
+  default:
+    provider: openrouter
+    model: z-ai/glm-5.3-flash
+    reasoning: low
+    timeout: 4m
+    fallback:
+      model: qwen/qwen3.8-27b
+
+  triage:
+    provider: openrouter
+    model: qwen/qwen3.8-27b
+    temperature: 0
+    reasoning: "off"
+
+  fix:
+    provider: openrouter
+    model: deepseek/deepseek-v4.1-flash
+    temperature: 0
+
+review:
+  # Advisory until calibrated on this repository.
+  fail_on: none
+  # Opens a draft pull request targeting the PR branch when NITPICK_AUTOFIX=true
+  # and the GitHub App secrets are configured. Never auto-merges.
+  autofix:
+    enabled: true
+    min_severity: error
+    classes: [correctness]
+    max_findings: 3
+    max_per_pull_request: 2
+    use_model: true
+    agentic: true
+    require_checks: false
+  min_severity: info
+  max_design_tasks: 100
+  concurrency: 4
+  approve:
+    enabled: true
+  token_budget_per_request: 120000
+  related_context: true
+  related_context_callers: true
+  ignore:
+    # Vendored third-party libraries and bundled server UI assets.
+    - "vendor/**"
+    - "tools/server/assets/**"
+    - "tools/server/webui/package-lock.json"
+    # Lockfiles, static media, and model fixtures.
+    - "poetry.lock"
+    - "media/**"
+    - "models/**"
+    - "licenses/**"
+
+instructions:
+  - path: "ggml/src/ggml-cuda/**/*.{cu,cuh,cpp,h}"
+    prompt: >-
+      Check HIP/ROCm and CUDA portability (WARP_SIZE 32 vs 64, shared-memory
+      bounds, 4/8/16-byte alignment for vectorized loads/stores, uniform
+      __syncthreads() across divergent branches), negative or out-of-range MoE
+      expert IDs (e < 0 || e >= n_expert), and input/output buffer aliasing in
+      fused graph matchers. Do not comment on formatting or naming style.
+
+  - path: "ggml/src/{ggml-cpu,ggml-metal,ggml-vulkan}/**"
+    prompt: >-
+      Check bounds and stride alignment on quantized and packed tensors,
+      negative or out-of-range expert IDs in MoE mul_mat_id ops, buffer overlap
+      guards in fused matchers, and workgroup/threadgroup barrier uniformity.
+      Do not comment on formatting or naming style.
+
+  - path: "{src,common,include,tools}/**/*.{c,cpp,h}"
+    prompt: >-
+      Flag unchecked tensor shapes or types during GGUF loading, backend or
+      context memory leaks on error paths, KV or recurrent state rollback bugs
+      in speculative decoding, and thread-safety issues in server/context
+      handling. Do not comment on formatting or naming style.
+
+  - path: "{gguf-py,scripts}/**/*.py"
+    prompt: >-
+      Check GGUF tensor shape and dtype metadata consistency, quantized
+      packing/unpacking bit-math edge cases, and ensure no private paths or
+      credentials are hardcoded.
+
+  - path: "tests/**/*.{c,cpp,h}"
+    prompt: >-
+      Confirm tests validate numerical tolerances against FP64 or reference
+      implementations, release allocated GGML contexts and backend buffers,
+      and skip gracefully when optional GPU backends are unavailable.
+
+linters:
+  mode: auto
+  enabled: [cppcheck, ruff, shellcheck, yamllint, actionlint, zizmor, gitleaks]
+  only_changed_lines: true
+
+practices:
+  profile: engineering
+  required: [linters, commits, slop-tells]
