@@ -156,6 +156,66 @@ int main() {
         CHECK(!p.refuse_tools && !p.refuse_forced_tool_choice && !p.explicit_enable_thinking);
     }
 
+    // OpenAI named-function tool_choice object + ZAYA XML grammar (with and without thinking)
+    {
+        const std::string zaya_tmpl =
+            "{%- if tools %}<tools>{{ tools | tojson }}</tools>{%- endif %}"
+            "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+            "{%- if m.tool_calls %}<zyphra_tool_call><function=x><parameter=y>z</parameter></function></zyphra_tool_call>{%- endif %}"
+            "<|im_end|>\n{%- endfor %}"
+            "{%- if add_generation_prompt %}<|im_start|>assistant\n"
+            "{%- if enable_thinking %}<think>\n{%- else %}<think></think>\n\n{%- endif %}{%- endif %}";
+        auto p = make_params(zaya_tmpl, "zaya");
+        p.enable_thinking = true;
+
+        json multi_tool_body = json::parse(R"({
+            "model": "zephra",
+            "messages": [{"role": "user", "content": "grade comments"}],
+            "tools": [
+                {"type": "function", "function": {"name": "read_file", "description": "Read file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+                {"type": "function", "function": {"name": "submit_grades", "description": "Submit grades", "parameters": {"type": "object", "properties": {"grades": {"type": "array", "items": {"type": "object"}}}, "required": ["grades"]}}}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "submit_grades"}}
+        })");
+
+        // Named-function object forces only submit_grades and allows </think> prefix when thinking is open
+        std::vector<raw_buffer> files;
+        const auto out = oaicompat_chat_params_parse(multi_tool_body, p, files);
+        CHECK(out.at("chat_format").get<int>() == (int) COMMON_CHAT_FORMAT_ZAYA_XML);
+        CHECK(out.at("parse_tool_calls").get<bool>());
+        CHECK(out.at("thinking_forced_open").get<bool>());
+        CHECK(!out.at("grammar_lazy").get<bool>());
+        const std::string gram = out.at("grammar").get<std::string>();
+        CHECK(gram.find("submit_grades") != std::string::npos);
+        CHECK(gram.find("read_file") == std::string::npos);
+        CHECK(gram.find("think-body") != std::string::npos);
+        CHECK(gram.find("\"</think>\"") != std::string::npos);
+
+        // With thinking disabled, grammar starts directly with forced tool call (no think-body prefix)
+        json no_think_body = multi_tool_body;
+        no_think_body["chat_template_kwargs"] = json{{"enable_thinking", false}};
+        const auto out_nt = oaicompat_chat_params_parse(no_think_body, p, files);
+        CHECK(!out_nt.at("thinking_forced_open").get<bool>());
+        CHECK(!out_nt.at("grammar_lazy").get<bool>());
+        const std::string gram_nt = out_nt.at("grammar").get<std::string>();
+        CHECK(gram_nt.find("submit_grades") != std::string::npos);
+        CHECK(gram_nt.find("read_file") == std::string::npos);
+        CHECK(gram_nt.find("think-body") == std::string::npos);
+
+        // Unknown function name in tool_choice object is rejected cleanly
+        json bad_name = multi_tool_body;
+        bad_name["tool_choice"] = json::parse(R"({"type":"function","function":{"name":"nonexistent"}})");
+        std::string what;
+        CHECK(throws_invalid_argument(p, bad_name, &what));
+        CHECK(what.find("nonexistent") != std::string::npos);
+
+        // Malformed tool_choice object is rejected cleanly
+        json bad_obj = multi_tool_body;
+        bad_obj["tool_choice"] = json::parse(R"({"type":"other"})");
+        CHECK(throws_invalid_argument(p, bad_obj, &what));
+        CHECK(what.find("tool_choice") != std::string::npos);
+    }
+
     std::cout << "[server-dsv4-chat] All tests passed!" << std::endl;
     return 0;
 }

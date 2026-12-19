@@ -1010,7 +1010,39 @@ json oaicompat_chat_params_parse(
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
     auto stream = json_value(body, "stream", false);
-    auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
+    std::string tool_choice = "auto";
+    if (body.contains("tool_choice") && !body.at("tool_choice").is_null()) {
+        const auto & tc = body.at("tool_choice");
+        if (tc.is_string()) {
+            tool_choice = tc.get<std::string>();
+        } else if (tc.is_object()) {
+            const std::string tc_type = json_value(tc, "type", std::string());
+            if (tc_type != "function" || !tc.contains("function") || !tc.at("function").is_object()) {
+                throw std::invalid_argument("Invalid tool_choice object: expected {\"type\": \"function\", \"function\": {\"name\": \"...\"}}");
+            }
+            const std::string fn_name = json_value(tc.at("function"), "name", std::string());
+            if (fn_name.empty()) {
+                throw std::invalid_argument("Invalid tool_choice object: function.name must be a non-empty string");
+            }
+            if (!has_tools) {
+                throw std::invalid_argument("tool_choice specifies function \"" + fn_name + "\" but no tools were provided");
+            }
+            json filtered_tools = json::array();
+            for (const auto & t : tools) {
+                if (t.is_object() && t.contains("function") && t.at("function").is_object() &&
+                    json_value(t.at("function"), "name", std::string()) == fn_name) {
+                    filtered_tools.push_back(t);
+                }
+            }
+            if (filtered_tools.empty()) {
+                throw std::invalid_argument("tool_choice specifies unknown function \"" + fn_name + "\"");
+            }
+            tools = std::move(filtered_tools);
+            tool_choice = "required";
+        } else {
+            throw std::invalid_argument("Invalid tool_choice: expected string or function object");
+        }
+    }
 
     if (!opt.use_jinja) {
         if (has_tools) {

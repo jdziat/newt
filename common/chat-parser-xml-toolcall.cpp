@@ -287,13 +287,20 @@ void build_grammar_xml_tool_call(common_chat_params & data, const json & tools, 
                 // (the random Qwen4 test model wrote exactly that and the reply carried no tool call). A lazy grammar starts at the trigger, after the scope opens.
                 (data.grammar_lazy ? "?" : "") +
                 (form.scope_end.empty() ? "" : " " + gbnf_format_literal(form.scope_end));
+            // When tool_choice is required and the prompt left <think> open, allow thinking text
+            // and require </think> before the forced XML tool call so the call lands outside reasoning.
+            std::string think_prefix;
+            if (!data.grammar_lazy && data.thinking_forced_open) {
+                auto think_body = builder.add_rule("think-body", make_gbnf_excluding({"</think>"}));
+                think_prefix = think_body + " \"</think>\" space ";
+            }
             if (parallel && !form.scope_start.empty() && !form.scope_end.empty()) {
                 // Allow multiple scope blocks for parallel tool calls
                 // e.g. <tool_call>...<function=A>...</function>...</tool_call>\n<tool_call>...<function=B>...</function>...</tool_call>
                 auto scope_rule = builder.add_rule("root-scope", single_scope);
-                builder.add_rule("root", "(" + scope_rule + " space)+");
+                builder.add_rule("root", think_prefix + "(" + scope_rule + " space)+");
             } else {
-                builder.add_rule("root", single_scope);
+                builder.add_rule("root", think_prefix + single_scope);
             }
         });
 
