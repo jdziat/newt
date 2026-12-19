@@ -3975,6 +3975,10 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * out_h
                 use_cuda_graph = false;
                 break;
             }
+            const int64_t n_expert = node->src[0] ? node->src[0]->ne[2] : 1;
+            if (node->ne[2] >= 2 || node->ne[1] * node->ne[2] >= n_expert * 2) {
+                has_pool_ops = true;
+            }
         }
 
         // RECURRENT STATE OPS ARE NOT CAPTURED ON NVIDIA CUDA.
