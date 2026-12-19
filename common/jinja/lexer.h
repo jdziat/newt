@@ -137,6 +137,7 @@ struct lexer {
         {"+", token::additive_binary_operator},
         {"-", token::additive_binary_operator},
         {"~", token::additive_binary_operator},
+        {"**", token::multiplicative_binary_operator},
         {"*", token::multiplicative_binary_operator},
         {"/", token::multiplicative_binary_operator},
         {"%", token::multiplicative_binary_operator},

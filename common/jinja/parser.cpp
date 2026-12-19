@@ -374,9 +374,12 @@ private:
     }
 
     statement_ptr parse_comparison_expression() {
-        // NOTE: membership has same precedence as comparison
-        // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in ('apple' == ('b' in 'banana')))
-        auto left = parse_additive_expression();
+        // NOTE: membership has same precedence as comparison, and comparisons chain
+        // Python/Jinja2-style: `a <= b <= c` evaluates `(a <= b) and (b <= c)` with `b` evaluated once.
+        auto first = parse_additive_expression();
+        std::vector<token> ops;
+        statements operands;
+        size_t first_op_pos = 0;
         while (true) {
             token op;
             size_t start_pos = current;
@@ -388,9 +391,20 @@ private:
             } else if (is(token::comparison_binary_operator)) {
                 op = tokens[current++];
             } else break;
-            left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_additive_expression());
+            if (ops.empty()) {
+                first_op_pos = start_pos;
+                operands.push_back(std::move(first));
+            }
+            ops.push_back(std::move(op));
+            operands.push_back(parse_additive_expression());
         }
-        return left;
+        if (ops.empty()) {
+            return first;
+        }
+        if (ops.size() == 1) {
+            return mk_stmt<binary_expression>(first_op_pos, std::move(ops[0]), std::move(operands[0]), std::move(operands[1]));
+        }
+        return mk_stmt<chained_comparison_expression>(first_op_pos, std::move(ops), std::move(operands));
     }
 
     statement_ptr parse_additive_expression() {
@@ -463,8 +477,12 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
-            if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+            // unpacking: **expr or *expr
+            if (peek().t == token::multiplicative_binary_operator && peek().value == "**") {
+                size_t start_pos = current;
+                ++current; // consume **
+                arg = mk_stmt<kwarg_spread_expression>(start_pos, parse_expression());
+            } else if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
                 arg = mk_stmt<spread_expression>(start_pos, parse_expression());

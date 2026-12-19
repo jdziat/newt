@@ -420,6 +420,74 @@ static void test_expressions(testing & t) {
         {{"cond", true}},
         "yes"
     );
+
+    test_template(t, "chained comparison in range",
+        "{{ 1 <= x <= 100 }}",
+        {{"x", 50}},
+        "True"
+    );
+
+    test_template(t, "chained comparison lower boundary",
+        "{{ 1 <= x <= 100 }}",
+        {{"x", 1}},
+        "True"
+    );
+
+    test_template(t, "chained comparison upper boundary",
+        "{{ 1 <= x <= 100 }}",
+        {{"x", 100}},
+        "True"
+    );
+
+    test_template(t, "chained comparison below range",
+        "{{ 1 <= x <= 100 }}",
+        {{"x", 0}},
+        "False"
+    );
+
+    test_template(t, "chained comparison above range",
+        "{{ 1 <= x <= 100 }}",
+        {{"x", 101}},
+        "False"
+    );
+
+    test_template(t, "chained equality and inequality",
+        "{{ 1 == 1 == 1 }} {{ 1 == 1 == 2 }} {{ 1 < 2 < 3 < 4 }} {{ 1 < 2 >= 2 > 0 }}",
+        json::object(),
+        "True False True True"
+    );
+
+    test_template(t, "chained membership comparison",
+        "{{ 'a' in 'ab' in 'abc' }} {{ 'a' in 'ab' in 'xyz' }}",
+        json::object(),
+        "True False"
+    );
+
+    test_template(t, "chained comparison evaluates middle operand once",
+        "{%- set ns = namespace(calls=0) -%}"
+        "{%- macro bump() -%}{%- set ns.calls = ns.calls + 1 -%}x{%- endmacro -%}"
+        "{{ 'x' == bump() == 'x' }} {{ ns.calls }}",
+        json::object(),
+        "True 1"
+    );
+
+    test_template(t, "chained comparison short-circuits",
+        "{{ 5 < 3 < undefined_var }}",
+        json::object(),
+        "False"
+    );
+
+    test_template(t, "power operator **",
+        "{{ 2 ** 3 }} {{ 9 ** 0.5 }}",
+        json::object(),
+        "8 3.0"
+    );
+
+    test_template(t, "positional arg unpacking *",
+        "{{ range(*args)|list|string }}",
+        {{"args", json::array({1, 6, 2})}},
+        "[1, 3, 5]"
+    );
 }
 
 static void test_set_statement(testing & t) {
@@ -1590,6 +1658,49 @@ static void test_object_methods(testing & t) {
         "{{ arr|items|join }}",
         json::object(),
         ""
+    );
+
+    test_template(t, "dict builtin empty and kwargs",
+        "{{ dict()|tojson }} {{ dict(a=1, b='two')|tojson }}",
+        json::object(),
+        "{} {\"a\": 1, \"b\": \"two\"}"
+    );
+
+    test_template(t, "dict builtin copy and override without mutating original",
+        "{%- set orig = {'a': 1, 'b': 2} -%}"
+        "{%- set upd = dict(orig, b=20, c=3) -%}"
+        "{{ orig|tojson }} | {{ upd|tojson }}",
+        json::object(),
+        "{\"a\": 1, \"b\": 2} | {\"a\": 1, \"b\": 20, \"c\": 3}"
+    );
+
+    test_template(t, "dict builtin from pairs iterable",
+        "{{ dict([['x', 1], ['y', 2]], z=3)|tojson }}",
+        json::object(),
+        "{\"x\": 1, \"y\": 2, \"z\": 3}"
+    );
+
+    test_template(t, "dict builtin with **expr kwarg unpacking",
+        "{%- set schema = namespace(d={}) -%}"
+        "{%- for k, v in fn.items() if k != 'namespace' -%}"
+        "{%- set schema.d = dict(schema.d, **{k: v}) -%}"
+        "{%- endfor -%}"
+        "{%- set schema.d = dict(schema.d, name='geo::' ~ fn.name) -%}"
+        "{{ schema.d|tojson }}",
+        {{"fn", {{"name", "weather"}, {"namespace", "geo"}, {"description", "Get weather"}}}},
+        "{\"name\": \"geo::weather\", \"description\": \"Get weather\"}"
+    );
+
+    test_template(t, "namespace with **expr kwarg unpacking",
+        "{%- set ns = namespace(**{'a': 1, 'b': 2}) -%}{{ ns.a }}-{{ ns.b }}",
+        json::object(),
+        "1-2"
+    );
+
+    test_template(t, "multiple **expr kwarg unpackings override in order",
+        "{{ dict({'a': 1}, **{'a': 2, 'b': 3}, **{'b': 4, 'c': 5})|tojson }}",
+        json::object(),
+        "{\"a\": 2, \"b\": 4, \"c\": 5}"
     );
 }
 

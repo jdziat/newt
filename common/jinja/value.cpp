@@ -282,6 +282,40 @@ const func_builtins & global_builtins() {
             }
             return out;
         }},
+        {"dict", [](const func_args & args) -> value {
+            auto out = mk_val<value_object>();
+            size_t pos_count = 0;
+            for (const auto & arg : args.get_args()) {
+                if (is_val<value_kwarg>(arg)) {
+                    continue;
+                }
+                if (++pos_count > 1) {
+                    throw raised_exception("dict expected at most 1 positional argument, got " + std::to_string(pos_count));
+                }
+                if (is_val<value_object>(arg)) {
+                    for (const auto & [k, v] : arg->as_ordered_object()) {
+                        out->insert(k, v);
+                    }
+                } else if (is_val<value_array>(arg)) {
+                    for (const auto & item : arg->as_array()) {
+                        if (!is_val<value_array>(item) || item->as_array().size() != 2) {
+                            throw raised_exception("dict() iterable elements must be 2-element sequences");
+                        }
+                        const auto & pair = item->as_array();
+                        out->insert(pair[0], pair[1]);
+                    }
+                } else {
+                    throw raised_exception("dict() positional argument must be a mapping or iterable of pairs, got " + arg->type());
+                }
+            }
+            for (const auto & arg : args.get_args()) {
+                if (is_val<value_kwarg>(arg)) {
+                    auto kwarg = cast_val<value_kwarg>(arg);
+                    out->insert(kwarg->key, kwarg->val);
+                }
+            }
+            return out;
+        }},
         {"strftime_now", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             std::string format = args.get_pos(0)->as_string().str();

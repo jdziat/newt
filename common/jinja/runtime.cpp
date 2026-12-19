@@ -109,18 +109,7 @@ value object_literal::execute_impl(context & ctx) {
     return obj;
 }
 
-value binary_expression::execute_impl(context & ctx) {
-    value left_val = left->execute(ctx);
-
-    // Logical operators
-    if (op.value == "and") {
-        return left_val->as_bool() ? right->execute(ctx) : std::move(left_val);
-    } else if (op.value == "or") {
-        return left_val->as_bool() ? std::move(left_val) : right->execute(ctx);
-    }
-
-    // Equality operators
-    value right_val = right->execute(ctx);
+static value eval_binary_op(const token & op, value & left_val, value & right_val) {
     JJ_DEBUG("Executing binary expression %s '%s' %s", left_val->type().c_str(), op.value.c_str(), right_val->type().c_str());
     if (op.value == "==") {
         return mk_val<value_bool>(*left_val == *right_val);
@@ -176,6 +165,15 @@ value binary_expression::execute_impl(context & ctx) {
             double res = (op.value == "+") ? a + b : (op.value == "-") ? a - b : a * b;
             JJ_DEBUG("Arithmetic operation: %f %s %f = %f", a, op.value.c_str(), b, res);
             bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
+            if (is_float) {
+                return mk_val<value_float>(res);
+            } else {
+                return mk_val<value_int>(static_cast<int64_t>(res));
+            }
+        } else if (op.value == "**") {
+            double res = std::pow(a, b);
+            JJ_DEBUG("Power operation: %f ** %f = %f", a, b, res);
+            bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val) || b < 0;
             if (is_float) {
                 return mk_val<value_float>(res);
             } else {
@@ -274,6 +272,64 @@ value binary_expression::execute_impl(context & ctx) {
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() + " and " + right_val->type());
 }
 
+value binary_expression::execute_impl(context & ctx) {
+    value left_val = left->execute(ctx);
+
+    // Logical operators
+    if (op.value == "and") {
+        return left_val->as_bool() ? right->execute(ctx) : std::move(left_val);
+    } else if (op.value == "or") {
+        return left_val->as_bool() ? std::move(left_val) : right->execute(ctx);
+    }
+
+    value right_val = right->execute(ctx);
+    return eval_binary_op(op, left_val, right_val);
+}
+
+value chained_comparison_expression::execute_impl(context & ctx) {
+    value lhs = operands[0]->execute(ctx);
+    for (size_t i = 0; i < ops.size(); ++i) {
+        value rhs = operands[i + 1]->execute(ctx);
+        value cmp = eval_binary_op(ops[i], lhs, rhs);
+        if (!cmp->as_bool()) {
+            return mk_val<value_bool>(false);
+        }
+        lhs = std::move(rhs);
+    }
+    return mk_val<value_bool>(true);
+}
+
+static void eval_call_args(const statements & arg_stmts, context & ctx, func_args & args) {
+    for (const auto & arg_stmt : arg_stmts) {
+        if (is_stmt<kwarg_spread_expression>(arg_stmt)) {
+            auto * sp = cast_stmt<kwarg_spread_expression>(arg_stmt);
+            value v = sp->argument->execute(ctx);
+            if (!is_val<value_object>(v)) {
+                throw std::runtime_error("Keyword argument unpacking (**) requires a mapping, got " + v->type());
+            }
+            for (const auto & [k, val] : v->as_ordered_object()) {
+                if (!is_val<value_string>(k)) {
+                    throw std::runtime_error("Keyword argument unpacking (**) keys must be strings, got " + k->type());
+                }
+                args.push_back(mk_val<value_kwarg>(k->as_string().str(), val));
+            }
+        } else if (is_stmt<spread_expression>(arg_stmt)) {
+            auto * sp = cast_stmt<spread_expression>(arg_stmt);
+            value v = sp->argument->execute(ctx);
+            if (!is_val<value_array>(v)) {
+                throw std::runtime_error("Positional argument unpacking (*) requires an array, got " + v->type());
+            }
+            for (const auto & elem : v->as_array()) {
+                args.push_back(elem);
+            }
+        } else {
+            auto arg_val = arg_stmt->execute(ctx);
+            JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
+            args.push_back(std::move(arg_val));
+        }
+    }
+}
+
 static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
     JJ_DEBUG("Trying built-in function '%s' for type %s", name.c_str(), input->type().c_str());
     if (ctx.is_get_stats) {
@@ -318,9 +374,7 @@ value filter_expression::execute_impl(context & ctx) {
         }
         JJ_DEBUG("Applying filter '%s' with arguments to %s", filter_id.c_str(), input->type().c_str());
         func_args args(ctx);
-        for (const auto & arg_expr : call->args) {
-            args.push_back(arg_expr->execute(ctx));
-        }
+        eval_call_args(call->args, ctx, args);
 
         return try_builtin_func(ctx, filter_id, input)->invoke(args);
 
@@ -364,9 +418,7 @@ value test_expression::execute_impl(context & ctx) {
         test_id = cast_stmt<identifier>(call->callee)->val;
 
         JJ_DEBUG("Applying test '%s' with arguments to %s", test_id.c_str(), input->type().c_str());
-        for (const auto & arg_expr : call->args) {
-            args.push_back(arg_expr->execute(ctx));
-        }
+        eval_call_args(call->args, ctx, args);
 
     } else {
         throw std::runtime_error("Invalid test expression");
@@ -832,11 +884,7 @@ value member_expression::execute_impl(context & ctx) {
 value call_expression::execute_impl(context & ctx) {
     // gather arguments
     func_args args(ctx);
-    for (auto & arg_stmt : this->args) {
-        auto arg_val = arg_stmt->execute(ctx);
-        JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
-        args.push_back(std::move(arg_val));
-    }
+    eval_call_args(this->args, ctx, args);
     // execute callee
     value callee_val = callee->execute(ctx);
     if (!is_val<value_func>(callee_val)) {
