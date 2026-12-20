@@ -3229,7 +3229,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * overlap_topk,
+         ggml_tensor * overlap_moe_glu) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -3249,7 +3251,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        overlap_topk,
+        overlap_moe_glu
     );
 }
 
@@ -3276,7 +3280,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * overlap_topk,
+         ggml_tensor * overlap_moe_glu) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -3427,6 +3433,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
+    if (overlap_topk != nullptr) {
+        ggml_build_forward_expand(gf, overlap_topk);
+    }
 
     if (ep) {
         // EXPERT PARALLELISM: the router above ran on this rank's own tokens (replicated weights), the expert tensors are this
@@ -3639,6 +3648,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         if (mm_ids == nullptr && !weight_before_ffn && !post_exp_norm) {
             y_tk_down = build_tucker_down_hoist(down_exps, cur, ids, weights);
+        }
+        if (overlap_moe_glu != nullptr) {
+            ggml_build_forward_expand(gf, cur);
+            ggml_build_forward_expand(gf, overlap_moe_glu);
         }
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il, /*skip_tucker=*/(y_tk_down != nullptr)); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);

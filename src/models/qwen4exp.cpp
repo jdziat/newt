@@ -177,13 +177,18 @@ llama_model_qwen4exp::graph_newt::graph_newt(const llama_model & model, const ll
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * causal_mask =
-        ggml_tri(ctx0, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, CHUNK_SIZE, CHUNK_SIZE), 1.0f), GGML_TRI_TYPE_LOWER);
-    ggml_tensor * identity  = ggml_diag(ctx0, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, CHUNK_SIZE), 1.0f));
-    ggml_tensor * diag_mask = ggml_add(ctx0, causal_mask, identity);
-    ggml_build_forward_expand(gf, causal_mask);
-    ggml_build_forward_expand(gf, identity);
-    ggml_build_forward_expand(gf, diag_mask);
+    ggml_tensor * causal_mask = nullptr;
+    ggml_tensor * identity    = nullptr;
+    ggml_tensor * diag_mask   = nullptr;
+    if (n_tokens > 1) {
+        causal_mask =
+            ggml_tri(ctx0, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, CHUNK_SIZE, CHUNK_SIZE), 1.0f), GGML_TRI_TYPE_LOWER);
+        identity  = ggml_diag(ctx0, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, CHUNK_SIZE), 1.0f));
+        diag_mask = ggml_add(ctx0, causal_mask, identity);
+        ggml_build_forward_expand(gf, causal_mask);
+        ggml_build_forward_expand(gf, identity);
+        ggml_build_forward_expand(gf, diag_mask);
+    }
 
     // Hoist single-device PLE n-gram row gather before layer 0 so a host-resident per_layer_tok_embd
     // executes once at graph entry alongside tok_embd instead of splitting the GPU graph after layer 0.
@@ -720,9 +725,9 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
     const int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);
     ggml_tensor * state = nullptr;
     if (!cparams.gradient_checkpointing && inp->direct_head && n_seqs == 1 &&
-        ssm_states_all->type == GGML_TYPE_F32 && n_seq_tokens == 1) {
+        (ssm_states_all->type == GGML_TYPE_F32 || ssm_states_all->type == GGML_TYPE_F16) && n_seq_tokens == 1) {
         // Steady-state single-token view directly into cache_s_l[head]: eliminates 30 x 2.1 MB GET_ROWS copy/token.
-        const size_t es = sizeof(float);
+        const size_t es = ggml_element_size(ssm_states_all);
         state = ggml_view_4d(ctx0, ssm_states_all,
                 head_v_dim, head_v_dim * num_v_heads, 1, 1,
                 head_v_dim * es,
@@ -747,7 +752,7 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
             n_seq_tokens <= 16;
     const bool kda_common_ok = gdn_fused_l && !cparams.kv_grad_passthrough &&
             head_k_dim == head_v_dim && conv_qkv_mix->type == GGML_TYPE_F32 &&
-            gate->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32 &&
+            gate->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && (state->type == GGML_TYPE_F32 || state->type == GGML_TYPE_F16) &&
             ggml_is_contiguous(state) && ggml_is_contiguous(gate) && ggml_is_contiguous(beta);
     const bool spec_kda_fused    = spec && n_seqs == 1 && kda_common_ok;
     const bool prefill_kda_fused = !spec && n_seq_tokens > 1 && head_k_dim == 128 &&
@@ -1032,15 +1037,23 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_ffn(ggml_tensor * cu
         ggml_build_forward_expand(gf, moe_out);
         return moe_out;
     }
-    // Expand shared expert + gate before MoE so moe_out's wsum sits directly adjacent to sigmoid+mul+add for fusion
-    ggml_tensor * shexp = build_ffn(cur, layer.ffn_up_shexp, NULL, layer.ffn_gate_shexp, NULL, layer.ffn_down_shexp, NULL,
-            NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-    ggml_tensor * sgate_in = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
-    ggml_build_forward_expand(gf, shexp);
+    // Wave A: router logits + sgate_in -> Wave B: topk_moe || shexp_glu -> Wave C: moe_glu || shexp_down
+    // Hides topk_moe (158 us) behind shexp_glu AND hides shexp_down behind moe_glu (eliminates 40 barriers/tok)!
+    ggml_tensor * moe_logits = build_lora_mm(layer.ffn_gate_inp, cur);
+    cb(moe_logits, "ffn_moe_logits", il);
+    ggml_tensor * sgate_in   = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
+    ggml_build_forward_expand(gf, moe_logits);
     ggml_build_forward_expand(gf, sgate_in);
 
+    ggml_tensor * shexp_up   = build_lora_mm(layer.ffn_up_shexp,   cur);
+    ggml_tensor * shexp_gate = build_lora_mm(layer.ffn_gate_shexp, cur);
+    ggml_tensor * shexp_glu  = ggml_swiglu_split(ctx0, shexp_gate, shexp_up);
+    ggml_tensor * shexp      = build_lora_mm(layer.ffn_down_shexp, shexp_glu);
+
     ggml_tensor * moe_out = build_moe_ffn(cur, layer.ffn_gate_inp, layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps,
-            nullptr, n_expert, n_expert_used, LLM_FFN_SILU, true, 0.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il);
+            nullptr, n_expert, n_expert_used, LLM_FFN_SILU, true, 0.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+            /* probs_in = */ moe_logits, nullptr, nullptr, nullptr, 1e-5f,
+            /* overlap_topk = */ shexp_glu, /* overlap_moe_glu = */ shexp);
     cb(moe_out, "ffn_moe_out", il);
     ggml_build_forward_expand(gf, moe_out);
 
@@ -1178,7 +1191,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph_newt::build_
     const bool gdn_fused = q4x_gdn_fused_enabled();
     if (gdn_fused && !cparams.kv_grad_passthrough && S_k == S_v &&
             q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
-            g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32 &&
+            g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && (state->type == GGML_TYPE_F32 || state->type == GGML_TYPE_F16) &&
             q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) &&
             ggml_is_contiguous(state) && ggml_is_contiguous(g) && ggml_is_contiguous(beta)) {
         ggml_tensor * s4    = ggml_reshape_4d(ctx0, state, S_v, S_k, H_v, n_seqs);

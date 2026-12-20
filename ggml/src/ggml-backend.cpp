@@ -2908,6 +2908,18 @@ int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
     return sched->n_splits;
 }
 
+int ggml_backend_sched_get_cpu_split_nodes(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    int total = 0;
+    for (int i = 0; i < sched->n_splits; ++i) {
+        ggml_backend_t b = sched->backends[sched->splits[i].backend_id];
+        if (ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            total += sched->splits[i].graph.n_nodes;
+        }
+    }
+    return total;
+}
+
 int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_copies;
