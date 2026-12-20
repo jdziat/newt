@@ -1519,6 +1519,24 @@ inline void append_zaya_mega_kernels(std::string & s) {
   s_cmp_ge_u32 s30, s28
   s_cbranch_scc1 .Lzfgu_zero
 
+  s_cmp_eq_u32 s29, 4
+  s_cbranch_scc0 .Lzfgu_se_gen
+  s_load_b128  s[32:35], s[10:11], 0x0    ; se_ids[0..3] in parallel!
+  s_waitcnt lgkmcnt(0)
+  s_mov_b32    s31, 0
+  s_cmp_eq_u32 s32, s30
+  s_cbranch_scc1 .Lzfgu_se_q8
+  s_mov_b32    s31, 1
+  s_cmp_eq_u32 s33, s30
+  s_cbranch_scc1 .Lzfgu_se_q8
+  s_mov_b32    s31, 2
+  s_cmp_eq_u32 s34, s30
+  s_cbranch_scc1 .Lzfgu_se_q8
+  s_mov_b32    s31, 3
+  s_cmp_eq_u32 s35, s30
+  s_cbranch_scc1 .Lzfgu_se_q8
+  s_branch .Lzfgu_flute
+.Lzfgu_se_gen:
   s_mov_b32    s31, 0                     ; si = 0
 .Lzfgu_se_chk:
   s_cmp_lt_u32 s31, s29
@@ -2160,6 +2178,24 @@ inline void append_zaya_mega_kernels(std::string & s) {
   s_cbranch_scc1 .Lzfdr_skip_epilogue
 
   ; Check super-expert hit
+  s_cmp_eq_u32 s29, 4
+  s_cbranch_scc0 .Lzfdr_se_gen
+  s_load_b128  s[32:35], s[10:11], 0x0    ; se_ids[0..3] in parallel!
+  s_waitcnt lgkmcnt(0)
+  s_mov_b32    s31, 0
+  s_cmp_eq_u32 s32, s30
+  s_cbranch_scc1 .Lzfdr_se_q8
+  s_mov_b32    s31, 1
+  s_cmp_eq_u32 s33, s30
+  s_cbranch_scc1 .Lzfdr_se_q8
+  s_mov_b32    s31, 2
+  s_cmp_eq_u32 s34, s30
+  s_cbranch_scc1 .Lzfdr_se_q8
+  s_mov_b32    s31, 3
+  s_cmp_eq_u32 s35, s30
+  s_cbranch_scc1 .Lzfdr_se_q8
+  s_branch .Lzfdr_flute
+.Lzfdr_se_gen:
   s_mov_b32    s31, 0
 .Lzfdr_se_chk:
   s_cmp_lt_u32 s31, s29
@@ -2242,6 +2278,61 @@ inline void append_zaya_mega_kernels(std::string & s) {
   v_lshlrev_b32_e32 v56, 2, v60           ; lx * 4
   s_mov_b32  s40, 0
   s_waitcnt  vmcnt(0)                     ; ensure v63 LUT landed
+
+  ; Fast full-wave32 pass for K=512 (n_words == 64, wpg_shift >= 1): all 32 lanes active (2 words/lane)!
+  s_cmp_eq_u32 s25, 64
+  s_cbranch_scc0 .Lzfdr_fl_lp
+  s_cmp_ge_u32 s26, 1
+  s_cbranch_scc0 .Lzfdr_fl_lp
+  v_lshlrev_b32_e32 v57, 1, v60           ; lx * 2 (0..62)
+  v_lshlrev_b32_e32 v58, 5, v57           ; w * 32 B (lx * 64 B)
+  v_lshlrev_b32_e32 v59, 2, v57           ; w * 4 B  (lx * 8 B)
+  v_lshrrev_b32_e32 v61, s26, v57         ; w >> wpg_shift
+  v_lshlrev_b32_e32 v61, 1,   v61         ; * 2 B
+  global_load_b64   v[0:1],   v59, s[12:13] ; p0[0..1]
+  global_load_b64   v[4:5],   v59, s[16:17] ; p1[0..1]
+  global_load_b64   v[8:9],   v59, s[18:19] ; p2[0..1]
+  global_load_b64   v[12:13], v59, s[44:45] ; p3[0..1]
+  global_load_u16   v52,      v61, s[14:15] ; s0
+  global_load_u16   v53,      v61, s[46:47] ; s1
+  global_load_u16   v54,      v61, s[48:49] ; s2
+  global_load_u16   v55,      v61, s[50:51] ; s3
+  global_load_b128  v[16:19], v58, s[6:7]
+  global_load_b128  v[20:23], v58, s[6:7] offset:16
+  global_load_b128  v[24:27], v58, s[6:7] offset:32
+  global_load_b128  v[28:31], v58, s[6:7] offset:48
+  s_waitcnt vmcnt(4)
+  v_cvt_f32_f16_e32 v52, v52
+  v_cvt_f32_f16_e32 v53, v53
+  v_cvt_f32_f16_e32 v54, v54
+  v_cvt_f32_f16_e32 v55, v55
+)ASM";
+    emit_fl4_bp(0,  63, 40);
+    emit_fl4_bp(1,  63, 32);
+    s += "  s_waitcnt vmcnt(0) lgkmcnt(8)\n";
+    emit_fl4_fma(40, 52, 16, 48);
+    emit_fl4_bp(4,  63, 40);
+    s += "  s_waitcnt lgkmcnt(8)\n";
+    emit_fl4_fma(32, 52, 24, 48);
+    emit_fl4_bp(5,  63, 32);
+    s += "  s_waitcnt lgkmcnt(8)\n";
+    emit_fl4_fma(40, 53, 16, 49);
+    emit_fl4_bp(8,  63, 40);
+    s += "  s_waitcnt lgkmcnt(8)\n";
+    emit_fl4_fma(32, 53, 24, 49);
+    emit_fl4_bp(9,  63, 32);
+    s += "  s_waitcnt lgkmcnt(8)\n";
+    emit_fl4_fma(40, 54, 16, 50);
+    emit_fl4_bp(12, 63, 40);
+    s += "  s_waitcnt lgkmcnt(8)\n";
+    emit_fl4_fma(32, 54, 24, 50);
+    emit_fl4_bp(13, 63, 32);
+    s += "  s_waitcnt lgkmcnt(8)\n";
+    emit_fl4_fma(40, 55, 16, 51);
+    s += "  s_waitcnt lgkmcnt(0)\n";
+    emit_fl4_fma(32, 55, 24, 51);
+    s += R"ASM(  s_branch .Lzfdr_fl_svdq
+
 .Lzfdr_fl_lp:
   s_cmp_lt_u32 s40, s25
   s_cbranch_scc0 .Lzfdr_fl_svdq

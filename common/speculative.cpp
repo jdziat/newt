@@ -3628,6 +3628,8 @@ struct common_speculative_state_mtp_head : public common_speculative_state {
 
     std::vector<float> hbuf;
     llama_batch batch;
+    llama_sampler * backend_greedy = nullptr;
+    bool backend_greedy_attached   = false;
 
     common_speculative_state_mtp_head(enum common_speculative_type type, llama_context * ctx_tgt, llama_context * ctx_dft)
         : common_speculative_state(type), ctx_tgt(ctx_tgt), ctx_dft(ctx_dft) {
@@ -3644,6 +3646,13 @@ struct common_speculative_state_mtp_head : public common_speculative_state {
     }
 
     ~common_speculative_state_mtp_head() override {
+        if (backend_greedy) {
+            if (ctx_dft && backend_greedy_attached) {
+                llama_set_sampler(ctx_dft, 0, nullptr);
+            }
+            llama_sampler_free(backend_greedy);
+            backend_greedy = nullptr;
+        }
         LOG_INF("%s: MTP head: %zu window restarts\n", __func__, n_resets);
         llama_batch_free(batch);
     }
@@ -3722,6 +3731,22 @@ struct common_speculative_state_mtp_head : public common_speculative_state {
             lo = P - 1;
         }
 
+        // When p_min <= 0 (default), attach a GPU greedy sampler so ctx_dft runs argmax on-device
+        // and copies 4 bytes instead of n_vocab * 4 bytes (~1 MB) per draft step.
+        const bool want_backend_greedy = (params.draft.p_min <= 0.0f);
+        if (want_backend_greedy && !backend_greedy) {
+            backend_greedy = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(backend_greedy, llama_sampler_init_greedy());
+            backend_greedy_attached = llama_set_sampler(ctx_dft, 0, backend_greedy);
+            if (!backend_greedy_attached) {
+                llama_sampler_free(backend_greedy);
+                backend_greedy = nullptr;
+            }
+        } else if (!want_backend_greedy && backend_greedy_attached) {
+            llama_set_sampler(ctx_dft, 0, nullptr);
+            backend_greedy_attached = false;
+        }
+
         // catch-up rows lo .. P-1 in one decode, logits for the last
         const int32_t n = P - lo;
         hbuf.resize((size_t) n * n_embd);
@@ -3746,7 +3771,8 @@ struct common_speculative_state_mtp_head : public common_speculative_state {
         }
         n_rows = P - base;
 
-        result.push_back(argmax_last(nullptr));
+        const llama_token d0 = backend_greedy_attached ? llama_get_sampled_token_ith(ctx_dft, -1) : LLAMA_TOKEN_NULL;
+        result.push_back(d0 != LLAMA_TOKEN_NULL ? d0 : argmax_last(nullptr));
 
         // chained drafts: the head on its own block output
         for (int i = 1; i < params.draft.n_max; ++i) {
@@ -3762,8 +3788,9 @@ struct common_speculative_state_mtp_head : public common_speculative_state {
                 break;
             }
             float p_top = 1.0f;
-            const int d = argmax_last(&p_top);
-            if (p_top < params.draft.p_min) {
+            const llama_token ds = backend_greedy_attached ? llama_get_sampled_token_ith(ctx_dft, -1) : LLAMA_TOKEN_NULL;
+            const int d = (ds != LLAMA_TOKEN_NULL) ? (int) ds : argmax_last(params.draft.p_min > 0.0f ? &p_top : nullptr);
+            if (params.draft.p_min > 0.0f && p_top < params.draft.p_min) {
                 break;
             }
             result.push_back(d);
