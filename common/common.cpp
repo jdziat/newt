@@ -2453,7 +2453,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         common_set_adapter_lora(lctx, params.lora_adapters);
     }
 
-    if (params.warmup && !params.ep_enabled()) {   // an expert shard cannot run the decode graph: only the training graph carries the all-to-all
+    if (params.warmup && !params.ep_enabled() && !llama_model_is_mtp_only(model)) {   // an expert shard or MTP-only head cannot run the plain decode warmup graph
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
 
         std::vector<llama_token> tmp;

@@ -2518,7 +2518,7 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
     s += R"ASM(
 .kernel cpy_2d
   .workgroup_id x y z
-  .vgprs 10
+  .vgprs 20
   .sgprs 32
   .kernarg_size 64
   .max_workgroup_size 64
@@ -2531,6 +2531,24 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_load_b64  s[18:19], s[0:1], 0x28      ; nb02, nb2
   s_load_b128 s[24:27], s[0:1], 0x30      ; ne2, nb03, nb3, pad
   s_waitcnt lgkmcnt(0)
+
+  ; Fast path mode=9: flat contiguous 4KB-multiple memcpy (4x b128/thread = 4KB/WG, 100% coalesced).
+  ; Host (ggml-amdoss.cpp) enforces (n_bytes & 4095) == 0 and launches grid_x = n_bytes >> 12.
+  s_cmp_eq_u32 s13, 9
+  s_cbranch_scc0 .Lcpy_not_fast4k
+  v_lshl_add_u32    v1, s2, 8, v0
+  v_lshlrev_b32_e32 v2, 4, v1
+  global_load_b128  v[4:7],   v2, s[4:5]
+  global_load_b128  v[8:11],  v2, s[4:5] offset:1024
+  global_load_b128  v[12:15], v2, s[4:5] offset:2048
+  global_load_b128  v[16:19], v2, s[4:5] offset:3072
+  s_waitcnt vmcnt(0)
+  global_store_b128 v2, v[4:7],   s[6:7]
+  global_store_b128 v2, v[8:11],  s[6:7] offset:1024
+  global_store_b128 v2, v[12:15], s[6:7] offset:2048
+  global_store_b128 v2, v[16:19], s[6:7] offset:3072
+  s_endpgm
+.Lcpy_not_fast4k:
 
   s_mov_b32    s21, 0                     ; i3 = 0
   s_cmp_eq_u32 s24, 0
@@ -2590,6 +2608,8 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   v_mul_lo_u32 v2, v1, s9                 ; col * nb00
   v_mul_lo_u32 v3, v1, s11                ; col * nb0
 
+  s_cmp_eq_u32 s13, 8
+  s_cbranch_scc1 .Lcpy_b128
   s_cmp_eq_u32 s13, 0
   s_cbranch_scc1 .Lcpy_f32_f32
   s_cmp_eq_u32 s13, 1
@@ -2632,6 +2652,13 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_waitcnt vmcnt(0)
   v_lshlrev_b32_e32 v4, 16, v4
   global_store_b32 v3, v4, s[6:7]
+  s_branch .Lcpy_done
+
+.Lcpy_b128:
+  ; 8: B128 -> B128 (host enforces (n_bytes & 15) == 0, ne0 = n_bytes >> 4, nb00 = nb0 = 16)
+  global_load_b128 v[4:7], v2, s[4:5]
+  s_waitcnt vmcnt(0)
+  global_store_b128 v3, v[4:7], s[6:7]
   s_branch .Lcpy_done
 
 .Lcpy_f32_f32:
@@ -2682,7 +2709,7 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
     s += R"ASM(
 .kernel get_rows
   .workgroup_id x y z
-  .vgprs 12
+  .vgprs 18
   .sgprs 28
   .kernarg_size 56
   .max_workgroup_size 64
@@ -2742,6 +2769,10 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_cbranch_scc1 .Lgr_bf16
   s_cmp_eq_u32 s20, 3
   s_cbranch_scc1 .Lgr_q8_0
+  s_cmp_eq_u32 s20, 5
+  s_cbranch_scc1 .Lgr_iq4_nl
+  s_cmp_eq_u32 s20, 6
+  s_cbranch_scc1 .Lgr_q4_K
 
   ; 4: Q4_0 (18 bytes per 32 elements)
   v_lshrrev_b32_e32 v3, 5, v1             ; blk = col >> 5
@@ -2799,6 +2830,98 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   v_cvt_f32_i32_e32 v9, v9
   v_mul_f32_e32     v8, v8, v9
   global_store_b32  v2, v8, s[8:9]
+  s_branch .Lgr_done
+
+.Lgr_iq4_nl:
+  ; 5: IQ4_NL (18 bytes per 32 elements: fp16 d + 16 B nibbles -> kvalues_iq4nl[16])
+  v_lshrrev_b32_e32 v3, 5, v1             ; blk = col >> 5
+  v_and_b32_e32     v4, 31, v1            ; elem = col & 31
+  v_mul_lo_u32      v5, v3, 18            ; blk_off = blk * 18
+  v_and_b32_e32     v6, 15, v4            ; j = elem & 15
+  v_add_nc_u32_e32  v6, 2, v6
+  v_add_nc_u32_e32  v6, v5, v6            ; q_off = blk_off + 2 + j
+  v_lshrrev_b32_e32 v7, 4, v4             ; hi = elem >> 4
+  v_lshlrev_b32_e32 v7, 2, v7             ; shift = hi * 4
+  global_load_u16 v8, v5, s[4:5]
+  global_load_u8  v9, v6, s[4:5]
+  s_waitcnt vmcnt(0)
+  v_cvt_f32_f16_e32 v8, v8
+  v_lshrrev_b32_e32 v9, v7, v9
+  v_and_b32_e32     v9, 15, v9            ; idx (0..15)
+  v_lshrrev_b32_e32 v10, 2, v9            ; w_sel = idx >> 2 (0..3)
+  v_and_b32_e32     v11, 3, v9            ; b_sel = idx & 3
+  v_lshlrev_b32_e32 v11, 3, v11           ; bit_sh = b_sel * 8
+  v_mov_b32_e32     v12, 0xbfad9881       ; [-127, -104, -83, -65]
+  v_mov_b32_e32     v13, 0xf6eaddcf       ; [-49,  -35,  -22, -10]
+  v_mov_b32_e32     v14, 0x26190d01       ; [1,    13,   25,  38]
+  v_mov_b32_e32     v15, 0x71594535       ; [53,   69,   89,  113]
+  v_cmp_eq_u32_e32  vcc_lo, 1, v10
+  v_cndmask_b32_e32 v12, v12, v13, vcc_lo
+  v_cmp_eq_u32_e32  vcc_lo, 2, v10
+  v_cndmask_b32_e32 v12, v12, v14, vcc_lo
+  v_cmp_eq_u32_e32  vcc_lo, 3, v10
+  v_cndmask_b32_e32 v12, v12, v15, vcc_lo
+  v_bfe_i32         v9, v12, v11, 8       ; signed kvalues_iq4nl[idx]
+  v_cvt_f32_i32_e32 v9, v9
+  v_mul_f32_e32     v8, v8, v9
+  global_store_b32  v2, v8, s[8:9]
+  s_branch .Lgr_done
+
+.Lgr_q4_K:
+  ; 6: Q4_K (144 bytes per 256 elements)
+  v_lshrrev_b32_e32 v3, 8, v1             ; blk = col >> 8
+  v_and_b32_e32     v4, 255, v1           ; rem = col & 255
+  v_mul_lo_u32      v5, v3, 144           ; blk_off = blk * 144
+  v_lshrrev_b32_e32 v6, 6, v4             ; chunk = rem >> 6 (0..3)
+  v_and_b32_e32     v7, 63, v4            ; in_chunk = rem & 63
+  v_lshrrev_b32_e32 v10, 5, v7            ; hi = in_chunk >> 5 (0..1)
+  v_and_b32_e32     v11, 31, v7           ; l = in_chunk & 31
+  v_lshl_or_b32     v12, v6, 1, v10       ; is = chunk*2 + hi (0..7)
+  ; q_off = blk_off + 16 + chunk*32 + l
+  v_lshlrev_b32_e32 v13, 5, v6
+  v_add_nc_u32_e32  v13, v13, v11
+  v_add_nc_u32_e32  v13, 16, v13
+  v_add_nc_u32_e32  v13, v5, v13
+  ; Load d, dmin, qs byte, and needed scale bytes
+  global_load_u16   v8,  v5, s[4:5] offset:0
+  global_load_u16   v9,  v5, s[4:5] offset:2
+  global_load_u8    v14, v13, s[4:5]
+  ; Load scales[is] (if is<4) or scales[is+4] & scales[is-4] & scales[is] (always safe in 0..11!)
+  v_add_nc_u32_e32  v15, 4, v5            ; scales base
+  v_and_b32_e32     v16, 3, v12           ; is & 3 (0..3)
+  v_add_nc_u32_e32  v16, v15, v16         ; &scales[is & 3]
+  v_add_nc_u32_e32  v17, 4, v16           ; &scales[(is & 3) + 4]
+  v_add_nc_u32_e32  v13, 8, v16           ; &scales[(is & 3) + 8]
+  global_load_u8    v16, v16, s[4:5]      ; sb0 = scales[is & 3]
+  global_load_u8    v17, v17, s[4:5]      ; sb1 = scales[(is & 3) + 4]
+  global_load_u8    v13, v13, s[4:5]      ; sb2 = scales[(is & 3) + 8]
+  s_waitcnt vmcnt(0)
+  v_cvt_f32_f16_e32 v8, v8                ; d
+  v_cvt_f32_f16_e32 v9, v9                ; dmin
+  ; For is in 4..7: (is & 3) == is - 4, (is & 3) + 4 == is, (is & 3) + 8 == is + 4.
+  ; Matches get_scale_min_k4: sc = (q[is+4]&15)|((q[is-4]>>6)<<4), m = (q[is+4]>>4)|((q[is]>>6)<<4).
+  v_and_b32_e32     v3,  63, v16          ; sc_lo
+  v_and_b32_e32     v4,  63, v17          ; m_lo
+  v_lshrrev_b32_e32 v16, 6,  v16
+  v_lshrrev_b32_e32 v17, 6,  v17
+  v_and_b32_e32     v15, 15, v13
+  v_lshl_or_b32     v15, v16, 4, v15      ; sc_hi
+  v_lshrrev_b32_e32 v13, 4,  v13
+  v_lshl_or_b32     v13, v17, 4, v13      ; m_hi
+  v_cmp_gt_u32_e32  vcc_lo, 4, v12        ; is < 4
+  v_cndmask_b32_e32 v3, v15, v3, vcc_lo   ; sc
+  v_cndmask_b32_e32 v4, v13, v4, vcc_lo   ; m
+  v_cvt_f32_u32_e32 v3, v3
+  v_cvt_f32_u32_e32 v4, v4
+  v_mul_f32_e32     v3, v8, v3            ; d * sc
+  v_mul_f32_e32     v4, v9, v4            ; dmin * m
+  v_lshlrev_b32_e32 v10, 2, v10           ; hi * 4
+  v_lshrrev_b32_e32 v14, v10, v14
+  v_and_b32_e32     v14, 15, v14          ; q (0..15)
+  v_cvt_f32_u32_e32 v14, v14
+  v_mul_f32_e32     v3, v3, v14
+  v_sub_f32_e32     v3, v3, v4
+  global_store_b32  v2, v3, s[8:9]
 
 .Lgr_done:
   s_endpgm

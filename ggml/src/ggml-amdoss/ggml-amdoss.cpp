@@ -48,7 +48,6 @@ struct amdoss_kernel_table {
     int set_rows     = -1;
 
     int mul_mat_vec4_f32     = -1;
-    int mul_mat_w32_r1_f32   = -1;
     int mul_mat_vec4_f16     = -1;
     int mul_mat_vec4_bf16    = -1;
     int mul_mat_vec4_q8_0    = -1;
@@ -74,15 +73,28 @@ struct amdoss_kernel_table {
     int mul_mat_w32_q8_0     = -1;
     int mul_mat_w32_r8_q8_0  = -1;
     int mul_mat_w32_q4_K     = -1;
+    int mul_mat_w32_q5_K     = -1;
     int mul_mat_w32_q6_K     = -1;
     int mul_mat_w32_q6_K_1w  = -1;
     int mul_mat_w32_q6_K_r2  = -1;
+    int mul_mat_w32_q6_K_m8  = -1;
+    int mul_mat_w32_q6_K_r2_m5 = -1;
+    int mul_mat_w32_q6_K_r2_m3 = -1;
+    int mul_mat_w32_q6_K_r4_m3 = -1;
+    int mul_mat_w32_q6_K_r4_m4 = -1;
+    int mul_mat_w32_q8_0_m8  = -1;
+    int mul_mat_w32_q8_0_r2_m5 = -1;
+    int mul_mat_w32_q8_0_r2_m3 = -1;
     int mul_mat_small_k_f32  = -1;
     int mul_mat_id_w32_q8_0  = -1;
     int mul_mat_id_w32_q4_K  = -1;
     int mul_mat_id_w32_q4_K_r2 = -1;
     int mul_mat_id_w32_q4_K_bias_se = -1;
-    int mul_mat_id_glu_w32_q4_K_bias_se = -1;
+    int mul_mat_id_w32_q4_K_bias_se_r2 = -1;
+    int mul_mat_id_t8_q4_K_bias_se = -1;
+    int mul_mat_id_t8_q4_K_bias_se_r2_m5 = -1;
+    int mul_mat_id_t8_q4_K_bias_se_r4_m4 = -1;
+    int mul_mat_id_glu_t8_q4_K_bias_se_m5 = -1;
     int mul_mat_id_glu_w32_q4_K = -1;
 
     int mul_mat_wmma_f32     = -1;
@@ -95,10 +107,19 @@ struct amdoss_kernel_table {
     int mul_mat_glu_f32      = -1;
     int mul_mat_glu_q8_0     = -1;
     int mul_mat_glu_q6_K     = -1;
+    int mul_mat_glu_q6_K_m5  = -1;
+    int mul_mat_glu_q6_K_m3  = -1;
     int mul_mat_id_glu_q8_0  = -1;
     int mul_mat_id_wsum_q8_0 = -1;
     int mul_mat_vec1_q8_0    = -1;
+    int mul_mat_vec1_q8_0_m5 = -1;
+    int mul_mat_vec1_f32     = -1;
     int mul_mat_vec1_bf16    = -1;
+    int mul_mat_qkv3_q6_K_r2 = -1;
+    int mul_mat_qkv3_q6_K_r2_m5 = -1;
+    int mul_mat_qkv3_q6_K_r2_m3 = -1;
+    int mul_mat_qkv3_q6_K_r4_m3 = -1;
+    int mul_mat_qkv3_q6_K_r4_m4 = -1;
     int mul_mat_id_t8_q8_0   = -1;
     int mul_mat_id_t8_bf16   = -1;
     int mul_mat_id_t8_f16    = -1;
@@ -121,6 +142,7 @@ struct amdoss_kernel_table {
     int diag_mask_inf_f32    = -1;
     int l2_norm_f32          = -1;
     int sum_rows_f32         = -1;
+    int argmax_f32           = -1;
     int clamp_f32            = -1;
     int ssm_conv_f32         = -1;
     int ssm_conv_tile16_f32  = -1;
@@ -140,8 +162,14 @@ struct amdoss_kernel_table {
     int topk_moe_f32         = -1;
     int hc_combine_f32       = -1;
     int hc_combine_rms_norm_f32 = -1;
+    int hc_combine_rms_norm_1wg_f32 = -1;
+    int dsv4_moe_wsum_add_mul_sig_f32 = -1;
+    int moe_wsum_shexp_hc_combine_rms_norm_f32 = -1;
+    int rms_norm_mul_sig_d128_f32 = -1;
     int hc_gate_mean_f32     = -1;
     int hc_up_gate_mean_q8_0 = -1;
+    int hc_up_gate_mean_q8_0_m3 = -1;
+    int hc_up_gate_mean_q8_0_m4 = -1;
     int flash_attn_ext_f32   = -1;
     int flash_attn_w32_d128  = -1;
     int flash_attn_w32_d256  = -1;
@@ -231,7 +259,7 @@ struct amdoss_device_state {
         amdoss_gpu_graph * graph = nullptr;
         uint64_t          last_use = 0;
     };
-    static constexpr int MAX_CAPTURED_GRAPHS = 8;
+    static constexpr int MAX_CAPTURED_GRAPHS = 24;
     captured_graph_entry captured_graphs[MAX_CAPTURED_GRAPHS] = {};
     uint64_t             captured_graph_tick = 0;
     uint64_t             buf_alloc_gen = 0;
@@ -529,7 +557,19 @@ static bool init_device_state_locked(amdoss_device_state * state) {
                                    cur_kname == "rms_norm_f32" ||
                                    cur_kname == "rms_norm_fused_f32" ||
                                    cur_kname == "hc_combine_rms_norm_f32" ||
+                                   cur_kname == "hc_combine_rms_norm_1wg_f32" ||
+                                   cur_kname == "dsv4_moe_wsum_add_mul_sig_f32" ||
+                                   cur_kname == "moe_wsum_shexp_hc_combine_rms_norm_f32" ||
+                                   cur_kname == "rms_norm_mul_sig_d128_f32" ||
                                    cur_kname == "hc_up_gate_mean_q8_0" ||
+                                   cur_kname == "hc_up_gate_mean_q8_0_m3" ||
+                                   cur_kname == "hc_up_gate_mean_q8_0_m4" ||
+                                   cur_kname == "mul_mat_vec1_f32" ||
+                                   cur_kname == "mul_mat_qkv3_q6_K_r2" ||
+                                   cur_kname == "mul_mat_qkv3_q6_K_r2_m5" ||
+                                   cur_kname == "mul_mat_qkv3_q6_K_r2_m3" ||
+                                   cur_kname == "mul_mat_qkv3_q6_K_r4_m3" ||
+                                   cur_kname == "mul_mat_qkv3_q6_K_r4_m4" ||
                                    cur_kname == "fill_f32" ||
                                    cur_kname == "ssm_conv_f32" ||
                                    cur_kname == "ssm_conv_tile16_f32" ||
@@ -539,7 +579,8 @@ static bool init_device_state_locked(amdoss_device_state * state) {
                                    cur_kname.rfind("zaya_", 0) == 0 ||
                                    cur_kname == "mul_mat_qkv4_q8_0" ||
                                    cur_kname == "mul_mat_qkv4_q6_K" ||
-                                   cur_kname == "inkling_sconv_bs1_f32");
+                                   cur_kname == "inkling_sconv_bs1_f32" ||
+                                   cur_kname == "argmax_f32");
             } else if (line.rfind(".end_kernel", 0) == 0) {
                 in_kernel = false;
                 is_prefill_gemm = false;
@@ -682,7 +723,6 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     state->kernels.set_rows     = find_k("set_rows");
 
     state->kernels.mul_mat_vec4_f32     = find_k("mul_mat_vec4_f32");
-    state->kernels.mul_mat_w32_r1_f32   = find_k("mul_mat_w32_r1_f32");
     state->kernels.mul_mat_vec4_f16     = find_k("mul_mat_vec4_f16");
     state->kernels.mul_mat_vec4_bf16    = find_k("mul_mat_vec4_bf16");
     state->kernels.mul_mat_vec4_q8_0    = find_k("mul_mat_vec4_q8_0");
@@ -708,15 +748,28 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     state->kernels.mul_mat_w32_q8_0     = find_k("mul_mat_w32_q8_0");
     state->kernels.mul_mat_w32_r8_q8_0  = find_k("mul_mat_w32_r8_q8_0");
     state->kernels.mul_mat_w32_q4_K     = find_k("mul_mat_w32_q4_K");
+    state->kernels.mul_mat_w32_q5_K     = find_k("mul_mat_w32_q5_K");
     state->kernels.mul_mat_w32_q6_K     = find_k("mul_mat_w32_q6_K");
     state->kernels.mul_mat_w32_q6_K_1w  = find_k("mul_mat_w32_q6_K_1w");
     state->kernels.mul_mat_w32_q6_K_r2  = find_k("mul_mat_w32_q6_K_r2");
+    state->kernels.mul_mat_w32_q6_K_m8  = find_k("mul_mat_w32_q6_K_m8");
+    state->kernels.mul_mat_w32_q6_K_r2_m5 = find_k("mul_mat_w32_q6_K_r2_m5");
+    state->kernels.mul_mat_w32_q6_K_r2_m3 = find_k("mul_mat_w32_q6_K_r2_m3");
+    state->kernels.mul_mat_w32_q6_K_r4_m3 = find_k("mul_mat_w32_q6_K_r4_m3");
+    state->kernels.mul_mat_w32_q6_K_r4_m4 = find_k("mul_mat_w32_q6_K_r4_m4");
+    state->kernels.mul_mat_w32_q8_0_m8  = find_k("mul_mat_w32_q8_0_m8");
+    state->kernels.mul_mat_w32_q8_0_r2_m5 = find_k("mul_mat_w32_q8_0_r2_m5");
+    state->kernels.mul_mat_w32_q8_0_r2_m3 = find_k("mul_mat_w32_q8_0_r2_m3");
     state->kernels.mul_mat_small_k_f32  = find_k("mul_mat_small_k_f32");
     state->kernels.mul_mat_id_w32_q8_0  = find_k("mul_mat_id_w32_q8_0");
     state->kernels.mul_mat_id_w32_q4_K  = find_k("mul_mat_id_w32_q4_K");
     state->kernels.mul_mat_id_w32_q4_K_r2 = find_k("mul_mat_id_w32_q4_K_r2");
     state->kernels.mul_mat_id_w32_q4_K_bias_se = find_k("mul_mat_id_w32_q4_K_bias_se");
-    state->kernels.mul_mat_id_glu_w32_q4_K_bias_se = find_k("mul_mat_id_glu_w32_q4_K_bias_se");
+    state->kernels.mul_mat_id_w32_q4_K_bias_se_r2 = find_k("mul_mat_id_w32_q4_K_bias_se_r2");
+    state->kernels.mul_mat_id_t8_q4_K_bias_se = find_k("mul_mat_id_t8_q4_K_bias_se");
+    state->kernels.mul_mat_id_t8_q4_K_bias_se_r2_m5 = find_k("mul_mat_id_t8_q4_K_bias_se_r2_m5");
+    state->kernels.mul_mat_id_t8_q4_K_bias_se_r4_m4 = find_k("mul_mat_id_t8_q4_K_bias_se_r4_m4");
+    state->kernels.mul_mat_id_glu_t8_q4_K_bias_se_m5 = find_k("mul_mat_id_glu_t8_q4_K_bias_se_m5");
     state->kernels.mul_mat_id_glu_w32_q4_K = find_k("mul_mat_id_glu_w32_q4_K");
 
     state->kernels.mul_mat_wmma_f32     = find_k("mul_mat_wmma_f32");
@@ -729,10 +782,19 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     state->kernels.mul_mat_glu_f32      = find_k("mul_mat_glu_f32");
     state->kernels.mul_mat_glu_q8_0     = find_k("mul_mat_glu_q8_0");
     state->kernels.mul_mat_glu_q6_K     = find_k("mul_mat_glu_q6_K");
+    state->kernels.mul_mat_glu_q6_K_m5  = find_k("mul_mat_glu_q6_K_m5");
+    state->kernels.mul_mat_glu_q6_K_m3  = find_k("mul_mat_glu_q6_K_m3");
     state->kernels.mul_mat_id_glu_q8_0  = find_k("mul_mat_id_glu_q8_0");
     state->kernels.mul_mat_id_wsum_q8_0 = find_k("mul_mat_id_wsum_q8_0");
     state->kernels.mul_mat_vec1_q8_0    = find_k("mul_mat_vec1_q8_0");
+    state->kernels.mul_mat_vec1_q8_0_m5 = find_k("mul_mat_vec1_q8_0_m5");
+    state->kernels.mul_mat_vec1_f32     = find_k("mul_mat_vec1_f32");
     state->kernels.mul_mat_vec1_bf16    = find_k("mul_mat_vec1_bf16");
+    state->kernels.mul_mat_qkv3_q6_K_r2 = find_k("mul_mat_qkv3_q6_K_r2");
+    state->kernels.mul_mat_qkv3_q6_K_r2_m5 = find_k("mul_mat_qkv3_q6_K_r2_m5");
+    state->kernels.mul_mat_qkv3_q6_K_r2_m3 = find_k("mul_mat_qkv3_q6_K_r2_m3");
+    state->kernels.mul_mat_qkv3_q6_K_r4_m3 = find_k("mul_mat_qkv3_q6_K_r4_m3");
+    state->kernels.mul_mat_qkv3_q6_K_r4_m4 = find_k("mul_mat_qkv3_q6_K_r4_m4");
     state->kernels.mul_mat_id_t8_q8_0   = find_k("mul_mat_id_t8_q8_0");
     state->kernels.mul_mat_id_t8_bf16   = find_k("mul_mat_id_t8_bf16");
     state->kernels.mul_mat_id_t8_f16    = find_k("mul_mat_id_t8_f16");
@@ -755,6 +817,7 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     state->kernels.diag_mask_inf_f32    = find_k("diag_mask_inf_f32");
     state->kernels.l2_norm_f32          = find_k("l2_norm_f32");
     state->kernels.sum_rows_f32         = find_k("sum_rows_f32");
+    state->kernels.argmax_f32           = find_k("argmax_f32");
     state->kernels.clamp_f32            = find_k("clamp_f32");
     state->kernels.ssm_conv_f32         = find_k("ssm_conv_f32");
     state->kernels.ssm_conv_tile16_f32  = find_k("ssm_conv_tile16_f32");
@@ -774,8 +837,14 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     state->kernels.topk_moe_f32         = find_k("topk_moe_f32");
     state->kernels.hc_combine_f32       = find_k("hc_combine_f32");
     state->kernels.hc_combine_rms_norm_f32 = find_k("hc_combine_rms_norm_f32");
+    state->kernels.hc_combine_rms_norm_1wg_f32 = find_k("hc_combine_rms_norm_1wg_f32");
+    state->kernels.dsv4_moe_wsum_add_mul_sig_f32 = find_k("dsv4_moe_wsum_add_mul_sig_f32");
+    state->kernels.moe_wsum_shexp_hc_combine_rms_norm_f32 = find_k("moe_wsum_shexp_hc_combine_rms_norm_f32");
+    state->kernels.rms_norm_mul_sig_d128_f32 = find_k("rms_norm_mul_sig_d128_f32");
     state->kernels.hc_gate_mean_f32     = find_k("hc_gate_mean_f32");
     state->kernels.hc_up_gate_mean_q8_0 = find_k("hc_up_gate_mean_q8_0");
+    state->kernels.hc_up_gate_mean_q8_0_m3 = find_k("hc_up_gate_mean_q8_0_m3");
+    state->kernels.hc_up_gate_mean_q8_0_m4 = find_k("hc_up_gate_mean_q8_0_m4");
     state->kernels.flash_attn_ext_f32   = find_k("flash_attn_ext_f32");
     state->kernels.flash_attn_w32_d128  = find_k("flash_attn_w32_d128");
     state->kernels.flash_attn_w32_d256  = find_k("flash_attn_w32_d256");
@@ -832,7 +901,7 @@ static bool init_device_state_locked(amdoss_device_state * state) {
         state->kernels.rms_norm_fused_f32 < 0 ||
         state->kernels.soft_max_f32 < 0 || state->kernels.cpy_2d       < 0 ||
         state->kernels.get_rows     < 0 || state->kernels.set_rows     < 0 ||
-        state->kernels.mul_mat_vec4_f32     < 0 || state->kernels.mul_mat_w32_r1_f32   < 0 || state->kernels.mul_mat_vec4_f16     < 0 ||
+        state->kernels.mul_mat_vec4_f32     < 0 || state->kernels.mul_mat_vec4_f16     < 0 ||
         state->kernels.mul_mat_vec4_bf16    < 0 || state->kernels.mul_mat_vec4_q8_0    < 0 ||
         state->kernels.mul_mat_vec4_q4_0    < 0 || state->kernels.mul_mat_vec4_q4_K    < 0 ||
         state->kernels.mul_mat_vec4_q6_K    < 0 || state->kernels.mul_mat_id_vec4_f32  < 0 ||
@@ -843,19 +912,22 @@ static bool init_device_state_locked(amdoss_device_state * state) {
         state->kernels.mul_mat_tile64_bf16  < 0 || state->kernels.mul_mat_tile64_q8_0  < 0 ||
         state->kernels.mul_mat_w32_f32      < 0 || state->kernels.mul_mat_w32_q8_0     < 0 ||
         state->kernels.mul_mat_w32_r8_q8_0  < 0 ||
-        state->kernels.mul_mat_w32_q4_K     < 0 || state->kernels.mul_mat_w32_q6_K     < 0 ||
+        state->kernels.mul_mat_w32_q4_K     < 0 || state->kernels.mul_mat_w32_q5_K     < 0 || state->kernels.mul_mat_w32_q6_K     < 0 ||
         state->kernels.mul_mat_w32_q6_K_1w  < 0 || state->kernels.mul_mat_w32_q6_K_r2  < 0 ||
+        state->kernels.mul_mat_w32_q6_K_m8  < 0 || state->kernels.mul_mat_w32_q6_K_r2_m5 < 0 || state->kernels.mul_mat_w32_q6_K_r2_m3 < 0 || state->kernels.mul_mat_w32_q6_K_r4_m3 < 0 || state->kernels.mul_mat_w32_q6_K_r4_m4 < 0 || state->kernels.mul_mat_w32_q8_0_m8  < 0 ||
+        state->kernels.mul_mat_w32_q8_0_r2_m5 < 0 || state->kernels.mul_mat_w32_q8_0_r2_m3 < 0 ||
         state->kernels.mul_mat_id_w32_q4_K  < 0 || state->kernels.mul_mat_id_w32_q4_K_r2 < 0 ||
-        state->kernels.mul_mat_id_w32_q4_K_bias_se < 0 || state->kernels.mul_mat_id_glu_w32_q4_K_bias_se < 0 || state->kernels.mul_mat_id_glu_w32_q4_K < 0 ||
+        state->kernels.mul_mat_id_w32_q4_K_bias_se < 0 || state->kernels.mul_mat_id_w32_q4_K_bias_se_r2 < 0 || state->kernels.mul_mat_id_t8_q4_K_bias_se < 0 || state->kernels.mul_mat_id_t8_q4_K_bias_se_r2_m5 < 0 || state->kernels.mul_mat_id_t8_q4_K_bias_se_r4_m4 < 0 || state->kernels.mul_mat_id_glu_t8_q4_K_bias_se_m5 < 0 || state->kernels.mul_mat_id_glu_w32_q4_K < 0 ||
         state->kernels.mul_mat_small_k_f32  < 0 ||
         state->kernels.mul_mat_id_w32_q8_0  < 0 || state->kernels.mul_mat_wmma_f32     < 0 ||
         state->kernels.mul_mat_wmma_f16     < 0 || state->kernels.mul_mat_wmma_bf16    < 0 ||
         state->kernels.mul_mat_wmma_q8_0    < 0 || state->kernels.mul_mat_wmma_q4_K    < 0 ||
         state->kernels.mul_mat_wmma_q6_K    < 0 ||
         state->kernels.mul_mat_glu_f32      < 0 || state->kernels.mul_mat_glu_q8_0     < 0 ||
-        state->kernels.mul_mat_glu_q6_K     < 0 || state->kernels.mul_mat_vec1_bf16    < 0 ||
+        state->kernels.mul_mat_glu_q6_K     < 0 || state->kernels.mul_mat_glu_q6_K_m5  < 0 || state->kernels.mul_mat_glu_q6_K_m3  < 0 || state->kernels.mul_mat_vec1_bf16    < 0 ||
         state->kernels.mul_mat_id_glu_q8_0  < 0 || state->kernels.mul_mat_id_wsum_q8_0 < 0 ||
-        state->kernels.mul_mat_vec1_q8_0    < 0 || state->kernels.mul_mat_id_t8_q8_0   < 0 ||
+        state->kernels.mul_mat_vec1_q8_0    < 0 || state->kernels.mul_mat_vec1_q8_0_m5 < 0 || state->kernels.mul_mat_vec1_f32     < 0 ||
+        state->kernels.mul_mat_qkv3_q6_K_r2 < 0 || state->kernels.mul_mat_qkv3_q6_K_r2_m5 < 0 || state->kernels.mul_mat_qkv3_q6_K_r2_m3 < 0 || state->kernels.mul_mat_qkv3_q6_K_r4_m3 < 0 || state->kernels.mul_mat_qkv3_q6_K_r4_m4 < 0 || state->kernels.mul_mat_id_t8_q8_0   < 0 ||
         state->kernels.mul_mat_id_t8_bf16   < 0 || state->kernels.mul_mat_id_t8_f16    < 0 ||
         state->kernels.mul_mat_w32_r1_bf16  < 0 || state->kernels.mul_mat_w32_r4_bf16  < 0 ||
         state->kernels.mul_mat_w32_bf16_r16 < 0 || state->kernels.mul_mat_w32_f16_r16  < 0 ||
@@ -877,7 +949,7 @@ static bool init_device_state_locked(amdoss_device_state * state) {
         state->kernels.zaya_gate_down_eda_f32 < 0 || state->kernels.zaya_res_scale_rms_norm_f32 < 0 ||
         state->kernels.gdn_gate_f32         < 0 ||
         state->kernels.rope_f32             < 0 || state->kernels.diag_mask_inf_f32    < 0 ||
-        state->kernels.l2_norm_f32          < 0 || state->kernels.sum_rows_f32         < 0 ||
+        state->kernels.l2_norm_f32          < 0 || state->kernels.sum_rows_f32         < 0 || state->kernels.argmax_f32           < 0 ||
         state->kernels.clamp_f32            < 0 || state->kernels.ssm_conv_f32         < 0 ||
         state->kernels.repeat_2d            < 0 || state->kernels.pad_2d_f32           < 0 ||
         state->kernels.add_id_f32           < 0 || state->kernels.dsv4_moe_wsum_f32    < 0 ||
@@ -887,7 +959,12 @@ static bool init_device_state_locked(amdoss_device_state * state) {
         state->kernels.kda_conv_f32         < 0 || state->kernels.kda_step_f32         < 0 ||
         state->kernels.topk_moe_f32         < 0 || state->kernels.hc_combine_f32       < 0 ||
         state->kernels.hc_combine_rms_norm_f32 < 0 ||
+        state->kernels.hc_combine_rms_norm_1wg_f32 < 0 ||
+        state->kernels.dsv4_moe_wsum_add_mul_sig_f32 < 0 ||
+        state->kernels.moe_wsum_shexp_hc_combine_rms_norm_f32 < 0 ||
+        state->kernels.rms_norm_mul_sig_d128_f32 < 0 ||
         state->kernels.hc_gate_mean_f32     < 0 || state->kernels.hc_up_gate_mean_q8_0 < 0 ||
+        state->kernels.hc_up_gate_mean_q8_0_m3 < 0 || state->kernels.hc_up_gate_mean_q8_0_m4 < 0 ||
         state->kernels.flash_attn_ext_f32   < 0 || state->kernels.qtip_mul_mat_r4      < 0 ||
         state->kernels.qtip_mul_mat_r2      < 0 || state->kernels.qtip_mul_mat_r4_t8   < 0 ||
         state->kernels.qtip_mul_mat_r2_t8   < 0 || state->kernels.qtip_mul_mat_r4_id_t8 < 0 ||
@@ -1250,12 +1327,15 @@ static int map_cpy_mode(enum ggml_type src_type, enum ggml_type dst_type) {
 
 static int map_get_rows_type(enum ggml_type t) {
     switch (t) {
-        case GGML_TYPE_F32:  return 0;
-        case GGML_TYPE_F16:  return 1;
-        case GGML_TYPE_BF16: return 2;
-        case GGML_TYPE_Q8_0: return 3;
-        case GGML_TYPE_Q4_0: return 4;
-        default:             return -1;
+        case GGML_TYPE_F32:    return 0;
+        case GGML_TYPE_I32:    return 0;
+        case GGML_TYPE_F16:    return 1;
+        case GGML_TYPE_BF16:   return 2;
+        case GGML_TYPE_Q8_0:   return 3;
+        case GGML_TYPE_Q4_0:   return 4;
+        case GGML_TYPE_IQ4_NL: return 5;
+        case GGML_TYPE_Q4_K:   return 6;
+        default:               return -1;
     }
 }
 
@@ -1301,6 +1381,7 @@ static bool amdoss_supports_op_impl(const struct ggml_tensor * op) {
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q4_0:
                 case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
                     break;
                 default:
@@ -1315,7 +1396,7 @@ static bool amdoss_supports_op_impl(const struct ggml_tensor * op) {
                 (src0->ne[0] % 32 != 0)) {
                 return false;
             }
-            if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
+            if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) &&
                 (src0->ne[0] % 256 != 0)) {
                 return false;
             }
@@ -1345,6 +1426,7 @@ static bool amdoss_supports_op_impl(const struct ggml_tensor * op) {
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q4_0:
                 case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
                     break;
                 default:
@@ -1359,7 +1441,7 @@ static bool amdoss_supports_op_impl(const struct ggml_tensor * op) {
                 (src0->ne[0] % 32 != 0)) {
                 return false;
             }
-            if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
+            if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) &&
                 (src0->ne[0] % 256 != 0)) {
                 return false;
             }
@@ -1501,9 +1583,11 @@ static bool amdoss_supports_op_impl(const struct ggml_tensor * op) {
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * src1 = op->src[1];
             if (!src0 || !src1) return false;
-            if (op->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_I32) return false;
+            const bool f32_out = (op->type == GGML_TYPE_F32 && src0->type != GGML_TYPE_I32);
+            const bool i32_out = (op->type == GGML_TYPE_I32 && src0->type == GGML_TYPE_I32);
+            if ((!f32_out && !i32_out) || src1->type != GGML_TYPE_I32) return false;
             if (map_get_rows_type(src0->type) < 0) return false;
-            if (src0->nb[0] != ggml_type_size(src0->type) || op->nb[0] != sizeof(float)) return false;
+            if (src0->nb[0] != ggml_type_size(src0->type) || op->nb[0] != ggml_type_size(op->type)) return false;
             if ((src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0) &&
                 (src0->ne[0] % 32 != 0)) {
                 return false;
@@ -1574,6 +1658,16 @@ static bool amdoss_supports_op_impl(const struct ggml_tensor * op) {
             if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
             return fits_u32(src0->ne[0]) && fits_u32(op->ne[1]) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(op->nb[1]);
+        }
+
+        case GGML_OP_ARGMAX: {
+            const struct ggml_tensor * src0 = op->src[0];
+            if (!src0) return false;
+            if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32) return false;
+            if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(int32_t)) return false;
+            if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
+            return src0->ne[0] > 0 && fits_u32(src0->ne[0]) && fits_u32(src0->ne[1]) &&
+                   fits_u32_size(src0->nb[1]);
         }
 
         case GGML_OP_CLAMP: {
@@ -1997,9 +2091,9 @@ static int launch_async_locked(amdoss_device_state * state,
         return 0;
     }
     // Deduplicate buffer list for PM4 fallback safety.
-    amdoss_gpu_buffer * unique_bufs[8];
+    amdoss_gpu_buffer * unique_bufs[16];
     uint32_t nunique = 0;
-    for (uint32_t i = 0; i < buf_count && nunique < 8; ++i) {
+    for (uint32_t i = 0; i < buf_count && nunique < 16; ++i) {
         if (!bufs[i]) continue;
         bool seen = false;
         for (uint32_t j = 0; j < nunique; ++j) {
@@ -2660,7 +2754,11 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                                               std::getenv("GGML_AMDOSS_WMMA_F32")[0] != '0');
             int tile_kidx = -1;
             uint32_t tile_wg = 256u;
-            if (!disable_wmma && M >= 8u && (N >= 16u || M >= 16u) && (K % 16u) == 0u) {
+            if (!disable_wmma &&
+                ((M >= 9u && (N >= 16u || M >= 16u)) ||
+                 (M >= 8u && src0->type != GGML_TYPE_Q6_K && (N >= 16u || M >= 16u)) ||
+                 (M >= 6u && src0->type == GGML_TYPE_Q8_0 && N >= 2048u)) &&
+                (K % 16u) == 0u) {
                 switch (src0->type) {
                     case GGML_TYPE_F32:
                         if (wmma_f32 && !ggml_mul_mat_get_exact(op) &&
@@ -2791,6 +2889,9 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     } else if (use_w32 || (N >= 256u && K <= 256u)) {
                         kidx = state->kernels.mul_mat_w32_f32;
                         vec_wg = 64u;
+                    } else if (N <= 512u && K >= 512u && (K & 3u) == 0u) {
+                        kidx = state->kernels.mul_mat_vec1_f32;
+                        vec_wg = 128u;
                     } else {
                         kidx = state->kernels.mul_mat_vec4_f32;
                     }
@@ -2830,7 +2931,16 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     break;
                 case GGML_TYPE_Q8_0:
                     k_arg /= 32u;
-                    if (N <= 256u) {
+                    if (M == 3u && N >= 64u) {
+                        kidx = state->kernels.mul_mat_w32_q8_0_r2_m3;
+                        vec_wg = 128u;
+                    } else if (M >= 2u && M <= 5u && N >= 64u) {
+                        kidx = state->kernels.mul_mat_w32_q8_0_r2_m5;
+                        vec_wg = 128u;
+                    } else if (M >= 2u && M <= 8u && N >= 64u) {
+                        kidx = state->kernels.mul_mat_w32_q8_0_m8;
+                        vec_wg = 128u;
+                    } else if (N <= 256u) {
                         kidx = state->kernels.mul_mat_vec1_q8_0;
                     } else if (k_arg == 8u && N >= 512u) {
                         kidx = state->kernels.mul_mat_w32_r8_q8_0;
@@ -2852,34 +2962,72 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         kidx = state->kernels.mul_mat_vec4_q4_K;
                     }
                     break;
-                case GGML_TYPE_Q6_K:
+                case GGML_TYPE_Q5_K:
                     k_arg /= 256u;
-                    if (k_arg <= 64u && N >= 512u) {
+                    kidx = state->kernels.mul_mat_w32_q5_K;
+                    vec_wg = 128u;
+                    break;
+                case GGML_TYPE_Q6_K: {
+                    static const char * q6_r4_env = std::getenv("GGML_AMDOSS_Q6_R4");
+                    const bool use_q6_r4 = (!q6_r4_env || std::strcmp(q6_r4_env, "0") != 0);
+                    k_arg /= 256u;
+                    if (M == 3u && N >= 64u) {
+                        kidx = (use_q6_r4 && N >= 2048u)
+                            ? state->kernels.mul_mat_w32_q6_K_r4_m3
+                            : state->kernels.mul_mat_w32_q6_K_r2_m3;
+                        vec_wg = 128u;
+                    } else if (M == 4u && use_q6_r4 && N >= 2048u) {
+                        kidx = state->kernels.mul_mat_w32_q6_K_r4_m4;
+                        vec_wg = 128u;
+                    } else if (M >= 2u && M <= 5u && N >= 64u) {
+                        kidx = state->kernels.mul_mat_w32_q6_K_r2_m5;
+                        vec_wg = 128u;
+                    } else if (M >= 2u && M <= 8u && N >= 64u) {
+                        kidx = state->kernels.mul_mat_w32_q6_K_m8;
+                        vec_wg = 128u;
+                    } else if (k_arg <= 64u && N >= 512u) {
                         kidx = state->kernels.mul_mat_w32_q6_K_r2;
                         vec_wg = 128u;
                     } else {
                         kidx = state->kernels.mul_mat_vec4_q6_K;
                     }
                     break;
+                }
                 default: return GGML_STATUS_FAILED;
             }
 
             const bool is_small_k = (kidx == state->kernels.mul_mat_small_k_f32);
+            const bool is_m8      = (kidx == state->kernels.mul_mat_w32_q6_K_m8 ||
+                                     kidx == state->kernels.mul_mat_w32_q6_K_r2_m5 ||
+                                     kidx == state->kernels.mul_mat_w32_q6_K_r2_m3 ||
+                                     kidx == state->kernels.mul_mat_w32_q6_K_r4_m3 ||
+                                     kidx == state->kernels.mul_mat_w32_q6_K_r4_m4 ||
+                                     kidx == state->kernels.mul_mat_w32_q8_0_m8 ||
+                                     kidx == state->kernels.mul_mat_w32_q8_0_r2_m5 ||
+                                     kidx == state->kernels.mul_mat_w32_q8_0_r2_m3);
             const bool is_r1 = (kidx == state->kernels.mul_mat_vec1_q8_0 ||
+                                kidx == state->kernels.mul_mat_vec1_f32 ||
                                 kidx == state->kernels.mul_mat_vec1_bf16 ||
                                 kidx == state->kernels.mul_mat_w32_r1_bf16 ||
                                 kidx == state->kernels.mul_mat_w32_r1_f16);
             const bool is_r32 = (kidx == state->kernels.mul_mat_w32_r8_q8_0);
             const bool is_r16 = (kidx == state->kernels.mul_mat_w32_q4_K ||
+                                 kidx == state->kernels.mul_mat_w32_q5_K ||
                                  kidx == state->kernels.mul_mat_w32_q6_K ||
+                                 kidx == state->kernels.mul_mat_w32_q6_K_r4_m3 ||
+                                 kidx == state->kernels.mul_mat_w32_q6_K_r4_m4 ||
                                  kidx == state->kernels.mul_mat_w32_bf16_r16 ||
                                  kidx == state->kernels.mul_mat_w32_f16_r16);
-            const bool is_r8  = (kidx == state->kernels.mul_mat_w32_q6_K_r2);
+            const bool is_r8  = (kidx == state->kernels.mul_mat_w32_q6_K_r2 ||
+                                 kidx == state->kernels.mul_mat_w32_q6_K_r2_m5 ||
+                                 kidx == state->kernels.mul_mat_w32_q6_K_r2_m3 ||
+                                 kidx == state->kernels.mul_mat_w32_q8_0_r2_m5 ||
+                                 kidx == state->kernels.mul_mat_w32_q8_0_r2_m3);
             const uint32_t gx = is_small_k ? div_ceil_u32(N, 64u) :
                                 (is_r1 ? N : (is_r32 ? div_ceil_u32(N, 32u) :
                                 (is_r16 ? div_ceil_u32(N, 16u) :
                                 (is_r8 ? div_ceil_u32(N, 8u) : div_ceil_u32(N, 4u)))));
-            const uint32_t gy = is_small_k ? 1u : M;
+            const uint32_t gy = (is_small_k || is_m8) ? 1u : M;
             const uint32_t ne2 = ne2_eff;
             const bool can_3d = fits_u32_size(src0->nb[2]) &&
                                 fits_u32_size(src1->nb[2]) &&
@@ -2897,7 +3045,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     ka.nb01    = static_cast<uint32_t>(src0->nb[1]);
                     ka.nb11    = static_cast<uint32_t>(src1->nb[1]);
                     ka.nb1     = static_cast<uint32_t>(op->nb[1]);
-                    ka.pad     = is_small_k ? M : 0u;
+                    ka.pad     = (is_small_k || is_m8) ? M : 0u;
                     ka.nb02    = static_cast<uint32_t>(src0->nb[2]);
                     ka.nb12    = static_cast<uint32_t>(src1->nb[2]);
                     ka.nb2     = static_cast<uint32_t>(op->nb[2]);
@@ -2920,7 +3068,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         ka.nb01    = static_cast<uint32_t>(src0->nb[1]);
                         ka.nb11    = static_cast<uint32_t>(src1->nb[1]);
                         ka.nb1     = static_cast<uint32_t>(op->nb[1]);
-                        ka.pad     = is_small_k ? M : 0u;
+                        ka.pad     = (is_small_k || is_m8) ? M : 0u;
                         ka.r2      = 1u;
 
                         int rc = launch_async_locked(state, kidx, vec_wg, gx, gy, &ka, bufs, 3u, barrier);
@@ -3563,6 +3711,40 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             if (mode < 0) return GGML_STATUS_FAILED;
             amdoss_gpu_buffer * bufs[2] = { bo0, bod };
 
+            // Fast flat contiguous copy (4KB-aligned b128x4 mode=9, or 16B-aligned b128 mode=8)
+            if (ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
+                const uint64_t n_elems = static_cast<uint64_t>(ggml_nelements(op));
+                if (n_elems == 0) return GGML_STATUS_SUCCESS;
+                const uint64_t elem_sz = static_cast<uint64_t>(ggml_type_size(op->type));
+                const uint64_t n_bytes = n_elems * elem_sz;
+                if ((mode == 0 || mode == 5) && ((va0 | vad) & 3u) == 0u && n_bytes <= 0x7fffffffULL) {
+                    if ((n_bytes & 4095u) == 0u) {
+                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ka.src_va = va0;
+                        ka.dst_va = vad;
+                        ka.mode   = 9u;
+                        int rc = launch_async_locked(state, state->kernels.cpy_2d,
+                                                     64u, static_cast<uint32_t>(n_bytes >> 12), 1u,
+                                                     &ka, bufs, 2u, 4);
+                        return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+                    }
+                    if ((n_bytes & 15u) == 0u) {
+                        const uint32_t n16 = static_cast<uint32_t>(n_bytes >> 4);
+                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ka.src_va = va0;
+                        ka.dst_va = vad;
+                        ka.ne0    = n16;
+                        ka.nb00   = 16u;
+                        ka.nb0    = 16u;
+                        ka.mode   = 8u;
+                        int rc = launch_async_locked(state, state->kernels.cpy_2d,
+                                                     64u, div_ceil_u32(n16, 64u), 1u,
+                                                     &ka, bufs, 2u, 4);
+                        return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+                    }
+                }
+            }
+
             if (!ggml_are_same_shape(src0, op)) {
                 if (ggml_is_contiguous(src0)) {
                     const uint32_t n = static_cast<uint32_t>(ggml_nelements(op));
@@ -3754,24 +3936,32 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 }
                 return GGML_STATUS_SUCCESS;
             }
+            const bool vec16_2d =
+                ((mode == 0 && src0->nb[0] == 4 && op->nb[0] == 4 && (ne0 & 3u) == 0u) ||
+                 (mode == 5 && src0->nb[0] == 2 && op->nb[0] == 2 && (ne0 & 7u) == 0u)) &&
+                ((va0 | vad | src0->nb[1] | op->nb[1] | src0->nb[2] | op->nb[2] | src0->nb[3] | op->nb[3]) & 3u) == 0u;
+            const uint32_t c_ne0  = vec16_2d ? (mode == 0 ? (ne0 >> 2) : (ne0 >> 3)) : ne0;
+            const uint32_t c_nb00 = vec16_2d ? 16u : static_cast<uint32_t>(src0->nb[0]);
+            const uint32_t c_nb0  = vec16_2d ? 16u : static_cast<uint32_t>(op->nb[0]);
+            const uint32_t c_mode = vec16_2d ? 8u  : static_cast<uint32_t>(mode);
             if (can_4d) {
                 ggml_amdoss::ka_cpy_2d_t ka = {};
                 ka.src_va = va0;
                 ka.dst_va = vad;
-                ka.ne0    = ne0;
-                ka.nb00   = static_cast<uint32_t>(src0->nb[0]);
+                ka.ne0    = c_ne0;
+                ka.nb00   = c_nb00;
                 ka.nb01   = static_cast<uint32_t>(src0->nb[1]);
-                ka.nb0    = static_cast<uint32_t>(op->nb[0]);
+                ka.nb0    = c_nb0;
                 ka.nb1    = static_cast<uint32_t>(op->nb[1]);
-                ka.mode   = static_cast<uint32_t>(mode);
+                ka.mode   = c_mode;
                 ka.nb02   = static_cast<uint32_t>(src0->nb[2]);
                 ka.nb2    = static_cast<uint32_t>(op->nb[2]);
                 ka.ne2    = ne2;
                 ka.nb03   = static_cast<uint32_t>(src0->nb[3]);
                 ka.nb3    = static_cast<uint32_t>(op->nb[3]);
                 int rc = launch_async_locked(state, state->kernels.cpy_2d,
-                                             64u, div_ceil_u32(ne0, 64u), ne1,
-                                             &ka, bufs, 2u, 1, ne2 * ne3);
+                                             64u, div_ceil_u32(c_ne0, 64u), ne1,
+                                             &ka, bufs, 2u, 4, ne2 * ne3);
                 return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
             }
             int barrier = 4;
@@ -3780,16 +3970,16 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     ggml_amdoss::ka_cpy_2d_t ka = {};
                     ka.src_va = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va = vad + static_cast<uint64_t>(i3) * op->nb[3];
-                    ka.ne0    = ne0;
-                    ka.nb00   = static_cast<uint32_t>(src0->nb[0]);
+                    ka.ne0    = c_ne0;
+                    ka.nb00   = c_nb00;
                     ka.nb01   = static_cast<uint32_t>(src0->nb[1]);
-                    ka.nb0    = static_cast<uint32_t>(op->nb[0]);
+                    ka.nb0    = c_nb0;
                     ka.nb1    = static_cast<uint32_t>(op->nb[1]);
-                    ka.mode   = static_cast<uint32_t>(mode);
+                    ka.mode   = c_mode;
                     ka.nb02   = static_cast<uint32_t>(src0->nb[2]);
                     ka.nb2    = static_cast<uint32_t>(op->nb[2]);
                     int rc = launch_async_locked(state, state->kernels.cpy_2d,
-                                                 64u, div_ceil_u32(ne0, 64u), ne1,
+                                                 64u, div_ceil_u32(c_ne0, 64u), ne1,
                                                  &ka, bufs, 2u, barrier, ne2);
                     if (rc != 0) return GGML_STATUS_FAILED;
                     barrier = 0;
@@ -3800,15 +3990,15 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                                           static_cast<uint64_t>(i3) * src0->nb[3];
                         ka.dst_va = vad + static_cast<uint64_t>(i2) * op->nb[2] +
                                           static_cast<uint64_t>(i3) * op->nb[3];
-                        ka.ne0    = ne0;
-                        ka.nb00   = static_cast<uint32_t>(src0->nb[0]);
+                        ka.ne0    = c_ne0;
+                        ka.nb00   = c_nb00;
                         ka.nb01   = static_cast<uint32_t>(src0->nb[1]);
-                        ka.nb0    = static_cast<uint32_t>(op->nb[0]);
+                        ka.nb0    = c_nb0;
                         ka.nb1    = static_cast<uint32_t>(op->nb[1]);
-                        ka.mode   = static_cast<uint32_t>(mode);
+                        ka.mode   = c_mode;
 
                         int rc = launch_async_locked(state, state->kernels.cpy_2d,
-                                                     64u, div_ceil_u32(ne0, 64u), ne1,
+                                                     64u, div_ceil_u32(c_ne0, 64u), ne1,
                                                      &ka, bufs, 2u, barrier);
                         if (rc != 0) return GGML_STATUS_FAILED;
                         barrier = 0;
@@ -4075,6 +4265,28 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 }
             }
             return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_ARGMAX: {
+            const struct ggml_tensor * src0 = op->src[0];
+            uint64_t va0 = 0, vad = 0;
+            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
+                return GGML_STATUS_FAILED;
+            }
+            const uint32_t ne0 = static_cast<uint32_t>(src0->ne[0]);
+            const uint32_t ne1 = static_cast<uint32_t>(src0->ne[1]);
+            if (ne0 == 0 || ne1 == 0) return GGML_STATUS_SUCCESS;
+            ggml_amdoss::ka_sum_rows_t ka = {};
+            ka.src_va = va0;
+            ka.dst_va = vad;
+            ka.ne0    = ne0;
+            ka.nb01   = static_cast<uint32_t>(src0->nb[1]);
+            ka.nb1    = 4u;
+            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            int rc = launch_async_locked(state, state->kernels.argmax_f32,
+                                         256u, ne1, 1u, &ka, bufs, 2u, 4);
+            return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
 
         case GGML_OP_SUM_ROWS:
@@ -4796,11 +5008,10 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             uint32_t nbufs = gated ? 9u : 7u;
             const bool use_reg128 = (state->kernels.kda_step_reg128_f32 >= 0) &&
                                     S_v == 128u && S_k == 128u && stype == 0u &&
-                                    !gated && ((flags & 4u) != 0u) &&
-                                    (T == 1u || ((flags & 2u) != 0u));
+                                    !gated && ((flags & 4u) != 0u);
             int rc = use_reg128
                 ? launch_async_locked(state, state->kernels.kda_step_reg128_f32,
-                                      32u, 8u, H, &ka, bufs, nbufs, 2, B)
+                                      128u, 4u, H, &ka, bufs, nbufs, 4, B)
                 : launch_async_locked(state, state->kernels.kda_step_f32,
                                       128u, H, B, &ka, bufs, nbufs, 1);
             return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -5454,7 +5665,9 @@ static enum ggml_status launch_kda_conv_locked(amdoss_device_state * state,
 static enum ggml_status launch_kda_step_locked(amdoss_device_state * state,
                                                struct ggml_tensor * op,
                                                uint64_t s_out_va_override,
-                                               amdoss_gpu_buffer * s_out_bo_override) {
+                                               amdoss_gpu_buffer * s_out_bo_override,
+                                               uint64_t s_final_va_override = 0,
+                                               amdoss_gpu_buffer * s_final_bo_override = nullptr) {
     const struct ggml_tensor * s    = op->src[0];
     const struct ggml_tensor * q    = op->src[1];
     const struct ggml_tensor * k    = op->src[2];
@@ -5535,17 +5748,22 @@ static enum ggml_status launch_kda_step_locked(amdoss_device_state * state,
     ka.beta_nb3      = static_cast<uint32_t>(beta->nb[3]);
     ka.o_total_elems = S_v * H * T * B;
     ka.s_out_va      = s_out_va_override;
+    if (!gated && s_final_va_override) {
+        ka.dtp_va = s_final_va_override;
+    }
 
     amdoss_gpu_buffer * bufs[10] = { bos, boq, bok, bov, bog, bob, bod, bodt, boap, s_out_bo_override };
-    uint32_t nbufs = gated ? (s_out_bo_override ? 10u : 9u) : (s_out_bo_override ? 8u : 7u);
-    if (!gated && s_out_bo_override) bufs[7] = s_out_bo_override;
+    uint32_t nbufs = gated ? (s_out_bo_override ? 10u : 9u) : 7u;
+    if (!gated) {
+        if (s_out_bo_override)   bufs[nbufs++] = s_out_bo_override;
+        if (s_final_bo_override) bufs[nbufs++] = s_final_bo_override;
+    }
     const bool use_reg128 = (state->kernels.kda_step_reg128_f32 >= 0) &&
                             S_v == 128u && S_k == 128u && stype == 0u &&
-                            !gated && ((flags & 4u) != 0u) &&
-                            (T == 1u || ((flags & 2u) != 0u));
+                            !gated && ((flags & 4u) != 0u);
     int rc = use_reg128
         ? launch_async_locked(state, state->kernels.kda_step_reg128_f32,
-                              32u, 8u, H, &ka, bufs, nbufs, 2, B)
+                              128u, 4u, H, &ka, bufs, nbufs, 4, B)
         : launch_async_locked(state, state->kernels.kda_step_f32,
                               128u, H, B, &ka, bufs, nbufs, 1);
     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -5553,6 +5771,16 @@ static enum ggml_status launch_kda_step_locked(amdoss_device_state * state,
 
 static bool ranges_overlap(const amdoss_va_range & a, const amdoss_va_range & b) {
     return a.lo < b.hi && b.lo < a.hi;
+}
+
+static void record_dirty_range_locked(amdoss_device_state * state, const amdoss_va_range & r) {
+    state->dirty_ranges.push_back(r);
+    for (int s = 0; s < 4; ++s) {
+        if (state->moe_plan[s].ids_va &&
+            r.lo <= state->moe_plan[s].ids_va && state->moe_plan[s].ids_va < r.hi) {
+            state->moe_plan[s].ids_va = 0;
+        }
+    }
 }
 
 static bool check_hazard_ranges(const amdoss_device_state * state,
@@ -5902,7 +6130,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_ARGSORT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 21;
@@ -6148,7 +6376,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_ROPE] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 51;
@@ -6243,7 +6471,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_CONCAT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 7;
@@ -6652,7 +6880,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                 state->prof_op_barriers[GGML_OP_FLUTE_LUT_MUL_MAT_ID] += (state->prof_barriers - bb);
                                             }
                                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                                             i = fb1.next_i;
@@ -6852,7 +7080,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                 state->prof_op_barriers[GGML_OP_FLUTE_LUT_MUL_MAT_ID] += (state->prof_barriers - bb);
                                             }
                                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                                             i = k0 + 6;
@@ -6999,7 +7227,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         state->prof_op_barriers[GGML_OP_FLUTE_LUT_MUL_MAT_ID] += (state->prof_barriers - bb);
                                     }
                                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                    for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                                    for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                                     for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                                     i = out_idx;
@@ -7103,10 +7331,111 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                        for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                         for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // Pattern 0F2: Fused 3-output Q6_K matvec sharing x (bs=1) -> mul_mat_qkv3_q6_K_r2
+            // Fuses wqkv+z+beta (30 GDN layers) and wq+wk+wv (10 Full Attn layers): -80 launches/tok.
+            if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
+                cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT) {
+                ggml_tensor * m0 = cgraph->nodes[i + 0];
+                ggml_tensor * m1 = cgraph->nodes[i + 1];
+                ggml_tensor * m2 = cgraph->nodes[i + 2];
+                const ggml_tensor * x  = m0->src[1];
+                const ggml_tensor * w0 = m0->src[0];
+                const ggml_tensor * w1 = m1->src[0];
+                const ggml_tensor * w2 = m2->src[0];
+                if (x && w0 && w1 && w2 &&
+                    w0->type == GGML_TYPE_Q6_K && w1->type == GGML_TYPE_Q6_K && w2->type == GGML_TYPE_Q6_K &&
+                    (x->ne[0] % 256) == 0 && (x->ne[0] / 256) <= 64 &&
+                    m1->src[1] == x && m2->src[1] == x &&
+                    x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+                    x->ne[1] >= 1 && x->ne[1] <= 5 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                    w0->ne[0] == x->ne[0] && w1->ne[0] == x->ne[0] && w2->ne[0] == x->ne[0] &&
+                    w0->ne[2] == 1 && w0->ne[3] == 1 && w1->ne[2] == 1 && w1->ne[3] == 1 &&
+                    w2->ne[2] == 1 && w2->ne[3] == 1 &&
+                    w0->nb[1] == w1->nb[1] && w0->nb[1] == w2->nb[1] && fits_u32_size(w0->nb[1]) &&
+                    m0->type == GGML_TYPE_F32 && m1->type == GGML_TYPE_F32 && m2->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(m0) && ggml_is_contiguous(m1) && ggml_is_contiguous(m2) &&
+                    m0->ne[1] == x->ne[1] && m1->ne[1] == x->ne[1] && m2->ne[1] == x->ne[1] &&
+                    m0->data != x->data && m1->data != x->data && m2->data != x->data &&
+                    m0->data != m1->data && m0->data != m2->data && m1->data != m2->data) {
+                    uint64_t vaw0=0, vaw1=0, vaw2=0, vax=0, vad0=0, vad1=0, vad2=0;
+                    amdoss_gpu_buffer *bow0=nullptr,*bow1=nullptr,*bow2=nullptr,*box=nullptr,*bod0=nullptr,*bod1=nullptr,*bod2=nullptr;
+                    if (resolve_tensor_va(w0, vaw0, bow0) && resolve_tensor_va(w1, vaw1, bow1) &&
+                        resolve_tensor_va(w2, vaw2, bow2) && resolve_tensor_va(x, vax, box) &&
+                        resolve_tensor_va(m0, vad0, bod0) && resolve_tensor_va(m1, vad1, bod1) &&
+                        resolve_tensor_va(m2, vad2, bod2)) {
+                        amdoss_va_range dsts[3], srcs[4];
+                        int nd = 0, ns = 0;
+                        if (resolve_tensor_va_range(m0, dsts[nd])) ++nd;
+                        if (resolve_tensor_va_range(m1, dsts[nd])) ++nd;
+                        if (resolve_tensor_va_range(m2, dsts[nd])) ++nd;
+                        if (resolve_tensor_va_range(x,  srcs[ns])) ++ns;
+                        if (resolve_tensor_va_range(w0, srcs[ns])) ++ns;
+                        if (resolve_tensor_va_range(w1, srcs[ns])) ++ns;
+                        if (resolve_tensor_va_range(w2, srcs[ns])) ++ns;
+                        bool need_b = force_barrier || check_hazard_ranges(state, dsts, nd, srcs, ns);
+                        state->cur_barrier = need_b ? 1 : 0;
+                        state->cur_issued_barrier = false;
+                        const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
+                        std::chrono::steady_clock::time_point t0;
+                        if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
+
+                        ggml_amdoss::ka_mul_mat_qkv3_t ka = {};
+                        ka.w0_va = vaw0;
+                        ka.w1_va = vaw1;
+                        ka.w2_va = vaw2;
+                        ka.x_va  = vax;
+                        ka.d0_va = vad0;
+                        ka.d1_va = vad1;
+                        ka.d2_va = vad2;
+                        ka.K_blk = static_cast<uint32_t>(x->ne[0] / 256);
+                        ka.n0    = static_cast<uint32_t>(m0->ne[0]);
+                        ka.n1    = static_cast<uint32_t>(m1->ne[0]);
+                        ka.n2    = static_cast<uint32_t>(m2->ne[0]);
+                        ka.nb01  = static_cast<uint32_t>(w0->nb[1]);
+                        ka.pad   = static_cast<uint32_t>(x->ne[1]);
+                        static const char * q6_r4_env = std::getenv("GGML_AMDOSS_Q6_R4");
+                        const bool use_qkv_r4 = (x->ne[1] == 3 || x->ne[1] == 4) && (!q6_r4_env || std::strcmp(q6_r4_env, "0") != 0);
+                        const uint32_t rpw = use_qkv_r4 ? 16u : 8u;
+                        const uint32_t g_tot = div_ceil_u32(ka.n0, rpw) + div_ceil_u32(ka.n1, rpw) + div_ceil_u32(ka.n2, rpw);
+                        amdoss_gpu_buffer * bufs[7] = { bow0, bow1, bow2, box, bod0, bod1, bod2 };
+                        const int qkv3_kidx = (x->ne[1] == 1)
+                            ? state->kernels.mul_mat_qkv3_q6_K_r2
+                            : (use_qkv_r4
+                                ? ((x->ne[1] == 3)
+                                    ? state->kernels.mul_mat_qkv3_q6_K_r4_m3
+                                    : state->kernels.mul_mat_qkv3_q6_K_r4_m4)
+                                : ((x->ne[1] == 3)
+                                    ? state->kernels.mul_mat_qkv3_q6_K_r2_m3
+                                    : state->kernels.mul_mat_qkv3_q6_K_r2_m5));
+                        int rc = launch_async_locked(state, qkv3_kidx,
+                                                     128u, g_tot, 1u, &ka, bufs, 7u, 4);
+                        if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
+                        if (profile_ops) {
+                            (void) amdoss_gpu_flush(state->gpu);
+                            ensure_idle_locked(state);
+                            state->prof_op_ns[GGML_OP_MUL_MAT] += static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                        }
+                        if (collect_stats || profile_ops) {
+                            state->prof_op_nodes[GGML_OP_MUL_MAT]++;
+                            state->prof_op_launches[GGML_OP_MUL_MAT] += (state->prof_launches - lb);
+                            state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
+                        }
+                        if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
+                        for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
+                        for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
+                        if (sync_op && state->pending_async) ensure_idle_locked(state);
+                        i += 2;
                         continue;
                     }
                 }
@@ -7217,7 +7546,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += try4 ? 3 : 1;
@@ -7327,7 +7656,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                        for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                         for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 6;
@@ -7421,10 +7750,90 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 2;
+                        continue;
+                    }
+                }
+            }
+
+            // Pattern 2A: RMS_NORM(128) + MUL(w) + UNARY(SIGMOID, z) + MUL -> rms_norm_mul_sig_d128_f32 (30x/tok on Qwen4 GDN!)
+            if (node->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SIGMOID &&
+                cgraph->nodes[i + 3]->op == GGML_OP_MUL &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL }, { i + 3 })) {
+                const struct ggml_tensor * rms_n  = node;
+                const struct ggml_tensor * mulw_n = cgraph->nodes[i + 1];
+                const struct ggml_tensor * sig_n  = cgraph->nodes[i + 2];
+                const struct ggml_tensor * out_n  = cgraph->nodes[i + 3];
+                const struct ggml_tensor * x = rms_n->src[0];
+                const struct ggml_tensor * w = (mulw_n->src[0] == rms_n) ? mulw_n->src[1]
+                                             : (mulw_n->src[1] == rms_n ? mulw_n->src[0] : nullptr);
+                const struct ggml_tensor * z = sig_n->src[0];
+                const bool out_ok = (out_n->src[0] == mulw_n && out_n->src[1] == sig_n) ||
+                                    (out_n->src[0] == sig_n  && out_n->src[1] == mulw_n);
+                if (out_ok && x && w && z &&
+                    out_n->ne[0] == 128 && out_n->ne[2] == 1 && out_n->ne[3] == 1 &&
+                    x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                    z->type == GGML_TYPE_F32 && out_n->type == GGML_TYPE_F32 &&
+                    x->nb[0] == 4 && w->nb[0] == 4 && z->nb[0] == 4 && out_n->nb[0] == 4 &&
+                    ggml_are_same_shape(x, out_n) && ggml_are_same_shape(z, out_n) &&
+                    w->ne[0] == 128 && (w->ne[1] == 1 || w->ne[1] == out_n->ne[1]) &&
+                    w->ne[2] == 1 && w->ne[3] == 1 && out_n->data != w->data &&
+                    fits_u32_size(x->nb[1]) && fits_u32_size(w->nb[1]) &&
+                    fits_u32_size(z->nb[1]) && fits_u32_size(out_n->nb[1])) {
+                    uint64_t vax = 0, vaw = 0, vaz = 0, vad = 0;
+                    amdoss_gpu_buffer * box = nullptr, * bow = nullptr, * boz = nullptr, * bod = nullptr;
+                    if (resolve_tensor_va(x, vax, box) && resolve_tensor_va(w, vaw, bow) &&
+                        resolve_tensor_va(z, vaz, boz) && resolve_tensor_va(out_n, vad, bod)) {
+                        amdoss_va_range dsts[1], srcs[3];
+                        int nd = 0, ns = 0;
+                        if (resolve_tensor_va_range(out_n, dsts[nd])) ++nd;
+                        if (resolve_tensor_va_range(x, srcs[ns])) ++ns;
+                        if (resolve_tensor_va_range(w, srcs[ns])) ++ns;
+                        if (resolve_tensor_va_range(z, srcs[ns])) ++ns;
+                        bool need_barrier = force_barrier || check_hazard_ranges(state, dsts, nd, srcs, ns);
+                        state->cur_barrier = need_barrier ? 1 : 0;
+                        state->cur_issued_barrier = false;
+                        const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
+                        std::chrono::steady_clock::time_point t0;
+                        if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
+
+                        ggml_amdoss::ka_rms_norm_mul_sig_d128_t ka = {};
+                        ka.x_va    = vax;
+                        ka.w_va    = vaw;
+                        ka.z_va    = vaz;
+                        ka.dst_va  = vad;
+                        ka.x_nb1   = static_cast<uint32_t>(x->nb[1]);
+                        ka.w_nb1   = (w->ne[1] == 1) ? 0u : static_cast<uint32_t>(w->nb[1]);
+                        ka.z_nb1   = static_cast<uint32_t>(z->nb[1]);
+                        ka.dst_nb1 = static_cast<uint32_t>(out_n->nb[1]);
+                        ka.eps     = ggml_get_op_params_f32(rms_n, 0);
+                        amdoss_gpu_buffer * bufs[4] = { box, bow, boz, bod };
+                        int rc = launch_async_locked(state, state->kernels.rms_norm_mul_sig_d128_f32,
+                                                     32u, static_cast<uint32_t>(out_n->ne[1]), 1u,
+                                                     &ka, bufs, 4u, 4);
+                        if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
+                        if (profile_ops) {
+                            (void) amdoss_gpu_flush(state->gpu);
+                            ensure_idle_locked(state);
+                            state->prof_op_ns[GGML_OP_RMS_NORM] += static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                        }
+                        if (collect_stats || profile_ops) {
+                            state->prof_op_nodes[GGML_OP_RMS_NORM]++;
+                            state->prof_op_launches[GGML_OP_RMS_NORM] += (state->prof_launches - lb);
+                            state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
+                        }
+                        if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
+                        for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
+                        if (sync_op && state->pending_async) ensure_idle_locked(state);
+                        i += 3;
                         continue;
                     }
                 }
@@ -7496,7 +7905,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -7582,11 +7991,108 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_KDA_STEP] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i = k_cpy;
                             continue;
+                        }
+                    } else if (src_st && cd && s_in && q_in &&
+                               cd->type == GGML_TYPE_F32 && ggml_is_contiguous(src_st) && ggml_is_contiguous(cd) &&
+                               T_kda > 1 && (op_flags & 2) == 0 &&
+                               s_in->ne[0] == 128 && s_in->ne[1] == 128 && s_in->ne[3] == 1 &&
+                               s_in->type == GGML_TYPE_F32 &&
+                               ggml_get_op_params_f32(node, 3) == 0.0f &&
+                               node->src[4] && node->src[4]->ne[0] == 1) {
+                        // MTP all_states fusion: KDA_STEP + VIEW... + CPY(snaps -> cd1) + VIEW... + CPY(st_final -> cd2)
+                        int k_cpy2 = -1;
+                        for (int k = k_cpy + 1; k < cgraph->n_nodes && k - k_cpy < 16; ++k) {
+                            const enum ggml_op op_k = cgraph->nodes[k]->op;
+                            if (op_k == GGML_OP_VIEW || op_k == GGML_OP_RESHAPE || op_k == GGML_OP_NONE) continue;
+                            if (op_k == GGML_OP_CPY) k_cpy2 = k;
+                            break;
+                        }
+                        if (k_cpy2 > k_cpy) {
+                            const struct ggml_tensor * cand2   = cgraph->nodes[k_cpy2];
+                            const struct ggml_tensor * src_st2 = cand2->src[0];
+                            const struct ggml_tensor * cd2     = cand2->src[1];
+                            if (src_st2 && cd2 && cd2->type == GGML_TYPE_F32 &&
+                                ggml_is_contiguous(src_st2) && ggml_is_contiguous(cd2)) {
+                                auto resolve_view = [&](const struct ggml_tensor * t, size_t & offs) -> const struct ggml_tensor * {
+                                    const struct ggml_tensor * b = t;
+                                    offs = 0;
+                                    for (int hop = 0; hop < 4 && b && b != node; ++hop) {
+                                        offs += b->view_offs;
+                                        b = b->view_src;
+                                    }
+                                    return b;
+                                };
+                                size_t offs1 = 0, offs2 = 0;
+                                const struct ggml_tensor * b1 = resolve_view(src_st,  offs1);
+                                const struct ggml_tensor * b2 = resolve_view(src_st2, offs2);
+                                const size_t out_bytes   = static_cast<size_t>(s_in->ne[0] * s_in->ne[2] * T_kda * s_in->ne[3]) * sizeof(float);
+                                const int64_t st_elems   = s_in->ne[0] * s_in->ne[1] * s_in->ne[2] * s_in->ne[3];
+                                const size_t st_bytes    = static_cast<size_t>(st_elems) * sizeof(float);
+                                const int64_t snap_elems = (T_kda - 1) * st_elems;
+                                bool safe = (b1 == node && offs1 == out_bytes &&
+                                             ggml_nelements(src_st) == snap_elems && ggml_nelements(cd) == snap_elems &&
+                                             b2 == node && offs2 == out_bytes + static_cast<size_t>(T_kda - 1) * st_bytes &&
+                                             ggml_nelements(src_st2) == st_elems && ggml_nelements(cd2) == st_elems);
+                                if (safe) {
+                                    for (int m = k_cpy2 + 1; m < cgraph->n_nodes && safe; ++m) {
+                                        const struct ggml_tensor * mn = cgraph->nodes[m];
+                                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                            const struct ggml_tensor * ms = mn->src[s];
+                                            if (!ms) continue;
+                                            if (ms == src_st || ms == src_st2) { safe = false; break; }
+                                            if (ms == node && !(mn->op == GGML_OP_VIEW && mn->view_offs < out_bytes)) {
+                                                safe = false; break;
+                                            }
+                                            if (ms->view_src == node && ms->view_offs >= out_bytes) {
+                                                safe = false; break;
+                                            }
+                                        }
+                                    }
+                                }
+                                uint64_t vacd1 = 0, vacd2 = 0;
+                                amdoss_gpu_buffer * bocd1 = nullptr, * bocd2 = nullptr;
+                                if (safe && resolve_tensor_va(cd, vacd1, bocd1) && resolve_tensor_va(cd2, vacd2, bocd2)) {
+                                    amdoss_va_range dsts[3], srcs[GGML_MAX_SRC];
+                                    int nd = 0, ns = 0;
+                                    if (resolve_tensor_va_range(node, dsts[nd])) ++nd;
+                                    if (resolve_tensor_va_range(cd,   dsts[nd])) ++nd;
+                                    if (resolve_tensor_va_range(cd2,  dsts[nd])) ++nd;
+                                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                        if (node->src[s] && resolve_tensor_va_range(node->src[s], srcs[ns])) ++ns;
+                                    }
+                                    bool need_barrier = force_barrier || check_hazard_ranges(state, dsts, nd, srcs, ns);
+                                    state->cur_barrier = need_barrier ? 1 : 0;
+                                    state->cur_issued_barrier = false;
+                                    const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
+                                    std::chrono::steady_clock::time_point t0;
+                                    if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
+
+                                    enum ggml_status st = launch_kda_step_locked(state, node, vacd1, bocd1, vacd2, bocd2);
+                                    if (st != GGML_STATUS_SUCCESS) { ensure_idle_locked(state); return st; }
+                                    if (profile_ops) {
+                                        (void) amdoss_gpu_flush(state->gpu);
+                                        ensure_idle_locked(state);
+                                        state->prof_op_ns[GGML_OP_KDA_STEP] += static_cast<uint64_t>(
+                                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                                    }
+                                    if (collect_stats || profile_ops) {
+                                        state->prof_op_nodes[GGML_OP_KDA_STEP]++;
+                                        state->prof_op_launches[GGML_OP_KDA_STEP] += (state->prof_launches - lb);
+                                        state->prof_op_barriers[GGML_OP_KDA_STEP] += (state->prof_barriers - bb);
+                                    }
+                                    if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
+                                    for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
+                                    for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
+                                    if (sync_op && state->pending_async) ensure_idle_locked(state);
+                                    i = k_cpy2;
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -7636,7 +8142,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         state->prof_op_barriers[GGML_OP_ROPE] += (state->prof_barriers - bb);
                     }
                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                    for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                    for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                     i += 2;
@@ -7665,7 +8171,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     if (type_ok && wu->type == wg->type && x == m_up->src[1] &&
                         x->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 &&
                         ggml_are_same_shape(wg, wu) && ggml_are_same_shape(m0, m1) && ggml_are_same_shape(m0, glu) &&
-                        glu->ne[1] < 8 && glu->ne[2] == 1 && glu->ne[3] == 1 &&
+                        (glu->ne[1] <= 2 || (wg->type == GGML_TYPE_Q6_K && glu->ne[1] <= 5)) && glu->ne[2] == 1 && glu->ne[3] == 1 &&
                         wg->ne[2] == 1 && wg->ne[3] == 1 &&
                         fits_u32_size(wg->nb[1]) && fits_u32_size(wu->nb[1]) &&
                         fits_u32_size(x->nb[1]) && fits_u32_size(glu->nb[1])) {
@@ -7699,14 +8205,25 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.nb_u1   = static_cast<uint32_t>(wu->nb[1]);
                             ka.nb11    = static_cast<uint32_t>(x->nb[1]);
                             ka.nb1     = static_cast<uint32_t>(glu->nb[1]);
-                            const int kidx = (wg->type == GGML_TYPE_Q8_0) ? state->kernels.mul_mat_glu_q8_0
-                                           : (wg->type == GGML_TYPE_Q6_K) ? state->kernels.mul_mat_glu_q6_K
-                                                                          : state->kernels.mul_mat_glu_f32;
                             amdoss_gpu_buffer * bufs[4] = { bog, bou, box, bod };
-                            int rc = launch_async_locked(state, kidx, 128u,
+                            int rc = 0;
+                            if (wg->type == GGML_TYPE_Q6_K && glu->ne[1] >= 2 && glu->ne[1] <= 5) {
+                                ka.K |= (static_cast<uint32_t>(glu->ne[1]) << 16);
+                                const int glu_kidx = (glu->ne[1] == 3)
+                                    ? state->kernels.mul_mat_glu_q6_K_m3
+                                    : state->kernels.mul_mat_glu_q6_K_m5;
+                                rc = launch_async_locked(state, glu_kidx, 128u,
+                                                         div_ceil_u32(ka.N, 4u), 1u,
+                                                         &ka, bufs, 4u, 4);
+                            } else {
+                                const int kidx = (wg->type == GGML_TYPE_Q8_0) ? state->kernels.mul_mat_glu_q8_0
+                                               : (wg->type == GGML_TYPE_Q6_K) ? state->kernels.mul_mat_glu_q6_K
+                                                                              : state->kernels.mul_mat_glu_f32;
+                                rc = launch_async_locked(state, kidx, 128u,
                                                          div_ceil_u32(ka.N, 2u),
                                                          static_cast<uint32_t>(glu->ne[1]),
                                                          &ka, bufs, 4u, 4);
+                            }
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
                                 (void) amdoss_gpu_flush(state->gpu);
@@ -7720,7 +8237,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 2;
@@ -7821,7 +8338,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_MUL_MAT_ID] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 2;
@@ -7878,12 +8395,21 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.nb01    = static_cast<uint32_t>(w_t->nb[1]);
                         ka.nb11    = static_cast<uint32_t>(x_t->nb[1]);
                         ka.nb1     = static_cast<uint32_t>(un_n->nb[1]);
-                        ka.pad     = sc_bits; // fuse scale + silu in epilogue!
                         ka.r2      = 1u;
                         amdoss_gpu_buffer * bufs[3] = { bow, box, bod };
-                        int rc = launch_async_locked(state, state->kernels.mul_mat_vec1_q8_0,
+                        int rc = 0;
+                        if (node->ne[1] >= 2 && node->ne[1] <= 5) {
+                            ka.pad  = static_cast<uint32_t>(node->ne[1]) | 0x100u; // M + fused scale+silu!
+                            ka.nb02 = sc_bits;
+                            rc = launch_async_locked(state, state->kernels.mul_mat_vec1_q8_0_m5,
+                                                     128u, ka.N, 1u,
+                                                     &ka, bufs, 3u, 4, 1u);
+                        } else {
+                            ka.pad = sc_bits; // fuse scale + silu in epilogue!
+                            rc = launch_async_locked(state, state->kernels.mul_mat_vec1_q8_0,
                                                      128u, ka.N, static_cast<uint32_t>(node->ne[1]),
                                                      &ka, bufs, 3u, 4, 1u);
+                        }
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
                             (void) amdoss_gpu_flush(state->gpu);
@@ -7897,7 +8423,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 2;
@@ -7975,9 +8501,15 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.dst_nb1 = static_cast<uint32_t>(n4->nb[1]);
                         ka.w_nb1   = static_cast<uint32_t>(hc * sizeof(float));
                         amdoss_gpu_buffer * bufs[5] = { bowu, bolo, boxn, bow, bod };
-                        int rc = launch_async_locked(state, state->kernels.hc_up_gate_mean_q8_0,
-                                                     128u, div_ceil_u32(ka.n_embd, 8u), static_cast<uint32_t>(nt),
-                                                     &ka, bufs, 5u, 4);
+                        int rc = (nt == 3 || nt == 4)
+                            ? launch_async_locked(state,
+                                                  (nt == 3) ? state->kernels.hc_up_gate_mean_q8_0_m3
+                                                            : state->kernels.hc_up_gate_mean_q8_0_m4,
+                                                  128u, div_ceil_u32(ka.n_embd, 4u), 1u,
+                                                  &ka, bufs, 5u, 4)
+                            : launch_async_locked(state, state->kernels.hc_up_gate_mean_q8_0,
+                                                  128u, div_ceil_u32(ka.n_embd, 8u), static_cast<uint32_t>(nt),
+                                                  &ka, bufs, 5u, 4);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
                             (void) amdoss_gpu_flush(state->gpu);
@@ -7991,7 +8523,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 4;
@@ -8048,7 +8580,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_SCALE] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -8125,7 +8657,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_UNARY] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 2;
@@ -8212,7 +8744,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_KDA_CONV] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i = k_cpy;
@@ -8313,7 +8845,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_ARGSORT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i = end_idx;
@@ -8381,7 +8913,6 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 inj->ne[0] == hc && inj->ne[1] == nt && inj->ne[2] == 1 && inj->ne[3] == 1 &&
                                 n4->ne[0] == 1 && n4->ne[1] == hc && n4->ne[2] == nt && n4->ne[3] == 1 &&
                                 n6->data != y->data && n6->data != w_norm->data &&
-                                n_mul->data != y->data &&
                                 n_mul->data != n6->data && n_mul->data != w_norm->data) {
                                 uint64_t var = 0, vay = 0, vai = 0, vaw = 0, vard = 0, vaxd = 0;
                                 amdoss_gpu_buffer * bor = nullptr, * boy = nullptr, * boi = nullptr, * bow = nullptr, * bord = nullptr, * boxd = nullptr;
@@ -8416,9 +8947,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     ka.eps       = ggml_get_op_params_f32(n_rms, 0);
                                     ka.w_nb1     = (w_norm->ne[1] > 1) ? static_cast<uint32_t>(w_norm->nb[1]) : 0u;
                                     amdoss_gpu_buffer * bufs[6] = { bor, boy, boi, bow, bord, boxd };
-                                    int rc = launch_async_locked(state, state->kernels.hc_combine_rms_norm_f32,
-                                                                 256u, ka.hc, static_cast<uint32_t>(nt),
-                                                                 &ka, bufs, 6u, 4);
+                                    const bool alias_y = (n_mul->data == y->data);
+                                    int rc = alias_y
+                                        ? launch_async_locked(state, state->kernels.hc_combine_rms_norm_1wg_f32,
+                                                              512u, 1u, static_cast<uint32_t>(nt),
+                                                              &ka, bufs, 6u, 4)
+                                        : launch_async_locked(state, state->kernels.hc_combine_rms_norm_f32,
+                                                              256u, ka.hc, static_cast<uint32_t>(nt),
+                                                              &ka, bufs, 6u, 4);
                                     if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                     if (profile_ops) {
                                         (void) amdoss_gpu_flush(state->gpu);
@@ -8432,7 +8968,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                                     }
                                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                    for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                                    for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                                     i = k_mul;
@@ -8517,7 +9053,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 6;
@@ -8591,7 +9127,282 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_DSV4_MOE_WSUM] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
+                        for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
+                        if (sync_op && state->pending_async) ensure_idle_locked(state);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // Pattern 13C: DSV4_MOE_WSUM + SIGMOID + MUL + ADD + RESHAPE(y3d) + [RESHAPE(w_norm)] +
+            //              HC_COMBINE(7 ops) + [RESHAPE(w_norm)] + RMS_NORM + MUL -> 1 kernel (n_embd == 2048)!
+            // Fuses 14 ops into 1 single-WG kernel, eliminating 39 launches + 39 full GPU barriers/tok.
+            if (node->op == GGML_OP_DSV4_MOE_WSUM && i + 13 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+                cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 3]->op == GGML_OP_ADD &&
+                cgraph->nodes[i + 4]->op == GGML_OP_RESHAPE) {
+                int k_rep = -1;
+                if (cgraph->nodes[i + 5]->op == GGML_OP_REPEAT) {
+                    k_rep = i + 5;
+                } else if (i + 14 < cgraph->n_nodes &&
+                           cgraph->nodes[i + 5]->op == GGML_OP_RESHAPE &&
+                           cgraph->nodes[i + 6]->op == GGML_OP_REPEAT) {
+                    k_rep = i + 6;
+                }
+                int k_rms = -1, k_mul = -1;
+                if (k_rep >= 0 && k_rep + 8 < cgraph->n_nodes &&
+                    cgraph->nodes[k_rep + 6]->op == GGML_OP_ADD) {
+                    if (cgraph->nodes[k_rep + 7]->op == GGML_OP_RMS_NORM &&
+                        cgraph->nodes[k_rep + 8]->op == GGML_OP_MUL) {
+                        k_rms = k_rep + 7;
+                        k_mul = k_rep + 8;
+                    } else if (k_rep + 9 < cgraph->n_nodes &&
+                               cgraph->nodes[k_rep + 7]->op == GGML_OP_RESHAPE &&
+                               cgraph->nodes[k_rep + 8]->op == GGML_OP_RMS_NORM &&
+                               cgraph->nodes[k_rep + 9]->op == GGML_OP_MUL) {
+                        k_rms = k_rep + 8;
+                        k_mul = k_rep + 9;
+                    }
+                }
+                if (k_rms >= 0) {
+                    const int idxs14[14] = {
+                        i, i + 1, i + 2, i + 3, i + 4,
+                        k_rep, k_rep + 1, k_rep + 2, k_rep + 3, k_rep + 4, k_rep + 5, k_rep + 6,
+                        k_rms, k_mul
+                    };
+                    const ggml_op ops14[14] = {
+                        GGML_OP_DSV4_MOE_WSUM, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RESHAPE,
+                        GGML_OP_REPEAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE,
+                        GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL
+                    };
+                    const int outs2[2] = { k_rep + 6, k_mul };
+                    if (ggml_can_fuse_subgraph_ext(cgraph, idxs14, 14, ops14, outs2, 2)) {
+                        const struct ggml_tensor * wsum_n = node;
+                        const struct ggml_tensor * sig_n  = cgraph->nodes[i + 1];
+                        const struct ggml_tensor * mul_s  = cgraph->nodes[i + 2];
+                        const struct ggml_tensor * add_n  = cgraph->nodes[i + 3];
+                        const struct ggml_tensor * y3d_n  = cgraph->nodes[i + 4];
+                        const struct ggml_tensor * n0     = cgraph->nodes[k_rep + 0];
+                        const struct ggml_tensor * n1     = cgraph->nodes[k_rep + 1];
+                        const struct ggml_tensor * n2     = cgraph->nodes[k_rep + 2];
+                        const struct ggml_tensor * n3     = cgraph->nodes[k_rep + 3];
+                        const struct ggml_tensor * n4     = cgraph->nodes[k_rep + 4];
+                        const struct ggml_tensor * n5     = cgraph->nodes[k_rep + 5];
+                        const struct ggml_tensor * n6     = cgraph->nodes[k_rep + 6];
+                        const struct ggml_tensor * n_rms  = cgraph->nodes[k_rms];
+                        const struct ggml_tensor * n_mul  = cgraph->nodes[k_mul];
+                        const struct ggml_tensor * mx     = wsum_n->src[0];
+                        const struct ggml_tensor * mw     = wsum_n->src[1];
+                        const struct ggml_tensor * b      = sig_n->src[0];
+                        const struct ggml_tensor * a      = (mul_s->src[0] == sig_n) ? mul_s->src[1]
+                                                          : (mul_s->src[1] == sig_n ? mul_s->src[0] : nullptr);
+                        const struct ggml_tensor * r      = (n6->src[0] == n5) ? n6->src[1] : (n6->src[1] == n5 ? n6->src[0] : nullptr);
+                        const struct ggml_tensor * inj    = n1->src[0];
+                        const struct ggml_tensor * w_norm = (n_mul->src[0] == n_rms) ? n_mul->src[1]
+                                                          : (n_mul->src[1] == n_rms ? n_mul->src[0] : nullptr);
+                        const bool add_ok = (add_n->src[0] == wsum_n && add_n->src[1] == mul_s) ||
+                                            (add_n->src[0] == mul_s  && add_n->src[1] == wsum_n);
+                        if (add_ok && mx && mw && a && b && r && inj && w_norm &&
+                            y3d_n->src[0] == add_n && n0->src[0] == y3d_n &&
+                            ggml_get_unary_op(n2) == GGML_UNARY_OP_SIGMOID &&
+                            ggml_get_op_params_f32(n1, 1) == 0.0f && ggml_get_op_params_f32(n3, 1) == 0.0f &&
+                            n2->src[0] == n1 && n3->src[0] == n2 && n4->src[0] == n3 &&
+                            ((n5->src[0] == n0 && n5->src[1] == n4) || (n5->src[0] == n4 && n5->src[1] == n0)) &&
+                            n_rms->src[0] == n6) {
+                            const int64_t n_embd = n6->ne[0], hc = n6->ne[1], nt = n6->ne[2];
+                            const bool w_ok = (w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm) &&
+                                               w_norm->ne[0] == 2048 && (w_norm->ne[1] == hc || w_norm->ne[1] == 1) &&
+                                               w_norm->ne[2] == 1 && w_norm->ne[3] == 1);
+                            if (w_ok && n_embd == 2048 && hc > 0 && nt > 0 &&
+                                mx->type == GGML_TYPE_F32 && mw->type == GGML_TYPE_F32 &&
+                                a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                                r->type == GGML_TYPE_F32 && inj->type == GGML_TYPE_F32 &&
+                                n6->type == GGML_TYPE_F32 && n_mul->type == GGML_TYPE_F32 &&
+                                ggml_is_contiguous(mx) && ggml_is_contiguous(mw) &&
+                                ggml_is_contiguous(r) && ggml_is_contiguous(inj) &&
+                                ggml_is_contiguous(n6) && ggml_is_contiguous(n_mul) &&
+                                add_n->ne[0] == 2048 && add_n->ne[1] == nt && add_n->ne[2] == 1 && add_n->ne[3] == 1 &&
+                                mx->ne[0] == 2048 && mx->ne[2] == nt && ggml_are_same_shape(a, add_n) &&
+                                a->nb[0] == sizeof(float) && b->ne[2] == 1 && b->ne[3] == 1 &&
+                                (b->ne[0] == 1 || (b->ne[0] == 2048 && b->nb[0] == sizeof(float))) &&
+                                (b->ne[1] == 1 || b->ne[1] == nt) &&
+                                n6->ne[3] == 1 && ggml_are_same_shape(r, n6) && ggml_are_same_shape(n0, n6) &&
+                                ggml_are_same_shape(n5, n6) && ggml_are_same_shape(n_mul, n6) &&
+                                y3d_n->ne[0] == 2048 && y3d_n->ne[1] == 1 && y3d_n->ne[2] == nt && y3d_n->ne[3] == 1 &&
+                                inj->ne[0] == hc && inj->ne[1] == nt && inj->ne[2] == 1 && inj->ne[3] == 1 &&
+                                n4->ne[0] == 1 && n4->ne[1] == hc && n4->ne[2] == nt && n4->ne[3] == 1 &&
+                                n6->data != w_norm->data && n_mul->data != w_norm->data &&
+                                n6->data != inj->data && n_mul->data != inj->data &&
+                                n_mul->data != n6->data &&
+                                fits_u32_size(mx->nb[1]) && fits_u32_size(mx->nb[2]) &&
+                                fits_u32_size(mw->nb[1]) && fits_u32_size(a->nb[1]) &&
+                                fits_u32_size(b->nb[1])) {
+                                uint64_t vamx=0, vamw=0, vaa=0, vab=0, var=0, vai=0, vaw=0, vard=0, vaxd=0;
+                                amdoss_gpu_buffer *bomx=nullptr,*bomw=nullptr,*boa=nullptr,*bob=nullptr,*bor=nullptr,*boi=nullptr,*bow=nullptr,*bord=nullptr,*boxd=nullptr;
+                                if (resolve_tensor_va(mx, vamx, bomx) && resolve_tensor_va(mw, vamw, bomw) &&
+                                    resolve_tensor_va(a, vaa, boa) && resolve_tensor_va(b, vab, bob) &&
+                                    resolve_tensor_va(r, var, bor) && resolve_tensor_va(inj, vai, boi) &&
+                                    resolve_tensor_va(w_norm, vaw, bow) && resolve_tensor_va(n6, vard, bord) &&
+                                    resolve_tensor_va(n_mul, vaxd, boxd)) {
+                                    amdoss_va_range dsts[2], srcs[7];
+                                    int nd = 0, ns = 0;
+                                    if (resolve_tensor_va_range(n6, dsts[nd])) ++nd;
+                                    if (resolve_tensor_va_range(n_mul, dsts[nd])) ++nd;
+                                    if (resolve_tensor_va_range(mx, srcs[ns])) ++ns;
+                                    if (resolve_tensor_va_range(mw, srcs[ns])) ++ns;
+                                    if (resolve_tensor_va_range(a, srcs[ns])) ++ns;
+                                    if (resolve_tensor_va_range(b, srcs[ns])) ++ns;
+                                    if (resolve_tensor_va_range(r, srcs[ns])) ++ns;
+                                    if (resolve_tensor_va_range(inj, srcs[ns])) ++ns;
+                                    if (resolve_tensor_va_range(w_norm, srcs[ns])) ++ns;
+                                    bool need_barrier = force_barrier || check_hazard_ranges(state, dsts, nd, srcs, ns);
+                                    state->cur_barrier = need_barrier ? 1 : 0;
+                                    state->cur_issued_barrier = false;
+                                    const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
+                                    std::chrono::steady_clock::time_point t0;
+                                    if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
+
+                                    ggml_amdoss::ka_moe_wsum_shexp_hc_rms_t ka = {};
+                                    ka.mx_va      = vamx;
+                                    ka.mw_va      = vamw;
+                                    ka.a_va       = vaa;
+                                    ka.b_va       = vab;
+                                    ka.r_va       = var;
+                                    ka.inj_va     = vai;
+                                    ka.w_norm_va  = vaw;
+                                    ka.r_dst_va   = vard;
+                                    ka.xn_dst_va  = vaxd;
+                                    ka.n_used     = static_cast<uint32_t>(mx->ne[1]);
+                                    ka.x_nb1      = static_cast<uint32_t>(mx->nb[1]);
+                                    ka.x_nb2      = static_cast<uint32_t>(mx->nb[2]);
+                                    ka.w_nb1      = static_cast<uint32_t>(mx->ne[1] * sizeof(float));
+                                    ka.a_nb1      = static_cast<uint32_t>(a->nb[1]);
+                                    ka.b_nb0      = (b->ne[0] == 1) ? 0u : static_cast<uint32_t>(b->nb[0]);
+                                    ka.b_nb1      = (b->ne[1] == 1) ? 0u : static_cast<uint32_t>(b->nb[1]);
+                                    ka.hc         = static_cast<uint32_t>(hc);
+                                    ka.s1         = ggml_get_op_params_f32(n1, 0);
+                                    ka.s2         = ggml_get_op_params_f32(n3, 0);
+                                    ka.eps        = ggml_get_op_params_f32(n_rms, 0);
+                                    ka.w_nb1_norm = (w_norm->ne[1] > 1) ? static_cast<uint32_t>(w_norm->nb[1]) : 0u;
+                                    amdoss_gpu_buffer * bufs[9] = { bomx, bomw, boa, bob, bor, boi, bow, bord, boxd };
+                                    int rc = launch_async_locked(state, state->kernels.moe_wsum_shexp_hc_combine_rms_norm_f32,
+                                                                 512u, 1u, static_cast<uint32_t>(nt),
+                                                                 &ka, bufs, 9u, 4);
+                                    if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
+                                    if (profile_ops) {
+                                        (void) amdoss_gpu_flush(state->gpu);
+                                        ensure_idle_locked(state);
+                                        state->prof_op_ns[GGML_OP_RMS_NORM] += static_cast<uint64_t>(
+                                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                                    }
+                                    if (collect_stats || profile_ops) {
+                                        state->prof_op_nodes[GGML_OP_RMS_NORM]++;
+                                        state->prof_op_launches[GGML_OP_RMS_NORM] += (state->prof_launches - lb);
+                                        state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
+                                    }
+                                    if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
+                                    for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
+                                    for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
+                                    if (sync_op && state->pending_async) ensure_idle_locked(state);
+                                    i = k_mul;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pattern 13B: DSV4_MOE_WSUM + UNARY(SIGMOID) + MUL + ADD -> dsv4_moe_wsum_add_mul_sig_f32 (40x/tok on Qwen4!)
+            if (node->op == GGML_OP_DSV4_MOE_WSUM && i + 3 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+                cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 3]->op == GGML_OP_ADD &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_DSV4_MOE_WSUM, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 3 })) {
+                const struct ggml_tensor * wsum_n = node;
+                const struct ggml_tensor * sig_n  = cgraph->nodes[i + 1];
+                const struct ggml_tensor * mul_n  = cgraph->nodes[i + 2];
+                const struct ggml_tensor * add_n  = cgraph->nodes[i + 3];
+                const struct ggml_tensor * mx = wsum_n->src[0];
+                const struct ggml_tensor * mw = wsum_n->src[1];
+                const struct ggml_tensor * b  = sig_n->src[0];
+                const struct ggml_tensor * a  = (mul_n->src[0] == sig_n) ? mul_n->src[1]
+                                              : (mul_n->src[1] == sig_n ? mul_n->src[0] : nullptr);
+                const bool add_ok = (add_n->src[0] == wsum_n && add_n->src[1] == mul_n) ||
+                                    (add_n->src[0] == mul_n && add_n->src[1] == wsum_n);
+                if (add_ok && mx && mw && a && b &&
+                    mx->type == GGML_TYPE_F32 && mw->type == GGML_TYPE_F32 &&
+                    a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && add_n->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(mx) && ggml_is_contiguous(mw) &&
+                    ggml_are_same_shape(a, add_n) &&
+                    add_n->ne[0] == mx->ne[0] && add_n->ne[1] == mx->ne[2] &&
+                    add_n->ne[2] == 1 && add_n->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
+                    (add_n->ne[0] & 3) == 0 &&
+                    (b->ne[0] == 1 || b->ne[0] == add_n->ne[0]) &&
+                    (b->ne[1] == 1 || b->ne[1] == add_n->ne[1]) &&
+                    a->nb[0] == sizeof(float) && add_n->nb[0] == sizeof(float) &&
+                    (b->ne[0] == 1 || b->nb[0] == sizeof(float)) &&
+                    fits_u32_size(mx->nb[1]) && fits_u32_size(mx->nb[2]) &&
+                    fits_u32_size(mw->nb[1]) && fits_u32_size(a->nb[1]) &&
+                    fits_u32_size(b->nb[1]) && fits_u32_size(add_n->nb[1])) {
+                    uint64_t vax = 0, vaw = 0, vaa = 0, vab = 0, vad = 0;
+                    amdoss_gpu_buffer * box = nullptr, * bow = nullptr, * boa = nullptr, * bob = nullptr, * bod = nullptr;
+                    if (resolve_tensor_va(mx, vax, box) && resolve_tensor_va(mw, vaw, bow) &&
+                        resolve_tensor_va(a, vaa, boa) && resolve_tensor_va(b, vab, bob) &&
+                        resolve_tensor_va(add_n, vad, bod)) {
+                        amdoss_va_range dsts[1], srcs[4];
+                        int nd = 0, ns = 0;
+                        if (resolve_tensor_va_range(add_n, dsts[nd])) ++nd;
+                        if (resolve_tensor_va_range(mx, srcs[ns])) ++ns;
+                        if (resolve_tensor_va_range(mw, srcs[ns])) ++ns;
+                        if (resolve_tensor_va_range(a, srcs[ns])) ++ns;
+                        if (resolve_tensor_va_range(b, srcs[ns])) ++ns;
+                        bool need_barrier = force_barrier || check_hazard_ranges(state, dsts, nd, srcs, ns);
+                        state->cur_barrier = need_barrier ? 1 : 0;
+                        state->cur_issued_barrier = false;
+                        const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
+                        std::chrono::steady_clock::time_point t0;
+                        if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
+
+                        ggml_amdoss::ka_dsv4_moe_wsum_add_mul_sig_t ka = {};
+                        ka.x_va    = vax;
+                        ka.w_va    = vaw;
+                        ka.a_va    = vaa;
+                        ka.b_va    = vab;
+                        ka.dst_va  = vad;
+                        ka.ne0     = static_cast<uint32_t>(add_n->ne[0]);
+                        ka.n_used  = static_cast<uint32_t>(mx->ne[1]);
+                        ka.x_nb1   = static_cast<uint32_t>(mx->nb[1]);
+                        ka.x_nb2   = static_cast<uint32_t>(mx->nb[2]);
+                        ka.w_nb1   = static_cast<uint32_t>(mx->ne[1] * sizeof(float));
+                        ka.a_nb1   = static_cast<uint32_t>(a->nb[1]);
+                        ka.b_nb0   = (b->ne[0] == 1) ? 0u : static_cast<uint32_t>(b->nb[0]);
+                        ka.b_nb1   = (b->ne[1] == 1) ? 0u : static_cast<uint32_t>(b->nb[1]);
+                        ka.dst_nb1 = static_cast<uint32_t>(add_n->nb[1]);
+                        amdoss_gpu_buffer * bufs[5] = { box, bow, boa, bob, bod };
+                        int rc = launch_async_locked(state, state->kernels.dsv4_moe_wsum_add_mul_sig_f32, 64u,
+                                                     div_ceil_u32(ka.ne0, 256u),
+                                                     static_cast<uint32_t>(add_n->ne[1]),
+                                                     &ka, bufs, 5u, 1);
+                        if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
+                        if (profile_ops) {
+                            (void) amdoss_gpu_flush(state->gpu);
+                            ensure_idle_locked(state);
+                            state->prof_op_ns[GGML_OP_ADD] += static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                        }
+                        if (collect_stats || profile_ops) {
+                            state->prof_op_nodes[GGML_OP_ADD]++;
+                            state->prof_op_launches[GGML_OP_ADD] += (state->prof_launches - lb);
+                            state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
+                        }
+                        if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 3;
@@ -8672,7 +9483,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 2;
@@ -8752,7 +9563,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -8839,7 +9650,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL_MAT_ID] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -8908,13 +9719,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         state->prof_op_barriers[node->op] += (state->prof_barriers - bb);
                     }
                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                    if (have_d) state->dirty_ranges.push_back(dst_r);
+                    if (have_d) record_dirty_range_locked(state, dst_r);
                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                     if (state->svdq_z_bo) {
                         int32_t op_p[3] = { 0, 0, 0 };
                         std::memcpy(op_p, node->op_params, sizeof(op_p));
                         if (op_p[2] > 0) {
-                            state->dirty_ranges.push_back({
+                            record_dirty_range_locked(state, {
                                 amdoss_gpu_buffer_address(state->svdq_z_bo),
                                 amdoss_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
                             });
@@ -8975,7 +9786,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         state->prof_op_barriers[node->op] += (state->prof_barriers - bb);
                     }
                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                    if (have_d) state->dirty_ranges.push_back(dst_r);
+                    if (have_d) record_dirty_range_locked(state, dst_r);
                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                     i += 2;
@@ -9060,7 +9871,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_SUPER_EXPERT_ROUTE] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 4;
@@ -9154,7 +9965,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 4;
@@ -9389,7 +10200,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     state->prof_op_barriers[node->op] += (state->prof_barriers - bb);
                                 }
                                 if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                                for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                                 for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                 if (sync_op && state->pending_async) ensure_idle_locked(state);
                                 i = p_se + 6;
@@ -9400,17 +10211,15 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                 }
             }
 
-            // Pattern 19E (Qwen4 Model E healed Q4_K + SE4 Gate+Up+SwiGLU decode fusion):
-            //   [Q4_K+bias+SE4](blk0) + [Q4_K+bias+SE4](blk1) + GLU(SWIGLU) -> 1 launch (25-27 nodes -> 1 kernel)!
-            if (node->op == GGML_OP_MUL_MAT_ID && i + 22 < cgraph->n_nodes &&
+            // Pattern 19E (opt-in via GGML_AMDOSS_MOE_GLU_FUSE=1; separate concurrent up+gate r2 is faster on GFX1151):
+            static const bool enable_p19e = (std::getenv("GGML_AMDOSS_MOE_GLU_FUSE") != nullptr);
+            if (enable_p19e && node->op == GGML_OP_MUL_MAT_ID && i + 22 < cgraph->n_nodes &&
                 node->src[0] && node->src[0]->type == GGML_TYPE_Q4_K && (node->src[0]->ne[0] % 256) == 0 &&
-                node->ne[2] < 8 && node->ne[3] == 1) {
-                struct q4k_se_blk_t {
-                    bool ok = false;
-                    int next_i = 0;
-                    int idxs[13];
-                    ggml_op ops[13];
-                    int n_pat = 0;
+                node->ne[2] >= 2 && node->ne[2] <= 5 && node->ne[3] == 1) {
+                struct p19_match_t {
+                    int start_idx = -1;
+                    int k_add     = -1;
+                    int out_idx   = -1;
                     const ggml_tensor * w_q4k   = nullptr;
                     const ggml_tensor * x_t     = nullptr;
                     const ggml_tensor * ids_t   = nullptr;
@@ -9419,69 +10228,65 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     const ggml_tensor * se_ids  = nullptr;
                     const ggml_tensor * out_add = nullptr;
                 };
-                auto parse_q4k_se_blk = [&](int st) -> q4k_se_blk_t {
-                    q4k_se_blk_t b;
-                    if (st + 10 >= cgraph->n_nodes) return b;
-                    const ggml_tensor * nd = cgraph->nodes[st];
-                    if (nd->op != GGML_OP_MUL_MAT_ID || !nd->src[0] || nd->src[0]->type != GGML_TYPE_Q4_K ||
-                        (nd->src[0]->ne[0] % 256) != 0 || nd->ne[2] >= 8 || nd->ne[3] != 1) return b;
-                    int k_add = -1;
-                    if (st + 12 < cgraph->n_nodes &&
-                        cgraph->nodes[st + 1]->op == GGML_OP_CONT &&
-                        cgraph->nodes[st + 2]->op == GGML_OP_RESHAPE &&
-                        cgraph->nodes[st + 3]->op == GGML_OP_GET_ROWS &&
-                        cgraph->nodes[st + 4]->op == GGML_OP_RESHAPE &&
-                        cgraph->nodes[st + 5]->op == GGML_OP_ADD) {
-                        k_add = st + 5;
-                    } else if (st + 11 < cgraph->n_nodes &&
-                               cgraph->nodes[st + 1]->op == GGML_OP_RESHAPE &&
-                               cgraph->nodes[st + 2]->op == GGML_OP_GET_ROWS &&
-                               cgraph->nodes[st + 3]->op == GGML_OP_RESHAPE &&
-                               cgraph->nodes[st + 4]->op == GGML_OP_ADD) {
-                        k_add = st + 4;
-                    } else if (cgraph->nodes[st + 1]->op == GGML_OP_GET_ROWS &&
-                               cgraph->nodes[st + 2]->op == GGML_OP_RESHAPE &&
-                               cgraph->nodes[st + 3]->op == GGML_OP_ADD) {
-                        k_add = st + 3;
+                auto match_p19d_direct = [&](int start, p19_match_t & m) -> bool {
+                    if (start + 10 >= cgraph->n_nodes) return false;
+                    const ggml_tensor * n0 = cgraph->nodes[start];
+                    if (n0->op != GGML_OP_MUL_MAT_ID || !n0->src[0] || n0->src[0]->type != GGML_TYPE_Q4_K ||
+                        (n0->src[0]->ne[0] % 256) != 0 || n0->ne[2] < 2 || n0->ne[2] > 5 || n0->ne[3] != 1) {
+                        return false;
                     }
-                    if (k_add < 0 || k_add + 7 >= cgraph->n_nodes) return b;
-                    if (cgraph->nodes[k_add + 1]->op != GGML_OP_SUPER_EXPERT_ROUTE ||
-                        cgraph->nodes[k_add + 2]->op != GGML_OP_MUL_MAT_ID ||
-                        cgraph->nodes[k_add + 3]->op != GGML_OP_SUPER_EXPERT_ROUTE ||
-                        cgraph->nodes[k_add + 4]->op != GGML_OP_MUL ||
-                        cgraph->nodes[k_add + 5]->op != GGML_OP_SCALE ||
-                        cgraph->nodes[k_add + 6]->op != GGML_OP_MUL ||
-                        cgraph->nodes[k_add + 7]->op != GGML_OP_ADD) return b;
-                    const int out_idx = k_add + 7;
-                    for (int q = st; q <= out_idx; ++q) {
-                        if (k_add == st + 4 && q == st + 1) continue;
-                        b.idxs[b.n_pat] = q;
-                        b.ops[b.n_pat]  = cgraph->nodes[q]->op;
-                        ++b.n_pat;
+                    int ka = -1;
+                    if (start + 12 < cgraph->n_nodes &&
+                        cgraph->nodes[start + 1]->op == GGML_OP_CONT &&
+                        cgraph->nodes[start + 2]->op == GGML_OP_RESHAPE &&
+                        cgraph->nodes[start + 3]->op == GGML_OP_GET_ROWS &&
+                        cgraph->nodes[start + 4]->op == GGML_OP_RESHAPE &&
+                        cgraph->nodes[start + 5]->op == GGML_OP_ADD) {
+                        ka = start + 5;
+                    } else if (start + 11 < cgraph->n_nodes &&
+                               cgraph->nodes[start + 1]->op == GGML_OP_RESHAPE &&
+                               cgraph->nodes[start + 2]->op == GGML_OP_GET_ROWS &&
+                               cgraph->nodes[start + 3]->op == GGML_OP_RESHAPE &&
+                               cgraph->nodes[start + 4]->op == GGML_OP_ADD) {
+                        ka = start + 4;
+                    } else if (cgraph->nodes[start + 1]->op == GGML_OP_GET_ROWS &&
+                               cgraph->nodes[start + 2]->op == GGML_OP_RESHAPE &&
+                               cgraph->nodes[start + 3]->op == GGML_OP_ADD) {
+                        ka = start + 3;
                     }
-                    const ggml_tensor * w_q4k    = nd->src[0];
-                    const ggml_tensor * x_t      = nd->src[1];
-                    const ggml_tensor * ids_t    = nd->src[2];
-                    const ggml_tensor * gr_bias  = cgraph->nodes[k_add - 2];
-                    const ggml_tensor * bias_3d  = cgraph->nodes[k_add - 1];
-                    const ggml_tensor * add_heal = cgraph->nodes[k_add];
-                    const ggml_tensor * se_slot  = cgraph->nodes[k_add + 1];
-                    const ggml_tensor * y_se     = cgraph->nodes[k_add + 2];
-                    const ggml_tensor * se_mask  = cgraph->nodes[k_add + 3];
-                    const ggml_tensor * m_se     = cgraph->nodes[k_add + 4];
-                    const ggml_tensor * inv_mask = cgraph->nodes[k_add + 5];
-                    const ggml_tensor * m_low    = cgraph->nodes[k_add + 6];
-                    const ggml_tensor * out_add  = cgraph->nodes[k_add + 7];
+                    if (ka < 0 || ka + 7 >= cgraph->n_nodes) return false;
+                    if (cgraph->nodes[ka + 1]->op != GGML_OP_SUPER_EXPERT_ROUTE ||
+                        cgraph->nodes[ka + 2]->op != GGML_OP_MUL_MAT_ID ||
+                        cgraph->nodes[ka + 3]->op != GGML_OP_SUPER_EXPERT_ROUTE ||
+                        cgraph->nodes[ka + 4]->op != GGML_OP_MUL ||
+                        cgraph->nodes[ka + 5]->op != GGML_OP_SCALE ||
+                        cgraph->nodes[ka + 6]->op != GGML_OP_MUL ||
+                        cgraph->nodes[ka + 7]->op != GGML_OP_ADD) {
+                        return false;
+                    }
+                    const ggml_tensor * w_q4k    = n0->src[0];
+                    const ggml_tensor * x_t      = n0->src[1];
+                    const ggml_tensor * ids_t    = n0->src[2];
+                    const ggml_tensor * gr_bias  = cgraph->nodes[ka - 2];
+                    const ggml_tensor * bias_3d  = cgraph->nodes[ka - 1];
+                    const ggml_tensor * add_heal = cgraph->nodes[ka];
+                    const ggml_tensor * se_slot  = cgraph->nodes[ka + 1];
+                    const ggml_tensor * y_se     = cgraph->nodes[ka + 2];
+                    const ggml_tensor * se_mask  = cgraph->nodes[ka + 3];
+                    const ggml_tensor * m_se     = cgraph->nodes[ka + 4];
+                    const ggml_tensor * inv_mask = cgraph->nodes[ka + 5];
+                    const ggml_tensor * m_low    = cgraph->nodes[ka + 6];
+                    const ggml_tensor * out_add  = cgraph->nodes[ka + 7];
                     const ggml_tensor * lb_bias  = gr_bias->src[0];
                     const ggml_tensor * se_w     = y_se->src[0];
                     bool ids_chain_ok = false;
-                    if (k_add == st + 5) {
-                        ids_chain_ok = (cgraph->nodes[st + 1]->src[0] == ids_t &&
-                                        cgraph->nodes[st + 2]->src[0] == cgraph->nodes[st + 1] &&
-                                        gr_bias->src[1] == cgraph->nodes[st + 2]);
-                    } else if (k_add == st + 4) {
-                        ids_chain_ok = (cgraph->nodes[st + 1]->src[0] == ids_t &&
-                                        gr_bias->src[1] == cgraph->nodes[st + 1]);
+                    if (ka == start + 5) {
+                        ids_chain_ok = (cgraph->nodes[start + 1]->src[0] == ids_t &&
+                                        cgraph->nodes[start + 2]->src[0] == cgraph->nodes[start + 1] &&
+                                        gr_bias->src[1] == cgraph->nodes[start + 2]);
+                    } else if (ka == start + 4) {
+                        ids_chain_ok = (cgraph->nodes[start + 1]->src[0] == ids_t &&
+                                        gr_bias->src[1] == cgraph->nodes[start + 1]);
                     } else {
                         const ggml_tensor * gr_i = gr_bias->src[1];
                         if (gr_i && gr_i->op == GGML_OP_RESHAPE) {
@@ -9489,128 +10294,170 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                            (gr_i->src[0] && gr_i->src[0]->op == GGML_OP_CONT && gr_i->src[0]->src[0] == ids_t);
                         }
                     }
-                    if (!se_w || se_w->type != GGML_TYPE_Q8_0 || (se_w->ne[0] % 32) != 0) return b;
-                    if (!se_slot->src[1] || se_slot->src[1]->ne[0] != se_w->ne[2] || se_slot->src[1]->ne[0] > 65535) return b;
-                    if (!lb_bias || (lb_bias->type != GGML_TYPE_F32 && lb_bias->type != GGML_TYPE_F16) ||
-                        lb_bias->ne[0] != out_add->ne[0] || lb_bias->ne[1] != w_q4k->ne[2] ||
-                        !fits_u32_size(lb_bias->nb[1])) return b;
-                    if (!x_t || !ids_t || !ids_chain_ok || x_t->type != GGML_TYPE_F32 || ids_t->type != GGML_TYPE_I32) return b;
-                    if (bias_3d->src[0] != gr_bias) return b;
-                    if (!((add_heal->src[0] == nd && add_heal->src[1] == bias_3d) ||
-                          (add_heal->src[1] == nd && add_heal->src[0] == bias_3d))) return b;
-                    if (ggml_get_op_params_i32(se_slot, 0) != 0 || ggml_get_op_params_i32(se_mask, 0) != 1 ||
-                        ggml_get_op_params_f32(inv_mask, 0) != -1.0f || ggml_get_op_params_f32(inv_mask, 1) != 1.0f) return b;
-                    if (se_slot->src[0] != ids_t || se_mask->src[0] != ids_t || se_mask->src[1] != se_slot->src[1]) return b;
-                    if (y_se->src[1] != x_t || y_se->src[2] != se_slot || inv_mask->src[0] != se_mask) return b;
-                    if (!((m_se->src[0] == y_se && m_se->src[1] == se_mask) || (m_se->src[1] == y_se && m_se->src[0] == se_mask))) return b;
-                    if (!((m_low->src[0] == add_heal && m_low->src[1] == inv_mask) || (m_low->src[1] == add_heal && m_low->src[0] == inv_mask))) return b;
-                    if (!((out_add->src[0] == m_se && out_add->src[1] == m_low) || (out_add->src[1] == m_se && out_add->src[0] == m_low))) return b;
-                    if (out_add->type != GGML_TYPE_F32 || !ggml_is_contiguous(out_add) ||
-                        !ggml_are_same_shape(nd, out_add) || !ggml_are_same_shape(y_se, out_add) || out_add->ne[3] != 1) return b;
-                    b.ok      = true;
-                    b.next_i  = out_idx + 1;
-                    b.w_q4k   = w_q4k;
-                    b.x_t     = x_t;
-                    b.ids_t   = ids_t;
-                    b.lb_bias = lb_bias;
-                    b.se_w    = se_w;
-                    b.se_ids  = se_slot->src[1];
-                    b.out_add = out_add;
-                    return b;
+                    const int32_t m0 = ggml_get_op_params_i32(se_slot, 0);
+                    const int32_t m1 = ggml_get_op_params_i32(se_mask, 0);
+                    const float   sc = ggml_get_op_params_f32(inv_mask, 0);
+                    const float   sb = ggml_get_op_params_f32(inv_mask, 1);
+                    const bool direct_se = se_w && se_w->type == GGML_TYPE_Q8_0 && (se_w->ne[0] % 32) == 0 &&
+                                           se_slot->src[1] && se_slot->src[1]->ne[0] == se_w->ne[2] &&
+                                           se_slot->src[1]->ne[0] <= 65535;
+                    const bool bias_ok = lb_bias && (lb_bias->type == GGML_TYPE_F32 || lb_bias->type == GGML_TYPE_F16) &&
+                                         lb_bias->ne[0] == out_add->ne[0] && lb_bias->ne[1] == w_q4k->ne[2] &&
+                                         fits_u32_size(lb_bias->nb[1]);
+                    if (!direct_se || !bias_ok || !x_t || !ids_t || !ids_chain_ok ||
+                        x_t->type != GGML_TYPE_F32 || ids_t->type != GGML_TYPE_I32 ||
+                        bias_3d->src[0] != gr_bias ||
+                        !((add_heal->src[0] == n0 && add_heal->src[1] == bias_3d) ||
+                          (add_heal->src[1] == n0 && add_heal->src[0] == bias_3d)) ||
+                        m0 != 0 || m1 != 1 || sc != -1.0f || sb != 1.0f ||
+                        se_slot->src[0] != ids_t || se_mask->src[0] != ids_t ||
+                        se_mask->src[1] != se_slot->src[1] ||
+                        y_se->src[1] != x_t || y_se->src[2] != se_slot ||
+                        inv_mask->src[0] != se_mask ||
+                        !((m_se->src[0] == y_se && m_se->src[1] == se_mask) || (m_se->src[1] == y_se && m_se->src[0] == se_mask)) ||
+                        !((m_low->src[0] == add_heal && m_low->src[1] == inv_mask) || (m_low->src[1] == add_heal && m_low->src[0] == inv_mask)) ||
+                        !((out_add->src[0] == m_se && out_add->src[1] == m_low) || (out_add->src[1] == m_se && out_add->src[0] == m_low)) ||
+                        out_add->type != GGML_TYPE_F32 || !ggml_is_contiguous(out_add) ||
+                        !ggml_are_same_shape(n0, out_add) || !ggml_are_same_shape(y_se, out_add) ||
+                        out_add->ne[3] != 1) {
+                        return false;
+                    }
+                    m.start_idx = start;
+                    m.k_add     = ka;
+                    m.out_idx   = ka + 7;
+                    m.w_q4k     = w_q4k;
+                    m.x_t       = x_t;
+                    m.ids_t     = ids_t;
+                    m.lb_bias   = lb_bias;
+                    m.se_w      = se_w;
+                    m.se_ids    = se_slot->src[1];
+                    m.out_add   = out_add;
+                    return true;
                 };
-                q4k_se_blk_t b0 = parse_q4k_se_blk(i);
-                if (b0.ok && b0.next_i + 11 < cgraph->n_nodes) {
-                    q4k_se_blk_t b1 = parse_q4k_se_blk(b0.next_i);
-                    const int glu_idx = b1.ok ? b1.next_i : -1;
-                    if (b1.ok && glu_idx < cgraph->n_nodes &&
-                        cgraph->nodes[glu_idx]->op == GGML_OP_GLU &&
-                        ggml_get_glu_op(cgraph->nodes[glu_idx]) == GGML_GLU_OP_SWIGLU) {
-                        ggml_tensor * glu = cgraph->nodes[glu_idx];
-                        const int32_t swapped = ggml_get_op_params_i32(glu, 1);
-                        if ((glu->src[0] == b0.out_add && glu->src[1] == b1.out_add) ||
-                            (glu->src[0] == b1.out_add && glu->src[1] == b0.out_add)) {
-                            const ggml_tensor * t_gate = swapped ? glu->src[1] : glu->src[0];
-                            const q4k_se_blk_t & bg = (t_gate == b0.out_add) ? b0 : b1;
-                            const q4k_se_blk_t & bu = (t_gate == b0.out_add) ? b1 : b0;
-                            int idxs27[27];
-                            ggml_op ops27[27];
-                            int n_tot = 0;
-                            for (int q = 0; q < b0.n_pat; ++q) { idxs27[n_tot] = b0.idxs[q]; ops27[n_tot] = b0.ops[q]; ++n_tot; }
-                            for (int q = 0; q < b1.n_pat; ++q) { idxs27[n_tot] = b1.idxs[q]; ops27[n_tot] = b1.ops[q]; ++n_tot; }
-                            idxs27[n_tot] = glu_idx; ops27[n_tot] = GGML_OP_GLU; ++n_tot;
-                            if (bg.x_t == bu.x_t && bg.ids_t == bu.ids_t && bg.se_ids == bu.se_ids &&
-                                ggml_are_same_shape(bg.w_q4k, bu.w_q4k) && ggml_are_same_shape(bg.se_w, bu.se_w) &&
-                                bg.se_w->nb[1] == bu.se_w->nb[1] && bg.se_w->nb[2] == bu.se_w->nb[2] &&
-                                glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) &&
-                                ggml_are_same_shape(glu, bg.out_add) &&
-                                glu->data != bg.x_t->data && glu->data != bg.ids_t->data &&
-                                ggml_can_fuse_subgraph_ext(cgraph, idxs27, n_tot, ops27, &glu_idx, 1)) {
-                                uint64_t vag=0, vau=0, vax=0, vai=0, vad=0, vabg=0, vabu=0, vaseg=0, vaseu=0, vasei=0;
-                                amdoss_gpu_buffer *bog=nullptr,*bou=nullptr,*box=nullptr,*boi=nullptr,*bod=nullptr;
-                                amdoss_gpu_buffer *bobg=nullptr,*bobu=nullptr,*boseg=nullptr,*boseu=nullptr,*bosei=nullptr;
-                                if (resolve_tensor_va(bg.w_q4k, vag, bog) && resolve_tensor_va(bu.w_q4k, vau, bou) &&
-                                    resolve_tensor_va(bg.x_t, vax, box) && resolve_tensor_va(bg.ids_t, vai, boi) &&
-                                    resolve_tensor_va(glu, vad, bod) &&
-                                    resolve_tensor_va(bg.lb_bias, vabg, bobg) && resolve_tensor_va(bu.lb_bias, vabu, bobu) &&
-                                    resolve_tensor_va(bg.se_w, vaseg, boseg) && resolve_tensor_va(bu.se_w, vaseu, boseu) &&
-                                    resolve_tensor_va(bg.se_ids, vasei, bosei)) {
-                                    amdoss_va_range dsts[1], srcs[8];
-                                    int nd = 0, ns = 0;
-                                    if (resolve_tensor_va_range(glu, dsts[nd])) ++nd;
-                                    if (resolve_tensor_va_range(bg.w_q4k, srcs[ns])) ++ns;
-                                    if (resolve_tensor_va_range(bu.w_q4k, srcs[ns])) ++ns;
-                                    if (resolve_tensor_va_range(bg.x_t, srcs[ns])) ++ns;
-                                    if (resolve_tensor_va_range(bg.ids_t, srcs[ns])) ++ns;
-                                    if (resolve_tensor_va_range(bg.se_w, srcs[ns])) ++ns;
-                                    if (resolve_tensor_va_range(bu.se_w, srcs[ns])) ++ns;
-                                    if (resolve_tensor_va_range(bg.se_ids, srcs[ns])) ++ns;
-                                    bool need_b = force_barrier || check_hazard_ranges(state, dsts, nd, srcs, ns);
-                                    state->cur_barrier = need_b ? 1 : 0;
-                                    state->cur_issued_barrier = false;
-                                    const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
-                                    std::chrono::steady_clock::time_point t0;
-                                    if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                                    const uint32_t N      = static_cast<uint32_t>(glu->ne[0]);
-                                    const uint32_t n_used = static_cast<uint32_t>(glu->ne[1]);
-                                    const uint32_t n_tok  = static_cast<uint32_t>(glu->ne[2]);
-                                    const uint32_t n_se   = static_cast<uint32_t>(bg.se_ids->ne[0]);
+                p19_match_t ma, mb;
+                if (match_p19d_direct(i, ma) &&
+                    match_p19d_direct(ma.out_idx + 1, mb) &&
+                    mb.out_idx + 1 < cgraph->n_nodes &&
+                    cgraph->nodes[mb.out_idx + 1]->op == GGML_OP_GLU) {
+                    const int glu_idx = mb.out_idx + 1;
+                    ggml_tensor * glu_node = cgraph->nodes[glu_idx];
+                    const bool is_swiglu = (ggml_get_glu_op(glu_node) == GGML_GLU_OP_SWIGLU &&
+                                            ggml_get_op_params_i32(glu_node, 1) == 0 &&
+                                            glu_node->type == GGML_TYPE_F32 &&
+                                            ggml_is_contiguous(glu_node));
+                    const bool g_first = (glu_node->src[0] == ma.out_add && glu_node->src[1] == mb.out_add);
+                    const bool u_first = (glu_node->src[0] == mb.out_add && glu_node->src[1] == ma.out_add);
+                    const bool se_ids_eq = (ma.se_ids == mb.se_ids) ||
+                        (ma.se_ids->type == GGML_TYPE_I32 && mb.se_ids->type == GGML_TYPE_I32 &&
+                         ma.se_ids->ne[0] == mb.se_ids->ne[0] && ma.se_ids->op == GGML_OP_NONE && mb.se_ids->op == GGML_OP_NONE &&
+                         ma.se_ids->data && mb.se_ids->data &&
+                         std::memcmp(ma.se_ids->data, mb.se_ids->data, static_cast<size_t>(ma.se_ids->ne[0]) * sizeof(int32_t)) == 0);
+                    if (is_swiglu && (g_first || u_first) &&
+                        ma.x_t == mb.x_t && ma.ids_t == mb.ids_t && se_ids_eq &&
+                        ma.w_q4k->ne[0] == mb.w_q4k->ne[0] && ma.w_q4k->ne[1] == mb.w_q4k->ne[1] &&
+                        ma.w_q4k->ne[2] == mb.w_q4k->ne[2] &&
+                        ma.w_q4k->nb[1] == mb.w_q4k->nb[1] && ma.w_q4k->nb[2] == mb.w_q4k->nb[2] &&
+                        ma.lb_bias->type == mb.lb_bias->type && ma.lb_bias->nb[1] == mb.lb_bias->nb[1] &&
+                        ma.se_w->nb[1] == mb.se_w->nb[1] && ma.se_w->nb[2] == mb.se_w->nb[2] &&
+                        ggml_are_same_shape(ma.out_add, glu_node) &&
+                        glu_node->data != ma.x_t->data && glu_node->data != ma.ids_t->data &&
+                        glu_node->ne[1] <= 256 && ma.w_q4k->ne[2] <= 1024 &&
+                        (static_cast<uint64_t>(ma.x_t->ne[1]) * ma.x_t->nb[1] + static_cast<uint64_t>(glu_node->ne[2]) * ma.x_t->nb[2] + static_cast<uint64_t>(ma.w_q4k->ne[0]) * 4ULL) <= 0x7fffffffULL &&
+                        (static_cast<uint64_t>(glu_node->ne[1]) * glu_node->nb[1] + static_cast<uint64_t>(glu_node->ne[2]) * glu_node->nb[2]) <= 0x7fffffffULL) {
+                        int idxs27[32];
+                        ggml_op ops27[32];
+                        int n_pat = 0;
+                        for (int q = i; q <= glu_idx; ++q) {
+                            if (ma.k_add == ma.start_idx + 4 && q == ma.start_idx + 1) continue;
+                            if (mb.k_add == mb.start_idx + 4 && q == mb.start_idx + 1) continue;
+                            idxs27[n_pat] = q;
+                            ops27[n_pat]  = cgraph->nodes[q]->op;
+                            ++n_pat;
+                        }
+                        if (ggml_can_fuse_subgraph_ext(cgraph, idxs27, n_pat, ops27, &glu_idx, 1)) {
+                            const p19_match_t & mg = g_first ? ma : mb;
+                            const p19_match_t & mu = g_first ? mb : ma;
+                            uint64_t va_wg = 0, va_wu = 0, va_x = 0, va_ids = 0, va_out = 0;
+                            uint64_t va_gb = 0, va_ub = 0, va_seids = 0, va_segw = 0, va_seuw = 0;
+                            amdoss_gpu_buffer *bo_wg=nullptr,*bo_wu=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_out=nullptr;
+                            amdoss_gpu_buffer *bo_gb=nullptr,*bo_ub=nullptr,*bo_seids=nullptr,*bo_segw=nullptr,*bo_seuw=nullptr;
+                            if (resolve_tensor_va(mg.w_q4k, va_wg, bo_wg) &&
+                                resolve_tensor_va(mu.w_q4k, va_wu, bo_wu) &&
+                                resolve_tensor_va(mg.x_t, va_x, bo_x) &&
+                                resolve_tensor_va(mg.ids_t, va_ids, bo_ids) &&
+                                resolve_tensor_va(glu_node, va_out, bo_out) &&
+                                resolve_tensor_va(mg.lb_bias, va_gb, bo_gb) &&
+                                resolve_tensor_va(mu.lb_bias, va_ub, bo_ub) &&
+                                resolve_tensor_va(mg.se_ids, va_seids, bo_seids) &&
+                                resolve_tensor_va(mg.se_w, va_segw, bo_segw) &&
+                                resolve_tensor_va(mu.se_w, va_seuw, bo_seuw)) {
+                                amdoss_va_range dsts[1], srcs[9];
+                                int nd = 0, ns = 0;
+                                if (resolve_tensor_va_range(glu_node, dsts[nd])) ++nd;
+                                if (resolve_tensor_va_range(mg.w_q4k, srcs[ns])) ++ns;
+                                if (resolve_tensor_va_range(mu.w_q4k, srcs[ns])) ++ns;
+                                if (resolve_tensor_va_range(mg.x_t, srcs[ns])) ++ns;
+                                if (resolve_tensor_va_range(mg.ids_t, srcs[ns])) ++ns;
+                                if (resolve_tensor_va_range(mg.lb_bias, srcs[ns])) ++ns;
+                                if (resolve_tensor_va_range(mu.lb_bias, srcs[ns])) ++ns;
+                                if (resolve_tensor_va_range(mg.se_ids, srcs[ns])) ++ns;
+                                if (resolve_tensor_va_range(mg.se_w, srcs[ns])) ++ns;
+                                if (resolve_tensor_va_range(mu.se_w, srcs[ns])) ++ns;
+                                bool need_b = force_barrier || check_hazard_ranges(state, dsts, nd, srcs, ns);
+                                state->cur_barrier = need_b ? 1 : 0;
+                                state->cur_issued_barrier = false;
+                                const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
+                                std::chrono::steady_clock::time_point t0;
+                                if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
+
+                                const uint32_t N        = static_cast<uint32_t>(glu_node->ne[0]);
+                                const uint32_t n_used   = static_cast<uint32_t>(glu_node->ne[1]);
+                                const uint32_t n_tok    = static_cast<uint32_t>(glu_node->ne[2]);
+                                const uint32_t n_expert = static_cast<uint32_t>(mg.w_q4k->ne[2]);
+                                const uint32_t n_se     = static_cast<uint32_t>(mg.se_ids->ne[0]);
+
+                                uint64_t tva = 0;
+                                amdoss_gpu_buffer * tbo = nullptr;
+                                uint32_t max_tasks = 0;
+                                const uint64_t launches_before_plan = state->prof_launches;
+                                if (ensure_moe_plan_locked(state, va_ids, bo_ids,
+                                                           static_cast<uint32_t>(mg.ids_t->nb[0]),
+                                                           static_cast<uint32_t>(mg.ids_t->nb[1]),
+                                                           n_used, n_tok, n_expert,
+                                                           tva, tbo, max_tasks, 8u, false)) {
+                                    if (state->prof_launches != launches_before_plan) {
+                                        state->cur_barrier = 1;
+                                    }
                                     ggml_amdoss::ka_mul_mat_id_glu_q4k_bias_se_t gka = {};
-                                    gka.gate_va    = vag;
-                                    gka.up_va      = vau;
-                                    gka.src1_va    = vax;
-                                    gka.ids_va     = vai;
-                                    gka.dst_va     = vad;
-                                    gka.bgate_va   = vabg;
-                                    gka.bup_va     = vabu;
-                                    gka.segate_va  = vaseg;
-                                    gka.seup_va    = vaseu;
-                                    gka.seids_va   = vasei;
-                                    gka.K_blk      = static_cast<uint32_t>(bg.w_q4k->ne[0] / 256);
+                                    gka.gate_va    = va_wg;
+                                    gka.up_va      = va_wu;
+                                    gka.src1_va    = va_x;
+                                    gka.tasks_va   = tva;
+                                    gka.dst_va     = va_out;
+                                    gka.gbias_va   = va_gb;
+                                    gka.ubias_va   = va_ub;
+                                    gka.seids_va   = va_seids;
+                                    gka.se_gate_va = va_segw;
+                                    gka.se_up_va   = va_seuw;
+                                    gka.K          = static_cast<uint32_t>(mg.w_q4k->ne[0] / 256);
                                     gka.N          = N;
-                                    gka.n_expert   = static_cast<uint32_t>(bg.w_q4k->ne[2]);
-                                    gka.n_x        = static_cast<uint32_t>(bg.x_t->ne[1]);
-                                    gka.nb_g1      = static_cast<uint32_t>(bg.w_q4k->nb[1]);
-                                    gka.nb_g2      = static_cast<uint32_t>(bg.w_q4k->nb[2]);
-                                    gka.nb_u1      = static_cast<uint32_t>(bu.w_q4k->nb[1]);
-                                    gka.nb_u2      = static_cast<uint32_t>(bu.w_q4k->nb[2]);
-                                    gka.nb11       = static_cast<uint32_t>(bg.x_t->nb[1]);
-                                    gka.nb12       = static_cast<uint32_t>(bg.x_t->nb[2]);
-                                    gka.ids_nb0    = static_cast<uint32_t>(bg.ids_t->nb[0]);
-                                    gka.ids_nb1    = static_cast<uint32_t>(bg.ids_t->nb[1]);
-                                    gka.dst_nb1    = static_cast<uint32_t>(glu->nb[1]);
-                                    gka.dst_nb2    = static_cast<uint32_t>(glu->nb[2]);
-                                    gka.bg_nb1     = static_cast<uint32_t>(bg.lb_bias->nb[1]);
-                                    gka.bu_nb1     = static_cast<uint32_t>(bu.lb_bias->nb[1]);
-                                    gka.se_nb1     = static_cast<uint32_t>(bg.se_w->nb[1]);
-                                    gka.se_nb2     = static_cast<uint32_t>(bg.se_w->nb[2]);
-                                    gka.n_se_flags = (n_se & 0xffffu) |
-                                                     (bg.lb_bias->type == GGML_TYPE_F16 ? 0x10000u : 0u) |
-                                                     (bu.lb_bias->type == GGML_TYPE_F16 ? 0x20000u : 0u);
-                                    amdoss_gpu_buffer * gbufs[10] = { bog, bou, box, boi, bod, bobg, bobu, boseg, boseu, bosei };
-                                    int rc = launch_async_locked(state, state->kernels.mul_mat_id_glu_w32_q4_K_bias_se,
-                                                                 128u, div_ceil_u32(N, 8u), n_used,
-                                                                 &gka, gbufs, 10u, 4, n_tok);
+                                    gka.n_expert   = n_expert;
+                                    gka.n_x        = static_cast<uint32_t>(mg.x_t->ne[1]);
+                                    gka.nb01       = static_cast<uint32_t>(mg.w_q4k->nb[1]);
+                                    gka.nb02       = static_cast<uint32_t>(mg.w_q4k->nb[2]);
+                                    gka.nb11       = static_cast<uint32_t>(mg.x_t->nb[1]);
+                                    gka.nb12       = static_cast<uint32_t>(mg.x_t->nb[2]);
+                                    gka.dst_nb1    = static_cast<uint32_t>(glu_node->nb[1]);
+                                    gka.dst_nb2    = static_cast<uint32_t>(glu_node->nb[2]);
+                                    gka.bias_nb1   = static_cast<uint32_t>(mg.lb_bias->nb[1]);
+                                    gka.n_se_flags = (n_se & 0xffffu) | (mg.lb_bias->type == GGML_TYPE_F16 ? 0x10000u : 0u);
+                                    gka.se_nb1     = static_cast<uint32_t>(mg.se_w->nb[1]);
+                                    gka.se_nb2     = static_cast<uint32_t>(mg.se_w->nb[2]);
+                                    amdoss_gpu_buffer * gbufs[10] = { bo_wg, bo_wu, bo_x, tbo, bo_out, bo_gb, bo_ub, bo_seids, bo_segw, bo_seuw };
+                                    int rc = launch_async_locked(state, state->kernels.mul_mat_id_glu_t8_q4_K_bias_se_m5,
+                                                                 128u, div_ceil_u32(N, 4u), max_tasks,
+                                                                 &gka, gbufs, 10u, 4, 1u);
                                     if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                     if (profile_ops) {
                                         (void) amdoss_gpu_flush(state->gpu);
@@ -9624,8 +10471,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         state->prof_op_barriers[GGML_OP_MUL_MAT_ID] += (state->prof_barriers - bb);
                                     }
                                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                    for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
-                                    for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
+                                    for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
+                                    for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                                     i = glu_idx;
                                     continue;
@@ -9827,9 +10674,49 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             qka.se_nb1     = direct_se ? static_cast<uint32_t>(se_w->nb[1]) : 0u;
                             qka.se_nb2     = direct_se ? static_cast<uint32_t>(se_w->nb[2]) : 0u;
                             amdoss_gpu_buffer * qbufs[7] = { bo_w, bo_x, bo_ids, bo_out, bo_bias, direct_se ? bo_seids : bo_seslot, direct_se ? bo_sew : nullptr };
-                            rc = launch_async_locked(state, state->kernels.mul_mat_id_w32_q4_K_bias_se,
-                                                     128u, div_ceil_u32(N, 16u), n_used,
-                                                     &qka, qbufs, direct_se ? 7u : 6u, direct_se ? 4 : 2, n_tok);
+                            const bool use_t8 = direct_se && n_tok >= 2u && n_tok <= 8u &&
+                                                n_used <= 256u && w_q4k->ne[2] <= 1024 &&
+                                                (static_cast<uint64_t>(x_t->ne[1]) * x_t->nb[1] + static_cast<uint64_t>(n_tok) * x_t->nb[2] + static_cast<uint64_t>(w_q4k->ne[0]) * 4ULL) <= 0x7fffffffULL &&
+                                                (static_cast<uint64_t>(n_used) * out_add->nb[1] + static_cast<uint64_t>(n_tok) * out_add->nb[2]) <= 0x7fffffffULL;
+                            bool ran_t8 = false;
+                            if (use_t8) {
+                                uint64_t tva = 0;
+                                amdoss_gpu_buffer * tbo = nullptr;
+                                uint32_t max_tasks = 0;
+                                const uint64_t launches_before_plan = state->prof_launches;
+                                if (ensure_moe_plan_locked(state, va_ids, bo_ids,
+                                                           qka.ids_nb0, qka.ids_nb1,
+                                                           n_used, n_tok, qka.n_expert,
+                                                           tva, tbo, max_tasks, 8u, false)) {
+                                    if (state->prof_launches != launches_before_plan) {
+                                        state->cur_barrier = 1;
+                                    }
+                                    qka.ids_va = tva;
+                                    qbufs[2]   = tbo;
+                                    static const char * moe_r4_env = std::getenv("GGML_AMDOSS_MOE_R4");
+                                    const bool use_t8_r4 = (n_tok <= 4u) &&
+                                                           (!moe_r4_env ||
+                                                            (std::strcmp(moe_r4_env, "0") != 0 &&
+                                                             (std::strcmp(moe_r4_env, "down") != 0 || N >= 1024u)));
+                                    const bool use_t8_r2 = (!use_t8_r4 && n_tok <= 5u);
+                                    const int tkidx = use_t8_r4 ? state->kernels.mul_mat_id_t8_q4_K_bias_se_r4_m4
+                                                    : (use_t8_r2 ? state->kernels.mul_mat_id_t8_q4_K_bias_se_r2_m5
+                                                                 : state->kernels.mul_mat_id_t8_q4_K_bias_se);
+                                    const uint32_t rpw = use_t8_r4 ? 16u : (use_t8_r2 ? 8u : 4u);
+                                    rc = launch_async_locked(state, tkidx,
+                                                             128u, div_ceil_u32(N, rpw), max_tasks,
+                                                             &qka, qbufs, 7u, 4, 1u);
+                                    ran_t8 = true;
+                                }
+                            }
+                            if (!ran_t8) {
+                                const bool use_r2 = direct_se;
+                                rc = launch_async_locked(state,
+                                                         use_r2 ? state->kernels.mul_mat_id_w32_q4_K_bias_se_r2
+                                                                : state->kernels.mul_mat_id_w32_q4_K_bias_se,
+                                                         128u, div_ceil_u32(N, use_r2 ? 8u : 16u), n_used,
+                                                         &qka, qbufs, direct_se ? 7u : 6u, direct_se ? 4 : 2, n_tok);
+                            }
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
 
                             // 3) Non-direct SE fallback (BF16/F16/Q6_K SE): runs concurrently on disjoint slots
@@ -9883,7 +10770,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_MUL_MAT_ID] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i = out_idx;
@@ -10133,7 +11020,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     state->prof_op_barriers[GGML_OP_SUPER_EXPERT_ROUTE] += (state->prof_barriers - bb);
                                 }
                                 if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                                for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                                 for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                 if (sync_op && state->pending_async) ensure_idle_locked(state);
                                 i = k_end;
@@ -10350,7 +11237,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_SUPER_EXPERT_ROUTE] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 7;
@@ -10409,7 +11296,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         state->prof_op_barriers[node->op] += (state->prof_barriers - bb);
                     }
                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                    if (have_d) state->dirty_ranges.push_back(dst_r);
+                    if (have_d) record_dirty_range_locked(state, dst_r);
                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                     i += 2;
@@ -10477,7 +11364,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_SQR] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         if (have_s) state->read_ranges.push_back(src_r);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 5;
@@ -10556,7 +11443,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(src_r[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 3;
@@ -10664,7 +11551,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_SSM_CONV] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 7;
@@ -10728,7 +11615,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(src_r[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -10828,13 +11715,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
             state->read_ranges.clear();
         }
         if (have_dst) {
-            state->dirty_ranges.push_back(dst_rng);
-            for (int s = 0; s < 4; ++s) {
-                if (state->moe_plan[s].ids_va &&
-                    dst_rng.lo <= state->moe_plan[s].ids_va && state->moe_plan[s].ids_va < dst_rng.hi) {
-                    state->moe_plan[s].ids_va = 0;
-                }
-            }
+            record_dirty_range_locked(state, dst_rng);
         }
         for (int s = 0; s < n_src_rngs; ++s) {
             state->read_ranges.push_back(src_rngs[s]);
@@ -10844,7 +11725,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
             int32_t op_p[3] = { 0, 0, 0 };
             std::memcpy(op_p, node->op_params, sizeof(op_p));
             if (op_p[2] > 0) {
-                state->dirty_ranges.push_back({
+                record_dirty_range_locked(state, {
                     amdoss_gpu_buffer_address(state->svdq_z_bo),
                     amdoss_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
                 });
