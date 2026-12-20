@@ -2532,7 +2532,8 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_load_b128 s[24:27], s[0:1], 0x30      ; ne2, nb03, nb3, pad
   s_waitcnt lgkmcnt(0)
 
-  ; Fast path mode=9: flat contiguous 4KB-multiple memcpy (4x b128/thread = 4KB/WG, 100% coalesced)
+  ; Fast path mode=9: flat contiguous 4KB-multiple memcpy (4x b128/thread = 4KB/WG, 100% coalesced).
+  ; Host (ggml-amdoss.cpp) enforces (n_bytes & 4095) == 0 and launches grid_x = n_bytes >> 12.
   s_cmp_eq_u32 s13, 9
   s_cbranch_scc0 .Lcpy_not_fast4k
   v_lshl_add_u32    v1, s2, 8, v0
@@ -2654,7 +2655,7 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_branch .Lcpy_done
 
 .Lcpy_b128:
-  ; 8: B128 -> B128 (4x F32 or 8x B16)
+  ; 8: B128 -> B128 (host enforces (n_bytes & 15) == 0, ne0 = n_bytes >> 4, nb00 = nb0 = 16)
   global_load_b128 v[4:7], v2, s[4:5]
   s_waitcnt vmcnt(0)
   global_store_b128 v3, v[4:7], s[6:7]
@@ -2897,7 +2898,8 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_waitcnt vmcnt(0)
   v_cvt_f32_f16_e32 v8, v8                ; d
   v_cvt_f32_f16_e32 v9, v9                ; dmin
-  ; Unpack sc & m: if is < 4 -> sc = sb0 & 63, m = sb1 & 63; else sc = (sb2&15)|((sb0>>6)<<4), m = (sb2>>4)|((sb1>>6)<<4)
+  ; For is in 4..7: (is & 3) == is - 4, (is & 3) + 4 == is, (is & 3) + 8 == is + 4.
+  ; Matches get_scale_min_k4: sc = (q[is+4]&15)|((q[is-4]>>6)<<4), m = (q[is+4]>>4)|((q[is]>>6)<<4).
   v_and_b32_e32     v3,  63, v16          ; sc_lo
   v_and_b32_e32     v4,  63, v17          ; m_lo
   v_lshrrev_b32_e32 v16, 6,  v16

@@ -1298,11 +1298,11 @@ inline void append_qwen_kernels(std::string & s) {
 
     // =========================================================================
     // kda_step_reg128_f32: register-resident F32 GDN/KDA kernel for S_v=S_k=128,
-    //   scalar_g (flags & 4), !gated, and (T==1 || last_state_only).
-    //   grid = { 8, H, B }, wg = { 32, 1, 1 } (1 wave32, zero s_barrier), lds = 1024
-    //   Each lane holds 64 state floats in v[32..95] across all T tokens (zero DRAM
-    //   state traffic inside the t-loop). Two half-waves share 16 rows (half=0: c=0..63,
-    //   half=1: c=64..127) and reduce via a single ds_swizzle_b32 XOR-16.
+    //   scalar_g (flags & 4), !gated (supports both last_state_only and all-states
+    //   via s_out_va and optional s_final_va).
+    //   grid = { 4, H, B }, wg = { 128, 1, 1 } (4 wave32s), lds = 1536
+    //   Each lane holds 32 state floats in v[32..63] (32 contiguous rows x 32 cols/wave)
+    //   across all T tokens (zero DRAM state traffic inside the t-loop).
     // =========================================================================
     {
         s += R"ASM(
