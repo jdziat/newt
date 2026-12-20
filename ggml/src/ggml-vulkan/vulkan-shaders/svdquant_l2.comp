@@ -19,6 +19,7 @@ layout(binding = 0) readonly buffer X0V4 { vec4  xv4[];  }; // activations vec4 
 layout(binding = 1) readonly buffer L20  { uint  l2w[];  }; // L2 F16 [d_in, rank(, n_expert)]
 layout(binding = 2) readonly buffer IDS0 { int   idsv[]; }; // expert ids I32 [n_used, n_tok]
 layout(binding = 3) buffer          Z0   { float zv[];   }; // output Z F32 [rank, n_pairs]
+layout(binding = 4) readonly buffer SE0  { int   sev[];  }; // optional super-expert ids I32 [n_se]
 
 layout(push_constant) uniform PushConstants {
     uint d_in, rank, n_used, n_x, n_expert, c0, is_id;
@@ -26,6 +27,7 @@ layout(push_constant) uniform PushConstants {
     uint l2_off, l2_nb1, l2_nb2;  // bytes
     uint ids_off, ids_s0, ids_s1; // ints
     uint z_off;                   // floats
+    uint se_off, n_se;            // ints, count
 };
 
 shared float sh_red[4];
@@ -48,6 +50,11 @@ void main() {
                 zv[z_off + gc * rank + r] = 0.0;
             }
             return;
+        }
+        for (uint si = 0u; si < n_se; ++si) {
+            if (sev[se_off + si] == e_i) {
+                return;
+            }
         }
         e = uint(e_i);
     }

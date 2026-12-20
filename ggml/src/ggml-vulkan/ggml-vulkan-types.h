@@ -1195,6 +1195,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_qtip_mul_mat_r4_f32;
     vk_pipeline pipeline_svdquant_l2_f32;
     vk_pipeline pipeline_flute_lut_mul_mat_f32;
+    vk_pipeline pipeline_flute_lut_mul_mat_id_grouped_f32;
     vk_pipeline pipeline_bitcos_mul_mat_f32;
     vk_pipeline pipeline_bitcos_mul_mat_warp_f32;
     vk_pipeline pipeline_bitcos_group_pairs;
@@ -1639,6 +1640,8 @@ struct ggml_backend_vk_context {
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.
     bool prealloc_x_need_sync, prealloc_y_need_sync, prealloc_split_k_need_sync, prealloc_moe_need_sync, prealloc_svdq_z_need_sync;
+    bool prealloc_svdq_z_slot_dirty[2] = { false, false };
+    uint32_t prealloc_svdq_z_slot = 0;
 
     vk_context_ref compute_ctx;
 
@@ -1659,8 +1662,8 @@ struct ggml_backend_vk_context {
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
 
-    // captured graphs, keyed by the graph's first node
-    std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
+    // captured graphs, keyed by (first_node, n_nodes, endpoint shapes) hash
+    std::unordered_map<uint64_t, std::unique_ptr<vk_cached_graph>> vk_graphs;
     uint64_t vk_graph_lookup_count = 0;
     vk_cached_graph * active_capture_graph = nullptr;
     // pools of dropped captures, freed after the next synchronize
