@@ -4440,6 +4440,15 @@ ggml_status llama_context::graph_compute(
                    bool   batched) {
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+    // Avoid waking/pausing the full CPU threadpool (~300 us/tok) when a GPU decode graph
+    // only has a tiny host-embedding CPU split (e.g. token_embd / per_layer_tok_embd gather).
+    const bool tiny_cpu_split = !batched && backend_cpu != nullptr &&
+                                ggml_backend_sched_get_n_splits(sched.get()) > 1 &&
+                                ggml_backend_sched_get_cpu_split_nodes(sched.get()) <= 32;
+    if (tiny_cpu_split) {
+        n_threads = 1;
+        tp        = nullptr;
+    }
 
     decltype(ggml_threadpool_pause) * pause_fn = nullptr;
 

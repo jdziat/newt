@@ -839,7 +839,8 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
     const tensor_metadata & tm
 ) {
     if (params->target_bpw != -1.0f || params->target_size != -1) { return tensor->type; }
-    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) { return tensor->type; }
+    const ggml_type explicit_ov = tensor_type_override_for(qs, tensor->name);
+    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) { return (explicit_ov != GGML_TYPE_COUNT && ggml_n_dims(tensor) >= 2) ? tensor_type_fallback(qs, tensor, explicit_ov) : tensor->type; }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_TOKEN_EMBD) {
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
@@ -3642,6 +3643,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
         metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
+        if (!metadata[i].allows_quantization && !params->only_copy && ggml_n_dims(tensor) >= 2 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT) { metadata[i].allows_quantization = true; }
 
         if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
         else { metadata[i].target_type = tensor->type; }
