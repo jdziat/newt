@@ -652,8 +652,12 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
     const int64_t srow0            = spec_row0(inp);
     const bool    spec             = srow0 >= 0 && n_seq_tokens >= 2;
 
+    ggml_backend_dev_t layer_dev_conv = model.dev_layer(il);
+    const char * dev_name_conv = layer_dev_conv != nullptr ? ggml_backend_dev_name(layer_dev_conv) : nullptr;
+    const bool dev_long_kda_conv = dev_name_conv != nullptr &&
+        (strncmp(dev_name_conv, "AMDOSS", 6) == 0 || strncmp(dev_name_conv, "Vulkan", 6) == 0);
     const bool use_kda_conv_1 = gdn_fused_l && !cparams.kv_grad_passthrough &&
-        n_seq_tokens <= 16 && (!spec || n_seqs == 1) &&
+        (n_seq_tokens <= 16 || (!spec && dev_long_kda_conv && n_seq_tokens <= 4096)) && (!spec || n_seqs == 1) &&
         conv_kernel->type == GGML_TYPE_F32 && conv_states_all->type == GGML_TYPE_F32 &&
         qkv_raw->type == GGML_TYPE_F32 && ggml_is_contiguous(qkv_raw) &&
         ggml_is_contiguous(conv_kernel);
@@ -736,8 +740,10 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
     ggml_backend_dev_t layer_dev = model.dev_layer(il);
     const char * dev_name = layer_dev != nullptr ? ggml_backend_dev_name(layer_dev) : nullptr;
     const bool dev_is_metal = dev_name != nullptr && strncmp(dev_name, "Metal", 5) == 0;
+    const bool dev_is_amdoss = dev_name != nullptr && strncmp(dev_name, "AMDOSS", 6) == 0;
+    const bool dev_is_vulkan = dev_name != nullptr && strncmp(dev_name, "Vulkan", 6) == 0;
     const bool dev_is_gpu_small_kda = dev_name != nullptr &&
-            (strncmp(dev_name, "Vulkan", 6) == 0 || strncmp(dev_name, "ROCm", 4) == 0 || strncmp(dev_name, "CUDA", 4) == 0) &&
+            (strncmp(dev_name, "ROCm", 4) == 0 || strncmp(dev_name, "CUDA", 4) == 0) &&
             n_seq_tokens <= 16;
     const bool kda_common_ok = gdn_fused_l && !cparams.kv_grad_passthrough &&
             head_k_dim == head_v_dim && conv_qkv_mix->type == GGML_TYPE_F32 &&
@@ -745,7 +751,7 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
             ggml_is_contiguous(state) && ggml_is_contiguous(gate) && ggml_is_contiguous(beta);
     const bool spec_kda_fused    = spec && n_seqs == 1 && kda_common_ok;
     const bool prefill_kda_fused = !spec && n_seq_tokens > 1 && head_k_dim == 128 &&
-            (dev_is_metal || dev_is_gpu_small_kda) && kda_common_ok;
+            (dev_is_metal || dev_is_amdoss || dev_is_vulkan || dev_is_gpu_small_kda) && kda_common_ok;
     const bool use_strided_qkv   = spec_kda_fused || prefill_kda_fused || (!spec && n_seq_tokens == 1 && kda_common_ok);
 
     ggml_tensor * q_conv = nullptr;
@@ -1019,17 +1025,26 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_ffn(ggml_tensor * cu
         return build_ffn(cur, layer.ffn_up, NULL, layer.ffn_gate, NULL, layer.ffn_down, NULL,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
     }
+    if (layer.ffn_up_shexp == nullptr) {
+        ggml_tensor * moe_out = build_moe_ffn(cur, layer.ffn_gate_inp, layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps,
+                nullptr, n_expert, n_expert_used, LLM_FFN_SILU, true, 0.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il);
+        cb(moe_out, "ffn_moe_out", il);
+        ggml_build_forward_expand(gf, moe_out);
+        return moe_out;
+    }
+    // Expand shared expert + gate before MoE so moe_out's wsum sits directly adjacent to sigmoid+mul+add for fusion
+    ggml_tensor * shexp = build_ffn(cur, layer.ffn_up_shexp, NULL, layer.ffn_gate_shexp, NULL, layer.ffn_down_shexp, NULL,
+            NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+    ggml_tensor * sgate_in = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
+    ggml_build_forward_expand(gf, shexp);
+    ggml_build_forward_expand(gf, sgate_in);
+
     ggml_tensor * moe_out = build_moe_ffn(cur, layer.ffn_gate_inp, layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps,
             nullptr, n_expert, n_expert_used, LLM_FFN_SILU, true, 0.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il);
     cb(moe_out, "ffn_moe_out", il);
     ggml_build_forward_expand(gf, moe_out);
 
-    if (layer.ffn_up_shexp == nullptr) {
-        return moe_out;
-    }
-    ggml_tensor * shexp = build_ffn(cur, layer.ffn_up_shexp, NULL, layer.ffn_gate_shexp, NULL, layer.ffn_down_shexp, NULL,
-            NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-    ggml_tensor * sgate = ggml_sigmoid(ctx0, build_lora_mm(layer.ffn_gate_inp_shexp, cur));
+    ggml_tensor * sgate = ggml_sigmoid(ctx0, sgate_in);
     return ggml_add(ctx0, moe_out, ggml_mul(ctx0, shexp, sgate));
 }
 

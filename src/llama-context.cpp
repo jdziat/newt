@@ -1646,7 +1646,17 @@ void llama_context::embd_raw_materialize(int32_t i) {
         return;  // already copied this iteration
     }
 
-    // Synchronous single-row copy (~ 5376 × 4 = 21 KB, ~µs).
+    // Batch small multi-row verify outputs (e.g. MTP) into one transfer instead of N separate syncs.
+    if (n_rows > 1 && n_rows <= 8) {
+        ggml_backend_tensor_get(t,
+            embd_raw.data(),
+            0,
+            (size_t)((int64_t) n_rows * n_embd_raw) * sizeof(float));
+        std::fill(embd_raw_row_valid.begin(), embd_raw_row_valid.end(), true);
+        return;
+    }
+
+    // Synchronous single-row copy (~ 5376 x 4 = 21 KB, ~us).
     ggml_backend_tensor_get(t,
         embd_raw.data() + (int64_t) i * n_embd_raw,
         (size_t)((int64_t) i * n_embd_raw) * sizeof(float),
