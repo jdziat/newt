@@ -49,9 +49,9 @@ jobs:
 
       - name: Autofix published findings
         # yamllint disable-line rule:line-length
-        uses: nitpick-oss/nitpick@2811ebd9373b13fb72ac1e130eb83ac93bce7322  # v3.16.0
+        uses: nitpick-oss/nitpick@3b6eca94167fc0d19e010421f746bccb3dd59567  # v3.24.1
         with:
-          version: v3.16.0
+          version: v3.24.1
           command: autofix
           pr-number: ${{ github.event.workflow_run.pull_requests[0].number }}
           github-token: ${{ steps.app.outputs.token }}
