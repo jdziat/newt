@@ -1075,6 +1075,22 @@ void append_recommended_args_respecting_overrides(
 
 } // namespace
 
+std::vector<std::string> build_chat_args(
+    const local_model & model,
+    const model_fit_report & fit,
+    const std::vector<std::string> & extra_args) {
+
+    // llama-cli runs in conversation mode by default; -cnv is only registered on llama-completion.
+    std::vector<std::string> args = { "-m", model.path };
+    if (!model.mmproj_path.empty()) {
+        args.push_back("-mm");
+        args.push_back(model.mmproj_path);
+    }
+    append_recommended_args_respecting_overrides(args, fit.recommended_args, extra_args);
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
+    return args;
+}
+
 int run_chat(
     const std::string & argv0,
     const local_model & model,
@@ -1088,13 +1104,7 @@ int run_chat(
         return -1;
     }
 
-    std::vector<std::string> args = { "-m", model.path, "-cnv" };
-    if (!model.mmproj_path.empty()) {
-        args.push_back("-mm");
-        args.push_back(model.mmproj_path);
-    }
-    append_recommended_args_respecting_overrides(args, fit.recommended_args, extra_args);
-    args.insert(args.end(), extra_args.begin(), extra_args.end());
+    const std::vector<std::string> args = build_chat_args(model, fit, extra_args);
 
     // Ensure Ctrl+C inside `newt run` exits llama-cli cleanly (freeing VRAM) instead of only interrupting a turn.
     const char * prev_env = std::getenv("LLAMA_CLI_SIGINT_EXITS");

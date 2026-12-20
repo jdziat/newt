@@ -44,6 +44,12 @@ int run_process_interactive(const std::string & exe, const std::vector<std::stri
 // Run a process and capture combined stdout/stderr (no shell interpolation). Returns exit code.
 int run_process_capture(const std::string & exe, const std::vector<std::string> & args, std::string & output_out, std::string & err_out);
 
+// Build llama-cli argument list for an interactive chat session.
+std::vector<std::string> build_chat_args(
+    const local_model & model,
+    const model_fit_report & fit,
+    const std::vector<std::string> & extra_args);
+
 // Launch an interactive chat session via llama-cli with optimal hardware-fitted flags.
 int run_chat(
     const std::string & argv0,

@@ -788,6 +788,40 @@ void test_headless_tui_all_views_and_sizes() {
     }
 }
 
+void test_build_chat_args() {
+    newt::local_model model;
+    model.path = "/tmp/model.gguf";
+    model.mmproj_path = "/tmp/mmproj.gguf";
+
+    newt::model_fit_report fit;
+    fit.recommended_args = { "-ngl", "99", "-c", "8192", "-fa", "on" };
+
+    const auto args = newt::build_chat_args(model, fit, { "-c", "4096" });
+    bool has_model = false;
+    bool has_mmproj = false;
+    bool has_ngl = false;
+    bool has_user_ctx = false;
+    bool has_rec_ctx = false;
+    bool has_cnv = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "-cnv" || args[i] == "--conversation") {
+            has_cnv = true;
+        }
+        if (i + 1 < args.size()) {
+            if (args[i] == "-m" && args[i + 1] == model.path) has_model = true;
+            if (args[i] == "-mm" && args[i + 1] == model.mmproj_path) has_mmproj = true;
+            if (args[i] == "-ngl" && args[i + 1] == "99") has_ngl = true;
+            if (args[i] == "-c" && args[i + 1] == "4096") has_user_ctx = true;
+            if (args[i] == "-c" && args[i + 1] == "8192") has_rec_ctx = true;
+        }
+    }
+    CHECK(has_model, "build_chat_args must include -m <model>");
+    CHECK(has_mmproj, "build_chat_args must include -mm <mmproj>");
+    CHECK(has_ngl, "build_chat_args must include recommended -ngl");
+    CHECK(has_user_ctx && !has_rec_ctx, "build_chat_args must respect user -c override");
+    CHECK(!has_cnv, "build_chat_args must not pass -cnv/--conversation to llama-cli");
+}
+
 } // namespace
 
 int main() {
@@ -805,6 +839,7 @@ int main() {
     test_chat_sse_and_think_parser();
     test_model_removal(tmp);
     test_headless_tui_all_views_and_sizes();
+    test_build_chat_args();
 
     fs::remove_all(tmp, ec);
 
