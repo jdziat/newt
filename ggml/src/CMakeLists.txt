@@ -614,6 +614,7 @@ ggml_add_backend(OpenCL)
 ggml_add_backend(Hexagon)
 ggml_add_backend(ZenDNN)
 ggml_add_backend(NPU)
+ggml_add_backend(AMDOSS)
 ggml_add_backend(OPENVINO)
 
 foreach (target ggml-base ggml)

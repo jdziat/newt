@@ -90,6 +90,10 @@
 #include "ggml-npu.h"
 #endif
 
+#ifdef GGML_USE_AMDOSS
+#include "ggml-amdoss.h"
+#endif
+
 #ifdef GGML_USE_OPENVINO
 #include "ggml-openvino.h"
 #endif
@@ -135,6 +139,13 @@ struct ggml_backend_registry {
 #endif // GGML_USE_HRX
 #ifdef GGML_USE_SYCL
         register_backend(ggml_backend_sycl_reg());
+#endif
+#ifdef GGML_USE_AMDOSS
+    if (getenv("GGML_DISABLE_AMDOSS") == nullptr) {
+        register_backend(ggml_backend_amdoss_reg());
+    } else {
+        GGML_LOG_DEBUG("AMDOSS backend disabled by GGML_DISABLE_AMDOSS environment variable\n");
+    }
 #endif
 #ifdef GGML_USE_VULKAN
     // Add runtime disable check
@@ -588,6 +599,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     bool silent = false;
 #endif
 
+    ggml_backend_load_best("amdoss",   silent, dir_path);
     ggml_backend_load_best("npu",      silent, dir_path);
     ggml_backend_load_best("blas",     silent, dir_path);
     ggml_backend_load_best("zendnn",   silent, dir_path);  // AMD ZenDNN backend
