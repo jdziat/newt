@@ -92,6 +92,7 @@ instructions:
 linters:
   mode: auto
   enabled: [cppcheck, ruff, shellcheck, yamllint, actionlint, zizmor, gitleaks]
+  timeout: 10m
   only_changed_lines: true
 
 practices:
