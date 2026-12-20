@@ -56,21 +56,19 @@ std::vector<std::string> model_launch_profile::to_extra_args(bool for_server) co
     } else if (spec_mode == "zaya") {
         args.push_back("--spec-type");
         args.push_back("auto");
-        args.push_back("--draft-max");
+        args.push_back("--spec-draft-n-max");
         args.push_back(std::to_string(draft_max > 0 ? draft_max : 7));
-        args.push_back("--draft-p-min");
+        args.push_back("--spec-draft-p-min");
         args.push_back("0");
     } else if (spec_mode == "mtp") {
         if (draft_max > 0) {
-            args.push_back("--draft-max");
+            args.push_back("--spec-draft-n-max");
             args.push_back(std::to_string(draft_max));
         }
     } else if (spec_mode == "ngram") {
         args.push_back("--spec-type");
         args.push_back("ngram-simple");
-        args.push_back("--draft-min");
-        args.push_back("2");
-        args.push_back("--draft-max");
+        args.push_back("--spec-ngram-simple-size-m");
         args.push_back(std::to_string(draft_max > 0 ? draft_max : 8));
     }
     if (reasoning_budget >= 0) {

@@ -1038,14 +1038,15 @@ void append_recommended_args_respecting_overrides(
     auto has_flag = [&](const std::string & f) {
         return std::find(extra.begin(), extra.end(), f) != extra.end();
     };
-    const bool user_spec  = has_flag("--spec-type") || has_flag("--model-draft") || has_flag("-md");
+    const bool user_spec  = has_flag("--spec-type") || has_flag("--spec-draft-model") || has_flag("--model-draft") || has_flag("-md");
     const bool user_ctx   = has_flag("-c") || has_flag("--ctx-size");
     const bool user_ngl   = has_flag("-ngl") || has_flag("--gpu-layers") || has_flag("--n-gpu-layers");
     const bool user_ot    = has_flag("-ot") || has_flag("--override-tensor");
     const bool user_fa    = has_flag("-fa") || has_flag("--flash-attn");
-    const bool user_dmax  = has_flag("--draft-max") || has_flag("--draft");
-    const bool user_dmin  = has_flag("--draft-min");
-    const bool user_dpmin = has_flag("--draft-p-min");
+    const bool user_dmax  = has_flag("--spec-draft-n-max") || has_flag("--draft-max") || has_flag("--draft");
+    const bool user_dmin  = has_flag("--spec-draft-n-min") || has_flag("--draft-min");
+    const bool user_dpmin = has_flag("--spec-draft-p-min") || has_flag("--draft-p-min");
+    const bool user_ngm   = has_flag("--spec-ngram-simple-size-m");
 
     for (size_t i = 0; i < rec.size(); ++i) {
         const std::string & k = rec[i];
@@ -1055,10 +1056,11 @@ void append_recommended_args_respecting_overrides(
         else if (k == "-ngl" && user_ngl) skip = true;
         else if (k == "-ot" && user_ot) skip = true;
         else if (k == "-fa" && user_fa) skip = true;
-        else if ((k == "--model-draft" || k == "--spec-type" || k == "-ngld") && user_spec) skip = true;
-        else if (k == "--draft-max" && (user_dmax || user_spec)) skip = true;
-        else if (k == "--draft-min" && (user_dmin || user_spec)) skip = true;
-        else if (k == "--draft-p-min" && (user_dpmin || user_spec)) skip = true;
+        else if ((k == "--model-draft" || k == "--spec-draft-model" || k == "--spec-type" || k == "-ngld" || k == "--spec-draft-ngl") && user_spec) skip = true;
+        else if ((k == "--spec-draft-n-max" || k == "--draft-max") && (user_dmax || user_spec)) skip = true;
+        else if ((k == "--spec-draft-n-min" || k == "--draft-min") && (user_dmin || user_spec)) skip = true;
+        else if ((k == "--spec-draft-p-min" || k == "--draft-p-min") && (user_dpmin || user_spec)) skip = true;
+        else if (k == "--spec-ngram-simple-size-m" && (user_ngm || user_spec)) skip = true;
 
         if (skip) {
             if (has_val) ++i;
