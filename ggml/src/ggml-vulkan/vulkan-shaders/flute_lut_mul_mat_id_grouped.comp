@@ -1,0 +1,416 @@
+#version 450
+
+// Zero-sync, zero-VRAM-dequant 1-pass BN=16 FP16-LDS grouped multi-token FLUTE4B MoE prefill shader:
+// Grid: (CEIL_DIV(d_out, 64), n_expert, 1), local_size = (256, 1, 1).
+// Reuses bitcos_group_pairs (MOEOFF0 + MOEPAIR0) to process up to 16 tokens per expert per weight read.
+// Supports 4-bit FLUTE fast_word path (host enforces d_in % 8 == 0, group_size % 8 == 0) + optional SVDQuant L1@Z + optional F32/F16 bias.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define BM 64u
+#define BN 16u
+#define BK 64u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer P0       { uint  pw[];     };
+layout(binding = 1) readonly buffer S0       { uint  sw[];     };
+layout(binding = 2) readonly buffer L0       { float lutv[];   };
+layout(binding = 3) readonly buffer X0       { float xv[];     };
+layout(binding = 4) readonly buffer MOEOFF0  { uint  moffw[];  };
+layout(binding = 5) readonly buffer L10      { uint  l1w[];    };
+layout(binding = 6) readonly buffer Z0       { float zv[];     };
+layout(binding = 7) readonly buffer B0       { uint  bw[];     };
+layout(binding = 8) buffer          D0       { float dv[];     };
+layout(binding = 9) readonly buffer MOEPAIR0 { uint  mpairw[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint d_out, d_in, group_size, flags;
+    uint rank, n_used, n_x, n_expert, n_pairs;
+    uint p_off, p_nb1, p_nb2;     // bytes
+    uint s_off, s_nb1, s_nb2;     // bytes
+    uint lut_off;                 // floats
+    uint x_off, x_nb1, x_nb2;     // floats
+    uint ids_off, ids_s0, ids_s1; // unused here
+    uint l1_off, l1_nb1, l1_nb2;  // bytes
+    uint b_off, b_nb1;            // bytes
+    uint rp_off, ci_off, cv_off;  // unused here
+    uint d_off;                   // floats
+    uint se_off;                  // unused here
+};
+
+shared vec2 sh_lut[256];     // 2048 B: 4-bit FLUTE LUT (256 pairs)
+shared uint sh_W[BM][34];    // 8704 B: 64 rows x 34 packed half2s (bank-conflict-free)
+shared vec4 sh_X[BN][17];    // 4352 B: 16 toks x 17 vec4s         (bank-conflict-free)
+shared uint sh_xbase[BN];
+shared uint sh_dbase[BN];
+shared uint sh_zbase[BN];
+
+float f16_at_s(const uint byte_pos) {
+    const vec2 p = unpackHalf2x16(sw[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+uint f16_pair_at_l1(const uint byte_pos) {
+    const uint w0 = l1w[byte_pos >> 2];
+    if ((byte_pos & 2u) == 0u) {
+        return w0;
+    }
+    const uint w1 = l1w[(byte_pos >> 2) + 1u];
+    return (w0 >> 16) | (w1 << 16);
+}
+
+float f16_at_l1(const uint byte_pos) {
+    const vec2 p = unpackHalf2x16(l1w[byte_pos >> 2]);
+    return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+}
+
+float read_bias(const uint byte_pos, const uint bias_f16) {
+    if (bias_f16 != 0u) {
+        const vec2 p = unpackHalf2x16(bw[byte_pos >> 2]);
+        return ((byte_pos & 2u) != 0u) ? p.y : p.x;
+    }
+    return uintBitsToFloat(bw[byte_pos >> 2]);
+}
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint e     = gl_WorkGroupID.y;
+    const uint r_blk = gl_WorkGroupID.x * BM;
+
+    if (e == 0u) {
+        const uint n_inv = moffw[2u * n_expert + 1u];
+        if (n_inv > 0u && tid < BM) {
+            const uint r = r_blk + tid;
+            if (r < d_out) {
+                for (uint i = 0u; i < n_inv; ++i) {
+                    const uint packed = mpairw[n_pairs + i];
+                    const uint tok    = packed >> 16;
+                    const uint slot   = packed & 0xFFFFu;
+                    dv[d_off + (tok * n_used + slot) * d_out + r] = 0.0;
+                }
+            }
+        }
+    }
+
+    const uint p_start = moffw[e];
+    const uint p_end   = moffw[e + 1u];
+    if (p_start >= p_end || r_blk >= d_out) {
+        return;
+    }
+
+    sh_lut[tid] = vec2(lutv[lut_off + tid * 2u], lutv[lut_off + tid * 2u + 1u]);
+    barrier();
+
+    const uint has_bias      = (flags >> 2) & 1u;
+    const uint bias_f16      = (flags >> 5) & 1u;
+    const uint b_elem        = (bias_f16 != 0u) ? 2u : 4u;
+    const uint p_e_word      = (p_off + e * p_nb2) >> 2;
+    const uint p_nb1_w       = p_nb1 >> 2;
+    const uint s_e_byte      = s_off + e * s_nb2;
+    const uint l1_e_byte     = l1_off + e * l1_nb2;
+    const uint n_words       = d_in >> 3;
+    const uint words_per_grp = group_size >> 3;
+
+    // Phase A layout: 4 threads/row decode 64x64 weights (2 u32 words = 16 weights/thread)
+    const uint deq_row  = tid >> 2;
+    const uint lane4    = tid & 3u;
+    const uint r_deq    = r_blk + deq_row;
+    const uint p_row_w  = p_e_word + r_deq * p_nb1_w;
+    const uint s_row_b  = s_e_byte + r_deq * s_nb1;
+    const uint l1_row_b = l1_e_byte + r_deq * l1_nb1;
+    const uint w_dst    = lane4 * 8u;
+
+    // Phase C layout: 16 row groups (4 rows each) x 16 lanes/row-group
+    const uint rm     = tid >> 4;
+    const uint lane16 = tid & 15u;
+    const uint r0_loc = rm * 4u;
+
+    for (uint base = p_start; base < p_end; base += BN) {
+        const uint mt = min(BN, p_end - base);
+        if (tid < BN) {
+            if (tid < mt) {
+                const uint packed = mpairw[base + tid];
+                const uint tok    = packed >> 16;
+                const uint slot   = packed & 0xFFFFu;
+                const uint gc     = tok * n_used + slot;
+                sh_xbase[tid] = x_off + tok * x_nb2 + (slot % n_x) * x_nb1;
+                sh_dbase[tid] = d_off + gc * d_out;
+                sh_zbase[tid] = gc * rank;
+            } else {
+                sh_xbase[tid] = 0u;
+                sh_dbase[tid] = 0u;
+                sh_zbase[tid] = 0u;
+            }
+        }
+        barrier();
+
+        const bool two_col = (mt > 8u);
+        const uint split_k = two_col ? 2u
+                           : ((mt <= 1u) ? 16u : ((mt <= 2u) ? 8u : ((mt <= 4u) ? 4u : 2u)));
+        const uint n_slots = 16u / split_k;
+        const uint slot_i  = lane16 & (n_slots - 1u);
+        const uint kp      = lane16 / n_slots;
+        const uint c0      = two_col ? (slot_i * 2u) : slot_i;
+        const uint c1      = c0 + 1u;
+        const bool has_c0  = (c0 < mt);
+        const bool has_c1  = two_col && (c1 < mt);
+
+        float acc00 = 0.0, acc01 = 0.0;
+        float acc10 = 0.0, acc11 = 0.0;
+        float acc20 = 0.0, acc21 = 0.0;
+        float acc30 = 0.0, acc31 = 0.0;
+
+        for (uint kb = 0u; kb < d_in; kb += BK) {
+            // Phase A: decode 64x64 FLUTE4B into FP16-packed sh_W[64][34]
+            const uint wi0 = (kb >> 3) + (lane4 << 1);
+            [[unroll]] for (uint u = 0u; u < 2u; ++u) {
+                const uint wi = wi0 + u;
+                const uint dst_u = w_dst + u * 4u;
+                if (r_deq < d_out && wi < n_words) {
+                    const uint  w  = pw[p_row_w + wi];
+                    const float sc = f16_at_s(s_row_b + (wi / words_per_grp) * 2u);
+                    sh_W[deq_row][dst_u + 0u] = packHalf2x16(sc * sh_lut[ w        & 0xFFu]);
+                    sh_W[deq_row][dst_u + 1u] = packHalf2x16(sc * sh_lut[(w >>  8u) & 0xFFu]);
+                    sh_W[deq_row][dst_u + 2u] = packHalf2x16(sc * sh_lut[(w >> 16u) & 0xFFu]);
+                    sh_W[deq_row][dst_u + 3u] = packHalf2x16(sc * sh_lut[ w >> 24u]);
+                } else {
+                    sh_W[deq_row][dst_u + 0u] = 0u;
+                    sh_W[deq_row][dst_u + 1u] = 0u;
+                    sh_W[deq_row][dst_u + 2u] = 0u;
+                    sh_W[deq_row][dst_u + 3u] = 0u;
+                }
+            }
+
+            // Phase B: coalesced load of mt x 64 activation tile into sh_X[16][17]
+            if (tid < mt * 16u) {
+                const uint ti  = tid >> 4;
+                const uint k4  = tid & 15u;
+                const uint col = kb + (k4 << 2);
+                const uint xb  = sh_xbase[ti];
+                vec4 v = vec4(0.0);
+                // Host enforces d_in % 8 == 0, so col + 4 <= d_in whenever col < d_in.
+                if (col + 4u <= d_in) {
+                    v = vec4(xv[xb + col], xv[xb + col + 1u], xv[xb + col + 2u], xv[xb + col + 3u]);
+                }
+                sh_X[ti][k4] = v;
+            }
+            barrier();
+
+            // Phase C: 4-row outer-product LDS matmul
+            if (has_c0) {
+                if (two_col) {
+                    const uint c1_s = has_c1 ? c1 : c0;
+                    for (uint k4 = kp; k4 < 16u; k4 += 2u) {
+                        const vec4 vx0 = sh_X[c0][k4];
+                        const vec4 vx1 = has_c1 ? sh_X[c1_s][k4] : vec4(0.0);
+                        const uint k2  = k4 * 2u;
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 1u]);
+                            acc00 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc00))));
+                            acc01 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc01))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 1u]);
+                            acc10 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc10))));
+                            acc11 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc11))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 1u]);
+                            acc20 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc20))));
+                            acc21 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc21))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 1u]);
+                            acc30 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc30))));
+                            acc31 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc31))));
+                        }
+                    }
+                } else {
+                    for (uint k4 = kp; k4 < 16u; k4 += split_k) {
+                        const vec4 vx0 = sh_X[c0][k4];
+                        const uint k2  = k4 * 2u;
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 1u]);
+                            acc00 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc00))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 1u]);
+                            acc10 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc10))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 1u]);
+                            acc20 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc20))));
+                        }
+                        {
+                            const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 0u]);
+                            const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 1u]);
+                            acc30 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc30))));
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+
+        // Optional SVDQuant L1 @ Z using the same 64x16 tiled LDS matmul (16x L1 reuse!)
+        if (rank > 0u) {
+            for (uint rb = 0u; rb < rank; rb += BK) {
+                const uint r_lim = min(BK, rank - rb);
+                const uint r_v4  = (r_lim + 3u) >> 2;
+
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    const uint col = lane4 * 16u + j * 2u;
+                    uint h2 = 0u;
+                    if (r_deq < d_out && col < r_lim) {
+                        if (col + 2u <= r_lim) {
+                            h2 = f16_pair_at_l1(l1_row_b + (rb + col) * 2u);
+                        } else {
+                            h2 = packHalf2x16(vec2(f16_at_l1(l1_row_b + (rb + col) * 2u), 0.0));
+                        }
+                    }
+                    sh_W[deq_row][w_dst + j] = h2;
+                }
+
+                if (tid < mt * r_v4) {
+                    const uint ti  = tid / r_v4;
+                    const uint k4  = tid - ti * r_v4;
+                    const uint col = rb + (k4 << 2);
+                    const uint zb  = sh_zbase[ti];
+                    vec4 v = vec4(0.0);
+                    if (col + 4u <= rank) {
+                        v = vec4(zv[zb + col], zv[zb + col + 1u], zv[zb + col + 2u], zv[zb + col + 3u]);
+                    } else {
+                        if (col + 0u < rank) v.x = zv[zb + col + 0u];
+                        if (col + 1u < rank) v.y = zv[zb + col + 1u];
+                        if (col + 2u < rank) v.z = zv[zb + col + 2u];
+                    }
+                    sh_X[ti][k4] = v;
+                }
+                barrier();
+
+                if (has_c0) {
+                    if (two_col) {
+                        const uint c1_s = has_c1 ? c1 : c0;
+                        for (uint k4 = kp; k4 < r_v4; k4 += 2u) {
+                            const vec4 vx0 = sh_X[c0][k4];
+                            const vec4 vx1 = has_c1 ? sh_X[c1_s][k4] : vec4(0.0);
+                            const uint k2  = k4 * 2u;
+                            {
+                                const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 0u]);
+                                const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 1u]);
+                                acc00 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc00))));
+                                acc01 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc01))));
+                            }
+                            {
+                                const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 0u]);
+                                const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 1u]);
+                                acc10 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc10))));
+                                acc11 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc11))));
+                            }
+                            {
+                                const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 0u]);
+                                const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 1u]);
+                                acc20 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc20))));
+                                acc21 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc21))));
+                            }
+                            {
+                                const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 0u]);
+                                const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 1u]);
+                                acc30 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc30))));
+                                acc31 = fma(w01.x, vx1.x, fma(w01.y, vx1.y, fma(w23.x, vx1.z, fma(w23.y, vx1.w, acc31))));
+                            }
+                        }
+                    } else {
+                        for (uint k4 = kp; k4 < r_v4; k4 += split_k) {
+                            const vec4 vx0 = sh_X[c0][k4];
+                            const uint k2  = k4 * 2u;
+                            {
+                                const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 0u]);
+                                const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 0u][k2 + 1u]);
+                                acc00 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc00))));
+                            }
+                            {
+                                const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 0u]);
+                                const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 1u][k2 + 1u]);
+                                acc10 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc10))));
+                            }
+                            {
+                                const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 0u]);
+                                const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 2u][k2 + 1u]);
+                                acc20 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc20))));
+                            }
+                            {
+                                const vec2 w01 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 0u]);
+                                const vec2 w23 = unpackHalf2x16(sh_W[r0_loc + 3u][k2 + 1u]);
+                                acc30 = fma(w01.x, vx0.x, fma(w01.y, vx0.y, fma(w23.x, vx0.z, fma(w23.y, vx0.w, acc30))));
+                            }
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+
+        // Workgroup-uniform split-K reduction across the 16-lane sub-warp
+        if (split_k >= 2u) {
+            acc00 += subgroupShuffleXor(acc00, 8u);
+            acc10 += subgroupShuffleXor(acc10, 8u);
+            acc20 += subgroupShuffleXor(acc20, 8u);
+            acc30 += subgroupShuffleXor(acc30, 8u);
+            if (two_col) {
+                acc01 += subgroupShuffleXor(acc01, 8u);
+                acc11 += subgroupShuffleXor(acc11, 8u);
+                acc21 += subgroupShuffleXor(acc21, 8u);
+                acc31 += subgroupShuffleXor(acc31, 8u);
+            }
+        }
+        if (split_k >= 4u) {
+            acc00 += subgroupShuffleXor(acc00, 4u);
+            acc10 += subgroupShuffleXor(acc10, 4u);
+            acc20 += subgroupShuffleXor(acc20, 4u);
+            acc30 += subgroupShuffleXor(acc30, 4u);
+        }
+        if (split_k >= 8u) {
+            acc00 += subgroupShuffleXor(acc00, 2u);
+            acc10 += subgroupShuffleXor(acc10, 2u);
+            acc20 += subgroupShuffleXor(acc20, 2u);
+            acc30 += subgroupShuffleXor(acc30, 2u);
+        }
+        if (split_k >= 16u) {
+            acc00 += subgroupShuffleXor(acc00, 1u);
+            acc10 += subgroupShuffleXor(acc10, 1u);
+            acc20 += subgroupShuffleXor(acc20, 1u);
+            acc30 += subgroupShuffleXor(acc30, 1u);
+        }
+
+        if (kp == 0u && has_c0) {
+            const uint db0 = sh_dbase[c0];
+            const uint db1 = has_c1 ? sh_dbase[c1] : 0u;
+            float a0[4] = float[4](acc00, acc10, acc20, acc30);
+            float a1[4] = float[4](acc01, acc11, acc21, acc31);
+
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const uint rk = r_blk + r0_loc + i;
+                if (rk >= d_out) {
+                    continue;
+                }
+                const float bv = (has_bias != 0u) ? read_bias(b_off + e * b_nb1 + rk * b_elem, bias_f16) : 0.0;
+                dv[db0 + rk] = a0[i] + bv;
+                if (has_c1) {
+                    dv[db1 + rk] = a1[i] + bv;
+                }
+            }
+        }
+        barrier();
+    }
+}

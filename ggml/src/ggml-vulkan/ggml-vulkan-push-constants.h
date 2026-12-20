@@ -779,10 +779,11 @@ struct vk_op_svdquant_l2_push_constants {
     uint32_t l2_off, l2_nb1, l2_nb2;             // bytes
     uint32_t ids_off, ids_s0, ids_s1;            // ints
     uint32_t z_off;                              // floats
+    uint32_t se_off, n_se;                       // ints, count (0 = disabled)
 };
 static_assert(sizeof(vk_op_svdquant_l2_push_constants) <= 128, "sizeof(vk_op_svdquant_l2_push_constants) must be <= 128");
 
-// GGML_OP_FLUTE_LUT_MUL_MAT[_ID] (flute_lut_mul_mat.comp): 16 output rows per workgroup + optional SVDQuant / bias / CSR
+// GGML_OP_FLUTE_LUT_MUL_MAT[_ID] (flute_lut_mul_mat.comp): 8 output rows per workgroup + optional SVDQuant / bias / CSR / SE skip
 struct vk_op_flute_lut_push_constants {
     uint32_t d_out, d_in, group_size, flags;
     uint32_t rank, n_used, n_x, n_expert, c0;
@@ -795,6 +796,7 @@ struct vk_op_flute_lut_push_constants {
     uint32_t b_off, b_nb1;                       // bytes
     uint32_t rp_off, ci_off, cv_off;             // ints, ints, bytes
     uint32_t d_off;                              // floats
+    uint32_t se_off;                             // ints (n_se packed in flags >> 8)
 };
 static_assert(sizeof(vk_op_flute_lut_push_constants) <= 128, "sizeof(vk_op_flute_lut_push_constants) must be <= 128");
 

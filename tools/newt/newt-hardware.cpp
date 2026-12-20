@@ -508,9 +508,9 @@ model_fit_report check_model_fit(
     if (info.has_zaya_diff && !zaya_4b_quant && r.verdict == fit_verdict::FITS_GPU) {
         r.recommended_args.push_back("--spec-type");
         r.recommended_args.push_back("auto");
-        r.recommended_args.push_back("--draft-max");
+        r.recommended_args.push_back("--spec-draft-n-max");
         r.recommended_args.push_back("7");
-        r.recommended_args.push_back("--draft-p-min");
+        r.recommended_args.push_back("--spec-draft-p-min");
         r.recommended_args.push_back("0");
     } else if (!mtp_draft_path.empty() && r.verdict == fit_verdict::FITS_GPU) {
         const uint64_t gpu_used = r.offload_ple_to_cpu ? required_without_ple : r.total_required_bytes;
@@ -527,9 +527,9 @@ model_fit_report check_model_fit(
             r.recommended_args.push_back(mtp_draft_path);
             r.recommended_args.push_back("--spec-type");
             r.recommended_args.push_back("mtp");
-            r.recommended_args.push_back("--draft-min");
+            r.recommended_args.push_back("--spec-draft-n-min");
             r.recommended_args.push_back("1");
-            r.recommended_args.push_back("--draft-max");
+            r.recommended_args.push_back("--spec-draft-n-max");
             r.recommended_args.push_back("2");
             r.recommended_args.push_back("-ngld");
             r.recommended_args.push_back("99");
@@ -537,9 +537,7 @@ model_fit_report check_model_fit(
     } else if (info.architecture == "inkling2_loop" && r.verdict == fit_verdict::FITS_GPU) {
         r.recommended_args.push_back("--spec-type");
         r.recommended_args.push_back("ngram-simple");
-        r.recommended_args.push_back("--draft-min");
-        r.recommended_args.push_back("2");
-        r.recommended_args.push_back("--draft-max");
+        r.recommended_args.push_back("--spec-ngram-simple-size-m");
         r.recommended_args.push_back("8");
     }
 

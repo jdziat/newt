@@ -1072,6 +1072,7 @@ void process_shaders() {
     string_to_spv("qtip_mul_mat_r4_f32", "qtip_mul_mat_r4.comp", {});
     string_to_spv("svdquant_l2_f32", "svdquant_l2.comp", {});
     string_to_spv("flute_lut_mul_mat_f32", "flute_lut_mul_mat.comp", {});
+    string_to_spv("flute_lut_mul_mat_id_grouped_f32", "flute_lut_mul_mat_id_grouped.comp", {});
     string_to_spv("bitcos_mul_mat_f32", "bitcos_mul_mat.comp", {});
     string_to_spv("bitcos_mul_mat_warp_f32", "bitcos_mul_mat_warp.comp", {});
     string_to_spv("bitcos_group_pairs", "bitcos_group_pairs.comp", {});

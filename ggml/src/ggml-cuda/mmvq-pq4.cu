@@ -517,7 +517,10 @@ void mul_mat_tgemm_pq4_0_f16_mma(
         const int ntokens,
         const int64_t act_stride,              // halfs between tokens in activation buffer
         const int64_t dst_stride) {
-
+#if !defined(TURING_MMA_AVAILABLE)
+    (void) vx; (void) vy_f16; (void) dst; (void) ncols; (void) nrows;
+    (void) ntokens; (void) act_stride; (void) dst_stride;
+#else
     const int n_blocks_k = ncols / PQ4_BLK;
 
     const int block_m = blockIdx.x * MMA_TILE_M;
@@ -621,6 +624,7 @@ void mul_mat_tgemm_pq4_0_f16_mma(
             }
         }
     }
+#endif
 }
 
 void ggml_cuda_mul_mat_vec_pq4_0(

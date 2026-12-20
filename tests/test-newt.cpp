@@ -425,12 +425,35 @@ void test_hardware_fit() {
         prof.draft_max = 8;
         const auto args = prof.to_extra_args(false);
         bool prof_has_ngram_simple = false;
-        for (size_t i = 0; i + 1 < args.size(); ++i) {
-            if (args[i] == "--spec-type" && args[i + 1] == "ngram-simple") {
+        bool prof_has_ngram_size_m = false;
+        bool prof_has_removed_flag = false;
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i + 1 < args.size() && args[i] == "--spec-type" && args[i + 1] == "ngram-simple") {
                 prof_has_ngram_simple = true;
+            }
+            if (i + 1 < args.size() && args[i] == "--spec-ngram-simple-size-m" && args[i + 1] == "8") {
+                prof_has_ngram_size_m = true;
+            }
+            if (args[i] == "--draft-min" || args[i] == "--draft-max") {
+                prof_has_removed_flag = true;
             }
         }
         CHECK(prof_has_ngram_simple, "launch profile spec_mode=ngram must emit --spec-type ngram-simple");
+        CHECK(prof_has_ngram_size_m, "launch profile spec_mode=ngram must emit --spec-ngram-simple-size-m");
+        CHECK(!prof_has_removed_flag, "launch profile must not emit removed --draft-min/--draft-max flags");
+
+        newt::model_launch_profile mtp_prof;
+        mtp_prof.spec_mode = "mtp";
+        mtp_prof.draft_max = 3;
+        const auto mtp_args = mtp_prof.to_extra_args(false);
+        bool has_spec_draft_n_max = false;
+        for (size_t i = 0; i < mtp_args.size(); ++i) {
+            if (i + 1 < mtp_args.size() && mtp_args[i] == "--spec-draft-n-max" && mtp_args[i + 1] == "3") {
+                has_spec_draft_n_max = true;
+            }
+            CHECK(mtp_args[i] != "--draft-max" && mtp_args[i] != "--draft-min", "mtp profile must not emit removed flags");
+        }
+        CHECK(has_spec_draft_n_max, "launch profile spec_mode=mtp must emit --spec-draft-n-max");
     }
 }
 

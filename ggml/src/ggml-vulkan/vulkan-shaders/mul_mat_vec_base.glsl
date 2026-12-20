@@ -29,10 +29,10 @@ layout (push_constant) uniform parameter
 #ifdef MUL_MAT_ID
     uint nei0;
     uint ne11;
-    uint expert_i1;       // token index (group_mode == 0) or token count (group_mode != 0)
-    uint ids_row_offset;  // group_mode == 0: row offset in data_ids; group_mode != 0: nbi1 (row stride)
+    uint expert_i1;       // group_mode 0: token index; 1/2: token count; 3: nbi1 (row stride in data_ids)
+    uint ids_row_offset;  // group_mode 0/3: base offset in data_ids; 1/2: nbi1 (row stride)
     uint glu_limit_bits;  // MMID_GLU: float bits of the swiglu limit
-    uint group_mode;      // 0: one token per dispatch (expert_i1), 1: group exclusive, 2: group shared
+    uint group_mode;      // 0: one token per dispatch, 1: group exclusive, 2: group shared, 3: batched multi-token
 #else
     uint base_work_group_y;
     uint ne02;
@@ -94,6 +94,18 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
         slot = gl_WorkGroupID.y;
         tok = p.expert_i1;
         const int eid_i = data_ids[p.ids_row_offset + slot];
+        if (eid_i < 0) {
+            expert_skip = true;
+            mmid_skip = true;
+            mmid_zero = true;
+            expert_id = 0u;
+        } else {
+            expert_id = uint(eid_i);
+        }
+    } else if (p.group_mode == 3) {
+        tok = gl_WorkGroupID.y / p.nei0;
+        slot = gl_WorkGroupID.y % p.nei0;
+        const int eid_i = data_ids[p.ids_row_offset + tok * p.expert_i1 + slot];
         if (eid_i < 0) {
             expert_skip = true;
             mmid_skip = true;
