@@ -683,7 +683,10 @@ void mul_mat_tgemm_pq4_1_f16_mma(
         const int ntokens,
         const int64_t act_stride,
         const int64_t dst_stride) {
-
+#if !defined(TURING_MMA_AVAILABLE)
+    (void) vx; (void) vy_f16; (void) dst; (void) ncols; (void) nrows;
+    (void) ntokens; (void) act_stride; (void) dst_stride;
+#else
     const int n_blocks_k = ncols / PQ4_1_BLK;
 
     const int block_m = blockIdx.x * MMA1_TILE_M;
@@ -802,6 +805,7 @@ void mul_mat_tgemm_pq4_1_f16_mma(
             }
         }
     }
+#endif
 }
 
 // ============================================================================
@@ -841,7 +845,10 @@ void mul_mat_tgemm_pq4_1_f16_mma_narrow(
         const int ntokens,
         const int64_t act_stride,
         const int64_t dst_stride) {
-
+#if !defined(TURING_MMA_AVAILABLE)
+    (void) vx; (void) vy_f16; (void) dst; (void) ncols; (void) nrows;
+    (void) ntokens; (void) act_stride; (void) dst_stride;
+#else
     const int n_blocks_k = ncols / PQ4_1_BLK;
 
     const int block_m = blockIdx.x * MMA2_TILE_M;
@@ -954,6 +961,7 @@ void mul_mat_tgemm_pq4_1_f16_mma_narrow(
             dst[out_tok * dst_stride + out_row] = D.x[l];
         }
     }
+#endif
 }
 
 // ============================================================================
