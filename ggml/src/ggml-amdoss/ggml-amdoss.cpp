@@ -5773,6 +5773,16 @@ static bool ranges_overlap(const amdoss_va_range & a, const amdoss_va_range & b)
     return a.lo < b.hi && b.lo < a.hi;
 }
 
+static void record_dirty_range_locked(amdoss_device_state * state, const amdoss_va_range & r) {
+    state->dirty_ranges.push_back(r);
+    for (int s = 0; s < 4; ++s) {
+        if (state->moe_plan[s].ids_va &&
+            r.lo <= state->moe_plan[s].ids_va && state->moe_plan[s].ids_va < r.hi) {
+            state->moe_plan[s].ids_va = 0;
+        }
+    }
+}
+
 static bool check_hazard_ranges(const amdoss_device_state * state,
                                 const amdoss_va_range * dsts, int n_dsts,
                                 const amdoss_va_range * srcs, int n_srcs) {
@@ -6120,7 +6130,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_ARGSORT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 21;
@@ -6366,7 +6376,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_ROPE] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 51;
@@ -6461,7 +6471,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_CONCAT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 7;
@@ -6870,7 +6880,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                 state->prof_op_barriers[GGML_OP_FLUTE_LUT_MUL_MAT_ID] += (state->prof_barriers - bb);
                                             }
                                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                                             i = fb1.next_i;
@@ -7070,7 +7080,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                 state->prof_op_barriers[GGML_OP_FLUTE_LUT_MUL_MAT_ID] += (state->prof_barriers - bb);
                                             }
                                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                                             i = k0 + 6;
@@ -7217,7 +7227,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         state->prof_op_barriers[GGML_OP_FLUTE_LUT_MUL_MAT_ID] += (state->prof_barriers - bb);
                                     }
                                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                    for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                                    for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                                     for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                                     i = out_idx;
@@ -7321,7 +7331,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                        for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                         for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 3;
@@ -7422,7 +7432,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                        for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                         for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 2;
@@ -7536,7 +7546,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                            for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                             for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += try4 ? 3 : 1;
@@ -7646,7 +7656,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                        for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                         for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 6;
@@ -7740,7 +7750,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 2;
@@ -7820,7 +7830,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 3;
@@ -7895,7 +7905,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -7981,7 +7991,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_KDA_STEP] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i = k_cpy;
@@ -8076,7 +8086,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         state->prof_op_barriers[GGML_OP_KDA_STEP] += (state->prof_barriers - bb);
                                     }
                                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                    for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                                    for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                                     i = k_cpy2;
@@ -8132,7 +8142,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         state->prof_op_barriers[GGML_OP_ROPE] += (state->prof_barriers - bb);
                     }
                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                    for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                    for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                     i += 2;
@@ -8227,7 +8237,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 2;
@@ -8328,7 +8338,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_MUL_MAT_ID] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 2;
@@ -8413,7 +8423,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 2;
@@ -8513,7 +8523,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL_MAT] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 4;
@@ -8570,7 +8580,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_SCALE] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -8647,7 +8657,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_UNARY] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 2;
@@ -8734,7 +8744,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_KDA_CONV] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i = k_cpy;
@@ -8835,7 +8845,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_ARGSORT] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i = end_idx;
@@ -8958,7 +8968,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                                     }
                                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                    for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                                    for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                                     i = k_mul;
@@ -9043,7 +9053,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 6;
@@ -9117,7 +9127,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_DSV4_MOE_WSUM] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 3;
@@ -9295,7 +9305,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         state->prof_op_barriers[GGML_OP_RMS_NORM] += (state->prof_barriers - bb);
                                     }
                                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                    for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                                    for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                                     i = k_mul;
@@ -9392,7 +9402,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 3;
@@ -9473,7 +9483,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 2;
@@ -9553,7 +9563,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -9640,7 +9650,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_MUL_MAT_ID] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                        for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -9709,13 +9719,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         state->prof_op_barriers[node->op] += (state->prof_barriers - bb);
                     }
                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                    if (have_d) state->dirty_ranges.push_back(dst_r);
+                    if (have_d) record_dirty_range_locked(state, dst_r);
                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                     if (state->svdq_z_bo) {
                         int32_t op_p[3] = { 0, 0, 0 };
                         std::memcpy(op_p, node->op_params, sizeof(op_p));
                         if (op_p[2] > 0) {
-                            state->dirty_ranges.push_back({
+                            record_dirty_range_locked(state, {
                                 amdoss_gpu_buffer_address(state->svdq_z_bo),
                                 amdoss_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
                             });
@@ -9776,7 +9786,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         state->prof_op_barriers[node->op] += (state->prof_barriers - bb);
                     }
                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                    if (have_d) state->dirty_ranges.push_back(dst_r);
+                    if (have_d) record_dirty_range_locked(state, dst_r);
                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                     i += 2;
@@ -9861,7 +9871,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_SUPER_EXPERT_ROUTE] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 4;
@@ -9955,7 +9965,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 4;
@@ -10190,7 +10200,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     state->prof_op_barriers[node->op] += (state->prof_barriers - bb);
                                 }
                                 if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                                for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                                 for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                 if (sync_op && state->pending_async) ensure_idle_locked(state);
                                 i = p_se + 6;
@@ -10461,7 +10471,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         state->prof_op_barriers[GGML_OP_MUL_MAT_ID] += (state->prof_barriers - bb);
                                     }
                                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                    for (int di = 0; di < nd; ++di) state->dirty_ranges.push_back(dsts[di]);
+                                    for (int di = 0; di < nd; ++di) record_dirty_range_locked(state, dsts[di]);
                                     for (int si = 0; si < ns; ++si) state->read_ranges.push_back(srcs[si]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                                     i = glu_idx;
@@ -10760,7 +10770,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_MUL_MAT_ID] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i = out_idx;
@@ -11010,7 +11020,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     state->prof_op_barriers[GGML_OP_SUPER_EXPERT_ROUTE] += (state->prof_barriers - bb);
                                 }
                                 if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                                for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                                for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                                 for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                 if (sync_op && state->pending_async) ensure_idle_locked(state);
                                 i = k_end;
@@ -11227,7 +11237,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_SUPER_EXPERT_ROUTE] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 7;
@@ -11286,7 +11296,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         state->prof_op_barriers[node->op] += (state->prof_barriers - bb);
                     }
                     if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                    if (have_d) state->dirty_ranges.push_back(dst_r);
+                    if (have_d) record_dirty_range_locked(state, dst_r);
                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                     if (sync_op && state->pending_async) ensure_idle_locked(state);
                     i += 2;
@@ -11354,7 +11364,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_SQR] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         if (have_s) state->read_ranges.push_back(src_r);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 5;
@@ -11433,7 +11443,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(src_r[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 3;
@@ -11541,7 +11551,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 state->prof_op_barriers[GGML_OP_SSM_CONV] += (state->prof_barriers - bb);
                             }
                             if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                            for (int d = 0; d < nd; ++d) state->dirty_ranges.push_back(dsts[d]);
+                            for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             i += 7;
@@ -11605,7 +11615,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             state->prof_op_barriers[GGML_OP_ADD] += (state->prof_barriers - bb);
                         }
                         if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
-                        if (have_d) state->dirty_ranges.push_back(dst_r);
+                        if (have_d) record_dirty_range_locked(state, dst_r);
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(src_r[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
                         i += 1;
@@ -11705,13 +11715,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
             state->read_ranges.clear();
         }
         if (have_dst) {
-            state->dirty_ranges.push_back(dst_rng);
-            for (int s = 0; s < 4; ++s) {
-                if (state->moe_plan[s].ids_va &&
-                    dst_rng.lo <= state->moe_plan[s].ids_va && state->moe_plan[s].ids_va < dst_rng.hi) {
-                    state->moe_plan[s].ids_va = 0;
-                }
-            }
+            record_dirty_range_locked(state, dst_rng);
         }
         for (int s = 0; s < n_src_rngs; ++s) {
             state->read_ranges.push_back(src_rngs[s]);
@@ -11721,7 +11725,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
             int32_t op_p[3] = { 0, 0, 0 };
             std::memcpy(op_p, node->op_params, sizeof(op_p));
             if (op_p[2] > 0) {
-                state->dirty_ranges.push_back({
+                record_dirty_range_locked(state, {
                     amdoss_gpu_buffer_address(state->svdq_z_bo),
                     amdoss_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
                 });
