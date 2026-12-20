@@ -3643,7 +3643,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
         metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
-        if (!metadata[i].allows_quantization && ggml_n_dims(tensor) >= 2 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT) { metadata[i].allows_quantization = true; }
+        if (!metadata[i].allows_quantization && !params->only_copy && ggml_n_dims(tensor) >= 2 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT) { metadata[i].allows_quantization = true; }
 
         if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
         else { metadata[i].target_type = tensor->type; }

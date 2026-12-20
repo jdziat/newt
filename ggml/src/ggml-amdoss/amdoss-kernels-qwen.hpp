@@ -181,8 +181,8 @@ struct alignas(8) ka_hc_combine_rms_norm_t {
     float    eps;         // 60
     uint32_t w_nb1;       // 64: stream stride bytes for w_norm (8192 or 0)
     uint32_t pad0;        // 68
-    uint32_t pad1;        // 72
-    uint32_t pad2;        // 76
+    uint32_t q8_va_lo;    // 72: optional q8 output VA low 32 bits (bit 0 = pq128, 0 = skip)
+    uint32_t q8_va_hi;    // 76: optional q8 output VA high 32 bits
 };
 static_assert(sizeof(ka_hc_combine_rms_norm_t) == 80, "ka_hc_combine_rms_norm_t size");
 
@@ -248,8 +248,8 @@ struct alignas(8) ka_moe_wsum_shexp_hc_rms_t {
     float    s2;          // 0x6c
     float    eps;         // 0x70
     uint32_t w_nb1_norm;  // 0x74
-    uint32_t pad0;        // 0x78
-    uint32_t pad1;        // 0x7c
+    uint32_t q8_va_lo;    // 0x78: optional q8 output VA low 32 bits (bit 0 = pq128, 0 = skip)
+    uint32_t q8_va_hi;    // 0x7c: optional q8 output VA high 32 bits
 };
 static_assert(sizeof(ka_moe_wsum_shexp_hc_rms_t) == 128, "ka_moe_wsum_shexp_hc_rms_t size");
 
@@ -264,8 +264,8 @@ struct alignas(8) ka_rms_norm_mul_sig_d128_t {
     uint32_t dst_nb1;     // 0x2c
     float    eps;         // 0x30
     uint32_t pad0;        // 0x34
-    uint32_t pad1;        // 0x38
-    uint32_t pad2;        // 0x3c
+    uint32_t q8_va_lo;    // 0x38: optional q8 output VA low 32 bits (bit 0 = pq128, 0 = skip)
+    uint32_t q8_va_hi;    // 0x3c: optional q8 output VA high 32 bits
 };
 static_assert(sizeof(ka_rms_norm_mul_sig_d128_t) == 64, "ka_rms_norm_mul_sig_d128_t size");
 
@@ -1754,12 +1754,12 @@ inline void append_qwen_kernels(std::string & s) {
 )ASM";
     }
 
-    // kda_step_reg128_f16s: register-resident F32 GDN/KDA kernel for S_v=S_k=128,
-    //   scalar_g (flags & 4), !gated, and (T==1 || last_state_only).
-    //   grid = { 8, H, B }, wg = { 32, 1, 1 } (1 wave32, zero s_barrier), lds = 1024
-    //   Each lane holds 64 state floats in v[32..95] across all T tokens (zero DRAM
-    //   state traffic inside the t-loop). Two half-waves share 16 rows (half=0: c=0..63,
-    //   half=1: c=64..127) and reduce via a single ds_swizzle_b32 XOR-16.
+    // kda_step_reg128_f16s: register-resident F16-state GDN/KDA kernel for S_v=S_k=128,
+    //   scalar_g (flags & 4), !gated (supports both last_state_only and all-states
+    //   via s_out_va and optional s_final_va; F16 state = 32768 bytes/head).
+    //   grid = { 4, H, B }, wg = { 128, 1, 1 } (4 wave32s), lds = 1536
+    //   Each lane holds 32 state floats in v[32..63] (32 contiguous rows x 32 cols/wave)
+    //   across all T tokens (zero DRAM state traffic inside the t-loop).
     // =========================================================================
     {
         s += R"ASM(
@@ -4291,7 +4291,7 @@ inline void append_qwen_kernels(std::string & s) {
   s_cmp_eq_u32 s19, 1
   s_cbranch_scc0 .Ltm_fin_orig
 
-  ; Fast late softmax(top_k) for norm_w == true (top_k <= 16): mathematically identical to softmax(256)+norm!
+  ; Fast late softmax(top_k) for norm_w == true (top_k <= 16): equivalent to softmax(256)+norm when sum clamp does not bind.
   v_mov_b32_e32 v11, 0
   v_cmp_gt_u32_e32 vcc_lo, s11, v0
   s_and_saveexec_b32 s26, vcc_lo

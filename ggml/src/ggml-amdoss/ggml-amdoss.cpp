@@ -8432,8 +8432,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 : alloc_q8_1_slot_locked(state, vad, 4096u, 1u, 16384u, rn_q8_va, rn_q8_bo, rn_q8_st, rn_q8_slot);
                             if (ok_q) {
                                 const uint64_t enc_va = rn_q8_pq ? (rn_q8_va | 1ULL) : rn_q8_va;
-                                ka.pad1 = static_cast<uint32_t>(enc_va & 0xffffffffULL);
-                                ka.pad2 = static_cast<uint32_t>(enc_va >> 32);
+                                ka.q8_va_lo = static_cast<uint32_t>(enc_va & 0xffffffffULL);
+                                ka.q8_va_hi = static_cast<uint32_t>(enc_va >> 32);
                             }
                         }
                         amdoss_gpu_buffer * bufs[5] = { box, bow, boz, bod, rn_q8_bo };
@@ -9693,8 +9693,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             : alloc_q8_1_slot_locked(state, vaxd, flat_k, 1u, flat_k * 4u, hc_q8_va, hc_q8_bo, hc_q8_st, hc_q8_slot);
                                         if (ok_q) {
                                             const uint64_t enc_va = hc_q8_pq ? (hc_q8_va | 1ULL) : hc_q8_va;
-                                            ka.pad1 = static_cast<uint32_t>(enc_va & 0xffffffffULL);
-                                            ka.pad2 = static_cast<uint32_t>(enc_va >> 32);
+                                            ka.q8_va_lo = static_cast<uint32_t>(enc_va & 0xffffffffULL);
+                                            ka.q8_va_hi = static_cast<uint32_t>(enc_va >> 32);
                                         }
                                     }
                                     amdoss_gpu_buffer * bufs[7] = { bor, boy, boi, bow, bord, boxd, hc_q8_bo };
@@ -10060,8 +10060,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             : alloc_q8_1_slot_locked(state, vaxd, flat_k, 1u, flat_k * 4u, ms_q8_va, ms_q8_bo, ms_q8_st, ms_q8_slot);
                                         if (ok_q) {
                                             const uint64_t enc_va = ms_q8_pq ? (ms_q8_va | 1ULL) : ms_q8_va;
-                                            ka.pad0 = static_cast<uint32_t>(enc_va & 0xffffffffULL);
-                                            ka.pad1 = static_cast<uint32_t>(enc_va >> 32);
+                                            ka.q8_va_lo = static_cast<uint32_t>(enc_va & 0xffffffffULL);
+                                            ka.q8_va_hi = static_cast<uint32_t>(enc_va >> 32);
                                         }
                                     }
                                     const bool can_split_par = !par_hc && hc > 1 && nt == 1 &&
@@ -10110,8 +10110,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             hka.s2        = ka.s2;
                                             hka.eps       = ka.eps;
                                             hka.w_nb1     = ka.w_nb1_norm;
-                                            hka.pad1      = ka.pad0;
-                                            hka.pad2      = ka.pad1;
+                                            hka.q8_va_lo  = ka.q8_va_lo;
+                                            hka.q8_va_hi  = ka.q8_va_hi;
                                             amdoss_gpu_buffer * hbufs[7] = { bor, state->moe_y_scratch_bo, boi, bow, bord, boxd, ms_q8_bo };
                                             rc = launch_async_locked(state, state->kernels.hc_combine_rms_norm_f32,
                                                                      256u, static_cast<uint32_t>(hc), 1u,

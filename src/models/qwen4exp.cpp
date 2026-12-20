@@ -812,9 +812,10 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
                 head_v_dim * es, head_v_dim * num_v_heads * es, 0);
         if (n_seq_tokens > 1) {
             // Bulk copy all T-1 snapshots in one contiguous copy instead of T-1 separate copies.
+            const size_t es_state = ggml_element_size(ssm_states_all);
             ggml_tensor * snaps = ggml_view_1d(ctx0, packed, (n_seq_tokens - 1) * state_elems, out_elems * es);
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, snaps,
-                ggml_view_1d(ctx0, ssm_states_all, (n_seq_tokens - 1) * state_elems, (size_t) srow0 * state_elems * es)));
+                ggml_view_1d(ctx0, ssm_states_all, (n_seq_tokens - 1) * state_elems, (size_t) srow0 * state_elems * es_state)));
         }
         ggml_tensor * st_final = ggml_view_1d(ctx0, packed, state_elems,
                 (size_t) (out_elems + (n_seq_tokens - 1) * state_elems) * es);
@@ -1093,6 +1094,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph_newt::build_
     v = ggml_cont_4d(ctx0, ggml_permute(ctx0, v, 0, 2, 1, 3), S_v, n_tokens, H_v, n_seqs);
     g = ggml_cont_4d(ctx0, ggml_permute(ctx0, g, 2, 0, 3, 1), n_tokens, 1, H_k, n_seqs);
     beta  = ggml_cont(ctx0, ggml_permute(ctx0, beta, 2, 0, 1, 3));
+    if (state->type != GGML_TYPE_F32) {
+        state = ggml_cast(ctx0, state, GGML_TYPE_F32);
+    }
     state = ggml_reshape_4d(ctx0, state, S_v, S_v, H_v, n_seqs);
 
     const int64_t chunk_size = CHUNK_SIZE;
@@ -1215,6 +1219,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph_newt::build_
     k = q4x_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
     beta = ggml_sigmoid(ctx0, beta);
 
+    if (state->type != GGML_TYPE_F32) {
+        state = ggml_cast(ctx0, state, GGML_TYPE_F32);
+    }
     state = ggml_reshape_4d(ctx0, state, S_v, S_v, H_v, n_seqs);
     ggml_tensor * g_t    = ggml_exp(ctx0, ggml_reshape_4d(ctx0, ggml_transpose(ctx0, g), 1, 1, H_v, n_seqs));
     ggml_tensor * beta_t = ggml_reshape_4d(ctx0, ggml_transpose(ctx0, beta), 1, 1, H_v, n_seqs);
