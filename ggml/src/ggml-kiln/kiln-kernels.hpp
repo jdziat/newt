@@ -71,6 +71,22 @@ struct alignas(8) ka_scale_t {
 };
 static_assert(sizeof(ka_scale_t) == 32, "ka_scale_t size");
 
+struct alignas(8) ka_scale_strided_t {
+    uint64_t src_va;    // 0
+    uint64_t dst_va;    // 8
+    uint32_t ne0;       // 16
+    uint32_t nb00;      // 20
+    uint32_t nb01;      // 24
+    uint32_t nb0;       // 28
+    uint32_t nb1;       // 32
+    uint32_t nb02;      // 36
+    uint32_t nb2;       // 40
+    float    scale;     // 44
+    float    bias;      // 48
+    uint32_t pad[3];    // 52..63
+};
+static_assert(sizeof(ka_scale_strided_t) == 64, "ka_scale_strided_t size");
+
 struct alignas(8) ka_add_mul_sig_t {
     uint64_t a_va;      // 0:  shexp [ne0, ne1]
     uint64_t b_va;      // 8:  sgate_in [1 or ne0, ne1]
@@ -163,8 +179,9 @@ struct alignas(8) ka_soft_max_t {
     uint32_t nb_mask2;  // 52 (0 when mask broadcasts dim 2)
     uint32_t nb2;       // 56
     uint32_t pad;       // 60
+    uint64_t sinks_va;  // 64 (0 when no sinks; otherwise F32[ne2])
 };
-static_assert(sizeof(ka_soft_max_t) == 64, "ka_soft_max_t size");
+static_assert(sizeof(ka_soft_max_t) == 72, "ka_soft_max_t size");
 
 struct alignas(8) ka_cpy_2d_t {
     uint64_t src_va;    // 0
@@ -1318,6 +1335,63 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
 .Lscale_done:
   s_endpgm
 .end_kernel
+
+.kernel scale_strided_f32
+  .workgroup_id x y z
+  .vgprs 14
+  .sgprs 28
+  .kernarg_size 64
+  .max_workgroup_size 64
+  .arg by_value 0 64
+
+  s_mov_b32   s20, s4                     ; save wg_z (i2)
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; src, dst
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; ne0, nb00, nb01, nb0
+  s_load_b128 s[12:15], s[0:1], 0x20      ; nb1, nb02, nb2, scale
+  s_load_b32  s22,      s[0:1], 0x30      ; bias
+  v_lshl_add_u32 v1, s2, 6, v0            ; col
+  s_waitcnt lgkmcnt(0)
+
+  v_cmp_gt_u32_e32 vcc_lo, s8, v1
+  s_and_saveexec_b32 s21, vcc_lo
+  s_cbranch_execz .Lss_done
+
+  ; Advance src by wg_z * nb02 + wg_y * nb01 and dst by wg_z * nb2 + wg_y * nb1
+  s_mul_i32    s16, s20, s13
+  s_mul_hi_u32 s17, s20, s13
+  s_add_u32    s4,  s4, s16
+  s_addc_u32   s5,  s5, s17
+  s_mul_i32    s16, s3, s10
+  s_mul_hi_u32 s17, s3, s10
+  s_add_u32    s4,  s4, s16
+  s_addc_u32   s5,  s5, s17
+  s_mul_i32    s16, s20, s14
+  s_mul_hi_u32 s17, s20, s14
+  s_add_u32    s6,  s6, s16
+  s_addc_u32   s7,  s7, s17
+  s_mul_i32    s16, s3, s12
+  s_mul_hi_u32 s17, s3, s12
+  s_add_u32    s6,  s6, s16
+  s_addc_u32   s7,  s7, s17
+
+  v_mul_lo_u32 v2, v1, s9                 ; col * nb00
+  v_mul_hi_u32 v12, v1, s9
+  v_add_co_u32 v3, vcc_lo, s4, v2
+  v_add_co_ci_u32_e32 v4, vcc_lo, s5, v12, vcc_lo
+  global_load_b32 v5, v[3:4], off
+  s_waitcnt vmcnt(0)
+
+  v_mov_b32_e32  v6, s22                  ; bias
+  v_fmac_f32_e32 v6, s15, v5              ; bias + scale * x
+
+  v_mul_lo_u32 v2, v1, s11                ; col * nb0
+  v_mul_hi_u32 v12, v1, s11
+  v_add_co_u32 v3, vcc_lo, s6, v2
+  v_add_co_ci_u32_e32 v4, vcc_lo, s7, v12, vcc_lo
+  global_store_b32 v[3:4], v6, off
+.Lss_done:
+  s_endpgm
+.end_kernel
 )ASM";
 
     // =========================================================================
@@ -1401,6 +1475,8 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_cbranch_scc1 .Lun_step
   s_cmp_eq_u32 s9, 15
   s_cbranch_scc1 .Lun_expm1
+  s_cmp_eq_u32 s9, 16
+  s_cbranch_scc1 .Lun_log
   ; 12: GELU_ERF = 0.5 * x * (1 + erf(x / sqrt(2))) using Abramowitz & Stegun 7.1.26 (|err| < 1.5e-7)
   ; a = |x| * 0.70710678f (0x3f3504f3); t = 1 / (1 + 0.3275911 * a)
   v_and_b32_e32 v6, 0x7fffffff, v5        ; |x|
@@ -1502,6 +1578,11 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
 .Lun_exp:
   v_mul_f32_e32 v5, 0x3fb8aa3b, v5        ; x * log2(e)
   v_exp_f32_e32 v5, v5
+  s_branch .Lun_store
+
+.Lun_log:
+  v_log_f32_e32 v5, v5                    ; log2(x)
+  v_mul_f32_e32 v5, 0x3f317218, v5        ; * ln(2)
   s_branch .Lun_store
 
 .Lun_silu:
@@ -2286,11 +2367,11 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
 .kernel soft_max_f32
   .workgroup_id x y
   .vgprs 16
-  .sgprs 28
+  .sgprs 32
   .lds 16
-  .kernarg_size 64
+  .kernarg_size 72
   .max_workgroup_size 64
-  .arg by_value 0 64
+  .arg by_value 0 72
 
   s_load_b128 s[4:7],   s[0:1], 0x0       ; src, mask
   s_load_b64  s[8:9],   s[0:1], 0x10      ; dst
@@ -2298,7 +2379,19 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_load_b64  s[12:13], s[0:1], 0x20      ; nb_mask1, nb1
   s_load_b64  s[14:15], s[0:1], 0x28      ; scale, mask_type
   s_load_b128 s[20:23], s[0:1], 0x30      ; nb02, nb_mask2, nb2, pad
+  s_load_b64  s[24:25], s[0:1], 0x40      ; sinks_va
   s_waitcnt lgkmcnt(0)
+
+  ; Optional per-head attention sink: sink_val = *(float*)(sinks_va + wg_y * 4)
+  s_mov_b32    s27, 0                     ; has_sinks = 0
+  s_or_b32     s26, s24, s25
+  s_cmp_eq_u32 s26, 0
+  s_cbranch_scc1 .Lsm_no_sink_ld
+  s_mov_b32    s27, 1
+  s_lshl_b32   s16, s3, 2
+  s_load_b32   s26, s[24:25], s16
+  s_waitcnt lgkmcnt(0)
+.Lsm_no_sink_ld:
 
   ; src += s3*nb02 + s2*nb01
   s_mul_i32    s16, s3, s20
@@ -2403,6 +2496,10 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   ds_load_b64   v[7:8], v12
   s_waitcnt lgkmcnt(0)
   v_max_f32_e32 v9, v7, v8                ; row_max
+  s_cmp_eq_u32  s27, 0
+  s_cbranch_scc1 .Lsm_no_sink_max
+  v_max_f32_e32 v9, s26, v9               ; row_max = max(row_max, sink_val)
+.Lsm_no_sink_max:
 
   ; Pass 2: exp(val - row_max), write to dst, accumulate row_sum
   v_mov_b32_e32 v1, 0                     ; local_sum = 0.0f
@@ -2482,6 +2579,16 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   ds_load_b64   v[7:8], v12
   s_waitcnt lgkmcnt(0)
   v_add_f32_e32 v1, v7, v8                ; total row_sum
+  s_cmp_eq_u32  s27, 0
+  s_cbranch_scc1 .Lsm_no_sink_sum
+  v_mov_b32_e32 v8, s26
+  v_cmp_ne_u32_e32 vcc_lo, 0xff800000, v8
+  v_sub_f32_e32 v8, v8, v9
+  v_mul_f32_e32 v8, 0x3fb8aa3b, v8
+  v_exp_f32_e32 v8, v8
+  v_cndmask_b32_e32 v8, 0, v8, vcc_lo
+  v_add_f32_e32 v1, v1, v8                ; total row_sum += exp(sink_val - row_max)
+.Lsm_no_sink_sum:
   v_cmp_lt_f32_e32 vcc_lo, 0, v1
   v_rcp_f32_e32 v8, v1
   v_cndmask_b32_e32 v9, 0, v8, vcc_lo     ; inv_sum
