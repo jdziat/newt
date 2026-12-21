@@ -51,6 +51,14 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q8_0:      name = LLAMA_FTYPE_PREFIX "Q8_0"; break;
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: name = LLAMA_FTYPE_PREFIX "MXFP4 MoE"; break;
         case LLAMA_FTYPE_MOSTLY_NVFP4:     name = LLAMA_FTYPE_PREFIX "NVFP4"; break;
+        case LLAMA_FTYPE_MOSTLY_NF4:       name = LLAMA_FTYPE_PREFIX "NF4"; break;
+        case LLAMA_FTYPE_MOSTLY_MXFP4:     name = LLAMA_FTYPE_PREFIX "MXFP4"; break;
+        case LLAMA_FTYPE_MOSTLY_TQ3_0:     name = LLAMA_FTYPE_PREFIX "TQ3_0"; break;
+        case LLAMA_FTYPE_MOSTLY_TQ4_0:     name = LLAMA_FTYPE_PREFIX "TQ4_0"; break;
+        case LLAMA_FTYPE_MOSTLY_PQ5_0:     name = LLAMA_FTYPE_PREFIX "PQ5_0"; break;
+        case LLAMA_FTYPE_MOSTLY_PQ3_0:     name = LLAMA_FTYPE_PREFIX "PQ3_0"; break;
+        case LLAMA_FTYPE_MOSTLY_PQ4_0:     name = LLAMA_FTYPE_PREFIX "PQ4_0"; break;
+        case LLAMA_FTYPE_MOSTLY_PQ4_1:     name = LLAMA_FTYPE_PREFIX "PQ4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_K:      name = LLAMA_FTYPE_PREFIX "Q2_K - Medium"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_K_S:    name = LLAMA_FTYPE_PREFIX "Q2_K - Small"; break;
         case LLAMA_FTYPE_MOSTLY_Q3_K_S:    name = LLAMA_FTYPE_PREFIX "Q3_K - Small"; break;
@@ -894,6 +902,14 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_NF4:     ftype = LLAMA_FTYPE_MOSTLY_NF4;     break;
+            case GGML_TYPE_MXFP4:   ftype = LLAMA_FTYPE_MOSTLY_MXFP4;   break;
+            case GGML_TYPE_TQ3_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ3_0;   break;
+            case GGML_TYPE_TQ4_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ4_0;   break;
+            case GGML_TYPE_PQ5_0:   ftype = LLAMA_FTYPE_MOSTLY_PQ5_0;   break;
+            case GGML_TYPE_PQ3_0:   ftype = LLAMA_FTYPE_MOSTLY_PQ3_0;   break;
+            case GGML_TYPE_PQ4_0:   ftype = LLAMA_FTYPE_MOSTLY_PQ4_0;   break;
+            case GGML_TYPE_PQ4_1:   ftype = LLAMA_FTYPE_MOSTLY_PQ4_1;   break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));

@@ -227,6 +227,8 @@ hardware_info detect_hardware(bool init_backend) {
 
     const size_t n_dev = ggml_backend_dev_count();
     std::vector<std::string> gpu_labels;
+    std::vector<std::string> seen_gpu_ids;
+    ggml_backend_reg_t first_igpu_reg = nullptr;
     bool saw_igpu = false;
     bool saw_discrete_gpu = false;
 
@@ -237,6 +239,25 @@ hardware_info detect_hardware(bool init_backend) {
         }
         ggml_backend_dev_props props{};
         ggml_backend_dev_get_props(dev, &props);
+
+        // Match src/llama.cpp device deduplication: skip multi-backend aliases
+        // (e.g. ROCm0 + Vulkan0 pointing at the same physical PCI device_id)
+        // so VRAM is not double-counted.
+        if (props.type == GGML_BACKEND_DEVICE_TYPE_GPU && props.device_id && props.device_id[0] != '\0') {
+            const std::string dev_id(props.device_id);
+            if (std::find(seen_gpu_ids.begin(), seen_gpu_ids.end(), dev_id) != seen_gpu_ids.end()) {
+                continue;
+            }
+            seen_gpu_ids.push_back(dev_id);
+        } else if (props.type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            if (first_igpu_reg != nullptr && reg != first_igpu_reg) {
+                continue;
+            }
+            if (first_igpu_reg == nullptr) {
+                first_igpu_reg = reg;
+            }
+        }
 
         hardware_device d;
         d.name = props.name ? props.name : "unknown";

@@ -635,7 +635,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     // PQ4_1 uses custom kernel (FWHT rotation in custom dispatch).
-    if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+    if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1) {
         ggml_cuda_mul_mat_pq4_1(ctx, src0, src1, nullptr, dst);
         return false;
     }
@@ -924,7 +925,8 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return true;
     }
 
-    if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src1->ne[1] == 1) {
+    if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] == 1 && src1->ne[2] == 1 && dst->ne[2] == 1) {
         return false;
     }
 
@@ -979,7 +981,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     // PQ4_1 single-token MoE: fused kernel with ids (graph-compatible).
-    if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src1->ne[1] == 1) {
+    if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] == 1 && src1->ne[2] == 1 && ids->ne[1] == 1 && dst->ne[2] == 1) {
         ggml_cuda_mul_mat_pq4_1(ctx, src0, src1, ids, dst);
         return false;
     }
