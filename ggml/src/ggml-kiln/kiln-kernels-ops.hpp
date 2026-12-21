@@ -41,7 +41,7 @@ struct alignas(8) ka_rope_t {
     uint32_t sec1;             // 96: sections[1]
     uint32_t sec2;             // 100: sections[2]
     uint32_t sec3;             // 104: sections[3]
-    uint32_t pad0;             // 108
+    uint32_t pad0;             // 108: bit 0 = is_back (ROPE_BACK), bits [31:1] = n_offs (even)
     uint64_t row_ids_va;       // 112: optional I32/I64 row_ids for fused ROPE+SET_ROWS (0 = normal)
     uint32_t row_ids_nb0;      // 120: stride of row_ids (4 for I32, 8 for I64)
     uint32_t dst_type;         // 124: 0=F32, 1=F16, 2=BF16 (used with fused SET_ROWS)
@@ -199,6 +199,15 @@ struct alignas(8) ka_fill_t {
 };
 static_assert(sizeof(ka_fill_t) == 16, "ka_fill_t size");
 
+struct alignas(8) ka_arange_t {
+    uint64_t dst_va;   // 0
+    uint32_t n;        // 8
+    float    start;    // 12
+    float    step;     // 16
+    uint32_t pad0;     // 20
+};
+static_assert(sizeof(ka_arange_t) == 24, "ka_arange_t size");
+
 struct alignas(8) ka_cumsum_t {
     uint64_t src_va;    // 0
     uint64_t dst_va;    // 8
@@ -273,7 +282,7 @@ inline void append_extra_op_kernels(std::string & s) {
 .kernel rope_f32
   .workgroup_id x y z
   .vgprs 20
-  .sgprs 56
+  .sgprs 60
   .kernarg_size 128
   .max_workgroup_size 64
   .arg by_value 0 128
@@ -348,8 +357,10 @@ inline void append_extra_op_kernels(std::string & s) {
   s_add_u32    s45, s31, s36
   s_add_u32    s45, s45, s37
   s_add_u32    s45, s45, s38
-  ; sector = pair % sect_dims -> v15 (small loop since pair < 1024)
-  v_mov_b32_e32 v15, v1
+  ; sector = (pair - (n_offs >> 1)) % sect_dims -> v15 (clamped at 0 for pass-through lanes)
+  s_lshr_b32          s56, s39, 2         ; pair_offs = n_offs >> 1
+  v_max_u32_e32       v15, s56, v1
+  v_subrev_nc_u32_e32 v15, s56, v15
 .Lrope_smod:
   v_cmp_le_u32_e32 vcc_lo, s45, v15
   s_and_saveexec_b32 s46, vcc_lo
@@ -422,10 +433,19 @@ inline void append_extra_op_kernels(std::string & s) {
   v_cndmask_b32_e32 v3, v3, v16, vcc_lo
 
 .Lrope_pos_ready:
-  ; Split pass-through (i0 >= n_dims) vs rotated (i0 < n_dims)
-  v_cmp_gt_u32_e32 vcc_lo, s17, v2        ; i0 < n_dims
+  ; Split pass-through (i0 < n_offs || i0 >= n_offs + n_dims) vs rotated (n_offs <= i0 < n_offs + n_dims)
+  s_lshr_b32       s56, s39, 1            ; n_offs
+  s_add_u32        s57, s56, s17          ; n_offs + n_dims
+  v_cmp_le_u32_e32 vcc_lo, s56, v2        ; i0 >= n_offs
+  s_mov_b32        s32, vcc_lo
+  v_cmp_gt_u32_e32 vcc_lo, s57, v2        ; i0 < n_offs + n_dims
+  s_and_b32        vcc_lo, s32, vcc_lo
   s_and_saveexec_b32 s34, vcc_lo
   s_cbranch_execz .Lrope_pass
+
+  ; Shift pair index relative to n_offs: pair_rel = pair - (n_offs >> 1)
+  s_lshr_b32        s32, s56, 1
+  v_subrev_nc_u32_e32 v1, s32, v1         ; v1 = pair_rel (0 .. n_dims/2 - 1)
 
   ; Compute theta_extrap = (float)pos_val * exp2(pair * log2_theta_scale) / freq_factor
   v_cvt_f32_i32_e32 v3, v3                ; (float)pos_val
@@ -466,19 +486,25 @@ inline void append_extra_op_kernels(std::string & s) {
   v_sin_f32_e32     v8, v6                ; sin(theta)
   v_mul_f32_e32     v7, s27, v7           ; cos_theta = cos * mscale
   v_mul_f32_e32     v8, s27, v8           ; sin_theta = sin * mscale
+  s_and_b32         s32, s39, 1           ; bit 0 != 0 => ROPE_BACK (negate sin)
+  s_cmp_eq_u32      s32, 0
+  s_cbranch_scc1    .Lrope_fwd_sin
+  v_xor_b32_e32     v8, 0x80000000, v8
+.Lrope_fwd_sin:
 
-  ; Index pair offsets according to mode:
-  ;   mode == 0 (NORM): off0 = (pair*2)*4, off1 = (pair*2 + 1)*4
-  ;   mode == 2 (NEOX): off0 = pair*4,     off1 = (pair + n_dims/2)*4
+  ; Index pair offsets according to mode (shifted by n_offs):
+  ;   mode == 0 (NORM): off0 = i0 * 4,                  off1 = (i0 + 1) * 4
+  ;   mode == 2 (NEOX): off0 = (n_offs + pair_rel) * 4, off1 = off0 + (n_dims/2) * 4
   s_cmp_eq_u32 s22, 0
   s_cbranch_scc1 .Lrope_norm
   ; NEOX
-  v_lshlrev_b32_e32 v9, 2, v1             ; off0 = pair * 4
+  v_add_nc_u32_e32  v9, s56, v1           ; n_offs + pair_rel
+  v_lshlrev_b32_e32 v9, 2, v9             ; off0 = (n_offs + pair_rel) * 4
   s_lshl_b32        s35, s17, 1           ; (n_dims / 2) * 4 = n_dims * 2
   v_add_nc_u32_e32  v10, s35, v9          ; off1 = off0 + (n_dims/2)*4
   s_branch .Lrope_apply
 .Lrope_norm:
-  v_lshlrev_b32_e32 v9, 2, v2             ; off0 = (pair*2)*4
+  v_lshlrev_b32_e32 v9, 2, v2             ; off0 = i0 * 4
   v_add_nc_u32_e32  v10, 4, v9            ; off1 = off0 + 4
 
 .Lrope_apply:
@@ -1721,6 +1747,42 @@ inline void append_extra_op_kernels(std::string & s) {
 )ASM";
 
     // =========================================================================
+    // arange_f32: grid = { ceil(n/64), 1, 1 }, wg = { 64, 1, 1 }
+    //   dst[i] = start + step * (float)i
+    // =========================================================================
+    s += R"ASM(
+.kernel arange_f32
+  .workgroup_id x
+  .vgprs 8
+  .sgprs 16
+  .kernarg_size 24
+  .max_workgroup_size 64
+  .arg by_value 0 24
+
+  s_load_b128 s[4:7], s[0:1], 0x0         ; dst[4:5], n(6), start(7)
+  s_load_b64  s[8:9], s[0:1], 0x10        ; step(8), pad0(9)
+  v_lshl_add_u32 v1, s2, 6, v0            ; idx = wg_x*64 + v0
+  s_waitcnt lgkmcnt(0)
+
+  v_cmp_gt_u32_e32 vcc_lo, s6, v1         ; idx < n
+  s_and_saveexec_b32 s10, vcc_lo
+  s_cbranch_execz .Lar_done
+
+  v_cvt_f32_u32_e32 v4, v1                ; (float)idx
+  v_mov_b32_e32 v5, s7                    ; start
+  v_fma_f32 v4, v4, s8, v5                ; start + step * (float)idx
+  v_mov_b32_e32 v2, v1
+  v_mov_b32_e32 v3, 0
+  v_lshlrev_b64 v[2:3], 2, v[2:3]         ; byte offset = idx * 4
+  v_add_co_u32 v2, vcc_lo, s4, v2
+  v_add_co_ci_u32_e32 v3, vcc_lo, s5, v3, vcc_lo
+  global_store_b32 v[2:3], v4, off
+.Lar_done:
+  s_endpgm
+.end_kernel
+)ASM";
+
+    // =========================================================================
     // fill_f32: grid = { ceil(n/1024), 1, 1 }, wg = { 256, 1, 1 }
     //   Vectorized b128 (4 floats/thread = 1024 floats/WG) + scalar tail.
     // =========================================================================
@@ -1775,6 +1837,33 @@ inline void append_extra_op_kernels(std::string & s) {
   v_add_nc_u32_e32 v1, 1, v1
   s_branch .Lfill_tail_loop
 .Lfill_done:
+  s_endpgm
+.end_kernel
+
+.kernel fill_b16
+  .workgroup_id x
+  .vgprs 8
+  .sgprs 16
+  .kernarg_size 16
+  .max_workgroup_size 256
+  .arg by_value 0 16
+
+  s_load_b128 s[4:7], s[0:1], 0x0         ; dst, n, val_u16 (in low 16 bits of s7)
+  v_lshl_add_u32 v1, s2, 8, v0            ; idx = wg_x*256 + v0
+  s_waitcnt lgkmcnt(0)
+
+  v_cmp_gt_u32_e32 vcc_lo, s6, v1         ; idx < n
+  s_and_saveexec_b32 s8, vcc_lo
+  s_cbranch_execz .Lfill16_done
+
+  v_mov_b32_e32 v4, s7
+  v_mov_b32_e32 v3, 0
+  v_mov_b32_e32 v2, v1
+  v_lshlrev_b64 v[2:3], 1, v[2:3]
+  v_add_co_u32 v2, vcc_lo, s4, v2
+  v_add_co_ci_u32_e32 v3, vcc_lo, s5, v3, vcc_lo
+  global_store_b16 v[2:3], v4, off
+.Lfill16_done:
   s_endpgm
 .end_kernel
 )ASM";
