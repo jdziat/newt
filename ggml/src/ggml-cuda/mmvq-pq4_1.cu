@@ -61,6 +61,10 @@ static __global__ void mul_mat_vec_pq4_1_dp4a(
     if (row >= nrows) return;
 
     const int lane = threadIdx.x;
+    if (ids && expert_id < 0) {
+        if (lane == 0) dst[expert_col * stride_col_dst + row] = 0.0f;
+        return;
+    }
     const int n_blocks = ncols / PQ4_1_BLK;
     const block_pq4_1 * x_expert = (const block_pq4_1 *)((const char *)vx + expert_id * stride_expert_bytes);
     const block_pq4_1 * x_row = x_expert + (int64_t)row * n_blocks;
@@ -1030,21 +1034,14 @@ void mul_mat_tgemm_pq4_1_f16_wmma(
     // WMMA m16n16k16 produces 16×16 FP32 output tiles.  Each warp owns
     // 16 rows × 32 tokens → two 16×16 tiles per warp.
     //
-    // IMPORTANT: A/B tiles must use DATA_LAYOUT_I_MAJOR_MIRRORED on RDNA3 so
-    // each thread's fragment is 16 halfs (= 8 half2), matching halfx16_t in
-    // the __builtin_amdgcn_wmma_f32_16x16x16_f16_w32 intrinsic.  With the
-    // default I_MAJOR layout each thread would only hold 8 halfs and the
-    // reinterpret_cast in mma() reads past the end → HSA 0x1016 hardware
-    // exception (what the original kernel hit on every run — only stayed
-    // hidden because the host-side dispatcher never actually called this
-    // kernel).
+    // IMPORTANT: A/B tiles must use get_input_data_layout():
+    //   - RDNA3 (AMD_WMMA_256B_AVAILABLE): DATA_LAYOUT_I_MAJOR_MIRRORED (16 halfs/lane)
+    //   - RDNA4 (AMD_WMMA_128B_AVAILABLE): DATA_LAYOUT_I_MAJOR (8 halfs/lane)
+    // Using DATA_LAYOUT_I_MAJOR_MIRRORED unconditionally on RDNA4 hits NO_DEVICE_CODE
+    // in mma.cuh (HSA 0x1016 hardware exception).
     //
     // D (output accumulator) uses DATA_LAYOUT_J_MAJOR — per mma.cuh this is
-    // the correct layout for int/float matrix C on RDNA3.  With J_MAJOR,
-    // get_i(l) = 2*l + tid/16 and get_j(l) = tid%16, which matches the
-    // actual hardware output distribution of
-    // __builtin_amdgcn_wmma_f32_16x16x16_f16_w32.  Using I_MAJOR here silently
-    // transposes the output → garbage tokens.
+    // the correct layout for int/float matrix C on both RDNA3 and RDNA4.
     tile<16, 16, float, DATA_LAYOUT_J_MAJOR> D[2];
 
     // Weight load: 512 threads, 4 per row, 128 rows
@@ -1115,12 +1112,12 @@ void mul_mat_tgemm_pq4_1_f16_wmma(
         // the L%16-th column of B.
         #pragma unroll
         for (int k_step = 0; k_step < 8; k_step++) {
-            tile<16, 8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED> A_tile;
+            tile<16, 8, half2, get_input_data_layout()> A_tile;
             load_generic(A_tile, (const half2 *)&W_SMEM_WMMA(warp_m*16, k_step*16), w_stride/2);
 
             #pragma unroll
             for (int n_tile = 0; n_tile < 2; n_tile++) {
-                tile<16, 8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED> B_tile;
+                tile<16, 8, half2, get_input_data_layout()> B_tile;
                 load_generic(B_tile, (const half2 *)&A_SMEM_WMMA(warp_n*32 + n_tile*16, k_step*16), a_stride/2);
                 mma(D[n_tile], A_tile, B_tile);
             }
@@ -1168,7 +1165,7 @@ void ggml_cuda_mul_mat_pq4_1(
 
     // ids != nullptr: single-token MoE (from mul_mat_id intercept).
     // Multi-token MoE goes through per-expert fallback, never reaches here.
-    GGML_ASSERT(!ids || ntokens == 1);
+    GGML_ASSERT(!ids || (ntokens == 1 && src1->ne[2] == 1 && ids->ne[1] == 1 && dst->ne[2] == 1));
     const int64_t n_expert_used = ids ? ids->ne[0] : 1;
     const int64_t stride_expert_bytes = ids ? src0->nb[2] : 0;
     const int64_t stride_col_dst_moe = dst->nb[1] / sizeof(float);
