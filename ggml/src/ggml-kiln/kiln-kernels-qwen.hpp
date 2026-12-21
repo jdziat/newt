@@ -126,8 +126,14 @@ struct alignas(8) ka_flash_attn_t {
     uint32_t sinks_nb1;    // 172
     uint32_t sinks_ne1;    // 176
     uint32_t pad0;         // 180
+    uint64_t bias_va;      // 184: optional F32 [n_bins, H_Q, N_Q*B] (0 if none)
+    uint64_t bias_idxs_va; // 192: optional I32 [n_keys, N_Q*B] (0 if none)
+    uint32_t bias_n_bins;  // 200
+    uint32_t bias_nb1;     // 204
+    uint32_t bias_nb2;     // 208
+    uint32_t bias_idxs_nb1;// 212
 };
-static_assert(sizeof(ka_flash_attn_t) == 184, "ka_flash_attn_t size");
+static_assert(sizeof(ka_flash_attn_t) == 216, "ka_flash_attn_t size");
 
 struct alignas(8) ka_topk_moe_t {
     uint64_t logits_va;   // 0:  F32 [n_experts, n_tokens]
@@ -2254,9 +2260,9 @@ inline void append_qwen_kernels(std::string & s) {
   .vgprs 24
   .sgprs 72
   .lds 4608
-  .kernarg_size 184
+  .kernarg_size 216
   .max_workgroup_size 64
-  .arg by_value 0 184
+  .arg by_value 0 216
 
   s_load_b128 s[8:11],  s[0:1], 0x0       ; q_va, k_va
   s_load_b128 s[12:15], s[0:1], 0x10      ; v_va, mask_va
@@ -2675,9 +2681,9 @@ inline void append_qwen_kernels(std::string & s) {
   .vgprs 32
   .sgprs 80
   .lds 0
-  .kernarg_size 184
+  .kernarg_size 216
   .max_workgroup_size 32
-  .arg by_value 0 184
+  .arg by_value 0 216
 
   s_mov_b32   s75, exec_lo                ; save full wave32 exec mask
   s_load_b128 s[8:11],  s[0:1], 0x0       ; q_va, k_va
@@ -2832,6 +2838,31 @@ inline void append_qwen_kernels(std::string & s) {
   s_mov_b32 exec_lo, s75
   s_waitcnt vmcnt(0)
 
+  ; Optional indexed relative bias pointers (flags & 64):
+  ; Reuse dead s[8:9]=bias_row, s[42:43]=bias_idxs_row, s44=bias_n_bins
+  s_and_b32    s56, s26, 64
+  s_cmp_eq_u32 s56, 0
+  s_cbranch_scc1 .Lfaw_nobias_ptr
+  s_load_b64   s[8:9],   s[0:1], 0xb8     ; bias_va
+  s_load_b64   s[42:43], s[0:1], 0xc0     ; bias_idxs_va
+  s_load_b128  s[44:47], s[0:1], 0xc8     ; n_bins, bias_nb1, bias_nb2, idxs_nb1
+  s_waitcnt lgkmcnt(0)
+  s_mul_i32    s55, s4, s22               ; b * N_Q
+  s_add_u32    s55, s55, s2               ; q_flat = b * N_Q + tq
+  s_mul_i32    s56, s55, s46
+  s_mul_hi_u32 s57, s55, s46
+  s_add_u32    s8,  s8,  s56
+  s_addc_u32   s9,  s9,  s57
+  s_mul_i32    s56, s3,  s45
+  s_mul_hi_u32 s57, s3,  s45
+  s_add_u32    s8,  s8,  s56
+  s_addc_u32   s9,  s9,  s57
+  s_mul_i32    s56, s55, s47
+  s_mul_hi_u32 s57, s55, s47
+  s_add_u32    s42, s42, s56
+  s_addc_u32   s43, s43, s57
+.Lfaw_nobias_ptr:
+
   v_mov_b32_e32 v18, 0xff800000           ; M = -inf
   v_mov_b32_e32 v19, 0                    ; S = 0.0f
   s_mov_b32     s60, 0                    ; kv_base = 0
@@ -2865,6 +2896,27 @@ inline void append_qwen_kernels(std::string & s) {
   s_waitcnt vmcnt(0)
   v_cvt_f32_f16_e32 v28, v28
   v_mul_f32_e32     v28, v28, v20         ; slope * mask[kv_i]
+  ; Optional indexed relative position bias (flags & 64): mask += bias[bias_idxs[kv_i]]
+  s_and_b32    s56, s26, 64
+  s_cmp_eq_u32 s56, 0
+  s_cbranch_scc1 .Lfaw_mask_done
+  v_cmp_ne_u32_e32 vcc_lo, 0xff800000, v28
+  s_and_saveexec_b32 s56, vcc_lo
+  s_cbranch_execz .Lfaw_bias_mask_skip
+  v_lshlrev_b32_e32 v30, 2, v29
+  global_load_b32   v30, v30, s[42:43]
+  s_waitcnt vmcnt(0)
+  v_cmp_gt_u32_e32  vcc_lo, s44, v30      ; unsigned: 0 <= bin < n_bins
+  s_and_saveexec_b32 s57, vcc_lo
+  s_cbranch_execz .Lfaw_bias_bin_skip
+  v_lshlrev_b32_e32 v30, 2, v30
+  global_load_b32   v30, v30, s[8:9]
+  s_waitcnt vmcnt(0)
+  v_add_f32_e32     v28, v28, v30
+.Lfaw_bias_bin_skip:
+  s_mov_b32 exec_lo, s57
+.Lfaw_bias_mask_skip:
+  s_mov_b32 exec_lo, s56
 .Lfaw_mask_done:
   s_mov_b32 exec_lo, s74
   v_cmp_ne_u32_e32 vcc_lo, 0xff800000, v28
@@ -3066,9 +3118,9 @@ inline void append_qwen_kernels(std::string & s) {
   .vgprs 52
   .sgprs 84
   .lds 0
-  .kernarg_size 184
+  .kernarg_size 216
   .max_workgroup_size 32
-  .arg by_value 0 184
+  .arg by_value 0 216
 
   s_mov_b32   s75, exec_lo
   s_load_b128 s[8:11],  s[0:1], 0x0       ; q_va, k_va
@@ -3514,9 +3566,9 @@ inline void append_qwen_kernels(std::string & s) {
   .vgprs 52
   .sgprs 84
   .lds 0
-  .kernarg_size 184
+  .kernarg_size 216
   .max_workgroup_size 32
-  .arg by_value 0 184
+  .arg by_value 0 216
 
   s_mov_b32   s75, exec_lo
   s_load_b128 s[8:11],  s[0:1], 0x0       ; q_va, k_va
@@ -3909,9 +3961,9 @@ inline void append_qwen_kernels(std::string & s) {
   .vgprs 48
   .sgprs 64
   .lds 0
-  .kernarg_size 184
+  .kernarg_size 216
   .max_workgroup_size 32
-  .arg by_value 0 184
+  .arg by_value 0 216
 
   s_mov_b32   s57, exec_lo
   s_load_b64  s[8:9],   s[0:1], 0x0       ; scratch_va (q_va)

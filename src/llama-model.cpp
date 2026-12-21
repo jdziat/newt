@@ -5256,6 +5256,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         return create_memory_attn(params, cparams, layers);
     }
 
+    const bool force_v_trans = (arch == LLM_ARCH_INKLING2_LOOP) &&
+                               static_cast<const llama_model_inkling2_loop *>(this)->is_newt_format;
+
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         // Use hybrid-iswa for hybrid models with SWA
         return new llama_memory_hybrid_iswa(
@@ -5263,7 +5266,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* no_alloc          */ params.no_alloc,
             /* attn_type_k       */ params.type_k,
             /* attn_type_v       */ params.type_v,
-            /* attn_v_trans      */ arch == LLM_ARCH_INKLING2_LOOP ? true : !cparams.flash_attn,
+            /* attn_v_trans      */ force_v_trans ? true : !cparams.flash_attn,
             /* attn_swa_full     */ params.swa_full,
             /* attn_kv_size      */ cparams.n_ctx_seq,
             /* attn_n_ubatch     */ cparams.n_ubatch,
@@ -5308,7 +5311,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         /* no_alloc          */ params.no_alloc,
         /* attn_type_k       */ params.type_k,
         /* attn_type_v       */ params.type_v,
-        /* attn_v_trans      */ arch == LLM_ARCH_INKLING2_LOOP ? true : !cparams.flash_attn,
+        /* attn_v_trans      */ force_v_trans ? true : !cparams.flash_attn,
         /* attn_kv_size      */ cparams.n_ctx_seq,
         /* attn_n_swa        */ hparams.n_swa,
         /* attn_swa_type     */ hparams.swa_type,
