@@ -832,6 +832,24 @@ static bool init_device_state_locked(kiln_device_state * state) {
         state->is_gfx12 = true;
     }
 
+    // GFX12 requires KFD AQL queues for compute. When co-linked with ROCm/HIP in the
+    // same process, libhsa-runtime64 binds /dev/kfd to its own DRM VM first, so probing
+    // KFD here avoids advertising a duplicate KILN0 device that would fault on dispatch.
+    if (state->is_gfx12) {
+        kiln_gpu_graph * probe = nullptr;
+        if (kiln_gpu_graph_begin(state->gpu, &probe) != 0) {
+            GGML_LOG_INFO("KILN: skipping %s (KFD queue unavailable; another runtime such as ROCm/HIP likely owns /dev/kfd)\n",
+                          state->target_name.c_str());
+            kiln_hetero_close(state->hetero);
+            state->hetero = nullptr;
+            state->gpu = nullptr;
+            state->npu = nullptr;
+            return false;
+        }
+        (void) kiln_gpu_graph_end(state->gpu, probe);
+        kiln_gpu_graph_destroy(probe);
+    }
+
     // Assemble the full GFX11 kernel suite in memory (zero ROCm/HIP/LLVM required).
     // Apply shader-level glc/dlc coherence by default so KFD async dispatches can use
     // zero-MEC-stall acquire_scope=0 while staying 100% GL2-coherent across all CUs.
@@ -2457,7 +2475,11 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             const struct ggml_tensor * v     = op->src[2];
             const struct ggml_tensor * mask  = op->src[3];
             const struct ggml_tensor * sinks = op->src[4];
+            const struct ggml_tensor * rows  = op->src[5];
+            const struct ggml_tensor * bias  = op->src[6];
+            const struct ggml_tensor * bidxs = op->src[7];
             if (!q || !k || !v) return false;
+            if (rows) return false; // sparse kv_rows not yet supported
             if (q->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
             if ((k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32) ||
                 (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_F32)) {
@@ -2470,6 +2492,16 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             const int64_t DK = k->ne[0];
             const int64_t DV = v->ne[0];
             if (DK <= 0 || DK > 576 || DV <= 0 || DV > 512) return false;
+            if (bias || bidxs) {
+                if (!bias || !bidxs || !mask || !ggml_flash_attn_ext_bias_is_indexed(op)) return false;
+                if (bias->type != GGML_TYPE_F32 || bias->nb[0] != sizeof(float)) return false;
+                if (bidxs->type != GGML_TYPE_I32 || bidxs->nb[0] != sizeof(int32_t)) return false;
+                if ((DK & 3) != 0 || (DV & 3) != 0 || DK > 128 || DV > 128) return false;
+                if (!fits_u32(bias->ne[0]) || !fits_u32_size(bias->nb[1]) ||
+                    !fits_u32_size(bias->nb[2]) || !fits_u32_size(bidxs->nb[1])) {
+                    return false;
+                }
+            }
             if (q->ne[2] <= 0 || k->ne[2] <= 0 || (q->ne[2] % k->ne[2]) != 0) return false;
             return fits_u32(DK) && fits_u32(DV) && fits_u32(q->ne[1]) && fits_u32(k->ne[1]) &&
                    fits_u32(q->ne[2]) && fits_u32(q->ne[3]) &&
@@ -6222,15 +6254,19 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             const struct ggml_tensor * v     = op->src[2];
             const struct ggml_tensor * mask  = op->src[3];
             const struct ggml_tensor * sinks = op->src[4];
-            uint64_t vaq = 0, vak = 0, vav = 0, vam = 0, vasi = 0, vad = 0;
+            const struct ggml_tensor * bias  = op->src[6];
+            const struct ggml_tensor * bidxs = op->src[7];
+            uint64_t vaq = 0, vak = 0, vav = 0, vam = 0, vasi = 0, vab = 0, vabi = 0, vad = 0;
             kiln_gpu_buffer * boq = nullptr, * bok = nullptr, * bov = nullptr;
-            kiln_gpu_buffer * bom = nullptr, * bosi = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bom = nullptr, * bosi = nullptr, * bob = nullptr, * bobi = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(q,  vaq, boq) || !resolve_tensor_va(k,  vak, bok) ||
                 !resolve_tensor_va(v,  vav, bov) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
-            if (mask && !resolve_tensor_va(mask, vam, bom)) return GGML_STATUS_FAILED;
+            if (mask  && !resolve_tensor_va(mask,  vam,  bom))  return GGML_STATUS_FAILED;
             if (sinks && !resolve_tensor_va(sinks, vasi, bosi)) return GGML_STATUS_FAILED;
+            if (bias  && !resolve_tensor_va(bias,  vab,  bob))  return GGML_STATUS_FAILED;
+            if (bidxs && !resolve_tensor_va(bidxs, vabi, bobi)) return GGML_STATUS_FAILED;
 
             const uint32_t DK   = static_cast<uint32_t>(k->ne[0]);
             const uint32_t DV   = static_cast<uint32_t>(v->ne[0]);
@@ -6254,7 +6290,8 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                              (mask != nullptr ? 4u : 0u) |
                              (sinks != nullptr ? 8u : 0u) |
                              (logit_softcap != 0.0f ? 16u : 0u) |
-                             (max_bias > 0.0f ? 32u : 0u);
+                             (max_bias > 0.0f ? 32u : 0u) |
+                             ((bias != nullptr && bidxs != nullptr) ? 64u : 0u);
 
             ggml_kiln::ka_flash_attn_t ka = {};
             ka.q_va        = vaq;
@@ -6296,17 +6333,25 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             ka.sinks_nb0   = sinks ? static_cast<uint32_t>(sinks->nb[0]) : 0u;
             ka.sinks_nb1   = sinks ? static_cast<uint32_t>(sinks->nb[1]) : 0u;
             ka.sinks_ne1   = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
+            ka.bias_va       = vab;
+            ka.bias_idxs_va  = vabi;
+            ka.bias_n_bins   = bias  ? static_cast<uint32_t>(bias->ne[0])  : 0u;
+            ka.bias_nb1      = bias  ? static_cast<uint32_t>(bias->nb[1])  : 0u;
+            ka.bias_nb2      = bias  ? static_cast<uint32_t>(bias->nb[2])  : 0u;
+            ka.bias_idxs_nb1 = bidxs ? static_cast<uint32_t>(bidxs->nb[1]) : 0u;
 
-            kiln_gpu_buffer * bufs[7] = { boq, bok, bov, bod, bom, bosi, nullptr };
+            kiln_gpu_buffer * bufs[9] = { boq, bok, bov, bod, bom, bosi, bob, bobi, nullptr };
             uint32_t nbufs = 4u;
             if (bom)  bufs[nbufs++] = bom;
             if (bosi) bufs[nbufs++] = bosi;
+            if (bob)  bufs[nbufs++] = bob;
+            if (bobi) bufs[nbufs++] = bobi;
             const bool use_fa_w32_128 = ((DK & 3u) == 0u && (DV & 3u) == 0u && DK <= 128u && DV <= 128u);
             const bool use_fa_w32_256 = !use_fa_w32_128 && ((DK & 3u) == 0u && (DV & 3u) == 0u && DK <= 256u && DV <= 256u);
 
             // Split-K FlashDecoding for decode (N_Q == 1) with long KV (N_KV >= 256):
             // saturates all 40 CUs instead of launching only H_Q wave32s!
-            if (N_Q == 1u && N_KV >= 128u && (use_fa_w32_128 || use_fa_w32_256)) {
+            if (N_Q == 1u && N_KV >= 128u && !bias && (use_fa_w32_128 || use_fa_w32_256)) {
                 const uint32_t kv_per_split = (N_KV <= 512u) ? 16u
                                             : (N_KV <= 1024u) ? 16u
                                             : ((div_ceil_u32(N_KV, (N_KV >= 8192u) ? 64u : 32u) + 31u) / 32u) * 32u;
