@@ -1,7 +1,7 @@
 #pragma once
-#include "amdoss-kernels-pq4.hpp"
+#include "kiln-kernels-pq4.hpp"
 
-// High-performance GFX11 AMDGCN matmul & MoE kernel generators for ggml-amdoss.
+// High-performance GFX11 AMDGCN matmul & MoE kernel generators for ggml-kiln.
 // - mul_mat_vec4_{f32,f16,bf16,q8_0,q4_0}: 4 output rows/WG, 4 wave32s (128 threads) splitting K
 //   with vectorized b128/b64 loads, pipelined ds_swizzle_b32 intra-wave reduction, and 64 B LDS combine.
 // - mul_mat_id_vec4_{f32,f16,bf16,q8_0,q4_0}: single-dispatch MoE routed expert matmul
@@ -13,7 +13,7 @@
 #include <cstdio>
 #include <string>
 
-namespace ggml_amdoss {
+namespace ggml_kiln {
 
 struct alignas(8) ka_mul_mat_vec4_t {
     uint64_t src0_va;   // 0:  weights [K, N]
@@ -20287,4 +20287,4 @@ inline void append_fast_matmul_kernels(std::string & s) {
     append_pq4_kernels(s);
 }
 
-} // namespace ggml_amdoss
+} // namespace ggml_kiln

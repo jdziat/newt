@@ -11,7 +11,7 @@
 #include <cstdio>
 #include <string>
 
-namespace ggml_amdoss {
+namespace ggml_kiln {
 
 struct alignas(8) ka_qtip_fast_t {
     uint64_t p_va;         // 0:  packed_bits U32 words (4-byte aligned rows)
@@ -4789,4 +4789,4 @@ inline void append_quant_kernels(std::string & s) {
 )ASM";
 }
 
-} // namespace ggml_amdoss
+} // namespace ggml_kiln

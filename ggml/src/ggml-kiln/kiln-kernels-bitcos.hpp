@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <string>
 
-namespace ggml_amdoss {
+namespace ggml_kiln {
 
 struct alignas(8) ka_bitcos_t {
     uint64_t bm_va;        // 0:   bitmap I8 [bm_row_bytes, d_out(, n_expert)]
@@ -2942,4 +2942,4 @@ inline void append_bitcos_kernels(std::string & s) {
 )ASM";
 }
 
-} // namespace ggml_amdoss
+} // namespace ggml_kiln

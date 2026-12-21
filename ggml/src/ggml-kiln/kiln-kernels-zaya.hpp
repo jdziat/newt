@@ -1,6 +1,6 @@
 #pragma once
 
-// ZAYA1.5 Mega-Fused GFX11 AMDGCN Kernels for ggml-amdoss:
+// ZAYA1.5 Mega-Fused GFX11 AMDGCN Kernels for ggml-kiln:
 //   - zaya_router_mlp_topk1_d256: 22-node ZAYA Router MLP + Softmax + BalBias + TopK(k=1) + Skip-Mask -> 1 kernel
 //   - zaya_cca_v_bs1_f32:          8-node ZAYA CCA Delayed-V state read + update + concat -> 1 kernel
 //   - zaya_cca_qk_bs1_hd128:      51-node ZAYA CCA QK conv_state + DW/Grp Conv1d + QK norm + Q NeoX RoPE -> 1 kernel
@@ -9,7 +9,7 @@
 #include <cstdio>
 #include <string>
 
-namespace ggml_amdoss {
+namespace ggml_kiln {
 
 struct alignas(8) ka_zaya_router_topk1_t {
     uint64_t x_va;           // 0x00: F32 [256, n_tok]
@@ -4026,4 +4026,4 @@ inline void append_zaya_mega_kernels(std::string & s) {
 )ASM";
 }
 
-} // namespace ggml_amdoss
+} // namespace ggml_kiln

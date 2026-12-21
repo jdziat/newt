@@ -1,6 +1,6 @@
 #pragma once
 
-// Split-killer GFX11 AMDGCN kernels for ggml-amdoss:
+// Split-killer GFX11 AMDGCN kernels for ggml-kiln:
 // - rope_f32:         Norm (0) & NeoX (2) RoPE with YaRN ramp/mscale and optional freq_factors
 // - diag_mask_inf_f32: causal -inf upper-triangular mask
 // - l2_norm_f32:      per-row L2 normalization (64-thread workgroup/row)
@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <string>
 
-namespace ggml_amdoss {
+namespace ggml_kiln {
 
 struct alignas(8) ka_rope_t {
     uint64_t src_va;           // 0:  F32 input [ne0, ne1, ne2]
@@ -2519,4 +2519,4 @@ inline void append_extra_op_kernels(std::string & s) {
 )ASM";
 }
 
-} // namespace ggml_amdoss
+} // namespace ggml_kiln

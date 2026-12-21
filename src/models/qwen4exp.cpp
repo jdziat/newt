@@ -660,7 +660,7 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
     ggml_backend_dev_t layer_dev_conv = model.dev_layer(il);
     const char * dev_name_conv = layer_dev_conv != nullptr ? ggml_backend_dev_name(layer_dev_conv) : nullptr;
     const bool dev_long_kda_conv = dev_name_conv != nullptr &&
-        (strncmp(dev_name_conv, "AMDOSS", 6) == 0 || strncmp(dev_name_conv, "Vulkan", 6) == 0);
+        (strncmp(dev_name_conv, "KILN", 4) == 0 || strncmp(dev_name_conv, "Vulkan", 6) == 0);
     const bool use_kda_conv_1 = gdn_fused_l && !cparams.kv_grad_passthrough &&
         (n_seq_tokens <= 16 || (!spec && dev_long_kda_conv && n_seq_tokens <= 4096)) && (!spec || n_seqs == 1) &&
         conv_kernel->type == GGML_TYPE_F32 && conv_states_all->type == GGML_TYPE_F32 &&
@@ -745,7 +745,7 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
     ggml_backend_dev_t layer_dev = model.dev_layer(il);
     const char * dev_name = layer_dev != nullptr ? ggml_backend_dev_name(layer_dev) : nullptr;
     const bool dev_is_metal = dev_name != nullptr && strncmp(dev_name, "Metal", 5) == 0;
-    const bool dev_is_amdoss = dev_name != nullptr && strncmp(dev_name, "AMDOSS", 6) == 0;
+    const bool dev_is_kiln = dev_name != nullptr && strncmp(dev_name, "KILN", 4) == 0;
     const bool dev_is_vulkan = dev_name != nullptr && strncmp(dev_name, "Vulkan", 6) == 0;
     const bool dev_is_gpu_small_kda = dev_name != nullptr &&
             (strncmp(dev_name, "ROCm", 4) == 0 || strncmp(dev_name, "CUDA", 4) == 0) &&
@@ -756,7 +756,7 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
             ggml_is_contiguous(state) && ggml_is_contiguous(gate) && ggml_is_contiguous(beta);
     const bool spec_kda_fused    = spec && n_seqs == 1 && kda_common_ok;
     const bool prefill_kda_fused = !spec && n_seq_tokens > 1 && head_k_dim == 128 &&
-            (dev_is_metal || dev_is_amdoss || dev_is_vulkan || dev_is_gpu_small_kda) && kda_common_ok;
+            (dev_is_metal || dev_is_kiln || dev_is_vulkan || dev_is_gpu_small_kda) && kda_common_ok;
     const bool use_strided_qkv   = spec_kda_fused || prefill_kda_fused || (!spec && n_seq_tokens == 1 && kda_common_ok);
 
     ggml_tensor * q_conv = nullptr;

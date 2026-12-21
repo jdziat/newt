@@ -1,6 +1,6 @@
 #pragma once
 
-// Qwen4 / DeepSeek / Zaya split-killer GFX11 AMDGCN kernels for ggml-amdoss:
+// Qwen4 / DeepSeek / Zaya split-killer GFX11 AMDGCN kernels for ggml-kiln:
 // - argsort_f32:      parallel bitonic sort in 8 KiB LDS (ne0 <= 1024), deterministic lower-index tie-break;
 //                     serves both GGML_OP_ARGSORT (ASC/DESC) and GGML_OP_TOP_K (DESC + -1 sentinel padding).
 // - kda_conv_f32:     1D causal depthwise conv + SiLU + state update + optional snapshots (Gated DeltaNet).
@@ -11,9 +11,9 @@
 
 #include <cstdint>
 #include <string>
-#include "amdoss-kernels-pq4.hpp"
+#include "kiln-kernels-pq4.hpp"
 
-namespace ggml_amdoss {
+namespace ggml_kiln {
 
 struct alignas(8) ka_argsort_t {
     uint64_t src_va;   // 0:  F32 [src_ne0, nrows]
@@ -7128,4 +7128,4 @@ inline void append_qwen_kernels(std::string & s) {
 )ASM";
 }
 
-} // namespace ggml_amdoss
+} // namespace ggml_kiln
