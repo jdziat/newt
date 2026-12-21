@@ -2120,6 +2120,17 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                        fits_u32_size(src0->nb[0]) && fits_u32_size(src0->nb[1]) &&
                        fits_u32(src0->ne[0] * ggml_type_size(op->type));
             }
+            // 3D [ne0, ne1, ne2, 1] -> 2D row-strided [ne0*ne1, ne2, 1, 1]
+            // (e.g. Inkling2 build_conv_state_store when n_seqs > 1).
+            if (src0->ne[3] == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
+                op->ne[0] == src0->ne[0] * src0->ne[1] && op->ne[1] == src0->ne[2] &&
+                op->nb[0] == ggml_type_size(op->type)) {
+                return fits_u32(src0->ne[0]) && fits_g12_yz(src0->ne[1], is_gfx12) &&
+                       fits_g12_yz(src0->ne[2], is_gfx12) &&
+                       fits_u32_size(src0->nb[0]) && fits_u32_size(src0->nb[1]) &&
+                       fits_u32_size(src0->nb[2]) && fits_u32_size(op->nb[1]) &&
+                       fits_u32(src0->ne[0] * ggml_type_size(op->type));
+            }
             return false;
         }
 
@@ -4854,7 +4865,8 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             }
 
             if (!ggml_are_same_shape(src0, op)) {
-                if (ggml_is_contiguous(src0)) {
+                const bool dst_contig = ggml_is_contiguous(op);
+                if (ggml_is_contiguous(src0) && dst_contig) {
                     const uint32_t n = static_cast<uint32_t>(ggml_nelements(op));
                     if (n == 0) return GGML_STATUS_SUCCESS;
                     ggml_kiln::ka_cpy_2d_t ka = {};
@@ -4871,14 +4883,17 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                                                  &ka, bufs, 2u, 1);
                     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
                 }
-                // Non-contiguous src0 -> flat contiguous dst (e.g. CONT after PERMUTE/TRANSPOSE).
+                // Non-contiguous src0 -> flat contiguous dst (e.g. CONT after PERMUTE/TRANSPOSE),
+                // or 3D [ne0, ne1, ne2, 1] -> 2D row-strided [ne0*ne1, ne2, 1, 1] (op->nb[1] stride per slice).
                 const uint32_t ne0 = static_cast<uint32_t>(src0->ne[0]);
                 const uint32_t ne1 = static_cast<uint32_t>(src0->ne[1]);
                 const uint32_t ne2 = static_cast<uint32_t>(src0->ne[2]);
                 const uint32_t ne3 = static_cast<uint32_t>(src0->ne[3]);
                 if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) return GGML_STATUS_SUCCESS;
                 const uint64_t d_elem = ggml_type_size(op->type);
-                const uint64_t slice_bytes = static_cast<uint64_t>(ne0) * ne1 * d_elem;
+                const uint64_t slice_bytes = dst_contig
+                    ? (static_cast<uint64_t>(ne0) * ne1 * d_elem)
+                    : static_cast<uint64_t>(op->nb[1]);
                 const uint64_t cube_bytes  = slice_bytes * ne2;
                 const bool can_3d = fits_u32_size(src0->nb[2]) && fits_u32_size(slice_bytes);
                 const bool can_4d = can_3d && (static_cast<uint64_t>(ne2) * ne3 <= 65535u) &&
