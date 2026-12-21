@@ -613,7 +613,14 @@ static void lower_gfx11_to_gfx12(std::string & asm_src) {
         while (!code.empty() && (code.back() == ' ' || code.back() == '\t' || code.back() == '\r')) {
             code.pop_back();
         }
-        const bool is_label = (!code.empty() && code.back() == ':');
+        if (code.empty()) {
+            if (!is_stub) {
+                out += line;
+                out += '\n';
+            }
+            continue;
+        }
+        const bool is_label = (code.back() == ':');
         if (code[0] == '.' && !is_label) {
             if (code.rfind(".workgroup_id", 0) == 0) {
                 size_t p = 13;
