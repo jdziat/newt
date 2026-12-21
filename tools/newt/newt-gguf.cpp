@@ -524,6 +524,19 @@ std::string gguf_file_type_label(uint32_t ft) {
         case 36: return "TQ1_0";
         case 37: return "TQ2_0";
         case 38: return "MXFP4";
+        case 39: return "NVFP4";
+        case 40: return "Q1_0";
+        case 41: return "Q2_0";
+        case 42: return "F8_E4M3";
+        case 43: return "NF4";
+        case 44: return "MXFP4";
+        case 45: return "TQ3_0";
+        case 46: return "TQ4_0";
+        case 47: return "PQ5_0";
+        case 48: return "PQ3_0";
+        case 49: return "PQ4_0";
+        case 50: return "PQ4_1";
+        case 143: return "PTQ1_0";
         default: return "TYPE_" + std::to_string(ft);
     }
 }

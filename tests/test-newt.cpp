@@ -82,6 +82,7 @@ struct synth_opts {
     std::string arch_prefix = "llama";
     bool include_chat_template = true;
     bool duplicate_kv = false;
+    uint32_t file_type = 15; // Q4_K_M
     uint32_t bad_alignment = 0;
     size_t trailing_garbage = 0;
     bool truncate_payload = false;
@@ -117,9 +118,9 @@ std::vector<uint8_t> build_synthetic_gguf(const synth_opts & o) {
     append_kv_u32(buf, o.arch_prefix + ".block_count", 32, be);
     append_kv_u32(buf, o.arch_prefix + ".context_length", 8192, be);
     append_kv_u32(buf, o.arch_prefix + ".embedding_length", 4096, be);
-    append_kv_u32(buf, "general.file_type", 15, be); // Q4_K_M
+    append_kv_u32(buf, "general.file_type", o.file_type, be);
     if (o.duplicate_kv) {
-        append_kv_u32(buf, "general.file_type", 15, be);
+        append_kv_u32(buf, "general.file_type", o.file_type, be);
     }
     if (o.include_chat_template) {
         append_kv_str(buf, "tokenizer.chat_template", "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}", be);
@@ -316,6 +317,23 @@ void test_gguf_inspect_and_repair(const fs::path & tmp) {
         CHECK(info.missing_shards.size() == 1, "should detect 1 missing shard");
         CHECK(has_issue_code(info, "MISSING_SHARD"), "should report MISSING_SHARD");
         CHECK(!info.valid(), "missing shard should mark model invalid");
+    }
+
+    // 8. PolarQuant / custom file_type labels (PQ4_1 = 50, PTQ1_0 = 143)
+    {
+        synth_opts o;
+        o.file_type = 50; // LLAMA_FTYPE_MOSTLY_PQ4_1
+        const fs::path p = tmp / "pq4_1.gguf";
+        write_bytes(p, build_synthetic_gguf(o));
+        const auto info = newt::inspect_gguf(p.string(), false);
+        CHECK(info.valid(), "PQ4_1 GGUF should pass inspect_gguf");
+        CHECK(info.quant_label == "PQ4_1", "file_type 50 should map to PQ4_1 (got " + info.quant_label + ")");
+
+        o.file_type = 143; // LLAMA_FTYPE_MOSTLY_PTQ1_0
+        const fs::path p2 = tmp / "ptq1_0.gguf";
+        write_bytes(p2, build_synthetic_gguf(o));
+        const auto info2 = newt::inspect_gguf(p2.string(), false);
+        CHECK(info2.quant_label == "PTQ1_0", "file_type 143 should map to PTQ1_0 (got " + info2.quant_label + ")");
     }
 }
 
