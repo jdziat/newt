@@ -2716,6 +2716,8 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   v_mul_lo_u32 v2, v1, s9                 ; col * nb00
   v_mul_lo_u32 v3, v1, s11                ; col * nb0
 
+  s_cmp_eq_u32 s13, 10
+  s_cbranch_scc1 .Lcpy_swap_f32
   s_cmp_eq_u32 s13, 8
   s_cbranch_scc1 .Lcpy_b128
   s_cmp_eq_u32 s13, 0
@@ -2768,6 +2770,24 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_waitcnt vmcnt(0)
   global_store_b128 v3, v[4:7], s[6:7]
   s_branch .Lcpy_done
+
+.Lcpy_swap_f32:
+  ; 10: F32 -> F32 swapped-axis copy for small ne0 (2..15) and large ne1:
+  ;     64 threads parallelize along ne1 (s8), each thread loops s27 (orig ne0) times
+  ;     advancing s[4:5] by s10 (src_nb0) and s[6:7] by s12 (dst_nb0).
+  s_mov_b32 s15, 0
+.Lcpy_swap_loop:
+  s_cmp_lt_u32 s15, s27
+  s_cbranch_scc0 .Lcpy_done
+  global_load_b32 v4, v2, s[4:5]
+  s_waitcnt vmcnt(0)
+  global_store_b32 v3, v4, s[6:7]
+  s_add_u32  s4, s4, s10
+  s_addc_u32 s5, s5, 0
+  s_add_u32  s6, s6, s12
+  s_addc_u32 s7, s7, 0
+  s_add_u32  s15, s15, 1
+  s_branch .Lcpy_swap_loop
 
 .Lcpy_f32_f32:
   global_load_b32 v4, v2, s[4:5]
