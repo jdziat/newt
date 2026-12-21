@@ -293,8 +293,8 @@ option(ZENDNN_ROOT                          "ggml: path to ZenDNN installation" 
 option(GGML_NPU                             "ggml: use AMD NPU (XDNA2)"                       OFF)
 set   (NPU_TILE_GEN_PATH "" CACHE PATH      "ggml: path to npu-tile-generator source"             )
 
-option(GGML_AMDOSS                          "ggml: use amdoss AMD GPU + XDNA NPU runtime"     OFF)
-set   (GGML_AMDOSS_PATH "" CACHE PATH       "ggml: optional path to amd-gpu-npu-oss source"       )
+option(GGML_KILN                          "ggml: use kiln AMD GPU + XDNA NPU runtime"     OFF)
+set   (GGML_KILN_PATH "" CACHE PATH       "ggml: optional path to kiln source"       )
 
 # extra artifacts
 option(GGML_BUILD_TESTS    "ggml: build tests"    ${GGML_STANDALONE})
@@ -360,7 +360,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-webgpu.h
     include/ggml-zendnn.h
     include/ggml-openvino.h
-    include/ggml-amdoss.h
+    include/ggml-kiln.h
     include/gguf.h)
 
 set_target_properties(ggml PROPERTIES PUBLIC_HEADER "${GGML_PUBLIC_HEADERS}")

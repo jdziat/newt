@@ -1,12 +1,12 @@
-#include "ggml-amdoss.h"
+#include "ggml-kiln.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
-#include "amdoss-kernels.hpp"
+#include "kiln-kernels.hpp"
 
-#include <amdoss/codeobj.h>
-#include <amdoss/gpu.h>
-#include <amdoss/hetero.h>
-#include <amdoss/npu.h>
+#include <kiln/codeobj.h>
+#include <kiln/gpu.h>
+#include <kiln/hetero.h>
+#include <kiln/npu.h>
 
 #include <algorithm>
 #include <array>
@@ -25,10 +25,10 @@
 
 namespace {
 
-static constexpr uint32_t AMDOSS_HW_IP_GFX = 0u;
-static constexpr uint32_t AMDOSS_WAIT_TIMEOUT_MS = 10000u;
+static constexpr uint32_t KILN_HW_IP_GFX = 0u;
+static constexpr uint32_t KILN_WAIT_TIMEOUT_MS = 10000u;
 
-struct amdoss_kernel_table {
+struct kiln_kernel_table {
     int mul_mat_f32  = -1;
     int mul_mat_f16  = -1;
     int mul_mat_bf16 = -1;
@@ -253,12 +253,12 @@ struct amdoss_kernel_table {
     int inkling_sconv_bs1_f32      = -1;
 };
 
-struct amdoss_va_range {
+struct kiln_va_range {
     uint64_t lo;
     uint64_t hi;
 };
 
-struct amdoss_device_state {
+struct kiln_device_state {
     std::mutex mutex;
     bool initialized  = false;
     bool available    = false;
@@ -284,14 +284,14 @@ struct amdoss_device_state {
     std::vector<uint64_t>    prof_k_calls;
     std::vector<uint64_t>    prof_k_barriers;
     std::vector<uint64_t>    prof_k_ns;
-    std::vector<amdoss_va_range> dirty_ranges;
-    std::vector<amdoss_va_range> read_ranges;
+    std::vector<kiln_va_range> dirty_ranges;
+    std::vector<kiln_va_range> read_ranges;
 
     struct captured_graph_entry {
         uint64_t          hash = 0;
         uint64_t          hash2 = 0;
         int               n_nodes = 0;
-        amdoss_gpu_graph * graph = nullptr;
+        kiln_gpu_graph * graph = nullptr;
         uint64_t          last_use = 0;
     };
     static constexpr int MAX_CAPTURED_GRAPHS = 24;
@@ -299,17 +299,17 @@ struct amdoss_device_state {
     uint64_t             captured_graph_tick = 0;
     uint64_t             buf_alloc_gen = 0;
 
-    amdoss_hetero *          hetero   = nullptr;
-    amdoss_gpu *             gpu      = nullptr;
-    amdoss_npu *             npu      = nullptr;
-    amdoss_gpu_code_object * code_obj = nullptr;
-    amdoss_kernel_table      kernels  = {};
-    amdoss_gpu_buffer *      svdq_z_bo = nullptr;
+    kiln_hetero *          hetero   = nullptr;
+    kiln_gpu *             gpu      = nullptr;
+    kiln_npu *             npu      = nullptr;
+    kiln_gpu_code_object * code_obj = nullptr;
+    kiln_kernel_table      kernels  = {};
+    kiln_gpu_buffer *      svdq_z_bo = nullptr;
     size_t                   svdq_z_sz = 0;
-    amdoss_gpu_buffer *      fa_split_bo = nullptr;
+    kiln_gpu_buffer *      fa_split_bo = nullptr;
     size_t                   fa_split_sz = 0;
     struct moe_plan_slot {
-        amdoss_gpu_buffer * bo = nullptr;
+        kiln_gpu_buffer * bo = nullptr;
         size_t   sz        = 0;
         uint64_t ids_va    = 0;
         uint32_t n_used    = 0;
@@ -321,7 +321,7 @@ struct amdoss_device_state {
     moe_plan_slot moe_plan[4] = {};
     int           moe_plan_lru = 0;
     struct q8_1_slot {
-        amdoss_gpu_buffer * bo = nullptr;
+        kiln_gpu_buffer * bo = nullptr;
         size_t   sz        = 0;
         uint64_t x_va      = 0;
         uint64_t x_bytes   = 0;
@@ -335,23 +335,23 @@ struct amdoss_device_state {
     q8_1_slot q8_pq_cache[16] = {};
     int       q8_pq_lru = 0;
     bool      prefer_q8_pq = false;
-    amdoss_gpu_buffer * moe_y_scratch_bo = nullptr;
+    kiln_gpu_buffer * moe_y_scratch_bo = nullptr;
     q8_1_slot fwht_f32_cache[4] = {};
     int       fwht_f32_lru = 0;
 
-    struct amdoss_gpu_identity gpu_id  = {};
-    struct amdoss_npu_info     npu_id  = {};
+    struct kiln_gpu_identity gpu_id  = {};
+    struct kiln_npu_info     npu_id  = {};
     std::string                target_name;
-    std::string                dev_name = "AMDOSS0";
+    std::string                dev_name = "KILN0";
     std::string                dev_desc;
 
-    ~amdoss_device_state() {
+    ~kiln_device_state() {
         if (gpu && pending_async) {
-            (void) amdoss_gpu_wait_idle(gpu, AMDOSS_WAIT_TIMEOUT_MS);
+            (void) kiln_gpu_wait_idle(gpu, KILN_WAIT_TIMEOUT_MS);
             pending_async = false;
         }
-        if ((std::getenv("GGML_AMDOSS_STATS") != nullptr || std::getenv("GGML_AMDOSS_PROFILE") != nullptr || std::getenv("GGML_AMDOSS_KPROFILE") != nullptr) && prof_graphs > 0) {
-            std::fprintf(stderr, "AMDOSS_STATS: graphs=%llu replays=%llu total_launches=%llu (%.1f/graph) total_barriers=%llu (%.1f/graph) cpu_enq=%.2f ms (%.1f us/g) gpu_wait=%.2f ms (%.1f us/g)\n",
+        if ((std::getenv("GGML_KILN_STATS") != nullptr || std::getenv("GGML_KILN_PROFILE") != nullptr || std::getenv("GGML_KILN_KPROFILE") != nullptr) && prof_graphs > 0) {
+            std::fprintf(stderr, "KILN_STATS: graphs=%llu replays=%llu total_launches=%llu (%.1f/graph) total_barriers=%llu (%.1f/graph) cpu_enq=%.2f ms (%.1f us/g) gpu_wait=%.2f ms (%.1f us/g)\n",
                           (unsigned long long)prof_graphs,
                           (unsigned long long)prof_graph_replays,
                           (unsigned long long)prof_launches,
@@ -366,7 +366,7 @@ struct amdoss_device_state {
             for (int o = 0; o < GGML_OP_COUNT; ++o) {
                 if (prof_op_nodes[o] > 0) ops.push_back(o);
             }
-            const bool by_time = (std::getenv("GGML_AMDOSS_PROFILE") != nullptr);
+            const bool by_time = (std::getenv("GGML_KILN_PROFILE") != nullptr);
             std::sort(ops.begin(), ops.end(), [&](int a, int b) {
                 return by_time ? (prof_op_ns[a] > prof_op_ns[b]) : (prof_op_launches[a] > prof_op_launches[b]);
             });
@@ -379,7 +379,7 @@ struct amdoss_device_state {
                               (double)prof_op_ns[o] / 1e6,
                               (double)prof_op_ns[o] / 1e3 / (double)prof_graphs);
             }
-            if (std::getenv("GGML_AMDOSS_KPROFILE") != nullptr) {
+            if (std::getenv("GGML_KILN_KPROFILE") != nullptr) {
                 std::vector<size_t> kids;
                 for (size_t k = 0; k < prof_k_calls.size(); ++k) {
                     if (prof_k_calls[k] > 0) kids.push_back(k);
@@ -387,7 +387,7 @@ struct amdoss_device_state {
                 std::sort(kids.begin(), kids.end(), [&](size_t a, size_t b) {
                     return prof_k_ns[a] > prof_k_ns[b];
                 });
-                std::fprintf(stderr, "AMDOSS_KPROFILE (sorted by total GPU time, %.0f graphs):\n", (double)prof_graphs);
+                std::fprintf(stderr, "KILN_KPROFILE (sorted by total GPU time, %.0f graphs):\n", (double)prof_graphs);
                 for (size_t k : kids) {
                     const char * nm = (k < prof_k_names.size() && !prof_k_names[k].empty()) ? prof_k_names[k].c_str() : "?";
                     std::fprintf(stderr, "  %-34s calls=%6llu (%.1f/g) bar=%6llu time=%8.2f ms (%.1f us/g, %.1f us/call)\n",
@@ -402,7 +402,7 @@ struct amdoss_device_state {
         }
         for (int g = 0; g < MAX_CAPTURED_GRAPHS; ++g) {
             if (captured_graphs[g].graph) {
-                amdoss_gpu_graph_destroy(captured_graphs[g].graph);
+                kiln_gpu_graph_destroy(captured_graphs[g].graph);
                 captured_graphs[g].graph = nullptr;
             }
             captured_graphs[g].n_nodes = 0;
@@ -410,50 +410,50 @@ struct amdoss_device_state {
             captured_graphs[g].hash2 = 0;
         }
         if (code_obj) {
-            amdoss_gpu_code_object_free(code_obj);
+            kiln_gpu_code_object_free(code_obj);
             code_obj = nullptr;
         }
         if (svdq_z_bo) {
-            amdoss_gpu_buffer_free(svdq_z_bo);
+            kiln_gpu_buffer_free(svdq_z_bo);
             svdq_z_bo = nullptr;
             svdq_z_sz = 0;
         }
         if (fa_split_bo) {
-            amdoss_gpu_buffer_free(fa_split_bo);
+            kiln_gpu_buffer_free(fa_split_bo);
             fa_split_bo = nullptr;
             fa_split_sz = 0;
         }
         for (int s = 0; s < 4; ++s) {
             if (moe_plan[s].bo) {
-                amdoss_gpu_buffer_free(moe_plan[s].bo);
+                kiln_gpu_buffer_free(moe_plan[s].bo);
                 moe_plan[s].bo = nullptr;
                 moe_plan[s].sz = 0;
             }
         }
         for (int s = 0; s < 16; ++s) {
             if (q8_1_cache[s].bo) {
-                amdoss_gpu_buffer_free(q8_1_cache[s].bo);
+                kiln_gpu_buffer_free(q8_1_cache[s].bo);
                 q8_1_cache[s].bo = nullptr;
                 q8_1_cache[s].sz = 0;
             }
         }
         for (int s = 0; s < 16; ++s) {
             if (q8_pq_cache[s].bo) {
-                amdoss_gpu_buffer_free(q8_pq_cache[s].bo);
+                kiln_gpu_buffer_free(q8_pq_cache[s].bo);
                 q8_pq_cache[s].bo = nullptr;
                 q8_pq_cache[s].sz = 0;
             }
         }
-        if (moe_y_scratch_bo) { amdoss_gpu_buffer_free(moe_y_scratch_bo); moe_y_scratch_bo = nullptr; }
+        if (moe_y_scratch_bo) { kiln_gpu_buffer_free(moe_y_scratch_bo); moe_y_scratch_bo = nullptr; }
         for (int s = 0; s < 4; ++s) {
             if (fwht_f32_cache[s].bo) {
-                amdoss_gpu_buffer_free(fwht_f32_cache[s].bo);
+                kiln_gpu_buffer_free(fwht_f32_cache[s].bo);
                 fwht_f32_cache[s].bo = nullptr;
                 fwht_f32_cache[s].sz = 0;
             }
         }
         if (hetero) {
-            amdoss_hetero_close(hetero);
+            kiln_hetero_close(hetero);
             hetero = nullptr;
             gpu = nullptr;
             npu = nullptr;
@@ -461,30 +461,30 @@ struct amdoss_device_state {
     }
 };
 
-struct amdoss_buffer_context {
-    amdoss_device_state *  state     = nullptr;
-    amdoss_hetero_buffer * hbuf      = nullptr;
+struct kiln_buffer_context {
+    kiln_device_state *  state     = nullptr;
+    kiln_hetero_buffer * hbuf      = nullptr;
     void *                 host_base = nullptr;
-    amdoss_gpu_buffer *    gpu_bo    = nullptr;
+    kiln_gpu_buffer *    gpu_bo    = nullptr;
     uint64_t               gpu_va    = 0;
     uint64_t               npu_va    = 0;
     size_t                 alloc_sz  = 0;
     bool                   shared    = false;
 };
 
-struct amdoss_backend_context {
-    amdoss_device_state * state = nullptr;
+struct kiln_backend_context {
+    kiln_device_state * state = nullptr;
     int                   device = 0;
     std::string           name;
 };
 
 // Detect GFX target string (e.g. "gfx1151") without opening /dev/kfd early.
-static std::string detect_gfx_target(amdoss_gpu * gpu) {
-    if (const char * env = std::getenv("GGML_AMDOSS_TARGET"); env && env[0]) {
-        if (amdoss_co_target_mach(env) >= 0) {
+static std::string detect_gfx_target(kiln_gpu * gpu) {
+    if (const char * env = std::getenv("GGML_KILN_TARGET"); env && env[0]) {
+        if (kiln_co_target_mach(env) >= 0) {
             return env;
         }
-        GGML_LOG_WARN("AMDOSS: ignoring unknown GGML_AMDOSS_TARGET='%s'\n", env);
+        GGML_LOG_WARN("KILN: ignoring unknown GGML_KILN_TARGET='%s'\n", env);
     }
 
     // Probe KFD sysfs topology for the exact gfx_target_version (e.g. 110501 -> gfx1151).
@@ -512,15 +512,15 @@ static std::string detect_gfx_target(amdoss_gpu * gpu) {
                 const uint32_t step  = gfx_ver % 100u;
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), "gfx%u%x%x", major, minor, step);
-                if (amdoss_co_target_mach(buf) >= 0) {
+                if (kiln_co_target_mach(buf) >= 0) {
                     return buf;
                 }
             }
         }
     }
 
-    struct amdoss_gpu_ip_info ip = {};
-    if (amdoss_gpu_ip_info(gpu, AMDOSS_HW_IP_GFX, 0, &ip) == 0 && ip.major == 11u) {
+    struct kiln_gpu_ip_info ip = {};
+    if (kiln_gpu_ip_info(gpu, KILN_HW_IP_GFX, 0, &ip) == 0 && ip.major == 11u) {
         if (ip.minor == 5u) {
             return "gfx1151";
         }
@@ -529,33 +529,33 @@ static std::string detect_gfx_target(amdoss_gpu * gpu) {
     return "gfx1151";
 }
 
-static bool init_device_state_locked(amdoss_device_state * state) {
+static bool init_device_state_locked(kiln_device_state * state) {
     if (state->initialized) {
         return state->available;
     }
     state->initialized = true;
 
-    const char * gpu_node = std::getenv("GGML_AMDOSS_GPU_NODE");
-    const char * npu_node = std::getenv("GGML_AMDOSS_NPU_NODE");
+    const char * gpu_node = std::getenv("GGML_KILN_GPU_NODE");
+    const char * npu_node = std::getenv("GGML_KILN_NPU_NODE");
     if (gpu_node && !gpu_node[0]) gpu_node = nullptr;
     if (npu_node && !npu_node[0]) npu_node = nullptr;
 
-    int rc = amdoss_hetero_open(&state->hetero, gpu_node, npu_node, AMDOSS_HETERO_REQUIRE_GPU);
+    int rc = kiln_hetero_open(&state->hetero, gpu_node, npu_node, KILN_HETERO_REQUIRE_GPU);
     if (rc != 0 || !state->hetero) {
-        GGML_LOG_DEBUG("AMDOSS: no AMD GPU available (rc=%d)\n", rc);
+        GGML_LOG_DEBUG("KILN: no AMD GPU available (rc=%d)\n", rc);
         return false;
     }
 
-    state->gpu     = amdoss_hetero_gpu(state->hetero);
-    state->npu     = amdoss_hetero_npu(state->hetero);
+    state->gpu     = kiln_hetero_gpu(state->hetero);
+    state->npu     = kiln_hetero_npu(state->hetero);
     state->has_npu = (state->npu != nullptr);
 
-    struct amdoss_gpu_ip_info gfx_ip = {};
-    if (amdoss_gpu_ip_info(state->gpu, AMDOSS_HW_IP_GFX, 0, &gfx_ip) == 0) {
+    struct kiln_gpu_ip_info gfx_ip = {};
+    if (kiln_gpu_ip_info(state->gpu, KILN_HW_IP_GFX, 0, &gfx_ip) == 0) {
         if (gfx_ip.major != 11u) {
-            GGML_LOG_WARN("AMDOSS: GPU GFX IP %u.%u is not GFX11 (in-process kernels require GFX11)\n",
+            GGML_LOG_WARN("KILN: GPU GFX IP %u.%u is not GFX11 (in-process kernels require GFX11)\n",
                           gfx_ip.major, gfx_ip.minor);
-            amdoss_hetero_close(state->hetero);
+            kiln_hetero_close(state->hetero);
             state->hetero = nullptr;
             state->gpu = nullptr;
             state->npu = nullptr;
@@ -563,13 +563,13 @@ static bool init_device_state_locked(amdoss_device_state * state) {
         }
     }
 
-    (void) amdoss_gpu_get_identity(state->gpu, &state->gpu_id);
+    (void) kiln_gpu_get_identity(state->gpu, &state->gpu_id);
     if (state->has_npu) {
-        (void) amdoss_npu_info(state->npu, &state->npu_id);
+        (void) kiln_npu_info(state->npu, &state->npu_id);
     }
 
-    struct amdoss_gpu_memory mem = {};
-    if (amdoss_gpu_get_memory(state->gpu, &mem) == 0) {
+    struct kiln_gpu_memory mem = {};
+    if (kiln_gpu_get_memory(state->gpu, &mem) == 0) {
         // Strix Halo / APUs expose a large GTT pool alongside a smaller UMA VRAM carveout (or have an NPU).
         state->is_igpu = state->has_npu || (mem.gtt_total > mem.vram_total);
     } else {
@@ -582,8 +582,8 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     // Apply shader-level glc/dlc coherence by default so KFD async dispatches can use
     // zero-MEC-stall acquire_scope=0 while staying 100% GL2-coherent across all CUs.
     // Read-only weight tiles in WMMA/tile64 prefill GEMMs skip glc/dlc so GL0/GL1 stays hot.
-    std::string asm_src = ggml_amdoss::build_gfx11_kernel_source(state->target_name.c_str());
-    const char * coh = std::getenv("GGML_AMDOSS_COH");
+    std::string asm_src = ggml_kiln::build_gfx11_kernel_source(state->target_name.c_str());
+    const char * coh = std::getenv("GGML_KILN_COH");
     const bool is_none = (coh && std::strcmp(coh, "none") == 0);
     const bool is_inv  = (coh && std::strcmp(coh, "inv")  == 0);
     const bool is_glc  = !is_none && !is_inv;
@@ -762,23 +762,23 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     }
     unsigned char * co_img = nullptr;
     size_t co_size = 0;
-    struct amdoss_co_diag diag = {};
-    rc = amdoss_co_assemble_source(asm_src.c_str(), &co_img, &co_size, &diag);
+    struct kiln_co_diag diag = {};
+    rc = kiln_co_assemble_source(asm_src.c_str(), &co_img, &co_size, &diag);
     if (rc != 0 || !co_img) {
-        GGML_LOG_ERROR("AMDOSS: failed to assemble GFX11 kernels for %s (rc=%d, line=%u: %s | '%s')\n",
+        GGML_LOG_ERROR("KILN: failed to assemble GFX11 kernels for %s (rc=%d, line=%u: %s | '%s')\n",
                        state->target_name.c_str(), rc, diag.line, diag.message, diag.text);
-        amdoss_hetero_close(state->hetero);
+        kiln_hetero_close(state->hetero);
         state->hetero = nullptr;
         state->gpu = nullptr;
         state->npu = nullptr;
         return false;
     }
 
-    rc = amdoss_gpu_code_object_load(state->gpu, co_img, co_size, &state->code_obj);
+    rc = kiln_gpu_code_object_load(state->gpu, co_img, co_size, &state->code_obj);
     std::free(co_img);
     if (rc != 0 || !state->code_obj) {
-        GGML_LOG_ERROR("AMDOSS: failed to load GFX11 code object (rc=%d)\n", rc);
-        amdoss_hetero_close(state->hetero);
+        GGML_LOG_ERROR("KILN: failed to load GFX11 code object (rc=%d)\n", rc);
+        kiln_hetero_close(state->hetero);
         state->hetero = nullptr;
         state->gpu = nullptr;
         state->npu = nullptr;
@@ -786,9 +786,9 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     }
 
     auto find_k = [&](const char * name) -> int {
-        int idx = amdoss_gpu_code_object_find_kernel(state->code_obj, name);
+        int idx = kiln_gpu_code_object_find_kernel(state->code_obj, name);
         if (idx < 0) {
-            GGML_LOG_ERROR("AMDOSS: missing kernel '%s' in assembled code object\n", name);
+            GGML_LOG_ERROR("KILN: missing kernel '%s' in assembled code object\n", name);
         } else {
             const size_t ui = static_cast<size_t>(idx);
             if (state->prof_k_names.size() <= ui) {
@@ -1117,9 +1117,9 @@ static bool init_device_state_locked(amdoss_device_state * state) {
         state->kernels.bitcos_mul_mat_id_t8 < 0 || state->kernels.bitcos_mul_mat_id_wmma < 0 ||
         state->kernels.l2_clip_f32          < 0 || state->kernels.concat_2d_b32        < 0 ||
         state->kernels.msg_gate_f32         < 0 || state->kernels.add_scale_f32        < 0) {
-        amdoss_gpu_code_object_free(state->code_obj);
+        kiln_gpu_code_object_free(state->code_obj);
         state->code_obj = nullptr;
-        amdoss_hetero_close(state->hetero);
+        kiln_hetero_close(state->hetero);
         state->hetero = nullptr;
         state->gpu = nullptr;
         state->npu = nullptr;
@@ -1129,13 +1129,13 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     char desc_buf[256];
     if (state->has_npu) {
         std::snprintf(desc_buf, sizeof(desc_buf),
-                      "amdoss %s (%u CUs, PCI %04x:%04x) + XDNA NPU (%ux%u)",
+                      "kiln %s (%u CUs, PCI %04x:%04x) + XDNA NPU (%ux%u)",
                       state->target_name.c_str(), state->gpu_id.compute_units,
                       state->gpu_id.pci_vendor_id, state->gpu_id.pci_device_id,
                       state->npu_id.aie_cols, state->npu_id.aie_rows);
     } else {
         std::snprintf(desc_buf, sizeof(desc_buf),
-                      "amdoss %s (%u CUs, PCI %04x:%04x)",
+                      "kiln %s (%u CUs, PCI %04x:%04x)",
                       state->target_name.c_str(), state->gpu_id.compute_units,
                       state->gpu_id.pci_vendor_id, state->gpu_id.pci_device_id);
     }
@@ -1146,23 +1146,23 @@ static bool init_device_state_locked(amdoss_device_state * state) {
     for (size_t p = 0; (p = asm_src.find("\n.kernel ", p)) != std::string::npos; p += 9) {
         ++n_kernels_asm;
     }
-    GGML_LOG_INFO("AMDOSS: initialized %s (%zu GFX11 kernels assembled in-memory, %zu bytes)\n",
+    GGML_LOG_INFO("KILN: initialized %s (%zu GFX11 kernels assembled in-memory, %zu bytes)\n",
                   state->dev_desc.c_str(), n_kernels_asm, co_size);
     return true;
 }
 
-static amdoss_device_state * get_device_state() {
-    static amdoss_device_state state;
+static kiln_device_state * get_device_state() {
+    static kiln_device_state state;
     std::lock_guard<std::mutex> lock(state.mutex);
     init_device_state_locked(&state);
     return &state;
 }
 
-static void clear_captured_graphs_locked(amdoss_device_state * state) {
+static void clear_captured_graphs_locked(kiln_device_state * state) {
     if (!state) return;
-    for (int g = 0; g < amdoss_device_state::MAX_CAPTURED_GRAPHS; ++g) {
+    for (int g = 0; g < kiln_device_state::MAX_CAPTURED_GRAPHS; ++g) {
         if (state->captured_graphs[g].graph) {
-            amdoss_gpu_graph_destroy(state->captured_graphs[g].graph);
+            kiln_gpu_graph_destroy(state->captured_graphs[g].graph);
             state->captured_graphs[g].graph = nullptr;
         }
         state->captured_graphs[g].n_nodes = 0;
@@ -1172,18 +1172,18 @@ static void clear_captured_graphs_locked(amdoss_device_state * state) {
     state->buf_alloc_gen++;
 }
 
-static void ensure_idle_locked(amdoss_device_state * state) {
+static void ensure_idle_locked(kiln_device_state * state) {
     if (state && state->gpu && state->pending_async) {
-        static const bool collect_stats = (std::getenv("GGML_AMDOSS_STATS") != nullptr);
+        static const bool collect_stats = (std::getenv("GGML_KILN_STATS") != nullptr);
         std::chrono::steady_clock::time_point wt0;
         if (collect_stats) wt0 = std::chrono::steady_clock::now();
-        int rc = amdoss_gpu_wait_idle(state->gpu, AMDOSS_WAIT_TIMEOUT_MS);
+        int rc = kiln_gpu_wait_idle(state->gpu, KILN_WAIT_TIMEOUT_MS);
         if (collect_stats) {
             state->prof_gpu_wait_ns += static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wt0).count());
         }
         if (rc != 0) {
-            GGML_LOG_ERROR("AMDOSS: amdoss_gpu_wait_idle failed (rc=%d)\n", rc);
+            GGML_LOG_ERROR("KILN: kiln_gpu_wait_idle failed (rc=%d)\n", rc);
         }
         state->pending_async = false;
         state->dirty_ranges.clear();
@@ -1191,7 +1191,7 @@ static void ensure_idle_locked(amdoss_device_state * state) {
     }
 }
 
-static void ensure_idle(amdoss_device_state * state) {
+static void ensure_idle(kiln_device_state * state) {
     if (!state) {
         return;
     }
@@ -1207,19 +1207,19 @@ static ggml_backend_buffer_t get_tensor_buffer(const struct ggml_tensor * t) {
     return t->view_src ? t->view_src->buffer : t->buffer;
 }
 
-static bool is_amdoss_buft(ggml_backend_buffer_type_t buft);
+static bool is_kiln_buft(ggml_backend_buffer_type_t buft);
 
 static bool resolve_tensor_va(const struct ggml_tensor * t,
                               uint64_t & out_va,
-                              amdoss_gpu_buffer *& out_bo) {
+                              kiln_gpu_buffer *& out_bo) {
     if (!t || !t->data) {
         return false;
     }
     ggml_backend_buffer_t buf = get_tensor_buffer(t);
-    if (!buf || !is_amdoss_buft(buf->buft)) {
+    if (!buf || !is_kiln_buft(buf->buft)) {
         return false;
     }
-    auto * bctx = static_cast<amdoss_buffer_context *>(buf->context);
+    auto * bctx = static_cast<kiln_buffer_context *>(buf->context);
     if (!bctx || !bctx->host_base || !bctx->gpu_bo) {
         return false;
     }
@@ -1237,13 +1237,13 @@ static bool resolve_tensor_va(const struct ggml_tensor * t,
     return true;
 }
 
-static const char * ggml_backend_amdoss_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+static const char * ggml_backend_kiln_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
-    return "AMDOSS0";
+    return "KILN0";
 }
 
-static void ggml_backend_amdoss_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    auto * bctx = static_cast<amdoss_buffer_context *>(buffer->context);
+static void ggml_backend_kiln_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    auto * bctx = static_cast<kiln_buffer_context *>(buffer->context);
     if (bctx) {
         if (bctx->state) {
             std::lock_guard<std::mutex> lock(bctx->state->mutex);
@@ -1251,56 +1251,56 @@ static void ggml_backend_amdoss_buffer_free_buffer(ggml_backend_buffer_t buffer)
             clear_captured_graphs_locked(bctx->state);
         }
         if (bctx->hbuf) {
-            amdoss_hetero_buffer_free(bctx->hbuf);
+            kiln_hetero_buffer_free(bctx->hbuf);
         }
         delete bctx;
     }
 }
 
-static void * ggml_backend_amdoss_buffer_get_base(ggml_backend_buffer_t buffer) {
-    auto * bctx = static_cast<amdoss_buffer_context *>(buffer->context);
+static void * ggml_backend_kiln_buffer_get_base(ggml_backend_buffer_t buffer) {
+    auto * bctx = static_cast<kiln_buffer_context *>(buffer->context);
     return bctx ? bctx->host_base : nullptr;
 }
 
-static void ggml_backend_amdoss_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+static void ggml_backend_kiln_buffer_memset_tensor(ggml_backend_buffer_t buffer,
                                                      struct ggml_tensor * tensor,
                                                      uint8_t value,
                                                      size_t offset,
                                                      size_t size) {
-    auto * bctx = static_cast<amdoss_buffer_context *>(buffer->context);
+    auto * bctx = static_cast<kiln_buffer_context *>(buffer->context);
     ensure_idle(bctx->state);
     std::memset(static_cast<uint8_t *>(tensor->data) + offset, value, size);
 }
 
-static void ggml_backend_amdoss_buffer_set_tensor(ggml_backend_buffer_t buffer,
+static void ggml_backend_kiln_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                   struct ggml_tensor * tensor,
                                                   const void * data,
                                                   size_t offset,
                                                   size_t size) {
-    auto * bctx = static_cast<amdoss_buffer_context *>(buffer->context);
+    auto * bctx = static_cast<kiln_buffer_context *>(buffer->context);
     ensure_idle(bctx->state);
     std::memcpy(static_cast<uint8_t *>(tensor->data) + offset, data, size);
 }
 
-static void ggml_backend_amdoss_buffer_get_tensor(ggml_backend_buffer_t buffer,
+static void ggml_backend_kiln_buffer_get_tensor(ggml_backend_buffer_t buffer,
                                                   const struct ggml_tensor * tensor,
                                                   void * data,
                                                   size_t offset,
                                                   size_t size) {
-    auto * bctx = static_cast<amdoss_buffer_context *>(buffer->context);
+    auto * bctx = static_cast<kiln_buffer_context *>(buffer->context);
     ensure_idle(bctx->state);
     std::memcpy(data, static_cast<const uint8_t *>(tensor->data) + offset, size);
 }
 
-static bool ggml_backend_amdoss_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
+static bool ggml_backend_kiln_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
                                                   const struct ggml_tensor * src,
                                                   struct ggml_tensor * dst) {
-    auto * bctx = static_cast<amdoss_buffer_context *>(buffer->context);
+    auto * bctx = static_cast<kiln_buffer_context *>(buffer->context);
     ggml_backend_buffer_t src_buf = get_tensor_buffer(src);
     if (!src_buf) {
         return false;
     }
-    if (ggml_backend_buffer_is_host(src_buf) || is_amdoss_buft(src_buf->buft)) {
+    if (ggml_backend_buffer_is_host(src_buf) || is_kiln_buft(src_buf->buft)) {
         ensure_idle(bctx->state);
         std::memcpy(dst->data, src->data, ggml_nbytes(src));
         return true;
@@ -1308,87 +1308,87 @@ static bool ggml_backend_amdoss_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
     return false;
 }
 
-static void ggml_backend_amdoss_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
-    auto * bctx = static_cast<amdoss_buffer_context *>(buffer->context);
+static void ggml_backend_kiln_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    auto * bctx = static_cast<kiln_buffer_context *>(buffer->context);
     ensure_idle(bctx->state);
     if (bctx->host_base && buffer->size > 0) {
         std::memset(bctx->host_base, value, buffer->size);
     }
 }
 
-static const struct ggml_backend_buffer_i ggml_backend_amdoss_buffer_i = {
-    /* .free_buffer   = */ ggml_backend_amdoss_buffer_free_buffer,
-    /* .get_base      = */ ggml_backend_amdoss_buffer_get_base,
+static const struct ggml_backend_buffer_i ggml_backend_kiln_buffer_i = {
+    /* .free_buffer   = */ ggml_backend_kiln_buffer_free_buffer,
+    /* .get_base      = */ ggml_backend_kiln_buffer_get_base,
     /* .init_tensor   = */ NULL,
-    /* .memset_tensor = */ ggml_backend_amdoss_buffer_memset_tensor,
-    /* .set_tensor    = */ ggml_backend_amdoss_buffer_set_tensor,
-    /* .get_tensor    = */ ggml_backend_amdoss_buffer_get_tensor,
+    /* .memset_tensor = */ ggml_backend_kiln_buffer_memset_tensor,
+    /* .set_tensor    = */ ggml_backend_kiln_buffer_set_tensor,
+    /* .get_tensor    = */ ggml_backend_kiln_buffer_get_tensor,
     /* .set_tensor_2d = */ NULL,
     /* .get_tensor_2d = */ NULL,
-    /* .cpy_tensor    = */ ggml_backend_amdoss_buffer_cpy_tensor,
-    /* .clear         = */ ggml_backend_amdoss_buffer_clear,
+    /* .cpy_tensor    = */ ggml_backend_kiln_buffer_cpy_tensor,
+    /* .clear         = */ ggml_backend_kiln_buffer_clear,
     /* .reset         = */ NULL,
     /* .set_tensor_n  = */ NULL,
     /* .get_tensor_n  = */ NULL,
     /* .cpy_tensor_n  = */ NULL,
 };
 
-static ggml_backend_buffer_t ggml_backend_amdoss_buffer_type_alloc_buffer(
+static ggml_backend_buffer_t ggml_backend_kiln_buffer_type_alloc_buffer(
         ggml_backend_buffer_type_t buft, size_t size) {
-    auto * state = static_cast<amdoss_device_state *>(buft->context);
+    auto * state = static_cast<kiln_device_state *>(buft->context);
     if (!state || !state->available || !state->hetero) {
         return nullptr;
     }
 
     const size_t req_size = std::max<size_t>(size, 4096u);
-    amdoss_hetero_buffer * hbuf = nullptr;
+    kiln_hetero_buffer * hbuf = nullptr;
     bool is_shared = false;
 
     // Default to GPU-only GTT buffers to avoid unnecessary DMA-BUF export/NPU import overhead
-    // on every activation/KV allocation. Set GGML_AMDOSS_NPU_SHARED_BUFFERS=1 to enable zero-copy
+    // on every activation/KV allocation. Set GGML_KILN_NPU_SHARED_BUFFERS=1 to enable zero-copy
     // CPU+GPU+NPU shared DMA-BUF for buffers <= 256 MiB.
     const bool try_shared = state->has_npu &&
-                            (std::getenv("GGML_AMDOSS_NPU_SHARED_BUFFERS") != nullptr) &&
+                            (std::getenv("GGML_KILN_NPU_SHARED_BUFFERS") != nullptr) &&
                             (req_size <= (256ull * 1024ull * 1024ull));
 
     int rc = -1;
     if (try_shared) {
-        rc = amdoss_hetero_buffer_alloc(state->hetero, req_size, AMDOSS_HETERO_BUF_SHARED, &hbuf);
+        rc = kiln_hetero_buffer_alloc(state->hetero, req_size, KILN_HETERO_BUF_SHARED, &hbuf);
         if (rc == 0 && hbuf) {
             is_shared = true;
         }
     }
     if (rc != 0 || !hbuf) {
-        rc = amdoss_hetero_buffer_alloc(state->hetero, req_size, AMDOSS_HETERO_BUF_GPU_ONLY, &hbuf);
+        rc = kiln_hetero_buffer_alloc(state->hetero, req_size, KILN_HETERO_BUF_GPU_ONLY, &hbuf);
     }
     if (rc != 0 || !hbuf) {
-        GGML_LOG_ERROR("AMDOSS: failed to allocate %zu bytes (rc=%d)\n", req_size, rc);
+        GGML_LOG_ERROR("KILN: failed to allocate %zu bytes (rc=%d)\n", req_size, rc);
         return nullptr;
     }
 
-    auto * bctx = new amdoss_buffer_context();
+    auto * bctx = new kiln_buffer_context();
     bctx->state     = state;
     bctx->hbuf      = hbuf;
-    bctx->host_base = amdoss_hetero_buffer_host(hbuf);
-    bctx->gpu_bo    = amdoss_hetero_buffer_gpu(hbuf);
-    bctx->gpu_va    = amdoss_hetero_buffer_gpu_address(hbuf);
-    bctx->npu_va    = amdoss_hetero_buffer_npu_address(hbuf);
+    bctx->host_base = kiln_hetero_buffer_host(hbuf);
+    bctx->gpu_bo    = kiln_hetero_buffer_gpu(hbuf);
+    bctx->gpu_va    = kiln_hetero_buffer_gpu_address(hbuf);
+    bctx->npu_va    = kiln_hetero_buffer_npu_address(hbuf);
     bctx->alloc_sz  = req_size;
     bctx->shared    = is_shared;
 
-    return ggml_backend_buffer_init(buft, ggml_backend_amdoss_buffer_i, bctx, size);
+    return ggml_backend_buffer_init(buft, ggml_backend_kiln_buffer_i, bctx, size);
 }
 
-static size_t ggml_backend_amdoss_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+static size_t ggml_backend_kiln_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     return 256;
 }
 
-static size_t ggml_backend_amdoss_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
-    auto * state = static_cast<amdoss_device_state *>(buft->context);
+static size_t ggml_backend_kiln_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+    auto * state = static_cast<kiln_device_state *>(buft->context);
     if (state && state->gpu) {
-        struct amdoss_gpu_memory mem = {};
-        if (amdoss_gpu_get_memory(state->gpu, &mem) == 0 && mem.gtt_total > 0) {
+        struct kiln_gpu_memory mem = {};
+        if (kiln_gpu_get_memory(state->gpu, &mem) == 0 && mem.gtt_total > 0) {
             // Allow single buffers up to half of total GTT (capped at 4 GiB to stay safe with DRM).
             return static_cast<size_t>(std::min<uint64_t>(mem.gtt_total / 2u, 4ull * 1024ull * 1024ull * 1024ull));
         }
@@ -1396,25 +1396,25 @@ static size_t ggml_backend_amdoss_buffer_type_get_max_size(ggml_backend_buffer_t
     return 2ull * 1024ull * 1024ull * 1024ull;
 }
 
-static bool ggml_backend_amdoss_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+static bool ggml_backend_kiln_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     return false;
 }
 
-static const struct ggml_backend_buffer_type_i ggml_backend_amdoss_buffer_type_i = {
-    /* .get_name         = */ ggml_backend_amdoss_buffer_type_get_name,
-    /* .alloc_buffer     = */ ggml_backend_amdoss_buffer_type_alloc_buffer,
+static const struct ggml_backend_buffer_type_i ggml_backend_kiln_buffer_type_i = {
+    /* .get_name         = */ ggml_backend_kiln_buffer_type_get_name,
+    /* .alloc_buffer     = */ ggml_backend_kiln_buffer_type_alloc_buffer,
     /* .alloc_buffer_n   = */ NULL,
-    /* .get_alignment    = */ ggml_backend_amdoss_buffer_type_get_alignment,
-    /* .get_max_size     = */ ggml_backend_amdoss_buffer_type_get_max_size,
+    /* .get_alignment    = */ ggml_backend_kiln_buffer_type_get_alignment,
+    /* .get_max_size     = */ ggml_backend_kiln_buffer_type_get_max_size,
     /* .get_alloc_size   = */ NULL,
     /* .get_alloc_size_n = */ NULL,
-    /* .is_host          = */ ggml_backend_amdoss_buffer_type_is_host,
+    /* .is_host          = */ ggml_backend_kiln_buffer_type_is_host,
 };
 
-static bool is_amdoss_buft(ggml_backend_buffer_type_t buft) {
+static bool is_kiln_buft(ggml_backend_buffer_type_t buft) {
     return buft != nullptr &&
-           buft->iface.get_name == ggml_backend_amdoss_buffer_type_get_name;
+           buft->iface.get_name == ggml_backend_kiln_buffer_type_get_name;
 }
 
 // ============================================================================
@@ -1496,7 +1496,7 @@ static bool fits_u32_size(size_t v) {
     return v <= static_cast<size_t>(UINT32_MAX);
 }
 
-static bool amdoss_supports_op_impl(const struct ggml_tensor * op) {
+static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
     if (!op) {
         return false;
     }
@@ -2229,13 +2229,13 @@ static bool amdoss_supports_op_impl(const struct ggml_tensor * op) {
     }
 }
 
-static int launch_async_locked(amdoss_device_state * state,
+static int launch_async_locked(kiln_device_state * state,
                                int kernel_index,
                                uint32_t wg_x,
                                uint32_t grid_x,
                                uint32_t grid_y,
                                const void * kernarg,
-                               amdoss_gpu_buffer * const * bufs,
+                               kiln_gpu_buffer * const * bufs,
                                uint32_t buf_count,
                                int barrier,
                                uint32_t grid_z = 1u) {
@@ -2243,7 +2243,7 @@ static int launch_async_locked(amdoss_device_state * state,
         return 0;
     }
     // Deduplicate buffer list for PM4 fallback safety.
-    amdoss_gpu_buffer * unique_bufs[16];
+    kiln_gpu_buffer * unique_bufs[16];
     uint32_t nunique = 0;
     for (uint32_t i = 0; i < buf_count && nunique < 16; ++i) {
         if (!bufs[i]) continue;
@@ -2259,7 +2259,7 @@ static int launch_async_locked(amdoss_device_state * state,
         }
     }
 
-    struct amdoss_gpu_kernel k = {};
+    struct kiln_gpu_kernel k = {};
     k.kernel_index       = kernel_index;
     k.workgroup_size[0]  = wg_x;
     k.workgroup_size[1]  = 1u;
@@ -2297,24 +2297,24 @@ static int launch_async_locked(amdoss_device_state * state,
         }
     }
 
-    static const bool kprofile = (std::getenv("GGML_AMDOSS_KPROFILE") != nullptr);
+    static const bool kprofile = (std::getenv("GGML_KILN_KPROFILE") != nullptr);
     std::chrono::steady_clock::time_point kt0;
     if (kprofile) {
         if (state->pending_async) {
-            (void) amdoss_gpu_flush(state->gpu);
-            (void) amdoss_gpu_wait_idle(state->gpu, AMDOSS_WAIT_TIMEOUT_MS);
+            (void) kiln_gpu_flush(state->gpu);
+            (void) kiln_gpu_wait_idle(state->gpu, KILN_WAIT_TIMEOUT_MS);
             state->pending_async = false;
         }
         kt0 = std::chrono::steady_clock::now();
     }
-    int rc = amdoss_gpu_launch_kernel_async(state->gpu, state->code_obj, &k, eff_barrier);
+    int rc = kiln_gpu_launch_kernel_async(state->gpu, state->code_obj, &k, eff_barrier);
     if (rc == 0) {
         state->pending_async = true;
         state->prof_launches++;
         if (eff_barrier) state->prof_barriers++;
         if (kprofile) {
-            (void) amdoss_gpu_flush(state->gpu);
-            (void) amdoss_gpu_wait_idle(state->gpu, AMDOSS_WAIT_TIMEOUT_MS);
+            (void) kiln_gpu_flush(state->gpu);
+            (void) kiln_gpu_wait_idle(state->gpu, KILN_WAIT_TIMEOUT_MS);
             state->pending_async = false;
             const uint64_t dt = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - kt0).count());
@@ -2333,7 +2333,7 @@ static uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
     return (a + b - 1u) / b;
 }
 
-static bool ranges_overlap(const amdoss_va_range & a, const amdoss_va_range & b);
+static bool ranges_overlap(const kiln_va_range & a, const kiln_va_range & b);
 
 
 struct ka_quantize_q8_1_fast_t {
@@ -2347,16 +2347,16 @@ struct ka_quantize_q8_1_fast_t {
 
 static bool use_q4_dot4_enabled() {
     static const int en = []() {
-        const char * e = std::getenv("GGML_AMDOSS_Q4_DOT4");
+        const char * e = std::getenv("GGML_KILN_Q4_DOT4");
         return (!e || std::strcmp(e, "0") != 0) ? 1 : 0;
     }();
     return en != 0;
 }
 
-static bool ensure_q8_1_locked(amdoss_device_state * state,
-                               uint64_t x_va, amdoss_gpu_buffer * x_bo,
+static bool ensure_q8_1_locked(kiln_device_state * state,
+                               uint64_t x_va, kiln_gpu_buffer * x_bo,
                                uint32_t K, uint32_t n_rows, uint32_t x_stride,
-                               uint64_t & out_q8_va, amdoss_gpu_buffer *& out_q8_bo,
+                               uint64_t & out_q8_va, kiln_gpu_buffer *& out_q8_bo,
                                uint32_t & out_q8_stride) {
     if ((K & 31u) != 0u || K == 0u || n_rows == 0u) return false;
     const uint32_t n_blocks  = K / 32u;
@@ -2367,7 +2367,7 @@ static bool ensure_q8_1_locked(amdoss_device_state * state,
     for (int s = 0; s < 16; ++s) {
         auto & sl = state->q8_1_cache[s];
         if (sl.bo && sl.x_va == x_va && sl.K == K && sl.n_rows == n_rows && (n_rows == 1u || sl.x_stride == x_stride)) {
-            out_q8_va     = amdoss_gpu_buffer_address(sl.bo);
+            out_q8_va     = kiln_gpu_buffer_address(sl.bo);
             out_q8_bo     = sl.bo;
             out_q8_stride = sl.q8_stride;
             return true;
@@ -2382,18 +2382,18 @@ static bool ensure_q8_1_locked(amdoss_device_state * state,
         ensure_idle_locked(state);
         clear_captured_graphs_locked(state);
         if (sl.bo) {
-            amdoss_gpu_buffer_free(sl.bo);
+            kiln_gpu_buffer_free(sl.bo);
             sl.bo = nullptr;
             sl.sz = 0;
         }
-        if (amdoss_gpu_buffer_alloc(state->gpu, req_bytes, AMDOSS_GPU_HEAP_GTT, &sl.bo) != 0) {
+        if (kiln_gpu_buffer_alloc(state->gpu, req_bytes, KILN_GPU_HEAP_GTT, &sl.bo) != 0) {
             return false;
         }
         sl.sz   = req_bytes;
         sl.x_va = 0;
     }
 
-    const uint64_t q8_va = amdoss_gpu_buffer_address(sl.bo);
+    const uint64_t q8_va = kiln_gpu_buffer_address(sl.bo);
     ka_quantize_q8_1_fast_t qka = {};
     qka.x_va     = x_va;
     qka.y_va     = q8_va;
@@ -2401,7 +2401,7 @@ static bool ensure_q8_1_locked(amdoss_device_state * state,
     qka.x_stride = x_stride;
     qka.y_stride = q8_stride;
     qka.n_rows   = n_rows;
-    amdoss_gpu_buffer * qbufs[2] = { x_bo, sl.bo };
+    kiln_gpu_buffer * qbufs[2] = { x_bo, sl.bo };
     int qrc = launch_async_locked(state, state->kernels.quantize_f32_to_q8_1_fast,
                                   128u, div_ceil_u32(n_blocks, 4u), n_rows,
                                   &qka, qbufs, 2u, 4);
@@ -2422,9 +2422,9 @@ static bool ensure_q8_1_locked(amdoss_device_state * state,
 }
 
 // Reserve a q8_1_cache slot for a producer kernel that writes q8_1_fast directly alongside f32!
-static bool alloc_q8_1_slot_locked(amdoss_device_state * state,
+static bool alloc_q8_1_slot_locked(kiln_device_state * state,
                                    uint64_t /*dst_f32_va*/, uint32_t K, uint32_t n_rows, uint32_t dst_stride,
-                                   uint64_t & out_q8_va, amdoss_gpu_buffer *& out_q8_bo,
+                                   uint64_t & out_q8_va, kiln_gpu_buffer *& out_q8_bo,
                                    uint32_t & out_q8_stride, int & out_slot_idx) {
     if ((K & 31u) != 0u || K == 0u || n_rows == 0u) return false;
     const uint32_t n_blocks  = K / 32u;
@@ -2436,8 +2436,8 @@ static bool alloc_q8_1_slot_locked(amdoss_device_state * state,
     if (!sl.bo || sl.sz < req_bytes) {
         ensure_idle_locked(state);
         clear_captured_graphs_locked(state);
-        if (sl.bo) { amdoss_gpu_buffer_free(sl.bo); sl.bo = nullptr; sl.sz = 0; }
-        if (amdoss_gpu_buffer_alloc(state->gpu, req_bytes, AMDOSS_GPU_HEAP_GTT, &sl.bo) != 0) return false;
+        if (sl.bo) { kiln_gpu_buffer_free(sl.bo); sl.bo = nullptr; sl.sz = 0; }
+        if (kiln_gpu_buffer_alloc(state->gpu, req_bytes, KILN_GPU_HEAP_GTT, &sl.bo) != 0) return false;
         sl.sz   = req_bytes;
         sl.x_va = 0;
     }
@@ -2447,14 +2447,14 @@ static bool alloc_q8_1_slot_locked(amdoss_device_state * state,
     sl.n_rows    = n_rows;
     sl.x_stride  = dst_stride;
     sl.q8_stride = q8_stride;
-    out_q8_va     = amdoss_gpu_buffer_address(sl.bo);
+    out_q8_va     = kiln_gpu_buffer_address(sl.bo);
     out_q8_bo     = sl.bo;
     out_q8_stride = q8_stride;
     out_slot_idx  = slot_idx;
     return true;
 }
 
-static bool has_q8_1_cached_locked(amdoss_device_state * state, uint64_t x_va, uint32_t K, uint32_t n_rows) {
+static bool has_q8_1_cached_locked(kiln_device_state * state, uint64_t x_va, uint32_t K, uint32_t n_rows) {
     for (int s = 0; s < 16; ++s) {
         const auto & sl = state->q8_1_cache[s];
         if (sl.bo && sl.x_va == x_va && sl.K == K && sl.n_rows == n_rows) return true;
@@ -2462,9 +2462,9 @@ static bool has_q8_1_cached_locked(amdoss_device_state * state, uint64_t x_va, u
     return false;
 }
 
-static bool alloc_q8_pq_slot_locked(amdoss_device_state * state,
+static bool alloc_q8_pq_slot_locked(kiln_device_state * state,
                                     uint64_t /*dst_f32_va*/, uint32_t K, uint32_t n_rows, uint32_t dst_stride,
-                                    uint64_t & out_q8_va, amdoss_gpu_buffer *& out_q8_bo,
+                                    uint64_t & out_q8_va, kiln_gpu_buffer *& out_q8_bo,
                                     uint32_t & out_q8_stride, int & out_slot_idx) {
     if ((K & 127u) != 0u || K == 0u || n_rows == 0u) return false;
     const uint32_t n_blocks  = K / 128u;
@@ -2476,8 +2476,8 @@ static bool alloc_q8_pq_slot_locked(amdoss_device_state * state,
     if (!sl.bo || sl.sz < req_bytes) {
         ensure_idle_locked(state);
         clear_captured_graphs_locked(state);
-        if (sl.bo) { amdoss_gpu_buffer_free(sl.bo); sl.bo = nullptr; sl.sz = 0; }
-        if (amdoss_gpu_buffer_alloc(state->gpu, req_bytes, AMDOSS_GPU_HEAP_GTT, &sl.bo) != 0) return false;
+        if (sl.bo) { kiln_gpu_buffer_free(sl.bo); sl.bo = nullptr; sl.sz = 0; }
+        if (kiln_gpu_buffer_alloc(state->gpu, req_bytes, KILN_GPU_HEAP_GTT, &sl.bo) != 0) return false;
         sl.sz   = req_bytes;
         sl.x_va = 0;
     }
@@ -2487,7 +2487,7 @@ static bool alloc_q8_pq_slot_locked(amdoss_device_state * state,
     sl.n_rows    = n_rows;
     sl.x_stride  = dst_stride;
     sl.q8_stride = q8_stride;
-    out_q8_va     = amdoss_gpu_buffer_address(sl.bo);
+    out_q8_va     = kiln_gpu_buffer_address(sl.bo);
     out_q8_bo     = sl.bo;
     out_q8_stride = q8_stride;
     out_slot_idx  = slot_idx;
@@ -2495,10 +2495,10 @@ static bool alloc_q8_pq_slot_locked(amdoss_device_state * state,
 }
 
 // Cached FWHT-128 + Q8_PQ128 (144 B / 128 floats) quantizer for PQ4_1 decode kernels.
-static bool ensure_q8_pq_locked(amdoss_device_state * state,
-                                uint64_t x_va, amdoss_gpu_buffer * x_bo,
+static bool ensure_q8_pq_locked(kiln_device_state * state,
+                                uint64_t x_va, kiln_gpu_buffer * x_bo,
                                 uint32_t K, uint32_t n_rows, uint32_t x_stride,
-                                uint64_t & out_q8_va, amdoss_gpu_buffer *& out_q8_bo,
+                                uint64_t & out_q8_va, kiln_gpu_buffer *& out_q8_bo,
                                 uint32_t & out_q8_stride) {
     if ((K & 127u) != 0u || K == 0u || n_rows == 0u) return false;
     const uint32_t n_blocks  = K / 128u;
@@ -2509,7 +2509,7 @@ static bool ensure_q8_pq_locked(amdoss_device_state * state,
     for (int s = 0; s < 16; ++s) {
         auto & sl = state->q8_pq_cache[s];
         if (sl.bo && sl.x_va == x_va && sl.K == K && sl.n_rows == n_rows && (n_rows == 1u || sl.x_stride == x_stride)) {
-            out_q8_va     = amdoss_gpu_buffer_address(sl.bo);
+            out_q8_va     = kiln_gpu_buffer_address(sl.bo);
             out_q8_bo     = sl.bo;
             out_q8_stride = sl.q8_stride;
             return true;
@@ -2522,13 +2522,13 @@ static bool ensure_q8_pq_locked(amdoss_device_state * state,
     if (!sl.bo || sl.sz < req_bytes) {
         ensure_idle_locked(state);
         clear_captured_graphs_locked(state);
-        if (sl.bo) { amdoss_gpu_buffer_free(sl.bo); sl.bo = nullptr; sl.sz = 0; }
-        if (amdoss_gpu_buffer_alloc(state->gpu, req_bytes, AMDOSS_GPU_HEAP_GTT, &sl.bo) != 0) return false;
+        if (sl.bo) { kiln_gpu_buffer_free(sl.bo); sl.bo = nullptr; sl.sz = 0; }
+        if (kiln_gpu_buffer_alloc(state->gpu, req_bytes, KILN_GPU_HEAP_GTT, &sl.bo) != 0) return false;
         sl.sz   = req_bytes;
         sl.x_va = 0;
     }
 
-    const uint64_t q8_va = amdoss_gpu_buffer_address(sl.bo);
+    const uint64_t q8_va = kiln_gpu_buffer_address(sl.bo);
     ka_quantize_q8_1_fast_t qka = {};
     qka.x_va     = x_va;
     qka.y_va     = q8_va;
@@ -2536,7 +2536,7 @@ static bool ensure_q8_pq_locked(amdoss_device_state * state,
     qka.x_stride = x_stride;
     qka.y_stride = q8_stride;
     qka.n_rows   = n_rows;
-    amdoss_gpu_buffer * qbufs[2] = { x_bo, sl.bo };
+    kiln_gpu_buffer * qbufs[2] = { x_bo, sl.bo };
     int qrc = launch_async_locked(state, state->kernels.quantize_f32_to_q8_pq128,
                                   128u, div_ceil_u32(n_blocks, 4u), n_rows,
                                   &qka, qbufs, 2u, 4);
@@ -2556,10 +2556,10 @@ static bool ensure_q8_pq_locked(amdoss_device_state * state,
 }
 
 // Cached FWHT-128 -> F32 activation rotation for PQ4_1 WMMA prefill kernels.
-static bool ensure_fwht_f32_locked(amdoss_device_state * state,
-                                   uint64_t x_va, amdoss_gpu_buffer * x_bo,
+static bool ensure_fwht_f32_locked(kiln_device_state * state,
+                                   uint64_t x_va, kiln_gpu_buffer * x_bo,
                                    uint32_t K, uint32_t n_rows, uint32_t x_stride,
-                                   uint64_t & out_y_va, amdoss_gpu_buffer *& out_y_bo,
+                                   uint64_t & out_y_va, kiln_gpu_buffer *& out_y_bo,
                                    uint32_t & out_y_stride) {
     if ((K & 127u) != 0u || K == 0u || n_rows == 0u) return false;
     const uint32_t n_blocks = K / 128u;
@@ -2570,7 +2570,7 @@ static bool ensure_fwht_f32_locked(amdoss_device_state * state,
     for (int s = 0; s < 4; ++s) {
         auto & sl = state->fwht_f32_cache[s];
         if (sl.bo && sl.x_va == x_va && sl.K == K && sl.n_rows == n_rows && (n_rows == 1u || sl.x_stride == x_stride)) {
-            out_y_va     = amdoss_gpu_buffer_address(sl.bo);
+            out_y_va     = kiln_gpu_buffer_address(sl.bo);
             out_y_bo     = sl.bo;
             out_y_stride = sl.q8_stride;
             return true;
@@ -2583,13 +2583,13 @@ static bool ensure_fwht_f32_locked(amdoss_device_state * state,
     if (!sl.bo || sl.sz < req_bytes) {
         ensure_idle_locked(state);
         clear_captured_graphs_locked(state);
-        if (sl.bo) { amdoss_gpu_buffer_free(sl.bo); sl.bo = nullptr; sl.sz = 0; }
-        if (amdoss_gpu_buffer_alloc(state->gpu, req_bytes, AMDOSS_GPU_HEAP_GTT, &sl.bo) != 0) return false;
+        if (sl.bo) { kiln_gpu_buffer_free(sl.bo); sl.bo = nullptr; sl.sz = 0; }
+        if (kiln_gpu_buffer_alloc(state->gpu, req_bytes, KILN_GPU_HEAP_GTT, &sl.bo) != 0) return false;
         sl.sz   = req_bytes;
         sl.x_va = 0;
     }
 
-    const uint64_t y_va = amdoss_gpu_buffer_address(sl.bo);
+    const uint64_t y_va = kiln_gpu_buffer_address(sl.bo);
     ka_quantize_q8_1_fast_t qka = {};
     qka.x_va     = x_va;
     qka.y_va     = y_va;
@@ -2597,7 +2597,7 @@ static bool ensure_fwht_f32_locked(amdoss_device_state * state,
     qka.x_stride = x_stride;
     qka.y_stride = y_stride;
     qka.n_rows   = n_rows;
-    amdoss_gpu_buffer * qbufs[2] = { x_bo, sl.bo };
+    kiln_gpu_buffer * qbufs[2] = { x_bo, sl.bo };
     int qrc = launch_async_locked(state, state->kernels.fwht128_f32_to_f32,
                                   128u, div_ceil_u32(n_blocks, 4u), n_rows,
                                   &qka, qbufs, 2u, 4);
@@ -2617,11 +2617,11 @@ static bool ensure_fwht_f32_locked(amdoss_device_state * state,
 }
 
 // Build (or reuse 2-slot LRU cached) GPU 8- or 16-token expert batching plan for ids[n_used, n_tok].
-static bool ensure_moe_plan_locked(amdoss_device_state * state,
-                                   uint64_t ids_va, amdoss_gpu_buffer * ids_bo,
+static bool ensure_moe_plan_locked(kiln_device_state * state,
+                                   uint64_t ids_va, kiln_gpu_buffer * ids_bo,
                                    uint32_t ids_nb0, uint32_t ids_nb1,
                                    uint32_t n_used, uint32_t n_tok, uint32_t n_expert,
-                                   uint64_t & out_tasks_va, amdoss_gpu_buffer *& out_tasks_bo,
+                                   uint64_t & out_tasks_va, kiln_gpu_buffer *& out_tasks_bo,
                                    uint32_t & out_max_tasks, uint32_t batch_sz = 8u,
                                    bool skip_invalid = false) {
     const uint32_t n_pairs    = n_used * n_tok;
@@ -2635,7 +2635,7 @@ static bool ensure_moe_plan_locked(amdoss_device_state * state,
         if (sl.bo && sl.ids_va == ids_va && sl.n_used == n_used &&
             sl.n_tok == n_tok && sl.n_expert == n_exp_key &&
             sl.max_tasks == max_tasks && sl.batch_sz == batch_sz) {
-            out_tasks_va  = amdoss_gpu_buffer_address(sl.bo);
+            out_tasks_va  = kiln_gpu_buffer_address(sl.bo);
             out_tasks_bo  = sl.bo;
             out_max_tasks = max_tasks;
             return true;
@@ -2650,19 +2650,19 @@ static bool ensure_moe_plan_locked(amdoss_device_state * state,
         ensure_idle_locked(state);
         clear_captured_graphs_locked(state);
         if (sl.bo) {
-            amdoss_gpu_buffer_free(sl.bo);
+            kiln_gpu_buffer_free(sl.bo);
             sl.bo = nullptr;
             sl.sz = 0;
         }
-        if (amdoss_gpu_buffer_alloc(state->gpu, req_bytes, AMDOSS_GPU_HEAP_GTT, &sl.bo) != 0) {
+        if (kiln_gpu_buffer_alloc(state->gpu, req_bytes, KILN_GPU_HEAP_GTT, &sl.bo) != 0) {
             return false;
         }
         sl.sz     = req_bytes;
         sl.ids_va = 0;
     }
 
-    const uint64_t tva = amdoss_gpu_buffer_address(sl.bo);
-    ggml_amdoss::ka_moe_plan_t pka = {};
+    const uint64_t tva = kiln_gpu_buffer_address(sl.bo);
+    ggml_kiln::ka_moe_plan_t pka = {};
     pka.ids_va    = ids_va;
     pka.tasks_va  = tva;
     pka.n_used    = n_used;
@@ -2671,7 +2671,7 @@ static bool ensure_moe_plan_locked(amdoss_device_state * state,
     pka.max_tasks = max_tasks;
     pka.ids_nb0   = ids_nb0;
     pka.ids_nb1   = ids_nb1;
-    amdoss_gpu_buffer * pbufs[2] = { ids_bo, sl.bo };
+    kiln_gpu_buffer * pbufs[2] = { ids_bo, sl.bo };
     const int pkidx = (batch_sz == 32u) ? state->kernels.moe_plan_t32 :
                       ((batch_sz == 16u) ? state->kernels.moe_plan_t16 : state->kernels.moe_plan_t8);
     const uint32_t plan_wg = (batch_sz == 32u) ? 256u : 64u;
@@ -2691,7 +2691,7 @@ static bool ensure_moe_plan_locked(amdoss_device_state * state,
     return true;
 }
 
-static enum ggml_status dispatch_bitcos_locked(amdoss_device_state * state,
+static enum ggml_status dispatch_bitcos_locked(kiln_device_state * state,
                                                const struct ggml_tensor * op,
                                                const struct ggml_tensor * csr_op,
                                                const struct ggml_tensor * out_op) {
@@ -2705,8 +2705,8 @@ static enum ggml_status dispatch_bitcos_locked(amdoss_device_state * state,
     const struct ggml_tensor * bias       = is_id ? op->src[6] : op->src[5];
 
     uint64_t vabm = 0, vasg = 0, vaoff = 0, vasc = 0, vax = 0, vaids = 0, vab = 0, vad = 0;
-    amdoss_gpu_buffer * bobm = nullptr, * bosg = nullptr, * booff = nullptr, * bosc = nullptr;
-    amdoss_gpu_buffer * box = nullptr, * boids = nullptr, * bob = nullptr, * bod = nullptr;
+    kiln_gpu_buffer * bobm = nullptr, * bosg = nullptr, * booff = nullptr, * bosc = nullptr;
+    kiln_gpu_buffer * box = nullptr, * boids = nullptr, * bob = nullptr, * bod = nullptr;
     if (!resolve_tensor_va(bitmap, vabm, bobm) || !resolve_tensor_va(signs, vasg, bosg) ||
         !resolve_tensor_va(row_nz_off, vaoff, booff) || !resolve_tensor_va(scales, vasc, bosc) ||
         !resolve_tensor_va(x, vax, box) || !resolve_tensor_va(out_op, vad, bod)) {
@@ -2716,7 +2716,7 @@ static enum ggml_status dispatch_bitcos_locked(amdoss_device_state * state,
     if (bias && !resolve_tensor_va(bias, vab, bob)) return GGML_STATUS_FAILED;
 
     uint64_t varp = 0, vaci = 0, vacv = 0;
-    amdoss_gpu_buffer * borp = nullptr, * boci = nullptr, * bocv = nullptr;
+    kiln_gpu_buffer * borp = nullptr, * boci = nullptr, * bocv = nullptr;
     bool has_csr = false;
     bool csr_f16 = false;
     if (csr_op && csr_op->src[1]->ne[0] > 0) {
@@ -2743,7 +2743,7 @@ static enum ggml_status dispatch_bitcos_locked(amdoss_device_state * state,
     const bool has_bias      = (bias != nullptr);
     const bool bias_f16      = has_bias && (bias->type == GGML_TYPE_F16);
 
-    ggml_amdoss::ka_bitcos_t ka = {};
+    ggml_kiln::ka_bitcos_t ka = {};
     ka.bm_va        = vabm;
     ka.sg_va        = vasg;
     ka.off_va       = vaoff;
@@ -2776,7 +2776,7 @@ static enum ggml_status dispatch_bitcos_locked(amdoss_device_state * state,
     ka.dst_nb1      = is_id ? static_cast<uint32_t>(out_op->nb[1]) : 0u;
     ka.dst_nb2      = is_id ? static_cast<uint32_t>(out_op->nb[2]) : static_cast<uint32_t>(out_op->nb[1]);
 
-    amdoss_gpu_buffer * bufs[12] = { bobm, bosg, booff, bosc, box, bod, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    kiln_gpu_buffer * bufs[12] = { bobm, bosg, booff, bosc, box, bod, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     uint32_t nbufs = 6u;
     if (boids) bufs[nbufs++] = boids;
     if (bob)   bufs[nbufs++] = bob;
@@ -2788,7 +2788,7 @@ static enum ggml_status dispatch_bitcos_locked(amdoss_device_state * state,
 
     if (is_id && n_tok >= 4u && n_expert <= 1024u && n_used <= 256u) {
         uint64_t tva = 0;
-        amdoss_gpu_buffer * tbo = nullptr;
+        kiln_gpu_buffer * tbo = nullptr;
         uint32_t max_tasks = 0;
         if (ensure_moe_plan_locked(state, vaids, boids, ka.ids_nb0, ka.ids_nb1,
                                    n_used, n_tok, n_expert, tva, tbo, max_tasks, 32u)) {
@@ -2807,7 +2807,7 @@ static enum ggml_status dispatch_bitcos_locked(amdoss_device_state * state,
     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
-static enum ggml_status dispatch_qtip_locked(amdoss_device_state * state,
+static enum ggml_status dispatch_qtip_locked(kiln_device_state * state,
                                              const struct ggml_tensor * op,
                                              const struct ggml_tensor * csr_op,
                                              const struct ggml_tensor * out_op) {
@@ -2820,8 +2820,8 @@ static enum ggml_status dispatch_qtip_locked(amdoss_device_state * state,
     const struct ggml_tensor * ids    = is_id ? op->src[5] : nullptr;
 
     uint64_t vap = 0, vas = 0, vai = 0, vacb = 0, vax = 0, vaids = 0, vad = 0;
-    amdoss_gpu_buffer * bop = nullptr, * bos = nullptr, * boi = nullptr;
-    amdoss_gpu_buffer * bocb = nullptr, * box = nullptr, * boids = nullptr, * bod = nullptr;
+    kiln_gpu_buffer * bop = nullptr, * bos = nullptr, * boi = nullptr;
+    kiln_gpu_buffer * bocb = nullptr, * box = nullptr, * boids = nullptr, * bod = nullptr;
     if (!resolve_tensor_va(packed, vap, bop) || !resolve_tensor_va(scales, vas, bos) ||
         !resolve_tensor_va(inits,  vai, boi) || !resolve_tensor_va(cb,     vacb, bocb) ||
         !resolve_tensor_va(x,      vax, box) || !resolve_tensor_va(out_op, vad, bod)) {
@@ -2830,7 +2830,7 @@ static enum ggml_status dispatch_qtip_locked(amdoss_device_state * state,
     if (is_id && !resolve_tensor_va(ids, vaids, boids)) return GGML_STATUS_FAILED;
 
     uint64_t varp = 0, vaci = 0, vacv = 0;
-    amdoss_gpu_buffer * borp = nullptr, * boci = nullptr, * bocv = nullptr;
+    kiln_gpu_buffer * borp = nullptr, * boci = nullptr, * bocv = nullptr;
     bool has_csr = false;
     bool csr_f16 = false;
     if (csr_op) {
@@ -2861,7 +2861,7 @@ static enum ggml_status dispatch_qtip_locked(amdoss_device_state * state,
     uint32_t wpg_shift = 0u;
     while ((1u << wpg_shift) < wpg) ++wpg_shift;
 
-    ggml_amdoss::ka_qtip_fast_t ka = {};
+    ggml_kiln::ka_qtip_fast_t ka = {};
     ka.p_va       = vap;
     ka.s_va       = vas;
     ka.i_va       = vai;
@@ -2895,7 +2895,7 @@ static enum ggml_status dispatch_qtip_locked(amdoss_device_state * state,
     ka.ci_va      = vaci;
     ka.cv_va      = vacv;
 
-    amdoss_gpu_buffer * bufs[11] = { bop, bos, boi, bocb, box, bod, nullptr, nullptr, nullptr, nullptr, nullptr };
+    kiln_gpu_buffer * bufs[11] = { bop, bos, boi, bocb, box, bod, nullptr, nullptr, nullptr, nullptr, nullptr };
     uint32_t nbufs = 6u;
     if (boids) bufs[nbufs++] = boids;
     if (has_csr) {
@@ -2904,11 +2904,11 @@ static enum ggml_status dispatch_qtip_locked(amdoss_device_state * state,
         bufs[nbufs++] = bocv;
     }
 
-    static const bool disable_qtip_wmma = (std::getenv("GGML_AMDOSS_DISABLE_WMMA") != nullptr);
+    static const bool disable_qtip_wmma = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
     if (is_id && !disable_qtip_wmma && R == 2u && L <= 10u && (n_words % 4u) == 0u &&
         n_tok >= 8u && n_expert <= 1024u && n_used <= 256u) {
         uint64_t tva = 0;
-        amdoss_gpu_buffer * tbo = nullptr;
+        kiln_gpu_buffer * tbo = nullptr;
         uint32_t max_tasks = 0;
         if (ensure_moe_plan_locked(state, vaids, boids, ka.ids_nb0, ka.ids_nb1,
                                    n_used, n_tok, n_expert, tva, tbo, max_tasks, 32u)) {
@@ -2922,7 +2922,7 @@ static enum ggml_status dispatch_qtip_locked(amdoss_device_state * state,
     }
     if (is_id && n_tok >= 8u && n_expert <= 1024u && n_used <= 256u) {
         uint64_t tva = 0;
-        amdoss_gpu_buffer * tbo = nullptr;
+        kiln_gpu_buffer * tbo = nullptr;
         uint32_t max_tasks = 0;
         if (ensure_moe_plan_locked(state, vaids, boids, ka.ids_nb0, ka.ids_nb1,
                                    n_used, n_tok, n_expert, tva, tbo, max_tasks)) {
@@ -2947,7 +2947,7 @@ static enum ggml_status dispatch_qtip_locked(amdoss_device_state * state,
     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
-static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
+static enum ggml_status dispatch_flute_locked(kiln_device_state * state,
                                               const struct ggml_tensor * op,
                                               const struct ggml_tensor * csr_op,
                                               const struct ggml_tensor * out_op) {
@@ -2961,8 +2961,8 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
     const struct ggml_tensor * l2     = is_id ? op->src[6] : op->src[5];
 
     uint64_t vap = 0, vas = 0, valut = 0, vax = 0, vaids = 0, val1 = 0, val2 = 0, vad = 0;
-    amdoss_gpu_buffer * bop = nullptr, * bos = nullptr, * bolut = nullptr, * box = nullptr;
-    amdoss_gpu_buffer * boids = nullptr, * bol1 = nullptr, * bol2 = nullptr, * bod = nullptr;
+    kiln_gpu_buffer * bop = nullptr, * bos = nullptr, * bolut = nullptr, * box = nullptr;
+    kiln_gpu_buffer * boids = nullptr, * bol1 = nullptr, * bol2 = nullptr, * bod = nullptr;
     if (!resolve_tensor_va(packed, vap, bop) || !resolve_tensor_va(scales, vas, bos) ||
         !resolve_tensor_va(lut,    valut, bolut) || !resolve_tensor_va(x, vax, box) ||
         !resolve_tensor_va(out_op, vad, bod)) {
@@ -2971,7 +2971,7 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
     if (is_id && !resolve_tensor_va(ids, vaids, boids)) return GGML_STATUS_FAILED;
 
     uint64_t varp = 0, vaci = 0, vacv = 0;
-    amdoss_gpu_buffer * borp = nullptr, * boci = nullptr, * bocv = nullptr;
+    kiln_gpu_buffer * borp = nullptr, * boci = nullptr, * bocv = nullptr;
     bool has_csr = false;
     bool csr_f16 = false;
     if (csr_op) {
@@ -2999,7 +2999,7 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
     const bool is_4bit  = (bits == 4u);
     const bool has_svdq = (rank > 0u && l1 != nullptr && l2 != nullptr);
     uint64_t vaz = 0;
-    amdoss_gpu_buffer * boz = nullptr;
+    kiln_gpu_buffer * boz = nullptr;
     if (has_svdq) {
         if (!resolve_tensor_va(l1, val1, bol1) || !resolve_tensor_va(l2, val2, bol2)) {
             return GGML_STATUS_FAILED;
@@ -3009,19 +3009,19 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
             ensure_idle_locked(state);
             clear_captured_graphs_locked(state);
             if (state->svdq_z_bo) {
-                amdoss_gpu_buffer_free(state->svdq_z_bo);
+                kiln_gpu_buffer_free(state->svdq_z_bo);
                 state->svdq_z_bo = nullptr;
                 state->svdq_z_sz = 0;
             }
-            if (amdoss_gpu_buffer_alloc(state->gpu, z_bytes, AMDOSS_GPU_HEAP_GTT, &state->svdq_z_bo) != 0) {
+            if (kiln_gpu_buffer_alloc(state->gpu, z_bytes, KILN_GPU_HEAP_GTT, &state->svdq_z_bo) != 0) {
                 return GGML_STATUS_FAILED;
             }
             state->svdq_z_sz = z_bytes;
         }
         boz = state->svdq_z_bo;
-        vaz = amdoss_gpu_buffer_address(boz);
+        vaz = kiln_gpu_buffer_address(boz);
 
-        ggml_amdoss::ka_svdquant_l2_t l2_ka = {};
+        ggml_kiln::ka_svdquant_l2_t l2_ka = {};
         l2_ka.x_va     = vax;
         l2_ka.l2_va    = val2;
         l2_ka.ids_va   = vaids;
@@ -3038,7 +3038,7 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
         l2_ka.l2_nb2   = is_id ? static_cast<uint32_t>(l2->nb[2]) : 0u;
         l2_ka.ids_nb0  = is_id ? static_cast<uint32_t>(ids->nb[0]) : 0u;
         l2_ka.ids_nb1  = is_id ? static_cast<uint32_t>(ids->nb[1]) : 0u;
-        amdoss_gpu_buffer * l2_bufs[4] = { box, bol2, boz, boids };
+        kiln_gpu_buffer * l2_bufs[4] = { box, bol2, boz, boids };
         int rc_l2 = launch_async_locked(state, state->kernels.svdquant_l2_f32,
                                         32u, rank, n_used, &l2_ka, l2_bufs, is_id ? 4u : 3u, 1, n_tok);
         if (rc_l2 != 0) return GGML_STATUS_FAILED;
@@ -3049,7 +3049,7 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
     uint32_t wpg_shift = 0u;
     while ((1u << wpg_shift) < wpg) ++wpg_shift;
 
-    ggml_amdoss::ka_flute_fast_t ka = {};
+    ggml_kiln::ka_flute_fast_t ka = {};
     ka.p_va      = vap;
     ka.s_va      = vas;
     ka.lut_va    = valut;
@@ -3083,7 +3083,7 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
     ka.ci_va     = vaci;
     ka.cv_va     = vacv;
 
-    amdoss_gpu_buffer * bufs[12] = { bop, bos, bolut, box, bod, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    kiln_gpu_buffer * bufs[12] = { bop, bos, bolut, box, bod, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     uint32_t nbufs = 5u;
     if (boids) bufs[nbufs++] = boids;
     if (bol1)  bufs[nbufs++] = bol1;
@@ -3094,13 +3094,13 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
         bufs[nbufs++] = bocv;
     }
 
-    static const bool enable_flute_wmma = (std::getenv("GGML_AMDOSS_FLUTE_WMMA") == nullptr ||
-                                           std::getenv("GGML_AMDOSS_FLUTE_WMMA")[0] != '0');
+    static const bool enable_flute_wmma = (std::getenv("GGML_KILN_FLUTE_WMMA") == nullptr ||
+                                           std::getenv("GGML_KILN_FLUTE_WMMA")[0] != '0');
     if (is_id && is_4bit && enable_flute_wmma && n_tok >= 8u &&
         (ka.n_words & 1u) == 0u && (ka.rank % 16u) == 0u &&
         n_expert <= 1024u && n_used <= 256u) {
         uint64_t tva = 0;
-        amdoss_gpu_buffer * tbo = nullptr;
+        kiln_gpu_buffer * tbo = nullptr;
         uint32_t max_tasks = 0;
         if (ensure_moe_plan_locked(state, vaids, boids, ka.ids_nb0, ka.ids_nb1,
                                    n_used, n_tok, n_expert, tva, tbo, max_tasks, 32u)) {
@@ -3114,7 +3114,7 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
     }
     if (is_id && n_tok >= 8u && n_expert <= 1024u && n_used <= 256u) {
         uint64_t tva = 0;
-        amdoss_gpu_buffer * tbo = nullptr;
+        kiln_gpu_buffer * tbo = nullptr;
         uint32_t max_tasks = 0;
         if (ensure_moe_plan_locked(state, vaids, boids, ka.ids_nb0, ka.ids_nb1,
                                    n_used, n_tok, n_expert, tva, tbo, max_tasks)) {
@@ -3140,7 +3140,7 @@ static enum ggml_status dispatch_flute_locked(amdoss_device_state * state,
     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
-static enum ggml_status compute_node_locked(amdoss_device_state * state, struct ggml_tensor * op) {
+static enum ggml_status compute_node_locked(kiln_device_state * state, struct ggml_tensor * op) {
     switch (op->op) {
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
@@ -3153,7 +3153,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * src1 = op->src[1];
             uint64_t va0 = 0, va1 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) ||
                 !resolve_tensor_va(src1, va1, bo1) ||
                 !resolve_tensor_va(op,   vad, bod)) {
@@ -3179,12 +3179,12 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             }
             const int64_t r2 = static_cast<int64_t>(ne2_eff) / src0->ne[2];
             const int64_t r3 = op->ne[3] / src0->ne[3];
-            amdoss_gpu_buffer * bufs[3] = { bo0, bo1, bod };
+            kiln_gpu_buffer * bufs[3] = { bo0, bo1, bod };
 
             // Prefer GFX11 WMMA 64x64x16 Matrix Core GEMM for prefill / batched matmuls (K % 16 == 0).
-            static const bool disable_wmma = (std::getenv("GGML_AMDOSS_DISABLE_WMMA") != nullptr);
-            static const bool wmma_f32     = (std::getenv("GGML_AMDOSS_WMMA_F32") == nullptr ||
-                                              std::getenv("GGML_AMDOSS_WMMA_F32")[0] != '0');
+            static const bool disable_wmma = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
+            static const bool wmma_f32     = (std::getenv("GGML_KILN_WMMA_F32") == nullptr ||
+                                              std::getenv("GGML_KILN_WMMA_F32")[0] != '0');
             int tile_kidx = -1;
             uint32_t tile_wg = 256u;
             if (!disable_wmma &&
@@ -3235,7 +3235,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             if (tile_kidx >= 0) {
                 uint32_t wmma_nb11 = static_cast<uint32_t>(src1->nb[1]);
                 if (tile_kidx == state->kernels.mul_mat_wmma_pq4_1) {
-                    uint64_t fw_va = 0; amdoss_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
+                    uint64_t fw_va = 0; kiln_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
                     if (!ensure_fwht_f32_locked(state, va1, bo1, K, M, static_cast<uint32_t>(src1->nb[1]), fw_va, fw_bo, fw_st)) {
                         return GGML_STATUS_FAILED;
                     }
@@ -3256,7 +3256,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                                     (src0->ne[3] == 1 || src0->ne[3] == op->ne[3]) &&
                                     fits_u32_size(src0->nb[3]) && fits_u32_size(src1->nb[3]) && fits_u32_size(op->nb[3]);
                 if (can_4d) {
-                    ggml_amdoss::ka_mul_mat_tile64_t ka = {};
+                    ggml_kiln::ka_mul_mat_tile64_t ka = {};
                     ka.src0_va = va0;
                     ka.src1_va = va1;
                     ka.dst_va  = vad;
@@ -3278,7 +3278,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 }
                 for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                     if (can_3d) {
-                        ggml_amdoss::ka_mul_mat_tile64_t ka = {};
+                        ggml_kiln::ka_mul_mat_tile64_t ka = {};
                         ka.src0_va = va0 + static_cast<uint64_t>(i3 / r3) * src0->nb[3];
                         ka.src1_va = va1 + static_cast<uint64_t>(i3) * src1->nb[3];
                         ka.dst_va  = vad + static_cast<uint64_t>(i3) * op->nb[3];
@@ -3297,7 +3297,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         continue;
                     }
                     for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                        ggml_amdoss::ka_mul_mat_tile64_t ka = {};
+                        ggml_kiln::ka_mul_mat_tile64_t ka = {};
                         ka.src0_va = va0 + static_cast<uint64_t>(i2 / r2) * src0->nb[2] +
                                            static_cast<uint64_t>(i3 / r3) * src0->nb[3];
                         ka.src1_va = va1 + static_cast<uint64_t>(i2) * src1->nb[2] +
@@ -3319,8 +3319,8 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 return GGML_STATUS_SUCCESS;
             }
 
-            // Decode / small-M path: 4-wave Split-K vec4 (opt-in W32 via GGML_AMDOSS_USE_W32=1).
-            static const bool use_w32 = (std::getenv("GGML_AMDOSS_USE_W32") != nullptr);
+            // Decode / small-M path: 4-wave Split-K vec4 (opt-in W32 via GGML_KILN_USE_W32=1).
+            static const bool use_w32 = (std::getenv("GGML_KILN_USE_W32") != nullptr);
             int kidx = -1;
             uint32_t k_arg = K;
             uint32_t dec_nb11 = static_cast<uint32_t>(src1->nb[1]);
@@ -3387,7 +3387,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         vec_wg = 128u;
                     } else if (N <= 256u) {
                         if (use_q4_dot4_enabled() && M == 1u && op->ne[2] == 1 && op->ne[3] == 1 && N >= 128u && (k_arg % 8u) == 0u && (!state->prefer_q8_pq || has_q8_1_cached_locked(state, va1, K, 1u))) {
-                            uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                            uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                             if (ensure_q8_1_locked(state, va1, bo1, K, 1u, static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st)) {
                                 va1 = q8_va; bo1 = q8_bo; bufs[1] = q8_bo;
                                 kidx = state->kernels.mul_mat_w32_q8_0_q8_r2_w1;
@@ -3413,7 +3413,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     k_arg /= 256u;
                     if (N <= 256u) {
                         if (use_q4_dot4_enabled() && M == 1u && op->ne[2] == 1 && op->ne[3] == 1) {
-                            uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                            uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                             if (ensure_q8_1_locked(state, va1, bo1, K, 1u, static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st)) {
                                 va1 = q8_va; bo1 = q8_bo; bufs[1] = q8_bo;
                                 kidx = state->kernels.mul_mat_vec1_q4_K_q8;
@@ -3430,7 +3430,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         kidx = state->kernels.mul_mat_w32_q4_K_k512_r4_lds;
                         vec_wg = 128u;
                     } else if (use_q4_dot4_enabled() && M == 1u && op->ne[2] == 1 && op->ne[3] == 1 && N >= 512u) {
-                        uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                        uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                         if (ensure_q8_1_locked(state, va1, bo1, K, 1u, static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st)) {
                             va1 = q8_va; bo1 = q8_bo; bufs[1] = q8_bo;
                             kidx = state->kernels.mul_mat_w32_q4_K_q8_r2;
@@ -3449,7 +3449,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 case GGML_TYPE_PQ4_1:
                     k_arg /= 128u;
                     if (M == 1u && N >= 128u && N <= 256u && op->ne[2] == 1 && op->ne[3] == 1) {
-                        uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                        uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                         if (!ensure_q8_pq_locked(state, va1, bo1, K, 1u, static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st)) {
                             return GGML_STATUS_FAILED;
                         }
@@ -3457,7 +3457,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         kidx = state->kernels.mul_mat_w32_pq4_1_q8_r2_w1;
                         vec_wg = 32u;
                     } else if (N <= 256u && op->ne[2] == 1 && op->ne[3] == 1) {
-                        uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                        uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                         if (!ensure_q8_pq_locked(state, va1, bo1, K, M, static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st)) {
                             return GGML_STATUS_FAILED;
                         }
@@ -3468,7 +3468,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         kidx = state->kernels.mul_mat_w32_pq4_1_k512_r4_lds;
                         vec_wg = 128u;
                     } else {
-                        uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                        uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                         if (!ensure_q8_pq_locked(state, va1, bo1, K, M * ne2_eff * static_cast<uint32_t>(op->ne[3]),
                                                  static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st)) {
                             return GGML_STATUS_FAILED;
@@ -3484,7 +3484,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     vec_wg = 128u;
                     break;
                 case GGML_TYPE_Q6_K: {
-                    static const char * q6_r4_env = std::getenv("GGML_AMDOSS_Q6_R4");
+                    static const char * q6_r4_env = std::getenv("GGML_KILN_Q6_R4");
                     const bool use_q6_r4 = (!q6_r4_env || std::strcmp(q6_r4_env, "0") != 0);
                     k_arg /= 256u;
                     if (M == 3u && N >= 64u) {
@@ -3564,7 +3564,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 4;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_mul_mat_vec4_t ka = {};
+                    ggml_kiln::ka_mul_mat_vec4_t ka = {};
                     ka.src0_va = va0 + static_cast<uint64_t>(i3 / r3) * src0->nb[3];
                     ka.src1_va = va1 + static_cast<uint64_t>(i3) * src1->nb[3];
                     ka.dst_va  = vad + static_cast<uint64_t>(i3) * op->nb[3];
@@ -3584,7 +3584,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     barrier = 0;
                 } else {
                     for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                        ggml_amdoss::ka_mul_mat_vec4_t ka = {};
+                        ggml_kiln::ka_mul_mat_vec4_t ka = {};
                         ka.src0_va = va0 + static_cast<uint64_t>(i2 / r2) * src0->nb[2] +
                                            static_cast<uint64_t>(i3 / r3) * src0->nb[3];
                         ka.src1_va = va1 + static_cast<uint64_t>(i2) * src1->nb[2] +
@@ -3613,7 +3613,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src1 = op->src[1];
             const struct ggml_tensor * ids  = op->src[2];
             uint64_t va0 = 0, va1 = 0, vai = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * boi = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * boi = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) ||
                 !resolve_tensor_va(src1, va1, bo1) ||
                 !resolve_tensor_va(ids,  vai, boi) ||
@@ -3621,7 +3621,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 return GGML_STATUS_FAILED;
             }
 
-            static const bool use_w32 = (std::getenv("GGML_AMDOSS_USE_W32") != nullptr);
+            static const bool use_w32 = (std::getenv("GGML_KILN_USE_W32") != nullptr);
             int kidx = -1;
             uint32_t k_arg = static_cast<uint32_t>(src0->ne[0]);
             uint32_t id_wg = 128u;
@@ -3662,7 +3662,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 return GGML_STATUS_SUCCESS;
             }
 
-            ggml_amdoss::ka_mul_mat_id_t ka = {};
+            ggml_kiln::ka_mul_mat_id_t ka = {};
             ka.src0_va  = va0;
             ka.src1_va  = va1;
             ka.ids_va   = vai;
@@ -3680,9 +3680,9 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             ka.dst_nb1  = static_cast<uint32_t>(op->nb[1]);
             ka.dst_nb2  = static_cast<uint32_t>(op->nb[2]);
 
-            amdoss_gpu_buffer * bufs[5] = { bo0, bo1, boi, bod, nullptr };
+            kiln_gpu_buffer * bufs[5] = { bo0, bo1, boi, bod, nullptr };
             // Prefer GFX11 WMMA 64x16x16 MoE GEMM for BF16/F16 prefill (K % 16 == 0, n_tok >= 8)
-            static const bool disable_wmma_id = (std::getenv("GGML_AMDOSS_DISABLE_WMMA") != nullptr);
+            static const bool disable_wmma_id = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
             int wmma_id_kidx = -1;
             uint32_t wmma_batch = 16u;
             if (!disable_wmma_id && n_tok >= 8u && ka.n_expert <= 1024u && n_used <= 256u) {
@@ -3705,7 +3705,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             }
             if (wmma_id_kidx >= 0) {
                 uint64_t tva = 0;
-                amdoss_gpu_buffer * tbo = nullptr;
+                kiln_gpu_buffer * tbo = nullptr;
                 uint32_t max_tasks = 0;
                 if (ensure_moe_plan_locked(state, vai, boi, ka.ids_nb0, ka.ids_nb1,
                                            n_used, n_tok, ka.n_expert, tva, tbo, max_tasks, wmma_batch)) {
@@ -3714,7 +3714,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         ka.K = static_cast<uint32_t>(src0->ne[0]);
                     }
                     if (src0->type == GGML_TYPE_PQ4_1) {
-                        uint64_t fw_va = 0; amdoss_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
+                        uint64_t fw_va = 0; kiln_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
                         const uint32_t total_x_rows = ka.n_x * n_tok;
                         if (!ensure_fwht_f32_locked(state, va1, bo1, ka.K, total_x_rows, ka.nb11, fw_va, fw_bo, fw_st)) {
                             return GGML_STATUS_FAILED;
@@ -3734,7 +3734,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             else if (src0->type == GGML_TYPE_F16  && (ka.K & 3u) == 0u) t8_kidx = state->kernels.mul_mat_id_t8_f16;
             if (t8_kidx >= 0 && n_tok >= 8u && ka.n_expert <= 1024u && n_used <= 256u) {
                 uint64_t tva = 0;
-                amdoss_gpu_buffer * tbo = nullptr;
+                kiln_gpu_buffer * tbo = nullptr;
                 uint32_t max_tasks = 0;
                 if (ensure_moe_plan_locked(state, vai, boi, ka.ids_nb0, ka.ids_nb1,
                                            n_used, n_tok, ka.n_expert, tva, tbo, max_tasks, 8u)) {
@@ -3747,7 +3747,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 }
             }
             if (kidx == state->kernels.mul_mat_id_w32_pq4_1_q8_r2) {
-                uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                 const uint32_t total_x_rows = ka.n_x * n_tok;
                 if (!ensure_q8_pq_locked(state, va1, bo1, static_cast<uint32_t>(src0->ne[0]), total_x_rows, ka.nb11, q8_va, q8_bo, q8_st)) {
                     return GGML_STATUS_FAILED;
@@ -3772,7 +3772,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * src1 = op->src[1];
             uint64_t va0 = 0, va1 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) ||
                 !resolve_tensor_va(src1, va1, bo1) ||
                 !resolve_tensor_va(op,   vad, bod)) {
@@ -3797,7 +3797,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                                   (nb10 == sizeof(float) || nb10 == 0u);
             const int bin_k = use_vec4 ? state->kernels.bin_2d_vec4_f32 : state->kernels.bin_2d_f32;
             const uint32_t bin_gx = use_vec4 ? div_ceil_u32(ne0, 256u) : div_ceil_u32(ne0, 64u);
-            amdoss_gpu_buffer * bufs[3] = { bo0, bo1, bod };
+            kiln_gpu_buffer * bufs[3] = { bo0, bo1, bod };
 
             const uint32_t ne2 = static_cast<uint32_t>(op->ne[2]);
             const uint32_t ne3 = static_cast<uint32_t>(op->ne[3]);
@@ -3808,7 +3808,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                                 (src1->ne[3] == 1 || src1->ne[3] == op->ne[3]) &&
                                 fits_u32_size(src0->nb[3]) && fits_u32_size(src1->nb[3]) && fits_u32_size(op->nb[3]);
             if (can_4d) {
-                ggml_amdoss::ka_bin_2d_t ka = {};
+                ggml_kiln::ka_bin_2d_t ka = {};
                 ka.src0_va = va0;
                 ka.src1_va = va1;
                 ka.dst_va  = vad;
@@ -3836,7 +3836,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 const int64_t s1_i3 = i3 % src1->ne[3];
                 if (can_3d) {
-                    ggml_amdoss::ka_bin_2d_t ka = {};
+                    ggml_kiln::ka_bin_2d_t ka = {};
                     ka.src0_va = va0 + static_cast<uint64_t>(i3)    * src0->nb[3];
                     ka.src1_va = va1 + static_cast<uint64_t>(s1_i3) * src1->nb[3];
                     ka.dst_va  = vad + static_cast<uint64_t>(i3)    * op->nb[3];
@@ -3859,7 +3859,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 } else {
                     for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
                         const int64_t s1_i2 = i2 % src1->ne[2];
-                        ggml_amdoss::ka_bin_2d_t ka = {};
+                        ggml_kiln::ka_bin_2d_t ka = {};
                         ka.src0_va = va0 + static_cast<uint64_t>(i2)    * src0->nb[2] +
                                            static_cast<uint64_t>(i3)    * src0->nb[3];
                         ka.src1_va = va1 + static_cast<uint64_t>(s1_i2) * src1->nb[2] +
@@ -3889,20 +3889,20 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_SCALE: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(op));
             if (n == 0) return GGML_STATUS_SUCCESS;
 
-            ggml_amdoss::ka_scale_t ka = {};
+            ggml_kiln::ka_scale_t ka = {};
             ka.src_va = va0;
             ka.dst_va = vad;
             ka.n      = n;
             ka.scale  = ggml_get_op_params_f32(op, 0);
             ka.bias   = ggml_get_op_params_f32(op, 1);
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             int rc = launch_async_locked(state, state->kernels.scale_f32,
                                          64u, div_ceil_u32(n, 64u), 1u,
                                          &ka, bufs, 2u, 1);
@@ -3914,7 +3914,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_UNARY: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -3927,11 +3927,11 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 op_code = map_unary_op(ggml_get_unary_op(op));
             }
             if (op_code < 0) return GGML_STATUS_FAILED;
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             if (ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
                 const uint32_t n = static_cast<uint32_t>(ggml_nelements(op));
                 if (n == 0) return GGML_STATUS_SUCCESS;
-                ggml_amdoss::ka_unary_t ka = {};
+                ggml_kiln::ka_unary_t ka = {};
                 ka.src_va  = va0;
                 ka.dst_va  = vad;
                 ka.ne0     = n;
@@ -3954,7 +3954,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             if (can_3d && ne3 > 1u && (static_cast<uint64_t>(ne2) * ne3 <= 65535u) &&
                 src0->nb[3] == static_cast<size_t>(ne2) * src0->nb[2] &&
                 op->nb[3]   == static_cast<size_t>(ne2) * op->nb[2]) {
-                ggml_amdoss::ka_unary_t ka = {};
+                ggml_kiln::ka_unary_t ka = {};
                 ka.src_va  = va0;
                 ka.dst_va  = vad;
                 ka.ne0     = ne0;
@@ -3973,7 +3973,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_unary_t ka = {};
+                    ggml_kiln::ka_unary_t ka = {};
                     ka.src_va  = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va  = vad + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.ne0     = ne0;
@@ -3991,7 +3991,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     barrier = 0;
                 } else {
                     for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                        ggml_amdoss::ka_unary_t ka = {};
+                        ggml_kiln::ka_unary_t ka = {};
                         ka.src_va  = va0 + static_cast<uint64_t>(i2) * src0->nb[2] + static_cast<uint64_t>(i3) * src0->nb[3];
                         ka.dst_va  = vad + static_cast<uint64_t>(i2) * op->nb[2]   + static_cast<uint64_t>(i3) * op->nb[3];
                         ka.ne0     = ne0;
@@ -4015,7 +4015,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * src1 = op->src[1];
             uint64_t va0 = 0, va1 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -4032,14 +4032,14 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t ne3 = static_cast<uint32_t>(op->ne[3]);
             if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) return GGML_STATUS_SUCCESS;
 
-            amdoss_gpu_buffer * bufs[3] = { bo0, src1 ? bo1 : bo0, bod };
+            kiln_gpu_buffer * bufs[3] = { bo0, src1 ? bo1 : bo0, bod };
             const bool can_3d = fits_u32_size(src0->nb[2]) &&
                                 (!src1 || fits_u32_size(src1->nb[2])) &&
                                 fits_u32_size(op->nb[2]);
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_glu_t ka = {};
+                    ggml_kiln::ka_glu_t ka = {};
                     const uint64_t s0_slice = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     if (src1) {
                         ka.gate_va  = s0_slice;
@@ -4070,7 +4070,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     continue;
                 }
                 for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                    ggml_amdoss::ka_glu_t ka = {};
+                    ggml_kiln::ka_glu_t ka = {};
                     const uint64_t s0_slice = va0 + static_cast<uint64_t>(i2) * src0->nb[2] +
                                                     static_cast<uint64_t>(i3) * src0->nb[3];
                     if (src1) {
@@ -4106,19 +4106,19 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_RMS_NORM: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
             const uint32_t ne0 = static_cast<uint32_t>(op->ne[0]);
             const float eps = ggml_get_op_params_f32(op, 0);
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
 
             if (ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
                 const int64_t nrows = ggml_nrows(op);
                 if (nrows <= 0 || ne0 == 0) return GGML_STATUS_SUCCESS;
                 if (fits_u32(nrows)) {
-                    ggml_amdoss::ka_rms_norm_t ka = {};
+                    ggml_kiln::ka_rms_norm_t ka = {};
                     ka.src_va = va0;
                     ka.dst_va = vad;
                     ka.ne0    = ne0;
@@ -4139,7 +4139,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 4;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_rms_norm_t ka = {};
+                    ggml_kiln::ka_rms_norm_t ka = {};
                     ka.src_va = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va = vad + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.ne0    = ne0;
@@ -4154,7 +4154,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     barrier = 0;
                 } else {
                     for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                        ggml_amdoss::ka_rms_norm_t ka = {};
+                        ggml_kiln::ka_rms_norm_t ka = {};
                         ka.src_va = va0 + static_cast<uint64_t>(i2) * src0->nb[2] +
                                           static_cast<uint64_t>(i3) * src0->nb[3];
                         ka.dst_va = vad + static_cast<uint64_t>(i2) * op->nb[2] +
@@ -4177,7 +4177,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * mask = op->src[1];
             uint64_t va0 = 0, vam = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bom = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bom = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -4200,11 +4200,11 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const bool can_3d = mask_3d_ok && fits_u32_size(src0->nb[2]) && fits_u32_size(op->nb[2]) &&
                                 (!mask || mask->ne[2] == 1 || fits_u32_size(mask->nb[2]));
             const uint32_t nb_mask2 = (!mask || mask->ne[2] == 1) ? 0u : static_cast<uint32_t>(mask->nb[2]);
-            amdoss_gpu_buffer * bufs[3] = { bo0, bom, bod };
+            kiln_gpu_buffer * bufs[3] = { bo0, bom, bod };
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_soft_max_t ka = {};
+                    ggml_kiln::ka_soft_max_t ka = {};
                     ka.src_va    = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.mask_va   = mask ? (vam + static_cast<uint64_t>(i3 % mask->ne[3]) * mask->nb[3]) : 0u;
                     ka.dst_va    = vad + static_cast<uint64_t>(i3) * op->nb[3];
@@ -4225,7 +4225,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     barrier = 0;
                 } else {
                     for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                        ggml_amdoss::ka_soft_max_t ka = {};
+                        ggml_kiln::ka_soft_max_t ka = {};
                         ka.src_va    = va0 + static_cast<uint64_t>(i2) * src0->nb[2] +
                                              static_cast<uint64_t>(i3) * src0->nb[3];
                         ka.mask_va   = mask ? (vam + static_cast<uint64_t>(i2 % mask->ne[2]) * mask->nb[2] +
@@ -4256,13 +4256,13 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_CONT: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
             const int mode = map_cpy_mode(src0->type, op->type);
             if (mode < 0) return GGML_STATUS_FAILED;
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
 
             // Fast flat contiguous copy (4KB-aligned b128x4 mode=9, or 16B-aligned b128 mode=8)
             if (ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
@@ -4272,7 +4272,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 const uint64_t n_bytes = n_elems * elem_sz;
                 if ((mode == 0 || mode == 5) && ((va0 | vad) & 3u) == 0u && n_bytes <= 0x7fffffffULL) {
                     if ((n_bytes & 4095u) == 0u) {
-                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ggml_kiln::ka_cpy_2d_t ka = {};
                         ka.src_va = va0;
                         ka.dst_va = vad;
                         ka.mode   = 9u;
@@ -4283,7 +4283,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     }
                     if ((n_bytes & 15u) == 0u) {
                         const uint32_t n16 = static_cast<uint32_t>(n_bytes >> 4);
-                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ggml_kiln::ka_cpy_2d_t ka = {};
                         ka.src_va = va0;
                         ka.dst_va = vad;
                         ka.ne0    = n16;
@@ -4302,7 +4302,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 if (ggml_is_contiguous(src0)) {
                     const uint32_t n = static_cast<uint32_t>(ggml_nelements(op));
                     if (n == 0) return GGML_STATUS_SUCCESS;
-                    ggml_amdoss::ka_cpy_2d_t ka = {};
+                    ggml_kiln::ka_cpy_2d_t ka = {};
                     ka.src_va = va0;
                     ka.dst_va = vad;
                     ka.ne0    = n;
@@ -4333,7 +4333,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     src0->nb[1] == sizeof(float) && src0->nb[0] > sizeof(float) &&
                     ne0 >= 8u && ne1 >= 8u) {
                     if (can_4d && ne3 > 1u) {
-                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ggml_kiln::ka_cpy_2d_t ka = {};
                         ka.src_va = va0;
                         ka.dst_va = vad;
                         ka.ne0    = ne0;
@@ -4354,7 +4354,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     int tbar = 4;
                     uint64_t dst_off = 0;
                     for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3) {
-                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ggml_kiln::ka_cpy_2d_t ka = {};
                         ka.src_va = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                         ka.dst_va = vad + dst_off;
                         ka.ne0    = ne0;
@@ -4374,7 +4374,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     return GGML_STATUS_SUCCESS;
                 }
                 if (can_4d && ne3 > 1u) {
-                    ggml_amdoss::ka_cpy_2d_t ka = {};
+                    ggml_kiln::ka_cpy_2d_t ka = {};
                     ka.src_va = va0;
                     ka.dst_va = vad;
                     ka.ne0    = ne0;
@@ -4397,7 +4397,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 uint64_t dst_off = 0;
                 for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3) {
                     if (can_3d) {
-                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ggml_kiln::ka_cpy_2d_t ka = {};
                         ka.src_va = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                         ka.dst_va = vad + dst_off;
                         ka.ne0    = ne0;
@@ -4416,7 +4416,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         dst_off += slice_bytes * ne2;
                     } else {
                         for (int64_t i2 = 0; i2 < src0->ne[2]; ++i2) {
-                            ggml_amdoss::ka_cpy_2d_t ka = {};
+                            ggml_kiln::ka_cpy_2d_t ka = {};
                             ka.src_va = va0 + static_cast<uint64_t>(i2) * src0->nb[2] +
                                               static_cast<uint64_t>(i3) * src0->nb[3];
                             ka.dst_va = vad + dst_off;
@@ -4452,7 +4452,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 ne0 >= 8u && ne1 >= 8u) {
                 int tbar = 4;
                 if (can_4d) {
-                    ggml_amdoss::ka_cpy_2d_t ka = {};
+                    ggml_kiln::ka_cpy_2d_t ka = {};
                     ka.src_va = va0;
                     ka.dst_va = vad;
                     ka.ne0    = ne0;
@@ -4471,7 +4471,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
                 }
                 for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
-                    ggml_amdoss::ka_cpy_2d_t ka = {};
+                    ggml_kiln::ka_cpy_2d_t ka = {};
                     ka.src_va = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va = vad + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.ne0    = ne0;
@@ -4498,7 +4498,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t c_nb0  = vec16_2d ? 16u : static_cast<uint32_t>(op->nb[0]);
             const uint32_t c_mode = vec16_2d ? 8u  : static_cast<uint32_t>(mode);
             if (can_4d) {
-                ggml_amdoss::ka_cpy_2d_t ka = {};
+                ggml_kiln::ka_cpy_2d_t ka = {};
                 ka.src_va = va0;
                 ka.dst_va = vad;
                 ka.ne0    = c_ne0;
@@ -4520,7 +4520,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 4;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_cpy_2d_t ka = {};
+                    ggml_kiln::ka_cpy_2d_t ka = {};
                     ka.src_va = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va = vad + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.ne0    = c_ne0;
@@ -4538,7 +4538,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     barrier = 0;
                 } else {
                     for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ggml_kiln::ka_cpy_2d_t ka = {};
                         ka.src_va = va0 + static_cast<uint64_t>(i2) * src0->nb[2] +
                                           static_cast<uint64_t>(i3) * src0->nb[3];
                         ka.dst_va = vad + static_cast<uint64_t>(i2) * op->nb[2] +
@@ -4565,7 +4565,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * src1 = op->src[1];
             uint64_t va0 = 0, va1 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) ||
                 !resolve_tensor_va(src1, va1, bo1) ||
                 !resolve_tensor_va(op,   vad, bod)) {
@@ -4579,13 +4579,13 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t ne2 = static_cast<uint32_t>(op->ne[2]);
             if (ne0 == 0 || ne1 == 0 || ne2 == 0) return GGML_STATUS_SUCCESS;
 
-            amdoss_gpu_buffer * bufs[3] = { bo0, bo1, bod };
+            kiln_gpu_buffer * bufs[3] = { bo0, bo1, bod };
             const bool can_3d = (src0->ne[2] == 1 || src0->ne[2] == op->ne[2]) &&
                                 fits_u32_size(src0->nb[2]) && fits_u32_size(src1->nb[1]) && fits_u32_size(op->nb[2]);
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_get_rows_t ka = {};
+                    ggml_kiln::ka_get_rows_t ka = {};
                     ka.src0_va  = va0 + static_cast<uint64_t>(i3 % src0->ne[3]) * src0->nb[3];
                     ka.src1_va  = va1 + static_cast<uint64_t>(i3) * src1->nb[2];
                     ka.dst_va   = vad + static_cast<uint64_t>(i3) * op->nb[3];
@@ -4605,7 +4605,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     continue;
                 }
                 for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                    ggml_amdoss::ka_get_rows_t ka = {};
+                    ggml_kiln::ka_get_rows_t ka = {};
                     ka.src0_va  = va0 + static_cast<uint64_t>(i2 % src0->ne[2]) * src0->nb[2] +
                                         static_cast<uint64_t>(i3 % src0->ne[3]) * src0->nb[3];
                     ka.src1_va  = va1 + static_cast<uint64_t>(i2) * src1->nb[1] +
@@ -4632,7 +4632,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * src1 = op->src[1];
             uint64_t va0 = 0, va1 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) ||
                 !resolve_tensor_va(src1, va1, bo1) ||
                 !resolve_tensor_va(op,   vad, bod)) {
@@ -4645,11 +4645,11 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t nr  = static_cast<uint32_t>(src0->ne[1]);
             if (ne0 == 0 || nr == 0) return GGML_STATUS_SUCCESS;
 
-            amdoss_gpu_buffer * bufs[3] = { bo0, bo1, bod };
+            kiln_gpu_buffer * bufs[3] = { bo0, bo1, bod };
             int barrier = 1;
             for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3) {
                 for (int64_t i2 = 0; i2 < src0->ne[2]; ++i2) {
-                    ggml_amdoss::ka_set_rows_t ka = {};
+                    ggml_kiln::ka_set_rows_t ka = {};
                     ka.src0_va  = va0 + static_cast<uint64_t>(i2) * src0->nb[2] +
                                         static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.src1_va  = va1 + static_cast<uint64_t>(i2 % src1->ne[1]) * src1->nb[1] +
@@ -4677,7 +4677,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * pos  = op->src[1];
             const struct ggml_tensor * ff   = op->src[2];
             uint64_t va0 = 0, vap = 0, vaf = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bop = nullptr, * bof = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bop = nullptr, * bof = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) ||
                 !resolve_tensor_va(pos,  vap, bop) ||
                 !resolve_tensor_va(op,   vad, bod)) {
@@ -4715,10 +4715,10 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t ne2 = static_cast<uint32_t>(op->ne[2]);
             if (ne0 == 0 || ne1 == 0 || ne2 == 0) return GGML_STATUS_SUCCESS;
 
-            amdoss_gpu_buffer * bufs[4] = { bo0, bop, bof, bod };
+            kiln_gpu_buffer * bufs[4] = { bo0, bop, bof, bod };
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
-                ggml_amdoss::ka_rope_t ka = {};
+                ggml_kiln::ka_rope_t ka = {};
                 ka.src_va           = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                 ka.pos_va           = vap;
                 ka.ff_va            = vaf;
@@ -4755,18 +4755,18 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_L2_NORM: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
             const uint32_t ne0 = static_cast<uint32_t>(op->ne[0]);
             const float eps = ggml_get_op_params_f32(op, 0);
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             if (ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
                 const int64_t nrows = ggml_nrows(op);
                 if (nrows <= 0 || ne0 == 0) return GGML_STATUS_SUCCESS;
                 if (fits_u32(nrows)) {
-                    ggml_amdoss::ka_l2_norm_t ka = {};
+                    ggml_kiln::ka_l2_norm_t ka = {};
                     ka.src_va = va0;
                     ka.dst_va = vad;
                     ka.ne0    = ne0;
@@ -4786,7 +4786,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_l2_norm_t ka = {};
+                    ggml_kiln::ka_l2_norm_t ka = {};
                     ka.src_va = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va = vad + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.ne0    = ne0;
@@ -4801,7 +4801,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     barrier = 0;
                 } else {
                     for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                        ggml_amdoss::ka_l2_norm_t ka = {};
+                        ggml_kiln::ka_l2_norm_t ka = {};
                         ka.src_va = va0 + static_cast<uint64_t>(i2) * src0->nb[2] +
                                           static_cast<uint64_t>(i3) * src0->nb[3];
                         ka.dst_va = vad + static_cast<uint64_t>(i2) * op->nb[2] +
@@ -4823,20 +4823,20 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_ARGMAX: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
             const uint32_t ne0 = static_cast<uint32_t>(src0->ne[0]);
             const uint32_t ne1 = static_cast<uint32_t>(src0->ne[1]);
             if (ne0 == 0 || ne1 == 0) return GGML_STATUS_SUCCESS;
-            ggml_amdoss::ka_sum_rows_t ka = {};
+            ggml_kiln::ka_sum_rows_t ka = {};
             ka.src_va = va0;
             ka.dst_va = vad;
             ka.ne0    = ne0;
             ka.nb01   = static_cast<uint32_t>(src0->nb[1]);
             ka.nb1    = 4u;
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             int rc = launch_async_locked(state, state->kernels.argmax_f32,
                                          256u, ne1, 1u, &ka, bufs, 2u, 4);
             return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -4846,7 +4846,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_MEAN: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -4856,12 +4856,12 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t ne3 = static_cast<uint32_t>(op->ne[3]);
             const uint32_t is_mean = (op->op == GGML_OP_MEAN) ? 1u : 0u;
             if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) return GGML_STATUS_SUCCESS;
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             const bool can_3d = fits_u32_size(src0->nb[2]) && fits_u32_size(op->nb[2]);
             if (can_3d && ne3 > 1u && (static_cast<uint64_t>(ne2) * ne3 <= 65535u) &&
                 src0->nb[3] == static_cast<size_t>(ne2) * src0->nb[2] &&
                 op->nb[3]   == static_cast<size_t>(ne2) * op->nb[2]) {
-                ggml_amdoss::ka_sum_rows_t ka = {};
+                ggml_kiln::ka_sum_rows_t ka = {};
                 ka.src_va = va0;
                 ka.dst_va = vad;
                 ka.ne0    = ne0;
@@ -4877,7 +4877,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_sum_rows_t ka = {};
+                    ggml_kiln::ka_sum_rows_t ka = {};
                     ka.src_va = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va = vad + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.ne0    = ne0;
@@ -4892,7 +4892,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     barrier = 0;
                 } else {
                     for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                        ggml_amdoss::ka_sum_rows_t ka = {};
+                        ggml_kiln::ka_sum_rows_t ka = {};
                         ka.src_va = va0 + static_cast<uint64_t>(i2) * src0->nb[2] +
                                           static_cast<uint64_t>(i3) * src0->nb[3];
                         ka.dst_va = vad + static_cast<uint64_t>(i2) * op->nb[2] +
@@ -4914,19 +4914,19 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_CLAMP: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(op));
             if (n == 0) return GGML_STATUS_SUCCESS;
-            ggml_amdoss::ka_clamp_t ka = {};
+            ggml_kiln::ka_clamp_t ka = {};
             ka.src_va  = va0;
             ka.dst_va  = vad;
             ka.n       = n;
             ka.min_val = ggml_get_op_params_f32(op, 0);
             ka.max_val = ggml_get_op_params_f32(op, 1);
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             int rc = launch_async_locked(state, state->kernels.clamp_f32,
                                          64u, div_ceil_u32(n, 64u), 1u, &ka, bufs, 2u, 1);
             return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -4936,7 +4936,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * src1 = op->src[1];
             uint64_t va0 = 0, va1 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) ||
                 !resolve_tensor_va(src1, va1, bo1) ||
                 !resolve_tensor_va(op,   vad, bod)) {
@@ -4947,7 +4947,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t n_t = static_cast<uint32_t>(op->ne[1]);
             const uint32_t n_s = static_cast<uint32_t>(op->ne[2]);
             if (nr == 0 || n_t == 0 || n_s == 0) return GGML_STATUS_SUCCESS;
-            ggml_amdoss::ka_ssm_conv_t ka = {};
+            ggml_kiln::ka_ssm_conv_t ka = {};
             ka.src0_va = va0;
             ka.src1_va = va1;
             ka.dst_va  = vad;
@@ -4959,7 +4959,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             ka.dst_nb1 = static_cast<uint32_t>(op->nb[1]);
             ka.dst_nb2 = static_cast<uint32_t>(op->nb[2]);
             ka.pad     = (src1->type == GGML_TYPE_F16) ? 1u : 0u;
-            amdoss_gpu_buffer * bufs[3] = { bo0, bo1, bod };
+            kiln_gpu_buffer * bufs[3] = { bo0, bo1, bod };
             if (n_t >= 4u && n_t < (1u << 31)) {
                 ka.pad = (n_t << 1) | ((src1->type == GGML_TYPE_F16) ? 1u : 0u);
                 int rc = launch_async_locked(state, state->kernels.ssm_conv_tile16_f32,
@@ -4977,7 +4977,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * src1 = op->src[1];
             uint64_t va0 = 0, va1 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) ||
                 !resolve_tensor_va(src1, va1, bo1) ||
                 !resolve_tensor_va(op,   vad, bod)) {
@@ -4998,13 +4998,13 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 const uint32_t ne2_d = static_cast<uint32_t>(op->ne[2]);
                 const uint32_t ne3_d = static_cast<uint32_t>(op->ne[3]);
                 if (ne0_d == 0 || ne1_d == 0 || ne2_d == 0 || ne3_d == 0) return GGML_STATUS_SUCCESS;
-                amdoss_gpu_buffer * bufs[3] = { bo0, bo1, bod };
+                kiln_gpu_buffer * bufs[3] = { bo0, bo1, bod };
                 const bool can_4d = ne3_d > 1u &&
                                     (static_cast<uint64_t>(ne2_d) * ne3_d <= 65535u) &&
                                     fits_u32_size(src0->nb[3]) && fits_u32_size(src1->nb[3]) && fits_u32_size(op->nb[3]);
                 int barrier = 4;
                 if (can_4d) {
-                    ggml_amdoss::ka_concat_2d_t ka = {};
+                    ggml_kiln::ka_concat_2d_t ka = {};
                     ka.src0_va = va0;
                     ka.src1_va = va1;
                     ka.dst_va  = vad;
@@ -5030,7 +5030,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
                 }
                 for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
-                    ggml_amdoss::ka_concat_2d_t ka = {};
+                    ggml_kiln::ka_concat_2d_t ka = {};
                     ka.src0_va = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.src1_va = va1 + static_cast<uint64_t>(i3) * src1->nb[3];
                     ka.dst_va  = vad + static_cast<uint64_t>(i3) * op->nb[3];
@@ -5055,14 +5055,14 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 return GGML_STATUS_SUCCESS;
             }
             int barrier = 4;
-            auto copy_part = [&](const struct ggml_tensor * src, uint64_t sva, amdoss_gpu_buffer * sbo,
+            auto copy_part = [&](const struct ggml_tensor * src, uint64_t sva, kiln_gpu_buffer * sbo,
                                  int64_t off0, int64_t off1, int64_t off2, int64_t off3) -> bool {
                 const uint32_t ne0 = static_cast<uint32_t>(src->ne[0]);
                 const uint32_t ne1 = static_cast<uint32_t>(src->ne[1]);
                 const uint32_t ne2 = static_cast<uint32_t>(src->ne[2]);
                 const uint32_t ne3 = static_cast<uint32_t>(src->ne[3]);
                 if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) return true;
-                amdoss_gpu_buffer * bufs[2] = { sbo, bod };
+                kiln_gpu_buffer * bufs[2] = { sbo, bod };
                 const bool can_3d = fits_u32_size(src->nb[2]) && fits_u32_size(op->nb[2]);
                 const uint64_t dst_base = vad + static_cast<uint64_t>(off0) * op->nb[0] +
                                                 static_cast<uint64_t>(off1) * op->nb[1] +
@@ -5070,7 +5070,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                                                 static_cast<uint64_t>(off3) * op->nb[3];
                 if (can_3d && ne3 > 1u && (static_cast<uint64_t>(ne2) * ne3 <= 65535u) &&
                     fits_u32_size(src->nb[3]) && fits_u32_size(op->nb[3])) {
-                    ggml_amdoss::ka_cpy_2d_t ka = {};
+                    ggml_kiln::ka_cpy_2d_t ka = {};
                     ka.src_va = sva;
                     ka.dst_va = dst_base;
                     ka.ne0    = ne0;
@@ -5094,7 +5094,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 }
                 for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
                     if (can_3d) {
-                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ggml_kiln::ka_cpy_2d_t ka = {};
                         ka.src_va = sva + static_cast<uint64_t>(i3) * src->nb[3];
                         ka.dst_va = dst_base + static_cast<uint64_t>(i3) * op->nb[3];
                         ka.ne0    = ne0;
@@ -5114,7 +5114,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         continue;
                     }
                     for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
-                        ggml_amdoss::ka_cpy_2d_t ka = {};
+                        ggml_kiln::ka_cpy_2d_t ka = {};
                         ka.src_va = sva + static_cast<uint64_t>(i2) * src->nb[2] +
                                           static_cast<uint64_t>(i3) * src->nb[3];
                         ka.dst_va = vad + static_cast<uint64_t>(off0) * op->nb[0] +
@@ -5151,7 +5151,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_REPEAT: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -5161,12 +5161,12 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t dne3 = static_cast<uint32_t>(op->ne[3]);
             if (dne0 == 0 || dne1 == 0 || dne2 == 0 || dne3 == 0) return GGML_STATUS_SUCCESS;
             const uint32_t elem_sz = static_cast<uint32_t>(ggml_type_size(op->type));
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             const bool can_3d = fits_u32_size(src0->nb[2]) && fits_u32_size(op->nb[2]);
             const bool can_4d = can_3d && dne3 > 1u && (static_cast<uint64_t>(dne2) * dne3 <= 65535u) &&
                                 fits_u32_size(src0->nb[3]) && fits_u32_size(op->nb[3]);
             if (can_4d) {
-                ggml_amdoss::ka_repeat_2d_t ka = {};
+                ggml_kiln::ka_repeat_2d_t ka = {};
                 ka.src_va  = va0;
                 ka.dst_va  = vad;
                 ka.dst_ne0 = dne0;
@@ -5192,7 +5192,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
-                    ggml_amdoss::ka_repeat_2d_t ka = {};
+                    ggml_kiln::ka_repeat_2d_t ka = {};
                     ka.src_va  = va0 + static_cast<uint64_t>(i3 % src0->ne[3]) * src0->nb[3];
                     ka.dst_va  = vad + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.dst_ne0 = dne0;
@@ -5214,7 +5214,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                     continue;
                 }
                 for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                    ggml_amdoss::ka_repeat_2d_t ka = {};
+                    ggml_kiln::ka_repeat_2d_t ka = {};
                     ka.src_va  = va0 + static_cast<uint64_t>(i2 % src0->ne[2]) * src0->nb[2] +
                                        static_cast<uint64_t>(i3 % src0->ne[3]) * src0->nb[3];
                     ka.dst_va  = vad + static_cast<uint64_t>(i2) * op->nb[2] +
@@ -5241,7 +5241,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_PAD: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -5254,13 +5254,13 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t dne2 = static_cast<uint32_t>(op->ne[2]);
             const uint32_t dne3 = static_cast<uint32_t>(op->ne[3]);
             if (dne0 == 0 || dne1 == 0 || dne2 == 0 || dne3 == 0) return GGML_STATUS_SUCCESS;
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             if (lp2 == 0 && lp3 == 0 &&
                 src0->ne[2] == op->ne[2] && src0->ne[3] == op->ne[3] &&
                 (static_cast<uint64_t>(dne2) * dne3 <= 65535u) &&
                 fits_u32_size(src0->nb[2]) && fits_u32_size(src0->nb[3]) &&
                 fits_u32_size(op->nb[2])   && fits_u32_size(op->nb[3])) {
-                ggml_amdoss::ka_pad_2d_t ka = {};
+                ggml_kiln::ka_pad_2d_t ka = {};
                 ka.src_va  = va0;
                 ka.dst_va  = vad;
                 ka.dst_ne0 = dne0;
@@ -5285,7 +5285,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 const bool ok3 = (i3 >= lp3) && (i3 < lp3 + src0->ne[3]);
                 for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
                     const bool ok2 = ok3 && (i2 >= lp2) && (i2 < lp2 + src0->ne[2]);
-                    ggml_amdoss::ka_pad_2d_t ka = {};
+                    ggml_kiln::ka_pad_2d_t ka = {};
                     ka.src_va  = ok2 ? (va0 + static_cast<uint64_t>(i2 - lp2) * src0->nb[2] +
                                               static_cast<uint64_t>(i3 - lp3) * src0->nb[3])
                                      : va0;
@@ -5313,7 +5313,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * src1 = op->src[1];
             const struct ggml_tensor * ids  = op->src[2];
             uint64_t va0 = 0, va1 = 0, vai = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * boi = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * boi = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) ||
                 !resolve_tensor_va(src1, va1, bo1) ||
                 !resolve_tensor_va(ids,  vai, boi) ||
@@ -5324,7 +5324,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t ne1 = static_cast<uint32_t>(op->ne[1]);
             const uint32_t ne2 = static_cast<uint32_t>(op->ne[2]);
             if (ne0 == 0 || ne1 == 0 || ne2 == 0) return GGML_STATUS_SUCCESS;
-            ggml_amdoss::ka_add_id_t ka = {};
+            ggml_kiln::ka_add_id_t ka = {};
             ka.src0_va = va0;
             ka.src1_va = va1;
             ka.ids_va  = vai;
@@ -5337,7 +5337,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             ka.ids_nb1 = static_cast<uint32_t>(ids->nb[1]);
             ka.dst_nb1 = static_cast<uint32_t>(op->nb[1]);
             ka.dst_nb2 = static_cast<uint32_t>(op->nb[2]);
-            amdoss_gpu_buffer * bufs[4] = { bo0, bo1, boi, bod };
+            kiln_gpu_buffer * bufs[4] = { bo0, bo1, boi, bod };
             int rc = launch_async_locked(state, state->kernels.add_id_f32,
                                          64u, div_ceil_u32(ne0, 256u), ne1,
                                          &ka, bufs, 4u, 1, ne2);
@@ -5348,7 +5348,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * x = op->src[0];
             const struct ggml_tensor * w = op->src[1];
             uint64_t vax = 0, vaw = 0, vad = 0;
-            amdoss_gpu_buffer * box = nullptr, * bow = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * box = nullptr, * bow = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(x,  vax, box) ||
                 !resolve_tensor_va(w,  vaw, bow) ||
                 !resolve_tensor_va(op, vad, bod)) {
@@ -5358,7 +5358,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t n_used = static_cast<uint32_t>(x->ne[1]);
             const uint32_t T      = static_cast<uint32_t>(x->ne[2]);
             if (ne == 0 || n_used == 0 || T == 0) return GGML_STATUS_SUCCESS;
-            ggml_amdoss::ka_dsv4_moe_wsum_t ka = {};
+            ggml_kiln::ka_dsv4_moe_wsum_t ka = {};
             ka.x_va    = vax;
             ka.w_va    = vaw;
             ka.dst_va  = vad;
@@ -5368,7 +5368,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             ka.x_nb2   = static_cast<uint32_t>(x->nb[2]);
             ka.w_nb1   = n_used * static_cast<uint32_t>(sizeof(float));
             ka.dst_nb1 = static_cast<uint32_t>(op->nb[1]);
-            amdoss_gpu_buffer * bufs[3] = { box, bow, bod };
+            kiln_gpu_buffer * bufs[3] = { box, bow, bod };
             int rc = launch_async_locked(state, state->kernels.dsv4_moe_wsum_f32,
                                          64u, div_ceil_u32(ne, 256u), T, &ka, bufs, 3u, 1);
             return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -5376,7 +5376,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
 
         case GGML_OP_FILL: {
             uint64_t vad = 0;
-            amdoss_gpu_buffer * bod = nullptr;
+            kiln_gpu_buffer * bod = nullptr;
             if (!resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -5384,11 +5384,11 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 ? static_cast<uint32_t>(ggml_nelements(op) / 2)
                 : static_cast<uint32_t>(ggml_nelements(op));
             if (n == 0) return GGML_STATUS_SUCCESS;
-            ggml_amdoss::ka_fill_t ka = {};
+            ggml_kiln::ka_fill_t ka = {};
             ka.dst_va = vad;
             ka.n      = n;
             ka.val    = (op->type == GGML_TYPE_F16) ? 0.0f : ggml_get_op_params_f32(op, 0);
-            amdoss_gpu_buffer * bufs[1] = { bod };
+            kiln_gpu_buffer * bufs[1] = { bod };
             int rc = launch_async_locked(state, state->kernels.fill_f32,
                                          256u, div_ceil_u32(n, 1024u), 1u, &ka, bufs, 1u, 1);
             return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -5398,7 +5398,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_TOP_K: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -5411,7 +5411,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t desc = (op->op == GGML_OP_TOP_K)
                 ? 1u
                 : (ggml_get_op_params_i32(op, 0) == GGML_SORT_ORDER_DESC ? 1u : 0u);
-            ggml_amdoss::ka_argsort_t ka = {};
+            ggml_kiln::ka_argsort_t ka = {};
             ka.src_va  = va0;
             ka.dst_va  = vad;
             ka.src_ne0 = src_ne0;
@@ -5420,7 +5420,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             ka.nb01    = static_cast<uint32_t>(src0->nb[1]);
             ka.nb1     = static_cast<uint32_t>(op->nb[1]);
             ka.desc    = desc;
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             int rc = launch_async_locked(state, state->kernels.argsort_f32,
                                          512u, nrows, 1u, &ka, bufs, 2u, 1);
             return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -5429,7 +5429,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_KDA_CONV: {
             const struct ggml_tensor * st = op->src[0];
             uint64_t vast = 0, vad = 0;
-            amdoss_gpu_buffer * bost = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bost = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(st, vast, bost) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -5450,12 +5450,12 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 1;
             for (uint32_t qkv = 0; qkv < n_streams; ++qkv) {
                 uint64_t vax = 0, vaw = 0;
-                amdoss_gpu_buffer * box = nullptr, * bow = nullptr;
+                kiln_gpu_buffer * box = nullptr, * bow = nullptr;
                 if (!resolve_tensor_va(op->src[1 + qkv], vax, box) ||
                     !resolve_tensor_va(op->src[4 + qkv], vaw, bow)) {
                     return GGML_STATUS_FAILED;
                 }
-                ggml_amdoss::ka_kda_conv_t ka = {};
+                ggml_kiln::ka_kda_conv_t ka = {};
                 ka.state_va  = vast + qkv * cs_bytes;
                 ka.x_va      = vax;
                 ka.w_va      = vaw;
@@ -5468,7 +5468,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                 ka.n_snap    = n_snap;
                 ka.st_stride = st_stride;
                 ka.n_r       = n_r;
-                amdoss_gpu_buffer * bufs[4] = { bost, box, bow, bod };
+                kiln_gpu_buffer * bufs[4] = { bost, box, bow, bod };
                 int rc = launch_async_locked(state, state->kernels.kda_conv_f32,
                                              64u, div_ceil_u32(d_inner, 64u), n_seqs,
                                              &ka, bufs, 4u, barrier ? 2 : 0);
@@ -5493,8 +5493,8 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const bool gated        = (gated_f != 0.0f);
 
             uint64_t vas = 0, vaq = 0, vak = 0, vav = 0, vag = 0, vab = 0, vadt = 0, vaap = 0, vad = 0;
-            amdoss_gpu_buffer * bos = nullptr, * boq = nullptr, * bok = nullptr, * bov = nullptr;
-            amdoss_gpu_buffer * bog = nullptr, * bob = nullptr, * bodt = nullptr, * boap = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bos = nullptr, * boq = nullptr, * bok = nullptr, * bov = nullptr;
+            kiln_gpu_buffer * bog = nullptr, * bob = nullptr, * bodt = nullptr, * boap = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(s,    vas, bos) || !resolve_tensor_va(q,    vaq, boq) ||
                 !resolve_tensor_va(k,    vak, bok) || !resolve_tensor_va(v,    vav, bov) ||
                 !resolve_tensor_va(gk,   vag, bog) || !resolve_tensor_va(beta, vab, bob) ||
@@ -5522,7 +5522,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                              (gk->ne[0] == 1 ? 4u : 0u) |
                              (gated ? 8u : 0u);
 
-            ggml_amdoss::ka_kda_step_t ka = {};
+            ggml_kiln::ka_kda_step_t ka = {};
             ka.s_va          = vas;
             ka.q_va          = vaq;
             ka.k_va          = vak;
@@ -5559,7 +5559,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             ka.beta_nb3      = static_cast<uint32_t>(beta->nb[3]);
             ka.o_total_elems = S_v * H * T * B;
 
-            amdoss_gpu_buffer * bufs[9] = { bos, boq, bok, bov, bog, bob, bod, bodt, boap };
+            kiln_gpu_buffer * bufs[9] = { bos, boq, bok, bov, bog, bob, bod, bodt, boap };
             uint32_t nbufs = gated ? 9u : 7u;
             const bool use_reg128 = (state->kernels.kda_step_reg128_f32 >= 0) &&
                                     S_v == 128u && S_k == 128u && stype == 0u &&
@@ -5579,8 +5579,8 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * mask  = op->src[3];
             const struct ggml_tensor * sinks = op->src[4];
             uint64_t vaq = 0, vak = 0, vav = 0, vam = 0, vasi = 0, vad = 0;
-            amdoss_gpu_buffer * boq = nullptr, * bok = nullptr, * bov = nullptr;
-            amdoss_gpu_buffer * bom = nullptr, * bosi = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * boq = nullptr, * bok = nullptr, * bov = nullptr;
+            kiln_gpu_buffer * bom = nullptr, * bosi = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(q,  vaq, boq) || !resolve_tensor_va(k,  vak, bok) ||
                 !resolve_tensor_va(v,  vav, bov) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
@@ -5612,7 +5612,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                              (logit_softcap != 0.0f ? 16u : 0u) |
                              (max_bias > 0.0f ? 32u : 0u);
 
-            ggml_amdoss::ka_flash_attn_t ka = {};
+            ggml_kiln::ka_flash_attn_t ka = {};
             ka.q_va        = vaq;
             ka.k_va        = vak;
             ka.v_va        = vav;
@@ -5653,7 +5653,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             ka.sinks_nb1   = sinks ? static_cast<uint32_t>(sinks->nb[1]) : 0u;
             ka.sinks_ne1   = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
 
-            amdoss_gpu_buffer * bufs[7] = { boq, bok, bov, bod, bom, bosi, nullptr };
+            kiln_gpu_buffer * bufs[7] = { boq, bok, bov, bod, bom, bosi, nullptr };
             uint32_t nbufs = 4u;
             if (bom)  bufs[nbufs++] = bom;
             if (bosi) bufs[nbufs++] = bosi;
@@ -5673,21 +5673,21 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                         ensure_idle_locked(state);
                         clear_captured_graphs_locked(state);
                         if (state->fa_split_bo) {
-                            amdoss_gpu_buffer_free(state->fa_split_bo);
+                            kiln_gpu_buffer_free(state->fa_split_bo);
                             state->fa_split_bo = nullptr;
                             state->fa_split_sz = 0;
                         }
-                        if (amdoss_gpu_buffer_alloc(state->gpu, need_bytes, AMDOSS_GPU_HEAP_GTT, &state->fa_split_bo) != 0) {
+                        if (kiln_gpu_buffer_alloc(state->gpu, need_bytes, KILN_GPU_HEAP_GTT, &state->fa_split_bo) != 0) {
                             return GGML_STATUS_FAILED;
                         }
                         state->fa_split_sz = need_bytes;
                     }
-                    const uint64_t vascr = amdoss_gpu_buffer_address(state->fa_split_bo);
-                    ggml_amdoss::ka_flash_attn_t ka1 = ka;
+                    const uint64_t vascr = kiln_gpu_buffer_address(state->fa_split_bo);
+                    ggml_kiln::ka_flash_attn_t ka1 = ka;
                     ka1.dst_va = vascr;
                     ka1.N_Q    = kv_per_split;
                     ka1.pad0   = S;
-                    amdoss_gpu_buffer * bufs1[6] = { boq, bok, bov, state->fa_split_bo, bom, bosi };
+                    kiln_gpu_buffer * bufs1[6] = { boq, bok, bov, state->fa_split_bo, bom, bosi };
                     uint32_t nb1 = 4u;
                     if (bom)  bufs1[nb1++] = bom;
                     if (bosi) bufs1[nb1++] = bosi;
@@ -5695,10 +5695,10 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
                                                  32u, S, H_Q, &ka1, bufs1, nb1, 4, B);
                     if (rc != 0) return GGML_STATUS_FAILED;
 
-                    ggml_amdoss::ka_flash_attn_t ka2 = ka;
+                    ggml_kiln::ka_flash_attn_t ka2 = ka;
                     ka2.q_va = vascr;
                     ka2.pad0 = S;
-                    amdoss_gpu_buffer * bufs2[3] = { state->fa_split_bo, bod, bosi };
+                    kiln_gpu_buffer * bufs2[3] = { state->fa_split_bo, bod, bosi };
                     uint32_t nb2 = bosi ? 3u : 2u;
                     rc = launch_async_locked(state, state->kernels.flash_attn_splitk_reduce,
                                              32u, 1u, H_Q, &ka2, bufs2, nb2, 3, B);
@@ -5739,8 +5739,8 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * ids = is_id ? op->src[4] : nullptr;
 
             uint64_t varp = 0, vaci = 0, vacv = 0, vax = 0, vaids = 0, vad = 0;
-            amdoss_gpu_buffer * borp = nullptr, * boci = nullptr, * bocv = nullptr;
-            amdoss_gpu_buffer * box = nullptr, * boids = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * borp = nullptr, * boci = nullptr, * bocv = nullptr;
+            kiln_gpu_buffer * box = nullptr, * boids = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(rp,  varp, borp) || !resolve_tensor_va(ci,  vaci, boci) ||
                 !resolve_tensor_va(val, vacv, bocv) || !resolve_tensor_va(x,   vax,  box)  ||
                 !resolve_tensor_va(op,  vad,  bod)) {
@@ -5754,7 +5754,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             if (d_out == 0u || n_used == 0u || n_tok == 0u) return GGML_STATUS_SUCCESS;
 
             const uint32_t n_expert = is_id ? static_cast<uint32_t>((rp->ne[0] - 1) / d_out) : 1u;
-            ggml_amdoss::ka_sparse_csr_t ka = {};
+            ggml_kiln::ka_sparse_csr_t ka = {};
             ka.rp_va    = varp;
             ka.ci_va    = vaci;
             ka.cv_va    = vacv;
@@ -5772,7 +5772,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             ka.dst_nb1  = is_id ? static_cast<uint32_t>(op->nb[1]) : 0u;
             ka.dst_nb2  = is_id ? static_cast<uint32_t>(op->nb[2]) : static_cast<uint32_t>(op->nb[1]);
 
-            amdoss_gpu_buffer * bufs[6] = { borp, boci, bocv, box, bod, boids };
+            kiln_gpu_buffer * bufs[6] = { borp, boci, bocv, box, bod, boids };
             int rc = launch_async_locked(state, state->kernels.sparse_csr_mul_mat,
                                          64u, div_ceil_u32(d_out, 64u), n_used,
                                          &ka, bufs, is_id ? 6u : 5u, 1, n_tok);
@@ -5783,7 +5783,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * ids    = op->src[0];
             const struct ggml_tensor * se_ids = op->src[1];
             uint64_t vaids = 0, vase = 0, vad = 0;
-            amdoss_gpu_buffer * boids = nullptr, * bose = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * boids = nullptr, * bose = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(ids,    vaids, boids) ||
                 !resolve_tensor_va(se_ids, vase,  bose)  ||
                 !resolve_tensor_va(op,     vad,   bod)) {
@@ -5794,7 +5794,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t n_se   = static_cast<uint32_t>(se_ids->ne[0]);
             const uint32_t mode   = static_cast<uint32_t>(ggml_get_op_params_i32(op, 0));
             if (n_used == 0u || n_tok == 0u) return GGML_STATUS_SUCCESS;
-            ggml_amdoss::ka_super_expert_route_t ka = {};
+            ggml_kiln::ka_super_expert_route_t ka = {};
             ka.ids_va   = vaids;
             ka.se_va    = vase;
             ka.dst_va   = vad;
@@ -5805,7 +5805,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             ka.dst_nb_s = (mode == 0u) ? static_cast<uint32_t>(op->nb[0]) : static_cast<uint32_t>(op->nb[1]);
             ka.dst_nb_t = (mode == 0u) ? static_cast<uint32_t>(op->nb[1]) : static_cast<uint32_t>(op->nb[2]);
             ka.mode     = mode;
-            amdoss_gpu_buffer * bufs[3] = { boids, bose, bod };
+            kiln_gpu_buffer * bufs[3] = { boids, bose, bod };
             int rc = launch_async_locked(state, state->kernels.super_expert_route,
                                          64u, div_ceil_u32(n_used, 64u), n_tok,
                                          &ka, bufs, 3u, 1);
@@ -5815,7 +5815,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_CUMSUM: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -5824,11 +5824,11 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t ne2 = static_cast<uint32_t>(op->ne[2]);
             const uint32_t ne3 = static_cast<uint32_t>(op->ne[3]);
             if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) return GGML_STATUS_SUCCESS;
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             if (ne2 <= 65535u && ne3 <= 65535u &&
                 fits_u32_size(src0->nb[2]) && fits_u32_size(src0->nb[3]) &&
                 fits_u32_size(op->nb[2])   && fits_u32_size(op->nb[3])) {
-                ggml_amdoss::ka_cumsum_t ka = {};
+                ggml_kiln::ka_cumsum_t ka = {};
                 ka.src_va = va0;
                 ka.dst_va = vad;
                 ka.ne0    = ne0;
@@ -5844,7 +5844,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                    ggml_amdoss::ka_cumsum_t ka = {};
+                    ggml_kiln::ka_cumsum_t ka = {};
                     ka.src_va = va0 + static_cast<uint64_t>(i2) * src0->nb[2] + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va = vad + static_cast<uint64_t>(i2) * op->nb[2]   + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.ne0    = ne0;
@@ -5861,7 +5861,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_TRI: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -5871,11 +5871,11 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t ne3 = static_cast<uint32_t>(op->ne[3]);
             const uint32_t ttype = static_cast<uint32_t>(ggml_get_op_params_i32(op, 0));
             if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) return GGML_STATUS_SUCCESS;
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             if ((static_cast<uint64_t>(ne2) * ne3 <= 65535u) &&
                 fits_u32_size(src0->nb[2]) && fits_u32_size(src0->nb[3]) &&
                 fits_u32_size(op->nb[2])   && fits_u32_size(op->nb[3])) {
-                ggml_amdoss::ka_tri_t ka = {};
+                ggml_kiln::ka_tri_t ka = {};
                 ka.src_va = va0;
                 ka.dst_va = vad;
                 ka.ne0    = ne0;
@@ -5893,7 +5893,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                    ggml_amdoss::ka_tri_t ka = {};
+                    ggml_kiln::ka_tri_t ka = {};
                     ka.src_va = va0 + static_cast<uint64_t>(i2) * src0->nb[2] + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va = vad + static_cast<uint64_t>(i2) * op->nb[2]   + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.ne0    = ne0;
@@ -5911,7 +5911,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         case GGML_OP_DIAG: {
             const struct ggml_tensor * src0 = op->src[0];
             uint64_t va0 = 0, vad = 0;
-            amdoss_gpu_buffer * bo0 = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bo0 = nullptr, * bod = nullptr;
             if (!resolve_tensor_va(src0, va0, bo0) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
@@ -5919,11 +5919,11 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t ne2 = static_cast<uint32_t>(op->ne[2]);
             const uint32_t ne3 = static_cast<uint32_t>(op->ne[3]);
             if (ne0 == 0 || ne2 == 0 || ne3 == 0) return GGML_STATUS_SUCCESS;
-            amdoss_gpu_buffer * bufs[2] = { bo0, bod };
+            kiln_gpu_buffer * bufs[2] = { bo0, bod };
             if ((static_cast<uint64_t>(ne2) * ne3 <= 65535u) &&
                 fits_u32_size(src0->nb[2]) && fits_u32_size(src0->nb[3]) &&
                 fits_u32_size(op->nb[2])   && fits_u32_size(op->nb[3])) {
-                ggml_amdoss::ka_diag_t ka = {};
+                ggml_kiln::ka_diag_t ka = {};
                 ka.src_va = va0;
                 ka.dst_va = vad;
                 ka.ne0    = ne0;
@@ -5939,7 +5939,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             int barrier = 1;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
-                    ggml_amdoss::ka_diag_t ka = {};
+                    ggml_kiln::ka_diag_t ka = {};
                     ka.src_va = va0 + static_cast<uint64_t>(i2) * src0->nb[2] + static_cast<uint64_t>(i3) * src0->nb[3];
                     ka.dst_va = vad + static_cast<uint64_t>(i2) * op->nb[2]   + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.ne0    = ne0;
@@ -5956,7 +5956,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const struct ggml_tensor * a = op->src[0];
             const struct ggml_tensor * b = op->src[1];
             uint64_t vaa = 0, vab = 0, vax = 0;
-            amdoss_gpu_buffer * boa = nullptr, * bob = nullptr, * box = nullptr;
+            kiln_gpu_buffer * boa = nullptr, * bob = nullptr, * box = nullptr;
             if (!resolve_tensor_va(a, vaa, boa) || !resolve_tensor_va(b, vab, bob) || !resolve_tensor_va(op, vax, box)) {
                 return GGML_STATUS_FAILED;
             }
@@ -5966,10 +5966,10 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             const uint32_t ne3 = static_cast<uint32_t>(op->ne[3]);
             const uint32_t lower = ggml_get_op_params_i32(op, 0) ? 1u : 0u;
             if (n == 0 || k == 0 || ne2 == 0 || ne3 == 0) return GGML_STATUS_SUCCESS;
-            amdoss_gpu_buffer * bufs[3] = { boa, bob, box };
+            kiln_gpu_buffer * bufs[3] = { boa, bob, box };
             if (ne2 <= 65535u && ne3 <= 65535u &&
                 fits_u32_size(a->nb[3]) && fits_u32_size(b->nb[3]) && fits_u32_size(op->nb[3])) {
-                ggml_amdoss::ka_solve_tri_t ka = {};
+                ggml_kiln::ka_solve_tri_t ka = {};
                 ka.a_va  = vaa;
                 ka.b_va  = vab;
                 ka.x_va  = vax;
@@ -5992,7 +5992,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
             }
             int barrier = 4;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
-                ggml_amdoss::ka_solve_tri_t ka = {};
+                ggml_kiln::ka_solve_tri_t ka = {};
                 ka.a_va  = vaa + static_cast<uint64_t>(i3) * a->nb[3];
                 ka.b_va  = vab + static_cast<uint64_t>(i3) * b->nb[3];
                 ka.x_va  = vax + static_cast<uint64_t>(i3) * op->nb[3];
@@ -6015,7 +6015,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
         }
 
         default:
-            GGML_LOG_ERROR("AMDOSS: unsupported op %s\n", ggml_op_name(op->op));
+            GGML_LOG_ERROR("KILN: unsupported op %s\n", ggml_op_name(op->op));
             return GGML_STATUS_FAILED;
     }
 }
@@ -6024,7 +6024,7 @@ static enum ggml_status compute_node_locked(amdoss_device_state * state, struct 
 // Backend interface
 // ============================================================================
 
-static ggml_guid_t ggml_backend_amdoss_guid(void) {
+static ggml_guid_t ggml_backend_kiln_guid(void) {
     static ggml_guid guid = {
         0x41, 0x4d, 0x44, 0x4f, 0x53, 0x53, 0x2d, 0x47,
         0x50, 0x55, 0x4e, 0x50, 0x55, 0x30, 0x32, 0x30
@@ -6032,13 +6032,13 @@ static ggml_guid_t ggml_backend_amdoss_guid(void) {
     return &guid;
 }
 
-static const char * ggml_backend_amdoss_get_name(ggml_backend_t backend) {
-    auto * bctx = static_cast<amdoss_backend_context *>(backend->context);
+static const char * ggml_backend_kiln_get_name(ggml_backend_t backend) {
+    auto * bctx = static_cast<kiln_backend_context *>(backend->context);
     return bctx->name.c_str();
 }
 
-static void ggml_backend_amdoss_free(ggml_backend_t backend) {
-    auto * bctx = static_cast<amdoss_backend_context *>(backend->context);
+static void ggml_backend_kiln_free(ggml_backend_t backend) {
+    auto * bctx = static_cast<kiln_backend_context *>(backend->context);
     if (bctx) {
         ensure_idle(bctx->state);
         delete bctx;
@@ -6046,14 +6046,14 @@ static void ggml_backend_amdoss_free(ggml_backend_t backend) {
     delete backend;
 }
 
-static void ggml_backend_amdoss_synchronize(ggml_backend_t backend) {
-    auto * bctx = static_cast<amdoss_backend_context *>(backend->context);
+static void ggml_backend_kiln_synchronize(ggml_backend_t backend) {
+    auto * bctx = static_cast<kiln_backend_context *>(backend->context);
     ensure_idle(bctx->state);
 }
 
-static bool resolve_tensor_va_range(const struct ggml_tensor * t, amdoss_va_range & out) {
+static bool resolve_tensor_va_range(const struct ggml_tensor * t, kiln_va_range & out) {
     uint64_t va = 0;
-    amdoss_gpu_buffer * bo = nullptr;
+    kiln_gpu_buffer * bo = nullptr;
     if (!resolve_tensor_va(t, va, bo)) {
         return false;
     }
@@ -6077,7 +6077,7 @@ static bool resolve_tensor_va_range(const struct ggml_tensor * t, amdoss_va_rang
     return true;
 }
 
-static enum ggml_status launch_rope_fused_locked(amdoss_device_state * state,
+static enum ggml_status launch_rope_fused_locked(kiln_device_state * state,
                                                  const struct ggml_tensor * rope_op,
                                                  const struct ggml_tensor * set_rows_op) {
     const struct ggml_tensor * src0    = rope_op->src[0];
@@ -6085,7 +6085,7 @@ static enum ggml_status launch_rope_fused_locked(amdoss_device_state * state,
     const struct ggml_tensor * ff      = rope_op->src[2];
     const struct ggml_tensor * row_ids = set_rows_op->src[1];
     uint64_t va0 = 0, vap = 0, vaf = 0, vad = 0, var = 0;
-    amdoss_gpu_buffer * bo0 = nullptr, * bop = nullptr, * bof = nullptr, * bod = nullptr, * bor = nullptr;
+    kiln_gpu_buffer * bo0 = nullptr, * bop = nullptr, * bof = nullptr, * bod = nullptr, * bor = nullptr;
     if (!resolve_tensor_va(src0,        va0, bo0) ||
         !resolve_tensor_va(pos,         vap, bop) ||
         !resolve_tensor_va(set_rows_op, vad, bod) ||
@@ -6124,7 +6124,7 @@ static enum ggml_status launch_rope_fused_locked(amdoss_device_state * state,
     const uint32_t ne2 = static_cast<uint32_t>(rope_op->ne[2]);
     if (ne0 == 0 || ne1 == 0 || ne2 == 0) return GGML_STATUS_SUCCESS;
 
-    ggml_amdoss::ka_rope_t ka = {};
+    ggml_kiln::ka_rope_t ka = {};
     ka.src_va           = va0;
     ka.pos_va           = vap;
     ka.ff_va            = vaf;
@@ -6152,21 +6152,21 @@ static enum ggml_status launch_rope_fused_locked(amdoss_device_state * state,
     ka.row_ids_nb0      = static_cast<uint32_t>(row_ids->nb[0]);
     ka.dst_type         = static_cast<uint32_t>(dst_type);
 
-    amdoss_gpu_buffer * bufs[5] = { bo0, bop, bof, bod, bor };
+    kiln_gpu_buffer * bufs[5] = { bo0, bop, bof, bod, bor };
     int rc = launch_async_locked(state, state->kernels.rope_f32,
                                  64u, div_ceil_u32(ne0 / 2u, 64u), ne1,
                                  &ka, bufs, 5u, 1, ne2);
     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
-static enum ggml_status launch_kda_conv_locked(amdoss_device_state * state,
+static enum ggml_status launch_kda_conv_locked(kiln_device_state * state,
                                                struct ggml_tensor * op,
                                                uint64_t s_out_va_override,
-                                               amdoss_gpu_buffer * s_out_bo_override,
+                                               kiln_gpu_buffer * s_out_bo_override,
                                                uint32_t s_out_stride_elems) {
     const struct ggml_tensor * st = op->src[0];
     uint64_t vast = 0, vad = 0;
-    amdoss_gpu_buffer * bost = nullptr, * bod = nullptr;
+    kiln_gpu_buffer * bost = nullptr, * bod = nullptr;
     if (!resolve_tensor_va(st, vast, bost) || !resolve_tensor_va(op, vad, bod)) {
         return GGML_STATUS_FAILED;
     }
@@ -6189,12 +6189,12 @@ static enum ggml_status launch_kda_conv_locked(amdoss_device_state * state,
     int barrier = 1;
     for (uint32_t qkv = 0; qkv < n_streams; ++qkv) {
         uint64_t vax = 0, vaw = 0;
-        amdoss_gpu_buffer * box = nullptr, * bow = nullptr;
+        kiln_gpu_buffer * box = nullptr, * bow = nullptr;
         if (!resolve_tensor_va(op->src[1 + qkv], vax, box) ||
             !resolve_tensor_va(op->src[4 + qkv], vaw, bow)) {
             return GGML_STATUS_FAILED;
         }
-        ggml_amdoss::ka_kda_conv_t ka = {};
+        ggml_kiln::ka_kda_conv_t ka = {};
         ka.state_va  = vast + qkv * cs_bytes;
         ka.x_va      = vax;
         ka.w_va      = vaw;
@@ -6207,7 +6207,7 @@ static enum ggml_status launch_kda_conv_locked(amdoss_device_state * state,
         ka.n_snap    = n_snap;
         ka.st_stride = st_stride;
         ka.n_r       = n_r;
-        amdoss_gpu_buffer * bufs[5] = { bost, box, bow, bod, s_out_bo_override };
+        kiln_gpu_buffer * bufs[5] = { bost, box, bow, bod, s_out_bo_override };
         uint32_t nbufs = s_out_bo_override ? 5u : 4u;
         int rc = launch_async_locked(state, state->kernels.kda_conv_f32,
                                      64u, div_ceil_u32(d_inner, 64u), n_seqs,
@@ -6218,12 +6218,12 @@ static enum ggml_status launch_kda_conv_locked(amdoss_device_state * state,
     return GGML_STATUS_SUCCESS;
 }
 
-static enum ggml_status launch_kda_step_locked(amdoss_device_state * state,
+static enum ggml_status launch_kda_step_locked(kiln_device_state * state,
                                                struct ggml_tensor * op,
                                                uint64_t s_out_va_override,
-                                               amdoss_gpu_buffer * s_out_bo_override,
+                                               kiln_gpu_buffer * s_out_bo_override,
                                                uint64_t s_final_va_override = 0,
-                                               amdoss_gpu_buffer * s_final_bo_override = nullptr,
+                                               kiln_gpu_buffer * s_final_bo_override = nullptr,
                                                bool s_out_is_f16 = false) {
     const struct ggml_tensor * s    = op->src[0];
     const struct ggml_tensor * q    = op->src[1];
@@ -6239,8 +6239,8 @@ static enum ggml_status launch_kda_step_locked(amdoss_device_state * state,
     const bool gated        = (gated_f != 0.0f);
 
     uint64_t vas = 0, vaq = 0, vak = 0, vav = 0, vag = 0, vab = 0, vadt = 0, vaap = 0, vad = 0;
-    amdoss_gpu_buffer * bos = nullptr, * boq = nullptr, * bok = nullptr, * bov = nullptr;
-    amdoss_gpu_buffer * bog = nullptr, * bob = nullptr, * bodt = nullptr, * boap = nullptr, * bod = nullptr;
+    kiln_gpu_buffer * bos = nullptr, * boq = nullptr, * bok = nullptr, * bov = nullptr;
+    kiln_gpu_buffer * bog = nullptr, * bob = nullptr, * bodt = nullptr, * boap = nullptr, * bod = nullptr;
     if (!resolve_tensor_va(s,    vas, bos) || !resolve_tensor_va(q,    vaq, boq) ||
         !resolve_tensor_va(k,    vak, bok) || !resolve_tensor_va(v,    vav, bov) ||
         !resolve_tensor_va(gk,   vag, bog) || !resolve_tensor_va(beta, vab, bob) ||
@@ -6268,7 +6268,7 @@ static enum ggml_status launch_kda_step_locked(amdoss_device_state * state,
                      (gk->ne[0] == 1 ? 4u : 0u) |
                      (gated ? 8u : 0u);
 
-    ggml_amdoss::ka_kda_step_t ka = {};
+    ggml_kiln::ka_kda_step_t ka = {};
     ka.s_va          = vas;
     ka.q_va          = vaq;
     ka.k_va          = vak;
@@ -6309,7 +6309,7 @@ static enum ggml_status launch_kda_step_locked(amdoss_device_state * state,
         ka.dtp_va = s_final_va_override;
     }
 
-    amdoss_gpu_buffer * bufs[10] = { bos, boq, bok, bov, bog, bob, bod, bodt, boap, s_out_bo_override };
+    kiln_gpu_buffer * bufs[10] = { bos, boq, bok, bov, bog, bob, bod, bodt, boap, s_out_bo_override };
     uint32_t nbufs = gated ? (s_out_bo_override ? 10u : 9u) : 7u;
     if (!gated) {
         if (s_out_bo_override)   bufs[nbufs++] = s_out_bo_override;
@@ -6332,11 +6332,11 @@ static enum ggml_status launch_kda_step_locked(amdoss_device_state * state,
     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
-static bool ranges_overlap(const amdoss_va_range & a, const amdoss_va_range & b) {
+static bool ranges_overlap(const kiln_va_range & a, const kiln_va_range & b) {
     return a.lo < b.hi && b.lo < a.hi;
 }
 
-static void record_dirty_range_locked(amdoss_device_state * state, const amdoss_va_range & r) {
+static void record_dirty_range_locked(kiln_device_state * state, const kiln_va_range & r) {
     state->dirty_ranges.push_back(r);
     for (int s = 0; s < 4; ++s) {
         if (state->moe_plan[s].ids_va &&
@@ -6346,28 +6346,28 @@ static void record_dirty_range_locked(amdoss_device_state * state, const amdoss_
     }
     for (int s = 0; s < 16; ++s) {
         if (state->q8_1_cache[s].x_va &&
-            ranges_overlap(r, amdoss_va_range{state->q8_1_cache[s].x_va,
+            ranges_overlap(r, kiln_va_range{state->q8_1_cache[s].x_va,
                                               state->q8_1_cache[s].x_va + state->q8_1_cache[s].x_bytes})) {
             state->q8_1_cache[s].x_va = 0;
         }
         if (state->q8_pq_cache[s].x_va &&
-            ranges_overlap(r, amdoss_va_range{state->q8_pq_cache[s].x_va,
+            ranges_overlap(r, kiln_va_range{state->q8_pq_cache[s].x_va,
                                               state->q8_pq_cache[s].x_va + state->q8_pq_cache[s].x_bytes})) {
             state->q8_pq_cache[s].x_va = 0;
         }
     }
     for (int s = 0; s < 4; ++s) {
         if (state->fwht_f32_cache[s].x_va &&
-            ranges_overlap(r, amdoss_va_range{state->fwht_f32_cache[s].x_va,
+            ranges_overlap(r, kiln_va_range{state->fwht_f32_cache[s].x_va,
                                               state->fwht_f32_cache[s].x_va + state->fwht_f32_cache[s].x_bytes})) {
             state->fwht_f32_cache[s].x_va = 0;
         }
     }
 }
 
-static bool check_hazard_ranges(const amdoss_device_state * state,
-                                const amdoss_va_range * dsts, int n_dsts,
-                                const amdoss_va_range * srcs, int n_srcs) {
+static bool check_hazard_ranges(const kiln_device_state * state,
+                                const kiln_va_range * dsts, int n_dsts,
+                                const kiln_va_range * srcs, int n_srcs) {
     if (state->dirty_ranges.empty() && state->read_ranges.empty()) return false;
     for (int d = 0; d < n_dsts; ++d) {
         for (const auto & dr : state->dirty_ranges) {
@@ -6428,21 +6428,21 @@ static void build_cgraph_hash128(const struct ggml_cgraph * cgraph,
     out_h2 = h2 * 0x94d049bb133111ebULL ^ (h1 >> 32);
 }
 
-static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend,
+static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                                           struct ggml_cgraph * cgraph) {
-    auto * bctx = static_cast<amdoss_backend_context *>(backend->context);
-    amdoss_device_state * state = bctx->state;
+    auto * bctx = static_cast<kiln_backend_context *>(backend->context);
+    kiln_device_state * state = bctx->state;
     if (!state || !state->available || !state->gpu) {
         return GGML_STATUS_FAILED;
     }
 
-    static const bool sync_op        = (std::getenv("GGML_AMDOSS_SYNC_OP") != nullptr);
-    static const bool sync_graph     = (std::getenv("GGML_AMDOSS_SYNC_GRAPH") != nullptr);
-    static const bool force_barrier  = (std::getenv("GGML_AMDOSS_FORCE_BARRIER") != nullptr);
-    static const bool disable_fusion = (std::getenv("GGML_AMDOSS_DISABLE_FUSION") != nullptr);
-    static const bool collect_stats  = (std::getenv("GGML_AMDOSS_STATS") != nullptr);
-    static const bool profile_ops    = (std::getenv("GGML_AMDOSS_PROFILE") != nullptr);
-    static const bool no_graph       = (std::getenv("GGML_AMDOSS_NO_GRAPH") != nullptr || std::getenv("GGML_AMDOSS_KPROFILE") != nullptr);
+    static const bool sync_op        = (std::getenv("GGML_KILN_SYNC_OP") != nullptr);
+    static const bool sync_graph     = (std::getenv("GGML_KILN_SYNC_GRAPH") != nullptr);
+    static const bool force_barrier  = (std::getenv("GGML_KILN_FORCE_BARRIER") != nullptr);
+    static const bool disable_fusion = (std::getenv("GGML_KILN_DISABLE_FUSION") != nullptr);
+    static const bool collect_stats  = (std::getenv("GGML_KILN_STATS") != nullptr);
+    static const bool profile_ops    = (std::getenv("GGML_KILN_PROFILE") != nullptr);
+    static const bool no_graph       = (std::getenv("GGML_KILN_NO_GRAPH") != nullptr || std::getenv("GGML_KILN_KPROFILE") != nullptr);
 
     std::lock_guard<std::mutex> lock(state->mutex);
     std::chrono::steady_clock::time_point enq_t0;
@@ -6456,10 +6456,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
     uint64_t cur_hash = 0, cur_hash2 = 0;
     if (use_graph) {
         build_cgraph_hash128(cgraph, cur_hash, cur_hash2);
-        for (int g = 0; g < amdoss_device_state::MAX_CAPTURED_GRAPHS; ++g) {
+        for (int g = 0; g < kiln_device_state::MAX_CAPTURED_GRAPHS; ++g) {
             auto & e = state->captured_graphs[g];
             if (e.graph && e.hash == cur_hash && e.hash2 == cur_hash2 && e.n_nodes == cgraph->n_nodes) {
-                int rrc = amdoss_gpu_graph_replay(state->gpu, e.graph);
+                int rrc = kiln_gpu_graph_replay(state->gpu, e.graph);
                 if (rrc == 0) {
                     e.last_use = ++state->captured_graph_tick;
                     state->pending_async = true;
@@ -6467,7 +6467,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     state->read_ranges.clear();
                     if (collect_stats) {
                         state->prof_graph_replays++;
-                        state->prof_launches += amdoss_gpu_graph_count(e.graph);
+                        state->prof_launches += kiln_gpu_graph_count(e.graph);
                         state->prof_cpu_enq_ns += static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - enq_t0).count());
                     }
@@ -6478,15 +6478,15 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
     }
 
     const uint64_t start_alloc_gen = state->buf_alloc_gen;
-    amdoss_gpu_graph * cap_graph = nullptr;
+    kiln_gpu_graph * cap_graph = nullptr;
     if (use_graph) {
-        if (amdoss_gpu_graph_begin(state->gpu, &cap_graph) != 0) {
+        if (kiln_gpu_graph_begin(state->gpu, &cap_graph) != 0) {
             cap_graph = nullptr;
         }
     }
     struct cap_graph_guard {
-        amdoss_gpu_graph *& g;
-        ~cap_graph_guard() { if (g) { amdoss_gpu_graph_destroy(g); g = nullptr; } }
+        kiln_gpu_graph *& g;
+        ~cap_graph_guard() { if (g) { kiln_gpu_graph_destroy(g); g = nullptr; } }
     } cap_guard{ cap_graph };
 
     state->graph_first_dispatch = true;
@@ -6611,13 +6611,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         out_w_t->data != x->data && out_i_t->data != x->data && out_w_t->data != out_i_t->data;
                     if (ok) {
                         uint64_t vax=0, vanw=0, vaf1=0, vab1=0, vaf2=0, vab2=0, vaow=0, vabb=0, vaowd=0, vaoiw=0;
-                        amdoss_gpu_buffer *box=nullptr,*bonw=nullptr,*bof1=nullptr,*bob1=nullptr,*bof2=nullptr,*bob2=nullptr,*boow=nullptr,*bobb=nullptr,*boowd=nullptr,*booiw=nullptr;
+                        kiln_gpu_buffer *box=nullptr,*bonw=nullptr,*bof1=nullptr,*bob1=nullptr,*bof2=nullptr,*bob2=nullptr,*boow=nullptr,*bobb=nullptr,*boowd=nullptr,*booiw=nullptr;
                         if (resolve_tensor_va(x, vax, box) && resolve_tensor_va(norm_w, vanw, bonw) &&
                             resolve_tensor_va(fc1, vaf1, bof1) && resolve_tensor_va(fc1_b, vab1, bob1) &&
                             resolve_tensor_va(fc2, vaf2, bof2) && resolve_tensor_va(fc2_b, vab2, bob2) &&
                             resolve_tensor_va(out_w, vaow, boow) && resolve_tensor_va(bal_b, vabb, bobb) &&
                             resolve_tensor_va(out_w_t, vaowd, boowd) && resolve_tensor_va(out_i_t, vaoiw, booiw)) {
-                            amdoss_va_range dsts[2], srcs[8];
+                            kiln_va_range dsts[2], srcs[8];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(out_w_t, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(out_i_t, dsts[nd])) ++nd;
@@ -6642,53 +6642,53 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     ensure_idle_locked(state);
                                     clear_captured_graphs_locked(state);
                                     if (state->svdq_z_bo) {
-                                        amdoss_gpu_buffer_free(state->svdq_z_bo);
+                                        kiln_gpu_buffer_free(state->svdq_z_bo);
                                         state->svdq_z_bo = nullptr;
                                         state->svdq_z_sz = 0;
                                     }
-                                    if (amdoss_gpu_buffer_alloc(state->gpu, 4096u, AMDOSS_GPU_HEAP_GTT, &state->svdq_z_bo) != 0) {
+                                    if (kiln_gpu_buffer_alloc(state->gpu, 4096u, KILN_GPU_HEAP_GTT, &state->svdq_z_bo) != 0) {
                                         return GGML_STATUS_FAILED;
                                     }
                                     state->svdq_z_sz = 4096u;
                                 }
-                                amdoss_gpu_buffer * boscr = state->svdq_z_bo;
-                                const uint64_t vascr = amdoss_gpu_buffer_address(boscr);
+                                kiln_gpu_buffer * boscr = state->svdq_z_bo;
+                                const uint64_t vascr = kiln_gpu_buffer_address(boscr);
                                 const uint64_t vah1  = vascr + 512u;
                                 const uint64_t vah2  = vascr + 1536u;
-                                ggml_amdoss::ka_zaya_router_fc1_t k1 = {};
+                                ggml_kiln::ka_zaya_router_fc1_t k1 = {};
                                 k1.x_va      = vax;
                                 k1.norm_w_va = vanw;
                                 k1.fc1_va    = vaf1;
                                 k1.fc1_b_va  = vab1;
                                 k1.dst_va    = vah1;
                                 k1.eps       = ggml_get_op_params_f32(n_rms, 0);
-                                amdoss_gpu_buffer * b1[5] = { box, bonw, bof1, bob1, boscr };
+                                kiln_gpu_buffer * b1[5] = { box, bonw, bof1, bob1, boscr };
                                 rc = launch_async_locked(state, state->kernels.zaya_router_fc1_bs1,
                                                          128u, 64u, 1u, &k1, b1, 5u, 4);
                                 if (rc == 0) {
-                                    ggml_amdoss::ka_zaya_router_fc2_t k2 = {};
+                                    ggml_kiln::ka_zaya_router_fc2_t k2 = {};
                                     k2.x_va     = vah1;
                                     k2.fc2_va   = vaf2;
                                     k2.fc2_b_va = vab2;
                                     k2.dst_va   = vah2;
-                                    amdoss_gpu_buffer * b2[4] = { boscr, bof2, bob2, boscr };
+                                    kiln_gpu_buffer * b2[4] = { boscr, bof2, bob2, boscr };
                                     rc = launch_async_locked(state, state->kernels.zaya_router_fc2_bs1,
                                                              128u, 64u, 1u, &k2, b2, 4u, 2);
                                 }
                                 if (rc == 0) {
-                                    ggml_amdoss::ka_zaya_router_out_topk1_t k3 = {};
+                                    ggml_kiln::ka_zaya_router_out_topk1_t k3 = {};
                                     k3.x_va         = vah2;
                                     k3.out_w_va     = vaow;
                                     k3.bal_b_va     = vabb;
                                     k3.out_w_dst_va = vaowd;
                                     k3.out_i_dst_va = vaoiw;
                                     k3.n_out        = static_cast<uint32_t>(n_out_c);
-                                    amdoss_gpu_buffer * b3[5] = { boscr, boow, bobb, boowd, booiw };
+                                    kiln_gpu_buffer * b3[5] = { boscr, boow, bobb, boowd, booiw };
                                     rc = launch_async_locked(state, state->kernels.zaya_router_out_topk1_bs1,
                                                              256u, 1u, 1u, &k3, b3, 5u, 2);
                                 }
                             } else {
-                                ggml_amdoss::ka_zaya_router_topk1_t ka = {};
+                                ggml_kiln::ka_zaya_router_topk1_t ka = {};
                                 ka.x_va         = vax;
                                 ka.norm_w_va    = vanw;
                                 ka.fc1_va       = vaf1;
@@ -6702,14 +6702,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 ka.n_out        = static_cast<uint32_t>(n_out_c);
                                 ka.eps          = ggml_get_op_params_f32(n_rms, 0);
                                 ka.x_nb1        = static_cast<uint32_t>(x->nb[1]);
-                                amdoss_gpu_buffer * bufs[10] = { box, bonw, bof1, bob1, bof2, bob2, boow, bobb, boowd, booiw };
+                                kiln_gpu_buffer * bufs[10] = { box, bonw, bof1, bob1, bof2, bob2, boow, bobb, boowd, booiw };
                                 rc = launch_async_locked(state, state->kernels.zaya_router_mlp_topk1_d256,
                                                          256u, static_cast<uint32_t>(x->ne[1]), 1u,
                                                          &ka, bufs, 10u, 4);
                             }
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_ARGSORT] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -6887,7 +6887,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         out_k->type == GGML_TYPE_F32 && ggml_is_contiguous(out_k);
                     if (ok) {
                         uint64_t vacs=0,vasc=0,vaq=0,vak=0,vawd=0,vadb=0,vawg=0,vagb=0,vaqt=0,vap=0,vadc=0,vaoq=0,vaok=0;
-                        amdoss_gpu_buffer *bocs=nullptr,*bosc=nullptr,*boq=nullptr,*bok=nullptr,*bowd=nullptr,*bodb=nullptr,*bowg=nullptr,*bogb=nullptr,*boqt=nullptr,*bop=nullptr,*bodc=nullptr,*booq=nullptr,*book=nullptr;
+                        kiln_gpu_buffer *bocs=nullptr,*bosc=nullptr,*boq=nullptr,*bok=nullptr,*bowd=nullptr,*bodb=nullptr,*bowg=nullptr,*bogb=nullptr,*boqt=nullptr,*bop=nullptr,*bodc=nullptr,*booq=nullptr,*book=nullptr;
                         bool resolved =
                             resolve_tensor_va(conv_states, vacs, bocs) && resolve_tensor_va(s_copy_main, vasc, bosc) &&
                             resolve_tensor_va(q_proj, vaq, boq) && resolve_tensor_va(k_proj, vak, bok) &&
@@ -6898,7 +6898,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             (!dw_bias  || resolve_tensor_va(dw_bias, vadb, bodb)) &&
                             (!grp_bias || resolve_tensor_va(grp_bias, vagb, bogb));
                         if (resolved) {
-                            amdoss_va_range dsts[3], srcs[10];
+                            kiln_va_range dsts[3], srcs[10];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(dst_conv, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(out_q, dsts[nd])) ++nd;
@@ -6920,7 +6920,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             std::chrono::steady_clock::time_point t0;
                             if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                            ggml_amdoss::ka_zaya_cca_qk_bs1_t ka = {};
+                            ggml_kiln::ka_zaya_cca_qk_bs1_t ka = {};
                             ka.conv_states_va = vacs;
                             ka.s_copy_va      = vasc;
                             ka.q_proj_va      = vaq;
@@ -6946,7 +6946,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.log2_theta_sc  = std::log2(std::pow(freq_base, -2.0f / static_cast<float>(n_rot)));
                             ka.freq_scale     = freq_scale;
                             ka.has_biases     = (dw_bias ? 1u : 0u) | (grp_bias ? 2u : 0u);
-                            amdoss_gpu_buffer * bufs[13] = { bocs, bosc, boq, bok, bowd, bowg, boqt, bop, bodc, booq, book, nullptr, nullptr };
+                            kiln_gpu_buffer * bufs[13] = { bocs, bosc, boq, bok, bowd, bowg, boqt, bop, bodc, booq, book, nullptr, nullptr };
                             uint32_t nbufs = 11u;
                             if (bodb) bufs[nbufs++] = bodb;
                             if (bogb) bufs[nbufs++] = bogb;
@@ -6955,7 +6955,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                          &ka, bufs, nbufs, 4);
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_ROPE] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -7016,11 +7016,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         v_cur->ne[1] == 1 && v_del->ne[1] == 1 && v_cur->ne[0] == v_del->ne[0];
                     if (ok) {
                         uint64_t vavs=0,vasc=0,vavc=0,vavd=0,vadst=0,vafull=0;
-                        amdoss_gpu_buffer *bovs=nullptr,*bosc=nullptr,*bovc=nullptr,*bovd=nullptr,*bodst=nullptr,*bofull=nullptr;
+                        kiln_gpu_buffer *bovs=nullptr,*bosc=nullptr,*bovc=nullptr,*bovd=nullptr,*bodst=nullptr,*bofull=nullptr;
                         if (resolve_tensor_va(v_states, vavs, bovs) && resolve_tensor_va(s_copy_main, vasc, bosc) &&
                             resolve_tensor_va(v_cur, vavc, bovc) && resolve_tensor_va(v_del, vavd, bovd) &&
                             resolve_tensor_va(v_dst, vadst, bodst) && resolve_tensor_va(v_full, vafull, bofull)) {
-                            amdoss_va_range dsts[2], srcs[4];
+                            kiln_va_range dsts[2], srcs[4];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(v_dst, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(v_full, dsts[nd])) ++nd;
@@ -7035,7 +7035,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             std::chrono::steady_clock::time_point t0;
                             if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                            ggml_amdoss::ka_zaya_cca_v_bs1_t ka = {};
+                            ggml_kiln::ka_zaya_cca_v_bs1_t ka = {};
                             ka.v_states_va = vavs;
                             ka.s_copy_va   = vasc;
                             ka.v_cur_va    = vavc;
@@ -7044,13 +7044,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.v_full_va   = vafull;
                             ka.v_half      = static_cast<uint32_t>(v_cur->ne[0]);
                             ka.vs_nb1      = static_cast<uint32_t>(v_states->nb[1]);
-                            amdoss_gpu_buffer * bufs[6] = { bovs, bosc, bovc, bovd, bodst, bofull };
+                            kiln_gpu_buffer * bufs[6] = { bovs, bosc, bovc, bovd, bodst, bofull };
                             int rc = launch_async_locked(state, state->kernels.zaya_cca_v_bs1_f32,
                                                          64u, div_ceil_u32(ka.v_half, 64u), 1u,
                                                          &ka, bufs, 6u, 4);
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_CONCAT] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -7227,11 +7227,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     ensure_idle_locked(state);
                     clear_captured_graphs_locked(state);
                     if (state->svdq_z_bo) {
-                        amdoss_gpu_buffer_free(state->svdq_z_bo);
+                        kiln_gpu_buffer_free(state->svdq_z_bo);
                         state->svdq_z_bo = nullptr;
                         state->svdq_z_sz = 0;
                     }
-                    if (amdoss_gpu_buffer_alloc(state->gpu, z_bytes, AMDOSS_GPU_HEAP_GTT, &state->svdq_z_bo) != 0) {
+                    if (kiln_gpu_buffer_alloc(state->gpu, z_bytes, KILN_GPU_HEAP_GTT, &state->svdq_z_bo) != 0) {
                         return false;
                     }
                     state->svdq_z_sz = z_bytes;
@@ -7290,11 +7290,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         uint64_t vaup=0, vaus=0, vaul=0, vaul1=0, vaul2=0, vause=0;
                                         uint64_t vagp=0, vags=0, vagl=0, vagl1=0, vagl2=0, vagse=0;
                                         uint64_t vaurp=0, vauci=0, vaucv=0, vaub=0, vagrp=0, vagci=0, vagcv=0, vagb=0;
-                                        amdoss_gpu_buffer *box=nullptr,*boids=nullptr,*bosei=nullptr,*bod=nullptr;
-                                        amdoss_gpu_buffer *boup=nullptr,*bous=nullptr,*boul=nullptr,*boul1=nullptr,*boul2=nullptr,*bouse=nullptr;
-                                        amdoss_gpu_buffer *bogp=nullptr,*bogs=nullptr,*bogl=nullptr,*bogl1=nullptr,*bogl2=nullptr,*bogse=nullptr;
-                                        amdoss_gpu_buffer *bourp=nullptr,*bouci=nullptr,*boucv=nullptr,*boub=nullptr;
-                                        amdoss_gpu_buffer *bogrp=nullptr,*bogci=nullptr,*bogcv=nullptr,*bogb=nullptr;
+                                        kiln_gpu_buffer *box=nullptr,*boids=nullptr,*bosei=nullptr,*bod=nullptr;
+                                        kiln_gpu_buffer *boup=nullptr,*bous=nullptr,*boul=nullptr,*boul1=nullptr,*boul2=nullptr,*bouse=nullptr;
+                                        kiln_gpu_buffer *bogp=nullptr,*bogs=nullptr,*bogl=nullptr,*bogl1=nullptr,*bogl2=nullptr,*bogse=nullptr;
+                                        kiln_gpu_buffer *bourp=nullptr,*bouci=nullptr,*boucv=nullptr,*boub=nullptr;
+                                        kiln_gpu_buffer *bogrp=nullptr,*bogci=nullptr,*bogcv=nullptr,*bogb=nullptr;
                                         bool ok_va =
                                             resolve_tensor_va(ufl->src[3], vax, box) && resolve_tensor_va(ufl->src[4], vaids, boids) &&
                                             resolve_tensor_va(glu, vad, bod) &&
@@ -7315,7 +7315,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             (!up_b.bias || resolve_tensor_va(up_b.bias, vaub, boub)) &&
                                             (!gt_b.bias || resolve_tensor_va(gt_b.bias, vagb, bogb));
                                         if (ok_va) {
-                                            amdoss_va_range dsts[1], srcs[4];
+                                            kiln_va_range dsts[1], srcs[4];
                                             int nd = 0, ns = 0;
                                             if (resolve_tensor_va_range(glu, dsts[nd])) ++nd;
                                             if (resolve_tensor_va_range(ufl->src[3], srcs[ns])) ++ns;
@@ -7324,7 +7324,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             // `glu` has no external consumer other than `down` (and optional keepalive VIEW),
                                             // pass `weights_va` so skip-expert (w == 0.0f) skips gate+up+SVDQ completely!
                                             uint64_t vaw_skip = 0;
-                                            amdoss_gpu_buffer * bow_skip = nullptr;
+                                            kiln_gpu_buffer * bow_skip = nullptr;
                                             if (n_used == 1u) {
                                                 int p_dn = fb1.next_i + 1;
                                                 while (p_dn < cgraph->n_nodes && cgraph->nodes[p_dn]->op == GGML_OP_VIEW) ++p_dn;
@@ -7348,7 +7348,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                         }
                                                         if (only_dn) {
                                                             uint64_t vt = 0;
-                                                            amdoss_gpu_buffer * bt = nullptr;
+                                                            kiln_gpu_buffer * bt = nullptr;
                                                             if (resolve_tensor_va(wt, vt, bt)) {
                                                                 vaw_skip = vt;
                                                                 bow_skip = bt;
@@ -7370,12 +7370,12 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             const uint32_t n_expert = static_cast<uint32_t>(ufl->src[0]->ne[2]);
                                             const uint32_t n_se     = has_se ? static_cast<uint32_t>(up_b.se_ids->ne[0]) : 0u;
                                             uint64_t vaz_up = 0, vaz_gt = 0;
-                                            amdoss_gpu_buffer * boz = nullptr;
+                                            kiln_gpu_buffer * boz = nullptr;
                                             if (has_svdq) {
                                                 boz    = state->svdq_z_bo;
-                                                vaz_up = amdoss_gpu_buffer_address(boz);
+                                                vaz_up = kiln_gpu_buffer_address(boz);
                                                 vaz_gt = vaz_up + static_cast<uint64_t>(n_used) * 256u;
-                                                ggml_amdoss::ka_zaya_svdq_l2_se_t l2k = {};
+                                                ggml_kiln::ka_zaya_svdq_l2_se_t l2k = {};
                                                 l2k.x_va      = vax;
                                                 l2k.l2a_va    = vaul2;
                                                 l2k.l2b_va    = vagl2;
@@ -7391,7 +7391,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                 l2k.l2_nb1    = static_cast<uint32_t>(ufl->src[6]->nb[1]);
                                                 l2k.l2_nb2    = static_cast<uint32_t>(ufl->src[6]->nb[2]);
                                                 l2k.x_nb1     = 0u;
-                                                amdoss_gpu_buffer * l2b[7] = { box, boul2, bogl2, boids, boz, bosei, bow_skip };
+                                                kiln_gpu_buffer * l2b[7] = { box, boul2, bogl2, boids, boz, bosei, bow_skip };
                                                 uint32_t nl2b = 5u;
                                                 if (has_se)   l2b[nl2b++] = bosei;
                                                 if (bow_skip) l2b[nl2b++] = bow_skip;
@@ -7401,7 +7401,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             }
                                             uint32_t wpg_shift = 0u;
                                             while ((1u << wpg_shift) < (group_size / 8u)) ++wpg_shift;
-                                            ggml_amdoss::ka_zaya_flute_se_gu_t ka = {};
+                                            ggml_kiln::ka_zaya_flute_se_gu_t ka = {};
                                             ka.x_va       = vax;
                                             ka.ids_va     = vaids;
                                             ka.se_ids_va  = vasei;
@@ -7445,7 +7445,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             ka.gt_cv_va   = vagcv;
                                             ka.gt_bias_va = vagb;
                                             ka.w_va       = vaw_skip;
-                                            amdoss_gpu_buffer * bufs[25] = { box, boids, bod, boup, bous, boul, bogp, bogs, bogl };
+                                            kiln_gpu_buffer * bufs[25] = { box, boids, bod, boup, bous, boul, bogp, bogs, bogl };
                                             uint32_t nb = 9u;
                                             if (has_svdq)  { bufs[nb++] = boul1; bufs[nb++] = bogl1; bufs[nb++] = boz; }
                                             if (has_se)    { bufs[nb++] = bosei; bufs[nb++] = bouse; bufs[nb++] = bogse; }
@@ -7459,7 +7459,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                                          &ka, bufs, nb, has_svdq ? 2 : 4);
                                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                             if (profile_ops) {
-                                                (void) amdoss_gpu_flush(state->gpu);
+                                                (void) kiln_gpu_flush(state->gpu);
                                                 ensure_idle_locked(state);
                                                 state->prof_op_ns[GGML_OP_FLUTE_LUT_MUL_MAT_ID] += static_cast<uint64_t>(
                                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -7545,9 +7545,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         uint64_t vax=0, vaids=0, vasei=0, vaw=0, vap=0, vas=0, valut=0, val1=0, val2=0, vase=0;
                                         uint64_t vahb=0, vahs=0, var=0, varb=0, vars=0, vad=0;
                                         uint64_t varp=0, vaci=0, vacv=0, vab=0;
-                                        amdoss_gpu_buffer *box=nullptr,*boids=nullptr,*bosei=nullptr,*bow=nullptr,*bop=nullptr,*bos=nullptr,*bolut=nullptr,*bol1=nullptr,*bol2=nullptr,*bose=nullptr;
-                                        amdoss_gpu_buffer *bohb=nullptr,*bohs=nullptr,*bor=nullptr,*borb=nullptr,*bors=nullptr,*bod=nullptr;
-                                        amdoss_gpu_buffer *borp=nullptr,*boci=nullptr,*bocv=nullptr,*bob=nullptr;
+                                        kiln_gpu_buffer *box=nullptr,*boids=nullptr,*bosei=nullptr,*bow=nullptr,*bop=nullptr,*bos=nullptr,*bolut=nullptr,*bol1=nullptr,*bol2=nullptr,*bose=nullptr;
+                                        kiln_gpu_buffer *bohb=nullptr,*bohs=nullptr,*bor=nullptr,*borb=nullptr,*bors=nullptr,*bod=nullptr;
+                                        kiln_gpu_buffer *borp=nullptr,*boci=nullptr,*bocv=nullptr,*bob=nullptr;
                                         bool ok_va =
                                             resolve_tensor_va(dfl->src[3], vax, box) && resolve_tensor_va(dfl->src[4], vaids, boids) &&
                                             resolve_tensor_va(weights, vaw, bow) &&
@@ -7563,7 +7563,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                            resolve_tensor_va(fb0.csr->src[2], vacv, bocv))) &&
                                             (!fb0.bias || resolve_tensor_va(fb0.bias, vab, bob));
                                         if (ok_va) {
-                                            amdoss_va_range dsts[1], srcs[5];
+                                            kiln_va_range dsts[1], srcs[5];
                                             int nd = 0, ns = 0;
                                             if (resolve_tensor_va_range(out, dsts[nd])) ++nd;
                                             if (resolve_tensor_va_range(dfl->src[3], srcs[ns])) ++ns;
@@ -7582,11 +7582,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             const uint32_t n_expert = static_cast<uint32_t>(dfl->src[0]->ne[2]);
                                             const uint32_t n_se     = has_se ? static_cast<uint32_t>(fb0.se_ids->ne[0]) : 0u;
                                             uint64_t vaz = 0;
-                                            amdoss_gpu_buffer * boz = nullptr;
+                                            kiln_gpu_buffer * boz = nullptr;
                                             if (has_svdq) {
                                                 boz = state->svdq_z_bo;
-                                                vaz = amdoss_gpu_buffer_address(boz);
-                                                ggml_amdoss::ka_zaya_svdq_l2_se_t l2k = {};
+                                                vaz = kiln_gpu_buffer_address(boz);
+                                                ggml_kiln::ka_zaya_svdq_l2_se_t l2k = {};
                                                 l2k.x_va      = vax;
                                                 l2k.l2a_va    = val2;
                                                 l2k.l2b_va    = 0;
@@ -7601,14 +7601,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                 l2k.n_se      = n_se;
                                                 l2k.l2_nb1    = static_cast<uint32_t>(dfl->src[6]->nb[1]);
                                                 l2k.l2_nb2    = static_cast<uint32_t>(dfl->src[6]->nb[2]);
-                                                amdoss_gpu_buffer * l2b[6] = { box, bol2, boids, bow, boz, bosei };
+                                                kiln_gpu_buffer * l2b[6] = { box, bol2, boids, bow, boz, bosei };
                                                 int rc_l2 = launch_async_locked(state, state->kernels.zaya_svdquant_l2_se_f32,
                                                                                 128u, rank, 1u, &l2k, l2b, has_se ? 6u : 5u, 4);
                                                 if (rc_l2 != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                             }
                                             uint32_t wpg_shift = 0u;
                                             while ((1u << wpg_shift) < (group_size / 8u)) ++wpg_shift;
-                                            ggml_amdoss::ka_zaya_flute_se_dr_t ka = {};
+                                            ggml_kiln::ka_zaya_flute_se_dr_t ka = {};
                                             ka.x_va       = vax;
                                             ka.ids_va     = vaids;
                                             ka.se_ids_va  = vasei;
@@ -7648,7 +7648,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             ka.ci_va      = vaci;
                                             ka.cv_va      = vacv;
                                             ka.bias_va    = vab;
-                                            amdoss_gpu_buffer * bufs[20] = { box, boids, bow, bop, bos, bolut, bohb, bohs, bor, borb, bors, bod };
+                                            kiln_gpu_buffer * bufs[20] = { box, boids, bow, bop, bos, bolut, bohb, bohs, bor, borb, bors, bod };
                                             uint32_t nb = 12u;
                                             if (has_svdq) { bufs[nb++] = bol1; bufs[nb++] = boz; }
                                             if (has_se)   { bufs[nb++] = bosei; bufs[nb++] = bose; }
@@ -7659,7 +7659,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                                          &ka, bufs, nb, has_svdq ? 2 : 4);
                                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                             if (profile_ops) {
-                                                (void) amdoss_gpu_flush(state->gpu);
+                                                (void) kiln_gpu_flush(state->gpu);
                                                 ensure_idle_locked(state);
                                                 state->prof_op_ns[GGML_OP_FLUTE_LUT_MUL_MAT_ID] += static_cast<uint64_t>(
                                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -7702,8 +7702,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 (!has_svdq || ensure_z_bo(std::max<size_t>(4096u, static_cast<size_t>(n_used) * 256u)))) {
                                 uint64_t vax=0, vaids=0, vasei=0, vap=0, vas=0, valut=0, val1=0, val2=0, vase=0, vad=0;
                                 uint64_t varp=0, vaci=0, vacv=0, vab=0;
-                                amdoss_gpu_buffer *box=nullptr,*boids=nullptr,*bosei=nullptr,*bop=nullptr,*bos=nullptr,*bolut=nullptr,*bol1=nullptr,*bol2=nullptr,*bose=nullptr,*bod=nullptr;
-                                amdoss_gpu_buffer *borp=nullptr,*boci=nullptr,*bocv=nullptr,*bob=nullptr;
+                                kiln_gpu_buffer *box=nullptr,*boids=nullptr,*bosei=nullptr,*bop=nullptr,*bos=nullptr,*bolut=nullptr,*bol1=nullptr,*bol2=nullptr,*bose=nullptr,*bod=nullptr;
+                                kiln_gpu_buffer *borp=nullptr,*boci=nullptr,*bocv=nullptr,*bob=nullptr;
                                 bool ok_va =
                                     resolve_tensor_va(dfl->src[3], vax, box) && resolve_tensor_va(dfl->src[4], vaids, boids) &&
                                     resolve_tensor_va(dfl->src[0], vap, bop) && resolve_tensor_va(dfl->src[1], vas, bos) &&
@@ -7715,7 +7715,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                    resolve_tensor_va(fb0.csr->src[2], vacv, bocv))) &&
                                     (!fb0.bias || resolve_tensor_va(fb0.bias, vab, bob));
                                 if (ok_va) {
-                                    amdoss_va_range dsts[1], srcs[3];
+                                    kiln_va_range dsts[1], srcs[3];
                                     int nd = 0, ns = 0;
                                     if (resolve_tensor_va_range(out, dsts[nd])) ++nd;
                                     if (resolve_tensor_va_range(dfl->src[3], srcs[ns])) ++ns;
@@ -7733,11 +7733,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     const uint32_t n_se     = has_se ? static_cast<uint32_t>(fb0.se_ids->ne[0]) : 0u;
                                     const uint32_t x_nb1    = (dfl->src[3]->ne[1] > 1) ? static_cast<uint32_t>(dfl->src[3]->nb[1]) : 0u;
                                     uint64_t vaz = 0;
-                                    amdoss_gpu_buffer * boz = nullptr;
+                                    kiln_gpu_buffer * boz = nullptr;
                                     if (has_svdq) {
                                         boz = state->svdq_z_bo;
-                                        vaz = amdoss_gpu_buffer_address(boz);
-                                        ggml_amdoss::ka_zaya_svdq_l2_se_t l2k = {};
+                                        vaz = kiln_gpu_buffer_address(boz);
+                                        ggml_kiln::ka_zaya_svdq_l2_se_t l2k = {};
                                         l2k.x_va      = vax;
                                         l2k.l2a_va    = val2;
                                         l2k.l2b_va    = 0;
@@ -7753,14 +7753,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         l2k.l2_nb1    = static_cast<uint32_t>(dfl->src[6]->nb[1]);
                                         l2k.l2_nb2    = static_cast<uint32_t>(dfl->src[6]->nb[2]);
                                         l2k.x_nb1     = x_nb1;
-                                        amdoss_gpu_buffer * l2b[5] = { box, bol2, boids, boz, bosei };
+                                        kiln_gpu_buffer * l2b[5] = { box, bol2, boids, boz, bosei };
                                         int rc_l2 = launch_async_locked(state, state->kernels.zaya_svdquant_l2_se_f32,
                                                                         128u, rank, 1u, &l2k, l2b, has_se ? 5u : 4u, 4, n_used);
                                         if (rc_l2 != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                     }
                                     uint32_t wpg_shift = 0u;
                                     while ((1u << wpg_shift) < (group_size / 8u)) ++wpg_shift;
-                                    ggml_amdoss::ka_zaya_flute_se_dr_t ka = {};
+                                    ggml_kiln::ka_zaya_flute_se_dr_t ka = {};
                                     ka.x_va       = vax;
                                     ka.ids_va     = vaids;
                                     ka.se_ids_va  = vasei;
@@ -7795,7 +7795,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     ka.ci_va      = vaci;
                                     ka.cv_va      = vacv;
                                     ka.bias_va    = vab;
-                                    amdoss_gpu_buffer * bufs[16] = { box, boids, bop, bos, bolut, bod };
+                                    kiln_gpu_buffer * bufs[16] = { box, boids, bop, bos, bolut, bod };
                                     uint32_t nb = 6u;
                                     if (has_svdq) { bufs[nb++] = bol1; bufs[nb++] = boz; }
                                     if (has_se)   { bufs[nb++] = bosei; bufs[nb++] = bose; }
@@ -7806,7 +7806,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                                  &ka, bufs, nb, has_svdq ? 2 : 4);
                                     if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                     if (profile_ops) {
-                                        (void) amdoss_gpu_flush(state->gpu);
+                                        (void) kiln_gpu_flush(state->gpu);
                                         ensure_idle_locked(state);
                                         state->prof_op_ns[GGML_OP_FLUTE_LUT_MUL_MAT_ID] += static_cast<uint64_t>(
                                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -7862,13 +7862,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     m0->ne[1] == 1 && m1->ne[1] == 1 && m2->ne[1] == 1 && m3->ne[1] == 1 &&
                     m0->data != x->data && m1->data != x->data && m2->data != x->data && m3->data != x->data) {
                     uint64_t vaw0=0, vaw1=0, vaw2=0, vaw3=0, vax=0, vad0=0, vad1=0, vad2=0, vad3=0;
-                    amdoss_gpu_buffer *bow0=nullptr,*bow1=nullptr,*bow2=nullptr,*bow3=nullptr,*box=nullptr,*bod0=nullptr,*bod1=nullptr,*bod2=nullptr,*bod3=nullptr;
+                    kiln_gpu_buffer *bow0=nullptr,*bow1=nullptr,*bow2=nullptr,*bow3=nullptr,*box=nullptr,*bod0=nullptr,*bod1=nullptr,*bod2=nullptr,*bod3=nullptr;
                     if (resolve_tensor_va(w0, vaw0, bow0) && resolve_tensor_va(w1, vaw1, bow1) &&
                         resolve_tensor_va(w2, vaw2, bow2) && resolve_tensor_va(w3, vaw3, bow3) &&
                         resolve_tensor_va(x,  vax,  box)  && resolve_tensor_va(m0, vad0, bod0) &&
                         resolve_tensor_va(m1, vad1, bod1) && resolve_tensor_va(m2, vad2, bod2) &&
                         resolve_tensor_va(m3, vad3, bod3)) {
-                        amdoss_va_range dsts[4], srcs[5];
+                        kiln_va_range dsts[4], srcs[5];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(m0, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(m1, dsts[nd])) ++nd;
@@ -7886,7 +7886,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_mul_mat_qkv4_t ka = {};
+                        ggml_kiln::ka_mul_mat_qkv4_t ka = {};
                         ka.wq_va    = vaw0;
                         ka.wk_va    = vaw1;
                         ka.wvc_va   = vaw2;
@@ -7904,13 +7904,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.nb01     = static_cast<uint32_t>(w0->nb[1]);
                         const uint32_t g_tot = div_ceil_u32(ka.nq, 4u) + div_ceil_u32(ka.nk, 4u) +
                                                div_ceil_u32(ka.nvc, 4u) + div_ceil_u32(ka.nvd, 4u);
-                        amdoss_gpu_buffer * bufs[9] = { bow0, bow1, bow2, bow3, box, bod0, bod1, bod2, bod3 };
+                        kiln_gpu_buffer * bufs[9] = { bow0, bow1, bow2, bow3, box, bod0, bod1, bod2, bod3 };
                         const int qkv4_kidx = qkv4_q6 ? state->kernels.mul_mat_qkv4_q6_K : state->kernels.mul_mat_qkv4_q8_0;
                         int rc = launch_async_locked(state, qkv4_kidx,
                                                      128u, g_tot, 1u, &ka, bufs, 9u, 4);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_MUL_MAT] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -7958,12 +7958,12 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     m0->data != x->data && m1->data != x->data && m2->data != x->data &&
                     m0->data != m1->data && m0->data != m2->data && m1->data != m2->data) {
                     uint64_t vaw0=0, vaw1=0, vaw2=0, vax=0, vad0=0, vad1=0, vad2=0;
-                    amdoss_gpu_buffer *bow0=nullptr,*bow1=nullptr,*bow2=nullptr,*box=nullptr,*bod0=nullptr,*bod1=nullptr,*bod2=nullptr;
+                    kiln_gpu_buffer *bow0=nullptr,*bow1=nullptr,*bow2=nullptr,*box=nullptr,*bod0=nullptr,*bod1=nullptr,*bod2=nullptr;
                     if (resolve_tensor_va(w0, vaw0, bow0) && resolve_tensor_va(w1, vaw1, bow1) &&
                         resolve_tensor_va(w2, vaw2, bow2) && resolve_tensor_va(x, vax, box) &&
                         resolve_tensor_va(m0, vad0, bod0) && resolve_tensor_va(m1, vad1, bod1) &&
                         resolve_tensor_va(m2, vad2, bod2)) {
-                        amdoss_va_range dsts[3], srcs[4];
+                        kiln_va_range dsts[3], srcs[4];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(m0, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(m1, dsts[nd])) ++nd;
@@ -7979,7 +7979,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_mul_mat_qkv3_t ka = {};
+                        ggml_kiln::ka_mul_mat_qkv3_t ka = {};
                         ka.w0_va = vaw0;
                         ka.w1_va = vaw1;
                         ka.w2_va = vaw2;
@@ -7993,14 +7993,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.n2    = static_cast<uint32_t>(m2->ne[0]);
                         ka.nb01  = static_cast<uint32_t>(w0->nb[1]);
                         ka.pad   = static_cast<uint32_t>(x->ne[1]);
-                        static const char * q6_r4_env = std::getenv("GGML_AMDOSS_Q6_R4");
+                        static const char * q6_r4_env = std::getenv("GGML_KILN_Q6_R4");
                         const bool use_qkv_r4 = (w0->type == GGML_TYPE_Q6_K) && (x->ne[1] == 3 || x->ne[1] == 4) && (!q6_r4_env || std::strcmp(q6_r4_env, "0") != 0);
                         const uint32_t rpw = use_qkv_r4 ? 16u : 8u;
                         const uint32_t g_tot = div_ceil_u32(ka.n0, rpw) + div_ceil_u32(ka.n1, rpw) + div_ceil_u32(ka.n2, rpw);
-                        amdoss_gpu_buffer * bufs[7] = { bow0, bow1, bow2, box, bod0, bod1, bod2 };
+                        kiln_gpu_buffer * bufs[7] = { bow0, bow1, bow2, box, bod0, bod1, bod2 };
                         int qkv3_q4_kidx = state->kernels.mul_mat_qkv3_q4_K_r2;
                         if (w0->type == GGML_TYPE_PQ4_1 && x->ne[1] == 1) {
-                            uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                            uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                             if (!ensure_q8_pq_locked(state, vax, box, static_cast<uint32_t>(x->ne[0]), 1u,
                                                      static_cast<uint32_t>(x->nb[1]), q8_va, q8_bo, q8_st)) {
                                 ensure_idle_locked(state); return GGML_STATUS_FAILED;
@@ -8009,7 +8009,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             bufs[3] = q8_bo;
                             qkv3_q4_kidx = state->kernels.mul_mat_qkv3_pq4_1_q8_r2;
                         } else if (w0->type == GGML_TYPE_Q4_K && use_q4_dot4_enabled() && x->ne[1] == 1) {
-                            uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                            uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                             if (ensure_q8_1_locked(state, vax, box, static_cast<uint32_t>(x->ne[0]), 1u,
                                                    static_cast<uint32_t>(x->nb[1]), q8_va, q8_bo, q8_st)) {
                                 ka.x_va = q8_va;
@@ -8032,7 +8032,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                      128u, g_tot, 1u, &ka, bufs, 7u, 4);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_MUL_MAT] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8110,11 +8110,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         out->data != x->data && out->data != w->data && out->data != b->data &&
                         fits_u32_size(w->nb[1])) {
                         uint64_t vaw=0, vax=0, vab=0, vap=0, vae=0, vad=0;
-                        amdoss_gpu_buffer *bow=nullptr,*box=nullptr,*bob=nullptr,*bop=nullptr,*boe=nullptr,*bod=nullptr;
+                        kiln_gpu_buffer *bow=nullptr,*box=nullptr,*bob=nullptr,*bop=nullptr,*boe=nullptr,*bod=nullptr;
                         if (resolve_tensor_va(w, vaw, bow) && resolve_tensor_va(x, vax, box) &&
                             resolve_tensor_va(b, vab, bob) && resolve_tensor_va(out, vad, bod) &&
                             (!try4 || (resolve_tensor_va(prev, vap, bop) && resolve_tensor_va(eda, vae, boe)))) {
-                            amdoss_va_range dsts[1], srcs[5];
+                            kiln_va_range dsts[1], srcs[5];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(out, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(w, srcs[ns])) ++ns;
@@ -8129,7 +8129,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             std::chrono::steady_clock::time_point t0;
                             if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                            ggml_amdoss::ka_zaya_gate_down_eda_t ka = {};
+                            ggml_kiln::ka_zaya_gate_down_eda_t ka = {};
                             ka.w_va    = vaw;
                             ka.x_va    = vax;
                             ka.b_va    = vab;
@@ -8140,13 +8140,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.N       = static_cast<uint32_t>(out->ne[0]);
                             ka.nb01    = static_cast<uint32_t>(w->nb[1]);
                             ka.has_eda = try4 ? (1u | (eda->ne[0] > 1 ? 2u : 0u)) : 0u;
-                            amdoss_gpu_buffer * bufs[6] = { bow, box, bob, bod, bop, boe };
+                            kiln_gpu_buffer * bufs[6] = { bow, box, bob, bod, bop, boe };
                             int rc = launch_async_locked(state, state->kernels.zaya_gate_down_eda_f32,
                                                          128u, ka.N, 1u,
                                                          &ka, bufs, try4 ? 6u : 4u, 4);
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_MUL_MAT] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8211,13 +8211,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     n4->data != nw->data && n6->data != n4->data && n6->data != nw->data &&
                     fits_u32_size(n4->nb[1])) {
                     uint64_t vah=0, vahb=0, vahs=0, var=0, varb=0, vars=0, vanw=0, vares=0, vanorm=0;
-                    amdoss_gpu_buffer *boh=nullptr,*bohb=nullptr,*bohs=nullptr,*bor=nullptr,*borb=nullptr,*bors=nullptr,*bonw=nullptr,*bores=nullptr,*bonorm=nullptr;
+                    kiln_gpu_buffer *boh=nullptr,*bohb=nullptr,*bohs=nullptr,*bor=nullptr,*borb=nullptr,*bors=nullptr,*bonw=nullptr,*bores=nullptr,*bonorm=nullptr;
                     if (resolve_tensor_va(h,  vah,    boh)   && resolve_tensor_va(hb, vahb,   bohb) &&
                         resolve_tensor_va(hs, vahs,   bohs)  && resolve_tensor_va(r,  var,    bor)  &&
                         resolve_tensor_va(rb, varb,   borb)  && resolve_tensor_va(rs, vars,   bors) &&
                         resolve_tensor_va(nw, vanw,   bonw)  && resolve_tensor_va(n4, vares,  bores) &&
                         resolve_tensor_va(n6, vanorm, bonorm)) {
-                        amdoss_va_range dsts[2], srcs[7];
+                        kiln_va_range dsts[2], srcs[7];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(n4, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(n6, dsts[nd])) ++nd;
@@ -8235,7 +8235,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_zaya_res_scale_norm_t ka = {};
+                        ggml_kiln::ka_zaya_res_scale_norm_t ka = {};
                         ka.h_va        = vah;
                         ka.hb_va       = vahb;
                         ka.hs_va       = vahs;
@@ -8250,13 +8250,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.res_flags   = (hb->ne[0] > 1 ? 1u : 0u) | (hs->ne[0] > 1 ? 2u : 0u) |
                                          (rb->ne[0] > 1 ? 4u : 0u) | (rs->ne[0] > 1 ? 8u : 0u);
                         ka.stride_b    = static_cast<uint32_t>(n4->nb[1]);
-                        amdoss_gpu_buffer * bufs[9] = { boh, bohb, bohs, bor, borb, bors, bonw, bores, bonorm };
+                        kiln_gpu_buffer * bufs[9] = { boh, bohb, bohs, bor, borb, bors, bonw, bores, bonorm };
                         int rc = launch_async_locked(state, state->kernels.zaya_res_scale_rms_norm_f32,
                                                      256u, static_cast<uint32_t>(n4->ne[1]), 1u,
                                                      &ka, bufs, 9u, 4);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_RMS_NORM] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8307,11 +8307,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     fits_u32_size(mul_n->nb[1]) && fits_u32_size(mul_n->nb[2]) &&
                     fits_u32_size(w->nb[1]) && fits_u32_size(w->nb[2])) {
                     uint64_t vax = 0, var = 0, vaad = 0, vaw = 0, vad = 0;
-                    amdoss_gpu_buffer * box = nullptr, * bor = nullptr, * boad = nullptr, * bow = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * box = nullptr, * bor = nullptr, * boad = nullptr, * bow = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(x, vax, box) && resolve_tensor_va(r, var, bor) &&
                         resolve_tensor_va(add_n, vaad, boad) && resolve_tensor_va(w, vaw, bow) &&
                         resolve_tensor_va(mul_n, vad, bod)) {
-                        amdoss_va_range dsts[2], srcs[3];
+                        kiln_va_range dsts[2], srcs[3];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(add_n, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(mul_n, dsts[nd])) ++nd;
@@ -8325,7 +8325,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_rms_norm_fused_t ka = {};
+                        ggml_kiln::ka_rms_norm_fused_t ka = {};
                         ka.src_va     = vax;
                         ka.res_va     = var;
                         ka.add_dst_va = vaad;
@@ -8343,14 +8343,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.nb_ad2     = static_cast<uint32_t>(add_n->nb[2]);
                         ka.nb_w1      = (w->ne[1] == 1) ? 0u : static_cast<uint32_t>(w->nb[1]);
                         ka.nb_w2      = (w->ne[2] == 1) ? 0u : static_cast<uint32_t>(w->nb[2]);
-                        amdoss_gpu_buffer * bufs[5] = { box, bor, boad, bow, bod };
+                        kiln_gpu_buffer * bufs[5] = { box, bor, boad, bow, bod };
                         int rc = launch_async_locked(state, state->kernels.rms_norm_fused_f32,
                                                      256u, static_cast<uint32_t>(mul_n->ne[1]),
                                                      static_cast<uint32_t>(mul_n->ne[2]),
                                                      &ka, bufs, 5u, 4);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_RMS_NORM] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8398,10 +8398,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     fits_u32_size(x->nb[1]) && fits_u32_size(w->nb[1]) &&
                     fits_u32_size(z->nb[1]) && fits_u32_size(out_n->nb[1])) {
                     uint64_t vax = 0, vaw = 0, vaz = 0, vad = 0;
-                    amdoss_gpu_buffer * box = nullptr, * bow = nullptr, * boz = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * box = nullptr, * bow = nullptr, * boz = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(x, vax, box) && resolve_tensor_va(w, vaw, bow) &&
                         resolve_tensor_va(z, vaz, boz) && resolve_tensor_va(out_n, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[3];
+                        kiln_va_range dsts[1], srcs[3];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(out_n, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(x, srcs[ns])) ++ns;
@@ -8414,7 +8414,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_rms_norm_mul_sig_d128_t ka = {};
+                        ggml_kiln::ka_rms_norm_mul_sig_d128_t ka = {};
                         ka.x_va    = vax;
                         ka.w_va    = vaw;
                         ka.z_va    = vaz;
@@ -8424,7 +8424,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.z_nb1   = static_cast<uint32_t>(z->nb[1]);
                         ka.dst_nb1 = static_cast<uint32_t>(out_n->nb[1]);
                         ka.eps     = ggml_get_op_params_f32(rms_n, 0);
-                        uint64_t rn_q8_va = 0; amdoss_gpu_buffer * rn_q8_bo = nullptr; uint32_t rn_q8_st = 0; int rn_q8_slot = -1;
+                        uint64_t rn_q8_va = 0; kiln_gpu_buffer * rn_q8_bo = nullptr; uint32_t rn_q8_st = 0; int rn_q8_slot = -1;
                         const bool rn_q8_pq = state->prefer_q8_pq;
                         if (use_q4_dot4_enabled() && out_n->ne[1] == 32 && out_n->nb[1] == 512u) {
                             const bool ok_q = rn_q8_pq
@@ -8436,13 +8436,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 ka.q8_va_hi = static_cast<uint32_t>(enc_va >> 32);
                             }
                         }
-                        amdoss_gpu_buffer * bufs[5] = { box, bow, boz, bod, rn_q8_bo };
+                        kiln_gpu_buffer * bufs[5] = { box, bow, boz, bod, rn_q8_bo };
                         int rc = launch_async_locked(state, state->kernels.rms_norm_mul_sig_d128_f32,
                                                      32u, static_cast<uint32_t>(out_n->ne[1]), 1u,
                                                      &ka, bufs, rn_q8_bo ? 5u : 4u, 4);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_RMS_NORM] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8457,7 +8457,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         if (rn_q8_slot >= 0) {
                             if (rn_q8_pq) state->q8_pq_cache[rn_q8_slot].x_va = vad;
                             else          state->q8_1_cache[rn_q8_slot].x_va  = vad;
-                            record_dirty_range_locked(state, amdoss_va_range{ rn_q8_va, rn_q8_va + rn_q8_st });
+                            record_dirty_range_locked(state, kiln_va_range{ rn_q8_va, rn_q8_va + rn_q8_st });
                         }
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
@@ -8488,10 +8488,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     fits_u32_size(mul_n->nb[1]) && fits_u32_size(mul_n->nb[2]) &&
                     fits_u32_size(w->nb[1]) && fits_u32_size(w->nb[2])) {
                     uint64_t vax = 0, vaw = 0, vad = 0;
-                    amdoss_gpu_buffer * box = nullptr, * bow = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * box = nullptr, * bow = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(x, vax, box) && resolve_tensor_va(w, vaw, bow) &&
                         resolve_tensor_va(mul_n, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[2];
+                        kiln_va_range dsts[1], srcs[2];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(mul_n, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(x, srcs[ns])) ++ns;
@@ -8503,7 +8503,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_rms_norm_fused_t ka = {};
+                        ggml_kiln::ka_rms_norm_fused_t ka = {};
                         ka.src_va = vax;
                         ka.w_va   = vaw;
                         ka.dst_va = vad;
@@ -8515,14 +8515,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.nb2    = static_cast<uint32_t>(mul_n->nb[2]);
                         ka.nb_w1  = (w->ne[1] == 1) ? 0u : static_cast<uint32_t>(w->nb[1]);
                         ka.nb_w2  = (w->ne[2] == 1) ? 0u : static_cast<uint32_t>(w->nb[2]);
-                        amdoss_gpu_buffer * bufs[3] = { box, bow, bod };
+                        kiln_gpu_buffer * bufs[3] = { box, bow, bod };
                         int rc = launch_async_locked(state, state->kernels.rms_norm_fused_f32,
                                                      256u, static_cast<uint32_t>(mul_n->ne[1]),
                                                      static_cast<uint32_t>(mul_n->ne[2]),
                                                      &ka, bufs, 3u, 4);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_RMS_NORM] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8594,9 +8594,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             }
                         }
                         uint64_t vacd = 0;
-                        amdoss_gpu_buffer * bocd = nullptr;
+                        kiln_gpu_buffer * bocd = nullptr;
                         if (safe && resolve_tensor_va(cd, vacd, bocd)) {
-                            amdoss_va_range dsts[2], srcs[GGML_MAX_SRC];
+                            kiln_va_range dsts[2], srcs[GGML_MAX_SRC];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(node, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(cd, dsts[nd])) ++nd;
@@ -8613,7 +8613,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             enum ggml_status st = launch_kda_step_locked(state, node, vacd, bocd, 0, nullptr, kda_f16_fuse);
                             if (st != GGML_STATUS_SUCCESS) { ensure_idle_locked(state); return st; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_KDA_STEP] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8688,9 +8688,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     }
                                 }
                                 uint64_t vacd1 = 0, vacd2 = 0;
-                                amdoss_gpu_buffer * bocd1 = nullptr, * bocd2 = nullptr;
+                                kiln_gpu_buffer * bocd1 = nullptr, * bocd2 = nullptr;
                                 if (safe && resolve_tensor_va(cd, vacd1, bocd1) && resolve_tensor_va(cd2, vacd2, bocd2)) {
-                                    amdoss_va_range dsts[3], srcs[GGML_MAX_SRC];
+                                    kiln_va_range dsts[3], srcs[GGML_MAX_SRC];
                                     int nd = 0, ns = 0;
                                     if (resolve_tensor_va_range(node, dsts[nd])) ++nd;
                                     if (resolve_tensor_va_range(cd,   dsts[nd])) ++nd;
@@ -8708,7 +8708,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     enum ggml_status st = launch_kda_step_locked(state, node, vacd1, bocd1, vacd2, bocd2);
                                     if (st != GGML_STATUS_SUCCESS) { ensure_idle_locked(state); return st; }
                                     if (profile_ops) {
-                                        (void) amdoss_gpu_flush(state->gpu);
+                                        (void) kiln_gpu_flush(state->gpu);
                                         ensure_idle_locked(state);
                                         state->prof_op_ns[GGML_OP_KDA_STEP] += static_cast<uint64_t>(
                                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8747,7 +8747,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     view_n->ne[1] == rope_n->ne[2] && view_n->ne[2] == 1 && view_n->ne[3] == 1 &&
                     map_set_rows_type(sr_n->type) >= 0 &&
                     fits_u32_size(sr_n->nb[1]) && fits_u32_size(sr_n->src[1]->nb[0])) {
-                    amdoss_va_range dsts[1], srcs[4];
+                    kiln_va_range dsts[1], srcs[4];
                     int nd = 0, ns = 0;
                     if (resolve_tensor_va_range(sr_n, dsts[nd])) ++nd;
                     if (resolve_tensor_va_range(rope_n->src[0], srcs[ns])) ++ns;
@@ -8764,7 +8764,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     enum ggml_status st = launch_rope_fused_locked(state, rope_n, sr_n);
                     if (st != GGML_STATUS_SUCCESS) { ensure_idle_locked(state); return st; }
                     if (profile_ops) {
-                        (void) amdoss_gpu_flush(state->gpu);
+                        (void) kiln_gpu_flush(state->gpu);
                         ensure_idle_locked(state);
                         state->prof_op_ns[GGML_OP_ROPE] += static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8809,10 +8809,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         fits_u32_size(wg->nb[1]) && fits_u32_size(wu->nb[1]) &&
                         fits_u32_size(x->nb[1]) && fits_u32_size(glu->nb[1])) {
                         uint64_t vag = 0, vau = 0, vax = 0, vad = 0;
-                        amdoss_gpu_buffer * bog = nullptr, * bou = nullptr, * box = nullptr, * bod = nullptr;
+                        kiln_gpu_buffer * bog = nullptr, * bou = nullptr, * box = nullptr, * bod = nullptr;
                         if (resolve_tensor_va(wg, vag, bog) && resolve_tensor_va(wu, vau, bou) &&
                             resolve_tensor_va(x, vax, box) && resolve_tensor_va(glu, vad, bod)) {
-                            amdoss_va_range dsts[1], srcs[3];
+                            kiln_va_range dsts[1], srcs[3];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(glu, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(wg, srcs[ns])) ++ns;
@@ -8825,7 +8825,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             std::chrono::steady_clock::time_point t0;
                             if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                            ggml_amdoss::ka_mul_mat_glu_t ka = {};
+                            ggml_kiln::ka_mul_mat_glu_t ka = {};
                             ka.gate_va = vag;
                             ka.up_va   = vau;
                             ka.src1_va = vax;
@@ -8839,7 +8839,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.nb_u1   = static_cast<uint32_t>(wu->nb[1]);
                             ka.nb11    = static_cast<uint32_t>(x->nb[1]);
                             ka.nb1     = static_cast<uint32_t>(glu->nb[1]);
-                            amdoss_gpu_buffer * bufs[4] = { bog, bou, box, bod };
+                            kiln_gpu_buffer * bufs[4] = { bog, bou, box, bod };
                             int rc = 0;
                             if (wg->type == GGML_TYPE_Q6_K && glu->ne[1] >= 2 && glu->ne[1] <= 5) {
                                 ka.K |= (static_cast<uint32_t>(glu->ne[1]) << 16);
@@ -8850,7 +8850,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                          div_ceil_u32(ka.N, 4u), 1u,
                                                          &ka, bufs, 4u, 4);
                             } else if (wg->type == GGML_TYPE_PQ4_1) {
-                                uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                                uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                                 if (!ensure_q8_pq_locked(state, vax, box, static_cast<uint32_t>(wg->ne[0]), static_cast<uint32_t>(glu->ne[1]),
                                                          static_cast<uint32_t>(x->nb[1]), q8_va, q8_bo, q8_st)) {
                                     ensure_idle_locked(state); return GGML_STATUS_FAILED;
@@ -8865,7 +8865,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             } else if (wg->type == GGML_TYPE_Q4_K) {
                                 int glu_q4_kidx = state->kernels.mul_mat_glu_q4_K;
                                 if (use_q4_dot4_enabled() && glu->ne[1] == 1) {
-                                    uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                                    uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                                     if (ensure_q8_1_locked(state, vax, box, static_cast<uint32_t>(wg->ne[0]), 1u,
                                                            static_cast<uint32_t>(x->nb[1]), q8_va, q8_bo, q8_st)) {
                                         ka.src1_va = q8_va;
@@ -8889,7 +8889,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             }
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_MUL_MAT] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -8939,11 +8939,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         fits_u32_size(ids->nb[0]) && fits_u32_size(ids->nb[1]) &&
                         fits_u32_size(glu->nb[1]) && fits_u32_size(glu->nb[2])) {
                         uint64_t vag = 0, vau = 0, vax = 0, vai = 0, vad = 0;
-                        amdoss_gpu_buffer * bog = nullptr, * bou = nullptr, * box = nullptr, * boi = nullptr, * bod = nullptr;
+                        kiln_gpu_buffer * bog = nullptr, * bou = nullptr, * box = nullptr, * boi = nullptr, * bod = nullptr;
                         if (resolve_tensor_va(wg, vag, bog) && resolve_tensor_va(wu, vau, bou) &&
                             resolve_tensor_va(x, vax, box) && resolve_tensor_va(ids, vai, boi) &&
                             resolve_tensor_va(glu, vad, bod)) {
-                            amdoss_va_range dsts[1], srcs[4];
+                            kiln_va_range dsts[1], srcs[4];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(glu, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(wg, srcs[ns])) ++ns;
@@ -8957,7 +8957,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             std::chrono::steady_clock::time_point t0;
                             if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                            ggml_amdoss::ka_mul_mat_id_glu_t ka = {};
+                            ggml_kiln::ka_mul_mat_id_glu_t ka = {};
                             ka.gate_va  = vag;
                             ka.up_va    = vau;
                             ka.src1_va  = vax;
@@ -8978,7 +8978,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.ids_nb1  = static_cast<uint32_t>(ids->nb[1]);
                             ka.dst_nb1  = static_cast<uint32_t>(glu->nb[1]);
                             ka.dst_nb2  = static_cast<uint32_t>(glu->nb[2]);
-                            amdoss_gpu_buffer * bufs[5] = { bog, bou, box, boi, bod };
+                            kiln_gpu_buffer * bufs[5] = { bog, bou, box, boi, bod };
                             const int id_glu_k = is_q4k ? state->kernels.mul_mat_id_glu_w32_q4_K
                                                         : state->kernels.mul_mat_id_glu_q8_0;
                             const uint32_t id_glu_gx = is_q4k ? div_ceil_u32(ka.N, 8u)
@@ -8990,7 +8990,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                          static_cast<uint32_t>(glu->ne[2]));
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_MUL_MAT_ID] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9034,10 +9034,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     sb_v == 0.0f && sc_bits != 0u &&
                     fits_u32_size(w_t->nb[1]) && fits_u32_size(x_t->nb[1]) && fits_u32_size(un_n->nb[1])) {
                     uint64_t vaw = 0, vax = 0, vad = 0;
-                    amdoss_gpu_buffer * bow = nullptr, * box = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * bow = nullptr, * box = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(w_t, vaw, bow) && resolve_tensor_va(x_t, vax, box) &&
                         resolve_tensor_va(un_n, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[2];
+                        kiln_va_range dsts[1], srcs[2];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(un_n, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(w_t, srcs[ns])) ++ns;
@@ -9049,7 +9049,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_mul_mat_vec4_t ka = {};
+                        ggml_kiln::ka_mul_mat_vec4_t ka = {};
                         ka.src0_va = vaw;
                         ka.src1_va = vax;
                         ka.dst_va  = vad;
@@ -9059,11 +9059,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.nb11    = static_cast<uint32_t>(x_t->nb[1]);
                         ka.nb1     = static_cast<uint32_t>(un_n->nb[1]);
                         ka.r2      = 1u;
-                        amdoss_gpu_buffer * bufs[3] = { bow, box, bod };
+                        kiln_gpu_buffer * bufs[3] = { bow, box, bod };
                         int rc = 0;
                         if (w_t->type == GGML_TYPE_PQ4_1) {
                             ka.pad = sc_bits;
-                            uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                            uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                             if (!ensure_q8_pq_locked(state, vax, box, static_cast<uint32_t>(w_t->ne[0]), static_cast<uint32_t>(node->ne[1]),
                                                      static_cast<uint32_t>(x_t->nb[1]), q8_va, q8_bo, q8_st)) {
                                 ensure_idle_locked(state); return GGML_STATUS_FAILED;
@@ -9076,7 +9076,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.pad = sc_bits;
                             int hcd_kidx = state->kernels.mul_mat_vec1_q4_K;
                             if (use_q4_dot4_enabled() && node->ne[1] == 1) {
-                                uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                                uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                                 if (ensure_q8_1_locked(state, vax, box, static_cast<uint32_t>(w_t->ne[0]), 1u,
                                                        static_cast<uint32_t>(x_t->nb[1]), q8_va, q8_bo, q8_st)) {
                                     ka.src1_va = q8_va;
@@ -9102,7 +9102,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         }
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_MUL_MAT] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9160,11 +9160,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     fits_u32_size(w_up->nb[1]) && fits_u32_size(lo->nb[1]) &&
                     fits_u32_size(xn->nb[1]) && fits_u32_size(n4->nb[1])) {
                     uint64_t vawu = 0, valo = 0, vaxn = 0, vaw = 0, vad = 0;
-                    amdoss_gpu_buffer * bowu = nullptr, * bolo = nullptr, * boxn = nullptr, * bow = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * bowu = nullptr, * bolo = nullptr, * boxn = nullptr, * bow = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(w_up, vawu, bowu) && resolve_tensor_va(lo, valo, bolo) &&
                         resolve_tensor_va(xn, vaxn, boxn) && resolve_tensor_va(w, vaw, bow) &&
                         resolve_tensor_va(n4, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[4];
+                        kiln_va_range dsts[1], srcs[4];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(n4, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(w_up, srcs[ns])) ++ns;
@@ -9178,7 +9178,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_hc_up_gate_mean_t ka = {};
+                        ggml_kiln::ka_hc_up_gate_mean_t ka = {};
                         ka.w_up_va = vawu;
                         ka.lo_va   = valo;
                         ka.xn_va   = vaxn;
@@ -9192,8 +9192,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.w_nb1   = static_cast<uint32_t>(hc * sizeof(float));
                         const bool use_hc_q8 = (w_up->type == GGML_TYPE_Q4_K && use_q4_dot4_enabled() && w_up->ne[0] == 256 && (ka.n_embd % 32u) == 0u);
                         const bool use_hc_pq = (w_up->type == GGML_TYPE_PQ4_1 && w_up->ne[0] == 256 && (ka.n_embd % 128u) == 0u);
-                        uint64_t hc_q8_va = 0; amdoss_gpu_buffer * hc_q8_bo = nullptr; uint32_t hc_q8_st = 0; int hc_q8_slot = -1;
-                        uint64_t hc_q81_va = 0; amdoss_gpu_buffer * hc_q81_bo = nullptr; uint32_t hc_q81_st = 0; int hc_q81_slot = -1;
+                        uint64_t hc_q8_va = 0; kiln_gpu_buffer * hc_q8_bo = nullptr; uint32_t hc_q8_st = 0; int hc_q8_slot = -1;
+                        uint64_t hc_q81_va = 0; kiln_gpu_buffer * hc_q81_bo = nullptr; uint32_t hc_q81_st = 0; int hc_q81_slot = -1;
                         if (use_hc_q8) {
                             if (alloc_q8_1_slot_locked(state, vad, ka.n_embd, static_cast<uint32_t>(nt), ka.dst_nb1,
                                                        hc_q8_va, hc_q8_bo, hc_q8_st, hc_q8_slot)) {
@@ -9212,7 +9212,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 ka.q8_1_nb1 = hc_q81_st;
                             }
                         }
-                        amdoss_gpu_buffer * bufs[7] = { bowu, bolo, boxn, bow, bod, hc_q8_bo, hc_q81_bo };
+                        kiln_gpu_buffer * bufs[7] = { bowu, bolo, boxn, bow, bod, hc_q8_bo, hc_q81_bo };
                         const uint32_t hc_pq_nbufs = hc_q81_bo ? 7u : (hc_q8_bo ? 6u : 5u);
                         const int hc_q4_kidx = use_hc_q8
                             ? state->kernels.hc_up_gate_mean_q4_K_q8
@@ -9240,7 +9240,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                   &ka, bufs, 5u, 4));
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_MUL_MAT] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9255,11 +9255,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         if (hc_q8_slot >= 0) {
                             if (use_hc_pq) state->q8_pq_cache[hc_q8_slot].x_va = vad;
                             else           state->q8_1_cache[hc_q8_slot].x_va  = vad;
-                            record_dirty_range_locked(state, amdoss_va_range{ hc_q8_va, hc_q8_va + static_cast<uint64_t>(hc_q8_st) * static_cast<uint64_t>(nt) });
+                            record_dirty_range_locked(state, kiln_va_range{ hc_q8_va, hc_q8_va + static_cast<uint64_t>(hc_q8_st) * static_cast<uint64_t>(nt) });
                         }
                         if (hc_q81_slot >= 0) {
                             state->q8_1_cache[hc_q81_slot].x_va = vad;
-                            record_dirty_range_locked(state, amdoss_va_range{ hc_q81_va, hc_q81_va + hc_q81_st });
+                            record_dirty_range_locked(state, kiln_va_range{ hc_q81_va, hc_q81_va + hc_q81_st });
                         }
                         for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                         if (sync_op && state->pending_async) ensure_idle_locked(state);
@@ -9280,10 +9280,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                 if (un_n->src[0] == sc_n && x && x->type == GGML_TYPE_F32 && un_n->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous(x) && ggml_is_contiguous(un_n) && ggml_are_same_shape(x, un_n)) {
                     uint64_t vax = 0, vad = 0;
-                    amdoss_gpu_buffer * box = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * box = nullptr, * bod = nullptr;
                     const uint32_t n = static_cast<uint32_t>(ggml_nelements(un_n));
                     if (n > 0 && resolve_tensor_va(x, vax, box) && resolve_tensor_va(un_n, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[1];
+                        kiln_va_range dsts[1], srcs[1];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(un_n, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(x, srcs[ns])) ++ns;
@@ -9294,19 +9294,19 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_scale_t ka = {};
+                        ggml_kiln::ka_scale_t ka = {};
                         ka.src_va = vax;
                         ka.dst_va = vad;
                         ka.n      = n;
                         ka.scale  = ggml_get_op_params_f32(sc_n, 0);
                         ka.bias   = ggml_get_op_params_f32(sc_n, 1);
                         ka.pad    = 1u; // fuse SILU
-                        amdoss_gpu_buffer * bufs[2] = { box, bod };
+                        kiln_gpu_buffer * bufs[2] = { box, bod };
                         int rc = launch_async_locked(state, state->kernels.scale_f32,
                                                      64u, div_ceil_u32(n, 64u), 1u, &ka, bufs, 2u, 1);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_SCALE] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9349,10 +9349,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     fits_u32_size(alpha->nb[1]) && fits_u32_size(alpha->nb[2]) &&
                     fits_u32_size(n2->nb[1]) && fits_u32_size(n2->nb[2])) {
                     uint64_t vaa = 0, vadt = 0, va_a = 0, vad = 0;
-                    amdoss_gpu_buffer * boa = nullptr, * bodt = nullptr, * bo_a = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * boa = nullptr, * bodt = nullptr, * bo_a = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(alpha, vaa, boa) && resolve_tensor_va(dt, vadt, bodt) &&
                         resolve_tensor_va(a, va_a, bo_a) && resolve_tensor_va(n2, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[3];
+                        kiln_va_range dsts[1], srcs[3];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(n2, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(alpha, srcs[ns])) ++ns;
@@ -9365,7 +9365,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_gdn_gate_t ka = {};
+                        ggml_kiln::ka_gdn_gate_t ka = {};
                         ka.alpha_va = vaa;
                         ka.dt_va    = vadt;
                         ka.a_va     = va_a;
@@ -9375,7 +9375,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.a_nb2    = static_cast<uint32_t>(alpha->nb[2]);
                         ka.d_nb1    = static_cast<uint32_t>(n2->nb[1]);
                         ka.d_nb2    = static_cast<uint32_t>(n2->nb[2]);
-                        amdoss_gpu_buffer * bufs[4] = { boa, bodt, bo_a, bod };
+                        kiln_gpu_buffer * bufs[4] = { boa, bodt, bo_a, bod };
                         int rc = launch_async_locked(state, state->kernels.gdn_gate_f32, 64u,
                                                      div_ceil_u32(ka.ne0, 64u),
                                                      static_cast<uint32_t>(n2->ne[1]),
@@ -9383,7 +9383,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                      static_cast<uint32_t>(n2->ne[2]));
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_UNARY] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9450,9 +9450,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             }
                         }
                         uint64_t vacd = 0;
-                        amdoss_gpu_buffer * bocd = nullptr;
+                        kiln_gpu_buffer * bocd = nullptr;
                         if (safe && resolve_tensor_va(cd, vacd, bocd)) {
-                            amdoss_va_range dsts[2], srcs[GGML_MAX_SRC];
+                            kiln_va_range dsts[2], srcs[GGML_MAX_SRC];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(node, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(cd, dsts[nd])) ++nd;
@@ -9470,7 +9470,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             enum ggml_status st = launch_kda_conv_locked(state, node, vacd, bocd, cd_stride);
                             if (st != GGML_STATUS_SUCCESS) { ensure_idle_locked(state); return st; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_KDA_CONV] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9540,10 +9540,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ggml_is_contiguous(w_out) && ggml_nelements(w_out) == top_k * n_tok &&
                         fits_u32_size(ids_n->nb[1])) {
                         uint64_t val = 0, vai = 0, vaw = 0;
-                        amdoss_gpu_buffer * bol = nullptr, * boi = nullptr, * bow = nullptr;
+                        kiln_gpu_buffer * bol = nullptr, * boi = nullptr, * bow = nullptr;
                         if (resolve_tensor_va(logits, val, bol) && resolve_tensor_va(ids_n, vai, boi) &&
                             resolve_tensor_va(w_out, vaw, bow)) {
-                            amdoss_va_range dsts[2], srcs[1];
+                            kiln_va_range dsts[2], srcs[1];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(ids_n, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(w_out, dsts[nd])) ++nd;
@@ -9555,7 +9555,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             std::chrono::steady_clock::time_point t0;
                             if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                            ggml_amdoss::ka_topk_moe_t ka = {};
+                            ggml_kiln::ka_topk_moe_t ka = {};
                             ka.logits_va  = val;
                             ka.ids_va     = vai;
                             ka.weights_va = vaw;
@@ -9566,12 +9566,12 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.clamp_max  = matched_norm ? ggml_get_op_params_f32(cgraph->nodes[i + 7], 1) : 1.0f;
                             ka.scale      = w_scale;
                             ka.ids_nb1    = static_cast<uint32_t>(ids_n->nb[1]);
-                            amdoss_gpu_buffer * bufs[3] = { bol, boi, bow };
+                            kiln_gpu_buffer * bufs[3] = { bol, boi, bow };
                             int rc = launch_async_locked(state, state->kernels.topk_moe_f32, 32u,
                                                          static_cast<uint32_t>(n_tok), 1u, &ka, bufs, 3u, 1);
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_ARGSORT] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9652,11 +9652,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 n6->data != y->data && n6->data != w_norm->data &&
                                 n_mul->data != n6->data && n_mul->data != w_norm->data) {
                                 uint64_t var = 0, vay = 0, vai = 0, vaw = 0, vard = 0, vaxd = 0;
-                                amdoss_gpu_buffer * bor = nullptr, * boy = nullptr, * boi = nullptr, * bow = nullptr, * bord = nullptr, * boxd = nullptr;
+                                kiln_gpu_buffer * bor = nullptr, * boy = nullptr, * boi = nullptr, * bow = nullptr, * bord = nullptr, * boxd = nullptr;
                                 if (resolve_tensor_va(r, var, bor) && resolve_tensor_va(y, vay, boy) &&
                                     resolve_tensor_va(inj, vai, boi) && resolve_tensor_va(w_norm, vaw, bow) &&
                                     resolve_tensor_va(n6, vard, bord) && resolve_tensor_va(n_mul, vaxd, boxd)) {
-                                    amdoss_va_range dsts[2], srcs[4];
+                                    kiln_va_range dsts[2], srcs[4];
                                     int nd = 0, ns = 0;
                                     if (resolve_tensor_va_range(n6, dsts[nd])) ++nd;
                                     if (resolve_tensor_va_range(n_mul, dsts[nd])) ++nd;
@@ -9671,7 +9671,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     std::chrono::steady_clock::time_point t0;
                                     if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                                    ggml_amdoss::ka_hc_combine_rms_norm_t ka = {};
+                                    ggml_kiln::ka_hc_combine_rms_norm_t ka = {};
                                     ka.r_va      = var;
                                     ka.y_va      = vay;
                                     ka.inj_va    = vai;
@@ -9684,7 +9684,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     ka.eps       = ggml_get_op_params_f32(n_rms, 0);
                                     ka.w_nb1     = (w_norm->ne[1] > 1) ? static_cast<uint32_t>(w_norm->nb[1]) : 0u;
                                     const bool alias_y = (n_mul->data == y->data);
-                                    uint64_t hc_q8_va = 0; amdoss_gpu_buffer * hc_q8_bo = nullptr; uint32_t hc_q8_st = 0; int hc_q8_slot = -1;
+                                    uint64_t hc_q8_va = 0; kiln_gpu_buffer * hc_q8_bo = nullptr; uint32_t hc_q8_st = 0; int hc_q8_slot = -1;
                                     const bool hc_q8_pq = state->prefer_q8_pq;
                                     if (!alias_y && use_q4_dot4_enabled() && nt == 1) {
                                         const uint32_t flat_k = 2048u * static_cast<uint32_t>(hc);
@@ -9697,7 +9697,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             ka.q8_va_hi = static_cast<uint32_t>(enc_va >> 32);
                                         }
                                     }
-                                    amdoss_gpu_buffer * bufs[7] = { bor, boy, boi, bow, bord, boxd, hc_q8_bo };
+                                    kiln_gpu_buffer * bufs[7] = { bor, boy, boi, bow, bord, boxd, hc_q8_bo };
                                     int rc = alias_y
                                         ? launch_async_locked(state, state->kernels.hc_combine_rms_norm_1wg_f32,
                                                               512u, 1u, static_cast<uint32_t>(nt),
@@ -9707,7 +9707,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                               &ka, bufs, hc_q8_bo ? 7u : 6u, 4);
                                     if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                     if (profile_ops) {
-                                        (void) amdoss_gpu_flush(state->gpu);
+                                        (void) kiln_gpu_flush(state->gpu);
                                         ensure_idle_locked(state);
                                         state->prof_op_ns[GGML_OP_RMS_NORM] += static_cast<uint64_t>(
                                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9722,7 +9722,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     if (hc_q8_slot >= 0) {
                                         if (hc_q8_pq) state->q8_pq_cache[hc_q8_slot].x_va = vaxd;
                                         else          state->q8_1_cache[hc_q8_slot].x_va  = vaxd;
-                                        record_dirty_range_locked(state, amdoss_va_range{ hc_q8_va, hc_q8_va + hc_q8_st });
+                                        record_dirty_range_locked(state, kiln_va_range{ hc_q8_va, hc_q8_va + hc_q8_st });
                                     }
                                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
@@ -9766,10 +9766,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         inj->ne[0] == hc && inj->ne[1] == nt && inj->ne[2] == 1 && inj->ne[3] == 1 &&
                         n4->ne[0] == 1 && n4->ne[1] == hc && n4->ne[2] == nt && n4->ne[3] == 1) {
                         uint64_t var = 0, vay = 0, vai = 0, vad = 0;
-                        amdoss_gpu_buffer * bor = nullptr, * boy = nullptr, * boi = nullptr, * bod = nullptr;
+                        kiln_gpu_buffer * bor = nullptr, * boy = nullptr, * boi = nullptr, * bod = nullptr;
                         if (resolve_tensor_va(r, var, bor) && resolve_tensor_va(y, vay, boy) &&
                             resolve_tensor_va(inj, vai, boi) && resolve_tensor_va(n6, vad, bod)) {
-                            amdoss_va_range dsts[1], srcs[3];
+                            kiln_va_range dsts[1], srcs[3];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(n6, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(r, srcs[ns])) ++ns;
@@ -9782,7 +9782,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             std::chrono::steady_clock::time_point t0;
                             if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                            ggml_amdoss::ka_hc_combine_t ka = {};
+                            ggml_kiln::ka_hc_combine_t ka = {};
                             ka.r_va   = var;
                             ka.y_va   = vay;
                             ka.inj_va = vai;
@@ -9791,13 +9791,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.hc     = static_cast<uint32_t>(hc);
                             ka.s1     = ggml_get_op_params_f32(n1, 0);
                             ka.s2     = ggml_get_op_params_f32(n3, 0);
-                            amdoss_gpu_buffer * bufs[4] = { bor, boy, boi, bod };
+                            kiln_gpu_buffer * bufs[4] = { bor, boy, boi, bod };
                             int rc = launch_async_locked(state, state->kernels.hc_combine_f32, 64u,
                                                          div_ceil_u32(ka.n_embd, 256u), static_cast<uint32_t>(nt),
                                                          &ka, bufs, 4u, 1);
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_ADD] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9842,10 +9842,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     n3->ne[0] == n_embd && n3->ne[1] == nt && n3->ne[2] == 1 && n3->ne[3] == 1 &&
                     n3->data != xn->data && n3->data != gl->data && n3->data != w->data) {
                     uint64_t vax = 0, vag = 0, vaw = 0, vad = 0;
-                    amdoss_gpu_buffer * box = nullptr, * bog = nullptr, * bow = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * box = nullptr, * bog = nullptr, * bow = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(xn, vax, box) && resolve_tensor_va(gl, vag, bog) &&
                         resolve_tensor_va(w, vaw, bow) && resolve_tensor_va(n3, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[3];
+                        kiln_va_range dsts[1], srcs[3];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(n3, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(xn, srcs[ns])) ++ns;
@@ -9858,20 +9858,20 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_hc_gate_mean_t ka = {};
+                        ggml_kiln::ka_hc_gate_mean_t ka = {};
                         ka.xn_va  = vax;
                         ka.gl_va  = vag;
                         ka.w_va   = vaw;
                         ka.dst_va = vad;
                         ka.n_embd = static_cast<uint32_t>(n_embd);
                         ka.hc     = static_cast<uint32_t>(hc);
-                        amdoss_gpu_buffer * bufs[4] = { box, bog, bow, bod };
+                        kiln_gpu_buffer * bufs[4] = { box, bog, bow, bod };
                         int rc = launch_async_locked(state, state->kernels.hc_gate_mean_f32, 64u,
                                                      div_ceil_u32(ka.n_embd, 256u), static_cast<uint32_t>(nt),
                                                      &ka, bufs, 4u, 1);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_DSV4_MOE_WSUM] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -9997,13 +9997,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 fits_u32_size(mw->nb[1]) && fits_u32_size(a->nb[1]) &&
                                 fits_u32_size(b->nb[1])) {
                                 uint64_t vamx=0, vamw=0, vaa=0, vab=0, var=0, vai=0, vaw=0, vard=0, vaxd=0;
-                                amdoss_gpu_buffer *bomx=nullptr,*bomw=nullptr,*boa=nullptr,*bob=nullptr,*bor=nullptr,*boi=nullptr,*bow=nullptr,*bord=nullptr,*boxd=nullptr;
+                                kiln_gpu_buffer *bomx=nullptr,*bomw=nullptr,*boa=nullptr,*bob=nullptr,*bor=nullptr,*boi=nullptr,*bow=nullptr,*bord=nullptr,*boxd=nullptr;
                                 if (resolve_tensor_va(mx, vamx, bomx) && resolve_tensor_va(mw, vamw, bomw) &&
                                     resolve_tensor_va(a, vaa, boa) && resolve_tensor_va(b, vab, bob) &&
                                     resolve_tensor_va(r, var, bor) && resolve_tensor_va(inj, vai, boi) &&
                                     resolve_tensor_va(w_norm, vaw, bow) && resolve_tensor_va(n6, vard, bord) &&
                                     resolve_tensor_va(n_mul, vaxd, boxd)) {
-                                    amdoss_va_range dsts[2], srcs[7];
+                                    kiln_va_range dsts[2], srcs[7];
                                     int nd = 0, ns = 0;
                                     if (resolve_tensor_va_range(n6, dsts[nd])) ++nd;
                                     if (resolve_tensor_va_range(n_mul, dsts[nd])) ++nd;
@@ -10021,7 +10021,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     std::chrono::steady_clock::time_point t0;
                                     if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                                    ggml_amdoss::ka_moe_wsum_shexp_hc_rms_t ka = {};
+                                    ggml_kiln::ka_moe_wsum_shexp_hc_rms_t ka = {};
                                     ka.mx_va      = vamx;
                                     ka.mw_va      = vamw;
                                     ka.a_va       = vaa;
@@ -10051,7 +10051,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     ka.s2         = ggml_get_op_params_f32(n3, 0);
                                     ka.eps        = ggml_get_op_params_f32(n_rms, 0);
                                     ka.w_nb1_norm = (w_norm->ne[1] > 1) ? static_cast<uint32_t>(w_norm->nb[1]) : 0u;
-                                    uint64_t ms_q8_va = 0; amdoss_gpu_buffer * ms_q8_bo = nullptr; uint32_t ms_q8_st = 0; int ms_q8_slot = -1;
+                                    uint64_t ms_q8_va = 0; kiln_gpu_buffer * ms_q8_bo = nullptr; uint32_t ms_q8_st = 0; int ms_q8_slot = -1;
                                     const bool ms_q8_pq = state->prefer_q8_pq;
                                     if (use_q4_dot4_enabled() && nt == 1) {
                                         const uint32_t flat_k = 2048u * static_cast<uint32_t>(hc);
@@ -10072,12 +10072,12 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         if (!state->moe_y_scratch_bo) {
                                             ensure_idle_locked(state);
                                             clear_captured_graphs_locked(state);
-                                            if (amdoss_gpu_buffer_alloc(state->gpu, 65536u, AMDOSS_GPU_HEAP_GTT, &state->moe_y_scratch_bo) != 0) {
+                                            if (kiln_gpu_buffer_alloc(state->gpu, 65536u, KILN_GPU_HEAP_GTT, &state->moe_y_scratch_bo) != 0) {
                                                 return GGML_STATUS_FAILED;
                                             }
                                         }
-                                        const uint64_t y_scr_va = amdoss_gpu_buffer_address(state->moe_y_scratch_bo);
-                                        ggml_amdoss::ka_dsv4_moe_wsum_add_mul_sig_t wka = {};
+                                        const uint64_t y_scr_va = kiln_gpu_buffer_address(state->moe_y_scratch_bo);
+                                        ggml_kiln::ka_dsv4_moe_wsum_add_mul_sig_t wka = {};
                                         wka.x_va    = vamx;
                                         wka.w_va    = vamw;
                                         wka.a_va    = vaa;
@@ -10092,13 +10092,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         wka.b_nb0   = ka.b_nb0;
                                         wka.b_nb1   = ka.b_nb1;
                                         wka.dst_nb1 = 8192u;
-                                        amdoss_gpu_buffer * wbufs[5] = { bomx, bomw, boa, bob, state->moe_y_scratch_bo };
+                                        kiln_gpu_buffer * wbufs[5] = { bomx, bomw, boa, bob, state->moe_y_scratch_bo };
                                         rc = launch_async_locked(state, state->kernels.dsv4_moe_wsum_add_mul_sig_f32,
                                                                  32u, div_ceil_u32(2048u, 128u), 1u,
                                                                  &wka, wbufs, 5u, 4);
                                         if (rc == 0) {
                                             state->cur_barrier = 1;
-                                            ggml_amdoss::ka_hc_combine_rms_norm_t hka = {};
+                                            ggml_kiln::ka_hc_combine_rms_norm_t hka = {};
                                             hka.r_va      = var;
                                             hka.y_va      = y_scr_va;
                                             hka.inj_va    = vai;
@@ -10112,20 +10112,20 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             hka.w_nb1     = ka.w_nb1_norm;
                                             hka.q8_va_lo  = ka.q8_va_lo;
                                             hka.q8_va_hi  = ka.q8_va_hi;
-                                            amdoss_gpu_buffer * hbufs[7] = { bor, state->moe_y_scratch_bo, boi, bow, bord, boxd, ms_q8_bo };
+                                            kiln_gpu_buffer * hbufs[7] = { bor, state->moe_y_scratch_bo, boi, bow, bord, boxd, ms_q8_bo };
                                             rc = launch_async_locked(state, state->kernels.hc_combine_rms_norm_f32,
                                                                      256u, static_cast<uint32_t>(hc), 1u,
                                                                      &hka, hbufs, ms_q8_bo ? 7u : 6u, 4);
                                         }
                                     } else {
-                                        amdoss_gpu_buffer * bufs[10] = { bomx, bomw, boa, bob, bor, boi, bow, bord, boxd, ms_q8_bo };
+                                        kiln_gpu_buffer * bufs[10] = { bomx, bomw, boa, bob, bor, boi, bow, bord, boxd, ms_q8_bo };
                                         rc = launch_async_locked(state, state->kernels.moe_wsum_shexp_hc_combine_rms_norm_f32,
                                                                  512u, par_hc ? static_cast<uint32_t>(hc) : 1u, static_cast<uint32_t>(nt),
                                                                  &ka, bufs, ms_q8_bo ? 10u : 9u, 4);
                                     }
                                     if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                     if (profile_ops) {
-                                        (void) amdoss_gpu_flush(state->gpu);
+                                        (void) kiln_gpu_flush(state->gpu);
                                         ensure_idle_locked(state);
                                         state->prof_op_ns[GGML_OP_RMS_NORM] += static_cast<uint64_t>(
                                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10140,7 +10140,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     if (ms_q8_slot >= 0) {
                                         if (ms_q8_pq) state->q8_pq_cache[ms_q8_slot].x_va = vaxd;
                                         else          state->q8_1_cache[ms_q8_slot].x_va  = vaxd;
-                                        record_dirty_range_locked(state, amdoss_va_range{ ms_q8_va, ms_q8_va + ms_q8_st });
+                                        record_dirty_range_locked(state, kiln_va_range{ ms_q8_va, ms_q8_va + ms_q8_st });
                                     }
                                     for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                                     if (sync_op && state->pending_async) ensure_idle_locked(state);
@@ -10196,10 +10196,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             out_n->ne[0] == mx->ne[0] && out_n->ne[1] == mx->ne[2] && out_n->ne[2] == 1 &&
                             fits_u32_size(mx->nb[1]) && fits_u32_size(mx->nb[2]) && fits_u32_size(out_n->nb[1])) {
                             uint64_t vax = 0, vaw = 0, vad = 0;
-                            amdoss_gpu_buffer * box = nullptr, * bow = nullptr, * bod = nullptr;
+                            kiln_gpu_buffer * box = nullptr, * bow = nullptr, * bod = nullptr;
                             if (resolve_tensor_va(mx, vax, box) && resolve_tensor_va(mw, vaw, bow) &&
                                 resolve_tensor_va(out_n, vad, bod)) {
-                                amdoss_va_range dsts[1], srcs[2];
+                                kiln_va_range dsts[1], srcs[2];
                                 int nd = 0, ns = 0;
                                 if (resolve_tensor_va_range(out_n, dsts[nd])) ++nd;
                                 if (resolve_tensor_va_range(mx, srcs[ns])) ++ns;
@@ -10211,7 +10211,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 std::chrono::steady_clock::time_point t0;
                                 if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                                ggml_amdoss::ka_dsv4_moe_wsum_t ka = {};
+                                ggml_kiln::ka_dsv4_moe_wsum_t ka = {};
                                 ka.x_va    = vax;
                                 ka.w_va    = vaw;
                                 ka.dst_va  = vad;
@@ -10221,14 +10221,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 ka.x_nb2   = static_cast<uint32_t>(mx->nb[2]);
                                 ka.w_nb1   = static_cast<uint32_t>(K * sizeof(float));
                                 ka.dst_nb1 = static_cast<uint32_t>(out_n->nb[1]);
-                                amdoss_gpu_buffer * bufs[3] = { box, bow, bod };
+                                kiln_gpu_buffer * bufs[3] = { box, bow, bod };
                                 int rc = launch_async_locked(state, state->kernels.dsv4_moe_wsum_f32, 64u,
                                                              div_ceil_u32(ka.ne, 256u),
                                                              static_cast<uint32_t>(mx->ne[2]),
                                                              &ka, bufs, 3u, 1);
                                 if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                 if (profile_ops) {
-                                    (void) amdoss_gpu_flush(state->gpu);
+                                    (void) kiln_gpu_flush(state->gpu);
                                     ensure_idle_locked(state);
                                     state->prof_op_ns[GGML_OP_DSV4_MOE_WSUM] += static_cast<uint64_t>(
                                         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10284,11 +10284,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     fits_u32_size(mw->nb[1]) && fits_u32_size(a->nb[1]) &&
                     fits_u32_size(b->nb[1]) && fits_u32_size(add_n->nb[1])) {
                     uint64_t vax = 0, vaw = 0, vaa = 0, vab = 0, vad = 0;
-                    amdoss_gpu_buffer * box = nullptr, * bow = nullptr, * boa = nullptr, * bob = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * box = nullptr, * bow = nullptr, * boa = nullptr, * bob = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(mx, vax, box) && resolve_tensor_va(mw, vaw, bow) &&
                         resolve_tensor_va(a, vaa, boa) && resolve_tensor_va(b, vab, bob) &&
                         resolve_tensor_va(add_n, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[4];
+                        kiln_va_range dsts[1], srcs[4];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(add_n, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(mx, srcs[ns])) ++ns;
@@ -10302,7 +10302,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_dsv4_moe_wsum_add_mul_sig_t ka = {};
+                        ggml_kiln::ka_dsv4_moe_wsum_add_mul_sig_t ka = {};
                         ka.x_va    = vax;
                         ka.w_va    = vaw;
                         ka.a_va    = vaa;
@@ -10317,14 +10317,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.b_nb0   = (b->ne[0] == 1) ? 0u : static_cast<uint32_t>(b->nb[0]);
                         ka.b_nb1   = (b->ne[1] == 1) ? 0u : static_cast<uint32_t>(b->nb[1]);
                         ka.dst_nb1 = static_cast<uint32_t>(add_n->nb[1]);
-                        amdoss_gpu_buffer * bufs[5] = { box, bow, boa, bob, bod };
+                        kiln_gpu_buffer * bufs[5] = { box, bow, boa, bob, bod };
                         int rc = launch_async_locked(state, state->kernels.dsv4_moe_wsum_add_mul_sig_f32, 32u,
                                                      div_ceil_u32(ka.ne0, 128u),
                                                      static_cast<uint32_t>(add_n->ne[1]),
                                                      &ka, bufs, 5u, 1);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_ADD] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10371,10 +10371,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     fits_u32_size(a->nb[1]) && fits_u32_size(b->nb[1]) &&
                     fits_u32_size(c->nb[1]) && fits_u32_size(add_n->nb[1])) {
                     uint64_t vaa = 0, vab = 0, vac = 0, vad = 0;
-                    amdoss_gpu_buffer * boa = nullptr, * bob = nullptr, * boc = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * boa = nullptr, * bob = nullptr, * boc = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(a, vaa, boa) && resolve_tensor_va(b, vab, bob) &&
                         resolve_tensor_va(c, vac, boc) && resolve_tensor_va(add_n, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[3];
+                        kiln_va_range dsts[1], srcs[3];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(add_n, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(a, srcs[ns])) ++ns;
@@ -10387,7 +10387,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_add_mul_sig_t ka = {};
+                        ggml_kiln::ka_add_mul_sig_t ka = {};
                         ka.a_va   = vaa;
                         ka.b_va   = vab;
                         ka.c_va   = vac;
@@ -10398,14 +10398,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.nb_b1  = (b->ne[1] == 1) ? 0u : static_cast<uint32_t>(b->nb[1]);
                         ka.nb_c1  = static_cast<uint32_t>(c->nb[1]);
                         ka.nb_d1  = static_cast<uint32_t>(add_n->nb[1]);
-                        amdoss_gpu_buffer * bufs[4] = { boa, bob, boc, bod };
+                        kiln_gpu_buffer * bufs[4] = { boa, bob, boc, bod };
                         int rc = launch_async_locked(state, state->kernels.add_mul_sig_f32, 64u,
                                                      div_ceil_u32(ka.ne0, 256u),
                                                      static_cast<uint32_t>(add_n->ne[1]),
                                                      &ka, bufs, 4u, 1);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_ADD] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10444,10 +10444,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     fits_u32_size(b->nb[0]) && fits_u32_size(b->nb[1]) && fits_u32_size(b->nb[2]) &&
                     fits_u32_size(mul_n->nb[0]) && fits_u32_size(mul_n->nb[1]) && fits_u32_size(mul_n->nb[2])) {
                     uint64_t vaa = 0, vab = 0, vad = 0;
-                    amdoss_gpu_buffer * boa = nullptr, * bob = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * boa = nullptr, * bob = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(a, vaa, boa) && resolve_tensor_va(b, vab, bob) &&
                         resolve_tensor_va(mul_n, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[2];
+                        kiln_va_range dsts[1], srcs[2];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(mul_n, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(a, srcs[ns])) ++ns;
@@ -10459,7 +10459,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_bin_2d_t ka = {};
+                        ggml_kiln::ka_bin_2d_t ka = {};
                         ka.src0_va = vaa;
                         ka.src1_va = vab;
                         ka.dst_va  = vad;
@@ -10474,7 +10474,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.nb02    = static_cast<uint32_t>(a->nb[2]);
                         ka.nb12    = (b->ne[2] == 1) ? 0u : static_cast<uint32_t>(b->nb[2]);
                         ka.nb2     = static_cast<uint32_t>(mul_n->nb[2]);
-                        amdoss_gpu_buffer * bufs[3] = { boa, bob, bod };
+                        kiln_gpu_buffer * bufs[3] = { boa, bob, bod };
                         const bool use_vec4 = ((ka.ne0 & 3u) == 0u) &&
                                               ka.nb00 == sizeof(float) && ka.nb0 == sizeof(float) &&
                                               (ka.nb10 == sizeof(float) || ka.nb10 == 0u);
@@ -10485,7 +10485,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                      static_cast<uint32_t>(mul_n->ne[2]));
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_MUL] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10527,11 +10527,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     fits_u32_size(ids->nb[0]) && fits_u32_size(ids->nb[1]) &&
                     fits_u32_size(ws->nb[1])) {
                     uint64_t va0 = 0, va1 = 0, vai = 0, vaw = 0, vad = 0;
-                    amdoss_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * boi = nullptr, * bow = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * boi = nullptr, * bow = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(src0, va0, bo0) && resolve_tensor_va(src1, va1, bo1) &&
                         resolve_tensor_va(ids, vai, boi) && resolve_tensor_va(w, vaw, bow) &&
                         resolve_tensor_va(ws, vad, bod)) {
-                        amdoss_va_range dsts[1], srcs[4];
+                        kiln_va_range dsts[1], srcs[4];
                         int nd = 0, ns = 0;
                         if (resolve_tensor_va_range(ws, dsts[nd])) ++nd;
                         if (resolve_tensor_va_range(src0, srcs[ns])) ++ns;
@@ -10548,7 +10548,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         const uint32_t N      = static_cast<uint32_t>(mm->ne[0]);
                         const uint32_t n_used = static_cast<uint32_t>(mm->ne[1]);
                         const uint32_t n_tok  = static_cast<uint32_t>(mm->ne[2]);
-                        ggml_amdoss::ka_mul_mat_id_wsum_t ka = {};
+                        ggml_kiln::ka_mul_mat_id_wsum_t ka = {};
                         ka.src0_va  = va0;
                         ka.src1_va  = va1;
                         ka.ids_va   = vai;
@@ -10567,12 +10567,12 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.ids_nb1  = static_cast<uint32_t>(ids->nb[1]);
                         ka.w_nb1    = n_used * static_cast<uint32_t>(sizeof(float));
                         ka.dst_nb1  = static_cast<uint32_t>(ws->nb[1]);
-                        amdoss_gpu_buffer * bufs[5] = { bo0, bo1, boi, bow, bod };
+                        kiln_gpu_buffer * bufs[5] = { bo0, bo1, boi, bow, bod };
                         int rc = launch_async_locked(state, state->kernels.mul_mat_id_wsum_q8_0, 128u,
                                                      div_ceil_u32(N, 4u), n_tok, &ka, bufs, 5u, 4);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_MUL_MAT_ID] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10611,9 +10611,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     add_n->type == GGML_TYPE_F32 &&
                                     ggml_is_contiguous(add_n);
                 if (add_ok && x_ok) {
-                    amdoss_va_range dst_r = { 0u, 0u };
+                    kiln_va_range dst_r = { 0u, 0u };
                     const bool have_d = resolve_tensor_va_range(add_n, dst_r);
-                    amdoss_va_range srcs[10];
+                    kiln_va_range srcs[10];
                     int ns = 0;
                     for (int s = 0; s < GGML_MAX_SRC; ++s) {
                         if (node->src[s] && resolve_tensor_va_range(node->src[s], srcs[ns])) ++ns;
@@ -10626,9 +10626,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         int32_t op_p[3] = { 0, 0, 0 };
                         std::memcpy(op_p, node->op_params, sizeof(op_p));
                         if (op_p[2] > 0) {
-                            amdoss_va_range z_rng = {
-                                amdoss_gpu_buffer_address(state->svdq_z_bo),
-                                amdoss_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
+                            kiln_va_range z_rng = {
+                                kiln_gpu_buffer_address(state->svdq_z_bo),
+                                kiln_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
                             };
                             need_b = check_hazard_ranges(state, &z_rng, 1, nullptr, 0);
                         }
@@ -10641,7 +10641,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     enum ggml_status st = dispatch_flute_locked(state, node, csr_n, add_n);
                     if (st != GGML_STATUS_SUCCESS) { ensure_idle_locked(state); return st; }
                     if (profile_ops) {
-                        (void) amdoss_gpu_flush(state->gpu);
+                        (void) kiln_gpu_flush(state->gpu);
                         ensure_idle_locked(state);
                         state->prof_op_ns[node->op] += static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10659,8 +10659,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::memcpy(op_p, node->op_params, sizeof(op_p));
                         if (op_p[2] > 0) {
                             record_dirty_range_locked(state, {
-                                amdoss_gpu_buffer_address(state->svdq_z_bo),
-                                amdoss_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
+                                kiln_gpu_buffer_address(state->svdq_z_bo),
+                                kiln_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
                             });
                         }
                     }
@@ -10689,9 +10689,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     add_n->type == GGML_TYPE_F32 &&
                                     ggml_is_contiguous(add_n);
                 if (add_ok && x_ok) {
-                    amdoss_va_range dst_r = { 0u, 0u };
+                    kiln_va_range dst_r = { 0u, 0u };
                     const bool have_d = resolve_tensor_va_range(add_n, dst_r);
-                    amdoss_va_range srcs[10];
+                    kiln_va_range srcs[10];
                     int ns = 0;
                     for (int s = 0; s < GGML_MAX_SRC; ++s) {
                         if (node->src[s] && resolve_tensor_va_range(node->src[s], srcs[ns])) ++ns;
@@ -10708,7 +10708,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     enum ggml_status st = dispatch_qtip_locked(state, node, csr_n, add_n);
                     if (st != GGML_STATUS_SUCCESS) { ensure_idle_locked(state); return st; }
                     if (profile_ops) {
-                        (void) amdoss_gpu_flush(state->gpu);
+                        (void) kiln_gpu_flush(state->gpu);
                         ensure_idle_locked(state);
                         state->prof_op_ns[node->op] += static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10755,13 +10755,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     const struct ggml_tensor * ids_t = node->src[0];
                     const struct ggml_tensor * se_t  = node->src[1];
                     uint64_t vaids = 0, vase = 0, vayse = 0, vaylo = 0, vad = 0;
-                    amdoss_gpu_buffer * boids = nullptr, * bose = nullptr, * boyse = nullptr, * boylo = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * boids = nullptr, * bose = nullptr, * boyse = nullptr, * boylo = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(ids_t, vaids, boids) && resolve_tensor_va(se_t, vase, bose) &&
                         resolve_tensor_va(y_se, vayse, boyse) && resolve_tensor_va(y_low, vaylo, boylo) &&
                         resolve_tensor_va(n4, vad, bod)) {
-                        amdoss_va_range dst_r = { 0u, 0u };
+                        kiln_va_range dst_r = { 0u, 0u };
                         const bool have_d = resolve_tensor_va_range(n4, dst_r);
-                        amdoss_va_range srcs[4];
+                        kiln_va_range srcs[4];
                         int ns = 0;
                         if (resolve_tensor_va_range(ids_t, srcs[ns])) ++ns;
                         if (resolve_tensor_va_range(se_t,  srcs[ns])) ++ns;
@@ -10774,7 +10774,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_super_expert_blend_t ka = {};
+                        ggml_kiln::ka_super_expert_blend_t ka = {};
                         ka.ids_va   = vaids;
                         ka.se_va    = vase;
                         ka.y_se_va  = vayse;
@@ -10786,14 +10786,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.ids_nb1  = static_cast<uint32_t>(ids_t->nb[1]);
                         ka.y_nb1    = static_cast<uint32_t>(n4->nb[1]);
                         ka.y_nb2    = static_cast<uint32_t>(n4->nb[2]);
-                        amdoss_gpu_buffer * bufs[5] = { boids, bose, boyse, boylo, bod };
+                        kiln_gpu_buffer * bufs[5] = { boids, bose, boyse, boylo, bod };
                         int rc = launch_async_locked(state, state->kernels.super_expert_blend_f32,
                                                      64u, div_ceil_u32(ka.d_out, 256u),
                                                      static_cast<uint32_t>(n4->ne[1]),
                                                      &ka, bufs, 5u, 4, static_cast<uint32_t>(n4->ne[2]));
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_SUPER_EXPERT_ROUTE] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10848,14 +10848,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     rb->ne[0] == n4->ne[0] && rb->ne[1] == 1 && rb->ne[2] == 1 && rb->ne[3] == 1 &&
                     rs->ne[0] == n4->ne[0] && rs->ne[1] == 1 && rs->ne[2] == 1 && rs->ne[3] == 1) {
                     uint64_t vah = 0, var = 0, vahb = 0, vahs = 0, varb = 0, vars = 0, vad = 0;
-                    amdoss_gpu_buffer * boh = nullptr, * bor = nullptr, * bohb = nullptr, * bohs = nullptr, * borb = nullptr, * bors = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * boh = nullptr, * bor = nullptr, * bohb = nullptr, * bohs = nullptr, * borb = nullptr, * bors = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(h, vah, boh) && resolve_tensor_va(r, var, bor) &&
                         resolve_tensor_va(hb, vahb, bohb) && resolve_tensor_va(hs, vahs, bohs) &&
                         resolve_tensor_va(rb, varb, borb) && resolve_tensor_va(rs, vars, bors) &&
                         resolve_tensor_va(n4, vad, bod)) {
-                        amdoss_va_range dst_r = { 0u, 0u };
+                        kiln_va_range dst_r = { 0u, 0u };
                         const bool have_d = resolve_tensor_va_range(n4, dst_r);
-                        amdoss_va_range srcs[6];
+                        kiln_va_range srcs[6];
                         int ns = 0;
                         if (resolve_tensor_va_range(h,  srcs[ns])) ++ns;
                         if (resolve_tensor_va_range(r,  srcs[ns])) ++ns;
@@ -10870,7 +10870,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_zaya_res_scale_t ka = {};
+                        ggml_kiln::ka_zaya_res_scale_t ka = {};
                         ka.h_va   = vah;
                         ka.r_va   = var;
                         ka.hb_va  = vahb;
@@ -10880,14 +10880,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.dst_va = vad;
                         ka.ne0    = static_cast<uint32_t>(n4->ne[0]);
                         ka.nb1    = static_cast<uint32_t>(n4->nb[1]);
-                        amdoss_gpu_buffer * bufs[7] = { boh, bor, bohb, bohs, borb, bors, bod };
+                        kiln_gpu_buffer * bufs[7] = { boh, bor, bohb, bohs, borb, bors, bod };
                         int rc = launch_async_locked(state, state->kernels.zaya_res_scale_f32,
                                                      64u, div_ceil_u32(ka.ne0, 64u),
                                                      static_cast<uint32_t>(n4->ne[1]),
                                                      &ka, bufs, 7u, 4);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_ADD] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -10979,14 +10979,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             out_add->data != x_t->data && out_add->data != ids_t->data && out_add->data != se_slot->data;
                         if (ok) {
                             uint64_t va_sew = 0, va_x = 0, va_ids = 0, va_seids = 0, va_seslot = 0, va_out = 0;
-                            amdoss_gpu_buffer *bo_sew=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_seids=nullptr,*bo_seslot=nullptr,*bo_out=nullptr;
+                            kiln_gpu_buffer *bo_sew=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_seids=nullptr,*bo_seslot=nullptr,*bo_out=nullptr;
                             if (resolve_tensor_va(se_w, va_sew, bo_sew) &&
                                 resolve_tensor_va(x_t, va_x, bo_x) &&
                                 resolve_tensor_va(ids_t, va_ids, bo_ids) &&
                                 resolve_tensor_va(se_slot->src[1], va_seids, bo_seids) &&
                                 resolve_tensor_va(se_slot, va_seslot, bo_seslot) &&
                                 resolve_tensor_va(out_add, va_out, bo_out)) {
-                                amdoss_va_range dsts[2], srcs[12];
+                                kiln_va_range dsts[2], srcs[12];
                                 int nd = 0, ns = 0;
                                 if (resolve_tensor_va_range(out_add, dsts[nd])) ++nd;
                                 if (resolve_tensor_va_range(se_slot, dsts[nd])) ++nd;
@@ -11017,7 +11017,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 const struct ggml_tensor * sr_ids = se_slot->src[0];
                                 const uint32_t sr_n_used = static_cast<uint32_t>(sr_ids->ne[0]);
                                 const uint32_t sr_n_tok  = static_cast<uint32_t>(sr_ids->ne[1]);
-                                ggml_amdoss::ka_super_expert_route_t srk = {};
+                                ggml_kiln::ka_super_expert_route_t srk = {};
                                 srk.ids_va   = va_ids;
                                 srk.se_va    = va_seids;
                                 srk.dst_va   = va_seslot;
@@ -11028,7 +11028,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 srk.dst_nb_s = static_cast<uint32_t>(se_slot->nb[0]);
                                 srk.dst_nb_t = static_cast<uint32_t>(se_slot->nb[1]);
                                 srk.mode     = 0u;
-                                amdoss_gpu_buffer * srbufs[3] = { bo_ids, bo_seids, bo_seslot };
+                                kiln_gpu_buffer * srbufs[3] = { bo_ids, bo_seids, bo_seslot };
                                 int rc = launch_async_locked(state, state->kernels.super_expert_route,
                                                              64u, div_ceil_u32(sr_n_used, 64u), sr_n_tok,
                                                              &srk, srbufs, 3u, 0);
@@ -11045,7 +11045,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 if (se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_Q6_K) se_K /= 256u;
                                 else if (se_w->type == GGML_TYPE_PQ4_1) se_K /= 128u;
                                 else if (se_w->type == GGML_TYPE_Q8_0) se_K /= 32u;
-                                ggml_amdoss::ka_mul_mat_id_t mka = {};
+                                ggml_kiln::ka_mul_mat_id_t mka = {};
                                 mka.src0_va  = va_sew;
                                 mka.src1_va  = va_x;
                                 mka.ids_va   = va_seslot;
@@ -11062,12 +11062,12 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 mka.ids_nb1  = static_cast<uint32_t>(se_slot->nb[1]);
                                 mka.dst_nb1  = static_cast<uint32_t>(out_add->nb[1]);
                                 mka.dst_nb2  = static_cast<uint32_t>(out_add->nb[2]);
-                                amdoss_gpu_buffer * mbufs[5] = { bo_sew, bo_x, bo_seslot, bo_out, nullptr };
-                                static const bool disable_wmma_id = (std::getenv("GGML_AMDOSS_DISABLE_WMMA") != nullptr);
+                                kiln_gpu_buffer * mbufs[5] = { bo_sew, bo_x, bo_seslot, bo_out, nullptr };
+                                static const bool disable_wmma_id = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
                                 if (se_is_16b) {
                                     if (!disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u) {
                                         uint64_t tva = 0;
-                                        amdoss_gpu_buffer * tbo = nullptr;
+                                        kiln_gpu_buffer * tbo = nullptr;
                                         uint32_t max_tasks = 0;
                                         state->cur_barrier = 1;
                                         if (ensure_moe_plan_locked(state, va_seslot, bo_seslot, mka.ids_nb0, mka.ids_nb1,
@@ -11098,7 +11098,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     if (!disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u &&
                                         (se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_PQ4_1 || se_w->type == GGML_TYPE_Q8_0)) {
                                         uint64_t tva = 0;
-                                        amdoss_gpu_buffer * tbo = nullptr;
+                                        kiln_gpu_buffer * tbo = nullptr;
                                         uint32_t max_tasks = 0;
                                         state->cur_barrier = 1;
                                         if (ensure_moe_plan_locked(state, va_seslot, bo_seslot, mka.ids_nb0, mka.ids_nb1,
@@ -11107,7 +11107,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                             mka.K      = static_cast<uint32_t>(se_w->ne[0]);
                                             mbufs[4]   = tbo;
                                             if (se_w->type == GGML_TYPE_PQ4_1) {
-                                                uint64_t fw_va = 0; amdoss_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
+                                                uint64_t fw_va = 0; kiln_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
                                                 if (ensure_fwht_f32_locked(state, va_x, bo_x, static_cast<uint32_t>(se_w->ne[0]),
                                                                            static_cast<uint32_t>(x_t->ne[1]) * n_tok, mka.nb11, fw_va, fw_bo, fw_st)) {
                                                     mka.src1_va = fw_va; mbufs[1] = fw_bo; mka.nb11 = fw_st; mka.nb12 = fw_st * static_cast<uint32_t>(x_t->ne[1]);
@@ -11123,7 +11123,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     }
                                     if (!dispatched_q_wmma) {
                                         if (se_w->type == GGML_TYPE_PQ4_1) {
-                                            uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                                            uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                                             if (!ensure_q8_pq_locked(state, va_x, bo_x, static_cast<uint32_t>(se_w->ne[0]), static_cast<uint32_t>(x_t->ne[1]) * n_tok, mka.nb11, q8_va, q8_bo, q8_st)) {
                                                 ensure_idle_locked(state); return GGML_STATUS_FAILED;
                                             }
@@ -11141,7 +11141,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
 
                                 if (profile_ops) {
-                                    (void) amdoss_gpu_flush(state->gpu);
+                                    (void) kiln_gpu_flush(state->gpu);
                                     ensure_idle_locked(state);
                                     state->prof_op_ns[node->op] += static_cast<uint64_t>(
                                         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -11163,8 +11163,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                 }
             }
 
-            // Pattern 19E (opt-in via GGML_AMDOSS_MOE_GLU_FUSE=1; separate concurrent up+gate r2 is faster on GFX1151):
-            static const bool enable_p19e_m5 = (std::getenv("GGML_AMDOSS_MOE_GLU_FUSE") != nullptr);
+            // Pattern 19E (opt-in via GGML_KILN_MOE_GLU_FUSE=1; separate concurrent up+gate r2 is faster on GFX1151):
+            static const bool enable_p19e_m5 = (std::getenv("GGML_KILN_MOE_GLU_FUSE") != nullptr);
             const bool p19e_bs1_ok = (node->ne[2] == 1 && use_q4_dot4_enabled() && (node->src[0] && (node->src[0]->ne[0] % 1024) == 0) && (node->ne[0] % 32) == 0);
             if ((p19e_bs1_ok || (enable_p19e_m5 && node->ne[2] >= 2 && node->ne[2] <= 5)) &&
                 node->op == GGML_OP_MUL_MAT_ID && i + 22 < cgraph->n_nodes &&
@@ -11336,8 +11336,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             const p19_match_t & mu = g_first ? mb : ma;
                             uint64_t va_wg = 0, va_wu = 0, va_x = 0, va_ids = 0, va_out = 0;
                             uint64_t va_gb = 0, va_ub = 0, va_seids = 0, va_segw = 0, va_seuw = 0;
-                            amdoss_gpu_buffer *bo_wg=nullptr,*bo_wu=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_out=nullptr;
-                            amdoss_gpu_buffer *bo_gb=nullptr,*bo_ub=nullptr,*bo_seids=nullptr,*bo_segw=nullptr,*bo_seuw=nullptr;
+                            kiln_gpu_buffer *bo_wg=nullptr,*bo_wu=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_out=nullptr;
+                            kiln_gpu_buffer *bo_gb=nullptr,*bo_ub=nullptr,*bo_seids=nullptr,*bo_segw=nullptr,*bo_seuw=nullptr;
                             if (resolve_tensor_va(mg.w_q4k, va_wg, bo_wg) &&
                                 resolve_tensor_va(mu.w_q4k, va_wu, bo_wu) &&
                                 resolve_tensor_va(mg.x_t, va_x, bo_x) &&
@@ -11348,7 +11348,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 resolve_tensor_va(mg.se_ids, va_seids, bo_seids) &&
                                 resolve_tensor_va(mg.se_w, va_segw, bo_segw) &&
                                 resolve_tensor_va(mu.se_w, va_seuw, bo_seuw)) {
-                                amdoss_va_range dsts[1], srcs[9];
+                                kiln_va_range dsts[1], srcs[9];
                                 int nd = 0, ns = 0;
                                 if (resolve_tensor_va_range(glu_node, dsts[nd])) ++nd;
                                 if (resolve_tensor_va_range(mg.w_q4k, srcs[ns])) ++ns;
@@ -11375,8 +11375,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
 
                                 if (n_tok == 1u && use_q4_dot4_enabled() && (N % 32u) == 0u &&
                                     (mg.w_q4k->ne[0] % 1024) == 0 && mg.se_w->type == mu.se_w->type) {
-                                    uint64_t q8_x_va = 0; amdoss_gpu_buffer * q8_x_bo = nullptr; uint32_t q8_x_st = 0;
-                                    uint64_t q8_o_va = 0; amdoss_gpu_buffer * q8_o_bo = nullptr; uint32_t q8_o_st = 0;
+                                    uint64_t q8_x_va = 0; kiln_gpu_buffer * q8_x_bo = nullptr; uint32_t q8_x_st = 0;
+                                    uint64_t q8_o_va = 0; kiln_gpu_buffer * q8_o_bo = nullptr; uint32_t q8_o_st = 0;
                                     int q8_o_slot = -1;
                                     const bool p19e_is_pq4 = (mg.w_q4k->type == GGML_TYPE_PQ4_1);
                                     if ((p19e_is_pq4
@@ -11391,7 +11391,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         alloc_q8_1_slot_locked(state, va_out, N, n_used,
                                                                static_cast<uint32_t>(glu_node->nb[1]),
                                                                q8_o_va, q8_o_bo, q8_o_st, q8_o_slot)) {
-                                        ggml_amdoss::ka_mul_mat_id_glu_q4k_bias_se_t gka = {};
+                                        ggml_kiln::ka_mul_mat_id_glu_q4k_bias_se_t gka = {};
                                         gka.gate_va    = va_wg;
                                         gka.up_va      = va_wu;
                                         gka.src1_va    = q8_x_va;
@@ -11420,7 +11420,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         gka.se_nb2     = static_cast<uint32_t>(mg.se_w->nb[2]);
                                         gka.pad0       = static_cast<uint32_t>(q8_o_va & 0xffffffffULL);
                                         gka.pad1       = static_cast<uint32_t>(q8_o_va >> 32);
-                                        amdoss_gpu_buffer * gbufs[11] = { bo_wg, bo_wu, q8_x_bo, bo_ids, bo_out, bo_gb, bo_ub, bo_seids, bo_segw, bo_seuw, q8_o_bo };
+                                        kiln_gpu_buffer * gbufs[11] = { bo_wg, bo_wu, q8_x_bo, bo_ids, bo_out, bo_gb, bo_ub, bo_seids, bo_segw, bo_seuw, q8_o_bo };
                                         const int glu_se_kidx = p19e_is_pq4
                                             ? state->kernels.mul_mat_id_glu_w32_pq4_1_q8_bias_se_r2
                                             : state->kernels.mul_mat_id_glu_w32_q4_K_q8_bias_se_r2;
@@ -11429,7 +11429,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                                      &gka, gbufs, 10u, 4, 1u);
                                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                         if (profile_ops) {
-                                            (void) amdoss_gpu_flush(state->gpu);
+                                            (void) kiln_gpu_flush(state->gpu);
                                             ensure_idle_locked(state);
                                             state->prof_op_ns[GGML_OP_MUL_MAT_ID] += static_cast<uint64_t>(
                                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -11450,7 +11450,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     }
                                 }
                                 uint64_t tva = 0;
-                                amdoss_gpu_buffer * tbo = nullptr;
+                                kiln_gpu_buffer * tbo = nullptr;
                                 uint32_t max_tasks = 0;
                                 const uint64_t launches_before_plan = state->prof_launches;
                                 if (ensure_moe_plan_locked(state, va_ids, bo_ids,
@@ -11461,7 +11461,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     if (state->prof_launches != launches_before_plan) {
                                         state->cur_barrier = 1;
                                     }
-                                    ggml_amdoss::ka_mul_mat_id_glu_q4k_bias_se_t gka = {};
+                                    ggml_kiln::ka_mul_mat_id_glu_q4k_bias_se_t gka = {};
                                     gka.gate_va    = va_wg;
                                     gka.up_va      = va_wu;
                                     gka.src1_va    = va_x;
@@ -11486,13 +11486,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     gka.n_se_flags = (n_se & 0xffffu) | (mg.lb_bias->type == GGML_TYPE_F16 ? 0x10000u : 0u);
                                     gka.se_nb1     = static_cast<uint32_t>(mg.se_w->nb[1]);
                                     gka.se_nb2     = static_cast<uint32_t>(mg.se_w->nb[2]);
-                                    amdoss_gpu_buffer * gbufs[10] = { bo_wg, bo_wu, bo_x, tbo, bo_out, bo_gb, bo_ub, bo_seids, bo_segw, bo_seuw };
+                                    kiln_gpu_buffer * gbufs[10] = { bo_wg, bo_wu, bo_x, tbo, bo_out, bo_gb, bo_ub, bo_seids, bo_segw, bo_seuw };
                                     int rc = launch_async_locked(state, state->kernels.mul_mat_id_glu_t8_q4_K_bias_se_m5,
                                                                  128u, div_ceil_u32(N, 4u), max_tasks,
                                                                  &gka, gbufs, 10u, 4, 1u);
                                     if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                     if (profile_ops) {
-                                        (void) amdoss_gpu_flush(state->gpu);
+                                        (void) kiln_gpu_flush(state->gpu);
                                         ensure_idle_locked(state);
                                         state->prof_op_ns[GGML_OP_MUL_MAT_ID] += static_cast<uint64_t>(
                                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -11627,8 +11627,8 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     if (ok) {
                         const bool direct_se = ((se_w->type == GGML_TYPE_Q8_0 || ((se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_PQ4_1) && out_add->ne[2] == 1 && use_q4_dot4_enabled())) && se_slot->src[1]->ne[0] == se_w->ne[2]);
                         uint64_t va_w = 0, va_x = 0, va_ids = 0, va_bias = 0, va_sew = 0, va_seids = 0, va_seslot = 0, va_out = 0;
-                        amdoss_gpu_buffer *bo_w=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_bias=nullptr;
-                        amdoss_gpu_buffer *bo_sew=nullptr,*bo_seids=nullptr,*bo_seslot=nullptr,*bo_out=nullptr;
+                        kiln_gpu_buffer *bo_w=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_bias=nullptr;
+                        kiln_gpu_buffer *bo_sew=nullptr,*bo_seids=nullptr,*bo_seslot=nullptr,*bo_out=nullptr;
                         if (resolve_tensor_va(w_q4k, va_w, bo_w) &&
                             resolve_tensor_va(x_t, va_x, bo_x) &&
                             resolve_tensor_va(ids_t, va_ids, bo_ids) &&
@@ -11637,7 +11637,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             resolve_tensor_va(se_slot->src[1], va_seids, bo_seids) &&
                             (direct_se || resolve_tensor_va(se_slot, va_seslot, bo_seslot)) &&
                             resolve_tensor_va(out_add, va_out, bo_out)) {
-                            amdoss_va_range dsts[2], srcs[6];
+                            kiln_va_range dsts[2], srcs[6];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(out_add, dsts[nd])) ++nd;
                             if (!direct_se && resolve_tensor_va_range(se_slot, dsts[nd])) ++nd;
@@ -11662,7 +11662,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
 
                             if (!direct_se) {
                                 // 1) SUPER_EXPERT_ROUTE(mode=0) computes se_slot[slot, tok]
-                                ggml_amdoss::ka_super_expert_route_t srk = {};
+                                ggml_kiln::ka_super_expert_route_t srk = {};
                                 srk.ids_va   = va_ids;
                                 srk.se_va    = va_seids;
                                 srk.dst_va   = va_seslot;
@@ -11673,7 +11673,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 srk.dst_nb_s = static_cast<uint32_t>(se_slot->nb[0]);
                                 srk.dst_nb_t = static_cast<uint32_t>(se_slot->nb[1]);
                                 srk.mode     = 0u;
-                                amdoss_gpu_buffer * srbufs[3] = { bo_ids, bo_seids, bo_seslot };
+                                kiln_gpu_buffer * srbufs[3] = { bo_ids, bo_seids, bo_seslot };
                                 rc = launch_async_locked(state, state->kernels.super_expert_route,
                                                          64u, div_ceil_u32(srk.n_used, 64u), static_cast<uint32_t>(ids_t->ne[1]),
                                                          &srk, srbufs, 3u, 1);
@@ -11681,7 +11681,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             }
 
                             // 2) Fused Q4_K + lb.bias (skips ALL SE slots -> zero wasted Q4_K DRAM reads!)
-                            ggml_amdoss::ka_mul_mat_id_q4k_bias_se_t qka = {};
+                            ggml_kiln::ka_mul_mat_id_q4k_bias_se_t qka = {};
                             qka.src0_va    = va_w;
                             qka.src1_va    = va_x;
                             qka.ids_va     = va_ids;
@@ -11707,7 +11707,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             qka.se_w_va    = direct_se ? va_sew : 0;
                             qka.se_nb1     = direct_se ? static_cast<uint32_t>(se_w->nb[1]) : 0u;
                             qka.se_nb2     = direct_se ? static_cast<uint32_t>(se_w->nb[2]) : 0u;
-                            amdoss_gpu_buffer * qbufs[7] = { bo_w, bo_x, bo_ids, bo_out, bo_bias, direct_se ? bo_seids : bo_seslot, direct_se ? bo_sew : nullptr };
+                            kiln_gpu_buffer * qbufs[7] = { bo_w, bo_x, bo_ids, bo_out, bo_bias, direct_se ? bo_seids : bo_seslot, direct_se ? bo_sew : nullptr };
                             const bool use_t8 = direct_se && n_tok >= 2u && n_tok <= 8u &&
                                                 n_used <= 256u && w_q4k->ne[2] <= 1024 &&
                                                 (static_cast<uint64_t>(x_t->ne[1]) * x_t->nb[1] + static_cast<uint64_t>(n_tok) * x_t->nb[2] + static_cast<uint64_t>(w_q4k->ne[0]) * 4ULL) <= 0x7fffffffULL &&
@@ -11715,7 +11715,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             bool ran_t8 = false;
                             if (use_t8) {
                                 uint64_t tva = 0;
-                                amdoss_gpu_buffer * tbo = nullptr;
+                                kiln_gpu_buffer * tbo = nullptr;
                                 uint32_t max_tasks = 0;
                                 const uint64_t launches_before_plan = state->prof_launches;
                                 if (ensure_moe_plan_locked(state, va_ids, bo_ids,
@@ -11727,7 +11727,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     }
                                     qka.ids_va = tva;
                                     qbufs[2]   = tbo;
-                                    static const char * moe_r4_env = std::getenv("GGML_AMDOSS_MOE_R4");
+                                    static const char * moe_r4_env = std::getenv("GGML_KILN_MOE_R4");
                                     const bool use_t8_r4 = (n_tok <= 4u) &&
                                                            (!moe_r4_env ||
                                                             (std::strcmp(moe_r4_env, "0") != 0 &&
@@ -11756,7 +11756,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     } else {
                                         const uint32_t nx_rows = static_cast<uint32_t>(x_t->ne[1]);
                                         const uint32_t x_K     = static_cast<uint32_t>(x_t->ne[0]);
-                                        uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                                        uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                                         if (ensure_q8_1_locked(state, va_x, bo_x, x_K, nx_rows,
                                                                static_cast<uint32_t>(x_t->nb[1]), q8_va, q8_bo, q8_st)) {
                                             qka.src1_va = q8_va;
@@ -11787,7 +11787,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 if (se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_Q6_K) se_K /= 256u;
                                 else if (se_w->type == GGML_TYPE_PQ4_1) se_K /= 128u;
                                 else if (se_w->type == GGML_TYPE_Q8_0) se_K /= 32u;
-                                ggml_amdoss::ka_mul_mat_id_t mka = {};
+                                ggml_kiln::ka_mul_mat_id_t mka = {};
                                 mka.src0_va  = va_sew;
                                 mka.src1_va  = va_x;
                                 mka.ids_va   = va_seslot;
@@ -11804,7 +11804,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 mka.ids_nb1  = static_cast<uint32_t>(se_slot->nb[1]);
                                 mka.dst_nb1  = static_cast<uint32_t>(out_add->nb[1]);
                                 mka.dst_nb2  = static_cast<uint32_t>(out_add->nb[2]);
-                                amdoss_gpu_buffer * mbufs[4] = { bo_sew, bo_x, bo_seslot, bo_out };
+                                kiln_gpu_buffer * mbufs[4] = { bo_sew, bo_x, bo_seslot, bo_out };
                                 if (se_is_16b) {
                                     const int dk = (se_w->type == GGML_TYPE_BF16)
                                                  ? state->kernels.mul_mat_id_w32_r4_bf16
@@ -11822,7 +11822,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
 
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_MUL_MAT_ID] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -11942,7 +11942,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             out_add->data != x_t->data && out_add->data != ids_t->data && out_add->data != se_slot->data;
                         if (ok) {
                             uint64_t va_a = 0, va_b = 0, va_sew = 0, va_x = 0, va_ids = 0, va_seids = 0, va_seslot = 0, va_out = 0;
-                            amdoss_gpu_buffer *bo_a=nullptr,*bo_b=nullptr,*bo_sew=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_seids=nullptr,*bo_seslot=nullptr,*bo_out=nullptr;
+                            kiln_gpu_buffer *bo_a=nullptr,*bo_b=nullptr,*bo_sew=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_seids=nullptr,*bo_seslot=nullptr,*bo_out=nullptr;
                             if (resolve_tensor_va(y_a, va_a, bo_a) &&
                                 resolve_tensor_va(lb_bias, va_b, bo_b) &&
                                 resolve_tensor_va(se_w, va_sew, bo_sew) &&
@@ -11951,7 +11951,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 resolve_tensor_va(se_slot->src[1], va_seids, bo_seids) &&
                                 resolve_tensor_va(se_slot, va_seslot, bo_seslot) &&
                                 resolve_tensor_va(out_add, va_out, bo_out)) {
-                                amdoss_va_range dsts[2], srcs[6];
+                                kiln_va_range dsts[2], srcs[6];
                                 int nd = 0, ns = 0;
                                 if (resolve_tensor_va_range(out_add, dsts[nd])) ++nd;
                                 if (resolve_tensor_va_range(se_slot, dsts[nd])) ++nd;
@@ -11973,7 +11973,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 const uint32_t n_tok  = static_cast<uint32_t>(out_add->ne[2]);
 
                                 // 1) Vectorized add_id_f32: out_add = y_a + lb_bias[ids] directly (zero get_rows!)
-                                ggml_amdoss::ka_add_id_t aid = {};
+                                ggml_kiln::ka_add_id_t aid = {};
                                 aid.src0_va = va_a;
                                 aid.src1_va = va_b;
                                 aid.ids_va  = va_ids;
@@ -11986,14 +11986,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 aid.ids_nb1 = static_cast<uint32_t>(ids_t->nb[1]);
                                 aid.dst_nb1 = static_cast<uint32_t>(out_add->nb[1]);
                                 aid.dst_nb2 = static_cast<uint32_t>(out_add->nb[2]);
-                                amdoss_gpu_buffer * abufs[4] = { bo_a, bo_b, bo_ids, bo_out };
+                                kiln_gpu_buffer * abufs[4] = { bo_a, bo_b, bo_ids, bo_out };
                                 int rc = launch_async_locked(state, state->kernels.add_id_f32,
                                                              64u, div_ceil_u32(N, 256u), n_used,
                                                              &aid, abufs, 4u, 1, n_tok);
                                 if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
 
                                 // 2) SUPER_EXPERT_ROUTE(mode=0) computes se_slot concurrently!
-                                ggml_amdoss::ka_super_expert_route_t srk = {};
+                                ggml_kiln::ka_super_expert_route_t srk = {};
                                 srk.ids_va   = va_ids;
                                 srk.se_va    = va_seids;
                                 srk.dst_va   = va_seslot;
@@ -12004,7 +12004,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 srk.dst_nb_s = static_cast<uint32_t>(se_slot->nb[0]);
                                 srk.dst_nb_t = static_cast<uint32_t>(se_slot->nb[1]);
                                 srk.mode     = 0u;
-                                amdoss_gpu_buffer * srbufs[3] = { bo_ids, bo_seids, bo_seslot };
+                                kiln_gpu_buffer * srbufs[3] = { bo_ids, bo_seids, bo_seslot };
                                 rc = launch_async_locked(state, state->kernels.super_expert_route,
                                                          64u, div_ceil_u32(srk.n_used, 64u), static_cast<uint32_t>(ids_t->ne[1]),
                                                          &srk, srbufs, 3u, 0);
@@ -12018,7 +12018,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 if (se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_Q6_K) se_K /= 256u;
                                 else if (se_w->type == GGML_TYPE_PQ4_1) se_K /= 128u;
                                 else if (se_w->type == GGML_TYPE_Q8_0) se_K /= 32u;
-                                ggml_amdoss::ka_mul_mat_id_t mka = {};
+                                ggml_kiln::ka_mul_mat_id_t mka = {};
                                 mka.src0_va  = va_sew;
                                 mka.src1_va  = va_x;
                                 mka.ids_va   = va_seslot;
@@ -12035,13 +12035,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 mka.ids_nb1  = static_cast<uint32_t>(se_slot->nb[1]);
                                 mka.dst_nb1  = static_cast<uint32_t>(out_add->nb[1]);
                                 mka.dst_nb2  = static_cast<uint32_t>(out_add->nb[2]);
-                                amdoss_gpu_buffer * mbufs[5] = { bo_sew, bo_x, bo_seslot, bo_out, nullptr };
-                                static const bool disable_wmma_id = (std::getenv("GGML_AMDOSS_DISABLE_WMMA") != nullptr);
+                                kiln_gpu_buffer * mbufs[5] = { bo_sew, bo_x, bo_seslot, bo_out, nullptr };
+                                static const bool disable_wmma_id = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
                                 bool dispatched_wmma = false;
                                 if (!disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u &&
                                     (se_is_16b || se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_PQ4_1 || se_w->type == GGML_TYPE_Q8_0)) {
                                     uint64_t tva = 0;
-                                    amdoss_gpu_buffer * tbo = nullptr;
+                                    kiln_gpu_buffer * tbo = nullptr;
                                     uint32_t max_tasks = 0;
                                     state->cur_barrier = 1;
                                     if (ensure_moe_plan_locked(state, va_seslot, bo_seslot, mka.ids_nb0, mka.ids_nb1,
@@ -12050,7 +12050,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                         if (!se_is_16b) mka.K = static_cast<uint32_t>(se_w->ne[0]);
                                         mbufs[4]   = tbo;
                                         if (se_w->type == GGML_TYPE_PQ4_1) {
-                                            uint64_t fw_va = 0; amdoss_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
+                                            uint64_t fw_va = 0; kiln_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
                                             if (ensure_fwht_f32_locked(state, va_x, bo_x, static_cast<uint32_t>(se_w->ne[0]),
                                                                        static_cast<uint32_t>(x_t->ne[1]) * n_tok, mka.nb11, fw_va, fw_bo, fw_st)) {
                                                 mka.src1_va = fw_va; mbufs[1] = fw_bo; mka.nb11 = fw_st; mka.nb12 = fw_st * static_cast<uint32_t>(x_t->ne[1]);
@@ -12075,7 +12075,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                                  &mka, mbufs, 4u, 2, n_tok);
                                     } else {
                                         if (se_w->type == GGML_TYPE_PQ4_1) {
-                                            uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                                            uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                                             if (!ensure_q8_pq_locked(state, va_x, bo_x, static_cast<uint32_t>(se_w->ne[0]), static_cast<uint32_t>(x_t->ne[1]) * n_tok, mka.nb11, q8_va, q8_bo, q8_st)) {
                                                 ensure_idle_locked(state); return GGML_STATUS_FAILED;
                                             }
@@ -12092,7 +12092,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                 }
                                 if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                 if (profile_ops) {
-                                    (void) amdoss_gpu_flush(state->gpu);
+                                    (void) kiln_gpu_flush(state->gpu);
                                     ensure_idle_locked(state);
                                     state->prof_op_ns[GGML_OP_SUPER_EXPERT_ROUTE] += static_cast<uint64_t>(
                                         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -12175,7 +12175,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         out_add->data != x_t->data && out_add->data != ids_t->data && out_add->data != se_slot->data;
                     if (ok) {
                         uint64_t va_a = 0, va_b = 0, va_sew = 0, va_x = 0, va_ids = 0, va_seids = 0, va_seslot = 0, va_out = 0;
-                        amdoss_gpu_buffer *bo_a=nullptr,*bo_b=nullptr,*bo_sew=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_seids=nullptr,*bo_seslot=nullptr,*bo_out=nullptr;
+                        kiln_gpu_buffer *bo_a=nullptr,*bo_b=nullptr,*bo_sew=nullptr,*bo_x=nullptr,*bo_ids=nullptr,*bo_seids=nullptr,*bo_seslot=nullptr,*bo_out=nullptr;
                         if (resolve_tensor_va(add_a, va_a, bo_a) &&
                             resolve_tensor_va(add_b, va_b, bo_b) &&
                             resolve_tensor_va(se_w, va_sew, bo_sew) &&
@@ -12184,7 +12184,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             resolve_tensor_va(se_slot->src[1], va_seids, bo_seids) &&
                             resolve_tensor_va(se_slot, va_seslot, bo_seslot) &&
                             resolve_tensor_va(out_add, va_out, bo_out)) {
-                            amdoss_va_range dsts[2], srcs[8];
+                            kiln_va_range dsts[2], srcs[8];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(out_add, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(se_slot, dsts[nd])) ++nd;
@@ -12206,7 +12206,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             const uint32_t n_tok  = static_cast<uint32_t>(out_add->ne[2]);
 
                             // 1) ADD(add_a, add_b) writes directly into out_add!
-                            ggml_amdoss::ka_bin_2d_t aka = {};
+                            ggml_kiln::ka_bin_2d_t aka = {};
                             aka.src0_va = va_a;
                             aka.src1_va = va_b;
                             aka.dst_va  = va_out;
@@ -12221,14 +12221,14 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             aka.nb02    = static_cast<uint32_t>(add_a->nb[2]);
                             aka.nb12    = (add_b->ne[2] == 1) ? 0u : static_cast<uint32_t>(add_b->nb[2]);
                             aka.nb2     = static_cast<uint32_t>(out_add->nb[2]);
-                            amdoss_gpu_buffer * abufs[3] = { bo_a, bo_b, bo_out };
+                            kiln_gpu_buffer * abufs[3] = { bo_a, bo_b, bo_out };
                             int rc = launch_async_locked(state, state->kernels.bin_2d_f32,
                                                          64u, div_ceil_u32(N, 64u), n_used,
                                                          &aka, abufs, 3u, 1, n_tok);
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
 
                             // 2) SUPER_EXPERT_ROUTE(mode=0) computes se_slot concurrently!
-                            ggml_amdoss::ka_super_expert_route_t srk = {};
+                            ggml_kiln::ka_super_expert_route_t srk = {};
                             srk.ids_va   = va_ids;
                             srk.se_va    = va_seids;
                             srk.dst_va   = va_seslot;
@@ -12239,7 +12239,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             srk.dst_nb_s = static_cast<uint32_t>(se_slot->nb[0]);
                             srk.dst_nb_t = static_cast<uint32_t>(se_slot->nb[1]);
                             srk.mode     = 0u;
-                            amdoss_gpu_buffer * srbufs[3] = { bo_ids, bo_seids, bo_seslot };
+                            kiln_gpu_buffer * srbufs[3] = { bo_ids, bo_seids, bo_seslot };
                             rc = launch_async_locked(state, state->kernels.super_expert_route,
                                                      64u, div_ceil_u32(srk.n_used, 64u), static_cast<uint32_t>(ids_t->ne[1]),
                                                      &srk, srbufs, 3u, 0);
@@ -12253,7 +12253,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             if (se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_Q6_K) se_K /= 256u;
                                 else if (se_w->type == GGML_TYPE_PQ4_1) se_K /= 128u;
                             else if (se_w->type == GGML_TYPE_Q8_0) se_K /= 32u;
-                            ggml_amdoss::ka_mul_mat_id_t mka = {};
+                            ggml_kiln::ka_mul_mat_id_t mka = {};
                             mka.src0_va  = va_sew;
                             mka.src1_va  = va_x;
                             mka.ids_va   = va_seslot;
@@ -12270,13 +12270,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             mka.ids_nb1  = static_cast<uint32_t>(se_slot->nb[1]);
                             mka.dst_nb1  = static_cast<uint32_t>(out_add->nb[1]);
                             mka.dst_nb2  = static_cast<uint32_t>(out_add->nb[2]);
-                            amdoss_gpu_buffer * mbufs[5] = { bo_sew, bo_x, bo_seslot, bo_out, nullptr };
-                            static const bool disable_wmma_id = (std::getenv("GGML_AMDOSS_DISABLE_WMMA") != nullptr);
+                            kiln_gpu_buffer * mbufs[5] = { bo_sew, bo_x, bo_seslot, bo_out, nullptr };
+                            static const bool disable_wmma_id = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
                             bool dispatched_wmma = false;
                             if (!disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u &&
                                 (se_is_16b || se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_PQ4_1 || se_w->type == GGML_TYPE_Q8_0)) {
                                 uint64_t tva = 0;
-                                amdoss_gpu_buffer * tbo = nullptr;
+                                kiln_gpu_buffer * tbo = nullptr;
                                 uint32_t max_tasks = 0;
                                 state->cur_barrier = 1;
                                 if (ensure_moe_plan_locked(state, va_seslot, bo_seslot, mka.ids_nb0, mka.ids_nb1,
@@ -12285,7 +12285,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     if (!se_is_16b) mka.K = static_cast<uint32_t>(se_w->ne[0]);
                                     mbufs[4]   = tbo;
                                     if (se_w->type == GGML_TYPE_PQ4_1) {
-                                        uint64_t fw_va = 0; amdoss_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
+                                        uint64_t fw_va = 0; kiln_gpu_buffer * fw_bo = nullptr; uint32_t fw_st = 0;
                                         if (ensure_fwht_f32_locked(state, va_x, bo_x, static_cast<uint32_t>(se_w->ne[0]),
                                                                    static_cast<uint32_t>(x_t->ne[1]) * n_tok, mka.nb11, fw_va, fw_bo, fw_st)) {
                                             mka.src1_va = fw_va; mbufs[1] = fw_bo; mka.nb11 = fw_st; mka.nb12 = fw_st * static_cast<uint32_t>(x_t->ne[1]);
@@ -12310,7 +12310,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                                              &mka, mbufs, 4u, 2, n_tok);
                                 } else {
                                     if (se_w->type == GGML_TYPE_PQ4_1) {
-                                        uint64_t q8_va = 0; amdoss_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
+                                        uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
                                         if (!ensure_q8_pq_locked(state, va_x, bo_x, static_cast<uint32_t>(se_w->ne[0]), static_cast<uint32_t>(x_t->ne[1]) * n_tok, mka.nb11, q8_va, q8_bo, q8_st)) {
                                             ensure_idle_locked(state); return GGML_STATUS_FAILED;
                                         }
@@ -12328,7 +12328,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
 
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_SUPER_EXPERT_ROUTE] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -12368,9 +12368,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                                     add_n->type == GGML_TYPE_F32 &&
                                     ggml_is_contiguous(add_n);
                 if (add_ok && x_ok) {
-                    amdoss_va_range dst_r = { 0u, 0u };
+                    kiln_va_range dst_r = { 0u, 0u };
                     const bool have_d = resolve_tensor_va_range(add_n, dst_r);
-                    amdoss_va_range srcs[10];
+                    kiln_va_range srcs[10];
                     int ns = 0;
                     for (int s = 0; s < GGML_MAX_SRC; ++s) {
                         if (node->src[s] && resolve_tensor_va_range(node->src[s], srcs[ns])) ++ns;
@@ -12387,7 +12387,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     enum ggml_status st = dispatch_bitcos_locked(state, node, csr_n, add_n);
                     if (st != GGML_STATUS_SUCCESS) { ensure_idle_locked(state); return st; }
                     if (profile_ops) {
-                        (void) amdoss_gpu_flush(state->gpu);
+                        (void) kiln_gpu_flush(state->gpu);
                         ensure_idle_locked(state);
                         state->prof_op_ns[node->op] += static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -12428,9 +12428,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     ggml_are_same_shape(n_div, x) && cmin > 0.0f &&
                     fits_u32(ggml_nrows(x)) && fits_u32(x->ne[0]) && fits_u32_size(x->nb[1])) {
                     uint64_t vax = 0, vad = 0;
-                    amdoss_gpu_buffer * box = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * box = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(x, vax, box) && resolve_tensor_va(n_div, vad, bod)) {
-                        amdoss_va_range dst_r = { 0u, 0u }, src_r = { 0u, 0u };
+                        kiln_va_range dst_r = { 0u, 0u }, src_r = { 0u, 0u };
                         const bool have_d = resolve_tensor_va_range(n_div, dst_r);
                         const bool have_s = resolve_tensor_va_range(x, src_r);
                         bool need_b = force_barrier || check_hazard_ranges(state, &dst_r, have_d ? 1 : 0, &src_r, have_s ? 1 : 0);
@@ -12440,7 +12440,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         std::chrono::steady_clock::time_point t0;
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                        ggml_amdoss::ka_l2_clip_t ka = {};
+                        ggml_kiln::ka_l2_clip_t ka = {};
                         ka.src_va = vax;
                         ka.dst_va = vad;
                         ka.ne0    = static_cast<uint32_t>(x->ne[0]);
@@ -12449,13 +12449,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         ka.bias   = ggml_get_op_params_f32(n_sc, 1);
                         ka.cmin   = cmin;
                         ka.cmax   = cmax;
-                        amdoss_gpu_buffer * bufs[2] = { box, bod };
+                        kiln_gpu_buffer * bufs[2] = { box, bod };
                         int rc = launch_async_locked(state, state->kernels.l2_clip_f32,
                                                      64u, static_cast<uint32_t>(ggml_nrows(x)), 1u,
                                                      &ka, bufs, 2u, 1);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_SQR] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -12502,11 +12502,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     ggml_are_same_shape(h, msg) && ggml_are_same_shape(h, n_add) &&
                     fits_u32(ggml_nelements(n_add))) {
                     uint64_t vah = 0, vafg = 0, vamg = 0, vamsg = 0, vad = 0;
-                    amdoss_gpu_buffer * boh = nullptr, * bofg = nullptr, * bomg = nullptr, * bomsg = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * boh = nullptr, * bofg = nullptr, * bomg = nullptr, * bomsg = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(h, vah, boh) && resolve_tensor_va(fg, vafg, bofg) &&
                         resolve_tensor_va(mg, vamg, bomg) && resolve_tensor_va(msg, vamsg, bomsg) &&
                         resolve_tensor_va(n_add, vad, bod)) {
-                        amdoss_va_range dst_r = { 0u, 0u }, src_r[4];
+                        kiln_va_range dst_r = { 0u, 0u }, src_r[4];
                         const bool have_d = resolve_tensor_va_range(n_add, dst_r);
                         int ns = 0;
                         if (resolve_tensor_va_range(h, src_r[ns])) ns++;
@@ -12521,20 +12521,20 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
                         const uint32_t n = static_cast<uint32_t>(ggml_nelements(n_add));
-                        ggml_amdoss::ka_msg_gate_t ka = {};
+                        ggml_kiln::ka_msg_gate_t ka = {};
                         ka.h_va   = vah;
                         ka.fg_va  = vafg;
                         ka.mg_va  = vamg;
                         ka.msg_va = vamsg;
                         ka.dst_va = vad;
                         ka.n      = n;
-                        amdoss_gpu_buffer * bufs[5] = { boh, bofg, bomg, bomsg, bod };
+                        kiln_gpu_buffer * bufs[5] = { boh, bofg, bomg, bomsg, bod };
                         int rc = launch_async_locked(state, state->kernels.msg_gate_f32,
                                                      64u, div_ceil_u32(n, 256u), 1u,
                                                      &ka, bufs, 5u, 1);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_ADD] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -12606,13 +12606,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         out_n->data != conv_prev->data && out_n->data != dst_slice->data;
                     if (ok) {
                         uint64_t vax = 0, vaprev = 0, vaw = 0, vadst_s = 0, vadst_o = 0;
-                        amdoss_gpu_buffer *box=nullptr,*boprev=nullptr,*bow=nullptr,*bodst_s=nullptr,*bodst_o=nullptr;
+                        kiln_gpu_buffer *box=nullptr,*boprev=nullptr,*bow=nullptr,*bodst_s=nullptr,*bodst_o=nullptr;
                         if (resolve_tensor_va(x_2d, vax, box) &&
                             resolve_tensor_va(conv_prev, vaprev, boprev) &&
                             resolve_tensor_va(conv_w, vaw, bow) &&
                             resolve_tensor_va(dst_slice, vadst_s, bodst_s) &&
                             resolve_tensor_va(out_n, vadst_o, bodst_o)) {
-                            amdoss_va_range dsts[2], srcs[3];
+                            kiln_va_range dsts[2], srcs[3];
                             int nd = 0, ns = 0;
                             if (resolve_tensor_va_range(dst_slice, dsts[nd])) ++nd;
                             if (resolve_tensor_va_range(out_n, dsts[nd])) ++nd;
@@ -12626,7 +12626,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             std::chrono::steady_clock::time_point t0;
                             if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
-                            ggml_amdoss::ka_inkling_sconv_bs1_t ka = {};
+                            ggml_kiln::ka_inkling_sconv_bs1_t ka = {};
                             ka.x_va         = vax;
                             ka.prev_va      = vaprev;
                             ka.w_va         = vaw;
@@ -12636,13 +12636,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                             ka.d_conv       = static_cast<uint32_t>(conv_prev->ne[0]);
                             ka.w_nb1        = static_cast<uint32_t>(conv_w->nb[1]);
                             ka.scale        = sc;
-                            amdoss_gpu_buffer * bufs[5] = { box, boprev, bow, bodst_s, bodst_o };
+                            kiln_gpu_buffer * bufs[5] = { box, boprev, bow, bodst_s, bodst_o };
                             int rc = launch_async_locked(state, state->kernels.inkling_sconv_bs1_f32,
                                                          64u, div_ceil_u32(ka.C, 64u), 1u,
                                                          &ka, bufs, 5u, 4);
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                             if (profile_ops) {
-                                (void) amdoss_gpu_flush(state->gpu);
+                                (void) kiln_gpu_flush(state->gpu);
                                 ensure_idle_locked(state);
                                 state->prof_op_ns[GGML_OP_SSM_CONV] += static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -12677,10 +12677,10 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                     ggml_are_same_shape(a, b) && ggml_are_same_shape(a, n_sc) &&
                     fits_u32(ggml_nelements(n_sc))) {
                     uint64_t vaa = 0, vab = 0, vad = 0;
-                    amdoss_gpu_buffer * boa = nullptr, * bob = nullptr, * bod = nullptr;
+                    kiln_gpu_buffer * boa = nullptr, * bob = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(a, vaa, boa) && resolve_tensor_va(b, vab, bob) &&
                         resolve_tensor_va(n_sc, vad, bod)) {
-                        amdoss_va_range dst_r = { 0u, 0u }, src_r[2];
+                        kiln_va_range dst_r = { 0u, 0u }, src_r[2];
                         const bool have_d = resolve_tensor_va_range(n_sc, dst_r);
                         int ns = 0;
                         if (resolve_tensor_va_range(a, src_r[ns])) ns++;
@@ -12693,20 +12693,20 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                         if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
 
                         const uint32_t n = static_cast<uint32_t>(ggml_nelements(n_sc));
-                        ggml_amdoss::ka_add_scale_t ka = {};
+                        ggml_kiln::ka_add_scale_t ka = {};
                         ka.a_va   = vaa;
                         ka.b_va   = vab;
                         ka.dst_va = vad;
                         ka.n      = n;
                         ka.scale  = ggml_get_op_params_f32(n_sc, 0);
                         ka.bias   = ggml_get_op_params_f32(n_sc, 1);
-                        amdoss_gpu_buffer * bufs[3] = { boa, bob, bod };
+                        kiln_gpu_buffer * bufs[3] = { boa, bob, bod };
                         int rc = launch_async_locked(state, state->kernels.add_scale_f32,
                                                      64u, div_ceil_u32(n, 256u), 1u,
                                                      &ka, bufs, 3u, 1);
                         if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                         if (profile_ops) {
-                            (void) amdoss_gpu_flush(state->gpu);
+                            (void) kiln_gpu_flush(state->gpu);
                             ensure_idle_locked(state);
                             state->prof_op_ns[GGML_OP_ADD] += static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -12729,9 +12729,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
 
         // DAG hazard check: only emit an AQL pipeline barrier on RAW, WAW, or WAR overlap.
         bool need_barrier = force_barrier;
-        amdoss_va_range dst_rng = { 0u, 0u };
+        kiln_va_range dst_rng = { 0u, 0u };
         const bool have_dst = resolve_tensor_va_range(node, dst_rng);
-        amdoss_va_range src_rngs[GGML_MAX_SRC];
+        kiln_va_range src_rngs[GGML_MAX_SRC];
         int n_src_rngs = 0;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (node->src[s] && resolve_tensor_va_range(node->src[s], src_rngs[n_src_rngs])) {
@@ -12769,9 +12769,9 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                 int32_t op_p[3] = { 0, 0, 0 };
                 std::memcpy(op_p, node->op_params, sizeof(op_p));
                 if (op_p[2] > 0) {
-                    amdoss_va_range z_rng = {
-                        amdoss_gpu_buffer_address(state->svdq_z_bo),
-                        amdoss_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
+                    kiln_va_range z_rng = {
+                        kiln_gpu_buffer_address(state->svdq_z_bo),
+                        kiln_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
                     };
                     for (const auto & dr : state->dirty_ranges) {
                         if (ranges_overlap(z_rng, dr)) {
@@ -12800,7 +12800,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
             return st;
         }
         if (profile_ops) {
-            (void) amdoss_gpu_flush(state->gpu);
+            (void) kiln_gpu_flush(state->gpu);
             ensure_idle_locked(state);
             const auto t1 = std::chrono::steady_clock::now();
             state->prof_op_ns[node->op] += static_cast<uint64_t>(
@@ -12828,19 +12828,19 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
             std::memcpy(op_p, node->op_params, sizeof(op_p));
             if (op_p[2] > 0) {
                 record_dirty_range_locked(state, {
-                    amdoss_gpu_buffer_address(state->svdq_z_bo),
-                    amdoss_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
+                    kiln_gpu_buffer_address(state->svdq_z_bo),
+                    kiln_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
                 });
             }
         }
 
         if (sync_op && state->pending_async) {
-            int wrc = amdoss_gpu_wait_idle(state->gpu, AMDOSS_WAIT_TIMEOUT_MS);
+            int wrc = kiln_gpu_wait_idle(state->gpu, KILN_WAIT_TIMEOUT_MS);
             state->pending_async = false;
             state->dirty_ranges.clear();
             state->read_ranges.clear();
             if (wrc != 0) {
-                GGML_LOG_ERROR("AMDOSS: SYNC_OP wait_idle failed (rc=%d) after op=%s name=%s ne=[%lld,%lld,%lld,%lld]\n",
+                GGML_LOG_ERROR("KILN: SYNC_OP wait_idle failed (rc=%d) after op=%s name=%s ne=[%lld,%lld,%lld,%lld]\n",
                                wrc, ggml_op_name(node->op), node->name,
                                (long long)node->ne[0], (long long)node->ne[1],
                                (long long)node->ne[2], (long long)node->ne[3]);
@@ -12851,11 +12851,11 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
 
     if (cap_graph) {
         if (state->buf_alloc_gen == start_alloc_gen &&
-            amdoss_gpu_graph_end(state->gpu, cap_graph) == 0 &&
-            amdoss_gpu_graph_count(cap_graph) > 0) {
+            kiln_gpu_graph_end(state->gpu, cap_graph) == 0 &&
+            kiln_gpu_graph_count(cap_graph) > 0) {
             int victim = 0;
             uint64_t best_tick = UINT64_MAX;
-            for (int g = 0; g < amdoss_device_state::MAX_CAPTURED_GRAPHS; ++g) {
+            for (int g = 0; g < kiln_device_state::MAX_CAPTURED_GRAPHS; ++g) {
                 if (!state->captured_graphs[g].graph) { victim = g; break; }
                 if (state->captured_graphs[g].last_use < best_tick) {
                     best_tick = state->captured_graphs[g].last_use;
@@ -12863,7 +12863,7 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
                 }
             }
             auto & slot = state->captured_graphs[victim];
-            if (slot.graph) amdoss_gpu_graph_destroy(slot.graph);
+            if (slot.graph) kiln_gpu_graph_destroy(slot.graph);
             slot.graph    = cap_graph;
             slot.hash     = cur_hash;
             slot.hash2    = cur_hash2;
@@ -12871,13 +12871,13 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
             slot.last_use = ++state->captured_graph_tick;
             cap_graph     = nullptr;
         } else {
-            amdoss_gpu_graph_destroy(cap_graph);
+            kiln_gpu_graph_destroy(cap_graph);
             cap_graph = nullptr;
         }
     }
 
     if (state->pending_async) {
-        (void) amdoss_gpu_flush(state->gpu);
+        (void) kiln_gpu_flush(state->gpu);
     }
     if (collect_stats || profile_ops) {
         state->prof_cpu_enq_ns += static_cast<uint64_t>(
@@ -12889,20 +12889,20 @@ static enum ggml_status ggml_backend_amdoss_graph_compute(ggml_backend_t backend
     return GGML_STATUS_SUCCESS;
 }
 
-static const struct ggml_backend_i ggml_backend_amdoss_i = {
-    /* .get_name            = */ ggml_backend_amdoss_get_name,
-    /* .free                = */ ggml_backend_amdoss_free,
+static const struct ggml_backend_i ggml_backend_kiln_i = {
+    /* .get_name            = */ ggml_backend_kiln_get_name,
+    /* .free                = */ ggml_backend_kiln_free,
     /* .set_tensor_async    = */ NULL,
     /* .get_tensor_async    = */ NULL,
     /* .set_tensor_2d_async = */ NULL,
     /* .get_tensor_2d_async = */ NULL,
     /* .cpy_tensor_async    = */ NULL,
-    /* .synchronize         = */ ggml_backend_amdoss_synchronize,
+    /* .synchronize         = */ ggml_backend_kiln_synchronize,
     /* .graph_plan_create   = */ NULL,
     /* .graph_plan_free     = */ NULL,
     /* .graph_plan_update   = */ NULL,
     /* .graph_plan_compute  = */ NULL,
-    /* .graph_compute       = */ ggml_backend_amdoss_graph_compute,
+    /* .graph_compute       = */ ggml_backend_kiln_graph_compute,
     /* .event_record        = */ NULL,
     /* .event_wait          = */ NULL,
     /* .graph_optimize      = */ NULL,
@@ -12912,27 +12912,27 @@ static const struct ggml_backend_i ggml_backend_amdoss_i = {
 // Device interface
 // ============================================================================
 
-static const char * ggml_backend_amdoss_device_get_name(ggml_backend_dev_t dev) {
-    auto * state = static_cast<amdoss_device_state *>(dev->context);
+static const char * ggml_backend_kiln_device_get_name(ggml_backend_dev_t dev) {
+    auto * state = static_cast<kiln_device_state *>(dev->context);
     return state->dev_name.c_str();
 }
 
-static const char * ggml_backend_amdoss_device_get_description(ggml_backend_dev_t dev) {
-    auto * state = static_cast<amdoss_device_state *>(dev->context);
+static const char * ggml_backend_kiln_device_get_description(ggml_backend_dev_t dev) {
+    auto * state = static_cast<kiln_device_state *>(dev->context);
     return state->dev_desc.c_str();
 }
 
-static void ggml_backend_amdoss_device_get_memory(ggml_backend_dev_t dev,
+static void ggml_backend_kiln_device_get_memory(ggml_backend_dev_t dev,
                                                   size_t * free,
                                                   size_t * total) {
-    auto * state = static_cast<amdoss_device_state *>(dev->context);
+    auto * state = static_cast<kiln_device_state *>(dev->context);
     *free  = 0;
     *total = 0;
     if (!state || !state->gpu) {
         return;
     }
-    struct amdoss_gpu_memory mem = {};
-    if (amdoss_gpu_get_memory(state->gpu, &mem) == 0) {
+    struct kiln_gpu_memory mem = {};
+    if (kiln_gpu_get_memory(state->gpu, &mem) == 0) {
         if (mem.gtt_total > 0) {
             *total = static_cast<size_t>(mem.gtt_total);
             *free  = static_cast<size_t>(mem.gtt_total > mem.gtt_used ? (mem.gtt_total - mem.gtt_used) : 0u);
@@ -12943,19 +12943,19 @@ static void ggml_backend_amdoss_device_get_memory(ggml_backend_dev_t dev,
     }
 }
 
-static enum ggml_backend_dev_type ggml_backend_amdoss_device_get_type(ggml_backend_dev_t dev) {
-    auto * state = static_cast<amdoss_device_state *>(dev->context);
+static enum ggml_backend_dev_type ggml_backend_kiln_device_get_type(ggml_backend_dev_t dev) {
+    auto * state = static_cast<kiln_device_state *>(dev->context);
     return (state && state->is_igpu) ? GGML_BACKEND_DEVICE_TYPE_IGPU
                                      : GGML_BACKEND_DEVICE_TYPE_GPU;
 }
 
-static void ggml_backend_amdoss_device_get_props(ggml_backend_dev_t dev,
+static void ggml_backend_kiln_device_get_props(ggml_backend_dev_t dev,
                                                  struct ggml_backend_dev_props * props) {
-    auto * state = static_cast<amdoss_device_state *>(dev->context);
-    props->name        = ggml_backend_amdoss_device_get_name(dev);
-    props->description = ggml_backend_amdoss_device_get_description(dev);
-    props->type        = ggml_backend_amdoss_device_get_type(dev);
-    ggml_backend_amdoss_device_get_memory(dev, &props->memory_free, &props->memory_total);
+    auto * state = static_cast<kiln_device_state *>(dev->context);
+    props->name        = ggml_backend_kiln_device_get_name(dev);
+    props->description = ggml_backend_kiln_device_get_description(dev);
+    props->type        = ggml_backend_kiln_device_get_type(dev);
+    ggml_backend_kiln_device_get_memory(dev, &props->memory_free, &props->memory_total);
     props->device_id   = nullptr;
     props->caps        = {
         /* .async                = */ true,
@@ -12967,9 +12967,9 @@ static void ggml_backend_amdoss_device_get_props(ggml_backend_dev_t dev,
     };
 }
 
-static ggml_backend_buffer_type_t ggml_backend_amdoss_device_get_buffer_type(ggml_backend_dev_t dev) {
+static ggml_backend_buffer_type_t ggml_backend_kiln_device_get_buffer_type(ggml_backend_dev_t dev) {
     static struct ggml_backend_buffer_type buft = {
-        /* .iface   = */ ggml_backend_amdoss_buffer_type_i,
+        /* .iface   = */ ggml_backend_kiln_buffer_type_i,
         /* .device  = */ dev,
         /* .context = */ dev->context,
     };
@@ -12978,69 +12978,69 @@ static ggml_backend_buffer_type_t ggml_backend_amdoss_device_get_buffer_type(ggm
     return &buft;
 }
 
-static ggml_backend_t ggml_backend_amdoss_device_init_backend(ggml_backend_dev_t dev,
+static ggml_backend_t ggml_backend_kiln_device_init_backend(ggml_backend_dev_t dev,
                                                               const char * params) {
     GGML_UNUSED(params);
-    auto * state = static_cast<amdoss_device_state *>(dev->context);
+    auto * state = static_cast<kiln_device_state *>(dev->context);
     if (!state || !state->available) {
         return nullptr;
     }
 
-    auto * bctx = new amdoss_backend_context();
+    auto * bctx = new kiln_backend_context();
     bctx->state  = state;
     bctx->device = 0;
     bctx->name   = state->dev_name;
 
     ggml_backend_t backend = new ggml_backend {
-        /* .guid    = */ ggml_backend_amdoss_guid(),
-        /* .iface   = */ ggml_backend_amdoss_i,
+        /* .guid    = */ ggml_backend_kiln_guid(),
+        /* .iface   = */ ggml_backend_kiln_i,
         /* .device  = */ dev,
         /* .context = */ bctx,
     };
     return backend;
 }
 
-static bool ggml_backend_amdoss_device_supports_op(ggml_backend_dev_t dev,
+static bool ggml_backend_kiln_device_supports_op(ggml_backend_dev_t dev,
                                                    const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
-    const bool ok = amdoss_supports_op_impl(op);
-    if (!ok && op && std::getenv("GGML_AMDOSS_LOG_UNSUPPORTED") != nullptr) {
+    const bool ok = kiln_supports_op_impl(op);
+    if (!ok && op && std::getenv("GGML_KILN_LOG_UNSUPPORTED") != nullptr) {
         const char * s0t = op->src[0] ? ggml_type_name(op->src[0]->type) : "-";
         const char * s1t = op->src[1] ? ggml_type_name(op->src[1]->type) : "-";
-        GGML_LOG_INFO("AMDOSS_UNSUP: op=%s dst=%s src0=%s src1=%s\n",
+        GGML_LOG_INFO("KILN_UNSUP: op=%s dst=%s src0=%s src1=%s\n",
                       ggml_op_name(op->op), ggml_type_name(op->type), s0t, s1t);
     }
     return ok;
 }
 
-static bool ggml_backend_amdoss_device_supports_buft(ggml_backend_dev_t dev,
+static bool ggml_backend_kiln_device_supports_buft(ggml_backend_dev_t dev,
                                                      ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(dev);
-    return is_amdoss_buft(buft);
+    return is_kiln_buft(buft);
 }
 
-static bool ggml_backend_amdoss_device_offload_op(ggml_backend_dev_t dev,
+static bool ggml_backend_kiln_device_offload_op(ggml_backend_dev_t dev,
                                                   const struct ggml_tensor * op) {
-    if (!op || !ggml_backend_amdoss_device_supports_op(dev, op)) {
+    if (!op || !ggml_backend_kiln_device_supports_op(dev, op)) {
         return false;
     }
     return (op->op == GGML_OP_MUL_MAT && op->ne[1] >= 32) ||
            (op->op == GGML_OP_MUL_MAT_ID && op->ne[2] >= 32);
 }
 
-static const struct ggml_backend_device_i ggml_backend_amdoss_device_i = {
-    /* .get_name             = */ ggml_backend_amdoss_device_get_name,
-    /* .get_description      = */ ggml_backend_amdoss_device_get_description,
-    /* .get_memory           = */ ggml_backend_amdoss_device_get_memory,
-    /* .get_type             = */ ggml_backend_amdoss_device_get_type,
-    /* .get_props            = */ ggml_backend_amdoss_device_get_props,
-    /* .init_backend         = */ ggml_backend_amdoss_device_init_backend,
-    /* .get_buffer_type      = */ ggml_backend_amdoss_device_get_buffer_type,
+static const struct ggml_backend_device_i ggml_backend_kiln_device_i = {
+    /* .get_name             = */ ggml_backend_kiln_device_get_name,
+    /* .get_description      = */ ggml_backend_kiln_device_get_description,
+    /* .get_memory           = */ ggml_backend_kiln_device_get_memory,
+    /* .get_type             = */ ggml_backend_kiln_device_get_type,
+    /* .get_props            = */ ggml_backend_kiln_device_get_props,
+    /* .init_backend         = */ ggml_backend_kiln_device_init_backend,
+    /* .get_buffer_type      = */ ggml_backend_kiln_device_get_buffer_type,
     /* .get_host_buffer_type = */ NULL,
     /* .buffer_from_host_ptr = */ NULL,
-    /* .supports_op          = */ ggml_backend_amdoss_device_supports_op,
-    /* .supports_buft        = */ ggml_backend_amdoss_device_supports_buft,
-    /* .offload_op           = */ ggml_backend_amdoss_device_offload_op,
+    /* .supports_op          = */ ggml_backend_kiln_device_supports_op,
+    /* .supports_buft        = */ ggml_backend_kiln_device_supports_buft,
+    /* .offload_op           = */ ggml_backend_kiln_device_offload_op,
     /* .event_new            = */ NULL,
     /* .event_free           = */ NULL,
     /* .event_synchronize    = */ NULL,
@@ -13050,24 +13050,24 @@ static const struct ggml_backend_device_i ggml_backend_amdoss_device_i = {
 // Registry interface
 // ============================================================================
 
-static const char * ggml_backend_amdoss_reg_get_name(ggml_backend_reg_t reg) {
+static const char * ggml_backend_kiln_reg_get_name(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
-    return "AMDOSS";
+    return "KILN";
 }
 
-static size_t ggml_backend_amdoss_reg_get_device_count(ggml_backend_reg_t reg) {
+static size_t ggml_backend_kiln_reg_get_device_count(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
-    amdoss_device_state * state = get_device_state();
+    kiln_device_state * state = get_device_state();
     return state->available ? 1u : 0u;
 }
 
-static ggml_backend_dev_t ggml_backend_amdoss_reg_get_device(ggml_backend_reg_t reg, size_t index) {
-    amdoss_device_state * state = get_device_state();
+static ggml_backend_dev_t ggml_backend_kiln_reg_get_device(ggml_backend_reg_t reg, size_t index) {
+    kiln_device_state * state = get_device_state();
     if (!state->available || index != 0u) {
         return nullptr;
     }
     static struct ggml_backend_device dev = {
-        /* .iface   = */ ggml_backend_amdoss_device_i,
+        /* .iface   = */ ggml_backend_kiln_device_i,
         /* .reg     = */ reg,
         /* .context = */ state,
     };
@@ -13076,10 +13076,10 @@ static ggml_backend_dev_t ggml_backend_amdoss_reg_get_device(ggml_backend_reg_t 
     return &dev;
 }
 
-static const struct ggml_backend_reg_i ggml_backend_amdoss_reg_i = {
-    /* .get_name         = */ ggml_backend_amdoss_reg_get_name,
-    /* .get_device_count = */ ggml_backend_amdoss_reg_get_device_count,
-    /* .get_device       = */ ggml_backend_amdoss_reg_get_device,
+static const struct ggml_backend_reg_i ggml_backend_kiln_reg_i = {
+    /* .get_name         = */ ggml_backend_kiln_reg_get_name,
+    /* .get_device_count = */ ggml_backend_kiln_reg_get_device_count,
+    /* .get_device       = */ ggml_backend_kiln_reg_get_device,
     /* .get_proc_address = */ NULL,
 };
 
@@ -13089,45 +13089,45 @@ static const struct ggml_backend_reg_i ggml_backend_amdoss_reg_i = {
 // Public C API
 // ============================================================================
 
-ggml_backend_reg_t ggml_backend_amdoss_reg(void) {
+ggml_backend_reg_t ggml_backend_kiln_reg(void) {
     static struct ggml_backend_reg reg = {
         /* .api_version = */ GGML_BACKEND_API_VERSION,
-        /* .iface       = */ ggml_backend_amdoss_reg_i,
+        /* .iface       = */ ggml_backend_kiln_reg_i,
         /* .context     = */ nullptr,
     };
     return &reg;
 }
 
-int ggml_backend_amdoss_get_device_count(void) {
-    return static_cast<int>(ggml_backend_amdoss_reg_get_device_count(ggml_backend_amdoss_reg()));
+int ggml_backend_kiln_get_device_count(void) {
+    return static_cast<int>(ggml_backend_kiln_reg_get_device_count(ggml_backend_kiln_reg()));
 }
 
-bool ggml_backend_amdoss_has_npu(int device) {
+bool ggml_backend_kiln_has_npu(int device) {
     if (device != 0) {
         return false;
     }
-    amdoss_device_state * state = get_device_state();
+    kiln_device_state * state = get_device_state();
     return state->available && state->has_npu;
 }
 
-ggml_backend_buffer_type_t ggml_backend_amdoss_buffer_type(int device) {
+ggml_backend_buffer_type_t ggml_backend_kiln_buffer_type(int device) {
     if (device != 0) {
         return nullptr;
     }
-    ggml_backend_dev_t dev = ggml_backend_amdoss_reg_get_device(ggml_backend_amdoss_reg(), 0);
-    return dev ? ggml_backend_amdoss_device_get_buffer_type(dev) : nullptr;
+    ggml_backend_dev_t dev = ggml_backend_kiln_reg_get_device(ggml_backend_kiln_reg(), 0);
+    return dev ? ggml_backend_kiln_device_get_buffer_type(dev) : nullptr;
 }
 
-ggml_backend_t ggml_backend_amdoss_init(int device) {
+ggml_backend_t ggml_backend_kiln_init(int device) {
     if (device != 0) {
         return nullptr;
     }
-    ggml_backend_dev_t dev = ggml_backend_amdoss_reg_get_device(ggml_backend_amdoss_reg(), 0);
-    return dev ? ggml_backend_amdoss_device_init_backend(dev, nullptr) : nullptr;
+    ggml_backend_dev_t dev = ggml_backend_kiln_reg_get_device(ggml_backend_kiln_reg(), 0);
+    return dev ? ggml_backend_kiln_device_init_backend(dev, nullptr) : nullptr;
 }
 
-bool ggml_backend_is_amdoss(ggml_backend_t backend) {
-    return backend != nullptr && ggml_guid_matches(backend->guid, ggml_backend_amdoss_guid());
+bool ggml_backend_is_kiln(ggml_backend_t backend) {
+    return backend != nullptr && ggml_guid_matches(backend->guid, ggml_backend_kiln_guid());
 }
 
-GGML_BACKEND_DL_IMPL(ggml_backend_amdoss_reg)
+GGML_BACKEND_DL_IMPL(ggml_backend_kiln_reg)

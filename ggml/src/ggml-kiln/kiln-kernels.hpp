@@ -1,9 +1,9 @@
 #pragma once
 
-// In-process GFX11 AMDGCN kernel suite assembled at runtime by amdoss::asm
-// (amdoss_co_assemble_source) — zero ROCm, zero HIP, zero clang/LLVM required.
+// In-process GFX11 AMDGCN kernel suite assembled at runtime by kiln::asm
+// (kiln_co_assemble_source) — zero ROCm, zero HIP, zero clang/LLVM required.
 //
-// Calling convention (wave32, default in amdoss):
+// Calling convention (wave32, default in kiln):
 //   s[0:1] = kernarg pointer
 //   s2..   = workgroup_id x [, y [, z]] in declaration order
 //   v0     = workitem_id x (0 .. workgroup_size.x - 1)
@@ -15,14 +15,14 @@
 #include <cstdint>
 #include <string>
 
-#include "amdoss-kernels-fast.hpp"
-#include "amdoss-kernels-ops.hpp"
-#include "amdoss-kernels-qwen.hpp"
-#include "amdoss-kernels-quant.hpp"
-#include "amdoss-kernels-bitcos.hpp"
-#include "amdoss-kernels-zaya.hpp"
+#include "kiln-kernels-fast.hpp"
+#include "kiln-kernels-ops.hpp"
+#include "kiln-kernels-qwen.hpp"
+#include "kiln-kernels-quant.hpp"
+#include "kiln-kernels-bitcos.hpp"
+#include "kiln-kernels-zaya.hpp"
 
-namespace ggml_amdoss {
+namespace ggml_kiln {
 
 // Packed kernarg structs — field offsets match the .arg directives below.
 
@@ -2533,7 +2533,7 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_waitcnt lgkmcnt(0)
 
   ; Fast path mode=9: flat contiguous 4KB-multiple memcpy (4x b128/thread = 4KB/WG, 100% coalesced).
-  ; Host (ggml-amdoss.cpp) enforces (n_bytes & 4095) == 0 and launches grid_x = n_bytes >> 12.
+  ; Host (ggml-kiln.cpp) enforces (n_bytes & 4095) == 0 and launches grid_x = n_bytes >> 12.
   s_cmp_eq_u32 s13, 9
   s_cbranch_scc0 .Lcpy_not_fast4k
   v_lshl_add_u32    v1, s2, 8, v0
@@ -3025,4 +3025,4 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
     return s;
 }
 
-} // namespace ggml_amdoss
+} // namespace ggml_kiln

@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <string>
 
-namespace ggml_amdoss {
+namespace ggml_kiln {
 
 // ============================================================================
 // GFX11 PolarQuant 4-bit (GGML_TYPE_PQ4_1: 66 B / 128 weights = 4.125 bpw)
@@ -2565,4 +2565,4 @@ inline void append_pq4_kernels(std::string & s) {
     append_mul_mat_id_w32_pq4_1_q8_r2(s);
 }
 
-} // namespace ggml_amdoss
+} // namespace ggml_kiln
