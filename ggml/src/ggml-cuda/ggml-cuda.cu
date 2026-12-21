@@ -3407,6 +3407,93 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
             }
 
+            // PQ4_1 MoE/dense FFN+SWIGLU fusion: keyed on the GLU node position so
+            // glu->data is guaranteed live without allocator pinning. Only fuses when
+            // gate and up have no other consumers in the graph and no writer overwrites
+            // src1/ids between gate/up and the GLU node.
+            std::vector<int> pq41_swiglu_gate(cgraph->n_nodes, -1);
+            std::vector<int> pq41_swiglu_up  (cgraph->n_nodes, -1);
+            if (!pq41_qkv_fuse_disabled) {
+                for (int i = 0; i < cgraph->n_nodes; i++) {
+                    ggml_tensor * glu = cgraph->nodes[i];
+                    if (glu->op != GGML_OP_GLU)                           continue;
+                    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU)       continue;
+                    if (ggml_get_op_params_i32(glu, 1))                   continue;
+                    if (glu->type != GGML_TYPE_F32)                       continue;
+                    if (!glu->src[0] || !glu->src[1])                     continue;
+
+                    ggml_tensor * t_gate = glu->src[0];
+                    ggml_tensor * t_up   = glu->src[1];
+                    const bool is_moe = (t_gate->op == GGML_OP_MUL_MAT_ID && t_up->op == GGML_OP_MUL_MAT_ID);
+                    const bool is_dense = (t_gate->op == GGML_OP_MUL_MAT && t_up->op == GGML_OP_MUL_MAT);
+                    if (!is_moe && !is_dense)                             continue;
+                    if (!t_gate->src[0] || t_gate->src[0]->type != GGML_TYPE_PQ4_1) continue;
+                    if (!t_up->src[0]   || t_up->src[0]->type   != GGML_TYPE_PQ4_1) continue;
+                    if (!t_gate->src[1] || t_gate->src[1] != t_up->src[1]) continue;
+                    if (t_gate->src[1]->type != GGML_TYPE_F32)            continue;
+                    if (t_gate->src[1]->ne[1] != 1)                       continue;
+                    if (t_gate->src[0]->ne[0] != t_up->src[0]->ne[0])     continue;
+                    if (t_gate->src[0]->ne[1] != t_up->src[0]->ne[1])     continue;
+                    if (is_moe) {
+                        if (!t_gate->src[2] || t_gate->src[2] != t_up->src[2]) continue;
+                        if (glu->ne[2] < 1 || glu->ne[2] > 8)             continue;
+                    } else {
+                        if (t_gate->src[2] || t_up->src[2])               continue;
+                        if (t_gate->ne[1] != 1 || glu->ne[1] != 1)        continue;
+                        if (t_gate->src[0]->ne[1] > 4096)                 continue;
+                    }
+
+                    int gate_idx = -1, up_idx = -1;
+                    constexpr int LOOKBACK = 32;
+                    const int start = std::max(0, i - LOOKBACK);
+                    for (int j = i - 1; j >= start; j--) {
+                        ggml_tensor * n = cgraph->nodes[j];
+                        if (n == t_gate && gate_idx < 0) gate_idx = j;
+                        if (n == t_up   && up_idx   < 0) up_idx   = j;
+                        if (gate_idx >= 0 && up_idx >= 0) break;
+                    }
+                    if (gate_idx < 0 || up_idx < 0)                       continue;
+                    if (pq41_qkv_consumed[gate_idx] || pq41_qkv_consumed[up_idx]) continue;
+                    if ((t_gate->flags & GGML_TENSOR_FLAG_OUTPUT) || (t_up->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+
+                    // Verify t_gate and t_up are only consumed by glu, and nothing between
+                    // min(gate_idx, up_idx) and i overwrites src1 or ids (byte-range check).
+                    auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                        if (!a || !b || !a->data || !b->data) return false;
+                        const uintptr_t a0 = (uintptr_t) a->data;
+                        const uintptr_t a1 = a0 + ggml_nbytes(a);
+                        const uintptr_t b0 = (uintptr_t) b->data;
+                        const uintptr_t b1 = b0 + ggml_nbytes(b);
+                        return a0 < b1 && b0 < a1;
+                    };
+                    bool safe = !ranges_overlap(glu, t_gate->src[1]) &&
+                                (!is_moe || !ranges_overlap(glu, t_gate->src[2]));
+                    const int first_mm = std::min(gate_idx, up_idx);
+                    for (int j = first_mm + 1; j < cgraph->n_nodes && safe; j++) {
+                        if (j == i) continue;
+                        const ggml_tensor * n = cgraph->nodes[j];
+                        for (int s = 0; s < GGML_MAX_SRC; s++) {
+                            if (n->src[s] == t_gate || n->src[s] == t_up) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        if (j < i && j != gate_idx && j != up_idx && !ggml_cuda_is_view_or_noop(n)) {
+                            if (ranges_overlap(n, t_gate->src[1]) ||
+                                (is_moe && ranges_overlap(n, t_gate->src[2]))) {
+                                safe = false;
+                            }
+                        }
+                    }
+                    if (!safe) continue;
+
+                    pq41_swiglu_gate[i]        = gate_idx;
+                    pq41_swiglu_up  [i]        = up_idx;
+                    pq41_qkv_consumed[gate_idx] = true;
+                    pq41_qkv_consumed[up_idx]   = true;
+                }
+            }
+
             if (!pq41_qkv_fuse_disabled) {
                 for (int i = 0; i < cgraph->n_nodes; i++) {
                     ggml_tensor * n_q = cgraph->nodes[i];
@@ -8656,6 +8743,26 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             pq41_qkv_consumed[j] = false;
                         }
                     }
+                }
+
+                // PQ4_1 MoE/dense FFN+SWIGLU fusion: dispatched at the GLU node's own
+                // position so glu->data is guaranteed live without allocator pinning.
+                if (pq41_swiglu_gate[i] >= 0) {
+                    ggml_tensor * n_gate = cgraph->nodes[pq41_swiglu_gate[i]];
+                    ggml_tensor * n_up   = cgraph->nodes[pq41_swiglu_up[i]];
+                    const bool fused_ok = (n_gate->op == GGML_OP_MUL_MAT_ID)
+                        ? ggml_cuda_mul_mat_id_pq4_1_swiglu(*cuda_ctx, n_gate, n_up, node)
+                        : ggml_cuda_mul_mat_pq4_1_ffn_geglu(*cuda_ctx, n_gate, n_up, node);
+                    if (fused_ok) {
+                        if (!is_concurrent_event_active) {
+                            try_launch_concurrent_event(node);
+                        }
+                        prev_i = i;
+                        continue;
+                    }
+                    // Fallback: run gate and up before letting the GLU node execute.
+                    GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, n_gate));
+                    GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, n_up));
                 }
 
                 // PQ4_1 QKV fusion: dispatch Q/K/V at the first (Q) node's

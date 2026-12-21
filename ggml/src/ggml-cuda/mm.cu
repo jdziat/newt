@@ -926,7 +926,8 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     }
 
     if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src1->ne[1] == 1 && src1->ne[2] == 1 && dst->ne[2] == 1) {
+        dst->ne[2] <= 8 && src1->ne[2] == dst->ne[2] && dst->src[2]->ne[1] == dst->ne[2] &&
+        (src1->ne[1] == 1 || src1->ne[1] == dst->src[2]->ne[0])) {
         return false;
     }
 
@@ -980,9 +981,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
-    // PQ4_1 single-token MoE: fused kernel with ids (graph-compatible).
+    // PQ4_1 small-batch MoE (1..8 tokens, both shared src1 and per-expert src1):
+    // fused kernel with ids (no host sync, graph-compatible).
     if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src1->ne[1] == 1 && src1->ne[2] == 1 && ids->ne[1] == 1 && dst->ne[2] == 1) {
+        dst->ne[2] <= 8 && src1->ne[2] == dst->ne[2] && ids->ne[1] == dst->ne[2] &&
+        (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0])) {
         ggml_cuda_mul_mat_pq4_1(ctx, src0, src1, ids, dst);
         return false;
     }
@@ -1121,55 +1124,61 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         CUDA_CHECK(cudaGetLastError());
     }
 
-    char * src1_data_cur = (char *) src1_sorted.ptr;
-    char *  dst_data_cur = (char *)  dst_sorted.ptr;
-    for (int64_t i02 = 0; i02 < ne02; ++i02) {
-        if (tokens_per_expert[i02] == 0) {
-            continue;
+    if (src0->type == GGML_TYPE_PQ4_1 && type_src1_sorted == GGML_TYPE_F32 && type_dst_sorted == GGML_TYPE_F32 &&
+        ggml_cuda_mul_mat_pq4_1_grouped(ctx, src0, (const float *) src1_sorted.ptr, (float *) dst_sorted.ptr,
+                                        tokens_per_expert.data(), ne02, ne_sorted)) {
+        // Handled in a single batched FWHT + grouped WMMA launch.
+    } else {
+        char * src1_data_cur = (char *) src1_sorted.ptr;
+        char *  dst_data_cur = (char *)  dst_sorted.ptr;
+        for (int64_t i02 = 0; i02 < ne02; ++i02) {
+            if (tokens_per_expert[i02] == 0) {
+                continue;
+            }
+
+            ggml_tensor src0_slice = *src0;
+            src0_slice.ne[2]    = 1;
+            src0_slice.nb[3]    = src0_slice.nb[2];
+            src0_slice.op       = GGML_OP_VIEW;
+            src0_slice.view_src = dst->src[0]; // non-const pointer to src0
+            src0_slice.data     = (char *) src0->data + i02*nb02;
+
+            ggml_tensor src1_slice;
+            memset(&src1_slice, 0, sizeof(src1_slice));
+            src1_slice.buffer = src1->buffer;
+            src1_slice.type   = type_src1_sorted;
+            src1_slice.ne[0]  = ne10;
+            src1_slice.ne[1]  = tokens_per_expert[i02];
+            src1_slice.ne[2]  = 1;
+            src1_slice.ne[3]  = 1;
+            src1_slice.nb[0]  = ts_src1_sorted;
+            src1_slice.nb[1]  = src1_slice.ne[0] * src1_slice.nb[0];
+            src1_slice.nb[2]  = src1_slice.ne[1] * src1_slice.nb[1];
+            src1_slice.nb[3]  = src1_slice.ne[2] * src1_slice.nb[2];
+            src1_slice.data   = src1_data_cur;
+
+            ggml_tensor dst_slice;
+            memset(&dst_slice, 0, sizeof(dst_slice));
+            memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
+            dst_slice.op     = GGML_OP_MUL_MAT; // ggml_prec_get_acc/ggml_prec_get_src check the op
+            dst_slice.buffer = dst->buffer;
+            dst_slice.type   = type_dst_sorted;
+            dst_slice.ne[0]  = ne0;
+            dst_slice.ne[1]  = tokens_per_expert[i02];
+            dst_slice.ne[2]  = 1;
+            dst_slice.ne[3]  = 1;
+            dst_slice.nb[0]  = ts_dst_sorted;
+            dst_slice.nb[1]  = dst_slice.ne[0] * dst_slice.nb[0];
+            dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
+            dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
+            dst_slice.data   = dst_data_cur;
+
+            ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+            CUDA_CHECK(cudaGetLastError());
+
+            src1_data_cur += src1_slice.nb[2];
+            dst_data_cur  +=  dst_slice.nb[2];
         }
-
-        ggml_tensor src0_slice = *src0;
-        src0_slice.ne[2]    = 1;
-        src0_slice.nb[3]    = src0_slice.nb[2];
-        src0_slice.op       = GGML_OP_VIEW;
-        src0_slice.view_src = dst->src[0]; // non-const pointer to src0
-        src0_slice.data     = (char *) src0->data + i02*nb02;
-
-        ggml_tensor src1_slice;
-        memset(&src1_slice, 0, sizeof(src1_slice));
-        src1_slice.buffer = src1->buffer;
-        src1_slice.type   = type_src1_sorted;
-        src1_slice.ne[0]  = ne10;
-        src1_slice.ne[1]  = tokens_per_expert[i02];
-        src1_slice.ne[2]  = 1;
-        src1_slice.ne[3]  = 1;
-        src1_slice.nb[0]  = ts_src1_sorted;
-        src1_slice.nb[1]  = src1_slice.ne[0] * src1_slice.nb[0];
-        src1_slice.nb[2]  = src1_slice.ne[1] * src1_slice.nb[1];
-        src1_slice.nb[3]  = src1_slice.ne[2] * src1_slice.nb[2];
-        src1_slice.data   = src1_data_cur;
-
-        ggml_tensor dst_slice;
-        memset(&dst_slice, 0, sizeof(dst_slice));
-        memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
-        dst_slice.op     = GGML_OP_MUL_MAT; // ggml_prec_get_acc/ggml_prec_get_src check the op
-        dst_slice.buffer = dst->buffer;
-        dst_slice.type   = type_dst_sorted;
-        dst_slice.ne[0]  = ne0;
-        dst_slice.ne[1]  = tokens_per_expert[i02];
-        dst_slice.ne[2]  = 1;
-        dst_slice.ne[3]  = 1;
-        dst_slice.nb[0]  = ts_dst_sorted;
-        dst_slice.nb[1]  = dst_slice.ne[0] * dst_slice.nb[0];
-        dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
-        dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
-        dst_slice.data   = dst_data_cur;
-
-        ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
-        CUDA_CHECK(cudaGetLastError());
-
-        src1_data_cur += src1_slice.nb[2];
-        dst_data_cur  +=  dst_slice.nb[2];
     }
 
     get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
