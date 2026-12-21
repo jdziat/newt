@@ -45,3 +45,30 @@ bool ggml_cuda_mul_mat_id_pq4_1_swiglu(
     const ggml_tensor * mm_gate,
     const ggml_tensor * mm_up,
     const ggml_tensor * glu);
+
+// Fused MoE down-projection + DSV4_MOE_WSUM for a PQ4_1 MUL_MAT_ID op
+// (ffn_down_exps, 1..8 tokens) followed by GGML_OP_DSV4_MOE_WSUM.
+// Accumulates weighted expert outputs directly in registers into wsum->data.
+bool ggml_cuda_mul_mat_id_pq4_1_wsum(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * mm_down,
+    const ggml_tensor * wsum);
+
+// Fused Qwen4Exp HC down (PQ4_1) + SCALE + SILU (+ optional HC inject PQ4_1), 1..8 tokens.
+bool ggml_cuda_op_q4x_hc_down_silu_inject_pq4_1(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * w_down,
+    const ggml_tensor         * xn,
+    float                       scale,
+    ggml_tensor               * lo_dst,
+    const ggml_tensor         * w_inject,
+    ggml_tensor               * inj_dst);
+
+// Fused Qwen4Exp HC up (PQ4_1) + SIGMOID + MUL(xn, gate) + RESHAPE + DSV4_MOE_WSUM, 1..8 tokens.
+bool ggml_cuda_op_q4x_hc_up_gate_mean_pq4_1(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * w_up,
+    const ggml_tensor         * lo,
+    const ggml_tensor         * xn,
+    const ggml_tensor         * w_mean,
+    ggml_tensor               * dst);

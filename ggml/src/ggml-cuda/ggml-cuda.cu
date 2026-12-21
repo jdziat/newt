@@ -3494,6 +3494,62 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
             }
 
+            // PQ4_1 MoE down-projection (MUL_MAT_ID) + DSV4_MOE_WSUM fusion: keyed on the
+            // DSV4_MOE_WSUM node position so wsum->data is live without allocator pinning.
+            std::vector<int> pq41_down_wsum_mm(cgraph->n_nodes, -1);
+            if (!pq41_qkv_fuse_disabled) {
+                auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                    if (!a || !b || !a->data || !b->data) return false;
+                    const uintptr_t a0 = (uintptr_t) a->data;
+                    const uintptr_t a1 = a0 + ggml_nbytes(a);
+                    const uintptr_t b0 = (uintptr_t) b->data;
+                    const uintptr_t b1 = b0 + ggml_nbytes(b);
+                    return a0 < b1 && b0 < a1;
+                };
+                for (int i = 0; i < cgraph->n_nodes; i++) {
+                    ggml_tensor * wsum = cgraph->nodes[i];
+                    if (wsum->op != GGML_OP_DSV4_MOE_WSUM)                    continue;
+                    if (wsum->type != GGML_TYPE_F32)                          continue;
+                    if (!wsum->src[0] || !wsum->src[1])                       continue;
+
+                    ggml_tensor * mm = wsum->src[0];
+                    if (mm->op != GGML_OP_MUL_MAT_ID)                         continue;
+                    if (!mm->src[0] || mm->src[0]->type != GGML_TYPE_PQ4_1)   continue;
+                    if (!mm->src[1] || mm->src[1]->type != GGML_TYPE_F32)     continue;
+                    if (!mm->src[2])                                          continue;
+                    if (mm->ne[2] < 1 || mm->ne[2] > 8)                       continue;
+                    if (mm->flags & GGML_TENSOR_FLAG_OUTPUT)                  continue;
+
+                    int mm_idx = -1;
+                    constexpr int LOOKBACK = 16;
+                    const int start = std::max(0, i - LOOKBACK);
+                    for (int j = i - 1; j >= start; j--) {
+                        if (cgraph->nodes[j] == mm) { mm_idx = j; break; }
+                    }
+                    if (mm_idx < 0 || pq41_qkv_consumed[mm_idx])              continue;
+
+                    bool safe = !ranges_overlap(wsum, mm->src[1]) &&
+                                !ranges_overlap(wsum, mm->src[2]) &&
+                                !ranges_overlap(wsum, wsum->src[1]);
+                    for (int j = mm_idx + 1; j < cgraph->n_nodes && safe; j++) {
+                        if (j == i) continue;
+                        const ggml_tensor * n = cgraph->nodes[j];
+                        for (int s = 0; s < GGML_MAX_SRC; s++) {
+                            if (n->src[s] == mm) { safe = false; break; }
+                        }
+                        if (j < i && !ggml_cuda_is_view_or_noop(n)) {
+                            if (ranges_overlap(n, mm->src[1]) || ranges_overlap(n, mm->src[2])) {
+                                safe = false;
+                            }
+                        }
+                    }
+                    if (!safe) continue;
+
+                    pq41_down_wsum_mm[i]      = mm_idx;
+                    pq41_qkv_consumed[mm_idx] = true;
+                }
+            }
+
             if (!pq41_qkv_fuse_disabled) {
                 for (int i = 0; i < cgraph->n_nodes; i++) {
                     ggml_tensor * n_q = cgraph->nodes[i];
@@ -3503,6 +3559,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (n_q->src[2])                                             continue;
                     if (pq41_qkv_consumed[i])                                    continue;
                     if (pq41_ffn_geglu_gate[i] >= 0)                             continue;  // claimed by FFN+GEGLU
+                    // Leave Qwen4Exp HC down (MUL_MAT + SCALE + SILU) for the dedicated HC down+silu+inject fusion.
+                    if (i + 2 < cgraph->n_nodes &&
+                        cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+                        cgraph->nodes[i + 1]->src[0] == n_q &&
+                        cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                        ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU &&
+                        cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1])    continue;
 
                     constexpr int LOOKAHEAD = 32;
                     int j_k = -1, j_v = -1;
@@ -4043,19 +4106,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                     }
 
-                    // Fused Qwen4Exp HC down + scale + SiLU (+ optional inject projection)
+                    // Fused Qwen4Exp HC down (BF16/F16/Q8_0/PQ4_1) + scale + SiLU (+ optional inject projection)
                     if (node->op == GGML_OP_MUL_MAT &&
-                        (node->src[0]->type == GGML_TYPE_BF16 || node->src[0]->type == GGML_TYPE_F16 || node->src[0]->type == GGML_TYPE_Q8_0) &&
+                        (node->src[0]->type == GGML_TYPE_BF16 || node->src[0]->type == GGML_TYPE_F16 ||
+                         node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_PQ4_1) &&
                         node->src[1]->ne[1] <= 8 && i + 2 < cgraph->n_nodes &&
                         cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
                         cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
                         ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU) {
+                        const bool is_pq41_dn = (node->src[0]->type == GGML_TYPE_PQ4_1);
                         bool fused_down = false;
                         if (i + 3 < cgraph->n_nodes &&
                             cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT &&
-                            (cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_BF16 ||
-                             cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_F16 ||
-                             cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_Q8_0) &&
+                            (is_pq41_dn
+                                ? (cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_PQ4_1)
+                                : (cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_BF16 ||
+                                   cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_F16 ||
+                                   cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_Q8_0)) &&
                             cgraph->nodes[i + 3]->src[1] == node->src[1]) {
                             static const ggml_op ops4[4] = {
                                 GGML_OP_MUL_MAT,
@@ -4071,10 +4138,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 ggml_tensor       * mm_ij = cgraph->nodes[i + 3];
                                 if (sc->src[0] == mm_dn && silu->src[0] == sc &&
                                     ggml_get_op_params_f32(sc, 1) == 0.0f &&
-                                    ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
-                                        *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
-                                        ggml_get_op_params_f32(sc, 0), silu,
-                                        mm_ij->src[0], mm_ij)) {
+                                    (is_pq41_dn
+                                        ? ggml_cuda_op_q4x_hc_down_silu_inject_pq4_1(
+                                            *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
+                                            ggml_get_op_params_f32(sc, 0), silu,
+                                            mm_ij->src[0], mm_ij)
+                                        : ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
+                                            *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
+                                            ggml_get_op_params_f32(sc, 0), silu,
+                                            mm_ij->src[0], mm_ij))) {
                                     i += 3;
                                     fused_down = true;
                                 }
@@ -4095,19 +4167,25 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             ggml_tensor       * silu  = cgraph->nodes[i + 2];
                             if (sc->src[0] == mm_dn && silu->src[0] == sc &&
                                 ggml_get_op_params_f32(sc, 1) == 0.0f &&
-                                ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
-                                    *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
-                                    ggml_get_op_params_f32(sc, 0), silu,
-                                    nullptr, nullptr)) {
+                                (is_pq41_dn
+                                    ? ggml_cuda_op_q4x_hc_down_silu_inject_pq4_1(
+                                        *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
+                                        ggml_get_op_params_f32(sc, 0), silu,
+                                        nullptr, nullptr)
+                                    : ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
+                                        *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
+                                        ggml_get_op_params_f32(sc, 0), silu,
+                                        nullptr, nullptr))) {
                                 i += 2;
                                 continue;
                             }
                         }
                     }
 
-                    // Fused Qwen4Exp HC up (BF16/F16/Q8_0) + SIGMOID + MUL(xn, gate) + RESHAPE + DSV4_MOE_WSUM
+                    // Fused Qwen4Exp HC up (BF16/F16/Q8_0/PQ4_1) + SIGMOID + MUL(xn, gate) + RESHAPE + DSV4_MOE_WSUM
                     if (node->op == GGML_OP_MUL_MAT &&
-                        (node->src[0]->type == GGML_TYPE_BF16 || node->src[0]->type == GGML_TYPE_F16 || node->src[0]->type == GGML_TYPE_Q8_0) &&
+                        (node->src[0]->type == GGML_TYPE_BF16 || node->src[0]->type == GGML_TYPE_F16 ||
+                         node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_PQ4_1) &&
                         node->src[1]->ne[1] <= 8 && i + 4 < cgraph->n_nodes &&
                         cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
                         ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
@@ -4135,8 +4213,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 wsum->src[0] == rsh;
                             if (edges_ok) {
                                 const ggml_tensor * xn = (mul->src[0] == sig) ? mul->src[1] : mul->src[0];
-                                if (ggml_cuda_op_q4x_hc_up_gate_mean_bf16(
-                                        *cuda_ctx, mm_up->src[0], mm_up->src[1], xn, wsum->src[1], wsum)) {
+                                const bool ok_up = (mm_up->src[0]->type == GGML_TYPE_PQ4_1)
+                                    ? ggml_cuda_op_q4x_hc_up_gate_mean_pq4_1(
+                                        *cuda_ctx, mm_up->src[0], mm_up->src[1], xn, wsum->src[1], wsum)
+                                    : ggml_cuda_op_q4x_hc_up_gate_mean_bf16(
+                                        *cuda_ctx, mm_up->src[0], mm_up->src[1], xn, wsum->src[1], wsum);
+                                if (ok_up) {
                                     i += 4;
                                     continue;
                                 }
@@ -8763,6 +8845,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     // Fallback: run gate and up before letting the GLU node execute.
                     GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, n_gate));
                     GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, n_up));
+                }
+
+                // PQ4_1 MoE down-projection + DSV4_MOE_WSUM fusion.
+                if (pq41_down_wsum_mm[i] >= 0) {
+                    ggml_tensor * n_down = cgraph->nodes[pq41_down_wsum_mm[i]];
+                    if (ggml_cuda_mul_mat_id_pq4_1_wsum(*cuda_ctx, n_down, node)) {
+                        if (!is_concurrent_event_active) {
+                            try_launch_concurrent_event(node);
+                        }
+                        prev_i = i;
+                        continue;
+                    }
+                    GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, n_down));
                 }
 
                 // PQ4_1 QKV fusion: dispatch Q/K/V at the first (Q) node's
