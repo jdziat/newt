@@ -1,4 +1,5 @@
 #include "common-context.cuh"
+#include "common-fastdiv.cuh"
 #include "common-launch.cuh"
 #include "cpy.cuh"
 #include "convert.cuh"
@@ -13,6 +14,59 @@ typedef void (*cpy_kernel_t)(const char * cx, char * cdst);
 const int CUDA_CPY_TILE_DIM_2D = 32; // 2D tile dimension for transposed blocks
 const int CUDA_CPY_BLOCK_NM = 8;     // block size of 3rd dimension if available
 const int CUDA_CPY_BLOCK_ROWS = 8;   // block dimension for marching through rows
+
+static __global__ void cpy_scalar_fast_f32x4(
+        const char * __restrict__ cx, char * __restrict__ cdst, const uint32_t ne_v,
+        const uint3 fd_ne00, const uint3 fd_ne01, const uint3 fd_ne02,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const uint3 fd_ne10, const uint3 fd_ne11, const uint3 fd_ne12,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= ne_v) {
+        return;
+    }
+
+    const uint2 dm00 = fast_div_modulo(i,      fd_ne00);
+    const uint2 dm01 = fast_div_modulo(dm00.x, fd_ne01);
+    const uint2 dm02 = fast_div_modulo(dm01.x, fd_ne02);
+    const int64_t x_offset = (int64_t)dm00.y * 16 + (int64_t)dm01.y * nb01 + (int64_t)dm02.y * nb02 + (int64_t)dm02.x * nb03;
+
+    const uint2 dm10 = fast_div_modulo(i,      fd_ne10);
+    const uint2 dm11 = fast_div_modulo(dm10.x, fd_ne11);
+    const uint2 dm12 = fast_div_modulo(dm11.x, fd_ne12);
+    const int64_t dst_offset = (int64_t)dm10.y * 16 + (int64_t)dm11.y * nb11 + (int64_t)dm12.y * nb12 + (int64_t)dm12.x * nb13;
+
+    ggml_cuda_pdl_sync();
+    *(float4 *)(cdst + dst_offset) = *(const float4 *)(cx + x_offset);
+}
+
+template <cpy_kernel_t cpy_1>
+static __global__ void cpy_scalar_fast(
+        const char * __restrict__ cx, char * __restrict__ cdst, const uint32_t ne,
+        const uint3 fd_ne00, const uint3 fd_ne01, const uint3 fd_ne02,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const uint3 fd_ne10, const uint3 fd_ne11, const uint3 fd_ne12,
+        const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= ne) {
+        return;
+    }
+
+    const uint2 dm00 = fast_div_modulo(i,      fd_ne00);
+    const uint2 dm01 = fast_div_modulo(dm00.x, fd_ne01);
+    const uint2 dm02 = fast_div_modulo(dm01.x, fd_ne02);
+    const int64_t x_offset = (int64_t)dm00.y * nb00 + (int64_t)dm01.y * nb01 + (int64_t)dm02.y * nb02 + (int64_t)dm02.x * nb03;
+
+    const uint2 dm10 = fast_div_modulo(i,      fd_ne10);
+    const uint2 dm11 = fast_div_modulo(dm10.x, fd_ne11);
+    const uint2 dm12 = fast_div_modulo(dm11.x, fd_ne12);
+    const int64_t dst_offset = (int64_t)dm10.y * nb10 + (int64_t)dm11.y * nb11 + (int64_t)dm12.y * nb12 + (int64_t)dm12.x * nb13;
+
+    ggml_cuda_pdl_sync();
+    cpy_1(cx + x_offset, cdst + dst_offset);
+}
 
 template <cpy_kernel_t cpy_1>
 static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne,
@@ -212,6 +266,39 @@ static void ggml_cpy_scalar_cuda(
     const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13, cudaStream_t stream) {
 
     const auto launch_scalar_generic = [&]() {
+        constexpr int64_t fastdiv_max = (int64_t)INT_MAX;
+        if (ne > 0 && ne <= fastdiv_max &&
+            ne00 > 0 && ne01 > 0 && ne02 > 0 && ne10 > 0 && ne11 > 0 && ne12 > 0 &&
+            ne00 <= fastdiv_max && ne01 <= fastdiv_max && ne02 <= fastdiv_max &&
+            ne10 <= fastdiv_max && ne11 <= fastdiv_max && ne12 <= fastdiv_max) {
+            if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, float>) {
+                if (nb00 == 4 && nb10 == 4 &&
+                    (ne00 & 3) == 0 && (ne10 & 3) == 0 &&
+                    (nb01 & 15) == 0 && (nb02 & 15) == 0 && (nb03 & 15) == 0 &&
+                    (nb11 & 15) == 0 && (nb12 & 15) == 0 && (nb13 & 15) == 0 &&
+                    (((uintptr_t)cx & 15u) == 0u) && (((uintptr_t)cdst & 15u) == 0u)) {
+                    const uint32_t ne_v = (uint32_t)(ne >> 2);
+                    const uint32_t nblk = (ne_v + 255u) / 256u;
+                    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params((dim3)nblk, 256, 0, stream);
+                    ggml_cuda_kernel_launch(cpy_scalar_fast_f32x4, lp,
+                        cx, cdst, ne_v,
+                        init_fastdiv_values(ne00 >> 2), init_fastdiv_values(ne01), init_fastdiv_values(ne02),
+                        nb01, nb02, nb03,
+                        init_fastdiv_values(ne10 >> 2), init_fastdiv_values(ne11), init_fastdiv_values(ne12),
+                        nb11, nb12, nb13);
+                    return;
+                }
+            }
+            const uint32_t nblk = ((uint32_t)ne + 255u) / 256u;
+            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params((dim3)nblk, 256, 0, stream);
+            ggml_cuda_kernel_launch(cpy_scalar_fast<cpy_1_scalar<src_t, dst_t>>, lp,
+                cx, cdst, (uint32_t)ne,
+                init_fastdiv_values(ne00), init_fastdiv_values(ne01), init_fastdiv_values(ne02),
+                nb00, nb01, nb02, nb03,
+                init_fastdiv_values(ne10), init_fastdiv_values(ne11), init_fastdiv_values(ne12),
+                nb10, nb11, nb12, nb13);
+            return;
+        }
         const int64_t num_blocks = (ne + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
         GGML_ASSERT(num_blocks <= INT_MAX);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream);
