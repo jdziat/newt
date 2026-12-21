@@ -3431,15 +3431,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (!t_up->src[0]   || t_up->src[0]->type   != GGML_TYPE_PQ4_1) continue;
                     if (!t_gate->src[1] || t_gate->src[1] != t_up->src[1]) continue;
                     if (t_gate->src[1]->type != GGML_TYPE_F32)            continue;
-                    if (t_gate->src[1]->ne[1] != 1)                       continue;
                     if (t_gate->src[0]->ne[0] != t_up->src[0]->ne[0])     continue;
                     if (t_gate->src[0]->ne[1] != t_up->src[0]->ne[1])     continue;
                     if (is_moe) {
+                        if (t_gate->src[1]->ne[1] != 1)                   continue;
                         if (!t_gate->src[2] || t_gate->src[2] != t_up->src[2]) continue;
                         if (glu->ne[2] < 1 || glu->ne[2] > 8)             continue;
                     } else {
                         if (t_gate->src[2] || t_up->src[2])               continue;
-                        if (t_gate->ne[1] != 1 || glu->ne[1] != 1)        continue;
+                        if (t_gate->src[1]->ne[2] != 1 || t_gate->src[1]->ne[3] != 1) continue;
+                        if (t_gate->ne[2] != 1 || t_gate->ne[3] != 1 || glu->ne[2] != 1 || glu->ne[3] != 1) continue;
+                        const int64_t nt_glu = glu->ne[1];
+                        if (nt_glu < 1 || nt_glu > 5)                     continue;
+                        if (t_gate->src[1]->ne[1] != nt_glu || t_gate->ne[1] != nt_glu || t_up->ne[1] != nt_glu) continue;
                         if (t_gate->src[0]->ne[1] > 4096)                 continue;
                     }
 
@@ -3551,11 +3555,36 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             if (!pq41_qkv_fuse_disabled) {
+                auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                    if (!a || !b || !a->data || !b->data) return false;
+                    const uintptr_t a0 = (uintptr_t) a->data;
+                    const uintptr_t a1 = a0 + ggml_nbytes(a);
+                    const uintptr_t b0 = (uintptr_t) b->data;
+                    const uintptr_t b1 = b0 + ggml_nbytes(b);
+                    return a0 < b1 && b0 < a1;
+                };
+                auto qkv_partner_safe = [&](int i_q, int j_p, const ggml_tensor * n_q, const ggml_tensor * n_other, const ggml_tensor * n_p) -> bool {
+                    if (ranges_overlap(n_p, n_q) || ranges_overlap(n_p, n_q->src[1])) return false;
+                    if (n_other && ranges_overlap(n_p, n_other)) return false;
+                    for (int m = i_q + 1; m < j_p; m++) {
+                        const ggml_tensor * nm = cgraph->nodes[m];
+                        if (!ggml_cuda_is_view_or_noop(nm) && ranges_overlap(nm, n_p)) return false;
+                        for (int s = 0; s < GGML_MAX_SRC; s++) {
+                            if (nm->src[s] && ranges_overlap(nm->src[s], n_p)) return false;
+                        }
+                    }
+                    return true;
+                };
                 for (int i = 0; i < cgraph->n_nodes; i++) {
                     ggml_tensor * n_q = cgraph->nodes[i];
                     if (n_q->op != GGML_OP_MUL_MAT)                              continue;
                     if (!n_q->src[0] || n_q->src[0]->type != GGML_TYPE_PQ4_1)    continue;
-                    if (!n_q->src[1] || n_q->src[1]->ne[1] != 1)                 continue;
+                    if (!n_q->src[1] || n_q->src[1]->type != GGML_TYPE_F32)      continue;
+                    const int64_t nt_q = n_q->src[1]->ne[1];
+                    if (nt_q < 1 || nt_q > 5)                                    continue;
+                    if (n_q->src[1]->ne[2] != 1 || n_q->src[1]->ne[3] != 1)      continue;
+                    if (n_q->src[0]->ne[2] != 1 || n_q->src[0]->ne[3] != 1)      continue;
+                    if (n_q->ne[1] != nt_q || n_q->ne[2] != 1 || n_q->ne[3] != 1) continue;
                     if (n_q->src[2])                                             continue;
                     if (pq41_qkv_consumed[i])                                    continue;
                     if (pq41_ffn_geglu_gate[i] >= 0)                             continue;  // claimed by FFN+GEGLU
@@ -3578,14 +3607,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         if (nn->src[1] != n_q->src[1])                           continue;
                         if (nn->src[2])                                          continue;
                         if (nn->src[0]->ne[0] != n_q->src[0]->ne[0])             continue;
-                        if (j_k < 0)      { j_k = j; }
-                        else if (j_v < 0) { j_v = j; break; }
+                        if (nn->src[0]->ne[2] != 1 || nn->src[0]->ne[3] != 1)    continue;
+                        if (nn->ne[1] != nt_q || nn->ne[2] != 1 || nn->ne[3] != 1) continue;
+                        if (j_k < 0) {
+                            if (nt_q == 1 || qkv_partner_safe(i, j, n_q, nullptr, nn)) {
+                                j_k = j;
+                            }
+                        } else if (j_v < 0) {
+                            if (nt_q == 1 || qkv_partner_safe(i, j, n_q, cgraph->nodes[j_k], nn)) {
+                                j_v = j;
+                            }
+                            break;
+                        }
                     }
                     if (j_k < 0) continue;  // no partner at all
-                    // j_v may be -1 → 2-way fusion (FFN gate+up sharing
-                    // the post-FFN-norm activation).  The shared Q8_1
-                    // quantize of src1 is done once in the fused kernel,
-                    // saving one activation-quantize launch per FFN layer.
                     pq41_qkv_partner_k[i]  = j_k;
                     pq41_qkv_partner_v[i]  = j_v;  // -1 marks 2-way
                     pq41_qkv_consumed[j_k] = true;
