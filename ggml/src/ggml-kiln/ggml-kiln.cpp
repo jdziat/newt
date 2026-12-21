@@ -264,6 +264,7 @@ struct kiln_device_state {
     bool available    = false;
     bool has_npu      = false;
     bool is_igpu      = true;
+    bool is_gfx12     = false;
     bool pending_async = false;
     bool shader_glc_coherent = false;
     bool graph_first_dispatch = false;
@@ -506,7 +507,7 @@ static std::string detect_gfx_target(kiln_gpu * gpu) {
                     break;
                 }
             }
-            if (gfx_ver >= 110000u && gfx_ver < 120000u) {
+            if (gfx_ver >= 110000u && gfx_ver < 130000u) {
                 const uint32_t major = gfx_ver / 10000u;
                 const uint32_t minor = (gfx_ver / 100u) % 100u;
                 const uint32_t step  = gfx_ver % 100u;
@@ -520,13 +521,236 @@ static std::string detect_gfx_target(kiln_gpu * gpu) {
     }
 
     struct kiln_gpu_ip_info ip = {};
-    if (kiln_gpu_ip_info(gpu, KILN_HW_IP_GFX, 0, &ip) == 0 && ip.major == 11u) {
-        if (ip.minor == 5u) {
-            return "gfx1151";
+    if (kiln_gpu_ip_info(gpu, KILN_HW_IP_GFX, 0, &ip) == 0) {
+        if (ip.major == 12u) {
+            return "gfx1201";
         }
-        return "gfx1100";
+        if (ip.major == 11u) {
+            if (ip.minor == 5u) {
+                return "gfx1151";
+            }
+            return "gfx1100";
+        }
     }
     return "gfx1151";
+}
+
+// Lower GFX11 AMDGCN assembly source to GFX12 (RDNA4):
+//   - Inject architected workgroup_id prologue (ttmp9 -> s2, ttmp7 -> s3/s4)
+//   - Translate split waits (s_waitcnt / s_waitcnt_vscnt -> s_wait_loadcnt/storecnt/dscnt/kmcnt/expcnt)
+//   - Translate split barriers (s_barrier -> s_barrier_signal -1 / s_barrier_wait -1)
+//   - Translate cache control & coherence flags (buffer_gl0_inv -> global_inv scope:SCOPE_DEV,
+//     drop s_gl1_inv, glc/dlc/slc -> scope:SCOPE_DEV)
+//   - Insert s_wait_alu depctr_va_sdst(0) after v_readfirstlane_b32 / v_readlane_b32
+//   - Stub GFX11-only 8-VGPR MoE *_id_wmma kernels (gated off at dispatch when state->is_gfx12)
+static void lower_gfx11_to_gfx12(std::string & asm_src) {
+    auto is_gfx11_only_moe_wmma = [](const std::string & name) -> bool {
+        return name == "mul_mat_id_wmma_bf16" ||
+               name == "mul_mat_id_wmma_f16" ||
+               name == "mul_mat_id_wmma_q8_0" ||
+               name == "mul_mat_id_wmma_q8_0_t32" ||
+               name == "mul_mat_id_wmma_q4_K_t32" ||
+               name == "mul_mat_id_wmma_pq4_1_t32" ||
+               name == "bitcos_mul_mat_id_wmma" ||
+               name == "flute_lut_mul_mat_id_wmma" ||
+               name == "qtip_mul_mat_r2_id_wmma";
+    };
+
+    std::string out;
+    out.reserve(asm_src.size() + 65536);
+    size_t pos = 0;
+    bool in_kernel = false;
+    bool is_stub = false;
+    bool has_wg_x = false, has_wg_y = false, has_wg_z = false;
+    bool emitted_prologue = false;
+
+    while (pos < asm_src.size()) {
+        size_t nl = asm_src.find('\n', pos);
+        if (nl == std::string::npos) nl = asm_src.size();
+        std::string line = asm_src.substr(pos, nl - pos);
+        pos = (nl < asm_src.size()) ? nl + 1 : nl;
+
+        if (line.rfind(".kernel ", 0) == 0) {
+            in_kernel = true;
+            std::string kname = line.substr(8);
+            while (!kname.empty() && (kname.back() == ' ' || kname.back() == '\t' || kname.back() == '\r')) {
+                kname.pop_back();
+            }
+            is_stub = is_gfx11_only_moe_wmma(kname);
+            has_wg_x = has_wg_y = has_wg_z = false;
+            emitted_prologue = false;
+            out += line;
+            out += '\n';
+            continue;
+        }
+        if (line.rfind(".end_kernel", 0) == 0) {
+            if (is_stub && !emitted_prologue) {
+                out += "  s_endpgm\n";
+            }
+            in_kernel = false;
+            is_stub = false;
+            out += line;
+            out += '\n';
+            continue;
+        }
+        if (!in_kernel) {
+            out += line;
+            out += '\n';
+            continue;
+        }
+
+        size_t f = line.find_first_not_of(" \t\r");
+        if (f == std::string::npos || line[f] == ';') {
+            if (!is_stub) {
+                out += line;
+                out += '\n';
+            }
+            continue;
+        }
+
+        size_t semi = line.find(';');
+        std::string code = (semi == std::string::npos) ? line.substr(f) : line.substr(f, semi - f);
+        while (!code.empty() && (code.back() == ' ' || code.back() == '\t' || code.back() == '\r')) {
+            code.pop_back();
+        }
+        const bool is_label = (!code.empty() && code.back() == ':');
+        if (code[0] == '.' && !is_label) {
+            if (code.rfind(".workgroup_id", 0) == 0) {
+                size_t p = 13;
+                while (p < code.size()) {
+                    while (p < code.size() && (code[p] == ' ' || code[p] == '\t')) ++p;
+                    if (p >= code.size()) break;
+                    size_t e = p;
+                    while (e < code.size() && code[e] != ' ' && code[e] != '\t') ++e;
+                    std::string tok = code.substr(p, e - p);
+                    if (tok == "x") has_wg_x = true;
+                    else if (tok == "y") has_wg_y = true;
+                    else if (tok == "z") has_wg_z = true;
+                    p = e;
+                }
+            }
+            out += line;
+            out += '\n';
+            continue;
+        }
+
+        if (is_stub) {
+            if (!emitted_prologue) {
+                out += "  s_endpgm\n";
+                emitted_prologue = true;
+            }
+            continue;
+        }
+
+        if (!emitted_prologue) {
+            emitted_prologue = true;
+            int reg = 2;
+            if (has_wg_x) {
+                out += "  s_mov_b32 s" + std::to_string(reg++) + ", ttmp9\n";
+            }
+            if (has_wg_y) {
+                if (has_wg_z) {
+                    out += "  s_and_b32 s" + std::to_string(reg++) + ", ttmp7, 0xffff\n";
+                } else {
+                    out += "  s_mov_b32 s" + std::to_string(reg++) + ", ttmp7\n";
+                }
+            }
+            if (has_wg_z) {
+                out += "  s_lshr_b32 s" + std::to_string(reg++) + ", ttmp7, 16\n";
+            }
+        }
+
+        if (is_label) {
+            out += line;
+            out += '\n';
+            continue;
+        }
+
+        size_t sp = code.find_first_of(" \t");
+        std::string mnem = (sp == std::string::npos) ? code : code.substr(0, sp);
+        std::string rest = (sp == std::string::npos) ? std::string() : code.substr(sp);
+
+        if (mnem == "buffer_gl0_inv") {
+            out += "  global_inv scope:SCOPE_DEV\n";
+            continue;
+        }
+        if (mnem == "s_gl1_inv") {
+            continue;
+        }
+        if (mnem == "s_barrier") {
+            out += "  s_barrier_signal -1\n  s_barrier_wait -1\n";
+            continue;
+        }
+        if (mnem == "s_waitcnt_vscnt") {
+            unsigned cnt = 0;
+            size_t comma = rest.find(',');
+            if (comma != std::string::npos) {
+                cnt = static_cast<unsigned>(std::strtoul(rest.c_str() + comma + 1, nullptr, 0));
+            }
+            out += "  s_wait_storecnt " + std::to_string(cnt) + "\n";
+            continue;
+        }
+        if (mnem == "s_waitcnt") {
+            size_t vpos = rest.find("vmcnt(");
+            if (vpos != std::string::npos) {
+                unsigned n = static_cast<unsigned>(std::strtoul(rest.c_str() + vpos + 6, nullptr, 0));
+                if (n > 63u) n = 63u;
+                out += "  s_wait_loadcnt " + std::to_string(n) + "\n";
+            }
+            size_t lpos = rest.find("lgkmcnt(");
+            if (lpos != std::string::npos) {
+                unsigned m = static_cast<unsigned>(std::strtoul(rest.c_str() + lpos + 8, nullptr, 0));
+                unsigned dm = (m > 63u) ? 63u : m;
+                unsigned km = (m > 31u) ? 31u : m;
+                out += "  s_wait_dscnt " + std::to_string(dm) + "\n";
+                out += "  s_wait_kmcnt " + std::to_string(km) + "\n";
+            }
+            size_t epos = rest.find("expcnt(");
+            if (epos != std::string::npos) {
+                unsigned e = static_cast<unsigned>(std::strtoul(rest.c_str() + epos + 7, nullptr, 0));
+                if (e > 7u) e = 7u;
+                out += "  s_wait_expcnt " + std::to_string(e) + "\n";
+            }
+            continue;
+        }
+
+        if (mnem.rfind("global_load_", 0) == 0 || mnem.rfind("s_load_", 0) == 0 || mnem.rfind("ds_load_", 0) == 0) {
+            const bool add_scope = (mnem.rfind("global_load_", 0) == 0 || mnem.rfind("s_load_", 0) == 0);
+            bool had_coh = false;
+            std::string rebuilt;
+            rebuilt.reserve(code.size() + 20);
+            size_t p = 0;
+            while (p < code.size()) {
+                while (p < code.size() && (code[p] == ' ' || code[p] == '\t')) ++p;
+                if (p >= code.size()) break;
+                size_t e = p;
+                while (e < code.size() && code[e] != ' ' && code[e] != '\t') ++e;
+                std::string tok = code.substr(p, e - p);
+                if (tok == "glc" || tok == "dlc" || tok == "slc") {
+                    had_coh = true;
+                } else {
+                    if (!rebuilt.empty()) rebuilt += ' ';
+                    rebuilt += tok;
+                }
+                p = e;
+            }
+            if (add_scope && had_coh && rebuilt.find("scope:") == std::string::npos) {
+                rebuilt += " scope:SCOPE_DEV";
+            }
+            out += "  ";
+            out += rebuilt;
+            out += '\n';
+            continue;
+        }
+
+        out += line;
+        out += '\n';
+        if (mnem == "v_readfirstlane_b32" || mnem == "v_readlane_b32") {
+            out += "  s_wait_alu depctr_va_sdst(0)\n";
+        }
+    }
+
+    asm_src.swap(out);
 }
 
 static bool init_device_state_locked(kiln_device_state * state) {
@@ -552,8 +776,8 @@ static bool init_device_state_locked(kiln_device_state * state) {
 
     struct kiln_gpu_ip_info gfx_ip = {};
     if (kiln_gpu_ip_info(state->gpu, KILN_HW_IP_GFX, 0, &gfx_ip) == 0) {
-        if (gfx_ip.major != 11u) {
-            GGML_LOG_WARN("KILN: GPU GFX IP %u.%u is not GFX11 (in-process kernels require GFX11)\n",
+        if (gfx_ip.major != 11u && gfx_ip.major != 12u) {
+            GGML_LOG_WARN("KILN: GPU GFX IP %u.%u is not GFX11/GFX12 (in-process kernels require GFX11 or GFX12)\n",
                           gfx_ip.major, gfx_ip.minor);
             kiln_hetero_close(state->hetero);
             state->hetero = nullptr;
@@ -561,6 +785,7 @@ static bool init_device_state_locked(kiln_device_state * state) {
             state->npu = nullptr;
             return false;
         }
+        state->is_gfx12 = (gfx_ip.major == 12u);
     }
 
     (void) kiln_gpu_get_identity(state->gpu, &state->gpu_id);
@@ -570,13 +795,17 @@ static bool init_device_state_locked(kiln_device_state * state) {
 
     struct kiln_gpu_memory mem = {};
     if (kiln_gpu_get_memory(state->gpu, &mem) == 0) {
-        // Strix Halo / APUs expose a large GTT pool alongside a smaller UMA VRAM carveout (or have an NPU).
-        state->is_igpu = state->has_npu || (mem.gtt_total > mem.vram_total);
+        // Strix Halo / APUs expose an NPU or a small UMA VRAM carveout beside a large GTT pool;
+        // discrete GFX12 GPUs (e.g. Radeon AI PRO R9700, 32 GiB VRAM) are dedicated VRAM GPUs.
+        state->is_igpu = state->has_npu || (!state->is_gfx12 && mem.gtt_total > mem.vram_total);
     } else {
         state->is_igpu = state->has_npu;
     }
 
     state->target_name = detect_gfx_target(state->gpu);
+    if (state->target_name.rfind("gfx12", 0) == 0) {
+        state->is_gfx12 = true;
+    }
 
     // Assemble the full GFX11 kernel suite in memory (zero ROCm/HIP/LLVM required).
     // Apply shader-level glc/dlc coherence by default so KFD async dispatches can use
@@ -760,13 +989,17 @@ static bool init_device_state_locked(kiln_device_state * state) {
         }
         asm_src.swap(out);
     }
+    if (state->is_gfx12) {
+        lower_gfx11_to_gfx12(asm_src);
+    }
     unsigned char * co_img = nullptr;
     size_t co_size = 0;
     struct kiln_co_diag diag = {};
     rc = kiln_co_assemble_source(asm_src.c_str(), &co_img, &co_size, &diag);
     if (rc != 0 || !co_img) {
-        GGML_LOG_ERROR("KILN: failed to assemble GFX11 kernels for %s (rc=%d, line=%u: %s | '%s')\n",
-                       state->target_name.c_str(), rc, diag.line, diag.message, diag.text);
+        GGML_LOG_ERROR("KILN: failed to assemble %s kernels for %s (rc=%d, line=%u: %s | '%s')\n",
+                       state->is_gfx12 ? "GFX12" : "GFX11", state->target_name.c_str(),
+                       rc, diag.line, diag.message, diag.text);
         kiln_hetero_close(state->hetero);
         state->hetero = nullptr;
         state->gpu = nullptr;
@@ -777,7 +1010,8 @@ static bool init_device_state_locked(kiln_device_state * state) {
     rc = kiln_gpu_code_object_load(state->gpu, co_img, co_size, &state->code_obj);
     std::free(co_img);
     if (rc != 0 || !state->code_obj) {
-        GGML_LOG_ERROR("KILN: failed to load GFX11 code object (rc=%d)\n", rc);
+        GGML_LOG_ERROR("KILN: failed to load %s code object (rc=%d)\n",
+                       state->is_gfx12 ? "GFX12" : "GFX11", rc);
         kiln_hetero_close(state->hetero);
         state->hetero = nullptr;
         state->gpu = nullptr;
@@ -1146,8 +1380,8 @@ static bool init_device_state_locked(kiln_device_state * state) {
     for (size_t p = 0; (p = asm_src.find("\n.kernel ", p)) != std::string::npos; p += 9) {
         ++n_kernels_asm;
     }
-    GGML_LOG_INFO("KILN: initialized %s (%zu GFX11 kernels assembled in-memory, %zu bytes)\n",
-                  state->dev_desc.c_str(), n_kernels_asm, co_size);
+    GGML_LOG_INFO("KILN: initialized %s (%zu %s kernels assembled in-memory, %zu bytes)\n",
+                  state->dev_desc.c_str(), n_kernels_asm, state->is_gfx12 ? "GFX12" : "GFX11", co_size);
     return true;
 }
 
@@ -1492,11 +1726,17 @@ static bool fits_u32(int64_t v) {
     return v >= 0 && v <= static_cast<int64_t>(UINT32_MAX);
 }
 
+static bool fits_g12_yz(int64_t v, bool is_gfx12) {
+    // On GFX12 (RDNA4), 3D kernels pack workgroup_id.y (bits 15:0) and workgroup_id.z (bits 31:16)
+    // into a single 32-bit architected SGPR (ttmp7), limiting each axis to 65535 workgroups.
+    return is_gfx12 ? (v >= 0 && v <= 65535) : fits_u32(v);
+}
+
 static bool fits_u32_size(size_t v) {
     return v <= static_cast<size_t>(UINT32_MAX);
 }
 
-static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
+static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 = false) {
     if (!op) {
         return false;
     }
@@ -1570,7 +1810,6 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q4_0:
                 case GGML_TYPE_Q4_K:
-                case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
                 case GGML_TYPE_PQ4_1:
                     break;
@@ -1586,7 +1825,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
                 (src0->ne[0] % 32 != 0)) {
                 return false;
             }
-            if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) &&
+            if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
                 (src0->ne[0] % 256 != 0)) {
                 return false;
             }
@@ -1597,7 +1836,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
                 return false;
             }
             return fits_u32(src0->ne[0]) && fits_u32(src0->ne[1]) && fits_u32(src0->ne[2]) &&
-                   fits_u32(op->ne[1]) && fits_u32(op->ne[2]) &&
+                   fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(src0->nb[2]) &&
                    fits_u32_size(src1->nb[1]) && fits_u32_size(src1->nb[2]) &&
                    fits_u32_size(ids->nb[0])  && fits_u32_size(ids->nb[1]) &&
@@ -1629,7 +1868,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
                 (op->ne[2] % src1->ne[2] != 0) || (op->ne[3] % src1->ne[3] != 0)) {
                 return false;
             }
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
+                   fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[0]) && fits_u32_size(src0->nb[1]) &&
                    fits_u32_size(src1->nb[0]) && fits_u32_size(src1->nb[1]) &&
                    fits_u32_size(op->nb[0])   && fits_u32_size(op->nb[1]);
@@ -1712,7 +1952,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
             if (map_cpy_mode(src0->type, op->type) < 0) return false;
             const bool same_shape = ggml_are_same_shape(src0, op);
             if (same_shape) {
-                return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
+                return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
+                       fits_g12_yz(op->ne[2], is_gfx12) &&
                        fits_u32_size(src0->nb[0]) && fits_u32_size(src0->nb[1]) &&
                        fits_u32_size(op->nb[0])   && fits_u32_size(op->nb[1]);
             }
@@ -1720,7 +1961,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
             // When dst is contiguous (always true for CONT, and common for CPY), we can
             // iterate src0's 4D slices directly into flat contiguous dst!
             if (ggml_is_contiguous(op)) {
-                return fits_u32(src0->ne[0]) && fits_u32(src0->ne[1]) &&
+                return fits_u32(src0->ne[0]) && fits_g12_yz(src0->ne[1], is_gfx12) &&
+                       fits_g12_yz(src0->ne[2], is_gfx12) &&
                        fits_u32_size(src0->nb[0]) && fits_u32_size(src0->nb[1]) &&
                        fits_u32(src0->ne[0] * ggml_type_size(op->type));
             }
@@ -1741,7 +1983,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
                 return false;
             }
             if (src0->ne[2] <= 0 || src0->ne[3] <= 0) return false;
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
+                   fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(src1->nb[0]) &&
                    fits_u32_size(op->nb[1]);
         }
@@ -1856,7 +2099,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
             const int32_t dim = ggml_get_op_params_i32(op, 0);
             if (dim < 0 || dim > 3) return false;
             return fits_u32(src0->ne[0]) && fits_u32(src1->ne[0]) &&
-                   fits_u32(src0->ne[1]) && fits_u32(src1->ne[1]) &&
+                   fits_g12_yz(src0->ne[1], is_gfx12) && fits_g12_yz(src1->ne[1], is_gfx12) &&
+                   fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[0]) && fits_u32_size(src0->nb[1]) &&
                    fits_u32_size(src1->nb[0]) && fits_u32_size(src1->nb[1]) &&
                    fits_u32_size(op->nb[0])   && fits_u32_size(op->nb[1]);
@@ -1890,8 +2134,9 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
             const int32_t lp2 = ggml_get_op_params_i32(op, 4);
             const int32_t lp3 = ggml_get_op_params_i32(op, 6);
             if (lp0 < 0 || lp1 < 0 || lp2 < 0 || lp3 < 0) return false;
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
-                   fits_u32(src0->ne[0]) && fits_u32(src0->ne[1]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
+                   fits_u32(src0->ne[0]) && fits_g12_yz(src0->ne[1], is_gfx12) &&
+                   fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(op->nb[1]);
         }
 
@@ -1907,7 +2152,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op) {
             if (src0->nb[0] != sizeof(float) || src1->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) {
                 return false;
             }
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) && fits_u32(op->ne[2]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
+                   fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(src0->nb[2]) &&
                    fits_u32_size(src1->nb[1]) && fits_u32_size(ids->nb[0]) &&
                    fits_u32_size(ids->nb[1])  && fits_u32_size(op->nb[1]) &&
@@ -2786,7 +3032,7 @@ static enum ggml_status dispatch_bitcos_locked(kiln_device_state * state,
         bufs[nbufs++] = bocv;
     }
 
-    if (is_id && n_tok >= 4u && n_expert <= 1024u && n_used <= 256u) {
+    if (!state->is_gfx12 && is_id && n_tok >= 4u && n_expert <= 1024u && n_used <= 256u) {
         uint64_t tva = 0;
         kiln_gpu_buffer * tbo = nullptr;
         uint32_t max_tasks = 0;
@@ -2905,7 +3151,7 @@ static enum ggml_status dispatch_qtip_locked(kiln_device_state * state,
     }
 
     static const bool disable_qtip_wmma = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
-    if (is_id && !disable_qtip_wmma && R == 2u && L <= 10u && (n_words % 4u) == 0u &&
+    if (!state->is_gfx12 && is_id && !disable_qtip_wmma && R == 2u && L <= 10u && (n_words % 4u) == 0u &&
         n_tok >= 8u && n_expert <= 1024u && n_used <= 256u) {
         uint64_t tva = 0;
         kiln_gpu_buffer * tbo = nullptr;
@@ -3096,7 +3342,7 @@ static enum ggml_status dispatch_flute_locked(kiln_device_state * state,
 
     static const bool enable_flute_wmma = (std::getenv("GGML_KILN_FLUTE_WMMA") == nullptr ||
                                            std::getenv("GGML_KILN_FLUTE_WMMA")[0] != '0');
-    if (is_id && is_4bit && enable_flute_wmma && n_tok >= 8u &&
+    if (!state->is_gfx12 && is_id && is_4bit && enable_flute_wmma && n_tok >= 8u &&
         (ka.n_words & 1u) == 0u && (ka.rank % 16u) == 0u &&
         n_expert <= 1024u && n_used <= 256u) {
         uint64_t tva = 0;
@@ -3685,7 +3931,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             static const bool disable_wmma_id = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
             int wmma_id_kidx = -1;
             uint32_t wmma_batch = 16u;
-            if (!disable_wmma_id && n_tok >= 8u && ka.n_expert <= 1024u && n_used <= 256u) {
+            if (!state->is_gfx12 && !disable_wmma_id && n_tok >= 8u && ka.n_expert <= 1024u && n_used <= 256u) {
                 if (src0->type == GGML_TYPE_BF16 && (ka.K % 16u) == 0u) {
                     wmma_id_kidx = state->kernels.mul_mat_id_wmma_bf16;
                     wmma_batch   = 32u;
@@ -11065,7 +11311,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                 kiln_gpu_buffer * mbufs[5] = { bo_sew, bo_x, bo_seslot, bo_out, nullptr };
                                 static const bool disable_wmma_id = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
                                 if (se_is_16b) {
-                                    if (!disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u) {
+                                    if (!state->is_gfx12 && !disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u) {
                                         uint64_t tva = 0;
                                         kiln_gpu_buffer * tbo = nullptr;
                                         uint32_t max_tasks = 0;
@@ -12038,7 +12284,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                 kiln_gpu_buffer * mbufs[5] = { bo_sew, bo_x, bo_seslot, bo_out, nullptr };
                                 static const bool disable_wmma_id = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
                                 bool dispatched_wmma = false;
-                                if (!disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u &&
+                                if (!state->is_gfx12 && !disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u &&
                                     (se_is_16b || se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_PQ4_1 || se_w->type == GGML_TYPE_Q8_0)) {
                                     uint64_t tva = 0;
                                     kiln_gpu_buffer * tbo = nullptr;
@@ -12273,7 +12519,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                             kiln_gpu_buffer * mbufs[5] = { bo_sew, bo_x, bo_seslot, bo_out, nullptr };
                             static const bool disable_wmma_id = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
                             bool dispatched_wmma = false;
-                            if (!disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u &&
+                            if (!state->is_gfx12 && !disable_wmma_id && n_tok >= 8u && mka.n_expert <= 1024u && n_used <= 256u &&
                                 (se_is_16b || se_w->type == GGML_TYPE_Q4_K || se_w->type == GGML_TYPE_PQ4_1 || se_w->type == GGML_TYPE_Q8_0)) {
                                 uint64_t tva = 0;
                                 kiln_gpu_buffer * tbo = nullptr;
@@ -12933,7 +13179,10 @@ static void ggml_backend_kiln_device_get_memory(ggml_backend_dev_t dev,
     }
     struct kiln_gpu_memory mem = {};
     if (kiln_gpu_get_memory(state->gpu, &mem) == 0) {
-        if (mem.gtt_total > 0) {
+        if (!state->is_igpu && mem.vram_total > 0) {
+            *total = static_cast<size_t>(mem.vram_total);
+            *free  = static_cast<size_t>(mem.vram_total > mem.vram_used ? (mem.vram_total - mem.vram_used) : 0u);
+        } else if (mem.gtt_total > 0) {
             *total = static_cast<size_t>(mem.gtt_total);
             *free  = static_cast<size_t>(mem.gtt_total > mem.gtt_used ? (mem.gtt_total - mem.gtt_used) : 0u);
         } else {
@@ -13002,8 +13251,8 @@ static ggml_backend_t ggml_backend_kiln_device_init_backend(ggml_backend_dev_t d
 
 static bool ggml_backend_kiln_device_supports_op(ggml_backend_dev_t dev,
                                                    const struct ggml_tensor * op) {
-    GGML_UNUSED(dev);
-    const bool ok = kiln_supports_op_impl(op);
+    auto * state = dev ? static_cast<kiln_device_state *>(dev->context) : nullptr;
+    const bool ok = kiln_supports_op_impl(op, state && state->is_gfx12);
     if (!ok && op && std::getenv("GGML_KILN_LOG_UNSUPPORTED") != nullptr) {
         const char * s0t = op->src[0] ? ggml_type_name(op->src[0]->type) : "-";
         const char * s1t = op->src[1] ? ggml_type_name(op->src[1]->type) : "-";

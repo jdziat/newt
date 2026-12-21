@@ -13,6 +13,7 @@
 // and KV-cache slices work with zero extra allocations.
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "kiln-kernels-fast.hpp"
@@ -3016,7 +3017,8 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
 .end_kernel
 )ASM";
 
-    append_fast_matmul_kernels(s);
+    const bool is_gfx12 = (target_name != nullptr && std::strncmp(target_name, "gfx12", 5) == 0);
+    append_fast_matmul_kernels(s, is_gfx12);
     append_extra_op_kernels(s);
     append_qwen_kernels(s);
     append_quant_kernels(s);
