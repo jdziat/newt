@@ -53,6 +53,7 @@ struct kiln_kernel_table {
     int mul_mat_vec4_bf16    = -1;
     int mul_mat_vec4_q8_0    = -1;
     int mul_mat_vec4_q4_0    = -1;
+    int mul_mat_vec4_mxfp4   = -1;
     int mul_mat_vec4_q4_K    = -1;
     int mul_mat_vec4_q6_K    = -1;
 
@@ -62,6 +63,7 @@ struct kiln_kernel_table {
     int mul_mat_id_vec4_q8_0 = -1;
     int mul_mat_id_vec4_q8_0_se = -1;
     int mul_mat_id_vec4_q4_0 = -1;
+    int mul_mat_id_vec4_mxfp4 = -1;
     int mul_mat_id_vec4_q4_K = -1;
     int mul_mat_id_vec4_q6_K = -1;
 
@@ -1111,6 +1113,7 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.mul_mat_vec4_bf16    = find_k("mul_mat_vec4_bf16");
     state->kernels.mul_mat_vec4_q8_0    = find_k("mul_mat_vec4_q8_0");
     state->kernels.mul_mat_vec4_q4_0    = find_k("mul_mat_vec4_q4_0");
+    state->kernels.mul_mat_vec4_mxfp4   = find_k("mul_mat_vec4_mxfp4");
     state->kernels.mul_mat_vec4_q4_K    = find_k("mul_mat_vec4_q4_K");
     state->kernels.mul_mat_vec4_q6_K    = find_k("mul_mat_vec4_q6_K");
 
@@ -1120,6 +1123,7 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.mul_mat_id_vec4_q8_0 = find_k("mul_mat_id_vec4_q8_0");
     state->kernels.mul_mat_id_vec4_q8_0_se = find_k("mul_mat_id_vec4_q8_0_se");
     state->kernels.mul_mat_id_vec4_q4_0 = find_k("mul_mat_id_vec4_q4_0");
+    state->kernels.mul_mat_id_vec4_mxfp4 = find_k("mul_mat_id_vec4_mxfp4");
     state->kernels.mul_mat_id_vec4_q4_K = find_k("mul_mat_id_vec4_q4_K");
     state->kernels.mul_mat_id_vec4_q6_K = find_k("mul_mat_id_vec4_q6_K");
 
@@ -1331,10 +1335,12 @@ static bool init_device_state_locked(kiln_device_state * state) {
         state->kernels.get_rows     < 0 || state->kernels.set_rows     < 0 ||
         state->kernels.mul_mat_vec4_f32     < 0 || state->kernels.mul_mat_vec4_f16     < 0 ||
         state->kernels.mul_mat_vec4_bf16    < 0 || state->kernels.mul_mat_vec4_q8_0    < 0 ||
-        state->kernels.mul_mat_vec4_q4_0    < 0 || state->kernels.mul_mat_vec4_q4_K    < 0 ||
+        state->kernels.mul_mat_vec4_q4_0    < 0 || state->kernels.mul_mat_vec4_mxfp4   < 0 ||
+        state->kernels.mul_mat_vec4_q4_K    < 0 ||
         state->kernels.mul_mat_vec4_q6_K    < 0 || state->kernels.mul_mat_id_vec4_f32  < 0 ||
         state->kernels.mul_mat_id_vec4_f16  < 0 || state->kernels.mul_mat_id_vec4_bf16 < 0 ||
-        state->kernels.mul_mat_id_vec4_q8_0 < 0 || state->kernels.mul_mat_id_vec4_q8_0_se < 0 || state->kernels.mul_mat_id_vec4_q4_0 < 0 ||
+        state->kernels.mul_mat_id_vec4_q8_0 < 0 || state->kernels.mul_mat_id_vec4_q8_0_se < 0 ||
+        state->kernels.mul_mat_id_vec4_q4_0 < 0 || state->kernels.mul_mat_id_vec4_mxfp4 < 0 ||
         state->kernels.mul_mat_id_vec4_q4_K < 0 || state->kernels.mul_mat_id_vec4_q6_K < 0 ||
         state->kernels.mul_mat_tile64_f32   < 0 || state->kernels.mul_mat_tile64_f16   < 0 ||
         state->kernels.mul_mat_tile64_bf16  < 0 || state->kernels.mul_mat_tile64_q8_0  < 0 ||
@@ -1921,6 +1927,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 case GGML_TYPE_BF16:
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q4_0:
+                case GGML_TYPE_MXFP4:
                 case GGML_TYPE_Q4_K:
                 case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
@@ -1934,7 +1941,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 op->nb[0]   != sizeof(float)) {
                 return false;
             }
-            if ((src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0) &&
+            if ((src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_MXFP4) &&
                 (src0->ne[0] % 32 != 0)) {
                 return false;
             }
@@ -1971,6 +1978,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 case GGML_TYPE_BF16:
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q4_0:
+                case GGML_TYPE_MXFP4:
                 case GGML_TYPE_Q4_K:
                 case GGML_TYPE_Q6_K:
                 case GGML_TYPE_PQ4_1:
@@ -1983,7 +1991,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 op->nb[0]   != sizeof(float)) {
                 return false;
             }
-            if ((src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0) &&
+            if ((src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_MXFP4) &&
                 (src0->ne[0] % 32 != 0)) {
                 return false;
             }
@@ -4068,7 +4076,8 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         kidx = state->kernels.mul_mat_vec4_q8_0;
                     }
                     break;
-                case GGML_TYPE_Q4_0: kidx = state->kernels.mul_mat_vec4_q4_0; k_arg /= 32u; break;
+                case GGML_TYPE_Q4_0:  kidx = state->kernels.mul_mat_vec4_q4_0;  k_arg /= 32u; break;
+                case GGML_TYPE_MXFP4: kidx = state->kernels.mul_mat_vec4_mxfp4; k_arg /= 32u; break;
                 case GGML_TYPE_Q4_K:
                     k_arg /= 256u;
                     if (N <= 256u) {
@@ -4300,7 +4309,8 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                     if (use_w32) { kidx = state->kernels.mul_mat_id_w32_q8_0; id_wg = 64u; }
                     else { kidx = state->kernels.mul_mat_id_vec4_q8_0; }
                     break;
-                case GGML_TYPE_Q4_0: kidx = state->kernels.mul_mat_id_vec4_q4_0; k_arg /= 32u; break;
+                case GGML_TYPE_Q4_0:  kidx = state->kernels.mul_mat_id_vec4_q4_0;  k_arg /= 32u; break;
+                case GGML_TYPE_MXFP4: kidx = state->kernels.mul_mat_id_vec4_mxfp4; k_arg /= 32u; break;
                 case GGML_TYPE_Q4_K:
                     kidx = state->kernels.mul_mat_id_w32_q4_K;
                     id_wg = 128u;
