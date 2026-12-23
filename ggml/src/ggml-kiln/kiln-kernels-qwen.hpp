@@ -85,6 +85,46 @@ struct alignas(8) ka_kda_step_t {
 };
 static_assert(sizeof(ka_kda_step_t) == 184, "ka_kda_step_t size");
 
+struct alignas(8) ka_gated_delta_net_t {
+    uint64_t q_va;               // 0x00: F32 [S_v, H_k, T, B_q]
+    uint64_t k_va;               // 0x08: F32 [S_v, H_k, T, B_k]
+    uint64_t v_va;               // 0x10: F32 [S_v, H, T, B]
+    uint64_t g_va;               // 0x18: F32 [1 or S_v, H, T, B]
+    uint64_t beta_va;            // 0x20: F32 [1, H, T, B]
+    uint64_t state_va;           // 0x28: F32 [S_v, S_v, H, B]
+    uint64_t dst_va;             // 0x30: F32 attn_out [S_v, H, T, B]
+    uint64_t s_out_va;           // 0x38: F32 state_out base
+    uint32_t S_v;                // 0x40: 16, 32, 64, 128
+    uint32_t H;                  // 0x44
+    uint32_t H_k;                // 0x48 (q->ne[1])
+    uint32_t T;                  // 0x4c (n_tokens)
+    uint32_t B;                  // 0x50 (n_seqs)
+    uint32_t rq3;                // 0x54 (B / q->ne[3])
+    uint32_t rk3;                // 0x58 (B / k->ne[3])
+    uint32_t flags;              // 0x5c (bit0 = kda, bit1 = replay, bit2 = keep_committed)
+    float    scale;              // 0x60 (1.0f / sqrtf(S_v))
+    uint32_t K;                  // 0x64 (snapshot slots >= 1)
+    uint32_t s_seq_stride_bytes; // 0x68
+    uint32_t s_snap_lo;          // 0x6c
+    uint32_t q_nb1;              // 0x70
+    uint32_t q_nb2;              // 0x74
+    uint32_t q_nb3;              // 0x78
+    uint32_t k_nb1;              // 0x7c
+    uint32_t k_nb2;              // 0x80
+    uint32_t k_nb3;              // 0x84
+    uint32_t v_nb1;              // 0x88
+    uint32_t v_nb2;              // 0x8c
+    uint32_t v_nb3;              // 0x90
+    uint32_t g_nb1;              // 0x94
+    uint32_t g_nb2;              // 0x98
+    uint32_t g_nb3;              // 0x9c
+    uint32_t b_nb1;              // 0xa0
+    uint32_t b_nb2;              // 0xa4
+    uint32_t b_nb3;              // 0xa8
+    uint32_t s_snap_hi;          // 0xac
+};
+static_assert(sizeof(ka_gated_delta_net_t) == 176, "ka_gated_delta_net_t size");
+
 struct alignas(8) ka_flash_attn_t {
     uint64_t q_va;         // 0:  F32 [DK, N_Q, H_Q, B]
     uint64_t k_va;         // 8:  F16/F32 [DK, N_KV, H_KV, B]
@@ -7897,6 +7937,484 @@ inline void append_qwen_kernels(std::string & s) {
 .Ltkm_extra_done:
   s_mov_b32 exec_lo, s50
 .Ltkm_done:
+  s_endpgm
+.end_kernel
+
+; =========================================================================
+; gated_delta_net_f32: grid = { H, B, S_v/4 }, wg = { 128, 1, 1 }
+;   4 wave32s per WG, each wave owns 1 column col = wg_z*4 + wave.
+;   State s_shard[0..3] stays in VGPRs v[4:7] across all T tokens (zero LDS,
+;   zero s_barrier, 100% coalesced b128/b64/b32 loads & stores).
+;   Supports S_v in {16, 32, 64, 128}, scalar GDN and vector KDA, K >= 1.
+; =========================================================================
+.kernel gated_delta_net_f32
+  .workgroup_id x y z
+  .vgprs 32
+  .sgprs 72
+  .kernarg_size 176
+  .max_workgroup_size 128
+  .arg by_value 0 176
+
+  s_load_b128 s[8:11],  s[0:1], 0x0       ; q_va, k_va
+  s_load_b128 s[12:15], s[0:1], 0x10      ; v_va, g_va
+  s_load_b128 s[16:19], s[0:1], 0x20      ; beta_va, state_va
+  s_load_b128 s[20:23], s[0:1], 0x30      ; dst_va, s_out_va
+  s_load_b128 s[24:27], s[0:1], 0x40      ; S_v, H, H_k, T
+  s_load_b128 s[28:31], s[0:1], 0x50      ; B, rq3, rk3, flags
+  s_load_b128 s[32:35], s[0:1], 0x60      ; scale, K, s_seq_stride_bytes, s_snap_lo
+  s_load_b128 s[36:39], s[0:1], 0x70      ; q_nb1, q_nb2, q_nb3, k_nb1
+  s_load_b128 s[40:43], s[0:1], 0x80      ; k_nb2, k_nb3, v_nb1, v_nb2
+  s_load_b128 s[44:47], s[0:1], 0x90      ; v_nb3, g_nb1, g_nb2, g_nb3
+  s_load_b128 s[48:51], s[0:1], 0xa0      ; b_nb1, b_nb2, b_nb3, s_snap_hi
+  s_waitcnt lgkmcnt(0)
+
+  ; flags bit 1 = replay mode: q_va holds src_n_rep (int32[B]); load T = src_n_rep[b] coherently!
+  s_bitcmp1_b32 s31, 1
+  s_cbranch_scc0 .Lgdn_not_rep
+  s_lshl_b32    s56, s3, 2
+  v_mov_b32_e32 v8,  s56
+  global_load_b32 v8, v8, s[8:9]
+  s_waitcnt vmcnt(0)
+  v_readfirstlane_b32 s27, v8
+.Lgdn_not_rep:
+
+  ; s2 = h, s3 = b, s4 = wg_z
+  ; hk = h % H_k -> s52
+  s_mov_b32 s52, s2
+.Lgdn_hkmod:
+  s_cmp_ge_u32 s52, s26
+  s_cbranch_scc0 .Lgdn_hkdone
+  s_sub_u32 s52, s52, s26
+  s_branch .Lgdn_hkmod
+.Lgdn_hkdone:
+
+  ; iq3 = b / rq3 -> s53
+  s_mov_b32 s53, 0
+  s_mov_b32 s56, s3
+.Lgdn_rqdiv:
+  s_cmp_lt_u32 s56, s29
+  s_cbranch_scc1 .Lgdn_rqdone
+  s_sub_u32 s56, s56, s29
+  s_add_u32 s53, s53, 1
+  s_branch .Lgdn_rqdiv
+.Lgdn_rqdone:
+
+  ; ik3 = b / rk3 -> s54
+  s_mov_b32 s54, 0
+  s_mov_b32 s56, s3
+.Lgdn_rkdiv:
+  s_cmp_lt_u32 s56, s30
+  s_cbranch_scc1 .Lgdn_rkdone
+  s_sub_u32 s56, s56, s30
+  s_add_u32 s54, s54, 1
+  s_branch .Lgdn_rkdiv
+.Lgdn_rkdone:
+
+  ; q_va += hk * q_nb1 + iq3 * q_nb3
+  s_mul_i32    s56, s52, s36
+  s_mul_hi_u32 s57, s52, s36
+  s_add_u32    s8,  s8,  s56
+  s_addc_u32   s9,  s9,  s57
+  s_mul_i32    s56, s53, s38
+  s_mul_hi_u32 s57, s53, s38
+  s_add_u32    s8,  s8,  s56
+  s_addc_u32   s9,  s9,  s57
+
+  ; k_va += hk * k_nb1 + ik3 * k_nb3
+  s_mul_i32    s56, s52, s39
+  s_mul_hi_u32 s57, s52, s39
+  s_add_u32    s10, s10, s56
+  s_addc_u32   s11, s11, s57
+  s_mul_i32    s56, s54, s41
+  s_mul_hi_u32 s57, s54, s41
+  s_add_u32    s10, s10, s56
+  s_addc_u32   s11, s11, s57
+
+  ; v_va += h * v_nb1 + b * v_nb3
+  s_mul_i32    s56, s2,  s42
+  s_mul_hi_u32 s57, s2,  s42
+  s_add_u32    s12, s12, s56
+  s_addc_u32   s13, s13, s57
+  s_mul_i32    s56, s3,  s44
+  s_mul_hi_u32 s57, s3,  s44
+  s_add_u32    s12, s12, s56
+  s_addc_u32   s13, s13, s57
+
+  ; g_va += h * g_nb1 + b * g_nb3
+  s_mul_i32    s56, s2,  s45
+  s_mul_hi_u32 s57, s2,  s45
+  s_add_u32    s14, s14, s56
+  s_addc_u32   s15, s15, s57
+  s_mul_i32    s56, s3,  s47
+  s_mul_hi_u32 s57, s3,  s47
+  s_add_u32    s14, s14, s56
+  s_addc_u32   s15, s15, s57
+
+  ; beta_va += h * b_nb1 + b * b_nb3
+  s_mul_i32    s56, s2,  s48
+  s_mul_hi_u32 s57, s2,  s48
+  s_add_u32    s16, s16, s56
+  s_addc_u32   s17, s17, s57
+  s_mul_i32    s56, s3,  s50
+  s_mul_hi_u32 s57, s3,  s50
+  s_add_u32    s16, s16, s56
+  s_addc_u32   s17, s17, s57
+
+  ; head_state_bytes = S_v * S_v * 4 -> s55
+  s_mul_i32    s55, s24, s24
+  s_lshl_b32   s55, s55, 2
+
+  ; state_va += b * s_seq_stride_bytes + h * head_state_bytes
+  s_mul_i32    s56, s3,  s34
+  s_mul_hi_u32 s57, s3,  s34
+  s_add_u32    s18, s18, s56
+  s_addc_u32   s19, s19, s57
+  s_mul_i32    s56, s2,  s55
+  s_mul_hi_u32 s57, s2,  s55
+  s_add_u32    s18, s18, s56
+  s_addc_u32   s19, s19, s57
+
+  ; s_out_va += (b * H + h) * head_state_bytes
+  s_mul_i32    s58, s3,  s25
+  s_add_u32    s58, s58, s2
+  s_mul_i32    s56, s58, s55
+  s_mul_hi_u32 s57, s58, s55
+  s_add_u32    s22, s22, s56
+  s_addc_u32   s23, s23, s57
+
+  ; dst_va += (b * T * H + h) * S_v * 4; attn_step_bytes = S_v * H * 4 -> s59
+  s_mul_i32    s56, s3,  s27              ; b * T
+  s_mul_i32    s56, s56, s25              ; b * T * H
+  s_add_u32    s56, s56, s2               ; b*T*H + h
+  s_lshl_b32   s58, s24, 2                ; S_v * 4
+  s_mul_i32    s59, s58, s25              ; S_v * H * 4
+  s_mul_i32    s60, s56, s58
+  s_mul_hi_u32 s61, s56, s58
+  s_add_u32    s20, s20, s60
+  s_addc_u32   s21, s21, s61
+
+  ; Thread coordinates: lane = v0 & 31, col = wg_z*4 + (v0 >> 5)
+  v_and_b32_e32     v1, 31, v0            ; lane
+  v_lshrrev_b32_e32 v2, 5,  v0            ; wave (0..3)
+  v_lshl_add_u32    v2, s4, 2, v2         ; col = wg_z*4 + wave
+  v_lshlrev_b32_e32 v3, 2,  v2            ; col_bytes = col * 4
+
+  ; elem_byte_off (v20) based on S_v: 128->lane*16, 64->lane*8, 32/16->lane*4
+  s_cmp_eq_u32 s24, 128
+  s_cbranch_scc1 .Lgdn_off128
+  s_cmp_eq_u32 s24, 64
+  s_cbranch_scc1 .Lgdn_off64
+  v_lshlrev_b32_e32 v20, 2, v1
+  s_branch .Lgdn_offok
+.Lgdn_off128:
+  v_lshlrev_b32_e32 v20, 4, v1
+  s_branch .Lgdn_offok
+.Lgdn_off64:
+  v_lshlrev_b32_e32 v20, 3, v1
+.Lgdn_offok:
+
+  ; state_off = col * (S_v * 4) + elem_byte_off -> v21
+  v_mul_lo_u32      v21, v2, s58
+  v_add_nc_u32_e32  v21, v21, v20
+
+  ; Load initial state s_shard into v[4:7]
+  v_mov_b32_e32 v4, 0
+  v_mov_b32_e32 v5, 0
+  v_mov_b32_e32 v6, 0
+  v_mov_b32_e32 v7, 0
+  s_cmp_eq_u32 s24, 128
+  s_cbranch_scc1 .Lgdn_lds128
+  s_cmp_eq_u32 s24, 64
+  s_cbranch_scc1 .Lgdn_lds64
+  s_cmp_eq_u32 s24, 32
+  s_cbranch_scc1 .Lgdn_lds32
+  ; S_v == 16: only lanes 0..15 load
+  v_cmp_gt_u32_e32 vcc_lo, 16, v1
+  s_and_saveexec_b32 s62, vcc_lo
+  global_load_b32 v4, v21, s[18:19]
+  s_waitcnt vmcnt(0)
+  s_mov_b32 exec_lo, s62
+  s_branch .Lgdn_ldsok
+.Lgdn_lds128:
+  global_load_b128 v[4:7], v21, s[18:19]
+  s_waitcnt vmcnt(0)
+  s_branch .Lgdn_ldsok
+.Lgdn_lds64:
+  global_load_b64  v[4:5], v21, s[18:19]
+  s_waitcnt vmcnt(0)
+  s_branch .Lgdn_ldsok
+.Lgdn_lds32:
+  global_load_b32  v4, v21, s[18:19]
+  s_waitcnt vmcnt(0)
+.Lgdn_ldsok:
+
+  ; t = 0 (s63)
+  s_mov_b32 s63, 0
+.Lgdn_tloop:
+  s_cmp_lt_u32 s63, s27
+  s_cbranch_scc0 .Lgdn_tdone
+
+  ; Load beta_val (coherent global_load_b32), v_val (per-wave col), q_reg (v[8:11]), k_reg (v[12:15])
+  v_mov_b32_e32   v24, 0
+  global_load_b32 v25, v24, s[16:17]      ; beta_val (coherent!)
+  global_load_b32 v22, v3,  s[12:13]      ; v_val = v[col]
+
+  v_mov_b32_e32 v8,  0
+  v_mov_b32_e32 v9,  0
+  v_mov_b32_e32 v10, 0
+  v_mov_b32_e32 v11, 0
+  v_mov_b32_e32 v12, 0
+  v_mov_b32_e32 v13, 0
+  v_mov_b32_e32 v14, 0
+  v_mov_b32_e32 v15, 0
+
+  s_cmp_eq_u32 s24, 128
+  s_cbranch_scc1 .Lgdn_ldk128
+  s_cmp_eq_u32 s24, 64
+  s_cbranch_scc1 .Lgdn_ldk64
+  s_cmp_eq_u32 s24, 32
+  s_cbranch_scc1 .Lgdn_ldk32
+  v_cmp_gt_u32_e32 vcc_lo, 16, v1
+  s_and_saveexec_b32 s62, vcc_lo
+  global_load_b32 v12, v20, s[10:11]
+  s_mov_b32 exec_lo, s62
+  s_branch .Lgdn_ldqchk
+.Lgdn_ldk128:
+  global_load_b128 v[12:15], v20, s[10:11]
+  s_branch .Lgdn_ldqchk
+.Lgdn_ldk64:
+  global_load_b64  v[12:13], v20, s[10:11]
+  s_branch .Lgdn_ldqchk
+.Lgdn_ldk32:
+  global_load_b32  v12, v20, s[10:11]
+.Lgdn_ldqchk:
+  s_bitcmp1_b32 s31, 1
+  s_cbranch_scc1 .Lgdn_ldqkok             ; replay mode: skip q load!
+  s_cmp_eq_u32 s24, 128
+  s_cbranch_scc1 .Lgdn_ldq128
+  s_cmp_eq_u32 s24, 64
+  s_cbranch_scc1 .Lgdn_ldq64
+  s_cmp_eq_u32 s24, 32
+  s_cbranch_scc1 .Lgdn_ldq32
+  v_cmp_gt_u32_e32 vcc_lo, 16, v1
+  s_and_saveexec_b32 s62, vcc_lo
+  global_load_b32 v8, v20, s[8:9]
+  s_mov_b32 exec_lo, s62
+  s_branch .Lgdn_ldqkok
+.Lgdn_ldq128:
+  global_load_b128 v[8:11], v20, s[8:9]
+  s_branch .Lgdn_ldqkok
+.Lgdn_ldq64:
+  global_load_b64  v[8:9],  v20, s[8:9]
+  s_branch .Lgdn_ldqkok
+.Lgdn_ldq32:
+  global_load_b32  v8, v20, s[8:9]
+.Lgdn_ldqkok:
+
+  ; Load & exp(g) into v[16:19]
+  s_and_b32    s57, s31, 1                ; kda?
+  s_cmp_eq_u32 s57, 0
+  s_cbranch_scc0 .Lgdn_kda_g
+
+  ; Scalar GDN: coherent load 1 float g_val, compute exp(g_val), splat
+  global_load_b32 v16, v24, s[14:15]
+  s_waitcnt    vmcnt(0)
+  v_readfirstlane_b32 s56, v25            ; beta_val -> s56
+  v_mul_f32_e32 v16, 0x3fb8aa3b, v16
+  v_exp_f32_e32 v16, v16
+  v_mov_b32_e32 v17, v16
+  v_mov_b32_e32 v18, v16
+  v_mov_b32_e32 v19, v16
+  s_branch .Lgdn_gok
+
+.Lgdn_kda_g:
+  v_mov_b32_e32 v16, 0
+  v_mov_b32_e32 v17, 0
+  v_mov_b32_e32 v18, 0
+  v_mov_b32_e32 v19, 0
+  s_cmp_eq_u32 s24, 128
+  s_cbranch_scc1 .Lgdn_ldg128
+  s_cmp_eq_u32 s24, 64
+  s_cbranch_scc1 .Lgdn_ldg64
+  s_cmp_eq_u32 s24, 32
+  s_cbranch_scc1 .Lgdn_ldg32
+  v_cmp_gt_u32_e32 vcc_lo, 16, v1
+  s_and_saveexec_b32 s62, vcc_lo
+  global_load_b32 v16, v20, s[14:15]
+  s_mov_b32 exec_lo, s62
+  s_branch .Lgdn_ldgd
+.Lgdn_ldg128:
+  global_load_b128 v[16:19], v20, s[14:15]
+  s_branch .Lgdn_ldgd
+.Lgdn_ldg64:
+  global_load_b64  v[16:17], v20, s[14:15]
+  s_branch .Lgdn_ldgd
+.Lgdn_ldg32:
+  global_load_b32  v16, v20, s[14:15]
+.Lgdn_ldgd:
+  s_waitcnt vmcnt(0)
+  v_readfirstlane_b32 s56, v25            ; beta_val -> s56
+  v_mul_f32_e32 v16, 0x3fb8aa3b, v16
+  v_exp_f32_e32 v16, v16
+  v_mul_f32_e32 v17, 0x3fb8aa3b, v17
+  v_exp_f32_e32 v17, v17
+  v_mul_f32_e32 v18, 0x3fb8aa3b, v18
+  v_exp_f32_e32 v18, v18
+  v_mul_f32_e32 v19, 0x3fb8aa3b, v19
+  v_exp_f32_e32 v19, v19
+
+.Lgdn_gok:
+  ; Scale state: s_shard[0..3] *= g_exp[0..3]
+  v_mul_f32_e32 v4, v4, v16
+  v_mul_f32_e32 v5, v5, v17
+  v_mul_f32_e32 v6, v6, v18
+  v_mul_f32_e32 v7, v7, v19
+
+  ; kv_shard = dot(s_shard, k_reg)
+  v_mul_f32_e32  v23, v4, v12
+  v_fmac_f32_e32 v23, v5, v13
+  v_fmac_f32_e32 v23, v6, v14
+  v_fmac_f32_e32 v23, v7, v15
+
+  ; Wave32 butterfly sum -> kv_col (v23)
+  ds_swizzle_b32 v24, v23 offset:0x401f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v23, v23, v24
+  ds_swizzle_b32 v24, v23 offset:0x201f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v23, v23, v24
+  ds_swizzle_b32 v24, v23 offset:0x101f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v23, v23, v24
+  ds_swizzle_b32 v24, v23 offset:0x081f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v23, v23, v24
+  ds_swizzle_b32 v24, v23 offset:0x041f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v23, v23, v24
+
+  ; delta_col = (v_val - kv_col) * beta_val
+  v_sub_f32_e32 v25, v22, v23
+  v_mul_f32_e32 v25, s56, v25
+
+  ; State update: s_shard += k_reg * delta_col
+  v_fmac_f32_e32 v4, v25, v12
+  v_fmac_f32_e32 v5, v25, v13
+  v_fmac_f32_e32 v6, v25, v14
+  v_fmac_f32_e32 v7, v25, v15
+
+  ; Replay mode (flags bit 1): skip q@s attn output store!
+  s_bitcmp1_b32 s31, 1
+  s_cbranch_scc1 .Lgdn_adv
+
+  ; attn_partial = dot(s_shard, q_reg)
+  v_mul_f32_e32  v26, v4, v8
+  v_fmac_f32_e32 v26, v5, v9
+  v_fmac_f32_e32 v26, v6, v10
+  v_fmac_f32_e32 v26, v7, v11
+
+  ; Wave32 butterfly sum -> attn_col (v26)
+  ds_swizzle_b32 v24, v26 offset:0x401f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v26, v26, v24
+  ds_swizzle_b32 v24, v26 offset:0x201f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v26, v26, v24
+  ds_swizzle_b32 v24, v26 offset:0x101f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v26, v26, v24
+  ds_swizzle_b32 v24, v26 offset:0x081f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v26, v26, v24
+  ds_swizzle_b32 v24, v26 offset:0x041f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32  v26, v26, v24
+
+  ; Lane 0 writes attn_out[col] = attn_col * scale
+  v_mul_f32_e32    v26, s32, v26
+  v_cmp_eq_u32_e32 vcc_lo, 0, v1
+  s_and_saveexec_b32 s62, vcc_lo
+  global_store_b32 v3, v26, s[20:21]
+  s_mov_b32 exec_lo, s62
+
+  ; Optional K > 1 snapshot store: slot = T - 1 - t; if slot < K store s_shard
+  s_cmp_gt_u32 s33, 1
+  s_cbranch_scc0 .Lgdn_adv
+  s_sub_u32    s64, s27, 1
+  s_sub_u32    s64, s64, s63              ; slot = T - 1 - t
+  s_cmp_lt_u32 s64, s33                   ; slot < K?
+  s_cbranch_scc0 .Lgdn_adv
+  ; slot_va = s_out_va + slot * (s_snap_hi:s_snap_lo) -> s[66:67]
+  s_mul_i32    s66, s64, s35
+  s_mul_hi_u32 s67, s64, s35
+  s_mul_i32    s65, s64, s51
+  s_add_u32    s67, s67, s65
+  s_add_u32    s66, s22, s66
+  s_addc_u32   s67, s23, s67
+  s_cmp_eq_u32 s24, 128
+  s_cbranch_scc1 .Lgdn_ks128
+  s_cmp_eq_u32 s24, 64
+  s_cbranch_scc1 .Lgdn_ks64
+  s_cmp_eq_u32 s24, 32
+  s_cbranch_scc1 .Lgdn_ks32
+  v_cmp_gt_u32_e32 vcc_lo, 16, v1
+  s_and_saveexec_b32 s62, vcc_lo
+  global_store_b32 v21, v4, s[66:67]
+  s_mov_b32 exec_lo, s62
+  s_branch .Lgdn_adv
+.Lgdn_ks128:
+  global_store_b128 v21, v[4:7], s[66:67]
+  s_branch .Lgdn_adv
+.Lgdn_ks64:
+  global_store_b64  v21, v[4:5], s[66:67]
+  s_branch .Lgdn_adv
+.Lgdn_ks32:
+  global_store_b32  v21, v4, s[66:67]
+
+.Lgdn_adv:
+  ; Advance per-token pointers
+  s_add_u32  s8,  s8,  s37
+  s_addc_u32 s9,  s9,  0
+  s_add_u32  s10, s10, s40
+  s_addc_u32 s11, s11, 0
+  s_add_u32  s12, s12, s43
+  s_addc_u32 s13, s13, 0
+  s_add_u32  s14, s14, s46
+  s_addc_u32 s15, s15, 0
+  s_add_u32  s16, s16, s49
+  s_addc_u32 s17, s17, 0
+  s_add_u32  s20, s20, s59
+  s_addc_u32 s21, s21, 0
+  s_add_u32  s63, s63, 1
+  s_branch .Lgdn_tloop
+
+.Lgdn_tdone:
+  ; If K > 1 or skip_state_write (flags bit 2, keep=true pass 2): skip final s_out store!
+  s_bitcmp1_b32 s31, 2
+  s_cbranch_scc1 .Lgdn_end
+  s_cmp_gt_u32 s33, 1
+  s_cbranch_scc1 .Lgdn_end
+  s_cmp_eq_u32 s24, 128
+  s_cbranch_scc1 .Lgdn_st128
+  s_cmp_eq_u32 s24, 64
+  s_cbranch_scc1 .Lgdn_st64
+  s_cmp_eq_u32 s24, 32
+  s_cbranch_scc1 .Lgdn_st32
+  v_cmp_gt_u32_e32 vcc_lo, 16, v1
+  s_and_saveexec_b32 s62, vcc_lo
+  global_store_b32 v21, v4, s[22:23]
+  s_mov_b32 exec_lo, s62
+  s_branch .Lgdn_end
+.Lgdn_st128:
+  global_store_b128 v21, v[4:7], s[22:23]
+  s_branch .Lgdn_end
+.Lgdn_st64:
+  global_store_b64  v21, v[4:5], s[22:23]
+  s_branch .Lgdn_end
+.Lgdn_st32:
+  global_store_b32  v21, v4, s[22:23]
+
+.Lgdn_end:
   s_endpgm
 .end_kernel
 )ASM";

@@ -241,8 +241,9 @@ enum mm_kind_t {
     MM_Q8_0 = 3,
     MM_Q4_0 = 4,
     MM_Q4_K = 5,
-    MM_Q6_K = 6,
+    MM_Q6_K  = 6,
     MM_PQ4_1 = 7,
+    MM_MXFP4 = 8,
 };
 
 // Pipelined 4-row wave32 butterfly reduction using ds_swizzle_b32.
@@ -948,6 +949,77 @@ inline void append_mul_mat_vec4_kernel(std::string & s, const char * name, mm_ki
   s_mov_b32         exec_lo, s24
   v_add_nc_u32_e32  v6,  72,  v6
   v_add_nc_u32_e32  v7,  72,  v7
+  v_add_nc_u32_e32  v5,  512, v5
+  v_add_nc_u32_e32  v37, 4,   v37
+  s_add_u32         s19, s19, 4
+  s_branch )ASM" + pfx + R"ASM(qloop
+)ASM";
+    } else if (kind == MM_MXFP4) {
+        s += R"ASM(
+  v_and_b32_e32     v36, 31, v0           ; lane (0..31)
+  v_lshrrev_b32_e32 v37, 5, v0            ; wave (0..3)
+  v_mul_lo_u32      v6,  v37, 17          ; blk_byte_off = wave * 17
+  v_and_b32_e32     v7,  15, v36
+  v_add_nc_u32_e32  v7,  1, v7
+  v_add_nc_u32_e32  v7,  v6, v7           ; q_byte_off = wave*17 + 1 + (lane&15)
+  v_lshrrev_b32_e32 v8,  4, v36
+  v_lshlrev_b32_e32 v8,  2, v8            ; shift = (lane >> 4) * 4
+  v_lshlrev_b32_e32 v5,  2, v0            ; x_byte_off = tid * 4
+  s_mov_b32         s19, 0
+)ASM" + pfx + R"ASM(qloop:
+  s_cmp_lt_u32  s19, s16
+  s_cbranch_scc0 )ASM" + pfx + R"ASM(reduce
+  v_cmp_gt_u32_e32 vcc_lo, s16, v37
+  s_and_saveexec_b32 s24, vcc_lo
+  s_cbranch_execz )ASM" + pfx + R"ASM(qnext
+  global_load_b32 v12, v5, s[34:35]
+  global_load_u8  v16, v6, s[8:9]
+  global_load_u8  v17, v7, s[8:9]
+  global_load_u8  v20, v6, s[10:11]
+  global_load_u8  v21, v7, s[10:11]
+  global_load_u8  v24, v6, s[12:13]
+  global_load_u8  v25, v7, s[12:13]
+  global_load_u8  v28, v6, s[14:15]
+  global_load_u8  v29, v7, s[14:15]
+  s_waitcnt vmcnt(0)
+)ASM";
+        const int wregs[4] = { 16, 20, 24, 28 };
+        for (int r = 0; r < 4; ++r) {
+            int vr = wregs[r];
+            char buf[1024];
+            std::snprintf(buf, sizeof(buf),
+                "  v_cmp_gt_u32_e32  vcc_lo, 2, v%d\n"
+                "  v_mov_b32_e32     v18, 0x00200000\n"
+                "  v_lshlrev_b32_e32 v18, v%d, v18\n"
+                "  v_add_nc_u32_e32  v19, -1, v%d\n"
+                "  v_lshlrev_b32_e32 v19, 23, v19\n"
+                "  v_cndmask_b32_e32 v%d, v19, v18, vcc_lo\n"
+                "  v_lshrrev_b32_e32 v%d, v8, v%d\n"
+                "  v_and_b32_e32     v%d, 15, v%d\n"
+                "  v_and_b32_e32     v18, 7, v%d\n"
+                "  v_lshrrev_b32_e32 v19, 1, v18\n"
+                "  v_and_b32_e32     v22, 1, v18\n"
+                "  v_add_nc_u32_e32  v22, 2, v22\n"
+                "  v_add_nc_u32_e32  v23, -1, v19\n"
+                "  v_lshlrev_b32_e32 v22, v23, v22\n"
+                "  v_cmp_eq_u32_e32  vcc_lo, 0, v19\n"
+                "  v_cndmask_b32_e32 v18, v22, v18, vcc_lo\n"
+                "  v_cvt_f32_u32_e32 v18, v18\n"
+                "  v_and_b32_e32     v19, 8, v%d\n"
+                "  v_lshlrev_b32_e32 v19, 28, v19\n"
+                "  v_xor_b32_e32     v18, v19, v18\n"
+                "  v_mul_f32_e32     v%d, v%d, v18\n"
+                "  v_fmac_f32_e32    v%d, v%d, v12\n",
+                vr, vr, vr, vr,
+                vr+1, vr+1, vr+1, vr+1, vr+1,
+                vr+1, vr, vr, r+1, vr);
+            s += buf;
+        }
+        s += R"ASM(
+)ASM" + pfx + R"ASM(qnext:
+  s_mov_b32         exec_lo, s24
+  v_add_nc_u32_e32  v6,  68,  v6
+  v_add_nc_u32_e32  v7,  68,  v7
   v_add_nc_u32_e32  v5,  512, v5
   v_add_nc_u32_e32  v37, 4,   v37
   s_add_u32         s19, s19, 4
@@ -20489,6 +20561,7 @@ inline void append_fast_matmul_kernels(std::string & s, bool is_gfx12 = false) {
     append_mul_mat_vec4_kernel(s, "mul_mat_vec4_bf16", MM_BF16, false);
     append_mul_mat_vec4_kernel(s, "mul_mat_vec4_q8_0", MM_Q8_0, false);
     append_mul_mat_vec4_kernel(s, "mul_mat_vec4_q4_0", MM_Q4_0, false);
+    append_mul_mat_vec4_kernel(s, "mul_mat_vec4_mxfp4", MM_MXFP4, false);
     append_mul_mat_vec4_kernel(s, "mul_mat_vec4_q4_K", MM_Q4_K, false);
     append_mul_mat_vec4_kernel(s, "mul_mat_vec4_q6_K", MM_Q6_K, false);
 
@@ -20498,6 +20571,7 @@ inline void append_fast_matmul_kernels(std::string & s, bool is_gfx12 = false) {
     append_mul_mat_vec4_kernel(s, "mul_mat_id_vec4_q8_0", MM_Q8_0, true);
     append_mul_mat_vec4_kernel(s, "mul_mat_id_vec4_q8_0_se", MM_Q8_0, true, true);
     append_mul_mat_vec4_kernel(s, "mul_mat_id_vec4_q4_0", MM_Q4_0, true);
+    append_mul_mat_vec4_kernel(s, "mul_mat_id_vec4_mxfp4", MM_MXFP4, true);
     append_mul_mat_vec4_kernel(s, "mul_mat_id_vec4_q4_K", MM_Q4_K, true);
     append_mul_mat_vec4_kernel(s, "mul_mat_id_vec4_q6_K", MM_Q6_K, true);
 

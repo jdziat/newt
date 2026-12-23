@@ -84,32 +84,250 @@ int main(int argc, char ** argv) {
     llama_context * ctx_tgt = NULL;
     llama_context * ctx_dft = NULL;
 
+    // the draft context is created with the target context as its ctx_other below, --fit counts their compute buffers once
+    params.speculative.draft.ctx_paired = true;
+
     // load the target model
     auto llama_init_tgt = common_init_from_params(params);
 
     model_tgt = llama_init_tgt->model();
     ctx_tgt   = llama_init_tgt->context();
 
-    // load the draft model
-    params.devices = params.speculative.draft.devices;
-    params.model = params.speculative.draft.mparams;
-    params.n_gpu_layers = params.speculative.draft.n_gpu_layers;
-    params.n_outputs_max = params.n_parallel;
-    params.n_outputs_max_per_seq = 1;
-    if (params.speculative.draft.cpuparams.n_threads > 0) {
-        params.cpuparams.n_threads = params.speculative.draft.cpuparams.n_threads;
+    if (model_tgt == NULL || ctx_tgt == NULL) {
+        LOG_ERR("%s: failed to initialize target model\n", __func__);
+        return 1;
     }
 
-    params.cpuparams_batch.n_threads = params.speculative.draft.cpuparams_batch.n_threads;
-    params.tensor_buft_overrides     = params.speculative.draft.tensor_buft_overrides;
+    // load the draft model with ctx_other = ctx_tgt (required for DFlash / DFlash2 / Eagle3 / MTP drafters)
+    common_params params_dft = common_base_params_to_speculative(params);
+    if (params.speculative.draft.cpuparams.n_threads > 0) {
+        params_dft.cpuparams.n_threads = params.speculative.draft.cpuparams.n_threads;
+    }
+    params_dft.cpuparams_batch.n_threads = params.speculative.draft.cpuparams_batch.n_threads;
+    params_dft.n_outputs_max             = params.n_parallel;
+    params_dft.n_outputs_max_per_seq     = 1;
 
-    // the MoE cache is only used by the target context
-    params.moe_cache_size = 0;
+    auto spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
 
-    auto llama_init_dft = common_init_from_params(params);
+    model_dft = spec_init->model();
+    ctx_dft   = spec_init->context();
 
-    model_dft = llama_init_dft->model();
-    ctx_dft   = llama_init_dft->context();
+    if (model_dft == NULL || ctx_dft == NULL) {
+        LOG_ERR("%s: failed to initialize draft model\n", __func__);
+        return 1;
+    }
+
+    // DFlash / DFlash2 / DSpark / LiLiCorr / standalone MTP drafters require feature-conditioned drafting;
+    // delegate them to the unified common_speculative engine instead of autoregressive tree drafting.
+    const enum llama_dflash_variant dflash_variant = llama_model_dflash_variant(model_dft);
+    const bool is_mtp_draft = llama_model_is_mtp_only(model_dft) ||
+        std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+            [](common_speculative_type t) {
+                return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            });
+    if (dflash_variant != LLAMA_DFLASH_VARIANT_NONE || is_mtp_draft) {
+        params.speculative.draft.ctx_tgt = ctx_tgt;
+        params.speculative.draft.ctx_dft = ctx_dft;
+
+        const bool has_unified_type = std::any_of(
+            params.speculative.types.begin(), params.speculative.types.end(),
+            [](common_speculative_type t) {
+                return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            });
+        if (!has_unified_type) {
+            common_speculative_type auto_type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            if (is_mtp_draft) {
+                auto_type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            } else if (dflash_variant == LLAMA_DFLASH_VARIANT_DSPARK) {
+                auto_type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+            } else if (dflash_variant == LLAMA_DFLASH_VARIANT_DFLASH2) {
+                auto_type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            } else if (dflash_variant == LLAMA_DFLASH_VARIANT_LILICORR) {
+                auto_type = COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+            }
+            params.speculative.types.clear();
+            params.speculative.types.push_back(auto_type);
+        }
+
+        const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
+        const bool use_ckpt_tgt = common_context_can_seq_rm(ctx_tgt) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+        const bool use_ckpt_dft = ctx_dft && common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+
+        std::vector<llama_token> inp = common_tokenize(ctx_tgt, params.prompt, true, true);
+        if (inp.empty() || llama_n_ctx(ctx_tgt) < (uint32_t) inp.size() || llama_n_batch(ctx_tgt) < (uint32_t) inp.size()) {
+            LOG_ERR("%s: invalid prompt length (%d tokens, ctx %d, batch %d)\n",
+                    __func__, (int) inp.size(), llama_n_ctx(ctx_tgt), llama_n_batch(ctx_tgt));
+            return 1;
+        }
+
+        LOG("\n\n");
+        for (auto id : inp) {
+            LOG("%s", common_token_to_piece(ctx_tgt, id).c_str());
+        }
+
+        const auto t_enc_start = ggml_time_us();
+        common_sampler_ptr smpl(common_sampler_init(model_tgt, params.sampling));
+        struct common_speculative * spec = nullptr;
+        try {
+            spec = common_speculative_init(params.speculative, 1);
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: %s\n", __func__, e.what());
+        }
+        if (spec == nullptr) {
+            LOG_ERR("%s: failed to initialize speculative decoding\n", __func__);
+            return 1;
+        }
+
+        const llama_seq_id seq_id = 0;
+        {
+            common_batch batch_prompt(ctx_tgt);
+            for (size_t i = 0; i + 1 < inp.size(); ++i) {
+                batch_prompt.add(inp[i], (llama_pos) i, seq_id, false);
+            }
+            if (batch_prompt.size() > 0) {
+                llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get());
+                if (!common_speculative_process(spec, batch_prompt)) {
+                    LOG_ERR("%s: failed to process speculative prompt\n", __func__);
+                    common_speculative_free(spec);
+                    return 1;
+                }
+            }
+        }
+
+        llama_token id_last = inp.back();
+        llama_tokens prompt_tgt(inp.begin(), inp.end() - 1);
+        prompt_tgt.reserve(llama_n_ctx(ctx_tgt));
+        int n_past = (int) inp.size() - 1;
+        int n_predict = 0, n_drafted = 0, n_accept = 0;
+        bool has_eos = false;
+
+        common_speculative_begin(spec, seq_id, prompt_tgt);
+        common_batch batch_tgt(ctx_tgt);
+        llama_tokens draft;
+        common_prompt_checkpoint ckpt;
+
+        const auto t_enc_end = ggml_time_us();
+        const auto t_dec_start = ggml_time_us();
+
+        while (true) {
+            if (draft.empty()) {
+                ckpt.update_pos(
+                    prompt_tgt.size(),
+                    llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), seq_id),
+                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), seq_id));
+                if (use_ckpt_dft) {
+                    ckpt.update_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+                int n_draft_max = (int) llama_n_ctx(ctx_tgt) - n_past - 2;
+                if (params.n_predict >= 0) {
+                    n_draft_max = std::min(n_draft_max, params.n_predict - n_predict - 1);
+                }
+                n_draft_max = std::max(n_draft_max, 0);
+                common_speculative_get_draft_params(spec, seq_id) = {
+                    /* .drafting = */ true,
+                    /* .n_max    = */ n_draft_max,
+                    /* .pos0     = */ n_past,
+                    /* .id_last  = */ id_last,
+                    /* .prompt   = */ &prompt_tgt,
+                    /* .result   = */ &draft,
+                };
+                common_speculative_draft(spec);
+                if (!draft.empty() && use_ckpt_tgt) {
+                    ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+                if (ctx_dft) {
+                    if (use_ckpt_dft) {
+                        GGML_ASSERT(ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    }
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
+                }
+            }
+
+            batch_tgt.clear();
+            batch_tgt.add(id_last, n_past++, seq_id, true);
+            for (size_t i = 0; i < draft.size(); ++i) {
+                batch_tgt.add(draft[i], n_past + (llama_pos) i, seq_id, true);
+            }
+            llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+            if (!common_speculative_process(spec, batch_tgt)) {
+                LOG_ERR("%s: failed to process speculative batch\n", __func__);
+                break;
+            }
+
+            common_sampler_ptr smpl_save;
+            if (use_ckpt_tgt) {
+                smpl_save.reset(common_sampler_clone(smpl.get()));
+            }
+            const size_t n_draft = draft.size();
+            auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+            GGML_ASSERT(!ids.empty());
+
+            if (use_ckpt_tgt && ids.size() - 1 < n_draft) {
+                draft = std::move(ids);
+                GGML_ASSERT(ckpt.load_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, ckpt.pos_max + 1, -1);
+                if (ctx_dft) {
+                    GGML_ASSERT(ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
+                }
+                prompt_tgt.resize(ckpt.n_tokens);
+                smpl = std::move(smpl_save);
+                n_past = (int) prompt_tgt.size();
+                continue;
+            }
+
+            common_speculative_accept(spec, seq_id, ids.size() - 1);
+            n_past    += (int) (ids.size() - 1);
+            n_drafted += (int) n_draft;
+            n_accept  += (int) (ids.size() - 1);
+            n_predict += (int) ids.size();
+
+            for (size_t i = 0; i < ids.size(); ++i) {
+                prompt_tgt.push_back(id_last);
+                id_last = ids[i];
+                if (llama_vocab_is_eog(vocab, id_last)) {
+                    has_eos = true;
+                    break;
+                }
+                const std::string token_str = common_token_to_piece(ctx_tgt, id_last);
+                if (params.use_color && i + 1 < ids.size()) {
+                    LOG("\u001b[36m%s\u001b[37m", token_str.c_str());
+                } else {
+                    LOG("%s", token_str.c_str());
+                }
+            }
+
+            draft.clear();
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, n_past, -1);
+            if (ctx_dft) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past, -1);
+            }
+            if ((params.n_predict >= 0 && n_predict > params.n_predict) || has_eos) {
+                break;
+            }
+        }
+
+        const auto t_dec_end = ggml_time_us();
+        LOG("\n\n");
+        LOG_INF("encoded %4zu tokens in %8.3f seconds, speed: %8.3f t/s\n",
+                inp.size(), (t_enc_end - t_enc_start) / 1e6f, inp.size() / ((t_enc_end - t_enc_start) / 1e6f));
+        LOG_INF("decoded %4d tokens in %8.3f seconds, speed: %8.3f t/s\n",
+                n_predict, (t_dec_end - t_dec_start) / 1e6f, n_predict / ((t_dec_end - t_dec_start) / 1e6f));
+        LOG_INF("n_draft   = %d\n", params.speculative.draft.n_max);
+        LOG_INF("n_predict = %d\n", n_predict);
+        LOG_INF("n_drafted = %d\n", n_drafted);
+        LOG_INF("n_accept  = %d\n", n_accept);
+        LOG_INF("accept    = %.3f%%\n", n_drafted > 0 ? 100.0f * n_accept / n_drafted : 0.0f);
+        common_speculative_print_stats(spec);
+        common_perf_print(ctx_tgt, smpl.get());
+        common_speculative_free(spec);
+        llama_backend_free();
+        return 0;
+    }
 
     const llama_vocab * vocab_tgt = llama_model_get_vocab(model_tgt);
     const llama_vocab * vocab_dft = llama_model_get_vocab(model_dft);
