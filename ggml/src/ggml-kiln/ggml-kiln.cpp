@@ -309,7 +309,7 @@ struct kiln_device_state {
         kiln_gpu_graph * graph = nullptr;
         uint64_t          last_use = 0;
     };
-    static constexpr int MAX_CAPTURED_GRAPHS = 24;
+    static constexpr int MAX_CAPTURED_GRAPHS = 128;
     captured_graph_entry captured_graphs[MAX_CAPTURED_GRAPHS] = {};
     uint64_t             captured_graph_tick = 0;
     uint64_t             buf_alloc_gen = 0;
@@ -13954,7 +13954,10 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                 }
             }
             auto & slot = state->captured_graphs[victim];
-            if (slot.graph) kiln_gpu_graph_destroy(slot.graph);
+            if (slot.graph) {
+                ensure_idle_locked(state);
+                kiln_gpu_graph_destroy(slot.graph);
+            }
             slot.graph    = cap_graph;
             slot.hash     = cur_hash;
             slot.hash2    = cur_hash2;
