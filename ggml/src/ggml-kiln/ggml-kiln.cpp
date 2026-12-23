@@ -1948,7 +1948,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 (src1->ne[2] % src0->ne[2] != 0) || (src1->ne[3] % src0->ne[3] != 0)) {
                 return false;
             }
-            return fits_u32(src0->ne[0]) && fits_u32(src0->ne[1]) && fits_u32(src1->ne[1]) &&
+            return fits_u32(src0->ne[0]) && fits_u32(src0->ne[1]) &&
+                   fits_g12_yz(src1->ne[1], is_gfx12) && fits_g12_yz(src1->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(src1->nb[1]) && fits_u32_size(op->nb[1]);
         }
 
@@ -2075,7 +2076,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 if (src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float)) return false;
                 if (!fits_u32_size(src1->nb[1])) return false;
             }
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
+                   fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(op->nb[1]);
         }
 
@@ -2084,7 +2086,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (!src0) return false;
             if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
             if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
+                   fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(op->nb[1]);
         }
 
@@ -2109,7 +2112,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 if (sinks->type != GGML_TYPE_F32 || !ggml_is_contiguous(sinks)) return false;
                 if (sinks->ne[0] != op->ne[2]) return false;
             }
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
+                   fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(op->nb[1]);
         }
 
@@ -2178,7 +2182,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (map_set_rows_type(op->type) < 0) return false;
             if (src0->nb[0] != sizeof(float) || op->nb[0] != ggml_type_size(op->type)) return false;
             if (src1->ne[1] <= 0 || src1->ne[2] <= 0) return false;
-            return fits_u32(src0->ne[0]) && fits_u32(src0->ne[1]) &&
+            return fits_u32(src0->ne[0]) && fits_g12_yz(src0->ne[1], is_gfx12) &&
+                   fits_g12_yz(src0->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(src1->nb[0]) &&
                    fits_u32_size(op->nb[1]);
         }
@@ -2210,7 +2215,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 n_offs < 0 || (n_offs & 1) != 0 || n_offs + n_dims > op->ne[0]) {
                 return false;
             }
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) && fits_u32(op->ne[2]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(src0->nb[2]) &&
                    fits_u32_size(op->nb[1])   && fits_u32_size(op->nb[2]);
         }
@@ -2220,7 +2225,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (!src0) return false;
             if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
             if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(op->nb[1]);
         }
 
@@ -2230,7 +2235,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (!src0) return false;
             if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
             if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
-            return fits_u32(src0->ne[0]) && fits_u32(op->ne[1]) &&
+            return fits_u32(src0->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(op->nb[1]);
         }
 
@@ -2240,7 +2245,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32) return false;
             if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(int32_t)) return false;
             if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
-            return src0->ne[0] > 0 && fits_u32(src0->ne[0]) && fits_u32(src0->ne[1]) &&
+            return src0->ne[0] > 0 && fits_u32(src0->ne[0]) && fits_g12_yz(src0->ne[1], is_gfx12) &&
                    fits_u32_size(src0->nb[1]);
         }
 
@@ -2267,7 +2272,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 return false;
             }
             return fits_u32(src1->ne[0]) && fits_u32(src0->ne[1]) &&
-                   fits_u32(op->ne[1]) && fits_u32(op->ne[2]) &&
+                   fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(src0->nb[2]) &&
                    fits_u32_size(src1->nb[1]) && fits_u32_size(op->nb[1]) &&
                    fits_u32_size(op->nb[2]);
@@ -2300,7 +2305,8 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0) {
                 return false;
             }
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
+                   fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32(src0->ne[0]) && fits_u32(src0->ne[1]) &&
                    fits_u32_size(src0->nb[0]) && fits_u32_size(src0->nb[1]) &&
                    fits_u32_size(op->nb[0])   && fits_u32_size(op->nb[1]);
@@ -2353,7 +2359,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (!ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(op)) {
                 return false;
             }
-            return fits_u32(x->ne[0]) && fits_u32(x->ne[1]) && fits_u32(x->ne[2]) &&
+            return fits_u32(x->ne[0]) && fits_g12_yz(x->ne[1], is_gfx12) && fits_g12_yz(x->ne[2], is_gfx12) &&
                    fits_u32_size(x->nb[1]) && fits_u32_size(x->nb[2]) &&
                    fits_u32_size(w->nb[1]) && fits_u32_size(op->nb[1]);
         }
@@ -2478,7 +2484,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (!ggml_are_same_shape(src0, op)) return false;
             const int32_t ttype = ggml_get_op_params_i32(op, 0);
             if (ttype < 0 || ttype > 3) return false;
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(op->nb[1]);
         }
 
@@ -2488,7 +2494,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
             if (src0->ne[1] != 1 || op->ne[0] != src0->ne[0] || op->ne[1] != src0->ne[0]) return false;
             if (src0->ne[2] != op->ne[2] || src0->ne[3] != op->ne[3]) return false;
-            return fits_u32(op->ne[0]) && fits_u32_size(op->nb[1]);
+            return fits_g12_yz(op->ne[0], is_gfx12) && fits_u32_size(op->nb[1]);
         }
 
         case GGML_OP_SOLVE_TRI: {
@@ -2661,7 +2667,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (wpg == 0u || (wpg & (wpg - 1u)) != 0u) return false;
             if ((packed->nb[1] & 3u) != 0u || (is_id && (packed->nb[2] & 3u) != 0u)) return false;
             if (is_id && x->ne[1] != 1 && x->ne[1] != op->ne[1]) return false;
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) && fits_u32(op->ne[2]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(packed->nb[1]) && fits_u32_size(scales->nb[1]) && fits_u32_size(inits->nb[1]) &&
                    fits_u32_size(x->nb[1]) && fits_u32_size(op->nb[1]);
         }
@@ -2694,7 +2700,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if ((packed->nb[1] & 3u) != 0u || (is_id && (packed->nb[2] & 3u) != 0u)) return false;
             if (rank > 0u && (!l1 || !l2 || l1->type != GGML_TYPE_F16 || l2->type != GGML_TYPE_F16)) return false;
             if (is_id && x->ne[1] != 1 && x->ne[1] != op->ne[1]) return false;
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) && fits_u32(op->ne[2]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(packed->nb[1]) && fits_u32_size(scales->nb[1]) &&
                    fits_u32_size(x->nb[1]) && fits_u32_size(op->nb[1]);
         }
@@ -2722,7 +2728,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (d_in == 0u || (d_in & 31u) != 0u) return false;
             if ((bitmap->nb[1] & 3u) != 0u || (is_id && (bitmap->nb[2] & 3u) != 0u)) return false;
             if (is_id && x->ne[1] != 1 && x->ne[1] != op->ne[1]) return false;
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) && fits_u32(op->ne[2]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(bitmap->nb[1]) && fits_u32_size(ggml_nbytes(signs)) &&
                    fits_u32_size(x->nb[1]) && fits_u32_size(op->nb[1]);
         }
@@ -2743,7 +2749,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (!ggml_is_contiguous(rp) || !ggml_is_contiguous(ci) || !ggml_is_contiguous(val)) return false;
             if (x->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
             if (is_id && x->ne[1] != 1 && x->ne[1] != op->ne[1]) return false;
-            return fits_u32(op->ne[0]) && fits_u32(op->ne[1]) && fits_u32(op->ne[2]) &&
+            return fits_u32(op->ne[0]) && fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(x->nb[1]) && fits_u32_size(op->nb[1]);
         }
 
@@ -2758,7 +2764,7 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (mode == 0 && op->type != GGML_TYPE_I32) return false;
             if (mode == 1 && op->type != GGML_TYPE_F32) return false;
             if (mode != 0 && mode != 1) return false;
-            return fits_u32(ids->ne[0]) && fits_u32(ids->ne[1]) && fits_u32(se_ids->ne[0]) &&
+            return fits_u32(ids->ne[0]) && fits_g12_yz(ids->ne[1], is_gfx12) && fits_u32(se_ids->ne[0]) &&
                    fits_u32_size(ids->nb[0]) && fits_u32_size(ids->nb[1]);
         }
 
@@ -2779,6 +2785,11 @@ static int launch_async_locked(kiln_device_state * state,
                                uint32_t grid_z = 1u) {
     if (grid_x == 0 || grid_y == 0 || grid_z == 0) {
         return 0;
+    }
+    if (state->is_gfx12 && (grid_y > 65535u || grid_z > 65535u)) {
+        GGML_LOG_ERROR("KILN: GFX12 grid_y=%u / grid_z=%u exceeds 16-bit ttmp7 limit (kernel=%d)\n",
+                       grid_y, grid_z, kernel_index);
+        return -EINVAL;
     }
     // Deduplicate buffer list for PM4 fallback safety.
     kiln_gpu_buffer * unique_bufs[16];
