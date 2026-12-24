@@ -631,6 +631,25 @@ static hf_cache::hf_files get_split_files(const hf_cache::hf_files & files,
     return result;
 }
 
+static bool sidecar_matches_keyword(const std::string & path, const std::string & keyword) {
+    if (path.find(keyword) != std::string::npos) {
+        return true;
+    }
+    if (keyword == "dflash-") {
+        const size_t slash = path.find_last_of("/\\");
+        const std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+        std::string low = base;
+        for (char & c : low) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        return low.find("dflash-") != std::string::npos ||
+               low.find("dflash2-") != std::string::npos ||
+               low.find("-dflash.") != std::string::npos ||
+               low.find("-dflash2.") != std::string::npos;
+    }
+    return false;
+}
+
 // pick the best sibling GGUF whose filename contains `keyword` (e.g. "mmproj" / "mtp"),
 // preferring deeper shared directory prefix with the model, then exact `tag` match,
 // then closest quantization to the tag when given, or to the model otherwise
@@ -661,7 +680,7 @@ static hf_cache::hf_file find_best_sibling(const hf_cache::hf_files & files,
 
     for (const auto & f : files) {
         if (!string_ends_with(f.path, ".gguf") ||
-            f.path.find(keyword) == std::string::npos) {
+            !sidecar_matches_keyword(f.path, keyword)) {
             continue;
         }
 
@@ -751,7 +770,7 @@ std::vector<common_download_partial> common_download_plan_partials(const common_
 // true when `name` carries the keyword of a sidecar kind
 static bool name_is_sidecar(const std::string & name) {
     for (const auto & s : sidecars) {
-        if (name.find(s.keyword) != std::string::npos) {
+        if (sidecar_matches_keyword(name, s.keyword)) {
             return true;
         }
     }

@@ -209,6 +209,17 @@ static const std::vector<std::string> dspark_dflash = {
     "dspark-model-Q8_0.gguf",
 };
 
+// mixed-case DFlash2 sidecar + Vision mmproj + root quants + subdir BF16 shards
+static const std::vector<std::string> dflash2_repo = {
+    "README.md",
+    "BF16/Muse-Glimmer-1.5-30B-BF16-RLVR-00001-of-00002.gguf",
+    "BF16/Muse-Glimmer-1.5-30B-BF16-RLVR-00002-of-00002.gguf",
+    "Muse-Glimmer-1.5-30B-DFlash2-Q8_0.gguf",
+    "Muse-Glimmer-1.5-30B-FLUTE4-RLVR.gguf",
+    "Muse-Glimmer-1.5-30B-QTIP2-Healed-RLVR.gguf",
+    "Muse-Glimmer-1.5-30B-Vision-mmproj-BF16.gguf",
+};
+
 //
 // table-driven plan resolution through the real entry point,
 // each case replayed on multiple deterministic reorderings of the listing,
@@ -342,6 +353,18 @@ static const plan_case plan_cases[] = {
     {"spark tag sidecar", spark, "test/repo:BF16", "", true, false,
      "", {},
      "", "", "", "", "dspark-model-BF16.gguf"},
+
+    // mixed-case DFlash2 sidecar is paired with root quants and never selected as primary
+    {"dflash2 root tag", dflash2_repo, "test/repo:FLUTE4", "", true, false,
+     "Muse-Glimmer-1.5-30B-FLUTE4-RLVR.gguf", {"Muse-Glimmer-1.5-30B-FLUTE4-RLVR.gguf"},
+     "Muse-Glimmer-1.5-30B-Vision-mmproj-BF16.gguf", "", "Muse-Glimmer-1.5-30B-DFlash2-Q8_0.gguf", "", ""},
+
+    // subdir sharded primary resolves root-level DFlash2 and mmproj sidecars
+    {"dflash2 subdir shards", dflash2_repo, "test/repo:BF16", "", true, false,
+     "BF16/Muse-Glimmer-1.5-30B-BF16-RLVR-00001-of-00002.gguf",
+     {"BF16/Muse-Glimmer-1.5-30B-BF16-RLVR-00001-of-00002.gguf",
+      "BF16/Muse-Glimmer-1.5-30B-BF16-RLVR-00002-of-00002.gguf"},
+     "Muse-Glimmer-1.5-30B-Vision-mmproj-BF16.gguf", "", "Muse-Glimmer-1.5-30B-DFlash2-Q8_0.gguf", "", ""},
 };
 
 static void check_plan(const plan_case & c) {
@@ -2090,8 +2113,8 @@ static const real_repo real_repos[] = {
       {"qwen38-27b-Q4_K_M.gguf"},
       {"qwen38-27b-mmproj-f16.gguf"}},
      {
-      {"", "draft/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 1, "qwen38-27b-mmproj-f16.gguf", "draft/qwen38-27b-mtp-Q8_0.gguf", "", "", ""},
-      {"Q4_K_M", "draft/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 1, "qwen38-27b-mmproj-f16.gguf", "draft/qwen38-27b-mtp-Q8_0.gguf", "", "", ""},
+      {"", "qwen38-27b-Q4_K_M.gguf", 1, "qwen38-27b-mmproj-f16.gguf", "", "", "", ""},
+      {"Q4_K_M", "qwen38-27b-Q4_K_M.gguf", 1, "qwen38-27b-mmproj-f16.gguf", "", "", "", ""},
       {"Q8_0", "", 0, "", "", "", "", ""},
       {"F16", "", 0, "", "", "", "", ""}},
      {"Q4_K_M"}},
@@ -2260,9 +2283,9 @@ static const real_repo real_repos[] = {
      {{"mmproj-BF16.gguf"},
       {"speculative/GLM-5.3-Flash-DFlash2-bf16.gguf"}},
      {
-      {"", "speculative/GLM-5.3-Flash-DFlash2-bf16.gguf", 1, "mmproj-BF16.gguf", "", "", "", ""},
-      {"BF16", "speculative/GLM-5.3-Flash-DFlash2-bf16.gguf", 1, "mmproj-BF16.gguf", "", "", "", ""}},
-     {"BF16"}},
+      {"", "", 0, "", "", "", "", ""},
+      {"BF16", "", 0, "", "", "", "", ""}},
+     {}},
 
     {"superwhisper/s1-mini-GGUF",
      {{"s1-mini-f16.gguf"},
@@ -2807,7 +2830,8 @@ static void test_task_assembly() {
     g_repos["test/main"]   = flat;
     g_repos["test/hole"]   = hole;
     g_repos["test/quad"]   = quad;
-    g_repos["test/dflash"] = dflash_only;
+    g_repos["test/dflash"]  = dflash_only;
+    g_repos["test/dflash2"] = dflash2_repo;
     g_repos["test/eagle3"] = eagle3_only;
     g_repos["test/spark"]  = spark;
     g_repos["test/pair"]   = dspark_dflash;
@@ -2902,6 +2926,14 @@ static void test_task_assembly() {
         assemble({"server", "-hf", "test/spark", "--spec-type", "draft-dspark"}, params);
         REQUIRE_EQ(params.model.path, cached("test/spark", "model-MXFP4.gguf"));
         REQUIRE_EQ(params.speculative.draft.mparams.path, cached("test/spark", "dspark-model-MXFP4.gguf"));
+    }
+    {
+        // -hf with --spec-type draft-dflash2 wires mixed-case DFlash2 and mmproj sidecars
+        common_params params;
+        assemble({"server", "-hf", "test/dflash2:FLUTE4", "--spec-type", "draft-dflash2"}, params);
+        REQUIRE_EQ(params.model.path,                   cached("test/dflash2", "Muse-Glimmer-1.5-30B-FLUTE4-RLVR.gguf"));
+        REQUIRE_EQ(params.mmproj.path,                  cached("test/dflash2", "Muse-Glimmer-1.5-30B-Vision-mmproj-BF16.gguf"));
+        REQUIRE_EQ(params.speculative.draft.mparams.path, cached("test/dflash2", "Muse-Glimmer-1.5-30B-DFlash2-Q8_0.gguf"));
     }
     {
         // -hfd on a repo without sidecars keeps resolving a full model as draft

@@ -1038,7 +1038,25 @@ void append_recommended_args_respecting_overrides(
     auto has_flag = [&](const std::string & f) {
         return std::find(extra.begin(), extra.end(), f) != extra.end();
     };
-    const bool user_spec  = has_flag("--spec-type") || has_flag("--spec-draft-model") || has_flag("--model-draft") || has_flag("-md");
+    auto flag_val = [&](const std::string & f) -> std::string {
+        auto it = std::find(extra.begin(), extra.end(), f);
+        if (it != extra.end() && std::next(it) != extra.end()) {
+            return *std::next(it);
+        }
+        return "";
+    };
+    const bool user_draft_model = has_flag("--spec-draft-model") || has_flag("--model-draft") || has_flag("-md");
+    const bool user_spec_type   = has_flag("--spec-type");
+    const std::string user_spec_val = flag_val("--spec-type");
+    const bool user_spec_uses_draft = user_spec_type &&
+        (user_spec_val == "mtp" || user_spec_val == "draft-mtp" ||
+         user_spec_val == "draft-dflash" || user_spec_val == "draft-dflash2" ||
+         user_spec_val == "draft-dspark" || user_spec_val == "draft-eagle3" ||
+         user_spec_val == "draft-simple");
+    const bool user_spec  = user_draft_model || user_spec_type;
+    const bool drop_rec_draft = user_draft_model || (user_spec_type && !user_spec_uses_draft);
+    const bool user_jinja = has_flag("--jinja") || has_flag("--no-jinja");
+    const bool user_ngld  = has_flag("-ngld") || has_flag("--spec-draft-ngl") || has_flag("--gpu-layers-draft");
     const bool user_ctx   = has_flag("-c") || has_flag("--ctx-size");
     const bool user_ngl   = has_flag("-ngl") || has_flag("--gpu-layers") || has_flag("--n-gpu-layers");
     const bool user_ot    = has_flag("-ot") || has_flag("--override-tensor");
@@ -1056,10 +1074,13 @@ void append_recommended_args_respecting_overrides(
         else if (k == "-ngl" && user_ngl) skip = true;
         else if (k == "-ot" && user_ot) skip = true;
         else if (k == "-fa" && user_fa) skip = true;
-        else if ((k == "--model-draft" || k == "--spec-draft-model" || k == "--spec-type" || k == "-ngld" || k == "--spec-draft-ngl") && user_spec) skip = true;
-        else if ((k == "--spec-draft-n-max" || k == "--draft-max") && (user_dmax || user_spec)) skip = true;
-        else if ((k == "--spec-draft-n-min" || k == "--draft-min") && (user_dmin || user_spec)) skip = true;
-        else if ((k == "--spec-draft-p-min" || k == "--draft-p-min") && (user_dpmin || user_spec)) skip = true;
+        else if (k == "--jinja" && user_jinja) skip = true;
+        else if ((k == "--model-draft" || k == "--spec-draft-model") && drop_rec_draft) skip = true;
+        else if ((k == "-ngld" || k == "--spec-draft-ngl") && (user_ngld || drop_rec_draft)) skip = true;
+        else if (k == "--spec-type" && user_spec) skip = true;
+        else if ((k == "--spec-draft-n-max" || k == "--draft-max") && (user_dmax || drop_rec_draft)) skip = true;
+        else if ((k == "--spec-draft-n-min" || k == "--draft-min") && (user_dmin || drop_rec_draft)) skip = true;
+        else if ((k == "--spec-draft-p-min" || k == "--draft-p-min") && (user_dpmin || drop_rec_draft)) skip = true;
         else if (k == "--spec-ngram-simple-size-m" && (user_ngm || user_spec)) skip = true;
 
         if (skip) {

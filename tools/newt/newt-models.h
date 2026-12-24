@@ -24,8 +24,10 @@ struct local_model {
     std::string source;       // "newt", "hf-cache", "ollama", "lmstudio", "local"
     std::string path;         // absolute or resolved path to primary GGUF / shard 1
     std::string mmproj_path;  // optional paired multimodal projector GGUF
-    std::string mtp_draft_path; // optional paired sibling MTP draft head GGUF
+    uint64_t mmproj_bytes = 0;
+    std::string mtp_draft_path; // optional paired sibling speculative draft head GGUF (MTP/DFlash2/DFlash/DSpark/Eagle3)
     uint64_t mtp_draft_bytes = 0;
+    std::string draft_type;   // "", "mtp", "dflash2", "dflash", "dspark", "eagle3"
     gguf_inspection info;
     model_fit_report fit;
 };
@@ -45,6 +47,7 @@ struct hf_gguf_file {
     uint64_t size_bytes = 0;
     uint32_t shard_count = 1;
     bool is_mmproj = false;
+    bool is_draft = false;
     model_fit_report fit;
 };
 
@@ -52,6 +55,8 @@ struct pull_result {
     bool ok = false;
     std::string local_path;
     std::string mmproj_path;
+    std::string draft_path;
+    std::string draft_type;
     std::string repo_id;
     std::string filename;
     std::string error;

@@ -284,7 +284,9 @@ int cmd_ls(const std::vector<std::string> & args) {
                 { "verdict", newt::verdict_label(m.fit.verdict) },
                 { "has_zaya_diff", m.info.has_zaya_diff },
                 { "mtp_draft_path", m.mtp_draft_path },
+                { "draft_type", m.draft_type },
                 { "mmproj_path", m.mmproj_path },
+                { "mmproj_bytes", m.mmproj_bytes },
             });
         }
         std::cout << arr.dump(2) << "\n";
@@ -467,6 +469,11 @@ int cmd_pull(const std::vector<std::string> & args) {
     if (!res.mmproj_path.empty()) {
         std::cout << c.green << "✓ Vision projector: " << res.mmproj_path << c.reset << "\n";
     }
+    if (!res.draft_path.empty()) {
+        std::cout << c.green << "✓ Speculative draft"
+                  << (res.draft_type.empty() ? "" : (" (" + res.draft_type + ")"))
+                  << ": " << res.draft_path << c.reset << "\n";
+    }
     return 0;
 }
 
@@ -514,7 +521,7 @@ int cmd_check(const std::vector<std::string> & args) {
 
     const auto info = scan_weights ? newt::inspect_gguf(m.path, true) : m.info;
     const uint32_t use_ctx = ctx_explicit ? ctx : m.fit.context_length;
-    const auto fit = newt::check_model_fit(info, hw, use_ctx, exact, m.mtp_draft_path, m.mtp_draft_bytes);
+    const auto fit = newt::check_model_fit(info, hw, use_ctx, exact, m.mtp_draft_path, m.mtp_draft_bytes, m.draft_type, m.mmproj_bytes);
 
     if (as_json) {
         json j;
@@ -535,6 +542,10 @@ int cmd_check(const std::vector<std::string> & args) {
         j["kv_cache_bytes"] = fit.kv_cache_bytes;
         j["overhead_bytes"] = fit.overhead_bytes;
         j["total_required_bytes"] = fit.total_required_bytes;
+        j["mtp_draft_path"] = m.mtp_draft_path;
+        j["draft_type"] = m.draft_type;
+        j["mmproj_path"] = m.mmproj_path;
+        j["mmproj_bytes"] = m.mmproj_bytes;
         j["recommended_args"] = fit.recommended_args;
         j["issues"] = json::array();
         for (const auto & iss : info.issues) {
@@ -551,8 +562,21 @@ int cmd_check(const std::vector<std::string> & args) {
 
     std::cout << c.bold << "Model:     " << c.reset << m.name << "\n"
               << c.bold << "Path:      " << c.reset << m.path << "\n";
+    if (!m.mmproj_path.empty()) {
+        std::cout << c.bold << "Vision:    " << c.reset << m.mmproj_path;
+        if (m.mmproj_bytes > 0) {
+            std::cout << " (" << newt::format_bytes(m.mmproj_bytes) << ")";
+        }
+        std::cout << "\n";
+    }
     if (!m.mtp_draft_path.empty()) {
-        std::cout << c.bold << "MTP Draft: " << c.reset << m.mtp_draft_path << "\n";
+        const std::string dt = m.draft_type.empty() ? "mtp" : m.draft_type;
+        std::cout << c.bold << "Draft:     " << c.reset << m.mtp_draft_path
+                  << " (" << dt;
+        if (m.mtp_draft_bytes > 0) {
+            std::cout << ", " << newt::format_bytes(m.mtp_draft_bytes);
+        }
+        std::cout << ")\n";
     }
     std::cout << c.bold << "Verdict:   " << verdict_col(c, fit.verdict) << newt::verdict_badge(fit.verdict)
               << " — " << fit.headline << c.reset << "\n"
@@ -564,7 +588,7 @@ int cmd_check(const std::vector<std::string> & args) {
               << "  Arch:      " << (info.architecture.empty() ? "(missing)" : info.architecture)
               << " · Quant: " << (info.quant_label.empty() ? "?" : info.quant_label)
               << " · Params: " << (info.param_count > 0 ? newt::format_params(info.param_count) : "?") << "\n"
-              << "  Shards:    " << info.shard_paths.size() << "/" << info.split_count
+              << "  Shards:    " << (info.shard_paths.empty() ? 1 : info.shard_paths.size()) << "/" << info.split_count
               << " · Chat template: " << (info.has_chat_template ? "present" : "missing") << "\n\n";
 
     std::cout << c.bold << "Memory Estimate (ctx=" << fit.context_length << "):" << c.reset << "\n"
@@ -689,7 +713,13 @@ int cmd_run(const std::string & argv0, const std::vector<std::string> & args) {
                 return 1;
             }
             m = newt::load_local_model_info(pr.local_path, hw, "newt");
-            m.mmproj_path = pr.mmproj_path;
+            if (!pr.mmproj_path.empty() && m.mmproj_path.empty()) {
+                m.mmproj_path = pr.mmproj_path;
+            }
+            if (!pr.draft_path.empty() && m.mtp_draft_path.empty()) {
+                m.mtp_draft_path = pr.draft_path;
+                m.draft_type = pr.draft_type;
+            }
         } else {
             std::cerr << c.red << "Model not found: " << query << c.reset << "\n"
                       << "Run `newt ls` to see local models or `newt search` to browse the catalog.\n";
