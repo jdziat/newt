@@ -2933,8 +2933,18 @@ inline void append_bitcos_kernels(std::string & s) {
   v_add_nc_u32_e32  v10, s22, v2
   global_store_b32  v10, v8, s[10:11]     ; dst_state[d_conv - 1] = x[c]
   v_fmac_f32_e32    v5, v8, v9            ; conv_out
+  s_cmp_eq_u32      s17, 0                ; scale == 0.0f -> GDN silu(conv_out) mode
+  s_cbranch_scc1    .Linksc_silu
   v_add_f32_e32     v5, v5, v8            ; + x[c]
   v_mul_f32_e32     v5, s17, v5           ; * scale
+  s_branch          .Linksc_st
+.Linksc_silu:
+  v_mul_f32_e32     v6, 0xbfb8aa3b, v5    ; -y * log2(e)
+  v_exp_f32_e32     v6, v6
+  v_add_f32_e32     v6, 0x3f800000, v6
+  v_rcp_f32_e32     v6, v6
+  v_mul_f32_e32     v5, v5, v6            ; silu(conv_out)
+.Linksc_st:
   global_store_b32  v4, v5, s[12:13]      ; dst_out[c]
 .Linksc_exit:
   s_endpgm
