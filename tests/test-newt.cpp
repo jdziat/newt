@@ -1016,16 +1016,16 @@ void test_muse_glimmer_and_dflash2(const fs::path & tmp) {
     const uint64_t mmproj_sz = 4ULL << 30;
     const auto fit_ok = newt::check_model_fit(mg, hw, 16384, false, dflash2_p.string(), draft_sz, "dflash2", mmproj_sz);
     CHECK(fit_ok.verdict == newt::fit_verdict::FITS_GPU, "Muse-Glimmer 18 GiB must fit 30 GiB VRAM");
-    bool has_jinja = false, has_dflash2 = false, has_nmax3 = false, has_ngld = false;
+    bool has_jinja = false, has_dflash2 = false, has_nmax15 = false, has_ngld = false;
     for (size_t i = 0; i < fit_ok.recommended_args.size(); ++i) {
         if (fit_ok.recommended_args[i] == "--jinja") has_jinja = true;
         if (i + 1 < fit_ok.recommended_args.size()) {
             if (fit_ok.recommended_args[i] == "--spec-type" && fit_ok.recommended_args[i + 1] == "draft-dflash2") has_dflash2 = true;
-            if (fit_ok.recommended_args[i] == "--spec-draft-n-max" && fit_ok.recommended_args[i + 1] == "3") has_nmax3 = true;
+            if (fit_ok.recommended_args[i] == "--spec-draft-n-max" && fit_ok.recommended_args[i + 1] == "15") has_nmax15 = true;
             if (fit_ok.recommended_args[i] == "-ngld" && fit_ok.recommended_args[i + 1] == "99") has_ngld = true;
         }
     }
-    CHECK(has_jinja && has_dflash2 && has_nmax3 && has_ngld, "Muse-Glimmer GPU fit must emit --jinja + draft-dflash2 flags");
+    CHECK(has_jinja && has_dflash2 && has_nmax15 && has_ngld, "Muse-Glimmer GPU fit must emit --jinja + draft-dflash2 flags");
 
     // When VRAM fits the model alone (24 GiB free) but NOT model + mmproj + draft (29+ GiB), omit speculative draft
     newt::hardware_info hw_tight = hw;

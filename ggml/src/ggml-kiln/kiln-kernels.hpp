@@ -1320,6 +1320,8 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   global_load_b32 v5, v[3:4], off
   s_waitcnt vmcnt(0)
 
+  s_cmp_eq_u32 s11, 2                     ; flags == 2: fused (bias * tanh(max(x,0) * scale))^2
+  s_cbranch_scc1 .Lscale_relu_clamp_sqr
   v_mov_b32_e32 v6, s10                   ; bias
   v_fmac_f32_e32 v6, s9, v5               ; bias + scale * x
   s_and_b32    s13, s11, 1                ; flags bit 0: fuse SILU
@@ -1330,6 +1332,18 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   v_add_f32_e32 v7, 0x3f800000, v7
   v_rcp_f32_e32 v7, v7
   v_mul_f32_e32 v6, v6, v7                ; silu(y)
+  s_branch .Lscale_store
+.Lscale_relu_clamp_sqr:
+  v_max_f32_e32 v6, 0, v5                 ; max(x, 0)
+  v_mul_f32_e32 v7, s9, v6                ; max(x, 0) * (1/limit)
+  v_mul_f32_e32 v7, 0xc038aa3b, v7        ; -2 * y * log2(e)
+  v_exp_f32_e32 v7, v7                    ; exp(-2*y) in (0, 1]
+  v_sub_f32_e32 v6, 0x3f800000, v7        ; 1 - exp(-2*y)
+  v_add_f32_e32 v7, 0x3f800000, v7        ; 1 + exp(-2*y)
+  v_rcp_f32_e32 v7, v7
+  v_mul_f32_e32 v6, v6, v7                ; tanh(y)
+  v_mul_f32_e32 v6, s10, v6               ; limit * tanh(y)
+  v_mul_f32_e32 v6, v6, v6                ; squared
 .Lscale_store:
   v_add_co_u32 v3, vcc_lo, s6, v1
   v_add_co_ci_u32_e32 v4, vcc_lo, s7, v2, vcc_lo
@@ -1479,6 +1493,8 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_cbranch_scc1 .Lun_expm1
   s_cmp_eq_u32 s9, 16
   s_cbranch_scc1 .Lun_log
+  s_cmp_eq_u32 s9, 17
+  s_cbranch_scc1 .Lun_relu_sqr
   ; 12: GELU_ERF = 0.5 * x * (1 + erf(x / sqrt(2))) using Abramowitz & Stegun 7.1.26 (|err| < 1.5e-7)
   ; a = |x| * 0.70710678f (0x3f3504f3); t = 1 / (1 + 0.3275911 * a)
   v_and_b32_e32 v6, 0x7fffffff, v5        ; |x|
@@ -1567,6 +1583,11 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
 
 .Lun_relu:
   v_max_f32_e32 v5, 0, v5
+  s_branch .Lun_store
+
+.Lun_relu_sqr:
+  v_max_f32_e32 v5, 0, v5
+  v_mul_f32_e32 v5, v5, v5
   s_branch .Lun_store
 
 .Lun_sqr:

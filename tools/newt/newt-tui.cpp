@@ -628,7 +628,9 @@ private:
         } else if (!m.mtp_draft_path.empty()) {
             const std::string dt = m.draft_type.empty() ? "mtp" : m.draft_type;
             p.spec_mode = dt;
-            if (dt == "dflash2" || dt == "dflash") {
+            if (dt == "dflash2") {
+                p.draft_max = 15;
+            } else if (dt == "dflash") {
                 p.draft_max = 3;
             } else if (dt == "dspark" || dt == "eagle3") {
                 p.draft_max = 4;

@@ -680,7 +680,7 @@ model_fit_report check_model_fit(
             if (dt == "dflash2") {
                 r.recommended_args.push_back("draft-dflash2");
                 r.recommended_args.push_back("--spec-draft-n-max");
-                r.recommended_args.push_back("3");
+                r.recommended_args.push_back("15");
             } else if (dt == "dflash") {
                 r.recommended_args.push_back("draft-dflash");
                 r.recommended_args.push_back("--spec-draft-n-max");

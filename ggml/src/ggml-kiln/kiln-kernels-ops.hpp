@@ -52,15 +52,98 @@ struct alignas(8) ka_gdn_gate_t {
     uint64_t alpha_va;  // 0:  F32 [ne0, ne1, ne2]
     uint64_t dt_va;     // 8:  F32 [ne0] (broadcast over ne1, ne2)
     uint64_t a_va;      // 16: F32 [ne0] (broadcast over ne1, ne2)
-    uint64_t dst_va;    // 24: F32 [ne0, ne1, ne2]
+    uint64_t dst_va;    // 24: F32 [ne0, dst_ne1, ne2]
     uint32_t ne0;       // 32
     uint32_t a_nb1;     // 36
     uint32_t a_nb2;     // 40
     uint32_t d_nb1;     // 44
     uint32_t d_nb2;     // 48
+    uint32_t flags;     // 52: bit0=has_clamp, bit1=has_pad_rp1
+    float    clamp_min; // 56
+    float    clamp_max; // 60
+    uint32_t dst_ne1;   // 64: total dim1 slices when has_pad_rp1
+    uint32_t pad2;      // 68
+};
+static_assert(sizeof(ka_gdn_gate_t) == 72, "ka_gdn_gate_t size");
+
+struct alignas(8) ka_repeat_bcast_ne0_t {
+    uint64_t src_va;    // 0:  F32 [1, n_rows]
+    uint64_t dst_va;    // 8:  F32 [n_rep, n_rows]
+    uint32_t n_rows;    // 16
+    uint32_t n_rep;     // 20
+    uint32_t pad0;      // 24
+    uint32_t pad1;      // 28
+};
+static_assert(sizeof(ka_repeat_bcast_ne0_t) == 32, "ka_repeat_bcast_ne0_t size");
+
+struct alignas(8) ka_nc_hc_read_t {
+    uint64_t streams_va; // 0:  F32 [3, n_embd * n_tok]
+    uint64_t w_va;       // 8:  F32 [3]
+    uint64_t norm_va;    // 16: F32 [n_embd]
+    uint64_t dst_va;     // 24: F32 [n_embd, n_tok]
+    uint32_t n_embd;     // 32
+    uint32_t n_stream;   // 36: must be 3
+    float    eps;        // 40
+    uint32_t pad;        // 44
+};
+static_assert(sizeof(ka_nc_hc_read_t) == 48, "ka_nc_hc_read_t size");
+
+struct alignas(8) ka_nc_hc_write_t {
+    uint64_t streams_va; // 0:  F32 [3, n_elem]
+    uint64_t update_va;  // 8:  F32 [n_elem]
+    uint64_t mix_va;     // 16: F32 [3, 3]
+    uint64_t w_va;       // 24: F32 [3]
+    uint64_t dst_va;     // 32: F32 [3, n_elem]
+    uint32_t n_elem;     // 40
+    uint32_t pad;        // 44
+};
+static_assert(sizeof(ka_nc_hc_write_t) == 48, "ka_nc_hc_write_t size");
+
+struct alignas(8) ka_nc_gdn_l2_t {
+    uint64_t src_va;    // 0
+    uint64_t dst_va;    // 8
+    uint32_t ne0;       // 16: <= 128
+    uint32_t ne1;       // 20: heads
+    uint32_t dst_ne2;   // 24: steps (with lp2)
+    uint32_t lp2;       // 28: left pad along dim 2
+    uint32_t nb01;      // 32
+    uint32_t nb02;      // 36
+    uint32_t nb03;      // 40
+    float    eps;       // 44
+    float    scale;     // 48
     uint32_t pad;       // 52
 };
-static_assert(sizeof(ka_gdn_gate_t) == 56, "ka_gdn_gate_t size");
+static_assert(sizeof(ka_nc_gdn_l2_t) == 56, "ka_nc_gdn_l2_t size");
+
+struct alignas(8) ka_nc_gdn_post_t {
+    uint64_t out_va;    // 0:  F32 strided view [v_dim, h_dim, n_tok]
+    uint64_t wg_va;     // 8:  F32 [v_dim * h_dim, n_tok]
+    uint64_t norm_va;   // 16: F32 [v_dim * h_dim]
+    uint64_t dst_va;    // 24: F32 [v_dim * h_dim, n_tok]
+    uint32_t v_dim;     // 32: <= 128
+    uint32_t h_dim;     // 36
+    uint32_t out_nb1;   // 40
+    uint32_t out_nb2;   // 44
+    uint32_t wg_nb1;    // 48
+    float    eps;       // 52
+};
+static_assert(sizeof(ka_nc_gdn_post_t) == 56, "ka_nc_gdn_post_t size");
+
+struct alignas(8) ka_nc_moe_router_t {
+    uint64_t logits_va;  // 0:  F32 [n_experts, n_tok]
+    uint64_t bias_va;    // 8:  F32 [n_experts] (0 if none)
+    uint64_t ids_va;     // 16: I32 [top_k, n_tok]
+    uint64_t weights_va; // 24: F32 [top_k, n_tok]
+    uint32_t n_experts;  // 32: <= 512
+    uint32_t top_k;      // 36: <= 16
+    uint32_t ids_nb1;    // 40
+    uint32_t flags;      // 44: bit0=norm_w, bit1=has_bias
+    float    clamp_min;  // 48
+    float    clamp_max;  // 52
+    float    scale;      // 56
+    uint32_t pad;        // 60
+};
+static_assert(sizeof(ka_nc_moe_router_t) == 64, "ka_nc_moe_router_t size");
 
 struct alignas(8) ka_diag_mask_t {
     uint64_t src_va;   // 0
@@ -593,22 +676,23 @@ inline void append_extra_op_kernels(std::string & s) {
 .end_kernel
 
     ; =========================================================================
-    ; gdn_gate_f32: fused ADD(alpha, dt) -> SOFTPLUS -> MUL(a)
+    ; gdn_gate_f32: fused ADD(alpha, dt) -> SOFTPLUS -> MUL(a) [+ CLAMP] [+ PAD(rp1)]
     ;   grid = { ceil(ne0/64), ne1, ne2 }, wg = { 64, 1, 1 }
     ; =========================================================================
 .kernel gdn_gate_f32
   .workgroup_id x y z
   .vgprs 10
-  .sgprs 28
-  .kernarg_size 56
+  .sgprs 32
+  .kernarg_size 72
   .max_workgroup_size 64
-  .arg by_value 0 56
+  .arg by_value 0 72
 
   s_mov_b32   s20, s4                     ; i2
   s_load_b128 s[4:7],   s[0:1], 0x0       ; alpha_va, dt_va
   s_load_b128 s[8:11],  s[0:1], 0x10      ; a_va, dst_va
   s_load_b128 s[12:15], s[0:1], 0x20      ; ne0, a_nb1, a_nb2, d_nb1
-  s_load_b64  s[16:17], s[0:1], 0x30      ; d_nb2, pad
+  s_load_b128 s[16:19], s[0:1], 0x30      ; d_nb2, flags, clamp_min, clamp_max
+  s_load_b32  s24,      s[0:1], 0x40      ; dst_ne1
   v_lshl_add_u32 v1, s2, 6, v0            ; i0
   s_waitcnt lgkmcnt(0)
 
@@ -651,7 +735,31 @@ inline void append_extra_op_kernels(std::string & s) {
   v_mul_f32_e32 v6, 0x3f317218, v6
   v_cndmask_b32_e32 v3, v6, v3, vcc_lo    ; softplus(x)
   v_mul_f32_e32 v3, v3, v5                ; * a
+
+  ; Optional clamp (flags & 1)
+  s_and_b32    s25, s17, 1
+  s_cmp_eq_u32 s25, 0
+  s_cbranch_scc1 .Lgdng_st
+  v_max_f32_e32 v3, s18, v3
+  v_min_f32_e32 v3, s19, v3
+
+.Lgdng_st:
   global_store_b32 v2, v3, s[10:11]
+
+  ; Optional right zero-pad along dim 1 (flags & 2): write 0.0f to slices 1..dst_ne1-1
+  s_and_b32    s25, s17, 2
+  s_cmp_eq_u32 s25, 0
+  s_cbranch_scc1 .Lgdng_done
+  v_mov_b32_e32 v7, 0
+  s_mov_b32     s26, 1
+.Lgdng_pad_lp:
+  s_cmp_lt_u32 s26, s24
+  s_cbranch_scc0 .Lgdng_done
+  s_add_u32    s10, s10, s15
+  s_addc_u32   s11, s11, 0
+  global_store_b32 v2, v7, s[10:11]
+  s_add_u32    s26, s26, 1
+  s_branch .Lgdng_pad_lp
 .Lgdng_done:
   s_endpgm
 .end_kernel
@@ -1128,12 +1236,13 @@ inline void append_extra_op_kernels(std::string & s) {
   v_mul_lo_u32 v2, v1, s16                ; i1 * nb01
   v_mul_lo_u32 v3, v1, s18                ; i1 * nb11
   v_mov_b32_e32 v4, 0                     ; sum = 0
+  s_and_b32    s27, s21, 1                ; w_is_f16
   s_mov_b32    s26, 0                     ; i0 = 0
 .Lssmc_loop:
   s_cmp_lt_u32 s26, s14
   s_cbranch_scc0 .Lssmc_store
   global_load_b32 v5, v2, s[8:9]
-  s_cmp_eq_u32 s21, 0                     ; w_is_f16?
+  s_cmp_eq_u32 s27, 0                     ; w_is_f16?
   s_cbranch_scc1 .Lssmc_wf32
   global_load_u16 v6, v3, s[10:11]
   s_waitcnt vmcnt(0)
@@ -1151,6 +1260,15 @@ inline void append_extra_op_kernels(std::string & s) {
   s_branch .Lssmc_loop
 
 .Lssmc_store:
+  s_and_b32    s27, s21, 2                ; fuse_silu?
+  s_cmp_eq_u32 s27, 0
+  s_cbranch_scc1 .Lssmc_nosilu
+  v_mul_f32_e32 v6, 0xbfb8aa3b, v4        ; -x * log2(e)
+  v_exp_f32_e32 v6, v6
+  v_add_f32_e32 v6, 0x3f800000, v6
+  v_rcp_f32_e32 v6, v6
+  v_mul_f32_e32 v4, v4, v6
+.Lssmc_nosilu:
   v_lshlrev_b32_e32 v7, 2, v1
   global_store_b32 v7, v4, s[12:13]
 .Lssmc_done:
@@ -2615,6 +2733,725 @@ inline void append_extra_op_kernels(std::string & s) {
   v_mov_b32_e32 v8, s20
   global_store_b32 v8, v2, s[6:7]
 .Lamx_exit:
+  s_endpgm
+.end_kernel
+
+    ; =========================================================================
+    ; repeat_bcast_ne0_f32: fast 1D broadcast F32 [1, n_rows] -> [n_rep, n_rows]
+    ;   grid = { ceil(n_rows/256), 1, 1 }, wg = { 256, 1, 1 }
+    ; =========================================================================
+.kernel repeat_bcast_ne0_f32
+  .workgroup_id x
+  .vgprs 10
+  .sgprs 16
+  .kernarg_size 32
+  .max_workgroup_size 256
+  .arg by_value 0 32
+
+  s_load_b128 s[4:7], s[0:1], 0x0         ; src_va, dst_va
+  s_load_b64  s[8:9], s[0:1], 0x10        ; n_rows, n_rep
+  v_lshl_add_u32 v1, s2, 8, v0            ; row = wg_x * 256 + tid
+  s_waitcnt lgkmcnt(0)
+
+  v_cmp_gt_u32_e32 vcc_lo, s8, v1
+  s_and_saveexec_b32 s10, vcc_lo
+  s_cbranch_execz .Lrbn_done
+
+  v_lshlrev_b32_e32 v2, 2, v1
+  v_lshrrev_b32_e32 v3, 30, v1
+  v_add_co_u32      v2, vcc_lo, s4, v2
+  v_add_co_ci_u32_e32 v3, vcc_lo, s5, v3, vcc_lo
+  global_load_b32   v4, v[2:3], off
+
+  ; dst_ptr = dst_va + row * (n_rep * 4)
+  s_lshl_b32        s11, s9, 2
+  v_mul_lo_u32      v5, v1, s11
+  v_mul_hi_u32      v6, v1, s11
+  v_add_co_u32      v5, vcc_lo, s6, v5
+  v_add_co_ci_u32_e32 v6, vcc_lo, s7, v6, vcc_lo
+  s_waitcnt vmcnt(0)
+
+  s_mov_b32 s12, 0
+.Lrbn_lp:
+  s_cmp_lt_u32 s12, s9
+  s_cbranch_scc0 .Lrbn_done
+  global_store_b32  v[5:6], v4, off
+  v_add_co_u32      v5, vcc_lo, 4, v5
+  v_add_co_ci_u32_e32 v6, vcc_lo, 0, v6, vcc_lo
+  s_add_u32         s12, s12, 1
+  s_branch .Lrbn_lp
+.Lrbn_done:
+  s_endpgm
+.end_kernel
+
+    ; =========================================================================
+    ; nemochonk_hc_read_rms_norm_f32: fused HC read (S=3) + RMS_NORM + MUL(norm)
+    ;   Single-pass VGPR cache for n_embd <= 4096 (up to 16 floats/thread).
+    ;   grid = { n_tok, 1, 1 }, wg = { 256, 1, 1 }, lds = 32
+    ; =========================================================================
+.kernel nemochonk_hc_read_rms_norm_f32
+  .workgroup_id x
+  .vgprs 32
+  .sgprs 36
+  .lds 32
+  .kernarg_size 48
+  .max_workgroup_size 256
+  .arg by_value 0 48
+
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; streams_va, w_va
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; norm_va, dst_va
+  s_load_b128 s[12:15], s[0:1], 0x20      ; n_embd, n_stream(3), eps, pad
+  s_waitcnt lgkmcnt(0)
+
+  ; Load 3 stream read weights into s[16:18]
+  s_load_b64  s[16:17], s[6:7], 0x0
+  s_load_b32  s18,      s[6:7], 0x8
+  s_waitcnt lgkmcnt(0)
+
+  ; Advance streams_va by tok * n_embd * 12 and dst_va by tok * n_embd * 4
+  s_mul_i32    s20, s2, s12
+  s_mul_i32    s21, s20, 12
+  s_mul_hi_u32 s22, s20, 12
+  s_add_u32    s4,  s4, s21
+  s_addc_u32   s5,  s5, s22
+  s_lshl_b32   s21, s20, 2
+  s_lshr_b32   s22, s20, 30
+  s_add_u32    s10, s10, s21
+  s_addc_u32   s11, s11, s22
+
+  v_mov_b32_e32 v1, 0                     ; sum_sq
+)ASM";
+    for (int j = 0; j < 16; ++j) {
+        char buf[640];
+        std::snprintf(buf, sizeof(buf),
+            "  s_cmp_lt_u32 %d, s12\n"
+            "  s_cbranch_scc0 .Lnchr_red\n"
+            "  v_add_nc_u32_e32 v2, %d, v0\n"
+            "  v_cmp_gt_u32_e32 vcc_lo, s12, v2\n"
+            "  s_and_saveexec_b32 s24, vcc_lo\n"
+            "  s_cbranch_execz .Lnchr_r%d\n"
+            "  v_mul_lo_u32     v3, v2, 12\n"
+            "  global_load_b32  v4, v3, s[4:5]\n"
+            "  global_load_b32  v5, v3, s[4:5] offset:4\n"
+            "  global_load_b32  v6, v3, s[4:5] offset:8\n"
+            "  s_waitcnt vmcnt(0)\n"
+            "  v_mul_f32_e32    v%d, s16, v4\n"
+            "  v_fmac_f32_e32   v%d, s17, v5\n"
+            "  v_fmac_f32_e32   v%d, s18, v6\n"
+            "  v_fmac_f32_e32   v1,  v%d, v%d\n"
+            ".Lnchr_r%d:\n"
+            "  s_mov_b32 exec_lo, s24\n",
+            j * 256, j * 256, j, 16 + j, 16 + j, 16 + j, 16 + j, 16 + j, j);
+        s += buf;
+    }
+    s += R"ASM(.Lnchr_red:
+  ds_swizzle_b32 v2, v1 offset:0x401f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v2
+  ds_swizzle_b32 v2, v1 offset:0x201f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v2
+  ds_swizzle_b32 v2, v1 offset:0x101f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v2
+  ds_swizzle_b32 v2, v1 offset:0x081f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v2
+  ds_swizzle_b32 v2, v1 offset:0x041f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v2
+
+  v_and_b32_e32     v3, 31, v0
+  v_lshrrev_b32_e32 v4, 5,  v0
+  v_cmp_eq_u32_e32  vcc_lo, 0, v3
+  s_and_saveexec_b32 s24, vcc_lo
+  v_lshlrev_b32_e32 v5, 2, v4
+  ds_store_b32      v5, v1
+  s_mov_b32 exec_lo, s24
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  v_mov_b32_e32 v3, 0
+  ds_load_b128  v[4:7],  v3
+  ds_load_b128  v[8:11], v3 offset:16
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v4, v4, v5
+  v_add_f32_e32 v6, v6, v7
+  v_add_f32_e32 v8, v8, v9
+  v_add_f32_e32 v10, v10, v11
+  v_add_f32_e32 v4, v4, v6
+  v_add_f32_e32 v8, v8, v10
+  v_add_f32_e32 v1, v4, v8
+
+  v_cvt_f32_u32_e32 v2, s12
+  v_rcp_f32_e32     v2, v2
+  v_mul_f32_e32     v1, v1, v2
+  v_add_f32_e32     v1, s14, v1           ; mean + eps
+  v_rsq_f32_e32     v1, v1                ; inv_rms
+)ASM";
+    for (int j = 0; j < 16; ++j) {
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+            "  s_cmp_lt_u32 %d, s12\n"
+            "  s_cbranch_scc0 .Lnchr_done\n"
+            "  v_add_nc_u32_e32 v2, %d, v0\n"
+            "  v_cmp_gt_u32_e32 vcc_lo, s12, v2\n"
+            "  s_and_saveexec_b32 s24, vcc_lo\n"
+            "  s_cbranch_execz .Lnchr_w%d\n"
+            "  v_lshlrev_b32_e32 v3, 2, v2\n"
+            "  global_load_b32   v4, v3, s[8:9]\n"
+            "  s_waitcnt vmcnt(0)\n"
+            "  v_mul_f32_e32     v5, v%d, v1\n"
+            "  v_mul_f32_e32     v5, v5,  v4\n"
+            "  global_store_b32  v3, v5,  s[10:11]\n"
+            ".Lnchr_w%d:\n"
+            "  s_mov_b32 exec_lo, s24\n",
+            j * 256, j * 256, j, 16 + j, j);
+        s += buf;
+    }
+    s += R"ASM(.Lnchr_done:
+  s_endpgm
+.end_kernel
+
+    ; =========================================================================
+    ; nemochonk_hc_write_f32: fused dst = mix @ streams + w * update (S=3)
+    ;   grid = { ceil(n_elem/256), 1, 1 }, wg = { 256, 1, 1 }
+    ; =========================================================================
+.kernel nemochonk_hc_write_f32
+  .workgroup_id x
+  .vgprs 16
+  .sgprs 40
+  .kernarg_size 48
+  .max_workgroup_size 256
+  .arg by_value 0 48
+
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; streams_va, update_va
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; mix_va, w_va
+  s_load_b128 s[12:15], s[0:1], 0x20      ; dst_va, n_elem, pad
+  v_lshl_add_u32 v1, s2, 8, v0            ; idx = wg_x * 256 + tid
+  s_waitcnt lgkmcnt(0)
+
+  v_cmp_gt_u32_e32 vcc_lo, s14, v1
+  s_and_saveexec_b32 s30, vcc_lo
+  s_cbranch_execz .Lnchw_done
+
+  ; Load w[0..2] into s[26:28]; load mix[0..8] into s[16:24] only when pad == 0
+  s_load_b64  s[26:27], s[10:11], 0x0
+  s_load_b32  s28,      s[10:11], 0x8
+  s_cmp_eq_u32 s15, 0
+  s_cbranch_scc0 .Lnchw_nomix_ld
+  s_load_b128 s[16:19], s[8:9],   0x0
+  s_load_b128 s[20:23], s[8:9],   0x10
+  s_load_b32  s24,      s[8:9],   0x20
+.Lnchw_nomix_ld:
+
+  ; 64-bit byte offsets: streams/dst @ idx * 12, update @ idx * 4
+  v_mul_lo_u32      v2, v1, 12
+  v_mul_hi_u32      v3, v1, 12
+  v_add_co_u32      v4, vcc_lo, s4, v2
+  v_add_co_ci_u32_e32 v5, vcc_lo, s5, v3, vcc_lo
+  global_load_b32   v8,  v[4:5], off
+  global_load_b32   v9,  v[4:5], off offset:4
+  global_load_b32   v10, v[4:5], off offset:8
+
+  v_lshlrev_b32_e32 v6, 2,  v1
+  v_lshrrev_b32_e32 v7, 30, v1
+  v_add_co_u32      v6, vcc_lo, s6, v6
+  v_add_co_ci_u32_e32 v7, vcc_lo, s7, v7, vcc_lo
+  global_load_b32   v11, v[6:7], off
+
+  s_waitcnt lgkmcnt(0)
+  s_waitcnt vmcnt(0)
+
+  s_cmp_eq_u32 s15, 0
+  s_cbranch_scc0 .Lnchw_add_only
+  v_mul_f32_e32     v12, s16, v8
+  v_fmac_f32_e32    v12, s17, v9
+  v_fmac_f32_e32    v12, s18, v10
+  v_fmac_f32_e32    v12, s26, v11
+
+  v_mul_f32_e32     v13, s19, v8
+  v_fmac_f32_e32    v13, s20, v9
+  v_fmac_f32_e32    v13, s21, v10
+  v_fmac_f32_e32    v13, s27, v11
+
+  v_mul_f32_e32     v14, s22, v8
+  v_fmac_f32_e32    v14, s23, v9
+  v_fmac_f32_e32    v14, s24, v10
+  v_fmac_f32_e32    v14, s28, v11
+  s_branch .Lnchw_store
+
+.Lnchw_add_only:
+  v_mov_b32_e32     v12, v8
+  v_fmac_f32_e32    v12, s26, v11
+  v_mov_b32_e32     v13, v9
+  v_fmac_f32_e32    v13, s27, v11
+  v_mov_b32_e32     v14, v10
+  v_fmac_f32_e32    v14, s28, v11
+
+.Lnchw_store:
+  v_add_co_u32      v4, vcc_lo, s12, v2
+  v_add_co_ci_u32_e32 v5, vcc_lo, s13, v3, vcc_lo
+  global_store_b32  v[4:5], v12, off
+  global_store_b32  v[4:5], v13, off offset:4
+  global_store_b32  v[4:5], v14, off offset:8
+.Lnchw_done:
+  s_endpgm
+.end_kernel
+
+    ; =========================================================================
+    ; nemochonk_gdn_l2_norm_pad_f32: fused RMS_NORM(eps) + SCALE [+ PAD_EXT(lp2)]
+    ;   Supports ne0 <= 128, strided 4D src, contiguous 4D dst.
+    ;   grid = { ne1, dst_ne2, n_tok }, wg = { 128, 1, 1 }, lds = 16
+    ; =========================================================================
+.kernel nemochonk_gdn_l2_norm_pad_f32
+  .workgroup_id x y z
+  .vgprs 14
+  .sgprs 36
+  .lds 16
+  .kernarg_size 56
+  .max_workgroup_size 128
+  .arg by_value 0 56
+
+  s_mov_b32   s20, s4                     ; i3 = tok
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; src_va, dst_va
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; ne0, ne1, dst_ne2, lp2
+  s_load_b128 s[12:15], s[0:1], 0x20      ; nb01, nb02, nb03, eps
+  s_load_b64  s[16:17], s[0:1], 0x30      ; scale, pad
+  s_waitcnt lgkmcnt(0)
+
+  ; dst_row = dst_va + ((i3 * dst_ne2 + i2) * ne1 + i1) * ne0 * 4
+  s_mul_i32    s22, s20, s10
+  s_add_u32    s22, s22, s3
+  s_mul_i32    s22, s22, s9
+  s_add_u32    s22, s22, s2
+  s_mul_i32    s23, s22, s8
+  s_mul_hi_u32 s24, s22, s8
+  s_lshl_b32   s25, s23, 2
+  s_lshr_b32   s26, s23, 30
+  s_lshl_b32   s24, s24, 2
+  s_or_b32     s24, s24, s26
+  s_add_u32    s6,  s6,  s25
+  s_addc_u32   s7,  s7,  s24
+
+  ; Left-padded dim-2 slice? (i2 < lp2) -> write zeros and exit
+  s_cmp_lt_u32 s3, s11
+  s_cbranch_scc1 .Lncl2_zero
+
+  ; src_row = src_va + i3*nb03 + (i2 - lp2)*nb02 + i1*nb01
+  s_sub_u32    s22, s3, s11
+  s_mul_i32    s23, s20, s14
+  s_mul_hi_u32 s24, s20, s14
+  s_add_u32    s4,  s4,  s23
+  s_addc_u32   s5,  s5,  s24
+  s_mul_i32    s23, s22, s13
+  s_mul_hi_u32 s24, s22, s13
+  s_add_u32    s4,  s4,  s23
+  s_addc_u32   s5,  s5,  s24
+  s_mul_i32    s23, s2,  s12
+  s_mul_hi_u32 s24, s2,  s12
+  s_add_u32    s4,  s4,  s23
+  s_addc_u32   s5,  s5,  s24
+
+  v_mov_b32_e32 v1, 0
+  v_cmp_gt_u32_e32 vcc_lo, s8, v0
+  s_and_saveexec_b32 s28, vcc_lo
+  v_lshlrev_b32_e32 v2, 2, v0
+  global_load_b32   v1, v2, s[4:5]
+  s_mov_b32 exec_lo, s28
+  s_waitcnt vmcnt(0)
+
+  v_mul_f32_e32 v3, v1, v1
+  ds_swizzle_b32 v4, v3 offset:0x401f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+  ds_swizzle_b32 v4, v3 offset:0x201f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+  ds_swizzle_b32 v4, v3 offset:0x101f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+  ds_swizzle_b32 v4, v3 offset:0x081f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+  ds_swizzle_b32 v4, v3 offset:0x041f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+
+  v_and_b32_e32     v5, 31, v0
+  v_lshrrev_b32_e32 v6, 5,  v0
+  v_cmp_eq_u32_e32  vcc_lo, 0, v5
+  s_and_saveexec_b32 s28, vcc_lo
+  v_lshlrev_b32_e32 v7, 2, v6
+  ds_store_b32      v7, v3
+  s_mov_b32 exec_lo, s28
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  v_mov_b32_e32 v5, 0
+  ds_load_b128  v[8:11], v5
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v8,  v8,  v9
+  v_add_f32_e32 v10, v10, v11
+  v_add_f32_e32 v3,  v8,  v10
+
+  v_cvt_f32_u32_e32 v4, s8
+  v_rcp_f32_e32     v4, v4
+  v_mul_f32_e32     v3, v3, v4
+  v_add_f32_e32     v3, s15, v3
+  v_rsq_f32_e32     v3, v3
+  v_mul_f32_e32     v3, s16, v3           ; scale * inv_rms
+  v_mul_f32_e32     v1, v1,  v3
+
+  v_cmp_gt_u32_e32 vcc_lo, s8, v0
+  s_and_saveexec_b32 s28, vcc_lo
+  v_lshlrev_b32_e32 v2, 2, v0
+  global_store_b32  v2, v1, s[6:7]
+  s_branch .Lncl2_done
+
+.Lncl2_zero:
+  v_cmp_gt_u32_e32 vcc_lo, s8, v0
+  s_and_saveexec_b32 s28, vcc_lo
+  v_lshlrev_b32_e32 v2, 2, v0
+  v_mov_b32_e32     v1, 0
+  global_store_b32  v2, v1, s[6:7]
+.Lncl2_done:
+  s_endpgm
+.end_kernel
+
+    ; =========================================================================
+    ; nemochonk_gdn_post_norm_f32: fused CONT(view) + SILU(wg) + MUL + RMS_NORM + MUL(norm)
+    ;   Supports v_dim <= 128.
+    ;   grid = { h_dim, n_tok, 1 }, wg = { 128, 1, 1 }, lds = 16
+    ; =========================================================================
+.kernel nemochonk_gdn_post_norm_f32
+  .workgroup_id x y
+  .vgprs 16
+  .sgprs 36
+  .lds 16
+  .kernarg_size 56
+  .max_workgroup_size 128
+  .arg by_value 0 56
+
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; out_va, wg_va
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; norm_va, dst_va
+  s_load_b128 s[12:15], s[0:1], 0x20      ; v_dim, h_dim, out_nb1, out_nb2
+  s_load_b64  s[16:17], s[0:1], 0x30      ; wg_nb1, eps
+  s_waitcnt lgkmcnt(0)
+
+  ; s2 = head (0..h_dim-1), s3 = tok (0..n_tok-1)
+  ; out_ptr = out_va + tok*out_nb2 + head*out_nb1
+  s_mul_i32    s20, s3, s15
+  s_mul_hi_u32 s21, s3, s15
+  s_add_u32    s4,  s4, s20
+  s_addc_u32   s5,  s5, s21
+  s_mul_i32    s20, s2, s14
+  s_mul_hi_u32 s21, s2, s14
+  s_add_u32    s4,  s4, s20
+  s_addc_u32   s5,  s5, s21
+
+  ; flat_head_off = head * v_dim * 4 -> s22
+  s_mul_i32    s22, s2, s12
+  s_lshl_b32   s22, s22, 2
+
+  ; wg_ptr = wg_va + tok*wg_nb1 + flat_head_off
+  s_mul_i32    s20, s3, s16
+  s_mul_hi_u32 s21, s3, s16
+  s_add_u32    s6,  s6, s20
+  s_addc_u32   s7,  s7, s21
+  s_add_u32    s6,  s6, s22
+  s_addc_u32   s7,  s7, 0
+
+  ; norm_ptr = norm_va + flat_head_off
+  s_add_u32    s8,  s8, s22
+  s_addc_u32   s9,  s9, 0
+
+  ; dst_ptr = dst_va + (tok * h_dim * v_dim + head * v_dim) * 4
+  s_mul_i32    s23, s3, s13
+  s_add_u32    s23, s23, s2
+  s_mul_i32    s24, s23, s12
+  s_mul_hi_u32 s25, s23, s12
+  s_lshl_b32   s26, s24, 2
+  s_lshr_b32   s27, s24, 30
+  s_lshl_b32   s25, s25, 2
+  s_or_b32     s25, s25, s27
+  s_add_u32    s10, s10, s26
+  s_addc_u32   s11, s11, s25
+
+  v_mov_b32_e32 v1, 0                     ; y = 0 for inactive lanes
+  v_mov_b32_e32 v2, 0
+  v_cmp_gt_u32_e32 vcc_lo, s12, v0
+  s_and_saveexec_b32 s28, vcc_lo
+  v_lshlrev_b32_e32 v3, 2, v0
+  global_load_b32   v1, v3, s[4:5]        ; out
+  global_load_b32   v4, v3, s[6:7]        ; wg
+  global_load_b32   v2, v3, s[8:9]        ; norm
+  s_waitcnt vmcnt(0)
+  ; y = out * silu(wg)
+  v_mul_f32_e32 v5, 0xbfb8aa3b, v4
+  v_exp_f32_e32 v5, v5
+  v_add_f32_e32 v5, 0x3f800000, v5
+  v_rcp_f32_e32 v5, v5
+  v_mul_f32_e32 v4, v4, v5
+  v_mul_f32_e32 v1, v1, v4
+  s_mov_b32 exec_lo, s28
+
+  v_mul_f32_e32 v6, v1, v1
+  ds_swizzle_b32 v7, v6 offset:0x401f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v6, v6, v7
+  ds_swizzle_b32 v7, v6 offset:0x201f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v6, v6, v7
+  ds_swizzle_b32 v7, v6 offset:0x101f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v6, v6, v7
+  ds_swizzle_b32 v7, v6 offset:0x081f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v6, v6, v7
+  ds_swizzle_b32 v7, v6 offset:0x041f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v6, v6, v7
+
+  v_and_b32_e32     v8, 31, v0
+  v_lshrrev_b32_e32 v9, 5,  v0
+  v_cmp_eq_u32_e32  vcc_lo, 0, v8
+  s_and_saveexec_b32 s28, vcc_lo
+  v_lshlrev_b32_e32 v10, 2, v9
+  ds_store_b32      v10, v6
+  s_mov_b32 exec_lo, s28
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  v_mov_b32_e32 v8, 0
+  ds_load_b128  v[12:15], v8
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v12, v12, v13
+  v_add_f32_e32 v14, v14, v15
+  v_add_f32_e32 v6,  v12, v14
+
+  v_cvt_f32_u32_e32 v7, s12
+  v_rcp_f32_e32     v7, v7
+  v_mul_f32_e32     v6, v6, v7
+  v_add_f32_e32     v6, s17, v6
+  v_rsq_f32_e32     v6, v6                ; inv_rms
+  v_mul_f32_e32     v1, v1, v6
+  v_mul_f32_e32     v1, v1, v2
+
+  v_cmp_gt_u32_e32 vcc_lo, s12, v0
+  s_and_saveexec_b32 s28, vcc_lo
+  v_lshlrev_b32_e32 v3, 2, v0
+  global_store_b32  v3, v1, s[10:11]
+  s_endpgm
+.end_kernel
+
+    ; =========================================================================
+    ; nemochonk_moe_router_f32: 2-wave (64 threads) fused 512-expert Sigmoid+Bias TopK
+    ;   Replaces SIGMOID + ADD(bias) + ARGSORT + VIEW + GET_ROWS + SUM_ROWS + CLAMP + DIV + SCALE
+    ;   Supports n_experts <= 512 (8/thread), top_k <= 16.
+    ;   LDS (128 B): [0..15] wave-0/1 (val,idx), [16..79] top_k weights.
+    ;   grid = { n_tok, 1, 1 }, wg = { 64, 1, 1 }, lds = 128
+    ; =========================================================================
+.kernel nemochonk_moe_router_f32
+  .workgroup_id x
+  .vgprs 32
+  .sgprs 36
+  .lds 128
+  .kernarg_size 64
+  .max_workgroup_size 64
+  .arg by_value 0 64
+
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; logits_va, bias_va
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; ids_va, weights_va
+  s_load_b128 s[12:15], s[0:1], 0x20      ; n_experts, top_k, ids_nb1, flags
+  s_load_b128 s[16:19], s[0:1], 0x30      ; clamp_min, clamp_max, scale, pad
+  s_waitcnt lgkmcnt(0)
+
+  ; Advance logits_va, ids_va, weights_va by token t = wg_x (s2)
+  s_mul_i32    s20, s2, s12
+  s_lshl_b32   s21, s20, 2
+  s_lshr_b32   s22, s20, 30
+  s_add_u32    s4,  s4, s21
+  s_addc_u32   s5,  s5, s22
+
+  s_mul_i32    s21, s2, s14
+  s_mul_hi_u32 s22, s2, s14
+  s_add_u32    s8,  s8, s21
+  s_addc_u32   s9,  s9, s22
+
+  s_mul_i32    s20, s2, s13
+  s_lshl_b32   s21, s20, 2
+  s_lshr_b32   s22, s20, 30
+  s_add_u32    s10, s10, s21
+  s_addc_u32   s11, s11, s22
+
+  s_and_b32    s23, s15, 2                ; has_bias
+  ; Load 8 experts/thread: e = j*64 + tid; v[1:8] = sigmoid(logit), v[9:16] = sel_score
+)ASM";
+    for (int j = 0; j < 8; ++j) {
+        char buf[640];
+        std::snprintf(buf, sizeof(buf),
+            "  v_mov_b32_e32 v%d, 0\n"
+            "  v_mov_b32_e32 v%d, 0xff800000\n"
+            "  v_add_nc_u32_e32 v20, %d, v0\n"
+            "  v_cmp_gt_u32_e32 vcc_lo, s12, v20\n"
+            "  s_and_saveexec_b32 s24, vcc_lo\n"
+            "  s_cbranch_execz .Lncmr_ld%d\n"
+            "  v_lshlrev_b32_e32 v21, 2, v20\n"
+            "  global_load_b32   v22, v21, s[4:5]\n"
+            "  v_mov_b32_e32     v23, 0\n"
+            "  s_cmp_eq_u32      s23, 0\n"
+            "  s_cbranch_scc1    .Lncmr_nb%d\n"
+            "  global_load_b32   v23, v21, s[6:7]\n"
+            ".Lncmr_nb%d:\n"
+            "  s_waitcnt vmcnt(0)\n"
+            "  v_mul_f32_e32     v24, 0xbfb8aa3b, v22\n"
+            "  v_exp_f32_e32     v24, v24\n"
+            "  v_add_f32_e32     v24, 0x3f800000, v24\n"
+            "  v_rcp_f32_e32     v%d, v24\n"
+            "  v_add_f32_e32     v%d, v%d, v23\n"
+            ".Lncmr_ld%d:\n"
+            "  s_mov_b32 exec_lo, s24\n",
+            1 + j, 9 + j, j * 64, j, j, j, 1 + j, 9 + j, 1 + j, j);
+        s += buf;
+    }
+    s += R"ASM(
+  v_and_b32_e32     v30, 31, v0           ; lx
+  v_lshrrev_b32_e32 v31, 5,  v0           ; wid (0 or 1)
+  s_mov_b32         s25, 0                ; k = 0
+.Lncmr_kloop:
+  s_cmp_lt_u32 s25, s13
+  s_cbranch_scc0 .Lncmr_norm
+
+  ; Local thread max over 8 slots v[9:16] -> (v17 = val, v18 = expert_id)
+  v_mov_b32_e32 v17, v9
+  v_mov_b32_e32 v18, v0
+)ASM";
+    for (int j = 1; j < 8; ++j) {
+        char mbuf[256];
+        std::snprintf(mbuf, sizeof(mbuf),
+            "  v_cmp_gt_f32_e32  vcc_lo, v%d, v17\n"
+            "  v_add_nc_u32_e32  v19, %d, v0\n"
+            "  v_cndmask_b32_e32 v17, v17, v%d, vcc_lo\n"
+            "  v_cndmask_b32_e32 v18, v18, v19, vcc_lo\n",
+            9 + j, j * 64, 9 + j);
+        s += mbuf;
+    }
+    static const char * kSwizR[5] = { "0x401f", "0x201f", "0x101f", "0x081f", "0x041f" };
+    for (int st = 0; st < 5; ++st) {
+        char sbuf[512];
+        std::snprintf(sbuf, sizeof(sbuf),
+            "  ds_swizzle_b32 v20, v17 offset:%s\n"
+            "  ds_swizzle_b32 v21, v18 offset:%s\n"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  v_cmp_gt_f32_e64  s26, v20, v17\n"
+            "  v_cmp_eq_f32_e64  s27, v20, v17\n"
+            "  v_cmp_lt_u32_e64  s28, v21, v18\n"
+            "  s_and_b32         s27, s27, s28\n"
+            "  s_or_b32          vcc_lo, s26, s27\n"
+            "  v_cndmask_b32_e32 v17, v17, v20, vcc_lo\n"
+            "  v_cndmask_b32_e32 v18, v18, v21, vcc_lo\n",
+            kSwizR[st], kSwizR[st]);
+        s += sbuf;
+    }
+    s += R"ASM(
+  ; Exchange wave 0 and wave 1 winners via LDS [0..15]
+  v_cmp_eq_u32_e32  vcc_lo, 0, v30
+  s_and_saveexec_b32 s24, vcc_lo
+  v_lshlrev_b32_e32 v22, 3, v31
+  ds_store_b32      v22, v17 offset:0
+  ds_store_b32      v22, v18 offset:4
+  s_mov_b32 exec_lo, s24
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  v_mov_b32_e32 v22, 0
+  ds_load_b128  v[20:23], v22             ; v20=w0_val, v21=w0_idx, v22=w1_val, v23=w1_idx
+  s_waitcnt lgkmcnt(0)
+  v_cmp_gt_f32_e64  s26, v22, v20
+  v_cmp_eq_f32_e64  s27, v22, v20
+  v_cmp_lt_u32_e64  s28, v23, v21
+  s_and_b32         s27, s27, s28
+  s_or_b32          vcc_lo, s26, s27
+  v_cndmask_b32_e32 v18, v21, v23, vcc_lo ; global best expert id
+  v_readfirstlane_b32 s29, v18            ; broadcast best_e
+
+  ; Owning thread writes ids[k] and unbiased prob to sh_w[k], and masks sel[j] = -inf
+  s_and_b32 s30, s29, 63                  ; best_tid
+  s_lshr_b32 s31, s29, 6                  ; best_j (0..7)
+  v_cmp_eq_u32_e32  vcc_lo, s30, v0
+  s_and_saveexec_b32 s24, vcc_lo
+  s_cbranch_execz .Lncmr_mask_dn
+  v_mov_b32_e32 v24, 0
+)ASM";
+    for (int j = 0; j < 8; ++j) {
+        char mbuf[256];
+        std::snprintf(mbuf, sizeof(mbuf),
+            "  s_cmp_eq_u32 s31, %d\n"
+            "  s_cbranch_scc0 .Lncmr_mj%d\n"
+            "  v_mov_b32_e32 v24, v%d\n"
+            "  v_mov_b32_e32 v%d, 0xff800000\n"
+            ".Lncmr_mj%d:\n",
+            j, j, 1 + j, 9 + j, j);
+        s += mbuf;
+    }
+    s += R"ASM(  s_lshl_b32        s32, s25, 2
+  v_mov_b32_e32     v25, s32
+  v_mov_b32_e32     v26, s29
+  global_store_b32  v25, v26, s[8:9]
+  ds_store_b32      v25, v24 offset:16
+.Lncmr_mask_dn:
+  s_mov_b32 exec_lo, s24
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  s_add_u32 s25, s25, 1
+  s_branch .Lncmr_kloop
+
+.Lncmr_norm:
+  ; Wave 0 lanes 0..top_k-1 normalize, clamp, scale, and store weights[0..top_k-1]
+  v_cmp_gt_u32_e32  vcc_lo, 32, v0
+  s_and_saveexec_b32 s24, vcc_lo
+  s_cbranch_execz .Lncmr_exit
+  v_mov_b32_e32     v1, 0
+  v_cmp_gt_u32_e32  vcc_lo, s13, v0
+  s_and_saveexec_b32 s26, vcc_lo
+  v_lshlrev_b32_e32 v2, 2, v0
+  ds_load_b32       v1, v2 offset:16
+  s_mov_b32 exec_lo, s26
+  s_waitcnt lgkmcnt(0)
+
+  s_and_b32    s27, s15, 1                ; norm_w?
+  s_cmp_eq_u32 s27, 0
+  s_cbranch_scc1 .Lncmr_scale
+  v_mov_b32_e32 v3, v1
+  ds_swizzle_b32 v4, v3 offset:0x401f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+  ds_swizzle_b32 v4, v3 offset:0x201f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+  ds_swizzle_b32 v4, v3 offset:0x101f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+  ds_swizzle_b32 v4, v3 offset:0x081f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+  ds_swizzle_b32 v4, v3 offset:0x041f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v3, v3, v4
+  v_max_f32_e32 v3, s16, v3               ; clamp_min
+  v_min_f32_e32 v3, s17, v3               ; clamp_max
+  v_rcp_f32_e32 v3, v3
+  v_mul_f32_e32 v1, v1, v3
+
+.Lncmr_scale:
+  v_mul_f32_e32     v1, s18, v1           ; * scale
+  v_cmp_gt_u32_e32  vcc_lo, s13, v0
+  s_and_saveexec_b32 s26, vcc_lo
+  v_lshlrev_b32_e32 v2, 2, v0
+  global_store_b32  v2, v1, s[10:11]
+.Lncmr_exit:
   s_endpgm
 .end_kernel
 )ASM";
