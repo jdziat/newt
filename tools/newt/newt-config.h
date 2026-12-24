@@ -13,7 +13,7 @@ struct model_launch_profile {
     int32_t  n_gpu_layers = -1;    // -1 = auto, 0 = CPU, 999 = all GPU
     int      flash_attn = -1;      // -1 = auto, 0 = off, 1 = on
     int      ple_offload = -1;     // -1 = auto, 0 = off, 1 = on
-    std::string spec_mode = "auto";// "auto", "off", "zaya", "mtp", "ngram"
+    std::string spec_mode = "auto";// "auto", "off", "zaya", "mtp", "dflash2", "dflash", "dspark", "eagle3", "ngram"
     int32_t  draft_max = 0;        // 0 = auto
     int32_t  reasoning_budget = -1;// -1 = unrestricted, 0 = off, >0 = token budget
     double   temperature = 0.7;

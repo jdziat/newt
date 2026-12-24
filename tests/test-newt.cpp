@@ -87,6 +87,12 @@ struct synth_opts {
     size_t trailing_garbage = 0;
     bool truncate_payload = false;
     bool inject_nan = false;
+    uint32_t embedding_length = 4096;
+    std::string general_type;
+    std::string base_model_name;
+    std::string tensor_name = "blk.0.attn_norm.weight";
+    uint32_t vision_projection_dim = 0;
+    uint32_t dflash_selector_rank = 0;
 };
 
 std::vector<uint8_t> build_synthetic_gguf(const synth_opts & o) {
@@ -103,6 +109,10 @@ std::vector<uint8_t> build_synthetic_gguf(const synth_opts & o) {
     if (o.include_chat_template) n_kv++;
     if (o.duplicate_kv) n_kv++;
     if (o.bad_alignment > 0) n_kv++;
+    if (!o.general_type.empty()) n_kv++;
+    if (!o.base_model_name.empty()) n_kv++;
+    if (o.vision_projection_dim > 0) n_kv++;
+    if (o.dflash_selector_rank > 0) n_kv++;
 
     if (be) {
         append_be<uint64_t>(buf, n_tensors);
@@ -115,10 +125,22 @@ std::vector<uint8_t> build_synthetic_gguf(const synth_opts & o) {
     if (o.include_arch) {
         append_kv_str(buf, "general.architecture", o.arch_prefix, be);
     }
+    if (!o.general_type.empty()) {
+        append_kv_str(buf, "general.type", o.general_type, be);
+    }
+    if (!o.base_model_name.empty()) {
+        append_kv_str(buf, "general.base_model.0.name", o.base_model_name, be);
+    }
     append_kv_u32(buf, o.arch_prefix + ".block_count", 32, be);
     append_kv_u32(buf, o.arch_prefix + ".context_length", 8192, be);
-    append_kv_u32(buf, o.arch_prefix + ".embedding_length", 4096, be);
+    append_kv_u32(buf, o.arch_prefix + ".embedding_length", o.embedding_length, be);
     append_kv_u32(buf, "general.file_type", o.file_type, be);
+    if (o.vision_projection_dim > 0) {
+        append_kv_u32(buf, "clip.vision.projection_dim", o.vision_projection_dim, be);
+    }
+    if (o.dflash_selector_rank > 0) {
+        append_kv_u32(buf, "dflash.selector_rank", o.dflash_selector_rank, be);
+    }
     if (o.duplicate_kv) {
         append_kv_u32(buf, "general.file_type", o.file_type, be);
     }
@@ -130,7 +152,7 @@ std::vector<uint8_t> build_synthetic_gguf(const synth_opts & o) {
     }
 
     // 1 F32 tensor of 16 floats (64 bytes)
-    append_str(buf, "blk.0.attn_norm.weight", be);
+    append_str(buf, o.tensor_name, be);
     if (be) {
         append_be<uint32_t>(buf, 1);                      // n_dims
         append_be<uint64_t>(buf, 16);                     // ne[0]
@@ -838,6 +860,183 @@ void test_build_chat_args() {
     CHECK(has_ngl, "build_chat_args must include recommended -ngl");
     CHECK(has_user_ctx && !has_rec_ctx, "build_chat_args must respect user -c override");
     CHECK(!has_cnv, "build_chat_args must not pass -cnv/--conversation to llama-cli");
+
+    // Passing --spec-type draft-dflash2 or --spec-draft-n-max must preserve recommended --model-draft and -ngld
+    {
+        newt::model_fit_report dfit;
+        dfit.recommended_args = {
+            "-ngl", "999", "-c", "16384", "-fa", "on", "--jinja",
+            "--model-draft", "/tmp/draft-dflash2.gguf",
+            "--spec-type", "draft-dflash2",
+            "--spec-draft-n-max", "3",
+            "-ngld", "99"
+        };
+        const auto kept = newt::build_chat_args(model, dfit, { "--spec-draft-n-max", "5" });
+        bool kept_draft = false;
+        bool kept_ngld = false;
+        bool kept_type = false;
+        bool kept_user_nmax = false;
+        bool dropped_rec_nmax = true;
+        for (size_t i = 0; i + 1 < kept.size(); ++i) {
+            if (kept[i] == "--model-draft" && kept[i + 1] == "/tmp/draft-dflash2.gguf") kept_draft = true;
+            if (kept[i] == "-ngld" && kept[i + 1] == "99") kept_ngld = true;
+            if (kept[i] == "--spec-type" && kept[i + 1] == "draft-dflash2") kept_type = true;
+            if (kept[i] == "--spec-draft-n-max" && kept[i + 1] == "5") kept_user_nmax = true;
+            if (kept[i] == "--spec-draft-n-max" && kept[i + 1] == "3") dropped_rec_nmax = false;
+        }
+        CHECK(kept_draft && kept_ngld && kept_type && kept_user_nmax && dropped_rec_nmax,
+              "build_chat_args must preserve --model-draft/-ngld when overriding --spec-draft-n-max");
+
+        const auto disabled = newt::build_chat_args(model, dfit, { "--spec-type", "none" });
+        bool still_has_draft = false;
+        for (const auto & a : disabled) {
+            if (a == "--model-draft" || a == "-ngld") still_has_draft = true;
+        }
+        CHECK(!still_has_draft, "build_chat_args must drop --model-draft/-ngld when user sets --spec-type none");
+    }
+}
+
+void test_muse_glimmer_and_dflash2(const fs::path & tmp) {
+    const fs::path dir = tmp / "muse-glimmer";
+
+    synth_opts base_o;
+    base_o.arch_prefix = "muse-glimmer";
+    base_o.embedding_length = 6656;
+    base_o.base_model_name = "Muse-Glimmer-1.5-30B";
+    base_o.file_type = 32; // BF16
+
+    synth_opts dflash2_o;
+    dflash2_o.arch_prefix = "dflash";
+    dflash2_o.embedding_length = 6656;
+    dflash2_o.base_model_name = "Muse-Glimmer-1.5-30B";
+    dflash2_o.include_chat_template = false;
+    dflash2_o.dflash_selector_rank = 256;
+    dflash2_o.tensor_name = "selector_hidden.weight";
+    dflash2_o.file_type = 7; // Q8_0
+
+    synth_opts mmproj_o;
+    mmproj_o.arch_prefix = "clip";
+    mmproj_o.general_type = "mmproj";
+    mmproj_o.embedding_length = 1152;
+    mmproj_o.vision_projection_dim = 6656;
+    mmproj_o.include_chat_template = false;
+    mmproj_o.file_type = 32; // BF16
+
+    synth_opts other_o;
+    other_o.arch_prefix = "llama";
+    other_o.embedding_length = 4096;
+
+    const fs::path root_model  = dir / "Muse-Glimmer-1.5-30B-FLUTE4-RLVR.gguf";
+    const fs::path bf16_s1     = dir / "BF16" / "Muse-Glimmer-1.5-30B-BF16-RLVR-00001-of-00002.gguf";
+    const fs::path bf16_s2     = dir / "BF16" / "Muse-Glimmer-1.5-30B-BF16-RLVR-00002-of-00002.gguf";
+    const fs::path dflash2_p   = dir / "Muse-Glimmer-1.5-30B-DFlash2-Q8_0.gguf";
+    const fs::path mmproj_p    = dir / "Muse-Glimmer-1.5-30B-Vision-mmproj-BF16.gguf";
+    const fs::path unrelated_p = dir / "Unrelated-8B-Q4_K_M.gguf";
+
+    write_bytes(root_model,  build_synthetic_gguf(base_o));
+    write_bytes(bf16_s1,     build_synthetic_gguf(base_o));
+    write_bytes(bf16_s2,     build_synthetic_gguf(base_o));
+    write_bytes(dflash2_p,   build_synthetic_gguf(dflash2_o));
+    write_bytes(mmproj_p,    build_synthetic_gguf(mmproj_o));
+    write_bytes(unrelated_p, build_synthetic_gguf(other_o));
+
+    // 1. GGUF inspection classifies DFlash2 & mmproj cleanly with no MISSING_CHAT_TEMPLATE warning
+    const auto d_info = newt::inspect_gguf(dflash2_p.string(), false);
+    CHECK(d_info.valid(), "DFlash2 sidecar must be valid");
+    CHECK(d_info.draft_type == "dflash2" && d_info.is_draft_only(), "DFlash2 must set draft_type == dflash2");
+    CHECK(!has_issue_code(d_info, "MISSING_CHAT_TEMPLATE"), "DFlash2 must not warn on missing chat template");
+
+    const auto v_info = newt::inspect_gguf(mmproj_p.string(), false);
+    CHECK(v_info.valid(), "mmproj sidecar must be valid");
+    CHECK(v_info.is_mmproj && v_info.vision_projection_dim == 6656, "mmproj must expose is_mmproj and vision_projection_dim");
+    CHECK(!has_issue_code(v_info, "MISSING_CHAT_TEMPLATE"), "mmproj must not warn on missing chat template");
+
+    // 2. Discovery hides sidecars and pairs root + BF16/ subdir models without cross-pairing unrelated models
+    newt::hardware_info hw;
+    hw.total_vram = 32ULL << 30;
+    hw.free_vram  = 30ULL << 30;
+    hw.host_ram_total = 128ULL << 30;
+    hw.host_ram_available = 96ULL << 30;
+    hw.cpu_physical_cores = 16;
+
+    const auto models = newt::discover_local_models(hw, { dir.string() }, false);
+    CHECK(models.size() == 3, "should discover 3 runnable models (FLUTE4, BF16, Unrelated; got " + std::to_string(models.size()) + ")");
+
+    bool checked_flute = false;
+    bool checked_bf16 = false;
+    bool checked_unrelated = false;
+    for (const auto & m : models) {
+        if (m.name == "Muse-Glimmer-1.5-30B-FLUTE4-RLVR") {
+            checked_flute = true;
+            CHECK(m.mmproj_path == mmproj_p.string(), "FLUTE4 must auto-pair Vision mmproj");
+            CHECK(m.mtp_draft_path == dflash2_p.string(), "FLUTE4 must auto-pair DFlash2 draft");
+            CHECK(m.draft_type == "dflash2", "FLUTE4 draft_type must be dflash2");
+        } else if (m.name == "Muse-Glimmer-1.5-30B-BF16-RLVR") {
+            checked_bf16 = true;
+            CHECK(m.mmproj_path == mmproj_p.string(), "BF16 subdir shards must auto-pair parent Vision mmproj");
+            CHECK(m.mtp_draft_path == dflash2_p.string(), "BF16 subdir shards must auto-pair parent DFlash2 draft");
+            CHECK(m.draft_type == "dflash2", "BF16 draft_type must be dflash2");
+        } else if (m.name == "Unrelated-8B-Q4_K_M") {
+            checked_unrelated = true;
+            CHECK(m.mmproj_path.empty(), "unrelated model with different embedding_length must not pair Muse-Glimmer mmproj");
+            CHECK(m.mtp_draft_path.empty(), "unrelated model with different embedding_length must not pair Muse-Glimmer DFlash2");
+        }
+    }
+    CHECK(checked_flute && checked_bf16 && checked_unrelated, "all 3 expected models must be discovered");
+
+    // 3. Hardware fit emits --jinja and draft-dflash2 flags when VRAM accommodates model + mmproj + draft
+    newt::gguf_inspection mg;
+    mg.magic_ok = true;
+    mg.version = 3;
+    mg.architecture = "muse-glimmer";
+    mg.file_size = 18ULL << 30;
+    mg.total_shards_size = mg.file_size;
+    mg.n_layers = 52;
+    mg.embedding_length = 6656;
+    mg.head_count = 52;
+    mg.head_count_kv = 4;
+    mg.context_length = 1048576;
+
+    const uint64_t draft_sz  = 3ULL << 30;
+    const uint64_t mmproj_sz = 4ULL << 30;
+    const auto fit_ok = newt::check_model_fit(mg, hw, 16384, false, dflash2_p.string(), draft_sz, "dflash2", mmproj_sz);
+    CHECK(fit_ok.verdict == newt::fit_verdict::FITS_GPU, "Muse-Glimmer 18 GiB must fit 30 GiB VRAM");
+    bool has_jinja = false, has_dflash2 = false, has_nmax3 = false, has_ngld = false;
+    for (size_t i = 0; i < fit_ok.recommended_args.size(); ++i) {
+        if (fit_ok.recommended_args[i] == "--jinja") has_jinja = true;
+        if (i + 1 < fit_ok.recommended_args.size()) {
+            if (fit_ok.recommended_args[i] == "--spec-type" && fit_ok.recommended_args[i + 1] == "draft-dflash2") has_dflash2 = true;
+            if (fit_ok.recommended_args[i] == "--spec-draft-n-max" && fit_ok.recommended_args[i + 1] == "3") has_nmax3 = true;
+            if (fit_ok.recommended_args[i] == "-ngld" && fit_ok.recommended_args[i + 1] == "99") has_ngld = true;
+        }
+    }
+    CHECK(has_jinja && has_dflash2 && has_nmax3 && has_ngld, "Muse-Glimmer GPU fit must emit --jinja + draft-dflash2 flags");
+
+    // When VRAM fits the model alone (24 GiB free) but NOT model + mmproj + draft (29+ GiB), omit speculative draft
+    newt::hardware_info hw_tight = hw;
+    hw_tight.free_vram = 24ULL << 30;
+    const auto fit_tight = newt::check_model_fit(mg, hw_tight, 16384, false, dflash2_p.string(), draft_sz, "dflash2", mmproj_sz);
+    bool tight_has_draft = false;
+    for (const auto & a : fit_tight.recommended_args) {
+        if (a == "--model-draft" || a == "--spec-type") tight_has_draft = true;
+    }
+    CHECK(!tight_has_draft, "fit must omit speculative draft when model + mmproj + draft exceeds free VRAM");
+
+    // mmproj fit reports zero KV cache
+    const auto fit_mm = newt::check_model_fit(v_info, hw, 4096, false);
+    CHECK(fit_mm.kv_cache_bytes == 0, "mmproj fit must report kv_cache_bytes == 0");
+
+    // Launch profile spec_mode=dflash2 emits --spec-type draft-dflash2
+    newt::model_launch_profile p_df2;
+    p_df2.spec_mode = "dflash2";
+    p_df2.draft_max = 4;
+    const auto df2_args = p_df2.to_extra_args(false);
+    bool prof_df2 = false, prof_nmax = false;
+    for (size_t i = 0; i + 1 < df2_args.size(); ++i) {
+        if (df2_args[i] == "--spec-type" && df2_args[i + 1] == "draft-dflash2") prof_df2 = true;
+        if (df2_args[i] == "--spec-draft-n-max" && df2_args[i + 1] == "4") prof_nmax = true;
+    }
+    CHECK(prof_df2 && prof_nmax, "launch profile spec_mode=dflash2 must emit --spec-type draft-dflash2 --spec-draft-n-max 4");
 }
 
 } // namespace
@@ -858,6 +1057,7 @@ int main() {
     test_model_removal(tmp);
     test_headless_tui_all_views_and_sizes();
     test_build_chat_args();
+    test_muse_glimmer_and_dflash2(tmp);
 
     fs::remove_all(tmp, ec);
 

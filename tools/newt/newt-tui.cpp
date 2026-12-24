@@ -626,8 +626,15 @@ private:
             p.spec_mode = "zaya";
             p.draft_max = 7;
         } else if (!m.mtp_draft_path.empty()) {
-            p.spec_mode = "mtp";
-            p.draft_max = 2;
+            const std::string dt = m.draft_type.empty() ? "mtp" : m.draft_type;
+            p.spec_mode = dt;
+            if (dt == "dflash2" || dt == "dflash") {
+                p.draft_max = 3;
+            } else if (dt == "dspark" || dt == "eagle3") {
+                p.draft_max = 4;
+            } else {
+                p.draft_max = 2;
+            }
         } else if (m.info.architecture == "inkling2_loop") {
             p.spec_mode = "ngram";
             p.draft_max = 8;
@@ -869,12 +876,14 @@ private:
         const uint32_t ctx = m->fit.context_length;
         const std::string mtp = m->mtp_draft_path;
         const uint64_t mtp_sz = m->mtp_draft_bytes;
+        const std::string dt = m->draft_type;
+        const uint64_t mm_sz = m->mmproj_bytes;
 
         auto result = std::make_shared<model_fit_report>();
         start_bg_job(
             "Exact fit: " + name,
-            [info, hw, ctx, mtp, mtp_sz, result]() {
-                *result = check_model_fit(info, hw, ctx, true, mtp, mtp_sz);
+            [info, hw, ctx, mtp, mtp_sz, dt, mm_sz, result]() {
+                *result = check_model_fit(info, hw, ctx, true, mtp, mtp_sz, dt, mm_sz);
             },
             [this, path, name, result]() {
                 for (auto & mod : models_) {
@@ -978,7 +987,7 @@ private:
         bool found_gpu = false;
         for (size_t i = 0; i < repo_quants_.size(); ++i) {
             const auto & f = repo_quants_[i];
-            if (f.is_mmproj) continue;
+            if (f.is_mmproj || f.is_draft) continue;
             if (f.fit.verdict == fit_verdict::FITS_GPU) {
                 // Prefer Q4_K_M or largest GPU-fitting quant (list is sorted ascending by size)
                 if (!found_gpu || f.quant_label == "Q4_K_M" || f.quant_label == "Q5_K_M" || f.quant_label == "Q6_K" || f.quant_label == "Q8_0") {
@@ -2227,10 +2236,10 @@ private:
                 launch_profile_.flash_attn = (launch_profile_.flash_attn == 1) ? 0 : 1;
                 break;
             case 3: { // Speculative decoding
-                static const char * kModes[5] = { "auto", "zaya", "mtp", "ngram", "off" };
+                static const char * kModes[6] = { "auto", "zaya", "mtp", "dflash2", "ngram", "off" };
                 int idx = 0;
-                for (int i = 0; i < 5; ++i) if (launch_profile_.spec_mode == kModes[i]) idx = i;
-                idx = (idx + 5 + dir) % 5;
+                for (int i = 0; i < 6; ++i) if (launch_profile_.spec_mode == kModes[i]) idx = i;
+                idx = (idx + 6 + dir) % 6;
                 launch_profile_.spec_mode = kModes[idx];
                 break;
             }
@@ -2565,7 +2574,11 @@ private:
                     tag = "◈ZAYA";
                     tag_fg = p.purple;
                 } else if (!m.mtp_draft_path.empty()) {
-                    tag = "⚡MTP";
+                    if (m.draft_type == "dflash2") tag = "⚡DF2";
+                    else if (m.draft_type == "dflash") tag = "⚡DF";
+                    else if (m.draft_type == "dspark") tag = "⚡DSP";
+                    else if (m.draft_type == "eagle3") tag = "⚡EG3";
+                    else tag = "⚡MTP";
                     tag_fg = p.accent_hi;
                 } else if (!m.mmproj_path.empty()) {
                     tag = "●VLM";
@@ -2676,8 +2689,17 @@ private:
         std::string caps;
         if (m->info.has_zaya_diff) caps += "◈ ZAYA Diffusion Spec  ";
         if (m->info.architecture == "inkling2_loop") caps += "⚡ Inkling Snapshot Spec  ";
-        if (!m->mtp_draft_path.empty()) caps += "⚡ MTP Draft (" + format_bytes(m->mtp_draft_bytes) + ")  ";
-        if (!m->mmproj_path.empty()) caps += "● Vision mmproj  ";
+        if (!m->mtp_draft_path.empty()) {
+            std::string dlabel = "MTP Draft";
+            if (m->draft_type == "dflash2") dlabel = "DFlash2 Draft";
+            else if (m->draft_type == "dflash") dlabel = "DFlash Draft";
+            else if (m->draft_type == "dspark") dlabel = "DSpark Draft";
+            else if (m->draft_type == "eagle3") dlabel = "Eagle3 Draft";
+            caps += "⚡ " + dlabel + " (" + format_bytes(m->mtp_draft_bytes) + ")  ";
+        }
+        if (!m->mmproj_path.empty()) {
+            caps += "● Vision mmproj" + (m->mmproj_bytes > 0 ? (" (" + format_bytes(m->mmproj_bytes) + ")") : "") + "  ";
+        }
         if (m->fit.offload_ple_to_cpu) caps += "PLE->CPU  ";
         if (!caps.empty()) {
             kv_row("Features", caps, p.purple);
@@ -3148,8 +3170,13 @@ private:
                 std::to_string(inspected_.head_count) + " (KV " + std::to_string(inspected_.head_count_kv) + ")");
             kv("Alignment", std::to_string(inspected_.alignment) + " B");
             kv("Tensors / KV", std::to_string(inspected_.n_tensors) + " / " + std::to_string(inspected_.n_kv));
-            kv("Chat Tpl", inspected_.has_chat_template ? "✓ Embedded" : "⚠ Missing (press t)",
-                inspected_.has_chat_template ? p.ok : p.warn);
+            if (inspected_.has_chat_template) {
+                kv("Chat Tpl", "✓ Embedded", p.ok);
+            } else if (inspected_.is_mmproj || inspected_.is_draft_only()) {
+                kv("Chat Tpl", "n/a (sidecar)", p.fg_muted);
+            } else {
+                kv("Chat Tpl", "⚠ Missing (press t)", p.warn);
+            }
             if (inspected_.split_count > 1) {
                 kv("Shards", std::to_string(inspected_.shard_paths.size()) + "/" + std::to_string(inspected_.split_count) +
                     " (" + format_bytes(inspected_.total_shards_size) + ")",

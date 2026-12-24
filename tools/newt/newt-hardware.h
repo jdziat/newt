@@ -79,7 +79,9 @@ model_fit_report check_model_fit(
     uint32_t target_ctx = 4096,
     bool try_llama_fit = false,
     const std::string & mtp_draft_path = "",
-    uint64_t mtp_draft_bytes = 0);
+    uint64_t mtp_draft_bytes = 0,
+    const std::string & draft_type = "mtp",
+    uint64_t mmproj_bytes = 0);
 
 // Fast pre-download fit estimate using only file size (used in Hugging Face Discover & quant picker).
 model_fit_report estimate_fit_from_size(

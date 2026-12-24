@@ -339,7 +339,9 @@ model_fit_report check_model_fit(
     uint32_t target_ctx,
     bool try_llama_fit,
     const std::string & mtp_draft_path,
-    uint64_t mtp_draft_bytes) {
+    uint64_t mtp_draft_bytes,
+    const std::string & draft_type,
+    uint64_t mmproj_bytes) {
 
     model_fit_report r;
     r.model_bytes = info.total_shards_size > 0 ? info.total_shards_size : info.file_size;
@@ -375,7 +377,7 @@ model_fit_report check_model_fit(
         return r;
     }
 
-    r.kv_cache_bytes = estimate_kv_cache_bytes(info, r.context_length);
+    r.kv_cache_bytes = info.is_mmproj ? 0 : estimate_kv_cache_bytes(info, r.context_length);
     r.overhead_bytes = estimate_compute_overhead(r.model_bytes);
     r.total_required_bytes = r.model_bytes + r.kv_cache_bytes + r.overhead_bytes;
 
@@ -439,6 +441,7 @@ model_fit_report check_model_fit(
     const uint64_t mtp_extra_vram = (!mtp_draft_path.empty() && mtp_draft_bytes > 0)
         ? (mtp_draft_bytes + (384ULL * 1024ULL * 1024ULL))
         : 0;
+    const uint64_t mmproj_extra_vram = mmproj_bytes;
     const bool has_ple = info.ple_weight_bytes > 0 && info.ple_weight_bytes < r.total_required_bytes;
     const uint64_t required_without_ple = has_ple ? (r.total_required_bytes - info.ple_weight_bytes) : r.total_required_bytes;
 
@@ -525,6 +528,9 @@ model_fit_report check_model_fit(
         r.recommended_args.push_back("--think-branch-penalty");
         r.recommended_args.push_back("1.5");
     }
+    if (arch_lower == "muse-glimmer") {
+        r.recommended_args.push_back("--jinja");
+    }
     const bool zaya_4b_quant = (info.quant_label == "QTIP4B" || info.quant_label == "FLUTE4B");
     if (info.has_zaya_diff && !zaya_4b_quant && r.verdict == fit_verdict::FITS_GPU) {
         r.recommended_args.push_back("--spec-type");
@@ -534,24 +540,43 @@ model_fit_report check_model_fit(
         r.recommended_args.push_back("--spec-draft-p-min");
         r.recommended_args.push_back("0");
     } else if (!mtp_draft_path.empty() && r.verdict == fit_verdict::FITS_GPU) {
-        const uint64_t gpu_used = r.offload_ple_to_cpu ? required_without_ple : r.total_required_bytes;
-        bool mtp_fits = (gpu_used + mtp_extra_vram <= vram_budget);
-        if (!mtp_fits && !r.offload_ple_to_cpu && has_ple &&
-            (required_without_ple + mtp_extra_vram <= vram_budget) && info.ple_weight_bytes <= ram_budget) {
+        const uint64_t gpu_used = (r.offload_ple_to_cpu ? required_without_ple : r.total_required_bytes) + mmproj_extra_vram;
+        bool draft_fits = (gpu_used + mtp_extra_vram <= vram_budget);
+        if (!draft_fits && !r.offload_ple_to_cpu && has_ple &&
+            (required_without_ple + mmproj_extra_vram + mtp_extra_vram <= vram_budget) && info.ple_weight_bytes <= ram_budget) {
             r.offload_ple_to_cpu = true;
             r.recommended_args.push_back("-ot");
             r.recommended_args.push_back("per_layer_token_embd.weight=CPU");
-            mtp_fits = true;
+            draft_fits = true;
         }
-        if (mtp_fits) {
+        if (draft_fits) {
+            const std::string dt = to_lower_ascii(draft_type.empty() ? "mtp" : draft_type);
             r.recommended_args.push_back("--model-draft");
             r.recommended_args.push_back(mtp_draft_path);
             r.recommended_args.push_back("--spec-type");
-            r.recommended_args.push_back("mtp");
-            r.recommended_args.push_back("--spec-draft-n-min");
-            r.recommended_args.push_back("1");
-            r.recommended_args.push_back("--spec-draft-n-max");
-            r.recommended_args.push_back("2");
+            if (dt == "dflash2") {
+                r.recommended_args.push_back("draft-dflash2");
+                r.recommended_args.push_back("--spec-draft-n-max");
+                r.recommended_args.push_back("3");
+            } else if (dt == "dflash") {
+                r.recommended_args.push_back("draft-dflash");
+                r.recommended_args.push_back("--spec-draft-n-max");
+                r.recommended_args.push_back("3");
+            } else if (dt == "dspark") {
+                r.recommended_args.push_back("draft-dspark");
+                r.recommended_args.push_back("--spec-draft-n-max");
+                r.recommended_args.push_back("4");
+            } else if (dt == "eagle3") {
+                r.recommended_args.push_back("draft-eagle3");
+                r.recommended_args.push_back("--spec-draft-n-max");
+                r.recommended_args.push_back("4");
+            } else {
+                r.recommended_args.push_back("mtp");
+                r.recommended_args.push_back("--spec-draft-n-min");
+                r.recommended_args.push_back("1");
+                r.recommended_args.push_back("--spec-draft-n-max");
+                r.recommended_args.push_back("2");
+            }
             r.recommended_args.push_back("-ngld");
             r.recommended_args.push_back("99");
         }

@@ -78,63 +78,191 @@ bool is_mmproj_filename(const std::string & filename) {
     return low.find("mmproj") != std::string::npos;
 }
 
+bool has_token_keyword(const std::string & low_name, const std::string & kw) {
+    size_t pos = 0;
+    while ((pos = low_name.find(kw, pos)) != std::string::npos) {
+        const bool left_ok = (pos == 0 || low_name[pos - 1] == '-' || low_name[pos - 1] == '_' ||
+                              low_name[pos - 1] == '/' || low_name[pos - 1] == '.');
+        const size_t end = pos + kw.size();
+        const bool right_ok = (end == low_name.size() || low_name[end] == '-' || low_name[end] == '_' ||
+                               low_name[end] == '.');
+        if (left_ok && right_ok) {
+            return true;
+        }
+        pos = end;
+    }
+    return false;
+}
+
+bool is_draft_sidecar_filename(const std::string & filename) {
+    const std::string low = to_lower(filename);
+    return has_token_keyword(low, "mtp") ||
+           has_token_keyword(low, "dflash") ||
+           has_token_keyword(low, "dflash2") ||
+           has_token_keyword(low, "dspark") ||
+           has_token_keyword(low, "eagle3");
+}
+
 std::string canonical_or_lex(const fs::path & p) {
     std::error_code ec;
     fs::path c = fs::weakly_canonical(p, ec);
     return ec ? p.lexically_normal().string() : c.string();
 }
 
-std::string find_sibling_mmproj(const fs::path & model_path) {
-    std::error_code ec;
-    const fs::path dir = model_path.parent_path();
-    if (!fs::is_directory(dir, ec)) {
-        return "";
-    }
-    for (const auto & entry : fs::directory_iterator(dir, ec)) {
-        if (!entry.is_regular_file(ec)) {
-            continue;
-        }
-        const std::string fn = entry.path().filename().string();
-        if (string_ends_with(to_lower(fn), ".gguf") && is_mmproj_filename(fn)) {
-            return canonical_or_lex(entry.path());
-        }
-    }
-    return "";
+bool is_quant_subdir_name(const std::string & dir_name) {
+    const std::string up = [&]() {
+        std::string s = dir_name;
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        return s;
+    }();
+    return up == "BF16" || up == "F16" || up == "F32" || up == "Q8_0" ||
+           up == "Q4_K_M" || up == "Q4_K_S" || up == "Q6_K" || up == "Q5_K_M" ||
+           up.rfind("IQ", 0) == 0 || up.rfind("Q", 0) == 0 ||
+           up.rfind("FLUTE", 0) == 0 || up.rfind("QTIP", 0) == 0 || up.rfind("PQ", 0) == 0;
 }
 
-std::pair<std::string, uint64_t> find_sibling_mtp_draft(const fs::path & model_path, const gguf_inspection & main_info) {
-    if (main_info.is_mtp_only || main_info.architecture.empty()) {
+std::pair<std::string, uint64_t> find_sibling_mmproj(const fs::path & model_path, const gguf_inspection & main_info) {
+    if (main_info.is_mmproj || main_info.is_draft_only()) {
         return { "", 0 };
     }
     std::error_code ec;
+    std::vector<fs::path> search_dirs;
     const fs::path dir = model_path.parent_path();
-    if (!fs::is_directory(dir, ec)) {
-        return { "", 0 };
+    if (fs::is_directory(dir, ec)) {
+        search_dirs.push_back(dir);
+        if (is_quant_subdir_name(dir.filename().string()) && dir.has_parent_path()) {
+            const fs::path parent = dir.parent_path();
+            if (parent != dir && fs::is_directory(parent, ec)) {
+                search_dirs.push_back(parent);
+            }
+        }
     }
+
     const std::string self_canon = canonical_or_lex(model_path);
-    for (const auto & entry : fs::directory_iterator(dir, ec)) {
-        if (!entry.is_regular_file(ec)) {
-            continue;
-        }
-        const std::string fn = entry.path().filename().string();
-        const std::string low = to_lower(fn);
-        if (!string_ends_with(low, ".gguf") || is_mmproj_filename(fn)) {
-            continue;
-        }
-        if (low.find("mtp") == std::string::npos) {
-            continue;
-        }
-        const std::string cand = canonical_or_lex(entry.path());
-        if (cand == self_canon) {
-            continue;
-        }
-        const gguf_inspection d_info = inspect_gguf(cand, false);
-        if (d_info.valid() && d_info.is_mtp_only && d_info.architecture == main_info.architecture) {
-            const uint64_t sz = d_info.total_shards_size > 0 ? d_info.total_shards_size : d_info.file_size;
+    const std::string main_base_low = to_lower(main_info.base_model_name);
+
+    for (size_t di = 0; di < search_dirs.size(); ++di) {
+        const fs::path & sdir = search_dirs[di];
+        const bool from_parent = (di > 0);
+        for (const auto & entry : fs::directory_iterator(sdir, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string fn = entry.path().filename().string();
+            if (!string_ends_with(to_lower(fn), ".gguf") || !is_mmproj_filename(fn)) {
+                continue;
+            }
+            const std::string cand = canonical_or_lex(entry.path());
+            if (cand == self_canon) {
+                continue;
+            }
+            const gguf_inspection p_info = inspect_gguf(cand, false);
+            if (!p_info.valid()) {
+                // Keep compatibility with lightweight synthetic mmproj files in unit tests.
+                if (!from_parent) {
+                    return { cand, fs::file_size(entry.path(), ec) };
+                }
+                continue;
+            }
+            if (p_info.vision_projection_dim > 0 && main_info.embedding_length > 0 &&
+                p_info.vision_projection_dim != main_info.embedding_length) {
+                continue;
+            }
+            if (!main_base_low.empty() && !p_info.base_model_name.empty() &&
+                to_lower(p_info.base_model_name) != main_base_low) {
+                continue;
+            }
+            const uint64_t sz = p_info.total_shards_size > 0 ? p_info.total_shards_size : p_info.file_size;
             return { cand, sz };
         }
     }
     return { "", 0 };
+}
+
+struct sibling_draft_match {
+    std::string path;
+    uint64_t bytes = 0;
+    std::string draft_type;
+};
+
+int draft_type_priority(const std::string & dt) {
+    if (dt == "mtp")     return 5;
+    if (dt == "dspark")  return 4;
+    if (dt == "dflash2") return 3;
+    if (dt == "dflash")  return 2;
+    if (dt == "eagle3")  return 1;
+    return 0;
+}
+
+sibling_draft_match find_sibling_draft(const fs::path & model_path, const gguf_inspection & main_info) {
+    if (main_info.is_draft_only() || main_info.is_mmproj || main_info.architecture.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    std::vector<fs::path> search_dirs;
+    const fs::path dir = model_path.parent_path();
+    if (fs::is_directory(dir, ec)) {
+        search_dirs.push_back(dir);
+        if (is_quant_subdir_name(dir.filename().string()) && dir.has_parent_path()) {
+            const fs::path parent = dir.parent_path();
+            if (parent != dir && fs::is_directory(parent, ec)) {
+                search_dirs.push_back(parent);
+            }
+        }
+    }
+
+    const std::string self_canon = canonical_or_lex(model_path);
+    const std::string main_base_low = to_lower(main_info.base_model_name);
+    sibling_draft_match best;
+    int best_prio = -1;
+
+    for (const fs::path & sdir : search_dirs) {
+        for (const auto & entry : fs::directory_iterator(sdir, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string fn = entry.path().filename().string();
+            const std::string low = to_lower(fn);
+            if (!string_ends_with(low, ".gguf") || is_mmproj_filename(fn)) {
+                continue;
+            }
+            if (!is_draft_sidecar_filename(fn)) {
+                continue;
+            }
+            const std::string cand = canonical_or_lex(entry.path());
+            if (cand == self_canon) {
+                continue;
+            }
+            const gguf_inspection d_info = inspect_gguf(cand, false);
+            if (!d_info.valid() || !d_info.is_draft_only()) {
+                continue;
+            }
+            if (d_info.draft_type == "mtp") {
+                if (d_info.architecture != main_info.architecture) {
+                    continue;
+                }
+            }
+            if (d_info.embedding_length > 0 && main_info.embedding_length > 0 &&
+                d_info.embedding_length != main_info.embedding_length) {
+                continue;
+            }
+            if (!main_base_low.empty() && !d_info.base_model_name.empty() &&
+                to_lower(d_info.base_model_name) != main_base_low) {
+                continue;
+            }
+            const int prio = draft_type_priority(d_info.draft_type);
+            if (prio > best_prio) {
+                best_prio = prio;
+                best.path = cand;
+                best.bytes = d_info.total_shards_size > 0 ? d_info.total_shards_size : d_info.file_size;
+                best.draft_type = d_info.draft_type;
+            }
+        }
+        if (!best.path.empty()) {
+            break;
+        }
+    }
+    return best;
 }
 
 void scan_directory_for_ggufs(
@@ -176,10 +304,9 @@ void scan_directory_for_ggufs(
             display = fs::path(prefix).filename().string();
         }
         local_model m = load_local_model_info(canon, hw, source, display);
-        if (m.info.is_mtp_only) {
+        if (m.info.is_draft_only() || m.info.is_mmproj) {
             return;
         }
-        m.mmproj_path = find_sibling_mmproj(p);
         out.push_back(std::move(m));
     };
 
@@ -417,10 +544,15 @@ local_model load_local_model_info(
     m.path = path;
     m.source = source;
     m.info = inspect_gguf(path, false);
-    if (!m.info.is_mtp_only) {
-        const auto mtp = find_sibling_mtp_draft(fs::path(path), m.info);
-        m.mtp_draft_path = mtp.first;
-        m.mtp_draft_bytes = mtp.second;
+    if (!m.info.is_draft_only() && !m.info.is_mmproj) {
+        const auto mm = find_sibling_mmproj(fs::path(path), m.info);
+        m.mmproj_path = mm.first;
+        m.mmproj_bytes = mm.second;
+
+        const auto draft = find_sibling_draft(fs::path(path), m.info);
+        m.mtp_draft_path = draft.path;
+        m.mtp_draft_bytes = draft.bytes;
+        m.draft_type = draft.draft_type;
     }
     // Use 16K default context when GPU has ample VRAM headroom (e.g. >= 24 GiB) and model supports it.
     uint32_t default_ctx = 4096;
@@ -428,7 +560,7 @@ local_model load_local_model_info(
         m.info.context_length >= 16384) {
         default_ctx = 16384;
     }
-    m.fit = check_model_fit(m.info, hw, default_ctx, false, m.mtp_draft_path, m.mtp_draft_bytes);
+    m.fit = check_model_fit(m.info, hw, default_ctx, false, m.mtp_draft_path, m.mtp_draft_bytes, m.draft_type, m.mmproj_bytes);
 
     if (!display_name.empty()) {
         m.name = display_name;
@@ -513,7 +645,6 @@ bool find_local_model(
     std::error_code ec;
     if (fs::is_regular_file(query, ec)) {
         out = load_local_model_info(canonical_or_lex(query), hw, "local");
-        out.mmproj_path = find_sibling_mmproj(query);
         return true;
     }
 
@@ -691,6 +822,7 @@ std::vector<hf_gguf_file> list_hf_ggufs(
             f.size_bytes = fsize;
             f.shard_count = 1;
             f.is_mmproj = is_mmproj_filename(path);
+            f.is_draft = !f.is_mmproj && is_draft_sidecar_filename(fs::path(path).filename().string());
             f.fit = estimate_fit_from_size(fsize, hw);
             files.push_back(std::move(f));
         }
@@ -703,14 +835,17 @@ std::vector<hf_gguf_file> list_hf_ggufs(
             f.size_bytes = g.total_size;
             f.shard_count = g.count;
             f.is_mmproj = is_mmproj_filename(g.first_file);
+            f.is_draft = !f.is_mmproj && is_draft_sidecar_filename(fs::path(g.first_file).filename().string());
             f.fit = estimate_fit_from_size(g.total_size, hw);
             files.push_back(std::move(f));
         }
 
-        // Sort: non-mmproj first, then by size ascending so users see easiest-to-run quants clearly.
+        // Sort: primary models first, then sidecars (mmproj/draft), then by size ascending.
         std::sort(files.begin(), files.end(), [](const hf_gguf_file & a, const hf_gguf_file & b) {
-            if (a.is_mmproj != b.is_mmproj) {
-                return !a.is_mmproj;
+            const bool a_side = a.is_mmproj || a.is_draft;
+            const bool b_side = b.is_mmproj || b.is_draft;
+            if (a_side != b_side) {
+                return !a_side;
             }
             return a.size_bytes < b.size_bytes;
         });
@@ -745,23 +880,46 @@ pull_result pull_model(
         std::string repo;
         std::string gguf_file;
         std::string mmproj_file;
+        std::string draft_file;
+        std::string draft_kind;
 
-        if (!explicit_filename.empty()) {
-            repo = common_download_split_repo_tag(resolved).first;
-            gguf_file = explicit_filename;
-        } else {
+        {
             if (status_cb) {
                 status_cb("Resolving " + resolved + " on Hugging Face...");
             }
             common_params_model pm_resolve;
-            pm_resolve.hf_repo = resolved;
+            pm_resolve.hf_repo = explicit_filename.empty()
+                ? resolved
+                : common_download_split_repo_tag(resolved).first;
+            if (!explicit_filename.empty()) {
+                pm_resolve.hf_file = explicit_filename;
+            }
             common_download_opts resolve_opts;
             resolve_opts.bearer_token = token;
             resolve_opts.download_mmproj = true;
+            resolve_opts.download_mtp    = true;
+            resolve_opts.download_dspark = true;
+            resolve_opts.download_dflash = true;
+            resolve_opts.download_eagle3 = true;
             const common_download_hf_plan plan = common_download_get_hf_plan(pm_resolve, resolve_opts);
-            repo = plan.primary.repo_id;
-            gguf_file = plan.primary.path;
+            repo = plan.primary.repo_id.empty()
+                ? common_download_split_repo_tag(resolved).first
+                : plan.primary.repo_id;
+            gguf_file = !explicit_filename.empty() ? explicit_filename : plan.primary.path;
             mmproj_file = plan.mmproj.path;
+            if (!plan.mtp.path.empty()) {
+                draft_file = plan.mtp.path;
+                draft_kind = "mtp";
+            } else if (!plan.dspark.path.empty()) {
+                draft_file = plan.dspark.path;
+                draft_kind = "dspark";
+            } else if (!plan.dflash.path.empty()) {
+                draft_file = plan.dflash.path;
+                draft_kind = "dflash";
+            } else if (!plan.eagle3.path.empty()) {
+                draft_file = plan.eagle3.path;
+                draft_kind = "eagle3";
+            }
         }
 
         if (gguf_file.empty()) {
@@ -800,7 +958,7 @@ pull_result pull_model(
         res.filename = gguf_file;
 
         // Download paired multimodal projector if present.
-        if (!mmproj_file.empty()) {
+        if (!mmproj_file.empty() && mmproj_file != gguf_file) {
             const std::string mm_local = (fs::path(target_dir) / fs::path(mmproj_file).filename()).string();
             const std::string mm_url = common_get_model_endpoint() + repo + "/resolve/main/" + mmproj_file;
             if (status_cb) {
@@ -809,6 +967,21 @@ pull_result pull_model(
             const int mm_status = common_download_file_single(mm_url, mm_local, dl_opts);
             if (mm_status >= 200 && mm_status < 400) {
                 res.mmproj_path = mm_local;
+            }
+        }
+
+        // Download paired speculative draft head (MTP / DFlash2 / DSpark / Eagle3) if present.
+        if (!draft_file.empty() && draft_file != gguf_file) {
+            const std::string dr_local = (fs::path(target_dir) / fs::path(draft_file).filename()).string();
+            const std::string dr_url = common_get_model_endpoint() + repo + "/resolve/main/" + draft_file;
+            if (status_cb) {
+                status_cb("Downloading speculative draft " + draft_file + "...");
+            }
+            const int dr_status = common_download_file_single(dr_url, dr_local, dl_opts);
+            if (dr_status >= 200 && dr_status < 400) {
+                res.draft_path = dr_local;
+                const gguf_inspection dr_info = inspect_gguf(dr_local, false);
+                res.draft_type = !dr_info.draft_type.empty() ? dr_info.draft_type : draft_kind;
             }
         }
     } catch (const std::exception & e) {

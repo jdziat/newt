@@ -48,6 +48,7 @@ struct gguf_inspection {
     // Parsed model metadata
     std::string architecture;
     std::string model_name;
+    std::string base_model_name;
     std::string quant_label;
     uint32_t file_type = 0;
     bool has_file_type = false;
@@ -56,6 +57,7 @@ struct gguf_inspection {
     uint32_t n_layers = 0;
     uint32_t context_length = 0;
     uint32_t embedding_length = 0;
+    uint32_t vision_projection_dim = 0;
     uint32_t head_count = 0;
     uint32_t head_count_kv = 0;
     uint32_t key_length = 0;
@@ -67,7 +69,11 @@ struct gguf_inspection {
     std::string chat_template;
     bool has_zaya_diff = false;
     bool is_mtp_only = false;
+    bool is_mmproj = false;
+    std::string draft_type; // "", "mtp", "dflash2", "dflash", "dspark", "eagle3"
     uint64_t ple_weight_bytes = 0;
+
+    bool is_draft_only() const { return is_mtp_only || !draft_type.empty(); }
 
     // Split shard info
     uint32_t split_no = 0;

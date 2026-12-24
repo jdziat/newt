@@ -721,7 +721,9 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     std::set<std::string> seen_keys;
     std::vector<std::string> all_keys;
     std::unordered_map<std::string, uint64_t> uint_kvs;
+    std::string general_type;
     bool found_duplicate_kv = false;
+    bool has_dflash2_kv = false;
 
     for (uint64_t i = 0; i < res.n_kv; ++i) {
         std::string key;
@@ -766,8 +768,12 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
 
         if (key == "general.architecture" && vtype == GGUF_TYPE_STRING) {
             res.architecture = preview;
+        } else if (key == "general.type" && vtype == GGUF_TYPE_STRING) {
+            general_type = preview;
         } else if (key == "general.name" && vtype == GGUF_TYPE_STRING) {
             res.model_name = preview;
+        } else if (key == "general.base_model.0.name" && vtype == GGUF_TYPE_STRING) {
+            res.base_model_name = preview;
         } else if (key == "general.file_type") {
             res.file_type = static_cast<uint32_t>(uval);
             res.has_file_type = true;
@@ -784,6 +790,8 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
             if (uval > res.split_count) res.split_count = static_cast<uint32_t>(uval);
         } else if (key == "zaya.single_forward.mask_token_id" || key == "zaya.single_forward.block_size") {
             res.has_zaya_diff = true;
+        } else if (key == "dflash.selector_rank" || key == "dflash.selector_top_k") {
+            has_dflash2_kv = true;
         }
 
         if (vtype == GGUF_TYPE_UINT32 || vtype == GGUF_TYPE_INT32 ||
@@ -869,6 +877,13 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     if (res.value_length == 0) res.value_length = res.key_length;
     res.expert_count      = get_arch_u32("expert_count");
     res.expert_used_count = get_arch_u32("expert_used_count");
+    {
+        auto it = uint_kvs.find("clip.vision.projection_dim");
+        if (it != uint_kvs.end()) {
+            res.vision_projection_dim = static_cast<uint32_t>(it->second);
+        }
+    }
+    res.is_mmproj = (to_lower(res.architecture) == "clip" || to_lower(general_type) == "mmproj");
 
     // Detect Newt ultra-low-bit custom quantization formats when general.file_type is generic (F16/BF16/F32)
     if (res.quant_label.empty() || res.quant_label == "F16" || res.quant_label == "BF16" || res.quant_label == "F32") {
@@ -910,6 +925,9 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     bool bad_tensor_type = false;
     bool has_trunk_blk0 = false;
     bool has_nextn_eh_proj = false;
+    bool has_dflash2_selector = false;
+    bool has_dspark_markov = false;
+    bool has_eagle3_fc = false;
 
     for (uint64_t i = 0; i < res.n_tensors; ++i) {
         gguf_tensor_record tr;
@@ -978,6 +996,12 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
         } else if (tr.name.size() >= 20 &&
                    tr.name.compare(tr.name.size() - 20, 20, "nextn.eh_proj.weight") == 0) {
             has_nextn_eh_proj = true;
+        } else if (tr.name == "selector_hidden.weight" || tr.name == "selector_predecessor.weight") {
+            has_dflash2_selector = true;
+        } else if (tr.name.find("markov") != std::string::npos || tr.name.find("dspark") != std::string::npos) {
+            has_dspark_markov = true;
+        } else if (tr.name == "eagle.fc.weight" || tr.name == "fc.weight") {
+            has_eagle3_fc = true;
         }
         if (total_params > std::numeric_limits<uint64_t>::max() - ne) {
             total_params = std::numeric_limits<uint64_t>::max();
@@ -988,6 +1012,22 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     }
 
     res.is_mtp_only = has_nextn_eh_proj && !has_trunk_blk0;
+    {
+        const std::string arch_low = to_lower(res.architecture);
+        if (arch_low == "dflash") {
+            if (has_dflash2_selector || has_dflash2_kv) {
+                res.draft_type = "dflash2";
+            } else if (has_dspark_markov) {
+                res.draft_type = "dspark";
+            } else {
+                res.draft_type = "dflash";
+            }
+        } else if (res.is_mtp_only) {
+            res.draft_type = "mtp";
+        } else if (arch_low == "eagle3" || (arch_low == "eagle" && has_eagle3_fc)) {
+            res.draft_type = "eagle3";
+        }
+    }
     res.param_count = total_params;
     res.header_end = r.pos;
     res.data_offset = align_up(r.pos, res.alignment);
@@ -1085,9 +1125,10 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
         }
     }
 
-    // Check missing chat template for LLM architectures (non-diffusion, non-mmproj)
+    // Check missing chat template for LLM architectures (non-diffusion, non-mmproj, non-draft)
     const std::string arch_l = to_lower(res.architecture);
-    const bool is_llm_like = !arch_l.empty() && arch_l != "clip" && arch_l != "krea2" &&
+    const bool is_llm_like = !arch_l.empty() && !res.is_mmproj && !res.is_draft_only() &&
+                             arch_l != "clip" && arch_l != "krea2" &&
                              arch_l != "ltx2" && arch_l != "flux" && arch_l != "sd3" &&
                              arch_l != "chronos" && res.n_layers > 0;
     if (is_llm_like && !res.has_chat_template) {
