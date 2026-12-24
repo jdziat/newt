@@ -60,10 +60,16 @@ struct gguf_inspection {
     uint32_t vision_projection_dim = 0;
     uint32_t head_count = 0;
     uint32_t head_count_kv = 0;
+    std::vector<uint32_t> head_count_kv_arr;
     uint32_t key_length = 0;
     uint32_t value_length = 0;
     uint32_t expert_count = 0;
     uint32_t expert_used_count = 0;
+    uint32_t nextn_predict_layers = 0;
+    uint32_t ssm_state_size = 0;
+    uint32_t ssm_inner_size = 0;
+    uint32_t ssm_conv_kernel = 0;
+    uint32_t ssm_group_count = 0;
 
     bool has_chat_template = false;
     std::string chat_template;
@@ -72,6 +78,8 @@ struct gguf_inspection {
     bool is_mmproj = false;
     std::string draft_type; // "", "mtp", "dflash2", "dflash", "dspark", "eagle3"
     uint64_t ple_weight_bytes = 0;
+    uint64_t token_embd_bytes = 0;
+    std::vector<std::pair<uint32_t, uint64_t>> moe_expert_layer_bytes;
 
     bool is_draft_only() const { return is_mtp_only || !draft_type.empty(); }
 

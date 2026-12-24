@@ -240,7 +240,7 @@ uint64_t compute_tensor_nbytes(const std::vector<int64_t> & dims, uint32_t raw_t
     return total;
 }
 
-bool read_kv_raw(bin_reader & r, uint32_t type, std::vector<uint8_t> * raw_le_out, std::string * preview_out, uint64_t * uint_val_out) {
+bool read_kv_raw(bin_reader & r, uint32_t type, std::vector<uint8_t> * raw_le_out, std::string * preview_out, uint64_t * uint_val_out, std::vector<uint32_t> * uint_arr_out = nullptr) {
     auto append_le = [&](const void * p, size_t n) {
         if (!raw_le_out) return;
         const auto * b = static_cast<const uint8_t *>(p);
@@ -356,16 +356,48 @@ bool read_kv_raw(bin_reader & r, uint32_t type, std::vector<uint8_t> * raw_le_ou
                 if (count > std::numeric_limits<uint64_t>::max() / ssz) return false;
                 const uint64_t total_bytes = count * ssz;
                 if (!r.can_read(total_bytes)) return false;
-                if (!raw_le_out) {
+                const bool decode_u32 = (uint_arr_out != nullptr && count <= 4096 &&
+                    (elem_type == GGUF_TYPE_UINT8 || elem_type == GGUF_TYPE_INT8 ||
+                     elem_type == GGUF_TYPE_UINT16 || elem_type == GGUF_TYPE_INT16 ||
+                     elem_type == GGUF_TYPE_UINT32 || elem_type == GGUF_TYPE_INT32 ||
+                     elem_type == GGUF_TYPE_UINT64 || elem_type == GGUF_TYPE_INT64));
+                if (!raw_le_out && !decode_u32) {
                     return r.skip(total_bytes);
                 }
-                const size_t base = raw_le_out->size();
-                raw_le_out->resize(base + static_cast<size_t>(total_bytes));
-                if (!r.read_bytes(raw_le_out->data() + base, total_bytes)) return false;
+                std::vector<uint8_t> tmp_buf;
+                uint8_t * ptr = nullptr;
+                if (raw_le_out) {
+                    const size_t base = raw_le_out->size();
+                    raw_le_out->resize(base + static_cast<size_t>(total_bytes));
+                    ptr = raw_le_out->data() + base;
+                } else {
+                    tmp_buf.resize(static_cast<size_t>(total_bytes));
+                    ptr = tmp_buf.data();
+                }
+                if (total_bytes > 0 && !r.read_bytes(ptr, total_bytes)) return false;
                 if (r.swap && ssz > 1) {
-                    uint8_t * ptr = raw_le_out->data() + base;
                     for (uint64_t i = 0; i < count; ++i) {
                         std::reverse(ptr + i * ssz, ptr + (i + 1) * ssz);
+                    }
+                }
+                if (decode_u32) {
+                    uint_arr_out->clear();
+                    uint_arr_out->reserve(static_cast<size_t>(count));
+                    for (uint64_t i = 0; i < count; ++i) {
+                        const uint8_t * e = ptr + i * ssz;
+                        uint32_t v = 0;
+                        switch (elem_type) {
+                            case GGUF_TYPE_UINT8:  { uint8_t  x = 0; std::memcpy(&x, e, 1); v = x; break; }
+                            case GGUF_TYPE_INT8:   { int8_t   x = 0; std::memcpy(&x, e, 1); v = x > 0 ? static_cast<uint32_t>(x) : 0u; break; }
+                            case GGUF_TYPE_UINT16: { uint16_t x = 0; std::memcpy(&x, e, 2); v = x; break; }
+                            case GGUF_TYPE_INT16:  { int16_t  x = 0; std::memcpy(&x, e, 2); v = x > 0 ? static_cast<uint32_t>(x) : 0u; break; }
+                            case GGUF_TYPE_UINT32: { uint32_t x = 0; std::memcpy(&x, e, 4); v = x; break; }
+                            case GGUF_TYPE_INT32:  { int32_t  x = 0; std::memcpy(&x, e, 4); v = x > 0 ? static_cast<uint32_t>(x) : 0u; break; }
+                            case GGUF_TYPE_UINT64: { uint64_t x = 0; std::memcpy(&x, e, 8); v = static_cast<uint32_t>(std::min<uint64_t>(x, std::numeric_limits<uint32_t>::max())); break; }
+                            case GGUF_TYPE_INT64:  { int64_t  x = 0; std::memcpy(&x, e, 8); v = x > 0 ? static_cast<uint32_t>(std::min<int64_t>(x, std::numeric_limits<uint32_t>::max())) : 0u; break; }
+                            default: break;
+                        }
+                        uint_arr_out->push_back(v);
                     }
                 }
                 return true;
@@ -721,6 +753,7 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     std::set<std::string> seen_keys;
     std::vector<std::string> all_keys;
     std::unordered_map<std::string, uint64_t> uint_kvs;
+    std::unordered_map<std::string, std::vector<uint32_t>> uint_arr_kvs;
     std::string general_type;
     bool found_duplicate_kv = false;
     bool has_dflash2_kv = false;
@@ -755,7 +788,10 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
 
         std::string preview;
         uint64_t uval = 0;
-        if (!read_kv_raw(r, vtype, nullptr, &preview, &uval)) {
+        const bool want_kv_arr = (vtype == GGUF_TYPE_ARRAY && key.size() > 24 &&
+                                  key.compare(key.size() - 24, 24, ".attention.head_count_kv") == 0);
+        std::vector<uint32_t> uarr;
+        if (!read_kv_raw(r, vtype, nullptr, &preview, &uval, want_kv_arr ? &uarr : nullptr)) {
             res.issues.push_back({
                 gguf_issue_severity::ERR,
                 "TRUNCATED_KV",
@@ -764,6 +800,9 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
                 false
             });
             return res;
+        }
+        if (want_kv_arr && !uarr.empty()) {
+            uint_arr_kvs[key] = std::move(uarr);
         }
 
         if (key == "general.architecture" && vtype == GGUF_TYPE_STRING) {
@@ -868,6 +907,24 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     res.embedding_length  = get_arch_u32("embedding_length");
     res.head_count        = get_arch_u32("attention.head_count");
     res.head_count_kv     = get_arch_u32("attention.head_count_kv");
+    {
+        auto it = !res.architecture.empty()
+            ? uint_arr_kvs.find(res.architecture + ".attention.head_count_kv")
+            : uint_arr_kvs.end();
+        if (it == uint_arr_kvs.end() && !uint_arr_kvs.empty()) {
+            it = uint_arr_kvs.begin();
+        }
+        if (it != uint_arr_kvs.end() && !it->second.empty()) {
+            res.head_count_kv_arr = it->second;
+            if (res.head_count_kv == 0) {
+                uint32_t mx = 0;
+                for (uint32_t v : res.head_count_kv_arr) {
+                    if (v > mx) mx = v;
+                }
+                res.head_count_kv = mx;
+            }
+        }
+    }
     if (res.head_count_kv == 0) res.head_count_kv = res.head_count;
     res.key_length        = get_arch_u32("attention.key_length");
     res.value_length      = get_arch_u32("attention.value_length");
@@ -875,8 +932,13 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
         res.key_length = res.embedding_length / res.head_count;
     }
     if (res.value_length == 0) res.value_length = res.key_length;
-    res.expert_count      = get_arch_u32("expert_count");
-    res.expert_used_count = get_arch_u32("expert_used_count");
+    res.expert_count         = get_arch_u32("expert_count");
+    res.expert_used_count    = get_arch_u32("expert_used_count");
+    res.nextn_predict_layers = get_arch_u32("nextn_predict_layers");
+    res.ssm_state_size       = get_arch_u32("ssm.state_size");
+    res.ssm_inner_size       = get_arch_u32("ssm.inner_size");
+    res.ssm_conv_kernel      = get_arch_u32("ssm.conv_kernel");
+    res.ssm_group_count      = get_arch_u32("ssm.group_count");
     {
         auto it = uint_kvs.find("clip.vision.projection_dim");
         if (it != uint_kvs.end()) {
@@ -928,6 +990,7 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     bool has_dflash2_selector = false;
     bool has_dspark_markov = false;
     bool has_eagle3_fc = false;
+    std::map<uint32_t, uint64_t> moe_layer_bytes;
 
     for (uint64_t i = 0; i < res.n_tensors; ++i) {
         gguf_tensor_record tr;
@@ -991,6 +1054,8 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
         }
         if (tr.name == "per_layer_token_embd.weight") {
             res.ple_weight_bytes = tr.byte_size;
+        } else if (tr.name == "token_embd.weight") {
+            res.token_embd_bytes = tr.byte_size;
         } else if (tr.name == "blk.0.attn_norm.weight" || tr.name == "blk.0.hc_attn_norm.weight") {
             has_trunk_blk0 = true;
         } else if (tr.name.size() >= 20 &&
@@ -1003,6 +1068,26 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
         } else if (tr.name == "eagle.fc.weight" || tr.name == "fc.weight") {
             has_eagle3_fc = true;
         }
+        if (tr.name.rfind("blk.", 0) == 0 &&
+            tr.name.find(".ffn_") != std::string::npos &&
+            tr.name.find("_exps") != std::string::npos) {
+            const size_t dot2 = tr.name.find('.', 4);
+            if (dot2 != std::string::npos && dot2 > 4) {
+                bool digits_ok = true;
+                uint32_t layer_idx = 0;
+                for (size_t k = 4; k < dot2; ++k) {
+                    const char ch = tr.name[k];
+                    if (ch < '0' || ch > '9') {
+                        digits_ok = false;
+                        break;
+                    }
+                    layer_idx = layer_idx * 10u + static_cast<uint32_t>(ch - '0');
+                }
+                if (digits_ok) {
+                    moe_layer_bytes[layer_idx] += tr.byte_size;
+                }
+            }
+        }
         if (total_params > std::numeric_limits<uint64_t>::max() - ne) {
             total_params = std::numeric_limits<uint64_t>::max();
         } else {
@@ -1012,6 +1097,9 @@ gguf_inspection inspect_gguf(const std::string & path, bool scan_weights) {
     }
 
     res.is_mtp_only = has_nextn_eh_proj && !has_trunk_blk0;
+    for (const auto & kv : moe_layer_bytes) {
+        res.moe_expert_layer_bytes.push_back(kv);
+    }
     {
         const std::string arch_low = to_lower(res.architecture);
         if (arch_low == "dflash") {
