@@ -160,8 +160,12 @@ struct alignas(8) ka_pad_2d_t {
     uint32_t nb03;     // 52
     uint32_t nb2;      // 56
     uint32_t nb3;      // 60
+    uint32_t src_ne2;  // 64
+    uint32_t lp2;      // 68: left pad dim 2
+    uint32_t src_ne3;  // 72
+    uint32_t lp3;      // 76: left pad dim 3
 };
-static_assert(sizeof(ka_pad_2d_t) == 64, "ka_pad_2d_t size");
+static_assert(sizeof(ka_pad_2d_t) == 80, "ka_pad_2d_t size");
 
 struct alignas(8) ka_add_id_t {
     uint64_t src0_va;  // 0: [ne0, ne1, ne2]
@@ -1427,16 +1431,17 @@ inline void append_extra_op_kernels(std::string & s) {
 .kernel pad_2d_f32
   .workgroup_id x y z
   .vgprs 8
-  .sgprs 32
-  .kernarg_size 64
+  .sgprs 36
+  .kernarg_size 80
   .max_workgroup_size 64
-  .arg by_value 0 64
+  .arg by_value 0 80
 
   s_mov_b32   s22, s4                     ; save wg_z (i2 or i3*ne2+i2)
   s_load_b128 s[4:7],   s[0:1], 0x0       ; src, dst
   s_load_b128 s[8:11],  s[0:1], 0x10      ; dst_ne0, src_ne0, src_ne1, lp0
   s_load_b128 s[12:15], s[0:1], 0x20      ; lp1, nb01, nb1, ne2
   s_load_b128 s[24:27], s[0:1], 0x30      ; nb02, nb03, nb2, nb3
+  s_load_b128 s[28:31], s[0:1], 0x40      ; src_ne2, lp2, src_ne3, lp3
   s_waitcnt lgkmcnt(0)
 
   s_mov_b32    s23, 0                     ; i3 = 0
@@ -1468,15 +1473,7 @@ inline void append_extra_op_kernels(std::string & s) {
   s_and_saveexec_b32 s16, vcc_lo
   s_cbranch_execz .Lpad_done
 
-  ; Advance src & dst by i2 (s22) and i3 (s23)
-  s_mul_i32    s18, s22, s24
-  s_mul_hi_u32 s19, s22, s24
-  s_add_u32    s4,  s4,  s18
-  s_addc_u32   s5,  s5,  s19
-  s_mul_i32    s18, s23, s25
-  s_mul_hi_u32 s19, s23, s25
-  s_add_u32    s4,  s4,  s18
-  s_addc_u32   s5,  s5,  s19
+  ; Advance dst by i2 (s22), i3 (s23), and wg_y (s3)
   s_mul_i32    s18, s22, s26
   s_mul_hi_u32 s19, s22, s26
   s_add_u32    s6,  s6,  s18
@@ -1485,8 +1482,6 @@ inline void append_extra_op_kernels(std::string & s) {
   s_mul_hi_u32 s19, s23, s27
   s_add_u32    s6,  s6,  s18
   s_addc_u32   s7,  s7,  s19
-
-  ; dst_row = dst + wg_y * nb1
   s_mul_i32    s18, s3, s14
   s_mul_hi_u32 s19, s3, s14
   s_add_u32    s6,  s6, s18
@@ -1495,12 +1490,28 @@ inline void append_extra_op_kernels(std::string & s) {
   v_lshlrev_b32_e32 v2, 2, v1             ; dst byte off
   v_mov_b32_e32     v3, 0                 ; default = 0.0f
 
+  ; Check dim2 & dim3 bounds: si2 = i2 - lp2 < src_ne2, si3 = i3 - lp3 < src_ne3
+  s_sub_u32    s22, s22, s29
+  s_cmp_lt_u32 s22, s28
+  s_cbranch_scc0 .Lpad_store
+  s_sub_u32    s23, s23, s31
+  s_cmp_lt_u32 s23, s30
+  s_cbranch_scc0 .Lpad_store
+
   ; Check row in bounds: sr = wg_y - lp1, 0 <= sr < src_ne1 (unsigned sr < src_ne1!)
   s_sub_u32    s20, s3, s12               ; sr = wg_y - lp1
   s_cmp_lt_u32 s20, s10                   ; sr < src_ne1
   s_cbranch_scc0 .Lpad_store
 
-  ; src_row = src + sr * nb01
+  ; Advance src by si2 (s22), si3 (s23), and sr (s20)
+  s_mul_i32    s18, s22, s24
+  s_mul_hi_u32 s19, s22, s24
+  s_add_u32    s4,  s4,  s18
+  s_addc_u32   s5,  s5,  s19
+  s_mul_i32    s18, s23, s25
+  s_mul_hi_u32 s19, s23, s25
+  s_add_u32    s4,  s4,  s18
+  s_addc_u32   s5,  s5,  s19
   s_mul_i32    s18, s20, s13
   s_mul_hi_u32 s19, s20, s13
   s_add_u32    s4,  s4, s18

@@ -141,8 +141,10 @@ struct alignas(8) ka_rms_norm_t {
     float    eps;       // 28
     uint32_t nb02;      // 32
     uint32_t nb2;       // 36
+    uint32_t nb03;      // 40
+    uint32_t nb3;       // 44
 };
-static_assert(sizeof(ka_rms_norm_t) == 40, "ka_rms_norm_t size");
+static_assert(sizeof(ka_rms_norm_t) == 48, "ka_rms_norm_t size");
 
 struct alignas(8) ka_rms_norm_fused_t {
     uint64_t src_va;     // 0:  input x
@@ -1766,24 +1768,29 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
 
     // =========================================================================
     // 10. rms_norm_f32: fast 64-thread b128-vectorized + ds_swizzle_b32 RMSNorm
-    //     grid = { ne1, ne2, 1 }, wg = { 64, 1, 1 }, lds = 16
+    //     grid = { ne1, ne2, ne3 }, wg = { 64, 1, 1 }, lds = 16
     //     dst[r, c] = src[r, c] / sqrt(mean(src[r, :]^2) + eps)
     // =========================================================================
     s += R"ASM(
 .kernel rms_norm_f32
-  .workgroup_id x y
+  .workgroup_id x y z
   .vgprs 16
   .sgprs 24
   .lds 16
-  .kernarg_size 40
+  .kernarg_size 48
   .max_workgroup_size 64
-  .arg by_value 0 40
+  .arg by_value 0 48
 
+  s_mov_b32   s21, s4                     ; save wg_z (i3)
   s_load_b128 s[4:7], s[0:1], 0x0         ; src, dst
   s_load_b128 s[8:11], s[0:1], 0x10       ; ne0, nb01, nb1, eps
-  s_load_b64  s[16:17], s[0:1], 0x20      ; nb02, nb2
+  s_load_b128 s[16:19], s[0:1], 0x20      ; nb02, nb2, nb03, nb3
   s_waitcnt lgkmcnt(0)
 
+  s_mul_i32    s12, s21, s18
+  s_mul_hi_u32 s13, s21, s18
+  s_add_u32    s4, s4, s12
+  s_addc_u32   s5, s5, s13
   s_mul_i32    s12, s3, s16
   s_mul_hi_u32 s13, s3, s16
   s_add_u32    s4, s4, s12
@@ -1793,6 +1800,10 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   s_add_u32    s4, s4, s12
   s_addc_u32   s5, s5, s13
 
+  s_mul_i32    s12, s21, s19
+  s_mul_hi_u32 s13, s21, s19
+  s_add_u32    s6, s6, s12
+  s_addc_u32   s7, s7, s13
   s_mul_i32    s12, s3, s17
   s_mul_hi_u32 s13, s3, s17
   s_add_u32    s6, s6, s12
@@ -1940,6 +1951,298 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
   v_mul_f32_e32 v4, v4, v9
   global_store_b32 v3, v4, s[6:7]
 .Lrms_done:
+  s_endpgm
+.end_kernel
+
+    ; =========================================================================
+    ; 10a. layer_norm_f32: fast 64-thread b128-vectorized LayerNorm (GGML_OP_NORM)
+    ;      grid = { ne1, ne2, ne3 }, wg = { 64, 1, 1 }, lds = 16
+    ;      dst[r, c] = (src[r, c] - mean) / sqrt(var + eps)
+    ; =========================================================================
+.kernel layer_norm_f32
+  .workgroup_id x y z
+  .vgprs 16
+  .sgprs 24
+  .lds 16
+  .kernarg_size 48
+  .max_workgroup_size 64
+  .arg by_value 0 48
+
+  s_mov_b32   s21, s4                     ; save wg_z (i3)
+  s_load_b128 s[4:7], s[0:1], 0x0         ; src, dst
+  s_load_b128 s[8:11], s[0:1], 0x10       ; ne0, nb01, nb1, eps
+  s_load_b128 s[16:19], s[0:1], 0x20      ; nb02, nb2, nb03, nb3
+  s_waitcnt lgkmcnt(0)
+
+  s_mul_i32    s12, s21, s18
+  s_mul_hi_u32 s13, s21, s18
+  s_add_u32    s4, s4, s12
+  s_addc_u32   s5, s5, s13
+  s_mul_i32    s12, s3, s16
+  s_mul_hi_u32 s13, s3, s16
+  s_add_u32    s4, s4, s12
+  s_addc_u32   s5, s5, s13
+  s_mul_i32    s12, s2, s9
+  s_mul_hi_u32 s13, s2, s9
+  s_add_u32    s4, s4, s12
+  s_addc_u32   s5, s5, s13
+
+  s_mul_i32    s12, s21, s19
+  s_mul_hi_u32 s13, s21, s19
+  s_add_u32    s6, s6, s12
+  s_addc_u32   s7, s7, s13
+  s_mul_i32    s12, s3, s17
+  s_mul_hi_u32 s13, s3, s17
+  s_add_u32    s6, s6, s12
+  s_addc_u32   s7, s7, s13
+  s_mul_i32    s12, s2, s10
+  s_mul_hi_u32 s13, s2, s10
+  s_add_u32    s6, s6, s12
+  s_addc_u32   s7, s7, s13
+
+  ; Pass 1: mean = sum(x) / ne0
+  s_lshr_b32    s18, s8, 2                ; n_vec4 = ne0 >> 2
+  s_and_b32     s19, s18, 0xffffff80      ; n_v2x
+  s_lshl_b32    s20, s18, 2               ; vec_end
+  v_mov_b32_e32 v1, 0
+  v_mov_b32_e32 v2, v0
+  s_mov_b32     s14, 0
+.Lln_p1_2x:
+  s_cmp_lt_u32  s14, s19
+  s_cbranch_scc0 .Lln_p1_1x
+  v_lshlrev_b32_e32 v3, 4, v2
+  global_load_b128 v[4:7],  v3, s[4:5]
+  global_load_b128 v[8:11], v3, s[4:5] offset:1024
+  s_waitcnt vmcnt(1)
+  v_add_f32_e32 v1, v1, v4
+  v_add_f32_e32 v1, v1, v5
+  v_add_f32_e32 v1, v1, v6
+  v_add_f32_e32 v1, v1, v7
+  s_waitcnt vmcnt(0)
+  v_add_f32_e32 v1, v1, v8
+  v_add_f32_e32 v1, v1, v9
+  v_add_f32_e32 v1, v1, v10
+  v_add_f32_e32 v1, v1, v11
+  v_add_nc_u32_e32 v2, 128, v2
+  s_add_u32 s14, s14, 128
+  s_branch .Lln_p1_2x
+
+.Lln_p1_1x:
+  s_cmp_lt_u32  s14, s18
+  s_cbranch_scc0 .Lln_p1_tail
+  v_cmp_gt_u32_e32 vcc_lo, s18, v2
+  s_and_saveexec_b32 s15, vcc_lo
+  s_cbranch_execz .Lln_p1_1x_n
+  v_lshlrev_b32_e32 v3, 4, v2
+  global_load_b128 v[4:7], v3, s[4:5]
+  s_waitcnt vmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  v_add_f32_e32 v1, v1, v5
+  v_add_f32_e32 v1, v1, v6
+  v_add_f32_e32 v1, v1, v7
+.Lln_p1_1x_n:
+  s_mov_b32 exec_lo, s15
+  v_add_nc_u32_e32 v2, 64, v2
+  s_add_u32 s14, s14, 64
+  s_branch .Lln_p1_1x
+
+.Lln_p1_tail:
+  s_cmp_lt_u32 s20, s8
+  s_cbranch_scc0 .Lln_red1
+  v_add_nc_u32_e32 v2, s20, v0
+  v_cmp_gt_u32_e32 vcc_lo, s8, v2
+  s_and_saveexec_b32 s15, vcc_lo
+  s_cbranch_execz .Lln_p1_td
+  v_lshlrev_b32_e32 v3, 2, v2
+  global_load_b32 v4, v3, s[4:5]
+  s_waitcnt vmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+.Lln_p1_td:
+  s_mov_b32 exec_lo, s15
+
+.Lln_red1:
+  ds_swizzle_b32 v4, v1 offset:0x401f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  ds_swizzle_b32 v4, v1 offset:0x201f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  ds_swizzle_b32 v4, v1 offset:0x101f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  ds_swizzle_b32 v4, v1 offset:0x081f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  ds_swizzle_b32 v4, v1 offset:0x041f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  v_and_b32_e32 v12, 31, v0
+  v_cmp_eq_u32_e32 vcc_lo, 0, v12
+  s_and_saveexec_b32 s15, vcc_lo
+  s_cbranch_execz .Lln_r1sk
+  v_lshrrev_b32_e32 v13, 5, v0
+  v_lshlrev_b32_e32 v13, 2, v13
+  ds_store_b32 v13, v1
+  s_waitcnt lgkmcnt(0)
+.Lln_r1sk:
+  s_mov_b32 exec_lo, s15
+  s_barrier
+  v_mov_b32_e32 v13, 0
+  ds_load_b64   v[4:5], v13
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v14, v4, v5
+  v_cvt_f32_u32_e32 v15, s8
+  v_rcp_f32_e32 v15, v15                  ; inv_n = 1.0f / ne0
+  v_mul_f32_e32 v14, v14, v15             ; v14 = mean
+  s_barrier
+
+  ; Pass 2: sum((x - mean)^2)
+  v_mov_b32_e32 v1, 0
+  v_mov_b32_e32 v2, v0
+  s_mov_b32     s14, 0
+.Lln_p2_2x:
+  s_cmp_lt_u32  s14, s19
+  s_cbranch_scc0 .Lln_p2_1x
+  v_lshlrev_b32_e32 v3, 4, v2
+  global_load_b128 v[4:7],  v3, s[4:5]
+  global_load_b128 v[8:11], v3, s[4:5] offset:1024
+  s_waitcnt vmcnt(1)
+  v_sub_f32_e32 v4, v4, v14
+  v_sub_f32_e32 v5, v5, v14
+  v_sub_f32_e32 v6, v6, v14
+  v_sub_f32_e32 v7, v7, v14
+  v_fmac_f32_e32 v1, v4, v4
+  v_fmac_f32_e32 v1, v5, v5
+  v_fmac_f32_e32 v1, v6, v6
+  v_fmac_f32_e32 v1, v7, v7
+  s_waitcnt vmcnt(0)
+  v_sub_f32_e32 v8,  v8,  v14
+  v_sub_f32_e32 v9,  v9,  v14
+  v_sub_f32_e32 v10, v10, v14
+  v_sub_f32_e32 v11, v11, v14
+  v_fmac_f32_e32 v1, v8,  v8
+  v_fmac_f32_e32 v1, v9,  v9
+  v_fmac_f32_e32 v1, v10, v10
+  v_fmac_f32_e32 v1, v11, v11
+  v_add_nc_u32_e32 v2, 128, v2
+  s_add_u32 s14, s14, 128
+  s_branch .Lln_p2_2x
+
+.Lln_p2_1x:
+  s_cmp_lt_u32  s14, s18
+  s_cbranch_scc0 .Lln_p2_tail
+  v_cmp_gt_u32_e32 vcc_lo, s18, v2
+  s_and_saveexec_b32 s15, vcc_lo
+  s_cbranch_execz .Lln_p2_1x_n
+  v_lshlrev_b32_e32 v3, 4, v2
+  global_load_b128 v[4:7], v3, s[4:5]
+  s_waitcnt vmcnt(0)
+  v_sub_f32_e32 v4, v4, v14
+  v_sub_f32_e32 v5, v5, v14
+  v_sub_f32_e32 v6, v6, v14
+  v_sub_f32_e32 v7, v7, v14
+  v_fmac_f32_e32 v1, v4, v4
+  v_fmac_f32_e32 v1, v5, v5
+  v_fmac_f32_e32 v1, v6, v6
+  v_fmac_f32_e32 v1, v7, v7
+.Lln_p2_1x_n:
+  s_mov_b32 exec_lo, s15
+  v_add_nc_u32_e32 v2, 64, v2
+  s_add_u32 s14, s14, 64
+  s_branch .Lln_p2_1x
+
+.Lln_p2_tail:
+  s_cmp_lt_u32 s20, s8
+  s_cbranch_scc0 .Lln_red2
+  v_add_nc_u32_e32 v2, s20, v0
+  v_cmp_gt_u32_e32 vcc_lo, s8, v2
+  s_and_saveexec_b32 s15, vcc_lo
+  s_cbranch_execz .Lln_p2_td
+  v_lshlrev_b32_e32 v3, 2, v2
+  global_load_b32 v4, v3, s[4:5]
+  s_waitcnt vmcnt(0)
+  v_sub_f32_e32 v4, v4, v14
+  v_fmac_f32_e32 v1, v4, v4
+.Lln_p2_td:
+  s_mov_b32 exec_lo, s15
+
+.Lln_red2:
+  ds_swizzle_b32 v4, v1 offset:0x401f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  ds_swizzle_b32 v4, v1 offset:0x201f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  ds_swizzle_b32 v4, v1 offset:0x101f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  ds_swizzle_b32 v4, v1 offset:0x081f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  ds_swizzle_b32 v4, v1 offset:0x041f
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v1, v4
+  v_and_b32_e32 v12, 31, v0
+  v_cmp_eq_u32_e32 vcc_lo, 0, v12
+  s_and_saveexec_b32 s15, vcc_lo
+  s_cbranch_execz .Lln_r2sk
+  v_lshrrev_b32_e32 v13, 5, v0
+  v_lshlrev_b32_e32 v13, 2, v13
+  ds_store_b32 v13, v1
+  s_waitcnt lgkmcnt(0)
+.Lln_r2sk:
+  s_mov_b32 exec_lo, s15
+  s_barrier
+  v_mov_b32_e32 v13, 0
+  ds_load_b64   v[4:5], v13
+  s_waitcnt lgkmcnt(0)
+  v_add_f32_e32 v1, v4, v5
+  v_mul_f32_e32 v1, v1, v15               ; var = sum_sq / ne0
+  v_add_f32_e32 v1, s11, v1               ; var + eps
+  v_sqrt_f32_e32 v1, v1
+  v_rcp_f32_e32 v15, v1                   ; v15 = inv_std
+
+  ; Pass 3: dst[i] = (src[i] - mean) * inv_std
+  v_mov_b32_e32 v2, v0
+  s_mov_b32     s14, 0
+.Lln_p3:
+  s_cmp_lt_u32  s14, s18
+  s_cbranch_scc0 .Lln_p3_tail
+  v_cmp_gt_u32_e32 vcc_lo, s18, v2
+  s_and_saveexec_b32 s15, vcc_lo
+  s_cbranch_execz .Lln_p3_n
+  v_lshlrev_b32_e32 v3, 4, v2
+  global_load_b128 v[4:7], v3, s[4:5]
+  s_waitcnt vmcnt(0)
+  v_sub_f32_e32 v4, v4, v14
+  v_sub_f32_e32 v5, v5, v14
+  v_sub_f32_e32 v6, v6, v14
+  v_sub_f32_e32 v7, v7, v14
+  v_mul_f32_e32 v4, v4, v15
+  v_mul_f32_e32 v5, v5, v15
+  v_mul_f32_e32 v6, v6, v15
+  v_mul_f32_e32 v7, v7, v15
+  global_store_b128 v3, v[4:7], s[6:7]
+.Lln_p3_n:
+  s_mov_b32 exec_lo, s15
+  v_add_nc_u32_e32 v2, 64, v2
+  s_add_u32 s14, s14, 64
+  s_branch .Lln_p3
+
+.Lln_p3_tail:
+  s_cmp_lt_u32 s20, s8
+  s_cbranch_scc0 .Lln_done
+  v_add_nc_u32_e32 v2, s20, v0
+  v_cmp_gt_u32_e32 vcc_lo, s8, v2
+  s_and_saveexec_b32 s15, vcc_lo
+  s_cbranch_execz .Lln_done
+  v_lshlrev_b32_e32 v3, 2, v2
+  global_load_b32 v4, v3, s[4:5]
+  s_waitcnt vmcnt(0)
+  v_sub_f32_e32 v4, v4, v14
+  v_mul_f32_e32 v4, v4, v15
+  global_store_b32 v3, v4, s[6:7]
+.Lln_done:
   s_endpgm
 .end_kernel
 
@@ -3148,7 +3451,7 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
     append_fast_matmul_kernels(s, is_gfx12);
     append_extra_op_kernels(s);
     append_qwen_kernels(s);
-    append_quant_kernels(s);
+    append_quant_kernels(s, is_gfx12);
     append_bitcos_kernels(s);
     append_zaya_mega_kernels(s);
     return s;
