@@ -926,7 +926,8 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     }
 
     if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        dst->ne[2] <= 8 && src1->ne[2] == dst->ne[2] && dst->src[2]->ne[1] == dst->ne[2] &&
+        (dst->ne[2] <= 8 || (dst->ne[2] <= 16 && dst->src[2]->ne[0] == 1)) &&
+        src1->ne[2] == dst->ne[2] && dst->src[2]->ne[1] == dst->ne[2] &&
         (src1->ne[1] == 1 || src1->ne[1] == dst->src[2]->ne[0])) {
         return false;
     }
@@ -981,10 +982,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
-    // PQ4_1 small-batch MoE (1..8 tokens, both shared src1 and per-expert src1):
+    // PQ4_1 small-batch MoE (1..8 tokens, or 1..16 tokens for top-1 routing like ZAYA1.5):
     // fused kernel with ids (no host sync, graph-compatible).
     if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        dst->ne[2] <= 8 && src1->ne[2] == dst->ne[2] && ids->ne[1] == dst->ne[2] &&
+        (dst->ne[2] <= 8 || (dst->ne[2] <= 16 && ids->ne[0] == 1)) &&
+        src1->ne[2] == dst->ne[2] && ids->ne[1] == dst->ne[2] &&
         (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0])) {
         ggml_cuda_mul_mat_pq4_1(ctx, src0, src1, ids, dst);
         return false;
@@ -1109,8 +1111,42 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 
-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Thread-local pinned-host ring so the H2D copy is async with zero host sync stall.
+    struct mmid_pinned_ids_ring {
+        enum { N_SLOTS = 8 };
+        int32_t * ptr[N_SLOTS] = {};
+        size_t    cap[N_SLOTS] = {};
+        cudaEvent_t ev[N_SLOTS] = {};
+        int next = 0;
+        int32_t * acquire(const size_t n, int & slot) {
+            slot = next;
+            next = (next + 1) & (N_SLOTS - 1);
+            if (ev[slot]) {
+                CUDA_CHECK(cudaEventSynchronize(ev[slot]));
+            } else {
+                CUDA_CHECK(cudaEventCreateWithFlags(&ev[slot], cudaEventDisableTiming));
+            }
+            if (cap[slot] < n) {
+                if (ptr[slot]) CUDA_CHECK(cudaFreeHost(ptr[slot]));
+                const size_t alloc_n = std::max<size_t>(n, 4096);
+                CUDA_CHECK(cudaMallocHost(&ptr[slot], alloc_n * sizeof(int32_t)));
+                cap[slot] = alloc_n;
+            }
+            return ptr[slot];
+        }
+        ~mmid_pinned_ids_ring() {
+            for (int i = 0; i < N_SLOTS; i++) {
+                if (ev[i]) (void)cudaEventDestroy(ev[i]);
+                if (ptr[i]) (void)cudaFreeHost(ptr[i]);
+            }
+        }
+    };
+    static thread_local mmid_pinned_ids_ring ids_ring;
+    int ids_slot = 0;
+    int32_t * ids_pinned = ids_ring.acquire((size_t)(2 * ne_get_rows), ids_slot);
+    memcpy(ids_pinned, ids_to_sorted_host.data(), (size_t)(2 * ne_get_rows) * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_pinned, (size_t)(2 * ne_get_rows) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaEventRecord(ids_ring.ev[ids_slot], stream));
 
     const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
     const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;

@@ -1802,6 +1802,29 @@ static __global__ void pq4_1_fwht_128_to_q8_1(
 // Requires sm_75+ (Turing).
 // ============================================================================
 
+// Exact packed-FP16 PQ4_1 nibble dequant: 0x6400 | n represents (1024 + n) exactly in FP16,
+// so subtracting 1032.0h yields exact (n - 8) in FP16 with zero int->float conversions.
+#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(GGML_USE_HIP)
+static __device__ __forceinline__ void pq4_1_dequant_u32_to_h2(
+        const uint32_t q4, const half2 h_dr,
+        half2 & lo01, half2 & lo23, half2 & hi01, half2 & hi23) {
+    const half2 h_1032 = __float2half2_rn(1032.0f);
+    const uint32_t u_lo01 = 0x64006400u | (q4 & 0x0000000Fu) | ((q4 & 0x00000F00u) << 8);
+    const uint32_t u_lo23 = 0x64006400u | ((q4 >> 16) & 0x0000000Fu) | ((q4 >> 8) & 0x000F0000u);
+    const uint32_t u_hi01 = 0x64006400u | ((q4 >> 4) & 0x0000000Fu) | ((q4 & 0x0000F000u) << 4);
+    const uint32_t u_hi23 = 0x64006400u | ((q4 >> 20) & 0x0000000Fu) | ((q4 >> 12) & 0x000F0000u);
+    half2 t0, t1, t2, t3;
+    memcpy(&t0, &u_lo01, sizeof(t0));
+    memcpy(&t1, &u_lo23, sizeof(t1));
+    memcpy(&t2, &u_hi01, sizeof(t2));
+    memcpy(&t3, &u_hi23, sizeof(t3));
+    lo01 = __hmul2(__hsub2(t0, h_1032), h_dr);
+    lo23 = __hmul2(__hsub2(t1, h_1032), h_dr);
+    hi01 = __hmul2(__hsub2(t2, h_1032), h_dr);
+    hi23 = __hmul2(__hsub2(t3, h_1032), h_dr);
+}
+#endif
+
 #define MMA1_TILE_M  128
 #define MMA1_TILE_N  64
 #define MMA1_TILE_K  128
@@ -1872,30 +1895,35 @@ void mul_mat_tgemm_pq4_1_f16_mma(
     const half2 h2_zero = __float2half2_rn(0.0f);
 
     for (int kb = 0; kb < n_blocks_k; kb++) {
-        // === Dequant weight tile: PQ4_1 → FP16 in shared memory ===
-        // Each thread decodes 32 elements (16 bytes → 16 low + 16 high nibbles)
+        // === Dequant weight tile: PQ4_1 → FP16 in shared memory (packed FP16 nibble dequant) ===
         if (w_valid) {
             const block_pq4_1 * blk = w_row_base + kb;
-            const float dr = __half2float(blk->dr);
-
-            // w_load_j selects which 16-byte chunk of qs[64]
+            const half2 h_dr = __half2half2(blk->dr);
             const int qs_base = w_load_j * 16;
-            #pragma unroll
-            for (int i = 0; i < 16; i++) {
-                const uint8_t byte_val = blk->qs[qs_base + i];
-                const int lo = (byte_val & 0x0F) - 8;
-                const int hi = ((byte_val >> 4) & 0x0F) - 8;
-                // Low nibble → element qs_base + i (0..63)
-                W_SMEM(w_load_row, qs_base + i) = __float2half(dr * (float)lo);
-                // High nibble → element qs_base + i + 64 (64..127)
-                W_SMEM(w_load_row, qs_base + i + 64) = __float2half(dr * (float)hi);
-            }
+            uint32_t q0, q1, q2, q3;
+            pq4_1_load_u32x2(blk->qs, qs_base + 0, q0, q1);
+            pq4_1_load_u32x2(blk->qs, qs_base + 8, q2, q3);
+
+            half2 lo01, lo23, hi01, hi23;
+            half2 * w_lo = (half2 *)&W_SMEM(w_load_row, qs_base);
+            half2 * w_hi = (half2 *)&W_SMEM(w_load_row, qs_base + 64);
+
+            pq4_1_dequant_u32_to_h2(q0, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[0] = lo01; w_lo[1] = lo23; w_hi[0] = hi01; w_hi[1] = hi23;
+            pq4_1_dequant_u32_to_h2(q1, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[2] = lo01; w_lo[3] = lo23; w_hi[2] = hi01; w_hi[3] = hi23;
+            pq4_1_dequant_u32_to_h2(q2, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[4] = lo01; w_lo[5] = lo23; w_hi[4] = hi01; w_hi[5] = hi23;
+            pq4_1_dequant_u32_to_h2(q3, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[6] = lo01; w_lo[7] = lo23; w_hi[6] = hi01; w_hi[7] = hi23;
         } else {
             const int qs_base = w_load_j * 16;
+            half2 * w_lo = (half2 *)&W_SMEM(w_load_row, qs_base);
+            half2 * w_hi = (half2 *)&W_SMEM(w_load_row, qs_base + 64);
             #pragma unroll
-            for (int i = 0; i < 16; i++) {
-                W_SMEM(w_load_row, qs_base + i) = __float2half(0.0f);
-                W_SMEM(w_load_row, qs_base + i + 64) = __float2half(0.0f);
+            for (int i = 0; i < 8; i++) {
+                w_lo[i] = h2_zero;
+                w_hi[i] = h2_zero;
             }
         }
 
@@ -2037,26 +2065,35 @@ void mul_mat_tgemm_pq4_1_f16_mma_narrow(
     const half2 h2_zero = __float2half2_rn(0.0f);
 
     for (int kb = 0; kb < n_blocks_k; kb++) {
-        // === Dequant weight tile: PQ4_1 → FP16 in shared memory ===
+        // === Dequant weight tile: PQ4_1 → FP16 in shared memory (packed FP16 nibble dequant) ===
         if (w_valid) {
             const block_pq4_1 * blk = w_row_base + kb;
-            const float dr = __half2float(blk->dr);
-
+            const half2 h_dr = __half2half2(blk->dr);
             const int qs_base = w_load_j * 16;
-            #pragma unroll
-            for (int i = 0; i < 16; i++) {
-                const uint8_t byte_val = blk->qs[qs_base + i];
-                const int lo = (byte_val & 0x0F) - 8;
-                const int hi = ((byte_val >> 4) & 0x0F) - 8;
-                W_SMEM(w_load_row, qs_base + i)      = __float2half(dr * (float)lo);
-                W_SMEM(w_load_row, qs_base + i + 64) = __float2half(dr * (float)hi);
-            }
+            uint32_t q0, q1, q2, q3;
+            pq4_1_load_u32x2(blk->qs, qs_base + 0, q0, q1);
+            pq4_1_load_u32x2(blk->qs, qs_base + 8, q2, q3);
+
+            half2 lo01, lo23, hi01, hi23;
+            half2 * w_lo = (half2 *)&W_SMEM(w_load_row, qs_base);
+            half2 * w_hi = (half2 *)&W_SMEM(w_load_row, qs_base + 64);
+
+            pq4_1_dequant_u32_to_h2(q0, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[0] = lo01; w_lo[1] = lo23; w_hi[0] = hi01; w_hi[1] = hi23;
+            pq4_1_dequant_u32_to_h2(q1, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[2] = lo01; w_lo[3] = lo23; w_hi[2] = hi01; w_hi[3] = hi23;
+            pq4_1_dequant_u32_to_h2(q2, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[4] = lo01; w_lo[5] = lo23; w_hi[4] = hi01; w_hi[5] = hi23;
+            pq4_1_dequant_u32_to_h2(q3, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[6] = lo01; w_lo[7] = lo23; w_hi[6] = hi01; w_hi[7] = hi23;
         } else {
             const int qs_base = w_load_j * 16;
+            half2 * w_lo = (half2 *)&W_SMEM(w_load_row, qs_base);
+            half2 * w_hi = (half2 *)&W_SMEM(w_load_row, qs_base + 64);
             #pragma unroll
-            for (int i = 0; i < 16; i++) {
-                W_SMEM(w_load_row, qs_base + i)      = __float2half(0.0f);
-                W_SMEM(w_load_row, qs_base + i + 64) = __float2half(0.0f);
+            for (int i = 0; i < 8; i++) {
+                w_lo[i] = h2_zero;
+                w_hi[i] = h2_zero;
             }
         }
 
@@ -2106,6 +2143,169 @@ void mul_mat_tgemm_pq4_1_f16_mma_narrow(
 #endif
 }
 
+struct pq4_1_wmma_tile_desc {
+    int32_t expert_id;
+    int32_t row_offset;
+    int32_t tok_offset;
+    int32_t tok_count;
+};
+
+#if !defined(GGML_USE_HIP)
+// Grouped MoE PQ4_1 MMA TGEMM for NVIDIA Turing/Ampere/Ada/Hopper/Blackwell:
+//   Single launch across all active experts from pre-FWHT'd FP16 activations.
+//   Tile: 128 rows x 32 tokens x 128 K (43.5 KB smem -> fits default 48 KB, 2 CTAs/SM on Blackwell).
+//   Uses exact packed-FP16 nibble dequant (zero int->float conversions) and skips upper 16 tokens when tok_count <= 16.
+#define MMA_G_TILE_M 128
+#define MMA_G_TILE_N 32
+#define MMA_G_TILE_K 128
+#define MMA_G_PAD    8
+#define MMA_G_NWARPS 16
+
+static __global__ __launch_bounds__(32 * MMA_G_NWARPS, 1)
+void mul_mat_tgemm_pq4_1_f16_mma_grouped(
+        const void * __restrict__ vx,
+        const half * __restrict__ vy_f16,
+        float * __restrict__ dst,
+        const pq4_1_wmma_tile_desc * __restrict__ tiles,
+        const int ncols,
+        const int nrows,
+        const int64_t stride_expert_bytes,
+        const int64_t act_stride,
+        const int64_t dst_stride) {
+#if !defined(TURING_MMA_AVAILABLE)
+    (void) vx; (void) vy_f16; (void) dst; (void) tiles; (void) ncols; (void) nrows;
+    (void) stride_expert_bytes; (void) act_stride; (void) dst_stride;
+#else
+    const pq4_1_wmma_tile_desc desc = tiles[blockIdx.x];
+    const int n_blocks_k = ncols / PQ4_1_BLK;
+
+    const int tid     = threadIdx.y * 32 + threadIdx.x;
+    const int warp_id = threadIdx.y;         // 0..15
+    const int warp_m  = warp_id % 8;         // 8 M-warps (128 rows)
+    const int warp_n  = warp_id / 8;         // 2 N-warps (0: tok 0..15, 1: tok 16..31)
+    const bool has_hi = desc.tok_count > 16;
+
+    constexpr int w_stride = MMA_G_TILE_K + MMA_G_PAD;  // 136 halfs
+    constexpr int a_stride = MMA_G_TILE_K + MMA_G_PAD;  // 136 halfs
+
+    extern __shared__ half shared_mem[];
+    half * w_smem_flat = shared_mem;                              // [128][136]
+    half * a_smem_flat = shared_mem + MMA_G_TILE_M * w_stride;    // [32][136]
+
+    #define W_SMEM_MG(r, c) w_smem_flat[(r) * w_stride + (c)]
+    #define A_SMEM_MG(r, c) a_smem_flat[(r) * a_stride + (c)]
+
+    using namespace ggml_cuda_mma;
+    tile<16, 8, float> D[2];
+
+    const char * x_expert = (const char *)vx + (int64_t)desc.expert_id * stride_expert_bytes;
+
+    // Weight load: 512 threads = 4 threads/row x 128 rows (16 bytes of qs per thread -> 32 FP16 weights).
+    const int w_load_row = tid >> 2;
+    const int w_load_j   = tid & 3;
+    const int w_abs_row  = desc.row_offset + w_load_row;
+    const bool w_valid   = w_abs_row < nrows;
+    const int qs_base    = w_load_j * 16;
+
+    const block_pq4_1 * w_row_base = w_valid
+        ? (const block_pq4_1 *)x_expert + (int64_t)w_abs_row * n_blocks_k
+        : nullptr;
+
+    // Activation load: 512 threads = 16 threads/token x 32 tokens (8 halfs = 4 half2 per thread).
+    const int a_load_tok = tid >> 4;          // 0..31
+    const int a_load_k   = (tid & 15) * 8;    // 0, 8, ..., 120
+    const bool a_valid   = a_load_tok < desc.tok_count;
+    const half * a_row_base = a_valid
+        ? (vy_f16 + (int64_t)(desc.tok_offset + a_load_tok) * act_stride + a_load_k)
+        : nullptr;
+
+    const half2 h2_zero = __float2half2_rn(0.0f);
+
+    for (int kb = 0; kb < n_blocks_k; kb++) {
+        if (w_valid) {
+            const block_pq4_1 * blk = w_row_base + kb;
+            const half2 h_dr = __half2half2(blk->dr);
+            uint32_t q0, q1, q2, q3;
+            pq4_1_load_u32x2(blk->qs, qs_base + 0, q0, q1);
+            pq4_1_load_u32x2(blk->qs, qs_base + 8, q2, q3);
+
+            half2 lo01, lo23, hi01, hi23;
+            half2 * w_lo = (half2 *)&W_SMEM_MG(w_load_row, qs_base);
+            half2 * w_hi = (half2 *)&W_SMEM_MG(w_load_row, qs_base + 64);
+
+            pq4_1_dequant_u32_to_h2(q0, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[0] = lo01; w_lo[1] = lo23; w_hi[0] = hi01; w_hi[1] = hi23;
+            pq4_1_dequant_u32_to_h2(q1, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[2] = lo01; w_lo[3] = lo23; w_hi[2] = hi01; w_hi[3] = hi23;
+            pq4_1_dequant_u32_to_h2(q2, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[4] = lo01; w_lo[5] = lo23; w_hi[4] = hi01; w_hi[5] = hi23;
+            pq4_1_dequant_u32_to_h2(q3, h_dr, lo01, lo23, hi01, hi23);
+            w_lo[6] = lo01; w_lo[7] = lo23; w_hi[6] = hi01; w_hi[7] = hi23;
+        } else {
+            half2 * w_lo = (half2 *)&W_SMEM_MG(w_load_row, qs_base);
+            half2 * w_hi = (half2 *)&W_SMEM_MG(w_load_row, qs_base + 64);
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                w_lo[i] = h2_zero;
+                w_hi[i] = h2_zero;
+            }
+        }
+
+        if (a_valid) {
+            const half2 * src_h2 = (const half2 *)(a_row_base + kb * PQ4_1_BLK);
+            half2 * dst_h2       = (half2 *)&A_SMEM_MG(a_load_tok, a_load_k);
+            dst_h2[0] = src_h2[0];
+            dst_h2[1] = src_h2[1];
+            dst_h2[2] = src_h2[2];
+            dst_h2[3] = src_h2[3];
+        } else if (a_load_tok < 16 || has_hi) {
+            half2 * dst_h2 = (half2 *)&A_SMEM_MG(a_load_tok, a_load_k);
+            dst_h2[0] = h2_zero;
+            dst_h2[1] = h2_zero;
+            dst_h2[2] = h2_zero;
+            dst_h2[3] = h2_zero;
+        }
+
+        __syncthreads();
+
+        if (warp_n == 0 || has_hi) {
+            #pragma unroll
+            for (int k_half = 0; k_half < 8; k_half++) {
+                tile<16, 8, half2> A_tile;
+                load_ldmatrix(A_tile, (const half2 *)&W_SMEM_MG(warp_m * 16, k_half * 16), w_stride / 2);
+
+                #pragma unroll
+                for (int ns = 0; ns < 2; ns++) {
+                    tile<8, 8, half2> B_tile;
+                    load_ldmatrix(B_tile, (const half2 *)&A_SMEM_MG(warp_n * 16 + ns * 8, k_half * 16), a_stride / 2);
+                    mma(D[ns], A_tile, B_tile);
+                }
+            }
+        }
+
+        __syncthreads();
+    }
+
+    #undef W_SMEM_MG
+    #undef A_SMEM_MG
+
+    if (warp_n == 0 || has_hi) {
+        #pragma unroll
+        for (int ns = 0; ns < 2; ns++) {
+            #pragma unroll
+            for (int l = 0; l < D[ns].ne; l++) {
+                const int out_row   = desc.row_offset + warp_m * 16 + D[ns].get_i(l);
+                const int local_tok = warp_n * 16 + ns * 8 + D[ns].get_j(l);
+                if (out_row < nrows && local_tok < desc.tok_count) {
+                    dst[(int64_t)(desc.tok_offset + local_tok) * dst_stride + out_row] = D[ns].x[l];
+                }
+            }
+        }
+    }
+#endif
+}
+#endif // !defined(GGML_USE_HIP)
+
 // ============================================================================
 // WMMA PQ4_1 TGEMM for RDNA3/RDNA4:
 //   Dequant PQ4_1 → FP16 in shared memory, WMMA 16×16×16 FP16 accumulation.
@@ -2124,27 +2324,6 @@ void mul_mat_tgemm_pq4_1_f16_mma_narrow(
 // ============================================================================
 
 #if defined(GGML_USE_HIP)
-// Exact packed-FP16 PQ4_1 nibble dequant: 0x6400 | n represents (1024 + n) exactly in FP16,
-// so subtracting 1032.0h yields exact (n - 8) in FP16 with zero int->float conversions.
-static __device__ __forceinline__ void pq4_1_dequant_u32_to_h2(
-        const uint32_t q4, const half2 h_dr,
-        half2 & lo01, half2 & lo23, half2 & hi01, half2 & hi23) {
-    const half2 h_1032 = __float2half2_rn(1032.0f);
-    const uint32_t u_lo01 = 0x64006400u | (q4 & 0x0000000Fu) | ((q4 & 0x00000F00u) << 8);
-    const uint32_t u_lo23 = 0x64006400u | ((q4 >> 16) & 0x0000000Fu) | ((q4 >> 8) & 0x000F0000u);
-    const uint32_t u_hi01 = 0x64006400u | ((q4 >> 4) & 0x0000000Fu) | ((q4 & 0x0000F000u) << 4);
-    const uint32_t u_hi23 = 0x64006400u | ((q4 >> 20) & 0x0000000Fu) | ((q4 >> 12) & 0x000F0000u);
-    half2 t0, t1, t2, t3;
-    memcpy(&t0, &u_lo01, sizeof(t0));
-    memcpy(&t1, &u_lo23, sizeof(t1));
-    memcpy(&t2, &u_hi01, sizeof(t2));
-    memcpy(&t3, &u_hi23, sizeof(t3));
-    lo01 = __hmul2(__hsub2(t0, h_1032), h_dr);
-    lo23 = __hmul2(__hsub2(t1, h_1032), h_dr);
-    hi01 = __hmul2(__hsub2(t2, h_1032), h_dr);
-    hi23 = __hmul2(__hsub2(t3, h_1032), h_dr);
-}
-
 static __global__ __launch_bounds__(32 * WMMA1_NWARPS, 1)
 void mul_mat_tgemm_pq4_1_f16_wmma(
         const void * __restrict__ vx,
@@ -2317,13 +2496,6 @@ void mul_mat_tgemm_pq4_1_f16_wmma(
 #define WMMA_G_TILE_K 128
 #define WMMA_G_PAD    8
 #define WMMA_G_NWARPS 4
-
-struct pq4_1_wmma_tile_desc {
-    int32_t expert_id;
-    int32_t row_offset;
-    int32_t tok_offset;
-    int32_t tok_count;
-};
 
 static __device__ __forceinline__ void mul_mat_tgemm_pq4_1_f16_wmma_64x32_body(
         const void * __restrict__ vx,
@@ -3156,7 +3328,7 @@ bool ggml_cuda_mul_mat_id_pq4_1_swiglu(
 
     const int64_t ntokens       = glu->ne[2];
     const int64_t n_expert_used = ids->ne[0];
-    if (ntokens < 1 || ntokens > 8)                                           return false;
+    if (ntokens < 1 || (ntokens > 8 && !(ntokens <= 16 && n_expert_used == 1))) return false;
     if (src1->ne[2] != ntokens || ids->ne[1] != ntokens)                      return false;
 
     const int64_t ncols = w_gate->ne[0];
@@ -3289,8 +3461,7 @@ bool ggml_cuda_mul_mat_id_pq4_1_wsum(
     return true;
 }
 
-#if defined(GGML_USE_HIP)
-// Small pinned-host ring buffer so grouped WMMA tile uploads never stall the stream.
+// Small pinned-host ring buffer so grouped MMA/WMMA tile uploads never stall the stream.
 struct pq4_1_pinned_tile_ring {
     static constexpr int N_SLOTS = 8;
     pq4_1_wmma_tile_desc * ptr[N_SLOTS] = {};
@@ -3324,7 +3495,6 @@ struct pq4_1_pinned_tile_ring {
         }
     }
 };
-#endif
 
 bool ggml_cuda_mul_mat_pq4_1_grouped(
         ggml_backend_cuda_context & ctx,
@@ -3334,12 +3504,8 @@ bool ggml_cuda_mul_mat_pq4_1_grouped(
         const int32_t * tokens_per_expert,
         const int64_t n_experts,
         const int64_t ne_sorted) {
-#if defined(GGML_USE_HIP)
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
-    if (!amd_wmma_available(cc) || getenv("GGML_PQ41_NO_WMMA") != nullptr) {
-        return false;
-    }
     if (!src0 || src0->type != GGML_TYPE_PQ4_1 || ne_sorted <= 0) {
         return false;
     }
@@ -3348,6 +3514,19 @@ bool ggml_cuda_mul_mat_pq4_1_grouped(
     if (ncols % 128 != 0) {
         return false;
     }
+#if defined(GGML_USE_HIP)
+    if (!amd_wmma_available(cc) || getenv("GGML_PQ41_NO_WMMA") != nullptr) {
+        return false;
+    }
+    const int64_t tile_m = WMMA_G_TILE_M;
+    const int64_t tile_n = WMMA_G_TILE_N;
+#else
+    if (!turing_mma_available(cc) || getenv("GGML_PQ41_NO_WMMA") != nullptr) {
+        return false;
+    }
+    const int64_t tile_m = MMA_G_TILE_M;
+    const int64_t tile_n = MMA_G_TILE_N;
+#endif
 
     cudaStream_t stream = ctx.stream();
     const int64_t f16_n = ncols * ne_sorted;
@@ -3357,12 +3536,12 @@ bool ggml_cuda_mul_mat_pq4_1_grouped(
     pq4_1_fwht_128_strided_to_f16<<<(n_fwht_blocks + 3) / 4, 128, 0, stream>>>(
         src1_sorted, f16_buf.get(), (int)ncols, (int)ne_sorted, ncols, ncols);
 
-    const int64_t n_m = (nrows + WMMA_G_TILE_M - 1) / WMMA_G_TILE_M;
+    const int64_t n_m = (nrows + tile_m - 1) / tile_m;
     size_t n_tiles = 0;
     for (int64_t e = 0; e < n_experts; ++e) {
         const int32_t cnt = tokens_per_expert[e];
         if (cnt > 0) {
-            n_tiles += (size_t)((cnt + WMMA_G_TILE_N - 1) / WMMA_G_TILE_N) * (size_t)n_m;
+            n_tiles += (size_t)((cnt + tile_n - 1) / tile_n) * (size_t)n_m;
         }
     }
     if (n_tiles == 0) {
@@ -3377,9 +3556,9 @@ bool ggml_cuda_mul_mat_pq4_1_grouped(
     for (int64_t e = 0; e < n_experts; ++e) {
         const int32_t cnt = tokens_per_expert[e];
         if (cnt <= 0) continue;
-        for (int32_t tn = 0; tn < cnt; tn += WMMA_G_TILE_N) {
-            const int32_t tc = std::min<int32_t>(WMMA_G_TILE_N, cnt - tn);
-            for (int32_t tm = 0; tm < (int32_t)nrows; tm += WMMA_G_TILE_M) {
+        for (int32_t tn = 0; tn < cnt; tn += (int32_t)tile_n) {
+            const int32_t tc = std::min<int32_t>((int32_t)tile_n, cnt - tn);
+            for (int32_t tm = 0; tm < (int32_t)nrows; tm += (int32_t)tile_m) {
                 tiles_pinned[idx++] = { (int32_t)e, tm, tok_cursor + tn, tc };
             }
         }
@@ -3392,16 +3571,21 @@ bool ggml_cuda_mul_mat_pq4_1_grouped(
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaEventRecord(ring.ev[slot], stream));
 
+#if defined(GGML_USE_HIP)
     const size_t smem_size = (WMMA_G_TILE_M * (WMMA_G_TILE_K + WMMA_G_PAD) +
                               WMMA_G_TILE_N * (WMMA_G_TILE_K + WMMA_G_PAD)) * sizeof(half);
     mul_mat_tgemm_pq4_1_f16_wmma_grouped<<<(unsigned)n_tiles, dim3(32, WMMA_G_NWARPS), smem_size, stream>>>(
         src0->data, f16_buf.get(), dst_sorted, tiles_dev.get(),
         (int)ncols, (int)nrows, (int64_t)src0->nb[2], ncols, nrows);
-    return true;
 #else
-    GGML_UNUSED_VARS(ctx, src0, src1_sorted, dst_sorted, tokens_per_expert, n_experts, ne_sorted);
-    return false;
+    const size_t smem_size = (MMA_G_TILE_M * (MMA_G_TILE_K + MMA_G_PAD) +
+                              MMA_G_TILE_N * (MMA_G_TILE_K + MMA_G_PAD)) * sizeof(half);
+    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_tgemm_pq4_1_f16_mma_grouped, smem_size);
+    mul_mat_tgemm_pq4_1_f16_mma_grouped<<<(unsigned)n_tiles, dim3(32, MMA_G_NWARPS), smem_size, stream>>>(
+        src0->data, f16_buf.get(), dst_sorted, tiles_dev.get(),
+        (int)ncols, (int)nrows, (int64_t)src0->nb[2], ncols, nrows);
 #endif
+    return true;
 }
 
 // ============================================================================

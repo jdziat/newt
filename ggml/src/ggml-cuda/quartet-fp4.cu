@@ -505,7 +505,7 @@ static __global__ void quartet_fp4_gemm_blackwell_kernel(
                     if constexpr (IS_NVFP4) {
                         mma_block_scaled_nvfp4(acc[mi][ni], A_frag[mi], B_frag, a_sc[mi], b_sc);
                     } else {
-                        mma_block_scaled(acc[mi][ni], A_frag[mi], B_frag, a_sc[mi], b_sc);
+                        mma_block_scaled_fp4<GGML_TYPE_MXFP4>(acc[mi][ni], A_frag[mi], B_frag, a_sc[mi], b_sc);
                     }
                 }
             }

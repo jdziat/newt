@@ -5473,12 +5473,14 @@ private:
                         slot.zaya_sf_n_canvas  = c_sf;
                         slot.zaya_sf_draft_len = k_sf;
                         batch_zaya_sf_nv       = slot.zaya_sf_n_verify;
+                        // Already populated batch directly; prevent handle_last_sampled_token() from re-adding.
+                        generating.pop_back();
                         return;
                     }
                 }
 
 
-                if (n_draft_max > 0) {
+                if (n_draft_eff > 0) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
@@ -6752,7 +6754,7 @@ private:
                 slot.zaya_sf_n_canvas = 0;
                 slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
                 slot.zaya_sf_pending_draft = common_speculative_zaya_sf_draft_from_canvas(
-                    spec.get(), slot.task->params.speculative, sf_nv, sf_nc, 0, id, sf_k);
+                    spec.get(), slot.task->params.speculative, sf_nv, sf_nc, 0, id, sf_k, slot.id);
             }
 
             slot.stats.n_gen += 1;
@@ -6936,7 +6938,7 @@ private:
                 slot.zaya_sf_n_canvas = 0;
                 if (slot.state == SLOT_STATE_GENERATING && slot.task) {
                     slot.zaya_sf_pending_draft = common_speculative_zaya_sf_draft_from_canvas(
-                        spec.get(), slot.task->params.speculative, sf_nv, sf_nc, (int32_t) n_accepted, slot.sampled, sf_k);
+                        spec.get(), slot.task->params.speculative, sf_nv, sf_nc, (int32_t) n_accepted, slot.sampled, sf_k, slot.id);
                     if (sf_nv > 1 && slot.zaya_bs1_ema_tps > 0.0) {
                         const int64_t dt_us = std::max<int64_t>(1, ggml_time_us() - t_zaya_step_start);
                         const double step_tps = (double) (1 + n_accepted) * 1e6 / (double) dt_us;

@@ -3610,11 +3610,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         if (nn->src[0]->ne[2] != 1 || nn->src[0]->ne[3] != 1)    continue;
                         if (nn->ne[1] != nt_q || nn->ne[2] != 1 || nn->ne[3] != 1) continue;
                         if (j_k < 0) {
-                            if (nt_q == 1 || qkv_partner_safe(i, j, n_q, nullptr, nn)) {
+                            if (qkv_partner_safe(i, j, n_q, nullptr, nn)) {
                                 j_k = j;
                             }
                         } else if (j_v < 0) {
-                            if (nt_q == 1 || qkv_partner_safe(i, j, n_q, cgraph->nodes[j_k], nn)) {
+                            if (qkv_partner_safe(i, j, n_q, cgraph->nodes[j_k], nn)) {
                                 j_v = j;
                             }
                             break;
