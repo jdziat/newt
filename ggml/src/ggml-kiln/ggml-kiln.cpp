@@ -8516,7 +8516,9 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                     const ggml_tensor * x = fl->src[3];
                     if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) return false;
                     const uint32_t d_in = static_cast<uint32_t>(x->ne[0]);
-                    if ((d_in % 32u) != 0u) return false;
+                    // FLUTE4 SE mega-kernels hold the 16-entry LUT in lanes 0..15 via ds_bpermute_b32,
+                    // so every 128-word loop tile must keep at least 16 lanes (64 words = 512 elems) active.
+                    if (d_in < 512u || (d_in % 512u) != 0u) return false;
                     blk = {};
                     blk.base = fl;
                     blk.idxs[0] = b; blk.ops[0] = GGML_OP_FLUTE_LUT_MUL_MAT_ID; blk.n_idxs = 1;

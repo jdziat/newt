@@ -1424,8 +1424,9 @@ inline void append_extra_op_kernels(std::string & s) {
 )ASM";
 
     // =========================================================================
-    // pad_2d_f32: grid = { ceil(dst_ne0/64), dst_ne1, 1 }, wg = { 64, 1, 1 }
-    //   Zero-pad F32 tensor with left padding (lp0, lp1).
+    // pad_2d_f32: grid = { ceil(dst_ne0/64), dst_ne1, ne2 ? ne2*ne3 : 1 }, wg = { 64, 1, 1 }
+    //   Zero-pad F32 tensor with left padding (lp0, lp1, lp2, lp3); out-of-range
+    //   src rows/planes store 0.0f.
     // =========================================================================
     s += R"ASM(
 .kernel pad_2d_f32

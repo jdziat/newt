@@ -485,7 +485,7 @@ inline void append_qtip_fast_kernel(std::string & s, const char * name, int R) {
             static const int kB1[8] = { 58, 59, 60, 61, 62, 63, 52, 33 };
             s += "  s_cmp_eq_u32      s46, 0\n";
             s += "  s_cbranch_scc1    " + mlbl + "_gcb_all\n";
-            // Burst 0 addresses (k=0..7) -> kB0[0..7]
+            // Burst 0 addresses (k=0..7) into kB0[0..7]
             for (int k = 0; k < 8; ++k) {
                 char step[256];
                 if (k == 0) {
@@ -4421,7 +4421,7 @@ inline void append_quant_kernels(std::string & s, bool is_gfx12 = false) {
     //     17920..18047: sh_pairs[32] (packed (tok<<8)|slot)
     //   128 threads = 32 rows x 4 lanes/row (4 u32 words = 64 weights/row):
     //     - 2 W passes (32 rows each = 64 rows), ds_bpermute_b32 w_prev across lk=1..3!
-    //     - 1 X pass (32 tokens x 64 F32 -> FP16)!
+    //     - 1 X pass (32 tokens x 64 F32 to FP16)
     //     - 8x v_wmma_f32_16x16x16_f16 per barrier + optional fused SpQR CSR epilogue!
     //   Requires R == 2, L <= 10, n_words % 4 == 0.
     //   grid = { ceil(d_out/64), 1, max_tasks32 }, wg = { 128, 1, 1 }.

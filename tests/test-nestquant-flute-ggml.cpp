@@ -333,8 +333,12 @@ static void test_flute_2d(ggml_backend_t backend, const char * bname) {
     struct cfg_t { int bits; int gs; };
     const cfg_t cfgs[] = { { 2, 128 }, { 2, 64 }, { 4, 64 }, { 6, 128 }, { 6, 64 }, { 8, 128 }, { 8, 64 } };
 
+    const bool is_kiln = (std::strncmp(bname, "KILN", 4) == 0);
     for (const auto & cfg : cfgs) {
         const int bits      = cfg.bits;
+        if (is_kiln && bits != 2 && bits != 4) {
+            continue; // KILN implements 2-bit and 4-bit FLUTE kernels only
+        }
         const int gs        = cfg.gs;
         const int k_bytes   = llama_flute_row_bytes(d_in, bits);
         const int lut_elems = (int) llama_flute_lut_elems(bits);
@@ -377,13 +381,6 @@ static void test_flute_2d(ggml_backend_t backend, const char * bname) {
 
                 ggml_context * gctx = ggml_init(p);
                 ggml_tensor * y = ggml_flute_lut_mul_mat(gctx, t_packed, t_scales, t_lut, t_x, t_l1, t_l2, bits, gs);
-                const bool is_kiln = (std::strncmp(bname, "KILN", 4) == 0);
-                if (is_kiln && !ggml_backend_supports_op(backend, y)) {
-                    ggml_free(gctx);
-                    ggml_backend_buffer_free(buf);
-                    ggml_free(ctx);
-                    continue;
-                }
                 CHECK(ggml_backend_supports_op(backend, y), "[%s] flute_2d not supported (bits=%d gs=%d rank=%d)", bname, bits, gs, rank);
 
                 ggml_cgraph * gf = ggml_new_graph(gctx);
@@ -392,8 +389,11 @@ static void test_flute_2d(ggml_backend_t backend, const char * bname) {
                 std::vector<float> got = run_graph_f32(backend, gf, y);
                 char lbl[128];
                 std::snprintf(lbl, sizeof(lbl), "[%s] flute_2d bits=%d gs=%d rank=%d n_tok=%d", bname, bits, gs, rank, n_tok);
-                const double tol = (is_kiln && bits == 4 && n_tok >= 8) ? 2e-3 : 2e-4;
-                compare_f32_vs_f64(lbl, got, ref, tol, tol);
+                // KILN 4-bit FLUTE WMMA (n_tok >= 8) converts inputs to FP16 (~2^-11 rounding).
+                const bool   use_wmma_tol = (is_kiln && bits == 4 && n_tok >= 8);
+                const double rtol         = use_wmma_tol ? 2e-3 : 2e-4;
+                const double atol         = use_wmma_tol ? 1.5e-3 : 1e-4;
+                compare_f32_vs_f64(lbl, got, ref, rtol, atol);
 
                 ggml_free(gctx);
                 ggml_backend_buffer_free(buf);
@@ -415,7 +415,11 @@ static void test_flute_id(ggml_backend_t backend, const char * bname) {
     const int n_used   = 4;
     const int gs       = 128;
 
+    const bool is_kiln = (std::strncmp(bname, "KILN", 4) == 0);
     for (int bits : { 2, 4, 6, 8 }) {
+        if (is_kiln && bits != 2 && bits != 4) {
+            continue; // KILN implements 2-bit and 4-bit FLUTE kernels only
+        }
         const size_t k_b       = (size_t) llama_flute_row_bytes(d_in, bits);
         const int    lut_elems = (int) llama_flute_lut_elems(bits);
         const size_t n_g       = (size_t) (d_in / gs);
@@ -538,12 +542,16 @@ static void test_qtip_2d(ggml_backend_t backend, const char * bname) {
         { 128, 32,  8, 3,  64 },
     };
 
+    const bool is_kiln = (std::strncmp(bname, "KILN", 4) == 0);
     for (const auto & cfg : cfgs) {
         const int d_in  = cfg.d_in;
         const int d_out = cfg.d_out;
         const int L     = cfg.L;
         const int R     = cfg.R;
         const int gs    = cfg.gs;
+        if (is_kiln && (R != 2 && R != 4)) {
+            continue; // KILN implements R=2 and R=4 QTIP kernels only
+        }
         const int row_bytes = (d_in * R + 7) / 8;
         const int n_groups  = d_in / gs;
 
@@ -588,13 +596,6 @@ static void test_qtip_2d(ggml_backend_t backend, const char * bname) {
 
             ggml_context * gctx = ggml_init(p);
             ggml_tensor * y = ggml_qtip_mul_mat(gctx, t_p, t_s, t_is, t_cb, t_x, d_in, L, R, gs);
-            const bool is_kiln = (std::strncmp(bname, "KILN", 4) == 0);
-            if (is_kiln && !ggml_backend_supports_op(backend, y)) {
-                ggml_free(gctx);
-                ggml_backend_buffer_free(buf);
-                ggml_free(ctx);
-                continue;
-            }
             CHECK(ggml_backend_supports_op(backend, y), "[%s] qtip_2d not supported (L=%d R=%d)", bname, L, R);
 
             ggml_cgraph * gf = ggml_new_graph(gctx);
@@ -603,9 +604,10 @@ static void test_qtip_2d(ggml_backend_t backend, const char * bname) {
             std::vector<float> got = run_graph_f32(backend, gf, y);
             char lbl[128];
             std::snprintf(lbl, sizeof(lbl), "[%s] qtip_2d L=%d R=%d gs=%d n_tok=%d", bname, L, R, gs, n_tok);
-            const bool   is_gpu = (std::strcmp(bname, "CPU") != 0);
-            const double atol   = (is_gpu && n_tok >= 4) ? 2e-3 : 2e-4;
-            const double rtol   = (is_gpu && n_tok >= 4) ? 1.5e-3 : 1e-4;
+            const bool   is_gpu       = (std::strcmp(bname, "CPU") != 0);
+            const bool   use_wmma_tol = (is_gpu && n_tok >= 8) || (is_kiln && R == 2 && n_tok >= 4);
+            const double atol         = use_wmma_tol ? 2e-3 : 2e-4;
+            const double rtol         = use_wmma_tol ? 1.5e-3 : 1e-4;
             compare_f32_vs_f64(lbl, got, ref, atol, rtol);
 
             ggml_free(gctx);
@@ -641,6 +643,7 @@ static void test_qtip_id(ggml_backend_t backend, const char * bname) {
         { 2048, 32, 16, 8, 10, 2, 256, true,  false },
     };
 
+    const bool is_kiln = (std::strncmp(bname, "KILN", 4) == 0);
     for (const auto & cfg : cfgs) {
         const int d_in      = cfg.d_in;
         const int d_out     = cfg.d_out;
@@ -649,6 +652,9 @@ static void test_qtip_id(ggml_backend_t backend, const char * bname) {
         const int L         = cfg.L;
         const int R         = cfg.R;
         const int gs        = cfg.gs;
+        if (is_kiln && (R != 2 && R != 4)) {
+            continue; // KILN implements R=2 and R=4 QTIP kernels only
+        }
         const int row_bytes = (d_in * R + 7) / 8;
         const int n_groups  = d_in / gs;
 
@@ -2501,14 +2507,13 @@ static void run_all_on_backend(ggml_backend_t backend, const char * bname) {
         test_nestquant_e8_id(backend, bname);
     }
     test_flute_2d(backend, bname);
-    if (!is_kiln) {
-        test_flute_id(backend, bname);
-    }
+    test_flute_id(backend, bname);
     test_qtip_2d(backend, bname);
+    test_qtip_id(backend, bname);
     if (is_kiln) {
+        std::printf("  [%s] note: tests 1-2 (NestQuant E8) and 7-16 (HC/SE/ZAYA/KDA/native-Q4K suites) are skipped on KILN\n", bname);
         return;
     }
-    test_qtip_id(backend, bname);
     test_q4x_hc_up_aliasing(backend, bname);
     test_qtip_id_se_bias(backend, bname);
     test_qtip_r4_zaya_v95(backend, bname);
