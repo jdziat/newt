@@ -6416,12 +6416,15 @@ llama_tokens common_speculative_zaya_sf_draft_from_canvas(
         int32_t n_canvas,
         int32_t n_accepted,
         llama_token id_last,
-        int32_t n_draft) {
+        int32_t n_draft,
+        llama_seq_id seq_id) {
     auto * z = find_zaya_sf_impl(spec);
     if (!z) {
         return {};
     }
-    if (!spec->impl_last.empty()) {
+    if (seq_id >= 0 && (size_t) seq_id < spec->impl_last.size()) {
+        spec->impl_last[(size_t) seq_id] = z;
+    } else if (!spec->impl_last.empty()) {
         spec->impl_last[0] = z;
     }
     llama_tokens res;

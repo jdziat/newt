@@ -121,7 +121,8 @@ llama_tokens common_speculative_zaya_sf_draft_from_canvas(
         int32_t n_canvas,
         int32_t n_accepted,
         llama_token id_last,
-        int32_t n_draft);
+        int32_t n_draft,
+        llama_seq_id seq_id = 0);
 
 // Build a constant-size [id_last, draft_0..draft_{D-1}, MASK_0..MASK_{M-1}] batch for ZAYA1.5
 // true single-forward masked verification (constant batch size keeps CUDA/HIP graphs enabled).
