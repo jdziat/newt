@@ -58,6 +58,7 @@ struct model_fit_report {
     uint32_t total_layers = 0;
     bool use_flash_attn = true;
     bool offload_ple_to_cpu = false;
+    std::vector<std::string> cpu_tensor_overrides;
     int32_t recommended_threads = 4;
 
     double vram_usage_pct = 0.0;

@@ -76,6 +76,21 @@ void append_kv_u32(std::vector<uint8_t> & buf, const std::string & k, uint32_t v
     }
 }
 
+void append_kv_u32_arr(std::vector<uint8_t> & buf, const std::string & k, const std::vector<uint32_t> & vals, bool be = false) {
+    append_str(buf, k, be);
+    if (be) {
+        append_be<uint32_t>(buf, static_cast<uint32_t>(GGUF_TYPE_ARRAY));
+        append_be<uint32_t>(buf, static_cast<uint32_t>(GGUF_TYPE_UINT32));
+        append_be<uint64_t>(buf, static_cast<uint64_t>(vals.size()));
+        for (uint32_t v : vals) append_be<uint32_t>(buf, v);
+    } else {
+        append_le<uint32_t>(buf, static_cast<uint32_t>(GGUF_TYPE_ARRAY));
+        append_le<uint32_t>(buf, static_cast<uint32_t>(GGUF_TYPE_UINT32));
+        append_le<uint64_t>(buf, static_cast<uint64_t>(vals.size()));
+        for (uint32_t v : vals) append_le<uint32_t>(buf, v);
+    }
+}
+
 struct synth_opts {
     bool big_endian = false;
     bool include_arch = true;
@@ -1039,6 +1054,135 @@ void test_muse_glimmer_and_dflash2(const fs::path & tmp) {
     CHECK(prof_df2 && prof_nmax, "launch profile spec_mode=dflash2 must emit --spec-type draft-dflash2 --spec-draft-n-max 4");
 }
 
+void test_nemochonk_hybrid_kv_and_selective_offload(const fs::path & tmp) {
+    // 1. Build a synthetic NemoChonk-style GGUF with array attention.head_count_kv,
+    //    SSM params, token_embd.weight, and a blk.3.ffn_gate_exps.weight tensor.
+    std::vector<uint8_t> buf;
+    buf.push_back('G'); buf.push_back('G'); buf.push_back('U'); buf.push_back('F');
+    append_le<uint32_t>(buf, 3);
+    append_le<uint64_t>(buf, 2);  // 2 tensors
+    append_le<uint64_t>(buf, 11); // 11 KVs
+
+    std::vector<uint32_t> kv_arr(40, 0);
+    for (size_t idx : {3u, 7u, 12u, 17u, 22u, 27u, 32u, 36u}) {
+        kv_arr[idx] = 1;
+    }
+
+    append_kv_str(buf, "general.architecture", "nemochonk");
+    append_kv_u32(buf, "general.file_type", 32);
+    append_kv_str(buf, "tokenizer.chat_template", "{{ bos_token }}");
+    append_kv_u32(buf, "nemochonk.block_count", 40);
+    append_kv_u32(buf, "nemochonk.context_length", 1048576);
+    append_kv_u32(buf, "nemochonk.embedding_length", 3072);
+    append_kv_u32(buf, "nemochonk.attention.head_count", 16);
+    append_kv_u32_arr(buf, "nemochonk.attention.head_count_kv", kv_arr);
+    append_kv_u32(buf, "nemochonk.attention.key_length", 256);
+    append_kv_u32(buf, "nemochonk.attention.value_length", 256);
+    append_kv_u32(buf, "nemochonk.ssm.state_size", 128);
+
+    // Tensor 0: token_embd.weight [16] F32 = 64 bytes @ offset 0
+    append_str(buf, "token_embd.weight");
+    append_le<uint32_t>(buf, 1);
+    append_le<int64_t>(buf, 16);
+    append_le<uint32_t>(buf, static_cast<uint32_t>(GGML_TYPE_F32));
+    append_le<uint64_t>(buf, 0);
+
+    // Tensor 1: blk.3.ffn_gate_exps.weight [32] F32 = 128 bytes @ offset 64
+    append_str(buf, "blk.3.ffn_gate_exps.weight");
+    append_le<uint32_t>(buf, 1);
+    append_le<int64_t>(buf, 32);
+    append_le<uint32_t>(buf, static_cast<uint32_t>(GGML_TYPE_F32));
+    append_le<uint64_t>(buf, 64);
+
+    while ((buf.size() % 32) != 0) buf.push_back(0);
+    buf.resize(buf.size() + 192, 0);
+
+    const fs::path p = tmp / "nemochonk-hybrid.gguf";
+    write_bytes(p, buf);
+
+    const auto info = newt::inspect_gguf(p.string(), false);
+    CHECK(info.valid(), "synthetic NemoChonk GGUF must be valid");
+    CHECK(info.head_count_kv_arr.size() == 40, "head_count_kv_arr must parse 40 entries");
+    CHECK(info.head_count_kv == 1, "max head_count_kv must be 1");
+    CHECK(info.ssm_state_size == 128, "ssm_state_size must be 128");
+    CHECK(info.token_embd_bytes == 64, "token_embd_bytes must be 64");
+    CHECK(info.moe_expert_layer_bytes.size() == 1 &&
+          info.moe_expert_layer_bytes[0].first == 3 &&
+          info.moe_expert_layer_bytes[0].second == 128,
+          "moe_expert_layer_bytes must track blk.3 expert size");
+
+    // 2. Hybrid KV cache at ctx=16384: 8 attention layers * 1 head * 512 * 2B * 16384 = 128 MiB + ~54 MiB GDN state
+    newt::hardware_info hw32;
+    hw32.total_vram = 32ULL << 30;
+    hw32.free_vram  = 31ULL << 30;
+    hw32.host_ram_total = 128ULL << 30;
+    hw32.host_ram_available = 96ULL << 30;
+    hw32.cpu_physical_cores = 16;
+
+    newt::gguf_inspection nc = info;
+    nc.file_size = 34400ULL << 20; // ~33.6 GiB
+    nc.total_shards_size = nc.file_size;
+    nc.expert_count = 512;
+    nc.expert_used_count = 10;
+    nc.token_embd_bytes = 1536ULL << 20; // 1.5 GiB
+    nc.moe_expert_layer_bytes.clear();
+    for (uint32_t l : {3u, 4u, 5u, 7u, 8u, 9u, 10u, 12u, 13u, 14u}) {
+        nc.moe_expert_layer_bytes.push_back({l, 1100ULL << 20}); // ~1.07 GiB each
+    }
+
+    const auto fit32 = newt::check_model_fit(nc, hw32, 16384, false, "/tmp/mtp.gguf", 5ULL << 30, "mtp");
+    CHECK(fit32.kv_cache_bytes > (128ULL << 20) && fit32.kv_cache_bytes < (256ULL << 20),
+          "NemoChonk 16K KV+GDN cache must be ~180 MiB, not 10 GiB (got " + newt::format_bytes(fit32.kv_cache_bytes) + ")");
+    CHECK(fit32.verdict == newt::fit_verdict::PARTIAL_OFFLOAD, "34 GiB NemoChonk on 32 GiB GPU must be PARTIAL_OFFLOAD");
+    CHECK(fit32.n_gpu_layers == 999, "selective MoE offload must keep -ngl 999");
+    bool has_tok_ot = false, has_mtp = false;
+    std::string moe_ot;
+    for (size_t i = 0; i < fit32.recommended_args.size(); ++i) {
+        if (fit32.recommended_args[i] == "--model-draft") has_mtp = true;
+        if (i + 1 < fit32.recommended_args.size() && fit32.recommended_args[i] == "-ot") {
+            if (fit32.recommended_args[i + 1] == "token_embd\\.weight=CPU") has_tok_ot = true;
+            if (fit32.recommended_args[i + 1].find("ffn_.*_exps") != std::string::npos) moe_ot = fit32.recommended_args[i + 1];
+        }
+    }
+    CHECK(has_tok_ot, "selective MoE offload must emit token_embd -ot override");
+    CHECK(moe_ot == "blk\\.(3|4|5)\\.ffn_.*_exps\\..*=CPU",
+          "selective MoE offload must emit minimal 3-layer expert prefix (got " + moe_ot + ")");
+    CHECK(!has_mtp, "partial offload must not pair a 5 GiB MTP draft at the expense of trunk layers");
+
+    // 2b. When a 384 MiB token_embd alone covers VRAM excess, classify as FITS_GPU (not PARTIAL_OFFLOAD)
+    newt::gguf_inspection emb_only = nc;
+    emb_only.file_size = 29400ULL << 20;
+    emb_only.total_shards_size = emb_only.file_size;
+    emb_only.token_embd_bytes = 384ULL << 20;
+    const auto fit_emb = newt::check_model_fit(emb_only, hw32, 16384, false);
+    CHECK(fit_emb.verdict == newt::fit_verdict::FITS_GPU,
+          "384 MiB token_embd-only offload must classify as FITS_GPU");
+
+    // 3. Standalone MTP (is_mtp_only=true, nextn_predict_layers=1): only blk.40 is active, giving 16 MiB at 16K ctx
+    newt::gguf_inspection mtp = info;
+    mtp.is_mtp_only = true;
+    mtp.n_layers = 41;
+    mtp.nextn_predict_layers = 1;
+    mtp.head_count_kv_arr.push_back(1); // blk.40 has 1 KV head
+    mtp.file_size = 4800ULL << 20;
+    mtp.total_shards_size = mtp.file_size;
+    const auto fit_mtp = newt::check_model_fit(mtp, hw32, 16384, false);
+    CHECK(fit_mtp.kv_cache_bytes == (16ULL << 20),
+          "standalone NemoChonk MTP 16K KV cache must be exactly 16 MiB (got " + newt::format_bytes(fit_mtp.kv_cache_bytes) + ")");
+
+    // 4. On a 64 GiB GPU, NemoChonk QTIP2 fits fully in VRAM and auto-pairs MTP
+    newt::hardware_info hw64 = hw32;
+    hw64.total_vram = 64ULL << 30;
+    hw64.free_vram  = 62ULL << 30;
+    const auto fit64 = newt::check_model_fit(nc, hw64, 16384, false, "/tmp/mtp.gguf", 5ULL << 30, "mtp");
+    bool has_mtp64 = false;
+    for (const auto & a : fit64.recommended_args) {
+        if (a == "--model-draft") has_mtp64 = true;
+    }
+    CHECK(fit64.verdict == newt::fit_verdict::FITS_GPU && has_mtp64,
+          "NemoChonk QTIP2 on 64 GiB GPU must fit fully in VRAM and auto-pair MTP");
+}
+
 } // namespace
 
 int main() {
@@ -1058,6 +1202,7 @@ int main() {
     test_headless_tui_all_views_and_sizes();
     test_build_chat_args();
     test_muse_glimmer_and_dflash2(tmp);
+    test_nemochonk_hybrid_kv_and_selective_offload(tmp);
 
     fs::remove_all(tmp, ec);
 

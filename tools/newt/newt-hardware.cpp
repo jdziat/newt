@@ -149,11 +149,43 @@ uint64_t estimate_kv_cache_bytes(const gguf_inspection & info, uint32_t ctx) {
     }
     if (info.n_layers > 0 && info.embedding_length > 0) {
         const uint64_t n_head = info.head_count > 0 ? info.head_count : std::max<uint32_t>(1, info.embedding_length / 128);
-        const uint64_t n_kv = info.head_count_kv > 0 ? info.head_count_kv : n_head;
         const uint64_t head_dim_k = info.key_length > 0 ? info.key_length : (info.embedding_length / std::max<uint64_t>(1, n_head));
         const uint64_t head_dim_v = info.value_length > 0 ? info.value_length : head_dim_k;
-        // FP16 KV cache (2 bytes per element) for K and V across all layers.
-        const uint64_t per_tok = static_cast<uint64_t>(info.n_layers) * n_kv * (head_dim_k + head_dim_v) * 2ULL;
+
+        if (!info.head_count_kv_arr.empty()) {
+            size_t start_l = 0;
+            const size_t end_l = info.head_count_kv_arr.size();
+            if (info.is_mtp_only && info.nextn_predict_layers > 0 && info.nextn_predict_layers <= end_l) {
+                start_l = end_l - info.nextn_predict_layers;
+            }
+            uint64_t total_kv_heads = 0;
+            uint64_t n_recr_layers = 0;
+            for (size_t i = start_l; i < end_l; ++i) {
+                if (info.head_count_kv_arr[i] > 0) {
+                    total_kv_heads += info.head_count_kv_arr[i];
+                } else {
+                    ++n_recr_layers;
+                }
+            }
+            const uint64_t attn_kv = total_kv_heads * (head_dim_k + head_dim_v) * 2ULL * static_cast<uint64_t>(ctx);
+            uint64_t recr_state = 0;
+            if (n_recr_layers > 0) {
+                const uint64_t d_state = info.ssm_state_size > 0 ? info.ssm_state_size : 128ULL;
+                const uint64_t d_inner = std::max<uint64_t>(info.ssm_inner_size, info.embedding_length);
+                const uint64_t d_conv  = info.ssm_conv_kernel > 0 ? info.ssm_conv_kernel : 4ULL;
+                const uint64_t per_recr = (d_state * d_inner + d_conv * d_inner * 3ULL) * 4ULL;
+                recr_state = n_recr_layers * per_recr;
+            }
+            return attn_kv + recr_state;
+        }
+
+        uint64_t active_layers = info.n_layers;
+        if (info.is_mtp_only && info.nextn_predict_layers > 0 && info.nextn_predict_layers < info.n_layers) {
+            active_layers = info.nextn_predict_layers;
+        }
+        const uint64_t n_kv = info.head_count_kv > 0 ? info.head_count_kv : n_head;
+        // FP16 KV cache (2 bytes per element) for K and V across active layers.
+        const uint64_t per_tok = active_layers * n_kv * (head_dim_k + head_dim_v) * 2ULL;
         return per_tok * static_cast<uint64_t>(ctx);
     }
     // Heuristic fallback when metadata is incomplete: ~10% of weights at 4K ctx.
@@ -444,6 +476,48 @@ model_fit_report check_model_fit(
     const uint64_t mmproj_extra_vram = mmproj_bytes;
     const bool has_ple = info.ple_weight_bytes > 0 && info.ple_weight_bytes < r.total_required_bytes;
     const uint64_t required_without_ple = has_ple ? (r.total_required_bytes - info.ple_weight_bytes) : r.total_required_bytes;
+    const uint64_t tok_embd_offload_min = 256ULL * 1024ULL * 1024ULL;
+    const bool has_large_tok_embd = info.token_embd_bytes >= tok_embd_offload_min &&
+                                    info.token_embd_bytes < r.total_required_bytes;
+    const uint64_t required_without_tok_embd = has_large_tok_embd
+        ? (r.total_required_bytes - info.token_embd_bytes)
+        : r.total_required_bytes;
+
+    // For single-file MoE models that slightly exceed VRAM, offloading token_embd.weight +
+    // a small set of MoE expert tables keeps all attention/recurrent layers on GPU and avoids
+    // costly early-layer CPU graph splits.
+    std::vector<uint32_t> offloaded_moe_layers;
+    uint64_t selective_offload_ram = 0;
+    bool selective_offload_tok_embd = false;
+    if (hw.has_gpu() && !hw.unified_memory &&
+        r.total_required_bytes > vram_budget &&
+        r.total_required_bytes <= combined_budget &&
+        !r.used_llama_fit &&
+        info.split_count <= 1 &&
+        info.expert_count > 0 &&
+        !info.moe_expert_layer_bytes.empty() &&
+        vram_budget > r.overhead_bytes + r.kv_cache_bytes) {
+        const uint64_t excess = r.total_required_bytes - vram_budget;
+        uint64_t saved = 0;
+        if (has_large_tok_embd) {
+            saved += info.token_embd_bytes;
+            selective_offload_tok_embd = true;
+        }
+        const size_t max_offload_layers = std::max<size_t>(1, info.moe_expert_layer_bytes.size() / 2);
+        for (const auto & entry : info.moe_expert_layer_bytes) {
+            if (saved >= excess || offloaded_moe_layers.size() >= max_offload_layers) {
+                break;
+            }
+            saved += entry.second;
+            offloaded_moe_layers.push_back(entry.first);
+        }
+        if (!offloaded_moe_layers.empty() && saved >= excess && saved <= ram_budget) {
+            selective_offload_ram = saved;
+        } else {
+            offloaded_moe_layers.clear();
+            selective_offload_tok_embd = false;
+        }
+    }
 
     if (hw.has_gpu() && r.total_required_bytes <= vram_budget) {
         r.verdict = fit_verdict::FITS_GPU;
@@ -465,6 +539,45 @@ model_fit_report check_model_fit(
         r.headline = "Fits on GPU with PLE table in RAM (" + format_bytes(required_without_ple)
                      + " VRAM + " + format_bytes(info.ple_weight_bytes) + " RAM)";
         r.advice = "All compute layers stay on GPU; per_layer_token_embd.weight is offloaded to CPU RAM.";
+    } else if (hw.has_gpu() && !hw.unified_memory && has_large_tok_embd && !r.used_llama_fit &&
+               required_without_tok_embd <= vram_budget && info.token_embd_bytes <= ram_budget) {
+        r.verdict = fit_verdict::FITS_GPU;
+        r.cpu_tensor_overrides.push_back("token_embd\\.weight=CPU");
+        r.n_gpu_layers = 999;
+        r.use_flash_attn = true;
+        r.headline = "Fits on GPU with embedding table in RAM (" + format_bytes(required_without_tok_embd)
+                     + " VRAM + " + format_bytes(info.token_embd_bytes) + " RAM)";
+        r.advice = "All compute layers stay on GPU; token_embd.weight is offloaded to CPU RAM.";
+    } else if (selective_offload_ram > 0) {
+        r.verdict = fit_verdict::PARTIAL_OFFLOAD;
+        r.n_gpu_layers = 999;
+        r.use_flash_attn = true;
+        if (selective_offload_tok_embd) {
+            r.cpu_tensor_overrides.push_back("token_embd\\.weight=CPU");
+        }
+        if (!offloaded_moe_layers.empty()) {
+            std::ostringstream pat;
+            pat << "blk\\.";
+            if (offloaded_moe_layers.size() == 1) {
+                pat << offloaded_moe_layers[0];
+            } else {
+                pat << "(";
+                for (size_t i = 0; i < offloaded_moe_layers.size(); ++i) {
+                    if (i > 0) pat << "|";
+                    pat << offloaded_moe_layers[i];
+                }
+                pat << ")";
+            }
+            pat << "\\.ffn_.*_exps\\..*=CPU";
+            r.cpu_tensor_overrides.push_back(pat.str());
+        }
+        const uint64_t gpu_bytes = r.total_required_bytes - selective_offload_ram;
+        std::ostringstream oss;
+        oss << "GPU compute + selective CPU expert offload (" << format_bytes(gpu_bytes)
+            << " VRAM + " << format_bytes(selective_offload_ram) << " RAM, "
+            << offloaded_moe_layers.size() << "/" << info.moe_expert_layer_bytes.size() << " MoE layers in RAM)";
+        r.headline = oss.str();
+        r.advice = "All attention/recurrent layers stay on GPU; only embedding and minimal MoE expert tables run on CPU.";
     } else if (hw.has_gpu() && !hw.unified_memory && r.total_required_bytes <= combined_budget && vram_budget > r.overhead_bytes + r.kv_cache_bytes) {
         r.verdict = fit_verdict::PARTIAL_OFFLOAD;
         const uint64_t vram_for_weights = vram_budget - (r.overhead_bytes + std::min(r.kv_cache_bytes, vram_budget / 3));
@@ -520,6 +633,10 @@ model_fit_report check_model_fit(
         r.recommended_args.push_back("-ot");
         r.recommended_args.push_back("per_layer_token_embd.weight=CPU");
     }
+    for (const auto & ov : r.cpu_tensor_overrides) {
+        r.recommended_args.push_back("-ot");
+        r.recommended_args.push_back(ov);
+    }
     if (r.verdict == fit_verdict::CPU_ONLY || r.verdict == fit_verdict::PARTIAL_OFFLOAD) {
         r.recommended_args.push_back("-t");
         r.recommended_args.push_back(std::to_string(r.recommended_threads));
@@ -540,7 +657,13 @@ model_fit_report check_model_fit(
         r.recommended_args.push_back("--spec-draft-p-min");
         r.recommended_args.push_back("0");
     } else if (!mtp_draft_path.empty() && r.verdict == fit_verdict::FITS_GPU) {
-        const uint64_t gpu_used = (r.offload_ple_to_cpu ? required_without_ple : r.total_required_bytes) + mmproj_extra_vram;
+        uint64_t gpu_used = r.total_required_bytes;
+        if (r.offload_ple_to_cpu) {
+            gpu_used = required_without_ple;
+        } else if (!r.cpu_tensor_overrides.empty() && has_large_tok_embd) {
+            gpu_used = required_without_tok_embd;
+        }
+        gpu_used += mmproj_extra_vram;
         bool draft_fits = (gpu_used + mtp_extra_vram <= vram_budget);
         if (!draft_fits && !r.offload_ple_to_cpu && has_ple &&
             (required_without_ple + mmproj_extra_vram + mtp_extra_vram <= vram_budget) && info.ple_weight_bytes <= ram_budget) {
