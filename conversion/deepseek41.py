@@ -193,7 +193,15 @@ class DeepseekV41Model(DeepseekV4Model):
 
         for name in [n for n in self.model_tensors if n.endswith(".scale") and not self._ENGRAM_EMBED_RE.match(n)]:
             weight_name = name.removesuffix(".scale") + ".weight"
-            if weight_name not in self.model_tensors or self.model_tensors[weight_name]().dtype not in self._float8_dtypes():
+            if weight_name not in self.model_tensors:
+                continue
+            w_dtype = self.model_tensors[weight_name]().dtype
+            if w_dtype in (torch.bfloat16, torch.float16, torch.float32):
+                # Upgraded/merged BF16/F16/F32 weight overriding an FP8 shard: drop orphan .scale tensor
+                self.model_tensors.pop(name, None)
+                continue
+            if w_dtype not in self._float8_dtypes():
+                # Packed MXFP4 (int8/uint8) expert weights keep their .scale for _write_mxfp4_experts
                 continue
             w, s = self.model_tensors[weight_name], self.model_tensors.pop(name)
             out_f, in_f = w().shape
@@ -260,7 +268,13 @@ class DeepseekV41Model(DeepseekV4Model):
                 self._write_mxfp4_experts(bid, "w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP)
                 self._write_mxfp4_experts(bid, "w3", gguf.MODEL_TENSOR.FFN_UP_EXP)
             if self.hparams.get("engram_layer_ids"):
-                self._write_engram_tables(list(self.hparams["engram_layer_ids"]))
+                if self.no_ple:
+                    for bid in self.hparams["engram_layer_ids"]:
+                        self.model_tensors.pop(f"layers.{bid}.engram.embed.weight", None)
+                        self.model_tensors.pop(f"layers.{bid}.engram.embed.scale", None)
+                    self._has_ple = True
+                else:
+                    self._write_engram_tables(list(self.hparams["engram_layer_ids"]))
             self._dsv4_mxfp4_generated = True
         return ()
 

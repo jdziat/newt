@@ -1141,7 +1141,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
     };
-    static thread_local mmid_pinned_ids_ring ids_ring;
+    static thread_local mmid_pinned_ids_ring ids_rings[GGML_CUDA_MAX_DEVICES];
+    auto & ids_ring = ids_rings[ctx.device];
     int ids_slot = 0;
     int32_t * ids_pinned = ids_ring.acquire((size_t)(2 * ne_get_rows), ids_slot);
     memcpy(ids_pinned, ids_to_sorted_host.data(), (size_t)(2 * ne_get_rows) * sizeof(int32_t));

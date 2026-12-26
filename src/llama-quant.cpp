@@ -3897,12 +3897,21 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 }
             } else {
                 const float * imatrix = nullptr;
+                int64_t imatrix_groups = 1;
                 if (values_data) {
                     auto it = values_data->find(tm.remapped_imatrix_name);
                     if (it == values_data->end()) {
                         LLAMA_LOG_INFO("\n====== %s: did not find imatrix data for %s\n", __func__, tensor->name);
                     } else {
-                        if (it->second.size() == (size_t)tensor->ne[0]*tensor->ne[2]*tensor->ne[3]) {
+                        const size_t expected_sz = (size_t) tensor->ne[0] * tensor->ne[2] * tensor->ne[3];
+                        if (it->second.size() == expected_sz) {
+                            imatrix = it->second.data();
+                        } else if (strstr(tensor->name, ".attn_output_a.weight") != nullptr &&
+                                   tensor->ne[2] == 1 && tensor->ne[3] == 1 && expected_sz > 0 &&
+                                   it->second.size() % expected_sz == 0 &&
+                                   tensor->ne[1] % (int64_t) (it->second.size() / expected_sz) == 0) {
+                            // CSA2 attn_output_a is stored as 2D [ne0, ne1] but reshaped into 3D groups at runtime
+                            imatrix_groups = (int64_t) (it->second.size() / expected_sz);
                             imatrix = it->second.data();
                         } else {
                             LLAMA_LOG_INFO("\n====== %s: imatrix size %d is different from tensor size %d for %s\n", __func__,
@@ -3935,7 +3944,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 fflush(stdout);
 
                 const int64_t n_per_row = tensor->ne[0];
-                const int64_t nrows_per_expert = tensor->ne[1];
+                const int64_t nrows_per_expert = tensor->ne[1] / imatrix_groups;
                 const int64_t nrows_total = ggml_nrows(tensor);
 
                 const size_t row_size_src = ggml_row_size(tensor->type, n_per_row);
