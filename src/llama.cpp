@@ -357,7 +357,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             throw std::runtime_error("expert parallelism and tensor parallelism cannot be combined (see docs/expert-parallel-training.md)");
         }
         if (params.tp) {
-            model->tp_setup(*(const tp_model_config *) params.tp, tp_ctx);
+            model->tp_setup(*(const tp_model_config *) params.tp, tp_ctx, &ml);
             ml.tp = &tp_ctx;
         }
         if (params.ep && ((const ep_model_config *) params.ep)->n_ranks > 1) {

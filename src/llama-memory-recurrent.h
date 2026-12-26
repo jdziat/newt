@@ -105,6 +105,10 @@ public:
         uint32_t rs_pend = 0;
         uint32_t rs_rep  = 0;
 
+        // rs_replay speculative tree: non-contiguous accepted node indices to replay on next step
+        std::vector<int32_t> rs_tree_path;
+        std::vector<int32_t> rs_tree_rep;
+
         std::set<llama_seq_id> seq_id;
 
         bool has_seq_id(const llama_seq_id & id) const {
@@ -156,6 +160,11 @@ public:
     // first n - 1 tokens into each participating cell's snapshot slab. seq_rm(seq, p0, -1) that cuts into
     // that ubatch restores the cell's src to its own slab row so the next graph gathers from there with
     // zero copy and zero re-decode.
+    void set_spec_tree(const int32_t * parents, int32_t n_nodes) override;
+    bool commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) override;
+
+    std::vector<int32_t> spec_tree_parents;
+
     uint32_t get_n_spec()       const { return n_spec; }
     uint32_t get_n_spec_slots() const { return n_spec_slots; }
     uint32_t get_n_spec_total() const { return n_spec_slots * n_spec; }
@@ -412,6 +421,10 @@ public:
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+
+    const int32_t *              get_spec_tree_parents() const;
+    int32_t                      get_spec_tree_n() const;
+    const std::vector<int32_t> & get_rs_tree_rep(int i) const;
 
 private:
     const llama_memory_status status;

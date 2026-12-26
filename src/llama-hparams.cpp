@@ -279,8 +279,10 @@ uint32_t llama_hparams::n_embd_r() const {
     }
 
     if (ssm_householder_count) {
-        const uint32_t q = ssm_n_group * ssm_d_state;
-        return (ssm_d_conv - 1) * (q + ssm_householder_count * (q + ssm_d_inner));
+        const uint32_t h = tp_q4x_gdn_k_heads();
+        const uint32_t v_inner = ssm_n_group ? h * (ssm_d_inner / ssm_n_group) : ssm_d_inner;
+        const uint32_t q = h * ssm_d_state;
+        return (ssm_d_conv - 1) * (q + ssm_householder_count * (q + v_inner));
     }
 
     // TODO: maybe support other convolution strides than 1
@@ -321,7 +323,7 @@ uint32_t llama_hparams::n_embd_s() const {
     }
 
     if (ssm_householder_count) {
-        return ssm_d_state * ssm_d_state * ssm_n_group;
+        return ssm_d_state * ssm_d_state * tp_q4x_gdn_k_heads();
     }
 
     // corresponds to Mamba's ssm_states size (qwen4exp under TP: this rank's value heads)

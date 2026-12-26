@@ -126,6 +126,10 @@ public:
     // In-place sum over all ranks. All ranks must pass the same n. On success every
     // rank holds the identical half-rounded sum.
     bool allreduce_sum_f16(float * data, size_t n);
+    // Symmetric pre-converted F16 all-reduce (wire_f32 == false only): reads `n` IEEE binary16 values from `in`
+    // and writes the identical F16-rounded sum directly into `out` (which may be write-combined GPU staging memory).
+    // In mesh mode, all ranks (including rank 0) send F16 symmetrically over full-duplex links and reduce in 1 SIMD pass.
+    bool allreduce_sum_f16_raw(const uint16_t * in, uint16_t * out, size_t n);
     // Same, for the large prefill reductions (the caller decides from the token count, so every rank makes the same choice):
     // with tp_config::wire_q8 the leaves send the 8-bit payload and the hub returns the F16 sum (every rank adopts the
     // F16-rounded sum); without it this is allreduce_sum_f16.

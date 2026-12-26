@@ -60,7 +60,7 @@ static constexpr int TP_MAX_LAYERS = 512;
 // Reductions over more tokens than this are prefill ones: they may use the 8-bit wire (--tp-wire q8) and, in the graph builders,
 // the split-ubatch overlap. Decode and the MTP verify (<= 8 tokens) keep the base wire. The choice comes from the token count
 // alone, so every rank makes it identically.
-static constexpr int64_t TP_DECODE_MAX_TOKENS = 8;
+static constexpr int64_t TP_DECODE_MAX_TOKENS = 16;
 
 struct tp_graph_state;
 class tp_async_reducer;
@@ -226,6 +226,9 @@ ggml_tensor * tp_embed_broadcast(ggml_context * ctx, ggml_tensor * embd, int64_t
 // (= rank order); workers' result has the same shape and is zero. The slice widths per rank are the ones the loader used
 // for output.weight (tp_plan_shard), so they cannot disagree.
 ggml_tensor * tp_allgather_logits(ggml_context * ctx, ggml_tensor * partial, int64_t n_vocab, tp_graph_state * st);
+// Fast distributed top-K logits gather: each rank computes GPU top-K (ids [K, n_out] I32, vals [K, n_out] F32)
+// over its local vocab slice, sends only 8*K*n_out bytes to rank 0, and rank 0 scatters exact global top-K logits.
+ggml_tensor * tp_allgather_topk_logits(ggml_context * ctx, ggml_tensor * top_ids, ggml_tensor * top_vals, int64_t n_vocab, tp_graph_state * st);
 
 // ---- training (tensor-parallel backward) --------------------------------------------------------------------------------------------
 //

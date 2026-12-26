@@ -458,6 +458,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(state, "state_predelta", il);
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    if (n_seqs == 1 && mctx_cur->get_spec_tree_n() > 0 && mctx_cur->get_spec_tree_n() == n_seq_tokens) {
+        ggml_set_tree_parents(conv_output_proper, mctx_cur->get_spec_tree_parents(), mctx_cur->get_spec_tree_n());
+        inp->tree_conv_nodes.push_back({ conv_output_proper, 1 });
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);

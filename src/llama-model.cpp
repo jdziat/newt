@@ -1897,9 +1897,9 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     }
 }
 
-void llama_model::tp_setup(const tp_model_config & cfg, tp_shard_context & tpc) {
-    if (arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP) {
-        throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4 and qwen4exp only (got ") + llm_arch_name(arch) + ")");
+void llama_model::tp_setup(const tp_model_config & cfg, tp_shard_context & tpc, const llama_model_loader * ml) {
+    if (arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_NEMOCHONK) {
+        throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, qwen4exp and nemochonk only (got ") + llm_arch_name(arch) + ")");
     }
     if (cfg.n_ranks < 1 || cfg.rank < 0 || cfg.rank >= cfg.n_ranks) {
         throw std::runtime_error("tp: bad rank " + std::to_string(cfg.rank) + " of " + std::to_string(cfg.n_ranks));
@@ -1941,12 +1941,46 @@ void llama_model::tp_setup(const tp_model_config & cfg, tp_shard_context & tpc) 
         if (const char * e = getenv("LLAMA_TP_TEST_Q4X_SHIFT")) {
             g.test_shift_gdn = atoi(e);
         }
+        if (const char * e = getenv("LLAMA_TP_REPLICATE_ATTN")) {
+            g.replicate_attn = (e[0] == '1');
+        }
         tpc.has_q4x = true;
         if (cfg.n_ranks > 1) {
-            hparams.tp_n_head_local     = (uint32_t) (tp_q4x_heads_per_group(g, cfg.n_ranks, shares)[cfg.rank] * g.n_head_kv);
-            hparams.tp_q4x_gdn_k_local  = (uint32_t) tp_q4x_gdn_k_counts(g, cfg.n_ranks, shares)[cfg.rank];
+            if (g.replicate_attn) {
+                hparams.tp_n_head_local    = hparams.n_head();
+                hparams.tp_q4x_gdn_k_local = hparams.ssm_n_group;
+            } else {
+                hparams.tp_n_head_local     = (uint32_t) (tp_q4x_heads_per_group(g, cfg.n_ranks, shares)[cfg.rank] * g.n_head_kv);
+                hparams.tp_q4x_gdn_k_local  = (uint32_t) tp_q4x_gdn_k_counts(g, cfg.n_ranks, shares)[cfg.rank];
+            }
             hparams.tp_n_ff_exp_local   = (uint32_t) tp_q4x_ff_counts(hparams.n_ff_exp(), cfg.n_ranks, shares)[cfg.rank];
             hparams.tp_n_ff_shexp_local = (uint32_t) tp_q4x_ff_counts(hparams.n_ff_shexp, cfg.n_ranks, shares)[cfg.rank];
+        }
+    } else if (arch == LLM_ARCH_NEMOCHONK) {
+        tp_q4x_geom & g = tpc.q4x;
+        g.n_head                = (int) hparams.n_head();
+        g.n_head_kv             = 1;
+        g.head_dim              = (int) hparams.n_embd_head_k();
+        g.gdn_k_heads           = (int) hparams.ssm_n_group;
+        g.gdn_v_per_k           = hparams.ssm_n_group ? (int) (hparams.ssm_d_inner / hparams.ssm_n_group) : 0;
+        g.gdn_head_dim          = (int) hparams.ssm_d_state;
+        g.ssm_householder_count = (int) hparams.ssm_householder_count;
+        if (ml != nullptr && cfg.n_ranks > 1) {
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                const std::string fn = "blk." + std::to_string(il) + ".ffn_down_exps.weight";
+                if (const ggml_tensor * fm = ml->get_tensor_meta(fn.c_str())) {
+                    if (ggml_blck_size(fm->type) >= 128) {
+                        g.shexp_q256 = true;
+                    }
+                    break;
+                }
+            }
+        }
+        tpc.has_q4x       = true;
+        tpc.n_main_layers = (int) hparams.n_layer();
+        if (cfg.n_ranks > 1) {
+            hparams.tp_n_head_local    = (uint32_t) tp_split_counts(g.n_head, cfg.n_ranks, shares, 1)[cfg.rank];
+            hparams.tp_q4x_gdn_k_local = (uint32_t) tp_split_counts(g.gdn_k_heads, cfg.n_ranks, shares, 1)[cfg.rank];
         }
     } else {
         hparams.tp_n_head_local = cfg.n_ranks > 1 ? (uint32_t) tp_head_counts(tpc.n_head, cfg.n_ranks, shares)[cfg.rank] : 0;
@@ -3399,8 +3433,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // Tensor parallelism: shards are read through the read path, so the file is never mapped
     if (ml.tp_active()) {
-        if (!ml.tp->ep && arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP) {
-            throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4 and qwen4exp only (got ") + llm_arch_name(arch) + ")");
+        if (!ml.tp->ep && arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_NEMOCHONK) {
+            throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, qwen4exp and nemochonk only (got ") + llm_arch_name(arch) + ")");
         }
         ml.use_mmap = false;
         if (ml.tp->n_head <= 0) {

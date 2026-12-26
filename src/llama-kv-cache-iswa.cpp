@@ -264,6 +264,18 @@ void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
     kv_swa ->state_read(io, seq_id, flags);
 }
 
+void llama_kv_cache_iswa::set_spec_tree(const int32_t * parents, int32_t n_nodes) {
+    if (kv_base) { kv_base->set_spec_tree(parents, n_nodes); }
+    if (kv_swa)  { kv_swa ->set_spec_tree(parents, n_nodes); }
+}
+
+bool llama_kv_cache_iswa::commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) {
+    bool ok = true;
+    if (kv_base) { ok &= kv_base->commit_spec_tree(seq_id, path_nodes, n_path, pos_start); }
+    if (kv_swa)  { ok &= kv_swa ->commit_spec_tree(seq_id, path_nodes, n_path, pos_start); }
+    return ok;
+}
+
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {
     return kv_base.get();
 }

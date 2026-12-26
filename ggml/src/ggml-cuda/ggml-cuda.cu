@@ -2749,15 +2749,12 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             continue;
         }
 
-        // Large multi-token QTIP MoE batches (prefill) have varying shapes where graph capture
-        // overhead outweighs replay benefit; small decode/verify batches (<= 8 tokens) stay
-        // graph-captured so speculative verify steps avoid per-kernel CPU launch overhead.
-        if (node->op == GGML_OP_QTIP_MUL_MAT_ID && node->ne[2] > 8) {
-            use_cuda_graph = false;
-            break;
-        }
-
-        if (node->op == GGML_OP_FLUTE_LUT_MUL_MAT_ID && node->ne[2] > 24) {
+        // Batched QTIP / FLUTE prefill and verify use cuBLASLt FP16 Tensor-Core GEMM
+        // (guarded on !ctx.in_graph_capture); skip graph capture so prefill/verify hits Tensor Cores.
+        if ((node->op == GGML_OP_QTIP_MUL_MAT && node->ne[1] >= 8) ||
+            (node->op == GGML_OP_QTIP_MUL_MAT_ID && node->ne[2] > 8) ||
+            (node->op == GGML_OP_FLUTE_LUT_MUL_MAT && node->ne[1] >= 4) ||
+            (node->op == GGML_OP_FLUTE_LUT_MUL_MAT_ID && node->ne[2] >= 8)) {
             use_cuda_graph = false;
             break;
         }

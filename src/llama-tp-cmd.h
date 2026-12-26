@@ -85,6 +85,9 @@ enum tp_cmd_op : uint32_t {
     // job ends. The command carries no payload (the job travels in tp_train_run's own broadcasts); the reply is the run's tp_train_status, which every rank must agree on.
     // The command layer is locked for the whole run: no decode, no heartbeat, no other command interleaves with it.
     TP_CMD_TRAIN = 12,
+    TP_CMD_SET_SPEC_TREE = 13,
+    TP_CMD_COMMIT_SPEC_TREE = 14,
+    TP_CMD_DECODE_BATCH = 15, // piggybacks deferred spec-tree / rollback ops onto DECODE in one TCP RTT
 };
 const char * tp_cmd_name(uint32_t op);
 
@@ -184,6 +187,15 @@ struct tp_cmd_layer {
     uint32_t             gather_at_cmd = 0;
     bool                 gather_valid  = false;
 
+    // Deferred speculative ops already executed locally on rank 0, piggybacked onto the next DECODE
+    // as TP_CMD_DECODE_BATCH (or flushed individually before any non-decode command). Guarded by mu.
+    struct tp_deferred_op {
+        uint32_t             op = 0;
+        int32_t              expected_result = 0;
+        std::vector<uint8_t> payload;
+    };
+    std::vector<tp_deferred_op> deferred;
+
 private:
     std::thread       hb_thread;
     std::atomic<bool> hb_stop{false};
@@ -219,6 +231,8 @@ bool    tp_hub_memory_seq_rm(tp_cmd_layer * layer, llama_memory_t mem, int32_t s
 // llama_memory_seq_cp_prefix under the layer: true when every rank copied (a refusal is the same verdict on every rank: false, nothing changed)
 bool    tp_hub_memory_seq_cp_prefix(tp_cmd_layer * layer, llama_memory_t mem, int32_t src, int32_t dst, int32_t p);
 bool    tp_hub_memory_seq_rm_attn_only(tp_cmd_layer * layer, llama_memory_t mem, int32_t seq, int32_t p0, int32_t p1);
+void    tp_hub_set_spec_tree(tp_cmd_layer * layer, llama_context * ctx, const int32_t * parents, int32_t n_nodes);
+bool    tp_hub_commit_spec_tree(tp_cmd_layer * layer, llama_context * ctx, int32_t seq, const int32_t * path_nodes, int32_t n_path, int32_t pos_start);
 // llama_memory_seq_rm_multi under the layer: the verdict bit mask (0 when the group failed)
 uint32_t tp_hub_memory_seq_rm_multi(tp_cmd_layer * layer, llama_memory_t mem, const int32_t * seq, const int32_t * p0, const int32_t * p1, uint32_t n);
 // Checkpoint collectives (rank 0, layer enabled, flags must be exactly LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY; the caller checked).

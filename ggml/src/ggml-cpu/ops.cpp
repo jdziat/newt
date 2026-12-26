@@ -9704,6 +9704,87 @@ static void ggml_compute_forward_top_k_mask_inplace(
     }
 }
 
+void ggml_compute_forward_moe_spec_mask(
+    const ggml_compute_params * params,
+    ggml_tensor * dst) {
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+
+    const int64_t E = src0->ne[0];
+    const int64_t T = src0->ne[1];
+    const int32_t budget      = ggml_get_op_params_i32(dst, 0);
+    const int32_t n_protected = ggml_get_op_params_i32(dst, 1);
+    const int32_t k_used      = ggml_get_op_params_i32(dst, 2);
+
+    if (E <= 0 || T <= 0) {
+        return;
+    }
+
+    if (budget <= 0 || budget >= E || T <= 1) {
+        for (int64_t t = 0; t < T; ++t) {
+            const float * srow = (const float *)((const char *) src0->data + t * src0->nb[1]);
+            float       * drow = (float       *)((char       *) dst->data  + t * dst->nb[1]);
+            memcpy(drow, srow, (size_t) E * sizeof(float));
+        }
+        return;
+    }
+
+    std::vector<uint8_t> prot((size_t) E, 0);
+    std::vector<int32_t> idx((size_t) E);
+
+    const int64_t P = std::min<int64_t>(std::max<int32_t>(0, n_protected), T);
+    const int64_t K = std::min<int64_t>(std::max<int32_t>(0, k_used), E);
+
+    for (int64_t t = 0; t < P; ++t) {
+        const float * srow = (const float *)((const char *) src0->data + t * src0->nb[1]);
+        for (int64_t e = 0; e < E; ++e) idx[(size_t) e] = (int32_t) e;
+        std::sort(idx.begin(), idx.end(), [&](int32_t a, int32_t b) {
+            if (srow[a] != srow[b]) return srow[a] > srow[b];
+            return a < b;
+        });
+        for (int64_t k = 0; k < K; ++k) {
+            prot[(size_t) idx[(size_t) k]] = 1;
+        }
+    }
+
+    std::vector<float> score((size_t) E, 0.0f);
+    for (int64_t e = 0; e < E; ++e) {
+        float acc = 0.0f;
+        for (int64_t t = 0; t < T; ++t) {
+            const float * srow = (const float *)((const char *) src0->data + t * src0->nb[1]);
+            acc += srow[e];
+        }
+        if (prot[(size_t) e]) {
+            acc += 1.0e6f;
+        }
+        score[(size_t) e] = acc;
+        idx[(size_t) e]   = (int32_t) e;
+    }
+
+    std::sort(idx.begin(), idx.end(), [&](int32_t a, int32_t b) {
+        if (score[(size_t) a] != score[(size_t) b]) return score[(size_t) a] > score[(size_t) b];
+        return a < b;
+    });
+
+    std::vector<uint8_t> keep((size_t) E, 0);
+    for (int32_t r = 0; r < budget; ++r) {
+        keep[(size_t) idx[(size_t) r]] = 1;
+    }
+
+    for (int64_t t = 0; t < T; ++t) {
+        const float * srow = (const float *)((const char *) src0->data + t * src0->nb[1]);
+        float       * drow = (float       *)((char       *) dst->data  + t * dst->nb[1]);
+        for (int64_t e = 0; e < E; ++e) {
+            drow[e] = keep[(size_t) e] ? srow[e] : -INFINITY;
+        }
+    }
+}
+
 // ggml_compute_forward_sparse_attn
 
 // Helper to read a single KV element of a row as float, handling F16/F32/Q4_0.
@@ -11137,10 +11218,11 @@ static void ggml_compute_forward_ssm_conv_t(
 
     GGML_ASSERT( dst->ne[0] == nr);
     GGML_ASSERT( dst->type == src0->type);
-    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
     GGML_ASSERT(src0->nb[0] == sizeof(T));
-    GGML_ASSERT(src1->nb[0] == sizeof(float));
+    GGML_ASSERT(src1->nb[0] == (src1->type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float)));
     GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(T));
+    const bool w_f16 = (src1->type == GGML_TYPE_F16);
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -11150,26 +11232,67 @@ static void ggml_compute_forward_ssm_conv_t(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
+    const int32_t tree_meta = ggml_get_op_params_i32(dst, 0);
+    const int n_tree = tree_meta & 0xff;
+    const int dil    = ((tree_meta >> 8) & 0xff) > 0 ? ((tree_meta >> 8) & 0xff) : 1;
+    const int8_t * tree_parents = (n_tree > 0 && n_tree == n_t) ? (((const int8_t *) dst->op_params) + 4) : nullptr;
+    int tree_taps[32][16];
+    if (tree_parents) {
+        GGML_ASSERT(n_tree <= 32 && nc <= 16);
+        const int n_hist = (nc - 1) * dil;
+        for (int u = 0; u < n_tree; ++u) {
+            int cur = u;
+            int hist_step = 0;
+            for (int tap = nc - 1; tap >= 0; --tap) {
+                if (cur >= 0) {
+                    tree_taps[u][tap] = n_hist + cur;
+                } else {
+                    const int hidx = n_hist - 1 - hist_step;
+                    tree_taps[u][tap] = hidx >= 0 ? hidx : 0;
+                }
+                if (tap > 0) {
+                    for (int h = 0; h < dil; ++h) {
+                        if (cur >= 0) {
+                            cur = (int) tree_parents[cur];
+                        } else {
+                            hist_step++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for (int i3 = 0; i3 < n_s; ++i3) {
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
-            // sliding window
-            const T * s = (const T *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
-            const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
+            const float * cf32 = w_f16 ? nullptr : (const float *) ((const char *) src1->data + ir0*(src1->nb[1]));
+            const ggml_fp16_t * cf16 = w_f16 ? (const ggml_fp16_t *) ((const char *) src1->data + ir0*(src1->nb[1])) : nullptr;
             T * x = (T *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
 
-            // TODO: transpose the output for smaller strides for big batches?
-            // d_inner
-            for (int i1 = 0; i1 < ir; ++i1) {
-                // rowwise dot product
-                // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
-                float sumf = 0.0f;
-
-                // d_conv
-                for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += type_conversion_table<T>::to_f32(s[i0 + i1*ncs]) * c[i0 + i1*nc];
+            if (tree_parents) {
+                const T * s_base = (const T *) ((const char *) src0->data + ir0*(src0->nb[1]) + i3*(src0->nb[2]));
+                for (int i1 = 0; i1 < ir; ++i1) {
+                    float sumf = 0.0f;
+                    for (int i0 = 0; i0 < nc; ++i0) {
+                        const float cw = w_f16 ? GGML_FP16_TO_FP32(cf16[i0 + i1*nc]) : cf32[i0 + i1*nc];
+                        sumf += type_conversion_table<T>::to_f32(s_base[tree_taps[i2][i0] + i1*ncs]) * cw;
+                    }
+                    x[i1] = type_conversion_table<T>::from_f32(sumf);
                 }
-                x[i1] = type_conversion_table<T>::from_f32(sumf);
+            } else {
+                // sliding window
+                const T * s = (const T *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
+
+                for (int i1 = 0; i1 < ir; ++i1) {
+                    float sumf = 0.0f;
+
+                    for (int i0 = 0; i0 < nc; ++i0) {
+                        const float cw = w_f16 ? GGML_FP16_TO_FP32(cf16[i0 + i1*nc]) : cf32[i0 + i1*nc];
+                        sumf += type_conversion_table<T>::to_f32(s[i0 + i1*ncs]) * cw;
+                    }
+                    x[i1] = type_conversion_table<T>::from_f32(sumf);
+                }
             }
         }
     }
@@ -12681,6 +12804,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_tensor * src_n_rep = dst->src[9];
     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
+    const int32_t tree_meta   = ggml_get_op_params_i32(dst, 3);
+    const int32_t n_tree      = tree_meta & 0xff;
+    const int32_t n_rep_idx   = (tree_meta >> 8) & 0xff;
+    const int8_t  * tree_parents = (n_tree > 0 && n_tree == n_tokens) ? (((const int8_t  *) dst->op_params) + 16) : nullptr;
+    const uint8_t * rep_indices  = (n_rep_idx > 0)                    ? (((const uint8_t *) dst->op_params) + 48) : nullptr;
 
     // q, k and v rows that are not F32 are converted to F32 rows in the work buffer
     constexpr bool convert_qkv = !std::is_same_v<T, float>;
@@ -12743,10 +12871,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
 
             for (int64_t t = 0; t < n_r; t++) {
-                const float * k_d    = (const float *) (pk  + t*src_pk->nb[2]);
-                const float * v_d    = (const float *) (pv  + t*src_pv->nb[2]);
-                const float * g_d    = (const float *) (pgb + t*src_pgb->nb[2]);
-                const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
+                const int64_t pt = (rep_indices && t < n_rep_idx) ? (int64_t) rep_indices[t] : t;
+                GGML_ASSERT(pt >= 0 && pt < n_pend);
+                const float * k_d    = (const float *) (pk  + pt*src_pk->nb[2]);
+                const float * v_d    = (const float *) (pv  + pt*src_pv->nb[2]);
+                const float * g_d    = (const float *) (pgb + pt*src_pgb->nb[2]);
+                const float beta_val = *(const float *) (pgb + (n_pend + pt)*src_pgb->nb[2]);
 
                 if (kda) {
                     for (int64_t i = 0; i < S_v; ++i) {
@@ -12778,6 +12908,72 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         // attn output pointer for first token of this (head, seq)
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+
+        if (tree_parents) {
+            std::vector<float> node_states((size_t) n_tokens * (size_t) (S_v * S_v));
+            for (int64_t t = 0; t < n_tokens; t++) {
+                const int par = (int) tree_parents[t];
+                float * s_cur = node_states.data() + (size_t) t * (size_t) (S_v * S_v);
+                const float * s_src = (par < 0) ? s_out : (node_states.data() + (size_t) par * (size_t) (S_v * S_v));
+                memcpy(s_cur, s_src, S_v * S_v * sizeof(float));
+
+                const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
+                const T * k_t = (const T *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
+                const T * v_t = (const T *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+
+                const float * q_d;
+                const float * k_d;
+                const float * v_d;
+                if constexpr (convert_qkv) {
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        qkv_rows[i]           = type_conversion_table<T>::to_f32(q_t[i]);
+                        qkv_rows[S_v + i]     = type_conversion_table<T>::to_f32(k_t[i]);
+                        qkv_rows[2 * S_v + i] = type_conversion_table<T>::to_f32(v_t[i]);
+                    }
+                    q_d = qkv_rows;
+                    k_d = qkv_rows + S_v;
+                    v_d = qkv_rows + 2 * S_v;
+                } else {
+                    q_d = q_t;
+                    k_d = k_t;
+                    v_d = v_t;
+                }
+
+                const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+                const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+
+                if (kda) {
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        delta[i] = expf(g_d[i]);
+                    }
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        ggml_vec_mul_f32(S_v, &s_cur[j * S_v], &s_cur[j * S_v], delta);
+                    }
+                } else {
+                    ggml_vec_scale_f32(S_v * S_v, s_cur, expf(g_d[0]));
+                }
+
+                for (int64_t j = 0; j < S_v; ++j) {
+                    float sum = 0.0f;
+                    ggml_vec_dot_f32(S_v, &sum, 0, &s_cur[j * S_v], 0, k_d, 0, 1);
+                    delta[j] = (v_d[j] - sum) * beta_val;
+                }
+
+                for (int64_t j = 0; j < S_v; ++j) {
+                    ggml_vec_mad_f32(S_v, &s_cur[j * S_v], k_d, delta[j]);
+                }
+
+                for (int64_t j = 0; j < S_v; ++j) {
+                    float sum = 0.0f;
+                    ggml_vec_dot_f32(S_v, &sum, 0, &s_cur[j * S_v], 0, q_d, 0, 1);
+                    attn_data[j] = sum * scale;
+                }
+
+                attn_data += S_v * H;
+            }
+            // preserve committed root state S_0 in s_out
+            continue;
+        }
 
         for (int64_t t = 0; t < n_tokens; t++) {
             const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);

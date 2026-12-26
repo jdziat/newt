@@ -80,6 +80,9 @@ public:
     bool supports_checkpoint_rollback() const override { return true; }
     bool supports_multi_slot_spec()     const override { return mem_recr && mem_recr->supports_multi_slot_spec(); }
 
+    void    set_spec_tree(const int32_t * parents, int32_t n_nodes) override;
+    bool    commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) override;
+
     //
     // llama_memory_hybrid_iswa specific API
     //

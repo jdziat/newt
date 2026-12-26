@@ -195,6 +195,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_MTP,            // MTP (multi-token prediction) using model's built-in MTP layers
+    COMMON_SPECULATIVE_TYPE_SUFFIX,         // calibrated longest-suffix tree drafter (standalone or hybrid with neural draft)
     COMMON_SPECULATIVE_TYPE_MEDUSA,         // Medusa-style heads (classic/hydra/eagle_lite)
     COMMON_SPECULATIVE_TYPE_DFLASH,         // DFlash block diffusion speculative decoding
     COMMON_SPECULATIVE_TYPE_DEAGLE,         // DEagle hybrid (EAGLE3 features + DFlash block decoder)
@@ -381,6 +382,9 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    int32_t tree_nodes = 0;    // DDTree speculative tree node budget including root (0 = disabled, 2..32 = enabled)
+    float   tree_temp  = 1.0f; // calibration temperature on DFlash2 lattice logits for EVICT scoring
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
@@ -437,6 +441,14 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_suffix {
+    int32_t n_max     = 31;    // maximum suffix draft tokens per step
+    int32_t n_min     = 1;     // minimum suffix draft tokens to emit (standalone)
+    int32_t min_match = 2;     // minimum verified suffix match length
+    float   margin    = 1.25f; // rate multiplier suffix must beat neural drafter by to skip neural pass
+    bool    extend    = true;  // allow suffix tail extension on neural drafts when they hit a repeated span
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -452,6 +464,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+    common_params_speculative_suffix      suffix;
 
     // EAGLE3 model paths (multiple for cascade multi-head)
     std::vector<std::string> eagle3_model_paths;
@@ -479,16 +492,23 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
-        });
-
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t n_rs = 0u;
+        for (const auto t : types) {
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, draft.n_max));
+                if (draft.tree_nodes > 1) {
+                    n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(draft.tree_nodes - 1, 0, 31));
+                }
+            } else if (t == COMMON_SPECULATIVE_TYPE_SUFFIX) {
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(suffix.n_max, 0, 64));
+            }
+        }
+        return n_rs;
     }
 };
 

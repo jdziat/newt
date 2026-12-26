@@ -236,8 +236,11 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].rs_max = 0;
         cells[i].rs_pend = 0;
         cells[i].rs_rep = 0;
+        cells[i].rs_tree_path.clear();
+        cells[i].rs_tree_rep.clear();
     }
 
+    spec_tree_parents.clear();
     head = 0;
     used = 0;
     std::fill(spec_by_cell.begin(), spec_by_cell.end(), spec_info{});
@@ -256,6 +259,35 @@ void llama_memory_recurrent::clear(bool data) {
     }
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
+}
+
+void llama_memory_recurrent::set_spec_tree(const int32_t * parents, int32_t n_nodes) {
+    if (parents == nullptr || n_nodes <= 0) {
+        spec_tree_parents.clear();
+        return;
+    }
+    GGML_ASSERT(n_nodes <= 32);
+    spec_tree_parents.assign(parents, parents + n_nodes);
+}
+
+bool llama_memory_recurrent::commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) {
+    spec_tree_parents.clear();
+    if (!rs_replay || path_nodes == nullptr || n_path <= 0 || n_path > 16 || seq_id < 0 || (uint32_t) seq_id >= size) {
+        return false;
+    }
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id < 0) {
+        return false;
+    }
+    auto & cell = cells[tail_id];
+    if (cell.seq_id.size() > 1 || cell.rs_pend == 0) {
+        return false;
+    }
+    cell.pos     = pos_start + n_path - 1;
+    cell.rs_pend = (uint32_t) n_path;
+    cell.rs_max  = 0;
+    cell.rs_tree_path.assign(path_nodes, path_nodes + n_path);
+    return true;
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -332,6 +364,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                         // the next ubatch replays only the kept pending tokens
                         cell.rs_pend -= rollback;
                         cell.rs_max = 0;
+                        cell.rs_tree_path.clear();
                     } else {
                         set_rs_idx(seq_id, (uint32_t) rollback);
                     }
@@ -848,7 +881,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             }
             prev_pos_by_s[s] = cell.pos;
         }
-        if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_eff) {
+        const bool is_spec_tree = (!spec_tree_parents.empty() && n_seqs == 1 && n_eff == spec_tree_parents.size());
+        if (!is_spec_tree && ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_eff) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
@@ -860,6 +894,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            cell.rs_tree_rep = (cell.src >= 0) ? cell.rs_tree_path : std::vector<int32_t>{};
+            cell.rs_tree_path.clear();
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
@@ -1759,6 +1795,19 @@ bool llama_memory_recurrent_context::get_rs_snapshots() const {
 
 uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
+}
+
+const int32_t * llama_memory_recurrent_context::get_spec_tree_parents() const {
+    return (is_full || mem->spec_tree_parents.empty()) ? nullptr : mem->spec_tree_parents.data();
+}
+
+int32_t llama_memory_recurrent_context::get_spec_tree_n() const {
+    return is_full ? 0 : (int32_t) mem->spec_tree_parents.size();
+}
+
+const std::vector<int32_t> & llama_memory_recurrent_context::get_rs_tree_rep(int i) const {
+    static const std::vector<int32_t> empty;
+    return is_full ? empty : mem->cells[i + mem->head].rs_tree_rep;
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {

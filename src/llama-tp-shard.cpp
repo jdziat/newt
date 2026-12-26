@@ -358,14 +358,180 @@ static bool q4x_replicated(const std::string & base) {
             return true;
         }
     }
-    return base.rfind("hc_", 0) == 0 || base.rfind("indexer.", 0) == 0 || base.rfind("ple_", 0) == 0;
+    return base.rfind("hc_", 0) == 0 || base.rfind("indexer.", 0) == 0 ||
+           base.rfind("ple_", 0) == 0 || base.rfind("nextn.", 0) == 0;
+}
+
+static bool nemochonk_replicated(const std::string & base) {
+    static const char * const exact[] = {
+        "output_norm.weight", "hc_head_read.weight",
+        "attn_norm.weight", "ffn_norm.weight", "ffn_pre_exp_norm.weight", "ffn_routed_norm.weight",
+        "ffn_gate_inp.weight", "exp_probs_b.bias", "ffn_latent_down.weight", "ffn_latent_up.weight",
+    };
+    for (const char * e : exact) {
+        if (base == e) {
+            return true;
+        }
+    }
+    return base.rfind("hc_", 0) == 0 || base.rfind("indexer.", 0) == 0 || base.rfind("nextn.", 0) == 0;
+}
+
+static tp_shard nemochonk_plan(const std::string & name, const std::string & base, const tp_tensor_shape & full, int rank,
+                               const std::vector<double> & shares, ggml_type type, const tp_q4x_geom & g) {
+    const int n = (int) shares.size();
+    tp_shard  s;
+    if (base == "token_embd.weight") {
+        const char * rep_emb = std::getenv("LLAMA_TP_REPLICATE_EMBD");
+        if (rep_emb && rep_emb[0] == '1') {
+            return s;
+        }
+        s.absent = rank != 0;
+        return s;
+    }
+    if (nemochonk_replicated(base)) {
+        return s;
+    }
+    auto make = [&](tp_split kind, int dim, int64_t unit, const std::vector<std::pair<int64_t, int64_t>> & unit_runs) {
+        s.kind     = kind;
+        s.dim      = dim;
+        s.full_dim = full.ne[dim];
+        s.count    = 0;
+        for (const auto & ur : unit_runs) {
+            s.segs.push_back({ ur.first * unit, ur.second * unit });
+            s.count += ur.second * unit;
+        }
+        s.begin = s.segs.front().first;
+        if (s.segs.size() == 1) {
+            s.segs.clear();
+        }
+        for (const auto & sg : (s.segs.empty() ? std::vector<std::pair<int64_t, int64_t>>{ { s.begin, s.count } } : s.segs)) {
+            if (sg.first < 0 || sg.second <= 0 || sg.first + sg.second > full.ne[dim]) {
+                throw std::runtime_error(fmt_err(name, rank, "run [" + std::to_string(sg.first) + ", +" + std::to_string(sg.second) + ") is outside dim " +
+                                                  std::to_string(dim) + " of size " + std::to_string(full.ne[dim])));
+            }
+            tp_check_alignment(name, rank, dim, sg.first, sg.second, type);
+        }
+        return s;
+    };
+
+    const int64_t h = g.gdn_k_heads;
+    const int64_t d = g.gdn_head_dim;
+    const int64_t v = g.gdn_v_per_k;
+    const int64_t r = g.ssm_householder_count;
+
+    const std::vector<int64_t> gc = tp_split_counts(h, n, shares, 1);
+    int64_t ga = 0;
+    for (int i = 0; i < rank; ++i) { ga += gc[i]; }
+    const std::vector<int64_t> hc = tp_split_counts(g.n_head, n, shares, 1);
+    int64_t ha = 0;
+    for (int i = 0; i < rank; ++i) { ha += hc[i]; }
+
+    if (base == "attn_q.weight") {
+        if (full.ne[1] == h * d) {
+            return make(tp_split::HEADS, 1, d, { { ga, gc[rank] } });
+        }
+        return make(tp_split::HEADS, 1, g.head_dim, { { ha, hc[rank] } });
+    }
+    if (base == "attn_k.weight") {
+        if (full.ne[1] == h * d * r) {
+            std::vector<std::pair<int64_t, int64_t>> runs;
+            for (int64_t st = 0; st < r; ++st) { runs.push_back({ st * h + ga, gc[rank] }); }
+            return make(tp_split::HEADS, 1, d, runs);
+        }
+        return s; // MQA kv_head == 1: replicated
+    }
+    if (base == "attn_v.weight") {
+        if (full.ne[1] == h * v * r) {
+            std::vector<std::pair<int64_t, int64_t>> runs;
+            for (int64_t st = 0; st < r; ++st) { runs.push_back({ st * h + ga, gc[rank] }); }
+            return make(tp_split::HEADS, 1, v, runs);
+        }
+        return s; // MQA kv_head == 1: replicated
+    }
+    if (base == "attn_output.weight") {
+        if (full.ne[0] == h * v) {
+            return make(tp_split::HEADS, 0, v, { { ga, gc[rank] } });
+        }
+        return make(tp_split::HEADS, 0, g.head_dim, { { ha, hc[rank] } });
+    }
+    if (base == "attn_gate.weight") {
+        return make(tp_split::HEADS, 1, v, { { ga, gc[rank] } });
+    }
+    if (base == "ssm_conv1d.weight") {
+        std::vector<std::pair<int64_t, int64_t>> runs;
+        runs.push_back({ ga * d, gc[rank] * d });
+        for (int64_t st = 0; st < r; ++st) {
+            runs.push_back({ (h + st * h + ga) * d, gc[rank] * d });
+        }
+        const int64_t v0 = h * d * (1 + r);
+        for (int64_t st = 0; st < r; ++st) {
+            runs.push_back({ v0 + (st * h + ga) * v, gc[rank] * v });
+        }
+        return make(tp_split::HEADS, 1, 1, runs);
+    }
+    if (base == "ssm_alpha.weight") {
+        return make(tp_split::HEADS, 1, 1, { { ga, gc[rank] } });
+    }
+    if (base == "ssm_beta.weight") {
+        std::vector<std::pair<int64_t, int64_t>> runs;
+        for (int64_t st = 0; st < r; ++st) { runs.push_back({ st * h + ga, gc[rank] }); }
+        return make(tp_split::HEADS, 1, 1, runs);
+    }
+    if (base == "ssm_a.weight" || base == "ssm_a" || base == "ssm_dt.bias") {
+        return make(tp_split::HEADS, 0, 1, { { ga, gc[rank] } });
+    }
+    if (base == "ssm_norm.weight") {
+        return make(tp_split::HEADS, 0, v, { { ga, gc[rank] } });
+    }
+
+    const bool ff_col = base == "ffn_up.weight" || base == "ffn_up_exps.weight" || base == "ffn_up_shexp.weight";
+    const bool ff_row = base == "ffn_down.weight" || base == "ffn_down_exps.weight" || base == "ffn_down_shexp.weight";
+    if (ff_col || ff_row) {
+        const int     dim   = ff_col ? 1 : 0;
+        const int64_t total = full.ne[dim];
+        const int64_t gran  = (!g.shexp_q256 && total % 128 == 0) ? 128 : tp_ff_granule(total);
+        const std::vector<int64_t> c = tp_split_counts(total, n, tp_ff_shares(shares), gran);
+        int64_t b = 0;
+        for (int i = 0; i < rank; ++i) { b += c[i]; }
+        if (c[rank] == 0) {
+            throw std::runtime_error(fmt_err(name, rank, "shares give this rank an empty slice of dim " + std::to_string(dim)));
+        }
+        const bool exps = base.find("_exps") != std::string::npos;
+        return make(exps ? tp_split::EXPERT_FF : (ff_col ? tp_split::COL : tp_split::ROW), dim, 1, { { b, c[rank] } });
+    }
+
+    if (base == "output.weight") {
+        const char * rep_out = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
+        if (rep_out && rep_out[0] == '1') {
+            s.absent = rank != 0;
+            return s;
+        }
+        const int64_t        V  = full.ne[1];
+        const int64_t        gr = V % 32 == 0 ? 32 : 1;
+        std::vector<int64_t> c  = tp_split_counts(V, n, shares, gr);
+        int64_t              b  = 0;
+        for (int i = 0; i < rank; ++i) { b += c[i]; }
+        if (c[rank] == 0) {
+            throw std::runtime_error(fmt_err(name, rank, "shares give this rank an empty vocab slice"));
+        }
+        return make(tp_split::VOCAB, 1, 1, { { b, c[rank] } });
+    }
+
+    throw std::runtime_error(fmt_err(name, rank, "no nemochonk shard rule for '" + base + "'"));
 }
 
 static tp_shard q4x_plan(const std::string & name, const std::string & base, const tp_tensor_shape & full, int rank,
                          const std::vector<double> & shares, ggml_type type, const tp_q4x_geom & g) {
+    if (g.ssm_householder_count > 0) {
+        return nemochonk_plan(name, base, full, rank, shares, type, g);
+    }
     const int n = (int) shares.size();
     tp_shard  s;
     if (base == "token_embd.weight" || base == "per_layer_token_embd.weight") {
+        const char * rep_emb = std::getenv("LLAMA_TP_REPLICATE_EMBD");
+        if (rep_emb && rep_emb[0] == '1') {
+            return s; // replicated on every rank: avoids CPU tp_embed_broadcast splits + layer-0 TCP RTT
+        }
         s.absent = rank != 0;   // rank 0 looks both up and broadcasts the result
         return s;
     }
@@ -404,6 +570,9 @@ static tp_shard q4x_plan(const std::string & name, const std::string & base, con
 
     const bool attn_q = base == "attn_q.weight", attn_o = base == "attn_output.weight";
     if (attn_q || attn_o) {
+        if (g.replicate_attn) {
+            return s;
+        }
         const std::vector<int64_t> c  = tp_q4x_heads_per_group(g, n, shares);
         const int64_t              G  = g.n_head / g.n_head_kv;
         int64_t                    off = 0;
@@ -419,10 +588,15 @@ static tp_shard q4x_plan(const std::string & name, const std::string & base, con
         return make(tp_split::HEADS, dim, unit, runs);
     }
 
-    const bool qkv = base == "attn_qkv.weight" || base == "ssm_conv1d.weight";
-    const bool v_d1 = base == "attn_gate.weight" || base == "ssm_beta.weight" || base == "ssm_alpha.weight";
-    const bool v_d0 = base == "ssm_a" || base == "ssm_dt.bias" || base == "ssm_out.weight";
-    if (qkv || v_d1 || v_d0) {
+    const bool qkv      = base == "attn_qkv.weight" || base == "ssm_conv1d.weight";
+    const bool qkv_gate = base == "attn_qkv_gate.weight";
+    const bool ba_cat   = base == "ssm_beta_alpha.weight";
+    const bool v_d1     = base == "attn_gate.weight" || base == "ssm_beta.weight" || base == "ssm_alpha.weight";
+    const bool v_d0     = base == "ssm_a" || base == "ssm_dt.bias" || base == "ssm_out.weight";
+    if (qkv || qkv_gate || ba_cat || v_d1 || v_d0) {
+        if (g.replicate_attn) {
+            return s;
+        }
         const std::vector<int64_t> c = tp_q4x_gdn_k_counts(g, n, shares);
         const int64_t              K = g.gdn_k_heads;
         int64_t                    a = 0;
@@ -433,11 +607,11 @@ static tp_shard q4x_plan(const std::string & name, const std::string & base, con
         // ranges overlap and leave head 0 out (a wrapping shift would only permute the heads, which is still a correct split)
         a = std::min<int64_t>(a + g.test_shift_gdn, K - c[rank]);
         // per-head unit: GD channels for the projections, 1 for the per-head scalars
-        const bool    scalar = base == "ssm_beta.weight" || base == "ssm_alpha.weight" || base == "ssm_a" || base == "ssm_dt.bias";
+        const bool    scalar = ba_cat || base == "ssm_beta.weight" || base == "ssm_alpha.weight" || base == "ssm_a" || base == "ssm_dt.bias";
         const int64_t unit   = scalar ? 1 : g.gdn_head_dim;
         std::vector<std::pair<int64_t, int64_t>> runs;
         int64_t v0 = 0;
-        if (qkv) {
+        if (qkv || qkv_gate) {
             runs.push_back({ a, c[rank] });          // q
             runs.push_back({ K + a, c[rank] });      // k
             v0 = 2 * K;
@@ -445,8 +619,16 @@ static tp_shard q4x_plan(const std::string & name, const std::string & base, con
         for (int64_t rep = 0; rep < g.gdn_v_per_k; ++rep) {
             runs.push_back({ v0 + rep * K + a, c[rank] });
         }
-        const int dim = (qkv || v_d1) ? 1 : 0;
-        expect(dim, unit * (v0 + K * g.gdn_v_per_k));
+        int64_t total_heads = v0 + K * g.gdn_v_per_k;
+        if (qkv_gate || ba_cat) {
+            const int64_t second_base = total_heads;
+            for (int64_t rep = 0; rep < g.gdn_v_per_k; ++rep) {
+                runs.push_back({ second_base + rep * K + a, c[rank] });
+            }
+            total_heads += K * g.gdn_v_per_k;
+        }
+        const int dim = (qkv || qkv_gate || ba_cat || v_d1) ? 1 : 0;
+        expect(dim, unit * total_heads);
         return make(tp_split::HEADS, dim, unit, runs);
     }
 
@@ -467,6 +649,11 @@ static tp_shard q4x_plan(const std::string & name, const std::string & base, con
     }
 
     if (base == "output.weight") {
+        const char * rep_out = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
+        if (rep_out && rep_out[0] == '1') {
+            s.absent = rank != 0; // rank 0 holds full lm_head (shares with DFlash2); workers skip output.weight & lm_head
+            return s;
+        }
         const int64_t        V  = full.ne[1];
         const int64_t        gr = V % 32 == 0 ? 32 : 1;
         std::vector<int64_t> c  = tp_split_counts(V, n, shares, gr);

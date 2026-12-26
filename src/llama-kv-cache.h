@@ -153,6 +153,11 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    void set_spec_tree(const int32_t * parents, int32_t n_nodes) override;
+    bool commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) override;
+    const int32_t * get_spec_tree_parents() const { return spec_tree_parents.empty() ? nullptr : spec_tree_parents.data(); }
+    int32_t         get_spec_tree_n()       const { return (int32_t) spec_tree_parents.size(); }
+
     //
     // llama_kv_cache specific API
     //
@@ -392,6 +397,12 @@ private:
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
 
+    // single-sequence speculative tree verification state
+    std::vector<int32_t>  spec_tree_parents;
+    std::vector<uint32_t> spec_tree_cells;
+    llama_seq_id          spec_tree_seq_id = -1;
+    uint32_t              spec_tree_strm   = 0;
+
     std::vector<kv_layer> layers;
 
     // model layer id -> KV cache layer id
@@ -536,6 +547,9 @@ public:
                            const llama_ubatch * ubatch, uint32_t n_stream, uint32_t ratio, uint32_t n_blocks) const;
     void get_q4x_prev_tokens(const llama_ubatch * ubatch, int32_t n_prev, std::vector<int32_t> & out) const;
     void set_input_inkling_rel(ggml_tensor * rel_idx, ggml_tensor * rel_valid, const llama_ubatch * ubatch, uint32_t rel_extent) const;
+
+    const int32_t * get_spec_tree_parents() const;
+    int32_t         get_spec_tree_n()       const;
 
 private:
     llama_memory_status status;

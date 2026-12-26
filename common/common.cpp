@@ -1444,9 +1444,13 @@ int tp_apply_common_guards(common_params & params) {
             params.speculative.draft.n_max = std::clamp(params.speculative.draft.n_max, 1, 7);
             n += tp_off(true, "--draft-max outside 1..7");
         }
+    } else if (has_spec(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
+               has_spec(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) ||
+               has_spec(COMMON_SPECULATIVE_TYPE_SUFFIX)) {
+        // DFlash / DFlash2 / DDTree / Suffix run on rank 0 while target verify & tree commit run across all TP ranks
     } else if (has_any_spec) {
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
-        n += tp_off(true, "speculative decoding other than --spec-type mtp / dspark (the draft runs on rank 0 only)");
+        n += tp_off(true, "speculative decoding other than --spec-type mtp / dspark / dflash / suffix (the draft runs on rank 0 only)");
     }
     n += tp_off(params.warmup, "the warmup run (warmup routes through every expert, a different graph on rank 0 only)");
     params.warmup = false;
@@ -1614,7 +1618,17 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
-    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
+    const int64_t dec_start_id = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str());
+    if (dec_start_id >= 0) {
+        const enum gguf_type vtype = gguf_get_kv_type(gguf_ctx.get(), dec_start_id);
+        if (vtype == GGUF_TYPE_UINT32) {
+            info.is_enc_dec = gguf_get_val_u32(gguf_ctx.get(), dec_start_id) != UINT32_MAX;
+        } else if (vtype == GGUF_TYPE_INT32) {
+            info.is_enc_dec = gguf_get_val_i32(gguf_ctx.get(), dec_start_id) >= 0;
+        } else {
+            info.is_enc_dec = true;
+        }
+    }
 
     return info;
 }
@@ -2764,7 +2778,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 #endif
     } else if (has_any_spec) {
         const int max_rb = (has_spec(COMMON_SPECULATIVE_TYPE_ZAYA_DIFF) ||
-                            has_spec(COMMON_SPECULATIVE_TYPE_AUTO)) ? 32 : 8;
+                            has_spec(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
+                            has_spec(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) ||
+                            has_spec(COMMON_SPECULATIVE_TYPE_AUTO) ||
+                            !params.speculative.dflash_model_path.empty()) ? 32 : 8;
         cparams.n_spec_rollback = (uint32_t) std::clamp(params.speculative.draft.n_max, 0, max_rb);
     }
 
