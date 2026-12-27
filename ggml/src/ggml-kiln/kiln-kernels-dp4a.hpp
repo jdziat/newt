@@ -8606,7 +8606,7 @@ static inline void append_mul_mat_w32_iq4_xs_dp4a(std::string & s, const char * 
     if (splitk4) {
         append_dp4a_splitk4_ptr_offset(s, 272, 768);
     }
-    append_iq4_lds_init(s, pfx);
+    append_iq4_lds_init(s, pfx, splitk4);
     s += "  v_lshrrev_b32_e32 v5,  4,  v0           ; hw = lane >> 4 (0 or 1)\n"
          "  v_and_b32_e32     v6,  15, v0           ; l16 = lane & 15 (0..15)\n"
          "  v_lshrrev_b32_e32 v8,  1,  v6           ; ib = l16 >> 1 (0..7)\n"

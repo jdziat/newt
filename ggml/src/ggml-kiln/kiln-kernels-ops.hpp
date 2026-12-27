@@ -3939,7 +3939,7 @@ inline void append_extra_op_kernels(std::string & s) {
 .kernel mul_mat_tiny_k_f32
   .workgroup_id x y z
   .vgprs 20
-  .sgprs 32
+  .sgprs 36
   .kernarg_size 64
   .max_workgroup_size 64
   .arg by_value 0 64
@@ -3952,7 +3952,7 @@ inline void append_extra_op_kernels(std::string & s) {
 
   v_lshl_add_u32 v1, s2, 6, v0            ; m = wg_x * 64 + tid
   v_cmp_gt_u32_e32 vcc_lo, s19, v1
-  s_and_saveexec_b32 s28, vcc_lo
+  s_and_saveexec_b32 s24, vcc_lo
   s_cbranch_execz .Lmtk_done
 
   ; Advance by wg_z (s4) if non-zero
@@ -3982,47 +3982,45 @@ inline void append_extra_op_kernels(std::string & s) {
   v_add_co_u32      v4, vcc_lo, s12, v6
   v_add_co_ci_u32_e32 v5, vcc_lo, s13, v7, vcc_lo
 
-  ; Load up to 4 x elements into v[8:11]
-  v_mov_b32_e32 v8,  0
-  v_mov_b32_e32 v9,  0
-  v_mov_b32_e32 v10, 0
-  v_mov_b32_e32 v11, 0
-  global_load_b32 v8, v[2:3], off
-  s_cmp_gt_u32 s14, 1
-  s_cbranch_scc0 .Lmtk_xwait
-  global_load_b32 v9, v[2:3], off offset:4
-  s_cmp_gt_u32 s14, 2
-  s_cbranch_scc0 .Lmtk_xwait
-  global_load_b32 v10, v[2:3], off offset:8
-  s_cmp_gt_u32 s14, 3
-  s_cbranch_scc0 .Lmtk_xwait
-  global_load_b32 v11, v[2:3], off offset:12
-.Lmtk_xwait:
-  s_waitcnt vmcnt(0)
-
-  ; Loop n = 0..N-1 (scalar N <= 4)
-  s_mov_b32 s24, 0
+  ; General K (1..64) x N (1..16) loop with 4-wide ILP loads
+  s_lshl_b32 s27, s14, 2                  ; K_bytes = K * 4
+  s_mov_b32  s24, 0                       ; n = 0
 .Lmtk_nlp:
   s_cmp_lt_u32 s24, s15
   s_cbranch_scc0 .Lmtk_done
-  s_load_b32 s26, s[8:9], 0x0
-  s_waitcnt lgkmcnt(0)
-  v_mul_f32_e32 v12, s26, v8
-  s_cmp_gt_u32 s14, 1
+  v_mov_b32_e32 v12, 0
+  v_mov_b32_e32 v6,  v2
+  v_mov_b32_e32 v7,  v3
+  s_mov_b32     s25, 0
+.Lmtk_k4:
+  s_add_u32    s26, s25, 16
+  s_cmp_le_u32 s26, s27
+  s_cbranch_scc0 .Lmtk_k1
+  s_load_b128  s[28:31], s[8:9], s25
+  global_load_b32 v8,  v[6:7], off offset:0
+  global_load_b32 v9,  v[6:7], off offset:4
+  global_load_b32 v10, v[6:7], off offset:8
+  global_load_b32 v11, v[6:7], off offset:12
+  s_waitcnt vmcnt(0) lgkmcnt(0)
+  v_fmac_f32_e32 v12, s28, v8
+  v_fmac_f32_e32 v12, s29, v9
+  v_fmac_f32_e32 v12, s30, v10
+  v_fmac_f32_e32 v12, s31, v11
+  v_add_co_u32      v6, vcc_lo, 16, v6
+  v_add_co_ci_u32_e32 v7, vcc_lo, 0, v7, vcc_lo
+  s_mov_b32    s25, s26
+  s_branch .Lmtk_k4
+.Lmtk_k1:
+  s_cmp_lt_u32 s25, s27
   s_cbranch_scc0 .Lmtk_nst
-  s_load_b32 s26, s[8:9], 0x4
-  s_waitcnt lgkmcnt(0)
-  v_fmac_f32_e32 v12, s26, v9
-  s_cmp_gt_u32 s14, 2
-  s_cbranch_scc0 .Lmtk_nst
-  s_load_b32 s26, s[8:9], 0x8
-  s_waitcnt lgkmcnt(0)
-  v_fmac_f32_e32 v12, s26, v10
-  s_cmp_gt_u32 s14, 3
-  s_cbranch_scc0 .Lmtk_nst
-  s_load_b32 s26, s[8:9], 0xc
-  s_waitcnt lgkmcnt(0)
-  v_fmac_f32_e32 v12, s26, v11
+  s_load_b32   s28, s[8:9], s25
+  global_load_b32 v8, v[6:7], off
+  s_waitcnt vmcnt(0) lgkmcnt(0)
+  v_fmac_f32_e32 v12, s28, v8
+  v_add_co_u32      v6, vcc_lo, 4, v6
+  v_add_co_ci_u32_e32 v7, vcc_lo, 0, v7, vcc_lo
+  s_add_u32    s25, s25, 4
+  s_branch .Lmtk_k1
 .Lmtk_nst:
   global_store_b32 v[4:5], v12, off
   v_add_co_u32      v4, vcc_lo, 4, v4
