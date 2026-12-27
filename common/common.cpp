@@ -2353,6 +2353,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         return;
     }
 
+    if (params.inkling_max_passes > 0) {
+        llama_set_inkling_max_passes(lctx, params.inkling_max_passes);
+    }
+
     pimpl->context.reset(lctx);
     if (params.tp_enabled()) {
         std::string err;

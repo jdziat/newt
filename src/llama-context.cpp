@@ -367,6 +367,7 @@ llama_context::llama_context(
 
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
+    cparams.inkling_max_passes = 0;
 
     // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
     // the probe disables it when the layers and the shared KV are on different devices, which breaks a quantized V cache
@@ -8604,4 +8605,14 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_set_inkling_max_passes(struct llama_context * ctx, int32_t max_passes) {
+    if (!ctx) return;
+    ctx->set_inkling_max_passes(max_passes);
+}
+
+int32_t llama_get_inkling_max_passes(const struct llama_context * ctx) {
+    if (!ctx) return 0;
+    return ctx->get_inkling_max_passes();
 }

@@ -1257,11 +1257,14 @@ public:
             return;
         }
 
+        const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(params.ctx_dft), seq_id);
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
-        if (pos_max < N - 1) {
-            LOG_WRN("%s: ctx_dft pos_max=%d < N-1=%d - process() did not run on every prefill ubatch. "
+        const int32_t   n_swa_d = llama_model_n_swa(llama_get_model(params.ctx_dft));
+        const llama_pos need_min = n_swa_d > 0 ? std::max<llama_pos>(0, N - n_swa_d) : 0;
+        if (pos_max < N - 1 || pos_min < 0 || pos_min > need_min) {
+            LOG_WRN("%s: ctx_dft KV [%d, %d] does not cover required prefix [%d, %d] - process() did not cover every prefill ubatch. "
                     "Drafts may degrade.\n",
-                    __func__, (int) pos_max, N - 1);
+                    __func__, (int) pos_min, (int) pos_max, (int) need_min, N - 1);
         }
     }
 
@@ -2159,13 +2162,82 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         // decode all sequence's noise block in a single batch
         const int64_t t_dft0 = ggml_time_us();
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        const double dft_ms = (double) (ggml_time_us() - t_dft0) / 1000.0;
-        if (dft_ms > 0.05 && dft_ms < 100.0) {
-            draft_ms_ema = 0.80 * draft_ms_ema + 0.20 * dft_ms;
-        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
+        }
+
+        // Optional 2-step iterative remasking (DFlash-3 / Fast-dLLM style):
+        // Unmask high-confidence prefix tokens from Pass 1 and re-denoise remaining slots
+        // over the same KV cache, keeping Pass 1's sharp lattice on already-unmasked prefix slots
+        // while using Pass 2's sharpened conditional lattice on the remasked suffix.
+        std::vector<float> remask_saved_lat1;
+        int32_t            remask_prefix_len = 0;
+        if (params.remask_thresh > 0.0f && n_active_seqs == 1) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] < 0) continue;
+                const auto & dp = dparams[seq_id];
+                const int32_t beg            = i_block_beg[seq_id];
+                const int32_t n_block_tokens = n_block[seq_id];
+                const float * lat1 = llama_get_embeddings_nextn(ctx_dft);
+                if (lat1 && n_block_tokens >= 3 && selector_top_k > 0) {
+                    std::vector<llama_token> pass2_toks((size_t) n_block_tokens, mask_token_id);
+                    pass2_toks[0] = dp.id_last;
+                    int32_t n_unmasked = 0;
+                    int32_t prev_k = 0;
+                    const int32_t tk_cap = std::min<int32_t>(selector_top_k, 64);
+                    for (int32_t pos = 1; pos < n_block_tokens - 1; ++pos) {
+                        const float * row    = lat1 + (size_t) (beg + pos) * n_embd_dec;
+                        const float * scores = row + selector_top_k + (size_t) prev_k * selector_top_k;
+                        int32_t best_k = 0;
+                        float   s_max  = scores[0];
+                        for (int32_t k = 1; k < tk_cap; ++k) {
+                            if (scores[k] > s_max) { s_max = scores[k]; best_k = k; }
+                        }
+                        float sum_e = 0.0f;
+                        for (int32_t k = 0; k < tk_cap; ++k) {
+                            sum_e += std::exp(scores[k] - s_max);
+                        }
+                        const float p_best = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+                        if (p_best >= params.remask_thresh) {
+                            pass2_toks[(size_t) pos] = (llama_token) row[best_k];
+                            prev_k = best_k;
+                            n_unmasked++;
+                        } else {
+                            break;
+                        }
+                    }
+                    // Only run Pass 2 when at least 1 token unmasked and there are still masked slots left to sharpen
+                    if (n_unmasked >= 1 && n_unmasked < n_block_tokens - 2) {
+                        // Snapshot Pass-1 lattice rows [0..n_unmasked] so unmasked prefix retains Pass-1 calibration
+                        remask_saved_lat1.assign(
+                                lat1 + (size_t) beg * n_embd_dec,
+                                lat1 + (size_t) (beg + n_unmasked + 1) * n_embd_dec);
+                        remask_prefix_len = n_unmasked;
+
+                        // Evict Pass-1 temporary block positions [n, n + n_block_tokens) from ctx_dft KV cache
+                        // before re-evaluating the unmasked Pass-2 block at the same positions.
+                        const int32_t n = (int32_t) dp.pos0;
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n, -1);
+
+                        batch.clear();
+                        for (int32_t i = 0; i < n_block_tokens; ++i) {
+                            batch.add(pass2_toks[(size_t) i], n + i, seq_id, false);
+                        }
+                        ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                        if (ret != 0) {
+                            LOG_WRN("%s: remask pass 2 llama_process returned %d (falling back to pass 1)\n", __func__, ret);
+                            remask_prefix_len = 0;
+                            remask_saved_lat1.clear();
+                        }
+                    }
+                }
+            }
+        }
+
+        const double dft_ms = (double) (ggml_time_us() - t_dft0) / 1000.0;
+        if (dft_ms > 0.05 && dft_ms < 100.0) {
+            draft_ms_ema = 0.80 * draft_ms_ema + 0.20 * dft_ms;
         }
         eagle_harness.observe_draft_ms(dft_ms);
 
@@ -2195,7 +2267,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const int32_t top_k     = selector_top_k;
                 const int32_t max_depth = std::min(n_block_tokens - 1, dp.n_max > 0 ? dp.n_max : n_block_tokens - 1);
                 const int32_t n_max_cap = std::min<int32_t>(GGML_TREE_MAX_NODES, params.tree_nodes);
-                const int32_t max_nodes = (dp.n_max > 0) ? std::min<int32_t>(n_max_cap, dp.n_max + 1) : n_max_cap;
+                const int32_t max_nodes = n_max_cap;
                 const float   cal_temp  = std::max(0.05f, params.tree_temp);
 
                 if (max_depth >= 1 && max_nodes >= 2 && top_k > 0) {
@@ -2235,8 +2307,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             : (dp.prompt && !dp.prompt->empty() ? dp.prompt->back() : -1);
 
                         if (prev_k >= 0) {
-                            const float * row    = lattice + (size_t) (beg + next_depth) * n_embd_dec;
-                            const float * scores = row + top_k + (size_t) prev_k * top_k;
+                            const bool use_lat1 = (remask_prefix_len > 0 && next_depth <= remask_prefix_len);
+                            const float * row = use_lat1
+                                ? (remask_saved_lat1.data() + (size_t) next_depth * n_embd_dec)
+                                : (lattice + (size_t) (beg + next_depth) * n_embd_dec);
+                            int32_t eff_prev_k = prev_k;
+                            // At the Pass-1 -> Pass-2 splice boundary, map parent_tok to its slot in Pass-2's
+                            // previous row so we index the exact matching conditional transition row.
+                            if (!use_lat1 && remask_prefix_len > 0 && next_depth == remask_prefix_len + 1) {
+                                const float * prev_lat2_row = lattice + (size_t) (beg + next_depth - 1) * n_embd_dec;
+                                eff_prev_k = 0;
+                                for (int32_t pk = 0; pk < top_k; ++pk) {
+                                    if ((llama_token) prev_lat2_row[pk] == parent_tok) {
+                                        eff_prev_k = pk;
+                                        break;
+                                    }
+                                }
+                            }
+                            const float * scores = row + top_k + (size_t) eff_prev_k * top_k;
                             float adj_scores[64];
                             const int32_t tk_cap = std::min<int32_t>(top_k, 64);
                             float s_max = -1e30f;
@@ -3661,7 +3749,8 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
         if (!params.extend || n_nodes < 2 || max_tree_nodes <= n_nodes || (dp.result_q && !dp.result_q->empty())) {
             return 0;
         }
-        int tree_cap = std::min<int>(max_tree_nodes, 32);
+        // Never exceed max_tree_nodes (recurrent-state tree slot capacity) or 64 (fast LDS-fused Tree-64 tier).
+        int tree_cap = std::min<int>(max_tree_nodes, 64);
         if (dp.n_max > 0) {
             tree_cap = std::min<int>(tree_cap, dp.n_max + 1);
         }

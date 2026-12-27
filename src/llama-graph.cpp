@@ -626,7 +626,67 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     set_input_rep(mctx, ubatch);
 }
 
+void llm_graph_input_rs::set_input_tree(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
+    if (ubatch->n_seqs != 1 || spec_tree_n <= 0) {
+        return;
+    }
+    const int32_t n_tree_cur = mctx->get_spec_tree_n();
+    if (n_tree_cur != spec_tree_n) {
+        return;
+    }
+    const int32_t * parents = mctx->get_spec_tree_parents();
+    GGML_ASSERT(parents != nullptr);
+
+    for (const auto & tc : tree_conv_nodes) {
+        ggml_set_tree_parents_dilated(tc.first, parents, spec_tree_n, tc.second);
+    }
+
+    auto ancestor_idx = [&](int32_t u, int64_t lag, int64_t n_cols) -> int32_t {
+        int32_t cur = u;
+        int32_t past_steps = 0;
+        for (int64_t s = 0; s < lag; ++s) {
+            if (cur >= 0) {
+                cur = parents[cur];
+                if (cur < 0) {
+                    past_steps = 1;
+                }
+            } else {
+                past_steps++;
+            }
+        }
+        return cur >= 0
+            ? (int32_t) n_cols + cur
+            : std::max<int32_t>(0, (int32_t) n_cols - past_steps);
+    };
+
+    if (tree_lag_ids && tree_lag_ids->buffer) {
+        const int64_t n_conv = n_conv_ink;
+        const int64_t n_cols = n_conv - 1;
+        std::vector<int32_t> lag_data((size_t) spec_tree_n * (size_t) n_conv);
+        for (int64_t lag = 0; lag < n_conv; ++lag) {
+            for (int32_t u = 0; u < spec_tree_n; ++u) {
+                lag_data[(size_t) lag * (size_t) spec_tree_n + (size_t) u] = ancestor_idx(u, lag, n_cols);
+            }
+        }
+        ggml_backend_tensor_set(tree_lag_ids, lag_data.data(), 0, ggml_nbytes(tree_lag_ids));
+    }
+
+    if (tree_snap_ids && tree_snap_ids->buffer) {
+        const int64_t n_cols = n_conv_ink - 1;
+        std::vector<int32_t> snap_data((size_t) n_cols * (size_t) spec_tree_n);
+        for (int32_t u = 0; u < spec_tree_n; ++u) {
+            for (int64_t c = 0; c < n_cols; ++c) {
+                const int64_t lag = (n_cols - 1) - c;
+                snap_data[(size_t) u * (size_t) n_cols + (size_t) c] = ancestor_idx(u, lag, n_cols);
+            }
+        }
+        ggml_backend_tensor_set(tree_snap_ids, snap_data.data(), 0, ggml_nbytes(tree_snap_ids));
+    }
+}
+
 void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
+    set_input_tree(mctx, ubatch);
+
     if (!has_rep) {
         return;
     }
@@ -680,11 +740,6 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
             ggml_set_gdn_rep_indices(gdn, tree_rep.empty() ? nullptr : tree_rep.data(), (int32_t) tree_rep.size());
             if (spec_tree_n > 0 && n_tree_cur == spec_tree_n) {
                 ggml_set_tree_parents(gdn, mctx->get_spec_tree_parents(), spec_tree_n);
-            }
-        }
-        if (spec_tree_n > 0 && n_tree_cur == spec_tree_n) {
-            for (const auto & tc : tree_conv_nodes) {
-                ggml_set_tree_parents_dilated(tc.first, mctx->get_spec_tree_parents(), spec_tree_n, tc.second);
             }
         }
     }
@@ -3453,7 +3508,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }();
         static const int32_t moe_spec_max_m = []() {
             const char * v = std::getenv("LLAMA_MOE_SPEC_MAX_M");
-            return v ? std::atoi(v) : 32;
+            return v ? std::atoi(v) : 64;
         }();
         if (moe_spec_budget > 0 && moe_spec_budget < n_expert && n_tokens <= moe_spec_max_m) {
             selection_probs = ggml_moe_spec_mask(ctx0, selection_probs, moe_spec_budget, moe_spec_protect, (int32_t) n_expert_used);
@@ -5548,6 +5603,19 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
                            ? mctx_cur->get_spec_tree_n()
                            : 0;
 
+    if (!cparams.rs_replay && inp->spec_tree_n > 0 && hparams.n_shortconv_l_cache > 1) {
+        const int64_t n_conv = hparams.n_shortconv_l_cache;
+        inp->n_conv_ink = n_conv;
+
+        inp->tree_lag_ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->spec_tree_n, n_conv);
+        ggml_set_input(inp->tree_lag_ids);
+        ggml_set_name(inp->tree_lag_ids, "rs_tree_lag_ids");
+
+        inp->tree_snap_ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_conv - 1, inp->spec_tree_n);
+        ggml_set_input(inp->tree_snap_ids);
+        ggml_set_name(inp->tree_snap_ids, "rs_tree_snap_ids");
+    }
+
     return inp;
 }
 
@@ -5597,6 +5665,33 @@ void llm_graph_context::build_conv_state_store(
 
     const size_t row_size  = s->nb[1];
     const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
+
+    if (inp->spec_tree_n > 0 && !cparams.rs_replay && inp->tree_snap_ids != nullptr) {
+        const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+        GGML_ASSERT(n_seqs == 1);
+        GGML_ASSERT(n == inp->spec_tree_n);
+        GGML_ASSERT(n_cols == inp->tree_snap_ids->ne[0]);
+        GGML_ASSERT(n <= K);
+
+        // Gather each tree node u's exact post-node conv history [x[p^(n_cols-1)(u)], ..., x[u]]
+        // and store it into snapshot slot u (0 <= u < n) for zero-replay commit_spec_tree().
+        ggml_tensor * x_t       = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, conv_x, n_cols + n, channels)));
+        ggml_tensor * snap_flat = ggml_reshape_1d(ctx0, inp->tree_snap_ids, n_cols * n);
+        ggml_tensor * gathered  = ggml_get_rows(ctx0, x_t, snap_flat); // [channels, n_cols * n]
+        gathered = ggml_reshape_3d(ctx0, gathered, channels, n_cols, n);
+
+        ggml_tensor * windows = ggml_cont(ctx0, ggml_permute(ctx0, gathered, 2, 0, 1, 3)); // [n_cols, n, channels]
+        windows = ggml_reshape_4d(ctx0, windows, n_cols, n, channels, 1);
+
+        ggml_tensor * slot_order = ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, (float) n, 1.0f), GGML_TYPE_I32);
+        ggml_tensor * slots = ggml_view_4d(ctx0, s,
+                n_cols, K, channels, 1,
+                (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
+                cell_offs);
+
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
+        return;
+    }
 
     if (cparams.n_rs_seq == 0) {
         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,

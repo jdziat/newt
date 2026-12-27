@@ -169,6 +169,46 @@ struct alignas(8) ka_inkling_dsconv_mN_t {
 };
 static_assert(sizeof(ka_inkling_dsconv_mN_t) == 80, "ka_inkling_dsconv_mN_t size");
 
+struct alignas(8) ka_inkling_sconv_tree_t {
+    uint64_t x_va;         // 0:  F32 [C, M]
+    uint64_t prev_va;      // 8:  F32 [3, C] (contiguous)
+    uint64_t w_va;         // 16: F32 [4, C] (stride w_nb1)
+    uint64_t dst_state_va; // 24: F32 [3, K, C] (slot stride = slot_stride)
+    uint64_t dst_out_va;   // 32: F32 [C, M]
+    uint64_t res_va;       // 40: optional F32 [C, M] residual add (0 = none)
+    uint64_t taps_va;      // 48: uint32_t[M] packed 4x uint8 tap indices in [0, 3+M-1]
+    uint64_t slot_stride;  // 56: bytes between rollback slots (slots->nb[1])
+    uint32_t C;            // 64
+    uint32_t M;            // 68 (tree nodes, 1..64)
+    uint32_t w_nb1;        // 72
+    float    scale;        // 76
+    uint32_t x_nb1;        // 80
+    uint32_t out_nb1;      // 84
+    uint32_t res_nb1;      // 88
+    uint32_t _pad;         // 92
+};
+static_assert(sizeof(ka_inkling_sconv_tree_t) == 96, "ka_inkling_sconv_tree_t size");
+
+struct alignas(8) ka_inkling_dsconv_tree_t {
+    uint64_t x_va;         // 0:  F32 [C, M]
+    uint64_t prev_va;      // 8:  F32 [3, C] (contiguous)
+    uint64_t w_va;         // 16: F32 [4, C] (stride w_nb1)
+    uint64_t dyn_va;       // 24: F32 [4, n_heads, M] (contiguous)
+    uint64_t dst_state_va; // 32: F32 [3, K, C] (slot stride = slot_stride)
+    uint64_t dst_out_va;   // 40: F32 [C, M]
+    uint64_t taps_va;      // 48: uint32_t[M] packed 4x uint8 tap indices in [0, 3+M-1]
+    uint64_t slot_stride;  // 56: bytes between rollback slots (slots->nb[1])
+    uint32_t C;            // 64
+    uint32_t M;            // 68 (tree nodes, 1..64)
+    uint32_t w_nb1;        // 72
+    float    scale;        // 76
+    uint32_t x_nb1;        // 80
+    uint32_t out_nb1;      // 84
+    uint32_t dyn_nb2;      // 88: 4 * n_heads * 4 (token stride in dyn)
+    uint32_t hd_shift;     // 92: log2(head_dim)
+};
+static_assert(sizeof(ka_inkling_dsconv_tree_t) == 96, "ka_inkling_dsconv_tree_t size");
+
 struct alignas(8) ka_inkling_attn_res_mix_t {
     uint64_t states_va;    // 0:  F32 [2304, S_prev, T] (or [2304, S, T] if cur_va==0)
     uint64_t query_va;     // 8:  F32 [2304, Q, 1]
@@ -4856,6 +4896,271 @@ inline void append_bitcos_kernels(std::string & s) {
   v_mul_f32_e32 v11, v11, v1
   global_store_b128 v12, v[4:7],  s[8:9]
   global_store_b128 v13, v[8:11], s[8:9]
+  s_endpgm
+.end_kernel
+
+; =========================================================================
+; 18. inkling_sconv_tree_d3_mN_f32: Tree-causal ShortConv (d_conv=3, M=1..64)
+;     LDS-cached [prev(0..2), x(3..3+M-1)] -> branchless tap lookup, 100% in-place safe
+;     + per-node snapshot slot store + residual + scale + optional trailing residual ADD
+;     grid = { ceil(C/64), 1, 1 }, wg = { 64, 1, 1 }, lds = 17152 (67 * 64 * 4)
+; =========================================================================
+.kernel inkling_sconv_tree_d3_mN_f32
+  .workgroup_id x
+  .vgprs 20
+  .sgprs 44
+  .lds 17152
+  .kernarg_size 96
+  .max_workgroup_size 64
+  .arg by_value 0 96
+
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; x_va(4:5), prev_va(6:7)
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; w_va(8:9), dst_state_va(10:11)
+  s_load_b128 s[12:15], s[0:1], 0x20      ; dst_out_va(12:13), res_va(14:15)
+  s_load_b128 s[16:19], s[0:1], 0x30      ; taps_va(16:17), slot_stride(18:19)
+  s_load_b128 s[20:23], s[0:1], 0x40      ; C(20), M(21), w_nb1(22), scale(23)
+  s_load_b128 s[24:27], s[0:1], 0x50      ; x_nb1(24), out_nb1(25), res_nb1(26), _pad(27)
+  s_waitcnt lgkmcnt(0)
+
+  s_lshl_b32        s28, s2, 6            ; wg_x * 64
+  v_add_nc_u32_e32  v1,  s28, v0          ; c = wg_x*64 + tid
+  v_cmp_gt_u32_e32  vcc_lo, s20, v1       ; c < C
+  s_and_saveexec_b32 s29, vcc_lo
+  s_cbranch_execz   .Linkst_exit
+
+  v_mul_lo_u32      v2,  12, v1           ; prev_off = c * 12
+  v_mul_lo_u32      v3,  v1, s22          ; w_off = c * w_nb1
+  v_lshlrev_b32_e32 v4,  2,  v1           ; col_off = c * 4
+  v_lshlrev_b32_e32 v15, 2,  v0           ; tid4 = tid * 4
+
+  ; Load prev[0..2] and weights w[0..3] once
+  global_load_b32 v5,  v2, s[6:7]
+  global_load_b32 v6,  v2, s[6:7] offset:4
+  global_load_b32 v7,  v2, s[6:7] offset:8
+  global_load_b32 v8,  v3, s[8:9]
+  global_load_b32 v9,  v3, s[8:9] offset:4
+  global_load_b32 v10, v3, s[8:9] offset:8
+  global_load_b32 v11, v3, s[8:9] offset:12
+  s_waitcnt vmcnt(0)
+  v_add_f32_e32   v11, 1.0, v11           ; w3 + 1.0f
+
+  ; Stage prev[0..2] into LDS slots 0..2
+  ds_store_b32 v15, v5
+  ds_store_b32 v15, v6 offset:256
+  ds_store_b32 v15, v7 offset:512
+
+  ; Stage x[0..M-1] into LDS slots 3..3+M-1 (100% safe for in-place dst_out == x)
+  s_mov_b32 s30, 0                        ; t = 0
+  s_mov_b32 s32, s4                       ; cur_x_lo
+  s_mov_b32 s33, s5                       ; cur_x_hi
+  s_mov_b32 s31, 768                      ; lds_slot_off = 3 * 256
+.Linkst_stage:
+  s_cmp_lt_u32 s30, s21
+  s_cbranch_scc0 .Linkst_stage_done
+  global_load_b32  v12, v4, s[32:33]
+  v_add_nc_u32_e32 v16, s31, v15
+  s_waitcnt vmcnt(0)
+  ds_store_b32     v16, v12
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  s_add_u32  s31, s31, 256
+  s_add_u32  s30, s30, 1
+  s_branch .Linkst_stage
+.Linkst_stage_done:
+  s_waitcnt lgkmcnt(0)
+
+  s_or_b32  s36, s14, s15                 ; has_res
+  s_mov_b32 s30, 0                        ; u = 0
+  s_mov_b32 s38, s10                      ; cur_slot_lo
+  s_mov_b32 s39, s11                      ; cur_slot_hi
+.Linkst_lp:
+  s_cmp_lt_u32 s30, s21
+  s_cbranch_scc0 .Linkst_exit
+
+  s_lshl_b32 s31, s30, 2                  ; u * 4
+  s_load_b32 s34, s[16:17], s31           ; packed taps[u]
+  s_cmp_eq_u32 s36, 0
+  s_cbranch_scc1 .Linkst_nores_ld
+  global_load_b32 v13, v4, s[14:15]
+.Linkst_nores_ld:
+  s_waitcnt lgkmcnt(0)
+
+  ; Branchless LDS gather of t0, t1, t2, t3=(u+3)
+  s_and_b32        s35, s34, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v16, s35, v15
+  s_lshr_b32       s35, s34, 8
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v17, s35, v15
+  s_lshr_b32       s35, s34, 16
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v18, s35, v15
+  s_add_u32        s35, s30, 3
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v19, s35, v15
+
+  ds_load_b32 v5,  v16
+  ds_load_b32 v6,  v17
+  ds_load_b32 v7,  v18
+  ds_load_b32 v12, v19
+  s_waitcnt lgkmcnt(0) vmcnt(0)
+
+  v_mul_f32_e32  v14, v5,  v8
+  v_fmac_f32_e32 v14, v6,  v9
+  v_fmac_f32_e32 v14, v7,  v10
+  v_fmac_f32_e32 v14, v12, v11
+  v_mul_f32_e32  v14, s23, v14
+  s_cmp_eq_u32 s36, 0
+  s_cbranch_scc1 .Linkst_nores_add
+  v_add_f32_e32  v14, v14, v13
+.Linkst_nores_add:
+  global_store_b32 v4, v14, s[12:13]
+
+  ; Snapshot slot u: [v6 (t1), v7 (t2), v12 (x_u)]
+  global_store_b32 v2, v6,  s[38:39]
+  global_store_b32 v2, v7,  s[38:39] offset:4
+  global_store_b32 v2, v12, s[38:39] offset:8
+
+  s_add_u32  s12, s12, s25                ; dst_out += out_nb1
+  s_addc_u32 s13, s13, 0
+  s_add_u32  s14, s14, s26                ; res += res_nb1
+  s_addc_u32 s15, s15, 0
+  s_add_u32  s38, s38, s18                ; slot += slot_stride
+  s_addc_u32 s39, s39, s19
+  s_add_u32  s30, s30, 1
+  s_branch .Linkst_lp
+.Linkst_exit:
+  s_endpgm
+.end_kernel
+
+; =========================================================================
+; 19. inkling_dsconv_tree_d3_mN_f32: Tree-causal dynamic ShortConv (d_conv=3, M=1..64)
+;     LDS-cached [prev(0..2), x(3..3+M-1)] -> branchless tap lookup, 100% in-place safe
+;     + per-node snapshot slot store + static+dynamic taps + residual + scale
+;     grid = { ceil(C/64), 1, 1 }, wg = { 64, 1, 1 }, lds = 17152 (67 * 64 * 4)
+; =========================================================================
+.kernel inkling_dsconv_tree_d3_mN_f32
+  .workgroup_id x
+  .vgprs 28
+  .sgprs 44
+  .lds 17152
+  .kernarg_size 96
+  .max_workgroup_size 64
+  .arg by_value 0 96
+
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; x_va(4:5), prev_va(6:7)
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; w_va(8:9), dyn_va(10:11)
+  s_load_b128 s[12:15], s[0:1], 0x20      ; dst_state_va(12:13), dst_out_va(14:15)
+  s_load_b128 s[16:19], s[0:1], 0x30      ; taps_va(16:17), slot_stride(18:19)
+  s_load_b128 s[20:23], s[0:1], 0x40      ; C(20), M(21), w_nb1(22), scale(23)
+  s_load_b128 s[24:27], s[0:1], 0x50      ; x_nb1(24), out_nb1(25), dyn_nb2(26), hd_shift(27)
+  s_waitcnt lgkmcnt(0)
+
+  s_lshl_b32        s28, s2, 6
+  v_add_nc_u32_e32  v1,  s28, v0          ; c = wg_x*64 + tid
+  v_cmp_gt_u32_e32  vcc_lo, s20, v1
+  s_and_saveexec_b32 s29, vcc_lo
+  s_cbranch_execz   .Linkdst_exit
+
+  v_mul_lo_u32      v2,  12, v1           ; prev_off = c * 12
+  v_mul_lo_u32      v3,  v1, s22          ; w_off = c * w_nb1
+  v_lshlrev_b32_e32 v4,  2,  v1           ; col_off = c * 4
+  v_lshrrev_b32_e32 v15, s27, v1          ; h = c >> hd_shift
+  v_lshlrev_b32_e32 v15, 4,  v15          ; dyn_off = h * 16
+  v_lshlrev_b32_e32 v24, 2,  v0           ; tid4 = tid * 4
+
+  global_load_b32 v5,  v2, s[6:7]
+  global_load_b32 v6,  v2, s[6:7] offset:4
+  global_load_b32 v7,  v2, s[6:7] offset:8
+  global_load_b32 v8,  v3, s[8:9]
+  global_load_b32 v9,  v3, s[8:9] offset:4
+  global_load_b32 v10, v3, s[8:9] offset:8
+  global_load_b32 v11, v3, s[8:9] offset:12
+  s_waitcnt vmcnt(0)
+  v_add_f32_e32   v11, 1.0, v11
+
+  ds_store_b32 v24, v5
+  ds_store_b32 v24, v6 offset:256
+  ds_store_b32 v24, v7 offset:512
+
+  s_mov_b32 s30, 0
+  s_mov_b32 s32, s4
+  s_mov_b32 s33, s5
+  s_mov_b32 s31, 768
+.Linkdst_stage:
+  s_cmp_lt_u32 s30, s21
+  s_cbranch_scc0 .Linkdst_stage_done
+  global_load_b32  v12, v4, s[32:33]
+  v_add_nc_u32_e32 v25, s31, v24
+  s_waitcnt vmcnt(0)
+  ds_store_b32     v25, v12
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  s_add_u32  s31, s31, 256
+  s_add_u32  s30, s30, 1
+  s_branch .Linkdst_stage
+.Linkdst_stage_done:
+  s_waitcnt lgkmcnt(0)
+
+  s_mov_b32 s30, 0                        ; u = 0
+  s_mov_b32 s38, s12                      ; cur_slot_lo
+  s_mov_b32 s39, s13                      ; cur_slot_hi
+.Linkdst_lp:
+  s_cmp_lt_u32 s30, s21
+  s_cbranch_scc0 .Linkdst_exit
+
+  s_lshl_b32 s31, s30, 2
+  s_load_b32 s34, s[16:17], s31
+  global_load_b128 v[16:19], v15, s[10:11] ; dyn[0..3, h, u]
+  s_waitcnt lgkmcnt(0)
+
+  s_and_b32        s35, s34, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v25, s35, v24
+  s_lshr_b32       s35, s34, 8
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v26, s35, v24
+  s_lshr_b32       s35, s34, 16
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v27, s35, v24
+  s_add_u32        s35, s30, 3
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v13, s35, v24
+
+  ds_load_b32 v5,  v25
+  ds_load_b32 v6,  v26
+  ds_load_b32 v7,  v27
+  ds_load_b32 v12, v13
+  s_waitcnt lgkmcnt(0) vmcnt(0)
+
+  v_add_f32_e32  v20, v8,  v19            ; w0 + dyn[3]
+  v_add_f32_e32  v21, v9,  v18            ; w1 + dyn[2]
+  v_add_f32_e32  v22, v10, v17            ; w2 + dyn[1]
+  v_add_f32_e32  v23, v11, v16            ; w3 + 1 + dyn[0]
+  v_mul_f32_e32  v14, v5,  v20
+  v_fmac_f32_e32 v14, v6,  v21
+  v_fmac_f32_e32 v14, v7,  v22
+  v_fmac_f32_e32 v14, v12, v23
+  v_mul_f32_e32  v14, s23, v14
+  global_store_b32 v4, v14, s[14:15]
+
+  global_store_b32 v2, v6,  s[38:39]
+  global_store_b32 v2, v7,  s[38:39] offset:4
+  global_store_b32 v2, v12, s[38:39] offset:8
+
+  s_add_u32  s14, s14, s25                ; dst_out += out_nb1
+  s_addc_u32 s15, s15, 0
+  s_add_u32  s10, s10, s26                ; dyn += dyn_nb2
+  s_addc_u32 s11, s11, 0
+  s_add_u32  s38, s38, s18                ; slot += slot_stride
+  s_addc_u32 s39, s39, s19
+  s_add_u32  s30, s30, 1
+  s_branch .Linkdst_lp
+.Linkdst_exit:
   s_endpgm
 .end_kernel
 )ASM";

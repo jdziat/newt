@@ -447,6 +447,13 @@ struct server_slot {
     double       zaya_sf_ema_tps     = 0.0;
     double       zaya_bs1_ema_tps    = 0.0;
 
+    // Inkling-2-Loop monotonic dynamic early-exit state (reset per request)
+    bool         inkling_seen_think   = false;
+    bool         inkling_exited_think = false;
+    int32_t      inkling_passes_cur   = 0;
+    float        inkling_h_ema        = -1.0f;
+    int32_t      inkling_h_steps      = 0;
+
     std::vector<completion_token_output> generated_token_probs;
 
     bool has_next_token  = true;
@@ -652,6 +659,12 @@ struct server_slot {
         zaya_bs1_steps      = 0;
         zaya_sf_ema_tps     = 0.0;
         zaya_bs1_ema_tps    = 0.0;
+
+        inkling_seen_think   = false;
+        inkling_exited_think = false;
+        inkling_passes_cur   = 0;
+        inkling_h_ema        = -1.0f;
+        inkling_h_steps      = 0;
 
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -3214,6 +3227,27 @@ private:
         }
         slot.has_next_token = true;
 
+        // Inkling-2-Loop monotonic post-thinking early-exit (--inkling-exit-after-think):
+        // Keep full 3-pass reasoning during <think>/<|content_thinking|>, then drop to
+        // inkling_exit_after_think passes once the answer section starts (KV-cache exact).
+        if (params_base.inkling_exit_after_think > 0 && slots.size() == 1 && !slot.inkling_exited_think) {
+            if (!slot.inkling_seen_think &&
+                (token_str.find("<|content_thinking|>") != std::string::npos ||
+                 token_str.find("<think>") != std::string::npos)) {
+                slot.inkling_seen_think = true;
+            } else if (slot.inkling_seen_think &&
+                       (token_str.find("<|content_text|>") != std::string::npos ||
+                        token_str.find("</think>") != std::string::npos)) {
+                slot.inkling_exited_think = true;
+                const int32_t target_p = params_base.inkling_exit_after_think;
+                if (slot.inkling_passes_cur == 0 || target_p < slot.inkling_passes_cur) {
+                    slot.inkling_passes_cur = target_p;
+                    llama_set_inkling_max_passes(ctx_tgt, target_p);
+                    SLT_INF(slot, "inkling early-exit: post-think transition -> max_passes=%d\n", target_p);
+                }
+            }
+        }
+
         // check if there is incomplete UTF-8 character at the end
         bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
 
@@ -5683,7 +5717,16 @@ private:
                     const auto n_tokens_prev = batch.size();
 
                     // TODO: maybe move branch to outside of this loop in the future
+                    bool restored_exact_ckpt = false;
                     if (slot.state == SLOT_STATE_STARTED) {
+                        if ((params_base.inkling_exit_after_think > 0 || params_base.inkling_exit_entropy > 0.0f) && slots.size() == 1) {
+                            slot.inkling_seen_think   = false;
+                            slot.inkling_exited_think = false;
+                            slot.inkling_passes_cur   = params_base.inkling_max_passes;
+                            slot.inkling_h_ema        = -1.0f;
+                            slot.inkling_h_steps      = 0;
+                            llama_set_inkling_max_passes(ctx_tgt, params_base.inkling_max_passes);
+                        }
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -5941,6 +5984,7 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        restored_exact_ckpt = true;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
 
@@ -6020,6 +6064,24 @@ private:
                                 n_past--;
                             }
                             slot.mem_keep = state_at_n_past || state_one_short;
+                        }
+
+                        // Verify that ctx_dft (DFlash2/DFlare/DSpark/EAGLE3) KV cache covers the reused
+                        // prompt prefix [need_min, pos_need - 1]. If SWA rolled over or a cache hit skipped
+                        // populating ctx_dft, force a clean prompt re-eval so draft acceptance never degrades.
+                        if (ctx_dft != nullptr && spec != nullptr && n_past > 0) {
+                            const llama_pos pos_need = slot.prompt.tokens.pos_next(n_past);
+                            const llama_pos dft_min  = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), slot.id);
+                            const llama_pos dft_max  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id);
+                            const int32_t   n_swa_d  = llama_model_n_swa(llama_get_model(ctx_dft));
+                            const llama_pos need_min = n_swa_d > 0 ? std::max<llama_pos>(0, pos_need - n_swa_d + 1) : 0;
+                            if (pos_need > 0 && (dft_min < 0 || dft_min > need_min || dft_max < pos_need - 1)) {
+                                SLT_WRN(slot, "draft KV [%d, %d] out of sync with cached prefix (need [<=%d, >=%d]); forcing clean prompt re-eval\n",
+                                        (int) dft_min, (int) dft_max, (int) need_min, (int) (pos_need - 1));
+                                n_past = 0;
+                                slot.mem_keep = false;
+                                restored_exact_ckpt = false;
+                            }
                         }
 
                         slot.stats.n_prompt_cached    = n_past;
@@ -6131,10 +6193,14 @@ private:
                     // - the model does not support partial sequence removal
                     // - the model uses SWA (and we are not using `swa_full`)
                     // - the model supports partial sequence removal but only up to a fixed bound
-                    do_checkpoint = do_checkpoint && (
+                    const int32_t n_swa_dft = ctx_dft ? llama_model_n_swa(llama_get_model(ctx_dft)) : 0;
+                    do_checkpoint = do_checkpoint && !restored_exact_ckpt && (
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                            n_swa > 0 || dsv4_reuse);
+                            n_swa > 0 || dsv4_reuse ||
+                            ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                            ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                            n_swa_dft > 0);
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -6848,10 +6914,50 @@ private:
                 std::vector<llama_token> ids;
                 int32_t cur = 0;
 
+                const float judge_eps   = params_base.speculative.judge_eps;
+                const float judge_min_p = params_base.speculative.judge_min_p;
+                const float judge_min_h = params_base.speculative.judge_min_entropy;
+                const bool  use_judge   = (judge_eps > 0.0f && slot.task->params.sampling.temp <= 0.0f);
+                const bool  track_exit_h = (params_base.inkling_exit_entropy > 0.0f && slots.size() == 1);
+                const int32_t n_vocab_j = (use_judge || track_exit_h) ? llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(slot.ctx_tgt))) : 0;
+
+                // Optional monotonic entropy-gated early-exit (3 -> 2 -> 1 passes, KV-cache exact)
+                if (track_exit_h && n_vocab_j > 0) {
+                    const int32_t i_root = spec_i_batch[0] - off;
+                    const float * lg0 = llama_get_logits_ith(slot.ctx_tgt, i_root);
+                    if (lg0 != nullptr) {
+                        float mx = lg0[0];
+                        for (int32_t v = 1; v < n_vocab_j; ++v) {
+                            if (lg0[v] > mx) mx = lg0[v];
+                        }
+                        double sum_e = 0.0, sum_xe = 0.0;
+                        for (int32_t v = 0; v < n_vocab_j; ++v) {
+                            const float d = lg0[v] - mx;
+                            if (d > -18.0f) {
+                                const double e = std::exp((double) d);
+                                sum_e  += e;
+                                sum_xe += (double) d * e;
+                            }
+                        }
+                        const float h_cur = (float) (std::log(std::max(1e-30, sum_e)) - sum_xe / std::max(1e-30, sum_e));
+                        slot.inkling_h_ema = (slot.inkling_h_ema < 0.0f) ? h_cur : (0.85f * slot.inkling_h_ema + 0.15f * h_cur);
+                        slot.inkling_h_steps++;
+                        const int32_t cur_p = slot.inkling_passes_cur > 0 ? slot.inkling_passes_cur : 3;
+                        if (slot.stats.n_gen >= 16 && cur_p > 2 && slot.inkling_h_ema <= params_base.inkling_exit_entropy) {
+                            slot.inkling_passes_cur = 2;
+                            llama_set_inkling_max_passes(ctx_tgt, 2);
+                            SLT_INF(slot, "inkling early-exit: H_ema=%.3f <= %.3f -> max_passes=2\n", slot.inkling_h_ema, params_base.inkling_exit_entropy);
+                        } else if (slot.stats.n_gen >= 32 && cur_p > 1 && slot.inkling_h_ema <= 0.65f * params_base.inkling_exit_entropy) {
+                            slot.inkling_passes_cur = 1;
+                            llama_set_inkling_max_passes(ctx_tgt, 1);
+                            SLT_INF(slot, "inkling early-exit: H_ema=%.3f <= %.3f -> max_passes=1\n", slot.inkling_h_ema, 0.65f * params_base.inkling_exit_entropy);
+                        }
+                    }
+                }
+
                 while (true) {
-                    const llama_token tok = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[cur] - off, true);
-                    common_sampler_accept(slot.smpl.get(), tok, true);
-                    ids.push_back(tok);
+                    const int32_t i_tok = spec_i_batch[cur] - off;
+                    llama_token tok = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, i_tok, true);
 
                     int32_t next_node = -1;
                     for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
@@ -6860,6 +6966,59 @@ private:
                             break;
                         }
                     }
+
+                    // Judge Decoding (Bachmann et al., 2025) + FLy Entropy Gate (ICLR 2026):
+                    // if exact greedy token missed, accept highest-logit child c when
+                    // max_logit - logits[c] <= judge_eps, P_tgt(c) >= judge_min_p, and H(P_tgt) >= judge_min_h.
+                    if (next_node < 0 && use_judge && n_vocab_j > 0) {
+                        const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_tok);
+                        if (logits != nullptr && tok >= 0 && tok < n_vocab_j) {
+                            const float max_lg = logits[tok];
+                            int32_t best_c  = -1;
+                            float   best_lg = -1e30f;
+                            for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
+                                if (tree.parents[c] == cur) {
+                                    const llama_token ct = tree.tokens[c];
+                                    if (ct >= 0 && ct < n_vocab_j && logits[ct] > best_lg) {
+                                        best_lg = logits[ct];
+                                        best_c  = (int32_t) c;
+                                    }
+                                }
+                            }
+                            if (best_c >= 0 && (max_lg - best_lg) <= judge_eps) {
+                                bool pass_gate = true;
+                                if (judge_min_p > 0.0f || judge_min_h > 0.0f) {
+                                    double sum_e  = 0.0;
+                                    double sum_xe = 0.0;
+                                    for (int32_t v = 0; v < n_vocab_j; ++v) {
+                                        const float d = logits[v] - max_lg;
+                                        if (d > -18.0f) {
+                                            const double e = std::exp((double) d);
+                                            sum_e  += e;
+                                            sum_xe += (double) d * e;
+                                        }
+                                    }
+                                    const double inv_s = 1.0 / std::max(1e-30, sum_e);
+                                    if (judge_min_p > 0.0f) {
+                                        const double p_c = std::exp((double) (best_lg - max_lg)) * inv_s;
+                                        if (p_c < (double) judge_min_p) pass_gate = false;
+                                    }
+                                    if (pass_gate && judge_min_h > 0.0f) {
+                                        const double entropy = std::log(std::max(1e-30, sum_e)) - sum_xe * inv_s;
+                                        if (entropy < (double) judge_min_h) pass_gate = false;
+                                    }
+                                }
+                                if (pass_gate) {
+                                    tok       = tree.tokens[(size_t) best_c];
+                                    next_node = best_c;
+                                }
+                            }
+                        }
+                    }
+
+                    common_sampler_accept(slot.smpl.get(), tok, true);
+                    ids.push_back(tok);
+
                     if (next_node < 0) {
                         break;
                     }
@@ -6968,6 +7127,59 @@ private:
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                } else if (params_base.speculative.judge_eps > 0.0f && slot.task->params.sampling.temp <= 0.0f) {
+                    // Linear Judge Decoding (Bachmann et al., 2025) + FLy Entropy Gate (ICLR 2026)
+                    const float judge_eps   = params_base.speculative.judge_eps;
+                    const float judge_min_p = params_base.speculative.judge_min_p;
+                    const float judge_min_h = params_base.speculative.judge_min_entropy;
+                    const int32_t n_vocab_j = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(slot.ctx_tgt)));
+                    accepted.reserve(slot.spec_draft.size() + 1);
+                    for (size_t i = 0; i < spec_i_batch.size(); ++i) {
+                        const int32_t i_tok = spec_i_batch[i];
+                        llama_token tok = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, i_tok, true);
+                        bool matched = (i < slot.spec_draft.size() && tok == slot.spec_draft[i]);
+                        if (!matched && i < slot.spec_draft.size()) {
+                            const llama_token dt = slot.spec_draft[i];
+                            const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_tok);
+                            if (logits != nullptr && tok >= 0 && tok < n_vocab_j && dt >= 0 && dt < n_vocab_j) {
+                                const float max_lg = logits[tok];
+                                const float d_lg   = logits[dt];
+                                if ((max_lg - d_lg) <= judge_eps) {
+                                    bool pass_gate = true;
+                                    if (judge_min_p > 0.0f || judge_min_h > 0.0f) {
+                                        double sum_e  = 0.0;
+                                        double sum_xe = 0.0;
+                                        for (int32_t v = 0; v < n_vocab_j; ++v) {
+                                            const float d = logits[v] - max_lg;
+                                            if (d > -18.0f) {
+                                                const double e = std::exp((double) d);
+                                                sum_e  += e;
+                                                sum_xe += (double) d * e;
+                                            }
+                                        }
+                                        const double inv_s = 1.0 / std::max(1e-30, sum_e);
+                                        if (judge_min_p > 0.0f) {
+                                            const double p_d = std::exp((double) (d_lg - max_lg)) * inv_s;
+                                            if (p_d < (double) judge_min_p) pass_gate = false;
+                                        }
+                                        if (pass_gate && judge_min_h > 0.0f) {
+                                            const double entropy = std::log(std::max(1e-30, sum_e)) - sum_xe * inv_s;
+                                            if (entropy < (double) judge_min_h) pass_gate = false;
+                                        }
+                                    }
+                                    if (pass_gate) {
+                                        tok     = dt;
+                                        matched = true;
+                                    }
+                                }
+                            }
+                        }
+                        common_sampler_accept(slot.smpl.get(), tok, true);
+                        accepted.push_back(tok);
+                        if (!matched) {
+                            break;
+                        }
+                    }
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }

@@ -272,8 +272,7 @@ void llama_memory_recurrent::set_spec_tree(const int32_t * parents, int32_t n_no
 
 bool llama_memory_recurrent::commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) {
     spec_tree_parents.clear();
-    const int32_t max_path = std::min<int32_t>(16, (int32_t) n_rs_seq + 1);
-    if (!rs_replay || path_nodes == nullptr || n_path <= 0 || n_path > max_path || seq_id < 0 || (uint32_t) seq_id >= size) {
+    if (path_nodes == nullptr || n_path <= 0 || n_path > GGML_TREE_MAX_NODES || seq_id < 0 || (uint32_t) seq_id >= size) {
         return false;
     }
     const int32_t tail_id = cells[seq_id].tail;
@@ -281,13 +280,29 @@ bool llama_memory_recurrent::commit_spec_tree(llama_seq_id seq_id, const int32_t
         return false;
     }
     auto & cell = cells[tail_id];
-    if (cell.seq_id.size() > 1 || cell.rs_pend == 0) {
+    if (cell.seq_id.size() > 1) {
         return false;
     }
-    cell.pos     = pos_start + n_path - 1;
-    cell.rs_pend = (uint32_t) n_path;
-    cell.rs_max  = 0;
-    cell.rs_tree_path.assign(path_nodes, path_nodes + n_path);
+    if (rs_replay) {
+        const int32_t max_path = std::min<int32_t>(16, (int32_t) n_rs_seq + 1);
+        if (n_path > max_path || cell.rs_pend == 0) {
+            return false;
+        }
+        cell.pos     = pos_start + n_path - 1;
+        cell.rs_pend = (uint32_t) n_path;
+        cell.rs_max  = 0;
+        cell.rs_tree_path.assign(path_nodes, path_nodes + n_path);
+        return true;
+    }
+    // Snapshot-slot commit for non-replay recurrent models (e.g. Inkling-2):
+    // build_conv_state_store wrote node u's post-node conv history into rollback slot u.
+    const int32_t u_last = path_nodes[n_path - 1];
+    if (u_last < 0 || (uint32_t) u_last > n_rs_seq) {
+        return false;
+    }
+    cell.pos    = pos_start + n_path - 1;
+    cell.rs_max = 0;
+    set_rs_idx(seq_id, (uint32_t) u_last);
     return true;
 }
 

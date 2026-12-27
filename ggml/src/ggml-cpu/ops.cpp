@@ -643,6 +643,51 @@ static void ggml_compute_forward_dup_from_q_to_bf16(
     }
 }
 
+template<typename src_t, typename dst_t>
+static void ggml_compute_forward_dup_int(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(ggml_nelements(dst) == ggml_nelements(src0));
+    GGML_TENSOR_UNARY_OP_LOCALS
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        const int64_t ne = ggml_nelements(src0);
+        const int64_t dr = (ne + nth - 1) / nth;
+        const int64_t i0 = dr * ith;
+        const int64_t i1 = MIN(i0 + dr, ne);
+        const src_t * sptr = (const src_t *) src0->data;
+        dst_t * dptr = (dst_t *) dst->data;
+        for (int64_t i = i0; i < i1; ++i) {
+            dptr[i] = static_cast<dst_t>(sptr[i]);
+        }
+        return;
+    }
+
+    if (ith != 0) {
+        return;
+    }
+    int64_t id = 0;
+    for (int64_t i03 = 0; i03 < ne03; i03++) {
+        for (int64_t i02 = 0; i02 < ne02; i02++) {
+            for (int64_t i01 = 0; i01 < ne01; i01++) {
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    const src_t val = *(const src_t *) ((const char *) src0->data + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03);
+                    const int64_t i3 = id / (ne2*ne1*ne0);
+                    const int64_t i2 = (id - i3*ne2*ne1*ne0) / (ne1*ne0);
+                    const int64_t i1 = (id - i3*ne2*ne1*ne0 - i2*ne1*ne0) / ne0;
+                    const int64_t i0 = id - i3*ne2*ne1*ne0 - i2*ne1*ne0 - i1*ne0;
+                    *(dst_t *) ((char *) dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3) = static_cast<dst_t>(val);
+                    ++id;
+                }
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_dup(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -690,6 +735,13 @@ void ggml_compute_forward_dup(
         case GGML_TYPE_I32:
             {
                 if (dst->type == GGML_TYPE_F32) ggml_compute_forward_dup_flt<int32_t, float>(params, dst);
+                else if (dst->type == GGML_TYPE_I64) ggml_compute_forward_dup_int<int32_t, int64_t>(params, dst);
+                else GGML_ABORT("not implemented");
+            } break;
+        case GGML_TYPE_I64:
+            {
+                if (dst->type == GGML_TYPE_I32) ggml_compute_forward_dup_int<int64_t, int32_t>(params, dst);
+                else if (dst->type == GGML_TYPE_F32) ggml_compute_forward_dup_int<int64_t, float>(params, dst);
                 else GGML_ABORT("not implemented");
             } break;
         default:

@@ -1345,6 +1345,10 @@ extern "C" {
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
 
+    // Inkling-2-Loop early-exit pass cap (0 = model default, 1..n_passes)
+    LLAMA_API void    llama_set_inkling_max_passes(struct llama_context * ctx, int32_t max_passes);
+    LLAMA_API int32_t llama_get_inkling_max_passes(const struct llama_context * ctx);
+
     // MoE expert usage tracking
     // Enable/disable tracking of which MoE experts are selected during inference.
     // When enabled, each call to decode() accumulates per-layer expert hit counts.

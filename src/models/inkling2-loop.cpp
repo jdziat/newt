@@ -307,7 +307,10 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     // every pass starts from the prelude output
     auto * prelude = cur;
     const auto prelude_blocks = blocks;
-    for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
+    const uint32_t n_passes_eff = (cparams.inkling_max_passes > 0 && (uint32_t) cparams.inkling_max_passes < m.n_passes)
+        ? (uint32_t) cparams.inkling_max_passes
+        : m.n_passes;
+    for (uint32_t pass = 0; pass < n_passes_eff; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
         ggml_tensor * bank_out = nullptr;
@@ -333,7 +336,12 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
-    GGML_ASSERT(visit == n_layer);
+    GGML_ASSERT(visit == m.n_phys + (int) (n_passes_eff - 1)*(end - start));
+    // When running early-exit passes (< m.n_passes), alias unvisited slots to the final
+    // pre-tail visit so DSpark/DFlash2 extract_layers targeting deeper visits remain valid.
+    for (int v = visit; v < (int) n_layer; ++v) {
+        res->t_layer_inp[v] = res->t_layer_inp[visit - 1];
+    }
     build_output(cur, blocks);
 }
 
