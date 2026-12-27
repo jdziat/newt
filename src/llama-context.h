@@ -102,6 +102,7 @@ struct llama_context {
     float * get_embeddings_nextn_ith(int32_t i);
 
     float * get_embeddings_layer_inp(uint32_t lid);
+    int32_t get_embeddings_layer_inp_n_tokens(uint32_t lid) const;
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
@@ -521,6 +522,7 @@ private:
 
     // host buffers for output layer input embeddings, per layer
     std::vector<buffer_view<float>> embd_layer_inp;
+    std::vector<size_t>             embd_layer_inp_n_tokens;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     // pre-norm hidden state used by MTP / Medusa

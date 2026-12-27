@@ -255,6 +255,7 @@ llama_context::llama_context(
     cparams.embeddings_nextn_dev      = false;
     cparams.ctx_state_src             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
+    embd_layer_inp_n_tokens.assign(hparams.n_layer() + 1, 0);
 
     cparams.ctx_type          = params.ctx_type;
     cparams.rope_scaling_type = params.rope_scaling_type;
@@ -1904,6 +1905,15 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
     GGML_ASSERT(lid < embd_layer_inp.size() && embd_layer_inp[lid].has_data());
 
     return embd_layer_inp[lid].data;
+}
+
+int32_t llama_context::get_embeddings_layer_inp_n_tokens(uint32_t lid) const {
+    if (lid >= embd_layer_inp.size() || !embd_layer_inp[lid].has_data()) {
+        return 0;
+    }
+    const size_t cap_rows = embd_layer_inp[lid].size / std::max<size_t>(1, model.hparams.n_embd);
+    const size_t n_rows   = std::min(embd_layer_inp_n_tokens[lid], cap_rows);
+    return (int32_t) n_rows;
 }
 
 llama_token llama_context::get_sampled_token_ith(int32_t idx) {
@@ -4114,6 +4124,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
     bool extracted = false;
+    if (token_offset == 0) {
+        std::fill(embd_layer_inp_n_tokens.begin(), embd_layer_inp_n_tokens.end(), 0);
+    }
     if (cparams.embeddings_layer_inp_dev) {
         return extracted;
     }
@@ -4143,6 +4156,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+        embd_layer_inp_n_tokens[il] = token_offset + n_tokens;
         extracted = true;
     }
     return extracted;
@@ -7482,6 +7496,10 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
     ctx->synchronize();
 
     return ctx->get_embeddings_layer_inp(lid);
+}
+
+int32_t llama_get_embeddings_layer_inp_n_tokens(const llama_context * ctx, uint32_t lid) {
+    return ctx ? ctx->get_embeddings_layer_inp_n_tokens(lid) : 0;
 }
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {

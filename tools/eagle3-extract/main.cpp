@@ -3,6 +3,7 @@
 
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
 LLAMA_API bool llama_set_embeddings_layer_inp_hc_gated(struct llama_context * ctx, bool value);
+LLAMA_API int32_t llama_get_embeddings_layer_inp_n_tokens(const struct llama_context * ctx, uint32_t lid);
 
 #include <cstdio>
 #include <cstdint>
@@ -400,13 +401,19 @@ int main(int argc, char ** argv) {
 
             // Extract features for ALL tokens in this batch
             int32_t n_extract = batch_size;
-            if (!use_layer_inp) {
-                int32_t n_layer_tokens = llama_get_layer_output_n_tokens(ctx, layer_indices[0]);
+            for (int l = 0; l < n_feature_layers; l++) {
+                int32_t n_layer_tokens = use_layer_inp
+                    ? llama_get_embeddings_layer_inp_n_tokens(ctx, (uint32_t)layer_indices[l])
+                    : llama_get_layer_output_n_tokens(ctx, layer_indices[l]);
                 if (n_layer_tokens != batch_size) {
-                    fprintf(stderr, "\nwarning: layer output has %d tokens, batch has %d\n",
-                        n_layer_tokens, batch_size);
+                    fprintf(stderr, "\nwarning: layer %d output has %d tokens, batch has %d\n",
+                        layer_indices[l], n_layer_tokens, batch_size);
                 }
-                n_extract = std::min(batch_size, n_layer_tokens);
+                n_extract = std::min(n_extract, n_layer_tokens);
+            }
+            if (n_extract <= 0) {
+                fprintf(stderr, "\nerror: no layer tokens captured for batch at token %zu\n", i + ctx_pos);
+                goto done;
             }
 
             float * layer_outs[EAGLE3_MAX_LAYERS] = {nullptr};

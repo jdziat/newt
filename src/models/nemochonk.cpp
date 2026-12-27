@@ -460,7 +460,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * conv_out = ggml_ssm_conv(ctx0, conv, l.ssm_conv1d);
-    if (inp && inp->mctx && s == 1 && inp->mctx->get_spec_tree_n() > 0 && inp->mctx->get_spec_tree_n() == t) {
+    if (s == 1 && inp->mctx->get_spec_tree_n() > 0 && inp->mctx->get_spec_tree_n() == t) {
         ggml_set_tree_parents(conv_out, inp->mctx->get_spec_tree_parents(), inp->mctx->get_spec_tree_n());
         inp->tree_conv_nodes.push_back({ conv_out, 1 });
     }
@@ -494,7 +494,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
-    if (v * 2 == d && out && out->view_src && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
+    if (v * 2 == d && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
         ggml_set_gdn_half_v(out->view_src, true);
     }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
