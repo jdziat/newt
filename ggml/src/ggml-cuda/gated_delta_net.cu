@@ -22,7 +22,7 @@ struct gdn_replay_args {
     int             n_pend;
     bool            keep;  // write the state after the replay, not the final one
     int             n_rep_idx;
-    uint8_t         rep_idx[16];
+    uint8_t         rep_idx[48];
 
     // optional: store the k, v, g, beta inputs of the new tokens (fused cpys)
     float *         st[4];
@@ -778,6 +778,8 @@ static void ggml_cuda_op_gated_delta_net_t(
     const int32_t tree_meta = ggml_get_op_params_i32(dst, 3);
     const int32_t n_tree    = tree_meta & 0xff;
     const int32_t n_rep_idx = (tree_meta >> 8) & 0xff;
+    const int32_t rep_str   = (tree_meta >> 16) & 0xf;
+    const int32_t eff_str   = (rep_str > 1) ? rep_str : 1;
 
     // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
     float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
@@ -810,10 +812,15 @@ static void ggml_cuda_op_gated_delta_net_t(
         rep.sg3       = src_pgb->nb[3] / sizeof(float);
         rep.n_pend    = ggml_get_op_params_i32(dst, 1);
         rep.keep      = ggml_get_op_params_i32(dst, 2) != 0;
-        rep.n_rep_idx = n_rep_idx;
+        rep.n_rep_idx = n_rep_idx * eff_str;
         if (n_rep_idx > 0) {
-            GGML_ASSERT(n_rep_idx <= 16);
-            memcpy(rep.rep_idx, ((const uint8_t *) dst->op_params) + GGML_GDN_REP_PARAMS_OFFSET, (size_t) n_rep_idx);
+            GGML_ASSERT(n_rep_idx <= 16 && rep.n_rep_idx <= 48);
+            const uint8_t * raw_idx = ((const uint8_t *) dst->op_params) + GGML_GDN_REP_PARAMS_OFFSET;
+            for (int r = 0; r < n_rep_idx; ++r) {
+                for (int st = 0; st < eff_str; ++st) {
+                    rep.rep_idx[r * eff_str + st] = (uint8_t) ((uint32_t) raw_idx[r] * (uint32_t) eff_str + (uint32_t) st);
+                }
+            }
         }
         if (cache != nullptr) {
             for (int i = 0; i < 4; ++i) {

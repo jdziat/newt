@@ -10473,6 +10473,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             const int32_t tree_meta = ggml_get_op_params_i32(op, 3);
             const int32_t n_tree    = tree_meta & 0xff;
             const int32_t n_rep_idx = (tree_meta >> 8) & 0xff;
+            const int32_t rep_str   = (tree_meta >> 16) & 0xf;
+            const int32_t eff_str   = (rep_str > 1) ? rep_str : 1;
             const int32_t K         = ggml_get_op_params_i32(op, 0);
             if (n_tree > 0) {
                 const ggml_tensor * v = op->src[2];
@@ -10483,7 +10485,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
             if (n_rep_idx > 0) {
-                if (op->src[6] == nullptr || K != 1 || n_rep_idx > 16) {
+                if (op->src[6] == nullptr || K != 1 || n_rep_idx > 16 || n_rep_idx * eff_str > 48) {
                     return false;
                 }
             }

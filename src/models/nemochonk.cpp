@@ -278,8 +278,26 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
+        const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
+            if (cparams.embeddings_layer_inp_hc_gated && model.hc_head_read) {
+                // HyperDFlash gated residual reduction via NemoChonk's learned hc_head_read + output_norm
+                res->t_layer_inp[il] = read(model.hc_head_read, model.output_norm, -1);
+            } else {
+                // Unweighted stream mean across the 3 HC streams -> [n_embd, n_tokens]
+                auto * s_mean = ggml_scale(ctx0, ggml_sum_rows(ctx0, streams), 1.0f / (float) n_stream);
+                res->t_layer_inp[il] = ggml_reshape_2d(ctx0, s_mean, n_embd, n_tokens);
+            }
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+        if (tap_layer_inp && cparams.embeddings_layer_inp_attn) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+        }
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
         if (hparams.is_recr(il)) {
@@ -310,7 +328,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         }
         cb(streams, "l_out", il);
     }
-    return read(model.hc_head_read, model.output_norm, -1);
+    auto * final_h = read(model.hc_head_read, model.output_norm, -1);
+    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        // Post-final-layer normalized hidden state ("input" of lm_head, lid == n_layer)
+        res->t_layer_inp[n_layer] = final_h;
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+    }
+    return final_h;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp) {
@@ -434,7 +459,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
                              ggml_concat(ctx0, build_lora_mm(l.wk, x), build_lora_mm(l.wv, x), 0), 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
-    auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+    auto * conv_out = ggml_ssm_conv(ctx0, conv, l.ssm_conv1d);
+    if (inp && inp->mctx && s == 1 && inp->mctx->get_spec_tree_n() > 0 && inp->mctx->get_spec_tree_n() == t) {
+        ggml_set_tree_parents(conv_out, inp->mctx->get_spec_tree_parents(), inp->mctx->get_spec_tree_n());
+        inp->tree_conv_nodes.push_back({ conv_out, 1 });
+    }
+    auto * mixed = ggml_silu(ctx0, conv_out);
 
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
@@ -464,6 +494,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+    if (v * 2 == d && out && out->view_src && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
+        ggml_set_gdn_half_v(out->view_src, true);
+    }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, ggml_silu(ctx0, build_lora_mm(l.wg, x)), out);

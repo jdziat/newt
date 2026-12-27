@@ -1,6 +1,9 @@
 #include "llama.h"
 #include "common.h"
 
+LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
+LLAMA_API bool llama_set_embeddings_layer_inp_hc_gated(struct llama_context * ctx, bool value);
+
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +27,7 @@ struct extract_params {
     int32_t n_ctx       = 2048;
     int32_t n_gpu_layers = -1;  // auto (offload all)
     int32_t n_batch     = 512;
+    std::string target_feature_tap; // "", "layer_input", "attn_input", or "hc_gated" (HyperDFlash)
 };
 
 static void print_usage(const char * argv0) {
@@ -35,8 +39,9 @@ static void print_usage(const char * argv0) {
     fprintf(stderr, "  --output PATH        path for output .features file (required)\n");
     fprintf(stderr, "  --layers L0,L1,...    comma-separated layer indices, 1-%d layers (default: auto 3)\n", EAGLE3_MAX_LAYERS);
     fprintf(stderr, "  --ctx-size N         context size (default: 2048)\n");
-    fprintf(stderr, "  --n-gpu-layers N     GPU layers to offload (default: all)\n");
-    fprintf(stderr, "  --batch-size N       batch size for processing (default: 512)\n");
+    fprintf(stderr, "  --n-gpu-layers N         GPU layers to offload (default: all)\n");
+    fprintf(stderr, "  --batch-size N           batch size for processing (default: 512)\n");
+    fprintf(stderr, "  --target-feature-tap T   tap layer_inp via layer_input|attn_input|hc_gated (HyperDFlash)\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Auto layer selection: picks layers at 1/4, 1/2, 3/4 of model depth.\n");
     fprintf(stderr, "\n");
@@ -85,6 +90,8 @@ static bool parse_args(int argc, char ** argv, extract_params & params) {
             params.n_gpu_layers = std::atoi(argv[++i]);
         } else if (arg == "--batch-size" && i + 1 < argc) {
             params.n_batch = std::atoi(argv[++i]);
+        } else if (arg == "--target-feature-tap" && i + 1 < argc) {
+            params.target_feature_tap = argv[++i];
         } else {
             fprintf(stderr, "error: unknown argument '%s'\n", arg.c_str());
             print_usage(argv[0]);
@@ -209,11 +216,12 @@ int main(int argc, char ** argv) {
             layer_indices[i] = params.layer_indices[i];
         }
 
-        // Validate
+        // Validate (layer_inp mode allows lid == n_layers to tap post-final-layer hidden state before lm_head)
+        const int32_t max_lid = params.target_feature_tap.empty() ? (n_layers - 1) : n_layers;
         for (int i = 0; i < n_feature_layers; i++) {
-            if (layer_indices[i] < 0 || layer_indices[i] >= n_layers) {
-                fprintf(stderr, "error: layer index %d out of range [0, %d)\n",
-                    layer_indices[i], n_layers);
+            if (layer_indices[i] < 0 || layer_indices[i] > max_lid) {
+                fprintf(stderr, "error: layer index %d out of range [0, %d]\n",
+                    layer_indices[i], max_lid);
                 llama_model_free(model);
                 return 1;
             }
@@ -237,12 +245,36 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Configure layer output capture
-    if (llama_set_layer_output_indices(ctx, layer_indices, n_feature_layers) != 0) {
-        fprintf(stderr, "error: failed to set layer output indices\n");
-        llama_free(ctx);
-        llama_model_free(model);
-        return 1;
+    const bool use_layer_inp = !params.target_feature_tap.empty();
+    if (use_layer_inp) {
+        for (int i = 0; i < n_feature_layers; i++) {
+            llama_set_embeddings_layer_inp(ctx, (uint32_t)layer_indices[i], true);
+        }
+        if (params.target_feature_tap == "hc_gated") {
+            if (!llama_set_embeddings_layer_inp_hc_gated(ctx, true)) {
+                fprintf(stderr, "error: --target-feature-tap hc_gated not supported by this model\n");
+                llama_free(ctx);
+                llama_model_free(model);
+                return 1;
+            }
+        } else if (params.target_feature_tap == "attn_input") {
+            if (!llama_set_embeddings_layer_inp_attn(ctx, true)) {
+                fprintf(stderr, "error: --target-feature-tap attn_input not supported by this model\n");
+                llama_free(ctx);
+                llama_model_free(model);
+                return 1;
+            }
+        }
+        fprintf(stderr, "Using layer_inp tap '%s' across %d layers\n",
+                params.target_feature_tap.c_str(), n_feature_layers);
+    } else {
+        // Configure layer output capture
+        if (llama_set_layer_output_indices(ctx, layer_indices, n_feature_layers) != 0) {
+            fprintf(stderr, "error: failed to set layer output indices\n");
+            llama_free(ctx);
+            llama_model_free(model);
+            return 1;
+        }
     }
 
     // Get vocab for tokenization
@@ -318,7 +350,9 @@ int main(int argc, char ** argv) {
     }
 
     // Process tokens in batches for fast prompt eval, capturing all token features
-    llama_set_layer_output_all_tokens(ctx, true);
+    if (!use_layer_inp) {
+        llama_set_layer_output_all_tokens(ctx, true);
+    }
 
     uint64_t tokens_extracted = 0;
     std::vector<int32_t> extracted_token_ids;
@@ -340,33 +374,40 @@ int main(int argc, char ** argv) {
         for (int32_t ctx_pos = 0; ctx_pos < ctx_remaining; ) {
             int32_t batch_size = std::min(n_batch, ctx_remaining - ctx_pos);
 
-            llama_batch batch = llama_batch_get_one(&all_tokens[i + ctx_pos], batch_size);
+            llama_batch batch = llama_batch_init(batch_size, 0, 1);
+            for (int32_t t = 0; t < batch_size; t++) {
+                batch.token[t]     = all_tokens[i + ctx_pos + t];
+                batch.pos[t]       = ctx_pos + t;
+                batch.n_seq_id[t]  = 1;
+                batch.seq_id[t][0] = 0;
+                batch.logits[t]    = use_layer_inp ? 1 : (t == batch_size - 1 ? 1 : 0);
+            }
+            batch.n_tokens = batch_size;
 
             int ret = llama_decode(ctx, batch);
+            llama_batch_free(batch);
             if (ret != 0) {
                 fprintf(stderr, "error: decode failed at token %zu (ret=%d)\n", i + ctx_pos, ret);
                 goto done;
             }
 
             // Extract features for ALL tokens in this batch
-            // Check actual token count in layer output (may differ from batch_size for hybrid models)
-            int32_t n_layer_tokens = llama_get_layer_output_n_tokens(ctx, layer_indices[0]);
-            if (n_layer_tokens != batch_size) {
-                fprintf(stderr, "\nwarning: layer output has %d tokens, batch has %d\n",
-                    n_layer_tokens, batch_size);
+            int32_t n_extract = batch_size;
+            if (!use_layer_inp) {
+                int32_t n_layer_tokens = llama_get_layer_output_n_tokens(ctx, layer_indices[0]);
+                if (n_layer_tokens != batch_size) {
+                    fprintf(stderr, "\nwarning: layer output has %d tokens, batch has %d\n",
+                        n_layer_tokens, batch_size);
+                }
+                n_extract = std::min(batch_size, n_layer_tokens);
             }
-            int32_t n_extract = std::min(batch_size, n_layer_tokens);
 
-            // Hoist layer-output fetches OUTSIDE the per-token loop.
-            // llama_get_layer_output() calls ctx->synchronize() internally;
-            // the previous inner-loop call did this n_extract * n_feature_layers
-            // times per batch (e.g. 1536 syncs for batch=512, 3 layers) which
-            // serialized the kernel queue and limited extract to ~100 tok/s.
-            // After hoisting we do exactly n_feature_layers (3) syncs per batch.
             float * layer_outs[EAGLE3_MAX_LAYERS] = {nullptr};
             bool ok = true;
             for (int l = 0; l < n_feature_layers; l++) {
-                layer_outs[l] = llama_get_layer_output(ctx, layer_indices[l]);
+                layer_outs[l] = use_layer_inp
+                    ? llama_get_embeddings_layer_inp(ctx, (uint32_t)layer_indices[l])
+                    : llama_get_layer_output(ctx, layer_indices[l]);
                 if (!layer_outs[l]) {
                     fprintf(stderr, "error: layer output %d (layer %d) is null\n", l, layer_indices[l]);
                     ok = false;

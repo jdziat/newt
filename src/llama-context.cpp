@@ -2168,8 +2168,11 @@ bool llama_context::set_embeddings_layer_inp_hc_gated(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
     // HyperDFlash gated residual reduction requires a hyper-connection target with hc_head weights
-    if (value && (model.arch != LLM_ARCH_QWEN4EXP ||
-                  !model.hc_head_norm || !model.hc_head_down || !model.hc_head_up)) {
+    const bool has_qwen4_hc     = (model.arch == LLM_ARCH_QWEN4EXP &&
+                                   model.hc_head_norm && model.hc_head_down && model.hc_head_up);
+    const bool has_nemochonk_hc = (model.arch == LLM_ARCH_NEMOCHONK &&
+                                   model.hc_head_read != nullptr);
+    if (value && !has_qwen4_hc && !has_nemochonk_hc) {
         return false;
     }
 

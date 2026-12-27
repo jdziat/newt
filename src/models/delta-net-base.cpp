@@ -271,15 +271,28 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
-    if (n_seqs == 1 && n_steps == 1) {
+    if (n_seqs == 1) {
         inp->tree_gdn_nodes.push_back(result);
         const auto & tree_rep = mctx_cur->get_rs_tree_rep(0);
         if (!tree_rep.empty()) {
-            ggml_set_gdn_rep_indices(result, tree_rep.data(), (int32_t) tree_rep.size());
+            ggml_set_gdn_rep_indices_strided(result, tree_rep.data(), (int32_t) tree_rep.size(), (int32_t) n_steps);
         }
         const int32_t n_tree = mctx_cur->get_spec_tree_n();
-        if (n_tree > 0 && n_tree == n_seq_tokens) {
-            ggml_set_tree_parents(result, mctx_cur->get_spec_tree_parents(), n_tree);
+        if (n_tree > 0 && n_tree == n_seq_tokens && (int64_t) n_tree * n_steps <= GGML_TREE_MAX_NODES) {
+            if (n_steps == 1) {
+                ggml_set_tree_parents(result, mctx_cur->get_spec_tree_parents(), n_tree);
+            } else {
+                const int32_t * parents = mctx_cur->get_spec_tree_parents();
+                std::vector<int32_t> p_exp((size_t) ((int64_t) n_tree * n_steps), -1);
+                for (int32_t u = 0; u < n_tree; ++u) {
+                    const int32_t pu = parents[u];
+                    p_exp[(size_t) (u * n_steps)] = (pu < 0) ? -1 : (pu * (int32_t) n_steps + (int32_t) (n_steps - 1));
+                    for (int64_t st = 1; st < n_steps; ++st) {
+                        p_exp[(size_t) (u * n_steps + st)] = u * (int32_t) n_steps + (int32_t) (st - 1);
+                    }
+                }
+                ggml_set_tree_parents(result, p_exp.data(), (int32_t) p_exp.size());
+            }
         }
     }
 
