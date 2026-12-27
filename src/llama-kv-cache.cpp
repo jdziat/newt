@@ -4,13 +4,18 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-kv-compress.h"
+#include "llama-duo-shadowkv.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -80,10 +85,11 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+    const llama_kv_compress_params * kv_compress) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
-    attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
+    attn_rot_bufs(no_alloc), duo_bufs(no_alloc), kv_2kb_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
     v_cells(*v_cells_impl) {
@@ -114,7 +120,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(8u*(1 + n_stream)*n_layer*ggml_tensor_overhead()) + 32u*ggml_tensor_overhead(),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -161,6 +167,73 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
+
+    // Peek 2KB Token adapter header if requested so we can skip full per-layer K/V allocation
+    bool use_2kb = false;
+    llama_2kb_file_header hdr_2kb = {};
+    if (kv_compress && !kv_compress->kv_2kb_adapter_path.empty() && !v_trans && !is_mla && !is_indexer && !other) {
+        std::ifstream f(kv_compress->kv_2kb_adapter_path, std::ios::binary);
+        if (f && f.read((char *) &hdr_2kb, sizeof(hdr_2kb))) {
+            const uint32_t max_layers = std::max(hparams.n_layer_all, hparams.n_layer_cache());
+            bool dims_ok = hdr_2kb.magic == LLAMA_2KB_MAGIC &&
+                           hdr_2kb.version == LLAMA_2KB_VERSION &&
+                           hdr_2kb.n_layers > 0 && hdr_2kb.n_layers <= max_layers &&
+                           hdr_2kb.d_head > 0 && hdr_2kb.d_head <= 1024u &&
+                           hdr_2kb.n_head_kv > 0 && hdr_2kb.n_head_kv <= 1024u &&
+                           hdr_2kb.d_lat > 0 && hdr_2kb.d_lat <= 65536u && (hdr_2kb.d_lat % 32u) == 0 &&
+                           hdr_2kb.slice_blocks > 0 && hdr_2kb.slice_blocks <= hdr_2kb.d_lat / 32u;
+            if (dims_ok) {
+                uint32_t n_matched = 0;
+                for (uint32_t il = 0; il < n_layer; ++il) {
+                    const uint32_t pil = il < hparams.n_layer_all ? il : hparams.physical_layer(il);
+                    if (!hparams.has_kv(pil) || (filter && !filter(il))) {
+                        continue;
+                    }
+                    if (hparams.n_embd_head_k(pil) != hdr_2kb.d_head ||
+                        hparams.n_embd_head_v(pil) != hdr_2kb.d_head ||
+                        hparams.n_head_kv(pil)     != hdr_2kb.n_head_kv) {
+                        dims_ok = false;
+                        break;
+                    }
+                    n_matched++;
+                }
+                if (n_matched == 0) {
+                    dims_ok = false;
+                }
+            }
+            if (dims_ok) {
+                use_2kb             = true;
+                kv_2kb_d_lat        = (int32_t) hdr_2kb.d_lat;
+                kv_2kb_slice_blocks = (int32_t) hdr_2kb.slice_blocks;
+            } else {
+                LLAMA_LOG_ERROR("%s: invalid or incompatible 2KB adapter header in '%s' (n_layers=%u, n_head_kv=%u, d_head=%u, d_lat=%u, slice_blocks=%u)\n",
+                        __func__, kv_compress->kv_2kb_adapter_path.c_str(),
+                        hdr_2kb.n_layers, hdr_2kb.n_head_kv, hdr_2kb.d_head, hdr_2kb.d_lat, hdr_2kb.slice_blocks);
+            }
+        } else {
+            LLAMA_LOG_ERROR("%s: failed to open 2KB adapter '%s'\n", __func__, kv_compress->kv_2kb_adapter_path.c_str());
+        }
+    }
+
+    // Resolve FP16 exact sink + recent bypass capacities
+    const bool is_compressed_kv =
+        type_k == GGML_TYPE_OSCAR2 || type_k == GGML_TYPE_TQ2_QJL || type_k == GGML_TYPE_TQ3_QJL ||
+        type_v == GGML_TYPE_OSCAR2 || type_v == GGML_TYPE_TQ2_QJL || type_v == GGML_TYPE_TQ3_QJL;
+    if (!v_trans && !is_mla && !is_indexer && !other) {
+        const int32_t req_sink   = kv_compress ? kv_compress->kv_sink   : -1;
+        const int32_t req_recent = kv_compress ? kv_compress->kv_recent : -1;
+        kv_exact_sink   = (req_sink   < 0) ? ((is_compressed_kv || use_2kb) ? 4u  : 0u) : (uint32_t) std::max(0, req_sink);
+        kv_exact_recent = (req_recent < 0) ? ((is_compressed_kv || use_2kb) ? 64u : 0u) : (uint32_t) std::max(0, req_recent);
+        if (use_2kb) {
+            const uint32_t min_ubatch = kv_compress && kv_compress->n_ubatch > 0 ? kv_compress->n_ubatch : 512u;
+            kv_exact_recent = std::max(kv_exact_recent, min_ubatch);
+        }
+        kv_exact_cap = kv_exact_sink + kv_exact_recent;
+        if (kv_exact_cap > 0) {
+            exact_slot_cell.assign(n_stream, std::vector<int32_t>(kv_exact_cap, -1));
+            exact_ring_head.assign(n_stream, 0u);
+        }
+    }
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -247,14 +320,29 @@ llama_kv_cache::llama_kv_cache(
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
 
-        const bool has_k = true;
-        const bool has_v = !is_mla;
+        const bool has_k = !use_2kb;
+        const bool has_v = !is_mla && !use_2kb;
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+
+        if (use_2kb && !codes_2kb) {
+            const int64_t row_bytes = ((int64_t) kv_2kb_d_lat / 32) * 18;
+            codes_2kb = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, row_bytes, kv_size, n_stream);
+            ggml_format_name(codes_2kb, "cache_%s2kb_codes", name_tag);
+        }
+
+        ggml_tensor * k_exact = nullptr;
+        ggml_tensor * v_exact = nullptr;
+        if (kv_exact_cap > 0) {
+            k_exact = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd_k_gqa, kv_exact_cap + 1, n_stream);
+            v_exact = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd_v_gqa, kv_exact_cap + 1, n_stream);
+            ggml_format_name(k_exact, "cache_%sk_exact_l%d", name_tag, il);
+            ggml_format_name(v_exact, "cache_%sv_exact_l%d", name_tag, il);
+        }
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
@@ -285,7 +373,20 @@ llama_kv_cache::llama_kv_cache(
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[pil].k_cache_s, model.layers[pil].v_cache_s, sk, d_sketch, k_stream, v_stream, sk_stream, });
+        kv_layer layer{};
+        layer.il        = il;
+        layer.k         = k;
+        layer.v         = v;
+        layer.k_scale   = model.layers[pil].k_cache_s;
+        layer.v_scale   = model.layers[pil].v_cache_s;
+        layer.sk        = sk;
+        layer.d_sketch  = d_sketch;
+        layer.k_stream  = std::move(k_stream);
+        layer.v_stream  = std::move(v_stream);
+        layer.sk_stream = std::move(sk_stream);
+        layer.k_exact   = k_exact;
+        layer.v_exact   = v_exact;
+        layers.push_back(std::move(layer));
     }
 
     if (reuse) {
@@ -413,8 +514,29 @@ llama_kv_cache::llama_kv_cache(
 
     init_rotation(name_tag);
 
+    if (kv_compress && !kv_compress->oscar_rot_path.empty() && !other && !is_indexer) {
+        init_oscar_rotations(kv_compress->oscar_rot_path, name_tag);
+    }
+    if (kv_compress && !kv_compress->duo_attn_mask_path.empty() && !other && !is_indexer) {
+        init_duo_attn(kv_compress->duo_attn_mask_path, kv_compress->duo_sink, kv_compress->duo_window, name_tag);
+    }
+    if (use_2kb && kv_compress) {
+        init_2kb_adapter(kv_compress->kv_2kb_adapter_path, name_tag);
+    }
+    if (kv_exact_cap > 0) {
+        LLAMA_LOG_INFO("%s: FP16 exact bypass enabled: sink = %u, recent = %u (cap = %u rows/layer)\n",
+                __func__, kv_exact_sink, kv_exact_recent, kv_exact_cap);
+    }
+
     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
+}
+
+llama_kv_cache::~llama_kv_cache() {
+    if (duo_state) {
+        llama_duo_attn_free(duo_state);
+        duo_state = nullptr;
+    }
 }
 
 void llama_kv_cache::init_rotation(const char * name_tag) {
@@ -465,6 +587,357 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+void llama_kv_cache::init_oscar_rotations(const std::string & path, const char * name_tag) {
+    if (layers.empty()) {
+        return;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        LLAMA_LOG_ERROR("%s: failed to open OSCAR rotation file '%s'\n", __func__, path.c_str());
+        return;
+    }
+    llama_oscar_file_header hdr = {};
+    if (!f.read((char *) &hdr, sizeof(hdr)) || hdr.magic != LLAMA_OSCAR_MAGIC || hdr.version != LLAMA_OSCAR_VERSION) {
+        LLAMA_LOG_ERROR("%s: invalid OSCAR rotation file '%s'\n", __func__, path.c_str());
+        return;
+    }
+    const uint32_t max_layers = std::max(hparams.n_layer_all, hparams.n_layer_cache());
+    if (hdr.d_head == 0 || hdr.d_head > 1024u || hdr.n_layers == 0 || hdr.n_layers > max_layers) {
+        LLAMA_LOG_ERROR("%s: invalid OSCAR rotation dimensions (d_head=%u, n_layers=%u) in '%s'\n",
+                __func__, hdr.d_head, hdr.n_layers, path.c_str());
+        return;
+    }
+
+    const size_t mat_elems = (size_t) hdr.d_head * (size_t) hdr.d_head;
+    std::unordered_map<uint32_t, std::vector<float>> rot_k_data;
+    std::unordered_map<uint32_t, std::vector<float>> rot_v_data;
+    for (uint32_t i = 0; i < hdr.n_layers; ++i) {
+        uint32_t il = 0;
+        std::vector<float> rk(mat_elems), rv(mat_elems);
+        if (!f.read((char *) &il, sizeof(il)) ||
+            !f.read((char *) rk.data(), mat_elems * sizeof(float)) ||
+            !f.read((char *) rv.data(), mat_elems * sizeof(float))) {
+            LLAMA_LOG_ERROR("%s: truncated OSCAR rotation file '%s' at entry %u\n", __func__, path.c_str(), i);
+            return;
+        }
+        rot_k_data[il] = std::move(rk);
+        rot_v_data[il] = std::move(rv);
+    }
+
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+    uint32_t n_loaded = 0;
+    for (auto & layer : layers) {
+        auto it_k = rot_k_data.find(layer.il);
+        if (it_k == rot_k_data.end()) {
+            continue;
+        }
+        const uint32_t pil = layer.il < hparams.n_layer_all ? layer.il : hparams.physical_layer(layer.il);
+        if (hparams.n_embd_head_k(pil) != hdr.d_head || hparams.n_embd_head_v(pil) != hdr.d_head) {
+            continue;
+        }
+        auto * ref_t = layer.k ? layer.k : (layer.k_exact ? layer.k_exact : codes_2kb);
+        if (!ref_t || !ref_t->buffer) {
+            continue;
+        }
+        const auto buft = ggml_backend_buffer_get_type(ref_t->buffer);
+        auto & ctx = ctx_map[buft];
+        if (!ctx) {
+            ggml_init_params params = { 3 * layers.size() * ggml_tensor_overhead(), nullptr, true };
+            ctx.reset(ggml_init(params));
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for OSCAR rotation matrices");
+            }
+        }
+        layer.k_rot     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hdr.d_head, hdr.d_head);
+        layer.v_rot     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hdr.d_head, hdr.d_head);
+        layer.v_rot_inv = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hdr.d_head, hdr.d_head);
+        ggml_format_name(layer.k_rot,     "cache_%soscar_k_rot_l%d",     name_tag, layer.il);
+        ggml_format_name(layer.v_rot,     "cache_%soscar_v_rot_l%d",     name_tag, layer.il);
+        ggml_format_name(layer.v_rot_inv, "cache_%soscar_v_rot_inv_l%d", name_tag, layer.il);
+        n_loaded++;
+    }
+
+    if (n_loaded == 0) {
+        LLAMA_LOG_WARN("%s: OSCAR rotation file '%s' matched 0 layers (d_head=%u)\n", __func__, path.c_str(), hdr.d_head);
+        return;
+    }
+
+    for (auto & [buft, ctx] : ctx_map) {
+        auto * buf = attn_rot_bufs.emplace(std::move(ctx), buft, "OSCAR rotation matrices");
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+
+    if (!attn_rot_bufs.no_alloc) {
+        std::vector<float> rv_t(mat_elems);
+        for (const auto & layer : layers) {
+            auto it_k = rot_k_data.find(layer.il);
+            auto it_v = rot_v_data.find(layer.il);
+            if (it_k == rot_k_data.end() || !layer.k_rot || !layer.v_rot || !layer.v_rot_inv) {
+                continue;
+            }
+            const auto & rv = it_v->second;
+            for (uint32_t r = 0; r < hdr.d_head; ++r) {
+                for (uint32_t c = 0; c < hdr.d_head; ++c) {
+                    rv_t[(size_t) c * hdr.d_head + r] = rv[(size_t) r * hdr.d_head + c];
+                }
+            }
+            ggml_backend_tensor_set(layer.k_rot,     it_k->second.data(), 0, ggml_nbytes(layer.k_rot));
+            ggml_backend_tensor_set(layer.v_rot,     rv.data(),           0, ggml_nbytes(layer.v_rot));
+            ggml_backend_tensor_set(layer.v_rot_inv, rv_t.data(),         0, ggml_nbytes(layer.v_rot_inv));
+        }
+    }
+
+    oscar_rot_loaded = true;
+    LLAMA_LOG_INFO("%s: loaded calibrated OSCAR rotations for %u layers (d_head=%u) from '%s'\n",
+            __func__, n_loaded, hdr.d_head, path.c_str());
+}
+
+void llama_kv_cache::init_duo_attn(const std::string & path, int32_t sink, int32_t window, const char * name_tag) {
+    if (layers.empty()) {
+        return;
+    }
+    std::ifstream f(path);
+    if (!f) {
+        LLAMA_LOG_ERROR("%s: failed to open DuoAttention mask file '%s'\n", __func__, path.c_str());
+        return;
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    const std::string json_str = ss.str();
+
+    const uint32_t n_layers_total = std::max(hparams.n_layer_all, hparams.n_layer_cache());
+    uint32_t max_h_q  = 1;
+    uint32_t max_h_kv = 1;
+    for (const auto & layer : layers) {
+        const uint32_t pil = layer.il < hparams.n_layer_all ? layer.il : hparams.physical_layer(layer.il);
+        max_h_q  = std::max(max_h_q,  hparams.n_head(pil));
+        max_h_kv = std::max(max_h_kv, hparams.n_head_kv(pil));
+    }
+
+    llama_duo_attn_config cfg = llama_duo_attn_default_config();
+    cfg.n_layers   = (int32_t) n_layers_total;
+    cfg.n_heads    = (int32_t) max_h_q;
+    cfg.n_heads_kv = (int32_t) max_h_kv;
+    cfg.n_sink     = sink   > 0 ? sink   : 4;
+    cfg.n_window   = window > 0 ? window : 128;
+
+    // Optional retrieval_ratio override inside JSON
+    {
+        const size_t pos = json_str.find("\"retrieval_ratio\"");
+        if (pos != std::string::npos) {
+            const size_t colon = json_str.find(':', pos);
+            if (colon != std::string::npos) {
+                const float r = std::strtof(json_str.c_str() + colon + 1, nullptr);
+                if (r >= 0.0f && r <= 1.0f) {
+                    cfg.retrieval_ratio = r;
+                }
+            }
+        }
+    }
+
+    duo_state = llama_duo_attn_create(&cfg);
+    if (!duo_state || !llama_duo_attn_load_scores_json(duo_state, json_str.c_str())) {
+        LLAMA_LOG_ERROR("%s: failed to parse DuoAttention scores JSON from '%s'\n", __func__, path.c_str());
+        if (duo_state) {
+            llama_duo_attn_free(duo_state);
+            duo_state = nullptr;
+        }
+        return;
+    }
+
+    duo_sink   = cfg.n_sink;
+    duo_window = cfg.n_window;
+
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+    std::unordered_map<uint32_t, std::vector<int32_t>> sel_data;
+    int32_t n_ret_heads = 0, n_str_heads = 0;
+
+    for (auto & layer : layers) {
+        const uint32_t pil   = layer.il < hparams.n_layer_all ? layer.il : hparams.physical_layer(layer.il);
+        const uint32_t n_hq  = hparams.n_head(pil);
+        const uint32_t n_hkv = hparams.n_head_kv(pil);
+        const uint32_t gqa   = std::max(1u, n_hq / std::max(1u, n_hkv));
+
+        uint32_t n_ret = 0, n_str = 0;
+        std::vector<int32_t> sel(n_hq, 0);
+        for (uint32_t hq = 0; hq < n_hq; ++hq) {
+            const uint32_t hkv = std::min(hq / gqa, n_hkv - 1);
+            const bool is_ret = llama_duo_attn_is_retrieval(duo_state, (int32_t) layer.il, (int32_t) hkv);
+            sel[hq] = is_ret ? 0 : 1;
+            if (is_ret) { n_ret++; } else { n_str++; }
+        }
+        n_ret_heads += (int32_t) n_ret;
+        n_str_heads += (int32_t) n_str;
+
+        if (n_str == 0) {
+            layer.duo_mode = 0;
+        } else if (n_ret == 0) {
+            layer.duo_mode = 1;
+        } else {
+            layer.duo_mode = 2;
+            auto * ref_t = layer.k ? layer.k : (layer.k_exact ? layer.k_exact : codes_2kb);
+            const auto buft = (ref_t && ref_t->buffer) ? ggml_backend_buffer_get_type(ref_t->buffer) : ggml_backend_cpu_buffer_type();
+            auto & ctx = ctx_map[buft];
+            if (!ctx) {
+                ggml_init_params params = { layers.size() * ggml_tensor_overhead() + 8 * ggml_tensor_overhead(), nullptr, true };
+                ctx.reset(ggml_init(params));
+                if (!ctx) {
+                    throw std::runtime_error("failed to create ggml context for DuoAttention head selectors");
+                }
+            }
+            layer.duo_head_sel = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_hq);
+            ggml_format_name(layer.duo_head_sel, "cache_%sduo_sel_l%d", name_tag, layer.il);
+            sel_data[layer.il] = std::move(sel);
+        }
+    }
+
+    for (auto & [buft, ctx] : ctx_map) {
+        auto * buf = duo_bufs.emplace(std::move(ctx), buft, "DuoAttention selectors");
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    if (!duo_bufs.no_alloc) {
+        for (const auto & layer : layers) {
+            if (layer.duo_head_sel) {
+                const auto & sel = sel_data.at(layer.il);
+                ggml_backend_tensor_set(layer.duo_head_sel, sel.data(), 0, ggml_nbytes(layer.duo_head_sel));
+            }
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: DuoAttention active (sink=%d, window=%d, retrieval_q_heads=%d, streaming_q_heads=%d) from '%s'\n",
+            __func__, duo_sink, duo_window, n_ret_heads, n_str_heads, path.c_str());
+}
+
+void llama_kv_cache::init_2kb_adapter(const std::string & path, const char * name_tag) {
+    if (!codes_2kb || layers.empty()) {
+        return;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        throw std::runtime_error("failed to open 2KB Token adapter file: " + path);
+    }
+    llama_2kb_file_header hdr = {};
+    if (!f.read((char *) &hdr, sizeof(hdr)) || hdr.magic != LLAMA_2KB_MAGIC || hdr.version != LLAMA_2KB_VERSION) {
+        throw std::runtime_error("invalid 2KB Token adapter header: " + path);
+    }
+    const uint32_t max_layers = std::max(hparams.n_layer_all, hparams.n_layer_cache());
+    if (hdr.n_layers == 0 || hdr.n_layers > max_layers ||
+        hdr.d_head == 0 || hdr.d_head > 1024u ||
+        hdr.n_head_kv == 0 || hdr.n_head_kv > 1024u ||
+        hdr.d_lat == 0 || hdr.d_lat > 65536u || (hdr.d_lat % 32u) != 0 ||
+        hdr.slice_blocks == 0 || hdr.slice_blocks > hdr.d_lat / 32u) {
+        throw std::runtime_error("invalid 2KB Token adapter dimensions: " + path);
+    }
+    for (const auto & layer : layers) {
+        const uint32_t pil = layer.il < hparams.n_layer_all ? layer.il : hparams.physical_layer(layer.il);
+        if (hparams.n_embd_head_k(pil) != hdr.d_head ||
+            hparams.n_embd_head_v(pil) != hdr.d_head ||
+            hparams.n_head_kv(pil)     != hdr.n_head_kv) {
+            throw std::runtime_error("2KB Token adapter dimensions mismatch model layer " + std::to_string(layer.il));
+        }
+    }
+
+    const int64_t d_lat   = hdr.d_lat;
+    const int64_t d_slice = (int64_t) hdr.slice_blocks * 32;
+    const int64_t d_head  = hdr.d_head;
+    const int64_t n_hkv   = hdr.n_head_kv;
+    const int64_t gqa_dim = n_hkv * d_head;
+
+    struct layer_2kb_raw {
+        uint32_t sector_off;
+        std::vector<float> w_enc_k;
+        std::vector<float> w_enc_v;
+        std::vector<float> w_dec_k;
+        std::vector<float> w_dec_v;
+    };
+    std::unordered_map<uint32_t, layer_2kb_raw> raw_map;
+
+    for (uint32_t i = 0; i < hdr.n_layers; ++i) {
+        uint32_t il = 0, sector_off = 0;
+        layer_2kb_raw item;
+        item.w_enc_k.resize((size_t) gqa_dim * (size_t) d_lat);
+        item.w_enc_v.resize((size_t) gqa_dim * (size_t) d_lat);
+        item.w_dec_k.resize((size_t) d_slice * (size_t) d_head * (size_t) n_hkv);
+        item.w_dec_v.resize((size_t) d_slice * (size_t) d_head * (size_t) n_hkv);
+        if (!f.read((char *) &il, sizeof(il)) ||
+            !f.read((char *) &sector_off, sizeof(sector_off)) ||
+            !f.read((char *) item.w_enc_k.data(), item.w_enc_k.size() * sizeof(float)) ||
+            !f.read((char *) item.w_enc_v.data(), item.w_enc_v.size() * sizeof(float)) ||
+            !f.read((char *) item.w_dec_k.data(), item.w_dec_k.size() * sizeof(float)) ||
+            !f.read((char *) item.w_dec_v.data(), item.w_dec_v.size() * sizeof(float))) {
+            throw std::runtime_error("truncated 2KB Token adapter file: " + path);
+        }
+        item.sector_off = sector_off;
+        raw_map[il] = std::move(item);
+    }
+
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+    kv_2kb_last_layer = -1;
+    uint32_t n_loaded = 0;
+    for (auto & layer : layers) {
+        auto it = raw_map.find(layer.il);
+        if (it == raw_map.end()) {
+            throw std::runtime_error("2KB Token adapter missing layer " + std::to_string(layer.il));
+        }
+        auto * ref_t = layer.k_exact ? layer.k_exact : codes_2kb;
+        const auto buft = (ref_t && ref_t->buffer) ? ggml_backend_buffer_get_type(ref_t->buffer) : ggml_backend_cpu_buffer_type();
+        auto & ctx = ctx_map[buft];
+        if (!ctx) {
+            ggml_init_params params = { 4 * layers.size() * ggml_tensor_overhead() + 8 * ggml_tensor_overhead(), nullptr, true };
+            ctx.reset(ggml_init(params));
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for 2KB Token adapter");
+            }
+        }
+        layer.kv2kb_sector_off = (int32_t) it->second.sector_off;
+        layer.kv2kb_w_enc_k    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, gqa_dim, d_lat);
+        layer.kv2kb_w_enc_v    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, gqa_dim, d_lat);
+        layer.kv2kb_w_dec_k    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, d_slice, d_head, n_hkv);
+        layer.kv2kb_w_dec_v    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, d_slice, d_head, n_hkv);
+        ggml_format_name(layer.kv2kb_w_enc_k, "cache_%s2kb_w_enc_k_l%d", name_tag, layer.il);
+        ggml_format_name(layer.kv2kb_w_enc_v, "cache_%s2kb_w_enc_v_l%d", name_tag, layer.il);
+        ggml_format_name(layer.kv2kb_w_dec_k, "cache_%s2kb_w_dec_k_l%d", name_tag, layer.il);
+        ggml_format_name(layer.kv2kb_w_dec_v, "cache_%s2kb_w_dec_v_l%d", name_tag, layer.il);
+        kv_2kb_last_layer = std::max(kv_2kb_last_layer, (int32_t) layer.il);
+        n_loaded++;
+    }
+
+    for (auto & [buft, ctx] : ctx_map) {
+        auto * buf = kv_2kb_bufs.emplace(std::move(ctx), buft, "2KB Token adapter");
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        LLAMA_LOG_INFO("%s: %10s 2KB adapter buffer size = %8.2f MiB\n", __func__,
+                ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0);
+    }
+
+    if (!kv_2kb_bufs.no_alloc) {
+        for (const auto & layer : layers) {
+            const auto & item = raw_map.at(layer.il);
+            ggml_backend_tensor_set(layer.kv2kb_w_enc_k, item.w_enc_k.data(), 0, ggml_nbytes(layer.kv2kb_w_enc_k));
+            ggml_backend_tensor_set(layer.kv2kb_w_enc_v, item.w_enc_v.data(), 0, ggml_nbytes(layer.kv2kb_w_enc_v));
+            ggml_backend_tensor_set(layer.kv2kb_w_dec_k, item.w_dec_k.data(), 0, ggml_nbytes(layer.kv2kb_w_dec_k));
+            ggml_backend_tensor_set(layer.kv2kb_w_dec_v, item.w_dec_v.data(), 0, ggml_nbytes(layer.kv2kb_w_dec_v));
+        }
+    }
+
+    const double ratio = llama_2kb_compression_ratio((int32_t) n_loaded, (int32_t) n_hkv, (int32_t) d_head, (int32_t) d_lat);
+    LLAMA_LOG_INFO("%s: 2KB Token shared cache active (%u layers, d_lat=%lld, slice_blocks=%d, %.1fx compression, codes=%.2f MiB)\n",
+            __func__, n_loaded, (long long) d_lat, kv_2kb_slice_blocks, ratio,
+            (double) ggml_nbytes(codes_2kb) / (1024.0 * 1024.0));
+}
+
+void llama_kv_cache::invalidate_exact_for_empty_cells(uint32_t s) {
+    if (kv_exact_cap == 0 || s >= exact_slot_cell.size()) {
+        return;
+    }
+    const auto & cells = v_cells[s];
+    for (uint32_t slot = 0; slot < kv_exact_cap; ++slot) {
+        const int32_t c = exact_slot_cell[s][slot];
+        if (c >= 0 && ((uint32_t) c >= cells.size() || cells.is_empty((uint32_t) c))) {
+            exact_slot_cell[s][slot] = -1;
+        }
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
     spec_tree_parents.clear();
     spec_tree_cells.clear();
@@ -474,7 +947,12 @@ void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
+        if (kv_exact_cap > 0 && s < exact_slot_cell.size()) {
+            std::fill(exact_slot_cell[s].begin(), exact_slot_cell[s].end(), -1);
+            exact_ring_head[s] = 0;
+        }
     }
+    last_exact_slots.clear();
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
@@ -576,6 +1054,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         if (new_head != cells.size() && new_head < head) {
             head = new_head;
         }
+        invalidate_exact_for_empty_cells(seq_to_stream[seq_id]);
     } else {
         // match any sequence
         for (uint32_t s = 0; s < n_stream; ++s) {
@@ -600,6 +1079,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
             }
+            invalidate_exact_for_empty_cells(s);
         }
     }
 
@@ -846,6 +1326,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
     }
+    for (const auto & [buft, size] : duo_bufs.memory_breakdown()) {
+        ret[buft] += size;
+    }
+    for (const auto & [buft, size] : kv_2kb_bufs.memory_breakdown()) {
+        ret[buft] += size;
+    }
 
     return ret;
 }
@@ -910,6 +1396,9 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
+    const auto exact_slot_cell_old  = exact_slot_cell;
+    const auto exact_ring_head_old  = exact_ring_head;
+    const auto last_exact_slots_old = last_exact_slots;
 
     bool success = true;
 
@@ -955,6 +1444,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             head = it->v_heads_old[s];
         }
     }
+
+    exact_slot_cell  = exact_slot_cell_old;
+    exact_ring_head  = exact_ring_head_old;
+    last_exact_slots = last_exact_slots_old;
 
     if (!success) {
         return {};
@@ -1367,6 +1860,68 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         head = sinfo.idxs[s].back() + 1;
     }
+
+    // Assign race-free FP16 exact sink + recent slots for this ubatch
+    if (kv_exact_cap > 0) {
+        last_exact_slots.assign(ubatch.n_tokens, (int64_t) kv_exact_cap);
+        const int64_t stride = (int64_t) (kv_exact_cap + 1);
+
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const uint32_t strm = sinfo.strm[s];
+            const uint32_t n_tok_s = sinfo.size();
+
+            // Clear any exact slot pointing to a cell overwritten by this ubatch
+            for (uint32_t ii = 0; ii < n_tok_s; ++ii) {
+                const int32_t c = (int32_t) sinfo.idxs[s][ii];
+                for (uint32_t sl = 0; sl < kv_exact_cap; ++sl) {
+                    if (exact_slot_cell[strm][sl] == c) {
+                        exact_slot_cell[strm][sl] = -1;
+                    }
+                }
+            }
+
+            // Count non-sink tokens in this ubatch stream so only the last kv_exact_recent write to the ring
+            std::vector<uint32_t> non_sink_iis;
+            non_sink_iis.reserve(n_tok_s);
+            std::vector<uint8_t> sink_claimed(kv_exact_sink, 0);
+
+            for (uint32_t ii = 0; ii < n_tok_s; ++ii) {
+                const uint32_t i = s * n_tok_s + ii;
+                const llama_pos pos = ubatch.pos[i];
+                if (pos >= 0 && (uint32_t) pos < kv_exact_sink && !sink_claimed[(uint32_t) pos]) {
+                    const uint32_t sl = (uint32_t) pos;
+                    sink_claimed[sl] = 1;
+                    exact_slot_cell[strm][sl] = (int32_t) sinfo.idxs[s][ii];
+                    last_exact_slots[i] = (int64_t) strm * stride + (int64_t) sl;
+                } else {
+                    non_sink_iis.push_back(ii);
+                }
+            }
+
+            if (kv_exact_recent > 0 && !non_sink_iis.empty()) {
+                const size_t start_k = non_sink_iis.size() > kv_exact_recent
+                    ? non_sink_iis.size() - kv_exact_recent
+                    : 0;
+                for (size_t k = 0; k < start_k; ++k) {
+                    const uint32_t i = s * n_tok_s + non_sink_iis[k];
+                    last_exact_slots[i] = (int64_t) strm * stride + (int64_t) kv_exact_cap; // dummy discard row
+                }
+                for (size_t k = start_k; k < non_sink_iis.size(); ++k) {
+                    const uint32_t ii = non_sink_iis[k];
+                    const uint32_t i  = s * n_tok_s + ii;
+                    const uint32_t sl = kv_exact_sink + (exact_ring_head[strm] % kv_exact_recent);
+                    exact_ring_head[strm]++;
+                    exact_slot_cell[strm][sl] = (int32_t) sinfo.idxs[s][ii];
+                    last_exact_slots[i] = (int64_t) strm * stride + (int64_t) sl;
+                }
+            } else {
+                for (uint32_t ii : non_sink_iis) {
+                    const uint32_t i = s * n_tok_s + ii;
+                    last_exact_slots[i] = (int64_t) strm * stride + (int64_t) kv_exact_cap;
+                }
+            }
+        }
+    }
 }
 
 bool llama_kv_cache::get_can_shift() const {
@@ -1380,6 +1935,9 @@ bool llama_kv_cache::get_can_shift() const {
         return false;
     }
     if (hparams.n_pos_per_embd() > 1) {
+        return false;
+    }
+    if (codes_2kb != nullptr) {
         return false;
     }
     return true;
@@ -1436,11 +1994,11 @@ bool llama_kv_cache::get_has_shift() const {
 }
 
 ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
+    return layers[0].k ? layers[0].k->type : GGML_TYPE_I8;
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return layers[0].v ? layers[0].v->type : GGML_TYPE_I8;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -1922,6 +2480,263 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
         res[il] = layers[idx].v_rot;
     }
     return res;
+}
+
+std::vector<ggml_tensor *> llama_kv_cache::get_v_rot_inv() const {
+    std::vector<ggml_tensor *> res(std::max(hparams.n_layer_all, hparams.n_layer_cache()), nullptr);
+    for (const auto & [il, idx] : map_layer_ids) {
+        res[il] = layers[idx].v_rot_inv ? layers[idx].v_rot_inv : layers[idx].v_rot;
+    }
+    return res;
+}
+
+ggml_tensor * llama_kv_cache::get_k_exact(ggml_context * ctx, int32_t il, const slot_info & sinfo) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end() || !layers[it->second].k_exact) {
+        return nullptr;
+    }
+    const uint32_t pil = (uint32_t) il < hparams.n_layer_all ? (uint32_t) il : hparams.physical_layer(il);
+    ggml_tensor * ke = layers[it->second].k_exact;
+    const uint64_t n_rows       = kv_exact_cap + 1;
+    const uint64_t n_embd_k_gqa = ke->ne[0];
+    const uint32_t ns           = sinfo.s1 - sinfo.s0 + 1;
+    ggml_tensor * v4 = ggml_view_4d(ctx, ke,
+            hparams.n_embd_head_k(pil), hparams.n_head_kv(pil), n_rows, ns,
+            ggml_row_size(ke->type, hparams.n_embd_head_k(pil)),
+            ggml_row_size(ke->type, n_embd_k_gqa),
+            ggml_row_size(ke->type, n_embd_k_gqa * n_rows),
+            ggml_row_size(ke->type, n_embd_k_gqa * n_rows) * sinfo.s0);
+    return ggml_permute(ctx, v4, 0, 2, 1, 3);
+}
+
+ggml_tensor * llama_kv_cache::get_v_exact(ggml_context * ctx, int32_t il, const slot_info & sinfo) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end() || !layers[it->second].v_exact) {
+        return nullptr;
+    }
+    const uint32_t pil = (uint32_t) il < hparams.n_layer_all ? (uint32_t) il : hparams.physical_layer(il);
+    ggml_tensor * ve = layers[it->second].v_exact;
+    const uint64_t n_rows       = kv_exact_cap + 1;
+    const uint64_t n_embd_v_gqa = ve->ne[0];
+    const uint32_t ns           = sinfo.s1 - sinfo.s0 + 1;
+    ggml_tensor * v4 = ggml_view_4d(ctx, ve,
+            hparams.n_embd_head_v(pil), hparams.n_head_kv(pil), n_rows, ns,
+            ggml_row_size(ve->type, hparams.n_embd_head_v(pil)),
+            ggml_row_size(ve->type, n_embd_v_gqa),
+            ggml_row_size(ve->type, n_embd_v_gqa * n_rows),
+            ggml_row_size(ve->type, n_embd_v_gqa * n_rows) * sinfo.s0);
+    return ggml_permute(ctx, v4, 0, 2, 1, 3);
+}
+
+ggml_tensor * llama_kv_cache::cpy_k_exact(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * exact_idxs, int32_t il, const slot_info & sinfo) const {
+    GGML_UNUSED(sinfo);
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end() || !layers[it->second].k_exact || !exact_idxs) {
+        return nullptr;
+    }
+    ggml_tensor * ke = layers[it->second].k_exact;
+    const int64_t n_embd_head = k_cur->ne[0];
+    const int64_t n_head      = k_cur->ne[1];
+    const int64_t n_tokens    = k_cur->ne[2];
+    const int64_t n_embd_gqa  = n_embd_head * n_head;
+    GGML_ASSERT(ggml_row_size(k_cur->type, n_embd_head) == k_cur->nb[1]);
+    k_cur = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
+    if (ke->ne[2] > 1) {
+        ke = ggml_reshape_2d(ctx, ke, n_embd_gqa, (int64_t) (kv_exact_cap + 1) * ke->ne[2]);
+    }
+    return ggml_set_rows(ctx, ke, k_cur, exact_idxs);
+}
+
+ggml_tensor * llama_kv_cache::cpy_v_exact(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * exact_idxs, int32_t il, const slot_info & sinfo) const {
+    GGML_UNUSED(sinfo);
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end() || !layers[it->second].v_exact || !exact_idxs) {
+        return nullptr;
+    }
+    ggml_tensor * ve = layers[it->second].v_exact;
+    const int64_t n_embd_head = v_cur->ne[0];
+    const int64_t n_head      = v_cur->ne[1];
+    const int64_t n_tokens    = v_cur->ne[2];
+    const int64_t n_embd_gqa  = n_embd_head * n_head;
+    GGML_ASSERT(ggml_row_size(v_cur->type, n_embd_head) == v_cur->nb[1]);
+    v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
+    if (ve->ne[2] > 1) {
+        ve = ggml_reshape_2d(ctx, ve, n_embd_gqa, (int64_t) (kv_exact_cap + 1) * ve->ne[2]);
+    }
+    return ggml_set_rows(ctx, ve, v_cur, exact_idxs);
+}
+
+ggml_tensor * llama_kv_cache::build_input_exact_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    if (kv_exact_cap == 0) {
+        return nullptr;
+    }
+    ggml_tensor * idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ubatch.n_tokens);
+    ggml_set_input(idxs);
+    ggml_set_name(idxs, "attn_inp_exact_idxs");
+    return idxs;
+}
+
+ggml_tensor * llama_kv_cache::build_input_exact_map(ggml_context * ctx, uint32_t n_kv, const llama_ubatch & ubatch, bool unified) const {
+    if (kv_exact_cap == 0) {
+        return nullptr;
+    }
+    const int64_t ns = unified ? 1 : (int64_t) ubatch.n_seqs_unq;
+    ggml_tensor * emap = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, ns);
+    ggml_set_input(emap);
+    ggml_set_name(emap, "attn_inp_exact_map");
+    return emap;
+}
+
+void llama_kv_cache::set_input_exact_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    if (!dst || !dst->buffer || kv_exact_cap == 0) {
+        return;
+    }
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    const uint32_t n_tokens = ubatch->n_tokens;
+    int64_t * data = (int64_t *) dst->data;
+    if (last_exact_slots.size() == n_tokens) {
+        std::memcpy(data, last_exact_slots.data(), n_tokens * sizeof(int64_t));
+    } else {
+        const int64_t stride = (int64_t) (kv_exact_cap + 1);
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const int64_t dummy = (int64_t) sinfo.strm[s] * stride + (int64_t) kv_exact_cap;
+            for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+                data[s * sinfo.size() + ii] = dummy;
+            }
+        }
+    }
+}
+
+void llama_kv_cache::set_input_exact_map(ggml_tensor * dst, uint32_t n_kv, const slot_info & sinfo) const {
+    if (!dst || !dst->buffer || kv_exact_cap == 0) {
+        return;
+    }
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    const int64_t ns = dst->ne[1];
+    int32_t * data = (int32_t *) dst->data;
+    std::fill(data, data + (size_t) n_kv * (size_t) ns, -1);
+    for (int64_t s = 0; s < ns; ++s) {
+        const uint32_t strm = (s < (int64_t) sinfo.n_stream()) ? sinfo.strm[s] : (sinfo.s0 + (uint32_t) s);
+        if (strm >= exact_slot_cell.size()) {
+            continue;
+        }
+        const auto & cells = v_cells[strm];
+        for (uint32_t sl = 0; sl < kv_exact_cap; ++sl) {
+            const int32_t c = exact_slot_cell[strm][sl];
+            if (c >= 0 && (uint32_t) c < n_kv && !cells.is_empty((uint32_t) c)) {
+                data[(size_t) s * n_kv + (size_t) c] = (int32_t) sl;
+            }
+        }
+    }
+}
+
+int llama_kv_cache::get_duo_layer_mode(int32_t il) const {
+    if (!duo_state) {
+        return 0;
+    }
+    const auto it = map_layer_ids.find(il);
+    return (it == map_layer_ids.end()) ? 0 : layers[it->second].duo_mode;
+}
+
+ggml_tensor * llama_kv_cache::get_duo_head_sel(int32_t il) const {
+    if (!duo_state) {
+        return nullptr;
+    }
+    const auto it = map_layer_ids.find(il);
+    return (it == map_layer_ids.end()) ? nullptr : layers[it->second].duo_head_sel;
+}
+
+void llama_kv_cache::set_input_duo_stream_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (!dst || !dst->buffer || !duo_state) {
+        return;
+    }
+    llm_attn_mask tmp_mask;
+    tmp_mask.raw   = dst;
+    tmp_mask.rows  = nullptr;
+    tmp_mask.n_kv  = (uint32_t) dst->ne[0];
+    set_input_attn_mask(tmp_mask, ubatch, causal_attn);
+
+    const int64_t n_kv_m   = dst->ne[0];
+    const int64_t n_strm_m = dst->ne[3];
+    const int64_t n_tps    = ubatch->n_tokens / n_strm_m;
+    const bool is_f16      = (dst->type == GGML_TYPE_F16);
+    const ggml_fp16_t neg_inf_f16 = ggml_fp32_to_fp16(-INFINITY);
+
+    for (int64_t s = 0; s < n_strm_m; ++s) {
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = (uint32_t) (s * n_tps + ii);
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            const llama_pos p1 = ubatch->pos[i];
+            const llama_pos win_start = p1 - duo_window + 1;
+            if (win_start <= duo_sink) {
+                continue;
+            }
+            const size_t row_off = (size_t) i * (size_t) n_kv_m;
+            for (int64_t jj = 0; jj < n_kv_m; ++jj) {
+                if (cells.is_empty((uint32_t) jj) || !cells.seq_has((uint32_t) jj, seq_id)) {
+                    continue;
+                }
+                const llama_pos p0 = cells.pos_get((uint32_t) jj);
+                if (p0 >= duo_sink && p0 < win_start) {
+                    if (is_f16) {
+                        ((ggml_fp16_t *) dst->data)[row_off + jj] = neg_inf_f16;
+                    } else {
+                        ((float *) dst->data)[row_off + jj] = -INFINITY;
+                    }
+                }
+            }
+        }
+    }
+}
+
+int32_t llama_kv_cache::get_2kb_sector_off(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return (it == map_layer_ids.end()) ? 0 : layers[it->second].kv2kb_sector_off;
+}
+
+ggml_tensor * llama_kv_cache::get_2kb_w_enc_k(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return (it == map_layer_ids.end()) ? nullptr : layers[it->second].kv2kb_w_enc_k;
+}
+
+ggml_tensor * llama_kv_cache::get_2kb_w_enc_v(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return (it == map_layer_ids.end()) ? nullptr : layers[it->second].kv2kb_w_enc_v;
+}
+
+ggml_tensor * llama_kv_cache::get_2kb_w_dec_k(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return (it == map_layer_ids.end()) ? nullptr : layers[it->second].kv2kb_w_dec_k;
+}
+
+ggml_tensor * llama_kv_cache::get_2kb_w_dec_v(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return (it == map_layer_ids.end()) ? nullptr : layers[it->second].kv2kb_w_dec_v;
+}
+
+ggml_tensor * llama_kv_cache::get_2kb_codes(ggml_context * ctx, uint32_t n_kv, const slot_info & sinfo) const {
+    if (!codes_2kb) {
+        return nullptr;
+    }
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    return ggml_view_3d(ctx, codes_2kb,
+            codes_2kb->ne[0], n_kv, ns,
+            codes_2kb->nb[1],
+            codes_2kb->nb[2],
+            codes_2kb->nb[2] * sinfo.s0);
+}
+
+ggml_tensor * llama_kv_cache::cpy_2kb_codes(ggml_context * ctx, ggml_tensor * z_lat, ggml_tensor * k_idxs, const slot_info & sinfo) const {
+    GGML_UNUSED(sinfo);
+    if (!codes_2kb) {
+        return nullptr;
+    }
+    ggml_tensor * dst = codes_2kb;
+    if (dst->ne[2] > 1) {
+        dst = ggml_reshape_2d(ctx, dst, dst->ne[0], dst->ne[1] * dst->ne[2]);
+    }
+    return ggml_kv_2kb_encode(ctx, dst, z_lat, k_idxs);
 }
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
@@ -2805,10 +3620,11 @@ size_t llama_kv_cache::total_size() const {
 }
 
 size_t llama_kv_cache::size_k_bytes() const {
-    size_t size_k_bytes = 0;
+    size_t size_k_bytes = codes_2kb ? ggml_nbytes(codes_2kb) : 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k);
+        size_k_bytes += layer.k ? ggml_nbytes(layer.k) : 0;
+        size_k_bytes += layer.k_exact ? ggml_nbytes(layer.k_exact) : 0;
     }
 
     return size_k_bytes;
@@ -2819,6 +3635,7 @@ size_t llama_kv_cache::size_v_bytes() const {
 
     for (const auto & layer : layers) {
         size_v_bytes += layer.v ? ggml_nbytes(layer.v) : 0;
+        size_v_bytes += layer.v_exact ? ggml_nbytes(layer.v_exact) : 0;
     }
 
     return size_v_bytes;
@@ -3885,6 +4702,114 @@ std::vector<ggml_tensor *> llama_kv_cache_context::get_k_rot() const {
 
 std::vector<ggml_tensor *> llama_kv_cache_context::get_v_rot() const {
     return kv->get_v_rot();
+}
+
+std::vector<ggml_tensor *> llama_kv_cache_context::get_v_rot_inv() const {
+    return kv->get_v_rot_inv();
+}
+
+bool llama_kv_cache_context::is_rot_hadamard() const {
+    return kv->is_rot_hadamard();
+}
+
+bool llama_kv_cache_context::has_kv_exact() const {
+    return kv->has_kv_exact();
+}
+
+uint32_t llama_kv_cache_context::get_kv_exact_cap() const {
+    return kv->get_kv_exact_cap();
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_exact(ggml_context * ctx, int32_t il) const {
+    return kv->get_k_exact(ctx, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_exact(ggml_context * ctx, int32_t il) const {
+    return kv->get_v_exact(ctx, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_k_exact(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * exact_idxs, int32_t il) const {
+    return kv->cpy_k_exact(ctx, k_cur, exact_idxs, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_v_exact(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * exact_idxs, int32_t il) const {
+    return kv->cpy_v_exact(ctx, v_cur, exact_idxs, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::build_input_exact_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    return kv->build_input_exact_idxs(ctx, ubatch);
+}
+
+ggml_tensor * llama_kv_cache_context::build_input_exact_map(ggml_context * ctx, const llama_ubatch & ubatch, bool unified) const {
+    return kv->build_input_exact_map(ctx, n_kv, ubatch, unified);
+}
+
+void llama_kv_cache_context::set_input_exact_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_exact_idxs(dst, ubatch, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_exact_map(ggml_tensor * dst) const {
+    kv->set_input_exact_map(dst, n_kv, sinfos[i_cur]);
+}
+
+bool llama_kv_cache_context::has_duo_attn() const {
+    return kv->has_duo_attn();
+}
+
+int llama_kv_cache_context::get_duo_layer_mode(int32_t il) const {
+    return kv->get_duo_layer_mode(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_duo_head_sel(int32_t il) const {
+    return kv->get_duo_head_sel(il);
+}
+
+void llama_kv_cache_context::set_input_duo_stream_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    kv->set_input_duo_stream_mask(dst, ubatch, causal_attn);
+}
+
+bool llama_kv_cache_context::has_2kb() const {
+    return kv->has_2kb();
+}
+
+int32_t llama_kv_cache_context::get_2kb_d_lat() const {
+    return kv->get_2kb_d_lat();
+}
+
+int32_t llama_kv_cache_context::get_2kb_slice_blocks() const {
+    return kv->get_2kb_slice_blocks();
+}
+
+int32_t llama_kv_cache_context::get_2kb_last_layer() const {
+    return kv->get_2kb_last_layer();
+}
+
+int32_t llama_kv_cache_context::get_2kb_sector_off(int32_t il) const {
+    return kv->get_2kb_sector_off(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_2kb_w_enc_k(int32_t il) const {
+    return kv->get_2kb_w_enc_k(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_2kb_w_enc_v(int32_t il) const {
+    return kv->get_2kb_w_enc_v(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_2kb_w_dec_k(int32_t il) const {
+    return kv->get_2kb_w_dec_k(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_2kb_w_dec_v(int32_t il) const {
+    return kv->get_2kb_w_dec_v(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_2kb_codes(ggml_context * ctx) const {
+    return kv->get_2kb_codes(ctx, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_2kb_codes(ggml_context * ctx, ggml_tensor * z_lat, ggml_tensor * k_idxs) const {
+    return kv->cpy_2kb_codes(ctx, z_lat, k_idxs, sinfos[i_cur]);
 }
 
 void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {

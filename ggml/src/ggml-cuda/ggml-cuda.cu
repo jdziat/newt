@@ -35,6 +35,7 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fattn-back.cuh"
+#include "ggml-cuda/fattn-tq-qjl.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -2416,6 +2417,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_FLASH_ATTN_EXT:
             ggml_cuda_flash_attn_ext(ctx, dst);
+            break;
+        case GGML_OP_KV_2KB_ENCODE:
+            ggml_cuda_op_kv_2kb_encode(ctx, dst);
+            break;
+        case GGML_OP_KV_2KB_ATTN:
+            ggml_cuda_op_kv_2kb_attn(ctx, dst);
             break;
         case GGML_OP_SPARSE_ATTN:
             ggml_cuda_op_sparse_attn(ctx, dst);
@@ -10007,8 +10014,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                                op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL) &&
                                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16)
                            ) || (
-                               (op->type == GGML_TYPE_TQ3_0 || op->type == GGML_TYPE_TQ4_0) &&
-                               op->src[0]->type == GGML_TYPE_F32
+                               (op->type == GGML_TYPE_TQ3_0 || op->type == GGML_TYPE_TQ4_0 ||
+                               op->type == GGML_TYPE_OSCAR2 || op->type == GGML_TYPE_TQ2_QJL || op->type == GGML_TYPE_TQ3_QJL) &&
+                               (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16)
                            ) || (
                                op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_F16
                            )
@@ -10088,6 +10096,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return true;
                 }
                 if (src0_type == GGML_TYPE_I32 && src1_type == GGML_TYPE_I32) {
+                    return true;
+                }
+                if ((src0_type == GGML_TYPE_OSCAR2 || src0_type == GGML_TYPE_TQ2_QJL || src0_type == GGML_TYPE_TQ3_QJL) &&
+                    (src1_type == src0_type || src1_type == GGML_TYPE_F16 || src1_type == GGML_TYPE_F32)) {
                     return true;
                 }
                 if (src0_type == src1_type && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) {
@@ -10490,6 +10502,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
+        case GGML_OP_KV_2KB_ENCODE:
+            return op->type == GGML_TYPE_I8 &&
+                op->src[0]->type == GGML_TYPE_F32 &&
+                (op->src[1]->type == GGML_TYPE_I32 || op->src[1]->type == GGML_TYPE_I64);
+        case GGML_OP_KV_2KB_ATTN:
+            return op->type == GGML_TYPE_F32 &&
+                op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[1]->type == GGML_TYPE_I8 &&
+                op->src[2]->type == GGML_TYPE_F32 &&
+                op->src[3]->type == GGML_TYPE_F32 &&
+                op->src[1]->ne[0] >= 18 && (op->src[1]->ne[0] % 18) == 0 &&
+                op->src[2]->ne[2] > 0 && (op->src[0]->ne[2] % op->src[2]->ne[2]) == 0;
         case GGML_OP_FLASH_ATTN_BACK: {
             // Q (src[0]) and dO (src[3]) must be F32. K (src[1]) and V (src[2]) can be F16.
             const auto kt = op->src[1]->type;

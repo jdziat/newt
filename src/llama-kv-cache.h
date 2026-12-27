@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
+struct llama_duo_attn_state;
+
 struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
@@ -116,9 +118,10 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        const llama_kv_compress_params * kv_compress = nullptr);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -284,6 +287,40 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+    std::vector<ggml_tensor *> get_v_rot_inv() const;
+    bool is_rot_hadamard() const { return !oscar_rot_loaded; }
+
+    // FP16 exact sink + recent token bypass
+    bool     has_kv_exact() const { return kv_exact_cap > 0; }
+    uint32_t get_kv_exact_cap() const { return kv_exact_cap; }
+    ggml_tensor * get_k_exact(ggml_context * ctx, int32_t il, const slot_info & sinfo) const;
+    ggml_tensor * get_v_exact(ggml_context * ctx, int32_t il, const slot_info & sinfo) const;
+    ggml_tensor * cpy_k_exact(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * exact_idxs, int32_t il, const slot_info & sinfo) const;
+    ggml_tensor * cpy_v_exact(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * exact_idxs, int32_t il, const slot_info & sinfo) const;
+    ggml_tensor * build_input_exact_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    ggml_tensor * build_input_exact_map(ggml_context * ctx, uint32_t n_kv, const llama_ubatch & ubatch, bool unified) const;
+    void set_input_exact_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+    void set_input_exact_map(ggml_tensor * dst, uint32_t n_kv, const slot_info & sinfo) const;
+
+    // DuoAttention per-head streaming masks
+    bool has_duo_attn() const { return duo_state != nullptr; }
+    // 0 = all retrieval, 1 = all streaming, 2 = mixed
+    int  get_duo_layer_mode(int32_t il) const;
+    ggml_tensor * get_duo_head_sel(int32_t il) const;
+    void set_input_duo_stream_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
+
+    // 2KB Token cross-layer shared INT4 cache
+    bool has_2kb() const { return codes_2kb != nullptr; }
+    int32_t get_2kb_d_lat() const { return kv_2kb_d_lat; }
+    int32_t get_2kb_slice_blocks() const { return kv_2kb_slice_blocks; }
+    int32_t get_2kb_last_layer() const { return kv_2kb_last_layer; }
+    int32_t get_2kb_sector_off(int32_t il) const;
+    ggml_tensor * get_2kb_w_enc_k(int32_t il) const;
+    ggml_tensor * get_2kb_w_enc_v(int32_t il) const;
+    ggml_tensor * get_2kb_w_dec_k(int32_t il) const;
+    ggml_tensor * get_2kb_w_dec_v(int32_t il) const;
+    ggml_tensor * get_2kb_codes(ggml_context * ctx, uint32_t n_kv, const slot_info & sinfo) const;
+    ggml_tensor * cpy_2kb_codes(ggml_context * ctx, ggml_tensor * z_lat, ggml_tensor * k_idxs, const slot_info & sinfo) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -336,8 +373,24 @@ private:
         std::vector<ggml_tensor *> v_stream;
         std::vector<ggml_tensor *> sk_stream;
 
-        ggml_tensor * k_rot = nullptr;
-        ggml_tensor * v_rot = nullptr;
+        ggml_tensor * k_rot     = nullptr;
+        ggml_tensor * v_rot     = nullptr;
+        ggml_tensor * v_rot_inv = nullptr;
+
+        // FP16 exact sink + recent bypass storage: [n_embd_k/v_gqa, kv_exact_cap + 1, n_stream]
+        ggml_tensor * k_exact = nullptr;
+        ggml_tensor * v_exact = nullptr;
+
+        // DuoAttention per-layer head selector: I32 [n_head_q] (0 = retrieval, 1 = streaming)
+        int           duo_mode     = 0;
+        ggml_tensor * duo_head_sel = nullptr;
+
+        // 2KB Token per-layer encoder / direct code-space decoder weights
+        int32_t       kv2kb_sector_off = 0;
+        ggml_tensor * kv2kb_w_enc_k    = nullptr;
+        ggml_tensor * kv2kb_w_enc_v    = nullptr;
+        ggml_tensor * kv2kb_w_dec_k    = nullptr;
+        ggml_tensor * kv2kb_w_dec_v    = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -365,7 +418,34 @@ private:
     // keep constants separate from mutable KV buffers
     llama_memory_bufs attn_rot_bufs;
 
+    bool oscar_rot_loaded = false;
+
+    // FP16 exact sink + recent bypass state
+    uint32_t kv_exact_sink   = 0;
+    uint32_t kv_exact_recent = 0;
+    uint32_t kv_exact_cap    = 0;
+    std::vector<std::vector<int32_t>> exact_slot_cell;  // [n_stream][kv_exact_cap] -> cell id or -1
+    std::vector<uint32_t>             exact_ring_head;  // [n_stream]
+    std::vector<int64_t>              last_exact_slots; // [ubatch.n_tokens] global exact row idx
+
+    // DuoAttention state
+    llama_duo_attn_state * duo_state = nullptr;
+    int32_t duo_sink   = 4;
+    int32_t duo_window = 128;
+    llama_memory_bufs duo_bufs;
+
+    // 2KB Token cross-layer shared INT4 cache
+    ggml_tensor * codes_2kb = nullptr; // I8 [(d_lat/32)*18, kv_size, n_stream]
+    int32_t kv_2kb_d_lat        = 0;
+    int32_t kv_2kb_slice_blocks = 0;
+    int32_t kv_2kb_last_layer   = -1;
+    llama_memory_bufs kv_2kb_bufs;
+
     void init_rotation(const char * name_tag);
+    void init_oscar_rotations(const std::string & path, const char * name_tag);
+    void init_duo_attn(const std::string & path, int32_t sink, int32_t window, const char * name_tag);
+    void init_2kb_adapter(const std::string & path, const char * name_tag);
+    void invalidate_exact_for_empty_cells(uint32_t s);
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
@@ -527,6 +607,36 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+    std::vector<ggml_tensor *> get_v_rot_inv() const;
+    bool is_rot_hadamard() const;
+
+    bool     has_kv_exact() const;
+    uint32_t get_kv_exact_cap() const;
+    ggml_tensor * get_k_exact(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_exact(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * cpy_k_exact(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * exact_idxs, int32_t il) const;
+    ggml_tensor * cpy_v_exact(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * exact_idxs, int32_t il) const;
+    ggml_tensor * build_input_exact_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    ggml_tensor * build_input_exact_map(ggml_context * ctx, const llama_ubatch & ubatch, bool unified) const;
+    void set_input_exact_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_exact_map(ggml_tensor * dst) const;
+
+    bool has_duo_attn() const;
+    int  get_duo_layer_mode(int32_t il) const;
+    ggml_tensor * get_duo_head_sel(int32_t il) const;
+    void set_input_duo_stream_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
+
+    bool has_2kb() const;
+    int32_t get_2kb_d_lat() const;
+    int32_t get_2kb_slice_blocks() const;
+    int32_t get_2kb_last_layer() const;
+    int32_t get_2kb_sector_off(int32_t il) const;
+    ggml_tensor * get_2kb_w_enc_k(int32_t il) const;
+    ggml_tensor * get_2kb_w_enc_v(int32_t il) const;
+    ggml_tensor * get_2kb_w_dec_k(int32_t il) const;
+    ggml_tensor * get_2kb_w_dec_v(int32_t il) const;
+    ggml_tensor * get_2kb_codes(ggml_context * ctx) const;
+    ggml_tensor * cpy_2kb_codes(ggml_context * ctx, ggml_tensor * z_lat, ggml_tensor * k_idxs) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

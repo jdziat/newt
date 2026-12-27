@@ -5,6 +5,7 @@
 #include "convert.cuh"
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
+#include "fattn-tq-qjl.cuh"
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
 #include "ggml-musa/mudnn.cuh"
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
@@ -1264,6 +1265,9 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
             ggml_cpy_scalar_cuda<int32_t, float>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
+    } else if ((src0->type == GGML_TYPE_OSCAR2 || src0->type == GGML_TYPE_TQ2_QJL || src0->type == GGML_TYPE_TQ3_QJL) &&
+               (src1->type == src0->type || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32)) {
+        ggml_cuda_cpy_kv_compress(ctx, src0, src1);
     } else {
         GGML_ABORT("%s: unsupported type combination (%s to %s)\n", __func__,
                 ggml_type_name(src0->type), ggml_type_name(src1->type));

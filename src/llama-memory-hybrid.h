@@ -42,7 +42,8 @@ public:
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
                             /* speculative rollback rows of the recurrent state (see llama_memory_recurrent::get_n_spec) */
-                 uint32_t   n_spec      = 0);
+                 uint32_t   n_spec      = 0,
+    const llama_kv_compress_params * kv_compress = nullptr);
 
     ~llama_memory_hybrid() = default;
 

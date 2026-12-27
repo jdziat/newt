@@ -966,6 +966,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_TILE             = 200,
     BEST_FATTN_KERNEL_RDNA35_D256_WMMA = 350,
     BEST_FATTN_KERNEL_MMA_F16          = 400,
+    BEST_FATTN_KERNEL_KV_COMPRESS      = 450,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -1000,6 +1001,24 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = (dst->src[5] && dst->src[5]->type == GGML_TYPE_I32) ? dst->src[5] : nullptr;
+
+    const auto is_kvc = [](ggml_type t) {
+        return t == GGML_TYPE_OSCAR2 || t == GGML_TYPE_TQ2_QJL || t == GGML_TYPE_TQ3_QJL;
+    };
+    if (is_kvc(K->type) || is_kvc(V->type)) {
+        if ((is_kvc(K->type) && (K->ne[0] % 128) != 0) ||
+            (is_kvc(V->type) && (V->ne[0] % 128) != 0)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if ((K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_F32 && !is_kvc(K->type)) ||
+            (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_F32 && !is_kvc(V->type))) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (K->ne[0] != V->ne[0] || !(K->ne[0] == 128 || K->ne[0] == 256 || K->ne[0] == 512)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_KV_COMPRESS;
+    }
 
     if (sinks != nullptr) {
         if (sinks->type != GGML_TYPE_F32 || sinks->nb[0] != sizeof(float) ||
@@ -1349,6 +1368,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         } break;
         case BEST_FATTN_KERNEL_RDNA35_D256_WMMA:
             break;
+        case BEST_FATTN_KERNEL_KV_COMPRESS:
+            break;
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -1522,6 +1543,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_KV_COMPRESS:
+            ggml_cuda_flash_attn_ext_kv_compress(ctx, dst);
             break;
     }
 }

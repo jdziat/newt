@@ -947,6 +947,17 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_MOE_SPEC_MASK:
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
                    op->ne[2] == 1 && op->ne[3] == 1;
+        case GGML_OP_KV_2KB_ENCODE:
+            return op->type == GGML_TYPE_I8 &&
+                   op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1] && (op->src[1]->type == GGML_TYPE_I32 || op->src[1]->type == GGML_TYPE_I64) &&
+                   op->src[2] && op->src[2]->type == GGML_TYPE_I8;
+        case GGML_OP_KV_2KB_ATTN:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1] && op->src[1]->type == GGML_TYPE_I8 &&
+                   op->src[2] && op->src[2]->type == GGML_TYPE_F32 &&
+                   op->src[3] && op->src[3]->type == GGML_TYPE_F32;
         case GGML_OP_SOFT_MAX:
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:

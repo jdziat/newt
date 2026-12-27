@@ -1260,9 +1260,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "SIGMOID_BACK",
     "MOE_SPEC_MASK",
+    "KV_2KB_ENCODE",
+    "KV_2KB_ATTN",
 };
 
-static_assert(GGML_OP_COUNT == 148, "GGML_OP_COUNT != 148");
+static_assert(GGML_OP_COUNT == 150, "GGML_OP_COUNT != 150");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1427,9 +1429,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "sigmoid_back(x)",
     "moe_spec_mask(p,B,P,K)",
+    "kv_2kb_encode(z,idx,dst)",
+    "kv_2kb_attn(q,codes,wk,wv)",
 };
 
-static_assert(GGML_OP_COUNT == 148, "GGML_OP_COUNT != 148");
+static_assert(GGML_OP_COUNT == 150, "GGML_OP_COUNT != 150");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7441,6 +7445,110 @@ void ggml_flash_attn_ext_set_bias(
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
 }
 
+void ggml_flash_attn_ext_set_kv_exact(
+        struct ggml_tensor * a,
+        struct ggml_tensor * k_exact,
+        struct ggml_tensor * v_exact,
+        struct ggml_tensor * exact_map) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    if (!k_exact && !v_exact && !exact_map) {
+        a->src[8]  = NULL;
+        a->src[9]  = NULL;
+        a->src[10] = NULL;
+        return;
+    }
+    GGML_ASSERT(k_exact && v_exact && exact_map);
+    GGML_ASSERT(k_exact->type == GGML_TYPE_F16);
+    GGML_ASSERT(v_exact->type == GGML_TYPE_F16);
+    GGML_ASSERT(exact_map->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(exact_map));
+    GGML_ASSERT(k_exact->ne[0] == a->src[1]->ne[0]);
+    GGML_ASSERT(v_exact->ne[0] == a->src[2]->ne[0]);
+    GGML_ASSERT(k_exact->ne[2] == a->src[1]->ne[2]);
+    GGML_ASSERT(v_exact->ne[2] == a->src[2]->ne[2]);
+    a->src[8]  = k_exact;
+    a->src[9]  = v_exact;
+    a->src[10] = exact_map;
+}
+
+struct ggml_tensor * ggml_kv_2kb_encode(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * codes_dst,
+        struct ggml_tensor  * z_lat,
+        struct ggml_tensor  * row_idxs) {
+    GGML_ASSERT(codes_dst->type == GGML_TYPE_I8);
+    GGML_ASSERT(z_lat->type == GGML_TYPE_F32);
+    GGML_ASSERT(row_idxs->type == GGML_TYPE_I64 || row_idxs->type == GGML_TYPE_I32);
+    GGML_ASSERT(z_lat->ne[0] > 0 && (z_lat->ne[0] % 32) == 0);
+    GGML_ASSERT(codes_dst->ne[0] == (z_lat->ne[0] / 32) * 18);
+    GGML_ASSERT(z_lat->ne[1] == row_idxs->ne[0]);
+    GGML_ASSERT(codes_dst->ne[2] == z_lat->ne[2]);
+    GGML_ASSERT(z_lat->ne[2] % row_idxs->ne[1] == 0);
+    GGML_ASSERT(ggml_is_contiguous_rows(codes_dst));
+    GGML_ASSERT(ggml_is_contiguous_rows(z_lat));
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, codes_dst);
+    result->op     = GGML_OP_KV_2KB_ENCODE;
+    result->src[0] = z_lat;
+    result->src[1] = row_idxs;
+    result->src[2] = codes_dst;
+    return result;
+}
+
+struct ggml_tensor * ggml_kv_2kb_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * codes,
+        struct ggml_tensor  * wk,
+        struct ggml_tensor  * wv,
+        struct ggml_tensor  * k_exact,
+        struct ggml_tensor  * v_exact,
+        struct ggml_tensor  * exact_map,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * sinks,
+        float                 scale,
+        int32_t               slice_block_off,
+        int32_t               slice_blocks) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(codes->type == GGML_TYPE_I8);
+    GGML_ASSERT(wk->type == GGML_TYPE_F32 && wv->type == GGML_TYPE_F32);
+    GGML_ASSERT(wk->ne[0] == slice_blocks * 32 && wv->ne[0] == slice_blocks * 32);
+    GGML_ASSERT(wk->ne[1] == q->ne[0] && wv->ne[1] == q->ne[0]);
+    GGML_ASSERT(wk->ne[2] == wv->ne[2] && wk->ne[2] > 0 && (q->ne[2] % wk->ne[2]) == 0);
+    GGML_ASSERT(codes->ne[0] > 0 && (codes->ne[0] % 18) == 0);
+    GGML_ASSERT(slice_blocks > 0 && slice_blocks <= (codes->ne[0] / 18));
+    if (k_exact || v_exact || exact_map) {
+        GGML_ASSERT(k_exact && v_exact && exact_map);
+        GGML_ASSERT(k_exact->type == GGML_TYPE_F16 && v_exact->type == GGML_TYPE_F16);
+        GGML_ASSERT(exact_map->type == GGML_TYPE_I32 && ggml_is_contiguous(exact_map));
+    }
+    if (mask) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+    }
+    if (sinks) {
+        GGML_ASSERT(sinks->type == GGML_TYPE_F32 && sinks->ne[0] == q->ne[2]);
+    }
+
+    int64_t ne[4] = { q->ne[0], q->ne[2], q->ne[1], q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, slice_block_off);
+    ggml_set_op_params_i32(result, 2, slice_blocks);
+
+    result->op     = GGML_OP_KV_2KB_ATTN;
+    result->src[0] = q;
+    result->src[1] = codes;
+    result->src[2] = wk;
+    result->src[3] = wv;
+    result->src[4] = k_exact;
+    result->src[5] = v_exact;
+    result->src[6] = exact_map;
+    result->src[7] = mask;
+    result->src[8] = sinks;
+    return result;
+}
+
 // deprecated
 void ggml_flash_attn_ext_add_indexed_bias(
         struct ggml_tensor * a,
@@ -10469,6 +10577,8 @@ static void ggml_compute_backward(
                 }
             }
         } break;
+        case GGML_OP_KV_2KB_ENCODE:
+        case GGML_OP_KV_2KB_ATTN:
         case GGML_OP_NONE: {
             // noop
         } break;

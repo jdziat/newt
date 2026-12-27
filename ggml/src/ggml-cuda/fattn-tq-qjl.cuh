@@ -63,4 +63,11 @@ GGML_BACKEND_API bool ggml_cuda_fattn_tq_qjl_decode(
 #if defined(__CUDACC__) || defined(__HIPCC__)
 // Kernel 2: Native RDNA 3.5 (gfx1151) D=256 Split-Tile WMMA FlashAttention Prefill Kernel.
 bool ggml_cuda_fattn_rdna35_d256_wmma(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Graph-Native KV-Cache Compression (OSCAR2, TQ2_QJL, TQ3_QJL) & 2KB Token Ops for CUDA/HIP.
+void ggml_cuda_set_rows_kv_compress(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cuda_cpy_kv_compress(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1);
+void ggml_cuda_flash_attn_ext_kv_compress(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_kv_2kb_encode(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_kv_2kb_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #endif

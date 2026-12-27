@@ -754,6 +754,15 @@ struct common_params {
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
     int32_t   loop_kv_mode = LLAMA_LOOP_KV_MODE_NONE; // cross-loop KV compression mode (0=none, 1=residual2, 2=loopvq)
 
+    // Extreme KV-cache compression options (OSCAR / TurboQuant / DuoAttention / 2KB Token)
+    int32_t     kv_sink    = -1;   // exact FP16 sink tokens (-1 = auto 4 for compressed KV/2KB, 0 = disabled)
+    int32_t     kv_recent  = -1;   // exact FP16 recent tokens (-1 = auto 64 for compressed KV/2KB, 0 = disabled)
+    std::string oscar_rot_path;     // path to calibrated .oscar per-layer rotations
+    std::string duo_attn_mask_path; // path to DuoAttention .json per-head retrieval scores
+    int32_t     duo_sink   = 4;     // DuoAttention streaming head sink tokens
+    int32_t     duo_window = 128;   // DuoAttention streaming head local window
+    std::string kv_2kb_adapter_path; // path to 2KB Token .2kb cross-layer shared cache adapter
+
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
