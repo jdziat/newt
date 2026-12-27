@@ -4959,11 +4959,13 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         }
                         break;
                     case GGML_TYPE_F16:
-                        if (use_m16 && state->kernels.mul_mat_wmma_f16_m16 >= 0) {
-                            tile_kidx = state->kernels.mul_mat_wmma_f16_m16;
-                            tile_is_m16 = true;
-                        } else {
-                            tile_kidx = state->kernels.mul_mat_wmma_f16;
+                        if (!(N <= 512u && M <= 64u && (K & 3u) == 0u && state->kernels.mul_mat_w32_f16_m8 >= 0)) {
+                            if (use_m16 && state->kernels.mul_mat_wmma_f16_m16 >= 0) {
+                                tile_kidx = state->kernels.mul_mat_wmma_f16_m16;
+                                tile_is_m16 = true;
+                            } else {
+                                tile_kidx = state->kernels.mul_mat_wmma_f16;
+                            }
                         }
                         break;
                     case GGML_TYPE_BF16:
@@ -5006,8 +5008,16 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             }
             if (tile_kidx < 0 && M >= 8u && (N >= 16u || M >= 16u) && (K % 4u) == 0u) {
                 switch (src0->type) {
-                    case GGML_TYPE_F32:  tile_kidx = state->kernels.mul_mat_tile64_f32;  break;
-                    case GGML_TYPE_F16:  tile_kidx = state->kernels.mul_mat_tile64_f16;  break;
+                    case GGML_TYPE_F32:
+                        if (!(N <= 512u && M <= 64u && (K & 3u) == 0u && state->kernels.mul_mat_w32_f32_m4 >= 0)) {
+                            tile_kidx = state->kernels.mul_mat_tile64_f32;
+                        }
+                        break;
+                    case GGML_TYPE_F16:
+                        if (!(N <= 512u && M <= 64u && (K & 3u) == 0u && state->kernels.mul_mat_w32_f16_m8 >= 0)) {
+                            tile_kidx = state->kernels.mul_mat_tile64_f16;
+                        }
+                        break;
                     case GGML_TYPE_BF16:
                         if (!(N <= 512u && M <= 64u && (K & 3u) == 0u && state->kernels.mul_mat_w32_r4_bf16_m8 >= 0)) {
                             tile_kidx = state->kernels.mul_mat_tile64_bf16;
@@ -5512,7 +5522,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         (static_cast<uint64_t>(M) * src1->nb[1] + K * 4u) <= 0x7fffffffULL) {
                         kidx = state->kernels.mul_mat_small_k_f32;
                         vec_wg = 64u;
-                    } else if (M >= 2u && M <= 16u && (K & 3u) == 0u &&
+                    } else if (M >= 2u && (M <= 16u || (N <= 512u && M <= 64u)) && (K & 3u) == 0u &&
                                state->kernels.mul_mat_w32_f32_m4 >= 0) {
                         kidx = state->kernels.mul_mat_w32_f32_m4;
                         vec_wg = 64u;
@@ -5531,7 +5541,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                     }
                     break;
                 case GGML_TYPE_F16:
-                    if (M >= 5u && M <= 16u && (K & 3u) == 0u &&
+                    if (M >= 5u && (M <= 16u || (N <= 512u && M <= 64u)) && (K & 3u) == 0u &&
                         state->kernels.mul_mat_w32_f16_m8 >= 0) {
                         vec_wg = 64u;
                         kidx = state->kernels.mul_mat_w32_f16_m8;
