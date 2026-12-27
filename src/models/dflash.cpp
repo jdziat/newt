@@ -504,6 +504,7 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
         ggml_tensor * cur = build_mix(layer.dflash_ctx_mix, layer.dflash_ctx_norm, il);
 
         const bool dedicated_kv = layer.dflash_wk_ctx != nullptr;
+        GGML_ASSERT(dedicated_kv || layer.dflash_wv_ctx == nullptr);
         ggml_tensor * wk     = dedicated_kv ? layer.dflash_wk_ctx : layer.wk;
         ggml_tensor * wv     = dedicated_kv ? layer.dflash_wv_ctx : layer.wv;
         ggml_tensor * k_norm = dedicated_kv ? layer.dflash_attn_k_ctx_norm : layer.attn_k_norm;

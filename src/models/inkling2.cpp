@@ -539,18 +539,22 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
         cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
     }
 
-    if (tp_st && !cparams.training && model.output && model.output->ne[1] < (int64_t) hparams.n_vocab_padded) {
-        static const int32_t tp_topk_logits = []() {
-            const char * v = std::getenv("LLAMA_TP_TOPK_LOGITS");
-            return v ? std::atoi(v) : 0;
-        }();
-        if (tp_topk_logits > 0 && tp_topk_logits <= 32 && cur->ne[0] >= tp_topk_logits && cur->ne[1] >= 1) {
-            ggml_tensor * top_ids  = ggml_top_k(ctx0, cur, tp_topk_logits);
-            ggml_tensor * cur_rows = ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], cur->ne[1]);
-            ggml_tensor * top_vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cur_rows, top_ids), tp_topk_logits, cur->ne[1]);
-            cur = tp_allgather_topk_logits(ctx0, top_ids, top_vals, (int64_t) hparams.n_vocab_padded, tp_st);
+    if (tp_st && model.output && model.output->ne[1] < (int64_t) hparams.n_vocab_padded) {
+        if (cparams.training) {
+            cur = tp_logits_all(ctx0, cur, (int64_t) hparams.n_vocab_padded, tp_st);
         } else {
-            cur = tp_allgather_logits(ctx0, cur, (int64_t) hparams.n_vocab_padded, tp_st);
+            static const int32_t tp_topk_logits = []() {
+                const char * v = std::getenv("LLAMA_TP_TOPK_LOGITS");
+                return v ? std::atoi(v) : 0;
+            }();
+            if (tp_topk_logits > 0 && tp_topk_logits <= 32 && cur->ne[0] >= tp_topk_logits && cur->ne[1] >= 1) {
+                ggml_tensor * top_ids  = ggml_top_k(ctx0, cur, tp_topk_logits);
+                ggml_tensor * cur_rows = ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], cur->ne[1]);
+                ggml_tensor * top_vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cur_rows, top_ids), tp_topk_logits, cur->ne[1]);
+                cur = tp_allgather_topk_logits(ctx0, top_ids, top_vals, (int64_t) hparams.n_vocab_padded, tp_st);
+            } else {
+                cur = tp_allgather_logits(ctx0, cur, (int64_t) hparams.n_vocab_padded, tp_st);
+            }
         }
     }
 

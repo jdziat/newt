@@ -466,7 +466,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             }
             conf_i = ggml_sigmoid(ctx0, conf);
 
-            if (out_logits) {
+            if (out_logits && !rnn_state) {
                 cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf_i, 1) : conf_i;
             }
         }
