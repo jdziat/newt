@@ -168,6 +168,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_PQ4_0         = 49, // except 1d tensors (PolarQuant 4-bit, 4.25 bpw)
         LLAMA_FTYPE_MOSTLY_PQ4_1         = 50, // except 1d tensors (PolarQuant 4-bit, 4.125 bpw, QK=128)
         LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PQ4_2         = 210, // except 1d tensors (PQ4_2 4.50 bpw, QK=256, 16B-aligned)
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

@@ -47,6 +47,7 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
     { "PQ3_0",    LLAMA_FTYPE_MOSTLY_PQ3_0,    " 3.25 bpw PolarQuant 3-bit (L2-norm + Hadamard, block=128)",  },
     { "PQ4_0",    LLAMA_FTYPE_MOSTLY_PQ4_0,    " 4.25 bpw PolarQuant 4-bit (L2-norm + Hadamard, nibble-packed, block=128)",  },
     { "PQ4_1",    LLAMA_FTYPE_MOSTLY_PQ4_1,    " 4.125 bpw PolarQuant 4-bit (L2-norm + Hadamard, QK=128, single scale)",  },
+    { "PQ4_2",    LLAMA_FTYPE_MOSTLY_PQ4_2,    " 4.50 bpw Octo-16 INT8 Lloyd-Max + Rademacher FWHT-128 (QK=256, 16B-aligned)", },
     { "Q5_0",     LLAMA_FTYPE_MOSTLY_Q5_0,     " 5.21G, +0.1316 ppl @ Llama-3-8B",  },
     { "Q5_1",     LLAMA_FTYPE_MOSTLY_Q5_1,     " 5.65G, +0.1062 ppl @ Llama-3-8B",  },
     { "IQ2_XXS",  LLAMA_FTYPE_MOSTLY_IQ2_XXS,  " 2.06 bpw quantization",            },

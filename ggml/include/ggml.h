@@ -278,7 +278,8 @@ extern "C" {
         GGML_TYPE_TQ2_QJL = 52, // TurboQuant 2-bit + 1-bit QJL KV cache (3.25 bpw, QK=128)
         GGML_TYPE_TQ3_QJL = 53, // TurboQuant 3-bit + 1-bit QJL KV cache (4.25 bpw, QK=128)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        GGML_TYPE_PQ4_2   = 210, // Pre-scaled Octo-16 INT8 Lloyd-Max + Rademacher FWHT-128 (4.50 bpw, QK=256, 16B-aligned)
+        GGML_TYPE_COUNT   = 211,
     };
 
     // [TAG_GGML_PREC]
@@ -343,6 +344,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_PQ4_0   = 35, // except 1d tensors (PolarQuant 4-bit, 4.25 bpw)
         GGML_FTYPE_MOSTLY_PQ4_1   = 36, // except 1d tensors (PolarQuant 4-bit, 4.125 bpw, QK=128)
         GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PQ4_2   = 210, // except 1d tensors (PQ4_2 4.50 bpw, QK=256)
     };
 
     // available tensor operations:

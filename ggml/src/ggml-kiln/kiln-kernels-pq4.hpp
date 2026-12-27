@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstdio>
+#include <cstring>
 #include <string>
+
+#include "kiln-kernels-pq4-2.hpp"
 
 namespace ggml_kiln {
 
@@ -318,8 +321,32 @@ inline void emit_q8_pq128_store_lds(std::string & s, int r0, int r1, int r2, int
 inline void emit_fwht128_q8_pq_contig(std::string & s,
                                       int r0, int r1, int r2, int r3,
                                       int t0, int v_off, int lane_reg,
-                                      int s_base, int sc0) {
+                                      int s_base, int sc0,
+                                      bool is_pq4_2 = false) {
     char b[4096];
+    if (is_pq4_2) {
+        // Pre-FWHT Rademacher sign flips D (contiguous 4-floats/lane Wave32 masks)
+        std::snprintf(b, sizeof(b),
+            "  v_mov_b32_e32 v%d, 0x80000000\n"
+            "  s_mov_b32 vcc_lo, 0x8d76bad0\n"
+            "  v_cndmask_b32_e32 v%d, 0, v%d, vcc_lo\n"
+            "  v_xor_b32_e32 v%d, v%d, v%d\n"
+            "  s_mov_b32 vcc_lo, 0xb0917f30\n"
+            "  v_cndmask_b32_e32 v%d, 0, v%d, vcc_lo\n"
+            "  v_xor_b32_e32 v%d, v%d, v%d\n"
+            "  s_mov_b32 vcc_lo, 0xa65a9ccd\n"
+            "  v_cndmask_b32_e32 v%d, 0, v%d, vcc_lo\n"
+            "  v_xor_b32_e32 v%d, v%d, v%d\n"
+            "  s_mov_b32 vcc_lo, 0x9ae890ad\n"
+            "  v_cndmask_b32_e32 v%d, 0, v%d, vcc_lo\n"
+            "  v_xor_b32_e32 v%d, v%d, v%d\n",
+            t0+1,
+            t0, t0+1, r0, t0, r0,
+            t0, t0+1, r1, t0, r1,
+            t0, t0+1, r2, t0, r2,
+            t0, t0+1, r3, t0, r3);
+        s += b;
+    }
     // Stage 1 (s=1) & Stage 2 (s=2) in-register!
     std::snprintf(b, sizeof(b),
         "  v_add_f32_e32 v%d, v%d, v%d\n"
@@ -429,6 +456,29 @@ inline void emit_fwht128_q8_pq_contig(std::string & s,
             rr[k], sc0+4, rr[k], rr[k], sc0+3, rr[k]);
         s += b;
     }
+    if (is_pq4_2) {
+        std::snprintf(b, sizeof(b),
+            "  v_and_b32_e32 v%d, 0xff, v%d\n"
+            "  v_and_b32_e32 v%d, 0xff, v%d\n"
+            "  v_lshl_or_b32 v%d, v%d, 8, v%d\n"
+            "  v_and_b32_e32 v%d, 0xff, v%d\n"
+            "  v_lshl_or_b32 v%d, v%d, 16, v%d\n"
+            "  v_and_b32_e32 v%d, 0xff, v%d\n"
+            "  v_lshl_or_b32 v%d, v%d, 24, v%d\n"
+            "  global_store_b32 v%d, v%d, s[%d:%d]\n"
+            "  v_cmp_eq_u32_e32 vcc_lo, 0, v%d\n"
+            "  s_and_saveexec_b32 s%d, vcc_lo\n"
+            "  global_store_b32 v%d, v%d, s[%d:%d] offset:128\n"
+            "  s_mov_b32 exec_lo, s%d\n",
+            t0, r0, t0+1, r1, t0, t0+1, t0,
+            t0+1, r2, t0, t0+1, t0,
+            t0+1, r3, t0, t0+1, t0,
+            v_off, t0, s_base, s_base+1,
+            lane_reg, sc0,
+            v_off, t0+4, s_base, s_base+1, sc0);
+        s += b;
+        return;
+    }
     std::snprintf(b, sizeof(b),
         "  v_and_b32_e32 v%d, 0xff, v%d\n"
         "  v_and_b32_e32 v%d, 0xff, v%d\n"
@@ -482,7 +532,7 @@ inline void emit_fwht128_q8_pq_contig(std::string & s,
 }
 
 // 1. quantize_f32_to_q8_pq128: ka_quantize_q8_1_fast_t (wg=128, gx=div_ceil(n_blocks,4), gy=n_rows)
-inline void append_quantize_f32_to_q8_pq128(std::string & s) {
+inline void append_quantize_f32_to_q8_pq128(std::string & s, bool is_pq4_2 = false) {
     s += R"ASM(
 .kernel quantize_f32_to_q8_pq128
   .workgroup_id x y
@@ -528,7 +578,7 @@ inline void append_quantize_f32_to_q8_pq128(std::string & s) {
   global_load_b128 v[1:4], v13, s[4:5]
   s_waitcnt vmcnt(0)
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 1, 2, 3, 4, 6, 12, 0, 6, 16);
+    emit_fwht128_q8_pq_contig(s, 1, 2, 3, 4, 6, 12, 0, 6, 16, is_pq4_2);
     s += R"ASM(.Lq8pq_exit:
   s_endpgm
 .end_kernel
@@ -4441,7 +4491,7 @@ inline void append_mul_mat_w32_wmma16_pq4_1(std::string & s, bool is_gfx12 = fal
 // 17. rms_norm_fused_2048_q8_pq128_f32: ka_rms_norm_fused_q8_16_t (wg=256, gx=M, gy=ne2)
 //     Fused RMSNorm(ne0==2048) * weight -> F32 dst + in-register FWHT-128 -> q8_pq128!
 //     Eliminates all 83 separate quantize_f32_to_q8_pq128 launches + barriers per graph!
-inline void append_rms_norm_fused_2048_q8_pq128_f32(std::string & s) {
+inline void append_rms_norm_fused_2048_q8_pq128_f32(std::string & s, bool is_pq4_2 = false) {
     s += R"ASM(
 .kernel rms_norm_fused_2048_q8_pq128_f32
   .workgroup_id x y
@@ -4592,12 +4642,12 @@ inline void append_rms_norm_fused_2048_q8_pq128_f32(std::string & s) {
   s_addc_u32        s37, s37, 0
   v_lshlrev_b32_e32 v22, 2,   v2          ; lane * 4
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 12, 22, 2, 36, 28);
+    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 12, 22, 2, 36, 28, is_pq4_2);
     s += R"ASM(
   s_add_u32         s36, s36, 1152        ; + 8 * 144
   s_addc_u32        s37, s37, 0
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 8, 9, 10, 11, 12, 22, 2, 36, 28);
+    emit_fwht128_q8_pq_contig(s, 8, 9, 10, 11, 12, 22, 2, 36, 28, is_pq4_2);
     s += R"ASM(
   s_endpgm
 .end_kernel
@@ -4607,7 +4657,7 @@ inline void append_rms_norm_fused_2048_q8_pq128_f32(std::string & s) {
 // 18. glu_2d_q8_pq128_f32: ka_glu_q8_pq128_t (wg=128, gx=div_ceil(n_blocks,4), gy=n_rows)
 //     Fused SwiGLU(gate, up) -> F32 dst + in-register FWHT-128 -> q8_pq128!
 //     Eliminates all 80 SwiGLU quantize_f32_to_q8_pq128 launches + barriers per graph!
-inline void append_glu_2d_q8_pq128_f32(std::string & s) {
+inline void append_glu_2d_q8_pq128_f32(std::string & s, bool is_pq4_2 = false) {
     s += R"ASM(
 .kernel glu_2d_q8_pq128_f32
   .workgroup_id x y
@@ -4705,7 +4755,7 @@ inline void append_glu_2d_q8_pq128_f32(std::string & s) {
 
   global_store_b128 v13, v[1:4], s[8:9]
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 1, 2, 3, 4, 6, 12, 0, 10, 18);
+    emit_fwht128_q8_pq_contig(s, 1, 2, 3, 4, 6, 12, 0, 10, 18, is_pq4_2);
     s += R"ASM(.Lglupq_exit:
   s_endpgm
 .end_kernel
@@ -4715,7 +4765,7 @@ inline void append_glu_2d_q8_pq128_f32(std::string & s) {
 // 19. dsv4_hc_pre_q8_pq128_f32: ka_dsv4_hc_pre_q8_pq128_t (wg=128, gx=div_ceil(n_embd/128,4), gy=n_tokens)
 //     Fused dsv4_hc_pre_vec4_f32 -> F32 dst + in-register FWHT-128 -> q8_pq128!
 //     Eliminates all 80 attn_in/ffn_in quantize_f32_to_q8_pq128 launches + barriers per graph!
-inline void append_dsv4_hc_pre_q8_pq128_f32(std::string & s) {
+inline void append_dsv4_hc_pre_q8_pq128_f32(std::string & s, bool is_pq4_2 = false) {
     s += R"ASM(
 .kernel dsv4_hc_pre_q8_pq128_f32
   .workgroup_id x y
@@ -4998,7 +5048,7 @@ inline void append_dsv4_hc_pre_q8_pq128_f32(std::string & s) {
   v_mul_f32_e32     v7, s13, v7
   global_store_b128 v2, v[4:7], s[8:9]
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 8, 3, 0, 20, 24);
+    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 8, 3, 0, 20, 24, is_pq4_2);
     s += R"ASM(.Ldhppq_done:
   s_endpgm
 .end_kernel
@@ -5521,7 +5571,7 @@ inline void append_mul_mat_wmma_64x32_pq4_1_iu8(std::string & s, bool is_gfx12 =
 )ASM";
 }
 
-inline void append_rms_norm_fused_2304_q8_pq128_f32(std::string & s) {
+inline void append_rms_norm_fused_2304_q8_pq128_f32(std::string & s, bool is_pq4_2 = false) {
     // 17b. rms_norm_fused_2304_q8_pq128_f32: ka_rms_norm_fused_q8_16_t (wg=288 = 9 wave32s, gx=M, gy=ne2)
     //      Fused RMSNorm(ne0==2304) * weight -> F32 dst + in-register FWHT-128 -> q8_pq128 (18 blocks)!
     s += R"ASM(
@@ -5676,12 +5726,12 @@ inline void append_rms_norm_fused_2304_q8_pq128_f32(std::string & s) {
   s_addc_u32        s37, s37, 0
   v_lshlrev_b32_e32 v22, 2,   v2          ; lane * 4
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 12, 22, 2, 36, 28);
+    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 12, 22, 2, 36, 28, is_pq4_2);
     s += R"ASM(
   s_add_u32         s36, s36, 1296        ; + 9 * 144
   s_addc_u32        s37, s37, 0
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 8, 9, 10, 11, 12, 22, 2, 36, 28);
+    emit_fwht128_q8_pq_contig(s, 8, 9, 10, 11, 12, 22, 2, 36, 28, is_pq4_2);
     s += R"ASM(
   s_endpgm
 .end_kernel
@@ -5694,7 +5744,7 @@ inline void append_rms_norm_fused_2304_q8_pq128_f32(std::string & s) {
 // 18b. scale_silu_q8_pq128_f32: 48 B kernarg (src_va[0], dst_va[8], q8_va[16], n_blocks[24], nb_src[28], nb_dst[32], pre_scale[36], post_scale[40], pad[44])
 //      Fused dst = post_scale * silu(pre_scale * src) + in-register FWHT-128 Q8_PQ128!
 //      Eliminates all 80 hc_lo quantize_f32_to_q8_pq128 launches + barriers per graph!
-inline void append_scale_silu_q8_pq128_f32(std::string & s) {
+inline void append_scale_silu_q8_pq128_f32(std::string & s, bool is_pq4_2 = false) {
     s += R"ASM(
 .kernel scale_silu_q8_pq128_f32
   .workgroup_id x y
@@ -5786,7 +5836,7 @@ inline void append_scale_silu_q8_pq128_f32(std::string & s) {
 
   global_store_b128 v13, v[1:4], s[6:7]
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 1, 2, 3, 4, 6, 12, 0, 10, 18);
+    emit_fwht128_q8_pq_contig(s, 1, 2, 3, 4, 6, 12, 0, 10, 18, is_pq4_2);
     s += R"ASM(.Lsspq_exit:
   s_endpgm
 .end_kernel
@@ -5797,7 +5847,7 @@ inline void append_scale_silu_q8_pq128_f32(std::string & s) {
 //      Fused DSV4_HC_POST(c==null, n_embd==2048) + RMS_NORM + MUL(w) + in-register FWHT-128 Q8_PQ128!
 //      Eliminates all 79 hc_post_rms quantize_f32_to_q8_pq128 launches + barriers per Qwen4 graph!
 //      f16_dst_va holds q8_va; f16_nb1 = 16*144 (2304 B/stream); f16_nb2 = hc*2304 (B/token).
-inline void append_dsv4_hc_post_rms_2048_q8_pq128_f32(std::string & s) {
+inline void append_dsv4_hc_post_rms_2048_q8_pq128_f32(std::string & s, bool is_pq4_2 = false) {
     s += R"ASM(
 .kernel dsv4_hc_post_rms_2048_q8_pq128_f32
   .workgroup_id x y
@@ -5979,12 +6029,12 @@ inline void append_dsv4_hc_post_rms_2048_q8_pq128_f32(std::string & s) {
   s_addc_u32        s17, s17, 0
   v_lshlrev_b32_e32 v22, 2,   v2          ; lane * 4
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 12, 22, 2, 16, 28);
+    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 12, 22, 2, 16, 28, is_pq4_2);
     s += R"ASM(
   s_add_u32         s16, s16, 1152        ; + 8 * 144
   s_addc_u32        s17, s17, 0
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 8, 9, 10, 11, 12, 22, 2, 16, 28);
+    emit_fwht128_q8_pq_contig(s, 8, 9, 10, 11, 12, 22, 2, 16, 28, is_pq4_2);
     s += R"ASM(
   s_endpgm
 .end_kernel
@@ -5992,7 +6042,7 @@ inline void append_dsv4_hc_post_rms_2048_q8_pq128_f32(std::string & s) {
 }
 
 
-inline void append_situ_q8_pq128_f32(std::string & s) {
+inline void append_situ_q8_pq128_f32(std::string & s, bool is_pq4_2 = false) {
     s += R"ASM(
 .kernel situ_q8_pq128_f32
   .workgroup_id x y
@@ -6122,7 +6172,7 @@ inline void append_situ_q8_pq128_f32(std::string & s) {
   s_cmp_eq_u32 s27, 0
   s_cbranch_scc1 .Lsitupq_exit
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 1, 2, 3, 4, 6, 12, 0, 10, 22);
+    emit_fwht128_q8_pq_contig(s, 1, 2, 3, 4, 6, 12, 0, 10, 22, is_pq4_2);
     s += R"ASM(.Lsitupq_exit:
   s_endpgm
 .end_kernel
@@ -10587,7 +10637,7 @@ inline void append_mul_mat_id_glu_wmma_64x64_pq4_1_iu8(std::string & s, bool is_
 // 20. rms_norm_gated_sig_q8_pq128_w32_f32: ka_rms_norm_fused_q8_16_t (wg=32, gx=ne1, gy=ne2)
 //     Zero-LDS wave32 RMS_NORM(ne0==128) * w * sigmoid(gate) -> F32 dst + in-register FWHT-128 -> q8_pq128!
 //     Eliminates all 30 Qwen4 GDN ssm_out quantize_f32_to_q8_pq128 launches + barriers per graph!
-inline void append_rms_norm_gated_sig_q8_pq128_w32_f32(std::string & s) {
+inline void append_rms_norm_gated_sig_q8_pq128_w32_f32(std::string & s, bool is_pq4_2 = false) {
     s += R"ASM(
 .kernel rms_norm_gated_sig_q8_pq128_w32_f32
   .workgroup_id x y
@@ -10716,7 +10766,7 @@ inline void append_rms_norm_gated_sig_q8_pq128_w32_f32(std::string & s) {
   v_mul_f32_e32 v7, v7, v15
   global_store_b128 v3, v[4:7], s[12:13]
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 8, 20, 0, 22, 26);
+    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 8, 20, 0, 22, 26, is_pq4_2);
     s += R"ASM(  s_endpgm
 .end_kernel
 )ASM";
@@ -10725,7 +10775,7 @@ inline void append_rms_norm_gated_sig_q8_pq128_w32_f32(std::string & s) {
 // 21. mul_sigmoid_q8_pq128_f32: 64 B kernarg (wg=32, gx=(ne0/128)*ne1, gy=ne2)
 //     Zero-LDS wave32 dst = x * sigmoid(gate) + in-register FWHT-128 -> q8_pq128!
 //     Eliminates all 10 Qwen4 QSA wo SIGMOID + MUL + quantize_f32_to_q8_pq128 launches + barriers per graph!
-inline void append_mul_sigmoid_q8_pq128_f32(std::string & s) {
+inline void append_mul_sigmoid_q8_pq128_f32(std::string & s, bool is_pq4_2 = false) {
     s += R"ASM(
 .kernel mul_sigmoid_q8_pq128_f32
   .workgroup_id x y
@@ -10823,7 +10873,7 @@ inline void append_mul_sigmoid_q8_pq128_f32(std::string & s) {
   v_mul_f32_e32 v7, v7, v11
   global_store_b128 v1, v[4:7], s[8:9]
 )ASM";
-    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 8, 2, 0, 10, 20);
+    emit_fwht128_q8_pq_contig(s, 4, 5, 6, 7, 8, 2, 0, 10, 20, is_pq4_2);
     s += R"ASM(  s_endpgm
 .end_kernel
 )ASM";
@@ -11210,6 +11260,24 @@ inline void append_hc_up_pre_wmma_128x64_pq4_1_iu8(std::string & s, bool is_gfx1
 }
 
 
+template <typename Fn>
+inline void append_pq4_2_producer(std::string & s, Fn && fn) {
+    std::string tmp;
+    fn(tmp, true);
+    auto replace_all = [](std::string & str, const char * from, const char * to) {
+        const size_t flen = std::strlen(from);
+        const size_t tlen = std::strlen(to);
+        size_t pos = 0;
+        while ((pos = str.find(from, pos)) != std::string::npos) {
+            str.replace(pos, flen, to);
+            pos += tlen;
+        }
+    };
+    replace_all(tmp, "q8_pq128", "q8_pq128r");
+    replace_all(tmp, ".L", ".Lp2_");
+    s += tmp;
+}
+
 inline void append_pq4_kernels(std::string & s, bool is_gfx12 = false) {
     append_quantize_f32_to_q8_pq128(s);
     append_fwht128_f32_to_f32(s);
@@ -11257,6 +11325,19 @@ inline void append_pq4_kernels(std::string & s, bool is_gfx12 = false) {
     append_rms_norm_gated_sig_q8_pq128_w32_f32(s);
     append_mul_sigmoid_q8_pq128_f32(s);
     append_hc_up_pre_wmma_128x64_pq4_1_iu8(s, is_gfx12);
+
+    // PQ4_2 rotated-activation producers (q8_pq128r) + core GFX11/GFX12 consumer kernels
+    append_pq4_2_producer(s, append_quantize_f32_to_q8_pq128);
+    append_pq4_2_producer(s, append_rms_norm_fused_2048_q8_pq128_f32);
+    append_pq4_2_producer(s, append_rms_norm_fused_2304_q8_pq128_f32);
+    append_pq4_2_producer(s, append_glu_2d_q8_pq128_f32);
+    append_pq4_2_producer(s, append_scale_silu_q8_pq128_f32);
+    append_pq4_2_producer(s, append_dsv4_hc_post_rms_2048_q8_pq128_f32);
+    append_pq4_2_producer(s, append_situ_q8_pq128_f32);
+    append_pq4_2_producer(s, append_dsv4_hc_pre_q8_pq128_f32);
+    append_pq4_2_producer(s, append_rms_norm_gated_sig_q8_pq128_w32_f32);
+    append_pq4_2_producer(s, append_mul_sigmoid_q8_pq128_f32);
+    append_pq4_2_kernels(s, is_gfx12);
 }
 
 } // namespace ggml_kiln
