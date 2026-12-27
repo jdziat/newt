@@ -2579,3 +2579,20 @@ endif()
 add_test(NAME test-kv-compress COMMAND $<TARGET_FILE:test-kv-compress>)
 set_property(TEST test-kv-compress PROPERTY LABELS "main;backend")
 
+# test-dflash2-chain-dflow - Non-recurrent DDTree caps, chained multi-block DFlash2 stitched DDTree, DFlow relay & CLI flags
+add_executable(test-dflash2-chain-dflow test-dflash2-chain-dflow.cpp)
+target_compile_features(test-dflash2-chain-dflow PRIVATE cxx_std_17)
+target_include_directories(test-dflash2-chain-dflow PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-dflash2-chain-dflow PRIVATE llama-common llama ggml Threads::Threads)
+add_test(NAME test-dflash2-chain-dflow COMMAND $<TARGET_FILE:test-dflash2-chain-dflow>)
+set_property(TEST test-dflash2-chain-dflow PROPERTY LABELS main)
+
+# test-fly-verify - FLy entropy-gated verification, deferred confirmation rollback, and length-inflation AIMD/loop guard
+add_executable(test-fly-verify test-fly-verify.cpp)
+target_compile_features(test-fly-verify PRIVATE cxx_std_17)
+target_link_libraries(test-fly-verify PRIVATE llama-common llama ggml Threads::Threads)
+add_test(NAME test-fly-verify COMMAND $<TARGET_FILE:test-fly-verify>)
+set_property(TEST test-fly-verify PROPERTY LABELS main)
+

@@ -1,11 +1,13 @@
 #include "arg.h"
 #include "common.h"
+#include "fly-verify.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "log.h"
 #include "llama.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <clocale>
 #include <cstdio>
 #include <cstring>
@@ -63,8 +65,13 @@ int main(int argc, char ** argv) {
     // max number of parallel drafting sequences (i.e. tree branches)
     const int n_seq_dft = params.n_parallel;
 
+    const int32_t n_draft_out = std::max<int32_t>({
+        params.speculative.draft.n_max,
+        params.speculative.draft.tree_nodes > 1 ? params.speculative.draft.tree_nodes - 1 : 0,
+        params.speculative.suffix.n_max,
+    });
     const auto output_limits = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, params.speculative.draft.n_max);
+            params.n_batch, params.n_parallel, n_draft_out);
     params.n_outputs_max = output_limits.total;
     params.n_outputs_max_per_seq = output_limits.per_seq;
 
@@ -149,13 +156,21 @@ int main(int argc, char ** argv) {
             } else if (dflash_variant == LLAMA_DFLASH_VARIANT_LILICORR) {
                 auto_type = COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
             }
-            params.speculative.types.clear();
+            // Preserve companion drafters such as --spec-type suffix while stripping default NONE
+            params.speculative.types.erase(
+                    std::remove(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_NONE),
+                    params.speculative.types.end());
             params.speculative.types.push_back(auto_type);
         }
 
         const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
-        const bool use_ckpt_tgt = common_context_can_seq_rm(ctx_tgt) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+        const auto ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+        const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
         const bool use_ckpt_dft = ctx_dft && common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+        const bool use_tree_cfg = params.speculative.draft.tree_nodes >= 2 &&
+                                  ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                                  (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                                   (int32_t) llama_n_rs_seq(ctx_tgt) + 1 >= params.speculative.draft.tree_nodes);
 
         std::vector<llama_token> inp = common_tokenize(ctx_tgt, params.prompt, true, true);
         if (inp.empty() || llama_n_ctx(ctx_tgt) < (uint32_t) inp.size() || llama_n_batch(ctx_tgt) < (uint32_t) inp.size()) {
@@ -171,6 +186,13 @@ int main(int argc, char ** argv) {
 
         const auto t_enc_start = ggml_time_us();
         common_sampler_ptr smpl(common_sampler_init(model_tgt, params.sampling));
+        common_fly_verifier fly;
+        if (params.speculative.fly.enabled) {
+            fly.init_from_vocab(vocab, params.speculative.fly);
+            for (llama_token pt : inp) {
+                fly.observe_committed(pt);
+            }
+        }
         struct common_speculative * spec = nullptr;
         try {
             spec = common_speculative_init(params.speculative, 1);
@@ -202,19 +224,20 @@ int main(int argc, char ** argv) {
         llama_tokens prompt_tgt(inp.begin(), inp.end() - 1);
         prompt_tgt.reserve(llama_n_ctx(ctx_tgt));
         int n_past = (int) inp.size() - 1;
-        int n_predict = 0, n_drafted = 0, n_accept = 0;
+        int n_predict = 0, n_drafted = 0, n_accept = 0, n_verify_steps = 0;
         bool has_eos = false;
 
         common_speculative_begin(spec, seq_id, prompt_tgt);
         common_batch batch_tgt(ctx_tgt);
         llama_tokens draft;
+        common_speculative_verify_tree spec_tree;
         common_prompt_checkpoint ckpt;
 
         const auto t_enc_end = ggml_time_us();
         const auto t_dec_start = ggml_time_us();
 
         while (true) {
-            if (draft.empty()) {
+            if (draft.empty() && spec_tree.empty()) {
                 ckpt.update_pos(
                     prompt_tgt.size(),
                     llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), seq_id),
@@ -228,25 +251,217 @@ int main(int argc, char ** argv) {
                 }
                 n_draft_max = std::max(n_draft_max, 0);
                 common_speculative_get_draft_params(spec, seq_id) = {
-                    /* .drafting = */ true,
-                    /* .n_max    = */ n_draft_max,
-                    /* .pos0     = */ n_past,
-                    /* .id_last  = */ id_last,
-                    /* .prompt   = */ &prompt_tgt,
-                    /* .result   = */ &draft,
+                    /* .drafting    = */ true,
+                    /* .n_max       = */ n_draft_max,
+                    /* .pos0        = */ n_past,
+                    /* .id_last     = */ id_last,
+                    /* .prompt      = */ &prompt_tgt,
+                    /* .result      = */ &draft,
+                    /* .result_q    = */ nullptr,
+                    /* .result_tree = */ use_tree_cfg ? &spec_tree : nullptr,
+                    /* .temp        = */ params.sampling.temp,
+                    /* .seed        = */ params.sampling.seed,
                 };
                 common_speculative_draft(spec);
-                if (!draft.empty() && use_ckpt_tgt) {
+                if ((!draft.empty() || !spec_tree.empty()) && use_ckpt_tgt) {
                     ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
                 if (ctx_dft) {
                     if (use_ckpt_dft) {
                         GGML_ASSERT(ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                     }
+                    // Cleans BOTH noise block(s) AND ephemeral DFlow KV so zero stale KV leaks
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
                 }
             }
 
+            // DDTree verification path (--spec-tree-nodes > 0)
+            if (!spec_tree.empty()) {
+                const size_t n_tree = spec_tree.tokens.size();
+                const llama_pos pos0 = n_past;
+
+                batch_tgt.clear();
+                std::vector<int32_t> tree_batch_rows(n_tree);
+                for (size_t u = 0; u < n_tree; ++u) {
+                    tree_batch_rows[u] = batch_tgt.size();
+                    batch_tgt.add(spec_tree.tokens[u], pos0 + spec_tree.depths[u], seq_id, true);
+                }
+
+                llama_set_spec_tree(ctx_tgt, spec_tree.parents.data(), (int32_t) n_tree);
+                const int rc_tgt = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+                if (rc_tgt != 0) {
+                    llama_set_spec_tree(ctx_tgt, nullptr, 0);
+                    LOG_ERR("%s: DDTree target llama_process failed rc=%d\n", __func__, rc_tgt);
+                    break;
+                }
+
+                std::vector<int32_t>     path_nodes = { 0 };
+                std::vector<llama_token> ids;
+                int32_t cur = 0;
+
+                if (params.speculative.fly.enabled) {
+                    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+                    common_fly_round_state rs;
+                    common_sampler_ptr smpl_confirm_ckpt;
+
+                    while (true) {
+                        const int32_t row_cur = tree_batch_rows[(size_t) cur];
+                        const llama_token tok = common_sampler_sample(smpl.get(), ctx_tgt, row_cur, true);
+
+                        int32_t next_node = -1;
+                        if (!llama_vocab_is_eog(vocab, tok)) {
+                            for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
+                                if (spec_tree.parents[c] == cur && spec_tree.tokens[c] == tok) {
+                                    next_node = (int32_t) c;
+                                    break;
+                                }
+                            }
+                        }
+                        if (next_node >= 0) {
+                            common_sampler_accept(smpl.get(), tok, true);
+                            ids.push_back(tok);
+                            fly.on_exact_match(rs, (int32_t) ids.size());
+                            smpl_confirm_ckpt.reset();
+                            path_nodes.push_back(next_node);
+                            cur = next_node;
+                            continue;
+                        }
+
+                        const float * logits = llama_get_logits_ith(ctx_tgt, row_cur);
+                        int32_t best_fly_child = -1;
+                        float   best_fly_p     = -1.0f;
+                        float   best_fly_kl    = 0.0f;
+                        if (logits != nullptr && !fly.is_strict_region()) {
+                            const common_fly_dist dist = common_fly_verifier::compute_top64_dist(logits, n_vocab, params.sampling.temp);
+                            for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
+                                if (spec_tree.parents[c] != cur) {
+                                    continue;
+                                }
+                                float d_kl = 0.0f, p_d = 0.0f;
+                                if (fly.can_accept_relaxed(dist, logits, n_vocab, tok, spec_tree.tokens[c], rs, &d_kl, &p_d)) {
+                                    if (p_d > best_fly_p) {
+                                        best_fly_p     = p_d;
+                                        best_fly_kl    = d_kl;
+                                        best_fly_child = (int32_t) c;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (best_fly_child >= 0) {
+                            if (!rs.has_pending()) {
+                                smpl_confirm_ckpt.reset(common_sampler_clone(smpl.get()));
+                            }
+                            fly.on_tentative_fly(rs, best_fly_kl, tok);
+                            const llama_token ctok = spec_tree.tokens[(size_t) best_fly_child];
+                            common_sampler_accept(smpl.get(), ctok, true);
+                            ids.push_back(ctok);
+                            path_nodes.push_back(best_fly_child);
+                            cur = best_fly_child;
+                            continue;
+                        }
+
+                        const llama_token rollback_tok = rs.rollback_tok;
+                        const int32_t     last_exact   = rs.last_exact_len;
+                        if (fly.finalize_round(rs)) {
+                            ids.resize((size_t) last_exact);
+                            path_nodes.resize((size_t) last_exact + 1);
+                            if (smpl_confirm_ckpt) {
+                                common_sampler_copy(smpl_confirm_ckpt.get(), smpl.get());
+                            }
+                            common_sampler_accept(smpl.get(), rollback_tok, true);
+                            ids.push_back(rollback_tok);
+                        } else {
+                            common_sampler_accept(smpl.get(), tok, true);
+                            ids.push_back(tok);
+                        }
+                        break;
+                    }
+
+                    for (llama_token committed : ids) {
+                        fly.observe_committed(committed);
+                    }
+                } else {
+                    while (true) {
+                        const llama_token tok = common_sampler_sample(smpl.get(), ctx_tgt, tree_batch_rows[(size_t) cur], true);
+                        common_sampler_accept(smpl.get(), tok, true);
+                        ids.push_back(tok);
+
+                        int32_t next_node = -1;
+                        if (!llama_vocab_is_eog(vocab, tok)) {
+                            for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
+                                if (spec_tree.parents[c] == cur && spec_tree.tokens[c] == tok) {
+                                    next_node = (int32_t) c;
+                                    break;
+                                }
+                            }
+                        }
+                        if (next_node < 0) {
+                            break;
+                        }
+                        path_nodes.push_back(next_node);
+                        cur = next_node;
+                    }
+                }
+
+                const bool ok_commit = llama_commit_spec_tree(
+                        ctx_tgt, seq_id, path_nodes.data(), (int32_t) path_nodes.size(), pos0);
+                GGML_ASSERT(ok_commit && "llama_commit_spec_tree failed");
+
+                std::vector<int32_t>   acc_rows;
+                std::vector<llama_pos> acc_pos;
+                acc_rows.reserve(path_nodes.size());
+                acc_pos.reserve(path_nodes.size());
+                for (size_t k = 0; k < path_nodes.size(); ++k) {
+                    acc_rows.push_back(tree_batch_rows[(size_t) path_nodes[k]]);
+                    acc_pos.push_back(pos0 + (llama_pos) k);
+                }
+                const bool ok_inj = common_speculative_process_rows(spec, seq_id, acc_rows, acc_pos);
+                GGML_ASSERT(ok_inj && "common_speculative_process_rows failed");
+
+                if (params.speculative.draft.dflow_enabled && params.speculative.draft.dflow_max_rows > 0) {
+                    common_speculative_dflow_relay relay;
+                    relay.pos_next = pos0 + (llama_pos) path_nodes.size();
+                    relay.rows     = common_speculative_select_dflow_rows(
+                            spec_tree, path_nodes, tree_batch_rows, 0, params.speculative.draft.dflow_max_rows);
+                    if (!relay.rows.empty()) {
+                        common_speculative_relay_rejected(spec, seq_id, relay);
+                    }
+                }
+
+                const size_t n_accepted = ids.size() - 1;
+                common_speculative_accept(spec, seq_id, (uint16_t) n_accepted);
+
+                n_past         += (int) path_nodes.size();
+                n_drafted      += (int) (n_tree - 1);
+                n_accept       += (int) n_accepted;
+                n_verify_steps += 1;
+                n_predict      += (int) ids.size();
+
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    prompt_tgt.push_back(id_last);
+                    id_last = ids[i];
+                    if (llama_vocab_is_eog(vocab, id_last)) {
+                        has_eos = true;
+                        break;
+                    }
+                    const std::string token_str = common_token_to_piece(ctx_tgt, id_last);
+                    if (params.use_color && i + 1 < ids.size()) {
+                        LOG("\u001b[36m%s\u001b[37m", token_str.c_str());
+                    } else {
+                        LOG("%s", token_str.c_str());
+                    }
+                }
+
+                spec_tree.clear();
+                draft.clear();
+                if ((params.n_predict >= 0 && n_predict > params.n_predict) || has_eos) {
+                    break;
+                }
+                continue;
+            }
+
+            // Linear verification path
             batch_tgt.clear();
             batch_tgt.add(id_last, n_past++, seq_id, true);
             for (size_t i = 0; i < draft.size(); ++i) {
@@ -263,7 +478,9 @@ int main(int argc, char ** argv) {
                 smpl_save.reset(common_sampler_clone(smpl.get()));
             }
             const size_t n_draft = draft.size();
-            auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+            auto ids = params.speculative.fly.enabled
+                ? common_sampler_sample_and_accept_n_fly(smpl.get(), ctx_tgt, draft, &fly, params.sampling.temp)
+                : common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
             GGML_ASSERT(!ids.empty());
 
             if (use_ckpt_tgt && ids.size() - 1 < n_draft) {
@@ -280,11 +497,13 @@ int main(int argc, char ** argv) {
                 continue;
             }
 
-            common_speculative_accept(spec, seq_id, ids.size() - 1);
-            n_past    += (int) (ids.size() - 1);
-            n_drafted += (int) n_draft;
-            n_accept  += (int) (ids.size() - 1);
-            n_predict += (int) ids.size();
+            const size_t n_accepted = ids.size() - 1;
+            common_speculative_accept(spec, seq_id, (uint16_t) n_accepted);
+            n_past         += (int) n_accepted;
+            n_drafted      += (int) n_draft;
+            n_accept       += (int) n_accepted;
+            n_verify_steps += 1;
+            n_predict      += (int) ids.size();
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 prompt_tgt.push_back(id_last);
@@ -306,22 +525,44 @@ int main(int argc, char ** argv) {
             if (ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past, -1);
             }
+            if (params.speculative.draft.dflow_enabled && params.speculative.draft.dflow_max_rows > 0 && n_accepted < n_draft) {
+                common_speculative_dflow_relay relay;
+                relay.pos_next = n_past;
+                const size_t max_r = (size_t) params.speculative.draft.dflow_max_rows;
+                for (size_t k = n_accepted + 1; k <= n_draft && relay.rows.size() < max_r; ++k) {
+                    relay.rows.push_back((int32_t) k);
+                }
+                if (!relay.rows.empty()) {
+                    common_speculative_relay_rejected(spec, seq_id, relay);
+                }
+            }
             if ((params.n_predict >= 0 && n_predict > params.n_predict) || has_eos) {
                 break;
             }
         }
 
         const auto t_dec_end = ggml_time_us();
+        const double avg_acc_len = n_verify_steps > 0
+            ? (double) (n_accept + n_verify_steps) / (double) n_verify_steps
+            : 0.0;
         LOG("\n\n");
         LOG_INF("encoded %4zu tokens in %8.3f seconds, speed: %8.3f t/s\n",
                 inp.size(), (t_enc_end - t_enc_start) / 1e6f, inp.size() / ((t_enc_end - t_enc_start) / 1e6f));
         LOG_INF("decoded %4d tokens in %8.3f seconds, speed: %8.3f t/s\n",
                 n_predict, (t_dec_end - t_dec_start) / 1e6f, n_predict / ((t_dec_end - t_dec_start) / 1e6f));
-        LOG_INF("n_draft   = %d\n", params.speculative.draft.n_max);
-        LOG_INF("n_predict = %d\n", n_predict);
-        LOG_INF("n_drafted = %d\n", n_drafted);
-        LOG_INF("n_accept  = %d\n", n_accept);
-        LOG_INF("accept    = %.3f%%\n", n_drafted > 0 ? 100.0f * n_accept / n_drafted : 0.0f);
+        LOG_INF("n_draft     = %d\n", params.speculative.draft.n_max);
+        LOG_INF("n_predict   = %d\n", n_predict);
+        LOG_INF("n_drafted   = %d\n", n_drafted);
+        LOG_INF("n_accept    = %d\n", n_accept);
+        LOG_INF("accept      = %.3f%%\n", n_drafted > 0 ? 100.0f * n_accept / n_drafted : 0.0f);
+        LOG_INF("avg_acc_len = %.3f\n", avg_acc_len);
+        if (params.speculative.fly.enabled) {
+            LOG_INF("fly_exact_acc   = %" PRIu64 "\n", fly.stats.n_exact_acc);
+            LOG_INF("fly_relaxed_acc = %" PRIu64 "\n", fly.stats.n_fly_acc);
+            LOG_INF("fly_rolled_back = %" PRIu64 "\n", fly.stats.n_fly_rolled_back);
+            LOG_INF("fly_ratio       = %.4f\n", fly.stats.fly_ratio());
+            LOG_INF("fly_sum_dkl     = %.4f\n", fly.stats.sum_delta_kl);
+        }
         common_speculative_print_stats(spec);
         common_perf_print(ctx_tgt, smpl.get());
         common_speculative_free(spec);

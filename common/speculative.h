@@ -123,6 +123,68 @@ bool common_speculative_process_rows(
         const std::vector<int32_t>   & rows,
         const std::vector<llama_pos> & positions);
 
+// DFlow (arXiv:2609.06498) zero-copy rejected-suffix hidden-state relay descriptor
+struct common_speculative_dflow_relay {
+    llama_pos            pos_next = 0;     // first ephemeral position right after committed KV
+    std::vector<int32_t> rows;             // target verify-batch row indices of rejected suffix tokens
+    float                alpha    = -1.0f; // optional scale override (< 0 uses params.draft.dflow_alpha)
+};
+
+// Inject up to dflow_max_rows rejected-suffix target hidden states as attenuated ephemeral KV in ctx_dft
+bool common_speculative_relay_rejected(
+        common_speculative                   * spec,
+        llama_seq_id                           seq_id,
+        const common_speculative_dflow_relay & relay);
+
+// Select up to max_rows rejected-suffix target batch rows from a verified DDTree
+// (prioritizing rejected children/descendants of divergence node path_nodes.back(), then other unaccepted nodes).
+std::vector<int32_t> common_speculative_select_dflow_rows(
+        const common_speculative_verify_tree & tree,
+        const std::vector<int32_t>           & path_nodes,
+        const std::vector<int32_t>           & batch_rows,
+        int32_t                                batch_off,
+        int32_t                                max_rows);
+
+// Single DFlash2 selector lattice block for multi-block chaining & stitched DDTree construction
+struct common_speculative_dflash2_lattice_block {
+    int32_t            n_block_tokens = 0; // includes anchor at slot 0; draft slots are 1..n_block_tokens-1
+    int32_t            top_k          = 0;
+    int32_t            row_stride     = 0; // floats per row (>= top_k + top_k * top_k)
+    std::vector<float> data;               // [n_block_tokens * row_stride]
+};
+
+// Compute greedy spine tokens, greedy candidate indices, and cumulative survival probability P_tail for one lattice block.
+float common_speculative_dflash2_greedy_tail_prob(
+        const common_speculative_dflash2_lattice_block & blk,
+        float                                            cal_temp,
+        std::vector<llama_token>                       * out_tokens = nullptr,
+        std::vector<int32_t>                           * out_k_idx  = nullptr);
+
+// Build one unified BFS priority-queue DDTree stitched across 1..4 chained DFlash2 lattice blocks,
+// rooted at root=0 (id_last) with Block b>=1 children expanding strictly from attach_node[b].
+common_speculative_verify_tree common_speculative_build_stitched_dflash2_tree(
+        llama_token                                                   id_last,
+        const std::vector<common_speculative_dflash2_lattice_block> & blocks,
+        int32_t                                                       max_nodes,
+        int32_t                                                       max_depth,
+        float                                                         cal_temp         = 1.0f,
+        std::vector<float>                                          * out_cum_probs    = nullptr,
+        std::vector<int32_t>                                        * out_attach_nodes = nullptr);
+
+// Compute suffix tree extension node & depth budgets for recurrent vs pure-KV/iSWA target models.
+struct common_speculative_suffix_tree_budget {
+    int32_t tree_cap = 0;
+    int32_t k_rem    = 0;
+    int32_t k_rem_d  = 0;
+};
+
+common_speculative_suffix_tree_budget common_speculative_compute_suffix_tree_budget(
+        bool    tgt_is_recurrent,
+        int32_t max_tree_nodes,
+        int32_t n_nodes_cur,
+        int32_t max_depth_cur,
+        int32_t dp_n_max);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

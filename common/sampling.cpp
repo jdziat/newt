@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "fly-verify.h"
 
 #include "common.h"
 #include "fit.h"
@@ -1664,6 +1665,117 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
+        struct common_sampler  * gsmpl,
+        struct llama_context   * ctx,
+        const std::vector<int> & idxs,
+        const llama_tokens     & draft,
+        common_fly_verifier    * fly,
+        float                    eval_temp,
+        bool                     grammar_first) {
+    if (fly == nullptr || !fly->cfg.enabled) {
+        return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+    }
+
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+
+    const llama_vocab * vocab   = llama_model_get_vocab(llama_get_model(ctx));
+    const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
+
+    std::vector<llama_token> result;
+    result.reserve(idxs.size());
+
+    common_fly_round_state rs;
+    common_sampler_ptr smpl_confirm_ckpt;
+
+    size_t i = 0;
+    for (; i < draft.size(); ++i) {
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+
+        if (draft[i] == id) {
+            common_sampler_accept(gsmpl, id, true);
+            result.push_back(id);
+            fly->on_exact_match(rs, (int32_t) (i + 1));
+            smpl_confirm_ckpt.reset();
+
+            if (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size()) {
+                break;
+            }
+            continue;
+        }
+
+        const float * logits = llama_get_logits_ith(ctx, idxs[i]);
+        const common_fly_dist dist = common_fly_verifier::compute_top64_dist(logits, n_vocab, eval_temp);
+        float delta_kl = 0.0f;
+        if (logits != nullptr &&
+                fly->can_accept_relaxed(dist, logits, n_vocab, id, draft[i], rs, &delta_kl)) {
+            if (!rs.has_pending()) {
+                smpl_confirm_ckpt.reset(common_sampler_clone(gsmpl));
+            }
+            fly->on_tentative_fly(rs, delta_kl, id);
+            common_sampler_accept(gsmpl, draft[i], true);
+            result.push_back(draft[i]);
+            continue;
+        }
+
+        const llama_token rollback_tok = rs.rollback_tok;
+        const int32_t     last_exact   = rs.last_exact_len;
+        if (fly->finalize_round(rs)) {
+            result.resize((size_t) last_exact);
+            if (smpl_confirm_ckpt) {
+                common_sampler_copy(smpl_confirm_ckpt.get(), gsmpl);
+            }
+            common_sampler_accept(gsmpl, rollback_tok, true);
+            result.push_back(rollback_tok);
+        } else {
+            common_sampler_accept(gsmpl, id, true);
+            result.push_back(id);
+        }
+        goto fly_done;
+    }
+
+    if (rs.has_pending()) {
+        const llama_token rollback_tok = rs.rollback_tok;
+        const int32_t     last_exact   = rs.last_exact_len;
+        if (fly->finalize_round(rs)) {
+            result.resize((size_t) last_exact);
+            if (smpl_confirm_ckpt) {
+                common_sampler_copy(smpl_confirm_ckpt.get(), gsmpl);
+            }
+            common_sampler_accept(gsmpl, rollback_tok, true);
+            result.push_back(rollback_tok);
+            goto fly_done;
+        }
+    }
+
+    if (i == draft.size()) {
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+        fly->update_aimd();
+    }
+
+fly_done:
+    for (llama_token tok : result) {
+        fly->observe_committed(tok);
+    }
+    return result;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        const llama_tokens    & draft,
+        common_fly_verifier   * fly,
+        float                   eval_temp,
+        bool                    grammar_first) {
+    std::vector<int> idxs(draft.size() + 1);
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        idxs[i] = (int) i;
+    }
+    return common_sampler_sample_and_accept_n_fly(gsmpl, ctx, idxs, draft, fly, eval_temp, grammar_first);
 }
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {

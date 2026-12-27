@@ -5189,6 +5189,148 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--spec-dflash2-blocks"}, "N",
+        string_format("chained multi-block DFlash2/DFlare forward blocks per draft round (1..4, default: %d)", params.speculative.draft.dflash2_blocks),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 4) {
+                throw std::invalid_argument("--spec-dflash2-blocks must be between 1 and 4 inclusive");
+            }
+            params.speculative.draft.dflash2_blocks = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-dflash2-chain-p-min"}, "F",
+        string_format("adaptive tail-probability gate to skip Block 2+ when Block 1 tail confidence is low (default: %.2f)", (double) params.speculative.draft.dflash2_chain_p_min),
+        [](common_params & params, const std::string & value) {
+            const float p = std::stof(value);
+            if (!std::isfinite(p) || p < 0.0f || p > 1.0f) {
+                throw std::invalid_argument("--spec-dflash2-chain-p-min must be in [0, 1]");
+            }
+            params.speculative.draft.dflash2_chain_p_min = p;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-dflow"}, {"--no-spec-dflow"},
+        string_format("enable/disable DFlow (arXiv:2609.06498) zero-copy rejected-suffix hidden-state relay (default: %s)", params.speculative.draft.dflow_enabled ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.dflow_enabled = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-dflow-max-rows"}, "N",
+        string_format("maximum rejected-suffix target hidden-state rows relayed per step for DFlow (default: %d)", params.speculative.draft.dflow_max_rows),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 128) {
+                throw std::invalid_argument("--spec-dflow-max-rows must be between 0 and 128 inclusive");
+            }
+            params.speculative.draft.dflow_max_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-dflow-alpha"}, "F",
+        string_format("attenuation scale applied to relayed DFlow rejected-suffix KV values (default: %.2f)", (double) params.speculative.draft.dflow_alpha),
+        [](common_params & params, const std::string & value) {
+            const float a = std::stof(value);
+            if (!std::isfinite(a) || a < 0.0f || a > 2.0f) {
+                throw std::invalid_argument("--spec-dflow-alpha must be in [0, 2]");
+            }
+            params.speculative.draft.dflow_alpha = a;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly"}, {"--no-spec-fly"},
+        string_format("enable/disable FLy (ICLR 2026) entropy-gated verification with length-inflation guard (default: %s)", params.speculative.fly.enabled ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.fly.enabled = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly-entropy"}, "F",
+        string_format("FLy minimum target Shannon entropy H(p_t) in nats to allow relaxed acceptance (default: %.2f)", (double) params.speculative.fly.entropy_min),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f) {
+                throw std::invalid_argument("--spec-fly-entropy must be >= 0");
+            }
+            params.speculative.fly.entropy_min = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly-tau"}, "F",
+        string_format("FLy minimum probability ratio p(x_d)/p(x*) for relaxed acceptance (default: %.2f)", (double) params.speculative.fly.tau),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v <= 0.0f || v > 1.0f) {
+                throw std::invalid_argument("--spec-fly-tau must be in (0, 1]");
+            }
+            params.speculative.fly.tau = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly-p-floor"}, "F",
+        string_format("FLy minimum absolute target probability p(x_d) for relaxed acceptance (default: %.2f)", (double) params.speculative.fly.p_floor),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("--spec-fly-p-floor must be in [0, 1]");
+            }
+            params.speculative.fly.p_floor = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly-defer"}, "N",
+        string_format("FLy max consecutive relaxed tokens before requiring exact confirmation (default: %d)", params.speculative.fly.defer_window),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 16) {
+                throw std::invalid_argument("--spec-fly-defer must be between 0 and 16 inclusive");
+            }
+            params.speculative.fly.defer_window = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly-kl-budget"}, "F",
+        string_format("FLy max cumulative -log(p(x_d)/p(x*)) budget across a deferred streak (default: %.2f)", (double) params.speculative.fly.kl_budget),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f) {
+                throw std::invalid_argument("--spec-fly-kl-budget must be >= 0");
+            }
+            params.speculative.fly.kl_budget = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly-confirm"}, "<0|1>",
+        string_format("FLy deferred confirmation rollback for trailing unconfirmed relaxed tokens (default: %d)", (int) params.speculative.fly.confirm_next),
+        [](common_params & params, int value) {
+            params.speculative.fly.confirm_next = (value != 0);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly-strict-code"}, "<0|1>",
+        string_format("FLy enforce exact match inside fenced code blocks and on code/math/digit tokens (default: %d)", (int) params.speculative.fly.strict_code),
+        [](common_params & params, int value) {
+            params.speculative.fly.strict_code = (value != 0);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly-strict-think"}, "<0|1>",
+        string_format("FLy enforce exact match inside <think>...</think> blocks (default: %d)", (int) params.speculative.fly.strict_think),
+        [](common_params & params, int value) {
+            params.speculative.fly.strict_think = (value != 0);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-fly-max-ratio"}, "F",
+        string_format("FLy AIMD length-inflation guard ceiling on sliding-window fly_ratio (default: %.2f)", (double) params.speculative.fly.max_ratio),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("--spec-fly-max-ratio must be in [0, 1]");
+            }
+            params.speculative.fly.max_ratio = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-match"}, "N",
         string_format("ngram-mod lookup length (default: %d)", params.speculative.ngram_mod.n_match),
         [](common_params & params, int value) {

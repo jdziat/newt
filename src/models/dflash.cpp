@@ -4,6 +4,43 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
+#include <cmath>
+
+static thread_local float g_dflash_dflow_scale = 1.0f;
+static thread_local bool  g_dflash_allow_pos_overlap = false;
+
+void llama_dflash_set_dflow_scale(float scale) {
+    g_dflash_dflow_scale = (std::isfinite(scale) && scale >= 0.0f) ? scale : 1.0f;
+}
+
+float llama_dflash_get_dflow_scale() {
+    return g_dflash_dflow_scale;
+}
+
+void llama_dflash_set_allow_pos_overlap(bool allow) {
+    g_dflash_allow_pos_overlap = allow;
+}
+
+bool llama_dflash_get_allow_pos_overlap() {
+    return g_dflash_allow_pos_overlap;
+}
+
+namespace {
+class llm_graph_input_dflow_scale final : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_dflow_scale(float baked_scale) : baked_scale(baked_scale) {}
+    void set_input(const llama_ubatch * /*ubatch*/) override {}
+    bool can_reuse(const llm_graph_params & params) override {
+        const float cur = (params.ubatch.dflow_scale != 1.0f)
+            ? params.ubatch.dflow_scale
+            : llama_dflash_get_dflow_scale();
+        return cur == baked_scale;
+    }
+private:
+    float baked_scale = 1.0f;
+};
+} // namespace
+
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -435,6 +472,11 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
     ggml_tensor * inp_g = build_inject_inp(*this, model);
     cb(inp_g, "inp_g_embeddings", -1);
 
+    const float dflow_scale = (ubatch.dflow_scale != 1.0f)
+        ? ubatch.dflow_scale
+        : llama_dflash_get_dflow_scale();
+    res->add_input(std::make_unique<llm_graph_input_dflow_scale>(dflow_scale));
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
@@ -456,6 +498,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
         }
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+        }
+        if (dflow_scale != 1.0f) {
+            Vcur = ggml_scale(ctx0, Vcur, dflow_scale);
         }
         Kcur = build_rope(Kcur, inp_pos, il);
         cb(Kcur, "Kcur_injected", il);
@@ -480,6 +525,11 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
     ggml_tensor * feats = build_inp_target_features(*this, *inp, n_embd_inp);
     res->add_input(std::move(inp));
+
+    const float dflow_scale = (ubatch.dflow_scale != 1.0f)
+        ? ubatch.dflow_scale
+        : llama_dflash_get_dflow_scale();
+    res->add_input(std::make_unique<llm_graph_input_dflow_scale>(dflow_scale));
 
     // [n_target, n_embd, n_tokens]: the mix is a matmul over the target taps
     feats = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, feats, n_embd, n_target, n_tokens), 1, 0, 2, 3));
@@ -527,6 +577,9 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
         }
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+        }
+        if (dflow_scale != 1.0f) {
+            Vcur = ggml_scale(ctx0, Vcur, dflow_scale);
         }
         Kcur = build_rope(Kcur, inp_pos, il);
         cb(Kcur, "Kcur_injected", il);

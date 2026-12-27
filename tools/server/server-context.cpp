@@ -21,6 +21,7 @@
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
+#include "fly-verify.h"
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -404,6 +405,8 @@ struct server_slot {
     // optional DDTree speculative verification tree (single-seq mode)
     common_speculative_verify_tree spec_tree;
     llama_pos                      spec_tree_pos0 = 0;
+    // FLy (ICLR 2026) entropy-gated verifier state (--spec-fly)
+    std::unique_ptr<common_fly_verifier> spec_fly;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -646,6 +649,9 @@ struct server_slot {
             spec_tree.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
+        }
+        if (spec_fly) {
+            spec_fly->reset_runtime();
         }
         zaya_sf_pending_draft.clear();
         zaya_sf_n_verify    = 0;
@@ -6814,7 +6820,20 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    const auto prompt_toks = slot.prompt.tokens.get_text_tokens();
+                    common_speculative_begin(spec.get(), slot.id, prompt_toks);
+                    if (params_base.speculative.fly.enabled) {
+                        if (!slot.spec_fly) {
+                            slot.spec_fly = std::make_unique<common_fly_verifier>();
+                            slot.spec_fly->init_from_vocab(llama_model_get_vocab(llama_get_model(slot.ctx_tgt)), params_base.speculative.fly);
+                        } else {
+                            slot.spec_fly->cfg = params_base.speculative.fly;
+                            slot.spec_fly->reset_runtime();
+                        }
+                        for (llama_token pt : prompt_toks) {
+                            slot.spec_fly->observe_committed(pt);
+                        }
+                    }
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
@@ -6955,75 +6974,167 @@ private:
                     }
                 }
 
-                while (true) {
-                    const int32_t i_tok = spec_i_batch[cur] - off;
-                    llama_token tok = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, i_tok, true);
+                common_fly_verifier * fly = (params_base.speculative.fly.enabled && slot.spec_fly)
+                    ? slot.spec_fly.get()
+                    : nullptr;
 
-                    int32_t next_node = -1;
-                    for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
-                        if (tree.parents[c] == cur && tree.tokens[c] == tok) {
-                            next_node = (int32_t) c;
-                            break;
-                        }
-                    }
+                if (fly) {
+                    const llama_vocab * vocab   = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
+                    const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
+                    const float         eval_t  = slot.task->params.sampling.temp;
 
-                    // Judge Decoding (Bachmann et al., 2025) + FLy Entropy Gate (ICLR 2026):
-                    // if exact greedy token missed, accept highest-logit child c when
-                    // max_logit - logits[c] <= judge_eps, P_tgt(c) >= judge_min_p, and H(P_tgt) >= judge_min_h.
-                    if (next_node < 0 && use_judge && n_vocab_j > 0) {
-                        const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_tok);
-                        if (logits != nullptr && tok >= 0 && tok < n_vocab_j) {
-                            const float max_lg = logits[tok];
-                            int32_t best_c  = -1;
-                            float   best_lg = -1e30f;
+                    common_fly_round_state rs;
+                    common_sampler_ptr smpl_confirm_ckpt;
+
+                    while (true) {
+                        const int32_t row_cur = spec_i_batch[cur] - off;
+                        const llama_token tok = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, row_cur, true);
+
+                        int32_t next_node = -1;
+                        if (!llama_vocab_is_eog(vocab, tok)) {
                             for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
-                                if (tree.parents[c] == cur) {
-                                    const llama_token ct = tree.tokens[c];
-                                    if (ct >= 0 && ct < n_vocab_j && logits[ct] > best_lg) {
-                                        best_lg = logits[ct];
-                                        best_c  = (int32_t) c;
-                                    }
-                                }
-                            }
-                            if (best_c >= 0 && (max_lg - best_lg) <= judge_eps) {
-                                bool pass_gate = true;
-                                if (judge_min_p > 0.0f || judge_min_h > 0.0f) {
-                                    double sum_e  = 0.0;
-                                    double sum_xe = 0.0;
-                                    for (int32_t v = 0; v < n_vocab_j; ++v) {
-                                        const float d = logits[v] - max_lg;
-                                        if (d > -18.0f) {
-                                            const double e = std::exp((double) d);
-                                            sum_e  += e;
-                                            sum_xe += (double) d * e;
-                                        }
-                                    }
-                                    const double inv_s = 1.0 / std::max(1e-30, sum_e);
-                                    if (judge_min_p > 0.0f) {
-                                        const double p_c = std::exp((double) (best_lg - max_lg)) * inv_s;
-                                        if (p_c < (double) judge_min_p) pass_gate = false;
-                                    }
-                                    if (pass_gate && judge_min_h > 0.0f) {
-                                        const double entropy = std::log(std::max(1e-30, sum_e)) - sum_xe * inv_s;
-                                        if (entropy < (double) judge_min_h) pass_gate = false;
-                                    }
-                                }
-                                if (pass_gate) {
-                                    tok       = tree.tokens[(size_t) best_c];
-                                    next_node = best_c;
+                                if (tree.parents[c] == cur && tree.tokens[c] == tok) {
+                                    next_node = (int32_t) c;
+                                    break;
                                 }
                             }
                         }
-                    }
+                        if (next_node >= 0) {
+                            common_sampler_accept(slot.smpl.get(), tok, true);
+                            ids.push_back(tok);
+                            fly->on_exact_match(rs, (int32_t) ids.size());
+                            smpl_confirm_ckpt.reset();
+                            path_nodes.push_back(next_node);
+                            cur = next_node;
+                            continue;
+                        }
 
-                    common_sampler_accept(slot.smpl.get(), tok, true);
-                    ids.push_back(tok);
+                        // Exact miss: scan child branches under `cur` for highest-probability FLy-eligible child
+                        const float * logits = llama_get_logits_ith(slot.ctx_tgt, row_cur);
+                        int32_t best_fly_child = -1;
+                        float   best_fly_p     = -1.0f;
+                        float   best_fly_kl    = 0.0f;
+                        if (logits != nullptr && !fly->is_strict_region()) {
+                            const common_fly_dist dist = common_fly_verifier::compute_top64_dist(logits, n_vocab, eval_t);
+                            for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
+                                if (tree.parents[c] != cur) {
+                                    continue;
+                                }
+                                float d_kl = 0.0f, p_d = 0.0f;
+                                if (fly->can_accept_relaxed(dist, logits, n_vocab, tok, tree.tokens[c], rs, &d_kl, &p_d)) {
+                                    if (p_d > best_fly_p) {
+                                        best_fly_p     = p_d;
+                                        best_fly_kl    = d_kl;
+                                        best_fly_child = (int32_t) c;
+                                    }
+                                }
+                            }
+                        }
 
-                    if (next_node < 0) {
+                        if (best_fly_child >= 0) {
+                            if (!rs.has_pending()) {
+                                smpl_confirm_ckpt.reset(common_sampler_clone(slot.smpl.get()));
+                            }
+                            fly->on_tentative_fly(rs, best_fly_kl, tok);
+                            const llama_token ctok = tree.tokens[(size_t) best_fly_child];
+                            common_sampler_accept(slot.smpl.get(), ctok, true);
+                            ids.push_back(ctok);
+                            path_nodes.push_back(best_fly_child);
+                            cur = best_fly_child;
+                            continue;
+                        }
+
+                        const llama_token rollback_tok = rs.rollback_tok;
+                        const int32_t     last_exact   = rs.last_exact_len;
+                        if (fly->finalize_round(rs)) {
+                            ids.resize((size_t) last_exact);
+                            path_nodes.resize((size_t) last_exact + 1);
+                            if (smpl_confirm_ckpt) {
+                                common_sampler_copy(smpl_confirm_ckpt.get(), slot.smpl.get());
+                            }
+                            common_sampler_accept(slot.smpl.get(), rollback_tok, true);
+                            ids.push_back(rollback_tok);
+                        } else {
+                            common_sampler_accept(slot.smpl.get(), tok, true);
+                            ids.push_back(tok);
+                        }
                         break;
                     }
-                    path_nodes.push_back(next_node);
-                    cur = next_node;
+
+                    for (llama_token committed : ids) {
+                        fly->observe_committed(committed);
+                    }
+                } else {
+                    while (true) {
+                        const int32_t i_tok = spec_i_batch[cur] - off;
+                        llama_token tok = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, i_tok, true);
+
+                        int32_t next_node = -1;
+                        for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
+                            if (tree.parents[c] == cur && tree.tokens[c] == tok) {
+                                next_node = (int32_t) c;
+                                break;
+                            }
+                        }
+
+                        // Judge Decoding (Bachmann et al., 2025) + FLy Entropy Gate (ICLR 2026):
+                        // if exact greedy token missed, accept highest-logit child c when
+                        // max_logit - logits[c] <= judge_eps, P_tgt(c) >= judge_min_p, and H(P_tgt) >= judge_min_h.
+                        if (next_node < 0 && use_judge && n_vocab_j > 0) {
+                            const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_tok);
+                            if (logits != nullptr && tok >= 0 && tok < n_vocab_j) {
+                                const float max_lg = logits[tok];
+                                int32_t best_c  = -1;
+                                float   best_lg = -1e30f;
+                                for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
+                                    if (tree.parents[c] == cur) {
+                                        const llama_token ct = tree.tokens[c];
+                                        if (ct >= 0 && ct < n_vocab_j && logits[ct] > best_lg) {
+                                            best_lg = logits[ct];
+                                            best_c  = (int32_t) c;
+                                        }
+                                    }
+                                }
+                                if (best_c >= 0 && (max_lg - best_lg) <= judge_eps) {
+                                    bool pass_gate = true;
+                                    if (judge_min_p > 0.0f || judge_min_h > 0.0f) {
+                                        double sum_e  = 0.0;
+                                        double sum_xe = 0.0;
+                                        for (int32_t v = 0; v < n_vocab_j; ++v) {
+                                            const float d = logits[v] - max_lg;
+                                            if (d > -18.0f) {
+                                                const double e = std::exp((double) d);
+                                                sum_e  += e;
+                                                sum_xe += (double) d * e;
+                                            }
+                                        }
+                                        const double inv_s = 1.0 / std::max(1e-30, sum_e);
+                                        if (judge_min_p > 0.0f) {
+                                            const double p_c = std::exp((double) (best_lg - max_lg)) * inv_s;
+                                            if (p_c < (double) judge_min_p) pass_gate = false;
+                                        }
+                                        if (pass_gate && judge_min_h > 0.0f) {
+                                            const double entropy = std::log(std::max(1e-30, sum_e)) - sum_xe * inv_s;
+                                            if (entropy < (double) judge_min_h) pass_gate = false;
+                                        }
+                                    }
+                                    if (pass_gate) {
+                                        tok       = tree.tokens[(size_t) best_c];
+                                        next_node = best_c;
+                                    }
+                                }
+                            }
+                        }
+
+                        common_sampler_accept(slot.smpl.get(), tok, true);
+                        ids.push_back(tok);
+
+                        if (next_node < 0) {
+                            break;
+                        }
+                        path_nodes.push_back(next_node);
+                        cur = next_node;
+                    }
                 }
 
                 const llama_pos pos_start = slot.spec_tree_pos0;
@@ -7042,6 +7153,16 @@ private:
                     }
                     const bool ok_inj = common_speculative_process_rows(spec.get(), slot.id, acc_rows, acc_pos);
                     GGML_ASSERT(ok_inj && "common_speculative_process_rows failed");
+
+                    if (params_base.speculative.draft.dflow_enabled && params_base.speculative.draft.dflow_max_rows > 0) {
+                        common_speculative_dflow_relay relay;
+                        relay.pos_next = pos_start + (llama_pos) path_nodes.size();
+                        relay.rows     = common_speculative_select_dflow_rows(
+                                tree, path_nodes, spec_i_batch, off, params_base.speculative.draft.dflow_max_rows);
+                        if (!relay.rows.empty()) {
+                            common_speculative_relay_rejected(spec.get(), slot.id, relay);
+                        }
+                    }
                 }
 
                 const size_t n_accepted = ids.size() - 1;
@@ -7127,6 +7248,14 @@ private:
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                } else if (params_base.speculative.fly.enabled && slot.spec_fly) {
+                    std::vector<int> fly_idxs(spec_i_batch.size());
+                    for (size_t k = 0; k < spec_i_batch.size(); ++k) {
+                        fly_idxs[k] = spec_i_batch[k] - off;
+                    }
+                    accepted = common_sampler_sample_and_accept_n_fly(
+                            slot.smpl.get(), slot.ctx_tgt, fly_idxs, slot.spec_draft,
+                            slot.spec_fly.get(), slot.task->params.sampling.temp);
                 } else if (params_base.speculative.judge_eps > 0.0f && slot.task->params.sampling.temp <= 0.0f) {
                     // Linear Judge Decoding (Bachmann et al., 2025) + FLy Entropy Gate (ICLR 2026)
                     const float judge_eps   = params_base.speculative.judge_eps;
@@ -7262,6 +7391,22 @@ private:
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+            if (spec && params_base.speculative.draft.dflow_enabled &&
+                    params_base.speculative.draft.dflow_max_rows > 0 && n_accepted < n_draft) {
+                common_speculative_dflow_relay relay;
+                relay.pos_next = slot.prompt.tokens.pos_next();
+                const size_t max_r = (size_t) params_base.speculative.draft.dflow_max_rows;
+                for (size_t k = n_accepted + 1; k < spec_i_batch.size() && relay.rows.size() < max_r; ++k) {
+                    const int32_t r = spec_i_batch[k] - off;
+                    if (r >= 0) {
+                        relay.rows.push_back(r);
+                    }
+                }
+                if (!relay.rows.empty()) {
+                    common_speculative_relay_rejected(spec.get(), slot.id, relay);
+                }
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

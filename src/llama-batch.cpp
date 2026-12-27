@@ -463,7 +463,7 @@ bool llama_batch_allocr::init(
             const llama_pos p0 = mem ? mem->seq_pos_max(s) : -1;
 
             if (!seq_first_embd[s]) {
-                if (p0 >= 0 && p0 >= seq_pos_min(s)) {
+                if (p0 >= 0 && p0 >= seq_pos_min(s) && !llama_dflash_get_allow_pos_overlap()) {
                     LLAMA_LOG_ERROR(
                             "%s: the tokens of sequence %d in the input batch have inconsistent sequence positions:\n"
                             " - the last position stored in the memory module of the context (i.e. the KV cache) for sequence %d is X = %d\n"
@@ -498,7 +498,7 @@ bool llama_batch_allocr::init(
             if (p0 >= 0) {
                 bool ok = true;
 
-                if (seq_pos_min(s) != p0 + 1) {
+                if (seq_pos_min(s) != p0 + 1 && !llama_dflash_get_allow_pos_overlap()) {
                     ok = false;
                 }
 
