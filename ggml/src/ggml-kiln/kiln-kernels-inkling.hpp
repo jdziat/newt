@@ -4405,10 +4405,10 @@ inline void append_inkling_kernels(std::string & s) {
   s_waitcnt lgkmcnt(0)
 
   ; q = wg_x (s2), t = wg_y (s3)
-  ; LDS layout (4352 B):
-  ;   [0..4095]    : 16 rows x 64 lanes partial dots (row s at s*256 + tid*4)
-  ;   [4096..4159] : 16 scores / probs (4 bytes each)
-  ;   [4160..4351] : scratch (ss_cur/ss_out 64 lanes? reuse row 15 or LDS+0!)
+  ; LDS layout (16704 B, 256 lanes):
+  ;   [0..16383]     : 16 rows x 256 lanes partial dots (row s at s*1024 + tid*4)
+  ;   [16384..16447] : 16 scores / probs (4 bytes each)
+  ;   [16448..16703] : scratch (64 floats)
   s_mul_i32    s28, s3, s19
   s_mul_hi_u32 s29, s3, s19
   s_add_u32    s4,  s4, s28

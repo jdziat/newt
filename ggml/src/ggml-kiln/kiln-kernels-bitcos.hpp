@@ -199,14 +199,14 @@ struct alignas(8) ka_inkling_ctrl_norm_t {
 static_assert(sizeof(ka_inkling_ctrl_norm_t) == 48, "ka_inkling_ctrl_norm_t size");
 
 struct alignas(8) ka_inkling_rel_bias_wmma_t {
-    uint64_t a_va;         // 0:  F32 [64, N_unpad] (contiguous)
-    uint64_t b_va;         // 8:  F32 [64, M_total] (contiguous)
+    uint64_t a_va;         // 0:  F32 [16, N_unpad] (K=16 floats = 64 B/row)
+    uint64_t b_va;         // 8:  F32 [16, M_total] (contiguous, 64 B/row)
     uint64_t sinks_va;     // 16: F32 [M_total] (contiguous)
     uint64_t dst_va;       // 24: F32 [N_pad, M_total] (contiguous)
     uint32_t N_unpad;      // 32
     uint32_t N_pad;        // 36: N_unpad + 1
     uint32_t M_total;      // 40: H * T
-    uint32_t a_nb1;        // 44: 256
+    uint32_t a_nb1;        // 44: row stride in bytes (64 when contiguous)
 };
 static_assert(sizeof(ka_inkling_rel_bias_wmma_t) == 48, "ka_inkling_rel_bias_wmma_t size");
 
