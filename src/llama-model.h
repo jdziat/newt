@@ -981,7 +981,7 @@ struct llama_model {
     struct load_stats_t { uint64_t file_bytes_read = 0; uint64_t resident_bytes = 0; uint64_t mapped_bytes = 0; };
     load_stats_t shard_load;
     void ep_setup(const struct ep_model_config & cfg, tp_shard_context & tpc);
-    void tp_setup(const tp_model_config & cfg, tp_shard_context & tpc);
+    void tp_setup(const tp_model_config & cfg, tp_shard_context & tpc, const llama_model_loader * ml = nullptr);
 
     // per-tensor activation precision policy
     llama_prec_policy prec_policy;

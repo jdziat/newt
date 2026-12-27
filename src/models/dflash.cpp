@@ -676,7 +676,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     }
 
     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
-    if (model.d2t) {
+    // (DFlash2 handles d2t directly on its top_k candidates in build_dflash2_selector, avoiding
+    // a 248K scatter and keeping top_k over the compact draft vocabulary.)
+    if (model.d2t && !model.dflash_selector_hidden) {
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];
         const int64_t n_vocab       = (int64_t) model.vocab.n_tokens();

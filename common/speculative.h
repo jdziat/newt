@@ -61,6 +61,22 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+struct common_speculative_verify_tree {
+    std::vector<llama_token> tokens;  // [N]: tokens[0] = root (id_last), tokens[1..N-1] = drafted tree nodes
+    std::vector<int32_t>     parents; // [N]: parents[0] = -1, 0 <= parents[u] < u
+    std::vector<int32_t>     depths;  // [N]: depths[0] = 0, depths[u] = depths[parents[u]] + 1
+
+    void clear() {
+        tokens.clear();
+        parents.clear();
+        depths.clear();
+    }
+
+    bool empty() const {
+        return tokens.size() <= 1;
+    }
+};
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -84,6 +100,9 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
+    // optional tree output (for single-sequence DDTree verification on DFlash2)
+    common_speculative_verify_tree * result_tree = nullptr;
+
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
@@ -96,6 +115,13 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// inject only specific accepted target batch rows (at their committed positions) into the draft context
+bool common_speculative_process_rows(
+        common_speculative           * spec,
+        llama_seq_id                   seq_id,
+        const std::vector<int32_t>   & rows,
+        const std::vector<llama_pos> & positions);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);

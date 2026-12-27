@@ -401,6 +401,9 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    // optional DDTree speculative verification tree (single-seq mode)
+    common_speculative_verify_tree spec_tree;
+    llama_pos                      spec_tree_pos0 = 0;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -633,6 +636,7 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_tree.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -855,6 +859,22 @@ struct server_slot {
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
+        if (!spec_tree.empty()) {
+            SLT_DBG(*this, "generate_draft_tree: id=%d, #tokens=%zu, #tree=%zu, pos_next=%d\n",
+                    sampled, prompt.tokens.size(), spec_tree.tokens.size(), prompt.tokens.pos_next());
+
+            GGML_ASSERT(spec_i_batch.empty());
+
+            spec_tree_pos0 = prompt.tokens.pos_next();
+            for (size_t u = 0; u < spec_tree.tokens.size(); ++u) {
+                spec_i_batch.push_back(batch.size());
+                add_ok &= batch.add(id, spec_tree.tokens[u], spec_tree_pos0 + spec_tree.depths[u], true, false);
+            }
+
+            GGML_ASSERT(add_ok && "batch must be large enough to hold the speculative tree");
+            return;
+        }
+
         if (spec_draft.empty()) {
             // no speculative decoding
             i_batch = batch.size();
@@ -5485,6 +5505,7 @@ private:
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
+                    slot.spec_tree.clear();
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -5506,17 +5527,23 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        const bool use_tree    = params_base.speculative.draft.tree_nodes >= 2 &&
+                                                 slots.size() == 1 && !spec_reject &&
+                                                 ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                                                 (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                                                  (int32_t) llama_n_rs_seq(ctx_tgt) + 1 >= params_base.speculative.draft.tree_nodes);
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .drafting    = */ true,
+                            /* .n_max       = */ n_draft_max,
+                            /* .pos0        = */ slot.prompt.tokens.pos_next(),
+                            /* .id_last     = */ slot.sampled,
+                            /* .prompt      = */ &slot.spec_prompt,
+                            /* .result      = */ &slot.spec_draft,
+                            /* .result_q    = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .result_tree = */ use_tree ? &slot.spec_tree : nullptr,
+                            /* .temp        = */ slot.task->params.sampling.temp,
+                            /* .seed        = */ slot.task->params.sampling.seed,
                         };
 
                         drafting.push_back(&slot);
@@ -5539,7 +5566,9 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
 
-            slot.stats.n_draft_tokens += draft.size();
+            slot.stats.n_draft_tokens += !slot.spec_tree.empty()
+                    ? (slot.spec_tree.tokens.size() - 1)
+                    : draft.size();
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -6454,6 +6483,7 @@ private:
         if (victim->can_speculate()) {
             victim->spec_draft.clear();
             victim->spec_draft_q.clear();
+            victim->spec_tree.clear();
             victim->spec_i_batch.clear();
             victim->spec_ckpt.clear();
             victim->spec_is_replay = false;
@@ -6510,6 +6540,17 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Check if this sub-batch is a single-sequence DDTree verification batch
+        server_slot * tree_slot = nullptr;
+        if (slots.size() == 1 && !slots[0].spec_tree.empty() && !slots[0].spec_i_batch.empty() &&
+                slots[0].spec_i_batch[0] == off &&
+                batch.view.size() == (int32_t) slots[0].spec_tree.tokens.size()) {
+            tree_slot = &slots[0];
+            llama_set_spec_tree(ctx_tgt, tree_slot->spec_tree.parents.data(), (int32_t) tree_slot->spec_tree.parents.size());
+        } else {
+            llama_set_spec_tree(ctx_tgt, nullptr, 0);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -6527,6 +6568,9 @@ private:
         });
 
         if (ret != 0) {
+            if (tree_slot) {
+                llama_set_spec_tree(ctx_tgt, nullptr, 0);
+            }
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
             // get a cell and no smaller batch can fit: make room by pausing a request.
             // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
@@ -6594,7 +6638,8 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec && batch_zaya_sf_nv == 0) {
+        // for DDTree batches, post_decode injects only the accepted path rows via common_speculative_process_rows
+        if (spec && batch_zaya_sf_nv == 0 && !tree_slot) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
@@ -6709,7 +6754,7 @@ private:
                 return;
             }
 
-            if (slot.can_speculate() && !slot.spec_draft.empty()) {
+            if (slot.can_speculate() && (!slot.spec_draft.empty() || !slot.spec_tree.empty())) {
                 return; // sample using speculative decoding
             }
 
@@ -6790,6 +6835,105 @@ private:
 
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
+            if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() &&
+                    !slot.spec_tree.empty() && !slot.spec_i_batch.empty()) {
+                auto spec_i_batch = std::move(slot.spec_i_batch);
+                const auto tree   = std::move(slot.spec_tree);
+                slot.spec_tree.clear();
+
+                const size_t n_tree = tree.tokens.size();
+                GGML_ASSERT(n_tree >= 2 && spec_i_batch.size() == n_tree);
+
+                std::vector<int32_t>     path_nodes = { 0 };
+                std::vector<llama_token> ids;
+                int32_t cur = 0;
+
+                while (true) {
+                    const llama_token tok = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[cur] - off, true);
+                    common_sampler_accept(slot.smpl.get(), tok, true);
+                    ids.push_back(tok);
+
+                    int32_t next_node = -1;
+                    for (size_t c = (size_t) cur + 1; c < n_tree; ++c) {
+                        if (tree.parents[c] == cur && tree.tokens[c] == tok) {
+                            next_node = (int32_t) c;
+                            break;
+                        }
+                    }
+                    if (next_node < 0) {
+                        break;
+                    }
+                    path_nodes.push_back(next_node);
+                    cur = next_node;
+                }
+
+                const llama_pos pos_start = slot.spec_tree_pos0;
+                const bool ok_commit = llama_commit_spec_tree(
+                        slot.ctx_tgt, slot.id, path_nodes.data(), (int32_t) path_nodes.size(), pos_start);
+                GGML_ASSERT(ok_commit && "llama_commit_spec_tree failed");
+
+                if (spec) {
+                    std::vector<int32_t>   acc_rows;
+                    std::vector<llama_pos> acc_pos;
+                    acc_rows.reserve(path_nodes.size());
+                    acc_pos.reserve(path_nodes.size());
+                    for (size_t k = 0; k < path_nodes.size(); ++k) {
+                        acc_rows.push_back(spec_i_batch[path_nodes[k]] - off);
+                        acc_pos.push_back(pos_start + (llama_pos) k);
+                    }
+                    const bool ok_inj = common_speculative_process_rows(spec.get(), slot.id, acc_rows, acc_pos);
+                    GGML_ASSERT(ok_inj && "common_speculative_process_rows failed");
+                }
+
+                const size_t n_accepted = ids.size() - 1;
+                if (trace > 0) {
+                    SLT_INF(slot, "accepted %2zu/%2zu draft tree nodes\n", n_accepted, n_tree - 1);
+                }
+
+                common_speculative_accept(spec.get(), slot.id, (uint16_t) n_accepted);
+
+                slot.stats.update_gen_last();
+                slot.stats.n_draft_accepted += n_accepted;
+                slot.stats.n_draft_verif_steps += 1;
+
+                auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+                if (n_accepted_per_pos.size() < n_accepted) {
+                    n_accepted_per_pos.resize(std::max<size_t>(n_accepted, (size_t) common_speculative_n_max(spec.get())), 0);
+                }
+                for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+                    n_accepted_per_pos[i]++;
+                }
+
+                // Commit root + accepted draft tokens into prompt; bonus token becomes next root
+                slot.prompt.tokens.push_back(tree.tokens[0]);
+                if (ids.size() > 1) {
+                    slot.prompt.tokens.insert({ ids.begin(), ids.end() - 1 });
+                }
+                slot.sampled = ids.back();
+
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    completion_token_output result;
+                    result.tok          = ids[i];
+                    result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                    result.prob         = 1.0f;
+
+                    if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                        populate_token_probs(slot, result, false, params_base.special, spec_i_batch[path_nodes[i]] - off);
+                    }
+
+                    slot.stats.n_gen += 1;
+                    if (!process_token(result, slot)) {
+                        slot.print_timings();
+                        send_final_response(slot);
+                        slot.release();
+                        return;
+                    }
+                }
+
+                slot.print_timings_tg();
+                return;
+            }
+
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
                     slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
                 return;

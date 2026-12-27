@@ -505,6 +505,94 @@ void tp_allgather_cb(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
     }
 }
 
+static void tp_allgather_topk_cb(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
+    if (ith != 0) {
+        return;
+    }
+    tp_site *        s  = (tp_site *) userdata;
+    tp_graph_state * st = s->st;
+    float *          out = (float *) dst->data;
+    if (!st->active() || st->poll_gpu_error() || st->failed.load()) {
+        if (st->rank == 0) {
+            memset(out, 0, ggml_nbytes(dst));
+        }
+        return;
+    }
+    const ggml_tensor * ids_t  = dst->src[0]; // [K, n_out] I32
+    const ggml_tensor * vals_t = dst->src[1]; // [K, n_out] F32
+    const int64_t       K      = ids_t->ne[0];
+    const int64_t       n_out  = ids_t->ne[1];
+    const int64_t       V      = dst->ne[0];
+    const int64_t       t0     = tp_now_us();
+    const uint64_t      w0     = tp_comm_wait_us(st);
+
+    const tp_tensor_shape full = { { 1, V, 1, 1 }, GGML_TYPE_F32 };
+    const tp_shard my_sh = tp_plan_shard("output.weight", full, st->rank, st->shares, GGML_TYPE_F32, st->n_head, 0, st->n_group, st->has_q4x ? &st->q4x : nullptr);
+    const int32_t  my_beg = (int32_t) my_sh.begin;
+
+    struct kv_pair { int32_t id; float val; };
+    static_assert(sizeof(kv_pair) == 8, "kv_pair size");
+    const size_t n_pairs = (size_t) (K * n_out);
+    std::vector<kv_pair> local_kv(n_pairs);
+    for (int64_t t = 0; t < n_out; ++t) {
+        const int32_t * id_row  = (const int32_t *)((const char *) ids_t->data  + t * ids_t->nb[1]);
+        const float   * val_row = (const float   *)((const char *) vals_t->data + t * vals_t->nb[1]);
+        for (int64_t k = 0; k < K; ++k) {
+            local_kv[(size_t)(t * K + k)] = { my_beg + id_row[k], val_row[k] };
+        }
+    }
+
+    if (st->rank != 0) {
+        if (!st->comm->send_to(0, local_kv.data(), n_pairs * sizeof(kv_pair))) {
+            tp_fail_comm(s, "topk logits send failed");
+            return;
+        }
+        s->us += tp_now_us() - t0;
+        s->calls++;
+        if (st->prof_every > 0) {
+            st->win.ag_calls++;
+            st->win.ag_us += tp_now_us() - t0;
+            st->win.ag_wait_us += (int64_t) (tp_comm_wait_us(st) - w0);
+        }
+        return;
+    }
+
+    // Fill rank 0 logits with 0xfefefefe (-1.6947395e38f, finite negative so softmax -> 0.0f cleanly)
+    memset(out, 0xfe, ggml_nbytes(dst));
+    for (int64_t t = 0; t < n_out; ++t) {
+        float * dst_row = out + t * V;
+        for (int64_t k = 0; k < K; ++k) {
+            const kv_pair & p = local_kv[(size_t)(t * K + k)];
+            if (p.id >= 0 && p.id < V) {
+                dst_row[p.id] = p.val;
+            }
+        }
+    }
+    std::vector<kv_pair> rx_kv(n_pairs);
+    for (int r = 1; r < st->n_ranks; ++r) {
+        if (!st->comm->recv_from(r, rx_kv.data(), n_pairs * sizeof(kv_pair))) {
+            tp_fail_comm(s, "topk logits recv failed");
+            return;
+        }
+        for (int64_t t = 0; t < n_out; ++t) {
+            float * dst_row = out + t * V;
+            for (int64_t k = 0; k < K; ++k) {
+                const kv_pair & p = rx_kv[(size_t)(t * K + k)];
+                if (p.id >= 0 && p.id < V) {
+                    dst_row[p.id] = p.val;
+                }
+            }
+        }
+    }
+    s->us += tp_now_us() - t0;
+    s->calls++;
+    if (st->prof_every > 0) {
+        st->win.ag_calls++;
+        st->win.ag_us += tp_now_us() - t0;
+        st->win.ag_wait_us += (int64_t) (tp_comm_wait_us(st) - w0);
+    }
+}
+
 static uint64_t tp_hash_tensor(const ggml_tensor * t) {
     uint64_t h = 1469598103934665603ull;
     const size_t es = ggml_type_size(t->type);
@@ -635,6 +723,16 @@ ggml_tensor * tp_allgather_logits(ggml_context * ctx, ggml_tensor * partial, int
     ggml_tensor * r = ggml_custom_4d(ctx, GGML_TYPE_F32, n_vocab, partial->ne[1], 1, 1, args, 1, tp_allgather_cb, 1,
                                      st->site(TP_SITE_LOGITS, 0));
     ggml_set_name(r, "tp_allgather_logits");
+    return r;
+}
+
+ggml_tensor * tp_allgather_topk_logits(ggml_context * ctx, ggml_tensor * top_ids, ggml_tensor * top_vals, int64_t n_vocab, tp_graph_state * st) {
+    GGML_ASSERT(st && st->active());
+    GGML_ASSERT(top_ids->type == GGML_TYPE_I32 && top_vals->type == GGML_TYPE_F32);
+    ggml_tensor * args[2] = { top_ids, top_vals };
+    ggml_tensor * r = ggml_custom_4d(ctx, GGML_TYPE_F32, n_vocab, top_ids->ne[1], 1, 1, args, 2, tp_allgather_topk_cb, 1,
+                                     st->site(TP_SITE_LOGITS, 0));
+    ggml_set_name(r, "tp_allgather_topk_logits");
     return r;
 }
 
@@ -824,7 +922,7 @@ int tp_node_kind(const ggml_tensor * node) {
     static_assert(sizeof(tp_custom_op_params) <= GGML_MAX_OP_PARAMS, "custom op params must fit op_params");
     tp_custom_op_params p;
     memcpy(&p, node->op_params, sizeof(p));
-    if (p.fun == tp_allreduce_cb || p.fun == tp_publish_cb || p.fun == tp_wait_cb || p.fun == tp_embed_cb || p.fun == tp_allgather_cb || p.fun == tp_hash_check_cb ||
+    if (p.fun == tp_allreduce_cb || p.fun == tp_publish_cb || p.fun == tp_wait_cb || p.fun == tp_embed_cb || p.fun == tp_allgather_cb || p.fun == tp_allgather_topk_cb || p.fun == tp_hash_check_cb ||
         p.fun == tp_enter_cb || p.fun == tp_reduce_cb || p.fun == tp_logits_all_cb) {
         return ((const tp_site *) p.userdata)->kind;
     }
@@ -849,6 +947,7 @@ public:
     ggml_vk_tp_bridge_t     handle = nullptr;
     vk_bridge_free_fn       free_fn = nullptr;
     ggml_vk_tp_bridge_host  host{};
+
     std::thread             thr;
     std::atomic<bool>       stop{false};
     std::atomic<uint64_t>   n_done{0};
@@ -875,15 +974,30 @@ public:
             dst[i] = src[i];
         }
     }
+    __attribute__((target("sse4.1"))) static void read_wc_u16(uint16_t * dst, const void * src, size_t n) {
+        const uint16_t * s = (const uint16_t *) src;
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            _mm_storeu_si128((__m128i *) (dst + i), _mm_stream_load_si128((__m128i *) (s + i)));
+        }
+        for (; i < n; ++i) {
+            dst[i] = s[i];
+        }
+    }
 #else
     static void read_wc(float * dst, const float * src, size_t n) {
         memcpy(dst, src, n * sizeof(float));
+    }
+    static void read_wc_u16(uint16_t * dst, const void * src, size_t n) {
+        memcpy(dst, src, n * sizeof(uint16_t));
     }
 #endif
 
     void run() {
         std::vector<float> buf;
         buf.resize(host.capacity_bytes / sizeof(float));
+        std::vector<uint16_t> buf16;
+        buf16.resize(host.capacity_bytes / sizeof(uint16_t));
         // the bridge allocates 4 * capacity bytes laid out [stage0|result0|stage1|result1] (ggml_backend_vk_tp_bridge_create), so slot 1's
         // stage starts at 2 * capacity and its result at 3 * capacity: both regions end inside the buffer
         const size_t slot_stride = 2 * host.capacity_bytes / sizeof(float); // floats between slot s's stage and slot s + 1's
@@ -895,8 +1009,8 @@ public:
             // (the ring holds 4, and the GPU never has more than 2 unanswered: a slot is reused only after its WAIT)
             const uint32_t v = tp_atomic_load_acq(host.pub_seq);
             if (v == seq) {
-                // hot for 5 ms after the last reduction (a decode issues them ~every 300 us), then 100 us naps while idle
-                if ((++idle_polls & 0x3ff) == 0 && tp_now_us() - last_active > 5000) {
+                // hot for 25 ms after the last reduction (covers DFlash2/DDTree drafting between verify steps), then 100 us naps while idle
+                if ((++idle_polls & 0x3ff) == 0 && tp_now_us() - last_active > 25000) {
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                 } else {
                     tp_cpu_pause();
@@ -909,19 +1023,25 @@ public:
             const volatile uint32_t * ent = host.ring + 3 * ((seq + 1) & 3);
             const size_t   n     = ent[0];
             const uint32_t site  = ent[1];
-            const uint32_t slotw = ent[2]; // the shader writes exactly 0x80000000 for a fused request and pc.slot (0 / 1) for a split one
-            const bool     fused = (slotw & 0x80000000u) != 0;
-            const uint32_t slot  = fused ? 0 : (slotw & 1u);
-            if (n == 0 || n * sizeof(float) > host.capacity_bytes || (fused ? slotw != 0x80000000u : slotw > 1)) { // a fused word is exactly the marker bit; a split word is the slot (0 / 1)
+            const uint32_t slotw = ent[2]; // 0x80000000 = fused F32, 0xC0000000 = fused F16, 0/1 = split F32
+            const bool     fused  = (slotw & 0x80000000u) != 0;
+            const bool     is_f16 = (slotw & 0x40000000u) != 0;
+            const uint32_t slot   = fused ? 0 : (slotw & 1u);
+            if (n == 0 || n * sizeof(float) > host.capacity_bytes ||
+                (fused ? (slotw != 0x80000000u && slotw != 0xC0000000u) : slotw > 1)) {
                 fail_group("GPU all-reduce: bad request (" + std::to_string(n) + " elements, slot word " + std::to_string(slotw) + ")");
                 return;
             }
-            if (n_embd > 0 && n % (size_t) n_embd != 0) { // every reduction is whole token rows: the wire choice below depends on it
-                fail_group("GPU all-reduce: " + std::to_string(n) + " elements is not a multiple of the row length " + std::to_string(n_embd));
+            if (n_embd > 0 && n % (size_t) n_embd != 0 && (n & 3u) != 0) {
+                fail_group("GPU all-reduce: " + std::to_string(n) + " elements is not a multiple of 4 or row length " + std::to_string(n_embd));
                 return;
             }
             const int64_t t_rd0 = st->prof_every > 0 ? tp_now_us() : 0;
-            read_wc(buf.data(), host.stage + slot * slot_stride, n);
+            if (is_f16) {
+                read_wc_u16(buf16.data(), host.stage + slot * slot_stride, n);
+            } else {
+                read_wc(buf.data(), host.stage + slot * slot_stride, n);
+            }
             const int64_t t_rd1 = st->prof_every > 0 ? tp_now_us() : 0;
             if (st->failed.load()) {
                 fail_group(st->error().empty() ? std::string("group failed") : st->error());
@@ -930,25 +1050,44 @@ public:
             if (st->test_overflow_call.load() >= 0) {
                 const int64_t call = st->test_n_allreduce_seen.fetch_add(1);
                 if (call == st->test_overflow_call.load() && st->rank == st->test_overflow_rank.load()) {
-                    buf[0] = st->test_overflow_value.load();
+                    if (is_f16) {
+                        buf16[0] = 0x7c00u; // +Inf in IEEE F16
+                    } else {
+                        buf[0] = st->test_overflow_value.load();
+                    }
                 }
             }
             const uint64_t w0 = st->prof_every > 0 ? tp_comm_wait_us(st) : 0;
             const bool bulk = n > (size_t) TP_DECODE_MAX_TOKENS * (size_t) n_embd;
-            if (!(bulk ? st->comm->allreduce_sum_bulk(buf.data(), n) : st->comm->allreduce_sum_f16(buf.data(), n))) {
-                if (st->comm->overflow_failed()) {
+            bool ok = false;
+            if (is_f16) {
+                uint16_t * res16 = (uint16_t *) (host.result + slot * slot_stride);
+                ok = st->comm->allreduce_sum_f16_raw(buf16.data(), res16, n);
+                if (!ok && st->comm->overflow_failed()) {
+                    st->note_nonfinite(st->comm->last_error() + " (GPU all-reduce site " + std::to_string(site) + ")");
+                    st->comm->clear_overflow();
+                    memset(res16, 0, n * sizeof(uint16_t));
+                    ok = true;
+                }
+            } else {
+                ok = bulk ? st->comm->allreduce_sum_bulk(buf.data(), n) : st->comm->allreduce_sum_f16(buf.data(), n);
+                if (!ok && st->comm->overflow_failed()) {
                     // Task 24: every rank failed THIS collective (the hub's verdict) and the links are intact. The GPU is spinning on the result, so it gets zeros
                     // and the graph runs on; the decode fails once it is done and the group stays up
                     st->note_nonfinite(st->comm->last_error() + " (GPU all-reduce site " + std::to_string(site) + ")");
                     st->comm->clear_overflow();
                     std::fill(buf.begin(), buf.begin() + (std::ptrdiff_t) n, 0.0f);
-                } else {
-                    fail_group("GPU all-reduce failed (site " + std::to_string(site) + "): " + st->comm->last_error());
-                    return;
+                    ok = true;
                 }
             }
+            if (!ok) {
+                fail_group("GPU all-reduce failed (site " + std::to_string(site) + "): " + st->comm->last_error());
+                return;
+            }
             const int64_t t_cm1 = st->prof_every > 0 ? tp_now_us() : 0;
-            memcpy(host.result + slot * slot_stride, buf.data(), n * sizeof(float));
+            if (!is_f16) {
+                memcpy(host.result + slot * slot_stride, buf.data(), n * sizeof(float));
+            }
             tp_wc_sfence(); // the result sits in write-combined memory: drain it before the flag store (x86 WC stores are not ordered by release)
             if (fused) {
                 tp_atomic_store_rel(host.res_seq, seq + 1);
@@ -1024,6 +1163,13 @@ bool tp_gpu_enable_index(tp_graph_state * st, int vk_device, int64_t n_embd, int
     if (const char * c = getenv("LLAMA_TP_GPU_AR_SPIN_CAP")) {
         if (atoll(c) > 0) {
             cap_f(h, (uint32_t) atoll(c));
+        }
+    }
+    if (auto set_f16 = (vk_bridge_cap_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_tp_bridge_set_f16")) {
+        const char * ff16 = getenv("LLAMA_TP_FAST_F16");
+        if (st->comm && !st->comm->wire_f32() && (!ff16 || ff16[0] != '0')) {
+            const uint32_t max_f16 = (uint32_t) std::min<int64_t>(32768, TP_DECODE_MAX_TOKENS * std::max<int64_t>(1, n_embd));
+            set_f16(h, max_f16);
         }
     }
     auto b = std::make_unique<tp_gpu_bridge>();

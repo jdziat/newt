@@ -2539,6 +2539,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
             } break;
+        case GGML_OP_MOE_SPEC_MASK:
+            {
+                ggml_compute_forward_moe_spec_mask(params, tensor);
+            } break;
         case GGML_OP_LEAKY_RELU:
             {
                 ggml_compute_forward_leaky_relu(params, tensor);
@@ -3020,6 +3024,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_TOP_K:
         case GGML_OP_TOP_K_MASK:
         case GGML_OP_TOP_K_MASK_INPLACE:
+        case GGML_OP_MOE_SPEC_MASK:
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_SPARSE_ATTN:
         case GGML_OP_SKETCH_TOPK:
@@ -3638,6 +3643,8 @@ struct ggml_cplan ggml_graph_plan(
                             cur += sizeof(float)*node->ne[0]*n_tasks;
                         }
                     } break;
+                case GGML_OP_MOE_SPEC_MASK:
+                    break;
                 case GGML_OP_SPARSE_ATTN:
                     {
                         const int64_t K_top = node->src[3]->ne[0]; // indices ne[0]

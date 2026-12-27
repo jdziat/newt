@@ -1,5 +1,6 @@
 #include "llama-tp.h"
 
+#include "llama-tp-rdma.h"
 #include "llama-tp-reduce.h"
 
 #include "ggml.h"
@@ -244,6 +245,7 @@ struct tp_comm::impl {
     std::vector<uint16_t> half_in;
     std::vector<float>    f32_buf;
     std::vector<uint8_t>  q8_in, q8_out; // q8 wire scratch: the hub's receive chunk, a leaf's outgoing partial
+    tp_rdma_mesh          rdma;          // optional USB4/RoCE ibverbs mesh (LLAMA_TP_RDMA=1)
     // host-side sum / convert helpers for large payloads (task 17): created on first use, owned by this communicator
     std::unique_ptr<tp_reduce::pool> rpool_;
     tp_reduce::pool & rpool() {
@@ -1697,6 +1699,33 @@ struct tp_comm::impl {
             own = q8_out.data();
         }
 
+        if (rdma.active && kind == mx_kind::F16 && nb_w <= tp_rdma_mesh::kSlotBytes && n <= 3) {
+            if (rank == 0) {
+                mesh_half.resize(n_el);
+                tp_reduce::f32_to_f16(rpool(), data, mesh_half.data(), n_el);
+            }
+            const uint16_t * ptrs[3] = { nullptr, nullptr, nullptr };
+            if (!rdma.exchange_f16(mesh_half.data(), nb_w, ptrs, (int64_t) timeout_ms * 1000)) {
+                return fail("RDMA mesh_allreduce failed: " + rdma.err);
+            }
+            half_buf.resize(n_el);
+            const bool sum_ok = (n == 2)
+                ? tp_reduce::f16_sum2_to_f16(ptrs[0], ptrs[1], half_buf.data(), n_el)
+                : tp_reduce::f16_sum3_to_f16(ptrs[0], ptrs[1], ptrs[2], half_buf.data(), n_el);
+            if (!own_err.empty()) {
+                return overflow_fail(own_err);
+            }
+            if (!sum_ok) {
+                return overflow_fail(overflow_msg("sum over all ranks (RDMA)", 0, 0, INFINITY));
+            }
+            tp_reduce::f16_to_f32(rpool(), half_buf.data(), data, n_el);
+            st.allreduce_count++;
+            st.mesh_allreduces++;
+            st.allreduce_us_total += (uint64_t) (now_us() - t0);
+            st.bytes_sent += nb_w * (size_t) (n - 1);
+            return true;
+        }
+
         mx_peer ps[2];
         int     k = 0;
         for (int r = 0; r < n; r++) {
@@ -1807,6 +1836,226 @@ struct tp_comm::impl {
         }
         st.allreduce_count++;
         st.mesh_allreduces++;
+        st.allreduce_us_total += (uint64_t) (now_us() - t0);
+        return true;
+    }
+
+    // Symmetric F16-in -> F16-out all-reduce (GPU F16 staging fast path).
+    // Every rank sends n*2 bytes of IEEE F16; reduction happens in canonical rank order (r0 + r1) [+ r2]
+    // in F32 with a single fused AVX2+F16C pass straight into `out` (write-only for WC GTT memory).
+    bool allreduce_f16_raw(const uint16_t * in, uint16_t * out, size_t n_el) {
+        if (broken) {
+            return false;
+        }
+        if (n_el == 0) {
+            return true;
+        }
+        const int64_t t0 = now_us();
+        const int64_t dl = deadline();
+        const size_t  nb = n_el * sizeof(uint16_t);
+        const int64_t bad_in = tp_reduce::first_nonfinite_half(rpool(), in, n_el);
+        std::string   own_err;
+        if (bad_in >= 0) {
+            own_err = overflow_msg("partial", rank, bad_in, ggml_fp16_to_fp32((ggml_fp16_t) in[bad_in]));
+        }
+        if (n == 1) {
+            if (!own_err.empty()) {
+                return overflow_fail(own_err);
+            }
+            memcpy(out, in, nb);
+            return true;
+        }
+        if (rdma.active && nb <= tp_rdma_mesh::kSlotBytes && n <= 3) {
+            const uint16_t * ptrs[3] = { nullptr, nullptr, nullptr };
+            if (!rdma.exchange_f16(in, nb, ptrs, (int64_t) timeout_ms * 1000)) {
+                return fail("RDMA allreduce failed: " + rdma.err);
+            }
+            const bool sum_ok = (n == 2)
+                ? tp_reduce::f16_sum2_to_f16(ptrs[0], ptrs[1], out, n_el)
+                : tp_reduce::f16_sum3_to_f16(ptrs[0], ptrs[1], ptrs[2], out, n_el);
+            if (!own_err.empty()) {
+                return overflow_fail(own_err);
+            }
+            if (!sum_ok) {
+                return overflow_fail(overflow_msg("sum over all ranks (RDMA)", 0, 0, INFINITY));
+            }
+            st.allreduce_count++;
+            st.mesh_allreduces++;
+            st.allreduce_us_total += (uint64_t) (now_us() - t0);
+            st.bytes_sent += nb * (size_t) (n - 1);
+            return true;
+        }
+        if (use_mesh(n_el) && n <= 3) {
+            const int np = n - 1;
+            mx_peer ps[2];
+            int k = 0;
+            for (int r = 0; r < n; ++r) {
+                if (r == rank) {
+                    continue;
+                }
+                mx_peer & p = ps[k++];
+                p.rank      = r;
+                p.l         = peer_link(r);
+                if (!p.l || p.l->fd < 0) {
+                    return fail("mesh send on closed link (rank " + std::to_string(r) + ")");
+                }
+                const uint8_t * pay    = own_err.empty() ? (const uint8_t *) in : (const uint8_t *) own_err.data();
+                const size_t    pay_nb = own_err.empty() ? nb : own_err.size();
+                p.txh     = frame_hdr{TP_MAGIC, own_err.empty() ? (uint32_t) OP_ALLREDUCE : (uint32_t) OP_ERROR, p.l->tx_seq++, (uint32_t) pay_nb};
+                p.iov[0]  = {&p.txh, sizeof(frame_hdr)};
+                p.iov[1]  = {const_cast<uint8_t *>(pay), pay_nb};
+                p.cur     = p.iov;
+                p.cnt     = pay_nb ? 2 : 1;
+                p.tx_left = sizeof(frame_hdr) + pay_nb;
+                st.bytes_sent += p.tx_left;
+                p.rx_nb = nb;
+                mesh_stage[r].resize(nb);
+                p.dst = mesh_stage[r].data();
+            }
+            auto contrib16 = [&](int r) -> const uint16_t * {
+                return r == rank ? in : (const uint16_t *) mesh_stage[r].data();
+            };
+            size_t summed = 0;
+            bool   sum_finite = true;
+            auto   sum_ready = [&]() {
+                if (!own_err.empty() || !sum_finite) {
+                    return;
+                }
+                size_t avail_el = n_el;
+                for (int i = 0; i < np; ++i) {
+                    if (ps[i].rx_err || !ps[i].hdr_ok) {
+                        return;
+                    }
+                    avail_el = std::min(avail_el, ps[i].rx_got / sizeof(uint16_t));
+                }
+                while (summed < n_el) {
+                    const size_t len = std::min(mesh_el, n_el - summed);
+                    if (summed + len > avail_el) {
+                        break;
+                    }
+                    const size_t off = summed;
+                    const bool ok = (n == 2)
+                        ? tp_reduce::f16_sum2_to_f16(contrib16(0) + off, contrib16(1) + off, out + off, len)
+                        : tp_reduce::f16_sum3_to_f16(contrib16(0) + off, contrib16(1) + off, contrib16(2) + off, out + off, len);
+                    if (!ok) {
+                        sum_finite = false;
+                        return;
+                    }
+                    summed += len;
+                }
+            };
+            if (!mesh_pump(ps, np, dl, sum_ready)) {
+                return false;
+            }
+            for (int i = 0; i < np; ++i) {
+                if (ps[i].rx_err) {
+                    const std::string from = "allreduce aborted by rank " + std::to_string(ps[i].rank) + ": " + ps[i].remote;
+                    return ps[i].remote.rfind("F16 overflow/non-finite in allreduce", 0) == 0 ? overflow_fail(from) : fail(from);
+                }
+            }
+            if (!own_err.empty()) {
+                return overflow_fail(own_err);
+            }
+            sum_ready();
+            if (!sum_finite) {
+                return overflow_fail(overflow_msg("sum over all ranks", 0, (int64_t) summed, INFINITY));
+            }
+            if (summed < n_el) {
+                return fail("internal: raw F16 mesh all-reduce finished with unsummed chunks");
+            }
+            st.allreduce_count++;
+            st.mesh_allreduces++;
+            st.allreduce_us_total += (uint64_t) (now_us() - t0);
+            return true;
+        }
+        // Hub-spoke raw F16 path (n == 2..N when mesh is off or n_el > mesh_max_el)
+        if (rank != 0) {
+            if (!own_err.empty()) {
+                if (!send_frame(links[0], OP_ERROR, own_err.data(), own_err.size(), dl)) {
+                    return false;
+                }
+                std::string hub_msg;
+                int rc = recv_allreduce_hdr(links[0], nb, dl, hub_msg);
+                if (rc < 0) return false;
+                if (rc > 0) return fail("hub returned a sum after leaf sent ERROR");
+                return overflow_fail(own_err);
+            }
+            if (!send_frame(links[0], OP_ALLREDUCE, in, nb, dl)) {
+                return false;
+            }
+            std::string hub_msg;
+            int rc = recv_allreduce_hdr(links[0], nb, dl, hub_msg);
+            if (rc < 0) return false;
+            if (rc == 0) {
+                const std::string from = "allreduce aborted by hub: " + hub_msg;
+                return hub_msg.rfind("F16 overflow/non-finite in allreduce", 0) == 0 ? overflow_fail(from) : fail(from);
+            }
+            if (!recv_exact(links[0].fd, out, nb, dl)) {
+                return false;
+            }
+            st.allreduce_count++;
+            st.allreduce_us_total += (uint64_t) (now_us() - t0);
+            return true;
+        }
+        // Hub (rank 0): collect leaves, sum into RAM buffer `mesh_half`, send to leaves, write to `out`.
+        std::vector<char> pend;
+        std::string       abort_msg = own_err;
+        int               bad_leaf  = -1;
+        if (!hub_collect_headers(nb, pend, abort_msg, bad_leaf, dl)) {
+            return false;
+        }
+        std::vector<std::vector<uint8_t>> leaf_bufs((size_t) n);
+        for (int r = 1; r < n; ++r) {
+            if (!pend[(size_t) r]) continue;
+            uint8_t * dst_r = nullptr;
+            if (r < 3) {
+                mesh_stage[r].resize(nb);
+                dst_r = mesh_stage[r].data();
+            } else {
+                leaf_bufs[(size_t) r].resize(nb);
+                dst_r = leaf_bufs[(size_t) r].data();
+            }
+            if (!recv_exact(links[r].fd, dst_r, nb, dl)) {
+                return false;
+            }
+        }
+        bool sum_ok = abort_msg.empty();
+        if (sum_ok) {
+            mesh_half.resize(n_el);
+            if (n == 2) {
+                sum_ok = tp_reduce::f16_sum2_to_f16(in, (const uint16_t *) mesh_stage[1].data(), mesh_half.data(), n_el);
+            } else if (n == 3) {
+                sum_ok = tp_reduce::f16_sum3_to_f16(in, (const uint16_t *) mesh_stage[1].data(), (const uint16_t *) mesh_stage[2].data(), mesh_half.data(), n_el);
+            } else {
+                mesh_res.resize(n_el);
+                tp_reduce::f16_to_f32(rpool(), in, mesh_res.data(), n_el);
+                for (int r = 1; r < n; ++r) {
+                    const uint16_t * pr = (const uint16_t *) (r < 3 ? mesh_stage[r].data() : leaf_bufs[(size_t) r].data());
+                    tp_reduce::f16_acc(mesh_res.data(), pr, n_el);
+                }
+                tp_reduce::f32_to_f16(rpool(), mesh_res.data(), mesh_half.data(), n_el);
+                sum_ok = tp_reduce::first_nonfinite_half(rpool(), mesh_half.data(), n_el) < 0;
+            }
+            if (!sum_ok) {
+                abort_msg = overflow_msg("sum over all ranks", 0, 0, INFINITY);
+            }
+        }
+        if (!abort_msg.empty()) {
+            for (int r = 1; r < n; ++r) {
+                if (!send_frame(links[r], OP_ERROR, abort_msg.data(), abort_msg.size(), dl)) {
+                    return false;
+                }
+            }
+            const std::string why = bad_leaf >= 0 ? "allreduce aborted by rank " + std::to_string(bad_leaf) + ": " + abort_msg : abort_msg;
+            return abort_msg.rfind("F16 overflow/non-finite in allreduce", 0) == 0 ? overflow_fail(why) : fail(why);
+        }
+        for (int r = 1; r < n; ++r) {
+            if (!send_frame(links[r], OP_ALLREDUCE, mesh_half.data(), nb, dl)) {
+                return false;
+            }
+        }
+        memcpy(out, mesh_half.data(), nb);
+        st.allreduce_count++;
         st.allreduce_us_total += (uint64_t) (now_us() - t0);
         return true;
     }
@@ -2207,6 +2456,26 @@ std::unique_ptr<tp_comm> tp_comm::create(const tp_config & cfg) {
     if (!ok) {
         return nullptr;
     }
+    // Optional USB4 / RoCE RDMA mesh setup (LLAMA_TP_RDMA=1) using the live TCP mesh for QP metadata exchange
+    if (p.mesh_on && p.n >= 2 && p.n <= 3 && getenv("LLAMA_TP_RDMA") && getenv("LLAMA_TP_RDMA")[0] == '1') {
+        auto exchange_wire = [&](int pr, const void * tx, void * rx, size_t nbytes) -> bool {
+            impl::link * l = p.peer_link(pr);
+            if (!l || l->fd < 0) return false;
+            const int64_t dl = now_us() + 10000000;
+            auto do_send = [&]() { return p.send_frame(*l, OP_P2P, tx, nbytes, dl); };
+            auto do_recv = [&]() {
+                std::string got;
+                if (!p.recv_var(*l, OP_P2P, got, dl) || got.size() != nbytes) return false;
+                memcpy(rx, got.data(), nbytes);
+                return true;
+            };
+            return (p.rank < pr) ? (do_send() && do_recv()) : (do_recv() && do_send());
+        };
+        if (!p.rdma.init(p.rank, p.n, exchange_wire)) {
+            fprintf(stderr, "[tp rank %d] LLAMA_TP_RDMA=1 fallback to TCP mesh: %s\n",
+                    p.rank, p.rdma.err.c_str());
+        }
+    }
     return c;
 }
 
@@ -2216,6 +2485,7 @@ int tp_comm::rank() const { return p->rank; }
 int tp_comm::n_ranks() const { return p->n; }
 
 bool tp_comm::allreduce_sum_f16(float * data, size_t n) { return p->allreduce(data, n); }
+bool tp_comm::allreduce_sum_f16_raw(const uint16_t * in, uint16_t * out, size_t n) { return p->allreduce_f16_raw(in, out, n); }
 // "bulk" is the wire the group agreed on in the handshake (every rank has the same wireq8): with --tp-wire q8 / q8f32 the leaves send int8
 // blocks (error <= amax/254 per element, hub sum in F32), otherwise it is the F16 wire exactly like allreduce_sum_f16. Callers that need
 // the F16 numerics unconditionally (decode-sized payloads) use allreduce_sum_f16.

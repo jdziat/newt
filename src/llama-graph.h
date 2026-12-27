@@ -392,6 +392,11 @@ public:
     // the states are read from the cache, see llama_memory_recurrent_context::get_rs_in_place
     bool rs_in_place;
 
+    // speculative tree size baked into graph shape (0 = linear); op_params updated in-place in set_input_rep()
+    int32_t spec_tree_n = 0;
+    std::vector<std::pair<ggml_tensor *, int32_t>> tree_conv_nodes;
+    std::vector<ggml_tensor *> tree_gdn_nodes;
+
     // rows to gather, shared by all layers; empty when rs_in_place
     ggml_tensor * s_copy_rows; // I32 [n_rs] or [0]
 };

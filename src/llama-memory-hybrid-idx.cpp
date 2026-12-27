@@ -265,6 +265,23 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     }
 }
 
+void llama_memory_hybrid_idx::set_spec_tree(const int32_t * parents, int32_t n_nodes) {
+    llama_memory_hybrid::set_spec_tree(parents, n_nodes);
+    if (mem_idx) {
+        mem_idx->set_spec_tree(parents, n_nodes);
+    }
+}
+
+bool llama_memory_hybrid_idx::commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) {
+    bool ok = llama_memory_hybrid::commit_spec_tree(seq_id, path_nodes, n_path, pos_start);
+    if (mem_idx) {
+        const llama_pos stale = mem_idx_stale_pos(seq_id, pos_start);
+        ok &= mem_idx->commit_spec_tree(seq_id, path_nodes, n_path, pos_start);
+        mem_idx_stale_set(seq_id, stale);
+    }
+    return ok;
+}
+
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     // note: repeats llama_memory_hybrid::state_read
     // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
@@ -421,8 +438,10 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 
         // an append (POS_CLEAN) or an edit after pos_min keeps every cell and pool before the stale position
         // speculative decoding edits the end of the sequence on each rejected draft, a full rebuild there costs O(n_ctx) per step
+        // During an active speculative tree step, cells share positions across siblings -> rebuild cleanly
         const llama_pos stale = mem_idx_stale[s];
-        bool keep = !sq.cells.empty() && !sp.empty() && sq.pos_min == sp.begin()->first && stale > sq.pos_min;
+        bool keep = (mem_idx->get_spec_tree_n() == 0) &&
+                !sq.cells.empty() && !sp.empty() && sq.pos_min == sp.begin()->first && stale > sq.pos_min;
         if (keep) {
             if (stale != POS_CLEAN) {
                 const auto cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, uint32_t(0)));

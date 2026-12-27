@@ -730,7 +730,7 @@ llama_context::llama_context(
                 auto * bdev = ggml_backend_get_device(backend.get());
                 if (ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                     // capacity: the context's ubatch (prefill chunks run on the bridge too); 8 tokens minimum (decode + MTP drafts)
-                    tp_gpu_enable(model.tp_state.get(), bdev, model.hparams.n_embd, (int) std::min<uint32_t>(1024, std::max<uint32_t>(8, cparams.n_ubatch)));
+                    tp_gpu_enable(model.tp_state.get(), bdev, model.hparams.n_embd, (int) std::min<uint32_t>(1024, std::max<uint32_t>((uint32_t) TP_DECODE_MAX_TOKENS, cparams.n_ubatch)));
                     break;
                 }
             }
@@ -2397,6 +2397,19 @@ void llama_context::set_causal_attn(bool value) {
     // no scheduler reserve needed because graph shapes must not depend on causal_attn, a flip only rebuilds the graph
 
     cparams.causal_attn = value;
+}
+
+void llama_context::set_spec_tree(const int32_t * parents, int32_t n_nodes) {
+    if (memory) {
+        memory->set_spec_tree(parents, n_nodes);
+    }
+}
+
+bool llama_context::commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) {
+    if (!memory) {
+        return false;
+    }
+    return memory->commit_spec_tree(seq_id, path_nodes, n_path, pos_start);
 }
 
 bool llama_context::get_causal_attn() const {
@@ -7143,6 +7156,27 @@ void llama_clear_expert_usage(llama_context * ctx) {
     ctx->clear_expert_usage();
 }
 
+void llama_set_spec_tree(llama_context * ctx, const int32_t * parents, int32_t n_nodes) {
+    if (!ctx) {
+        return;
+    }
+    if (tp_cmd_layer * l = tp_cmd_layer_for_context(ctx)) {
+        tp_hub_set_spec_tree(l, ctx, parents, n_nodes);
+        return;
+    }
+    ctx->set_spec_tree(parents, n_nodes);
+}
+
+bool llama_commit_spec_tree(llama_context * ctx, llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) {
+    if (!ctx) {
+        return false;
+    }
+    if (tp_cmd_layer * l = tp_cmd_layer_for_context(ctx)) {
+        return tp_hub_commit_spec_tree(l, ctx, seq_id, path_nodes, n_path, pos_start);
+    }
+    return ctx->commit_spec_tree(seq_id, path_nodes, n_path, pos_start);
+}
+
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
 }
@@ -7480,6 +7514,9 @@ int32_t llama_set_adapters_lora(
         GGML_ASSERT(n_adapters == 0 && "invalid llama_set_adapters_lora call");
     }
 
+    if (n_adapters == 0 && tp_cmd_layer_for_context(ctx) != nullptr) {
+        return 0; // no-op clear from server/cli slot loop; avoid per-step refusal log spam
+    }
     TP_REFUSE_CTX(ctx, "llama_set_adapters_lora", -1);
     ctx->set_adapters_lora(adapters, n_adapters, scales);
 
@@ -7928,6 +7965,11 @@ int32_t llama_decode_local(
     tp_graph_state * prof_st = ctx->get_model().tp_state.get();
     const int64_t    prof_t0 = tp_prof_decode_begin(prof_st);
     int ret = ctx->decode(batch);
+    if (ret == 0 && prof_st && prof_st->active() && prof_st->gpu) {
+        // Drain GPU-bridged TP all-reduces on tp_comm before returning to tp_worker_loop / tp_hub_decode,
+        // which exchange OP_P2P reply headers on the same socket (critical when workers skip lm_head or n_outputs == 0).
+        ctx->synchronize();
+    }
     tp_prof_decode_end(prof_st, prof_t0, (int) batch.n_tokens);
     if (prof_st && prof_st->active()) {
         // Task 24: a collective found a non-finite value (every rank failed that same collective, the links are intact): the decode fails with its own code and the

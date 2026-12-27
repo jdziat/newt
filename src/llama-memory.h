@@ -174,6 +174,10 @@ struct llama_memory_i {
     // returns true if the memory allocates independent per-slot speculative snapshot slabs
     // so multiple concurrent sequences can roll back independently
     virtual bool supports_multi_slot_spec() const { return false; }
+
+    // single-sequence speculative tree verification (parents[0] == -1, 0 <= parents[u] < u, n_nodes <= 32)
+    virtual void set_spec_tree(const int32_t * /*parents*/, int32_t /*n_nodes*/) {}
+    virtual bool commit_spec_tree(llama_seq_id /*seq_id*/, const int32_t * /*path_nodes*/, int32_t /*n_path*/, llama_pos /*pos_start*/) { return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

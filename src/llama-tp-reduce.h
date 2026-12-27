@@ -149,6 +149,96 @@ inline void f32_acc(float * acc, const float * x, size_t n) {
     for (size_t i = 0; i < n; i++) { acc[i] += x[i]; }
 }
 
+// Single-pass F16 sum -> F16 output with integrated non-finite check (returns true when all outputs are finite).
+// Writes sequentially into `out` (safe and cacheline-burst-friendly when `out` is write-combined GPU staging memory).
+inline bool f16_sum2_to_f16_scalar(const uint16_t * a, const uint16_t * b, uint16_t * out, size_t n) {
+    bool ok = true;
+    for (size_t i = 0; i < n; ++i) {
+        const float s = ggml_fp16_to_fp32((ggml_fp16_t) a[i]) + ggml_fp16_to_fp32((ggml_fp16_t) b[i]);
+        const uint16_t h = (uint16_t) ggml_fp32_to_fp16(s);
+        out[i] = h;
+        if ((h & 0x7c00u) == 0x7c00u) {
+            ok = false;
+        }
+    }
+    return ok;
+}
+inline bool f16_sum3_to_f16_scalar(const uint16_t * a, const uint16_t * b, const uint16_t * c, uint16_t * out, size_t n) {
+    bool ok = true;
+    for (size_t i = 0; i < n; ++i) {
+        const float s = (ggml_fp16_to_fp32((ggml_fp16_t) a[i]) + ggml_fp16_to_fp32((ggml_fp16_t) b[i])) +
+                        ggml_fp16_to_fp32((ggml_fp16_t) c[i]);
+        const uint16_t h = (uint16_t) ggml_fp32_to_fp16(s);
+        out[i] = h;
+        if ((h & 0x7c00u) == 0x7c00u) {
+            ok = false;
+        }
+    }
+    return ok;
+}
+#ifdef TP_REDUCE_X86
+__attribute__((target("avx2,f16c"))) inline bool f16_sum2_to_f16_avx2(const uint16_t * a, const uint16_t * b, uint16_t * out, size_t n) {
+    const __m128i expo = _mm_set1_epi16(0x7C00);
+    __m128i bad = _mm_setzero_si128();
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 s0 = _mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (a + i))),
+                                        _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b + i))));
+        const __m256 s1 = _mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (a + i + 8))),
+                                        _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b + i + 8))));
+        const __m128i h0 = _mm256_cvtps_ph(s0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i h1 = _mm256_cvtps_ph(s1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128((__m128i *) (out + i),     h0);
+        _mm_storeu_si128((__m128i *) (out + i + 8), h1);
+        bad = _mm_or_si128(bad, _mm_cmpeq_epi16(_mm_and_si128(h0, expo), expo));
+        bad = _mm_or_si128(bad, _mm_cmpeq_epi16(_mm_and_si128(h1, expo), expo));
+    }
+    bool ok = _mm_movemask_epi8(bad) == 0;
+    if (i < n) {
+        ok &= f16_sum2_to_f16_scalar(a + i, b + i, out + i, n - i);
+    }
+    return ok;
+}
+__attribute__((target("avx2,f16c"))) inline bool f16_sum3_to_f16_avx2(const uint16_t * a, const uint16_t * b, const uint16_t * c, uint16_t * out, size_t n) {
+    const __m128i expo = _mm_set1_epi16(0x7C00);
+    __m128i bad = _mm_setzero_si128();
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 s0 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (a + i))),
+                          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b + i)))),
+            _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (c + i))));
+        const __m256 s1 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (a + i + 8))),
+                          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b + i + 8)))),
+            _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (c + i + 8))));
+        const __m128i h0 = _mm256_cvtps_ph(s0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i h1 = _mm256_cvtps_ph(s1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128((__m128i *) (out + i),     h0);
+        _mm_storeu_si128((__m128i *) (out + i + 8), h1);
+        bad = _mm_or_si128(bad, _mm_cmpeq_epi16(_mm_and_si128(h0, expo), expo));
+        bad = _mm_or_si128(bad, _mm_cmpeq_epi16(_mm_and_si128(h1, expo), expo));
+    }
+    bool ok = _mm_movemask_epi8(bad) == 0;
+    if (i < n) {
+        ok &= f16_sum3_to_f16_scalar(a + i, b + i, c + i, out + i, n - i);
+    }
+    return ok;
+}
+#endif
+inline bool f16_sum2_to_f16(const uint16_t * a, const uint16_t * b, uint16_t * out, size_t n) {
+#ifdef TP_REDUCE_X86
+    if (have_avx2_f16c()) { return f16_sum2_to_f16_avx2(a, b, out, n); }
+#endif
+    return f16_sum2_to_f16_scalar(a, b, out, n);
+}
+inline bool f16_sum3_to_f16(const uint16_t * a, const uint16_t * b, const uint16_t * c, uint16_t * out, size_t n) {
+#ifdef TP_REDUCE_X86
+    if (have_avx2_f16c()) { return f16_sum3_to_f16_avx2(a, b, c, out, n); }
+#endif
+    return f16_sum3_to_f16_scalar(a, b, c, out, n);
+}
+
 // ---- 8-bit wire (--tp-wire q8, prefill all-reduces only) ------------------------------------------------------------------
 // Layout of one block of Q8_BLOCK = 32 elements: an F16 scale (2 bytes, little endian) followed by 32 int8 values (34 bytes,
 // 8.5 bits per value). A vector of n elements is ceil(n / 32) blocks back to back; the last block is zero padded when n % 32 != 0

@@ -252,6 +252,47 @@ static __global__ void nqf_svdquant_proj_l2_kernel(
 // ============================================================================
 // Kernel 1: FLUTE SRAM-LUT mpGEMM (2-bit: 4-way float4 LUT, 4-bit: 2-way float2 LUT)
 // With Optional Fused SVDQuant FP16 Low-Rank Outlier Epilogue
+static __global__ void nqf_svdquant_add_l1_kernel(
+        const float *    __restrict__ Z,
+        const uint16_t * __restrict__ L1_f16,
+        float *          __restrict__ Y,
+        int                           M,
+        int                           rank) {
+    const int m = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int n = (int) blockIdx.y;
+    if (m >= M) {
+        return;
+    }
+    const float * z_row  = Z + (int64_t) n * (int64_t) rank;
+    const half  * l1_row = reinterpret_cast<const half *>(L1_f16) + (int64_t) m * (int64_t) rank;
+    float sum = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        sum = fmaf(z_row[r], __half2float(l1_row[r]), sum);
+    }
+    Y[(int64_t) n * (int64_t) M + m] += sum;
+}
+
+#if !defined(GGML_USE_HIP)
+#    define NQF_SET_SHMEM_OPTIN(kernel, dev_id, nbytes, smpb_limit)                                                   \
+        do {                                                                                                          \
+            if ((nbytes) > (smpb_limit)) {                                                                            \
+                static size_t nqf_shmem_max_[GGML_CUDA_MAX_DEVICES] = { 0 };                                          \
+                if ((nbytes) > nqf_shmem_max_[(dev_id)]) {                                                            \
+                    CUDA_CHECK(cudaFuncSetAttribute((kernel), cudaFuncAttributeMaxDynamicSharedMemorySize,            \
+                                                    (int) (nbytes)));                                                 \
+                    nqf_shmem_max_[(dev_id)] = (nbytes);                                                              \
+                }                                                                                                     \
+            }                                                                                                         \
+        } while (0)
+#else
+#    define NQF_SET_SHMEM_OPTIN(kernel, dev_id, nbytes, smpb_limit) \
+        do {                                                        \
+            GGML_UNUSED(dev_id);                                    \
+            GGML_UNUSED(nbytes);                                    \
+            GGML_UNUSED(smpb_limit);                                \
+        } while (0)
+#endif
+
 // ============================================================================
 
 template <int BN>
@@ -10310,6 +10351,66 @@ void ggml_cuda_op_flute_lut_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor
         return;
     }
 
+    // batched prefill/verify: dequantize W to FP16 and run Tensor-Core GEMM, then add SVDQ low-rank term
+    const int  dev_cc       = ggml_cuda_info().devices[ctx.device].cc;
+    const int  chunk_vals   = nqf_flute_chunk_vals(bits);
+    const bool deq_align_ok = (chunk_vals > 0) &&
+                              ((K % chunk_vals) == 0) && ((group_size % chunk_vals) == 0) &&
+                              ((packed->nb[1] & 3) == 0) && ((((uintptr_t) packed->data) & 3) == 0);
+    const bool can_gemm_2d  = (N >= 4) && (N <= 65535) && !ctx.in_graph_capture &&
+                              fast_fp16_hardware_available(dev_cc) && deq_align_ok &&
+                              (dst->nb[1] == (size_t) M * sizeof(float)) &&
+                              ((size_t) M * (size_t) K * sizeof(half) <= (256ULL << 20));
+    if (can_gemm_2d) {
+        cudaStream_t stream = ctx.stream();
+        ggml_cuda_pool_alloc<half> w_f16(ctx.pool(), (size_t) M * (size_t) K);
+        ggml_cuda_pool_alloc<half> x_f16(ctx.pool(), (size_t) N * (size_t) K);
+
+        const dim3 grid_deq((unsigned) ((M + 3) / 4), 1u);
+        if (bits == 4) {
+            nqf_flute_dequant_f16_kernel<4><<<grid_deq, 128u, 0, stream>>>(
+                (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+                w_f16.get(), K, M, group_size,
+                packed->nb[1], 0, scales->nb[1], 0, nullptr);
+        } else if (bits == 2) {
+            nqf_flute_dequant_f16_kernel<2><<<grid_deq, 128u, 0, stream>>>(
+                (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+                w_f16.get(), K, M, group_size,
+                packed->nb[1], 0, scales->nb[1], 0, nullptr);
+        } else if (bits == 6) {
+            nqf_flute_dequant_f16_kernel<6><<<grid_deq, 128u, 0, stream>>>(
+                (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+                w_f16.get(), K, M, group_size,
+                packed->nb[1], 0, scales->nb[1], 0, nullptr);
+        } else {
+            nqf_flute_dequant_f16_kernel<8><<<grid_deq, 128u, 0, stream>>>(
+                (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+                w_f16.get(), K, M, group_size,
+                packed->nb[1], 0, scales->nb[1], 0, nullptr);
+        }
+
+        const int64_t x_items = ((K & 3) == 0) ? (K >> 2) : K;
+        const dim3    grid_x((unsigned) std::min<int64_t>((x_items + 255) / 256, 65535), (unsigned) N);
+        nqf_f32_to_f16_2d_kernel<<<grid_x, 256u, 0, stream>>>(
+            (const char *) x->data, x_f16.get(), K, N, x->nb[1]);
+
+        nqf_gemm_f16_f32(ctx, stream, w_f16.get(), x_f16.get(), (float *) dst->data,
+                         M, N, K, M);
+
+        if (rank > 0 && l1 != nullptr && l2 != nullptr) {
+            float * d_Z = nqf_prepare_svdquant_z(
+                (const float *) x->data, (const uint16_t *) l1->data, (const uint16_t *) l2->data,
+                N, K, rank, stream);
+            if (d_Z != nullptr) {
+                const dim3 grid_l1((unsigned) ((M + 255) / 256), (unsigned) N);
+                nqf_svdquant_add_l1_kernel<<<grid_l1, 256u, 0, stream>>>(
+                    d_Z, (const uint16_t *) l1->data, (float *) dst->data, M, rank);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const int rc = ggml_cuda_flute_lut_gemm_f32(
         (const float *)    x->data,
         (const uint8_t *)  packed->data,
@@ -11568,11 +11669,14 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         return;
     }
 
+    const int     dev_id      = ctx.device;
+    const size_t  smpb        = ggml_cuda_info().devices[dev_id].smpb;
+    const size_t  smpbo       = ggml_cuda_info().devices[dev_id].smpbo;
     const bool    can_r2      = (R == 2) && ((group_size & 15) == 0) && ((d_in & 15) == 0) &&
                                 ((packed_bits->nb[1] & 3) == 0) &&
                                 ((((uintptr_t) packed_bits->data) & 3) == 0) &&
                                 (n_tok <= 65535) &&
-                                (shmem_r2 <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+                                (shmem_r2 <= smpbo);
 
     if (can_r2) {
         constexpr int BLOCK_THREADS = 128;
@@ -11580,6 +11684,7 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             constexpr int SUB_WARP       = 16;
             constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
             const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
+            NQF_SET_SHMEM_OPTIN(nqf_qtip_mul_mat_r2_kernel<SUB_WARP>, dev_id, shmem_r2, smpb);
             nqf_qtip_mul_mat_r2_kernel<SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
                 (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                 (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
@@ -11589,6 +11694,7 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             constexpr int SUB_WARP       = WARP_SIZE;
             constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
             const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
+            NQF_SET_SHMEM_OPTIN(nqf_qtip_mul_mat_r2_kernel<SUB_WARP>, dev_id, shmem_r2, smpb);
             nqf_qtip_mul_mat_r2_kernel<SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
                 (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                 (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
@@ -11603,7 +11709,7 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                                 ((packed_bits->nb[1] & 3) == 0) &&
                                 ((((uintptr_t) packed_bits->data) & 3) == 0) &&
                                 (n_tok <= 65535) &&
-                                (shmem_r2 <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+                                (shmem_r2 <= smpbo);
 
     if (can_r4) {
         constexpr int BLOCK_THREADS   = 128;
@@ -11622,6 +11728,7 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             constexpr int SUB_WARP       = 16;
             constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
             const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
+            NQF_SET_SHMEM_OPTIN(nqf_qtip_mul_mat_r4_kernel<SUB_WARP>, dev_id, shmem_r2, smpb);
             nqf_qtip_mul_mat_r4_kernel<SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
                 (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                 (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
@@ -11631,6 +11738,7 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             constexpr int SUB_WARP       = WARP_SIZE;
             constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
             const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
+            NQF_SET_SHMEM_OPTIN(nqf_qtip_mul_mat_r4_kernel<SUB_WARP>, dev_id, shmem_r2, smpb);
             nqf_qtip_mul_mat_r4_kernel<SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
                 (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                 (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
@@ -11645,12 +11753,12 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                                 ((packed_bits->nb[1] & 3) == 0) &&
                                 ((((uintptr_t) packed_bits->data) & 3) == 0) &&
                                 (n_tok <= 65535) &&
-                                (shmem_r2 <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+                                (shmem_r2 <= smpbo);
     const bool    can_r8      = (R == 8) && (L <= 12) && ((group_size & 3) == 0) && ((d_in & 3) == 0) &&
                                 ((packed_bits->nb[1] & 3) == 0) &&
                                 ((((uintptr_t) packed_bits->data) & 3) == 0) &&
                                 (n_tok <= 65535) &&
-                                (shmem_r2 <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+                                (shmem_r2 <= smpbo);
 
     if (can_r6 || can_r8) {
         constexpr int BLOCK_THREADS    = 128;
@@ -11671,6 +11779,7 @@ void ggml_cuda_op_qtip_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             constexpr int SUB_WARP       = decltype(sw_tag)::value;
             constexpr int ROWS_PER_BLOCK = BLOCK_THREADS / SUB_WARP;
             const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_tok);
+            NQF_SET_SHMEM_OPTIN((nqf_qtip_mul_mat_r68_kernel<R_VAL, SUB_WARP>), dev_id, shmem_r2, smpb);
             nqf_qtip_mul_mat_r68_kernel<R_VAL, SUB_WARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
                 (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
                 (const float *) codebook->data, (const char *) x->data, (char *) dst->data,
@@ -11781,13 +11890,14 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
     }
 
     const size_t smpb     = ggml_cuda_info().devices[ctx.device].smpb;
+    const size_t smpbo    = ggml_cuda_info().devices[ctx.device].smpbo;
     const size_t shmem_cb = ((size_t) 1u << (unsigned) L) * sizeof(float);
     const size_t shmem_r2 = shmem_cb + (size_t) d_in * sizeof(float);
     const bool   can_r2   = (R == 2) && ((group_size & 15) == 0) && ((d_in & 15) == 0) &&
                             ((packed_bits->nb[1] & 3) == 0) && ((packed_bits->nb[2] & 3) == 0) &&
                             ((((uintptr_t) packed_bits->data) & 3) == 0) &&
                             (n_pairs <= 65535) &&
-                            (shmem_r2 <= smpb);
+                            (shmem_r2 <= smpbo);
     const bool   can_r4   = (R == 4) && (L <= 12) && ((group_size & 7) == 0) && ((d_in & 7) == 0) &&
                             ((packed_bits->nb[1] & 3) == 0) && ((packed_bits->nb[2] & 3) == 0) &&
                             ((((uintptr_t) packed_bits->data) & 3) == 0) &&
@@ -12656,6 +12766,7 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
         constexpr int SUB_WARP       = 16;
         constexpr int ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * ROWS_PER_SUBWARP;
         const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
+        NQF_SET_SHMEM_OPTIN((nqf_qtip_mul_mat_id_r2_kernel<SUB_WARP, ROWS_PER_SUBWARP>), ctx.device, shmem_r2, smpb);
         nqf_qtip_mul_mat_id_r2_kernel<SUB_WARP, ROWS_PER_SUBWARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
             (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
             (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,
@@ -12668,6 +12779,7 @@ bool ggml_cuda_op_qtip_mul_mat_id_fused(
         constexpr int SUB_WARP       = WARP_SIZE;
         constexpr int ROWS_PER_BLOCK = (BLOCK_THREADS / SUB_WARP) * ROWS_PER_SUBWARP;
         const dim3    grid((unsigned) ((d_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), (unsigned) n_pairs);
+        NQF_SET_SHMEM_OPTIN((nqf_qtip_mul_mat_id_r2_kernel<SUB_WARP, ROWS_PER_SUBWARP>), ctx.device, shmem_r2, smpb);
         nqf_qtip_mul_mat_id_r2_kernel<SUB_WARP, ROWS_PER_SUBWARP><<<grid, BLOCK_THREADS, shmem_r2, ctx.stream()>>>(
             (const char *) packed_bits->data, (const char *) scales->data, (const char *) init_states->data,
             (const float *) codebook->data, (const char *) x->data, (const char *) ids->data, (char *) dst->data,

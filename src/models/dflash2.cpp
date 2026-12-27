@@ -142,6 +142,15 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    if (model.d2t) {
+        // Map draft-vocab candidate indices -> target-vocab token IDs on GPU so the
+        // selector embeddings (indexed by target vocab) and emitted lattice stay lossless.
+        ggml_tensor * d2t_i32 = model.d2t->type == GGML_TYPE_I32
+            ? ggml_reshape_2d(ctx0, model.d2t, 1, model.d2t->ne[0])
+            : ggml_reshape_2d(ctx0, ggml_cast(ctx0, model.d2t, GGML_TYPE_I32), 1, model.d2t->ne[0]);
+        ggml_tensor * flat_c = ggml_reshape_1d(ctx0, candidates, top_k * n_tokens);
+        candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, d2t_i32, flat_c), top_k, n_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -225,4 +234,10 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     build_logits(cur);
 
     build_dflash2_selector(*this, model, inp_tokens);
+    if (model.d2t) {
+        // DFlash2 consumes logits strictly inside build_dflash2_selector and returns the
+        // remapped lattice in res->t_h_nextn; clear t_logits so llama_context::decode
+        // skips full-vocab readback on the compact shortlist tensor.
+        res->t_logits = nullptr;
+    }
 }

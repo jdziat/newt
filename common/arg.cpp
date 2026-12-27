@@ -5014,6 +5014,54 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--spec-suffix-n-max"}, "N",
+        string_format("maximum number of suffix-tree draft tokens per step (default: %d)", params.speculative.suffix.n_max),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 256) {
+                throw std::invalid_argument("suffix n-max must be between 1 and 256 inclusive");
+            }
+            params.speculative.suffix.n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-suffix-min-match"}, "N",
+        string_format("minimum verified suffix match length for suffix drafter (default: %d)", params.speculative.suffix.min_match),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 64) {
+                throw std::invalid_argument("suffix min-match must be between 1 and 64 inclusive");
+            }
+            params.speculative.suffix.min_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-suffix-margin"}, "F",
+        string_format("rate multiplier suffix must beat neural drafter by to skip neural draft pass (default: %.2f)", (double) params.speculative.suffix.margin),
+        [](common_params & params, const std::string & value) {
+            params.speculative.suffix.margin = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-tree-nodes"}, "N",
+        string_format("DDTree speculative tree node budget including root for DFlash2 (0 = linear, 2..32 = tree, default: %d)", params.speculative.draft.tree_nodes),
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 2 || value > 32)) {
+                throw std::invalid_argument("spec-tree-nodes must be 0 or between 2 and 32 inclusive");
+            }
+            params.speculative.draft.tree_nodes = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-tree-temp"}, "F",
+        string_format("DDTree lattice softmax calibration temperature for EVICT pruning (default: %.2f)", (double) params.speculative.draft.tree_temp),
+        [](common_params & params, const std::string & value) {
+            const float t = std::stof(value);
+            if (t <= 0.0f) {
+                throw std::invalid_argument("spec-tree-temp must be > 0");
+            }
+            params.speculative.draft.tree_temp = t;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-match"}, "N",
         string_format("ngram-mod lookup length (default: %d)", params.speculative.ngram_mod.n_match),
         [](common_params & params, int value) {

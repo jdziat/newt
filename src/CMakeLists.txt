@@ -72,6 +72,7 @@ set(LLAMA_CORE_SOURCES
     llama-sinkstate.cpp
     llama-pearl-spec.cpp
     llama-tp.cpp
+    llama-tp-rdma.h
     llama-collective.cpp
     llama-collective-tcp.cpp
     llama-collective-nccl.cpp
@@ -146,6 +147,16 @@ if (LLAMA_NCCL)
     target_link_libraries(llama PRIVATE ${LLAMA_NCCL_LIBS})
     target_include_directories(llama PRIVATE ${LLAMA_NCCL_INCLUDES})
     target_compile_definitions(llama PRIVATE ${LLAMA_NCCL_DEFS})
+endif()
+
+# Optional libibverbs RDMA fast path for multi-node TP (USB4 thunderbolt-ibverbs / RoCE)
+find_library(LLAMA_IBVERBS_LIB ibverbs)
+find_path(LLAMA_IBVERBS_INC infiniband/verbs.h)
+if (LLAMA_IBVERBS_LIB AND LLAMA_IBVERBS_INC)
+    message(STATUS "llama-tp: libibverbs found (${LLAMA_IBVERBS_LIB}) - USB4/RDMA transport enabled")
+    target_link_libraries(llama PRIVATE ${LLAMA_IBVERBS_LIB})
+    target_include_directories(llama PRIVATE ${LLAMA_IBVERBS_INC})
+    target_compile_definitions(llama PRIVATE LLAMA_HAVE_IBVERBS=1)
 endif()
 
 if (BUILD_SHARED_LIBS)

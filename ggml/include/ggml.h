@@ -499,6 +499,7 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+        GGML_OP_MOE_SPEC_MASK,
 
         GGML_OP_COUNT,
     };
@@ -2952,6 +2953,14 @@ extern "C" {
             struct ggml_tensor  * a,
             int                   k);
 
+    // MoE-Spec root-protected verification-time expert budget mask (F32 [E, T])
+    GGML_API struct ggml_tensor * ggml_moe_spec_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int32_t               budget,
+            int32_t               n_protected,
+            int32_t               k_used);
+
     GGML_API struct ggml_tensor * ggml_arange(
             struct ggml_context * ctx,
             float                 start,
@@ -3327,6 +3336,27 @@ extern "C" {
             struct ggml_tensor  * pend_gb,
             struct ggml_tensor  * n_rep,
             bool                  keep);
+
+    // attach tree-causal parent indices (n_nodes <= 32, parent[0] == -1, 0 <= parent[u] < u)
+    // byte-packed as int8_t into op_params[16..47] (32 bytes within GGML_MAX_OP_PARAMS = 64)
+    GGML_API void ggml_set_tree_parents(
+            struct ggml_tensor * tensor,
+            const int32_t      * parents,
+            int32_t              n_nodes);
+
+    // dilated tree-causal GGML_OP_SSM_CONV (byte-packed int8_t parents + dilation in op_params)
+    GGML_API void ggml_set_tree_parents_dilated(
+            struct ggml_tensor * tensor,
+            const int32_t      * parents,
+            int32_t              n_nodes,
+            int32_t              dilation);
+
+    // attach non-contiguous pending replay slot indices (n_indices <= 16)
+    // byte-packed as uint8_t into op_params[48..63] of GGML_OP_GATED_DELTA_NET
+    GGML_API void ggml_set_gdn_rep_indices(
+            struct ggml_tensor * tensor,
+            const int32_t      * indices,
+            int32_t              n_indices);
 
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only

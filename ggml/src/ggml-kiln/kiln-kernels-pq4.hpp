@@ -1940,6 +1940,9 @@ inline void append_mul_mat_id_glu_w32_pq4_1_q8_bias_se_r2(std::string & s) {
 
   s_mul_i32    s46, s3, s23
   s_load_b32   s39, s[36:37], s46         ; e = ids[slot]
+  s_waitcnt    lgkmcnt(0)
+  s_cmp_ge_u32 s39, s18
+  s_cbranch_scc1 .Lmmidglupq_zero
   s_and_b32    s45, s27, 0xffff
   s_cmp_eq_u32 s45, 4
   s_cbranch_scc0 .Lmmidglupq_se_gen
@@ -2156,6 +2159,14 @@ inline void append_mul_mat_id_glu_w32_pq4_1_q8_bias_se_r2(std::string & s) {
   v_mul_f32_e32 v1, v1, v32
   v_mul_f32_e32 v1, v1, v2
   global_store_b32 v14, v1, s[30:31]
+  s_branch .Lmmidglupq_exit
+.Lmmidglupq_zero:
+  v_cmp_eq_u32_e32 vcc_lo, 0, v0
+  s_and_saveexec_b32 s70, vcc_lo
+  s_cbranch_execz .Lmmidglupq_exit
+  v_mov_b32_e32 v14, 0
+  v_mov_b32_e32 v1, 0
+  global_store_b32 v14, v1, s[30:31]
 .Lmmidglupq_exit:
   s_endpgm
 .end_kernel
@@ -2214,6 +2225,8 @@ inline void append_mul_mat_id_w32_pq4_1_k512_r8_lds(std::string & s) {
   s_lshl_b32   s28, s2,  5
   s_lshl_b32   s32, s29, 3
   s_add_u32    s28, s28, s32              ; r0 = wg_x*32 + wave*8
+  s_cmp_ge_u32 s28, s17
+  s_cbranch_scc1 .Lmmidk5pq_exit
 
   s_mul_i32    s32, s3, s26
   s_mul_hi_u32 s33, s3, s26
@@ -2226,6 +2239,9 @@ inline void append_mul_mat_id_w32_pq4_1_k512_r8_lds(std::string & s) {
 
   s_mul_i32    s32, s3, s24
   s_load_b32   s29, s[12:13], s32         ; e = ids[slot]
+  s_waitcnt    lgkmcnt(0)
+  s_cmp_ge_u32 s29, s18
+  s_cbranch_scc1 .Lmmidk5pq_zero
   s_and_b32    s45, s55, 0xffff
   s_cmp_eq_u32 s45, 4
   s_cbranch_scc0 .Lmmidk5pq_se_gen
@@ -2457,6 +2473,21 @@ inline void append_mul_mat_id_w32_pq4_1_k512_r8_lds(std::string & s) {
 .Lmmidk5pq_st:
   global_store_b128 v14, v[32:35], s[30:31]
   global_store_b128 v14, v[36:39], s[30:31] offset:16
+  s_branch .Lmmidk5pq_exit
+.Lmmidk5pq_zero:
+  v_cmp_eq_u32_e32 vcc_lo, 0, v0
+  s_and_saveexec_b32 s24, vcc_lo
+  s_cbranch_execz .Lmmidk5pq_exit
+  v_mov_b32_e32 v14, 0
+  v_mov_b32_e32 v32, 0
+  v_mov_b32_e32 v33, 0
+  v_mov_b32_e32 v34, 0
+  v_mov_b32_e32 v35, 0
+  v_mov_b32_e32 v36, 0
+  v_mov_b32_e32 v37, 0
+  v_mov_b32_e32 v38, 0
+  v_mov_b32_e32 v39, 0
+  s_branch .Lmmidk5pq_st
 .Lmmidk5pq_exit:
   s_endpgm
 .end_kernel
@@ -2492,15 +2523,6 @@ inline void append_mul_mat_id_w32_pq4_1_q8_r2(std::string & s) {
   s_cmp_ge_u32 s28, s17
   s_cbranch_scc1 .Lmmidpq_exit
 
-  ; ids[slot=s3, tok=s4]
-  s_mul_i32    s32, s4, s25
-  s_mul_i32    s33, s3, s24
-  s_add_u32    s32, s32, s33
-  s_load_b32   s39, s[12:13], s32
-  s_waitcnt lgkmcnt(0)
-  s_cmp_ge_u32 s39, s18
-  s_cbranch_scc1 .Lmmidpq_exit
-
   ; dst ptr = dst + tok*dst_nb2 + slot*dst_nb1 + r0*4
   s_mul_i32    s32, s4, s27
   s_mul_hi_u32 s33, s4, s27
@@ -2514,6 +2536,27 @@ inline void append_mul_mat_id_w32_pq4_1_q8_r2(std::string & s) {
   s_lshr_b32   s33, s28, 30
   s_add_u32    s30, s30, s32
   s_addc_u32   s31, s31, s33
+
+  ; ids[slot=s3, tok=s4]
+  s_mul_i32    s32, s4, s25
+  s_mul_i32    s33, s3, s24
+  s_add_u32    s32, s32, s33
+  s_load_b32   s39, s[12:13], s32
+  s_waitcnt lgkmcnt(0)
+  s_cmp_ge_u32 s39, s18
+  s_cbranch_scc0 .Lmmidpq_valid
+  v_cmp_eq_u32_e32 vcc_lo, 0, v0
+  s_and_saveexec_b32 s32, vcc_lo
+  s_cbranch_execz .Lmmidpq_exit
+  v_mov_b32_e32 v1, 0
+  v_mov_b32_e32 v2, 0
+  v_mov_b32_e32 v10, 0
+  s_add_u32 s25, s28, 1
+  s_cmp_lt_u32 s25, s17
+  s_cbranch_scc0 .Lmmidpq_st1
+  global_store_b64 v10, v[1:2], s[30:31]
+  s_branch .Lmmidpq_exit
+.Lmmidpq_valid:
 
   ; src1_q8 ptr = src1 + tok*nb12 + (n_x > 1 ? slot*nb11 : 0)
   s_mul_i32    s32, s4, s23

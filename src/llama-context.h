@@ -214,6 +214,8 @@ struct llama_context {
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
+    void set_spec_tree(const int32_t * parents, int32_t n_nodes);
+    bool commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start);
 
     // MoE expert usage tracking
     void set_expert_tracking(bool enable);

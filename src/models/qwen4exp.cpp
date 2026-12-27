@@ -258,7 +258,7 @@ llama_model_qwen4exp::graph_newt::graph_newt(const llama_model & model, const ll
         } else {
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
         }
-        if (tp && test_skip_ar != 1) {
+        if (tp && !tp->q4x.replicate_attn && test_skip_ar != 1) {
             // all-reduce #1: ssm_out / attn_output are row-parallel over this rank's heads, `cur` is a partial [n_embd, T]
             cur = tp_allreduce(ctx0, cur, tp, il, TP_SITE_ATTN);
         }
@@ -304,15 +304,30 @@ llama_model_qwen4exp::graph_newt::graph_newt(const llama_model & model, const ll
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
-    if (tp) {
-        // output.weight is cut by vocab rows: this rank's logits are its slice; rank 0 gets the full row in vocab order
-        cur = tp_allgather_logits(ctx0, cur, (int64_t) model.vocab.n_tokens(), tp);
+    const char * rep_out_env = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
+    const bool   rep_out     = rep_out_env && rep_out_env[0] == '1';
+    if (tp && tp->rank != 0 && (rep_out || !model.output || model.output->ne[1] == (int64_t) model.vocab.n_tokens())) {
+        res->t_logits = nullptr;
+    } else {
+        cur = build_lora_mm(model.output, cur);
+        if (tp && model.output->ne[1] < (int64_t) model.vocab.n_tokens()) {
+            static const int32_t tp_topk_logits = []() {
+                const char * v = std::getenv("LLAMA_TP_TOPK_LOGITS");
+                return v ? std::atoi(v) : 0;
+            }();
+            if (tp_topk_logits > 0 && tp_topk_logits <= 32 && cur->ne[0] >= tp_topk_logits && cur->ne[1] >= 4) {
+                ggml_tensor * top_ids  = ggml_top_k(ctx0, cur, tp_topk_logits);
+                ggml_tensor * cur_rows = ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], cur->ne[1]);
+                ggml_tensor * top_vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cur_rows, top_ids), tp_topk_logits, cur->ne[1]);
+                cur = tp_allgather_topk_logits(ctx0, top_ids, top_vals, (int64_t) model.vocab.n_tokens(), tp);
+            } else {
+                cur = tp_allgather_logits(ctx0, cur, (int64_t) model.vocab.n_tokens(), tp);
+            }
+        }
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+        ggml_build_forward_expand(gf, cur);
     }
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
-
-    ggml_build_forward_expand(gf, cur);
 }
 
 // Gated residual read (transformers Qwen4ExpTextGatedResidual): R [n_embd, hc, T] -> x [n_embd, T]; *inject = [hc, T] logits
@@ -1826,8 +1841,11 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
     if (has_lm_head()) {
+        const auto * tp_st_ld = llama_model_tp_state(this);
+        const char * rep_out  = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
+        const bool   skip_worker_out = tp_st_ld && tp_st_ld->rank != 0 && rep_out && rep_out[0] == '1';
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-        if (output == NULL) {
+        if (output == NULL && !skip_worker_out) {
             output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
         }
     }
@@ -2285,9 +2303,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    if (!model.output) {
+        res->t_logits = nullptr;
+    } else {
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
 }
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
@@ -2380,9 +2402,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    if (!model.output) {
+        res->t_logits = nullptr;
+    } else {
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
@@ -2441,6 +2467,9 @@ public:
             return;
         }
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
+        if (only_k_idxs) {
+            return;
+        }
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
     }
@@ -2509,6 +2538,15 @@ public:
             return false;
         }
 
+        const bool want_only_k = (mctx->get_attn() != nullptr && mctx->get_attn()->get_spec_tree_n() > 0);
+        if (only_k_idxs != want_only_k) {
+            return false;
+        }
+        if (only_k_idxs) {
+            return k_idxs->ne[0] == params.ubatch.n_tokens &&
+                   n_kv          == idx->get_n_kv();
+        }
+
         bool res = true;
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
@@ -2559,6 +2597,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    bool only_k_idxs = false;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -2570,7 +2609,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
-    inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+    inp->k_idxs      = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+    inp->only_k_idxs = (mctx_hyb->get_attn() != nullptr && mctx_hyb->get_attn()->get_spec_tree_n() > 0);
+    if (inp->only_k_idxs) {
+        inp->n_kv = mctx_idx->get_n_kv();
+        return (llm_graph_input_kpool *) res->add_input(std::move(inp));
+    }
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
     inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
@@ -2982,7 +3026,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = nullptr;
-    if (qsa) {
+    if (qsa && inp_kpool->only_k_idxs && mctx_hyb) {
+        // Persist raw indexer keys for the tree nodes into mem_idx while running exact tree-causal attention
+        const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
+        const int64_t idx_dim = hparams.indexer_head_size;
+        ggml_tensor * k_raw  = build_lora_mm(model.layers[il].index_k_proj, cur);
+        ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
+        ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
+        ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
+    } else if (qsa) {
         sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
     }
 
@@ -3137,6 +3189,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(state, "state_predelta", il);
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    if (mctx_cur && n_seqs == 1 && mctx_cur->get_spec_tree_n() > 0 && mctx_cur->get_spec_tree_n() == n_seq_tokens) {
+        ggml_set_tree_parents(conv_output_proper, mctx_cur->get_spec_tree_parents(), mctx_cur->get_spec_tree_n());
+        if (inp) {
+            inp->tree_conv_nodes.push_back({ conv_output_proper, 1 });
+        }
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
@@ -3316,6 +3374,19 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     if (mctx) {
         // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
         mctx->get_prev_tokens(*ubatch, n_prev, prev);
+        // For a single-sequence speculative tree, walk parents[] instead of linear positions!
+        if (ubatch->n_seqs == 1 && mctx->get_spec_tree_n() == n_tokens) {
+            const int32_t * tp = mctx->get_spec_tree_parents();
+            for (int64_t u = 1; u < n_tokens; ++u) {
+                const int32_t p = tp[u];
+                for (int64_t j = 0; j + 1 < n_prev; ++j) {
+                    prev[u * n_prev + j] = prev[p * n_prev + j + 1];
+                }
+                if (n_prev > 0) {
+                    prev[u * n_prev + n_prev - 1] = tok_of(p);
+                }
+            }
+        }
     } else {
         // the ubatch holds the whole sequences, in order
         prev.assign(n_tokens*n_prev, LLAMA_TOKEN_NULL);
@@ -3494,7 +3565,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
     ggml_tensor * conv_out;
-    if (cparams.fused_conv_2d_dw) {
+    if (inp && n_seqs == 1 && inp->mctx->get_spec_tree_n() > 0 && inp->mctx->get_spec_tree_n() == n_seq_tokens) {
+        ggml_tensor * w2d = ggml_reshape_2d(ctx0, w, kern, hc_dim);
+        if (w2d->type != GGML_TYPE_F32 && w2d->type != GGML_TYPE_F16) {
+            w2d = ggml_cast(ctx0, w2d, GGML_TYPE_F32);
+        }
+        conv_out = ggml_ssm_conv(ctx0, padded, w2d);
+        ggml_set_tree_parents_dilated(conv_out, inp->mctx->get_spec_tree_parents(), inp->mctx->get_spec_tree_n(), (int32_t) dil);
+        inp->tree_conv_nodes.push_back({ conv_out, (int32_t) dil });
+    } else if (cparams.fused_conv_2d_dw) {
         // each channel is an image of one row, so the direct depthwise conv does the whole convolution in one op
         ggml_tensor * img = ggml_reshape_4d(ctx0, padded, padded->ne[0], 1, hc_dim, n_seqs);
         ggml_tensor * knl = ggml_reshape_4d(ctx0, w, kern, 1, 1, hc_dim);

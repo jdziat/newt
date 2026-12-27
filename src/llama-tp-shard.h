@@ -98,6 +98,9 @@ struct tp_q4x_geom {
     // TEST HOOK (RED halves of test-qwen4exp-tp): move every rank's GDN key-head range by this many heads, clamped at the end. The
     // ranges then overlap and leave head 0 out: a wrong shard offset the logits test must catch. 0 in production.
     int test_shift_gdn = 0;
+    bool replicate_attn = false; // true to replicate all attention & GDN weights across ranks (eliminates all TP_SITE_ATTN AllReduces)
+    bool shexp_q256 = false;     // true when ffn_down_exps/shexp uses >=128-element quant blocks
+    int  ssm_householder_count = 0; // >0 selects NemoChonk TP rules (gdn_k_heads=h, gdn_head_dim=d, gdn_v_per_k=v_head_dim)
 };
 
 // The key-head range [first, first + count) of `rank` (qwen4exp GDN) and the per-kv-group head count of each rank (attention).

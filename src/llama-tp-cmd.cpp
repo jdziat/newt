@@ -107,6 +107,9 @@ const char * tp_cmd_name(uint32_t op) {
         case TP_CMD_STATE_GATHER:  return "STATE_GATHER";
         case TP_CMD_STATE_SCATTER: return "STATE_SCATTER";
         case TP_CMD_TRAIN:      return "TRAIN";
+        case TP_CMD_SET_SPEC_TREE:    return "SET_SPEC_TREE";
+        case TP_CMD_COMMIT_SPEC_TREE: return "COMMIT_SPEC_TREE";
+        case TP_CMD_DECODE_BATCH:     return "DECODE_BATCH";
     }
     return "?";
 }
@@ -468,6 +471,20 @@ int32_t hub_run_locked(tp_cmd_layer * L, uint32_t op, const std::vector<uint8_t>
         LLAMA_LOG_ERROR("%s refused: the tensor-parallel group already failed (%s)\n", tp_cmd_name(op), L->error.c_str());
         return TP_ERR_GROUP;
     }
+    if (!L->deferred.empty()) {
+        if (op == TP_CMD_SHUTDOWN) {
+            L->deferred.clear();
+        } else if (op != TP_CMD_DECODE_BATCH) {
+            auto ops = std::move(L->deferred);
+            L->deferred.clear();
+            for (const auto & d : ops) {
+                const int32_t dr = hub_run_locked(L, d.op, d.payload, [&]() { return d.expected_result; }, reply_timeout_ms, nullptr);
+                if (dr == TP_ERR_GROUP || L->dead) {
+                    return TP_ERR_GROUP;
+                }
+            }
+        }
+    }
     tp_comm & comm = *L->comm;
     const uint32_t seq = L->seq++;
     L->n_cmds++;
@@ -510,7 +527,7 @@ int32_t hub_run_locked(tp_cmd_layer * L, uint32_t op, const std::vector<uint8_t>
     // Task 24: a DECODE that saw a non-finite all-reduce on rank 0 (the hub sees every partial and every sum) is not a disagreement: every rank failed the same
     // collective with the links intact, the graph ran on, and a worker that did not notice (a non-finite sum found in a late streamed chunk reaches the leaves as
     // data, not as an ERROR frame) returns 0 or the same code. The decode fails with TP_DECODE_NONFINITE everywhere and the group lives on; the caller clears the sequence.
-    const bool nonfinite_decode = op == TP_CMD_DECODE && r0 == TP_DECODE_NONFINITE;
+    const bool nonfinite_decode = (op == TP_CMD_DECODE || op == TP_CMD_DECODE_BATCH) && r0 == TP_DECODE_NONFINITE;
     for (int r = 1; r < L->n_ranks; ++r) {
         if (nonfinite_decode && (res[(size_t) r] == 0 || res[(size_t) r] == TP_DECODE_NONFINITE)) {
             continue;
@@ -595,6 +612,9 @@ struct ckpt_fixed { uint32_t magic, version, n_ranks, flags, n_head, pad; };
 // the unit of the split is the model's: glm-dsa 2-head granules, deepseek4 whole o-groups (st.n_group > 0)
 std::vector<int64_t> ckpt_heads(const tp_graph_state & st) {
     if (st.has_q4x) {
+        if (st.q4x.replicate_attn) {
+            return std::vector<int64_t>((size_t) st.n_ranks, ((int64_t) st.q4x.n_head << 16) | st.q4x.gdn_k_heads);
+        }
         // qwen4exp: each rank's state shard is its GDN key heads' recurrent rows; the label is (attention heads << 16 | GDN key heads) of the
         // rank, so a checkpoint taken under another --tp-shares (another plan) is refused at restore
         const auto a = tp_q4x_heads_per_group(st.q4x, st.n_ranks, st.shares);
@@ -776,14 +796,30 @@ int32_t tp_hub_decode(llama_context * ctx, const llama_batch & batch) {
     if (!L) {
         return llama_decode_local(ctx, batch);
     }
-    std::vector<uint8_t> payload;
+    std::vector<uint8_t> dec_payload;
     std::string          err;
-    if (!tp_batch_serialize(batch, payload, &err)) {
+    if (!tp_batch_serialize(batch, dec_payload, &err)) {
         // nothing was sent: every rank is untouched, this is an ordinary invalid-batch error
         LLAMA_LOG_ERROR("%s: cannot send the batch to the tensor-parallel workers: %s\n", __func__, err.c_str());
         return -1;
     }
-    return hub_run(L, TP_CMD_DECODE, payload, [&]() { return llama_decode_local(ctx, batch); });
+    std::lock_guard<std::mutex> lk(L->mu);
+    if (L->deferred.empty()) {
+        return hub_run_locked(L, TP_CMD_DECODE, dec_payload, [&]() { return llama_decode_local(ctx, batch); }, L->reply_timeout_ms);
+    }
+    std::vector<uint8_t> batch_payload;
+    const uint32_t n_ops = (uint32_t) L->deferred.size();
+    put(batch_payload, n_ops);
+    for (const auto & d : L->deferred) {
+        put(batch_payload, d.op);
+        put(batch_payload, d.expected_result);
+        const uint32_t slen = (uint32_t) d.payload.size();
+        put(batch_payload, slen);
+        batch_payload.insert(batch_payload.end(), d.payload.begin(), d.payload.end());
+    }
+    L->deferred.clear();
+    batch_payload.insert(batch_payload.end(), dec_payload.begin(), dec_payload.end());
+    return hub_run_locked(L, TP_CMD_DECODE_BATCH, batch_payload, [&]() { return llama_decode_local(ctx, batch); }, L->reply_timeout_ms);
 }
 
 void tp_hub_memory_clear(tp_cmd_layer * L, llama_memory_t mem, bool data) {
@@ -791,11 +827,41 @@ void tp_hub_memory_clear(tp_cmd_layer * L, llama_memory_t mem, bool data) {
     (void) hub_run(L, TP_CMD_MEM_CLEAR, payload, [&]() { mem->clear(data); return 0; });
 }
 
+static bool flush_deferred_locked(tp_cmd_layer * L, int reply_timeout_ms) {
+    if (L->deferred.empty()) {
+        return true;
+    }
+    auto ops = std::move(L->deferred);
+    L->deferred.clear();
+    for (const auto & d : ops) {
+        const int32_t dr = hub_run_locked(L, d.op, d.payload, [&]() { return d.expected_result; }, reply_timeout_ms, nullptr);
+        if (dr == TP_ERR_GROUP || L->dead) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool tp_hub_memory_seq_rm(tp_cmd_layer * L, llama_memory_t mem, int32_t seq, int32_t p0, int32_t p1) {
     std::vector<uint8_t> payload;
     put(payload, seq);
     put(payload, p0);
     put(payload, p1);
+    if (seq >= 0 && p0 >= 0 && p1 < 0) {
+        const char * defer_env = getenv("LLAMA_TP_DEFER_SEQ_RM");
+        const bool defer_req = defer_env && defer_env[0] == '1';
+        std::lock_guard<std::mutex> lk(L->mu);
+        if (!L->dead && (defer_req || !L->deferred.empty())) {
+            if (L->deferred.size() >= 64 && !flush_deferred_locked(L, L->reply_timeout_ms)) {
+                return false;
+            }
+            const int32_t ok = mem->seq_rm(seq, p0, p1) ? 1 : 0;
+            L->gather_valid = false;
+            L->deferred.push_back({ TP_CMD_MEM_SEQ_RM, ok, std::move(payload) });
+            return ok == 1;
+        }
+        return hub_run_locked(L, TP_CMD_MEM_SEQ_RM, payload, [&]() { return mem->seq_rm(seq, p0, p1) ? 1 : 0; }, L->reply_timeout_ms) == 1;
+    }
     const int32_t r = hub_run(L, TP_CMD_MEM_SEQ_RM, payload, [&]() { return mem->seq_rm(seq, p0, p1) ? 1 : 0; });
     return r == 1;
 }
@@ -865,6 +931,47 @@ bool tp_hub_memory_seq_rm_attn_only(tp_cmd_layer * L, llama_memory_t mem, int32_
     put(payload, p1);
     const int32_t r = hub_run(L, TP_CMD_MEM_SEQ_RM_ATTN, payload, [&]() { return seq_rm_attn_local(mem, seq, p0, p1) ? 1 : 0; });
     return r == 1;
+}
+
+void tp_hub_set_spec_tree(tp_cmd_layer * L, llama_context * ctx, const int32_t * parents, int32_t n_nodes) {
+    const int32_t n = (parents != nullptr && n_nodes > 0) ? n_nodes : 0;
+    std::vector<uint8_t> payload;
+    put(payload, n);
+    for (int32_t i = 0; i < n; ++i) {
+        put(payload, parents[i]);
+    }
+    std::lock_guard<std::mutex> lk(L->mu);
+    if (L->dead) {
+        return;
+    }
+    if (L->deferred.size() >= 64 && !flush_deferred_locked(L, L->reply_timeout_ms)) {
+        return;
+    }
+    ctx->set_spec_tree(n > 0 ? parents : nullptr, n);
+    L->gather_valid = false;
+    L->deferred.push_back({ TP_CMD_SET_SPEC_TREE, 0, std::move(payload) });
+}
+
+bool tp_hub_commit_spec_tree(tp_cmd_layer * L, llama_context * ctx, int32_t seq, const int32_t * path_nodes, int32_t n_path, int32_t pos_start) {
+    const int32_t n = (path_nodes != nullptr && n_path > 0) ? n_path : 0;
+    std::vector<uint8_t> payload;
+    put(payload, seq);
+    put(payload, pos_start);
+    put(payload, n);
+    for (int32_t i = 0; i < n; ++i) {
+        put(payload, path_nodes[i]);
+    }
+    std::lock_guard<std::mutex> lk(L->mu);
+    if (L->dead) {
+        return false;
+    }
+    if (L->deferred.size() >= 64 && !flush_deferred_locked(L, L->reply_timeout_ms)) {
+        return false;
+    }
+    const int32_t ok = ctx->commit_spec_tree(seq, n > 0 ? path_nodes : nullptr, n, pos_start) ? 1 : 0;
+    L->gather_valid = false;
+    L->deferred.push_back({ TP_CMD_COMMIT_SPEC_TREE, ok, std::move(payload) });
+    return ok == 1;
 }
 
 int32_t tp_hub_train(llama_context * ctx, const tp_train_job & job, const tp_train_hooks * hooks, tp_train_result * out) {
@@ -1078,6 +1185,97 @@ bool tp_worker_loop(tp_comm & comm, llama_context * ctx, const tp_worker_hooks *
                 memcpy(a, payload.data(), sizeof(a));
                 result = seq_rm_attn_local(llama_get_memory(ctx), a[0], a[1], a[2]) ? 1 : 0;
             } break;
+            case TP_CMD_SET_SPEC_TREE: {
+                if (payload.size() < 4) {
+                    return fatal("malformed SET_SPEC_TREE");
+                }
+                int32_t n = 0;
+                memcpy(&n, payload.data(), 4);
+                if (n < 0 || n > 32 || payload.size() != 4 + (size_t) n * 4) {
+                    return fatal("malformed SET_SPEC_TREE");
+                }
+                std::vector<int32_t> parents((size_t) n);
+                if (n > 0) {
+                    memcpy(parents.data(), payload.data() + 4, (size_t) n * 4);
+                }
+                ctx->set_spec_tree(n > 0 ? parents.data() : nullptr, n);
+                result = 0;
+            } break;
+            case TP_CMD_COMMIT_SPEC_TREE: {
+                if (payload.size() < 12) {
+                    return fatal("malformed COMMIT_SPEC_TREE");
+                }
+                int32_t hdr[3];
+                memcpy(hdr, payload.data(), sizeof(hdr));
+                const int32_t seq = hdr[0], pos_start = hdr[1], n = hdr[2];
+                if (n < 0 || n > 32 || payload.size() != 12 + (size_t) n * 4) {
+                    return fatal("malformed COMMIT_SPEC_TREE");
+                }
+                std::vector<int32_t> path((size_t) n);
+                if (n > 0) {
+                    memcpy(path.data(), payload.data() + 12, (size_t) n * 4);
+                }
+                result = ctx->commit_spec_tree(seq, n > 0 ? path.data() : nullptr, n, pos_start) ? 1 : 0;
+            } break;
+            case TP_CMD_DECODE_BATCH: {
+                reader rd{ payload.data(), payload.size() };
+                uint32_t n_ops = 0;
+                if (!rd.get(n_ops) || n_ops > 64) {
+                    return fatal("malformed DECODE_BATCH");
+                }
+                for (uint32_t i = 0; i < n_ops; ++i) {
+                    uint32_t sub_op = 0, sub_len = 0;
+                    int32_t  sub_exp = 0;
+                    if (!rd.get(sub_op) || !rd.get(sub_exp) || !rd.get(sub_len) || sub_len > payload.size() - rd.off) {
+                        return fatal("malformed DECODE_BATCH sub-op");
+                    }
+                    const uint8_t * sp = payload.data() + rd.off;
+                    rd.off += sub_len;
+                    int32_t sub_res = 0;
+                    if (sub_op == TP_CMD_SET_SPEC_TREE) {
+                        if (sub_len < 4) return fatal("malformed DECODE_BATCH SET_SPEC_TREE");
+                        int32_t n = 0;
+                        memcpy(&n, sp, 4);
+                        if (n < 0 || n > 32 || sub_len != 4 + (size_t) n * 4) return fatal("malformed DECODE_BATCH SET_SPEC_TREE");
+                        std::vector<int32_t> parents((size_t) n);
+                        if (n > 0) memcpy(parents.data(), sp + 4, (size_t) n * 4);
+                        ctx->set_spec_tree(n > 0 ? parents.data() : nullptr, n);
+                        sub_res = 0;
+                    } else if (sub_op == TP_CMD_COMMIT_SPEC_TREE) {
+                        if (sub_len < 12) return fatal("malformed DECODE_BATCH COMMIT_SPEC_TREE");
+                        int32_t hdr[3];
+                        memcpy(hdr, sp, sizeof(hdr));
+                        const int32_t s = hdr[0], ps = hdr[1], n = hdr[2];
+                        if (n < 0 || n > 32 || sub_len != 12 + (size_t) n * 4) return fatal("malformed DECODE_BATCH COMMIT_SPEC_TREE");
+                        std::vector<int32_t> path((size_t) n);
+                        if (n > 0) memcpy(path.data(), sp + 12, (size_t) n * 4);
+                        sub_res = ctx->commit_spec_tree(s, n > 0 ? path.data() : nullptr, n, ps) ? 1 : 0;
+                    } else if (sub_op == TP_CMD_MEM_SEQ_RM) {
+                        if (sub_len != 12) return fatal("malformed DECODE_BATCH MEM_SEQ_RM");
+                        int32_t a[3];
+                        memcpy(a, sp, sizeof(a));
+                        sub_res = llama_get_memory(ctx)->seq_rm(a[0], a[1], a[2]) ? 1 : 0;
+                    } else {
+                        return fatal("unknown DECODE_BATCH sub-op " + std::to_string(sub_op));
+                    }
+                    if (sub_res != sub_exp) {
+                        return fatal(std::string("DECODE_BATCH sub-op ") + tp_cmd_name(sub_op) +
+                                     " diverged from rank 0: expected " + std::to_string(sub_exp) +
+                                     ", got " + std::to_string(sub_res));
+                    }
+                }
+                if (rd.off >= payload.size()) {
+                    return fatal("malformed DECODE_BATCH: missing decode payload");
+                }
+                const size_t dec_len = payload.size() - rd.off;
+                const uint8_t * dp = payload.data() + rd.off;
+                tp_batch_owned owned;
+                std::string    perr;
+                if (!owned.parse(dp, dec_len, &perr)) {
+                    return fatal("malformed DECODE_BATCH batch: " + perr);
+                }
+                result = llama_decode_local(ctx, owned.b);
+            } break;
             case TP_CMD_STATE_GATHER: {
                 if (payload.size() != 8) {
                     return fatal("malformed STATE_GATHER");
@@ -1159,14 +1357,62 @@ bool tp_read_gguf_meta_blob(const std::string & path, std::vector<uint8_t> & out
     }
     const size_t off = gguf_get_data_offset(g);
     int64_t      split_count = 0;
+    int64_t      split_no    = 0;
     const int    k = gguf_find_key(g, "split.count");
     if (k >= 0) {
         split_count = (int64_t) gguf_get_val_u16(g, k);
     }
-    gguf_free(g);
-    if (split_count > 1) {
-        return bad("'" + path + "' is a split GGUF; tensor parallelism needs a single-file GGUF");
+    const int    kn = gguf_find_key(g, "split.no");
+    if (kn >= 0) {
+        split_no = (int64_t) gguf_get_val_u16(g, kn);
     }
+    if (split_count > 1) {
+        std::vector<char> prefix(path.size() + 1, 0);
+        if (!llama_split_prefix(prefix.data(), prefix.size(), path.c_str(), (int32_t) split_no, (int32_t) split_count)) {
+            gguf_free(g);
+            return bad("cannot derive split prefix for '" + path + "'");
+        }
+        gguf_context * merged = gguf_init_empty();
+        gguf_set_kv(merged, g);
+        gguf_remove_key(merged, "split.no");
+        gguf_remove_key(merged, "split.count");
+        gguf_remove_key(merged, "split.tensors.count");
+        gguf_free(g);
+        std::vector<ggml_context *> split_ctxs;
+        split_ctxs.reserve((size_t) split_count);
+        auto cleanup_splits = [&]() {
+            gguf_free(merged);
+            for (ggml_context * c : split_ctxs) {
+                ggml_free(c);
+            }
+        };
+        for (int64_t idx = 0; idx < split_count; ++idx) {
+            std::vector<char> spath(path.size() + 64, 0);
+            if (!llama_split_path(spath.data(), spath.size(), prefix.data(), (int32_t) idx, (int32_t) split_count)) {
+                cleanup_splits();
+                return bad("cannot build split path for split " + std::to_string(idx));
+            }
+            ggml_context *   gctx = nullptr;
+            gguf_init_params sip  = { /*no_alloc*/ true, /*ctx*/ &gctx };
+            gguf_context *   gs   = gguf_init_from_file(spath.data(), sip);
+            if (!gs || !gctx) {
+                if (gs)   gguf_free(gs);
+                if (gctx) ggml_free(gctx);
+                cleanup_splits();
+                return bad("cannot read split GGUF header '" + std::string(spath.data()) + "'");
+            }
+            for (ggml_tensor * t = ggml_get_first_tensor(gctx); t != nullptr; t = ggml_get_next_tensor(gctx, t)) {
+                gguf_add_tensor(merged, t);
+            }
+            gguf_free(gs);
+            split_ctxs.push_back(gctx);
+        }
+        out.resize(gguf_get_meta_size(merged));
+        gguf_get_meta_data(merged, out.data());
+        cleanup_splits();
+        return true;
+    }
+    gguf_free(g);
     FILE * f = fopen(path.c_str(), "rb");
     if (!f) {
         return bad("cannot open '" + path + "': " + strerror(errno));

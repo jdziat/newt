@@ -1366,6 +1366,22 @@ extern "C" {
     // Clear accumulated expert usage counts
     LLAMA_API void llama_clear_expert_usage(struct llama_context * ctx);
 
+    // Arm or clear single-sequence speculative tree verification for the next decode batch
+    // parents[u] in [-1, u-1], parents[0] == -1, n_nodes <= 32; pass n_nodes == 0 to clear
+    LLAMA_API void llama_set_spec_tree(
+            struct llama_context * ctx,
+            const int32_t        * parents,
+            int32_t                n_nodes);
+
+    // Commit only the accepted path of nodes (path_nodes[0..n_path-1], starting at root 0)
+    // from the last tree verification batch for seq_id starting at pos_start
+    LLAMA_API bool llama_commit_spec_tree(
+            struct llama_context * ctx,
+            llama_seq_id           seq_id,
+            const int32_t        * path_nodes,
+            int32_t                n_path,
+            llama_pos              pos_start);
+
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 

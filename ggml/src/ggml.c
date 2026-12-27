@@ -1235,9 +1235,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+    "MOE_SPEC_MASK",
 };
 
-static_assert(GGML_OP_COUNT == 147, "GGML_OP_COUNT != 147");
+static_assert(GGML_OP_COUNT == 148, "GGML_OP_COUNT != 148");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1401,9 +1402,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+    "moe_spec_mask(p,B,P,K)",
 };
 
-static_assert(GGML_OP_COUNT == 147, "GGML_OP_COUNT != 147");
+static_assert(GGML_OP_COUNT == 148, "GGML_OP_COUNT != 148");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7070,6 +7072,29 @@ struct ggml_tensor * ggml_top_k_mask_inplace(
     return result;
 }
 
+// ggml_moe_spec_mask
+
+struct ggml_tensor * ggml_moe_spec_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int32_t               budget,
+        int32_t               n_protected,
+        int32_t               k_used) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->ne[2] == 1 && a->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    ggml_set_op_params_i32(result, 0, budget);
+    ggml_set_op_params_i32(result, 1, n_protected);
+    ggml_set_op_params_i32(result, 2, k_used);
+
+    result->op     = GGML_OP_MOE_SPEC_MASK;
+    result->src[0] = a;
+
+    return result;
+}
+
 // ggml_arange
 
 struct ggml_tensor * ggml_arange(
@@ -8850,6 +8875,76 @@ struct ggml_tensor * ggml_gated_delta_net_ext(
         struct ggml_tensor  * n_rep,
         bool                  keep) {
     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, 1, keep);
+}
+
+void ggml_set_tree_parents_dilated(
+        struct ggml_tensor * tensor,
+        const int32_t      * parents,
+        int32_t              n_nodes,
+        int32_t              dilation) {
+    GGML_ASSERT(tensor != NULL && tensor->op == GGML_OP_SSM_CONV);
+    GGML_ASSERT(n_nodes >= 0 && n_nodes <= 32);
+    GGML_ASSERT(dilation >= 1 && dilation <= 16);
+    const int32_t meta = (n_nodes & 0xff) | ((dilation & 0xff) << 8);
+    ggml_set_op_params_i32(tensor, 0, meta);
+    int8_t * dst = ((int8_t *) tensor->op_params) + 4;
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        GGML_ASSERT(parents != NULL && parents[i] >= -1 && parents[i] < i);
+        dst[i] = (int8_t) parents[i];
+    }
+    for (int32_t i = n_nodes; i < 32; ++i) {
+        dst[i] = 0;
+    }
+    if (n_nodes > 0 && tensor->ne[1] != n_nodes) {
+        GGML_ASSERT(tensor->ne[1] >= n_nodes);
+        tensor->ne[1] = n_nodes;
+        tensor->nb[2] = tensor->nb[1] * (size_t) tensor->ne[1];
+        tensor->nb[3] = tensor->nb[2] * (size_t) tensor->ne[2];
+    }
+}
+
+void ggml_set_tree_parents(
+        struct ggml_tensor * tensor,
+        const int32_t      * parents,
+        int32_t              n_nodes) {
+    GGML_ASSERT(tensor != NULL);
+    GGML_ASSERT(n_nodes >= 0 && n_nodes <= 32);
+    if (tensor->op == GGML_OP_SSM_CONV) {
+        ggml_set_tree_parents_dilated(tensor, parents, n_nodes, 1);
+    } else if (tensor->op == GGML_OP_GATED_DELTA_NET) {
+        int32_t meta = ggml_get_op_params_i32(tensor, 3);
+        meta = (meta & ~0xff) | (n_nodes & 0xff);
+        ggml_set_op_params_i32(tensor, 3, meta);
+        int8_t * dst = ((int8_t *) tensor->op_params) + 16;
+        for (int32_t i = 0; i < n_nodes; ++i) {
+            GGML_ASSERT(parents != NULL && parents[i] >= -1 && parents[i] < i);
+            dst[i] = (int8_t) parents[i];
+        }
+        for (int32_t i = n_nodes; i < 32; ++i) {
+            dst[i] = 0;
+        }
+    } else {
+        GGML_ABORT("ggml_set_tree_parents: unsupported op %d", tensor->op);
+    }
+}
+
+void ggml_set_gdn_rep_indices(
+        struct ggml_tensor * tensor,
+        const int32_t      * indices,
+        int32_t              n_indices) {
+    GGML_ASSERT(tensor != NULL && tensor->op == GGML_OP_GATED_DELTA_NET);
+    GGML_ASSERT(n_indices >= 0 && n_indices <= 16);
+    int32_t meta = ggml_get_op_params_i32(tensor, 3);
+    meta = (meta & ~0xff00) | ((n_indices & 0xff) << 8);
+    ggml_set_op_params_i32(tensor, 3, meta);
+    uint8_t * dst = ((uint8_t *) tensor->op_params) + 48;
+    for (int32_t i = 0; i < n_indices; ++i) {
+        GGML_ASSERT(indices != NULL && indices[i] >= 0 && indices[i] < 256);
+        dst[i] = (uint8_t) indices[i];
+    }
+    for (int32_t i = n_indices; i < 16; ++i) {
+        dst[i] = 0;
+    }
 }
 
 struct ggml_tensor * ggml_gated_delta_net(

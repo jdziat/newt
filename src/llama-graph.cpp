@@ -634,20 +634,58 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     const int64_t n_seqs = ubatch->n_seqs;
 
     int32_t * reps = (int32_t *) rep_n->data;
-    int32_t * cols = (int32_t *) rep_cols->data;
-
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_n->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(rep_cols->buffer));
+
+    auto fill_cols = [&](ggml_tensor * cols_t) {
+        if (!cols_t) {
+            return;
+        }
+        GGML_ASSERT(ggml_backend_buffer_is_host(cols_t->buffer));
+        const int64_t nc = cols_t->ne[0];
+        int32_t * cols = (int32_t *) cols_t->data;
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            const auto & tree_rep = mctx->get_rs_tree_rep(s);
+            const int64_t n_rep = mctx->get_rs_rep(s);
+            GGML_ASSERT(n_rep <= n_pend);
+            if (!tree_rep.empty()) {
+                GGML_ASSERT((int64_t) tree_rep.size() == n_rep);
+                const int64_t total = nc + n_rep;
+                for (int64_t c = 0; c < nc; ++c) {
+                    const int64_t idx = total - nc + c;
+                    cols[s*nc + c] = (idx < nc) ? (int32_t) idx : (int32_t) (nc + tree_rep[idx - nc]);
+                }
+            } else {
+                for (int64_t c = 0; c < nc; ++c) {
+                    cols[s*nc + c] = n_rep + c;
+                }
+            }
+        }
+    };
 
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
-
         reps[s] = n_rep*n_rep_stride;
+    }
 
-        // the conv history is [window | pending]: the window after the kept tokens
-        for (int64_t c = 0; c < n_conv; ++c) {
-            cols[s*n_conv + c] = n_rep + c;
+    fill_cols(rep_cols_r);
+    if (rep_cols_p && rep_cols_p != rep_cols_r) {
+        fill_cols(rep_cols_p);
+    }
+
+    if (n_seqs == 1) {
+        const auto & tree_rep = mctx->get_rs_tree_rep(0);
+        const int32_t n_tree_cur = mctx->get_spec_tree_n();
+        for (ggml_tensor * gdn : tree_gdn_nodes) {
+            ggml_set_gdn_rep_indices(gdn, tree_rep.empty() ? nullptr : tree_rep.data(), (int32_t) tree_rep.size());
+            if (spec_tree_n > 0 && n_tree_cur == spec_tree_n) {
+                ggml_set_tree_parents(gdn, mctx->get_spec_tree_parents(), spec_tree_n);
+            }
+        }
+        if (spec_tree_n > 0 && n_tree_cur == spec_tree_n) {
+            for (const auto & tc : tree_conv_nodes) {
+                ggml_set_tree_parents_dilated(tc.first, mctx->get_spec_tree_parents(), spec_tree_n, tc.second);
+            }
         }
     }
 }
@@ -670,6 +708,12 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     const bool cur_direct_head = (mctx->get_n_rs() == 1 && params.ubatch.n_seqs == 1 && params.ubatch.n_tokens == 1 &&
                                   mctx->get_rs_z() < 0 && mctx->get_rs_in_place());
     res &= direct_head == cur_direct_head;
+
+    const int32_t cur_spec_tree_n = (params.ubatch.n_seqs == 1 && mctx->get_spec_tree_n() > 0 &&
+                                     mctx->get_spec_tree_n() == (int32_t) params.ubatch.n_seq_tokens)
+                                        ? mctx->get_spec_tree_n()
+                                        : 0;
+    res &= (spec_tree_n == cur_spec_tree_n);
 
     return res;
 }
@@ -1441,6 +1485,12 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
                                   mrecr->get_rs_z() < 0 && mrecr->get_rs_in_place());
     res &= inp_rs->direct_head == cur_direct_head;
 
+    const int32_t cur_spec_tree_n = (params.ubatch.n_seqs == 1 && mrecr->get_spec_tree_n() > 0 &&
+                                     mrecr->get_spec_tree_n() == (int32_t) params.ubatch.n_seq_tokens)
+                                        ? mrecr->get_spec_tree_n()
+                                        : 0;
+    res &= (inp_rs->spec_tree_n == cur_spec_tree_n);
+
     return res;
 }
 
@@ -1493,6 +1543,12 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     const bool cur_direct_head = (mrecr->get_n_rs() == 1 && params.ubatch.n_seqs == 1 && params.ubatch.n_tokens == 1 &&
                                   mrecr->get_rs_z() < 0 && mrecr->get_rs_in_place());
     res &= inp_rs->direct_head == cur_direct_head;
+
+    const int32_t cur_spec_tree_n = (params.ubatch.n_seqs == 1 && mrecr->get_spec_tree_n() > 0 &&
+                                     mrecr->get_spec_tree_n() == (int32_t) params.ubatch.n_seq_tokens)
+                                        ? mrecr->get_spec_tree_n()
+                                        : 0;
+    res &= (inp_rs->spec_tree_n == cur_spec_tree_n);
 
     return res;
 }
@@ -1567,6 +1623,13 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+
+    const auto * mrecr = mctx->get_recr();
+    const int32_t cur_spec_tree_n = (params.ubatch.n_seqs == 1 && mrecr->get_spec_tree_n() > 0 &&
+                                     mrecr->get_spec_tree_n() == (int32_t) params.ubatch.n_seq_tokens)
+                                        ? mrecr->get_spec_tree_n()
+                                        : 0;
+    res &= (inp_rs->spec_tree_n == cur_spec_tree_n);
 
     return res;
 }
@@ -1660,6 +1723,12 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     const bool cur_direct_head = (mrecr->get_n_rs() == 1 && params.ubatch.n_seqs == 1 && params.ubatch.n_tokens == 1 &&
                                   mrecr->get_rs_z() < 0 && mrecr->get_rs_in_place());
     res &= inp_rs->direct_head == cur_direct_head;
+
+    const int32_t cur_spec_tree_n = (params.ubatch.n_seqs == 1 && mrecr->get_spec_tree_n() > 0 &&
+                                     mrecr->get_spec_tree_n() == (int32_t) params.ubatch.n_seq_tokens)
+                                        ? mrecr->get_spec_tree_n()
+                                        : 0;
+    res &= (inp_rs->spec_tree_n == cur_spec_tree_n);
 
     return res;
 }
@@ -3367,6 +3436,29 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         selection_probs = ggml_set_rows(ctx0, ggml_fill(ctx0, selection_groups, -INFINITY), selection_probs, expert_groups); // [n_exp_per_group, n_expert_groups, n_tokens]
         selection_probs = ggml_reshape_2d(ctx0, selection_probs, n_expert, n_tokens); // [n_expert, n_tokens]
         cb(selection_probs, "ffn_moe_probs_masked", il);
+    }
+
+    // MoE-Spec (arXiv:2602.16052) + Root-Protected expert budgeting:
+    // Opt-in via LLAMA_MOE_SPEC_BUDGET; for small batches (2 <= n_tokens <= max_m), cap the
+    // layer-wide active expert union to at most `budget` experts while protecting the top-k
+    // experts of the first `n_protected` tokens.
+    if (selected_experts_in == nullptr && !cparams.training && n_tokens >= 2 && n_expert > n_expert_used) {
+        static const int32_t moe_spec_budget = []() {
+            const char * v = std::getenv("LLAMA_MOE_SPEC_BUDGET");
+            return v ? std::atoi(v) : 0;
+        }();
+        static const int32_t moe_spec_protect = []() {
+            const char * v = std::getenv("LLAMA_MOE_SPEC_PROTECT");
+            return v ? std::atoi(v) : 2;
+        }();
+        static const int32_t moe_spec_max_m = []() {
+            const char * v = std::getenv("LLAMA_MOE_SPEC_MAX_M");
+            return v ? std::atoi(v) : 32;
+        }();
+        if (moe_spec_budget > 0 && moe_spec_budget < n_expert && n_tokens <= moe_spec_max_m) {
+            selection_probs = ggml_moe_spec_mask(ctx0, selection_probs, moe_spec_budget, moe_spec_protect, (int32_t) n_expert_used);
+            cb(selection_probs, "ffn_moe_spec_masked", il);
+        }
     }
 
     // select experts
@@ -5423,21 +5515,32 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->n_pend = cparams.n_rs_seq + 1;
         inp->n_rep_stride = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
 
-        inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
-        ggml_set_input(inp->rep_cols);
-        ggml_set_name(inp->rep_cols, "rs_rep_cols");
+        inp->rep_cols_r = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_conv_r, n_seqs);
+        ggml_set_input(inp->rep_cols_r);
+        ggml_set_name(inp->rep_cols_r, "rs_rep_cols_r");
 
-        const auto win = [&](int64_t n) {
-            return n == inp->n_conv ? inp->rep_cols : ggml_view_2d(ctx0, inp->rep_cols, n, n_seqs, inp->rep_cols->nb[1], 0);
-        };
-
-        inp->rep_cols_r = win(n_conv_r);
-        inp->rep_cols_p = n_conv_p > 0 ? win(n_conv_p) : nullptr;
+        if (n_conv_p > 0) {
+            if (n_conv_p == n_conv_r) {
+                inp->rep_cols_p = inp->rep_cols_r;
+            } else {
+                inp->rep_cols_p = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_conv_p, n_seqs);
+                ggml_set_input(inp->rep_cols_p);
+                ggml_set_name(inp->rep_cols_p, "rs_rep_cols_p");
+            }
+        } else {
+            inp->rep_cols_p = nullptr;
+        }
+        inp->rep_cols = inp->rep_cols_p ? inp->rep_cols_p : inp->rep_cols_r;
 
         inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
         ggml_set_input(inp->rep_n);
         ggml_set_name(inp->rep_n, "rs_rep_n");
     }
+
+    inp->spec_tree_n = (n_seqs == 1 && mctx_cur->get_spec_tree_n() > 0 &&
+                        mctx_cur->get_spec_tree_n() == (int32_t) ubatch.n_seq_tokens)
+                           ? mctx_cur->get_spec_tree_n()
+                           : 0;
 
     return inp;
 }
