@@ -1480,7 +1480,7 @@ struct tp_comm::impl {
     // the leaf links exist either way). Measured on the real links (f32): the mesh wins up to 16 rows (65536 floats: 327 -> ~265 us) and loses above
     // about 20 rows (128 rows: 1.76 ms hub, 2.05 ms mesh) because one thread then copies both links' bytes. 0 = no limit.
     size_t mesh_max_el = [] { const char * v = getenv("LLAMA_TP_MESH_MAX_EL"); return v ? (size_t) std::max(0, atoi(v)) : (size_t) 65536; }();
-    bool   use_mesh(size_t n_el) const { return mesh_on && n > 1 && (rdma.active || mesh_max_el == 0 || n_el <= mesh_max_el); }
+    bool   use_mesh(size_t n_el) const { return mesh_on && n > 1 && ((rdma.active && !wire32 && !wireq8) || mesh_max_el == 0 || n_el <= mesh_max_el); }
     // chunk (elements) summed per step; a whole number of q8 blocks so a chunk never starts inside a block
     size_t mesh_el = [] {
         const char * v = getenv("LLAMA_TP_MESH_EL");

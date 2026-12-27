@@ -523,7 +523,7 @@ static tp_shard nemochonk_plan(const std::string & name, const std::string & bas
 }
 
 static tp_shard inkling2_plan(const std::string & name, const std::string & base, const tp_tensor_shape & full, int rank,
-                              const std::vector<double> & shares, ggml_type type) {
+                              const std::vector<double> & shares, ggml_type type, const tp_q4x_geom & g) {
     const int n = (int) shares.size();
     tp_shard  s;
     if (base == "token_embd.weight") {
@@ -548,7 +548,7 @@ static tp_shard inkling2_plan(const std::string & name, const std::string & base
                              has_prefix("ffn_gate_exps.weight") ||
                              has_prefix("ffn_up_exps.weight") ||
                              has_prefix("ffn_down_exps.weight");
-    if (is_exp_base) {
+    if (is_exp_base && g.moe_ep_tp) {
         auto ends_with = [&](const char * sfx) {
             const size_t sl = std::strlen(sfx);
             return base.size() >= sl && base.compare(base.size() - sl, sl, sfx) == 0;
@@ -594,7 +594,7 @@ static tp_shard inkling2_plan(const std::string & name, const std::string & base
 static tp_shard q4x_plan(const std::string & name, const std::string & base, const tp_tensor_shape & full, int rank,
                          const std::vector<double> & shares, ggml_type type, const tp_q4x_geom & g) {
     if (g.is_inkling2) {
-        return inkling2_plan(name, base, full, rank, shares, type);
+        return inkling2_plan(name, base, full, rank, shares, type, g);
     }
     if (g.ssm_householder_count > 0) {
         return nemochonk_plan(name, base, full, rank, shares, type, g);

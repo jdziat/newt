@@ -1046,7 +1046,7 @@ ggml_tensor * llama_dflash_build_lowrank_logits(
     }
 
     ggml_tensor * top_ids   = ggml_top_k(ctx0, approx, top_k); // [top_k, n_tokens] I32
-    ggml_tensor * flat_ids  = ggml_reshape_1d(ctx0, top_ids, (int64_t) top_k * n_tokens);
+    ggml_tensor * flat_ids  = ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_ids), (int64_t) top_k * n_tokens);
     ggml_tensor * w_cand    = ggml_get_rows(ctx0, full_lm_head, flat_ids); // [n_embd, top_k * n_tokens]
     w_cand = ggml_reshape_3d(ctx0, w_cand, hidden->ne[0], top_k, n_tokens);
 

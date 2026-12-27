@@ -525,9 +525,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     res->t_embd = cur;
 
     tp_graph_state * tp_st = (model.tp_state && model.tp_state->active()) ? model.tp_state.get() : nullptr;
-    const char * rep_out_env = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
-    const bool   rep_out     = rep_out_env && rep_out_env[0] == '1';
-    if (tp_st && tp_st->rank != 0 && !cparams.training && (rep_out || !model.output || model.output->ne[1] == (int64_t) hparams.n_vocab_padded)) {
+    if (tp_st && tp_st->rank != 0 && !cparams.training && (!model.output || model.output->ne[1] == (int64_t) hparams.n_vocab_padded)) {
         res->t_logits = nullptr;
         return;
     }

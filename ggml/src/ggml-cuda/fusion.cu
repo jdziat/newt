@@ -1508,7 +1508,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     if (cat->src[0] != win || ggml_get_op_params_i32(cat, 0) != 1 || tail->src[0] != cat || tail->view_src != cat ||
         nd[5]->src[0] != tail || nd[5]->src[1] != store || nd[6]->src[0] != cat || nd[7]->src[0] != nd[6] ||
         conv->src[0] != nd[7] || silu->src[0] != conv || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
-        (ggml_get_op_params_i32(conv, 0) & 0xff) > 0) {
+        (ggml_get_op_params_i32(conv, 0) & 0xffff) > 0) {
         return 0;
     }
 
