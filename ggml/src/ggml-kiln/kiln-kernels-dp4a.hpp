@@ -2399,6 +2399,220 @@ static inline void append_get_rows_q6_K(std::string & s) {
 }
 
 // =============================================================================
+// 4c2. get_rows_q2_K: dequantize Q2_K rows -> F32 (uses ka_get_rows_t)
+// =============================================================================
+static inline void append_get_rows_q2_K(std::string & s) {
+    s += R"ASM(
+.kernel get_rows_q2_K
+  .workgroup_id x y z
+  .vgprs 20
+  .sgprs 32
+  .lds 0
+  .kernarg_size 56
+  .max_workgroup_size 256
+  .arg by_value 0 56
+
+  s_load_b128 s[8:11],  s[0:1], 0x0
+  s_load_b128 s[12:15], s[0:1], 0x10
+  s_load_b128 s[16:19], s[0:1], 0x20
+  s_load_b64  s[20:21], s[0:1], 0x30
+  s_waitcnt lgkmcnt(0)
+
+  s_mul_i32    s24, s3, s16
+  s_mul_i32    s25, s4, s20
+  s_add_u32    s24, s24, s25
+  s_load_b32   s26, s[10:11], s24
+  s_waitcnt lgkmcnt(0)
+
+  s_mul_i32    s24, s4, s19
+  s_mul_hi_u32 s25, s4, s19
+  s_add_u32    s8,  s8,  s24
+  s_addc_u32   s9,  s9,  s25
+  s_mul_i32    s24, s26, s15
+  s_mul_hi_u32 s25, s26, s15
+  s_add_u32    s8,  s8,  s24
+  s_addc_u32   s9,  s9,  s25
+  s_mul_i32    s24, s2,  84
+  s_mul_hi_u32 s25, s2,  84
+  s_add_u32    s8,  s8,  s24
+  s_addc_u32   s9,  s9,  s25
+
+  s_mul_i32    s24, s4,  s21
+  s_mul_hi_u32 s25, s4,  s21
+  s_add_u32    s12, s12, s24
+  s_addc_u32   s13, s13, s25
+  s_mul_i32    s24, s3,  s17
+  s_mul_hi_u32 s25, s3,  s17
+  s_add_u32    s12, s12, s24
+  s_addc_u32   s13, s13, s25
+  s_lshl_b32   s24, s2,  10
+  s_lshr_b32   s25, s2,  22
+  s_add_u32    s12, s12, s24
+  s_addc_u32   s13, s13, s25
+
+  s_lshl_b32       s24, s2, 8
+  v_add_nc_u32_e32 v1,  s24, v0
+  v_cmp_gt_u32_e32 vcc_lo, s14, v1
+  s_and_saveexec_b32 s27, vcc_lo
+  s_cbranch_execz .Lgrq2k_exit
+
+  ; is = v0 >> 4, qs_off = 16 + (v0>>7)*32 + (v0&31), dm_off = 80
+  v_lshrrev_b32_e32 v4, 4,  v0
+  v_lshrrev_b32_e32 v5, 7,  v0
+  v_lshlrev_b32_e32 v5, 5,  v5
+  v_and_b32_e32     v6, 31, v0
+  v_add_nc_u32_e32  v5, v5, v6
+  v_add_nc_u32_e32  v5, 16, v5
+  v_mov_b32_e32     v7, 80
+
+  global_load_u8    v10, v4, s[8:9]
+  global_load_u8    v11, v5, s[8:9]
+  global_load_b32   v12, v7, s[8:9]
+  s_waitcnt vmcnt(0)
+
+  v_bfe_u32         v8,  v0, 5, 2
+  v_lshlrev_b32_e32 v8,  1,  v8
+  v_lshrrev_b32_e32 v11, v8, v11
+  v_and_b32_e32     v11, 3,  v11
+  v_cvt_f32_u32_e32 v11, v11
+
+  v_and_b32_e32     v13, 0xffff, v12
+  v_lshrrev_b32_e32 v14, 16,     v12
+  v_cvt_f32_f16_e32 v13, v13
+  v_cvt_f32_f16_e32 v14, v14
+  v_and_b32_e32     v15, 15, v10
+  v_lshrrev_b32_e32 v16, 4,  v10
+  v_cvt_f32_u32_e32 v15, v15
+  v_cvt_f32_u32_e32 v16, v16
+  v_mul_f32_e32     v13, v13, v15
+  v_mul_f32_e32     v13, v13, v11
+  v_mul_f32_e32     v14, v14, v16
+  v_sub_f32_e32     v10, v13, v14
+
+  v_lshlrev_b32_e32 v15, 2, v0
+  global_store_b32  v15, v10, s[12:13]
+.Lgrq2k_exit:
+  s_endpgm
+.end_kernel
+)ASM";
+}
+
+// =============================================================================
+// 4c3. get_rows_q3_K: dequantize Q3_K rows -> F32 (uses ka_get_rows_t)
+// =============================================================================
+static inline void append_get_rows_q3_K(std::string & s) {
+    s += R"ASM(
+.kernel get_rows_q3_K
+  .workgroup_id x y z
+  .vgprs 20
+  .sgprs 32
+  .lds 0
+  .kernarg_size 56
+  .max_workgroup_size 256
+  .arg by_value 0 56
+
+  s_load_b128 s[8:11],  s[0:1], 0x0
+  s_load_b128 s[12:15], s[0:1], 0x10
+  s_load_b128 s[16:19], s[0:1], 0x20
+  s_load_b64  s[20:21], s[0:1], 0x30
+  s_waitcnt lgkmcnt(0)
+
+  s_mul_i32    s24, s3, s16
+  s_mul_i32    s25, s4, s20
+  s_add_u32    s24, s24, s25
+  s_load_b32   s26, s[10:11], s24
+  s_waitcnt lgkmcnt(0)
+
+  s_mul_i32    s24, s4, s19
+  s_mul_hi_u32 s25, s4, s19
+  s_add_u32    s8,  s8,  s24
+  s_addc_u32   s9,  s9,  s25
+  s_mul_i32    s24, s26, s15
+  s_mul_hi_u32 s25, s26, s15
+  s_add_u32    s8,  s8,  s24
+  s_addc_u32   s9,  s9,  s25
+  s_mul_i32    s24, s2,  110
+  s_mul_hi_u32 s25, s2,  110
+  s_add_u32    s8,  s8,  s24
+  s_addc_u32   s9,  s9,  s25
+
+  s_mul_i32    s24, s4,  s21
+  s_mul_hi_u32 s25, s4,  s21
+  s_add_u32    s12, s12, s24
+  s_addc_u32   s13, s13, s25
+  s_mul_i32    s24, s3,  s17
+  s_mul_hi_u32 s25, s3,  s17
+  s_add_u32    s12, s12, s24
+  s_addc_u32   s13, s13, s25
+  s_lshl_b32   s24, s2,  10
+  s_lshr_b32   s25, s2,  22
+  s_add_u32    s12, s12, s24
+  s_addc_u32   s13, s13, s25
+
+  s_lshl_b32       s24, s2, 8
+  v_add_nc_u32_e32 v1,  s24, v0
+  v_cmp_gt_u32_e32 vcc_lo, s14, v1
+  s_and_saveexec_b32 s27, vcc_lo
+  s_cbranch_execz .Lgrq3k_exit
+
+  ; hm_off = v0 & 31, qs_off = 32 + (v0>>7)*32 + (v0&31), is = v0 >> 4
+  v_and_b32_e32     v4, 31, v0            ; hm_off
+  v_lshrrev_b32_e32 v5, 7,  v0
+  v_lshlrev_b32_e32 v5, 5,  v5
+  v_add_nc_u32_e32  v5, v5, v4
+  v_add_nc_u32_e32  v5, 32, v5            ; qs_off
+  v_lshrrev_b32_e32 v6, 4,  v0            ; is (0..15)
+  v_and_b32_e32     v7, 7,  v6
+  v_add_nc_u32_e32  v7, 96, v7            ; sc_lo_off
+  v_and_b32_e32     v8, 3,  v6
+  v_add_nc_u32_e32  v8, 104, v8           ; sc_hi_off
+  v_mov_b32_e32     v9, 108               ; d_off
+
+  global_load_u8    v10, v4, s[8:9]       ; hm
+  global_load_u8    v11, v5, s[8:9]       ; qs
+  global_load_u8    v12, v7, s[8:9]       ; sc_lo
+  global_load_u8    v13, v8, s[8:9]       ; sc_hi
+  global_load_u16   v14, v9, s[8:9]       ; d (fp16)
+  s_waitcnt vmcnt(0)
+
+  v_bfe_u32         v15, v0, 5, 2
+  v_lshlrev_b32_e32 v15, 1,  v15          ; q_sh
+  v_lshrrev_b32_e32 v11, v15, v11
+  v_and_b32_e32     v11, 3,   v11         ; ql (0..3)
+  v_lshrrev_b32_e32 v15, 5,   v0          ; m_sh (0..7)
+  v_lshrrev_b32_e32 v10, v15, v10
+  v_and_b32_e32     v10, 1,   v10         ; hm_bit (0..1)
+  v_lshlrev_b32_e32 v10, 2,   v10
+  v_or_b32_e32      v11, v11, v10         ; 0..7
+  v_add_nc_u32_e32  v11, -4,  v11         ; -4..3
+  v_cvt_f32_i32_e32 v11, v11
+
+  v_lshrrev_b32_e32 v15, 3,   v6
+  v_lshlrev_b32_e32 v15, 2,   v15         ; sc_lo_sh (0 or 4)
+  v_lshrrev_b32_e32 v12, v15, v12
+  v_and_b32_e32     v12, 15,  v12
+  v_lshrrev_b32_e32 v15, 2,   v6
+  v_lshlrev_b32_e32 v15, 1,   v15         ; sc_hi_sh (0, 2, 4, 6)
+  v_lshrrev_b32_e32 v13, v15, v13
+  v_and_b32_e32     v13, 3,   v13
+  v_lshlrev_b32_e32 v13, 4,   v13
+  v_or_b32_e32      v12, v12, v13
+  v_add_nc_u32_e32  v12, -32, v12
+  v_cvt_f32_i32_e32 v12, v12
+
+  v_cvt_f32_f16_e32 v14, v14
+  v_mul_f32_e32     v10, v14, v12
+  v_mul_f32_e32     v10, v10, v11
+
+  v_lshlrev_b32_e32 v15, 2, v0
+  global_store_b32  v15, v10, s[12:13]
+.Lgrq3k_exit:
+  s_endpgm
+.end_kernel
+)ASM";
+}
+
+// =============================================================================
 // 4d. top_k_large_f32: exact single-pass GPU top-K (1 <= K <= 32, arbitrary N)
 //     Uses ka_argsort_t (40 B). WG = 128, grid = {nrows, 1, 1}, LDS = 32832 B.
 //     Deterministic descending order with lower-index tie-break.
@@ -16653,6 +16867,8 @@ static inline void append_dp4a_kernels(std::string & s, bool is_gfx12 = false) {
     append_get_rows_q5_K(s);
     append_get_rows_q4_K(s);
     append_get_rows_q6_K(s);
+    append_get_rows_q2_K(s);
+    append_get_rows_q3_K(s);
     append_top_k_large_f32(s);
 
     append_flash_attn_sk8(s, "flash_attn_sk8_d128", 128);
