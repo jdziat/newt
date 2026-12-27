@@ -1136,7 +1136,9 @@ static void reference_exact_bypass_attn_f32(
         const std::vector<float> & h_v_ex,
         const std::vector<int32_t> & h_emap,
         const std::vector<ggml_fp16_t> & h_mask,
-        std::vector<float> & ref_out) {
+        std::vector<float> & ref_out,
+        const std::vector<int32_t> * h_kv_rows = nullptr,
+        const std::vector<float> * h_sinks = nullptr) {
     const int32_t gqa = n_hq / n_hkv;
     const float scale = 1.0f / std::sqrt((float) d);
     const auto * tr_k = ggml_get_type_traits(tk);
@@ -1167,37 +1169,47 @@ static void reference_exact_bypass_attn_f32(
         }
     }
 
+    const int32_t n_it = h_kv_rows ? (int32_t) h_kv_rows->size() : n_kv;
     ref_out.assign((size_t) d * n_hq * n_q, 0.0f);
-    std::vector<float> logits((size_t) n_kv);
+    std::vector<float> logits((size_t) n_it);
     for (int32_t iq = 0; iq < n_q; ++iq) {
         for (int32_t hq = 0; hq < n_hq; ++hq) {
             const int32_t hk = hq / gqa;
             const int32_t mh = duo_per_head ? hq : 0;
             const float * qp = h_q.data() + ((size_t) hq * n_q + iq) * d;
             float m = -INFINITY;
-            for (int32_t t = 0; t < n_kv; ++t) {
-                const float mv = ggml_fp16_to_fp32(h_mask[((size_t) mh * n_q + iq) * n_kv + t]);
-                if (!std::isfinite(mv)) {
+            for (int32_t t = 0; t < n_it; ++t) {
+                const int32_t row = h_kv_rows ? (*h_kv_rows)[(size_t) t] : t;
+                const float mv = ggml_fp16_to_fp32(h_mask[((size_t) mh * n_q + iq) * n_it + t]);
+                if (row < 0 || row >= n_kv || !std::isfinite(mv)) {
                     logits[(size_t) t] = -INFINITY;
                     continue;
                 }
-                const float * kp = k_eff.data() + ((size_t) hk * n_kv + t) * d;
+                const float * kp = k_eff.data() + ((size_t) hk * n_kv + row) * d;
                 double dot = 0.0;
                 for (int32_t j = 0; j < d; ++j) dot += (double) qp[j] * (double) kp[j];
                 const float s = (float) dot * scale + mv;
                 logits[(size_t) t] = s;
                 m = std::max(m, s);
             }
+            if (h_sinks) {
+                m = std::max(m, (*h_sinks)[(size_t) hq]);
+            }
             double sum = 0.0;
-            for (int32_t t = 0; t < n_kv; ++t) {
+            for (int32_t t = 0; t < n_it; ++t) {
                 logits[(size_t) t] = std::isfinite(logits[(size_t) t]) ? std::exp(logits[(size_t) t] - m) : 0.0f;
                 sum += logits[(size_t) t];
             }
+            if (h_sinks) {
+                sum += std::exp((double) (*h_sinks)[(size_t) hq] - (double) m);
+            }
             float * op = ref_out.data() + ((size_t) iq * n_hq + hq) * d;
             const float inv = sum > 0.0 ? (float) (1.0 / sum) : 0.0f;
-            for (int32_t t = 0; t < n_kv; ++t) {
+            for (int32_t t = 0; t < n_it; ++t) {
                 const float p = logits[(size_t) t] * inv;
-                const float * vp = v_eff.data() + ((size_t) hk * n_kv + t) * d;
+                if (p == 0.0f) continue;
+                const int32_t row = h_kv_rows ? (*h_kv_rows)[(size_t) t] : t;
+                const float * vp = v_eff.data() + ((size_t) hk * n_kv + row) * d;
                 for (int32_t j = 0; j < d; ++j) op[j] += p * vp[j];
             }
         }
@@ -1555,13 +1567,23 @@ static int test_ggml_graph_e2e_parity(bool run_bench) {
         }
 
         for (const auto & qc : q4_cases) {
+            const float ref_tol = (qc.tk == GGML_TYPE_OSCAR2) ? 5e-3f : 5e-2f;
             // Dense Split-KV (N_KV=2048, n_splits=8) + sinks + exact bypass
             {
-                std::vector<float> out_cpu;
+                std::vector<float> out_cpu, ref_out;
+                reference_exact_bypass_attn_f32(qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1, exact_cap, true, false,
+                                                h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask_full,
+                                                ref_out, nullptr, &h_sinks);
                 CHECK(run_graph_on_backend(cpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
                                            true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask_full,
                                            out_cpu, nullptr, &h_sinks) == 0,
                       "CPU Split-KV sinks");
+                float cpu_ref_err = 0.0f;
+                for (size_t i = 0; i < out_cpu.size(); ++i) {
+                    CHECK(std::isfinite(out_cpu[i]), "CPU Split-KV sinks output finite");
+                    cpu_ref_err = std::max(cpu_ref_err, std::fabs(out_cpu[i] - ref_out[i]));
+                }
+                CHECK(cpu_ref_err < ref_tol, "CPU Split-KV sinks vs independent scalar reference");
                 for (auto & [be_name, gpu_be] : gpu_backends) {
                     std::vector<float> out_gpu;
                     CHECK(run_graph_on_backend(gpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
@@ -1574,16 +1596,28 @@ static int test_ggml_graph_e2e_parity(bool run_bench) {
                         max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
                     }
                     CHECK(max_err < 5e-3f, "GPU Split-KV sinks vs CPU parity");
-                    std::printf("[PASS] %s graph E2E (%s split8+sinks): max_err=%.2e\n", be_name, qc.name, max_err);
+                    std::printf("[PASS] %s graph E2E (%s split8+sinks): vs_cpu=%.2e vs_ref=%.2e\n", be_name, qc.name, max_err, cpu_ref_err);
+                }
+                if (gpu_backends.empty()) {
+                    std::printf("[PASS] CPU graph E2E (%s split8+sinks): vs_ref=%.2e\n", qc.name, cpu_ref_err);
                 }
             }
             // QSA sparse kv_rows (n_sel=1024 out of 2048, n_splits=4) + exact bypass
             {
-                std::vector<float> out_cpu;
+                std::vector<float> out_cpu, ref_out;
+                reference_exact_bypass_attn_f32(qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1, exact_cap, true, false,
+                                                h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask_sel,
+                                                ref_out, &h_kvr, nullptr);
                 CHECK(run_graph_on_backend(cpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
                                            true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask_sel,
                                            out_cpu, &h_kvr, nullptr) == 0,
                       "CPU QSA kv_rows");
+                float cpu_ref_err = 0.0f;
+                for (size_t i = 0; i < out_cpu.size(); ++i) {
+                    CHECK(std::isfinite(out_cpu[i]), "CPU QSA kv_rows output finite");
+                    cpu_ref_err = std::max(cpu_ref_err, std::fabs(out_cpu[i] - ref_out[i]));
+                }
+                CHECK(cpu_ref_err < ref_tol, "CPU QSA kv_rows vs independent scalar reference");
                 for (auto & [be_name, gpu_be] : gpu_backends) {
                     std::vector<float> out_gpu;
                     CHECK(run_graph_on_backend(gpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
@@ -1596,7 +1630,10 @@ static int test_ggml_graph_e2e_parity(bool run_bench) {
                         max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
                     }
                     CHECK(max_err < 5e-3f, "GPU QSA kv_rows vs CPU parity");
-                    std::printf("[PASS] %s graph E2E (%s QSA kv_rows+split): max_err=%.2e\n", be_name, qc.name, max_err);
+                    std::printf("[PASS] %s graph E2E (%s QSA kv_rows+split): vs_cpu=%.2e vs_ref=%.2e\n", be_name, qc.name, max_err, cpu_ref_err);
+                }
+                if (gpu_backends.empty()) {
+                    std::printf("[PASS] CPU graph E2E (%s QSA kv_rows+split): vs_ref=%.2e\n", qc.name, cpu_ref_err);
                 }
             }
         }
