@@ -278,7 +278,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_set_gdn_rep_indices_strided(result, tree_rep.data(), (int32_t) tree_rep.size(), (int32_t) n_steps);
         }
         const int32_t n_tree = mctx_cur->get_spec_tree_n();
-        if (n_tree > 0 && n_tree == n_seq_tokens && (int64_t) n_tree * n_steps <= GGML_TREE_MAX_NODES) {
+        if (n_tree > 0 && n_tree == n_seq_tokens) {
+            GGML_ASSERT((int64_t) n_tree * n_steps <= GGML_TREE_MAX_NODES);
             if (n_steps == 1) {
                 ggml_set_tree_parents(result, mctx_cur->get_spec_tree_parents(), n_tree);
             } else {

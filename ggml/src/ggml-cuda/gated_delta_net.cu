@@ -818,7 +818,9 @@ static void ggml_cuda_op_gated_delta_net_t(
             const uint8_t * raw_idx = ((const uint8_t *) dst->op_params) + GGML_GDN_REP_PARAMS_OFFSET;
             for (int r = 0; r < n_rep_idx; ++r) {
                 for (int st = 0; st < eff_str; ++st) {
-                    rep.rep_idx[r * eff_str + st] = (uint8_t) ((uint32_t) raw_idx[r] * (uint32_t) eff_str + (uint32_t) st);
+                    const uint32_t idx = (uint32_t) raw_idx[r] * (uint32_t) eff_str + (uint32_t) st;
+                    GGML_ASSERT(idx <= 255u);
+                    rep.rep_idx[r * eff_str + st] = (uint8_t) idx;
                 }
             }
         }

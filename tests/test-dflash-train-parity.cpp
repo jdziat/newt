@@ -1,5 +1,5 @@
 // Regression test for tools/dflash-train/main.cpp <-> src/models/dflash.cpp parity:
-//   1. Batch-size invariance (batch_size=2 matches batch_size=1 bit-for-bit on every slot),
+//   1. Batch-size invariance (batch_size=2 matches individual batch_size=1 runs on every slot),
 //      catching block_embs [n_embd, batch, block] vs [n_embd, block, batch] transpose bugs.
 //   2. Per-head MHA (n_head == n_head_kv) & GQA (n_head_kv < n_head) attention parity against
 //      an independent C++ reference matching src/models/dflash.cpp (DFLARE ctx_mix/ctx_norm +
@@ -420,27 +420,39 @@ static bool verify_config(const char * label, int n_embd, int n_head, int n_head
     auto ref_a = run_dflash_cpp_reference(w, feats_a, toks_a, ctx_len, block_size);
     auto ref_b = run_dflash_cpp_reference(w, feats_b, toks_b, ctx_len, block_size);
 
-    std::vector<float> batch_2((size_t)2 * inp_dim);
-    std::memcpy(batch_2.data(),           feats_a.data(), feats_a.size() * sizeof(float));
-    std::memcpy(batch_2.data() + inp_dim, feats_b.data(), feats_b.size() * sizeof(float));
+    std::vector<float> batch_1_a((size_t)inp_dim), batch_1_b((size_t)inp_dim);
+    std::memcpy(batch_1_a.data(), feats_a.data(), feats_a.size() * sizeof(float));
+    std::memcpy(batch_1_b.data(), feats_b.data(), feats_b.size() * sizeof(float));
     for (int p = 0; p < block_size; ++p) {
-        batch_2[ctx_len * feat_dim + p]           = (float)toks_a[p];
-        batch_2[inp_dim + ctx_len * feat_dim + p] = (float)toks_b[p];
+        batch_1_a[ctx_len * feat_dim + p] = (float)toks_a[p];
+        batch_1_b[ctx_len * feat_dim + p] = (float)toks_b[p];
     }
+
+    auto got_b1_a = run_dflash_train_ggml_graph(w, batch_1_a, ctx_len, block_size, /*batch_size=*/1);
+    auto got_b1_b = run_dflash_train_ggml_graph(w, batch_1_b, ctx_len, block_size, /*batch_size=*/1);
+
+    std::vector<float> batch_2((size_t)2 * inp_dim);
+    std::memcpy(batch_2.data(),           batch_1_a.data(), (size_t)inp_dim * sizeof(float));
+    std::memcpy(batch_2.data() + inp_dim, batch_1_b.data(), (size_t)inp_dim * sizeof(float));
 
     auto got_b2 = run_dflash_train_ggml_graph(w, batch_2, ctx_len, block_size, /*batch_size=*/2);
 
     float max_diff = 0.0f;
+    float max_b1_b2_diff = 0.0f;
     int argmax_mismatches = 0;
     for (int b = 0; b < 2; ++b) {
-        const auto & ref = (b == 0) ? ref_a : ref_b;
+        const auto & ref    = (b == 0) ? ref_a    : ref_b;
+        const auto & got_b1 = (b == 0) ? got_b1_a : got_b1_b;
         for (int p = 0; p < block_size; ++p) {
-            const float * g_row = got_b2.data() + (size_t)(p * 2 + b) * n_vocab;
-            const float * r_row = ref.data()    + (size_t)p * n_vocab;
+            const float * g_row  = got_b2.data() + (size_t)(p * 2 + b) * n_vocab;
+            const float * b1_row = got_b1.data() + (size_t)p * n_vocab;
+            const float * r_row  = ref.data()    + (size_t)p * n_vocab;
             int g_best = 0, r_best = 0;
             for (int v = 0; v < n_vocab; ++v) {
-                const float d = std::fabs(g_row[v] - r_row[v]);
+                const float d    = std::fabs(g_row[v] - r_row[v]);
+                const float d_b1 = std::fabs(g_row[v] - b1_row[v]);
                 if (d > max_diff) max_diff = d;
+                if (d_b1 > max_b1_b2_diff) max_b1_b2_diff = d_b1;
                 if (g_row[v] > g_row[g_best]) g_best = v;
                 if (r_row[v] > r_row[r_best]) r_best = v;
             }
@@ -448,9 +460,9 @@ static bool verify_config(const char * label, int n_embd, int n_head, int n_head
         }
     }
 
-    printf("[%s] batch=2 vs dflash.cpp reference: max_abs_diff=%.3e argmax_mismatches=%d\n",
-           label, max_diff, argmax_mismatches);
-    return (max_diff < 1e-4f && argmax_mismatches == 0);
+    printf("[%s] batch=2 vs batch=1: max_abs_diff=%.3e | vs dflash.cpp ref: max_abs_diff=%.3e argmax_mismatches=%d\n",
+           label, max_b1_b2_diff, max_diff, argmax_mismatches);
+    return (max_b1_b2_diff < 1e-5f && max_diff < 1e-4f && argmax_mismatches == 0);
 }
 
 } // namespace

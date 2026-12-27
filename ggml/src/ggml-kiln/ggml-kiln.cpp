@@ -10396,13 +10396,21 @@ static bool prepare_tree_meta_locked(kiln_device_state * state,
                 if (n_rep_idx > 0 && n_rep_idx <= 16 && n_rep_tot <= kiln_device_state::kGdnMaxRepSteps) {
                     const uint8_t * ridx = reinterpret_cast<const uint8_t *>(n->op_params) + GGML_GDN_REP_PARAMS_OFFSET;
                     uint8_t exp_ridx[kiln_device_state::kGdnMaxRepSteps];
-                    for (int r = 0; r < n_rep_idx; ++r) {
+                    bool ridx_ok = true;
+                    for (int r = 0; r < n_rep_idx && ridx_ok; ++r) {
                         const uint32_t base = static_cast<uint32_t>(ridx[r]) * static_cast<uint32_t>(eff_str);
                         for (int st = 0; st < eff_str; ++st) {
-                            exp_ridx[r * eff_str + st] = static_cast<uint8_t>(base + static_cast<uint32_t>(st));
+                            const uint32_t idx = base + static_cast<uint32_t>(st);
+                            if (idx > 255u) {
+                                ridx_ok = false;
+                                break;
+                            }
+                            exp_ridx[r * eff_str + st] = static_cast<uint8_t>(idx);
                         }
                     }
-                    if (!have_gdn_rep) {
+                    if (!ridx_ok) {
+                        out_can_replay = false;
+                    } else if (!have_gdn_rep) {
                         host_meta.rep_n = static_cast<uint32_t>(n_rep_tot);
                         std::memcpy(host_meta.rep_idx, exp_ridx, static_cast<size_t>(n_rep_tot));
                         gdn_rep_n = n_rep_tot;

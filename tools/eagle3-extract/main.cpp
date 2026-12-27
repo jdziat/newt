@@ -91,7 +91,14 @@ static bool parse_args(int argc, char ** argv, extract_params & params) {
         } else if (arg == "--batch-size" && i + 1 < argc) {
             params.n_batch = std::atoi(argv[++i]);
         } else if (arg == "--target-feature-tap" && i + 1 < argc) {
-            params.target_feature_tap = argv[++i];
+            const char * tap = argv[++i];
+            if (std::strcmp(tap, "layer_input") != 0 &&
+                std::strcmp(tap, "attn_input")  != 0 &&
+                std::strcmp(tap, "hc_gated")    != 0) {
+                fprintf(stderr, "error: unknown --target-feature-tap '%s' (expected layer_input, attn_input, or hc_gated)\n", tap);
+                return false;
+            }
+            params.target_feature_tap = tap;
         } else {
             fprintf(stderr, "error: unknown argument '%s'\n", arg.c_str());
             print_usage(argv[0]);
