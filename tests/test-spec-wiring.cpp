@@ -507,6 +507,15 @@ static void test_lowrank_head_wiring() {
         CHECK(info.n_vocab == n_vocab && info.d_model == d_model && info.rank == rank,
               "loaded SLRH info mismatch: (%d, %d, %d)", info.n_vocab, info.d_model, info.rank);
 
+        size_t u_bytes = 0;
+        size_t v_bytes = 0;
+        const void * u_ptr = llama_lowrank_head_u_data(loaded, &u_bytes);
+        const void * v_ptr = llama_lowrank_head_v_data(loaded, &v_bytes);
+        CHECK(u_ptr != nullptr && u_bytes == (size_t) rank * (size_t) d_model * sizeof(float),
+              "u_data raw pointer/size mismatch (%zu)", u_bytes);
+        CHECK(v_ptr != nullptr && v_bytes == (size_t) n_vocab * (size_t) rank * sizeof(float),
+              "v_data raw pointer/size mismatch (%zu)", v_bytes);
+
         const int32_t n_tok = 4;
         const int32_t top_k = 5;
         std::vector<float> hidden((size_t) n_tok * (size_t) d_model);

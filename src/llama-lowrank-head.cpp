@@ -1556,6 +1556,28 @@ const float * llama_lowrank_head_singular_values(const struct llama_lowrank_head
     return head->singular_values.data();
 }
 
+const void * llama_lowrank_head_u_data(const struct llama_lowrank_head * head, size_t * out_bytes) {
+    const size_t nbytes = (head != nullptr) ? head->u_raw_bytes() : 0;
+    if (out_bytes) {
+        *out_bytes = nbytes;
+    }
+    if (head == nullptr || nbytes == 0) {
+        return nullptr;
+    }
+    return head->u_raw_ptr();
+}
+
+const void * llama_lowrank_head_v_data(const struct llama_lowrank_head * head, size_t * out_bytes) {
+    const size_t nbytes = (head != nullptr) ? head->v_raw_bytes() : 0;
+    if (out_bytes) {
+        *out_bytes = nbytes;
+    }
+    if (head == nullptr || nbytes == 0) {
+        return nullptr;
+    }
+    return head->v_raw_ptr();
+}
+
 bool llama_lowrank_head_forward_f32(
         const struct llama_lowrank_head * head,
         const float                          * hidden,

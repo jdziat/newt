@@ -826,6 +826,20 @@ extern "C" {
     // returns the number of extracted layers from target model
     LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
 
+    // Attach a GPU-resident EAGLE-4 low-rank LM head (U: [d_model, rank], V: [rank_padded, n_vocab])
+    // to a DFlash / DFlash2 / DFlare / DSpark draft model.
+    // u_dtype: 0=F32, 1=F16; v_dtype: 0=F32, 1=F16, 2=Q8_0; top_k: 0=pure low-rank, >0=shortlist rerank.
+    LLAMA_API bool llama_model_attach_lowrank_head(
+            struct llama_model * model,
+            const void         * u_data,
+            int32_t              u_dtype,
+            const void         * v_data,
+            int32_t              v_dtype,
+            int32_t              d_model,
+            int32_t              rank,
+            int32_t              n_vocab,
+            int32_t              top_k);
+
     //
     // Adapters
     //
