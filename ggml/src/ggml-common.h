@@ -353,6 +353,44 @@ typedef struct {
 } block_pq4_1;
 static_assert(sizeof(block_pq4_1) == sizeof(ggml_half) + QK_PQ4_1/2, "wrong pq4_1 block size");
 // sizeof = 2 + 64 = 66 bytes per 128 elements = 4.125 bpw
+
+// Canonical seeds and clipping parameter shared by CPU and GPU KV-compression kernels.
+#define GGML_KV_TQ_ROT_SEED       0x5451325f524f5431ULL
+#define GGML_KV_TQ_JL_SEED        0x5451325f514a4c31ULL
+#define GGML_KV_OSCAR2_CLIP_SIGMA 2.15f
+
+// OSCAR2: Online FWHT-128 rotated clipped INT2 KV cache (2.25 bpw, 7.11x vs FP16).
+// Block: scale(FP16, 2B) + zero(FP16, 2B) + qs[32] (4 x 2-bit LE per byte) = 36 bytes / 128 elems.
+#define QK_OSCAR2 128
+typedef struct {
+    ggml_half scale;
+    ggml_half zero;
+    uint8_t qs[QK_OSCAR2 / 4];
+} block_oscar2;
+static_assert(sizeof(block_oscar2) == 2*sizeof(ggml_half) + QK_OSCAR2/4, "wrong oscar2 block size");
+
+// TQ2_QJL: TurboQuant 2-bit Lloyd-Max + 1-bit QJL residual sketch (3.25 bpw, 4.92x vs FP16).
+// Block: norm_x(FP16, 2B) + norm_r(FP16, 2B) + qs[32] (2-bit) + jl[16] (1-bit) = 52 bytes / 128 elems.
+#define QK_TQ2_QJL 128
+typedef struct {
+    ggml_half norm_x;
+    ggml_half norm_r;
+    uint8_t qs[QK_TQ2_QJL / 4];
+    uint8_t jl[QK_TQ2_QJL / 8];
+} block_tq2_qjl;
+static_assert(sizeof(block_tq2_qjl) == 2*sizeof(ggml_half) + QK_TQ2_QJL/4 + QK_TQ2_QJL/8, "wrong tq2_qjl block size");
+
+// TQ3_QJL: TurboQuant 3-bit Lloyd-Max + 1-bit QJL residual sketch (4.25 bpw, 3.76x vs FP16).
+// Block: norm_x(FP16, 2B) + norm_r(FP16, 2B) + qs[48] (3-bit LE) + jl[16] (1-bit) = 68 bytes / 128 elems.
+#define QK_TQ3_QJL 128
+typedef struct {
+    ggml_half norm_x;
+    ggml_half norm_r;
+    uint8_t qs[(QK_TQ3_QJL * 3) / 8];
+    uint8_t jl[QK_TQ3_QJL / 8];
+} block_tq3_qjl;
+static_assert(sizeof(block_tq3_qjl) == 2*sizeof(ggml_half) + (QK_TQ3_QJL*3)/8 + QK_TQ3_QJL/8, "wrong tq3_qjl block size");
+
 #define QK5_0 32
 typedef struct {
     ggml_half d;           // delta

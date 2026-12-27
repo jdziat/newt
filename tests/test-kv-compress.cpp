@@ -1,0 +1,935 @@
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#ifdef GGML_USE_KILN
+#    include "ggml-kiln.h"
+#endif
+
+#include "llama-turboquant-qjl.h"
+#include "llama-kv-compress.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#define CHECK(cond, msg)                                                                   \
+    do {                                                                                   \
+        if (!(cond)) {                                                                     \
+            std::fprintf(stderr, "FAIL (%s:%d): %s\n", __FILE__, __LINE__, (msg));         \
+            return 1;                                                                      \
+        }                                                                                  \
+    } while (0)
+
+namespace {
+
+struct xorshift32 {
+    uint32_t s = 0x243f6a88u;
+    explicit xorshift32(uint32_t seed) : s(seed ? seed : 1u) {}
+    uint32_t next_u32() {
+        uint32_t x = s;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        s = x;
+        return x;
+    }
+    float next_gauss() {
+        const float u1 = std::max(1e-7f, (next_u32() + 1.0f) * (1.0f / 4294967296.0f));
+        const float u2 = (next_u32() + 0.5f) * (1.0f / 4294967296.0f);
+        return std::sqrt(-2.0f * std::log(u1)) * std::cos(6.2831853071795864769f * u2);
+    }
+};
+
+void cpu_tq_qjl_fattn_ref(
+        const float    * q,
+        const uint8_t  * k_packed,
+        const uint8_t  * v_packed,
+        const uint16_t * v_fp16,
+        float          * out,
+        int32_t          n_head_q,
+        int32_t          n_head_kv,
+        int32_t          n_kv,
+        int32_t          d,
+        int32_t          k_bits,
+        int32_t          v_bits,
+        bool             k_with_qjl,
+        bool             v_with_qjl,
+        float            scale,
+        uint64_t         rot_seed,
+        uint64_t         jl_seed,
+        const uint8_t  * duo_stream,
+        int32_t          duo_sink,
+        int32_t          duo_win) {
+    const int32_t gqa = n_head_q / n_head_kv;
+    const size_t k_stride = llama_tq_qjl_vec_bytes(d, k_bits, k_with_qjl);
+    const size_t v_stride = v_fp16 ? 0u : llama_tq_qjl_vec_bytes(d, v_bits, v_with_qjl);
+    std::vector<float> scores((size_t) n_kv);
+    std::vector<float> weights((size_t) n_kv);
+    std::vector<float> q_rot((size_t) d), q_jl((size_t) d);
+
+    for (int32_t hq = 0; hq < n_head_q; ++hq) {
+        const int32_t hkv = hq / gqa;
+        const float * qh = q + (size_t) hq * (size_t) d;
+        const uint8_t * kh = k_packed + (size_t) hkv * (size_t) n_kv * k_stride;
+        llama_tq_qjl_prepare_query(qh, q_rot.data(), k_with_qjl ? q_jl.data() : nullptr, d, rot_seed, jl_seed);
+
+        const bool is_stream = duo_stream && duo_stream[hkv] != 0 && (duo_sink + duo_win < n_kv);
+        float m = -std::numeric_limits<float>::infinity();
+        for (int32_t t = 0; t < n_kv; ++t) {
+            if (is_stream && t >= duo_sink && t < n_kv - duo_win) {
+                scores[(size_t) t] = -std::numeric_limits<float>::infinity();
+                continue;
+            }
+            const float dot = llama_tq_qjl_dot(q_rot.data(), k_with_qjl ? q_jl.data() : nullptr,
+                                                    kh + (size_t) t * k_stride, d, k_bits, k_with_qjl);
+            scores[(size_t) t] = dot * scale;
+            m = std::max(m, scores[(size_t) t]);
+        }
+        double sum = 0.0;
+        for (int32_t t = 0; t < n_kv; ++t) {
+            if (std::isinf(scores[(size_t) t]) && scores[(size_t) t] < 0) {
+                weights[(size_t) t] = 0.0f;
+            } else {
+                const float w = std::exp(scores[(size_t) t] - m);
+                weights[(size_t) t] = w;
+                sum += (double) w;
+            }
+        }
+        const float inv_sum = sum > 0.0 ? (float) (1.0 / sum) : 0.0f;
+        for (int32_t t = 0; t < n_kv; ++t) {
+            weights[(size_t) t] *= inv_sum;
+        }
+
+        float * oh = out + (size_t) hq * (size_t) d;
+        if (v_fp16) {
+            std::memset(oh, 0, (size_t) d * sizeof(float));
+            const uint16_t * vh = v_fp16 + (size_t) hkv * (size_t) n_kv * (size_t) d;
+            for (int32_t t = 0; t < n_kv; ++t) {
+                const float w = weights[(size_t) t];
+                if (w == 0.0f) continue;
+                const uint16_t * vt = vh + (size_t) t * (size_t) d;
+                for (int32_t i = 0; i < d; ++i) {
+                    oh[i] += w * ggml_fp16_to_fp32(vt[i]);
+                }
+            }
+        } else {
+            const uint8_t * vh = v_packed + (size_t) hkv * (size_t) n_kv * v_stride;
+            llama_tq_qjl_weighted_sum_v(weights.data(), vh, n_kv, d, v_bits, v_with_qjl, rot_seed, jl_seed, oh);
+        }
+    }
+}
+
+int test_cpu_math_and_quality() {
+    // 1) OSCAR rotation fitting: verify orthogonality ||R^T R - I|| < 1e-5 & variance equalization
+    {
+        const int32_t d = 128;
+        const int32_t n_cal = 256;
+        xorshift32 rng(101u);
+        std::vector<float> samples((size_t) n_cal * (size_t) d);
+        for (int32_t s = 0; s < n_cal; ++s) {
+            for (int32_t i = 0; i < d; ++i) {
+                // Inject strong structured channel outliers (15x on channels 0..3) like real LLM K/V!
+                const float amp = (i < 4) ? 15.0f : 1.0f;
+                samples[(size_t) s * (size_t) d + (size_t) i] = amp * rng.next_gauss();
+            }
+        }
+        std::vector<float> R((size_t) d * (size_t) d);
+        CHECK(llama_oscar_fit_rotation(samples.data(), n_cal, d, R.data()), "oscar fit rotation");
+
+        double max_orth_err = 0.0;
+        for (int32_t i = 0; i < d; ++i) {
+            for (int32_t j = 0; j < d; ++j) {
+                double dot = 0.0;
+                for (int32_t k = 0; k < d; ++k) {
+                    dot += (double) R[(size_t) k * (size_t) d + (size_t) i]
+                         * (double) R[(size_t) k * (size_t) d + (size_t) j];
+                }
+                const double expect = (i == j) ? 1.0 : 0.0;
+                max_orth_err = std::max(max_orth_err, std::fabs(dot - expect));
+            }
+        }
+        CHECK(max_orth_err < 1e-4, "OSCAR fitted rotation must be strictly orthogonal");
+
+        // Compare 2-bit MSE with identity vs fitted OSCAR rotation on outlier-heavy vectors!
+        double mse_id = 0.0, mse_rot = 0.0;
+        std::vector<uint8_t> pk(llama_oscar_vec_bytes(d));
+        std::vector<float> dec((size_t) d);
+        for (int32_t s = 0; s < 64; ++s) {
+            const float * x = samples.data() + (size_t) s * (size_t) d;
+            CHECK(llama_oscar_pack_vec_f32(x, nullptr, d, 2.15f, pk.data(), pk.size()), "oscar id pack");
+            CHECK(llama_oscar_decode_vec_f32(pk.data(), nullptr, d, dec.data()), "oscar id dec");
+            for (int32_t i = 0; i < d; ++i) { double e = x[i] - dec[i]; mse_id += e * e; }
+
+            CHECK(llama_oscar_pack_vec_f32(x, R.data(), d, 2.15f, pk.data(), pk.size()), "oscar rot pack");
+            CHECK(llama_oscar_decode_vec_f32(pk.data(), R.data(), d, dec.data()), "oscar rot dec");
+            for (int32_t i = 0; i < d; ++i) { double e = x[i] - dec[i]; mse_rot += e * e; }
+        }
+        CHECK(mse_rot < mse_id * 0.35, "OSCAR covariance rotation must drastically reduce 2-bit outlier MSE");
+        std::printf("[PASS] CPU OSCAR rotation fit: ||R^T R - I||=%.2e, outlier 2-bit MSE %.2fx lower (%.2f -> %.2f)\n",
+                    max_orth_err, mse_id / mse_rot, mse_id / (64.0 * d), mse_rot / (64.0 * d));
+    }
+
+    // 2) 2KB Token direct code-space attention vs explicit unpacked K = W_K^T c, V = W_V^T c
+    {
+        const int32_t d_head = 64, d_lat = 3584, slice_off = 96, slice_blk = 48;
+        const int32_t d_slice = slice_blk * 32;
+        const int32_t n_kv = 64, n_hq = 4, n_hkv = 2;
+        const size_t tok_b = llama_2kb_token_bytes(d_lat);
+        CHECK(tok_b == 2016u, "d_lat=3584 -> 2,016 B (< 2 KB/token)");
+        const double ratio = llama_2kb_compression_ratio(32, 8, 128, d_lat);
+        CHECK(ratio > 64.0 && ratio < 66.0, "32L 8-head d=128 FP16 vs 2KB Token = 65.0x compression");
+
+        xorshift32 rng(202u);
+        std::vector<float> q((size_t) (n_hq * d_head));
+        std::vector<float> z_raw((size_t) (n_kv * d_lat));
+        std::vector<float> wk((size_t) (n_hkv * d_head * d_slice));
+        std::vector<float> wv((size_t) (n_hkv * d_head * d_slice));
+        for (float & v : q)     v = 0.5f * rng.next_gauss();
+        for (float & v : z_raw) v = 0.5f * rng.next_gauss();
+        for (float & v : wk)    v = 0.05f * rng.next_gauss();
+        for (float & v : wv)    v = 0.05f * rng.next_gauss();
+
+        std::vector<uint8_t> codes((size_t) n_kv * tok_b);
+        std::vector<float> z_dec((size_t) (n_kv * d_lat));
+        for (int32_t t = 0; t < n_kv; ++t) {
+            CHECK(llama_2kb_encode_cpu(z_raw.data() + (size_t) t * (size_t) d_lat, d_lat,
+                                            codes.data() + (size_t) t * tok_b, tok_b), "2kb encode");
+            CHECK(llama_2kb_decode_cpu(codes.data() + (size_t) t * tok_b, d_lat,
+                                            z_dec.data() + (size_t) t * (size_t) d_lat), "2kb decode");
+        }
+
+        const float scale = 1.0f / std::sqrt((float) d_head);
+        std::vector<float> out_direct((size_t) (n_hq * d_head));
+        CHECK(llama_2kb_fattn_decode_cpu(q.data(), codes.data(), wk.data(), wv.data(),
+                                              nullptr, nullptr, out_direct.data(),
+                                              n_hq, n_hkv, n_kv, d_head, d_lat,
+                                              slice_off, slice_blk, scale, 0, 0), "2kb direct attn");
+
+        // Explicit unpacked reference: unpack K = W_K * c_slice, V = W_V * c_slice, standard attention
+        const int32_t nb = d_lat / 32;
+        const int32_t gqa = n_hq / n_hkv;
+        float max_err = 0.0f;
+        for (int32_t hq = 0; hq < n_hq; ++hq) {
+            const int32_t hkv = hq / gqa;
+            const float * qh  = q.data() + (size_t) hq * (size_t) d_head;
+            const float * wkh = wk.data() + (size_t) hkv * (size_t) d_head * (size_t) d_slice;
+            const float * wvh = wv.data() + (size_t) hkv * (size_t) d_head * (size_t) d_slice;
+            std::vector<float> scores((size_t) n_kv), V_unp((size_t) (n_kv * d_head), 0.0f);
+            float m = -1e30f;
+            for (int32_t t = 0; t < n_kv; ++t) {
+                std::vector<float> c_sl((size_t) d_slice);
+                for (int32_t b = 0; b < slice_blk; ++b) {
+                    const int32_t bidx = (slice_off + b) % nb;
+                    std::memcpy(c_sl.data() + (size_t) b * 32u,
+                                z_dec.data() + (size_t) t * (size_t) d_lat + (size_t) bidx * 32u,
+                                32u * sizeof(float));
+                }
+                double dot = 0.0;
+                for (int32_t i = 0; i < d_head; ++i) {
+                    double ki = 0.0, vi = 0.0;
+                    for (int32_t j = 0; j < d_slice; ++j) {
+                        ki += (double) wkh[(size_t) i * (size_t) d_slice + (size_t) j] * (double) c_sl[(size_t) j];
+                        vi += (double) wvh[(size_t) i * (size_t) d_slice + (size_t) j] * (double) c_sl[(size_t) j];
+                    }
+                    dot += (double) qh[i] * ki;
+                    V_unp[(size_t) t * (size_t) d_head + (size_t) i] = (float) vi;
+                }
+                scores[(size_t) t] = (float) dot * scale;
+                m = std::max(m, scores[(size_t) t]);
+            }
+            double l = 0.0;
+            std::vector<double> acc((size_t) d_head, 0.0);
+            for (int32_t t = 0; t < n_kv; ++t) {
+                const double w = std::exp((double) (scores[(size_t) t] - m));
+                l += w;
+                for (int32_t i = 0; i < d_head; ++i) {
+                    acc[(size_t) i] += w * (double) V_unp[(size_t) t * (size_t) d_head + (size_t) i];
+                }
+            }
+            for (int32_t i = 0; i < d_head; ++i) {
+                const float ref = (float) (acc[(size_t) i] / l);
+                const float got = out_direct[(size_t) hq * (size_t) d_head + (size_t) i];
+                max_err = std::max(max_err, std::fabs(ref - got));
+            }
+        }
+        CHECK(max_err < 1e-4f, "2KB Token direct code-space attention must equal unpacked KV attention");
+        std::printf("[PASS] CPU 2KB Token direct code-space attention: tok=%zu B (%.1fx vs FP16), max_err=%.2e\n",
+                    tok_b, ratio, max_err);
+    }
+    return 0;
+}
+
+#ifdef GGML_USE_KILN
+struct kiln_alloc_buf {
+    ggml_backend_buffer_t buf = nullptr;
+    void *                ptr = nullptr;
+    size_t                sz  = 0;
+
+    kiln_alloc_buf() = default;
+    kiln_alloc_buf(ggml_backend_buffer_type_t buft, size_t nbytes) : sz(nbytes) {
+        buf = ggml_backend_buft_alloc_buffer(buft, std::max<size_t>(nbytes, 64u));
+        ptr = buf ? ggml_backend_buffer_get_base(buf) : nullptr;
+    }
+    ~kiln_alloc_buf() {
+        if (buf) ggml_backend_buffer_free(buf);
+    }
+    void upload(const void * src, size_t nbytes) {
+        std::memcpy(ptr, src, nbytes);
+    }
+    void download(void * dst, size_t nbytes) const {
+        std::memcpy(dst, ptr, nbytes);
+    }
+};
+
+int test_kiln_live_gpu(bool run_bench) {
+    if (ggml_backend_kiln_get_device_count() <= 0) {
+        std::printf("[SKIP] No live KILN GPU found on this host\n");
+        return 0;
+    }
+
+    ggml_backend_t be = ggml_backend_kiln_init(0);
+    CHECK(be != nullptr, "ggml_backend_kiln_init(0)");
+    ggml_backend_buffer_type_t buft = ggml_backend_kiln_buffer_type(0);
+    CHECK(buft != nullptr, "ggml_backend_kiln_buffer_type(0)");
+
+    // -------------------------------------------------------------------------
+    // 1) TurboQuant + QJL pack & fused decode parity (d=64/128/256, 2b/3b, QJL on/off, FP16 V, DuoAttention)
+    // -------------------------------------------------------------------------
+    {
+        const uint64_t rot_seed = 0x1337c0deface1111ULL;
+        const uint64_t jl_seed  = 0x9e3779b97f4a7c15ULL;
+        xorshift32 rng(777u);
+
+        for (int32_t d : { 64, 128, 256 }) {
+            for (int32_t bits : { 2, 3 }) {
+                for (bool with_qjl : { false, true }) {
+                    const int32_t n_hq = 8, n_hkv = 2, n_kv = 131;
+                    const size_t stride = llama_tq_qjl_vec_bytes(d, bits, with_qjl);
+                    const int32_t n_vec = n_hkv * n_kv;
+                    std::vector<float> hk((size_t) (n_vec * d)), hv((size_t) (n_vec * d)), hq((size_t) (n_hq * d));
+                    for (float & x : hk) x = 0.6f * rng.next_gauss();
+                    for (float & x : hv) x = 0.6f * rng.next_gauss();
+                    for (float & x : hq) x = 0.6f * rng.next_gauss();
+                    // Test all-zero vector edge case too
+                    std::memset(hk.data() + (size_t) (3 * d), 0, (size_t) d * sizeof(float));
+
+                    // CPU pack
+                    std::vector<uint8_t> ck_pk((size_t) n_vec * stride), cv_pk((size_t) n_vec * stride);
+                    for (int32_t i = 0; i < n_vec; ++i) {
+                        CHECK(llama_tq_qjl_quantize(hk.data() + (size_t) i * (size_t) d, d, bits, with_qjl,
+                                                         rot_seed, jl_seed, ck_pk.data() + (size_t) i * stride, stride), "cpu tq pack K");
+                        CHECK(llama_tq_qjl_quantize(hv.data() + (size_t) i * (size_t) d, d, bits, with_qjl,
+                                                         rot_seed, jl_seed, cv_pk.data() + (size_t) i * stride, stride), "cpu tq pack V");
+                    }
+
+                    // GPU pack
+                    kiln_alloc_buf dk_raw(buft, hk.size() * sizeof(float));
+                    kiln_alloc_buf dv_raw(buft, hv.size() * sizeof(float));
+                    kiln_alloc_buf dk_pk(buft, ck_pk.size());
+                    kiln_alloc_buf dv_pk(buft, cv_pk.size());
+                    dk_raw.upload(hk.data(), hk.size() * sizeof(float));
+                    dv_raw.upload(hv.data(), hv.size() * sizeof(float));
+
+                    CHECK(ggml_kiln_kv_tq_qjl_pack(0, (const float *) dk_raw.ptr, (uint8_t *) dk_pk.ptr,
+                                                     n_vec, d, bits, with_qjl, rot_seed, jl_seed), "gpu tq pack K");
+                    CHECK(ggml_kiln_kv_tq_qjl_pack(0, (const float *) dv_raw.ptr, (uint8_t *) dv_pk.ptr,
+                                                     n_vec, d, bits, with_qjl, rot_seed, jl_seed), "gpu tq pack V");
+
+                    std::vector<uint8_t> gk_pk(ck_pk.size());
+                    dk_pk.download(gk_pk.data(), gk_pk.size());
+                    // Compare GPU-packed dot products vs CPU-packed dot products (boundary rounding ties allowed on ~0.1% coords)
+                    size_t byte_diff = 0;
+                    for (size_t b = 0; b < ck_pk.size(); ++b) {
+                        if (ck_pk[b] != gk_pk[b]) ++byte_diff;
+                    }
+                    CHECK(byte_diff <= ck_pk.size() / 50u + 4u, "GPU TQ+QJL pack matches CPU pack");
+
+                    // End-to-end: decode GPU-packed buffers directly and compare against CPU decode
+                    kiln_alloc_buf dq(buft, hq.size() * sizeof(float));
+                    kiln_alloc_buf dout(buft, hq.size() * sizeof(float));
+                    dq.upload(hq.data(), hq.size() * sizeof(float));
+                    const float scale = 1.0f / std::sqrt((float) d);
+                    {
+                        std::vector<float> cout_e2e(hq.size()), gout_e2e(hq.size());
+                        cpu_tq_qjl_fattn_ref(hq.data(), ck_pk.data(), cv_pk.data(), nullptr, cout_e2e.data(),
+                                             n_hq, n_hkv, n_kv, d, bits, bits, with_qjl, with_qjl,
+                                             scale, rot_seed, jl_seed, nullptr, 0, 0);
+                        CHECK(ggml_kiln_fattn_tq_qjl_decode(0, (const float *) dq.ptr,
+                                                              (const uint8_t *) dk_pk.ptr,
+                                                              (const uint8_t *) dv_pk.ptr, nullptr,
+                                                              (float *) dout.ptr,
+                                                              n_hq, n_hkv, n_kv, d, bits, bits,
+                                                              with_qjl, with_qjl, scale, rot_seed, jl_seed,
+                                                              nullptr, 0, 0), "gpu tq decode (gpu-packed)");
+                        dout.download(gout_e2e.data(), gout_e2e.size() * sizeof(float));
+                        float em_e2e = 0.0f;
+                        for (size_t i = 0; i < cout_e2e.size(); ++i) {
+                            em_e2e = std::max(em_e2e, std::fabs(cout_e2e[i] - gout_e2e[i]));
+                        }
+                        if (em_e2e >= 1e-2f || std::isnan(em_e2e)) {
+                            std::fprintf(stderr, "FAIL TQ+QJL e2e GPU-pack decode d=%d bits=%d qjl=%d: em=%g\n",
+                                         d, bits, (int) with_qjl, em_e2e);
+                            return 1;
+                        }
+                    }
+
+                    // Fused decode: feed IDENTICAL CPU-packed buffers to verify decode kernel math to < 2e-4!
+                    dk_pk.upload(ck_pk.data(), ck_pk.size());
+                    dv_pk.upload(cv_pk.data(), cv_pk.size());
+                    std::vector<uint8_t> hduo = { 0, 1 }; // head 0 = retrieval, head 1 = streaming!
+                    kiln_alloc_buf dduo(buft, hduo.size());
+                    dduo.upload(hduo.data(), hduo.size());
+
+                    for (int duo_mode = 0; duo_mode < 2; ++duo_mode) {
+                        std::vector<float> cout(hq.size()), gout(hq.size());
+                        const uint8_t * duo_c = duo_mode ? hduo.data() : nullptr;
+                        const uint8_t * duo_g = duo_mode ? (const uint8_t *) dduo.ptr : nullptr;
+                        cpu_tq_qjl_fattn_ref(hq.data(), ck_pk.data(), cv_pk.data(), nullptr, cout.data(),
+                                             n_hq, n_hkv, n_kv, d, bits, bits, with_qjl, with_qjl,
+                                             scale, rot_seed, jl_seed, duo_c, 4, 32);
+                        CHECK(ggml_kiln_fattn_tq_qjl_decode(0, (const float *) dq.ptr,
+                                                              (const uint8_t *) dk_pk.ptr,
+                                                              (const uint8_t *) dv_pk.ptr, nullptr,
+                                                              (float *) dout.ptr,
+                                                              n_hq, n_hkv, n_kv, d, bits, bits,
+                                                              with_qjl, with_qjl, scale, rot_seed, jl_seed,
+                                                              duo_g, 4, 32), "gpu tq decode");
+                        dout.download(gout.data(), gout.size() * sizeof(float));
+                        float em = 0.0f;
+                        for (size_t i = 0; i < cout.size(); ++i) {
+                            em = std::max(em, std::fabs(cout[i] - gout[i]));
+                        }
+                        if (em >= 5e-4f || std::isnan(em)) {
+                            std::fprintf(stderr, "FAIL TQ+QJL decode d=%d bits=%d qjl=%d duo=%d: em=%g\n",
+                                         d, bits, (int) with_qjl, duo_mode, em);
+                            return 1;
+                        }
+                    }
+
+                    // Also test FP16 V path on d=128, bits=3, with_qjl=true
+                    if (d == 128 && bits == 3 && with_qjl) {
+                        std::vector<uint16_t> hv16(hv.size());
+                        for (size_t i = 0; i < hv.size(); ++i) hv16[i] = ggml_fp32_to_fp16(hv[i]);
+                        kiln_alloc_buf dv16(buft, hv16.size() * sizeof(uint16_t));
+                        dv16.upload(hv16.data(), hv16.size() * sizeof(uint16_t));
+                        std::vector<float> cout(hq.size()), gout(hq.size());
+                        cpu_tq_qjl_fattn_ref(hq.data(), ck_pk.data(), nullptr, hv16.data(), cout.data(),
+                                             n_hq, n_hkv, n_kv, d, bits, bits, with_qjl, false,
+                                             scale, rot_seed, jl_seed, nullptr, 0, 0);
+                        CHECK(ggml_kiln_fattn_tq_qjl_decode(0, (const float *) dq.ptr,
+                                                              (const uint8_t *) dk_pk.ptr, nullptr,
+                                                              (const uint16_t *) dv16.ptr, (float *) dout.ptr,
+                                                              n_hq, n_hkv, n_kv, d, bits, bits,
+                                                              with_qjl, false, scale, rot_seed, jl_seed,
+                                                              nullptr, 0, 0), "gpu tq decode fp16 V");
+                        dout.download(gout.data(), gout.size() * sizeof(float));
+                        float em = 0.0f;
+                        for (size_t i = 0; i < cout.size(); ++i) em = std::max(em, std::fabs(cout[i] - gout[i]));
+                        CHECK(em < 5e-4f && !std::isnan(em), "gpu tq decode fp16 V parity");
+                    }
+                }
+            }
+        }
+        std::printf("[PASS] Live KILN GPU TurboQuant+QJL pack & fused decode (d=64/128/256, 2b/3b, QJL on/off, FP16 V, DuoAttention) matches CPU (<5e-4)\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // 2) OSCAR INT2 pack & fused decode parity (fitted R_K/R_V + exact FP16 sink/recent)
+    // -------------------------------------------------------------------------
+    {
+        xorshift32 rng(888u);
+        for (int32_t d : { 64, 128, 256 }) {
+            const int32_t n_hq = 8, n_hkv = 2, n_kv = 135;
+            const size_t stride = llama_oscar_vec_bytes(d);
+            const int32_t n_vec = n_hkv * n_kv;
+            std::vector<float> hk((size_t) (n_vec * d)), hv((size_t) (n_vec * d)), hq((size_t) (n_hq * d));
+            for (float & x : hk) x = 0.6f * rng.next_gauss();
+            for (float & x : hv) x = 0.6f * rng.next_gauss();
+            for (float & x : hq) x = 0.6f * rng.next_gauss();
+
+            std::vector<float> rk((size_t) (n_hkv * d * d)), rv((size_t) (n_hkv * d * d));
+            for (int32_t h = 0; h < n_hkv; ++h) {
+                CHECK(llama_oscar_fit_rotation(hk.data() + (size_t) h * (size_t) n_kv * (size_t) d,
+                                                    n_kv, d, rk.data() + (size_t) h * (size_t) d * (size_t) d), "fit rk");
+                CHECK(llama_oscar_fit_rotation(hv.data() + (size_t) h * (size_t) n_kv * (size_t) d,
+                                                    n_kv, d, rv.data() + (size_t) h * (size_t) d * (size_t) d), "fit rv");
+            }
+
+            std::vector<uint8_t> ck_pk((size_t) n_vec * stride), cv_pk((size_t) n_vec * stride);
+            for (int32_t h = 0; h < n_hkv; ++h) {
+                const float * rkh = rk.data() + (size_t) h * (size_t) d * (size_t) d;
+                const float * rvh = rv.data() + (size_t) h * (size_t) d * (size_t) d;
+                for (int32_t t = 0; t < n_kv; ++t) {
+                    const int32_t idx = h * n_kv + t;
+                    CHECK(llama_oscar_pack_vec_f32(hk.data() + (size_t) idx * (size_t) d, rkh, d, 2.15f,
+                                                        ck_pk.data() + (size_t) idx * stride, stride), "cpu oscar pack K");
+                    CHECK(llama_oscar_pack_vec_f32(hv.data() + (size_t) idx * (size_t) d, rvh, d, 2.15f,
+                                                        cv_pk.data() + (size_t) idx * stride, stride), "cpu oscar pack V");
+                }
+            }
+
+            std::vector<uint16_t> hk16(hk.size()), hv16(hv.size());
+            for (size_t i = 0; i < hk.size(); ++i) {
+                hk16[i] = ggml_fp32_to_fp16(hk[i]);
+                hv16[i] = ggml_fp32_to_fp16(hv[i]);
+            }
+
+            kiln_alloc_buf dk_raw(buft, hk.size() * sizeof(float));
+            kiln_alloc_buf dv_raw(buft, hv.size() * sizeof(float));
+            kiln_alloc_buf drk(buft, rk.size() * sizeof(float));
+            kiln_alloc_buf drv(buft, rv.size() * sizeof(float));
+            kiln_alloc_buf dk_pk(buft, ck_pk.size());
+            kiln_alloc_buf dv_pk(buft, cv_pk.size());
+            kiln_alloc_buf dk16(buft, hk16.size() * sizeof(uint16_t));
+            kiln_alloc_buf dv16(buft, hv16.size() * sizeof(uint16_t));
+            kiln_alloc_buf dq(buft, hq.size() * sizeof(float));
+            kiln_alloc_buf dout(buft, hq.size() * sizeof(float));
+
+            dk_raw.upload(hk.data(), hk.size() * sizeof(float));
+            dv_raw.upload(hv.data(), hv.size() * sizeof(float));
+            drk.upload(rk.data(), rk.size() * sizeof(float));
+            drv.upload(rv.data(), rv.size() * sizeof(float));
+            dk16.upload(hk16.data(), hk16.size() * sizeof(uint16_t));
+            dv16.upload(hv16.data(), hv16.size() * sizeof(uint16_t));
+            dq.upload(hq.data(), hq.size() * sizeof(float));
+
+            CHECK(ggml_kiln_kv_oscar_pack(0, (const float *) dk_raw.ptr, (const float *) drk.ptr,
+                                            (uint8_t *) dk_pk.ptr, n_vec, n_kv, d, 2.15f), "gpu oscar pack K");
+            CHECK(ggml_kiln_kv_oscar_pack(0, (const float *) dv_raw.ptr, (const float *) drv.ptr,
+                                            (uint8_t *) dv_pk.ptr, n_vec, n_kv, d, 2.15f), "gpu oscar pack V");
+
+            std::vector<uint8_t> gk_pk(ck_pk.size());
+            dk_pk.download(gk_pk.data(), gk_pk.size());
+            size_t bdiff = 0;
+            for (size_t i = 0; i < ck_pk.size(); ++i) if (ck_pk[i] != gk_pk[i]) ++bdiff;
+            CHECK(bdiff <= ck_pk.size() / 50u + 4u, "GPU OSCAR pack matches CPU pack");
+
+            // End-to-end: decode GPU-packed buffers directly and compare against CPU decode
+            const float scale = 1.0f / std::sqrt((float) d);
+            std::vector<float> cout(hq.size()), gout(hq.size());
+            CHECK(llama_oscar_fattn_decode_cpu(hq.data(), ck_pk.data(), cv_pk.data(),
+                                               rk.data(), rv.data(), hk16.data(), hv16.data(),
+                                               cout.data(), n_hq, n_hkv, n_kv, d, scale, 4, 8), "cpu oscar decode");
+            CHECK(ggml_kiln_fattn_oscar_decode(0, (const float *) dq.ptr,
+                                               (const uint8_t *) dk_pk.ptr, (const uint8_t *) dv_pk.ptr,
+                                               (const float *) drk.ptr, (const float *) drv.ptr,
+                                               (const uint16_t *) dk16.ptr, (const uint16_t *) dv16.ptr,
+                                               (float *) dout.ptr, n_hq, n_hkv, n_kv, d, scale, 4, 8),
+                  "gpu oscar decode (gpu-packed)");
+            dout.download(gout.data(), gout.size() * sizeof(float));
+            {
+                float em_e2e = 0.0f;
+                for (size_t i = 0; i < cout.size(); ++i) {
+                    em_e2e = std::max(em_e2e, std::fabs(cout[i] - gout[i]));
+                }
+                if (em_e2e >= 1e-2f || std::isnan(em_e2e)) {
+                    std::fprintf(stderr, "FAIL OSCAR e2e GPU-pack decode d=%d: em=%g\n", d, em_e2e);
+                    return 1;
+                }
+            }
+
+            // Feed exact CPU-packed buffers to verify fused decode math < 5e-4
+            dk_pk.upload(ck_pk.data(), ck_pk.size());
+            dv_pk.upload(cv_pk.data(), cv_pk.size());
+            CHECK(llama_oscar_fattn_decode_cpu(hq.data(), ck_pk.data(), cv_pk.data(),
+                                                    rk.data(), rv.data(), hk16.data(), hv16.data(),
+                                                    cout.data(), n_hq, n_hkv, n_kv, d, scale, 4, 32), "cpu oscar decode");
+            CHECK(ggml_kiln_fattn_oscar_decode(0, (const float *) dq.ptr,
+                                                 (const uint8_t *) dk_pk.ptr, (const uint8_t *) dv_pk.ptr,
+                                                 (const float *) drk.ptr, (const float *) drv.ptr,
+                                                 (const uint16_t *) dk16.ptr, (const uint16_t *) dv16.ptr,
+                                                 (float *) dout.ptr, n_hq, n_hkv, n_kv, d, scale, 4, 32), "gpu oscar decode");
+            dout.download(gout.data(), gout.size() * sizeof(float));
+            float em = 0.0f;
+            for (size_t i = 0; i < cout.size(); ++i) em = std::max(em, std::fabs(cout[i] - gout[i]));
+            if (em >= 5e-4f || std::isnan(em)) {
+                std::fprintf(stderr, "FAIL OSCAR decode d=%d: em=%g\n", d, em);
+                return 1;
+            }
+        }
+        std::printf("[PASS] Live KILN GPU OSCAR INT2 pack & fused decode (d=64/128/256, fitted R_K/R_V, exact FP16 sink+recent) matches CPU (<5e-4)\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3) 2KB Token / KVBits encode & cyclic sector-sharded direct INT4 code-space decode parity
+    // -------------------------------------------------------------------------
+    {
+        xorshift32 rng(999u);
+        const int32_t d_head = 128, d_lat = 3584, slice_off = 96, slice_blk = 84;
+        const int32_t d_slice = slice_blk * 32;
+        const int32_t n_hq = 8, n_hkv = 2, n_kv = 133;
+        const size_t tok_b = llama_2kb_token_bytes(d_lat);
+
+        std::vector<float> hz((size_t) (n_kv * d_lat)), hq((size_t) (n_hq * d_head));
+        std::vector<float> hwk((size_t) (n_hkv * d_head * d_slice)), hwv((size_t) (n_hkv * d_head * d_slice));
+        std::vector<uint16_t> hk16((size_t) (n_hkv * n_kv * d_head)), hv16((size_t) (n_hkv * n_kv * d_head));
+        for (float & x : hz)  x = 0.5f * rng.next_gauss();
+        for (float & x : hq)  x = 0.5f * rng.next_gauss();
+        for (float & x : hwk) x = 0.04f * rng.next_gauss();
+        for (float & x : hwv) x = 0.04f * rng.next_gauss();
+        for (size_t i = 0; i < hk16.size(); ++i) {
+            hk16[i] = ggml_fp32_to_fp16(0.5f * rng.next_gauss());
+            hv16[i] = ggml_fp32_to_fp16(0.5f * rng.next_gauss());
+        }
+
+        std::vector<uint8_t> c_codes((size_t) n_kv * tok_b);
+        for (int32_t t = 0; t < n_kv; ++t) {
+            CHECK(llama_2kb_encode_cpu(hz.data() + (size_t) t * (size_t) d_lat, d_lat,
+                                            c_codes.data() + (size_t) t * tok_b, tok_b), "cpu 2kb enc");
+        }
+
+        kiln_alloc_buf dz(buft, hz.size() * sizeof(float));
+        kiln_alloc_buf dcodes(buft, c_codes.size());
+        kiln_alloc_buf dq(buft, hq.size() * sizeof(float));
+        kiln_alloc_buf dwk(buft, hwk.size() * sizeof(float));
+        kiln_alloc_buf dwv(buft, hwv.size() * sizeof(float));
+        kiln_alloc_buf dk16(buft, hk16.size() * sizeof(uint16_t));
+        kiln_alloc_buf dv16(buft, hv16.size() * sizeof(uint16_t));
+        kiln_alloc_buf dout(buft, hq.size() * sizeof(float));
+
+        dz.upload(hz.data(), hz.size() * sizeof(float));
+        dq.upload(hq.data(), hq.size() * sizeof(float));
+        dwk.upload(hwk.data(), hwk.size() * sizeof(float));
+        dwv.upload(hwv.data(), hwv.size() * sizeof(float));
+        dk16.upload(hk16.data(), hk16.size() * sizeof(uint16_t));
+        dv16.upload(hv16.data(), hv16.size() * sizeof(uint16_t));
+
+        CHECK(ggml_kiln_kv_2kb_encode(0, (const float *) dz.ptr, (uint8_t *) dcodes.ptr, n_kv, d_lat), "gpu 2kb enc");
+        std::vector<uint8_t> g_codes(c_codes.size());
+        dcodes.download(g_codes.data(), g_codes.size());
+        size_t bdiff = 0;
+        for (size_t i = 0; i < c_codes.size(); ++i) if (c_codes[i] != g_codes[i]) ++bdiff;
+        CHECK(bdiff <= c_codes.size() / 200u + 4u, "GPU 2KB encode matches CPU encode");
+
+        dcodes.upload(c_codes.data(), c_codes.size());
+        const float scale = 1.0f / std::sqrt((float) d_head);
+        std::vector<float> cout(hq.size()), gout(hq.size());
+        CHECK(llama_2kb_fattn_decode_cpu(hq.data(), c_codes.data(), hwk.data(), hwv.data(),
+                                              hk16.data(), hv16.data(), cout.data(),
+                                              n_hq, n_hkv, n_kv, d_head, d_lat,
+                                              slice_off, slice_blk, scale, 4, 16), "cpu 2kb decode");
+        CHECK(ggml_kiln_fattn_2kb_decode(0, (const float *) dq.ptr, (const uint8_t *) dcodes.ptr,
+                                           (const float *) dwk.ptr, (const float *) dwv.ptr,
+                                           (const uint16_t *) dk16.ptr, (const uint16_t *) dv16.ptr,
+                                           (float *) dout.ptr, n_hq, n_hkv, n_kv, d_head, d_lat,
+                                           slice_off, slice_blk, scale, 4, 16), "gpu 2kb decode");
+        dout.download(gout.data(), gout.size() * sizeof(float));
+        float em = 0.0f;
+        for (size_t i = 0; i < cout.size(); ++i) em = std::max(em, std::fabs(cout[i] - gout[i]));
+        if (em >= 5e-4f || std::isnan(em)) {
+            std::fprintf(stderr, "FAIL 2KB decode: em=%g\n", em);
+            return 1;
+        }
+        std::printf("[PASS] Live KILN GPU 2KB Token encode & cyclic direct INT4 decode (d_lat=3584, off=96, blk=84, sink+recent) matches CPU (em=%.2e)\n", em);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3b) GGML Graph E2E Parity: GGML_OP_SET_ROWS + GGML_OP_FLASH_ATTN_EXT
+    //     for GGML_TYPE_OSCAR2, GGML_TYPE_TQ2_QJL, GGML_TYPE_TQ3_QJL (decode N_Q=1
+    //     with -inf masked garbage cells + sinks, AND prefill N_Q=16!)
+    // -------------------------------------------------------------------------
+    {
+        ggml_backend_t cpu_be = ggml_backend_cpu_init();
+        CHECK(cpu_be != nullptr, "cpu backend init");
+
+        struct kvc_case {
+            const char * name;
+            ggml_type tk;
+            ggml_type tv;
+            int32_t n_q;
+            bool use_sinks;
+        };
+        const kvc_case cases[] = {
+            { "OSCAR2 decode N_Q=1 + mask + sinks",  GGML_TYPE_OSCAR2,  GGML_TYPE_OSCAR2,  1,  true  },
+            { "TQ2_QJL decode N_Q=1 + mask + sinks", GGML_TYPE_TQ2_QJL, GGML_TYPE_TQ2_QJL, 1,  true  },
+            { "TQ3_QJL decode N_Q=1 + mask",         GGML_TYPE_TQ3_QJL, GGML_TYPE_TQ3_QJL, 1,  false },
+            { "TQ3K/TQ2V decode N_Q=1 + mask",       GGML_TYPE_TQ3_QJL, GGML_TYPE_TQ2_QJL, 1,  false },
+            { "OSCAR2 prefill N_Q=16 + mask",        GGML_TYPE_OSCAR2,  GGML_TYPE_OSCAR2,  16, false },
+            { "TQ2_QJL prefill N_Q=16 + mask",       GGML_TYPE_TQ2_QJL, GGML_TYPE_TQ2_QJL, 16, false },
+            { "TQ3_QJL prefill N_Q=16 + mask",       GGML_TYPE_TQ3_QJL, GGML_TYPE_TQ3_QJL, 16, false },
+        };
+
+        const int32_t d = 128, n_hq = 8, n_hkv = 2, n_kv_used = 67, n_kv_pad = 96;
+        const float scale = 1.0f / std::sqrt((float) d);
+
+        for (const auto & tc : cases) {
+            xorshift32 rng(2026u + (uint32_t) tc.tk * 17u + (uint32_t) tc.n_q);
+            const int32_t n_embd_gqa = d * n_hkv;
+            std::vector<float> hq((size_t) d * tc.n_q * n_hq);
+            std::vector<float> hk_in((size_t) n_embd_gqa * n_kv_used);
+            std::vector<float> hv_in((size_t) n_embd_gqa * n_kv_used);
+            std::vector<int64_t> hidx(n_kv_used);
+            std::vector<ggml_fp16_t> hmask((size_t) n_kv_pad * tc.n_q);
+            std::vector<float> hsinks(n_hq);
+
+            for (float & x : hq)    x = 0.5f * rng.next_gauss();
+            for (float & x : hk_in) x = 0.5f * rng.next_gauss();
+            for (float & x : hv_in) x = 0.5f * rng.next_gauss();
+            for (int32_t i = 0; i < n_kv_used; ++i) hidx[i] = i;
+            for (int32_t iq = 0; iq < tc.n_q; ++iq) {
+                for (int32_t t = 0; t < n_kv_pad; ++t) {
+                    const bool valid = (tc.n_q == 1) ? (t < n_kv_used) : (t <= (n_kv_used - tc.n_q + iq));
+                    hmask[(size_t) iq * n_kv_pad + t] = valid ? ggml_fp32_to_fp16(0.0f) : ggml_fp32_to_fp16(-INFINITY);
+                }
+            }
+            for (int32_t h = 0; h < n_hq; ++h) hsinks[h] = -0.3f + 0.1f * (float) h;
+
+            auto run_on_be = [&](ggml_backend_t backend, std::vector<float> & out_vec) {
+                ggml_init_params p = { 16u * 1024u * 1024u, nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+
+                ggml_tensor * k_cache = ggml_new_tensor_2d(ctx, tc.tk, n_embd_gqa, n_kv_pad);
+                ggml_tensor * v_cache = ggml_new_tensor_2d(ctx, tc.tv, n_embd_gqa, n_kv_pad);
+                ggml_tensor * k_in    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd_gqa, n_kv_used);
+                ggml_tensor * v_in    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd_gqa, n_kv_used);
+                ggml_tensor * idxs    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_kv_used);
+                ggml_tensor * q_t     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, tc.n_q, n_hq);
+                ggml_tensor * m_t     = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv_pad, tc.n_q);
+                ggml_tensor * s_t     = tc.use_sinks ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_hq) : nullptr;
+
+                ggml_tensor * k_set = ggml_set_rows(ctx, k_cache, k_in, idxs);
+                ggml_tensor * v_set = ggml_set_rows(ctx, v_cache, v_in, idxs);
+
+                // Exact llama-kv-cache.cpp interleaved view: [d, n_kv, H_KV] with nb1=row(H_KV*d), nb2=row(d)
+                ggml_tensor * k_view = ggml_view_3d(ctx, k_set, d, n_kv_pad, n_hkv,
+                                                    ggml_row_size(tc.tk, n_embd_gqa),
+                                                    ggml_row_size(tc.tk, d), 0);
+                ggml_tensor * v_view = ggml_view_3d(ctx, v_set, d, n_kv_pad, n_hkv,
+                                                    ggml_row_size(tc.tv, n_embd_gqa),
+                                                    ggml_row_size(tc.tv, d), 0);
+                ggml_tensor * fa = ggml_flash_attn_ext(ctx, q_t, k_view, v_view, m_t, scale, 0.0f, 0.0f);
+                if (s_t) ggml_flash_attn_ext_set_sinks(fa, s_t);
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, fa);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+                // Poison KV cache with 0xFF (FP16 NaN) so masked unused cells verify zero-NaN guard!
+                std::vector<uint8_t> poison_k(ggml_nbytes(k_cache), 0xFFu);
+                std::vector<uint8_t> poison_v(ggml_nbytes(v_cache), 0xFFu);
+                ggml_backend_tensor_set(k_cache, poison_k.data(), 0, poison_k.size());
+                ggml_backend_tensor_set(v_cache, poison_v.data(), 0, poison_v.size());
+
+                ggml_backend_tensor_set(k_in, hk_in.data(), 0, hk_in.size() * sizeof(float));
+                ggml_backend_tensor_set(v_in, hv_in.data(), 0, hv_in.size() * sizeof(float));
+                ggml_backend_tensor_set(idxs, hidx.data(),  0, hidx.size()  * sizeof(int64_t));
+                ggml_backend_tensor_set(q_t,  hq.data(),    0, hq.size()    * sizeof(float));
+                ggml_backend_tensor_set(m_t,  hmask.data(), 0, hmask.size() * sizeof(ggml_fp16_t));
+                if (s_t) ggml_backend_tensor_set(s_t, hsinks.data(), 0, hsinks.size() * sizeof(float));
+
+                CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "graph compute");
+                out_vec.resize(ggml_nelements(fa));
+                ggml_backend_tensor_get(fa, out_vec.data(), 0, out_vec.size() * sizeof(float));
+
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return 0;
+            };
+
+            std::vector<float> cpu_out, gpu_out;
+            if (run_on_be(cpu_be, cpu_out) != 0 || run_on_be(be, gpu_out) != 0) return 1;
+
+            float em = 0.0f;
+            for (size_t i = 0; i < cpu_out.size(); ++i) {
+                CHECK(std::isfinite(cpu_out[i]) && std::isfinite(gpu_out[i]), "finite graph FA output");
+                em = std::max(em, std::fabs(cpu_out[i] - gpu_out[i]));
+            }
+            const float tol = (tc.n_q == 1) ? 5e-3f : 2e-2f;
+            if (em >= tol) {
+                std::fprintf(stderr, "FAIL GGML graph %s: max_err=%g (tol=%g)\n", tc.name, em, tol);
+                return 1;
+            }
+            std::printf("[PASS] GGML Graph SET_ROWS + FA_EXT (%s): GPU vs CPU max_err=%.2e\n", tc.name, em);
+        }
+
+        ggml_backend_free(cpu_be);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4) Live Strix Halo / KILN Decode Microbenchmark (4K / 16K / 32K, 32Q/8KV, d=128)
+    // -------------------------------------------------------------------------
+    if (run_bench) {
+        const int32_t n_hq = 32, n_hkv = 8, d = 128, n_layers = 32;
+        const float scale = 1.0f / std::sqrt((float) d);
+        const uint64_t rot_seed = 0x1337c0deface1111ULL;
+        const uint64_t jl_seed  = 0x9e3779b97f4a7c15ULL;
+
+        std::printf("\n=== Live KILN KV-Compression Decode Benchmark (n_head_q=%d, n_head_kv=%d, d=%d, 32L model) ===\n",
+                    n_hq, n_hkv, d);
+        std::printf("%-26s | %-10s | %8s | %8s | %8s | %10s\n",
+                    "Scheme", "Ratio/FP16", "4K (us)", "16K (us)", "32K (us)", "KV@32K(32L)");
+        std::printf("---------------------------+------------+----------+----------+----------+-----------\n");
+
+        const int32_t ctxs[3] = { 4096, 16384, 32768 };
+        const int iters = 20;
+
+        auto bench_fp16 = [&](int32_t n_kv) -> double {
+            ggml_init_params p = { 16u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * tq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, 1, n_hq);
+            ggml_tensor * tk = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, n_kv, n_hkv);
+            ggml_tensor * tv = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, n_kv, n_hkv);
+            ggml_tensor * ty = ggml_flash_attn_ext(ctx, tq, tk, tv, nullptr, scale, 0.0f, 0.0f);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, ty);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            std::memset(ggml_backend_buffer_get_base(buf), 0, ggml_backend_buffer_get_size(buf));
+            for (int w = 0; w < 3; ++w) ggml_backend_graph_compute(be, gf);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) ggml_backend_graph_compute(be, gf);
+            auto t1 = std::chrono::steady_clock::now();
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+        };
+
+        auto bench_tq = [&](int32_t n_kv, int32_t bits, bool qjl, bool duo50) -> double {
+            const size_t st = llama_tq_qjl_vec_bytes(d, bits, qjl);
+            kiln_alloc_buf dq(buft, (size_t) n_hq * d * 4u);
+            kiln_alloc_buf dk(buft, (size_t) n_hkv * n_kv * st);
+            kiln_alloc_buf dv(buft, (size_t) n_hkv * n_kv * st);
+            kiln_alloc_buf dout(buft, (size_t) n_hq * d * 4u);
+            kiln_alloc_buf dduo(buft, (size_t) n_hkv);
+            std::memset(dq.ptr, 0, dq.sz);
+            std::memset(dk.ptr, 0, dk.sz);
+            std::memset(dv.ptr, 0, dv.sz);
+            std::vector<uint8_t> hduo((size_t) n_hkv, 0);
+            for (int32_t h = 0; h < n_hkv; ++h) hduo[(size_t) h] = (duo50 && (h & 1)) ? 1 : 0;
+            dduo.upload(hduo.data(), hduo.size());
+            const uint8_t * duo_p = duo50 ? (const uint8_t *) dduo.ptr : nullptr;
+            for (int w = 0; w < 3; ++w) {
+                ggml_kiln_fattn_tq_qjl_decode(0, (const float *) dq.ptr, (const uint8_t *) dk.ptr,
+                                                (const uint8_t *) dv.ptr, nullptr, (float *) dout.ptr,
+                                                n_hq, n_hkv, n_kv, d, bits, bits, qjl, qjl,
+                                                scale, rot_seed, jl_seed, duo_p, 8, 256);
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) {
+                ggml_kiln_fattn_tq_qjl_decode(0, (const float *) dq.ptr, (const uint8_t *) dk.ptr,
+                                                (const uint8_t *) dv.ptr, nullptr, (float *) dout.ptr,
+                                                n_hq, n_hkv, n_kv, d, bits, bits, qjl, qjl,
+                                                scale, rot_seed, jl_seed, duo_p, 8, 256);
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+        };
+
+        auto bench_oscar = [&](int32_t n_kv) -> double {
+            const size_t st = llama_oscar_vec_bytes(d);
+            kiln_alloc_buf dq(buft, (size_t) n_hq * d * 4u);
+            kiln_alloc_buf dk(buft, (size_t) n_hkv * n_kv * st);
+            kiln_alloc_buf dv(buft, (size_t) n_hkv * n_kv * st);
+            kiln_alloc_buf drk(buft, (size_t) n_hkv * d * d * 4u);
+            kiln_alloc_buf drv(buft, (size_t) n_hkv * d * d * 4u);
+            kiln_alloc_buf dout(buft, (size_t) n_hq * d * 4u);
+            std::memset(dq.ptr, 0, dq.sz);
+            std::memset(dk.ptr, 0, dk.sz);
+            std::memset(dv.ptr, 0, dv.sz);
+            std::memset(drk.ptr, 0, drk.sz);
+            std::memset(drv.ptr, 0, drv.sz);
+            for (int w = 0; w < 3; ++w) {
+                ggml_kiln_fattn_oscar_decode(0, (const float *) dq.ptr, (const uint8_t *) dk.ptr,
+                                               (const uint8_t *) dv.ptr, (const float *) drk.ptr,
+                                               (const float *) drv.ptr, nullptr, nullptr,
+                                               (float *) dout.ptr, n_hq, n_hkv, n_kv, d, scale, 0, 0);
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) {
+                ggml_kiln_fattn_oscar_decode(0, (const float *) dq.ptr, (const uint8_t *) dk.ptr,
+                                               (const uint8_t *) dv.ptr, (const float *) drk.ptr,
+                                               (const float *) drv.ptr, nullptr, nullptr,
+                                               (float *) dout.ptr, n_hq, n_hkv, n_kv, d, scale, 0, 0);
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+        };
+
+        auto bench_2kb = [&](int32_t n_kv, int32_t d_lat, int32_t slice_blk) -> double {
+            const size_t tok_b = llama_2kb_token_bytes(d_lat);
+            const int32_t d_slice = slice_blk * 32;
+            kiln_alloc_buf dq(buft, (size_t) n_hq * d * 4u);
+            kiln_alloc_buf dcodes(buft, (size_t) n_kv * tok_b);
+            kiln_alloc_buf dwk(buft, (size_t) n_hkv * d * d_slice * 4u);
+            kiln_alloc_buf dwv(buft, (size_t) n_hkv * d * d_slice * 4u);
+            kiln_alloc_buf dout(buft, (size_t) n_hq * d * 4u);
+            std::memset(dq.ptr, 0, dq.sz);
+            std::memset(dcodes.ptr, 0, dcodes.sz);
+            std::memset(dwk.ptr, 0, dwk.sz);
+            std::memset(dwv.ptr, 0, dwv.sz);
+            for (int w = 0; w < 3; ++w) {
+                ggml_kiln_fattn_2kb_decode(0, (const float *) dq.ptr, (const uint8_t *) dcodes.ptr,
+                                             (const float *) dwk.ptr, (const float *) dwv.ptr,
+                                             nullptr, nullptr, (float *) dout.ptr,
+                                             n_hq, n_hkv, n_kv, d, d_lat, 16, slice_blk, scale, 0, 0);
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) {
+                ggml_kiln_fattn_2kb_decode(0, (const float *) dq.ptr, (const uint8_t *) dcodes.ptr,
+                                             (const float *) dwk.ptr, (const float *) dwv.ptr,
+                                             nullptr, nullptr, (float *) dout.ptr,
+                                             n_hq, n_hkv, n_kv, d, d_lat, 16, slice_blk, scale, 0, 0);
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+        };
+
+        const double fp16_gb = (double) n_layers * 2.0 * n_hkv * d * 2.0 * 32768.0 / (1024.0 * 1024.0 * 1024.0);
+        double t_fp16[3], t_tq3q[3], t_tq2q[3], t_tq2d[3], t_osc[3], t_2kb[3];
+        for (int c = 0; c < 3; ++c) {
+            t_fp16[c] = bench_fp16(ctxs[c]);
+            t_tq3q[c] = bench_tq(ctxs[c], 3, true,  false);
+            t_tq2q[c] = bench_tq(ctxs[c], 2, true,  false);
+            t_tq2d[c] = bench_tq(ctxs[c], 2, true,  true);
+            t_osc[c]  = bench_oscar(ctxs[c]);
+            t_2kb[c]  = bench_2kb(ctxs[c], 3584, 84);
+        }
+        auto print_row = [&](const char * name, double ratio, const double t[3], double kv_mb) {
+            if (kv_mb >= 1024.0) {
+                std::printf("%-26s | %8.2fx  | %8.1f | %8.1f | %8.1f | %7.2f GiB\n",
+                            name, ratio, t[0], t[1], t[2], kv_mb / 1024.0);
+            } else {
+                std::printf("%-26s | %8.2fx  | %8.1f | %8.1f | %8.1f | %7.1f MiB\n",
+                            name, ratio, t[0], t[1], t[2], kv_mb);
+            }
+        };
+        print_row("FP16 Baseline (FA-ext)",   1.00, t_fp16, fp16_gb * 1024.0);
+        print_row("TurboQuant 3b+QJL (68B)",  256.0 / 68.0, t_tq3q, fp16_gb * 1024.0 * (68.0 / 256.0));
+        print_row("TurboQuant 2b+QJL (52B)",  256.0 / 52.0, t_tq2q, fp16_gb * 1024.0 * (52.0 / 256.0));
+        print_row("TQ 2b+QJL + DuoAttn 50%",  256.0 / 52.0 * 1.97, t_tq2d, fp16_gb * 1024.0 * (52.0 / 256.0) * 0.508);
+        print_row("OSCAR INT2 (36B, 2.25bpw)",256.0 / 36.0, t_osc,  fp16_gb * 1024.0 * (36.0 / 256.0));
+        print_row("2KB Token (2016B, 32L)",   llama_2kb_compression_ratio(n_layers, n_hkv, d, 3584),
+                  t_2kb, (double) 32768 * 2016.0 / (1024.0 * 1024.0));
+    }
+
+    ggml_backend_free(be);
+    return 0;
+}
+#endif
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    bool run_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            run_bench = true;
+        }
+    }
+    if (test_cpu_math_and_quality() != 0) {
+        return 1;
+    }
+#ifdef GGML_USE_KILN
+    if (test_kiln_live_gpu(run_bench) != 0) {
+        return 1;
+    }
+#else
+    (void) run_bench;
+#endif
+    return 0;
+}

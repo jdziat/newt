@@ -79,6 +79,18 @@ void quantize_row_tq4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, i
     quantize_row_tq4_0_ref(x, y, k);
 }
 
+void quantize_row_oscar2(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_oscar2_ref(x, y, k);
+}
+
+void quantize_row_tq2_qjl(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq2_qjl_ref(x, y, k);
+}
+
+void quantize_row_tq3_qjl(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq3_qjl_ref(x, y, k);
+}
+
 // TQ3_0 vec_dot: compute dot product of TQ3_0 (x) and Q8_0 (y) vectors.
 // Generic C implementation - works on all platforms. SIMD variants can be added per-arch.
 void ggml_vec_dot_tq3_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
