@@ -492,6 +492,8 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
+        case GGML_TYPE_PQ4_2:  return GGML_TYPE_PQ4_1;
+        case GGML_TYPE_PQ4_1:  return GGML_TYPE_Q8_0;
         default:
             if (ggml_blck_size(target_type) <= 32) { return GGML_TYPE_COUNT; } // nothing smaller to demote to
             throw std::runtime_error(format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
@@ -507,8 +509,11 @@ static ggml_type compatible_type_for(const ggml_tensor * t, const ggml_type type
     };
 
     if (fits(type)) { return type; }
-    const ggml_type fb = fallback_type_for(type);
-    return fb != GGML_TYPE_COUNT && fits(fb) ? fb : GGML_TYPE_F16;
+    ggml_type fb = fallback_type_for(type);
+    while (fb != GGML_TYPE_COUNT && !fits(fb)) {
+        fb = fallback_type_for(fb);
+    }
+    return fb != GGML_TYPE_COUNT ? fb : GGML_TYPE_F16;
 }
 
 // incompatible tensor shapes are handled here - fallback to a compatible type
@@ -521,6 +526,9 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
         t->name, ncols, qk_k, ggml_type_name(target_type));
 
     ggml_type fallback_type = fallback_type_for(target_type);
+    while (fallback_type != GGML_TYPE_COUNT && ncols % ggml_blck_size(fallback_type) != 0) {
+        fallback_type = fallback_type_for(fallback_type);
+    }
     if (fallback_type == GGML_TYPE_COUNT || ncols % ggml_blck_size(fallback_type) != 0) {
         //
         // the fallback return type is still not compatible for this tensor!
@@ -624,6 +632,9 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             else if (ftype == LLAMA_FTYPE_MOSTLY_PQ4_1) {
                 new_type = GGML_TYPE_Q8_0; // PQ4_1 output uses Q8_0 fallback
             }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ4_2) {
+                new_type = GGML_TYPE_Q8_0; // PQ4_2 output uses Q8_0 fallback (override via --output-tensor-type PQ4_2)
+            }
             else if (arch == LLM_ARCH_FALCON || nx % qk_k != 0) {
                 new_type = GGML_TYPE_Q8_0;
             }
@@ -673,6 +684,9 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             }
             else if (ftype == LLAMA_FTYPE_MOSTLY_PQ4_1) {
                 new_type = GGML_TYPE_Q8_0; // PQ4_1 embedding uses Q8_0 fallback
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_PQ4_2) {
+                new_type = GGML_TYPE_Q8_0; // PQ4_2 embedding uses Q8_0 fallback (override via --token-embedding-type PQ4_2)
             }
         }
     } else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S ||
@@ -849,9 +863,9 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
         const bool named = std::strcmp(tensor->name, "per_layer_token_embd.weight") == 0 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT;
-        if (!named) { return params->token_embedding_type; }
+        if (!named) { return tensor_type_fallback(qs, tensor, params->token_embedding_type); }
     }
-    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return params->output_tensor_type; }
+    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return tensor_type_fallback(qs, tensor, params->output_tensor_type); }
 
     ggml_type new_type = default_type;
 
@@ -3393,6 +3407,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_PQ3_0:     return GGML_TYPE_PQ3_0;
         case LLAMA_FTYPE_MOSTLY_PQ4_0:     return GGML_TYPE_PQ4_0;
         case LLAMA_FTYPE_MOSTLY_PQ4_1:     return GGML_TYPE_PQ4_1;
+        case LLAMA_FTYPE_MOSTLY_PQ4_2:     return GGML_TYPE_PQ4_2;
 
         // K-quants
         case LLAMA_FTYPE_MOSTLY_Q2_K_S:

@@ -101,6 +101,14 @@ GGML_API void ggml_vec_dot_pq4_1_f32(int n, float * GGML_RESTRICT s, size_t bs,
         const void * GGML_RESTRICT vx, size_t bx,
         const void * GGML_RESTRICT vy, size_t by, int nrc);
 
+// PQ4_2: Pre-Scaled Octo-16 INT8 Lloyd-Max + Rademacher FWHT-128 (QK=256, 144 B, 4.50 bpw)
+GGML_API void dequantize_row_pq4_2(const block_pq4_2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void quantize_row_pq4_2_ref(const float * GGML_RESTRICT x, block_pq4_2 * GGML_RESTRICT y, int64_t k);
+GGML_API size_t quantize_pq4_2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix);
+GGML_API void ggml_vec_dot_pq4_2_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc);
+
 // OSCAR2: Online FWHT-128 rotated clipped INT2 KV cache (2.25 bpw, 36B / 128 elems)
 GGML_API void dequantize_row_oscar2(const block_oscar2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_oscar2_ref(const float * GGML_RESTRICT x, block_oscar2 * GGML_RESTRICT y, int64_t k);

@@ -569,6 +569,7 @@ std::string gguf_file_type_label(uint32_t ft) {
         case 49: return "PQ4_0";
         case 50: return "PQ4_1";
         case 143: return "PTQ1_0";
+        case 210: return "PQ4_2";
         default: return "TYPE_" + std::to_string(ft);
     }
 }

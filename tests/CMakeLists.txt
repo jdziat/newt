@@ -2634,3 +2634,13 @@ target_include_directories(test-pq4-1-quant PRIVATE
 target_link_libraries(test-pq4-1-quant PRIVATE ggml Threads::Threads)
 add_test(NAME test-pq4-1-quant COMMAND $<TARGET_FILE:test-pq4-1-quant>)
 set_property(TEST test-pq4-1-quant PROPERTY LABELS "main")
+
+# test-pq4-2-quant - PQ4_2 Octo-16 INT8 Lloyd-Max + Rademacher FWHT-128, imatrix LDLQ+CD, and AVX-512 vec_dot parity
+add_executable(test-pq4-2-quant test-pq4-2-quant.cpp)
+target_compile_features(test-pq4-2-quant PRIVATE cxx_std_17)
+target_include_directories(test-pq4-2-quant PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-pq4-2-quant PRIVATE ggml Threads::Threads)
+add_test(NAME test-pq4-2-quant COMMAND $<TARGET_FILE:test-pq4-2-quant>)
+set_property(TEST test-pq4-2-quant PROPERTY LABELS "main")

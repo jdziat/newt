@@ -840,6 +840,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_pq4_1,
         .from_float_ref           = (ggml_from_float_t) quantize_row_pq4_1_ref,
     },
+    [GGML_TYPE_PQ4_2] = {
+        .type_name                = "pq4_2",
+        .blck_size                = QK_PQ4_2,
+        .type_size                = sizeof(block_pq4_2),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_pq4_2,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_pq4_2_ref,
+    },
     [GGML_TYPE_OSCAR2] = {
         .type_name                = "oscar2",
         .blck_size                = QK_OSCAR2,
@@ -1679,6 +1687,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_PQ3_0:         wtype = GGML_TYPE_PQ3_0; break;
         case GGML_FTYPE_MOSTLY_PQ4_0:         wtype = GGML_TYPE_PQ4_0; break;
         case GGML_FTYPE_MOSTLY_PQ4_1:         wtype = GGML_TYPE_PQ4_1; break;
+        case GGML_FTYPE_MOSTLY_PQ4_2:         wtype = GGML_TYPE_PQ4_2; break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
         case GGML_FTYPE_MOSTLY_Q3_K:          wtype = GGML_TYPE_Q3_K;  break;
         case GGML_FTYPE_MOSTLY_Q4_K:          wtype = GGML_TYPE_Q4_K;  break;
@@ -11605,6 +11614,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_PQ3_0:   result = quantize_pq3_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_PQ4_0:   result = quantize_pq4_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_PQ4_1:   result = quantize_pq4_1  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_PQ4_2:   result = quantize_pq4_2  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_OSCAR2:  result = quantize_oscar2 (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ2_QJL: result = quantize_tq2_qjl(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ3_QJL: result = quantize_tq3_qjl(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

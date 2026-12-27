@@ -354,6 +354,78 @@ typedef struct {
 static_assert(sizeof(block_pq4_1) == sizeof(ggml_half) + QK_PQ4_1/2, "wrong pq4_1 block size");
 // sizeof = 2 + 64 = 66 bytes per 128 elements = 4.125 bpw
 
+// PQ4_2: Pre-Scaled Octo-16 INT8-Quantized Gaussian Lloyd-Max in Rademacher-Hadamard (H_128 * D) domain.
+// Superblock: 2 x 128-element rotated halves = 256 weights, 144 bytes = 4.50 bpw (16B-multiple stride, Q4_K byte parity).
+// Nibble layout per 8-byte micro-block s (0..7): low nibbles = elem[16*s + 0..7], high nibbles = elem[16*s + 8..15].
+// Nibble encoding: bits 2:0 = magnitude index (0..7) into PQ4_2_MAG_LUT[sc_idx], bit 3 = sign (1 => negative).
+#define QK_PQ4_2     256
+#define QK_PQ4_2_ROT 128
+#define QK_PQ4_2_SUB  16
+#define QR_PQ4_2       2
+#define QI_PQ4_2     (QK_PQ4_2 / (4 * QR_PQ4_2))  // = 32
+
+// Canonical balanced 128-bit Rademacher sign mask D (seed=0x50513432524F5442ULL, popcount=64, zero DC sum).
+// bit i == 1 => negate element i before FWHT-128 (and after inverse FWHT-128).
+#define PQ4_2_ROT_SEED      0x50513432524F5442ULL
+#define PQ4_2_SGN_B0        0xD23F7632D5A3CC0CULL
+#define PQ4_2_SGN_B1        0xF06A95C1AD97C152ULL
+#define PQ4_2_SGN_CONTIG_0  0x8D76BAD0u
+#define PQ4_2_SGN_CONTIG_1  0xB0917F30u
+#define PQ4_2_SGN_CONTIG_2  0xA65A9CCDu
+#define PQ4_2_SGN_CONTIG_3  0x9AE890ADu
+#define PQ4_2_SGN_STRIDED_0 0xD5A3CC0Cu
+#define PQ4_2_SGN_STRIDED_1 0xD23F7632u
+#define PQ4_2_SGN_STRIDED_2 0xAD97C152u
+#define PQ4_2_SGN_STRIDED_3 0xF06A95C1u
+
+typedef struct {
+    float    d[2];                  // Bytes   0..  7: FP32 super-scales for halves 0..127 and 128..255
+    uint32_t sc[2];                 // Bytes   8.. 15: 8 x 4-bit micro-block scale indices per half
+    uint8_t  qs[QK_PQ4_2 / 2];      // Bytes  16..143: 16 x 8-byte contiguous micro-blocks (offset 16 inside each 144B block)
+} block_pq4_2;
+static_assert(sizeof(block_pq4_2) == 2*sizeof(float) + 2*sizeof(uint32_t) + QK_PQ4_2/2, "wrong pq4_2 block size");
+
+#if defined(GGML_COMMON_DECL_C) || defined(GGML_COMMON_DECL_CPP)
+// Pre-scaled 16-level INT8 Gaussian Lloyd-Max positive magnitudes (128 bytes total, all entries >= 1 for carry-free SWAR neg).
+static const uint8_t PQ4_2_MAG_LUT[16][8] = {
+    { 1,  1,  2,  3,  4,  5,  6,   8 }, // sc= 0 ( 2/32)
+    { 1,  3,  6,  8, 11, 14, 18,  23 }, // sc= 1 ( 6/32)
+    { 2,  5,  8, 12, 16, 21, 26,  35 }, // sc= 2 ( 9/32)
+    { 2,  7, 11, 16, 21, 27, 35,  47 }, // sc= 3 (12/32)
+    { 3,  8, 13, 19, 25, 32, 41,  54 }, // sc= 4 (14/32)
+    { 3,  9, 15, 22, 29, 37, 47,  62 }, // sc= 5 (16/32)
+    { 3, 10, 16, 23, 30, 39, 50,  66 }, // sc= 6 (17/32)
+    { 3, 10, 17, 24, 32, 41, 53,  70 }, // sc= 7 (18/32)
+    { 4, 11, 18, 26, 34, 43, 56,  74 }, // sc= 8 (19/32)
+    { 4, 11, 19, 27, 36, 46, 59,  78 }, // sc= 9 (20/32)
+    { 4, 12, 21, 30, 39, 50, 65,  85 }, // sc=10 (22/32)
+    { 5, 14, 23, 32, 43, 55, 71,  93 }, // sc=11 (24/32)
+    { 5, 15, 24, 35, 46, 59, 76, 101 }, // sc=12 (26/32)
+    { 5, 16, 26, 38, 50, 64, 82, 109 }, // sc=13 (28/32)
+    { 6, 17, 28, 40, 53, 68, 88, 116 }, // sc=14 (30/32)
+    { 6, 18, 30, 43, 57, 73, 94, 124 }, // sc=15 (32/32)
+};
+
+static const uint32_t PQ4_2_MAG_LUT_U32[16][2] = {
+    { 0x03020101u, 0x08060504u },
+    { 0x08060301u, 0x17120E0Bu },
+    { 0x0C080502u, 0x231A1510u },
+    { 0x100B0702u, 0x2F231B15u },
+    { 0x130D0803u, 0x36292019u },
+    { 0x160F0903u, 0x3E2F251Du },
+    { 0x17100A03u, 0x4232271Eu },
+    { 0x18110A03u, 0x46352920u },
+    { 0x1A120B04u, 0x4A382B22u },
+    { 0x1B130B04u, 0x4E3B2E24u },
+    { 0x1E150C04u, 0x55413227u },
+    { 0x20170E05u, 0x5D47372Bu },
+    { 0x23180F05u, 0x654C3B2Eu },
+    { 0x261A1005u, 0x6D524032u },
+    { 0x281C1106u, 0x74584435u },
+    { 0x2B1E1206u, 0x7C5E4939u },
+};
+#endif
+
 // Canonical seeds and clipping parameter shared by CPU and GPU KV-compression kernels.
 #define GGML_KV_TQ_ROT_SEED       0x5451325f524f5431ULL
 #define GGML_KV_TQ_JL_SEED        0x5451325f514a4c31ULL

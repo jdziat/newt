@@ -8344,6 +8344,7 @@ class GGMLQuantizationType(IntEnum):
     PQ4_0   = 49
     PQ4_1   = 50
     PTQ1_0  = 143
+    PQ4_2   = 210
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -8410,6 +8411,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_PQ4_0         = 49  # except 1d tensors
     MOSTLY_PQ4_1         = 50  # except 1d tensors
     MOSTLY_PTQ1_0        = 143 # except 1d tensors
+    MOSTLY_PQ4_2         = 210 # except 1d tensors (4.50 bpw, QK=256, 16B-aligned)
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -8623,6 +8625,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.PQ4_0:   (32, 18),   # PolarQuant QK=32: dr(2) + qs[16] = 18 bytes (same as TQ4_0)
     GGMLQuantizationType.PQ4_1:   (128, 66),  # PolarQuant QK=128: dr(2) + qs[64] = 66 bytes (4.125 bpw)
     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
+    GGMLQuantizationType.PQ4_2:   (256, 144), # PQ4_2 QK=256: d[2](8) + sc[2](8) + qs[128] = 144 bytes (4.50 bpw)
 }
 
 

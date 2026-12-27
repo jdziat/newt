@@ -1482,6 +1482,602 @@ void ggml_vec_dot_pq4_1_f32(int n, float * GGML_RESTRICT s, size_t bs,
     }
 }
 
+// -----------------------------------------------------------------------------
+// PQ4_2: Pre-Scaled Octo-16 INT8 Gaussian Lloyd-Max + Rademacher FWHT-128
+//   QK=256 (2 x 128 rotated halves), 144 B/superblock = 4.50 bpw (16B-aligned)
+// -----------------------------------------------------------------------------
+
+static const uint8_t PQ4_2_SC_LADDER[16] = {
+    2, 6, 9, 12, 14, 16, 17, 18, 19, 20, 22, 24, 26, 28, 30, 32
+};
+
+static inline void pq4_2_apply_signs(float * GGML_RESTRICT x) {
+    const uint64_t b0 = PQ4_2_SGN_B0;
+    const uint64_t b1 = PQ4_2_SGN_B1;
+    for (int i = 0; i < 64; ++i) {
+        if ((b0 >> i) & 1ULL) {
+            x[i] = -x[i];
+        }
+        if ((b1 >> i) & 1ULL) {
+            x[i + 64] = -x[i + 64];
+        }
+    }
+}
+
+static inline uint8_t pq4_2_snap_nibble(float val, float inv_d, const uint8_t lut[8], int8_t * out_v) {
+    const float u2 = 2.0f * fabsf(val) * inv_d;
+    int m = 0;
+    m += (u2 > (float) (lut[0] + lut[1]));
+    m += (u2 > (float) (lut[1] + lut[2]));
+    m += (u2 > (float) (lut[2] + lut[3]));
+    m += (u2 > (float) (lut[3] + lut[4]));
+    m += (u2 > (float) (lut[4] + lut[5]));
+    m += (u2 > (float) (lut[5] + lut[6]));
+    m += (u2 > (float) (lut[6] + lut[7]));
+    const uint8_t sgn = (val < 0.0f) ? 8u : 0u;
+    *out_v = sgn ? -(int8_t) lut[m] : (int8_t) lut[m];
+    return (uint8_t) ((uint8_t) m | sgn);
+}
+
+static void pq4_2_pack_half(uint8_t * GGML_RESTRICT out_qs, const uint8_t q[QK_PQ4_2_ROT]) {
+    for (int s = 0; s < 8; ++s) {
+        const uint8_t * qs = q + s * 16;
+        uint8_t * dst = out_qs + s * 8;
+        for (int j = 0; j < 8; ++j) {
+            dst[j] = (uint8_t) ((qs[j] & 0x0Fu) | ((qs[j + 8] & 0x0Fu) << 4));
+        }
+    }
+}
+
+static void pq4_2_quantize_half_fast(
+        const float * GGML_RESTRICT w_half,
+        float * out_d, uint32_t * out_sc, uint8_t * GGML_RESTRICT out_qs,
+        float * out_y_rot, uint8_t * out_sc_arr, int8_t * out_v_arr, uint8_t * out_q_arr) {
+    float y[QK_PQ4_2_ROT];
+    for (int i = 0; i < QK_PQ4_2_ROT; ++i) {
+        if (!isfinite(w_half[i])) {
+            *out_d  = 0.0f;
+            *out_sc = 0u;
+            memset(out_qs, 0, QK_PQ4_2_ROT / 2);
+            if (out_y_rot) { memset(out_y_rot, 0, sizeof(y)); }
+            return;
+        }
+        y[i] = w_half[i];
+    }
+    pq4_2_apply_signs(y);
+    fwht_n(y, QK_PQ4_2_ROT);
+    if (out_y_rot) {
+        memcpy(out_y_rot, y, sizeof(y));
+    }
+
+    float e2 = 0.0f;
+    for (int i = 0; i < QK_PQ4_2_ROT; ++i) {
+        e2 += y[i] * y[i];
+    }
+    if (e2 == 0.0f || !isfinite(e2)) {
+        *out_d  = 0.0f;
+        *out_sc = 0u;
+        memset(out_qs, 0, QK_PQ4_2_ROT / 2);
+        return;
+    }
+
+    // 1. Per-16-element micro-block initial scale estimation via 7-point Gaussian clip sweep
+    static const float kRhos[7] = { 2.10f, 2.35f, 2.60f, 2.80f, 3.00f, 3.25f, 3.50f };
+    float ds_opt[8];
+    float d_max = 0.0f;
+    for (int s = 0; s < 8; ++s) {
+        const float * ys = y + s * 16;
+        float sum2 = 0.0f;
+        for (int r = 0; r < 16; ++r) {
+            sum2 += ys[r] * ys[r];
+        }
+        if (sum2 == 0.0f) {
+            ds_opt[s] = 0.0f;
+            continue;
+        }
+        const float rms = sqrtf(sum2 * (1.0f / 16.0f));
+        float best_obj = FLT_MAX;
+        float best_ds  = rms * (2.733f / 124.0f);
+        for (int ri = 0; ri < 7; ++ri) {
+            const float d_try = (kRhos[ri] * rms) * (1.0f / 124.0f);
+            if (d_try <= 0.0f) {
+                continue;
+            }
+            const float inv_d = 1.0f / d_try;
+            float dot_yv = 0.0f;
+            float dot_vv = 0.0f;
+            for (int r = 0; r < 16; ++r) {
+                int8_t v;
+                (void) pq4_2_snap_nibble(ys[r], inv_d, PQ4_2_MAG_LUT[15], &v);
+                dot_yv += ys[r] * (float) v;
+                dot_vv += (float) (v * v);
+            }
+            if (dot_vv <= 0.0f) {
+                continue;
+            }
+            const float d_ls = dot_yv / dot_vv;
+            const float obj  = d_ls * (d_ls * dot_vv - 2.0f * dot_yv);
+            if (obj < best_obj) {
+                best_obj = obj;
+                best_ds  = d_ls;
+            }
+        }
+        ds_opt[s] = best_ds > 0.0f ? best_ds : 0.0f;
+        if (ds_opt[s] > d_max) {
+            d_max = ds_opt[s];
+        }
+    }
+    if (d_max <= 0.0f || !isfinite(d_max)) {
+        *out_d  = 0.0f;
+        *out_sc = 0u;
+        memset(out_qs, 0, QK_PQ4_2_ROT / 2);
+        return;
+    }
+
+    // 2. Joint FP32 super-scale & 4-bit micro-block ladder search
+    static const float kAlphas[5] = { 0.92f, 0.96f, 1.00f, 1.04f, 1.08f };
+    float   best_total_obj = FLT_MAX;
+    float   d_best         = d_max;
+    uint8_t sc_best[8]     = { 0 };
+    uint8_t q_best[QK_PQ4_2_ROT];
+    int8_t  v_best[QK_PQ4_2_ROT];
+    memset(q_best, 0, sizeof(q_best));
+    memset(v_best, 0, sizeof(v_best));
+
+    for (int ai = 0; ai < 5; ++ai) {
+        const float d0     = kAlphas[ai] * d_max;
+        const float inv_d0 = 1.0f / d0;
+        uint8_t sc_cand[8];
+        uint8_t q_cand[QK_PQ4_2_ROT];
+        int8_t  v_cand[QK_PQ4_2_ROT];
+        float sum_yv = 0.0f;
+        float sum_vv = 0.0f;
+
+        for (int s = 0; s < 8; ++s) {
+            const float * ys = y + s * 16;
+            const float target_sc = 32.0f * ds_opt[s] * inv_d0;
+            int idx0 = 0;
+            float best_dist = fabsf((float) PQ4_2_SC_LADDER[0] - target_sc);
+            for (int k = 1; k < 16; ++k) {
+                const float dist = fabsf((float) PQ4_2_SC_LADDER[k] - target_sc);
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    idx0 = k;
+                }
+            }
+            const int lo = idx0 > 0  ? idx0 - 1 : 0;
+            const int hi = idx0 < 15 ? idx0 + 1 : 15;
+            float   best_sub_err = FLT_MAX;
+            int     best_sc      = idx0;
+            uint8_t sub_q[16] = { 0 };
+            int8_t  sub_v[16] = { 0 };
+            float   sub_yv = 0.0f;
+            float   sub_vv = 0.0f;
+            for (int sc_try = lo; sc_try <= hi; ++sc_try) {
+                uint8_t cq[16];
+                int8_t  cv[16];
+                float err = 0.0f;
+                float cyv = 0.0f;
+                float cvv = 0.0f;
+                for (int r = 0; r < 16; ++r) {
+                    cq[r] = pq4_2_snap_nibble(ys[r], inv_d0, PQ4_2_MAG_LUT[sc_try], &cv[r]);
+                    const float diff = ys[r] - d0 * (float) cv[r];
+                    err += diff * diff;
+                    cyv += ys[r] * (float) cv[r];
+                    cvv += (float) (cv[r] * cv[r]);
+                }
+                if (err < best_sub_err) {
+                    best_sub_err = err;
+                    best_sc      = sc_try;
+                    sub_yv       = cyv;
+                    sub_vv       = cvv;
+                    memcpy(sub_q, cq, sizeof(sub_q));
+                    memcpy(sub_v, cv, sizeof(sub_v));
+                }
+            }
+            sc_cand[s] = (uint8_t) best_sc;
+            memcpy(q_cand + s * 16, sub_q, 16);
+            memcpy(v_cand + s * 16, sub_v, 16);
+            sum_yv += sub_yv;
+            sum_vv += sub_vv;
+        }
+        if (sum_vv <= 0.0f) {
+            continue;
+        }
+        const float d_refit = sum_yv / sum_vv;
+        if (d_refit <= 0.0f || !isfinite(d_refit)) {
+            continue;
+        }
+        const float total_obj = d_refit * (d_refit * sum_vv - 2.0f * sum_yv);
+        if (total_obj < best_total_obj) {
+            best_total_obj = total_obj;
+            d_best         = d_refit;
+            memcpy(sc_best, sc_cand, sizeof(sc_best));
+            memcpy(q_best, q_cand, sizeof(q_best));
+            memcpy(v_best, v_cand, sizeof(v_best));
+        }
+    }
+
+    uint32_t sc_word = 0u;
+    for (int s = 0; s < 8; ++s) {
+        sc_word |= ((uint32_t) (sc_best[s] & 0x0Fu)) << (4 * s);
+    }
+    *out_d  = d_best;
+    *out_sc = sc_word;
+    pq4_2_pack_half(out_qs, q_best);
+    if (out_sc_arr) { memcpy(out_sc_arr, sc_best, sizeof(sc_best)); }
+    if (out_v_arr)  { memcpy(out_v_arr,  v_best,  sizeof(v_best)); }
+    if (out_q_arr)  { memcpy(out_q_arr,  q_best,  sizeof(q_best)); }
+}
+
+typedef struct {
+    bool  active;
+    float H_tilde[QK_PQ4_2_ROT * QK_PQ4_2_ROT]; // H_128 * diag(h / h_bar) * H_128 + 1e-4 * I
+    float U_unit[QK_PQ4_2_ROT * QK_PQ4_2_ROT];  // Unit upper-triangular factor of U^T U = H_tilde
+} pq4_2_hessian_block;
+
+static void pq4_2_build_hessian_block(const float * GGML_RESTRICT qw128, pq4_2_hessian_block * hb) {
+    float h[QK_PQ4_2_ROT];
+    float h_sum = 0.0f;
+    float h_max = 0.0f;
+    float h_min = FLT_MAX;
+    for (int j = 0; j < QK_PQ4_2_ROT; ++j) {
+        const float wj = (isfinite(qw128[j]) && qw128[j] > 0.0f) ? qw128[j] : 0.0f;
+        h[j] = wj;
+        if (wj > h_max) { h_max = wj; }
+        if (wj < h_min) { h_min = wj; }
+    }
+    if (h_max <= 0.0f || (h_min > 0.0f && (h_max / h_min) < 1.2f)) {
+        hb->active = false;
+        return;
+    }
+    // Scale-normalize by h_max first to prevent sum overflow on large imatrix counts, then rescale to mean=1
+    const float inv_hmax = 1.0f / h_max;
+    for (int j = 0; j < QK_PQ4_2_ROT; ++j) {
+        h[j] *= inv_hmax;
+        h_sum += h[j];
+    }
+    const float inv_hbar = (float) QK_PQ4_2_ROT / h_sum;
+    for (int j = 0; j < QK_PQ4_2_ROT; ++j) {
+        h[j] *= inv_hbar;
+    }
+
+    // Form H_tilde = H_128 * diag(h) * H_128 + 1e-4 * I (note D * diag(h) * D == diag(h))
+    float col[QK_PQ4_2_ROT];
+    for (int c = 0; c < QK_PQ4_2_ROT; ++c) {
+        memset(col, 0, sizeof(col));
+        col[c] = 1.0f;
+        fwht_n(col, QK_PQ4_2_ROT);
+        for (int j = 0; j < QK_PQ4_2_ROT; ++j) {
+            col[j] *= h[j];
+        }
+        fwht_n(col, QK_PQ4_2_ROT);
+        col[c] += 1e-4f;
+        memcpy(hb->H_tilde + c * QK_PQ4_2_ROT, col, sizeof(col));
+    }
+
+    // Standard lower-triangular Cholesky H_tilde = L * L^T, then U = L^T satisfies U^T U = H_tilde
+    float L[QK_PQ4_2_ROT * QK_PQ4_2_ROT];
+    memset(L, 0, sizeof(L));
+    for (int i = 0; i < QK_PQ4_2_ROT; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            float sum = hb->H_tilde[i * QK_PQ4_2_ROT + j];
+            for (int k = 0; k < j; ++k) {
+                sum -= L[i * QK_PQ4_2_ROT + k] * L[j * QK_PQ4_2_ROT + k];
+            }
+            if (i == j) {
+                L[i * QK_PQ4_2_ROT + j] = sqrtf(sum > 1e-12f ? sum : 1e-12f);
+            } else {
+                L[i * QK_PQ4_2_ROT + j] = sum / L[j * QK_PQ4_2_ROT + j];
+            }
+        }
+    }
+    memset(hb->U_unit, 0, sizeof(hb->U_unit));
+    for (int i = 0; i < QK_PQ4_2_ROT; ++i) {
+        const float inv_diag = 1.0f / L[i * QK_PQ4_2_ROT + i];
+        hb->U_unit[i * QK_PQ4_2_ROT + i] = 1.0f;
+        for (int j = i + 1; j < QK_PQ4_2_ROT; ++j) {
+            hb->U_unit[i * QK_PQ4_2_ROT + j] = L[j * QK_PQ4_2_ROT + i] * inv_diag;
+        }
+    }
+    hb->active = true;
+}
+
+static void pq4_2_quantize_half_ldlq(
+        const float * GGML_RESTRICT w_half,
+        const pq4_2_hessian_block * GGML_RESTRICT hb,
+        float * out_d, uint32_t * out_sc, uint8_t * GGML_RESTRICT out_qs) {
+    float   y[QK_PQ4_2_ROT];
+    uint8_t sc_arr[8];
+    int8_t  v_init[QK_PQ4_2_ROT];
+    uint8_t q_init[QK_PQ4_2_ROT];
+    float   d_init = 0.0f;
+    uint32_t sc_word = 0u;
+
+    pq4_2_quantize_half_fast(w_half, &d_init, &sc_word, out_qs, y, sc_arr, v_init, q_init);
+    if (!hb || !hb->active || d_init <= 0.0f || !isfinite(d_init)) {
+        *out_d  = d_init;
+        *out_sc = sc_word;
+        return;
+    }
+
+    // Helper: evaluate weighted rotated error e^T H_tilde e
+    float d_cur = d_init;
+    float inv_d = 1.0f / d_cur;
+    int8_t  v[QK_PQ4_2_ROT];
+    uint8_t q[QK_PQ4_2_ROT];
+    float   err[QK_PQ4_2_ROT]; // y_i - y_hat_i
+
+    // 1. Backward Babai / LDLQ feedback rounding (i = 127 down to 0)
+    for (int i = QK_PQ4_2_ROT - 1; i >= 0; --i) {
+        const float * urow = hb->U_unit + i * QK_PQ4_2_ROT;
+        float fb = 0.0f;
+        for (int j = i + 1; j < QK_PQ4_2_ROT; ++j) {
+            fb += urow[j] * err[j];
+        }
+        const float y_target = y[i] + fb;
+        q[i]   = pq4_2_snap_nibble(y_target, inv_d, PQ4_2_MAG_LUT[sc_arr[i >> 4]], &v[i]);
+        err[i] = y[i] - d_cur * (float) v[i];
+    }
+
+    // 2. Two passes of exact rotated-Hessian coordinate descent + closed-form weighted FP32 d refit
+    //    g = H_tilde * (y_hat - y) = -H_tilde * err; exact diag(H_tilde) == 1.0001
+    float g[QK_PQ4_2_ROT];
+    for (int pass = 0; pass < 2; ++pass) {
+        // Compute gradient g = H_tilde * (d_cur * v - y)
+        float e_hat[QK_PQ4_2_ROT];
+        for (int j = 0; j < QK_PQ4_2_ROT; ++j) {
+            e_hat[j] = d_cur * (float) v[j] - y[j];
+        }
+        for (int i = 0; i < QK_PQ4_2_ROT; ++i) {
+            const float * hrow = hb->H_tilde + i * QK_PQ4_2_ROT;
+            float s = 0.0f;
+            for (int j = 0; j < QK_PQ4_2_ROT; ++j) {
+                s += hrow[j] * e_hat[j];
+            }
+            g[i] = s;
+        }
+
+        inv_d = 1.0f / d_cur;
+        for (int i = 0; i < QK_PQ4_2_ROT; ++i) {
+            const float h_ii     = hb->H_tilde[i * QK_PQ4_2_ROT + i];
+            const float y_star   = d_cur * (float) v[i] - g[i] / h_ii;
+            int8_t v_new;
+            const uint8_t q_new  = pq4_2_snap_nibble(y_star, inv_d, PQ4_2_MAG_LUT[sc_arr[i >> 4]], &v_new);
+            if (v_new != v[i]) {
+                const float delta = d_cur * (float) (v_new - v[i]);
+                v[i] = v_new;
+                q[i] = q_new;
+                const float * hcol = hb->H_tilde + i * QK_PQ4_2_ROT;
+                for (int k = 0; k < QK_PQ4_2_ROT; ++k) {
+                    g[k] += delta * hcol[k];
+                }
+            }
+        }
+
+        // Closed-form weighted FP32 super-scale refit: d = (v^T H_tilde y) / (v^T H_tilde v)
+        float num = 0.0f;
+        float den = 0.0f;
+        for (int i = 0; i < QK_PQ4_2_ROT; ++i) {
+            const float * hrow = hb->H_tilde + i * QK_PQ4_2_ROT;
+            float hv = 0.0f;
+            for (int j = 0; j < QK_PQ4_2_ROT; ++j) {
+                hv += hrow[j] * (float) v[j];
+            }
+            num += hv * y[i];
+            den += hv * (float) v[i];
+        }
+        if (den > 0.0f) {
+            const float d_opt = num / den;
+            if (d_opt > 0.0f && isfinite(d_opt)) {
+                d_cur = d_opt;
+            }
+        }
+    }
+
+    // Monotonic guard: keep LDLQ+CD result only if it strictly beats fast unweighted init under H_tilde
+    float err_init = 0.0f;
+    float err_ldlq = 0.0f;
+    float e0[QK_PQ4_2_ROT], e1[QK_PQ4_2_ROT];
+    for (int i = 0; i < QK_PQ4_2_ROT; ++i) {
+        e0[i] = d_init * (float) v_init[i] - y[i];
+        e1[i] = d_cur  * (float) v[i]      - y[i];
+    }
+    for (int i = 0; i < QK_PQ4_2_ROT; ++i) {
+        const float * hrow = hb->H_tilde + i * QK_PQ4_2_ROT;
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int j = 0; j < QK_PQ4_2_ROT; ++j) {
+            s0 += hrow[j] * e0[j];
+            s1 += hrow[j] * e1[j];
+        }
+        err_init += e0[i] * s0;
+        err_ldlq += e1[i] * s1;
+    }
+
+    if (err_ldlq < err_init) {
+        *out_d  = d_cur;
+        *out_sc = sc_word;
+        pq4_2_pack_half(out_qs, q);
+    } else {
+        *out_d  = d_init;
+        *out_sc = sc_word;
+    }
+}
+
+void quantize_row_pq4_2_ref(const float * GGML_RESTRICT x, block_pq4_2 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PQ4_2 == 0);
+    const int64_t nb = k / QK_PQ4_2;
+    for (int64_t sb = 0; sb < nb; ++sb) {
+        const float * xsb = x + sb * QK_PQ4_2;
+        pq4_2_quantize_half_fast(xsb,                &y[sb].d[0], &y[sb].sc[0], y[sb].qs,      NULL, NULL, NULL, NULL);
+        pq4_2_quantize_half_fast(xsb + QK_PQ4_2_ROT, &y[sb].d[1], &y[sb].sc[1], y[sb].qs + 64, NULL, NULL, NULL, NULL);
+    }
+}
+
+size_t quantize_pq4_2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    assert(n_per_row % QK_PQ4_2 == 0);
+    const size_t row_size = ggml_row_size(GGML_TYPE_PQ4_2, n_per_row);
+    if (!quant_weights) {
+        quantize_row_pq4_2_ref(src, (block_pq4_2 *) dst, nrow * n_per_row);
+        return nrow * row_size;
+    }
+
+    const int64_t n_halves = n_per_row / QK_PQ4_2_ROT;
+    pq4_2_hessian_block * hblocks = (pq4_2_hessian_block *) malloc((size_t) n_halves * sizeof(pq4_2_hessian_block));
+    if (!hblocks) {
+        quantize_row_pq4_2_ref(src, (block_pq4_2 *) dst, nrow * n_per_row);
+        return nrow * row_size;
+    }
+
+    for (int64_t hb = 0; hb < n_halves; ++hb) {
+        pq4_2_build_hessian_block(quant_weights + hb * QK_PQ4_2_ROT, &hblocks[hb]);
+    }
+
+    const int64_t nb = n_per_row / QK_PQ4_2;
+    char * dst_bytes = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        const float * xrow = src + row * n_per_row;
+        block_pq4_2 * yrow = (block_pq4_2 *) (dst_bytes + row * row_size);
+        for (int64_t sb = 0; sb < nb; ++sb) {
+            const float * xsb = xrow + sb * QK_PQ4_2;
+            pq4_2_quantize_half_ldlq(xsb,                &hblocks[2 * sb + 0], &yrow[sb].d[0], &yrow[sb].sc[0], yrow[sb].qs);
+            pq4_2_quantize_half_ldlq(xsb + QK_PQ4_2_ROT, &hblocks[2 * sb + 1], &yrow[sb].d[1], &yrow[sb].sc[1], yrow[sb].qs + 64);
+        }
+    }
+
+    free(hblocks);
+    return nrow * row_size;
+}
+
+void dequantize_row_pq4_2(const block_pq4_2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PQ4_2 == 0);
+    const int64_t nb = k / QK_PQ4_2;
+    float tmp[QK_PQ4_2_ROT];
+
+    for (int64_t sb = 0; sb < nb; ++sb) {
+        for (int b = 0; b < 2; ++b) {
+            const float    d  = x[sb].d[b];
+            const uint32_t sc = x[sb].sc[b];
+            const uint8_t * qs = x[sb].qs + b * 64;
+            float * out = y + sb * QK_PQ4_2 + b * QK_PQ4_2_ROT;
+
+            if (d == 0.0f) {
+                memset(out, 0, QK_PQ4_2_ROT * sizeof(float));
+                continue;
+            }
+            for (int s = 0; s < 8; ++s) {
+                const uint8_t * lut = PQ4_2_MAG_LUT[(sc >> (4 * s)) & 0x0Fu];
+                const uint8_t * p   = qs + s * 8;
+                float * dst         = tmp + s * 16;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t q0 = p[j] & 0x0Fu;
+                    const uint8_t q1 = p[j] >> 4;
+                    const int v0 = (q0 & 8u) ? -(int) lut[q0 & 7u] : (int) lut[q0 & 7u];
+                    const int v1 = (q1 & 8u) ? -(int) lut[q1 & 7u] : (int) lut[q1 & 7u];
+                    dst[j]     = (float) v0 * d;
+                    dst[j + 8] = (float) v1 * d;
+                }
+            }
+            fwht_n(tmp, QK_PQ4_2_ROT);
+            pq4_2_apply_signs(tmp);
+            memcpy(out, tmp, sizeof(tmp));
+        }
+    }
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+// Precomputed 16-entry signed LUT per scale index (q in 0..15 -> signed int8_t in [-124, +124]) for 1-cycle vpshufb
+static const int8_t PQ4_2_SIGNED_LUT[16][16] = {
+    {  1,  1,  2,  3,  4,  5,  6,   8, -1,  -1,  -2,  -3,  -4,  -5,  -6,   -8 },
+    {  1,  3,  6,  8, 11, 14, 18,  23, -1,  -3,  -6,  -8, -11, -14, -18,  -23 },
+    {  2,  5,  8, 12, 16, 21, 26,  35, -2,  -5,  -8, -12, -16, -21, -26,  -35 },
+    {  2,  7, 11, 16, 21, 27, 35,  47, -2,  -7, -11, -16, -21, -27, -35,  -47 },
+    {  3,  8, 13, 19, 25, 32, 41,  54, -3,  -8, -13, -19, -25, -32, -41,  -54 },
+    {  3,  9, 15, 22, 29, 37, 47,  62, -3,  -9, -15, -22, -29, -37, -47,  -62 },
+    {  3, 10, 16, 23, 30, 39, 50,  66, -3, -10, -16, -23, -30, -39, -50,  -66 },
+    {  3, 10, 17, 24, 32, 41, 53,  70, -3, -10, -17, -24, -32, -41, -53,  -70 },
+    {  4, 11, 18, 26, 34, 43, 56,  74, -4, -11, -18, -26, -34, -43, -56,  -74 },
+    {  4, 11, 19, 27, 36, 46, 59,  78, -4, -11, -19, -27, -36, -46, -59,  -78 },
+    {  4, 12, 21, 30, 39, 50, 65,  85, -4, -12, -21, -30, -39, -50, -65,  -85 },
+    {  5, 14, 23, 32, 43, 55, 71,  93, -5, -14, -23, -32, -43, -55, -71,  -93 },
+    {  5, 15, 24, 35, 46, 59, 76, 101, -5, -15, -24, -35, -46, -59, -76, -101 },
+    {  5, 16, 26, 38, 50, 64, 82, 109, -5, -16, -26, -38, -50, -64, -82, -109 },
+    {  6, 17, 28, 40, 53, 68, 88, 116, -6, -17, -28, -40, -53, -68, -88, -116 },
+    {  6, 18, 30, 43, 57, 73, 94, 124, -6, -18, -30, -43, -57, -73, -94, -124 },
+};
+#endif
+
+void ggml_vec_dot_pq4_2_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    GGML_UNUSED(bs);
+    assert(n % QK_PQ4_2 == 0);
+
+    const block_pq4_2 * x = (const block_pq4_2 *) vx;
+    const float * y = (const float *) vy;
+    const int nblocks = n / QK_PQ4_2;
+
+    for (int row = 0; row < nrc; ++row) {
+        float sumf = 0.0f;
+        float y_rot[QK_PQ4_2_ROT];
+
+        for (int sb = 0; sb < nblocks; ++sb) {
+            for (int b = 0; b < 2; ++b) {
+                const float d = x[sb].d[b];
+                if (d == 0.0f) {
+                    continue;
+                }
+                // Parseval identity: <D H_128 y_w, x_act> == <y_w, H_128 D x_act>
+                memcpy(y_rot, y + sb * QK_PQ4_2 + b * QK_PQ4_2_ROT, sizeof(y_rot));
+                pq4_2_apply_signs(y_rot);
+                fwht_n(y_rot, QK_PQ4_2_ROT);
+
+                const uint32_t sc  = x[sb].sc[b];
+                const uint8_t * qs = x[sb].qs + b * 64;
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+                __m512 acc = _mm512_setzero_ps();
+                const __m128i m0f = _mm_set1_epi8(0x0F);
+                for (int sub = 0; sub < 8; ++sub) {
+                    const uint32_t sc_idx = (sc >> (4 * sub)) & 0x0Fu;
+                    const __m128i lut = _mm_loadu_si128((const __m128i *) PQ4_2_SIGNED_LUT[sc_idx]);
+                    const uint64_t raw8 = *(const uint64_t *) (qs + sub * 8);
+                    const __m128i raw_lo = _mm_cvtsi64_si128((long long) raw8);
+                    const __m128i lo_nib = _mm_and_si128(raw_lo, m0f);
+                    const __m128i hi_nib = _mm_and_si128(_mm_srli_epi16(raw_lo, 4), m0f);
+                    const __m128i nib16  = _mm_unpacklo_epi64(lo_nib, hi_nib);
+                    const __m128i w_i8   = _mm_shuffle_epi8(lut, nib16);
+                    const __m512  w_f32  = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(w_i8));
+                    const __m512  y_f32  = _mm512_loadu_ps(y_rot + sub * 16);
+                    acc = _mm512_fmadd_ps(w_f32, y_f32, acc);
+                }
+                sumf += _mm512_reduce_add_ps(acc) * d;
+#else
+                float bsum = 0.0f;
+                for (int sub = 0; sub < 8; ++sub) {
+                    const uint8_t * lut = PQ4_2_MAG_LUT[(sc >> (4 * sub)) & 0x0Fu];
+                    const uint8_t * p   = qs + sub * 8;
+                    const float * yr    = y_rot + sub * 16;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t q0 = p[j] & 0x0Fu;
+                        const uint8_t q1 = p[j] >> 4;
+                        const int v0 = (q0 & 8u) ? -(int) lut[q0 & 7u] : (int) lut[q0 & 7u];
+                        const int v1 = (q1 & 8u) ? -(int) lut[q1 & 7u] : (int) lut[q1 & 7u];
+                        bsum += (float) v0 * yr[j] + (float) v1 * yr[j + 8];
+                    }
+                }
+                sumf += bsum * d;
+#endif
+            }
+        }
+
+        s[row] = sumf;
+
+        x = (const block_pq4_2 *) ((const char *) x + bx);
+        y = (const float *) ((const char *) y + by);
+    }
+}
+
 
 // -----------------------------------------------------------------------------
 // OSCAR2, TQ2_QJL, TQ3_QJL - Extreme KV-Cache Compression Block Types (QK=128)
@@ -7277,6 +7873,15 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                 const block_pq4_1 * q = (const block_pq4_1 *) data;
                 for (size_t i = 0; i < nb; ++i) {
                     if (!validate_fp16(q[i].dr, i)) {
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_PQ4_2:
+            {
+                const block_pq4_2 * q = (const block_pq4_2 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_float(q[i].d[0], i) || !validate_float(q[i].d[1], i)) {
                         return false;
                     }
                 }
