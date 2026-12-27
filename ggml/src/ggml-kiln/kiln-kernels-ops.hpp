@@ -66,6 +66,16 @@ struct alignas(8) ka_gdn_gate_t {
 };
 static_assert(sizeof(ka_gdn_gate_t) == 72, "ka_gdn_gate_t size");
 
+struct alignas(8) ka_relu_sqr_t {
+    uint64_t src_va;           // 0
+    uint64_t dst_va;           // 8
+    uint32_t n;                // 16
+    float    neg2_l2e_inv_lim; // 20: -2 * log2(e) / limit (0.0f if no tanh clamp)
+    float    limit;            // 24: > 0.0f enables relu(limit * tanh(x / limit))^2
+    uint32_t pad;              // 28
+};
+static_assert(sizeof(ka_relu_sqr_t) == 32, "ka_relu_sqr_t size");
+
 struct alignas(8) ka_repeat_bcast_ne0_t {
     uint64_t src_va;    // 0:  F32 [1, n_rows]
     uint64_t dst_va;    // 8:  F32 [n_rep, n_rows]
@@ -4600,6 +4610,105 @@ inline void append_extra_op_kernels(std::string & s) {
   s_endpgm
 
 .Ltpar_done:
+  s_endpgm
+.end_kernel
+
+; =============================================================================
+; relu_sqr_f32: Vectorized float4 fused RELU(x)^2 [or RELU(limit*tanh(x/limit))^2]
+;   grid = { div_ceil(n, 256), 1, 1 }, wg = { 64, 1, 1 }
+; =============================================================================
+.kernel relu_sqr_f32
+  .workgroup_id x
+  .vgprs 12
+  .sgprs 20
+  .kernarg_size 32
+  .max_workgroup_size 64
+  .arg by_value 0 32
+
+  s_load_b128 s[4:7],  s[0:1], 0x0        ; src_va, dst_va
+  s_load_b128 s[8:11], s[0:1], 0x10       ; n(8), neg2_l2e_inv_lim(9), limit(10), pad(11)
+  v_lshl_add_u32 v1, s2, 6, v0            ; vec4_idx = wg_x*64 + tid
+  s_waitcnt lgkmcnt(0)
+
+  v_lshlrev_b32_e32 v2, 2, v1             ; elem0 = vec4_idx * 4
+  v_add_nc_u32_e32  v3, 4, v2
+  v_cmp_ge_u32_e32  vcc_lo, s8, v3        ; elem0 + 4 <= n (fast b128 path)
+  s_and_saveexec_b32 s12, vcc_lo
+  s_cbranch_execz .Lrsq_tail
+  v_lshlrev_b32_e32 v4, 4, v1             ; byte_off = vec4_idx * 16
+  global_load_b128  v[5:8], v4, s[4:5]
+  s_waitcnt vmcnt(0)
+  v_max_f32_e32 v5, 0, v5
+  v_max_f32_e32 v6, 0, v6
+  v_max_f32_e32 v7, 0, v7
+  v_max_f32_e32 v8, 0, v8
+  s_cmp_eq_u32 s10, 0
+  s_cbranch_scc1 .Lrsq_vec_sq
+  ; Fused tanh clamp for x >= 0: y = limit * (1 - exp(-2*x/lim)) / (1 + exp(-2*x/lim))
+  v_mul_f32_e32 v9,  s9, v5
+  v_exp_f32_e32 v9,  v9
+  v_sub_f32_e32 v10, 0x3f800000, v9
+  v_add_f32_e32 v9,  0x3f800000, v9
+  v_rcp_f32_e32 v9,  v9
+  v_mul_f32_e32 v5,  v10, v9
+  v_mul_f32_e32 v5,  s10, v5
+
+  v_mul_f32_e32 v9,  s9, v6
+  v_exp_f32_e32 v9,  v9
+  v_sub_f32_e32 v10, 0x3f800000, v9
+  v_add_f32_e32 v9,  0x3f800000, v9
+  v_rcp_f32_e32 v9,  v9
+  v_mul_f32_e32 v6,  v10, v9
+  v_mul_f32_e32 v6,  s10, v6
+
+  v_mul_f32_e32 v9,  s9, v7
+  v_exp_f32_e32 v9,  v9
+  v_sub_f32_e32 v10, 0x3f800000, v9
+  v_add_f32_e32 v9,  0x3f800000, v9
+  v_rcp_f32_e32 v9,  v9
+  v_mul_f32_e32 v7,  v10, v9
+  v_mul_f32_e32 v7,  s10, v7
+
+  v_mul_f32_e32 v9,  s9, v8
+  v_exp_f32_e32 v9,  v9
+  v_sub_f32_e32 v10, 0x3f800000, v9
+  v_add_f32_e32 v9,  0x3f800000, v9
+  v_rcp_f32_e32 v9,  v9
+  v_mul_f32_e32 v8,  v10, v9
+  v_mul_f32_e32 v8,  s10, v8
+.Lrsq_vec_sq:
+  v_mul_f32_e32 v5, v5, v5
+  v_mul_f32_e32 v6, v6, v6
+  v_mul_f32_e32 v7, v7, v7
+  v_mul_f32_e32 v8, v8, v8
+  global_store_b128 v4, v[5:8], s[6:7]
+.Lrsq_tail:
+  s_xor_b32 exec_lo, s12, exec_lo
+  v_cmp_gt_u32_e32 vcc_lo, s8, v2         ; elem0 < n (tail 1..3 elems)
+  s_and_b32 exec_lo, exec_lo, vcc_lo
+  s_cbranch_execz .Lrsq_done
+.Lrsq_tlp:
+  v_lshlrev_b32_e32 v4, 2, v2
+  global_load_b32 v5, v4, s[4:5]
+  s_waitcnt vmcnt(0)
+  v_max_f32_e32 v5, 0, v5
+  s_cmp_eq_u32 s10, 0
+  s_cbranch_scc1 .Lrsq_t_sq
+  v_mul_f32_e32 v9,  s9, v5
+  v_exp_f32_e32 v9,  v9
+  v_sub_f32_e32 v10, 0x3f800000, v9
+  v_add_f32_e32 v9,  0x3f800000, v9
+  v_rcp_f32_e32 v9,  v9
+  v_mul_f32_e32 v5,  v10, v9
+  v_mul_f32_e32 v5,  s10, v5
+.Lrsq_t_sq:
+  v_mul_f32_e32 v5, v5, v5
+  global_store_b32 v4, v5, s[6:7]
+  v_add_nc_u32_e32 v2, 1, v2
+  v_cmp_gt_u32_e32 vcc_lo, s8, v2
+  s_and_b32 exec_lo, exec_lo, vcc_lo
+  s_cbranch_execnz .Lrsq_tlp
+.Lrsq_done:
   s_endpgm
 .end_kernel
 )ASM";
