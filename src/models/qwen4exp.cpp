@@ -3220,7 +3220,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
     if (mctx_cur && n_seqs == 1 && mctx_cur->get_spec_tree_n() > 0 && mctx_cur->get_spec_tree_n() == n_seq_tokens) {
-        ggml_set_tree_parents(conv_output_proper, mctx_cur->get_spec_tree_parents(), mctx_cur->get_spec_tree_n());
+        const int32_t nt = mctx_cur->get_spec_tree_n();
+        std::vector<int32_t> rec_buf;
+        const int32_t * rec_p = llm_resolve_recurrent_tree_parents(mctx_cur->get_spec_tree_parents(), nt, rec_buf);
+        ggml_set_tree_parents(conv_output_proper, rec_p, nt);
         if (inp) {
             inp->tree_conv_nodes.push_back({ conv_output_proper, 1 });
         }
@@ -3406,9 +3409,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         mctx->get_prev_tokens(*ubatch, n_prev, prev);
         // For a single-sequence speculative tree, walk parents[] instead of linear positions!
         if (ubatch->n_seqs == 1 && mctx->get_spec_tree_n() == n_tokens) {
-            const int32_t * tp = mctx->get_spec_tree_parents();
+            std::vector<int32_t> rec_buf;
+            const int32_t * tp = llm_resolve_recurrent_tree_parents(mctx->get_spec_tree_parents(), (int32_t) n_tokens, rec_buf);
             for (int64_t u = 1; u < n_tokens; ++u) {
                 const int32_t p = tp[u];
+                if (p < 0) {
+                    continue;
+                }
                 for (int64_t j = 0; j + 1 < n_prev; ++j) {
                     prev[u * n_prev + j] = prev[p * n_prev + j + 1];
                 }
@@ -3601,7 +3608,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             w2d = ggml_cast(ctx0, w2d, GGML_TYPE_F32);
         }
         conv_out = ggml_ssm_conv(ctx0, padded, w2d);
-        ggml_set_tree_parents_dilated(conv_out, inp->mctx->get_spec_tree_parents(), inp->mctx->get_spec_tree_n(), (int32_t) dil);
+        {
+            const int32_t nt = inp->mctx->get_spec_tree_n();
+            std::vector<int32_t> rec_buf;
+            const int32_t * rec_p = llm_resolve_recurrent_tree_parents(inp->mctx->get_spec_tree_parents(), nt, rec_buf);
+            ggml_set_tree_parents_dilated(conv_out, rec_p, nt, (int32_t) dil);
+        }
         inp->tree_conv_nodes.push_back({ conv_out, (int32_t) dil });
     } else if (cparams.fused_conv_2d_dw) {
         // each channel is an image of one row, so the direct depthwise conv does the whole convolution in one op
