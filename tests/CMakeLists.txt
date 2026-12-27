@@ -2624,3 +2624,13 @@ target_link_libraries(test-spec-wiring PRIVATE llama-common llama ggml Threads::
 add_test(NAME test-spec-wiring COMMAND $<TARGET_FILE:test-spec-wiring>)
 set_property(TEST test-spec-wiring PROPERTY LABELS "main")
 
+
+# test-pq4-1-quant - PQ4_1 signed -8 scale, DC-guarded clipped MSE, imatrix, and vec_dot parity
+add_executable(test-pq4-1-quant test-pq4-1-quant.cpp)
+target_compile_features(test-pq4-1-quant PRIVATE cxx_std_17)
+target_include_directories(test-pq4-1-quant PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-pq4-1-quant PRIVATE ggml Threads::Threads)
+add_test(NAME test-pq4-1-quant COMMAND $<TARGET_FILE:test-pq4-1-quant>)
+set_property(TEST test-pq4-1-quant PROPERTY LABELS "main")
