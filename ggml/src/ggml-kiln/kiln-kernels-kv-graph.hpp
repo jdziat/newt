@@ -53,8 +53,12 @@ struct alignas(8) ka_dequant_kv_compress_f16_t {
     uint32_t pad0;         // 44
     uint32_t rot_m[4];     // 48: 128 SplitMix64 sign bits for TQ FWHT
     uint32_t jl_m[4];      // 64: 128 SplitMix64 sign bits for TQ QJL
+    uint64_t exact_va;     // 80: optional [DK, exact_cap, H_KV] FP16 (0 if none)
+    uint64_t exact_map_va; // 88: optional [N_KV] I32 slot map (0 if none)
+    uint32_t exact_nb1;    // 96
+    uint32_t exact_nb2;    // 100
 };
-static_assert(sizeof(ka_dequant_kv_compress_f16_t) == 80, "ka_dequant_kv_compress_f16_t size");
+static_assert(sizeof(ka_dequant_kv_compress_f16_t) == 104, "ka_dequant_kv_compress_f16_t size");
 
 struct alignas(8) ka_fattn_ggml_oscar2_d128_t {
     uint64_t q_va;         //   0: [128, 1, H_Q, B] FP32
@@ -84,9 +88,20 @@ struct alignas(8) ka_fattn_ggml_oscar2_d128_t {
     uint32_t sinks_nb0;    // 120
     uint32_t sinks_nb1;    // 124
     uint32_t sinks_ne1;    // 128
-    uint32_t pad0;         // 132
+    uint32_t emap_nb1;     // 132
+    uint64_t k_exact_va;   // 136: optional [128, exact_cap, H_KV, B_k] FP16
+    uint64_t v_exact_va;   // 144: optional [128, exact_cap, H_KV, B_v] FP16
+    uint64_t exact_map_va; // 152: optional [N_KV, emap_ne1] I32
+    uint32_t k_ex_nb1;     // 160
+    uint32_t k_ex_nb2;     // 164
+    uint32_t k_ex_nb3;     // 168
+    uint32_t v_ex_nb1;     // 172
+    uint32_t v_ex_nb2;     // 176
+    uint32_t v_ex_nb3;     // 180
+    uint32_t emap_ne1;     // 184
+    uint32_t pad0;         // 188
 };
-static_assert(sizeof(ka_fattn_ggml_oscar2_d128_t) == 136, "ka_fattn_ggml_oscar2_d128_t size");
+static_assert(sizeof(ka_fattn_ggml_oscar2_d128_t) == 192, "ka_fattn_ggml_oscar2_d128_t size");
 
 struct alignas(8) ka_fattn_ggml_tq_qjl_d128_t {
     uint64_t q_va;         //   0
@@ -116,13 +131,24 @@ struct alignas(8) ka_fattn_ggml_tq_qjl_d128_t {
     uint32_t sinks_nb0;    // 120
     uint32_t sinks_nb1;    // 124
     uint32_t sinks_ne1;    // 128
-    uint32_t pad0;         // 132
-    uint32_t k_bits;       // 136: 2 or 3
-    uint32_t v_bits;       // 140: 2 or 3
+    uint32_t emap_nb1;     // 132
+    uint32_t k_mode;       // 136: 0=OSCAR2, 1=TQ2_QJL, 2=TQ3_QJL
+    uint32_t v_mode;       // 140: 0=OSCAR2, 1=TQ2_QJL, 2=TQ3_QJL, 3=F16
     uint32_t rot_m[4];     // 144: 128 SplitMix64 sign bits
     uint32_t jl_m[4];      // 160: 128 SplitMix64 sign bits
+    uint64_t k_exact_va;   // 176: optional [D, exact_cap, H_KV, B_k] FP16
+    uint64_t v_exact_va;   // 184: optional [D, exact_cap, H_KV, B_v] FP16
+    uint64_t exact_map_va; // 192: optional [N_KV, emap_ne1] I32
+    uint32_t k_ex_nb1;     // 200
+    uint32_t k_ex_nb2;     // 204
+    uint32_t k_ex_nb3;     // 208
+    uint32_t v_ex_nb1;     // 212
+    uint32_t v_ex_nb2;     // 216
+    uint32_t v_ex_nb3;     // 220
+    uint32_t emap_ne1;     // 224
+    uint32_t pad0;         // 228
 };
-static_assert(sizeof(ka_fattn_ggml_tq_qjl_d128_t) == 176, "ka_fattn_ggml_tq_qjl_d128_t size");
+static_assert(sizeof(ka_fattn_ggml_tq_qjl_d128_t) == 232, "ka_fattn_ggml_tq_qjl_d128_t size");
 
 inline std::string get_kv_graph_kernels_asm() {
     std::string out;
@@ -892,29 +918,17 @@ inline std::string get_kv_graph_kernels_asm() {
   .workgroup_id z
   .vgprs 72
   .sgprs 64
-  .lds 1120
-  .kernarg_size 80
+  .lds 1152
+  .kernarg_size 104
 
   s_load_b128 s[8:11],  s[0:1], 0x00    ; src_va(8:9), dst_va(10:11)
   s_load_b128 s[16:19], s[0:1], 0x10    ; src_nb1(16), src_nb2(17), dst_nb1(18), dst_nb2(19)
   s_load_b128 s[20:23], s[0:1], 0x20    ; mode(20), blk_bytes(21), is_key(22), pad0(23)
   s_load_b128 s[24:27], s[0:1], 0x30    ; rot_m[0..3]
   s_load_b128 s[28:31], s[0:1], 0x40    ; jl_m[0..3]
+  s_load_b128 s[36:39], s[0:1], 0x50    ; exact_va(36:37), exact_map_va(38:39)
+  s_load_b64  s[40:41], s[0:1], 0x60    ; exact_nb1(40), exact_nb2(41)
   s_waitcnt   lgkmcnt(0)
-
-  ; src_ptr = src_va + s4*src_nb2 + s3*src_nb1 + s2*blk_bytes -> s[8:9]
-  s_mul_i32    s32, s4, s17
-  s_mul_hi_u32 s33, s4, s17
-  s_add_u32    s8, s8, s32
-  s_addc_u32   s9, s9, s33
-  s_mul_i32    s32, s3, s16
-  s_mul_hi_u32 s33, s3, s16
-  s_add_u32    s8, s8, s32
-  s_addc_u32   s9, s9, s33
-  s_mul_i32    s32, s2, s21
-  s_mul_hi_u32 s33, s2, s21
-  s_add_u32    s8, s8, s32
-  s_addc_u32   s9, s9, s33
 
   ; dst_ptr = dst_va + s4*dst_nb2 + s3*dst_nb1 + s2*256 -> s[10:11]
   s_mul_i32    s32, s4, s19
@@ -929,6 +943,54 @@ inline std::string get_kv_graph_kernels_asm() {
   s_lshr_b32   s33, s2, 24
   s_add_u32    s10, s10, s32
   s_addc_u32   s11, s11, s33
+
+  ; Optional FP16 exact sink+recent bypass: if exact_map[s3] >= 0, copy exact row directly!
+  s_or_b32     s32, s36, s37
+  s_cmp_eq_u32 s32, 0
+  s_cbranch_scc1 .Ldqkv_no_exact
+  s_or_b32     s32, s38, s39
+  s_cmp_eq_u32 s32, 0
+  s_cbranch_scc1 .Ldqkv_no_exact
+  s_lshl_b32   s32, s3, 2
+  s_lshr_b32   s33, s3, 30
+  s_add_u32    s38, s38, s32
+  s_addc_u32   s39, s39, s33
+  s_load_b32   s34, s[38:39], 0x0       ; exact slot
+  s_waitcnt    lgkmcnt(0)
+  s_cmp_lt_i32 s34, 0
+  s_cbranch_scc1 .Ldqkv_no_exact
+  s_mul_i32    s32, s4, s41
+  s_mul_hi_u32 s33, s4, s41
+  s_add_u32    s36, s36, s32
+  s_addc_u32   s37, s37, s33
+  s_mul_i32    s32, s34, s40
+  s_mul_hi_u32 s33, s34, s40
+  s_add_u32    s36, s36, s32
+  s_addc_u32   s37, s37, s33
+  s_lshl_b32   s32, s2, 8
+  s_lshr_b32   s33, s2, 24
+  s_add_u32    s36, s36, s32
+  s_addc_u32   s37, s37, s33
+  v_lshlrev_b32_e32 v13, 3, v0          ; 8*lane
+  global_load_b64   v[10:11], v13, s[36:37]
+  s_waitcnt         vmcnt(0)
+  global_store_b64  v13, v[10:11], s[10:11]
+  s_endpgm
+.Ldqkv_no_exact:
+
+  ; src_ptr = src_va + s4*src_nb2 + s3*src_nb1 + s2*blk_bytes -> s[8:9]
+  s_mul_i32    s32, s4, s17
+  s_mul_hi_u32 s33, s4, s17
+  s_add_u32    s8, s8, s32
+  s_addc_u32   s9, s9, s33
+  s_mul_i32    s32, s3, s16
+  s_mul_hi_u32 s33, s3, s16
+  s_add_u32    s8, s8, s32
+  s_addc_u32   s9, s9, s33
+  s_mul_i32    s32, s2, s21
+  s_mul_hi_u32 s33, s2, s21
+  s_add_u32    s8, s8, s32
+  s_addc_u32   s9, s9, s33
 
   s_load_b32   s34, s[8:9], 0x0         ; header [lo16 | hi16<<16]
   s_waitcnt    lgkmcnt(0)
@@ -1061,6 +1123,15 @@ inline std::string get_kv_graph_kernels_asm() {
   ds_store_b32  v10, v11 offset:56
   v_mov_b32_e32 v11, 0x4009b99c
   ds_store_b32  v10, v11 offset:60
+  ; c2[4] LUT at 0x440
+  v_mov_b32_e32 v11, 0xbfc15564
+  ds_store_b32  v10, v11 offset:64
+  v_mov_b32_e32 v11, 0xbee7d373
+  ds_store_b32  v10, v11 offset:68
+  v_mov_b32_e32 v11, 0x3ee7d373
+  ds_store_b32  v10, v11 offset:72
+  v_mov_b32_e32 v11, 0x3fc15564
+  ds_store_b32  v10, v11 offset:76
   s_mov_b32     exec_lo, s40
   s_waitcnt     lgkmcnt(0)
 
@@ -1068,64 +1139,33 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_eq_u32  s20, 2
   s_cbranch_scc1 .Ldqkv_tq3
 
-  ; TQ2_QJL unpack 4 centroids/lane
+  ; TQ2_QJL unpack 4 centroids/lane via LDS LUT at 0x440
   v_add_nc_u32_e32  v4, 4, v0
   global_load_u8    v5, v4, s[8:9]
   s_waitcnt         vmcnt(0)
-  ; Decode 4 2-bit indices -> v6..v9
   v_and_b32_e32     v13, 3, v5
-  v_mov_b32_e32     v6, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v13
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v6, v6, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v13
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v6, v6, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v13
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v6, v6, v70, vcc_lo
-  v_mul_f32_e32     v6, v12, v6
-
+  v_lshlrev_b32_e32 v13, 2, v13
+  v_add_nc_u32_e32  v13, 0x440, v13
+  ds_load_b32       v6, v13
   v_lshrrev_b32_e32 v13, 2, v5
   v_and_b32_e32     v13, 3, v13
-  v_mov_b32_e32     v7, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v13
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v7, v7, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v13
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v7, v7, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v13
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v7, v7, v70, vcc_lo
-  v_mul_f32_e32     v7, v12, v7
-
+  v_lshlrev_b32_e32 v13, 2, v13
+  v_add_nc_u32_e32  v13, 0x440, v13
+  ds_load_b32       v7, v13
   v_lshrrev_b32_e32 v13, 4, v5
   v_and_b32_e32     v13, 3, v13
-  v_mov_b32_e32     v8, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v13
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v8, v8, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v13
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v8, v8, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v13
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v8, v8, v70, vcc_lo
-  v_mul_f32_e32     v8, v12, v8
-
+  v_lshlrev_b32_e32 v13, 2, v13
+  v_add_nc_u32_e32  v13, 0x440, v13
+  ds_load_b32       v8, v13
   v_lshrrev_b32_e32 v13, 6, v5
   v_and_b32_e32     v13, 3, v13
-  v_mov_b32_e32     v9, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v13
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v9, v9, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v13
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v9, v9, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v13
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v9, v9, v70, vcc_lo
+  v_lshlrev_b32_e32 v13, 2, v13
+  v_add_nc_u32_e32  v13, 0x440, v13
+  ds_load_b32       v9, v13
+  s_waitcnt         lgkmcnt(0)
+  v_mul_f32_e32     v6, v12, v6
+  v_mul_f32_e32     v7, v12, v7
+  v_mul_f32_e32     v8, v12, v8
   v_mul_f32_e32     v9, v12, v9
 
   ds_store_b128     v1, v[6:9]
@@ -1387,20 +1427,22 @@ inline std::string get_kv_graph_kernels_asm() {
     //    Register-resident 4-token pipelined decode for GGML_OP_FLASH_ATTN_EXT (N_Q==1, DK==DV==128).
     //    In-LDS FWHT-128 for Q rotation & output unrotation, F16 mask fast-skip, optional sinks!
     //
-    //    LDS (4672 B):
+    //    LDS (9280 B):
     //      0x0000..0x01ff : q_rot[128] float (512 B)
-    //      0x0200..0x11ff : partial_acc[8][128] float (4096 B)
+    //      0x0200..0x11ff : partial_acc_rot[8][128] float (4096 B)
     //      0x1200..0x121f : m_wave[8] float (32 B)
     //      0x1220..0x123f : l_wave[8] float (32 B)
+    //      0x1240..0x143f : q_orig[128] float (512 B)
+    //      0x1440..0x243f : partial_acc_exact[8][128] float (4096 B)
     // =============================================================================================
     out += R"ASM(
 .kernel fattn_ggml_oscar2_d128_f32
   .workgroup_id x
   .workgroup_id y
-  .vgprs 72
+  .vgprs 80
   .sgprs 96
-  .lds 4672
-  .kernarg_size 136
+  .lds 9280
+  .kernarg_size 192
 
   s_load_b128 s[8:11],  s[0:1], 0x00    ; q_va(8:9), k_va(10:11)
   s_load_b128 s[12:15], s[0:1], 0x10    ; v_va(12:13), mask_va(14:15)
@@ -1410,8 +1452,35 @@ inline std::string get_kv_graph_kernels_asm() {
   s_load_b128 s[28:31], s[0:1], 0x50    ; k_nb3(28), v_nb1(29), v_nb2(30), v_nb3(31)
   s_load_b128 s[32:35], s[0:1], 0x60    ; m_nb2(32), m_nb3(33), m_ne2(34), m_ne3(35)
   s_load_b128 s[36:39], s[0:1], 0x70    ; dst_nb1(36), dst_nb3(37), sinks_nb0(38), sinks_nb1(39)
-  s_load_b32  s40,      s[0:1], 0x80    ; sinks_ne1(40)
+  s_load_b64  s[40:41], s[0:1], 0x80    ; sinks_ne1(40), emap_nb1(41)
+  s_load_b64  s[86:87], s[0:1], 0x88    ; k_exact_va(86:87)
+  s_load_b64  s[88:89], s[0:1], 0x90    ; v_exact_va(88:89)
+  s_load_b64  s[82:83], s[0:1], 0x98    ; exact_map_va(82:83)
+  s_load_b64  s[84:85], s[0:1], 0xa0    ; k_ex_nb1(84), k_ex_nb2(85)
+  s_load_b64  s[90:91], s[0:1], 0xa8    ; k_ex_nb3(90), v_ex_nb1(91)
+  s_load_b64  s[92:93], s[0:1], 0xb0    ; v_ex_nb2(92), v_ex_nb3(93)
+  s_load_b32  s94,      s[0:1], 0xb8    ; emap_ne1(94)
   s_waitcnt   lgkmcnt(0)
+
+  ; Save emap_nb1 in s49 before s41 is reused for h_kv
+  s_mov_b32 s49, s41
+  ; Move k_ex_nb1(84), k_ex_nb2(85) out of s84/s85 -> s47=k_ex_nb2, s48=k_ex_nb3, s90=k_ex_nb1
+  s_mov_b32 s48, s90
+  s_mov_b32 s90, s84
+  s_mov_b32 s47, s85
+  ; s84 = has_exact = (k_exact_va != 0 && v_exact_va != 0 && exact_map_va != 0)
+  s_mov_b32    s84, 0
+  s_or_b32     s43, s86, s87
+  s_cmp_eq_u32 s43, 0
+  s_cbranch_scc1 .Lgosc_ex_init_dn
+  s_or_b32     s43, s88, s89
+  s_cmp_eq_u32 s43, 0
+  s_cbranch_scc1 .Lgosc_ex_init_dn
+  s_or_b32     s43, s82, s83
+  s_cmp_eq_u32 s43, 0
+  s_cbranch_scc1 .Lgosc_ex_init_dn
+  s_mov_b32    s84, 1
+.Lgosc_ex_init_dn:
 
   ; s2 = h_q, s3 = batch
   s_cmp_ge_u32 s2, s21
@@ -1468,6 +1537,41 @@ inline std::string get_kv_graph_kernels_asm() {
   s_add_u32    s18, s18, s43
   s_addc_u32   s19, s19, s44
 
+  ; Advance exact pointers if has_exact != 0
+  s_cmp_eq_u32 s84, 0
+  s_cbranch_scc1 .Lgosc_ex_adv_dn
+  ; k_exact += h_kv*k_ex_nb2(s47) + batch*k_ex_nb3(s48)
+  s_mul_i32    s43, s41, s47
+  s_mul_hi_u32 s44, s41, s47
+  s_add_u32    s86, s86, s43
+  s_addc_u32   s87, s87, s44
+  s_mul_i32    s43, s3, s48
+  s_mul_hi_u32 s44, s3, s48
+  s_add_u32    s86, s86, s43
+  s_addc_u32   s87, s87, s44
+  ; v_exact += h_kv*v_ex_nb2(s92) + batch*v_ex_nb3(s93)
+  s_mul_i32    s43, s41, s92
+  s_mul_hi_u32 s44, s41, s92
+  s_add_u32    s88, s88, s43
+  s_addc_u32   s89, s89, s44
+  s_mul_i32    s43, s3, s93
+  s_mul_hi_u32 s44, s3, s93
+  s_add_u32    s88, s88, s43
+  s_addc_u32   s89, s89, s44
+  ; exact_map += (batch % emap_ne1(s94)) * emap_nb1(s49)
+  s_mov_b32    s43, s3
+.Lgosc_em_mod:
+  s_cmp_ge_u32 s43, s94
+  s_cbranch_scc0 .Lgosc_em_mod_dn
+  s_sub_u32    s43, s43, s94
+  s_branch     .Lgosc_em_mod
+.Lgosc_em_mod_dn:
+  s_mul_i32    s44, s43, s49
+  s_mul_hi_u32 s42, s43, s49
+  s_add_u32    s82, s82, s44
+  s_addc_u32   s83, s83, s42
+.Lgosc_ex_adv_dn:
+
   ; Advance mask if mask_va != 0 (s45 = has_mask)
   s_or_b32     s45, s14, s15
   s_cmp_eq_u32 s45, 0
@@ -1522,13 +1626,15 @@ inline std::string get_kv_graph_kernels_asm() {
   v_readfirstlane_b32 s50, v2
   v_and_b32_e32 v1, 31, v0
 
-  ; Wave 0 loads Q[0..127] and computes normalized FWHT-128 -> LDS 0x000..0x1ff
+  ; Wave 0 loads Q[0..127], saves q_orig to LDS 0x1240, and computes FWHT-128 -> LDS 0x000..0x1ff
   s_cmp_eq_u32 s50, 0
   s_cbranch_scc0 .Lgosc_wait_q
   v_lshlrev_b32_e32 v2, 4, v1
   global_load_b128  v[4:7], v2, s[8:9]
   s_waitcnt         vmcnt(0)
   ds_store_b128     v2, v[4:7]
+  v_add_nc_u32_e32  v3, 0x1240, v2
+  ds_store_b128     v3, v[4:7]
   s_waitcnt         lgkmcnt(0)
 
   s_mov_b32 s51, 1
@@ -1599,13 +1705,18 @@ inline std::string get_kv_graph_kernels_asm() {
   v_add_f32_e32     v20, v20, v3
   v_readfirstlane_b32 s55, v20          ; q_sum scalar
 
-  ; Wave-local online softmax state & 4 VGPR accumulators (v24..v27)
+  ; Wave-local online softmax state & 4+4 VGPR accumulators (v24..v27 rot, v28..v31 exact)
   s_mov_b32     s56, 0xff800000         ; m_max = -inf
   s_mov_b32     s57, 0                  ; l_sum = 0.0f
+  s_mov_b32     s85, 0                  ; u4_rem = 0
   v_mov_b32_e32 v24, 0
   v_mov_b32_e32 v25, 0
   v_mov_b32_e32 v26, 0
   v_mov_b32_e32 v27, 0
+  v_mov_b32_e32 v28, 0
+  v_mov_b32_e32 v29, 0
+  v_mov_b32_e32 v30, 0
+  v_mov_b32_e32 v31, 0
 
   ; Split-KV across 8 waves: chunk rounded up to multiple of 4 so t*2 is 8-byte aligned for s_load_b64!
   s_add_u32     s51, s20, 31
@@ -1627,11 +1738,15 @@ inline std::string get_kv_graph_kernels_asm() {
   s_add_u32     s62, s12, s43
   s_addc_u32    s63, s13, s44
 
-  ; Advance mask pointer to t*2 -> s[64:65]
+  ; Advance mask pointer to t*2 -> s[64:65], exact_map pointer to t*4 -> s[82:83]
   s_lshl_b32    s43, s52, 1
   s_lshr_b32    s44, s52, 31
   s_add_u32     s64, s14, s43
   s_addc_u32    s65, s15, s44
+  s_lshl_b32    s43, s52, 2
+  s_lshr_b32    s44, s52, 30
+  s_add_u32     s82, s82, s43
+  s_addc_u32    s83, s83, s44
 
   ; Precompute 2*k_nb1, 3*k_nb1, 4*k_nb1 -> v60, v61, s66; 2*v_nb1, 3*v_nb1, 4*v_nb1 -> v62, v63, s67
   v_add_nc_u32_e32 v58, 4, v1           ; 4 + lane (token 0 qs offset)
@@ -1652,6 +1767,20 @@ inline std::string get_kv_graph_kernels_asm() {
 .Lgosc_u4_lp:
   s_cmp_ge_u32  s52, s54
   s_cbranch_scc1 .Lgosc_tail_chk
+
+  ; Fast exact_map check: if has_exact && any of 4 slots >= 0, run 4 scalar exact-aware steps!
+  s_cmp_eq_u32  s84, 0
+  s_cbranch_scc1 .Lgosc_u4_noex
+  s_load_b128   s[92:95], s[82:83], 0x0
+  s_waitcnt     lgkmcnt(0)
+  s_and_b32     s43, s92, s93
+  s_and_b32     s43, s43, s94
+  s_and_b32     s43, s43, s95
+  s_cmp_lt_i32  s43, 0
+  s_cbranch_scc1 .Lgosc_u4_noex
+  s_mov_b32     s85, 4
+  s_branch      .Lgosc_t1_body
+.Lgosc_u4_noex:
 
   ; Optional F16 mask load (4 consecutive FP16 values = 8 bytes!)
   s_cmp_eq_u32  s45, 0
@@ -1906,6 +2035,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mul_f32_e32  v25, v7, v25
   v_mul_f32_e32  v26, v7, v26
   v_mul_f32_e32  v27, v7, v27
+  v_mul_f32_e32  v28, v7, v28
+  v_mul_f32_e32  v29, v7, v29
+  v_mul_f32_e32  v30, v7, v30
+  v_mul_f32_e32  v31, v7, v31
   v_mov_b32_e32  v8, s57
   v_mul_f32_e32  v8, v8, v7
   s_branch       .Lgosc_u4_w
@@ -2055,23 +2188,137 @@ inline std::string get_kv_graph_kernels_asm() {
   s_addc_u32    s63, s63, 0
   s_add_u32     s64, s64, 8
   s_addc_u32    s65, s65, 0
+  s_add_u32     s82, s82, 16
+  s_addc_u32    s83, s83, 0
   s_add_u32     s52, s52, 4
   s_branch      .Lgosc_u4_lp
 
-  ; 1-token scalar tail
+  ; 1-token exact-aware scalar loop (shared by tail and 4-token exact fallback)
 .Lgosc_tail_chk:
   s_cmp_lt_u32  s52, s53
   s_cbranch_scc0 .Lgosc_kv_done
 
+.Lgosc_t1_body:
   s_mov_b32     s74, 0
   s_cmp_eq_u32  s45, 0
-  s_cbranch_scc1 .Lgosc_t1_load
+  s_cbranch_scc1 .Lgosc_t1_exchk
   v_mov_b32_e32 v70, 0
   global_load_u16 v4, v70, s[64:65]
   s_waitcnt     vmcnt(0)
   v_readfirstlane_b32 s74, v4
   s_cmp_eq_u32  s74, 0xfc00
   s_cbranch_scc1 .Lgosc_t1_next
+
+.Lgosc_t1_exchk:
+  s_cmp_eq_u32  s84, 0
+  s_cbranch_scc1 .Lgosc_t1_load
+  s_load_b32    s92, s[82:83], 0x0      ; exact slot
+  s_waitcnt     lgkmcnt(0)
+  s_cmp_lt_i32  s92, 0
+  s_cbranch_scc1 .Lgosc_t1_load
+
+  ; Exact FP16 hit! Load k_exact[slot] and v_exact[slot] (8B/lane = 4 FP16s)
+  s_mul_i32     s43, s92, s90           ; slot * k_ex_nb1
+  s_mul_hi_u32  s44, s92, s90
+  s_add_u32     s94, s86, s43
+  s_addc_u32    s95, s87, s44
+  v_lshlrev_b32_e32 v2, 3, v1           ; 8*lane
+  global_load_b64   v[32:33], v2, s[94:95]
+  s_mul_i32     s43, s92, s91           ; slot * v_ex_nb1
+  s_mul_hi_u32  s44, s92, s91
+  s_add_u32     s94, s88, s43
+  s_addc_u32    s95, s89, s44
+  global_load_b64   v[36:37], v2, s[94:95]
+  v_lshlrev_b32_e32 v3, 4, v1
+  v_add_nc_u32_e32  v3, 0x1240, v3      ; q_orig LDS
+  ds_load_b128  v[4:7], v3
+  s_waitcnt     vmcnt(1) lgkmcnt(0)
+
+  v_and_b32_e32     v8, 0xffff, v32
+  v_lshrrev_b32_e32 v9, 16, v32
+  v_and_b32_e32     v10, 0xffff, v33
+  v_lshrrev_b32_e32 v11, 16, v33
+  v_cvt_f32_f16_e32 v8, v8
+  v_cvt_f32_f16_e32 v9, v9
+  v_cvt_f32_f16_e32 v10, v10
+  v_cvt_f32_f16_e32 v11, v11
+  v_mul_f32_e32     v40, v4, v8
+  v_fma_f32         v40, v5, v9, v40
+  v_fma_f32         v40, v6, v10, v40
+  v_fma_f32         v40, v7, v11, v40
+
+  ds_swizzle_b32 v4, v40 offset:0x401f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v40, v40, v4
+  ds_swizzle_b32 v4, v40 offset:0x201f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v40, v40, v4
+  ds_swizzle_b32 v4, v40 offset:0x101f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v40, v40, v4
+  ds_swizzle_b32 v4, v40 offset:0x081f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v40, v40, v4
+  ds_swizzle_b32 v4, v40 offset:0x041f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v40, v40, v4
+
+  v_mul_f32_e32  v40, s23, v40
+  v_mov_b32_e32  v6, s74
+  v_cvt_f32_f16_e32 v6, v6
+  v_fma_f32      v40, 0x3fb8aa3b, v6, v40
+  s_waitcnt      vmcnt(0)
+
+  v_cmp_gt_f32_e32  vcc_lo, 0xf1000000, v40
+  s_cmp_eq_u32     vcc_lo, 0
+  s_cbranch_scc0 .Lgosc_t1_next
+
+  v_mov_b32_e32  v5, s56
+  s_and_b32      s43, s57, 0x7fffffff
+  s_cmp_eq_u32   s43, 0
+  s_cbranch_scc1 .Lgosc_ex_first
+  v_max_f32_e32  v6, v5, v40
+  v_cmp_lt_f32_e32 vcc_lo, v5, v6
+  s_cbranch_vccz .Lgosc_ex_nores
+  v_sub_f32_e32  v7, v5, v6
+  v_exp_f32_e32  v7, v7
+  v_mul_f32_e32  v24, v7, v24
+  v_mul_f32_e32  v25, v7, v25
+  v_mul_f32_e32  v26, v7, v26
+  v_mul_f32_e32  v27, v7, v27
+  v_mul_f32_e32  v28, v7, v28
+  v_mul_f32_e32  v29, v7, v29
+  v_mul_f32_e32  v30, v7, v30
+  v_mul_f32_e32  v31, v7, v31
+  v_mov_b32_e32  v8, s57
+  v_mul_f32_e32  v8, v8, v7
+  s_branch       .Lgosc_ex_w
+.Lgosc_ex_first:
+  v_mov_b32_e32  v6, v40
+  v_mov_b32_e32  v8, 0
+  s_branch       .Lgosc_ex_w
+.Lgosc_ex_nores:
+  v_mov_b32_e32  v8, s57
+.Lgosc_ex_w:
+  v_readfirstlane_b32 s56, v6
+  v_sub_f32_e32  v40, v40, v6
+  v_exp_f32_e32  v40, v40
+  v_add_f32_e32  v8, v8, v40
+  v_readfirstlane_b32 s57, v8
+
+  v_and_b32_e32     v8, 0xffff, v36
+  v_lshrrev_b32_e32 v9, 16, v36
+  v_and_b32_e32     v10, 0xffff, v37
+  v_lshrrev_b32_e32 v11, 16, v37
+  v_cvt_f32_f16_e32 v8, v8
+  v_cvt_f32_f16_e32 v9, v9
+  v_cvt_f32_f16_e32 v10, v10
+  v_cvt_f32_f16_e32 v11, v11
+  v_fma_f32         v28, v40, v8, v28
+  v_fma_f32         v29, v40, v9, v29
+  v_fma_f32         v30, v40, v10, v30
+  v_fma_f32         v31, v40, v11, v31
+  s_branch          .Lgosc_t1_next
 
 .Lgosc_t1_load:
   s_load_b32    s68, s[60:61], 0x0
@@ -2143,6 +2390,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mul_f32_e32  v25, v7, v25
   v_mul_f32_e32  v26, v7, v26
   v_mul_f32_e32  v27, v7, v27
+  v_mul_f32_e32  v28, v7, v28
+  v_mul_f32_e32  v29, v7, v29
+  v_mul_f32_e32  v30, v7, v30
+  v_mul_f32_e32  v31, v7, v31
   v_mov_b32_e32  v8, s57
   v_mul_f32_e32  v8, v8, v7
   s_branch       .Lgosc_t1_w
@@ -2194,16 +2445,25 @@ inline std::string get_kv_graph_kernels_asm() {
   s_addc_u32    s63, s63, 0
   s_add_u32     s64, s64, 2
   s_addc_u32    s65, s65, 0
+  s_add_u32     s82, s82, 4
+  s_addc_u32    s83, s83, 0
   s_add_u32     s52, s52, 1
-  s_branch      .Lgosc_tail_chk
+  s_cmp_eq_u32  s85, 0
+  s_cbranch_scc1 .Lgosc_tail_chk
+  s_sub_u32     s85, s85, 1
+  s_cmp_eq_u32  s85, 0
+  s_cbranch_scc1 .Lgosc_u4_lp
+  s_branch      .Lgosc_t1_body
 
-  ; Store each wave's (acc[128], m_wave, l_wave) to LDS
+  ; Store each wave's (acc_rot[128], acc_exact[128], m_wave, l_wave) to LDS
 .Lgosc_kv_done:
   s_lshl_b32    s43, s50, 9             ; wave_id * 512
   s_add_u32     s43, s43, 0x200
   v_lshlrev_b32_e32 v2, 4, v1
   v_add_nc_u32_e32  v2, s43, v2
   ds_store_b128 v2, v[24:27]
+  v_add_nc_u32_e32  v2, 0x1240, v2      ; 0x200 + 0x1240 = 0x1440 (partial_acc_exact)
+  ds_store_b128 v2, v[28:31]
   v_cmp_eq_u32_e32 vcc_lo, 0, v1
   s_and_saveexec_b32 s44, vcc_lo
   s_lshl_b32    s43, s50, 2
@@ -2218,7 +2478,7 @@ inline std::string get_kv_graph_kernels_asm() {
   s_waitcnt     lgkmcnt(0)
   s_barrier
 
-  ; Wave 0 merges 8 waves + optional sink + FWHT-128 unrotate + global store
+  ; Wave 0 merges 8 waves + optional sink + FWHT-128 unrotate + add acc_exact + global store
   s_cmp_eq_u32  s50, 0
   s_cbranch_scc0 .Lgosc_done
 
@@ -2229,6 +2489,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mov_b32_e32 v25, 0
   v_mov_b32_e32 v26, 0
   v_mov_b32_e32 v27, 0
+  v_mov_b32_e32 v28, 0
+  v_mov_b32_e32 v29, 0
+  v_mov_b32_e32 v30, 0
+  v_mov_b32_e32 v31, 0
   v_lshlrev_b32_e32 v2, 4, v1
 
   s_mov_b32     s51, 0
@@ -2252,7 +2516,7 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_lt_u32  s51, 8
   s_cbranch_scc1 .Lgosc_mrg_max
 
-  ; Accumulate scaled wave partials
+  ; Accumulate scaled wave partials (both rot and exact)
   s_mov_b32     s51, 0
 .Lgosc_mrg_acc:
   s_lshl_b32    s43, s51, 2
@@ -2265,6 +2529,8 @@ inline std::string get_kv_graph_kernels_asm() {
   s_add_u32     s43, s43, 0x200
   v_add_nc_u32_e32 v4, s43, v2
   ds_load_b128  v[8:11], v4
+  v_add_nc_u32_e32 v4, 0x1240, v4
+  ds_load_b128  v[12:15], v4
   s_waitcnt     lgkmcnt(0)
   v_readfirstlane_b32 s44, v6
   s_and_b32     s44, s44, 0x7fffffff
@@ -2276,6 +2542,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_fma_f32     v25, v5, v9, v25
   v_fma_f32     v26, v5, v10, v26
   v_fma_f32     v27, v5, v11, v27
+  v_fma_f32     v28, v5, v12, v28
+  v_fma_f32     v29, v5, v13, v29
+  v_fma_f32     v30, v5, v14, v30
+  v_fma_f32     v31, v5, v15, v31
   v_mov_b32_e32 v7, s57
   v_fma_f32     v7, v5, v6, v7
   v_readfirstlane_b32 s57, v7
@@ -2309,7 +2579,7 @@ inline std::string get_kv_graph_kernels_asm() {
   s_mov_b32     s57, 0x3f800000         ; l_glob = 1.0 (acc = 0)
 .Lgosc_sink_dn:
 
-  ; Store merged acc to LDS 0x000 and run FWHT-128 unrotation!
+  ; Store merged acc_rot to LDS 0x000 and run FWHT-128 unrotation!
   ds_store_b128 v2, v[24:27]
   s_waitcnt     lgkmcnt(0)
 
@@ -2344,13 +2614,14 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_lt_u32      s51, 128
   s_cbranch_scc1    .Lgosc_vfw_s
 
-  ; final_scale = (l_glob > 0) ? (scale_old / l_glob) * (1/sqrt(128)) : 0
+  ; final_inv_l = (l_glob > 0) ? (scale_old / l_glob) : 0
+  ; out = (unrot(acc_rot) * inv_sqrt128 + acc_exact) * final_inv_l
   v_mov_b32_e32 v13, s57
-  v_rcp_f32_e32 v14, v13
-  v_mul_f32_e32 v14, v12, v14
-  v_mul_f32_e32 v14, 0x3db504f3, v14
+  v_rcp_f32_e32 v15, v13
+  v_mul_f32_e32 v15, v12, v15           ; final_inv_l
   v_cmp_lt_f32_e32  vcc_lo, 0, v13
-  v_cndmask_b32_e32 v14, 0, v14, vcc_lo
+  v_cndmask_b32_e32 v15, 0, v15, vcc_lo
+  v_mul_f32_e32 v14, 0x3db504f3, v15    ; final_inv_l * inv_sqrt128
 
   ds_load_b128  v[24:27], v2
   s_waitcnt     lgkmcnt(0)
@@ -2358,6 +2629,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mul_f32_e32 v25, v14, v25
   v_mul_f32_e32 v26, v14, v26
   v_mul_f32_e32 v27, v14, v27
+  v_fma_f32     v24, v15, v28, v24
+  v_fma_f32     v25, v15, v29, v25
+  v_fma_f32     v26, v15, v30, v26
+  v_fma_f32     v27, v15, v31, v27
   global_store_b128 v2, v[24:27], s[18:19]
 
 .Lgosc_done:
@@ -2367,26 +2642,32 @@ inline std::string get_kv_graph_kernels_asm() {
 
     // =============================================================================================
     // 4. fattn_ggml_tq_qjl_d128_f32 (WG = 256 = 8 Wave32s, grid = (H_Q, B, 1))
-    //    Register-resident 2-token pipelined decode for GGML_OP_FLASH_ATTN_EXT (N_Q==1, DK==DV==128)
-    //    supporting any combo of k_bits in {2,3} x v_bits in {2,3} with F16 mask & optional sinks!
+    //    Unified 2-token pipelined decode for GGML_OP_FLASH_ATTN_EXT (N_Q==1, DK==DV==128):
+    //      - Fast c2[4] & c3[8] LDS LUTs (zero 10-insn v_cmp/v_cndmask chains!)
+    //      - Mixed K/V: k_mode in {0=OSCAR2, 1=TQ2_QJL, 2=TQ3_QJL}
+    //                   v_mode in {0=OSCAR2, 1=TQ2_QJL, 2=TQ3_QJL, 3=F16}
+    //      - F16 mask fast-skip, optional attention sinks, & FP16 exact sink+recent bypass!
     //
-    //    LDS (8864 B):
+    //    LDS (13568 B):
     //      0x0000..0x0fff : partial_acc_rot[8][128] float (4096 B)
-    //      0x1000..0x1fff : partial_acc_jl[8][128]  float (4096 B)
+    //      0x1000..0x1fff : partial_acc_jl[8][128]  float (4096 B; holds q_jl during setup)
     //      0x2000..0x201f : m_wave[8] float (32 B)
     //      0x2020..0x203f : l_wave[8] float (32 B)
     //      0x2040..0x205f : rot_m[4], jl_m[4] (32 B)
     //      0x2060..0x207f : c3[8] float (32 B)
-    //      0x2080..0x227f : q_rot[128] float (512 B)
+    //      0x2080..0x208f : c2[4] float (16 B)
+    //      0x20a0..0x229f : q_rot[128] float (512 B)
+    //      0x22a0..0x249f : q_orig[128] float (512 B)
+    //      0x24a0..0x349f : partial_acc_exact[8][128] float (4096 B)
     // =============================================================================================
     out += R"ASM(
 .kernel fattn_ggml_tq_qjl_d128_f32
   .workgroup_id x
   .workgroup_id y
-  .vgprs 72
+  .vgprs 80
   .sgprs 96
-  .lds 8864
-  .kernarg_size 176
+  .lds 13568
+  .kernarg_size 232
 
   s_load_b128 s[8:11],  s[0:1], 0x00    ; q_va(8:9), k_va(10:11)
   s_load_b128 s[12:15], s[0:1], 0x10    ; v_va(12:13), mask_va(14:15)
@@ -2396,13 +2677,80 @@ inline std::string get_kv_graph_kernels_asm() {
   s_load_b128 s[28:31], s[0:1], 0x50    ; k_nb3(28), v_nb1(29), v_nb2(30), v_nb3(31)
   s_load_b128 s[32:35], s[0:1], 0x60    ; m_nb2(32), m_nb3(33), m_ne2(34), m_ne3(35)
   s_load_b128 s[36:39], s[0:1], 0x70    ; dst_nb1(36), dst_nb3(37), sinks_nb0(38), sinks_nb1(39)
-  s_load_b128 s[40:43], s[0:1], 0x80    ; sinks_ne1(40), pad0(41), k_bits(42), v_bits(43)
+  s_load_b128 s[40:43], s[0:1], 0x80    ; sinks_ne1(40), emap_nb1(41), k_mode(42), v_mode(43)
   s_load_b128 s[84:87], s[0:1], 0x90    ; rot_m[0..3]
   s_load_b128 s[88:91], s[0:1], 0xa0    ; jl_m[0..3]
   s_waitcnt   lgkmcnt(0)
 
   s_cmp_ge_u32 s2, s21
   s_cbranch_scc1 .Lgtq_done
+
+  ; wave_id = v0 >> 5 -> s50, lane = v0 & 31 -> v1
+  v_lshrrev_b32_e32 v2, 5, v0
+  v_readfirstlane_b32 s50, v2
+  v_and_b32_e32 v1, 31, v0
+
+  ; Wave 0 lane 0 writes rot_m, jl_m, c3[8], c2[4] to LDS 0x2040..0x208f right away so s[84:91] are freed!
+  s_cmp_eq_u32 s50, 0
+  s_cbranch_scc0 .Lgtq_tbl_dn
+  v_cmp_eq_u32_e32 vcc_lo, 0, v1
+  s_and_saveexec_b32 s51, vcc_lo
+  v_mov_b32_e32 v2, 0x2040
+  v_mov_b32_e32 v3, s84
+  ds_store_b32  v2, v3 offset:0
+  v_mov_b32_e32 v3, s85
+  ds_store_b32  v2, v3 offset:4
+  v_mov_b32_e32 v3, s86
+  ds_store_b32  v2, v3 offset:8
+  v_mov_b32_e32 v3, s87
+  ds_store_b32  v2, v3 offset:12
+  v_mov_b32_e32 v3, s88
+  ds_store_b32  v2, v3 offset:16
+  v_mov_b32_e32 v3, s89
+  ds_store_b32  v2, v3 offset:20
+  v_mov_b32_e32 v3, s90
+  ds_store_b32  v2, v3 offset:24
+  v_mov_b32_e32 v3, s91
+  ds_store_b32  v2, v3 offset:28
+  ; c3[8] at 0x2060
+  v_mov_b32_e32 v3, 0xc009b99c
+  ds_store_b32  v2, v3 offset:32
+  v_mov_b32_e32 v3, 0xbfac0529
+  ds_store_b32  v2, v3 offset:36
+  v_mov_b32_e32 v3, 0xbf418987
+  ds_store_b32  v2, v3 offset:40
+  v_mov_b32_e32 v3, 0xbe7afb7f
+  ds_store_b32  v2, v3 offset:44
+  v_mov_b32_e32 v3, 0x3e7afb7f
+  ds_store_b32  v2, v3 offset:48
+  v_mov_b32_e32 v3, 0x3f418987
+  ds_store_b32  v2, v3 offset:52
+  v_mov_b32_e32 v3, 0x3fac0529
+  ds_store_b32  v2, v3 offset:56
+  v_mov_b32_e32 v3, 0x4009b99c
+  ds_store_b32  v2, v3 offset:60
+  ; c2[4] at 0x2080
+  v_mov_b32_e32 v3, 0xbfc15564
+  ds_store_b32  v2, v3 offset:64
+  v_mov_b32_e32 v3, 0xbee7d373
+  ds_store_b32  v2, v3 offset:68
+  v_mov_b32_e32 v3, 0x3ee7d373
+  ds_store_b32  v2, v3 offset:72
+  v_mov_b32_e32 v3, 0x3fc15564
+  ds_store_b32  v2, v3 offset:76
+  s_mov_b32     exec_lo, s51
+  s_waitcnt     lgkmcnt(0)
+.Lgtq_tbl_dn:
+
+  ; Now load exact bypass kernargs into s[76:94] (all pairs 2-reg aligned!)
+  s_load_b64  s[80:81], s[0:1], 0xb0    ; k_exact_va(80:81)
+  s_load_b64  s[82:83], s[0:1], 0xb8    ; v_exact_va(82:83)
+  s_load_b64  s[76:77], s[0:1], 0xc0    ; exact_map_va(76:77)
+  s_load_b64  s[84:85], s[0:1], 0xc8    ; k_ex_nb1(84), k_ex_nb2(85)
+  s_load_b64  s[88:89], s[0:1], 0xd0    ; k_ex_nb3(88), v_ex_nb1(89)
+  s_load_b64  s[92:93], s[0:1], 0xd8    ; v_ex_nb2(92), v_ex_nb3(93)
+  s_load_b32  s94,      s[0:1], 0xe0    ; emap_ne1(94)
+  s_waitcnt   lgkmcnt(0)
 
   ; h_kv = h_q / gqa -> s44
   s_mov_b32 s44, 0
@@ -2414,6 +2762,48 @@ inline std::string get_kv_graph_kernels_asm() {
   s_add_u32 s44, s44, 1
   s_branch  .Lgtq_div
 .Lgtq_div_dn:
+
+  ; has_exact -> s78; save k_ex_nb1(84), v_ex_nb1(85) after advancing k_exact/v_exact/emap
+  s_mov_b32    s78, 0
+  s_or_b32     s46, s80, s81
+  s_cmp_eq_u32 s46, 0
+  s_cbranch_scc1 .Lgtq_ex_dn
+  s_or_b32     s46, s82, s83
+  s_cmp_eq_u32 s46, 0
+  s_cbranch_scc1 .Lgtq_ex_dn
+  s_or_b32     s46, s76, s77
+  s_cmp_eq_u32 s46, 0
+  s_cbranch_scc1 .Lgtq_ex_dn
+  s_mov_b32    s78, 1
+  s_mul_i32    s46, s44, s85
+  s_mul_hi_u32 s47, s44, s85
+  s_add_u32    s80, s80, s46
+  s_addc_u32   s81, s81, s47
+  s_mul_i32    s46, s3, s88
+  s_mul_hi_u32 s47, s3, s88
+  s_add_u32    s80, s80, s46
+  s_addc_u32   s81, s81, s47
+  s_mul_i32    s46, s44, s92
+  s_mul_hi_u32 s47, s44, s92
+  s_add_u32    s82, s82, s46
+  s_addc_u32   s83, s83, s47
+  s_mul_i32    s46, s3, s93
+  s_mul_hi_u32 s47, s3, s93
+  s_add_u32    s82, s82, s46
+  s_addc_u32   s83, s83, s47
+  s_mov_b32    s46, s3
+.Lgtq_em_mod:
+  s_cmp_ge_u32 s46, s94
+  s_cbranch_scc0 .Lgtq_em_mod_dn
+  s_sub_u32    s46, s46, s94
+  s_branch     .Lgtq_em_mod
+.Lgtq_em_mod_dn:
+  s_mul_i32    s47, s46, s41
+  s_mul_hi_u32 s48, s46, s41
+  s_add_u32    s76, s76, s47
+  s_addc_u32   s77, s77, s48
+.Lgtq_ex_dn:
+  s_mov_b32    s85, s89                 ; s85 = v_ex_nb1 (s84 already = k_ex_nb1)
 
   ; Advance Q, K, V, dst
   s_mul_i32    s46, s2, s24
@@ -2501,54 +2891,10 @@ inline std::string get_kv_graph_kernels_asm() {
   s_addc_u32   s17, s17, s49
 .Lgtq_nosink:
 
-  ; wave_id = v0 >> 5 -> s50, lane = v0 & 31 -> v1
-  v_lshrrev_b32_e32 v2, 5, v0
-  v_readfirstlane_b32 s50, v2
-  v_and_b32_e32 v1, 31, v0
-
-  ; Wave 0 prepares LDS tables (rot_m, jl_m, c3), q_rot (LDS 0x2080), q_jl (LDS 0x1000)
+  ; Wave 0 loads Q[0..127] -> saves q_orig to LDS 0x22a0, computes q_rot (0x20a0) & q_jl (0x1000)
   s_cmp_eq_u32 s50, 0
   s_cbranch_scc0 .Lgtq_wait_q
 
-  v_cmp_eq_u32_e32 vcc_lo, 0, v1
-  s_and_saveexec_b32 s51, vcc_lo
-  v_mov_b32_e32 v2, 0x2040
-  v_mov_b32_e32 v3, s84
-  ds_store_b32  v2, v3 offset:0
-  v_mov_b32_e32 v3, s85
-  ds_store_b32  v2, v3 offset:4
-  v_mov_b32_e32 v3, s86
-  ds_store_b32  v2, v3 offset:8
-  v_mov_b32_e32 v3, s87
-  ds_store_b32  v2, v3 offset:12
-  v_mov_b32_e32 v3, s88
-  ds_store_b32  v2, v3 offset:16
-  v_mov_b32_e32 v3, s89
-  ds_store_b32  v2, v3 offset:20
-  v_mov_b32_e32 v3, s90
-  ds_store_b32  v2, v3 offset:24
-  v_mov_b32_e32 v3, s91
-  ds_store_b32  v2, v3 offset:28
-  v_mov_b32_e32 v3, 0xc009b99c
-  ds_store_b32  v2, v3 offset:32
-  v_mov_b32_e32 v3, 0xbfac0529
-  ds_store_b32  v2, v3 offset:36
-  v_mov_b32_e32 v3, 0xbf418987
-  ds_store_b32  v2, v3 offset:40
-  v_mov_b32_e32 v3, 0xbe7afb7f
-  ds_store_b32  v2, v3 offset:44
-  v_mov_b32_e32 v3, 0x3e7afb7f
-  ds_store_b32  v2, v3 offset:48
-  v_mov_b32_e32 v3, 0x3f418987
-  ds_store_b32  v2, v3 offset:52
-  v_mov_b32_e32 v3, 0x3fac0529
-  ds_store_b32  v2, v3 offset:56
-  v_mov_b32_e32 v3, 0x4009b99c
-  ds_store_b32  v2, v3 offset:60
-  s_mov_b32     exec_lo, s51
-  s_waitcnt     lgkmcnt(0)
-
-  ; Load Q[0..127], apply rot_m signs, store to LDS 0x2080
   v_lshlrev_b32_e32 v2, 4, v1
   global_load_b128  v[4:7], v2, s[8:9]
   v_lshrrev_b32_e32 v3, 3, v1
@@ -2556,6 +2902,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_add_nc_u32_e32  v3, 0x2040, v3
   ds_load_b32       v8, v3
   s_waitcnt         vmcnt(0) lgkmcnt(0)
+  v_add_nc_u32_e32  v12, 0x22a0, v2
+  ds_store_b128     v12, v[4:7]
+  s_cmp_eq_u32      s42, 0
+  s_cbranch_scc1    .Lgtq_q_store_rot
   v_and_b32_e32     v3, 7, v1
   v_lshlrev_b32_e32 v3, 2, v3
   v_lshrrev_b32_e32 v8, v3, v8
@@ -2575,11 +2925,12 @@ inline std::string get_kv_graph_kernels_asm() {
   v_and_b32_e32     v10, 8, v8
   v_cmp_ne_u32_e32  vcc_lo, 0, v10
   v_cndmask_b32_e32 v7, v9, v7, vcc_lo
-  v_add_nc_u32_e32  v11, 0x2080, v2
+.Lgtq_q_store_rot:
+  v_add_nc_u32_e32  v11, 0x20a0, v2
   ds_store_b128     v11, v[4:7]
   s_waitcnt         lgkmcnt(0)
 
-  ; FWHT-128 on LDS 0x2080 -> q_rot
+  ; FWHT-128 on LDS 0x20a0 -> q_rot
   s_mov_b32 s51, 1
   s_mov_b32 s52, 0
 .Lgtq_qfw_s:
@@ -2595,8 +2946,8 @@ inline std::string get_kv_graph_kernels_asm() {
   v_add_nc_u32_e32  v5, s51, v4
   v_lshlrev_b32_e32 v4, 2, v4
   v_lshlrev_b32_e32 v5, 2, v5
-  v_add_nc_u32_e32  v4, 0x2080, v4
-  v_add_nc_u32_e32  v5, 0x2080, v5
+  v_add_nc_u32_e32  v4, 0x20a0, v4
+  v_add_nc_u32_e32  v5, 0x20a0, v5
   ds_load_b32       v6, v4
   ds_load_b32       v7, v5
   s_waitcnt         lgkmcnt(0)
@@ -2613,11 +2964,10 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_lt_u32      s51, 128
   s_cbranch_scc1    .Lgtq_qfw_s
 
-  ; Scale q_rot by 1/sqrt(128), store back to 0x2080, and compute q_jl in 0x1000
   ds_load_b128      v[4:7], v11
   v_lshrrev_b32_e32 v3, 3, v1
   v_lshlrev_b32_e32 v3, 2, v3
-  v_add_nc_u32_e32  v3, 0x2050, v3      ; jl_m
+  v_add_nc_u32_e32  v3, 0x2050, v3
   ds_load_b32       v8, v3
   s_waitcnt         lgkmcnt(0)
   v_mul_f32_e32     v4, 0x3db504f3, v4
@@ -2625,6 +2975,9 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mul_f32_e32     v6, 0x3db504f3, v6
   v_mul_f32_e32     v7, 0x3db504f3, v7
   ds_store_b128     v11, v[4:7]
+  s_waitcnt         lgkmcnt(0)
+  s_cmp_eq_u32      s42, 0
+  s_cbranch_scc1    .Lgtq_wait_q
 
   v_and_b32_e32     v3, 7, v1
   v_lshlrev_b32_e32 v3, 2, v3
@@ -2649,7 +3002,6 @@ inline std::string get_kv_graph_kernels_asm() {
   ds_store_b128     v12, v[4:7]
   s_waitcnt         lgkmcnt(0)
 
-  ; Unnormalized FWHT-128 on LDS 0x1000 -> q_jl
   s_mov_b32 s51, 1
   s_mov_b32 s52, 0
 .Lgtq_jfw_s:
@@ -2686,19 +3038,36 @@ inline std::string get_kv_graph_kernels_asm() {
 .Lgtq_wait_q:
   s_barrier
 
-  ; Every wave loads its 4 q_rot -> v16..v19, 4 q_jl -> v20..v23
   v_lshlrev_b32_e32 v2, 4, v1
-  v_add_nc_u32_e32  v3, 0x2080, v2
+  v_add_nc_u32_e32  v3, 0x20a0, v2
   ds_load_b128      v[16:19], v3
   v_add_nc_u32_e32  v3, 0x1000, v2
   ds_load_b128      v[20:23], v3
   s_waitcnt         lgkmcnt(0)
-  ; Wait until all waves finish reading q_jl before LDS 0x1000 is reused after loop!
+  v_add_f32_e32     v4, v16, v17
+  v_add_f32_e32     v4, v4, v18
+  v_add_f32_e32     v4, v4, v19
+  ds_swizzle_b32    v5, v4 offset:0x401f
+  s_waitcnt         lgkmcnt(0)
+  v_add_f32_e32     v4, v4, v5
+  ds_swizzle_b32    v5, v4 offset:0x201f
+  s_waitcnt         lgkmcnt(0)
+  v_add_f32_e32     v4, v4, v5
+  ds_swizzle_b32    v5, v4 offset:0x101f
+  s_waitcnt         lgkmcnt(0)
+  v_add_f32_e32     v4, v4, v5
+  ds_swizzle_b32    v5, v4 offset:0x081f
+  s_waitcnt         lgkmcnt(0)
+  v_add_f32_e32     v4, v4, v5
+  ds_swizzle_b32    v5, v4 offset:0x041f
+  s_waitcnt         lgkmcnt(0)
+  v_add_f32_e32     v4, v4, v5
+  v_readfirstlane_b32 s86, v4
   s_barrier
 
-  ; Wave-local accumulators: v24..v27 = acc_rot[4], v28..v31 = acc_jl[4]
-  s_mov_b32     s56, 0xff800000         ; m_max = -inf
-  s_mov_b32     s57, 0                  ; l_sum = 0.0f
+  s_mov_b32     s56, 0xff800000
+  s_mov_b32     s57, 0
+  s_mov_b32     s79, 0
   v_mov_b32_e32 v24, 0
   v_mov_b32_e32 v25, 0
   v_mov_b32_e32 v26, 0
@@ -2707,11 +3076,11 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mov_b32_e32 v29, 0
   v_mov_b32_e32 v30, 0
   v_mov_b32_e32 v31, 0
+  v_mov_b32_e32 v66, 0
+  v_mov_b32_e32 v67, 0
+  v_mov_b32_e32 v68, 0
+  v_mov_b32_e32 v69, 0
 
-  ; Precompute per-lane byte offsets for K/V qs & jl
-  ; 2-bit qs offset = 4 + lane (v54)
-  ; 3-bit qs offset = 4 + (lane>>1)*3 (v55), shift = (lane&1)*12 (v56)
-  ; qjl byte offset = qjl_base + (lane>>1), shift = (lane&1)*4 (v57)
   v_add_nc_u32_e32  v54, 4, v1
   v_lshrrev_b32_e32 v55, 1, v1
   v_mul_lo_u32      v55, v55, 3
@@ -2721,29 +3090,27 @@ inline std::string get_kv_graph_kernels_asm() {
   v_and_b32_e32     v57, 1, v1
   v_lshlrev_b32_e32 v57, 2, v57
 
-  s_mov_b32         s58, 36             ; k_qjl_base (36 for 2b, 52 for 3b)
-  s_cmp_eq_u32      s42, 3
+  s_mov_b32         s58, 36
+  s_cmp_eq_u32      s42, 2
   s_cselect_b32     s58, 52, s58
   v_lshrrev_b32_e32 v58, 1, v1
-  v_add_nc_u32_e32  v58, s58, v58       ; k_qjl_off
+  v_add_nc_u32_e32  v58, s58, v58
 
-  s_mov_b32         s59, 36             ; v_qjl_base (36 for 2b, 52 for 3b)
-  s_cmp_eq_u32      s43, 3
+  s_mov_b32         s59, 36
+  s_cmp_eq_u32      s43, 2
   s_cselect_b32     s59, 52, s59
   v_lshrrev_b32_e32 v59, 1, v1
-  v_add_nc_u32_e32  v59, s59, v59       ; v_qjl_off
+  v_add_nc_u32_e32  v59, s59, v59
 
-  ; Split-KV across 8 waves: chunk rounded up to multiple of 2 so t*2 is 4-byte aligned for s_load_b32!
   s_add_u32     s51, s20, 15
   s_lshr_b32    s51, s51, 4
-  s_lshl_b32    s51, s51, 1             ; chunk = ceil(N_KV / 16) * 2
-  s_mul_i32     s52, s50, s51           ; t
-  s_add_u32     s53, s52, s51           ; t_end
+  s_lshl_b32    s51, s51, 1
+  s_mul_i32     s52, s50, s51
+  s_add_u32     s53, s52, s51
   s_min_u32     s53, s53, s20
   s_cmp_ge_u32  s52, s53
   s_cbranch_scc1 .Lgtq_kv_done
 
-  ; Running K, V, mask pointers
   s_mul_i32     s47, s52, s26
   s_mul_hi_u32  s48, s52, s26
   s_add_u32     s60, s10, s47
@@ -2756,19 +3123,23 @@ inline std::string get_kv_graph_kernels_asm() {
   s_lshr_b32    s48, s52, 31
   s_add_u32     s64, s14, s47
   s_addc_u32    s65, s15, s48
+  s_lshl_b32    s47, s52, 2
+  s_lshr_b32    s48, s52, 30
+  s_add_u32     s76, s76, s47
+  s_addc_u32    s77, s77, s48
 
-  ; 2-token pipelined offsets for token t+1
-  v_add_nc_u32_e32 v60, s26, v54        ; k1 2b qs off
-  v_add_nc_u32_e32 v61, s26, v55        ; k1 3b qs off
-  v_add_nc_u32_e32 v62, s26, v58        ; k1 qjl off
-  v_add_nc_u32_e32 v63, s29, v54        ; v1 2b qs off
-  v_add_nc_u32_e32 v64, s29, v55        ; v1 3b qs off
-  v_add_nc_u32_e32 v65, s29, v59        ; v1 qjl off
-  s_lshl_b32       s66, s26, 1          ; 2*k_nb1
-  s_lshl_b32       s67, s29, 1          ; 2*v_nb1
+  v_add_nc_u32_e32 v60, s26, v54
+  v_add_nc_u32_e32 v61, s26, v55
+  v_add_nc_u32_e32 v62, s26, v58
+  v_add_nc_u32_e32 v63, s29, v54
+  v_add_nc_u32_e32 v64, s29, v55
+  v_add_nc_u32_e32 v65, s29, v59
+  s_lshl_b32       s66, s26, 1
+  s_lshl_b32       s67, s29, 1
 
-  ; 2-token unrolled loop (for fast k_bits==2 && v_bits==2 AND general k_bits/v_bits)
-  s_sub_u32     s54, s53, 1             ; t_u2_end = t_end - 1
+  s_cmp_eq_u32  s43, 3
+  s_cbranch_scc1 .Lgtq_t1_lp
+  s_sub_u32     s54, s53, 1
   s_cmp_lt_u32  s53, 2
   s_cbranch_scc1 .Lgtq_t1_lp
 
@@ -2776,7 +3147,17 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_ge_u32  s52, s54
   s_cbranch_scc1 .Lgtq_t1_lp
 
-  ; Mask check for (t, t+1)
+  s_cmp_eq_u32  s78, 0
+  s_cbranch_scc1 .Lgtq_u2_noex
+  s_load_b64    s[88:89], s[76:77], 0x0
+  s_waitcnt     lgkmcnt(0)
+  s_and_b32     s47, s88, s89
+  s_cmp_lt_i32  s47, 0
+  s_cbranch_scc1 .Lgtq_u2_noex
+  s_mov_b32     s79, 2
+  s_branch      .Lgtq_t1_body
+.Lgtq_u2_noex:
+
   s_cmp_eq_u32  s45, 0
   s_cbranch_scc1 .Lgtq_u2_nomask
   s_load_b32    s72, s[64:65], 0x0
@@ -2791,22 +3172,26 @@ inline std::string get_kv_graph_kernels_asm() {
   s_mov_b32     s75, 0
 
 .Lgtq_u2_hdrs:
-  s_load_b32    s68, s[60:61], 0x0      ; K0 hdr
-  s_load_b32    s69, s[60:61], s26      ; K1 hdr
-  s_load_b32    s70, s[62:63], 0x0      ; V0 hdr
-  s_load_b32    s71, s[62:63], s29      ; V1 hdr
+  s_load_b32    s68, s[60:61], 0x0
+  s_load_b32    s69, s[60:61], s26
+  s_load_b32    s70, s[62:63], 0x0
+  s_load_b32    s71, s[62:63], s29
 
-  ; Issue K0/K1 QJL + V0/V1 QJL loads
-  global_load_u8 v40, v58, s[60:61]     ; K0 qjl
-  global_load_u8 v41, v62, s[60:61]     ; K1 qjl
-  global_load_u8 v42, v59, s[62:63]     ; V0 qjl
-  global_load_u8 v43, v65, s[62:63]     ; V1 qjl
+  s_cmp_eq_u32  s42, 0
+  s_cbranch_scc1 .Lgtq_u2_no_kqjl_ld
+  global_load_u8 v40, v58, s[60:61]
+  global_load_u8 v41, v62, s[60:61]
+.Lgtq_u2_no_kqjl_ld:
+  s_cmp_eq_u32  s43, 0
+  s_cbranch_scc1 .Lgtq_u2_no_vqjl_ld
+  global_load_u8 v42, v59, s[62:63]
+  global_load_u8 v43, v65, s[62:63]
+.Lgtq_u2_no_vqjl_ld:
 
-  ; Load K0/K1 qs (2b or 3b)
-  s_cmp_eq_u32  s42, 3
+  s_cmp_eq_u32  s42, 2
   s_cbranch_scc1 .Lgtq_u2_k3
-  global_load_u8 v32, v54, s[60:61]     ; K0 2b qs
-  global_load_u8 v33, v60, s[60:61]     ; K1 2b qs
+  global_load_u8 v32, v54, s[60:61]
+  global_load_u8 v33, v60, s[60:61]
   s_branch      .Lgtq_u2_vload
 .Lgtq_u2_k3:
   global_load_u8 v32, v55, s[60:61]
@@ -2817,10 +3202,10 @@ inline std::string get_kv_graph_kernels_asm() {
   global_load_u8 v37, v61, s[60:61] offset:2
 
 .Lgtq_u2_vload:
-  s_cmp_eq_u32  s43, 3
+  s_cmp_eq_u32  s43, 2
   s_cbranch_scc1 .Lgtq_u2_v3
-  global_load_u8 v44, v54, s[62:63]     ; V0 2b qs
-  global_load_u8 v45, v63, s[62:63]     ; V1 2b qs
+  global_load_u8 v44, v54, s[62:63]
+  global_load_u8 v45, v63, s[62:63]
   s_branch      .Lgtq_u2_kdot
 .Lgtq_u2_v3:
   global_load_u8 v44, v55, s[62:63]
@@ -2833,7 +3218,6 @@ inline std::string get_kv_graph_kernels_asm() {
 .Lgtq_u2_kdot:
   s_waitcnt     vmcnt(0) lgkmcnt(0)
 
-  ; Zero K/V headers for any -inf masked slot
   s_cmp_eq_u32  s74, 0xfc00
   s_cselect_b32 s68, 0, s68
   s_cselect_b32 s70, 0, s70
@@ -2841,115 +3225,96 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cselect_b32 s69, 0, s69
   s_cselect_b32 s71, 0, s71
 
-  ; Compute K0 dot_q -> v50, K1 dot_q -> v51
-  s_cmp_eq_u32  s42, 3
+  s_cmp_eq_u32  s42, 0
+  s_cbranch_scc1 .Lgtq_u2_kosc
+  s_cmp_eq_u32  s42, 2
   s_cbranch_scc1 .Lgtq_u2_kd3
 
-  ; K0/K1 2-bit dot_q
+  ; K0/K1 TQ2 fast LDS LUT at 0x2080!
   v_and_b32_e32     v4, 3, v32
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_mul_f32_e32     v50, v16, v5
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v6, v4
   v_lshrrev_b32_e32 v4, 2, v32
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v50, v17, v5, v50
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v7, v4
   v_lshrrev_b32_e32 v4, 4, v32
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v50, v18, v5, v50
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v8, v4
   v_lshrrev_b32_e32 v4, 6, v32
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v50, v19, v5, v50
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v9, v4
+  s_waitcnt         lgkmcnt(0)
+  v_mul_f32_e32     v50, v16, v6
+  v_fma_f32         v50, v17, v7, v50
+  v_fma_f32         v50, v18, v8, v50
+  v_fma_f32         v50, v19, v9, v50
 
   v_and_b32_e32     v4, 3, v33
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_mul_f32_e32     v51, v16, v5
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v6, v4
   v_lshrrev_b32_e32 v4, 2, v33
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v51, v17, v5, v51
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v7, v4
   v_lshrrev_b32_e32 v4, 4, v33
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v51, v18, v5, v51
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v8, v4
   v_lshrrev_b32_e32 v4, 6, v33
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v51, v19, v5, v51
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v9, v4
+  s_waitcnt         lgkmcnt(0)
+  v_mul_f32_e32     v51, v16, v6
+  v_fma_f32         v51, v17, v7, v51
+  v_fma_f32         v51, v18, v8, v51
+  v_fma_f32         v51, v19, v9, v51
   s_branch          .Lgtq_u2_kqjl
+
+.Lgtq_u2_kosc:
+  v_and_b32_e32     v4, 3, v32
+  v_cvt_f32_u32_e32 v4, v4
+  v_mul_f32_e32     v50, v16, v4
+  v_lshrrev_b32_e32 v4, 2, v32
+  v_and_b32_e32     v4, 3, v4
+  v_cvt_f32_u32_e32 v4, v4
+  v_fma_f32         v50, v17, v4, v50
+  v_lshrrev_b32_e32 v4, 4, v32
+  v_and_b32_e32     v4, 3, v4
+  v_cvt_f32_u32_e32 v4, v4
+  v_fma_f32         v50, v18, v4, v50
+  v_lshrrev_b32_e32 v4, 6, v32
+  v_and_b32_e32     v4, 3, v4
+  v_cvt_f32_u32_e32 v4, v4
+  v_fma_f32         v50, v19, v4, v50
+
+  v_and_b32_e32     v4, 3, v33
+  v_cvt_f32_u32_e32 v4, v4
+  v_mul_f32_e32     v51, v16, v4
+  v_lshrrev_b32_e32 v4, 2, v33
+  v_and_b32_e32     v4, 3, v4
+  v_cvt_f32_u32_e32 v4, v4
+  v_fma_f32         v51, v17, v4, v51
+  v_lshrrev_b32_e32 v4, 4, v33
+  v_and_b32_e32     v4, 3, v4
+  v_cvt_f32_u32_e32 v4, v4
+  v_fma_f32         v51, v18, v4, v51
+  v_lshrrev_b32_e32 v4, 6, v33
+  v_and_b32_e32     v4, 3, v4
+  v_cvt_f32_u32_e32 v4, v4
+  v_fma_f32         v51, v19, v4, v51
+  s_branch          .Lgtq_u2_red
 
 .Lgtq_u2_kd3:
   v_lshlrev_b32_e32 v34, 8, v34
@@ -3014,13 +3379,12 @@ inline std::string get_kv_graph_kernels_asm() {
   v_fma_f32         v51, v19, v9, v51
 
 .Lgtq_u2_kqjl:
-  ; Scale dot_q by nx * inv_sqrt128 and add QJL term nx * nr * (sqrt(pi/2)/128) * dot_jl
   s_and_b32      s47, s68, 0xffff
   s_lshr_b32     s48, s68, 16
   v_mov_b32_e32  v4, s47
   v_mov_b32_e32  v5, s48
-  v_cvt_f32_f16_e32 v4, v4              ; k0_nx
-  v_cvt_f32_f16_e32 v5, v5              ; k0_nr
+  v_cvt_f32_f16_e32 v4, v4
+  v_cvt_f32_f16_e32 v5, v5
   v_mul_f32_e32  v6, 0x3db504f3, v4
   v_mul_f32_e32  v50, v50, v6
   v_lshrrev_b32_e32 v7, v57, v40
@@ -3079,7 +3443,7 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mul_f32_e32  v5, 0x3c206c99, v5
   v_fma_f32      v51, v5, v10, v51
 
-  ; Pipelined 2-way swizzle reduce v50, v51
+.Lgtq_u2_red:
   ds_swizzle_b32 v4, v50 offset:0x401f
   ds_swizzle_b32 v5, v51 offset:0x401f
   s_waitcnt      lgkmcnt(0)
@@ -3106,7 +3470,26 @@ inline std::string get_kv_graph_kernels_asm() {
   v_add_f32_e32  v50, v50, v4
   v_add_f32_e32  v51, v51, v5
 
-  ; Apply scale_log2e + mask*LOG2E
+  s_cmp_eq_u32   s42, 0
+  s_cbranch_scc0 .Lgtq_u2_sc
+  s_and_b32      s47, s68, 0xffff
+  s_lshr_b32     s48, s68, 16
+  v_mov_b32_e32  v4, s47
+  v_mov_b32_e32  v5, s48
+  v_cvt_f32_f16_e32 v4, v4
+  v_cvt_f32_f16_e32 v5, v5
+  v_mul_f32_e32  v5, s86, v5
+  v_fma_f32      v50, v50, v4, v5
+  s_and_b32      s47, s69, 0xffff
+  s_lshr_b32     s48, s69, 16
+  v_mov_b32_e32  v4, s47
+  v_mov_b32_e32  v5, s48
+  v_cvt_f32_f16_e32 v4, v4
+  v_cvt_f32_f16_e32 v5, v5
+  v_mul_f32_e32  v5, s86, v5
+  v_fma_f32      v51, v51, v4, v5
+
+.Lgtq_u2_sc:
   v_mul_f32_e32  v50, s23, v50
   v_mov_b32_e32  v6, s74
   v_cvt_f32_f16_e32 v6, v6
@@ -3122,7 +3505,6 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_eq_u32     vcc_lo, 0
   s_cbranch_scc0 .Lgtq_u2_skip
 
-  ; Batched 2-token online softmax
   v_mov_b32_e32  v5, s56
   s_and_b32      s47, s57, 0x7fffffff
   s_cmp_eq_u32   s47, 0
@@ -3140,6 +3522,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mul_f32_e32  v29, v7, v29
   v_mul_f32_e32  v30, v7, v30
   v_mul_f32_e32  v31, v7, v31
+  v_mul_f32_e32  v66, v7, v66
+  v_mul_f32_e32  v67, v7, v67
+  v_mul_f32_e32  v68, v7, v68
+  v_mul_f32_e32  v69, v7, v69
   v_mov_b32_e32  v8, s57
   v_mul_f32_e32  v8, v8, v7
   s_branch       .Lgtq_u2_w
@@ -3153,36 +3539,37 @@ inline std::string get_kv_graph_kernels_asm() {
   v_readfirstlane_b32 s56, v6
   v_sub_f32_e32  v50, v50, v6
   v_sub_f32_e32  v51, v51, v6
-  v_exp_f32_e32  v50, v50               ; w0
-  v_exp_f32_e32  v51, v51               ; w1
+  v_exp_f32_e32  v50, v50
+  v_exp_f32_e32  v51, v51
   v_add_f32_e32  v8, v8, v50
   v_add_f32_e32  v8, v8, v51
   v_readfirstlane_b32 s57, v8
 
-  ; Accumulate V0 (s70, v44/v46/v47, v42, w0=v50) and V1 (s71, v45/v48/v49, v43, w1=v51)
+  s_cmp_eq_u32   s43, 0
+  s_cbranch_scc1 .Lgtq_u2_vosc
+
   s_and_b32      s47, s70, 0xffff
   s_lshr_b32     s48, s70, 16
   v_mov_b32_e32  v4, s47
   v_mov_b32_e32  v5, s48
-  v_cvt_f32_f16_e32 v4, v4              ; v0_nx
-  v_cvt_f32_f16_e32 v5, v5              ; v0_nr
-  v_mul_f32_e32  v4, v50, v4            ; w0 * v0_nx
-  v_mul_f32_e32  v12, 0x3db504f3, v4    ; w0 * v0_nx * inv_sqrt128
+  v_cvt_f32_f16_e32 v4, v4
+  v_cvt_f32_f16_e32 v5, v5
+  v_mul_f32_e32  v4, v50, v4
+  v_mul_f32_e32  v12, 0x3db504f3, v4
   v_mul_f32_e32  v13, v4, v5
-  v_mul_f32_e32  v13, 0x3bcc422a, v13   ; w0 * v0_nx * v0_nr * sqrt(2/pi)/128
+  v_mul_f32_e32  v13, 0x3bcc422a, v13
 
   s_and_b32      s47, s71, 0xffff
   s_lshr_b32     s48, s71, 16
   v_mov_b32_e32  v4, s47
   v_mov_b32_e32  v5, s48
-  v_cvt_f32_f16_e32 v4, v4              ; v1_nx
-  v_cvt_f32_f16_e32 v5, v5              ; v1_nr
-  v_mul_f32_e32  v4, v51, v4            ; w1 * v1_nx
-  v_mul_f32_e32  v14, 0x3db504f3, v4    ; w1 * v1_nx * inv_sqrt128
+  v_cvt_f32_f16_e32 v4, v4
+  v_cvt_f32_f16_e32 v5, v5
+  v_mul_f32_e32  v4, v51, v4
+  v_mul_f32_e32  v14, 0x3db504f3, v4
   v_mul_f32_e32  v15, v4, v5
-  v_mul_f32_e32  v15, 0x3bcc422a, v15   ; w1 * v1_nx * v1_nr * sqrt(2/pi)/128
+  v_mul_f32_e32  v15, 0x3bcc422a, v15
 
-  ; V0/V1 QJL accum into v28..v31
   v_lshrrev_b32_e32 v7, v57, v42
   v_xor_b32_e32  v8, 0x80000000, v13
   v_and_b32_e32  v9, 1, v7
@@ -3221,114 +3608,116 @@ inline std::string get_kv_graph_kernels_asm() {
   v_cndmask_b32_e32 v10, v8, v15, vcc_lo
   v_add_f32_e32  v31, v31, v10
 
-  ; V0/V1 centroid accum into v24..v27 (2b or 3b)
-  s_cmp_eq_u32  s43, 3
+  s_cmp_eq_u32  s43, 2
   s_cbranch_scc1 .Lgtq_u2_va3
 
-  ; V0/V1 2-bit
   v_and_b32_e32     v4, 3, v44
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v24, v12, v5, v24
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v6, v4
   v_lshrrev_b32_e32 v4, 2, v44
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v25, v12, v5, v25
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v7, v4
   v_lshrrev_b32_e32 v4, 4, v44
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v26, v12, v5, v26
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v8, v4
   v_lshrrev_b32_e32 v4, 6, v44
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v27, v12, v5, v27
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v9, v4
+  s_waitcnt         lgkmcnt(0)
+  v_fma_f32         v24, v12, v6, v24
+  v_fma_f32         v25, v12, v7, v25
+  v_fma_f32         v26, v12, v8, v26
+  v_fma_f32         v27, v12, v9, v27
 
   v_and_b32_e32     v4, 3, v45
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v24, v14, v5, v24
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v6, v4
   v_lshrrev_b32_e32 v4, 2, v45
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v25, v14, v5, v25
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v7, v4
   v_lshrrev_b32_e32 v4, 4, v45
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v26, v14, v5, v26
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v8, v4
   v_lshrrev_b32_e32 v4, 6, v45
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v27, v14, v5, v27
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v9, v4
+  s_waitcnt         lgkmcnt(0)
+  v_fma_f32         v24, v14, v6, v24
+  v_fma_f32         v25, v14, v7, v25
+  v_fma_f32         v26, v14, v8, v26
+  v_fma_f32         v27, v14, v9, v27
+  s_branch          .Lgtq_u2_skip
+
+.Lgtq_u2_vosc:
+  s_and_b32      s47, s70, 0xffff
+  s_lshr_b32     s48, s70, 16
+  v_mov_b32_e32  v4, s47
+  v_mov_b32_e32  v5, s48
+  v_cvt_f32_f16_e32 v4, v4
+  v_cvt_f32_f16_e32 v5, v5
+  v_mul_f32_e32  v4, v50, v4
+  v_mul_f32_e32  v5, v50, v5
+  v_add_f32_e32  v24, v24, v5
+  v_add_f32_e32  v25, v25, v5
+  v_add_f32_e32  v26, v26, v5
+  v_add_f32_e32  v27, v27, v5
+  v_and_b32_e32     v6, 3, v44
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v24, v4, v6, v24
+  v_lshrrev_b32_e32 v6, 2, v44
+  v_and_b32_e32     v6, 3, v6
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v25, v4, v6, v25
+  v_lshrrev_b32_e32 v6, 4, v44
+  v_and_b32_e32     v6, 3, v6
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v26, v4, v6, v26
+  v_lshrrev_b32_e32 v6, 6, v44
+  v_and_b32_e32     v6, 3, v6
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v27, v4, v6, v27
+
+  s_and_b32      s47, s71, 0xffff
+  s_lshr_b32     s48, s71, 16
+  v_mov_b32_e32  v4, s47
+  v_mov_b32_e32  v5, s48
+  v_cvt_f32_f16_e32 v4, v4
+  v_cvt_f32_f16_e32 v5, v5
+  v_mul_f32_e32  v4, v51, v4
+  v_mul_f32_e32  v5, v51, v5
+  v_add_f32_e32  v24, v24, v5
+  v_add_f32_e32  v25, v25, v5
+  v_add_f32_e32  v26, v26, v5
+  v_add_f32_e32  v27, v27, v5
+  v_and_b32_e32     v6, 3, v45
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v24, v4, v6, v24
+  v_lshrrev_b32_e32 v6, 2, v45
+  v_and_b32_e32     v6, 3, v6
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v25, v4, v6, v25
+  v_lshrrev_b32_e32 v6, 4, v45
+  v_and_b32_e32     v6, 3, v6
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v26, v4, v6, v26
+  v_lshrrev_b32_e32 v6, 6, v45
+  v_and_b32_e32     v6, 3, v6
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v27, v4, v6, v27
   s_branch          .Lgtq_u2_skip
 
 .Lgtq_u2_va3:
@@ -3400,17 +3789,20 @@ inline std::string get_kv_graph_kernels_asm() {
   s_addc_u32    s63, s63, 0
   s_add_u32     s64, s64, 4
   s_addc_u32    s65, s65, 0
+  s_add_u32     s76, s76, 8
+  s_addc_u32    s77, s77, 0
   s_add_u32     s52, s52, 2
   s_branch      .Lgtq_u2_lp
 
-  ; 1-token scalar tail
+  ; 1-token exact-aware scalar loop (tail, v_mode==3 F16, and 2-token exact fallback)
 .Lgtq_t1_lp:
   s_cmp_lt_u32  s52, s53
   s_cbranch_scc0 .Lgtq_kv_done
 
+.Lgtq_t1_body:
   s_mov_b32     s74, 0
   s_cmp_eq_u32  s45, 0
-  s_cbranch_scc1 .Lgtq_t1_hdrs
+  s_cbranch_scc1 .Lgtq_t1_exchk
   v_mov_b32_e32 v70, 0
   global_load_u16 v4, v70, s[64:65]
   s_waitcnt     vmcnt(0)
@@ -3418,12 +3810,127 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_eq_u32  s74, 0xfc00
   s_cbranch_scc1 .Lgtq_t1_next
 
+.Lgtq_t1_exchk:
+  s_cmp_eq_u32  s78, 0
+  s_cbranch_scc1 .Lgtq_t1_hdrs
+  s_load_b32    s92, s[76:77], 0x0
+  s_waitcnt     lgkmcnt(0)
+  s_cmp_lt_i32  s92, 0
+  s_cbranch_scc1 .Lgtq_t1_hdrs
+
+  s_mul_i32     s47, s92, s84
+  s_mul_hi_u32  s48, s92, s84
+  s_add_u32     s90, s80, s47
+  s_addc_u32    s91, s81, s48
+  v_lshlrev_b32_e32 v2, 3, v1
+  global_load_b64   v[32:33], v2, s[90:91]
+  s_mul_i32     s47, s92, s85
+  s_mul_hi_u32  s48, s92, s85
+  s_add_u32     s90, s82, s47
+  s_addc_u32    s91, s83, s48
+  global_load_b64   v[44:45], v2, s[90:91]
+  v_lshlrev_b32_e32 v3, 4, v1
+  v_add_nc_u32_e32  v3, 0x22a0, v3
+  ds_load_b128  v[4:7], v3
+  s_waitcnt     vmcnt(1) lgkmcnt(0)
+
+  v_and_b32_e32     v8, 0xffff, v32
+  v_lshrrev_b32_e32 v9, 16, v32
+  v_and_b32_e32     v10, 0xffff, v33
+  v_lshrrev_b32_e32 v11, 16, v33
+  v_cvt_f32_f16_e32 v8, v8
+  v_cvt_f32_f16_e32 v9, v9
+  v_cvt_f32_f16_e32 v10, v10
+  v_cvt_f32_f16_e32 v11, v11
+  v_mul_f32_e32     v50, v4, v8
+  v_fma_f32         v50, v5, v9, v50
+  v_fma_f32         v50, v6, v10, v50
+  v_fma_f32         v50, v7, v11, v50
+
+  ds_swizzle_b32 v4, v50 offset:0x401f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v50, v50, v4
+  ds_swizzle_b32 v4, v50 offset:0x201f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v50, v50, v4
+  ds_swizzle_b32 v4, v50 offset:0x101f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v50, v50, v4
+  ds_swizzle_b32 v4, v50 offset:0x081f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v50, v50, v4
+  ds_swizzle_b32 v4, v50 offset:0x041f
+  s_waitcnt      lgkmcnt(0)
+  v_add_f32_e32  v50, v50, v4
+
+  v_mul_f32_e32  v50, s23, v50
+  v_mov_b32_e32  v6, s74
+  v_cvt_f32_f16_e32 v6, v6
+  v_fma_f32      v50, 0x3fb8aa3b, v6, v50
+  s_waitcnt      vmcnt(0)
+
+  v_cmp_gt_f32_e32  vcc_lo, 0xf1000000, v50
+  s_cmp_eq_u32     vcc_lo, 0
+  s_cbranch_scc0 .Lgtq_t1_next
+
+  v_mov_b32_e32  v5, s56
+  s_and_b32      s47, s57, 0x7fffffff
+  s_cmp_eq_u32   s47, 0
+  s_cbranch_scc1 .Lgtq_ex_first
+  v_max_f32_e32  v6, v5, v50
+  v_cmp_lt_f32_e32 vcc_lo, v5, v6
+  s_cbranch_vccz .Lgtq_ex_nores
+  v_sub_f32_e32  v7, v5, v6
+  v_exp_f32_e32  v7, v7
+  v_mul_f32_e32  v24, v7, v24
+  v_mul_f32_e32  v25, v7, v25
+  v_mul_f32_e32  v26, v7, v26
+  v_mul_f32_e32  v27, v7, v27
+  v_mul_f32_e32  v28, v7, v28
+  v_mul_f32_e32  v29, v7, v29
+  v_mul_f32_e32  v30, v7, v30
+  v_mul_f32_e32  v31, v7, v31
+  v_mul_f32_e32  v66, v7, v66
+  v_mul_f32_e32  v67, v7, v67
+  v_mul_f32_e32  v68, v7, v68
+  v_mul_f32_e32  v69, v7, v69
+  v_mov_b32_e32  v8, s57
+  v_mul_f32_e32  v8, v8, v7
+  s_branch       .Lgtq_ex_w
+.Lgtq_ex_first:
+  v_mov_b32_e32  v6, v50
+  v_mov_b32_e32  v8, 0
+  s_branch       .Lgtq_ex_w
+.Lgtq_ex_nores:
+  v_mov_b32_e32  v8, s57
+.Lgtq_ex_w:
+  v_readfirstlane_b32 s56, v6
+  v_sub_f32_e32  v50, v50, v6
+  v_exp_f32_e32  v50, v50
+  v_add_f32_e32  v8, v8, v50
+  v_readfirstlane_b32 s57, v8
+
+  v_and_b32_e32     v8, 0xffff, v44
+  v_lshrrev_b32_e32 v9, 16, v44
+  v_and_b32_e32     v10, 0xffff, v45
+  v_lshrrev_b32_e32 v11, 16, v45
+  v_cvt_f32_f16_e32 v8, v8
+  v_cvt_f32_f16_e32 v9, v9
+  v_cvt_f32_f16_e32 v10, v10
+  v_cvt_f32_f16_e32 v11, v11
+  v_fma_f32         v66, v50, v8, v66
+  v_fma_f32         v67, v50, v9, v67
+  v_fma_f32         v68, v50, v10, v68
+  v_fma_f32         v69, v50, v11, v69
+  s_branch          .Lgtq_t1_next
+
 .Lgtq_t1_hdrs:
   s_load_b32    s68, s[60:61], 0x0
-  s_load_b32    s70, s[62:63], 0x0
+  s_cmp_eq_u32  s42, 0
+  s_cbranch_scc1 .Lgtq_t1_no_kqjl_ld
   global_load_u8 v40, v58, s[60:61]
-  global_load_u8 v42, v59, s[62:63]
-  s_cmp_eq_u32  s42, 3
+.Lgtq_t1_no_kqjl_ld:
+  s_cmp_eq_u32  s42, 2
   s_cbranch_scc1 .Lgtq_t1_k3
   global_load_u8 v32, v54, s[60:61]
   s_branch      .Lgtq_t1_vl
@@ -3431,73 +3938,78 @@ inline std::string get_kv_graph_kernels_asm() {
   global_load_u8 v32, v55, s[60:61]
   global_load_u8 v34, v55, s[60:61] offset:1
   global_load_u8 v35, v55, s[60:61] offset:2
+
 .Lgtq_t1_vl:
   s_cmp_eq_u32  s43, 3
+  s_cbranch_scc1 .Lgtq_t1_vf16_ld
+  s_load_b32    s70, s[62:63], 0x0
+  s_cmp_eq_u32  s43, 0
+  s_cbranch_scc1 .Lgtq_t1_v2b_ld
+  global_load_u8 v42, v59, s[62:63]
+  s_cmp_eq_u32  s43, 2
   s_cbranch_scc1 .Lgtq_t1_v3
+.Lgtq_t1_v2b_ld:
   global_load_u8 v44, v54, s[62:63]
   s_branch      .Lgtq_t1_kd
 .Lgtq_t1_v3:
   global_load_u8 v44, v55, s[62:63]
   global_load_u8 v46, v55, s[62:63] offset:1
   global_load_u8 v47, v55, s[62:63] offset:2
+  s_branch      .Lgtq_t1_kd
+.Lgtq_t1_vf16_ld:
+  v_lshlrev_b32_e32 v2, 3, v1
+  global_load_b64   v[44:45], v2, s[62:63]
 
 .Lgtq_t1_kd:
   s_waitcnt     vmcnt(0) lgkmcnt(0)
-  s_cmp_eq_u32  s42, 3
+  s_cmp_eq_u32  s42, 0
+  s_cbranch_scc1 .Lgtq_t1_kosc
+  s_cmp_eq_u32  s42, 2
   s_cbranch_scc1 .Lgtq_t1_kd3
 
   v_and_b32_e32     v4, 3, v32
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_mul_f32_e32     v50, v16, v5
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v6, v4
   v_lshrrev_b32_e32 v4, 2, v32
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v50, v17, v5, v50
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v7, v4
   v_lshrrev_b32_e32 v4, 4, v32
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v50, v18, v5, v50
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v8, v4
   v_lshrrev_b32_e32 v4, 6, v32
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v50, v19, v5, v50
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v9, v4
+  s_waitcnt         lgkmcnt(0)
+  v_mul_f32_e32     v50, v16, v6
+  v_fma_f32         v50, v17, v7, v50
+  v_fma_f32         v50, v18, v8, v50
+  v_fma_f32         v50, v19, v9, v50
   s_branch          .Lgtq_t1_kqjl
+
+.Lgtq_t1_kosc:
+  v_and_b32_e32     v4, 3, v32
+  v_cvt_f32_u32_e32 v4, v4
+  v_mul_f32_e32     v50, v16, v4
+  v_lshrrev_b32_e32 v4, 2, v32
+  v_and_b32_e32     v4, 3, v4
+  v_cvt_f32_u32_e32 v4, v4
+  v_fma_f32         v50, v17, v4, v50
+  v_lshrrev_b32_e32 v4, 4, v32
+  v_and_b32_e32     v4, 3, v4
+  v_cvt_f32_u32_e32 v4, v4
+  v_fma_f32         v50, v18, v4, v50
+  v_lshrrev_b32_e32 v4, 6, v32
+  v_and_b32_e32     v4, 3, v4
+  v_cvt_f32_u32_e32 v4, v4
+  v_fma_f32         v50, v19, v4, v50
+  s_branch          .Lgtq_t1_red
 
 .Lgtq_t1_kd3:
   v_lshlrev_b32_e32 v34, 8, v34
@@ -3563,6 +4075,7 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mul_f32_e32  v5, 0x3c206c99, v5
   v_fma_f32      v50, v5, v10, v50
 
+.Lgtq_t1_red:
   ds_swizzle_b32 v4, v50 offset:0x401f
   s_waitcnt      lgkmcnt(0)
   v_add_f32_e32  v50, v50, v4
@@ -3579,6 +4092,18 @@ inline std::string get_kv_graph_kernels_asm() {
   s_waitcnt      lgkmcnt(0)
   v_add_f32_e32  v50, v50, v4
 
+  s_cmp_eq_u32   s42, 0
+  s_cbranch_scc0 .Lgtq_t1_sc
+  s_and_b32      s47, s68, 0xffff
+  s_lshr_b32     s48, s68, 16
+  v_mov_b32_e32  v4, s47
+  v_mov_b32_e32  v5, s48
+  v_cvt_f32_f16_e32 v4, v4
+  v_cvt_f32_f16_e32 v5, v5
+  v_mul_f32_e32  v5, s86, v5
+  v_fma_f32      v50, v50, v4, v5
+
+.Lgtq_t1_sc:
   v_mul_f32_e32  v50, s23, v50
   v_mov_b32_e32  v6, s74
   v_cvt_f32_f16_e32 v6, v6
@@ -3605,6 +4130,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mul_f32_e32  v29, v7, v29
   v_mul_f32_e32  v30, v7, v30
   v_mul_f32_e32  v31, v7, v31
+  v_mul_f32_e32  v66, v7, v66
+  v_mul_f32_e32  v67, v7, v67
+  v_mul_f32_e32  v68, v7, v68
+  v_mul_f32_e32  v69, v7, v69
   v_mov_b32_e32  v8, s57
   v_mul_f32_e32  v8, v8, v7
   s_branch       .Lgtq_t1_w
@@ -3620,6 +4149,11 @@ inline std::string get_kv_graph_kernels_asm() {
   v_exp_f32_e32  v50, v50
   v_add_f32_e32  v8, v8, v50
   v_readfirstlane_b32 s57, v8
+
+  s_cmp_eq_u32   s43, 3
+  s_cbranch_scc1 .Lgtq_t1_vf16_acc
+  s_cmp_eq_u32   s43, 0
+  s_cbranch_scc1 .Lgtq_t1_vosc
 
   s_and_b32      s47, s70, 0xffff
   s_lshr_b32     s48, s70, 16
@@ -3651,60 +4185,78 @@ inline std::string get_kv_graph_kernels_asm() {
   v_cndmask_b32_e32 v10, v8, v13, vcc_lo
   v_add_f32_e32  v31, v31, v10
 
-  s_cmp_eq_u32  s43, 3
+  s_cmp_eq_u32  s43, 2
   s_cbranch_scc1 .Lgtq_t1_va3
 
   v_and_b32_e32     v4, 3, v44
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v24, v12, v5, v24
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v6, v4
   v_lshrrev_b32_e32 v4, 2, v44
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v25, v12, v5, v25
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v7, v4
   v_lshrrev_b32_e32 v4, 4, v44
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v26, v12, v5, v26
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v8, v4
   v_lshrrev_b32_e32 v4, 6, v44
   v_and_b32_e32     v4, 3, v4
-  v_mov_b32_e32     v5, 0xbfc15564
-  v_cmp_eq_u32_e32  vcc_lo, 1, v4
-  v_mov_b32_e32     v70, 0xbee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 2, v4
-  v_mov_b32_e32     v70, 0x3ee7d373
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_cmp_eq_u32_e32  vcc_lo, 3, v4
-  v_mov_b32_e32     v70, 0x3fc15564
-  v_cndmask_b32_e32 v5, v5, v70, vcc_lo
-  v_fma_f32         v27, v12, v5, v27
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_add_nc_u32_e32  v4, 0x2080, v4
+  ds_load_b32       v9, v4
+  s_waitcnt         lgkmcnt(0)
+  v_fma_f32         v24, v12, v6, v24
+  v_fma_f32         v25, v12, v7, v25
+  v_fma_f32         v26, v12, v8, v26
+  v_fma_f32         v27, v12, v9, v27
+  s_branch          .Lgtq_t1_next
+
+.Lgtq_t1_vf16_acc:
+  v_and_b32_e32     v8, 0xffff, v44
+  v_lshrrev_b32_e32 v9, 16, v44
+  v_and_b32_e32     v10, 0xffff, v45
+  v_lshrrev_b32_e32 v11, 16, v45
+  v_cvt_f32_f16_e32 v8, v8
+  v_cvt_f32_f16_e32 v9, v9
+  v_cvt_f32_f16_e32 v10, v10
+  v_cvt_f32_f16_e32 v11, v11
+  v_fma_f32         v66, v50, v8, v66
+  v_fma_f32         v67, v50, v9, v67
+  v_fma_f32         v68, v50, v10, v68
+  v_fma_f32         v69, v50, v11, v69
+  s_branch          .Lgtq_t1_next
+
+.Lgtq_t1_vosc:
+  s_and_b32      s47, s70, 0xffff
+  s_lshr_b32     s48, s70, 16
+  v_mov_b32_e32  v4, s47
+  v_mov_b32_e32  v5, s48
+  v_cvt_f32_f16_e32 v4, v4
+  v_cvt_f32_f16_e32 v5, v5
+  v_mul_f32_e32  v4, v50, v4
+  v_mul_f32_e32  v5, v50, v5
+  v_add_f32_e32  v24, v24, v5
+  v_add_f32_e32  v25, v25, v5
+  v_add_f32_e32  v26, v26, v5
+  v_add_f32_e32  v27, v27, v5
+  v_and_b32_e32     v6, 3, v44
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v24, v4, v6, v24
+  v_lshrrev_b32_e32 v6, 2, v44
+  v_and_b32_e32     v6, 3, v6
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v25, v4, v6, v25
+  v_lshrrev_b32_e32 v6, 4, v44
+  v_and_b32_e32     v6, 3, v6
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v26, v4, v6, v26
+  v_lshrrev_b32_e32 v6, 6, v44
+  v_and_b32_e32     v6, 3, v6
+  v_cvt_f32_u32_e32 v6, v6
+  v_fma_f32         v27, v4, v6, v27
   s_branch          .Lgtq_t1_next
 
 .Lgtq_t1_va3:
@@ -3745,17 +4297,25 @@ inline std::string get_kv_graph_kernels_asm() {
   s_addc_u32    s63, s63, 0
   s_add_u32     s64, s64, 2
   s_addc_u32    s65, s65, 0
+  s_add_u32     s76, s76, 4
+  s_addc_u32    s77, s77, 0
   s_add_u32     s52, s52, 1
-  s_branch      .Lgtq_t1_lp
+  s_cmp_eq_u32  s79, 0
+  s_cbranch_scc1 .Lgtq_t1_lp
+  s_sub_u32     s79, s79, 1
+  s_cmp_eq_u32  s79, 0
+  s_cbranch_scc1 .Lgtq_u2_lp
+  s_branch      .Lgtq_t1_body
 
-  ; Store wave partials to LDS 0x0000 (rot), 0x1000 (jl), 0x2000 (m), 0x2020 (l)
 .Lgtq_kv_done:
   s_lshl_b32    s47, s50, 9
   v_lshlrev_b32_e32 v2, 4, v1
   v_add_nc_u32_e32  v3, s47, v2
   ds_store_b128 v3, v[24:27]
-  v_add_nc_u32_e32  v3, 0x1000, v3
-  ds_store_b128 v3, v[28:31]
+  v_add_nc_u32_e32  v4, 0x1000, v3
+  ds_store_b128 v4, v[28:31]
+  v_add_nc_u32_e32  v4, 0x24a0, v3
+  ds_store_b128 v4, v[66:69]
   v_cmp_eq_u32_e32 vcc_lo, 0, v1
   s_and_saveexec_b32 s48, vcc_lo
   s_lshl_b32    s47, s50, 2
@@ -3770,12 +4330,11 @@ inline std::string get_kv_graph_kernels_asm() {
   s_waitcnt     lgkmcnt(0)
   s_barrier
 
-  ; Wave 0 merges 8 waves + optional sink + single JL adjoint + single FWHT unrotate!
   s_cmp_eq_u32  s50, 0
   s_cbranch_scc0 .Lgtq_done
 
-  s_mov_b32     s56, 0xff800000         ; m_glob
-  s_mov_b32     s57, 0                  ; l_glob
+  s_mov_b32     s56, 0xff800000
+  s_mov_b32     s57, 0
   v_mov_b32_e32 v24, 0
   v_mov_b32_e32 v25, 0
   v_mov_b32_e32 v26, 0
@@ -3784,6 +4343,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_mov_b32_e32 v29, 0
   v_mov_b32_e32 v30, 0
   v_mov_b32_e32 v31, 0
+  v_mov_b32_e32 v66, 0
+  v_mov_b32_e32 v67, 0
+  v_mov_b32_e32 v68, 0
+  v_mov_b32_e32 v69, 0
 
   s_mov_b32     s51, 0
 .Lgtq_mrg_max:
@@ -3817,8 +4380,10 @@ inline std::string get_kv_graph_kernels_asm() {
   s_lshl_b32    s47, s51, 9
   v_add_nc_u32_e32 v4, s47, v2
   ds_load_b128  v[8:11], v4
-  v_add_nc_u32_e32 v4, 0x1000, v4
-  ds_load_b128  v[12:15], v4
+  v_add_nc_u32_e32 v3, 0x1000, v4
+  ds_load_b128  v[12:15], v3
+  v_add_nc_u32_e32 v3, 0x24a0, v4
+  ds_load_b128  v[32:35], v3
   s_waitcnt     lgkmcnt(0)
   v_readfirstlane_b32 s48, v6
   s_and_b32     s48, s48, 0x7fffffff
@@ -3834,6 +4399,10 @@ inline std::string get_kv_graph_kernels_asm() {
   v_fma_f32     v29, v5, v13, v29
   v_fma_f32     v30, v5, v14, v30
   v_fma_f32     v31, v5, v15, v31
+  v_fma_f32     v66, v5, v32, v66
+  v_fma_f32     v67, v5, v33, v67
+  v_fma_f32     v68, v5, v34, v68
+  v_fma_f32     v69, v5, v35, v69
   v_mov_b32_e32 v7, s57
   v_fma_f32     v7, v5, v6, v7
   v_readfirstlane_b32 s57, v7
@@ -3842,8 +4411,7 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_lt_u32  s51, 8
   s_cbranch_scc1 .Lgtq_mrg_acc
 
-  ; Optional sink
-  v_mov_b32_e32 v16, 0x3f800000                ; scale_old
+  v_mov_b32_e32 v16, 0x3f800000
   s_cmp_eq_u32  s46, 0
   s_cbranch_scc1 .Lgtq_sink_dn
   s_load_b32    s47, s[16:17], 0x0
@@ -3867,13 +4435,30 @@ inline std::string get_kv_graph_kernels_asm() {
   s_mov_b32     s57, 0x3f800000
 .Lgtq_sink_dn:
 
-  ; Store merged acc_rot to LDS 0x0000 and acc_jl to LDS 0x1000
+  v_mov_b32_e32     v13, s57
+  v_rcp_f32_e32     v15, v13
+  v_mul_f32_e32     v15, v16, v15
+  v_cmp_lt_f32_e32  vcc_lo, 0, v13
+  v_cndmask_b32_e32 v15, 0, v15, vcc_lo
+
+  s_cmp_eq_u32  s43, 3
+  s_cbranch_scc0 .Lgtq_unrot_v
+  v_mul_f32_e32 v24, v15, v66
+  v_mul_f32_e32 v25, v15, v67
+  v_mul_f32_e32 v26, v15, v68
+  v_mul_f32_e32 v27, v15, v69
+  global_store_b128 v2, v[24:27], s[18:19]
+  s_branch      .Lgtq_done
+
+.Lgtq_unrot_v:
   ds_store_b128 v2, v[24:27]
   v_add_nc_u32_e32 v3, 0x1000, v2
   ds_store_b128 v3, v[28:31]
   s_waitcnt     lgkmcnt(0)
 
-  ; JL adjoint FWHT-128 on LDS 0x1000
+  s_cmp_eq_u32  s43, 0
+  s_cbranch_scc1 .Lgtq_do_vfw
+
   s_mov_b32 s51, 1
   s_mov_b32 s52, 0
 .Lgtq_jla_s:
@@ -3907,7 +4492,6 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_lt_u32      s51, 128
   s_cbranch_scc1    .Lgtq_jla_s
 
-  ; Apply jl_m signs to LDS 0x1000 and add to LDS 0x0000
   ds_load_b128      v[24:27], v2
   ds_load_b128      v[28:31], v3
   v_lshrrev_b32_e32 v4, 3, v1
@@ -3941,7 +4525,7 @@ inline std::string get_kv_graph_kernels_asm() {
   ds_store_b128     v2, v[24:27]
   s_waitcnt         lgkmcnt(0)
 
-  ; Final FWHT-128 unrotation on LDS 0x0000
+.Lgtq_do_vfw:
   s_mov_b32 s51, 1
   s_mov_b32 s52, 0
 .Lgtq_vfw_s:
@@ -3973,27 +4557,22 @@ inline std::string get_kv_graph_kernels_asm() {
   s_cmp_lt_u32      s51, 128
   s_cbranch_scc1    .Lgtq_vfw_s
 
-  ; final_scale = (l_glob > 0) ? (scale_old / l_glob) * (1/sqrt(128)) : 0
-  v_mov_b32_e32     v13, s57
-  v_rcp_f32_e32     v14, v13
-  v_mul_f32_e32     v14, v16, v14
-  v_mul_f32_e32     v14, 0x3db504f3, v14
-  v_cmp_lt_f32_e32  vcc_lo, 0, v13
-  v_cndmask_b32_e32 v14, 0, v14, vcc_lo
-
+  v_mul_f32_e32     v14, 0x3db504f3, v15
   ds_load_b128      v[24:27], v2
   v_lshrrev_b32_e32 v4, 3, v1
   v_lshlrev_b32_e32 v4, 2, v4
-  v_add_nc_u32_e32  v4, 0x2040, v4      ; rot_m
+  v_add_nc_u32_e32  v4, 0x2040, v4
   ds_load_b32       v5, v4
   s_waitcnt         lgkmcnt(0)
-  v_and_b32_e32     v4, 7, v1
-  v_lshlrev_b32_e32 v4, 2, v4
-  v_lshrrev_b32_e32 v5, v4, v5
   v_mul_f32_e32     v24, v14, v24
   v_mul_f32_e32     v25, v14, v25
   v_mul_f32_e32     v26, v14, v26
   v_mul_f32_e32     v27, v14, v27
+  s_cmp_eq_u32      s43, 0
+  s_cbranch_scc1    .Lgtq_add_exact
+  v_and_b32_e32     v4, 7, v1
+  v_lshlrev_b32_e32 v4, 2, v4
+  v_lshrrev_b32_e32 v5, v4, v5
   v_xor_b32_e32     v6, 0x80000000, v24
   v_and_b32_e32     v7, 1, v5
   v_cmp_ne_u32_e32  vcc_lo, 0, v7
@@ -4010,6 +4589,11 @@ inline std::string get_kv_graph_kernels_asm() {
   v_and_b32_e32     v7, 8, v5
   v_cmp_ne_u32_e32  vcc_lo, 0, v7
   v_cndmask_b32_e32 v27, v6, v27, vcc_lo
+.Lgtq_add_exact:
+  v_fma_f32         v24, v15, v66, v24
+  v_fma_f32         v25, v15, v67, v25
+  v_fma_f32         v26, v15, v68, v26
+  v_fma_f32         v27, v15, v69, v27
   global_store_b128 v2, v[24:27], s[18:19]
 
 .Lgtq_done:

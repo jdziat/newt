@@ -510,6 +510,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
         GGML_OP_MOE_SPEC_MASK,
+        GGML_OP_KV_2KB_ENCODE,
+        GGML_OP_KV_2KB_ATTN,
 
         GGML_OP_COUNT,
     };
@@ -3039,6 +3041,49 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs);
+
+    // Attach optional FP16 exact sink+recent KV bypass buffers to GGML_OP_FLASH_ATTN_EXT.
+    //   k_exact:   [DK, exact_cap, H_KV, B_k] F16
+    //   v_exact:   [DV, exact_cap, H_KV, B_v] F16
+    //   exact_map: [N_KV, B_m] I32 (slot in [0, exact_cap) for exact FP16 tokens, else -1)
+    GGML_API void ggml_flash_attn_ext_set_kv_exact(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_exact,
+            struct ggml_tensor * v_exact,
+            struct ggml_tensor * exact_map);
+
+    // 2KB Token cross-layer shared INT4 encoder: packs z_lat [d_lat, n_tok, n_stream] F32
+    // into codes_dst [tok_stride, n_cells, n_stream] I8 at row indices row_idxs [n_tok, n_stream].
+    GGML_API struct ggml_tensor * ggml_kv_2kb_encode(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * codes_dst,
+            struct ggml_tensor  * z_lat,
+            struct ggml_tensor  * row_idxs);
+
+    // 2KB Token direct code-space attention:
+    //   q:         [d_head, N_Q, H_Q, B] F32
+    //   codes:     [tok_stride, N_KV, B_c] I8 (shared cross-layer INT4 blocks, 18 B / 32 dims)
+    //   wk, wv:    [d_slice, d_head, H_KV] F32 (per-head code-space K/V decoders)
+    //   k_exact:   optional [d_head, exact_cap, H_KV, B_e] F16
+    //   v_exact:   optional [d_head, exact_cap, H_KV, B_e] F16
+    //   exact_map: optional [N_KV, B_m] I32 (slot >= 0 uses k_exact/v_exact, -1 uses codes)
+    //   mask:      optional [N_KV, N_Q, m_ne2, m_ne3] F16
+    //   sinks:     optional [H_Q, sinks_ne1] F32
+    // Returns [d_head, H_Q, N_Q, B] F32 (same permuted layout as ggml_flash_attn_ext).
+    GGML_API struct ggml_tensor * ggml_kv_2kb_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * codes,
+            struct ggml_tensor  * wk,
+            struct ggml_tensor  * wv,
+            struct ggml_tensor  * k_exact,
+            struct ggml_tensor  * v_exact,
+            struct ggml_tensor  * exact_map,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * sinks,
+            float                 scale,
+            int32_t               slice_block_off,
+            int32_t               slice_blocks);
 
     GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
             "use ggml_flash_attn_ext_bias_is_indexed instead");

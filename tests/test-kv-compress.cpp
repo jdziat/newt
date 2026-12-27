@@ -4,6 +4,9 @@
 #ifdef GGML_USE_KILN
 #    include "ggml-kiln.h"
 #endif
+#ifdef GGML_USE_CUDA
+#    include "ggml-cuda.h"
+#endif
 
 #include "llama-turboquant-qjl.h"
 #include "llama-kv-compress.h"
@@ -912,6 +915,541 @@ int test_kiln_live_gpu(bool run_bench) {
 }
 #endif
 
+// =================================================================================================
+// Backend-agnostic GGML Graph E2E Parity Suite (CPU + KILN + CUDA):
+//   - FP16 exact sink+recent bypass (`ggml_flash_attn_ext_set_kv_exact`)
+//   - Native d=128 & d=256 (Qwen4), all K/V combinations (OSCAR2, TQ2_QJL, TQ3_QJL, mixed, F16)
+//   - Prefill (N_Q=4) & Decode (N_Q=1), DuoAttention per-head mask (m_ne2 = H_Q)
+//   - 2KB Token (`GGML_OP_KV_2KB_ENCODE` + `GGML_OP_KV_2KB_ATTN`) with exact bypass
+// =================================================================================================
+
+struct ggml_graph_guard {
+    ggml_context * ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ~ggml_graph_guard() {
+        if (buf) ggml_backend_buffer_free(buf);
+        if (ctx) ggml_free(ctx);
+    }
+};
+
+static int run_graph_on_backend(
+        ggml_backend_t be,
+        ggml_type tk,
+        ggml_type tv,
+        int32_t d,
+        int32_t n_hq,
+        int32_t n_hkv,
+        int32_t n_kv,
+        int32_t n_q,
+        bool    use_exact,
+        bool    duo_per_head,
+        const std::vector<float> & h_q,
+        const std::vector<float> & h_k,
+        const std::vector<float> & h_v,
+        const std::vector<float> & h_k_ex,
+        const std::vector<float> & h_v_ex,
+        const std::vector<int32_t> & h_emap,
+        const std::vector<ggml_fp16_t> & h_mask,
+        std::vector<float> & out_vec) {
+    const int32_t exact_cap = 16;
+    const size_t ctx_sz = ggml_tensor_overhead() * 64 + ggml_graph_overhead() * 2;
+    ggml_init_params gp = { ctx_sz, nullptr, true };
+    ggml_graph_guard guard;
+    guard.ctx = ggml_init(gp);
+    ggml_context * ctx = guard.ctx;
+    CHECK(ctx != nullptr, "ggml_init");
+
+    const int64_t gqa_dim = (int64_t) n_hkv * (int64_t) d;
+    ggml_tensor * k_src   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, gqa_dim, n_kv);
+    ggml_tensor * v_src   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, gqa_dim, n_kv);
+    ggml_tensor * rows_i  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_kv);
+    ggml_tensor * k_cache = ggml_new_tensor_2d(ctx, tk, gqa_dim, n_kv);
+    ggml_tensor * v_cache = ggml_new_tensor_2d(ctx, tv, gqa_dim, n_kv);
+    ggml_tensor * q_t     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_q, n_hq, 1);
+    ggml_tensor * mask_t  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, duo_per_head ? n_hq : 1, 1);
+
+    ggml_tensor * k_ex_t = nullptr;
+    ggml_tensor * v_ex_t = nullptr;
+    ggml_tensor * emap_t = nullptr;
+    if (use_exact) {
+        k_ex_t = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d, exact_cap, n_hkv, 1);
+        v_ex_t = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d, exact_cap, n_hkv, 1);
+        emap_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1);
+    }
+
+    ggml_tensor * k_set = ggml_set_rows(ctx, k_cache, k_src, rows_i);
+    ggml_tensor * v_set = ggml_set_rows(ctx, v_cache, v_src, rows_i);
+    ggml_tensor * k_v4  = ggml_view_4d(ctx, k_set, d, n_hkv, n_kv, 1,
+            ggml_row_size(tk, d), ggml_row_size(tk, gqa_dim), ggml_row_size(tk, gqa_dim) * n_kv, 0);
+    ggml_tensor * v_v4  = ggml_view_4d(ctx, v_set, d, n_hkv, n_kv, 1,
+            ggml_row_size(tv, d), ggml_row_size(tv, gqa_dim), ggml_row_size(tv, gqa_dim) * n_kv, 0);
+    ggml_tensor * k_p   = ggml_permute(ctx, k_v4, 0, 2, 1, 3);
+    ggml_tensor * v_p   = ggml_permute(ctx, v_v4, 0, 2, 1, 3);
+
+    const float scale = 1.0f / std::sqrt((float) d);
+    ggml_tensor * fa = ggml_flash_attn_ext(ctx, q_t, k_p, v_p, mask_t, scale, 0.0f, 0.0f);
+    if (use_exact) {
+        ggml_flash_attn_ext_set_kv_exact(fa, k_ex_t, v_ex_t, emap_t);
+    }
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, fa);
+
+    guard.buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    CHECK(guard.buf != nullptr, "ggml_backend_alloc_ctx_tensors");
+
+    std::vector<int64_t> idxs((size_t) n_kv);
+    for (int32_t i = 0; i < n_kv; ++i) idxs[(size_t) i] = i;
+
+    ggml_backend_tensor_set(k_src,  h_k.data(),    0, h_k.size() * sizeof(float));
+    ggml_backend_tensor_set(v_src,  h_v.data(),    0, h_v.size() * sizeof(float));
+    ggml_backend_tensor_set(rows_i, idxs.data(),   0, idxs.size() * sizeof(int64_t));
+    ggml_backend_tensor_set(q_t,    h_q.data(),    0, h_q.size() * sizeof(float));
+    ggml_backend_tensor_set(mask_t, h_mask.data(), 0, h_mask.size() * sizeof(ggml_fp16_t));
+    if (use_exact) {
+        std::vector<ggml_fp16_t> ke16(h_k_ex.size()), ve16(h_v_ex.size());
+        for (size_t i = 0; i < h_k_ex.size(); ++i) ke16[i] = ggml_fp32_to_fp16(h_k_ex[i]);
+        for (size_t i = 0; i < h_v_ex.size(); ++i) ve16[i] = ggml_fp32_to_fp16(h_v_ex[i]);
+        ggml_backend_tensor_set(k_ex_t, ke16.data(),   0, ke16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(v_ex_t, ve16.data(),   0, ve16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(emap_t, h_emap.data(), 0, h_emap.size() * sizeof(int32_t));
+    }
+
+    CHECK(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "ggml_backend_graph_compute");
+    out_vec.resize((size_t) ggml_nelements(fa));
+    ggml_backend_tensor_get(fa, out_vec.data(), 0, out_vec.size() * sizeof(float));
+    return 0;
+}
+
+static int run_2kb_graph_on_backend(
+        ggml_backend_t be,
+        int32_t d_head,
+        int32_t d_lat,
+        int32_t slice_off,
+        int32_t slice_blk,
+        int32_t n_hq,
+        int32_t n_hkv,
+        int32_t n_kv,
+        int32_t n_q,
+        bool    use_exact,
+        const std::vector<float> & h_z,
+        const std::vector<float> & h_q,
+        const std::vector<float> & h_wk,
+        const std::vector<float> & h_wv,
+        const std::vector<float> & h_k_ex,
+        const std::vector<float> & h_v_ex,
+        const std::vector<int32_t> & h_emap,
+        const std::vector<ggml_fp16_t> & h_mask,
+        std::vector<float> & out_vec) {
+    const int32_t d_slice   = slice_blk * 32;
+    const int32_t row_bytes = (d_lat / 32) * 18;
+    const int32_t exact_cap = 16;
+
+    const size_t ctx_sz = ggml_tensor_overhead() * 64 + ggml_graph_overhead() * 2;
+    ggml_init_params gp = { ctx_sz, nullptr, true };
+    ggml_graph_guard guard;
+    guard.ctx = ggml_init(gp);
+    ggml_context * ctx = guard.ctx;
+    CHECK(ctx != nullptr, "ggml_init 2kb");
+
+    ggml_tensor * z_t     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_lat, n_kv);
+    ggml_tensor * rows_i  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_kv);
+    ggml_tensor * codes_t = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, row_bytes, n_kv, 1);
+    ggml_tensor * q_t     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_head, n_q, n_hq, 1);
+    ggml_tensor * wk_t    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_slice, d_head, n_hkv);
+    ggml_tensor * wv_t    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_slice, d_head, n_hkv);
+    ggml_tensor * mask_t  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, 1, 1);
+
+    ggml_tensor * k_ex_t = nullptr, * v_ex_t = nullptr, * emap_t = nullptr;
+    if (use_exact) {
+        k_ex_t = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d_head, exact_cap, n_hkv, 1);
+        v_ex_t = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d_head, exact_cap, n_hkv, 1);
+        emap_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1);
+    }
+
+    ggml_tensor * enc = ggml_kv_2kb_encode(ctx, codes_t, z_t, rows_i);
+    const float scale = 1.0f / std::sqrt((float) d_head);
+    ggml_tensor * att = ggml_kv_2kb_attn(ctx, q_t, enc, wk_t, wv_t, k_ex_t, v_ex_t, emap_t, mask_t, nullptr,
+            scale, slice_off, slice_blk);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, att);
+
+    guard.buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    CHECK(guard.buf != nullptr, "ggml_backend_alloc_ctx_tensors 2kb");
+
+    std::vector<int64_t> idxs((size_t) n_kv);
+    for (int32_t i = 0; i < n_kv; ++i) idxs[(size_t) i] = i;
+
+    ggml_backend_tensor_set(z_t,    h_z.data(),    0, h_z.size() * sizeof(float));
+    ggml_backend_tensor_set(rows_i, idxs.data(),   0, idxs.size() * sizeof(int64_t));
+    ggml_backend_tensor_set(q_t,    h_q.data(),    0, h_q.size() * sizeof(float));
+    ggml_backend_tensor_set(wk_t,   h_wk.data(),   0, h_wk.size() * sizeof(float));
+    ggml_backend_tensor_set(wv_t,   h_wv.data(),   0, h_wv.size() * sizeof(float));
+    ggml_backend_tensor_set(mask_t, h_mask.data(), 0, h_mask.size() * sizeof(ggml_fp16_t));
+    if (use_exact) {
+        std::vector<ggml_fp16_t> ke16(h_k_ex.size()), ve16(h_v_ex.size());
+        for (size_t i = 0; i < h_k_ex.size(); ++i) ke16[i] = ggml_fp32_to_fp16(h_k_ex[i]);
+        for (size_t i = 0; i < h_v_ex.size(); ++i) ve16[i] = ggml_fp32_to_fp16(h_v_ex[i]);
+        ggml_backend_tensor_set(k_ex_t, ke16.data(),   0, ke16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(v_ex_t, ve16.data(),   0, ve16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(emap_t, h_emap.data(), 0, h_emap.size() * sizeof(int32_t));
+    }
+
+    CHECK(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "ggml_backend_graph_compute 2kb");
+    out_vec.resize((size_t) ggml_nelements(att));
+    ggml_backend_tensor_get(att, out_vec.data(), 0, out_vec.size() * sizeof(float));
+    return 0;
+}
+
+// Independent scalar FP32 reference for attention with FP16 exact sink/recent bypass and DuoAttention masks.
+static void reference_exact_bypass_attn_f32(
+        ggml_type tk,
+        ggml_type tv,
+        int32_t d,
+        int32_t n_hq,
+        int32_t n_hkv,
+        int32_t n_kv,
+        int32_t n_q,
+        int32_t exact_cap,
+        bool    use_exact,
+        bool    duo_per_head,
+        const std::vector<float> & h_q,
+        const std::vector<float> & h_k,
+        const std::vector<float> & h_v,
+        const std::vector<float> & h_k_ex,
+        const std::vector<float> & h_v_ex,
+        const std::vector<int32_t> & h_emap,
+        const std::vector<ggml_fp16_t> & h_mask,
+        std::vector<float> & ref_out) {
+    const int32_t gqa = n_hq / n_hkv;
+    const float scale = 1.0f / std::sqrt((float) d);
+    const auto * tr_k = ggml_get_type_traits(tk);
+    const auto * tr_v = ggml_get_type_traits(tv);
+    std::vector<uint8_t> qbuf_k(ggml_row_size(tk, d)), qbuf_v(ggml_row_size(tv, d));
+    std::vector<float> k_eff((size_t) n_hkv * n_kv * d), v_eff((size_t) n_hkv * n_kv * d);
+
+    for (int32_t t = 0; t < n_kv; ++t) {
+        const int32_t sl = use_exact ? h_emap[(size_t) t] : -1;
+        for (int32_t hk = 0; hk < n_hkv; ++hk) {
+            float * kd = k_eff.data() + ((size_t) hk * n_kv + t) * d;
+            float * vd = v_eff.data() + ((size_t) hk * n_kv + t) * d;
+            if (sl >= 0) {
+                const float * kx = h_k_ex.data() + ((size_t) hk * exact_cap + sl) * d;
+                const float * vx = h_v_ex.data() + ((size_t) hk * exact_cap + sl) * d;
+                for (int32_t j = 0; j < d; ++j) {
+                    kd[j] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(kx[j]));
+                    vd[j] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(vx[j]));
+                }
+            } else {
+                const float * ks = h_k.data() + ((size_t) t * n_hkv + hk) * d;
+                const float * vs = h_v.data() + ((size_t) t * n_hkv + hk) * d;
+                tr_k->from_float_ref(ks, qbuf_k.data(), d);
+                tr_k->to_float(qbuf_k.data(), kd, d);
+                tr_v->from_float_ref(vs, qbuf_v.data(), d);
+                tr_v->to_float(qbuf_v.data(), vd, d);
+            }
+        }
+    }
+
+    ref_out.assign((size_t) d * n_hq * n_q, 0.0f);
+    std::vector<float> logits((size_t) n_kv);
+    for (int32_t iq = 0; iq < n_q; ++iq) {
+        for (int32_t hq = 0; hq < n_hq; ++hq) {
+            const int32_t hk = hq / gqa;
+            const int32_t mh = duo_per_head ? hq : 0;
+            const float * qp = h_q.data() + ((size_t) hq * n_q + iq) * d;
+            float m = -INFINITY;
+            for (int32_t t = 0; t < n_kv; ++t) {
+                const float mv = ggml_fp16_to_fp32(h_mask[((size_t) mh * n_q + iq) * n_kv + t]);
+                if (!std::isfinite(mv)) {
+                    logits[(size_t) t] = -INFINITY;
+                    continue;
+                }
+                const float * kp = k_eff.data() + ((size_t) hk * n_kv + t) * d;
+                double dot = 0.0;
+                for (int32_t j = 0; j < d; ++j) dot += (double) qp[j] * (double) kp[j];
+                const float s = (float) dot * scale + mv;
+                logits[(size_t) t] = s;
+                m = std::max(m, s);
+            }
+            double sum = 0.0;
+            for (int32_t t = 0; t < n_kv; ++t) {
+                logits[(size_t) t] = std::isfinite(logits[(size_t) t]) ? std::exp(logits[(size_t) t] - m) : 0.0f;
+                sum += logits[(size_t) t];
+            }
+            float * op = ref_out.data() + ((size_t) iq * n_hq + hq) * d;
+            const float inv = sum > 0.0 ? (float) (1.0 / sum) : 0.0f;
+            for (int32_t t = 0; t < n_kv; ++t) {
+                const float p = logits[(size_t) t] * inv;
+                const float * vp = v_eff.data() + ((size_t) hk * n_kv + t) * d;
+                for (int32_t j = 0; j < d; ++j) op[j] += p * vp[j];
+            }
+        }
+    }
+}
+
+static int test_ggml_graph_e2e_parity() {
+    ggml_backend_t cpu_be = ggml_backend_cpu_init();
+    CHECK(cpu_be != nullptr, "ggml_backend_cpu_init");
+    ggml_backend_cpu_set_n_threads(cpu_be, 4);
+
+    std::vector<std::pair<const char *, ggml_backend_t>> gpu_backends;
+#ifdef GGML_USE_KILN
+    if (ggml_backend_kiln_get_device_count() > 0) {
+        ggml_backend_t b = ggml_backend_kiln_init(0);
+        if (b) gpu_backends.push_back({"KILN", b});
+    }
+#endif
+#ifdef GGML_USE_CUDA
+    if (ggml_backend_cuda_get_device_count() > 0) {
+        ggml_backend_t b = ggml_backend_cuda_init(0);
+        if (b) gpu_backends.push_back({"CUDA", b});
+    }
+#endif
+
+    xorshift32 rng(4242u);
+
+    // 1) Compressed KV + FP16 exact sink/recent bypass + d=128 & d=256 + mixed K/V + DuoAttention mask
+    struct kv_case {
+        const char * name;
+        ggml_type tk, tv;
+        int32_t d, n_q;
+        bool use_exact, duo;
+    };
+    const kv_case cases[] = {
+        { "d128 OSCAR2/OSCAR2 dec+exact",    GGML_TYPE_OSCAR2,  GGML_TYPE_OSCAR2,  128, 1, true,  false },
+        { "d128 TQ2_QJL/TQ2_QJL dec+exact",  GGML_TYPE_TQ2_QJL, GGML_TYPE_TQ2_QJL, 128, 1, true,  false },
+        { "d128 TQ3_QJL/OSCAR2 dec+exact",   GGML_TYPE_TQ3_QJL, GGML_TYPE_OSCAR2,  128, 1, true,  true  },
+        { "d128 TQ2_QJL/F16 dec+exact",      GGML_TYPE_TQ2_QJL, GGML_TYPE_F16,     128, 1, true,  false },
+        { "d128 OSCAR2/OSCAR2 pref+exact",   GGML_TYPE_OSCAR2,  GGML_TYPE_OSCAR2,  128, 4, true,  true  },
+        { "d256 OSCAR2/OSCAR2 dec+exact",    GGML_TYPE_OSCAR2,  GGML_TYPE_OSCAR2,  256, 1, true,  false },
+        { "d256 TQ2_QJL/TQ2_QJL dec+exact",  GGML_TYPE_TQ2_QJL, GGML_TYPE_TQ2_QJL, 256, 1, true,  false },
+        { "d256 TQ3_QJL/OSCAR2 dec+exact",   GGML_TYPE_TQ3_QJL, GGML_TYPE_OSCAR2,  256, 1, true,  true  },
+        { "d256 TQ3_QJL/F16 pref+exact",     GGML_TYPE_TQ3_QJL, GGML_TYPE_F16,     256, 4, true,  false },
+    };
+
+    for (const auto & tc : cases) {
+        const int32_t n_hq = 4, n_hkv = 2, n_kv = 64, exact_cap = 16;
+        std::vector<float> h_q((size_t) tc.d * tc.n_q * n_hq);
+        std::vector<float> h_k((size_t) n_hkv * tc.d * n_kv);
+        std::vector<float> h_v((size_t) n_hkv * tc.d * n_kv);
+        std::vector<float> h_k_ex((size_t) tc.d * exact_cap * n_hkv);
+        std::vector<float> h_v_ex((size_t) tc.d * exact_cap * n_hkv);
+        for (float & x : h_q) x = 0.5f * rng.next_gauss();
+        for (float & x : h_k) x = 0.5f * rng.next_gauss();
+        for (float & x : h_v) x = 0.5f * rng.next_gauss();
+        for (float & x : h_k_ex) x = 0.7f * rng.next_gauss();
+        for (float & x : h_v_ex) x = 0.7f * rng.next_gauss();
+
+        // Map sink tokens [0..3] -> slots [0..3] and recent [56..63] -> slots [4..11]
+        std::vector<int32_t> h_emap((size_t) n_kv, -1);
+        for (int32_t s = 0; s < 4; ++s) h_emap[(size_t) s] = s;
+        for (int32_t r = 0; r < 8; ++r) h_emap[(size_t) (n_kv - 8 + r)] = 4 + r;
+
+        // When V is already exact F16, mirror h_v into h_v_ex at exact slots (matches runtime invariant)
+        if (tc.tv == GGML_TYPE_F16) {
+            for (int32_t c = 0; c < n_kv; ++c) {
+                const int32_t sl = h_emap[(size_t) c];
+                if (sl >= 0) {
+                    for (int32_t h = 0; h < n_hkv; ++h) {
+                        std::memcpy(h_v_ex.data() + ((size_t) h * exact_cap + sl) * tc.d,
+                                    h_v.data() + ((size_t) c * n_hkv + h) * tc.d,
+                                    (size_t) tc.d * sizeof(float));
+                    }
+                }
+            }
+        }
+
+        const int32_t m_ne2 = tc.duo ? n_hq : 1;
+        std::vector<ggml_fp16_t> h_mask((size_t) n_kv * tc.n_q * m_ne2, ggml_fp32_to_fp16(0.0f));
+        for (int32_t h = 0; h < m_ne2; ++h) {
+            for (int32_t q = 0; q < tc.n_q; ++q) {
+                for (int32_t t = 0; t < n_kv; ++t) {
+                    bool masked = (t > n_kv - tc.n_q + q);
+                    if (tc.duo && (h & 1) && t >= 4 && t < n_kv - 16) masked = true;
+                    if (masked) {
+                        h_mask[((size_t) h * tc.n_q + q) * n_kv + t] = ggml_fp32_to_fp16(-INFINITY);
+                    }
+                }
+            }
+        }
+
+        std::vector<float> out_cpu;
+        CHECK(run_graph_on_backend(cpu_be, tc.tk, tc.tv, tc.d, n_hq, n_hkv, n_kv, tc.n_q,
+                                   tc.use_exact, tc.duo, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask, out_cpu) == 0,
+              tc.name);
+        std::vector<float> ref_out;
+        reference_exact_bypass_attn_f32(tc.tk, tc.tv, tc.d, n_hq, n_hkv, n_kv, tc.n_q, exact_cap,
+                                        tc.use_exact, tc.duo, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask, ref_out);
+        float cpu_ref_err = 0.0f;
+        for (size_t i = 0; i < out_cpu.size(); ++i) {
+            CHECK(std::isfinite(out_cpu[i]), "CPU graph output finite");
+            cpu_ref_err = std::max(cpu_ref_err, std::fabs(out_cpu[i] - ref_out[i]));
+        }
+        CHECK(cpu_ref_err < 2e-2f, "CPU graph vs independent FP32 exact-bypass reference");
+
+        for (auto & [be_name, gpu_be] : gpu_backends) {
+            std::vector<float> out_gpu;
+            CHECK(run_graph_on_backend(gpu_be, tc.tk, tc.tv, tc.d, n_hq, n_hkv, n_kv, tc.n_q,
+                                       tc.use_exact, tc.duo, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask, out_gpu) == 0,
+                  tc.name);
+            float max_err = 0.0f;
+            for (size_t i = 0; i < out_cpu.size(); ++i) {
+                CHECK(std::isfinite(out_gpu[i]), "GPU graph output finite");
+                max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
+            }
+            CHECK(max_err < 2e-2f, "GPU vs CPU compressed KV + exact bypass graph parity");
+            std::printf("[PASS] %s graph E2E (%s): vs_cpu=%.2e vs_ref=%.2e\n", be_name, tc.name, max_err, cpu_ref_err);
+        }
+        if (gpu_backends.empty()) {
+            std::printf("[PASS] CPU graph E2E (%s): vs_ref=%.2e\n", tc.name, cpu_ref_err);
+        }
+    }
+
+    // 2) 2KB Token GGML graph E2E (encode + direct code-space attention + exact bypass, decode & prefill)
+    for (int32_t n_q : { 1, 4 }) {
+        const int32_t d_head = 128, d_lat = 512, slice_off = 12, slice_blk = 6;
+        const int32_t d_slice = slice_blk * 32;
+        const int32_t n_hq = 4, n_hkv = 2, n_kv = 48, exact_cap = 16;
+
+        std::vector<float> h_z((size_t) d_lat * n_kv);
+        std::vector<float> h_q((size_t) d_head * n_q * n_hq);
+        std::vector<float> h_wk((size_t) d_slice * d_head * n_hkv);
+        std::vector<float> h_wv((size_t) d_slice * d_head * n_hkv);
+        std::vector<float> h_k_ex((size_t) d_head * exact_cap * n_hkv);
+        std::vector<float> h_v_ex((size_t) d_head * exact_cap * n_hkv);
+        for (float & x : h_z)    x = 0.5f * rng.next_gauss();
+        for (float & x : h_q)    x = 0.5f * rng.next_gauss();
+        for (float & x : h_wk)   x = 0.08f * rng.next_gauss();
+        for (float & x : h_wv)   x = 0.08f * rng.next_gauss();
+        for (float & x : h_k_ex) x = 0.6f * rng.next_gauss();
+        for (float & x : h_v_ex) x = 0.6f * rng.next_gauss();
+
+        std::vector<int32_t> h_emap((size_t) n_kv, -1);
+        for (int32_t s = 0; s < 4; ++s) h_emap[(size_t) s] = s;
+        for (int32_t r = 0; r < 6; ++r) h_emap[(size_t) (n_kv - 6 + r)] = 4 + r;
+
+        std::vector<ggml_fp16_t> h_mask((size_t) n_kv * n_q, ggml_fp32_to_fp16(0.0f));
+        for (int32_t q = 0; q < n_q; ++q) {
+            for (int32_t t = n_kv - n_q + q + 1; t < n_kv; ++t) {
+                h_mask[(size_t) q * n_kv + t] = ggml_fp32_to_fp16(-INFINITY);
+            }
+        }
+
+        std::vector<float> out_cpu;
+        CHECK(run_2kb_graph_on_backend(cpu_be, d_head, d_lat, slice_off, slice_blk, n_hq, n_hkv, n_kv, n_q, true,
+                                       h_z, h_q, h_wk, h_wv, h_k_ex, h_v_ex, h_emap, h_mask, out_cpu) == 0,
+              "CPU 2KB graph");
+
+        // Independent scalar FP32 reference using llama_2kb_encode_cpu + llama_2kb_decode_cpu + exact FP16 bypass
+        const int32_t n_lat_blocks = d_lat / 32;
+        const size_t  tok_bytes    = llama_2kb_token_bytes(d_lat);
+        std::vector<uint8_t> codes_ref((size_t) n_kv * tok_bytes);
+        std::vector<float>   z_dec((size_t) n_kv * d_lat);
+        for (int32_t t = 0; t < n_kv; ++t) {
+            CHECK(llama_2kb_encode_cpu(h_z.data() + (size_t) t * d_lat, d_lat,
+                                       codes_ref.data() + (size_t) t * tok_bytes, tok_bytes), "2KB ref encode");
+            CHECK(llama_2kb_decode_cpu(codes_ref.data() + (size_t) t * tok_bytes, d_lat,
+                                       z_dec.data() + (size_t) t * d_lat), "2KB ref decode");
+        }
+        const int32_t gqa = n_hq / n_hkv;
+        const float scale = 1.0f / std::sqrt((float) d_head);
+        std::vector<float> ref_2kb((size_t) d_head * n_hq * n_q, 0.0f);
+        std::vector<float> logits((size_t) n_kv), z_sl((size_t) d_slice), kv_vec((size_t) d_head);
+        for (int32_t iq = 0; iq < n_q; ++iq) {
+            for (int32_t hq = 0; hq < n_hq; ++hq) {
+                const int32_t hk = hq / gqa;
+                const float * qp = h_q.data() + ((size_t) hq * n_q + iq) * d_head;
+                const float * wkp = h_wk.data() + (size_t) hk * d_head * d_slice;
+                const float * wvp = h_wv.data() + (size_t) hk * d_head * d_slice;
+                float m = -INFINITY;
+                for (int32_t t = 0; t < n_kv; ++t) {
+                    const float mv = ggml_fp16_to_fp32(h_mask[(size_t) iq * n_kv + t]);
+                    if (!std::isfinite(mv)) {
+                        logits[(size_t) t] = -INFINITY;
+                        continue;
+                    }
+                    double dot = 0.0;
+                    const int32_t sl = h_emap[(size_t) t];
+                    if (sl >= 0) {
+                        const float * kx = h_k_ex.data() + ((size_t) hk * exact_cap + sl) * d_head;
+                        for (int32_t j = 0; j < d_head; ++j) {
+                            dot += (double) qp[j] * (double) ggml_fp16_to_fp32(ggml_fp32_to_fp16(kx[j]));
+                        }
+                    } else {
+                        for (int32_t b = 0; b < slice_blk; ++b) {
+                            const int32_t lb = (slice_off + b) % n_lat_blocks;
+                            std::memcpy(z_sl.data() + (size_t) b * 32, z_dec.data() + (size_t) t * d_lat + (size_t) lb * 32, 32 * sizeof(float));
+                        }
+                        for (int32_t j = 0; j < d_head; ++j) {
+                            double kj = 0.0;
+                            for (int32_t s = 0; s < d_slice; ++s) kj += (double) wkp[(size_t) j * d_slice + s] * (double) z_sl[(size_t) s];
+                            dot += (double) qp[j] * kj;
+                        }
+                    }
+                    logits[(size_t) t] = (float) dot * scale + mv;
+                    m = std::max(m, logits[(size_t) t]);
+                }
+                double sum = 0.0;
+                for (int32_t t = 0; t < n_kv; ++t) {
+                    logits[(size_t) t] = std::isfinite(logits[(size_t) t]) ? std::exp(logits[(size_t) t] - m) : 0.0f;
+                    sum += logits[(size_t) t];
+                }
+                float * op = ref_2kb.data() + ((size_t) iq * n_hq + hq) * d_head;
+                const float inv = sum > 0.0 ? (float) (1.0 / sum) : 0.0f;
+                for (int32_t t = 0; t < n_kv; ++t) {
+                    const float p = logits[(size_t) t] * inv;
+                    if (p == 0.0f) continue;
+                    const int32_t sl = h_emap[(size_t) t];
+                    if (sl >= 0) {
+                        const float * vx = h_v_ex.data() + ((size_t) hk * exact_cap + sl) * d_head;
+                        for (int32_t j = 0; j < d_head; ++j) {
+                            op[j] += p * ggml_fp16_to_fp32(ggml_fp32_to_fp16(vx[j]));
+                        }
+                    } else {
+                        for (int32_t b = 0; b < slice_blk; ++b) {
+                            const int32_t lb = (slice_off + b) % n_lat_blocks;
+                            std::memcpy(z_sl.data() + (size_t) b * 32, z_dec.data() + (size_t) t * d_lat + (size_t) lb * 32, 32 * sizeof(float));
+                        }
+                        for (int32_t j = 0; j < d_head; ++j) {
+                            double vj = 0.0;
+                            for (int32_t s = 0; s < d_slice; ++s) vj += (double) wvp[(size_t) j * d_slice + s] * (double) z_sl[(size_t) s];
+                            op[j] += p * (float) vj;
+                        }
+                    }
+                }
+            }
+        }
+        float cpu_2kb_ref_err = 0.0f;
+        for (size_t i = 0; i < out_cpu.size(); ++i) {
+            CHECK(std::isfinite(out_cpu[i]), "CPU 2KB finite");
+            cpu_2kb_ref_err = std::max(cpu_2kb_ref_err, std::fabs(out_cpu[i] - ref_2kb[i]));
+        }
+        CHECK(cpu_2kb_ref_err < 1e-3f, "CPU 2KB Token graph vs independent scalar reference");
+
+        for (auto & [be_name, gpu_be] : gpu_backends) {
+            std::vector<float> out_gpu;
+            CHECK(run_2kb_graph_on_backend(gpu_be, d_head, d_lat, slice_off, slice_blk, n_hq, n_hkv, n_kv, n_q, true,
+                                           h_z, h_q, h_wk, h_wv, h_k_ex, h_v_ex, h_emap, h_mask, out_gpu) == 0,
+                  "GPU 2KB graph");
+            float max_err = 0.0f;
+            for (size_t i = 0; i < out_cpu.size(); ++i) {
+                CHECK(std::isfinite(out_gpu[i]), "GPU 2KB finite");
+                max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
+            }
+            CHECK(max_err < 1e-3f, "GPU vs CPU 2KB Token graph parity");
+            std::printf("[PASS] %s 2KB Token graph E2E (N_Q=%d, exact=on): vs_cpu=%.2e vs_ref=%.2e\n", be_name, n_q, max_err, cpu_2kb_ref_err);
+        }
+        if (gpu_backends.empty()) {
+            std::printf("[PASS] CPU 2KB Token graph E2E (N_Q=%d, exact=on): vs_ref=%.2e\n", n_q, cpu_2kb_ref_err);
+        }
+    }
+
+    for (auto & [_, gpu_be] : gpu_backends) ggml_backend_free(gpu_be);
+    ggml_backend_free(cpu_be);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -922,6 +1460,9 @@ int main(int argc, char ** argv) {
         }
     }
     if (test_cpu_math_and_quality() != 0) {
+        return 1;
+    }
+    if (test_ggml_graph_e2e_parity() != 0) {
         return 1;
     }
 #ifdef GGML_USE_KILN

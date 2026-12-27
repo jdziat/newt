@@ -82,7 +82,8 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const bool disable_kv_rows = mctx->has_kv_exact() || mctx->has_duo_attn() || mctx->has_2kb();
+    const uint32_t n_kv_rows = (!disable_kv_rows && cparams.fused_kv_rows && cparams.kv_unified) ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -119,7 +120,8 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const bool disable_kv_rows = mctx->has_kv_exact() || mctx->has_duo_attn() || mctx->has_2kb();
+    const uint32_t n_kv_rows = (!disable_kv_rows && cparams.fused_kv_rows && cparams.kv_unified) ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -941,6 +943,15 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
+    if (self_exact_idxs && self_exact_idxs->buffer) {
+        mctx->set_input_exact_idxs(self_exact_idxs, ubatch);
+    }
+    if (self_exact_map && self_exact_map->buffer) {
+        mctx->set_input_exact_map(self_exact_map);
+    }
+    if (self_duo_stream_mask && self_duo_stream_mask->buffer) {
+        mctx->set_input_duo_stream_mask(self_duo_stream_mask, ubatch, cparams.causal_attn);
+    }
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -954,6 +965,9 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    if (self_exact_map) {
+        res &= (self_exact_map->ne[0] == mctx->get_n_kv());
+    }
 
     return res;
 }
@@ -1075,6 +1089,15 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
     mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    if (self_exact_idxs && self_exact_idxs->buffer) {
+        mctx->get_base()->set_input_exact_idxs(self_exact_idxs, ubatch);
+    }
+    if (self_exact_map && self_exact_map->buffer) {
+        mctx->get_base()->set_input_exact_map(self_exact_map);
+    }
+    if (self_duo_stream_mask && self_duo_stream_mask->buffer) {
+        mctx->get_base()->set_input_duo_stream_mask(self_duo_stream_mask, ubatch, cparams.causal_attn);
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -1085,6 +1108,12 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    if (self_exact_idxs_swa && self_exact_idxs_swa->buffer) {
+        mctx->get_swa()->set_input_exact_idxs(self_exact_idxs_swa, ubatch);
+    }
+    if (self_exact_map_swa && self_exact_map_swa->buffer) {
+        mctx->get_swa()->set_input_exact_map(self_exact_map_swa);
+    }
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
@@ -1494,11 +1523,24 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
+        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    if (inp_attn->self_exact_idxs && inp_attn->self_exact_idxs->buffer) {
+        mctx->get_attn()->set_input_exact_idxs(inp_attn->self_exact_idxs, ubatch);
+    }
+    if (inp_attn->self_exact_map && inp_attn->self_exact_map->buffer) {
+        mctx->get_attn()->set_input_exact_map(inp_attn->self_exact_map);
+    }
+    if (inp_attn->self_duo_stream_mask && inp_attn->self_duo_stream_mask->buffer) {
+        mctx->get_attn()->set_input_duo_stream_mask(inp_attn->self_duo_stream_mask, ubatch, cparams.causal_attn);
+    }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1620,6 +1662,15 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
+    if (inp_attn->self_exact_idxs && inp_attn->self_exact_idxs->buffer) {
+        attn_ctx->get_base()->set_input_exact_idxs(inp_attn->self_exact_idxs, ubatch);
+    }
+    if (inp_attn->self_exact_map && inp_attn->self_exact_map->buffer) {
+        attn_ctx->get_base()->set_input_exact_map(inp_attn->self_exact_map);
+    }
+    if (inp_attn->self_duo_stream_mask && inp_attn->self_duo_stream_mask->buffer) {
+        attn_ctx->get_base()->set_input_duo_stream_mask(inp_attn->self_duo_stream_mask, ubatch, cparams.causal_attn);
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -1629,6 +1680,12 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
 
     if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer) {
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
+    }
+    if (inp_attn->self_exact_idxs_swa && inp_attn->self_exact_idxs_swa->buffer) {
+        attn_ctx->get_swa()->set_input_exact_idxs(inp_attn->self_exact_idxs_swa, ubatch);
+    }
+    if (inp_attn->self_exact_map_swa && inp_attn->self_exact_map_swa->buffer) {
+        attn_ctx->get_swa()->set_input_exact_map(inp_attn->self_exact_map_swa);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -4319,7 +4376,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * k_exact,
+         ggml_tensor * v_exact,
+         ggml_tensor * exact_map) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -4386,6 +4446,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
+        if (k_exact && v_exact && exact_map && !kv_rows) {
+            ggml_flash_attn_ext_set_kv_exact(cur, k_exact, v_exact, exact_map);
+        }
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
@@ -4710,10 +4773,20 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch, cparams.kv_grad_passthrough);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        if (mctx_cur->has_kv_exact()) {
+            inp->self_exact_idxs = mctx_cur->build_input_exact_idxs(ctx0, ubatch);
+            inp->self_exact_map  = mctx_cur->build_input_exact_map(ctx0, ubatch, cparams.kv_unified);
+        }
+        if (mctx_cur->has_duo_attn()) {
+            inp->self_duo_stream_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
+            ggml_set_name(inp->self_duo_stream_mask, "attn_inp_duo_stream_mask");
+        }
     }
 
-    inp->self_k_rot = mctx_cur->get_k_rot();
-    inp->self_v_rot = mctx_cur->get_v_rot();
+    inp->self_rot_is_hadamard = mctx_cur->is_rot_hadamard();
+    inp->self_k_rot           = mctx_cur->get_k_rot();
+    inp->self_v_rot           = mctx_cur->get_v_rot();
+    inp->self_v_rot_inv       = mctx_cur->get_v_rot_inv();
 
     return inp;
 }
@@ -4745,6 +4818,97 @@ static void build_attn_scale_kv_inputs(
     }
 }
 
+static ggml_tensor * resolve_duo_attn_mask(
+        ggml_context * ctx0,
+        const llama_kv_cache_context * mctx_cur,
+        ggml_tensor * full_mask,
+        ggml_tensor * stream_mask,
+        int il) {
+    if (!mctx_cur || !mctx_cur->has_duo_attn() || !full_mask || !stream_mask) {
+        return full_mask;
+    }
+    const int mode = mctx_cur->get_duo_layer_mode(il);
+    if (mode == 0) {
+        return full_mask;
+    }
+    if (mode == 1) {
+        return stream_mask;
+    }
+    ggml_tensor * head_sel = mctx_cur->get_duo_head_sel(il);
+    if (!head_sel || full_mask->ne[3] != 1) {
+        return full_mask;
+    }
+    const int64_t n_kv  = full_mask->ne[0];
+    const int64_t n_tps = full_mask->ne[1];
+    const int64_t n_hq  = head_sel->ne[0];
+    ggml_tensor * pair  = ggml_concat(ctx0, full_mask, stream_mask, 2); // [n_kv, n_tps, 2, 1]
+    ggml_tensor * flat  = ggml_reshape_2d(ctx0, pair, n_kv * n_tps, 2);
+    ggml_tensor * gath  = ggml_get_rows(ctx0, flat, head_sel);          // F32 [n_kv * n_tps, n_hq]
+    if (full_mask->type == GGML_TYPE_F16) {
+        gath = ggml_cast(ctx0, gath, GGML_TYPE_F16);
+    }
+    return ggml_reshape_4d(ctx0, gath, n_kv, n_tps, n_hq, 1);
+}
+
+static ggml_tensor * build_attn_2kb_step(
+        ggml_context * ctx0,
+        ggml_cgraph  * gf,
+        const llama_kv_cache_context * mctx_cur,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * k_idxs,
+        ggml_tensor * exact_idxs,
+        ggml_tensor * exact_map,
+        ggml_tensor * kq_mask,
+        ggml_tensor * sinks,
+        ggml_tensor * & z_acc,
+        float kq_scale,
+        int il) {
+    // Store exact FP16 sink + recent (including all tokens of current ubatch)
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k_exact(ctx0, k_cur, exact_idxs, il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v_exact(ctx0, v_cur, exact_idxs, il));
+
+    // Accumulate cross-layer shared latent z_lat += W_enc_k * k_cur + W_enc_v * v_cur
+    const int64_t n_tokens   = k_cur->ne[2];
+    const int64_t n_embd_k   = k_cur->ne[0] * k_cur->ne[1];
+    const int64_t n_embd_v   = v_cur->ne[0] * v_cur->ne[1];
+    ggml_tensor * k_flat     = ggml_is_contiguous(k_cur) ? ggml_reshape_2d(ctx0, k_cur, n_embd_k, n_tokens)
+                                                         : ggml_cont_2d   (ctx0, k_cur, n_embd_k, n_tokens);
+    ggml_tensor * v_flat     = ggml_is_contiguous(v_cur) ? ggml_reshape_2d(ctx0, v_cur, n_embd_v, n_tokens)
+                                                         : ggml_cont_2d   (ctx0, v_cur, n_embd_v, n_tokens);
+    ggml_tensor * z_k        = ggml_mul_mat(ctx0, mctx_cur->get_2kb_w_enc_k(il), k_flat);
+    ggml_tensor * z_v        = ggml_mul_mat(ctx0, mctx_cur->get_2kb_w_enc_v(il), v_flat);
+    ggml_tensor * z_layer    = ggml_add(ctx0, z_k, z_v);
+    z_acc = z_acc ? ggml_add(ctx0, z_acc, z_layer) : z_layer;
+
+    // Direct code-space attention over shared codes_2kb + exact FP16 sink/recent bypass
+    ggml_tensor * codes = mctx_cur->get_2kb_codes(ctx0);
+    const int64_t n_stream = codes->ne[2];
+    ggml_tensor * q = ggml_view_4d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], q_cur->ne[2] / n_stream, n_stream,
+            q_cur->nb[1], q_cur->nb[2], q_cur->nb[2] * (q_cur->ne[2] / n_stream), 0);
+    q = ggml_permute(ctx0, q, 0, 2, 1, 3);
+
+    ggml_tensor * k_exact = mctx_cur->get_k_exact(ctx0, il);
+    ggml_tensor * v_exact = mctx_cur->get_v_exact(ctx0, il);
+    ggml_tensor * cur = ggml_kv_2kb_attn(
+            ctx0, q, codes,
+            mctx_cur->get_2kb_w_dec_k(il),
+            mctx_cur->get_2kb_w_dec_v(il),
+            k_exact, v_exact, exact_map,
+            kq_mask, sinks,
+            kq_scale,
+            mctx_cur->get_2kb_sector_off(il),
+            mctx_cur->get_2kb_slice_blocks());
+    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+
+    // After the final attention layer, quantize and commit z_acc into the shared codes_2kb cache
+    if (il == mctx_cur->get_2kb_last_layer()) {
+        ggml_build_forward_expand(gf, mctx_cur->cpy_2kb_codes(ctx0, z_acc, k_idxs));
+    }
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -4761,12 +4925,12 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
-        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+        q_cur = llama_mul_mat_rot(ctx0, q_cur, inp->self_k_rot[il], inp->self_rot_is_hadamard);
+        k_cur = llama_mul_mat_rot(ctx0, k_cur, inp->self_k_rot[il], inp->self_rot_is_hadamard);
     }
 
     if (inp->self_v_rot[il]) {
-        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+        v_cur = llama_mul_mat_rot(ctx0, v_cur, inp->self_v_rot[il], inp->self_rot_is_hadamard);
     }
 
     const auto * mctx_cur = inp->mctx;
@@ -4780,42 +4944,62 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
-    ggml_tensor * q = q_cur;
-    ggml_tensor * k;
-    ggml_tensor * v;
-
-    ggml_tensor * k_written = nullptr;
-    ggml_tensor * v_written = nullptr;
-    if (cparams.training && !cparams.kv_grad_passthrough) {
-        GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
-
-        k = k_cur;
-        v = v_cur;
-    } else {
-        {
-            const auto & k_idxs = inp->get_k_idxs();
-            const auto & v_idxs = inp->get_v_idxs();
-
-            k_written = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
-            ggml_build_forward_expand(gf, k_written);
-
-            v_written = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
-            ggml_build_forward_expand(gf, v_written);
-        }
-
-        k = mctx_cur->get_k(ctx0, il, cparams.kv_grad_passthrough ? k_written : nullptr);
-        v = mctx_cur->get_v(ctx0, il, cparams.kv_grad_passthrough ? v_written : nullptr);
-    }
-
-    auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
+    auto * kq_mask = mask ? mask : resolve_duo_attn_mask(ctx0, mctx_cur, inp->self_attn_mask.raw, inp->self_duo_stream_mask, il);
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
-    cb(cur, "kqv_out", il);
+    ggml_tensor * cur = nullptr;
+    if (mctx_cur->has_2kb() && !cparams.training) {
+        cur = build_attn_2kb_step(ctx0, gf, mctx_cur, q_cur, k_cur, v_cur,
+                inp->get_k_idxs(), inp->self_exact_idxs, inp->self_exact_map,
+                kq_mask, sinks, inp->self_2kb_z_acc, kq_scale, il);
+        cb(cur, "kqv_out", il);
+    } else {
+        ggml_tensor * q = q_cur;
+        ggml_tensor * k;
+        ggml_tensor * v;
+        ggml_tensor * k_exact = nullptr;
+        ggml_tensor * v_exact = nullptr;
+        ggml_tensor * exact_map = nullptr;
+
+        ggml_tensor * k_written = nullptr;
+        ggml_tensor * v_written = nullptr;
+        if (cparams.training && !cparams.kv_grad_passthrough) {
+            GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
+
+            k = k_cur;
+            v = v_cur;
+        } else {
+            {
+                const auto & k_idxs = inp->get_k_idxs();
+                const auto & v_idxs = inp->get_v_idxs();
+
+                k_written = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+                ggml_build_forward_expand(gf, k_written);
+
+                v_written = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+                ggml_build_forward_expand(gf, v_written);
+
+                if (mctx_cur->has_kv_exact() && inp->self_exact_idxs) {
+                    ggml_build_forward_expand(gf, mctx_cur->cpy_k_exact(ctx0, k_cur, inp->self_exact_idxs, il));
+                    ggml_build_forward_expand(gf, mctx_cur->cpy_v_exact(ctx0, v_cur, inp->self_exact_idxs, il));
+                    k_exact   = mctx_cur->get_k_exact(ctx0, il);
+                    v_exact   = mctx_cur->get_v_exact(ctx0, il);
+                    exact_map = inp->self_exact_map;
+                }
+            }
+
+            k = mctx_cur->get_k(ctx0, il, cparams.kv_grad_passthrough ? k_written : nullptr);
+            v = mctx_cur->get_v(ctx0, il, cparams.kv_grad_passthrough ? v_written : nullptr);
+        }
+
+        cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_exact, v_exact, exact_map);
+        cb(cur, "kqv_out", il);
+    }
 
     if (inp->self_v_rot[il]) {
-        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+        ggml_tensor * v_rot_inv = inp->self_v_rot_inv[il] ? inp->self_v_rot_inv[il] : inp->self_v_rot[il];
+        cur = llama_mul_mat_rot(ctx0, cur, v_rot_inv, inp->self_rot_is_hadamard);
     }
 
     if (wo) {
@@ -5048,19 +5232,21 @@ static ggml_tensor * build_attn_iswa_impl(
     const auto & cparams = gctx.cparams;
 
     const bool is_swa = hparams.is_swa(il);
+    const bool rot_is_hdmd = is_swa ? inp->self_rot_is_hadamard_swa : inp->self_rot_is_hadamard;
 
-    auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
-    auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
+    auto * k_rot     = is_swa ? inp->self_k_rot_swa[il]     : inp->self_k_rot[il];
+    auto * v_rot     = is_swa ? inp->self_v_rot_swa[il]     : inp->self_v_rot[il];
+    auto * v_rot_inv = is_swa ? inp->self_v_rot_inv_swa[il] : inp->self_v_rot_inv[il];
 
     if (k_rot) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        q_cur = llama_mul_mat_rot(ctx0, q_cur, k_rot, rot_is_hdmd);
         if (k_cur) {
-            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
+            k_cur = llama_mul_mat_rot(ctx0, k_cur, k_rot, rot_is_hdmd);
         }
     }
     if (v_rot) {
         if (v_cur) {
-            v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
+            v_cur = llama_mul_mat_rot(ctx0, v_cur, v_rot, rot_is_hdmd);
         }
     }
 
@@ -5081,54 +5267,77 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_build_forward_expand(gf, v_cur);
     }
 
+    if (!is_swa) {
+        kq_mask = resolve_duo_attn_mask(ctx0, mctx_cur, kq_mask, inp->self_duo_stream_mask, il);
+    }
+
     // whole seq fits into batch in training mode (unless kv_grad_passthrough routes through cache)
     const bool use_kv_cur = cparams.training && !cparams.kv_grad_passthrough && k_cur && v_cur;
     if (use_kv_cur) {
         GGML_ASSERT(mctx_cur->get_n_kv() == gctx.n_tokens);
     }
 
-    const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
+    ggml_tensor * cur = nullptr;
+    if (!is_swa && mctx_cur->has_2kb() && !use_kv_cur && k_cur && v_cur) {
+        cur = build_attn_2kb_step(ctx0, gf, mctx_cur, q_cur, k_cur, v_cur,
+                inp->get_k_idxs(), inp->self_exact_idxs, inp->self_exact_map,
+                kq_mask, sinks, inp->self_2kb_z_acc, kq_scale, il);
+        gctx.cb(cur, "kqv_out", il);
+    } else {
+        const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
 
-    ggml_tensor * k_written = nullptr;
-    ggml_tensor * v_written = nullptr;
-    if (store_kv && k_cur) {
-        const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
+        ggml_tensor * exact_idxs = is_swa ? inp->self_exact_idxs_swa : inp->self_exact_idxs;
+        ggml_tensor * exact_map  = is_swa ? inp->self_exact_map_swa  : inp->self_exact_map;
 
-        k_written = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
-        ggml_build_forward_expand(gf, k_written);
+        ggml_tensor * k_written = nullptr;
+        ggml_tensor * v_written = nullptr;
+        if (store_kv && k_cur) {
+            const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
-        if (!is_swa && gctx.layers && il >= 0 && il < (int) gctx.layers->size() &&
-            (*gctx.layers)[il].sketch_wk != nullptr &&
-            mctx_cur->get_d_sketch(il) > 0) {
-            ggml_tensor * sketch_wk_t = (*gctx.layers)[il].sketch_wk;
-            ggml_tensor * k_cur_f32 = (k_cur->type != GGML_TYPE_F32) ? ggml_cast(ctx0, k_cur, GGML_TYPE_F32) : k_cur;
-            ggml_tensor * k_perm = ggml_cont(ctx0, ggml_permute(ctx0, k_cur_f32, 0, 2, 1, 3));
-            ggml_tensor * sk_cur = ggml_mul_mat(ctx0, sketch_wk_t, k_perm);
-            gctx.cb(sk_cur, "sketch_sk_new", il);
-            ggml_tensor * sk_cpy = mctx_cur->cpy_sk(ctx0, sk_cur, k_idxs, il);
-            if (sk_cpy) {
-                ggml_build_forward_expand(gf, sk_cpy);
+            k_written = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+            ggml_build_forward_expand(gf, k_written);
+            if (mctx_cur->has_kv_exact() && exact_idxs) {
+                ggml_build_forward_expand(gf, mctx_cur->cpy_k_exact(ctx0, k_cur, exact_idxs, il));
+            }
+
+            if (!is_swa && gctx.layers && il >= 0 && il < (int) gctx.layers->size() &&
+                (*gctx.layers)[il].sketch_wk != nullptr &&
+                mctx_cur->get_d_sketch(il) > 0) {
+                ggml_tensor * sketch_wk_t = (*gctx.layers)[il].sketch_wk;
+                ggml_tensor * k_cur_f32 = (k_cur->type != GGML_TYPE_F32) ? ggml_cast(ctx0, k_cur, GGML_TYPE_F32) : k_cur;
+                ggml_tensor * k_perm = ggml_cont(ctx0, ggml_permute(ctx0, k_cur_f32, 0, 2, 1, 3));
+                ggml_tensor * sk_cur = ggml_mul_mat(ctx0, sketch_wk_t, k_perm);
+                gctx.cb(sk_cur, "sketch_sk_new", il);
+                ggml_tensor * sk_cpy = mctx_cur->cpy_sk(ctx0, sk_cur, k_idxs, il);
+                if (sk_cpy) {
+                    ggml_build_forward_expand(gf, sk_cpy);
+                }
             }
         }
+
+        if (store_kv && v_cur) {
+            const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
+
+            v_written = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+            ggml_build_forward_expand(gf, v_written);
+            if (mctx_cur->has_kv_exact() && exact_idxs) {
+                ggml_build_forward_expand(gf, mctx_cur->cpy_v_exact(ctx0, v_cur, exact_idxs, il));
+            }
+        }
+
+        ggml_tensor * q = q_cur;
+        ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il, cparams.kv_grad_passthrough ? k_written : nullptr);
+        ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il, cparams.kv_grad_passthrough ? v_written : nullptr);
+        ggml_tensor * k_exact = (!use_kv_cur && mctx_cur->has_kv_exact() && exact_map) ? mctx_cur->get_k_exact(ctx0, il) : nullptr;
+        ggml_tensor * v_exact = (!use_kv_cur && mctx_cur->has_kv_exact() && exact_map) ? mctx_cur->get_v_exact(ctx0, il) : nullptr;
+
+        cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_exact, v_exact, exact_map);
+        gctx.cb(cur, "kqv_out", il);
     }
-
-    if (store_kv && v_cur) {
-        const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
-
-        v_written = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
-        ggml_build_forward_expand(gf, v_written);
-    }
-
-    ggml_tensor * q = q_cur;
-    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il, cparams.kv_grad_passthrough ? k_written : nullptr);
-    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il, cparams.kv_grad_passthrough ? v_written : nullptr);
-
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
-    gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
-        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+        cur = llama_mul_mat_rot(ctx0, cur, v_rot_inv ? v_rot_inv : v_rot, rot_is_hdmd);
     }
 
     if (wo) {
@@ -5411,6 +5620,14 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch, cparams.kv_grad_passthrough);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        if (mctx_cur->get_base()->has_kv_exact()) {
+            inp->self_exact_idxs = mctx_cur->get_base()->build_input_exact_idxs(ctx0, ubatch);
+            inp->self_exact_map  = mctx_cur->get_base()->build_input_exact_map(ctx0, ubatch, cparams.kv_unified);
+        }
+        if (mctx_cur->get_base()->has_duo_attn()) {
+            inp->self_duo_stream_mask = build_attn_inp_kq_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+            ggml_set_name(inp->self_duo_stream_mask, "attn_inp_duo_stream_mask");
+        }
     }
 
     {
@@ -5420,13 +5637,21 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch, cparams.kv_grad_passthrough);
 
         inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        if (mctx_cur->get_swa()->has_kv_exact()) {
+            inp->self_exact_idxs_swa = mctx_cur->get_swa()->build_input_exact_idxs(ctx0, ubatch);
+            inp->self_exact_map_swa  = mctx_cur->get_swa()->build_input_exact_map(ctx0, ubatch, cparams.kv_unified);
+        }
     }
 
-    inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
-    inp->self_v_rot = mctx_cur->get_base()->get_v_rot();
+    inp->self_rot_is_hadamard     = mctx_cur->get_base()->is_rot_hadamard();
+    inp->self_rot_is_hadamard_swa = mctx_cur->get_swa()->is_rot_hadamard();
+    inp->self_k_rot               = mctx_cur->get_base()->get_k_rot();
+    inp->self_v_rot               = mctx_cur->get_base()->get_v_rot();
+    inp->self_v_rot_inv           = mctx_cur->get_base()->get_v_rot_inv();
 
-    inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
-    inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+    inp->self_k_rot_swa           = mctx_cur->get_swa()->get_k_rot();
+    inp->self_v_rot_swa           = mctx_cur->get_swa()->get_v_rot();
+    inp->self_v_rot_inv_swa       = mctx_cur->get_swa()->get_v_rot_inv();
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }
@@ -5817,6 +6042,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch, cparams.kv_grad_passthrough);
 
         inp_attn->self_attn_mask = build_attn_inp_attn_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        if (attn_ctx->get_base()->has_kv_exact()) {
+            inp_attn->self_exact_idxs = attn_ctx->get_base()->build_input_exact_idxs(ctx0, ubatch);
+            inp_attn->self_exact_map  = attn_ctx->get_base()->build_input_exact_map(ctx0, ubatch, cparams.kv_unified);
+        }
+        if (attn_ctx->get_base()->has_duo_attn()) {
+            inp_attn->self_duo_stream_mask = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+            ggml_set_name(inp_attn->self_duo_stream_mask, "attn_inp_duo_stream_mask");
+        }
     }
 
     {
@@ -5824,13 +6057,21 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch, cparams.kv_grad_passthrough);
 
         inp_attn->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        if (attn_ctx->get_swa()->has_kv_exact()) {
+            inp_attn->self_exact_idxs_swa = attn_ctx->get_swa()->build_input_exact_idxs(ctx0, ubatch);
+            inp_attn->self_exact_map_swa  = attn_ctx->get_swa()->build_input_exact_map(ctx0, ubatch, cparams.kv_unified);
+        }
     }
 
-    inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-    inp_attn->self_v_rot = attn_ctx->get_base()->get_v_rot();
+    inp_attn->self_rot_is_hadamard     = attn_ctx->get_base()->is_rot_hadamard();
+    inp_attn->self_rot_is_hadamard_swa = attn_ctx->get_swa()->is_rot_hadamard();
+    inp_attn->self_k_rot               = attn_ctx->get_base()->get_k_rot();
+    inp_attn->self_v_rot               = attn_ctx->get_base()->get_v_rot();
+    inp_attn->self_v_rot_inv           = attn_ctx->get_base()->get_v_rot_inv();
 
-    inp_attn->self_k_rot_swa = attn_ctx->get_swa()->get_k_rot();
-    inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
+    inp_attn->self_k_rot_swa           = attn_ctx->get_swa()->get_k_rot();
+    inp_attn->self_v_rot_swa           = attn_ctx->get_swa()->get_v_rot();
+    inp_attn->self_v_rot_inv_swa       = attn_ctx->get_swa()->get_v_rot_inv();
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 

@@ -391,6 +391,9 @@ struct kiln_kernel_table {
     int dequant_kv_compress_f16    = -1;
     int fattn_ggml_oscar2_d128_f32 = -1;
     int fattn_ggml_tq_qjl_d128_f32 = -1;
+    int fattn_ggml_kv_d256_f32     = -1;
+    int kv_2kb_encode_rows_f32     = -1;
+    int fattn_ggml_2kb_f32         = -1;
     int get_rows_q4_1              = -1;
     int get_rows_q5_0              = -1;
     int get_rows_q5_1              = -1;
@@ -1704,6 +1707,9 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.dequant_kv_compress_f16    = find_opt_k("dequant_kv_compress_f16");
     state->kernels.fattn_ggml_oscar2_d128_f32 = find_opt_k("fattn_ggml_oscar2_d128_f32");
     state->kernels.fattn_ggml_tq_qjl_d128_f32 = find_opt_k("fattn_ggml_tq_qjl_d128_f32");
+    state->kernels.fattn_ggml_kv_d256_f32     = find_opt_k("fattn_ggml_kv_d256_f32");
+    state->kernels.kv_2kb_encode_rows_f32     = find_opt_k("kv_2kb_encode_rows_f32");
+    state->kernels.fattn_ggml_2kb_f32         = find_opt_k("fattn_ggml_2kb_f32");
     state->kernels.flash_attn_sk8_d128        = find_opt_k("flash_attn_sk8_d128");
     state->kernels.flash_attn_sk8_d256        = find_opt_k("flash_attn_sk8_d256");
     state->kernels.flash_attn_sk8_d512        = find_opt_k("flash_attn_sk8_d512");
@@ -3256,6 +3262,31 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
             if (src0->ne[0] <= 0 || src0->ne[0] > 512 || src0->ne[1] <= 0) return false;
             return fits_u32(src0->ne[1]) && fits_u32_size(src0->nb[1]) && fits_u32_size(op->nb[1]);
+        }
+
+        case GGML_OP_KV_2KB_ENCODE: {
+            const struct ggml_tensor * z   = op->src[0];
+            const struct ggml_tensor * idx = op->src[1];
+            if (!z || !idx || z->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I8) return false;
+            if (idx->type != GGML_TYPE_I32 && idx->type != GGML_TYPE_I64) return false;
+            return (z->ne[0] > 0 && (z->ne[0] % 32) == 0 && z->nb[0] == sizeof(float) && op->nb[0] == 1);
+        }
+
+        case GGML_OP_KV_2KB_ATTN: {
+            const struct ggml_tensor * q     = op->src[0];
+            const struct ggml_tensor * codes = op->src[1];
+            const struct ggml_tensor * wk    = op->src[2];
+            const struct ggml_tensor * wv    = op->src[3];
+            if (!q || !codes || !wk || !wv) return false;
+            if (q->type != GGML_TYPE_F32 || codes->type != GGML_TYPE_I8 ||
+                wk->type != GGML_TYPE_F32 || wv->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            const int32_t slice_blocks = ggml_get_op_params_i32(op, 2);
+            if (q->ne[0] <= 0 || q->ne[0] > 256 || slice_blocks <= 0 || slice_blocks > 128) return false;
+            if (codes->ne[0] < 18 || (codes->ne[0] % 18) != 0) return false;
+            if (wk->ne[2] <= 0 || (q->ne[2] % wk->ne[2]) != 0) return false;
+            return true;
         }
 
         case GGML_OP_ARGSORT:
@@ -8777,6 +8808,127 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
 
+        case GGML_OP_KV_2KB_ENCODE: {
+            const struct ggml_tensor * z   = op->src[0];
+            const struct ggml_tensor * idx = op->src[1];
+            uint64_t vaz = 0, vai = 0, vad = 0;
+            kiln_gpu_buffer * boz = nullptr, * boi = nullptr, * bod = nullptr;
+            if (!resolve_tensor_va(z, vaz, boz) || !resolve_tensor_va(idx, vai, boi) ||
+                !resolve_tensor_va(op, vad, bod)) {
+                return GGML_STATUS_FAILED;
+            }
+            const uint32_t n_blk   = static_cast<uint32_t>(z->ne[0] / 32);
+            const uint32_t n_tok   = static_cast<uint32_t>(z->ne[1]);
+            const uint32_t n_str   = static_cast<uint32_t>(z->ne[2]);
+            if (n_blk == 0 || n_tok == 0 || n_str == 0) return GGML_STATUS_SUCCESS;
+            ggml_kiln::ka_kv_2kb_encode_rows_t ka = {};
+            ka.z_va    = vaz;
+            ka.idx_va  = vai;
+            ka.dst_va  = vad;
+            ka.z_nb1   = static_cast<uint32_t>(z->nb[1]);
+            ka.z_nb2   = static_cast<uint32_t>(z->nb[2]);
+            ka.idx_nb0 = static_cast<uint32_t>(idx->nb[0]);
+            ka.idx_nb1 = (idx->ne[1] == 1) ? 0u : static_cast<uint32_t>(idx->nb[1]);
+            ka.dst_nb1 = static_cast<uint32_t>(op->nb[1]);
+            ka.dst_nb2 = static_cast<uint32_t>(op->nb[2]);
+            ka.n_cells = static_cast<uint32_t>(op->ne[1]);
+            ka.idx_ne1 = static_cast<uint32_t>(idx->ne[1]);
+            kiln_gpu_buffer * bufs[3] = { boz, boi, bod };
+            int rc = launch_async_locked(state, state->kernels.kv_2kb_encode_rows_f32,
+                                         32u, n_blk, n_tok, &ka, bufs, 3u, 4, n_str);
+            return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
+
+        case GGML_OP_KV_2KB_ATTN: {
+            const struct ggml_tensor * q         = op->src[0];
+            const struct ggml_tensor * codes     = op->src[1];
+            const struct ggml_tensor * wk        = op->src[2];
+            const struct ggml_tensor * wv        = op->src[3];
+            const struct ggml_tensor * k_exact   = op->src[4];
+            const struct ggml_tensor * v_exact   = op->src[5];
+            const struct ggml_tensor * exact_map = op->src[6];
+            const struct ggml_tensor * mask      = op->src[7];
+            const struct ggml_tensor * sinks     = op->src[8];
+            uint64_t vaq = 0, vac = 0, vawk = 0, vawv = 0, vakx = 0, vavx = 0, vaem = 0, vam = 0, vasi = 0, vad = 0;
+            kiln_gpu_buffer * boq = nullptr, * boc = nullptr, * bowk = nullptr, * bowv = nullptr;
+            kiln_gpu_buffer * bokx = nullptr, * bovx = nullptr, * boem = nullptr, * bom = nullptr, * bosi = nullptr, * bod = nullptr;
+            if (!resolve_tensor_va(q, vaq, boq) || !resolve_tensor_va(codes, vac, boc) ||
+                !resolve_tensor_va(wk, vawk, bowk) || !resolve_tensor_va(wv, vawv, bowv) ||
+                !resolve_tensor_va(op, vad, bod)) {
+                return GGML_STATUS_FAILED;
+            }
+            if (k_exact   && !resolve_tensor_va(k_exact,   vakx, bokx)) return GGML_STATUS_FAILED;
+            if (v_exact   && !resolve_tensor_va(v_exact,   vavx, bovx)) return GGML_STATUS_FAILED;
+            if (exact_map && !resolve_tensor_va(exact_map, vaem, boem)) return GGML_STATUS_FAILED;
+            if (mask      && !resolve_tensor_va(mask,      vam,  bom))  return GGML_STATUS_FAILED;
+            if (sinks     && !resolve_tensor_va(sinks,     vasi, bosi)) return GGML_STATUS_FAILED;
+            const uint32_t H_Q = static_cast<uint32_t>(q->ne[2]);
+            const uint32_t N_Q = static_cast<uint32_t>(q->ne[1]);
+            const uint32_t B   = static_cast<uint32_t>(q->ne[3]);
+            if (H_Q == 0 || N_Q == 0 || B == 0) return GGML_STATUS_SUCCESS;
+            if (codes->ne[0] < 18 || (codes->ne[0] % 18) != 0 || wk->ne[2] <= 0 || (H_Q % static_cast<uint32_t>(wk->ne[2])) != 0) {
+                return GGML_STATUS_FAILED;
+            }
+            const int32_t n_lat_blocks    = static_cast<int32_t>(codes->ne[0] / 18);
+            const int32_t slice_block_off = ((ggml_get_op_params_i32(op, 1) % n_lat_blocks) + n_lat_blocks) % n_lat_blocks;
+            const int32_t slice_blocks    = ggml_get_op_params_i32(op, 2);
+            ggml_kiln::ka_fattn_ggml_2kb_t ka = {};
+            ka.q_va            = vaq;
+            ka.codes_va        = vac;
+            ka.wk_va           = vawk;
+            ka.wv_va           = vawv;
+            ka.k_exact_va      = vakx;
+            ka.v_exact_va      = vavx;
+            ka.exact_map_va    = vaem;
+            ka.mask_va         = vam;
+            ka.sinks_va        = vasi;
+            ka.dst_va          = vad;
+            ka.N_KV            = static_cast<uint32_t>(codes->ne[1]);
+            ka.d_head          = static_cast<uint32_t>(q->ne[0]);
+            ka.n_lat_blocks    = static_cast<uint32_t>(n_lat_blocks);
+            ka.slice_block_off = static_cast<uint32_t>(slice_block_off);
+            ka.slice_blocks    = static_cast<uint32_t>(slice_blocks);
+            ka.gqa             = H_Q / static_cast<uint32_t>(wk->ne[2]);
+            ka.scale_log2e     = ggml_get_op_params_f32(op, 0) * 1.4426950408889634f;
+            ka.q_nb1           = static_cast<uint32_t>(q->nb[1]);
+            ka.q_nb2           = static_cast<uint32_t>(q->nb[2]);
+            ka.q_nb3           = (q->ne[3] == 1) ? 0u : static_cast<uint32_t>(q->nb[3]);
+            ka.codes_nb1       = static_cast<uint32_t>(codes->nb[1]);
+            ka.codes_nb2       = (codes->ne[2] == 1) ? 0u : static_cast<uint32_t>(codes->nb[2]);
+            ka.wk_nb2          = static_cast<uint32_t>(wk->nb[2]);
+            ka.wv_nb2          = static_cast<uint32_t>(wv->nb[2]);
+            ka.k_ex_nb1        = k_exact ? static_cast<uint32_t>(k_exact->nb[1]) : 0u;
+            ka.k_ex_nb2        = k_exact ? static_cast<uint32_t>(k_exact->nb[2]) : 0u;
+            ka.v_ex_nb1        = v_exact ? static_cast<uint32_t>(v_exact->nb[1]) : 0u;
+            ka.v_ex_nb2        = v_exact ? static_cast<uint32_t>(v_exact->nb[2]) : 0u;
+            ka.m_nb1           = mask ? static_cast<uint32_t>(mask->nb[1]) : 0u;
+            ka.m_nb2           = mask ? static_cast<uint32_t>(mask->nb[2]) : 0u;
+            ka.m_ne2           = mask ? static_cast<uint32_t>(mask->ne[2]) : 1u;
+            ka.dst_nb1         = static_cast<uint32_t>(op->nb[1]);
+            ka.dst_nb2         = static_cast<uint32_t>(op->nb[2]);
+            ka.dst_nb3         = (op->ne[3] == 1) ? 0u : static_cast<uint32_t>(op->nb[3]);
+            ka.emap_nb1        = exact_map ? static_cast<uint32_t>(exact_map->nb[1]) : 0u;
+            ka.emap_ne1        = exact_map ? static_cast<uint32_t>(exact_map->ne[1]) : 1u;
+            ka.k_ex_nb3        = (k_exact && k_exact->ne[3] > 1) ? static_cast<uint32_t>(k_exact->nb[3]) : 0u;
+            ka.v_ex_nb3        = (v_exact && v_exact->ne[3] > 1) ? static_cast<uint32_t>(v_exact->nb[3]) : 0u;
+            ka.m_nb3           = mask ? static_cast<uint32_t>(mask->nb[3]) : 0u;
+            ka.m_ne3           = mask ? static_cast<uint32_t>(mask->ne[3]) : 1u;
+            ka.sinks_nb0       = sinks ? static_cast<uint32_t>(sinks->nb[0]) : 0u;
+            ka.sinks_nb1       = sinks ? static_cast<uint32_t>(sinks->nb[1]) : 0u;
+            ka.sinks_ne1       = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
+            ka.codes_ne2       = static_cast<uint32_t>(codes->ne[2]);
+            kiln_gpu_buffer * bufs[10] = { boq, boc, bowk, bowv, bod, nullptr, nullptr, nullptr, nullptr, nullptr };
+            uint32_t nbufs = 5u;
+            if (bokx) bufs[nbufs++] = bokx;
+            if (bovx) bufs[nbufs++] = bovx;
+            if (boem) bufs[nbufs++] = boem;
+            if (bom)  bufs[nbufs++] = bom;
+            if (bosi) bufs[nbufs++] = bosi;
+            int rc = launch_async_locked(state, state->kernels.fattn_ggml_2kb_f32,
+                                         64u, H_Q, N_Q, &ka, bufs, nbufs, 4, B);
+            return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
+
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K: {
             const struct ggml_tensor * src0 = op->src[0];
@@ -9020,17 +9172,25 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             const struct ggml_tensor * sinks = op->src[4];
             const struct ggml_tensor * bias  = op->src[6];
             const struct ggml_tensor * bidxs = op->src[7];
+            const struct ggml_tensor * k_exact   = op->src[8];
+            const struct ggml_tensor * v_exact   = op->src[9];
+            const struct ggml_tensor * exact_map = op->src[10];
             uint64_t vaq = 0, vak = 0, vav = 0, vam = 0, vasi = 0, vab = 0, vabi = 0, vad = 0;
+            uint64_t vakx = 0, vavx = 0, vaem = 0;
             kiln_gpu_buffer * boq = nullptr, * bok = nullptr, * bov = nullptr;
             kiln_gpu_buffer * bom = nullptr, * bosi = nullptr, * bob = nullptr, * bobi = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bokx = nullptr, * bovx = nullptr, * boem = nullptr;
             if (!resolve_tensor_va(q,  vaq, boq) || !resolve_tensor_va(k,  vak, bok) ||
                 !resolve_tensor_va(v,  vav, bov) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
-            if (mask  && !resolve_tensor_va(mask,  vam,  bom))  return GGML_STATUS_FAILED;
-            if (sinks && !resolve_tensor_va(sinks, vasi, bosi)) return GGML_STATUS_FAILED;
-            if (bias  && !resolve_tensor_va(bias,  vab,  bob))  return GGML_STATUS_FAILED;
-            if (bidxs && !resolve_tensor_va(bidxs, vabi, bobi)) return GGML_STATUS_FAILED;
+            if (mask      && !resolve_tensor_va(mask,      vam,  bom))  return GGML_STATUS_FAILED;
+            if (sinks     && !resolve_tensor_va(sinks,     vasi, bosi)) return GGML_STATUS_FAILED;
+            if (bias      && !resolve_tensor_va(bias,      vab,  bob))  return GGML_STATUS_FAILED;
+            if (bidxs     && !resolve_tensor_va(bidxs,     vabi, bobi)) return GGML_STATUS_FAILED;
+            if (k_exact   && !resolve_tensor_va(k_exact,   vakx, bokx)) return GGML_STATUS_FAILED;
+            if (v_exact   && !resolve_tensor_va(v_exact,   vavx, bovx)) return GGML_STATUS_FAILED;
+            if (exact_map && !resolve_tensor_va(exact_map, vaem, boem)) return GGML_STATUS_FAILED;
 
             const uint32_t DK   = static_cast<uint32_t>(k->ne[0]);
             const uint32_t DV   = static_cast<uint32_t>(v->ne[0]);
@@ -9048,96 +9208,131 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             const auto is_kvc_t = [](enum ggml_type t) {
                 return t == GGML_TYPE_OSCAR2 || t == GGML_TYPE_TQ2_QJL || t == GGML_TYPE_TQ3_QJL;
             };
+            const auto kvc_mode_of = [](enum ggml_type t) -> uint32_t {
+                if (t == GGML_TYPE_OSCAR2)  return 0u;
+                if (t == GGML_TYPE_TQ2_QJL) return 1u;
+                if (t == GGML_TYPE_TQ3_QJL) return 2u;
+                return 3u; // F16
+            };
             const bool k_kvc = is_kvc_t(k->type);
             const bool v_kvc = is_kvc_t(v->type);
 
-            // Fast native compressed decode path (N_Q == 1, DK == DV == 128, zero FP16 unpacking)
-            if ((k_kvc || v_kvc) && N_Q == 1u && DK == 128u && DV == 128u &&
+            // Fast native compressed decode path (N_Q == 1, DK == DV in {128, 256}, zero FP16 unpacking)
+            if (k_kvc && (v_kvc || v->type == GGML_TYPE_F16) && N_Q == 1u &&
+                DK == DV && (DK == 128u || DK == 256u) &&
                 !bias && !bidxs && max_bias == 0.0f && logit_softcap == 0.0f) {
-                if (k->type == GGML_TYPE_OSCAR2 && v->type == GGML_TYPE_OSCAR2 &&
+                if (DK == 128u && k->type == GGML_TYPE_OSCAR2 && v->type == GGML_TYPE_OSCAR2 &&
                     state->kernels.fattn_ggml_oscar2_d128_f32 >= 0) {
                     ggml_kiln::ka_fattn_ggml_oscar2_d128_t ok = {};
-                    ok.q_va        = vaq;
-                    ok.k_va        = vak;
-                    ok.v_va        = vav;
-                    ok.mask_va     = vam;
-                    ok.sinks_va    = vasi;
-                    ok.dst_va      = vad;
-                    ok.N_KV        = N_KV;
-                    ok.H_Q         = H_Q;
-                    ok.gqa         = H_Q / H_KV;
-                    ok.scale_log2e = scale * 1.4426950408889634f;
-                    ok.q_nb2       = static_cast<uint32_t>(q->nb[2]);
-                    ok.q_nb3       = (q->ne[3] == 1) ? 0u : static_cast<uint32_t>(q->nb[3]);
-                    ok.k_nb1       = static_cast<uint32_t>(k->nb[1]);
-                    ok.k_nb2       = static_cast<uint32_t>(k->nb[2]);
-                    ok.k_nb3       = (k->ne[3] == 1) ? 0u : static_cast<uint32_t>(k->nb[3]);
-                    ok.v_nb1       = static_cast<uint32_t>(v->nb[1]);
-                    ok.v_nb2       = static_cast<uint32_t>(v->nb[2]);
-                    ok.v_nb3       = (v->ne[3] == 1) ? 0u : static_cast<uint32_t>(v->nb[3]);
-                    ok.m_nb2       = mask ? static_cast<uint32_t>(mask->nb[2]) : 0u;
-                    ok.m_nb3       = mask ? static_cast<uint32_t>(mask->nb[3]) : 0u;
-                    ok.m_ne2       = mask ? static_cast<uint32_t>(mask->ne[2]) : 1u;
-                    ok.m_ne3       = mask ? static_cast<uint32_t>(mask->ne[3]) : 1u;
-                    ok.dst_nb1     = static_cast<uint32_t>(op->nb[1]);
-                    ok.dst_nb3     = (op->ne[3] == 1) ? 0u : static_cast<uint32_t>(op->nb[3]);
-                    ok.sinks_nb0   = sinks ? static_cast<uint32_t>(sinks->nb[0]) : 0u;
-                    ok.sinks_nb1   = sinks ? static_cast<uint32_t>(sinks->nb[1]) : 0u;
-                    ok.sinks_ne1   = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
-                    kiln_gpu_buffer * obufs[6] = { boq, bok, bov, bod, bom, bosi };
+                    ok.q_va         = vaq;
+                    ok.k_va         = vak;
+                    ok.v_va         = vav;
+                    ok.mask_va      = vam;
+                    ok.sinks_va     = vasi;
+                    ok.dst_va       = vad;
+                    ok.N_KV         = N_KV;
+                    ok.H_Q          = H_Q;
+                    ok.gqa          = H_Q / H_KV;
+                    ok.scale_log2e  = scale * 1.4426950408889634f;
+                    ok.q_nb2        = static_cast<uint32_t>(q->nb[2]);
+                    ok.q_nb3        = (q->ne[3] == 1) ? 0u : static_cast<uint32_t>(q->nb[3]);
+                    ok.k_nb1        = static_cast<uint32_t>(k->nb[1]);
+                    ok.k_nb2        = static_cast<uint32_t>(k->nb[2]);
+                    ok.k_nb3        = (k->ne[3] == 1) ? 0u : static_cast<uint32_t>(k->nb[3]);
+                    ok.v_nb1        = static_cast<uint32_t>(v->nb[1]);
+                    ok.v_nb2        = static_cast<uint32_t>(v->nb[2]);
+                    ok.v_nb3        = (v->ne[3] == 1) ? 0u : static_cast<uint32_t>(v->nb[3]);
+                    ok.m_nb2        = mask ? static_cast<uint32_t>(mask->nb[2]) : 0u;
+                    ok.m_nb3        = mask ? static_cast<uint32_t>(mask->nb[3]) : 0u;
+                    ok.m_ne2        = mask ? static_cast<uint32_t>(mask->ne[2]) : 1u;
+                    ok.m_ne3        = mask ? static_cast<uint32_t>(mask->ne[3]) : 1u;
+                    ok.dst_nb1      = static_cast<uint32_t>(op->nb[1]);
+                    ok.dst_nb3      = (op->ne[3] == 1) ? 0u : static_cast<uint32_t>(op->nb[3]);
+                    ok.sinks_nb0    = sinks ? static_cast<uint32_t>(sinks->nb[0]) : 0u;
+                    ok.sinks_nb1    = sinks ? static_cast<uint32_t>(sinks->nb[1]) : 0u;
+                    ok.sinks_ne1    = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
+                    ok.emap_nb1     = exact_map ? static_cast<uint32_t>(exact_map->nb[1]) : 0u;
+                    ok.k_exact_va   = vakx;
+                    ok.v_exact_va   = vavx;
+                    ok.exact_map_va = vaem;
+                    ok.k_ex_nb1     = k_exact ? static_cast<uint32_t>(k_exact->nb[1]) : 0u;
+                    ok.k_ex_nb2     = k_exact ? static_cast<uint32_t>(k_exact->nb[2]) : 0u;
+                    ok.k_ex_nb3     = (k_exact && k_exact->ne[3] > 1) ? static_cast<uint32_t>(k_exact->nb[3]) : 0u;
+                    ok.v_ex_nb1     = v_exact ? static_cast<uint32_t>(v_exact->nb[1]) : 0u;
+                    ok.v_ex_nb2     = v_exact ? static_cast<uint32_t>(v_exact->nb[2]) : 0u;
+                    ok.v_ex_nb3     = (v_exact && v_exact->ne[3] > 1) ? static_cast<uint32_t>(v_exact->nb[3]) : 0u;
+                    ok.emap_ne1     = exact_map ? static_cast<uint32_t>(exact_map->ne[1]) : 1u;
+                    kiln_gpu_buffer * obufs[9] = { boq, bok, bov, bod, nullptr, nullptr, nullptr, nullptr, nullptr };
                     uint32_t nobufs = 4u;
                     if (bom)  obufs[nobufs++] = bom;
                     if (bosi) obufs[nobufs++] = bosi;
+                    if (bokx) obufs[nobufs++] = bokx;
+                    if (bovx) obufs[nobufs++] = bovx;
+                    if (boem) obufs[nobufs++] = boem;
                     int rc = launch_async_locked(state, state->kernels.fattn_ggml_oscar2_d128_f32,
                                                  256u, H_Q, B, &ok, obufs, nobufs, 4);
                     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
                 }
-                if ((k->type == GGML_TYPE_TQ2_QJL || k->type == GGML_TYPE_TQ3_QJL) &&
-                    (v->type == GGML_TYPE_TQ2_QJL || v->type == GGML_TYPE_TQ3_QJL) &&
-                    state->kernels.fattn_ggml_tq_qjl_d128_f32 >= 0) {
+                const int kid = (DK == 256u)
+                    ? state->kernels.fattn_ggml_kv_d256_f32
+                    : state->kernels.fattn_ggml_tq_qjl_d128_f32;
+                if (kid >= 0) {
                     ggml_kiln::ka_fattn_ggml_tq_qjl_d128_t tk = {};
-                    tk.q_va        = vaq;
-                    tk.k_va        = vak;
-                    tk.v_va        = vav;
-                    tk.mask_va     = vam;
-                    tk.sinks_va    = vasi;
-                    tk.dst_va      = vad;
-                    tk.N_KV        = N_KV;
-                    tk.H_Q         = H_Q;
-                    tk.gqa         = H_Q / H_KV;
-                    tk.scale_log2e = scale * 1.4426950408889634f;
-                    tk.q_nb2       = static_cast<uint32_t>(q->nb[2]);
-                    tk.q_nb3       = (q->ne[3] == 1) ? 0u : static_cast<uint32_t>(q->nb[3]);
-                    tk.k_nb1       = static_cast<uint32_t>(k->nb[1]);
-                    tk.k_nb2       = static_cast<uint32_t>(k->nb[2]);
-                    tk.k_nb3       = (k->ne[3] == 1) ? 0u : static_cast<uint32_t>(k->nb[3]);
-                    tk.v_nb1       = static_cast<uint32_t>(v->nb[1]);
-                    tk.v_nb2       = static_cast<uint32_t>(v->nb[2]);
-                    tk.v_nb3       = (v->ne[3] == 1) ? 0u : static_cast<uint32_t>(v->nb[3]);
-                    tk.m_nb2       = mask ? static_cast<uint32_t>(mask->nb[2]) : 0u;
-                    tk.m_nb3       = mask ? static_cast<uint32_t>(mask->nb[3]) : 0u;
-                    tk.m_ne2       = mask ? static_cast<uint32_t>(mask->ne[2]) : 1u;
-                    tk.m_ne3       = mask ? static_cast<uint32_t>(mask->ne[3]) : 1u;
-                    tk.dst_nb1     = static_cast<uint32_t>(op->nb[1]);
-                    tk.dst_nb3     = (op->ne[3] == 1) ? 0u : static_cast<uint32_t>(op->nb[3]);
-                    tk.sinks_nb0   = sinks ? static_cast<uint32_t>(sinks->nb[0]) : 0u;
-                    tk.sinks_nb1   = sinks ? static_cast<uint32_t>(sinks->nb[1]) : 0u;
-                    tk.sinks_ne1   = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
-                    tk.k_bits      = (k->type == GGML_TYPE_TQ3_QJL) ? 3u : 2u;
-                    tk.v_bits      = (v->type == GGML_TYPE_TQ3_QJL) ? 3u : 2u;
+                    tk.q_va         = vaq;
+                    tk.k_va         = vak;
+                    tk.v_va         = vav;
+                    tk.mask_va      = vam;
+                    tk.sinks_va     = vasi;
+                    tk.dst_va       = vad;
+                    tk.N_KV         = N_KV;
+                    tk.H_Q          = H_Q;
+                    tk.gqa          = H_Q / H_KV;
+                    tk.scale_log2e  = scale * 1.4426950408889634f;
+                    tk.q_nb2        = static_cast<uint32_t>(q->nb[2]);
+                    tk.q_nb3        = (q->ne[3] == 1) ? 0u : static_cast<uint32_t>(q->nb[3]);
+                    tk.k_nb1        = static_cast<uint32_t>(k->nb[1]);
+                    tk.k_nb2        = static_cast<uint32_t>(k->nb[2]);
+                    tk.k_nb3        = (k->ne[3] == 1) ? 0u : static_cast<uint32_t>(k->nb[3]);
+                    tk.v_nb1        = static_cast<uint32_t>(v->nb[1]);
+                    tk.v_nb2        = static_cast<uint32_t>(v->nb[2]);
+                    tk.v_nb3        = (v->ne[3] == 1) ? 0u : static_cast<uint32_t>(v->nb[3]);
+                    tk.m_nb2        = mask ? static_cast<uint32_t>(mask->nb[2]) : 0u;
+                    tk.m_nb3        = mask ? static_cast<uint32_t>(mask->nb[3]) : 0u;
+                    tk.m_ne2        = mask ? static_cast<uint32_t>(mask->ne[2]) : 1u;
+                    tk.m_ne3        = mask ? static_cast<uint32_t>(mask->ne[3]) : 1u;
+                    tk.dst_nb1      = static_cast<uint32_t>(op->nb[1]);
+                    tk.dst_nb3      = (op->ne[3] == 1) ? 0u : static_cast<uint32_t>(op->nb[3]);
+                    tk.sinks_nb0    = sinks ? static_cast<uint32_t>(sinks->nb[0]) : 0u;
+                    tk.sinks_nb1    = sinks ? static_cast<uint32_t>(sinks->nb[1]) : 0u;
+                    tk.sinks_ne1    = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
+                    tk.emap_nb1     = exact_map ? static_cast<uint32_t>(exact_map->nb[1]) : 0u;
+                    tk.k_mode       = kvc_mode_of(k->type);
+                    tk.v_mode       = kvc_mode_of(v->type);
                     fill_tq_qjl_canonical_masks(tk.rot_m, tk.jl_m);
-                    kiln_gpu_buffer * tbufs[6] = { boq, bok, bov, bod, bom, bosi };
+                    tk.k_exact_va   = vakx;
+                    tk.v_exact_va   = vavx;
+                    tk.exact_map_va = vaem;
+                    tk.k_ex_nb1     = k_exact ? static_cast<uint32_t>(k_exact->nb[1]) : 0u;
+                    tk.k_ex_nb2     = k_exact ? static_cast<uint32_t>(k_exact->nb[2]) : 0u;
+                    tk.k_ex_nb3     = (k_exact && k_exact->ne[3] > 1) ? static_cast<uint32_t>(k_exact->nb[3]) : 0u;
+                    tk.v_ex_nb1     = v_exact ? static_cast<uint32_t>(v_exact->nb[1]) : 0u;
+                    tk.v_ex_nb2     = v_exact ? static_cast<uint32_t>(v_exact->nb[2]) : 0u;
+                    tk.v_ex_nb3     = (v_exact && v_exact->ne[3] > 1) ? static_cast<uint32_t>(v_exact->nb[3]) : 0u;
+                    tk.emap_ne1     = exact_map ? static_cast<uint32_t>(exact_map->ne[1]) : 1u;
+                    kiln_gpu_buffer * tbufs[9] = { boq, bok, bov, bod, nullptr, nullptr, nullptr, nullptr, nullptr };
                     uint32_t ntbufs = 4u;
                     if (bom)  tbufs[ntbufs++] = bom;
                     if (bosi) tbufs[ntbufs++] = bosi;
-                    int rc = launch_async_locked(state, state->kernels.fattn_ggml_tq_qjl_d128_f32,
-                                                 256u, H_Q, B, &tk, tbufs, ntbufs, 4);
+                    if (bokx) tbufs[ntbufs++] = bokx;
+                    if (bovx) tbufs[ntbufs++] = bovx;
+                    if (boem) tbufs[ntbufs++] = boem;
+                    int rc = launch_async_locked(state, kid, 256u, H_Q, B, &tk, tbufs, ntbufs, 4);
                     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
                 }
             }
 
-            // General compressed KV path (prefill N_Q > 1, DK != 128, mixed K/V, softcap/bias):
-            // dequantize compressed K and/or V to contiguous F16 scratch on GPU, then run standard FA.
+            // General compressed KV path (prefill N_Q > 1, DK != 128/256, softcap/bias):
+            // dequantize compressed K and/or V to contiguous F16 scratch on GPU (respecting exact_map), then run standard FA.
             uint32_t k_nb1_eff = static_cast<uint32_t>(k->nb[1]);
             uint32_t k_nb2_eff = static_cast<uint32_t>(k->nb[2]);
             uint32_t k_nb3_eff = (k->ne[3] == 1) ? 0u : static_cast<uint32_t>(k->nb[3]);
@@ -9167,7 +9362,9 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                     const uint32_t kn1 = DK * 2u;
                     const uint32_t kn2 = DK * k_rows * 2u;
                     const uint64_t kn3 = static_cast<uint64_t>(kn2) * H_KV;
-                    kiln_gpu_buffer * dbufs[2] = { bok, dq_bo };
+                    kiln_gpu_buffer * dbufs[4] = { bok, dq_bo, nullptr, nullptr };
+                    uint32_t ndbufs = 2u;
+                    if (bokx && boem) { dbufs[ndbufs++] = bokx; dbufs[ndbufs++] = boem; }
                     const uint32_t row_chunk = state->is_gfx12 ? 65535u : k_rows;
                     for (uint32_t ib = 0u; ib < k_b3; ++ib) {
                         for (uint32_t r0 = 0u; r0 < k_rows; r0 += row_chunk) {
@@ -9179,13 +9376,19 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                             dka.src_nb2   = static_cast<uint32_t>(k->nb[2]);
                             dka.dst_nb1   = kn1;
                             dka.dst_nb2   = kn2;
-                            dka.mode      = (k->type == GGML_TYPE_OSCAR2) ? 0u : (k->type == GGML_TYPE_TQ2_QJL ? 1u : 2u);
+                            dka.mode      = kvc_mode_of(k->type);
                             dka.blk_bytes = static_cast<uint32_t>(ggml_type_size(k->type));
                             dka.is_key    = 1u;
                             std::memcpy(dka.rot_m, rot_m, sizeof(rot_m));
                             std::memcpy(dka.jl_m,  jl_m,  sizeof(jl_m));
+                            if (k_exact && exact_map) {
+                                dka.exact_va     = vakx + static_cast<uint64_t>(ib % k_exact->ne[3]) * k_exact->nb[3];
+                                dka.exact_map_va = vaem + static_cast<uint64_t>(ib % exact_map->ne[1]) * exact_map->nb[1] + static_cast<uint64_t>(r0) * sizeof(int32_t);
+                                dka.exact_nb1    = static_cast<uint32_t>(k_exact->nb[1]);
+                                dka.exact_nb2    = static_cast<uint32_t>(k_exact->nb[2]);
+                            }
                             if (launch_async_locked(state, state->kernels.dequant_kv_compress_f16,
-                                                    32u, DK / 128u, rc_n, &dka, dbufs, 2u, dq_bar, H_KV) != 0) {
+                                                    32u, DK / 128u, rc_n, &dka, dbufs, ndbufs, dq_bar, H_KV) != 0) {
                                 return GGML_STATUS_FAILED;
                             }
                             dq_bar = 0;
@@ -9204,7 +9407,9 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                     const uint32_t vn2 = DV * v_rows * 2u;
                     const uint64_t vn3 = static_cast<uint64_t>(vn2) * H_V;
                     const uint64_t v_dq_va = dq_va + k_f16_al;
-                    kiln_gpu_buffer * dbufs[2] = { bov, dq_bo };
+                    kiln_gpu_buffer * dbufs[4] = { bov, dq_bo, nullptr, nullptr };
+                    uint32_t ndbufs = 2u;
+                    if (bovx && boem) { dbufs[ndbufs++] = bovx; dbufs[ndbufs++] = boem; }
                     const uint32_t row_chunk = state->is_gfx12 ? 65535u : v_rows;
                     for (uint32_t ib = 0u; ib < v_b3; ++ib) {
                         for (uint32_t r0 = 0u; r0 < v_rows; r0 += row_chunk) {
@@ -9216,13 +9421,19 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                             dka.src_nb2   = static_cast<uint32_t>(v->nb[2]);
                             dka.dst_nb1   = vn1;
                             dka.dst_nb2   = vn2;
-                            dka.mode      = (v->type == GGML_TYPE_OSCAR2) ? 0u : (v->type == GGML_TYPE_TQ2_QJL ? 1u : 2u);
+                            dka.mode      = kvc_mode_of(v->type);
                             dka.blk_bytes = static_cast<uint32_t>(ggml_type_size(v->type));
                             dka.is_key    = 0u;
                             std::memcpy(dka.rot_m, rot_m, sizeof(rot_m));
                             std::memcpy(dka.jl_m,  jl_m,  sizeof(jl_m));
+                            if (v_exact && exact_map) {
+                                dka.exact_va     = vavx + static_cast<uint64_t>(ib % v_exact->ne[3]) * v_exact->nb[3];
+                                dka.exact_map_va = vaem + static_cast<uint64_t>(ib % exact_map->ne[1]) * exact_map->nb[1] + static_cast<uint64_t>(r0) * sizeof(int32_t);
+                                dka.exact_nb1    = static_cast<uint32_t>(v_exact->nb[1]);
+                                dka.exact_nb2    = static_cast<uint32_t>(v_exact->nb[2]);
+                            }
                             if (launch_async_locked(state, state->kernels.dequant_kv_compress_f16,
-                                                    32u, DV / 128u, rc_n, &dka, dbufs, 2u, dq_bar, H_V) != 0) {
+                                                    32u, DV / 128u, rc_n, &dka, dbufs, ndbufs, dq_bar, H_V) != 0) {
                                 return GGML_STATUS_FAILED;
                             }
                             dq_bar = 0;

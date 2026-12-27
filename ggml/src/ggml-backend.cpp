@@ -1703,7 +1703,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // backend cannot address (a crash on the CPU, a silent no-op on a device) and one extra split per occurrence.
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
-        if (node->op != GGML_OP_SET_ROWS || node->src[2] == NULL) {
+        if ((node->op != GGML_OP_SET_ROWS && node->op != GGML_OP_KV_2KB_ENCODE) || node->src[2] == NULL) {
             continue;
         }
         struct ggml_tensor * dst = node->src[2];

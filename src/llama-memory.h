@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <string>
 #include <vector>
 
 struct llama_ubatch;
@@ -14,6 +15,17 @@ class llama_batch_allocr;
 
 class llama_io_write_i;
 class llama_io_read_i;
+
+struct llama_kv_compress_params {
+    int32_t     kv_sink    = -1;
+    int32_t     kv_recent  = -1;
+    std::string oscar_rot_path;
+    std::string duo_attn_mask_path;
+    int32_t     duo_sink   = 4;
+    int32_t     duo_window = 128;
+    std::string kv_2kb_adapter_path;
+    uint32_t    n_ubatch   = 512;
+};
 
 struct llama_memory_params {
     // kv cache
@@ -29,6 +41,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // extreme KV-cache compression configuration
+    llama_kv_compress_params kv_compress = {};
 };
 
 // the tensor contexts and backend buffers of a memory instance

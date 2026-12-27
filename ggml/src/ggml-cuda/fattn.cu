@@ -966,6 +966,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_TILE             = 200,
     BEST_FATTN_KERNEL_RDNA35_D256_WMMA = 350,
     BEST_FATTN_KERNEL_MMA_F16          = 400,
+    BEST_FATTN_KERNEL_KV_COMPRESS      = 450,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -1000,6 +1001,73 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = (dst->src[5] && dst->src[5]->type == GGML_TYPE_I32) ? dst->src[5] : nullptr;
+
+    const auto is_kvc = [](ggml_type t) {
+        return t == GGML_TYPE_OSCAR2 || t == GGML_TYPE_TQ2_QJL || t == GGML_TYPE_TQ3_QJL;
+    };
+    if (is_kvc(K->type) || is_kvc(V->type)) {
+        if ((is_kvc(K->type) && (K->ne[0] % 128) != 0) ||
+            (is_kvc(V->type) && (V->ne[0] % 128) != 0)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if ((K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_F32 && !is_kvc(K->type)) ||
+            (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_F32 && !is_kvc(V->type))) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (K->ne[0] != V->ne[0] || !(K->ne[0] == 128 || K->ne[0] == 256 || K->ne[0] == 512)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (sinks != nullptr) {
+            if (sinks->type != GGML_TYPE_F32 || sinks->nb[0] != sizeof(float) ||
+                sinks->ne[0] != Q->ne[2] ||
+                (sinks->ne[1] != 1 && sinks->ne[1] != Q->ne[1]) ||
+                sinks->ne[2] != 1 || sinks->ne[3] != 1) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+        }
+        if (mask != nullptr && mask->type != GGML_TYPE_F16) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        float max_bias = 0.0f;
+        float logit_softcap = 0.0f;
+        memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+        memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+        const bool can_native_dec =
+            is_kvc(K->type) && (is_kvc(V->type) || V->type == GGML_TYPE_F16) &&
+            Q->ne[1] == 1 && (K->ne[0] == 128 || K->ne[0] == 256) &&
+            !kv_rows && !ggml_flash_attn_ext_has_bias(dst) &&
+            max_bias == 0.0f && logit_softcap == 0.0f;
+        if (can_native_dec) {
+            return BEST_FATTN_KERNEL_KV_COMPRESS;
+        }
+        // Prefill / general path dequantizes compressed K/V to contiguous F16 and delegates to standard FA:
+        // verify the F16 fallback passes all shared eligibility checks (sinks, bias, softcap, mask, kv_rows).
+        ggml_tensor k_tmp   = *K;
+        ggml_tensor v_tmp   = *V;
+        ggml_tensor dst_tmp = *dst;
+        dst_tmp.src[8] = dst_tmp.src[9] = dst_tmp.src[10] = nullptr;
+        if (is_kvc(K->type)) {
+            k_tmp.type     = GGML_TYPE_F16;
+            k_tmp.nb[0]    = sizeof(half);
+            k_tmp.nb[1]    = k_tmp.nb[0] * (size_t) k_tmp.ne[0];
+            k_tmp.nb[2]    = k_tmp.nb[1] * (size_t) k_tmp.ne[1];
+            k_tmp.nb[3]    = k_tmp.nb[2] * (size_t) k_tmp.ne[2];
+            k_tmp.view_src = nullptr;
+            dst_tmp.src[1] = &k_tmp;
+        }
+        if (is_kvc(V->type)) {
+            v_tmp.type     = GGML_TYPE_F16;
+            v_tmp.nb[0]    = sizeof(half);
+            v_tmp.nb[1]    = v_tmp.nb[0] * (size_t) v_tmp.ne[0];
+            v_tmp.nb[2]    = v_tmp.nb[1] * (size_t) v_tmp.ne[1];
+            v_tmp.nb[3]    = v_tmp.nb[2] * (size_t) v_tmp.ne[2];
+            v_tmp.view_src = nullptr;
+            dst_tmp.src[2] = &v_tmp;
+        }
+        return ggml_cuda_get_best_fattn_kernel(device, &dst_tmp) != BEST_FATTN_KERNEL_NONE
+            ? BEST_FATTN_KERNEL_KV_COMPRESS
+            : BEST_FATTN_KERNEL_NONE;
+    }
 
     if (sinks != nullptr) {
         if (sinks->type != GGML_TYPE_F32 || sinks->nb[0] != sizeof(float) ||
@@ -1349,6 +1417,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         } break;
         case BEST_FATTN_KERNEL_RDNA35_D256_WMMA:
             break;
+        case BEST_FATTN_KERNEL_KV_COMPRESS:
+            break;
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -1522,6 +1592,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_KV_COMPRESS:
+            ggml_cuda_flash_attn_ext_kv_compress(ctx, dst);
             break;
     }
 }

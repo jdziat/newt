@@ -504,6 +504,16 @@ extern "C" {
         // cross-loop KV cache compression mode for looped architectures (enum llama_loop_kv_mode:
         // 0 = NONE (default), 1 = RESIDUAL_2BIT, 2 = LOOP_VQ).
         int32_t loop_kv_mode;
+
+        // Extreme KV-cache compression options (OSCAR / TurboQuant / DuoAttention / 2KB Token)
+        // Path pointers are borrowed during llama_init_from_model() and copied into the context.
+        int32_t      kv_sink;             // exact FP16 sink tokens (-1 = auto 4 for compressed KV/2KB, 0 = disabled)
+        int32_t      kv_recent;           // exact FP16 recent tokens (-1 = auto 64 for compressed KV/2KB, 0 = disabled)
+        const char * oscar_rot_path;      // path to calibrated .oscar per-layer orthogonal rotations
+        const char * duo_attn_mask_path;  // path to DuoAttention .json per-head retrieval scores
+        int32_t      duo_sink;            // DuoAttention streaming head sink tokens (default: 4)
+        int32_t      duo_window;          // DuoAttention streaming head local window (default: 128)
+        const char * kv_2kb_adapter_path; // path to 2KB Token .2kb cross-layer shared cache adapter
     };
 
     struct llama_model_tensor_override {

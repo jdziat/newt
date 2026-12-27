@@ -673,6 +673,16 @@ llama_context::llama_context(
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
+            /*.kv_compress =*/ {
+                /*.kv_sink             =*/ params.kv_sink,
+                /*.kv_recent           =*/ params.kv_recent,
+                /*.oscar_rot_path      =*/ params.oscar_rot_path      ? params.oscar_rot_path      : "",
+                /*.duo_attn_mask_path  =*/ params.duo_attn_mask_path  ? params.duo_attn_mask_path  : "",
+                /*.duo_sink            =*/ params.duo_sink,
+                /*.duo_window          =*/ params.duo_window,
+                /*.kv_2kb_adapter_path =*/ params.kv_2kb_adapter_path ? params.kv_2kb_adapter_path : "",
+                /*.n_ubatch            =*/ cparams.n_ubatch,
+            },
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -6883,6 +6893,13 @@ llama_context_params llama_context_default_params() {
         /*.n_spec_rollback             =*/ 0,
         /*.tp_split_ubatch             =*/ false,
         /*.loop_kv_mode                =*/ LLAMA_LOOP_KV_MODE_NONE,
+        /*.kv_sink                     =*/ -1,
+        /*.kv_recent                   =*/ -1,
+        /*.oscar_rot_path              =*/ nullptr,
+        /*.duo_attn_mask_path          =*/ nullptr,
+        /*.duo_sink                    =*/ 4,
+        /*.duo_window                  =*/ 128,
+        /*.kv_2kb_adapter_path         =*/ nullptr,
     };
 
     return result;

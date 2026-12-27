@@ -33,6 +33,7 @@ ggml_add_backend_library(ggml-kiln
     kiln-kernels-inkling.hpp
     kiln-kernels-kv-compress.hpp
     kiln-kernels-kv-graph.hpp
+    kiln-kernels-kv-graph-ext.hpp
 )
 
 target_link_libraries(ggml-kiln PRIVATE

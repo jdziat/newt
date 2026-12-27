@@ -471,11 +471,23 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
+    // FP16 exact sink + recent bypass inputs
+    ggml_tensor * self_exact_idxs = nullptr; // I64 [n_batch]
+    ggml_tensor * self_exact_map  = nullptr; // I32 [n_kv, n_stream]
+
+    // DuoAttention streaming head mask (sink + local window)
+    ggml_tensor * self_duo_stream_mask = nullptr; // F16/F32 [n_kv, n_tps, 1, n_stream]
+
+    // 2KB Token running cross-layer latent accumulator (built during graph construction)
+    ggml_tensor * self_2kb_z_acc = nullptr;
+
     llm_attn_mask self_attn_mask;
 
-    // note: assumes v_rot^2 == I
+    // Rotation matrices (Hadamard when self_rot_is_hadamard == true, or calibrated OSCAR orthogonal matrices)
+    bool                       self_rot_is_hadamard = true;
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
+    std::vector<ggml_tensor *> self_v_rot_inv;
 
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed
@@ -627,14 +639,30 @@ public:
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
+    // FP16 exact sink + recent bypass inputs (base & SWA)
+    ggml_tensor * self_exact_idxs     = nullptr;
+    ggml_tensor * self_exact_map      = nullptr;
+    ggml_tensor * self_exact_idxs_swa = nullptr;
+    ggml_tensor * self_exact_map_swa  = nullptr;
+
+    // DuoAttention streaming head mask (base)
+    ggml_tensor * self_duo_stream_mask = nullptr;
+
+    // 2KB Token running cross-layer latent accumulator (base)
+    ggml_tensor * self_2kb_z_acc = nullptr;
+
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 
+    bool                       self_rot_is_hadamard     = true;
+    bool                       self_rot_is_hadamard_swa = true;
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
+    std::vector<ggml_tensor *> self_v_rot_inv;
 
     std::vector<ggml_tensor *> self_k_rot_swa;
     std::vector<ggml_tensor *> self_v_rot_swa;
+    std::vector<ggml_tensor *> self_v_rot_inv_swa;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -1701,8 +1729,11 @@ struct llm_graph_context {
                 int64_t   n_kv_max,
                   float   kq_scale,
                     int   il,
-            ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * k_scale   = nullptr,
+            ggml_tensor * v_scale   = nullptr,
+            ggml_tensor * k_exact   = nullptr,
+            ggml_tensor * v_exact   = nullptr,
+            ggml_tensor * exact_map = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

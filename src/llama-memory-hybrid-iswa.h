@@ -40,7 +40,8 @@ public:
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
-                 uint32_t   n_spec = 0);
+                 uint32_t   n_spec = 0,
+    const llama_kv_compress_params * kv_compress = nullptr);
 
     ~llama_memory_hybrid_iswa() = default;
 

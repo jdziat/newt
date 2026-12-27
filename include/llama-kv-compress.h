@@ -156,6 +156,46 @@ LLAMA_API bool llama_2kb_fattn_decode_cpu(
         int32_t          n_sink,
         int32_t          n_recent);
 
+// -------------------------------------------------------------------------------------------------
+// 3. Binary Sidecar File Formats (.oscar & .2kb) shared by llama-kv-calibrate & llama_kv_cache
+// -------------------------------------------------------------------------------------------------
+
+#define LLAMA_OSCAR_MAGIC   0x5243534Fu // "OSCR"
+#define LLAMA_OSCAR_VERSION 1u
+
+struct llama_oscar_file_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_layers; // number of layer entries following
+    uint32_t d_head;   // rotation dimension per layer (must match head dim)
+};
+
+// Followed by n_layers entries, each:
+//   uint32_t il;                   // model layer index
+//   float    rot_k[d_head*d_head]; // row-major orthogonal pre-rotation applied before OSCAR2 block-wise H_128
+//   float    rot_v[d_head*d_head]; // row-major orthogonal pre-rotation applied before OSCAR2 block-wise H_128
+
+#define LLAMA_2KB_MAGIC   0x54424B32u // "2KBT"
+#define LLAMA_2KB_VERSION 1u
+
+struct llama_2kb_file_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_layers;     // number of attention layer entries following
+    uint32_t n_head_kv;    // KV heads per attention layer
+    uint32_t d_head;       // head dimension
+    uint32_t d_lat;        // shared latent dimension (multiple of 32, e.g. 3584 -> 2,016 B/tok)
+    uint32_t slice_blocks; // contiguous 32-dim blocks per layer sector (<= d_lat / 32)
+};
+
+// Followed by n_layers entries, each:
+//   uint32_t il;                                    // model layer index
+//   uint32_t sector_off;                            // starting block offset in [0, d_lat/32)
+//   float    w_enc_k[d_lat * n_head_kv * d_head];   // ggml [n_head_kv * d_head, d_lat]
+//   float    w_enc_v[d_lat * n_head_kv * d_head];   // ggml [n_head_kv * d_head, d_lat]
+//   float    w_dec_k[n_head_kv * d_head * d_slice]; // ggml [d_slice, d_head, n_head_kv], d_slice = slice_blocks * 32
+//   float    w_dec_v[n_head_kv * d_head * d_slice]; // ggml [d_slice, d_head, n_head_kv], d_slice = slice_blocks * 32
+
 #ifdef __cplusplus
 }
 #endif

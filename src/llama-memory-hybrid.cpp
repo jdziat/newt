@@ -31,7 +31,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-                 uint32_t   n_spec) :
+                 uint32_t   n_spec,
+    const llama_kv_compress_params * kv_compress) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -51,7 +52,10 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        false,
+        kv_compress
     )),
     mem_recr(new llama_memory_recurrent(
         model,

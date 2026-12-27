@@ -2811,6 +2811,14 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_v = params.cache_type_v;
     cparams.loop_kv_mode = params.loop_kv_mode;
 
+    cparams.kv_sink             = params.kv_sink;
+    cparams.kv_recent           = params.kv_recent;
+    cparams.oscar_rot_path      = params.oscar_rot_path.empty()      ? nullptr : params.oscar_rot_path.c_str();
+    cparams.duo_attn_mask_path  = params.duo_attn_mask_path.empty()  ? nullptr : params.duo_attn_mask_path.c_str();
+    cparams.duo_sink            = params.duo_sink;
+    cparams.duo_window          = params.duo_window;
+    cparams.kv_2kb_adapter_path = params.kv_2kb_adapter_path.empty() ? nullptr : params.kv_2kb_adapter_path.c_str();
+
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 

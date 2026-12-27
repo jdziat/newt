@@ -3,6 +3,7 @@
 #include "common-fastdiv.cuh"
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
+#include "fattn-tq-qjl.cuh"
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
@@ -350,6 +351,8 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             nb1, nb2, nb3,
             stream
         );
+    } else if (dst->type == GGML_TYPE_OSCAR2 || dst->type == GGML_TYPE_TQ2_QJL || dst->type == GGML_TYPE_TQ3_QJL) {
+        ggml_cuda_set_rows_kv_compress(ctx, src0, src1, dst);
     } else {
         GGML_ABORT("unsupported type %s", ggml_type_name(dst->type));
     }
