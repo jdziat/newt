@@ -3085,6 +3085,8 @@ inline std::string get_kv_graph_kernels_asm() {
   v_lshrrev_b32_e32 v55, 1, v1
   v_mul_lo_u32      v55, v55, 3
   v_add_nc_u32_e32  v55, 4, v55
+  v_and_b32_e32     v71, 3, v55
+  v_and_b32_e32     v55, 0xfffffffc, v55
   v_and_b32_e32     v56, 1, v1
   v_mul_lo_u32      v56, v56, 12
   v_and_b32_e32     v57, 1, v1
@@ -3194,12 +3196,10 @@ inline std::string get_kv_graph_kernels_asm() {
   global_load_u8 v33, v60, s[60:61]
   s_branch      .Lgtq_u2_vload
 .Lgtq_u2_k3:
-  global_load_u8 v32, v55, s[60:61]
-  global_load_u8 v34, v55, s[60:61] offset:1
-  global_load_u8 v35, v55, s[60:61] offset:2
-  global_load_u8 v33, v61, s[60:61]
-  global_load_u8 v36, v61, s[60:61] offset:1
-  global_load_u8 v37, v61, s[60:61] offset:2
+  global_load_b32 v32, v55, s[60:61]
+  global_load_b32 v34, v55, s[60:61] offset:4
+  global_load_b32 v33, v61, s[60:61]
+  global_load_b32 v36, v61, s[60:61] offset:4
 
 .Lgtq_u2_vload:
   s_cmp_eq_u32  s43, 2
@@ -3208,12 +3208,10 @@ inline std::string get_kv_graph_kernels_asm() {
   global_load_u8 v45, v63, s[62:63]
   s_branch      .Lgtq_u2_kdot
 .Lgtq_u2_v3:
-  global_load_u8 v44, v55, s[62:63]
-  global_load_u8 v46, v55, s[62:63] offset:1
-  global_load_u8 v47, v55, s[62:63] offset:2
-  global_load_u8 v45, v64, s[62:63]
-  global_load_u8 v48, v64, s[62:63] offset:1
-  global_load_u8 v49, v64, s[62:63] offset:2
+  global_load_b32 v44, v55, s[62:63]
+  global_load_b32 v46, v55, s[62:63] offset:4
+  global_load_b32 v45, v64, s[62:63]
+  global_load_b32 v48, v64, s[62:63] offset:4
 
 .Lgtq_u2_kdot:
   s_waitcnt     vmcnt(0) lgkmcnt(0)
@@ -3317,15 +3315,9 @@ inline std::string get_kv_graph_kernels_asm() {
   s_branch          .Lgtq_u2_red
 
 .Lgtq_u2_kd3:
-  v_lshlrev_b32_e32 v34, 8, v34
-  v_lshlrev_b32_e32 v35, 16, v35
-  v_or_b32_e32      v32, v32, v34
-  v_or_b32_e32      v32, v32, v35
+  v_alignbyte_b32   v32, v34, v32, v71
   v_lshrrev_b32_e32 v32, v56, v32
-  v_lshlrev_b32_e32 v36, 8, v36
-  v_lshlrev_b32_e32 v37, 16, v37
-  v_or_b32_e32      v33, v33, v36
-  v_or_b32_e32      v33, v33, v37
+  v_alignbyte_b32   v33, v36, v33, v71
   v_lshrrev_b32_e32 v33, v56, v33
 
   v_and_b32_e32     v4, 7, v32
@@ -3721,15 +3713,9 @@ inline std::string get_kv_graph_kernels_asm() {
   s_branch          .Lgtq_u2_skip
 
 .Lgtq_u2_va3:
-  v_lshlrev_b32_e32 v46, 8, v46
-  v_lshlrev_b32_e32 v47, 16, v47
-  v_or_b32_e32      v44, v44, v46
-  v_or_b32_e32      v44, v44, v47
+  v_alignbyte_b32   v44, v46, v44, v71
   v_lshrrev_b32_e32 v44, v56, v44
-  v_lshlrev_b32_e32 v48, 8, v48
-  v_lshlrev_b32_e32 v49, 16, v49
-  v_or_b32_e32      v45, v45, v48
-  v_or_b32_e32      v45, v45, v49
+  v_alignbyte_b32   v45, v48, v45, v71
   v_lshrrev_b32_e32 v45, v56, v45
 
   v_and_b32_e32     v4, 7, v44
@@ -3935,9 +3921,8 @@ inline std::string get_kv_graph_kernels_asm() {
   global_load_u8 v32, v54, s[60:61]
   s_branch      .Lgtq_t1_vl
 .Lgtq_t1_k3:
-  global_load_u8 v32, v55, s[60:61]
-  global_load_u8 v34, v55, s[60:61] offset:1
-  global_load_u8 v35, v55, s[60:61] offset:2
+  global_load_b32 v32, v55, s[60:61]
+  global_load_b32 v34, v55, s[60:61] offset:4
 
 .Lgtq_t1_vl:
   s_cmp_eq_u32  s43, 3
@@ -3952,9 +3937,8 @@ inline std::string get_kv_graph_kernels_asm() {
   global_load_u8 v44, v54, s[62:63]
   s_branch      .Lgtq_t1_kd
 .Lgtq_t1_v3:
-  global_load_u8 v44, v55, s[62:63]
-  global_load_u8 v46, v55, s[62:63] offset:1
-  global_load_u8 v47, v55, s[62:63] offset:2
+  global_load_b32 v44, v55, s[62:63]
+  global_load_b32 v46, v55, s[62:63] offset:4
   s_branch      .Lgtq_t1_kd
 .Lgtq_t1_vf16_ld:
   v_lshlrev_b32_e32 v2, 3, v1
@@ -4012,10 +3996,7 @@ inline std::string get_kv_graph_kernels_asm() {
   s_branch          .Lgtq_t1_red
 
 .Lgtq_t1_kd3:
-  v_lshlrev_b32_e32 v34, 8, v34
-  v_lshlrev_b32_e32 v35, 16, v35
-  v_or_b32_e32      v32, v32, v34
-  v_or_b32_e32      v32, v32, v35
+  v_alignbyte_b32   v32, v34, v32, v71
   v_lshrrev_b32_e32 v32, v56, v32
   v_and_b32_e32     v4, 7, v32
   v_lshlrev_b32_e32 v4, 2, v4
@@ -4260,10 +4241,7 @@ inline std::string get_kv_graph_kernels_asm() {
   s_branch          .Lgtq_t1_next
 
 .Lgtq_t1_va3:
-  v_lshlrev_b32_e32 v46, 8, v46
-  v_lshlrev_b32_e32 v47, 16, v47
-  v_or_b32_e32      v44, v44, v46
-  v_or_b32_e32      v44, v44, v47
+  v_alignbyte_b32   v44, v46, v44, v71
   v_lshrrev_b32_e32 v44, v56, v44
   v_and_b32_e32     v4, 7, v44
   v_lshlrev_b32_e32 v4, 2, v4
