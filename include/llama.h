@@ -506,6 +506,7 @@ extern "C" {
         int32_t loop_kv_mode;
 
         // Extreme KV-cache compression options (OSCAR / TurboQuant / DuoAttention / 2KB Token)
+        // Path pointers are borrowed during llama_init_from_model() and copied into the context.
         int32_t      kv_sink;             // exact FP16 sink tokens (-1 = auto 4 for compressed KV/2KB, 0 = disabled)
         int32_t      kv_recent;           // exact FP16 recent tokens (-1 = auto 64 for compressed KV/2KB, 0 = disabled)
         const char * oscar_rot_path;      // path to calibrated .oscar per-layer orthogonal rotations

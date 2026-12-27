@@ -727,8 +727,10 @@ void llama_kv_cache::init_duo_attn(const std::string & path, int32_t sink, int32
         if (pos != std::string::npos) {
             const size_t colon = json_str.find(':', pos);
             if (colon != std::string::npos) {
-                const float r = std::strtof(json_str.c_str() + colon + 1, nullptr);
-                if (r >= 0.0f && r <= 1.0f) {
+                const char * start = json_str.c_str() + colon + 1;
+                char * endptr = nullptr;
+                const float r = std::strtof(start, &endptr);
+                if (endptr != start && std::isfinite(r) && r >= 0.0f && r <= 1.0f) {
                     cfg.retrieval_ratio = r;
                 }
             }

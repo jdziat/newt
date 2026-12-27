@@ -1340,7 +1340,92 @@ static int test_ggml_graph_e2e_parity() {
         CHECK(run_2kb_graph_on_backend(cpu_be, d_head, d_lat, slice_off, slice_blk, n_hq, n_hkv, n_kv, n_q, true,
                                        h_z, h_q, h_wk, h_wv, h_k_ex, h_v_ex, h_emap, h_mask, out_cpu) == 0,
               "CPU 2KB graph");
-        for (float v : out_cpu) CHECK(std::isfinite(v), "CPU 2KB finite");
+
+        // Independent scalar FP32 reference using llama_2kb_encode_cpu + llama_2kb_decode_cpu + exact FP16 bypass
+        const int32_t n_lat_blocks = d_lat / 32;
+        const size_t  tok_bytes    = llama_2kb_token_bytes(d_lat);
+        std::vector<uint8_t> codes_ref((size_t) n_kv * tok_bytes);
+        std::vector<float>   z_dec((size_t) n_kv * d_lat);
+        for (int32_t t = 0; t < n_kv; ++t) {
+            CHECK(llama_2kb_encode_cpu(h_z.data() + (size_t) t * d_lat, d_lat,
+                                       codes_ref.data() + (size_t) t * tok_bytes, tok_bytes), "2KB ref encode");
+            CHECK(llama_2kb_decode_cpu(codes_ref.data() + (size_t) t * tok_bytes, d_lat,
+                                       z_dec.data() + (size_t) t * d_lat), "2KB ref decode");
+        }
+        const int32_t gqa = n_hq / n_hkv;
+        const float scale = 1.0f / std::sqrt((float) d_head);
+        std::vector<float> ref_2kb((size_t) d_head * n_hq * n_q, 0.0f);
+        std::vector<float> logits((size_t) n_kv), z_sl((size_t) d_slice), kv_vec((size_t) d_head);
+        for (int32_t iq = 0; iq < n_q; ++iq) {
+            for (int32_t hq = 0; hq < n_hq; ++hq) {
+                const int32_t hk = hq / gqa;
+                const float * qp = h_q.data() + ((size_t) hq * n_q + iq) * d_head;
+                const float * wkp = h_wk.data() + (size_t) hk * d_head * d_slice;
+                const float * wvp = h_wv.data() + (size_t) hk * d_head * d_slice;
+                float m = -INFINITY;
+                for (int32_t t = 0; t < n_kv; ++t) {
+                    const float mv = ggml_fp16_to_fp32(h_mask[(size_t) iq * n_kv + t]);
+                    if (!std::isfinite(mv)) {
+                        logits[(size_t) t] = -INFINITY;
+                        continue;
+                    }
+                    double dot = 0.0;
+                    const int32_t sl = h_emap[(size_t) t];
+                    if (sl >= 0) {
+                        const float * kx = h_k_ex.data() + ((size_t) hk * exact_cap + sl) * d_head;
+                        for (int32_t j = 0; j < d_head; ++j) {
+                            dot += (double) qp[j] * (double) ggml_fp16_to_fp32(ggml_fp32_to_fp16(kx[j]));
+                        }
+                    } else {
+                        for (int32_t b = 0; b < slice_blk; ++b) {
+                            const int32_t lb = (slice_off + b) % n_lat_blocks;
+                            std::memcpy(z_sl.data() + (size_t) b * 32, z_dec.data() + (size_t) t * d_lat + (size_t) lb * 32, 32 * sizeof(float));
+                        }
+                        for (int32_t j = 0; j < d_head; ++j) {
+                            double kj = 0.0;
+                            for (int32_t s = 0; s < d_slice; ++s) kj += (double) wkp[(size_t) j * d_slice + s] * (double) z_sl[(size_t) s];
+                            dot += (double) qp[j] * kj;
+                        }
+                    }
+                    logits[(size_t) t] = (float) dot * scale + mv;
+                    m = std::max(m, logits[(size_t) t]);
+                }
+                double sum = 0.0;
+                for (int32_t t = 0; t < n_kv; ++t) {
+                    logits[(size_t) t] = std::isfinite(logits[(size_t) t]) ? std::exp(logits[(size_t) t] - m) : 0.0f;
+                    sum += logits[(size_t) t];
+                }
+                float * op = ref_2kb.data() + ((size_t) iq * n_hq + hq) * d_head;
+                const float inv = sum > 0.0 ? (float) (1.0 / sum) : 0.0f;
+                for (int32_t t = 0; t < n_kv; ++t) {
+                    const float p = logits[(size_t) t] * inv;
+                    if (p == 0.0f) continue;
+                    const int32_t sl = h_emap[(size_t) t];
+                    if (sl >= 0) {
+                        const float * vx = h_v_ex.data() + ((size_t) hk * exact_cap + sl) * d_head;
+                        for (int32_t j = 0; j < d_head; ++j) {
+                            op[j] += p * ggml_fp16_to_fp32(ggml_fp32_to_fp16(vx[j]));
+                        }
+                    } else {
+                        for (int32_t b = 0; b < slice_blk; ++b) {
+                            const int32_t lb = (slice_off + b) % n_lat_blocks;
+                            std::memcpy(z_sl.data() + (size_t) b * 32, z_dec.data() + (size_t) t * d_lat + (size_t) lb * 32, 32 * sizeof(float));
+                        }
+                        for (int32_t j = 0; j < d_head; ++j) {
+                            double vj = 0.0;
+                            for (int32_t s = 0; s < d_slice; ++s) vj += (double) wvp[(size_t) j * d_slice + s] * (double) z_sl[(size_t) s];
+                            op[j] += p * (float) vj;
+                        }
+                    }
+                }
+            }
+        }
+        float cpu_2kb_ref_err = 0.0f;
+        for (size_t i = 0; i < out_cpu.size(); ++i) {
+            CHECK(std::isfinite(out_cpu[i]), "CPU 2KB finite");
+            cpu_2kb_ref_err = std::max(cpu_2kb_ref_err, std::fabs(out_cpu[i] - ref_2kb[i]));
+        }
+        CHECK(cpu_2kb_ref_err < 1e-3f, "CPU 2KB Token graph vs independent scalar reference");
 
         for (auto & [be_name, gpu_be] : gpu_backends) {
             std::vector<float> out_gpu;
@@ -1353,10 +1438,10 @@ static int test_ggml_graph_e2e_parity() {
                 max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
             }
             CHECK(max_err < 1e-3f, "GPU vs CPU 2KB Token graph parity");
-            std::printf("[PASS] %s 2KB Token graph E2E (N_Q=%d, exact=on): max_err=%.2e\n", be_name, n_q, max_err);
+            std::printf("[PASS] %s 2KB Token graph E2E (N_Q=%d, exact=on): vs_cpu=%.2e vs_ref=%.2e\n", be_name, n_q, max_err, cpu_2kb_ref_err);
         }
         if (gpu_backends.empty()) {
-            std::printf("[PASS] CPU 2KB Token graph E2E (N_Q=%d, exact=on): finite\n", n_q);
+            std::printf("[PASS] CPU 2KB Token graph E2E (N_Q=%d, exact=on): vs_ref=%.2e\n", n_q, cpu_2kb_ref_err);
         }
     }
 
