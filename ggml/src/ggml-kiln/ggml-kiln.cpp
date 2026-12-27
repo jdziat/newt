@@ -892,20 +892,6 @@ static void lower_gfx11_to_gfx12(std::string & asm_src) {
     auto is_gfx11_only_moe_wmma = [](const std::string & name) -> bool {
         return name == "mul_mat_id_wmma_q8_0" ||
                name == "bitcos_mul_mat_id_wmma" ||
-               name == "mul_mat_w32_wmma16_pq4_1" ||
-               name == "mul_mat_wmma_64x32_pq4_1_iu8" ||
-               name == "mul_mat_wmma_128x64_pq4_1_iu8" ||
-               name == "mul_mat_qkv4_wmma_64x32_pq4_1_iu8" ||
-               name == "mul_mat_qkv4_wmma_128x64_pq4_1_iu8" ||
-               name == "mul_mat_wmma_128x128_pq4_1" ||
-               name == "mul_mat_wmma_64x64_pq4_1" ||
-               name == "mul_mat_id_wsum_wmma_pq4_1_t32" ||
-               name == "mul_mat_id_glu_wmma_pq4_1_t32" ||
-               name == "mul_mat_id_wsum_wmma_64x32_pq4_1_iu8" ||
-               name == "mul_mat_id_wsum_wmma_128x64_pq4_1_iu8" ||
-               name == "mul_mat_id_glu_wmma_32x32_pq4_1_iu8" ||
-               name == "mul_mat_id_glu_wmma_64x64_pq4_1_iu8" ||
-               name == "hc_up_pre_wmma_128x64_pq4_1_iu8" ||
                name == "inkling_rel_bias_wmma_f32";
     };
 
@@ -1819,28 +1805,28 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.mul_mat_id_t8_pq4_1_q8         = find_opt_k("mul_mat_id_t8_pq4_1_q8");
     state->kernels.mul_mat_w32_pq4_1_q8_m16       = find_opt_k("mul_mat_w32_pq4_1_q8_m16");
     state->kernels.mul_mat_id_t16_pq4_1_q8        = find_opt_k("mul_mat_id_t16_pq4_1_q8");
-    state->kernels.mul_mat_w32_wmma16_pq4_1       = state->is_gfx12 ? -1 : find_opt_k("mul_mat_w32_wmma16_pq4_1");
-    state->kernels.mul_mat_wmma_64x32_pq4_1_iu8   = state->is_gfx12 ? -1 : find_opt_k("mul_mat_wmma_64x32_pq4_1_iu8");
-    state->kernels.mul_mat_wmma_128x64_pq4_1_iu8  = state->is_gfx12 ? -1 : find_opt_k("mul_mat_wmma_128x64_pq4_1_iu8");
-    state->kernels.mul_mat_qkv4_wmma_64x32_pq4_1_iu8  = state->is_gfx12 ? -1 : find_opt_k("mul_mat_qkv4_wmma_64x32_pq4_1_iu8");
-    state->kernels.mul_mat_qkv4_wmma_128x64_pq4_1_iu8 = state->is_gfx12 ? -1 : find_opt_k("mul_mat_qkv4_wmma_128x64_pq4_1_iu8");
+    state->kernels.mul_mat_w32_wmma16_pq4_1       = find_opt_k("mul_mat_w32_wmma16_pq4_1");
+    state->kernels.mul_mat_wmma_64x32_pq4_1_iu8   = find_opt_k("mul_mat_wmma_64x32_pq4_1_iu8");
+    state->kernels.mul_mat_wmma_128x64_pq4_1_iu8  = find_opt_k("mul_mat_wmma_128x64_pq4_1_iu8");
+    state->kernels.mul_mat_qkv4_wmma_64x32_pq4_1_iu8  = find_opt_k("mul_mat_qkv4_wmma_64x32_pq4_1_iu8");
+    state->kernels.mul_mat_qkv4_wmma_128x64_pq4_1_iu8 = find_opt_k("mul_mat_qkv4_wmma_128x64_pq4_1_iu8");
     state->kernels.mul_mat_wg128_pq4_1_q8_m8      = find_opt_k("mul_mat_wg128_pq4_1_q8_m8");
-    state->kernels.mul_mat_wmma_128x128_pq4_1     = state->is_gfx12 ? -1 : find_opt_k("mul_mat_wmma_128x128_pq4_1");
-    state->kernels.mul_mat_wmma_64x64_pq4_1       = state->is_gfx12 ? -1 : find_opt_k("mul_mat_wmma_64x64_pq4_1");
+    state->kernels.mul_mat_wmma_128x128_pq4_1     = find_opt_k("mul_mat_wmma_128x128_pq4_1");
+    state->kernels.mul_mat_wmma_64x64_pq4_1       = find_opt_k("mul_mat_wmma_64x64_pq4_1");
     state->kernels.mul_mat_vec_n8_pq4_1_f16       = find_opt_k("mul_mat_vec_n8_pq4_1_f16");
-    state->kernels.mul_mat_id_wsum_wmma_pq4_1_t32 = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_wsum_wmma_pq4_1_t32");
-    state->kernels.mul_mat_id_glu_wmma_pq4_1_t32  = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_glu_wmma_pq4_1_t32");
-    state->kernels.mul_mat_id_wsum_wmma_64x32_pq4_1_iu8  = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_wsum_wmma_64x32_pq4_1_iu8");
-    state->kernels.mul_mat_id_wsum_wmma_128x64_pq4_1_iu8 = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_wsum_wmma_128x64_pq4_1_iu8");
-    state->kernels.mul_mat_id_glu_wmma_32x32_pq4_1_iu8   = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_glu_wmma_32x32_pq4_1_iu8");
-    state->kernels.mul_mat_id_glu_wmma_64x64_pq4_1_iu8   = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_glu_wmma_64x64_pq4_1_iu8");
+    state->kernels.mul_mat_id_wsum_wmma_pq4_1_t32 = find_opt_k("mul_mat_id_wsum_wmma_pq4_1_t32");
+    state->kernels.mul_mat_id_glu_wmma_pq4_1_t32  = find_opt_k("mul_mat_id_glu_wmma_pq4_1_t32");
+    state->kernels.mul_mat_id_wsum_wmma_64x32_pq4_1_iu8  = find_opt_k("mul_mat_id_wsum_wmma_64x32_pq4_1_iu8");
+    state->kernels.mul_mat_id_wsum_wmma_128x64_pq4_1_iu8 = find_opt_k("mul_mat_id_wsum_wmma_128x64_pq4_1_iu8");
+    state->kernels.mul_mat_id_glu_wmma_32x32_pq4_1_iu8   = find_opt_k("mul_mat_id_glu_wmma_32x32_pq4_1_iu8");
+    state->kernels.mul_mat_id_glu_wmma_64x64_pq4_1_iu8   = find_opt_k("mul_mat_id_glu_wmma_64x64_pq4_1_iu8");
     state->kernels.moe_plan_t64                          = find_opt_k("moe_plan_t64");
     state->kernels.rms_norm_fused_2048_q8_pq128_f32 = find_opt_k("rms_norm_fused_2048_q8_pq128_f32");
     state->kernels.rms_norm_fused_2304_q8_pq128_f32 = find_opt_k("rms_norm_fused_2304_q8_pq128_f32");
     state->kernels.glu_2d_q8_pq128_f32            = find_opt_k("glu_2d_q8_pq128_f32");
     state->kernels.situ_q8_pq128_f32              = find_opt_k("situ_q8_pq128_f32");
     state->kernels.dsv4_hc_pre_q8_pq128_f32       = find_opt_k("dsv4_hc_pre_q8_pq128_f32");
-    state->kernels.hc_up_pre_wmma_128x64_pq4_1_iu8 = state->is_gfx12 ? -1 : find_opt_k("hc_up_pre_wmma_128x64_pq4_1_iu8");
+    state->kernels.hc_up_pre_wmma_128x64_pq4_1_iu8 = find_opt_k("hc_up_pre_wmma_128x64_pq4_1_iu8");
     state->kernels.lightning_indexer_wmma_gfx11   = state->is_gfx12 ? -1 : find_opt_k("lightning_indexer_wmma_gfx11");
     state->kernels.gdn_wy_prep_f16_d128_gfx11     = state->is_gfx12 ? -1 : find_opt_k("gdn_wy_prep_f16_d128_gfx11");
     state->kernels.gdn_wy_recur_out_f16_d128_gfx11 = state->is_gfx12 ? -1 : find_opt_k("gdn_wy_recur_out_f16_d128_gfx11");
