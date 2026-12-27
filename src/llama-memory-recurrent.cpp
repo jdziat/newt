@@ -272,7 +272,8 @@ void llama_memory_recurrent::set_spec_tree(const int32_t * parents, int32_t n_no
 
 bool llama_memory_recurrent::commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) {
     spec_tree_parents.clear();
-    if (!rs_replay || path_nodes == nullptr || n_path <= 0 || n_path > 16 || seq_id < 0 || (uint32_t) seq_id >= size) {
+    const int32_t max_path = std::min<int32_t>(16, (int32_t) n_rs_seq + 1);
+    if (!rs_replay || path_nodes == nullptr || n_path <= 0 || n_path > max_path || seq_id < 0 || (uint32_t) seq_id >= size) {
         return false;
     }
     const int32_t tail_id = cells[seq_id].tail;
@@ -1221,6 +1222,11 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
 
             if (rs_replay) {
                 io.write(&cell.rs_pend, sizeof(cell.rs_pend));
+                const uint32_t n_tp = (uint32_t) cell.rs_tree_path.size();
+                io.write(&n_tp, sizeof(n_tp));
+                if (n_tp > 0) {
+                    io.write(cell.rs_tree_path.data(), n_tp * sizeof(int32_t));
+                }
             }
         }
     }
@@ -1356,6 +1362,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         llama_ubatch ubatch = balloc.ubatch_reserve(cell_count, 1);
 
         std::vector<uint32_t> rs_pend(cell_count, 0);
+        std::vector<std::vector<int32_t>> rs_tree_path(cell_count);
 
         for (uint32_t i = 0; i < cell_count; ++i) {
             llama_pos pos;
@@ -1371,6 +1378,16 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
             if (rs_replay) {
                 io.read(&rs_pend[i], sizeof(rs_pend[i]));
+                uint32_t n_tp = 0;
+                io.read(&n_tp, sizeof(n_tp));
+                if (n_tp > 16) {
+                    LLAMA_LOG_ERROR("%s: invalid rs_tree_path length (%u)\n", __func__, n_tp);
+                    return false;
+                }
+                if (n_tp > 0) {
+                    rs_tree_path[i].resize(n_tp);
+                    io.read(rs_tree_path[i].data(), n_tp * sizeof(int32_t));
+                }
             }
 
             ubatch.pos[i] = pos;
@@ -1394,6 +1411,8 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         for (uint32_t i = 0; i < cell_count; ++i) {
             cells[head + i].rs_pend = rs_pend[i];
             cells[head + i].rs_max  = 0;
+            cells[head + i].rs_tree_path = std::move(rs_tree_path[i]);
+            cells[head + i].rs_tree_rep.clear();
         }
     } else {
         // whole KV cache restore
@@ -1437,6 +1456,17 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
             if (rs_replay) {
                 io.read(&cell.rs_pend, sizeof(cell.rs_pend));
+                uint32_t n_tp = 0;
+                io.read(&n_tp, sizeof(n_tp));
+                if (n_tp > 16) {
+                    LLAMA_LOG_ERROR("%s: invalid rs_tree_path length (%u)\n", __func__, n_tp);
+                    return false;
+                }
+                cell.rs_tree_path.resize(n_tp);
+                if (n_tp > 0) {
+                    io.read(cell.rs_tree_path.data(), n_tp * sizeof(int32_t));
+                }
+                cell.rs_tree_rep.clear();
             }
         }
 

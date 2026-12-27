@@ -58,7 +58,7 @@ enum tp_site_kind : int {
 };
 static constexpr int TP_MAX_LAYERS = 512;
 // Reductions over more tokens than this are prefill ones: they may use the 8-bit wire (--tp-wire q8) and, in the graph builders,
-// the split-ubatch overlap. Decode and the MTP verify (<= 8 tokens) keep the base wire. The choice comes from the token count
+// the split-ubatch overlap. Decode and speculative verify (<= 16 tokens) keep the base wire. The choice comes from the token count
 // alone, so every rank makes it identically.
 static constexpr int64_t TP_DECODE_MAX_TOKENS = 16;
 

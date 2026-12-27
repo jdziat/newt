@@ -1333,9 +1333,13 @@ void llama_model_qwen4exp::graph_newt::build_mtp(const llama_model & model) {
     ggml_build_forward_expand(gf, wide);
 
     cur = build_hc_mix(R, layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up, nullptr, nullptr, -1);
-    cur = build_lora_mm(model.output, cur);
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    if (!model.output) {
+        res->t_logits = nullptr;
+    } else {
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
     ggml_build_forward_expand(gf, cur);
 }
 
@@ -2303,9 +2307,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    if (!model.output) {
+        res->t_logits = nullptr;
+    } else {
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
 }
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
@@ -2398,9 +2406,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    if (!model.output) {
+        res->t_logits = nullptr;
+    } else {
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
@@ -2535,7 +2547,8 @@ public:
             return false;
         }
         if (only_k_idxs) {
-            return k_idxs->ne[0] == params.ubatch.n_tokens;
+            return k_idxs->ne[0] == params.ubatch.n_tokens &&
+                   n_kv          == idx->get_n_kv();
         }
 
         bool res = true;

@@ -939,17 +939,6 @@ typedef void                (*vk_bridge_host_fn)(ggml_vk_tp_bridge_t, struct ggm
 typedef void                (*vk_bridge_cap_fn)(ggml_vk_tp_bridge_t, uint32_t);
 typedef void                (*vk_register_fn)(ggml_custom_op_t);
 typedef void                (*vk_register_split_fn)(ggml_custom_op_t, ggml_custom_op_t);
-    __attribute__((target("sse4.1"))) static void read_wc_u16(uint16_t * dst, const void * src, size_t n) {
-        const uint16_t * s = (const uint16_t *) src;
-        size_t i = 0;
-        for (; i + 8 <= n; i += 8) {
-            _mm_storeu_si128((__m128i *) (dst + i), _mm_stream_load_si128((__m128i *) (s + i)));
-        }
-        for (; i < n; ++i) {
-            dst[i] = s[i];
-        }
-    }
-
 
 class tp_gpu_bridge {
 public:
@@ -957,9 +946,6 @@ public:
     ggml_vk_tp_bridge_t     handle = nullptr;
     vk_bridge_free_fn       free_fn = nullptr;
     ggml_vk_tp_bridge_host  host{};
-    static void read_wc_u16(uint16_t * dst, const void * src, size_t n) {
-        memcpy(dst, src, n * sizeof(uint16_t));
-    }
 
     std::thread             thr;
     std::atomic<bool>       stop{false};
@@ -987,9 +973,22 @@ public:
             dst[i] = src[i];
         }
     }
+    __attribute__((target("sse4.1"))) static void read_wc_u16(uint16_t * dst, const void * src, size_t n) {
+        const uint16_t * s = (const uint16_t *) src;
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            _mm_storeu_si128((__m128i *) (dst + i), _mm_stream_load_si128((__m128i *) (s + i)));
+        }
+        for (; i < n; ++i) {
+            dst[i] = s[i];
+        }
+    }
 #else
     static void read_wc(float * dst, const float * src, size_t n) {
         memcpy(dst, src, n * sizeof(float));
+    }
+    static void read_wc_u16(uint16_t * dst, const void * src, size_t n) {
+        memcpy(dst, src, n * sizeof(uint16_t));
     }
 #endif
 

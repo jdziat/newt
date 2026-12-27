@@ -3413,10 +3413,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
-    // MoE-Spec (arXiv:2602.16052) + Root-Protected verification-time expert budgeting:
-    // During speculative verification (2 <= n_tokens <= max_m), cap the layer-wide active
-    // expert union to at most `budget` experts (always protecting the exact top-k experts of
-    // the first `n_protected` tokens) so MoE verification avoids coupon-collector bandwidth bloat.
+    // MoE-Spec (arXiv:2602.16052) + Root-Protected expert budgeting:
+    // Opt-in via LLAMA_MOE_SPEC_BUDGET; for small batches (2 <= n_tokens <= max_m), cap the
+    // layer-wide active expert union to at most `budget` experts while protecting the top-k
+    // experts of the first `n_protected` tokens.
     if (selected_experts_in == nullptr && !cparams.training && n_tokens >= 2 && n_expert > n_expert_used) {
         static const int32_t moe_spec_budget = []() {
             const char * v = std::getenv("LLAMA_MOE_SPEC_BUDGET");

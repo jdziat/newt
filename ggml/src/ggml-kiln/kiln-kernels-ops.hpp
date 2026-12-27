@@ -4042,7 +4042,7 @@ inline void append_extra_op_kernels(std::string & s) {
 
   s_load_b128 s[4:7],   s[0:1], 0x0       ; src, dst
   s_load_b128 s[8:11],  s[0:1], 0x10      ; dst_ne0, src_ne0, src_ne1(==dst_ne1), nb00
-  s_load_b128 s[12:15], s[0:1], 0x20      ; nb01, nb0, nb1, elem_sz
+  s_load_b128 s[12:15], s[0:1], 0x20      ; nb01, nb0, nb1, unused (dispatch requires 4-byte F32/I32)
   s_waitcnt lgkmcnt(0)
 
   v_lshl_add_u32 v1, s2, 6, v0            ; r = wg_x * 64 + tid

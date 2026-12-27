@@ -3045,6 +3045,7 @@ inline void append_bitcos_kernels(std::string & s) {
   s_mul_hi_u32 s27, s3,  s20
   s_add_u32    s8,  s8,  s26
   s_addc_u32   s9,  s9,  s27
+  ; Dispatch requires contiguous 4-byte element stride (nb00 == nb10 == nb0 == 4).
   v_lshlrev_b32_e32 v2, 2, v1             ; dst_off = i0 * 4
 
   s_cmp_eq_u32 s12, 0
@@ -3285,7 +3286,8 @@ inline void append_bitcos_kernels(std::string & s) {
   v_lshrrev_b32_e32 v2, 5,  v0            ; wave (0..7)
   v_readfirstlane_b32 s30, v2             ; s_wave (0..7)
 
-  ; Phase 1: Load 32x32 tile coalesced along i1 (lx) - issue ALL 4 loads in flight!
+  ; Phase 1: Load 32x32 tile coalesced along i1 (lx) into LDS[i1_local * 33 + i0_local].
+  ; Dispatch requires dim == 0 with nb00 == 4, src1->nb[1] == 4, and op->nb[0] == 4.
   v_add_nc_u32_e32  v3, s27, v1           ; i1 = base1 + lx
   v_cmp_gt_u32_e32  vcc_lo, s12, v3       ; i1 < ne1_d
   s_mov_b32         s28, vcc_lo           ; i1_valid mask
@@ -3364,7 +3366,7 @@ inline void append_bitcos_kernels(std::string & s) {
   s_waitcnt lgkmcnt(0)
   s_barrier
 
-  ; Phase 2: Store 32x32 tile coalesced along i0 (lx) from LDS[r_idx*33 + lx]
+  ; Phase 2: Store 32x32 tile coalesced along i0 (lx, guarded < ne0_d) from LDS[r_idx * 33 + lx] (r_idx = i1_local, guarded < ne1_d)
   v_add_nc_u32_e32  v3, s26, v1           ; i0 = base0 + lx
   v_cmp_gt_u32_e32  vcc_lo, s10, v3       ; i0 < ne0_d
   s_and_saveexec_b32 s28, vcc_lo

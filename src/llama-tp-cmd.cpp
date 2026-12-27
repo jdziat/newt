@@ -827,6 +827,21 @@ void tp_hub_memory_clear(tp_cmd_layer * L, llama_memory_t mem, bool data) {
     (void) hub_run(L, TP_CMD_MEM_CLEAR, payload, [&]() { mem->clear(data); return 0; });
 }
 
+static bool flush_deferred_locked(tp_cmd_layer * L, int reply_timeout_ms) {
+    if (L->deferred.empty()) {
+        return true;
+    }
+    auto ops = std::move(L->deferred);
+    L->deferred.clear();
+    for (const auto & d : ops) {
+        const int32_t dr = hub_run_locked(L, d.op, d.payload, [&]() { return d.expected_result; }, reply_timeout_ms, nullptr);
+        if (dr == TP_ERR_GROUP || L->dead) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool tp_hub_memory_seq_rm(tp_cmd_layer * L, llama_memory_t mem, int32_t seq, int32_t p0, int32_t p1) {
     std::vector<uint8_t> payload;
     put(payload, seq);
@@ -837,6 +852,9 @@ bool tp_hub_memory_seq_rm(tp_cmd_layer * L, llama_memory_t mem, int32_t seq, int
         const bool defer_req = defer_env && defer_env[0] == '1';
         std::lock_guard<std::mutex> lk(L->mu);
         if (!L->dead && (defer_req || !L->deferred.empty())) {
+            if (L->deferred.size() >= 64 && !flush_deferred_locked(L, L->reply_timeout_ms)) {
+                return false;
+            }
             const int32_t ok = mem->seq_rm(seq, p0, p1) ? 1 : 0;
             L->gather_valid = false;
             L->deferred.push_back({ TP_CMD_MEM_SEQ_RM, ok, std::move(payload) });
@@ -926,6 +944,9 @@ void tp_hub_set_spec_tree(tp_cmd_layer * L, llama_context * ctx, const int32_t *
     if (L->dead) {
         return;
     }
+    if (L->deferred.size() >= 64 && !flush_deferred_locked(L, L->reply_timeout_ms)) {
+        return;
+    }
     ctx->set_spec_tree(n > 0 ? parents : nullptr, n);
     L->gather_valid = false;
     L->deferred.push_back({ TP_CMD_SET_SPEC_TREE, 0, std::move(payload) });
@@ -942,6 +963,9 @@ bool tp_hub_commit_spec_tree(tp_cmd_layer * L, llama_context * ctx, int32_t seq,
     }
     std::lock_guard<std::mutex> lk(L->mu);
     if (L->dead) {
+        return false;
+    }
+    if (L->deferred.size() >= 64 && !flush_deferred_locked(L, L->reply_timeout_ms)) {
         return false;
     }
     const int32_t ok = ctx->commit_spec_tree(seq, n > 0 ? path_nodes : nullptr, n, pos_start) ? 1 : 0;
@@ -1245,11 +1269,9 @@ bool tp_worker_loop(tp_comm & comm, llama_context * ctx, const tp_worker_hooks *
                 }
                 const size_t dec_len = payload.size() - rd.off;
                 const uint8_t * dp = payload.data() + rd.off;
-                const uint8_t nf = dp[dec_len - 1];
-                ctx->set_embeddings_nextn((nf & 1u) != 0, (nf & 2u) != 0);
                 tp_batch_owned owned;
                 std::string    perr;
-                if (!owned.parse(dp, dec_len - 1, &perr)) {
+                if (!owned.parse(dp, dec_len, &perr)) {
                     return fatal("malformed DECODE_BATCH batch: " + perr);
                 }
                 result = llama_decode_local(ctx, owned.b);

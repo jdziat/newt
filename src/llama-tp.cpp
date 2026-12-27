@@ -1699,7 +1699,7 @@ struct tp_comm::impl {
             own = q8_out.data();
         }
 
-        if (rdma.active && kind == mx_kind::F16 && own_err.empty() && nb_w <= tp_rdma_mesh::kSlotBytes && n <= 3) {
+        if (rdma.active && kind == mx_kind::F16 && nb_w <= tp_rdma_mesh::kSlotBytes && n <= 3) {
             if (rank == 0) {
                 mesh_half.resize(n_el);
                 tp_reduce::f32_to_f16(rpool(), data, mesh_half.data(), n_el);
@@ -1712,6 +1712,9 @@ struct tp_comm::impl {
             const bool sum_ok = (n == 2)
                 ? tp_reduce::f16_sum2_to_f16(ptrs[0], ptrs[1], half_buf.data(), n_el)
                 : tp_reduce::f16_sum3_to_f16(ptrs[0], ptrs[1], ptrs[2], half_buf.data(), n_el);
+            if (!own_err.empty()) {
+                return overflow_fail(own_err);
+            }
             if (!sum_ok) {
                 return overflow_fail(overflow_msg("sum over all ranks (RDMA)", 0, 0, INFINITY));
             }
@@ -1862,7 +1865,7 @@ struct tp_comm::impl {
             memcpy(out, in, nb);
             return true;
         }
-        if (rdma.active && own_err.empty() && nb <= tp_rdma_mesh::kSlotBytes && n <= 3) {
+        if (rdma.active && nb <= tp_rdma_mesh::kSlotBytes && n <= 3) {
             const uint16_t * ptrs[3] = { nullptr, nullptr, nullptr };
             if (!rdma.exchange_f16(in, nb, ptrs, (int64_t) timeout_ms * 1000)) {
                 return fail("RDMA allreduce failed: " + rdma.err);
@@ -1870,6 +1873,9 @@ struct tp_comm::impl {
             const bool sum_ok = (n == 2)
                 ? tp_reduce::f16_sum2_to_f16(ptrs[0], ptrs[1], out, n_el)
                 : tp_reduce::f16_sum3_to_f16(ptrs[0], ptrs[1], ptrs[2], out, n_el);
+            if (!own_err.empty()) {
+                return overflow_fail(own_err);
+            }
             if (!sum_ok) {
                 return overflow_fail(overflow_msg("sum over all ranks (RDMA)", 0, 0, INFINITY));
             }

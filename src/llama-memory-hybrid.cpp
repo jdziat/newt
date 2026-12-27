@@ -264,9 +264,12 @@ void llama_memory_hybrid::set_spec_tree(const int32_t * parents, int32_t n_nodes
 }
 
 bool llama_memory_hybrid::commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) {
-    const bool ok_a = mem_attn->commit_spec_tree(seq_id, path_nodes, n_path, pos_start);
-    const bool ok_r = mem_recr->commit_spec_tree(seq_id, path_nodes, n_path, pos_start);
-    return ok_a && ok_r;
+    // commit recurrent first: if it refuses (shared cell or no pending state), leave attention untouched
+    if (!mem_recr->commit_spec_tree(seq_id, path_nodes, n_path, pos_start)) {
+        mem_attn->set_spec_tree(nullptr, 0);
+        return false;
+    }
+    return mem_attn->commit_spec_tree(seq_id, path_nodes, n_path, pos_start);
 }
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}

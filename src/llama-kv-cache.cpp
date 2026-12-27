@@ -2045,6 +2045,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     uint32_t tree_anc[32] = {};
     uint32_t tree_cmin = std::numeric_limits<uint32_t>::max();
     uint32_t tree_cmax = 0;
+    int8_t   tree_cell_lut[256];
+    bool     tree_use_lut = false;
     if (use_tree) {
         for (uint32_t u = 0; u < args.n_tree; ++u) {
             uint32_t mask = 0;
@@ -2056,6 +2058,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             tree_anc[u] = mask;
             tree_cmin = std::min(tree_cmin, args.tree_cells[u]);
             tree_cmax = std::max(tree_cmax, args.tree_cells[u]);
+        }
+        if (tree_cmax >= tree_cmin && (tree_cmax - tree_cmin) < 256u) {
+            tree_use_lut = true;
+            std::memset(tree_cell_lut, -1, tree_cmax - tree_cmin + 1u);
+            for (uint32_t u = 0; u < args.n_tree; ++u) {
+                tree_cell_lut[args.tree_cells[u] - tree_cmin] = (int8_t) u;
+            }
         }
     }
 
@@ -2158,10 +2167,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (causal) {
                     if (use_tree && (uint32_t) j >= tree_cmin && (uint32_t) j <= tree_cmax) {
                         int32_t node_v = -1;
-                        for (uint32_t v = 0; v < args.n_tree; ++v) {
-                            if (args.tree_cells[v] == (uint32_t) j) {
-                                node_v = (int32_t) v;
-                                break;
+                        if (tree_use_lut) {
+                            node_v = tree_cell_lut[(uint32_t) j - tree_cmin];
+                        } else {
+                            for (uint32_t v = 0; v < args.n_tree; ++v) {
+                                if (args.tree_cells[v] == (uint32_t) j) {
+                                    node_v = (int32_t) v;
+                                    break;
+                                }
                             }
                         }
                         if (node_v >= 0) {
@@ -2309,6 +2322,10 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const bool has_tree = !spec_tree_parents.empty() &&
                 spec_tree_cells.size() == spec_tree_parents.size() &&
                 ubatch->n_seqs == 1 && ubatch->n_tokens == spec_tree_parents.size();
+        if (!spec_tree_parents.empty() && !has_tree) {
+            LLAMA_LOG_WARN("%s: active spec_tree (%zu nodes, %zu cells) does not match ubatch (n_tokens=%u, n_seqs=%u); falling back to causal mask\n",
+                    __func__, spec_tree_parents.size(), spec_tree_cells.size(), ubatch->n_tokens, ubatch->n_seqs);
+        }
 
         const args_set_input_attn_mask args = {
             /*.hparams          =*/ hparams,

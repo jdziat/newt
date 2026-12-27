@@ -489,6 +489,8 @@ static tp_shard nemochonk_plan(const std::string & name, const std::string & bas
     if (ff_col || ff_row) {
         const int     dim   = ff_col ? 1 : 0;
         const int64_t total = full.ne[dim];
+        // NemoChonk graph builders read sharded tensor shapes directly (not tp_q4x_ff_counts),
+        // so this rule is the sole owner of the 128-vs-256 FF granule.
         const int64_t gran  = (!g.shexp_q256 && total % 128 == 0) ? 128 : tp_ff_granule(total);
         const std::vector<int64_t> c = tp_split_counts(total, n, tp_ff_shares(shares), gran);
         int64_t b = 0;

@@ -1440,14 +1440,26 @@ int tp_apply_common_guards(common_params & params) {
             params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
             n += tp_off(true, (std::string("DSpark speculative decoding (") + why + ")").c_str());
         } else if (params.speculative.draft.n_max < 1 || params.speculative.draft.n_max > 7) {
-            // TP_DECODE_MAX_TOKENS = 8 rows per DECODE on the all-reduce bridge: anchor + at most 7 drafts (the shipped block is 5)
+            // anchor + at most 7 drafts (the shipped DSpark block is 5)
             params.speculative.draft.n_max = std::clamp(params.speculative.draft.n_max, 1, 7);
             n += tp_off(true, "--draft-max outside 1..7");
         }
     } else if (has_spec(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
                has_spec(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) ||
                has_spec(COMMON_SPECULATIVE_TYPE_SUFFIX)) {
-        // DFlash / DFlash2 / DDTree / Suffix run on rank 0 while target verify & tree commit run across all TP ranks
+        // DFlash / DFlash2 / DDTree / Suffix run on rank 0; clamp verify rows to TP_DECODE_MAX_TOKENS (16)
+        if (params.speculative.draft.n_max > 15) {
+            params.speculative.draft.n_max = 15;
+            n += tp_off(true, "--spec-draft-n-max > 15 under tensor parallelism");
+        }
+        if (params.speculative.draft.tree_nodes > 16) {
+            params.speculative.draft.tree_nodes = 16;
+            n += tp_off(true, "--spec-tree-nodes > 16 under tensor parallelism");
+        }
+        if (params.speculative.suffix.n_max > 15) {
+            params.speculative.suffix.n_max = 15;
+            n += tp_off(true, "--spec-suffix-n-max > 15 under tensor parallelism");
+        }
     } else if (has_any_spec) {
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
         n += tp_off(true, "speculative decoding other than --spec-type mtp / dspark / dflash / suffix (the draft runs on rank 0 only)");

@@ -3338,20 +3338,21 @@ extern "C" {
             bool                  keep);
 
     // attach tree-causal parent indices (n_nodes <= 32, parent[0] == -1, 0 <= parent[u] < u)
-    // to GGML_OP_SSM_CONV or GGML_OP_GATED_DELTA_NET op_params
+    // byte-packed as int8_t into op_params[16..47] (32 bytes within GGML_MAX_OP_PARAMS = 64)
     GGML_API void ggml_set_tree_parents(
             struct ggml_tensor * tensor,
             const int32_t      * parents,
             int32_t              n_nodes);
 
-    // dilated tree-causal GGML_OP_SSM_CONV
+    // dilated tree-causal GGML_OP_SSM_CONV (byte-packed int8_t parents + dilation in op_params)
     GGML_API void ggml_set_tree_parents_dilated(
             struct ggml_tensor * tensor,
             const int32_t      * parents,
             int32_t              n_nodes,
             int32_t              dilation);
 
-    // attach non-contiguous pending replay slot indices (n_indices <= 16) to GGML_OP_GATED_DELTA_NET
+    // attach non-contiguous pending replay slot indices (n_indices <= 16)
+    // byte-packed as uint8_t into op_params[48..63] of GGML_OP_GATED_DELTA_NET
     GGML_API void ggml_set_gdn_rep_indices(
             struct ggml_tensor * tensor,
             const int32_t      * indices,
