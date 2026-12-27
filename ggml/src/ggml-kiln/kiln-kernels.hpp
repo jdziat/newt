@@ -24,6 +24,7 @@
 #include "kiln-kernels-quant.hpp"
 #include "kiln-kernels-bitcos.hpp"
 #include "kiln-kernels-zaya.hpp"
+#include "kiln-kernels-inkling.hpp"
 
 namespace ggml_kiln {
 
@@ -3479,6 +3480,7 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
     append_quant_kernels(s, is_gfx12);
     append_bitcos_kernels(s);
     append_zaya_mega_kernels(s);
+    append_inkling_kernels(s);
     return s;
 }
 
