@@ -202,9 +202,9 @@ private:
 // Tries to enable the GPU all-reduce for `st` on backend device `dev` (a Vulkan device). `max_tokens` x `n_embd` floats is
 // the largest reduction the GPU path takes; larger ones (prefill) use the CPU callback. Returns whether it is now on.
 // Off when LLAMA_TP_GPU_AR=0, for non-Vulkan devices, or when the device lacks the host-visible device-coherent memory.
-bool tp_gpu_enable(tp_graph_state * st, ggml_backend_dev_t dev, int64_t n_embd, int max_tokens = 8);
+bool tp_gpu_enable(tp_graph_state * st, ggml_backend_dev_t dev, int64_t n_embd, int max_tokens = (int) TP_DECODE_MAX_TOKENS);
 // Test entry: same with an explicit Vulkan device index, ignoring the env switch.
-bool tp_gpu_enable_index(tp_graph_state * st, int vk_device, int64_t n_embd, int max_tokens = 8);
+bool tp_gpu_enable_index(tp_graph_state * st, int vk_device, int64_t n_embd, int max_tokens = (int) TP_DECODE_MAX_TOKENS);
 
 // ---- graph builders ---------------------------------------------------------------------------------------------
 

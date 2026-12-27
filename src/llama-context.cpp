@@ -730,7 +730,7 @@ llama_context::llama_context(
                 auto * bdev = ggml_backend_get_device(backend.get());
                 if (ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                     // capacity: the context's ubatch (prefill chunks run on the bridge too); 8 tokens minimum (decode + MTP drafts)
-                    tp_gpu_enable(model.tp_state.get(), bdev, model.hparams.n_embd, (int) std::min<uint32_t>(1024, std::max<uint32_t>(8, cparams.n_ubatch)));
+                    tp_gpu_enable(model.tp_state.get(), bdev, model.hparams.n_embd, (int) std::min<uint32_t>(1024, std::max<uint32_t>((uint32_t) TP_DECODE_MAX_TOKENS, cparams.n_ubatch)));
                     break;
                 }
             }

@@ -1333,13 +1333,9 @@ void llama_model_qwen4exp::graph_newt::build_mtp(const llama_model & model) {
     ggml_build_forward_expand(gf, wide);
 
     cur = build_hc_mix(R, layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up, nullptr, nullptr, -1);
-    if (!model.output) {
-        res->t_logits = nullptr;
-    } else {
-        cur = build_lora_mm(model.output, cur);
-        cb(cur, "result_output", -1);
-        res->t_logits = cur;
-    }
+    cur = build_lora_mm(model.output, cur);
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
     ggml_build_forward_expand(gf, cur);
 }
 

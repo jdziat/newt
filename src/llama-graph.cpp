@@ -1485,6 +1485,12 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
                                   mrecr->get_rs_z() < 0 && mrecr->get_rs_in_place());
     res &= inp_rs->direct_head == cur_direct_head;
 
+    const int32_t cur_spec_tree_n = (params.ubatch.n_seqs == 1 && mrecr->get_spec_tree_n() > 0 &&
+                                     mrecr->get_spec_tree_n() == (int32_t) params.ubatch.n_seq_tokens)
+                                        ? mrecr->get_spec_tree_n()
+                                        : 0;
+    res &= (inp_rs->spec_tree_n == cur_spec_tree_n);
+
     return res;
 }
 
@@ -1537,6 +1543,12 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     const bool cur_direct_head = (mrecr->get_n_rs() == 1 && params.ubatch.n_seqs == 1 && params.ubatch.n_tokens == 1 &&
                                   mrecr->get_rs_z() < 0 && mrecr->get_rs_in_place());
     res &= inp_rs->direct_head == cur_direct_head;
+
+    const int32_t cur_spec_tree_n = (params.ubatch.n_seqs == 1 && mrecr->get_spec_tree_n() > 0 &&
+                                     mrecr->get_spec_tree_n() == (int32_t) params.ubatch.n_seq_tokens)
+                                        ? mrecr->get_spec_tree_n()
+                                        : 0;
+    res &= (inp_rs->spec_tree_n == cur_spec_tree_n);
 
     return res;
 }
@@ -1704,6 +1716,12 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     const bool cur_direct_head = (mrecr->get_n_rs() == 1 && params.ubatch.n_seqs == 1 && params.ubatch.n_tokens == 1 &&
                                   mrecr->get_rs_z() < 0 && mrecr->get_rs_in_place());
     res &= inp_rs->direct_head == cur_direct_head;
+
+    const int32_t cur_spec_tree_n = (params.ubatch.n_seqs == 1 && mrecr->get_spec_tree_n() > 0 &&
+                                     mrecr->get_spec_tree_n() == (int32_t) params.ubatch.n_seq_tokens)
+                                        ? mrecr->get_spec_tree_n()
+                                        : 0;
+    res &= (inp_rs->spec_tree_n == cur_spec_tree_n);
 
     return res;
 }

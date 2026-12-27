@@ -2051,9 +2051,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         for (uint32_t u = 0; u < args.n_tree; ++u) {
             uint32_t mask = 0;
             int32_t cur = (int32_t) u;
-            while (cur >= 0 && (uint32_t) cur < args.n_tree) {
+            uint32_t steps = 0;
+            while (cur >= 0 && (uint32_t) cur < args.n_tree && steps < args.n_tree) {
                 mask |= (1u << cur);
                 cur = args.tree_parents[cur];
+                ++steps;
             }
             tree_anc[u] = mask;
             tree_cmin = std::min(tree_cmin, args.tree_cells[u]);

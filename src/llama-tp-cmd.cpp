@@ -1378,10 +1378,18 @@ bool tp_read_gguf_meta_blob(const std::string & path, std::vector<uint8_t> & out
         gguf_remove_key(merged, "split.count");
         gguf_remove_key(merged, "split.tensors.count");
         gguf_free(g);
+        std::vector<ggml_context *> split_ctxs;
+        split_ctxs.reserve((size_t) split_count);
+        auto cleanup_splits = [&]() {
+            gguf_free(merged);
+            for (ggml_context * c : split_ctxs) {
+                ggml_free(c);
+            }
+        };
         for (int64_t idx = 0; idx < split_count; ++idx) {
             std::vector<char> spath(path.size() + 64, 0);
             if (!llama_split_path(spath.data(), spath.size(), prefix.data(), (int32_t) idx, (int32_t) split_count)) {
-                gguf_free(merged);
+                cleanup_splits();
                 return bad("cannot build split path for split " + std::to_string(idx));
             }
             ggml_context *   gctx = nullptr;
@@ -1390,18 +1398,18 @@ bool tp_read_gguf_meta_blob(const std::string & path, std::vector<uint8_t> & out
             if (!gs || !gctx) {
                 if (gs)   gguf_free(gs);
                 if (gctx) ggml_free(gctx);
-                gguf_free(merged);
+                cleanup_splits();
                 return bad("cannot read split GGUF header '" + std::string(spath.data()) + "'");
             }
             for (ggml_tensor * t = ggml_get_first_tensor(gctx); t != nullptr; t = ggml_get_next_tensor(gctx, t)) {
                 gguf_add_tensor(merged, t);
             }
             gguf_free(gs);
-            ggml_free(gctx);
+            split_ctxs.push_back(gctx);
         }
         out.resize(gguf_get_meta_size(merged));
         gguf_get_meta_data(merged, out.data());
-        gguf_free(merged);
+        cleanup_splits();
         return true;
     }
     gguf_free(g);

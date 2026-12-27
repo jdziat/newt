@@ -2792,9 +2792,15 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         const int max_rb = (has_spec(COMMON_SPECULATIVE_TYPE_ZAYA_DIFF) ||
                             has_spec(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
                             has_spec(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) ||
+                            has_spec(COMMON_SPECULATIVE_TYPE_SUFFIX) ||
                             has_spec(COMMON_SPECULATIVE_TYPE_AUTO) ||
                             !params.speculative.dflash_model_path.empty()) ? 32 : 8;
-        cparams.n_spec_rollback = (uint32_t) std::clamp(params.speculative.draft.n_max, 0, max_rb);
+        const int want_rb = std::max({
+            params.speculative.draft.n_max,
+            params.speculative.draft.tree_nodes > 0 ? params.speculative.draft.tree_nodes - 1 : 0,
+            has_spec(COMMON_SPECULATIVE_TYPE_SUFFIX) ? params.speculative.suffix.n_max : 0,
+        });
+        cparams.n_spec_rollback = (uint32_t) std::clamp(want_rb, 0, max_rb);
     }
 
     cparams.type_k = params.cache_type_k;

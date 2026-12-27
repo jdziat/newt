@@ -378,6 +378,7 @@ struct alignas(8) ka_gdn_beta_gate_t {
     uint32_t bo_nb2;      // 80
     uint32_t pad;         // 84
 };
+static_assert(sizeof(ka_gdn_beta_gate_t) == 88, "ka_gdn_beta_gate_t size");
 
 
 struct alignas(8) ka_tp_allreduce_t {
@@ -392,6 +393,7 @@ struct alignas(8) ka_tp_allreduce_t {
     uint32_t slot;      // 48: staging slot (0 or 1)
     uint32_t mode;      // 52: 0=fused, 1=copy src->stage, 2=pub+wait, 3=copy res->dst, 4=publish, 5=wait
 };
+static_assert(sizeof(ka_tp_allreduce_t) == 56, "ka_tp_allreduce_t size");
 
 
 struct alignas(8) ka_fwht128_t {
@@ -404,6 +406,7 @@ struct alignas(8) ka_fwht128_t {
     uint32_t dst_nb1;  // 32
     uint32_t dst_nb2;  // 36
 };
+static_assert(sizeof(ka_fwht128_t) == 40, "ka_fwht128_t size");
 
 
 struct alignas(8) ka_hc3_read_rms_t {
@@ -416,6 +419,7 @@ struct alignas(8) ka_hc3_read_rms_t {
     float    eps;        // 40
     uint32_t pad;        // 44
 };
+static_assert(sizeof(ka_hc3_read_rms_t) == 48, "ka_hc3_read_rms_t size");
 
 
 struct alignas(8) ka_hc3_write_t {
@@ -427,6 +431,7 @@ struct alignas(8) ka_hc3_write_t {
     uint32_t N;          // 40: D * T
     uint32_t pad;        // 44
 };
+static_assert(sizeof(ka_hc3_write_t) == 48, "ka_hc3_write_t size");
 
 
 inline void append_extra_op_kernels(std::string & s) {
