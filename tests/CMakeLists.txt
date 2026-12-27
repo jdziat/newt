@@ -2603,3 +2603,14 @@ target_link_libraries(test-dflash-train-parity PRIVATE ggml Threads::Threads)
 add_test(NAME test-dflash-train-parity COMMAND $<TARGET_FILE:test-dflash-train-parity>)
 set_property(TEST test-dflash-train-parity PROPERTY LABELS main)
 
+foreach(p5_test test-ecospec-ace test-judi-lowrank test-sdhc-pearl test-tidar)
+    add_executable(${p5_test} ${p5_test}.cpp)
+    target_compile_features(${p5_test} PRIVATE cxx_std_17)
+    target_include_directories(${p5_test} PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(${p5_test} PRIVATE llama ggml Threads::Threads)
+    add_test(NAME ${p5_test} COMMAND $<TARGET_FILE:${p5_test}>)
+    set_property(TEST ${p5_test} PROPERTY LABELS "main")
+endforeach()
+

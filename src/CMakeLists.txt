@@ -69,9 +69,13 @@ set(LLAMA_CORE_SOURCES
     llama-duo-shadowkv.cpp
     llama-nvfp4-scalesearch.cpp
     llama-moe-skip.cpp
+    llama-ecospec.cpp
+    llama-judi-verify.cpp
+    llama-lowrank-head.cpp
     llama-tp-overlap.cpp
     llama-sinkstate.cpp
     llama-pearl-spec.cpp
+    llama-tidar.cpp
     llama-tp.cpp
     llama-tp-rdma.h
     llama-collective.cpp
