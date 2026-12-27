@@ -161,9 +161,8 @@ static void test_ace_config_and_rcr(bench_metrics & metrics) {
     CHECK(rcr_skipped == 2, "expected 2 skipped in RCR test, got %llu", (unsigned long long) rcr_skipped);
     CHECK(rcr_ids[0] == 0, "top expert 0 must be kept");
     CHECK(rcr_ids[3] == 3, "second weight expert 3 must be kept");
-    CHECK(rcr_ids[4] == 5, "pinned Super Expert 5 with w=0.01 MUST NOT be skipped!");
-    // Wait: 3 slots kept: {0, 3, 5} -> actually with 5 slots and target_skip=0.40, 2 skipped => 3 kept!
-    // Check another case with target_skip=0.20 (skip 1 of 5): expert 2 (low GSP) must be skipped, expert 1 (high GSP) kept!
+    CHECK(rcr_ids[4] == 5, "pinned Super Expert 5 with w=0.01 must not be skipped");
+    // With 5 slots and target_skip=0.20 (skip 1 of 5), expert 2 (low GSP) is skipped and expert 1 (high GSP) is kept.
     int32_t rcr_ids2[5] = { 0, 1, 2, 3, 5 };
     float   rcr_w2[5]   = { 0.60f, 0.10f, 0.10f, 0.19f, 0.01f };
     rcr_cfg.target_skip = 0.20f;

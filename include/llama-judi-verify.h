@@ -22,29 +22,7 @@
 //   LLAMA_SPEC_JUDI_P_FLOOR       - float in [0, 1] (default 0.05)
 //   LLAMA_SPEC_JUDI_MAX_STREAK    - int >= 0 (default 2)
 
-#ifndef LLAMA_API
-#    if defined(__has_include)
-#        if __has_include("llama.h") && __has_include("ggml.h")
-#            include "llama.h"
-#        endif
-#    endif
-#endif
-
-#ifndef LLAMA_API
-#    ifdef LLAMA_SHARED
-#        if defined(_WIN32) && !defined(__MINGW32__)
-#            ifdef LLAMA_BUILD
-#                define LLAMA_API __declspec(dllexport)
-#            else
-#                define LLAMA_API __declspec(dllimport)
-#            endif
-#        else
-#            define LLAMA_API __attribute__ ((visibility ("default")))
-#        endif
-#    else
-#        define LLAMA_API
-#    endif
-#endif
+#include "llama.h"
 
 #include <stdbool.h>
 #include <stddef.h>

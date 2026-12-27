@@ -896,8 +896,23 @@ struct llama_lowrank_head {
     bool                     balanced_scale = true;
 
     std::vector<float>   singular_values; // [rank]
-    std::vector<uint8_t> u_data;          // [rank, d_model] in u_dtype
-    std::vector<uint8_t> v_data;          // [n_vocab, rank] in v_dtype (Q8_0 row-padded to 32)
+    std::vector<float>   u_f32;           // [rank, d_model] when u_dtype == F32
+    std::vector<float>   v_f32;           // [n_vocab, rank] when v_dtype == F32
+    std::vector<uint8_t> u_data;          // [rank, d_model] when u_dtype != F32
+    std::vector<uint8_t> v_data;          // [n_vocab, rank] when v_dtype != F32 (Q8_0 row-padded to 32)
+
+    const void * u_raw_ptr() const {
+        return u_dtype == LLAMA_LOWRANK_F32 ? static_cast<const void *>(u_f32.data()) : static_cast<const void *>(u_data.data());
+    }
+    size_t u_raw_bytes() const {
+        return u_dtype == LLAMA_LOWRANK_F32 ? u_f32.size() * sizeof(float) : u_data.size();
+    }
+    const void * v_raw_ptr() const {
+        return v_dtype == LLAMA_LOWRANK_F32 ? static_cast<const void *>(v_f32.data()) : static_cast<const void *>(v_data.data());
+    }
+    size_t v_raw_bytes() const {
+        return v_dtype == LLAMA_LOWRANK_F32 ? v_f32.size() * sizeof(float) : v_data.size();
+    }
 };
 
 namespace {
@@ -1269,17 +1284,21 @@ llama_lowrank_head * fit_lowrank_impl(
     head->balanced_scale  = params.balance_scales;
     head->singular_values = std::move(singular_vals);
 
-    head->u_data.resize(compute_u_bytes(final_r, D, u_dtype));
     if (u_dtype == LLAMA_LOWRANK_F32) {
-        std::memcpy(head->u_data.data(), U_f32.data(), head->u_data.size());
+        head->u_f32 = std::move(U_f32);
     } else {
+        head->u_data.resize(compute_u_bytes(final_r, D, u_dtype));
         uint16_t * dst = reinterpret_cast<uint16_t *>(head->u_data.data());
         for (size_t i = 0; i < U_f32.size(); ++i) {
             dst[i] = f32_to_f16(U_f32[i]);
         }
     }
 
-    head->v_data.resize(compute_v_bytes(M, final_r, v_dtype));
+    if (v_dtype == LLAMA_LOWRANK_F32) {
+        head->v_f32.resize(static_cast<size_t>(M) * static_cast<size_t>(final_r));
+    } else {
+        head->v_data.resize(compute_v_bytes(M, final_r, v_dtype));
+    }
     const int32_t q8_nb = (final_r + kQ8BlockSize - 1) / kQ8BlockSize;
 
     // Pre-apply inv_col_scale to P_f32 rows so each row projection directly yields balanced V[v, :].
@@ -1322,7 +1341,7 @@ llama_lowrank_head * fit_lowrank_impl(
                 }
 
                 if (v_dtype == LLAMA_LOWRANK_F32) {
-                    float * dst = reinterpret_cast<float *>(head->v_data.data()) + static_cast<size_t>(row) * final_r;
+                    float * dst = head->v_f32.data() + static_cast<size_t>(row) * final_r;
                     std::memcpy(dst, v_row.data(), static_cast<size_t>(final_r) * sizeof(float));
                 } else if (v_dtype == LLAMA_LOWRANK_F16) {
                     uint16_t * dst = reinterpret_cast<uint16_t *>(head->v_data.data()) + static_cast<size_t>(row) * final_r;
@@ -1354,7 +1373,7 @@ void project_u_step(
         const float * x   = hidden + static_cast<size_t>(t) * D;
         float       * out = h_r.data() + static_cast<size_t>(t) * r_padded;
         if (head->u_dtype == LLAMA_LOWRANK_F32) {
-            const float * U = reinterpret_cast<const float *>(head->u_data.data());
+            const float * U = head->u_f32.data();
             int32_t k = 0;
             for (; k + 3 < r; k += 4) {
                 dot4_f32_f32(
@@ -1393,7 +1412,7 @@ void project_v_range(
         float                         * out_slice) {
     const int32_t r = head->rank;
     if (head->v_dtype == LLAMA_LOWRANK_F32) {
-        const float * V = reinterpret_cast<const float *>(head->v_data.data());
+        const float * V = head->v_f32.data();
         int32_t v = v_start;
         for (; v + 3 < v_end; v += 4) {
             const int32_t o = v - v_start;
@@ -1514,8 +1533,8 @@ struct llama_lowrank_head_info llama_lowrank_head_get_info(
     info.rank               = head->rank;
     info.u_dtype            = head->u_dtype;
     info.v_dtype            = head->v_dtype;
-    info.u_bytes            = head->u_data.size();
-    info.v_bytes            = head->v_data.size();
+    info.u_bytes            = head->u_raw_bytes();
+    info.v_bytes            = head->v_raw_bytes();
     info.total_weight_bytes = info.u_bytes + info.v_bytes;
     info.dense_f16_bytes    = static_cast<uint64_t>(head->n_vocab) * static_cast<uint64_t>(head->d_model) * 2ULL;
     info.dense_f32_bytes    = static_cast<uint64_t>(head->n_vocab) * static_cast<uint64_t>(head->d_model) * 4ULL;
@@ -1689,9 +1708,13 @@ bool llama_lowrank_head_topk_f32(
             const auto & p = partial[static_cast<size_t>(chunk) * n_tokens + t];
             merged.insert(merged.end(), p.begin(), p.end());
         }
+        const int32_t k_eff = std::min<int32_t>(top_k, static_cast<int32_t>(merged.size()));
+        if (k_eff <= 0) {
+            return false;
+        }
         std::partial_sort(
                 merged.begin(),
-                merged.begin() + top_k,
+                merged.begin() + k_eff,
                 merged.end(),
                 [](const cand & a, const cand & b) {
                     if (a.val != b.val) {
@@ -1699,7 +1722,7 @@ bool llama_lowrank_head_topk_f32(
                     }
                     return a.id < b.id;
                 });
-        for (int32_t k = 0; k < top_k; ++k) {
+        for (int32_t k = 0; k < k_eff; ++k) {
             out_ids[static_cast<size_t>(t) * top_k + k] = merged[static_cast<size_t>(k)].id;
             if (out_vals != nullptr) {
                 out_vals[static_cast<size_t>(t) * top_k + k] = merged[static_cast<size_t>(k)].val;
@@ -1727,15 +1750,15 @@ bool llama_lowrank_head_save(
     hdr.v_dtype = static_cast<uint32_t>(head->v_dtype);
     hdr.flags   = (!head->singular_values.empty() ? kFlagHasSingular : 0u) |
                   (head->balanced_scale ? kFlagBalancedScales : 0u);
-    hdr.u_bytes = static_cast<uint64_t>(head->u_data.size());
-    hdr.v_bytes = static_cast<uint64_t>(head->v_data.size());
+    hdr.u_bytes = static_cast<uint64_t>(head->u_raw_bytes());
+    hdr.v_bytes = static_cast<uint64_t>(head->v_raw_bytes());
 
     uint64_t hash = fnv1a_init();
     if (!head->singular_values.empty()) {
         hash = fnv1a_update(hash, head->singular_values.data(), head->singular_values.size() * sizeof(float));
     }
-    hash = fnv1a_update(hash, head->u_data.data(), head->u_data.size());
-    hash = fnv1a_update(hash, head->v_data.data(), head->v_data.size());
+    hash = fnv1a_update(hash, head->u_raw_ptr(), head->u_raw_bytes());
+    hash = fnv1a_update(hash, head->v_raw_ptr(), head->v_raw_bytes());
     hdr.checksum_fnv1a = hash;
 
     FILE * fp = std::fopen(path, "wb");
@@ -1748,11 +1771,11 @@ bool llama_lowrank_head_save(
         ok = (std::fwrite(head->singular_values.data(), sizeof(float), head->singular_values.size(), fp) ==
               head->singular_values.size());
     }
-    if (ok && !head->u_data.empty()) {
-        ok = (std::fwrite(head->u_data.data(), 1, head->u_data.size(), fp) == head->u_data.size());
+    if (ok && head->u_raw_bytes() > 0) {
+        ok = (std::fwrite(head->u_raw_ptr(), 1, head->u_raw_bytes(), fp) == head->u_raw_bytes());
     }
-    if (ok && !head->v_data.empty()) {
-        ok = (std::fwrite(head->v_data.data(), 1, head->v_data.size(), fp) == head->v_data.size());
+    if (ok && head->v_raw_bytes() > 0) {
+        ok = (std::fwrite(head->v_raw_ptr(), 1, head->v_raw_bytes(), fp) == head->v_raw_bytes());
     }
     if (std::fclose(fp) != 0) {
         ok = false;
@@ -1812,12 +1835,22 @@ struct llama_lowrank_head * llama_lowrank_head_load(const char * path) {
               head->singular_values.size());
     }
     if (ok) {
-        head->u_data.resize(expected_u);
-        ok = (std::fread(head->u_data.data(), 1, expected_u, fp) == expected_u);
+        if (u_dt == LLAMA_LOWRANK_F32) {
+            head->u_f32.resize(expected_u / sizeof(float));
+            ok = (std::fread(head->u_f32.data(), sizeof(float), head->u_f32.size(), fp) == head->u_f32.size());
+        } else {
+            head->u_data.resize(expected_u);
+            ok = (std::fread(head->u_data.data(), 1, expected_u, fp) == expected_u);
+        }
     }
     if (ok) {
-        head->v_data.resize(expected_v);
-        ok = (std::fread(head->v_data.data(), 1, expected_v, fp) == expected_v);
+        if (v_dt == LLAMA_LOWRANK_F32) {
+            head->v_f32.resize(expected_v / sizeof(float));
+            ok = (std::fread(head->v_f32.data(), sizeof(float), head->v_f32.size(), fp) == head->v_f32.size());
+        } else {
+            head->v_data.resize(expected_v);
+            ok = (std::fread(head->v_data.data(), 1, expected_v, fp) == expected_v);
+        }
     }
     std::fclose(fp);
     if (!ok) {
@@ -1828,8 +1861,8 @@ struct llama_lowrank_head * llama_lowrank_head_load(const char * path) {
     if (!head->singular_values.empty()) {
         hash = fnv1a_update(hash, head->singular_values.data(), head->singular_values.size() * sizeof(float));
     }
-    hash = fnv1a_update(hash, head->u_data.data(), head->u_data.size());
-    hash = fnv1a_update(hash, head->v_data.data(), head->v_data.size());
+    hash = fnv1a_update(hash, head->u_raw_ptr(), head->u_raw_bytes());
+    hash = fnv1a_update(hash, head->v_raw_ptr(), head->v_raw_bytes());
     if (hash != hdr.checksum_fnv1a) {
         return nullptr;
     }

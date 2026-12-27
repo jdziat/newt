@@ -190,6 +190,10 @@ static bool validate_s2d2_config(const llama_tidar_s2d2_config & cfg) {
     if (cfg.expand_step < 1 || cfg.expand_streak_req < 1) {
         return false;
     }
+    if (cfg.low_conf_threshold > cfg.high_conf_threshold ||
+        cfg.low_accept_threshold > cfg.high_accept_threshold) {
+        return false;
+    }
     return true;
 }
 
@@ -242,7 +246,7 @@ ggml_fp16_t llama_tidar_fp32_to_fp16(float x) {
     if (exp_unbiased > 15) {
         return static_cast<ggml_fp16_t>(sign | 0x7C00u); // overflow to Inf
     }
-    if (exp_unbiased < -24) {
+    if (exp_unbiased < -25) {
         return static_cast<ggml_fp16_t>(sign); // underflow to +/- 0
     }
     if (exp_unbiased < -14) {

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -45,8 +47,9 @@ int32_t parse_env_int32(const char * name, int32_t fallback) {
         return fallback;
     }
     char * end = nullptr;
+    errno = 0;
     const long parsed = std::strtol(val, &end, 10);
-    if (end == val) {
+    if (errno == ERANGE || end == val || parsed < INT32_MIN || parsed > INT32_MAX) {
         return fallback;
     }
     return static_cast<int32_t>(parsed);
@@ -245,10 +248,10 @@ struct llama_ecospec_predictor * llama_ecospec_predictor_create(
         int32_t n_vocab,
         int32_t n_clusters,
         float   ema_decay) {
-    if (n_layers <= 0 || n_expert <= 0 || top_k <= 0) {
+    if (n_layers <= 0 || n_expert <= 0 || n_expert > LLAMA_ECOSPEC_MAX_EXPERTS || top_k <= 0) {
         return nullptr;
     }
-    const int32_t clamped_expert = std::min<int32_t>(n_expert, LLAMA_ECOSPEC_MAX_EXPERTS);
+    const int32_t clamped_expert = n_expert;
     const int32_t clamped_topk   = std::min<int32_t>(top_k, clamped_expert);
 
     int32_t n_buckets  = 0;

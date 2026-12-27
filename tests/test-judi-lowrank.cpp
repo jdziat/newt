@@ -951,11 +951,12 @@ void test_lowrank_importance_weighting() {
 }
 
 void test_lowrank_speedup_benchmark() {
-    std::printf("[EAGLE-4] 2.3 Qwen-scale wall-clock speedup benchmark (n_vocab=151936, d_model=2048)...\n");
-    const int32_t M        = 151936;
-    const int32_t D        = 2048;
-    const int32_t B        = 8; // DFlash block of 8 draft positions
-    const int32_t n_threads = 16;
+    const bool full_scale = (std::getenv("LLAMA_LOWRANK_BENCH_FULL") != nullptr);
+    const int32_t M         = full_scale ? 151936 : 16384;
+    const int32_t D         = full_scale ? 2048   : 1024;
+    const int32_t B         = 8; // DFlash block of 8 draft positions
+    const int32_t n_threads = full_scale ? 16 : 8;
+    std::printf("[EAGLE-4] 2.3 Wall-clock speedup benchmark (n_vocab=%d, d_model=%d)...\n", M, D);
 
     // Populate a synthetic dense [151936, 2048] LM head (F32 + F16) using fast deterministic hash.
     std::vector<float>    W_f32(static_cast<size_t>(M) * D);
@@ -1002,12 +1003,14 @@ void test_lowrank_speedup_benchmark() {
         dense_lm_head_f16(W_f16.data(), X.data(), M, D, B, logits.data(), n_threads);
     }, 2, 6);
 
-    std::printf("  Dense [151936 x 2048] B=%d (%dT): F32=%.2f ms (%.1f MB), F16=%.2f ms (%.1f MB)\n",
-                B, n_threads,
+    std::printf("  Dense [%d x %d] B=%d (%dT): F32=%.2f ms (%.1f MB), F16=%.2f ms (%.1f MB)\n",
+                M, D, B, n_threads,
                 dense_f32_ms, static_cast<double>(W_f32.size() * 4) / (1024.0 * 1024.0),
                 dense_f16_ms, static_cast<double>(W_f16.size() * 2) / (1024.0 * 1024.0));
 
-    for (int32_t r : { 256, 512, 768 }) {
+    const std::vector<int32_t> ranks = full_scale ? std::vector<int32_t>{ 256, 512, 768 }
+                                                  : std::vector<int32_t>{ 128, 256 };
+    for (int32_t r : ranks) {
         auto p = llama_lowrank_fit_params_default(r);
         p.oversample    = 8;
         p.n_power_iters = 1; // fast fit for benchmark; r=512 accuracy already verified in 2.1

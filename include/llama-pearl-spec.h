@@ -704,7 +704,7 @@ private:
         const int32_t clamped = (eff < n_draft) ? eff : n_draft;
         if (out_probs && clamped > 0) {
             const size_t n_floats = (size_t) clamped * (size_t) self->n_vocab_;
-            if (!probs_ptr || probs.size() < n_floats) {
+            if (probs.size() < n_floats) {
                 return -1;
             }
             for (size_t i = 0; i < n_floats; ++i) {
@@ -908,7 +908,7 @@ private:
         const int32_t clamped = std::min<int32_t>(eff, n_draft);
         if (out_probs && clamped > 0) {
             const size_t n_floats = (size_t) clamped * (size_t) self->n_vocab_;
-            if (!probs_ptr || probs.size() < n_floats) {
+            if (probs.size() < n_floats) {
                 return -1;
             }
             for (size_t i = 0; i < n_floats; ++i) {
