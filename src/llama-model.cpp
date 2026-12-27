@@ -1614,6 +1614,14 @@ llama_model::~llama_model() {
         ggml_free(ctx_tp_moe);
         ctx_tp_moe = nullptr;
     }
+    if (buf_slrh) {
+        ggml_backend_buffer_free(buf_slrh);
+        buf_slrh = nullptr;
+    }
+    if (ctx_slrh) {
+        ggml_free(ctx_slrh);
+        ctx_slrh = nullptr;
+    }
     tp_moe_expert_table = nullptr;
 }
 
@@ -6530,6 +6538,123 @@ const int32_t * llama_model_target_layer_ids(const struct llama_model * model) {
 
 uint32_t llama_model_target_layer_ids_n(const struct llama_model * model) {
     return (uint32_t) model->target_layer_ids.size();
+}
+
+bool llama_model_attach_lowrank_head(
+        struct llama_model * model,
+        const void         * u_data,
+        int32_t              u_dtype,
+        const void         * v_data,
+        int32_t              v_dtype,
+        int32_t              d_model,
+        int32_t              rank,
+        int32_t              n_vocab,
+        int32_t              top_k) {
+    if (!model || !u_data || !v_data || d_model <= 0 || rank <= 0 || n_vocab <= 0) {
+        return false;
+    }
+    if ((uint32_t) d_model != model->hparams.n_embd) {
+        LLAMA_LOG_WARN("%s: d_model mismatch (slrh=%d, model=%u)\n", __func__, d_model, model->hparams.n_embd);
+        return false;
+    }
+    const int64_t expected_vocab = model->d2t    ? model->d2t->ne[0]
+                                 : model->output ? model->output->ne[1]
+                                                 : (int64_t) model->vocab.n_tokens();
+    if ((int64_t) n_vocab != expected_vocab) {
+        LLAMA_LOG_WARN("%s: n_vocab mismatch (slrh=%d, draft_vocab=%lld)\n",
+                __func__, n_vocab, (long long) expected_vocab);
+        return false;
+    }
+
+    ggml_type v_ggml = GGML_TYPE_COUNT;
+    int32_t eff_rank = rank;
+    if (v_dtype == 0) {
+        v_ggml = GGML_TYPE_F32;
+    } else if (v_dtype == 1) {
+        v_ggml = GGML_TYPE_F16;
+    } else if (v_dtype == 2) {
+        v_ggml = GGML_TYPE_Q8_0;
+        eff_rank = ((rank + 31) / 32) * 32;
+    } else {
+        return false;
+    }
+    if (u_dtype != 0 && u_dtype != 1) {
+        return false;
+    }
+
+    // Place SLRH on the same backend buffer type as the draft model's output / output_norm / layer 0
+    const ggml_tensor * ref_t = model->output      ? model->output
+                              : model->output_norm ? model->output_norm
+                              : (!model->layers.empty() ? model->layers[0].wq : nullptr);
+    ggml_backend_buffer_type_t buft = (ref_t && ref_t->buffer)
+            ? ggml_backend_buffer_get_type(ref_t->buffer)
+            : ggml_backend_cpu_buffer_type();
+    const bool is_gpu = (buft != ggml_backend_cpu_buffer_type());
+    const bool keep_u_f32 = (std::getenv("LLAMA_SLRH_U_F32") != nullptr);
+    const ggml_type u_ggml = (u_dtype == 1 || (is_gpu && !keep_u_f32)) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    if (model->buf_slrh) {
+        ggml_backend_buffer_free(model->buf_slrh);
+        model->buf_slrh = nullptr;
+    }
+    if (model->ctx_slrh) {
+        model->dflash_lm_down = nullptr;
+        model->dflash_lm_up   = nullptr;
+        ggml_free(model->ctx_slrh);
+        model->ctx_slrh = nullptr;
+    }
+
+    ggml_init_params p = { ggml_tensor_overhead() * 8, nullptr, true };
+    model->ctx_slrh = ggml_init(p);
+    if (!model->ctx_slrh) {
+        return false;
+    }
+
+    ggml_tensor * t_down = ggml_new_tensor_2d(model->ctx_slrh, u_ggml, d_model, eff_rank);
+    ggml_tensor * t_up   = ggml_new_tensor_2d(model->ctx_slrh, v_ggml, eff_rank, n_vocab);
+    ggml_set_name(t_down, "draft_lm_down.weight");
+    ggml_set_name(t_up,   "draft_lm_up.weight");
+
+    model->buf_slrh = ggml_backend_alloc_ctx_tensors_from_buft(model->ctx_slrh, buft);
+    if (!model->buf_slrh) {
+        ggml_free(model->ctx_slrh);
+        model->ctx_slrh = nullptr;
+        return false;
+    }
+
+    // Upload U ([d_model, eff_rank], converting F32->F16 on GPU and zero-padding any tail rows)
+    const size_t n_u_src = (size_t) d_model * (size_t) rank;
+    const size_t n_u_dst = (size_t) d_model * (size_t) eff_rank;
+    if (u_ggml == GGML_TYPE_F16 && u_dtype == 0) {
+        std::vector<ggml_fp16_t> u_f16(n_u_dst, (ggml_fp16_t) 0);
+        ggml_fp32_to_fp16_row((const float *) u_data, u_f16.data(), n_u_src);
+        ggml_backend_tensor_set(t_down, u_f16.data(), 0, u_f16.size() * sizeof(ggml_fp16_t));
+    } else if (eff_rank > rank) {
+        const size_t elem_sz = (u_ggml == GGML_TYPE_F16) ? sizeof(ggml_fp16_t) : sizeof(float);
+        std::vector<uint8_t> u_pad(n_u_dst * elem_sz, 0);
+        std::memcpy(u_pad.data(), u_data, n_u_src * elem_sz);
+        ggml_backend_tensor_set(t_down, u_pad.data(), 0, u_pad.size());
+    } else {
+        ggml_backend_tensor_set(t_down, u_data, 0, ggml_nbytes(t_down));
+    }
+
+    // Upload V ([eff_rank, n_vocab], bit-exact match for F32/F16/Q8_0)
+    ggml_backend_tensor_set(t_up, v_data, 0, ggml_nbytes(t_up));
+
+    model->dflash_lm_down               = t_down;
+    model->dflash_lm_up                 = t_up;
+    model->hparams.dflash_lm_head_rank  = (uint32_t) eff_rank;
+    const uint32_t eff_top_k = (top_k < 0)
+            ? (model->output != nullptr ? 128u : 0u)
+            : (uint32_t) top_k;
+    model->hparams.dflash_lm_head_top_k = eff_top_k;
+
+    LLAMA_LOG_INFO("%s: GPU EAGLE-4 SLRH attached on %s (U=%s [%d,%d] %.2f MiB, V=%s [%d,%d] %.2f MiB, top_k=%d)\n",
+            __func__, ggml_backend_buft_name(buft),
+            ggml_type_name(u_ggml), d_model, eff_rank, (double) ggml_nbytes(t_down) / (1024.0 * 1024.0),
+            ggml_type_name(v_ggml), eff_rank, n_vocab, (double) ggml_nbytes(t_up)   / (1024.0 * 1024.0),
+            (int) model->hparams.dflash_lm_head_top_k);
+    return true;
 }
 
 // read rows [row0, row0 + n_rows) of a 2D tensor as F32

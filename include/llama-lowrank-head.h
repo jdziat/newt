@@ -91,6 +91,14 @@ LLAMA_API struct llama_lowrank_head_info llama_lowrank_head_get_info(
 LLAMA_API const float * llama_lowrank_head_singular_values(
         const struct llama_lowrank_head * head);
 
+// Raw weight buffers for GPU upload (U: [rank, d_model] in u_dtype, V: [n_vocab, r_padded] in v_dtype).
+LLAMA_API const void * llama_lowrank_head_u_data(
+        const struct llama_lowrank_head * head,
+        size_t                          * out_bytes);
+LLAMA_API const void * llama_lowrank_head_v_data(
+        const struct llama_lowrank_head * head,
+        size_t                          * out_bytes);
+
 // Fast inference projection: computes `h_r = U @ x` then `logits = V @ h_r`.
 //   hidden     : [n_tokens, d_model] row-major F32 input hidden states
 //   n_tokens   : batch size (>= 1)

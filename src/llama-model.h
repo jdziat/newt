@@ -1133,8 +1133,10 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_hidden = nullptr;
 
     // EAGLE-4 low-rank candidate vocabulary head (draft_lm_down: [n_embd, r], draft_lm_up: [r, n_vocab_draft])
-    struct ggml_tensor * dflash_lm_down = nullptr;
-    struct ggml_tensor * dflash_lm_up   = nullptr;
+    struct ggml_tensor *  dflash_lm_down = nullptr;
+    struct ggml_tensor *  dflash_lm_up   = nullptr;
+    struct ggml_context * ctx_slrh       = nullptr;
+    ggml_backend_buffer_t buf_slrh       = nullptr;
 
     struct ggml_tensor * lilicorr_token_proj          = nullptr;
     struct ggml_tensor * lilicorr_token_proj_b        = nullptr;

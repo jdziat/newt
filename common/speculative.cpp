@@ -1831,7 +1831,7 @@ public:
 
                 const int32_t max_depth = std::min<int32_t>((int32_t) slots.size(), dp.n_max > 0 ? dp.n_max : (int32_t) slots.size());
                 const int32_t n_max_cap = std::min<int32_t>(GGML_TREE_MAX_NODES, params.tree_nodes);
-                const int32_t max_nodes = (dp.n_max > 0) ? std::min<int32_t>(n_max_cap, dp.n_max + 1) : n_max_cap;
+                const int32_t max_nodes = n_max_cap;
 
                 if (max_depth >= 1 && max_nodes >= 2) {
                     struct cand_t {
@@ -8829,6 +8829,28 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         llama_lowrank_head * head = common_speculative_load_lowrank_head(lr_path.c_str());
         if (head != nullptr) {
             result->lowrank_head.reset(head);
+            if (params.draft.ctx_dft != nullptr) {
+                const auto info = llama_lowrank_head_get_info(head);
+                size_t u_bytes = 0, v_bytes = 0;
+                const void * u_ptr = llama_lowrank_head_u_data(head, &u_bytes);
+                const void * v_ptr = llama_lowrank_head_v_data(head, &v_bytes);
+                int32_t slrh_top_k = -1; // auto: 128-row exact GPU shortlist rerank if output.weight present, else 0
+                if (const char * env_tk = std::getenv("LLAMA_SLRH_TOP_K")) {
+                    if (env_tk[0] != '\0') {
+                        slrh_top_k = std::max<int32_t>(0, std::atoi(env_tk));
+                    }
+                }
+                llama_model * model_dft = const_cast<llama_model *>(llama_get_model(params.draft.ctx_dft));
+                if (model_dft && u_ptr && v_ptr) {
+                    if (!llama_model_attach_lowrank_head(
+                                model_dft,
+                                u_ptr, (int32_t) info.u_dtype,
+                                v_ptr, (int32_t) info.v_dtype,
+                                info.d_model, info.rank, info.n_vocab, slrh_top_k)) {
+                        LOG_WRN("%s: could not attach GPU EAGLE-4 SLRH to draft model (check d_model/n_vocab)\n", __func__);
+                    }
+                }
+            }
         }
     }
 
