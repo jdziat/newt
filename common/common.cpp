@@ -1462,7 +1462,7 @@ int tp_apply_common_guards(common_params & params) {
         }
     } else if (has_any_spec) {
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
-        n += tp_off(true, "speculative decoding other than --spec-type mtp / dspark / dflash / suffix (the draft runs on rank 0 only)");
+        n += tp_off(true, "speculative decoding other than --spec-type mtp / dspark / draft-dflash / draft-dflash2 / suffix (the draft runs on rank 0 only)");
     }
     n += tp_off(params.warmup, "the warmup run (warmup routes through every expert, a different graph on rank 0 only)");
     params.warmup = false;

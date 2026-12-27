@@ -138,6 +138,7 @@ struct alignas(8) ka_situ_t {
     float    s3;           // 80: up post-tanh scale
     float    b3;           // 84: up post-tanh bias
 };
+static_assert(sizeof(ka_situ_t) == 88, "ka_situ_t size");
 
 
 inline void append_bitcos_kernels(std::string & s) {

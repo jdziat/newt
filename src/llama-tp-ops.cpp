@@ -545,6 +545,7 @@ static void tp_allgather_topk_cb(ggml_tensor * dst, int ith, int /*nth*/, void *
     if (st->rank != 0) {
         if (!st->comm->send_to(0, local_kv.data(), n_pairs * sizeof(kv_pair))) {
             tp_fail_comm(s, "topk logits send failed");
+            return;
         }
         s->us += tp_now_us() - t0;
         s->calls++;

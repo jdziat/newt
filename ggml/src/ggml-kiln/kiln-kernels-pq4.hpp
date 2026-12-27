@@ -2225,6 +2225,8 @@ inline void append_mul_mat_id_w32_pq4_1_k512_r8_lds(std::string & s) {
   s_lshl_b32   s28, s2,  5
   s_lshl_b32   s32, s29, 3
   s_add_u32    s28, s28, s32              ; r0 = wg_x*32 + wave*8
+  s_cmp_ge_u32 s28, s17
+  s_cbranch_scc1 .Lmmidk5pq_exit
 
   s_mul_i32    s32, s3, s26
   s_mul_hi_u32 s33, s3, s26

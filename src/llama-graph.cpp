@@ -1624,6 +1624,13 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
+    const auto * mrecr = mctx->get_recr();
+    const int32_t cur_spec_tree_n = (params.ubatch.n_seqs == 1 && mrecr->get_spec_tree_n() > 0 &&
+                                     mrecr->get_spec_tree_n() == (int32_t) params.ubatch.n_seq_tokens)
+                                        ? mrecr->get_spec_tree_n()
+                                        : 0;
+    res &= (inp_rs->spec_tree_n == cur_spec_tree_n);
+
     return res;
 }
 

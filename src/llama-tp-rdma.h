@@ -435,7 +435,13 @@ struct tp_rdma_mesh {
                             err = "ibv_post_recv refill failed";
                             return false;
                         }
-                        if (ntohl(wcs[w].imm_data) == s_id && !recv_done[i]) {
+                        const uint32_t got_imm = ntohl(wcs[w].imm_data);
+                        if (got_imm != s_id) {
+                            err = "RDMA imm_data mismatch on " + peers[i].dev_name +
+                                  " (expected " + std::to_string(s_id) + ", got " + std::to_string(got_imm) + ")";
+                            return false;
+                        }
+                        if (!recv_done[i]) {
                             recv_done[i] = true;
                             rem--;
                         }
