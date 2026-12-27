@@ -274,6 +274,9 @@ extern "C" {
         GGML_TYPE_PQ3_0   = 48, // PolarQuant 3-bit (3.25 bpw, L2-norm + Hadamard, block=128)
         GGML_TYPE_PQ4_0   = 49, // PolarQuant 4-bit (4.25 bpw, L2-norm + Hadamard, nibble-packed, block=128)
         GGML_TYPE_PQ4_1   = 50, // PolarQuant 4-bit (4.125 bpw, QK=128, single scale)
+        GGML_TYPE_OSCAR2  = 51, // OSCAR INT2 rotated KV cache (2.25 bpw, QK=128)
+        GGML_TYPE_TQ2_QJL = 52, // TurboQuant 2-bit + 1-bit QJL KV cache (3.25 bpw, QK=128)
+        GGML_TYPE_TQ3_QJL = 53, // TurboQuant 3-bit + 1-bit QJL KV cache (4.25 bpw, QK=128)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };

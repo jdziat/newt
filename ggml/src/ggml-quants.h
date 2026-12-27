@@ -101,6 +101,30 @@ GGML_API void ggml_vec_dot_pq4_1_f32(int n, float * GGML_RESTRICT s, size_t bs,
         const void * GGML_RESTRICT vx, size_t bx,
         const void * GGML_RESTRICT vy, size_t by, int nrc);
 
+// OSCAR2: Online FWHT-128 rotated clipped INT2 KV cache (2.25 bpw, 36B / 128 elems)
+GGML_API void dequantize_row_oscar2(const block_oscar2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void quantize_row_oscar2_ref(const float * GGML_RESTRICT x, block_oscar2 * GGML_RESTRICT y, int64_t k);
+GGML_API size_t quantize_oscar2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix);
+GGML_API void ggml_vec_dot_oscar2_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc);
+
+// TQ2_QJL: TurboQuant 2-bit Lloyd-Max + 1-bit QJL KV cache (3.25 bpw, 52B / 128 elems)
+GGML_API void dequantize_row_tq2_qjl(const block_tq2_qjl * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void quantize_row_tq2_qjl_ref(const float * GGML_RESTRICT x, block_tq2_qjl * GGML_RESTRICT y, int64_t k);
+GGML_API size_t quantize_tq2_qjl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix);
+GGML_API void ggml_vec_dot_tq2_qjl_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc);
+
+// TQ3_QJL: TurboQuant 3-bit Lloyd-Max + 1-bit QJL KV cache (4.25 bpw, 68B / 128 elems)
+GGML_API void dequantize_row_tq3_qjl(const block_tq3_qjl * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void quantize_row_tq3_qjl_ref(const float * GGML_RESTRICT x, block_tq3_qjl * GGML_RESTRICT y, int64_t k);
+GGML_API size_t quantize_tq3_qjl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix);
+GGML_API void ggml_vec_dot_tq3_qjl_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc);
+
 GGML_API void dequantize_row_q2_K(const block_q2_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_q3_K(const block_q3_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_q4_K(const block_q4_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);

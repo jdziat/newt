@@ -347,19 +347,24 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
+        const bool self_rot_k = (type_k == GGML_TYPE_OSCAR2 || type_k == GGML_TYPE_TQ2_QJL || type_k == GGML_TYPE_TQ3_QJL);
+        const bool self_rot_v = (type_v == GGML_TYPE_OSCAR2 || type_v == GGML_TYPE_TQ2_QJL || type_v == GGML_TYPE_TQ3_QJL);
+
         bool attn_rot_k =
             !attn_rot_disable &&
+            !self_rot_k &&
             n_embd_head_k_all > 0 &&
             ggml_is_quantized(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for lightning indexer keys
-        if (model.lid_k_hdmd() && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
+        if (model.lid_k_hdmd() && !self_rot_k && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
             attn_rot_k = true;
         }
 
         const bool attn_rot_v =
             !attn_rot_disable &&
+            !self_rot_v &&
             n_embd_head_v_all > 0 &&
             ggml_is_quantized(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;

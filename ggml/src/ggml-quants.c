@@ -1276,6 +1276,520 @@ void ggml_vec_dot_pq4_1_f32(int n, float * GGML_RESTRICT s, size_t bs,
 }
 
 
+// -----------------------------------------------------------------------------
+// OSCAR2, TQ2_QJL, TQ3_QJL - Extreme KV-Cache Compression Block Types (QK=128)
+// -----------------------------------------------------------------------------
+
+static inline uint64_t kv_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static inline void kv_apply_signs_128(float * x, uint64_t seed, float scale) {
+    const uint64_t b0 = kv_splitmix64(seed);
+    const uint64_t b1 = kv_splitmix64(seed ^ 0x517cc1b727220a95ULL);
+    for (int i = 0; i < 64; ++i) {
+        x[i]      *= ((b0 >> i) & 1ULL) ? scale : -scale;
+        x[i + 64] *= ((b1 >> i) & 1ULL) ? scale : -scale;
+    }
+}
+
+static inline void kv_fwht_128_unnorm(float * x) {
+    for (int len = 1; len < 128; len <<= 1) {
+        const int step = len << 1;
+        for (int i = 0; i < 128; i += step) {
+            for (int j = 0; j < len; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + len];
+                x[i + j]       = a + b;
+                x[i + j + len] = a - b;
+            }
+        }
+    }
+}
+
+static inline void kv_fwht_128_norm(float * x) {
+    kv_fwht_128_unnorm(x);
+    const float inv_s = 0.08838834764831844f; // 1 / sqrt(128)
+    for (int i = 0; i < 128; ++i) {
+        x[i] *= inv_s;
+    }
+}
+
+static inline void kv_tq_rotate_128(float * x, uint64_t seed) {
+    kv_apply_signs_128(x, seed, 1.0f);
+    kv_fwht_128_norm(x);
+}
+
+static inline void kv_tq_unrotate_128(float * x, uint64_t seed) {
+    kv_fwht_128_unnorm(x);
+    kv_apply_signs_128(x, seed, 0.08838834764831844f);
+}
+
+static inline void kv_tq_jl_project_128(float * x, uint64_t seed) {
+    kv_apply_signs_128(x, seed, 1.0f);
+    kv_fwht_128_unnorm(x);
+}
+
+static inline void kv_tq_jl_adjoint_128(float * x, uint64_t seed) {
+    kv_fwht_128_unnorm(x);
+    kv_apply_signs_128(x, seed, 1.0f);
+}
+
+// --- OSCAR2 (QK=128, 36B = 2.25 bpw, 7.11x vs FP16) ---
+
+void quantize_row_oscar2_ref(const float * GGML_RESTRICT x, block_oscar2 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_OSCAR2 == 0);
+    const int64_t nb = k / QK_OSCAR2;
+
+    float rot[QK_OSCAR2];
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        memcpy(rot, x + ib * QK_OSCAR2, sizeof(rot));
+        kv_fwht_128_norm(rot);
+
+        double sum = 0.0;
+        double sum2 = 0.0;
+        for (int j = 0; j < QK_OSCAR2; ++j) {
+            sum  += (double) rot[j];
+            sum2 += (double) rot[j] * (double) rot[j];
+        }
+        const double mean = sum * (1.0 / 128.0);
+        const double var  = sum2 * (1.0 / 128.0) - mean * mean;
+        const float  sd   = (var > 0.0) ? sqrtf((float) var) : 0.0f;
+        const float  lo   = (float) mean - GGML_KV_OSCAR2_CLIP_SIGMA * sd;
+        const float  hi   = (float) mean + GGML_KV_OSCAR2_CLIP_SIGMA * sd;
+
+        const float scale = (hi > lo) ? (hi - lo) * (1.0f / 3.0f) : 0.0f;
+        const ggml_half h_scale = GGML_FP32_TO_FP16(scale);
+        const ggml_half h_zero  = GGML_FP32_TO_FP16(lo);
+        y[ib].scale = h_scale;
+        y[ib].zero  = h_zero;
+
+        const float rs    = GGML_FP16_TO_FP32(h_scale);
+        const float rz    = GGML_FP16_TO_FP32(h_zero);
+        const float inv_s = (rs > 1e-30f) ? (1.0f / rs) : 0.0f;
+
+        for (int j = 0; j < QK_OSCAR2; j += 4) {
+            uint8_t p = 0;
+            for (int c = 0; c < 4; ++c) {
+                int qi = (int) lrintf((rot[j + c] - rz) * inv_s);
+                if (qi < 0) qi = 0;
+                if (qi > 3) qi = 3;
+                p |= (uint8_t) ((uint32_t) qi << (c * 2));
+            }
+            y[ib].qs[j / 4] = p;
+        }
+    }
+}
+
+void dequantize_row_oscar2(const block_oscar2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_OSCAR2 == 0);
+    const int64_t nb = k / QK_OSCAR2;
+
+    float rot[QK_OSCAR2];
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float s = GGML_FP16_TO_FP32(x[ib].scale);
+        const float z = GGML_FP16_TO_FP32(x[ib].zero);
+        for (int j = 0; j < QK_OSCAR2; j += 4) {
+            const uint8_t p = x[ib].qs[j / 4];
+            rot[j + 0] = z + (float) ((p >> 0) & 3U) * s;
+            rot[j + 1] = z + (float) ((p >> 2) & 3U) * s;
+            rot[j + 2] = z + (float) ((p >> 4) & 3U) * s;
+            rot[j + 3] = z + (float) ((p >> 6) & 3U) * s;
+        }
+        kv_fwht_128_norm(rot);
+        memcpy(y + ib * QK_OSCAR2, rot, sizeof(rot));
+    }
+}
+
+size_t quantize_oscar2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix) {
+    GGML_UNUSED(imatrix);
+    quantize_row_oscar2_ref(src, (block_oscar2 *) dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_OSCAR2, n_per_row);
+}
+
+void ggml_vec_dot_oscar2_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    GGML_UNUSED(bs);
+    assert(n % QK_OSCAR2 == 0);
+
+    const block_oscar2 * x = (const block_oscar2 *) vx;
+    const float * y = (const float *) vy;
+    const int nblocks = n / QK_OSCAR2;
+
+    for (int row = 0; row < nrc; ++row) {
+        float sumf = 0.0f;
+        for (int ib = 0; ib < nblocks; ++ib) {
+            float q_rot[QK_OSCAR2];
+            memcpy(q_rot, y + ib * QK_OSCAR2, sizeof(q_rot));
+            kv_fwht_128_norm(q_rot);
+
+            const float sc = GGML_FP16_TO_FP32(x[ib].scale);
+            const float zr = GGML_FP16_TO_FP32(x[ib].zero);
+            for (int j = 0; j < QK_OSCAR2; j += 4) {
+                const uint8_t p = x[ib].qs[j / 4];
+                sumf += q_rot[j + 0] * (zr + (float) ((p >> 0) & 3U) * sc)
+                      + q_rot[j + 1] * (zr + (float) ((p >> 2) & 3U) * sc)
+                      + q_rot[j + 2] * (zr + (float) ((p >> 4) & 3U) * sc)
+                      + q_rot[j + 3] * (zr + (float) ((p >> 6) & 3U) * sc);
+            }
+        }
+        s[row] = sumf;
+        x = (const block_oscar2 *) ((const char *) x + bx);
+        y = (const float *) ((const char *) y + by);
+    }
+}
+
+// --- TQ2_QJL & TQ3_QJL (QK=128, 52B / 68B = 3.25 / 4.25 bpw) ---
+
+static const float KV_TQ_C2[4] = { -1.510418f, -0.452780f, 0.452780f, 1.510418f };
+static const float KV_TQ_B2[3] = { -0.981599f,  0.0f,      0.981599f };
+static const float KV_TQ_C3[8] = {
+    -2.151946f, -1.343909f, -0.756005f, -0.245094f,
+     0.245094f,  0.756005f,  1.343909f,  2.151946f
+};
+static const float KV_TQ_B3[7] = {
+    -1.747927f, -1.049957f, -0.500550f, 0.0f,
+     0.500550f,  1.049957f,  1.747927f
+};
+
+static inline uint8_t kv_tq_q2(float z) {
+    if (z < KV_TQ_B2[1]) return (z < KV_TQ_B2[0]) ? 0U : 1U;
+    return (z < KV_TQ_B2[2]) ? 2U : 3U;
+}
+
+static inline uint8_t kv_tq_q3(float z) {
+    if (z < KV_TQ_B3[3]) {
+        if (z < KV_TQ_B3[1]) return (z < KV_TQ_B3[0]) ? 0U : 1U;
+        return (z < KV_TQ_B3[2]) ? 2U : 3U;
+    }
+    if (z < KV_TQ_B3[5]) return (z < KV_TQ_B3[4]) ? 4U : 5U;
+    return (z < KV_TQ_B3[6]) ? 6U : 7U;
+}
+
+void quantize_row_tq2_qjl_ref(const float * GGML_RESTRICT x, block_tq2_qjl * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ2_QJL == 0);
+    const int64_t nb = k / QK_TQ2_QJL;
+    const float sqrt_d     = 11.313708498984761f;
+    const float inv_sqrt_d = 0.08838834764831844f;
+
+    float u[QK_TQ2_QJL];
+    float r[QK_TQ2_QJL];
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * src = x + ib * QK_TQ2_QJL;
+        double n2 = 0.0;
+        for (int j = 0; j < QK_TQ2_QJL; ++j) {
+            n2 += (double) src[j] * (double) src[j];
+        }
+        const float norm_x = sqrtf((float) n2);
+        if (norm_x <= 0.0f || !isfinite(norm_x)) {
+            memset(&y[ib], 0, sizeof(block_tq2_qjl));
+            continue;
+        }
+        memcpy(u, src, sizeof(u));
+        kv_tq_rotate_128(u, GGML_KV_TQ_ROT_SEED);
+        const float inv_nx = 1.0f / norm_x;
+        for (int j = 0; j < QK_TQ2_QJL; ++j) {
+            u[j] *= inv_nx;
+        }
+
+        double r2 = 0.0;
+        for (int j = 0; j < QK_TQ2_QJL; j += 4) {
+            uint8_t p = 0;
+            for (int c = 0; c < 4; ++c) {
+                const uint8_t qi = kv_tq_q2(u[j + c] * sqrt_d);
+                p |= (uint8_t) (qi << (c * 2));
+                const float rv = u[j + c] - KV_TQ_C2[qi] * inv_sqrt_d;
+                r[j + c] = rv;
+                r2 += (double) rv * (double) rv;
+            }
+            y[ib].qs[j / 4] = p;
+        }
+
+        const float norm_r = sqrtf((float) r2);
+        const bool nr_ok = (norm_r > 0.0f && isfinite(norm_r));
+        y[ib].norm_x = GGML_FP32_TO_FP16(norm_x);
+        y[ib].norm_r = GGML_FP32_TO_FP16(nr_ok ? norm_r : 0.0f);
+        if (!nr_ok) {
+            memset(y[ib].jl, 0, sizeof(y[ib].jl));
+        } else {
+            kv_tq_jl_project_128(r, GGML_KV_TQ_JL_SEED);
+            for (int j = 0; j < QK_TQ2_QJL; j += 8) {
+                uint8_t b = 0;
+                for (int c = 0; c < 8; ++c) {
+                    if (r[j + c] >= 0.0f) {
+                        b |= (uint8_t) (1U << c);
+                    }
+                }
+                y[ib].jl[j / 8] = b;
+            }
+        }
+    }
+}
+
+void dequantize_row_tq2_qjl(const block_tq2_qjl * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ2_QJL == 0);
+    const int64_t nb = k / QK_TQ2_QJL;
+    const float inv_sqrt_d   = 0.08838834764831844f;
+    const float qjl_v_factor = 0.79788456080286535588f / 128.0f; // sqrt(2/pi) / 128 (MMSE V)
+
+    float u[QK_TQ2_QJL];
+    float s[QK_TQ2_QJL];
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float nx = GGML_FP16_TO_FP32(x[ib].norm_x);
+        const float nr = GGML_FP16_TO_FP32(x[ib].norm_r);
+        if (nx == 0.0f) {
+            memset(y + ib * QK_TQ2_QJL, 0, sizeof(u));
+            continue;
+        }
+        for (int j = 0; j < QK_TQ2_QJL; j += 4) {
+            const uint8_t p = x[ib].qs[j / 4];
+            u[j + 0] = nx * inv_sqrt_d * KV_TQ_C2[(p >> 0) & 3U];
+            u[j + 1] = nx * inv_sqrt_d * KV_TQ_C2[(p >> 2) & 3U];
+            u[j + 2] = nx * inv_sqrt_d * KV_TQ_C2[(p >> 4) & 3U];
+            u[j + 3] = nx * inv_sqrt_d * KV_TQ_C2[(p >> 6) & 3U];
+        }
+        if (nr != 0.0f) {
+            const float rs = nx * nr * qjl_v_factor;
+            for (int j = 0; j < QK_TQ2_QJL; j += 8) {
+                const uint8_t b = x[ib].jl[j / 8];
+                for (int c = 0; c < 8; ++c) {
+                    s[j + c] = ((b >> c) & 1U) ? rs : -rs;
+                }
+            }
+            kv_tq_jl_adjoint_128(s, GGML_KV_TQ_JL_SEED);
+            for (int j = 0; j < QK_TQ2_QJL; ++j) {
+                u[j] += s[j];
+            }
+        }
+        kv_tq_unrotate_128(u, GGML_KV_TQ_ROT_SEED);
+        memcpy(y + ib * QK_TQ2_QJL, u, sizeof(u));
+    }
+}
+
+size_t quantize_tq2_qjl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix) {
+    GGML_UNUSED(imatrix);
+    quantize_row_tq2_qjl_ref(src, (block_tq2_qjl *) dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_TQ2_QJL, n_per_row);
+}
+
+void ggml_vec_dot_tq2_qjl_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    GGML_UNUSED(bs);
+    assert(n % QK_TQ2_QJL == 0);
+
+    const block_tq2_qjl * x = (const block_tq2_qjl *) vx;
+    const float * y = (const float *) vy;
+    const int nblocks = n / QK_TQ2_QJL;
+    const float inv_sqrt_d   = 0.08838834764831844f;
+    const float qjl_k_factor = 1.2533141373155002512f / 128.0f; // sqrt(pi/2) / 128 (unbiased K dot)
+
+    for (int row = 0; row < nrc; ++row) {
+        float sumf = 0.0f;
+        for (int ib = 0; ib < nblocks; ++ib) {
+            const float nx = GGML_FP16_TO_FP32(x[ib].norm_x);
+            if (nx == 0.0f) continue;
+            const float nr = GGML_FP16_TO_FP32(x[ib].norm_r);
+
+            float q_rot[QK_TQ2_QJL];
+            float q_jl[QK_TQ2_QJL];
+            memcpy(q_rot, y + ib * QK_TQ2_QJL, sizeof(q_rot));
+            kv_tq_rotate_128(q_rot, GGML_KV_TQ_ROT_SEED);
+            memcpy(q_jl, q_rot, sizeof(q_jl));
+            kv_tq_jl_project_128(q_jl, GGML_KV_TQ_JL_SEED);
+
+            float dot_q = 0.0f;
+            for (int j = 0; j < QK_TQ2_QJL; j += 4) {
+                const uint8_t p = x[ib].qs[j / 4];
+                dot_q += q_rot[j + 0] * KV_TQ_C2[(p >> 0) & 3U]
+                       + q_rot[j + 1] * KV_TQ_C2[(p >> 2) & 3U]
+                       + q_rot[j + 2] * KV_TQ_C2[(p >> 4) & 3U]
+                       + q_rot[j + 3] * KV_TQ_C2[(p >> 6) & 3U];
+            }
+            float dot_j = 0.0f;
+            if (nr != 0.0f) {
+                for (int j = 0; j < QK_TQ2_QJL; j += 8) {
+                    const uint8_t b = x[ib].jl[j / 8];
+                    for (int c = 0; c < 8; ++c) {
+                        dot_j += ((b >> c) & 1U) ? q_jl[j + c] : -q_jl[j + c];
+                    }
+                }
+            }
+            sumf += nx * (dot_q * inv_sqrt_d + nr * qjl_k_factor * dot_j);
+        }
+        s[row] = sumf;
+        x = (const block_tq2_qjl *) ((const char *) x + bx);
+        y = (const float *) ((const char *) y + by);
+    }
+}
+
+void quantize_row_tq3_qjl_ref(const float * GGML_RESTRICT x, block_tq3_qjl * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_QJL == 0);
+    const int64_t nb = k / QK_TQ3_QJL;
+    const float sqrt_d     = 11.313708498984761f;
+    const float inv_sqrt_d = 0.08838834764831844f;
+
+    float u[QK_TQ3_QJL];
+    float r[QK_TQ3_QJL];
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * src = x + ib * QK_TQ3_QJL;
+        double n2 = 0.0;
+        for (int j = 0; j < QK_TQ3_QJL; ++j) {
+            n2 += (double) src[j] * (double) src[j];
+        }
+        const float norm_x = sqrtf((float) n2);
+        if (norm_x <= 0.0f || !isfinite(norm_x)) {
+            memset(&y[ib], 0, sizeof(block_tq3_qjl));
+            continue;
+        }
+        memcpy(u, src, sizeof(u));
+        kv_tq_rotate_128(u, GGML_KV_TQ_ROT_SEED);
+        const float inv_nx = 1.0f / norm_x;
+        for (int j = 0; j < QK_TQ3_QJL; ++j) {
+            u[j] *= inv_nx;
+        }
+
+        double r2 = 0.0;
+        uint8_t * out_p = y[ib].qs;
+        for (int j = 0; j < QK_TQ3_QJL; j += 8) {
+            uint32_t w = 0;
+            for (int c = 0; c < 8; ++c) {
+                const uint8_t qi = kv_tq_q3(u[j + c] * sqrt_d);
+                w |= ((uint32_t) qi << (c * 3));
+                const float rv = u[j + c] - KV_TQ_C3[qi] * inv_sqrt_d;
+                r[j + c] = rv;
+                r2 += (double) rv * (double) rv;
+            }
+            out_p[0] = (uint8_t) (w & 0xFFU);
+            out_p[1] = (uint8_t) ((w >> 8) & 0xFFU);
+            out_p[2] = (uint8_t) ((w >> 16) & 0xFFU);
+            out_p += 3;
+        }
+
+        const float norm_r = sqrtf((float) r2);
+        const bool nr_ok = (norm_r > 0.0f && isfinite(norm_r));
+        y[ib].norm_x = GGML_FP32_TO_FP16(norm_x);
+        y[ib].norm_r = GGML_FP32_TO_FP16(nr_ok ? norm_r : 0.0f);
+        if (!nr_ok) {
+            memset(y[ib].jl, 0, sizeof(y[ib].jl));
+        } else {
+            kv_tq_jl_project_128(r, GGML_KV_TQ_JL_SEED);
+            for (int j = 0; j < QK_TQ3_QJL; j += 8) {
+                uint8_t b = 0;
+                for (int c = 0; c < 8; ++c) {
+                    if (r[j + c] >= 0.0f) {
+                        b |= (uint8_t) (1U << c);
+                    }
+                }
+                y[ib].jl[j / 8] = b;
+            }
+        }
+    }
+}
+
+void dequantize_row_tq3_qjl(const block_tq3_qjl * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_QJL == 0);
+    const int64_t nb = k / QK_TQ3_QJL;
+    const float inv_sqrt_d   = 0.08838834764831844f;
+    const float qjl_v_factor = 0.79788456080286535588f / 128.0f; // sqrt(2/pi) / 128 (MMSE V)
+
+    float u[QK_TQ3_QJL];
+    float s[QK_TQ3_QJL];
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float nx = GGML_FP16_TO_FP32(x[ib].norm_x);
+        const float nr = GGML_FP16_TO_FP32(x[ib].norm_r);
+        if (nx == 0.0f) {
+            memset(y + ib * QK_TQ3_QJL, 0, sizeof(u));
+            continue;
+        }
+        const uint8_t * in_p = x[ib].qs;
+        for (int j = 0; j < QK_TQ3_QJL; j += 8) {
+            const uint32_t w = (uint32_t) in_p[0] | ((uint32_t) in_p[1] << 8) | ((uint32_t) in_p[2] << 16);
+            in_p += 3;
+            for (int c = 0; c < 8; ++c) {
+                u[j + c] = nx * inv_sqrt_d * KV_TQ_C3[(w >> (c * 3)) & 7U];
+            }
+        }
+        if (nr != 0.0f) {
+            const float rs = nx * nr * qjl_v_factor;
+            for (int j = 0; j < QK_TQ3_QJL; j += 8) {
+                const uint8_t b = x[ib].jl[j / 8];
+                for (int c = 0; c < 8; ++c) {
+                    s[j + c] = ((b >> c) & 1U) ? rs : -rs;
+                }
+            }
+            kv_tq_jl_adjoint_128(s, GGML_KV_TQ_JL_SEED);
+            for (int j = 0; j < QK_TQ3_QJL; ++j) {
+                u[j] += s[j];
+            }
+        }
+        kv_tq_unrotate_128(u, GGML_KV_TQ_ROT_SEED);
+        memcpy(y + ib * QK_TQ3_QJL, u, sizeof(u));
+    }
+}
+
+size_t quantize_tq3_qjl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix) {
+    GGML_UNUSED(imatrix);
+    quantize_row_tq3_qjl_ref(src, (block_tq3_qjl *) dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_TQ3_QJL, n_per_row);
+}
+
+void ggml_vec_dot_tq3_qjl_f32(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    GGML_UNUSED(bs);
+    assert(n % QK_TQ3_QJL == 0);
+
+    const block_tq3_qjl * x = (const block_tq3_qjl *) vx;
+    const float * y = (const float *) vy;
+    const int nblocks = n / QK_TQ3_QJL;
+    const float inv_sqrt_d   = 0.08838834764831844f;
+    const float qjl_k_factor = 1.2533141373155002512f / 128.0f;
+
+    for (int row = 0; row < nrc; ++row) {
+        float sumf = 0.0f;
+        for (int ib = 0; ib < nblocks; ++ib) {
+            const float nx = GGML_FP16_TO_FP32(x[ib].norm_x);
+            if (nx == 0.0f) continue;
+            const float nr = GGML_FP16_TO_FP32(x[ib].norm_r);
+
+            float q_rot[QK_TQ3_QJL];
+            float q_jl[QK_TQ3_QJL];
+            memcpy(q_rot, y + ib * QK_TQ3_QJL, sizeof(q_rot));
+            kv_tq_rotate_128(q_rot, GGML_KV_TQ_ROT_SEED);
+            memcpy(q_jl, q_rot, sizeof(q_jl));
+            kv_tq_jl_project_128(q_jl, GGML_KV_TQ_JL_SEED);
+
+            float dot_q = 0.0f;
+            const uint8_t * in_p = x[ib].qs;
+            for (int j = 0; j < QK_TQ3_QJL; j += 8) {
+                const uint32_t w = (uint32_t) in_p[0] | ((uint32_t) in_p[1] << 8) | ((uint32_t) in_p[2] << 16);
+                in_p += 3;
+                for (int c = 0; c < 8; ++c) {
+                    dot_q += q_rot[j + c] * KV_TQ_C3[(w >> (c * 3)) & 7U];
+                }
+            }
+            float dot_j = 0.0f;
+            if (nr != 0.0f) {
+                for (int j = 0; j < QK_TQ3_QJL; j += 8) {
+                    const uint8_t b = x[ib].jl[j / 8];
+                    for (int c = 0; c < 8; ++c) {
+                        dot_j += ((b >> c) & 1U) ? q_jl[j + c] : -q_jl[j + c];
+                    }
+                }
+            }
+            sumf += nx * (dot_q * inv_sqrt_d + nr * qjl_k_factor * dot_j);
+        }
+        s[row] = sumf;
+        x = (const block_tq3_qjl *) ((const char *) x + bx);
+        y = (const float *) ((const char *) y + by);
+    }
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //
@@ -6556,6 +7070,33 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                 const block_pq4_1 * q = (const block_pq4_1 *) data;
                 for (size_t i = 0; i < nb; ++i) {
                     if (!validate_fp16(q[i].dr, i)) {
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_OSCAR2:
+            {
+                const block_oscar2 * q = (const block_oscar2 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].scale, i) || !validate_fp16(q[i].zero, i)) {
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_TQ2_QJL:
+            {
+                const block_tq2_qjl * q = (const block_tq2_qjl *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].norm_x, i) || !validate_fp16(q[i].norm_r, i)) {
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_TQ3_QJL:
+            {
+                const block_tq3_qjl * q = (const block_tq3_qjl *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].norm_x, i) || !validate_fp16(q[i].norm_r, i)) {
                         return false;
                     }
                 }

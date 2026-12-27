@@ -25,6 +25,8 @@
 #include "kiln-kernels-bitcos.hpp"
 #include "kiln-kernels-zaya.hpp"
 #include "kiln-kernels-inkling.hpp"
+#include "kiln-kernels-kv-compress.hpp"
+#include "kiln-kernels-kv-graph.hpp"
 
 namespace ggml_kiln {
 
@@ -3481,6 +3483,8 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
     append_bitcos_kernels(s);
     append_zaya_mega_kernels(s);
     append_inkling_kernels(s);
+    append_kv_compress_kernels(s);
+    s += get_kv_graph_kernels_asm();
     return s;
 }
 

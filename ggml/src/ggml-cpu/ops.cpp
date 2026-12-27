@@ -824,6 +824,9 @@ void ggml_compute_forward_add(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_OSCAR2:
+        case GGML_TYPE_TQ2_QJL:
+        case GGML_TYPE_TQ3_QJL:
             {
                 ggml_compute_forward_add_q_f32(params, dst);
             } break;
@@ -1283,6 +1286,9 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_OSCAR2:
+        case GGML_TYPE_TQ2_QJL:
+        case GGML_TYPE_TQ3_QJL:
             {
                 ggml_compute_forward_add1_q_f32(params, dst);
             } break;
@@ -5478,6 +5484,9 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_OSCAR2:
+        case GGML_TYPE_TQ2_QJL:
+        case GGML_TYPE_TQ3_QJL:
             {
                 ggml_compute_forward_out_prod_q_f32(params, dst);
             } break;
@@ -6198,6 +6207,9 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_PQ3_0:
         case GGML_TYPE_PQ4_0:
         case GGML_TYPE_PQ4_1:
+        case GGML_TYPE_OSCAR2:
+        case GGML_TYPE_TQ2_QJL:
+        case GGML_TYPE_TQ3_QJL:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
