@@ -579,7 +579,8 @@ struct common_params_speculative {
             } else if (t == COMMON_SPECULATIVE_TYPE_SUFFIX) {
                 n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(suffix.n_max, 0, 64));
             } else if (t == COMMON_SPECULATIVE_TYPE_TIDAR) {
-                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::min<int32_t>(GGML_TREE_MAX_NODES - 1, 64));
+                const int32_t q_max = std::clamp(draft.tree_nodes > 1 ? draft.tree_nodes : 64, 8, GGML_TREE_MAX_NODES);
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) (q_max - 1));
             }
         }
         return n_rs;
