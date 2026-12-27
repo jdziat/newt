@@ -4175,12 +4175,12 @@ inline void append_bitcos_kernels(std::string & s) {
 
 ; =========================================================================
 ; 12. inkling_sconv_d3_mN_f32: 2D-chunked multi-token causal ShortConv (d_conv=3, M>=1)
-;     + state update (CPY or Kw rollback SET_ROWS) + residual + scale + optional trailing residual ADD!
+;     + 4-way batched x/res loads & zero-shift register pipeline + state update + residual + scale
 ;     grid = { ceil(C/64), ceil(M/32) [or 1 if in-place], 1 }, wg = { 64, 1, 1 }
 ; =========================================================================
 .kernel inkling_sconv_d3_mN_f32
   .workgroup_id x y
-  .vgprs 16
+  .vgprs 28
   .sgprs 44
   .lds 0
   .kernarg_size 88
@@ -4268,6 +4268,95 @@ inline void append_bitcos_kernels(std::string & s) {
   v_add_f32_e32   v11, 1.0, v11           ; w3 + 1.0f (folds residual + x)
 
   s_mov_b32 s27, s35                      ; t = t_start
+  s_min_u32 s40, s36, s30                 ; fast_end = min(t_end, t_start_save)
+
+  ; 4-way pipelined fast loop (no rollback needed, up to 8 loads in flight, 100% in-place safe!)
+.Linksm_lp4:
+  s_add_u32 s31, s27, 4
+  s_cmp_le_u32 s31, s40
+  s_cbranch_scc0 .Linksm_lp
+
+  global_load_b32 v12, v4, s[4:5]         ; x[t+0]
+  s_add_u32  s4,  s4,  s20
+  s_addc_u32 s5,  s5,  0
+  global_load_b32 v16, v4, s[4:5]         ; x[t+1]
+  s_add_u32  s4,  s4,  s20
+  s_addc_u32 s5,  s5,  0
+  global_load_b32 v17, v4, s[4:5]         ; x[t+2]
+  s_add_u32  s4,  s4,  s20
+  s_addc_u32 s5,  s5,  0
+  global_load_b32 v18, v4, s[4:5]         ; x[t+3]
+  s_add_u32  s4,  s4,  s20
+  s_addc_u32 s5,  s5,  0
+
+  s_cmp_eq_u32 s24, 0
+  s_cbranch_scc1 .Linksm_lp4_nores_ld
+  global_load_b32 v13, v4, s[14:15]       ; res[t+0]
+  s_add_u32  s14, s14, s22
+  s_addc_u32 s15, s15, 0
+  global_load_b32 v19, v4, s[14:15]       ; res[t+1]
+  s_add_u32  s14, s14, s22
+  s_addc_u32 s15, s15, 0
+  global_load_b32 v20, v4, s[14:15]       ; res[t+2]
+  s_add_u32  s14, s14, s22
+  s_addc_u32 s15, s15, 0
+  global_load_b32 v21, v4, s[14:15]       ; res[t+3]
+  s_add_u32  s14, s14, s22
+  s_addc_u32 s15, s15, 0
+.Linksm_lp4_nores_ld:
+  s_waitcnt vmcnt(0)
+
+  ; Zero-shift register convolution for t+0..t+3
+  v_mul_f32_e32  v22, v5,  v8
+  v_fmac_f32_e32 v22, v6,  v9
+  v_fmac_f32_e32 v22, v7,  v10
+  v_fmac_f32_e32 v22, v12, v11
+  v_mul_f32_e32  v22, s19, v22
+
+  v_mul_f32_e32  v23, v6,  v8
+  v_fmac_f32_e32 v23, v7,  v9
+  v_fmac_f32_e32 v23, v12, v10
+  v_fmac_f32_e32 v23, v16, v11
+  v_mul_f32_e32  v23, s19, v23
+
+  v_mul_f32_e32  v24, v7,  v8
+  v_fmac_f32_e32 v24, v12, v9
+  v_fmac_f32_e32 v24, v16, v10
+  v_fmac_f32_e32 v24, v17, v11
+  v_mul_f32_e32  v24, s19, v24
+
+  v_mul_f32_e32  v25, v12, v8
+  v_fmac_f32_e32 v25, v16, v9
+  v_fmac_f32_e32 v25, v17, v10
+  v_fmac_f32_e32 v25, v18, v11
+  v_mul_f32_e32  v25, s19, v25
+
+  s_cmp_eq_u32 s24, 0
+  s_cbranch_scc1 .Linksm_lp4_nores_add
+  v_add_f32_e32 v22, v22, v13
+  v_add_f32_e32 v23, v23, v19
+  v_add_f32_e32 v24, v24, v20
+  v_add_f32_e32 v25, v25, v21
+.Linksm_lp4_nores_add:
+  global_store_b32 v4, v22, s[12:13]
+  s_add_u32  s12, s12, s21
+  s_addc_u32 s13, s13, 0
+  global_store_b32 v4, v23, s[12:13]
+  s_add_u32  s12, s12, s21
+  s_addc_u32 s13, s13, 0
+  global_store_b32 v4, v24, s[12:13]
+  s_add_u32  s12, s12, s21
+  s_addc_u32 s13, s13, 0
+  global_store_b32 v4, v25, s[12:13]
+  s_add_u32  s12, s12, s21
+  s_addc_u32 s13, s13, 0
+
+  v_mov_b32_e32 v5, v16
+  v_mov_b32_e32 v6, v17
+  v_mov_b32_e32 v7, v18
+  s_add_u32 s27, s27, 4
+  s_branch .Linksm_lp4
+
 .Linksm_lp:
   s_cmp_lt_u32 s27, s36
   s_cbranch_scc0 .Linksm_st_state
@@ -5157,13 +5246,13 @@ inline void append_bitcos_kernels(std::string & s) {
 ; =========================================================================
 ; 18. inkling_sconv_tree_d3_mN_f32: Tree-causal ShortConv (d_conv=3, M=1..64)
 ;     LDS-cached [prev(0..2), x(3..3+M-1)] -> branchless tap lookup, 100% in-place safe
-;     + per-node snapshot slot store + residual + scale + optional trailing residual ADD
+;     + 8-way batched x staging + 4-way unrolled tap/res pipelining + b64 snapshot stores
 ;     grid = { ceil(C/64), 1, 1 }, wg = { 64, 1, 1 }, lds = 17152 (67 * 64 * 4)
 ; =========================================================================
 .kernel inkling_sconv_tree_d3_mN_f32
   .workgroup_id x
-  .vgprs 20
-  .sgprs 44
+  .vgprs 28
+  .sgprs 48
   .lds 17152
   .kernarg_size 96
   .max_workgroup_size 64
@@ -5204,12 +5293,53 @@ inline void append_bitcos_kernels(std::string & s) {
   ds_store_b32 v15, v6 offset:256
   ds_store_b32 v15, v7 offset:512
 
-  ; Stage x[0..M-1] into LDS slots 3..3+M-1 (100% safe for in-place dst_out == x)
+  ; Stage x[0..M-1] into LDS slots 3..3+M-1 (8-way batched, 100% safe for in-place dst_out == x)
   s_mov_b32 s30, 0                        ; t = 0
   s_mov_b32 s32, s4                       ; cur_x_lo
   s_mov_b32 s33, s5                       ; cur_x_hi
   s_mov_b32 s31, 768                      ; lds_slot_off = 3 * 256
-.Linkst_stage:
+.Linkst_stage8:
+  s_add_u32 s34, s30, 8
+  s_cmp_le_u32 s34, s21
+  s_cbranch_scc0 .Linkst_stage1
+  global_load_b32 v12, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v20, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v21, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v22, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v23, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v24, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v25, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v26, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  v_add_nc_u32_e32 v16, s31, v15
+  s_waitcnt vmcnt(0)
+  ds_store_b32 v16, v12
+  ds_store_b32 v16, v20 offset:256
+  ds_store_b32 v16, v21 offset:512
+  ds_store_b32 v16, v22 offset:768
+  ds_store_b32 v16, v23 offset:1024
+  ds_store_b32 v16, v24 offset:1280
+  ds_store_b32 v16, v25 offset:1536
+  ds_store_b32 v16, v26 offset:1792
+  s_add_u32  s31, s31, 2048
+  s_add_u32  s30, s30, 8
+  s_branch .Linkst_stage8
+.Linkst_stage1:
   s_cmp_lt_u32 s30, s21
   s_cbranch_scc0 .Linkst_stage_done
   global_load_b32  v12, v4, s[32:33]
@@ -5220,7 +5350,7 @@ inline void append_bitcos_kernels(std::string & s) {
   s_addc_u32 s33, s33, 0
   s_add_u32  s31, s31, 256
   s_add_u32  s30, s30, 1
-  s_branch .Linkst_stage
+  s_branch .Linkst_stage1
 .Linkst_stage_done:
   s_waitcnt lgkmcnt(0)
 
@@ -5228,6 +5358,178 @@ inline void append_bitcos_kernels(std::string & s) {
   s_mov_b32 s30, 0                        ; u = 0
   s_mov_b32 s38, s10                      ; cur_slot_lo
   s_mov_b32 s39, s11                      ; cur_slot_hi
+
+  ; 4-way unrolled main loop: 1 s_load_b128 + 4 overlapped res loads + b64 snapshot stores
+.Linkst_lp4:
+  s_add_u32 s34, s30, 4
+  s_cmp_le_u32 s34, s21
+  s_cbranch_scc0 .Linkst_lp
+
+  s_lshl_b32 s31, s30, 2                  ; u * 4 (16B aligned)
+  s_load_b128 s[40:43], s[16:17], s31     ; packed taps[u..u+3]
+  s_cmp_eq_u32 s36, 0
+  s_cbranch_scc1 .Linkst_lp4_nores_ld
+  global_load_b32 v13, v4, s[14:15]
+  s_add_u32  s14, s14, s26
+  s_addc_u32 s15, s15, 0
+  global_load_b32 v20, v4, s[14:15]
+  s_add_u32  s14, s14, s26
+  s_addc_u32 s15, s15, 0
+  global_load_b32 v21, v4, s[14:15]
+  s_add_u32  s14, s14, s26
+  s_addc_u32 s15, s15, 0
+  global_load_b32 v22, v4, s[14:15]
+  s_add_u32  s14, s14, s26
+  s_addc_u32 s15, s15, 0
+.Linkst_lp4_nores_ld:
+  s_waitcnt lgkmcnt(0)
+
+  ; j = 0 (u + 0, s40 -> v23)
+  s_and_b32        s35, s40, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v16, s35, v15
+  s_lshr_b32       s35, s40, 8
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v17, s35, v15
+  s_lshr_b32       s35, s40, 16
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v18, s35, v15
+  s_add_u32        s35, s30, 3
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v19, s35, v15
+  ds_load_b32 v5,  v16
+  ds_load_b32 v6,  v17
+  ds_load_b32 v7,  v18
+  ds_load_b32 v12, v19
+  s_waitcnt lgkmcnt(0)
+  v_mul_f32_e32  v23, v5,  v8
+  v_fmac_f32_e32 v23, v6,  v9
+  v_fmac_f32_e32 v23, v7,  v10
+  v_fmac_f32_e32 v23, v12, v11
+  v_mul_f32_e32  v23, s23, v23
+  global_store_b64 v2, v[6:7], s[38:39]
+  global_store_b32 v2, v12,    s[38:39] offset:8
+  s_add_u32  s38, s38, s18
+  s_addc_u32 s39, s39, s19
+
+  ; j = 1 (u + 1, s41 -> v24)
+  s_and_b32        s35, s41, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v16, s35, v15
+  s_lshr_b32       s35, s41, 8
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v17, s35, v15
+  s_lshr_b32       s35, s41, 16
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v18, s35, v15
+  s_add_u32        s35, s30, 4
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v19, s35, v15
+  ds_load_b32 v5,  v16
+  ds_load_b32 v6,  v17
+  ds_load_b32 v7,  v18
+  ds_load_b32 v12, v19
+  s_waitcnt lgkmcnt(0)
+  v_mul_f32_e32  v24, v5,  v8
+  v_fmac_f32_e32 v24, v6,  v9
+  v_fmac_f32_e32 v24, v7,  v10
+  v_fmac_f32_e32 v24, v12, v11
+  v_mul_f32_e32  v24, s23, v24
+  global_store_b64 v2, v[6:7], s[38:39]
+  global_store_b32 v2, v12,    s[38:39] offset:8
+  s_add_u32  s38, s38, s18
+  s_addc_u32 s39, s39, s19
+
+  ; j = 2 (u + 2, s42 -> v25)
+  s_and_b32        s35, s42, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v16, s35, v15
+  s_lshr_b32       s35, s42, 8
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v17, s35, v15
+  s_lshr_b32       s35, s42, 16
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v18, s35, v15
+  s_add_u32        s35, s30, 5
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v19, s35, v15
+  ds_load_b32 v5,  v16
+  ds_load_b32 v6,  v17
+  ds_load_b32 v7,  v18
+  ds_load_b32 v12, v19
+  s_waitcnt lgkmcnt(0)
+  v_mul_f32_e32  v25, v5,  v8
+  v_fmac_f32_e32 v25, v6,  v9
+  v_fmac_f32_e32 v25, v7,  v10
+  v_fmac_f32_e32 v25, v12, v11
+  v_mul_f32_e32  v25, s23, v25
+  global_store_b64 v2, v[6:7], s[38:39]
+  global_store_b32 v2, v12,    s[38:39] offset:8
+  s_add_u32  s38, s38, s18
+  s_addc_u32 s39, s39, s19
+
+  ; j = 3 (u + 3, s43 -> v26)
+  s_and_b32        s35, s43, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v16, s35, v15
+  s_lshr_b32       s35, s43, 8
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v17, s35, v15
+  s_lshr_b32       s35, s43, 16
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v18, s35, v15
+  s_add_u32        s35, s30, 6
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v19, s35, v15
+  ds_load_b32 v5,  v16
+  ds_load_b32 v6,  v17
+  ds_load_b32 v7,  v18
+  ds_load_b32 v12, v19
+  s_waitcnt lgkmcnt(0)
+  v_mul_f32_e32  v26, v5,  v8
+  v_fmac_f32_e32 v26, v6,  v9
+  v_fmac_f32_e32 v26, v7,  v10
+  v_fmac_f32_e32 v26, v12, v11
+  v_mul_f32_e32  v26, s23, v26
+  global_store_b64 v2, v[6:7], s[38:39]
+  global_store_b32 v2, v12,    s[38:39] offset:8
+  s_add_u32  s38, s38, s18
+  s_addc_u32 s39, s39, s19
+
+  ; Add all 4 residuals (already in flight across all 4 j steps!) & store 4 outputs
+  s_cmp_eq_u32 s36, 0
+  s_cbranch_scc1 .Linkst_lp4_nores_add
+  s_waitcnt vmcnt(0)
+  v_add_f32_e32 v23, v23, v13
+  v_add_f32_e32 v24, v24, v20
+  v_add_f32_e32 v25, v25, v21
+  v_add_f32_e32 v26, v26, v22
+.Linkst_lp4_nores_add:
+  global_store_b32 v4, v23, s[12:13]
+  s_add_u32  s12, s12, s25
+  s_addc_u32 s13, s13, 0
+  global_store_b32 v4, v24, s[12:13]
+  s_add_u32  s12, s12, s25
+  s_addc_u32 s13, s13, 0
+  global_store_b32 v4, v25, s[12:13]
+  s_add_u32  s12, s12, s25
+  s_addc_u32 s13, s13, 0
+  global_store_b32 v4, v26, s[12:13]
+  s_add_u32  s12, s12, s25
+  s_addc_u32 s13, s13, 0
+
+  s_add_u32 s30, s30, 4
+  s_branch .Linkst_lp4
+
+  ; Tail loop for M % 4 != 0
 .Linkst_lp:
   s_cmp_lt_u32 s30, s21
   s_cbranch_scc0 .Linkst_exit
@@ -5260,23 +5562,21 @@ inline void append_bitcos_kernels(std::string & s) {
   ds_load_b32 v6,  v17
   ds_load_b32 v7,  v18
   ds_load_b32 v12, v19
-  s_waitcnt lgkmcnt(0) vmcnt(0)
+  s_waitcnt lgkmcnt(0)
 
   v_mul_f32_e32  v14, v5,  v8
   v_fmac_f32_e32 v14, v6,  v9
   v_fmac_f32_e32 v14, v7,  v10
   v_fmac_f32_e32 v14, v12, v11
   v_mul_f32_e32  v14, s23, v14
+  global_store_b64 v2, v[6:7], s[38:39]
+  global_store_b32 v2, v12,    s[38:39] offset:8
   s_cmp_eq_u32 s36, 0
   s_cbranch_scc1 .Linkst_nores_add
+  s_waitcnt vmcnt(0)
   v_add_f32_e32  v14, v14, v13
 .Linkst_nores_add:
   global_store_b32 v4, v14, s[12:13]
-
-  ; Snapshot slot u: [v6 (t1), v7 (t2), v12 (x_u)]
-  global_store_b32 v2, v6,  s[38:39]
-  global_store_b32 v2, v7,  s[38:39] offset:4
-  global_store_b32 v2, v12, s[38:39] offset:8
 
   s_add_u32  s12, s12, s25                ; dst_out += out_nb1
   s_addc_u32 s13, s13, 0
@@ -5293,13 +5593,13 @@ inline void append_bitcos_kernels(std::string & s) {
 ; =========================================================================
 ; 19. inkling_dsconv_tree_d3_mN_f32: Tree-causal dynamic ShortConv (d_conv=3, M=1..64)
 ;     LDS-cached [prev(0..2), x(3..3+M-1)] -> branchless tap lookup, 100% in-place safe
-;     + per-node snapshot slot store + static+dynamic taps + residual + scale
+;     + 8-way batched x staging + 2-way unrolled tap/dyn pipelining + b64 snapshot stores
 ;     grid = { ceil(C/64), 1, 1 }, wg = { 64, 1, 1 }, lds = 17152 (67 * 64 * 4)
 ; =========================================================================
 .kernel inkling_dsconv_tree_d3_mN_f32
   .workgroup_id x
-  .vgprs 28
-  .sgprs 44
+  .vgprs 32
+  .sgprs 48
   .lds 17152
   .kernarg_size 96
   .max_workgroup_size 64
@@ -5340,11 +5640,53 @@ inline void append_bitcos_kernels(std::string & s) {
   ds_store_b32 v24, v6 offset:256
   ds_store_b32 v24, v7 offset:512
 
+  ; 8-way batched x staging into LDS
   s_mov_b32 s30, 0
   s_mov_b32 s32, s4
   s_mov_b32 s33, s5
   s_mov_b32 s31, 768
-.Linkdst_stage:
+.Linkdst_stage8:
+  s_add_u32 s34, s30, 8
+  s_cmp_le_u32 s34, s21
+  s_cbranch_scc0 .Linkdst_stage1
+  global_load_b32 v12, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v16, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v17, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v18, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v19, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v20, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v21, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  global_load_b32 v22, v4, s[32:33]
+  s_add_u32  s32, s32, s24
+  s_addc_u32 s33, s33, 0
+  v_add_nc_u32_e32 v25, s31, v24
+  s_waitcnt vmcnt(0)
+  ds_store_b32 v25, v12
+  ds_store_b32 v25, v16 offset:256
+  ds_store_b32 v25, v17 offset:512
+  ds_store_b32 v25, v18 offset:768
+  ds_store_b32 v25, v19 offset:1024
+  ds_store_b32 v25, v20 offset:1280
+  ds_store_b32 v25, v21 offset:1536
+  ds_store_b32 v25, v22 offset:1792
+  s_add_u32  s31, s31, 2048
+  s_add_u32  s30, s30, 8
+  s_branch .Linkdst_stage8
+.Linkdst_stage1:
   s_cmp_lt_u32 s30, s21
   s_cbranch_scc0 .Linkdst_stage_done
   global_load_b32  v12, v4, s[32:33]
@@ -5355,13 +5697,110 @@ inline void append_bitcos_kernels(std::string & s) {
   s_addc_u32 s33, s33, 0
   s_add_u32  s31, s31, 256
   s_add_u32  s30, s30, 1
-  s_branch .Linkdst_stage
+  s_branch .Linkdst_stage1
 .Linkdst_stage_done:
   s_waitcnt lgkmcnt(0)
 
   s_mov_b32 s30, 0                        ; u = 0
   s_mov_b32 s38, s12                      ; cur_slot_lo
   s_mov_b32 s39, s13                      ; cur_slot_hi
+
+  ; 2-way unrolled main loop: 1 s_load_b64 + 2 overlapped dyn global_load_b128 + b64 snapshot stores
+.Linkdst_lp2:
+  s_add_u32 s34, s30, 2
+  s_cmp_le_u32 s34, s21
+  s_cbranch_scc0 .Linkdst_lp
+
+  s_lshl_b32 s31, s30, 2                  ; u * 4 (8B aligned)
+  s_load_b64 s[40:41], s[16:17], s31      ; taps[u], taps[u+1]
+  global_load_b128 v[16:19], v15, s[10:11] ; dyn[0..3, h, u]
+  s_add_u32  s10, s10, s26
+  s_addc_u32 s11, s11, 0
+  global_load_b128 v[28:31], v15, s[10:11] ; dyn[0..3, h, u+1]
+  s_add_u32  s10, s10, s26
+  s_addc_u32 s11, s11, 0
+  s_waitcnt lgkmcnt(0)
+
+  ; j = 0 (u + 0, s40, dyn v[16:19])
+  s_and_b32        s35, s40, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v25, s35, v24
+  s_lshr_b32       s35, s40, 8
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v26, s35, v24
+  s_lshr_b32       s35, s40, 16
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v27, s35, v24
+  s_add_u32        s35, s30, 3
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v13, s35, v24
+  ds_load_b32 v5,  v25
+  ds_load_b32 v6,  v26
+  ds_load_b32 v7,  v27
+  ds_load_b32 v12, v13
+  s_waitcnt lgkmcnt(0) vmcnt(0)
+
+  v_add_f32_e32  v20, v8,  v19
+  v_add_f32_e32  v21, v9,  v18
+  v_add_f32_e32  v22, v10, v17
+  v_add_f32_e32  v23, v11, v16
+  v_mul_f32_e32  v14, v5,  v20
+  v_fmac_f32_e32 v14, v6,  v21
+  v_fmac_f32_e32 v14, v7,  v22
+  v_fmac_f32_e32 v14, v12, v23
+  v_mul_f32_e32  v14, s23, v14
+  global_store_b32 v4, v14, s[14:15]
+  global_store_b64 v2, v[6:7], s[38:39]
+  global_store_b32 v2, v12,    s[38:39] offset:8
+  s_add_u32  s14, s14, s25
+  s_addc_u32 s15, s15, 0
+  s_add_u32  s38, s38, s18
+  s_addc_u32 s39, s39, s19
+
+  ; j = 1 (u + 1, s41, dyn v[28:31] already loaded!)
+  s_and_b32        s35, s41, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v25, s35, v24
+  s_lshr_b32       s35, s41, 8
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v26, s35, v24
+  s_lshr_b32       s35, s41, 16
+  s_and_b32        s35, s35, 0xff
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v27, s35, v24
+  s_add_u32        s35, s30, 4
+  s_lshl_b32       s35, s35, 8
+  v_add_nc_u32_e32 v13, s35, v24
+  ds_load_b32 v5,  v25
+  ds_load_b32 v6,  v26
+  ds_load_b32 v7,  v27
+  ds_load_b32 v12, v13
+  s_waitcnt lgkmcnt(0)
+
+  v_add_f32_e32  v20, v8,  v31
+  v_add_f32_e32  v21, v9,  v30
+  v_add_f32_e32  v22, v10, v29
+  v_add_f32_e32  v23, v11, v28
+  v_mul_f32_e32  v14, v5,  v20
+  v_fmac_f32_e32 v14, v6,  v21
+  v_fmac_f32_e32 v14, v7,  v22
+  v_fmac_f32_e32 v14, v12, v23
+  v_mul_f32_e32  v14, s23, v14
+  global_store_b32 v4, v14, s[14:15]
+  global_store_b64 v2, v[6:7], s[38:39]
+  global_store_b32 v2, v12,    s[38:39] offset:8
+  s_add_u32  s14, s14, s25
+  s_addc_u32 s15, s15, 0
+  s_add_u32  s38, s38, s18
+  s_addc_u32 s39, s39, s19
+
+  s_add_u32 s30, s30, 2
+  s_branch .Linkdst_lp2
+
+  ; Tail loop for odd M
 .Linkdst_lp:
   s_cmp_lt_u32 s30, s21
   s_cbranch_scc0 .Linkdst_exit
@@ -5403,9 +5842,8 @@ inline void append_bitcos_kernels(std::string & s) {
   v_mul_f32_e32  v14, s23, v14
   global_store_b32 v4, v14, s[14:15]
 
-  global_store_b32 v2, v6,  s[38:39]
-  global_store_b32 v2, v7,  s[38:39] offset:4
-  global_store_b32 v2, v12, s[38:39] offset:8
+  global_store_b64 v2, v[6:7], s[38:39]
+  global_store_b32 v2, v12,    s[38:39] offset:8
 
   s_add_u32  s14, s14, s25                ; dst_out += out_nb1
   s_addc_u32 s15, s15, 0
