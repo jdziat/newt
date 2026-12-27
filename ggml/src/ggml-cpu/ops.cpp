@@ -12894,6 +12894,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int32_t tree_meta   = ggml_get_op_params_i32(dst, 3);
     const int32_t n_tree      = tree_meta & 0xff;
     const int32_t n_rep_idx   = (tree_meta >> 8) & 0xff;
+    const int32_t rep_str     = (tree_meta >> 16) & 0xf;
+    const int32_t eff_stride  = (rep_str > 1) ? rep_str : 1;
+    const int32_t n_rep_steps = n_rep_idx * eff_stride;
     const int8_t  * tree_parents = (n_tree > 0 && n_tree == n_tokens) ? (((const int8_t  *) dst->op_params) + 16) : nullptr;
     const uint8_t * rep_indices  = (n_rep_idx > 0)                    ? (((const uint8_t *) dst->op_params) + GGML_GDN_REP_PARAMS_OFFSET) : nullptr;
 
@@ -12976,7 +12979,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
 
             for (int64_t t = 0; t < n_r; t++) {
-                const int64_t pt = (rep_indices && t < n_rep_idx) ? (int64_t) rep_indices[t] : t;
+                const int64_t pt = (rep_indices && t < n_rep_steps)
+                    ? ((int64_t) rep_indices[t / eff_stride] * eff_stride + (t % eff_stride))
+                    : t;
                 GGML_ASSERT(pt >= 0 && pt < n_pend);
                 const float * k_d    = (const float *) (pk  + pt*src_pk->nb[2]);
                 const float * v_d    = (const float *) (pv  + pt*src_pv->nb[2]);

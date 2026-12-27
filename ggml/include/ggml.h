@@ -54,7 +54,7 @@
 
 // Speculative tree verification op_params layout shared across CPU, KILN, and CUDA:
 // - SSM_CONV:        [0..3] meta (n_nodes | dil<<8), [4..131] int8_t parents[128]
-// - GATED_DELTA_NET: [0..15] K, n_pend, keep, meta (n_nodes | n_rep_idx<<8),
+// - GATED_DELTA_NET: [0..15] K, n_pend, keep, meta (n_nodes | n_rep_idx<<8 | rep_stride<<16 | half_v<<20),
 //                    [16..143] int8_t parents[128], [144..159] uint8_t rep_idx[16]
 #define GGML_TREE_MAX_NODES         128
 #define GGML_GDN_REP_PARAMS_OFFSET  144
@@ -3412,6 +3412,20 @@ extern "C" {
             struct ggml_tensor * tensor,
             const int32_t      * indices,
             int32_t              n_indices);
+
+    // Strided replay indices for multi-step Householder GDP (e.g. stride=3 expands each token index u
+    // into pending slots [u*stride .. u*stride + stride - 1], supporting up to 16 tokens * stride steps).
+    GGML_API void ggml_set_gdn_rep_indices_strided(
+            struct ggml_tensor * tensor,
+            const int32_t      * indices,
+            int32_t              n_indices,
+            int32_t              stride);
+
+    // Mark that value columns [S_v/2 .. S_v-1] are zero-padded and unused (e.g. NemoChonk v=64, d=128),
+    // allowing backends to skip computing the upper half of state columns.
+    GGML_API void ggml_set_gdn_half_v(
+            struct ggml_tensor * tensor,
+            bool                 half_v);
 
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only

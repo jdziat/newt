@@ -590,12 +590,13 @@ struct kiln_device_state {
     size_t            wsum_ids_sz = 0;
 
     static constexpr int32_t kGdnTreeMaxNodes = 64; // gated_delta_net_tree_d128_c4_f32 (41,472 B LDS)
+    static constexpr int32_t kGdnMaxRepSteps  = 48; // up to 16 accepted tokens * r=3 Householder steps
     struct alignas(64) tree_meta_gpu_t {
         uint32_t taps_slots[4][GGML_TREE_MAX_NODES]; // 0x000..0x7ff: up to 4 (nc, dil) tap tables (2048 B)
         int8_t   parents[GGML_TREE_MAX_NODES];       // 0x800..0x87f: GDN tree parents[0..127] (128 B)
-        uint32_t rep_n;                              // 0x880..0x883: dynamic GDN replay_idx count (0..16)
+        uint32_t rep_n;                              // 0x880..0x883: dynamic GDN replay_idx count (0..48)
         uint32_t rep_pad[3];                         // 0x884..0x88f
-        uint8_t  rep_idx[16];                        // 0x890..0x89f: GDN replay_idx pending slot indices
+        uint8_t  rep_idx[kGdnMaxRepSteps];           // 0x890..0x8bf: GDN replay_idx pending slot indices
     };
     static_assert(sizeof(tree_meta_gpu_t) == 2240, "tree_meta_gpu_t size");
     static_assert(sizeof(tree_meta_gpu_t) <= 4096, "tree_meta_gpu_t fits in 4 KiB tree_meta_bo");
@@ -3056,9 +3057,16 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) || v->nb[0] != sizeof(float)) return false;
             if (!ggml_is_contiguous(g) || !ggml_is_contiguous(beta) || !ggml_is_contiguous(st)) return false;
             const int32_t tree_meta = ggml_get_op_params_i32(op, 3);
-            const int32_t n_tree = tree_meta & 0xff;
+            const int32_t n_tree    = tree_meta & 0xff;
+            const int32_t n_rep_idx = (tree_meta >> 8) & 0xff;
+            const int32_t rep_str   = (tree_meta >> 16) & 0xf;
+            const int32_t eff_str   = (rep_str > 1) ? rep_str : 1;
             if (n_tree > 0) {
                 if (S_v != 128 || K != 1 || g->ne[0] != 1 || n_tree != v->ne[2] || n_tree > kiln_device_state::kGdnTreeMaxNodes) return false;
+            }
+            if (n_rep_idx > 0) {
+                if (op->src[6] == nullptr || S_v != 128 || K != 1 || g->ne[0] != 1 ||
+                    n_rep_idx > 16 || n_rep_idx * eff_str > kiln_device_state::kGdnMaxRepSteps) return false;
             }
             return fits_u32(v->ne[1]) && fits_u32(v->ne[2]) && fits_g12_yz(v->ne[3], is_gfx12) &&
                    fits_u32_size(q->nb[1]) && fits_u32_size(q->nb[2]) && fits_u32_size(q->nb[3]) &&
@@ -8318,6 +8326,8 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             const int32_t tree_meta   = ggml_get_op_params_i32(op, 3);
             const int32_t n_tree      = tree_meta & 0xff;
             const int32_t n_rep_idx   = (tree_meta >> 8) & 0xff;
+            const bool    half_v      = (((tree_meta >> 20) & 1) != 0) && (S_v == 128u);
+            const uint32_t gdn_c4_gz  = half_v ? 2u : 4u;
 
             if (has_replay) {
                 const struct ggml_tensor * pk    = op->src[6];
@@ -8370,7 +8380,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                     rka.meta_va                 = state->tree_meta_va + offsetof(kiln_device_state::tree_meta_gpu_t, rep_n);
                     kiln_gpu_buffer * rbufs[7] = { bonr, bopk, bopv, bopgb, bos, bod, state->tree_meta_bo };
                     int rrc = launch_async_locked(state, state->kernels.gated_delta_net_replay_idx_d128_c4_f32,
-                                                  256u, H, B, &rka, rbufs, 7u, 4, 4u);
+                                                  256u, H, B, &rka, rbufs, 7u, 4, gdn_c4_gz);
                     if (rrc != 0) return GGML_STATUS_FAILED;
                 } else {
                     ggml_kiln::ka_gated_delta_net_t rka = {};
@@ -8461,7 +8471,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                 tka.meta_va = state->tree_meta_va + offsetof(kiln_device_state::tree_meta_gpu_t, parents);
                 kiln_gpu_buffer * bufs[8] = { boq, bok, bov, bog, bob, has_replay ? bod : bos, bod, state->tree_meta_bo };
                 int rc = launch_async_locked(state, state->kernels.gated_delta_net_tree_d128_c4_f32,
-                                             256u, H, B, &tka, bufs, 8u, has_replay ? 2 : 4, 4u);
+                                             256u, H, B, &tka, bufs, 8u, has_replay ? 2 : 4, gdn_c4_gz);
                 return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
             }
 
@@ -8470,7 +8480,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                                      S_v == 128u && K <= 1u && g->ne[0] == 1 && T >= 1u);
             int rc = use_gdn_c4
                 ? launch_async_locked(state, state->kernels.gated_delta_net_d128_c4_f32,
-                                      256u, H, B, &ka, bufs, 7u, has_replay ? 2 : 4, 4u)
+                                      256u, H, B, &ka, bufs, 7u, has_replay ? 2 : 4, gdn_c4_gz)
                 : launch_async_locked(state, state->kernels.gated_delta_net_f32,
                                       128u, H, B, &ka, bufs, 7u, has_replay ? 2 : 4, div_ceil_u32(S_v, 4u));
             return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -10375,6 +10385,9 @@ static bool prepare_tree_meta_locked(kiln_device_state * state,
             const int32_t meta      = ggml_get_op_params_i32(n, 3);
             const int32_t n_tree    = meta & 0xff;
             const int32_t n_rep_idx = (meta >> 8) & 0xff;
+            const int32_t rep_str   = (meta >> 16) & 0xf;
+            const int32_t eff_str   = (rep_str > 1) ? rep_str : 1;
+            const int32_t n_rep_tot = n_rep_idx * eff_str;
             if (n_tree > 0 || n_rep_idx > 0) {
                 out_has_tree = true;
                 if (n_tree > 0 && n_tree <= kiln_device_state::kGdnTreeMaxNodes) {
@@ -10387,21 +10400,36 @@ static bool prepare_tree_meta_locked(kiln_device_state * state,
                         out_can_replay = false;
                     }
                 }
-                if (n_rep_idx > 0 && n_rep_idx <= 16) {
+                if (n_rep_idx > 0 && n_rep_idx <= 16 && n_rep_tot <= kiln_device_state::kGdnMaxRepSteps) {
                     const uint8_t * ridx = reinterpret_cast<const uint8_t *>(n->op_params) + GGML_GDN_REP_PARAMS_OFFSET;
-                    if (!have_gdn_rep) {
-                        host_meta.rep_n = static_cast<uint32_t>(n_rep_idx);
-                        std::memcpy(host_meta.rep_idx, ridx, static_cast<size_t>(n_rep_idx));
-                        gdn_rep_n = n_rep_idx;
+                    uint8_t exp_ridx[kiln_device_state::kGdnMaxRepSteps];
+                    bool ridx_ok = true;
+                    for (int r = 0; r < n_rep_idx && ridx_ok; ++r) {
+                        const uint32_t base = static_cast<uint32_t>(ridx[r]) * static_cast<uint32_t>(eff_str);
+                        for (int st = 0; st < eff_str; ++st) {
+                            const uint32_t idx = base + static_cast<uint32_t>(st);
+                            if (idx > 255u) {
+                                ridx_ok = false;
+                                break;
+                            }
+                            exp_ridx[r * eff_str + st] = static_cast<uint8_t>(idx);
+                        }
+                    }
+                    if (!ridx_ok) {
+                        out_can_replay = false;
+                    } else if (!have_gdn_rep) {
+                        host_meta.rep_n = static_cast<uint32_t>(n_rep_tot);
+                        std::memcpy(host_meta.rep_idx, exp_ridx, static_cast<size_t>(n_rep_tot));
+                        gdn_rep_n = n_rep_tot;
                         have_gdn_rep = true;
                         state->tree_use_rep_idx = true;
-                    } else if (gdn_rep_n != n_rep_idx || std::memcmp(host_meta.rep_idx, ridx, static_cast<size_t>(n_rep_idx)) != 0) {
+                    } else if (gdn_rep_n != n_rep_tot || std::memcmp(host_meta.rep_idx, exp_ridx, static_cast<size_t>(n_rep_tot)) != 0) {
                         out_can_replay = false;
                     }
                 } else if (n_tree > 0 && n->src[9] != nullptr && n->src[9]->buffer != nullptr &&
                            ggml_backend_buffer_is_host(n->src[9]->buffer) && n->src[9]->data != nullptr) {
                     const int32_t lin_rep = *reinterpret_cast<const int32_t *>(n->src[9]->data);
-                    if (lin_rep >= 0 && lin_rep <= 16) {
+                    if (lin_rep >= 0 && lin_rep <= kiln_device_state::kGdnMaxRepSteps) {
                         if (!have_gdn_rep) {
                             host_meta.rep_n = static_cast<uint32_t>(lin_rep);
                             for (int r = 0; r < lin_rep; ++r) host_meta.rep_idx[r] = static_cast<uint8_t>(r);
@@ -10472,7 +10500,7 @@ static void build_cgraph_hash128(const struct ggml_cgraph * cgraph,
             if (op == GGML_OP_SSM_CONV && (masked_op[0] & 0xffu) > 0u) {
                 for (int oi = 1; oi < kOpParamU32s; ++oi) masked_op[oi] = 0u;
             } else if (op == GGML_OP_GATED_DELTA_NET && ((masked_op[3] & 0xffffu) > 0u)) {
-                masked_op[3] = (masked_op[3] & 0xffu) | (tree_use_rep_idx ? 0x100u : 0u);
+                masked_op[3] = (masked_op[3] & 0x001f00ffu) | (tree_use_rep_idx ? 0x100u : 0u);
                 for (int oi = 4; oi < kOpParamU32s; ++oi) masked_op[oi] = 0u;
             }
         }

@@ -45,6 +45,9 @@ LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, b
 // reducer instead of an unweighted stream mean. Returns false if the model has no hc_head reducer.
 LLAMA_API bool llama_set_embeddings_layer_inp_hc_gated(struct llama_context * ctx, bool value);
 
+// Number of token rows captured in llama_get_embeddings_layer_inp(ctx, lid) by the last process call.
+LLAMA_API int32_t llama_get_embeddings_layer_inp_n_tokens(const struct llama_context * ctx, uint32_t lid);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

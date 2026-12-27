@@ -9062,23 +9062,45 @@ void ggml_set_tree_parents(
     }
 }
 
-void ggml_set_gdn_rep_indices(
+void ggml_set_gdn_rep_indices_strided(
         struct ggml_tensor * tensor,
         const int32_t      * indices,
-        int32_t              n_indices) {
+        int32_t              n_indices,
+        int32_t              stride) {
     GGML_ASSERT(tensor != NULL && tensor->op == GGML_OP_GATED_DELTA_NET);
     GGML_ASSERT(n_indices >= 0 && n_indices <= 16);
+    GGML_ASSERT(stride >= 1 && stride <= 15);
     int32_t meta = ggml_get_op_params_i32(tensor, 3);
-    meta = (meta & ~0xff00) | ((n_indices & 0xff) << 8);
+    meta = (meta & ~0x000fff00) | ((n_indices & 0xff) << 8) | ((stride & 0xf) << 16);
     ggml_set_op_params_i32(tensor, 3, meta);
     uint8_t * dst = ((uint8_t *) tensor->op_params) + GGML_GDN_REP_PARAMS_OFFSET;
     for (int32_t i = 0; i < n_indices; ++i) {
-        GGML_ASSERT(indices != NULL && indices[i] >= 0 && indices[i] < 256);
+        GGML_ASSERT(indices != NULL && indices[i] >= 0 && indices[i] * stride + (stride - 1) < 256);
         dst[i] = (uint8_t) indices[i];
     }
     for (int32_t i = n_indices; i < 16; ++i) {
         dst[i] = 0;
     }
+}
+
+void ggml_set_gdn_rep_indices(
+        struct ggml_tensor * tensor,
+        const int32_t      * indices,
+        int32_t              n_indices) {
+    ggml_set_gdn_rep_indices_strided(tensor, indices, n_indices, 1);
+}
+
+void ggml_set_gdn_half_v(
+        struct ggml_tensor * tensor,
+        bool                 half_v) {
+    GGML_ASSERT(tensor != NULL && tensor->op == GGML_OP_GATED_DELTA_NET);
+    int32_t meta = ggml_get_op_params_i32(tensor, 3);
+    if (half_v) {
+        meta |= (1 << 20);
+    } else {
+        meta &= ~(1 << 20);
+    }
+    ggml_set_op_params_i32(tensor, 3, meta);
 }
 
 struct ggml_tensor * ggml_gated_delta_net(

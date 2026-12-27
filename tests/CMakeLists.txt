@@ -2596,3 +2596,10 @@ target_link_libraries(test-fly-verify PRIVATE llama-common llama ggml Threads::T
 add_test(NAME test-fly-verify COMMAND $<TARGET_FILE:test-fly-verify>)
 set_property(TEST test-fly-verify PROPERTY LABELS main)
 
+# test-dflash-train-parity - Batch-invariance, MHA/GQA per-head attention, NeoX RoPE, and DFLARE parity vs dflash.cpp
+add_executable(test-dflash-train-parity test-dflash-train-parity.cpp)
+target_compile_features(test-dflash-train-parity PRIVATE cxx_std_17)
+target_link_libraries(test-dflash-train-parity PRIVATE ggml Threads::Threads)
+add_test(NAME test-dflash-train-parity COMMAND $<TARGET_FILE:test-dflash-train-parity>)
+set_property(TEST test-dflash-train-parity PROPERTY LABELS main)
+

@@ -738,10 +738,28 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     if (n_seqs == 1) {
         const auto & tree_rep = mctx->get_rs_tree_rep(0);
         const int32_t n_tree_cur = mctx->get_spec_tree_n();
+        const int64_t n_steps = std::max<int64_t>(1, n_rep_stride);
+        std::vector<int32_t> p_exp;
+        const bool have_tree = (spec_tree_n > 0 && n_tree_cur == spec_tree_n && (int64_t) spec_tree_n * n_steps <= GGML_TREE_MAX_NODES);
+        if (have_tree && n_steps > 1) {
+            const int32_t * parents = mctx->get_spec_tree_parents();
+            p_exp.resize((size_t) ((int64_t) spec_tree_n * n_steps), -1);
+            for (int32_t u = 0; u < spec_tree_n; ++u) {
+                const int32_t pu = parents[u];
+                p_exp[(size_t) (u * n_steps)] = (pu < 0) ? -1 : (pu * (int32_t) n_steps + (int32_t) (n_steps - 1));
+                for (int64_t st = 1; st < n_steps; ++st) {
+                    p_exp[(size_t) (u * n_steps + st)] = u * (int32_t) n_steps + (int32_t) (st - 1);
+                }
+            }
+        }
         for (ggml_tensor * gdn : tree_gdn_nodes) {
-            ggml_set_gdn_rep_indices(gdn, tree_rep.empty() ? nullptr : tree_rep.data(), (int32_t) tree_rep.size());
-            if (spec_tree_n > 0 && n_tree_cur == spec_tree_n) {
-                ggml_set_tree_parents(gdn, mctx->get_spec_tree_parents(), spec_tree_n);
+            ggml_set_gdn_rep_indices_strided(gdn, tree_rep.empty() ? nullptr : tree_rep.data(), (int32_t) tree_rep.size(), (int32_t) n_steps);
+            if (have_tree) {
+                if (n_steps == 1) {
+                    ggml_set_tree_parents(gdn, mctx->get_spec_tree_parents(), spec_tree_n);
+                } else {
+                    ggml_set_tree_parents(gdn, p_exp.data(), (int32_t) p_exp.size());
+                }
             }
         }
     }
