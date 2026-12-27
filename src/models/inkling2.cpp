@@ -246,8 +246,10 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
+    const bool use_tree = inp->spec_tree_n > 0 && n_seqs == 1 && n_seq_tokens == inp->spec_tree_n && (!dynamic || inp->tree_lag_ids != nullptr);
+
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
-    if (inp->spec_tree_n > 0 && n_seqs == 1 && n_seq_tokens == inp->spec_tree_n) {
+    if (use_tree) {
         ggml_set_tree_parents(out, inp->mctx->get_spec_tree_parents(), inp->spec_tree_n);
         inp->tree_conv_nodes.push_back({ out, 1 });
     }
@@ -258,7 +260,6 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
         dynamic = ggml_reshape_3d(ctx0, dynamic, n_conv, n_heads, n_tokens);
 
-        const bool use_tree = inp->spec_tree_n > 0 && n_seqs == 1 && n_seq_tokens == inp->spec_tree_n && inp->tree_lag_ids != nullptr;
         ggml_tensor * x_t = use_tree
             ? ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, x, n_conv - 1 + n_seq_tokens, n_channels)))
             : nullptr;

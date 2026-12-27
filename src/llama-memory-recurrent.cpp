@@ -295,9 +295,9 @@ bool llama_memory_recurrent::commit_spec_tree(llama_seq_id seq_id, const int32_t
         return true;
     }
     // Snapshot-slot commit for non-replay recurrent models (e.g. Inkling-2):
-    // build_conv_state_store wrote node u's post-node conv history into rollback slot u.
+    // build_conv_state_store wrote node u's post-node conv history into rollback slot u (0..cell.rs_max).
     const int32_t u_last = path_nodes[n_path - 1];
-    if (u_last < 0 || (uint32_t) u_last > n_rs_seq) {
+    if (u_last < 0 || cell.rs_max == 0 || (uint32_t) u_last > cell.rs_max || (uint32_t) u_last > n_rs_seq) {
         return false;
     }
     cell.pos    = pos_start + n_path - 1;
