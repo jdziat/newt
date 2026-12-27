@@ -388,7 +388,7 @@ int main(int argc, char ** argv) {
                 batch.pos[t]       = ctx_pos + t;
                 batch.n_seq_id[t]  = 1;
                 batch.seq_id[t][0] = 0;
-                batch.logits[t]    = use_layer_inp ? 1 : (t == batch_size - 1 ? 1 : 0);
+                batch.logits[t]    = (t == batch_size - 1 ? 1 : 0);
             }
             batch.n_tokens = batch_size;
 
