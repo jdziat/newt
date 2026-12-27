@@ -1037,8 +1037,13 @@ public:
                 return;
             }
             const int64_t t_rd0 = st->prof_every > 0 ? tp_now_us() : 0;
+            uint16_t * f16_in = nullptr;
             if (is_f16) {
-                read_wc_u16(buf16.data(), host.stage + slot * slot_stride, n);
+                f16_in = st->comm->rdma_tx_buf(n);
+                if (!f16_in) {
+                    f16_in = buf16.data();
+                }
+                read_wc_u16(f16_in, host.stage + slot * slot_stride, n);
             } else {
                 read_wc(buf.data(), host.stage + slot * slot_stride, n);
             }
@@ -1051,7 +1056,7 @@ public:
                 const int64_t call = st->test_n_allreduce_seen.fetch_add(1);
                 if (call == st->test_overflow_call.load() && st->rank == st->test_overflow_rank.load()) {
                     if (is_f16) {
-                        buf16[0] = 0x7c00u; // +Inf in IEEE F16
+                        f16_in[0] = 0x7c00u; // +Inf in IEEE F16
                     } else {
                         buf[0] = st->test_overflow_value.load();
                     }
@@ -1062,7 +1067,7 @@ public:
             bool ok = false;
             if (is_f16) {
                 uint16_t * res16 = (uint16_t *) (host.result + slot * slot_stride);
-                ok = st->comm->allreduce_sum_f16_raw(buf16.data(), res16, n);
+                ok = st->comm->allreduce_sum_f16_raw(f16_in, res16, n);
                 if (!ok && st->comm->overflow_failed()) {
                     st->note_nonfinite(st->comm->last_error() + " (GPU all-reduce site " + std::to_string(site) + ")");
                     st->comm->clear_overflow();

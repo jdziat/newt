@@ -1606,6 +1606,15 @@ llama_model::~llama_model() {
     if (ctx_shortcut) {
         ggml_free(ctx_shortcut);
     }
+    if (buf_tp_moe) {
+        ggml_backend_buffer_free(buf_tp_moe);
+        buf_tp_moe = nullptr;
+    }
+    if (ctx_tp_moe) {
+        ggml_free(ctx_tp_moe);
+        ctx_tp_moe = nullptr;
+    }
+    tp_moe_expert_table = nullptr;
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
@@ -1898,8 +1907,9 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
 }
 
 void llama_model::tp_setup(const tp_model_config & cfg, tp_shard_context & tpc, const llama_model_loader * ml) {
-    if (arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_NEMOCHONK) {
-        throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, qwen4exp and nemochonk only (got ") + llm_arch_name(arch) + ")");
+    if (arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP &&
+        arch != LLM_ARCH_NEMOCHONK && arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP) {
+        throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, qwen4exp, nemochonk, and inkling2 only (got ") + llm_arch_name(arch) + ")");
     }
     if (cfg.n_ranks < 1 || cfg.rank < 0 || cfg.rank >= cfg.n_ranks) {
         throw std::runtime_error("tp: bad rank " + std::to_string(cfg.rank) + " of " + std::to_string(cfg.n_ranks));
@@ -1981,6 +1991,27 @@ void llama_model::tp_setup(const tp_model_config & cfg, tp_shard_context & tpc, 
         if (cfg.n_ranks > 1) {
             hparams.tp_n_head_local    = (uint32_t) tp_split_counts(g.n_head, cfg.n_ranks, shares, 1)[cfg.rank];
             hparams.tp_q4x_gdn_k_local = (uint32_t) tp_split_counts(g.gdn_k_heads, cfg.n_ranks, shares, 1)[cfg.rank];
+        }
+    } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        tp_q4x_geom & g  = tpc.q4x;
+        g.n_head         = (int) hparams.n_head();
+        g.n_head_kv      = (int) hparams.n_head_kv();
+        g.head_dim       = (int) hparams.n_embd_head_k();
+        g.replicate_attn = true;
+        g.moe_ep_tp      = true;
+        g.is_inkling2    = true;
+        tpc.has_q4x      = true;
+        tpc.n_main_layers = (int) hparams.n_layer();
+        if (cfg.n_ranks > 1) {
+            hparams.tp_n_head_local = hparams.n_head();
+            const auto ec = tp_split_counts(hparams.n_expert, cfg.n_ranks, shares, 1);
+            int64_t eb = 0;
+            for (int r = 0; r < cfg.rank; ++r) {
+                eb += ec[r];
+            }
+            hparams.tp_moe_expert_begin = (uint32_t) eb;
+            hparams.tp_moe_expert_count = (uint32_t) ec[cfg.rank];
+            hparams.tp_n_ff_exp_local   = hparams.n_ff_exp();
         }
     } else {
         hparams.tp_n_head_local = cfg.n_ranks > 1 ? (uint32_t) tp_head_counts(tpc.n_head, cfg.n_ranks, shares)[cfg.rank] : 0;
@@ -3433,8 +3464,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // Tensor parallelism: shards are read through the read path, so the file is never mapped
     if (ml.tp_active()) {
-        if (!ml.tp->ep && arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_NEMOCHONK) {
-            throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, qwen4exp and nemochonk only (got ") + llm_arch_name(arch) + ")");
+        if (!ml.tp->ep && arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP &&
+            arch != LLM_ARCH_NEMOCHONK && arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP) {
+            throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, qwen4exp, nemochonk, and inkling2 only (got ") + llm_arch_name(arch) + ")");
         }
         ml.use_mmap = false;
         if (ml.tp->n_head <= 0) {
@@ -4125,6 +4157,50 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
+    // Expert-sharded MoE TP: remap super-expert global IDs to local [0, e_count) (non-local -> -2)
+    // and build a device-resident [e_count] lookup table {e_begin, ..., e_end - 1} for GPU routing.
+    if (hparams.tp_moe_expert_count > 0 && hparams.tp_moe_expert_count < hparams.n_expert && !ml.no_alloc) {
+        const int32_t eb = (int32_t) hparams.tp_moe_expert_begin;
+        const int32_t ec = (int32_t) hparams.tp_moe_expert_count;
+        const int32_t ee = eb + ec;
+        for (auto & kv : littlebit) {
+            if (kv.second.se_ids != nullptr) {
+                const int64_t n_se = kv.second.se_ids->ne[0];
+                std::vector<int32_t> sv((size_t) n_se);
+                ggml_backend_tensor_get(kv.second.se_ids, sv.data(), 0, (size_t) n_se * sizeof(int32_t));
+                int n_local_se = 0;
+                for (int64_t k = 0; k < n_se; ++k) {
+                    if (sv[(size_t) k] >= eb && sv[(size_t) k] < ee) {
+                        sv[(size_t) k] -= eb;
+                        n_local_se++;
+                    } else {
+                        sv[(size_t) k] = -2;
+                    }
+                }
+                if (n_local_se == 0) {
+                    kv.second.se_ids     = nullptr;
+                    kv.second.se_weights = nullptr;
+                } else {
+                    ggml_backend_tensor_set(kv.second.se_ids, sv.data(), 0, (size_t) n_se * sizeof(int32_t));
+                }
+            }
+        }
+        ggml_backend_buffer_type_t tbl_buft = ggml_backend_cpu_buffer_type();
+        if (!layers.empty() && layers[0].ffn_gate_inp != nullptr && layers[0].ffn_gate_inp->buffer != nullptr) {
+            tbl_buft = ggml_backend_buffer_get_type(layers[0].ffn_gate_inp->buffer);
+        }
+        ggml_init_params tp_p = { ggml_tensor_overhead() * 4, nullptr, true };
+        ctx_tp_moe = ggml_init(tp_p);
+        tp_moe_expert_table = ggml_new_tensor_1d(ctx_tp_moe, GGML_TYPE_I32, ec);
+        ggml_set_name(tp_moe_expert_table, "tp_moe_expert_table");
+        buf_tp_moe = ggml_backend_alloc_ctx_tensors_from_buft(ctx_tp_moe, tbl_buft);
+        std::vector<int32_t> tbl((size_t) ec);
+        for (int32_t k = 0; k < ec; ++k) {
+            tbl[(size_t) k] = eb + k;
+        }
+        ggml_backend_tensor_set(tp_moe_expert_table, tbl.data(), 0, (size_t) ec * sizeof(int32_t));
     }
 
     load_tensors_hadamard();

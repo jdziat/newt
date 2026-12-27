@@ -11334,7 +11334,7 @@ inline void append_qwen_kernels(std::string & s) {
 .end_kernel
 
 ; =========================================================================
-; ssm_conv_tree_f32: Tree-causal SSM_CONV (+ optional SiLU) for N <= 32, nc <= 4
+; ssm_conv_tree_f32: Tree-causal SSM_CONV (+ optional SiLU) for N <= 128, nc <= 4
 ;   grid = { ceil(nr/64), n_t, n_s }, wg = { 64, 1, 1 }, lds = 0
 ; =========================================================================
 .kernel ssm_conv_tree_f32
@@ -11700,18 +11700,23 @@ inline void append_qwen_kernels(std::string & s) {
 ; =========================================================================
 ; gated_delta_net_tree_d128_c4_f32:
 ;   Exact TreeWY / Low-Rank Affine Residual Gated DeltaNet for S_v=128,
-;   scalar gate, N <= 32 tree nodes (int8_t parents[32] at kernarg 0xb0).
+;   scalar gate, N <= 64 tree nodes (int8_t parents[64] at kernarg 0xb0).
 ;   Reads committed S_0 ONCE into VGPRs v[4:19] and stores per-node
 ;   vtilde[u][c0..c3] in LDS (zero extra VRAM, bit-exact to per-branch S).
+;   LDS layout (41472 B):
+;     0..32767     : sh_k[64][128] f32
+;     32768..40959 : sh_vtilde[8 waves][64][4] f32 (1024 B/wave)
+;     40960..41215 : sh_log_g[64] f32
+;     41216..41471 : sh_par[64] i32
 ;   flags bit3 (8): inline Q/K L2-norm (eps = s35);
 ;   flags bit4 (16): skip copying S_0 to s_out_va (already committed there).
-;   grid = { H, B, 4 }, wg = { 256, 1, 1 }, lds = 20864 B.
+;   grid = { H, B, 4 }, wg = { 256, 1, 1 }, lds = 41472 B.
 ; =========================================================================
 .kernel gated_delta_net_tree_d128_c4_f32
   .workgroup_id x y z
   .vgprs 64
   .sgprs 76
-  .lds 20864
+  .lds 41472
   .kernarg_size 192
   .max_workgroup_size 256
   .arg by_value 0 192
@@ -11720,7 +11725,7 @@ inline void append_qwen_kernels(std::string & s) {
   s_load_b128 s[12:15], s[0:1], 0x10      ; v_va, g_va
   s_load_b128 s[16:19], s[0:1], 0x20      ; beta_va, state_va
   s_load_b128 s[20:23], s[0:1], 0x30      ; dst_va, s_out_va
-  s_load_b128 s[24:27], s[0:1], 0x40      ; S_v(128), H, H_k, T(<=32)
+  s_load_b128 s[24:27], s[0:1], 0x40      ; S_v(128), H, H_k, T(<=64)
   s_load_b128 s[28:31], s[0:1], 0x50      ; B, rq3, rk3, flags
   s_load_b128 s[32:35], s[0:1], 0x60      ; scale, K, s_seq_stride_bytes, qk_eps
   s_load_b128 s[36:39], s[0:1], 0x70      ; q_nb1, q_nb2, q_nb3, k_nb1
@@ -11835,8 +11840,8 @@ inline void append_qwen_kernels(std::string & s) {
   v_and_b32_e32     v1,  31, v0
   v_lshrrev_b32_e32 v2,  5,  v0
   v_readfirstlane_b32 s58, v2
-  v_lshlrev_b32_e32 v42, 9,  v2           ; wave * 512
-  v_add_nc_u32_e32  v42, 16384, v42       ; sh_vtilde wave base (16384 + wave*512)
+  v_lshlrev_b32_e32 v42, 10, v2           ; wave * 1024
+  v_add_nc_u32_e32  v42, 32768, v42       ; sh_vtilde wave base (32768 + wave*1024)
   v_lshlrev_b32_e32 v2,  2,  v2           ; wave * 4
   v_lshl_add_u32    v2,  s4, 5, v2        ; col0 = wg_z*32 + wave*4
   v_lshlrev_b32_e32 v3,  2,  v2           ; col0 * 4
@@ -11845,7 +11850,7 @@ inline void append_qwen_kernels(std::string & s) {
   v_add_nc_u32_e32  v41, v41, v40         ; state_off0
   v_mov_b32_e32     v43, 0
 
-  ; Wave 0 unpacks int8_t parents[0..31] from meta_va into sh_par[0..31] (@20608)
+  ; Wave 0 unpacks int8_t parents[0..63] from meta_va into sh_par[0..63] (@41216)
   s_cmp_eq_u32 s58, 0
   s_cbranch_scc0 .Lgdnt_par_skip
   s_load_b64        s[64:65], s[0:1], 0xb0
@@ -11853,12 +11858,15 @@ inline void append_qwen_kernels(std::string & s) {
   v_lshrrev_b32_e32 v44, 2, v1            ; dword_idx (0..7)
   v_lshlrev_b32_e32 v44, 2, v44
   global_load_b32   v45, v44, s[64:65] glc dlc
+  global_load_b32   v47, v44, s[64:65] offset:32 glc dlc
   s_waitcnt vmcnt(0)
   v_and_b32_e32     v46, 3, v1
   v_lshlrev_b32_e32 v46, 3, v46
-  v_bfe_i32         v45, v45, v46, 8      ; sign-extended int8 -> int32 (-1..31)
+  v_bfe_i32         v45, v45, v46, 8      ; sign-extended int8 -> int32 (-1..63) for [0..31]
+  v_bfe_i32         v47, v47, v46, 8      ; sign-extended int8 -> int32 (-1..63) for [32..63]
   v_lshlrev_b32_e32 v46, 2, v1
-  ds_store_b32      v46, v45 offset:20608
+  ds_store_b32      v46, v45 offset:41216
+  ds_store_b32      v46, v47 offset:41344
 .Lgdnt_par_skip:
 
   ; Load immutable S_0[:, col0..col0+3] ONCE into v[4:19]
@@ -11921,7 +11929,7 @@ inline void append_qwen_kernels(std::string & s) {
   v_readfirstlane_b32 s56, v52            ; beta_u
   v_readfirstlane_b32 s57, v53            ; g_u
 
-  ; Wave 0 stores k_u into sh_k[u] (@ u*512 + lane*16) and updates sh_log_g[u] (@ 20480 + u*4)
+  ; Wave 0 stores k_u into sh_k[u] (@ u*512 + lane*16) and updates sh_log_g[u] (@ 40960 + u*4)
   s_cmp_eq_u32 s58, 0
   s_cbranch_scc0 .Lgdnt_w0_skip
   s_lshl_b32    s60, s63, 9               ; u * 512
@@ -11932,7 +11940,7 @@ inline void append_qwen_kernels(std::string & s) {
   s_cbranch_execz .Lgdnt_lg_skip
   s_lshl_b32    s60, s63, 2
   v_mov_b32_e32 v44, s60
-  ds_load_b32   v45, v44 offset:20608     ; par = sh_par[u]
+  ds_load_b32   v45, v44 offset:41216     ; par = sh_par[u]
   s_waitcnt lgkmcnt(0)
   v_readfirstlane_b32 s64, v45
   v_mov_b32_e32 v46, 0                    ; log_g_par = 0.0f
@@ -11940,11 +11948,11 @@ inline void append_qwen_kernels(std::string & s) {
   s_cbranch_scc0 .Lgdnt_lg_root
   s_lshl_b32    s61, s64, 2
   v_mov_b32_e32 v47, s61
-  ds_load_b32   v46, v47 offset:20480     ; sh_log_g[par]
+  ds_load_b32   v46, v47 offset:40960     ; sh_log_g[par]
   s_waitcnt lgkmcnt(0)
 .Lgdnt_lg_root:
   v_add_f32_e32 v46, s57, v46             ; log_g[u] = log_g[par] + g_u
-  ds_store_b32  v44, v46 offset:20480
+  ds_store_b32  v44, v46 offset:40960
 .Lgdnt_lg_skip:
   s_mov_b32 exec_lo, s62
 .Lgdnt_w0_skip:
@@ -11954,10 +11962,10 @@ inline void append_qwen_kernels(std::string & s) {
   ; Every wave reads par_u -> s64, log_g_u -> s65, gamma_u = exp(log_g_u) -> s66
   s_lshl_b32    s60, s63, 2
   v_mov_b32_e32 v44, s60
-  ds_load_b32   v45, v44 offset:20608
-  ds_load_b32   v46, v44 offset:20480
+  ds_load_b32   v45, v44 offset:41216
+  ds_load_b32   v46, v44 offset:40960
   s_waitcnt lgkmcnt(0)
-  v_readfirstlane_b32 s64, v45            ; par_u (-1..31)
+  v_readfirstlane_b32 s64, v45            ; par_u (-1..63)
   v_readfirstlane_b32 s65, v46            ; log_g_u
   v_mul_f32_e32 v46, 0x3fb8aa3b, v46
   v_exp_f32_e32 v46, v46
@@ -12073,8 +12081,8 @@ inline void append_qwen_kernels(std::string & s) {
   ds_load_b128  v[48:51], v52             ; vtilde_p[0..3]
   s_lshl_b32    s60, s67, 2               ; p * 4
   v_mov_b32_e32 v53, s60
-  ds_load_b32   v54, v53 offset:20480     ; log_g_p
-  ds_load_b32   v55, v53 offset:20608     ; next_par = sh_par[p]
+  ds_load_b32   v54, v53 offset:40960     ; log_g_p
+  ds_load_b32   v55, v53 offset:41216     ; next_par = sh_par[p]
   s_waitcnt lgkmcnt(0)
   v_readfirstlane_b32 s67, v55            ; advance p = next_par
 

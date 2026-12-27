@@ -295,6 +295,154 @@ static void test_walk() {
     printf("walk: OK\n");
 }
 
+// ---------------------------------------------------------------------------
+// EAGLE-4 low-rank candidate vocabulary head vs naive reference
+// ---------------------------------------------------------------------------
+static void test_lowrank_lm_head(int top_k) {
+    const int n_embd = 32, rank = 8, n_vocab = 64, n_tokens = 5;
+
+    ggml_init_params ip = { 256u*1024*1024, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+
+    ggml_tensor * hidden   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_tensor * lm_down  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, rank);
+    ggml_tensor * lm_up    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_vocab);
+    ggml_tensor * full_lm  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_vocab);
+    for (ggml_tensor * t : { hidden, lm_down, lm_up, full_lm }) ggml_set_input(t);
+
+    ggml_tensor * out = llama_dflash_build_lowrank_logits(
+            ctx, hidden, lm_down, lm_up, full_lm, top_k);
+    ggml_set_output(out);
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 1024, false);
+    ggml_build_forward_expand(gf, out);
+
+    std::vector<float> vh((size_t)n_embd * n_tokens);
+    std::vector<float> vd((size_t)n_embd * rank);
+    std::vector<float> vu((size_t)rank * n_vocab);
+    std::vector<float> vf((size_t)n_embd * n_vocab);
+    for (auto & v : vh) v = frand();
+    for (auto & v : vd) v = frand();
+    for (auto & v : vu) v = frand();
+    for (auto & v : vf) v = frand();
+
+    memcpy(hidden->data,  vh.data(), vh.size() * sizeof(float));
+    memcpy(lm_down->data, vd.data(), vd.size() * sizeof(float));
+    memcpy(lm_up->data,   vu.data(), vu.size() * sizeof(float));
+    memcpy(full_lm->data, vf.data(), vf.size() * sizeof(float));
+
+    ggml_graph_compute_with_ctx(ctx, gf, 2);
+
+    const float * got = (const float *) out->data;
+    float max_diff = 0.0f;
+    for (int t = 0; t < n_tokens; ++t) {
+        std::vector<float> low(rank, 0.0f);
+        for (int r = 0; r < rank; ++r) {
+            for (int c = 0; c < n_embd; ++c) {
+                low[r] += vd[c + (size_t)r * n_embd] * vh[c + (size_t)t * n_embd];
+            }
+        }
+        std::vector<float> approx(n_vocab, 0.0f);
+        for (int v = 0; v < n_vocab; ++v) {
+            for (int r = 0; r < rank; ++r) {
+                approx[v] += vu[r + (size_t)v * rank] * low[r];
+            }
+        }
+        if (top_k <= 0) {
+            for (int v = 0; v < n_vocab; ++v) {
+                max_diff = std::max(max_diff, std::fabs(got[v + (size_t)t * n_vocab] - approx[v]));
+            }
+        } else {
+            std::vector<int> order(n_vocab);
+            for (int v = 0; v < n_vocab; ++v) order[v] = v;
+            std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
+                    [&](int a, int b) { return approx[a] > approx[b]; });
+            std::set<int> keep(order.begin(), order.begin() + top_k);
+
+            int finite_cnt = 0;
+            for (int v = 0; v < n_vocab; ++v) {
+                const float gval = got[v + (size_t)t * n_vocab];
+                if (keep.count(v)) {
+                    float exact = 0.0f;
+                    for (int c = 0; c < n_embd; ++c) {
+                        exact += vf[c + (size_t)v * n_embd] * vh[c + (size_t)t * n_embd];
+                    }
+                    max_diff = std::max(max_diff, std::fabs(gval - exact));
+                    finite_cnt++;
+                } else {
+                    CHECK(std::isinf(gval) && gval < 0.0f,
+                          "non-shortlisted vocab %d at tok %d expected -inf, got %f", v, t, gval);
+                }
+            }
+            CHECK(finite_cnt == top_k, "expected %d finite shortlisted logits, got %d", top_k, finite_cnt);
+        }
+    }
+    CHECK(max_diff <= 1e-4f, "lowrank_lm_head top_k=%d max diff %g", top_k, max_diff);
+    printf("lowrank_lm_head top_k=%d: max diff %.3g  %s\n", top_k, max_diff,
+           max_diff <= 1e-4f ? "OK" : "FAIL");
+
+    ggml_free(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// DFLARE per-layer target-feature mix vs naive reference
+// ---------------------------------------------------------------------------
+static void test_dflare_mix() {
+    const int n_embd = 32, n_target = 5, n_tokens = 6;
+    const float eps = 1e-5f;
+
+    ggml_init_params ip = { 256u*1024*1024, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+
+    ggml_tensor * feats    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd * n_target, n_tokens);
+    ggml_tensor * ctx_mix  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_target);
+    ggml_tensor * ctx_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+    for (ggml_tensor * t : { feats, ctx_mix, ctx_norm }) ggml_set_input(t);
+
+    ggml_tensor * out = llama_dflash_build_dflare_mix(ctx, feats, ctx_mix, ctx_norm, eps);
+    ggml_set_output(out);
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 1024, false);
+    ggml_build_forward_expand(gf, out);
+
+    std::vector<float> vf((size_t)n_embd * n_target * n_tokens);
+    std::vector<float> vm(n_target);
+    std::vector<float> vn(n_embd);
+    for (auto & v : vf) v = frand();
+    for (auto & v : vm) v = frand();
+    for (auto & v : vn) v = 0.5f + std::fabs(frand());
+
+    memcpy(feats->data,    vf.data(), vf.size() * sizeof(float));
+    memcpy(ctx_mix->data,  vm.data(), vm.size() * sizeof(float));
+    memcpy(ctx_norm->data, vn.data(), vn.size() * sizeof(float));
+
+    ggml_graph_compute_with_ctx(ctx, gf, 2);
+
+    const float * got = (const float *) out->data;
+    float max_diff = 0.0f;
+    for (int t = 0; t < n_tokens; ++t) {
+        std::vector<float> mix_row(n_embd, 0.0f);
+        float sum_sq = 0.0f;
+        for (int c = 0; c < n_embd; ++c) {
+            float acc = 0.0f;
+            for (int l = 0; l < n_target; ++l) {
+                acc += vm[l] * vf[c + (size_t)l * n_embd + (size_t)t * n_embd * n_target];
+            }
+            mix_row[c] = acc;
+            sum_sq += acc * acc;
+        }
+        const float inv_rms = 1.0f / std::sqrt(sum_sq / (float)n_embd + eps);
+        for (int c = 0; c < n_embd; ++c) {
+            const float ref = mix_row[c] * inv_rms * vn[c];
+            max_diff = std::max(max_diff, std::fabs(got[c + (size_t)t * n_embd] - ref));
+        }
+    }
+    CHECK(max_diff <= 1e-5f, "dflare_mix max diff %g", max_diff);
+    printf("dflare_mix: max diff %.3g  %s\n", max_diff, max_diff <= 1e-5f ? "OK" : "FAIL");
+
+    ggml_free(ctx);
+}
+
 int main() {
     test_conv(0, /*identity*/ true);
     test_conv(1, /*identity*/ true);
@@ -302,6 +450,9 @@ int main() {
     test_conv(1, /*identity*/ false);
     test_selector();
     test_walk();
+    test_lowrank_lm_head(0);
+    test_lowrank_lm_head(12);
+    test_dflare_mix();
 
     if (g_fails) {
         fprintf(stderr, "%d FAILURES\n", g_fails);

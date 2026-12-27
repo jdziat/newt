@@ -1,5 +1,8 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
+#include "../llama-tp.h"
+#include "../llama-tp-ops.h"
+#include <cstdlib>
 
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -97,7 +100,9 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 
     // output
     output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
-    prec_policy.set_acc(output, GGML_PREC_F32);
+    if (output) {
+        prec_policy.set_acc(output, GGML_PREC_F32);
+    }
     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
     output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, TENSOR_NO_SCALE);
 
@@ -275,10 +280,18 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
 
-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+    ggml_tensor * raw_gain   = build_lora_mm(loop.ctrl_gain[ctrl],   gate);
+    ggml_tensor * raw_forget = build_lora_mm(loop.ctrl_forget[ctrl], gate);
+    ggml_build_forward_expand(gf, raw_gain);
+    ggml_build_forward_expand(gf, raw_forget);
+    ggml_build_forward_expand(gf, message);
 
-    return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+    ggml_tensor * gain   = ggml_tanh(ctx0, raw_gain);
+    ggml_tensor * forget = ggml_tanh(ctx0, raw_forget);
+
+    ggml_tensor * out = ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+    ggml_build_forward_expand(gf, out);
+    return out;
 }
 
 ggml_tensor * llama_model_inkling2::graph::build_inputs() {
@@ -288,11 +301,25 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     ggml_tensor * inp_pos = build_inp_pos();
     inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * cur = build_inp_embd(model.tok_embd);
-
-    // important: do not normalize raw embeddings input (i.e. encoded image embeddings)
-    if (ubatch.token) {
-        cur = build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+    tp_graph_state * tp_st = (model.tp_state && model.tp_state->active()) ? model.tp_state.get() : nullptr;
+    const char * rep_emb_env = std::getenv("LLAMA_TP_REPLICATE_EMBD");
+    const bool   rep_emb     = rep_emb_env && rep_emb_env[0] == '1';
+    ggml_tensor * cur = nullptr;
+    if (tp_st && !rep_emb) {
+        if (tp_st->rank == 0) {
+            cur = build_inp_embd(model.tok_embd);
+            // important: do not normalize raw embeddings input (i.e. encoded image embeddings)
+            if (ubatch.token) {
+                cur = build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+            }
+        }
+        cur = tp_embed_broadcast(ctx0, cur, n_embd, n_tokens, tp_st, 0);
+    } else {
+        cur = build_inp_embd(model.tok_embd);
+        // important: do not normalize raw embeddings input (i.e. encoded image embeddings)
+        if (ubatch.token) {
+            cur = build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+        }
     }
 
     // log-scaled positions: 1 + alpha*log(max(1, (pos + 1)/floor)), multiplies q and r of the full-attention layers
@@ -341,15 +368,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
 
     if (messages) {
-        // the messages make the Q, K and V inputs of a SWA layer differ
+        // Keep each controller adjacent to its input RMSNorm so backends can fuse control + RMSNorm
+        ggml_tensor * in_norms[3] = {
+            is_swa ? layer.attn_norm : layer.attn_q_inp_norm,
+            is_swa ? layer.attn_norm : layer.attn_k_inp_norm,
+            is_swa ? layer.attn_norm : layer.attn_v_inp_norm,
+        };
         for (int j = 0; j < 3; ++j) {
             inputs[j] = control(inputs[j], message(LOOP_CTRL_Q + j), *loop, LOOP_CTRL_Q + j);
-        }
-    }
-
-    if (is_swa && messages) {
-        for (int j = 0; j < 3; ++j) {
-            inputs[j] = build_norm(inputs[j], layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+            inputs[j] = build_norm(inputs[j], in_norms[j], nullptr, LLM_NORM_RMS, il);
         }
     } else if (is_swa) {
         inputs[0] = build_norm(inputs[0], layer.attn_norm, nullptr, LLM_NORM_RMS, il);
@@ -360,43 +387,65 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         inputs[2] = build_norm(inputs[2], layer.attn_v_inp_norm, nullptr, LLM_NORM_RMS, il);
     }
 
-    // self-attention
+    // self-attention (expand parallel branches wave-by-wave so allocators and backends overlap them)
     {
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+        // Wave 1: independent input projections sharing inputs[0..2]
+        // Keep shared-input projections consecutive so SWA pass 0 hits fused qkv4
+        // and looped/full-attn passes (inputs[0] != inputs[1]) hit fused Q+gate
+        ggml_tensor * Qraw  = build_lora_mm(layer.wq, inputs[0]);
+        ggml_tensor * Kraw  = build_lora_mm(layer.wk, inputs[1]);
+        ggml_tensor * Vraw  = build_lora_mm(layer.wv, inputs[2]);
+        ggml_tensor * gate  = build_lora_mm(layer.wqkv_gate, inputs[0]);
+        ggml_tensor * Rraw  = build_lora_mm(layer.attn_rel, inputs[0]);
+        ggml_tensor * sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head, n_tokens);
+        ggml_tensor * k_dyn = is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]);
+        ggml_tensor * v_dyn = is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
+        if (inputs[0] == inputs[1] && inputs[0] == inputs[2]) {
+            ggml_build_forward_expand(gf, Qraw);
+            ggml_build_forward_expand(gf, Kraw);
+            ggml_build_forward_expand(gf, Vraw);
+            ggml_build_forward_expand(gf, gate);
+        } else {
+            ggml_build_forward_expand(gf, Qraw);
+            ggml_build_forward_expand(gf, gate);
+            ggml_build_forward_expand(gf, Kraw);
+            ggml_build_forward_expand(gf, Vraw);
+        }
+        ggml_build_forward_expand(gf, Rraw);
+        ggml_build_forward_expand(gf, sinks);
+        if (k_dyn) ggml_build_forward_expand(gf, k_dyn);
+        if (v_dyn) ggml_build_forward_expand(gf, v_dyn);
 
-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
-        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
-        Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
-        Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
-
+        // Wave 2: Q_clip, R_clip + rel_bias, K/V short convs
+        ggml_tensor * Qcur = clip(ggml_reshape_3d(ctx0, Qraw, n_embd_head, n_head, n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
         if (!is_swa) {
             Qcur = ggml_mul(ctx0, Qcur, tau);
+        }
+        ggml_build_forward_expand(gf, Qcur);
+
+        ggml_tensor * Rcur = clip(ggml_reshape_3d(ctx0, Rraw, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
+        if (!is_swa) {
             Rcur = ggml_mul(ctx0, Rcur, tau);
         }
-
-        cb(Qcur, "Qcur", il);
-        cb(Kcur, "Kcur", il);
-        cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
-
-        ggml_tensor * sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head, n_tokens);
-
-        // Rcur and the sinks first, so that the PAD, MUL_MAT and SUB below are consecutive and backends can fuse them
         ggml_build_forward_expand(gf, Rcur);
-        ggml_build_forward_expand(gf, sinks);
-
         ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
-
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         bias = ggml_sub(ctx0, bias, sinks);
-
         // before the KV stores, so the attention stays with its KV cache under partial offload
         ggml_build_forward_expand(gf, bias);
+
+        ggml_tensor * Kcur = convolve(Kraw, layer.attn_k_conv, k_dyn, state, history, recr, 0);
+        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr, hparams.f_qk_clip);
+        cb(Kcur, "Kcur", il);
+        ggml_build_forward_expand(gf, Kcur);
+
+        ggml_tensor * Vcur = convolve(Vraw, layer.attn_v_conv, v_dyn, state, history, recr, n_embd_k_gqa);
+        Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+        cb(Vcur, "Vcur", il);
+        ggml_build_forward_expand(gf, Vcur);
+
+        cb(Qcur, "Qcur", il);
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];
@@ -409,7 +458,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr,
                 Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }
@@ -447,6 +496,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             nullptr,
             layer.ffn_gate_up_exps);
 
+    if (tp_graph_state * tp_st = (model.tp_state && model.tp_state->active()) ? model.tp_state.get() : nullptr) {
+        cur = tp_allreduce(ctx0, cur, tp_st, il, TP_SITE_FFN);
+    }
+
     cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
     cb(cur, "ffn_out", il);
 
@@ -471,6 +524,14 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
+    tp_graph_state * tp_st = (model.tp_state && model.tp_state->active()) ? model.tp_state.get() : nullptr;
+    const char * rep_out_env = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
+    const bool   rep_out     = rep_out_env && rep_out_env[0] == '1';
+    if (tp_st && tp_st->rank != 0 && !cparams.training && (rep_out || !model.output || model.output->ne[1] == (int64_t) hparams.n_vocab_padded)) {
+        res->t_logits = nullptr;
+        return;
+    }
+
     // lm_head
     cur = build_lora_mm(model.output, cur);
 
@@ -480,8 +541,25 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
         cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
     }
 
+    if (tp_st && !cparams.training && model.output && model.output->ne[1] < (int64_t) hparams.n_vocab_padded) {
+        static const int32_t tp_topk_logits = []() {
+            const char * v = std::getenv("LLAMA_TP_TOPK_LOGITS");
+            return v ? std::atoi(v) : 0;
+        }();
+        if (tp_topk_logits > 0 && tp_topk_logits <= 32 && cur->ne[0] >= tp_topk_logits && cur->ne[1] >= 1) {
+            ggml_tensor * top_ids  = ggml_top_k(ctx0, cur, tp_topk_logits);
+            ggml_tensor * cur_rows = ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], cur->ne[1]);
+            ggml_tensor * top_vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cur_rows, top_ids), tp_topk_logits, cur->ne[1]);
+            cur = tp_allgather_topk_logits(ctx0, top_ids, top_vals, (int64_t) hparams.n_vocab_padded, tp_st);
+        } else {
+            cur = tp_allgather_logits(ctx0, cur, (int64_t) hparams.n_vocab_padded, tp_st);
+        }
+    }
+
     // drop the padded vocabulary
-    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    if (hparams.n_vocab_unpadded < hparams.n_vocab_padded) {
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

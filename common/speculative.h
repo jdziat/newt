@@ -175,6 +175,39 @@ llama_tokens common_speculative_zaya_single_forward(
 bool common_speculative_is_pearl(const common_speculative * spec);
 bool common_speculative_pearl_stats(const common_speculative * spec, llama_pearl_stats * out_stats);
 
+// EAGLE-Harness online hardware-adaptive tree sizing profiler.
+// Measures real draft and bucketed target verify latencies via EMA and picks the tree size k
+// maximizing expected accepted tokens per millisecond across hardware profiles and concurrency.
+struct common_speculative_eagle_harness {
+    static constexpr int32_t kNumBuckets = 5;
+    static constexpr int32_t kAnchors[kNumBuckets]    = { 8, 16, 32, 64, 128 };
+    static constexpr double  kPriorRatio[kNumBuckets] = { 1.00, 1.50, 2.30, 3.60, 5.80 };
+
+    bool    enabled          = true;
+    double  ema_alpha        = 0.25;
+    int32_t explore_interval = 16;
+
+    double   draft_ms         = 4.5;
+    bool     has_draft_obs    = false;
+    double   scale_base_ms    = 28.8;
+    double   bucket_ms[kNumBuckets]    = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+    uint32_t bucket_count[kNumBuckets] = { 0, 0, 0, 0, 0 };
+    uint64_t total_verify_obs = 0;
+    uint64_t select_calls     = 0;
+
+    static int32_t bucket_for(int32_t tree_nodes);
+
+    void   observe_draft_ms(double ms);
+    void   observe_verify_ms(int32_t tree_nodes, double ms);
+    double predict_verify_ms(int32_t tree_nodes) const;
+
+    // Select optimal tree size k in [min(8, n_built), eff_max] given BFS/priority cumulative probs.
+    int32_t select_tree_size(
+            const std::vector<float> & node_cum_prob,
+            int32_t                    max_nodes,
+            int32_t                    n_active_seqs = 1);
+};
+
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }
 };

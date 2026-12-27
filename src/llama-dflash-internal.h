@@ -53,3 +53,31 @@ ggml_tensor * llama_dflash2_build_selector(
         ggml_tensor  * sel_hidden,
         int64_t        n_embd_row,
         int32_t        top_k);
+
+// EAGLE-4 low-rank candidate vocabulary head:
+//   hidden      : [n_embd, n_tokens] F32
+//   lm_down     : [n_embd, rank]
+//   lm_up       : [rank, n_vocab]
+//   full_lm_head: [n_embd, n_vocab] (optional; required only when top_k > 0 && top_k < n_vocab)
+//   top_k       : 0 -> return low-rank logits directly; >0 -> shortlist top_k via low-rank head,
+//                 compute exact dot products with full_lm_head, scatter into [-INF] full logits.
+// Returns [n_vocab, n_tokens] F32.
+ggml_tensor * llama_dflash_build_lowrank_logits(
+        ggml_context * ctx0,
+        ggml_tensor  * hidden,
+        ggml_tensor  * lm_down,
+        ggml_tensor  * lm_up,
+        ggml_tensor  * full_lm_head,
+        int32_t        top_k);
+
+// DFLARE per-layer target-feature fusion:
+//   feats   : [n_embd * n_target, n_tokens] F32 (contiguous concatenated target layer taps)
+//   ctx_mix : [n_target] F32 learnable per-layer mixing weights
+//   ctx_norm: [n_embd] F32 RMSNorm weight (optional)
+// Returns [n_embd, n_tokens] F32.
+ggml_tensor * llama_dflash_build_dflare_mix(
+        ggml_context * ctx0,
+        ggml_tensor  * feats,
+        ggml_tensor  * ctx_mix,
+        ggml_tensor  * ctx_norm,
+        float          norm_eps);

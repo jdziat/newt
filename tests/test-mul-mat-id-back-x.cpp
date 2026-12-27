@@ -387,7 +387,7 @@ static void test_devices(std::mt19937 & g) {
         if (!be) { continue; }
         int n_run = 0;
         double worst = 0;
-        for (ggml_type tw : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        for (ggml_type tw : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
             for (int64_t n_b_used : { 4, 2, 1 }) {
                 for (ggml_type tg : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
                     const int64_t k = 512, m = 40, n_exp = 6, n_used = 4, n_tok = 150;
@@ -422,7 +422,7 @@ int main() {
     std::mt19937 g(1234);
 
     printf("raw op vs double reference\n");
-    for (ggml_type tw : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+    for (ggml_type tw : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         test_op(tw, GGML_TYPE_F32, 4, g);
         test_op(tw, GGML_TYPE_F32, 2, g);
         test_op(tw, GGML_TYPE_F32, 1, g);
@@ -431,7 +431,7 @@ int main() {
     test_op(GGML_TYPE_Q8_0, GGML_TYPE_F16, 2, g);
 
     printf("backward graph, new path vs old path\n");
-    for (ggml_type tw : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+    for (ggml_type tw : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         test_graph_vs_old(tw, 4, g);
         test_graph_vs_old(tw, 1, g);
     }
@@ -440,7 +440,7 @@ int main() {
     test_memory();
 
     printf("tiny MoE, frozen quantized experts + LoRA\n");
-    for (ggml_type tw : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+    for (ggml_type tw : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         test_lora_moe(tw, g);
     }
 

@@ -257,7 +257,7 @@ public:
 // softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
 // greedy: every draw is argmax, h_nextn packs only [token]
 static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
-        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false, bool greedy = false) {
+        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false, bool greedy = false, bool compact_d2t = false) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -314,12 +314,23 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_tensor * is_greedy = nullptr; // [1, n_blocks], 1 when inv_temp is 0
     if (rnn_state) {
         // the anchor row holds f_rnn, so it cannot be a draft row
-        GGML_ASSERT(!has_conf && !sample_from_anchor && rnn_state->ne[0] == n_embd);
+        GGML_ASSERT(!sample_from_anchor && rnn_state->ne[0] == n_embd);
         f_rnn = state_rows(n_embd, 0, 0);
         if (block_drafts > i_draft_beg && !greedy) {
             inv_temp  = state_rows(1, 1, i_draft_beg);
             is_greedy = ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f);
         }
+    }
+
+    // compact draft-vocab mode (d2t): keep base, bias, softcap, argmax/top_k in [n_draft_vocab]
+    // and map only the selected token IDs to target-vocab IDs via O(1) get_rows on d2t.
+    ggml_tensor * d2t_i32 = nullptr; // [1, n_vocab] I32
+    if (compact_d2t) {
+        GGML_ASSERT(model.d2t && (model.d2t->type == GGML_TYPE_I32 || model.d2t->type == GGML_TYPE_I64));
+        GGML_ASSERT(model.d2t->ne[0] == n_vocab);
+        d2t_i32 = model.d2t->type == GGML_TYPE_I32
+            ? ggml_reshape_2d(ctx0, model.d2t, 1, n_vocab)
+            : ggml_reshape_2d(ctx0, ggml_cast(ctx0, model.d2t, GGML_TYPE_I32), 1, n_vocab);
     }
 
     // the draws keep the top n_cand candidates, q of the verifier is their distribution
@@ -343,9 +354,16 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         ggml_tensor * n_over = ggml_sum_rows(ctx0, ggml_step(ctx0, ggml_sub(ctx0, ggml_cumsum(ctx0, probs), state_rows(1, 0, i))));
         ggml_tensor * idx    = ggml_cast(ctx0, ggml_scale_bias(ctx0, ggml_clamp(ctx0, n_over, 1.0f, (float) n_cand), -1.0f, (float) n_cand), GGML_TYPE_I32);
 
-        ggml_tensor * ids_f  = ggml_cast(ctx0, ids, GGML_TYPE_F32);
+        ggml_tensor * tgt_ids = compact_d2t
+            ? ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, d2t_i32, ggml_reshape_1d(ctx0, ids, n_cand * n_blocks)), n_cand, n_blocks)
+            : ids;
+        ggml_tensor * ids_f  = ggml_cast(ctx0, tgt_ids, GGML_TYPE_F32);
         ggml_tensor * drawn  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids_f, 1, n_cand, n_blocks), idx), 1, n_blocks);
-        ggml_tensor * argmax = ggml_reshape_2d(ctx0, ggml_cast(ctx0, ggml_argmax(ctx0, col), GGML_TYPE_F32), 1, n_blocks);
+        ggml_tensor * am_id  = ggml_argmax(ctx0, col);
+        if (compact_d2t) {
+            am_id = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, d2t_i32, am_id), n_blocks);
+        }
+        ggml_tensor * argmax = ggml_reshape_2d(ctx0, ggml_cast(ctx0, am_id, GGML_TYPE_F32), 1, n_blocks);
 
         // greedy keeps the exact argmax
         ggml_tensor * tok = ggml_add(ctx0, drawn, ggml_mul(ctx0, is_greedy, ggml_sub(ctx0, argmax, drawn)));
@@ -368,7 +386,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     if (!sample_from_anchor) {
         // bonus anchor slot: pass the logits through unbiased, pad the (unread) confidence column
         cat = out_logits ? ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0)) : nullptr;
-        if (has_conf) {
+        if (has_conf && out_logits) {
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
         }
         if (rnn_state) {
@@ -413,7 +431,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         if (model.dspark_markov_w2_b) {
             bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
         }
-        if (model.d2t) {
+        if (model.d2t && !compact_d2t) {
             // reduced draft vocab: scatter the bias to the target rows (base is -inf on the others)
             const int64_t n_draft_vocab = bias->ne[0];
             ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_blocks), 0.0f);
@@ -434,10 +452,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
         }
 
+        ggml_tensor * conf_i = nullptr;
         if (has_conf) {
             // confidence head input: predicts per-position acceptance
             ggml_tensor * conf_inp   = res->t_embd; // [n_embd, n_tok]
-            // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov_w1[prev(i)]] + b)  -- [1, n_blocks]
+            // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov(i)] + b)  -- [1, n_blocks]
             ggml_tensor * conf_inp_i = ggml_view_2d(ctx0, conf_inp, conf_inp->ne[0], n_blocks,
                                                     (size_t) block_drafts * conf_inp->nb[1], i*conf_inp->nb[1]);
             ggml_tensor * feat = ggml_concat(ctx0, ggml_cont(ctx0, conf_inp_i), markov, 0);
@@ -445,22 +464,41 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             if (model.dspark_conf_proj_b) {
                 conf = ggml_add(ctx0, conf, model.dspark_conf_proj_b);
             }
-            conf = ggml_sigmoid(ctx0, conf);
+            conf_i = ggml_sigmoid(ctx0, conf);
 
-            cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
+            if (out_logits) {
+                cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf_i, 1) : conf_i;
+            }
         }
 
         if (rnn_state) {
             ggml_tensor * packed = nullptr;
             if (greedy) {
-                prev   = ggml_argmax(ctx0, col);
-                packed = ggml_pad(ctx0, ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, n_blocks), n_embd - 1, 0, 0, 0);
+                ggml_tensor * prev_idx = ggml_argmax(ctx0, col);
+                prev = compact_d2t
+                    ? ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, d2t_i32, prev_idx), n_blocks)
+                    : prev_idx;
+                ggml_tensor * tok_f = ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, n_blocks);
+                if (conf_i) {
+                    // Calibrated confidence head: pack [token_id, conf_i, 0, ...] with zero softmax overhead
+                    packed = ggml_pad(ctx0, ggml_concat(ctx0, tok_f, conf_i, 0), n_embd - 2, 0, 0, 0);
+                } else {
+                    // Fallback without confidence head: pack [token_id, max_prob, 0, ...]
+                    ggml_tensor * probs = ggml_soft_max(ctx0, col);
+                    ggml_tensor * pmax  = ggml_reshape_2d(ctx0,
+                            ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, n_vocab, n_blocks), prev_idx),
+                            1, n_blocks);
+                    packed = ggml_pad(ctx0, ggml_concat(ctx0, tok_f, pmax, 0), n_embd - 2, 0, 0, 0);
+                }
             } else {
                 packed = draw(col, i, prev);
             }
             cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
         } else if (i + 1 < block_drafts) {
-            prev = ggml_argmax(ctx0, col);
+            ggml_tensor * prev_idx = ggml_argmax(ctx0, col);
+            prev = compact_d2t
+                ? ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, d2t_i32, prev_idx), n_blocks)
+                : prev_idx;
         }
     }
 
@@ -472,8 +510,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         ggml_build_forward_expand(g.gf, res->t_h_nextn);
     }
 
-    // no output rows: nothing reads the block logits (the rnn head has no confidence head)
+    // no output rows: nothing reads the block logits (the rnn head returns its draws in h_nextn)
     if (!out_logits) {
+        if (compact_d2t) {
+            res->t_logits = nullptr;
+        }
         return;
     }
 
@@ -532,13 +573,14 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
 
     ggml_tensor * cur = build_layers(inp_tokens);
 
-    build_logits(cur);
+    const bool compact_d2t = model.d2t != nullptr && hparams.dspark_f_rnn && rnn_state != nullptr && n_outputs == 0;
+    build_logits(cur, !compact_d2t);
 
     // bias the draft logits with the Markov head
     if (!hparams.dspark_f_rnn) {
         build_dspark_markov_head(*this, model, inp_tokens);
     } else if (rnn_state) {
-        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true, greedy);
+        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true, greedy, compact_d2t);
     }
 }
 

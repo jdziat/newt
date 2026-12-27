@@ -52,6 +52,37 @@ static __device__ __forceinline__ void mmidbx_scale_min_k4(const int j, const ui
     }
 }
 
+template <> __device__ __forceinline__ float mmidbx_deq<GGML_TYPE_Q2_K>(const char * row, const int64_t c) {
+    const block_q2_K * b = (const block_q2_K *) row + c / QK_K;
+    const int e     = c % QK_K;
+    const int n     = e >> 7;
+    const int r     = e & 127;
+    const int j     = r >> 5;
+    const int l     = r & 31;
+    const uint8_t sc = b->scales[e >> 4];
+    const float dall = __low2half(b->dm);
+    const float dmin = __high2half(b->dm);
+    const int q = (b->qs[32 * n + l] >> (2 * j)) & 3;
+    return dall * (sc & 0xF) * q - dmin * (sc >> 4);
+}
+
+template <> __device__ __forceinline__ float mmidbx_deq<GGML_TYPE_Q3_K>(const char * row, const int64_t c) {
+    const block_q3_K * b = (const block_q3_K *) row + c / QK_K;
+    const int e     = c % QK_K;
+    const int n     = e >> 7;
+    const int r     = e & 127;
+    const int j     = r >> 5;
+    const int l     = r & 31;
+    const int is    = e >> 4;
+    const int lo4   = (b->scales[is & 7] >> ((is & 8) ? 4 : 0)) & 0xF;
+    const int hi2   = (b->scales[8 + (is & 3)] >> ((is >> 2) * 2)) & 3;
+    const int sc    = (lo4 | (hi2 << 4)) - 32;
+    const int ql    = (b->qs[32 * n + l] >> (2 * j)) & 3;
+    const int hm    = (b->hmask[l] >> (e >> 5)) & 1;
+    const int q     = ql - (hm ? 0 : 4);
+    return (float) b->d * sc * q;
+}
+
 template <> __device__ __forceinline__ float mmidbx_deq<GGML_TYPE_Q4_K>(const char * row, const int64_t c) {
     const block_q4_K * b = (const block_q4_K *) row + c / QK_K;
     const int e  = c % QK_K;
@@ -316,6 +347,8 @@ void ggml_cuda_mul_mat_id_back_x(ggml_backend_cuda_context & ctx, ggml_tensor * 
     switch (w->type) {
         case GGML_TYPE_Q8_0:  mmidbx_launch_g<GGML_TYPE_Q8_0>(w, grad, offsets.ptr, list.ptr, pair_out, n_pairs, stream); break;
         case GGML_TYPE_MXFP4: mmidbx_launch_g<GGML_TYPE_MXFP4>(w, grad, offsets.ptr, list.ptr, pair_out, n_pairs, stream); break;
+        case GGML_TYPE_Q2_K:  mmidbx_launch_g<GGML_TYPE_Q2_K>(w, grad, offsets.ptr, list.ptr, pair_out, n_pairs, stream); break;
+        case GGML_TYPE_Q3_K:  mmidbx_launch_g<GGML_TYPE_Q3_K>(w, grad, offsets.ptr, list.ptr, pair_out, n_pairs, stream); break;
         case GGML_TYPE_Q4_K:  mmidbx_launch_g<GGML_TYPE_Q4_K>(w, grad, offsets.ptr, list.ptr, pair_out, n_pairs, stream); break;
         case GGML_TYPE_Q6_K:  mmidbx_launch_g<GGML_TYPE_Q6_K>(w, grad, offsets.ptr, list.ptr, pair_out, n_pairs, stream); break;
         default: GGML_ABORT("unsupported expert type");

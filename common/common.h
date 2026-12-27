@@ -382,7 +382,7 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
-    int32_t tree_nodes = 0;    // DDTree speculative tree node budget including root (0 = disabled, 2..32 = enabled)
+    int32_t tree_nodes = 0;    // DDTree speculative tree node budget including root (0 = disabled, 2..128 = enabled)
     float   tree_temp  = 1.0f; // calibration temperature on DFlash2 lattice logits for EVICT scoring
 
     common_params_model mparams;
@@ -502,7 +502,7 @@ struct common_params_speculative {
                 t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
                 n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, draft.n_max));
                 if (draft.tree_nodes > 1) {
-                    n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(draft.tree_nodes - 1, 0, 31));
+                    n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(draft.tree_nodes - 1, 0, GGML_TREE_MAX_NODES - 1));
                 }
             } else if (t == COMMON_SPECULATIVE_TYPE_SUFFIX) {
                 n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(suffix.n_max, 0, 64));

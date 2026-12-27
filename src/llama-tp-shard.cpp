@@ -522,8 +522,80 @@ static tp_shard nemochonk_plan(const std::string & name, const std::string & bas
     throw std::runtime_error(fmt_err(name, rank, "no nemochonk shard rule for '" + base + "'"));
 }
 
+static tp_shard inkling2_plan(const std::string & name, const std::string & base, const tp_tensor_shape & full, int rank,
+                              const std::vector<double> & shares, ggml_type type) {
+    const int n = (int) shares.size();
+    tp_shard  s;
+    if (base == "token_embd.weight") {
+        const char * rep_emb = std::getenv("LLAMA_TP_REPLICATE_EMBD");
+        if (rep_emb && rep_emb[0] == '1') {
+            return s;
+        }
+        s.absent = rank != 0;
+        return s;
+    }
+    auto make = [&](tp_split kind, int dim, int64_t begin, int64_t count) {
+        s.kind     = kind;
+        s.dim      = dim;
+        s.full_dim = full.ne[dim];
+        s.begin    = begin;
+        s.count    = count;
+        tp_check_alignment(name, rank, dim, begin, count, type);
+        return s;
+    };
+    auto has_prefix = [&](const char * pfx) { return base.rfind(pfx, 0) == 0; };
+    const bool is_exp_base = has_prefix("ffn_gate_up_exps.weight") ||
+                             has_prefix("ffn_gate_exps.weight") ||
+                             has_prefix("ffn_up_exps.weight") ||
+                             has_prefix("ffn_down_exps.weight");
+    if (is_exp_base) {
+        auto ends_with = [&](const char * sfx) {
+            const size_t sl = std::strlen(sfx);
+            return base.size() >= sl && base.compare(base.size() - sl, sl, sfx) == 0;
+        };
+        if (ends_with(".flute.vec_lut") || ends_with(".se_ids") || ends_with(".se_weights") ||
+            ends_with(".fq.pl") || ends_with(".fq.pr") ||
+            ends_with(".ost.scale") || ends_with(".ost.pre_scale")) {
+            return s; // replicated
+        }
+        const int edim = ends_with(".lb.bias") ? 1 : 2;
+        const std::vector<int64_t> ec = tp_split_counts(full.ne[edim], n, shares, 1);
+        int64_t eb = 0;
+        for (int r = 0; r < rank; ++r) {
+            eb += ec[r];
+        }
+        if (ec[rank] <= 0) {
+            throw std::runtime_error(fmt_err(name, rank, "shares give this rank 0 routed experts"));
+        }
+        return make(tp_split::EXPERT_E, edim, eb, ec[rank]);
+    }
+    if (base == "output.weight") {
+        const char * rep_out = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
+        if (rep_out && rep_out[0] == '1') {
+            s.absent = rank != 0;
+            return s;
+        }
+        const int64_t        V  = full.ne[1];
+        const int64_t        gr = V % 32 == 0 ? 32 : 1;
+        std::vector<int64_t> c  = tp_split_counts(V, n, shares, gr);
+        int64_t              b  = 0;
+        for (int r = 0; r < rank; ++r) {
+            b += c[r];
+        }
+        if (c[rank] == 0) {
+            throw std::runtime_error(fmt_err(name, rank, "shares give this rank an empty vocab slice"));
+        }
+        return make(tp_split::VOCAB, 1, b, c[rank]);
+    }
+    // Attention, short convs, loop controllers, norms, and residual queries are replicated across ranks.
+    return s;
+}
+
 static tp_shard q4x_plan(const std::string & name, const std::string & base, const tp_tensor_shape & full, int rank,
                          const std::vector<double> & shares, ggml_type type, const tp_q4x_geom & g) {
+    if (g.is_inkling2) {
+        return inkling2_plan(name, base, full, rank, shares, type);
+    }
     if (g.ssm_householder_count > 0) {
         return nemochonk_plan(name, base, full, rank, shares, type, g);
     }

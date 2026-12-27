@@ -206,6 +206,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_link_libraries(test-server-component PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
     llama_build_and_test(test-dflash2.cpp)
+    llama_build_and_test(test-treewy.cpp)
 
 
     if (NOT GGML_BACKEND_DL)

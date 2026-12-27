@@ -41,6 +41,10 @@ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
 
+// HyperDFlash: reduce multi-stream hyper-connection layer inputs with the target's learned hc_head gated
+// reducer instead of an unweighted stream mean. Returns false if the model has no hc_head reducer.
+LLAMA_API bool llama_set_embeddings_layer_inp_hc_gated(struct llama_context * ctx, bool value);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

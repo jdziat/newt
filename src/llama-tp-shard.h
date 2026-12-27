@@ -100,6 +100,8 @@ struct tp_q4x_geom {
     int test_shift_gdn = 0;
     bool replicate_attn = false; // true to replicate all attention & GDN weights across ranks (eliminates all TP_SITE_ATTN AllReduces)
     bool shexp_q256 = false;     // true when ffn_down_exps/shexp uses >=128-element quant blocks
+    bool moe_ep_tp = false;      // true to shard routed experts on expert dim (EXPERT_E)
+    bool is_inkling2 = false;    // true to select Inkling-2 / Inkling-2-Loop TP rules
     int  ssm_householder_count = 0; // >0 selects NemoChonk TP rules (gdn_k_heads=h, gdn_head_dim=d, gdn_v_per_k=v_head_dim)
 };
 

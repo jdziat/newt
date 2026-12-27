@@ -4689,6 +4689,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         mul_mat_id_back_x_##name##_data, "main", 4, sizeof(vk_op_mul_mat_id_back_x_push_constants), {1, 1, 1}, {}, 1);
     CREATE_MMID_BACK_X(GGML_TYPE_Q8_0,  q8_0)
     CREATE_MMID_BACK_X(GGML_TYPE_MXFP4, mxfp4)
+    CREATE_MMID_BACK_X(GGML_TYPE_Q2_K,  q2_k)
+    CREATE_MMID_BACK_X(GGML_TYPE_Q3_K,  q3_k)
     CREATE_MMID_BACK_X(GGML_TYPE_Q4_K,  q4_k)
     CREATE_MMID_BACK_X(GGML_TYPE_Q6_K,  q6_k)
 #undef CREATE_MMID_BACK_X

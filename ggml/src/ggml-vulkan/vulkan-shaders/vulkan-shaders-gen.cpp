@@ -598,7 +598,7 @@ void process_shaders() {
         string_to_spv("get_rows_" + tname + "_f32", shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
 
         // activation gradient against a frozen quantized expert stack (GGML_OP_MUL_MAT_ID_BACK_X)
-        if (tname == "q8_0" || tname == "mxfp4" || tname == "q4_k" || tname == "q6_k") {
+        if (tname == "q8_0" || tname == "mxfp4" || tname == "q2_k" || tname == "q3_k" || tname == "q4_k" || tname == "q6_k") {
             string_to_spv("mul_mat_id_back_x_" + tname, "mul_mat_id_back_x.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
         }
     }

@@ -315,7 +315,7 @@ llama_model_qwen4exp::graph_newt::graph_newt(const llama_model & model, const ll
                 const char * v = std::getenv("LLAMA_TP_TOPK_LOGITS");
                 return v ? std::atoi(v) : 0;
             }();
-            if (tp_topk_logits > 0 && tp_topk_logits <= 32 && cur->ne[0] >= tp_topk_logits && cur->ne[1] >= 4) {
+            if (tp_topk_logits > 0 && tp_topk_logits <= 32 && cur->ne[0] >= tp_topk_logits && cur->ne[1] >= 1) {
                 ggml_tensor * top_ids  = ggml_top_k(ctx0, cur, tp_topk_logits);
                 ggml_tensor * cur_rows = ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], cur->ne[1]);
                 ggml_tensor * top_vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cur_rows, top_ids), tp_topk_logits, cur->ne[1]);
@@ -2222,7 +2222,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
 
         if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
-            res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+            if (cparams.embeddings_layer_inp_hc_gated && model.hc_head_norm && model.hc_head_down && model.hc_head_up) {
+                // HyperDFlash (arXiv:2606.26744): reduce the hc-wide pre-collapse residual via the
+                // target's own learned hc_head gated reducer instead of an unweighted stream mean.
+                hc_mix tap_mix = build_hc_mix(res_hc,
+                        model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+                        nullptr, nullptr, -1);
+                res->t_layer_inp[il] = tap_mix.cur;
+            } else {
+                res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+            }
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }

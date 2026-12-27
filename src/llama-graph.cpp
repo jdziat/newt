@@ -3562,6 +3562,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    // Expert-sharded MoE TP: remap global expert IDs -> local [0, e_count) (-1 for non-local experts).
+    if (model.tp_moe_expert_table != nullptr) {
+        selected_experts = ggml_super_expert_route_ids(ctx0, selected_experts, model.tp_moe_expert_table);
+        cb(selected_experts, "ffn_moe_local_ids", il);
+    }
+
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
