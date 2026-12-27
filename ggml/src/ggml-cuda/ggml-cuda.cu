@@ -10234,6 +10234,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
         case GGML_OP_SSM_CONV: {
             // assumes d_inner % threads == 0
+            const int32_t tree_meta = ggml_get_op_params_i32(op, 0);
+            const int32_t n_tree    = tree_meta & 0xff;
+            if (n_tree > 0) {
+                const int32_t dil = ((tree_meta >> 8) & 0xff) > 0 ? ((tree_meta >> 8) & 0xff) : 1;
+                if (n_tree != op->ne[1] || n_tree > GGML_TREE_MAX_NODES || op->src[1]->ne[0] > 16) {
+                    return false;
+                }
+                if (op->src[0]->ne[0] < (op->src[1]->ne[0] - 1) * dil + n_tree) {
+                    return false;
+                }
+            }
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) && op->type == op->src[0]->type &&
                 op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
         }
@@ -10443,8 +10454,29 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_OPT_STEP_EX:
             return ggml_cuda_opt_step_ex_supported(op);
-        case GGML_OP_GATED_DELTA_NET:
-            return ggml_are_same_stride(op->src[0], op->src[1]);
+        case GGML_OP_GATED_DELTA_NET: {
+            if (!ggml_are_same_stride(op->src[0], op->src[1])) {
+                return false;
+            }
+            const int32_t tree_meta = ggml_get_op_params_i32(op, 3);
+            const int32_t n_tree    = tree_meta & 0xff;
+            const int32_t n_rep_idx = (tree_meta >> 8) & 0xff;
+            const int32_t K         = ggml_get_op_params_i32(op, 0);
+            if (n_tree > 0) {
+                const ggml_tensor * v = op->src[2];
+                const ggml_tensor * g = op->src[3];
+                if (v == nullptr || g == nullptr || v->ne[0] != 128 || K > 1 || g->ne[0] != 1 ||
+                    n_tree != v->ne[2] || n_tree > GGML_TREE_MAX_NODES) {
+                    return false;
+                }
+            }
+            if (n_rep_idx > 0) {
+                if (op->src[6] == nullptr || K != 1 || n_rep_idx > 16) {
+                    return false;
+                }
+            }
+            return true;
+        }
         case GGML_OP_DSV4_HC_COMB:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;

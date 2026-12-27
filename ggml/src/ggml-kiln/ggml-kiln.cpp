@@ -501,14 +501,16 @@ struct kiln_device_state {
     kiln_gpu_buffer * wsum_ids_bo = nullptr;
     size_t            wsum_ids_sz = 0;
 
+    static constexpr int32_t kGdnTreeMaxNodes = 64; // gated_delta_net_tree_d128_c4_f32 (41,472 B LDS)
     struct alignas(64) tree_meta_gpu_t {
-        uint32_t taps_slots[4][32]; // 0x000..0x1ff: up to 4 (nc, dil) tap tables per graph
-        int8_t   parents[32];       // 0x200..0x21f: GDN tree parents[0..31]
-        uint32_t rep_n;             // 0x220..0x223: dynamic GDN replay_idx count (0..16)
-        uint32_t rep_pad[3];        // 0x224..0x22f
-        uint8_t  rep_idx[16];       // 0x230..0x23f: GDN replay_idx pending slot indices
+        uint32_t taps_slots[4][GGML_TREE_MAX_NODES]; // 0x000..0x7ff: up to 4 (nc, dil) tap tables (2048 B)
+        int8_t   parents[GGML_TREE_MAX_NODES];       // 0x800..0x87f: GDN tree parents[0..127] (128 B)
+        uint32_t rep_n;                              // 0x880..0x883: dynamic GDN replay_idx count (0..16)
+        uint32_t rep_pad[3];                         // 0x884..0x88f
+        uint8_t  rep_idx[16];                        // 0x890..0x89f: GDN replay_idx pending slot indices
     };
-    static_assert(sizeof(tree_meta_gpu_t) == 576, "tree_meta_gpu_t size");
+    static_assert(sizeof(tree_meta_gpu_t) == 2240, "tree_meta_gpu_t size");
+    static_assert(sizeof(tree_meta_gpu_t) <= 4096, "tree_meta_gpu_t fits in 4 KiB tree_meta_bo");
     kiln_gpu_buffer * tree_meta_bo      = nullptr;
     void *            tree_meta_ptr     = nullptr;
     uint64_t          tree_meta_va      = 0;
@@ -2570,6 +2572,13 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
                 op->nb[0] != sizeof(float)) {
                 return false;
             }
+            const int32_t ssm_tree_meta = ggml_get_op_params_i32(op, 0);
+            const int32_t n_tree = ssm_tree_meta & 0xff;
+            if (n_tree > 0) {
+                const int32_t dil = ((ssm_tree_meta >> 8) & 0xff) > 0 ? ((ssm_tree_meta >> 8) & 0xff) : 1;
+                if (n_tree != op->ne[1] || n_tree > GGML_TREE_MAX_NODES || src1->ne[0] > 4) return false;
+                if ((src1->ne[0] - 1) * dil + n_tree > 256) return false;
+            }
             return fits_u32(src1->ne[0]) && fits_u32(src0->ne[1]) &&
                    fits_g12_yz(op->ne[1], is_gfx12) && fits_g12_yz(op->ne[2], is_gfx12) &&
                    fits_u32_size(src0->nb[1]) && fits_u32_size(src0->nb[2]) &&
@@ -2752,6 +2761,11 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if (beta->ne[0] != 1) return false;
             if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) || v->nb[0] != sizeof(float)) return false;
             if (!ggml_is_contiguous(g) || !ggml_is_contiguous(beta) || !ggml_is_contiguous(st)) return false;
+            const int32_t tree_meta = ggml_get_op_params_i32(op, 3);
+            const int32_t n_tree = tree_meta & 0xff;
+            if (n_tree > 0) {
+                if (S_v != 128 || K != 1 || g->ne[0] != 1 || n_tree != v->ne[2] || n_tree > kiln_device_state::kGdnTreeMaxNodes) return false;
+            }
             return fits_u32(v->ne[1]) && fits_u32(v->ne[2]) && fits_g12_yz(v->ne[3], is_gfx12) &&
                    fits_u32_size(q->nb[1]) && fits_u32_size(q->nb[2]) && fits_u32_size(q->nb[3]) &&
                    fits_u32_size(k->nb[1]) && fits_u32_size(k->nb[2]) && fits_u32_size(k->nb[3]) &&
@@ -6543,7 +6557,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             const int32_t ssm_tree_meta = ggml_get_op_params_i32(op, 0);
             const int32_t n_tree = ssm_tree_meta & 0xff;
             const int32_t dil    = ((ssm_tree_meta >> 8) & 0xff) > 0 ? ((ssm_tree_meta >> 8) & 0xff) : 1;
-            if (n_tree > 0 && n_tree == static_cast<int32_t>(n_t) && n_tree <= 32 && nc <= 4u &&
+            if (n_tree > 0 && n_tree == static_cast<int32_t>(n_t) && n_tree <= GGML_TREE_MAX_NODES && nc <= 4u &&
                 state->kernels.ssm_conv_tree_f32 >= 0 && state->tree_meta_bo != nullptr) {
                 const uint32_t tkey = (nc & 0xffu) | ((static_cast<uint32_t>(dil) & 0xffu) << 8);
                 int tslot = 0;
@@ -6562,7 +6576,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                 tka.dst_nb1 = static_cast<uint32_t>(op->nb[1]);
                 tka.dst_nb2 = static_cast<uint32_t>(op->nb[2]);
                 tka.flags   = (src1->type == GGML_TYPE_F16) ? 1u : 0u;
-                tka.taps_va = state->tree_meta_va + static_cast<uint64_t>(tslot) * 128ULL;
+                tka.taps_va = state->tree_meta_va + static_cast<uint64_t>(tslot) * sizeof(kiln_device_state::tree_meta_gpu_t::taps_slots[0]);
                 kiln_gpu_buffer * bufs[4] = { bo0, bo1, bod, state->tree_meta_bo };
                 int rc = launch_async_locked(state, state->kernels.ssm_conv_tree_f32,
                                              64u, div_ceil_u32(nr, 64u), n_t,
@@ -7298,7 +7312,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             ka.b_nb2              = static_cast<uint32_t>(beta->nb[2]);
             ka.b_nb3              = static_cast<uint32_t>(beta->nb[3]);
 
-            if (n_tree > 0 && n_tree == static_cast<int32_t>(T) && n_tree <= 32 &&
+            if (n_tree > 0 && n_tree == static_cast<int32_t>(T) && n_tree <= kiln_device_state::kGdnTreeMaxNodes &&
                 S_v == 128u && K <= 1u && g->ne[0] == 1 &&
                 state->kernels.gated_delta_net_tree_d128_c4_f32 >= 0 &&
                 state->tree_meta_bo != nullptr) {
@@ -8790,7 +8804,7 @@ static bool prepare_tree_meta_locked(kiln_device_state * state,
 
     kiln_device_state::tree_meta_gpu_t host_meta = {};
     bool have_conv_par = false;
-    int8_t conv_par[32] = {};
+    int8_t conv_par[GGML_TREE_MAX_NODES] = {};
     int conv_par_n = 0;
     bool have_gdn_par = false;
     int gdn_par_n = 0;
@@ -8803,7 +8817,7 @@ static bool prepare_tree_meta_locked(kiln_device_state * state,
         if (n->op == GGML_OP_SSM_CONV) {
             const int32_t meta = ggml_get_op_params_i32(n, 0);
             const int32_t n_tree = meta & 0xff;
-            if (n_tree > 0 && n_tree <= 32 && n->src[1] != nullptr && n->src[1]->ne[0] <= 4) {
+            if (n_tree > 0 && n_tree <= GGML_TREE_MAX_NODES && n->src[1] != nullptr && n->src[1]->ne[0] <= 4) {
                 out_has_tree = true;
                 const int32_t nc  = static_cast<int32_t>(n->src[1]->ne[0]);
                 const int32_t dil = ((meta >> 8) & 0xff) > 0 ? ((meta >> 8) & 0xff) : 1;
@@ -8836,7 +8850,7 @@ static bool prepare_tree_meta_locked(kiln_device_state * state,
             const int32_t n_rep_idx = (meta >> 8) & 0xff;
             if (n_tree > 0 || n_rep_idx > 0) {
                 out_has_tree = true;
-                if (n_tree > 0 && n_tree <= 32) {
+                if (n_tree > 0 && n_tree <= kiln_device_state::kGdnTreeMaxNodes) {
                     const int8_t * par = reinterpret_cast<const int8_t *>(n->op_params) + 16;
                     if (!have_gdn_par) {
                         std::memcpy(host_meta.parents, par, static_cast<size_t>(n_tree));
@@ -8847,7 +8861,7 @@ static bool prepare_tree_meta_locked(kiln_device_state * state,
                     }
                 }
                 if (n_rep_idx > 0 && n_rep_idx <= 16) {
-                    const uint8_t * ridx = reinterpret_cast<const uint8_t *>(n->op_params) + 48;
+                    const uint8_t * ridx = reinterpret_cast<const uint8_t *>(n->op_params) + GGML_GDN_REP_PARAMS_OFFSET;
                     if (!have_gdn_rep) {
                         host_meta.rep_n = static_cast<uint32_t>(n_rep_idx);
                         std::memcpy(host_meta.rep_idx, ridx, static_cast<size_t>(n_rep_idx));
@@ -8923,18 +8937,20 @@ static void build_cgraph_hash128(const struct ggml_cgraph * cgraph,
         const uint64_t a = (static_cast<uint64_t>(op) << 32) | (static_cast<uint64_t>(n->type) << 16) | static_cast<uint64_t>(i & 0xffff);
         const uint64_t b = reinterpret_cast<uintptr_t>(n->data) ^ (static_cast<uint64_t>(n->ne[0]) << 23) ^ (static_cast<uint64_t>(n->ne[1]) << 43) ^ static_cast<uint64_t>(n->ne[2]);
         const uint64_t p = (static_cast<uint64_t>(n->nb[1]) << 17) ^ (static_cast<uint64_t>(n->nb[2]) << 37) ^ static_cast<uint64_t>(n->ne[3]);
-        uint32_t masked_op[16];
+        constexpr int kOpParamU32s = GGML_MAX_OP_PARAMS / sizeof(uint32_t);
+        uint32_t masked_op[kOpParamU32s];
+        static_assert(sizeof(masked_op) == sizeof(n->op_params), "op_params size");
         std::memcpy(masked_op, n->op_params, sizeof(masked_op));
         if (mask_tree_meta) {
             if (op == GGML_OP_SSM_CONV && (masked_op[0] & 0xffu) > 0u) {
-                for (int oi = 1; oi < 16; ++oi) masked_op[oi] = 0u;
+                for (int oi = 1; oi < kOpParamU32s; ++oi) masked_op[oi] = 0u;
             } else if (op == GGML_OP_GATED_DELTA_NET && ((masked_op[3] & 0xffffu) > 0u)) {
                 masked_op[3] = (masked_op[3] & 0xffu) | (tree_use_rep_idx ? 0x100u : 0u);
-                for (int oi = 4; oi < 16; ++oi) masked_op[oi] = 0u;
+                for (int oi = 4; oi < kOpParamU32s; ++oi) masked_op[oi] = 0u;
             }
         }
         uint64_t q = 0;
-        for (int oi = 0; oi < 8; ++oi) {
+        for (int oi = 0; oi < kOpParamU32s / 2; ++oi) {
             const uint64_t w = static_cast<uint64_t>(masked_op[oi * 2]) |
                                (static_cast<uint64_t>(masked_op[oi * 2 + 1]) << 32);
             if (w) {

@@ -249,6 +249,84 @@ static void ssm_conv_cuda(const T * src0, const float * src1, const float * bias
     }
 }
 
+struct ssm_conv_tree_args {
+    int8_t  parents[GGML_TREE_MAX_NODES];
+    int32_t n_tree;
+    int32_t dil;
+};
+
+template <typename T, bool apply_silu, size_t split_d_inner>
+static __global__ void ssm_conv_tree_cuda_kernel(
+        const T * src0_ptr, const float * src1_ptr, const float * bias_ptr,
+        const int src0_nb1, const int src0_nb2, const int src1_nb1,
+        T * dst_ptr, const int dst_nb0, const int dst_nb1, const int dst_nb2,
+        const int64_t nc, const int64_t nr, const ssm_conv_tree_args tree) {
+    ggml_cuda_pdl_lc();
+    const T     * GGML_CUDA_RESTRICT src0 = src0_ptr;
+    const float * GGML_CUDA_RESTRICT src1 = src1_ptr;
+    const float * GGML_CUDA_RESTRICT bias = bias_ptr;
+    T           * GGML_CUDA_RESTRICT dst  = dst_ptr;
+
+    const int tid  = threadIdx.x;
+    const int bidx = blockIdx.x; // sequence
+    const int bidy = blockIdx.y; // channel tile
+    const int u    = blockIdx.z; // tree node (0 .. n_tree - 1)
+    const int64_t c = (int64_t) bidy * split_d_inner + tid;
+    if (c >= nr) {
+        return;
+    }
+
+    const int n_hist = (int) (nc - 1) * tree.dil;
+    int tap_cols[16];
+    int cur = u;
+    int hist_step = 0;
+    for (int tap = (int) nc - 1; tap >= 0; --tap) {
+        if (cur >= 0) {
+            tap_cols[tap] = n_hist + cur;
+        } else {
+            const int hidx = n_hist - 1 - hist_step;
+            tap_cols[tap] = hidx >= 0 ? hidx : 0;
+        }
+        if (tap > 0) {
+            for (int h = 0; h < tree.dil; ++h) {
+                if (cur >= 0) {
+                    cur = (int) tree.parents[cur];
+                } else {
+                    hist_step++;
+                }
+            }
+        }
+    }
+
+    const T *     x_row = (const T *) ((const char *) src0 + bidx * src0_nb2 + c * src0_nb1);
+    const float * w_row = (const float *) ((const char *) src1 + c * src1_nb1);
+    T *           y_out = (T *) ((char *) dst + bidx * dst_nb2 + u * dst_nb1 + c * dst_nb0);
+
+    ggml_cuda_pdl_sync();
+    float sumf = bias != nullptr ? bias[c] : 0.0f;
+    for (int tap = 0; tap < (int) nc; ++tap) {
+        sumf += ggml_cuda_cast<float>(x_row[tap_cols[tap]]) * w_row[tap];
+    }
+    *y_out = ggml_cuda_cast<T>(apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf);
+}
+
+template <typename T, bool apply_silu>
+static void ssm_conv_tree_cuda(
+        const T * src0, const float * src1, const float * bias,
+        const int src0_nb1, const int src0_nb2, const int src1_nb1,
+        T * dst, const int dst_nb0, const int dst_nb1, const int dst_nb2,
+        const int64_t nc, const int64_t nr, const int64_t n_s,
+        const ssm_conv_tree_args & tree, cudaStream_t stream) {
+    constexpr int threads = 128;
+    GGML_ASSERT(nc >= 1 && nc <= 16);
+    GGML_ASSERT(tree.n_tree >= 1 && tree.n_tree <= GGML_TREE_MAX_NODES);
+    const dim3 blocks(n_s, (nr + threads - 1) / threads, tree.n_tree);
+    const ggml_cuda_kernel_launch_params launch_params(blocks, threads, 0, stream);
+    ggml_cuda_kernel_launch(ssm_conv_tree_cuda_kernel<T, apply_silu, threads>, launch_params,
+                            src0, src1, bias, src0_nb1, src0_nb2, src1_nb1,
+                            dst, dst_nb0, dst_nb1, dst_nb2, nc, nr, tree);
+}
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
@@ -286,10 +364,30 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         GGML_ASSERT(ggml_nelements(bias) == nr);
     }
 
+    const int32_t tree_meta = ggml_get_op_params_i32(dst, 0);
+    const int32_t n_tree    = tree_meta & 0xff;
+    const int32_t dil       = ((tree_meta >> 8) & 0xff) > 0 ? ((tree_meta >> 8) & 0xff) : 1;
+
     auto launch = [&](auto type_tag) {
         using T = decltype(type_tag);
         const T * src0_d = (const T *) src0->data;
         T *       dst_d  = (T *) out->data;
+        if (n_tree > 0 && n_tree == n_t) {
+            GGML_ASSERT(n_tree <= GGML_TREE_MAX_NODES && nc <= 16);
+            GGML_ASSERT(src0->ne[0] >= (nc - 1) * dil + n_tree);
+            ssm_conv_tree_args tree = {};
+            tree.n_tree = n_tree;
+            tree.dil    = dil;
+            memcpy(tree.parents, ((const int8_t *) dst->op_params) + 4, (size_t) n_tree);
+            if (fuse_silu) {
+                ssm_conv_tree_cuda<T, true>(src0_d, src1_d, bias_d, src0->nb[1], src0->nb[2], src1->nb[1],
+                                            dst_d, out->nb[0], out->nb[1], out->nb[2], nc, nr, n_s, tree, stream);
+            } else {
+                ssm_conv_tree_cuda<T, false>(src0_d, src1_d, bias_d, src0->nb[1], src0->nb[2], src1->nb[1],
+                                             dst_d, out->nb[0], out->nb[1], out->nb[2], nc, nr, n_s, tree, stream);
+            }
+            return;
+        }
         if (fuse_silu) {
             ssm_conv_cuda<T, true>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d, out->nb[0], out->nb[1],
                                    out->nb[2], nc, nr, n_t, n_s, stream);

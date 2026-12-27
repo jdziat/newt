@@ -334,13 +334,17 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("mudd_")               == std::string::npos;
     }
 
-    // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
+    // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and tiny loop tensors
+    // Allow quantizing loop_*_ctrl_{down,gain,forget}.weight so they stay small enough to fit in cache
     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         quantize &= name.find("_conv.weight")         == std::string::npos;
         quantize &= name.find("_clip.weight")         == std::string::npos;
         quantize &= name.find("_res_query.weight")    == std::string::npos;
         quantize &= name.find("attn_rel_bias.weight") == std::string::npos;
-        quantize &= name.find(".loop_")               == std::string::npos;
+        const bool is_loop_ctrl = (name.find("_ctrl_down.weight")   != std::string::npos ||
+                                   name.find("_ctrl_gain.weight")   != std::string::npos ||
+                                   name.find("_ctrl_forget.weight") != std::string::npos);
+        quantize &= (is_loop_ctrl || name.find(".loop_") == std::string::npos);
         quantize &= name.find("_sconv.")              == std::string::npos;
         quantize &= name.find("_dsconv")              == std::string::npos;
         quantize &= name.find("_res_q.")              == std::string::npos;

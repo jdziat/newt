@@ -5057,6 +5057,8 @@ bool ggml_mul_mat_id_back_x_supported_type(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q6_K:
             return true;
@@ -8883,7 +8885,7 @@ void ggml_set_tree_parents_dilated(
         int32_t              n_nodes,
         int32_t              dilation) {
     GGML_ASSERT(tensor != NULL && tensor->op == GGML_OP_SSM_CONV);
-    GGML_ASSERT(n_nodes >= 0 && n_nodes <= 32);
+    GGML_ASSERT(n_nodes >= 0 && n_nodes <= GGML_TREE_MAX_NODES);
     GGML_ASSERT(dilation >= 1 && dilation <= 16);
     const int32_t meta = (n_nodes & 0xff) | ((dilation & 0xff) << 8);
     ggml_set_op_params_i32(tensor, 0, meta);
@@ -8892,7 +8894,7 @@ void ggml_set_tree_parents_dilated(
         GGML_ASSERT(parents != NULL && parents[i] >= -1 && parents[i] < i);
         dst[i] = (int8_t) parents[i];
     }
-    for (int32_t i = n_nodes; i < 32; ++i) {
+    for (int32_t i = n_nodes; i < GGML_TREE_MAX_NODES; ++i) {
         dst[i] = 0;
     }
     if (n_nodes > 0 && tensor->ne[1] != n_nodes) {
@@ -8908,7 +8910,7 @@ void ggml_set_tree_parents(
         const int32_t      * parents,
         int32_t              n_nodes) {
     GGML_ASSERT(tensor != NULL);
-    GGML_ASSERT(n_nodes >= 0 && n_nodes <= 32);
+    GGML_ASSERT(n_nodes >= 0 && n_nodes <= GGML_TREE_MAX_NODES);
     if (tensor->op == GGML_OP_SSM_CONV) {
         ggml_set_tree_parents_dilated(tensor, parents, n_nodes, 1);
     } else if (tensor->op == GGML_OP_GATED_DELTA_NET) {
@@ -8920,7 +8922,7 @@ void ggml_set_tree_parents(
             GGML_ASSERT(parents != NULL && parents[i] >= -1 && parents[i] < i);
             dst[i] = (int8_t) parents[i];
         }
-        for (int32_t i = n_nodes; i < 32; ++i) {
+        for (int32_t i = n_nodes; i < GGML_TREE_MAX_NODES; ++i) {
             dst[i] = 0;
         }
     } else {
@@ -8937,7 +8939,7 @@ void ggml_set_gdn_rep_indices(
     int32_t meta = ggml_get_op_params_i32(tensor, 3);
     meta = (meta & ~0xff00) | ((n_indices & 0xff) << 8);
     ggml_set_op_params_i32(tensor, 3, meta);
-    uint8_t * dst = ((uint8_t *) tensor->op_params) + 48;
+    uint8_t * dst = ((uint8_t *) tensor->op_params) + GGML_GDN_REP_PARAMS_OFFSET;
     for (int32_t i = 0; i < n_indices; ++i) {
         GGML_ASSERT(indices != NULL && indices[i] >= 0 && indices[i] < 256);
         dst[i] = (uint8_t) indices[i];

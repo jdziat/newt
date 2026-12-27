@@ -1480,7 +1480,7 @@ struct tp_comm::impl {
     // the leaf links exist either way). Measured on the real links (f32): the mesh wins up to 16 rows (65536 floats: 327 -> ~265 us) and loses above
     // about 20 rows (128 rows: 1.76 ms hub, 2.05 ms mesh) because one thread then copies both links' bytes. 0 = no limit.
     size_t mesh_max_el = [] { const char * v = getenv("LLAMA_TP_MESH_MAX_EL"); return v ? (size_t) std::max(0, atoi(v)) : (size_t) 65536; }();
-    bool   use_mesh(size_t n_el) const { return mesh_on && n > 1 && (mesh_max_el == 0 || n_el <= mesh_max_el); }
+    bool   use_mesh(size_t n_el) const { return mesh_on && n > 1 && ((rdma.active && !wire32 && !wireq8) || mesh_max_el == 0 || n_el <= mesh_max_el); }
     // chunk (elements) summed per step; a whole number of q8 blocks so a chunk never starts inside a block
     size_t mesh_el = [] {
         const char * v = getenv("LLAMA_TP_MESH_EL");
@@ -1699,24 +1699,31 @@ struct tp_comm::impl {
             own = q8_out.data();
         }
 
-        if (rdma.active && kind == mx_kind::F16 && nb_w <= tp_rdma_mesh::kSlotBytes && n <= 3) {
+        if (rdma.active && kind == mx_kind::F16 && n <= 3) {
             if (rank == 0) {
                 mesh_half.resize(n_el);
                 tp_reduce::f32_to_f16(rpool(), data, mesh_half.data(), n_el);
             }
-            const uint16_t * ptrs[3] = { nullptr, nullptr, nullptr };
-            if (!rdma.exchange_f16(mesh_half.data(), nb_w, ptrs, (int64_t) timeout_ms * 1000)) {
-                return fail("RDMA mesh_allreduce failed: " + rdma.err);
-            }
             half_buf.resize(n_el);
-            const bool sum_ok = (n == 2)
-                ? tp_reduce::f16_sum2_to_f16(ptrs[0], ptrs[1], half_buf.data(), n_el)
-                : tp_reduce::f16_sum3_to_f16(ptrs[0], ptrs[1], ptrs[2], half_buf.data(), n_el);
+            const size_t chunk_el = tp_rdma_mesh::kChunkBytes / sizeof(uint16_t);
+            for (size_t off = 0; off < n_el; off += chunk_el) {
+                const size_t cnt = std::min(chunk_el, n_el - off);
+                const uint16_t * ptrs[3] = { nullptr, nullptr, nullptr };
+                if (!rdma.exchange_f16(mesh_half.data() + off, cnt * sizeof(uint16_t), ptrs, (int64_t) timeout_ms * 1000)) {
+                    return fail("RDMA mesh_allreduce failed: " + rdma.err);
+                }
+                const bool sum_ok = (n == 2)
+                    ? tp_reduce::f16_sum2_to_f16(ptrs[0], ptrs[1], half_buf.data() + off, cnt)
+                    : tp_reduce::f16_sum3_to_f16(ptrs[0], ptrs[1], ptrs[2], half_buf.data() + off, cnt);
+                if (!sum_ok) {
+                    if (!own_err.empty()) {
+                        return overflow_fail(own_err);
+                    }
+                    return overflow_fail(overflow_msg("sum over all ranks (RDMA)", 0, 0, INFINITY));
+                }
+            }
             if (!own_err.empty()) {
                 return overflow_fail(own_err);
-            }
-            if (!sum_ok) {
-                return overflow_fail(overflow_msg("sum over all ranks (RDMA)", 0, 0, INFINITY));
             }
             tp_reduce::f16_to_f32(rpool(), half_buf.data(), data, n_el);
             st.allreduce_count++;
@@ -1853,37 +1860,43 @@ struct tp_comm::impl {
         const int64_t t0 = now_us();
         const int64_t dl = deadline();
         const size_t  nb = n_el * sizeof(uint16_t);
-        const int64_t bad_in = tp_reduce::first_nonfinite_half(rpool(), in, n_el);
-        std::string   own_err;
-        if (bad_in >= 0) {
-            own_err = overflow_msg("partial", rank, bad_in, ggml_fp16_to_fp32((ggml_fp16_t) in[bad_in]));
-        }
         if (n == 1) {
-            if (!own_err.empty()) {
-                return overflow_fail(own_err);
+            const int64_t bad_in = tp_reduce::first_nonfinite_half(rpool(), in, n_el);
+            if (bad_in >= 0) {
+                return overflow_fail(overflow_msg("partial", rank, bad_in, ggml_fp16_to_fp32((ggml_fp16_t) in[bad_in])));
             }
             memcpy(out, in, nb);
             return true;
         }
-        if (rdma.active && nb <= tp_rdma_mesh::kSlotBytes && n <= 3) {
-            const uint16_t * ptrs[3] = { nullptr, nullptr, nullptr };
-            if (!rdma.exchange_f16(in, nb, ptrs, (int64_t) timeout_ms * 1000)) {
-                return fail("RDMA allreduce failed: " + rdma.err);
-            }
-            const bool sum_ok = (n == 2)
-                ? tp_reduce::f16_sum2_to_f16(ptrs[0], ptrs[1], out, n_el)
-                : tp_reduce::f16_sum3_to_f16(ptrs[0], ptrs[1], ptrs[2], out, n_el);
-            if (!own_err.empty()) {
-                return overflow_fail(own_err);
-            }
-            if (!sum_ok) {
-                return overflow_fail(overflow_msg("sum over all ranks (RDMA)", 0, 0, INFINITY));
+        if (rdma.active && n <= 3) {
+            const size_t chunk_el = tp_rdma_mesh::kChunkBytes / sizeof(uint16_t);
+            for (size_t off = 0; off < n_el; off += chunk_el) {
+                const size_t cnt = std::min(chunk_el, n_el - off);
+                const uint16_t * ptrs[3] = { nullptr, nullptr, nullptr };
+                if (!rdma.exchange_f16(in + off, cnt * sizeof(uint16_t), ptrs, (int64_t) timeout_ms * 1000)) {
+                    return fail("RDMA allreduce failed: " + rdma.err);
+                }
+                const bool sum_ok = (n == 2)
+                    ? tp_reduce::f16_sum2_to_f16(ptrs[0], ptrs[1], out + off, cnt)
+                    : tp_reduce::f16_sum3_to_f16(ptrs[0], ptrs[1], ptrs[2], out + off, cnt);
+                if (!sum_ok) {
+                    const int64_t bad_in = tp_reduce::first_nonfinite_half(rpool(), in, n_el);
+                    if (bad_in >= 0) {
+                        return overflow_fail(overflow_msg("partial", rank, bad_in, ggml_fp16_to_fp32((ggml_fp16_t) in[bad_in])));
+                    }
+                    return overflow_fail(overflow_msg("sum over all ranks (RDMA)", 0, 0, INFINITY));
+                }
             }
             st.allreduce_count++;
             st.mesh_allreduces++;
             st.allreduce_us_total += (uint64_t) (now_us() - t0);
             st.bytes_sent += nb * (size_t) (n - 1);
             return true;
+        }
+        const int64_t bad_in = tp_reduce::first_nonfinite_half(rpool(), in, n_el);
+        std::string   own_err;
+        if (bad_in >= 0) {
+            own_err = overflow_msg("partial", rank, bad_in, ggml_fp16_to_fp32((ggml_fp16_t) in[bad_in]));
         }
         if (use_mesh(n_el) && n <= 3) {
             const int np = n - 1;
@@ -2325,6 +2338,15 @@ struct tp_comm::impl {
             return false;
         }
         int64_t dl = deadline();
+        if (rdma.ctrl_active) {
+            if (!rdma.bcast_from_0(buf, bytes, dl, &aborted)) {
+                return fail("RDMA broadcast failed: " + rdma.err);
+            }
+            if (rank == 0) {
+                st.bytes_sent += bytes * (size_t) (n - 1);
+            }
+            return true;
+        }
         if (rank == 0) {
             for (int r = 1; r < n; r++) {
                 if (!send_frame(links[r], OP_BROADCAST, buf, bytes, dl)) {
@@ -2486,6 +2508,7 @@ int tp_comm::n_ranks() const { return p->n; }
 
 bool tp_comm::allreduce_sum_f16(float * data, size_t n) { return p->allreduce(data, n); }
 bool tp_comm::allreduce_sum_f16_raw(const uint16_t * in, uint16_t * out, size_t n) { return p->allreduce_f16_raw(in, out, n); }
+uint16_t * tp_comm::rdma_tx_buf(size_t n) const { return p->rdma.next_tx_buf(n * sizeof(uint16_t)); }
 // "bulk" is the wire the group agreed on in the handshake (every rank has the same wireq8): with --tp-wire q8 / q8f32 the leaves send int8
 // blocks (error <= amax/254 per element, hub sum in F32), otherwise it is the F16 wire exactly like allreduce_sum_f16. Callers that need
 // the F16 numerics unconditionally (decode-sized payloads) use allreduce_sum_f16.
@@ -2524,6 +2547,13 @@ bool tp_comm::send_to(int r, const void * buf, size_t bytes) {
     if (p->broken || p->aborted.load()) {
         return false;
     }
+    if (p->rdma.ctrl_active && (p->rank == 0 || r == 0)) {
+        if (!p->rdma.ctrl_send(r, buf, bytes, p->deadline(), &p->aborted)) {
+            return p->fail("RDMA send_to failed: " + p->rdma.err);
+        }
+        p->st.bytes_sent += bytes;
+        return true;
+    }
     impl::link * l = p->link_for(r);
     if (!l) {
         return p->fail("send_to: rank " + std::to_string(r) + " is not directly connected (star topology)");
@@ -2539,11 +2569,17 @@ bool tp_comm::recv_from(int r, void * buf, size_t bytes, int timeout_ms) {
     if (p->broken || p->aborted.load()) {
         return false;
     }
+    const int64_t dl = timeout_ms > 0 ? now_us() + (int64_t) timeout_ms * 1000 : p->deadline();
+    if (p->rdma.ctrl_active && (p->rank == 0 || r == 0)) {
+        if (!p->rdma.ctrl_recv(r, buf, bytes, dl, &p->aborted)) {
+            return p->fail("RDMA recv_from failed: " + p->rdma.err);
+        }
+        return true;
+    }
     impl::link * l = p->link_for(r);
     if (!l) {
         return p->fail("recv_from: rank " + std::to_string(r) + " is not directly connected (star topology)");
     }
-    const int64_t dl = timeout_ms > 0 ? now_us() + (int64_t) timeout_ms * 1000 : p->deadline();
     return p->recv_frame_exact(*l, OP_P2P, buf, bytes, dl);
 }
 
@@ -2566,6 +2602,9 @@ bool tp_comm::socket_options_for_test(int peer_rank, int * keepalive, int * idle
 bool tp_comm::poll_readable(int peer_rank, int timeout_ms) {
     if (p->broken || p->aborted.load()) {
         return true; // let the caller's next receive report the failure
+    }
+    if (p->rdma.ctrl_active && (p->rank == 0 || peer_rank == 0)) {
+        return p->rdma.ctrl_poll_readable(peer_rank, timeout_ms, &p->aborted);
     }
     impl::link * l = p->link_for(peer_rank);
     if (!l || l->fd < 0) {

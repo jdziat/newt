@@ -5042,10 +5042,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--spec-tree-nodes"}, "N",
-        string_format("DDTree speculative tree node budget including root for DFlash2 (0 = linear, 2..32 = tree, default: %d)", params.speculative.draft.tree_nodes),
+        string_format("DDTree speculative tree node budget including root for DFlash2 (0 = linear, 2..%d = tree, default: %d)", GGML_TREE_MAX_NODES, params.speculative.draft.tree_nodes),
         [](common_params & params, int value) {
-            if (value != 0 && (value < 2 || value > 32)) {
-                throw std::invalid_argument("spec-tree-nodes must be 0 or between 2 and 32 inclusive");
+            if (value != 0 && (value < 2 || value > GGML_TREE_MAX_NODES)) {
+                throw std::invalid_argument(string_format("spec-tree-nodes must be 0 or between 2 and %d inclusive", GGML_TREE_MAX_NODES));
             }
             params.speculative.draft.tree_nodes = value;
         }

@@ -456,6 +456,8 @@ struct llama_hparams {
     uint32_t dflash_selector_top_k   = 0;
     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
+    uint32_t dflash_lm_head_rank     = 0;     // EAGLE-4 low-rank candidate vocabulary head rank (0 = disabled)
+    uint32_t dflash_lm_head_top_k    = 0;     // EAGLE-4 shortlist size for exact lm_head rerank (0 = low-rank only)
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;
     uint32_t lilicorr_num_heads      = 0;
@@ -663,6 +665,8 @@ struct llama_hparams {
     uint32_t tp_n_group_local     = 0; // o-groups of wo_a / wo_b
     uint32_t tp_n_ff_exp_local    = 0; // routed-expert intermediate (ffn_{gate,up}_exps rows / ffn_down_exps columns)
     uint32_t tp_n_ff_shexp_local  = 0; // shared-expert intermediate
+    uint32_t tp_moe_expert_begin  = 0; // expert-sharded MoE TP: first global expert index owned by this rank
+    uint32_t tp_moe_expert_count  = 0; // expert-sharded MoE TP: number of experts owned by this rank (0 = off)
     uint32_t tp_dsv4_o_groups() const { return tp_n_group_local ? tp_n_group_local : dsv4_o_groups; }
     uint32_t tp_dsv4_ff_exp() const { return tp_n_ff_exp_local ? tp_n_ff_exp_local : n_ff_exp(); }
     uint32_t tp_dsv4_ff_shexp() const { return tp_n_ff_shexp_local ? tp_n_ff_shexp_local : n_ff_exp() * n_expert_shared; }

@@ -266,7 +266,7 @@ void llama_memory_recurrent::set_spec_tree(const int32_t * parents, int32_t n_no
         spec_tree_parents.clear();
         return;
     }
-    GGML_ASSERT(n_nodes <= 32);
+    GGML_ASSERT(n_nodes <= GGML_TREE_MAX_NODES);
     spec_tree_parents.assign(parents, parents + n_nodes);
 }
 

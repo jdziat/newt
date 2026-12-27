@@ -249,8 +249,9 @@ llama_context::llama_context(
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
-    cparams.embeddings_layer_inp_dev  = false;
-    cparams.embeddings_layer_inp_attn = false;
+    cparams.embeddings_layer_inp_dev      = false;
+    cparams.embeddings_layer_inp_attn     = false;
+    cparams.embeddings_layer_inp_hc_gated = false;
     cparams.embeddings_nextn_dev      = false;
     cparams.ctx_state_src             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
@@ -2148,6 +2149,24 @@ bool llama_context::set_embeddings_layer_inp_attn(bool value) {
     }
 
     cparams.embeddings_layer_inp_attn = value;
+
+    return true;
+}
+
+bool llama_context::set_embeddings_layer_inp_hc_gated(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    // HyperDFlash gated residual reduction requires a hyper-connection target with hc_head weights
+    if (value && (model.arch != LLM_ARCH_QWEN4EXP ||
+                  !model.hc_head_norm || !model.hc_head_down || !model.hc_head_up)) {
+        return false;
+    }
+
+    if (cparams.embeddings_layer_inp_hc_gated != value) {
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_layer_inp_hc_gated = value;
 
     return true;
 }
@@ -7396,6 +7415,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
     return ctx->set_embeddings_layer_inp_attn(value);
+}
+
+bool llama_set_embeddings_layer_inp_hc_gated(llama_context * ctx, bool value) {
+    return ctx->set_embeddings_layer_inp_hc_gated(value);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {

@@ -260,10 +260,9 @@ struct common_prompt_enhancer * common_prompt_enhancer_init(const common_prompt_
     cp.n_ubatch        = params.n_ctx < 512 ? params.n_ctx : 512;
     cp.warmup          = false;
     cp.use_jinja       = true;
-    if (params.n_threads > 0) {
-        cp.cpuparams.n_threads       = params.n_threads;
-        cp.cpuparams_batch.n_threads = params.n_threads;
-    }
+    const int32_t n_threads = params.n_threads > 0 ? params.n_threads : common_cpu_get_num_math();
+    cp.cpuparams.n_threads       = n_threads;
+    cp.cpuparams_batch.n_threads = n_threads;
 
     // `common_init_from_params` reports its own failure and returns a result
     // whose model() is null; it does not throw. Guard anyway -- a missing

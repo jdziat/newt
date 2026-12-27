@@ -11236,9 +11236,9 @@ static void ggml_compute_forward_ssm_conv_t(
     const int n_tree = tree_meta & 0xff;
     const int dil    = ((tree_meta >> 8) & 0xff) > 0 ? ((tree_meta >> 8) & 0xff) : 1;
     const int8_t * tree_parents = (n_tree > 0 && n_tree == n_t) ? (((const int8_t *) dst->op_params) + 4) : nullptr;
-    int tree_taps[32][16];
+    int tree_taps[GGML_TREE_MAX_NODES][16];
     if (tree_parents) {
-        GGML_ASSERT(n_tree <= 32 && nc <= 16);
+        GGML_ASSERT(n_tree <= GGML_TREE_MAX_NODES && nc <= 16);
         const int n_hist = (nc - 1) * dil;
         for (int u = 0; u < n_tree; ++u) {
             int cur = u;
@@ -12808,7 +12808,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int32_t n_tree      = tree_meta & 0xff;
     const int32_t n_rep_idx   = (tree_meta >> 8) & 0xff;
     const int8_t  * tree_parents = (n_tree > 0 && n_tree == n_tokens) ? (((const int8_t  *) dst->op_params) + 16) : nullptr;
-    const uint8_t * rep_indices  = (n_rep_idx > 0)                    ? (((const uint8_t *) dst->op_params) + 48) : nullptr;
+    const uint8_t * rep_indices  = (n_rep_idx > 0)                    ? (((const uint8_t *) dst->op_params) + GGML_GDN_REP_PARAMS_OFFSET) : nullptr;
 
     // q, k and v rows that are not F32 are converted to F32 rows in the work buffer
     constexpr bool convert_qkv = !std::is_same_v<T, float>;
@@ -12840,6 +12840,24 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int64_t rk3 = nev3 / nek3;
 
     const float scale = 1.0f / sqrtf((float) S_v);
+
+    // Reusable per-thread TreeWY scratch (allocated once across all heads in [ir0, ir1))
+    std::vector<float> tree_vtilde;
+    std::vector<float> tree_k_cache;
+    std::vector<float> tree_out_acc;
+    std::vector<float> tree_kda_states;
+    if (tree_parents) {
+        GGML_ASSERT(n_tokens <= GGML_TREE_MAX_NODES);
+        if (!kda) {
+            tree_vtilde.resize((size_t) n_tokens * (size_t) S_v);
+            tree_out_acc.resize((size_t) S_v);
+            if constexpr (convert_qkv) {
+                tree_k_cache.resize((size_t) n_tokens * (size_t) S_v);
+            }
+        } else {
+            tree_kda_states.resize((size_t) n_tokens * (size_t) (S_v * S_v));
+        }
+    }
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t iv1 = ir % H; // head_index
@@ -12910,11 +12928,90 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
 
         if (tree_parents) {
-            std::vector<float> node_states((size_t) n_tokens * (size_t) (S_v * S_v));
+            if (!kda) {
+                // Exact TreeWY / Low-Rank Affine Residual Gated DeltaNet:
+                // S_u = gamma_u * S_0 + sum_{a in path(u)} exp(log_g[u] - log_g[a]) * k_a * vtilde_a^T
+                float log_g[GGML_TREE_MAX_NODES];
+                const float * k_ptrs[GGML_TREE_MAX_NODES];
+
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    const int par = (int) tree_parents[t];
+                    GGML_ASSERT(par >= -1 && par < (int) t);
+
+                    const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
+                    const T * k_t = (const T *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
+                    const T * v_t = (const T *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+
+                    const float * q_d;
+                    const float * k_d;
+                    const float * v_d;
+                    if constexpr (convert_qkv) {
+                        float * k_dst = tree_k_cache.data() + (size_t) t * (size_t) S_v;
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            qkv_rows[i]           = type_conversion_table<T>::to_f32(q_t[i]);
+                            k_dst[i]              = type_conversion_table<T>::to_f32(k_t[i]);
+                            qkv_rows[2 * S_v + i] = type_conversion_table<T>::to_f32(v_t[i]);
+                        }
+                        q_d = qkv_rows;
+                        k_d = k_dst;
+                        v_d = qkv_rows + 2 * S_v;
+                    } else {
+                        q_d = q_t;
+                        k_d = k_t;
+                        v_d = v_t;
+                    }
+                    k_ptrs[t] = k_d;
+
+                    const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+                    const float g_val    = *(const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+                    const float lg_u     = (par < 0 ? 0.0f : log_g[par]) + g_val;
+                    log_g[t]             = lg_u;
+                    const float gamma_u  = expf(lg_u);
+
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        float pk = 0.0f;
+                        float pq = 0.0f;
+                        ggml_vec_dot_f32(S_v, &pk, 0, &s_out[j * S_v], 0, k_d, 0, 1);
+                        ggml_vec_dot_f32(S_v, &pq, 0, &s_out[j * S_v], 0, q_d, 0, 1);
+                        delta[j]        = gamma_u * pk;
+                        tree_out_acc[j] = gamma_u * pq;
+                    }
+
+                    for (int a = par; a >= 0; a = (int) tree_parents[a]) {
+                        const float decay = expf(lg_u - log_g[a]);
+                        float dot_kk = 0.0f;
+                        float dot_kq = 0.0f;
+                        ggml_vec_dot_f32(S_v, &dot_kk, 0, k_ptrs[a], 0, k_d, 0, 1);
+                        ggml_vec_dot_f32(S_v, &dot_kq, 0, k_ptrs[a], 0, q_d, 0, 1);
+                        const float w_kk = decay * dot_kk;
+                        const float w_kq = decay * dot_kq;
+                        const float * vt_a = tree_vtilde.data() + (size_t) a * (size_t) S_v;
+                        ggml_vec_mad_f32(S_v, delta,               vt_a, w_kk);
+                        ggml_vec_mad_f32(S_v, tree_out_acc.data(), vt_a, w_kq);
+                    }
+
+                    float * vt_u = tree_vtilde.data() + (size_t) t * (size_t) S_v;
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        vt_u[j] = (v_d[j] - delta[j]) * beta_val;
+                    }
+
+                    float dot_self = 0.0f;
+                    ggml_vec_dot_f32(S_v, &dot_self, 0, k_d, 0, q_d, 0, 1);
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        attn_data[j] = (tree_out_acc[j] + dot_self * vt_u[j]) * scale;
+                    }
+
+                    attn_data += S_v * H;
+                }
+                continue;
+            }
+
+            // Vector-gate (KDA) per-node tree fallback
             for (int64_t t = 0; t < n_tokens; t++) {
                 const int par = (int) tree_parents[t];
-                float * s_cur = node_states.data() + (size_t) t * (size_t) (S_v * S_v);
-                const float * s_src = (par < 0) ? s_out : (node_states.data() + (size_t) par * (size_t) (S_v * S_v));
+                GGML_ASSERT(par >= -1 && par < (int) t);
+                float * s_cur = tree_kda_states.data() + (size_t) t * (size_t) (S_v * S_v);
+                const float * s_src = (par < 0) ? s_out : (tree_kda_states.data() + (size_t) par * (size_t) (S_v * S_v));
                 memcpy(s_cur, s_src, S_v * S_v * sizeof(float));
 
                 const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
@@ -12942,15 +13039,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
                 const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
 
-                if (kda) {
-                    for (int64_t i = 0; i < S_v; ++i) {
-                        delta[i] = expf(g_d[i]);
-                    }
-                    for (int64_t j = 0; j < S_v; ++j) {
-                        ggml_vec_mul_f32(S_v, &s_cur[j * S_v], &s_cur[j * S_v], delta);
-                    }
-                } else {
-                    ggml_vec_scale_f32(S_v * S_v, s_cur, expf(g_d[0]));
+                for (int64_t i = 0; i < S_v; ++i) {
+                    delta[i] = expf(g_d[i]);
+                }
+                for (int64_t j = 0; j < S_v; ++j) {
+                    ggml_vec_mul_f32(S_v, &s_cur[j * S_v], &s_cur[j * S_v], delta);
                 }
 
                 for (int64_t j = 0; j < S_v; ++j) {

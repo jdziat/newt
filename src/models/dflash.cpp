@@ -37,6 +37,8 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    ml.get_key(LLM_KV_DFLASH_LM_HEAD_RANK,     hparams.dflash_lm_head_rank,     false);
+    ml.get_key(LLM_KV_DFLASH_LM_HEAD_TOP_K,    hparams.dflash_lm_head_top_k,    false);
 
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
@@ -142,6 +144,19 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     // a draft with its own embeddings + head references no target tensors and can run on devices the target does not use (e.g. -devd with a tensor-split target)
     output   = create_tensor(tn(LLM_TENSOR_OUTPUT,     "weight"), { n_embd, n_vocab_draft }, TENSOR_NOT_REQUIRED);
 
+    // optional: EAGLE-4 low-rank candidate vocabulary head (draft_lm_down: [n_embd, r], draft_lm_up: [r, n_vocab_draft])
+    const struct ggml_tensor * lm_down_meta = ml->get_tensor_meta("draft_lm_down.weight");
+    if (lm_down_meta || hparams.dflash_lm_head_rank > 0) {
+        const int64_t lm_rank = lm_down_meta ? lm_down_meta->ne[1] : (int64_t) hparams.dflash_lm_head_rank;
+        if (lm_rank <= 0) {
+            throw std::runtime_error("DFlash low-rank LM head rank must be > 0");
+        }
+        dflash_lm_down = create_tensor(tn(LLM_TENSOR_DFLASH_LM_HEAD_DOWN, "weight"), { n_embd, lm_rank }, 0);
+        dflash_lm_up   = create_tensor(tn(LLM_TENSOR_DFLASH_LM_HEAD_UP,   "weight"), { lm_rank, n_vocab_draft }, 0);
+        LLAMA_LOG_INFO("%s: DFlash using EAGLE-4 low-rank candidate head (rank = %lld, top_k = %u)\n",
+                __func__, (long long) lm_rank, hparams.dflash_lm_head_top_k);
+    }
+
     switch (backbone) {
         case BACKBONE_BASE:           load_tensors_layers_base();           break;
         case BACKBONE_DSV4:
@@ -230,13 +245,14 @@ void llama_model_dflash::load_tensors_layers_base() {
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
 
-        // optional: context K/V from this layer's own mix of the target features
+        // optional: context K/V from this layer's own mix of the target features (DFLARE / Inkling2 DSpark)
+        // When attn_k_ctx is omitted (lightweight DFLARE), build_inject_ctx_mix() reuses layer.wk / layer.wv / layer.attn_k_norm.
         layer.dflash_ctx_mix = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_MIX, "weight", i), { (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED);
         if (layer.dflash_ctx_mix) {
             layer.dflash_ctx_norm        = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_NORM,        "weight", i), { n_embd }, 0);
-            layer.dflash_wk_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX,      "weight", i), { n_embd, n_embd_k_gqa }, 0);
-            layer.dflash_wv_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX,      "weight", i), { n_embd, n_embd_v_gqa }, 0);
-            layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_embd_head_k }, 0);
+            layer.dflash_wk_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX,      "weight", i), { n_embd, n_embd_k_gqa }, TENSOR_NOT_REQUIRED);
+            layer.dflash_wv_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX,      "weight", i), { n_embd, n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
+            layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_embd_head_k }, TENSOR_NOT_REQUIRED);
         }
     }
 }
@@ -487,10 +503,31 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
 
         ggml_tensor * cur = build_mix(layer.dflash_ctx_mix, layer.dflash_ctx_norm, il);
 
-        ggml_tensor * Kcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.dflash_wk_ctx, cur), n_embd_head, n_head_kv, n_tokens);
-        ggml_tensor * Vcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.dflash_wv_ctx, cur), n_embd_head, n_head_kv, n_tokens);
+        const bool dedicated_kv = layer.dflash_wk_ctx != nullptr;
+        GGML_ASSERT(dedicated_kv || layer.dflash_wv_ctx == nullptr);
+        ggml_tensor * wk     = dedicated_kv ? layer.dflash_wk_ctx : layer.wk;
+        ggml_tensor * wv     = dedicated_kv ? layer.dflash_wv_ctx : layer.wv;
+        ggml_tensor * k_norm = dedicated_kv ? layer.dflash_attn_k_ctx_norm : layer.attn_k_norm;
 
-        Kcur = build_norm(Kcur, layer.dflash_attn_k_ctx_norm, NULL, LLM_NORM_RMS, il);
+        ggml_tensor * Kcur = build_lora_mm(wk, cur);
+        if (!dedicated_kv && layer.wk_b) {
+            Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+        }
+        const bool shared_kv = wv == nullptr;
+        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(wv, cur);
+        if (!dedicated_kv && !shared_kv && layer.wv_b) {
+            Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+        }
+
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+        if (k_norm) {
+            Kcur = build_norm(Kcur, k_norm, NULL, LLM_NORM_RMS, il);
+        }
+        if (shared_kv) {
+            Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+        }
         Kcur = build_rope(Kcur, inp_pos, il);
         cb(Kcur, "Kcur_injected", il);
         cb(Vcur, "Vcur_injected", il);
@@ -653,9 +690,40 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     return cur;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
-    auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur, bool scatter_d2t) {
+    if (model.dflash_lm_down && model.dflash_lm_up) {
+        // EAGLE-4 low-rank candidate vocabulary head:
+        //   1) low_h = draft_lm_down @ cur            [r, n_outputs]
+        //   2) approx = draft_lm_up @ low_h           [n_vocab_draft, n_outputs]
+        //   3) if lm_head_top_k > 0: shortlist top_k rows, compute exact dot with full lm_head, scatter to [-inf]
+        ggml_tensor * low_h  = build_lora_mm(model.dflash_lm_down, cur);
+        ggml_tensor * approx = build_lora_mm(model.dflash_lm_up, low_h);
+
+        const int64_t n_vocab_out = approx->ne[0];
+        const int64_t n_outputs   = approx->ne[1];
+        const int64_t top_k       = (int64_t) hparams.dflash_lm_head_top_k;
+        const bool can_rerank     = top_k > 0 && top_k < n_vocab_out && (!model.d2t || model.output != nullptr);
+
+        if (can_rerank) {
+            ggml_tensor * full_out = get_lm_head(*this, model);
+            ggml_tensor * top_ids  = ggml_top_k(ctx0, approx, (int) top_k); // [top_k, n_outputs] I32
+            ggml_tensor * flat_ids = ggml_reshape_1d(ctx0, top_ids, top_k * n_outputs);
+            ggml_tensor * w_cand   = ggml_get_rows(ctx0, full_out, flat_ids); // [n_embd, top_k * n_outputs]
+            w_cand = ggml_reshape_3d(ctx0, w_cand, cur->ne[0], top_k, n_outputs);
+
+            ggml_tensor * exact_top = ggml_mul_mat(ctx0, w_cand, ggml_reshape_3d(ctx0, cur, cur->ne[0], 1, n_outputs)); // [top_k, 1, n_outputs]
+            ggml_tensor * full_neg  = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_out, n_outputs), -INFINITY);
+            cur = ggml_set_rows(ctx0, full_neg,
+                    ggml_reshape_3d(ctx0, exact_top, 1, top_k, n_outputs),
+                    top_ids);
+            cur = ggml_reshape_2d(ctx0, cur, n_vocab_out, n_outputs);
+        } else {
+            cur = approx;
+        }
+    } else {
+        auto * output = get_lm_head(*this, model);
+        cur = build_lora_mm(output, cur);
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
@@ -676,9 +744,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     }
 
     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
-    // (DFlash2 handles d2t directly on its top_k candidates in build_dflash2_selector, avoiding
-    // a 248K scatter and keeping top_k over the compact draft vocabulary.)
-    if (model.d2t && !model.dflash_selector_hidden) {
+    // (DFlash2 and compact DSpark f_rnn handle d2t directly on their selected/top_k candidates,
+    // avoiding a 200K+ scatter and keeping argmax/top_k/markov bias over the compact draft vocabulary.)
+    if (model.d2t && !model.dflash_selector_hidden && scatter_d2t) {
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];
         const int64_t n_vocab       = (int64_t) model.vocab.n_tokens();

@@ -486,7 +486,7 @@ void llama_kv_cache::set_spec_tree(const int32_t * parents, int32_t n_nodes) {
         spec_tree_strm   = 0;
         return;
     }
-    GGML_ASSERT(n_nodes <= 32);
+    GGML_ASSERT(n_nodes <= GGML_TREE_MAX_NODES);
     spec_tree_parents.assign(parents, parents + n_nodes);
     spec_tree_cells.clear();
     spec_tree_seq_id = -1;
@@ -508,7 +508,13 @@ bool llama_kv_cache::commit_spec_tree(llama_seq_id seq_id, const int32_t * path_
         return false;
     }
     const uint32_t n_tree = (uint32_t) spec_tree_cells.size();
-    bool keep[32] = {};
+    if (n_tree == 0 || n_tree > GGML_TREE_MAX_NODES) {
+        spec_tree_parents.clear();
+        spec_tree_cells.clear();
+        spec_tree_seq_id = -1;
+        return false;
+    }
+    bool keep[GGML_TREE_MAX_NODES] = {};
     for (int32_t k = 0; k < n_path; ++k) {
         const int32_t u = path_nodes[k];
         if (u < 0 || (uint32_t) u >= n_tree) {
@@ -2040,24 +2046,31 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
-    const bool use_tree = (causal && args.n_tree > 0 && args.tree_parents != nullptr &&
-            args.tree_cells != nullptr && ubatch->n_seqs == 1 && ubatch->n_tokens == args.n_tree);
-    uint32_t tree_anc[32] = {};
+    const bool use_tree = (causal && args.n_tree > 0 && args.n_tree <= GGML_TREE_MAX_NODES &&
+            args.tree_parents != nullptr && args.tree_cells != nullptr &&
+            ubatch->n_seqs == 1 && ubatch->n_tokens == args.n_tree);
+    uint64_t tree_anc[GGML_TREE_MAX_NODES][2] = {};
     uint32_t tree_cmin = std::numeric_limits<uint32_t>::max();
     uint32_t tree_cmax = 0;
     int8_t   tree_cell_lut[256];
     bool     tree_use_lut = false;
     if (use_tree) {
         for (uint32_t u = 0; u < args.n_tree; ++u) {
-            uint32_t mask = 0;
+            uint64_t mask_lo = 0;
+            uint64_t mask_hi = 0;
             int32_t cur = (int32_t) u;
             uint32_t steps = 0;
             while (cur >= 0 && (uint32_t) cur < args.n_tree && steps < args.n_tree) {
-                mask |= (1u << cur);
+                if (cur < 64) {
+                    mask_lo |= (uint64_t(1) << cur);
+                } else {
+                    mask_hi |= (uint64_t(1) << (cur - 64));
+                }
                 cur = args.tree_parents[cur];
                 ++steps;
             }
-            tree_anc[u] = mask;
+            tree_anc[u][0] = mask_lo;
+            tree_anc[u][1] = mask_hi;
             tree_cmin = std::min(tree_cmin, args.tree_cells[u]);
             tree_cmax = std::max(tree_cmax, args.tree_cells[u]);
         }
@@ -2180,7 +2193,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                             }
                         }
                         if (node_v >= 0) {
-                            if (((tree_anc[ii] >> node_v) & 1u) == 0u) {
+                            const uint64_t word = tree_anc[ii][node_v >> 6];
+                            if (((word >> (node_v & 63)) & uint64_t(1)) == 0u) {
                                 goto skip;
                             }
                         } else if (p0 > p1) {

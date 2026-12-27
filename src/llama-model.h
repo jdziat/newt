@@ -978,6 +978,10 @@ struct llama_model {
     std::shared_ptr<struct ep_state> ep;
     int  ep_rank = 0, ep_n_ranks = 1;
     bool ep_interleaved = false;
+    // Expert-sharded MoE TP lookup table [tp_moe_expert_count] = {e_begin, ..., e_end - 1}
+    struct ggml_context *       ctx_tp_moe          = nullptr;
+    ggml_backend_buffer_t       buf_tp_moe          = nullptr;
+    struct ggml_tensor *        tp_moe_expert_table = nullptr;
     struct load_stats_t { uint64_t file_bytes_read = 0; uint64_t resident_bytes = 0; uint64_t mapped_bytes = 0; };
     load_stats_t shard_load;
     void ep_setup(const struct ep_model_config & cfg, tp_shard_context & tpc);
@@ -1127,6 +1131,10 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;
+
+    // EAGLE-4 low-rank candidate vocabulary head (draft_lm_down: [n_embd, r], draft_lm_up: [r, n_vocab_draft])
+    struct ggml_tensor * dflash_lm_down = nullptr;
+    struct ggml_tensor * dflash_lm_up   = nullptr;
 
     struct ggml_tensor * lilicorr_token_proj          = nullptr;
     struct ggml_tensor * lilicorr_token_proj_b        = nullptr;

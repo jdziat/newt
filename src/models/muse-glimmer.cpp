@@ -69,6 +69,9 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     inpL = build_inp_embd(model.tok_embd);
     inpL = build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS, -1);
     cb(inpL, "embd_norm", -1);
+    if (cparams.gradient_checkpointing) {
+        ggml_set_checkpoint(inpL);
+    }
 
     ggml_tensor * inp_pos = build_inp_pos();
     auto * inp_attn = build_attn_inp_kv_iswa();
@@ -160,6 +163,9 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         cb(cur, "l_out", il);
 
         inpL = cur;
+        if (cparams.gradient_checkpointing) {
+            ggml_set_checkpoint(inpL);
+        }
     }
 
     cur = inpL;

@@ -50,10 +50,17 @@
 #define GGML_MAX_PARAMS         2048
 #define GGML_MAX_SRC            12
 #define GGML_MAX_N_THREADS      512
-#define GGML_MAX_OP_PARAMS      64
+#define GGML_MAX_OP_PARAMS      160
+
+// Speculative tree verification op_params layout shared across CPU, KILN, and CUDA:
+// - SSM_CONV:        [0..3] meta (n_nodes | dil<<8), [4..131] int8_t parents[128]
+// - GATED_DELTA_NET: [0..15] K, n_pend, keep, meta (n_nodes | n_rep_idx<<8),
+//                    [16..143] int8_t parents[128], [144..159] uint8_t rep_idx[16]
+#define GGML_TREE_MAX_NODES         128
+#define GGML_GDN_REP_PARAMS_OFFSET  144
 
 #ifndef GGML_MAX_NAME
-#   define GGML_MAX_NAME        64
+#   define GGML_MAX_NAME        128
 #endif
 
 #define GGML_DEFAULT_N_THREADS  4
@@ -3337,8 +3344,8 @@ extern "C" {
             struct ggml_tensor  * n_rep,
             bool                  keep);
 
-    // attach tree-causal parent indices (n_nodes <= 32, parent[0] == -1, 0 <= parent[u] < u)
-    // byte-packed as int8_t into op_params[16..47] (32 bytes within GGML_MAX_OP_PARAMS = 64)
+    // attach tree-causal parent indices (n_nodes <= GGML_TREE_MAX_NODES, parent[0] == -1, 0 <= parent[u] < u)
+    // byte-packed as int8_t into op_params[16..143] (for GATED_DELTA_NET) or op_params[4..131] (for SSM_CONV)
     GGML_API void ggml_set_tree_parents(
             struct ggml_tensor * tensor,
             const int32_t      * parents,
@@ -3352,7 +3359,7 @@ extern "C" {
             int32_t              dilation);
 
     // attach non-contiguous pending replay slot indices (n_indices <= 16)
-    // byte-packed as uint8_t into op_params[48..63] of GGML_OP_GATED_DELTA_NET
+    // byte-packed as uint8_t into op_params[GGML_GDN_REP_PARAMS_OFFSET..159] of GGML_OP_GATED_DELTA_NET
     GGML_API void ggml_set_gdn_rep_indices(
             struct ggml_tensor * tensor,
             const int32_t      * indices,

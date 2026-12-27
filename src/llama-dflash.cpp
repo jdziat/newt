@@ -1028,6 +1028,57 @@ ggml_tensor * llama_dflash2_build_selector(
     return packed;
 }
 
+ggml_tensor * llama_dflash_build_lowrank_logits(
+        ggml_context * ctx0,
+        ggml_tensor  * hidden,
+        ggml_tensor  * lm_down,
+        ggml_tensor  * lm_up,
+        ggml_tensor  * full_lm_head,
+        int32_t        top_k) {
+    GGML_ASSERT(hidden && lm_down && lm_up);
+    ggml_tensor * low_h  = ggml_mul_mat(ctx0, lm_down, hidden); // [rank, n_tokens]
+    ggml_tensor * approx = ggml_mul_mat(ctx0, lm_up, low_h);    // [n_vocab, n_tokens]
+
+    const int64_t n_vocab  = approx->ne[0];
+    const int64_t n_tokens = approx->ne[1];
+    if (top_k <= 0 || (int64_t) top_k >= n_vocab || full_lm_head == nullptr) {
+        return approx;
+    }
+
+    ggml_tensor * top_ids   = ggml_top_k(ctx0, approx, top_k); // [top_k, n_tokens] I32
+    ggml_tensor * flat_ids  = ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_ids), (int64_t) top_k * n_tokens);
+    ggml_tensor * w_cand    = ggml_get_rows(ctx0, full_lm_head, flat_ids); // [n_embd, top_k * n_tokens]
+    w_cand = ggml_reshape_3d(ctx0, w_cand, hidden->ne[0], top_k, n_tokens);
+
+    ggml_tensor * exact_top = ggml_mul_mat(ctx0, w_cand, ggml_reshape_3d(ctx0, hidden, hidden->ne[0], 1, n_tokens)); // [top_k, 1, n_tokens]
+    ggml_tensor * full_neg  = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_tokens), -INFINITY);
+    ggml_tensor * scattered = ggml_set_rows(ctx0, full_neg,
+            ggml_reshape_3d(ctx0, exact_top, 1, top_k, n_tokens),
+            top_ids);
+    return ggml_reshape_2d(ctx0, scattered, n_vocab, n_tokens);
+}
+
+ggml_tensor * llama_dflash_build_dflare_mix(
+        ggml_context * ctx0,
+        ggml_tensor  * feats,
+        ggml_tensor  * ctx_mix,
+        ggml_tensor  * ctx_norm,
+        float          norm_eps) {
+    GGML_ASSERT(feats && ctx_mix);
+    const int64_t n_target = ctx_mix->ne[0];
+    GGML_ASSERT(n_target > 0 && feats->ne[0] % n_target == 0);
+    const int64_t n_embd   = feats->ne[0] / n_target;
+    const int64_t n_tokens = feats->ne[1];
+
+    ggml_tensor * f3 = ggml_cont(ctx0, ggml_permute(ctx0,
+            ggml_reshape_3d(ctx0, feats, n_embd, n_target, n_tokens), 1, 0, 2, 3)); // [n_target, n_embd, n_tokens]
+    ggml_tensor * mixed = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, ctx_mix, f3), n_embd, n_tokens);
+    if (ctx_norm) {
+        mixed = ggml_mul(ctx0, ggml_rms_norm(ctx0, mixed, norm_eps), ctx_norm);
+    }
+    return mixed;
+}
+
 // CPU-side greedy lattice walk (upstream common/speculative.cpp, verbatim logic).
 // Returns the number of drafted tokens written to out_tokens (0 if < n_min).
 int32_t llama_dflash2_walk_lattice(
