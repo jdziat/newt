@@ -1191,6 +1191,13 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    // Reset the existing scheduler before freeing gf_res_reserve / gf_res_prev buffers:
+    // ggml_backend_sched_reset() calls ggml_backend_sched_restore_srcs() on tensors owned by
+    // the previous graph contexts, so resetting after res->reset() can dereference freed memory.
+    if (sched) {
+        ggml_backend_sched_reset(sched.get());
+    }
+
     gf_res_prev_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
