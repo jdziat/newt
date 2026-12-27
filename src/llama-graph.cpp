@@ -3608,7 +3608,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             const char * v = std::getenv("LLAMA_MOE_SPEC_MAX_M");
             return v ? std::atoi(v) : 64;
         }();
-        if (moe_spec_budget > 0 && moe_spec_budget < n_expert && n_tokens <= moe_spec_max_m) {
+        static const bool moe_spec_all = (std::getenv("LLAMA_MOE_SPEC_ALL") != nullptr);
+        // Only apply MoE-Spec during multi-output speculative verification (n_outputs >= 2),
+        // never silently during prompt prefill (n_outputs == 1) where it would corrupt prompt KV/GDN state.
+        if (moe_spec_budget > 0 && moe_spec_budget < n_expert && n_tokens <= moe_spec_max_m &&
+            (n_outputs >= 2 || moe_spec_all)) {
             selection_probs = ggml_moe_spec_mask(ctx0, selection_probs, moe_spec_budget, moe_spec_protect, (int32_t) n_expert_used);
             cb(selection_probs, "ffn_moe_spec_masked", il);
         }
@@ -6440,6 +6444,29 @@ void llm_graph_context::build_sampling() const {
 
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+
+    // Fast batched 2D GPU argmax path for single-sequence pure greedy sampling (e.g. speculative verify):
+    // avoids a ggml_pad(t_logits) copy and replaces N separate argmax launches with 1 batched 2D op.
+    if (samplers.size() == 1 && n_rows > 0 && (uint32_t) res->t_logits->ne[1] == n_rows) {
+        const auto & entry = *samplers.begin();
+        const auto it = sampling_rows.find(entry.first);
+        if (it != sampling_rows.end() && it->second.size() == n_rows &&
+            llama_sampler_chain_n(entry.second) == 1) {
+            const llama_sampler * s0 = llama_sampler_chain_get(entry.second, 0);
+            if (s0 && s0->iface && s0->iface->name && std::strcmp(s0->iface->name(s0), "greedy") == 0) {
+                ggml_tensor * argmax_all = ggml_argmax(ctx0, res->t_logits);
+                ggml_set_name(argmax_all, "greedy_argmax_2d");
+                ggml_build_forward_expand(gf, argmax_all);
+                res->t_sampling_all.push_back(argmax_all);
+                for (uint32_t row = 0; row < n_rows; ++row) {
+                    ggml_tensor * v = ggml_view_1d(ctx0, argmax_all, 1, (size_t) row * sizeof(int32_t));
+                    ggml_build_forward_expand(gf, v);
+                    res->t_sampled[row] = v;
+                }
+                return;
+            }
+        }
+    }
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);

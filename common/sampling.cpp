@@ -129,6 +129,9 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // true when chain reduces to pure argmax over raw logits (temp==0, no penalties/bias/grammar/probs)
+    bool is_pure_greedy = false;
+
     void reset() {
         prev.clear();
 
@@ -1141,88 +1144,110 @@ struct common_sampler * common_sampler_init(
         samplers.push_back(llama_sampler_init_reasoning_budget(vocab, params.reasoning_budget));
     }
 
+    bool is_pure_greedy = false;
+
     if (params.mirostat == 0) {
 
         bool use_adaptive_p = false; // see below
+        bool has_infill     = false;
 
         for (const auto & cnstr : params.samplers) {
-            switch (cnstr) {
-                case COMMON_SAMPLER_TYPE_DRY:
-                    {
-                        std::vector<const char *> c_breakers;
-                        c_breakers.reserve(params.dry_sequence_breakers.size());
-                        for (const auto & str : params.dry_sequence_breakers) {
-                            c_breakers.push_back(str.c_str());
-                        }
-                        samplers.push_back(llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
-                    }
-                    break;
-                case COMMON_SAMPLER_TYPE_TOP_K:
-                    samplers.push_back(llama_sampler_init_top_k(params.top_k));
-                    break;
-                case COMMON_SAMPLER_TYPE_TOP_P:
-                    samplers.push_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
-                    break;
-                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
-                    samplers.push_back(llama_sampler_init_top_n_sigma(params.top_n_sigma));
-                    break;
-                case COMMON_SAMPLER_TYPE_MIN_P:
-                    samplers.push_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
-                    break;
-                case COMMON_SAMPLER_TYPE_XTC:
-                    samplers.push_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, params.seed));
-                    break;
-                case COMMON_SAMPLER_TYPE_TYPICAL_P:
-                    samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
-                    break;
-                case COMMON_SAMPLER_TYPE_TEMPERATURE:
-                    samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
-                    break;
-                case COMMON_SAMPLER_TYPE_INFILL:
-                    samplers.push_back(llama_sampler_init_infill(vocab));
-                    break;
-                case COMMON_SAMPLER_TYPE_PENALTIES:
-                    samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
-                    break;
-                case COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM:
-                    samplers.push_back(llama_sampler_init_no_repeat_ngram(
-                        params.no_repeat_ngram_size,
-                        params.no_repeat_ngram_window,
-                        nullptr, 0));
-                    break;
-                case COMMON_SAMPLER_TYPE_EOS_RAMP:
-                    {
-                        llama_token eos = llama_vocab_eos(vocab);
-                        samplers.push_back(llama_sampler_init_eos_ramp(
-                            eos,
-                            params.eos_ramp_strategy,
-                            params.eos_ramp_max_tokens,
-                            params.eos_ramp_threshold,
-                            params.eos_ramp_boost,
-                            params.eos_ramp_entropy_threshold,
-                            params.eos_ramp_entropy_smoothing));
-                    }
-                    break;
-                case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
-                    // the `adaptive-p` sampler is like `dist` and `mirostat` in that it selects
-                    // a single token, so we will add `dist` at the end of the chain by default,
-                    // unless the user specifically included `adaptive-p`. we set this flag here
-                    // so we know to add the sampler at the very end.
-                    use_adaptive_p = true;
-                    break;
-                default:
-                    GGML_ASSERT(false && "unknown sampler type");
-            }
+            if (cnstr == COMMON_SAMPLER_TYPE_ADAPTIVE_P) { use_adaptive_p = true; }
+            if (cnstr == COMMON_SAMPLER_TYPE_INFILL)     { has_infill     = true; }
         }
-        if (use_adaptive_p) {
-            // only if user explicitly included adaptive-p sampler
-            samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
+
+        const bool greedy = !use_adaptive_p && params.n_probs == 0 && !params.samplers.empty() &&
+            ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+             (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
+
+        const bool no_logit_mods =
+            samplers.empty() && !grmr && !rbudget && !has_infill &&
+            params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+            params.dry_multiplier == 0.0f && params.no_repeat_ngram_size == 0 && params.eos_ramp_max_tokens == 0;
+
+        is_pure_greedy = greedy && no_logit_mods;
+
+        if (is_pure_greedy) {
+            // Pure greedy argmax is invariant under top_k/top_p/min_p/xtc/typ_p/temp; emitting only
+            // greedy allows 100% GPU backend offload (GGML_OP_ARGMAX) and skips dead CPU filters.
+            samplers.push_back(llama_sampler_init_greedy());
         } else {
-            // Keep distribution sampling when callers request probabilities.
-            const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
-                ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
-                 (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
-            samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+            for (const auto & cnstr : params.samplers) {
+                switch (cnstr) {
+                    case COMMON_SAMPLER_TYPE_DRY:
+                        {
+                            std::vector<const char *> c_breakers;
+                            c_breakers.reserve(params.dry_sequence_breakers.size());
+                            for (const auto & str : params.dry_sequence_breakers) {
+                                c_breakers.push_back(str.c_str());
+                            }
+                            samplers.push_back(llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_K:
+                        samplers.push_back(llama_sampler_init_top_k(params.top_k));
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_P:
+                        samplers.push_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                        samplers.push_back(llama_sampler_init_top_n_sigma(params.top_n_sigma));
+                        break;
+                    case COMMON_SAMPLER_TYPE_MIN_P:
+                        samplers.push_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
+                        break;
+                    case COMMON_SAMPLER_TYPE_XTC:
+                        samplers.push_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, params.seed));
+                        break;
+                    case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                        samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
+                        break;
+                    case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                        samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
+                        break;
+                    case COMMON_SAMPLER_TYPE_INFILL:
+                        samplers.push_back(llama_sampler_init_infill(vocab));
+                        break;
+                    case COMMON_SAMPLER_TYPE_PENALTIES:
+                        samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
+                        break;
+                    case COMMON_SAMPLER_TYPE_NO_REPEAT_NGRAM:
+                        samplers.push_back(llama_sampler_init_no_repeat_ngram(
+                            params.no_repeat_ngram_size,
+                            params.no_repeat_ngram_window,
+                            nullptr, 0));
+                        break;
+                    case COMMON_SAMPLER_TYPE_EOS_RAMP:
+                        {
+                            llama_token eos = llama_vocab_eos(vocab);
+                            samplers.push_back(llama_sampler_init_eos_ramp(
+                                eos,
+                                params.eos_ramp_strategy,
+                                params.eos_ramp_max_tokens,
+                                params.eos_ramp_threshold,
+                                params.eos_ramp_boost,
+                                params.eos_ramp_entropy_threshold,
+                                params.eos_ramp_entropy_smoothing));
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
+                        // the `adaptive-p` sampler is like `dist` and `mirostat` in that it selects
+                        // a single token, so we will add `dist` at the end of the chain by default,
+                        // unless the user specifically included `adaptive-p`. we set this flag here
+                        // so we know to add the sampler at the very end.
+                        use_adaptive_p = true;
+                        break;
+                    default:
+                        GGML_ASSERT(false && "unknown sampler type");
+                }
+            }
+            if (use_adaptive_p) {
+                // only if user explicitly included adaptive-p sampler
+                samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
+            } else {
+                // Keep distribution sampling when callers request probabilities.
+                samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+            }
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -1260,6 +1285,7 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .is_pure_greedy = */ is_pure_greedy,
     };
 
     return result;
@@ -1422,6 +1448,10 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+bool common_sampler_is_backend_sampling(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr && gsmpl->params.backend_sampling;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -1435,10 +1465,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
-
-    // Check if a backend sampler has already sampled a token in which case we
-    // return that token id directly.
+    // Fast path 1: backend sampler already produced the exact token on GPU.
+    // Avoid touching host logits (which are skipped when backend sampling is active).
     {
         id = llama_get_sampled_token_ith(ctx, idx);
 
@@ -1448,16 +1476,55 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
-            for (size_t i = 0; i < cur_p.size; ++i) {
-                if (cur_p.data[i].id == id) {
-                    cur_p.selected = i;
-                    break;
+            if (gsmpl->params.n_probs > 0) {
+                gsmpl->set_logits(ctx, idx);
+                for (size_t i = 0; i < cur_p.size; ++i) {
+                    if (cur_p.data[i].id == id) {
+                        cur_p.selected = i;
+                        break;
+                    }
                 }
             }
 
             return id;
         }
     }
+
+    // Fast path 2: pure greedy argmax directly on raw logits (avoids allocating/filling a
+    // full-vocab llama_token_data vector during speculative tree verification).
+    if (gsmpl->is_pure_greedy && !grmr &&
+        (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING)) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        if (logits != nullptr) {
+            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            if (n_vocab > 0) {
+                int best_i0 = 0, best_i1 = 0, best_i2 = 0, best_i3 = 0;
+                float best_v0 = logits[0], best_v1 = -INFINITY, best_v2 = -INFINITY, best_v3 = -INFINITY;
+                int v = 0;
+                for (; v + 3 < n_vocab; v += 4) {
+                    const float l0 = logits[v + 0];
+                    const float l1 = logits[v + 1];
+                    const float l2 = logits[v + 2];
+                    const float l3 = logits[v + 3];
+                    if (l0 > best_v0) { best_v0 = l0; best_i0 = v + 0; }
+                    if (l1 > best_v1) { best_v1 = l1; best_i1 = v + 1; }
+                    if (l2 > best_v2) { best_v2 = l2; best_i2 = v + 2; }
+                    if (l3 > best_v3) { best_v3 = l3; best_i3 = v + 3; }
+                }
+                int best_i = best_i0;
+                float best_v = best_v0;
+                if (best_v1 > best_v || (best_v1 == best_v && best_i1 < best_i)) { best_v = best_v1; best_i = best_i1; }
+                if (best_v2 > best_v || (best_v2 == best_v && best_i2 < best_i)) { best_v = best_v2; best_i = best_i2; }
+                if (best_v3 > best_v || (best_v3 == best_v && best_i3 < best_i)) { best_v = best_v3; best_i = best_i3; }
+                for (; v < n_vocab; ++v) {
+                    if (logits[v] > best_v) { best_v = logits[v]; best_i = v; }
+                }
+                return (llama_token) best_i;
+            }
+        }
+    }
+
+    gsmpl->set_logits(ctx, idx);
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);

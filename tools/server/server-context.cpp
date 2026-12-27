@@ -3148,6 +3148,7 @@ private:
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
+            use_backend_sampling &= common_sampler_is_backend_sampling(slot.smpl.get());
 
             use_backend_sampling &= !(slot.spec_escalate && task.params.spec_escalate.enabled);
             // TODO: check verify if this actually works with TTS
@@ -3156,6 +3157,9 @@ private:
 
             // think-branch-penalty and reasoning-budget are CPU samplers
             use_backend_sampling &= !(sampling.think_branch_penalty > 0.0f || sampling.reasoning_budget >= 0);
+            use_backend_sampling &= !(params_base.speculative.fly.enabled && slot.spec_fly);
+            use_backend_sampling &= !(params_base.speculative.judge_eps > 0.0f && sampling.temp <= 0.0f);
+            use_backend_sampling &= !(params_base.inkling_exit_entropy > 0.0f && slots.size() == 1);
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
