@@ -494,7 +494,8 @@ static void test_lowrank_head_wiring() {
     }
 
     const std::filesystem::path tmp_path =
-            std::filesystem::temp_directory_path() / "llama_test_spec_wiring_head.slrh";
+            std::filesystem::temp_directory_path() /
+            ("llama_test_spec_wiring_head_" + std::to_string((unsigned long long) std::random_device{}()) + ".slrh");
     CHECK(llama_lowrank_head_save(fitted, tmp_path.string().c_str()),
           "llama_lowrank_head_save failed");
     llama_lowrank_head_free(fitted);
@@ -566,6 +567,30 @@ static void test_lowrank_head_wiring() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Test 5: TiDAR single-forward type parsing, n_max reservation, and null-safety
+// -----------------------------------------------------------------------------
+static void test_tidar_wiring() {
+    std::printf("[test 5] TiDAR single-forward type parsing, n_max, and null-safety\n");
+
+    CHECK(common_speculative_type_from_name("tidar") == COMMON_SPECULATIVE_TYPE_TIDAR, "tidar parse failed");
+    CHECK(common_speculative_type_to_str(COMMON_SPECULATIVE_TYPE_TIDAR) == "tidar", "tidar to_str mismatch");
+
+    common_params_speculative sp;
+    sp.types       = { COMMON_SPECULATIVE_TYPE_TIDAR };
+    sp.draft.n_max = 12;
+    CHECK(common_speculative_n_max(&sp) == 64, "common_speculative_n_max(TIDAR) mismatch: %d", common_speculative_n_max(&sp));
+
+    CHECK(!common_speculative_is_tidar(nullptr), "is_tidar(nullptr) must be false");
+    CHECK(common_speculative_tidar_mask_token(nullptr) == -1, "mask_token(nullptr) must be -1");
+    CHECK(!common_speculative_tidar_uses_slrh(nullptr), "uses_slrh(nullptr) must be false");
+    CHECK(common_speculative_tidar_draft_max(nullptr, sp, 16) == 0, "draft_max(nullptr) must be 0");
+
+    std::vector<common_speculative_tidar_block> blocks;
+    CHECK(common_speculative_tidar_plan_blocks(nullptr, sp, 5, 128, blocks) == 0, "plan_blocks(nullptr) must be 0");
+    CHECK(common_speculative_tidar_extract_draft(nullptr, sp, 5, 2, 0, blocks, 0).empty(), "extract_draft(nullptr) must be empty");
+}
+
 } // namespace
 
 int main() {
@@ -573,6 +598,7 @@ int main() {
     test_judi_wiring();
     test_sdhc_wiring();
     test_lowrank_head_wiring();
+    test_tidar_wiring();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-spec-wiring FAILED with %d failure(s)\n", g_failures);

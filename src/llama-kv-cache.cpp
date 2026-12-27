@@ -2901,19 +2901,59 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     int8_t   tree_cell_lut[256];
     bool     tree_use_lut = false;
     if (use_tree) {
+        // Support TiDAR hybrid bidirectional draft blocks encoded in tree_parents:
+        //   parents[u] == -1  -> root (verify token 0)
+        //   parents[u] >= 0   -> standard causal/tree parent
+        //   parents[u] <= -2  -> TiDAR bidirectional block node:
+        //       code   = -(parents[u] + 2)
+        //       bid    = (code >> 10) & 0x1F  (block index 0..31)
+        //       anchor =  code        & 0x3FF (verify prefix [0..anchor] visible)
+        uint64_t tidar_block_mask[32][2] = {};
+        bool has_tidar_blocks = false;
+        for (uint32_t u = 0; u < args.n_tree; ++u) {
+            if (args.tree_parents[u] <= -2) {
+                has_tidar_blocks = true;
+                const uint32_t code = (uint32_t) (-(args.tree_parents[u] + 2));
+                const uint32_t bid  = (code >> 10) & 0x1Fu;
+                if (u < 64) {
+                    tidar_block_mask[bid][0] |= (uint64_t(1) << u);
+                } else {
+                    tidar_block_mask[bid][1] |= (uint64_t(1) << (u - 64));
+                }
+            }
+        }
         for (uint32_t u = 0; u < args.n_tree; ++u) {
             uint64_t mask_lo = 0;
             uint64_t mask_hi = 0;
-            int32_t cur = (int32_t) u;
-            uint32_t steps = 0;
-            while (cur >= 0 && (uint32_t) cur < args.n_tree && steps < args.n_tree) {
-                if (cur < 64) {
-                    mask_lo |= (uint64_t(1) << cur);
-                } else {
-                    mask_hi |= (uint64_t(1) << (cur - 64));
+            if (has_tidar_blocks && args.tree_parents[u] <= -2) {
+                const uint32_t code   = (uint32_t) (-(args.tree_parents[u] + 2));
+                const uint32_t bid    = (code >> 10) & 0x1Fu;
+                const uint32_t anchor = std::min<uint32_t>(code & 0x3FFu, args.n_tree - 1);
+                int32_t cur = (int32_t) anchor;
+                uint32_t steps = 0;
+                while (cur >= 0 && (uint32_t) cur < args.n_tree && steps < args.n_tree) {
+                    if (cur < 64) {
+                        mask_lo |= (uint64_t(1) << cur);
+                    } else {
+                        mask_hi |= (uint64_t(1) << (cur - 64));
+                    }
+                    cur = args.tree_parents[cur];
+                    ++steps;
                 }
-                cur = args.tree_parents[cur];
-                ++steps;
+                mask_lo |= tidar_block_mask[bid][0];
+                mask_hi |= tidar_block_mask[bid][1];
+            } else {
+                int32_t cur = (int32_t) u;
+                uint32_t steps = 0;
+                while (cur >= 0 && (uint32_t) cur < args.n_tree && steps < args.n_tree) {
+                    if (cur < 64) {
+                        mask_lo |= (uint64_t(1) << cur);
+                    } else {
+                        mask_hi |= (uint64_t(1) << (cur - 64));
+                    }
+                    cur = args.tree_parents[cur];
+                    ++steps;
+                }
             }
             tree_anc[u][0] = mask_lo;
             tree_anc[u][1] = mask_hi;

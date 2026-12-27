@@ -314,6 +314,13 @@ public:
 // true if the context pools spans instead of sequences
 bool llm_graph_pools_spans(const llama_cparams & cparams);
 
+// Resolve TiDAR bidirectional-block parent codes (parents[u] <= -2) into strictly causal
+// recurrent tree parents for conv1d / GDN / GDP layers.
+const int32_t * llm_resolve_recurrent_tree_parents(
+        const int32_t        * raw_parents,
+        int32_t                n_tree,
+        std::vector<int32_t> & buf);
+
 // max spans accepted in one ubatch, one of the limits above
 uint32_t llm_graph_n_spans_max(const llama_cparams & cparams);
 

@@ -78,6 +78,8 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
+    const bool need_final_tap = ((size_t) n_layer < cparams.embeddings_layer_inp.size() &&
+                                 cparams.embeddings_layer_inp[(size_t) n_layer]);
 
     for (int il = 0; il < n_layer; ++il) {
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
@@ -115,7 +117,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
 
-            if (il == n_layer - 1 && inp_out_ids) {
+            if (il == n_layer - 1 && inp_out_ids && !need_final_tap) {
                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
                 attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
@@ -174,6 +176,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+    res->t_layer_inp[n_layer] = cur;
+    if (need_final_tap && inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
 
     // lm_head, followed by output multiplier
     cur = build_lora_mm(model.output, cur);

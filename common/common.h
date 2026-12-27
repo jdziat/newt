@@ -204,10 +204,12 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_PEARL,          // PEARL async pre/post-verify parallel speculative decoding
     COMMON_SPECULATIVE_TYPE_SDHC,           // SD-HC + Mirror-SD heterogeneous async speculative decoding
     COMMON_SPECULATIVE_TYPE_PEAGLE,         // P-EAGLE single-pass parallel block drafting
+    COMMON_SPECULATIVE_TYPE_TIDAR,          // TiDAR single-forward hybrid AR-verify + bidirectional block-diffusion drafting
     COMMON_SPECULATIVE_TYPE_AUTO,           // auto-detect built-in self-speculative heads (e.g. ZAYA1.5 Single-Forward)
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 #define LLAMA_HAS_SDHC_ENUM 1
+#define LLAMA_HAS_TIDAR_ENUM 1
 
 // Grammar type enumeration
 enum common_grammar_type {
@@ -526,6 +528,8 @@ struct common_params_speculative {
     // EAGLE-4 SLRH low-rank draft LM head path (--spec-lowrank-head / LLAMA_LOWRANK_HEAD_PATH)
     std::string lowrank_head_path;
 
+    bool n_max_set = false; // true when --spec-draft-n-max was explicitly provided
+
     // EAGLE3 model paths (multiple for cascade multi-head)
     std::vector<std::string> eagle3_model_paths;
     float eagle3_cascade_p = 0.5f; // step-0 confidence threshold for cascade head selection
@@ -574,6 +578,8 @@ struct common_params_speculative {
                 }
             } else if (t == COMMON_SPECULATIVE_TYPE_SUFFIX) {
                 n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(suffix.n_max, 0, 64));
+            } else if (t == COMMON_SPECULATIVE_TYPE_TIDAR) {
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::min<int32_t>(GGML_TREE_MAX_NODES - 1, 64));
             }
         }
         return n_rs;

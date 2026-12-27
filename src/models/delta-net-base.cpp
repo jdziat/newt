@@ -280,13 +280,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         const int32_t n_tree = mctx_cur->get_spec_tree_n();
         if (n_tree > 0 && n_tree == n_seq_tokens) {
             GGML_ASSERT((int64_t) n_tree * n_steps <= GGML_TREE_MAX_NODES);
+            std::vector<int32_t> rec_buf;
+            const int32_t * rec_parents = llm_resolve_recurrent_tree_parents(
+                    mctx_cur->get_spec_tree_parents(), n_tree, rec_buf);
             if (n_steps == 1) {
-                ggml_set_tree_parents(result, mctx_cur->get_spec_tree_parents(), n_tree);
+                ggml_set_tree_parents(result, rec_parents, n_tree);
             } else {
-                const int32_t * parents = mctx_cur->get_spec_tree_parents();
                 std::vector<int32_t> p_exp((size_t) ((int64_t) n_tree * n_steps), -1);
                 for (int32_t u = 0; u < n_tree; ++u) {
-                    const int32_t pu = parents[u];
+                    const int32_t pu = rec_parents[u];
                     p_exp[(size_t) (u * n_steps)] = (pu < 0) ? -1 : (pu * (int32_t) n_steps + (int32_t) (n_steps - 1));
                     for (int64_t st = 1; st < n_steps; ++st) {
                         p_exp[(size_t) (u * n_steps + st)] = u * (int32_t) n_steps + (int32_t) (st - 1);

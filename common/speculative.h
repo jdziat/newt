@@ -240,6 +240,32 @@ llama_tokens common_speculative_zaya_single_forward(
 bool common_speculative_is_pearl(const common_speculative * spec);
 bool common_speculative_pearl_stats(const common_speculative * spec, llama_pearl_stats * out_stats);
 
+// TiDAR single-forward checkpointed hybrid AR-verify + bidirectional block-diffusion helpers
+struct common_speculative_tidar_block {
+    int32_t              anchor = 0; // verify index in [0 .. n_verify - 1] visible to this block
+    int32_t              len    = 0; // number of bidirectional MASK tokens in this block
+    std::vector<int32_t> rows;       // batch row indices [len] after non-decreasing pos sort
+};
+
+bool         common_speculative_is_tidar        (const common_speculative * spec);
+llama_token  common_speculative_tidar_mask_token(const common_speculative * spec);
+bool         common_speculative_tidar_uses_slrh (const common_speculative * spec);
+int32_t      common_speculative_tidar_draft_max (const common_speculative * spec, const common_params_speculative & params, int32_t max_allowed);
+int32_t      common_speculative_tidar_plan_blocks(
+        const common_speculative                    * spec,
+        const common_params_speculative             & params,
+        int32_t                                       n_verify,
+        int32_t                                       ctx_rem,
+        std::vector<common_speculative_tidar_block> & out_blocks);
+llama_tokens common_speculative_tidar_extract_draft(
+        common_speculative                                * spec,
+        const common_params_speculative                   & params,
+        int32_t                                             n_verify,
+        int32_t                                             n_accepted,
+        llama_token                                         t_bonus,
+        const std::vector<common_speculative_tidar_block> & blocks,
+        llama_seq_id                                        seq_id = 0);
+
 // SD-HC + Mirror-SD heterogeneous async overlap inspection helpers
 bool common_speculative_is_sdhc(const common_speculative * spec);
 bool common_speculative_sdhc_stats(const common_speculative * spec, llama_sdhc_stats * out_stats);
