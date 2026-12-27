@@ -1173,6 +1173,12 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     v_heads[s1] = v_heads[s0];
 
+    if (kv_exact_cap > 0 && s1 < exact_slot_cell.size()) {
+        std::fill(exact_slot_cell[s1].begin(), exact_slot_cell[s1].end(), -1);
+        exact_ring_head[s1] = 0;
+        last_exact_slots.clear();
+    }
+
     //for (uint32_t s = 0; s < n_stream; ++s) {
     //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
     //}
@@ -1203,6 +1209,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
     }
+    invalidate_exact_for_empty_cells(seq_to_stream[seq_id]);
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -1484,12 +1491,21 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             assert(ssrc != sdst);
 
+            if (codes_2kb) {
+                const size_t stream_bytes = (size_t) codes_2kb->nb[2];
+                std::vector<uint8_t> tmp(stream_bytes);
+                ggml_backend_tensor_get(codes_2kb, tmp.data(), (size_t) ssrc * stream_bytes, stream_bytes);
+                ggml_backend_tensor_set(codes_2kb, tmp.data(), (size_t) sdst * stream_bytes, stream_bytes);
+            }
+
             for (uint32_t il = 0; il < layers.size(); ++il) {
                 const auto & layer = layers[il];
 
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                if (layer.k_stream[ssrc] && layer.k_stream[sdst]) {
+                    ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                }
 
-                if (layer.v_stream[ssrc]) {
+                if (layer.v_stream[ssrc] && layer.v_stream[sdst]) {
                     ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
                 }
             }
@@ -1533,7 +1549,15 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
         for (uint32_t s = 0; s < n_stream; ++s) {
             auto & cells = v_cells[s];
 
+            if (kv_exact_cap > 0 && s < exact_slot_cell.size() && cells.get_has_shift()) {
+                std::fill(exact_slot_cell[s].begin(), exact_slot_cell[s].end(), -1);
+                exact_ring_head[s] = 0;
+            }
+
             cells.reset_shift();
+        }
+        if (kv_exact_cap > 0) {
+            last_exact_slots.clear();
         }
     }
 
@@ -3977,12 +4001,23 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
-    const uint32_t n_layer = layers.size();
+    const uint32_t n_layer = codes_2kb ? 0u : (uint32_t) layers.size();
 
     io.write(&v_trans, sizeof(v_trans));
     io.write(&n_layer, sizeof(n_layer));
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
+
+    if (codes_2kb) {
+        const uint64_t row_bytes = (uint64_t) codes_2kb->nb[1];
+        const size_t   stream_off = (size_t) cr.strm * (size_t) codes_2kb->nb[2];
+        io.write(&row_bytes, sizeof(row_bytes));
+        for (const auto & range : cr.data) {
+            const size_t range_size = range.second - range.first;
+            io.write_tensor(codes_2kb, stream_off + range.first * (size_t) row_bytes, range_size * (size_t) row_bytes);
+        }
+        return;
+    }
 
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
@@ -4274,6 +4309,12 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         head = 0;
     }
 
+    if (kv_exact_cap > 0 && strm < exact_slot_cell.size()) {
+        std::fill(exact_slot_cell[strm].begin(), exact_slot_cell[strm].end(), -1);
+        exact_ring_head[strm] = 0;
+        last_exact_slots.clear();
+    }
+
     return true;
 }
 
@@ -4308,8 +4349,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     io.read(&n_rot_k_ref, sizeof(n_rot_k_ref));
     io.read(&n_rot_v_ref, sizeof(n_rot_v_ref));
 
-    if (n_layer != layers.size()) {
-        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());
+    const uint32_t expected_layers = codes_2kb ? 0u : (uint32_t) layers.size();
+    if (n_layer != expected_layers) {
+        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, expected_layers);
         return false;
     }
 
@@ -4331,6 +4373,21 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     if (n_rot_v_ref != n_rot_v) {
         LLAMA_LOG_ERROR("%s: incompatible value rotation (%u instead of %u)\n", __func__, n_rot_v_ref, n_rot_v);
         return false;
+    }
+
+    if (codes_2kb) {
+        uint64_t row_bytes_ref = 0;
+        io.read(&row_bytes_ref, sizeof(row_bytes_ref));
+        const size_t row_bytes = (size_t) codes_2kb->nb[1];
+        if (row_bytes_ref != (uint64_t) row_bytes) {
+            LLAMA_LOG_ERROR("%s: mismatched 2KB codes row size (%zu != %zu)\n", __func__, row_bytes, (size_t) row_bytes_ref);
+            return false;
+        }
+        const size_t stream_off = (size_t) strm * (size_t) codes_2kb->nb[2];
+        for (const auto & run : runs) {
+            io.read_tensor(codes_2kb, stream_off + (size_t) run.from * row_bytes, (size_t) (run.to - run.from) * row_bytes);
+        }
+        return true;
     }
 
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
@@ -4495,12 +4552,28 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
     const bool is_contiguous = sinfo.is_contiguous();
 
+    if (codes_2kb) {
+        const size_t row_bytes  = (size_t) codes_2kb->nb[1];
+        const size_t stream_off = (size_t) strm * (size_t) codes_2kb->nb[2];
+        if (is_contiguous) {
+            ggml_backend_tensor_memset(codes_2kb, 0, stream_off + sinfo.head() * row_bytes, cell_count * row_bytes);
+        } else {
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                ggml_backend_tensor_memset(codes_2kb, 0, stream_off + sinfo.idxs[0][i] * row_bytes, row_bytes);
+            }
+        }
+        return;
+    }
+
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
         auto * k = layer.k_stream[strm];
+        if (!k) {
+            continue;
+        }
 
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 

@@ -172,8 +172,8 @@ struct llama_oscar_file_header {
 
 // Followed by n_layers entries, each:
 //   uint32_t il;                   // model layer index
-//   float    rot_k[d_head*d_head]; // row-major orthogonal U_k^T (applied before internal H_128)
-//   float    rot_v[d_head*d_head]; // row-major orthogonal U_v^T (applied before internal H_128)
+//   float    rot_k[d_head*d_head]; // row-major orthogonal pre-rotation applied before OSCAR2 block-wise H_128
+//   float    rot_v[d_head*d_head]; // row-major orthogonal pre-rotation applied before OSCAR2 block-wise H_128
 
 #define LLAMA_2KB_MAGIC   0x54424B32u // "2KBT"
 #define LLAMA_2KB_VERSION 1u
