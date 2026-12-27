@@ -93,7 +93,16 @@ struct llama_ubatch {
     // ZAYA1.5 Single-Forward: > 0 marks the first zaya_sf_n_verify tokens as causal verify rows
     // and remaining tokens as a bidirectional diffusion mask canvas.
     int32_t zaya_sf_n_verify = 0;
+
+    // DFlow (arXiv:2609.06498) rejected-suffix KV injection attenuation scale (< 0.0f = unset, falls back to thread-local).
+    float dflow_scale = -1.0f;
 };
+
+// Thread-local DFlow KV injection attenuation scale for DFlash/DFlash2/DSpark inject graphs.
+// 1.0f (default) incurs zero graph/runtime overhead.
+LLAMA_API void  llama_dflash_set_dflow_scale(float scale);
+LLAMA_API float llama_dflash_get_dflow_scale();
+LLAMA_API void  llama_batch_ext_set_allow_pos_overlap(struct llama_batch_ext * batch, bool allow);
 
 struct llama_hparams;
 
@@ -155,6 +164,7 @@ struct llama_batch_ext {
     std::vector<float> embd;
     std::vector<float> state;
     std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_pool_span_type, default if missing
+    bool allow_pos_overlap = false; // per-batch override for non-causal DFlow draft batches
 
     llama_batch_ext(llama_context * ctx);
 

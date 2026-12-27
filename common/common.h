@@ -386,6 +386,13 @@ struct common_params_speculative_draft {
     float   tree_temp  = 1.0f; // calibration temperature on DFlash2 lattice logits for EVICT scoring
     float   remask_thresh = 0.0f; // DFlash2 2-step iterative remasking confidence threshold (0 = 1-step, e.g. 0.55 = 2-step)
 
+    int32_t dflash2_blocks      = 1;     // chained multi-block DFlash2/DFlare blocks per draft round (1..4)
+    float   dflash2_chain_p_min = 0.15f; // adaptive tail-prob gate to skip Block 2+ when Block 1 tail confidence is low
+
+    bool    dflow_enabled       = false; // DFlow (arXiv:2609.06498) zero-copy rejected-suffix hidden-state relay
+    int32_t dflow_max_rows      = 8;     // max rejected suffix rows relayed into ctx_dft per step
+    float   dflow_alpha         = 0.35f; // attenuation scale on relayed rejected-suffix V states in ctx_dft
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
@@ -450,6 +457,20 @@ struct common_params_speculative_suffix {
     bool    extend    = true;  // allow suffix tail extension on neural drafts when they hit a repeated span
 };
 
+// FLy (ICLR 2026, arXiv:2511.22972) entropy-gated verification + arXiv:2610.23818 length-inflation guard
+struct common_params_speculative_fly {
+    bool    enabled      = false; // --spec-fly: enable entropy-gated verification
+    float   entropy_min  = 1.2f;  // --spec-fly-entropy: min target Shannon entropy H(p_t) in nats
+    float   tau          = 0.25f; // --spec-fly-tau: min relative probability p(x_d) / p(x*)
+    float   p_floor      = 0.05f; // --spec-fly-p-floor: min absolute target probability p(x_d)
+    int32_t defer_window = 2;     // --spec-fly-defer: max consecutive unconfirmed relaxed tokens
+    float   kl_budget    = 2.0f;  // --spec-fly-kl-budget: max cumulative -log(p(x_d)/p(x*)) per streak
+    bool    confirm_next = true;  // --spec-fly-confirm: roll back trailing unconfirmed relaxed tokens
+    bool    strict_code  = true;  // --spec-fly-strict-code: force exact match in code blocks / code & digit tokens
+    bool    strict_think = true;  // --spec-fly-strict-think: force exact match in <think>...</think> blocks
+    float   max_ratio    = 0.15f; // --spec-fly-max-ratio: AIMD length-inflation ceiling on sliding-window fly_ratio
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -466,6 +487,7 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
     common_params_speculative_suffix      suffix;
+    common_params_speculative_fly         fly;
 
     // EAGLE3 model paths (multiple for cascade multi-head)
     std::vector<std::string> eagle3_model_paths;

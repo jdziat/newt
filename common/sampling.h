@@ -91,6 +91,30 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
+struct common_fly_verifier;
+
+// returns true if the sampler has an active grammar or reasoning-budget constraint
+bool common_sampler_has_grammar(const struct common_sampler * gsmpl);
+
+// FLy (ICLR 2026, arXiv:2511.22972) entropy-gated linear speculative verification with
+// deferred confirmation rollback and arXiv:2610.23818 length-inflation guard.
+std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
+        struct common_sampler  * gsmpl,
+        struct llama_context   * ctx,
+        const std::vector<int> & idxs,
+        const llama_tokens     & draft,
+        common_fly_verifier    * fly,
+        float                    eval_temp     = 1.0f,
+        bool                     grammar_first = false);
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        const llama_tokens    & draft,
+        common_fly_verifier   * fly,
+        float                   eval_temp     = 1.0f,
+        bool                    grammar_first = false);
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
