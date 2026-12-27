@@ -350,14 +350,38 @@ int test_kiln_live_gpu(bool run_bench) {
                     }
                     CHECK(byte_diff <= ck_pk.size() / 50u + 4u, "GPU TQ+QJL pack matches CPU pack");
 
-                    // Fused decode: feed IDENTICAL CPU-packed buffers to verify decode kernel math to < 2e-4!
-                    dk_pk.upload(ck_pk.data(), ck_pk.size());
-                    dv_pk.upload(cv_pk.data(), cv_pk.size());
+                    // End-to-end: decode GPU-packed buffers directly and compare against CPU decode
                     kiln_alloc_buf dq(buft, hq.size() * sizeof(float));
                     kiln_alloc_buf dout(buft, hq.size() * sizeof(float));
                     dq.upload(hq.data(), hq.size() * sizeof(float));
-
                     const float scale = 1.0f / std::sqrt((float) d);
+                    {
+                        std::vector<float> cout_e2e(hq.size()), gout_e2e(hq.size());
+                        cpu_tq_qjl_fattn_ref(hq.data(), ck_pk.data(), cv_pk.data(), nullptr, cout_e2e.data(),
+                                             n_hq, n_hkv, n_kv, d, bits, bits, with_qjl, with_qjl,
+                                             scale, rot_seed, jl_seed, nullptr, 0, 0);
+                        CHECK(ggml_kiln_fattn_tq_qjl_decode(0, (const float *) dq.ptr,
+                                                              (const uint8_t *) dk_pk.ptr,
+                                                              (const uint8_t *) dv_pk.ptr, nullptr,
+                                                              (float *) dout.ptr,
+                                                              n_hq, n_hkv, n_kv, d, bits, bits,
+                                                              with_qjl, with_qjl, scale, rot_seed, jl_seed,
+                                                              nullptr, 0, 0), "gpu tq decode (gpu-packed)");
+                        dout.download(gout_e2e.data(), gout_e2e.size() * sizeof(float));
+                        float em_e2e = 0.0f;
+                        for (size_t i = 0; i < cout_e2e.size(); ++i) {
+                            em_e2e = std::max(em_e2e, std::fabs(cout_e2e[i] - gout_e2e[i]));
+                        }
+                        if (em_e2e >= 1e-2f || std::isnan(em_e2e)) {
+                            std::fprintf(stderr, "FAIL TQ+QJL e2e GPU-pack decode d=%d bits=%d qjl=%d: em=%g\n",
+                                         d, bits, (int) with_qjl, em_e2e);
+                            return 1;
+                        }
+                    }
+
+                    // Fused decode: feed IDENTICAL CPU-packed buffers to verify decode kernel math to < 2e-4!
+                    dk_pk.upload(ck_pk.data(), ck_pk.size());
+                    dv_pk.upload(cv_pk.data(), cv_pk.size());
                     std::vector<uint8_t> hduo = { 0, 1 }; // head 0 = retrieval, head 1 = streaming!
                     kiln_alloc_buf dduo(buft, hduo.size());
                     dduo.upload(hduo.data(), hduo.size());
@@ -486,11 +510,33 @@ int test_kiln_live_gpu(bool run_bench) {
             for (size_t i = 0; i < ck_pk.size(); ++i) if (ck_pk[i] != gk_pk[i]) ++bdiff;
             CHECK(bdiff <= ck_pk.size() / 50u + 4u, "GPU OSCAR pack matches CPU pack");
 
+            // End-to-end: decode GPU-packed buffers directly and compare against CPU decode
+            const float scale = 1.0f / std::sqrt((float) d);
+            std::vector<float> cout(hq.size()), gout(hq.size());
+            CHECK(llama_oscar_fattn_decode_cpu(hq.data(), ck_pk.data(), cv_pk.data(),
+                                               rk.data(), rv.data(), hk16.data(), hv16.data(),
+                                               cout.data(), n_hq, n_hkv, n_kv, d, scale, 4, 8), "cpu oscar decode");
+            CHECK(ggml_kiln_fattn_oscar_decode(0, (const float *) dq.ptr,
+                                               (const uint8_t *) dk_pk.ptr, (const uint8_t *) dv_pk.ptr,
+                                               (const float *) drk.ptr, (const float *) drv.ptr,
+                                               (const uint16_t *) dk16.ptr, (const uint16_t *) dv16.ptr,
+                                               (float *) dout.ptr, n_hq, n_hkv, n_kv, d, scale, 4, 8),
+                  "gpu oscar decode (gpu-packed)");
+            dout.download(gout.data(), gout.size() * sizeof(float));
+            {
+                float em_e2e = 0.0f;
+                for (size_t i = 0; i < cout.size(); ++i) {
+                    em_e2e = std::max(em_e2e, std::fabs(cout[i] - gout[i]));
+                }
+                if (em_e2e >= 1e-2f || std::isnan(em_e2e)) {
+                    std::fprintf(stderr, "FAIL OSCAR e2e GPU-pack decode d=%d: em=%g\n", d, em_e2e);
+                    return 1;
+                }
+            }
+
             // Feed exact CPU-packed buffers to verify fused decode math < 5e-4
             dk_pk.upload(ck_pk.data(), ck_pk.size());
             dv_pk.upload(cv_pk.data(), cv_pk.size());
-            const float scale = 1.0f / std::sqrt((float) d);
-            std::vector<float> cout(hq.size()), gout(hq.size());
             CHECK(llama_oscar_fattn_decode_cpu(hq.data(), ck_pk.data(), cv_pk.data(),
                                                     rk.data(), rv.data(), hk16.data(), hv16.data(),
                                                     cout.data(), n_hq, n_hkv, n_kv, d, scale, 4, 32), "cpu oscar decode");

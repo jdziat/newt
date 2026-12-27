@@ -357,7 +357,7 @@ llama_kv_cache::llama_kv_cache(
             ggml_is_quantized(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
 
-        // always create Hadamard rotation tensors for lightning indexer keys
+        // create Hadamard rotation tensors for lightning indexer keys unless type_k self-rotates
         if (model.lid_k_hdmd() && !self_rot_k && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
             attn_rot_k = true;
         }
