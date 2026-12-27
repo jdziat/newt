@@ -1188,7 +1188,7 @@ static void reference_exact_bypass_attn_f32(
     }
 }
 
-static int test_ggml_graph_e2e_parity() {
+static int test_ggml_graph_e2e_parity(bool run_bench) {
     ggml_backend_t cpu_be = ggml_backend_cpu_init();
     CHECK(cpu_be != nullptr, "ggml_backend_cpu_init");
     ggml_backend_cpu_set_n_threads(cpu_be, 4);
@@ -1445,6 +1445,150 @@ static int test_ggml_graph_e2e_parity() {
         }
     }
 
+    // 3) Qwen4 exact geometry (d=256, H_Q=16, H_KV=2, GQA=8, N_KV=1024 Split-KV) GPU vs CPU parity
+    {
+        const int32_t d = 256, n_hq = 16, n_hkv = 2, n_kv = 1024, exact_cap = 16;
+        struct q4_case { const char * name; ggml_type tk; ggml_type tv; };
+        const q4_case q4_cases[] = {
+            { "Qwen4 GQA8 d256 OSCAR2/OSCAR2 split",   GGML_TYPE_OSCAR2,  GGML_TYPE_OSCAR2  },
+            { "Qwen4 GQA8 d256 TQ2_QJL/TQ2_QJL split", GGML_TYPE_TQ2_QJL, GGML_TYPE_TQ2_QJL },
+            { "Qwen4 GQA8 d256 TQ3_QJL/TQ3_QJL split", GGML_TYPE_TQ3_QJL, GGML_TYPE_TQ3_QJL },
+            { "Qwen4 GQA8 d256 TQ3_QJL/OSCAR2 split",  GGML_TYPE_TQ3_QJL, GGML_TYPE_OSCAR2  },
+        };
+        std::vector<float> h_q((size_t) d * n_hq);
+        std::vector<float> h_k((size_t) d * n_hkv * n_kv);
+        std::vector<float> h_v((size_t) d * n_hkv * n_kv);
+        std::vector<float> h_k_ex((size_t) d * exact_cap * n_hkv);
+        std::vector<float> h_v_ex((size_t) d * exact_cap * n_hkv);
+        for (float & x : h_q)    x = 0.5f * rng.next_gauss();
+        for (float & x : h_k)    x = 0.5f * rng.next_gauss();
+        for (float & x : h_v)    x = 0.5f * rng.next_gauss();
+        for (float & x : h_k_ex) x = 0.7f * rng.next_gauss();
+        for (float & x : h_v_ex) x = 0.7f * rng.next_gauss();
+        std::vector<int32_t> h_emap((size_t) n_kv, -1);
+        for (int32_t s = 0; s < 4; ++s) h_emap[(size_t) s] = s;
+        for (int32_t r = 0; r < 8; ++r) h_emap[(size_t) (n_kv - 8 + r)] = 4 + r;
+        std::vector<ggml_fp16_t> h_mask((size_t) n_kv, ggml_fp32_to_fp16(0.0f));
+        for (const auto & qc : q4_cases) {
+            std::vector<float> out_cpu;
+            CHECK(run_graph_on_backend(cpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
+                                       true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask, out_cpu) == 0,
+                  qc.name);
+            for (auto & [be_name, gpu_be] : gpu_backends) {
+                std::vector<float> out_gpu;
+                CHECK(run_graph_on_backend(gpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
+                                           true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask, out_gpu) == 0,
+                      qc.name);
+                float max_err = 0.0f;
+                for (size_t i = 0; i < out_cpu.size(); ++i) {
+                    CHECK(std::isfinite(out_gpu[i]), "Qwen4 GQA8 GPU output finite");
+                    max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
+                }
+                CHECK(max_err < 5e-3f, "Qwen4 GQA8 GPU vs CPU parity");
+                std::printf("[PASS] %s graph E2E (%s): max_err=%.2e\n", be_name, qc.name, max_err);
+            }
+            if (gpu_backends.empty()) {
+                std::printf("[PASS] CPU graph E2E (%s): finite\n", qc.name);
+            }
+        }
+    }
+
+    // 4) 64K+ context (N_KV=65568 > 65535 CUDA gridDim.y cap!) GPU test for decode + prefill (d=256, GQA=8)
+    for (auto & [be_name, gpu_be] : gpu_backends) {
+        const int32_t d = 256, n_hq = 16, n_hkv = 2, n_kv = 65568;
+        const int32_t exact_cap = 16;
+        std::vector<float> h_q1((size_t) d * n_hq, 0.1f);
+        std::vector<float> h_q4((size_t) d * 4 * n_hq, 0.1f);
+        std::vector<float> h_k((size_t) d * n_hkv * n_kv, 0.05f);
+        std::vector<float> h_v((size_t) d * n_hkv * n_kv, 0.05f);
+        std::vector<float> h_k_ex((size_t) d * exact_cap * n_hkv, 0.05f);
+        std::vector<float> h_v_ex((size_t) d * exact_cap * n_hkv, 0.05f);
+        std::vector<int32_t> h_emap((size_t) n_kv, -1);
+        for (int32_t s = 0; s < 4; ++s) h_emap[(size_t) s] = s;
+        for (int32_t r = 0; r < 8; ++r) h_emap[(size_t) (n_kv - 8 + r)] = 4 + r;
+        std::vector<ggml_fp16_t> h_mask1((size_t) n_kv, ggml_fp32_to_fp16(0.0f));
+        std::vector<ggml_fp16_t> h_mask4((size_t) n_kv * 4, ggml_fp32_to_fp16(0.0f));
+        for (int32_t q = 0; q < 4; ++q) {
+            for (int32_t t = n_kv - 4 + q + 1; t < n_kv; ++t) {
+                h_mask4[(size_t) q * n_kv + t] = ggml_fp32_to_fp16(-INFINITY);
+            }
+        }
+        std::vector<float> out_dec, out_pref;
+        CHECK(run_graph_on_backend(gpu_be, GGML_TYPE_OSCAR2, GGML_TYPE_OSCAR2, d, n_hq, n_hkv, n_kv, 1,
+                                   true, false, h_q1, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask1, out_dec) == 0,
+              "64K+ decode OSCAR2");
+        CHECK(run_graph_on_backend(gpu_be, GGML_TYPE_OSCAR2, GGML_TYPE_OSCAR2, d, n_hq, n_hkv, n_kv, 4,
+                                   true, false, h_q4, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask4, out_pref) == 0,
+              "64K+ prefill OSCAR2");
+        for (float v : out_dec)  CHECK(std::isfinite(v), "64K+ decode finite");
+        for (float v : out_pref) CHECK(std::isfinite(v), "64K+ prefill finite");
+        std::printf("[PASS] %s 64K+ context (N_KV=%d > 65535, d=256 GQA8, decode + prefill): finite\n", be_name, n_kv);
+    }
+
+    // 5) Optional Qwen4 d=256 GQA=8 attention microbenchmark (--bench) across 16K/32K/64K/128K
+    if (run_bench && !gpu_backends.empty()) {
+        const int32_t d = 256, n_hq = 16, n_hkv = 2, exact_cap = 68;
+        struct bench_cfg { const char * label; ggml_type tk; ggml_type tv; };
+        const bench_cfg cfgs[] = {
+            { "f16/f16       ", GGML_TYPE_F16,     GGML_TYPE_F16     },
+            { "oscar2/oscar2 ", GGML_TYPE_OSCAR2,  GGML_TYPE_OSCAR2  },
+            { "tq2_qjl/tq2   ", GGML_TYPE_TQ2_QJL, GGML_TYPE_TQ2_QJL },
+            { "tq3_qjl/oscar2", GGML_TYPE_TQ3_QJL, GGML_TYPE_OSCAR2  },
+            { "tq3_qjl/tq3   ", GGML_TYPE_TQ3_QJL, GGML_TYPE_TQ3_QJL },
+        };
+        for (auto & [be_name, gpu_be] : gpu_backends) {
+            std::printf("\n=== %s Qwen4 Attention Microbench (d=256, H_Q=16, H_KV=2, GQA=8, 10 attn layers) ===\n", be_name);
+            for (int32_t n_kv : { 16384, 32768, 65536, 131072 }) {
+                std::printf("  N_KV=%6d:", n_kv);
+                for (const auto & bc : cfgs) {
+                    const size_t ctx_sz = 16u * 1024u * 1024u;
+                    ggml_init_params p = { ctx_sz, nullptr, true };
+                    ggml_context * ctx = ggml_init(p);
+                    ggml_tensor * k_t  = ggml_new_tensor_3d(ctx, bc.tk, d, n_kv, n_hkv);
+                    ggml_tensor * v_t  = ggml_new_tensor_3d(ctx, bc.tv, d, n_kv, n_hkv);
+                    ggml_tensor * q_t  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, 1, n_hq);
+                    ggml_tensor * m_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, 1);
+                    ggml_tensor * k_ex = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, exact_cap, n_hkv);
+                    ggml_tensor * v_ex = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, exact_cap, n_hkv);
+                    ggml_tensor * emap = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1);
+                    ggml_tensor * fa   = ggml_flash_attn_ext(ctx, q_t, k_t, v_t, m_t, 1.0f / std::sqrt((float) d), 0.0f, 0.0f);
+                    if (bc.tk != GGML_TYPE_F16) {
+                        ggml_flash_attn_ext_set_kv_exact(fa, k_ex, v_ex, emap);
+                    }
+                    ggml_cgraph * gf = ggml_new_graph(ctx);
+                    ggml_build_forward_expand(gf, fa);
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu_be);
+                    if (!buf) {
+                        std::printf("  %s=OOM", bc.label);
+                        ggml_free(ctx);
+                        continue;
+                    }
+                    ggml_backend_buffer_clear(buf, 0);
+                    std::vector<int32_t> h_em((size_t) n_kv, -1);
+                    for (int s = 0; s < 4; ++s) h_em[(size_t) s] = s;
+                    for (int r = 0; r < 64; ++r) h_em[(size_t) (n_kv - 64 + r)] = 4 + r;
+                    ggml_backend_tensor_set(emap, h_em.data(), 0, h_em.size() * sizeof(int32_t));
+                    // Warmup + timed reps
+                    for (int w = 0; w < 5; ++w) {
+                        CHECK(ggml_backend_graph_compute(gpu_be, gf) == GGML_STATUS_SUCCESS, "bench warmup compute");
+                    }
+                    ggml_backend_synchronize(gpu_be);
+                    const int reps = 30;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int r = 0; r < reps; ++r) {
+                        CHECK(ggml_backend_graph_compute(gpu_be, gf) == GGML_STATUS_SUCCESS, "bench compute");
+                    }
+                    ggml_backend_synchronize(gpu_be);
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+                    std::printf("  %s=%.3fms(10L=%.2fms)", bc.label, ms, ms * 10.0);
+                    ggml_backend_buffer_free(buf);
+                    ggml_free(ctx);
+                }
+                std::printf("\n");
+            }
+        }
+    }
+
     for (auto & [_, gpu_be] : gpu_backends) ggml_backend_free(gpu_be);
     ggml_backend_free(cpu_be);
     return 0;
@@ -1462,7 +1606,7 @@ int main(int argc, char ** argv) {
     if (test_cpu_math_and_quality() != 0) {
         return 1;
     }
-    if (test_ggml_graph_e2e_parity() != 0) {
+    if (test_ggml_graph_e2e_parity(run_bench) != 0) {
         return 1;
     }
 #ifdef GGML_USE_KILN

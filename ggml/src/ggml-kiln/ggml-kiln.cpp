@@ -7267,23 +7267,30 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         barrier = 0;
                         continue;
                     }
+                    const uint32_t max_nr = state->is_gfx12 ? 65535u : UINT32_MAX;
                     for (int64_t i2 = 0; i2 < src0->ne[2]; ++i2) {
-                        ggml_kiln::ka_set_rows_kv_compress_t ka = {};
-                        ka.src0_va   = va0 + static_cast<uint64_t>(i2) * src0->nb[2] + static_cast<uint64_t>(i3) * src0->nb[3];
-                        ka.src1_va   = va1 + static_cast<uint64_t>(i2 % src1->ne[1]) * src1->nb[1] + static_cast<uint64_t>(i3 % src1->ne[2]) * src1->nb[2];
-                        ka.dst_va    = vad + static_cast<uint64_t>(i2) * op->nb[2] + static_cast<uint64_t>(i3) * op->nb[3];
-                        ka.nb01      = static_cast<uint32_t>(src0->nb[1]);
-                        ka.nb10      = static_cast<uint32_t>(src1->nb[0]);
-                        ka.nb1       = static_cast<uint32_t>(op->nb[1]);
-                        ka.dst_ne1   = static_cast<uint32_t>(op->ne[1]);
-                        ka.mode      = kvc_mode;
-                        ka.blk_bytes = blk_bytes;
-                        std::memcpy(ka.rot_m, rot_m, sizeof(rot_m));
-                        std::memcpy(ka.jl_m,  jl_m,  sizeof(jl_m));
-                        int rc = launch_async_locked(state, state->kernels.set_rows_kv_compress_f32,
-                                                     32u, nblk, nr, &ka, bufs, 3u, barrier);
-                        if (rc != 0) return GGML_STATUS_FAILED;
-                        barrier = 0;
+                        const uint64_t base0 = va0 + static_cast<uint64_t>(i2) * src0->nb[2] + static_cast<uint64_t>(i3) * src0->nb[3];
+                        const uint64_t base1 = va1 + static_cast<uint64_t>(i2 % src1->ne[1]) * src1->nb[1] + static_cast<uint64_t>(i3 % src1->ne[2]) * src1->nb[2];
+                        const uint64_t based = vad + static_cast<uint64_t>(i2) * op->nb[2] + static_cast<uint64_t>(i3) * op->nb[3];
+                        for (uint32_t r0 = 0u; r0 < nr; r0 += max_nr) {
+                            const uint32_t chunk = std::min<uint32_t>(max_nr, nr - r0);
+                            ggml_kiln::ka_set_rows_kv_compress_t ka = {};
+                            ka.src0_va   = base0 + static_cast<uint64_t>(r0) * src0->nb[1];
+                            ka.src1_va   = base1 + static_cast<uint64_t>(r0) * src1->nb[0];
+                            ka.dst_va    = based;
+                            ka.nb01      = static_cast<uint32_t>(src0->nb[1]);
+                            ka.nb10      = static_cast<uint32_t>(src1->nb[0]);
+                            ka.nb1       = static_cast<uint32_t>(op->nb[1]);
+                            ka.dst_ne1   = static_cast<uint32_t>(op->ne[1]);
+                            ka.mode      = kvc_mode;
+                            ka.blk_bytes = blk_bytes;
+                            std::memcpy(ka.rot_m, rot_m, sizeof(rot_m));
+                            std::memcpy(ka.jl_m,  jl_m,  sizeof(jl_m));
+                            int rc = launch_async_locked(state, state->kernels.set_rows_kv_compress_f32,
+                                                         32u, nblk, chunk, &ka, bufs, 3u, barrier);
+                            if (rc != 0) return GGML_STATUS_FAILED;
+                            barrier = 0;
+                        }
                     }
                 }
                 return GGML_STATUS_SUCCESS;
