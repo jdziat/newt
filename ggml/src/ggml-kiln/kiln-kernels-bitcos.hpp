@@ -3032,6 +3032,261 @@ inline void append_bitcos_kernels(std::string & s) {
   s_endpgm
 .end_kernel
 
+; =========================================================================
+; 10b. moe_plan_t64: 256-thread hardware-LDS-atomic GPU MoE planner grouping
+;      (slot, tok) pairs by expert into 64-pair tasks (264 B/task:
+;      { expert, count, pair[64] }, pair=(tok<<8)|slot).
+;      Supports ANY n_expert <= 1024, n_used <= 256, contiguous or strided ids.
+;      grid = {1,1,1}, wg = {256,1,1}, lds = 12352.
+; =========================================================================
+.kernel moe_plan_t64
+  .workgroup_id x
+  .vgprs 24
+  .sgprs 48
+  .lds 12352
+  .kernarg_size 40
+  .max_workgroup_size 256
+  .arg by_value 0 40
+
+  s_load_b128 s[8:11],  s[0:1], 0x0       ; ids_va, tasks_va
+  s_load_b128 s[12:15], s[0:1], 0x10      ; n_used, n_tok, n_expert(|0x80000000=skip_inv), max_tasks
+  s_load_b64  s[16:17], s[0:1], 0x20      ; ids_nb0, ids_nb1
+  s_waitcnt lgkmcnt(0)
+
+  s_lshr_b32    s35, s14, 31              ; skip_invalid flag (0 or 1)
+  s_and_b32     s14, s14, 0x7fffffff      ; real n_expert
+  s_sub_u32     s19, 1, s35               ; 1 if !skip_invalid else 0
+  s_add_u32     s19, s14, s19             ; n_buckets (<= 1025)
+
+  ; Phase 0a (256 threads): zero tasks[0..max_tasks-1].count
+  v_mov_b32_e32 v1, v0
+  v_mov_b32_e32 v2, 0
+.Lm64_zlp:
+  v_cmp_gt_u32_e32 vcc_lo, s15, v1
+  s_and_saveexec_b32 s18, vcc_lo
+  s_cbranch_execz .Lm64_zdn
+  v_mul_lo_u32      v3, v1, 264
+  v_add_nc_u32_e32  v3, 4,  v3
+  global_store_b32  v3, v2, s[10:11]
+  s_mov_b32 exec_lo, s18
+  v_add_nc_u32_e32  v1, 256, v1
+  s_branch .Lm64_zlp
+.Lm64_zdn:
+  s_mov_b32 exec_lo, s18
+
+  ; Phase 0b (256 threads): zero sh_cnt[0..n_buckets-1] (@0) and sh_pos[0..n_buckets-1] (@8208)
+  v_mov_b32_e32 v1, v0
+  v_mov_b32_e32 v2, 0
+.Lm64_zlds:
+  v_cmp_gt_u32_e32 vcc_lo, s19, v1
+  s_and_saveexec_b32 s18, vcc_lo
+  s_cbranch_execz .Lm64_zlds_dn
+  v_lshlrev_b32_e32 v3, 2, v1
+  ds_store_b32      v3, v2 offset:0
+  ds_store_b32      v3, v2 offset:8208
+  s_mov_b32 exec_lo, s18
+  v_add_nc_u32_e32  v1, 256, v1
+  s_branch .Lm64_zlds
+.Lm64_zlds_dn:
+  s_mov_b32 exec_lo, s18
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  ; Pass 1 (256 threads in parallel): histogram sh_cnt[e] via ds_add_u32!
+  v_mov_b32_e32 v6,  1                    ; const 1
+  v_mov_b32_e32 v17, s14                  ; n_expert (VGPR for v_cndmask)
+  v_mov_b32_e32 v18, -1                   ; 0xffffffff
+  v_mov_b32_e32 v5,  v0                   ; tok = tid
+.Lm64_p1_tlp:
+  v_cmp_gt_u32_e32 vcc_lo, s13, v5        ; tok < n_tok
+  s_and_saveexec_b32 s18, vcc_lo
+  s_cbranch_execz .Lm64_p1_dn
+  v_mul_lo_u32  v7, v5, s17               ; tok * ids_nb1
+  s_mov_b32     s20, 0                    ; slot = 0
+.Lm64_p1_slp:
+  s_cmp_lt_u32  s20, s12
+  s_cbranch_scc0 .Lm64_p1_tnx
+  s_mul_i32         s21, s20, s16         ; slot * ids_nb0
+  v_add_nc_u32_e32  v8,  s21, v7
+  global_load_b32   v9,  v8,  s[8:9]
+  s_waitcnt vmcnt(0)
+  s_cmp_eq_u32  s35, 0
+  s_cbranch_scc0 .Lm64_p1_skipinv
+  v_cmp_le_u32_e32  vcc_lo, s14, v9       ; v9 >= n_expert
+  v_cndmask_b32_e32 v9, v9, v17, vcc_lo   ; invalid -> n_expert
+  v_lshlrev_b32_e32 v10, 2, v9
+  ds_add_u32        v10, v6 offset:0
+  s_branch .Lm64_p1_snx
+.Lm64_p1_skipinv:
+  v_cmp_gt_u32_e32  vcc_lo, s14, v9       ; v9 < n_expert
+  s_and_saveexec_b32 s22, vcc_lo
+  s_cbranch_execz .Lm64_p1_skdn
+  v_lshlrev_b32_e32 v10, 2, v9
+  ds_add_u32        v10, v6 offset:0
+.Lm64_p1_skdn:
+  s_mov_b32 exec_lo, s22
+.Lm64_p1_snx:
+  s_add_u32 s20, s20, 1
+  s_branch .Lm64_p1_slp
+.Lm64_p1_tnx:
+  s_mov_b32 exec_lo, s18
+  v_add_nc_u32_e32 v5, 256, v5
+  s_branch .Lm64_p1_tlp
+.Lm64_p1_dn:
+  s_mov_b32 exec_lo, s18
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  ; Step 2: 256-thread chunked exclusive prefix sum of ceil(sh_cnt[e]/64) -> sh_base[e] (@4104)
+  v_and_b32_e32     v19, 31, v0           ; lane (0..31)
+  v_lshrrev_b32_e32 v20, 5,  v0           ; wave_id (0..7)
+  v_readfirstlane_b32 s26, v20            ; scalar wave_id (0..7)
+  s_mov_b32 s20, 0                        ; eb = 0
+  s_mov_b32 s21, 0                        ; carry = 0
+.Lm64_ps_lp:
+  s_cmp_lt_u32 s20, s19
+  s_cbranch_scc0 .Lm64_ps_dn
+  v_add_nc_u32_e32  v1, s20, v0           ; e = eb + tid
+  v_mov_b32_e32     v7, 0                 ; n_tasks_e = 0
+  v_cmp_gt_u32_e32  vcc_lo, s19, v1
+  s_and_saveexec_b32 s18, vcc_lo
+  s_cbranch_execz .Lm64_ps_lddn
+  v_lshlrev_b32_e32 v2, 2, v1
+  ds_load_b32       v3, v2 offset:0
+  s_waitcnt lgkmcnt(0)
+  v_add_nc_u32_e32  v7, 63, v3
+  v_lshrrev_b32_e32 v7, 6,  v7
+.Lm64_ps_lddn:
+  s_mov_b32 exec_lo, s18
+  v_mov_b32_e32     v8, v7
+)ASM";
+    for (int st = 0; st < 5; ++st) {
+        const int delta = 1 << st;
+        char psb[512];
+        std::snprintf(psb, sizeof(psb),
+            "  v_subrev_nc_u32_e32 v2, %d, v19\n"
+            "  v_and_b32_e32       v2, 31, v2\n"
+            "  v_lshlrev_b32_e32   v2, 2,  v2\n"
+            "  ds_bpermute_b32     v3, v2, v8\n"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  v_cmp_le_u32_e32    vcc_lo, %d, v19\n"
+            "  v_cndmask_b32_e32   v3, 0, v3, vcc_lo\n"
+            "  v_add_nc_u32_e32    v8, v8, v3\n",
+            delta, delta);
+        s += psb;
+    }
+    s += R"ASM(  v_sub_nc_u32_e32  v9, v8, v7            ; excl_in_wave
+  v_cmp_eq_u32_e32  vcc_lo, 31, v19
+  s_and_saveexec_b32 s18, vcc_lo
+  v_lshlrev_b32_e32 v2, 2, v20
+  ds_store_b32      v2, v8 offset:12320
+  s_mov_b32 exec_lo, s18
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  s_mov_b32 s22, 0                        ; chunk_total = 0
+  s_mov_b32 s27, 0                        ; w = 0..7
+.Lm64_ws_lp:
+  s_cmp_lt_u32 s27, 8
+  s_cbranch_scc0 .Lm64_ws_dn
+  s_lshl_b32    s28, s27, 2
+  v_mov_b32_e32 v2,  s28
+  ds_load_b32   v3,  v2 offset:12320
+  s_waitcnt lgkmcnt(0)
+  v_readfirstlane_b32 s29, v3
+  s_add_u32 s22, s22, s29
+  s_cmp_lt_u32 s27, s26                   ; w < wave_id
+  s_cbranch_scc0 .Lm64_ws_nx
+  v_add_nc_u32_e32 v9, v9, v3
+.Lm64_ws_nx:
+  s_add_u32 s27, s27, 1
+  s_branch .Lm64_ws_lp
+.Lm64_ws_dn:
+  v_add_nc_u32_e32 v9, s21, v9            ; task_base = carry + excl
+  v_cmp_gt_u32_e32 vcc_lo, s19, v1
+  s_and_saveexec_b32 s18, vcc_lo
+  s_cbranch_execz .Lm64_ps_stdn
+  v_lshlrev_b32_e32 v2, 2, v1
+  ds_store_b32      v2, v9 offset:4104
+.Lm64_ps_stdn:
+  s_mov_b32 exec_lo, s18
+  s_add_u32 s21, s21, s22                 ; carry += chunk_total
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+  s_add_u32 s20, s20, 256
+  s_branch .Lm64_ps_lp
+.Lm64_ps_dn:
+  s_waitcnt vmcnt(0)                      ; ensure Phase 0 count zeroing is complete
+
+  ; Pass 2 (256 threads in parallel): scatter pairs via ds_add_rtn_u32 on sh_pos!
+  v_mov_b32_e32 v5, v0                    ; tok = tid
+.Lm64_p2_tlp:
+  v_cmp_gt_u32_e32 vcc_lo, s13, v5        ; tok < n_tok
+  s_and_saveexec_b32 s18, vcc_lo
+  s_cbranch_execz .Lm64_exit
+  v_mul_lo_u32  v7, v5, s17               ; tok * ids_nb1
+  s_mov_b32     s20, 0                    ; slot = 0
+.Lm64_p2_slp:
+  s_cmp_lt_u32  s20, s12
+  s_cbranch_scc0 .Lm64_p2_tnx
+  s_mul_i32         s21, s20, s16         ; slot * ids_nb0
+  v_add_nc_u32_e32  v8,  s21, v7
+  global_load_b32   v9,  v8,  s[8:9]
+  s_waitcnt vmcnt(0)
+  s_mov_b32         s22, exec_lo          ; save current exec
+  s_cmp_eq_u32      s35, 0
+  s_cbranch_scc0    .Lm64_p2_skipinv
+  v_cmp_le_u32_e32  vcc_lo, s14, v9       ; v9 >= n_expert
+  v_cndmask_b32_e32 v9, v9, v17, vcc_lo   ; invalid -> n_expert
+  s_branch .Lm64_p2_do
+.Lm64_p2_skipinv:
+  v_cmp_gt_u32_e32  vcc_lo, s14, v9       ; v9 < n_expert
+  s_and_saveexec_b32 s22, vcc_lo
+  s_cbranch_execz   .Lm64_p2_snx
+.Lm64_p2_do:
+  v_lshlrev_b32_e32 v10, 2, v9            ; e * 4
+  ds_add_rtn_u32    v11, v10, v6 offset:8208 ; pos = atomicAdd(&sh_pos[e], 1)
+  ds_load_b32       v12, v10 offset:4104  ; task_base = sh_base[e]
+  s_waitcnt lgkmcnt(0)
+  v_lshrrev_b32_e32 v13, 6, v11           ; pos >> 6
+  v_add_nc_u32_e32  v13, v12, v13         ; task_id = task_base + (pos >> 6)
+  v_cmp_gt_u32_e32  vcc_lo, s15, v13      ; task_id < max_tasks
+  s_and_saveexec_b32 s23, vcc_lo
+  s_cbranch_execz   .Lm64_p2_ov
+  v_mul_lo_u32      v14, v13, 264         ; task_byte_off
+  v_and_b32_e32     v15, 63,  v11         ; sub = pos & 63
+  v_lshlrev_b32_e32 v16, 2,   v15
+  v_add_nc_u32_e32  v16, 8,   v16
+  v_add_nc_u32_e32  v16, v14, v16         ; pair byte off
+  v_lshlrev_b32_e32 v21, 8,   v5          ; tok << 8
+  v_or_b32_e32      v21, s20, v21         ; (tok << 8) | slot
+  global_store_b32  v16, v21, s[10:11]
+  v_cmp_eq_u32_e32  vcc_lo, 0, v15        ; sub == 0?
+  s_and_saveexec_b32 s24, vcc_lo
+  s_cbranch_execz   .Lm64_p2_nh
+  ds_load_b32       v23, v10 offset:0     ; cnt = sh_cnt[e]
+  s_waitcnt lgkmcnt(0)
+  v_cmp_gt_u32_e32  vcc_lo, s14, v9       ; e < n_expert
+  v_cndmask_b32_e32 v22, v18, v9, vcc_lo  ; out_e = (e < n_expert) ? e : -1
+  v_sub_nc_u32_e32  v23, v23, v11         ; rem = cnt - pos
+  v_min_u32_e32     v23, 64,  v23         ; out_cnt = min(64, rem)
+  global_store_b64  v14, v[22:23], s[10:11]
+.Lm64_p2_nh:
+  s_mov_b32 exec_lo, s24
+.Lm64_p2_ov:
+  s_mov_b32 exec_lo, s23
+.Lm64_p2_snx:
+  s_mov_b32 exec_lo, s22
+  s_add_u32 s20, s20, 1
+  s_branch .Lm64_p2_slp
+.Lm64_p2_tnx:
+  s_mov_b32 exec_lo, s18
+  v_add_nc_u32_e32 v5, 256, v5
+  s_branch .Lm64_p2_tlp
+.Lm64_exit:
+  s_endpgm
+.end_kernel
+
 .kernel inkling_sconv_bs1_f32
   .workgroup_id x
   .vgprs 16

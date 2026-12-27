@@ -327,6 +327,7 @@ struct kiln_kernel_table {
     int moe_plan_t8          = -1;
     int moe_plan_t16         = -1;
     int moe_plan_t32         = -1;
+    int moe_plan_t64         = -1;
     int bitcos_mul_mat_f32   = -1;
     int bitcos_mul_mat_id_t8 = -1;
     int bitcos_mul_mat_id_wmma = -1;
@@ -448,14 +449,17 @@ struct kiln_kernel_table {
     int mul_mat_wmma_64x32_pq4_1_iu8   = -1;
     int mul_mat_wmma_128x64_pq4_1_iu8  = -1;
     int mul_mat_qkv4_wmma_64x32_pq4_1_iu8 = -1;
+    int mul_mat_qkv4_wmma_128x64_pq4_1_iu8 = -1;
     int mul_mat_wg128_pq4_1_q8_m8         = -1;
     int mul_mat_wmma_128x128_pq4_1        = -1;
     int mul_mat_wmma_64x64_pq4_1          = -1;
     int mul_mat_vec_n8_pq4_1_f16          = -1;
     int mul_mat_id_wsum_wmma_pq4_1_t32    = -1;
     int mul_mat_id_glu_wmma_pq4_1_t32     = -1;
-    int mul_mat_id_wsum_wmma_64x32_pq4_1_iu8 = -1;
-    int mul_mat_id_glu_wmma_32x32_pq4_1_iu8  = -1;
+    int mul_mat_id_wsum_wmma_64x32_pq4_1_iu8  = -1;
+    int mul_mat_id_wsum_wmma_128x64_pq4_1_iu8 = -1;
+    int mul_mat_id_glu_wmma_32x32_pq4_1_iu8   = -1;
+    int mul_mat_id_glu_wmma_64x64_pq4_1_iu8   = -1;
     int rms_norm_fused_2048_q8_pq128_f32 = -1;
     int rms_norm_fused_2304_q8_pq128_f32 = -1;
     int glu_2d_q8_pq128_f32            = -1;
@@ -881,12 +885,15 @@ static void lower_gfx11_to_gfx12(std::string & asm_src) {
                name == "mul_mat_wmma_64x32_pq4_1_iu8" ||
                name == "mul_mat_wmma_128x64_pq4_1_iu8" ||
                name == "mul_mat_qkv4_wmma_64x32_pq4_1_iu8" ||
+               name == "mul_mat_qkv4_wmma_128x64_pq4_1_iu8" ||
                name == "mul_mat_wmma_128x128_pq4_1" ||
                name == "mul_mat_wmma_64x64_pq4_1" ||
                name == "mul_mat_id_wsum_wmma_pq4_1_t32" ||
                name == "mul_mat_id_glu_wmma_pq4_1_t32" ||
                name == "mul_mat_id_wsum_wmma_64x32_pq4_1_iu8" ||
+               name == "mul_mat_id_wsum_wmma_128x64_pq4_1_iu8" ||
                name == "mul_mat_id_glu_wmma_32x32_pq4_1_iu8" ||
+               name == "mul_mat_id_glu_wmma_64x64_pq4_1_iu8" ||
                name == "inkling_rel_bias_wmma_f32";
     };
 
@@ -1222,6 +1229,7 @@ static bool init_device_state_locked(kiln_device_state * state) {
                                    cur_kname.find("_t8") != std::string::npos ||
                                    cur_kname.find("_t16") != std::string::npos ||
                                    cur_kname.find("_t32") != std::string::npos ||
+                                   cur_kname.find("_t64") != std::string::npos ||
                                    cur_kname == "flash_attn_w32_d128" ||
                                    cur_kname == "flash_attn_w32_d256" ||
                                    cur_kname == "flash_attn_sk8_d128" ||
@@ -1801,15 +1809,19 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.mul_mat_w32_wmma16_pq4_1       = state->is_gfx12 ? -1 : find_opt_k("mul_mat_w32_wmma16_pq4_1");
     state->kernels.mul_mat_wmma_64x32_pq4_1_iu8   = state->is_gfx12 ? -1 : find_opt_k("mul_mat_wmma_64x32_pq4_1_iu8");
     state->kernels.mul_mat_wmma_128x64_pq4_1_iu8  = state->is_gfx12 ? -1 : find_opt_k("mul_mat_wmma_128x64_pq4_1_iu8");
-    state->kernels.mul_mat_qkv4_wmma_64x32_pq4_1_iu8 = state->is_gfx12 ? -1 : find_opt_k("mul_mat_qkv4_wmma_64x32_pq4_1_iu8");
+    state->kernels.mul_mat_qkv4_wmma_64x32_pq4_1_iu8  = state->is_gfx12 ? -1 : find_opt_k("mul_mat_qkv4_wmma_64x32_pq4_1_iu8");
+    state->kernels.mul_mat_qkv4_wmma_128x64_pq4_1_iu8 = state->is_gfx12 ? -1 : find_opt_k("mul_mat_qkv4_wmma_128x64_pq4_1_iu8");
     state->kernels.mul_mat_wg128_pq4_1_q8_m8      = find_opt_k("mul_mat_wg128_pq4_1_q8_m8");
     state->kernels.mul_mat_wmma_128x128_pq4_1     = state->is_gfx12 ? -1 : find_opt_k("mul_mat_wmma_128x128_pq4_1");
     state->kernels.mul_mat_wmma_64x64_pq4_1       = state->is_gfx12 ? -1 : find_opt_k("mul_mat_wmma_64x64_pq4_1");
     state->kernels.mul_mat_vec_n8_pq4_1_f16       = find_opt_k("mul_mat_vec_n8_pq4_1_f16");
     state->kernels.mul_mat_id_wsum_wmma_pq4_1_t32 = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_wsum_wmma_pq4_1_t32");
     state->kernels.mul_mat_id_glu_wmma_pq4_1_t32  = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_glu_wmma_pq4_1_t32");
-    state->kernels.mul_mat_id_wsum_wmma_64x32_pq4_1_iu8 = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_wsum_wmma_64x32_pq4_1_iu8");
-    state->kernels.mul_mat_id_glu_wmma_32x32_pq4_1_iu8  = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_glu_wmma_32x32_pq4_1_iu8");
+    state->kernels.mul_mat_id_wsum_wmma_64x32_pq4_1_iu8  = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_wsum_wmma_64x32_pq4_1_iu8");
+    state->kernels.mul_mat_id_wsum_wmma_128x64_pq4_1_iu8 = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_wsum_wmma_128x64_pq4_1_iu8");
+    state->kernels.mul_mat_id_glu_wmma_32x32_pq4_1_iu8   = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_glu_wmma_32x32_pq4_1_iu8");
+    state->kernels.mul_mat_id_glu_wmma_64x64_pq4_1_iu8   = state->is_gfx12 ? -1 : find_opt_k("mul_mat_id_glu_wmma_64x64_pq4_1_iu8");
+    state->kernels.moe_plan_t64                          = find_opt_k("moe_plan_t64");
     state->kernels.rms_norm_fused_2048_q8_pq128_f32 = find_opt_k("rms_norm_fused_2048_q8_pq128_f32");
     state->kernels.rms_norm_fused_2304_q8_pq128_f32 = find_opt_k("rms_norm_fused_2304_q8_pq128_f32");
     state->kernels.glu_2d_q8_pq128_f32            = find_opt_k("glu_2d_q8_pq128_f32");
@@ -4264,7 +4276,8 @@ static bool ensure_moe_plan_locked(kiln_device_state * state,
                                    state->moe_spec_ids_budget < n_expert)
                                   ? state->moe_spec_ids_budget : n_expert;
     const uint32_t max_tasks    = std::min<uint32_t>(eff_n_expert + 1u, n_pairs) + (n_pairs / batch_sz);
-    const uint32_t task_bytes = (batch_sz == 32u) ? 136u : ((batch_sz == 16u) ? 72u : 40u);
+    const uint32_t task_bytes = (batch_sz == 64u) ? 264u :
+                                ((batch_sz == 32u) ? 136u : ((batch_sz == 16u) ? 72u : 40u));
     const size_t   req_bytes  = std::max<size_t>(4096u, static_cast<size_t>(max_tasks) * task_bytes);
     const uint32_t n_exp_key  = n_expert | (skip_invalid ? 0x80000000u : 0u);
 
@@ -4310,9 +4323,10 @@ static bool ensure_moe_plan_locked(kiln_device_state * state,
     pka.ids_nb0   = ids_nb0;
     pka.ids_nb1   = ids_nb1;
     kiln_gpu_buffer * pbufs[2] = { ids_bo, sl.bo };
-    const int pkidx = (batch_sz == 32u) ? state->kernels.moe_plan_t32 :
-                      ((batch_sz == 16u) ? state->kernels.moe_plan_t16 : state->kernels.moe_plan_t8);
-    const uint32_t plan_wg = (batch_sz == 32u) ? 256u : 64u;
+    const int pkidx = (batch_sz == 64u) ? state->kernels.moe_plan_t64 :
+                      ((batch_sz == 32u) ? state->kernels.moe_plan_t32 :
+                      ((batch_sz == 16u) ? state->kernels.moe_plan_t16 : state->kernels.moe_plan_t8));
+    const uint32_t plan_wg = (batch_sz >= 32u) ? 256u : 64u;
     int prc = launch_async_locked(state, pkidx,
                                   plan_wg, 1u, 1u, &pka, pbufs, 2u, 2);
     if (prc != 0) return false;
@@ -5093,8 +5107,14 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                     const int v = std::atoi(e);
                     return v > 0 ? static_cast<uint32_t>(v) : 33u;
                 }();
+                static const uint32_t pq_128x64_min_n = []() -> uint32_t {
+                    const char * e = std::getenv("GGML_KILN_PQ4_128X64_MIN_N");
+                    if (!e || !*e) return 256u;
+                    const int v = std::atoi(e);
+                    return v > 0 ? static_cast<uint32_t>(v) : 256u;
+                }();
                 if (!state->is_gfx12 && !disable_wmma && !disable_pq_dp4a &&
-                    M >= pq_128x64_min && N > 512u &&
+                    M >= pq_128x64_min && (N > 512u || (M >= 128u && N >= pq_128x64_min_n)) &&
                     state->kernels.quantize_f32_to_q8_pq128 >= 0 &&
                     state->kernels.mul_mat_wmma_128x64_pq4_1_iu8 >= 0) {
                     uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
@@ -12310,11 +12330,15 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                 const uint32_t pq_M = static_cast<uint32_t>(node->src[1]->ne[1]);
                 const bool pq_qkv4_has_iu8 = (!state->is_gfx12 && !disable_wmma_qkv4 &&
                                               state->kernels.mul_mat_qkv4_wmma_64x32_pq4_1_iu8 >= 0);
+                const bool pq_qkv4_has_iu8_128 = (!state->is_gfx12 && !disable_wmma_qkv4 &&
+                                                  state->kernels.mul_mat_qkv4_wmma_128x64_pq4_1_iu8 >= 0);
                 const uint32_t pq_qkv4_m8_limit = pq_qkv4_has_iu8 ? pq_qkv4_iu8_min : 17u;
                 const bool pq_k_ok = !disable_dp4a_qkv4 &&
                     ((pq_M == 1u && state->kernels.mul_mat_qkv4_pq4_1_q8_r2 >= 0) ||
                      (pq_M >= 2u && pq_M < pq_qkv4_m8_limit && !disable_pq_m8_qkv4 && state->kernels.mul_mat_qkv4_pq4_1_q8_m8 >= 0) ||
-                     (pq_M >= pq_qkv4_iu8_min && pq_M < pq_qkv4_128x64_min && pq_qkv4_has_iu8));
+                     (pq_M >= pq_qkv4_iu8_min &&
+                      ((pq_M < pq_qkv4_128x64_min && pq_qkv4_has_iu8) ||
+                       (pq_M >= pq_qkv4_128x64_min && pq_qkv4_has_iu8_128))));
                 if (pq_k_ok) {
                     const ggml_tensor * x = node->src[1];
                     const ggml_tensor * w0 = node->src[0];
@@ -12448,10 +12472,16 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                         rc = launch_async_locked(state, state->kernels.mul_mat_qkv4_pq4_1_q8_m8,
                                                                  32u, g_tot, div_ceil_u32(pq_M, 8u), &ka, bufs, nb, pq_bar);
                                     } else {
-                                        const uint32_t g_tot = div_ceil_u32(ka.nq, 64u) + div_ceil_u32(ka.nk, 64u) +
-                                                               (ka.nvc ? div_ceil_u32(ka.nvc, 64u) : 0u) +
-                                                               (ka.nvd ? div_ceil_u32(ka.nvd, 64u) : 0u);
-                                        const uint32_t gy_m = div_ceil_u32(pq_M, 32u);
+                                        const uint32_t max_qkv_n = std::max(std::max(ka.nq, ka.nk), std::max(ka.nvc, ka.nvd));
+                                        const bool use_qkv_128x64 = (pq_M >= pq_qkv4_128x64_min &&
+                                                                     max_qkv_n >= 128u &&
+                                                                     state->kernels.mul_mat_qkv4_wmma_128x64_pq4_1_iu8 >= 0);
+                                        const uint32_t n_tile = use_qkv_128x64 ? 128u : 64u;
+                                        const uint32_t m_tile = use_qkv_128x64 ? 64u  : 32u;
+                                        const uint32_t g_tot = div_ceil_u32(ka.nq, n_tile) + div_ceil_u32(ka.nk, n_tile) +
+                                                               (ka.nvc ? div_ceil_u32(ka.nvc, n_tile) : 0u) +
+                                                               (ka.nvd ? div_ceil_u32(ka.nvd, n_tile) : 0u);
+                                        const uint32_t gy_m = div_ceil_u32(pq_M, m_tile);
                                         static const bool enable_qkv_sk = (std::getenv("GGML_KILN_PQ4_QKV_SK") != nullptr);
                                         uint32_t gz_sk = 1u;
                                         int qkv_bar = pq_bar;
@@ -12486,8 +12516,10 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                             }
                                         }
                                         if (rc == 0) {
-                                            rc = launch_async_locked(state, state->kernels.mul_mat_qkv4_wmma_64x32_pq4_1_iu8,
-                                                                     128u, g_tot, gy_m, &ka, bufs, nb, qkv_bar, gz_sk);
+                                            rc = launch_async_locked(state,
+                                                                     use_qkv_128x64 ? state->kernels.mul_mat_qkv4_wmma_128x64_pq4_1_iu8
+                                                                                    : state->kernels.mul_mat_qkv4_wmma_64x32_pq4_1_iu8,
+                                                                     use_qkv_128x64 ? 256u : 128u, g_tot, gy_m, &ka, bufs, nb, qkv_bar, gz_sk);
                                         }
                                     }
                                 }
@@ -13119,7 +13151,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                                        (s1->view_src && s1->view_src->view_src == out_n);
                                     if (match && s1->data == out_n->data && s1->ne[2] == 1 && s1->ne[3] == 1 &&
                                         s1->ne[0] == static_cast<int64_t>(128u * rM) &&
-                                        s1->ne[1] == static_cast<int64_t>(rNe2) && rNe2 <= 512u) {
+                                        s1->ne[1] == static_cast<int64_t>(rNe2) && rNe2 <= 4096u) {
                                         pq_K       = 128u * rM;
                                         pq_M       = rNe2;
                                         pq_src_nb1 = static_cast<uint32_t>(s1->nb[1]);
@@ -13389,7 +13421,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                         const int rms_q8_pq_k = (rK == 2304u) ? state->kernels.rms_norm_fused_2304_q8_pq128_f32
                                                               : (rK == 2048u ? state->kernels.rms_norm_fused_2048_q8_pq128_f32 : -1);
                         const bool use_q8_pq = (!disable_dp4a_rms2 &&
-                                                rms_q8_pq_k >= 0 && rPqLayoutOk && rTotalRows >= 1u && rTotalRows <= 512u &&
+                                                rms_q8_pq_k >= 0 && rPqLayoutOk && rTotalRows >= 1u && rTotalRows <= 16384u &&
                                                 feeds_pq4_mm(mul_n, i + 2) &&
                                                 alloc_q8_pq_slot_locked(state, rK, rTotalRows, pq_slot, pq_va, pq_bo, pq_stride, pq_was_if));
                         int rc = 0;
@@ -14047,7 +14079,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                     (node->nb[2] == gNe1 * node->nb[1] &&
                                      g0->nb[2]   == gNe1 * g0->nb[1] &&
                                      (!g1 || g1->nb[2] == gNe1 * g1->nb[1]));
-                if (gTight && gRows >= 1u && gRows <= 512u && feeds_pq4_mm(node, i + 1)) {
+                if (gTight && gRows >= 1u && gRows <= 4096u && feeds_pq4_mm(node, i + 1)) {
                     uint64_t va0 = 0, va1 = 0, vad = 0;
                     kiln_gpu_buffer * bo0 = nullptr, * bo1 = nullptr, * bod = nullptr;
                     if (resolve_tensor_va(g0, va0, bo0) && (!g1 || resolve_tensor_va(g1, va1, bo1)) &&
@@ -14136,7 +14168,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                 const uint32_t hK = static_cast<uint32_t>(node->ne[0]);
                 const uint32_t hT = static_cast<uint32_t>(node->ne[1]);
                 const uint32_t hGated = (hw->ne[0] == hx->ne[0] && hw->ne[1] == hx->ne[1]) ? 1u : 0u;
-                if ((!hGated || hw->nb[0] == sizeof(float)) && hT >= 1u && hT <= 32u &&
+                if ((!hGated || hw->nb[0] == sizeof(float)) && hT >= 1u && hT <= 4096u &&
                     feeds_pq4_mm(node, i + 1)) {
                     uint64_t vax = 0, vaw = 0, vad = 0;
                     kiln_gpu_buffer * box = nullptr, * bow = nullptr, * bod = nullptr;
@@ -14940,13 +14972,33 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                     const struct ggml_tensor * x   = m_gate->src[1];
                     const struct ggml_tensor * ids = m_gate->src[2];
                     const uint32_t glu_ntok = static_cast<uint32_t>(glu->ne[2]);
+                    static const uint32_t pq4_iu8_moe_min = []() -> uint32_t {
+                        const char * e = std::getenv("GGML_KILN_PQ4_IU8_MOE_MIN");
+                        if (e && *e) {
+                            const int v = std::atoi(e);
+                            if (v >= 1) return static_cast<uint32_t>(v);
+                        }
+                        return 17u;
+                    }();
+                    static const uint32_t pq4_moe_64_min = []() -> uint32_t {
+                        const char * e = std::getenv("GGML_KILN_PQ4_MOE_64_MIN");
+                        if (e && *e) {
+                            const int v = std::atoi(e);
+                            if (v >= 1) return static_cast<uint32_t>(v);
+                        }
+                        return 65u;
+                    }();
                     const bool x_tight = (glu_ntok == 1u || static_cast<uint32_t>(x->nb[2]) == static_cast<uint32_t>(x->ne[1]) * static_cast<uint32_t>(x->nb[1]));
-                    const bool use_iu8 = (std::getenv("GGML_KILN_DISABLE_DP4A") == nullptr &&
+                    const bool use_iu8 = (glu_ntok >= pq4_iu8_moe_min &&
+                                          std::getenv("GGML_KILN_DISABLE_DP4A") == nullptr &&
                                           std::getenv("GGML_KILN_DISABLE_PQ4_MOE_IU8") == nullptr &&
                                           state->kernels.quantize_f32_to_q8_pq128 >= 0 &&
                                           state->kernels.mul_mat_id_glu_wmma_32x32_pq4_1_iu8 >= 0 &&
                                           x_tight);
-                    const bool use_f16 = (!use_iu8 &&
+                    const bool use_iu8_64 = (use_iu8 && glu_ntok >= pq4_moe_64_min &&
+                                             state->kernels.moe_plan_t64 >= 0 &&
+                                             state->kernels.mul_mat_id_glu_wmma_64x64_pq4_1_iu8 >= 0);
+                    const bool use_f16 = (!use_iu8 && glu_ntok >= 17u &&
                                           std::getenv("GGML_KILN_DISABLE_PQ4_MOE_WMMA") == nullptr &&
                                           state->kernels.fwht128_f32_to_f16 >= 0 &&
                                           state->kernels.mul_mat_id_glu_wmma_pq4_1_t32 >= 0);
@@ -14956,7 +15008,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                         x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
                         ids->type == GGML_TYPE_I32 && glu->type == GGML_TYPE_F32 &&
                         ggml_are_same_shape(wg, wu) && ggml_are_same_shape(m0, m1) && ggml_are_same_shape(m0, glu) &&
-                        glu_ntok >= 17u && glu->ne[3] == 1 && wg->ne[2] <= 1024 && (wg->ne[0] % 128) == 0 &&
+                        glu->ne[3] == 1 && wg->ne[2] <= 1024 && (wg->ne[0] % 128) == 0 &&
                         !tensors_overlap(glu, x) && !tensors_overlap(glu, wg) &&
                         !tensors_overlap(glu, wu) && !tensors_overlap(glu, ids) &&
                         fits_u32_size(wg->nb[1]) && fits_u32_size(wg->nb[2]) &&
@@ -15012,7 +15064,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                                        static_cast<uint32_t>(ids->nb[1]),
                                                        static_cast<uint32_t>(glu->ne[1]), glu_ntok,
                                                        static_cast<uint32_t>(wg->ne[2]),
-                                                       tva, tbo, max_tasks, 32u)) {
+                                                       tva, tbo, max_tasks, use_iu8_64 ? 64u : 32u)) {
                                 ggml_kiln::ka_mul_mat_id_glu_t ka = {};
                                 ka.gate_va  = vag;
                                 ka.up_va    = vau;
@@ -15034,10 +15086,12 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                 ka.dst_nb1  = static_cast<uint32_t>(glu->nb[1]);
                                 ka.dst_nb2  = static_cast<uint32_t>(glu->nb[2]);
                                 kiln_gpu_buffer * bufs[5] = { bog, bou, fbo, tbo, bod };
-                                const int kidx = use_iu8 ? state->kernels.mul_mat_id_glu_wmma_32x32_pq4_1_iu8
-                                                         : state->kernels.mul_mat_id_glu_wmma_pq4_1_t32;
-                                int rc = launch_async_locked(state, kidx, 128u,
-                                                             div_ceil_u32(ka.N, 32u), 1u,
+                                const int kidx = use_iu8_64 ? state->kernels.mul_mat_id_glu_wmma_64x64_pq4_1_iu8 :
+                                                 use_iu8    ? state->kernels.mul_mat_id_glu_wmma_32x32_pq4_1_iu8 :
+                                                              state->kernels.mul_mat_id_glu_wmma_pq4_1_t32;
+                                int rc = launch_async_locked(state, kidx,
+                                                             use_iu8_64 ? 256u : 128u,
+                                                             use_iu8_64 ? div_ceil_u32(ka.N, 64u) : div_ceil_u32(ka.N, 32u), 1u,
                                                              &ka, bufs, 5u, 2, max_tasks);
                                 if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
                                 if (profile_ops) {
@@ -15659,7 +15713,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                                    (s1->view_src && s1->view_src->view_src == mul_n);
                                 if (match && s1->data == mul_n->data && s1->ne[2] == 1 && s1->ne[3] == 1 &&
                                     s1->ne[0] == static_cast<int64_t>(mK0 * mH) &&
-                                    s1->ne[1] == static_cast<int64_t>(mT) && mT <= 512u) {
+                                    s1->ne[1] == static_cast<int64_t>(mT) && mT <= 4096u) {
                                     pq_K       = mK0 * mH;
                                     pq_M       = mT;
                                     pq_src_nb1 = static_cast<uint32_t>(s1->nb[1]);
@@ -15791,7 +15845,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                         uint32_t pq_stride = 0;
                         bool pq_was_if = false;
                         const bool use_ss_pq = (sus_op == 0 && state->kernels.scale_silu_q8_pq128_f32 >= 0 &&
-                                                (sK % 128u) == 0u && sK >= 128u && sRows >= 1u && sRows <= 512u &&
+                                                (sK % 128u) == 0u && sK >= 128u && sRows >= 1u && sRows <= 4096u &&
                                                 sus_dst->ne[2] == 1 && sus_dst->ne[3] == 1 &&
                                                 sus_src->ne[0] == sus_dst->ne[0] &&
                                                 (vas & 15u) == 0u && (vad & 15u) == 0u &&
@@ -17612,7 +17666,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
             // Pattern 14B: GFX11 MUL_MAT_ID(down_exps, PQ4_1) + DSV4_MOE_WSUM via INT8/FP16 WMMA (M >= 17)
             if (!state->is_gfx12 &&
                 node->op == GGML_OP_MUL_MAT_ID && i + 1 < cgraph->n_nodes &&
-                node->ne[2] >= 17 &&
+                node->ne[2] >= 1 &&
                 cgraph->nodes[i + 1]->op == GGML_OP_DSV4_MOE_WSUM &&
                 std::getenv("GGML_KILN_DISABLE_WMMA") == nullptr &&
                 state->kernels.moe_plan_t32 >= 0 &&
@@ -17625,13 +17679,33 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                 const struct ggml_tensor * ids  = mm->src[2];
                 const struct ggml_tensor * w    = ws->src[1];
                 const uint32_t n_tok = static_cast<uint32_t>(mm->ne[2]);
+                static const uint32_t pq4_iu8_wsum_min = []() -> uint32_t {
+                    const char * e = std::getenv("GGML_KILN_PQ4_IU8_MOE_MIN");
+                    if (e && *e) {
+                        const int v = std::atoi(e);
+                        if (v >= 1) return static_cast<uint32_t>(v);
+                    }
+                    return 17u;
+                }();
+                static const uint32_t pq4_wsum_64_min = []() -> uint32_t {
+                    const char * e = std::getenv("GGML_KILN_PQ4_MOE_64_MIN");
+                    if (e && *e) {
+                        const int v = std::atoi(e);
+                        if (v >= 1) return static_cast<uint32_t>(v);
+                    }
+                    return 65u;
+                }();
                 const bool x_tight = (n_tok == 1u || src1->nb[2] == src1->ne[1] * src1->nb[1]);
-                const bool use_iu8 = (std::getenv("GGML_KILN_DISABLE_DP4A") == nullptr &&
+                const bool use_iu8 = (n_tok >= pq4_iu8_wsum_min &&
+                                      std::getenv("GGML_KILN_DISABLE_DP4A") == nullptr &&
                                       std::getenv("GGML_KILN_DISABLE_PQ4_MOE_IU8") == nullptr &&
                                       state->kernels.quantize_f32_to_q8_pq128 >= 0 &&
                                       state->kernels.mul_mat_id_wsum_wmma_64x32_pq4_1_iu8 >= 0 &&
                                       x_tight);
-                const bool use_f16 = (!use_iu8 &&
+                const bool use_iu8_128 = (use_iu8 && n_tok >= pq4_wsum_64_min &&
+                                          state->kernels.moe_plan_t64 >= 0 &&
+                                          state->kernels.mul_mat_id_wsum_wmma_128x64_pq4_1_iu8 >= 0);
+                const bool use_f16 = (!use_iu8 && n_tok >= 17u &&
                                       std::getenv("GGML_KILN_DISABLE_PQ4_MOE_WMMA") == nullptr &&
                                       state->kernels.fwht128_f32_to_f16 >= 0 &&
                                       state->kernels.mul_mat_id_wsum_wmma_pq4_1_t32 >= 0);
@@ -17696,7 +17770,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                                    static_cast<uint32_t>(ids->nb[0]),
                                                    static_cast<uint32_t>(ids->nb[1]),
                                                    n_used, n_tok, static_cast<uint32_t>(src0->ne[2]),
-                                                   tva, tbo, max_tasks, 32u)) {
+                                                   tva, tbo, max_tasks, use_iu8_128 ? 64u : 32u)) {
                             ggml_kiln::ka_fill_t zka = {};
                             zka.dst_va = vad;
                             zka.n      = N * n_tok;
@@ -17737,10 +17811,12 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                 wka.dst_nb1  = n_used * static_cast<uint32_t>(sizeof(float));
                                 wka.dst_nb2  = static_cast<uint32_t>(ws->nb[1]);
                                 kiln_gpu_buffer * wbufs[5] = { bo0, fbo, tbo, bow, bod };
-                                const int wmma_wkidx = use_iu8 ? state->kernels.mul_mat_id_wsum_wmma_64x32_pq4_1_iu8
-                                                               : state->kernels.mul_mat_id_wsum_wmma_pq4_1_t32;
+                                const int wmma_wkidx = use_iu8_128 ? state->kernels.mul_mat_id_wsum_wmma_128x64_pq4_1_iu8 :
+                                                       use_iu8     ? state->kernels.mul_mat_id_wsum_wmma_64x32_pq4_1_iu8 :
+                                                                     state->kernels.mul_mat_id_wsum_wmma_pq4_1_t32;
                                 rc = launch_async_locked(state, wmma_wkidx,
-                                                         128u, div_ceil_u32(N, 64u), 1u,
+                                                         use_iu8_128 ? 256u : 128u,
+                                                         use_iu8_128 ? div_ceil_u32(N, 128u) : div_ceil_u32(N, 64u), 1u,
                                                          &wka, wbufs, 5u, 2, max_tasks);
                             }
                             if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
