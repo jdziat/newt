@@ -463,7 +463,7 @@ bool llama_batch_allocr::init(
             const llama_pos p0 = mem ? mem->seq_pos_max(s) : -1;
 
             if (!seq_first_embd[s]) {
-                if (p0 >= 0 && p0 >= seq_pos_min(s) && !llama_dflash_get_allow_pos_overlap()) {
+                if (p0 >= 0 && p0 >= seq_pos_min(s) && !batch_inp.allow_pos_overlap) {
                     LLAMA_LOG_ERROR(
                             "%s: the tokens of sequence %d in the input batch have inconsistent sequence positions:\n"
                             " - the last position stored in the memory module of the context (i.e. the KV cache) for sequence %d is X = %d\n"
@@ -498,7 +498,7 @@ bool llama_batch_allocr::init(
             if (p0 >= 0) {
                 bool ok = true;
 
-                if (seq_pos_min(s) != p0 + 1 && !llama_dflash_get_allow_pos_overlap()) {
+                if (seq_pos_min(s) != p0 + 1 && !batch_inp.allow_pos_overlap) {
                     ok = false;
                 }
 
@@ -1388,6 +1388,7 @@ void llama_batch_ext::clear() {
     state .clear();
     span_types.clear();
     n_embd = 0;
+    allow_pos_overlap = false;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1677,6 +1678,12 @@ bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, l
 
 bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_t scope) {
     return batch->set_attn_scope(idx, scope);
+}
+
+void llama_batch_ext_set_allow_pos_overlap(llama_batch_ext * batch, bool allow) {
+    if (batch != nullptr) {
+        batch->allow_pos_overlap = allow;
+    }
 }
 
 // llama_batch_compat

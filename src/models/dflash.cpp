@@ -7,7 +7,6 @@
 #include <cmath>
 
 static thread_local float g_dflash_dflow_scale = 1.0f;
-static thread_local bool  g_dflash_allow_pos_overlap = false;
 
 void llama_dflash_set_dflow_scale(float scale) {
     g_dflash_dflow_scale = (std::isfinite(scale) && scale >= 0.0f) ? scale : 1.0f;
@@ -17,24 +16,20 @@ float llama_dflash_get_dflow_scale() {
     return g_dflash_dflow_scale;
 }
 
-void llama_dflash_set_allow_pos_overlap(bool allow) {
-    g_dflash_allow_pos_overlap = allow;
-}
-
-bool llama_dflash_get_allow_pos_overlap() {
-    return g_dflash_allow_pos_overlap;
-}
-
 namespace {
+float resolve_dflow_scale(const llama_ubatch & ubatch) {
+    if (std::isfinite(ubatch.dflow_scale) && ubatch.dflow_scale >= 0.0f) {
+        return ubatch.dflow_scale;
+    }
+    return llama_dflash_get_dflow_scale();
+}
+
 class llm_graph_input_dflow_scale final : public llm_graph_input_i {
 public:
     explicit llm_graph_input_dflow_scale(float baked_scale) : baked_scale(baked_scale) {}
     void set_input(const llama_ubatch * /*ubatch*/) override {}
     bool can_reuse(const llm_graph_params & params) override {
-        const float cur = (params.ubatch.dflow_scale != 1.0f)
-            ? params.ubatch.dflow_scale
-            : llama_dflash_get_dflow_scale();
-        return cur == baked_scale;
+        return resolve_dflow_scale(params.ubatch) == baked_scale;
     }
 private:
     float baked_scale = 1.0f;
@@ -472,9 +467,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
     ggml_tensor * inp_g = build_inject_inp(*this, model);
     cb(inp_g, "inp_g_embeddings", -1);
 
-    const float dflow_scale = (ubatch.dflow_scale != 1.0f)
-        ? ubatch.dflow_scale
-        : llama_dflash_get_dflow_scale();
+    const float dflow_scale = resolve_dflow_scale(ubatch);
     res->add_input(std::make_unique<llm_graph_input_dflow_scale>(dflow_scale));
 
     for (int il = 0; il < n_layer; ++il) {
@@ -526,9 +519,7 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
     ggml_tensor * feats = build_inp_target_features(*this, *inp, n_embd_inp);
     res->add_input(std::move(inp));
 
-    const float dflow_scale = (ubatch.dflow_scale != 1.0f)
-        ? ubatch.dflow_scale
-        : llama_dflash_get_dflow_scale();
+    const float dflow_scale = resolve_dflow_scale(ubatch);
     res->add_input(std::make_unique<llm_graph_input_dflow_scale>(dflow_scale));
 
     // [n_target, n_embd, n_tokens]: the mix is a matmul over the target taps

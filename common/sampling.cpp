@@ -1667,6 +1667,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
 }
 
+bool common_sampler_has_grammar(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr && (gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr);
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
         struct common_sampler  * gsmpl,
         struct llama_context   * ctx,
@@ -1675,7 +1679,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
         common_fly_verifier    * fly,
         float                    eval_temp,
         bool                     grammar_first) {
-    if (fly == nullptr || !fly->cfg.enabled) {
+    if (fly == nullptr || !fly->cfg.enabled || common_sampler_has_grammar(gsmpl)) {
         return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
     }
 
@@ -1689,6 +1693,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
 
     common_fly_round_state rs;
     common_sampler_ptr smpl_confirm_ckpt;
+    bool updated_aimd = false;
 
     size_t i = 0;
     for (; i < draft.size(); ++i) {
@@ -1748,13 +1753,16 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
             result.push_back(rollback_tok);
             goto fly_done;
         }
+        updated_aimd = true;
     }
 
     if (i == draft.size()) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
         common_sampler_accept(gsmpl, id, true);
         result.push_back(id);
-        fly->update_aimd();
+        if (!updated_aimd) {
+            fly->update_aimd();
+        }
     }
 
 fly_done:

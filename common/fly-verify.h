@@ -434,25 +434,32 @@ struct common_fly_verifier {
         dist.max_logit = max_v;
         dist.argmax    = top_id[max_i];
 
-        float sum = 0.0f;
-        for (int32_t i = 0; i < k; ++i) {
-            const float e = std::exp((top_val[i] - max_v) / t);
-            dist.ids[i]   = top_id[i];
-            dist.probs[i] = e;
-            sum += e;
-        }
-        dist.sum_exp = (sum > 0.0f) ? sum : 1.0f;
-        const float inv = 1.0f / dist.sum_exp;
-
-        float ent = 0.0f;
-        for (int32_t i = 0; i < k; ++i) {
-            const float p = dist.probs[i] * inv;
-            dist.probs[i] = p;
-            if (p > 1e-12f) {
-                ent -= p * std::log(p);
+        // Full-vocabulary partition function and entropy (avoids top-64 truncation inflation in prob_of)
+        double sum_all = 0.0;
+        double sum_xe  = 0.0;
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            const float v = logits[i];
+            if (!std::isfinite(v)) {
+                continue;
+            }
+            const float d = (v - max_v) / t;
+            if (d > -18.0f) {
+                const double e = std::exp((double) d);
+                sum_all += e;
+                sum_xe  += (double) d * e;
             }
         }
-        dist.entropy = ent;
+        dist.sum_exp = (sum_all > 0.0) ? (float) sum_all : 1.0f;
+        const float inv = 1.0f / dist.sum_exp;
+
+        for (int32_t i = 0; i < k; ++i) {
+            dist.ids[i]   = top_id[i];
+            dist.probs[i] = std::exp((top_val[i] - max_v) / t) * inv;
+        }
+        const double ent = (sum_all > 0.0)
+            ? std::max(0.0, std::log(sum_all) - sum_xe / sum_all)
+            : 0.0;
+        dist.entropy = (float) ent;
         dist.p_max   = dist.probs[max_i];
         return dist;
     }

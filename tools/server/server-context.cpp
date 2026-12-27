@@ -6974,7 +6974,7 @@ private:
                     }
                 }
 
-                common_fly_verifier * fly = (params_base.speculative.fly.enabled && slot.spec_fly)
+                common_fly_verifier * fly = (params_base.speculative.fly.enabled && slot.spec_fly && !common_sampler_has_grammar(slot.smpl.get()))
                     ? slot.spec_fly.get()
                     : nullptr;
 

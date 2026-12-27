@@ -182,6 +182,16 @@ static void test_top64_entropy_and_gates() {
     rs.defer_kl     = 1.95f;
     CHECK(!v.can_accept_relaxed(d_flat, flat.data(), (int32_t) flat.size(), 3, 4, rs),
             "FLy must respect kl_budget");
+
+    // 3. Full-vocab partition function prevents probability inflation for rank > 64 tokens
+    {
+        std::vector<float> uniform(128, 1.0f);
+        const auto d_uni = common_fly_verifier::compute_top64_dist(uniform.data(), (int32_t) uniform.size(), 1.0f);
+        const float p_rank70 = d_uni.prob_of(70, uniform.data(), (int32_t) uniform.size());
+        CHECK(std::fabs(p_rank70 - (1.0f / 128.0f)) < 1e-4f, "prob_of for rank > 64 must use full-vocab partition function");
+        CHECK(std::fabs(d_uni.p_max - (1.0f / 128.0f)) < 1e-4f, "p_max must use full-vocab partition function");
+        CHECK(std::fabs(d_uni.entropy - std::log(128.0f)) < 1e-3f, "entropy must reflect full vocabulary");
+    }
 }
 
 static void test_deferred_confirmation_and_ddtree_scan() {

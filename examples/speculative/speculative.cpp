@@ -299,7 +299,7 @@ int main(int argc, char ** argv) {
                 std::vector<llama_token> ids;
                 int32_t cur = 0;
 
-                if (params.speculative.fly.enabled) {
+                if (params.speculative.fly.enabled && !common_sampler_has_grammar(smpl.get())) {
                     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
                     common_fly_round_state rs;
                     common_sampler_ptr smpl_confirm_ckpt;

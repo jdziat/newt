@@ -1667,12 +1667,9 @@ public:
                 break;
             }
 
-            struct pos_overlap_guard {
-                bool active;
-                explicit pos_overlap_guard(bool on) : active(on) { if (active) llama_dflash_set_allow_pos_overlap(true); }
-                ~pos_overlap_guard() { if (active) llama_dflash_set_allow_pos_overlap(false); }
-            } overlap_guard(params.dflow_enabled);
-            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            llama_batch_ext * b = batch.get();
+            llama_batch_ext_set_allow_pos_overlap(b, params.dflow_enabled);
+            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, b);
             if (ret != 0) {
                 LOG_WRN("%s: llama_process returned %d (blk=%d)\n", __func__, ret, blk);
                 break;
@@ -2842,16 +2839,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         // Decode Block 0 noise block in a single batch
         const int64_t t_dft0 = ggml_time_us();
-        struct dflash2_pos_overlap_guard {
-            bool active;
-            explicit dflash2_pos_overlap_guard(bool on) : active(on) { if (active) llama_dflash_set_allow_pos_overlap(true); }
-            ~dflash2_pos_overlap_guard() { if (active) llama_dflash_set_allow_pos_overlap(false); }
-        };
-        int ret = 0;
-        {
-            dflash2_pos_overlap_guard overlap_guard(params.dflow_enabled);
-            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        }
+        llama_batch_ext * b0 = batch.get();
+        llama_batch_ext_set_allow_pos_overlap(b0, params.dflow_enabled);
+        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, b0);
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2911,8 +2901,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             batch.add(pass2_toks[(size_t) i], n + i, seq_id, false);
                         }
                         {
-                            dflash2_pos_overlap_guard overlap_guard(params.dflow_enabled);
-                            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                            llama_batch_ext * b_rm = batch.get();
+                            llama_batch_ext_set_allow_pos_overlap(b_rm, params.dflow_enabled);
+                            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, b_rm);
                         }
                         if (ret != 0) {
                             LOG_WRN("%s: remask pass 2 llama_process returned %d (falling back to pass 1)\n", __func__, ret);
@@ -3056,11 +3047,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     break;
                 }
 
-                int rc_b = 0;
-                {
-                    dflash2_pos_overlap_guard overlap_guard(params.dflow_enabled);
-                    rc_b = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                }
+                llama_batch_ext * bb = batch.get();
+                llama_batch_ext_set_allow_pos_overlap(bb, params.dflow_enabled);
+                const int rc_b = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, bb);
                 if (rc_b != 0) {
                     LOG_WRN("%s: chained llama_process blk=%d returned %d\n", __func__, blk_i, rc_b);
                     break;

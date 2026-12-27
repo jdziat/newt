@@ -93,6 +93,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
 struct common_fly_verifier;
 
+// returns true if the sampler has an active grammar or reasoning-budget constraint
+bool common_sampler_has_grammar(const struct common_sampler * gsmpl);
+
 // FLy (ICLR 2026, arXiv:2511.22972) entropy-gated linear speculative verification with
 // deferred confirmation rollback and arXiv:2610.23818 length-inflation guard.
 std::vector<llama_token> common_sampler_sample_and_accept_n_fly(

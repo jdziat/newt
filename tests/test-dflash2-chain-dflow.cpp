@@ -221,9 +221,9 @@ static void test_dflow_row_selection_and_scale() {
         CHECK(acc_set.find(r) == acc_set.end(), "Accepted path row must never be relayed as rejected");
     }
 
-    // DFlow scale API & llama_ubatch default
+    // DFlow scale API & llama_ubatch unset sentinel (< 0.0f)
     llama_ubatch ub{};
-    CHECK(std::fabs(ub.dflow_scale - 1.0f) < 1e-6f, "llama_ubatch::dflow_scale default must be 1.0f");
+    CHECK(ub.dflow_scale < 0.0f, "llama_ubatch::dflow_scale default must be unset sentinel (< 0.0f)");
     CHECK(std::fabs(llama_dflash_get_dflow_scale() - 1.0f) < 1e-6f, "default thread-local dflow_scale must be 1.0f");
 
     llama_dflash_set_dflow_scale(0.35f);
@@ -234,6 +234,14 @@ static void test_dflow_row_selection_and_scale() {
 
     llama_dflash_set_dflow_scale(std::numeric_limits<float>::quiet_NaN());
     CHECK(std::fabs(llama_dflash_get_dflow_scale() - 1.0f) < 1e-6f, "NaN dflow_scale resets safely to 1.0f");
+
+    // Per-batch allow_pos_overlap flag defaults false and resets on clear()
+    llama_batch_ext bext(8, 0, 0, 1, nullptr, 1024, 1);
+    CHECK(!bext.allow_pos_overlap, "llama_batch_ext::allow_pos_overlap default must be false");
+    llama_batch_ext_set_allow_pos_overlap(&bext, true);
+    CHECK(bext.allow_pos_overlap, "llama_batch_ext_set_allow_pos_overlap sets flag");
+    bext.clear();
+    CHECK(!bext.allow_pos_overlap, "llama_batch_ext::clear resets allow_pos_overlap to false");
 }
 
 static void test_cli_flags() {
