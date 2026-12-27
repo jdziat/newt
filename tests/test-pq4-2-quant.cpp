@@ -183,16 +183,40 @@ int main() {
         }
     }
 
-    // 5. Optional GPU backend (KILN) numerical parity vs CPU across GET_ROWS, MUL_MAT, MUL_MAT_ID, and fusions
+    // 5. Optional GPU backend numerical parity vs CPU across GET_ROWS, MUL_MAT, MUL_MAT_ID, and fusions
     ggml_backend_load_all();
-    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-    if (!gpu_dev) {
-        gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    ggml_backend_dev_t gpu_dev = nullptr;
+    {
+        struct ggml_init_params probe_p = { 1024 * 1024, nullptr, true };
+        struct ggml_context * probe_ctx = ggml_init(probe_p);
+        ggml_tensor * probe_w = ggml_new_tensor_2d(probe_ctx, GGML_TYPE_PQ4_2, 256, 32);
+        ggml_tensor * probe_x = ggml_new_tensor_2d(probe_ctx, GGML_TYPE_F32, 256, 1);
+        ggml_tensor * probe_mm = ggml_mul_mat(probe_ctx, probe_w, probe_x);
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const enum ggml_backend_dev_type dtype = ggml_backend_dev_type(dev);
+            if ((dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
+                ggml_backend_dev_supports_op(dev, probe_mm)) {
+                gpu_dev = dev;
+                break;
+            }
+        }
+        ggml_free(probe_ctx);
     }
     if (gpu_dev) {
-        ggml_backend_t gpu = ggml_backend_dev_init(gpu_dev, nullptr);
-        ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-        if (gpu && cpu) {
+        struct BackendGuard {
+            ggml_backend_t b;
+            ~BackendGuard() { if (b) ggml_backend_free(b); }
+        };
+        BackendGuard gpu_guard { ggml_backend_dev_init(gpu_dev, nullptr) };
+        BackendGuard cpu_guard { ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr) };
+        ggml_backend_t gpu = gpu_guard.b;
+        ggml_backend_t cpu = cpu_guard.b;
+        if (!gpu || !cpu) {
+            std::fprintf(stderr, "FAIL: failed to initialize GPU or CPU backend for parity test\n");
+            return 1;
+        }
+        {
             std::printf("[pq4_2] GPU parity on backend: %s\n", ggml_backend_name(gpu));
 
             auto check_vec = [](const char * label, const std::vector<float> & ref, const std::vector<float> & got,
@@ -223,7 +247,7 @@ int main() {
             };
 
             auto eval_case = [&](auto build_fn, const char * label, double min_cos, double max_rel_l2) -> bool {
-                auto run_one = [&](ggml_backend_t be, std::vector<float> & out_vec) {
+                auto run_one = [&](ggml_backend_t be, std::vector<float> & out_vec) -> bool {
                     struct ggml_init_params p = { 64 * 1024 * 1024, nullptr, true };
                     struct ggml_context * ctx = ggml_init(p);
                     std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> init_data;
@@ -231,18 +255,33 @@ int main() {
                     struct ggml_cgraph * gf = ggml_new_graph(ctx);
                     ggml_build_forward_expand(gf, res);
                     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+                    if (!buf) {
+                        std::fprintf(stderr, "FAIL [%s]: backend %s buffer allocation failed\n",
+                                     label, ggml_backend_name(be));
+                        ggml_free(ctx);
+                        return false;
+                    }
                     for (auto & kv : init_data) {
                         ggml_backend_tensor_set(kv.first, kv.second.data(), 0, kv.second.size());
                     }
-                    ggml_backend_graph_compute(be, gf);
+                    const enum ggml_status st = ggml_backend_graph_compute(be, gf);
+                    if (st != GGML_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "FAIL [%s]: backend %s graph compute failed (status=%d)\n",
+                                     label, ggml_backend_name(be), (int) st);
+                        ggml_backend_buffer_free(buf);
+                        ggml_free(ctx);
+                        return false;
+                    }
                     out_vec.resize(ggml_nelements(res));
                     ggml_backend_tensor_get(res, out_vec.data(), 0, out_vec.size() * sizeof(float));
                     ggml_backend_buffer_free(buf);
                     ggml_free(ctx);
+                    return true;
                 };
                 std::vector<float> ref, got;
-                run_one(cpu, ref);
-                run_one(gpu, got);
+                if (!run_one(cpu, ref) || !run_one(gpu, got)) {
+                    return false;
+                }
                 return check_vec(label, ref, got, min_cos, max_rel_l2);
             };
 
@@ -378,14 +417,12 @@ int main() {
                             init_data.push_back({ I, ids_bytes });
                             ggml_tensor * g = ggml_mul_mat_id(ctx, WG, X, I);
                             ggml_tensor * u = ggml_mul_mat_id(ctx, WU, X, I);
-                            return ggml_swiglu_split(ctx, g, u);
-                        }, lbl, 0.9985, 0.05)) {
+                        return ggml_swiglu_split(ctx, g, u);
+                    }, lbl, 0.9985, 0.05)) {
                         return 1;
                     }
                 }
             }
-            ggml_backend_free(gpu);
-            ggml_backend_free(cpu);
         }
     }
 

@@ -355,7 +355,7 @@ static_assert(sizeof(block_pq4_1) == sizeof(ggml_half) + QK_PQ4_1/2, "wrong pq4_
 // sizeof = 2 + 64 = 66 bytes per 128 elements = 4.125 bpw
 
 // PQ4_2: Pre-Scaled Octo-16 INT8-Quantized Gaussian Lloyd-Max in Rademacher-Hadamard (H_128 * D) domain.
-// Superblock: 2 x 128-element rotated halves = 256 weights, 144 bytes = 4.50 bpw (16B-aligned, Q4_K byte parity).
+// Superblock: 2 x 128-element rotated halves = 256 weights, 144 bytes = 4.50 bpw (16B-multiple stride, Q4_K byte parity).
 // Nibble layout per 8-byte micro-block s (0..7): low nibbles = elem[16*s + 0..7], high nibbles = elem[16*s + 8..15].
 // Nibble encoding: bits 2:0 = magnitude index (0..7) into PQ4_2_MAG_LUT[sc_idx], bit 3 = sign (1 => negative).
 #define QK_PQ4_2     256
@@ -381,7 +381,7 @@ static_assert(sizeof(block_pq4_1) == sizeof(ggml_half) + QK_PQ4_1/2, "wrong pq4_
 typedef struct {
     float    d[2];                  // Bytes   0..  7: FP32 super-scales for halves 0..127 and 128..255
     uint32_t sc[2];                 // Bytes   8.. 15: 8 x 4-bit micro-block scale indices per half
-    uint8_t  qs[QK_PQ4_2 / 2];      // Bytes  16..143: 16 x 8-byte contiguous micro-blocks (16B-aligned)
+    uint8_t  qs[QK_PQ4_2 / 2];      // Bytes  16..143: 16 x 8-byte contiguous micro-blocks (offset 16 inside each 144B block)
 } block_pq4_2;
 static_assert(sizeof(block_pq4_2) == 2*sizeof(float) + 2*sizeof(uint32_t) + QK_PQ4_2/2, "wrong pq4_2 block size");
 
