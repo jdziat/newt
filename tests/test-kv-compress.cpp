@@ -950,7 +950,9 @@ static int run_graph_on_backend(
         const std::vector<float> & h_v_ex,
         const std::vector<int32_t> & h_emap,
         const std::vector<ggml_fp16_t> & h_mask,
-        std::vector<float> & out_vec) {
+        std::vector<float> & out_vec,
+        const std::vector<int32_t> * h_kv_rows = nullptr,
+        const std::vector<float> * h_sinks = nullptr) {
     const int32_t exact_cap = 16;
     const size_t ctx_sz = ggml_tensor_overhead() * 64 + ggml_graph_overhead() * 2;
     ggml_init_params gp = { ctx_sz, nullptr, true };
@@ -960,13 +962,16 @@ static int run_graph_on_backend(
     CHECK(ctx != nullptr, "ggml_init");
 
     const int64_t gqa_dim = (int64_t) n_hkv * (int64_t) d;
+    const int32_t n_mask_kv = h_kv_rows ? (int32_t) h_kv_rows->size() : n_kv;
     ggml_tensor * k_src   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, gqa_dim, n_kv);
     ggml_tensor * v_src   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, gqa_dim, n_kv);
     ggml_tensor * rows_i  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_kv);
     ggml_tensor * k_cache = ggml_new_tensor_2d(ctx, tk, gqa_dim, n_kv);
     ggml_tensor * v_cache = ggml_new_tensor_2d(ctx, tv, gqa_dim, n_kv);
     ggml_tensor * q_t     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_q, n_hq, 1);
-    ggml_tensor * mask_t  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, duo_per_head ? n_hq : 1, 1);
+    ggml_tensor * mask_t  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_mask_kv, n_q, duo_per_head ? n_hq : 1, 1);
+    ggml_tensor * kvr_t   = h_kv_rows ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mask_kv, 1) : nullptr;
+    ggml_tensor * sinks_t = h_sinks ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_hq) : nullptr;
 
     ggml_tensor * k_ex_t = nullptr;
     ggml_tensor * v_ex_t = nullptr;
@@ -987,7 +992,12 @@ static int run_graph_on_backend(
     ggml_tensor * v_p   = ggml_permute(ctx, v_v4, 0, 2, 1, 3);
 
     const float scale = 1.0f / std::sqrt((float) d);
-    ggml_tensor * fa = ggml_flash_attn_ext(ctx, q_t, k_p, v_p, mask_t, scale, 0.0f, 0.0f);
+    ggml_tensor * fa = kvr_t
+        ? ggml_flash_attn_ext_rows(ctx, q_t, k_p, v_p, mask_t, kvr_t, scale, 0.0f, 0.0f)
+        : ggml_flash_attn_ext(ctx, q_t, k_p, v_p, mask_t, scale, 0.0f, 0.0f);
+    if (sinks_t) {
+        ggml_flash_attn_ext_set_sinks(fa, sinks_t);
+    }
     if (use_exact) {
         ggml_flash_attn_ext_set_kv_exact(fa, k_ex_t, v_ex_t, emap_t);
     }
@@ -1005,6 +1015,12 @@ static int run_graph_on_backend(
     ggml_backend_tensor_set(rows_i, idxs.data(),   0, idxs.size() * sizeof(int64_t));
     ggml_backend_tensor_set(q_t,    h_q.data(),    0, h_q.size() * sizeof(float));
     ggml_backend_tensor_set(mask_t, h_mask.data(), 0, h_mask.size() * sizeof(ggml_fp16_t));
+    if (kvr_t) {
+        ggml_backend_tensor_set(kvr_t, h_kv_rows->data(), 0, h_kv_rows->size() * sizeof(int32_t));
+    }
+    if (sinks_t) {
+        ggml_backend_tensor_set(sinks_t, h_sinks->data(), 0, h_sinks->size() * sizeof(float));
+    }
     if (use_exact) {
         std::vector<ggml_fp16_t> ke16(h_k_ex.size()), ve16(h_v_ex.size());
         for (size_t i = 0; i < h_k_ex.size(); ++i) ke16[i] = ggml_fp32_to_fp16(h_k_ex[i]);
@@ -1489,6 +1505,99 @@ static int test_ggml_graph_e2e_parity(bool run_bench) {
             }
             if (gpu_backends.empty()) {
                 std::printf("[PASS] CPU graph E2E (%s): finite\n", qc.name);
+            }
+        }
+    }
+
+    // 3b) Qwen4 Split-KV (N_KV=2048, n_splits=8) + attention sinks + exact bypass AND QSA sparse kv_rows parity
+    {
+        const int32_t d = 256, n_hq = 16, n_hkv = 2, n_kv = 2048, n_sel = 1024, exact_cap = 16;
+        struct q4_case { const char * name; ggml_type tk; ggml_type tv; };
+        const q4_case q4_cases[] = {
+            { "Qwen4 d256 OSCAR2/OSCAR2",   GGML_TYPE_OSCAR2,  GGML_TYPE_OSCAR2  },
+            { "Qwen4 d256 TQ2_QJL/TQ2_QJL", GGML_TYPE_TQ2_QJL, GGML_TYPE_TQ2_QJL },
+            { "Qwen4 d256 TQ3_QJL/TQ3_QJL", GGML_TYPE_TQ3_QJL, GGML_TYPE_TQ3_QJL },
+            { "Qwen4 d256 TQ3_QJL/OSCAR2",  GGML_TYPE_TQ3_QJL, GGML_TYPE_OSCAR2  },
+        };
+        std::vector<float> h_q((size_t) d * n_hq);
+        std::vector<float> h_k((size_t) d * n_hkv * n_kv);
+        std::vector<float> h_v((size_t) d * n_hkv * n_kv);
+        std::vector<float> h_k_ex((size_t) d * exact_cap * n_hkv);
+        std::vector<float> h_v_ex((size_t) d * exact_cap * n_hkv);
+        std::vector<float> h_sinks((size_t) n_hq);
+        for (float & x : h_q)     x = 0.5f * rng.next_gauss();
+        for (float & x : h_k)     x = 0.5f * rng.next_gauss();
+        for (float & x : h_v)     x = 0.5f * rng.next_gauss();
+        for (float & x : h_k_ex)  x = 0.7f * rng.next_gauss();
+        for (float & x : h_v_ex)  x = 0.7f * rng.next_gauss();
+        for (int32_t h = 0; h < n_hq; ++h) h_sinks[(size_t) h] = 1.5f + 0.25f * (float) (h % 5);
+
+        std::vector<int32_t> h_emap((size_t) n_kv, -1);
+        for (int32_t s = 0; s < 4; ++s) h_emap[(size_t) s] = s;
+        for (int32_t r = 0; r < 8; ++r) h_emap[(size_t) (n_kv - 8 + r)] = 4 + r;
+
+        std::vector<ggml_fp16_t> h_mask_full((size_t) n_kv, ggml_fp32_to_fp16(0.0f));
+        // QSA sparse row selection: 4 sinks + 8 recent + 992 strided middle cells + 20 padded (-1, -inf) cells
+        std::vector<int32_t> h_kvr((size_t) n_sel, -1);
+        std::vector<ggml_fp16_t> h_mask_sel((size_t) n_sel, ggml_fp32_to_fp16(-INFINITY));
+        int32_t p = 0;
+        for (int32_t s = 0; s < 4; ++s) {
+            h_kvr[(size_t) p] = s;
+            h_mask_sel[(size_t) p++] = ggml_fp32_to_fp16(0.0f);
+        }
+        for (int32_t m = 0; m < 992; ++m) {
+            h_kvr[(size_t) p] = 8 + m * 2;
+            h_mask_sel[(size_t) p++] = ggml_fp32_to_fp16(0.0f);
+        }
+        for (int32_t r = 0; r < 8; ++r) {
+            h_kvr[(size_t) p] = n_kv - 8 + r;
+            h_mask_sel[(size_t) p++] = ggml_fp32_to_fp16(0.0f);
+        }
+
+        for (const auto & qc : q4_cases) {
+            // Dense Split-KV (N_KV=2048, n_splits=8) + sinks + exact bypass
+            {
+                std::vector<float> out_cpu;
+                CHECK(run_graph_on_backend(cpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
+                                           true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask_full,
+                                           out_cpu, nullptr, &h_sinks) == 0,
+                      "CPU Split-KV sinks");
+                for (auto & [be_name, gpu_be] : gpu_backends) {
+                    std::vector<float> out_gpu;
+                    CHECK(run_graph_on_backend(gpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
+                                               true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask_full,
+                                               out_gpu, nullptr, &h_sinks) == 0,
+                          "GPU Split-KV sinks");
+                    float max_err = 0.0f;
+                    for (size_t i = 0; i < out_cpu.size(); ++i) {
+                        CHECK(std::isfinite(out_gpu[i]), "GPU Split-KV sinks output finite");
+                        max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
+                    }
+                    CHECK(max_err < 5e-3f, "GPU Split-KV sinks vs CPU parity");
+                    std::printf("[PASS] %s graph E2E (%s split8+sinks): max_err=%.2e\n", be_name, qc.name, max_err);
+                }
+            }
+            // QSA sparse kv_rows (n_sel=1024 out of 2048, n_splits=4) + exact bypass
+            {
+                std::vector<float> out_cpu;
+                CHECK(run_graph_on_backend(cpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
+                                           true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask_sel,
+                                           out_cpu, &h_kvr, nullptr) == 0,
+                      "CPU QSA kv_rows");
+                for (auto & [be_name, gpu_be] : gpu_backends) {
+                    std::vector<float> out_gpu;
+                    CHECK(run_graph_on_backend(gpu_be, qc.tk, qc.tv, d, n_hq, n_hkv, n_kv, 1,
+                                               true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask_sel,
+                                               out_gpu, &h_kvr, nullptr) == 0,
+                          "GPU QSA kv_rows");
+                    float max_err = 0.0f;
+                    for (size_t i = 0; i < out_cpu.size(); ++i) {
+                        CHECK(std::isfinite(out_gpu[i]), "GPU QSA kv_rows output finite");
+                        max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
+                    }
+                    CHECK(max_err < 5e-3f, "GPU QSA kv_rows vs CPU parity");
+                    std::printf("[PASS] %s graph E2E (%s QSA kv_rows+split): max_err=%.2e\n", be_name, qc.name, max_err);
+                }
             }
         }
     }

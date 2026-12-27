@@ -146,9 +146,29 @@ struct alignas(8) ka_fattn_ggml_tq_qjl_d128_t {
     uint32_t v_ex_nb2;     // 216
     uint32_t v_ex_nb3;     // 220
     uint32_t emap_ne1;     // 224
-    uint32_t pad0;         // 228
+    uint32_t n_splits;     // 228: low16=n_splits (<=1 single-pass, pow2>1 Split-KV), high16=log2(n_splits)
+    uint64_t kv_rows_va;   // 232: optional [N_KV, kv_rows_ne1] I32 selected physical KV cells (0 if dense)
+    uint32_t kv_rows_nb1;  // 240
+    uint32_t kv_rows_ne1;  // 244
 };
-static_assert(sizeof(ka_fattn_ggml_tq_qjl_d128_t) == 232, "ka_fattn_ggml_tq_qjl_d128_t size");
+static_assert(sizeof(ka_fattn_ggml_tq_qjl_d128_t) == 248, "ka_fattn_ggml_tq_qjl_d128_t size");
+
+struct alignas(8) ka_fattn_ggml_kv_reduce_t {
+    uint64_t split_va;     //  0: [B, H_Q, n_splits] * slot_bytes (16B [m_sp, l_sp, 0, 0] + D*4 floats)
+    uint64_t sinks_va;     //  8: optional [H_Q, sinks_ne1] FP32 (0 if none)
+    uint64_t dst_va;       // 16: [D, H_Q, 1, B] FP32
+    uint32_t H_Q;          // 24
+    uint32_t D;            // 28: 128 or 256
+    uint32_t n_splits;     // 32: >= 2
+    uint32_t slot_bytes;   // 36: 16 + D * 4 (528 for D=128, 1040 for D=256)
+    uint32_t dst_nb1;      // 40
+    uint32_t dst_nb3;      // 44
+    uint32_t sinks_nb0;    // 48
+    uint32_t sinks_nb1;    // 52
+    uint32_t sinks_ne1;    // 56
+    uint32_t pad0;         // 60
+};
+static_assert(sizeof(ka_fattn_ggml_kv_reduce_t) == 64, "ka_fattn_ggml_kv_reduce_t size");
 
 inline std::string get_kv_graph_kernels_asm() {
     std::string out;
@@ -2667,7 +2687,7 @@ inline std::string get_kv_graph_kernels_asm() {
   .vgprs 80
   .sgprs 96
   .lds 13568
-  .kernarg_size 232
+  .kernarg_size 248
 
   s_load_b128 s[8:11],  s[0:1], 0x00    ; q_va(8:9), k_va(10:11)
   s_load_b128 s[12:15], s[0:1], 0x10    ; v_va(12:13), mask_va(14:15)

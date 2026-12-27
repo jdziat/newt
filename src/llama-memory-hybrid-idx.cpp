@@ -63,10 +63,20 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+        // Keep the tiny single-head QSA indexer cache in FP16 when main KV uses 2/3-bit compressed
+        // formats (OSCAR2 / TQ2_QJL / TQ3_QJL): indexer keys are fetched via GET_ROWS (which would
+        // otherwise trigger 40+ CPU/GPU graph splits per token) and preserve full top-k recall.
+        const auto is_kv_compressed = [](ggml_type t) {
+            return t == GGML_TYPE_OSCAR2 || t == GGML_TYPE_TQ2_QJL || t == GGML_TYPE_TQ3_QJL;
+        };
+        const ggml_type idx_type_k = is_kv_compressed(type_k) ? GGML_TYPE_F16 : type_k;
+        const ggml_type idx_type_v = is_kv_compressed(type_v) ? GGML_TYPE_F16 : type_v;
+
+        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells (type_k = %s)\n",
+                       __func__, kv_size, ggml_type_name(idx_type_k));
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, idx_type_k, idx_type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
