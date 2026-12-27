@@ -10,6 +10,7 @@
 #include "llama.h"
 #include "log.h"
 #include "sampling.h"
+#include "llama-judi-verify.h"
 #include "speculative.h"
 #include "preset.h"
 
@@ -106,10 +107,12 @@ bool common_arg::get_value_from_env(std::string & output) const {
         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        char * neg_value = std::getenv(neg_env.c_str());
-        if (neg_value) {
-            output = "0"; // falsey
-            return true;
+        if (neg_env != env) {
+            char * neg_value = std::getenv(neg_env.c_str());
+            if (neg_value) {
+                output = "0"; // falsey
+                return true;
+            }
         }
     }
     char * value = std::getenv(env);
@@ -125,7 +128,7 @@ bool common_arg::has_value_from_env() const {
         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        if (std::getenv(neg_env.c_str())) {
+        if (neg_env != env && std::getenv(neg_env.c_str())) {
             return true;
         }
     }
@@ -807,6 +810,21 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
         for (const auto & arg : opt.args_neg) {
             arg_to_options[arg] = {&opt, /* is_positive */ false};
+        }
+    }
+
+    // Apply JuDi/FSD LLAMA_SPEC_RELAXED_KL / LLAMA_SPEC_JUDI_* env defaults first;
+    // LLAMA_JUDI_RELAXED_KL and explicit CLI arguments below override individual fields.
+    {
+        const llama_judi_config env_judi = llama_judi_config_from_env();
+        if (llama_judi_is_active(&env_judi)) {
+            params.speculative.judi.enabled       = true;
+            params.speculative.judi.relaxed_kl    = env_judi.relaxed_kl;
+            params.speculative.judi.min_entropy   = env_judi.entropy_min;
+            params.speculative.judi.p_floor       = env_judi.p_floor;
+            params.speculative.judi.tv_max        = (env_judi.tv_max > 0.0f && env_judi.tv_max < 1.0f) ? env_judi.tv_max : 1.0f;
+            params.speculative.judi.seq_kl_budget = (env_judi.seq_kl_budget > 0.0f) ? env_judi.seq_kl_budget : 0.0f;
+            params.speculative.judi.max_streak    = env_judi.max_streak;
         }
     }
 
@@ -5330,6 +5348,139 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.fly.max_ratio = v;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ecospec"}, {"--no-spec-ecospec"},
+        string_format("enable/disable EcoSpec (arXiv:2607.12696) expert-reuse-aware DDTree selection (default: %s)", params.speculative.ecospec.enabled ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.ecospec.enabled = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ECOSPEC"));
+    add_opt(common_arg(
+        {"--spec-ecospec-lambda"}, "F",
+        string_format("EcoSpec cost penalty lambda per marginal newly activated MoE expert (default: %.3f)", (double) params.speculative.ecospec.lambda),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f) {
+                throw std::invalid_argument("--spec-ecospec-lambda must be >= 0");
+            }
+            params.speculative.ecospec.lambda = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ECOSPEC_LAMBDA"));
+    add_opt(common_arg(
+        {"--spec-ecospec-budget"}, "N",
+        string_format("EcoSpec soft per-layer unique expert budget for DDTree verify batch (0 = unlimited, default: %d)", params.speculative.ecospec.budget_experts),
+        [](common_params & params, int value) {
+            if (value < 0 || value > LLAMA_ECOSPEC_MAX_EXPERTS) {
+                throw std::invalid_argument(string_format("--spec-ecospec-budget must be in [0, %d]", LLAMA_ECOSPEC_MAX_EXPERTS));
+            }
+            params.speculative.ecospec.budget_experts = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ECOSPEC_BUDGET"));
+    add_opt(common_arg(
+        {"--spec-judi-kl"}, "F",
+        string_format("JuDi/FSD per-token KL relaxation bound in nats (> 0 enables JuDi, 0 = strictly lossless, default: %.2f)", (double) params.speculative.judi.relaxed_kl),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f) {
+                throw std::invalid_argument("--spec-judi-kl must be >= 0");
+            }
+            params.speculative.judi.relaxed_kl = v;
+            params.speculative.judi.enabled    = (v > 0.0f);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_JUDI_RELAXED_KL"));
+    add_opt(common_arg(
+        {"--spec-judi-min-entropy"}, "F",
+        string_format("JuDi/FSD minimum target Shannon entropy H(p_t) in nats to allow relaxation (default: %.2f)", (double) params.speculative.judi.min_entropy),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f) {
+                throw std::invalid_argument("--spec-judi-min-entropy must be >= 0");
+            }
+            params.speculative.judi.min_entropy = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_JUDI_ENTROPY_MIN"));
+    add_opt(common_arg(
+        {"--spec-judi-p-floor"}, "F",
+        string_format("JuDi/FSD minimum target probability floor p_target(x_d) for relaxation (default: %.2f)", (double) params.speculative.judi.p_floor),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("--spec-judi-p-floor must be in [0, 1]");
+            }
+            params.speculative.judi.p_floor = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_JUDI_P_FLOOR"));
+    add_opt(common_arg(
+        {"--spec-judi-budget"}, "F",
+        string_format("JuDi/FSD cumulative sequence KL budget in nats (0 = unlimited, default: %.2f)", (double) params.speculative.judi.seq_kl_budget),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f) {
+                throw std::invalid_argument("--spec-judi-budget must be >= 0");
+            }
+            params.speculative.judi.seq_kl_budget = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_JUDI_SEQ_KL_BUDGET"));
+    add_opt(common_arg(
+        {"--spec-judi-max-streak"}, "N",
+        string_format("JuDi/FSD max consecutive relaxed accepts before requiring an exact match (default: %d)", params.speculative.judi.max_streak),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 64) {
+                throw std::invalid_argument("--spec-judi-max-streak must be in [0, 64]");
+            }
+            params.speculative.judi.max_streak = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_JUDI_MAX_STREAK"));
+    add_opt(common_arg(
+        {"--spec-judi-tv-max"}, "F",
+        string_format("JuDi/FSD maximum Total Variation TV(p_draft, p_target) bound when draft logits are provided (1.0 = off, default: %.2f)", (double) params.speculative.judi.tv_max),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("--spec-judi-tv-max must be in [0, 1]");
+            }
+            params.speculative.judi.tv_max = v;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_JUDI_TV_MAX"));
+    add_opt(common_arg(
+        {"--spec-sdhc"}, {"--no-spec-sdhc"},
+        string_format("enable/disable SD-HC heterogeneous async draft-verify overlap pipeline (default: %s)", params.speculative.sdhc.enabled ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.sdhc.enabled = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SDHC_ENABLE"));
+    add_opt(common_arg(
+        {"--spec-sdhc-mirror"}, {"--no-spec-sdhc-mirror"},
+        string_format("enable/disable Mirror-SD dual-branch top-2 fallback pre-drafting under SD-HC (default: %s)", params.speculative.sdhc.enable_mirror ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.sdhc.enable_mirror = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SDHC_MIRROR"));
+    add_opt(common_arg(
+        {"--spec-sdhc-lane"}, "<cpu_avx512|xdna_npu|gpu_async>",
+        string_format("SD-HC heterogeneous background draft execution lane (default: %s)",
+            llama_sdhc_lane_name((llama_sdhc_lane) params.speculative.sdhc.lane)),
+        [](common_params & params, const std::string & value) {
+            std::string lower = value;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            if (lower == "cpu_avx512" || lower == "cpu-avx512" || lower == "cpu" || lower == "avx512" || lower == "0") {
+                params.speculative.sdhc.lane = (int32_t) LLAMA_SDHC_LANE_CPU_AVX512;
+            } else if (lower == "xdna_npu" || lower == "xdna-npu" || lower == "xdna" || lower == "npu" || lower == "1") {
+                params.speculative.sdhc.lane = (int32_t) LLAMA_SDHC_LANE_XDNA_NPU;
+            } else if (lower == "gpu_async" || lower == "gpu-async" || lower == "gpu" || lower == "2") {
+                params.speculative.sdhc.lane = (int32_t) LLAMA_SDHC_LANE_GPU_ASYNC;
+            } else {
+                throw std::invalid_argument("--spec-sdhc-lane must be one of: cpu_avx512, xdna_npu, gpu_async");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SDHC_LANE"));
+    add_opt(common_arg(
+        {"--spec-lowrank-head"}, "FNAME",
+        "path to EAGLE-4 SLRH low-rank draft LM head (.slrh) for bandwidth-reduced drafting",
+        [](common_params & params, const std::string & value) {
+            params.speculative.lowrank_head_path = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_LOWRANK_HEAD_PATH"));
     add_opt(common_arg(
         {"--spec-ngram-mod-n-match"}, "N",
         string_format("ngram-mod lookup length (default: %d)", params.speculative.ngram_mod.n_match),

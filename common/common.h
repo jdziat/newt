@@ -202,10 +202,12 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DSPARK,         // DeepSeek V4 Flash DSpark module (stages in the main GGUF), greedy Markov-chain block draft
     COMMON_SPECULATIVE_TYPE_ZAYA_DIFF,      // ZAYA1.5 built-in diffusion + Markov draft heads (diff_output, diff_markov_w1/w2)
     COMMON_SPECULATIVE_TYPE_PEARL,          // PEARL async pre/post-verify parallel speculative decoding
+    COMMON_SPECULATIVE_TYPE_SDHC,           // SD-HC + Mirror-SD heterogeneous async speculative decoding
     COMMON_SPECULATIVE_TYPE_PEAGLE,         // P-EAGLE single-pass parallel block drafting
     COMMON_SPECULATIVE_TYPE_AUTO,           // auto-detect built-in self-speculative heads (e.g. ZAYA1.5 Single-Forward)
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
+#define LLAMA_HAS_SDHC_ENUM 1
 
 // Grammar type enumeration
 enum common_grammar_type {
@@ -471,6 +473,35 @@ struct common_params_speculative_fly {
     float   max_ratio    = 0.15f; // --spec-fly-max-ratio: AIMD length-inflation ceiling on sliding-window fly_ratio
 };
 
+// EcoSpec (arXiv:2607.12696): Expert-Reuse-Aware Speculative Tree Selection
+struct common_params_speculative_ecospec {
+    bool    enabled        = false; // --spec-ecospec / LLAMA_ECOSPEC=1
+    float   lambda         = 0.08f; // --spec-ecospec-lambda / LLAMA_ECOSPEC_LAMBDA
+    int32_t budget_experts = 0;     // --spec-ecospec-budget / LLAMA_ECOSPEC_BUDGET (0 = unlimited)
+    int32_t n_experts      = 256;   // target MoE expert count (overridden from model metadata when available)
+    int32_t top_k          = 8;     // predicted active experts per token per layer
+};
+
+// JuDi / FSD: Training-Free KL-Divergence Relaxed Speculative Verifier
+struct common_params_speculative_judi {
+    bool    enabled       = false; // enabled when relaxed_kl > 0
+    float   relaxed_kl    = 0.0f;  // --spec-judi-kl / LLAMA_JUDI_RELAXED_KL / LLAMA_SPEC_RELAXED_KL
+    float   min_entropy   = 0.75f; // --spec-judi-min-entropy: min target Shannon entropy H(p_t) in nats
+    float   p_floor       = 0.05f; // --spec-judi-p-floor: min absolute target prob p_target(x_d)
+    float   tv_max        = 1.0f;  // --spec-judi-tv-max: max TV(p_draft, p_target) when draft logits given (1.0 = off)
+    float   seq_kl_budget = 0.0f;  // --spec-judi-budget: cumulative sequence KL cap in nats (0 = unlimited)
+    int32_t max_streak    = 4;     // --spec-judi-max-streak: max consecutive relaxed accepts
+    bool    greedy        = true;
+};
+
+// SD-HC + Mirror-SD: Heterogeneous Async Draft-Verify Pipeline
+struct common_params_speculative_sdhc {
+    bool    enabled       = false; // --spec-sdhc / LLAMA_SDHC_ENABLE=1
+    bool    enable_mirror = true;  // --spec-sdhc-mirror / LLAMA_SDHC_MIRROR
+    int32_t lane          = 0;     // --spec-sdhc-lane (0=cpu_avx512, 1=xdna_npu, 2=gpu_async)
+    int32_t block_k       = 0;     // draft block size K (0 = auto from draft.n_max / default 8)
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -485,9 +516,15 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
 
-    common_params_speculative_ngram_cache ngram_cache;
-    common_params_speculative_suffix      suffix;
-    common_params_speculative_fly         fly;
+    common_params_speculative_ngram_cache   ngram_cache;
+    common_params_speculative_suffix        suffix;
+    common_params_speculative_fly           fly;
+    common_params_speculative_ecospec       ecospec;
+    common_params_speculative_judi          judi;
+    common_params_speculative_sdhc          sdhc;
+
+    // EAGLE-4 SLRH low-rank draft LM head path (--spec-lowrank-head / LLAMA_LOWRANK_HEAD_PATH)
+    std::string lowrank_head_path;
 
     // EAGLE3 model paths (multiple for cascade multi-head)
     std::vector<std::string> eagle3_model_paths;

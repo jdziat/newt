@@ -18,6 +18,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "llama-judi-verify.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
@@ -407,6 +408,12 @@ struct server_slot {
     llama_pos                      spec_tree_pos0 = 0;
     // FLy (ICLR 2026) entropy-gated verifier state (--spec-fly)
     std::unique_ptr<common_fly_verifier> spec_fly;
+    // JuDi / FSD training-free KL-divergence relaxed verifier state (--spec-judi-kl)
+    struct judi_state_deleter {
+        void operator()(llama_judi_state * s) const { delete s; }
+    };
+    std::unique_ptr<llama_judi_state, judi_state_deleter> spec_judi;
+    llama_judi_config spec_judi_cfg = llama_judi_config_default();
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -652,6 +659,9 @@ struct server_slot {
         }
         if (spec_fly) {
             spec_fly->reset_runtime();
+        }
+        if (spec_judi) {
+            llama_judi_state_reset(spec_judi.get());
         }
         zaya_sf_pending_draft.clear();
         zaya_sf_n_verify    = 0;
@@ -1103,6 +1113,41 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        if (spec_judi) {
+            const uint64_t j_exact    = spec_judi->n_exact_accepted;
+            const uint64_t j_relaxed  = spec_judi->n_relaxed_accepted;
+            const uint64_t j_rejected = spec_judi->n_rejected;
+            if (j_exact + j_relaxed + j_rejected > 0) {
+                const double mean_kl  = j_relaxed > 0 ? (spec_judi->cum_kl / (double) j_relaxed) : 0.0;
+                const double mean_tau = n_draft_verif_steps > 0
+                        ? (1.0 + (double) n_draft_accepted / (double) n_draft_verif_steps)
+                        : 1.0;
+                SLT_INF(*this,
+                        "JuDi/FSD stats: exact = %llu, relaxed = %llu, rejected = %llu, mean_kl = %.4f, mean_tau = %.2f\n",
+                        (unsigned long long) j_exact,
+                        (unsigned long long) j_relaxed,
+                        (unsigned long long) j_rejected,
+                        mean_kl,
+                        mean_tau);
+            }
+        }
+
+        if (spec && common_speculative_is_sdhc(spec)) {
+            llama_sdhc_stats st{};
+            if (common_speculative_sdhc_stats(spec, &st)) {
+                const double mean_wait_ms = st.total_steps > 0 ? (st.draft_wait_ms / (double) st.total_steps) : 0.0;
+                SLT_INF(*this,
+                        "SD-HC stats: steps = %llu, primary_hits = %llu, mirror_hits = %llu, misses = %llu, draft_hidden_pct = %.1f%%, mean_wait_ms = %.2f, kv_rollbacks = %llu\n",
+                        (unsigned long long) st.total_steps,
+                        (unsigned long long) st.primary_overlap_hits,
+                        (unsigned long long) st.mirror_branch_hits,
+                        (unsigned long long) st.overlap_misses,
+                        100.0 * st.hidden_latency_ratio,
+                        mean_wait_ms,
+                        (unsigned long long) st.kv_rollbacks);
+            }
+        }
 
         if (spec_escalate && spec_escalate->stats().verify_calls > 0) {
             const auto & st = spec_escalate->stats();
@@ -3157,7 +3202,10 @@ private:
 
             // think-branch-penalty and reasoning-budget are CPU samplers
             use_backend_sampling &= !(sampling.think_branch_penalty > 0.0f || sampling.reasoning_budget >= 0);
+            const llama_judi_config judi_cfg_task = common_speculative_judi_resolve_config(
+                    params_base.speculative.judi, sampling.temp);
             use_backend_sampling &= !(params_base.speculative.fly.enabled && slot.spec_fly);
+            use_backend_sampling &= !llama_judi_is_active(&judi_cfg_task);
             use_backend_sampling &= !(params_base.speculative.judge_eps > 0.0f && sampling.temp <= 0.0f);
             use_backend_sampling &= !(params_base.inkling_exit_entropy > 0.0f && slots.size() == 1);
 
@@ -6838,6 +6886,16 @@ private:
                             slot.spec_fly->observe_committed(pt);
                         }
                     }
+                    slot.spec_judi_cfg = common_speculative_judi_resolve_config(
+                            params_base.speculative.judi, slot.task->params.sampling.temp);
+                    if (llama_judi_is_active(&slot.spec_judi_cfg)) {
+                        if (!slot.spec_judi) {
+                            slot.spec_judi.reset(new llama_judi_state{});
+                        }
+                        llama_judi_state_reset(slot.spec_judi.get());
+                    } else if (slot.spec_judi) {
+                        llama_judi_state_reset(slot.spec_judi.get());
+                    }
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
@@ -6942,7 +7000,16 @@ private:
                 const float judge_min_h = params_base.speculative.judge_min_entropy;
                 const bool  use_judge   = (judge_eps > 0.0f && slot.task->params.sampling.temp <= 0.0f);
                 const bool  track_exit_h = (params_base.inkling_exit_entropy > 0.0f && slots.size() == 1);
-                const int32_t n_vocab_j = (use_judge || track_exit_h) ? llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(slot.ctx_tgt))) : 0;
+                const bool  has_grammar = common_sampler_has_grammar(slot.smpl.get());
+                common_fly_verifier * fly = (params_base.speculative.fly.enabled && slot.spec_fly && !has_grammar)
+                    ? slot.spec_fly.get()
+                    : nullptr;
+                llama_judi_state * judi = (!fly && !has_grammar && slot.spec_judi && llama_judi_is_active(&slot.spec_judi_cfg))
+                    ? slot.spec_judi.get()
+                    : nullptr;
+                const int32_t n_vocab_j = (use_judge || judi != nullptr || track_exit_h)
+                    ? llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(slot.ctx_tgt)))
+                    : 0;
 
                 // Optional monotonic entropy-gated early-exit (3 -> 2 -> 1 passes, KV-cache exact)
                 if (track_exit_h && n_vocab_j > 0) {
@@ -6977,10 +7044,6 @@ private:
                         }
                     }
                 }
-
-                common_fly_verifier * fly = (params_base.speculative.fly.enabled && slot.spec_fly && !common_sampler_has_grammar(slot.smpl.get()))
-                    ? slot.spec_fly.get()
-                    : nullptr;
 
                 if (fly) {
                     const llama_vocab * vocab   = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
@@ -7081,10 +7144,25 @@ private:
                             }
                         }
 
+                        if (judi != nullptr) {
+                            if (next_node >= 0) {
+                                judi->n_exact_accepted++;
+                                judi->cur_streak = 0;
+                            } else if (n_vocab_j > 0) {
+                                const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_tok);
+                                const int32_t best_c = common_speculative_judi_select_tree_child(
+                                        tree, cur, logits, n_vocab_j, slot.spec_judi_cfg, *judi);
+                                if (best_c >= 0) {
+                                    tok       = tree.tokens[(size_t) best_c];
+                                    next_node = best_c;
+                                }
+                            }
+                        }
+
                         // Judge Decoding (Bachmann et al., 2025) + FLy Entropy Gate (ICLR 2026):
                         // if exact greedy token missed, accept highest-logit child c when
                         // max_logit - logits[c] <= judge_eps, P_tgt(c) >= judge_min_p, and H(P_tgt) >= judge_min_h.
-                        if (next_node < 0 && use_judge && n_vocab_j > 0) {
+                        if (next_node < 0 && judi == nullptr && use_judge && n_vocab_j > 0) {
                             const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_tok);
                             if (logits != nullptr && tok >= 0 && tok < n_vocab_j) {
                                 const float max_lg = logits[tok];
@@ -7260,6 +7338,29 @@ private:
                     accepted = common_sampler_sample_and_accept_n_fly(
                             slot.smpl.get(), slot.ctx_tgt, fly_idxs, slot.spec_draft,
                             slot.spec_fly.get(), slot.task->params.sampling.temp);
+                } else if (slot.spec_judi && llama_judi_is_active(&slot.spec_judi_cfg) && !common_sampler_has_grammar(slot.smpl.get())) {
+                    const int32_t n_vocab_j = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(slot.ctx_tgt)));
+                    accepted.reserve(slot.spec_draft.size() + 1);
+                    for (size_t i = 0; i < spec_i_batch.size(); ++i) {
+                        const int32_t i_tok = spec_i_batch[i] - off;
+                        llama_token tok = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, i_tok, true);
+                        bool matched = false;
+                        if (i < slot.spec_draft.size()) {
+                            const llama_token dt = slot.spec_draft[i];
+                            const float * logits = (dt == tok) ? nullptr : llama_get_logits_ith(slot.ctx_tgt, i_tok);
+                            if (common_speculative_judi_verify_token(logits, n_vocab_j, tok, dt, slot.spec_judi_cfg, *slot.spec_judi)) {
+                                tok     = dt;
+                                matched = true;
+                            }
+                        } else {
+                            slot.spec_judi->cur_streak = 0;
+                        }
+                        common_sampler_accept(slot.smpl.get(), tok, true);
+                        accepted.push_back(tok);
+                        if (!matched) {
+                            break;
+                        }
+                    }
                 } else if (params_base.speculative.judge_eps > 0.0f && slot.task->params.sampling.temp <= 0.0f) {
                     // Linear Judge Decoding (Bachmann et al., 2025) + FLy Entropy Gate (ICLR 2026)
                     const float judge_eps   = params_base.speculative.judge_eps;

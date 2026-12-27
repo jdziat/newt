@@ -2614,3 +2614,13 @@ foreach(p5_test test-ecospec-ace test-judi-lowrank test-sdhc-pearl test-tidar)
     set_property(TEST ${p5_test} PROPERTY LABELS "main")
 endforeach()
 
+# test-spec-wiring - Live wiring of Pillar 1 (EcoSpec), Pillar 2 (JuDi/FSD + EAGLE-4 SLRH), Pillar 3 (SD-HC + Mirror-SD)
+add_executable(test-spec-wiring test-spec-wiring.cpp)
+target_compile_features(test-spec-wiring PRIVATE cxx_std_17)
+target_include_directories(test-spec-wiring PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/common)
+target_link_libraries(test-spec-wiring PRIVATE llama-common llama ggml Threads::Threads)
+add_test(NAME test-spec-wiring COMMAND $<TARGET_FILE:test-spec-wiring>)
+set_property(TEST test-spec-wiring PROPERTY LABELS "main")
+
