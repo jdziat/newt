@@ -643,14 +643,31 @@ inline std::string get_kv_graph_ext_kernels_asm() {
   s_cmp_lt_u32  s52, s53
   s_cbranch_scc0 .Ld256_kv_done
 
-  ; Optional mask + exact_map check in parallel via scalar L1 cache (1 lgkmcnt instead of 2 serial stalls!)
+  ; Optional mask + exact_map check in parallel via scalar L1 cache
+  ; (uses 2-byte global_load_u16 on the first/last token if a 4-byte load would cross slice bounds)
   s_mov_b32     s74, 0
   s_mov_b32     s92, -1
+  s_mov_b32     s47, 0
   s_cmp_eq_u32  s45, 0
   s_cbranch_scc1 .Ld256_ld_exonly
+  s_bitcmp1_b32 s64, 1
+  s_cbranch_scc1 .Ld256_chk_odd
+  s_add_u32     s48, s52, 1
+  s_cmp_lt_u32  s48, s53
+  s_cbranch_scc0 .Ld256_m_u16
+  s_branch      .Ld256_m_sload
+.Ld256_chk_odd:
+  s_cmp_gt_u32  s52, 0
+  s_cbranch_scc0 .Ld256_m_u16
+.Ld256_m_sload:
   s_and_b32     s48, s64, 0xfffffffc
   s_mov_b32     s49, s65
   s_load_b32    s74, s[48:49], 0x0
+  s_mov_b32     s47, 1
+  s_branch      .Ld256_ld_exonly
+.Ld256_m_u16:
+  v_mov_b32_e32 v95, 0
+  global_load_u16 v4, v95, s[64:65]
 .Ld256_ld_exonly:
   s_cmp_eq_u32  s78, 0
   s_cbranch_scc1 .Ld256_wait_me
@@ -659,11 +676,18 @@ inline std::string get_kv_graph_ext_kernels_asm() {
   s_waitcnt     lgkmcnt(0)
   s_cmp_eq_u32  s45, 0
   s_cbranch_scc1 .Ld256_exchk
+  s_cmp_eq_u32  s47, 0
+  s_cbranch_scc1 .Ld256_m_u16_w
   s_bitcmp1_b32 s64, 1
   s_cbranch_scc0 .Ld256_m_lo
   s_lshr_b32    s74, s74, 16
 .Ld256_m_lo:
   s_and_b32     s74, s74, 0xffff
+  s_branch      .Ld256_m_cmp
+.Ld256_m_u16_w:
+  s_waitcnt     vmcnt(0)
+  v_readfirstlane_b32 s74, v4
+.Ld256_m_cmp:
   s_cmp_eq_u32  s74, 0xfc00
   s_cbranch_scc1 .Ld256_next
 

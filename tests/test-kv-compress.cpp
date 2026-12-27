@@ -1493,16 +1493,48 @@ static int test_ggml_graph_e2e_parity(bool run_bench) {
         }
     }
 
-    // 4) 64K+ context (N_KV=65568 > 65535 CUDA gridDim.y cap!) GPU test for decode + prefill (d=256, GQA=8)
+    // 4) 64K+ context (N_KV=65568 > 65535 gridDim.y cap) GPU needle-in-64K+ correctness test (decode + prefill, d=256, GQA=8)
     for (auto & [be_name, gpu_be] : gpu_backends) {
         const int32_t d = 256, n_hq = 16, n_hkv = 2, n_kv = 65568;
         const int32_t exact_cap = 16;
-        std::vector<float> h_q1((size_t) d * n_hq, 0.1f);
-        std::vector<float> h_q4((size_t) d * 4 * n_hq, 0.1f);
-        std::vector<float> h_k((size_t) d * n_hkv * n_kv, 0.05f);
-        std::vector<float> h_v((size_t) d * n_hkv * n_kv, 0.05f);
-        std::vector<float> h_k_ex((size_t) d * exact_cap * n_hkv, 0.05f);
-        std::vector<float> h_v_ex((size_t) d * exact_cap * n_hkv, 0.05f);
+        const int32_t t_needle  = 65550; // strictly > 65535 and outside exact-bypass recent window [65560..65567]
+        std::vector<float> h_q1((size_t) d * n_hq, 2.0f);
+        std::vector<float> h_q4((size_t) d * 4 * n_hq, 2.0f);
+        std::vector<float> h_k((size_t) d * n_hkv * n_kv, 0.0f);
+        std::vector<float> h_v((size_t) d * n_hkv * n_kv, 0.0f);
+        std::vector<float> h_k_ex((size_t) d * exact_cap * n_hkv, 0.0f);
+        std::vector<float> h_v_ex((size_t) d * exact_cap * n_hkv, 0.0f);
+        std::vector<float> v_needle_src((size_t) d);
+        for (int32_t i = 0; i < d; ++i) {
+            v_needle_src[(size_t) i] = 0.75f * std::sin((float) i * 0.13f + 0.7f);
+        }
+        // Plant strong aligned K and known V at row t_needle > 65535 for every KV head
+        // (k_src / v_src layout is [d * n_hkv, n_kv], i.e. row t_needle, head h at (t_needle * n_hkv + h) * d)
+        for (int32_t h = 0; h < n_hkv; ++h) {
+            const size_t base = ((size_t) t_needle * (size_t) n_hkv + (size_t) h) * (size_t) d;
+            for (int32_t i = 0; i < d; ++i) {
+                h_k[base + (size_t) i] = 2.0f;
+                h_v[base + (size_t) i] = v_needle_src[(size_t) i];
+            }
+        }
+        // Compute exact OSCAR2 dequantized reference for K and V at t_needle
+        // (all other n_kv-1 rows have K=0, V=0 so exact attention output is w_needle * v_expected)
+        std::vector<float> k_needle_src((size_t) d, 2.0f);
+        std::vector<uint8_t> k_needle_q(ggml_row_size(GGML_TYPE_OSCAR2, d));
+        std::vector<uint8_t> v_needle_q(ggml_row_size(GGML_TYPE_OSCAR2, d));
+        ggml_quantize_chunk(GGML_TYPE_OSCAR2, k_needle_src.data(), k_needle_q.data(), 0, 1, d, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_OSCAR2, v_needle_src.data(), v_needle_q.data(), 0, 1, d, nullptr);
+        std::vector<float> k_expected((size_t) d), v_expected((size_t) d);
+        ggml_get_type_traits(GGML_TYPE_OSCAR2)->to_float(k_needle_q.data(), k_expected.data(), d);
+        ggml_get_type_traits(GGML_TYPE_OSCAR2)->to_float(v_needle_q.data(), v_expected.data(), d);
+        double dot_qk = 0.0;
+        for (int32_t i = 0; i < d; ++i) dot_qk += 2.0 * (double) k_expected[(size_t) i];
+        const double score_needle = dot_qk / std::sqrt((double) d);
+        const double e_needle     = std::exp(score_needle);
+        const auto expected_weight = [&](int32_t n_unmasked) -> float {
+            return (float) (e_needle / (e_needle + (double) (n_unmasked - 1)));
+        };
+
         std::vector<int32_t> h_emap((size_t) n_kv, -1);
         for (int32_t s = 0; s < 4; ++s) h_emap[(size_t) s] = s;
         for (int32_t r = 0; r < 8; ++r) h_emap[(size_t) (n_kv - 8 + r)] = 4 + r;
@@ -1520,9 +1552,26 @@ static int test_ggml_graph_e2e_parity(bool run_bench) {
         CHECK(run_graph_on_backend(gpu_be, GGML_TYPE_OSCAR2, GGML_TYPE_OSCAR2, d, n_hq, n_hkv, n_kv, 4,
                                    true, false, h_q4, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask4, out_pref) == 0,
               "64K+ prefill OSCAR2");
-        for (float v : out_dec)  CHECK(std::isfinite(v), "64K+ decode finite");
-        for (float v : out_pref) CHECK(std::isfinite(v), "64K+ prefill finite");
-        std::printf("[PASS] %s 64K+ context (N_KV=%d > 65535, d=256 GQA8, decode + prefill): finite\n", be_name, n_kv);
+        const float w_dec = expected_weight(n_kv);
+        float err_dec = 0.0f, err_pref = 0.0f;
+        for (size_t i = 0; i < out_dec.size(); ++i) {
+            CHECK(std::isfinite(out_dec[i]), "64K+ decode finite");
+            err_dec = std::max(err_dec, std::fabs(out_dec[i] - w_dec * v_expected[i % (size_t) d]));
+        }
+        for (int32_t q = 0; q < 4; ++q) {
+            const float w_q = expected_weight(n_kv - 4 + q + 1);
+            for (int32_t h = 0; h < n_hq; ++h) {
+                for (int32_t i = 0; i < d; ++i) {
+                    const float got = out_pref[((size_t) q * n_hq + (size_t) h) * (size_t) d + (size_t) i];
+                    CHECK(std::isfinite(got), "64K+ prefill finite");
+                    err_pref = std::max(err_pref, std::fabs(got - w_q * v_expected[(size_t) i]));
+                }
+            }
+        }
+        CHECK(err_dec < 5e-3f, "64K+ decode needle row 65550 parity");
+        CHECK(err_pref < 5e-3f, "64K+ prefill needle row 65550 parity");
+        std::printf("[PASS] %s 64K+ context (N_KV=%d > 65535, needle=%d, w=%.4f, d=256 GQA8): dec_err=%.2e pref_err=%.2e\n",
+                    be_name, n_kv, t_needle, w_dec, err_dec, err_pref);
     }
 
     // 5) Optional Qwen4 d=256 GQA=8 attention microbenchmark (--bench) across 16K/32K/64K/128K
