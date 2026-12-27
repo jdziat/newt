@@ -392,6 +392,7 @@ struct kiln_kernel_table {
     int fattn_ggml_oscar2_d128_f32 = -1;
     int fattn_ggml_tq_qjl_d128_f32 = -1;
     int fattn_ggml_kv_d256_f32     = -1;
+    int fattn_ggml_kv_reduce_f32   = -1;
     int kv_2kb_encode_rows_f32     = -1;
     int fattn_ggml_2kb_f32         = -1;
     int get_rows_q4_1              = -1;
@@ -1711,6 +1712,7 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.fattn_ggml_oscar2_d128_f32 = find_opt_k("fattn_ggml_oscar2_d128_f32");
     state->kernels.fattn_ggml_tq_qjl_d128_f32 = find_opt_k("fattn_ggml_tq_qjl_d128_f32");
     state->kernels.fattn_ggml_kv_d256_f32     = find_opt_k("fattn_ggml_kv_d256_f32");
+    state->kernels.fattn_ggml_kv_reduce_f32   = find_opt_k("fattn_ggml_kv_reduce_f32");
     state->kernels.kv_2kb_encode_rows_f32     = find_opt_k("kv_2kb_encode_rows_f32");
     state->kernels.fattn_ggml_2kb_f32         = find_opt_k("fattn_ggml_2kb_f32");
     state->kernels.flash_attn_sk8_d128        = find_opt_k("flash_attn_sk8_d128");
@@ -3404,11 +3406,12 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             const struct ggml_tensor * v     = op->src[2];
             const struct ggml_tensor * mask  = op->src[3];
             const struct ggml_tensor * sinks = op->src[4];
-            const struct ggml_tensor * rows  = op->src[5];
+            const struct ggml_tensor * kv_rows =
+                (op->src[5] != nullptr && op->src[5]->type == GGML_TYPE_I32) ? op->src[5] : nullptr;
             const struct ggml_tensor * bias  = op->src[6];
             const struct ggml_tensor * bidxs = op->src[7];
             if (!q || !k || !v) return false;
-            if (rows) return false; // sparse kv_rows not yet supported
+            if (op->src[5] != nullptr && kv_rows == nullptr) return false;
             if (q->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
             const auto is_kvc_t = [](enum ggml_type t) {
                 return t == GGML_TYPE_OSCAR2 || t == GGML_TYPE_TQ2_QJL || t == GGML_TYPE_TQ3_QJL;
@@ -3418,6 +3421,17 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             if ((k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32 && !k_kvc) ||
                 (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_F32 && !v_kvc)) {
                 return false;
+            }
+            if (kv_rows) {
+                const float max_bias_s      = ggml_get_op_params_f32(op, 1);
+                const float logit_softcap_s = ggml_get_op_params_f32(op, 2);
+                if (!k_kvc || (!v_kvc && v->type != GGML_TYPE_F16) ||
+                    q->ne[1] != 1 || k->ne[0] != 256 || v->ne[0] != 256 ||
+                    bias || bidxs || max_bias_s != 0.0f || logit_softcap_s != 0.0f ||
+                    kv_rows->nb[0] != sizeof(int32_t) ||
+                    !fits_u32(kv_rows->ne[0]) || !fits_u32(kv_rows->ne[1]) || !fits_u32_size(kv_rows->nb[1])) {
+                    return false;
+                }
             }
             if ((k_kvc && (k->ne[0] % 128) != 0) || (v_kvc && (v->ne[0] % 128) != 0)) {
                 return false;
@@ -9224,32 +9238,35 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             const struct ggml_tensor * v     = op->src[2];
             const struct ggml_tensor * mask  = op->src[3];
             const struct ggml_tensor * sinks = op->src[4];
+            const struct ggml_tensor * kv_rows =
+                (op->src[5] != nullptr && op->src[5]->type == GGML_TYPE_I32) ? op->src[5] : nullptr;
             const struct ggml_tensor * bias  = op->src[6];
             const struct ggml_tensor * bidxs = op->src[7];
             const struct ggml_tensor * k_exact   = op->src[8];
             const struct ggml_tensor * v_exact   = op->src[9];
             const struct ggml_tensor * exact_map = op->src[10];
-            uint64_t vaq = 0, vak = 0, vav = 0, vam = 0, vasi = 0, vab = 0, vabi = 0, vad = 0;
+            uint64_t vaq = 0, vak = 0, vav = 0, vam = 0, vasi = 0, vakvr = 0, vab = 0, vabi = 0, vad = 0;
             uint64_t vakx = 0, vavx = 0, vaem = 0;
             kiln_gpu_buffer * boq = nullptr, * bok = nullptr, * bov = nullptr;
-            kiln_gpu_buffer * bom = nullptr, * bosi = nullptr, * bob = nullptr, * bobi = nullptr, * bod = nullptr;
+            kiln_gpu_buffer * bom = nullptr, * bosi = nullptr, * bokvr = nullptr, * bob = nullptr, * bobi = nullptr, * bod = nullptr;
             kiln_gpu_buffer * bokx = nullptr, * bovx = nullptr, * boem = nullptr;
             if (!resolve_tensor_va(q,  vaq, boq) || !resolve_tensor_va(k,  vak, bok) ||
                 !resolve_tensor_va(v,  vav, bov) || !resolve_tensor_va(op, vad, bod)) {
                 return GGML_STATUS_FAILED;
             }
-            if (mask      && !resolve_tensor_va(mask,      vam,  bom))  return GGML_STATUS_FAILED;
-            if (sinks     && !resolve_tensor_va(sinks,     vasi, bosi)) return GGML_STATUS_FAILED;
-            if (bias      && !resolve_tensor_va(bias,      vab,  bob))  return GGML_STATUS_FAILED;
-            if (bidxs     && !resolve_tensor_va(bidxs,     vabi, bobi)) return GGML_STATUS_FAILED;
-            if (k_exact   && !resolve_tensor_va(k_exact,   vakx, bokx)) return GGML_STATUS_FAILED;
-            if (v_exact   && !resolve_tensor_va(v_exact,   vavx, bovx)) return GGML_STATUS_FAILED;
-            if (exact_map && !resolve_tensor_va(exact_map, vaem, boem)) return GGML_STATUS_FAILED;
+            if (mask      && !resolve_tensor_va(mask,      vam,   bom))   return GGML_STATUS_FAILED;
+            if (sinks     && !resolve_tensor_va(sinks,     vasi,  bosi))  return GGML_STATUS_FAILED;
+            if (kv_rows   && !resolve_tensor_va(kv_rows,   vakvr, bokvr)) return GGML_STATUS_FAILED;
+            if (bias      && !resolve_tensor_va(bias,      vab,   bob))   return GGML_STATUS_FAILED;
+            if (bidxs     && !resolve_tensor_va(bidxs,     vabi,  bobi))  return GGML_STATUS_FAILED;
+            if (k_exact   && !resolve_tensor_va(k_exact,   vakx,  bokx))  return GGML_STATUS_FAILED;
+            if (v_exact   && !resolve_tensor_va(v_exact,   vavx,  bovx))  return GGML_STATUS_FAILED;
+            if (exact_map && !resolve_tensor_va(exact_map, vaem,  boem))  return GGML_STATUS_FAILED;
 
             const uint32_t DK   = static_cast<uint32_t>(k->ne[0]);
             const uint32_t DV   = static_cast<uint32_t>(v->ne[0]);
             const uint32_t N_Q  = static_cast<uint32_t>(q->ne[1]);
-            const uint32_t N_KV = static_cast<uint32_t>(k->ne[1]);
+            const uint32_t N_KV = kv_rows ? static_cast<uint32_t>(kv_rows->ne[0]) : static_cast<uint32_t>(k->ne[1]);
             const uint32_t H_Q  = static_cast<uint32_t>(q->ne[2]);
             const uint32_t H_KV = static_cast<uint32_t>(k->ne[2]);
             const uint32_t B    = static_cast<uint32_t>(q->ne[3]);
@@ -9272,9 +9289,10 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             const bool v_kvc = is_kvc_t(v->type);
 
             // Fast native compressed decode path (N_Q == 1, DK == DV in {128, 256}, zero FP16 unpacking)
+            // For DK == 256, also supports QSA sparse kv_rows indirection and multi-WG Split-KV.
             if (k_kvc && (v_kvc || v->type == GGML_TYPE_F16) && N_Q == 1u &&
                 DK == DV && (DK == 128u || DK == 256u) &&
-                !bias && !bidxs && max_bias == 0.0f && logit_softcap == 0.0f) {
+                (!kv_rows || DK == 256u) && !bias && !bidxs && max_bias == 0.0f && logit_softcap == 0.0f) {
                 if (DK == 128u && k->type == GGML_TYPE_OSCAR2 && v->type == GGML_TYPE_OSCAR2 &&
                     state->kernels.fattn_ggml_oscar2_d128_f32 >= 0) {
                     ggml_kiln::ka_fattn_ggml_oscar2_d128_t ok = {};
@@ -9373,13 +9391,89 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                     tk.v_ex_nb2     = v_exact ? static_cast<uint32_t>(v_exact->nb[2]) : 0u;
                     tk.v_ex_nb3     = (v_exact && v_exact->ne[3] > 1) ? static_cast<uint32_t>(v_exact->nb[3]) : 0u;
                     tk.emap_ne1     = exact_map ? static_cast<uint32_t>(exact_map->ne[1]) : 1u;
-                    kiln_gpu_buffer * tbufs[9] = { boq, bok, bov, bod, nullptr, nullptr, nullptr, nullptr, nullptr };
+                    tk.kv_rows_va   = vakvr;
+                    tk.kv_rows_nb1  = kv_rows ? static_cast<uint32_t>(kv_rows->nb[1]) : 0u;
+                    tk.kv_rows_ne1  = kv_rows ? static_cast<uint32_t>(kv_rows->ne[1]) : 1u;
+
+                    // Multi-WG Split-KV for DK == 256 so H_Q=16 (Qwen4) saturates all 40 CUs on Strix Halo (and 304 CUs on GFX9).
+                    static constexpr uint32_t k_d256_slot_bytes = 16u + 256u * 4u; // 1040 B (matches fattn_ggml_kv_d256_f32)
+                    uint32_t n_splits = 1u;
+                    uint32_t n_splits_log2 = 0u;
+                    uint64_t split_va = 0;
+                    kiln_gpu_buffer * split_bo = nullptr;
+                    if (DK == 256u && state->kernels.fattn_ggml_kv_reduce_f32 >= 0 && N_KV >= 512u) {
+                        static const int env_sp = []() {
+                            const char * e = std::getenv("GGML_KILN_KV_SPLITS");
+                            return (e && e[0] != '\0') ? std::atoi(e) : 0;
+                        }();
+                        uint32_t cap_sp = 1u;
+                        if (env_sp > 0) {
+                            cap_sp = std::min<uint32_t>(32u, static_cast<uint32_t>(env_sp));
+                        } else {
+                            const uint32_t target_wgs    = 128u;
+                            const uint32_t want_sp       = div_ceil_u32(target_wgs, H_Q * B);
+                            const uint32_t max_sp_by_tok = N_KV / 256u;
+                            cap_sp = std::min<uint32_t>(32u, std::min<uint32_t>(want_sp, max_sp_by_tok));
+                        }
+                        while ((n_splits << 1) <= cap_sp) {
+                            n_splits <<= 1;
+                            ++n_splits_log2;
+                        }
+                        if (n_splits > 1u) {
+                            const uint64_t head_stride = static_cast<uint64_t>(H_Q) * n_splits * k_d256_slot_bytes;
+                            const uint64_t split_bytes = static_cast<uint64_t>(B) * head_stride;
+                            if (!fits_u32_size(head_stride) || split_bytes > (64ULL << 20) ||
+                                !ensure_kv_dq_scratch_locked(state, static_cast<size_t>(split_bytes), split_va, split_bo)) {
+                                n_splits = 1u;
+                                n_splits_log2 = 0u;
+                            }
+                        }
+                    }
+
+                    if (n_splits > 1u) {
+                        tk.sinks_va = 0; // sinks are applied once globally by fattn_ggml_kv_reduce_f32
+                        tk.dst_va   = split_va;
+                        tk.dst_nb1  = n_splits * k_d256_slot_bytes;
+                        tk.dst_nb3  = H_Q * n_splits * k_d256_slot_bytes;
+                        tk.n_splits = (n_splits_log2 << 16) | n_splits;
+                        kiln_gpu_buffer * tbufs[10] = { boq, bok, bov, split_bo, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                        uint32_t ntbufs = 4u;
+                        if (bom)   tbufs[ntbufs++] = bom;
+                        if (bokx)  tbufs[ntbufs++] = bokx;
+                        if (bovx)  tbufs[ntbufs++] = bovx;
+                        if (boem)  tbufs[ntbufs++] = boem;
+                        if (bokvr) tbufs[ntbufs++] = bokvr;
+                        int rc = launch_async_locked(state, kid, 256u, H_Q, B, &tk, tbufs, ntbufs, 4, n_splits);
+                        if (rc != 0) return GGML_STATUS_FAILED;
+
+                        ggml_kiln::ka_fattn_ggml_kv_reduce_t rk = {};
+                        rk.split_va   = split_va;
+                        rk.sinks_va   = vasi;
+                        rk.dst_va     = vad;
+                        rk.H_Q        = H_Q;
+                        rk.D          = DK;
+                        rk.n_splits   = n_splits;
+                        rk.slot_bytes = k_d256_slot_bytes;
+                        rk.dst_nb1    = static_cast<uint32_t>(op->nb[1]);
+                        rk.dst_nb3    = (op->ne[3] == 1) ? 0u : static_cast<uint32_t>(op->nb[3]);
+                        rk.sinks_nb0  = sinks ? static_cast<uint32_t>(sinks->nb[0]) : 0u;
+                        rk.sinks_nb1  = sinks ? static_cast<uint32_t>(sinks->nb[1]) : 0u;
+                        rk.sinks_ne1  = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
+                        kiln_gpu_buffer * rbufs[3] = { split_bo, bod, bosi };
+                        rc = launch_async_locked(state, state->kernels.fattn_ggml_kv_reduce_f32,
+                                                 32u, H_Q, B, &rk, rbufs, bosi ? 3u : 2u, 2);
+                        return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+                    }
+
+                    tk.n_splits = 1u;
+                    kiln_gpu_buffer * tbufs[10] = { boq, bok, bov, bod, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
                     uint32_t ntbufs = 4u;
-                    if (bom)  tbufs[ntbufs++] = bom;
-                    if (bosi) tbufs[ntbufs++] = bosi;
-                    if (bokx) tbufs[ntbufs++] = bokx;
-                    if (bovx) tbufs[ntbufs++] = bovx;
-                    if (boem) tbufs[ntbufs++] = boem;
+                    if (bom)   tbufs[ntbufs++] = bom;
+                    if (bosi)  tbufs[ntbufs++] = bosi;
+                    if (bokx)  tbufs[ntbufs++] = bokx;
+                    if (bovx)  tbufs[ntbufs++] = bovx;
+                    if (boem)  tbufs[ntbufs++] = boem;
+                    if (bokvr) tbufs[ntbufs++] = bokvr;
                     int rc = launch_async_locked(state, kid, 256u, H_Q, B, &tk, tbufs, ntbufs, 4);
                     return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
                 }
