@@ -628,6 +628,50 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     set_input_rep(mctx, ubatch);
 }
 
+// Resolve TiDAR bidirectional-block parent codes (parents[u] <= -2) into strictly causal
+// recurrent tree parents for conv1d / GDN / GDP layers:
+//   code = -(parents[u] + 2), bid = (code >> 10) & 0x1F, anchor = code & 0x3FF.
+// First MASK token of block `bid` forks from verify node `anchor`; subsequent MASK tokens
+// in the same block chain sequentially. Standard DDTree parents (>= -1) pass through unchanged.
+const int32_t * llm_resolve_recurrent_tree_parents(
+        const int32_t        * raw_parents,
+        int32_t                n_tree,
+        std::vector<int32_t> & buf) {
+    if (!raw_parents || n_tree <= 0) {
+        return raw_parents;
+    }
+    bool has_tidar = false;
+    for (int32_t u = 0; u < n_tree; ++u) {
+        if (raw_parents[u] <= -2) {
+            has_tidar = true;
+            break;
+        }
+    }
+    if (!has_tidar) {
+        return raw_parents;
+    }
+    buf.resize((size_t) n_tree);
+    int32_t last_for_bid[32];
+    std::fill(std::begin(last_for_bid), std::end(last_for_bid), -1);
+    for (int32_t u = 0; u < n_tree; ++u) {
+        const int32_t pu = raw_parents[u];
+        if (pu >= -1) {
+            buf[(size_t) u] = pu;
+        } else {
+            const int32_t code   = -(pu + 2);
+            const int32_t bid    = (code >> 10) & 0x1F;
+            const int32_t anchor = code & 0x3FF;
+            int32_t rp = (last_for_bid[bid] >= 0) ? last_for_bid[bid] : anchor;
+            if (rp >= u) {
+                rp = u - 1;
+            }
+            buf[(size_t) u] = rp;
+            last_for_bid[bid] = u;
+        }
+    }
+    return buf.data();
+}
+
 void llm_graph_input_rs::set_input_tree(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
     if (ubatch->n_seqs != 1 || spec_tree_n <= 0) {
         return;
@@ -636,8 +680,10 @@ void llm_graph_input_rs::set_input_tree(const llama_memory_recurrent_context * m
     if (n_tree_cur != spec_tree_n) {
         return;
     }
-    const int32_t * parents = mctx->get_spec_tree_parents();
-    GGML_ASSERT(parents != nullptr);
+    const int32_t * raw_parents = mctx->get_spec_tree_parents();
+    GGML_ASSERT(raw_parents != nullptr);
+    std::vector<int32_t> resolved_buf;
+    const int32_t * parents = llm_resolve_recurrent_tree_parents(raw_parents, spec_tree_n, resolved_buf);
 
     for (const auto & tc : tree_conv_nodes) {
         ggml_set_tree_parents_dilated(tc.first, parents, spec_tree_n, tc.second);
@@ -739,13 +785,17 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         const auto & tree_rep = mctx->get_rs_tree_rep(0);
         const int32_t n_tree_cur = mctx->get_spec_tree_n();
         const int64_t n_steps = std::max<int64_t>(1, n_rep_stride);
+        std::vector<int32_t> resolved_buf;
         std::vector<int32_t> p_exp;
         const bool have_tree = (spec_tree_n > 0 && n_tree_cur == spec_tree_n && (int64_t) spec_tree_n * n_steps <= GGML_TREE_MAX_NODES);
+        const int32_t * rec_parents = nullptr;
+        if (have_tree) {
+            rec_parents = llm_resolve_recurrent_tree_parents(mctx->get_spec_tree_parents(), spec_tree_n, resolved_buf);
+        }
         if (have_tree && n_steps > 1) {
-            const int32_t * parents = mctx->get_spec_tree_parents();
             p_exp.resize((size_t) ((int64_t) spec_tree_n * n_steps), -1);
             for (int32_t u = 0; u < spec_tree_n; ++u) {
-                const int32_t pu = parents[u];
+                const int32_t pu = rec_parents[u];
                 p_exp[(size_t) (u * n_steps)] = (pu < 0) ? -1 : (pu * (int32_t) n_steps + (int32_t) (n_steps - 1));
                 for (int64_t st = 1; st < n_steps; ++st) {
                     p_exp[(size_t) (u * n_steps + st)] = u * (int32_t) n_steps + (int32_t) (st - 1);
@@ -756,7 +806,7 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
             ggml_set_gdn_rep_indices_strided(gdn, tree_rep.empty() ? nullptr : tree_rep.data(), (int32_t) tree_rep.size(), (int32_t) n_steps);
             if (have_tree) {
                 if (n_steps == 1) {
-                    ggml_set_tree_parents(gdn, mctx->get_spec_tree_parents(), spec_tree_n);
+                    ggml_set_tree_parents(gdn, rec_parents, spec_tree_n);
                 } else {
                     ggml_set_tree_parents(gdn, p_exp.data(), (int32_t) p_exp.size());
                 }

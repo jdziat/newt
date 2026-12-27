@@ -457,6 +457,14 @@ struct server_slot {
     double       zaya_sf_ema_tps     = 0.0;
     double       zaya_bs1_ema_tps    = 0.0;
 
+    // TiDAR single-forward checkpointed hybrid AR-verify + bidirectional block-diffusion state
+    llama_tokens                                tidar_pending_draft;
+    std::vector<int32_t>                        tidar_parents;
+    std::vector<int32_t>                        tidar_verify_rows;
+    std::vector<common_speculative_tidar_block> tidar_blocks;
+    int32_t                                     tidar_n_verify = 0;
+    llama_pos                                   tidar_pos0     = 0;
+
     // Inkling-2-Loop monotonic dynamic early-exit state (reset per request)
     bool         inkling_seen_think   = false;
     bool         inkling_exited_think = false;
@@ -675,6 +683,13 @@ struct server_slot {
         zaya_bs1_steps      = 0;
         zaya_sf_ema_tps     = 0.0;
         zaya_bs1_ema_tps    = 0.0;
+
+        tidar_pending_draft.clear();
+        tidar_parents.clear();
+        tidar_verify_rows.clear();
+        tidar_blocks.clear();
+        tidar_n_verify      = 0;
+        tidar_pos0          = 0;
 
         inkling_seen_think   = false;
         inkling_exited_think = false;
@@ -1489,6 +1504,9 @@ private:
     std::vector<llama_adapter_lora_ptr> dynamic_lora_ptrs;
     int32_t batch_zaya_sf_nv = 0;
     int64_t t_zaya_step_start = 0;
+
+    // TiDAR Single-Forward batch state
+    server_slot * batch_tidar_slot = nullptr;
 
 
     common_speculative_init_result_ptr spec_init;
@@ -5368,6 +5386,7 @@ private:
         std::vector<server_slot *> drafting;
 
         batch_zaya_sf_nv = 0;
+        batch_tidar_slot = nullptr;
         t_zaya_step_start = ggml_time_us();
 
         // Cross-precision speculative escalation step (--spec-escalate):
@@ -5591,6 +5610,118 @@ private:
                     }
                 }
 
+                // TiDAR single-forward checkpointed hybrid AR-verify + bidirectional block-diffusion
+                const bool tidar_avail = (n_draft_eff > 0 &&
+                                          common_speculative_is_tidar(spec.get()) &&
+                                          batch.size() == 0 &&
+                                          slots.size() == 1 &&
+                                          ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
+                if (tidar_avail) {
+                    const int32_t d_cap = common_speculative_tidar_draft_max(spec.get(), params_base.speculative, n_draft_eff);
+                    llama_tokens draft  = std::move(slot.tidar_pending_draft);
+                    slot.tidar_pending_draft.clear();
+                    if ((int32_t) draft.size() > d_cap) {
+                        draft.resize((size_t) d_cap);
+                    }
+                    const int32_t ctx_rem = slot.n_ctx - slot.prompt.n_tokens() - 1;
+                    if ((int32_t) draft.size() >= ctx_rem - 2) {
+                        draft.resize((size_t) std::max<int32_t>(0, ctx_rem - 3));
+                    }
+                    const int32_t n_verify = 1 + (int32_t) draft.size();
+                    std::vector<common_speculative_tidar_block> blocks;
+                    const int32_t n_mask = common_speculative_tidar_plan_blocks(
+                            spec.get(), params_base.speculative, n_verify, ctx_rem, blocks);
+                    if (n_mask >= 2 && !blocks.empty()) {
+                        const llama_pos   pos0            = slot.prompt.tokens.pos_next();
+                        const llama_token mask_tok        = common_speculative_tidar_mask_token(spec.get());
+                        const bool        mask_need_logit = !common_speculative_tidar_uses_slrh(spec.get());
+
+                        slot.spec_i_batch.clear();
+                        slot.spec_draft.clear();
+                        slot.spec_draft_q.clear();
+                        slot.spec_tree.clear();
+                        slot.tidar_parents.clear();
+                        slot.tidar_verify_rows.assign((size_t) n_verify, 0);
+
+                        // Build all verify + MASK nodes, then stable-sort by non-decreasing pos
+                        // (required by llama_batch_allocr::init, matching DDTree BFS ordering).
+                        struct tidar_node_tmp {
+                            llama_token tok;
+                            llama_pos   pos;
+                            bool        need_logit;
+                            bool        is_verify;
+                            int32_t     idx; // verify index k or block index bi
+                            int32_t     slot_j;
+                        };
+                        std::vector<tidar_node_tmp> nodes;
+                        nodes.reserve((size_t) (n_verify + n_mask));
+
+                        nodes.push_back({ slot.sampled, pos0, true, true, 0, 0 });
+                        slot.prompt.tokens.push_back(slot.sampled);
+                        if (!draft.empty()) {
+                            slot.stats.n_draft_tokens += draft.size();
+                            slot.spec_draft = std::move(draft);
+                            for (size_t di = 0; di < slot.spec_draft.size(); ++di) {
+                                nodes.push_back({ slot.spec_draft[di], pos0 + 1 + (llama_pos) di, true, true, (int32_t) (di + 1), 0 });
+                                slot.prompt.tokens.push_back(slot.spec_draft[di]);
+                            }
+                        }
+                        for (size_t bi = 0; bi < blocks.size(); ++bi) {
+                            blocks[bi].rows.assign((size_t) blocks[bi].len, 0);
+                            for (int32_t j = 0; j < blocks[bi].len; ++j) {
+                                nodes.push_back({ mask_tok, pos0 + 1 + blocks[bi].anchor + j, mask_need_logit, false, (int32_t) bi, j });
+                            }
+                        }
+
+                        std::stable_sort(nodes.begin(), nodes.end(), [](const tidar_node_tmp & a, const tidar_node_tmp & b) {
+                            if (a.pos != b.pos) {
+                                return a.pos < b.pos;
+                            }
+                            if (a.is_verify != b.is_verify) {
+                                return a.is_verify; // verify node always precedes MASK nodes at same pos
+                            }
+                            return a.idx < b.idx;
+                        });
+
+                        // Pass 1: emit sorted batch tokens and record batch row indices
+                        for (int32_t r = 0; r < (int32_t) nodes.size(); ++r) {
+                            const auto & nd = nodes[(size_t) r];
+                            batch.add(slot.id, nd.tok, nd.pos, nd.need_logit, false);
+                            if (nd.is_verify) {
+                                slot.tidar_verify_rows[(size_t) nd.idx] = r;
+                            } else {
+                                blocks[(size_t) nd.idx].rows[(size_t) nd.slot_j] = r;
+                            }
+                        }
+
+                        // Pass 2: build parent/block array using exact sorted verify batch row indices
+                        slot.tidar_parents.resize(nodes.size(), -1);
+                        for (int32_t r = 0; r < (int32_t) nodes.size(); ++r) {
+                            const auto & nd = nodes[(size_t) r];
+                            if (nd.is_verify) {
+                                slot.tidar_parents[(size_t) r] = (nd.idx == 0) ? -1 : slot.tidar_verify_rows[(size_t) (nd.idx - 1)];
+                            } else {
+                                const int32_t anchor_row = slot.tidar_verify_rows[(size_t) blocks[(size_t) nd.idx].anchor];
+                                slot.tidar_parents[(size_t) r] = -2 - ((nd.idx << 10) | (anchor_row & 0x3FF));
+                            }
+                        }
+
+                        if (n_verify == 1) {
+                            slot.i_batch = slot.tidar_verify_rows[0];
+                        } else {
+                            slot.i_batch = -1;
+                            slot.spec_i_batch = slot.tidar_verify_rows;
+                        }
+
+                        slot.tidar_blocks   = std::move(blocks);
+                        slot.tidar_n_verify = n_verify;
+                        slot.tidar_pos0     = pos0;
+                        batch_tidar_slot    = &slot;
+                        generating.pop_back();
+                        return;
+                    }
+                }
+
 
                 if (n_draft_eff > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -5716,7 +5847,7 @@ private:
         auto & alora_disabled_id = batch.alora_disabled_id;
 
         // next, batch any pending prompts without exceeding n_batch
-        if (batch_zaya_sf_nv == 0 && (params_base.cont_batching || batch.size() == 0)) {
+        if (batch_zaya_sf_nv == 0 && batch_tidar_slot == nullptr && (params_base.cont_batching || batch.size() == 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
@@ -6664,13 +6795,16 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
-        // Check if this sub-batch is a single-sequence DDTree verification batch
+        // Check if this sub-batch is a single-sequence DDTree or TiDAR verification batch
         server_slot * tree_slot = nullptr;
         if (slots.size() == 1 && !slots[0].spec_tree.empty() && !slots[0].spec_i_batch.empty() &&
                 slots[0].spec_i_batch[0] == off &&
                 batch.view.size() == (int32_t) slots[0].spec_tree.tokens.size()) {
             tree_slot = &slots[0];
             llama_set_spec_tree(ctx_tgt, tree_slot->spec_tree.parents.data(), (int32_t) tree_slot->spec_tree.parents.size());
+        } else if (batch_tidar_slot != nullptr && off == 0 &&
+                batch.view.size() == (int32_t) batch_tidar_slot->tidar_parents.size()) {
+            llama_set_spec_tree(ctx_tgt, batch_tidar_slot->tidar_parents.data(), (int32_t) batch_tidar_slot->tidar_parents.size());
         } else {
             llama_set_spec_tree(ctx_tgt, nullptr, 0);
         }
@@ -6692,7 +6826,7 @@ private:
         });
 
         if (ret != 0) {
-            if (tree_slot) {
+            if (tree_slot || batch_tidar_slot != nullptr) {
                 llama_set_spec_tree(ctx_tgt, nullptr, 0);
             }
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -6763,7 +6897,7 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         // for DDTree batches, post_decode injects only the accepted path rows via common_speculative_process_rows
-        if (spec && batch_zaya_sf_nv == 0 && !tree_slot) {
+        if (spec && batch_zaya_sf_nv == 0 && !tree_slot && batch_tidar_slot == nullptr) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
@@ -6947,6 +7081,20 @@ private:
                 slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
                 slot.zaya_sf_pending_draft = common_speculative_zaya_sf_draft_from_canvas(
                     spec.get(), slot.task->params.speculative, sf_nv, sf_nc, 0, id, sf_k, slot.id);
+            }
+            if (slot.tidar_n_verify > 0) {
+                const int32_t   t_nv = slot.tidar_n_verify;
+                const llama_pos t_p0 = slot.tidar_pos0;
+                auto t_blocks = std::move(slot.tidar_blocks);
+                slot.tidar_n_verify = 0;
+                slot.tidar_parents.clear();
+                slot.tidar_blocks.clear();
+                const int32_t keep_node = slot.tidar_verify_rows.empty() ? 0 : slot.tidar_verify_rows[0];
+                slot.tidar_verify_rows.clear();
+                const bool ok_c = llama_commit_spec_tree(slot.ctx_tgt, slot.id, &keep_node, 1, t_p0);
+                GGML_ASSERT(ok_c && "llama_commit_spec_tree (tidar V=1) failed");
+                slot.tidar_pending_draft = common_speculative_tidar_extract_draft(
+                        spec.get(), params_base.speculative, t_nv, 0, id, t_blocks, slot.id);
             }
 
             slot.stats.n_gen += 1;
@@ -7495,7 +7643,19 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            if (slot.tidar_n_verify > 0) {
+                const size_t n_keep = std::min<size_t>(1 + n_accepted, slot.tidar_verify_rows.size());
+                std::vector<int32_t> keep_nodes(n_keep);
+                for (size_t k = 0; k < n_keep; ++k) {
+                    keep_nodes[k] = slot.tidar_verify_rows[k];
+                }
+                slot.tidar_verify_rows.clear();
+                const bool ok_c = llama_commit_spec_tree(
+                        slot.ctx_tgt, slot.id, keep_nodes.data(), (int32_t) keep_nodes.size(), slot.tidar_pos0);
+                GGML_ASSERT(ok_c && "llama_commit_spec_tree (tidar V>1) failed");
+            } else {
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
 
             if (spec && params_base.speculative.draft.dflow_enabled &&
                     params_base.speculative.draft.dflow_max_rows > 0 && n_accepted < n_draft) {
@@ -7563,6 +7723,17 @@ private:
                             }
                         }
                     }
+                }
+            }
+            if (slot.tidar_n_verify > 0) {
+                const int32_t t_nv = slot.tidar_n_verify;
+                auto t_blocks = std::move(slot.tidar_blocks);
+                slot.tidar_n_verify = 0;
+                slot.tidar_parents.clear();
+                slot.tidar_blocks.clear();
+                if (slot.state == SLOT_STATE_GENERATING && slot.task) {
+                    slot.tidar_pending_draft = common_speculative_tidar_extract_draft(
+                            spec.get(), params_base.speculative, t_nv, (int32_t) n_accepted, slot.sampled, t_blocks, slot.id);
                 }
             }
 

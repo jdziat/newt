@@ -12,6 +12,7 @@
 #include "llama-dflash.h"
 #include "llama-deagle.h"
 #include "llama-dsv4.h"
+#include "llama-tidar.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -128,7 +129,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"mirror-sd",      COMMON_SPECULATIVE_TYPE_SDHC},
     {"peagle",         COMMON_SPECULATIVE_TYPE_PEAGLE},
     {"p_eagle",        COMMON_SPECULATIVE_TYPE_PEAGLE},
-    {"p-eagle",        COMMON_SPECULATIVE_TYPE_PEAGLE}
+    {"p-eagle",        COMMON_SPECULATIVE_TYPE_PEAGLE},
+    {"tidar",          COMMON_SPECULATIVE_TYPE_TIDAR}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -6681,6 +6683,315 @@ struct common_speculative_state_dspark : public common_speculative_state {
     }
 };
 
+// ---------------------------------------------------------------------------
+// TiDAR (arXiv:2511.08923) + S2D2 Single-Forward Checkpointed Block-Diffusion
+//
+// Runs one forward pass of Q <= q_budget tokens (default 64, <= GGML_TREE_MAX_NODES):
+//   [ verify_tokens (V = 1 + D, causal) | K parallel bidirectional MASK blocks ]
+// Each checkpoint block b anchored at a_b in [0..V-1] attends causally to committed
+// prefix + verify[0..a_b] and bidirectionally within block b, at exact RoPE positions
+// [pos0 + 1 + a_b .. pos0 + a_b + len_b]. After verification accepts A drafts + bonus
+// token t_bonus, llama_commit_spec_tree() keeps only verify[0..A] in O(1) and drops
+// rejected verify cells + all temporary MASK cells. Next drafts are extracted from the
+// largest checkpoint block with a_b <= A (skipping (A - a_b) + 1 rows) using either:
+//   - EAGLE-4 SLRH (--spec-lowrank-head) on final-norm hidden states t_layer_inp[n_layer]
+//     (avoids computing full LM head on the M MASK rows), or
+//   - exact full-vocab logits when no .slrh head is loaded.
+// ---------------------------------------------------------------------------
+struct common_speculative_state_tidar : public common_speculative_state {
+    llama_context * ctx_tgt   = nullptr;
+    int32_t         seq_id    = 0;
+    int32_t         n_layer   = 0;
+    int32_t         n_embd    = 0;
+    int32_t         n_vocab   = 0;
+    llama_token     mask_tok  = 201818;
+    int32_t         q_budget  = 64;
+    int32_t         d_max_def = 12;
+    bool            exact_mode = false;
+    bool            use_slrh   = false;
+
+    llama_tidar_s2d2_state s2d2{};
+    int32_t last_n_draft    = 0;
+    int32_t last_n_accepted = -1;
+
+    static bool parse_env_i32(const char * name, int32_t & out) {
+        const char * e = std::getenv(name);
+        if (!e || e[0] == '\0') {
+            return false;
+        }
+        char * end = nullptr;
+        errno = 0;
+        const long v = std::strtol(e, &end, 10);
+        if (end == e || errno == ERANGE || v < INT32_MIN || v > INT32_MAX) {
+            return false;
+        }
+        out = (int32_t) v;
+        return true;
+    }
+
+    common_speculative_state_tidar(
+            enum common_speculative_type      type,
+            llama_context                   * ctx_tgt,
+            const common_params_speculative & params,
+            int32_t                           seq_id = 0)
+        : common_speculative_state(type), ctx_tgt(ctx_tgt), seq_id(seq_id) {
+        const auto * model = llama_get_model(ctx_tgt);
+        const auto * vocab = llama_model_get_vocab(model);
+        n_layer = (int32_t) llama_model_n_layer(model);
+        n_embd  = (int32_t) llama_model_n_embd(model);
+        n_vocab = vocab ? (int32_t) llama_vocab_n_tokens(vocab) : 0;
+
+        // Default mask token: env override, else Muse reserved 201818 (if in vocab), else EOS
+        mask_tok = (llama_token) std::max<int32_t>(0, n_vocab - 1);
+        if (n_vocab > 201818) {
+            mask_tok = (llama_token) 201818;
+        } else if (vocab) {
+            const llama_token eos = llama_vocab_eos(vocab);
+            if (eos >= 0) {
+                mask_tok = eos;
+            }
+        }
+        int32_t env_val = 0;
+        if (parse_env_i32("LLAMA_TIDAR_MASK_TOKEN", env_val) && env_val >= 0 && env_val < n_vocab) {
+            mask_tok = (llama_token) env_val;
+        }
+        if (parse_env_i32("LLAMA_TIDAR_Q_BUDGET", env_val)) {
+            q_budget = std::clamp<int32_t>(env_val, 8, GGML_TREE_MAX_NODES);
+        }
+        if (const char * e = std::getenv("LLAMA_TIDAR_EXACT")) {
+            exact_mode = (e[0] != '\0' && e[0] != '0');
+        }
+        d_max_def = exact_mode ? 6 : 12;
+        if (params.n_max_set && params.draft.n_max > 0) {
+            d_max_def = std::clamp<int32_t>(params.draft.n_max, 1, 31);
+        }
+        const char * env_lr = std::getenv("LLAMA_LOWRANK_HEAD_PATH");
+        use_slrh = !params.lowrank_head_path.empty() || (env_lr != nullptr && env_lr[0] != '\0');
+        if (use_slrh && n_layer > 0) {
+            // Tap final-norm hidden states [Q, n_embd] so model.output only runs on V verify rows
+            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) n_layer, true);
+        }
+
+        llama_tidar_s2d2_config scfg = llama_tidar_s2d2_default_config(/*training_free_mode=*/false);
+        const char * env_s2d2 = std::getenv("LLAMA_TIDAR_S2D2");
+        scfg.enabled = (env_s2d2 != nullptr && env_s2d2[0] != '\0' && env_s2d2[0] != '0');
+        scfg.d_min   = 2;
+        scfg.d_max   = d_max_def;
+        scfg.d_init  = d_max_def;
+        llama_tidar_s2d2_init(&s2d2, &scfg);
+
+        LOG_INF("%s: initialized single-forward TiDAR (mask_tok=%d, q_budget=%d, d_max=%d, exact=%d, slrh=%d, s2d2=%d)\n",
+                __func__, (int) mask_tok, q_budget, d_max_def, (int) exact_mode, (int) use_slrh, (int) scfg.enabled);
+    }
+
+    void begin(const llama_tokens & prompt) override {
+        GGML_UNUSED(prompt);
+        last_n_draft    = 0;
+        last_n_accepted = -1;
+        llama_tidar_s2d2_reset(&s2d2);
+    }
+
+    int32_t draft_max(const common_params_speculative & params, int32_t max_allowed) const {
+        int32_t d = s2d2.cfg.enabled ? s2d2.current_d : d_max_def;
+        if (params.n_max_set && params.draft.n_max > 0) {
+            d = std::min<int32_t>(d, params.draft.n_max);
+        }
+        if (max_allowed > 0) {
+            d = std::min<int32_t>(d, max_allowed);
+        }
+        return std::max<int32_t>(1, std::min<int32_t>(d, std::max<int32_t>(1, q_budget / 2)));
+    }
+
+    int32_t plan_blocks(
+            const common_params_speculative             & params,
+            int32_t                                       n_verify,
+            int32_t                                       ctx_rem,
+            std::vector<common_speculative_tidar_block> & out_blocks) const {
+        out_blocks.clear();
+        if (n_verify <= 0 || ctx_rem <= n_verify + 2) {
+            return 0;
+        }
+        const int32_t q_lim = std::min<int32_t>(q_budget, std::min<int32_t>(GGML_TREE_MAX_NODES, ctx_rem));
+        const int32_t m_rem = q_lim - n_verify;
+        if (m_rem < 2) {
+            return 0;
+        }
+        const int32_t d_want = draft_max(params, m_rem - 1);
+
+        // Cold start (V == 1): single bidirectional block of length min(d_want + 1, m_rem) anchored at 0
+        if (n_verify == 1) {
+            const int32_t blen = std::min<int32_t>(d_want + 1, m_rem);
+            out_blocks.push_back({ /*anchor=*/0, /*len=*/blen, {} });
+            return blen;
+        }
+
+        // Exact multi-slot TiDAR (one block per possible A in 0..V-1) when requested and fits in budget
+        if (exact_mode && n_verify * 2 <= m_rem) {
+            const int32_t per_len = std::min<int32_t>(d_want + 1, m_rem / n_verify);
+            int32_t off = n_verify;
+            for (int32_t a = 0; a < n_verify && off + per_len <= q_lim; ++a) {
+                out_blocks.push_back({ a, per_len, {} });
+                off += per_len;
+            }
+            return off - n_verify;
+        }
+
+        // Checkpointed multi-block TiDAR:
+        // Spread K checkpoints across [0 .. n_verify - 1], always including 0 and n_verify - 1.
+        const int32_t min_blen = std::min<int32_t>(d_want + 1, std::max<int32_t>(4, m_rem));
+        int32_t k_blocks = std::clamp<int32_t>(m_rem / std::max<int32_t>(6, min_blen - 1), 1, std::min<int32_t>(n_verify, 8));
+        if (k_blocks == 1 && m_rem >= 12 && n_verify >= 2) {
+            k_blocks = 2;
+        }
+
+        std::vector<int32_t> anchors;
+        anchors.reserve((size_t) k_blocks);
+        if (k_blocks == 1) {
+            anchors.push_back(0);
+        } else {
+            for (int32_t b = 0; b < k_blocks; ++b) {
+                const int32_t a = (int32_t) std::lround((double) b * (double) (n_verify - 1) / (double) (k_blocks - 1));
+                if (anchors.empty() || a > anchors.back()) {
+                    anchors.push_back(a);
+                }
+            }
+            if (anchors.back() != n_verify - 1) {
+                anchors.back() = n_verify - 1;
+            }
+        }
+
+        const int32_t k_eff    = (int32_t) anchors.size();
+        const int32_t base_len = m_rem / k_eff;
+        const int32_t extra    = m_rem % k_eff;
+        int32_t off = n_verify;
+        for (int32_t b = 0; b < k_eff; ++b) {
+            int32_t blen = base_len + ((b >= k_eff - extra) ? 1 : 0);
+            const int32_t max_gap = (b + 1 < k_eff) ? (anchors[b + 1] - anchors[b] - 1) : 0;
+            const int32_t cap_len = d_want + 1 + max_gap;
+            blen = std::min<int32_t>(blen, std::min<int32_t>(cap_len, q_lim - off));
+            if (blen < 2) {
+                break;
+            }
+            out_blocks.push_back({ anchors[b], blen, {} });
+            off += blen;
+        }
+        return off - n_verify;
+    }
+
+    llama_tokens extract_draft(
+            const common_params_speculative                   & params,
+            const llama_lowrank_head                          * slrh,
+            int32_t                                             n_verify,
+            int32_t                                             n_accepted,
+            llama_token                                         t_bonus,
+            const std::vector<common_speculative_tidar_block> & blocks) {
+        GGML_UNUSED(t_bonus);
+        llama_tokens res;
+        if (blocks.empty() || n_verify <= 0) {
+            return res;
+        }
+
+        // Select the largest checkpoint block with anchor <= n_accepted
+        const common_speculative_tidar_block * chosen = &blocks[0];
+        for (const auto & blk : blocks) {
+            if (blk.anchor <= n_accepted) {
+                chosen = &blk;
+            } else {
+                break;
+            }
+        }
+
+        // Position alignment:
+        //   block slot j is at pos = pos0 + 1 + chosen->anchor + j.
+        //   t_bonus is at pos = pos0 + 1 + n_accepted.
+        //   Next draft d'_0 belongs at pos = pos0 + 2 + n_accepted, so j0 = (n_accepted - chosen->anchor) + 1.
+        const int32_t j0    = (n_accepted - chosen->anchor) + 1;
+        if (j0 < 0) {
+            return res;
+        }
+        const int32_t avail = std::min<int32_t>(chosen->len, (int32_t) chosen->rows.size()) - j0;
+        const int32_t d_cap = draft_max(params, avail);
+        const int32_t n_out = std::min<int32_t>(avail, d_cap);
+        if (n_out <= 0) {
+            return res;
+        }
+
+        res.reserve((size_t) n_out);
+        float sum_conf = 0.0f;
+
+        if (use_slrh && slrh != nullptr && n_layer > 0 && n_embd > 0) {
+            const float * h_all = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) n_layer);
+            if (h_all != nullptr) {
+                std::vector<float>   h_gather((size_t) n_out * (size_t) n_embd);
+                std::vector<int32_t> top_ids((size_t) n_out, 0);
+                std::vector<float>   top_vals((size_t) n_out, 0.0f);
+                bool rows_ok = true;
+                for (int32_t i = 0; i < n_out; ++i) {
+                    const int32_t r = chosen->rows[(size_t) (j0 + i)];
+                    if (r < 0) {
+                        rows_ok = false;
+                        break;
+                    }
+                    std::memcpy(h_gather.data() + (size_t) i * (size_t) n_embd,
+                                h_all + (size_t) r * (size_t) n_embd,
+                                (size_t) n_embd * sizeof(float));
+                }
+                if (rows_ok && llama_lowrank_head_topk_f32(slrh, h_gather.data(), n_out, 1, top_ids.data(), top_vals.data(), nullptr, 0)) {
+                    for (int32_t i = 0; i < n_out; ++i) {
+                        res.push_back((llama_token) top_ids[(size_t) i]);
+                    }
+                    sum_conf = 0.75f * (float) n_out;
+                }
+            }
+        }
+
+        if (res.empty() && n_vocab > 0) {
+            for (int32_t i = 0; i < n_out; ++i) {
+                const int32_t r = chosen->rows[(size_t) (j0 + i)];
+                const float * lg = (r >= 0) ? llama_get_logits_ith(ctx_tgt, r) : nullptr;
+                if (!lg) {
+                    break;
+                }
+                int32_t best_id = 0;
+                float   best_v  = lg[0];
+                for (int32_t v = 1; v < n_vocab; ++v) {
+                    if (lg[v] > best_v) {
+                        best_v  = lg[v];
+                        best_id = v;
+                    }
+                }
+                res.push_back((llama_token) best_id);
+                sum_conf += 0.75f;
+            }
+        }
+
+        if (s2d2.cfg.enabled && n_verify > 1) {
+            const float acc_ratio = (float) n_accepted / (float) std::max<int32_t>(1, n_verify - 1);
+            const float mean_conf = res.empty() ? 0.0f : (sum_conf / (float) res.size());
+            llama_tidar_s2d2_update(&s2d2, acc_ratio, mean_conf);
+        }
+
+        last_n_accepted = n_accepted;
+        last_n_draft    = (int32_t) res.size();
+        return res;
+    }
+
+    void draft(
+            const common_params_speculative & params,
+            const llama_tokens              & prompt_tgt,
+            llama_token                       id_last,
+            llama_tokens                    & result) override {
+        GGML_UNUSED(params);
+        GGML_UNUSED(prompt_tgt);
+        GGML_UNUSED(id_last);
+        result.clear();
+    }
+
+    void accept(uint16_t n_accepted) override {
+        last_n_accepted = (int32_t) n_accepted;
+    }
+};
+
 struct common_speculative_state_pearl : public common_speculative_state {
     llama_context                            * ctx_tgt   = nullptr;
     std::unique_ptr<common_speculative_impl>   inner;
@@ -7755,6 +8066,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_PEARL:          return "pearl";
         case COMMON_SPECULATIVE_TYPE_SDHC:           return "sdhc";
         case COMMON_SPECULATIVE_TYPE_PEAGLE:         return "peagle";
+        case COMMON_SPECULATIVE_TYPE_TIDAR:          return "tidar";
         case COMMON_SPECULATIVE_TYPE_SUFFIX:         return "suffix";
         case COMMON_SPECULATIVE_TYPE_AUTO:           return "auto";
         default:                                     return "unknown";
@@ -7857,6 +8169,10 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 if (spec->draft.tree_nodes > 1) {
                     n_max = std::max(n_max, spec->draft.tree_nodes - 1);
                 }
+                break;
+            case COMMON_SPECULATIVE_TYPE_TIDAR:
+                // Reserve enough output slots for single-forward [V verify | M MASK] when SLRH is not active
+                n_max = std::max(n_max, std::max(64, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -8191,7 +8507,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 24);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 25);
         llama_context * ctx_tgt = params.draft.ctx_tgt;
         llama_context * ctx_dft = params.draft.ctx_dft;
         if ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_AUTO)) && ctx_tgt &&
@@ -8236,6 +8552,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_PEARL,          ctx_tgt != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SDHC,           ctx_tgt != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_PEAGLE,         ctx_tgt != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_TIDAR,          ctx_tgt != nullptr);
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -8367,7 +8684,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                            c.type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
                            c.type == COMMON_SPECULATIVE_TYPE_MEDUSA         ||
                            c.type == COMMON_SPECULATIVE_TYPE_DEAGLE         ||
-                           c.type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF;
+                           c.type == COMMON_SPECULATIVE_TYPE_ZAYA_DIFF      ||
+                           c.type == COMMON_SPECULATIVE_TYPE_TIDAR;
                 });
                 impls.push_back(
                         std::make_unique<common_speculative_impl_suffix>(config.params, n_seq, has_neural));
@@ -8445,6 +8763,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_PEAGLE: {
                 impls.push_back(std::make_unique<common_speculative_state_peagle>(
                         config.type, params.draft.ctx_tgt, params));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_TIDAR: {
+                impls.push_back(std::make_unique<common_speculative_state_tidar>(
+                        config.type, params.draft.ctx_tgt, params, 0));
                 break;
             }
             default:
@@ -8991,6 +9314,80 @@ llama_tokens common_speculative_zaya_single_forward(
     const int32_t n_canvas = std::max<int32_t>(0, n_raw - n_verify);
     return common_speculative_zaya_sf_draft_from_canvas(
             spec, params, n_verify, n_canvas, n_accepted, t_bonus, n_draft);
+}
+
+static common_speculative_state_tidar * find_tidar_impl(const common_speculative * spec) {
+    if (!spec) {
+        return nullptr;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_TIDAR) {
+            return static_cast<common_speculative_state_tidar *>(impl.get());
+        }
+    }
+    return nullptr;
+}
+
+bool common_speculative_is_tidar(const common_speculative * spec) {
+    return find_tidar_impl(spec) != nullptr;
+}
+
+llama_token common_speculative_tidar_mask_token(const common_speculative * spec) {
+    auto * t = find_tidar_impl(spec);
+    return t ? t->mask_tok : (llama_token) -1;
+}
+
+bool common_speculative_tidar_uses_slrh(const common_speculative * spec) {
+    auto * t = find_tidar_impl(spec);
+    return t != nullptr && t->use_slrh && spec->lowrank_head != nullptr;
+}
+
+int32_t common_speculative_tidar_draft_max(
+        const common_speculative        * spec,
+        const common_params_speculative & params,
+        int32_t                           max_allowed) {
+    auto * t = find_tidar_impl(spec);
+    return t ? t->draft_max(params, max_allowed) : 0;
+}
+
+int32_t common_speculative_tidar_plan_blocks(
+        const common_speculative                    * spec,
+        const common_params_speculative             & params,
+        int32_t                                       n_verify,
+        int32_t                                       ctx_rem,
+        std::vector<common_speculative_tidar_block> & out_blocks) {
+    auto * t = find_tidar_impl(spec);
+    return t ? t->plan_blocks(params, n_verify, ctx_rem, out_blocks) : 0;
+}
+
+llama_tokens common_speculative_tidar_extract_draft(
+        common_speculative                                * spec,
+        const common_params_speculative                   & params,
+        int32_t                                             n_verify,
+        int32_t                                             n_accepted,
+        llama_token                                         t_bonus,
+        const std::vector<common_speculative_tidar_block> & blocks,
+        llama_seq_id                                        seq_id) {
+    auto * t = find_tidar_impl(spec);
+    if (!t) {
+        return {};
+    }
+    llama_tokens res;
+    {
+        common_time_meas tm(t->t_draft_us, !t->gen_perf);
+        res = t->extract_draft(params, spec->lowrank_head.get(), n_verify, n_accepted, t_bonus, blocks);
+        t->n_call_draft++;
+    }
+    if (!res.empty()) {
+        if (seq_id >= 0 && (size_t) seq_id < spec->impl_last.size()) {
+            spec->impl_last[(size_t) seq_id] = t;
+        } else if (!spec->impl_last.empty()) {
+            spec->impl_last[0] = t;
+        }
+        t->n_gen_drafts++;
+        t->n_gen_tokens += res.size();
+    }
+    return res;
 }
 
 static common_speculative_state_pearl * find_pearl_impl(const common_speculative * spec) {

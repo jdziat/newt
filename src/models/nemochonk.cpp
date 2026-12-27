@@ -461,7 +461,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * conv_out = ggml_ssm_conv(ctx0, conv, l.ssm_conv1d);
     if (s == 1 && inp->mctx->get_spec_tree_n() > 0 && inp->mctx->get_spec_tree_n() == t) {
-        ggml_set_tree_parents(conv_out, inp->mctx->get_spec_tree_parents(), inp->mctx->get_spec_tree_n());
+        const int32_t n_tree = inp->mctx->get_spec_tree_n();
+        std::vector<int32_t> rec_buf;
+        const int32_t * rec_parents = llm_resolve_recurrent_tree_parents(
+                inp->mctx->get_spec_tree_parents(), n_tree, rec_buf);
+        ggml_set_tree_parents(conv_out, rec_parents, n_tree);
         inp->tree_conv_nodes.push_back({ conv_out, 1 });
     }
     auto * mixed = ggml_silu(ctx0, conv_out);
