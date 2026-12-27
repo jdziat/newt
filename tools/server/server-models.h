@@ -353,8 +353,19 @@ private:
     float       image_lora_scale = 1.0f;
     std::string video_model_name;
     std::string settings_path;
+
+    // router-level KV cache compression defaults (persisted in router settings JSON)
+    std::string kv_cache_type_k;
+    std::string kv_cache_type_v;
+    int32_t     kv_sink   = -1;
+    int32_t     kv_recent = -1;
+    std::string oscar_rot_path;
+    std::string duo_attn_mask_path;
+    std::string kv_2kb_adapter_path;
+
     void load_settings();
     void load_image_settings(const json & from_file);
+    void load_kv_settings(const json & from_file);
     bool persist_settings(const json & patch, std::string & err);
 
     // request queue (models_max) and memory accounting
@@ -415,6 +426,18 @@ public:
 
     std::string video_model();
     bool set_video_model(const std::string & name, std::string & err);
+
+    struct kv_settings_t {
+        std::string cache_type_k;
+        std::string cache_type_v;
+        int32_t     kv_sink   = -1;
+        int32_t     kv_recent = -1;
+        std::string oscar_rot_path;
+        std::string duo_attn_mask_path;
+        std::string kv_2kb_adapter_path;
+    };
+    kv_settings_t kv_settings();
+    bool          set_kv_settings(const kv_settings_t & s, std::string & err);
 
     std::vector<std::string> unload_all_and_wait();
 

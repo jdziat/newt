@@ -1402,6 +1402,66 @@ void server_models::load(const std::string & name, const load_options & opts) {
             const size_t eq = kv.find('=');
             set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
         }
+
+        // Apply router-level KV cache compression defaults unless explicitly set by CLI flag or env var
+        if (opts.role == SERVER_ROLE_INSTANCE) {
+            const auto has_flag = [&](const char * a, const char * b) {
+                for (const auto & arg : child_args) {
+                    if (arg == a || (b && arg == b)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const auto has_env = [&](const char * key) {
+                const std::string prefix = std::string(key) + "=";
+                for (const auto & entry : child_env) {
+                    if (entry.rfind(prefix, 0) == 0 && entry.size() > prefix.size()) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const auto is_extreme_kv = [](const std::string & t) {
+                return t == "oscar2" || t == "tq2_qjl" || t == "tq3_qjl";
+            };
+            bool applied_extreme_kv = false;
+            if (!kv_cache_type_k.empty() && !has_flag("-ctk", "--cache-type-k") && !has_env("LLAMA_ARG_CACHE_TYPE_K")) {
+                child_args.push_back("-ctk");
+                child_args.push_back(kv_cache_type_k);
+                applied_extreme_kv = applied_extreme_kv || is_extreme_kv(kv_cache_type_k);
+            }
+            if (!kv_cache_type_v.empty() && !has_flag("-ctv", "--cache-type-v") && !has_env("LLAMA_ARG_CACHE_TYPE_V")) {
+                child_args.push_back("-ctv");
+                child_args.push_back(kv_cache_type_v);
+                applied_extreme_kv = applied_extreme_kv || is_extreme_kv(kv_cache_type_v);
+            }
+            if (kv_sink >= 0 && !has_flag("--kv-sink", nullptr) && !has_env("LLAMA_ARG_KV_SINK")) {
+                child_args.push_back("--kv-sink");
+                child_args.push_back(std::to_string(kv_sink));
+            }
+            if (kv_recent >= 0 && !has_flag("--kv-recent", nullptr) && !has_env("LLAMA_ARG_KV_RECENT")) {
+                child_args.push_back("--kv-recent");
+                child_args.push_back(std::to_string(kv_recent));
+            }
+            if (!oscar_rot_path.empty() && !has_flag("--oscar-rot", nullptr) && !has_env("LLAMA_ARG_OSCAR_ROT")) {
+                child_args.push_back("--oscar-rot");
+                child_args.push_back(oscar_rot_path);
+            }
+            if (!duo_attn_mask_path.empty() && !has_flag("--duo-attn-mask", nullptr) && !has_env("LLAMA_ARG_DUO_ATTN_MASK")) {
+                child_args.push_back("--duo-attn-mask");
+                child_args.push_back(duo_attn_mask_path);
+            }
+            if (!kv_2kb_adapter_path.empty() && !has_flag("--kv-2kb-adapter", nullptr) && !has_env("LLAMA_ARG_KV_2KB_ADAPTER")) {
+                child_args.push_back("--kv-2kb-adapter");
+                child_args.push_back(kv_2kb_adapter_path);
+                applied_extreme_kv = true;
+            }
+            if (applied_extreme_kv && !has_flag("-fa", "--flash-attn") && !has_env("LLAMA_ARG_FLASH_ATTN")) {
+                child_args.push_back("-fa");
+                child_args.push_back("on");
+            }
+        }
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
 
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
@@ -1933,6 +1993,7 @@ void server_models::load_settings() {
         }
     }
     load_image_settings(file_json);
+    load_kv_settings(file_json);
     const std::string from_file = file_json.value("default_model", std::string());
     const char * seed = getenv("LLAMA_DEFAULT_MODEL");
     const std::string want = !from_file.empty() ? from_file : (seed ? std::string(seed) : std::string());
@@ -1980,6 +2041,75 @@ bool server_models::set_video_model(const std::string & name, std::string & err)
         video_model_name = name;
     }
     return persist_settings(json{{"video_model", name}}, err);
+}
+
+void server_models::load_kv_settings(const json & from_file) {
+    auto read_str = [&](const char * key) -> std::string {
+        return (from_file.contains(key) && from_file.at(key).is_string())
+            ? from_file.at(key).get<std::string>() : std::string();
+    };
+    auto read_i32 = [&](const char * key) -> int32_t {
+        if (!from_file.contains(key) || !from_file.at(key).is_number_integer()) {
+            return -1;
+        }
+        const int64_t v = from_file.at(key).get<int64_t>();
+        if (v < -1 || v > INT32_MAX) {
+            return -1;
+        }
+        return (int32_t) v;
+    };
+    kv_settings_t s;
+    s.cache_type_k        = read_str("kv_cache_type_k");
+    s.cache_type_v        = read_str("kv_cache_type_v");
+    s.kv_sink             = read_i32("kv_sink");
+    s.kv_recent           = read_i32("kv_recent");
+    s.oscar_rot_path      = read_str("oscar_rot_path");
+    s.duo_attn_mask_path  = read_str("duo_attn_mask_path");
+    s.kv_2kb_adapter_path = read_str("kv_2kb_adapter_path");
+
+    std::lock_guard<std::mutex> lk(mutex);
+    kv_cache_type_k     = s.cache_type_k;
+    kv_cache_type_v     = s.cache_type_v;
+    kv_sink             = s.kv_sink;
+    kv_recent           = s.kv_recent;
+    oscar_rot_path      = s.oscar_rot_path;
+    duo_attn_mask_path  = s.duo_attn_mask_path;
+    kv_2kb_adapter_path = s.kv_2kb_adapter_path;
+}
+
+server_models::kv_settings_t server_models::kv_settings() {
+    std::lock_guard<std::mutex> lk(mutex);
+    kv_settings_t out;
+    out.cache_type_k        = kv_cache_type_k;
+    out.cache_type_v        = kv_cache_type_v;
+    out.kv_sink             = kv_sink;
+    out.kv_recent           = kv_recent;
+    out.oscar_rot_path      = oscar_rot_path;
+    out.duo_attn_mask_path  = duo_attn_mask_path;
+    out.kv_2kb_adapter_path = kv_2kb_adapter_path;
+    return out;
+}
+
+bool server_models::set_kv_settings(const kv_settings_t & s, std::string & err) {
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        kv_cache_type_k     = s.cache_type_k;
+        kv_cache_type_v     = s.cache_type_v;
+        kv_sink             = s.kv_sink;
+        kv_recent           = s.kv_recent;
+        oscar_rot_path      = s.oscar_rot_path;
+        duo_attn_mask_path  = s.duo_attn_mask_path;
+        kv_2kb_adapter_path = s.kv_2kb_adapter_path;
+    }
+    json patch = json::object();
+    patch["kv_cache_type_k"]     = s.cache_type_k;
+    patch["kv_cache_type_v"]     = s.cache_type_v;
+    patch["kv_sink"]             = s.kv_sink;
+    patch["kv_recent"]           = s.kv_recent;
+    patch["oscar_rot_path"]      = s.oscar_rot_path;
+    patch["duo_attn_mask_path"]  = s.duo_attn_mask_path;
+    patch["kv_2kb_adapter_path"] = s.kv_2kb_adapter_path;
+    return persist_settings(patch, err);
 }
 
 server_models::image_settings_t server_models::image_settings() {
@@ -3363,15 +3493,23 @@ void server_models_routes::init_routes() {
     };
 
     auto settings_body = [this]() {
-        const std::string d = models.default_model();
-        const auto img = models.image_settings();
+        const std::string d   = models.default_model();
+        const auto img        = models.image_settings();
         const std::string vid = models.video_model();
+        const auto kv         = models.kv_settings();
         return json{
-            {"default_model",    d.empty() ? json(nullptr) : json(d)},
-            {"image_model",      img.model.empty() ? json(nullptr) : json(img.model)},
-            {"image_lora",       img.lora.empty()  ? json(nullptr) : json(img.lora)},
-            {"image_lora_scale", img.scale},
-            {"video_model",      vid.empty() ? json(nullptr) : json(vid)},
+            {"default_model",       d.empty()                      ? json(nullptr) : json(d)},
+            {"image_model",         img.model.empty()              ? json(nullptr) : json(img.model)},
+            {"image_lora",          img.lora.empty()               ? json(nullptr) : json(img.lora)},
+            {"image_lora_scale",    img.scale},
+            {"video_model",         vid.empty()                    ? json(nullptr) : json(vid)},
+            {"kv_cache_type_k",     kv.cache_type_k.empty()        ? json(nullptr) : json(kv.cache_type_k)},
+            {"kv_cache_type_v",     kv.cache_type_v.empty()        ? json(nullptr) : json(kv.cache_type_v)},
+            {"kv_sink",             kv.kv_sink},
+            {"kv_recent",           kv.kv_recent},
+            {"oscar_rot_path",      kv.oscar_rot_path.empty()      ? json(nullptr) : json(kv.oscar_rot_path)},
+            {"duo_attn_mask_path",  kv.duo_attn_mask_path.empty()  ? json(nullptr) : json(kv.duo_attn_mask_path)},
+            {"kv_2kb_adapter_path", kv.kv_2kb_adapter_path.empty() ? json(nullptr) : json(kv.kv_2kb_adapter_path)},
         };
     };
 
@@ -3393,12 +3531,18 @@ void server_models_routes::init_routes() {
             res_err(res, format_error_response("request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        static const char * known[] = {"default_model", "image_model", "image_lora", "image_lora_scale", "video_model"};
+        static const char * known[] = {
+            "default_model", "image_model", "image_lora", "image_lora_scale", "video_model",
+            "kv_cache_type_k", "kv_cache_type_v", "kv_sink", "kv_recent",
+            "oscar_rot_path", "duo_attn_mask_path", "kv_2kb_adapter_path",
+        };
         bool any = false;
         for (const char * k : known) { any = any || body.contains(k); }
         if (!any) {
-            res_err(res, format_error_response("request body names none of: default_model, image_model, image_lora, image_lora_scale, video_model",
-                                               ERROR_TYPE_INVALID_REQUEST));
+            res_err(res, format_error_response(
+                    "request body names none of: default_model, image_model, image_lora, image_lora_scale, video_model, "
+                    "kv_cache_type_k, kv_cache_type_v, kv_sink, kv_recent, oscar_rot_path, duo_attn_mask_path, kv_2kb_adapter_path",
+                    ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
         std::string err;
@@ -3448,6 +3592,63 @@ void server_models_routes::init_routes() {
             }
             const std::string vname = body["video_model"].is_null() ? std::string() : body["video_model"].get<std::string>();
             if (!models.set_video_model(vname, err)) {
+                res_err(res, format_error_response(err, ERROR_TYPE_SERVER));
+                return res;
+            }
+        }
+        if (body.contains("kv_cache_type_k") || body.contains("kv_cache_type_v") ||
+            body.contains("kv_sink") || body.contains("kv_recent") ||
+            body.contains("oscar_rot_path") || body.contains("duo_attn_mask_path") ||
+            body.contains("kv_2kb_adapter_path")) {
+            auto kv = models.kv_settings();
+            const auto valid_kv_type = [](const std::string & t) {
+                return t.empty() || t == "f32" || t == "f16" || t == "bf16" || t == "f8_e4m3" ||
+                       t == "q8_0" || t == "q4_0" || t == "q4_1" || t == "q5_0" || t == "q5_1" ||
+                       t == "iq4_nl" || t == "tq3_0" || t == "tq3_qjl" || t == "tq2_qjl" || t == "oscar2";
+            };
+            auto read_opt_str = [&](const char * key, std::string & dst) -> bool {
+                if (!body.contains(key)) return true;
+                if (!(body.at(key).is_string() || body.at(key).is_null())) {
+                    res_err(res, format_error_response(std::string("'") + key + "' must be a string or null", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                dst = body.at(key).is_null() ? std::string() : body.at(key).get<std::string>();
+                return true;
+            };
+            if (!read_opt_str("kv_cache_type_k", kv.cache_type_k)) return res;
+            if (!read_opt_str("kv_cache_type_v", kv.cache_type_v)) return res;
+            if (!valid_kv_type(kv.cache_type_k) || !valid_kv_type(kv.cache_type_v)) {
+                res_err(res, format_error_response("unsupported KV cache type (use f16, f8_e4m3, q8_0, tq3_qjl, tq2_qjl, oscar2, etc.)", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (body.contains("kv_sink")) {
+                if (!(body.at("kv_sink").is_number_integer() || body.at("kv_sink").is_null())) {
+                    res_err(res, format_error_response("'kv_sink' must be an integer or null", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                const int64_t v = body.at("kv_sink").is_null() ? -1 : body.at("kv_sink").get<int64_t>();
+                if (v < -1 || v > INT32_MAX) {
+                    res_err(res, format_error_response("'kv_sink' must be in [-1, 2147483647] (-1 = auto, 0 = disabled)", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                kv.kv_sink = (int32_t) v;
+            }
+            if (body.contains("kv_recent")) {
+                if (!(body.at("kv_recent").is_number_integer() || body.at("kv_recent").is_null())) {
+                    res_err(res, format_error_response("'kv_recent' must be an integer or null", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                const int64_t v = body.at("kv_recent").is_null() ? -1 : body.at("kv_recent").get<int64_t>();
+                if (v < -1 || v > INT32_MAX) {
+                    res_err(res, format_error_response("'kv_recent' must be in [-1, 2147483647] (-1 = auto, 0 = disabled)", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                kv.kv_recent = (int32_t) v;
+            }
+            if (!read_opt_str("oscar_rot_path", kv.oscar_rot_path)) return res;
+            if (!read_opt_str("duo_attn_mask_path", kv.duo_attn_mask_path)) return res;
+            if (!read_opt_str("kv_2kb_adapter_path", kv.kv_2kb_adapter_path)) return res;
+            if (!models.set_kv_settings(kv, err)) {
                 res_err(res, format_error_response(err, ERROR_TYPE_SERVER));
                 return res;
             }

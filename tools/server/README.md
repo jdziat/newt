@@ -68,8 +68,15 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-kvo, --kv-offload, -nkvo, --no-kv-offload` | whether to enable KV cache offloading (default: enabled)<br/>(env: LLAMA_ARG_KV_OFFLOAD) |
 | `--repack, -nr, --no-repack` | whether to enable weight repacking (default: enabled)<br/>(env: LLAMA_ARG_REPACK) |
 | `--no-host` | bypass host buffer allowing extra buffers to be used<br/>(env: LLAMA_ARG_NO_HOST) |
-| `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |
-| `-ctv, --cache-type-v TYPE` | KV cache data type for V<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_V) |
+| `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, tq3_0, tq3_qjl, tq2_qjl, oscar2<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |
+| `-ctv, --cache-type-v TYPE` | KV cache data type for V<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, tq3_0, tq3_qjl, tq2_qjl, oscar2<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_V) |
+| `--kv-sink N` | Number of initial sink tokens kept in exact FP16 for compressed KV / 2KB Token (`-1` = auto 4, `0` = disabled)<br/>(env: LLAMA_ARG_KV_SINK) |
+| `--kv-recent N` | Number of most recent tokens kept in exact FP16 for compressed KV / 2KB Token (`-1` = auto 64, `0` = disabled)<br/>(env: LLAMA_ARG_KV_RECENT) |
+| `--oscar-rot PATH` | Path to calibrated `.oscar` per-layer orthogonal rotations (`llama-kv-calibrate --mode oscar`)<br/>(env: LLAMA_ARG_OSCAR_ROT) |
+| `--duo-attn-mask PATH` | Path to DuoAttention `.json` per-head retrieval scores (`llama-kv-calibrate --mode duo`)<br/>(env: LLAMA_ARG_DUO_ATTN_MASK) |
+| `--duo-sink N` | DuoAttention streaming head sink tokens (default: 4)<br/>(env: LLAMA_ARG_DUO_SINK) |
+| `--duo-window N` | DuoAttention streaming head sliding window size (default: 128)<br/>(env: LLAMA_ARG_DUO_WINDOW) |
+| `--kv-2kb-adapter PATH` | Path to 2KB Token `.2kb` cross-layer shared INT4 KV cache adapter (`llama-kv-calibrate --mode 2kb`)<br/>(env: LLAMA_ARG_KV_2KB_ADAPTER) |
 | `--rpc SERVERS` | comma-separated list of RPC servers (host:port)<br/>(env: LLAMA_ARG_RPC) |
 | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>- dio: use DirectIO if available<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
 | `-lzm, --lazy-mode MODE` | on-demand reading of certain tensors, for example per-layer embeddings (default: auto)<br/>- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)<br/>- auto: on, but only for tensors larger than 4 GiB<br/>- off: always keep them resident<br/>(env: LLAMA_ARG_LAZY_MODE) |

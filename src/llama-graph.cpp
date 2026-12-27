@@ -1082,9 +1082,9 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
-        if (self_v_idxs) {
-            mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
-        }
+    }
+    if (self_v_idxs && self_v_idxs->buffer) {
+        mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
@@ -1102,9 +1102,9 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
-        if (self_v_idxs_swa) {
-            mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
-        }
+    }
+    if (self_v_idxs_swa && self_v_idxs_swa->buffer) {
+        mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
     }
 
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
@@ -1656,6 +1656,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
         attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
     }
 
@@ -1675,6 +1677,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
+    }
+    if (inp_attn->self_v_idxs_swa && inp_attn->self_v_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_v_idxs(inp_attn->self_v_idxs_swa, ubatch);
     }
 
@@ -1752,11 +1756,22 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
         attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
     }
 
     if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    }
+    if (inp_attn->self_exact_idxs && inp_attn->self_exact_idxs->buffer) {
+        attn_ctx->get_base()->set_input_exact_idxs(inp_attn->self_exact_idxs, ubatch);
+    }
+    if (inp_attn->self_exact_map && inp_attn->self_exact_map->buffer) {
+        attn_ctx->get_base()->set_input_exact_map(inp_attn->self_exact_map);
+    }
+    if (inp_attn->self_duo_stream_mask && inp_attn->self_duo_stream_mask->buffer) {
+        attn_ctx->get_base()->set_input_duo_stream_mask(inp_attn->self_duo_stream_mask, ubatch, cparams.causal_attn);
     }
 
     if (self_rel_pos->buffer) {
@@ -1766,11 +1781,19 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
+    }
+    if (inp_attn->self_v_idxs_swa && inp_attn->self_v_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_v_idxs(inp_attn->self_v_idxs_swa, ubatch);
     }
 
     if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer) {
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
+    }
+    if (inp_attn->self_exact_idxs_swa && inp_attn->self_exact_idxs_swa->buffer) {
+        attn_ctx->get_swa()->set_input_exact_idxs(inp_attn->self_exact_idxs_swa, ubatch);
+    }
+    if (inp_attn->self_exact_map_swa && inp_attn->self_exact_map_swa->buffer) {
+        attn_ctx->get_swa()->set_input_exact_map(inp_attn->self_exact_map_swa);
     }
 
     if (self_rel_pos_swa->buffer) {
@@ -4823,7 +4846,8 @@ static ggml_tensor * resolve_duo_attn_mask(
         const llama_kv_cache_context * mctx_cur,
         ggml_tensor * full_mask,
         ggml_tensor * stream_mask,
-        int il) {
+        int il,
+        bool allow_mixed = true) {
     if (!mctx_cur || !mctx_cur->has_duo_attn() || !full_mask || !stream_mask) {
         return full_mask;
     }
@@ -4833,6 +4857,9 @@ static ggml_tensor * resolve_duo_attn_mask(
     }
     if (mode == 1) {
         return stream_mask;
+    }
+    if (!allow_mixed) {
+        return full_mask;
     }
     ggml_tensor * head_sel = mctx_cur->get_duo_head_sel(il);
     if (!head_sel || full_mask->ne[3] != 1) {
@@ -4924,12 +4951,12 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * mask) const {
     GGML_ASSERT(v_mla == nullptr);
 
-    if (inp->self_k_rot[il]) {
+    if (il >= 0 && (size_t) il < inp->self_k_rot.size() && inp->self_k_rot[il]) {
         q_cur = llama_mul_mat_rot(ctx0, q_cur, inp->self_k_rot[il], inp->self_rot_is_hadamard);
         k_cur = llama_mul_mat_rot(ctx0, k_cur, inp->self_k_rot[il], inp->self_rot_is_hadamard);
     }
 
-    if (inp->self_v_rot[il]) {
+    if (il >= 0 && (size_t) il < inp->self_v_rot.size() && inp->self_v_rot[il]) {
         v_cur = llama_mul_mat_rot(ctx0, v_cur, inp->self_v_rot[il], inp->self_rot_is_hadamard);
     }
 
@@ -4997,8 +5024,9 @@ ggml_tensor * llm_graph_context::build_attn(
         cb(cur, "kqv_out", il);
     }
 
-    if (inp->self_v_rot[il]) {
-        ggml_tensor * v_rot_inv = inp->self_v_rot_inv[il] ? inp->self_v_rot_inv[il] : inp->self_v_rot[il];
+    if (il >= 0 && (size_t) il < inp->self_v_rot.size() && inp->self_v_rot[il]) {
+        ggml_tensor * v_rot_inv = ((size_t) il < inp->self_v_rot_inv.size() && inp->self_v_rot_inv[il])
+            ? inp->self_v_rot_inv[il] : inp->self_v_rot[il];
         cur = llama_mul_mat_rot(ctx0, cur, v_rot_inv, inp->self_rot_is_hadamard);
     }
 
@@ -5234,9 +5262,12 @@ static ggml_tensor * build_attn_iswa_impl(
     const bool is_swa = hparams.is_swa(il);
     const bool rot_is_hdmd = is_swa ? inp->self_rot_is_hadamard_swa : inp->self_rot_is_hadamard;
 
-    auto * k_rot     = is_swa ? inp->self_k_rot_swa[il]     : inp->self_k_rot[il];
-    auto * v_rot     = is_swa ? inp->self_v_rot_swa[il]     : inp->self_v_rot[il];
-    auto * v_rot_inv = is_swa ? inp->self_v_rot_inv_swa[il] : inp->self_v_rot_inv[il];
+    const auto rot_at = [&](const std::vector<ggml_tensor *> & v) -> ggml_tensor * {
+        return (il >= 0 && (size_t) il < v.size()) ? v[il] : nullptr;
+    };
+    auto * k_rot     = rot_at(is_swa ? inp->self_k_rot_swa     : inp->self_k_rot);
+    auto * v_rot     = rot_at(is_swa ? inp->self_v_rot_swa     : inp->self_v_rot);
+    auto * v_rot_inv = rot_at(is_swa ? inp->self_v_rot_inv_swa : inp->self_v_rot_inv);
 
     if (k_rot) {
         q_cur = llama_mul_mat_rot(ctx0, q_cur, k_rot, rot_is_hdmd);
@@ -5268,7 +5299,7 @@ static ggml_tensor * build_attn_iswa_impl(
     }
 
     if (!is_swa) {
-        kq_mask = resolve_duo_attn_mask(ctx0, mctx_cur, kq_mask, inp->self_duo_stream_mask, il);
+        kq_mask = resolve_duo_attn_mask(ctx0, mctx_cur, kq_mask, inp->self_duo_stream_mask, il, bias == nullptr);
     }
 
     // whole seq fits into batch in training mode (unless kv_grad_passthrough routes through cache)
@@ -5597,8 +5628,10 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
         inp->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, mctx_base, ubatch, cparams);
     }
 
-    inp->self_k_rot = mctx_base->get_k_rot();
-    inp->self_v_rot = mctx_base->get_v_rot();
+    inp->self_rot_is_hadamard = mctx_base->is_rot_hadamard();
+    inp->self_k_rot           = mctx_base->get_k_rot();
+    inp->self_v_rot           = mctx_base->get_v_rot();
+    inp->self_v_rot_inv       = mctx_base->get_v_rot_inv();
 
     if (msa_enabled) {
         inp->self_k_idxs_idx = mctx_idx->build_input_k_idxs(ctx0, ubatch);
@@ -6095,6 +6128,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
 
         inp_attn->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        if (attn_ctx->get_base()->has_kv_exact()) {
+            inp_attn->self_exact_idxs = attn_ctx->get_base()->build_input_exact_idxs(ctx0, ubatch);
+            inp_attn->self_exact_map  = attn_ctx->get_base()->build_input_exact_map(ctx0, ubatch, cparams.kv_unified);
+        }
+        if (attn_ctx->get_base()->has_duo_attn()) {
+            inp_attn->self_duo_stream_mask = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+            ggml_set_name(inp_attn->self_duo_stream_mask, "attn_inp_duo_stream_mask");
+        }
     }
 
     {
@@ -6102,13 +6143,21 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
         inp_attn->self_attn_mask_swa.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        if (attn_ctx->get_swa()->has_kv_exact()) {
+            inp_attn->self_exact_idxs_swa = attn_ctx->get_swa()->build_input_exact_idxs(ctx0, ubatch);
+            inp_attn->self_exact_map_swa  = attn_ctx->get_swa()->build_input_exact_map(ctx0, ubatch, cparams.kv_unified);
+        }
     }
 
-    inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-    inp_attn->self_v_rot = attn_ctx->get_base()->get_v_rot();
+    inp_attn->self_rot_is_hadamard     = attn_ctx->get_base()->is_rot_hadamard();
+    inp_attn->self_rot_is_hadamard_swa = attn_ctx->get_swa()->is_rot_hadamard();
+    inp_attn->self_k_rot               = attn_ctx->get_base()->get_k_rot();
+    inp_attn->self_v_rot               = attn_ctx->get_base()->get_v_rot();
+    inp_attn->self_v_rot_inv           = attn_ctx->get_base()->get_v_rot_inv();
 
-    inp_attn->self_k_rot_swa = attn_ctx->get_swa()->get_k_rot();
-    inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
+    inp_attn->self_k_rot_swa           = attn_ctx->get_swa()->get_k_rot();
+    inp_attn->self_v_rot_swa           = attn_ctx->get_swa()->get_v_rot();
+    inp_attn->self_v_rot_inv_swa       = attn_ctx->get_swa()->get_v_rot_inv();
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
