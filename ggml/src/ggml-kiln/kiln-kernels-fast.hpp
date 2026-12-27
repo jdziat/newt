@@ -27664,7 +27664,7 @@ inline void append_fast_matmul_kernels(std::string & s, bool is_gfx12 = false) {
         append_flash_attn_wmma_f16(s, "flash_attn_wmma_f16_d128", 128);
         append_flash_attn_wmma_f16(s, "flash_attn_wmma_f16_d256", 256);
     }
-    append_pq4_kernels(s);
+    append_pq4_kernels(s, is_gfx12);
 }
 
 } // namespace ggml_kiln
