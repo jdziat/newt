@@ -465,6 +465,10 @@ struct kiln_kernel_table {
     int glu_2d_q8_pq128_f32            = -1;
     int situ_q8_pq128_f32              = -1;
     int dsv4_hc_pre_q8_pq128_f32       = -1;
+    int hc_up_pre_wmma_128x64_pq4_1_iu8 = -1;
+    int lightning_indexer_wmma_gfx11   = -1;
+    int gdn_wy_prep_f16_d128_gfx11     = -1;
+    int gdn_wy_recur_out_f16_d128_gfx11 = -1;
     int rms_norm_gated_sig_q8_pq128_w32_f32 = -1;
     int mul_sigmoid_q8_pq128_f32       = -1;
     int inkling_sconv_d3_mN_f32        = -1;
@@ -605,6 +609,8 @@ struct kiln_device_state {
     size_t            argmax_scratch_sz = 0;
     kiln_gpu_buffer * kv_dq_scratch_bo = nullptr;
     size_t            kv_dq_scratch_sz = 0;
+    kiln_gpu_buffer * gdn_wy_scratch_bo = nullptr;
+    size_t            gdn_wy_scratch_sz = 0;
     kiln_gpu_buffer * ctrl_h_bo = nullptr;
     uint64_t          ctrl_h_va = 0;
     uint32_t          ctrl_h_slot = 0;
@@ -782,6 +788,11 @@ struct kiln_device_state {
             kv_dq_scratch_bo = nullptr;
             kv_dq_scratch_sz = 0;
         }
+        if (gdn_wy_scratch_bo) {
+            kiln_gpu_buffer_free(gdn_wy_scratch_bo);
+            gdn_wy_scratch_bo = nullptr;
+            gdn_wy_scratch_sz = 0;
+        }
         if (ctrl_h_bo) {
             kiln_gpu_buffer_free(ctrl_h_bo);
             ctrl_h_bo = nullptr;
@@ -894,6 +905,7 @@ static void lower_gfx11_to_gfx12(std::string & asm_src) {
                name == "mul_mat_id_wsum_wmma_128x64_pq4_1_iu8" ||
                name == "mul_mat_id_glu_wmma_32x32_pq4_1_iu8" ||
                name == "mul_mat_id_glu_wmma_64x64_pq4_1_iu8" ||
+               name == "hc_up_pre_wmma_128x64_pq4_1_iu8" ||
                name == "inkling_rel_bias_wmma_f32";
     };
 
@@ -1226,6 +1238,7 @@ static bool init_device_state_locked(kiln_device_state * state) {
                                    cur_kname == "qtip_mul_mat_r4" ||
                                    cur_kname == "qtip_mul_mat_r2" ||
                                    cur_kname.find("_wmma") != std::string::npos ||
+                                   cur_kname.find("_gfx11") != std::string::npos ||
                                    cur_kname.find("_t8") != std::string::npos ||
                                    cur_kname.find("_t16") != std::string::npos ||
                                    cur_kname.find("_t32") != std::string::npos ||
@@ -1827,6 +1840,10 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.glu_2d_q8_pq128_f32            = find_opt_k("glu_2d_q8_pq128_f32");
     state->kernels.situ_q8_pq128_f32              = find_opt_k("situ_q8_pq128_f32");
     state->kernels.dsv4_hc_pre_q8_pq128_f32       = find_opt_k("dsv4_hc_pre_q8_pq128_f32");
+    state->kernels.hc_up_pre_wmma_128x64_pq4_1_iu8 = state->is_gfx12 ? -1 : find_opt_k("hc_up_pre_wmma_128x64_pq4_1_iu8");
+    state->kernels.lightning_indexer_wmma_gfx11   = state->is_gfx12 ? -1 : find_opt_k("lightning_indexer_wmma_gfx11");
+    state->kernels.gdn_wy_prep_f16_d128_gfx11     = state->is_gfx12 ? -1 : find_opt_k("gdn_wy_prep_f16_d128_gfx11");
+    state->kernels.gdn_wy_recur_out_f16_d128_gfx11 = state->is_gfx12 ? -1 : find_opt_k("gdn_wy_recur_out_f16_d128_gfx11");
     state->kernels.rms_norm_gated_sig_q8_pq128_w32_f32 = find_opt_k("rms_norm_gated_sig_q8_pq128_w32_f32");
     state->kernels.mul_sigmoid_q8_pq128_f32       = find_opt_k("mul_sigmoid_q8_pq128_f32");
     state->kernels.inkling_sconv_d3_mN_f32        = find_opt_k("inkling_sconv_d3_mN_f32");
@@ -4197,6 +4214,28 @@ static bool ensure_kv_dq_scratch_locked(kiln_device_state * state, size_t need_b
     }
     out_va = kiln_gpu_buffer_address(state->kv_dq_scratch_bo);
     out_bo = state->kv_dq_scratch_bo;
+    return true;
+}
+
+static bool ensure_gdn_wy_scratch_locked(kiln_device_state * state, size_t need_bytes,
+                                         uint64_t & out_va, kiln_gpu_buffer *& out_bo) {
+    need_bytes = std::max<size_t>(4096u, need_bytes);
+    if (!state->gdn_wy_scratch_bo || state->gdn_wy_scratch_sz < need_bytes) {
+        ensure_idle_locked(state);
+        clear_captured_graphs_locked(state);
+        if (state->gdn_wy_scratch_bo) {
+            kiln_gpu_buffer_free(state->gdn_wy_scratch_bo);
+            state->gdn_wy_scratch_bo = nullptr;
+            state->gdn_wy_scratch_sz = 0;
+        }
+        const kiln_gpu_heap heap = state->is_igpu ? KILN_GPU_HEAP_GTT : KILN_GPU_HEAP_VRAM;
+        if (kiln_gpu_buffer_alloc(state->gpu, need_bytes, heap, &state->gdn_wy_scratch_bo) != 0) {
+            return false;
+        }
+        state->gdn_wy_scratch_sz = need_bytes;
+    }
+    out_va = kiln_gpu_buffer_address(state->gdn_wy_scratch_bo);
+    out_bo = state->gdn_wy_scratch_bo;
     return true;
 }
 
@@ -8727,6 +8766,68 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                 return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
             }
 
+            static const bool disable_gdn_wy_f16 = (std::getenv("GGML_KILN_DISABLE_GDN_WY") != nullptr ||
+                                                    std::getenv("GGML_KILN_DISABLE_GDN_WY_F16") != nullptr ||
+                                                    std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
+            const bool can_gdn_wy_f16_gfx11 = (!state->is_gfx12 && !disable_gdn_wy_f16 && !keep_committed &&
+                                               n_tree == 0 && !half_v && S_v == 128u && K <= 1u && g->ne[0] == 1 && T >= 64u &&
+                                               q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+                                               state->kernels.gdn_wy_prep_f16_d128_gfx11 >= 0 &&
+                                               state->kernels.gdn_wy_recur_out_f16_d128_gfx11 >= 0);
+            if (can_gdn_wy_f16_gfx11) {
+                const auto a256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
+                const uint32_t n_chunks = div_ceil_u32(T, 64u);
+                const size_t   n_tot    = static_cast<size_t>(H) * B * n_chunks;
+                const size_t   off_G    = 0u;
+                const size_t   off_W    = a256(off_G + n_tot * 64u * sizeof(float));
+                const size_t   off_U    = a256(off_W + n_tot * 64u * 128u * sizeof(uint16_t));
+                const size_t   off_Unew = a256(off_U + n_tot * 64u * 128u * sizeof(uint16_t)); // P_va [64, 64] F16
+                const size_t   tot_scr  = a256(off_Unew + n_tot * 64u * 64u * sizeof(uint16_t));
+                uint64_t scr_va = 0;
+                kiln_gpu_buffer * scr_bo = nullptr;
+                if (ensure_gdn_wy_scratch_locked(state, tot_scr, scr_va, scr_bo)) {
+                    ggml_kiln::ka_gdn_wy_t wka = {};
+                    wka.q_va                = vaq;
+                    wka.k_va                = vak;
+                    wka.v_va                = vav;
+                    wka.g_va                = vag;
+                    wka.beta_va             = vab;
+                    wka.st_va               = has_replay ? (vad + attn_bytes) : vas;
+                    wka.dst_va              = vad;
+                    wka.s_out_va            = vad + attn_bytes;
+                    wka.G_va                = scr_va + off_G;
+                    wka.W_va                = scr_va + off_W;
+                    wka.U_va                = scr_va + off_U;
+                    wka.Unew_va             = scr_va + off_Unew;
+                    wka.S_all_va            = 0u;
+                    wka.H                   = H;
+                    wka.H_k                 = static_cast<uint32_t>(q->ne[1]);
+                    wka.T                   = T;
+                    wka.B                   = B;
+                    wka.n_chunks            = n_chunks;
+                    wka.rq3                 = static_cast<uint32_t>(v->ne[3] / q->ne[3]);
+                    wka.rk3                 = static_cast<uint32_t>(v->ne[3] / k->ne[3]);
+                    wka.scale               = 1.0f / std::sqrt(static_cast<float>(S_v));
+                    wka.st_seq_stride_bytes = has_replay ? (H * S_v * S_v * static_cast<uint32_t>(sizeof(float)))
+                                                         : static_cast<uint32_t>(st->nb[3]);
+                    wka.q_nb1 = static_cast<uint32_t>(q->nb[1]); wka.q_nb2 = static_cast<uint32_t>(q->nb[2]); wka.q_nb3 = static_cast<uint32_t>(q->nb[3]);
+                    wka.k_nb1 = static_cast<uint32_t>(k->nb[1]); wka.k_nb2 = static_cast<uint32_t>(k->nb[2]); wka.k_nb3 = static_cast<uint32_t>(k->nb[3]);
+                    wka.v_nb1 = static_cast<uint32_t>(v->nb[1]); wka.v_nb2 = static_cast<uint32_t>(v->nb[2]); wka.v_nb3 = static_cast<uint32_t>(v->nb[3]);
+                    wka.g_nb1 = static_cast<uint32_t>(g->nb[1]); wka.g_nb2 = static_cast<uint32_t>(g->nb[2]); wka.g_nb3 = static_cast<uint32_t>(g->nb[3]);
+                    wka.b_nb1 = static_cast<uint32_t>(beta->nb[1]); wka.b_nb2 = static_cast<uint32_t>(beta->nb[2]); wka.b_nb3 = static_cast<uint32_t>(beta->nb[3]);
+                    kiln_gpu_buffer * wbufs[8] = { boq, bok, bov, bog, bob, has_replay ? bod : bos, bod, scr_bo };
+                    if (launch_async_locked(state, state->kernels.gdn_wy_prep_f16_d128_gfx11,
+                                            128u, n_chunks, H, &wka, wbufs, 8u, 2, B) != 0) {
+                        return GGML_STATUS_FAILED;
+                    }
+                    if (launch_async_locked(state, state->kernels.gdn_wy_recur_out_f16_d128_gfx11,
+                                            128u, 4u, H, &wka, wbufs, 8u, 2, B) != 0) {
+                        return GGML_STATUS_FAILED;
+                    }
+                    return GGML_STATUS_SUCCESS;
+                }
+            }
+
             kiln_gpu_buffer * bufs[7] = { boq, bok, bov, bog, bob, has_replay ? bod : bos, bod };
             const bool use_gdn_c4 = (state->kernels.gated_delta_net_d128_c4_f32 >= 0 &&
                                      S_v == 128u && K <= 1u && g->ne[0] == 1 && T >= 1u);
@@ -8947,6 +9048,37 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
             ka.nbd3     = static_cast<uint32_t>(op->nb[3]);
 
             kiln_gpu_buffer * bufs[5] = { boq, bok, bow, bom, bod };
+            static const bool disable_li_wmma = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
+            if (!state->is_gfx12 && !disable_li_wmma && state->kernels.lightning_indexer_wmma_gfx11 >= 0 &&
+                n_embd <= 128u && (n_embd % 16u) == 0u && n_tokens >= 16u && n_kv >= 32u) {
+                ggml_kiln::ka_lightning_indexer_wmma_t mka = {};
+                mka.q_va     = vaq;
+                mka.k_va     = vak;
+                mka.w_va     = vaw;
+                mka.m_va     = vam;
+                mka.dst_va   = vad;
+                mka.n_embd   = n_embd;
+                mka.n_head   = n_head;
+                mka.k_is_f16 = (k->type == GGML_TYPE_F16) ? 1u : 0u;
+                mka.nem3     = static_cast<uint32_t>(m->ne[3]);
+                mka.nbq1     = static_cast<uint32_t>(q->nb[1]);
+                mka.nbq2     = static_cast<uint32_t>(q->nb[2]);
+                mka.nbq3     = static_cast<uint32_t>(q->nb[3]);
+                mka.nbk2     = static_cast<uint32_t>(k->nb[2]);
+                mka.nbk3     = static_cast<uint32_t>(k->nb[3]);
+                mka.nbw1     = static_cast<uint32_t>(w->nb[1]);
+                mka.nbw3     = static_cast<uint32_t>(w->nb[3]);
+                mka.nbm1     = static_cast<uint32_t>(m->nb[1]);
+                mka.nbm3     = static_cast<uint32_t>(m->nb[3]);
+                mka.nbd1     = static_cast<uint32_t>(op->nb[1]);
+                mka.nbd3     = static_cast<uint32_t>(op->nb[3]);
+                mka.n_kv     = n_kv;
+                mka.n_tokens = n_tokens;
+                int rc = launch_async_locked(state, state->kernels.lightning_indexer_wmma_gfx11,
+                                             128u, div_ceil_u32(n_kv, 64u), div_ceil_u32(n_tokens, 32u),
+                                             &mka, bufs, 5u, 4, n_stream);
+                return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+            }
             int rc = launch_async_locked(state, state->kernels.lightning_indexer_f32,
                                          32u, n_kv, n_tokens, &ka, bufs, 5u, 1, n_stream);
             return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -14161,6 +14293,154 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                             for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
                             if (sync_op && state->pending_async) ensure_idle_locked(state);
                             continue;
+                        }
+                    }
+                }
+            }
+
+            // Pattern 3B-HCUP-PQ4: MUL_MAT(w_up PQ4_1, lo) + [RESHAPE(xn)] + RESHAPE(gate) + DSV4_HC_PRE -> hc_up_pre_wmma_128x64_pq4_1_iu8
+            if (!state->is_gfx12 && state->kernels.hc_up_pre_wmma_128x64_pq4_1_iu8 >= 0 &&
+                state->kernels.quantize_f32_to_q8_pq128 >= 0 &&
+                node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE) {
+                static const bool disable_hc_up_pq4 = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr ||
+                                                       std::getenv("GGML_KILN_DISABLE_HC_UP_PQ4") != nullptr);
+                const bool two_rsh = (i + 3 < cgraph->n_nodes &&
+                                      cgraph->nodes[i + 2]->op == GGML_OP_RESHAPE &&
+                                      cgraph->nodes[i + 3]->op == GGML_OP_DSV4_HC_PRE);
+                const bool one_rsh = (!two_rsh && cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_PRE);
+                const int  p_pre   = two_rsh ? (i + 3) : (i + 2);
+                const bool can_f   = !disable_hc_up_pq4 && (two_rsh
+                    ? ggml_can_fuse_subgraph(cgraph, i,
+                        { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE }, { p_pre })
+                    : (one_rsh && ggml_can_fuse_subgraph(cgraph, i,
+                        { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE }, { p_pre })));
+                if (can_f) {
+                    const struct ggml_tensor * mm_n  = node;
+                    const struct ggml_tensor * pre_n = cgraph->nodes[p_pre];
+                    const struct ggml_tensor * g_rsh = pre_n->src[1];
+                    const struct ggml_tensor * w_up  = mm_n->src[0];
+                    const struct ggml_tensor * lo    = mm_n->src[1];
+                    const struct ggml_tensor * xn    = pre_n->src[0];
+                    const bool is_gated = (ggml_get_op_params_i32(pre_n, 1) != 0);
+                    if (is_gated && g_rsh && g_rsh->op == GGML_OP_RESHAPE && g_rsh->src[0] == mm_n &&
+                        w_up && lo && xn &&
+                        w_up->type == GGML_TYPE_PQ4_1 && lo->type == GGML_TYPE_F32 &&
+                        xn->type == GGML_TYPE_F32 && pre_n->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(lo) && ggml_is_contiguous(xn) && ggml_is_contiguous(pre_n) &&
+                        (w_up->ne[0] % 128) == 0 && w_up->ne[2] == 1 && w_up->ne[3] == 1 &&
+                        lo->ne[1] >= 17 && lo->ne[1] <= 4096 && lo->ne[2] == 1 && lo->ne[3] == 1 &&
+                        (xn->ne[0] % 128) == 0 && xn->ne[1] == 4 && xn->ne[2] == lo->ne[1] && xn->ne[3] == 1 &&
+                        w_up->ne[1] == xn->ne[0] * 4 &&
+                        pre_n->ne[0] == xn->ne[0] && pre_n->ne[1] == lo->ne[1] && pre_n->ne[2] == 1 && pre_n->ne[3] == 1 &&
+                        fits_u32_size(w_up->nb[1]) && fits_u32_size(lo->nb[1]) &&
+                        fits_u32_size(xn->nb[1]) && fits_u32_size(xn->nb[2]) && fits_u32_size(pre_n->nb[1])) {
+                        uint64_t vaw = 0, valo = 0, vaxn = 0, vad = 0;
+                        kiln_gpu_buffer * bow = nullptr, * bolo = nullptr, * boxn = nullptr, * bod = nullptr;
+                        if (resolve_tensor_va(w_up, vaw, bow) && resolve_tensor_va(lo, valo, bolo) &&
+                            resolve_tensor_va(xn, vaxn, boxn) && resolve_tensor_va(pre_n, vad, bod)) {
+                            kiln_va_range dsts[1], srcs[3];
+                            int nd = 0, ns = 0;
+                            if (resolve_tensor_va_range(pre_n, dsts[nd])) ++nd;
+                            if (resolve_tensor_va_range(w_up, srcs[ns])) ++ns;
+                            if (resolve_tensor_va_range(lo, srcs[ns])) ++ns;
+                            if (resolve_tensor_va_range(xn, srcs[ns])) ++ns;
+                            const uint32_t eff_lo_nb1 = static_cast<uint32_t>(lo->nb[1]);
+                            const uint32_t nt = static_cast<uint32_t>(lo->ne[1]);
+                            bool lo_alias = (nd == 1 && ns == 3) && ranges_overlap(dsts[0], srcs[1]);
+                            if (lo_alias) {
+                                for (int sl = 0; sl < 16; ++sl) {
+                                    const auto & c = state->q8_pq_cache[sl];
+                                    if (c.bo && c.x_va == valo && c.K == static_cast<uint32_t>(w_up->ne[0]) &&
+                                        c.n_rows == nt && c.x_stride == eff_lo_nb1) {
+                                        lo_alias = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!lo_alias && !((nd == 1 && ns == 3) && ranges_overlap(dsts[0], srcs[2]))) {
+                                bool need_barrier = force_barrier || check_hazard_ranges(state, dsts, nd, srcs, ns);
+                                state->cur_barrier = need_barrier ? 1 : 0;
+                                state->cur_issued_barrier = false;
+                                const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
+                                std::chrono::steady_clock::time_point t0;
+                                if (profile_ops) { ensure_idle_locked(state); t0 = std::chrono::steady_clock::now(); }
+
+                                uint64_t qva = 0;
+                                kiln_gpu_buffer * qbo = nullptr;
+                                uint32_t q_st = 0;
+                                bool q_launched = false;
+                                if (!ensure_q8_pq_locked(state, valo, bolo, static_cast<uint32_t>(w_up->ne[0]), nt,
+                                                         eff_lo_nb1, qva, qbo, q_st, &q_launched)) {
+                                    ensure_idle_locked(state);
+                                    return GGML_STATUS_FAILED;
+                                }
+                                const uint32_t n_e = static_cast<uint32_t>(xn->ne[0]);
+                                int pq_out_slot = -1;
+                                uint64_t pq_out_va = 0;
+                                kiln_gpu_buffer * pq_out_bo = nullptr;
+                                uint32_t pq_out_stride = 0;
+                                bool pq_out_was_if = false;
+                                bool emit_pq_out = (feeds_pq4_mm(pre_n, p_pre + 1) &&
+                                                    alloc_q8_pq_slot_locked(state, n_e, nt, pq_out_slot, pq_out_va,
+                                                                            pq_out_bo, pq_out_stride, pq_out_was_if));
+                                if (emit_pq_out && pq_out_va == qva) {
+                                    emit_pq_out = false;
+                                    pq_out_slot = -1;
+                                }
+                                ggml_kiln::ka_hc_up_pre_pq4_wmma_t pka = {};
+                                pka.w_va    = vaw;
+                                pka.lo_va   = qva;
+                                pka.xn_va   = vaxn;
+                                pka.dst_va  = vad;
+                                pka.q8_va   = emit_pq_out ? pq_out_va : 0ull;
+                                pka.K       = static_cast<uint32_t>(w_up->ne[0]);
+                                pka.n_embd  = n_e;
+                                pka.nt      = nt;
+                                pka.w_nb1   = static_cast<uint32_t>(w_up->nb[1]);
+                                pka.lo_nb1  = q_st;
+                                pka.xn_nb1  = static_cast<uint32_t>(xn->nb[1]);
+                                pka.xn_nb2  = static_cast<uint32_t>(xn->nb[2]);
+                                pka.dst_nb1 = static_cast<uint32_t>(pre_n->nb[1]);
+                                pka.q8_nb1  = emit_pq_out ? pq_out_stride : 0u;
+                                pka.scale   = ggml_get_op_params_f32(pre_n, 0);
+                                kiln_gpu_buffer * bufs[5] = { bow, qbo, boxn, bod, pq_out_bo };
+                                const uint32_t nbufs = emit_pq_out ? 5u : 4u;
+                                const int bar_m = (q_launched || pq_out_was_if) ? 2 : 4;
+                                int rc = launch_async_locked(state, state->kernels.hc_up_pre_wmma_128x64_pq4_1_iu8,
+                                                             256u, div_ceil_u32(n_e, 128u), 1u,
+                                                             &pka, bufs, nbufs, bar_m, div_ceil_u32(nt, 64u));
+                                if (rc != 0) { ensure_idle_locked(state); return GGML_STATUS_FAILED; }
+                                if (profile_ops) {
+                                    (void) kiln_gpu_flush(state->gpu);
+                                    ensure_idle_locked(state);
+                                    state->prof_op_ns[GGML_OP_DSV4_HC_PRE] += static_cast<uint64_t>(
+                                        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                                }
+                                if (collect_stats || profile_ops) {
+                                    state->prof_op_nodes[GGML_OP_DSV4_HC_PRE]++;
+                                    state->prof_op_launches[GGML_OP_DSV4_HC_PRE] += (state->prof_launches - lb);
+                                    state->prof_op_barriers[GGML_OP_DSV4_HC_PRE] += (state->prof_barriers - bb);
+                                }
+                                if (state->cur_issued_barrier) { state->dirty_ranges.clear(); state->read_ranges.clear(); }
+                                for (int d = 0; d < nd; ++d) record_dirty_range_locked(state, dsts[d]);
+                                if (pq_out_slot >= 0) {
+                                    auto & sl = state->q8_pq_cache[pq_out_slot];
+                                    const uint32_t x_st = static_cast<uint32_t>(pre_n->nb[1]);
+                                    sl.x_va      = vad;
+                                    sl.x_bytes   = static_cast<uint64_t>(nt > 1u ? nt - 1u : 0u) * x_st +
+                                                   static_cast<uint64_t>(n_e) * sizeof(float);
+                                    sl.K         = n_e;
+                                    sl.n_rows    = nt;
+                                    sl.x_stride  = x_st;
+                                    sl.q8_stride = pq_out_stride;
+                                    record_dirty_range_locked(state, { pq_out_va, pq_out_va + static_cast<uint64_t>(nt) * pq_out_stride });
+                                }
+                                for (int s = 0; s < ns; ++s) state->read_ranges.push_back(srcs[s]);
+                                if (sync_op && state->pending_async) ensure_idle_locked(state);
+                                i = p_pre;
+                                continue;
+                            }
                         }
                     }
                 }
