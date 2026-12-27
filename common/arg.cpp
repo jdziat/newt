@@ -5065,6 +5065,81 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--spec-dflash2-remask"}, "F",
+        string_format("DFlash2 2-step iterative remasking probability threshold (0 = disabled, e.g. 0.55, default: %.2f)", (double) params.speculative.draft.remask_thresh),
+        [](common_params & params, const std::string & value) {
+            const float t = std::stof(value);
+            if (t < 0.0f || t > 1.0f) {
+                throw std::invalid_argument("spec-dflash2-remask must be in [0.0, 1.0]");
+            }
+            params.speculative.draft.remask_thresh = t;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-judge-eps"}, "F",
+        string_format("Judge Decoding max logit gap (max_logit - draft_logit <= eps) for relaxed speculative acceptance (0 = strictly lossless, default: %.2f)", (double) params.speculative.judge_eps),
+        [](common_params & params, const std::string & value) {
+            const float e = std::stof(value);
+            if (e < 0.0f) {
+                throw std::invalid_argument("spec-judge-eps must be >= 0");
+            }
+            params.speculative.judge_eps = e;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-judge-min-p"}, "F",
+        string_format("Judge Decoding minimum target probability floor P_tgt(draft) >= min_p (0 = disabled, default: %.2f)", (double) params.speculative.judge_min_p),
+        [](common_params & params, const std::string & value) {
+            const float p = std::stof(value);
+            if (p < 0.0f || p > 1.0f) {
+                throw std::invalid_argument("spec-judge-min-p must be in [0.0, 1.0]");
+            }
+            params.speculative.judge_min_p = p;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-judge-min-entropy"}, "F",
+        string_format("FLy entropy gate for Judge Decoding: only relax when target Shannon entropy H(P_tgt) >= F nats (0 = disabled, default: %.2f)", (double) params.speculative.judge_min_entropy),
+        [](common_params & params, const std::string & value) {
+            const float h = std::stof(value);
+            if (h < 0.0f) {
+                throw std::invalid_argument("spec-judge-min-entropy must be >= 0");
+            }
+            params.speculative.judge_min_entropy = h;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--inkling-max-passes"}, "N",
+        string_format("Inkling-2-Loop early-exit pass cap (0 = model default, 1..n_passes, default: %d)", params.inkling_max_passes),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 16) {
+                throw std::invalid_argument("inkling-max-passes must be in [0, 16]");
+            }
+            params.inkling_max_passes = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--inkling-exit-after-think"}, "N",
+        string_format("Inkling-2-Loop monotonic pass cap after thinking ends (0 = off, 1 = 24L, 2 = 36L, default: %d)", params.inkling_exit_after_think),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 16) {
+                throw std::invalid_argument("inkling-exit-after-think must be in [0, 16]");
+            }
+            params.inkling_exit_after_think = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--inkling-exit-entropy"}, "F",
+        string_format("Inkling-2-Loop monotonic entropy-gated early-exit threshold in nats (0 = off, default: %.2f)", params.inkling_exit_entropy),
+        [](common_params & params, const std::string & value) {
+            const float h = std::stof(value);
+            if (!std::isfinite(h) || h < 0.0f || h > 10.0f) {
+                throw std::invalid_argument("inkling-exit-entropy must be in [0.0, 10.0]");
+            }
+            params.inkling_exit_entropy = h;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-match"}, "N",
         string_format("ngram-mod lookup length (default: %d)", params.speculative.ngram_mod.n_match),
         [](common_params & params, int value) {

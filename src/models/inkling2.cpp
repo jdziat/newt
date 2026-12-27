@@ -246,7 +246,13 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
+    const bool use_tree = inp->spec_tree_n > 0 && n_seqs == 1 && n_seq_tokens == inp->spec_tree_n && (!dynamic || inp->tree_lag_ids != nullptr);
+
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+    if (use_tree) {
+        ggml_set_tree_parents(out, inp->mctx->get_spec_tree_parents(), inp->spec_tree_n);
+        inp->tree_conv_nodes.push_back({ out, 1 });
+    }
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
 
     if (dynamic) {
@@ -254,11 +260,20 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
         dynamic = ggml_reshape_3d(ctx0, dynamic, n_conv, n_heads, n_tokens);
 
+        ggml_tensor * x_t = use_tree
+            ? ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, x, n_conv - 1 + n_seq_tokens, n_channels)))
+            : nullptr;
+
         for (int64_t lag = 0; lag < n_conv; ++lag) {
             ggml_tensor * tap    = ggml_view_3d(ctx0, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
-            ggml_tensor * window = ggml_view_3d(ctx0, x, n_seq_tokens, n_channels, n_seqs, x->nb[1], x->nb[2], (n_conv - 1 - lag)*x->nb[0]);
-
-            window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
+            ggml_tensor * window = nullptr;
+            if (use_tree) {
+                ggml_tensor * lag_ids = ggml_view_1d(ctx0, inp->tree_lag_ids, n_tokens, (size_t) lag * inp->tree_lag_ids->nb[1]);
+                window = ggml_get_rows(ctx0, x_t, lag_ids);
+            } else {
+                window = ggml_view_3d(ctx0, x, n_seq_tokens, n_channels, n_seqs, x->nb[1], x->nb[2], (n_conv - 1 - lag)*x->nb[0]);
+                window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
+            }
             window = ggml_reshape_3d(ctx0, window, n_channels/n_heads, n_heads, n_tokens);
 
             ggml_tensor * term = ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), n_channels, n_tokens);

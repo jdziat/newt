@@ -384,6 +384,7 @@ struct common_params_speculative_draft {
 
     int32_t tree_nodes = 0;    // DDTree speculative tree node budget including root (0 = disabled, 2..128 = enabled)
     float   tree_temp  = 1.0f; // calibration temperature on DFlash2 lattice logits for EVICT scoring
+    float   remask_thresh = 0.0f; // DFlash2 2-step iterative remasking confidence threshold (0 = 1-step, e.g. 0.55 = 2-step)
 
     common_params_model mparams;
 
@@ -476,6 +477,14 @@ struct common_params_speculative {
     // DFlash model path
     std::string dflash_model_path;
     int32_t dflash_n_steps = 1;  // diffusion steps (1-3)
+
+    // Judge Decoding (Bachmann et al., 2025) + FLy Entropy Gate (ICLR 2026): relaxed greedy acceptance
+    // Accept draft token if max_logit - draft_logit <= judge_eps, P_tgt(draft) >= judge_min_p (when > 0),
+    // and target Shannon entropy H(P_tgt) >= judge_min_entropy nats (when > 0, keeps deterministic tokens strict).
+    // 0.0 = strictly 100% lossless verification.
+    float judge_eps         = 0.0f;
+    float judge_min_p       = 0.0f;
+    float judge_min_entropy = 0.0f;
 
     // DEagle model path (hybrid EAGLE3 features + block-parallel decoder)
     std::string deagle_model_path;
@@ -644,6 +653,10 @@ struct common_params {
     struct common_params_spec_escalate spec_escalate;
     struct common_params_dynaexq       dynaexq;
     struct common_params_diffusion     diffusion;
+
+    int32_t inkling_max_passes       = 0;    // Inkling-2-Loop early-exit pass cap (0 = model default, 1..n_passes)
+    int32_t inkling_exit_after_think = 0;    // Inkling-2-Loop monotonic pass cap after </think>/<|content_text|> (0 = off, 1..n_passes)
+    float   inkling_exit_entropy     = 0.0f; // Inkling-2-Loop monotonic entropy-gated early-exit threshold (0 = off)
 
     struct common_params_model model;
 

@@ -215,6 +215,8 @@ struct llama_context {
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
+    void    set_inkling_max_passes(int32_t max_passes) { cparams.inkling_max_passes = max_passes > 0 ? max_passes : 0; }
+    int32_t get_inkling_max_passes() const { return cparams.inkling_max_passes; }
     void set_spec_tree(const int32_t * parents, int32_t n_nodes);
     bool commit_spec_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start);
 

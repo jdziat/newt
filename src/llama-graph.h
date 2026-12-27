@@ -381,6 +381,7 @@ public:
     ggml_tensor * rep_cols_p = nullptr;
 
     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
+    void set_input_tree(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
 
     const llama_memory_recurrent_context * mctx;
 
@@ -392,8 +393,11 @@ public:
     // the states are read from the cache, see llama_memory_recurrent_context::get_rs_in_place
     bool rs_in_place;
 
-    // speculative tree size baked into graph shape (0 = linear); op_params updated in-place in set_input_rep()
+    // speculative tree size baked into graph shape (0 = linear); op_params updated in-place in set_input_tree()
     int32_t spec_tree_n = 0;
+    int64_t n_conv_ink  = 0;
+    ggml_tensor * tree_lag_ids  = nullptr; // I32 [spec_tree_n, n_conv_ink]
+    ggml_tensor * tree_snap_ids = nullptr; // I32 [n_conv_ink - 1, spec_tree_n]
     std::vector<std::pair<ggml_tensor *, int32_t>> tree_conv_nodes;
     std::vector<ggml_tensor *> tree_gdn_nodes;
 
@@ -1208,6 +1212,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             cparams.skip_ffn_above          == other.cparams.skip_ffn_above          &&
+            cparams.inkling_max_passes      == other.cparams.inkling_max_passes      &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
