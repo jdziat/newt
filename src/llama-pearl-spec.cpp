@@ -11,6 +11,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
+
 namespace {
 
 using steady_clock = std::chrono::steady_clock;
@@ -1598,6 +1603,1060 @@ bool llama_zaya_fast_top1(
         *out_exp_calls = exp_calls;
     }
     return p_top >= p_min;
+}
+
+} // extern "C"
+
+// =================================================================================================
+// 4. SD-HC + Mirror-SD Asynchronous Heterogeneous Draft-Verify Pipeline
+// =================================================================================================
+
+namespace {
+
+inline int32_t sdhc_select_uncertain_pos(
+        const llama_token * tokens,
+        const llama_token * alt_tokens,
+        const float            * confidences,
+        int32_t                  n_draft,
+        int32_t                  n_vocab) {
+    if (!tokens || !alt_tokens || !confidences || n_draft <= 0 || n_vocab <= 0) {
+        return -1;
+    }
+    int32_t best_pos  = -1;
+    float   best_conf = 2.0f;
+    for (int32_t i = 0; i < n_draft; ++i) {
+        const llama_token alt = alt_tokens[i];
+        if (alt < 0 || alt >= n_vocab || alt == tokens[i]) {
+            continue;
+        }
+        const float c = std::isfinite(confidences[i]) ? confidences[i] : 1.0f;
+        if (best_pos < 0 || c < best_conf) {
+            best_conf = c;
+            best_pos  = i;
+        }
+    }
+    return best_pos;
+}
+
+inline void sdhc_pin_worker_thread(llama_sdhc_lane lane, int32_t cpu_pin_threads) {
+#if defined(__linux__) && defined(_GNU_SOURCE)
+    if (cpu_pin_threads <= 0 || lane != LLAMA_SDHC_LANE_CPU_AVX512) {
+        return;
+    }
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        return;
+    }
+    std::vector<int> avail;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &allowed)) {
+            avail.push_back(cpu);
+        }
+    }
+    if (avail.size() <= 1) {
+        return;
+    }
+    // Prefer upper cores in the allowed mask so core 0 stays free for the GPU submission thread.
+    const int32_t count = std::min<int32_t>(cpu_pin_threads, (int32_t) avail.size());
+    cpu_set_t pin_mask;
+    CPU_ZERO(&pin_mask);
+    const size_t start_idx = avail.size() - (size_t) count;
+    for (size_t i = start_idx; i < avail.size(); ++i) {
+        CPU_SET(avail[i], &pin_mask);
+    }
+    (void) pthread_setaffinity_np(pthread_self(), sizeof(pin_mask), &pin_mask);
+#else
+    (void) lane;
+    (void) cpu_pin_threads;
+#endif
+}
+
+struct sdhc_draft_branch_buf {
+    bool                          valid           = false;
+    llama_token              expected_anchor = -1;
+    int32_t                       expected_n_past = -1;
+    int32_t                       mirror_pos      = -1;
+    size_t                        token_offset    = 0;
+    double                        draft_ms        = 0.0;
+    std::vector<llama_token> tokens;
+    std::vector<llama_token> alt_tokens;
+    std::vector<float>            confidences;
+    std::vector<float>            probs;
+
+    void clear_state() {
+        valid           = false;
+        expected_anchor = -1;
+        expected_n_past = -1;
+        mirror_pos      = -1;
+        token_offset    = 0;
+        draft_ms        = 0.0;
+        tokens.clear();
+        alt_tokens.clear();
+        confidences.clear();
+        probs.clear();
+    }
+};
+
+struct sdhc_double_buf_slot {
+    sdhc_draft_branch_buf primary;
+    sdhc_draft_branch_buf mirror;
+    std::atomic<bool>     primary_done{ true };
+    std::atomic<bool>     all_done{ true };
+    double                total_bg_ms = 0.0;
+
+    void clear_state() {
+        primary.clear_state();
+        mirror.clear_state();
+        primary_done.store(true, std::memory_order_relaxed);
+        all_done.store(true, std::memory_order_relaxed);
+        total_bg_ms = 0.0;
+    }
+};
+
+enum sdhc_active_branch {
+    SDHC_BRANCH_NONE    = 0,
+    SDHC_BRANCH_PRIMARY = 1,
+    SDHC_BRANCH_MIRROR  = 2,
+};
+
+} // namespace
+
+struct llama_sdhc_pipeline {
+    llama_sdhc_config    cfg{};
+    llama_sdhc_draft_fn  draft_fn  = nullptr;
+    llama_sdhc_verify_fn verify_fn = nullptr;
+    llama_sdhc_commit_fn commit_fn = nullptr;
+    void                    * user_data = nullptr;
+
+    uint64_t              rng_state = 42;
+    llama_sdhc_stats stats{};
+
+    // Double-buffered slots: main GPU thread reads slots[active_slot] while background draft lane
+    // writes slots[1 - active_slot] with zero data contention.
+    sdhc_double_buf_slot slots[2];
+    int                  active_slot   = 0;
+    sdhc_active_branch   active_branch = SDHC_BRANCH_NONE;
+
+    // Reusable caller-thread buffers (no per-step heap churn)
+    std::vector<llama_token> verify_tokens;
+    std::vector<float>            target_logits;
+    std::vector<double>           scratch_p;
+    std::vector<double>           scratch_res;
+    std::vector<llama_token> scratch_pri_prefix;
+    std::vector<llama_token> scratch_mir_prefix;
+
+    // O(1) surgical KV-cache snapshot ring buffer (allocated once, zero realloc/scan)
+    std::vector<llama_sdhc_kv_snapshot> kv_ring;
+    llama_sdhc_kv_snapshot              kv_current{};
+    uint64_t                                 kv_seq_gen    = 0;
+    uint64_t                                 kv_ring_count = 0;
+
+    // Background heterogeneous draft lane worker & synchronization
+    std::thread             worker;
+    mutable std::mutex      mu;
+    std::condition_variable cv_job;
+    std::condition_variable cv_done;
+    std::atomic<bool>       cancel_primary_flag{ false };
+    std::atomic<bool>       cancel_mirror_flag{ false };
+
+    bool     shutdown    = false;
+    bool     job_pending = false;
+    bool     job_running = false;
+    uint64_t job_gen     = 0;
+
+    // Background dual-branch job descriptor (written under mu when worker is idle)
+    int                           bg_target_slot        = 1;
+    bool                          bg_need_probs         = false;
+    std::vector<llama_token> bg_primary_prefix;
+    int32_t                       bg_primary_n_past     = 0;
+    int32_t                       bg_primary_n_draft    = 0;
+
+    bool                          bg_has_mirror         = false;
+    int32_t                       bg_mirror_pos         = -1;
+    llama_token              bg_mirror_alt_token   = -1;
+    std::vector<llama_token> bg_mirror_prefix;
+    int32_t                       bg_mirror_n_past      = 0;
+    int32_t                       bg_mirror_n_draft     = 0;
+
+    void kv_push_snapshot_locked(int32_t n_past, int32_t draft_kv_pos, int32_t target_kv_pos) {
+        kv_seq_gen++;
+        kv_current.n_past        = n_past;
+        kv_current.draft_kv_pos  = draft_kv_pos;
+        kv_current.target_kv_pos = target_kv_pos;
+        kv_current.seq_gen       = kv_seq_gen;
+        if (!kv_ring.empty()) {
+            const size_t idx = (size_t) (kv_seq_gen % (uint64_t) kv_ring.size());
+            kv_ring[idx] = kv_current;
+            kv_ring_count++;
+        }
+    }
+
+    int32_t run_draft_into(
+            sdhc_draft_branch_buf        & dst,
+            const llama_token       * prefix,
+            int32_t                        n_prefix,
+            int32_t                        n_past,
+            int32_t                        n_draft,
+            bool                           is_mirror,
+            bool                           need_probs,
+            const std::atomic<bool>      * cancel_tok) {
+        dst.valid           = false;
+        dst.expected_anchor = -1;
+        dst.expected_n_past = -1;
+        dst.token_offset    = 0;
+        dst.draft_ms        = 0.0;
+
+        if (!draft_fn || !prefix || n_prefix <= 0 || n_draft <= 0) {
+            dst.tokens.clear();
+            dst.alt_tokens.clear();
+            dst.confidences.clear();
+            dst.probs.clear();
+            return 0;
+        }
+        if (cancel_tok && cancel_tok->load(std::memory_order_acquire)) {
+            dst.tokens.clear();
+            dst.alt_tokens.clear();
+            dst.confidences.clear();
+            dst.probs.clear();
+            return 0;
+        }
+
+        dst.tokens.assign((size_t) n_draft, 0);
+        dst.alt_tokens.assign((size_t) n_draft, (llama_token) -1);
+        dst.confidences.assign((size_t) n_draft, 1.0f);
+        if (need_probs) {
+            dst.probs.assign((size_t) n_draft * (size_t) cfg.n_vocab, 0.0f);
+        } else {
+            dst.probs.clear();
+        }
+
+        const auto t0 = steady_clock::now();
+        const int32_t k = draft_fn(
+                prefix,
+                n_prefix,
+                n_past,
+                n_draft,
+                cfg.lane,
+                is_mirror,
+                dst.tokens.data(),
+                dst.alt_tokens.data(),
+                dst.confidences.data(),
+                need_probs ? dst.probs.data() : nullptr,
+                cancel_tok,
+                user_data);
+        const auto t1 = steady_clock::now();
+        dst.draft_ms = elapsed_ms(t0, t1);
+
+        if (k <= 0 || (cancel_tok && cancel_tok->load(std::memory_order_acquire))) {
+            dst.tokens.clear();
+            dst.alt_tokens.clear();
+            dst.confidences.clear();
+            dst.probs.clear();
+            return (k < 0) ? k : 0;
+        }
+
+        const int32_t clamped = std::min<int32_t>(k, n_draft);
+        dst.tokens.resize((size_t) clamped);
+        dst.alt_tokens.resize((size_t) clamped);
+        dst.confidences.resize((size_t) clamped);
+        if (need_probs) {
+            dst.probs.resize((size_t) clamped * (size_t) cfg.n_vocab);
+        }
+        dst.valid = true;
+        return clamped;
+    }
+
+    void worker_loop() {
+        sdhc_pin_worker_thread(cfg.lane, cfg.cpu_pin_threads);
+
+        for (;;) {
+            int              slot_idx        = 0;
+            bool             need_probs      = false;
+            int32_t          pri_n_past      = 0;
+            int32_t          pri_n_draft     = 0;
+            bool             has_mirror      = false;
+            int32_t          mir_pos         = -1;
+            llama_token mir_alt         = -1;
+            int32_t          mir_n_past      = 0;
+            int32_t          mir_n_draft     = 0;
+
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_job.wait(lk, [&]() { return shutdown || job_pending; });
+                if (shutdown) {
+                    break;
+                }
+                job_pending = false;
+                job_running = true;
+                slot_idx    = bg_target_slot;
+                need_probs  = bg_need_probs;
+                pri_n_past  = bg_primary_n_past;
+                pri_n_draft = bg_primary_n_draft;
+                has_mirror  = bg_has_mirror;
+                mir_pos     = bg_mirror_pos;
+                mir_alt     = bg_mirror_alt_token;
+                mir_n_past  = bg_mirror_n_past;
+                mir_n_draft = bg_mirror_n_draft;
+            }
+
+            sdhc_double_buf_slot & slot = slots[slot_idx];
+            slot.primary.clear_state();
+            slot.mirror.clear_state();
+
+            double bg_ms = 0.0;
+
+            // 1. Primary speculative continuation (assumes top-k prefix of step N accepts).
+            if (pri_n_draft > 0 && !bg_primary_prefix.empty() &&
+                !cancel_primary_flag.load(std::memory_order_acquire)) {
+                (void) run_draft_into(
+                        slot.primary,
+                        bg_primary_prefix.data(),
+                        (int32_t) bg_primary_prefix.size(),
+                        pri_n_past,
+                        pri_n_draft,
+                        false,
+                        need_probs,
+                        &cancel_primary_flag);
+                bg_ms += slot.primary.draft_ms;
+            }
+            slot.primary_done.store(true, std::memory_order_release);
+
+            // 2. Mirror-SD fallback branch (assumes step N rejects at pos_uncertain -> alt_token).
+            if (has_mirror && mir_n_draft > 0 && !bg_mirror_prefix.empty() &&
+                !cancel_primary_flag.load(std::memory_order_acquire) &&
+                !cancel_mirror_flag.load(std::memory_order_acquire)) {
+                const int32_t km = run_draft_into(
+                        slot.mirror,
+                        bg_mirror_prefix.data(),
+                        (int32_t) bg_mirror_prefix.size(),
+                        mir_n_past,
+                        mir_n_draft,
+                        true,
+                        need_probs,
+                        &cancel_mirror_flag);
+                if (km > 0) {
+                    slot.mirror.mirror_pos      = mir_pos;
+                    slot.mirror.expected_anchor = mir_alt;
+                    slot.mirror.expected_n_past = mir_n_past;
+                    slot.mirror.token_offset    = 0;
+                }
+                bg_ms += slot.mirror.draft_ms;
+            }
+
+            slot.total_bg_ms = bg_ms;
+
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                job_running = false;
+                slot.all_done.store(true, std::memory_order_release);
+            }
+            cv_done.notify_all();
+        }
+    }
+
+    void cancel_and_drain() {
+        cancel_primary_flag.store(true, std::memory_order_release);
+        cancel_mirror_flag.store(true, std::memory_order_release);
+        std::unique_lock<std::mutex> lk(mu);
+        job_pending = false;
+        job_gen++;
+        cv_done.wait(lk, [&]() { return !job_running; });
+        slots[0].primary_done.store(true, std::memory_order_relaxed);
+        slots[0].all_done.store(true, std::memory_order_relaxed);
+        slots[1].primary_done.store(true, std::memory_order_relaxed);
+        slots[1].all_done.store(true, std::memory_order_relaxed);
+    }
+
+    bool submit_dual_job(
+            int                      target_slot,
+            const llama_token * pri_prefix,
+            int32_t                  pri_n_prefix,
+            int32_t                  pri_n_past,
+            int32_t                  pri_n_draft,
+            bool                     has_mirror,
+            int32_t                  mirror_pos,
+            llama_token         mirror_alt_token,
+            const llama_token * mir_prefix,
+            int32_t                  mir_n_prefix,
+            int32_t                  mir_n_past,
+            int32_t                  mir_n_draft,
+            bool                     need_probs) {
+        if (!draft_fn || !pri_prefix || pri_n_prefix <= 0 || pri_n_draft <= 0) {
+            return false;
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return !job_running && !job_pending; });
+        if (shutdown) {
+            return false;
+        }
+
+        cancel_primary_flag.store(false, std::memory_order_release);
+        cancel_mirror_flag.store(false, std::memory_order_release);
+
+        bg_target_slot    = target_slot;
+        bg_need_probs     = need_probs;
+        bg_primary_prefix.assign(pri_prefix, pri_prefix + pri_n_prefix);
+        bg_primary_n_past  = pri_n_past;
+        bg_primary_n_draft = pri_n_draft;
+
+        bg_has_mirror = has_mirror && mir_prefix && mir_n_prefix > 0 && mir_n_draft > 0;
+        if (bg_has_mirror) {
+            bg_mirror_pos       = mirror_pos;
+            bg_mirror_alt_token = mirror_alt_token;
+            bg_mirror_prefix.assign(mir_prefix, mir_prefix + mir_n_prefix);
+            bg_mirror_n_past    = mir_n_past;
+            bg_mirror_n_draft   = mir_n_draft;
+        } else {
+            bg_mirror_pos       = -1;
+            bg_mirror_alt_token = -1;
+            bg_mirror_prefix.clear();
+            bg_mirror_n_past    = 0;
+            bg_mirror_n_draft   = 0;
+        }
+
+        slots[target_slot].primary_done.store(false, std::memory_order_relaxed);
+        slots[target_slot].all_done.store(false, std::memory_order_relaxed);
+        slots[target_slot].total_bg_ms = 0.0;
+
+        job_pending = true;
+        job_gen++;
+        lk.unlock();
+        cv_job.notify_one();
+        return true;
+    }
+
+    ~llama_sdhc_pipeline() {
+        cancel_primary_flag.store(true, std::memory_order_release);
+        cancel_mirror_flag.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            shutdown    = true;
+            job_pending = false;
+            job_gen++;
+        }
+        cv_job.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
+extern "C" {
+
+llama_sdhc_config llama_sdhc_config_default(int32_t n_vocab) {
+    llama_sdhc_config cfg{};
+    cfg.n_vocab              = n_vocab;
+    cfg.lane                 = LLAMA_SDHC_LANE_CPU_AVX512;
+    cfg.enable_mirror_branch = true;
+    cfg.enable_async_overlap = true;
+    cfg.draft_block_size     = 8;
+    cfg.max_rollback_depth   = 64;
+    cfg.cpu_pin_threads      = 4;
+    cfg.temperature          = 0.0f;
+    cfg.seed                 = 42;
+    return cfg;
+}
+
+const char * llama_sdhc_lane_name(llama_sdhc_lane lane) {
+    switch (lane) {
+        case LLAMA_SDHC_LANE_CPU_AVX512: return "cpu_avx512";
+        case LLAMA_SDHC_LANE_XDNA_NPU:   return "xdna_npu";
+        case LLAMA_SDHC_LANE_GPU_ASYNC:  return "gpu_async";
+        default:                              return "unknown";
+    }
+}
+
+struct llama_sdhc_pipeline * llama_sdhc_create(
+        const llama_sdhc_config * cfg,
+        llama_sdhc_draft_fn       draft_fn,
+        llama_sdhc_verify_fn      verify_fn,
+        llama_sdhc_commit_fn      commit_fn,
+        void                         * user_data) {
+    if (!cfg || cfg->n_vocab <= 0) {
+        return nullptr;
+    }
+
+    auto * pipe = new llama_sdhc_pipeline();
+    pipe->cfg       = *cfg;
+    pipe->draft_fn  = draft_fn;
+    pipe->verify_fn = verify_fn;
+    pipe->commit_fn = commit_fn;
+    pipe->user_data = user_data;
+
+    if (pipe->cfg.draft_block_size < 1) {
+        pipe->cfg.draft_block_size = 8;
+    }
+    if (pipe->cfg.max_rollback_depth < 1) {
+        pipe->cfg.max_rollback_depth = 64;
+    }
+    if (pipe->cfg.cpu_pin_threads < 0) {
+        pipe->cfg.cpu_pin_threads = 0;
+    }
+    pipe->rng_state = pipe->cfg.seed ? pipe->cfg.seed : UINT64_C(42);
+
+    // Pre-allocate O(1) KV snapshot ring buffer once.
+    pipe->kv_ring.resize((size_t) pipe->cfg.max_rollback_depth, llama_sdhc_kv_snapshot{});
+    pipe->kv_current = llama_sdhc_kv_snapshot{ 0, 0, 0, 0 };
+
+    // Pre-reserve double-buffered slot storage to eliminate steady-state allocations.
+    const size_t max_blk = (size_t) pipe->cfg.draft_block_size + 2;
+    for (int s = 0; s < 2; ++s) {
+        pipe->slots[s].primary.tokens.reserve(max_blk);
+        pipe->slots[s].primary.alt_tokens.reserve(max_blk);
+        pipe->slots[s].primary.confidences.reserve(max_blk);
+        pipe->slots[s].mirror.tokens.reserve(max_blk);
+        pipe->slots[s].mirror.alt_tokens.reserve(max_blk);
+        pipe->slots[s].mirror.confidences.reserve(max_blk);
+    }
+
+    if (pipe->cfg.enable_async_overlap && pipe->draft_fn) {
+        pipe->worker = std::thread(&llama_sdhc_pipeline::worker_loop, pipe);
+    }
+    return pipe;
+}
+
+void llama_sdhc_destroy(struct llama_sdhc_pipeline * pipe) {
+    delete pipe;
+}
+
+void llama_sdhc_reset(struct llama_sdhc_pipeline * pipe) {
+    if (!pipe) {
+        return;
+    }
+    pipe->cancel_and_drain();
+    std::lock_guard<std::mutex> lk(pipe->mu);
+    pipe->rng_state     = pipe->cfg.seed ? pipe->cfg.seed : UINT64_C(42);
+    pipe->stats         = llama_sdhc_stats{};
+    pipe->active_slot   = 0;
+    pipe->active_branch = SDHC_BRANCH_NONE;
+    pipe->slots[0].clear_state();
+    pipe->slots[1].clear_state();
+    pipe->kv_current    = llama_sdhc_kv_snapshot{ 0, 0, 0, 0 };
+    pipe->kv_seq_gen    = 0;
+    pipe->kv_ring_count = 0;
+    std::fill(pipe->kv_ring.begin(), pipe->kv_ring.end(), llama_sdhc_kv_snapshot{});
+}
+
+bool llama_sdhc_kv_get_snapshot(
+        const struct llama_sdhc_pipeline * pipe,
+        llama_sdhc_kv_snapshot           * out_snap) {
+    if (!pipe || !out_snap) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(pipe->mu);
+    *out_snap = pipe->kv_current;
+    return true;
+}
+
+bool llama_sdhc_kv_compute_rollback(
+        const llama_sdhc_kv_snapshot * snap,
+        int32_t                             new_n_past,
+        llama_sdhc_kv_rollback       * out_rb) {
+    if (!snap || !out_rb || new_n_past < 0) {
+        return false;
+    }
+    const int32_t tgt_drop = (snap->target_kv_pos > new_n_past) ? (snap->target_kv_pos - new_n_past) : 0;
+    const int32_t drf_drop = (snap->draft_kv_pos  > new_n_past) ? (snap->draft_kv_pos  - new_n_past) : 0;
+
+    out_rb->new_n_past       = new_n_past;
+    out_rb->cells_to_drop    = tgt_drop;
+    out_rb->draft_cells_drop = drf_drop;
+    out_rb->seq_gen          = snap->seq_gen + 1;
+    out_rb->rolled_back      = (tgt_drop > 0 || drf_drop > 0);
+    return true;
+}
+
+bool llama_sdhc_kv_rollback_to_gen(
+        struct llama_sdhc_pipeline * pipe,
+        uint64_t                          target_seq_gen,
+        llama_sdhc_kv_rollback     * out_rb) {
+    if (!pipe || !out_rb || target_seq_gen == 0 || pipe->kv_ring.empty()) {
+        return false;
+    }
+    pipe->cancel_and_drain();
+    std::lock_guard<std::mutex> lk(pipe->mu);
+    if (pipe->kv_ring_count == 0 || target_seq_gen > pipe->kv_seq_gen) {
+        return false;
+    }
+    const uint64_t cap = (uint64_t) pipe->kv_ring.size();
+    const uint64_t oldest_gen = (pipe->kv_ring_count > cap) ? (pipe->kv_seq_gen - cap + 1) : 1;
+    if (target_seq_gen < oldest_gen) {
+        return false;
+    }
+
+    // Strict O(1) modular index lookup in fixed ring buffer (zero scan, zero allocation).
+    const llama_sdhc_kv_snapshot & target_snap = pipe->kv_ring[(size_t) (target_seq_gen % cap)];
+    if (target_snap.seq_gen != target_seq_gen) {
+        return false;
+    }
+
+    llama_sdhc_kv_compute_rollback(&pipe->kv_current, target_snap.n_past, out_rb);
+    pipe->kv_push_snapshot_locked(target_snap.n_past, target_snap.n_past, target_snap.n_past);
+    out_rb->seq_gen = pipe->kv_current.seq_gen;
+
+    // Invalidate speculative double-buffer drafts after an external historical rollback.
+    pipe->active_branch = SDHC_BRANCH_NONE;
+    pipe->slots[0].clear_state();
+    pipe->slots[1].clear_state();
+
+    if (out_rb->rolled_back) {
+        pipe->stats.kv_rollbacks++;
+        pipe->stats.kv_cells_dropped += (uint64_t) out_rb->cells_to_drop;
+    }
+    return true;
+}
+
+void llama_sdhc_get_stats(
+        const struct llama_sdhc_pipeline * pipe,
+        llama_sdhc_stats                 * out_stats) {
+    if (!pipe || !out_stats) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(pipe->mu);
+    *out_stats = pipe->stats;
+}
+
+bool llama_sdhc_step(
+        struct llama_sdhc_pipeline * pipe,
+        const llama_token          * prefix,
+        int32_t                           n_prefix,
+        int32_t                           n_past,
+        llama_token                * out_emitted,
+        int32_t                           out_capacity,
+        llama_sdhc_step_result     * out_result) {
+    if (!pipe || !pipe->verify_fn || !prefix || n_prefix <= 0 || !out_emitted || out_capacity < 1) {
+        return false;
+    }
+
+    const auto t_step0 = steady_clock::now();
+
+    const int32_t          n_vocab    = pipe->cfg.n_vocab;
+    const int32_t          block_k    = pipe->cfg.draft_block_size;
+    const bool             stochastic = (pipe->cfg.temperature > 0.0f);
+    const llama_token anchor     = prefix[n_prefix - 1];
+
+    bool   used_overlap       = false;
+    bool   used_mirror_branch = false;
+    double fg_draft_ms        = 0.0;
+    int32_t n_draft           = 0;
+
+    sdhc_draft_branch_buf * cur_buf = nullptr;
+
+    // Step 1: Consume ready draft from active double-buffer slot if (anchor, n_past) matches;
+    // otherwise execute synchronous foreground draft on the configured lane.
+    if (pipe->active_branch != SDHC_BRANCH_NONE) {
+        sdhc_draft_branch_buf & cand = (pipe->active_branch == SDHC_BRANCH_PRIMARY)
+                ? pipe->slots[pipe->active_slot].primary
+                : pipe->slots[pipe->active_slot].mirror;
+        if (cand.valid &&
+            cand.expected_anchor == anchor &&
+            cand.expected_n_past == n_past &&
+            cand.tokens.size() > cand.token_offset) {
+            used_overlap       = true;
+            used_mirror_branch = (pipe->active_branch == SDHC_BRANCH_MIRROR);
+            cur_buf            = &cand;
+            const int32_t max_draft = (out_capacity > 1) ? (out_capacity - 1) : 0;
+            n_draft            = std::min<int32_t>((int32_t) (cand.tokens.size() - cand.token_offset), max_draft);
+        }
+    }
+
+    if (!cur_buf) {
+        // Ensure background worker is idle so draft_fn is strictly single-threaded.
+        pipe->cancel_and_drain();
+        pipe->active_branch = SDHC_BRANCH_NONE;
+        const int32_t max_draft = (out_capacity > 1) ? (out_capacity - 1) : 0;
+        const int32_t req = std::min<int32_t>(block_k, max_draft);
+        sdhc_draft_branch_buf & fg_buf = pipe->slots[pipe->active_slot].primary;
+        fg_buf.clear_state();
+        if (req > 0 && pipe->draft_fn) {
+            pipe->cancel_primary_flag.store(false, std::memory_order_release);
+            const int32_t k = pipe->run_draft_into(
+                    fg_buf,
+                    prefix,
+                    n_prefix,
+                    n_past,
+                    req,
+                    false,
+                    stochastic,
+                    &pipe->cancel_primary_flag);
+            fg_draft_ms = fg_buf.draft_ms;
+            if (k < 0) {
+                return false;
+            }
+            n_draft = std::min<int32_t>(k, req);
+            fg_buf.token_offset = 0;
+        }
+        cur_buf = &fg_buf;
+    }
+
+    const size_t             off        = cur_buf->token_offset;
+    const llama_token * draft_toks = (n_draft > 0) ? (cur_buf->tokens.data() + off) : nullptr;
+    const llama_token * draft_alts = (n_draft > 0 && cur_buf->alt_tokens.size() >= off + (size_t) n_draft)
+            ? (cur_buf->alt_tokens.data() + off)
+            : nullptr;
+    const float            * draft_conf = (n_draft > 0 && cur_buf->confidences.size() >= off + (size_t) n_draft)
+            ? (cur_buf->confidences.data() + off)
+            : nullptr;
+    const float            * draft_probs = (stochastic && n_draft > 0 &&
+            cur_buf->probs.size() >= (off + (size_t) n_draft) * (size_t) n_vocab)
+            ? (cur_buf->probs.data() + off * (size_t) n_vocab)
+            : nullptr;
+
+    // Step 2: Assemble verify batch [anchor, d_0 .. d_{n_draft-1}] for GPU main thread.
+    const int32_t n_verify = 1 + n_draft;
+    pipe->verify_tokens.resize((size_t) n_verify);
+    pipe->verify_tokens[0] = anchor;
+    for (int32_t i = 0; i < n_draft; ++i) {
+        pipe->verify_tokens[(size_t) (i + 1)] = draft_toks[i];
+    }
+
+    // Step 3: Launch double-buffered async dual-branch draft for Step N+1 into inactive slot!
+    //   - Primary branch: assumes top-k prefix [d_0..d_{n_draft-1}] accepts -> drafts [b_hat, next_0..next_{K-1}]
+    //   - Mirror-SD branch: assumes rejection at pos_uncertain -> drafts [next_0..next_{K-1}] from alt_token
+    const int write_slot          = 1 - pipe->active_slot;
+    int32_t   planned_mirror_pos  = -1;
+    llama_token planned_mirror_alt = -1;
+    bool      bg_launched         = false;
+
+    if (pipe->cfg.enable_async_overlap && n_draft > 0 && pipe->draft_fn) {
+        pipe->scratch_pri_prefix.resize((size_t) n_prefix + (size_t) n_draft);
+        std::memcpy(pipe->scratch_pri_prefix.data(), prefix, (size_t) n_prefix * sizeof(llama_token));
+        std::memcpy(pipe->scratch_pri_prefix.data() + n_prefix, draft_toks, (size_t) n_draft * sizeof(llama_token));
+
+        bool has_mirror = false;
+        int32_t mir_n_past = 0;
+
+        if (pipe->cfg.enable_mirror_branch && draft_alts && draft_conf) {
+            planned_mirror_pos = sdhc_select_uncertain_pos(draft_toks, draft_alts, draft_conf, n_draft, n_vocab);
+            if (planned_mirror_pos >= 0) {
+                planned_mirror_alt = draft_alts[planned_mirror_pos];
+                has_mirror         = true;
+                pipe->scratch_mir_prefix.resize((size_t) n_prefix + (size_t) planned_mirror_pos + 1);
+                std::memcpy(pipe->scratch_mir_prefix.data(), prefix, (size_t) n_prefix * sizeof(llama_token));
+                if (planned_mirror_pos > 0) {
+                    std::memcpy(pipe->scratch_mir_prefix.data() + n_prefix,
+                                draft_toks,
+                                (size_t) planned_mirror_pos * sizeof(llama_token));
+                }
+                pipe->scratch_mir_prefix[(size_t) n_prefix + (size_t) planned_mirror_pos] = planned_mirror_alt;
+                mir_n_past = n_past + planned_mirror_pos + 1;
+            }
+        }
+
+        bg_launched = pipe->submit_dual_job(
+                write_slot,
+                pipe->scratch_pri_prefix.data(),
+                (int32_t) pipe->scratch_pri_prefix.size(),
+                n_past + n_draft,
+                1 + block_k,
+                has_mirror,
+                planned_mirror_pos,
+                planned_mirror_alt,
+                has_mirror ? pipe->scratch_mir_prefix.data() : nullptr,
+                has_mirror ? (int32_t) pipe->scratch_mir_prefix.size() : 0,
+                mir_n_past,
+                block_k,
+                stochastic);
+    }
+
+    // Step 4: Run GPU target verification concurrently on the main thread.
+    pipe->target_logits.resize((size_t) n_verify * (size_t) n_vocab);
+    const auto tv0 = steady_clock::now();
+    const bool ver_ok = pipe->verify_fn(
+            pipe->verify_tokens.data(),
+            n_verify,
+            n_past,
+            pipe->target_logits.data(),
+            pipe->user_data);
+    const auto tv1 = steady_clock::now();
+    const double verify_ms = elapsed_ms(tv0, tv1);
+
+    if (!ver_ok) {
+        if (bg_launched) {
+            pipe->cancel_and_drain();
+        }
+        return false;
+    }
+
+    // Step 5: Exact lossless verification of draft tokens [0 .. n_draft - 1].
+    int32_t n_accepted = 0;
+    bool    rejected   = false;
+
+    if (!stochastic) {
+        for (int32_t i = 0; i < n_draft; ++i) {
+            const float * row = pipe->target_logits.data() + (size_t) i * (size_t) n_vocab;
+            const llama_token t_tgt = argmax_row(row, n_vocab);
+            if (draft_toks[i] == t_tgt) {
+                out_emitted[n_accepted++] = t_tgt;
+            } else {
+                out_emitted[n_accepted] = t_tgt;
+                rejected = true;
+                break;
+            }
+        }
+    } else {
+        for (int32_t i = 0; i < n_draft; ++i) {
+            const float * row = pipe->target_logits.data() + (size_t) i * (size_t) n_vocab;
+            softmax_row_d(row, n_vocab, pipe->cfg.temperature, pipe->scratch_p);
+            const llama_token x = draft_toks[i];
+            if (x < 0 || x >= n_vocab || !draft_probs) {
+                out_emitted[n_accepted] = sample_discrete_d(
+                        pipe->scratch_p.data(), n_vocab, &pipe->rng_state);
+                rejected = true;
+                break;
+            }
+            const float * q_row = draft_probs + (size_t) i * (size_t) n_vocab;
+            const double p_x = pipe->scratch_p[(size_t) x];
+            const double q_x = (double) q_row[x];
+            if (!(q_x > 0.0) || !std::isfinite(q_x)) {
+                out_emitted[n_accepted] = sample_discrete_d(
+                        pipe->scratch_p.data(), n_vocab, &pipe->rng_state);
+                rejected = true;
+                break;
+            }
+            const double r = std::min(1.0, p_x / q_x);
+            const double u = rng_next_uniform01(&pipe->rng_state);
+            if (u < r) {
+                out_emitted[n_accepted++] = x;
+            } else {
+                out_emitted[n_accepted] = sample_residual_d(
+                        pipe->scratch_p.data(), q_row, n_vocab, &pipe->rng_state, pipe->scratch_res);
+                rejected = true;
+                break;
+            }
+        }
+    }
+
+    // Step 6: Resolve double-buffered async draft (Primary hit vs Mirror-SD hit vs Miss).
+    bool   primary_hit        = false;
+    bool   mirror_hit         = false;
+    double tail_wait_ms       = 0.0;
+    double step_hidden_ms     = 0.0;
+    double bg_total_ms        = 0.0;
+
+    int                next_active_slot   = pipe->active_slot;
+    sdhc_active_branch next_active_branch = SDHC_BRANCH_NONE;
+
+    if (!rejected) {
+        // All n_draft tokens accepted! Check Primary continuation and post-verify slot 0 (bonus token).
+        if (bg_launched) {
+            // Mirror branch is no longer needed; cancel it if worker hasn't finished yet.
+            pipe->cancel_mirror_flag.store(true, std::memory_order_release);
+            if (!pipe->slots[write_slot].all_done.load(std::memory_order_acquire)) {
+                const auto tw0 = steady_clock::now();
+                std::unique_lock<std::mutex> lk(pipe->mu);
+                pipe->cv_done.wait(lk, [&]() { return !pipe->job_running && !pipe->job_pending; });
+                const auto tw1 = steady_clock::now();
+                tail_wait_ms = elapsed_ms(tw0, tw1);
+            }
+            bg_total_ms = pipe->slots[write_slot].total_bg_ms;
+        }
+
+        const float * bonus_row = pipe->target_logits.data() + (size_t) n_draft * (size_t) n_vocab;
+        sdhc_draft_branch_buf & pri_buf = pipe->slots[write_slot].primary;
+
+        if (bg_launched && pri_buf.valid && !pri_buf.tokens.empty()) {
+            const llama_token b_hat = pri_buf.tokens[0];
+            if (!stochastic) {
+                const llama_token t_bonus = argmax_row(bonus_row, n_vocab);
+                out_emitted[n_accepted] = t_bonus;
+                primary_hit = (b_hat == t_bonus);
+            } else {
+                softmax_row_d(bonus_row, n_vocab, pipe->cfg.temperature, pipe->scratch_p);
+                const bool has_bg_probs = (pri_buf.probs.size() >= (size_t) n_vocab);
+                if (b_hat < 0 || b_hat >= n_vocab || !has_bg_probs) {
+                    out_emitted[n_accepted] = sample_discrete_d(
+                            pipe->scratch_p.data(), n_vocab, &pipe->rng_state);
+                    primary_hit = false;
+                } else {
+                    const float * q_b = pri_buf.probs.data();
+                    const double p_bx = pipe->scratch_p[(size_t) b_hat];
+                    const double q_bx = (double) q_b[b_hat];
+                    if (!(q_bx > 0.0) || !std::isfinite(q_bx)) {
+                        out_emitted[n_accepted] = sample_discrete_d(
+                                pipe->scratch_p.data(), n_vocab, &pipe->rng_state);
+                        primary_hit = false;
+                    } else {
+                        const double r = std::min(1.0, p_bx / q_bx);
+                        const double u = rng_next_uniform01(&pipe->rng_state);
+                        if (u < r) {
+                            out_emitted[n_accepted] = b_hat;
+                            primary_hit = true;
+                        } else {
+                            out_emitted[n_accepted] = sample_residual_d(
+                                    pipe->scratch_p.data(), q_b, n_vocab, &pipe->rng_state, pipe->scratch_res);
+                            primary_hit = false;
+                        }
+                    }
+                }
+            }
+
+            if (primary_hit && pri_buf.tokens.size() > 1) {
+                const bool probs_ok = !stochastic || (pri_buf.probs.size() >= pri_buf.tokens.size() * (size_t) n_vocab);
+                if (probs_ok) {
+                    pri_buf.expected_anchor = out_emitted[n_accepted];
+                    pri_buf.expected_n_past = n_past + n_draft + 1;
+                    pri_buf.token_offset    = 1;
+                    next_active_slot        = write_slot;
+                    next_active_branch      = SDHC_BRANCH_PRIMARY;
+                    step_hidden_ms = std::min(verify_ms, std::max(0.0, pri_buf.draft_ms - tail_wait_ms));
+                } else {
+                    primary_hit = false;
+                }
+            } else {
+                primary_hit = false;
+            }
+        } else {
+            if (!stochastic) {
+                out_emitted[n_accepted] = argmax_row(bonus_row, n_vocab);
+            } else {
+                softmax_row_d(bonus_row, n_vocab, pipe->cfg.temperature, pipe->scratch_p);
+                out_emitted[n_accepted] = sample_discrete_d(
+                        pipe->scratch_p.data(), n_vocab, &pipe->rng_state);
+            }
+        }
+    } else {
+        // Rejected at position `n_accepted` with target correction token `out_emitted[n_accepted]`.
+        const bool mirror_candidate = bg_launched &&
+                planned_mirror_pos >= 0 &&
+                n_accepted == planned_mirror_pos &&
+                out_emitted[n_accepted] == planned_mirror_alt;
+
+        if (mirror_candidate) {
+            if (!pipe->slots[write_slot].all_done.load(std::memory_order_acquire)) {
+                const auto tw0 = steady_clock::now();
+                std::unique_lock<std::mutex> lk(pipe->mu);
+                pipe->cv_done.wait(lk, [&]() { return !pipe->job_running && !pipe->job_pending; });
+                const auto tw1 = steady_clock::now();
+                tail_wait_ms = elapsed_ms(tw0, tw1);
+            }
+            bg_total_ms = pipe->slots[write_slot].total_bg_ms;
+            sdhc_draft_branch_buf & mir_buf = pipe->slots[write_slot].mirror;
+            const bool probs_ok = !stochastic || (mir_buf.probs.size() >= mir_buf.tokens.size() * (size_t) n_vocab);
+            if (mir_buf.valid && !mir_buf.tokens.empty() && probs_ok) {
+                mirror_hit              = true;
+                mir_buf.expected_anchor = out_emitted[n_accepted];
+                mir_buf.expected_n_past = n_past + n_accepted + 1;
+                mir_buf.token_offset    = 0;
+                next_active_slot        = write_slot;
+                next_active_branch      = SDHC_BRANCH_MIRROR;
+                step_hidden_ms = std::min(verify_ms, std::max(0.0, mir_buf.draft_ms - tail_wait_ms));
+            }
+        } else if (bg_launched) {
+            // Neither Primary nor Mirror can match -> abort worker promptly if still running.
+            if (!pipe->slots[write_slot].all_done.load(std::memory_order_acquire)) {
+                pipe->cancel_primary_flag.store(true, std::memory_order_release);
+                pipe->cancel_mirror_flag.store(true, std::memory_order_release);
+                const auto tw0 = steady_clock::now();
+                std::unique_lock<std::mutex> lk(pipe->mu);
+                pipe->cv_done.wait(lk, [&]() { return !pipe->job_running && !pipe->job_pending; });
+                const auto tw1 = steady_clock::now();
+                tail_wait_ms = elapsed_ms(tw0, tw1);
+            }
+            bg_total_ms = pipe->slots[write_slot].total_bg_ms;
+        }
+    }
+
+    // Flip double-buffer pointer in O(1).
+    pipe->active_slot   = next_active_slot;
+    pipe->active_branch = next_active_branch;
+
+    const int32_t n_emitted = 1 + n_accepted;
+
+    // Step 7: O(1) Surgical KV-Cache Rollback Delta Computation & Ring Buffer Update.
+    const int32_t target_kv_after_verify = n_past + 1 + n_draft;
+    int32_t       draft_kv_before_commit = target_kv_after_verify;
+    if (bg_launched) {
+        draft_kv_before_commit = n_past + n_draft + 1 + block_k;
+    }
+    const int32_t new_n_past = n_past + n_emitted;
+
+    llama_sdhc_kv_rollback kv_rb{};
+    {
+        std::lock_guard<std::mutex> lk(pipe->mu);
+        llama_sdhc_kv_snapshot pre_commit_snap{};
+        pre_commit_snap.n_past        = n_past;
+        pre_commit_snap.draft_kv_pos  = draft_kv_before_commit;
+        pre_commit_snap.target_kv_pos = target_kv_after_verify;
+        pre_commit_snap.seq_gen       = pipe->kv_seq_gen;
+
+        llama_sdhc_kv_compute_rollback(&pre_commit_snap, new_n_past, &kv_rb);
+        // On Primary or Mirror hit, draft KV holds the retained lookahead continuation;
+        // only on Miss does draft KV roll back to new_n_past.
+        const int32_t committed_draft_kv = (primary_hit || mirror_hit)
+                ? (new_n_past + block_k)
+                : new_n_past;
+        if (primary_hit || mirror_hit) {
+            kv_rb.draft_cells_drop = 0;
+            kv_rb.rolled_back      = (kv_rb.cells_to_drop > 0);
+        }
+        pipe->kv_push_snapshot_locked(new_n_past, committed_draft_kv, new_n_past);
+        kv_rb.seq_gen = pipe->kv_current.seq_gen;
+    }
+
+    const auto t_step1 = steady_clock::now();
+    const double step_wall_ms  = elapsed_ms(t_step0, t_step1);
+    const double step_wait_ms  = fg_draft_ms + tail_wait_ms;
+
+    // Step 8: Update telemetry under mutex.
+    {
+        std::lock_guard<std::mutex> lk(pipe->mu);
+        pipe->stats.total_steps++;
+        pipe->stats.total_drafted  += (uint64_t) n_draft;
+        pipe->stats.total_accepted += (uint64_t) n_accepted;
+        pipe->stats.total_emitted  += (uint64_t) n_emitted;
+        if (primary_hit) {
+            pipe->stats.overlap_hits++;
+            pipe->stats.primary_overlap_hits++;
+        } else if (mirror_hit) {
+            pipe->stats.overlap_hits++;
+            pipe->stats.mirror_branch_hits++;
+        } else if (bg_launched) {
+            pipe->stats.overlap_misses++;
+        }
+        if (kv_rb.rolled_back) {
+            pipe->stats.kv_rollbacks++;
+            pipe->stats.kv_cells_dropped += (uint64_t) kv_rb.cells_to_drop;
+        }
+        pipe->stats.draft_wait_ms   += step_wait_ms;
+        pipe->stats.draft_hidden_ms += step_hidden_ms;
+        pipe->stats.total_draft_ms  += fg_draft_ms + bg_total_ms;
+        pipe->stats.total_verify_ms += verify_ms;
+        pipe->stats.total_wall_ms   += step_wall_ms;
+        pipe->stats.mean_accept_len  = (double) pipe->stats.total_accepted / (double) pipe->stats.total_steps;
+        const double denom_lat       = pipe->stats.draft_hidden_ms + pipe->stats.draft_wait_ms;
+        pipe->stats.hidden_latency_ratio = (denom_lat > 0.0) ? (pipe->stats.draft_hidden_ms / denom_lat) : 0.0;
+        pipe->stats.effective_tok_per_sec = (pipe->stats.total_wall_ms > 0.0)
+                ? ((double) pipe->stats.total_emitted / (pipe->stats.total_wall_ms * 1e-3))
+                : 0.0;
+    }
+
+    // Step 9: Optional commit + surgical KV-rollback callback.
+    if (pipe->commit_fn) {
+        if (!pipe->commit_fn(out_emitted, n_emitted, n_accepted, n_draft, &kv_rb, pipe->user_data)) {
+            return false;
+        }
+    }
+
+    if (out_result) {
+        out_result->n_drafted          = n_draft;
+        out_result->n_accepted         = n_accepted;
+        out_result->n_emitted          = n_emitted;
+        out_result->pos_uncertain      = planned_mirror_pos;
+        out_result->mirror_alt_token   = planned_mirror_alt;
+        out_result->used_overlap       = used_overlap;
+        out_result->used_mirror_branch = used_mirror_branch;
+        out_result->primary_hit        = primary_hit;
+        out_result->mirror_hit         = mirror_hit;
+        out_result->draft_wait_ms      = step_wait_ms;
+        out_result->draft_hidden_ms    = step_hidden_ms;
+        out_result->verify_ms          = verify_ms;
+        out_result->step_wall_ms       = step_wall_ms;
+        out_result->kv_rollback        = kv_rb;
+    }
+
+    return true;
 }
 
 } // extern "C"
