@@ -20,13 +20,18 @@
 #include "sampling.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <queue>
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <random>
@@ -118,6 +123,9 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"pearl",          COMMON_SPECULATIVE_TYPE_PEARL},
     {"pearl_spec",     COMMON_SPECULATIVE_TYPE_PEARL},
     {"pearl-spec",     COMMON_SPECULATIVE_TYPE_PEARL},
+    {"sdhc",           COMMON_SPECULATIVE_TYPE_SDHC},
+    {"sd-hc",          COMMON_SPECULATIVE_TYPE_SDHC},
+    {"mirror-sd",      COMMON_SPECULATIVE_TYPE_SDHC},
     {"peagle",         COMMON_SPECULATIVE_TYPE_PEAGLE},
     {"p_eagle",        COMMON_SPECULATIVE_TYPE_PEAGLE},
     {"p-eagle",        COMMON_SPECULATIVE_TYPE_PEAGLE}
@@ -1077,6 +1085,40 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     uint64_t n_dflow_relays = 0;
     uint64_t n_dflow_rows   = 0;
 
+    // EcoSpec (arXiv:2607.12696) expert-reuse-aware speculative tree selection
+    common_params_speculative_ecospec ecospec_params;
+    llama_ecospec_predictor         * ecospec_pred         = nullptr;
+    uint64_t                          ecospec_calls        = 0;
+    double                            ecospec_exp_sel_sum  = 0.0;
+    double                            ecospec_exp_base_sum = 0.0;
+
+    llama_ecospec_predictor * ensure_ecospec_predictor() {
+        if (ecospec_pred != nullptr) {
+            return ecospec_pred;
+        }
+        if (!params.ctx_tgt) {
+            return nullptr;
+        }
+        const llama_model * model_tgt = llama_get_model(params.ctx_tgt);
+        const llama_vocab * vocab_tgt = llama_model_get_vocab(model_tgt);
+        const int32_t n_layers    = std::max<int32_t>(1, llama_model_n_layer(model_tgt));
+        const int32_t model_n_exp = llama_model_n_expert(model_tgt);
+        const int32_t n_expert    = std::clamp<int32_t>(
+                model_n_exp > 0 ? model_n_exp : ecospec_params.n_experts,
+                1, LLAMA_ECOSPEC_MAX_EXPERTS);
+        const int32_t top_k       = std::clamp<int32_t>(ecospec_params.top_k, 1, n_expert);
+        const int32_t n_vocab     = std::max<int32_t>(1, llama_vocab_n_tokens(vocab_tgt));
+
+        ecospec_pred = llama_ecospec_predictor_create(
+                n_layers, n_expert, top_k, n_vocab, /*n_clusters=*/ 4096, /*ema_decay=*/ 0.90f);
+        if (ecospec_pred) {
+            LOG_INF("%s: EcoSpec router proxy initialized (layers=%d, experts=%d, top_k=%d, lambda=%.3f, budget=%d)\n",
+                    __func__, n_layers, n_expert, top_k,
+                    (double) ecospec_params.lambda, ecospec_params.budget_experts);
+        }
+        return ecospec_pred;
+    }
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1103,7 +1145,29 @@ protected:
             common_speculative_type type)
         : common_speculative_impl(type, n_seq, params.draft.n_max)
         , params(params.draft)
+        , ecospec_params(params.ecospec)
     {
+        if (!ecospec_params.enabled) {
+            const llama_ecospec_config env_cfg = llama_ecospec_config_from_env();
+            if (env_cfg.enabled) {
+                ecospec_params.enabled        = true;
+                ecospec_params.lambda         = env_cfg.lambda;
+                ecospec_params.budget_experts = env_cfg.max_expert_budget;
+                ecospec_params.top_k          = env_cfg.top_k;
+            }
+        }
+        if (ecospec_params.budget_experts <= 0) {
+            if (const char * env_b = std::getenv("LLAMA_ECOSPEC_BUDGET")) {
+                if (env_b[0] != '\0') {
+                    char * end = nullptr;
+                    errno = 0;
+                    const long parsed = std::strtol(env_b, &end, 10);
+                    if (end != env_b && errno == 0 && parsed >= 0 && parsed <= LLAMA_ECOSPEC_MAX_EXPERTS) {
+                        ecospec_params.budget_experts = (int32_t) parsed;
+                    }
+                }
+            }
+        }
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "DFlash requires ctx_tgt and ctx_dft to be set");
@@ -1255,6 +1319,17 @@ protected:
 
 public:
     ~common_speculative_impl_draft_dflash() override {
+        if (ecospec_pred) {
+            if (ecospec_calls > 0) {
+                LOG_INF("%s: EcoSpec summary: calls=%llu, avg_unique_experts=%.2f (baseline=%.2f)\n",
+                        __func__,
+                        (unsigned long long) ecospec_calls,
+                        ecospec_exp_sel_sum / (double) ecospec_calls,
+                        ecospec_exp_base_sum / (double) ecospec_calls);
+            }
+            llama_ecospec_predictor_destroy(ecospec_pred);
+            ecospec_pred = nullptr;
+        }
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
             if (backend_chains[seq_id] == nullptr) {
@@ -3119,6 +3194,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     // MoE-aware Auto-EVICT pruning (Lever 4) with EAGLE-Harness hardware-adaptive fallback
                     static const bool fixed_budget = (std::getenv("LLAMA_DDTREE_FIXED") != nullptr);
                     const int32_t n_built = (int32_t) tree.tokens.size();
+                    int32_t target_k = n_built;
                     if (!fixed_budget && n_built > 4) {
                         int32_t best_k = n_built;
                         if (enable_auto_evict && verify_model_init) {
@@ -3143,11 +3219,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         } else if (eagle_harness.enabled && n_built > 8) {
                             best_k = eagle_harness.select_tree_size(node_cum_prob, max_nodes, n_active_seqs);
                         }
-                        if (best_k < n_built) {
-                            tree.tokens.resize((size_t) best_k);
-                            tree.parents.resize((size_t) best_k);
-                            tree.depths.resize((size_t) best_k);
+                        target_k = std::clamp<int32_t>(best_k, 2, n_built);
+                    }
+
+                    // Pillar 1: EcoSpec (arXiv:2607.12696) expert-reuse-aware subtree selection
+                    bool ecospec_pruned = false;
+                    if (ecospec_params.enabled && n_built >= 2) {
+                        llama_ecospec_predictor * pred = ensure_ecospec_predictor();
+                        if (pred != nullptr) {
+                            const int32_t eco_cap = std::clamp<int32_t>(target_k, 2, std::min<int32_t>(max_nodes, n_built));
+                            common_speculative_ecospec_prune_stats es_stats{};
+                            if (common_speculative_ecospec_prune_tree(pred, tree, node_cum_prob, ecospec_params, eco_cap, &es_stats)) {
+                                ecospec_pruned        = true;
+                                ecospec_calls        += 1;
+                                ecospec_exp_sel_sum  += (double) es_stats.avg_unique_experts_selected;
+                                ecospec_exp_base_sum += (double) es_stats.avg_unique_experts_baseline;
+                            }
                         }
+                    }
+
+                    if (!ecospec_pruned && target_k < n_built) {
+                        tree.tokens.resize((size_t) target_k);
+                        tree.parents.resize((size_t) target_k);
+                        tree.depths.resize((size_t) target_k);
                     }
 
                     last_root_tok[seq_id]     = dp.id_last;
@@ -6588,14 +6682,47 @@ struct common_speculative_state_dspark : public common_speculative_state {
 };
 
 struct common_speculative_state_pearl : public common_speculative_state {
-    llama_context                         * ctx_tgt = nullptr;
-    std::unique_ptr<common_speculative_impl>     inner;
-    llama_pearl_engine                    * engine  = nullptr;
-    common_params_speculative                    bg_params;
-    int32_t                                      last_n_drafted        = 0;
-    bool                                         async_overlap_enabled = false;
-    bool                                         has_predicted_tail    = false;
-    llama_token                             last_predicted_tail   = 0;
+    llama_context                            * ctx_tgt   = nullptr;
+    std::unique_ptr<common_speculative_impl>   inner;
+    llama_pearl_engine                       * engine    = nullptr;
+    llama_sdhc_pipeline                      * sdhc_pipe = nullptr;
+    llama_sdhc_config                          sdhc_cfg{};
+    llama_sdhc_stats                           sdhc_stats{};
+    llama_sdhc_kv_snapshot                     sdhc_kv_snap{};
+    bool                                       sdhc_enabled          = false;
+    common_params_speculative                  bg_params;
+    int32_t                                    last_n_drafted        = 0;
+    bool                                       async_overlap_enabled = false;
+    bool                                       has_predicted_tail    = false;
+    llama_token                                last_predicted_tail   = 0;
+
+    // SD-HC + Mirror-SD async dual-branch prefetch worker (joined cleanly BEFORE inner destruction)
+    std::mutex              sdhc_mu;
+    std::condition_variable sdhc_cv_job;
+    std::condition_variable sdhc_cv_done;
+    std::thread             sdhc_worker;
+    std::atomic<bool>       sdhc_cancel{ false };
+    bool                    sdhc_shutdown        = false;
+    bool                    sdhc_job_pending     = false;
+    bool                    sdhc_job_running     = false;
+    bool                    sdhc_has_inflight    = false;
+
+    llama_tokens              sdhc_job_pri_prefix;
+    int32_t                   sdhc_job_pri_n_draft = 0;
+    bool                      sdhc_job_has_mirror  = false;
+    llama_tokens              sdhc_job_mir_prefix;
+    int32_t                   sdhc_job_mir_n_draft = 0;
+    int32_t                   sdhc_job_mir_pos     = -1;
+    llama_token               sdhc_job_mir_alt     = -1;
+    int32_t                   sdhc_job_mir_n_past  = 0;
+
+    llama_tokens              bg_primary_tokens;
+    llama_tokens              bg_mirror_tokens;
+    bool                      bg_has_mirror             = false;
+    int32_t                   bg_mirror_pos             = -1;
+    llama_token               bg_mirror_alt_token       = -1;
+    int32_t                   bg_mirror_expected_n_past = 0;
+    double                    bg_last_draft_ms          = 0.0;
 
     // Only independent-context drafters (separate ctx_dft or pure-CPU n-gram drafters)
     // may execute on the background worker thread concurrently with target verification.
@@ -6620,15 +6747,41 @@ struct common_speculative_state_pearl : public common_speculative_state {
         }
     }
 
+    static bool env_flag_truthy(const char * name, bool fallback) {
+        const char * v = std::getenv(name);
+        if (!v || v[0] == '\0') {
+            return fallback;
+        }
+        return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0;
+    }
+
+    static llama_sdhc_lane resolve_sdhc_lane(int32_t param_lane) {
+        int32_t lane_i = param_lane;
+        if (const char * env_l = std::getenv("LLAMA_SDHC_LANE")) {
+            if (env_l[0] != '\0') {
+                std::string s = env_l;
+                std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (s == "xdna_npu" || s == "xdna-npu" || s == "xdna" || s == "npu" || s == "1") {
+                    lane_i = (int32_t) LLAMA_SDHC_LANE_XDNA_NPU;
+                } else if (s == "gpu_async" || s == "gpu-async" || s == "gpu" || s == "2") {
+                    lane_i = (int32_t) LLAMA_SDHC_LANE_GPU_ASYNC;
+                } else if (s == "cpu_avx512" || s == "cpu-avx512" || s == "cpu" || s == "avx512" || s == "0") {
+                    lane_i = (int32_t) LLAMA_SDHC_LANE_CPU_AVX512;
+                }
+            }
+        }
+        return (llama_sdhc_lane) std::clamp<int32_t>(lane_i, 0, 2);
+    }
+
     static int32_t pearl_bg_draft_cb(
             const llama_token * prefix_tokens,
-            int32_t                  n_prefix,
-            int32_t                  n_past,
-            int32_t                  n_draft,
+            int32_t             n_prefix,
+            int32_t             n_past,
+            int32_t             n_draft,
             llama_token       * out_tokens,
-            float                  * out_probs,
-            const void             * cancel_token,
-            void                   * user_data) {
+            float             * out_probs,
+            const void        * cancel_token,
+            void              * user_data) {
         GGML_UNUSED(n_past);
         GGML_UNUSED(out_probs);
         auto * self = static_cast<common_speculative_state_pearl *>(user_data);
@@ -6662,11 +6815,162 @@ struct common_speculative_state_pearl : public common_speculative_state {
         return k;
     }
 
+    static int32_t sdhc_bg_draft_cb(
+            const llama_token * prefix_tokens,
+            int32_t             n_prefix,
+            int32_t             n_past,
+            int32_t             n_draft,
+            llama_sdhc_lane     lane,
+            bool                is_mirror_branch,
+            llama_token       * out_tokens,
+            llama_token       * out_alt_tokens,
+            float             * out_confidences,
+            float             * out_probs,
+            const void        * cancel_token,
+            void              * user_data) {
+        GGML_UNUSED(lane);
+        GGML_UNUSED(is_mirror_branch);
+        GGML_UNUSED(out_alt_tokens);
+        GGML_UNUSED(out_confidences);
+        return pearl_bg_draft_cb(prefix_tokens, n_prefix, n_past, n_draft, out_tokens, out_probs, cancel_token, user_data);
+    }
+
+    void run_inner_draft(const llama_tokens & prompt_pref, llama_token anchor, int32_t n_draft, llama_tokens & out) {
+        out.clear();
+        common_speculative_draft_params_vec dp_vec(1);
+        dp_vec[0].drafting = true;
+        dp_vec[0].n_max    = n_draft;
+        dp_vec[0].pos0     = (llama_pos) prompt_pref.size();
+        dp_vec[0].id_last  = anchor;
+        dp_vec[0].prompt   = &prompt_pref;
+        dp_vec[0].result   = &out;
+        inner->draft(dp_vec);
+    }
+
+    void sdhc_worker_loop() {
+        while (true) {
+            llama_tokens pri_pref;
+            int32_t      pri_n_draft = 0;
+            bool         has_mir     = false;
+            llama_tokens mir_pref;
+            int32_t      mir_n_draft = 0;
+            int32_t      mir_pos     = -1;
+            llama_token  mir_alt     = -1;
+            int32_t      mir_n_past  = 0;
+
+            {
+                std::unique_lock<std::mutex> lk(sdhc_mu);
+                sdhc_cv_job.wait(lk, [&]() { return sdhc_shutdown || sdhc_job_pending; });
+                if (sdhc_shutdown) {
+                    return;
+                }
+                sdhc_job_pending = false;
+                sdhc_job_running = true;
+                pri_pref         = std::move(sdhc_job_pri_prefix);
+                pri_n_draft      = sdhc_job_pri_n_draft;
+                has_mir          = sdhc_job_has_mirror;
+                mir_pref         = std::move(sdhc_job_mir_prefix);
+                mir_n_draft      = sdhc_job_mir_n_draft;
+                mir_pos          = sdhc_job_mir_pos;
+                mir_alt          = sdhc_job_mir_alt;
+                mir_n_past       = sdhc_job_mir_n_past;
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            llama_tokens pri_out;
+            llama_tokens mir_out;
+
+            if (inner && pri_n_draft > 0 && !pri_pref.empty() && !sdhc_cancel.load(std::memory_order_acquire)) {
+                llama_tokens prompt_pref;
+                if (pri_pref.size() > 1) {
+                    prompt_pref.assign(pri_pref.begin(), pri_pref.end() - 1);
+                }
+                run_inner_draft(prompt_pref, pri_pref.back(), pri_n_draft, pri_out);
+                if (sdhc_cancel.load(std::memory_order_acquire)) {
+                    pri_out.clear();
+                } else if ((int32_t) pri_out.size() > pri_n_draft) {
+                    pri_out.resize((size_t) pri_n_draft);
+                }
+            }
+
+            if (inner && has_mir && mir_n_draft > 0 && !mir_pref.empty() && !sdhc_cancel.load(std::memory_order_acquire)) {
+                llama_tokens prompt_pref;
+                if (mir_pref.size() > 1) {
+                    prompt_pref.assign(mir_pref.begin(), mir_pref.end() - 1);
+                }
+                run_inner_draft(prompt_pref, mir_pref.back(), mir_n_draft, mir_out);
+                if (sdhc_cancel.load(std::memory_order_acquire)) {
+                    mir_out.clear();
+                } else if ((int32_t) mir_out.size() > mir_n_draft) {
+                    mir_out.resize((size_t) mir_n_draft);
+                }
+            }
+
+            const double elapsed = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+
+            {
+                std::lock_guard<std::mutex> lk(sdhc_mu);
+                bg_primary_tokens         = std::move(pri_out);
+                bg_mirror_tokens          = std::move(mir_out);
+                bg_has_mirror             = has_mir && !bg_mirror_tokens.empty();
+                bg_mirror_pos             = mir_pos;
+                bg_mirror_alt_token       = mir_alt;
+                bg_mirror_expected_n_past = mir_n_past;
+                bg_last_draft_ms          = elapsed;
+                sdhc_job_running          = false;
+            }
+            sdhc_cv_done.notify_all();
+        }
+    }
+
+    void wait_sdhc_worker() {
+        std::unique_lock<std::mutex> lk(sdhc_mu);
+        sdhc_cv_done.wait(lk, [&]() { return !sdhc_job_running && !sdhc_job_pending; });
+    }
+
+    void cancel_and_drain_sdhc_worker() {
+        sdhc_cancel.store(true, std::memory_order_release);
+        std::unique_lock<std::mutex> lk(sdhc_mu);
+        sdhc_job_pending  = false;
+        sdhc_has_inflight = false;
+        sdhc_cv_done.wait(lk, [&]() { return !sdhc_job_running; });
+        bg_primary_tokens.clear();
+        bg_mirror_tokens.clear();
+        bg_has_mirror = false;
+    }
+
+    void stop_sdhc_worker() {
+        sdhc_cancel.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(sdhc_mu);
+            sdhc_shutdown     = true;
+            sdhc_job_pending  = false;
+            sdhc_has_inflight = false;
+        }
+        sdhc_cv_job.notify_all();
+        if (sdhc_worker.joinable()) {
+            sdhc_worker.join();
+        }
+    }
+
+    void fill_sdhc_stats_locked(llama_sdhc_stats & out) const {
+        out = sdhc_stats;
+        const double denom = out.draft_hidden_ms + out.draft_wait_ms;
+        out.hidden_latency_ratio = (denom > 1e-9) ? (out.draft_hidden_ms / denom) : 0.0;
+        if (out.total_steps > 0) {
+            out.mean_accept_len = (double) out.total_accepted / (double) out.total_steps;
+        }
+        if (out.total_wall_ms > 1e-9) {
+            out.effective_tok_per_sec = (double) out.total_emitted / (out.total_wall_ms / 1000.0);
+        }
+    }
+
     common_speculative_state_pearl(
-            enum common_speculative_type              type,
-            llama_context                      * ctx_tgt,
-            std::unique_ptr<common_speculative_impl>  inner_drafter,
-            const common_params_speculative         & params)
+            enum common_speculative_type             type,
+            llama_context                          * ctx_tgt,
+            std::unique_ptr<common_speculative_impl> inner_drafter,
+            const common_params_speculative        & params)
         : common_speculative_state(type)
         , ctx_tgt(ctx_tgt)
         , inner(std::move(inner_drafter))
@@ -6675,23 +6979,84 @@ struct common_speculative_state_pearl : public common_speculative_state {
         const auto * vocab = llama_model_get_vocab(model);
         const int32_t n_vocab = std::max<int32_t>(1, llama_vocab_n_tokens(vocab));
         async_overlap_enabled = is_async_safe_inner(inner.get());
-        if (inner && !async_overlap_enabled) {
-            LOG_WRN("%s: PEARL inner drafter '%s' uses target context ctx_tgt; disabling async background worker overlap and running synchronously\n",
-                    __func__, common_speculative_type_to_str(inner->type).c_str());
+
+        sdhc_enabled = (type == COMMON_SPECULATIVE_TYPE_SDHC) ||
+                       params.sdhc.enabled ||
+                       env_flag_truthy("LLAMA_SDHC_ENABLE", false);
+
+        if (sdhc_enabled) {
+            if (inner && !async_overlap_enabled) {
+                LOG_WRN("%s: SD-HC inner drafter '%s' uses target context ctx_tgt; disabling async background worker overlap and running synchronously\n",
+                        __func__, common_speculative_type_to_str(inner->type).c_str());
+            }
+            sdhc_cfg = llama_sdhc_config_default(n_vocab);
+            sdhc_cfg.lane                 = resolve_sdhc_lane(params.sdhc.lane);
+            sdhc_cfg.enable_mirror_branch = env_flag_truthy("LLAMA_SDHC_MIRROR", params.sdhc.enable_mirror);
+            sdhc_cfg.enable_async_overlap = async_overlap_enabled;
+            const int32_t cfg_k = params.sdhc.block_k > 0
+                    ? params.sdhc.block_k
+                    : (params.draft.n_max > 0 ? std::min<int32_t>(16, params.draft.n_max) : 8);
+            sdhc_cfg.draft_block_size     = std::max<int32_t>(1, cfg_k);
+
+            // Instantiate llama_sdhc_pipeline (disable internal unused thread; external dual-branch worker runs below).
+            llama_sdhc_config pipe_cfg = sdhc_cfg;
+            pipe_cfg.enable_async_overlap = false;
+            sdhc_pipe = llama_sdhc_create(
+                    &pipe_cfg,
+                    async_overlap_enabled ? &common_speculative_state_pearl::sdhc_bg_draft_cb : nullptr,
+                    nullptr,
+                    nullptr,
+                    this);
+            if (async_overlap_enabled) {
+                sdhc_worker = std::thread(&common_speculative_state_pearl::sdhc_worker_loop, this);
+            }
+            LOG_INF("%s: SD-HC + Mirror-SD active (lane=%s, mirror=%s, async=%s, block_k=%d)\n",
+                    __func__,
+                    llama_sdhc_lane_name(sdhc_cfg.lane),
+                    sdhc_cfg.enable_mirror_branch ? "on" : "off",
+                    async_overlap_enabled ? "on" : "off",
+                    sdhc_cfg.draft_block_size);
+        } else {
+            if (inner && !async_overlap_enabled) {
+                LOG_WRN("%s: PEARL inner drafter '%s' uses target context ctx_tgt; disabling async background worker overlap and running synchronously\n",
+                        __func__, common_speculative_type_to_str(inner->type).c_str());
+            }
+            llama_pearl_config cfg = llama_pearl_config_default(n_vocab);
+            cfg.gamma_max      = std::max<int32_t>(cfg.gamma_min, std::min<int32_t>(12, params.draft.n_max > 0 ? params.draft.n_max : 12));
+            cfg.gamma_init     = std::clamp<int32_t>(4, cfg.gamma_min, cfg.gamma_max);
+            cfg.enable_overlap = async_overlap_enabled;
+            engine = llama_pearl_create(
+                    &cfg,
+                    async_overlap_enabled ? &common_speculative_state_pearl::pearl_bg_draft_cb : nullptr,
+                    nullptr,
+                    nullptr,
+                    this);
         }
-        llama_pearl_config cfg = llama_pearl_config_default(n_vocab);
-        cfg.gamma_max      = std::max<int32_t>(cfg.gamma_min, std::min<int32_t>(12, params.draft.n_max > 0 ? params.draft.n_max : 12));
-        cfg.gamma_init     = std::clamp<int32_t>(4, cfg.gamma_min, cfg.gamma_max);
-        cfg.enable_overlap = async_overlap_enabled;
-        engine = llama_pearl_create(
-                &cfg,
-                async_overlap_enabled ? &common_speculative_state_pearl::pearl_bg_draft_cb : nullptr,
-                nullptr,
-                nullptr,
-                this);
     }
 
     ~common_speculative_state_pearl() override {
+        // Always stop & join background workers and destroy pipeline/engine BEFORE inner is destroyed.
+        stop_sdhc_worker();
+        if (sdhc_pipe) {
+            llama_sdhc_stats st{};
+            {
+                std::lock_guard<std::mutex> lk(sdhc_mu);
+                fill_sdhc_stats_locked(st);
+            }
+            const double mean_wait_ms = st.total_steps > 0 ? (st.draft_wait_ms / (double) st.total_steps) : 0.0;
+            LOG_INF("%s: SD-HC stats: lane=%s, steps=%llu, primary_hits=%llu, mirror_hits=%llu, misses=%llu, draft_hidden_pct=%.1f%%, mean_wait_ms=%.2f, kv_rollbacks=%llu\n",
+                    __func__,
+                    llama_sdhc_lane_name(sdhc_cfg.lane),
+                    (unsigned long long) st.total_steps,
+                    (unsigned long long) st.primary_overlap_hits,
+                    (unsigned long long) st.mirror_branch_hits,
+                    (unsigned long long) st.overlap_misses,
+                    100.0 * st.hidden_latency_ratio,
+                    mean_wait_ms,
+                    (unsigned long long) st.kv_rollbacks);
+            llama_sdhc_destroy(sdhc_pipe);
+            sdhc_pipe = nullptr;
+        }
         if (engine) {
             llama_pearl_stats st{};
             llama_pearl_get_stats(engine, &st);
@@ -6711,6 +7076,22 @@ struct common_speculative_state_pearl : public common_speculative_state {
     }
 
     void begin(const llama_tokens & prompt) override {
+        if (sdhc_enabled) {
+            cancel_and_drain_sdhc_worker();
+            if (sdhc_pipe) {
+                llama_sdhc_reset(sdhc_pipe);
+            }
+            {
+                std::lock_guard<std::mutex> lk(sdhc_mu);
+                sdhc_stats   = llama_sdhc_stats{};
+                sdhc_kv_snap = llama_sdhc_kv_snapshot{
+                    (int32_t) prompt.size(),
+                    (int32_t) prompt.size(),
+                    (int32_t) prompt.size(),
+                    0
+                };
+            }
+        }
         if (engine) {
             llama_pearl_reset(engine);
         }
@@ -6724,11 +7105,145 @@ struct common_speculative_state_pearl : public common_speculative_state {
 
     void draft(
             const common_params_speculative & params,
-            const llama_tokens         & prompt_tgt,
-            llama_token                  id_last,
-            llama_tokens               & result) override {
+            const llama_tokens              & prompt_tgt,
+            llama_token                       id_last,
+            llama_tokens                    & result) override {
         result.clear();
-        if (!engine || !inner) {
+        if (!inner) {
+            return;
+        }
+
+        if (sdhc_enabled && sdhc_pipe) {
+            const int32_t n_past  = (int32_t) prompt_tgt.size();
+            const int32_t block_k = std::clamp<int32_t>(
+                    sdhc_cfg.draft_block_size, 1, std::max<int32_t>(1, params.draft.n_max));
+
+            bool hit_primary = false;
+            bool hit_mirror  = false;
+
+            if (async_overlap_enabled && sdhc_has_inflight) {
+                const auto t_wait0 = std::chrono::steady_clock::now();
+                wait_sdhc_worker();
+                const double wait_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_wait0).count();
+
+                std::lock_guard<std::mutex> lk(sdhc_mu);
+                sdhc_has_inflight = false;
+                const double hidden_ms = std::max(0.0, bg_last_draft_ms - wait_ms);
+                sdhc_stats.draft_wait_ms   += wait_ms;
+                sdhc_stats.draft_hidden_ms += hidden_ms;
+                sdhc_stats.total_draft_ms  += bg_last_draft_ms;
+
+                const bool tail_matches = !prompt_tgt.empty() && has_predicted_tail && prompt_tgt.back() == last_predicted_tail;
+                if (tail_matches && bg_primary_tokens.size() >= 2 && bg_primary_tokens[0] == id_last) {
+                    const int32_t take = std::min<int32_t>((int32_t) bg_primary_tokens.size() - 1, block_k);
+                    result.assign(bg_primary_tokens.begin() + 1, bg_primary_tokens.begin() + 1 + take);
+                    sdhc_stats.primary_overlap_hits++;
+                    sdhc_stats.overlap_hits++;
+                    hit_primary = true;
+                } else if (sdhc_cfg.enable_mirror_branch && bg_has_mirror &&
+                           n_past == bg_mirror_expected_n_past && id_last == bg_mirror_alt_token &&
+                           !bg_mirror_tokens.empty()) {
+                    const int32_t take = std::min<int32_t>((int32_t) bg_mirror_tokens.size(), block_k);
+                    result.assign(bg_mirror_tokens.begin(), bg_mirror_tokens.begin() + take);
+                    sdhc_stats.mirror_branch_hits++;
+                    sdhc_stats.overlap_hits++;
+                    hit_mirror = true;
+                } else {
+                    sdhc_stats.overlap_misses++;
+                }
+                bg_primary_tokens.clear();
+                bg_mirror_tokens.clear();
+                bg_has_mirror = false;
+            }
+
+            if (!hit_primary && !hit_mirror) {
+                if (async_overlap_enabled) {
+                    cancel_and_drain_sdhc_worker();
+                }
+                const auto t_fg0 = std::chrono::steady_clock::now();
+                run_inner_draft(prompt_tgt, id_last, block_k, result);
+                if ((int32_t) result.size() > block_k) {
+                    result.resize((size_t) block_k);
+                }
+                const double fg_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_fg0).count();
+                std::lock_guard<std::mutex> lk(sdhc_mu);
+                sdhc_stats.total_draft_ms += fg_ms;
+                sdhc_stats.draft_wait_ms  += fg_ms;
+            }
+
+            has_predicted_tail = false;
+            last_n_drafted     = (int32_t) result.size();
+
+            {
+                std::lock_guard<std::mutex> lk(sdhc_mu);
+                sdhc_stats.total_steps++;
+                sdhc_stats.total_drafted   += (uint64_t) result.size();
+                sdhc_kv_snap.n_past         = n_past;
+                sdhc_kv_snap.target_kv_pos  = n_past + 1 + (int32_t) result.size();
+                sdhc_kv_snap.draft_kv_pos   = sdhc_kv_snap.target_kv_pos;
+            }
+
+            if (async_overlap_enabled && !result.empty()) {
+                llama_tokens pri_prefix;
+                pri_prefix.reserve(prompt_tgt.size() + 1 + result.size());
+                pri_prefix.insert(pri_prefix.end(), prompt_tgt.begin(), prompt_tgt.end());
+                pri_prefix.push_back(id_last);
+                pri_prefix.insert(pri_prefix.end(), result.begin(), result.end());
+
+                bool         submit_mirror = false;
+                int32_t      mir_pos       = -1;
+                llama_token  mir_alt       = -1;
+                int32_t      mir_n_past    = 0;
+                llama_tokens mir_prefix;
+
+                if (sdhc_cfg.enable_mirror_branch) {
+                    mir_pos = (int32_t) (result.size() / 2);
+                    const llama_token cur_tok = result[(size_t) mir_pos];
+                    if (id_last != cur_tok) {
+                        mir_alt = id_last;
+                    } else if (!prompt_tgt.empty() && prompt_tgt.back() != cur_tok) {
+                        mir_alt = prompt_tgt.back();
+                    }
+                    if (mir_alt >= 0) {
+                        submit_mirror = true;
+                        mir_n_past    = n_past + 1 + mir_pos;
+                        mir_prefix.reserve(prompt_tgt.size() + 2 + (size_t) mir_pos);
+                        mir_prefix.insert(mir_prefix.end(), prompt_tgt.begin(), prompt_tgt.end());
+                        mir_prefix.push_back(id_last);
+                        for (int32_t i = 0; i < mir_pos; ++i) {
+                            mir_prefix.push_back(result[(size_t) i]);
+                        }
+                        mir_prefix.push_back(mir_alt);
+                    }
+                }
+
+                {
+                    std::unique_lock<std::mutex> lk(sdhc_mu);
+                    sdhc_cv_done.wait(lk, [&]() { return !sdhc_job_running && !sdhc_job_pending; });
+                    if (!sdhc_shutdown) {
+                        sdhc_cancel.store(false, std::memory_order_release);
+                        sdhc_job_pri_prefix  = std::move(pri_prefix);
+                        sdhc_job_pri_n_draft = 1 + block_k;
+                        sdhc_job_has_mirror  = submit_mirror;
+                        sdhc_job_mir_prefix  = std::move(mir_prefix);
+                        sdhc_job_mir_n_draft = block_k;
+                        sdhc_job_mir_pos     = mir_pos;
+                        sdhc_job_mir_alt     = mir_alt;
+                        sdhc_job_mir_n_past  = mir_n_past;
+                        sdhc_job_pending     = true;
+                        sdhc_has_inflight    = true;
+                        last_predicted_tail  = result.back();
+                        has_predicted_tail   = true;
+                    }
+                }
+                sdhc_cv_job.notify_one();
+            }
+            return;
+        }
+
+        if (!engine) {
             return;
         }
         const int32_t n_past = (int32_t) prompt_tgt.size();
@@ -6756,14 +7271,7 @@ struct common_speculative_state_pearl : public common_speculative_state {
             if (async_overlap_enabled) {
                 llama_pearl_cancel_prefetch(engine);
             }
-            common_speculative_draft_params_vec dp_vec(1);
-            dp_vec[0].drafting = true;
-            dp_vec[0].n_max    = gamma;
-            dp_vec[0].pos0     = (llama_pos) prompt_tgt.size();
-            dp_vec[0].id_last  = id_last;
-            dp_vec[0].prompt   = &prompt_tgt;
-            dp_vec[0].result   = &result;
-            inner->draft(dp_vec);
+            run_inner_draft(prompt_tgt, id_last, gamma, result);
             if ((int32_t) result.size() > gamma) {
                 result.resize((size_t) gamma);
             }
@@ -6797,6 +7305,49 @@ struct common_speculative_state_pearl : public common_speculative_state {
     }
 
     void accept(uint16_t n_accepted) override {
+        if (sdhc_enabled && sdhc_pipe) {
+            {
+                std::lock_guard<std::mutex> lk(sdhc_mu);
+                const int32_t new_n_past = sdhc_kv_snap.n_past + 1 + (int32_t) n_accepted;
+                llama_sdhc_kv_rollback rb{};
+                if (llama_sdhc_kv_compute_rollback(&sdhc_kv_snap, new_n_past, &rb)) {
+                    if (rb.rolled_back) {
+                        sdhc_stats.kv_rollbacks++;
+                        sdhc_stats.kv_cells_dropped += (uint64_t) rb.cells_to_drop;
+                    }
+                    sdhc_kv_snap.n_past        = rb.new_n_past;
+                    sdhc_kv_snap.target_kv_pos = rb.new_n_past;
+                    sdhc_kv_snap.draft_kv_pos  = rb.new_n_past;
+                    sdhc_kv_snap.seq_gen       = rb.seq_gen;
+                }
+                sdhc_stats.total_accepted += (uint64_t) n_accepted;
+                sdhc_stats.total_emitted  += (uint64_t) (1 + n_accepted);
+                if (sdhc_stats.total_steps > 0) {
+                    sdhc_stats.mean_accept_len = (double) sdhc_stats.total_accepted / (double) sdhc_stats.total_steps;
+                }
+            }
+            if (async_overlap_enabled) {
+                bool keep_mirror = false;
+                {
+                    std::lock_guard<std::mutex> lk(sdhc_mu);
+                    keep_mirror = sdhc_cfg.enable_mirror_branch && sdhc_has_inflight &&
+                                  (sdhc_job_has_mirror || bg_has_mirror) &&
+                                  ((int32_t) n_accepted == (sdhc_job_running || sdhc_job_pending ? sdhc_job_mir_pos : bg_mirror_pos));
+                }
+                if (last_n_drafted > 0 && (int32_t) n_accepted < last_n_drafted && !keep_mirror) {
+                    cancel_and_drain_sdhc_worker();
+                    has_predicted_tail = false;
+                } else {
+                    // Always drain background worker to idle before calling inner->accept() so
+                    // inner->draft() and inner->accept() can never race.
+                    wait_sdhc_worker();
+                }
+            }
+            if (inner && n_accepted > 0) {
+                inner->accept(0, n_accepted, false);
+            }
+            return;
+        }
         if (engine) {
             if (async_overlap_enabled) {
                 if (last_n_drafted > 0 && (int32_t) n_accepted < last_n_drafted) {
@@ -7130,6 +7681,11 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // Optional EAGLE-4 SLRH low-rank draft LM head (RAII)
+    std::unique_ptr<llama_lowrank_head, void (*)(llama_lowrank_head *)> lowrank_head{
+        nullptr, &llama_lowrank_head_free
+    };
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -7197,6 +7753,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DSPARK:         return "dspark";
         case COMMON_SPECULATIVE_TYPE_ZAYA_DIFF:      return "zaya_diff";
         case COMMON_SPECULATIVE_TYPE_PEARL:          return "pearl";
+        case COMMON_SPECULATIVE_TYPE_SDHC:           return "sdhc";
         case COMMON_SPECULATIVE_TYPE_PEAGLE:         return "peagle";
         case COMMON_SPECULATIVE_TYPE_SUFFIX:         return "suffix";
         case COMMON_SPECULATIVE_TYPE_AUTO:           return "auto";
@@ -7293,6 +7850,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DSPARK:
             case COMMON_SPECULATIVE_TYPE_ZAYA_DIFF:
             case COMMON_SPECULATIVE_TYPE_PEARL:
+            case COMMON_SPECULATIVE_TYPE_SDHC:
             case COMMON_SPECULATIVE_TYPE_PEAGLE:
             case COMMON_SPECULATIVE_TYPE_AUTO:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
@@ -7633,7 +8191,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 23);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 24);
         llama_context * ctx_tgt = params.draft.ctx_tgt;
         llama_context * ctx_dft = params.draft.ctx_dft;
         if ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_AUTO)) && ctx_tgt &&
@@ -7676,6 +8234,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DSPARK,         ctx_tgt != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_ZAYA_DIFF,      ctx_tgt != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_PEARL,          ctx_tgt != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SDHC,           ctx_tgt != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_PEAGLE,         ctx_tgt != nullptr);
     }
 
@@ -7862,7 +8421,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(std::make_unique<common_speculative_state_zaya_diff>(config.type, ctx_tgt, 0));
                 break;
             }
-            case COMMON_SPECULATIVE_TYPE_PEARL: {
+            case COMMON_SPECULATIVE_TYPE_PEARL:
+            case COMMON_SPECULATIVE_TYPE_SDHC: {
                 llama_context * ctx_tgt = params.draft.ctx_tgt;
                 llama_context * ctx_dft = params.draft.ctx_dft;
                 std::unique_ptr<common_speculative_impl> inner;
@@ -7928,11 +8488,26 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
 
     common_speculative_ptr result(new common_speculative {
-        /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
-        /* .impls       = */ std::move(impls),
-        /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
-        /* .synth_probs = */ {},
+        /* .dparams      = */ common_speculative_draft_params_vec(n_seq),
+        /* .impls        = */ std::move(impls),
+        /* .impl_last    = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+        /* .synth_probs  = */ {},
+        /* .lowrank_head = */ { nullptr, &llama_lowrank_head_free },
     });
+
+    // Optional EAGLE-4 SLRH low-rank draft LM head
+    std::string lr_path = params.lowrank_head_path;
+    if (lr_path.empty()) {
+        if (const char * env_lr = std::getenv("LLAMA_LOWRANK_HEAD_PATH")) {
+            lr_path = env_lr;
+        }
+    }
+    if (!lr_path.empty()) {
+        llama_lowrank_head * head = common_speculative_load_lowrank_head(lr_path.c_str());
+        if (head != nullptr) {
+            result->lowrank_head.reset(head);
+        }
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -8423,7 +8998,7 @@ static common_speculative_state_pearl * find_pearl_impl(const common_speculative
         return nullptr;
     }
     for (const auto & impl : spec->impls) {
-        if (impl->type == COMMON_SPECULATIVE_TYPE_PEARL) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_PEARL || impl->type == COMMON_SPECULATIVE_TYPE_SDHC) {
             return static_cast<common_speculative_state_pearl *>(impl.get());
         }
     }
@@ -8442,4 +9017,352 @@ bool common_speculative_pearl_stats(const common_speculative * spec, llama_pearl
     }
     llama_pearl_get_stats(p->engine, out_stats);
     return true;
+}
+
+bool common_speculative_is_sdhc(const common_speculative * spec) {
+    auto * p = find_pearl_impl(spec);
+    return p != nullptr && p->sdhc_enabled && p->sdhc_pipe != nullptr;
+}
+
+bool common_speculative_sdhc_stats(const common_speculative * spec, llama_sdhc_stats * out_stats) {
+    auto * p = find_pearl_impl(spec);
+    if (!p || !p->sdhc_enabled || !p->sdhc_pipe || !out_stats) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(p->sdhc_mu);
+    p->fill_sdhc_stats_locked(*out_stats);
+    return true;
+}
+
+bool common_speculative_ecospec_prune_tree(
+        const llama_ecospec_predictor           * pred,
+        common_speculative_verify_tree          & tree,
+        const std::vector<float>                & node_cum_prob,
+        const common_params_speculative_ecospec & ecospec_params,
+        int32_t                                   max_nodes,
+        common_speculative_ecospec_prune_stats  * out_stats) {
+    const int32_t n_cand = (int32_t) tree.tokens.size();
+    if (!pred || n_cand < 2 || (int32_t) tree.parents.size() != n_cand || (int32_t) tree.depths.size() != n_cand) {
+        return false;
+    }
+    if (tree.parents[0] != -1) {
+        return false;
+    }
+
+    const int32_t cap = std::clamp<int32_t>(max_nodes, 2, n_cand);
+
+    std::vector<int32_t> cand_tokens((size_t) n_cand);
+    std::vector<float>   cand_cum_lp((size_t) n_cand, 0.0f);
+    for (int32_t i = 0; i < n_cand; ++i) {
+        cand_tokens[(size_t) i] = (int32_t) tree.tokens[(size_t) i];
+        if (i == 0) {
+            cand_cum_lp[0] = 0.0f;
+        } else {
+            const float p = ((size_t) i < node_cum_prob.size() && std::isfinite(node_cum_prob[(size_t) i]))
+                    ? node_cum_prob[(size_t) i]
+                    : 0.5f;
+            cand_cum_lp[(size_t) i] = std::log(std::max(1e-7f, p));
+        }
+    }
+
+    llama_ecospec_candidate_tree cand{};
+    cand.n_candidates = n_cand;
+    cand.token_ids    = cand_tokens.data();
+    cand.parent_idx   = tree.parents.data();
+    cand.logprobs     = nullptr;
+    cand.cum_logprobs = cand_cum_lp.data();
+
+    llama_ecospec_config cfg = llama_ecospec_config_default();
+    cfg.enabled             = true;
+    cfg.lambda              = std::max(0.0f, ecospec_params.lambda);
+    cfg.max_nodes           = cap;
+    cfg.max_depth           = 0;
+    cfg.max_expert_budget   = std::max<int32_t>(0, ecospec_params.budget_experts);
+    cfg.top_k               = std::max<int32_t>(1, ecospec_params.top_k);
+    cfg.normalize_by_layers = true;
+
+    std::vector<int32_t> sel_cand_idx((size_t) cap, -1);
+    std::vector<int32_t> out_tok((size_t) cap, 0);
+    std::vector<int32_t> out_par((size_t) cap, -1);
+    std::vector<int32_t> out_pos((size_t) cap, 0);
+
+    llama_ecospec_selected_tree sel{};
+    sel.selected_cand_idx = sel_cand_idx.data();
+    sel.out_token_ids     = out_tok.data();
+    sel.out_parent_idx    = out_par.data();
+    sel.out_positions     = out_pos.data();
+
+    const int32_t n_sel = llama_ecospec_select_tree(pred, &cand, &cfg, &sel, cap);
+    if (n_sel < 2) {
+        return false;
+    }
+
+    if (out_stats) {
+        out_stats->n_candidates                  = n_cand;
+        out_stats->n_selected                    = n_sel;
+        out_stats->avg_unique_experts_selected   = sel.avg_unique_experts_selected;
+        out_stats->avg_unique_experts_baseline   = sel.avg_unique_experts_baseline;
+        out_stats->total_unique_experts_selected = sel.total_unique_experts_selected;
+        out_stats->total_unique_experts_baseline = sel.total_unique_experts_baseline;
+        out_stats->expected_mass_selected        = sel.expected_mass_selected;
+        out_stats->expected_mass_baseline        = sel.expected_mass_baseline;
+    }
+
+    // Recompute exact depths from remapped parents (strict topological order: out_par[0] == -1, 0 <= out_par[i] < i)
+    std::vector<int32_t> dep((size_t) n_sel, 0);
+    for (int32_t i = 1; i < n_sel; ++i) {
+        const int32_t p = out_par[(size_t) i];
+        dep[(size_t) i] = (p >= 0 && p < i) ? (dep[(size_t) p] + 1) : 1;
+    }
+
+    // Canonicalize into depth-major (BFS) order while preserving root=0 and parents[u] < u
+    std::vector<int32_t> order((size_t) n_sel);
+    for (int32_t i = 0; i < n_sel; ++i) {
+        order[(size_t) i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        return dep[(size_t) a] < dep[(size_t) b];
+    });
+
+    std::vector<int32_t> old_to_new((size_t) n_sel, -1);
+    for (int32_t ni = 0; ni < n_sel; ++ni) {
+        old_to_new[(size_t) order[(size_t) ni]] = ni;
+    }
+
+    std::vector<llama_token> new_tok((size_t) n_sel);
+    std::vector<int32_t>     new_par((size_t) n_sel, -1);
+    std::vector<int32_t>     new_dep((size_t) n_sel, 0);
+    for (int32_t ni = 0; ni < n_sel; ++ni) {
+        const int32_t oi = order[(size_t) ni];
+        new_tok[(size_t) ni] = (llama_token) out_tok[(size_t) oi];
+        new_par[(size_t) ni] = (out_par[(size_t) oi] < 0) ? -1 : old_to_new[(size_t) out_par[(size_t) oi]];
+        new_dep[(size_t) ni] = dep[(size_t) oi];
+    }
+
+    tree.tokens  = std::move(new_tok);
+    tree.parents = std::move(new_par);
+    tree.depths  = std::move(new_dep);
+    return true;
+}
+
+static void judi_record_rejection(llama_judi_state & state, enum llama_judi_decision d) {
+    state.n_rejected++;
+    switch (d) {
+        case LLAMA_JUDI_REJECT_ENTROPY: state.n_blocked_entropy++; break;
+        case LLAMA_JUDI_REJECT_P_FLOOR: state.n_blocked_p_floor++; break;
+        case LLAMA_JUDI_REJECT_KL:      state.n_blocked_kl++;      break;
+        case LLAMA_JUDI_REJECT_BUDGET:  state.n_blocked_budget++;  break;
+        case LLAMA_JUDI_REJECT_STREAK:  state.n_blocked_streak++;  break;
+        case LLAMA_JUDI_REJECT_TV:      state.n_blocked_tv++;      break;
+        default: break;
+    }
+}
+
+llama_judi_config common_speculative_judi_resolve_config(
+        const common_params_speculative_judi & params,
+        float                                  eval_temp) {
+    llama_judi_config cfg = llama_judi_config_default();
+    if (params.enabled && params.relaxed_kl > 0.0f) {
+        cfg.relaxed_kl    = params.relaxed_kl;
+        cfg.entropy_min   = std::max(0.0f, params.min_entropy);
+        cfg.p_floor       = std::clamp(params.p_floor, 0.0f, 1.0f);
+        cfg.tv_max        = (params.tv_max > 0.0f && params.tv_max < 1.0f) ? params.tv_max : 0.0f;
+        cfg.seq_kl_budget = (params.seq_kl_budget > 0.0f) ? params.seq_kl_budget : -1.0f;
+        cfg.max_streak    = std::max<int32_t>(0, params.max_streak);
+        cfg.eval_temp     = (eval_temp > 1e-6f) ? eval_temp : 1.0f;
+        cfg.dist_top_k    = 0;
+        return cfg;
+    }
+
+    // Fallback: honor LLAMA_JUDI_RELAXED_KL or LLAMA_SPEC_RELAXED_KL environment variables
+    const llama_judi_config env_cfg = llama_judi_config_from_env();
+    if (llama_judi_is_active(&env_cfg)) {
+        cfg           = env_cfg;
+        cfg.eval_temp = (eval_temp > 1e-6f) ? eval_temp : 1.0f;
+        return cfg;
+    }
+    if (const char * env_kl = std::getenv("LLAMA_JUDI_RELAXED_KL")) {
+        if (env_kl[0] != '\0') {
+            char * end = nullptr;
+            const float kl = std::strtof(env_kl, &end);
+            if (end != env_kl && std::isfinite(kl) && kl > 0.0f) {
+                cfg.relaxed_kl    = kl;
+                cfg.entropy_min   = std::max(0.0f, params.min_entropy);
+                cfg.p_floor       = std::clamp(params.p_floor, 0.0f, 1.0f);
+                cfg.tv_max        = (params.tv_max > 0.0f && params.tv_max < 1.0f) ? params.tv_max : 0.0f;
+                cfg.seq_kl_budget = (params.seq_kl_budget > 0.0f) ? params.seq_kl_budget : -1.0f;
+                cfg.max_streak    = std::max<int32_t>(0, params.max_streak);
+                cfg.eval_temp     = (eval_temp > 1e-6f) ? eval_temp : 1.0f;
+                cfg.dist_top_k    = 0;
+            }
+        }
+    }
+    return cfg;
+}
+
+bool common_speculative_judi_verify_token(
+        const float             * target_logits,
+        int32_t                   n_vocab,
+        llama_token               sampled_tok,
+        llama_token               draft_tok,
+        const llama_judi_config & cfg,
+        llama_judi_state        & state,
+        llama_judi_token_eval   * out_eval) {
+    if (draft_tok == sampled_tok) {
+        state.n_exact_accepted++;
+        state.cur_streak = 0;
+        if (out_eval) {
+            *out_eval = llama_judi_token_eval{};
+            out_eval->draft_token  = (int32_t) draft_tok;
+            out_eval->argmax_token = (int32_t) sampled_tok;
+            out_eval->decision     = LLAMA_JUDI_EXACT_ACCEPT;
+            out_eval->accepted     = true;
+        }
+        return true;
+    }
+
+    if (!llama_judi_is_active(&cfg) || !target_logits || n_vocab <= 0) {
+        state.cur_streak = 0;
+        judi_record_rejection(state, LLAMA_JUDI_REJECT_OFF);
+        if (out_eval) {
+            *out_eval = llama_judi_token_eval{};
+            out_eval->draft_token  = (int32_t) draft_tok;
+            out_eval->argmax_token = (int32_t) sampled_tok;
+            out_eval->decision     = LLAMA_JUDI_REJECT_OFF;
+            out_eval->accepted     = false;
+        }
+        return false;
+    }
+
+    const llama_judi_token_eval ev = llama_judi_eval_token(
+            target_logits, nullptr, n_vocab, (int32_t) draft_tok, state.cum_kl, state.cur_streak, &cfg);
+    if (out_eval) {
+        *out_eval = ev;
+    }
+    if (ev.accepted) {
+        if (ev.decision == LLAMA_JUDI_EXACT_ACCEPT) {
+            state.n_exact_accepted++;
+            state.cur_streak = 0;
+        } else {
+            state.n_relaxed_accepted++;
+            state.cum_kl += (double) ev.delta_kl;
+            state.cur_streak++;
+        }
+        return true;
+    }
+
+    state.cur_streak = 0;
+    judi_record_rejection(state, ev.decision);
+    return false;
+}
+
+int32_t common_speculative_judi_select_tree_child(
+        const common_speculative_verify_tree & tree,
+        int32_t                                cur,
+        const float                          * target_logits,
+        int32_t                                n_vocab,
+        const llama_judi_config              & cfg,
+        llama_judi_state                     & state,
+        llama_judi_token_eval                * out_eval) {
+    if (!llama_judi_is_active(&cfg) || !target_logits || n_vocab <= 0 ||
+        cur < 0 || (size_t) cur >= tree.tokens.size()) {
+        state.cur_streak = 0;
+        judi_record_rejection(state, LLAMA_JUDI_REJECT_OFF);
+        return -1;
+    }
+
+    int32_t               best_c       = -1;
+    float                 best_p       = -1.0f;
+    llama_judi_token_eval best_ev{};
+    bool                  had_child    = false;
+    float                 best_rej_p   = -1.0f;
+    llama_judi_token_eval best_rej_ev{};
+
+    for (size_t c = (size_t) cur + 1; c < tree.tokens.size(); ++c) {
+        if (tree.parents[c] != cur) {
+            continue;
+        }
+        had_child = true;
+        const llama_judi_token_eval ev = llama_judi_eval_token(
+                target_logits, nullptr, n_vocab, (int32_t) tree.tokens[c], state.cum_kl, state.cur_streak, &cfg);
+        if (ev.accepted) {
+            if (ev.p_target_draft > best_p) {
+                best_p  = ev.p_target_draft;
+                best_c  = (int32_t) c;
+                best_ev = ev;
+            }
+        } else if (ev.p_target_draft > best_rej_p) {
+            best_rej_p  = ev.p_target_draft;
+            best_rej_ev = ev;
+        }
+    }
+
+    if (best_c >= 0) {
+        if (out_eval) {
+            *out_eval = best_ev;
+        }
+        if (best_ev.decision == LLAMA_JUDI_EXACT_ACCEPT) {
+            state.n_exact_accepted++;
+            state.cur_streak = 0;
+        } else {
+            state.n_relaxed_accepted++;
+            state.cum_kl += (double) best_ev.delta_kl;
+            state.cur_streak++;
+        }
+        return best_c;
+    }
+
+    state.cur_streak = 0;
+    if (had_child) {
+        judi_record_rejection(state, best_rej_ev.decision);
+        if (out_eval) {
+            *out_eval = best_rej_ev;
+        }
+    } else {
+        judi_record_rejection(state, LLAMA_JUDI_REJECT_OFF);
+    }
+    return -1;
+}
+
+llama_lowrank_head * common_speculative_load_lowrank_head(const char * path) {
+    if (!path || path[0] == '\0') {
+        return nullptr;
+    }
+    llama_lowrank_head * head = llama_lowrank_head_load(path);
+    if (!head) {
+        SPC_WRN("failed to load EAGLE-4 SLRH low-rank head from '%s'\n", path);
+        return nullptr;
+    }
+    const llama_lowrank_head_info info = llama_lowrank_head_get_info(head);
+    const double weight_mib = (double) info.total_weight_bytes / (1024.0 * 1024.0);
+    SPC_INF("loaded EAGLE-4 SLRH low-rank head '%s': vocab=%d, d_model=%d, rank=%d, U=%s, V=%s, weight=%.2f MiB, bw_reduction=%.1f%%\n",
+            path,
+            info.n_vocab,
+            info.d_model,
+            info.rank,
+            llama_lowrank_dtype_name(info.u_dtype),
+            llama_lowrank_dtype_name(info.v_dtype),
+            weight_mib,
+            100.0 * info.bandwidth_reduction_vs_f16);
+    return head;
+}
+
+bool common_speculative_lowrank_head_project(
+        const llama_lowrank_head * head,
+        const float              * hidden,
+        int32_t                    n_tokens,
+        int32_t                    top_k,
+        int32_t                  * out_ids,
+        float                    * out_vals,
+        float                    * out_logits_opt,
+        int32_t                    n_threads) {
+    if (!head || !hidden || n_tokens <= 0 || top_k <= 0 || !out_ids) {
+        return false;
+    }
+    return llama_lowrank_head_topk_f32(
+            head, hidden, n_tokens, top_k, out_ids, out_vals, out_logits_opt, n_threads);
+}
+
+const llama_lowrank_head * common_speculative_get_lowrank_head(const common_speculative * spec) {
+    return spec ? spec->lowrank_head.get() : nullptr;
 }

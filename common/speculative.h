@@ -1,6 +1,9 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-ecospec.h"
+#include "llama-judi-verify.h"
+#include "llama-lowrank-head.h"
 #include "llama-pearl-spec.h"
 #include "common.h"
 
@@ -236,6 +239,68 @@ llama_tokens common_speculative_zaya_single_forward(
 // PEARL async overlap inspection helpers.
 bool common_speculative_is_pearl(const common_speculative * spec);
 bool common_speculative_pearl_stats(const common_speculative * spec, llama_pearl_stats * out_stats);
+
+// SD-HC + Mirror-SD heterogeneous async overlap inspection helpers
+bool common_speculative_is_sdhc(const common_speculative * spec);
+bool common_speculative_sdhc_stats(const common_speculative * spec, llama_sdhc_stats * out_stats);
+
+// EcoSpec (arXiv:2607.12696) expert-reuse-aware DDTree pruning helper
+struct common_speculative_ecospec_prune_stats {
+    int32_t n_candidates                  = 0;
+    int32_t n_selected                    = 0;
+    float   avg_unique_experts_selected   = 0.0f;
+    float   avg_unique_experts_baseline   = 0.0f;
+    int32_t total_unique_experts_selected = 0;
+    int32_t total_unique_experts_baseline = 0;
+    float   expected_mass_selected        = 0.0f;
+    float   expected_mass_baseline        = 0.0f;
+};
+
+bool common_speculative_ecospec_prune_tree(
+        const llama_ecospec_predictor           * pred,
+        common_speculative_verify_tree          & tree,
+        const std::vector<float>                & node_cum_prob,
+        const common_params_speculative_ecospec & ecospec_params,
+        int32_t                                   max_nodes,
+        common_speculative_ecospec_prune_stats  * out_stats = nullptr);
+
+// JuDi / FSD verification helpers (shared between server-context.cpp and tests)
+llama_judi_config common_speculative_judi_resolve_config(
+        const common_params_speculative_judi & params,
+        float                                  eval_temp = 1.0f);
+
+bool common_speculative_judi_verify_token(
+        const float             * target_logits,
+        int32_t                   n_vocab,
+        llama_token               sampled_tok,
+        llama_token               draft_tok,
+        const llama_judi_config & cfg,
+        llama_judi_state        & state,
+        llama_judi_token_eval   * out_eval = nullptr);
+
+int32_t common_speculative_judi_select_tree_child(
+        const common_speculative_verify_tree & tree,
+        int32_t                                cur,
+        const float                          * target_logits,
+        int32_t                                n_vocab,
+        const llama_judi_config              & cfg,
+        llama_judi_state                     & state,
+        llama_judi_token_eval                * out_eval = nullptr);
+
+// EAGLE-4 SLRH Low-Rank Draft LM Head helpers
+llama_lowrank_head * common_speculative_load_lowrank_head(const char * path);
+
+bool common_speculative_lowrank_head_project(
+        const llama_lowrank_head * head,
+        const float              * hidden,
+        int32_t                    n_tokens,
+        int32_t                    top_k,
+        int32_t                  * out_ids,
+        float                    * out_vals       = nullptr,
+        float                    * out_logits_opt = nullptr,
+        int32_t                    n_threads      = 0);
+
+const llama_lowrank_head * common_speculative_get_lowrank_head(const common_speculative * spec);
 
 // EAGLE-Harness online hardware-adaptive tree sizing profiler.
 // Measures real draft and bucketed target verify latencies via EMA and picks the tree size k

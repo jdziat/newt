@@ -31,10 +31,10 @@
 extern "C" {
 #endif
 
-#define LLAMA_ECOSPEC_MAX_EXPERTS  256
-#define LLAMA_ECOSPEC_BITSET_WORDS 4
+#define LLAMA_ECOSPEC_MAX_EXPERTS  512
+#define LLAMA_ECOSPEC_BITSET_WORDS 8
 
-// Fixed 256-bit expert activation mask (uint64_t[4]) covering Qwen4's 256 experts.
+// Fixed 512-bit expert activation mask (uint64_t[8]) covering up to 512 experts (Qwen4 256E, DeepSeek-V4.1 384E).
 struct llama_ecospec_expert_set {
     uint64_t bits[LLAMA_ECOSPEC_BITSET_WORDS];
 };
@@ -106,10 +106,9 @@ static inline int32_t llama_ecospec_popcnt64(uint64_t x) {
 
 static inline void llama_ecospec_bitset_clear(struct llama_ecospec_expert_set * set) {
     if (set != NULL) {
-        set->bits[0] = 0;
-        set->bits[1] = 0;
-        set->bits[2] = 0;
-        set->bits[3] = 0;
+        for (int32_t w = 0; w < LLAMA_ECOSPEC_BITSET_WORDS; ++w) {
+            set->bits[w] = 0;
+        }
     }
 }
 
@@ -130,10 +129,11 @@ static inline int32_t llama_ecospec_bitset_popcount(const struct llama_ecospec_e
     if (set == NULL) {
         return 0;
     }
-    return llama_ecospec_popcnt64(set->bits[0]) +
-           llama_ecospec_popcnt64(set->bits[1]) +
-           llama_ecospec_popcnt64(set->bits[2]) +
-           llama_ecospec_popcnt64(set->bits[3]);
+    int32_t total = 0;
+    for (int32_t w = 0; w < LLAMA_ECOSPEC_BITSET_WORDS; ++w) {
+        total += llama_ecospec_popcnt64(set->bits[w]);
+    }
+    return total;
 }
 
 static inline int32_t llama_ecospec_bitset_marginal_new(
@@ -145,10 +145,11 @@ static inline int32_t llama_ecospec_bitset_marginal_new(
     if (active_union == NULL) {
         return llama_ecospec_bitset_popcount(candidate);
     }
-    return llama_ecospec_popcnt64(candidate->bits[0] & ~active_union->bits[0]) +
-           llama_ecospec_popcnt64(candidate->bits[1] & ~active_union->bits[1]) +
-           llama_ecospec_popcnt64(candidate->bits[2] & ~active_union->bits[2]) +
-           llama_ecospec_popcnt64(candidate->bits[3] & ~active_union->bits[3]);
+    int32_t total = 0;
+    for (int32_t w = 0; w < LLAMA_ECOSPEC_BITSET_WORDS; ++w) {
+        total += llama_ecospec_popcnt64(candidate->bits[w] & ~active_union->bits[w]);
+    }
+    return total;
 }
 
 static inline int32_t llama_ecospec_bitset_union_inplace(
