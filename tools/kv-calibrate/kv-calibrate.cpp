@@ -73,7 +73,7 @@ static bool parse_layer_tensor_name(const char * name, const char * prefix, int3
 }
 
 static bool calib_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
-    auto * st = (capture_state *) user_data;
+    auto * st = static_cast<capture_state *>(user_data);
     int32_t il = -1;
     int kind = -1; // 0=Q, 1=K, 2=V
     if (st->mode == MODE_DUO && parse_layer_tensor_name(t->name, "Qcur-", il)) {
@@ -133,14 +133,16 @@ static bool calib_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
             if (t->type == GGML_TYPE_F32) {
                 std::memcpy(out_p, src_p, (size_t) d_head * sizeof(float));
             } else if (t->type == GGML_TYPE_F16) {
-                const auto * p16 = (const ggml_fp16_t *) src_p;
                 for (int32_t i = 0; i < d_head; ++i) {
-                    out_p[i] = ggml_fp16_to_fp32(p16[i]);
+                    ggml_fp16_t v16 = 0;
+                    std::memcpy(&v16, src_p + (size_t) i * sizeof(v16), sizeof(v16));
+                    out_p[i] = ggml_fp16_to_fp32(v16);
                 }
             } else {
-                const auto * pb16 = (const ggml_bf16_t *) src_p;
                 for (int32_t i = 0; i < d_head; ++i) {
-                    out_p[i] = ggml_bf16_to_fp32(pb16[i]);
+                    ggml_bf16_t vb16 = { 0 };
+                    std::memcpy(&vb16, src_p + (size_t) i * sizeof(vb16), sizeof(vb16));
+                    out_p[i] = ggml_bf16_to_fp32(vb16);
                 }
             }
         }
@@ -511,7 +513,7 @@ int main(int argc, char ** argv) {
                 valid_layers,
                 (uint32_t) d_head,
             };
-            out.write((const char *) &hdr, sizeof(hdr));
+            out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
             std::vector<float> rk((size_t) d_head * (size_t) d_head);
             std::vector<float> rv((size_t) d_head * (size_t) d_head);
             for (const auto & [il, lc] : cap.layers) {
@@ -526,9 +528,9 @@ int main(int argc, char ** argv) {
                 strip_hadamard_left(rk, d_head);
                 strip_hadamard_left(rv, d_head);
                 const uint32_t uil = (uint32_t) il;
-                out.write((const char *) &uil, sizeof(uil));
-                out.write((const char *) rk.data(), rk.size() * sizeof(float));
-                out.write((const char *) rv.data(), rv.size() * sizeof(float));
+                out.write(reinterpret_cast<const char *>(&uil), sizeof(uil));
+                out.write(reinterpret_cast<const char *>(rk.data()), rk.size() * sizeof(float));
+                out.write(reinterpret_cast<const char *>(rv.data()), rv.size() * sizeof(float));
             }
             out.flush();
             if (!out.good()) {
@@ -558,6 +560,7 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "error: failed to initialize DuoAttention state\n");
             rc = 1;
         } else {
+            int64_t n_scored_queries = 0;
             for (const auto & [il, lc] : cap.layers) {
                 if (lc.n_tok_q <= duo_sink + duo_window || lc.n_tok_k <= duo_sink + duo_window || lc.n_head_kv <= 0) {
                     continue;
@@ -568,6 +571,7 @@ int main(int argc, char ** argv) {
                 std::vector<float> scores((size_t) T), weights((size_t) T);
                 // Sample query positions from sink+window to T-1 (step 4 for speed)
                 for (int32_t qp = duo_sink + duo_window; qp < T; qp += 4) {
+                    n_scored_queries++;
                     for (int32_t hkv = 0; hkv < lc.n_head_kv; ++hkv) {
                         const int32_t hq = hkv * gqa;
                         const float * qv = lc.q.data() + ((size_t) qp * (size_t) lc.n_head_q + (size_t) hq) * (size_t) lc.d_head;
@@ -594,38 +598,44 @@ int main(int argc, char ** argv) {
                     }
                 }
             }
-            llama_duo_attn_reclassify(dst);
-
-            std::ofstream out(output_path);
-            if (!out) {
-                std::fprintf(stderr, "error: cannot write '%s'\n", output_path.c_str());
+            if (n_scored_queries == 0) {
+                std::fprintf(stderr, "error: no layer had > duo_sink + duo_window (%d) captured tokens to score; increase --calib-tokens or lower --duo-window\n",
+                        duo_sink + duo_window);
                 rc = 1;
             } else {
-                out << "{\n"
-                    << "  \"n_layers\": " << n_layers_total << ",\n"
-                    << "  \"n_heads_kv\": " << max_hkv << ",\n"
-                    << "  \"retrieval_ratio\": " << retrieval_ratio << ",\n"
-                    << "  \"n_sink\": " << duo_sink << ",\n"
-                    << "  \"n_window\": " << duo_window << ",\n"
-                    << "  \"scores\": [\n";
-                for (int32_t il = 0; il < n_layers_total; ++il) {
-                    out << "    [";
-                    for (int32_t h = 0; h < max_hkv; ++h) {
-                        const float sc = llama_duo_attn_get_score(dst, il, h);
-                        out << sc << (h + 1 < max_hkv ? ", " : "");
-                    }
-                    out << "]" << (il + 1 < n_layers_total ? ",\n" : "\n");
-                }
-                out << "  ]\n}\n";
-                out.flush();
-                if (!out.good()) {
-                    std::fprintf(stderr, "error: I/O failure writing '%s'\n", output_path.c_str());
+                llama_duo_attn_reclassify(dst);
+
+                std::ofstream out(output_path);
+                if (!out) {
+                    std::fprintf(stderr, "error: cannot write '%s'\n", output_path.c_str());
                     rc = 1;
                 } else {
-                    std::fprintf(stderr, "[kv-calibrate] wrote DuoAttention scores (retrieval=%d, streaming=%d) to %s\n",
-                            llama_duo_attn_count_retrieval(dst),
-                            llama_duo_attn_count_streaming(dst),
-                            output_path.c_str());
+                    out << "{\n"
+                        << "  \"n_layers\": " << n_layers_total << ",\n"
+                        << "  \"n_heads_kv\": " << max_hkv << ",\n"
+                        << "  \"retrieval_ratio\": " << retrieval_ratio << ",\n"
+                        << "  \"n_sink\": " << duo_sink << ",\n"
+                        << "  \"n_window\": " << duo_window << ",\n"
+                        << "  \"scores\": [\n";
+                    for (int32_t il = 0; il < n_layers_total; ++il) {
+                        out << "    [";
+                        for (int32_t h = 0; h < max_hkv; ++h) {
+                            const float sc = llama_duo_attn_get_score(dst, il, h);
+                            out << sc << (h + 1 < max_hkv ? ", " : "");
+                        }
+                        out << "]" << (il + 1 < n_layers_total ? ",\n" : "\n");
+                    }
+                    out << "  ]\n}\n";
+                    out.flush();
+                    if (!out.good()) {
+                        std::fprintf(stderr, "error: I/O failure writing '%s'\n", output_path.c_str());
+                        rc = 1;
+                    } else {
+                        std::fprintf(stderr, "[kv-calibrate] wrote DuoAttention scores (retrieval=%d, streaming=%d) to %s\n",
+                                llama_duo_attn_count_retrieval(dst),
+                                llama_duo_attn_count_streaming(dst),
+                                output_path.c_str());
+                    }
                 }
             }
             llama_duo_attn_free(dst);
@@ -636,12 +646,17 @@ int main(int argc, char ** argv) {
             rc = 1;
         } else {
             const int32_t n_lat_blocks = d_lat / 32;
-            slice_blocks = std::clamp(slice_blocks, 1, n_lat_blocks);
-            const int32_t d_slice = slice_blocks * 32;
             const auto & first_lc = cap.layers.begin()->second;
             const int32_t d_head  = first_lc.d_head;
             const int32_t n_hkv   = first_lc.n_head_kv;
             const int32_t gqa_dim = n_hkv * d_head;
+            const int32_t max_slice_blocks = std::min(n_lat_blocks, (2 * gqa_dim) / 32);
+            if (slice_blocks <= 0 || slice_blocks > max_slice_blocks) {
+                std::fprintf(stderr, "error: --slice-blocks (%d) must be in [1, %d] for d_lat=%d and 2*n_head_kv*d_head=%d\n",
+                        slice_blocks, max_slice_blocks, d_lat, 2 * gqa_dim);
+                rc = 1;
+            } else {
+            const int32_t d_slice = slice_blocks * 32;
 
             std::vector<int32_t> layer_ids;
             for (const auto & [il, lc] : cap.layers) {
@@ -676,7 +691,7 @@ int main(int argc, char ** argv) {
                     (uint32_t) d_lat,
                     (uint32_t) slice_blocks,
                 };
-                out.write((const char *) &hdr, sizeof(hdr));
+                out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
 
                 std::vector<float> X_cat;
                 std::vector<float> basis;
@@ -733,12 +748,12 @@ int main(int argc, char ** argv) {
 
                     const uint32_t uil  = (uint32_t) il;
                     const uint32_t uoff = (uint32_t) off;
-                    out.write((const char *) &uil, sizeof(uil));
-                    out.write((const char *) &uoff, sizeof(uoff));
-                    out.write((const char *) w_enc_k.data(), w_enc_k.size() * sizeof(float));
-                    out.write((const char *) w_enc_v.data(), w_enc_v.size() * sizeof(float));
-                    out.write((const char *) w_dec_k.data(), w_dec_k.size() * sizeof(float));
-                    out.write((const char *) w_dec_v.data(), w_dec_v.size() * sizeof(float));
+                    out.write(reinterpret_cast<const char *>(&uil), sizeof(uil));
+                    out.write(reinterpret_cast<const char *>(&uoff), sizeof(uoff));
+                    out.write(reinterpret_cast<const char *>(w_enc_k.data()), w_enc_k.size() * sizeof(float));
+                    out.write(reinterpret_cast<const char *>(w_enc_v.data()), w_enc_v.size() * sizeof(float));
+                    out.write(reinterpret_cast<const char *>(w_dec_k.data()), w_dec_k.size() * sizeof(float));
+                    out.write(reinterpret_cast<const char *>(w_dec_v.data()), w_dec_v.size() * sizeof(float));
                 }
 
                 out.flush();
@@ -750,6 +765,7 @@ int main(int argc, char ** argv) {
                     std::fprintf(stderr, "[kv-calibrate] wrote 2KB Token adapter (%d layers, d_lat=%d, slice=%d, %.1fx compression) to %s\n",
                             n_layers_use, d_lat, d_slice, ratio, output_path.c_str());
                 }
+            }
             }
         }
     }

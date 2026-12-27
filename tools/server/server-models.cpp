@@ -1398,8 +1398,12 @@ void server_models::load(const std::string & name, const load_options & opts) {
 
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
+        for (const auto & kv : inst.meta.spawn_env) {
+            const size_t eq = kv.find('=');
+            set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
+        }
 
-        // Apply router-level KV cache compression defaults unless explicitly set by the model preset
+        // Apply router-level KV cache compression defaults unless explicitly set by CLI flag or env var
         if (opts.role == SERVER_ROLE_INSTANCE) {
             const auto has_flag = [&](const char * a, const char * b) {
                 for (const auto & arg : child_args) {
@@ -1409,46 +1413,54 @@ void server_models::load(const std::string & name, const load_options & opts) {
                 }
                 return false;
             };
+            const auto has_env = [&](const char * key) {
+                const std::string prefix = std::string(key) + "=";
+                for (const auto & entry : child_env) {
+                    if (entry.rfind(prefix, 0) == 0 && entry.size() > prefix.size()) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             const auto is_extreme_kv = [](const std::string & t) {
                 return t == "oscar2" || t == "tq2_qjl" || t == "tq3_qjl";
             };
-            const bool need_fa = is_extreme_kv(kv_cache_type_k) || is_extreme_kv(kv_cache_type_v) || !kv_2kb_adapter_path.empty();
-            if (!kv_cache_type_k.empty() && !has_flag("-ctk", "--cache-type-k")) {
+            bool applied_extreme_kv = false;
+            if (!kv_cache_type_k.empty() && !has_flag("-ctk", "--cache-type-k") && !has_env("LLAMA_ARG_CACHE_TYPE_K")) {
                 child_args.push_back("-ctk");
                 child_args.push_back(kv_cache_type_k);
+                applied_extreme_kv = applied_extreme_kv || is_extreme_kv(kv_cache_type_k);
             }
-            if (!kv_cache_type_v.empty() && !has_flag("-ctv", "--cache-type-v")) {
+            if (!kv_cache_type_v.empty() && !has_flag("-ctv", "--cache-type-v") && !has_env("LLAMA_ARG_CACHE_TYPE_V")) {
                 child_args.push_back("-ctv");
                 child_args.push_back(kv_cache_type_v);
+                applied_extreme_kv = applied_extreme_kv || is_extreme_kv(kv_cache_type_v);
             }
-            if (need_fa && !has_flag("-fa", "--flash-attn")) {
-                child_args.push_back("-fa");
-                child_args.push_back("on");
-            }
-            if (kv_sink >= 0 && !has_flag("--kv-sink", nullptr)) {
+            if (kv_sink >= 0 && !has_flag("--kv-sink", nullptr) && !has_env("LLAMA_ARG_KV_SINK")) {
                 child_args.push_back("--kv-sink");
                 child_args.push_back(std::to_string(kv_sink));
             }
-            if (kv_recent >= 0 && !has_flag("--kv-recent", nullptr)) {
+            if (kv_recent >= 0 && !has_flag("--kv-recent", nullptr) && !has_env("LLAMA_ARG_KV_RECENT")) {
                 child_args.push_back("--kv-recent");
                 child_args.push_back(std::to_string(kv_recent));
             }
-            if (!oscar_rot_path.empty() && !has_flag("--oscar-rot", nullptr)) {
+            if (!oscar_rot_path.empty() && !has_flag("--oscar-rot", nullptr) && !has_env("LLAMA_ARG_OSCAR_ROT")) {
                 child_args.push_back("--oscar-rot");
                 child_args.push_back(oscar_rot_path);
             }
-            if (!duo_attn_mask_path.empty() && !has_flag("--duo-attn-mask", nullptr)) {
+            if (!duo_attn_mask_path.empty() && !has_flag("--duo-attn-mask", nullptr) && !has_env("LLAMA_ARG_DUO_ATTN_MASK")) {
                 child_args.push_back("--duo-attn-mask");
                 child_args.push_back(duo_attn_mask_path);
             }
-            if (!kv_2kb_adapter_path.empty() && !has_flag("--kv-2kb-adapter", nullptr)) {
+            if (!kv_2kb_adapter_path.empty() && !has_flag("--kv-2kb-adapter", nullptr) && !has_env("LLAMA_ARG_KV_2KB_ADAPTER")) {
                 child_args.push_back("--kv-2kb-adapter");
                 child_args.push_back(kv_2kb_adapter_path);
+                applied_extreme_kv = true;
             }
-        }
-        for (const auto & kv : inst.meta.spawn_env) {
-            const size_t eq = kv.find('=');
-            set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
+            if (applied_extreme_kv && !has_flag("-fa", "--flash-attn") && !has_env("LLAMA_ARG_FLASH_ATTN")) {
+                child_args.push_back("-fa");
+                child_args.push_back("on");
+            }
         }
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
 
