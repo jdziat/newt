@@ -267,6 +267,7 @@ void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p
         for (auto & p : mem_idx_stale) {
             p = std::min(p, p0);
         }
+        clear_pool_tombstones(-1);
 
         return;
     }
@@ -274,6 +275,8 @@ void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p
     GGML_ASSERT(seq_id < (llama_seq_id) LLAMA_MAX_SEQ);
 
     mem_idx_stale[seq_id] = std::min(mem_idx_stale[seq_id], p0);
+    // Sequence edits can regroup pools and shift pool indices, so drop stale index tombstones.
+    clear_pool_tombstones(seq_id);
 }
 
 // An edit at or below the first position moves pos_min, which regroups the whole sequence.
@@ -1178,7 +1181,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 }
             }
 
-            // Finite visible pools occupy the first min(n_live, n_top) ranked slots.
+            // Tombstoned pools receive -INFINITY in pool_mask so argsort_top_k ranks all
+            // n_live finite pools ahead of them in ranked slots [0, min(n_live, n_top)).
             if (gm != nullptr) {
                 const uint32_t nvc = std::min(n_live, n_top);
                 float * grow = gm + (size_t) i*n_sel;

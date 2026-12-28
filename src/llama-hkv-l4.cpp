@@ -482,11 +482,14 @@ bool llama_hkv_l4_store::read_extent_from_l4_locked(
 
 void llama_hkv_l4_store::enforce_l3_budget_locked() {
     while (!l3_lru_.empty() && l3_pages_bytes_ > cfg_.l3_host_budget_bytes) {
-        auto victim = std::move(l3_lru_.back());
+        const auto & victim = l3_lru_.back();
+        if (!spill_to_l4_locked(victim.key, victim.bytes)) {
+            // Preserve page in L3 rather than silently dropping when L4 is offline or write fails.
+            break;
+        }
         l3_map_.erase(victim.key);
         l3_pages_bytes_ -= victim.bytes.size();
         l3_lru_.pop_back();
-        spill_to_l4_locked(victim.key, victim.bytes);
         ++l3_evictions_;
     }
 }
@@ -500,8 +503,7 @@ void llama_hkv_l4_store::insert_l3_locked(page_entry && entry) {
     }
     entry.pinned_l2 = false;
     const size_t sz = entry.bytes.size();
-    if (sz > cfg_.l3_host_budget_bytes) {
-        spill_to_l4_locked(entry.key, entry.bytes);
+    if (sz > cfg_.l3_host_budget_bytes && spill_to_l4_locked(entry.key, entry.bytes)) {
         return;
     }
     l3_lru_.push_front(std::move(entry));
@@ -912,7 +914,7 @@ bool llama_hkv_l4_store::load_hot_state(
 
     uint64_t payload_bytes = 0;
     std::memcpy(&payload_bytes, in_buf.ptr, sizeof(uint64_t));
-    if (sizeof(uint64_t) + payload_bytes > file_sz) {
+    if (file_sz < sizeof(uint64_t) || payload_bytes > file_sz - sizeof(uint64_t)) {
         err = "hkv-l4: corrupt hot state payload length";
         return false;
     }
@@ -936,7 +938,7 @@ bool llama_hkv_l4_store::load_hot_state(
 
     uint64_t ssm_sz = 0, anc_sz = 0, tai_sz = 0;
     if (!read_pod(p, n, off, ssm_sz) || !read_pod(p, n, off, anc_sz) || !read_pod(p, n, off, tai_sz) ||
-        off + ssm_sz + anc_sz + tai_sz > n) {
+        ssm_sz > n - off || anc_sz > (n - off) - ssm_sz || tai_sz > ((n - off) - ssm_sz) - anc_sz) {
         err = "hkv-l4: corrupt hot state blob sizes";
         return false;
     }
@@ -945,7 +947,8 @@ bool llama_hkv_l4_store::load_hot_state(
     out_state.tail_kv.assign(p + off, p + off + tai_sz);      off += tai_sz;
 
     uint32_t n_boxes = 0;
-    if (!read_pod(p, n, off, n_boxes)) {
+    constexpr size_t kMinBoxHdrBytes = sizeof(uint64_t) + 5u * sizeof(uint32_t);
+    if (!read_pod(p, n, off, n_boxes) || n_boxes > (n - off) / kMinBoxHdrBytes) {
         err = "hkv-l4: corrupt DC-Box count";
         return false;
     }
@@ -958,7 +961,7 @@ bool llama_hkv_l4_store::load_hot_state(
             !read_pod(p, n, off, b.pool_start) ||
             !read_pod(p, n, off, b.pool_count) ||
             !read_pod(p, n, off, b.dim) ||
-            off + (size_t) b.dim * 2u * sizeof(float) > n) {
+            b.dim > (n - off) / (2u * sizeof(float))) {
             err = "hkv-l4: corrupt DC-Box entry";
             return false;
         }

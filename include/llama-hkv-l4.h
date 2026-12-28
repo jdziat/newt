@@ -146,10 +146,9 @@ public:
     // Level-2 DC-Box Super-Box indexing & mathematically sound top-k candidate pruning
     void update_dc_box(uint64_t segment_id, uint32_t layer_idx, uint32_t pool_idx, const float * pooled_key, uint32_t dim);
 
-    // Returns candidate pool indices (excluding tombstoned pools) guaranteed to contain
-    // the exact top-`top_k_pools` pools for query `q` of dimension `dim`, using DC-Box
-    // branch-and-bound pruning. If `pool_scores_lower_bound` is provided (or internal exact
-    // pooled keys are stored), prunes every box whose upper_bound_score(q) < kth_threshold.
+    // Returns candidate pool indices (excluding tombstoned pools) for query `q` of dimension `dim`
+    // using DC-Box upper-bound pruning over `dc_boxes_`: skips every super-box whose
+    // upper_bound_score(q) < min_threshold, and returns all non-tombstoned pools in surviving boxes.
     std::vector<uint32_t> select_candidate_pools(
             uint64_t      segment_id,
             uint32_t      layer_idx,
