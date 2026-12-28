@@ -660,6 +660,15 @@ struct common_params_dynaexq {
     float       ewma_alpha    = 0.05f; // EWMA routing heat smoothing factor
 };
 
+struct common_params_fast_cache {
+    std::string dir;               // explicit node-local external USB4/NVMe fast cache dir
+    int64_t     max_bytes   = 0;   // cap in bytes (0 = auto 80% of FS up to 256 GiB)
+    bool        auto_detect = false;
+    bool        dir_set     = false;
+    bool        max_set     = false;
+    bool        auto_set    = false;
+};
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -718,6 +727,7 @@ struct common_params {
     struct common_params_speculative   speculative;
     struct common_params_spec_escalate spec_escalate;
     struct common_params_dynaexq       dynaexq;
+    struct common_params_fast_cache    fast_cache;
     struct common_params_diffusion     diffusion;
 
     int32_t inkling_max_passes       = 0;    // Inkling-2-Loop early-exit pass cap (0 = model default, 1..n_passes)

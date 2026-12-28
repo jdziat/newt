@@ -84,6 +84,8 @@ add_library(${TARGET}
     embed-train-data.h
     fit.cpp
     fit.h
+    fast-cache.cpp
+    fast-cache.h
     file-lock.cpp
     file-lock.h
     hf-cache.cpp
