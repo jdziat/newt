@@ -1244,6 +1244,11 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     // Exposes the exact post-layer-39 collapsed + output_norm hidden state feeding lm_head
     // across all n_tokens (before out_ids sub-selection) so slot1 never has to reconstruct L39.
     if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        if (n_slice_rows == 0) {
+            res->t_layer_inp[n_layer] = ggml_scale(ctx0, inp, 0.0f);
+            ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+        } else {
         ggml_tensor * final_h = build_hc_pre(inpL, pre_prev, -1);
         final_h = build_norm(final_h, model.output_norm, nullptr, LLM_NORM_RMS, -1);
         if (prune_layer_id >= 0 && n_slice_rows < n_slice_tokens) {
@@ -1255,6 +1260,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         res->t_layer_inp[n_layer] = final_h;
         cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
         ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+        }
     }
 
     if (n_outputs > 0) {
