@@ -1,0 +1,226 @@
+#pragma once
+
+#include "llama-hkv-l4.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+//
+// Llama CLS-v2 (adapted from hybrid-cls-v2 for Qwen4-35B-A3B):
+//   1. AmbientNoiseCompactor: strips repeated build/log/progress noise while preserving code/anchors
+//   2. DeltaNet 64-token static-prefix priming for recurrent state alignment across turns & diffs
+//   3. Adaptive QSAIndexer top-k widening ladder (64 -> 128 -> 256 -> 512 pools)
+//   4. 3-layer-ahead Lookahead Prefetcher (~21 MiB FP16 sidecar + async background L4 prefetch)
+//   5. Context Manager for /v1/contexts/{prefill_files,update_diff} with immutable child segments
+//      and -inf pool tombstoning (0% ghosting)
+//
+
+//
+// 1. Adaptive QSAIndexer top-k widening (64 -> 128 -> 256 -> 512 pools)
+//
+uint32_t llama_adaptive_qsa_top_k_pools(
+        uint32_t base_top_k_pools,
+        uint32_t active_pools,
+        uint32_t min_pools = 64,
+        uint32_t max_pools = 512);
+
+//
+// 2. AmbientNoiseCompactor
+//
+struct llama_noise_compact_result {
+    std::string compacted;
+    size_t      lines_in          = 0;
+    size_t      lines_out         = 0;
+    size_t      lines_dropped     = 0;
+    size_t      bytes_in          = 0;
+    size_t      bytes_out         = 0;
+    double      compression_ratio = 1.0;
+};
+
+llama_noise_compact_result llama_ambient_noise_compact(
+        const std::string & input,
+        size_t              max_repeat_lines = 2);
+
+//
+// 3. Transparent 64-token DeltaNet static-prefix priming
+//
+std::string llama_deltanet_static_prefix_64();
+std::string llama_deltanet_apply_static_prefix(const std::string & prompt);
+
+//
+// 4. 3-Layer-Ahead Lookahead Prefetcher (~21 MiB FP16 sidecar)
+//
+// Binary sidecar format ("SLKP" v1):
+//   Header: magic[4]="SLKP", version(u32=1), n_layers(u32), d_in(u32), rank(u32), d_q(u32), lead_layers(u32=3)
+//   Per layer entry: src_layer(u32), dst_layer(u32), W1_f16[d_in * rank], W2_f16[rank * d_q]
+//
+struct llama_lookahead_layer_proj {
+    uint32_t           src_layer = 0;
+    uint32_t           dst_layer = 0;
+    uint32_t           d_in      = 0;
+    uint32_t           rank      = 0;
+    uint32_t           d_q       = 0;
+    std::vector<float> w1; // [rank, d_in] unpacked to F32 for fast GEMV
+    std::vector<float> w2; // [d_q, rank]
+};
+
+struct llama_lookahead_stats {
+    bool     loaded              = false;
+    uint32_t n_layers            = 0;
+    uint32_t lead_layers         = 3;
+    uint64_t predictions         = 0;
+    uint64_t prefetches_enqueued = 0;
+    uint64_t pages_prefetched    = 0;
+};
+
+class llama_lookahead_prefetcher {
+public:
+    llama_lookahead_prefetcher();
+    ~llama_lookahead_prefetcher();
+
+    llama_lookahead_prefetcher(const llama_lookahead_prefetcher &) = delete;
+    llama_lookahead_prefetcher & operator=(const llama_lookahead_prefetcher &) = delete;
+
+    // Load FP16 sidecar exported by scripts/train_lookahead_prefetcher.py
+    bool load_sidecar(const std::string & path, std::string & err);
+
+    // Save FP16 sidecar (used by tests & C++ tools)
+    static bool save_sidecar(
+            const std::string &                                  path,
+            const std::vector<llama_lookahead_layer_proj> & layers,
+            uint32_t                                             lead_layers,
+            std::string &                                        err);
+
+    // Synchronous query prediction h_l -> q_hat_{l+lead}
+    bool predict_query(uint32_t src_layer, const float * hidden_f32, uint32_t d_in,
+                       uint32_t & out_dst_layer, std::vector<float> & out_q_hat);
+
+    // Predict layer (l + lead)'s query from h_l, score DC-Box Super-Boxes in `store`,
+    // and enqueue async coalesced L4 prefetch so NVMe/USB4 reads overlap GPU compute!
+    bool predict_and_prefetch_async(
+            llama_hkv_l4_store * store,
+            uint64_t                  segment_id,
+            uint32_t                  src_layer,
+            const float *             hidden_f32,
+            uint32_t                  d_in,
+            uint32_t                  top_k_pools);
+
+    void flush();
+    llama_lookahead_stats get_stats() const;
+
+private:
+    struct prefetch_job {
+        llama_hkv_l4_store *                store = nullptr;
+        std::vector<llama_hkv_l4_page_key>  keys;
+    };
+
+    mutable std::mutex mtx_;
+    std::unordered_map<uint32_t, llama_lookahead_layer_proj> projs_;
+    uint32_t lead_layers_ = 3;
+    bool     loaded_      = false;
+
+    std::atomic<uint64_t> predictions_{0};
+    std::atomic<uint64_t> prefetches_enqueued_{0};
+    std::atomic<uint64_t> pages_prefetched_{0};
+
+    std::mutex              q_mtx_;
+    std::condition_variable q_cv_;
+    std::condition_variable done_cv_;
+    std::deque<prefetch_job> jobs_;
+    bool                    stop_    = false;
+    bool                    busy_    = false;
+    std::thread             worker_;
+
+    void worker_loop();
+};
+
+//
+// 5. Context Manager for /v1/contexts/{prefill_files,update_diff}
+//
+struct llama_cls_file_input {
+    std::string path;
+    std::string content;
+};
+
+struct llama_cls_file_span {
+    std::string path;
+    std::string content_hash;
+    uint32_t    pool_start   = 0;
+    uint32_t    pool_count   = 0;
+    uint32_t    token_est    = 0;
+    bool        tombstoned   = false;
+};
+
+struct llama_cls_context_info {
+    std::string                          context_id;
+    std::string                          parent_context_id;
+    uint64_t                             segment_id         = 0;
+    uint64_t                             parent_segment_id  = 0;
+    uint32_t                             total_pools        = 0;
+    uint32_t                             live_pools         = 0;
+    uint32_t                             tombstoned_pools   = 0;
+    uint32_t                             total_tokens_est   = 0;
+    bool                                 compacted_noise    = false;
+    bool                                 deltanet_primed    = true;
+    size_t                               active_vram_bytes  = 0;
+    std::vector<llama_cls_file_span> files;
+    std::vector<uint32_t>                tombstone_list;
+};
+
+class llama_cls_context_manager {
+public:
+    explicit llama_cls_context_manager(const llama_hkv_l4_config & store_cfg);
+
+    // Process-wide singleton backed by fast-cache/hkv-l4 when available
+    static llama_cls_context_manager & global(const std::string & default_l4_dir = "");
+
+    bool prefill_files(
+            const std::vector<llama_cls_file_input> & files,
+            bool                                           compact_noise,
+            bool                                           prime_deltanet,
+            llama_cls_context_info &                  out_info,
+            std::string &                                  err);
+
+    // Creates an immutable child context/segment:
+    //  - tombstones old pools of changed & deleted files (-inf mask => 0% ghosting)
+    //  - appends new pools only for changed/added files (O(delta) instead of O(repo))
+    //  - preserves parent context 100% immutable
+    bool update_diff(
+            const std::string &                            parent_context_id,
+            const std::vector<llama_cls_file_input> & updated_files,
+            const std::vector<std::string> &               deleted_paths,
+            bool                                           compact_noise,
+            llama_cls_context_info &                  out_info,
+            std::string &                                  err);
+
+    bool get_context(const std::string & context_id, llama_cls_context_info & out_info) const;
+    bool evict_vram(const std::string & context_id, std::string & err);
+    llama_hkv_l4_stats store_stats() const;
+    llama_hkv_l4_store * store() { return store_.get(); }
+
+private:
+    struct ctx_record {
+        llama_cls_context_info info;
+        uint32_t                    next_pool = 0;
+    };
+
+    mutable std::mutex mtx_;
+    std::unique_ptr<llama_hkv_l4_store> store_;
+    uint64_t next_ctx_num_ = 1;
+    std::unordered_map<std::string, ctx_record> contexts_;
+
+    void ingest_file_into_store_locked(
+            uint64_t                  segment_id,
+            const std::string &       path,
+            const std::string &       content,
+            uint32_t &                next_pool,
+            llama_cls_file_span & out_span);
+};

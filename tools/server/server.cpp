@@ -19,6 +19,7 @@
 #include "fast-cache.h"
 #include "s3-client.h"
 #include "s3-model-cache.h"
+#include "llama-cls-v2.h"
 #include <random>
 
 #include "arg.h"
@@ -1050,6 +1051,238 @@ struct server_newt_extensions {
             out["freed_bytes"] = freed_bytes;
             res->status = 200;
             res->data = safe_json_to_str(out);
+            return res;
+        }
+    ));
+
+    // CLS-v2 Context endpoints (/v1/contexts/{prefill_files,update_diff,compact,:id,:id/evict})
+    auto cls_ctx_to_json = [](const llama_cls_context_info & info) -> json {
+        json files = json::array();
+        for (const auto & f : info.files) {
+            files.push_back(json {
+                {"path",         f.path},
+                {"content_hash", f.content_hash},
+                {"pool_start",   f.pool_start},
+                {"pool_count",   f.pool_count},
+                {"token_est",    f.token_est},
+                {"tombstoned",   f.tombstoned},
+            });
+        }
+        return json {
+            {"object",            "cls_context"},
+            {"context_id",        info.context_id},
+            {"parent_context_id", info.parent_context_id.empty() ? json(nullptr) : json(info.parent_context_id)},
+            {"segment_id",        info.segment_id},
+            {"parent_segment_id", info.parent_segment_id},
+            {"total_pools",       info.total_pools},
+            {"live_pools",        info.live_pools},
+            {"tombstoned_pools",  info.tombstoned_pools},
+            {"total_tokens_est",  info.total_tokens_est},
+            {"compacted_noise",   info.compacted_noise},
+            {"deltanet_primed",   info.deltanet_primed},
+            {"active_vram_bytes", info.active_vram_bytes},
+            {"tombstone_list",    info.tombstone_list},
+            {"files",             files},
+        };
+    };
+
+    auto get_cls_mgr = []() -> llama_cls_context_manager & {
+        return llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+    };
+
+    ctx_http.post("/v1/contexts/prefill_files", ex_wrapper(
+        [cls_ctx_to_json, get_cls_mgr](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            json body;
+            try {
+                body = json::parse(req.body);
+            } catch (const std::exception & e) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (!body.is_object() || !body.contains("files") || !body.at("files").is_array()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'files' array is required", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (body.contains("compact_noise") && !body.at("compact_noise").is_boolean()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'compact_noise' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (body.contains("prime_deltanet") && !body.at("prime_deltanet").is_boolean()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'prime_deltanet' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            std::vector<llama_cls_file_input> files;
+            for (const auto & item : body.at("files")) {
+                if (!item.is_object()) continue;
+                const std::string path    = (item.contains("path") && item.at("path").is_string()) ? item.at("path").get<std::string>() : std::string();
+                const std::string content = (item.contains("content") && item.at("content").is_string()) ? item.at("content").get<std::string>() : std::string();
+                files.push_back({ path, content });
+            }
+            const bool compact_noise  = body.value("compact_noise", false);
+            const bool prime_deltanet = body.value("prime_deltanet", true);
+            llama_cls_context_info info;
+            std::string err;
+            if (!get_cls_mgr().prefill_files(files, compact_noise, prime_deltanet, info, err)) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            res->status = 200;
+            res->data = safe_json_to_str(cls_ctx_to_json(info));
+            return res;
+        }
+    ));
+
+    ctx_http.post("/v1/contexts/update_diff", ex_wrapper(
+        [cls_ctx_to_json, get_cls_mgr](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            json body;
+            try {
+                body = json::parse(req.body);
+            } catch (const std::exception & e) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (!body.is_object()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            std::string parent_id;
+            if (body.contains("parent_context_id") && body.at("parent_context_id").is_string()) {
+                parent_id = body.at("parent_context_id").get<std::string>();
+            } else if (body.contains("context_id") && body.at("context_id").is_string()) {
+                parent_id = body.at("context_id").get<std::string>();
+            }
+            if (parent_id.empty()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'parent_context_id' is required", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (body.contains("compact_noise") && !body.at("compact_noise").is_boolean()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'compact_noise' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            std::vector<llama_cls_file_input> updated;
+            if (body.contains("files") && body.at("files").is_array()) {
+                for (const auto & item : body.at("files")) {
+                    if (!item.is_object()) continue;
+                    const std::string path    = (item.contains("path") && item.at("path").is_string()) ? item.at("path").get<std::string>() : std::string();
+                    const std::string content = (item.contains("content") && item.at("content").is_string()) ? item.at("content").get<std::string>() : std::string();
+                    updated.push_back({ path, content });
+                }
+            }
+            std::vector<std::string> deleted;
+            if (body.contains("deleted_paths") && body.at("deleted_paths").is_array()) {
+                for (const auto & p : body.at("deleted_paths")) {
+                    if (p.is_string()) deleted.push_back(p.get<std::string>());
+                }
+            }
+            const bool compact_noise = body.value("compact_noise", false);
+            llama_cls_context_info info;
+            std::string err;
+            if (!get_cls_mgr().update_diff(parent_id, updated, deleted, compact_noise, info, err)) {
+                res->status = 404;
+                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_NOT_FOUND));
+                return res;
+            }
+            res->status = 200;
+            res->data = safe_json_to_str(cls_ctx_to_json(info));
+            return res;
+        }
+    ));
+
+    ctx_http.post("/v1/contexts/compact", ex_wrapper(
+        [](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            json body;
+            try {
+                body = json::parse(req.body);
+            } catch (const std::exception & e) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (!body.is_object()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (body.contains("text") && !body.at("text").is_string()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'text' must be a string", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (body.contains("prime_deltanet") && !body.at("prime_deltanet").is_boolean()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'prime_deltanet' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (body.contains("max_repeat_lines") && (!body.at("max_repeat_lines").is_number_integer() || body.at("max_repeat_lines").get<int64_t>() < 0)) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'max_repeat_lines' must be a non-negative integer", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            const std::string text = body.value("text", std::string());
+            const bool prime       = body.value("prime_deltanet", false);
+            const size_t max_rep   = body.contains("max_repeat_lines") ? (size_t) body.at("max_repeat_lines").get<int64_t>() : (size_t) 2;
+            auto comp = llama_ambient_noise_compact(text, max_rep);
+            std::string out_text = prime
+                    ? llama_deltanet_apply_static_prefix(comp.compacted)
+                    : comp.compacted;
+            res->status = 200;
+            res->data = safe_json_to_str({
+                {"object",            "ambient_noise_compact"},
+                {"text",              out_text},
+                {"lines_in",          comp.lines_in},
+                {"lines_out",         comp.lines_out},
+                {"lines_dropped",     comp.lines_dropped},
+                {"bytes_in",          comp.bytes_in},
+                {"bytes_out",         comp.bytes_out},
+                {"compression_ratio", comp.compression_ratio},
+                {"deltanet_primed",   prime},
+            });
+            return res;
+        }
+    ));
+
+    ctx_http.get("/v1/contexts/:id", ex_wrapper(
+        [cls_ctx_to_json, get_cls_mgr](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            const std::string id = req.get_param("id");
+            llama_cls_context_info info;
+            if (!get_cls_mgr().get_context(id, info)) {
+                res->status = 404;
+                res->data = safe_json_to_str(format_error_response("context not found: " + id, ERROR_TYPE_NOT_FOUND));
+                return res;
+            }
+            res->status = 200;
+            res->data = safe_json_to_str(cls_ctx_to_json(info));
+            return res;
+        }
+    ));
+
+    ctx_http.post("/v1/contexts/:id/evict", ex_wrapper(
+        [cls_ctx_to_json, get_cls_mgr](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            const std::string id = req.get_param("id");
+            std::string err;
+            if (!get_cls_mgr().evict_vram(id, err)) {
+                res->status = 404;
+                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_NOT_FOUND));
+                return res;
+            }
+            llama_cls_context_info info;
+            get_cls_mgr().get_context(id, info);
+            res->status = 200;
+            res->data = safe_json_to_str(cls_ctx_to_json(info));
             return res;
         }
     ));
