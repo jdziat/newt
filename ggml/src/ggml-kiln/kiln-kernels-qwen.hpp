@@ -11071,7 +11071,7 @@ inline void append_qwen_kernels(std::string & s) {
 
 .kernel gdn_conv_batch4_silu_f32
   .workgroup_id x y
-  .vgprs 16
+  .vgprs 32
   .sgprs 32
   .lds 0
   .kernarg_size 64
@@ -11098,14 +11098,14 @@ inline void append_qwen_kernels(std::string & s) {
   v_mul_lo_u32      v2, v1, 12            ; ch * 12 (state)
   v_lshlrev_b32_e32 v3, 2,  v1            ; ch * 4  (x & dst)
   v_mul_lo_u32      v13, v1, s18          ; ch * w_nb1
-  global_load_b128  v[4:7], v13, s[10:11] ; w[0..3]
+  global_load_b128  v[4:7], v13, s[10:11] ; w[0..3] (L2 cached across wg_y)
 
   ; Load initial 3 history elements [h0, h1, h2] into v8, v9, v10
   s_cmp_eq_u32 s20, 0
   s_cbranch_scc0 .Lgcb4_hist_x
-  global_load_b32 v8,  v2, s[4:5] offset:0
-  global_load_b32 v9,  v2, s[4:5] offset:4
-  global_load_b32 v10, v2, s[4:5] offset:8
+  global_load_b32 v8,  v2, s[4:5] offset:0 slc
+  global_load_b32 v9,  v2, s[4:5] offset:4 slc
+  global_load_b32 v10, v2, s[4:5] offset:8 slc
   s_branch .Lgcb4_hist_dn
 .Lgcb4_hist_x:
   s_sub_u32    s25, s20, 3                ; t0 - 3 (>= 29)
@@ -11113,13 +11113,13 @@ inline void append_qwen_kernels(std::string & s) {
   s_mul_hi_u32 s27, s25, s6
   s_add_u32    s28, s8,  s26
   s_addc_u32   s29, s9,  s27
-  global_load_b32 v8,  v3, s[28:29]
+  global_load_b32 v8,  v3, s[28:29] slc
   s_add_u32    s28, s28, s6
   s_addc_u32   s29, s29, 0
-  global_load_b32 v9,  v3, s[28:29]
+  global_load_b32 v9,  v3, s[28:29] slc
   s_add_u32    s28, s28, s6
   s_addc_u32   s29, s29, 0
-  global_load_b32 v10, v3, s[28:29]
+  global_load_b32 v10, v3, s[28:29] slc
   ; Advance x_va += t0 * x_nb1, dst_va += t0 * dst_nb1
   s_mul_i32    s26, s20, s6
   s_mul_hi_u32 s27, s20, s6
@@ -11130,13 +11130,292 @@ inline void append_qwen_kernels(std::string & s) {
   s_add_u32    s14, s14, s26
   s_addc_u32   s15, s15, s27
 .Lgcb4_hist_dn:
-  s_waitcnt vmcnt(0)
 
+  ; Fast double-buffered 4-token software-pipelined path when full 32-token tile (t_end - t0 == 32)
+  s_sub_u32    s22, s21, s20
+  s_cmp_eq_u32 s22, 32
+  s_cbranch_scc0 .Lgcb4_slow_wait
+
+  ; Prefetch batch A (tokens 0..3) into v[11:14]
+  global_load_b32 v11, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v12, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v13, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v14, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+
+  ; 3 double-buffered pairs (tokens 0..23), then 1 final A step (24..27), then epilogue B (28..31)
+  s_mov_b32 s22, 3
+.Lgcb4_pipe_lp:
+  ; Phase A: prefetch B (v[15:18]), wait vmcnt(4) for A (v[11:14]), compute+store A
+  global_load_b32 v15, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v16, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v17, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v18, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  s_waitcnt vmcnt(4)
+
+  v_mul_f32_e32  v19, v8,  v4
+  v_mul_f32_e32  v20, v9,  v4
+  v_mul_f32_e32  v21, v10, v4
+  v_mul_f32_e32  v22, v11, v4
+  v_fmac_f32_e32 v19, v9,  v5
+  v_fmac_f32_e32 v20, v10, v5
+  v_fmac_f32_e32 v21, v11, v5
+  v_fmac_f32_e32 v22, v12, v5
+  v_fmac_f32_e32 v19, v10, v6
+  v_fmac_f32_e32 v20, v11, v6
+  v_fmac_f32_e32 v21, v12, v6
+  v_fmac_f32_e32 v22, v13, v6
+  v_fmac_f32_e32 v19, v11, v7
+  v_fmac_f32_e32 v20, v12, v7
+  v_fmac_f32_e32 v21, v13, v7
+  v_fmac_f32_e32 v22, v14, v7
+  v_mul_f32_e32  v23, 0xbfb8aa3b, v19
+  v_mul_f32_e32  v24, 0xbfb8aa3b, v20
+  v_mul_f32_e32  v25, 0xbfb8aa3b, v21
+  v_mul_f32_e32  v26, 0xbfb8aa3b, v22
+  v_exp_f32_e32  v23, v23
+  v_exp_f32_e32  v24, v24
+  v_exp_f32_e32  v25, v25
+  v_exp_f32_e32  v26, v26
+  v_add_f32_e32  v23, 1.0, v23
+  v_add_f32_e32  v24, 1.0, v24
+  v_add_f32_e32  v25, 1.0, v25
+  v_add_f32_e32  v26, 1.0, v26
+  v_rcp_f32_e32  v23, v23
+  v_rcp_f32_e32  v24, v24
+  v_rcp_f32_e32  v25, v25
+  v_rcp_f32_e32  v26, v26
+  v_mul_f32_e32  v19, v19, v23
+  v_mul_f32_e32  v20, v20, v24
+  v_mul_f32_e32  v21, v21, v25
+  v_mul_f32_e32  v22, v22, v26
+  global_store_b32 v3, v19, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v20, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v21, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v22, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  v_mov_b32_e32  v8,  v12
+  v_mov_b32_e32  v9,  v13
+  v_mov_b32_e32  v10, v14
+
+  ; Phase B: prefetch next A (v[11:14]), wait vmcnt(4) for B (v[15:18]), compute+store B
+  global_load_b32 v11, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v12, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v13, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v14, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  s_waitcnt vmcnt(4)
+
+  v_mul_f32_e32  v19, v8,  v4
+  v_mul_f32_e32  v20, v9,  v4
+  v_mul_f32_e32  v21, v10, v4
+  v_mul_f32_e32  v22, v15, v4
+  v_fmac_f32_e32 v19, v9,  v5
+  v_fmac_f32_e32 v20, v10, v5
+  v_fmac_f32_e32 v21, v15, v5
+  v_fmac_f32_e32 v22, v16, v5
+  v_fmac_f32_e32 v19, v10, v6
+  v_fmac_f32_e32 v20, v15, v6
+  v_fmac_f32_e32 v21, v16, v6
+  v_fmac_f32_e32 v22, v17, v6
+  v_fmac_f32_e32 v19, v15, v7
+  v_fmac_f32_e32 v20, v16, v7
+  v_fmac_f32_e32 v21, v17, v7
+  v_fmac_f32_e32 v22, v18, v7
+  v_mul_f32_e32  v23, 0xbfb8aa3b, v19
+  v_mul_f32_e32  v24, 0xbfb8aa3b, v20
+  v_mul_f32_e32  v25, 0xbfb8aa3b, v21
+  v_mul_f32_e32  v26, 0xbfb8aa3b, v22
+  v_exp_f32_e32  v23, v23
+  v_exp_f32_e32  v24, v24
+  v_exp_f32_e32  v25, v25
+  v_exp_f32_e32  v26, v26
+  v_add_f32_e32  v23, 1.0, v23
+  v_add_f32_e32  v24, 1.0, v24
+  v_add_f32_e32  v25, 1.0, v25
+  v_add_f32_e32  v26, 1.0, v26
+  v_rcp_f32_e32  v23, v23
+  v_rcp_f32_e32  v24, v24
+  v_rcp_f32_e32  v25, v25
+  v_rcp_f32_e32  v26, v26
+  v_mul_f32_e32  v19, v19, v23
+  v_mul_f32_e32  v20, v20, v24
+  v_mul_f32_e32  v21, v21, v25
+  v_mul_f32_e32  v22, v22, v26
+  global_store_b32 v3, v19, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v20, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v21, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v22, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  v_mov_b32_e32  v8,  v16
+  v_mov_b32_e32  v9,  v17
+  v_mov_b32_e32  v10, v18
+
+  s_sub_u32    s22, s22, 1
+  s_cmp_gt_u32 s22, 0
+  s_cbranch_scc1 .Lgcb4_pipe_lp
+
+  ; Final A (tokens 24..27) while prefetching final B (tokens 28..31)
+  global_load_b32 v15, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v16, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v17, v3, s[8:9] slc
+  s_add_u32 s8, s8, s6
+  s_addc_u32 s9, s9, 0
+  global_load_b32 v18, v3, s[8:9] slc
+  s_waitcnt vmcnt(4)
+
+  v_mul_f32_e32  v19, v8,  v4
+  v_mul_f32_e32  v20, v9,  v4
+  v_mul_f32_e32  v21, v10, v4
+  v_mul_f32_e32  v22, v11, v4
+  v_fmac_f32_e32 v19, v9,  v5
+  v_fmac_f32_e32 v20, v10, v5
+  v_fmac_f32_e32 v21, v11, v5
+  v_fmac_f32_e32 v22, v12, v5
+  v_fmac_f32_e32 v19, v10, v6
+  v_fmac_f32_e32 v20, v11, v6
+  v_fmac_f32_e32 v21, v12, v6
+  v_fmac_f32_e32 v22, v13, v6
+  v_fmac_f32_e32 v19, v11, v7
+  v_fmac_f32_e32 v20, v12, v7
+  v_fmac_f32_e32 v21, v13, v7
+  v_fmac_f32_e32 v22, v14, v7
+  v_mul_f32_e32  v23, 0xbfb8aa3b, v19
+  v_mul_f32_e32  v24, 0xbfb8aa3b, v20
+  v_mul_f32_e32  v25, 0xbfb8aa3b, v21
+  v_mul_f32_e32  v26, 0xbfb8aa3b, v22
+  v_exp_f32_e32  v23, v23
+  v_exp_f32_e32  v24, v24
+  v_exp_f32_e32  v25, v25
+  v_exp_f32_e32  v26, v26
+  v_add_f32_e32  v23, 1.0, v23
+  v_add_f32_e32  v24, 1.0, v24
+  v_add_f32_e32  v25, 1.0, v25
+  v_add_f32_e32  v26, 1.0, v26
+  v_rcp_f32_e32  v23, v23
+  v_rcp_f32_e32  v24, v24
+  v_rcp_f32_e32  v25, v25
+  v_rcp_f32_e32  v26, v26
+  v_mul_f32_e32  v19, v19, v23
+  v_mul_f32_e32  v20, v20, v24
+  v_mul_f32_e32  v21, v21, v25
+  v_mul_f32_e32  v22, v22, v26
+  global_store_b32 v3, v19, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v20, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v21, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v22, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  v_mov_b32_e32  v8,  v12
+  v_mov_b32_e32  v9,  v13
+  v_mov_b32_e32  v10, v14
+
+  ; Epilogue B (tokens 28..31)
+  s_waitcnt vmcnt(0)
+  v_mul_f32_e32  v19, v8,  v4
+  v_mul_f32_e32  v20, v9,  v4
+  v_mul_f32_e32  v21, v10, v4
+  v_mul_f32_e32  v22, v15, v4
+  v_fmac_f32_e32 v19, v9,  v5
+  v_fmac_f32_e32 v20, v10, v5
+  v_fmac_f32_e32 v21, v15, v5
+  v_fmac_f32_e32 v22, v16, v5
+  v_fmac_f32_e32 v19, v10, v6
+  v_fmac_f32_e32 v20, v15, v6
+  v_fmac_f32_e32 v21, v16, v6
+  v_fmac_f32_e32 v22, v17, v6
+  v_fmac_f32_e32 v19, v15, v7
+  v_fmac_f32_e32 v20, v16, v7
+  v_fmac_f32_e32 v21, v17, v7
+  v_fmac_f32_e32 v22, v18, v7
+  v_mul_f32_e32  v23, 0xbfb8aa3b, v19
+  v_mul_f32_e32  v24, 0xbfb8aa3b, v20
+  v_mul_f32_e32  v25, 0xbfb8aa3b, v21
+  v_mul_f32_e32  v26, 0xbfb8aa3b, v22
+  v_exp_f32_e32  v23, v23
+  v_exp_f32_e32  v24, v24
+  v_exp_f32_e32  v25, v25
+  v_exp_f32_e32  v26, v26
+  v_add_f32_e32  v23, 1.0, v23
+  v_add_f32_e32  v24, 1.0, v24
+  v_add_f32_e32  v25, 1.0, v25
+  v_add_f32_e32  v26, 1.0, v26
+  v_rcp_f32_e32  v23, v23
+  v_rcp_f32_e32  v24, v24
+  v_rcp_f32_e32  v25, v25
+  v_rcp_f32_e32  v26, v26
+  v_mul_f32_e32  v19, v19, v23
+  v_mul_f32_e32  v20, v20, v24
+  v_mul_f32_e32  v21, v21, v25
+  v_mul_f32_e32  v22, v22, v26
+  global_store_b32 v3, v19, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v20, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v21, s[14:15] slc
+  s_add_u32 s14, s14, s7
+  s_addc_u32 s15, s15, 0
+  global_store_b32 v3, v22, s[14:15] slc
+  v_mov_b32_e32  v8,  v16
+  v_mov_b32_e32  v9,  v17
+  v_mov_b32_e32  v10, v18
+  s_branch .Lgcb4_done_loop
+
+.Lgcb4_slow_wait:
+  s_waitcnt vmcnt(0)
   s_mov_b32 s22, s20
 .Lgcb4_loop:
   s_cmp_lt_u32 s22, s21
   s_cbranch_scc0 .Lgcb4_done_loop
-  global_load_b32 v11, v3, s[8:9]
+  global_load_b32 v11, v3, s[8:9] slc
   s_waitcnt vmcnt(0)
   v_mul_f32_e32  v12, v8,  v4
   v_fmac_f32_e32 v12, v9,  v5
@@ -11147,7 +11426,7 @@ inline void append_qwen_kernels(std::string & s) {
   v_add_f32_e32  v13, 1.0, v13
   v_rcp_f32_e32  v13, v13
   v_mul_f32_e32  v12, v12, v13
-  global_store_b32 v3, v12, s[14:15]
+  global_store_b32 v3, v12, s[14:15] slc
   v_mov_b32_e32  v8,  v9
   v_mov_b32_e32  v9,  v10
   v_mov_b32_e32  v10, v11
@@ -11161,9 +11440,9 @@ inline void append_qwen_kernels(std::string & s) {
 .Lgcb4_done_loop:
   s_cmp_eq_u32 s21, s17
   s_cbranch_scc0 .Lgcb4_exit
-  global_store_b32 v2, v8,  s[12:13] offset:0
-  global_store_b32 v2, v9,  s[12:13] offset:4
-  global_store_b32 v2, v10, s[12:13] offset:8
+  global_store_b32 v2, v8,  s[12:13] offset:0 slc
+  global_store_b32 v2, v9,  s[12:13] offset:4 slc
+  global_store_b32 v2, v10, s[12:13] offset:8 slc
 .Lgcb4_exit:
   s_endpgm
 .end_kernel

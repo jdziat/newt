@@ -11730,15 +11730,16 @@ static inline void append_rms_norm_scale_w32_f32(std::string & s) {
   s_addc_u32   s7,  s7, s17
 
   v_lshlrev_b32_e32 v1, 4, v0             ; lane * 16 B
-  global_load_b128  v[4:7], v1, s[4:5]
+  global_load_b128  v[4:7], v1, s[4:5] slc
   s_cmp_eq_u32 s8, 256
   s_cbranch_scc1 .Lrnsw_256
 
   s_waitcnt vmcnt(0)
   v_mul_f32_e32  v2, v4, v4
-  v_fmac_f32_e32 v2, v5, v5
+  v_mul_f32_e32  v3, v5, v5
   v_fmac_f32_e32 v2, v6, v6
-  v_fmac_f32_e32 v2, v7, v7
+  v_fmac_f32_e32 v3, v7, v7
+  v_add_f32_e32  v2, v2, v3
   ds_swizzle_b32 v3, v2 offset:0x401f
   s_waitcnt lgkmcnt(0)
   v_add_f32_e32  v2, v2, v3
@@ -11762,20 +11763,21 @@ static inline void append_rms_norm_scale_w32_f32(std::string & s) {
   v_mul_f32_e32  v5, v5, v2
   v_mul_f32_e32  v6, v6, v2
   v_mul_f32_e32  v7, v7, v2
-  global_store_b128 v1, v[4:7], s[6:7]
+  global_store_b128 v1, v[4:7], s[6:7] slc
   s_endpgm
 
 .Lrnsw_256:
-  global_load_b128 v[8:11], v1, s[4:5] offset:512
+  global_load_b128 v[8:11], v1, s[4:5] offset:512 slc
   s_waitcnt vmcnt(0)
   v_mul_f32_e32  v2, v4,  v4
-  v_fmac_f32_e32 v2, v5,  v5
+  v_mul_f32_e32  v3, v5,  v5
   v_fmac_f32_e32 v2, v6,  v6
-  v_fmac_f32_e32 v2, v7,  v7
+  v_fmac_f32_e32 v3, v7,  v7
   v_fmac_f32_e32 v2, v8,  v8
-  v_fmac_f32_e32 v2, v9,  v9
+  v_fmac_f32_e32 v3, v9,  v9
   v_fmac_f32_e32 v2, v10, v10
-  v_fmac_f32_e32 v2, v11, v11
+  v_fmac_f32_e32 v3, v11, v11
+  v_add_f32_e32  v2, v2,  v3
   ds_swizzle_b32 v3, v2 offset:0x401f
   s_waitcnt lgkmcnt(0)
   v_add_f32_e32  v2, v2, v3
@@ -11803,8 +11805,8 @@ static inline void append_rms_norm_scale_w32_f32(std::string & s) {
   v_mul_f32_e32  v9,  v9,  v2
   v_mul_f32_e32  v10, v10, v2
   v_mul_f32_e32  v11, v11, v2
-  global_store_b128 v1, v[4:7],  s[6:7]
-  global_store_b128 v1, v[8:11], s[6:7] offset:512
+  global_store_b128 v1, v[4:7],  s[6:7] slc
+  global_store_b128 v1, v[8:11], s[6:7] offset:512 slc
   s_endpgm
 .end_kernel
 )ASM";
@@ -15959,15 +15961,16 @@ static inline void append_rms_norm_gated_sig_w32_f32(std::string & s) {
   s_cmp_eq_u32 s14, 256
   s_cbranch_scc1 .Lrgs_256
 
-  ; ne0 == 128
-  global_load_b128 v[4:7],   v3, s[4:5]
+  ; ne0 == 128 (slc on streaming src/gate/dst; keep small w L2-cached; hide gate behind x*inv_rms*w!)
+  global_load_b128 v[4:7],   v3, s[4:5] slc
   global_load_b128 v[16:19], v3, s[10:11]
-  global_load_b128 v[12:15], v3, s[6:7]
+  global_load_b128 v[12:15], v3, s[6:7] slc
   s_waitcnt vmcnt(2)
   v_mul_f32_e32  v1, v4, v4
-  v_fmac_f32_e32 v1, v5, v5
+  v_mul_f32_e32  v2, v5, v5
   v_fmac_f32_e32 v1, v6, v6
-  v_fmac_f32_e32 v1, v7, v7
+  v_fmac_f32_e32 v2, v7, v7
+  v_add_f32_e32  v1, v1, v2
   ds_swizzle_b32 v2, v1 offset:0x401f
   s_waitcnt lgkmcnt(0)
   v_add_f32_e32 v1, v1, v2
@@ -15986,6 +15989,15 @@ static inline void append_rms_norm_gated_sig_w32_f32(std::string & s) {
   v_mul_f32_e32 v1, 0x3c000000, v1        ; 1/128
   v_add_f32_e32 v1, s17, v1
   v_rsq_f32_e32 v1, v1
+  v_mul_f32_e32 v4, v4, v1
+  v_mul_f32_e32 v5, v5, v1
+  v_mul_f32_e32 v6, v6, v1
+  v_mul_f32_e32 v7, v7, v1
+  s_waitcnt vmcnt(1)
+  v_mul_f32_e32 v4, v4, v16
+  v_mul_f32_e32 v5, v5, v17
+  v_mul_f32_e32 v6, v6, v18
+  v_mul_f32_e32 v7, v7, v19
   s_waitcnt vmcnt(0)
   v_mul_f32_e32 v12, 0xbfb8aa3b, v12
   v_mul_f32_e32 v13, 0xbfb8aa3b, v13
@@ -16003,37 +16015,30 @@ static inline void append_rms_norm_gated_sig_w32_f32(std::string & s) {
   v_rcp_f32_e32 v13, v13
   v_rcp_f32_e32 v14, v14
   v_rcp_f32_e32 v15, v15
-  v_mul_f32_e32 v4, v4, v1
-  v_mul_f32_e32 v5, v5, v1
-  v_mul_f32_e32 v6, v6, v1
-  v_mul_f32_e32 v7, v7, v1
-  v_mul_f32_e32 v4, v4, v16
-  v_mul_f32_e32 v5, v5, v17
-  v_mul_f32_e32 v6, v6, v18
-  v_mul_f32_e32 v7, v7, v19
   v_mul_f32_e32 v4, v4, v12
   v_mul_f32_e32 v5, v5, v13
   v_mul_f32_e32 v6, v6, v14
   v_mul_f32_e32 v7, v7, v15
-  global_store_b128 v3, v[4:7], s[12:13]
+  global_store_b128 v3, v[4:7], s[12:13] slc
   s_endpgm
 
 .Lrgs_256:
-  global_load_b128 v[4:7],   v3, s[4:5]
-  global_load_b128 v[8:11],  v3, s[4:5]   offset:512
+  global_load_b128 v[4:7],   v3, s[4:5] slc
+  global_load_b128 v[8:11],  v3, s[4:5]   offset:512 slc
   global_load_b128 v[16:19], v3, s[10:11]
   global_load_b128 v[20:23], v3, s[10:11] offset:512
-  global_load_b128 v[12:15], v3, s[6:7]
-  global_load_b128 v[24:27], v3, s[6:7]   offset:512
+  global_load_b128 v[12:15], v3, s[6:7] slc
+  global_load_b128 v[24:27], v3, s[6:7]   offset:512 slc
   s_waitcnt vmcnt(4)
-  v_mul_f32_e32  v1, v4, v4
-  v_fmac_f32_e32 v1, v5, v5
-  v_fmac_f32_e32 v1, v6, v6
-  v_fmac_f32_e32 v1, v7, v7
-  v_fmac_f32_e32 v1, v8, v8
-  v_fmac_f32_e32 v1, v9, v9
+  v_mul_f32_e32  v1, v4,  v4
+  v_mul_f32_e32  v2, v5,  v5
+  v_fmac_f32_e32 v1, v6,  v6
+  v_fmac_f32_e32 v2, v7,  v7
+  v_fmac_f32_e32 v1, v8,  v8
+  v_fmac_f32_e32 v2, v9,  v9
   v_fmac_f32_e32 v1, v10, v10
-  v_fmac_f32_e32 v1, v11, v11
+  v_fmac_f32_e32 v2, v11, v11
+  v_add_f32_e32  v1, v1,  v2
   ds_swizzle_b32 v2, v1 offset:0x401f
   s_waitcnt lgkmcnt(0)
   v_add_f32_e32 v1, v1, v2
@@ -16052,6 +16057,23 @@ static inline void append_rms_norm_gated_sig_w32_f32(std::string & s) {
   v_mul_f32_e32 v1, 0x3b800000, v1        ; 1/256
   v_add_f32_e32 v1, s17, v1
   v_rsq_f32_e32 v1, v1
+  v_mul_f32_e32 v4,  v4,  v1
+  v_mul_f32_e32 v5,  v5,  v1
+  v_mul_f32_e32 v6,  v6,  v1
+  v_mul_f32_e32 v7,  v7,  v1
+  v_mul_f32_e32 v8,  v8,  v1
+  v_mul_f32_e32 v9,  v9,  v1
+  v_mul_f32_e32 v10, v10, v1
+  v_mul_f32_e32 v11, v11, v1
+  s_waitcnt vmcnt(2)
+  v_mul_f32_e32 v4,  v4,  v16
+  v_mul_f32_e32 v5,  v5,  v17
+  v_mul_f32_e32 v6,  v6,  v18
+  v_mul_f32_e32 v7,  v7,  v19
+  v_mul_f32_e32 v8,  v8,  v20
+  v_mul_f32_e32 v9,  v9,  v21
+  v_mul_f32_e32 v10, v10, v22
+  v_mul_f32_e32 v11, v11, v23
   s_waitcnt vmcnt(0)
   v_mul_f32_e32 v12, 0xbfb8aa3b, v12
   v_mul_f32_e32 v13, 0xbfb8aa3b, v13
@@ -16085,32 +16107,16 @@ static inline void append_rms_norm_gated_sig_w32_f32(std::string & s) {
   v_rcp_f32_e32 v25, v25
   v_rcp_f32_e32 v26, v26
   v_rcp_f32_e32 v27, v27
-  v_mul_f32_e32 v4, v4, v1
-  v_mul_f32_e32 v5, v5, v1
-  v_mul_f32_e32 v6, v6, v1
-  v_mul_f32_e32 v7, v7, v1
-  v_mul_f32_e32 v8, v8, v1
-  v_mul_f32_e32 v9, v9, v1
-  v_mul_f32_e32 v10, v10, v1
-  v_mul_f32_e32 v11, v11, v1
-  v_mul_f32_e32 v4, v4, v16
-  v_mul_f32_e32 v5, v5, v17
-  v_mul_f32_e32 v6, v6, v18
-  v_mul_f32_e32 v7, v7, v19
-  v_mul_f32_e32 v8, v8, v20
-  v_mul_f32_e32 v9, v9, v21
-  v_mul_f32_e32 v10, v10, v22
-  v_mul_f32_e32 v11, v11, v23
-  v_mul_f32_e32 v4, v4, v12
-  v_mul_f32_e32 v5, v5, v13
-  v_mul_f32_e32 v6, v6, v14
-  v_mul_f32_e32 v7, v7, v15
-  v_mul_f32_e32 v8, v8, v24
-  v_mul_f32_e32 v9, v9, v25
+  v_mul_f32_e32 v4,  v4,  v12
+  v_mul_f32_e32 v5,  v5,  v13
+  v_mul_f32_e32 v6,  v6,  v14
+  v_mul_f32_e32 v7,  v7,  v15
+  v_mul_f32_e32 v8,  v8,  v24
+  v_mul_f32_e32 v9,  v9,  v25
   v_mul_f32_e32 v10, v10, v26
   v_mul_f32_e32 v11, v11, v27
-  global_store_b128 v3, v[4:7],  s[12:13]
-  global_store_b128 v3, v[8:11], s[12:13] offset:512
+  global_store_b128 v3, v[4:7],  s[12:13] slc
+  global_store_b128 v3, v[8:11], s[12:13] offset:512 slc
   s_endpgm
 .end_kernel
 )ASM";

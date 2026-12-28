@@ -2650,17 +2650,18 @@ inline void append_bitcos_kernels(std::string & s) {
 .end_kernel
 
 ; =========================================================================
-; 9. cpy_transpose_f32: 16x16 bank-conflict-free LDS coalesced transpose!
+; 9. cpy_transpose_f32: 16x16 bank-conflict-free XOR-swizzled LDS transpose
+;    with diagonal WG tile swizzle + slc streaming + interior fast path!
 ;    Reads contiguous src rows [ne1, ne0, ne2] (src->nb[1]==4, src->nb[0]=nb00)
 ;    and writes contiguous dst rows [ne0, ne1, ne2] (dst->nb[0]==4, dst->nb[1]=nb1).
-;    Uses ka_cpy_2d_t (48 B): src_va, dst_va, ne0, nb00, nb01(=ne1), nb0, nb1, mode, nb02, nb2
-;    grid = { ceil(ne0/16), ceil(ne1/16), ne2 }, wg = { 256, 1, 1 }, lds = 1088 (16*17*4)
+;    Uses ka_cpy_2d_t (64 B): src_va, dst_va, ne0, nb00, nb01(=ne1), nb0, nb1, mode, nb02, nb2, ne2, nb03, nb3
+;    grid = { ceil(ne0/16), ceil(ne1/16), ne2 }, wg = { 256, 1, 1 }, lds = 1024 (16*16*4)
 ; =========================================================================
 .kernel cpy_transpose_f32
   .workgroup_id x y z
   .vgprs 12
   .sgprs 36
-  .lds 1088
+  .lds 1024
   .kernarg_size 64
   .max_workgroup_size 256
   .arg by_value 0 64
@@ -2671,19 +2672,22 @@ inline void append_bitcos_kernels(std::string & s) {
   s_load_b64  s[12:13], s[0:1], 0x20      ; nb1(12), pad(13)
   s_load_b64  s[18:19], s[0:1], 0x28      ; nb02(18), nb2(19)
   s_load_b128 s[28:31], s[0:1], 0x30      ; ne2(28), nb03(29), nb3(30), pad(31)
+  v_and_b32_e32     v1, 15, v0            ; lx (0..15)
+  v_lshrrev_b32_e32 v2, 4,  v0            ; ly (0..15)
   s_waitcnt lgkmcnt(0)
 
+  ; Skip 4D slice math when wg_z == 0
+  s_cmp_eq_u32 s20, 0
+  s_cbranch_scc1 .Ltr_z_adv_done
   s_mov_b32    s21, 0                     ; i3 = 0
   s_cmp_eq_u32 s28, 0
   s_cbranch_scc1 .Ltr_z4d_done
-  s_cmp_eq_u32 s20, 0
-  s_cbranch_scc1 .Ltr_z4d_done
-  v_cvt_f32_u32_e32 v1, s20
-  v_cvt_f32_u32_e32 v2, s28
-  v_rcp_f32_e32     v2, v2
-  v_mul_f32_e32     v1, v1, v2
-  v_cvt_u32_f32_e32 v1, v1
-  v_readfirstlane_b32 s21, v1
+  v_cvt_f32_u32_e32 v3, s20
+  v_cvt_f32_u32_e32 v4, s28
+  v_rcp_f32_e32     v4, v4
+  v_mul_f32_e32     v3, v3, v4
+  v_cvt_u32_f32_e32 v3, v3
+  v_readfirstlane_b32 s21, v3
   s_mul_i32         s14, s21, s28
   s_cmp_gt_u32      s14, s20
   s_cbranch_scc0    .Ltr_z4d_lo
@@ -2714,19 +2718,94 @@ inline void append_bitcos_kernels(std::string & s) {
   s_mul_hi_u32 s15, s21, s30
   s_add_u32    s6,  s6,  s14
   s_addc_u32   s7,  s7,  s15
+.Ltr_z_adv_done:
 
-  ; Coalesced read: lx = tid & 15 (along src dim1 = contiguous!), ly = tid >> 4 (along src dim0)
-  v_and_b32_e32     v1, 15, v0            ; lx (0..15)
-  v_lshrrev_b32_e32 v2, 4,  v0            ; ly (0..15)
-  s_lshl_b32        s22, s2, 4            ; i0_base = wg_x * 16
-  s_lshl_b32        s23, s3, 4            ; i1_base = wg_y * 16
+  ; Diagonal tile swizzle breaks 16KB/32KB power-of-2 DRAM/L2 partition camping!
+  ; Bijection over 0..gx-1: full (wg_x + wg_y) & (gx-1) when gx is power-of-2,
+  ; or 16-tile strip swizzle when (wg_x | 15) < gx.
+  s_add_u32    s14, s8, 15
+  s_lshr_b32   s14, s14, 4                ; gx = ceil(ne0/16)
+  s_sub_u32    s15, s14, 1
+  s_and_b32    s16, s14, s15
+  s_cmp_eq_u32 s16, 0
+  s_cbranch_scc0 .Ltr_swiz_strip
+  s_add_u32    s2,  s2,  s3
+  s_and_b32    s2,  s2,  s15
+  s_branch     .Ltr_swiz_done
+.Ltr_swiz_strip:
+  s_or_b32     s16, s2,  15
+  s_cmp_lt_u32 s16, s14
+  s_cbranch_scc0 .Ltr_swiz_done
+  s_and_b32    s16, s2,  -16
+  s_add_u32    s17, s2,  s3
+  s_and_b32    s17, s17, 15
+  s_or_b32     s2,  s16, s17
+.Ltr_swiz_done:
+
+  s_lshl_b32   s22, s2, 4                 ; i0_base = wg_x * 16
+  s_lshl_b32   s23, s3, 4                 ; i1_base = wg_y * 16
+
+  ; Bank-conflict-free XOR-swizzled LDS offsets:
+  ;   wr: tile[lx][ly ^ lx] = ((lx << 4) | (ly ^ lx)) << 2
+  ;   rd: tile[ly][lx ^ ly] = ((ly << 4) | (lx ^ ly)) << 2
+  v_xor_b32_e32     v11, v2, v1
+  v_lshl_or_b32     v9,  v1, 4, v11
+  v_lshlrev_b32_e32 v9,  2,  v9           ; lds_wr
+  v_lshl_or_b32     v10, v2, 4, v11
+  v_lshlrev_b32_e32 v10, 2,  v10          ; lds_rd
+
+  ; Fast interior path: all 16x16 elements in-bounds and 16*nb00, 16*nb1 fit in u32
+  s_add_u32    s14, s22, 16
+  s_cmp_le_u32 s14, s8
+  s_cbranch_scc0 .Ltr_slow
+  s_add_u32    s14, s23, 16
+  s_cmp_le_u32 s14, s10
+  s_cbranch_scc0 .Ltr_slow
+  s_cmp_lt_u32 s9,  0x0f000000
+  s_cbranch_scc0 .Ltr_slow
+  s_cmp_lt_u32 s12, 0x0f000000
+  s_cbranch_scc0 .Ltr_slow
+
+  ; Advance scalar bases to tile origin (i0_base, i1_base)
+  s_mul_i32    s14, s22, s9
+  s_mul_hi_u32 s15, s22, s9
+  s_add_u32    s4,  s4,  s14
+  s_addc_u32   s5,  s5,  s15
+  s_lshl_b32   s14, s23, 2
+  s_lshr_b32   s15, s23, 30
+  s_add_u32    s4,  s4,  s14
+  s_addc_u32   s5,  s5,  s15
+
+  s_mul_i32    s14, s23, s12
+  s_mul_hi_u32 s15, s23, s12
+  s_add_u32    s6,  s6,  s14
+  s_addc_u32   s7,  s7,  s15
+  s_lshl_b32   s14, s22, 2
+  s_lshr_b32   s15, s22, 30
+  s_add_u32    s6,  s6,  s14
+  s_addc_u32   s7,  s7,  s15
+
+  v_mul_lo_u32    v5, v2, s9
+  v_lshl_add_u32  v5, v1, 2, v5           ; ly * nb00 + lx * 4
+  global_load_b32 v8, v5, s[4:5] slc
+  ; Hide dst offset computation behind DRAM read latency
+  v_mul_lo_u32    v6, v2, s12
+  v_lshl_add_u32  v6, v1, 2, v6           ; ly * nb1 + lx * 4
+  s_waitcnt vmcnt(0)
+  ds_store_b32    v9, v8
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+  ds_load_b32     v8, v10
+  s_waitcnt lgkmcnt(0)
+  global_store_b32 v6, v8, s[6:7] slc
+  s_endpgm
+
+.Ltr_slow:
   v_add_nc_u32_e32  v3, s22, v2           ; i0 = i0_base + ly
   v_add_nc_u32_e32  v4, s23, v1           ; i1 = i1_base + lx
-
-  ; Load src[i0, i1] = src_va + i0*nb00 + i1*4 (COALESCED across lx!)
-  v_cmp_gt_u32_e32 vcc_lo, s8, v3         ; i0 < ne0
-  v_cmp_gt_u32_e64 s24, s10, v4           ; i1 < ne1
-  s_and_b32        s24, s24, vcc_lo
+  v_cmp_gt_u32_e32  vcc_lo, s8, v3        ; i0 < ne0
+  v_cmp_gt_u32_e64  s24, s10, v4          ; i1 < ne1
+  s_and_b32         s24, s24, vcc_lo
   s_and_saveexec_b32 s25, s24
   s_cbranch_execz .Ltr_rd_done
   v_mul_lo_u32      v5, v3, s9
@@ -2736,19 +2815,14 @@ inline void append_bitcos_kernels(std::string & s) {
   v_add_co_ci_u32_e32 v6, vcc_lo, 0, v6, vcc_lo
   v_add_co_u32      v5, vcc_lo, s4, v5
   v_add_co_ci_u32_e32 v6, vcc_lo, s5, v6, vcc_lo
-  global_load_b32   v8, v[5:6], off
+  global_load_b32   v8, v[5:6], off slc
   s_waitcnt vmcnt(0)
-  ; Store into tile[lx][ly] = (lx * 17 + ly) * 4
-  v_mul_lo_u32      v9, v1, 17
-  v_add_nc_u32_e32  v9, v9, v2
-  v_lshlrev_b32_e32 v9, 2,  v9
   ds_store_b32      v9, v8
 .Ltr_rd_done:
   s_mov_b32 exec_lo, s25
   s_waitcnt lgkmcnt(0)
   s_barrier
 
-  ; Coalesced write: lx along dst dim0 (i0_w = i0_base + lx), ly along dst dim1 (i1_w = i1_base + ly)
   v_add_nc_u32_e32  v3, s22, v1           ; i0_w
   v_add_nc_u32_e32  v4, s23, v2           ; i1_w
   v_cmp_gt_u32_e32  vcc_lo, s8, v3        ; i0_w < ne0
@@ -2756,11 +2830,7 @@ inline void append_bitcos_kernels(std::string & s) {
   s_and_b32         s24, s24, vcc_lo
   s_and_saveexec_b32 s25, s24
   s_cbranch_execz .Ltr_done
-  ; Read tile[ly][lx] = (ly * 17 + lx) * 4
-  v_mul_lo_u32      v9, v2, 17
-  v_add_nc_u32_e32  v9, v9, v1
-  v_lshlrev_b32_e32 v9, 2,  v9
-  ds_load_b32       v8, v9
+  ds_load_b32       v8, v10
   v_mul_lo_u32      v5, v4, s12           ; i1_w * nb1
   v_mul_hi_u32      v6, v4, s12
   v_lshlrev_b32_e32 v7, 2,  v3            ; i0_w * 4
@@ -2769,7 +2839,7 @@ inline void append_bitcos_kernels(std::string & s) {
   v_add_co_u32      v5, vcc_lo, s6, v5
   v_add_co_ci_u32_e32 v6, vcc_lo, s7, v6, vcc_lo
   s_waitcnt lgkmcnt(0)
-  global_store_b32  v[5:6], v8, off
+  global_store_b32  v[5:6], v8, off slc
 .Ltr_done:
   s_endpgm
 .end_kernel
