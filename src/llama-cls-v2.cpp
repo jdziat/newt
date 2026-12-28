@@ -578,14 +578,19 @@ bool llama_cls_context_manager::prefill_files(
     rec.info.live_pools       = rec.next_pool;
     rec.info.tombstoned_pools = 0;
 
-    // Persist single-read hot_state.bin snapshot
-    llama_hkv_l4_hot_state hs;
-    hs.segment_id = seg_id;
-    hs.n_tokens   = rec.info.total_tokens_est;
-    hs.n_pools    = rec.info.total_pools;
-    hs.page_dtype = store_->get_config().page_dtype;
-    std::string save_err;
-    store_->save_hot_state(hs, save_err);
+    // Persist single-read hot_state.bin snapshot when L4 persistence is configured
+    if (!store_->get_config().l4_dir.empty()) {
+        llama_hkv_l4_hot_state hs;
+        hs.segment_id = seg_id;
+        hs.n_tokens   = rec.info.total_tokens_est;
+        hs.n_pools    = rec.info.total_pools;
+        hs.page_dtype = store_->get_config().page_dtype;
+        std::string save_err;
+        if (!store_->save_hot_state(hs, save_err)) {
+            std::fprintf(stderr, "cls-v2: save_hot_state failed for segment %llu: %s\n",
+                    (unsigned long long) seg_id, save_err.c_str());
+        }
+    }
 
     rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
     out_info = rec.info;
@@ -626,18 +631,18 @@ bool llama_cls_context_manager::update_diff(
     for (const auto & d : deleted_paths) touched.insert(d);
     for (const auto & u : updated_files) touched.insert(u.path);
 
-    // Tombstone old pools belonging to modified or deleted files -> 0% ghosting!
-    std::vector<uint32_t> new_tombs;
+    // Carry forward inherited tombstones and mark old pools for modified or deleted files
+    std::vector<uint32_t> child_tombs = parent.info.tombstone_list;
     for (auto & sp : child.info.files) {
         if (!sp.tombstoned && touched.count(sp.path) > 0) {
             sp.tombstoned = true;
             for (uint32_t i = 0; i < sp.pool_count; ++i) {
-                new_tombs.push_back(sp.pool_start + i);
+                child_tombs.push_back(sp.pool_start + i);
             }
         }
     }
-    if (!new_tombs.empty()) {
-        store_->tombstone_pools(child_seg, new_tombs);
+    if (!child_tombs.empty()) {
+        store_->tombstone_pools(child_seg, child_tombs);
     }
 
     // Append fresh pools only for updated/added files (O(delta) work!)
@@ -663,16 +668,21 @@ bool llama_cls_context_manager::update_diff(
     }
     child.info.total_tokens_est = live_tok;
 
-    // Persist child single-read hot_state.bin snapshot
-    llama_hkv_l4_hot_state hs;
-    hs.segment_id        = child_seg;
-    hs.parent_segment_id = parent.info.segment_id;
-    hs.n_tokens          = child.info.total_tokens_est;
-    hs.n_pools           = child.info.total_pools;
-    hs.page_dtype        = store_->get_config().page_dtype;
-    hs.tombstoned_pools  = child.info.tombstone_list;
-    std::string save_err;
-    store_->save_hot_state(hs, save_err);
+    // Persist child single-read hot_state.bin snapshot when L4 persistence is configured
+    if (!store_->get_config().l4_dir.empty()) {
+        llama_hkv_l4_hot_state hs;
+        hs.segment_id        = child_seg;
+        hs.parent_segment_id = parent.info.segment_id;
+        hs.n_tokens          = child.info.total_tokens_est;
+        hs.n_pools           = child.info.total_pools;
+        hs.page_dtype        = store_->get_config().page_dtype;
+        hs.tombstoned_pools  = child.info.tombstone_list;
+        std::string save_err;
+        if (!store_->save_hot_state(hs, save_err)) {
+            std::fprintf(stderr, "cls-v2: save_hot_state failed for segment %llu: %s\n",
+                    (unsigned long long) child_seg, save_err.c_str());
+        }
+    }
 
     child.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
     out_info = child.info;

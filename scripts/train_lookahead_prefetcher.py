@@ -18,9 +18,10 @@ For Qwen4-35B-A3B (10 QSA layers, d_in=2048, rank=256, d_q=2048, lead=3):
 import argparse
 import json
 import struct
+import sys
 import time
 from pathlib import Path
-import numpy as np
+import numpy as np  # pylint: disable=import-error
 
 SLKP_MAGIC = 0x504B4C53  # "SLKP"
 SLKP_VERSION = 1
@@ -119,14 +120,23 @@ def main():
         )
         if not pairs:
             raise ValueError("No q_l{dst} arrays found in taps NPZ")
-        d_in = data[f"h_l{max(0, pairs[0][0] - args.lead)}"].shape[1]
-        d_q = data[pairs[0][1]].shape[1]
-        rank = min(args.rank, d_in, d_q)
+        valid_pairs = []
         for dst_l, qk in pairs:
             src_l = max(0, dst_l - args.lead)
             hk = f"h_l{src_l}"
             if hk not in data:
+                print(
+                    f"warning: skipping dst layer {dst_l}: missing {hk} in {args.taps_npz}",
+                    file=sys.stderr,
+                )
                 continue
+            valid_pairs.append((src_l, dst_l, hk, qk))
+        if not valid_pairs:
+            raise ValueError("No matching (h_l{src}, q_l{dst}) pairs found in taps NPZ")
+        d_in = data[valid_pairs[0][2]].shape[1]
+        d_q = data[valid_pairs[0][3]].shape[1]
+        rank = min(args.rank, d_in, d_q)
+        for src_l, dst_l, hk, qk in valid_pairs:
             H = data[hk]
             Q = data[qk]
             split = max(1, int(len(H) * 0.9))
