@@ -152,12 +152,13 @@ private:
     int64_t     used_bytes_locked() const;
     void        load_manifest_locked();
     void        save_manifest_locked() const;
-    bool        evict_lru_locked(int64_t bytes_needed);
+    bool        evict_lru_locked(int64_t bytes_needed, const std::string & protect_prefix = "");
     std::string stage_single_locked(
             std::unique_lock<std::mutex> & lk,
             const std::string & source_path,
             const std::string & kind,
             const std::string & rel_subdir,
+            const std::string & protect_prefix,
             int64_t             src_size,
             int64_t             src_mtime,
             bool                update_stats);

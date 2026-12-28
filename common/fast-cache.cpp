@@ -264,7 +264,6 @@ void classify_linux_block_device(
         out_transport = "usb4";
         out_external  = true;
     } else if (has_usb) {
-        // Distinguish USB4/SuperSpeed+ vs standard USB if speed file exists
         out_transport = is_nvme ? "usb4" : "usb";
         out_external  = true;
     } else if (is_nvme) {
@@ -406,6 +405,52 @@ bool copy_file_atomic(const std::string & src, const std::string & dst, int64_t 
     }
     return true;
 #endif
+}
+
+bool is_path_under_dir(const fs::path & candidate, const fs::path & root) {
+    if (candidate.empty() || root.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const fs::path canon_root = fs::weakly_canonical(root, ec);
+    if (ec || canon_root.empty()) {
+        return false;
+    }
+    const fs::path canon_cand = fs::weakly_canonical(candidate, ec);
+    if (ec || canon_cand.empty() || canon_cand == canon_root) {
+        return false;
+    }
+    auto rit = canon_root.begin();
+    auto cit = canon_cand.begin();
+    for (; rit != canon_root.end(); ++rit, ++cit) {
+        if (cit == canon_cand.end() || *rit != *cit) {
+            return false;
+        }
+    }
+    return cit != canon_cand.end();
+}
+
+// Safely remove a cached file only if it resolves strictly inside active_dir/models.
+// Sets removed=true if a file was deleted; returns true if the file is gone (or outside cache dir).
+bool remove_cached_file_safe(const std::string & local_path, const std::string & active_dir, bool & removed, std::error_code & out_ec) {
+    removed = false;
+    out_ec.clear();
+    const fs::path models_root = fs::path(active_dir) / "models";
+    if (!is_path_under_dir(local_path, models_root)) {
+        LOG_WRN("fast-cache: refusing to remove path outside cache models dir: %s\n", local_path.c_str());
+        return false;
+    }
+    std::error_code sym_ec;
+    if (fs::is_symlink(local_path, sym_ec)) {
+        LOG_WRN("fast-cache: refusing to remove symlink in cache models dir: %s\n", local_path.c_str());
+        return false;
+    }
+    removed = fs::remove(local_path, out_ec);
+    if (removed) {
+        return true;
+    }
+    std::error_code ex_ec;
+    return !fs::exists(local_path, ex_ec);
 }
 
 } // namespace
@@ -895,6 +940,7 @@ void llama_fast_cache::load_manifest_locked() {
             return;
         }
         std::error_code ec;
+        const fs::path models_root = fs::path(active_dir_) / "models";
         for (const auto & item : j["entries"]) {
             if (!item.is_object()) continue;
             llama_fast_cache_entry e;
@@ -905,7 +951,10 @@ void llama_fast_cache::load_manifest_locked() {
             e.source_mtime   = item.value("source_mtime", (int64_t) 0);
             e.last_access_ts = item.value("last_access_ts", (int64_t) 0);
             e.kind           = item.value("kind", std::string("model"));
-            if (!e.key.empty() && !e.local_path.empty() && fs::is_regular_file(e.local_path, ec)) {
+            if (!e.key.empty() && !e.local_path.empty() &&
+                is_path_under_dir(e.local_path, models_root) &&
+                !fs::is_symlink(e.local_path, ec) &&
+                fs::is_regular_file(e.local_path, ec)) {
                 entries_.push_back(std::move(e));
             }
         }
@@ -954,7 +1003,7 @@ void llama_fast_cache::save_manifest_locked() const {
     }
 }
 
-bool llama_fast_cache::evict_lru_locked(int64_t bytes_needed) {
+bool llama_fast_cache::evict_lru_locked(int64_t bytes_needed, const std::string & protect_prefix) {
     if (effective_max_bytes_ > 0 && bytes_needed > effective_max_bytes_) {
         return false;
     }
@@ -987,11 +1036,12 @@ bool llama_fast_cache::evict_lru_locked(int64_t bytes_needed) {
     size_t idx = 0;
     while (idx < entries_.size() && !has_room()) {
         const auto victim = entries_[idx];
-        ec.clear();
-        const bool removed = fs::remove(victim.local_path, ec);
-        std::error_code ex_ec;
-        const bool gone = removed || !fs::exists(victim.local_path, ex_ec);
-        if (gone) {
+        if (!protect_prefix.empty() && victim.local_path.rfind(protect_prefix, 0) == 0) {
+            ++idx;
+            continue;
+        }
+        bool removed = false;
+        if (remove_cached_file_safe(victim.local_path, active_dir_, removed, ec)) {
             entries_.erase(entries_.begin() + (ptrdiff_t) idx);
             if (removed) {
                 ++evictions_;
@@ -1014,6 +1064,7 @@ std::string llama_fast_cache::stage_single_locked(
         const std::string & source_path,
         const std::string & kind,
         const std::string & rel_subdir,
+        const std::string & protect_prefix,
         int64_t             src_size,
         int64_t             src_mtime,
         bool                update_stats) {
@@ -1038,13 +1089,14 @@ std::string llama_fast_cache::stage_single_locked(
             }
             // Stale entry: remove old file and erase record
             std::error_code ec;
-            fs::remove(e.local_path, ec);
+            bool removed = false;
+            remove_cached_file_safe(e.local_path, active_dir_, removed, ec);
             entries_.erase(entries_.begin() + (&e - entries_.data()));
             break;
         }
     }
 
-    if (!evict_lru_locked(src_size)) {
+    if (!evict_lru_locked(src_size, protect_prefix)) {
         LOG_WRN("fast-cache: insufficient space for %s (%.2f GiB); using source directly\n",
                 source_path.c_str(), (double) src_size / (1024.0 * 1024.0 * 1024.0));
         return source_path;
@@ -1068,15 +1120,30 @@ std::string llama_fast_cache::stage_single_locked(
         return source_path;
     }
 
-    llama_fast_cache_entry e;
-    e.key            = key;
-    e.source_path    = source_path;
-    e.local_path     = dst_str;
-    e.size_bytes     = src_size;
-    e.source_mtime   = src_mtime;
-    e.last_access_ts = now_unix_sec();
-    e.kind           = kind;
-    entries_.push_back(std::move(e));
+    const int64_t ts = now_unix_sec();
+    bool updated_existing = false;
+    for (auto & existing : entries_) {
+        if (existing.key == key && existing.source_path == source_path) {
+            existing.local_path     = dst_str;
+            existing.size_bytes     = src_size;
+            existing.source_mtime   = src_mtime;
+            existing.last_access_ts = ts;
+            existing.kind           = kind;
+            updated_existing        = true;
+            break;
+        }
+    }
+    if (!updated_existing) {
+        llama_fast_cache_entry e;
+        e.key            = key;
+        e.source_path    = source_path;
+        e.local_path     = dst_str;
+        e.size_bytes     = src_size;
+        e.source_mtime   = src_mtime;
+        e.last_access_ts = ts;
+        e.kind           = kind;
+        entries_.push_back(std::move(e));
+    }
     if (update_stats) {
         ++misses_;
     }
@@ -1138,10 +1205,35 @@ std::string llama_fast_cache::stage_file(
     }
 
     const std::string split_subdir = parts.size() > 1 ? ("split_" + hex_hash_64(parts.front())) : std::string();
+    const std::string protect_prefix = split_subdir.empty()
+            ? std::string()
+            : ((fs::path(active_dir_) / "models" / split_subdir).string() + "/");
+    if (parts.size() > 1) {
+        int64_t missing_bytes = 0;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const std::string k = hex_hash_64(parts[i]);
+            bool hit = false;
+            for (const auto & e : entries_) {
+                if (e.key == k && e.source_path == parts[i] &&
+                    e.size_bytes == metas[i].first && e.source_mtime == metas[i].second) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) {
+                missing_bytes += metas[i].first;
+            }
+        }
+        if (missing_bytes > 0 && !evict_lru_locked(missing_bytes, protect_prefix)) {
+            LOG_WRN("fast-cache: insufficient space for split GGUF %s (%.2f GiB needed); using source directly\n",
+                    source_path.c_str(), (double) missing_bytes / (1024.0 * 1024.0 * 1024.0));
+            return source_path;
+        }
+    }
     std::string primary_dst = source_path;
     for (size_t i = 0; i < parts.size(); ++i) {
         const std::string staged = stage_single_locked(
-                lk, parts[i], kind, split_subdir, metas[i].first, metas[i].second, i == 0);
+                lk, parts[i], kind, split_subdir, protect_prefix, metas[i].first, metas[i].second, i == 0);
         if (staged == parts[i]) {
             // One split part failed -> fall back cleanly to original source_path
             return source_path;
@@ -1158,9 +1250,15 @@ bool llama_fast_cache::evict_key(const std::string & key, std::string & err) {
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         if (it->key == key) {
             std::error_code ec;
-            fs::remove(it->local_path, ec);
+            bool removed = false;
+            if (!remove_cached_file_safe(it->local_path, active_dir_, removed, ec)) {
+                err = "failed to remove cache entry " + key + ": " + ec.message();
+                return false;
+            }
             entries_.erase(it);
-            ++evictions_;
+            if (removed) {
+                ++evictions_;
+            }
             save_manifest_locked();
             return true;
         }
@@ -1170,23 +1268,30 @@ bool llama_fast_cache::evict_key(const std::string & key, std::string & err) {
 }
 
 int64_t llama_fast_cache::evict_all(std::string & err) {
-    (void) err;
     std::lock_guard<std::mutex> lk(mtx_);
     int64_t freed = 0;
     std::error_code ec;
+    std::vector<llama_fast_cache_entry> remaining;
     for (const auto & e : entries_) {
-        if (fs::remove(e.local_path, ec)) {
-            freed += e.size_bytes;
-            ++evictions_;
+        bool removed = false;
+        if (remove_cached_file_safe(e.local_path, active_dir_, removed, ec)) {
+            if (removed) {
+                freed += e.size_bytes;
+                ++evictions_;
+            }
+        } else {
+            if (err.empty()) {
+                err = "failed to remove " + e.local_path + ": " + ec.message();
+            }
+            remaining.push_back(e);
         }
     }
-    entries_.clear();
+    entries_ = std::move(remaining);
     save_manifest_locked();
     return freed;
 }
 
 int64_t llama_fast_cache::evict_to_bytes(int64_t target_bytes, std::string & err) {
-    (void) err;
     std::lock_guard<std::mutex> lk(mtx_);
     target_bytes = std::max<int64_t>(0, target_bytes);
     std::sort(entries_.begin(), entries_.end(), [](const auto & a, const auto & b) {
@@ -1194,12 +1299,21 @@ int64_t llama_fast_cache::evict_to_bytes(int64_t target_bytes, std::string & err
     });
     int64_t freed = 0;
     std::error_code ec;
-    while (!entries_.empty() && used_bytes_locked() > target_bytes) {
-        const auto victim = entries_.front();
-        entries_.erase(entries_.begin());
-        if (fs::remove(victim.local_path, ec)) {
-            freed += victim.size_bytes;
-            ++evictions_;
+    size_t idx = 0;
+    while (idx < entries_.size() && used_bytes_locked() > target_bytes) {
+        const auto victim = entries_[idx];
+        bool removed = false;
+        if (remove_cached_file_safe(victim.local_path, active_dir_, removed, ec)) {
+            entries_.erase(entries_.begin() + (ptrdiff_t) idx);
+            if (removed) {
+                freed += victim.size_bytes;
+                ++evictions_;
+            }
+        } else {
+            if (err.empty()) {
+                err = "failed to remove " + victim.local_path + ": " + ec.message();
+            }
+            ++idx;
         }
     }
     save_manifest_locked();
