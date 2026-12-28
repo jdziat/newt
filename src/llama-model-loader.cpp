@@ -1568,7 +1568,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    if ((flags & TENSOR_READ_LAZY) && (!tp_active() || tp->ep || tp->rank == 0)) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }
@@ -2156,6 +2156,20 @@ bool llama_model_loader::load_all_data(
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+    std::future<void> tp_tx_fut;
+    auto wait_tp_tx = [&]() {
+        if (tp_tx_fut.valid()) {
+            tp_tx_fut.get();
+        }
+    };
+    struct tp_tx_guard {
+        std::future<void> & fut;
+        ~tp_tx_guard() {
+            if (fut.valid()) {
+                try { fut.get(); } catch (...) {}
+            }
+        }
+    } tp_tx_cleanup{ tp_tx_fut };
     std::vector<uint8_t> tp_scratch; // reused across sharded tensors (non-host buffers only)
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
@@ -2305,9 +2319,136 @@ bool llama_model_loader::load_all_data(
         }
 
         if (const tp_entry * te = tp_entry_of(cur); te && (te->shard.kind != tp_split::NONE || te->shard.absent)) {
-            // sharded (or absent) under TP: read only this rank's slice through the read path, never mmap direct-map
-            load_tp_shard(cur, *weight, te->shard, tp_scratch);
-            tp_stream_one(cur, *weight);
+            bool did_fast_scatter = false;
+            if (!te->shard.absent && tp_active() && tp->comm && tp->stream_to_workers && tp->rank == 0 && tp->n_ranks >= 2 &&
+                    (te->shard.dim == 0 || te->shard.dim == 1) && te->shard.segs.empty()) {
+                const tp_tensor_shape full   = tp_shape_of(weight->tensor);
+                const auto            shares = tp->effective_shares();
+                const int             nr     = tp->n_ranks;
+                std::vector<tp_shard> shs((size_t) nr);
+                shs[0] = te->shard;
+                bool uniform = true;
+                for (int r = 1; r < nr; ++r) {
+                    shs[(size_t) r] = te->plan_for_rank
+                        ? te->plan_for_rank(r)
+                        : tp_plan_shard(te->plan_name, full, r, shares, full.type, tp->n_head > 0 ? tp->n_head : 64, 0, tp->n_group, tp->q4x_ptr());
+                    if (shs[(size_t) r].absent || shs[(size_t) r].kind == tp_split::NONE ||
+                        shs[(size_t) r].kind == tp_split::EXCLUDED || shs[(size_t) r].dim != te->shard.dim ||
+                        !shs[(size_t) r].segs.empty()) {
+                        uniform = false;
+                        break;
+                    }
+                }
+                const size_t  rs    = ggml_row_size(full.type, full.ne[0]);
+                const size_t  inner = rs * (size_t) full.ne[1];
+                const int64_t outer = full.ne[2] * full.ne[3];
+                const bool ok_dim0  = (te->shard.dim == 0) && rs <= (32u << 20);
+                const bool ok_dim1  = (te->shard.dim == 1) && outer > 1 && inner <= (64u << 20);
+
+                if (uniform && (ok_dim0 || ok_dim1)) {
+                    const bool host = cur->buffer == nullptr || ggml_backend_buffer_is_host(cur->buffer);
+                    uint8_t * dst0 = nullptr;
+                    if (host) {
+                        GGML_ASSERT(cur->data != nullptr);
+                        dst0 = (uint8_t *) cur->data;
+                    } else {
+                        tp_scratch.resize(n_size);
+                        dst0 = tp_scratch.data();
+                    }
+
+                    std::vector<std::pair<int, std::vector<uint8_t>>> worker_bufs;
+                    worker_bufs.reserve((size_t) (nr - 1));
+                    std::vector<uint8_t *> rank_ptrs((size_t) nr, nullptr);
+                    rank_ptrs[0] = dst0;
+                    for (int r = 1; r < nr; ++r) {
+                        const size_t nb = tp_shard_nbytes(shs[(size_t) r], full);
+                        worker_bufs.emplace_back(r, std::vector<uint8_t>(nb));
+                        rank_ptrs[(size_t) r] = worker_bufs.back().second.data();
+                    }
+
+                    const auto & file = files.at(weight->idx);
+                    file->seek(weight->offs, SEEK_SET);
+
+                    if (ok_dim0) {
+                        const int64_t rows = full.ne[1] * outer;
+                        const int64_t W    = std::max<int64_t>(1, (int64_t) ((16u << 20) / rs));
+                        std::vector<size_t> boff((size_t) nr), blen((size_t) nr);
+                        for (int r = 0; r < nr; ++r) {
+                            boff[(size_t) r] = ggml_row_size(full.type, shs[(size_t) r].begin);
+                            blen[(size_t) r] = ggml_row_size(full.type, shs[(size_t) r].count);
+                        }
+                        std::vector<uint8_t> win((size_t) std::min<int64_t>(W, rows) * rs);
+                        for (int64_t r0 = 0; r0 < rows; r0 += W) {
+                            const int64_t w = std::min<int64_t>(W, rows - r0);
+                            file->read_raw(win.data(), (size_t) w * rs);
+                            for (int64_t i = 0; i < w; ++i) {
+                                const uint8_t * src_row = win.data() + (size_t) i * rs;
+                                const size_t    row_idx = (size_t) (r0 + i);
+                                for (int r = 0; r < nr; ++r) {
+                                    memcpy(rank_ptrs[(size_t) r] + row_idx * blen[(size_t) r], src_row + boff[(size_t) r], blen[(size_t) r]);
+                                }
+                            }
+                        }
+                    } else {
+                        const int64_t K = std::max<int64_t>(1, (int64_t) ((32u << 20) / inner));
+                        std::vector<size_t> boff((size_t) nr), blen((size_t) nr);
+                        for (int r = 0; r < nr; ++r) {
+                            boff[(size_t) r] = (size_t) shs[(size_t) r].begin * rs;
+                            blen[(size_t) r] = (size_t) shs[(size_t) r].count * rs;
+                        }
+                        std::vector<uint8_t> win((size_t) std::min<int64_t>(K, outer) * inner);
+                        for (int64_t o0 = 0; o0 < outer; o0 += K) {
+                            const int64_t k = std::min<int64_t>(K, outer - o0);
+                            file->read_raw(win.data(), (size_t) k * inner);
+                            for (int64_t i = 0; i < k; ++i) {
+                                const uint8_t * src_slab = win.data() + (size_t) i * inner;
+                                const size_t    out_idx  = (size_t) (o0 + i);
+                                for (int r = 0; r < nr; ++r) {
+                                    memcpy(rank_ptrs[(size_t) r] + out_idx * blen[(size_t) r], src_slab + boff[(size_t) r], blen[(size_t) r]);
+                                }
+                            }
+                        }
+                    }
+
+                    if (!host) {
+                        ggml_backend_tensor_set(cur, dst0, 0, n_size);
+                    }
+                    if (check_tensors && !ggml_validate_row_data(cur->type, dst0, n_size)) {
+                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                    }
+
+                    wait_tp_tx();
+                    tp_comm * comm_ptr = tp->comm;
+                    std::string tname = te->plan_name;
+                    tp_tx_fut = std::async(std::launch::async, [comm_ptr, tname = std::move(tname), wbufs = std::move(worker_bufs)]() mutable {
+                        constexpr size_t CHUNK = 4u << 20;
+                        for (auto & kv : wbufs) {
+                            const int r = kv.first;
+                            const auto & b = kv.second;
+                            const bool ok = comm_ptr->stream_tensor(r, tname, b.size(), [&](const tp_comm::tp_emit_fn & emit) {
+                                for (size_t off = 0; off < b.size(); off += CHUNK) {
+                                    const size_t c = std::min(CHUNK, b.size() - off);
+                                    if (!emit(b.data() + off, c)) {
+                                        return false;
+                                    }
+                                }
+                                return true;
+                            });
+                            if (!ok) {
+                                throw std::runtime_error(format("tp: streaming tensor '%s' to rank %d failed: %s",
+                                                                tname.c_str(), r, comm_ptr->last_error().c_str()));
+                            }
+                        }
+                    });
+                    did_fast_scatter = true;
+                }
+            }
+            if (!did_fast_scatter) {
+                wait_tp_tx();
+                // sharded (or absent) under TP: read only this rank's slice through the read path, never mmap direct-map
+                load_tp_shard(cur, *weight, te->shard, tp_scratch);
+                tp_stream_one(cur, *weight);
+            }
             size_done += ggml_nbytes(weight->tensor); // progress counts the full tensor (size_data is the full model)
             continue;
         }
@@ -2446,9 +2587,12 @@ bool llama_model_loader::load_all_data(
             }
         }
 
+        wait_tp_tx();
         tp_stream_one(cur, *weight); // replicated tensor: workers get the full bytes (no-op without a streaming comm)
         size_done += n_size;
     }
+
+    wait_tp_tx();
 
     // free temporary resources used for async uploads
     for (auto * event : events) {

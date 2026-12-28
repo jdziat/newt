@@ -1630,6 +1630,33 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     return res;
 }
 
+void llama_kv_cache_dsv4::set_spec_tree(const int32_t * parents, int32_t n_nodes) {
+    kv_raw->set_spec_tree(parents, n_nodes);
+}
+
+bool llama_kv_cache_dsv4::commit_spec_tree(
+        llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_path, llama_pos pos_start) {
+    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
+        return false;
+    }
+    const llama_pos pos_max_before = kv_raw->seq_pos_max(seq_id);
+    const bool ok = kv_raw->commit_spec_tree(seq_id, path_nodes, n_path, pos_start);
+    if (!ok) {
+        return false;
+    }
+    const llama_pos p0 = pos_start + n_path;
+    if (p0 > 0 && pos_max_before >= p0) {
+        const llama_pos rollback = pos_max_before - (p0 - 1);
+        if (rollback >= 1 && rollback <= (llama_pos) rs_max[seq_id] && rs_idx[seq_id] == 0) {
+            rs_idx[seq_id] = (uint32_t) rollback;
+        }
+        kv_csa->seq_rm(seq_id, p0 / csa_state->get_ratio(), -1);
+        kv_hca->seq_rm(seq_id, p0 / hca_state->get_ratio(), -1);
+        kv_lid->seq_rm(seq_id, p0 / lid_state->get_ratio(), -1);
+    }
+    return true;
+}
+
 void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "DSV4 only supports full sequence copies");
 

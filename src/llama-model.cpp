@@ -1915,9 +1915,9 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
 }
 
 void llama_model::tp_setup(const tp_model_config & cfg, tp_shard_context & tpc, const llama_model_loader * ml) {
-    if (arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP &&
+    if (arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_DEEPSEEK41 && arch != LLM_ARCH_QWEN4EXP &&
         arch != LLM_ARCH_NEMOCHONK && arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP) {
-        throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, qwen4exp, nemochonk, and inkling2 only (got ") + llm_arch_name(arch) + ")");
+        throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, deepseek41, qwen4exp, nemochonk, and inkling2 only (got ") + llm_arch_name(arch) + ")");
     }
     if (cfg.n_ranks < 1 || cfg.rank < 0 || cfg.rank >= cfg.n_ranks) {
         throw std::runtime_error("tp: bad rank " + std::to_string(cfg.rank) + " of " + std::to_string(cfg.n_ranks));
@@ -1935,9 +1935,9 @@ void llama_model::tp_setup(const tp_model_config & cfg, tp_shard_context & tpc, 
     tpc.shares  = shares;
     tpc.n_head  = (int) hparams.n_head();
     // the graph's local head count comes from the same function the loader's shard plan uses
-    if (arch == LLM_ARCH_DEEPSEEK4) {
+    if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
         // grouped attention: heads are cut in whole o-groups, so the head, group and FF slices all come from the plan's own functions
-        tpc.n_group        = (int) hparams.dsv4_o_groups;
+        tpc.n_group        = (int) (arch == LLM_ARCH_DEEPSEEK41 ? hparams.dsv4_o_group_count : hparams.dsv4_o_groups);
         tpc.n_main_layers  = (int) hparams.n_layer(); // the mtp / DSpark stages (blk.n_layer+) are not part of the TP trunk (v1)
         if (cfg.n_ranks > 1) {
             hparams.tp_n_head_local    = (uint32_t) tp_head_counts(tpc.n_head, cfg.n_ranks, shares, tpc.n_group)[cfg.rank];
@@ -3472,11 +3472,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // Tensor parallelism: shards are read through the read path, so the file is never mapped
     if (ml.tp_active()) {
-        if (!ml.tp->ep && arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_QWEN4EXP &&
+        if (!ml.tp->ep && arch != LLM_ARCH_GLM_DSA && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_DEEPSEEK41 && arch != LLM_ARCH_QWEN4EXP &&
             arch != LLM_ARCH_NEMOCHONK && arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP) {
-            throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, qwen4exp, nemochonk, and inkling2 only (got ") + llm_arch_name(arch) + ")");
+            throw std::runtime_error(std::string("tensor parallelism supports glm-dsa, deepseek4, deepseek41, qwen4exp, nemochonk, and inkling2 only (got ") + llm_arch_name(arch) + ")");
         }
         ml.use_mmap = false;
+        if (!ml.tp->ep && arch == LLM_ARCH_DEEPSEEK41 && ml.tp->rank == 0) {
+            ml.lazy.mode = LLAMA_LAZY_MODE_ON;
+        }
         if (ml.tp->n_head <= 0) {
             ml.tp->n_head = (int) hparams.n_head();
         }

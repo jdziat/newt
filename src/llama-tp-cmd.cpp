@@ -279,7 +279,7 @@ tp_ctx_wire tp_ctx_wire_from(const llama_context_params & p) {
 // deepseek4 memory geometry must be identical on every rank (the graph shape contract: window, R and the entry capacity decide every ring / entry shape).
 // Rank 0's context parameters are authoritative: the worker checks what its memory really got against the wire.
 std::string tp_check_dsv4_geometry(const tp_ctx_wire & w, llama_context * ctx) {
-    if (!ctx || ctx->get_model().arch != LLM_ARCH_DEEPSEEK4) {
+    if (!ctx || (ctx->get_model().arch != LLM_ARCH_DEEPSEEK4 && ctx->get_model().arch != LLM_ARCH_DEEPSEEK41)) {
         return "";
     }
     auto * mem = dynamic_cast<llama_memory_dsv4 *>(llama_get_memory(ctx));
@@ -1560,19 +1560,25 @@ bool tp_worker_bringup(tp_comm & comm, const tp_worker_config & cfg, tp_worker_s
             return fail("the metadata stream did not end where expected");
         }
     }
-    LLAMA_LOG_INFO("tp worker (rank %d): received the GGUF header (%zu bytes); loading shards from rank 0\n", comm.rank(), blob.size());
+    const char * tp_local_model     = std::getenv("LLAMA_TP_LOCAL_MODEL");
+    const bool   tp_use_local_model = tp_local_model && tp_local_model[0] != '\0' && tp_local_model[0] != '0';
+    LLAMA_LOG_INFO("tp worker (rank %d): received the GGUF header (%zu bytes); %s\n",
+            comm.rank(), blob.size(),
+            tp_use_local_model ? "loading local shards from LLAMA_TP_LOCAL_MODEL" : "loading shards from rank 0");
 
     tp_model_config mc;
     mc.comm      = &comm;
     mc.rank      = comm.rank();
     mc.n_ranks   = comm.n_ranks();
     mc.shares.assign(bh.shares, bh.shares + bh.n_shares); // rank 0's shares are authoritative
-    mc.meta_blob = blob.data();
-    mc.meta_size = blob.size();
+    if (!tp_use_local_model) {
+        mc.meta_blob = blob.data();
+        mc.meta_size = blob.size();
+    }
     llama_model_params mp = cfg.mparams;
     mp.tp        = &mc;
     mp.load_mode = LLAMA_LOAD_MODE_NONE;
-    out.model    = llama_model_load_from_file("<gguf metadata from tp rank 0>", mp);
+    out.model    = llama_model_load_from_file(tp_use_local_model ? tp_local_model : "<gguf metadata from tp rank 0>", mp);
     if (!out.model) {
         return fail("loading the model from rank 0's metadata and shards failed (see the log above)");
     }
