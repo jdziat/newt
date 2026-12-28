@@ -2488,8 +2488,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
-    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
+    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t n_pool_dense_max = 0) :
+        mctx(mctx), kpool(kpool), n_pool_dense_max(n_pool_dense_max) {}
     virtual ~llm_graph_input_kpool() = default;
+
+    static bool want_dense_bypass(const llama_memory_hybrid_idx_context * mctx, uint32_t n_pool_dense_max) {
+        static const bool no_qsa_dense_bypass = (std::getenv("LLAMA_NO_QSA_DENSE_BYPASS") != nullptr);
+        return !no_qsa_dense_bypass && n_pool_dense_max > 0 && mctx->get_n_kpool_ub() <= n_pool_dense_max;
+    }
 
     void set_input(const llama_ubatch * ubatch) override {
         if (mctx == nullptr) {
@@ -2498,6 +2504,11 @@ public:
         }
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         if (only_k_idxs) {
+            // If pooling was skipped because of exact-dense bypass (not spec tree), mark pooled keys
+            // dirty so the first step crossing n_pool_dense_max re-pools all raw keys in one pass.
+            if (mctx->get_attn() == nullptr || mctx->get_attn()->get_spec_tree_n() == 0) {
+                mctx->mark_kpool_skipped();
+            }
             return;
         }
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
@@ -2568,7 +2579,8 @@ public:
             return false;
         }
 
-        const bool want_only_k = (mctx->get_attn() != nullptr && mctx->get_attn()->get_spec_tree_n() > 0);
+        const bool want_only_k = (mctx->get_attn() != nullptr && mctx->get_attn()->get_spec_tree_n() > 0) ||
+                                 want_dense_bypass(mctx, n_pool_dense_max);
         if (only_k_idxs != want_only_k) {
             return false;
         }
@@ -2623,6 +2635,7 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    const uint32_t n_pool_dense_max = 0;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -2634,13 +2647,15 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
-    const uint32_t kpool  = hparams.indexer_kpool;
-    const uint32_t n_pool = mctx_hyb->get_n_kpool();
+    const uint32_t kpool            = hparams.indexer_kpool;
+    const uint32_t n_pool           = mctx_hyb->get_n_kpool();
+    const uint32_t n_pool_dense_max = kpool > 0 ? (hparams.indexer_top_k / kpool) : 0;
 
-    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, n_pool_dense_max);
 
     inp->k_idxs      = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-    inp->only_k_idxs = (mctx_hyb->get_attn() != nullptr && mctx_hyb->get_attn()->get_spec_tree_n() > 0);
+    inp->only_k_idxs = (mctx_hyb->get_attn() != nullptr && mctx_hyb->get_attn()->get_spec_tree_n() > 0) ||
+                       llm_graph_input_kpool::want_dense_bypass(mctx_hyb, n_pool_dense_max);
     if (inp->only_k_idxs) {
         inp->n_kv = mctx_idx->get_n_kv();
         return (llm_graph_input_kpool *) res->add_input(std::move(inp));
@@ -2798,6 +2813,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
