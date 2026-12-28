@@ -157,6 +157,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_PQ4_1> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PQ4_2> {
+    static constexpr int qk = QK_PQ4_2;
+    static constexpr int qr = QR_PQ4_2;
+    static constexpr int qi = QI_PQ4_2;
+    static constexpr int bs = sizeof(block_pq4_2);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q2_K> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR2_K;
@@ -300,6 +308,7 @@ static inline mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) 
         case GGML_TYPE_PQ3_0:
         case GGML_TYPE_PQ4_0:
         case GGML_TYPE_PQ4_1:
+        case GGML_TYPE_PQ4_2:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q2_K:
             return MMQ_Q8_1_DS_LAYOUT_D2S6;

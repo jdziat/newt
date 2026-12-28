@@ -44,6 +44,7 @@
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq-pq4_1.cuh"
+#include "ggml-cuda/mmvq-pq4_2.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-ex.cuh"
@@ -2100,7 +2101,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_repeat_back(ctx, dst);
             break;
         case GGML_OP_GET_ROWS:
-            ggml_cuda_op_get_rows(ctx, dst);
+            if (dst->src[0]->type == GGML_TYPE_PQ4_2) {
+                ggml_cuda_op_get_rows_pq4_2(ctx, dst);
+            } else {
+                ggml_cuda_op_get_rows(ctx, dst);
+            }
             break;
         case GGML_OP_GET_ROWS_BACK:
             ggml_cuda_op_get_rows_back(ctx, dst);
@@ -3374,8 +3379,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_tensor * t_up   = glu->src[1];
                     if (t_gate->op != GGML_OP_MUL_MAT)                   continue;
                     if (t_up->op   != GGML_OP_MUL_MAT)                   continue;
-                    if (!t_gate->src[0] || t_gate->src[0]->type != GGML_TYPE_PQ4_1) continue;
-                    if (!t_up->src[0]   || t_up->src[0]->type   != GGML_TYPE_PQ4_1) continue;
+                    if (!t_gate->src[0] || (t_gate->src[0]->type != GGML_TYPE_PQ4_1 && t_gate->src[0]->type != GGML_TYPE_PQ4_2)) continue;
+                    if (!t_up->src[0]   || t_up->src[0]->type   != t_gate->src[0]->type) continue;
                     if (t_gate->src[1] != t_up->src[1])                  continue;
                     if (!t_gate->src[1] || t_gate->src[1]->ne[1] != 1)   continue;
                     if (t_gate->src[2] || t_up->src[2])                  continue;
@@ -3431,8 +3436,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const bool is_moe = (t_gate->op == GGML_OP_MUL_MAT_ID && t_up->op == GGML_OP_MUL_MAT_ID);
                     const bool is_dense = (t_gate->op == GGML_OP_MUL_MAT && t_up->op == GGML_OP_MUL_MAT);
                     if (!is_moe && !is_dense)                             continue;
-                    if (!t_gate->src[0] || t_gate->src[0]->type != GGML_TYPE_PQ4_1) continue;
-                    if (!t_up->src[0]   || t_up->src[0]->type   != GGML_TYPE_PQ4_1) continue;
+                    if (!t_gate->src[0] || (t_gate->src[0]->type != GGML_TYPE_PQ4_1 && t_gate->src[0]->type != GGML_TYPE_PQ4_2)) continue;
+                    if (!t_up->src[0]   || t_up->src[0]->type   != t_gate->src[0]->type) continue;
                     if (!t_gate->src[1] || t_gate->src[1] != t_up->src[1]) continue;
                     if (t_gate->src[1]->type != GGML_TYPE_F32)            continue;
                     if (t_gate->src[0]->ne[0] != t_up->src[0]->ne[0])     continue;
@@ -3522,7 +3527,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                     ggml_tensor * mm = wsum->src[0];
                     if (mm->op != GGML_OP_MUL_MAT_ID)                         continue;
-                    if (!mm->src[0] || mm->src[0]->type != GGML_TYPE_PQ4_1)   continue;
+                    if (!mm->src[0] || (mm->src[0]->type != GGML_TYPE_PQ4_1 && mm->src[0]->type != GGML_TYPE_PQ4_2)) continue;
                     if (!mm->src[1] || mm->src[1]->type != GGML_TYPE_F32)     continue;
                     if (!mm->src[2])                                          continue;
                     if (mm->ne[2] < 1 || mm->ne[2] > 8)                       continue;
@@ -3582,7 +3587,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 for (int i = 0; i < cgraph->n_nodes; i++) {
                     ggml_tensor * n_q = cgraph->nodes[i];
                     if (n_q->op != GGML_OP_MUL_MAT)                              continue;
-                    if (!n_q->src[0] || n_q->src[0]->type != GGML_TYPE_PQ4_1)    continue;
+                    if (!n_q->src[0] || (n_q->src[0]->type != GGML_TYPE_PQ4_1 && n_q->src[0]->type != GGML_TYPE_PQ4_2)) continue;
                     if (!n_q->src[1] || n_q->src[1]->type != GGML_TYPE_F32)      continue;
                     const int64_t nt_q = n_q->src[1]->ne[1];
                     if (nt_q < 1 || nt_q > 5)                                    continue;
@@ -3607,7 +3612,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         ggml_tensor * nn = cgraph->nodes[j];
                         if (pq41_qkv_consumed[j])                                continue;
                         if (nn->op != GGML_OP_MUL_MAT)                           continue;
-                        if (!nn->src[0] || nn->src[0]->type != GGML_TYPE_PQ4_1)  continue;
+                        if (!nn->src[0] || nn->src[0]->type != n_q->src[0]->type) continue;
                         if (nn->src[1] != n_q->src[1])                           continue;
                         if (nn->src[2])                                          continue;
                         if (nn->src[0]->ne[0] != n_q->src[0]->ne[0])             continue;
@@ -4145,23 +4150,27 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                     }
 
-                    // Fused Qwen4Exp HC down (BF16/F16/Q8_0/PQ4_1) + scale + SiLU (+ optional inject projection)
+                    // Fused Qwen4Exp HC down (BF16/F16/Q8_0/PQ4_1/PQ4_2) + scale + SiLU (+ optional inject projection)
                     if (node->op == GGML_OP_MUL_MAT &&
                         (node->src[0]->type == GGML_TYPE_BF16 || node->src[0]->type == GGML_TYPE_F16 ||
-                         node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_PQ4_1) &&
+                         node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_PQ4_1 ||
+                         node->src[0]->type == GGML_TYPE_PQ4_2) &&
                         node->src[1]->ne[1] <= 8 && i + 2 < cgraph->n_nodes &&
                         cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
                         cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
                         ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU) {
                         const bool is_pq41_dn = (node->src[0]->type == GGML_TYPE_PQ4_1);
+                        const bool is_pq42_dn = (node->src[0]->type == GGML_TYPE_PQ4_2);
                         bool fused_down = false;
                         if (i + 3 < cgraph->n_nodes &&
                             cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT &&
-                            (is_pq41_dn
-                                ? (cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_PQ4_1)
-                                : (cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_BF16 ||
-                                   cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_F16 ||
-                                   cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_Q8_0)) &&
+                            (is_pq42_dn
+                                ? (cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_PQ4_2)
+                                : is_pq41_dn
+                                    ? (cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_PQ4_1)
+                                    : (cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_BF16 ||
+                                       cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_F16 ||
+                                       cgraph->nodes[i + 3]->src[0]->type == GGML_TYPE_Q8_0)) &&
                             cgraph->nodes[i + 3]->src[1] == node->src[1]) {
                             static const ggml_op ops4[4] = {
                                 GGML_OP_MUL_MAT,
@@ -4177,15 +4186,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 ggml_tensor       * mm_ij = cgraph->nodes[i + 3];
                                 if (sc->src[0] == mm_dn && silu->src[0] == sc &&
                                     ggml_get_op_params_f32(sc, 1) == 0.0f &&
-                                    (is_pq41_dn
-                                        ? ggml_cuda_op_q4x_hc_down_silu_inject_pq4_1(
+                                    (is_pq42_dn
+                                        ? ggml_cuda_op_q4x_hc_down_silu_inject_pq4_2(
                                             *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
                                             ggml_get_op_params_f32(sc, 0), silu,
                                             mm_ij->src[0], mm_ij)
-                                        : ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
-                                            *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
-                                            ggml_get_op_params_f32(sc, 0), silu,
-                                            mm_ij->src[0], mm_ij))) {
+                                        : is_pq41_dn
+                                            ? ggml_cuda_op_q4x_hc_down_silu_inject_pq4_1(
+                                                *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
+                                                ggml_get_op_params_f32(sc, 0), silu,
+                                                mm_ij->src[0], mm_ij)
+                                            : ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
+                                                *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
+                                                ggml_get_op_params_f32(sc, 0), silu,
+                                                mm_ij->src[0], mm_ij))) {
                                     i += 3;
                                     fused_down = true;
                                 }
@@ -4206,25 +4220,31 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             ggml_tensor       * silu  = cgraph->nodes[i + 2];
                             if (sc->src[0] == mm_dn && silu->src[0] == sc &&
                                 ggml_get_op_params_f32(sc, 1) == 0.0f &&
-                                (is_pq41_dn
-                                    ? ggml_cuda_op_q4x_hc_down_silu_inject_pq4_1(
+                                (is_pq42_dn
+                                    ? ggml_cuda_op_q4x_hc_down_silu_inject_pq4_2(
                                         *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
                                         ggml_get_op_params_f32(sc, 0), silu,
                                         nullptr, nullptr)
-                                    : ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
-                                        *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
-                                        ggml_get_op_params_f32(sc, 0), silu,
-                                        nullptr, nullptr))) {
+                                    : is_pq41_dn
+                                        ? ggml_cuda_op_q4x_hc_down_silu_inject_pq4_1(
+                                            *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
+                                            ggml_get_op_params_f32(sc, 0), silu,
+                                            nullptr, nullptr)
+                                        : ggml_cuda_op_q4x_hc_down_silu_inject_bf16(
+                                            *cuda_ctx, mm_dn->src[0], mm_dn->src[1],
+                                            ggml_get_op_params_f32(sc, 0), silu,
+                                            nullptr, nullptr))) {
                                 i += 2;
                                 continue;
                             }
                         }
                     }
 
-                    // Fused Qwen4Exp HC up (BF16/F16/Q8_0/PQ4_1) + SIGMOID + MUL(xn, gate) + RESHAPE + DSV4_MOE_WSUM
+                    // Fused Qwen4Exp HC up (BF16/F16/Q8_0/PQ4_1/PQ4_2) + SIGMOID + MUL(xn, gate) + RESHAPE + DSV4_MOE_WSUM
                     if (node->op == GGML_OP_MUL_MAT &&
                         (node->src[0]->type == GGML_TYPE_BF16 || node->src[0]->type == GGML_TYPE_F16 ||
-                         node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_PQ4_1) &&
+                         node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_PQ4_1 ||
+                         node->src[0]->type == GGML_TYPE_PQ4_2) &&
                         node->src[1]->ne[1] <= 8 && i + 4 < cgraph->n_nodes &&
                         cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
                         ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
@@ -4252,11 +4272,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 wsum->src[0] == rsh;
                             if (edges_ok) {
                                 const ggml_tensor * xn = (mul->src[0] == sig) ? mul->src[1] : mul->src[0];
-                                const bool ok_up = (mm_up->src[0]->type == GGML_TYPE_PQ4_1)
-                                    ? ggml_cuda_op_q4x_hc_up_gate_mean_pq4_1(
+                                const bool ok_up = (mm_up->src[0]->type == GGML_TYPE_PQ4_2)
+                                    ? ggml_cuda_op_q4x_hc_up_gate_mean_pq4_2(
                                         *cuda_ctx, mm_up->src[0], mm_up->src[1], xn, wsum->src[1], wsum)
-                                    : ggml_cuda_op_q4x_hc_up_gate_mean_bf16(
-                                        *cuda_ctx, mm_up->src[0], mm_up->src[1], xn, wsum->src[1], wsum);
+                                    : (mm_up->src[0]->type == GGML_TYPE_PQ4_1)
+                                        ? ggml_cuda_op_q4x_hc_up_gate_mean_pq4_1(
+                                            *cuda_ctx, mm_up->src[0], mm_up->src[1], xn, wsum->src[1], wsum)
+                                        : ggml_cuda_op_q4x_hc_up_gate_mean_bf16(
+                                            *cuda_ctx, mm_up->src[0], mm_up->src[1], xn, wsum->src[1], wsum);
                                 if (ok_up) {
                                     i += 4;
                                     continue;
@@ -8841,7 +8864,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     // but isn't n_gate itself.  Reconstruct from the GLU node.
                     ggml_tensor * glu    = cgraph->nodes[pq41_ffn_geglu_glu[i]];
                     ggml_tensor * n_up   = (glu->src[0] == n_gate) ? glu->src[1] : glu->src[0];
-                    if (ggml_cuda_mul_mat_pq4_1_ffn_geglu(*cuda_ctx, n_gate, n_up, glu)) {
+                    const bool ffn_geglu_ok = (n_gate->src[0]->type == GGML_TYPE_PQ4_2)
+                        ? ggml_cuda_mul_mat_pq4_2_ffn_geglu(*cuda_ctx, n_gate, n_up, glu)
+                        : ggml_cuda_mul_mat_pq4_1_ffn_geglu(*cuda_ctx, n_gate, n_up, glu);
+                    if (ffn_geglu_ok) {
                         if (!is_concurrent_event_active) {
                             try_launch_concurrent_event(node);
                         }
@@ -8871,9 +8897,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (pq41_swiglu_gate[i] >= 0) {
                     ggml_tensor * n_gate = cgraph->nodes[pq41_swiglu_gate[i]];
                     ggml_tensor * n_up   = cgraph->nodes[pq41_swiglu_up[i]];
+                    const bool is_pq42 = (n_gate->src[0]->type == GGML_TYPE_PQ4_2);
                     const bool fused_ok = (n_gate->op == GGML_OP_MUL_MAT_ID)
-                        ? ggml_cuda_mul_mat_id_pq4_1_swiglu(*cuda_ctx, n_gate, n_up, node)
-                        : ggml_cuda_mul_mat_pq4_1_ffn_geglu(*cuda_ctx, n_gate, n_up, node);
+                        ? (is_pq42 ? ggml_cuda_mul_mat_id_pq4_2_swiglu(*cuda_ctx, n_gate, n_up, node)
+                                   : ggml_cuda_mul_mat_id_pq4_1_swiglu(*cuda_ctx, n_gate, n_up, node))
+                        : (is_pq42 ? ggml_cuda_mul_mat_pq4_2_ffn_geglu(*cuda_ctx, n_gate, n_up, node)
+                                   : ggml_cuda_mul_mat_pq4_1_ffn_geglu(*cuda_ctx, n_gate, n_up, node));
                     if (fused_ok) {
                         if (!is_concurrent_event_active) {
                             try_launch_concurrent_event(node);
@@ -8889,7 +8918,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // PQ4_1 MoE down-projection + DSV4_MOE_WSUM fusion.
                 if (pq41_down_wsum_mm[i] >= 0) {
                     ggml_tensor * n_down = cgraph->nodes[pq41_down_wsum_mm[i]];
-                    if (ggml_cuda_mul_mat_id_pq4_1_wsum(*cuda_ctx, n_down, node)) {
+                    const bool wsum_ok = (n_down->src[0]->type == GGML_TYPE_PQ4_2)
+                        ? ggml_cuda_mul_mat_id_pq4_2_wsum(*cuda_ctx, n_down, node)
+                        : ggml_cuda_mul_mat_id_pq4_1_wsum(*cuda_ctx, n_down, node);
+                    if (wsum_ok) {
                         if (!is_concurrent_event_active) {
                             try_launch_concurrent_event(node);
                         }
@@ -8912,7 +8944,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_tensor * n_v = (pq41_qkv_partner_v[i] >= 0)
                         ? cgraph->nodes[pq41_qkv_partner_v[i]]
                         : nullptr;
-                    if (ggml_cuda_mul_mat_pq4_1_qkv(*cuda_ctx, node, n_k, n_v)) {
+                    const bool qkv_ok = (node->src[0]->type == GGML_TYPE_PQ4_2)
+                        ? ggml_cuda_mul_mat_pq4_2_qkv(*cuda_ctx, node, n_k, n_v)
+                        : ggml_cuda_mul_mat_pq4_1_qkv(*cuda_ctx, node, n_k, n_v);
+                    if (qkv_ok) {
                         if (!is_concurrent_event_active) {
                             try_launch_concurrent_event(node);
                         }
@@ -9944,6 +9979,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_PQ3_0:
                     case GGML_TYPE_PQ4_0:
                     case GGML_TYPE_PQ4_1:
+                    case GGML_TYPE_PQ4_2:
                     case GGML_TYPE_PQ5_0:
                         return true;
                     default:
@@ -9977,6 +10013,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_PQ3_0:
                     case GGML_TYPE_PQ4_0:
                     case GGML_TYPE_PQ4_1:
+                    case GGML_TYPE_PQ4_2:
                     case GGML_TYPE_PQ5_0:
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:

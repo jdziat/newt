@@ -698,6 +698,97 @@ void dequantize_row_pq4_1_rotated_bf16_cuda(const void * vx, nv_bfloat16 * y, in
     dequantize_block_pq4_1_rotated<nv_bfloat16><<<blocks, threads, 0, stream>>>(vx, y, nb);
 }
 
+__constant__ uint8_t c_pq4_2_mag_lut_convert[16][8] = {
+    { 1,  1,  2,  3,  4,  5,  6,   8 },
+    { 1,  3,  6,  8, 11, 14, 18,  23 },
+    { 2,  5,  8, 12, 16, 21, 26,  35 },
+    { 2,  7, 11, 16, 21, 27, 35,  47 },
+    { 3,  8, 13, 19, 25, 32, 41,  54 },
+    { 3,  9, 15, 22, 29, 37, 47,  62 },
+    { 3, 10, 16, 23, 30, 39, 50,  66 },
+    { 3, 10, 17, 24, 32, 41, 53,  70 },
+    { 4, 11, 18, 26, 34, 43, 56,  74 },
+    { 4, 11, 19, 27, 36, 46, 59,  78 },
+    { 4, 12, 21, 30, 39, 50, 65,  85 },
+    { 5, 14, 23, 32, 43, 55, 71,  93 },
+    { 5, 15, 24, 35, 46, 59, 76, 101 },
+    { 5, 16, 26, 38, 50, 64, 82, 109 },
+    { 6, 17, 28, 40, 53, 68, 88, 116 },
+    { 6, 18, 30, 43, 57, 73, 94, 124 },
+};
+
+// PQ4_2 dequant with inverse Rademacher-Hadamard transform (D * H_128):
+// 4 warps/block = 4 x 128-element halves per block, zero shared memory.
+template<typename dst_t>
+static __global__ void dequantize_block_pq4_2_multi(const void * __restrict__ vx, dst_t * __restrict__ yy, const int n_halves) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int ih      = (int)blockIdx.x * 4 + warp_id;
+    if (ih >= n_halves) return;
+
+    const int sb     = ih >> 1;
+    const int half_b = ih & 1;
+    const int s      = lane >> 2;
+    const int sub_q  = lane & 3;
+
+    const block_pq4_2 * blk = (const block_pq4_2 *)vx + sb;
+    const uint32_t sc_idx   = (blk->sc[half_b] >> (4 * s)) & 0xFu;
+    const uint8_t * qp      = blk->qs + 64 * half_b + 8 * s + (sub_q & 1) * 4;
+    const int shift         = (sub_q & 2) ? 4 : 0;
+
+    auto decode_nib = [&](const uint8_t b) -> float {
+        const uint32_t q = (b >> shift) & 0xFu;
+        const float mag  = (float)c_pq4_2_mag_lut_convert[sc_idx][q & 7u];
+        return (q & 8u) ? -mag : mag;
+    };
+
+    float v0 = decode_nib(qp[0]);
+    float v1 = decode_nib(qp[1]);
+    float v2 = decode_nib(qp[2]);
+    float v3 = decode_nib(qp[3]);
+
+    {
+        const float a0 = v0, b0 = v1, a1 = v2, b1 = v3;
+        v0 = a0 + b0; v1 = a0 - b0;
+        v2 = a1 + b1; v3 = a1 - b1;
+    }
+    {
+        const float a0 = v0, b0 = v2, a1 = v1, b1 = v3;
+        v0 = a0 + b0; v2 = a0 - b0;
+        v1 = a1 + b1; v3 = a1 - b1;
+    }
+    #pragma unroll
+    for (int st = 4; st < 128; st <<= 1) {
+        const int delta = st >> 2;
+        const float p0 = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v0, delta);
+        const float p1 = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v1, delta);
+        const float p2 = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v2, delta);
+        const float p3 = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v3, delta);
+        if ((lane & delta) == 0) {
+            v0 += p0; v1 += p1; v2 += p2; v3 += p3;
+        } else {
+            v0 = p0 - v0; v1 = p1 - v1; v2 = p2 - v2; v3 = p3 - v3;
+        }
+    }
+
+    const float scale = blk->d[half_b] * 0.08838834764831845f;
+    auto xor_sgn = [&](const float v, const uint32_t mask) -> float {
+        return __uint_as_float(__float_as_uint(v) ^ (((mask >> lane) & 1u) << 31));
+    };
+
+    dst_t * dst_p = yy + (int64_t)ih * QK_PQ4_2_ROT + (lane << 2);
+    dst_p[0] = (dst_t)xor_sgn(v0 * scale, PQ4_2_SGN_CONTIG_0);
+    dst_p[1] = (dst_t)xor_sgn(v1 * scale, PQ4_2_SGN_CONTIG_1);
+    dst_p[2] = (dst_t)xor_sgn(v2 * scale, PQ4_2_SGN_CONTIG_2);
+    dst_p[3] = (dst_t)xor_sgn(v3 * scale, PQ4_2_SGN_CONTIG_3);
+}
+
+template<typename dst_t>
+static void dequantize_row_pq4_2_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int n_halves = (int)(k / QK_PQ4_2_ROT);
+    dequantize_block_pq4_2_multi<<<(n_halves + 3) / 4, 128, 0, stream>>>(vx, y, n_halves);
+}
+
 // NF4 lookup table (same as bitsandbytes QLoRA)
 __device__ static const float nf4_table_cuda[16] = {
     -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
@@ -1065,6 +1156,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_pq4_0_cuda;
         case GGML_TYPE_PQ4_1:
             return dequantize_row_pq4_1_cuda;
+        case GGML_TYPE_PQ4_2:
+            return dequantize_row_pq4_2_cuda;
         default:
             return nullptr;
     }
@@ -1141,6 +1234,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_pq4_0_cuda;
         case GGML_TYPE_PQ4_1:
             return dequantize_row_pq4_1_cuda;
+        case GGML_TYPE_PQ4_2:
+            return dequantize_row_pq4_2_cuda;
         case GGML_TYPE_F32:
             return convert_unary_cont_cuda<float>;
         case GGML_TYPE_BF16:
@@ -1218,6 +1313,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_pq4_0_cuda;
         case GGML_TYPE_PQ4_1:
             return dequantize_row_pq4_1_cuda;
+        case GGML_TYPE_PQ4_2:
+            return dequantize_row_pq4_2_cuda;
         case GGML_TYPE_F16:
             return convert_unary_cont_cuda<half>;
         case GGML_TYPE_BF16:

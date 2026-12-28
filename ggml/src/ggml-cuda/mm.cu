@@ -13,6 +13,7 @@
 #include "mmvq.cuh"
 #include "mmvq-pq4.cuh"
 #include "mmvq-pq4_1.cuh"
+#include "mmvq-pq4_2.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -634,10 +635,15 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     }
 
-    // PQ4_1 uses custom kernel (FWHT rotation in custom dispatch).
+    // PQ4_1 / PQ4_2 use custom kernels (FWHT / Rademacher-FWHT rotation in custom dispatch).
     if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1) {
         ggml_cuda_mul_mat_pq4_1(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
+    if (src0->type == GGML_TYPE_PQ4_2 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1) {
+        ggml_cuda_mul_mat_pq4_2(ctx, src0, src1, nullptr, dst);
         return false;
     }
 
@@ -699,7 +705,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
-    const bool is_pq_no_mmvq = src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0 || src0->type == GGML_TYPE_PQ4_1;
+    const bool is_pq_no_mmvq = src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0 || src0->type == GGML_TYPE_PQ4_1 || src0->type == GGML_TYPE_PQ4_2;
     if (!use_mmq_few && !is_pq_no_mmvq && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
@@ -925,14 +931,14 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return true;
     }
 
-    if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    if ((src0->type == GGML_TYPE_PQ4_1 || src0->type == GGML_TYPE_PQ4_2) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         (dst->ne[2] <= 8 || (dst->ne[2] <= 16 && dst->src[2]->ne[0] == 1)) &&
         src1->ne[2] == dst->ne[2] && dst->src[2]->ne[1] == dst->ne[2] &&
         (src1->ne[1] == 1 || src1->ne[1] == dst->src[2]->ne[0])) {
         return false;
     }
 
-    const bool is_pq_no_mmvq = src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0 || src0->type == GGML_TYPE_PQ4_1;
+    const bool is_pq_no_mmvq = src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0 || src0->type == GGML_TYPE_PQ4_1 || src0->type == GGML_TYPE_PQ4_2;
     if (!is_pq_no_mmvq && dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
@@ -982,13 +988,17 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
-    // PQ4_1 small-batch MoE (1..8 tokens, or 1..16 tokens for top-1 routing like ZAYA1.5):
+    // PQ4_1 / PQ4_2 small-batch MoE (1..8 tokens, or 1..16 tokens for top-1 routing):
     // fused kernel with ids (no host sync, graph-compatible).
-    if (src0->type == GGML_TYPE_PQ4_1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    if ((src0->type == GGML_TYPE_PQ4_1 || src0->type == GGML_TYPE_PQ4_2) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         (dst->ne[2] <= 8 || (dst->ne[2] <= 16 && ids->ne[0] == 1)) &&
         src1->ne[2] == dst->ne[2] && ids->ne[1] == dst->ne[2] &&
         (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0])) {
-        ggml_cuda_mul_mat_pq4_1(ctx, src0, src1, ids, dst);
+        if (src0->type == GGML_TYPE_PQ4_2) {
+            ggml_cuda_mul_mat_pq4_2(ctx, src0, src1, ids, dst);
+        } else {
+            ggml_cuda_mul_mat_pq4_1(ctx, src0, src1, ids, dst);
+        }
         return false;
     }
 
@@ -996,7 +1006,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
-        const bool is_pq_no_mmvq = src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0 || src0->type == GGML_TYPE_PQ4_1;
+        const bool is_pq_no_mmvq = src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0 || src0->type == GGML_TYPE_PQ4_1 || src0->type == GGML_TYPE_PQ4_2;
 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (!use_mmq_few && !is_pq_no_mmvq && ne2 <= MMVQ_MAX_BATCH_SIZE) {
@@ -1165,6 +1175,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ggml_cuda_mul_mat_pq4_1_grouped(ctx, src0, (const float *) src1_sorted.ptr, (float *) dst_sorted.ptr,
                                         tokens_per_expert.data(), ne02, ne_sorted)) {
         // Handled in a single batched FWHT + grouped WMMA launch.
+    } else if (src0->type == GGML_TYPE_PQ4_2 && type_src1_sorted == GGML_TYPE_F32 && type_dst_sorted == GGML_TYPE_F32 &&
+        ggml_cuda_mul_mat_pq4_2_grouped(ctx, src0, (const float *) src1_sorted.ptr, (float *) dst_sorted.ptr,
+                                        tokens_per_expert.data(), ne02, ne_sorted)) {
+        // Handled in a single batched Rademacher-FWHT + grouped INT8 MMA launch.
     } else {
         char * src1_data_cur = (char *) src1_sorted.ptr;
         char *  dst_data_cur = (char *)  dst_sorted.ptr;
