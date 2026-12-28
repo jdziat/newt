@@ -2228,6 +2228,7 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
         "  ds_store_b32 v96, v98 offset:%d\n"
         ".Lwyro_gdn:\n  s_mov_b32 exec_lo, s61\n"
         "  s_waitcnt lgkmcnt(0)\n"
+        "  s_barrier\n"
         "  v_mov_b32_e32 v98, s57\n"
         "  v_mul_f32_e32 v98, 0x3fb8aa3b, v98\n  v_exp_f32_e32 v98, v98\n"
         "  v_readfirstlane_b32 s58, v98          ; exp(G_last)\n\n"
