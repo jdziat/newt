@@ -8,11 +8,13 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <regex>
 #include <sstream>
 #include <thread>
@@ -195,7 +197,7 @@ std::string resolve_base_block_device(const std::string & dev_path) {
         const size_t ppos = name.rfind('p');
         if (ppos != std::string::npos && ppos + 1 < name.size() &&
             std::all_of(name.begin() + ppos + 1, name.end(), [](unsigned char c) { return std::isdigit(c); })) {
-            name = name.substr(0, ppos);
+            name.resize(ppos);
         }
     } else {
         while (!name.empty() && std::isdigit(static_cast<unsigned char>(name.back()))) {
@@ -236,9 +238,7 @@ void classify_linux_block_device(
     const std::string dev_str = ec ? std::string() : dev_real.string();
 
     const bool has_usb = (dev_str.find("/usb") != std::string::npos);
-    const bool has_tb  = (dev_str.find("/thunderbolt") != std::string::npos) ||
-                         (dev_str.find("domain") != std::string::npos && base.rfind("nvme", 0) == 0 &&
-                          read_small_file(dev_real / "removable") == "removable");
+    const bool has_tb  = (dev_str.find("/thunderbolt") != std::string::npos);
     const bool is_nvme = (base.rfind("nvme", 0) == 0);
 
     // Check PCIe hotplug / external flag for USB4/Thunderbolt-tunneled NVMe enclosures.
@@ -415,6 +415,18 @@ llama_fast_cache & llama_fast_cache::global() {
     return instance;
 }
 
+int64_t llama_fast_cache::gb_to_bytes(double gb) {
+    if (!std::isfinite(gb) || gb <= 0.0) {
+        return 0;
+    }
+    constexpr double kGiB   = 1024.0 * 1024.0 * 1024.0;
+    constexpr double kMaxGb = static_cast<double>(std::numeric_limits<int64_t>::max() / (1LL << 30));
+    if (gb >= kMaxGb) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return static_cast<int64_t>(gb * kGiB);
+}
+
 std::string llama_fast_cache::default_node_config_path() {
     if (const char * p = std::getenv("LLAMA_FAST_CACHE_CONFIG"); p && p[0] != '\0') {
         return std::string(p);
@@ -452,8 +464,7 @@ bool llama_fast_cache::load_node_config(llama_fast_cache_config & out, std::stri
         if (j.contains("max_bytes") && j["max_bytes"].is_number_integer()) {
             out.max_bytes = std::max<int64_t>(0, j["max_bytes"].get<int64_t>());
         } else if (j.contains("max_gb") && j["max_gb"].is_number()) {
-            double gb = std::max(0.0, j["max_gb"].get<double>());
-            out.max_bytes = static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0);
+            out.max_bytes = gb_to_bytes(j["max_gb"].get<double>());
         }
         if (j.contains("auto_detect") && j["auto_detect"].is_boolean()) {
             out.auto_detect = j["auto_detect"].get<bool>();
@@ -501,8 +512,11 @@ bool llama_fast_cache::save_node_config(const llama_fast_cache_config & cfg, std
             return false;
         }
         out << j.dump(2) << "\n";
+        out.flush();
         if (!out.good()) {
             err = "failed writing " + tmp;
+            out.close();
+            fs::remove(tmp, ec);
             return false;
         }
     }
@@ -531,8 +545,8 @@ llama_fast_cache_config llama_fast_cache::resolve_initial_config(
     }
     if (const char * env_gb = std::getenv("LLAMA_FAST_CACHE_MAX_GB"); env_gb && env_gb[0] != '\0') {
         const double gb = std::strtod(env_gb, nullptr);
-        if (gb >= 0.0) {
-            cfg.max_bytes = static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0);
+        if (std::isfinite(gb) && gb >= 0.0) {
+            cfg.max_bytes = gb_to_bytes(gb);
         }
     }
     if (env_truthy("LLAMA_FAST_CACHE_AUTO_DETECT")) {
@@ -704,15 +718,6 @@ bool llama_fast_cache::check_dir_online_locked(const std::string & dir, std::str
         reason = "no fast-cache directory configured";
         return false;
     }
-    std::error_code ec;
-    if (!fs::exists(dir, ec)) {
-        // Only auto-create if parent exists and is writable (don't create a fake dir under an unmounted /mnt/usb)
-        const fs::path p(dir);
-        const fs::path parent = p.parent_path();
-        if (!parent.empty() && is_writable_dir(parent.string())) {
-            fs::create_directories(p, ec);
-        }
-    }
     if (!is_writable_dir(dir)) {
         reason = "directory '" + dir + "' is missing or not writable (drive unplugged?)";
         return false;
@@ -758,6 +763,17 @@ void llama_fast_cache::configure(const llama_fast_cache_config & cfg) {
             fallback_reason_ = "auto-detect enabled, but no writable external USB4/NVMe drive with >= 4 GiB free was found";
             LOG_WRN("fast-cache: %s; falling back gracefully\n", fallback_reason_.c_str());
             return;
+        }
+    }
+
+    if (!chosen_dir.empty()) {
+        std::error_code mk_ec;
+        if (!fs::exists(chosen_dir, mk_ec)) {
+            const fs::path p(chosen_dir);
+            const fs::path parent = p.parent_path();
+            if (!parent.empty() && is_writable_dir(parent.string()) && !is_remote_or_slow_path(parent.string())) {
+                fs::create_directories(p, mk_ec);
+            }
         }
     }
 
@@ -918,15 +934,24 @@ void llama_fast_cache::save_manifest_locked() const {
     const json doc = { {"version", 1}, {"entries", arr} };
     const fs::path mpath = fs::path(active_dir_) / "manifest.json";
     const fs::path tmp   = fs::path(active_dir_) / "manifest.json.tmp";
+    std::error_code ec;
     {
         std::ofstream out(tmp, std::ios::trunc);
         if (!out.is_open()) {
             return;
         }
         out << doc.dump(2) << "\n";
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp, ec);
+            return;
+        }
     }
-    std::error_code ec;
     fs::rename(tmp, mpath, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+    }
 }
 
 bool llama_fast_cache::evict_lru_locked(int64_t bytes_needed) {
@@ -959,14 +984,25 @@ bool llama_fast_cache::evict_lru_locked(int64_t bytes_needed) {
     });
 
     std::error_code ec;
-    while (!entries_.empty() && !has_room()) {
-        const auto victim = entries_.front();
-        entries_.erase(entries_.begin());
-        if (fs::remove(victim.local_path, ec)) {
-            ++evictions_;
-            LOG_INF("fast-cache: evicted LRU entry %s (%.2f GiB)\n",
-                    victim.local_path.c_str(),
-                    (double) victim.size_bytes / (1024.0 * 1024.0 * 1024.0));
+    size_t idx = 0;
+    while (idx < entries_.size() && !has_room()) {
+        const auto victim = entries_[idx];
+        ec.clear();
+        const bool removed = fs::remove(victim.local_path, ec);
+        std::error_code ex_ec;
+        const bool gone = removed || !fs::exists(victim.local_path, ex_ec);
+        if (gone) {
+            entries_.erase(entries_.begin() + (ptrdiff_t) idx);
+            if (removed) {
+                ++evictions_;
+                LOG_INF("fast-cache: evicted LRU entry %s (%.2f GiB)\n",
+                        victim.local_path.c_str(),
+                        (double) victim.size_bytes / (1024.0 * 1024.0 * 1024.0));
+            }
+        } else {
+            LOG_WRN("fast-cache: failed to remove LRU entry %s: %s\n",
+                    victim.local_path.c_str(), ec.message().c_str());
+            ++idx;
         }
     }
     save_manifest_locked();
@@ -974,6 +1010,7 @@ bool llama_fast_cache::evict_lru_locked(int64_t bytes_needed) {
 }
 
 std::string llama_fast_cache::stage_single_locked(
+        std::unique_lock<std::mutex> & lk,
         const std::string & source_path,
         const std::string & kind,
         const std::string & rel_subdir,
@@ -1015,9 +1052,9 @@ std::string llama_fast_cache::stage_single_locked(
 
     // Perform the potentially multi-GB copy outside mtx_ so status queries never stall
     // while a large NAS GGUF is being staged onto the external USB4/NVMe drive.
-    mtx_.unlock();
+    lk.unlock();
     const bool copied = copy_file_atomic(source_path, dst_str, src_size);
-    mtx_.lock();
+    lk.lock();
 
     if (!copied) {
         LOG_WRN("fast-cache: failed staging %s -> %s; falling back to source\n",
@@ -1056,7 +1093,7 @@ std::string llama_fast_cache::stage_file(
         return source_path;
     }
 
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::unique_lock<std::mutex> lk(mtx_);
     if (!online_ || active_dir_.empty()) {
         return source_path;
     }
@@ -1104,7 +1141,7 @@ std::string llama_fast_cache::stage_file(
     std::string primary_dst = source_path;
     for (size_t i = 0; i < parts.size(); ++i) {
         const std::string staged = stage_single_locked(
-                parts[i], kind, split_subdir, metas[i].first, metas[i].second, i == 0);
+                lk, parts[i], kind, split_subdir, metas[i].first, metas[i].second, i == 0);
         if (staged == parts[i]) {
             // One split part failed -> fall back cleanly to original source_path
             return source_path;

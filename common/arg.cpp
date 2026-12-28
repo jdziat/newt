@@ -4,6 +4,7 @@
 #include "chat.h"
 #include "common.h"
 #include "download.h"
+#include "fast-cache.h"
 #include "http.h"
 #include "json-schema-to-grammar.h"
 #include "json.h"
@@ -4394,7 +4395,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "maximum size in GiB for the per-node fast cache (0 = auto up to 80%% of drive / 256 GiB, env: LLAMA_FAST_CACHE_MAX_GB)",
         [](common_params & params, const std::string & value) {
             const double gb = std::stod(value);
-            params.fast_cache.max_bytes = gb > 0.0 ? static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0) : 0;
+            params.fast_cache.max_bytes = llama_fast_cache::gb_to_bytes(gb);
             params.fast_cache.max_set   = true;
         }
     ).set_env("LLAMA_FAST_CACHE_MAX_GB"));

@@ -71,9 +71,12 @@ public:
     // Process-wide singleton configured from node-local JSON + env + CLI args.
     static llama_fast_cache & global();
 
+    // Clamp GiB to [0, INT64_MAX] bytes safely without signed overflow.
+    static int64_t gb_to_bytes(double gb);
+
     // Node-local config path:
-    //   $LLAMA_FAST_CACHE_CONFIG, else $XDG_CONFIG_HOME/llama/fast-cache.json,
-    //   else $HOME/.config/llama/fast-cache.json
+    //   $LLAMA_FAST_CACHE_CONFIG, else $XDG_CONFIG_HOME/llama.cpp/fast-cache.json,
+    //   else $HOME/.config/llama.cpp/fast-cache.json
     static std::string default_node_config_path();
 
     // Load/save node-local fast-cache config JSON.
@@ -151,6 +154,7 @@ private:
     void        save_manifest_locked() const;
     bool        evict_lru_locked(int64_t bytes_needed);
     std::string stage_single_locked(
+            std::unique_lock<std::mutex> & lk,
             const std::string & source_path,
             const std::string & kind,
             const std::string & rel_subdir,

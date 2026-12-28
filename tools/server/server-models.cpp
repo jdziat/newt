@@ -3703,8 +3703,7 @@ void server_models_routes::init_routes() {
                     res_err(res, format_error_response("'fast_cache.max_gb' must be a finite number", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
-                const double gb = std::max(0.0, fc_in.at("max_gb").get<double>());
-                fc.max_bytes = static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0);
+                fc.max_bytes = llama_fast_cache::gb_to_bytes(fc_in.at("max_gb").get<double>());
             }
             if (fc_in.contains("auto_detect")) {
                 if (!fc_in.at("auto_detect").is_boolean()) {

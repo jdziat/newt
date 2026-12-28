@@ -926,25 +926,59 @@ struct server_newt_extensions {
                 return res;
             }
             auto cfg = llama_fast_cache::global().get_config();
-            if (body.contains("enabled") && body.at("enabled").is_boolean()) {
+            if (body.contains("enabled")) {
+                if (!body.at("enabled").is_boolean()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'enabled' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
                 cfg.enabled = body.at("enabled").get<bool>();
             }
-            if (body.contains("dir") && (body.at("dir").is_string() || body.at("dir").is_null())) {
+            if (body.contains("dir")) {
+                if (!(body.at("dir").is_string() || body.at("dir").is_null())) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'dir' must be a string or null", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
                 cfg.dir = body.at("dir").is_null() ? std::string() : body.at("dir").get<std::string>();
             }
-            if (body.contains("max_bytes") && body.at("max_bytes").is_number_integer()) {
+            if (body.contains("max_bytes")) {
+                if (!body.at("max_bytes").is_number_integer()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'max_bytes' must be an integer", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
                 cfg.max_bytes = std::max<int64_t>(0, body.at("max_bytes").get<int64_t>());
-            } else if (body.contains("max_gb") && body.at("max_gb").is_number() && std::isfinite(body.at("max_gb").get<double>())) {
-                const double gb = std::max(0.0, body.at("max_gb").get<double>());
-                cfg.max_bytes = static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0);
+            } else if (body.contains("max_gb")) {
+                if (!body.at("max_gb").is_number() || !std::isfinite(body.at("max_gb").get<double>())) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'max_gb' must be a finite number", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                cfg.max_bytes = llama_fast_cache::gb_to_bytes(body.at("max_gb").get<double>());
             }
-            if (body.contains("auto_detect") && body.at("auto_detect").is_boolean()) {
+            if (body.contains("auto_detect")) {
+                if (!body.at("auto_detect").is_boolean()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'auto_detect' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
                 cfg.auto_detect = body.at("auto_detect").get<bool>();
             }
-            if (body.contains("stage_nas_models") && body.at("stage_nas_models").is_boolean()) {
+            if (body.contains("stage_nas_models")) {
+                if (!body.at("stage_nas_models").is_boolean()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'stage_nas_models' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
                 cfg.stage_nas_models = body.at("stage_nas_models").get<bool>();
             }
-            if (body.contains("prefer_o_direct") && body.at("prefer_o_direct").is_boolean()) {
+            if (body.contains("prefer_o_direct")) {
+                if (!body.at("prefer_o_direct").is_boolean()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'prefer_o_direct' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
                 cfg.prefer_o_direct = body.at("prefer_o_direct").get<bool>();
             }
             std::string err;
@@ -972,6 +1006,11 @@ struct server_newt_extensions {
                     res->data = safe_json_to_str(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
+                if (!body.is_object()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
             }
             std::string err;
             int64_t freed_bytes = 0;
@@ -983,9 +1022,8 @@ struct server_newt_extensions {
                     return res;
                 }
             } else if (body.contains("target_gb") && body.at("target_gb").is_number() && std::isfinite(body.at("target_gb").get<double>())) {
-                const double gb = std::max(0.0, body.at("target_gb").get<double>());
                 freed_bytes = llama_fast_cache::global().evict_to_bytes(
-                        static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0), err);
+                        llama_fast_cache::gb_to_bytes(body.at("target_gb").get<double>()), err);
             } else if (body.value("all", false)) {
                 freed_bytes = llama_fast_cache::global().evict_all(err);
             } else {
