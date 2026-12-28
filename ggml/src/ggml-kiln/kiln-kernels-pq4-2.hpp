@@ -2322,6 +2322,8 @@ inline void append_hc_up_gate_mean_pq4_2_q8_q8out(std::string & s, bool is_gfx12
 
     s += R"ASM(  s_load_b64   s[46:47], s[0:1], 0x40
   s_load_b32   s52,      s[0:1], 0x48
+  s_load_b64   s[54:55], s[0:1], 0x50
+  s_load_b32   s53,      s[0:1], 0x58
   v_cmp_eq_u32_e32 vcc_lo, 0, v72
   s_and_saveexec_b32 s42, vcc_lo
   global_store_b32 v74, v1, s[30:31] offset:16
@@ -2330,6 +2332,8 @@ inline void append_hc_up_gate_mean_pq4_2_q8_q8out(std::string & s, bool is_gfx12
   s_mov_b32 exec_lo, s42
   s_waitcnt lgkmcnt(0)
   s_or_b32     s44, s46, s47
+  s_or_b32     s45, s54, s55
+  s_or_b32     s44, s44, s45
   s_cmp_eq_u32 s44, 0
   s_cbranch_scc1 .Lp2hcuf_exit
   s_barrier
@@ -2338,14 +2342,14 @@ inline void append_hc_up_gate_mean_pq4_2_q8_q8out(std::string & s, bool is_gfx12
   s_cmp_eq_u32 s29, 1
   s_cbranch_scc0 .Lp2hcuf_exit
 
-  s_load_b64   s[46:47], s[0:1], 0x50
-  s_load_b32   s52,      s[0:1], 0x58
-  s_waitcnt lgkmcnt(0)
-  s_or_b32     s44, s46, s47
+  ; Wave 1: quantize 128 floats from LDS[512..1023] -> 8 Q8_16 blocks (192 B: [16B qs, f32 d, f32 s_div4] x 8)
+  s_or_b32     s44, s54, s55
   s_cmp_eq_u32 s44, 0
   s_cbranch_scc1 .Lp2hcuf_exit
-  s_mul_i32    s44, s3, s52
-  s_mul_hi_u32 s45, s3, s52
+  s_mov_b32    s46, s54
+  s_mov_b32    s47, s55
+  s_mul_i32    s44, s3, s53
+  s_mul_hi_u32 s45, s3, s53
   s_add_u32    s46, s46, s44
   s_addc_u32   s47, s47, s45
   s_mul_i32    s44, s2, 192
@@ -2354,35 +2358,40 @@ inline void append_hc_up_gate_mean_pq4_2_q8_q8out(std::string & s, bool is_gfx12
   s_addc_u32   s47, s47, s45
   v_lshlrev_b32_e32 v1, 4, v0
   ds_load_b128 v[4:7], v1 offset:512
-  v_lshrrev_b32_e32 v18, 3, v0
-  v_mul_lo_u32      v18, v18, 48
-  v_and_b32_e32     v19, 7, v0
-  v_lshl_add_u32    v18, v19, 2, v18
+  v_lshrrev_b32_e32 v18, 2, v0            ; blk16 = lane >> 2 (0..7)
+  v_mul_lo_u32      v18, v18, 24          ; blk16 * 24
+  v_and_b32_e32     v19, 3, v0            ; sub4 = lane & 3 (0..3)
+  v_lshl_add_u32    v18, v19, 2, v18      ; blk16 * 24 + sub4 * 4
   s_mov_b32 s54, 0x7fffffff
   s_mov_b32 s55, 0x3c010204
   s_mov_b32 s56, 0x42fe0000
   s_mov_b32 s57, -127
   s_mov_b32 s58, 127
   s_waitcnt lgkmcnt(0)
-  v_and_b32_e32 v8, s54, v4
-  v_and_b32_e32 v9, s54, v5
-  v_max_f32_e32 v8, v8, v9
-  v_and_b32_e32 v9, s54, v6
-  v_max_f32_e32 v8, v8, v9
-  v_and_b32_e32 v9, s54, v7
-  v_max_f32_e32 v8, v8, v9
-  ds_swizzle_b32 v9, v8 offset:0x101f
+  v_and_b32_e32 v8,  s54, v4
+  v_and_b32_e32 v9,  s54, v5
+  v_max_f32_e32 v8,  v8,  v9
+  v_and_b32_e32 v9,  s54, v6
+  v_max_f32_e32 v8,  v8,  v9
+  v_and_b32_e32 v9,  s54, v7
+  v_max_f32_e32 v8,  v8,  v9
+  v_add_f32_e32 v10, v4,  v5
+  v_add_f32_e32 v11, v6,  v7
+  v_add_f32_e32 v10, v10, v11
+  ds_swizzle_b32 v9,  v8  offset:0x081f
+  ds_swizzle_b32 v11, v10 offset:0x081f
   s_waitcnt lgkmcnt(0)
-  v_max_f32_e32 v8, v8, v9
-  ds_swizzle_b32 v9, v8 offset:0x081f
+  v_max_f32_e32 v8,  v8,  v9
+  v_add_f32_e32 v10, v10, v11
+  ds_swizzle_b32 v9,  v8  offset:0x041f
+  ds_swizzle_b32 v11, v10 offset:0x041f
   s_waitcnt lgkmcnt(0)
-  v_max_f32_e32 v8, v8, v9
-  ds_swizzle_b32 v9, v8 offset:0x041f
-  s_waitcnt lgkmcnt(0)
-  v_max_f32_e32 v8, v8, v9
+  v_max_f32_e32 v8,  v8,  v9
+  v_add_f32_e32 v10, v10, v11
   v_mul_f32_e32 v12, s55, v8
-  v_rcp_f32_e32 v9, v8
-  v_mul_f32_e32 v9, s56, v9
+  v_mul_f32_e32 v13, 0x3e800000, v10
+  v_rcp_f32_e32 v9,  v8
+  v_mul_f32_e32 v9,  s56, v9
   v_cmp_lt_f32_e32 vcc_lo, 0, v8
   v_cndmask_b32_e32 v9, 0, v9, vcc_lo
   v_mul_f32_e32 v4, v4, v9
@@ -2405,36 +2414,24 @@ inline void append_hc_up_gate_mean_pq4_2_q8_q8out(std::string & s, bool is_gfx12
   v_max_i32_e32 v5, s57, v5
   v_max_i32_e32 v6, s57, v6
   v_max_i32_e32 v7, s57, v7
-  v_and_b32_e32 v13, 0xff, v4
-  v_and_b32_e32 v14, 0xff, v5
-  v_lshl_or_b32 v13, v14, 8, v13
-  v_and_b32_e32 v14, 0xff, v6
-  v_lshl_or_b32 v13, v14, 16, v13
-  v_and_b32_e32 v14, 0xff, v7
-  v_lshl_or_b32 v13, v14, 24, v13
-  global_store_b32 v18, v13, s[46:47]
-  v_add_nc_u32_e32 v13, v4, v5
-  v_add_nc_u32_e32 v14, v6, v7
-  v_add_nc_u32_e32 v13, v13, v14
-  ds_swizzle_b32 v14, v13 offset:0x081f
-  s_waitcnt lgkmcnt(0)
-  v_add_nc_u32_e32 v13, v13, v14
-  ds_swizzle_b32 v14, v13 offset:0x041f
-  s_waitcnt lgkmcnt(0)
-  v_add_nc_u32_e32 v13, v13, v14
-  v_cvt_f32_i32_e32 v13, v13
-  v_mul_f32_e32 v13, v13, v12
-  ds_swizzle_b32 v14, v13 offset:0x101f
-  s_waitcnt lgkmcnt(0)
-  v_add_f32_e32 v15, v13, v14
-  v_and_b32_e32 v8, 7, v0
-  v_cmp_eq_u32_e32 vcc_lo, 0, v8
+  v_and_b32_e32 v14, 0xff, v4
+  v_and_b32_e32 v15, 0xff, v5
+  v_lshl_or_b32 v14, v15, 8, v14
+  v_and_b32_e32 v15, 0xff, v6
+  v_lshl_or_b32 v14, v15, 16, v14
+  v_and_b32_e32 v15, 0xff, v7
+  v_lshl_or_b32 v14, v15, 24, v14
+  global_store_b32 v18, v14, s[46:47]
+  v_cmp_eq_u32_e32 vcc_lo, 0, v19
   s_and_saveexec_b32 s59, vcc_lo
-  global_store_b128 v18, v[12:15], s[46:47] offset:32
+  global_store_b64 v18, v[12:13], s[46:47] offset:16
   s_mov_b32 exec_lo, s59
   s_branch .Lp2hcuf_exit
 
 .Lp2hcuf_w0:
+  s_or_b32     s44, s46, s47
+  s_cmp_eq_u32 s44, 0
+  s_cbranch_scc1 .Lp2hcuf_exit
   s_mul_i32    s44, s3, s52
   s_mul_hi_u32 s45, s3, s52
   s_add_u32    s46, s46, s44
@@ -2900,6 +2897,278 @@ inline void append_mul_mat_id_glu_w32_pq4_2_q8_bias_se_r2(std::string & s, bool 
   v_mov_b32_e32 v1, 0
   global_store_b32 v14, v1, s[30:31]
 .Lp2idglu_exit:
+  s_endpgm
+.end_kernel
+)ASM";
+}
+
+// 3b2. mul_mat_id_glu_w32_pq4_2_q8_r2x2: ka_mul_mat_id_glu_q4k_bias_se_t (wg=128, gx=div_ceil(N,8), gy=n_used, lds=128 B)
+//      2 output rows/wave (g0, u0, g1, u1 = 4 weight rows/wave, 8 outputs/WG), half-step pipelined at .vgprs 64!
+inline void append_mul_mat_id_glu_w32_pq4_2_q8_r2x2(std::string & s, bool is_gfx12 = false) {
+    const char * nt = pq4_2_nt_hint(is_gfx12);
+    auto emit_load_pair = [&](int qA, int qB, int hA, int hB, int sA, int sB) {
+        char b[512];
+        std::snprintf(b, sizeof(b),
+            "  global_load_b64  v[%d:%d], v7, s[%d:%d]%s\n"
+            "  global_load_b64  v[%d:%d], v7, s[%d:%d]%s\n"
+            "  s_and_saveexec_b32 s59, s63\n"
+            "  global_load_b128 v[%d:%d], v6, s[%d:%d]%s\n"
+            "  global_load_b128 v[%d:%d], v6, s[%d:%d]%s\n"
+            "  s_mov_b32 exec_lo, s59\n",
+            qA, qA + 1, sA, sA + 1, nt,
+            qB, qB + 1, sB, sB + 1, nt,
+            hA, hA + 3, sA, sA + 1, nt,
+            hB, hB + 3, sB, sB + 1, nt);
+        s += b;
+    };
+    s += R"ASM(
+.kernel mul_mat_id_glu_w32_pq4_2_q8_r2x2
+  .workgroup_id x y
+  .vgprs 64
+  .sgprs 80
+  .lds 128
+  .kernarg_size 144
+  .max_workgroup_size 128
+  .arg by_value 0 144
+
+  s_load_b128 s[8:11],  s[0:1], 0x0       ; gate_va, up_va
+  s_load_b64  s[34:35], s[0:1], 0x10      ; src1_q8_pq128r_va
+  s_load_b64  s[36:37], s[0:1], 0x18      ; ids_va
+  s_load_b64  s[30:31], s[0:1], 0x20      ; dst_va
+  s_load_b128 s[16:19], s[0:1], 0x50      ; K_sb, N, n_expert, n_x
+  s_load_b128 s[20:23], s[0:1], 0x60      ; nb01, nb02, nb11, ids_nb0
+  s_load_b64  s[24:25], s[0:1], 0x70      ; dst_nb1, dst_nb2
+)ASM";
+    emit_pq4_2_init_lut_lds(s, ".Lp2idglux2", 0, 50, 51, 58, 0, true);
+    s += R"ASM(
+  v_lshrrev_b32_e32 v15, 5, v0
+  v_and_b32_e32     v0, 31, v0
+  v_readfirstlane_b32 s29, v15
+  s_waitcnt lgkmcnt(0)
+
+  s_lshl_b32   s28, s2,  3
+  s_lshl_b32   s29, s29, 1
+  s_add_u32    s28, s28, s29              ; r0 = tgid_x*8 + wave*2
+  s_cmp_ge_u32 s28, s17
+  s_cbranch_scc1 .Lp2idglux2_exit
+
+  s_mul_i32    s46, s3, s24
+  s_mul_hi_u32 s47, s3, s24
+  s_add_u32    s30, s30, s46
+  s_addc_u32   s31, s31, s47
+  s_lshl_b32   s46, s28, 2
+  s_lshr_b32   s47, s28, 30
+  s_add_u32    s30, s30, s46
+  s_addc_u32   s31, s31, s47
+
+  s_and_b32    s46, s19, 0x7fffffff
+  s_cmp_gt_u32 s46, 1
+  s_cbranch_scc0 .Lp2idglux2_nox
+  s_mul_i32    s46, s3, s22
+  s_mul_hi_u32 s47, s3, s22
+  s_add_u32    s34, s34, s46
+  s_addc_u32   s35, s35, s47
+.Lp2idglux2_nox:
+
+  s_mul_i32    s46, s3, s23
+  s_load_b32   s39, s[36:37], s46
+  s_waitcnt    lgkmcnt(0)
+  s_cmp_ge_u32 s39, s18
+  s_cbranch_scc1 .Lp2idglux2_zero
+
+  s_mul_i32    s46, s39, s21
+  s_mul_hi_u32 s47, s39, s21
+  s_add_u32    s8,  s8,  s46
+  s_addc_u32   s9,  s9,  s47
+  s_add_u32    s10, s10, s46
+  s_addc_u32   s11, s11, s47
+
+  s_sub_u32    s44, s17, 1
+  s_add_u32    s45, s28, 1
+  s_min_u32    s45, s45, s44
+  s_mul_i32    s46, s45, s20
+  s_mul_hi_u32 s47, s45, s20
+  s_add_u32    s48, s8,  s46
+  s_addc_u32   s49, s9,  s47
+  s_add_u32    s50, s10, s46
+  s_addc_u32   s51, s11, s47
+  s_mul_i32    s46, s28, s20
+  s_mul_hi_u32 s47, s28, s20
+  s_add_u32    s8,  s8,  s46
+  s_addc_u32   s9,  s9,  s47
+  s_add_u32    s10, s10, s46
+  s_addc_u32   s11, s11, s47
+
+  v_mov_b32_e32 v1, 0
+  v_mov_b32_e32 v2, 0
+  v_mov_b32_e32 v3, 0
+  v_mov_b32_e32 v4, 0
+  v_lshrrev_b32_e32 v13, 3, v0            ; blk128 (0..3)
+  v_and_b32_e32     v14, 7, v0            ; sub (0..7)
+  v_lshlrev_b32_e32 v5,  2, v14           ; sub * 4
+  v_lshrrev_b32_e32 v10, 1, v13           ; sb (0..1)
+  v_and_b32_e32     v11, 1, v13           ; half (0..1)
+)ASM";
+    emit_pq4_2_mul144(s, 6, 10, 12);
+    s += R"ASM(  v_lshlrev_b32_e32 v12, 6, v11
+  v_add_nc_u32_e32  v7,  v6, v12
+  v_lshlrev_b32_e32 v12, 3, v14
+  v_add_nc_u32_e32  v7,  v7, v12
+  v_add_nc_u32_e32  v7,  16, v7
+)ASM";
+    emit_pq4_2_mul144(s, 8, 13, 12);
+    s += R"ASM(  v_lshlrev_b32_e32 v9,  4, v14
+  v_add_nc_u32_e32  v9,  v8, v9
+  s_mov_b32 s60, 0x0000ff00
+  s_mov_b32 s61, 0x07070707
+  s_mov_b32 s62, 0x01010101
+  s_mov_b32 s63, 0x00010001
+  s_lshr_b32 s68, s16, 1
+  s_and_b32  s69, s16, 1
+  s_cmp_eq_u32 s68, 0
+  s_cbranch_scc1 .Lp2idglux2_tail
+
+  global_load_b128 v[16:19], v9, s[34:35]
+  global_load_b32  v20,      v8, s[34:35] offset:128
+)ASM";
+    emit_load_pair(24, 26, 28, 32, 8, 10);
+    emit_load_pair(36, 38, 40, 44, 48, 50);
+    s += R"ASM(  s_cmp_eq_u32 s68, 1
+  s_cbranch_scc1 .Lp2idglux2_last
+.Lp2idglux2_lp:
+  s_waitcnt vmcnt(4)
+)ASM";
+    emit_pq4_2_q8_row2(s, 24, 28, 1, 26, 32, 2);
+    s += R"ASM(  s_add_u32  s8,  s8,  288
+  s_addc_u32 s9,  s9,  0
+  s_add_u32  s10, s10, 288
+  s_addc_u32 s11, s11, 0
+)ASM";
+    emit_load_pair(24, 26, 28, 32, 8, 10);
+    s += "  s_waitcnt vmcnt(4)\n";
+    emit_pq4_2_q8_row2(s, 36, 40, 3, 38, 44, 4);
+    s += R"ASM(  s_add_u32  s34, s34, 576
+  s_addc_u32 s35, s35, 0
+  s_add_u32  s48, s48, 288
+  s_addc_u32 s49, s49, 0
+  s_add_u32  s50, s50, 288
+  s_addc_u32 s51, s51, 0
+  global_load_b128 v[16:19], v9, s[34:35]
+  global_load_b32  v20,      v8, s[34:35] offset:128
+)ASM";
+    emit_load_pair(36, 38, 40, 44, 48, 50);
+    s += R"ASM(  s_sub_u32 s68, s68, 1
+  s_cmp_gt_u32 s68, 1
+  s_cbranch_scc1 .Lp2idglux2_lp
+
+.Lp2idglux2_last:
+  s_waitcnt vmcnt(4)
+)ASM";
+    emit_pq4_2_q8_row2(s, 24, 28, 1, 26, 32, 2);
+    s += "  s_waitcnt vmcnt(0)\n";
+    emit_pq4_2_q8_row2(s, 36, 40, 3, 38, 44, 4);
+    s += R"ASM(  s_add_u32  s8,  s8,  288
+  s_addc_u32 s9,  s9,  0
+  s_add_u32  s10, s10, 288
+  s_addc_u32 s11, s11, 0
+  s_add_u32  s48, s48, 288
+  s_addc_u32 s49, s49, 0
+  s_add_u32  s50, s50, 288
+  s_addc_u32 s51, s51, 0
+  s_add_u32  s34, s34, 576
+  s_addc_u32 s35, s35, 0
+
+.Lp2idglux2_tail:
+  s_cmp_eq_u32 s69, 0
+  s_cbranch_scc1 .Lp2idglux2_reduce
+  v_mov_b32_e32     v6,  0
+  v_and_b32_e32     v11, 1, v13
+  v_lshlrev_b32_e32 v7,  6, v11
+  v_lshlrev_b32_e32 v12, 3, v14
+  v_add_nc_u32_e32  v7,  v7, v12
+  v_add_nc_u32_e32  v7,  16, v7
+)ASM";
+    emit_pq4_2_mul144(s, 8, 11, 12);
+    s += R"ASM(  v_lshlrev_b32_e32 v9,  4, v14
+  v_add_nc_u32_e32  v9,  v8, v9
+  global_load_b128 v[16:19], v9, s[34:35]
+  global_load_b32  v20,      v8, s[34:35] offset:128
+)ASM";
+    emit_load_pair(24, 26, 28, 32, 8, 10);
+    emit_load_pair(36, 38, 40, 44, 48, 50);
+    s += R"ASM(  s_waitcnt vmcnt(4)
+  v_mov_b32_e32 v21, 0
+  v_mov_b32_e32 v22, 0
+  v_mov_b32_e32 v23, 0
+  v_mov_b32_e32 v15, 0
+)ASM";
+    emit_pq4_2_q8_row2(s, 24, 28, 21, 26, 32, 22);
+    s += "  s_waitcnt vmcnt(0)\n";
+    emit_pq4_2_q8_row2(s, 36, 40, 23, 38, 44, 15);
+    s += R"ASM(  v_cmp_gt_u32_e32 vcc_lo, 16, v0
+  v_cndmask_b32_e32 v21, 0, v21, vcc_lo
+  v_cndmask_b32_e32 v22, 0, v22, vcc_lo
+  v_cndmask_b32_e32 v23, 0, v23, vcc_lo
+  v_cndmask_b32_e32 v15, 0, v15, vcc_lo
+  v_add_f32_e32 v1, v1, v21
+  v_add_f32_e32 v2, v2, v22
+  v_add_f32_e32 v3, v3, v23
+  v_add_f32_e32 v4, v4, v15
+
+.Lp2idglux2_reduce:
+)ASM";
+    static const char * kSwGx2[5] = { "0x401f", "0x201f", "0x101f", "0x081f", "0x041f" };
+    for (int st = 0; st < 5; ++st) {
+        char sb[512];
+        std::snprintf(sb, sizeof(sb),
+            "  ds_swizzle_b32 v32, v1 offset:%s\n"
+            "  ds_swizzle_b32 v33, v2 offset:%s\n"
+            "  ds_swizzle_b32 v34, v3 offset:%s\n"
+            "  ds_swizzle_b32 v35, v4 offset:%s\n"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  v_add_f32_e32 v1, v1, v32\n"
+            "  v_add_f32_e32 v2, v2, v33\n"
+            "  v_add_f32_e32 v3, v3, v34\n"
+            "  v_add_f32_e32 v4, v4, v35\n",
+            kSwGx2[st], kSwGx2[st], kSwGx2[st], kSwGx2[st]);
+        s += sb;
+    }
+    s += R"ASM(  v_mov_b32_e32 v14, 0
+  v_cmp_eq_u32_e32 vcc_lo, 0, v0
+  s_and_saveexec_b32 s70, vcc_lo
+  s_cbranch_execz .Lp2idglux2_exit
+  v_mul_f32_e32 v32, 0xbfb8aa3b, v1
+  v_mul_f32_e32 v33, 0xbfb8aa3b, v3
+  v_exp_f32_e32 v32, v32
+  v_exp_f32_e32 v33, v33
+  v_add_f32_e32 v32, 0x3f800000, v32
+  v_add_f32_e32 v33, 0x3f800000, v33
+  v_rcp_f32_e32 v32, v32
+  v_rcp_f32_e32 v33, v33
+  v_mul_f32_e32 v1, v1, v32
+  v_mul_f32_e32 v3, v3, v33
+  v_mul_f32_e32 v1, v1, v2
+  v_mul_f32_e32 v2, v3, v4
+  s_add_u32    s45, s28, 1
+  s_cmp_lt_u32 s45, s17
+  s_cbranch_scc0 .Lp2idglux2_st1
+  global_store_b64 v14, v[1:2], s[30:31]
+  s_branch .Lp2idglux2_exit
+.Lp2idglux2_st1:
+  global_store_b32 v14, v1, s[30:31]
+  s_branch .Lp2idglux2_exit
+.Lp2idglux2_zero:
+  v_cmp_eq_u32_e32 vcc_lo, 0, v0
+  s_and_saveexec_b32 s70, vcc_lo
+  s_cbranch_execz .Lp2idglux2_exit
+  v_mov_b32_e32 v14, 0
+  v_mov_b32_e32 v1, 0
+  v_mov_b32_e32 v2, 0
+  s_add_u32    s45, s28, 1
+  s_cmp_lt_u32 s45, s17
+  s_cbranch_scc0 .Lp2idglux2_st1
+  global_store_b64 v14, v[1:2], s[30:31]
+.Lp2idglux2_exit:
   s_endpgm
 .end_kernel
 )ASM";
@@ -11002,6 +11271,7 @@ inline void append_pq4_2_kernels(std::string & s, bool is_gfx12 = false) {
     append_hc_up_gate_mean_pq4_2_q8_q8out(s, is_gfx12);
     append_mul_mat_id_w32_pq4_2_q8_r2(s, is_gfx12);
     append_mul_mat_id_glu_w32_pq4_2_q8_bias_se_r2(s, is_gfx12);
+    append_mul_mat_id_glu_w32_pq4_2_q8_r2x2(s, is_gfx12);
     append_mul_mat_id_w32_pq4_2_k512_r8_lds(s, is_gfx12);
     append_mul_mat_w32_pq4_2_q8_m8(s, is_gfx12);
     append_mul_mat_qkv4_pq4_2_q8_m8(s, is_gfx12);

@@ -165,6 +165,7 @@ void llama_memory_hybrid_idx::clear(bool data) {
     if (mem_idx) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
+        kpool_dirty = false;
     }
 }
 
@@ -627,6 +628,11 @@ bool llama_memory_hybrid_idx_context::next() {
     if (i_cur == 0 && mem != nullptr) {
         mem->mem_idx_stale_clear();
     }
+    // Clear kpool_dirty only after apply() built kpool state for this ubatch and pooling ran.
+    if (mem != nullptr && i_kpool == i_cur && !kpool_skipped_cur) {
+        mem->kpool_dirty_set(false);
+    }
+    kpool_skipped_cur = false;
 
     if (ctx_idx) {
         ctx_idx->next();
@@ -650,6 +656,7 @@ bool llama_memory_hybrid_idx_context::apply() {
 
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
     if (res && kpool_track()) {
+        kpool_skipped_cur = false;
         mem->kpool_layout_update();
         if (!kpool_st) {
             kpool_st = std::make_unique<kpool_state>();
@@ -779,8 +786,9 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         ip += (uint32_t) sq.pools.size();
 
         // A sequence edit invalidates only pools ending after the edited position.
-        const llama_pos stale_from = i_cur == 0 ?
-            mem_idx_stale_batch[s] : llama_memory_hybrid_idx::POS_CLEAN;
+        // If earlier ubatches deferred pooling under exact-dense QSA bypass, rebuild all pools from pos 0.
+        const llama_pos stale_from = (mem != nullptr && mem->kpool_dirty_get()) ?
+            0 : (i_cur == 0 ? mem_idx_stale_batch[s] : llama_memory_hybrid_idx::POS_CLEAN);
         if (stale_from == llama_memory_hybrid_idx::POS_CLEAN) {
             continue;
         }
@@ -846,8 +854,19 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
 }
 
+uint32_t llama_memory_hybrid_idx_context::get_n_kpool_ub() const {
+    return kpool_cur().n_pool_ub;
+}
+
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
+}
+
+void llama_memory_hybrid_idx_context::mark_kpool_skipped() const {
+    kpool_skipped_cur = true;
+    if (mem != nullptr) {
+        mem->kpool_dirty_set(true);
+    }
 }
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

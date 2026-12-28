@@ -121,6 +121,9 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    bool kpool_dirty_get() const { return kpool_dirty; }
+    void kpool_dirty_set(bool v) { kpool_dirty = v; }
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -148,6 +151,7 @@ private:
 
     bool kpool_shared = false; // kpool_n_max() is per sequence
     bool kpool_stale  = false;
+    bool kpool_dirty  = false; // pooled keys deferred while QSA exact-dense bypass was active
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -212,7 +216,9 @@ public:
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+    uint32_t get_n_kpool_ub () const; // Unpadded active pool count for the current ubatch's sequences.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    void     mark_kpool_skipped() const; // Mark pooled keys deferred for this ubatch so next sparse step rebuilds them.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
@@ -248,6 +254,7 @@ private:
 
     // unique_ptr because kpool_state is incomplete here.
     std::unique_ptr<kpool_state> kpool_st;
+    mutable bool kpool_skipped_cur = false;
 
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
