@@ -628,7 +628,8 @@ bool llama_memory_hybrid_idx_context::next() {
     if (i_cur == 0 && mem != nullptr) {
         mem->mem_idx_stale_clear();
     }
-    if (mem != nullptr && !kpool_skipped_cur) {
+    // Clear kpool_dirty only after apply() built kpool state for this ubatch and pooling ran.
+    if (mem != nullptr && i_kpool == i_cur && !kpool_skipped_cur) {
         mem->kpool_dirty_set(false);
     }
     kpool_skipped_cur = false;

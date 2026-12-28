@@ -3097,7 +3097,7 @@ inline void append_bitcos_kernels(std::string & s) {
   s_load_b128 s[4:7],   s[0:1], 0x0       ; states_va[4:5], x_nb1(6), dst_nb1(7)
   s_load_b128 s[8:11],  s[0:1], 0x10      ; x_va[8:9], w_va[10:11]
   s_load_b128 s[12:15], s[0:1], 0x20      ; dst_cell_va[12:13], dst_va[14:15]
-  s_load_b128 s[16:19], s[0:1], 0x30      ; C(16), T(17), w_nb1(18), pad(19)
+  s_load_b128 s[16:19], s[0:1], 0x30      ; C(16), T(17), w_nb1(18), l2_eps(19)
   v_lshl_add_u32    v1, s2, 6, v0         ; ch4 = wg_x * 64 + tid
   v_lshlrev_b32_e32 v1, 2, v1             ; ch0 = ch4 * 4
   s_waitcnt lgkmcnt(0)
@@ -3291,6 +3291,7 @@ inline void append_bitcos_kernels(std::string & s) {
   v_add_f32_dpp  v57, v57, v57 row_xmask:4 row_mask:0xf bank_mask:0xf
   v_add_f32_dpp  v56, v56, v56 row_xmask:8 row_mask:0xf bank_mask:0xf
   v_add_f32_dpp  v57, v57, v57 row_xmask:8 row_mask:0xf bank_mask:0xf
+  ; wave32: DPP spans 16 lanes (64 ch); swizzle xor 16 joins lanes 0..15 and 16..31 (128 ch = 1 head)
   ds_swizzle_b32 v58, v56 offset:0x401f
   ds_swizzle_b32 v59, v57 offset:0x401f
   s_waitcnt lgkmcnt(0)
@@ -3427,6 +3428,7 @@ inline void append_bitcos_kernels(std::string & s) {
   v_add_f32_dpp  v57, v57, v57 row_xmask:4 row_mask:0xf bank_mask:0xf
   v_add_f32_dpp  v56, v56, v56 row_xmask:8 row_mask:0xf bank_mask:0xf
   v_add_f32_dpp  v57, v57, v57 row_xmask:8 row_mask:0xf bank_mask:0xf
+  ; wave32: DPP spans 16 lanes (64 ch); swizzle xor 16 joins lanes 0..15 and 16..31 (128 ch = 1 head)
   ds_swizzle_b32 v58, v56 offset:0x401f
   ds_swizzle_b32 v59, v57 offset:0x401f
   s_waitcnt lgkmcnt(0)
@@ -3565,6 +3567,7 @@ inline void append_bitcos_kernels(std::string & s) {
   v_add_f32_dpp  v57, v57, v57 row_xmask:4 row_mask:0xf bank_mask:0xf
   v_add_f32_dpp  v56, v56, v56 row_xmask:8 row_mask:0xf bank_mask:0xf
   v_add_f32_dpp  v57, v57, v57 row_xmask:8 row_mask:0xf bank_mask:0xf
+  ; wave32: DPP spans 16 lanes (64 ch); swizzle xor 16 joins lanes 0..15 and 16..31 (128 ch = 1 head)
   ds_swizzle_b32 v58, v56 offset:0x401f
   ds_swizzle_b32 v59, v57 offset:0x401f
   s_waitcnt lgkmcnt(0)
@@ -3694,6 +3697,7 @@ inline void append_bitcos_kernels(std::string & s) {
   v_add_f32_dpp  v57, v57, v57 row_xmask:4 row_mask:0xf bank_mask:0xf
   v_add_f32_dpp  v56, v56, v56 row_xmask:8 row_mask:0xf bank_mask:0xf
   v_add_f32_dpp  v57, v57, v57 row_xmask:8 row_mask:0xf bank_mask:0xf
+  ; wave32: DPP spans 16 lanes (64 ch); swizzle xor 16 joins lanes 0..15 and 16..31 (128 ch = 1 head)
   ds_swizzle_b32 v58, v56 offset:0x401f
   ds_swizzle_b32 v59, v57 offset:0x401f
   s_waitcnt lgkmcnt(0)
