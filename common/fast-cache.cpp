@@ -777,6 +777,7 @@ bool llama_fast_cache::check_dir_online_locked(const std::string & dir, std::str
 
 void llama_fast_cache::configure(const llama_fast_cache_config & cfg) {
     std::lock_guard<std::mutex> lk(mtx_);
+    ++config_gen_;
     cfg_             = cfg;
     config_path_     = default_node_config_path();
     active_dir_.clear();
@@ -1009,7 +1010,7 @@ bool llama_fast_cache::evict_lru_locked(int64_t bytes_needed, const std::string 
     }
 
     auto has_room = [&]() -> bool {
-        const int64_t used = used_bytes_locked();
+        const int64_t used = used_bytes_locked() + inflight_bytes_;
         if (effective_max_bytes_ > 0 && used + bytes_needed > effective_max_bytes_) {
             return false;
         }
@@ -1017,7 +1018,7 @@ bool llama_fast_cache::evict_lru_locked(int64_t bytes_needed, const std::string 
         if (query_fs_space(active_dir_, fs_total, fs_free)) {
             // Keep at least 1 GiB safety headroom on the drive
             const uint64_t headroom = 1ULL << 30;
-            if ((uint64_t) bytes_needed + headroom > fs_free) {
+            if ((uint64_t) (inflight_bytes_ + bytes_needed) + headroom > fs_free) {
                 return false;
             }
         }
@@ -1104,9 +1105,24 @@ std::string llama_fast_cache::stage_single_locked(
 
     // Perform the potentially multi-GB copy outside mtx_ so status queries never stall
     // while a large NAS GGUF is being staged onto the external USB4/NVMe drive.
-    lk.unlock();
-    const bool copied = copy_file_atomic(source_path, dst_str, src_size);
-    lk.lock();
+    const uint64_t cfg_gen = config_gen_;
+    inflight_bytes_ += src_size;
+    bool copied = false;
+    {
+        struct inflight_guard {
+            std::unique_lock<std::mutex> & lk;
+            int64_t & inflight;
+            int64_t   bytes;
+            ~inflight_guard() {
+                if (!lk.owns_lock()) {
+                    lk.lock();
+                }
+                inflight = std::max<int64_t>(0, inflight - bytes);
+            }
+        } guard{lk, inflight_bytes_, src_size};
+        lk.unlock();
+        copied = copy_file_atomic(source_path, dst_str, src_size);
+    }
 
     if (!copied) {
         LOG_WRN("fast-cache: failed staging %s -> %s; falling back to source\n",
@@ -1116,7 +1132,7 @@ std::string llama_fast_cache::stage_single_locked(
 
     // Re-check that the drive wasn't reconfigured or unplugged while copying
     std::string reason;
-    if (!online_ || !check_dir_online_locked(active_dir_, reason)) {
+    if (config_gen_ != cfg_gen || !online_ || !check_dir_online_locked(active_dir_, reason)) {
         return source_path;
     }
 

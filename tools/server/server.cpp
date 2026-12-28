@@ -1024,7 +1024,17 @@ struct server_newt_extensions {
             } else if (body.contains("target_gb") && body.at("target_gb").is_number() && std::isfinite(body.at("target_gb").get<double>())) {
                 freed_bytes = llama_fast_cache::global().evict_to_bytes(
                         llama_fast_cache::gb_to_bytes(body.at("target_gb").get<double>()), err);
-            } else if (body.value("all", false)) {
+            } else if (body.contains("all")) {
+                if (!body.at("all").is_boolean()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'all' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                if (!body.at("all").get<bool>()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("specify 'key', 'target_gb', or 'all': true", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
                 freed_bytes = llama_fast_cache::global().evict_all(err);
             } else {
                 res->status = 400;

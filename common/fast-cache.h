@@ -145,6 +145,8 @@ private:
     uint64_t misses_       = 0;
     uint64_t bytes_staged_ = 0;
     uint64_t evictions_    = 0;
+    uint64_t config_gen_   = 0;
+    int64_t  inflight_bytes_ = 0;
 
     std::vector<llama_fast_cache_entry> entries_;
 
