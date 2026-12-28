@@ -2845,6 +2845,239 @@ inline void append_bitcos_kernels(std::string & s) {
 .end_kernel
 
 ; =========================================================================
+; 9b. cpy_transpose_32x32_f32: 32x32 padded-LDS (32x33, 4224 B) full 128B-coalesced
+;     4-elem/thread transpose (zero bank conflicts, 4x fewer WGs than 16x16!)
+;     grid = { ceil(ne0/32), ceil(ne1/32), ne2*ne3 }, wg = { 256, 1, 1 }
+; =========================================================================
+.kernel cpy_transpose_32x32_f32
+  .workgroup_id x y z
+  .vgprs 20
+  .sgprs 36
+  .lds 4224
+  .kernarg_size 64
+  .max_workgroup_size 256
+  .arg by_value 0 64
+
+  s_mov_b32   s20, s4                     ; wg_z
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; src_va, dst_va
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; ne0(8), nb00(9), ne1(10), nb0(11)
+  s_load_b64  s[12:13], s[0:1], 0x20      ; nb1(12), pad(13)
+  s_load_b64  s[18:19], s[0:1], 0x28      ; nb02(18), nb2(19)
+  s_load_b128 s[28:31], s[0:1], 0x30      ; ne2(28), nb03(29), nb3(30), pad(31)
+  v_and_b32_e32     v1, 31, v0            ; lx (0..31)
+  v_lshrrev_b32_e32 v2, 5,  v0            ; ly (0..7)
+  s_waitcnt lgkmcnt(0)
+
+  s_cmp_eq_u32 s20, 0
+  s_cbranch_scc1 .Ltr32_z_done
+  s_mov_b32    s21, 0
+  s_cmp_eq_u32 s28, 0
+  s_cbranch_scc1 .Ltr32_z4d_done
+  v_cvt_f32_u32_e32 v3, s20
+  v_cvt_f32_u32_e32 v4, s28
+  v_rcp_f32_e32     v4, v4
+  v_mul_f32_e32     v3, v3, v4
+  v_cvt_u32_f32_e32 v3, v3
+  v_readfirstlane_b32 s21, v3
+  s_mul_i32         s14, s21, s28
+  s_cmp_gt_u32      s14, s20
+  s_cbranch_scc0    .Ltr32_z4d_lo
+  s_sub_u32         s21, s21, 1
+  s_sub_u32         s14, s14, s28
+.Ltr32_z4d_lo:
+  s_sub_u32         s20, s20, s14
+  s_cmp_ge_u32      s20, s28
+  s_cbranch_scc0    .Ltr32_z4d_done
+  s_add_u32         s21, s21, 1
+  s_sub_u32         s20, s20, s28
+.Ltr32_z4d_done:
+  s_mul_i32    s14, s20, s18
+  s_mul_hi_u32 s15, s20, s18
+  s_add_u32    s4,  s4,  s14
+  s_addc_u32   s5,  s5,  s15
+  s_mul_i32    s14, s21, s29
+  s_mul_hi_u32 s15, s21, s29
+  s_add_u32    s4,  s4,  s14
+  s_addc_u32   s5,  s5,  s15
+  s_mul_i32    s14, s20, s19
+  s_mul_hi_u32 s15, s20, s19
+  s_add_u32    s6,  s6,  s14
+  s_addc_u32   s7,  s7,  s15
+  s_mul_i32    s14, s21, s30
+  s_mul_hi_u32 s15, s21, s30
+  s_add_u32    s6,  s6,  s14
+  s_addc_u32   s7,  s7,  s15
+.Ltr32_z_done:
+
+  ; Diagonal tile swizzle to break power-of-2 DRAM/L2 channel camping
+  s_add_u32    s14, s8, 31
+  s_lshr_b32   s14, s14, 5                ; gx = ceil(ne0/32)
+  s_sub_u32    s15, s14, 1
+  s_and_b32    s16, s14, s15
+  s_cmp_eq_u32 s16, 0
+  s_cbranch_scc0 .Ltr32_swiz_strip
+  s_add_u32    s2,  s2,  s3
+  s_and_b32    s2,  s2,  s15
+  s_branch     .Ltr32_swiz_done
+.Ltr32_swiz_strip:
+  s_or_b32     s16, s2,  15
+  s_cmp_lt_u32 s16, s14
+  s_cbranch_scc0 .Ltr32_swiz_done
+  s_and_b32    s16, s2,  -16
+  s_add_u32    s17, s2,  s3
+  s_and_b32    s17, s17, 15
+  s_or_b32     s2,  s16, s17
+.Ltr32_swiz_done:
+
+  s_lshl_b32   s22, s2, 5                 ; i0_base = wg_x * 32
+  s_lshl_b32   s23, s3, 5                 ; i1_base = wg_y * 32
+
+  ; Padded 32x33 LDS offsets (stride = 33 dwords = 132 B -> zero bank conflicts!)
+  ; wr: tile[lx][ly + k*8] = (lx * 33 + ly) * 4 + k * 32
+  ; rd: tile[ly + k*8][lx] = (ly * 33 + lx) * 4 + k * 1056
+  v_mul_lo_u32      v9,  v1, 132
+  v_lshl_add_u32    v9,  v2, 2,  v9       ; lds_wr
+  v_mul_lo_u32      v10, v2, 132
+  v_lshl_add_u32    v10, v1, 2,  v10      ; lds_rd
+
+  ; Fast interior path: all 32x32 elements in-bounds and 32*nb00, 32*nb1 fit in u32
+  s_add_u32    s14, s22, 32
+  s_cmp_le_u32 s14, s8
+  s_cbranch_scc0 .Ltr32_slow
+  s_add_u32    s14, s23, 32
+  s_cmp_le_u32 s14, s10
+  s_cbranch_scc0 .Ltr32_slow
+  s_cmp_lt_u32 s9,  0x07000000
+  s_cbranch_scc0 .Ltr32_slow
+  s_cmp_lt_u32 s12, 0x07000000
+  s_cbranch_scc0 .Ltr32_slow
+
+  ; Advance scalar bases to tile origin (i0_base, i1_base)
+  s_mul_i32    s14, s22, s9
+  s_mul_hi_u32 s15, s22, s9
+  s_add_u32    s4,  s4,  s14
+  s_addc_u32   s5,  s5,  s15
+  s_lshl_b32   s14, s23, 2
+  s_lshr_b32   s15, s23, 30
+  s_add_u32    s4,  s4,  s14
+  s_addc_u32   s5,  s5,  s15
+
+  s_mul_i32    s14, s23, s12
+  s_mul_hi_u32 s15, s23, s12
+  s_add_u32    s6,  s6,  s14
+  s_addc_u32   s7,  s7,  s15
+  s_lshl_b32   s14, s22, 2
+  s_lshr_b32   s15, s22, 30
+  s_add_u32    s6,  s6,  s14
+  s_addc_u32   s7,  s7,  s15
+
+  s_lshl_b32      s14, s9,  3             ; 8 * nb00
+  s_lshl_b32      s15, s12, 3             ; 8 * nb1
+  v_mul_lo_u32    v5,  v2,  s9
+  v_lshl_add_u32  v5,  v1,  2,  v5        ; ly * nb00 + lx * 4
+  v_add_nc_u32_e32 v6, s14, v5            ; (ly+8)  * nb00 + lx * 4
+  v_add_nc_u32_e32 v7, s14, v6            ; (ly+16) * nb00 + lx * 4
+  v_add_nc_u32_e32 v8, s14, v7            ; (ly+24) * nb00 + lx * 4
+  global_load_b32 v12, v5, s[4:5] slc
+  global_load_b32 v13, v6, s[4:5] slc
+  global_load_b32 v14, v7, s[4:5] slc
+  global_load_b32 v15, v8, s[4:5] slc
+
+  ; Hide dst offset computation behind 4 DRAM loads
+  v_mul_lo_u32    v5,  v2,  s12
+  v_lshl_add_u32  v5,  v1,  2,  v5        ; ly * nb1 + lx * 4
+  v_add_nc_u32_e32 v6, s15, v5            ; (ly+8)  * nb1 + lx * 4
+  v_add_nc_u32_e32 v7, s15, v6            ; (ly+16) * nb1 + lx * 4
+  v_add_nc_u32_e32 v8, s15, v7            ; (ly+24) * nb1 + lx * 4
+
+  s_waitcnt vmcnt(0)
+  ds_store_b32    v9,  v12 offset:0
+  ds_store_b32    v9,  v13 offset:32
+  ds_store_b32    v9,  v14 offset:64
+  ds_store_b32    v9,  v15 offset:96
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  ds_load_b32     v12, v10 offset:0
+  ds_load_b32     v13, v10 offset:1056
+  ds_load_b32     v14, v10 offset:2112
+  ds_load_b32     v15, v10 offset:3168
+  s_waitcnt lgkmcnt(0)
+  global_store_b32 v5, v12, s[6:7] slc
+  global_store_b32 v6, v13, s[6:7] slc
+  global_store_b32 v7, v14, s[6:7] slc
+  global_store_b32 v8, v15, s[6:7] slc
+  s_endpgm
+
+.Ltr32_slow:
+  ; Boundary tile: 4 passes of 8 rows for load, barrier, 4 passes of 8 rows for store
+  s_mov_b32 s26, 0
+.Ltr32_srd:
+  s_cmp_lt_u32 s26, 32
+  s_cbranch_scc0 .Ltr32_sbar
+  v_add_nc_u32_e32  v3, s22, v2
+  v_add_nc_u32_e32  v3, s26, v3           ; i0 = i0_base + ly + k
+  v_add_nc_u32_e32  v4, s23, v1           ; i1 = i1_base + lx
+  v_cmp_gt_u32_e32  vcc_lo, s8, v3
+  v_cmp_gt_u32_e64  s24, s10, v4
+  s_and_b32         s24, s24, vcc_lo
+  s_and_saveexec_b32 s25, s24
+  s_cbranch_execz .Ltr32_srd_nx
+  v_mul_lo_u32      v5, v3, s9
+  v_mul_hi_u32      v6, v3, s9
+  v_lshlrev_b32_e32 v7, 2,  v4
+  v_add_co_u32      v5, vcc_lo, v5, v7
+  v_add_co_ci_u32_e32 v6, vcc_lo, 0, v6, vcc_lo
+  v_add_co_u32      v5, vcc_lo, s4, v5
+  v_add_co_ci_u32_e32 v6, vcc_lo, s5, v6, vcc_lo
+  global_load_b32   v12, v[5:6], off slc
+  s_lshl_b32        s27, s26, 2
+  v_add_nc_u32_e32  v16, s27, v9
+  s_waitcnt vmcnt(0)
+  ds_store_b32      v16, v12
+.Ltr32_srd_nx:
+  s_mov_b32 exec_lo, s25
+  s_add_u32 s26, s26, 8
+  s_branch  .Ltr32_srd
+
+.Ltr32_sbar:
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+
+  s_mov_b32 s26, 0
+.Ltr32_swr:
+  s_cmp_lt_u32 s26, 32
+  s_cbranch_scc0 .Ltr32_done
+  v_add_nc_u32_e32  v3, s22, v1           ; i0_w = i0_base + lx
+  v_add_nc_u32_e32  v4, s23, v2
+  v_add_nc_u32_e32  v4, s26, v4           ; i1_w = i1_base + ly + k
+  v_cmp_gt_u32_e32  vcc_lo, s8, v3
+  v_cmp_gt_u32_e64  s24, s10, v4
+  s_and_b32         s24, s24, vcc_lo
+  s_and_saveexec_b32 s25, s24
+  s_cbranch_execz .Ltr32_swr_nx
+  s_mul_i32         s27, s26, 132
+  v_add_nc_u32_e32  v16, s27, v10
+  ds_load_b32       v12, v16
+  v_mul_lo_u32      v5, v4, s12
+  v_mul_hi_u32      v6, v4, s12
+  v_lshlrev_b32_e32 v7, 2,  v3
+  v_add_co_u32      v5, vcc_lo, v5, v7
+  v_add_co_ci_u32_e32 v6, vcc_lo, 0, v6, vcc_lo
+  v_add_co_u32      v5, vcc_lo, s6, v5
+  v_add_co_ci_u32_e32 v6, vcc_lo, s7, v6, vcc_lo
+  s_waitcnt lgkmcnt(0)
+  global_store_b32  v[5:6], v12, off slc
+.Ltr32_swr_nx:
+  s_mov_b32 exec_lo, s25
+  s_add_u32 s26, s26, 8
+  s_branch  .Ltr32_swr
+
+.Ltr32_done:
+  s_endpgm
+.end_kernel
+
+; =========================================================================
 ; 10. moe_plan_t32: 256-thread hardware-LDS-atomic GPU MoE planner grouping
 ;     (slot, tok) pairs by expert into 32-pair tasks (136 B/task:
 ;     { expert, count, pair[32] }, pair=(tok<<8)|slot).
