@@ -1390,11 +1390,20 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(cur, "result_norm", -1);
         res->t_embd = cur;
 
-        cur = build_lora_mm(model.output, cur);
-        if (tp_st) {
-            cur = tp_allgather_logits(ctx0, cur, (int64_t) model.vocab.n_tokens(), tp_st);
+        const char * rep_out_env = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
+        const bool   rep_out     = rep_out_env && rep_out_env[0] == '1';
+        if (tp_st && tp_st->rank != 0 && !cparams.training &&
+            (rep_out || !model.output || model.output->ne[1] == (int64_t) model.vocab.n_tokens())) {
+            // rank 0 runs full lm_head locally (LLAMA_TP_REPLICATE_OUTPUT=1); workers skip lm_head
+            res->t_logits = nullptr;
+            ggml_build_forward_expand(gf, cur);
+        } else {
+            cur = build_lora_mm(model.output, cur);
+            if (tp_st && model.output && model.output->ne[1] < (int64_t) model.vocab.n_tokens()) {
+                cur = tp_allgather_logits(ctx0, cur, (int64_t) model.vocab.n_tokens(), tp_st);
+            }
+            cb(cur, "result_output", -1);
+            res->t_logits = cur;
         }
-        cb(cur, "result_output", -1);
-        res->t_logits = cur;
     }
 }

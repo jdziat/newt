@@ -762,6 +762,13 @@ tp_shard tp_plan_shard(const std::string & name, const tp_tensor_shape & full, i
     if (q4x) {
         return q4x_plan(name, base, full, rank, shares, type, *q4x);
     }
+    if (base == "output.weight" && n_group > 0) {
+        const char * rep_out = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
+        if (rep_out && rep_out[0] == '1') {
+            s.absent = rank != 0; // rank 0 holds full lm_head; workers skip output.weight and lm_head
+            return s;
+        }
+    }
     if (base == "token_embd.weight" || base == "per_layer_token_embd.weight") {
         s.absent = rank != 0;
         return s;
