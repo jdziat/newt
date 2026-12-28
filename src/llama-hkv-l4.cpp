@@ -971,18 +971,23 @@ bool llama_hkv_l4_store::load_hot_state(
             std::memcpy(b.k_min.data(), p + off, b.dim * sizeof(float)); off += b.dim * sizeof(float);
             std::memcpy(b.k_max.data(), p + off, b.dim * sizeof(float)); off += b.dim * sizeof(float);
         }
-        // Re-register restored DC-Box in live memory index
-        dc_boxes_[{ b.segment_id, b.layer_idx, b.box_idx }] = b;
     }
 
     uint32_t n_tombs = 0;
-    if (!read_pod(p, n, off, n_tombs) || off + (size_t) n_tombs * sizeof(uint32_t) > n) {
+    if (!read_pod(p, n, off, n_tombs) || n_tombs > (n - off) / sizeof(uint32_t)) {
         err = "hkv-l4: corrupt tombstone array";
         return false;
     }
     out_state.tombstoned_pools.resize(n_tombs);
     if (n_tombs > 0) {
         std::memcpy(out_state.tombstoned_pools.data(), p + off, n_tombs * sizeof(uint32_t));
+    }
+
+    // Commit parsed metadata into live store only after the entire blob validates cleanly.
+    for (const auto & b : out_state.super_boxes) {
+        dc_boxes_[{ b.segment_id, b.layer_idx, b.box_idx }] = b;
+    }
+    if (n_tombs > 0) {
         auto & set = seg_tombstones_[out_state.segment_id];
         set.insert(out_state.tombstoned_pools.begin(), out_state.tombstoned_pools.end());
     }
