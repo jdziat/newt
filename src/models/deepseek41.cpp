@@ -2,6 +2,11 @@
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
+#include "llama-tp-ops.h"
+
+static tp_graph_state * dsv41_tp_state(const llama_model & model) {
+    return (model.tp_state && model.tp_state->active()) ? model.tp_state.get() : nullptr;
+}
 
 #include <algorithm>
 #include <cinttypes>
@@ -147,7 +152,8 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
 
     // all Engram tables in one lazily read tensor, like the qwen4exp n-gram table
-    if (hparams.ple_n_heads > 0) {
+    // Under TP, only rank 0 opens the --ple sidecar and broadcasts gathered rows to workers.
+    if (hparams.ple_n_heads > 0 && (!ml.tp_active() || ml.tp->rank == 0)) {
         int64_t n_rows = 0;
         for (size_t c = 0; c < (size_t) hparams.ple_n_modules*hparams.ple_n_heads; ++c) {
             n_rows = std::max(n_rows, (int64_t) hparams.ple_head_offsets[c] + hparams.ple_head_vocab_sizes[c]);
@@ -583,17 +589,26 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         int il) {
     const auto & layer = model.layers[il];
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
+    tp_graph_state * tp_st = dsv41_tp_state(model);
 
     const int64_t n_embd_head      = hparams.n_embd_head_k();
     const int64_t n_embd_head_rope = hparams.n_rot();
     const int64_t n_embd_head_nope = n_embd_head - n_embd_head_rope;
-    const int64_t n_groups         = hparams.dsv4_o_group_count;
+    const int64_t n_head_local     = tp_st ? (int64_t) hparams.tp_n_head_dsa(il) : (int64_t) n_head;
+    const int64_t n_groups         = tp_st ? (int64_t) hparams.tp_dsv4_o_groups() : (int64_t) hparams.dsv4_o_group_count;
     const int64_t o_lora_rank      = hparams.dsv4_o_lora_rank;
+    const int64_t o_group_dim      = (n_head_local / n_groups) * n_embd_head;
     const int64_t n_idx_embd       = hparams.indexer_head_size;
     const int64_t n_idx_head       = hparams.indexer_n_head;
     const int64_t nt               = cur->ne[1];
     const float   kq_scale         = 1.0f/sqrtf(float(n_embd_head));
     const int64_t ratio            = hparams.dsv4_compress_ratios[il];
+
+    if (tp_st) {
+        GGML_ASSERT(n_head_local % n_groups == 0);
+        GGML_ASSERT(layer.wq_b->ne[1] == n_head_local * n_embd_head);
+        GGML_ASSERT(layer.attn_sinks->ne[0] == n_head_local);
+    }
 
     const bool    comp_rope     = ratio != 0;
     const float   freq_base_l   = comp_rope ? hparams.dsv4_compress_rope_base : freq_base;
@@ -613,7 +628,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     ggml_tensor * qr = build_norm(build_lora_mm(layer.wq_a, cur), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(qr, "qr_norm", il);
 
-    ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq_b, qr), n_embd_head, n_head, nt);
+    ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq_b, qr), n_embd_head, n_head_local, nt);
     q = rope(q, inp_pos, n_embd_head_nope);
     cb(q, "q", il);
 
@@ -929,14 +944,18 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         cb(out, "attn_comp", il);
     }
 
-    out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, nt);
+    out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head_local, nt);
     out = ggml_rope_ext_back(ctx0, out, inp_pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
             freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
     out = ggml_rope_set_offset(out, n_embd_head_nope);
     cb(out, "attn_derope", il);
 
-    out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, n_head/n_groups*n_embd_head, n_groups, nt), 0, 2, 1, 3);
-    ggml_tensor * oa = build_lora_mm(layer.wo_a, out);
+    out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, o_group_dim, n_groups, nt), 0, 2, 1, 3);
+    ggml_tensor * wo_a = layer.wo_a;
+    if (wo_a->ne[2] != n_groups) {
+        wo_a = ggml_view_3d(ctx0, wo_a, o_group_dim, o_lora_rank, n_groups, wo_a->nb[1], wo_a->nb[1] * o_lora_rank, 0);
+    }
+    ggml_tensor * oa = build_lora_mm(wo_a, out);
     cb(oa, "attn_wo_a", il);
     oa = ggml_cont_2d(ctx0, ggml_permute(ctx0, oa, 0, 2, 1, 3), o_lora_rank*n_groups, nt);
 
@@ -949,6 +968,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     llama_model_deepseek4::graph(params, no_build{}) {
     const auto & model = static_cast<const llama_model_deepseek41 &>(this->model);
+    tp_graph_state * tp_st = dsv41_tp_state(model);
 
     static const bool sparse_env = dsv41_env_on("LLAMA_DSV41_SPARSE");
     sparse = sparse_env;
@@ -958,7 +978,24 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * cur;
 
-    ggml_tensor * inp = build_inp_embd(model.tok_embd);
+    ggml_tensor * inp = nullptr;
+    if (tp_st) {
+        if (tp_st->rank == 0) {
+            inp = build_inp_embd(model.tok_embd);
+        } else {
+            auto inp_tok = std::make_unique<llm_graph_input_embd>(hparams.n_embd_inp());
+            inp_tok->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            cb(inp_tok->tokens, "inp_tokens", -1);
+            ggml_set_input(inp_tok->tokens);
+            res->t_inp_tokens = inp_tok->tokens;
+            ggml_build_forward_expand(gf, inp_tok->tokens);
+            res->add_input(std::move(inp_tok));
+        }
+        inp = tp_embed_broadcast(ctx0, inp, n_embd, n_tokens, tp_st, 0);
+        ggml_build_forward_expand(gf, inp);
+    } else {
+        inp = build_inp_embd(model.tok_embd);
+    }
     ggml_tensor * inp_pos = build_inp_pos();
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
 
@@ -999,20 +1036,91 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
     // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
     std::vector<ggml_tensor *> engram_rows;
-    for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
-        if (!hparams.is_ple(il)) {
-            continue;
+    if (tp_st && ubatch.token && hparams.ple_n_heads > 0) {
+        std::vector<int> ple_ils;
+        for (int il = 0; il < n_layer; ++il) {
+            if (hparams.is_ple(il)) {
+                ple_ils.push_back(il);
+            }
         }
-        ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads*n_tokens);
-        ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
-        ggml_set_input(ids);
-        inp41->engram_ids.push_back(ids);
+        if (!ple_ils.empty()) {
+            const int64_t ple_dim = (int64_t) hparams.ple_head_dim * hparams.ple_n_heads;
+            const int64_t n_e     = (int64_t) ple_ils.size();
+            ggml_tensor * packed  = nullptr;
+            if (tp_st->rank == 0) {
+                for (int il : ple_ils) {
+                    ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads * n_tokens);
+                    ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
+                    ggml_set_input(ids);
+                    inp41->engram_ids.push_back(ids);
 
-        ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
-        rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
-        cb(rows, "engram_rows", il);
-        ggml_build_forward_expand(gf, rows);
-        engram_rows.push_back(rows);
+                    ggml_tensor * r = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+                    if (model.per_layer_tok_embd && model.per_layer_tok_embd->buffer &&
+                            ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer) &&
+                            sched && backend_cpu) {
+                        ggml_backend_sched_set_tensor_backend(sched, r, backend_cpu);
+                    }
+                    r = ggml_reshape_2d(ctx0, r, ple_dim, n_tokens);
+                    if (!packed) {
+                        packed = r;
+                    } else {
+                        packed = ggml_concat(ctx0, packed, r, 1);
+                        if (sched && backend_cpu) {
+                            ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
+                        }
+                    }
+                }
+            }
+            // Pin ordering barrier & packed broadcast to CPU so ALL broadcast collectives (site 0 tok_embd +
+            // site 1 packed Engram) finish before layer 0's GPU split can launch any GPU-resident tp_allreduce.
+            ggml_tensor * tp_after_inp = ggml_cont(ctx0, ggml_view_1d(ctx0, inp, 1, 0));
+            if (sched && backend_cpu) {
+                ggml_backend_sched_set_tensor_backend(sched, tp_after_inp, backend_cpu);
+            }
+            ggml_tensor * engram_all = tp_embed_broadcast(ctx0, packed, ple_dim, n_tokens * n_e, tp_st, 1, tp_after_inp);
+            ggml_build_forward_expand(gf, engram_all);
+
+            // Zero-cost DAG barrier: layer 0 consumes `inp`, so `inp += 0 * engram_all[0]` guarantees
+            // `engram_all` finishes on every rank before layer 0 starts even when layer 0 has no Engram.
+            ggml_tensor * engram_zero = ggml_scale(ctx0, ggml_view_1d(ctx0, engram_all, 1, 0), 0.0f);
+            if (sched && backend_cpu) {
+                ggml_backend_sched_set_tensor_backend(sched, engram_zero, backend_cpu);
+            }
+            inp = ggml_add(ctx0, inp, engram_zero);
+            if (sched && backend_cpu) {
+                ggml_backend_sched_set_tensor_backend(sched, inp, backend_cpu);
+            }
+            ggml_build_forward_expand(gf, inp);
+
+            for (int64_t e = 0; e < n_e; ++e) {
+                ggml_tensor * rows = (n_e == 1)
+                    ? engram_all
+                    : ggml_view_2d(ctx0, engram_all, ple_dim, n_tokens, engram_all->nb[1], (size_t) e * (size_t) n_tokens * engram_all->nb[1]);
+                cb(rows, "engram_rows", ple_ils[(size_t) e]);
+                engram_rows.push_back(rows);
+            }
+        }
+    } else {
+        for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
+            if (!hparams.is_ple(il)) {
+                continue;
+            }
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads * n_tokens);
+            ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
+            ggml_set_input(ids);
+            inp41->engram_ids.push_back(ids);
+
+            ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+            if (model.per_layer_tok_embd && model.per_layer_tok_embd->buffer &&
+                    ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer) &&
+                    sched && backend_cpu) {
+                ggml_backend_sched_set_tensor_backend(sched, rows, backend_cpu);
+            }
+            rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim * hparams.ple_n_heads, n_tokens);
+            cb(rows, "engram_rows", il);
+            ggml_build_forward_expand(gf, rows);
+            engram_rows.push_back(rows);
+        }
     }
     ggml_tensor * engram_keep = nullptr;
     if (hparams.ple_n_heads > 0 && ubatch.token && ubatch.embd) {
@@ -1182,6 +1290,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
 
         cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il);
+        if (tp_st) {
+            cur = tp_allreduce(ctx0, cur, tp_st, il, TP_SITE_ATTN);
+        }
 
         inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb, il);
         cb(inpL, "hc_attn_post", il);
@@ -1231,6 +1342,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(ffn_shexp, "ffn_shexp", il);
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        if (tp_st) {
+            cur = tp_allreduce(ctx0, cur, tp_st, il, TP_SITE_FFN);
+        }
         cb(cur, "ffn_out", il);
 
         inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
@@ -1240,7 +1354,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * out_ids = inp41_ptr->inp_prune_keep ? inp41_ptr->inp_prune_keep : inp_out_ids;
 
-    // HyperDFlash2 post-final-norm tap (lid == n_layer == 40):
+    // HyperDFlash2 / TiDAR post-final-norm tap (lid == n_layer == 40):
     // Exposes the exact post-layer-39 collapsed + output_norm hidden state feeding lm_head
     // across all n_tokens (before out_ids sub-selection) so slot1 never has to reconstruct L39.
     if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
@@ -1277,6 +1391,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         res->t_embd = cur;
 
         cur = build_lora_mm(model.output, cur);
+        if (tp_st) {
+            cur = tp_allgather_logits(ctx0, cur, (int64_t) model.vocab.n_tokens(), tp_st);
+        }
         cb(cur, "result_output", -1);
         res->t_logits = cur;
     }

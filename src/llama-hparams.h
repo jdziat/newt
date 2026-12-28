@@ -667,7 +667,7 @@ struct llama_hparams {
     uint32_t tp_n_ff_shexp_local  = 0; // shared-expert intermediate
     uint32_t tp_moe_expert_begin  = 0; // expert-sharded MoE TP: first global expert index owned by this rank
     uint32_t tp_moe_expert_count  = 0; // expert-sharded MoE TP: number of experts owned by this rank (0 = off)
-    uint32_t tp_dsv4_o_groups() const { return tp_n_group_local ? tp_n_group_local : dsv4_o_groups; }
+    uint32_t tp_dsv4_o_groups() const { return tp_n_group_local ? tp_n_group_local : (dsv4_o_group_count ? dsv4_o_group_count : dsv4_o_groups); }
     uint32_t tp_dsv4_ff_exp() const { return tp_n_ff_exp_local ? tp_n_ff_exp_local : n_ff_exp(); }
     uint32_t tp_dsv4_ff_shexp() const { return tp_n_ff_shexp_local ? tp_n_ff_shexp_local : n_ff_exp() * n_expert_shared; }
 

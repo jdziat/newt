@@ -166,9 +166,9 @@ static __global__ void ggml_cuda_ar_kernel(
         while (ggml_cuda_ar_signal_get(other_slot) != token) {
 #ifdef GGML_USE_HIP
             // Equals ~100ns at 2500 MHz (sleeps for n * [1,64] clock cycles)
-            __builtin_amdgcn_s_sleep(4);
+            __builtin_amdgcn_s_sleep(2);
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-            __nanosleep(100);
+            __nanosleep(32);
 #else
             NO_DEVICE_CODE;
 #endif // GGML_USE_HIP
@@ -199,6 +199,130 @@ static __global__ void ggml_cuda_ar_kernel(
             recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(
                 ggml_cuda_cast<float>(d_low) +
                 ggml_cuda_cast<float>(host_other[tail + tid]));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunked kernel AllReduce -- N GPUs (2 <= N <= GGML_CUDA_MAX_DEVICES),
+// supports float, half, and bfloat16 with deterministic rank-0..N-1 summation.
+// ---------------------------------------------------------------------------
+struct ggml_cuda_ar_n_args {
+    const void * host_bufs[GGML_CUDA_MAX_DEVICES];
+    const int  * arrivals[GGML_CUDA_MAX_DEVICES];
+};
+
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_kernel_n(
+        const T_dst         *              sendbuf,
+        T_dst               *              recvbuf,
+        T_wire              * __restrict__ host_mine,
+        ggml_cuda_ar_n_args                args,
+        int                                count,
+        int                 *              arrival_mine,
+        int                                my_rank,
+        int                                n_devices,
+        int                                token) {
+    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
+    constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+
+    const int tid       = threadIdx.x;
+    const int nt        = blockDim.x;
+    const int bid       = blockIdx.x;
+    const int gtid      = bid * nt + tid;
+    const int gnt       = gridDim.x * nt;
+    const int count_vec = count / ELEMS_PER_VEC;
+    const int tail      = count_vec * ELEMS_PER_VEC;
+
+    // Phase 1: cast sendbuf (T_dst) -> host_mine (T_wire) and store as vectors.
+    {
+        for (int i = gtid; i < count_vec; i += gnt) {
+            const int off = i * ELEMS_PER_VEC;
+            T_wire wire[ELEMS_PER_VEC];
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+            }
+            ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
+        }
+        if (bid == 0 && tid < count - tail) {
+            host_mine[tail + tid] = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+        }
+    }
+
+    __threadfence_system();
+    __syncthreads();
+
+    // Phase 2: thread 0 signals own arrival slot and waits for all peers.
+    if (tid == 0) {
+        int * my_slot = arrival_mine + bid * ARRIVAL_INTS;
+        ggml_cuda_ar_signal_set(my_slot, token);
+        __threadfence_system();
+
+        for (int r = 0; r < n_devices; ++r) {
+            if (r == my_rank) {
+                continue;
+            }
+            const int * peer_slot = args.arrivals[r] + bid * ARRIVAL_INTS;
+            while (ggml_cuda_ar_signal_get(peer_slot) != token) {
+#ifdef GGML_USE_HIP
+                __builtin_amdgcn_s_sleep(2);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+                __nanosleep(32);
+#else
+                NO_DEVICE_CODE;
+#endif // GGML_USE_HIP
+            }
+        }
+    }
+
+    __syncthreads();
+    __threadfence_system();
+
+    // Phase 3: deterministic rank 0..n_devices-1 sum in F32 (rounded through T_wire).
+    {
+        for (int i = gtid; i < count_vec; i += gnt) {
+            const int off = i * ELEMS_PER_VEC;
+            float acc[ELEMS_PER_VEC];
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                acc[k] = 0.0f;
+            }
+            for (int r = 0; r < n_devices; ++r) {
+                if (r == my_rank) {
+                    #pragma unroll
+                    for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                        const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+                        acc[k] += ggml_cuda_cast<float>(d_low);
+                    }
+                } else {
+                    const T_wire * peer_buf = static_cast<const T_wire *>(args.host_bufs[r]);
+                    T_wire wire[ELEMS_PER_VEC];
+                    ggml_cuda_memcpy_1<sizeof(wire)>(wire, &peer_buf[off]);
+                    #pragma unroll
+                    for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                        acc[k] += ggml_cuda_cast<float>(wire[k]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                recvbuf[off + k] = ggml_cuda_cast<T_dst>(acc[k]);
+            }
+        }
+        if (bid == 0 && tid < count - tail) {
+            const int idx = tail + tid;
+            float acc = 0.0f;
+            for (int r = 0; r < n_devices; ++r) {
+                if (r == my_rank) {
+                    const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[idx]);
+                    acc += ggml_cuda_cast<float>(d_low);
+                } else {
+                    const T_wire * peer_buf = static_cast<const T_wire *>(args.host_bufs[r]);
+                    acc += ggml_cuda_cast<float>(peer_buf[idx]);
+                }
+            }
+            recvbuf[idx] = ggml_cuda_cast<T_dst>(acc);
         }
     }
 }
@@ -234,6 +358,12 @@ static __global__ void ggml_cuda_ar_add_kernel(
 // cudaEventSynchronize on ev.ker for both devices makes that consumption
 // explicit before we overwrite host_buf[slot] for the new AR.
 static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
+
+// Deep async ring for small decode/verify/batched reductions (<= 256 KB wire size):
+// 256 slots x 256 KB = 64 MB pinned host RAM per GPU, eliminating per-layer
+// CPU cudaEventSynchronize stalls across 40+ transformer layers up to B=32 tokens.
+static constexpr int    GGML_CUDA_AR_DECODE_SLOTS     = 256;
+static constexpr size_t GGML_CUDA_AR_DECODE_MAX_BYTES = 256 * 1024; // 256 KB
 
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
 // Larger tensors are reduced by issuing multiple chunked launches.
@@ -311,13 +441,16 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_chunk_bytes;
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
     uint64_t call_count;
+    uint64_t decode_call_count;
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
+    ggml_cuda_ar_host_mapping decode_buf[GGML_CUDA_MAX_DEVICES]; // deep 256-slot ring for small decode ARs
     ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
     char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
     cudaStream_t             streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
     ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
+    cudaEvent_t              decode_ker[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_DECODE_SLOTS];
 
     // Copy-engine: per-device "I finished reading my peer's host_large"
     // event.  Indexed by RECORDER device.  Recorded same-device on streams[i]
@@ -337,6 +470,7 @@ struct ggml_cuda_ar_pipeline {
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
+    ggml_cuda_ar_host_mapping decode_arrival;
 };
 
 // Base pointer for the (slot, rank) per-block token block.  The kernel adds
@@ -345,6 +479,12 @@ static int * ggml_cuda_ar_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot,
     const size_t offset = ((size_t)slot * p->n_devices + rank) *
                           GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
     return reinterpret_cast<int *>(p->arrival.dev + offset);
+}
+
+static int * ggml_cuda_ar_decode_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
+    const size_t offset = ((size_t)slot * p->n_devices + rank) *
+                          GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+    return reinterpret_cast<int *>(p->decode_arrival.dev + offset);
 }
 
 static uint64_t ggml_cuda_ar_env_u64(const char * name, uint64_t default_value) {
@@ -378,6 +518,23 @@ static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * 
     return { slot, (int) p->call_count };
 }
 
+static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_decode_slot(ggml_cuda_ar_pipeline * p) {
+    const int  slot        = static_cast<int>(p->decode_call_count % GGML_CUDA_AR_DECODE_SLOTS);
+    const bool pool_lapped = p->decode_call_count >= GGML_CUDA_AR_DECODE_SLOTS;
+    p->decode_call_count++;
+
+    if (pool_lapped) {
+        for (int i = 0; i < p->n_devices; ++i) {
+            if (cudaEventQuery(p->decode_ker[i][slot]) != cudaSuccess) {
+                ggml_cuda_set_device(p->devices[i]);
+                CUDA_CHECK(cudaEventSynchronize(p->decode_ker[i][slot]));
+            }
+        }
+    }
+
+    return { slot, (int) p->decode_call_count };
+}
+
 // Per-AR copy-engine chunk size: env-var override if set, else heuristic
 // (clamp(nbytes/4, HEURISTIC_MIN, HEURISTIC_MAX)).
 static size_t ggml_cuda_ar_chunk_bytes(const ggml_cuda_ar_pipeline * p, size_t nbytes) {
@@ -401,9 +558,9 @@ static void ggml_cuda_ar_wait_for_compute(
 
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
 
-    if (n_devices != 2) {
-        GGML_LOG_DEBUG("%s: internal AllReduce only supports n_devices=2 (got %zu); "
-                       "falling back\n", __func__, n_devices);
+    if (n_devices < 2 || n_devices > GGML_CUDA_MAX_DEVICES) {
+        GGML_LOG_DEBUG("%s: internal AllReduce requires 2..%d devices (got %zu); "
+                       "falling back\n", __func__, GGML_CUDA_MAX_DEVICES, n_devices);
         return nullptr;
     }
 
@@ -480,6 +637,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
+        for (int s = 0; s < GGML_CUDA_AR_DECODE_SLOTS; ++s) {
+            if (cudaEventCreateWithFlags(&p->decode_ker[i][s], cudaEventDisableTiming) != cudaSuccess) {
+                GGML_LOG_ERROR("%s: cudaEventCreate for decode_ker failed for device %d slot %d\n",
+                               __func__, p->devices[i], s);
+                ggml_cuda_ar_pipeline_free(p);
+                return nullptr;
+            }
+        }
     }
 
     // Arrival ring: cache-line padded so each GPU's int is on its own line.
@@ -500,11 +665,28 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         return nullptr;
     }
 
+    const size_t decode_arrival_bytes =
+        (size_t)GGML_CUDA_AR_DECODE_SLOTS * n_devices *
+        GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+    if (p->decode_arrival.alloc(decode_arrival_bytes) != cudaSuccess) {
+        GGML_LOG_ERROR("%s: alloc for decode arrival ring failed (%zu bytes)\n",
+                       __func__, decode_arrival_bytes);
+        ggml_cuda_ar_pipeline_free(p);
+        return nullptr;
+    }
+    if (cudaMemset(p->decode_arrival.dev, 0, decode_arrival_bytes) != cudaSuccess) {
+        GGML_LOG_ERROR("%s: cudaMemset for decode arrival ring failed (%zu bytes)\n",
+                       __func__, decode_arrival_bytes);
+        ggml_cuda_ar_pipeline_free(p);
+        return nullptr;
+    }
+
     // Per-device pinned staging buffers -- POOL_SIZE-deep ring so the chunked-
     // kernel can write the next slot's data while the peer is still reading
     // the previous slot's. Indexed by (slot * buf_bytes) at the call site.
     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
-    const size_t host_buf_total = (size_t) GGML_CUDA_AR_POOL_SIZE * p->buf_bytes;
+    const size_t host_buf_total   = (size_t) GGML_CUDA_AR_POOL_SIZE * p->buf_bytes;
+    const size_t decode_buf_total = (size_t) GGML_CUDA_AR_DECODE_SLOTS * GGML_CUDA_AR_DECODE_MAX_BYTES;
     for (size_t i = 0; i < n_devices; ++i) {
         if (p->host_buf[i].alloc(host_buf_total) != cudaSuccess) {
             GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
@@ -512,25 +694,30 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
-    }
-
-    // Copy-engine path: pinned host staging + device scratch, sized for the
-    // largest tensor we accept on this path (GGML_CUDA_AR_COPY_MAX_BYTES).
-    // dev_tmp is single-buffered; cross-AR safety is enforced by an explicit
-    // cross-stream wait in copy_impl on the prior AR's add_kernel-done event.
-    for (size_t i = 0; i < n_devices; ++i) {
-        ggml_cuda_set_device(p->devices[i]);
-        if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
-            GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
-                           __func__, p->copy_bytes);
+        if (p->decode_buf[i].alloc(decode_buf_total) != cudaSuccess) {
+            GGML_LOG_ERROR("%s: alloc for decode staging failed (%zu bytes)\n",
+                           __func__, decode_buf_total);
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
-        if (cudaMalloc(reinterpret_cast<void **>(&p->dev_tmp[i]), p->copy_bytes) != cudaSuccess) {
-            GGML_LOG_ERROR("%s: cudaMalloc for copy scratch failed (%zu bytes) on device %d\n",
-                           __func__, p->copy_bytes, p->devices[i]);
-            ggml_cuda_ar_pipeline_free(p);
-            return nullptr;
+    }
+
+    // Copy-engine path (n_devices == 2 only): pinned host staging + device scratch.
+    if (n_devices == 2) {
+        for (size_t i = 0; i < n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
+                GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
+                               __func__, p->copy_bytes);
+                ggml_cuda_ar_pipeline_free(p);
+                return nullptr;
+            }
+            if (cudaMalloc(reinterpret_cast<void **>(&p->dev_tmp[i]), p->copy_bytes) != cudaSuccess) {
+                GGML_LOG_ERROR("%s: cudaMalloc for copy scratch failed (%zu bytes) on device %d\n",
+                               __func__, p->copy_bytes, p->devices[i]);
+                ggml_cuda_ar_pipeline_free(p);
+                return nullptr;
+            }
         }
     }
 
@@ -556,6 +743,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
 
     for (int i = 0; i < p->n_devices; ++i) {
         p->host_buf[i].free();
+        p->decode_buf[i].free();
         p->host_large[i].free();
         if (p->dev_tmp[i]) {
             ggml_cuda_set_device(p->devices[i]);
@@ -569,6 +757,9 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
             }
             if (p->ev_pool[i][s].h2d) { CUDA_CHECK(cudaEventDestroy(p->ev_pool[i][s].h2d)); }
             if (p->ev_pool[i][s].ker) { CUDA_CHECK(cudaEventDestroy(p->ev_pool[i][s].ker)); }
+        }
+        for (int s = 0; s < GGML_CUDA_AR_DECODE_SLOTS; ++s) {
+            if (p->decode_ker[i][s]) { CUDA_CHECK(cudaEventDestroy(p->decode_ker[i][s])); }
         }
         if (p->host_large_read_done[i]) {
             ggml_cuda_set_device(p->devices[i]);
@@ -584,6 +775,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         }
     }
     p->arrival.free();
+    p->decode_arrival.free();
     delete p;
 }
 
@@ -754,7 +946,7 @@ bool ggml_cuda_ar_allreduce(
     GGML_ASSERT(p != nullptr);
 
     const int n = p->n_devices;
-    GGML_ASSERT(n == 2);
+    GGML_ASSERT(n >= 2 && n <= GGML_CUDA_MAX_DEVICES);
 
     const ggml_type input_type = tensors[0]->type;
     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
@@ -787,6 +979,7 @@ bool ggml_cuda_ar_allreduce(
     // type's actual byte count.  No upper bound: copy_outer slices reductions
     // larger than copy_bytes into copy_bytes-sized pieces.
     const bool use_copy_engine =
+        n == 2 &&
         p->copy_threshold > 0 &&
         nbytes >= p->copy_threshold;
 
@@ -893,22 +1086,44 @@ bool ggml_cuda_ar_allreduce(
         const size_t max_chunk_elems = p->buf_bytes / type_size;
         const size_t input_type_size = ggml_type_size(input_type);
 
+        const bool use_decode_ring = nbytes <= GGML_CUDA_AR_DECODE_MAX_BYTES;
+
         // Chunked kernel path runs entirely on the caller's compute stream:
-        // since AR is a barrier here, same-stream ordering subsumes any
-        // cross-stream event handshake that the copy-engine path needs, and
-        // skips the cross-stream scheduling overhead that was hurting the
-        // small-tensor (tg) latency on the AR-stream variant.  Only ev.ker is
-        // still recorded at end-of-AR for acquire_slot's pool-wraparound check.
+        // small decode/verify ARs (<= 256 KB) use the 256-slot decode ring so the
+        // host never stalls on cudaEventSynchronize mid-token.
         for (int64_t chunk_start = 0; chunk_start < ne; chunk_start += (int64_t) max_chunk_elems) {
             const size_t remaining_elems = (size_t) (ne - chunk_start);
             const size_t chunk_elems = remaining_elems < max_chunk_elems ? remaining_elems : max_chunk_elems;
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
 
-            const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
-            const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
+            const ggml_cuda_ar_slot_info slot_tok = use_decode_ring
+                ? ggml_cuda_ar_acquire_decode_slot(p)
+                : ggml_cuda_ar_acquire_slot(p);
+            const int slot  = slot_tok.slot;
+            const int token = slot_tok.token;
+
+            const int n_blocks = (chunk_elems <= 4096) ? 1
+                               : (chunk_elems <= 16384 ? 2 : GGML_CUDA_AR_KERNEL_BLOCKS);
+
+            const size_t slot_stride = use_decode_ring ? GGML_CUDA_AR_DECODE_MAX_BYTES : p->buf_bytes;
+            const auto get_host_dev = [&](int r) -> uint8_t * {
+                return (use_decode_ring ? p->decode_buf[r].dev : p->host_buf[r].dev) + (size_t) slot * slot_stride;
+            };
+            const auto get_arr_ptr = [&](int r) -> int * {
+                return use_decode_ring
+                    ? ggml_cuda_ar_decode_arrival_ptr(p, slot, r)
+                    : ggml_cuda_ar_arrival_ptr(p, slot, r);
+            };
+
+            ggml_cuda_ar_n_args n_args{};
+            if (n > 2) {
+                for (int r = 0; r < n; ++r) {
+                    n_args.host_bufs[r] = get_host_dev(r);
+                    n_args.arrivals[r]  = get_arr_ptr(r);
+                }
+            }
 
             for (int i = 0; i < n; ++i) {
-                const int peer = 1 - i;  // valid for n == 2 only
                 ggml_cuda_set_device(p->devices[i]);
                 auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
                 GGML_ASSERT(cuda_ctx->device == p->devices[i]);
@@ -923,35 +1138,60 @@ bool ggml_cuda_ar_allreduce(
                     CUDA_CHECK(cudaMemsetAsync(data, 0, chunk_dst_bytes, stream));
                 }
 
+                if (n == 2) {
+                    const int peer = 1 - i;
 #define LAUNCH_AR_KERNEL(T_dst, T_wire) \
-                ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
-                    reinterpret_cast<const T_dst *>(data), \
-                    reinterpret_cast<T_dst *>(data), \
-                    reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
-                    reinterpret_cast<const T_wire *>(p->host_buf[peer].dev + (size_t) slot * p->buf_bytes), \
-                    static_cast<int>(chunk_elems), \
-                    ggml_cuda_ar_arrival_ptr(p, slot, i), \
-                    ggml_cuda_ar_arrival_ptr(p, slot, peer), \
-                    token)
+                    ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(n_blocks), dim3(256), 0, stream>>>( \
+                        reinterpret_cast<const T_dst *>(data), \
+                        reinterpret_cast<T_dst *>(data), \
+                        reinterpret_cast<T_wire *>(get_host_dev(i)), \
+                        reinterpret_cast<const T_wire *>(get_host_dev(peer)), \
+                        static_cast<int>(chunk_elems), \
+                        get_arr_ptr(i), \
+                        get_arr_ptr(peer), \
+                        token)
 
-                if (use_bf16) {
-                    GGML_ASSERT(input_type == GGML_TYPE_F32);
-                    LAUNCH_AR_KERNEL(float, nv_bfloat16);
-                } else {
-                    switch (input_type) {
-                        case GGML_TYPE_F32:  LAUNCH_AR_KERNEL(float,       float);       break;
-                        case GGML_TYPE_F16:  LAUNCH_AR_KERNEL(half,        half);        break;
-                        case GGML_TYPE_BF16: LAUNCH_AR_KERNEL(nv_bfloat16, nv_bfloat16); break;
-                        default: GGML_ASSERT(false);
+                    if (use_bf16) {
+                        GGML_ASSERT(input_type == GGML_TYPE_F32);
+                        LAUNCH_AR_KERNEL(float, nv_bfloat16);
+                    } else {
+                        switch (input_type) {
+                            case GGML_TYPE_F32:  LAUNCH_AR_KERNEL(float,       float);       break;
+                            case GGML_TYPE_F16:  LAUNCH_AR_KERNEL(half,        half);        break;
+                            case GGML_TYPE_BF16: LAUNCH_AR_KERNEL(nv_bfloat16, nv_bfloat16); break;
+                            default: GGML_ASSERT(false);
+                        }
                     }
-                }
-
 #undef LAUNCH_AR_KERNEL
-                CUDA_CHECK(cudaGetLastError());
+                } else {
+#define LAUNCH_AR_KERNEL_N(T_dst, T_wire) \
+                    ggml_cuda_ar_kernel_n<T_dst, T_wire><<<dim3(n_blocks), dim3(256), 0, stream>>>( \
+                        reinterpret_cast<const T_dst *>(data), \
+                        reinterpret_cast<T_dst *>(data), \
+                        reinterpret_cast<T_wire *>(get_host_dev(i)), \
+                        n_args, \
+                        static_cast<int>(chunk_elems), \
+                        get_arr_ptr(i), \
+                        i, \
+                        n, \
+                        token)
 
-                if (last_chunk) {
-                    CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+                    if (use_bf16) {
+                        GGML_ASSERT(input_type == GGML_TYPE_F32);
+                        LAUNCH_AR_KERNEL_N(float, nv_bfloat16);
+                    } else {
+                        switch (input_type) {
+                            case GGML_TYPE_F32:  LAUNCH_AR_KERNEL_N(float,       float);       break;
+                            case GGML_TYPE_F16:  LAUNCH_AR_KERNEL_N(half,        half);        break;
+                            case GGML_TYPE_BF16: LAUNCH_AR_KERNEL_N(nv_bfloat16, nv_bfloat16); break;
+                            default: GGML_ASSERT(false);
+                        }
+                    }
+#undef LAUNCH_AR_KERNEL_N
                 }
+
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaEventRecord(use_decode_ring ? p->decode_ker[i][slot] : p->ev_pool[i][slot].ker, stream));
             }
         }
     }

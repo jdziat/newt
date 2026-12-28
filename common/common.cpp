@@ -2203,11 +2203,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             LOG_ERR("%s: tensor parallelism: bring-up failed: %s\n", __func__, err.c_str());
             return;
         }
+        const char * tp_local_model     = std::getenv("LLAMA_TP_LOCAL_MODEL");
+        const bool   tp_use_local_model = tp_local_model && tp_local_model[0] != '\0' && tp_local_model[0] != '0';
         pimpl->tp_cfg.comm              = pimpl->tp_hub_comm.get();
         pimpl->tp_cfg.rank              = 0;
         pimpl->tp_cfg.n_ranks           = tc.n_ranks;
         pimpl->tp_cfg.shares            = params.tp_shares;
-        pimpl->tp_cfg.stream_to_workers = true;
+        pimpl->tp_cfg.stream_to_workers = !tp_use_local_model;
         mparams.tp                      = &pimpl->tp_cfg;
         mparams.load_mode               = LLAMA_LOAD_MODE_NONE; // shards are read through the read path
         // MTP: the workers size the same KDA snapshot rows (n_spec_rollback travels in the bring-up params); any other

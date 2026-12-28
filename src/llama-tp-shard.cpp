@@ -762,7 +762,7 @@ tp_shard tp_plan_shard(const std::string & name, const tp_tensor_shape & full, i
     if (q4x) {
         return q4x_plan(name, base, full, rank, shares, type, *q4x);
     }
-    if (base == "token_embd.weight") {
+    if (base == "token_embd.weight" || base == "per_layer_token_embd.weight") {
         s.absent = rank != 0;
         return s;
     }
