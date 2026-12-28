@@ -1144,20 +1144,6 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             cb(inpL, "engram_out", il);
         }
 
-        // DSpark target features: mean over the hc copies of the layer input
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
-            ggml_tensor * li = build_hc_mean(inpL);
-            if (il > prune_layer_id && n_slice_rows < n_slice_tokens) {
-                const int64_t offset = n_slice_tokens - n_slice_rows;
-                li = ggml_reshape_3d(ctx0, li, n_embd, n_slice_rows, n_stream);
-                li = ggml_pad_ext(ctx0, li, 0, 0, offset, 0, 0, 0, 0, 0);
-                li = ggml_reshape_2d(ctx0, li, n_embd, n_tokens);
-            }
-            res->t_layer_inp[il] = li;
-            cb(res->t_layer_inp[il], "layer_inp", il);
-            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
-        }
-
         ggml_tensor * residual = inpL;
         const hc_mixes attn_mix = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
 
@@ -1165,8 +1151,35 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cur = pre_prev ? build_hc_pre(inpL, pre_prev, il) : ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
         cb(cur, "hc_attn_pre", il);
 
+        const auto pad_layer_inp = [&](ggml_tensor * li) {
+            if (il > prune_layer_id && n_slice_rows < n_slice_tokens) {
+                const int64_t offset = n_slice_tokens - n_slice_rows;
+                li = ggml_reshape_3d(ctx0, li, n_embd, n_slice_rows, n_stream);
+                li = ggml_pad_ext(ctx0, li, 0, 0, offset, 0, 0, 0, 0, 0);
+                li = ggml_reshape_2d(ctx0, li, n_embd, n_tokens);
+            }
+            return li;
+        };
+
+        // DSpark / HyperDFlash2 target features:
+        //   - layer_input (default): unweighted mean over the 4 mHC copies (DSpark parity)
+        //   - hc_gated (HyperDFlash2): target's own learned dynamic mHC pre-collapse build_hc_pre(inpL, pre_prev, il)
+        const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
+            ggml_tensor * li = cparams.embeddings_layer_inp_hc_gated ? cur : build_hc_mean(inpL);
+            res->t_layer_inp[il] = pad_layer_inp(li);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
+
+        if (tap_layer_inp && cparams.embeddings_layer_inp_attn) {
+            res->t_layer_inp[il] = pad_layer_inp(cur);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il);
 
@@ -1226,6 +1239,29 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     }
 
     ggml_tensor * out_ids = inp41_ptr->inp_prune_keep ? inp41_ptr->inp_prune_keep : inp_out_ids;
+
+    // HyperDFlash2 post-final-norm tap (lid == n_layer == 40):
+    // Exposes the exact post-layer-39 collapsed + output_norm hidden state feeding lm_head
+    // across all n_tokens (before out_ids sub-selection) so slot1 never has to reconstruct L39.
+    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        if (n_slice_rows == 0) {
+            res->t_layer_inp[n_layer] = ggml_scale(ctx0, inp, 0.0f);
+            cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+            ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+        } else {
+            ggml_tensor * final_h = build_hc_pre(inpL, pre_prev, -1);
+            final_h = build_norm(final_h, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+            if (prune_layer_id >= 0 && n_slice_rows < n_slice_tokens) {
+                const int64_t offset = n_slice_tokens - n_slice_rows;
+                final_h = ggml_reshape_3d(ctx0, final_h, n_embd, n_slice_rows, n_stream);
+                final_h = ggml_pad_ext(ctx0, final_h, 0, 0, offset, 0, 0, 0, 0, 0);
+                final_h = ggml_reshape_2d(ctx0, final_h, n_embd, n_tokens);
+            }
+            res->t_layer_inp[n_layer] = final_h;
+            cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+            ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+        }
+    }
 
     if (n_outputs > 0) {
         if (out_ids) {

@@ -2168,7 +2168,7 @@ bool llama_context::set_embeddings_layer_inp_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
     // only the hyper-connection graphs have an attention input that differs from the layer input
-    if (value && model.arch != LLM_ARCH_QWEN4EXP) {
+    if (value && model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_DEEPSEEK41) {
         return false;
     }
 
@@ -2184,12 +2184,16 @@ bool llama_context::set_embeddings_layer_inp_attn(bool value) {
 bool llama_context::set_embeddings_layer_inp_hc_gated(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
-    // HyperDFlash gated residual reduction requires a hyper-connection target with hc_head weights
+    // HyperDFlash gated residual reduction requires a hyper-connection target:
+    //   - Qwen4Exp: learned hc_head_norm/down/up
+    //   - NemoChonk: learned hc_head_read
+    //   - DeepSeek-V4.1: learned dynamic per-layer mHC build_hc_pre(inpL, pre_prev, il)
     const bool has_qwen4_hc     = (model.arch == LLM_ARCH_QWEN4EXP &&
                                    model.hc_head_norm && model.hc_head_down && model.hc_head_up);
     const bool has_nemochonk_hc = (model.arch == LLM_ARCH_NEMOCHONK &&
                                    model.hc_head_read != nullptr);
-    if (value && !has_qwen4_hc && !has_nemochonk_hc) {
+    const bool has_dsv41_hc     = (model.arch == LLM_ARCH_DEEPSEEK41);
+    if (value && !has_qwen4_hc && !has_nemochonk_hc && !has_dsv41_hc) {
         return false;
     }
 

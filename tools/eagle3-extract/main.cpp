@@ -21,6 +21,7 @@ static constexpr int EAGLE3_MAX_LAYERS = 8;
 
 struct extract_params {
     std::string model_path;
+    std::vector<std::string> shard_paths; // optional extra shards (--ple / --shard, e.g. DeepSeek-V4.1 Engram GGUF)
     std::string data_path;      // JSONL input
     std::string output_path;    // .features output
     int32_t layer_indices[EAGLE3_MAX_LAYERS] = {-1, -1, -1, -1, -1, -1, -1, -1};
@@ -28,6 +29,7 @@ struct extract_params {
     int32_t n_ctx       = 2048;
     int32_t n_gpu_layers = -1;  // auto (offload all)
     int32_t n_batch     = 512;
+    bool    flash_attn  = false;
     std::string target_feature_tap; // "", "layer_input", "attn_input", or "hc_gated" (HyperDFlash)
 };
 
@@ -36,12 +38,14 @@ static void print_usage(const char * argv0) {
     fprintf(stderr, "Usage: %s [options]\n\n", argv0);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  --model PATH         path to target model GGUF (required)\n");
+    fprintf(stderr, "  --ple/--shard PATH   extra GGUF shard(s), comma-separated (e.g. DeepSeek-V4.1 Engram)\n");
     fprintf(stderr, "  --data PATH          path to JSONL training data (required)\n");
     fprintf(stderr, "  --output PATH        path for output .features file (required)\n");
     fprintf(stderr, "  --layers L0,L1,...    comma-separated layer indices, 1-%d layers (default: auto 3)\n", EAGLE3_MAX_LAYERS);
     fprintf(stderr, "  --ctx-size N         context size (default: 2048)\n");
     fprintf(stderr, "  --n-gpu-layers N         GPU layers to offload (default: all)\n");
     fprintf(stderr, "  --batch-size N           batch size for processing (default: 512)\n");
+    fprintf(stderr, "  --flash-attn             enable Flash Attention during extraction\n");
     fprintf(stderr, "  --target-feature-tap T   tap layer_inp via layer_input|attn_input|hc_gated (HyperDFlash)\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Auto layer selection: picks layers at 1/4, 1/2, 3/4 of model depth.\n");
@@ -62,6 +66,18 @@ static bool parse_args(int argc, char ** argv, extract_params & params) {
 
         if (arg == "--model" && i + 1 < argc) {
             params.model_path = argv[++i];
+        } else if ((arg == "--ple" || arg == "--shard") && i + 1 < argc) {
+            std::string csv = argv[++i];
+            size_t start = 0;
+            while (start < csv.size()) {
+                size_t comma = csv.find(',', start);
+                std::string item = (comma == std::string::npos) ? csv.substr(start) : csv.substr(start, comma - start);
+                if (!item.empty()) {
+                    params.shard_paths.push_back(std::move(item));
+                }
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
         } else if (arg == "--data" && i + 1 < argc) {
             params.data_path = argv[++i];
         } else if (arg == "--output" && i + 1 < argc) {
@@ -91,6 +107,8 @@ static bool parse_args(int argc, char ** argv, extract_params & params) {
             params.n_gpu_layers = std::atoi(argv[++i]);
         } else if (arg == "--batch-size" && i + 1 < argc) {
             params.n_batch = std::atoi(argv[++i]);
+        } else if (arg == "--flash-attn" || arg == "-fa") {
+            params.flash_attn = true;
         } else if (arg == "--target-feature-tap" && i + 1 < argc) {
             const char * tap = argv[++i];
             if (std::strcmp(tap, "layer_input") != 0 &&
@@ -192,7 +210,18 @@ int main(int argc, char ** argv) {
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = params.n_gpu_layers;
 
-    llama_model * model = llama_model_load_from_file(params.model_path.c_str(), mparams);
+    llama_model * model = nullptr;
+    if (params.shard_paths.empty()) {
+        model = llama_model_load_from_file(params.model_path.c_str(), mparams);
+    } else {
+        std::vector<const char *> c_paths;
+        c_paths.reserve(1 + params.shard_paths.size());
+        c_paths.push_back(params.model_path.c_str());
+        for (const auto & sp : params.shard_paths) {
+            c_paths.push_back(sp.c_str());
+        }
+        model = llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+    }
     if (!model) {
         fprintf(stderr, "error: failed to load model\n");
         return 1;
@@ -245,6 +274,9 @@ int main(int argc, char ** argv) {
     // Setting n_ubatch = n_batch lets a single forward process the whole batch.
     cparams.n_ubatch = params.n_batch;
     cparams.embeddings = true;  // need hidden state access
+    if (params.flash_attn) {
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
 
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
