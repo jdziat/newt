@@ -961,6 +961,10 @@ void llama_memory_hybrid_idx_context::mark_kpool_skipped() const {
     }
 }
 
+bool llama_memory_hybrid_idx_context::has_any_pool_tombstones() const {
+    return mem != nullptr && mem->has_any_pool_tombstones();
+}
+
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-cls-v2.h"
 #include "llama-impl.h"
 
 #include "../llama-kv-cache.h"
@@ -2494,7 +2495,17 @@ public:
 
     static bool want_dense_bypass(const llama_memory_hybrid_idx_context * mctx, uint32_t n_pool_dense_max) {
         static const bool no_qsa_dense_bypass = (std::getenv("LLAMA_NO_QSA_DENSE_BYPASS") != nullptr);
-        return !no_qsa_dense_bypass && n_pool_dense_max > 0 && mctx->get_n_kpool_ub() <= n_pool_dense_max;
+        return !no_qsa_dense_bypass && n_pool_dense_max > 0 &&
+               !mctx->has_any_pool_tombstones() &&
+               mctx->get_n_kpool_ub() <= n_pool_dense_max;
+    }
+
+    static uint32_t effective_top_k_pools(uint32_t base_top_k_pools, uint32_t n_pool_active, uint32_t n_pool_padded) {
+        static const bool adaptive_topk = (std::getenv("LLAMA_QSA_ADAPTIVE_TOPK") != nullptr);
+        const uint32_t budget = adaptive_topk
+                ? llama_adaptive_qsa_top_k_pools(base_top_k_pools, n_pool_active)
+                : base_top_k_pools;
+        return std::min<uint32_t>(n_pool_padded, std::max<uint32_t>(1, budget));
     }
 
     void set_input(const llama_ubatch * ubatch) override {
@@ -2598,6 +2609,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
+        res &= n_top_pool        == effective_top_k_pools(n_pool_dense_max, mctx->get_n_kpool_ub(), mctx->get_n_kpool());
         res &= n_group           == sel_group(params.cparams, params.ubatch);
 
         return res;
@@ -2637,6 +2649,7 @@ public:
     const uint32_t kpool;
     const uint32_t n_pool_dense_max = 0;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
+    uint32_t n_top_pool = 0; // active top-k pool budget (supports adaptive QSA widening)
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
@@ -2677,8 +2690,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
-    // the top blocks plus the tail
-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+    // the top blocks (with optional adaptive QSA widening) plus the tail
+    inp->n_top_pool = llm_graph_input_kpool::effective_top_k_pools(
+            hparams.indexer_top_k / kpool, mctx_hyb->get_n_kpool_ub(), n_pool);
+    inp->n_sel = kpool*inp->n_top_pool + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
@@ -2711,8 +2726,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     }
 
     // padded as build_attn_inp_no_cache() does, the padded cells are never selected
-    inp->n_kv  = GGML_PAD(n_tokens, 256);
-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+    inp->n_kv       = GGML_PAD(n_tokens, 256);
+    inp->n_top_pool = llm_graph_input_kpool::effective_top_k_pools(hparams.indexer_top_k / kpool, n_pool, n_pool);
+    inp->n_sel      = kpool*inp->n_top_pool + kpool - 1;
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -2882,7 +2898,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+    const int64_t n_top_pool = inp_kpool->n_top_pool > 0
+            ? (int64_t) inp_kpool->n_top_pool
+            : std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
