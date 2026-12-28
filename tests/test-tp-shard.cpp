@@ -1800,6 +1800,33 @@ int main(int argc, char ** argv) {
     test_dsv4_numeric_reassembly();
     test_dsv4_every_tensor_has_a_rule();
     test_dsv4_loader();
+    {
+        // DeepSeek-V4/V4.1 LLAMA_TP_REPLICATE_OUTPUT=1: rank 0 holds full output.weight, workers absent
+        const auto out_shape = mk_shape({5120, 129280}, GGML_TYPE_Q8_0);
+#ifdef _WIN32
+        _putenv_s("LLAMA_TP_REPLICATE_OUTPUT", "1");
+#else
+        setenv("LLAMA_TP_REPLICATE_OUTPUT", "1", 1);
+#endif
+        for (int r = 0; r < 3; ++r) {
+            tp_shard s = tp_plan_shard("output.weight", out_shape, r, {1, 1, 1}, GGML_TYPE_Q8_0, 64, 40, 8);
+            CHECK(s.kind == tp_split::NONE, "dsv4 rep_out rank %d kind must be NONE", r);
+            CHECK(s.absent == (r != 0), "dsv4 rep_out rank %d absent=%d", r, (int) s.absent);
+            if (r == 0) {
+                auto sh = tp_shard_shape(s, out_shape);
+                CHECK(sh.ne[0] == 5120 && sh.ne[1] == 129280, "dsv4 rep_out rank 0 must keep full vocab");
+            } else {
+                CHECK(tp_shard_nbytes(s, out_shape) == 0, "dsv4 rep_out worker rank %d must have 0 bytes", r);
+            }
+        }
+#ifdef _WIN32
+        _putenv_s("LLAMA_TP_REPLICATE_OUTPUT", "");
+#else
+        unsetenv("LLAMA_TP_REPLICATE_OUTPUT");
+#endif
+        tp_shard s0 = tp_plan_shard("output.weight", out_shape, 0, {1, 1, 1}, GGML_TYPE_Q8_0, 64, 40, 8);
+        CHECK(s0.kind == tp_split::VOCAB && !s0.absent, "dsv4 default output.weight must be VOCAB sharded");
+    }
 
     if (!gguf_path()) {
         printf("test_loader_*: SKIP (GLM_DSA_TEST_GGUF not set)\n");

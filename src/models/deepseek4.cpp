@@ -2092,9 +2092,16 @@ ggml_tensor * build_dsv4_model_graph(const dsv4_graph_ctx & g_in, ggml_tensor * 
     if (out_ids) {
         cur = ggml_get_rows(ctx0, cur, out_ids);
     }
+    const char * rep_out_env = std::getenv("LLAMA_TP_REPLICATE_OUTPUT");
+    const bool   rep_out     = rep_out_env && rep_out_env[0] == '1';
+    if (g.tp && g.tp->rank != 0 && !g.training &&
+        (rep_out || !m.output || m.output->ne[1] == (int64_t) m.vocab.n_tokens())) {
+        ggml_build_forward_expand(g.gf, cur);
+        return nullptr;
+    }
     ggml_tensor * head_in = dsv4_tp_enter(g, build_dsv4_norm(g, cur, m.output_norm), (int) hp.n_layer(), 0);   // the head is cut by vocab rows
     ggml_tensor * logits = ggml_mul_mat(ctx0, m.output, head_in);                                                // [n_vocab, n_out] F32
-    if (g.tp) {
+    if (g.tp && m.output && m.output->ne[1] < (int64_t) m.vocab.n_tokens()) {
         // output.weight is cut by vocab rows (tp_plan_shard VOCAB): this rank's logits are its slice; rank 0 gets the full row in vocab order. Training: EVERY rank needs the
         // full logits (the loss is replicated), and the backward of the gather hands each rank its rows.
         logits = g.training ? tp_logits_all(ctx0, logits, (int64_t) m.vocab.n_tokens(), g.tp) : tp_allgather_logits(ctx0, logits, (int64_t) m.vocab.n_tokens(), g.tp);
@@ -2938,9 +2945,13 @@ llm_build_deepseek4::llm_build_deepseek4(const llama_model & model, const llm_gr
     for (const auto & [il, ids] : moe_idx) {
         res->t_moe_topk[il] = ids;   // marked as outputs by set_outputs(); read back in llama_context::process_ubatch
     }
-    cb(logits, "result_output", -1);
-    res->t_logits = logits;
-    ggml_build_forward_expand(gf, logits);
+    if (logits) {
+        cb(logits, "result_output", -1);
+        res->t_logits = logits;
+        ggml_build_forward_expand(gf, logits);
+    } else {
+        res->t_logits = nullptr;
+    }
     if (want_dspark) {
         ggml_tensor * hid = build_dsv4_dspark_hidden(g, layer_out, {}, &taps);
         res->t_embd_raw = out_ids ? ggml_get_rows(ctx0, hid, out_ids) : hid;
