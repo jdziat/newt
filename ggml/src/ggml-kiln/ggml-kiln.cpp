@@ -338,7 +338,6 @@ struct kiln_kernel_table {
     int add_scale_f32        = -1;
     int cpy_transpose_f32    = -1;
     int cpy_transpose_32x32_f32 = -1;
-    int gdn_conv_batch4_silu_vec4_f32 = -1;
     int dsv4_moe_wsum_2048_t1_f32 = -1;
     int mul_mat_w32_bf16_r2_w1 = -1;
     int hc_down_inject_silu_pq4_1_q8_r2_w1 = -1;
@@ -1323,7 +1322,6 @@ static bool init_device_state_locked(kiln_device_state * state) {
                                    cur_kname == "flash_attn_ext_f32" ||
                                    cur_kname == "cpy_transpose_f32" ||
                                    cur_kname == "cpy_transpose_32x32_f32" ||
-                                   cur_kname == "gdn_conv_batch4_silu_vec4_f32" ||
                                    cur_kname == "dsv4_moe_wsum_2048_t1_f32" ||
                                    cur_kname == "mul_mat_w32_bf16_r2_w1" ||
                                    cur_kname == "hc_down_inject_silu_pq4_1_q8_r2_w1" ||
@@ -1835,7 +1833,6 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.gdn_conv_step4_silu_f32    = find_opt_k("gdn_conv_step4_silu_f32");
     state->kernels.gdn_conv_batch4_silu_f32   = find_opt_k("gdn_conv_batch4_silu_f32");
     state->kernels.cpy_transpose_32x32_f32            = find_opt_k("cpy_transpose_32x32_f32");
-    state->kernels.gdn_conv_batch4_silu_vec4_f32      = find_opt_k("gdn_conv_batch4_silu_vec4_f32");
     state->kernels.dsv4_moe_wsum_2048_t1_f32          = find_opt_k("dsv4_moe_wsum_2048_t1_f32");
     state->kernels.mul_mat_w32_bf16_r2_w1             = find_opt_k("mul_mat_w32_bf16_r2_w1");
     state->kernels.hc_down_inject_silu_pq4_1_q8_r2_w1 = find_opt_k("hc_down_inject_silu_pq4_1_q8_r2_w1");
