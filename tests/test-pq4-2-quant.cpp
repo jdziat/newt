@@ -33,10 +33,48 @@ int main() {
     const int64_t ncol = 512;
     const int64_t ntot = nrow * ncol;
 
-    // 0. Verify ABI sizes & canonical Rademacher mask properties
-    if (sizeof(block_pq4_2) != 144 || ggml_type_size(GGML_TYPE_PQ4_2) != 144 || ggml_blck_size(GGML_TYPE_PQ4_2) != 256) {
-        std::fprintf(stderr, "FAIL: unexpected PQ4_2 ABI size/blck\n");
+    // 0. Verify ABI sizes, enum value, and row validation
+    if ((int) GGML_TYPE_PQ4_2 != 210 ||
+        sizeof(block_pq4_2) != 144 ||
+        ggml_type_size(GGML_TYPE_PQ4_2) != 144 ||
+        ggml_blck_size(GGML_TYPE_PQ4_2) != 256) {
+        std::fprintf(stderr, "FAIL: unexpected PQ4_2 ABI enum/size/blck\n");
         return 1;
+    }
+    {
+        std::vector<float> tmp_w(2 * QK_PQ4_2, 0.25f);
+        std::vector<block_pq4_2> vblk(2);
+        quantize_row_pq4_2_ref(tmp_w.data(), vblk.data(), 2 * QK_PQ4_2);
+        if (!ggml_validate_row_data(GGML_TYPE_PQ4_2, vblk.data(), sizeof(block_pq4_2)) ||
+            !ggml_validate_row_data(GGML_TYPE_PQ4_2, vblk.data(), 2 * sizeof(block_pq4_2))) {
+            std::fprintf(stderr, "FAIL: ggml_validate_row_data rejected valid PQ4_2 row\n");
+            return 1;
+        }
+        if (ggml_validate_row_data(GGML_TYPE_PQ4_2, vblk.data(), sizeof(block_pq4_2) - 1) ||
+            ggml_validate_row_data(GGML_TYPE_PQ4_2, vblk.data(), sizeof(block_pq4_2) + 1) ||
+            ggml_validate_row_data(GGML_TYPE_PQ4_2, vblk.data(), 1)) {
+            std::fprintf(stderr, "FAIL: ggml_validate_row_data accepted truncated/non-multiple PQ4_2 row\n");
+            return 1;
+        }
+        const float bad_f32[] = {
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+        };
+        for (float bad : bad_f32) {
+            block_pq4_2 b0 = vblk[0];
+            b0.d[0] = bad;
+            if (ggml_validate_row_data(GGML_TYPE_PQ4_2, &b0, sizeof(block_pq4_2))) {
+                std::fprintf(stderr, "FAIL: ggml_validate_row_data accepted bad d[0]=%f\n", bad);
+                return 1;
+            }
+            block_pq4_2 b1 = vblk[0];
+            b1.d[1] = bad;
+            if (ggml_validate_row_data(GGML_TYPE_PQ4_2, &b1, sizeof(block_pq4_2))) {
+                std::fprintf(stderr, "FAIL: ggml_validate_row_data accepted bad d[1]=%f\n", bad);
+                return 1;
+            }
+        }
     }
 
     // 1. Unweighted SQNR across Gaussian, Biased, Periodic/RoPE, Heavy-Tail, Laplace
@@ -318,23 +356,147 @@ int main() {
                 }
             }
 
-            // 5b. Dense MUL_MAT: decode (M=1 -> w32_r2), verify (M=16 -> wmma_64x32), prefill (M=64 -> wmma_128x64)
-            const struct { const char * name; int64_t K; int64_t N; int64_t M; } mm_cases[] = {
-                { "mul_mat_M1_w32_r2",    512, 256,  1 },
-                { "mul_mat_M16_wmma64",   512, 256, 16 },
-                { "mul_mat_M64_wmma128",  512, 640, 64 },
+            auto eval_case_multi = [&](auto build_fn, const char * label, double min_cos, double max_rel_l2) -> bool {
+                auto run_one = [&](ggml_backend_t be, std::vector<float> & out_vec) -> bool {
+                    struct ggml_init_params p = { 96 * 1024 * 1024, nullptr, true };
+                    struct ggml_context * ctx = ggml_init(p);
+                    std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> init_data;
+                    std::vector<ggml_tensor *> outs = build_fn(ctx, init_data);
+                    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+                    for (ggml_tensor * o : outs) {
+                        ggml_build_forward_expand(gf, o);
+                    }
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+                    if (!buf) {
+                        std::fprintf(stderr, "FAIL [%s]: backend %s buffer allocation failed\n",
+                                     label, ggml_backend_name(be));
+                        ggml_free(ctx);
+                        return false;
+                    }
+                    for (auto & kv : init_data) {
+                        ggml_backend_tensor_set(kv.first, kv.second.data(), 0, kv.second.size());
+                    }
+                    const enum ggml_status st = ggml_backend_graph_compute(be, gf);
+                    if (st != GGML_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "FAIL [%s]: backend %s graph compute failed (status=%d)\n",
+                                     label, ggml_backend_name(be), (int) st);
+                        ggml_backend_buffer_free(buf);
+                        ggml_free(ctx);
+                        return false;
+                    }
+                    out_vec.clear();
+                    for (ggml_tensor * o : outs) {
+                        const size_t n = (size_t) ggml_nelements(o);
+                        const size_t off = out_vec.size();
+                        out_vec.resize(off + n);
+                        ggml_backend_tensor_get(o, out_vec.data() + off, 0, n * sizeof(float));
+                    }
+                    ggml_backend_buffer_free(buf);
+                    ggml_free(ctx);
+                    return true;
+                };
+                std::vector<float> ref, got;
+                if (!run_one(cpu, ref) || !run_one(gpu, got)) {
+                    return false;
+                }
+                return check_vec(label, ref, got, min_cos, max_rel_l2);
+            };
+
+            // 5b. Dense MUL_MAT across decode, multi-token verify, and prefill paths
+            const struct { const char * name; int64_t K; int64_t N; int64_t M; int64_t ne2; } mm_cases[] = {
+                { "mul_mat_M1_vec1",      1024,  64,  1, 1 },
+                { "mul_mat_M1_r2_w1",     1024, 192,  1, 1 },
+                { "mul_mat_M1_k512_r4",    512, 512,  1, 1 },
+                { "mul_mat_M1_r2_wg128",  1024, 512,  1, 1 },
+                { "mul_mat_M1_r2_oddK",    768, 512,  1, 1 },
+                { "mul_mat_M1_r2_3d",      512, 256,  1, 2 },
+                { "mul_mat_M5_m8",        1024, 256,  5, 1 },
+                { "mul_mat_M7_m8_oddK",    768, 256,  7, 1 },
+                { "mul_mat_M12_verify",    512, 256, 12, 1 },
+                { "mul_mat_M16_wmma64",    512, 256, 16, 1 },
+                { "mul_mat_M64_wmma128",   512, 640, 64, 1 },
             };
             for (const auto & mc : mm_cases) {
-                auto w_bytes = make_pq4_2_bytes(mc.K, mc.N);
-                auto x_bytes = make_f32_bytes(mc.K * mc.M);
+                auto w_bytes = make_pq4_2_bytes(mc.K, mc.N, mc.ne2);
+                auto x_bytes = make_f32_bytes(mc.K * mc.M * mc.ne2);
                 if (!eval_case([&](ggml_context * ctx, auto & init_data) {
-                        ggml_tensor * W = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, mc.K, mc.N);
-                        ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mc.K, mc.M);
+                        ggml_tensor * W = (mc.ne2 == 1)
+                            ? ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, mc.K, mc.N)
+                            : ggml_new_tensor_3d(ctx, GGML_TYPE_PQ4_2, mc.K, mc.N, mc.ne2);
+                        ggml_tensor * X = (mc.ne2 == 1)
+                            ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mc.K, mc.M)
+                            : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, mc.K, mc.M, mc.ne2);
                         init_data.push_back({ W, w_bytes });
                         init_data.push_back({ X, x_bytes });
                         return ggml_mul_mat(ctx, W, X);
                     }, mc.name, 0.9990, 0.04)) {
                     return 1;
+                }
+            }
+
+            // 5b2. Fused dense MUL_MAT + SCALE + SILU (Pattern 7A vec1/r2_w1)
+            {
+                const int64_t K = 1024, N = 128, M = 1;
+                auto w_bytes = make_pq4_2_bytes(K, N);
+                auto x_bytes = make_f32_bytes(K * M);
+                if (!eval_case([&](ggml_context * ctx, auto & init_data) {
+                        ggml_tensor * W = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, K, N);
+                        ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
+                        init_data.push_back({ W, w_bytes });
+                        init_data.push_back({ X, x_bytes });
+                        return ggml_silu(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, W, X), 0.125f));
+                    }, "fused_mm_scale_silu", 0.9990, 0.04)) {
+                    return 1;
+                }
+            }
+
+            // 5b3. Fused dense MUL_MAT + SWIGLU (mul_mat_glu_pq4_2_q8)
+            {
+                const int64_t K = 1024, N = 256, M = 1;
+                auto wg_bytes = make_pq4_2_bytes(K, N);
+                auto wu_bytes = make_pq4_2_bytes(K, N);
+                auto x_bytes  = make_f32_bytes(K * M);
+                if (!eval_case([&](ggml_context * ctx, auto & init_data) {
+                        ggml_tensor * WG = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, K, N);
+                        ggml_tensor * WU = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, K, N);
+                        ggml_tensor * X  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
+                        init_data.push_back({ WG, wg_bytes });
+                        init_data.push_back({ WU, wu_bytes });
+                        init_data.push_back({ X, x_bytes });
+                        ggml_tensor * g = ggml_mul_mat(ctx, WG, X);
+                        ggml_tensor * u = ggml_mul_mat(ctx, WU, X);
+                        return ggml_swiglu_split(ctx, g, u);
+                    }, "fused_dense_glu_M1", 0.9985, 0.05)) {
+                    return 1;
+                }
+            }
+
+            // 5b4. Fused 3-output and 4-output QKV across M=1 (r2), M=5 (m8), M=16 (wmma64), M=64 (wmma128)
+            {
+                const struct { const char * name; int cnt; int64_t K; int64_t M; int64_t ns[4]; } qkv_cases[] = {
+                    { "qkv3_M1_r2",       3, 512,  1, { 192, 128, 128,   0 } },
+                    { "qkv4_M1_r2",       4, 512,  1, { 256, 128, 128,  64 } },
+                    { "qkv4_M5_m8",       4, 512,  5, { 256, 128, 128,  64 } },
+                    { "qkv4_M16_wmma64",  4, 512, 16, { 256, 128, 128,  64 } },
+                    { "qkv4_M64_wmma128", 4, 512, 64, { 256, 128, 128, 128 } },
+                };
+                for (const auto & qc : qkv_cases) {
+                    std::vector<uint8_t> wb[4];
+                    for (int k = 0; k < qc.cnt; ++k) wb[k] = make_pq4_2_bytes(qc.K, qc.ns[k]);
+                    auto xb = make_f32_bytes(qc.K * qc.M);
+                    if (!eval_case_multi([&](ggml_context * ctx, auto & init_data) {
+                            ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, qc.K, qc.M);
+                            init_data.push_back({ X, xb });
+                            std::vector<ggml_tensor *> outs;
+                            for (int k = 0; k < qc.cnt; ++k) {
+                                ggml_tensor * W = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, qc.K, qc.ns[k]);
+                                init_data.push_back({ W, wb[k] });
+                                outs.push_back(ggml_mul_mat(ctx, W, X));
+                            }
+                            return outs;
+                        }, qc.name, 0.9990, 0.04)) {
+                        return 1;
+                    }
                 }
             }
 
@@ -377,11 +539,11 @@ int main() {
                 }
             }
 
-            // 5e. MoE MUL_MAT_ID: decode (T=1 -> id_w32_r2), prefill (T=24 -> wmma_64x32),
-            //     fused MoE GLU (T=24 -> 32x32, T=72 -> 64x64)
-            const int64_t moe_toks[] = { 1, 24, 72 };
+            // 5e. MoE MUL_MAT_ID: decode (T=1), verify (T=5, T=12), prefill (T=24, T=72)
+            const int64_t moe_toks[] = { 1, 5, 12, 24, 72 };
             for (int64_t T : moe_toks) {
-                const int64_t K = 512, N = 128, n_exp = 8, n_used = 2;
+                const int64_t K = (T == 1) ? 768 : 512;
+                const int64_t N = 128, n_exp = 8, n_used = 2;
                 auto wg_bytes = make_pq4_2_bytes(K, N, n_exp);
                 auto wu_bytes = make_pq4_2_bytes(K, N, n_exp);
                 auto x_bytes  = make_f32_bytes(K * T);
@@ -421,6 +583,235 @@ int main() {
                     }, lbl, 0.9985, 0.05)) {
                         return 1;
                     }
+                }
+            }
+
+            auto eval_case_ordered = [&](auto build_fn, const char * label, double min_cos, double max_rel_l2) -> bool {
+                auto run_one = [&](ggml_backend_t be, std::vector<float> & out_vec) -> bool {
+                    struct ggml_init_params p = { 96 * 1024 * 1024, nullptr, true };
+                    struct ggml_context * ctx = ggml_init(p);
+                    std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> init_data;
+                    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+                    ggml_tensor * res = build_fn(ctx, gf, init_data);
+                    ggml_build_forward_expand(gf, res);
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+                    if (!buf) {
+                        std::fprintf(stderr, "FAIL [%s]: backend %s buffer allocation failed\n",
+                                     label, ggml_backend_name(be));
+                        ggml_free(ctx);
+                        return false;
+                    }
+                    for (auto & kv : init_data) {
+                        ggml_backend_tensor_set(kv.first, kv.second.data(), 0, kv.second.size());
+                    }
+                    const enum ggml_status st = ggml_backend_graph_compute(be, gf);
+                    if (st != GGML_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "FAIL [%s]: backend %s graph compute failed (status=%d)\n",
+                                     label, ggml_backend_name(be), (int) st);
+                        ggml_backend_buffer_free(buf);
+                        ggml_free(ctx);
+                        return false;
+                    }
+                    out_vec.resize(ggml_nelements(res));
+                    ggml_backend_tensor_get(res, out_vec.data(), 0, out_vec.size() * sizeof(float));
+                    ggml_backend_buffer_free(buf);
+                    ggml_free(ctx);
+                    return true;
+                };
+                std::vector<float> ref, got;
+                if (!run_one(cpu, ref) || !run_one(gpu, got)) {
+                    return false;
+                }
+                return check_vec(label, ref, got, min_cos, max_rel_l2);
+            };
+
+            // 5f. MoE Pattern 19D (K=512 bias + super-expert blend via id_k512_r8_lds)
+            {
+                const int64_t K = 512, N = 256, n_exp = 8, n_used = 4, n_se = 2;
+                auto w_bytes   = make_pq4_2_bytes(K, N, n_exp);
+                auto sew_bytes = make_pq4_2_bytes(K, N, n_se);
+                auto x_bytes   = make_f32_bytes(K);
+                auto b_bytes   = make_f32_bytes(N * n_exp, 0.25f);
+                std::vector<uint8_t> ids_bytes(n_used * sizeof(int32_t));
+                std::vector<uint8_t> seids_bytes(n_se * sizeof(int32_t));
+                int32_t * ip = reinterpret_cast<int32_t *>(ids_bytes.data());
+                ip[0] = 1; ip[1] = 2; ip[2] = 5; ip[3] = 7;
+                int32_t * sp = reinterpret_cast<int32_t *>(seids_bytes.data());
+                sp[0] = 2; sp[1] = 6;
+                if (!eval_case_ordered([&](ggml_context * ctx, ggml_cgraph * gf, auto & init_data) {
+                        ggml_tensor * W     = ggml_new_tensor_3d(ctx, GGML_TYPE_PQ4_2, K, N, n_exp);
+                        ggml_tensor * SEW   = ggml_new_tensor_3d(ctx, GGML_TYPE_PQ4_2, K, N, n_se);
+                        ggml_tensor * X     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, 1);
+                        ggml_tensor * B     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, n_exp);
+                        ggml_tensor * IDS   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+                        ggml_tensor * SEIDS = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_se);
+                        init_data.push_back({ W, w_bytes });
+                        init_data.push_back({ SEW, sew_bytes });
+                        init_data.push_back({ X, x_bytes });
+                        init_data.push_back({ B, b_bytes });
+                        init_data.push_back({ IDS, ids_bytes });
+                        init_data.push_back({ SEIDS, seids_bytes });
+                        ggml_tensor * mm     = ggml_mul_mat_id(ctx, W, X, IDS);
+                        ggml_tensor * id1    = ggml_reshape_1d(ctx, IDS, n_used);
+                        ggml_tensor * br     = ggml_get_rows(ctx, B, id1);
+                        ggml_tensor * b3     = ggml_reshape_3d(ctx, br, N, n_used, 1);
+                        ggml_tensor * y_base = ggml_add(ctx, mm, b3);
+                        ggml_tensor * se_s   = ggml_super_expert_route_ids(ctx, IDS, SEIDS);
+                        ggml_tensor * y_se   = ggml_mul_mat_id(ctx, SEW, X, se_s);
+                        ggml_tensor * se_m   = ggml_super_expert_route_mask(ctx, IDS, SEIDS);
+                        ggml_tensor * m1     = ggml_mul(ctx, y_se, se_m);
+                        ggml_tensor * inv_m  = ggml_scale_bias(ctx, se_m, -1.0f, 1.0f);
+                        ggml_tensor * m2     = ggml_mul(ctx, y_base, inv_m);
+                        ggml_tensor * out    = ggml_add(ctx, m1, m2);
+                        ggml_build_forward_expand(gf, y_base);
+                        ggml_build_forward_expand(gf, y_se);
+                        ggml_build_forward_expand(gf, m1);
+                        ggml_build_forward_expand(gf, m2);
+                        return out;
+                    }, "moe_p19d_k512_se", 0.9990, 0.04)) {
+                    return 1;
+                }
+            }
+
+            // 5g. MoE Pattern 19E (K=1024 fused gate+up+bias+SE+SiLU via id_glu_bias_se_r2)
+            {
+                const int64_t K = 1024, N = 128, n_exp = 8, n_used = 4, n_se = 2;
+                auto wg_bytes   = make_pq4_2_bytes(K, N, n_exp);
+                auto wu_bytes   = make_pq4_2_bytes(K, N, n_exp);
+                auto seg_bytes  = make_pq4_2_bytes(K, N, n_se);
+                auto seu_bytes  = make_pq4_2_bytes(K, N, n_se);
+                auto x_bytes    = make_f32_bytes(K);
+                auto bg_bytes   = make_f32_bytes(N * n_exp, 0.25f);
+                auto bu_bytes   = make_f32_bytes(N * n_exp, 0.25f);
+                std::vector<uint8_t> ids_bytes(n_used * sizeof(int32_t));
+                std::vector<uint8_t> seids_bytes(n_se * sizeof(int32_t));
+                int32_t * ip = reinterpret_cast<int32_t *>(ids_bytes.data());
+                ip[0] = 0; ip[1] = 2; ip[2] = 4; ip[3] = 7;
+                int32_t * sp = reinterpret_cast<int32_t *>(seids_bytes.data());
+                sp[0] = 2; sp[1] = 6;
+                if (!eval_case_ordered([&](ggml_context * ctx, ggml_cgraph * gf, auto & init_data) {
+                        ggml_tensor * WG    = ggml_new_tensor_3d(ctx, GGML_TYPE_PQ4_2, K, N, n_exp);
+                        ggml_tensor * WU    = ggml_new_tensor_3d(ctx, GGML_TYPE_PQ4_2, K, N, n_exp);
+                        ggml_tensor * SEG   = ggml_new_tensor_3d(ctx, GGML_TYPE_PQ4_2, K, N, n_se);
+                        ggml_tensor * SEU   = ggml_new_tensor_3d(ctx, GGML_TYPE_PQ4_2, K, N, n_se);
+                        ggml_tensor * X     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, 1);
+                        ggml_tensor * BG    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, n_exp);
+                        ggml_tensor * BU    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, n_exp);
+                        ggml_tensor * IDS   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+                        ggml_tensor * SEIDS = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_se);
+                        init_data.push_back({ WG, wg_bytes });
+                        init_data.push_back({ WU, wu_bytes });
+                        init_data.push_back({ SEG, seg_bytes });
+                        init_data.push_back({ SEU, seu_bytes });
+                        init_data.push_back({ X, x_bytes });
+                        init_data.push_back({ BG, bg_bytes });
+                        init_data.push_back({ BU, bu_bytes });
+                        init_data.push_back({ IDS, ids_bytes });
+                        init_data.push_back({ SEIDS, seids_bytes });
+                        auto build_branch = [&](ggml_tensor * W, ggml_tensor * B, ggml_tensor * SEW) {
+                            ggml_tensor * mm     = ggml_mul_mat_id(ctx, W, X, IDS);
+                            ggml_tensor * id1    = ggml_reshape_1d(ctx, IDS, n_used);
+                            ggml_tensor * br     = ggml_get_rows(ctx, B, id1);
+                            ggml_tensor * b3     = ggml_reshape_3d(ctx, br, N, n_used, 1);
+                            ggml_tensor * y_base = ggml_add(ctx, mm, b3);
+                            ggml_tensor * se_s   = ggml_super_expert_route_ids(ctx, IDS, SEIDS);
+                            ggml_tensor * y_se   = ggml_mul_mat_id(ctx, SEW, X, se_s);
+                            ggml_tensor * se_m   = ggml_super_expert_route_mask(ctx, IDS, SEIDS);
+                            ggml_tensor * m1     = ggml_mul(ctx, y_se, se_m);
+                            ggml_tensor * inv_m  = ggml_scale_bias(ctx, se_m, -1.0f, 1.0f);
+                            ggml_tensor * m2     = ggml_mul(ctx, y_base, inv_m);
+                            ggml_tensor * out    = ggml_add(ctx, m1, m2);
+                            ggml_build_forward_expand(gf, y_base);
+                            ggml_build_forward_expand(gf, y_se);
+                            ggml_build_forward_expand(gf, m1);
+                            ggml_build_forward_expand(gf, m2);
+                            ggml_build_forward_expand(gf, out);
+                            return out;
+                        };
+                        ggml_tensor * yg = build_branch(WG, BG, SEG);
+                        ggml_tensor * yu = build_branch(WU, BU, SEU);
+                        return ggml_swiglu_split(ctx, yg, yu);
+                    }, "moe_p19e_glu_bias_se", 0.9985, 0.05)) {
+                    return 1;
+                }
+            }
+
+            // 5h. Hyper-Connection Pattern 7B (hc_up_gate_mean_pq4_2_q8 and q8out)
+            {
+                const int64_t K = 256, n_embd = 112, hc = 4, nt = 1;
+                auto wup_bytes = make_pq4_2_bytes(K, n_embd * hc);
+                auto lo_bytes  = make_f32_bytes(K * nt);
+                auto xn_bytes  = make_f32_bytes(n_embd * hc * nt);
+                auto w_bytes   = make_f32_bytes(hc * nt, 0.5f);
+                if (!eval_case([&](ggml_context * ctx, auto & init_data) {
+                        ggml_tensor * WUP = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, K, n_embd * hc);
+                        ggml_tensor * LO  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, nt);
+                        ggml_tensor * XN  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd * hc, nt);
+                        ggml_tensor * W   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, hc, nt);
+                        init_data.push_back({ WUP, wup_bytes });
+                        init_data.push_back({ LO, lo_bytes });
+                        init_data.push_back({ XN, xn_bytes });
+                        init_data.push_back({ W, w_bytes });
+                        ggml_tensor * n0 = ggml_mul_mat(ctx, WUP, LO);
+                        ggml_tensor * n1 = ggml_sigmoid(ctx, n0);
+                        ggml_tensor * n2 = ggml_mul(ctx, XN, n1);
+                        ggml_tensor * n3 = ggml_reshape_3d(ctx, n2, n_embd, hc, nt);
+                        return ggml_dsv4_moe_wsum(ctx, n3, W);
+                    }, "hc_up_gate_mean_n112", 0.9990, 0.04)) {
+                    return 1;
+                }
+            }
+            {
+                const int64_t K = 256, n_embd = 256, hc = 4, nt = 1, N_next = 128;
+                auto wup_bytes   = make_pq4_2_bytes(K, n_embd * hc);
+                auto wnext_bytes = make_pq4_2_bytes(n_embd, N_next);
+                auto lo_bytes    = make_f32_bytes(K * nt);
+                auto xn_bytes    = make_f32_bytes(n_embd * hc * nt);
+                auto w_bytes     = make_f32_bytes(hc * nt, 0.5f);
+                if (!eval_case([&](ggml_context * ctx, auto & init_data) {
+                        ggml_tensor * WUP   = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, K, n_embd * hc);
+                        ggml_tensor * WNEXT = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, n_embd, N_next);
+                        ggml_tensor * LO    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, nt);
+                        ggml_tensor * XN    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd * hc, nt);
+                        ggml_tensor * W     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, hc, nt);
+                        init_data.push_back({ WUP, wup_bytes });
+                        init_data.push_back({ WNEXT, wnext_bytes });
+                        init_data.push_back({ LO, lo_bytes });
+                        init_data.push_back({ XN, xn_bytes });
+                        init_data.push_back({ W, w_bytes });
+                        ggml_tensor * n0 = ggml_mul_mat(ctx, WUP, LO);
+                        ggml_tensor * n1 = ggml_sigmoid(ctx, n0);
+                        ggml_tensor * n2 = ggml_mul(ctx, XN, n1);
+                        ggml_tensor * n3 = ggml_reshape_3d(ctx, n2, n_embd, hc, nt);
+                        ggml_tensor * n4 = ggml_dsv4_moe_wsum(ctx, n3, W);
+                        return ggml_mul_mat(ctx, WNEXT, n4);
+                    }, "hc_up_gate_mean_q8out", 0.9985, 0.05)) {
+                    return 1;
+                }
+            }
+
+            // 5i. Hyper-Connection Pattern 3B-HCUP-PQ4 (hc_up_pre_wmma_128x64_pq4_2_iu8 + inline q8_pq128r)
+            {
+                const int64_t K = 256, n_embd = 256, hc = 4, nt = 24, N_next = 128;
+                auto wup_bytes   = make_pq4_2_bytes(K, n_embd * hc);
+                auto wnext_bytes = make_pq4_2_bytes(n_embd, N_next);
+                auto lo_bytes    = make_f32_bytes(K * nt);
+                auto xn_bytes    = make_f32_bytes(n_embd * hc * nt);
+                if (!eval_case([&](ggml_context * ctx, auto & init_data) {
+                        ggml_tensor * WUP   = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, K, n_embd * hc);
+                        ggml_tensor * WNEXT = ggml_new_tensor_2d(ctx, GGML_TYPE_PQ4_2, n_embd, N_next);
+                        ggml_tensor * LO    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, nt);
+                        ggml_tensor * XN    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, nt);
+                        init_data.push_back({ WUP, wup_bytes });
+                        init_data.push_back({ WNEXT, wnext_bytes });
+                        init_data.push_back({ LO, lo_bytes });
+                        init_data.push_back({ XN, xn_bytes });
+                        ggml_tensor * mm  = ggml_mul_mat(ctx, WUP, LO);
+                        ggml_tensor * gr  = ggml_reshape_3d(ctx, mm, n_embd, hc, nt);
+                        ggml_tensor * pre = ggml_dsv4_hc_pre_gated(ctx, XN, gr, 0.25f);
+                        return ggml_mul_mat(ctx, WNEXT, pre);
+                    }, "hc_up_pre_wmma_nt24", 0.9985, 0.05)) {
+                    return 1;
                 }
             }
         }
