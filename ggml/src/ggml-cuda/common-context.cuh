@@ -4,11 +4,37 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+struct ggml_cuda_graph_key {
+    const void * first_node_ptr = nullptr;
+    int          n_nodes        = 0;
+    uint64_t     shape_hash     = 0;
+
+    bool operator==(const ggml_cuda_graph_key & other) const noexcept {
+        return first_node_ptr == other.first_node_ptr &&
+               n_nodes        == other.n_nodes &&
+               shape_hash     == other.shape_hash;
+    }
+
+    bool operator!=(const ggml_cuda_graph_key & other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+struct ggml_cuda_graph_key_hash {
+    size_t operator()(const ggml_cuda_graph_key & k) const noexcept {
+        uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.first_node_ptr));
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.n_nodes)) * 0x9e3779b97f4a7c15ULL;
+        h ^= k.shape_hash + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return static_cast<size_t>(h);
+    }
+};
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
     static const char * cublas_get_error_str(const cublasStatus_t err) {
@@ -419,15 +445,15 @@ struct ggml_backend_cuda_context {
     }
 
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // Map from (first_node_ptr, n_nodes, shape_hash) to cuda_graph - supports both split CPU/GPU
+    // graphs and multi-batch-size caching (e.g. variable-length speculative decode)
+    std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>, ggml_cuda_graph_key_hash> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
     // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(const ggml_cuda_graph_key & key, int64_t time_now = ggml_time_us());
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
