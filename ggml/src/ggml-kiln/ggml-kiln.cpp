@@ -656,7 +656,9 @@ struct kiln_device_state {
         uint64_t x_bytes   = 0;
         uint32_t K         = 0;
         uint32_t n_rows    = 0;
+        uint32_t ne2       = 1;
         uint32_t x_stride  = 0;
+        uint32_t x_nb2     = 0;
         uint32_t q8_stride = 0;
         bool     in_flight = false;
         bool     is_pq4_2  = false;
@@ -4057,7 +4059,9 @@ static bool alloc_q8_1_slot_locked(kiln_device_state * state,
     sl.x_bytes   = static_cast<uint64_t>(n_rows - 1u) * dst_stride + static_cast<uint64_t>(K) * 4u;
     sl.K         = K;
     sl.n_rows    = n_rows;
+    sl.ne2       = 1u;
     sl.x_stride  = dst_stride;
+    sl.x_nb2     = 0u;
     sl.q8_stride = q8_stride;
     sl.is_pq4_2  = false;
     out_q8_va     = kiln_gpu_buffer_address(sl.bo);
@@ -4098,7 +4102,9 @@ static bool alloc_q8_pq_slot_locked(kiln_device_state * state,
     sl.x_bytes   = static_cast<uint64_t>(n_rows - 1u) * dst_stride + static_cast<uint64_t>(K) * 4u;
     sl.K         = K;
     sl.n_rows    = n_rows;
+    sl.ne2       = 1u;
     sl.x_stride  = dst_stride;
+    sl.x_nb2     = 0u;
     sl.q8_stride = q8_stride;
     sl.is_pq4_2  = false;
     out_q8_va     = kiln_gpu_buffer_address(sl.bo);
@@ -4150,6 +4156,8 @@ static bool alloc_q8_pq_slot_locked(kiln_device_state * state,
         sl.x_va      = 0;
         sl.in_flight = false;
     }
+    sl.ne2            = 1u;
+    sl.x_nb2          = 0u;
     sl.is_pq4_2       = false;
     out_slot_idx      = slot_idx;
     out_q8_va         = kiln_gpu_buffer_address(sl.bo);
@@ -4166,19 +4174,27 @@ static bool ensure_q8_pq_locked(kiln_device_state * state,
                                 uint64_t & out_q8_va, kiln_gpu_buffer *& out_q8_bo,
                                 uint32_t & out_q8_stride,
                                 bool * out_launched = nullptr,
-                                bool is_pq4_2 = false) {
+                                bool is_pq4_2 = false,
+                                uint32_t ne2 = 1u, uint32_t src_nb2 = 0u) {
     if (out_launched) *out_launched = false;
-    if ((K & 127u) != 0u || K == 0u || n_rows == 0u) return false;
-    const uint32_t n_blocks  = K / 128u;
-    const uint32_t q8_stride = n_blocks * 144u;
-    const size_t   req_bytes = std::max<size_t>(65536u, static_cast<size_t>(n_rows) * q8_stride);
-    const uint64_t x_bytes   = static_cast<uint64_t>(n_rows - 1u) * x_stride + static_cast<uint64_t>(K) * 4u;
+    if ((K & 127u) != 0u || K == 0u || n_rows == 0u || ne2 == 0u) return false;
+    const uint64_t total_rows_u64 = static_cast<uint64_t>(n_rows) * ne2;
+    if (total_rows_u64 > UINT32_MAX) return false;
+    const uint32_t total_rows = static_cast<uint32_t>(total_rows_u64);
+    const uint32_t n_blocks   = K / 128u;
+    const uint32_t q8_stride  = n_blocks * 144u;
+    const size_t   req_bytes  = std::max<size_t>(65536u, static_cast<size_t>(total_rows) * q8_stride);
+    const uint64_t x_bytes    = static_cast<uint64_t>(ne2 > 1u ? ne2 - 1u : 0u) * src_nb2 +
+                                static_cast<uint64_t>(n_rows > 1u ? n_rows - 1u : 0u) * x_stride +
+                                static_cast<uint64_t>(K) * sizeof(float);
 
     for (int s = 0; s < 16; ++s) {
         auto & sl = state->q8_pq_cache[s];
         if (!sl.bo || sl.x_va != x_va || sl.is_pq4_2 != is_pq4_2) continue;
-        const bool exact_hit = (sl.K == K && sl.n_rows == n_rows && (n_rows == 1u || sl.x_stride == x_stride));
-        const bool reshape_hit = !exact_hit &&
+        const bool exact_hit = (sl.K == K && sl.n_rows == n_rows && sl.ne2 == ne2 &&
+                                (n_rows == 1u || sl.x_stride == x_stride) &&
+                                (ne2 == 1u || sl.x_nb2 == src_nb2));
+        const bool reshape_hit = !exact_hit && ne2 == 1u && sl.ne2 == 1u &&
                                  (static_cast<uint64_t>(sl.K) * sl.n_rows == static_cast<uint64_t>(K) * n_rows) &&
                                  (sl.n_rows == 1u || sl.x_stride == sl.K * sizeof(float)) &&
                                  (n_rows == 1u || x_stride == K * sizeof(float));
@@ -4212,22 +4228,42 @@ static bool ensure_q8_pq_locked(kiln_device_state * state,
     }
 
     const uint64_t q8_va = kiln_gpu_buffer_address(sl.bo);
-    ka_quantize_q8_1_fast_t qka = {};
-    qka.x_va     = x_va;
-    qka.y_va     = q8_va;
-    qka.n_blocks = n_blocks;
-    qka.x_stride = x_stride;
-    qka.y_stride = q8_stride;
-    qka.n_rows   = n_rows;
     const int q_bar = sl.in_flight ? 2 : 4;
     const int q_kidx = is_pq4_2 ? state->kernels.quantize_f32_to_q8_pq128r
                                 : state->kernels.quantize_f32_to_q8_pq128;
     if (q_kidx < 0) return false;
     kiln_gpu_buffer * qbufs[2] = { x_bo, sl.bo };
-    int qrc = launch_async_locked(state, q_kidx,
-                                  128u, div_ceil_u32(n_blocks, 4u), n_rows,
-                                  &qka, qbufs, 2u, q_bar);
-    if (qrc != 0) return false;
+    const bool contig_ne2 = (ne2 == 1u) || (static_cast<uint64_t>(src_nb2) == static_cast<uint64_t>(n_rows) * x_stride);
+    if (contig_ne2) {
+        ka_quantize_q8_1_fast_t qka = {};
+        qka.x_va     = x_va;
+        qka.y_va     = q8_va;
+        qka.n_blocks = n_blocks;
+        qka.x_stride = x_stride;
+        qka.y_stride = q8_stride;
+        qka.n_rows   = total_rows;
+        int qrc = launch_async_locked(state, q_kidx,
+                                      128u, div_ceil_u32(n_blocks, 4u), total_rows,
+                                      &qka, qbufs, 2u, q_bar);
+        if (qrc != 0) return false;
+    } else {
+        // Non-contiguous / permuted 3D src1 (e.g. DeepSeek-V4.1 wo_a where nb[2] < nb[1]):
+        // quantize each i2 slice into contiguous [K, n_rows, ne2] output slots.
+        for (uint32_t i2 = 0u; i2 < ne2; ++i2) {
+            ka_quantize_q8_1_fast_t qka = {};
+            qka.x_va     = x_va + static_cast<uint64_t>(i2) * src_nb2;
+            qka.y_va     = q8_va + static_cast<uint64_t>(i2) * n_rows * q8_stride;
+            qka.n_blocks = n_blocks;
+            qka.x_stride = x_stride;
+            qka.y_stride = q8_stride;
+            qka.n_rows   = n_rows;
+            const int slice_bar = (i2 == 0u) ? q_bar : 4;
+            int qrc = launch_async_locked(state, q_kidx,
+                                          128u, div_ceil_u32(n_blocks, 4u), n_rows,
+                                          &qka, qbufs, 2u, slice_bar);
+            if (qrc != 0) return false;
+        }
+    }
     state->cur_barrier = 1;
     if (out_launched) *out_launched = true;
 
@@ -4235,7 +4271,9 @@ static bool ensure_q8_pq_locked(kiln_device_state * state,
     sl.x_bytes   = x_bytes;
     sl.K         = K;
     sl.n_rows    = n_rows;
+    sl.ne2       = ne2;
     sl.x_stride  = x_stride;
+    sl.x_nb2     = (ne2 > 1u) ? src_nb2 : 0u;
     sl.q8_stride = q8_stride;
     sl.is_pq4_2  = is_pq4_2;
     out_q8_va     = q8_va;
@@ -6014,8 +6052,15 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         vec_wg = 128u;
                     } else {
                         uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
-                        if (!ensure_q8_pq_locked(state, va1, bo1, K, M * ne2_eff * static_cast<uint32_t>(op->ne[3]),
-                                                 static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st)) {
+                        const bool q_ok = (op->ne[3] == 1)
+                            ? ensure_q8_pq_locked(state, va1, bo1, K, M,
+                                                  static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st,
+                                                  nullptr, /*is_pq4_2=*/false,
+                                                  static_cast<uint32_t>(src1->ne[2]),
+                                                  static_cast<uint32_t>(src1->nb[2]))
+                            : ensure_q8_pq_locked(state, va1, bo1, K, M * ne2_eff * static_cast<uint32_t>(op->ne[3]),
+                                                  static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st);
+                        if (!q_ok) {
                             return GGML_STATUS_FAILED;
                         }
                         va1 = q8_va; bo1 = q8_bo; bufs[1] = q8_bo; dec_nb11 = q8_st;
@@ -6049,9 +6094,16 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         vec_wg = 128u;
                     } else {
                         uint64_t q8_va = 0; kiln_gpu_buffer * q8_bo = nullptr; uint32_t q8_st = 0;
-                        if (state->kernels.mul_mat_w32_pq4_2_q8_r2 < 0 ||
-                            !ensure_q8_pq_locked(state, va1, bo1, K, M * ne2_eff * static_cast<uint32_t>(op->ne[3]),
-                                                 static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st, nullptr, /*is_pq4_2=*/true)) {
+                        const bool q_ok = (state->kernels.mul_mat_w32_pq4_2_q8_r2 >= 0) && ((op->ne[3] == 1)
+                            ? ensure_q8_pq_locked(state, va1, bo1, K, M,
+                                                  static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st,
+                                                  nullptr, /*is_pq4_2=*/true,
+                                                  static_cast<uint32_t>(src1->ne[2]),
+                                                  static_cast<uint32_t>(src1->nb[2]))
+                            : ensure_q8_pq_locked(state, va1, bo1, K, M * ne2_eff * static_cast<uint32_t>(op->ne[3]),
+                                                  static_cast<uint32_t>(src1->nb[1]), q8_va, q8_bo, q8_st,
+                                                  nullptr, /*is_pq4_2=*/true));
+                        if (!q_ok) {
                             return GGML_STATUS_FAILED;
                         }
                         va1 = q8_va; bo1 = q8_bo; bufs[1] = q8_bo; dec_nb11 = q8_st;
@@ -6166,16 +6218,25 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                                 (is_m8_tile ? div_ceil_u32(M, 8u) :
                                 (is_m4_tile ? div_ceil_u32(M, 4u) : M));
             const uint32_t ne2 = ne2_eff;
+            const bool is_pq_q8_src1 = (kidx == state->kernels.mul_mat_w32_pq4_1_q8_r2 ||
+                                        kidx == state->kernels.mul_mat_w32_pq4_2_q8_r2);
+            const uint64_t eff_nb12 = is_pq_q8_src1
+                                          ? ((src1->ne[2] == 1) ? 0ull : static_cast<uint64_t>(dec_nb11) * M)
+                                          : static_cast<uint64_t>(src1->nb[2]);
+            const uint64_t eff_nb13 = is_pq_q8_src1
+                                          ? ((src1->ne[3] == 1) ? 0ull : static_cast<uint64_t>(dec_nb11) * M * static_cast<uint64_t>(src1->ne[2]))
+                                          : static_cast<uint64_t>(src1->nb[3]);
             const bool can_3d = fits_u32_size(src0->nb[2]) &&
-                                fits_u32_size(src1->nb[2]) &&
+                                fits_u32_size(eff_nb12) &&
                                 fits_u32_size(op->nb[2]) &&
-                                fits_u32(r2) && r2 >= 1;
+                                fits_u32(r2) && r2 >= 1 &&
+                                kidx != state->kernels.mul_mat_w32_pq4_1_q8_r2;
             int barrier = 4;
             for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
                 if (can_3d) {
                     ggml_kiln::ka_mul_mat_vec4_t ka = {};
                     ka.src0_va = va0 + static_cast<uint64_t>(i3 / r3) * src0->nb[3];
-                    ka.src1_va = va1 + static_cast<uint64_t>(i3) * src1->nb[3];
+                    ka.src1_va = va1 + static_cast<uint64_t>(i3) * eff_nb13;
                     ka.dst_va  = vad + static_cast<uint64_t>(i3) * op->nb[3];
                     ka.K       = k_arg;
                     ka.N       = N;
@@ -6184,9 +6245,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                     ka.nb1     = static_cast<uint32_t>(op->nb[1]);
                     ka.pad     = (is_small_k || is_m_tiled) ? M : 0u;
                     ka.nb02    = static_cast<uint32_t>(src0->nb[2]);
-                    ka.nb12    = (src0->type == GGML_TYPE_PQ4_2)
-                                     ? ((src1->ne[2] == 1) ? 0u : (dec_nb11 * M))
-                                     : static_cast<uint32_t>(src1->nb[2]);
+                    ka.nb12    = static_cast<uint32_t>(eff_nb12);
                     ka.nb2     = static_cast<uint32_t>(op->nb[2]);
                     ka.r2      = static_cast<uint32_t>(r2);
 
@@ -6198,8 +6257,8 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         ggml_kiln::ka_mul_mat_vec4_t ka = {};
                         ka.src0_va = va0 + static_cast<uint64_t>(i2 / r2) * src0->nb[2] +
                                            static_cast<uint64_t>(i3 / r3) * src0->nb[3];
-                        ka.src1_va = va1 + static_cast<uint64_t>(i2) * src1->nb[2] +
-                                           static_cast<uint64_t>(i3) * src1->nb[3];
+                        ka.src1_va = va1 + static_cast<uint64_t>(i2) * eff_nb12 +
+                                           static_cast<uint64_t>(i3) * eff_nb13;
                         ka.dst_va  = vad + static_cast<uint64_t>(i2) * op->nb[2] +
                                            static_cast<uint64_t>(i3) * op->nb[3];
                         ka.K       = k_arg;
