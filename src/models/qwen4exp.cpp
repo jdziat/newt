@@ -2105,9 +2105,9 @@ llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor * lo_mm = build_lora_mm(w_down, xn);
         if (w_inject) {
             ggml_tensor * inj_mm = build_lora_mm(w_inject, xn);
-            if (!cparams.training && nt >= 17) {
-                // Schedule w_down & w_inject back-to-back right after hc_norm during prefill so they
-                // fuse on cached quantized xn and let hc_norm die at hc_up_pre (F16 MALL fusion).
+            if (!cparams.training) {
+                // Schedule w_down & w_inject back-to-back right after hc_norm so they fuse on
+                // cached quantized xn (both M=1..16 decode and M>=17 prefill F16 MALL fusion).
                 ggml_build_forward_expand(gf, lo_mm);
                 ggml_build_forward_expand(gf, inj_mm);
             }
