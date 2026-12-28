@@ -30,6 +30,7 @@ ggml_add_backend_library(ggml-kiln
     kiln-kernels-quant.hpp
     kiln-kernels-bitcos.hpp
     kiln-kernels-pq4.hpp
+    kiln-kernels-pq4-2.hpp
     kiln-kernels-inkling.hpp
     kiln-kernels-kv-compress.hpp
     kiln-kernels-kv-graph.hpp
