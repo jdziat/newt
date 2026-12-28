@@ -1041,6 +1041,11 @@ struct server_newt_extensions {
                 res->data = safe_json_to_str(format_error_response("specify 'key', 'target_gb', or 'all': true", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
+            if (!err.empty()) {
+                res->status = 500;
+                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_SERVER));
+                return res;
+            }
             json out = fast_cache_status_json();
             out["freed_bytes"] = freed_bytes;
             res->status = 200;

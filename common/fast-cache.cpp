@@ -1106,6 +1106,7 @@ std::string llama_fast_cache::stage_single_locked(
     // Perform the potentially multi-GB copy outside mtx_ so status queries never stall
     // while a large NAS GGUF is being staged onto the external USB4/NVMe drive.
     const uint64_t cfg_gen = config_gen_;
+    const std::string orig_active_dir = active_dir_;
     inflight_bytes_ += src_size;
     bool copied = false;
     {
@@ -1133,6 +1134,9 @@ std::string llama_fast_cache::stage_single_locked(
     // Re-check that the drive wasn't reconfigured or unplugged while copying
     std::string reason;
     if (config_gen_ != cfg_gen || !online_ || !check_dir_online_locked(active_dir_, reason)) {
+        std::error_code rm_ec;
+        bool rm_ok = false;
+        remove_cached_file_safe(dst_str, orig_active_dir, rm_ok, rm_ec);
         return source_path;
     }
 
@@ -1191,7 +1195,7 @@ std::string llama_fast_cache::stage_file(
     }
 
     // Never re-stage a file that already lives inside active_dir_
-    if (source_path.rfind(active_dir_, 0) == 0) {
+    if (is_path_under_dir(source_path, active_dir_)) {
         return source_path;
     }
 
