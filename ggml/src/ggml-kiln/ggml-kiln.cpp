@@ -14852,8 +14852,8 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                         state->kernels.mul_mat_glu_pq4_2_q8 >= 0) {
                         cnt = 0;
                     }
-                    // Yield [w_down, w_inject] + [optional RESHAPE/VIEW] + SCALE(w_down) + SILU to Pattern 13B-DI-PQ4 for M<=8
-                    if (cnt == 2 && span == 2 && pq_M <= 8u &&
+                    // Yield [w_down, w_inject] + [optional RESHAPE/VIEW] + SCALE(w_down) + SILU to Pattern 13B-DI-PQ4 for M<=16
+                    if (cnt == 2 && span == 2 && pq_M <= 16u &&
                         w0->ne[1] <= 512 && ws[1]->ne[1] <= 64 &&
                         (pq_is_p2 ? (state->kernels.hc_down_inject_silu_pq4_2_q8_r2_w1 >= 0)
                                   : (state->kernels.hc_down_inject_silu_pq4_1_q8_r2_w1 >= 0))) {
@@ -14994,7 +14994,16 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                                                (ka.nvc ? div_ceil_u32(ka.nvc, n_tile) : 0u) +
                                                                (ka.nvd ? div_ceil_u32(ka.nvd, n_tile) : 0u);
                                         const uint32_t gy_m = div_ceil_u32(pq_M, m_tile);
-                                        static const bool enable_qkv_sk = (std::getenv("GGML_KILN_PQ4_QKV_SK") != nullptr);
+                                        static const int qkv_sk_env = []() -> int {
+                                            const char * e = std::getenv("GGML_KILN_PQ4_QKV_SK");
+                                            if (e == nullptr || *e == '\0') {
+                                                return -1;
+                                            }
+                                            char * end = nullptr;
+                                            const long v = std::strtol(e, &end, 10);
+                                            return (end == e || *end != '\0') ? -1 : static_cast<int>(v);
+                                        }();
+                                        const bool enable_qkv_sk = (qkv_sk_env >= 0) ? (qkv_sk_env != 0) : (pq_M <= 32u);
                                         uint32_t gz_sk = 1u;
                                         int qkv_bar = pq_bar;
                                         if (enable_qkv_sk && g_tot * gy_m < 40u && ka.K_blk >= 4u && ka.K_blk < 65536u &&
@@ -18931,7 +18940,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                         ggml_is_contiguous(xn_in) && ggml_is_contiguous(inj_n) && ggml_is_contiguous(out_n) &&
                         w_dn->ne[1] <= 512 && w_dn->ne[2] == 1 && w_dn->ne[3] == 1 &&
                         w_inj->ne[1] <= 64 && w_inj->ne[2] == 1 && w_inj->ne[3] == 1 &&
-                        xn_in->ne[1] >= 1 && xn_in->ne[1] <= 8 && xn_in->ne[2] == 1 && xn_in->ne[3] == 1 &&
+                        xn_in->ne[1] >= 1 && xn_in->ne[1] <= 16 && xn_in->ne[2] == 1 && xn_in->ne[3] == 1 &&
                         out_n->ne[0] == w_dn->ne[1] && out_n->ne[1] == xn_in->ne[1] && out_n->ne[2] == 1 && out_n->ne[3] == 1 &&
                         inj_n->ne[0] == w_inj->ne[1] && inj_n->ne[1] == xn_in->ne[1] && inj_n->ne[2] == 1 && inj_n->ne[3] == 1 &&
                         fits_u32_size(w_dn->nb[1]) && fits_u32_size(w_inj->nb[1]) &&
@@ -18970,10 +18979,13 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                 const bool use_alt = (state->hc_lo_bo != nullptr && alt_need <= state->hc_lo_sz);
                                 uint64_t va_alt = use_alt ? kiln_gpu_buffer_address(state->hc_lo_bo) : 0u;
                                 kiln_va_range alt_dst = { va_alt, va_alt + alt_need };
-                                bool need_barrier = force_barrier || check_hazard_ranges(state, dsts, nd, srcs, ns);
-                                if (!need_barrier && use_alt) {
-                                    need_barrier = check_hazard_ranges(state, &alt_dst, 1, srcs, 0);
+                                kiln_va_range dsts_all[3];
+                                int nd_all = nd;
+                                for (int di = 0; di < nd; ++di) dsts_all[di] = dsts[di];
+                                if (use_alt && nd_all < 3) {
+                                    dsts_all[nd_all++] = alt_dst;
                                 }
+                                bool need_barrier = force_barrier || check_hazard_ranges(state, dsts_all, nd_all, srcs, ns);
                                 state->cur_barrier = need_barrier ? 1 : 0;
                                 state->cur_issued_barrier = false;
                                 const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
@@ -22778,18 +22790,20 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                     for (int s = 0; s < 3; ++s) {
                         if (csr_n->src[s] && resolve_tensor_va_range(csr_n->src[s], srcs[ns])) ++ns;
                     }
-                    bool need_b = force_barrier || check_hazard_ranges(state, &dst_r, have_d ? 1 : 0, srcs, ns);
-                    if (!need_b && state->svdq_z_bo) {
+                    kiln_va_range dsts_f[2];
+                    int nd_f = 0;
+                    if (have_d) dsts_f[nd_f++] = dst_r;
+                    if (state->svdq_z_bo) {
                         int32_t op_p[3] = { 0, 0, 0 };
                         std::memcpy(op_p, node->op_params, sizeof(op_p));
                         if (op_p[2] > 0) {
-                            kiln_va_range z_rng = {
+                            dsts_f[nd_f++] = {
                                 kiln_gpu_buffer_address(state->svdq_z_bo),
                                 kiln_gpu_buffer_address(state->svdq_z_bo) + state->svdq_z_sz
                             };
-                            need_b = check_hazard_ranges(state, &z_rng, 1, nullptr, 0);
                         }
                     }
+                    bool need_b = force_barrier || check_hazard_ranges(state, dsts_f, nd_f, srcs, ns);
                     state->cur_barrier = need_b ? 1 : 0;
                     state->cur_issued_barrier = false;
                     const uint64_t lb = state->prof_launches, bb = state->prof_barriers;
