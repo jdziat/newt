@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -79,7 +81,36 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, idx_type_k, idx_type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+    }()) {
+    const char * env_hkv = std::getenv("LLAMA_HKV_L4");
+    if (env_hkv && env_hkv[0] != '\0' && std::strcmp(env_hkv, "0") != 0) {
+        llama_hkv_l4_config cfg;
+        if (const char * dir = std::getenv("LLAMA_HKV_L4_DIR"); dir && dir[0] != '\0') {
+            cfg.l4_dir = dir;
+        }
+        auto parse_mb = [](const char * s, size_t & out_bytes) {
+            if (!s || s[0] == '\0') return;
+            char * end = nullptr;
+            const long long v = std::strtoll(s, &end, 10);
+            if (end != s && *end == '\0' && v > 0 && static_cast<uint64_t>(v) <= (std::numeric_limits<size_t>::max() >> 20)) {
+                out_bytes = static_cast<size_t>(v) << 20;
+            }
+        };
+        parse_mb(std::getenv("LLAMA_HKV_L4_VRAM_MB"), cfg.l2_vram_budget_bytes);
+        parse_mb(std::getenv("LLAMA_HKV_L4_HOST_MB"), cfg.l3_host_budget_bytes);
+        if (const char * dt = std::getenv("LLAMA_HKV_L4_DTYPE"); dt && dt[0] != '\0') {
+            if (std::strcmp(dt, "oscar2") == 0)       cfg.page_dtype = LLAMA_HKV_DTYPE_OSCAR2;
+            else if (std::strcmp(dt, "tq2_qjl") == 0) cfg.page_dtype = LLAMA_HKV_DTYPE_TQ2_QJL;
+            else if (std::strcmp(dt, "tq3_qjl") == 0) cfg.page_dtype = LLAMA_HKV_DTYPE_TQ3_QJL;
+            else if (std::strcmp(dt, "f16") == 0)     cfg.page_dtype = LLAMA_HKV_DTYPE_F16;
+            else                                      cfg.page_dtype = LLAMA_HKV_DTYPE_Q8_0;
+        }
+        if (hparams_idx.indexer_kpool > 0) {
+            cfg.pool_size_tokens = hparams_idx.indexer_kpool;
+        }
+        attach_hkv_l4(cfg);
+    }
+}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -167,6 +198,64 @@ void llama_memory_hybrid_idx::clear(bool data) {
         mem_idx_stale_set(-1, 0);
         kpool_dirty = false;
     }
+    clear_pool_tombstones(-1);
+}
+
+void llama_memory_hybrid_idx::attach_hkv_l4(const llama_hkv_l4_config & cfg) {
+    hkv_l4 = std::make_unique<llama_hkv_l4_store>(cfg);
+}
+
+void llama_memory_hybrid_idx::hkv_l4_release_idle_vram() {
+    if (hkv_l4) {
+        hkv_l4->release_idle_vram();
+    }
+}
+
+void llama_memory_hybrid_idx::tombstone_pools(llama_seq_id seq_id, const std::vector<uint32_t> & pool_indices) {
+    if (seq_id < 0 || seq_id >= (llama_seq_id) LLAMA_MAX_SEQ) {
+        return;
+    }
+    auto & dst = pool_tombstones[seq_id];
+    for (uint32_t pi : pool_indices) {
+        dst.insert(pi);
+    }
+    // Force QSA pool_mask evaluation rather than exact-dense bypass when tombstones exist
+    if (!dst.empty()) {
+        kpool_dirty = true;
+    }
+}
+
+void llama_memory_hybrid_idx::clear_pool_tombstones(llama_seq_id seq_id) {
+    if (seq_id < 0) {
+        for (auto & s : pool_tombstones) {
+            s.clear();
+        }
+        return;
+    }
+    if (seq_id < (llama_seq_id) LLAMA_MAX_SEQ) {
+        pool_tombstones[seq_id].clear();
+    }
+}
+
+bool llama_memory_hybrid_idx::has_pool_tombstones(llama_seq_id seq_id) const {
+    return seq_id >= 0 && seq_id < (llama_seq_id) LLAMA_MAX_SEQ && !pool_tombstones[seq_id].empty();
+}
+
+bool llama_memory_hybrid_idx::has_any_pool_tombstones() const {
+    for (const auto & s : pool_tombstones) {
+        if (!s.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const std::unordered_set<uint32_t> & llama_memory_hybrid_idx::get_pool_tombstones(llama_seq_id seq_id) const {
+    static const std::unordered_set<uint32_t> empty;
+    if (seq_id < 0 || seq_id >= (llama_seq_id) LLAMA_MAX_SEQ) {
+        return empty;
+    }
+    return pool_tombstones[seq_id];
 }
 
 // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
@@ -178,6 +267,7 @@ void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p
         for (auto & p : mem_idx_stale) {
             p = std::min(p, p0);
         }
+        clear_pool_tombstones(-1);
 
         return;
     }
@@ -185,6 +275,8 @@ void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p
     GGML_ASSERT(seq_id < (llama_seq_id) LLAMA_MAX_SEQ);
 
     mem_idx_stale[seq_id] = std::min(mem_idx_stale[seq_id], p0);
+    // Sequence edits can regroup pools and shift pool indices, so drop stale index tombstones.
+    clear_pool_tombstones(seq_id);
 }
 
 // An edit at or below the first position moves pos_min, which regroups the whole sequence.
@@ -1075,9 +1167,24 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
             std::fill(row + p0, row + p0 + nv, keep);
 
-            // Finite visible pools occupy the first min(nv, n_top) ranked slots.
+            // Mask tombstoned pools to -INFINITY (0% ghosting for update_diff() edits)
+            uint32_t n_live = nv;
+            if (mem->has_pool_tombstones(s)) {
+                const auto & tombs = mem->get_pool_tombstones(s);
+                for (uint32_t pi : tombs) {
+                    if (pi < nv) {
+                        row[p0 + pi] = drop;
+                        if (n_live > 0) {
+                            --n_live;
+                        }
+                    }
+                }
+            }
+
+            // Tombstoned pools receive -INFINITY in pool_mask so argsort_top_k ranks all
+            // n_live finite pools ahead of them in ranked slots [0, min(n_live, n_top)).
             if (gm != nullptr) {
-                const uint32_t nvc = std::min(nv, n_top);
+                const uint32_t nvc = std::min(n_live, n_top);
                 float * grow = gm + (size_t) i*n_sel;
                 std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
                 std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);
