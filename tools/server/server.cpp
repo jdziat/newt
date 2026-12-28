@@ -16,6 +16,7 @@
 #include "server-downloads.h"
 #include "server-db.h"
 #include "download.h"
+#include "fast-cache.h"
 #include "s3-client.h"
 #include "s3-model-cache.h"
 #include <random>
@@ -816,9 +817,189 @@ struct server_newt_extensions {
     auto make_s3_cache_config = [&params]() -> s3_cache_config {
         s3_cache_config cfg;
         cfg.cache_dir       = params.s3.cache_dir;
+        if (cfg.cache_dir.empty()) {
+            cfg.cache_dir = llama_fast_cache::global().s3_cache_dir();
+        }
         cfg.max_cache_bytes = params.s3.cache_max_bytes;
         return cfg;
     };
+
+    auto fast_cache_status_json = []() -> json {
+        const auto cfg = llama_fast_cache::global().get_config();
+        const auto st  = llama_fast_cache::global().get_status();
+        json entries = json::array();
+        for (const auto & e : st.entries) {
+            entries.push_back(json {
+                {"key",            e.key},
+                {"source_path",    e.source_path},
+                {"local_path",     e.local_path},
+                {"size_bytes",     e.size_bytes},
+                {"source_mtime",   e.source_mtime},
+                {"last_access_ts", e.last_access_ts},
+                {"kind",           e.kind},
+            });
+        }
+        return json {
+            {"object",            "fast_cache_status"},
+            {"configured",        st.configured},
+            {"online",            st.online},
+            {"degraded_fallback", st.degraded_fallback},
+            {"auto_detected",     st.auto_detected},
+            {"o_direct_ok",       st.o_direct_ok},
+            {"o_direct_align",    st.o_direct_align},
+            {"active_dir",        st.active_dir},
+            {"config_path",       st.config_path},
+            {"fallback_reason",   st.fallback_reason},
+            {"transport",         st.transport},
+            {"max_bytes",         st.max_bytes},
+            {"used_bytes",        st.used_bytes},
+            {"fs_free_bytes",     st.fs_free_bytes},
+            {"fs_total_bytes",    st.fs_total_bytes},
+            {"hits",              st.hits},
+            {"misses",            st.misses},
+            {"bytes_staged",      st.bytes_staged},
+            {"evictions",         st.evictions},
+            {"entries",           entries},
+            {"config", {
+                {"enabled",          cfg.enabled},
+                {"dir",              cfg.dir},
+                {"max_bytes",        cfg.max_bytes},
+                {"max_gb",           (double) cfg.max_bytes / (1024.0 * 1024.0 * 1024.0)},
+                {"auto_detect",      cfg.auto_detect},
+                {"stage_nas_models", cfg.stage_nas_models},
+                {"prefer_o_direct",  cfg.prefer_o_direct},
+            }},
+        };
+    };
+
+    // Per-node external USB4/NVMe fast cache endpoints
+    ctx_http.get("/v1/fast-cache/mounts", ex_wrapper(
+        [](const server_http_req & req) -> server_http_res_ptr {
+            const bool include_all = req.get_param("all") == "1" || req.get_param("all") == "true";
+            const auto mounts = llama_fast_cache::discover_mounts(include_all);
+            json data = json::array();
+            for (const auto & m : mounts) {
+                data.push_back(json {
+                    {"device",      m.device},
+                    {"mount_point", m.mount_point},
+                    {"fs_type",     m.fs_type},
+                    {"transport",   m.transport},
+                    {"model",       m.model},
+                    {"removable",   m.removable},
+                    {"external",    m.external},
+                    {"writable",    m.writable},
+                    {"o_direct_ok", m.o_direct_ok},
+                    {"total_bytes", m.total_bytes},
+                    {"free_bytes",  m.free_bytes},
+                });
+            }
+            auto res = std::make_unique<server_http_res>();
+            res->status = 200;
+            res->data = safe_json_to_str({{"object", "list"}, {"data", data}});
+            return res;
+        }
+    ));
+
+    ctx_http.get("/v1/fast-cache/status", ex_wrapper(
+        [fast_cache_status_json](const server_http_req &) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            res->status = 200;
+            res->data = safe_json_to_str(fast_cache_status_json());
+            return res;
+        }
+    ));
+
+    ctx_http.post("/v1/fast-cache/config", ex_wrapper(
+        [fast_cache_status_json](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            json body;
+            try {
+                body = json::parse(req.body);
+            } catch (const std::exception & e) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (!body.is_object()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            auto cfg = llama_fast_cache::global().get_config();
+            if (body.contains("enabled") && body.at("enabled").is_boolean()) {
+                cfg.enabled = body.at("enabled").get<bool>();
+            }
+            if (body.contains("dir") && (body.at("dir").is_string() || body.at("dir").is_null())) {
+                cfg.dir = body.at("dir").is_null() ? std::string() : body.at("dir").get<std::string>();
+            }
+            if (body.contains("max_bytes") && body.at("max_bytes").is_number_integer()) {
+                cfg.max_bytes = std::max<int64_t>(0, body.at("max_bytes").get<int64_t>());
+            } else if (body.contains("max_gb") && body.at("max_gb").is_number() && std::isfinite(body.at("max_gb").get<double>())) {
+                const double gb = std::max(0.0, body.at("max_gb").get<double>());
+                cfg.max_bytes = static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0);
+            }
+            if (body.contains("auto_detect") && body.at("auto_detect").is_boolean()) {
+                cfg.auto_detect = body.at("auto_detect").get<bool>();
+            }
+            if (body.contains("stage_nas_models") && body.at("stage_nas_models").is_boolean()) {
+                cfg.stage_nas_models = body.at("stage_nas_models").get<bool>();
+            }
+            if (body.contains("prefer_o_direct") && body.at("prefer_o_direct").is_boolean()) {
+                cfg.prefer_o_direct = body.at("prefer_o_direct").get<bool>();
+            }
+            std::string err;
+            if (!llama_fast_cache::save_node_config(cfg, err)) {
+                res->status = 500;
+                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_SERVER));
+                return res;
+            }
+            llama_fast_cache::global().configure(cfg);
+            res->status = 200;
+            res->data = safe_json_to_str(fast_cache_status_json());
+            return res;
+        }
+    ));
+
+    ctx_http.post("/v1/fast-cache/evict", ex_wrapper(
+        [fast_cache_status_json](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            json body = json::object();
+            if (!req.body.empty()) {
+                try {
+                    body = json::parse(req.body);
+                } catch (const std::exception & e) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+            std::string err;
+            int64_t freed_bytes = 0;
+            if (body.contains("key") && body.at("key").is_string()) {
+                const std::string key = body.at("key").get<std::string>();
+                if (!llama_fast_cache::global().evict_key(key, err)) {
+                    res->status = 404;
+                    res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_NOT_FOUND));
+                    return res;
+                }
+            } else if (body.contains("target_gb") && body.at("target_gb").is_number() && std::isfinite(body.at("target_gb").get<double>())) {
+                const double gb = std::max(0.0, body.at("target_gb").get<double>());
+                freed_bytes = llama_fast_cache::global().evict_to_bytes(
+                        static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0), err);
+            } else if (body.value("all", false)) {
+                freed_bytes = llama_fast_cache::global().evict_all(err);
+            } else {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("specify 'key', 'target_gb', or 'all': true", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            json out = fast_cache_status_json();
+            out["freed_bytes"] = freed_bytes;
+            res->status = 200;
+            res->data = safe_json_to_str(out);
+            return res;
+        }
+    ));
 
     // Helper: create a JSON error response
     auto make_s3_error = [](const std::string & message, int status) -> server_http_res_ptr {
@@ -1922,6 +2103,19 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     notify_status(SERVER_MODEL_STATUS_LOADING);
 
+    // Stage NAS/network-mounted GGUFs (and sidecars) onto this node's local external USB4/NVMe fast cache
+    // when enabled and online; transparently falls back to original path if unplugged or full.
+    if (!params.model.path.empty()) {
+        params.model.path = llama_fast_cache::global().stage_file(params.model.path, "model");
+    }
+    if (!params.mmproj.path.empty()) {
+        params.mmproj.path = llama_fast_cache::global().stage_file(params.mmproj.path, "mmproj");
+    }
+    if (!params.speculative.draft.mparams.path.empty()) {
+        params.speculative.draft.mparams.path =
+                llama_fast_cache::global().stage_file(params.speculative.draft.mparams.path, "draft");
+    }
+
     if (!ctx_server.load_model(params)) {
         notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
         clean_up();
@@ -2019,6 +2213,18 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
 
     if (!server_prepare_params(params, role_type)) {
         return 1;
+    }
+
+    // Configure per-node external USB4/NVMe fast cache (node-local JSON < env < CLI)
+    {
+        const auto fc_cfg = llama_fast_cache::resolve_initial_config(
+                params.fast_cache.dir,
+                params.fast_cache.max_bytes,
+                params.fast_cache.auto_detect,
+                params.fast_cache.dir_set,
+                params.fast_cache.max_set,
+                params.fast_cache.auto_set);
+        llama_fast_cache::global().configure(fc_cfg);
     }
 
     switch (role_type) {

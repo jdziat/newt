@@ -4381,6 +4381,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.s3.cache_max_bytes = std::stoll(size_str) * multiplier;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_S3_CACHE_SIZE"));
+    add_opt(common_arg(
+        {"--fast-cache-dir"}, "PATH",
+        "per-node local fast cache directory on an external USB4/NVMe drive for staging NAS models and tiered KV pages (env: LLAMA_FAST_CACHE_DIR)",
+        [](common_params & params, const std::string & value) {
+            params.fast_cache.dir     = value;
+            params.fast_cache.dir_set = true;
+        }
+    ).set_env("LLAMA_FAST_CACHE_DIR"));
+    add_opt(common_arg(
+        {"--fast-cache-max-gb"}, "GB",
+        "maximum size in GiB for the per-node fast cache (0 = auto up to 80%% of drive / 256 GiB, env: LLAMA_FAST_CACHE_MAX_GB)",
+        [](common_params & params, const std::string & value) {
+            const double gb = std::stod(value);
+            params.fast_cache.max_bytes = gb > 0.0 ? static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0) : 0;
+            params.fast_cache.max_set   = true;
+        }
+    ).set_env("LLAMA_FAST_CACHE_MAX_GB"));
+    add_opt(common_arg(
+        {"--fast-cache-auto-detect"},
+        {"--no-fast-cache-auto-detect"},
+        "auto-detect and mount an external USB4/NVMe drive for the per-node fast cache (env: LLAMA_FAST_CACHE_AUTO_DETECT, default: disabled)",
+        [](common_params & params, bool value) {
+            params.fast_cache.auto_detect = value;
+            params.fast_cache.auto_set    = true;
+        }
+    ));
 
     add_opt(common_arg(
         {"--jinja"},

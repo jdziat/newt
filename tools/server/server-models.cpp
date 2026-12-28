@@ -10,6 +10,7 @@
 #include "build-info.h"
 #include "preset.h"
 #include "download.h"
+#include "fast-cache.h"
 #include "fit.h"
 #include "hf-cache.h"
 #include "http.h"
@@ -3497,6 +3498,8 @@ void server_models_routes::init_routes() {
         const auto img        = models.image_settings();
         const std::string vid = models.video_model();
         const auto kv         = models.kv_settings();
+        const auto fc_cfg     = llama_fast_cache::global().get_config();
+        const auto fc_st      = llama_fast_cache::global().get_status();
         return json{
             {"default_model",       d.empty()                      ? json(nullptr) : json(d)},
             {"image_model",         img.model.empty()              ? json(nullptr) : json(img.model)},
@@ -3510,6 +3513,21 @@ void server_models_routes::init_routes() {
             {"oscar_rot_path",      kv.oscar_rot_path.empty()      ? json(nullptr) : json(kv.oscar_rot_path)},
             {"duo_attn_mask_path",  kv.duo_attn_mask_path.empty()  ? json(nullptr) : json(kv.duo_attn_mask_path)},
             {"kv_2kb_adapter_path", kv.kv_2kb_adapter_path.empty() ? json(nullptr) : json(kv.kv_2kb_adapter_path)},
+            {"fast_cache", {
+                {"enabled",           fc_cfg.enabled},
+                {"dir",               fc_cfg.dir.empty() ? json(nullptr) : json(fc_cfg.dir)},
+                {"max_bytes",         fc_cfg.max_bytes},
+                {"max_gb",            (double) fc_cfg.max_bytes / (1024.0 * 1024.0 * 1024.0)},
+                {"auto_detect",       fc_cfg.auto_detect},
+                {"stage_nas_models",  fc_cfg.stage_nas_models},
+                {"prefer_o_direct",   fc_cfg.prefer_o_direct},
+                {"online",            fc_st.online},
+                {"degraded_fallback", fc_st.degraded_fallback},
+                {"active_dir",        fc_st.active_dir.empty() ? json(nullptr) : json(fc_st.active_dir)},
+                {"config_path",       fc_st.config_path},
+                {"o_direct_ok",       fc_st.o_direct_ok},
+                {"transport",         fc_st.transport},
+            }},
         };
     };
 
@@ -3534,14 +3552,14 @@ void server_models_routes::init_routes() {
         static const char * known[] = {
             "default_model", "image_model", "image_lora", "image_lora_scale", "video_model",
             "kv_cache_type_k", "kv_cache_type_v", "kv_sink", "kv_recent",
-            "oscar_rot_path", "duo_attn_mask_path", "kv_2kb_adapter_path",
+            "oscar_rot_path", "duo_attn_mask_path", "kv_2kb_adapter_path", "fast_cache",
         };
         bool any = false;
         for (const char * k : known) { any = any || body.contains(k); }
         if (!any) {
             res_err(res, format_error_response(
                     "request body names none of: default_model, image_model, image_lora, image_lora_scale, video_model, "
-                    "kv_cache_type_k, kv_cache_type_v, kv_sink, kv_recent, oscar_rot_path, duo_attn_mask_path, kv_2kb_adapter_path",
+                    "kv_cache_type_k, kv_cache_type_v, kv_sink, kv_recent, oscar_rot_path, duo_attn_mask_path, kv_2kb_adapter_path, fast_cache",
                     ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
@@ -3652,6 +3670,69 @@ void server_models_routes::init_routes() {
                 res_err(res, format_error_response(err, ERROR_TYPE_SERVER));
                 return res;
             }
+        }
+        if (body.contains("fast_cache")) {
+            if (!body.at("fast_cache").is_object()) {
+                res_err(res, format_error_response("'fast_cache' must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            const auto & fc_in = body.at("fast_cache");
+            auto fc = llama_fast_cache::global().get_config();
+            if (fc_in.contains("enabled")) {
+                if (!fc_in.at("enabled").is_boolean()) {
+                    res_err(res, format_error_response("'fast_cache.enabled' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                fc.enabled = fc_in.at("enabled").get<bool>();
+            }
+            if (fc_in.contains("dir")) {
+                if (!(fc_in.at("dir").is_string() || fc_in.at("dir").is_null())) {
+                    res_err(res, format_error_response("'fast_cache.dir' must be a string or null", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                fc.dir = fc_in.at("dir").is_null() ? std::string() : fc_in.at("dir").get<std::string>();
+            }
+            if (fc_in.contains("max_bytes")) {
+                if (!fc_in.at("max_bytes").is_number_integer()) {
+                    res_err(res, format_error_response("'fast_cache.max_bytes' must be an integer", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                fc.max_bytes = std::max<int64_t>(0, fc_in.at("max_bytes").get<int64_t>());
+            } else if (fc_in.contains("max_gb")) {
+                if (!fc_in.at("max_gb").is_number() || !std::isfinite(fc_in.at("max_gb").get<double>())) {
+                    res_err(res, format_error_response("'fast_cache.max_gb' must be a finite number", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                const double gb = std::max(0.0, fc_in.at("max_gb").get<double>());
+                fc.max_bytes = static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0);
+            }
+            if (fc_in.contains("auto_detect")) {
+                if (!fc_in.at("auto_detect").is_boolean()) {
+                    res_err(res, format_error_response("'fast_cache.auto_detect' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                fc.auto_detect = fc_in.at("auto_detect").get<bool>();
+            }
+            if (fc_in.contains("stage_nas_models")) {
+                if (!fc_in.at("stage_nas_models").is_boolean()) {
+                    res_err(res, format_error_response("'fast_cache.stage_nas_models' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                fc.stage_nas_models = fc_in.at("stage_nas_models").get<bool>();
+            }
+            if (fc_in.contains("prefer_o_direct")) {
+                if (!fc_in.at("prefer_o_direct").is_boolean()) {
+                    res_err(res, format_error_response("'fast_cache.prefer_o_direct' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                fc.prefer_o_direct = fc_in.at("prefer_o_direct").get<bool>();
+            }
+            // Persisted strictly in node-local ~/.config/llama.cpp/fast-cache.json
+            if (!llama_fast_cache::save_node_config(fc, err)) {
+                res_err(res, format_error_response(err, ERROR_TYPE_SERVER));
+                return res;
+            }
+            llama_fast_cache::global().configure(fc);
         }
         res->status = 200;
         res->data = safe_json_to_str(settings_body());
