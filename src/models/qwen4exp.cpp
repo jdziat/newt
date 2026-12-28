@@ -2102,7 +2102,19 @@ llama_model_qwen4exp::graph::build_hc_mix(
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
     } else {
-        lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
+        ggml_tensor * lo_mm = build_lora_mm(w_down, xn);
+        if (w_inject) {
+            ggml_tensor * inj_mm = build_lora_mm(w_inject, xn);
+            if (!cparams.training && nt >= 17) {
+                // Schedule w_down & w_inject back-to-back right after hc_norm during prefill so they
+                // fuse on cached quantized xn and let hc_norm die at hc_up_pre (F16 MALL fusion).
+                ggml_build_forward_expand(gf, lo_mm);
+                ggml_build_forward_expand(gf, inj_mm);
+            }
+            inject = ggml_scale(ctx0, inj_mm, 1.0f / (float) hc);
+            cb(inject, "hc_inject", il);
+        }
+        lo = ggml_scale(ctx0, lo_mm, 1.0f / (float) hc);
     }
     lo = ggml_silu(ctx0, lo);
     ggml_tensor * gate = build_lora_mm(w_up, lo);
@@ -2132,11 +2144,6 @@ llama_model_qwen4exp::graph::build_hc_mix(
         mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
     }
     cb(mixed, "hc_mixed", il);
-
-    if (!w_down_inject && w_inject) {
-        inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
-        cb(inject, "hc_inject", il);
-    }
 
     return { mixed, inject };
 }
