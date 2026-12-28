@@ -14358,6 +14358,7 @@ inline void append_pq4_kernels(std::string & s, bool is_gfx12 = false) {
     append_pq4_2_producer(s, append_glu_2d_q8_pq128_f32);
     append_pq4_2_producer(s, append_scale_silu_q8_pq128_f32);
     append_pq4_2_producer(s, [](std::string & t, bool p2) { append_dsv4_hc_post_rms_2048_q8_pq128_f32(t, p2, false); });
+    append_pq4_2_producer(s, [](std::string & t, bool p2) { append_dsv4_hc_post_rms_2048_q8_pq128_f32(t, p2, true); });
     append_pq4_2_producer(s, append_situ_q8_pq128_f32);
     append_pq4_2_producer(s, append_dsv4_hc_pre_q8_pq128_f32);
     append_pq4_2_producer(s, append_rms_norm_gated_sig_q8_pq128_w32_f32);
