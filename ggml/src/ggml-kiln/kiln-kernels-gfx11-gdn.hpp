@@ -129,8 +129,104 @@ static inline void emit_g11_load_64x64_f16(std::string & out, const char * pfx, 
                                            bool transpose,
                                            int v_rb, int v_cb, int v_wrm, int v_wtr,
                                            int vs, int s_ex) {
+    char buf[3072];
+    // Fast path when all 64 rows are in-bounds (s_t0 + 64 <= s_T) and 16*s_nb2 fits in u32:
+    // Eliminates 32x v_mov 0, 4x saveexec/branches, 3x 64-bit multiplies, and overlaps row_scale LDS load!
+    std::snprintf(buf, sizeof(buf),
+        "  s_add_u32 s%d, s%d, 64\n"
+        "  s_cmp_le_u32 s%d, s%d\n"
+        "  s_cbranch_scc0 .L%s_%s_slow\n"
+        "  s_cmp_lt_u32 s%d, 0x10000000\n"
+        "  s_cbranch_scc0 .L%s_%s_slow\n"
+        "  v_add_nc_u32_e32 v%d, s%d, v%d\n"
+        "  v_mul_lo_u32  v%d, v%d, s%d\n"
+        "  v_mul_hi_u32  v%d, v%d, s%d\n"
+        "  v_add_co_u32  v%d, vcc_lo, s%d, v%d\n"
+        "  v_add_co_ci_u32_e32 v%d, vcc_lo, s%d, v%d, vcc_lo\n"
+        "  v_lshlrev_b32_e32 v%d, 2, v%d\n"
+        "  v_add_co_u32  v%d, vcc_lo, v%d, v%d\n"
+        "  v_add_co_ci_u32_e32 v%d, vcc_lo, 0, v%d, vcc_lo\n"
+        "  s_lshl_b32 s%d, s%d, 4\n",
+        s_ex, s_t0, s_ex, s_T, pfx, tag,
+        s_nb2, pfx, tag,
+        vs + 14, s_t0, v_rb,
+        vs + 12, vs + 14, s_nb2,
+        vs + 13, vs + 14, s_nb2,
+        vs + 12, s_base_lo, vs + 12,
+        vs + 13, s_base_lo + 1, vs + 13,
+        vs + 14, v_cb,
+        vs + 12, vs + 12, vs + 14,
+        vs + 13, vs + 13,
+        s_ex, s_nb2);
+    out += buf;
+    if (row_scale_off >= 0) {
+        std::snprintf(buf, sizeof(buf), "  v_lshlrev_b32_e32 v%d, 2, v%d\n", vs + 14, v_rb);
+        out += buf;
+    }
     for (int p = 0; p < 4; ++p) {
-        char buf[3072];
+        std::string sc_load, sc_mul, adv_ptr;
+        if (row_scale_off >= 0) {
+            char tb[128];
+            std::snprintf(tb, sizeof(tb),
+                "  ds_load_b32 v%d, v%d offset:%d\n",
+                vs + 15, vs + 14, row_scale_off + p * 64);
+            sc_load = tb;
+            char tm[512];
+            std::snprintf(tm, sizeof(tm),
+                "  v_mul_f32_e32 v%d, v%d, v%d\n  v_mul_f32_e32 v%d, v%d, v%d\n"
+                "  v_mul_f32_e32 v%d, v%d, v%d\n  v_mul_f32_e32 v%d, v%d, v%d\n"
+                "  v_mul_f32_e32 v%d, v%d, v%d\n  v_mul_f32_e32 v%d, v%d, v%d\n"
+                "  v_mul_f32_e32 v%d, v%d, v%d\n  v_mul_f32_e32 v%d, v%d, v%d\n",
+                vs+0, vs+0, vs+15, vs+1, vs+1, vs+15, vs+2, vs+2, vs+15, vs+3, vs+3, vs+15,
+                vs+4, vs+4, vs+15, vs+5, vs+5, vs+15, vs+6, vs+6, vs+15, vs+7, vs+7, vs+15);
+            sc_mul = tm;
+        }
+        if (p < 3) {
+            char ta[160];
+            std::snprintf(ta, sizeof(ta),
+                "  v_add_co_u32  v%d, vcc_lo, s%d, v%d\n"
+                "  v_add_co_ci_u32_e32 v%d, vcc_lo, 0, v%d, vcc_lo\n",
+                vs + 12, s_ex, vs + 12, vs + 13, vs + 13);
+            adv_ptr = ta;
+        }
+        std::snprintf(buf, sizeof(buf),
+            "  global_load_b128 v[%d:%d], v[%d:%d], off offset:%d\n"
+            "  global_load_b128 v[%d:%d], v[%d:%d], off offset:%d\n"
+            "%s%s"
+            "  s_waitcnt vmcnt(0)%s\n"
+            "%s"
+            "  v_cvt_pkrtz_f16_f32_e32 v%d, v%d, v%d\n"
+            "  v_cvt_pkrtz_f16_f32_e32 v%d, v%d, v%d\n"
+            "  v_cvt_pkrtz_f16_f32_e32 v%d, v%d, v%d\n"
+            "  v_cvt_pkrtz_f16_f32_e32 v%d, v%d, v%d\n",
+            vs+0, vs+3, vs+12, vs+13, col_off_elems * 4,
+            vs+4, vs+7, vs+12, vs+13, col_off_elems * 4 + 16,
+            sc_load.c_str(), adv_ptr.c_str(),
+            (row_scale_off >= 0) ? " lgkmcnt(0)" : "",
+            sc_mul.c_str(),
+            vs+8, vs+0, vs+1, vs+9, vs+2, vs+3, vs+10, vs+4, vs+5, vs+11, vs+6, vs+7);
+        out += buf;
+        if (!transpose) {
+            std::snprintf(buf, sizeof(buf),
+                "  ds_store_b128 v%d, v[%d:%d] offset:%d\n",
+                v_wrm, vs + 8, vs + 11, lds_off + p * 16 * GDN11_F16_STRIDE);
+            out += buf;
+        } else {
+            for (int w = 0; w < 4; ++w) {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_store_b16        v%d, v%d offset:%d\n"
+                    "  ds_store_b16_d16_hi v%d, v%d offset:%d\n",
+                    v_wtr, vs + 8 + w, lds_off + p * 32 + (w * 2) * GDN11_F16_STRIDE,
+                    v_wtr, vs + 8 + w, lds_off + p * 32 + (w * 2 + 1) * GDN11_F16_STRIDE);
+                out += buf;
+            }
+        }
+    }
+    std::snprintf(buf, sizeof(buf),
+        "  s_branch .L%s_%s_done\n.L%s_%s_slow:\n", pfx, tag, pfx, tag);
+    out += buf;
+
+    for (int p = 0; p < 4; ++p) {
         std::string sc_load, sc_mul;
         if (row_scale_off >= 0) {
             char tb[256];
@@ -206,14 +302,16 @@ static inline void emit_g11_load_64x64_f16(std::string & out, const char * pfx, 
             }
         }
     }
+    std::snprintf(buf, sizeof(buf), ".L%s_%s_done:\n", pfx, tag);
+    out += buf;
 }
 
 // Helper: 64x64 WMMA C += A @ B^T (A[64,64] at a_off, B[64,64] at b_off, stride 144 B).
 // WG=128 (4 waves): wave w owns 16 rows x 64 cols (4 tiles = 32 VGPRs at acc_base..acc_base+31).
-// Uses operand VGPRs v[op_a..op_a+7] and v[op_b..op_b+7].
+// Uses operand VGPRs v[op_a..op_a+7], v[op_b..op_b+7], and optional ping-pong v[op_b2..op_b2+7].
 static inline void emit_g11_wmma_64x64(std::string & out, int acc_base,
                                        int v_ard, int a_off, int v_brd, int b_off,
-                                       int op_a, int op_b) {
+                                       int op_a, int op_b, int op_b2 = -1) {
     for (int kk = 0; kk < 4; ++kk) {
         char buf[1024];
         std::snprintf(buf, sizeof(buf),
@@ -222,17 +320,47 @@ static inline void emit_g11_wmma_64x64(std::string & out, int acc_base,
             op_a, op_a + 3, v_ard, a_off + kk * 32,
             op_a + 4, op_a + 7, v_ard, a_off + kk * 32 + 16);
         out += buf;
-        for (int ct = 0; ct < 4; ++ct) {
-            const int acc = acc_base + ct * 8;
+        if (op_b2 >= 0) {
             std::snprintf(buf, sizeof(buf),
                 "  ds_load_b128 v[%d:%d], v%d offset:%d\n"
                 "  ds_load_b128 v[%d:%d], v%d offset:%d\n"
-                "  s_waitcnt lgkmcnt(0)\n"
-                "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n",
-                op_b, op_b + 3, v_brd, b_off + ct * 2304 + kk * 32,
-                op_b + 4, op_b + 7, v_brd, b_off + ct * 2304 + kk * 32 + 16,
-                acc, acc + 7, op_a, op_a + 7, op_b, op_b + 7, acc, acc + 7);
+                "  s_waitcnt lgkmcnt(0)\n",
+                op_b, op_b + 3, v_brd, b_off + kk * 32,
+                op_b + 4, op_b + 7, v_brd, b_off + kk * 32 + 16);
             out += buf;
+            for (int ct = 0; ct < 4; ++ct) {
+                const int acc = acc_base + ct * 8;
+                const int cur_b = (ct & 1) ? op_b2 : op_b;
+                const int nxt_b = (ct & 1) ? op_b : op_b2;
+                if (ct < 3) {
+                    std::snprintf(buf, sizeof(buf),
+                        "  ds_load_b128 v[%d:%d], v%d offset:%d\n"
+                        "  ds_load_b128 v[%d:%d], v%d offset:%d\n"
+                        "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                        "  s_waitcnt lgkmcnt(0)\n",
+                        nxt_b, nxt_b + 3, v_brd, b_off + (ct + 1) * 2304 + kk * 32,
+                        nxt_b + 4, nxt_b + 7, v_brd, b_off + (ct + 1) * 2304 + kk * 32 + 16,
+                        acc, acc + 7, op_a, op_a + 7, cur_b, cur_b + 7, acc, acc + 7);
+                } else {
+                    std::snprintf(buf, sizeof(buf),
+                        "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n",
+                        acc, acc + 7, op_a, op_a + 7, cur_b, cur_b + 7, acc, acc + 7);
+                }
+                out += buf;
+            }
+        } else {
+            for (int ct = 0; ct < 4; ++ct) {
+                const int acc = acc_base + ct * 8;
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_load_b128 v[%d:%d], v%d offset:%d\n"
+                    "  ds_load_b128 v[%d:%d], v%d offset:%d\n"
+                    "  s_waitcnt lgkmcnt(0)\n"
+                    "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n",
+                    op_b, op_b + 3, v_brd, b_off + ct * 2304 + kk * 32,
+                    op_b + 4, op_b + 7, v_brd, b_off + ct * 2304 + kk * 32 + 16,
+                    acc, acc + 7, op_a, op_a + 7, op_b, op_b + 7, acc, acc + 7);
+                out += buf;
+            }
         }
     }
 }
@@ -270,6 +398,15 @@ static inline void emit_gdn_wy_prep_d128_gfx11(std::string & out) {
         "  s_load_b128 s[40:43], s[0:1], 0xcc    ; v_nb2(40), v_nb3(41), g_nb1(42), g_nb2(43)\n"
         "  s_load_b128 s[44:47], s[0:1], 0xdc    ; g_nb3(44), b_nb1(45), b_nb2(46), b_nb3(47)\n"
         "  s_waitcnt lgkmcnt(0)\n\n"
+        "  ; Diagonal head swizzle h = (h + c) & (H-1) when H is power-of-2:\n"
+        "  ; breaks 32-way 16KB-stride DRAM/L2 bank conflict across chunks of the same head!\n"
+        "  s_sub_u32 s64, s28, 1\n"
+        "  s_and_b32 s65, s28, s64\n"
+        "  s_cmp_eq_u32 s65, 0\n"
+        "  s_cbranch_scc0 .Lwyp11_nohswiz\n"
+        "  s_add_u32 s3, s3, s2\n"
+        "  s_and_b32 s3, s3, s64\n"
+        ".Lwyp11_nohswiz:\n"
         "  s_lshl_b32 s53, s2, 6                 ; t0 = c * 64\n"
         "  s_mul_i32 s55, s4, s28\n  s_add_u32 s55, s55, s3\n  s_mul_i32 s55, s55, s32\n  s_add_u32 s55, s55, s2\n"
         "  s_lshl_b32 s64, s55, 8\n   s_lshr_b32 s65, s55, 24\n"
@@ -1452,11 +1589,12 @@ static inline void emit_g11_load_64x64_from_f16(std::string & out,
 //      (40 MB total scratch vs 167 MB, zero S_all / zero Unew!)
 // =============================================================================
 static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
-    constexpr int TILE_OFF  = 16384; // [64,64] F16 stride 144 B (9216 B) or B_lds[16,48] F32 (4096 B)
-    constexpr int G_OFF     = 25600; // 256 B
-    constexpr int BETA_OFF  = 25856; // 256 B
-    constexpr int BEG_OFF   = 26112; // 256 B
-    constexpr int LDS_BYTES = 26624; // < 32 KiB -> 2 WGs/CU
+    constexpr int T_STRIDE  = 272;   // 64*4 + 16 B (68 dwords -> 0 LDS bank conflicts on b128/b32!)
+    constexpr int TILE_OFF  = 17408; // 64*272: [64,64] F16 stride 144 B (9216 B) or B_lds[16,48] (4352 B) or store staging (8192 B)
+    constexpr int G_OFF     = 26624; // 256 B
+    constexpr int BETA_OFF  = 26880; // 256 B
+    constexpr int BEG_OFF   = 27136; // 256 B
+    constexpr int LDS_BYTES = 27392; // < 32 KiB -> 2 WGs/CU
     char buf[4096];
 
     std::snprintf(buf, sizeof(buf),
@@ -1483,6 +1621,15 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
         "  s_load_b128 s[40:43], s[0:1], 0xcc    ; v_nb2(40), v_nb3(41), g_nb1(42), g_nb2(43)\n"
         "  s_load_b128 s[44:47], s[0:1], 0xdc    ; g_nb3(44), b_nb1(45), b_nb2(46), b_nb3(47)\n"
         "  s_waitcnt lgkmcnt(0)\n\n"
+        "  ; Diagonal head swizzle h = (h + c) & (H-1) when H is power-of-2:\n"
+        "  ; breaks 32-way 16KB-stride DRAM/L2 bank conflict across chunks of the same head!\n"
+        "  s_sub_u32 s64, s28, 1\n"
+        "  s_and_b32 s65, s28, s64\n"
+        "  s_cmp_eq_u32 s65, 0\n"
+        "  s_cbranch_scc0 .Lwypf_nohswiz\n"
+        "  s_add_u32 s3, s3, s2\n"
+        "  s_and_b32 s3, s3, s64\n"
+        ".Lwypf_nohswiz:\n"
         "  s_lshl_b32 s53, s2, 6                 ; t0 = c * 64\n"
         "  s_mul_i32 s55, s4, s28\n  s_add_u32 s55, s55, s3\n  s_mul_i32 s55, s55, s32\n  s_add_u32 s55, s55, s2\n"
         "  s_lshl_b32 s64, s55, 8\n   s_lshr_b32 s65, s55, 24\n"
@@ -1546,32 +1693,41 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
         "  ds_store_b32 v35, v32 offset:%d\n"
         "  ds_store_b32 v35, v33 offset:%d\n"
         ".Lwypf_gb0:\n  s_mov_b32 exec_lo, s61\n"
-        "  s_waitcnt lgkmcnt(0)\n  s_barrier\n",
+        "  s_waitcnt lgkmcnt(0)\n",
         GDN11_F16_STRIDE, G_OFF, BETA_OFF);
     out += buf;
 
-    for (int step = 1; step <= 32; step *= 2) {
+    // Intra-wave lockstep Hillis-Steele prefix sum (Wave 0: 0..31, Wave 1: 32..63 -> 0 barriers!)
+    for (int step = 1; step <= 16; step *= 2) {
         std::snprintf(buf, sizeof(buf),
             "  s_and_saveexec_b32 s61, s60\n"
-            "  v_cmp_le_u32_e32 vcc_lo, %d, v48\n"
+            "  s_cbranch_execz .Lwypf_psw_%d\n"
+            "  v_cmp_le_u32_e32 vcc_lo, %d, v50\n"
             "  s_and_saveexec_b32 s62, vcc_lo\n"
             "  s_cbranch_execz .Lwypf_ps_%d\n"
             "  v_subrev_nc_u32_e32 v36, %d, v48\n  v_lshlrev_b32_e32 v36, 2, v36\n"
             "  ds_load_b32 v37, v36 offset:%d\n  s_waitcnt lgkmcnt(0)\n"
             "  v_add_f32_e32 v32, v32, v37\n"
             ".Lwypf_ps_%d:\n  s_mov_b32 exec_lo, s62\n"
-            "  s_mov_b32 exec_lo, s61\n"
-            "  s_barrier\n"
-            "  s_and_saveexec_b32 s61, s60\n"
             "  ds_store_b32 v35, v32 offset:%d\n"
-            "  s_mov_b32 exec_lo, s61\n"
-            "  s_waitcnt lgkmcnt(0)\n  s_barrier\n",
-            step, step, step, G_OFF, step, G_OFF);
+            "  s_waitcnt lgkmcnt(0)\n"
+            ".Lwypf_psw_%d:\n  s_mov_b32 exec_lo, s61\n",
+            step, step, step, step, G_OFF, step, G_OFF, step);
         out += buf;
     }
+    // Single barrier so Wave 1 can read Wave 0's G[31] and finish G[32..63]!
     std::snprintf(buf, sizeof(buf),
+        "  s_barrier\n"
         "  s_and_saveexec_b32 s61, s60\n"
         "  s_cbranch_execz .Lwypf_gfin\n"
+        "  v_cmp_le_u32_e32 vcc_lo, 32, v48\n"
+        "  s_and_saveexec_b32 s62, vcc_lo\n"
+        "  s_cbranch_execz .Lwypf_w1dn\n"
+        "  v_mov_b32_e32 v36, 124\n"
+        "  ds_load_b32 v37, v36 offset:%d\n  s_waitcnt lgkmcnt(0)\n"
+        "  v_add_f32_e32 v32, v32, v37\n"
+        "  ds_store_b32 v35, v32 offset:%d\n"
+        ".Lwypf_w1dn:\n  s_mov_b32 exec_lo, s62\n"
         "  global_store_b32 v35, v32, s[16:17]\n"
         "  v_mul_f32_e32 v36, 0x3fb8aa3b, v32\n"
         "  v_exp_f32_e32 v36, v36\n"
@@ -1579,19 +1735,10 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
         "  ds_store_b32 v35, v36 offset:%d\n"
         ".Lwypf_gfin:\n  s_mov_b32 exec_lo, s61\n"
         "  s_waitcnt lgkmcnt(0)\n  s_barrier\n\n",
-        BEG_OFF);
+        G_OFF, G_OFF, BEG_OFF);
     out += buf;
 
-    // Step 2: Compute A = K @ K^T -> v[0:31] AND P_raw = Q @ K^T -> v[32:47]?
-    // Actually compute P first (storing P_f16 to P_va) using K loaded into TILE_OFF,
-    // OR compute A = K@K^T & P = Q@K^T sharing K_half in TILE_OFF (saves 2x K loads!!):
-    // Wait: A uses v[0:31] (32 VGPRs) and K_half is in TILE_OFF (16384..25599) while Q_half is in 0..9215!
-    // We can store P_raw in LDS[0..16383] AFTER Q@K^T? Even cleaner: compute P first into v[0:31], store P_f16 -> P_va!
-    // Wait: computing A & P together shares K_half:
-    //   1) Load K0 -> TILE_OFF, Q0 -> 0. WMMA A(v[0:31]) += K0@K0^T! Store A -> no, need 32 VGPRs for P too.
-    //   Just do P = Q@K^T first (uses 0..9215 for Q and TILE_OFF for K) -> store P_f16 -> P_va, then A = K@K^T!
-    //   (K is 32KB/chunk, 100% L1/L2 hit on the 2nd read!)
-    // Step 2: P = tril((Q @ K^T) * exp(G_r - G_c)) -> store F16 -> P_va (stride 128 B/row)!
+    // Step 2: P = tril((Q @ K^T) * exp(G_r - G_c)) -> wave-local LDS coalesce -> 4x global_store_b128 to P_va!
     for (int i = 0; i < 32; ++i) {
         std::snprintf(buf, sizeof(buf), "  v_mov_b32_e32 v%d, 0\n", i);
         out += buf;
@@ -1604,10 +1751,11 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
                                 half * 64, TILE_OFF, -1, false,
                                 55, 56, 57, 58, 80, 61);
         out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n";
-        emit_g11_wmma_64x64(out, 0, 53, 0, 54, TILE_OFF, 64, 72);
+        emit_g11_wmma_64x64(out, 0, 53, 0, 54, TILE_OFF, 64, 72, 80);
         out += "  s_barrier\n";
     }
-    // Pre-load all 4 G[ct*16 + lane16] ONCE into v[40:43] (eliminates 64x lgkmcnt(0) stalls!)
+    // Pre-load all 4 G[ct*16 + lane16] ONCE into v[40:43], write P_f16 to wave-local LDS[0..8191],
+    // then 4x ds_load_b128 + 4x global_store_b128 (replaces 32x uncoalesced global_store_b16, 0 barriers!)
     std::snprintf(buf, sizeof(buf),
         "  v_lshlrev_b32_e32 v89, 7, v59         ; w_row0 * 128\n"
         "  v_lshlrev_b32_e32 v85, 1, v51         ; lane16 * 2\n"
@@ -1621,9 +1769,6 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
         G_OFF, G_OFF + 64, G_OFF + 128, G_OFF + 192);
     out += buf;
     for (int r = 0; r < 8; ++r) {
-        if (r == 4) {
-            out += "  v_add_nc_u32_e32  v89, 1024, v89\n";
-        }
         std::snprintf(buf, sizeof(buf),
             "  v_add_nc_u32_e32  v80, %d, v59\n"
             "  v_lshlrev_b32_e32 v81, 2, v80\n"
@@ -1642,34 +1787,50 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
                 "  v_mov_b32_e32 v88, 0\n"
                 "  v_cndmask_b32_e32 v86, v88, v86, vcc_lo\n"
                 "  v_cvt_f16_f32_e32 v86, v86\n"
-                "  global_store_b16 v89, v86, s[22:23] offset:%d\n",
-                40 + ct, ct * 8 + r, ct * 16, (r & 3) * 256 + ct * 32);
+                "  ds_store_b16 v89, v86 offset:%d\n",
+                40 + ct, ct * 8 + r, ct * 16, r * 256 + ct * 32);
             out += buf;
         }
     }
+    out +=
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v80, 11, v49        ; w * 2048\n"
+        "  v_lshlrev_b32_e32 v81, 4,  v50        ; lane * 16\n"
+        "  v_add_nc_u32_e32  v80, v80, v81\n"
+        "  ds_load_b128 v[0:3],   v80 offset:0\n"
+        "  ds_load_b128 v[4:7],   v80 offset:512\n"
+        "  ds_load_b128 v[8:11],  v80 offset:1024\n"
+        "  ds_load_b128 v[12:15], v80 offset:1536\n"
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  global_store_b128 v80, v[0:3],   s[22:23] offset:0\n"
+        "  global_store_b128 v80, v[4:7],   s[22:23] offset:512\n"
+        "  global_store_b128 v80, v[8:11],  s[22:23] offset:1024\n"
+        "  global_store_b128 v80, v[12:15], s[22:23] offset:1536\n";
 
     // Step 3: A = K @ K^T -> v[0:31] (K1 is ALREADY in TILE_OFF from half=1 above! Reuse it!!)
     for (int i = 0; i < 32; ++i) {
         std::snprintf(buf, sizeof(buf), "  v_mov_b32_e32 v%d, 0\n", i);
         out += buf;
     }
-    emit_g11_wmma_64x64(out, 0, 53, TILE_OFF, 54, TILE_OFF, 64, 72);
+    emit_g11_wmma_64x64(out, 0, 53, TILE_OFF, 54, TILE_OFF, 64, 72, 80);
     out += "  s_barrier\n";
     emit_g11_load_64x64_f16(out, "wypf", "ak0", 8, 37, 53, 30,
                             0, TILE_OFF, -1, false,
                             55, 56, 57, 58, 80, 61);
     out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n";
-    emit_g11_wmma_64x64(out, 0, 53, TILE_OFF, 54, TILE_OFF, 64, 72);
+    emit_g11_wmma_64x64(out, 0, 53, TILE_OFF, 54, TILE_OFF, 64, 72, 80);
     out += "  s_barrier\n";
 
-    // Scale strictly lower triangle (r > c) of A -> A_lds[0..16383] (reusing G[ct] in v[40:43]!)
+    // Scale strictly lower triangle (r > c) of A -> A_lds[0..17407] (stride 272 B = 0 bank conflicts!)
+    std::snprintf(buf, sizeof(buf), "  s_mov_b32 s66, %d\n", T_STRIDE);
+    out += buf;
     for (int r = 0; r < 8; ++r) {
         std::snprintf(buf, sizeof(buf),
             "  v_add_nc_u32_e32  v80, %d, v59\n"
             "  v_lshlrev_b32_e32 v81, 2, v80\n"
             "  ds_load_b32 v82, v81 offset:%d\n"
             "  ds_load_b32 v83, v81 offset:%d\n"
-            "  v_lshlrev_b32_e32 v84, 8, v80\n"
+            "  v_mul_lo_u32      v84, v80, s66\n"
             "  v_lshlrev_b32_e32 v85, 2, v51\n"
             "  v_add_nc_u32_e32  v84, v84, v85\n"
             "  s_waitcnt lgkmcnt(0)\n",
@@ -1693,149 +1854,170 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
     }
     out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n\n";
 
-    // Step 4: FAST 4x16 Block-Parallel Exact F32 Inversion T = (I + A)^-1 (7 barriers vs 126!)
-    // 4A: All 4 waves invert their own 16x16 diagonal block T_{w,w} in-place (0 barriers!)
-    out +=
+    // Step 4A: Register-Resident 16x16 Diagonal Block Inversion via v_readlane_b32 (0 LDS stalls, 0 barriers!)
+    // Lanes 0..15 hold col = r0 + lane16: v[1:15] = -A[r0+1..15, col], v[16:31] = T[r0+0..15, col].
+    std::snprintf(buf, sizeof(buf),
         "  v_readfirstlane_b32 s64, v49          ; w (0..3)\n"
         "  s_lshl_b32 s65, s64, 4                ; r0 = w * 16\n"
+        "  s_mul_i32  s66, s65, %d               ; r0 * 272\n"
         "  v_cmp_eq_u32_e32 vcc_lo, 0, v52       ; half == 0 (lanes 0..15)\n"
         "  s_and_saveexec_b32 s61, vcc_lo\n"
-        "  ; rr = 0: T[r0, r0+lane16] = (lane16 == 0) ? 1.0 : 0.0\n"
-        "  v_add_nc_u32_e32 v80, s65, v51        ; col = r0 + lane16\n"
+        "  v_add_nc_u32_e32  v80, s65, v51       ; col = r0 + lane16\n"
         "  v_lshlrev_b32_e32 v81, 2, v80         ; col * 4\n"
-        "  s_lshl_b32 s66, s65, 8                ; r0 * 256\n"
-        "  v_add_nc_u32_e32 v82, s66, v81        ; addr(r0, col)\n"
-        "  v_cmp_eq_u32_e32 vcc_lo, 0, v51\n"
-        "  v_mov_b32_e32 v83, 0\n  v_mov_b32_e32 v84, 0x3f800000\n"
-        "  v_cndmask_b32_e32 v83, v83, v84, vcc_lo\n"
-        "  ds_store_b32 v82, v83 offset:0\n"
-        "  s_waitcnt lgkmcnt(0)\n"
-        "  s_mov_b32 s67, 1                      ; rr = 1..15\n"
-        ".Lwypf_diag_r:\n"
-        "  s_cmp_lt_u32 s67, 16\n  s_cbranch_scc0 .Lwypf_diag_dn\n"
-        "  s_add_u32 s68, s65, s67               ; r = r0 + rr\n"
-        "  s_lshl_b32 s69, s68, 8                ; r * 256\n"
-        "  v_mov_b32_e32 v84, 0                  ; acc = 0\n"
-        "  v_cmp_gt_u32_e32 vcc_lo, s67, v51     ; lane16 < rr\n"
-        "  s_and_saveexec_b32 s62, vcc_lo\n"
-        "  s_cbranch_execz .Lwypf_diag_kdn\n"
-        "  s_mov_b32 s70, 0                      ; kk = 0..rr-1\n"
-        ".Lwypf_diag_k:\n"
-        "  s_cmp_lt_u32 s70, s67\n  s_cbranch_scc0 .Lwypf_diag_kdn\n"
-        "  s_add_u32 s71, s65, s70               ; k = r0 + kk\n"
-        "  s_lshl_b32 s72, s71, 2\n  s_add_u32 s72, s69, s72 ; addr(r, k)\n"
-        "  v_mov_b32_e32 v85, s72\n"
-        "  ds_load_b32 v86, v85 offset:0         ; A[r, k]\n"
-        "  s_lshl_b32 s73, s71, 8                ; k * 256\n"
-        "  v_add_nc_u32_e32 v85, s73, v81        ; addr(k, col)\n"
-        "  ds_load_b32 v87, v85 offset:0         ; T[k, col]\n"
-        "  s_waitcnt lgkmcnt(0)\n"
-        "  v_xor_b32_e32 v86, 0x80000000, v86\n"
-        "  v_fmac_f32_e32 v84, v86, v87\n"
-        "  s_add_u32 s70, s70, 1\n  s_branch .Lwypf_diag_k\n"
-        ".Lwypf_diag_kdn:\n  s_mov_b32 exec_lo, s62\n"
-        "  v_cmp_eq_u32_e32 vcc_lo, s67, v51\n"
-        "  v_mov_b32_e32 v83, 0x3f800000\n"
-        "  v_cndmask_b32_e32 v84, v84, v83, vcc_lo\n"
-        "  v_add_nc_u32_e32 v82, s69, v81        ; addr(r, col)\n"
-        "  ds_store_b32 v82, v84 offset:0\n"
-        "  s_waitcnt lgkmcnt(0)\n"
-        "  s_add_u32 s67, s67, 1\n  s_branch .Lwypf_diag_r\n"
-        ".Lwypf_diag_dn:\n  s_mov_b32 exec_lo, s61\n"
-        "  s_barrier\n\n";
+        "  v_add_nc_u32_e32  v82, s66, v81       ; addr(r0, col)\n",
+        T_STRIDE);
+    out += buf;
+    for (int rr = 1; rr < 16; ++rr) {
+        std::snprintf(buf, sizeof(buf), "  ds_load_b32 v%d, v82 offset:%d\n", rr, rr * T_STRIDE);
+        out += buf;
+    }
+    out += "  v_mov_b32_e32 v83, 0\n"
+           "  v_mov_b32_e32 v84, 0x3f800000\n"
+           "  v_cmp_eq_u32_e32 vcc_lo, 0, v51\n"
+           "  v_cndmask_b32_e32 v16, v83, v84, vcc_lo\n"
+           "  s_waitcnt lgkmcnt(0)\n";
+    for (int rr = 1; rr < 16; ++rr) {
+        std::snprintf(buf, sizeof(buf), "  v_xor_b32_e32 v%d, 0x80000000, v%d\n", rr, rr);
+        out += buf;
+    }
+    for (int rr = 1; rr < 16; ++rr) {
+        std::snprintf(buf, sizeof(buf),
+            "  v_cmp_eq_u32_e32 vcc_lo, %d, v51\n"
+            "  v_cndmask_b32_e32 v%d, v83, v84, vcc_lo\n"
+            "  v_readlane_b32 s72, v%d, 0\n",
+            rr, 16 + rr, rr);
+        out += buf;
+        for (int kk = 0; kk < rr; ++kk) {
+            const int cur_s = 72 + (kk & 1);
+            const int nxt_s = 72 + ((kk + 1) & 1);
+            if (kk + 1 < rr) {
+                std::snprintf(buf, sizeof(buf),
+                    "  v_readlane_b32 s%d, v%d, %d\n"
+                    "  v_fmac_f32_e32 v%d, s%d, v%d\n",
+                    nxt_s, rr, kk + 1, 16 + rr, cur_s, 16 + kk);
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                    "  v_fmac_f32_e32 v%d, s%d, v%d\n",
+                    16 + rr, cur_s, 16 + kk);
+            }
+            out += buf;
+        }
+    }
+    for (int rr = 0; rr < 16; ++rr) {
+        std::snprintf(buf, sizeof(buf), "  ds_store_b32 v82, v%d offset:%d\n", 16 + rr, rr * T_STRIDE);
+        out += buf;
+    }
+    out += "  s_waitcnt lgkmcnt(0)\n"
+           "  s_mov_b32 exec_lo, s61\n"
+           "  s_barrier\n\n";
 
-    // 4B: 3 off-diagonal block rows rb = 1, 2, 3 (ALL 128 threads active, 4-wide vectorized ds_load_b128!)
-    // r_loc = v55 (0..15), tid_c = v48 & 7 (0..7) -> v88
-    out += "  v_and_b32_e32 v88, 7, v48             ; tid_c (0..7)\n";
+    // Step 4B: 3 off-diagonal block rows rb = 1, 2, 3 (merged K-loop across all n_q cols, 0 bank conflicts!)
+    std::snprintf(buf, sizeof(buf),
+        "  v_and_b32_e32 v88, 7, v48             ; tid_c (0..7)\n"
+        "  v_lshlrev_b32_e32 v83, 2, v88         ; tid_c * 4\n"
+        "  s_mov_b32 s66, %d\n"
+        "  v_mul_lo_u32 v89, v55, s66            ; r_loc * 272\n",
+        T_STRIDE);
+    out += buf;
     for (int rb = 1; rb <= 3; ++rb) {
         const int r0 = rb * 16;
-        const int n_q = rb * 2; // 2, 4, 6 columns per thread
+        const int n_q = rb * 2; // 2, 4, 6
         std::snprintf(buf, sizeof(buf),
-            "  ; Block row rb=%d (rows %d..%d, cols 0..%d) - 4-wide unrolled LDS!\n"
-            "  v_add_nc_u32_e32  v80, %d, v55        ; r = r0 + r_loc\n"
-            "  v_lshlrev_b32_e32 v81, 8, v80         ; r * 256\n"
-            "  v_lshlrev_b32_e32 v89, 8, v55         ; r_loc * 256\n",
+            "  ; Block row rb=%d (rows %d..%d, cols 0..%d)\n"
+            "  v_add_nc_u32_e32 v80, %d, v55\n"
+            "  v_mul_lo_u32     v81, v80, s66        ; r * 272\n",
             rb, r0, r0 + 15, r0 - 1, r0);
         out += buf;
-        // Substep B1: B[r_loc, c] = -sum_{k=0}^{r0-1} A[r, k] * T[k, c] (4-wide k-step: 1x ds_load_b128 + 4x ds_load_b32!)
+        // Substep B1: B[r_loc, c_q] = -sum_{k=0}^{r0-1} A[r, k] * T[k, c_q] (1 load of A shared across all active q!)
+        for (int q = 0; q < n_q; ++q) {
+            std::snprintf(buf, sizeof(buf), "  v_mov_b32_e32 v%d, 0\n", 16 + q);
+            out += buf;
+        }
+        for (int k = 0; k < r0; k += 4) {
+            const int n_act = (k / 8) + 1;
+            std::snprintf(buf, sizeof(buf), "  ds_load_b128 v[64:67], v81 offset:%d\n", k * 4);
+            out += buf;
+            for (int q = 0; q < n_act; ++q) {
+                for (int j = 0; j < 4; ++j) {
+                    std::snprintf(buf, sizeof(buf),
+                        "  ds_load_b32 v%d, v83 offset:%d\n",
+                        24 + q * 4 + j, (k + j) * T_STRIDE + q * 32);
+                    out += buf;
+                }
+            }
+            out += "  s_waitcnt lgkmcnt(0)\n"
+                   "  v_xor_b32_e32 v64, 0x80000000, v64\n"
+                   "  v_xor_b32_e32 v65, 0x80000000, v65\n"
+                   "  v_xor_b32_e32 v66, 0x80000000, v66\n"
+                   "  v_xor_b32_e32 v67, 0x80000000, v67\n";
+            for (int q = 0; q < n_act; ++q) {
+                for (int j = 0; j < 4; ++j) {
+                    std::snprintf(buf, sizeof(buf),
+                        "  v_fmac_f32_e32 v%d, v%d, v%d\n",
+                        16 + q, 64 + j, 24 + q * 4 + j);
+                    out += buf;
+                }
+            }
+        }
+        out += "  v_add_nc_u32_e32 v85, v89, v83\n";
         for (int q = 0; q < n_q; ++q) {
             std::snprintf(buf, sizeof(buf),
-                "  v_add_nc_u32_e32  v82, %d, v88        ; c = q*8 + tid_c\n"
-                "  v_lshlrev_b32_e32 v83, 2, v82         ; c * 4\n"
-                "  v_mov_b32_e32 v84, 0                  ; acc = 0\n"
-                "  s_mov_b32 s68, %d                     ; start k at q*8 (since T[k,c]=0 for k<q*8!)\n"
-                ".Lwypf_b1_%d_%d:\n"
-                "  s_cmp_lt_u32 s68, %d\n  s_cbranch_scc0 .Lwypf_b1dn_%d_%d\n"
-                "  s_lshl_b32 s69, s68, 2\n  v_add_nc_u32_e32 v85, s69, v81 ; addr(r, k..k+3)\n"
-                "  ds_load_b128 v[64:67], v85 offset:0\n"
-                "  s_lshl_b32 s70, s68, 8\n  v_add_nc_u32_e32 v85, s70, v83 ; addr(k, c)\n"
-                "  ds_load_b32 v68, v85 offset:0\n"
-                "  ds_load_b32 v69, v85 offset:256\n"
-                "  ds_load_b32 v70, v85 offset:512\n"
-                "  ds_load_b32 v71, v85 offset:768\n"
-                "  s_waitcnt lgkmcnt(0)\n"
-                "  v_xor_b32_e32 v64, 0x80000000, v64\n  v_fmac_f32_e32 v84, v64, v68\n"
-                "  v_xor_b32_e32 v65, 0x80000000, v65\n  v_fmac_f32_e32 v84, v65, v69\n"
-                "  v_xor_b32_e32 v66, 0x80000000, v66\n  v_fmac_f32_e32 v84, v66, v70\n"
-                "  v_xor_b32_e32 v67, 0x80000000, v67\n  v_fmac_f32_e32 v84, v67, v71\n"
-                "  s_add_u32 s68, s68, 4\n  s_branch .Lwypf_b1_%d_%d\n"
-                ".Lwypf_b1dn_%d_%d:\n"
-                "  v_add_nc_u32_e32 v85, v89, v83\n"
-                "  ds_store_b32 v85, v84 offset:%d\n",
-                q * 8, q * 8, rb, q, r0, rb, q, rb, q, rb, q, TILE_OFF);
+                "  ds_store_b32 v85, v%d offset:%d\n",
+                16 + q, TILE_OFF + q * 32);
             out += buf;
         }
         out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n";
-        // Substep B2: T[r, c] = sum_{m=0}^{15} T[r, r0+m] * B[m, c] (FULLY UNROLLED 4x4 = 1x lgkmcnt(0) per 4 steps!)
-        // Pre-load T[r, r0..r0+15] ONCE into v[0:15] (reused across ALL n_q columns!!)!
+
+        // Substep B2: T[r, c_q] = sum_{m=0}^{15} T[r, r0+m] * B[m, c_q] (4 batches across all n_q cols!)
         std::snprintf(buf, sizeof(buf),
             "  ds_load_b128 v[0:3],   v81 offset:%d\n"
             "  ds_load_b128 v[4:7],   v81 offset:%d\n"
             "  ds_load_b128 v[8:11],  v81 offset:%d\n"
-            "  ds_load_b128 v[12:15], v81 offset:%d\n"
-            "  s_waitcnt lgkmcnt(0)\n",
+            "  ds_load_b128 v[12:15], v81 offset:%d\n",
             r0 * 4, r0 * 4 + 16, r0 * 4 + 32, r0 * 4 + 48);
         out += buf;
         for (int q = 0; q < n_q; ++q) {
-            std::snprintf(buf, sizeof(buf),
-                "  v_add_nc_u32_e32  v82, %d, v88\n"
-                "  v_lshlrev_b32_e32 v83, 2, v82         ; c * 4\n"
-                "  v_mov_b32_e32 v84, 0\n",
-                q * 8);
+            std::snprintf(buf, sizeof(buf), "  v_mov_b32_e32 v%d, 0\n", 16 + q);
             out += buf;
-            for (int mg = 0; mg < 4; ++mg) {
-                std::snprintf(buf, sizeof(buf),
-                    "  ds_load_b32 v68, v83 offset:%d\n"
-                    "  ds_load_b32 v69, v83 offset:%d\n"
-                    "  ds_load_b32 v70, v83 offset:%d\n"
-                    "  ds_load_b32 v71, v83 offset:%d\n"
-                    "  s_waitcnt lgkmcnt(0)\n"
-                    "  v_fmac_f32_e32 v84, v%d, v68\n"
-                    "  v_fmac_f32_e32 v84, v%d, v69\n"
-                    "  v_fmac_f32_e32 v84, v%d, v70\n"
-                    "  v_fmac_f32_e32 v84, v%d, v71\n",
-                    TILE_OFF + (mg * 4 + 0) * 256,
-                    TILE_OFF + (mg * 4 + 1) * 256,
-                    TILE_OFF + (mg * 4 + 2) * 256,
-                    TILE_OFF + (mg * 4 + 3) * 256,
-                    mg * 4 + 0, mg * 4 + 1, mg * 4 + 2, mg * 4 + 3);
-                out += buf;
+        }
+        for (int mg = 0; mg < 4; ++mg) {
+            for (int q = 0; q < n_q; ++q) {
+                for (int j = 0; j < 4; ++j) {
+                    std::snprintf(buf, sizeof(buf),
+                        "  ds_load_b32 v%d, v83 offset:%d\n",
+                        24 + q * 4 + j, TILE_OFF + (mg * 4 + j) * T_STRIDE + q * 32);
+                    out += buf;
+                }
             }
-            out += "  v_add_nc_u32_e32 v85, v81, v83\n"
-                   "  ds_store_b32 v85, v84 offset:0\n";
+            out += "  s_waitcnt lgkmcnt(0)\n";
+            for (int q = 0; q < n_q; ++q) {
+                for (int j = 0; j < 4; ++j) {
+                    std::snprintf(buf, sizeof(buf),
+                        "  v_fmac_f32_e32 v%d, v%d, v%d\n",
+                        16 + q, mg * 4 + j, 24 + q * 4 + j);
+                    out += buf;
+                }
+            }
+        }
+        out += "  v_add_nc_u32_e32 v85, v81, v83\n";
+        for (int q = 0; q < n_q; ++q) {
+            std::snprintf(buf, sizeof(buf),
+                "  ds_store_b32 v85, v%d offset:%d\n",
+                16 + q, q * 32);
+            out += buf;
         }
         out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n";
     }
 
-    // Step 4C: Convert T_f32 (0..16383, stride 256B) -> T_f16 (0..9215, stride 144B) via v[0:31]
-    out += "  v_lshlrev_b32_e32 v80, 8, v55\n"
+    // Step 4C: Convert T_f32 (0..17407, stride 272B) -> T_f16 (0..9215, stride 144B) via v[0:31]
+    out += "  v_mul_lo_u32      v80, v55, s66\n"
            "  v_lshlrev_b32_e32 v81, 2, v56\n"
            "  v_add_nc_u32_e32  v80, v80, v81\n";
     for (int p = 0; p < 4; ++p) {
         std::snprintf(buf, sizeof(buf),
             "  ds_load_b128 v[%d:%d], v80 offset:%d\n"
             "  ds_load_b128 v[%d:%d], v80 offset:%d\n",
-            p * 8, p * 8 + 3, p * 4096, p * 8 + 4, p * 8 + 7, p * 4096 + 16);
+            p * 8, p * 8 + 3, p * 16 * T_STRIDE, p * 8 + 4, p * 8 + 7, p * 16 * T_STRIDE + 16);
         out += buf;
     }
     out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n";
@@ -1852,23 +2034,50 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
     }
     out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n\n";
 
-    // Helper: store v[0:31] ([64, 64] F32) as F16 to W_va (s[18:19]) or U_va (s[20:21]), stride 256 B/row!
+    // Helper: wave-local LDS coalesce in TILE_OFF -> 4x global_store_b128 to W_va or U_va (stride 256 B/row)!
     auto emit_store_wu_f16 = [&](int s_dst_lo, int half) {
-        out += "  v_lshlrev_b32_e32 v80, 8, v59         ; w_row0 * 256\n"
+        out += "  s_barrier\n"
+               "  v_lshlrev_b32_e32 v80, 7, v59         ; w_row0 * 128\n"
                "  v_lshlrev_b32_e32 v81, 1, v51         ; lane16 * 2\n"
                "  v_add_nc_u32_e32  v80, v80, v81\n";
         for (int r = 0; r < 8; ++r) {
-            if (r == 4) {
-                out += "  v_add_nc_u32_e32  v80, 2048, v80\n";
-            }
             for (int ct = 0; ct < 4; ++ct) {
                 std::snprintf(buf, sizeof(buf),
                     "  v_cvt_f16_f32_e32 v82, v%d\n"
-                    "  global_store_b16 v80, v82, s[%d:%d] offset:%d\n",
-                    ct * 8 + r, s_dst_lo, s_dst_lo + 1, (r & 3) * 512 + half * 128 + ct * 32);
+                    "  ds_store_b16 v80, v82 offset:%d\n",
+                    ct * 8 + r, TILE_OFF + r * 256 + ct * 32);
                 out += buf;
             }
         }
+        std::snprintf(buf, sizeof(buf),
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  v_lshlrev_b32_e32 v80, 11, v49        ; w * 2048\n"
+            "  v_lshlrev_b32_e32 v81, 4,  v50        ; lane * 16\n"
+            "  v_add_nc_u32_e32  v80, v80, v81\n"
+            "  ds_load_b128 v[0:3],   v80 offset:%d\n"
+            "  ds_load_b128 v[4:7],   v80 offset:%d\n"
+            "  ds_load_b128 v[8:11],  v80 offset:%d\n"
+            "  ds_load_b128 v[12:15], v80 offset:%d\n"
+            "  v_lshlrev_b32_e32 v82, 4, v49         ; w * 16\n"
+            "  v_lshrrev_b32_e32 v83, 3, v50         ; lane >> 3 (0..3)\n"
+            "  v_add_nc_u32_e32  v82, v82, v83       ; row0\n"
+            "  v_lshlrev_b32_e32 v82, 8, v82         ; row0 * 256\n"
+            "  v_and_b32_e32     v83, 7, v50         ; lane & 7\n"
+            "  v_lshlrev_b32_e32 v83, 4, v83         ; (lane & 7) * 16\n"
+            "  v_add_nc_u32_e32  v82, v82, v83\n"
+            "%s"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  global_store_b128 v82, v[0:3],   s[%d:%d] offset:0\n"
+            "  global_store_b128 v82, v[4:7],   s[%d:%d] offset:1024\n"
+            "  global_store_b128 v82, v[8:11],  s[%d:%d] offset:2048\n"
+            "  global_store_b128 v82, v[12:15], s[%d:%d] offset:3072\n",
+            TILE_OFF, TILE_OFF + 512, TILE_OFF + 1024, TILE_OFF + 1536,
+            half ? "  v_add_nc_u32_e32  v82, 128, v82\n" : "",
+            s_dst_lo, s_dst_lo + 1,
+            s_dst_lo, s_dst_lo + 1,
+            s_dst_lo, s_dst_lo + 1,
+            s_dst_lo, s_dst_lo + 1);
+        out += buf;
     };
 
     // Step 5A: W = T @ (b_eG * K) -> W_va (F16!)
@@ -1881,7 +2090,7 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
             std::snprintf(buf, sizeof(buf), "  v_mov_b32_e32 v%d, 0\n", i);
             out += buf;
         }
-        emit_g11_wmma_64x64(out, 0, 53, 0, 54, TILE_OFF, 64, 72);
+        emit_g11_wmma_64x64(out, 0, 53, 0, 54, TILE_OFF, 64, 72, 80);
         emit_store_wu_f16(18, half);
         out += "  s_barrier\n";
     }
@@ -1896,7 +2105,7 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
             std::snprintf(buf, sizeof(buf), "  v_mov_b32_e32 v%d, 0\n", i);
             out += buf;
         }
-        emit_g11_wmma_64x64(out, 0, 53, 0, 54, TILE_OFF, 64, 72);
+        emit_g11_wmma_64x64(out, 0, 53, 0, 54, TILE_OFF, 64, 72, 80);
         emit_store_wu_f16(20, half);
         if (half == 0) out += "  s_barrier\n";
     }
@@ -2064,35 +2273,28 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
             ".Lwyro_mh_%d:\n  s_waitcnt lgkmcnt(0)\n  s_barrier\n", half);
         out += buf;
 
-        // Back-to-back WMMA sharing M_lds: WS += W_half @ M_half^T AND O += Q_g_half @ M_half^T!
+        // Back-to-back WMMA sharing M_lds, W (v[64:71]) & Q_g (v[96:103]): 50% less LDS traffic + 100% overlapped loads!
         for (int kk = 0; kk < 4; ++kk) {
             std::snprintf(buf, sizeof(buf),
-                "  ds_load_b128 v[72:75], v60 offset:%d\n"
-                "  ds_load_b128 v[76:79], v60 offset:%d\n"
-                "  ds_load_b128 v[64:67], v59 offset:%d\n"
-                "  ds_load_b128 v[68:71], v59 offset:%d\n"
-                "  s_waitcnt lgkmcnt(0)\n"
+                "  ds_load_b128 v[64:67],   v59 offset:%d\n"
+                "  ds_load_b128 v[68:71],   v59 offset:%d\n"
+                "  ds_load_b128 v[72:75],   v60 offset:%d\n"
+                "  ds_load_b128 v[76:79],   v60 offset:%d\n"
+                "  ds_load_b128 v[96:99],   v59 offset:%d\n"
+                "  ds_load_b128 v[100:103], v59 offset:%d\n"
+                "  ds_load_b128 v[104:107], v60 offset:%d\n"
+                "  ds_load_b128 v[108:111], v60 offset:%d\n"
+                "  s_waitcnt lgkmcnt(4)\n"
                 "  v_wmma_f32_16x16x16_f16 v[32:39], v[64:71], v[72:79], v[32:39]\n"
-                "  ds_load_b128 v[64:67], v59 offset:%d\n"
-                "  ds_load_b128 v[68:71], v59 offset:%d\n"
+                "  s_waitcnt lgkmcnt(2)\n"
+                "  v_wmma_f32_16x16x16_f16 v[80:87], v[96:103], v[72:79], v[80:87]\n"
                 "  s_waitcnt lgkmcnt(0)\n"
-                "  v_wmma_f32_16x16x16_f16 v[80:87], v[64:71], v[72:79], v[80:87]\n"
-                "  ds_load_b128 v[72:75], v60 offset:%d\n"
-                "  ds_load_b128 v[76:79], v60 offset:%d\n"
-                "  ds_load_b128 v[64:67], v59 offset:%d\n"
-                "  ds_load_b128 v[68:71], v59 offset:%d\n"
-                "  s_waitcnt lgkmcnt(0)\n"
-                "  v_wmma_f32_16x16x16_f16 v[40:47], v[64:71], v[72:79], v[40:47]\n"
-                "  ds_load_b128 v[64:67], v59 offset:%d\n"
-                "  ds_load_b128 v[68:71], v59 offset:%d\n"
-                "  s_waitcnt lgkmcnt(0)\n"
-                "  v_wmma_f32_16x16x16_f16 v[88:95], v[64:71], v[72:79], v[88:95]\n",
+                "  v_wmma_f32_16x16x16_f16 v[40:47], v[64:71], v[104:111], v[40:47]\n"
+                "  v_wmma_f32_16x16x16_f16 v[88:95], v[96:103], v[104:111], v[88:95]\n",
+                A0_OFF + kk * 32, A0_OFF + kk * 32 + 16,
                 kk * 32, kk * 32 + 16,
-                A0_OFF + kk * 32, A0_OFF + kk * 32 + 16,
                 A1_OFF + kk * 32, A1_OFF + kk * 32 + 16,
-                2304 + kk * 32, 2304 + kk * 32 + 16,
-                A0_OFF + kk * 32, A0_OFF + kk * 32 + 16,
-                A1_OFF + kk * 32, A1_OFF + kk * 32 + 16);
+                2304 + kk * 32, 2304 + kk * 32 + 16);
             out += buf;
         }
         out += "  s_barrier\n";
@@ -2140,24 +2342,53 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
 
     for (int kk = 0; kk < 4; ++kk) {
         std::snprintf(buf, sizeof(buf),
-            "  ds_load_b128 v[64:67], v59 offset:%d\n"
-            "  ds_load_b128 v[68:71], v59 offset:%d\n"
-            "  ds_load_b128 v[72:75], v60 offset:%d\n"
-            "  ds_load_b128 v[76:79], v60 offset:%d\n"
-            "  s_waitcnt lgkmcnt(0)\n"
+            "  ds_load_b128 v[64:67],   v59 offset:%d\n"
+            "  ds_load_b128 v[68:71],   v59 offset:%d\n"
+            "  ds_load_b128 v[72:75],   v60 offset:%d\n"
+            "  ds_load_b128 v[76:79],   v60 offset:%d\n"
+            "  ds_load_b128 v[96:99],   v60 offset:%d\n"
+            "  ds_load_b128 v[100:103], v60 offset:%d\n"
+            "  s_waitcnt lgkmcnt(2)\n"
             "  v_wmma_f32_16x16x16_f16 v[80:87], v[64:71], v[72:79], v[80:87]\n"
-            "  ds_load_b128 v[72:75], v60 offset:%d\n"
-            "  ds_load_b128 v[76:79], v60 offset:%d\n"
             "  s_waitcnt lgkmcnt(0)\n"
-            "  v_wmma_f32_16x16x16_f16 v[88:95], v[64:71], v[72:79], v[88:95]\n",
+            "  v_wmma_f32_16x16x16_f16 v[88:95], v[64:71], v[96:103], v[88:95]\n",
             A0_OFF + kk * 32, A0_OFF + kk * 32 + 16,
             kk * 32, kk * 32 + 16,
             2304 + kk * 32, 2304 + kk * 32 + 16);
         out += buf;
     }
 
-    // Store O[80:95] * scale -> dst[t, h, b, j0..j0+31]
-    out += "  v_lshlrev_b32_e32 v105, 2, v51        ; lane16 * 4\n";
+    // Store O[80:95] * scale -> dst[t, h, b, j0..j0+31] (branchless fast path when s53+64 <= s30!)
+    out += "  v_lshlrev_b32_e32 v105, 2, v51        ; lane16 * 4\n"
+           "  s_add_u32 s64, s53, 64\n"
+           "  s_cmp_le_u32 s64, s30\n"
+           "  s_cbranch_scc0 .Lwyro_st_slow\n"
+           "  v_add_nc_u32_e32 v97, s53, v63        ; t0 + w_row0\n"
+           "  v_add_nc_u32_e32 v97, s54, v97        ; b*T + t\n"
+           "  v_mul_lo_u32     v97, v97, s28        ; * H\n"
+           "  v_add_nc_u32_e32 v97, s3, v97         ; + h\n"
+           "  v_lshlrev_b32_e32 v98, 9, v97\n"
+           "  v_lshrrev_b32_e32 v99, 23, v97\n"
+           "  v_add_co_u32     v98, vcc_lo, s12, v98\n"
+           "  v_add_co_ci_u32_e32 v99, vcc_lo, s13, v99, vcc_lo\n"
+           "  v_add_co_u32     v98, vcc_lo, v98, v105\n"
+           "  v_add_co_ci_u32_e32 v99, vcc_lo, 0, v99, vcc_lo\n"
+           "  s_lshl_b32 s64, s28, 10               ; 2 * H * 512 (lo)\n"
+           "  s_lshr_b32 s65, s28, 22               ; 2 * H * 512 (hi)\n";
+    for (int r = 0; r < 8; ++r) {
+        std::snprintf(buf, sizeof(buf),
+            "  v_mul_f32_e32 v100, s36, v%d\n"
+            "  v_mul_f32_e32 v101, s36, v%d\n"
+            "  global_store_b32 v[98:99], v100, off offset:0\n"
+            "  global_store_b32 v[98:99], v101, off offset:64\n",
+            80 + r, 88 + r);
+        out += buf;
+        if (r < 7) {
+            out += "  v_add_co_u32     v98, vcc_lo, s64, v98\n"
+                   "  v_add_co_ci_u32_e32 v99, vcc_lo, s65, v99, vcc_lo\n";
+        }
+    }
+    out += "  s_branch .Lwyro_st_done\n.Lwyro_st_slow:\n";
     for (int r = 0; r < 8; ++r) {
         std::snprintf(buf, sizeof(buf),
             "  v_add_nc_u32_e32 v96, %d, v63\n"
@@ -2182,8 +2413,9 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
             r * 2, r, 80 + r, 88 + r, r);
         out += buf;
     }
+    out += ".Lwyro_st_done:\n";
 
-    // E) Decay M *= exp(G_last), load K_dec^T[128, 64] -> A0/A1, M += U_new^T @ K_dec!
+    // E) Decay M *= exp(G_last), load K_dec^T[128, 64] -> A0/A1, M += U_new^T @ K_dec (ping-pong v[72:79]/v[96:103])!
     for (int i = 0; i < 32; ++i) {
         std::snprintf(buf, sizeof(buf), "  v_mul_f32_e32 v%d, s58, v%d\n", i, i);
         out += buf;
@@ -2195,17 +2427,30 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
     for (int kk = 0; kk < 4; ++kk) {
         std::snprintf(buf, sizeof(buf),
             "  ds_load_b128 v[64:67], v61 offset:%d\n"
-            "  ds_load_b128 v[68:71], v61 offset:%d\n",
+            "  ds_load_b128 v[68:71], v61 offset:%d\n"
+            "  ds_load_b128 v[72:75], v62 offset:%d\n"
+            "  ds_load_b128 v[76:79], v62 offset:%d\n"
+            "  s_waitcnt lgkmcnt(0)\n",
+            kk * 32, kk * 32 + 16,
             kk * 32, kk * 32 + 16);
         out += buf;
         for (int bi = 0; bi < 4; ++bi) {
-            std::snprintf(buf, sizeof(buf),
-                "  ds_load_b128 v[72:75], v62 offset:%d\n"
-                "  ds_load_b128 v[76:79], v62 offset:%d\n"
-                "  s_waitcnt lgkmcnt(0)\n"
-                "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[64:71], v[72:79], v[%d:%d]\n",
-                bi * 2304 + kk * 32, bi * 2304 + kk * 32 + 16,
-                bi * 8, bi * 8 + 7, bi * 8, bi * 8 + 7);
+            const int cur_b = (bi & 1) ? 96 : 72;
+            const int nxt_b = (bi & 1) ? 72 : 96;
+            if (bi < 3) {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_load_b128 v[%d:%d], v62 offset:%d\n"
+                    "  ds_load_b128 v[%d:%d], v62 offset:%d\n"
+                    "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[64:71], v[%d:%d], v[%d:%d]\n"
+                    "  s_waitcnt lgkmcnt(0)\n",
+                    nxt_b, nxt_b + 3, (bi + 1) * 2304 + kk * 32,
+                    nxt_b + 4, nxt_b + 7, (bi + 1) * 2304 + kk * 32 + 16,
+                    bi * 8, bi * 8 + 7, cur_b, cur_b + 7, bi * 8, bi * 8 + 7);
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                    "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[64:71], v[%d:%d], v[%d:%d]\n",
+                    bi * 8, bi * 8 + 7, cur_b, cur_b + 7, bi * 8, bi * 8 + 7);
+            }
             out += buf;
         }
     }
