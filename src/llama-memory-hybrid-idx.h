@@ -1,10 +1,12 @@
 #pragma once
 
 #include "llama-memory-hybrid.h"
+#include "llama-hkv-l4.h"
 
 #include <array>
 #include <limits>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 //
@@ -124,6 +126,17 @@ public:
     bool kpool_dirty_get() const { return kpool_dirty; }
     void kpool_dirty_set(bool v) { kpool_dirty = v; }
 
+    // HKV-L4 constant-VRAM tiered KV store and pool tombstoning (0% ghosting on update_diff)
+    void attach_hkv_l4(const llama_hkv_l4_config & cfg);
+    llama_hkv_l4_store * hkv_l4_store() const { return hkv_l4.get(); }
+    void hkv_l4_release_idle_vram();
+
+    void tombstone_pools(llama_seq_id seq_id, const std::vector<uint32_t> & pool_indices);
+    void clear_pool_tombstones(llama_seq_id seq_id = -1);
+    bool has_pool_tombstones(llama_seq_id seq_id) const;
+    bool has_any_pool_tombstones() const;
+    const std::unordered_set<uint32_t> & get_pool_tombstones(llama_seq_id seq_id) const;
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -152,6 +165,9 @@ private:
     bool kpool_shared = false; // kpool_n_max() is per sequence
     bool kpool_stale  = false;
     bool kpool_dirty  = false; // pooled keys deferred while QSA exact-dense bypass was active
+
+    std::unique_ptr<llama_hkv_l4_store> hkv_l4;
+    std::array<std::unordered_set<uint32_t>, LLAMA_MAX_SEQ> pool_tombstones;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {

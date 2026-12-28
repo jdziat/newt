@@ -66,6 +66,7 @@ set(LLAMA_CORE_SOURCES
     llama-dynaexq-gguf.cpp
     llama-turboquant-qjl.cpp
     llama-kv-compress.cpp
+    llama-hkv-l4.cpp
     llama-duo-shadowkv.cpp
     llama-nvfp4-scalesearch.cpp
     llama-moe-skip.cpp
@@ -105,6 +106,7 @@ add_library(llama
             llama-dynaexq-gguf.h
             ../include/llama-turboquant-qjl.h
             ../include/llama-kv-compress.h
+            ../include/llama-hkv-l4.h
             ../include/llama-duo-shadowkv.h
             ../include/llama-nvfp4-scalesearch.h
             ../include/llama-moe-skip.h
