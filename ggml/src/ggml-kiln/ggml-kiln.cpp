@@ -512,6 +512,7 @@ struct kiln_kernel_table {
     int fattn_ggml_kv_d256_f32     = -1;
     int fattn_ggml_kv_reduce_f32   = -1;
     int kv_2kb_encode_rows_f32     = -1;
+    int set_rows_q8_0_f32          = -1;
     int fattn_ggml_2kb_f32         = -1;
     int get_rows_q4_1              = -1;
     int get_rows_q5_0              = -1;
@@ -2208,6 +2209,7 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.fattn_ggml_kv_d256_f32     = find_opt_k("fattn_ggml_kv_d256_f32");
     state->kernels.fattn_ggml_kv_reduce_f32   = find_opt_k("fattn_ggml_kv_reduce_f32");
     state->kernels.kv_2kb_encode_rows_f32     = find_opt_k("kv_2kb_encode_rows_f32");
+    state->kernels.set_rows_q8_0_f32          = find_opt_k("set_rows_q8_0_f32");
     state->kernels.fattn_ggml_2kb_f32         = find_opt_k("fattn_ggml_2kb_f32");
     state->kernels.flash_attn_sk8_d128        = find_opt_k("flash_attn_sk8_d128");
     state->kernels.flash_attn_sk8_d256        = find_opt_k("flash_attn_sk8_d256");
@@ -3451,7 +3453,10 @@ static bool kiln_supports_op_impl(const struct ggml_tensor * op, bool is_gfx12 =
             const bool is_kvc_dst = (
                 (op->type == GGML_TYPE_OSCAR2 || op->type == GGML_TYPE_TQ2_QJL || op->type == GGML_TYPE_TQ3_QJL) &&
                 (src0->ne[0] % 128) == 0 && src0->ne[0] > 0);
-            if (!is_kvc_dst && map_set_rows_type(op->type) < 0) return false;
+            const bool is_q8_0_dst = (
+                op->type == GGML_TYPE_Q8_0 &&
+                (src0->ne[0] % 32) == 0 && src0->ne[0] > 0);
+            if (!is_kvc_dst && !is_q8_0_dst && map_set_rows_type(op->type) < 0) return false;
             if (src0->nb[0] != sizeof(float) || op->nb[0] != ggml_type_size(op->type)) return false;
             if (src1->ne[1] <= 0 || src1->ne[2] <= 0) return false;
             return fits_u32(src0->ne[0]) && fits_g12_yz(src0->ne[1], is_gfx12) &&
@@ -9304,6 +9309,67 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                             std::memcpy(ka.rot_m, rot_m, sizeof(rot_m));
                             std::memcpy(ka.jl_m,  jl_m,  sizeof(jl_m));
                             int rc = launch_async_locked(state, state->kernels.set_rows_kv_compress_f32,
+                                                         32u, nblk, chunk, &ka, bufs, 3u, barrier);
+                            if (rc != 0) return GGML_STATUS_FAILED;
+                            barrier = 0;
+                        }
+                    }
+                }
+                return GGML_STATUS_SUCCESS;
+            }
+            const bool is_q8_0_dst = (src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_Q8_0);
+            if (is_q8_0_dst) {
+                if (state->kernels.set_rows_q8_0_f32 < 0) return GGML_STATUS_FAILED;
+                const uint32_t ne0 = static_cast<uint32_t>(src0->ne[0]);
+                const uint32_t nr  = static_cast<uint32_t>(src0->ne[1]);
+                if (ne0 == 0u || nr == 0u) return GGML_STATUS_SUCCESS;
+                const uint32_t nblk = ne0 / 32u;
+                const bool can_3d = src0->ne[2] >= 1 && src0->ne[2] <= 65535 &&
+                                    nr <= 65535u &&
+                                    (src1->ne[1] == 1 || src1->ne[1] == src0->ne[2]) &&
+                                    fits_u32_size(src0->nb[2]) &&
+                                    (src1->ne[1] == 1 || fits_u32_size(src1->nb[1])) &&
+                                    fits_u32_size(op->nb[2]);
+                kiln_gpu_buffer * bufs[3] = { bo0, bo1, bod };
+                int barrier = 1;
+                for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3) {
+                    if (can_3d) {
+                        ggml_kiln::ka_kv_2kb_encode_rows_t ka = {};
+                        ka.z_va    = va0 + static_cast<uint64_t>(i3) * src0->nb[3];
+                        ka.idx_va  = va1 + static_cast<uint64_t>(i3 % src1->ne[2]) * src1->nb[2];
+                        ka.dst_va  = vad + static_cast<uint64_t>(i3) * op->nb[3];
+                        ka.z_nb1   = static_cast<uint32_t>(src0->nb[1]);
+                        ka.z_nb2   = static_cast<uint32_t>(src0->nb[2]);
+                        ka.idx_nb0 = static_cast<uint32_t>(src1->nb[0]);
+                        ka.idx_nb1 = (src1->ne[1] == 1) ? 0u : static_cast<uint32_t>(src1->nb[1]);
+                        ka.dst_nb1 = static_cast<uint32_t>(op->nb[1]);
+                        ka.dst_nb2 = static_cast<uint32_t>(op->nb[2]);
+                        ka.n_cells = static_cast<uint32_t>(op->ne[1]);
+                        ka.idx_ne1 = static_cast<uint32_t>(src1->ne[1]);
+                        int rc = launch_async_locked(state, state->kernels.set_rows_q8_0_f32,
+                                                     32u, nblk, nr, &ka, bufs, 3u, barrier,
+                                                     static_cast<uint32_t>(src0->ne[2]));
+                        if (rc != 0) return GGML_STATUS_FAILED;
+                        barrier = 0;
+                        continue;
+                    }
+                    const uint32_t max_nr = state->is_gfx12 ? 65535u : UINT32_MAX;
+                    for (int64_t i2 = 0; i2 < src0->ne[2]; ++i2) {
+                        const uint64_t base0 = va0 + static_cast<uint64_t>(i2) * src0->nb[2] + static_cast<uint64_t>(i3) * src0->nb[3];
+                        const uint64_t base1 = va1 + static_cast<uint64_t>(i2 % src1->ne[1]) * src1->nb[1] + static_cast<uint64_t>(i3 % src1->ne[2]) * src1->nb[2];
+                        const uint64_t based = vad + static_cast<uint64_t>(i2) * op->nb[2] + static_cast<uint64_t>(i3) * op->nb[3];
+                        for (uint32_t r0 = 0u; r0 < nr; r0 += max_nr) {
+                            const uint32_t chunk = std::min<uint32_t>(max_nr, nr - r0);
+                            ggml_kiln::ka_kv_2kb_encode_rows_t ka = {};
+                            ka.z_va    = base0 + static_cast<uint64_t>(r0) * src0->nb[1];
+                            ka.idx_va  = base1 + static_cast<uint64_t>(r0) * src1->nb[0];
+                            ka.dst_va  = based;
+                            ka.z_nb1   = static_cast<uint32_t>(src0->nb[1]);
+                            ka.idx_nb0 = static_cast<uint32_t>(src1->nb[0]);
+                            ka.dst_nb1 = static_cast<uint32_t>(op->nb[1]);
+                            ka.n_cells = static_cast<uint32_t>(op->ne[1]);
+                            ka.idx_ne1 = 1u;
+                            int rc = launch_async_locked(state, state->kernels.set_rows_q8_0_f32,
                                                          32u, nblk, chunk, &ka, bufs, 3u, barrier);
                             if (rc != 0) return GGML_STATUS_FAILED;
                             barrier = 0;

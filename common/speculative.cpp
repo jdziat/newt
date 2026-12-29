@@ -2807,12 +2807,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         batch.clear();
 
         // Block 0: build one batch holding every drafting sequence's first noise block (<= block_size tokens)
+        // Auto-gate DFlash2 above context crossover where batched verify KV scan overtakes decode
+        // (default 32768; override with LLAMA_DFLASH_MAX_CTX, 0=unlimited).
+        static const int64_t dflash_max_ctx = []() -> int64_t {
+            const char * v = std::getenv("LLAMA_DFLASH_MAX_CTX");
+            if (v && v[0] != '\0') {
+                return std::max<int64_t>(0, std::atoll(v));
+            }
+            return 32768;
+        }();
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
+                continue;
+            }
+            if (dflash_max_ctx > 0 && (int64_t) dp.pos0 > dflash_max_ctx) {
                 continue;
             }
 
