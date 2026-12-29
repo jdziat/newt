@@ -510,7 +510,11 @@ bool server_http_context::init_listener(const common_params & params) {
         // If this is OPTIONS request, skip validation because browsers don't include Authorization header
         if (req.method == "OPTIONS") {
             res.set_header("Access-Control-Allow-Credentials", params.cors_credentials ? "true" : "false");
-            res.set_header("Access-Control-Allow-Methods",     params.cors_methods);
+            std::string methods = params.cors_methods;
+            if (methods.find("PUT") == std::string::npos) {
+                methods += ", PUT";
+            }
+            res.set_header("Access-Control-Allow-Methods",     methods);
             res.set_header("Access-Control-Allow-Headers",     params.cors_headers);
             res.set_content("", "text/html"); // blank response, no data
             return httplib::Server::HandlerResponse::Handled; // skip further processing
@@ -1002,6 +1006,27 @@ void server_http_context::ws(const std::string & path, const server_http_context
     };
     for (const auto & srv : pimpl->servers) {
         srv->WebSocket(full_path, callback);
+    }
+}
+
+void server_http_context::put(const std::string & path, const server_http_context::handler_t & handler) const {
+    handlers.emplace(path, handler);
+    auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
+        server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
+            get_params(req),
+            get_headers(req),
+            req.path,
+            build_query_string(req),
+            req.body,
+            {},
+            req.is_connection_closed
+        });
+        server_http_res_ptr response = handler(*request);
+        process_handler_response(std::move(request), response, res);
+    };
+    const std::string full_path = path_prefix + path;
+    for (const auto & srv : pimpl->servers) {
+        srv->Put(full_path, callback);
     }
 }
 
