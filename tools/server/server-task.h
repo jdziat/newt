@@ -144,6 +144,15 @@ struct task_params {
     std::vector<uint32_t> cls_tombstoned_pools;
     std::vector<int32_t>  cls_prefix_tokens;
 
+    // OpenAI `prediction` (FastApply) speculative content tokens
+    bool                  has_prediction = false;
+    std::string           prediction_content;
+    llama_tokens          prediction_tokens;
+
+    // llguidance Jump-Forward auto-enabled on OpenAI response_format (json_schema) / tool_choice
+    bool                  llg_jump_forward = false;
+    std::string           llg_jump_forward_schema;
+
     json format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const;
     json to_json(bool only_metrics = false) const;
 };
@@ -476,6 +485,9 @@ struct server_task_result_cmpl_final : server_task_result {
     int32_t n_prompt_tokens;
     int32_t n_prompt_tokens_cache;
     int32_t n_tokens_cached;
+    bool    has_prediction             = false;
+    int32_t accepted_prediction_tokens = 0;
+    int32_t rejected_prediction_tokens = 0;
     bool has_new_line;
     std::string stopping_word;
     stop_type stop = STOP_TYPE_NONE;

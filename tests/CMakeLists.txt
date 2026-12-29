@@ -2647,3 +2647,23 @@ target_include_directories(test-pq4-2-quant PRIVATE
 target_link_libraries(test-pq4-2-quant PRIVATE ggml Threads::Threads)
 add_test(NAME test-pq4-2-quant COMMAND $<TARGET_FILE:test-pq4-2-quant>)
 set_property(TEST test-pq4-2-quant PROPERTY LABELS "main")
+
+# test-suffix-fastapply - Tiered Zero-VRAM CPU SuffixDecoding, FastApply lossless verification, SP-MoE Cascade
+add_executable(test-suffix-fastapply test-suffix-fastapply.cpp)
+target_compile_features(test-suffix-fastapply PRIVATE cxx_std_17)
+target_include_directories(test-suffix-fastapply PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/common)
+target_link_libraries(test-suffix-fastapply PRIVATE llama-common llama ggml Threads::Threads)
+add_test(NAME test-suffix-fastapply COMMAND $<TARGET_FILE:test-suffix-fastapply>)
+set_property(TEST test-suffix-fastapply PROPERTY LABELS "main")
+
+# test-llguidance-jump - llguidance Jump-Forward deterministic boilerplate extraction & speculative rollback(n)
+add_executable(test-llguidance-jump test-llguidance-jump.cpp)
+target_compile_features(test-llguidance-jump PRIVATE cxx_std_17)
+target_include_directories(test-llguidance-jump PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/common)
+target_link_libraries(test-llguidance-jump PRIVATE llama-common llama ggml Threads::Threads)
+add_test(NAME test-llguidance-jump COMMAND $<TARGET_FILE:test-llguidance-jump>)
+set_property(TEST test-llguidance-jump PROPERTY LABELS "main")

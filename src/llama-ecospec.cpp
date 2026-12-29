@@ -1,4 +1,5 @@
 #include "llama-ecospec.h"
+#include "llama-suffix-tree.h"
 
 #include <algorithm>
 #include <array>
@@ -701,6 +702,329 @@ int32_t llama_ecospec_select_tree(
     out->expected_mass_baseline        = baseline_mass;
 
     return n_sel;
+}
+
+// =============================================================================
+// SP-MoE + Cascade Dynamic Draft-Length Controller & Next-Layer Prefetch Hints
+// =============================================================================
+
+struct llama_spmoe_controller {
+    llama_spmoe_config cfg;
+    float                   accept_ema = 0.70f;
+    float                   reuse_ema  = 0.15f;
+    uint64_t                n_steps    = 0;
+};
+
+struct llama_spmoe_config llama_spmoe_config_default(void) {
+    struct llama_spmoe_config cfg;
+    cfg.enabled           = true;
+    cfg.n_expert          = 0;
+    cfg.n_expert_used     = 0;
+    cfg.k_min             = 1;
+    cfg.k_max             = 32;
+    cfg.expert_cap        = 0; // 0 = lossless disabled by default
+    cfg.moe_bw_fraction   = 0.78f;
+    cfg.attn_cost_per_tok = 0.015f;
+    cfg.draft_cost_ratio  = 0.05f;
+    cfg.reuse_ema_alpha   = 0.15f;
+    cfg.accept_ema_alpha  = 0.20f;
+    return cfg;
+}
+
+struct llama_spmoe_config llama_spmoe_config_from_env(void) {
+    struct llama_spmoe_config cfg = llama_spmoe_config_default();
+    cfg.enabled         = parse_env_bool("LLAMA_SPMOE_CASCADE", true);
+    cfg.expert_cap      = std::max<int32_t>(0, parse_env_int32("LLAMA_MOE_SPEC_EXPERT_CAP", 0));
+    cfg.k_max           = std::clamp<int32_t>(parse_env_int32("LLAMA_SPMOE_K_MAX", 32), 1, 128);
+    const float bw_frac = parse_env_float("LLAMA_SPMOE_BW_FRAC", 0.78f);
+    cfg.moe_bw_fraction = std::clamp(bw_frac, 0.0f, 0.98f);
+    return cfg;
+}
+
+bool llama_spmoe_parse_cli_expert_cap(
+        int                  argc,
+        const char * const * argv,
+        int32_t            * out_cap) {
+    if (argc <= 0 || argv == nullptr || out_cap == nullptr) {
+        return false;
+    }
+    static constexpr const char * kFlag   = "--moe-spec-expert-cap";
+    static constexpr const char * kFlagEq = "--moe-spec-expert-cap=";
+    const size_t eq_len = std::strlen(kFlagEq);
+
+    for (int i = 0; i < argc; ++i) {
+        if (argv[i] == nullptr) {
+            continue;
+        }
+        const char * val = nullptr;
+        if (std::strcmp(argv[i], kFlag) == 0 && i + 1 < argc && argv[i + 1] != nullptr) {
+            val = argv[i + 1];
+        } else if (std::strncmp(argv[i], kFlagEq, eq_len) == 0) {
+            val = argv[i] + eq_len;
+        }
+        if (val != nullptr && val[0] != '\0') {
+            char * end = nullptr;
+            const long parsed = std::strtol(val, &end, 10);
+            if (end != val && *end == '\0' && parsed >= 0 && parsed <= LLAMA_ECOSPEC_MAX_EXPERTS) {
+                *out_cap = static_cast<int32_t>(parsed);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct llama_spmoe_controller * llama_spmoe_controller_create(
+        const struct llama_spmoe_config * cfg) {
+    auto * ctrl = new llama_spmoe_controller();
+    ctrl->cfg = (cfg != nullptr) ? *cfg : llama_spmoe_config_from_env();
+    ctrl->cfg.k_min             = std::max<int32_t>(0, ctrl->cfg.k_min);
+    ctrl->cfg.k_max             = std::max<int32_t>(std::max<int32_t>(1, ctrl->cfg.k_min), ctrl->cfg.k_max);
+    ctrl->cfg.expert_cap        = std::max<int32_t>(0, ctrl->cfg.expert_cap);
+    ctrl->cfg.moe_bw_fraction   = std::clamp(ctrl->cfg.moe_bw_fraction, 0.0f, 0.98f);
+    ctrl->cfg.attn_cost_per_tok = std::max(0.0f, ctrl->cfg.attn_cost_per_tok);
+    ctrl->cfg.draft_cost_ratio  = std::max(0.0f, ctrl->cfg.draft_cost_ratio);
+    ctrl->cfg.reuse_ema_alpha   = std::clamp(ctrl->cfg.reuse_ema_alpha, 0.01f, 1.0f);
+    ctrl->cfg.accept_ema_alpha  = std::clamp(ctrl->cfg.accept_ema_alpha, 0.01f, 1.0f);
+    return ctrl;
+}
+
+void llama_spmoe_controller_destroy(struct llama_spmoe_controller * ctrl) {
+    delete ctrl;
+}
+
+void llama_spmoe_controller_reset(struct llama_spmoe_controller * ctrl) {
+    if (!ctrl) {
+        return;
+    }
+    ctrl->accept_ema = 0.70f;
+    ctrl->reuse_ema  = 0.15f;
+    ctrl->n_steps    = 0;
+}
+
+float llama_spmoe_expected_unique_experts(
+        int32_t n_expert,
+        int32_t n_expert_used,
+        int32_t batch_len,
+        float   reuse_factor) {
+    if (n_expert <= 1 || n_expert_used <= 0 || batch_len <= 0) {
+        return 0.0f;
+    }
+    const int32_t A = std::min<int32_t>(n_expert_used, n_expert);
+    if (batch_len == 1 || A >= n_expert) {
+        return static_cast<float>(A);
+    }
+    const double E        = static_cast<double>(n_expert);
+    const double p_miss   = std::clamp(1.0 - static_cast<double>(A) / E, 0.0, 1.0);
+    const double u_indep  = E * (1.0 - std::pow(p_miss, static_cast<double>(batch_len)));
+    const double reuse    = std::clamp(static_cast<double>(reuse_factor), 0.0, 0.95);
+    const double u_eff    = static_cast<double>(A) + (1.0 - reuse) * std::max(0.0, u_indep - static_cast<double>(A));
+    return static_cast<float>(std::clamp(u_eff, static_cast<double>(A), E));
+}
+
+struct llama_spmoe_decision llama_spmoe_select_k(
+        const struct llama_spmoe_controller * ctrl,
+        int32_t                                    k_upper,
+        float                                      draft_cost_ratio_override,
+        const float                              * per_pos_probs,
+        int32_t                                    n_probs) {
+    struct llama_spmoe_decision dec{};
+    if (!ctrl || k_upper <= 0) {
+        dec.optimal_k       = 0;
+        dec.bw_amplification = 1.0f;
+        dec.expected_accepted = 1.0f;
+        dec.throughput_gain   = 1.0f;
+        return dec;
+    }
+
+    const auto & cfg = ctrl->cfg;
+    const bool is_moe = (cfg.n_expert > 1 && cfg.n_expert_used > 0 && cfg.n_expert_used < cfg.n_expert);
+    const int32_t A   = is_moe ? std::min<int32_t>(cfg.n_expert_used, cfg.n_expert) : 0;
+    const int32_t eff_cap = (is_moe && cfg.expert_cap > 0)
+            ? std::clamp<int32_t>(cfg.expert_cap, A, cfg.n_expert)
+            : 0;
+    const int32_t hi  = std::min<int32_t>(k_upper, cfg.k_max);
+
+    if (!cfg.enabled) {
+        dec.optimal_k               = hi;
+        dec.expected_unique_experts = is_moe
+                ? llama_spmoe_expected_unique_experts(cfg.n_expert, A, hi + 1, ctrl->reuse_ema)
+                : 0.0f;
+        dec.bw_amplification        = (is_moe && A > 0) ? (dec.expected_unique_experts / static_cast<float>(A)) : 1.0f;
+        dec.expected_accepted       = 1.0f + static_cast<float>(hi) * ctrl->accept_ema;
+        dec.throughput_gain         = 1.0f;
+        dec.effective_expert_cap    = eff_cap;
+        return dec;
+    }
+
+    const double f_moe      = is_moe ? static_cast<double>(cfg.moe_bw_fraction) : 0.0;
+    const double attn_c     = static_cast<double>(cfg.attn_cost_per_tok);
+    const double draft_cost = (draft_cost_ratio_override >= 0.0f)
+            ? static_cast<double>(draft_cost_ratio_override)
+            : static_cast<double>(cfg.draft_cost_ratio);
+
+    const double base_rate  = 1.0; // K=0: 1 token / 1.0 unit step time
+    int32_t best_k          = 0;
+    double  best_rate       = base_rate;
+    double  best_u          = is_moe ? static_cast<double>(A) : 0.0;
+    double  best_bw_amp     = 1.0;
+    double  best_exp_acc    = 1.0;
+
+    double surv    = 1.0;
+    double exp_acc = 1.0;
+
+    for (int32_t k = 1; k <= hi; ++k) {
+        double p_k = static_cast<double>(ctrl->accept_ema);
+        if (per_pos_probs != nullptr && n_probs > 0) {
+            const int32_t idx = std::min<int32_t>(k - 1, n_probs - 1);
+            p_k = std::clamp(static_cast<double>(per_pos_probs[idx]), 0.0, 1.0);
+        }
+        surv    *= p_k;
+        exp_acc += surv;
+
+        const double u_raw = is_moe
+                ? static_cast<double>(llama_spmoe_expected_unique_experts(cfg.n_expert, A, k + 1, ctrl->reuse_ema))
+                : 0.0;
+
+        // Under optional approximate expert cap, halt further K expansion once union exceeds 1.5x budget
+        // to avoid excessive expert-drop quality degradation.
+        if (eff_cap > 0 && k > cfg.k_min && u_raw > 1.5 * static_cast<double>(eff_cap)) {
+            break;
+        }
+
+        const double u_cost = (eff_cap > 0) ? std::min(u_raw, static_cast<double>(eff_cap)) : u_raw;
+        const double bw_amp = (is_moe && A > 0) ? (u_cost / static_cast<double>(A)) : 1.0;
+        const double t_ver  = (1.0 - f_moe) + f_moe * bw_amp + attn_c * static_cast<double>(k);
+        const double t_step = draft_cost + t_ver;
+        const double rate   = exp_acc / std::max(1e-6, t_step);
+
+        if (k >= cfg.k_min && rate > best_rate * (1.0 + 1e-6)) {
+            best_rate    = rate;
+            best_k       = k;
+            best_u       = u_raw;
+            best_bw_amp  = bw_amp;
+            best_exp_acc = exp_acc;
+        }
+    }
+
+    dec.optimal_k               = best_k;
+    dec.expected_unique_experts = static_cast<float>(best_u);
+    dec.bw_amplification        = static_cast<float>(best_bw_amp);
+    dec.expected_accepted       = static_cast<float>(best_exp_acc);
+    dec.throughput_gain         = static_cast<float>(best_rate / base_rate);
+    dec.effective_expert_cap    = eff_cap;
+    return dec;
+}
+
+void llama_spmoe_observe_step(
+        struct llama_spmoe_controller * ctrl,
+        int32_t                              n_drafted,
+        int32_t                              n_accepted,
+        float                                observed_unique_experts_per_layer) {
+    if (!ctrl || n_drafted <= 0) {
+        return;
+    }
+    const int32_t acc = std::clamp<int32_t>(n_accepted, 0, n_drafted);
+    // Exact geometric MLE for per-token acceptance probability: acc / (acc + I[acc < drafted])
+    const float trials  = static_cast<float>(acc + (acc < n_drafted ? 1 : 0));
+    const float obs_acc = std::clamp(static_cast<float>(acc) / std::max(1.0f, trials), 0.05f, 0.99f);
+    const float a_acc   = (ctrl->n_steps == 0) ? 0.5f : ctrl->cfg.accept_ema_alpha;
+    ctrl->accept_ema    = (1.0f - a_acc) * ctrl->accept_ema + a_acc * obs_acc;
+
+    const auto & cfg = ctrl->cfg;
+    if (observed_unique_experts_per_layer > 0.0f &&
+        cfg.n_expert > 1 && cfg.n_expert_used > 0 && cfg.n_expert_used < cfg.n_expert) {
+        const float u_indep = llama_spmoe_expected_unique_experts(
+                cfg.n_expert, cfg.n_expert_used, n_drafted + 1, 0.0f);
+        const float denom = u_indep - static_cast<float>(cfg.n_expert_used);
+        if (denom > 1e-3f) {
+            const float obs_reuse = std::clamp(
+                    1.0f - (observed_unique_experts_per_layer - static_cast<float>(cfg.n_expert_used)) / denom,
+                    0.0f, 0.95f);
+            const float a_r = ctrl->cfg.reuse_ema_alpha;
+            ctrl->reuse_ema = (1.0f - a_r) * ctrl->reuse_ema + a_r * obs_reuse;
+        }
+    }
+
+    ++ctrl->n_steps;
+}
+
+struct llama_spmoe_config llama_spmoe_get_config(
+        const struct llama_spmoe_controller * ctrl) {
+    return ctrl ? ctrl->cfg : llama_spmoe_config_default();
+}
+
+float llama_spmoe_get_accept_ema(const struct llama_spmoe_controller * ctrl) {
+    return ctrl ? ctrl->accept_ema : 0.70f;
+}
+
+float llama_spmoe_get_reuse_ema(const struct llama_spmoe_controller * ctrl) {
+    return ctrl ? ctrl->reuse_ema : 0.15f;
+}
+
+bool llama_spmoe_compute_prefetch_hints(
+        const struct llama_spmoe_controller  * ctrl,
+        const struct llama_ecospec_predictor * pred,
+        int32_t                                     current_layer,
+        const int32_t                             * draft_tokens,
+        int32_t                                     n_draft,
+        struct llama_spmoe_prefetch_hints    * out_hints) {
+    if (!out_hints) {
+        return false;
+    }
+    std::memset(out_hints, 0, sizeof(*out_hints));
+    out_hints->next_layer_id = current_layer + 1;
+    llama_ecospec_bitset_clear(&out_hints->next_layer_mask);
+
+    if (!pred || !draft_tokens || n_draft <= 0) {
+        return false;
+    }
+    const int32_t next_layer = current_layer + 1;
+    if (next_layer < 0 || next_layer >= pred->n_layers) {
+        return false;
+    }
+
+    const int32_t n_exp = std::min<int32_t>(pred->n_expert, LLAMA_ECOSPEC_MAX_EXPERTS);
+    std::array<uint16_t, LLAMA_ECOSPEC_MAX_EXPERTS> freq{};
+
+    for (int32_t i = 0; i < n_draft; ++i) {
+        llama_ecospec_expert_set tok_mask;
+        llama_ecospec_predict_token(pred, next_layer, draft_tokens[i], &tok_mask);
+        llama_ecospec_bitset_union_inplace(&out_hints->next_layer_mask, &tok_mask);
+        for (int32_t e = 0; e < n_exp; ++e) {
+            if (llama_ecospec_bitset_test(&tok_mask, e)) {
+                ++freq[static_cast<size_t>(e)];
+            }
+        }
+    }
+
+    const int32_t unique_cnt = llama_ecospec_bitset_popcount(&out_hints->next_layer_mask);
+    out_hints->predicted_unique_experts = unique_cnt;
+
+    std::vector<int32_t> active_ids;
+    active_ids.reserve(static_cast<size_t>(unique_cnt));
+    for (int32_t e = 0; e < n_exp; ++e) {
+        if (freq[static_cast<size_t>(e)] > 0) {
+            active_ids.push_back(e);
+        }
+    }
+    std::sort(active_ids.begin(), active_ids.end(), [&freq](int32_t a, int32_t b) {
+        if (freq[static_cast<size_t>(a)] != freq[static_cast<size_t>(b)]) {
+            return freq[static_cast<size_t>(a)] > freq[static_cast<size_t>(b)];
+        }
+        return a < b;
+    });
+
+    int32_t cap = LLAMA_SPMOE_MAX_PREFETCH_IDS;
+    if (ctrl && ctrl->cfg.expert_cap > 0) {
+        cap = std::min<int32_t>(cap, ctrl->cfg.expert_cap);
+    }
+    const int32_t n_emit = std::min<int32_t>(cap, static_cast<int32_t>(active_ids.size()));
+    out_hints->n_prefetch_ids = n_emit;
+    for (int32_t i = 0; i < n_emit; ++i) {
+        out_hints->prefetch_expert_ids[i] = active_ids[static_cast<size_t>(i)];
+    }
+    return n_emit > 0;
 }
 
 } // extern "C"
