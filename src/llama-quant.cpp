@@ -3674,15 +3674,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         const bool has_manual_override = !params->only_copy && ggml_n_dims(tensor) >= 2 &&
                                          tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT;
-        metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
+        metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor) || has_manual_override;
 
-        if (metadata[i].allows_quantization || has_manual_override) {
+        if (metadata[i].allows_quantization) {
             metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]);
         } else {
             metadata[i].target_type = tensor->type;
         }
 
-        if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
+        if (metadata[i].allows_quantization && !has_manual_override && unused_kv_tensors.count(metadata[i].name)) {
             metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
             LLAMA_LOG_INFO("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",
                 __func__, metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
