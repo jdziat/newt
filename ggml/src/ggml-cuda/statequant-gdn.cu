@@ -572,7 +572,8 @@ bool ggml_cuda_op_gated_delta_net_statequant(
     if (T != 1 || B != 1 || (S_v != 64 && S_v != 128) || g->ne[0] != 1 || K_snap > 1) {
         return false;
     }
-    if (q->ne[1] != H || k->ne[1] != H ||
+    if (q->ne[1] != H || k->ne[1] != H || q->ne[0] != S_v || k->ne[0] != S_v ||
+        ggml_nelements(st) != H * S_v * S_v ||
         !ggml_is_contiguous(q) || !ggml_is_contiguous(k) || !ggml_is_contiguous(v) ||
         !ggml_is_contiguous(g) || !ggml_is_contiguous(beta) || !ggml_is_contiguous(st)) {
         return false;

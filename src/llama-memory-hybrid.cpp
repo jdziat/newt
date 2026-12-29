@@ -28,7 +28,7 @@ static inline bool sq_read_pod(const uint8_t * data, size_t len, size_t & off, T
     return true;
 }
 
-static void infer_gdn_state_shape(
+static bool infer_gdn_state_shape(
         const llama_hparams & hparams,
         size_t                n_floats,
         uint32_t &            out_H,
@@ -41,7 +41,7 @@ static void infer_gdn_state_shape(
             out_K = d;
             out_V = d;
             out_H = static_cast<uint32_t>(n_floats / kv);
-            return;
+            return static_cast<size_t>(out_H) * out_K * out_V == n_floats;
         }
     }
     for (uint32_t d : { 128u, 64u, 32u, 16u }) {
@@ -50,12 +50,18 @@ static void infer_gdn_state_shape(
             out_K = d;
             out_V = d;
             out_H = static_cast<uint32_t>(n_floats / kv);
-            return;
+            return static_cast<size_t>(out_H) * out_K * out_V == n_floats;
         }
     }
-    out_V = (n_floats >= 64u && (n_floats % 64u) == 0) ? 64u : 16u;
-    out_K = static_cast<uint32_t>(std::max<size_t>(1u, n_floats / out_V));
-    out_H = 1u;
+    for (uint32_t v : { 64u, 16u }) {
+        if (n_floats >= v && (n_floats % v) == 0) {
+            out_V = v;
+            out_K = static_cast<uint32_t>(n_floats / v);
+            out_H = 1u;
+            return static_cast<size_t>(out_H) * out_K * out_V == n_floats;
+        }
+    }
+    return false;
 }
 
 // Captures metadata bytes and tensor chunks from mem_recr->state_write(),
@@ -94,11 +100,10 @@ public:
             }
 
             uint32_t H = 1, K = 1, V = 1;
-            infer_gdn_state_shape(hparams_, n_floats, H, K, V);
-
             llama_statequant_state sq_st;
             std::vector<uint8_t> sq_blob;
-            if (llama_statequant_encode(host_f32.data(), H, K, V, nullptr, cfg_, sq_st) &&
+            if (infer_gdn_state_shape(hparams_, n_floats, H, K, V) &&
+                llama_statequant_encode(host_f32.data(), H, K, V, nullptr, cfg_, sq_st) &&
                 llama_statequant_serialize(sq_st, sq_blob) &&
                 sq_blob.size() < size) {
                 chunk.compressed = 1;

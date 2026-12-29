@@ -71,6 +71,9 @@ kernel void kernel_statequant_damp_int8_gdn_step_impl(
     }
 
     const uint S_v = (uint)NSG * 32u;
+    if (args.K != S_v) {
+        return;
+    }
     device const float * q_h = q + (ulong)h * S_v;
     device const float * k_h = k + (ulong)h * S_v;
 
@@ -218,6 +221,9 @@ kernel void kernel_statequant_leap_int4_gdn_step_impl(
     }
 
     const uint S_v = (uint)NSG * 32u;
+    if (args.K != S_v) {
+        return;
+    }
     device const float * q_h = q + (ulong)h * S_v;
     device const float * k_h = k + (ulong)h * S_v;
 

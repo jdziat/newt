@@ -298,6 +298,7 @@ int main() {
                 push_u64(b, UINT64_MAX - 16u); // ssm_sz wraparound
                 push_u64(b, 32u);              // anc_sz
                 push_u64(b, 0u);               // tai_sz
+                push_u32(b, 0u);               // n_boxes
                 push_u32(b, llama_statequant_crc32(b.data(), b.size()));
                 write_crafted_hot_state(9992u, b.size(), b);
                 HKV_CHECK(!store.load_hot_state(9992u, bad_out, bad_err));

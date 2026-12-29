@@ -133,7 +133,9 @@ static inline void emit_damp_int8_kernel(std::string & out, bool is_gfx9) {
         "  %s s[12:15], s[0:1], 0x20   ; beta_va[12:13], s_q8_va[14:15]\n"
         "  %s s[16:19], s[0:1], 0x30   ; s_scale_va[16:17], dst_va[18:19]\n"
         "  %s s[20:23], s[0:1], 0x40   ; H(20), K(21), V(22), scale(23)\n"
-        "  s_waitcnt lgkmcnt(0)\n\n",
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_cmp_eq_u32 s21, 128\n"
+        "  s_cbranch_scc0 .Lsq_damp_exit\n\n",
         is_gfx9 ? ".wave64" : ".wave32",
         is_gfx9 ? 64 : 32,
         s_ld4, s_ld4, s_ld4, s_ld4, s_ld4);
@@ -259,45 +261,34 @@ static inline void emit_damp_int8_kernel(std::string & out, bool is_gfx9) {
 
     // Compute new_scale = amax / 127.0f (1/127 = 0x3c010204), convert to FP16, recompute exact F32 scale & inv_scale
     // Lane 0 writes dst[h, col] = y_col * scale and s_scale[h, col] = new_scale_f16
-    std::snprintf(buf, sizeof(buf),
-        "\n  ; new_scale_f16 = f16(amax / 127.0f)\n"
-        "  v_mul_f32_e32     v24, 0x3c010204, v23\n"
-        "  v_cvt_f16_f32_e32 v25, v24\n"
-        "  v_cvt_f32_f16_e32 v24, v25\n"
-        "  ; safe inv_scale = (new_scale > 0) ? rcp(new_scale) : 0\n"
-        "  v_rcp_f32_e32     v26, v24\n"
-        "  s_nop 0\n"
-        "  v_cmp_lt_f32_e32  %s, 0, v24\n"
-        "  v_cndmask_b32_e32 v26, 0, v26, %s\n\n"
-        "  ; Lane 0 stores dst[h, col] and s_scale[h, col]\n"
-        "  v_cmp_eq_u32_e32  %s, 0, v0\n"
-        "  %s\n"
-        "  %s s[%d:%d], %s\n"
-        "  %s\n"
-        "  v_mul_f32_e32 v22, s23, v22\n"
-        "  v_mov_b32_e32 v31, s25\n"
-        "  %s v31, v22, s[18:19]\n"
-        "  v_mov_b32_e32 v32, s26\n"
-        "  %s v32, v25, s[16:17]\n"
-        "  %s\n"
-        "  %s\n\n",
-        is_gfx9 ? "vcc" : "vcc_lo",
-        is_gfx9 ? "vcc" : "vcc_lo",
-        is_gfx9 ? "vcc" : "vcc_lo",
-        is_gfx9 ? "s_nop 1" : "",
-        is_gfx9 ? "s_and_saveexec_b64" : "s_and_saveexec_b32",
-        is_gfx9 ? 42 : 42, is_gfx9 ? 43 : 42,
-        is_gfx9 ? "vcc" : "vcc_lo",
-        is_gfx9 ? "s_nop 1" : "",
-        g_st32,
-        g_st16,
-        is_gfx9 ? "s_mov_b64 exec, s[42:43]" : "s_mov_b32 exec_lo, s42",
-        is_gfx9 ? "s_nop 1" : "");
-    // Note: on GFX11 s_and_saveexec_b32 takes a single sgpr s42, not s[42:42]; fix formatting cleanly below!
     if (is_gfx9) {
+        std::snprintf(buf, sizeof(buf),
+            "\n  ; new_scale_f16 = f16(amax / 127.0f)\n"
+            "  v_mul_f32_e32     v24, 0x3c010204, v23\n"
+            "  v_cvt_f16_f32_e32 v25, v24\n"
+            "  v_cvt_f32_f16_e32 v24, v25\n"
+            "  ; safe inv_scale = (new_scale > 0) ? rcp(new_scale) : 0\n"
+            "  v_rcp_f32_e32     v26, v24\n"
+            "  s_nop 0\n"
+            "  v_cmp_lt_f32_e32  vcc, 0, v24\n"
+            "  v_cndmask_b32_e32 v26, 0, v26, vcc\n\n"
+            "  ; Lane 0 stores dst[h, col] and s_scale[h, col]\n"
+            "  v_cmp_eq_u32_e32  vcc, 0, v0\n"
+            "  s_nop 1\n"
+            "  s_and_saveexec_b64 s[42:43], vcc\n"
+            "  s_nop 1\n"
+            "  v_mul_f32_e32 v22, s23, v22\n"
+            "  v_mov_b32_e32 v31, s25\n"
+            "  %s v31, v22, s[18:19]\n"
+            "  v_mov_b32_e32 v32, s26\n"
+            "  %s v32, v25, s[16:17]\n"
+            "  s_mov_b64 exec, s[42:43]\n"
+            "  s_nop 1\n\n",
+            g_st32,
+            g_st16);
         out += buf;
     } else {
-        std::snprintf(buf, sizeof(buf),
+        out +=
             "\n  ; new_scale_f16 = f16(amax / 127.0f)\n"
             "  v_mul_f32_e32     v24, 0x3c010204, v23\n"
             "  v_cvt_f16_f32_e32 v25, v24\n"
@@ -312,8 +303,7 @@ static inline void emit_damp_int8_kernel(std::string & out, bool is_gfx9) {
             "  global_store_b32 v31, v22, s[18:19]\n"
             "  v_mov_b32_e32 v32, s26\n"
             "  global_store_b16 v32, v25, s[16:17]\n"
-            "  s_mov_b32 exec_lo, s42\n\n");
-        out += buf;
+            "  s_mov_b32 exec_lo, s42\n\n";
     }
 
     // Requantize & store 4 INT8 elements back to s_q8
@@ -336,8 +326,8 @@ static inline void emit_damp_int8_kernel(std::string & out, bool is_gfx9) {
     }
 
     out += is_gfx9
-        ? "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n\n"
-        : "  s_waitcnt_vscnt null, 0\n  s_endpgm\n.end_kernel\n\n";
+        ? "  s_waitcnt vmcnt(0)\n.Lsq_damp_exit:\n  s_endpgm\n.end_kernel\n\n"
+        : "  s_waitcnt_vscnt null, 0\n.Lsq_damp_exit:\n  s_endpgm\n.end_kernel\n\n";
 }
 
 static inline void emit_leap_int4_kernel(std::string & out, bool is_gfx9) {
@@ -370,7 +360,9 @@ static inline void emit_leap_int4_kernel(std::string & out, bool is_gfx9) {
         "  %s s[16:19], s[0:1], 0x30   ; s_scale_va[16:17], dst_va[18:19]\n"
         "  %s s[20:23], s[0:1], 0x40   ; H(20), K(21), V(22), scale(23)\n"
         "  %s s[24:25], s[0:1], 0x50   ; s_f32_out_va[24:25]\n"
-        "  s_waitcnt lgkmcnt(0)\n\n",
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_cmp_eq_u32 s21, 128\n"
+        "  s_cbranch_scc0 .Lsq_leap_exit\n\n",
         is_gfx9 ? ".wave64" : ".wave32",
         is_gfx9 ? 64 : 32,
         s_ld4, s_ld4, s_ld4, s_ld4, s_ld4, s_ld2);
@@ -620,8 +612,8 @@ static inline void emit_leap_int4_kernel(std::string & out, bool is_gfx9) {
     }
 
     out += is_gfx9
-        ? "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n\n"
-        : "  s_waitcnt_vscnt null, 0\n  s_endpgm\n.end_kernel\n\n";
+        ? "  s_waitcnt vmcnt(0)\n.Lsq_leap_exit:\n  s_endpgm\n.end_kernel\n\n"
+        : "  s_waitcnt_vscnt null, 0\n.Lsq_leap_exit:\n  s_endpgm\n.end_kernel\n\n";
 }
 
 static inline void emit_pack_f32_to_damp_int8_kernel(std::string & out, bool is_gfx9) {
@@ -646,7 +638,9 @@ static inline void emit_pack_f32_to_damp_int8_kernel(std::string & out, bool is_
         "  %s s[4:7],  s[0:1], 0x00   ; f32_va[4:5], q_va[6:7]\n"
         "  %s s[8:11], s[0:1], 0x10   ; scale_va[8:9], H(10), K(11)\n"
         "  %s s[12:13], s[0:1], 0x20  ; V(12), pad(13)\n"
-        "  s_waitcnt lgkmcnt(0)\n\n",
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_cmp_eq_u32 s11, 128\n"
+        "  s_cbranch_scc0 .Lsq_pack_damp_exit\n\n",
         is_gfx9 ? ".wave64" : ".wave32",
         is_gfx9 ? 64 : 32,
         s_ld4, s_ld4, s_ld2);
@@ -736,8 +730,8 @@ static inline void emit_pack_f32_to_damp_int8_kernel(std::string & out, bool is_
     }
     (void) g_st16;
     out += is_gfx9
-        ? "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n\n"
-        : "  s_waitcnt_vscnt null, 0\n  s_endpgm\n.end_kernel\n\n";
+        ? "  s_waitcnt vmcnt(0)\n.Lsq_pack_damp_exit:\n  s_endpgm\n.end_kernel\n\n"
+        : "  s_waitcnt_vscnt null, 0\n.Lsq_pack_damp_exit:\n  s_endpgm\n.end_kernel\n\n";
 }
 
 static inline void emit_unpack_damp_int8_to_f32_kernel(std::string & out, bool is_gfx9) {
@@ -762,7 +756,9 @@ static inline void emit_unpack_damp_int8_to_f32_kernel(std::string & out, bool i
         "  %s s[4:7],  s[0:1], 0x00   ; f32_va[4:5], q_va[6:7]\n"
         "  %s s[8:11], s[0:1], 0x10   ; scale_va[8:9], H(10), K(11)\n"
         "  %s s[12:13], s[0:1], 0x20  ; V(12), pad(13)\n"
-        "  s_waitcnt lgkmcnt(0)\n\n",
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_cmp_eq_u32 s11, 128\n"
+        "  s_cbranch_scc0 .Lsq_unpack_damp_exit\n\n",
         is_gfx9 ? ".wave64" : ".wave32",
         is_gfx9 ? 64 : 32,
         s_ld4, s_ld4, s_ld2);
@@ -807,8 +803,8 @@ static inline void emit_unpack_damp_int8_to_f32_kernel(std::string & out, bool i
     }
 
     out += is_gfx9
-        ? "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n\n"
-        : "  s_waitcnt_vscnt null, 0\n  s_endpgm\n.end_kernel\n\n";
+        ? "  s_waitcnt vmcnt(0)\n.Lsq_unpack_damp_exit:\n  s_endpgm\n.end_kernel\n\n"
+        : "  s_waitcnt_vscnt null, 0\n.Lsq_unpack_damp_exit:\n  s_endpgm\n.end_kernel\n\n";
 }
 
 static inline void emit_pack_f32_to_leap_int4_kernel(std::string & out, bool is_gfx9) {
@@ -835,7 +831,9 @@ static inline void emit_pack_f32_to_leap_int4_kernel(std::string & out, bool is_
         "  %s s[4:7],  s[0:1], 0x00   ; f32_va[4:5], q_va[6:7]\n"
         "  %s s[8:11], s[0:1], 0x10   ; scale_va[8:9], H(10), K(11)\n"
         "  %s s[12:13], s[0:1], 0x20  ; V(12), pad(13)\n"
-        "  s_waitcnt lgkmcnt(0)\n\n",
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_cmp_eq_u32 s11, 128\n"
+        "  s_cbranch_scc0 .Lsq_pack_leap_exit\n\n",
         is_gfx9 ? ".wave64" : ".wave32",
         is_gfx9 ? 64 : 32,
         s_ld4, s_ld4, s_ld2);
@@ -948,8 +946,8 @@ static inline void emit_pack_f32_to_leap_int4_kernel(std::string & out, bool is_
     }
 
     out += is_gfx9
-        ? "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n\n"
-        : "  s_waitcnt_vscnt null, 0\n  s_endpgm\n.end_kernel\n\n";
+        ? "  s_waitcnt vmcnt(0)\n.Lsq_pack_leap_exit:\n  s_endpgm\n.end_kernel\n\n"
+        : "  s_waitcnt_vscnt null, 0\n.Lsq_pack_leap_exit:\n  s_endpgm\n.end_kernel\n\n";
 }
 
 } // namespace detail_sq

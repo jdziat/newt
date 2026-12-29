@@ -18,6 +18,7 @@ typedef struct ggml_metal_kiln_apple * ggml_metal_kiln_apple_t;
 // Create/destroy KILN Apple Metal 4 context adopting ggml-metal's MTLDevice & MTLCommandQueue.
 ggml_metal_kiln_apple_t ggml_metal_kiln_apple_init(void * mtl_device, void * mtl_queue);
 void                    ggml_metal_kiln_apple_free(ggml_metal_kiln_apple_t ctx);
+void                    ggml_metal_statequant_release_device(void * mtl_device);
 
 // Query whether embedded Metal 4 KILN kernels are active on this device.
 bool ggml_metal_kiln_apple_is_available(ggml_metal_device_t dev);

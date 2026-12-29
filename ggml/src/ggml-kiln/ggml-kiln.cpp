@@ -10794,7 +10794,9 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                     !has_replay && !gdn_l2_qk && !gdn_bg && g->ne[0] == 1 &&
                     q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 &&
                     v->type == GGML_TYPE_F32 && st->type == GGML_TYPE_F32 &&
+                    q->ne[0] == static_cast<int64_t>(S_v) && k->ne[0] == static_cast<int64_t>(S_v) &&
                     q->ne[1] == v->ne[1] && k->ne[1] == v->ne[1] &&
+                    ggml_nelements(st) == static_cast<int64_t>(H) * S_v * S_v &&
                     ggml_is_contiguous(q) && ggml_is_contiguous(k) &&
                     ggml_is_contiguous(v) && ggml_is_contiguous(g) &&
                     ggml_is_contiguous(beta) && ggml_is_contiguous(st);

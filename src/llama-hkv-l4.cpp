@@ -933,6 +933,11 @@ bool llama_hkv_l4_store::save_hot_state_v1_compat(
     std::vector<uint8_t> blob;
     blob.reserve(64 * 1024 + state.deltanet_ssm.size() + state.anchor_kv.size() + state.tail_kv.size());
 
+    if (llama_statequant_is_blob(state.deltanet_ssm.data(), state.deltanet_ssm.size())) {
+        err = "save_hot_state_v1_compat: refusing to write StateQuant blob into v1 raw-FP32 format";
+        return false;
+    }
+
     const uint32_t magic = use_slhs_magic ? kHotStateMagicSlhs : kHotStateMagicV1Legacy;
     append_pod(blob, magic);
     append_pod(blob, kHotStateVersionV1);

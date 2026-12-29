@@ -539,6 +539,23 @@ static void ggml_metal_statequant_release_pipelines(void) {
     pthread_mutex_unlock(&g_sq_metal_mu);
 }
 
+void ggml_metal_statequant_release_device(void * mtl_device) {
+    pthread_mutex_lock(&g_sq_metal_mu);
+    if (!mtl_device || g_sq_metal_dev == (id<MTLDevice>)mtl_device) {
+        ggml_metal_statequant_release_pipelines_locked();
+    }
+    pthread_mutex_unlock(&g_sq_metal_mu);
+}
+
+static bool sq_mtl_buf_ok(struct ggml_metal_buffer_id bid, size_t nbytes) {
+    if (!bid.metal) {
+        return false;
+    }
+    id<MTLBuffer> buf = (id<MTLBuffer>)bid.metal;
+    const NSUInteger len = [buf length];
+    return bid.offs <= (size_t)len && nbytes <= (size_t)len - bid.offs;
+}
+
 static id<MTLLibrary> ggml_metal_statequant_load_library(id<MTLDevice> device) {
     NSError * err = nil;
 
@@ -561,6 +578,11 @@ static id<MTLLibrary> ggml_metal_statequant_load_library(id<MTLDevice> device) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:metallib_path]) {
             NSURL * url = [NSURL fileURLWithPath:metallib_path];
             lib = [device newLibraryWithURL:url error:&err];
+            if (!lib && err) {
+                fprintf(stderr, "ggml_metal_statequant: failed to load %s: %s\n",
+                        [metallib_path UTF8String], [[err localizedDescription] UTF8String]);
+                err = nil;
+            }
             if (lib) {
                 id<MTLFunction> probe = [lib newFunctionWithName:@"kernel_statequant_damp_int8_gdn_step_4"];
                 if (probe) {
@@ -589,6 +611,10 @@ static id<MTLLibrary> ggml_metal_statequant_load_library(id<MTLDevice> device) {
             [src release];
             if (lib) {
                 return lib;
+            }
+            if (err) {
+                fprintf(stderr, "ggml_metal_statequant: failed to compile embedded statequant.metal: %s\n",
+                        [[err localizedDescription] UTF8String]);
             }
         }
     }
@@ -642,6 +668,9 @@ static bool ggml_metal_statequant_ensure_pipelines_locked(id<MTLDevice> device) 
             g_sq_pso_leap_4 = p_l4;
             ok = true;
         } else {
+            fprintf(stderr, "ggml_metal_statequant: failed to create one or more statequant compute pipelines%s%s\n",
+                    err ? ": " : "",
+                    err ? [[err localizedDescription] UTF8String] : "");
             if (p_d2) [p_d2 release];
             if (p_d4) [p_d4 release];
             if (p_l2) [p_l2 release];
@@ -674,6 +703,29 @@ bool ggml_metal_statequant_damp_int8_step(
         float                       scale) {
     (void)kernel_dir_opt;
     if (!mtl_device || !mtl_encoder || (K != 64u && K != 128u) || H == 0u || V == 0u) {
+        return false;
+    }
+
+    const size_t hk_bytes  = (size_t)H * K * sizeof(float);
+    const size_t hv_f32    = (size_t)H * V * sizeof(float);
+    const size_t hv_f16    = (size_t)H * V * sizeof(uint16_t);
+    const size_t h_f32     = (size_t)H * sizeof(float);
+    const size_t hkv_i8    = (size_t)H * V * K;
+    const size_t hkv_f16   = (size_t)H * V * K * sizeof(uint16_t);
+    const bool has_mask    = bid_head_mask.metal != NULL;
+    const bool has_out     = bid_outlier_idx.metal != NULL && bid_outlier_fp16.metal != NULL && outlier_k > 0u;
+    if (!sq_mtl_buf_ok(bid_q, hk_bytes) ||
+        !sq_mtl_buf_ok(bid_k, hk_bytes) ||
+        !sq_mtl_buf_ok(bid_v, hv_f32) ||
+        !sq_mtl_buf_ok(bid_g, h_f32) ||
+        !sq_mtl_buf_ok(bid_beta, h_f32) ||
+        !sq_mtl_buf_ok(bid_s_q8, hkv_i8) ||
+        !sq_mtl_buf_ok(bid_s_scale, hv_f16) ||
+        !sq_mtl_buf_ok(bid_dst, hv_f32) ||
+        (has_mask && (!sq_mtl_buf_ok(bid_head_mask, (size_t)H) ||
+                      (bid_s_fp16.metal != NULL && !sq_mtl_buf_ok(bid_s_fp16, hkv_f16)))) ||
+        (has_out && (!sq_mtl_buf_ok(bid_outlier_idx, (size_t)H * outlier_k * sizeof(uint16_t)) ||
+                     !sq_mtl_buf_ok(bid_outlier_fp16, (size_t)H * outlier_k * V * sizeof(uint16_t))))) {
         return false;
     }
 
@@ -741,6 +793,26 @@ bool ggml_metal_statequant_leap_int4_step(
         float                       scale) {
     (void)kernel_dir_opt;
     if (!mtl_device || !mtl_encoder || (K != 64u && K != 128u) || H == 0u || V == 0u) {
+        return false;
+    }
+
+    const size_t hk_bytes   = (size_t)H * K * sizeof(float);
+    const size_t hv_f32     = (size_t)H * V * sizeof(float);
+    const size_t h_f32      = (size_t)H * sizeof(float);
+    const size_t hkv_q4     = (size_t)H * V * (K / 2u);
+    const size_t hkv_gsc    = (size_t)H * V * (K / 32u) * sizeof(uint16_t);
+    const size_t hkv_f32    = (size_t)H * V * K * sizeof(float);
+    const size_t comp_bytes = (size_t)H * n_comp * 8u;
+    if (!sq_mtl_buf_ok(bid_q, hk_bytes) ||
+        !sq_mtl_buf_ok(bid_k, hk_bytes) ||
+        !sq_mtl_buf_ok(bid_v, hv_f32) ||
+        !sq_mtl_buf_ok(bid_g, h_f32) ||
+        !sq_mtl_buf_ok(bid_beta, h_f32) ||
+        !sq_mtl_buf_ok(bid_s_q4, hkv_q4) ||
+        !sq_mtl_buf_ok(bid_s_gscale, hkv_gsc) ||
+        !sq_mtl_buf_ok(bid_dst, hv_f32) ||
+        (bid_comp_slots.metal != NULL && n_comp > 0u && !sq_mtl_buf_ok(bid_comp_slots, comp_bytes)) ||
+        (bid_window_f32.metal != NULL && !sq_mtl_buf_ok(bid_window_f32, hkv_f32))) {
         return false;
     }
 

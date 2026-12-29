@@ -64,7 +64,7 @@ struct llama_statequant_head_damp {
     // When head is DAMP INT8:
     //   - outlier_rows holds sorted/selected top-k key row indices kept in exact FP16
     //   - outlier_fp16 holds outlier_rows.size() * V FP16 entries
-    //   - row_is_outlier[r] = index in outlier_rows (or -1 if INT8)
+    //   - row_slot_map[r] >= 0: INT8 row idx; < 0: -(outlier_idx + 1)
     //   - int8_data holds (K - k) * V int8_t entries
     //   - row_scales holds (K - k) FP16 scales
     std::vector<uint16_t> outlier_rows;

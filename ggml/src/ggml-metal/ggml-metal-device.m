@@ -1480,6 +1480,7 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
         }
 
         if (dev->mtl_device) {
+            ggml_metal_statequant_release_device((void *)dev->mtl_device);
             [dev->mtl_device release];
             dev->mtl_device = nil;
         }
