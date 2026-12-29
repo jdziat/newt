@@ -2675,3 +2675,16 @@ target_include_directories(test-llguidance-jump PRIVATE
 target_link_libraries(test-llguidance-jump PRIVATE llama-common llama ggml Threads::Threads)
 add_test(NAME test-llguidance-jump COMMAND $<TARGET_FILE:test-llguidance-jump>)
 set_property(TEST test-llguidance-jump PROPERTY LABELS "main")
+
+# test-npu-kiln-coop - Bare-metal kiln_npu XDNA2 backend, DMA-BUF bridge, LPDDR5X arbiter & cooperative workloads
+add_executable(test-npu-kiln-coop test-npu-kiln-coop.cpp)
+target_compile_features(test-npu-kiln-coop PRIVATE cxx_std_17)
+target_include_directories(test-npu-kiln-coop PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+if (TARGET kiln::npu AND TARGET kiln::ir)
+    target_compile_definitions(test-npu-kiln-coop PRIVATE TEST_HAVE_KILN_NPU=1)
+endif()
+target_link_libraries(test-npu-kiln-coop PRIVATE llama ggml Threads::Threads)
+add_test(NAME test-npu-kiln-coop COMMAND $<TARGET_FILE:test-npu-kiln-coop>)
+set_property(TEST test-npu-kiln-coop PROPERTY LABELS "main;backend")
