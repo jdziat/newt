@@ -8028,7 +8028,70 @@ struct common_speculative {
     };
     std::vector<llama_spmoe_decision>       spmoe_last_dec;
     std::vector<llama_spmoe_prefetch_hints> spmoe_last_hints;
+
+    // Saguaro Async Speculative Speculative Decoding (LLAMA_SAGUARO=1)
+    bool saguaro_enabled = false;
+    std::unique_ptr<llama_saguaro_engine, void (*)(llama_saguaro_engine *)> saguaro{
+        nullptr, &llama_saguaro_destroy
+    };
+    std::vector<bool>     saguaro_last_used;
+    std::vector<int32_t>  saguaro_last_verified_len;
+    std::mutex            saguaro_cb_mu;
+
+    // JetSpec++ Causal Parallel Tree Drafter + inter-block foresight state
+    llama_jetspec_model * jetspec_model = nullptr;
+    bool                       jetspec_owns  = false;
+    llama_context            * ctx_tgt_ref   = nullptr;
+    std::vector<std::vector<float>> jetspec_foresight;
+    std::vector<bool>               jetspec_has_foresight;
+    std::vector<bool>               jetspec_last_used;
+
+    ~common_speculative() {
+        // Destroy Saguaro worker thread first so callbacks never touch destroyed suffix trees.
+        saguaro.reset();
+        if (jetspec_owns && jetspec_model) {
+            llama_jetspec_destroy(jetspec_model);
+            jetspec_model = nullptr;
+        }
+    }
 };
+
+// Thread-safe CPU suffix-backed async draft callback used by Saguaro pre-speculation worker.
+static int32_t common_speculative_saguaro_async_draft_cb(
+        const llama_token * prefix,
+        int32_t                  n_prefix,
+        int32_t                  max_depth,
+        llama_token       * out_tokens,
+        float                  * out_probs,
+        const void             * cancel_token,
+        void                   * user_data) {
+    auto * spec = static_cast<common_speculative *>(user_data);
+    if (!spec || !prefix || n_prefix <= 0 || max_depth <= 0 || !out_tokens) {
+        return 0;
+    }
+    if (llama_saguaro_is_cancelled(cancel_token)) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
+    if (spec->tier0_trees.empty() || !spec->tier0_trees[0]) {
+        return 0;
+    }
+    llama_suffix_match sm{};
+    const int32_t k_cap = std::min<int32_t>(max_depth, LLAMA_SUFFIX_MAX_DRAFT_TOKENS);
+    if (!llama_suffix_tree_lookup(
+            spec->tier0_trees[0].get(), prefix, static_cast<size_t>(n_prefix), k_cap, &sm) ||
+        sm.n_draft <= 0) {
+        return 0;
+    }
+    const int32_t n_emit = std::min<int32_t>(sm.n_draft, max_depth);
+    for (int32_t i = 0; i < n_emit; ++i) {
+        out_tokens[i] = sm.draft_tokens[i];
+        if (out_probs) {
+            out_probs[i] = sm.token_probs[i];
+        }
+    }
+    return n_emit;
+}
 
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,
@@ -8877,7 +8940,47 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .spmoe_pred       = */ { nullptr, &llama_ecospec_predictor_destroy },
         /* .spmoe_last_dec   = */ std::vector<llama_spmoe_decision>(n_seq),
         /* .spmoe_last_hints = */ std::vector<llama_spmoe_prefetch_hints>(n_seq),
+        /* .saguaro_enabled         = */ false,
+        /* .saguaro                 = */ { nullptr, &llama_saguaro_destroy },
+        /* .saguaro_last_used       = */ std::vector<bool>(n_seq, false),
+        /* .saguaro_last_verified_len = */ std::vector<int32_t>(n_seq, 0),
+        /* .saguaro_cb_mu           = */ {},
+        /* .jetspec_model           = */ nullptr,
+        /* .jetspec_owns            = */ false,
+        /* .ctx_tgt_ref             = */ params.draft.ctx_tgt,
+        /* .jetspec_foresight       = */ std::vector<std::vector<float>>(n_seq),
+        /* .jetspec_has_foresight   = */ std::vector<bool>(n_seq, false),
+        /* .jetspec_last_used       = */ std::vector<bool>(n_seq, false),
     });
+
+    if (const char * env_sag = std::getenv("LLAMA_SAGUARO")) {
+        if (env_sag[0] == '1' || std::strcmp(env_sag, "true") == 0 || std::strcmp(env_sag, "on") == 0) {
+            llama_saguaro_config scfg = llama_saguaro_config_default();
+            scfg.max_draft_depth = std::clamp<int32_t>(common_speculative_n_max(&params), 1, 32);
+            result->saguaro.reset(llama_saguaro_create(
+                    &scfg, &common_speculative_saguaro_async_draft_cb, result.get()));
+            result->saguaro_enabled = (result->saguaro != nullptr);
+            if (result->saguaro_enabled) {
+                llama_saguaro_stats st{};
+                llama_saguaro_get_stats(result->saguaro.get(), &st);
+                SPC_INF("Saguaro async SSD enabled (mode=%s, fanout=%d, max_cache=%u)\n",
+                        llama_saguaro_overlap_mode_name(st.resolved_mode),
+                        scfg.fanout_branches,
+                        scfg.max_cache_entries);
+            }
+        }
+    }
+
+    if (const char * env_js = std::getenv("LLAMA_JETSPEC_MODEL_PATH")) {
+        if (env_js[0] != '\0') {
+            if (llama_jetspec_model * jm = llama_jetspec_load_gguf(env_js)) {
+                common_speculative_attach_jetspec(result.get(), jm, /*take_ownership=*/ true);
+                SPC_INF("JetSpec++ causal parallel tree drafter loaded from '%s'\n", env_js);
+            } else {
+                SPC_WRN("Failed to load JetSpec++ GGUF from '%s'\n", env_js);
+            }
+        }
+    }
 
     if (const char * env_t0 = std::getenv("LLAMA_SUFFIX_TIER0")) {
         if (env_t0[0] == '0' || std::strcmp(env_t0, "false") == 0 || std::strcmp(env_t0, "off") == 0) {
@@ -9014,6 +9117,7 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 
     if (seq_id >= 0 && (size_t) seq_id < spec->tier0_trees.size() && spec->tier0_trees[(size_t) seq_id]) {
+        std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
         llama_suffix_tree_sync_source(
                 spec->tier0_trees[(size_t) seq_id].get(),
                 LLAMA_SUFFIX_SRC_PROMPT,
@@ -9022,6 +9126,16 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         spec->tier0_last_used[(size_t) seq_id] = false;
         spec->tier0_last_pred[(size_t) seq_id] = false;
         spec->last_draft_len[(size_t) seq_id]  = 0;
+    }
+
+    if (seq_id >= 0 && (size_t) seq_id < spec->saguaro_last_used.size()) {
+        spec->saguaro_last_used[(size_t) seq_id]         = false;
+        spec->saguaro_last_verified_len[(size_t) seq_id] = 0;
+        spec->jetspec_has_foresight[(size_t) seq_id]     = false;
+        spec->jetspec_last_used[(size_t) seq_id]         = false;
+    }
+    if (spec->saguaro_enabled && spec->saguaro) {
+        llama_saguaro_cancel_prefetch(spec->saguaro.get());
     }
 
     for (auto & impl : spec->impls) {
@@ -9122,6 +9236,55 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // Saguaro Async SSD cache lookup: O(1) lossless hit on pre-speculated verification outcome!
+    auto build_saguaro_full_prefix = [](const llama_tokens & prompt, llama_token id_last) {
+        llama_tokens full;
+        full.reserve(prompt.size() + 1u);
+        full.assign(prompt.begin(), prompt.end());
+        if (full.empty() || full.back() != id_last) {
+            full.push_back(id_last);
+        }
+        return full;
+    };
+
+    if (spec->saguaro_enabled && spec->saguaro && spec->synth_probs.empty()) {
+        int n_remaining = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            spec->saguaro_last_used[(size_t) seq_id] = false;
+            if (dp.prompt != nullptr && dp.result != nullptr) {
+                llama_tokens sag_toks;
+                common_speculative_verify_tree sag_tree;
+                const int32_t vlen = spec->saguaro_last_verified_len[(size_t) seq_id];
+                const llama_tokens full_cur = build_saguaro_full_prefix(*dp.prompt, dp.id_last);
+                if (common_speculative_saguaro_lookup(
+                        spec, seq_id, full_cur, vlen, dp.id_last, sag_toks,
+                        dp.result_tree ? &sag_tree : nullptr) && !sag_toks.empty()) {
+                    if (dp.n_max > 0 && (int32_t) sag_toks.size() > dp.n_max) {
+                        sag_toks.resize((size_t) dp.n_max);
+                    }
+                    *dp.result = sag_toks;
+                    if (dp.result_tree && !sag_tree.empty()) {
+                        *dp.result_tree = std::move(sag_tree);
+                    }
+                    dp.drafting = false;
+                    spec->impl_last[(size_t) seq_id]         = nullptr;
+                    spec->saguaro_last_used[(size_t) seq_id] = true;
+                    spec->last_draft_len[(size_t) seq_id]    = (int32_t) dp.result->size();
+                    common_speculative_saguaro_prefetch_async(spec, seq_id, full_cur, *dp.result, nullptr);
+                    continue;
+                }
+            }
+            n_remaining++;
+        }
+        if (n_remaining == 0) {
+            return;
+        }
+    }
+
     // Tier-0 Zero-VRAM CPU SuffixDecoding ahead of neural drafters (DSpark / DFlash2 / draft model).
     // Fires on exact/greedy paths (or whenever FastApply prediction is active) with zero GPU draft compute.
     if (spec->tier0_enabled && spec->synth_probs.empty()) {
@@ -9141,6 +9304,7 @@ void common_speculative_draft(common_speculative * spec) {
             const bool has_pred = llama_suffix_tree_has_prediction(stree);
 
             if (stree != nullptr && (dp.result_q == nullptr || has_pred) && dp.prompt != nullptr) {
+                std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
                 llama_suffix_tree_sync_source(stree, LLAMA_SUFFIX_SRC_PROMPT, dp.prompt->data(), dp.prompt->size());
 
                 const size_t tail_n = std::min<size_t>(dp.prompt->size(), 64u);
@@ -9192,6 +9356,10 @@ void common_speculative_draft(common_speculative * spec) {
                                     dp.result->data(),
                                     (int32_t) dp.result->size(),
                                     &spec->spmoe_last_hints[(size_t) seq_id]);
+                        }
+                        if (spec->saguaro_enabled && spec->saguaro && dp.prompt != nullptr && !dp.result->empty()) {
+                            const llama_tokens full_cur = build_saguaro_full_prefix(*dp.prompt, dp.id_last);
+                            common_speculative_saguaro_prefetch_async(spec, seq_id, full_cur, *dp.result, nullptr);
                         }
                         continue;
                     }
@@ -9306,6 +9474,11 @@ void common_speculative_draft(common_speculative * spec) {
 
                         impl->n_gen_drafts++;
                         impl->n_gen_tokens += result.size();
+
+                        if (spec->saguaro_enabled && spec->saguaro && dp.prompt != nullptr) {
+                            const llama_tokens full_cur = build_saguaro_full_prefix(*dp.prompt, dp.id_last);
+                            common_speculative_saguaro_prefetch_async(spec, seq_id, full_cur, result, dp.result_q);
+                        }
                     }
                 }
             }
@@ -9317,6 +9490,74 @@ void common_speculative_draft(common_speculative * spec) {
 
         if (n_drafting == 0) {
             break;
+        }
+    }
+
+    // JetSpec++ Causal Parallel Tree Drafter fallback/live dispatch when attached.
+    // Strictly validates target vocab size and exact hidden-state dimension before reading!
+    if (spec->jetspec_model != nullptr && spec->ctx_tgt_ref != nullptr) {
+        llama_jetspec_config jcfg{};
+        const llama_model * model_tgt = llama_get_model(spec->ctx_tgt_ref);
+        const llama_vocab * vocab_tgt = model_tgt ? llama_model_get_vocab(model_tgt) : nullptr;
+        const int32_t n_vocab_tgt     = vocab_tgt ? llama_vocab_n_tokens(vocab_tgt) : 0;
+        const int32_t n_embd_tgt      = model_tgt ? llama_model_n_embd(model_tgt) : 0;
+
+        if (llama_jetspec_get_config(spec->jetspec_model, &jcfg) && n_vocab_tgt > 0 && n_embd_tgt > 0) {
+            const int32_t n_raw_concat = jcfg.n_fusion_layers * jcfg.d_tgt;
+            const bool vocab_ok        = (n_vocab_tgt == jcfg.n_vocab);
+            const bool dim_is_prefused = (n_embd_tgt == jcfg.d_draft);
+            const bool dim_is_raw      = (n_embd_tgt == n_raw_concat);
+
+            if (!vocab_ok || (!dim_is_prefused && !dim_is_raw)) {
+                static std::atomic<bool> s_jetspec_mismatch_warned{false};
+                if (!s_jetspec_mismatch_warned.exchange(true, std::memory_order_relaxed)) {
+                    SPC_WRN("skipping JetSpec++ live dispatch due to shape mismatch "
+                            "(tgt vocab=%d embd=%d vs jetspec vocab=%d d_draft=%d raw_concat=%d)\n",
+                            n_vocab_tgt, n_embd_tgt, jcfg.n_vocab, jcfg.d_draft, n_raw_concat);
+                }
+            } else {
+                const float * embd_nextn = llama_get_embeddings_nextn(spec->ctx_tgt_ref);
+                const float * embd_any   = embd_nextn ? embd_nextn : llama_get_embeddings(spec->ctx_tgt_ref);
+                const bool use_prefused  = dim_is_prefused && !dim_is_raw;
+                if (embd_any != nullptr) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                        auto & dp = dparams[seq_id];
+                        if (!dp.drafting || !dp.result) {
+                            continue;
+                        }
+                        common_speculative_verify_tree jtree;
+                        const int32_t cap = (dp.n_max > 0) ? (dp.n_max + 1) : jcfg.max_tree_nodes;
+                        if (common_speculative_jetspec_draft_tree(
+                                spec, seq_id, dp.id_last, embd_any, use_prefused, cap, jtree)) {
+                            // Extract greedy spine into dp.result and full causal tree into dp.result_tree.
+                            int32_t cur = 0;
+                            while (true) {
+                                int32_t child = -1;
+                                for (size_t u = (size_t) cur + 1; u < jtree.tokens.size(); ++u) {
+                                    if (jtree.parents[u] == cur) {
+                                        child = (int32_t) u;
+                                        break;
+                                    }
+                                }
+                                if (child < 0) break;
+                                dp.result->push_back(jtree.tokens[(size_t) child]);
+                                cur = child;
+                            }
+                            if (dp.result_tree) {
+                                *dp.result_tree = std::move(jtree);
+                            }
+                            dp.drafting = false;
+                            spec->impl_last[(size_t) seq_id]         = nullptr;
+                            spec->jetspec_last_used[(size_t) seq_id] = true;
+                            spec->last_draft_len[(size_t) seq_id]    = (int32_t) dp.result->size();
+                            if (spec->saguaro_enabled && spec->saguaro && dp.prompt != nullptr && !dp.result->empty()) {
+                                const llama_tokens full_cur = build_saguaro_full_prefix(*dp.prompt, dp.id_last);
+                                common_speculative_saguaro_prefetch_async(spec, seq_id, full_cur, *dp.result, nullptr);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -9336,6 +9577,14 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 
     const int32_t n_drafted = spec->last_draft_len[(size_t) seq_id];
+    if (spec->saguaro_enabled && spec->saguaro) {
+        if ((size_t) seq_id < spec->saguaro_last_verified_len.size()) {
+            spec->saguaro_last_verified_len[(size_t) seq_id] = (int32_t) n_accepted;
+        }
+        if (n_drafted > 0) {
+            llama_saguaro_observe_accept(spec->saguaro.get(), n_drafted, (int32_t) n_accepted);
+        }
+    }
     if (spec->spmoe_ctrl && n_drafted > 0) {
         const float obs_u = ((size_t) seq_id < spec->spmoe_last_hints.size() &&
                              spec->spmoe_last_hints[(size_t) seq_id].predicted_unique_experts > 0)
@@ -9344,6 +9593,22 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         llama_spmoe_observe_step(spec->spmoe_ctrl.get(), n_drafted, (int32_t) n_accepted, obs_u);
     }
     spec->last_draft_len[(size_t) seq_id] = 0;
+
+    if ((size_t) seq_id < spec->saguaro_last_used.size() && spec->saguaro_last_used[(size_t) seq_id]) {
+        spec->saguaro_last_used[(size_t) seq_id] = false;
+        for (auto & impl_other : spec->impls) {
+            impl_other->accept(seq_id, n_accepted, true);
+        }
+        return;
+    }
+
+    if ((size_t) seq_id < spec->jetspec_last_used.size() && spec->jetspec_last_used[(size_t) seq_id]) {
+        spec->jetspec_last_used[(size_t) seq_id] = false;
+        for (auto & impl_other : spec->impls) {
+            impl_other->accept(seq_id, n_accepted, true);
+        }
+        return;
+    }
 
     if (spec->tier0_last_used[(size_t) seq_id]) {
         if ((size_t) seq_id < spec->tier0_trees.size() && spec->tier0_trees[(size_t) seq_id]) {
@@ -9463,6 +9728,17 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 impl->n_acc_tokens,
                 str_stats.c_str(),
                 str_perf.c_str());
+    }
+
+    if (spec->saguaro_enabled && spec->saguaro) {
+        llama_saguaro_stats st{};
+        llama_saguaro_get_stats(spec->saguaro.get(), &st);
+        SPC_INF("statistics %16s: mode=%s lookups=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64 " fallbacks=%" PRIu64 " prefetch_done=%" PRIu64 " cancelled=%" PRIu64 " cache=%u/%u\n",
+                "saguaro-ssd",
+                llama_saguaro_overlap_mode_name(st.resolved_mode),
+                st.lookups, st.cache_hits, st.cache_misses, st.host_fallbacks,
+                st.prefetch_completed, st.prefetch_cancelled,
+                st.active_cache_entries, st.max_cache_entries);
     }
 }
 
@@ -10172,4 +10448,271 @@ bool common_speculative_spmoe_prefetch_hints(
             draft_tokens.data(),
             (int32_t) draft_tokens.size(),
             out_hints);
+}
+
+// ============================================================================
+// Saguaro Async Speculative Speculative Decoding (arXiv:2603.03251) Wiring
+// ============================================================================
+
+bool common_speculative_saguaro_is_enabled(const common_speculative * spec) {
+    return spec != nullptr && spec->saguaro_enabled && spec->saguaro != nullptr;
+}
+
+bool common_speculative_saguaro_lookup(
+        common_speculative             * spec,
+        llama_seq_id                     seq_id,
+        const llama_tokens             & prefix,
+        int32_t                          verified_len,
+        llama_token                      accepted_last_token,
+        llama_tokens                   & out_tokens,
+        common_speculative_verify_tree * out_tree) {
+    (void) seq_id;
+    out_tokens.clear();
+    if (out_tree) {
+        out_tree->clear();
+    }
+    if (!spec || !spec->saguaro_enabled || !spec->saguaro) {
+        return false;
+    }
+
+    // Build full post-outcome prefix (prefix || accepted_last_token unless already terminated by it)
+    // and query by hash(full_prefix) first with clean fallback to pre-verification (hash(prefix), vlen, tok).
+    llama_tokens full_prefix;
+    full_prefix.reserve(prefix.size() + 1u);
+    full_prefix.assign(prefix.begin(), prefix.end());
+    if (full_prefix.empty() || full_prefix.back() != accepted_last_token) {
+        full_prefix.push_back(accepted_last_token);
+    }
+    const uint64_t pre_hash = prefix.empty() ? 0u : llama_saguaro_hash_prefix(prefix.data(), prefix.size());
+
+    llama_saguaro_tree st{};
+    if (!llama_saguaro_lookup_prefix(
+            spec->saguaro.get(),
+            full_prefix.data(),
+            full_prefix.size(),
+            pre_hash,
+            verified_len,
+            accepted_last_token,
+            &st) ||
+        st.n_nodes < 2) {
+        return false;
+    }
+
+    // Extract spine tokens [1..n_nodes-1] following primary child chain from root 0.
+    int32_t cur = 0;
+    while (true) {
+        int32_t next = -1;
+        for (int32_t u = cur + 1; u < st.n_nodes; ++u) {
+            if (st.parents[u] == cur) {
+                next = u;
+                break;
+            }
+        }
+        if (next < 0) {
+            break;
+        }
+        out_tokens.push_back(st.tokens[next]);
+        cur = next;
+    }
+
+    if (out_tree) {
+        out_tree->tokens.assign(st.tokens, st.tokens + st.n_nodes);
+        out_tree->parents.assign(st.parents, st.parents + st.n_nodes);
+        out_tree->depths.assign(st.depths, st.depths + st.n_nodes);
+    }
+
+    return !out_tokens.empty();
+}
+
+bool common_speculative_saguaro_prefetch_async(
+        common_speculative                               * spec,
+        llama_seq_id                                       seq_id,
+        const llama_tokens                               & prefix,
+        const llama_tokens                               & current_draft,
+        const std::vector<std::vector<llama_token_data>> * draft_q) {
+    (void) seq_id;
+    if (!spec || !spec->saguaro_enabled || !spec->saguaro || prefix.empty()) {
+        return false;
+    }
+
+    std::vector<llama_saguaro_candidate_alt> alts;
+    if (draft_q && !draft_q->empty()) {
+        const size_t n_pos = std::min(draft_q->size(), current_draft.size());
+        for (size_t pos = 0; pos < n_pos; ++pos) {
+            const auto & cands = (*draft_q)[pos];
+            const size_t top_c = std::min<size_t>(cands.size(), 2u);
+            for (size_t c = 0; c < top_c; ++c) {
+                llama_saguaro_candidate_alt alt{};
+                alt.verified_len = (int32_t) pos;
+                alt.token        = cands[c].id;
+                alt.prob         = (cands[c].p > 0.0f) ? cands[c].p : 0.25f;
+                alts.push_back(alt);
+            }
+        }
+    } else if (!current_draft.empty() && seq_id >= 0 && (size_t) seq_id < spec->tier0_trees.size() &&
+               spec->tier0_trees[(size_t) seq_id]) {
+        // Predict likely bonus token after full draft acceptance (vlen = n_draft) using Tier-0 suffix tree
+        // so turn T+1 (prompt_T || draft || bonus) hits Saguaro in O(1).
+        llama_tokens full_acc;
+        full_acc.reserve(prefix.size() + current_draft.size());
+        full_acc.assign(prefix.begin(), prefix.end());
+        full_acc.insert(full_acc.end(), current_draft.begin(), current_draft.end());
+        llama_suffix_match bm{};
+        bool has_bonus = false;
+        {
+            std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
+            has_bonus = llama_suffix_tree_lookup(
+                    spec->tier0_trees[(size_t) seq_id].get(),
+                    full_acc.data(), full_acc.size(), 1, &bm) && bm.n_draft > 0;
+        }
+        if (has_bonus) {
+            llama_saguaro_candidate_alt alt{};
+            alt.verified_len = (int32_t) current_draft.size();
+            alt.token        = bm.draft_tokens[0];
+            alt.prob         = 0.90f;
+            alts.push_back(alt);
+        }
+    }
+
+    return llama_saguaro_prefetch_async(
+            spec->saguaro.get(),
+            prefix.data(),
+            (int32_t) prefix.size(),
+            current_draft.empty() ? nullptr : current_draft.data(),
+            (int32_t) current_draft.size(),
+            alts.empty() ? nullptr : alts.data(),
+            (int32_t) alts.size());
+}
+
+bool common_speculative_saguaro_stats(
+        const common_speculative * spec,
+        llama_saguaro_stats * out_stats) {
+    if (!spec || !spec->saguaro || !out_stats) {
+        return false;
+    }
+    llama_saguaro_get_stats(spec->saguaro.get(), out_stats);
+    return true;
+}
+
+// ============================================================================
+// JetSpec++ Causal Parallel Tree Drafter (arXiv:2606.18394, 2610.19792) Wiring
+// ============================================================================
+
+bool common_speculative_attach_jetspec(
+        common_speculative       * spec,
+        llama_jetspec_model * model,
+        bool                       take_ownership) {
+    if (!spec) {
+        return false;
+    }
+    if (spec->jetspec_owns && spec->jetspec_model && spec->jetspec_model != model) {
+        llama_jetspec_destroy(spec->jetspec_model);
+    }
+    spec->jetspec_model = model;
+    spec->jetspec_owns  = (model != nullptr) && take_ownership;
+    for (auto & f : spec->jetspec_foresight) {
+        f.clear();
+    }
+    std::fill(spec->jetspec_has_foresight.begin(), spec->jetspec_has_foresight.end(), false);
+    return true;
+}
+
+bool common_speculative_has_jetspec(const common_speculative * spec) {
+    return spec != nullptr && spec->jetspec_model != nullptr;
+}
+
+bool common_speculative_jetspec_draft_tree(
+        common_speculative             * spec,
+        llama_seq_id                     seq_id,
+        llama_token                      id_last,
+        const float                    * hidden_in,
+        bool                             is_prefused,
+        int32_t                          max_nodes,
+        common_speculative_verify_tree & out_tree,
+        std::vector<float>             * out_cum_probs,
+        float                          * out_unref_entropy,
+        float                          * out_ref_entropy) {
+    out_tree.clear();
+    if (out_cum_probs) {
+        out_cum_probs->clear();
+    }
+    if (!spec || !spec->jetspec_model || !hidden_in || seq_id < 0 ||
+        (size_t) seq_id >= spec->jetspec_foresight.size()) {
+        return false;
+    }
+
+    llama_jetspec_config jcfg{};
+    if (!llama_jetspec_get_config(spec->jetspec_model, &jcfg)) {
+        return false;
+    }
+
+    const float * prev_fore = (spec->jetspec_has_foresight[(size_t) seq_id] &&
+                               (int32_t) spec->jetspec_foresight[(size_t) seq_id].size() == jcfg.d_draft)
+        ? spec->jetspec_foresight[(size_t) seq_id].data()
+        : nullptr;
+
+    std::vector<float> next_fore((size_t) jcfg.d_draft, 0.0f);
+    llama_jetspec_tree jtree{};
+    if (!llama_jetspec_draft_tree(
+            spec->jetspec_model, id_last, hidden_in, is_prefused,
+            prev_fore, max_nodes, &jtree, next_fore.data())) {
+        return false;
+    }
+
+    spec->jetspec_foresight[(size_t) seq_id]     = std::move(next_fore);
+    spec->jetspec_has_foresight[(size_t) seq_id] = jcfg.enable_foresight;
+
+    out_tree.tokens.assign(jtree.tokens, jtree.tokens + jtree.n_nodes);
+    out_tree.parents.assign(jtree.parents, jtree.parents + jtree.n_nodes);
+    out_tree.depths.assign(jtree.depths, jtree.depths + jtree.n_nodes);
+    if (out_cum_probs) {
+        out_cum_probs->assign(jtree.cum_probs, jtree.cum_probs + jtree.n_nodes);
+    }
+    if (out_unref_entropy) {
+        *out_unref_entropy = jtree.unrefined_entropy;
+    }
+    if (out_ref_entropy) {
+        *out_ref_entropy = jtree.refined_entropy;
+    }
+    return true;
+}
+
+bool common_speculative_jetspec_verify_tree_lossless(
+        const common_speculative_verify_tree & tree,
+        const float                          * target_logits_per_node,
+        int32_t                                n_vocab,
+        llama_tokens                         & out_accepted_tokens,
+        std::vector<int32_t>                 * out_accepted_nodes) {
+    out_accepted_tokens.clear();
+    if (out_accepted_nodes) {
+        out_accepted_nodes->clear();
+    }
+    if (tree.tokens.empty() || !target_logits_per_node || n_vocab <= 0 ||
+        tree.tokens.size() != tree.parents.size() ||
+        tree.tokens.size() > LLAMA_JETSPEC_MAX_TREE_NODES) {
+        return false;
+    }
+
+    llama_jetspec_tree jtree{};
+    jtree.n_nodes = (int32_t) tree.tokens.size();
+    for (int32_t i = 0; i < jtree.n_nodes; ++i) {
+        jtree.tokens[i]  = tree.tokens[(size_t) i];
+        jtree.parents[i] = tree.parents[(size_t) i];
+        jtree.depths[i]  = ((size_t) i < tree.depths.size()) ? tree.depths[(size_t) i] : 0;
+    }
+
+    llama_token acc_toks[LLAMA_JETSPEC_MAX_TREE_NODES];
+    int32_t          acc_nodes[LLAMA_JETSPEC_MAX_TREE_NODES];
+    const int32_t n_emit = llama_jetspec_verify_tree_lossless(
+            &jtree, target_logits_per_node, n_vocab, acc_toks, acc_nodes,
+            LLAMA_JETSPEC_MAX_TREE_NODES);
+    if (n_emit <= 0) {
+        return false;
+    }
+
+    out_accepted_tokens.assign(acc_toks, acc_toks + n_emit);
+    if (out_accepted_nodes) {
+        out_accepted_nodes->assign(acc_nodes, acc_nodes + n_emit);
+    }
+    return true;
 }

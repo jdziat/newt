@@ -1030,7 +1030,12 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
     ggml_metal_fusion_info_set_enabled((struct ggml_metal_fusion_info *) finfo, enabled);
 }
 
+extern "C" int ggml_metal_dspark_megakernel_walk_host(const void * raw_params);
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_metal_dspark_megakernel_walk_host") == 0) {
+        return (void *)ggml_metal_dspark_megakernel_walk_host;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }

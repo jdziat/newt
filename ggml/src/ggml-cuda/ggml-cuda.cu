@@ -79,8 +79,10 @@
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/sageattn3-fp4.cuh"
 #include "ggml-cuda/quartet-fp4.cuh"
+#include "ggml-cuda/dspark-megakernel.cuh"
 
 extern "C" int ggml_cuda_sageattn3_fp4_sparse_host(const ggml_sageattn3_fp4_params * host_params);
+extern "C" int ggml_cuda_dspark_megakernel_walk(const ggml_dspark_megakernel_params * host_params);
 
 // Fused StateQuant Gated DeltaNet CUDA launchers (statequant-gdn.cu, sm_80+ / sm_120 / sm_121)
 void ggml_cuda_statequant_damp_int8_gdn_step(
@@ -10877,6 +10879,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_quartet2_mseden_quantize_host") == 0) {
         return (void *)ggml_cuda_quartet2_mseden_quantize_host;
+    }
+    if (strcmp(name, "ggml_cuda_dspark_megakernel_walk") == 0) {
+        return (void *)ggml_cuda_dspark_megakernel_walk;
     }
     return nullptr;
 }
