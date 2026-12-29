@@ -21,6 +21,7 @@
 #include "llama-cls-v2.h"
 #include "fast-cache.h"
 #include "llama-judi-verify.h"
+#include "llama-suffix-tree.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
@@ -422,6 +423,19 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
+    // Zero-VRAM CPU SuffixDecoding + OpenAI prediction (FastApply) + llguidance Jump-Forward state
+    std::unique_ptr<llama_suffix_tree, void (*)(llama_suffix_tree *)> suffix_tree{
+        nullptr, &llama_suffix_tree_destroy
+    };
+    llama_suffix_match suffix_last_match{};
+    bool               suffix_draft_active        = false;
+    bool               spec_draft_from_prediction = false;
+    bool               ctx_tgt_can_seq_rm         = false;
+    int32_t            pred_accepted_tokens       = 0;
+    int32_t            pred_rejected_tokens       = 0;
+    llama_tokens       ff_batch_tokens;
+    uint64_t           ff_tokens_injected         = 0;
+
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
@@ -673,6 +687,17 @@ struct server_slot {
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
+        suffix_draft_active        = false;
+        spec_draft_from_prediction = false;
+        pred_accepted_tokens       = 0;
+        pred_rejected_tokens       = 0;
+        ff_batch_tokens.clear();
+        ff_tokens_injected         = 0;
+        if (suffix_tree) {
+            llama_suffix_tree_clear_source(suffix_tree.get(), LLAMA_SUFFIX_SRC_PREDICTION);
+            llama_suffix_tree_clear_source(suffix_tree.get(), LLAMA_SUFFIX_SRC_PROMPT);
+            llama_suffix_tree_clear_source(suffix_tree.get(), LLAMA_SUFFIX_SRC_REPO_CLS);
+        }
         if (spec_fly) {
             spec_fly->reset_runtime();
         }
@@ -862,8 +887,12 @@ struct server_slot {
         return state != SLOT_STATE_IDLE;
     }
 
+    bool can_prediction_speculate() const {
+        return ctx_tgt_can_seq_rm && task && task->params.has_prediction && !task->params.prediction_tokens.empty();
+    }
+
     bool can_speculate() const {
-        return !!spec;
+        return !!spec || can_prediction_speculate();
     }
 
     bool can_spec_escalate() const {
@@ -909,6 +938,14 @@ struct server_slot {
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
         bool add_ok = true;
+        // Batch-inject any deterministic llguidance Jump-Forward prefix tokens in this same forward pass
+        if (!ff_batch_tokens.empty()) {
+            for (llama_token ff_tok : ff_batch_tokens) {
+                add_ok &= batch.add(id, ff_tok, prompt.tokens.pos_next(), false, false);
+                prompt.tokens.push_back(ff_tok);
+            }
+            ff_batch_tokens.clear();
+        }
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
         if (!spec_tree.empty()) {
@@ -1530,6 +1567,11 @@ private:
     bool share_prompt_exact = false;
 
     common_speculative_ptr spec;
+
+    // SP-MoE + Cascade runtime controller (used for MoE FastApply prediction & runtime config)
+    std::unique_ptr<llama_spmoe_controller, void (*)(llama_spmoe_controller *)> spmoe_ctrl{
+        nullptr, &llama_spmoe_controller_destroy
+    };
 
     bool add_bos_token = true;
 
@@ -2163,15 +2205,41 @@ private:
             }
         }
 
+        {
+            llama_spmoe_config spcfg = llama_spmoe_config_from_env();
+            spcfg.k_max = 64;
+            const int32_t n_exp = llama_model_n_expert(model_tgt);
+            if (n_exp > 1) {
+                spcfg.n_expert = n_exp;
+                int32_t n_exp_used = std::clamp<int32_t>(params_base.speculative.ecospec.top_k, 1, n_exp);
+                char arch_buf[64] = {};
+                if (llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) > 0) {
+                    char key_buf[128] = {};
+                    char val_buf[64]  = {};
+                    std::snprintf(key_buf, sizeof(key_buf), "%s.expert_used_count", arch_buf);
+                    if (llama_model_meta_val_str(model_tgt, key_buf, val_buf, sizeof(val_buf)) > 0) {
+                        const int v = std::atoi(val_buf);
+                        if (v >= 1 && v <= n_exp) {
+                            n_exp_used = v;
+                        }
+                    }
+                }
+                spcfg.n_expert_used = n_exp_used;
+            }
+            spmoe_ctrl.reset(llama_spmoe_controller_create(&spcfg));
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
-            slot.id      = i;
-            slot.ctx_tgt = ctx_tgt;
-            slot.ctx_dft = ctx_dft;
+            slot.id                 = i;
+            slot.ctx_tgt            = ctx_tgt;
+            slot.ctx_dft            = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
-            slot.spec    = spec.get();
-            slot.n_ctx   = n_ctx_slot();
+            slot.spec               = spec.get();
+            slot.ctx_tgt_can_seq_rm = (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO);
+            slot.suffix_tree.reset(llama_suffix_tree_create(nullptr));
+            slot.n_ctx              = n_ctx_slot();
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -3256,6 +3324,40 @@ private:
             use_backend_sampling &= !llama_judi_is_active(&judi_cfg_task);
             use_backend_sampling &= !(params_base.speculative.judge_eps > 0.0f && sampling.temp <= 0.0f);
             use_backend_sampling &= !(params_base.inkling_exit_entropy > 0.0f && slots.size() == 1);
+            use_backend_sampling &= !task.params.has_prediction;
+            use_backend_sampling &= !task.params.llg_jump_forward;
+
+            if (slot.smpl && task.params.llg_jump_forward && common_llg_jump_forward_enabled()) {
+                common_sampler_set_jump_forward(slot.smpl.get(), true, task.params.llg_jump_forward_schema);
+            }
+
+            // Seed slot-local Zero-VRAM CPU SuffixTree + Tier-0 speculative suffix tree with
+            // Hybrid-CLS-v2 repo spans and OpenAI `prediction` (FastApply) content tokens.
+            if (slot.suffix_tree) {
+                llama_suffix_tree_clear_source(slot.suffix_tree.get(), LLAMA_SUFFIX_SRC_PREDICTION);
+                llama_suffix_tree_clear_source(slot.suffix_tree.get(), LLAMA_SUFFIX_SRC_REPO_CLS);
+                if (!task.params.cls_context_id.empty()) {
+                    auto & cls_mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+                    llama_suffix_tree_ingest_cls_context(slot.suffix_tree.get(), cls_mgr, task.params.cls_context_id);
+                }
+                if (task.params.has_prediction && !task.params.prediction_tokens.empty()) {
+                    llama_suffix_tree_append(
+                            slot.suffix_tree.get(),
+                            LLAMA_SUFFIX_SRC_PREDICTION,
+                            task.params.prediction_tokens.data(),
+                            task.params.prediction_tokens.size());
+                }
+            }
+            if (spec) {
+                common_speculative_clear_prediction(spec.get(), slot.id);
+                if (!task.params.cls_prefix_tokens.empty()) {
+                    llama_tokens cls_toks(task.params.cls_prefix_tokens.begin(), task.params.cls_prefix_tokens.end());
+                    common_speculative_seed_cls_spans(spec.get(), slot.id, cls_toks);
+                }
+                if (task.params.has_prediction && !task.params.prediction_tokens.empty()) {
+                    common_speculative_seed_prediction(spec.get(), slot.id, task.params.prediction_tokens);
+                }
+            }
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
@@ -3638,12 +3740,15 @@ private:
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
-        res->truncated             = slot.truncated;
-        res->n_decoded             = slot.stats.n_gen;
-        res->n_prompt_tokens       = slot.task->n_tokens();
-        res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
-        res->n_tokens_cached       = slot.prompt.n_tokens();
-        res->has_new_line          = slot.has_new_line;
+        res->truncated                  = slot.truncated;
+        res->n_decoded                  = slot.stats.n_gen;
+        res->n_prompt_tokens            = slot.task->n_tokens();
+        res->n_prompt_tokens_cache      = slot.stats.n_prompt_cached;
+        res->n_tokens_cached            = slot.prompt.n_tokens();
+        res->has_prediction             = slot.task->params.has_prediction;
+        res->accepted_prediction_tokens = slot.pred_accepted_tokens;
+        res->rejected_prediction_tokens = slot.pred_rejected_tokens;
+        res->has_new_line               = slot.has_new_line;
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
@@ -5825,7 +5930,7 @@ private:
                 slot.preempt_tokens.clear();
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
 
-                if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
+                if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && spec) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
 
@@ -6070,7 +6175,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = slot.ff_batch_tokens.empty() ? slot.get_n_draft_max() : 0;
                 if (dsv4_spec_off) {
                     slot.zaya_sf_pending_draft.clear();
                 }
@@ -6312,6 +6417,72 @@ private:
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
+            });
+            for (server_slot * sp : drafting) {
+                sp->spec_draft_from_prediction = common_speculative_last_was_prediction(spec.get(), sp->id);
+            }
+        }
+
+        // FastApply prediction-only CPU SuffixDecoding when no external `spec` context is loaded
+        if (!spec) {
+            iterate(generating, [&](server_slot & slot) {
+                slot.suffix_draft_active        = false;
+                slot.spec_draft_from_prediction = false;
+                if (!slot.can_prediction_speculate() || !slot.suffix_tree || !slot.spec_draft.empty() || !slot.ff_batch_tokens.empty()) {
+                    return;
+                }
+
+                const int32_t n_draft_max = slot.get_n_draft_max();
+                const int32_t ubatch_cap  = std::max<int32_t>(0, (int32_t) llama_n_ubatch(ctx_tgt) - 1);
+                const int32_t k_cap       = std::min<int32_t>({ n_draft_max, 64, ubatch_cap });
+                if (k_cap <= 0) {
+                    return;
+                }
+
+                slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                llama_suffix_tree_sync_source(
+                        slot.suffix_tree.get(),
+                        LLAMA_SUFFIX_SRC_PROMPT,
+                        slot.spec_prompt.data(),
+                        slot.spec_prompt.size());
+
+                const size_t tail_n  = std::min<size_t>(slot.spec_prompt.size(), 64u);
+                const size_t start_i = slot.spec_prompt.size() - tail_n;
+                int32_t ctx_buf[65];
+                for (size_t j = 0; j < tail_n; ++j) {
+                    ctx_buf[j] = slot.spec_prompt[start_i + j];
+                }
+                ctx_buf[tail_n] = slot.sampled;
+
+                llama_suffix_match smatch{};
+                if (!llama_suffix_tree_lookup(slot.suffix_tree.get(), ctx_buf, tail_n + 1u, k_cap, &smatch)) {
+                    return;
+                }
+                if (smatch.source != LLAMA_SUFFIX_SRC_PREDICTION || smatch.n_draft <= 0 || smatch.confidence < 0.55f) {
+                    return;
+                }
+
+                int32_t k_emit = std::min<int32_t>(smatch.n_draft, k_cap);
+                if (spmoe_ctrl) {
+                    const llama_spmoe_decision dec = llama_spmoe_select_k(
+                            spmoe_ctrl.get(), k_emit, /*draft_cost_ratio=*/ 0.01f,
+                            smatch.token_probs, smatch.n_draft);
+                    if (dec.optimal_k >= 1) {
+                        k_emit = std::min<int32_t>(k_emit, dec.optimal_k);
+                    }
+                }
+
+                slot.spec_ckpt.update_pos(
+                        slot.prompt.n_tokens(),
+                        llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                        llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+                slot.spec_draft.assign(smatch.draft_tokens, smatch.draft_tokens + k_emit);
+                slot.spec_draft_q.clear();
+                slot.spec_tree.clear();
+                slot.suffix_last_match          = smatch;
+                slot.suffix_draft_active        = true;
+                slot.spec_draft_from_prediction = true;
+                drafting.push_back(&slot);
             });
         }
 
@@ -7540,6 +7711,56 @@ private:
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
 
+        // Fast-forward deterministic JSON / tool-call boilerplate tokens into `slot.ff_batch_tokens`
+        // so the next decode iteration evaluates them in a single batched forward pass.
+        auto try_llg_jump_forward = [&](server_slot & slot) -> bool {
+            if (slot.state != SLOT_STATE_GENERATING || !slot.task || !slot.smpl) {
+                return true;
+            }
+            if (!common_sampler_is_jump_forward_enabled(slot.smpl.get())) {
+                return true;
+            }
+            int32_t max_ff = std::min<int32_t>(32, slot.n_ctx - slot.prompt.n_tokens() - (int32_t) slot.ff_batch_tokens.size() - 3);
+            if (slot.n_remaining() >= 0) {
+                max_ff = std::min<int32_t>(max_ff, slot.n_remaining());
+            }
+            const int32_t batch_cap = std::max<int32_t>(0, (int32_t) llama_n_ubatch(ctx_tgt) - 2);
+            max_ff = std::min<int32_t>(max_ff, batch_cap);
+            if (max_ff <= 0) {
+                return true;
+            }
+
+            const std::vector<llama_token> ff_toks = common_sampler_compute_ff_tokens(slot.smpl.get(), (size_t) max_ff);
+            if (ff_toks.empty()) {
+                return true;
+            }
+
+            // Queue current `slot.sampled` into `ff_batch_tokens` so it is evaluated before `ff_toks`
+            slot.ff_batch_tokens.push_back(slot.sampled);
+            for (size_t fi = 0; fi < ff_toks.size(); ++fi) {
+                const llama_token ftok = ff_toks[fi];
+                common_sampler_accept(slot.smpl.get(), ftok, true);
+                slot.stats.n_gen += 1;
+                slot.ff_tokens_injected += 1;
+
+                completion_token_output ff_res;
+                ff_res.tok          = ftok;
+                ff_res.text_to_send = common_token_to_piece(slot.ctx_tgt, ftok, accept_special_token(slot, ftok));
+                ff_res.prob         = 1.0f;
+
+                if (!process_token(ff_res, slot)) {
+                    slot.print_timings();
+                    send_final_response(slot);
+                    slot.release();
+                    return false;
+                }
+                if (fi + 1 < ff_toks.size()) {
+                    slot.ff_batch_tokens.push_back(ftok);
+                }
+            }
+            return true;
+        };
+
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
@@ -7583,7 +7804,16 @@ private:
 
                 if (slot.can_speculate()) {
                     const auto prompt_toks = slot.prompt.tokens.get_text_tokens();
-                    common_speculative_begin(spec.get(), slot.id, prompt_toks);
+                    if (slot.suffix_tree) {
+                        llama_suffix_tree_sync_source(
+                                slot.suffix_tree.get(),
+                                LLAMA_SUFFIX_SRC_PROMPT,
+                                prompt_toks.data(),
+                                prompt_toks.size());
+                    }
+                    if (spec) {
+                        common_speculative_begin(spec.get(), slot.id, prompt_toks);
+                    }
                     if (params_base.speculative.fly.enabled) {
                         if (!slot.spec_fly) {
                             slot.spec_fly = std::make_unique<common_fly_verifier>();
@@ -7698,6 +7928,13 @@ private:
                 send_final_response(slot);
                 slot.release();
 
+                return;
+            }
+
+            if (slot.suffix_tree) {
+                llama_suffix_tree_append(slot.suffix_tree.get(), LLAMA_SUFFIX_SRC_HISTORY, &id, 1);
+            }
+            if (!try_llg_jump_forward(slot)) {
                 return;
             }
 
@@ -8039,13 +8276,15 @@ private:
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-                const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
+                static const std::vector<double> k_empty_synth_probs;
+                const auto & synth_probs = spec ? common_speculative_get_synth_probs(spec.get()) : k_empty_synth_probs;
 
-                // drafters that fill no distribution fall back here
+                // drafters that fill no distribution fall back here; OpenAI prediction FastApply is strictly lossless
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+                const bool strict_lossless_pred = slot.spec_draft_from_prediction;
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (!synth_probs.empty() && !strict_lossless_pred) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
@@ -8054,7 +8293,7 @@ private:
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
-                } else if (params_base.speculative.fly.enabled && slot.spec_fly) {
+                } else if (!strict_lossless_pred && params_base.speculative.fly.enabled && slot.spec_fly) {
                     std::vector<int> fly_idxs(spec_i_batch.size());
                     for (size_t k = 0; k < spec_i_batch.size(); ++k) {
                         fly_idxs[k] = spec_i_batch[k] - off;
@@ -8062,7 +8301,7 @@ private:
                     accepted = common_sampler_sample_and_accept_n_fly(
                             slot.smpl.get(), slot.ctx_tgt, fly_idxs, slot.spec_draft,
                             slot.spec_fly.get(), slot.task->params.sampling.temp);
-                } else if (slot.spec_judi && llama_judi_is_active(&slot.spec_judi_cfg) && !common_sampler_has_grammar(slot.smpl.get())) {
+                } else if (!strict_lossless_pred && slot.spec_judi && llama_judi_is_active(&slot.spec_judi_cfg) && !common_sampler_has_grammar(slot.smpl.get())) {
                     const int32_t n_vocab_j = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(slot.ctx_tgt)));
                     accepted.reserve(slot.spec_draft.size() + 1);
                     for (size_t i = 0; i < spec_i_batch.size(); ++i) {
@@ -8085,7 +8324,7 @@ private:
                             break;
                         }
                     }
-                } else if (params_base.speculative.judge_eps > 0.0f && slot.task->params.sampling.temp <= 0.0f) {
+                } else if (!strict_lossless_pred && params_base.speculative.judge_eps > 0.0f && slot.task->params.sampling.temp <= 0.0f) {
                     // Linear Judge Decoding (Bachmann et al., 2025) + FLy Entropy Gate (ICLR 2026)
                     const float judge_eps   = params_base.speculative.judge_eps;
                     const float judge_min_p = params_base.speculative.judge_min_p;
@@ -8185,7 +8424,16 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                if (spec) {
+                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                }
+                if (slot.suffix_draft_active && slot.suffix_tree) {
+                    llama_suffix_tree_observe(slot.suffix_tree.get(), &slot.suffix_last_match, (int32_t) (accepted.size() - 1));
+                    if (spmoe_ctrl) {
+                        llama_spmoe_observe_step(spmoe_ctrl.get(), (int32_t) n_draft, (int32_t) (accepted.size() - 1), 0.0f);
+                    }
+                    slot.suffix_draft_active = false;
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -8198,6 +8446,18 @@ private:
             }
             slot.spec_is_replay = false;
 
+            if (slot.spec_draft_from_prediction) {
+                slot.pred_accepted_tokens += (int32_t) n_accepted;
+                slot.pred_rejected_tokens += (int32_t) (n_draft > n_accepted ? (n_draft - n_accepted) : 0);
+                slot.spec_draft_from_prediction = false;
+            }
+            if (slot.suffix_tree && !ids.empty()) {
+                llama_suffix_tree_append(slot.suffix_tree.get(), LLAMA_SUFFIX_SRC_HISTORY, ids.data(), ids.size());
+            }
+            if (spec && !ids.empty()) {
+                common_speculative_append_history(spec.get(), slot.id, ids);
+            }
+
             slot.stats.update_gen_last();
 
             // update how many tokens out of those tested were accepted
@@ -8206,7 +8466,8 @@ private:
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {
-                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
+                const int32_t cap_pos = spec ? common_speculative_n_max(spec.get()) : 64;
+                n_accepted_per_pos.resize((size_t) std::max<int32_t>(cap_pos, (int32_t) n_accepted), 0);
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
@@ -8270,6 +8531,10 @@ private:
 
                     return;
                 }
+            }
+
+            if (!try_llg_jump_forward(slot)) {
+                return;
             }
 
             if (slot.zaya_sf_n_canvas > 0) {
@@ -8722,6 +8987,25 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 task.params.cls_tombstoned_pools = cls_info.tombstone_list;
                 task.params.cls_prefix_tokens    = cls_tokens;
                 task.params.cache_prompt         = true;
+            }
+
+            // OpenAI `prediction` (FastApply) content tokenization
+            if (json_value(data, "__llama_has_prediction", false)) {
+                task.params.has_prediction     = true;
+                task.params.prediction_content = json_value(data, "__llama_prediction_content", std::string());
+                if (!task.params.prediction_content.empty()) {
+                    task.params.prediction_tokens = common_tokenize(
+                            ctx_server.vocab,
+                            task.params.prediction_content,
+                            /*add_special=*/ false,
+                            /*parse_special=*/ false);
+                }
+            }
+
+            // Auto-enabled llguidance Jump-Forward on response_format (json_schema) / tool_choice
+            if (json_value(data, "__llama_jf_enable", false) && common_llg_jump_forward_enabled()) {
+                task.params.llg_jump_forward        = true;
+                task.params.llg_jump_forward_schema = json_value(data, "__llama_jf_schema", std::string());
             }
 
             task.apply_chat_session(chat_session);
@@ -9519,6 +9803,58 @@ void server_routes::init_routes() {
         if (body.contains("context_id") && body.at("context_id").is_string()) {
             body_parsed["context_id"] = body.at("context_id");
         }
+        // Parse OpenAI `prediction: { "type": "content", "content": "..." | [{ "type": "text", "text": "..." }] }`
+        if (body.contains("prediction") && body.at("prediction").is_object()) {
+            const auto & pred = body.at("prediction");
+            const std::string pred_type = json_value(pred, "type", std::string("content"));
+            if (pred_type == "content" && pred.contains("content")) {
+                std::string pred_text;
+                const auto & content_val = pred.at("content");
+                if (content_val.is_string()) {
+                    pred_text = content_val.get<std::string>();
+                } else if (content_val.is_array()) {
+                    for (const auto & part : content_val) {
+                        if (part.is_object() && part.contains("text") && part.at("text").is_string()) {
+                            pred_text += part.at("text").get<std::string>();
+                        } else if (part.is_string()) {
+                            pred_text += part.get<std::string>();
+                        }
+                    }
+                }
+                body_parsed["__llama_has_prediction"]     = true;
+                body_parsed["__llama_prediction_content"] = std::move(pred_text);
+            }
+        }
+        // Auto-enable llguidance Jump-Forward on OpenAI response_format (json_schema) and tool_choice
+        if (common_llg_jump_forward_enabled()) {
+            bool enable_jf = false;
+            std::string jf_schema;
+            if (body.contains("response_format") && body.at("response_format").is_object()) {
+                const auto & rf = body.at("response_format");
+                const std::string rf_type = json_value(rf, "type", std::string());
+                if (rf_type == "json_schema" || rf_type == "json_object") {
+                    enable_jf = true;
+                    if (rf.contains("json_schema") && rf.at("json_schema").is_object() &&
+                        rf.at("json_schema").contains("schema") && rf.at("json_schema").at("schema").is_object()) {
+                        jf_schema = rf.at("json_schema").at("schema").dump();
+                    } else if (rf.contains("schema") && rf.at("schema").is_object()) {
+                        jf_schema = rf.at("schema").dump();
+                    }
+                }
+            }
+            if (body.contains("tool_choice") && !body.at("tool_choice").is_null()) {
+                const auto & tc = body.at("tool_choice");
+                if (!(tc.is_string() && tc.get<std::string>() == "none")) {
+                    enable_jf = true;
+                }
+            }
+            if (enable_jf) {
+                body_parsed["__llama_jf_enable"] = true;
+                if (!jf_schema.empty()) {
+                    body_parsed["__llama_jf_schema"] = std::move(jf_schema);
+                }
+            }
+        }
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -9658,6 +9994,58 @@ void server_routes::init_routes() {
             session);
         if (body.contains("context_id") && body.at("context_id").is_string()) {
             body_parsed["context_id"] = body.at("context_id");
+        }
+        // Parse OpenAI `prediction: { "type": "content", "content": "..." | [{ "type": "text", "text": "..." }] }`
+        if (body.contains("prediction") && body.at("prediction").is_object()) {
+            const auto & pred = body.at("prediction");
+            const std::string pred_type = json_value(pred, "type", std::string("content"));
+            if (pred_type == "content" && pred.contains("content")) {
+                std::string pred_text;
+                const auto & content_val = pred.at("content");
+                if (content_val.is_string()) {
+                    pred_text = content_val.get<std::string>();
+                } else if (content_val.is_array()) {
+                    for (const auto & part : content_val) {
+                        if (part.is_object() && part.contains("text") && part.at("text").is_string()) {
+                            pred_text += part.at("text").get<std::string>();
+                        } else if (part.is_string()) {
+                            pred_text += part.get<std::string>();
+                        }
+                    }
+                }
+                body_parsed["__llama_has_prediction"]     = true;
+                body_parsed["__llama_prediction_content"] = std::move(pred_text);
+            }
+        }
+        // Auto-enable llguidance Jump-Forward on OpenAI response_format (json_schema) and tool_choice
+        if (common_llg_jump_forward_enabled()) {
+            bool enable_jf = false;
+            std::string jf_schema;
+            if (body.contains("response_format") && body.at("response_format").is_object()) {
+                const auto & rf = body.at("response_format");
+                const std::string rf_type = json_value(rf, "type", std::string());
+                if (rf_type == "json_schema" || rf_type == "json_object") {
+                    enable_jf = true;
+                    if (rf.contains("json_schema") && rf.at("json_schema").is_object() &&
+                        rf.at("json_schema").contains("schema") && rf.at("json_schema").at("schema").is_object()) {
+                        jf_schema = rf.at("json_schema").at("schema").dump();
+                    } else if (rf.contains("schema") && rf.at("schema").is_object()) {
+                        jf_schema = rf.at("schema").dump();
+                    }
+                }
+            }
+            if (body.contains("tool_choice") && !body.at("tool_choice").is_null()) {
+                const auto & tc = body.at("tool_choice");
+                if (!(tc.is_string() && tc.get<std::string>() == "none")) {
+                    enable_jf = true;
+                }
+            }
+            if (enable_jf) {
+                body_parsed["__llama_jf_enable"] = true;
+                if (!jf_schema.empty()) {
+                    body_parsed["__llama_jf_schema"] = std::move(jf_schema);
+                }
+            }
         }
         return handle_completions_impl(
             req,

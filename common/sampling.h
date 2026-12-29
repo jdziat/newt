@@ -154,6 +154,28 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);
 
+// Self-contained deterministic JSON-schema / structured-output PDA sampler from explicit vocab pieces
+// (works identically with or without LLAMA_USE_LLGUIDANCE).
+llama_sampler * llama_sampler_init_llg_from_pieces(
+                const std::vector<std::string> & vocab_pieces,
+                llama_token                      eos_token,
+                const char                     * grammar_kind,
+                const char                     * grammar_data);
+
+bool                     common_llg_jump_forward_enabled();
+bool                     llama_sampler_is_llg(const llama_sampler * smpl);
+std::vector<llama_token> llama_sampler_llg_compute_ff_tokens(llama_sampler * smpl, size_t max_tokens = 64);
+bool                     llama_sampler_llg_rollback(llama_sampler * smpl, size_t num_tokens);
+
+// Jump-Forward + Speculative Rollback controls on common_sampler
+void                     common_sampler_set_jump_forward(
+                                struct common_sampler * gsmpl,
+                                bool                    enabled,
+                                const std::string     & json_schema = "");
+bool                     common_sampler_is_jump_forward_enabled(const struct common_sampler * gsmpl);
+std::vector<llama_token> common_sampler_compute_ff_tokens(struct common_sampler * gsmpl, size_t max_tokens = 64);
+bool                     common_sampler_rollback(struct common_sampler * gsmpl, size_t n_tokens);
+
 // Training-free <think> overthinking-marker logit penalty sampler (Lotfi et al., 2026).
 // Subtracts `penalty` from logits of reasoning-branch marker tokens only while inside <think>...</think>.
 llama_sampler * llama_sampler_init_think_branch_penalty(

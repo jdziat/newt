@@ -72,6 +72,7 @@ set(LLAMA_CORE_SOURCES
     llama-nvfp4-scalesearch.cpp
     llama-moe-skip.cpp
     llama-ecospec.cpp
+    llama-suffix-tree.cpp
     llama-judi-verify.cpp
     llama-lowrank-head.cpp
     llama-tp-overlap.cpp

@@ -5,6 +5,7 @@
 #include "llama-judi-verify.h"
 #include "llama-lowrank-head.h"
 #include "llama-pearl-spec.h"
+#include "llama-suffix-tree.h"
 #include "common.h"
 
 #include <cstdint>
@@ -360,6 +361,23 @@ struct common_speculative_eagle_harness {
             int32_t                    max_nodes,
             int32_t                    n_active_seqs = 1);
 };
+
+// Tier-0 multi-source Zero-VRAM CPU SuffixDecoding + SP-MoE Cascade controls
+void common_speculative_seed_prediction(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & pred_tokens);
+void common_speculative_clear_prediction(common_speculative * spec, llama_seq_id seq_id);
+void common_speculative_seed_cls_spans(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & cls_tokens);
+void common_speculative_append_history(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & hist_tokens);
+bool common_speculative_last_was_prediction(const common_speculative * spec, llama_seq_id seq_id);
+bool common_speculative_last_was_suffix_tier0(const common_speculative * spec, llama_seq_id seq_id);
+llama_suffix_tree * common_speculative_get_suffix_tree(common_speculative * spec, llama_seq_id seq_id);
+
+llama_spmoe_config   common_speculative_spmoe_get_config(const common_speculative * spec);
+llama_spmoe_decision common_speculative_spmoe_last_decision(const common_speculative * spec, llama_seq_id seq_id);
+bool                 common_speculative_spmoe_prefetch_hints(
+        const common_speculative   * spec,
+        int32_t                      current_layer,
+        const llama_tokens         & draft_tokens,
+        llama_spmoe_prefetch_hints * out_hints);
 
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }

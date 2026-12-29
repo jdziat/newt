@@ -8009,6 +8009,24 @@ struct common_speculative {
     std::unique_ptr<llama_lowrank_head, void (*)(llama_lowrank_head *)> lowrank_head{
         nullptr, &llama_lowrank_head_free
     };
+
+    // Tier-0 multi-source Zero-VRAM CPU SuffixDecoding (runs ahead of neural drafters)
+    bool tier0_enabled = true;
+    bool has_neural    = false;
+    std::vector<std::unique_ptr<llama_suffix_tree, void (*)(llama_suffix_tree *)>> tier0_trees;
+    std::vector<llama_suffix_match> tier0_last_match;
+    std::vector<bool>                    tier0_last_used;
+    std::vector<bool>                    tier0_last_pred;
+    std::vector<int32_t>                 last_draft_len;
+
+    // SP-MoE + Cascade lossless dynamic K controller & next-layer expert prefetch hints
+    std::unique_ptr<llama_spmoe_controller, void (*)(llama_spmoe_controller *)> spmoe_ctrl{
+        nullptr, &llama_spmoe_controller_destroy
+    };
+    std::unique_ptr<llama_ecospec_predictor, void (*)(llama_ecospec_predictor *)> spmoe_pred{
+        nullptr, &llama_ecospec_predictor_destroy
+    };
+    std::vector<llama_spmoe_decision> spmoe_last_dec;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -8822,13 +8840,90 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 __func__, (double) params.draft.p_min);
     }
 
-    common_speculative_ptr result(new common_speculative {
-        /* .dparams      = */ common_speculative_draft_params_vec(n_seq),
-        /* .impls        = */ std::move(impls),
-        /* .impl_last    = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
-        /* .synth_probs  = */ {},
-        /* .lowrank_head = */ { nullptr, &llama_lowrank_head_free },
+    const bool has_neural_impl = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
+        switch (impl->type) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_MEDUSA:
+            case COMMON_SPECULATIVE_TYPE_DEAGLE:
+            case COMMON_SPECULATIVE_TYPE_ZAYA_DIFF:
+            case COMMON_SPECULATIVE_TYPE_TIDAR:
+                return true;
+            default:
+                return false;
+        }
     });
+
+    common_speculative_ptr result(new common_speculative {
+        /* .dparams          = */ common_speculative_draft_params_vec(n_seq),
+        /* .impls            = */ std::move(impls),
+        /* .impl_last        = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+        /* .synth_probs      = */ {},
+        /* .lowrank_head     = */ { nullptr, &llama_lowrank_head_free },
+        /* .tier0_enabled    = */ true,
+        /* .has_neural       = */ has_neural_impl,
+        /* .tier0_trees      = */ {},
+        /* .tier0_last_match = */ std::vector<llama_suffix_match>(n_seq),
+        /* .tier0_last_used  = */ std::vector<bool>(n_seq, false),
+        /* .tier0_last_pred  = */ std::vector<bool>(n_seq, false),
+        /* .last_draft_len   = */ std::vector<int32_t>(n_seq, 0),
+        /* .spmoe_ctrl       = */ { nullptr, &llama_spmoe_controller_destroy },
+        /* .spmoe_pred       = */ { nullptr, &llama_ecospec_predictor_destroy },
+        /* .spmoe_last_dec   = */ std::vector<llama_spmoe_decision>(n_seq),
+    });
+
+    if (const char * env_t0 = std::getenv("LLAMA_SUFFIX_TIER0")) {
+        if (env_t0[0] == '0' || std::strcmp(env_t0, "false") == 0 || std::strcmp(env_t0, "off") == 0) {
+            result->tier0_enabled = false;
+        }
+    }
+
+    const llama_suffix_config sfx_cfg = llama_suffix_config_default();
+    result->tier0_trees.reserve(n_seq);
+    for (uint32_t i = 0; i < n_seq; ++i) {
+        result->tier0_trees.emplace_back(
+                llama_suffix_tree_create(&sfx_cfg),
+                &llama_suffix_tree_destroy);
+    }
+
+    // Initialize SP-MoE + Cascade controller calibrated to target model MoE geometry
+    {
+        llama_spmoe_config spcfg = llama_spmoe_config_from_env();
+        spcfg.k_max = std::max<int32_t>(1, common_speculative_n_max(&params));
+        if (params.draft.ctx_tgt != nullptr) {
+            const llama_model * model_tgt = llama_get_model(params.draft.ctx_tgt);
+            const int32_t n_exp = llama_model_n_expert(model_tgt);
+            if (n_exp > 1) {
+                spcfg.n_expert = n_exp;
+                int32_t n_exp_used = std::clamp<int32_t>(params.ecospec.top_k, 1, n_exp);
+                char arch_buf[64] = {};
+                if (llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) > 0) {
+                    char key_buf[128] = {};
+                    char val_buf[64]  = {};
+                    std::snprintf(key_buf, sizeof(key_buf), "%s.expert_used_count", arch_buf);
+                    if (llama_model_meta_val_str(model_tgt, key_buf, val_buf, sizeof(val_buf)) > 0) {
+                        const int v = std::atoi(val_buf);
+                        if (v >= 1 && v <= n_exp) {
+                            n_exp_used = v;
+                        }
+                    }
+                }
+                spcfg.n_expert_used = n_exp_used;
+
+                const int32_t n_layers = std::max<int32_t>(1, llama_model_n_layer(model_tgt));
+                const int32_t n_vocab  = std::max<int32_t>(1, llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)));
+                result->spmoe_pred.reset(llama_ecospec_predictor_create(
+                        n_layers, std::min<int32_t>(n_exp, LLAMA_ECOSPEC_MAX_EXPERTS),
+                        n_exp_used, n_vocab, 4096, 0.90f));
+            }
+        }
+        result->spmoe_ctrl.reset(llama_spmoe_controller_create(&spcfg));
+    }
 
     // Optional EAGLE-4 SLRH low-rank draft LM head
     std::string lr_path = params.lowrank_head_path;
@@ -8914,6 +9009,17 @@ common_speculative_draft_params & common_speculative_get_draft_params(
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {
     if (spec == nullptr) {
         return;
+    }
+
+    if (seq_id >= 0 && (size_t) seq_id < spec->tier0_trees.size() && spec->tier0_trees[(size_t) seq_id]) {
+        llama_suffix_tree_sync_source(
+                spec->tier0_trees[(size_t) seq_id].get(),
+                LLAMA_SUFFIX_SRC_PROMPT,
+                prompt.data(),
+                prompt.size());
+        spec->tier0_last_used[(size_t) seq_id] = false;
+        spec->tier0_last_pred[(size_t) seq_id] = false;
+        spec->last_draft_len[(size_t) seq_id]  = 0;
     }
 
     for (auto & impl : spec->impls) {
@@ -9014,6 +9120,95 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // Tier-0 Zero-VRAM CPU SuffixDecoding ahead of neural drafters (DSpark / DFlash2 / draft model).
+    // Fires on exact/greedy paths (or whenever FastApply prediction is active) with zero GPU draft compute.
+    if (spec->tier0_enabled && spec->synth_probs.empty()) {
+        int n_remaining_draft = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            spec->tier0_last_used[(size_t) seq_id] = false;
+            spec->tier0_last_pred[(size_t) seq_id] = false;
+            spec->last_draft_len[(size_t) seq_id]  = 0;
+
+            llama_suffix_tree * stree = ((size_t) seq_id < spec->tier0_trees.size())
+                    ? spec->tier0_trees[(size_t) seq_id].get()
+                    : nullptr;
+            const bool has_pred = llama_suffix_tree_has_prediction(stree);
+
+            if (stree != nullptr && (dp.result_q == nullptr || has_pred) && dp.prompt != nullptr) {
+                llama_suffix_tree_sync_source(stree, LLAMA_SUFFIX_SRC_PROMPT, dp.prompt->data(), dp.prompt->size());
+
+                const size_t tail_n = std::min<size_t>(dp.prompt->size(), 64u);
+                int32_t ctx_buf[65];
+                const size_t start_i = dp.prompt->size() - tail_n;
+                for (size_t j = 0; j < tail_n; ++j) {
+                    ctx_buf[j] = (*dp.prompt)[start_i + j];
+                }
+                ctx_buf[tail_n] = dp.id_last;
+
+                const int32_t k_cap = (dp.n_max > 0)
+                        ? std::min<int32_t>(dp.n_max, has_pred ? 64 : LLAMA_SUFFIX_MAX_DRAFT_TOKENS)
+                        : (has_pred ? 64 : 32);
+
+                llama_suffix_match smatch{};
+                if (k_cap > 0 && llama_suffix_tree_lookup(stree, ctx_buf, tail_n + 1u, k_cap, &smatch)) {
+                    const bool from_pred    = (smatch.source == LLAMA_SUFFIX_SRC_PREDICTION);
+                    const float conf_thresh = from_pred ? 0.55f : (spec->has_neural ? 0.80f : 0.60f);
+                    const int32_t min_ml    = from_pred ? 1 : (spec->has_neural ? 4 : 2);
+                    const int32_t min_emit  = from_pred ? 1 : (spec->has_neural ? 3 : 1);
+
+                    if (smatch.confidence >= conf_thresh && smatch.match_len >= min_ml && smatch.n_draft >= min_emit) {
+                        int32_t k_emit = std::min<int32_t>(smatch.n_draft, k_cap);
+                        if (spec->spmoe_ctrl) {
+                            const llama_spmoe_decision dec = llama_spmoe_select_k(
+                                    spec->spmoe_ctrl.get(), k_emit, /*draft_cost_ratio=*/ 0.01f,
+                                    smatch.token_probs, smatch.n_draft);
+                            spec->spmoe_last_dec[(size_t) seq_id] = dec;
+                            if (dec.optimal_k >= 1) {
+                                k_emit = std::min<int32_t>(k_emit, dec.optimal_k);
+                            }
+                        }
+
+                        dp.result->assign(smatch.draft_tokens, smatch.draft_tokens + k_emit);
+                        dp.drafting = false;
+                        if (dp.result_q) {
+                            dp.result_q->clear();
+                        }
+                        spec->impl_last[(size_t) seq_id]        = nullptr;
+                        spec->tier0_last_match[(size_t) seq_id] = smatch;
+                        spec->tier0_last_used[(size_t) seq_id]  = true;
+                        spec->tier0_last_pred[(size_t) seq_id]  = from_pred;
+                        spec->last_draft_len[(size_t) seq_id]   = k_emit;
+                        continue;
+                    }
+                }
+            }
+
+            // Apply SP-MoE Cascade lossless dynamic K cap before running neural drafter on MoE targets
+            if (spec->spmoe_ctrl && spec->has_neural) {
+                const llama_spmoe_config spcfg = llama_spmoe_get_config(spec->spmoe_ctrl.get());
+                if (spcfg.enabled && spcfg.n_expert > 1 && spcfg.n_expert_used > 0) {
+                    const int32_t k_upper = (dp.n_max > 0) ? dp.n_max : spcfg.k_max;
+                    const llama_spmoe_decision dec = llama_spmoe_select_k(
+                            spec->spmoe_ctrl.get(), k_upper, /*neural_draft_cost=*/ 0.15f, nullptr, 0);
+                    spec->spmoe_last_dec[(size_t) seq_id] = dec;
+                    if (dec.optimal_k >= 1 && (dp.n_max <= 0 || dec.optimal_k < dp.n_max)) {
+                        dp.n_max = dec.optimal_k;
+                    }
+                }
+            }
+
+            n_remaining_draft++;
+        }
+
+        if (n_remaining_draft == 0) {
+            return;
+        }
+    }
+
     for (auto & impl : spec->impls) {
         int64_t draft_elapsed_us = 0;
         {
@@ -9050,6 +9245,7 @@ void common_speculative_draft(common_speculative * spec) {
                             impl.get()->n_call_draft, n_tree_draft);
 
                     spec->impl_last[seq_id] = impl.get();
+                    spec->last_draft_len[seq_id] = (int32_t) n_tree_draft;
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += n_tree_draft;
@@ -9077,6 +9273,7 @@ void common_speculative_draft(common_speculative * spec) {
 
                         // remember which implementation was used
                         spec->impl_last[seq_id] = impl.get();
+                        spec->last_draft_len[seq_id] = (int32_t) result.size();
 
                         impl->n_gen_drafts++;
                         impl->n_gen_tokens += result.size();
@@ -9105,6 +9302,31 @@ void common_speculative_draft(common_speculative * spec) {
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    if (spec == nullptr || seq_id < 0 || (size_t) seq_id >= spec->impl_last.size()) {
+        return;
+    }
+
+    const int32_t n_drafted = spec->last_draft_len[(size_t) seq_id];
+    if (spec->spmoe_ctrl && n_drafted > 0) {
+        llama_spmoe_observe_step(spec->spmoe_ctrl.get(), n_drafted, (int32_t) n_accepted, 0.0f);
+    }
+    spec->last_draft_len[(size_t) seq_id] = 0;
+
+    if (spec->tier0_last_used[(size_t) seq_id]) {
+        if ((size_t) seq_id < spec->tier0_trees.size() && spec->tier0_trees[(size_t) seq_id]) {
+            llama_suffix_tree_observe(
+                    spec->tier0_trees[(size_t) seq_id].get(),
+                    &spec->tier0_last_match[(size_t) seq_id],
+                    (int32_t) n_accepted);
+        }
+        spec->tier0_last_used[(size_t) seq_id] = false;
+        spec->tier0_last_pred[(size_t) seq_id] = false;
+        for (auto & impl_other : spec->impls) {
+            impl_other->accept(seq_id, n_accepted, true);
+        }
+        return;
+    }
+
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
     if (impl == nullptr) {
@@ -9796,4 +10018,115 @@ bool common_speculative_lowrank_head_project(
 
 const llama_lowrank_head * common_speculative_get_lowrank_head(const common_speculative * spec) {
     return spec ? spec->lowrank_head.get() : nullptr;
+}
+
+void common_speculative_seed_prediction(
+        common_speculative * spec,
+        llama_seq_id         seq_id,
+        const llama_tokens & pred_tokens) {
+    if (!spec || seq_id < 0 || (size_t) seq_id >= spec->tier0_trees.size() || !spec->tier0_trees[(size_t) seq_id]) {
+        return;
+    }
+    llama_suffix_tree_clear_source(spec->tier0_trees[(size_t) seq_id].get(), LLAMA_SUFFIX_SRC_PREDICTION);
+    if (!pred_tokens.empty()) {
+        llama_suffix_tree_append(
+                spec->tier0_trees[(size_t) seq_id].get(),
+                LLAMA_SUFFIX_SRC_PREDICTION,
+                pred_tokens.data(),
+                pred_tokens.size());
+    }
+}
+
+void common_speculative_clear_prediction(common_speculative * spec, llama_seq_id seq_id) {
+    if (!spec || seq_id < 0 || (size_t) seq_id >= spec->tier0_trees.size() || !spec->tier0_trees[(size_t) seq_id]) {
+        return;
+    }
+    llama_suffix_tree_clear_source(spec->tier0_trees[(size_t) seq_id].get(), LLAMA_SUFFIX_SRC_PREDICTION);
+}
+
+void common_speculative_seed_cls_spans(
+        common_speculative * spec,
+        llama_seq_id         seq_id,
+        const llama_tokens & cls_tokens) {
+    if (!spec || seq_id < 0 || (size_t) seq_id >= spec->tier0_trees.size() || !spec->tier0_trees[(size_t) seq_id]) {
+        return;
+    }
+    llama_suffix_tree_clear_source(spec->tier0_trees[(size_t) seq_id].get(), LLAMA_SUFFIX_SRC_REPO_CLS);
+    if (!cls_tokens.empty()) {
+        llama_suffix_tree_append(
+                spec->tier0_trees[(size_t) seq_id].get(),
+                LLAMA_SUFFIX_SRC_REPO_CLS,
+                cls_tokens.data(),
+                cls_tokens.size());
+    }
+}
+
+void common_speculative_append_history(
+        common_speculative * spec,
+        llama_seq_id         seq_id,
+        const llama_tokens & hist_tokens) {
+    if (!spec || hist_tokens.empty() || seq_id < 0 ||
+        (size_t) seq_id >= spec->tier0_trees.size() || !spec->tier0_trees[(size_t) seq_id]) {
+        return;
+    }
+    llama_suffix_tree_append(
+            spec->tier0_trees[(size_t) seq_id].get(),
+            LLAMA_SUFFIX_SRC_HISTORY,
+            hist_tokens.data(),
+            hist_tokens.size());
+}
+
+bool common_speculative_last_was_prediction(const common_speculative * spec, llama_seq_id seq_id) {
+    if (!spec || seq_id < 0 || (size_t) seq_id >= spec->tier0_last_pred.size()) {
+        return false;
+    }
+    return spec->tier0_last_pred[(size_t) seq_id];
+}
+
+bool common_speculative_last_was_suffix_tier0(const common_speculative * spec, llama_seq_id seq_id) {
+    if (!spec || seq_id < 0 || (size_t) seq_id >= spec->tier0_last_used.size()) {
+        return false;
+    }
+    return spec->tier0_last_used[(size_t) seq_id];
+}
+
+llama_suffix_tree * common_speculative_get_suffix_tree(common_speculative * spec, llama_seq_id seq_id) {
+    if (!spec || seq_id < 0 || (size_t) seq_id >= spec->tier0_trees.size()) {
+        return nullptr;
+    }
+    return spec->tier0_trees[(size_t) seq_id].get();
+}
+
+llama_spmoe_config common_speculative_spmoe_get_config(const common_speculative * spec) {
+    if (!spec || !spec->spmoe_ctrl) {
+        return llama_spmoe_config_from_env();
+    }
+    return llama_spmoe_get_config(spec->spmoe_ctrl.get());
+}
+
+llama_spmoe_decision common_speculative_spmoe_last_decision(
+        const common_speculative * spec,
+        llama_seq_id               seq_id) {
+    llama_spmoe_decision empty{};
+    if (!spec || seq_id < 0 || (size_t) seq_id >= spec->spmoe_last_dec.size()) {
+        return empty;
+    }
+    return spec->spmoe_last_dec[(size_t) seq_id];
+}
+
+bool common_speculative_spmoe_prefetch_hints(
+        const common_speculative   * spec,
+        int32_t                      current_layer,
+        const llama_tokens         & draft_tokens,
+        llama_spmoe_prefetch_hints * out_hints) {
+    if (!spec || !spec->spmoe_ctrl || !spec->spmoe_pred || draft_tokens.empty()) {
+        return false;
+    }
+    return llama_spmoe_compute_prefetch_hints(
+            spec->spmoe_ctrl.get(),
+            spec->spmoe_pred.get(),
+            current_layer,
+            draft_tokens.data(),
+            (int32_t) draft_tokens.size(),
+            out_hints);
 }
