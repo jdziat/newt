@@ -522,8 +522,12 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
     const float dflow_scale = resolve_dflow_scale(ubatch);
     res->add_input(std::make_unique<llm_graph_input_dflow_scale>(dflow_scale));
 
-    // [n_target, n_embd, n_tokens]: the mix is a matmul over the target taps
-    feats = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, feats, n_embd, n_target, n_tokens), 1, 0, 2, 3));
+    // [n_target, n_embd, n_tokens]: optional per-tap RMSNorm before mixing (needed for mHC targets like DeepSeek-V4.1)
+    ggml_tensor * feats_3d = ggml_reshape_3d(ctx0, feats, n_embd, n_target, n_tokens);
+    if (model.fc_norm) {
+        feats_3d = build_norm(feats_3d, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
+    }
+    feats = ggml_cont(ctx0, ggml_permute(ctx0, feats_3d, 1, 0, 2, 3));
     cb(feats, "inp_target_features", -1);
 
     const auto build_mix = [&](ggml_tensor * mix, ggml_tensor * norm, int il) {
