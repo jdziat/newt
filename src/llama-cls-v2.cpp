@@ -14,6 +14,60 @@ namespace {
 
 constexpr uint32_t kSlkpMagic   = 0x504B4C53u; // "SLKP"
 constexpr uint32_t kSlkpVersion = 1u;
+constexpr uint32_t kSlcbMagic   = 0x42434C53u; // "SLCB" (Llama CLS Bundle v1)
+constexpr uint32_t kSlcbVersion = 1u;
+
+constexpr uint32_t kMaxBundleFiles       = 4096u;
+constexpr uint32_t kMaxBundlePages       = 1u << 18; // 262,144 pages
+constexpr uint32_t kMaxBundleTokens      = 4u << 20; // 4M tokens
+constexpr uint32_t kMaxBundleStringBytes = 65536u;
+constexpr uint32_t kMaxBundlePageBytes   = 16u << 20;
+
+template <typename T>
+void bundle_append_pod(std::vector<uint8_t> & buf, const T & v) {
+    const auto * p = reinterpret_cast<const uint8_t *>(&v);
+    buf.insert(buf.end(), p, p + sizeof(T));
+}
+
+template <typename T>
+bool bundle_read_pod(const uint8_t * buf, size_t len, size_t & off, T & out) {
+    if (off > len || sizeof(T) > len - off) {
+        return false;
+    }
+    std::memcpy(&out, buf + off, sizeof(T));
+    off += sizeof(T);
+    return true;
+}
+
+void bundle_append_str(std::vector<uint8_t> & buf, const std::string & s) {
+    const uint32_t sz = static_cast<uint32_t>(s.size());
+    bundle_append_pod(buf, sz);
+    if (sz > 0) {
+        buf.insert(buf.end(), reinterpret_cast<const uint8_t *>(s.data()), reinterpret_cast<const uint8_t *>(s.data()) + sz);
+    }
+}
+
+bool bundle_read_str(const uint8_t * buf, size_t len, size_t & off, std::string & out) {
+    uint32_t sz = 0;
+    if (!bundle_read_pod(buf, len, off, sz) || sz > kMaxBundleStringBytes || sz > len - off) {
+        return false;
+    }
+    out.assign(reinterpret_cast<const char *>(buf + off), sz);
+    off += sz;
+    return true;
+}
+
+bool is_safe_cls_context_id(const std::string & s) {
+    if (s.empty() || s.size() > 128u) return false;
+    if (s[0] == '.') return false;
+    if (s.find("..") != std::string::npos) return false;
+    for (unsigned char c : s) {
+        if (!std::isalnum(c) && c != '-' && c != '_' && c != '.') {
+            return false;
+        }
+    }
+    return true;
+}
 
 uint64_t fnv1a_64_str(const std::string & s) {
     uint64_t h = 14695981039346656037ULL;
@@ -499,7 +553,8 @@ std::vector<llama_lookahead_prefetcher::layer_spec> llama_lookahead_prefetcher::
 //
 
 llama_cls_context_manager::llama_cls_context_manager(const llama_hkv_l4_config & store_cfg)
-    : store_(std::make_unique<llama_hkv_l4_store>(store_cfg)) {}
+    : store_(std::make_unique<llama_hkv_l4_store>(store_cfg))
+    , kvzip_cfg_(llama_kvzip_config_from_env()) {}
 
 llama_cls_context_manager & llama_cls_context_manager::global(const std::string & default_l4_dir) {
     static std::mutex init_mtx;
@@ -513,12 +568,57 @@ llama_cls_context_manager & llama_cls_context_manager::global(const std::string 
     return *inst;
 }
 
+void llama_cls_context_manager::apply_kvzip_locked(ctx_record & rec) {
+    const uint32_t eff_tokens = std::max(rec.info.total_tokens, rec.info.total_tokens_est);
+    if (!kvzip_cfg_.enabled || eff_tokens < kvzip_cfg_.min_tokens || rec.pool_signatures.empty()) {
+        rec.info.kvzip_applied      = false;
+        rec.info.kvzip_kept_pools   = rec.info.live_pools;
+        rec.info.kvzip_pruned_pools = 0;
+        rec.info.kvzip_ratio        = 1.0f;
+        rec.info.kvzip_recon_cosine = 1.0f;
+        return;
+    }
+
+    std::vector<llama_kvzip_pool_descriptor> descs;
+    descs.reserve(rec.pool_signatures.size());
+    for (uint32_t p = 0; p < static_cast<uint32_t>(rec.pool_signatures.size()); ++p) {
+        if (store_->is_tombstoned(rec.info.segment_id, p)) {
+            continue;
+        }
+        llama_kvzip_pool_descriptor d;
+        d.pool_id       = p;
+        d.key_signature = rec.pool_signatures[p];
+        // Compute query-agnostic energy from L2 norm + boundary anchor boost
+        double norm2 = 0.0;
+        for (float v : d.key_signature) norm2 += static_cast<double>(v) * static_cast<double>(v);
+        d.attn_norm = std::max(0.1f, static_cast<float>(std::sqrt(norm2)));
+        d.pinned    = (p == 0 && rec.info.deltanet_primed);
+        descs.push_back(std::move(d));
+    }
+
+    const llama_kvzip_result kz = llama_kvzip_compress(descs, eff_tokens, kvzip_cfg_);
+    rec.info.kvzip_applied      = kz.applied;
+    rec.info.kvzip_kept_pools   = kz.kept_pools;
+    rec.info.kvzip_pruned_pools = kz.pruned_pools;
+    rec.info.kvzip_ratio        = kz.effective_keep_ratio;
+    rec.info.kvzip_recon_cosine = kz.reconstruction_cosine;
+
+    if (kz.applied && !kz.pruned_pool_ids.empty()) {
+        store_->tombstone_pools(rec.info.segment_id, kz.pruned_pool_ids);
+        rec.info.tombstone_list   = store_->list_tombstones(rec.info.segment_id);
+        rec.info.tombstoned_pools = static_cast<uint32_t>(rec.info.tombstone_list.size());
+        rec.info.live_pools       = rec.info.total_pools > rec.info.tombstoned_pools
+                ? (rec.info.total_pools - rec.info.tombstoned_pools) : 0u;
+    }
+}
+
 void llama_cls_context_manager::ingest_file_into_store_locked(
         uint64_t                   segment_id,
         const std::string &        path,
         const std::string &        content,
         uint32_t &                 next_pool,
-        llama_cls_file_span & out_span) {
+        llama_cls_file_span & out_span,
+        std::vector<std::vector<float>> * out_sigs) {
     out_span.path         = path;
     out_span.content_hash = hex64(fnv1a_64_str(content));
     out_span.pool_start   = next_pool;
@@ -540,6 +640,12 @@ void llama_cls_context_manager::ingest_file_into_store_locked(
 
         compute_chunk_signature(slice, kSigDim, sig);
         store_->update_dc_box(segment_id, 0, pool_id, sig.data(), kSigDim);
+        if (out_sigs) {
+            if (out_sigs->size() <= pool_id) {
+                out_sigs->resize(static_cast<size_t>(pool_id) + 1u);
+            }
+            (*out_sigs)[pool_id] = sig;
+        }
 
         std::vector<uint8_t> page_bytes;
         llama_hkv_l4_store::encode_q8_0(sig.data(), sig.size(), page_bytes);
@@ -572,7 +678,7 @@ bool llama_cls_context_manager::prefill_files(
         // Reserve pool 0 for the 64-token DeltaNet static prefix primer
         llama_cls_file_span primer_span;
         ingest_file_into_store_locked(seg_id, "__deltanet_primer_64__",
-                llama_deltanet_static_prefix_64(), rec.next_pool, primer_span);
+                llama_deltanet_static_prefix_64(), rec.next_pool, primer_span, &rec.pool_signatures);
         rec.info.total_tokens_est += 64;
     }
 
@@ -582,7 +688,7 @@ bool llama_cls_context_manager::prefill_files(
             body = llama_ambient_noise_compact(body).compacted;
         }
         llama_cls_file_span sp;
-        ingest_file_into_store_locked(seg_id, f.path, body, rec.next_pool, sp);
+        ingest_file_into_store_locked(seg_id, f.path, body, rec.next_pool, sp, &rec.pool_signatures);
         rec.info.total_tokens_est += sp.token_est;
         rec.info.files.push_back(std::move(sp));
     }
@@ -591,13 +697,17 @@ bool llama_cls_context_manager::prefill_files(
     rec.info.live_pools       = rec.next_pool;
     rec.info.tombstoned_pools = 0;
 
+    // Auto-engage KVzip when context >= min_tokens (default 16K), stacking cleanly with OSCAR2 + StateQuant
+    apply_kvzip_locked(rec);
+
     // Persist single-read hot_state.bin snapshot when L4 persistence is configured
     if (!store_->get_config().l4_dir.empty()) {
         llama_hkv_l4_hot_state hs;
-        hs.segment_id = seg_id;
-        hs.n_tokens   = rec.info.total_tokens_est;
-        hs.n_pools    = rec.info.total_pools;
-        hs.page_dtype = store_->get_config().page_dtype;
+        hs.segment_id       = seg_id;
+        hs.n_tokens         = rec.info.total_tokens_est;
+        hs.n_pools          = rec.info.total_pools;
+        hs.page_dtype       = store_->get_config().page_dtype;
+        hs.tombstoned_pools = rec.info.tombstone_list;
         std::string save_err;
         if (!store_->save_hot_state(hs, save_err)) {
             std::fprintf(stderr, "cls-v2: save_hot_state failed for segment %llu: %s\n",
@@ -749,6 +859,7 @@ bool llama_cls_context_manager::register_gpu_context(
     const uint32_t idx_layer = slkp_specs.empty() ? 0u : slkp_specs[0].dst_layer;
     const uint32_t idx_dim   = (slkp_specs.empty() || slkp_specs[0].d_q == 0) ? 64u : slkp_specs[0].d_q;
     std::vector<float> sig(idx_dim, 0.0f);
+    rec.pool_signatures.resize(total_pools);
     for (uint32_t p = 0; p < total_pools; ++p) {
         std::string tok_chunk;
         const size_t t0 = (size_t) p * eff_kpool;
@@ -759,19 +870,24 @@ bool llama_cls_context_manager::register_gpu_context(
             tok_chunk.push_back(',');
         }
         compute_chunk_signature(tok_chunk, idx_dim, sig);
+        rec.pool_signatures[p] = sig;
         store_->update_dc_box(seg_id, idx_layer, p, sig.data(), idx_dim);
         std::vector<uint8_t> page_bytes;
         llama_hkv_l4_store::encode_q8_0(sig.data(), sig.size(), page_bytes);
         store_->put_page({ seg_id, idx_layer, p }, page_bytes.data(), page_bytes.size());
     }
 
+    // Auto-engage KVzip when GPU context >= min_tokens
+    apply_kvzip_locked(rec);
+
     // Persist real GPU KV + DeltaNet/SSM + QSA indexer snapshot to contiguous 4 KiB-aligned L4 hot_state.bin
     llama_hkv_l4_hot_state hs;
-    hs.segment_id   = seg_id;
-    hs.n_tokens     = rec.info.total_tokens;
-    hs.n_pools      = rec.info.total_pools;
-    hs.page_dtype   = store_->get_config().page_dtype;
-    hs.deltanet_ssm = gpu_state_bytes;
+    hs.segment_id       = seg_id;
+    hs.n_tokens         = rec.info.total_tokens;
+    hs.n_pools          = rec.info.total_pools;
+    hs.page_dtype       = store_->get_config().page_dtype;
+    hs.deltanet_ssm     = gpu_state_bytes;
+    hs.tombstoned_pools = rec.info.tombstone_list;
     std::string save_err;
     if (!store_->save_hot_state(hs, save_err)) {
         err = "failed to persist L4 hot_state.bin: " + save_err;
@@ -877,6 +993,642 @@ bool llama_cls_context_manager::register_gpu_diff(
     child.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
     out_info = child.info;
     contexts_[child_ctx_id] = std::move(child);
+    return true;
+}
+
+void llama_cls_context_manager::set_kvzip_config(const llama_kvzip_config & cfg) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    kvzip_cfg_ = cfg;
+}
+
+llama_kvzip_config llama_cls_context_manager::kvzip_config() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return kvzip_cfg_;
+}
+
+void llama_cls_context_manager::set_gpu_compose_handler(gpu_compose_handler_t handler) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    gpu_compose_handler_ = std::move(handler);
+}
+
+bool llama_cls_context_manager::compose_contexts_auto(
+        const std::vector<std::string> & file_context_ids,
+        float                            blend_ratio,
+        bool                             is_hybrid_deltanet,
+        llama_cls_context_info &    out_info,
+        std::string &                    err) {
+    gpu_compose_handler_t handler;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        handler = gpu_compose_handler_;
+    }
+    if (handler) {
+        return handler(file_context_ids, blend_ratio, is_hybrid_deltanet, out_info, err);
+    }
+    return compose_contexts(file_context_ids, blend_ratio, is_hybrid_deltanet, out_info, err);
+}
+
+bool llama_cls_context_manager::compose_contexts(
+        const std::vector<std::string> & file_context_ids,
+        float                            blend_ratio,
+        bool                             is_hybrid_deltanet,
+        llama_cls_context_info &    out_info,
+        std::string &                    err) {
+    if (file_context_ids.empty()) {
+        err = "compose_contexts requires at least one context_id";
+        return false;
+    }
+    if (file_context_ids.size() > 256u) {
+        err = "compose_contexts exceeds hard limit of 256 input contexts";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(mtx_);
+
+    std::vector<llama_cacheblend_chunk_input> chunk_inputs;
+    chunk_inputs.reserve(file_context_ids.size());
+
+    std::vector<const ctx_record *> src_recs;
+    src_recs.reserve(file_context_ids.size());
+
+    uint32_t eff_kpool = 64;
+    for (size_t i = 0; i < file_context_ids.size(); ++i) {
+        auto it = contexts_.find(file_context_ids[i]);
+        if (it == contexts_.end()) {
+            err = "context not found for compose: " + file_context_ids[i];
+            return false;
+        }
+        const ctx_record & src = it->second;
+        src_recs.push_back(&src);
+        if (i == 0 && src.info.kpool_size > 0) {
+            eff_kpool = src.info.kpool_size;
+        }
+
+        llama_cacheblend_chunk_input ci;
+        ci.context_id    = src.info.context_id;
+        ci.label         = src.info.files.empty() ? src.info.context_id : src.info.files.front().path;
+        ci.segment_id    = src.info.segment_id;
+        // Original start position recorded during prefill (first live file span's token_start, or 0)
+        ci.old_start_pos = 0;
+        for (const auto & sp : src.info.files) {
+            if (!sp.tombstoned) {
+                ci.old_start_pos = sp.token_start;
+                break;
+            }
+        }
+        ci.tokens     = src.tokens;
+        ci.n_tokens   = !src.tokens.empty()
+                ? static_cast<uint32_t>(src.tokens.size())
+                : std::max<uint32_t>(1u, src.info.total_tokens > 0 ? src.info.total_tokens : src.info.total_tokens_est);
+        ci.pool_start = 0;
+        ci.pool_count = std::max<uint32_t>(1u, src.info.live_pools > 0 ? src.info.live_pools : src.info.total_pools);
+        chunk_inputs.push_back(std::move(ci));
+    }
+
+    llama_cacheblend_config cb_cfg;
+    cb_cfg.blend_ratio        = blend_ratio;
+    cb_cfg.is_hybrid_deltanet = is_hybrid_deltanet;
+    cb_cfg.kpool_size         = eff_kpool;
+
+    llama_cacheblend_compose_result cb_res;
+    if (!llama_cacheblend_compose(chunk_inputs, cb_cfg, cb_res, err)) {
+        return false;
+    }
+
+    const uint64_t    new_seg    = store_->create_segment(0);
+    const std::string new_ctx_id = "ctx_" + std::to_string(next_ctx_num_++);
+
+    ctx_record rec;
+    rec.info.context_id      = new_ctx_id;
+    rec.info.segment_id      = new_seg;
+    rec.info.kpool_size      = eff_kpool;
+    rec.info.deltanet_primed = is_hybrid_deltanet;
+    rec.info.is_composed     = true;
+    rec.info.mode            = is_hybrid_deltanet ? "cacheblend_epic_deltanet" : "cacheblend_epic";
+    rec.info.total_tokens    = cb_res.plan.total_tokens;
+    rec.info.total_tokens_est = cb_res.plan.total_tokens;
+    rec.tokens               = std::move(cb_res.composed_tokens);
+
+    rec.info.compose_telemetry.chunks_stitched              = cb_res.plan.chunks_stitched;
+    rec.info.compose_telemetry.recompute_tokens             = cb_res.plan.recompute_tokens;
+    rec.info.compose_telemetry.recompute_ratio              = cb_res.plan.recompute_ratio;
+    rec.info.compose_telemetry.deltanet_prefix_reuse_tokens = cb_res.plan.deltanet_prefix_reuse_tokens;
+    rec.info.compose_telemetry.deltanet_tail_tokens         = cb_res.plan.deltanet_tail_tokens;
+    rec.info.compose_telemetry.deltanet_chunkwise_refresh   = cb_res.plan.deltanet_chunkwise_refresh;
+    rec.info.compose_telemetry.epic_sinks_suppressed        = cb_res.plan.epic_sinks_suppressed;
+    rec.info.compose_telemetry.estimated_ttft_speedup       = cb_res.plan.estimated_ttft_speedup;
+
+    // Stitch spans & RoPE-shifted / EPIC-suppressed pool signatures into the new immutable segment
+    uint32_t cur_pool = 0;
+    std::vector<llama_hkv_l4_page_key> batch_keys;
+    std::vector<std::vector<uint8_t>>       batch_pages;
+
+    for (size_t ci = 0; ci < src_recs.size(); ++ci) {
+        const ctx_record & src = *src_recs[ci];
+        const auto & cp        = cb_res.plan.chunks[ci];
+
+        for (const auto & old_sp : src.info.files) {
+            if (old_sp.tombstoned) continue;
+            llama_cls_file_span sp = old_sp;
+            sp.pool_start  = cur_pool;
+            sp.token_start = cp.new_start_pos + (old_sp.token_start >= cp.old_start_pos ? (old_sp.token_start - cp.old_start_pos) : 0u);
+            cur_pool += std::max<uint32_t>(1u, sp.pool_count);
+            rec.info.files.push_back(std::move(sp));
+        }
+
+        // Copy & RoPE-shift each live pool signature from source context into the new segment
+        const uint32_t src_pools = static_cast<uint32_t>(src.pool_signatures.size());
+        const uint32_t target_pools = std::max<uint32_t>(1u, src_pools > 0 ? src_pools : (cp.n_tokens + eff_kpool - 1u) / eff_kpool);
+        for (uint32_t p = 0; p < target_pools; ++p) {
+            if (p < src_pools && store_->is_tombstoned(src.info.segment_id, p)) {
+                continue;
+            }
+            std::vector<float> sig;
+            if (p < src_pools && !src.pool_signatures[p].empty()) {
+                sig = src.pool_signatures[p];
+            } else {
+                compute_chunk_signature(cp.context_id + ":" + std::to_string(p), 64u, sig);
+            }
+            if (cp.rope_delta_pos != 0 && sig.size() >= 2u) {
+                llama_cacheblend_apply_rope_delta(sig.data(), 1u, static_cast<uint32_t>(sig.size()), cp.rope_delta_pos);
+            }
+            // Apply EPIC LegoLink damping if this pool starts at a stitched boundary sink
+            if (p == 0 && !cp.epic_suppressed_positions.empty()) {
+                for (float & v : sig) v *= 0.85f;
+            }
+            const uint32_t dst_pool = static_cast<uint32_t>(rec.pool_signatures.size());
+            rec.pool_signatures.push_back(sig);
+            store_->update_dc_box(new_seg, 0, dst_pool, sig.data(), static_cast<uint32_t>(sig.size()));
+            std::vector<uint8_t> encoded;
+            llama_hkv_l4_store::encode_q8_0(sig.data(), sig.size(), encoded);
+            batch_keys.push_back({ new_seg, 0, dst_pool });
+            batch_pages.push_back(std::move(encoded));
+        }
+    }
+
+    if (!batch_keys.empty()) {
+        store_->put_pages_batch(batch_keys, batch_pages, /*spill_directly_to_l4=*/false);
+    }
+
+    rec.next_pool             = static_cast<uint32_t>(rec.pool_signatures.size());
+    rec.info.total_pools      = rec.next_pool;
+    rec.info.live_pools       = rec.next_pool;
+    rec.info.tombstoned_pools = 0;
+
+    // Auto-engage KVzip if composed context >= min_tokens
+    apply_kvzip_locked(rec);
+
+    // Persist single-read hot_state.bin v2 snapshot for the composed segment
+    llama_hkv_l4_hot_state hs;
+    hs.segment_id       = new_seg;
+    hs.n_tokens         = rec.info.total_tokens;
+    hs.n_pools          = rec.info.total_pools;
+    hs.page_dtype       = store_->get_config().page_dtype;
+    hs.tombstoned_pools = rec.info.tombstone_list;
+    std::string save_err;
+    store_->save_hot_state(hs, save_err);
+
+    rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
+    out_info = rec.info;
+    contexts_[new_ctx_id] = std::move(rec);
+    return true;
+}
+
+bool llama_cls_context_manager::register_gpu_composed_context(
+        const std::vector<llama_cls_file_span> & spans,
+        const std::vector<int32_t> &                  all_tokens,
+        const std::vector<uint8_t> &                  gpu_state_bytes,
+        uint32_t                                      kpool_size,
+        bool                                          native_kpool,
+        double                                        gpu_compose_ms,
+        const llama_cls_compose_telemetry &      compose_telemetry,
+        llama_cls_context_info &                 out_info,
+        std::string &                                 err) {
+    if (!register_gpu_context(spans, all_tokens, gpu_state_bytes, kpool_size, native_kpool,
+                              /*compact_noise=*/false, /*prime_deltanet=*/compose_telemetry.deltanet_chunkwise_refresh,
+                              gpu_compose_ms, out_info, err)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = contexts_.find(out_info.context_id);
+    if (it != contexts_.end()) {
+        it->second.info.is_composed       = true;
+        it->second.info.compose_telemetry = compose_telemetry;
+        it->second.info.mode              = compose_telemetry.deltanet_chunkwise_refresh
+                ? "cacheblend_epic_deltanet_gpu"
+                : "cacheblend_epic_gpu";
+        out_info = it->second.info;
+    }
+    return true;
+}
+
+bool llama_cls_context_manager::export_context_bundle(
+        const std::string &    context_id,
+        std::vector<uint8_t> & out_bundle,
+        std::string &          err) const {
+    out_bundle.clear();
+    ctx_record rec_copy;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = contexts_.find(context_id);
+        if (it == contexts_.end()) {
+            err = "context not found for bundle export: " + context_id;
+            return false;
+        }
+        rec_copy = it->second;
+    }
+
+    // Export hot_state + all live compressed L4/L3/L2 pages
+    llama_hkv_l4_hot_state hs;
+    std::string hs_err;
+    const bool has_hs = store_->load_hot_state(rec_copy.info.segment_id, hs, hs_err);
+
+    std::vector<llama_hkv_l4_exported_page> pages;
+    store_->export_segment_pages(rec_copy.info.segment_id, pages);
+
+    std::vector<uint8_t> buf;
+    buf.reserve(4096u + rec_copy.tokens.size() * sizeof(int32_t) +
+                (has_hs ? (hs.deltanet_ssm.size() + hs.anchor_kv.size() + hs.tail_kv.size()) : 0u));
+
+    bundle_append_pod(buf, kSlcbMagic);
+    bundle_append_pod(buf, kSlcbVersion);
+    bundle_append_str(buf, rec_copy.info.context_id);
+    bundle_append_str(buf, rec_copy.info.parent_context_id);
+    bundle_append_str(buf, rec_copy.info.mode);
+
+    bundle_append_pod(buf, rec_copy.info.kpool_size);
+    bundle_append_pod(buf, rec_copy.info.total_pools);
+    bundle_append_pod(buf, rec_copy.info.live_pools);
+    bundle_append_pod(buf, rec_copy.info.tombstoned_pools);
+    bundle_append_pod(buf, rec_copy.info.total_tokens);
+    bundle_append_pod(buf, rec_copy.info.total_tokens_est);
+
+    uint32_t flags = 0;
+    if (rec_copy.info.native_kpool)     flags |= (1u << 0);
+    if (rec_copy.info.prefilled_on_gpu) flags |= (1u << 1);
+    if (rec_copy.info.compacted_noise)  flags |= (1u << 2);
+    if (rec_copy.info.deltanet_primed)  flags |= (1u << 3);
+    if (rec_copy.info.kvzip_applied)    flags |= (1u << 4);
+    if (rec_copy.info.is_composed)      flags |= (1u << 5);
+    bundle_append_pod(buf, flags);
+
+    bundle_append_pod(buf, rec_copy.info.kvzip_kept_pools);
+    bundle_append_pod(buf, rec_copy.info.kvzip_pruned_pools);
+    bundle_append_pod(buf, rec_copy.info.kvzip_ratio);
+    bundle_append_pod(buf, rec_copy.info.kvzip_recon_cosine);
+
+    // File spans
+    const uint32_t n_files = static_cast<uint32_t>(rec_copy.info.files.size());
+    bundle_append_pod(buf, n_files);
+    for (const auto & f : rec_copy.info.files) {
+        bundle_append_str(buf, f.path);
+        bundle_append_str(buf, f.content_hash);
+        bundle_append_pod(buf, f.pool_start);
+        bundle_append_pod(buf, f.pool_count);
+        bundle_append_pod(buf, f.token_est);
+        bundle_append_pod(buf, f.token_start);
+        bundle_append_pod(buf, f.token_count);
+        const uint8_t tomb = f.tombstoned ? 1u : 0u;
+        bundle_append_pod(buf, tomb);
+        const uint32_t f_ntok = static_cast<uint32_t>(f.tokens.size());
+        bundle_append_pod(buf, f_ntok);
+        if (f_ntok > 0) {
+            const auto * p = reinterpret_cast<const uint8_t *>(f.tokens.data());
+            buf.insert(buf.end(), p, p + static_cast<size_t>(f_ntok) * sizeof(int32_t));
+        }
+    }
+
+    // Tombstone list
+    const uint32_t n_tombs = static_cast<uint32_t>(rec_copy.info.tombstone_list.size());
+    bundle_append_pod(buf, n_tombs);
+    if (n_tombs > 0) {
+        const auto * p = reinterpret_cast<const uint8_t *>(rec_copy.info.tombstone_list.data());
+        buf.insert(buf.end(), p, p + static_cast<size_t>(n_tombs) * sizeof(uint32_t));
+    }
+
+    // Full tokens
+    const uint32_t n_toks = static_cast<uint32_t>(rec_copy.tokens.size());
+    bundle_append_pod(buf, n_toks);
+    if (n_toks > 0) {
+        const auto * p = reinterpret_cast<const uint8_t *>(rec_copy.tokens.data());
+        buf.insert(buf.end(), p, p + static_cast<size_t>(n_toks) * sizeof(int32_t));
+    }
+
+    // Hot state v2 payload (DeltaNet SSM + anchors + tail + metadata)
+    const uint8_t hs_present = has_hs ? 1u : 0u;
+    bundle_append_pod(buf, hs_present);
+    if (has_hs) {
+        bundle_append_pod(buf, static_cast<uint32_t>(hs.page_dtype));
+        bundle_append_pod(buf, static_cast<uint32_t>(hs.statequant_mode));
+        bundle_append_pod(buf, hs.ssm_heads);
+        bundle_append_pod(buf, hs.ssm_k_dim);
+        bundle_append_pod(buf, hs.ssm_v_dim);
+        bundle_append_pod(buf, hs.ssm_raw_bytes);
+
+        const uint64_t ssm_sz = hs.deltanet_ssm.size();
+        const uint64_t anc_sz = hs.anchor_kv.size();
+        const uint64_t tai_sz = hs.tail_kv.size();
+        bundle_append_pod(buf, ssm_sz);
+        bundle_append_pod(buf, anc_sz);
+        bundle_append_pod(buf, tai_sz);
+        if (ssm_sz) buf.insert(buf.end(), hs.deltanet_ssm.begin(), hs.deltanet_ssm.end());
+        if (anc_sz) buf.insert(buf.end(), hs.anchor_kv.begin(), hs.anchor_kv.end());
+        if (tai_sz) buf.insert(buf.end(), hs.tail_kv.begin(), hs.tail_kv.end());
+    }
+
+    // Compressed L4 pages
+    const uint32_t n_pages = static_cast<uint32_t>(pages.size());
+    bundle_append_pod(buf, n_pages);
+    for (const auto & pg : pages) {
+        bundle_append_pod(buf, pg.layer_idx);
+        bundle_append_pod(buf, pg.pool_idx);
+        const uint32_t p_sz = static_cast<uint32_t>(pg.bytes.size());
+        bundle_append_pod(buf, p_sz);
+        if (p_sz > 0) {
+            buf.insert(buf.end(), pg.bytes.begin(), pg.bytes.end());
+        }
+    }
+
+    if (buf.size() + sizeof(uint32_t) > kMaxContextBundleBytes) {
+        err = "exported context bundle exceeds 256 MiB hard cap";
+        return false;
+    }
+
+    const uint32_t crc32 = llama_statequant_crc32(buf.data(), buf.size());
+    bundle_append_pod(buf, crc32);
+
+    out_bundle = std::move(buf);
+    return true;
+}
+
+bool llama_cls_context_manager::import_context_bundle(
+        const uint8_t *               data,
+        size_t                        nbytes,
+        const std::string &           override_context_id,
+        llama_cls_context_info & out_info,
+        std::string &                 err) {
+    if (!data || nbytes < sizeof(uint32_t) * 3u) {
+        err = "bundle: empty or truncated payload";
+        return false;
+    }
+    if (nbytes > kMaxContextBundleBytes) {
+        err = "bundle: payload exceeds 256 MiB hard cap";
+        return false;
+    }
+
+    // Verify magic, version, and trailing CRC32 BEFORE any allocations!
+    uint32_t stored_crc = 0;
+    std::memcpy(&stored_crc, data + nbytes - sizeof(uint32_t), sizeof(uint32_t));
+    const size_t body_len = nbytes - sizeof(uint32_t);
+    const uint32_t calc_crc = llama_statequant_crc32(data, body_len);
+    if (stored_crc != calc_crc) {
+        err = "bundle: CRC32 checksum mismatch (corrupt bundle)";
+        return false;
+    }
+
+    size_t off = 0;
+    uint32_t magic = 0, version = 0;
+    if (!bundle_read_pod(data, body_len, off, magic) ||
+        !bundle_read_pod(data, body_len, off, version) ||
+        magic != kSlcbMagic || version != kSlcbVersion) {
+        err = "bundle: invalid SLCB magic or unsupported version";
+        return false;
+    }
+
+    ctx_record rec;
+    uint32_t flags = 0;
+    if (!bundle_read_str(data, body_len, off, rec.info.context_id) ||
+        !bundle_read_str(data, body_len, off, rec.info.parent_context_id) ||
+        !bundle_read_str(data, body_len, off, rec.info.mode) ||
+        !bundle_read_pod(data, body_len, off, rec.info.kpool_size) ||
+        !bundle_read_pod(data, body_len, off, rec.info.total_pools) ||
+        !bundle_read_pod(data, body_len, off, rec.info.live_pools) ||
+        !bundle_read_pod(data, body_len, off, rec.info.tombstoned_pools) ||
+        !bundle_read_pod(data, body_len, off, rec.info.total_tokens) ||
+        !bundle_read_pod(data, body_len, off, rec.info.total_tokens_est) ||
+        !bundle_read_pod(data, body_len, off, flags) ||
+        !bundle_read_pod(data, body_len, off, rec.info.kvzip_kept_pools) ||
+        !bundle_read_pod(data, body_len, off, rec.info.kvzip_pruned_pools) ||
+        !bundle_read_pod(data, body_len, off, rec.info.kvzip_ratio) ||
+        !bundle_read_pod(data, body_len, off, rec.info.kvzip_recon_cosine)) {
+        err = "bundle: truncated header metadata";
+        return false;
+    }
+
+    rec.info.kpool_size       = std::max<uint32_t>(1u, rec.info.kpool_size);
+    rec.info.native_kpool     = (flags & (1u << 0)) != 0;
+    rec.info.prefilled_on_gpu = (flags & (1u << 1)) != 0;
+    rec.info.compacted_noise  = (flags & (1u << 2)) != 0;
+    rec.info.deltanet_primed  = (flags & (1u << 3)) != 0;
+    rec.info.kvzip_applied    = (flags & (1u << 4)) != 0;
+    rec.info.is_composed      = (flags & (1u << 5)) != 0;
+
+    // File spans (overflow-safe bounds check on every field)
+    uint32_t n_files = 0;
+    if (!bundle_read_pod(data, body_len, off, n_files) || n_files > kMaxBundleFiles) {
+        err = "bundle: invalid file span count";
+        return false;
+    }
+    rec.info.files.reserve(n_files);
+    for (uint32_t i = 0; i < n_files; ++i) {
+        llama_cls_file_span f;
+        uint8_t tomb = 0;
+        uint32_t f_ntok = 0;
+        if (!bundle_read_str(data, body_len, off, f.path) ||
+            !bundle_read_str(data, body_len, off, f.content_hash) ||
+            !bundle_read_pod(data, body_len, off, f.pool_start) ||
+            !bundle_read_pod(data, body_len, off, f.pool_count) ||
+            !bundle_read_pod(data, body_len, off, f.token_est) ||
+            !bundle_read_pod(data, body_len, off, f.token_start) ||
+            !bundle_read_pod(data, body_len, off, f.token_count) ||
+            !bundle_read_pod(data, body_len, off, tomb) ||
+            !bundle_read_pod(data, body_len, off, f_ntok) ||
+            f_ntok > kMaxBundleTokens) {
+            err = "bundle: corrupt file span metadata";
+            return false;
+        }
+        const size_t tok_bytes = static_cast<size_t>(f_ntok) * sizeof(int32_t);
+        if (tok_bytes > body_len - off) {
+            err = "bundle: file span tokens exceed payload";
+            return false;
+        }
+        f.tombstoned = (tomb != 0);
+        if (f_ntok > 0) {
+            f.tokens.resize(f_ntok);
+            std::memcpy(f.tokens.data(), data + off, tok_bytes);
+            off += tok_bytes;
+        }
+        rec.info.files.push_back(std::move(f));
+    }
+
+    // Tombstone list
+    uint32_t n_tombs = 0;
+    if (!bundle_read_pod(data, body_len, off, n_tombs) || n_tombs > kMaxBundlePages) {
+        err = "bundle: invalid tombstone count";
+        return false;
+    }
+    const size_t tomb_bytes = static_cast<size_t>(n_tombs) * sizeof(uint32_t);
+    if (tomb_bytes > body_len - off) {
+        err = "bundle: tombstone array exceeds payload";
+        return false;
+    }
+    if (n_tombs > 0) {
+        rec.info.tombstone_list.resize(n_tombs);
+        std::memcpy(rec.info.tombstone_list.data(), data + off, tomb_bytes);
+        off += tomb_bytes;
+    }
+
+    // Full tokens
+    uint32_t n_toks = 0;
+    if (!bundle_read_pod(data, body_len, off, n_toks) || n_toks > kMaxBundleTokens) {
+        err = "bundle: invalid token count";
+        return false;
+    }
+    const size_t all_tok_bytes = static_cast<size_t>(n_toks) * sizeof(int32_t);
+    if (all_tok_bytes > body_len - off) {
+        err = "bundle: token array exceeds payload";
+        return false;
+    }
+    if (n_toks > 0) {
+        rec.tokens.resize(n_toks);
+        std::memcpy(rec.tokens.data(), data + off, all_tok_bytes);
+        off += all_tok_bytes;
+    }
+
+    // Hot state v2 section
+    uint8_t hs_present = 0;
+    if (!bundle_read_pod(data, body_len, off, hs_present)) {
+        err = "bundle: truncated hot_state flag";
+        return false;
+    }
+    llama_hkv_l4_hot_state hs;
+    if (hs_present != 0) {
+        uint32_t dtype_u32 = 0, sq_u32 = 0;
+        uint64_t ssm_sz = 0, anc_sz = 0, tai_sz = 0;
+        if (!bundle_read_pod(data, body_len, off, dtype_u32) ||
+            !bundle_read_pod(data, body_len, off, sq_u32) ||
+            !bundle_read_pod(data, body_len, off, hs.ssm_heads) ||
+            !bundle_read_pod(data, body_len, off, hs.ssm_k_dim) ||
+            !bundle_read_pod(data, body_len, off, hs.ssm_v_dim) ||
+            !bundle_read_pod(data, body_len, off, hs.ssm_raw_bytes) ||
+            !bundle_read_pod(data, body_len, off, ssm_sz) ||
+            !bundle_read_pod(data, body_len, off, anc_sz) ||
+            !bundle_read_pod(data, body_len, off, tai_sz)) {
+            err = "bundle: truncated hot_state header";
+            return false;
+        }
+        hs.page_dtype      = static_cast<llama_hkv_page_dtype>(dtype_u32);
+        hs.statequant_mode = static_cast<llama_statequant_mode>(sq_u32);
+
+        if (ssm_sz > static_cast<uint64_t>(body_len - off)) {
+            err = "bundle: hot_state ssm exceeds payload";
+            return false;
+        }
+        hs.deltanet_ssm.assign(data + off, data + off + static_cast<size_t>(ssm_sz));
+        off += static_cast<size_t>(ssm_sz);
+
+        if (anc_sz > static_cast<uint64_t>(body_len - off)) {
+            err = "bundle: hot_state anchor exceeds payload";
+            return false;
+        }
+        hs.anchor_kv.assign(data + off, data + off + static_cast<size_t>(anc_sz));
+        off += static_cast<size_t>(anc_sz);
+
+        if (tai_sz > static_cast<uint64_t>(body_len - off)) {
+            err = "bundle: hot_state tail exceeds payload";
+            return false;
+        }
+        hs.tail_kv.assign(data + off, data + off + static_cast<size_t>(tai_sz));
+        off += static_cast<size_t>(tai_sz);
+        rec.info.hot_state_bytes = hs.deltanet_ssm.size();
+    }
+
+    // Compressed L4 pages
+    uint32_t n_pages = 0;
+    if (!bundle_read_pod(data, body_len, off, n_pages) || n_pages > kMaxBundlePages) {
+        err = "bundle: invalid page count";
+        return false;
+    }
+    std::vector<llama_hkv_l4_exported_page> imported_pages;
+    imported_pages.reserve(n_pages);
+    for (uint32_t i = 0; i < n_pages; ++i) {
+        llama_hkv_l4_exported_page pg;
+        uint32_t p_sz = 0;
+        if (!bundle_read_pod(data, body_len, off, pg.layer_idx) ||
+            !bundle_read_pod(data, body_len, off, pg.pool_idx) ||
+            !bundle_read_pod(data, body_len, off, p_sz) ||
+            p_sz > kMaxBundlePageBytes ||
+            p_sz > body_len - off) {
+            err = "bundle: corrupt L4 page entry";
+            return false;
+        }
+        pg.bytes.assign(data + off, data + off + p_sz);
+        off += p_sz;
+        imported_pages.push_back(std::move(pg));
+    }
+
+    if (!override_context_id.empty() && !is_safe_cls_context_id(override_context_id)) {
+        err = "bundle: invalid override context_id";
+        return false;
+    }
+    if (!rec.info.context_id.empty() && !is_safe_cls_context_id(rec.info.context_id)) {
+        err = "bundle: invalid embedded context_id";
+        return false;
+    }
+    if (!rec.info.parent_context_id.empty() && !is_safe_cls_context_id(rec.info.parent_context_id)) {
+        err = "bundle: invalid embedded parent_context_id";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::string final_ctx_id = override_context_id;
+    if (final_ctx_id.empty()) {
+        final_ctx_id = !rec.info.context_id.empty() ? rec.info.context_id : ("ctx_" + std::to_string(next_ctx_num_++));
+    }
+    if (!is_safe_cls_context_id(final_ctx_id)) {
+        err = "bundle: invalid final context_id";
+        return false;
+    }
+    const uint64_t new_seg = store_->create_segment(0);
+
+    rec.info.context_id        = final_ctx_id;
+    rec.info.segment_id        = new_seg;
+    rec.info.parent_segment_id = 0;
+    rec.next_pool              = rec.info.total_pools;
+
+    if (!rec.info.tombstone_list.empty()) {
+        store_->tombstone_pools(new_seg, rec.info.tombstone_list);
+    }
+
+    // Batch-write imported pages into local HKV-L4 store (uses io_uring when active!)
+    if (!imported_pages.empty()) {
+        std::vector<llama_hkv_l4_page_key> keys;
+        std::vector<std::vector<uint8_t>>       payloads;
+        keys.reserve(imported_pages.size());
+        payloads.reserve(imported_pages.size());
+        for (auto & pg : imported_pages) {
+            keys.push_back({ new_seg, pg.layer_idx, pg.pool_idx });
+            payloads.push_back(std::move(pg.bytes));
+        }
+        store_->put_pages_batch(keys, payloads, /*spill_directly_to_l4=*/true);
+    }
+
+    if (hs_present != 0) {
+        hs.segment_id        = new_seg;
+        hs.parent_segment_id = 0;
+        hs.n_tokens          = std::max(rec.info.total_tokens, rec.info.total_tokens_est);
+        hs.n_pools           = rec.info.total_pools;
+        hs.tombstoned_pools  = rec.info.tombstone_list;
+        std::string save_err;
+        if (!store_->save_hot_state(hs, save_err)) {
+            err = "bundle: failed to persist imported hot_state.bin: " + save_err;
+            return false;
+        }
+    }
+
+    rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
+    out_info = rec.info;
+    contexts_[final_ctx_id] = std::move(rec);
     return true;
 }
 

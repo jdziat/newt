@@ -18,6 +18,12 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__)
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -120,6 +126,266 @@ bool pwrite_all(int fd, const void * src, size_t nbytes, uint64_t offset) {
 } // namespace
 
 //
+// Direct-syscall Linux io_uring batched I/O helper (zero liburing link dependency;
+// cleanly falls back to pread/pwrite when unavailable or blocked by seccomp).
+//
+
+struct llama_hkv_l4_store::io_uring_ctx {
+    struct op_desc {
+        uint8_t * buf    = nullptr;
+        size_t    len    = 0;
+        uint64_t  offset = 0;
+    };
+
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+    int       ring_fd      = -1;
+    void *    sq_ptr       = MAP_FAILED;
+    size_t    sq_ring_sz   = 0;
+    void *    cq_ptr       = MAP_FAILED;
+    size_t    cq_ring_sz   = 0;
+    bool      single_mmap  = false;
+    struct io_uring_sqe * sqes    = nullptr;
+    size_t                sqes_sz = 0;
+
+    uint32_t * sq_head      = nullptr;
+    uint32_t * sq_tail      = nullptr;
+    uint32_t * sq_ring_mask = nullptr;
+    uint32_t * sq_array     = nullptr;
+    uint32_t   sq_entries   = 0;
+
+    uint32_t * cq_head      = nullptr;
+    uint32_t * cq_tail      = nullptr;
+    uint32_t * cq_ring_mask = nullptr;
+    struct io_uring_cqe * cqes = nullptr;
+    bool       poisoned     = false;
+
+    ~io_uring_ctx() {
+        close_ring();
+    }
+
+    void close_ring() {
+        if (sqes && sqes != MAP_FAILED) {
+            ::munmap(sqes, sqes_sz);
+            sqes = nullptr;
+        }
+        if (!single_mmap && cq_ptr != MAP_FAILED) {
+            ::munmap(cq_ptr, cq_ring_sz);
+            cq_ptr = MAP_FAILED;
+        }
+        if (sq_ptr != MAP_FAILED) {
+            ::munmap(sq_ptr, sq_ring_sz);
+            sq_ptr = MAP_FAILED;
+            if (single_mmap) cq_ptr = MAP_FAILED;
+        }
+        if (ring_fd >= 0) {
+            ::close(ring_fd);
+            ring_fd = -1;
+        }
+    }
+
+    bool init(uint32_t entries = 64) {
+        struct io_uring_params p;
+        std::memset(&p, 0, sizeof(p));
+        const long fd = ::syscall(__NR_io_uring_setup, entries, &p);
+        if (fd < 0) {
+            return false;
+        }
+        ring_fd = static_cast<int>(fd);
+
+        sq_ring_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+        cq_ring_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+        single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
+        if (single_mmap) {
+            const size_t max_sz = std::max(sq_ring_sz, cq_ring_sz);
+            sq_ring_sz = max_sz;
+            cq_ring_sz = max_sz;
+        }
+
+        sq_ptr = ::mmap(nullptr, sq_ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
+        if (sq_ptr == MAP_FAILED) {
+            close_ring();
+            return false;
+        }
+        if (single_mmap) {
+            cq_ptr = sq_ptr;
+        } else {
+            cq_ptr = ::mmap(nullptr, cq_ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
+            if (cq_ptr == MAP_FAILED) {
+                close_ring();
+                return false;
+            }
+        }
+
+        sqes_sz = p.sq_entries * sizeof(struct io_uring_sqe);
+        void * sqe_map = ::mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQES);
+        if (sqe_map == MAP_FAILED) {
+            close_ring();
+            return false;
+        }
+        sqes = static_cast<struct io_uring_sqe *>(sqe_map);
+
+        auto * sq_base = static_cast<uint8_t *>(sq_ptr);
+        auto * cq_base = static_cast<uint8_t *>(cq_ptr);
+        sq_head      = reinterpret_cast<uint32_t *>(sq_base + p.sq_off.head);
+        sq_tail      = reinterpret_cast<uint32_t *>(sq_base + p.sq_off.tail);
+        sq_ring_mask = reinterpret_cast<uint32_t *>(sq_base + p.sq_off.ring_mask);
+        sq_array     = reinterpret_cast<uint32_t *>(sq_base + p.sq_off.array);
+        sq_entries   = p.sq_entries;
+
+        cq_head      = reinterpret_cast<uint32_t *>(cq_base + p.cq_off.head);
+        cq_tail      = reinterpret_cast<uint32_t *>(cq_base + p.cq_off.tail);
+        cq_ring_mask = reinterpret_cast<uint32_t *>(cq_base + p.cq_off.ring_mask);
+        cqes         = reinterpret_cast<struct io_uring_cqe *>(cq_base + p.cq_off.cqes);
+        return true;
+    }
+
+    // Drain all remaining in-flight CQEs (`reaped < submitted_total`) before returning on error
+    // so kernel async DMA NEVER touches caller-owned buffers after return!
+    void drain_inflight_cqes(size_t submitted_total, size_t & reaped) {
+        if (ring_fd < 0 || !cq_head || !cq_tail || !cq_ring_mask || !cqes) {
+            return;
+        }
+        const uint32_t cmask = *cq_ring_mask;
+        auto reap_available = [&]() {
+            uint32_t head = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+            const uint32_t ctail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            while (head != ctail && reaped < submitted_total) {
+                ++head;
+                ++reaped;
+            }
+            __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+        };
+
+        reap_available();
+        while (reaped < submitted_total) {
+            const uint32_t remaining = static_cast<uint32_t>(submitted_total - reaped);
+            long dr = 0;
+            do {
+                dr = ::syscall(__NR_io_uring_enter, ring_fd, 0u, remaining, IORING_ENTER_GETEVENTS, nullptr, 0);
+            } while (dr < 0 && errno == EINTR);
+            reap_available();
+            if (dr < 0) {
+                break;
+            }
+        }
+    }
+
+    bool submit_batch(int fd, bool is_write, const std::vector<op_desc> & ops, uint64_t & out_batches, uint64_t & out_ops) {
+        if (poisoned || ring_fd < 0 || fd < 0 || ops.empty()) {
+            return false;
+        }
+        // Validate ALL ops up front before modifying sqes or sq_tail
+        for (const auto & op : ops) {
+            if (!op.buf || op.len == 0 || op.len > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+                return false;
+            }
+        }
+
+        const uint32_t smask = *sq_ring_mask;
+        const uint32_t cmask = *cq_ring_mask;
+        const size_t   chunk_max = std::max<size_t>(1u, static_cast<size_t>(sq_entries));
+
+        size_t pos = 0;
+        while (pos < ops.size()) {
+            const size_t count = std::min(chunk_max, ops.size() - pos);
+            uint32_t tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+
+            for (size_t i = 0; i < count; ++i) {
+                const auto & op = ops[pos + i];
+                const uint32_t slot = tail & smask;
+                struct io_uring_sqe & sqe = sqes[slot];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode    = is_write ? IORING_OP_WRITE : IORING_OP_READ;
+                sqe.fd        = fd;
+                sqe.off       = op.offset;
+                sqe.addr      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(op.buf));
+                sqe.len       = static_cast<uint32_t>(op.len);
+                sqe.user_data = static_cast<uint64_t>(pos + i);
+                sq_array[slot] = slot;
+                ++tail;
+            }
+            __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
+
+            // Submit and wait for all `count` completions in this batch, tracking `submitted_total`
+            size_t   submitted_total = 0;
+            size_t   reaped          = 0;
+            uint32_t to_submit       = static_cast<uint32_t>(count);
+            bool     batch_ok        = true;
+
+            while (reaped < count) {
+                const uint32_t min_complete = (to_submit > 0)
+                        ? static_cast<uint32_t>(count - reaped)
+                        : static_cast<uint32_t>(submitted_total > reaped ? (submitted_total - reaped) : 0u);
+                long r = 0;
+                do {
+                    r = ::syscall(__NR_io_uring_enter, ring_fd, to_submit, min_complete, IORING_ENTER_GETEVENTS, nullptr, 0);
+                } while (r < 0 && errno == EINTR);
+                if (r < 0) {
+                    // MUST drain any already-submitted in-flight CQEs before returning so kernel DMA
+                    // never touches caller buffers after return, then poison & close the ring!
+                    drain_inflight_cqes(submitted_total, reaped);
+                    poisoned = true;
+                    close_ring();
+                    return false;
+                }
+                const uint32_t just_submitted = static_cast<uint32_t>(std::min<long>(r, static_cast<long>(to_submit)));
+                submitted_total += static_cast<size_t>(just_submitted);
+                to_submit       -= just_submitted;
+
+                const size_t reaped_before = reaped;
+                uint32_t head = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+                const uint32_t ctail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+                while (head != ctail && reaped < count) {
+                    const struct io_uring_cqe & cqe = cqes[head & cmask];
+                    const size_t op_idx = static_cast<size_t>(cqe.user_data);
+                    if (op_idx < ops.size()) {
+                        const auto & op = ops[op_idx];
+                        if (cqe.res < 0) {
+                            // Clean fallback for individual op on e.g. O_DIRECT / EAGAIN quirk
+                            const bool fb_ok = is_write
+                                    ? pwrite_all(fd, op.buf, op.len, op.offset)
+                                    : pread_all(fd, op.buf, op.len, op.offset);
+                            if (!fb_ok) batch_ok = false;
+                        } else if (static_cast<size_t>(cqe.res) < op.len) {
+                            // Complete remaining tail bytes cleanly
+                            const size_t done = static_cast<size_t>(cqe.res);
+                            const bool fb_ok = is_write
+                                    ? pwrite_all(fd, op.buf + done, op.len - done, op.offset + done)
+                                    : pread_all(fd, op.buf + done, op.len - done, op.offset + done);
+                            if (!fb_ok) batch_ok = false;
+                        }
+                    }
+                    ++head;
+                    ++reaped;
+                }
+                __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+
+                // Guard against stalled partial-submit ring state: drain & poison if zero progress
+                if (just_submitted == 0 && reaped == reaped_before) {
+                    drain_inflight_cqes(submitted_total, reaped);
+                    poisoned = true;
+                    close_ring();
+                    return false;
+                }
+            }
+
+            if (!batch_ok) {
+                return false;
+            }
+            ++out_batches;
+            out_ops += static_cast<uint64_t>(count);
+            pos += count;
+        }
+        return true;
+    }
+#else
+    bool poisoned = false;
+    bool init(uint32_t = 64) { return false; }
+    bool submit_batch(int, bool, const std::vector<op_desc> &, uint64_t &, uint64_t &) { return false; }
+#endif
+};
+
+//
 // Level-2 DC-Box Super-Box
 //
 
@@ -209,6 +475,7 @@ llama_hkv_l4_store::llama_hkv_l4_store(const llama_hkv_l4_config & cfg)
 }
 
 llama_hkv_l4_store::~llama_hkv_l4_store() {
+    io_uring_.reset();
 #if defined(__linux__) || defined(__APPLE__)
     if (l4_fd_ >= 0) {
         ::close(l4_fd_);
@@ -228,6 +495,20 @@ void llama_hkv_l4_store::init_l4_backing_locked() {
         return;
     }
 
+    auto try_init_io_uring = [&]() {
+        if (!cfg_.prefer_io_uring) {
+            io_uring_active_ = false;
+            return;
+        }
+        auto ring = std::make_unique<io_uring_ctx>();
+        if (ring->init(64)) {
+            io_uring_        = std::move(ring);
+            io_uring_active_ = true;
+        } else {
+            io_uring_active_ = false;
+        }
+    };
+
 #if defined(__linux__) || defined(__APPLE__)
     const std::string slab_path = (fs::path(cfg_.l4_dir) / "pages_l4.slab").string();
     int flags = O_RDWR | O_CREAT | O_TRUNC;
@@ -243,6 +524,7 @@ void llama_hkv_l4_store::init_l4_backing_locked() {
                     l4_fd_           = fd;
                     l4_online_       = true;
                     o_direct_active_ = true;
+                    try_init_io_uring();
                     return;
                 }
             }
@@ -255,6 +537,7 @@ void llama_hkv_l4_store::init_l4_backing_locked() {
         l4_fd_           = fd;
         l4_online_       = true;
         o_direct_active_ = false;
+        try_init_io_uring();
     }
 #endif
 }
@@ -479,7 +762,73 @@ bool llama_hkv_l4_store::read_extent_from_l4_locked(
         return false;
     }
     ++l4_pread_calls_;
+    if (io_uring_active_ && io_uring_) {
+        std::vector<io_uring_ctx::op_desc> ops(1);
+        ops[0] = { aligned_dst, aligned_len, offset };
+        if (io_uring_->submit_batch(l4_fd_, /*is_write=*/false, ops, io_uring_batches_, io_uring_ops_)) {
+            return true;
+        }
+        if (io_uring_->poisoned) {
+            io_uring_active_ = false;
+            io_uring_.reset();
+        }
+    }
     return pread_all(l4_fd_, aligned_dst, aligned_len, offset);
+}
+
+bool llama_hkv_l4_store::read_extents_batch_from_l4_locked(const std::vector<l4_io_op> & ops) {
+    if (!l4_online_ || l4_fd_ < 0 || ops.empty()) {
+        return false;
+    }
+    if (io_uring_active_ && io_uring_) {
+        std::vector<io_uring_ctx::op_desc> uops;
+        uops.reserve(ops.size());
+        for (const auto & op : ops) {
+            uops.push_back({ op.buf, op.len, op.offset });
+        }
+        if (io_uring_->submit_batch(l4_fd_, /*is_write=*/false, uops, io_uring_batches_, io_uring_ops_)) {
+            l4_pread_calls_ += static_cast<uint64_t>(ops.size());
+            return true;
+        }
+        if (io_uring_->poisoned) {
+            io_uring_active_ = false;
+            io_uring_.reset();
+        }
+    }
+    bool all_ok = true;
+    for (const auto & op : ops) {
+        ++l4_pread_calls_;
+        if (!pread_all(l4_fd_, op.buf, op.len, op.offset)) {
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+bool llama_hkv_l4_store::write_extents_batch_to_l4_locked(const std::vector<l4_io_op> & ops) {
+    if (!l4_online_ || l4_fd_ < 0 || ops.empty()) {
+        return false;
+    }
+    if (io_uring_active_ && io_uring_) {
+        std::vector<io_uring_ctx::op_desc> uops;
+        uops.reserve(ops.size());
+        for (const auto & op : ops) {
+            uops.push_back({ op.buf, op.len, op.offset });
+        }
+        if (io_uring_->submit_batch(l4_fd_, /*is_write=*/true, uops, io_uring_batches_, io_uring_ops_)) {
+            return true;
+        }
+        if (io_uring_->poisoned) {
+            io_uring_active_ = false;
+            io_uring_.reset();
+        }
+    }
+    for (const auto & op : ops) {
+        if (!pwrite_all(l4_fd_, op.buf, op.len, op.offset)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void llama_hkv_l4_store::enforce_l3_budget_locked() {
@@ -572,6 +921,143 @@ bool llama_hkv_l4_store::put_page(
     e.bytes.assign(data, data + nbytes);
     e.pinned_l2 = pin_l2;
     insert_l2_locked(std::move(e));
+    return true;
+}
+
+size_t llama_hkv_l4_store::put_pages_batch(
+        const std::vector<llama_hkv_l4_page_key> & keys,
+        const std::vector<std::vector<uint8_t>> &       pages,
+        bool                                            spill_directly_to_l4) {
+    const size_t n = std::min(keys.size(), pages.size());
+    if (n == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+
+    if (!spill_directly_to_l4 || !l4_online_ || l4_fd_ < 0) {
+        size_t ok = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (pages[i].empty()) continue;
+            page_entry e;
+            e.key       = keys[i];
+            e.bytes     = pages[i];
+            e.pinned_l2 = false;
+            insert_l2_locked(std::move(e));
+            ++ok;
+        }
+        return ok;
+    }
+
+    // Direct batched L4 slab write via Linux io_uring (with automatic pwrite fallback)
+    struct pending_write {
+        size_t       src_idx;
+        uint64_t     file_offset;
+        uint32_t     payload_bytes;
+        uint32_t     aligned_bytes;
+    };
+    std::vector<pending_write> pending;
+    pending.reserve(n);
+    size_t total_aligned = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        if (pages[i].empty()) continue;
+        const size_t al = align_up(pages[i].size(), cfg_.page_align_bytes);
+        if (pages[i].size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
+            al > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+            continue;
+        }
+        pending.push_back({
+            i,
+            l4_write_cursor_ + total_aligned,
+            static_cast<uint32_t>(pages[i].size()),
+            static_cast<uint32_t>(al)
+        });
+        total_aligned += al;
+    }
+    if (pending.empty()) {
+        return 0;
+    }
+
+    aligned_buffer slab_buf(cfg_.page_align_bytes, total_aligned);
+    if (!slab_buf.ptr) {
+        return 0;
+    }
+    std::vector<l4_io_op> ops;
+    ops.reserve(pending.size());
+    size_t buf_off = 0;
+    for (const auto & pw : pending) {
+        const auto & src = pages[pw.src_idx];
+        std::memcpy(slab_buf.ptr + buf_off, src.data(), pw.payload_bytes);
+        if (pw.aligned_bytes > pw.payload_bytes) {
+            std::memset(slab_buf.ptr + buf_off + pw.payload_bytes, 0, pw.aligned_bytes - pw.payload_bytes);
+        }
+        ops.push_back({ slab_buf.ptr + buf_off, pw.aligned_bytes, pw.file_offset });
+        buf_off += pw.aligned_bytes;
+    }
+
+    if (!write_extents_batch_to_l4_locked(ops)) {
+        return 0;
+    }
+    l4_write_cursor_ += total_aligned;
+    for (const auto & pw : pending) {
+        l4_dir_map_[keys[pw.src_idx]] = l4_disk_loc{ pw.file_offset, pw.payload_bytes, pw.aligned_bytes };
+    }
+    return pending.size();
+}
+
+bool llama_hkv_l4_store::export_segment_pages(
+        uint64_t                                       segment_id,
+        std::vector<llama_hkv_l4_exported_page> & out_pages) {
+    out_pages.clear();
+    std::vector<llama_hkv_l4_page_key> keys_to_fetch;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        std::vector<uint64_t> lineage;
+        uint64_t cur = segment_id;
+        for (int depth = 0; cur != 0 && depth < 64; ++depth) {
+            lineage.push_back(cur);
+            auto pit = seg_parents_.find(cur);
+            cur = (pit == seg_parents_.end()) ? 0 : pit->second;
+        }
+        std::unordered_set<uint64_t> lineage_set(lineage.begin(), lineage.end());
+
+        // Map (layer_idx, pool_idx) -> newest segment_id in lineage
+        std::unordered_map<uint64_t, llama_hkv_l4_page_key> unique_pages;
+        auto consider = [&](const llama_hkv_l4_page_key & k) {
+            if (!lineage_set.count(k.segment_id)) return;
+            if (is_tombstoned_locked(segment_id, k.pool_idx)) return;
+            const uint64_t lp = (static_cast<uint64_t>(k.layer_idx) << 32) | static_cast<uint64_t>(k.pool_idx);
+            auto it = unique_pages.find(lp);
+            if (it == unique_pages.end() || k.segment_id > it->second.segment_id) {
+                unique_pages[lp] = llama_hkv_l4_page_key{ segment_id, k.layer_idx, k.pool_idx };
+            }
+        };
+        for (const auto & kv : l2_map_) consider(kv.first);
+        for (const auto & kv : l3_map_) consider(kv.first);
+        for (const auto & kv : l4_dir_map_) consider(kv.first);
+
+        keys_to_fetch.reserve(unique_pages.size());
+        for (const auto & kv : unique_pages) {
+            keys_to_fetch.push_back(kv.second);
+        }
+        std::sort(keys_to_fetch.begin(), keys_to_fetch.end(), [](const auto & a, const auto & b) {
+            if (a.layer_idx != b.layer_idx) return a.layer_idx < b.layer_idx;
+            return a.pool_idx < b.pool_idx;
+        });
+    }
+
+    if (keys_to_fetch.empty()) {
+        return true;
+    }
+
+    std::vector<std::vector<uint8_t>> payloads;
+    fetch_pages_coalesced(keys_to_fetch, payloads);
+    out_pages.reserve(keys_to_fetch.size());
+    for (size_t i = 0; i < keys_to_fetch.size(); ++i) {
+        if (!payloads[i].empty()) {
+            out_pages.push_back({ keys_to_fetch[i].layer_idx, keys_to_fetch[i].pool_idx, std::move(payloads[i]) });
+        }
+    }
     return true;
 }
 
@@ -668,7 +1154,17 @@ size_t llama_hkv_l4_store::fetch_pages_coalesced(
         return a.loc.file_offset < b.loc.file_offset;
     });
 
+    // Build 256 KiB coalesced extents and submit ALL extents in a single io_uring batch!
+    struct extent_plan {
+        uint64_t ext_start;
+        size_t   ext_len;
+        size_t   miss_begin;
+        size_t   miss_end;
+        size_t   buf_off;
+    };
+    std::vector<extent_plan> extents;
     const size_t max_extent = cfg_.coalesce_extent_bytes;
+    size_t total_ext_bytes = 0;
     size_t idx = 0;
     while (idx < misses.size()) {
         const uint64_t ext_start = misses[idx].loc.file_offset;
@@ -686,17 +1182,34 @@ size_t llama_hkv_l4_store::fetch_pages_coalesced(
         }
 
         const size_t ext_len = static_cast<size_t>(ext_end - ext_start);
-        aligned_buffer ext_buf(cfg_.page_align_bytes, ext_len);
-        if (ext_buf.ptr && read_extent_from_l4_locked(ext_start, ext_len, ext_buf.ptr)) {
-            if (end_idx - idx > 1) {
-                l4_pages_coalesced_ += static_cast<uint64_t>(end_idx - idx);
+        extents.push_back({ ext_start, ext_len, idx, end_idx, total_ext_bytes });
+        total_ext_bytes += align_up(ext_len, cfg_.page_align_bytes);
+        idx = end_idx;
+    }
+
+    aligned_buffer batch_buf(cfg_.page_align_bytes, total_ext_bytes);
+    if (!batch_buf.ptr) {
+        return found;
+    }
+
+    std::vector<l4_io_op> io_ops;
+    io_ops.reserve(extents.size());
+    for (const auto & ep : extents) {
+        io_ops.push_back({ batch_buf.ptr + ep.buf_off, ep.ext_len, ep.ext_start });
+    }
+
+    if (read_extents_batch_from_l4_locked(io_ops)) {
+        for (const auto & ep : extents) {
+            if (ep.miss_end - ep.miss_begin > 1) {
+                l4_pages_coalesced_ += static_cast<uint64_t>(ep.miss_end - ep.miss_begin);
             }
-            for (size_t j = idx; j < end_idx; ++j) {
+            const uint8_t * ext_ptr = batch_buf.ptr + ep.buf_off;
+            for (size_t j = ep.miss_begin; j < ep.miss_end; ++j) {
                 const auto & m = misses[j];
-                const size_t rel = static_cast<size_t>(m.loc.file_offset - ext_start);
+                const size_t rel = static_cast<size_t>(m.loc.file_offset - ep.ext_start);
                 std::vector<uint8_t> payload(
-                        ext_buf.ptr + rel,
-                        ext_buf.ptr + rel + m.loc.payload_bytes);
+                        ext_ptr + rel,
+                        ext_ptr + rel + m.loc.payload_bytes);
                 out_pages[m.req_idx] = payload;
 
                 page_entry promoted;
@@ -709,7 +1222,6 @@ size_t llama_hkv_l4_store::fetch_pages_coalesced(
                 ++found;
             }
         }
-        idx = end_idx;
     }
 
     return found;
@@ -927,6 +1439,12 @@ bool llama_hkv_l4_store::save_hot_state_v1_compat(
     std::lock_guard<std::mutex> lk(mtx_);
     if (cfg_.l4_dir.empty()) {
         err = "hkv-l4: l4_dir is not configured";
+        return false;
+    }
+    if (state.statequant_mode != LLAMA_STATEQUANT_OFF ||
+        (!state.deltanet_ssm.empty() &&
+         llama_statequant_is_blob(state.deltanet_ssm.data(), state.deltanet_ssm.size()))) {
+        err = "hkv-l4: v1 hot_state format does not support StateQuant-compressed SSM payloads (use SLHS v2)";
         return false;
     }
 
@@ -1297,6 +1815,7 @@ llama_hkv_l4_stats llama_hkv_l4_store::get_stats() const {
     llama_hkv_l4_stats st;
     st.l4_online            = l4_online_;
     st.o_direct_active      = o_direct_active_;
+    st.io_uring_active      = io_uring_active_;
     st.l2_active_vram_bytes = pinned_vram_bytes_ + l2_pages_bytes_;
     st.l2_budget_bytes      = cfg_.l2_vram_budget_bytes;
     st.l3_resident_bytes    = l3_pages_bytes_;
@@ -1317,6 +1836,8 @@ llama_hkv_l4_stats llama_hkv_l4_store::get_stats() const {
     st.l4_hits              = l4_hits_;
     st.l4_pread_calls       = l4_pread_calls_;
     st.l4_pages_coalesced   = l4_pages_coalesced_;
+    st.io_uring_batches     = io_uring_batches_;
+    st.io_uring_ops         = io_uring_ops_;
     st.l2_evictions         = l2_evictions_;
     st.l3_evictions         = l3_evictions_;
     st.dc_boxes_pruned          = dc_boxes_pruned_;

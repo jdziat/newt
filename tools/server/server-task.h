@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "llama.h"
+#include "sampling.h"
 
 #include <string>
 #include <unordered_set>
@@ -37,6 +38,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_CLS_PREFILL,
     SERVER_TASK_TYPE_CLS_UPDATE_DIFF,
     SERVER_TASK_TYPE_CLS_EVICT,
+    SERVER_TASK_TYPE_CLS_COMPOSE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -58,6 +60,7 @@ enum stop_type {
     STOP_TYPE_LIMIT_CONTEXT,     // Context is full and context shifting is disabled.
     STOP_TYPE_LIMIT_INDENTATION, // A generated line does not meet the minimum indentation.
     STOP_TYPE_LIMIT_TIME,        // Generation time limit reached at a newline.
+    STOP_TYPE_PRUNED,            // DeepConf online confidence pruning.
 };
 
 enum server_control_action {
@@ -109,6 +112,13 @@ struct task_params {
 
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
+    bool return_confidence   = false;
+
+    // Hybrid-CLS-v3: Dual-Mode DeepConf reasoning compression controls
+    float   deepconf_brake_threshold    = 0.0f; // 0 = disabled; opt-in via request or LLAMA_DEEPCONF_BRAKE
+    int32_t deepconf_min_think_tokens   = 128;
+    int32_t deepconf_convergence_window = 32;
+    int32_t deepconf_branches           = 0;    // alias/override for n_cmpl when > 1
 
     struct common_params_sampling      sampling;
     struct common_params_speculative   speculative;
@@ -310,7 +320,7 @@ struct server_task {
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
 
-    // used by SERVER_TASK_TYPE_CLS_PREFILL / CLS_UPDATE_DIFF / CLS_EVICT
+    // used by SERVER_TASK_TYPE_CLS_PREFILL / CLS_UPDATE_DIFF / CLS_EVICT / CLS_COMPOSE
     struct cls_file_item {
         std::string path;
         std::string content;
@@ -320,8 +330,11 @@ struct server_task {
         std::string                parent_context_id;
         std::vector<cls_file_item> files;
         std::vector<std::string>   deleted_paths;
-        bool                       compact_noise  = false;
-        bool                       prime_deltanet = true;
+        std::vector<std::string>   file_context_ids;
+        float                      blend_ratio        = 0.15f;
+        bool                       is_hybrid_deltanet = false;
+        bool                       compact_noise      = false;
+        bool                       prime_deltanet     = true;
     };
     cls_action_t cls_action;
 
@@ -506,6 +519,16 @@ struct server_task_result_cmpl_final : server_task_result {
     bool has_new_line;
     std::string stopping_word;
     stop_type stop = STOP_TYPE_NONE;
+    llama_confidence_stats confidence;
+
+    // Hybrid-CLS-v3: Dual-Mode DeepConf reasoning compression telemetry
+    bool        deepconf_brake_enabled   = false;
+    bool        deepconf_brake_triggered = false;
+    std::string deepconf_brake_reason;
+    int32_t     deepconf_think_tokens    = 0;
+    int32_t     deepconf_tokens_saved    = 0;
+    int32_t     deepconf_branches_total  = 0;
+    int32_t     deepconf_branches_pruned = 0;
 
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;

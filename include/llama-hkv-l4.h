@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -48,6 +49,7 @@ struct llama_hkv_l4_config {
     uint32_t                  coalesce_extent_bytes = 256U << 10;        // 256 KiB O_DIRECT extent coalescing
     uint32_t                  page_align_bytes     = 4096;               // 4 KiB O_DIRECT alignment
     bool                       prefer_o_direct             = true;               // probe and use O_DIRECT when supported
+    bool                       prefer_io_uring             = true;               // probe and use direct-syscall Linux io_uring batch I/O
     llama_hkv_page_dtype  page_dtype                  = LLAMA_HKV_DTYPE_Q8_0;
     llama_statequant_mode statequant_mode             = LLAMA_STATEQUANT_OFF;
     bool                       auto_decompress_ssm_on_load = false;
@@ -116,6 +118,7 @@ struct llama_hkv_l4_hot_state {
 struct llama_hkv_l4_stats {
     bool     l4_online               = false;
     bool     o_direct_active         = false;
+    bool     io_uring_active         = false;
     size_t   l2_active_vram_bytes    = 0;
     size_t   l2_budget_bytes         = 0;
     size_t   l3_resident_bytes       = 0;
@@ -131,12 +134,20 @@ struct llama_hkv_l4_stats {
     uint64_t l4_hits                 = 0;
     uint64_t l4_pread_calls          = 0;
     uint64_t l4_pages_coalesced      = 0;
+    uint64_t io_uring_batches        = 0;
+    uint64_t io_uring_ops            = 0;
     uint64_t l2_evictions            = 0;
     uint64_t l3_evictions            = 0;
     uint64_t dc_boxes_pruned         = 0;
     uint64_t dc_boxes_evaluated      = 0;
     uint64_t hot_state_ssm_raw_bytes  = 0;
     uint64_t hot_state_ssm_disk_bytes = 0;
+};
+
+struct llama_hkv_l4_exported_page {
+    uint32_t             layer_idx = 0;
+    uint32_t             pool_idx  = 0;
+    std::vector<uint8_t> bytes;
 };
 
 class llama_hkv_l4_store {
@@ -179,6 +190,19 @@ public:
     // so L2 strictly stays under l2_vram_budget_bytes!).
     bool put_page(const llama_hkv_l4_page_key & key, const uint8_t * data, size_t nbytes, bool pin_l2 = false);
 
+    // Batched KV page write: when `spill_directly_to_l4` is true (or pages spill past L2/L3),
+    // submits aligned writes in a single Linux io_uring batch (with automatic pwrite fallback).
+    size_t put_pages_batch(
+            const std::vector<llama_hkv_l4_page_key> & keys,
+            const std::vector<std::vector<uint8_t>> &       pages,
+            bool                                            spill_directly_to_l4 = false);
+
+    // Export all live pages belonging to `segment_id` (including inherited non-tombstoned ancestor pages)
+    // across L2, L3, and L4 for P2P context migration bundles.
+    bool export_segment_pages(
+            uint64_t                                       segment_id,
+            std::vector<llama_hkv_l4_exported_page> & out_pages);
+
     // Fetch a single page (checks L2 -> L3 -> L4, promotes to L2 respecting budget).
     bool fetch_page(const llama_hkv_l4_page_key & key, std::vector<uint8_t> & out_data);
 
@@ -219,12 +243,16 @@ private:
         uint32_t aligned_bytes = 0; // padded to multiple of page_align_bytes
     };
 
+    struct io_uring_ctx;
+
     mutable std::mutex mtx_;
     llama_hkv_l4_config cfg_;
 
     int      l4_fd_           = -1;
     bool     l4_online_       = false;
     bool     o_direct_active_ = false;
+    bool     io_uring_active_ = false;
+    std::unique_ptr<io_uring_ctx> io_uring_;
     uint64_t l4_write_cursor_ = 0;
     uint64_t next_segment_id_ = 1;
 
@@ -270,6 +298,8 @@ private:
     uint64_t l4_hits_            = 0;
     uint64_t l4_pread_calls_     = 0;
     uint64_t l4_pages_coalesced_ = 0;
+    uint64_t io_uring_batches_   = 0;
+    uint64_t io_uring_ops_       = 0;
     uint64_t l2_evictions_       = 0;
     uint64_t l3_evictions_       = 0;
     uint64_t dc_boxes_pruned_    = 0;
@@ -277,9 +307,17 @@ private:
     uint64_t hot_state_ssm_raw_bytes_  = 0;
     uint64_t hot_state_ssm_disk_bytes_ = 0;
 
+    struct l4_io_op {
+        uint8_t * buf    = nullptr;
+        size_t    len    = 0;
+        uint64_t  offset = 0;
+    };
+
     void init_l4_backing_locked();
     bool spill_to_l4_locked(const llama_hkv_l4_page_key & key, const std::vector<uint8_t> & data);
     bool read_extent_from_l4_locked(uint64_t offset, size_t aligned_len, uint8_t * aligned_dst);
+    bool read_extents_batch_from_l4_locked(const std::vector<l4_io_op> & ops);
+    bool write_extents_batch_to_l4_locked(const std::vector<l4_io_op> & ops);
     void insert_l3_locked(page_entry && entry);
     void insert_l2_locked(page_entry && entry);
     void enforce_l2_budget_locked();

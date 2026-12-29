@@ -282,6 +282,13 @@ struct common_params_sampling {
     float   eos_ramp_entropy_smoothing = 0.8f;   // EMA smoothing factor (0.0=none, 0.9=heavy)
     float   think_branch_penalty       = 0.0f;   // 0.0 = disabled; logit penalty on overthinking branch markers inside <think>...</think>
     int32_t reasoning_budget           = -1;     // -1 = unrestricted, 0 = disabled, N > 0 = max thinking tokens before forcing </think>
+
+    // Online DeepConf + Self-Certainty confidence tracking & in-flight pruning (arXiv:2508.15260, 2502.18581)
+    bool    confidence_tracking        = false;  // enable zero-perturbation token confidence & self-certainty tracking
+    int32_t deepconf_topk              = 20;     // top-k log-prob mean for DeepConf token confidence C_i
+    int32_t deepconf_window            = 512;    // sliding window W for group confidence C_G(t)
+    float   deepconf_eta               = 0.0f;   // online pruning keep-percentile in (0, 100] (0 = disabled)
+    float   deepconf_min_conf          = 0.0f;   // explicit group-confidence abort floor (0 = disabled unless calibrated via eta)
     float   adaptive_target    = -1.0f;  // select tokens near this probability (valid range 0.0 to 1.0; negative = disabled)
     float   adaptive_decay     = 0.90f;  // EMA decay for adaptation; history ≈ 1/(1-decay) tokens (0.0 - 0.99)
     int32_t mirostat           = 0;      // 0 = disabled, 1 = mirostat, 2 = mirostat 2.0

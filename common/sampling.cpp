@@ -1031,6 +1031,262 @@ void common_sampler_set_in_think(struct common_sampler * gsmpl, bool in_think) {
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// DeepConf + Self-Certainty Confidence Tracker Sampler (arXiv:2508.15260, 2502.18581)
+// -------------------------------------------------------------------------------------------------
+
+struct llama_sampler_confidence {
+    int32_t            topk            = 20;
+    int32_t            window          = 512;
+    float              prune_threshold = 0.0f;
+
+    std::vector<float> ring;
+    int32_t            ring_head       = 0;
+    int32_t            ring_count      = 0;
+    double             ring_sum        = 0.0;
+
+    int32_t            n_tokens        = 0;
+    float              last_token_conf = 0.0f;
+    float              group_conf      = 0.0f;
+    float              min_group_conf  = std::numeric_limits<float>::infinity();
+    double             conf_sum        = 0.0;
+    double             sc_sum          = 0.0;
+    bool               should_prune    = false;
+    bool               suppress_next   = false;
+
+    std::vector<float> scratch_logits;
+};
+
+static const char * llama_sampler_confidence_name(const struct llama_sampler * /*smpl*/) {
+    return "confidence-deepconf";
+}
+
+static void llama_sampler_confidence_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * ctx = (llama_sampler_confidence *) smpl->ctx;
+    if (!ctx || !cur_p || cur_p->size == 0) {
+        return;
+    }
+    if (ctx->suppress_next) {
+        ctx->suppress_next = false;
+        return;
+    }
+
+    const size_t n = cur_p->size;
+    float max_l = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        const float l = cur_p->data[i].logit;
+        if (std::isfinite(l) && l > max_l) {
+            max_l = l;
+        }
+    }
+    if (!std::isfinite(max_l)) {
+        return;
+    }
+
+    double sum_exp = 0.0;
+    double sum_finite_logits = 0.0;
+    size_t n_finite = 0;
+    ctx->scratch_logits.clear();
+    ctx->scratch_logits.reserve(n);
+
+    for (size_t i = 0; i < n; ++i) {
+        const float l = cur_p->data[i].logit;
+        if (std::isfinite(l)) {
+            const double diff = static_cast<double>(l - max_l);
+            sum_exp += std::exp(diff);
+            const double clamped_l = std::max(diff, -50.0);
+            sum_finite_logits += (static_cast<double>(max_l) + clamped_l);
+            ++n_finite;
+            ctx->scratch_logits.push_back(l);
+        }
+    }
+    if (n_finite == 0 || !(sum_exp > 0.0)) {
+        return;
+    }
+
+    const double lse = static_cast<double>(max_l) + std::log(sum_exp);
+
+    const size_t k = std::min<size_t>(static_cast<size_t>(std::max<int32_t>(1, ctx->topk)), ctx->scratch_logits.size());
+    if (k < ctx->scratch_logits.size()) {
+        std::nth_element(
+            ctx->scratch_logits.begin(),
+            ctx->scratch_logits.begin() + static_cast<std::ptrdiff_t>(k),
+            ctx->scratch_logits.end(),
+            std::greater<float>());
+    }
+    double neg_logp_sum = 0.0;
+    for (size_t j = 0; j < k; ++j) {
+        const double logp = std::max(static_cast<double>(ctx->scratch_logits[j]) - lse, -50.0);
+        neg_logp_sum += -logp;
+    }
+    const float c_i = static_cast<float>(neg_logp_sum / static_cast<double>(k));
+
+    const double mean_l = sum_finite_logits / static_cast<double>(n_finite);
+    const double sc_i = std::max(0.0, lse - std::log(static_cast<double>(n_finite)) - mean_l);
+
+    if (ctx->ring.empty()) {
+        ctx->ring.assign(static_cast<size_t>(std::max<int32_t>(1, ctx->window)), 0.0f);
+    }
+    const int32_t w = static_cast<int32_t>(ctx->ring.size());
+    if (ctx->ring_count == w) {
+        ctx->ring_sum -= static_cast<double>(ctx->ring[static_cast<size_t>(ctx->ring_head)]);
+    } else {
+        ++ctx->ring_count;
+    }
+    ctx->ring[static_cast<size_t>(ctx->ring_head)] = c_i;
+    ctx->ring_sum += static_cast<double>(c_i);
+    ctx->ring_head = (ctx->ring_head + 1) % w;
+
+    ++ctx->n_tokens;
+    ctx->last_token_conf = c_i;
+    ctx->group_conf      = static_cast<float>(ctx->ring_sum / static_cast<double>(ctx->ring_count));
+    ctx->conf_sum       += static_cast<double>(c_i);
+    ctx->sc_sum         += sc_i;
+
+    if (ctx->group_conf < ctx->min_group_conf) {
+        ctx->min_group_conf = ctx->group_conf;
+    }
+
+    const int32_t min_prune_tokens = std::min<int32_t>(w, 16);
+    if (ctx->prune_threshold > 0.0f && ctx->n_tokens >= min_prune_tokens && ctx->group_conf < ctx->prune_threshold) {
+        ctx->should_prune = true;
+    }
+}
+
+static void llama_sampler_confidence_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_confidence *) smpl->ctx;
+    std::fill(ctx->ring.begin(), ctx->ring.end(), 0.0f);
+    ctx->ring_head       = 0;
+    ctx->ring_count      = 0;
+    ctx->ring_sum        = 0.0;
+    ctx->n_tokens        = 0;
+    ctx->last_token_conf = 0.0f;
+    ctx->group_conf      = 0.0f;
+    ctx->min_group_conf  = std::numeric_limits<float>::infinity();
+    ctx->conf_sum        = 0.0;
+    ctx->sc_sum          = 0.0;
+    ctx->should_prune    = false;
+    ctx->suppress_next   = false;
+}
+
+static struct llama_sampler * llama_sampler_confidence_clone(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_confidence *) smpl->ctx;
+    auto * copy = new llama_sampler_confidence(*ctx);
+    return llama_sampler_init(smpl->iface, copy);
+}
+
+static void llama_sampler_confidence_free(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_confidence *) smpl->ctx;
+    delete ctx;
+}
+
+static struct llama_sampler_i llama_sampler_confidence_i = {
+    /* .name              = */ llama_sampler_confidence_name,
+    /* .accept            = */ nullptr,
+    /* .apply             = */ llama_sampler_confidence_apply,
+    /* .reset             = */ llama_sampler_confidence_reset,
+    /* .clone             = */ llama_sampler_confidence_clone,
+    /* .free              = */ llama_sampler_confidence_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+};
+
+llama_sampler * llama_sampler_init_confidence(
+        int32_t topk,
+        int32_t window,
+        float   prune_threshold) {
+    auto * ctx = new llama_sampler_confidence();
+    ctx->topk            = std::max<int32_t>(1, topk);
+    ctx->window          = std::max<int32_t>(1, window);
+    ctx->prune_threshold = std::max<float>(0.0f, prune_threshold);
+    ctx->ring.assign(static_cast<size_t>(ctx->window), 0.0f);
+    return llama_sampler_init(&llama_sampler_confidence_i, ctx);
+}
+
+void llama_sampler_confidence_set_threshold(llama_sampler * smpl, float threshold) {
+    if (!smpl || smpl->iface != &llama_sampler_confidence_i) {
+        return;
+    }
+    auto * ctx = (llama_sampler_confidence *) smpl->ctx;
+    ctx->prune_threshold = std::max<float>(0.0f, threshold);
+    const int32_t min_prune_tokens = std::min<int32_t>(std::max<int32_t>(1, ctx->window), 16);
+    if (ctx->prune_threshold > 0.0f && ctx->n_tokens >= min_prune_tokens && ctx->group_conf < ctx->prune_threshold) {
+        ctx->should_prune = true;
+    }
+}
+
+llama_confidence_stats llama_sampler_confidence_get_stats(const llama_sampler * smpl) {
+    llama_confidence_stats st;
+    if (!smpl || smpl->iface != &llama_sampler_confidence_i) {
+        return st;
+    }
+    const auto * ctx = (const llama_sampler_confidence *) smpl->ctx;
+    st.active          = true;
+    st.n_tokens        = ctx->n_tokens;
+    st.last_token_conf = ctx->last_token_conf;
+    st.group_conf      = ctx->group_conf;
+    st.min_group_conf  = (ctx->n_tokens > 0 && std::isfinite(ctx->min_group_conf)) ? ctx->min_group_conf : 0.0f;
+    st.mean_conf       = (ctx->n_tokens > 0) ? static_cast<float>(ctx->conf_sum / static_cast<double>(ctx->n_tokens)) : 0.0f;
+    st.self_certainty  = (ctx->n_tokens > 0) ? static_cast<float>(ctx->sc_sum / static_cast<double>(ctx->n_tokens)) : 0.0f;
+    st.prune_threshold = ctx->prune_threshold;
+    st.should_prune    = ctx->should_prune;
+    return st;
+}
+
+llama_confidence_stats common_sampler_get_confidence_stats(const struct common_sampler * gsmpl) {
+    llama_confidence_stats st;
+    if (!gsmpl || !gsmpl->chain) {
+        return st;
+    }
+    const int n = llama_sampler_chain_n(gsmpl->chain);
+    for (int i = 0; i < n; ++i) {
+        const llama_sampler * smpl = llama_sampler_chain_get(gsmpl->chain, i);
+        if (smpl && smpl->iface == &llama_sampler_confidence_i) {
+            return llama_sampler_confidence_get_stats(smpl);
+        }
+    }
+    return st;
+}
+
+void common_sampler_set_confidence_threshold(struct common_sampler * gsmpl, float threshold) {
+    if (!gsmpl || !gsmpl->chain) {
+        return;
+    }
+    const int n = llama_sampler_chain_n(gsmpl->chain);
+    for (int i = 0; i < n; ++i) {
+        llama_sampler * smpl = llama_sampler_chain_get(gsmpl->chain, i);
+        if (smpl && smpl->iface == &llama_sampler_confidence_i) {
+            llama_sampler_confidence_set_threshold(smpl, threshold);
+        }
+    }
+}
+
+float llama_deepconf_calibrate_threshold(const std::vector<float> & warmup_min_confs, float eta_keep_pct) {
+    if (warmup_min_confs.empty() || !(eta_keep_pct > 0.0f)) {
+        return 0.0f;
+    }
+    std::vector<float> sorted;
+    sorted.reserve(warmup_min_confs.size());
+    for (float v : warmup_min_confs) {
+        if (std::isfinite(v)) {
+            sorted.push_back(v);
+        }
+    }
+    if (sorted.empty()) {
+        return 0.0f;
+    }
+    std::sort(sorted.begin(), sorted.end());
+    const float clamped_eta = std::clamp(eta_keep_pct, 1.0f, 100.0f);
+    const double q = static_cast<double>(100.0f - clamped_eta) / 100.0;
+    const double pos = q * static_cast<double>(sorted.size() - 1);
+    const size_t lo = static_cast<size_t>(std::floor(pos));
+    const size_t hi = std::min(sorted.size() - 1, lo + 1);
+    const double frac = pos - static_cast<double>(lo);
+    return static_cast<float>(sorted[lo] * (1.0 - frac) + sorted[hi] * frac);
+}
+
 struct common_sampler * common_sampler_init(
         const struct llama_model * model,
         struct common_params_sampling & params) {
@@ -1318,8 +1574,17 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if ((grmr || params.think_branch_penalty > 0.0f || params.reasoning_budget >= 0) && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with grammar, think_branch_penalty, or reasoning_budget, disabling\n", __func__);
+    const bool need_conf_tracker =
+        params.confidence_tracking || params.deepconf_eta > 0.0f || params.deepconf_min_conf > 0.0f;
+    if (need_conf_tracker) {
+        samplers.push_back(llama_sampler_init_confidence(
+            params.deepconf_topk,
+            params.deepconf_window,
+            params.deepconf_min_conf));
+    }
+
+    if ((grmr || need_conf_tracker || params.think_branch_penalty > 0.0f || params.reasoning_budget >= 0) && params.backend_sampling) {
+        LOG_WRN("%s: backend sampling is not compatible with grammar, confidence, think_branch_penalty, or reasoning_budget, disabling\n", __func__);
 
         params.backend_sampling = false;
     }
@@ -1848,6 +2113,16 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     gsmpl->set_logits(ctx, idx);
 
     llama_sampler_apply(rbudget,  &cur_p);
+
+    if (chain) {
+        const int n_smpl = llama_sampler_chain_n(chain);
+        for (int i = 0; i < n_smpl; ++i) {
+            llama_sampler * s = llama_sampler_chain_get(chain, i);
+            if (s && s->iface == &llama_sampler_confidence_i) {
+                ((llama_sampler_confidence *) s->ctx)->suppress_next = true;
+            }
+        }
+    }
 
     if (grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr,  &cur_p);

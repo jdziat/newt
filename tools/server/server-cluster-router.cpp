@@ -1,8 +1,10 @@
 #include "server-cluster-router.h"
 
+#include "base64.hpp"
 #include "fast-cache.h"
 #include "http.h"
 #include "log.h"
+#include "llama-cls-v2.h"
 #include "server-db.h"
 
 #include <cpp-httplib/httplib.h>
@@ -134,6 +136,7 @@ std::string normalize_url(const std::string & raw) {
 
 bool is_safe_path_id(const std::string & s) {
     if (s.empty() || s.size() > 128) return false;
+    if (s[0] == '.') return false;
     if (s.find("..") != std::string::npos) return false;
     for (unsigned char c : s) {
         if (!std::isalnum(c) && c != '-' && c != '_' && c != '.') {
@@ -1080,6 +1083,61 @@ server_cluster_router::http_result server_cluster_router::peer_http_post(
     return peer_http_post_with_token(base_url, path, body, cluster_token_, timeout_sec);
 }
 
+server_cluster_router::http_result server_cluster_router::peer_http_post_bytes(
+    const std::string & base_url,
+    const std::string & path,
+    const std::string & body,
+    const std::string & content_type,
+    int timeout_sec) const {
+    http_result out;
+    const auto u = parse_http_url(base_url);
+    if (!u.valid || !is_allowed_peer_url(u)) {
+        out.error = "disallowed or invalid peer URL: " + base_url;
+        return out;
+    }
+
+    httplib::Headers hdrs;
+    if (!cluster_token_.empty()) {
+        hdrs.emplace("Authorization", "Bearer " + cluster_token_);
+    }
+
+    const std::string full_path = u.base_path + path;
+    try {
+        httplib::Result res;
+        if (u.scheme == "https") {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+            httplib::SSLClient cli(u.host, u.port);
+            cli.set_connection_timeout(timeout_sec, 0);
+            cli.set_read_timeout(timeout_sec, 0);
+            cli.set_write_timeout(timeout_sec, 0);
+            res = cli.Post(full_path, hdrs, body, content_type);
+#else
+            out.error = "HTTPS client not compiled with OpenSSL";
+            return out;
+#endif
+        } else {
+            httplib::Client cli(u.host, u.port);
+            cli.set_connection_timeout(timeout_sec, 0);
+            cli.set_read_timeout(timeout_sec, 0);
+            cli.set_write_timeout(timeout_sec, 0);
+            res = cli.Post(full_path, hdrs, body, content_type);
+        }
+        if (!res) {
+            out.error = httplib::to_string(res.error());
+            return out;
+        }
+        out.ok     = (res->status >= 200 && res->status < 300);
+        out.status = res->status;
+        out.body   = res->body;
+        for (const auto & [k, v] : res->headers) {
+            out.headers[k] = v;
+        }
+    } catch (const std::exception & e) {
+        out.error = e.what();
+    }
+    return out;
+}
+
 //
 // Peer Mesh Heartbeat & State Sync
 //
@@ -1225,6 +1283,10 @@ void server_cluster_router::poll_peer(const std::string & node_id, const std::st
     bool has_video_cap = false;
     std::string loaded_image_model;
     std::string loaded_video_model;
+    bool npu_online = false;
+    double npu_tops = 0.0;
+    std::string npu_active_workload;
+    double npu_utilization_pct = 0.0;
 
     if (describe_res.ok && !describe_res.body.empty()) {
         json dj = json::parse_no_throw(describe_res.body);
@@ -1237,6 +1299,18 @@ void server_cluster_router::poll_peer(const std::string & node_id, const std::st
             has_video_cap = dj.value("has_video_cap", false);
             loaded_image_model = dj.value("loaded_image_model", std::string());
             loaded_video_model = dj.value("loaded_video_model", std::string());
+            // XDNA2 / NPU live telemetry (accepts both flat top-level fields and nested `npu` object)
+            npu_online          = dj.value("npu_online", false);
+            npu_tops            = dj.value("npu_tops", 0.0);
+            npu_active_workload = dj.value("npu_active_workload", std::string());
+            npu_utilization_pct = dj.value("npu_utilization_pct", 0.0);
+            if (dj.contains("npu") && dj.at("npu").is_object()) {
+                const auto & nj = dj.at("npu");
+                npu_online          = nj.value("online", nj.value("npu_online", npu_online));
+                npu_tops            = nj.value("tops", nj.value("npu_tops", npu_tops));
+                npu_active_workload = nj.value("active_workload", nj.value("npu_active_workload", npu_active_workload));
+                npu_utilization_pct = nj.value("utilization_pct", nj.value("npu_utilization_pct", npu_utilization_pct));
+            }
             if (dj.contains("tp_group") && dj.at("tp_group").is_string()) {
                 std::string tg = dj.at("tp_group").get<std::string>();
                 if (!tg.empty()) {
@@ -1307,6 +1381,12 @@ void server_cluster_router::poll_peer(const std::string & node_id, const std::st
         if (has_video_cap) p.has_video_cap = true;
         if (!loaded_image_model.empty()) p.loaded_image_model = loaded_image_model;
         if (!loaded_video_model.empty()) p.loaded_video_model = loaded_video_model;
+        if (describe_res.ok) {
+            p.npu_online          = npu_online;
+            p.npu_tops            = npu_tops;
+            p.npu_active_workload = npu_active_workload;
+            p.npu_utilization_pct = npu_utilization_pct;
+        }
         if (!tp_group_id.empty()) {
             p.tp_group_id = tp_group_id;
             p.tp_size = tp_size;
@@ -1935,6 +2015,10 @@ std::string server_cluster_router::extract_context_id(const server_http_req & re
         if (body.contains("cls_context_id") && body.at("cls_context_id").is_string()) {
             return body.at("cls_context_id").get<std::string>();
         }
+        if (body.contains("file_context_ids") && body.at("file_context_ids").is_array() && !body.at("file_context_ids").empty() &&
+            body.at("file_context_ids")[0].is_string()) {
+            return body.at("file_context_ids")[0].get<std::string>();
+        }
     }
     return "";
 }
@@ -2078,7 +2162,43 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
         }
     }
 
-    const auto dec = select_route(request_kind, model, context_id);
+    // Automatic P2P context migration if sticky node is DRAIN or overloaded (zero re-prefill!)
+    std::string migrated_from_node;
+    if (!context_id.empty() && is_safe_path_id(context_id)) {
+        std::string src_nid;
+        std::string dst_nid;
+        std::string ctx_model = model;
+        {
+            std::lock_guard<std::mutex> lk(mesh_mtx_);
+            auto cit = contexts_.find(context_id);
+            if (cit != contexts_.end()) {
+                if (ctx_model.empty()) ctx_model = cit->second.model;
+                auto pit = peers_.find(cit->second.node_id);
+                if (pit != peers_.end() && pit->second.online) {
+                    const bool is_draining = (pit->second.participation == cluster_node_state::DRAIN);
+                    const bool is_overloaded = (pit->second.slots_total > 0 && pit->second.slots_busy >= pit->second.slots_total);
+                    if (is_draining || is_overloaded) {
+                        const std::string cand = pick_migration_target_locked(pit->second.node_id, ctx_model);
+                        if (!cand.empty()) {
+                            src_nid = pit->second.node_id;
+                            dst_nid = cand;
+                        }
+                    }
+                }
+            }
+        }
+        if (!src_nid.empty() && !dst_nid.empty()) {
+            std::string mig_err;
+            if (migrate_context_p2p(context_id, src_nid, dst_nid, ctx_model, mig_err)) {
+                migrated_from_node = src_nid;
+            }
+        }
+    }
+
+    auto dec = select_route(request_kind, model, context_id);
+    if (!migrated_from_node.empty() && dec.ok) {
+        dec.route_reason = "context_migrated";
+    }
     if (!dec.ok) {
         record_routing_decision({
             0, now_epoch_ms(), method, req.path, model, context_id,
@@ -2126,11 +2246,12 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
         }
     }
 
-    // For non-streaming context creation/update/evict, inspect response body to capture new context_id!
+    // For non-streaming context creation/update/compose/evict, inspect response body to capture new context_id!
     const bool track_context_response =
         (request_kind == "context" && !is_stream &&
          (downstream_path == "/v1/contexts/prefill_files" ||
           downstream_path == "/v1/contexts/update_diff" ||
+          downstream_path == "/v1/contexts/compose" ||
           downstream_path.find("/evict") != std::string::npos));
 
     if (track_context_response) {
@@ -2220,7 +2341,138 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
     if (!video_taylor_profile.empty()) {
         proxy_res->headers["X-Llama-Taylor-Profile"] = video_taylor_profile;
     }
+    if (!migrated_from_node.empty()) {
+        proxy_res->headers["X-Llama-Migrated-From"] = migrated_from_node;
+    }
     return proxy_res;
+}
+
+std::string server_cluster_router::pick_migration_target_locked(
+    const std::string & exclude_node_id,
+    const std::string & model) const {
+    const cluster_peer_info * best = nullptr;
+    double best_score = -1e18;
+    for (const auto & [nid, p] : peers_) {
+        if (nid == exclude_node_id) continue;
+        if (!p.online || p.participation != cluster_node_state::ACTIVE) continue;
+        bool has_model_loaded = false;
+        bool has_model_avail  = false;
+        for (const auto & m : p.models) {
+            if (model.empty() || m.id == model) {
+                has_model_avail = true;
+                if (m.status == "loaded") {
+                    has_model_loaded = true;
+                    break;
+                }
+            }
+        }
+        const bool overloaded = (p.slots_total > 0 && p.slots_busy >= p.slots_total);
+        double sc = 0.0;
+        if (has_model_loaded) sc += 1000.0;
+        else if (has_model_avail) sc += 400.0;
+        if (p.is_self && p.models.empty()) sc -= 500.0;
+        if (overloaded) sc -= 800.0;
+        sc -= static_cast<double>(p.inflight_requests * 50 + p.slots_busy * 30);
+        sc += static_cast<double>(p.vram_free_bytes) / (1024.0 * 1024.0 * 1024.0);
+        if (!best || sc > best_score) {
+            best = &p;
+            best_score = sc;
+        }
+    }
+    return best ? best->node_id : std::string();
+}
+
+bool server_cluster_router::migrate_context_p2p(
+    const std::string & context_id,
+    const std::string & src_node_id,
+    const std::string & dst_node_id,
+    const std::string & model,
+    std::string &       err) {
+    if (!is_safe_path_id(context_id)) {
+        err = "invalid context_id for P2P migration";
+        return false;
+    }
+    if (src_node_id.empty() || dst_node_id.empty() || src_node_id == dst_node_id) {
+        err = "invalid source/destination nodes for P2P migration";
+        return false;
+    }
+
+    std::string src_url, dst_url;
+    bool src_is_self = false, dst_is_self = false;
+    {
+        std::lock_guard<std::mutex> lk(mesh_mtx_);
+        auto sit = peers_.find(src_node_id);
+        auto dit = peers_.find(dst_node_id);
+        if (sit == peers_.end() || dit == peers_.end()) {
+            err = "migration source or target node not found in mesh";
+            return false;
+        }
+        src_url     = sit->second.url;
+        dst_url     = dit->second.url;
+        src_is_self = sit->second.is_self;
+        dst_is_self = dit->second.is_self;
+    }
+
+    std::string bundle_bytes;
+    if (src_is_self) {
+        auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+        std::vector<uint8_t> raw;
+        if (!mgr.export_context_bundle(context_id, raw, err)) {
+            return false;
+        }
+        bundle_bytes.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
+    } else {
+        const auto su = parse_http_url(src_url);
+        if (!is_allowed_peer_url(su)) {
+            err = "source peer URL blocked by SSRF guard";
+            return false;
+        }
+        auto gres = peer_http_get(src_url, "/v1/contexts/" + context_id + "/bundle", 60);
+        if (!gres.ok) {
+            err = "failed to pull context bundle from '" + src_node_id + "' (status " + std::to_string(gres.status) + "): " + gres.error;
+            return false;
+        }
+        bundle_bytes = std::move(gres.body);
+    }
+
+    if (bundle_bytes.empty() || bundle_bytes.size() > llama_cls_context_manager::kMaxContextBundleBytes) {
+        err = "context bundle empty or exceeds 256 MiB hard cap";
+        return false;
+    }
+
+    if (dst_is_self) {
+        auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+        llama_cls_context_info info;
+        if (!mgr.import_context_bundle(
+                reinterpret_cast<const uint8_t *>(bundle_bytes.data()),
+                bundle_bytes.size(),
+                context_id,
+                info,
+                err)) {
+            return false;
+        }
+    } else {
+        const auto du = parse_http_url(dst_url);
+        if (!is_allowed_peer_url(du)) {
+            err = "destination peer URL blocked by SSRF guard";
+            return false;
+        }
+        auto pres = peer_http_post_bytes(
+            dst_url,
+            "/v1/contexts/import?context_id=" + context_id,
+            bundle_bytes,
+            "application/octet-stream",
+            60);
+        if (!pres.ok) {
+            err = "failed to import context bundle on '" + dst_node_id + "' (status " + std::to_string(pres.status) + "): " + pres.error;
+            return false;
+        }
+    }
+
+    record_context_location(context_id, dst_node_id, model);
+    SRV_INF("P2P L4 context migrated: %s (%zu bytes) %s -> %s\n",
+            context_id.c_str(), bundle_bytes.size(), src_node_id.c_str(), dst_node_id.c_str());
+    return true;
 }
 
 //
@@ -2664,6 +2916,10 @@ json server_cluster_router::peer_to_json_locked(const cluster_peer_info & p) con
         {"loaded_models",            loaded_arr},
         {"pinned_models",            pins},
         {"models",                   models_arr},
+        {"npu_online",               p.npu_online},
+        {"npu_tops",                 p.npu_tops},
+        {"npu_active_workload",      p.npu_active_workload},
+        {"npu_utilization_pct",      p.npu_utilization_pct},
     };
 }
 
@@ -2937,11 +3193,13 @@ server_http_res_ptr server_cluster_router::handle_post_node_state(const server_h
     if (!cluster_node_state_from_str(state_raw, new_state)) {
         return make_error_res(400, "invalid 'state' (expected 'active', 'drain', or 'disabled')");
     }
-    const bool unload_models = body.value("unload_models", false);
-    const bool force_unload  = body.value("force", false);
+    const bool unload_models    = body.value("unload_models", false);
+    const bool force_unload     = body.value("force", false);
+    const bool migrate_contexts = body.value("migrate_contexts", new_state == cluster_node_state::DRAIN);
 
     std::string target_url;
     std::vector<std::string> to_unload;
+    std::vector<std::tuple<std::string, std::string, std::string>> to_migrate; // (cid, dst_node_id, model)
     json node_json;
 
     {
@@ -2961,8 +3219,31 @@ server_http_res_ptr server_cluster_router::handle_post_node_state(const server_h
                 }
             }
         }
+        if (migrate_contexts && new_state == cluster_node_state::DRAIN) {
+            for (const auto & [cid, loc] : contexts_) {
+                if (loc.node_id == node_id && is_safe_path_id(cid)) {
+                    const std::string dst = pick_migration_target_locked(node_id, loc.model);
+                    if (!dst.empty()) {
+                        to_migrate.emplace_back(cid, dst, loc.model);
+                    }
+                }
+            }
+        }
         save_state_to_disk_locked();
         node_json = peer_to_json_locked(p);
+    }
+
+    json migrated = json::array();
+    for (const auto & [cid, dst_nid, cmodel] : to_migrate) {
+        std::string merr;
+        const bool ok = migrate_context_p2p(cid, node_id, dst_nid, cmodel, merr);
+        migrated.push_back({
+            {"context_id", cid},
+            {"from_node",  node_id},
+            {"to_node",    dst_nid},
+            {"ok",         ok},
+            {"error",      merr},
+        });
     }
 
     json unloaded = json::array();
@@ -2985,9 +3266,10 @@ server_http_res_ptr server_cluster_router::handle_post_node_state(const server_h
     broadcast_sync_async();
 
     return make_json_res(200, {
-        {"status",   "ok"},
-        {"node",     node_json},
-        {"unloaded", unloaded},
+        {"status",            "ok"},
+        {"node",              node_json},
+        {"unloaded",          unloaded},
+        {"migrated_contexts", migrated},
     });
 }
 
@@ -3473,6 +3755,344 @@ server_http_res_ptr server_cluster_router::handle_post_cloud_destroy_all(const s
 }
 
 //
+// Hybrid-CLS-v3 Context Compose + CRC32 Bundle Export/Import Handlers
+//
+
+static json cls_info_to_json_v3(const llama_cls_context_info & info, const llama_cls_context_manager & mgr) {
+    json files = json::array();
+    for (const auto & f : info.files) {
+        files.push_back({
+            {"path",         f.path},
+            {"content_hash", f.content_hash},
+            {"pool_start",   f.pool_start},
+            {"pool_count",   f.pool_count},
+            {"token_start",  f.token_start},
+            {"token_count",  f.token_count},
+            {"token_est",    f.token_est},
+            {"tombstoned",   f.tombstoned},
+        });
+    }
+    const auto hst = mgr.store_stats();
+    json j = {
+        {"object",            "cls_context"},
+        {"context_id",        info.context_id},
+        {"parent_context_id", info.parent_context_id.empty() ? json(nullptr) : json(info.parent_context_id)},
+        {"segment_id",        info.segment_id},
+        {"mode",              info.mode},
+        {"total_pools",       info.total_pools},
+        {"live_pools",        info.live_pools},
+        {"tombstoned_pools",  info.tombstoned_pools},
+        {"total_tokens",      info.total_tokens},
+        {"total_tokens_est",  info.total_tokens_est},
+        {"kvzip_applied",     info.kvzip_applied},
+        {"kvzip_kept_pools",  info.kvzip_kept_pools},
+        {"kvzip_pruned_pools",info.kvzip_pruned_pools},
+        {"kvzip_ratio",       info.kvzip_ratio},
+        {"kvzip_recon_cosine",info.kvzip_recon_cosine},
+        {"files",             files},
+        {"hkv_l4", {
+            {"l4_online",            hst.l4_online},
+            {"o_direct_active",      hst.o_direct_active},
+            {"io_uring_active",      hst.io_uring_active},
+            {"io_uring_batches",     hst.io_uring_batches},
+            {"io_uring_ops",         hst.io_uring_ops},
+            {"l2_active_vram_bytes", hst.l2_active_vram_bytes},
+        }},
+    };
+    if (info.is_composed) {
+        j["chunks_stitched"]              = info.compose_telemetry.chunks_stitched;
+        j["recompute_ratio"]              = info.compose_telemetry.recompute_ratio;
+        j["recompute_tokens"]             = info.compose_telemetry.recompute_tokens;
+        j["deltanet_prefix_reuse_tokens"] = info.compose_telemetry.deltanet_prefix_reuse_tokens;
+        j["deltanet_tail_tokens"]         = info.compose_telemetry.deltanet_tail_tokens;
+        j["deltanet_chunkwise_refresh"]   = info.compose_telemetry.deltanet_chunkwise_refresh;
+        j["epic_sinks_suppressed"]        = info.compose_telemetry.epic_sinks_suppressed;
+        j["estimated_ttft_speedup"]       = info.compose_telemetry.estimated_ttft_speedup;
+    }
+    return j;
+}
+
+server_http_res_ptr server_cluster_router::handle_local_post_contexts_compose(const server_http_req & req) {
+    if (req.body.size() > (4ULL << 20)) {
+        return make_error_res(413, "compose request exceeds 4 MiB limit", "payload_too_large");
+    }
+    json body = json::parse_no_throw(req.body);
+    if (body.is_discarded() || !body.is_object() ||
+        !body.contains("file_context_ids") || !body.at("file_context_ids").is_array()) {
+        return make_error_res(400, "'file_context_ids' array is required", "invalid_request");
+    }
+    const auto & arr = body.at("file_context_ids");
+    if (arr.empty() || arr.size() > 256u) {
+        return make_error_res(400, "'file_context_ids' must contain 1..256 entries", "invalid_request");
+    }
+    std::vector<std::string> cids;
+    cids.reserve(arr.size());
+    for (const auto & item : arr) {
+        if (!item.is_string() || !is_safe_path_id(item.get<std::string>())) {
+            return make_error_res(400, "invalid context id in 'file_context_ids'", "invalid_id");
+        }
+        cids.push_back(item.get<std::string>());
+    }
+    const float blend_ratio = std::clamp(body.value("blend_ratio", 0.15f), 0.01f, 1.0f);
+    const bool  is_hybrid   = body.value("is_hybrid_deltanet", false);
+
+    auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+    llama_cls_context_info info;
+    std::string err;
+    if (!mgr.compose_contexts_auto(cids, blend_ratio, is_hybrid, info, err)) {
+        return make_error_res(err.find("not found") != std::string::npos ? 404 : 400, err, "compose_failed");
+    }
+    return make_json_res(200, cls_info_to_json_v3(info, mgr));
+}
+
+server_http_res_ptr server_cluster_router::handle_local_get_context_bundle(const server_http_req & req) {
+    const std::string id = req.get_param("id");
+    if (!is_safe_path_id(id)) {
+        return make_error_res(400, "invalid context id", "invalid_id");
+    }
+    auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+    std::vector<uint8_t> bundle;
+    std::string err;
+    if (!mgr.export_context_bundle(id, bundle, err)) {
+        return make_error_res(404, err, "not_found");
+    }
+    auto res = std::make_unique<server_http_res>();
+    res->status = 200;
+    res->content_type = "application/octet-stream";
+    res->data.assign(reinterpret_cast<const char *>(bundle.data()), bundle.size());
+    res->headers["X-Llama-Context-Id"] = id;
+    return res;
+}
+
+server_http_res_ptr server_cluster_router::handle_local_post_context_import(const server_http_req & req) {
+    if (req.body.empty()) {
+        return make_error_res(400, "empty bundle payload", "invalid_request");
+    }
+    if (req.body.size() > llama_cls_context_manager::kMaxContextBundleBytes) {
+        return make_error_res(413, "context bundle exceeds 256 MiB hard cap", "payload_too_large");
+    }
+
+    std::string override_cid = req.get_param("context_id");
+    if (!override_cid.empty() && !is_safe_path_id(override_cid)) {
+        return make_error_res(400, "invalid context_id parameter", "invalid_id");
+    }
+
+    std::string raw_bytes;
+    bool is_json_envelope = false;
+    for (const auto & [k, v] : req.headers) {
+        if (to_lower_str(k) == "content-type" && to_lower_str(v).find("application/json") != std::string::npos) {
+            is_json_envelope = true;
+            break;
+        }
+    }
+    if (is_json_envelope) {
+        json body = json::parse_no_throw(req.body);
+        if (body.is_discarded() || !body.is_object() || !body.contains("bundle_b64") || !body.at("bundle_b64").is_string()) {
+            return make_error_res(400, "JSON import requires 'bundle_b64' string", "invalid_request");
+        }
+        if (override_cid.empty() && body.contains("context_id") && body.at("context_id").is_string()) {
+            override_cid = body.at("context_id").get<std::string>();
+            if (!override_cid.empty() && !is_safe_path_id(override_cid)) {
+                return make_error_res(400, "invalid context_id", "invalid_id");
+            }
+        }
+        try {
+            raw_bytes = base64::decode(body.at("bundle_b64").get<std::string>());
+        } catch (const std::exception &) {
+            return make_error_res(400, "invalid base64 in 'bundle_b64'", "invalid_request");
+        }
+        if (raw_bytes.size() > llama_cls_context_manager::kMaxContextBundleBytes) {
+            return make_error_res(413, "decoded bundle exceeds 256 MiB hard cap", "payload_too_large");
+        }
+    } else {
+        raw_bytes = req.body;
+    }
+
+    auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+    llama_cls_context_info info;
+    std::string err;
+    if (!mgr.import_context_bundle(
+            reinterpret_cast<const uint8_t *>(raw_bytes.data()),
+            raw_bytes.size(),
+            override_cid,
+            info,
+            err)) {
+        return make_error_res(400, err, "invalid_bundle");
+    }
+    return make_json_res(200, cls_info_to_json_v3(info, mgr));
+}
+
+server_http_res_ptr server_cluster_router::handle_cluster_post_contexts_compose(const server_http_req & req) {
+    if (req.body.size() > (4ULL << 20)) {
+        return make_error_res(413, "compose request exceeds 4 MiB limit", "payload_too_large");
+    }
+    json body = json::parse_no_throw(req.body);
+    if (body.is_discarded() || !body.is_object() ||
+        !body.contains("file_context_ids") || !body.at("file_context_ids").is_array()) {
+        return make_error_res(400, "'file_context_ids' array is required", "invalid_request");
+    }
+    const auto & arr = body.at("file_context_ids");
+    if (arr.empty() || arr.size() > 256u) {
+        return make_error_res(400, "'file_context_ids' must contain 1..256 entries", "invalid_request");
+    }
+    for (const auto & item : arr) {
+        if (!item.is_string() || !is_safe_path_id(item.get<std::string>())) {
+            return make_error_res(400, "invalid context id in 'file_context_ids'", "invalid_id");
+        }
+    }
+    return proxy_routed_request("POST", req, "/v1/contexts/compose", "context");
+}
+
+server_http_res_ptr server_cluster_router::handle_cluster_get_context_bundle(const server_http_req & req) {
+    const std::string id = req.get_param("id");
+    if (!is_safe_path_id(id)) {
+        return make_error_res(400, "invalid context id", "invalid_id");
+    }
+
+    std::string target_node_id;
+    std::string target_url;
+    bool target_is_self = false;
+    {
+        std::lock_guard<std::mutex> lk(mesh_mtx_);
+        auto cit = contexts_.find(id);
+        if (cit != contexts_.end()) {
+            auto pit = peers_.find(cit->second.node_id);
+            if (pit != peers_.end() && pit->second.online) {
+                target_node_id = pit->second.node_id;
+                target_url     = pit->second.url;
+                target_is_self = pit->second.is_self;
+            }
+        }
+    }
+
+    if (target_node_id.empty() || target_is_self) {
+        auto local_res = handle_local_get_context_bundle(req);
+        local_res->headers["X-Llama-Routed-Node"] = self_node_id_;
+        local_res->headers["X-Llama-Route-Reason"] = "context_sticky";
+        return local_res;
+    }
+
+    const auto u = parse_http_url(target_url);
+    if (!is_allowed_peer_url(u)) {
+        return make_error_res(403, "peer URL blocked by SSRF guard", "invalid_peer_url");
+    }
+
+    auto gres = peer_http_get(target_url, "/v1/contexts/" + id + "/bundle", 60);
+    if (!gres.ok) {
+        return make_error_res(gres.status > 0 ? gres.status : 502,
+            gres.body.empty() ? ("failed to fetch bundle: " + gres.error) : gres.body,
+            "bundle_fetch_failed");
+    }
+    if (gres.body.size() > llama_cls_context_manager::kMaxContextBundleBytes) {
+        return make_error_res(413, "remote context bundle exceeds 256 MiB hard cap", "payload_too_large");
+    }
+
+    auto res = std::make_unique<server_http_res>();
+    res->status       = 200;
+    res->content_type = "application/octet-stream";
+    res->data         = std::move(gres.body);
+    res->headers["X-Llama-Routed-Node"] = target_node_id;
+    res->headers["X-Llama-Route-Reason"] = "context_sticky";
+    res->headers["X-Llama-Context-Id"]  = id;
+    return res;
+}
+
+server_http_res_ptr server_cluster_router::handle_cluster_post_context_import(const server_http_req & req) {
+    if (req.body.empty()) {
+        return make_error_res(400, "empty bundle payload", "invalid_request");
+    }
+    if (req.body.size() > llama_cls_context_manager::kMaxContextBundleBytes) {
+        return make_error_res(413, "context bundle exceeds 256 MiB hard cap", "payload_too_large");
+    }
+
+    std::string target_nid = req.get_param("target_node_id");
+    std::string model      = req.get_param("model");
+    std::string ctx_id_param = req.get_param("context_id");
+    if (!ctx_id_param.empty() && !is_safe_path_id(ctx_id_param)) {
+        return make_error_res(400, "invalid context_id parameter", "invalid_id");
+    }
+    for (const auto & [k, v] : req.headers) {
+        if (to_lower_str(k) == "x-llama-target-node" && target_nid.empty()) {
+            target_nid = v;
+        }
+    }
+
+    std::string target_url;
+    bool target_is_self = false;
+    {
+        std::lock_guard<std::mutex> lk(mesh_mtx_);
+        if (target_nid.empty()) {
+            target_nid = pick_migration_target_locked("", model);
+        }
+        auto pit = peers_.find(target_nid);
+        if (pit == peers_.end() || !pit->second.online || pit->second.participation != cluster_node_state::ACTIVE) {
+            return make_error_res(503, "no eligible Active node for context import", "no_eligible_node");
+        }
+        target_url     = pit->second.url;
+        target_is_self = pit->second.is_self;
+    }
+
+    if (target_is_self) {
+        auto local_res = handle_local_post_context_import(req);
+        if (local_res->status >= 200 && local_res->status < 300) {
+            json rj = json::parse_no_throw(local_res->data);
+            if (!rj.is_discarded() && rj.is_object()) {
+                const std::string cid = rj.value("context_id", ctx_id_param);
+                if (!cid.empty()) {
+                    if (!is_safe_path_id(cid)) {
+                        return make_error_res(400, "invalid imported context_id", "invalid_id");
+                    }
+                    record_context_location(cid, self_node_id_, model);
+                }
+            }
+        }
+        local_res->headers["X-Llama-Routed-Node"] = self_node_id_;
+        return local_res;
+    }
+
+    const auto u = parse_http_url(target_url);
+    if (!is_allowed_peer_url(u)) {
+        return make_error_res(403, "target peer URL blocked by SSRF guard", "invalid_peer_url");
+    }
+
+    std::string ctype = "application/octet-stream";
+    for (const auto & [k, v] : req.headers) {
+        if (to_lower_str(k) == "content-type" && !v.empty()) {
+            ctype = v;
+            break;
+        }
+    }
+    std::string dst_path = "/v1/contexts/import";
+    if (!ctx_id_param.empty()) {
+        dst_path += "?context_id=" + ctx_id_param;
+    }
+    auto pres = peer_http_post_bytes(target_url, dst_path, req.body, ctype, 60);
+    if (!pres.ok) {
+        return make_error_res(pres.status > 0 ? pres.status : 502,
+            pres.body.empty() ? ("import failed on peer: " + pres.error) : pres.body,
+            "bundle_import_failed");
+    }
+
+    json rj = json::parse_no_throw(pres.body);
+    if (!rj.is_discarded() && rj.is_object()) {
+        const std::string cid = rj.value("context_id", ctx_id_param);
+        if (!cid.empty()) {
+            if (!is_safe_path_id(cid)) {
+                return make_error_res(400, "peer returned invalid context_id", "invalid_id");
+            }
+            record_context_location(cid, target_nid, model);
+        }
+    }
+    auto res = std::make_unique<server_http_res>();
+    res->status       = pres.status > 0 ? pres.status : 200;
+    res->content_type = "application/json; charset=utf-8";
+    res->data         = pres.body;
+    res->headers["X-Llama-Routed-Node"] = target_nid;
+    res->headers["X-Llama-Route-Reason"] = "context_import";
+    return res;
+}
+
+//
 // Route Registration (Exclusively under /cluster/v1/*)
 //
 
@@ -3519,15 +4139,24 @@ void server_cluster_router::register_routes(
         return proxy_routed_request("POST", req, "/v1/responses", "responses");
     }));
 
-    // Routed CLS-v2 Context endpoints
+    // Routed CLS-v2 / Hybrid-CLS-v3 Context endpoints
     ctx_http.post("/cluster/v1/contexts/prefill_files", wrap([this](const server_http_req & req) {
         return proxy_routed_request("POST", req, "/v1/contexts/prefill_files", "context");
     }));
     ctx_http.post("/cluster/v1/contexts/update_diff", wrap([this](const server_http_req & req) {
         return proxy_routed_request("POST", req, "/v1/contexts/update_diff", "context");
     }));
+    ctx_http.post("/cluster/v1/contexts/compose", wrap([this](const server_http_req & req) {
+        return handle_cluster_post_contexts_compose(req);
+    }));
+    ctx_http.post("/cluster/v1/contexts/import", wrap([this](const server_http_req & req) {
+        return handle_cluster_post_context_import(req);
+    }));
     ctx_http.post("/cluster/v1/contexts/compact", wrap([this](const server_http_req & req) {
         return proxy_routed_request("POST", req, "/v1/contexts/compact", "context");
+    }));
+    ctx_http.get ("/cluster/v1/contexts/:id/bundle", wrap([this](const server_http_req & req) {
+        return handle_cluster_get_context_bundle(req);
     }));
     ctx_http.get ("/cluster/v1/contexts/:id", wrap([this](const server_http_req & req) {
         const std::string id = req.get_param("id");

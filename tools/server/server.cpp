@@ -21,6 +21,9 @@
 #include "s3-client.h"
 #include "s3-model-cache.h"
 #include "llama-cls-v2.h"
+#include "llama-npu-coop.h"
+#include "base64.hpp"
+#include <cctype>
 #include <random>
 
 #include "arg.h"
@@ -792,14 +795,39 @@ struct server_newt_extensions {
                     {"memory_total_bytes", (uint64_t) dtotal},
                 });
             }
+            // Probe NPU hardware once per process lifetime so periodic heartbeats never storm /dev/accel
+            static std::once_flag npu_probe_once;
+            static llama_npu_telemetry cached_npu = {};
+            std::call_once(npu_probe_once, []() {
+                llama_npu_coop_get_telemetry(nullptr, &cached_npu);
+            });
+            const double npu_tops = cached_npu.npu_online ? cached_npu.peak_tops : 0.0;
+            const std::string npu_workload(cached_npu.active_workload);
+            const std::string npu_dev_path(cached_npu.device_path);
+
             auto res = std::make_unique<server_http_res>();
             res->status = 200;
             res->data = safe_json_to_str({
-                {"object",     "fleet_describe"},
-                {"machine_id", server_db_machine_id()},
-                {"port",       port},
-                {"db",         server_db_available(db_ptr)},
-                {"devices",    devices},
+                {"object",              "fleet_describe"},
+                {"machine_id",          server_db_machine_id()},
+                {"port",                port},
+                {"db",                  server_db_available(db_ptr)},
+                {"devices",             devices},
+                {"npu_online",          cached_npu.npu_online},
+                {"npu_tops",            npu_tops},
+                {"npu_active_workload", npu_workload},
+                {"npu_utilization_pct", cached_npu.utilization_pct},
+                {"npu", {
+                    {"present",          cached_npu.npu_present},
+                    {"online",           cached_npu.npu_online},
+                    {"device_path",      npu_dev_path},
+                    {"array_cols",       cached_npu.array_cols},
+                    {"array_rows",       cached_npu.array_rows},
+                    {"tops",             npu_tops},
+                    {"zero_copy_dmabuf", cached_npu.zero_copy_dmabuf},
+                    {"active_workload",  npu_workload},
+                    {"utilization_pct",  cached_npu.utilization_pct},
+                }},
             });
             return res;
         }
@@ -1581,7 +1609,229 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/v1/spec/verify-tree",      ex_wrapper(routes.post_spec_verify_tree));
     ctx_http.post("/v1/contexts/prefill_files", ex_wrapper(routes.post_cls_prefill_files));
     ctx_http.post("/v1/contexts/update_diff",   ex_wrapper(routes.post_cls_update_diff));
+
+    // Hybrid-CLS-v3 single-node routes registered in server_register_routes() so BOTH
+    // standalone servers AND router-mode child workers serve them (preserving /cluster/v1/* isolation).
+    auto is_safe_cls_id = [](const std::string & s) -> bool {
+        if (s.empty() || s.size() > 128u) return false;
+        if (s[0] == '.') return false;
+        if (s.find("..") != std::string::npos) return false;
+        for (unsigned char c : s) {
+            if (!std::isalnum(c) && c != '-' && c != '_' && c != '.') {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto make_cls_v3_json = [](const llama_cls_context_info & info, const llama_cls_context_manager & mgr) -> json {
+        json files = json::array();
+        for (const auto & f : info.files) {
+            files.push_back({
+                {"path",         f.path},
+                {"content_hash", f.content_hash},
+                {"pool_start",   f.pool_start},
+                {"pool_count",   f.pool_count},
+                {"token_start",  f.token_start},
+                {"token_count",  f.token_count},
+                {"token_est",    f.token_est},
+                {"tombstoned",   f.tombstoned},
+            });
+        }
+        const auto hst = mgr.store_stats();
+        json j = {
+            {"object",            "cls_context"},
+            {"context_id",        info.context_id},
+            {"parent_context_id", info.parent_context_id.empty() ? json(nullptr) : json(info.parent_context_id)},
+            {"segment_id",        info.segment_id},
+            {"mode",              info.mode},
+            {"total_pools",       info.total_pools},
+            {"live_pools",        info.live_pools},
+            {"tombstoned_pools",  info.tombstoned_pools},
+            {"total_tokens",      info.total_tokens},
+            {"total_tokens_est",  info.total_tokens_est},
+            {"kvzip_applied",     info.kvzip_applied},
+            {"kvzip_kept_pools",  info.kvzip_kept_pools},
+            {"kvzip_pruned_pools",info.kvzip_pruned_pools},
+            {"kvzip_ratio",       info.kvzip_ratio},
+            {"kvzip_recon_cosine",info.kvzip_recon_cosine},
+            {"files",             files},
+            {"hkv_l4", {
+                {"l4_online",            hst.l4_online},
+                {"o_direct_active",      hst.o_direct_active},
+                {"io_uring_active",      hst.io_uring_active},
+                {"io_uring_batches",     hst.io_uring_batches},
+                {"io_uring_ops",         hst.io_uring_ops},
+                {"l2_active_vram_bytes", hst.l2_active_vram_bytes},
+            }},
+        };
+        if (info.is_composed) {
+            j["chunks_stitched"]              = info.compose_telemetry.chunks_stitched;
+            j["recompute_ratio"]              = info.compose_telemetry.recompute_ratio;
+            j["recompute_tokens"]             = info.compose_telemetry.recompute_tokens;
+            j["deltanet_prefix_reuse_tokens"] = info.compose_telemetry.deltanet_prefix_reuse_tokens;
+            j["deltanet_tail_tokens"]         = info.compose_telemetry.deltanet_tail_tokens;
+            j["deltanet_chunkwise_refresh"]   = info.compose_telemetry.deltanet_chunkwise_refresh;
+            j["epic_sinks_suppressed"]        = info.compose_telemetry.epic_sinks_suppressed;
+            j["estimated_ttft_speedup"]       = info.compose_telemetry.estimated_ttft_speedup;
+        }
+        return j;
+    };
+
+    ctx_http.post("/v1/contexts/compose", ex_wrapper(
+        [is_safe_cls_id, make_cls_v3_json](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            if (req.body.size() > (4ULL << 20)) {
+                res->status = 413;
+                res->data = safe_json_to_str(format_error_response("compose request exceeds 4 MiB limit", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            json body = json::parse_no_throw(req.body);
+            if (body.is_discarded() || !body.is_object() ||
+                !body.contains("file_context_ids") || !body.at("file_context_ids").is_array()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'file_context_ids' array is required", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            const auto & arr = body.at("file_context_ids");
+            if (arr.empty() || arr.size() > 256u) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("'file_context_ids' must contain 1..256 entries", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            std::vector<std::string> cids;
+            cids.reserve(arr.size());
+            for (const auto & item : arr) {
+                if (!item.is_string() || !is_safe_cls_id(item.get<std::string>())) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("invalid context id in 'file_context_ids'", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                cids.push_back(item.get<std::string>());
+            }
+            const float blend_ratio = std::clamp(body.value("blend_ratio", 0.15f), 0.01f, 1.0f);
+            const bool  is_hybrid   = body.value("is_hybrid_deltanet", false);
+
+            auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+            llama_cls_context_info info;
+            std::string err;
+            if (!mgr.compose_contexts_auto(cids, blend_ratio, is_hybrid, info, err)) {
+                res->status = err.find("not found") != std::string::npos ? 404 : 400;
+                res->data = safe_json_to_str(format_error_response(err, res->status == 404 ? ERROR_TYPE_NOT_FOUND : ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            res->status = 200;
+            res->data = safe_json_to_str(make_cls_v3_json(info, mgr));
+            return res;
+        }
+    ));
+
+    ctx_http.post("/v1/contexts/import", ex_wrapper(
+        [is_safe_cls_id, make_cls_v3_json](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            if (req.body.empty()) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("empty bundle payload", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (req.body.size() > llama_cls_context_manager::kMaxContextBundleBytes) {
+                res->status = 413;
+                res->data = safe_json_to_str(format_error_response("context bundle exceeds 256 MiB hard cap", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            std::string override_cid = req.get_param("context_id");
+            if (!override_cid.empty() && !is_safe_cls_id(override_cid)) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("invalid context_id parameter", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            std::string raw_bytes;
+            bool is_json_envelope = false;
+            for (const auto & [k, v] : req.headers) {
+                std::string kl = k;
+                std::transform(kl.begin(), kl.end(), kl.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                std::string vl = v;
+                std::transform(vl.begin(), vl.end(), vl.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (kl == "content-type" && vl.find("application/json") != std::string::npos) {
+                    is_json_envelope = true;
+                    break;
+                }
+            }
+            if (is_json_envelope) {
+                json body = json::parse_no_throw(req.body);
+                if (body.is_discarded() || !body.is_object() || !body.contains("bundle_b64") || !body.at("bundle_b64").is_string()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("JSON import requires 'bundle_b64' string", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                if (override_cid.empty() && body.contains("context_id") && body.at("context_id").is_string()) {
+                    override_cid = body.at("context_id").get<std::string>();
+                    if (!override_cid.empty() && !is_safe_cls_id(override_cid)) {
+                        res->status = 400;
+                        res->data = safe_json_to_str(format_error_response("invalid context_id", ERROR_TYPE_INVALID_REQUEST));
+                        return res;
+                    }
+                }
+                try {
+                    raw_bytes = base64::decode(body.at("bundle_b64").get<std::string>());
+                } catch (const std::exception &) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("invalid base64 in 'bundle_b64'", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                if (raw_bytes.size() > llama_cls_context_manager::kMaxContextBundleBytes) {
+                    res->status = 413;
+                    res->data = safe_json_to_str(format_error_response("decoded bundle exceeds 256 MiB hard cap", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            } else {
+                raw_bytes = req.body;
+            }
+
+            auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+            llama_cls_context_info info;
+            std::string err;
+            if (!mgr.import_context_bundle(
+                    reinterpret_cast<const uint8_t *>(raw_bytes.data()),
+                    raw_bytes.size(),
+                    override_cid,
+                    info,
+                    err)) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            res->status = 200;
+            res->data = safe_json_to_str(make_cls_v3_json(info, mgr));
+            return res;
+        }
+    ));
+
     ctx_http.get ("/v1/contexts/stats",         ex_wrapper(routes.get_cls_stats));
+    ctx_http.get ("/v1/contexts/:id/bundle", ex_wrapper(
+        [is_safe_cls_id](const server_http_req & req) -> server_http_res_ptr {
+            const std::string id = req.get_param("id");
+            auto res = std::make_unique<server_http_res>();
+            if (!is_safe_cls_id(id)) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("invalid context id", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+            std::vector<uint8_t> bundle;
+            std::string err;
+            if (!mgr.export_context_bundle(id, bundle, err)) {
+                res->status = 404;
+                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_NOT_FOUND));
+                return res;
+            }
+            res->status = 200;
+            res->content_type = "application/octet-stream";
+            res->data.assign(reinterpret_cast<const char *>(bundle.data()), bundle.size());
+            res->headers["X-Llama-Context-Id"] = id;
+            return res;
+        }
+    ));
     ctx_http.get ("/v1/contexts/:id",           ex_wrapper(routes.get_cls_context));
     ctx_http.post("/v1/contexts/:id/evict",     ex_wrapper(routes.post_cls_evict));
 

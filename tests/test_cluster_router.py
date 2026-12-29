@@ -19,6 +19,7 @@ import shutil
 import socket
 import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 
 def free_port() -> int:
@@ -77,7 +79,8 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 class MockPeerState:
     def __init__(self, node_id: str, backend: str, gpu_name: str, vram_free_gib: int, vram_total_gib: int,
-                 models: list, fast_cache_keys=None, tp_group: str = "", tp_size: int = 1, tp_active: bool = False):
+                 models: list, fast_cache_keys=None, tp_group: str = "", tp_size: int = 1, tp_active: bool = False,
+                 npu_online: bool = False, npu_tops: float = 0.0, npu_active_workload: str = "", npu_utilization_pct: float = 0.0):
         self.node_id = node_id
         self.backend = backend
         self.gpu_name = gpu_name
@@ -88,11 +91,18 @@ class MockPeerState:
         self.tp_group = tp_group
         self.tp_size = tp_size
         self.tp_active = tp_active
+        self.npu_online = npu_online
+        self.npu_tops = npu_tops
+        self.npu_active_workload = npu_active_workload
+        self.npu_utilization_pct = npu_utilization_pct
         self.slots_busy = 0
         self.load_calls = []
         self.unload_calls = []
         self.chat_calls = []
         self.sync_calls = []
+        self.compose_calls = []
+        self.imported_contexts = {}
+        self.bundles = {}
         self.slow_stream_event = threading.Event()
         self.slow_stream_started = threading.Event()
         self.ctx_seq = 0
@@ -166,6 +176,10 @@ def start_mock_peer(state: MockPeerState, expected_token: str = ""):
                         "tp_group": state.tp_group,
                         "tp_size": state.tp_size,
                         "tp_group_active": state.tp_active,
+                        "npu_online": state.npu_online,
+                        "npu_tops": state.npu_tops,
+                        "npu_active_workload": state.npu_active_workload,
+                        "npu_utilization_pct": state.npu_utilization_pct,
                         "devices": [{
                             "backend": state.backend,
                             "name": state.gpu_name,
@@ -176,6 +190,15 @@ def start_mock_peer(state: MockPeerState, expected_token: str = ""):
                     })
             elif self.path == "/cluster/v1/contexts/index":
                 self._send_json(200, {"node_id": state.node_id, "contexts": []})
+            elif self.path.startswith("/v1/contexts/") and self.path.endswith("/bundle"):
+                cid = self.path[len("/v1/contexts/"):-len("/bundle")]
+                with state.lock:
+                    payload = state.bundles.get(cid, f"SLCB-MOCK-BUNDLE:{state.node_id}:{cid}".encode())
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
             elif self.path.startswith("/v1/contexts/"):
                 cid = self.path.split("/")[-1]
                 self._send_json(200, {"context_id": cid, "node_id": state.node_id, "status": "resident"})
@@ -186,10 +209,33 @@ def start_mock_peer(state: MockPeerState, expected_token: str = ""):
             if not self._check_auth():
                 return
             length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            raw_bytes = self.rfile.read(length) if length > 0 else b""
+            path_only, _, query_str = self.path.partition("?")
+
+            if path_only == "/v1/contexts/import":
+                cid = ""
+                for kv in query_str.split("&"):
+                    if kv.startswith("context_id="):
+                        cid = kv.split("=", 1)[1]
+                if not cid:
+                    with state.lock:
+                        state.ctx_seq += 1
+                        cid = f"ctx-imp-{state.node_id}-{state.ctx_seq}"
+                with state.lock:
+                    state.imported_contexts[cid] = raw_bytes
+                    state.bundles[cid] = raw_bytes
+                self._send_json(200, {
+                    "object": "cls_context",
+                    "context_id": cid,
+                    "node_id": state.node_id,
+                    "imported_bytes": len(raw_bytes),
+                })
+                return
+
+            raw = raw_bytes.decode("utf-8") if raw_bytes else "{}"
             body = json.loads(raw) if raw else {}
 
-            if self.path == "/models/load":
+            if path_only == "/models/load":
                 mid = body.get("model", "")
                 with state.lock:
                     state.load_calls.append(mid)
@@ -220,11 +266,31 @@ def start_mock_peer(state: MockPeerState, expected_token: str = ""):
                 with state.lock:
                     state.ctx_seq += 1
                     cid = f"ctx-{state.node_id}-{state.ctx_seq}"
+                    state.bundles[cid] = f"SLCB-BUNDLE:{state.node_id}:{cid}".encode()
                 self._send_json(200, {
                     "object": "cls_context",
                     "context_id": cid,
                     "node_id": state.node_id,
                     "files": body.get("files", []),
+                })
+
+            elif self.path == "/v1/contexts/compose":
+                cids = body.get("file_context_ids", [])
+                blend_ratio = float(body.get("blend_ratio", 0.15))
+                with state.lock:
+                    state.ctx_seq += 1
+                    cid = f"ctx-composed-{state.node_id}-{state.ctx_seq}"
+                    state.compose_calls.append(body)
+                    state.bundles[cid] = f"SLCB-COMPOSED:{state.node_id}:{cid}:{','.join(cids)}".encode()
+                self._send_json(200, {
+                    "object": "cls_context",
+                    "context_id": cid,
+                    "node_id": state.node_id,
+                    "chunks_stitched": len(cids),
+                    "recompute_ratio": blend_ratio,
+                    "deltanet_tail_tokens": max(0, (len(cids) - 1) * 512),
+                    "epic_sinks_suppressed": max(0, len(cids) - 1),
+                    "estimated_ttft_speedup": 5.25,
                 })
 
             elif self.path in ("/v1/chat/completions", "/v1/completions", "/v1/responses"):
@@ -392,6 +458,10 @@ def main():
             {"id": "llama-8b-b", "status": "loaded", "size_bytes": 6 * GIB, "path": "/local/llama-8b-b.gguf"},
         ],
         fast_cache_keys=["cold-fastcache-14b"],
+        npu_online=True,
+        npu_tops=50.0,
+        npu_active_workload="whisper-v3-turbo",
+        npu_utilization_pct=42.5,
     )
 
     # Peer C: Active TP=3 group node (must NEVER be torn down by auto-load!)
@@ -890,7 +960,131 @@ def main():
 
         print("[PASS] 9. Security regression suite (Featherless auth replacement, SSRF guard, strict US region, path traversal) verified")
 
-        print("\nALL 9 END-TO-END INTEGRATION TESTS PASSED!")
+        # 10. Hybrid-CLS-v3: /cluster/v1/contexts/compose, :id/bundle + path traversal guard,
+        #     P2P context migration off a draining peer, and live XDNA2 NPU telemetry in /cluster/v1/status!
+        c_st10, _, st10 = http_json(f"{base_url}/cluster/v1/status", headers=auth_hdr)
+        assert c_st10 == 200
+        strix_node = next(n for n in st10["nodes"] if n["node_id"] == "peer-strix-fast")
+        assert strix_node["npu_online"] is True, strix_node
+        assert abs(strix_node["npu_tops"] - 50.0) < 1e-6, strix_node
+        assert strix_node["npu_active_workload"] == "whisper-v3-turbo", strix_node
+        assert abs(strix_node["npu_utilization_pct"] - 42.5) < 1e-6, strix_node
+
+        c_pf2, _, pf2_body = http_json(
+            f"{base_url}/cluster/v1/contexts/prefill_files",
+            method="POST",
+            body={"model": "llama-8b-b", "files": [{"path": "b.py", "content": "print(2)"}]},
+            headers=auth_hdr,
+        )
+        assert c_pf2 == 200
+        ctx_id_2 = pf2_body["context_id"]
+
+        c_comp, _h_comp, comp_body = http_json(
+            f"{base_url}/cluster/v1/contexts/compose",
+            method="POST",
+            body={"model": "llama-8b-b", "file_context_ids": [ctx_id, ctx_id_2], "blend_ratio": 0.15, "is_hybrid_deltanet": True},
+            headers=auth_hdr,
+        )
+        assert c_comp == 200, f"expected 200 on compose, got {c_comp}: {comp_body}"
+        assert comp_body["chunks_stitched"] == 2
+        assert comp_body["epic_sinks_suppressed"] >= 1
+        assert comp_body["estimated_ttft_speedup"] >= 4.0
+        composed_cid = comp_body["context_id"]
+
+        req_b = urllib.request.Request(f"{base_url}/cluster/v1/contexts/{composed_cid}/bundle", headers=auth_hdr, method="GET")
+        with urllib.request.urlopen(req_b, timeout=10.0) as resp_b:
+            assert resp_b.status == 200
+            bundle_raw = resp_b.read()
+            assert composed_cid.encode("utf-8") in bundle_raw
+
+        c_bpt, _, bpt_res = http_json(f"{base_url}/cluster/v1/contexts/bad..bundle/bundle", method="GET", headers=auth_hdr)
+        assert c_bpt == 400, f"Path traversal guard failed on :id/bundle, got {c_bpt}: {bpt_res}"
+
+        with peer_a_state.lock:
+            peer_a_state.models.append({"id": "llama-8b-b", "status": "loaded", "size_bytes": 6 * GIB, "path": "/local/llama-8b-b.gguf"})
+        time.sleep(0.35)
+
+        c_dr, _, dr_res = http_json(
+            f"{base_url}/cluster/v1/nodes/peer-strix-fast/state",
+            method="POST",
+            body={"state": "drain", "unload_models": False, "migrate_contexts": True},
+            headers=auth_hdr,
+        )
+        assert c_dr == 200, f"drain failed: {c_dr} {dr_res}"
+        mig_list = dr_res.get("migrated_contexts", [])
+        assert any(m["context_id"] == composed_cid and m["from_node"] == "peer-strix-fast" and m["to_node"] == "peer-blackwell" and m["ok"] for m in mig_list), \
+            f"Expected P2P migration of {composed_cid} to peer-blackwell, got {mig_list}"
+        assert composed_cid in peer_a_state.imported_contexts, "Destination peer never received imported bundle!"
+
+        c_post_mig, h_post_mig, b_post_mig = http_json(
+            f"{base_url}/cluster/v1/chat/completions",
+            method="POST",
+            body={"model": "llama-8b-b", "context_id": composed_cid, "messages": [{"role": "user", "content": "after migrate"}]},
+            headers=auth_hdr,
+        )
+        assert c_post_mig == 200, f"post-migration chat failed: {c_post_mig} {b_post_mig}"
+        h_post_l = {k.lower(): v for k, v in h_post_mig.items()}
+        assert h_post_l.get("x-llama-routed-node") == "peer-blackwell", h_post_l
+        assert h_post_l.get("x-llama-route-reason") == "context_sticky", h_post_l
+
+        http_json(
+            f"{base_url}/cluster/v1/nodes/peer-strix-fast/state",
+            method="POST",
+            body={"state": "active"},
+            headers=auth_hdr,
+        )
+
+        # 10e. Verify local server.cpp /v1/fleet/describe emits live NPU telemetry fields
+        c_desc, _, desc_body = http_json(f"{base_url}/v1/fleet/describe", headers=auth_hdr)
+        assert c_desc == 200, f"/v1/fleet/describe failed: {c_desc} {desc_body}"
+        assert isinstance(desc_body.get("npu_online"), bool), desc_body
+        assert isinstance(desc_body.get("npu_tops"), (int, float)), desc_body
+        assert isinstance(desc_body.get("npu_active_workload"), str), desc_body
+        assert isinstance(desc_body.get("npu_utilization_pct"), (int, float)), desc_body
+        assert isinstance(desc_body.get("npu"), dict) and "online" in desc_body["npu"], desc_body
+
+        # 10f. Verify single-node /v1/contexts/* routes reject path traversal and embedded ../evil SLCB bundles
+        c_lpt, _, _ = http_json(f"{base_url}/v1/contexts/bad..id/bundle", headers=auth_hdr)
+        assert c_lpt == 400, f"Expected 400 on /v1/contexts/bad..id/bundle, got {c_lpt}"
+        c_lcomp_bad, _, _ = http_json(
+            f"{base_url}/v1/contexts/compose",
+            method="POST",
+            body={"file_context_ids": ["../evil"]},
+            headers=auth_hdr,
+        )
+        assert c_lcomp_bad == 400, f"Expected 400 on /v1/contexts/compose with ../evil, got {c_lcomp_bad}"
+
+        def pack_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<I", len(b)) + b
+
+        evil_slcb = bytearray()
+        evil_slcb += struct.pack("<II", 0x42434C53, 1)
+        evil_slcb += pack_str("../evil")
+        evil_slcb += pack_str("")
+        evil_slcb += pack_str("metadata_only")
+        evil_slcb += struct.pack("<IIIIII", 64, 1, 1, 0, 64, 64)
+        evil_slcb += struct.pack("<I", 0)
+        evil_slcb += struct.pack("<IIff", 0, 0, 1.0, 1.0)
+        evil_slcb += struct.pack("<IIIBI", 0, 0, 0, 0, 0)
+        evil_crc = zlib.crc32(evil_slcb) & 0xFFFFFFFF
+        evil_slcb += struct.pack("<I", evil_crc)
+
+        req_imp = urllib.request.Request(
+            f"{base_url}/v1/contexts/import",
+            data=bytes(evil_slcb),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_imp, timeout=10.0)
+            raise AssertionError("CRITICAL: /v1/contexts/import accepted valid-CRC SLCB with embedded ../evil context_id!")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400, f"Expected HTTP 400 for embedded ../evil context_id, got {e.code}"
+
+        print("[PASS] 10. Hybrid-CLS-v3: /contexts/compose, :id/bundle + path traversal & embedded ../evil SLCB guard, P2P drain migration & /v1/fleet/describe NPU telemetry verified")
+
+        print("\nALL 10 END-TO-END INTEGRATION TESTS PASSED!")
     finally:
         proc.terminate()
         try:
