@@ -857,8 +857,19 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
     const tensor_metadata & tm
 ) {
     if (params->target_bpw != -1.0f || params->target_size != -1) { return tensor->type; }
-    const ggml_type explicit_ov = tensor_type_override_for(qs, tensor->name);
-    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) { return (explicit_ov != GGML_TYPE_COUNT && ggml_n_dims(tensor) >= 2) ? tensor_type_fallback(qs, tensor, explicit_ov) : tensor->type; }
+    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) {
+        if (!params->only_copy && ggml_n_dims(tensor) >= 2) {
+            const ggml_type manual_type = tensor_type_override_for(qs, tensor->name);
+            if (manual_type != GGML_TYPE_COUNT) {
+                if (manual_type != tensor->type) {
+                    LLAMA_LOG_WARN("%s: %-36s - applying manual override: %s -> %s\n",
+                        __func__, tensor->name, ggml_type_name(tensor->type), ggml_type_name(manual_type));
+                }
+                return tensor_type_fallback(qs, tensor, manual_type);
+            }
+        }
+        return tensor->type;
+    }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_TOKEN_EMBD) {
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
@@ -3661,13 +3672,17 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
-        metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
-        if (!metadata[i].allows_quantization && !params->only_copy && ggml_n_dims(tensor) >= 2 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT) { metadata[i].allows_quantization = true; }
+        const bool has_manual_override = !params->only_copy && ggml_n_dims(tensor) >= 2 &&
+                                         tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT;
+        metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor) || has_manual_override;
 
-        if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
-        else { metadata[i].target_type = tensor->type; }
+        if (metadata[i].allows_quantization) {
+            metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]);
+        } else {
+            metadata[i].target_type = tensor->type;
+        }
 
-        if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
+        if (metadata[i].allows_quantization && !has_manual_override && unused_kv_tensors.count(metadata[i].name)) {
             metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
             LLAMA_LOG_INFO("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",
                 __func__, metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
