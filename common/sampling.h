@@ -179,6 +179,7 @@ size_t                   common_sampler_rollback_history_size(const struct commo
 void                     common_sampler_apply_grammar(struct common_sampler * gsmpl, llama_token_data_array * cur_p);
 std::vector<llama_token> common_sampler_compute_ff_tokens(struct common_sampler * gsmpl, size_t max_tokens = 64);
 bool                     common_sampler_rollback(struct common_sampler * gsmpl, size_t n_tokens);
+void                     common_sampler_restore_non_grammar(const struct common_sampler * src, struct common_sampler * dst);
 
 // Training-free <think> overthinking-marker logit penalty sampler (Lotfi et al., 2026).
 // Subtracts `penalty` from logits of reasoning-branch marker tokens only while inside <think>...</think>.
