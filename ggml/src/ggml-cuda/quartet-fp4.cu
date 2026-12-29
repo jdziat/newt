@@ -1,7 +1,7 @@
 #include "quartet-fp4.cuh"
+#include "blaslt.cuh"
 #include "common-float.cuh"
 #include "common-reduce.cuh"
-#include "blaslt.cuh"
 #include "common.cuh"
 #include "common-context.cuh"
 #include "common-math.cuh"
@@ -9,6 +9,7 @@
 #include "mma.cuh"
 #include "../ggml-mxfp4-eden.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -196,7 +197,7 @@ static __global__ void quartet_quantize_nvfp4_kernel(
             v = ((signs >> lane16) & 1u) ? v : -v;
 #pragma unroll
             for (int delta = 1; delta < 16; delta <<= 1) {
-                const float peer = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v, delta, 16);
+                const float peer = __shfl_xor_sync(0xFFFFFFFF, v, delta, 16);
                 v = ((lane16 & delta) == 0) ? (v + peer) : (peer - v);
             }
             v *= 0.25f; // 1 / sqrt(16)
@@ -206,7 +207,7 @@ static __global__ void quartet_quantize_nvfp4_kernel(
         float amax = fabsf(v);
 #pragma unroll
         for (int mask = 8; mask > 0; mask >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, mask, 16));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, 16));
         }
 
         uint8_t nib     = 0u;
@@ -218,7 +219,7 @@ static __global__ void quartet_quantize_nvfp4_kernel(
 
             // Quartet II MS-EDEN radial projection: s_eden = s0 * (u^T u) / (u^T (s0 * q))
             // Use the active half-warp mask so a zero sibling half-warp never violates CUDA shuffle mask semantics.
-            const ggml_cuda_thread_mask_t half_mask = (half_id == 0) ? (ggml_cuda_thread_mask_t) 0x0000FFFFu : (ggml_cuda_thread_mask_t) 0xFFFF0000u;
+            const unsigned half_mask = (half_id == 0) ? 0x0000FFFFu : 0xFFFF0000u;
             float u2 = v * v;
             float uq = v * (s0 * qi);
 #pragma unroll
@@ -235,16 +236,16 @@ static __global__ void quartet_quantize_nvfp4_kernel(
 
         // Pack 8 consecutive E2M1 nibbles into 1 uint32 via 3 warp shuffles.
         uint32_t packed = ((uint32_t) nib) << ((lane & 7) * 4);
-        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 1, 8);
-        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 2, 8);
-        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 4, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 1, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 2, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 4, 8);
         if ((lane & 7) == 0) {
             const int q_idx = b * 4 + (lane >> 3); // 0..7
             out_q[(int64_t) r * (K_pad >> 3) + (int64_t) k_blk64 * 8 + q_idx] = packed;
         }
 
         scales[2 * b + 0] = sc_code;
-        scales[2 * b + 1] = (uint8_t) __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, (int) sc_code, 16, WARP_SIZE);
+        scales[2 * b + 1] = (uint8_t) __shfl_sync(0xFFFFFFFF, (int) sc_code, 16, WARP_SIZE);
     }
 
     if (lane == 0) {
@@ -301,7 +302,7 @@ static __global__ void quartet_quantize_mxfp4_kernel(
             v = ((signs >> lane) & 1u) ? v : -v;
 #pragma unroll
             for (int delta = 1; delta < 32; delta <<= 1) {
-                const float peer = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v, delta, 32);
+                const float peer = __shfl_xor_sync(0xFFFFFFFF, v, delta, 32);
                 v = ((lane & delta) == 0) ? (v + peer) : (peer - v);
             }
             v *= 0.17677669529663689f; // 1 / sqrt(32)
@@ -310,7 +311,7 @@ static __global__ void quartet_quantize_mxfp4_kernel(
         float amax = fabsf(v);
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, mask, 32));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, 32));
         }
 
         uint8_t nib     = 0u;
@@ -327,8 +328,8 @@ static __global__ void quartet_quantize_mxfp4_kernel(
                 float uq = v * (s_e8m0 * qi);
 #pragma unroll
                 for (int mask = 16; mask > 0; mask >>= 1) {
-                    u2 += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, u2, mask, 32);
-                    uq += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, uq, mask, 32);
+                    u2 += __shfl_xor_sync(0xFFFFFFFF, u2, mask, 32);
+                    uq += __shfl_xor_sync(0xFFFFFFFF, uq, mask, 32);
                 }
                 u2_64 += u2;
                 uq_64 += uq;
@@ -336,9 +337,9 @@ static __global__ void quartet_quantize_mxfp4_kernel(
         }
 
         uint32_t packed = ((uint32_t) nib) << ((lane & 7) * 4);
-        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 1, 8);
-        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 2, 8);
-        packed |= __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, packed, 4, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 1, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 2, 8);
+        packed |= __shfl_xor_sync(0xFFFFFFFF, packed, 4, 8);
         if ((lane & 7) == 0) {
             const int q_idx = b * 4 + (lane >> 3);
             out_q[(int64_t) r * (K_pad >> 3) + (int64_t) k_blk64 * 8 + q_idx] = packed;
@@ -632,8 +633,8 @@ static __global__ void quartet_fp4_gemm_fallback_kernel(
             if constexpr (IS_NVFP4) {
 #pragma unroll
                 for (int sub = 0; sub < 4; ++sub) {
-                    const float sa = 2.0f * ggml_cuda_ue4m3_to_fp32((sa_pack >> (8 * sub)) & 0xFFu);
-                    const float sb = 2.0f * ggml_cuda_ue4m3_to_fp32((sb_pack >> (8 * sub)) & 0xFFu);
+                    const float sa = ggml_cuda_ue4m3_to_fp32((sa_pack >> (8 * sub)) & 0xFFu);
+                    const float sb = ggml_cuda_ue4m3_to_fp32((sb_pack >> (8 * sub)) & 0xFFu);
                     float dot = 0.0f;
 #pragma unroll
                     for (int w = 0; w < 2; ++w) {
@@ -1258,6 +1259,497 @@ int ggml_cuda_quartet_nvfp4_benchmark(
     CUDA_CHECK(cudaEventDestroy(ev_start));
     CUDA_CHECK(cudaEventDestroy(ev_stop));
     CUDA_CHECK(cudaStreamDestroy(stream));
+    return 0;
+}
+
+} // extern "C"
+
+// ============================================================================
+// Standalone Quartet-II MS-EDEN Quantization Kernels (Philox-4x32-10 RNG)
+// Bit-exact parity with host llama_quartet2_mseden_quantize_host().
+// ============================================================================
+
+namespace {
+
+static constexpr float    QUARTET2_NVFP4_AMAX_TARGET = 6.0f * 200.0f; // 1200.0f => s_eden <= 400 < 448
+static constexpr uint64_t QUARTET2_MAX_ELEMS         = 1ULL << 30;
+static constexpr uint64_t QUARTET2_MAX_GRID          = 65535ULL;
+
+static __device__ __forceinline__ void quartet2_philox4x32_10(
+        uint32_t seed, uint64_t block_idx, uint32_t stream,
+        uint32_t & out0, uint32_t & out1) {
+    constexpr uint32_t kM0 = 0xD2511F53u;
+    constexpr uint32_t kM1 = 0xCD9E8D57u;
+    constexpr uint32_t kW0 = 0x9E3779B9u;
+    constexpr uint32_t kW1 = 0xBB67AE85u;
+
+    uint32_t c0 = static_cast<uint32_t>(block_idx & 0xFFFFFFFFULL);
+    uint32_t c1 = static_cast<uint32_t>(block_idx >> 32);
+    uint32_t c2 = 0u;
+    uint32_t c3 = 0u;
+    uint32_t k0 = seed;
+    uint32_t k1 = stream;
+
+#pragma unroll
+    for (int round = 0; round < 10; ++round) {
+        const uint64_t p0  = static_cast<uint64_t>(kM0) * static_cast<uint64_t>(c0);
+        const uint64_t p1  = static_cast<uint64_t>(kM1) * static_cast<uint64_t>(c2);
+        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
+        const uint32_t lo0 = static_cast<uint32_t>(p0 & 0xFFFFFFFFULL);
+        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
+        const uint32_t lo1 = static_cast<uint32_t>(p1 & 0xFFFFFFFFULL);
+
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+
+        k0 += kW0;
+        k1 += kW1;
+    }
+
+    out0 = c0;
+    out1 = c1;
+}
+
+static __device__ __forceinline__ float quartet2_ue4m3_to_fp32_exact(uint8_t code) {
+    const uint8_t c = code & 0x7Fu;
+    if (c == 0u || c == 0x7Fu) {
+        return 0.0f;
+    }
+    const int exp = (c >> 3) & 0x0F;
+    const int man = c & 0x07;
+    if (exp == 0) {
+        return ldexpf(static_cast<float>(man), -9);
+    }
+    return ldexpf(1.0f + static_cast<float>(man) * 0.125f, exp - 7);
+}
+
+static __device__ __forceinline__ uint8_t quartet2_sr_e8m0_code(float scale, float u01) {
+    if (!(scale > 0.0f) || !isfinite(scale)) {
+        return 0u;
+    }
+    int         e    = 0;
+    const float m    = frexpf(scale, &e);
+    const float p_hi = 2.0f * m - 1.0f;
+    const int   exp  = (u01 < p_hi) ? e : (e - 1);
+    int biased = exp + 127;
+    if (biased < 0)   biased = 0;
+    if (biased > 254) biased = 254;
+    return static_cast<uint8_t>(biased);
+}
+
+static __device__ __forceinline__ float quartet2_e8m0_to_fp32_exact(uint8_t code) {
+    if (code == 0xFFu) {
+        return 0.0f;
+    }
+    return ldexpf(1.0f, static_cast<int>(code) - 127);
+}
+
+static __device__ __forceinline__ void quartet2_fwht_inplace(float * v, int n) {
+    for (int len = 1; len < n; len <<= 1) {
+        for (int i = 0; i < n; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                const float a = v[i + j];
+                const float b = v[i + j + len];
+                v[i + j]       = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    const float inv = (n == 16) ? 0.25f : 0.17677669529663689f;
+    for (int i = 0; i < n; ++i) {
+        v[i] *= inv;
+    }
+}
+
+static __device__ __forceinline__ void quartet2_atomic_add_f64(double * addr, double val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+    unsigned long long int * addr_ull = reinterpret_cast<unsigned long long int *>(addr);
+    unsigned long long int old = *addr_ull;
+    unsigned long long int assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(addr_ull, assumed, __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+#else
+    atomicAdd(addr, val);
+#endif
+}
+
+template <bool IS_NVFP4>
+static __global__ void quartet2_mseden_quantize_kernel(
+        const float * __restrict__ x_in,
+        uint64_t                   n_elems,
+        const float * __restrict__ d_amax,
+        int                        use_hadamard,
+        uint32_t                   seed,
+        float * __restrict__       out_dequant,
+        uint8_t * __restrict__     out_scales,
+        uint8_t * __restrict__     out_packed,
+        double * __restrict__      d_corr_sum) {
+    constexpr int B = IS_NVFP4 ? 16 : 32;
+    const uint64_t n_blocks = (n_elems + static_cast<uint64_t>(B) - 1ULL) / static_cast<uint64_t>(B);
+    const uint64_t tid      = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride   = static_cast<uint64_t>(gridDim.x)  * blockDim.x;
+
+    const float amax_t = (IS_NVFP4 && d_amax != nullptr) ? *d_amax : 0.0f;
+    const float g      = (IS_NVFP4 && amax_t > 1e-30f) ? (QUARTET2_NVFP4_AMAX_TARGET / amax_t) : 1.0f;
+    const float inv_g  = 1.0f / g;
+
+    double thread_corr_sum = 0.0;
+
+    for (uint64_t blk = tid; blk < n_blocks; blk += stride) {
+        const uint64_t base = blk * static_cast<uint64_t>(B);
+        const uint64_t rem  = n_elems - base;
+        const int      len  = (rem < static_cast<uint64_t>(B)) ? static_cast<int>(rem) : B;
+
+        uint32_t r0 = 0u, r1 = 0u;
+        quartet2_philox4x32_10(seed, blk, 0u, r0, r1);
+        const float u01 = static_cast<float>(r1 >> 8) * (1.0f / 16777216.0f);
+
+        float   buf[B];
+        float   qvals[B];
+        uint8_t nibs[B];
+
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            float x = 0.0f;
+            if (i < len) {
+                const float raw = x_in[base + static_cast<uint64_t>(i)];
+                if (isfinite(raw)) {
+                    x = raw * g;
+                }
+            }
+            if (use_hadamard) {
+                x = ((r0 >> i) & 1u) ? x : -x;
+            }
+            buf[i] = x;
+        }
+        if (use_hadamard) {
+            quartet2_fwht_inplace(buf, B);
+        }
+
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            amax = fmaxf(amax, fabsf(buf[i]));
+        }
+
+        uint8_t sc_code = 0u;
+        float   s_hat   = 0.0f;
+        float   corr    = 1.0f;
+
+        if (amax > 1e-30f) {
+            const float s_raw  = amax * (1.0f / 6.0f);
+            const float inv_sr = 1.0f / s_raw;
+
+            double v_dot_v  = 0.0;
+            double v_dot_sq = 0.0;
+            double q_dot_q  = 0.0;
+
+#pragma unroll
+            for (int i = 0; i < B; ++i) {
+                uint8_t nib = 0u;
+                const float qi = quartet_e2m1_rtn_encode(buf[i] * inv_sr, nib);
+                qvals[i] = qi;
+                nibs[i]  = nib;
+                v_dot_v  += static_cast<double>(buf[i]) * static_cast<double>(buf[i]);
+                v_dot_sq += static_cast<double>(buf[i]) * static_cast<double>(s_raw * qi);
+                q_dot_q  += static_cast<double>(qi) * static_cast<double>(qi);
+            }
+
+            if (q_dot_q >= 1e-12 && v_dot_sq > 1e-30) {
+                const float raw_corr = static_cast<float>(v_dot_v / v_dot_sq);
+                if (isfinite(raw_corr)) {
+                    corr = fminf(2.0f, fmaxf(0.5f, raw_corr));
+                }
+            }
+
+            const float s_eden = s_raw * corr;
+            if constexpr (IS_NVFP4) {
+                sc_code = quartet_sr_ue4m3_code(s_eden, u01);
+                s_hat   = quartet2_ue4m3_to_fp32_exact(sc_code);
+            } else {
+                sc_code = quartet2_sr_e8m0_code(s_eden, u01);
+                s_hat   = quartet2_e8m0_to_fp32_exact(sc_code);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < B; ++i) {
+                qvals[i] = 0.0f;
+                nibs[i]  = 0u;
+            }
+        }
+
+        if (out_scales != nullptr) {
+            out_scales[blk] = sc_code;
+        }
+        if (out_packed != nullptr) {
+            uint8_t * pdst = out_packed + blk * static_cast<uint64_t>(B / 2);
+#pragma unroll
+            for (int i = 0; i < B; i += 2) {
+                pdst[i / 2] = static_cast<uint8_t>((nibs[i] & 0x0Fu) | ((nibs[i + 1] & 0x0Fu) << 4));
+            }
+        }
+        if (out_dequant != nullptr) {
+#pragma unroll
+            for (int i = 0; i < B; ++i) {
+                buf[i] = s_hat * qvals[i];
+            }
+            if (use_hadamard) {
+                quartet2_fwht_inplace(buf, B);
+                for (int i = 0; i < len; ++i) {
+                    const float val = ((r0 >> i) & 1u) ? buf[i] : -buf[i];
+                    out_dequant[base + static_cast<uint64_t>(i)] = val * inv_g;
+                }
+            } else {
+                for (int i = 0; i < len; ++i) {
+                    out_dequant[base + static_cast<uint64_t>(i)] = buf[i] * inv_g;
+                }
+            }
+        }
+
+        thread_corr_sum += static_cast<double>(corr);
+    }
+
+    if (d_corr_sum != nullptr && thread_corr_sum != 0.0) {
+        quartet2_atomic_add_f64(d_corr_sum, thread_corr_sum);
+    }
+}
+
+static uint32_t quartet2_compute_grid(uint64_t n_blocks, uint32_t threads) {
+    const uint64_t raw = (n_blocks + static_cast<uint64_t>(threads) - 1ULL) / static_cast<uint64_t>(threads);
+    if (raw < 1ULL) return 1u;
+    if (raw > QUARTET2_MAX_GRID) return static_cast<uint32_t>(QUARTET2_MAX_GRID);
+    return static_cast<uint32_t>(raw);
+}
+
+static int quartet2_launch_nvfp4_with_amax(
+        const float * d_x_in,
+        uint64_t      n_elems,
+        int           use_hadamard,
+        uint32_t      seed,
+        float *       d_out_dequant,
+        uint8_t *     d_out_scales,
+        uint8_t *     d_out_packed,
+        double *      d_corr_sum,
+        float *       d_amax,
+        cudaStream_t  cu_stream) {
+    if (!d_x_in || !d_amax || n_elems == 0ULL || n_elems > QUARTET2_MAX_ELEMS) {
+        return -EINVAL;
+    }
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+        return -ENODEV;
+    }
+    if (cudaMemsetAsync(d_amax, 0, sizeof(float), cu_stream) != cudaSuccess) {
+        return -EIO;
+    }
+    const uint32_t blk_amax = static_cast<uint32_t>(
+        std::min<uint64_t>((n_elems + 255ULL) / 256ULL, 256ULL));
+    quartet_reduce_amax_kernel<<<blk_amax, 256u, 0, cu_stream>>>(
+        d_x_in, static_cast<int64_t>(n_elems), d_amax);
+    if (cudaGetLastError() != cudaSuccess) {
+        return -EIO;
+    }
+
+    const uint64_t n_blocks = (n_elems + 15ULL) / 16ULL;
+    const uint32_t threads  = 128u;
+    const uint32_t grid     = quartet2_compute_grid(n_blocks, threads);
+    quartet2_mseden_quantize_kernel<true><<<grid, threads, 0, cu_stream>>>(
+        d_x_in, n_elems, d_amax, use_hadamard, seed, d_out_dequant, d_out_scales, d_out_packed, d_corr_sum);
+    if (cudaGetLastError() != cudaSuccess) {
+        return -EIO;
+    }
+    return 0;
+}
+
+} // namespace
+
+extern "C" {
+
+int ggml_cuda_quartet2_mseden_quantize_nvfp4(
+        const float * d_x_in,
+        uint64_t      n_elems,
+        int           use_hadamard,
+        uint32_t      seed,
+        float *       d_out_dequant,
+        uint8_t *     d_out_scales,
+        uint8_t *     d_out_packed,
+        double *      d_corr_sum,
+        void *        stream) {
+    if (!d_x_in || n_elems == 0ULL || n_elems > QUARTET2_MAX_ELEMS) {
+        return -EINVAL;
+    }
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+        return -ENODEV;
+    }
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    float * d_amax_tmp = nullptr;
+    if (cudaMalloc(&d_amax_tmp, sizeof(float)) != cudaSuccess) {
+        return -ENOMEM;
+    }
+    int rc = quartet2_launch_nvfp4_with_amax(
+        d_x_in, n_elems, use_hadamard, seed, d_out_dequant, d_out_scales, d_out_packed, d_corr_sum,
+        d_amax_tmp, cu_stream);
+    // Synchronize before freeing the locally owned amax scratch buffer to prevent use-after-free.
+    const cudaError_t sync_err = cudaStreamSynchronize(cu_stream);
+    (void)cudaFree(d_amax_tmp);
+    if (rc != 0) {
+        return rc;
+    }
+    return (sync_err == cudaSuccess) ? 0 : -EIO;
+}
+
+int ggml_cuda_quartet2_mseden_quantize_mxfp4(
+        const float * d_x_in,
+        uint64_t      n_elems,
+        int           use_hadamard,
+        uint32_t      seed,
+        float *       d_out_dequant,
+        uint8_t *     d_out_scales,
+        uint8_t *     d_out_packed,
+        double *      d_corr_sum,
+        void *        stream) {
+    if (!d_x_in || n_elems == 0ULL || n_elems > QUARTET2_MAX_ELEMS) {
+        return -EINVAL;
+    }
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+        return -ENODEV;
+    }
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    const uint64_t n_blocks = (n_elems + 31ULL) / 32ULL;
+    const uint32_t threads  = 128u;
+    const uint32_t grid     = quartet2_compute_grid(n_blocks, threads);
+    quartet2_mseden_quantize_kernel<false><<<grid, threads, 0, cu_stream>>>(
+        d_x_in, n_elems, nullptr, use_hadamard, seed, d_out_dequant, d_out_scales, d_out_packed, d_corr_sum);
+    if (cudaGetLastError() != cudaSuccess) {
+        return -EIO;
+    }
+    return 0;
+}
+
+int ggml_cuda_quartet2_mseden_quantize_host(
+        const float * x_in,
+        uint64_t      n_elems,
+        int           format,
+        int           use_hadamard,
+        uint32_t      seed,
+        float *       out_dequant,
+        uint8_t *     out_scales,
+        uint8_t *     out_packed,
+        uint64_t *    out_blocks,
+        double *      out_mean_corr) {
+    if (!x_in || n_elems == 0ULL || n_elems > QUARTET2_MAX_ELEMS) {
+        return -EINVAL;
+    }
+    if (format != GGML_QUARTET_FP4_NVFP4 && format != GGML_QUARTET_FP4_MXFP4) {
+        return -EINVAL;
+    }
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+        return -ENODEV;
+    }
+
+    const bool     is_nvfp4 = (format == GGML_QUARTET_FP4_NVFP4);
+    const uint64_t B        = is_nvfp4 ? 16ULL : 32ULL;
+    const uint64_t n_blocks = (n_elems + B - 1ULL) / B;
+
+    const size_t bytes_x      = static_cast<size_t>(n_elems) * sizeof(float);
+    const size_t bytes_scales = static_cast<size_t>(n_blocks);
+    const size_t bytes_packed = static_cast<size_t>(n_blocks * (B / 2ULL));
+
+    float *   d_x      = nullptr;
+    float *   d_deq    = nullptr;
+    float *   d_amax   = nullptr;
+    uint8_t * d_scales = nullptr;
+    uint8_t * d_packed = nullptr;
+    double *  d_corr   = nullptr;
+    cudaStream_t stream = nullptr;
+
+    auto cleanup = [&]() {
+        if (stream)   (void)cudaStreamDestroy(stream);
+        if (d_corr)   (void)cudaFree(d_corr);
+        if (d_packed) (void)cudaFree(d_packed);
+        if (d_scales) (void)cudaFree(d_scales);
+        if (d_amax)   (void)cudaFree(d_amax);
+        if (d_deq)    (void)cudaFree(d_deq);
+        if (d_x)      (void)cudaFree(d_x);
+    };
+
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaMalloc(&d_x, bytes_x) != cudaSuccess ||
+        cudaMalloc(&d_corr, sizeof(double)) != cudaSuccess) {
+        cleanup();
+        return -ENOMEM;
+    }
+    if (is_nvfp4 && cudaMalloc(&d_amax, sizeof(float)) != cudaSuccess) {
+        cleanup();
+        return -ENOMEM;
+    }
+    if (out_dequant && cudaMalloc(&d_deq, bytes_x) != cudaSuccess) {
+        cleanup();
+        return -ENOMEM;
+    }
+    if (out_scales && cudaMalloc(&d_scales, bytes_scales) != cudaSuccess) {
+        cleanup();
+        return -ENOMEM;
+    }
+    if (out_packed && cudaMalloc(&d_packed, bytes_packed) != cudaSuccess) {
+        cleanup();
+        return -ENOMEM;
+    }
+
+    if (cudaMemcpyAsync(d_x, x_in, bytes_x, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemsetAsync(d_corr, 0, sizeof(double), stream) != cudaSuccess) {
+        cleanup();
+        return -EIO;
+    }
+
+    // Never touch g_ws_map with an ephemeral stream: pass our own d_amax owned by cleanup().
+    const int rc = is_nvfp4
+        ? quartet2_launch_nvfp4_with_amax(
+              d_x, n_elems, use_hadamard, seed, d_deq, d_scales, d_packed, d_corr, d_amax, stream)
+        : ggml_cuda_quartet2_mseden_quantize_mxfp4(
+              d_x, n_elems, use_hadamard, seed, d_deq, d_scales, d_packed, d_corr, stream);
+    if (rc != 0) {
+        (void)cudaStreamSynchronize(stream);
+        cleanup();
+        return rc;
+    }
+
+    double h_corr_sum = 0.0;
+    if (out_dequant && cudaMemcpyAsync(out_dequant, d_deq, bytes_x, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(stream);
+        cleanup();
+        return -EIO;
+    }
+    if (out_scales && cudaMemcpyAsync(out_scales, d_scales, bytes_scales, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(stream);
+        cleanup();
+        return -EIO;
+    }
+    if (out_packed && cudaMemcpyAsync(out_packed, d_packed, bytes_packed, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(stream);
+        cleanup();
+        return -EIO;
+    }
+    if (cudaMemcpyAsync(&h_corr_sum, d_corr, sizeof(double), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        cleanup();
+        return -EIO;
+    }
+
+    if (out_blocks) {
+        *out_blocks = n_blocks;
+    }
+    if (out_mean_corr) {
+        *out_mean_corr = (n_blocks > 0ULL) ? (h_corr_sum / static_cast<double>(n_blocks)) : 1.0;
+    }
+    cleanup();
     return 0;
 }
 
