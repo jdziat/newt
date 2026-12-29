@@ -893,6 +893,12 @@ struct mtmd_context {
     // batching
     int32_t batch_max_tokens;
 
+    // Training-free VisionZip (CVPR 2025): 0.0f = disabled by default
+    float visionzip_ratio = 0.0f;
+    size_t last_encoded_n_tokens = 0;
+    mtmd_visionzip_result last_visionzip_result = {};
+    bool has_last_visionzip_result = false;
+
     // TODO @ngxson : add timings
 
     mtmd_context(const char * mmproj_fname,
@@ -905,7 +911,8 @@ struct mtmd_context {
         n_embd_text     (text_model ? llama_model_n_embd_inp(text_model) : -1),
         vocab           (text_model ? llama_model_get_vocab(text_model) : nullptr),
         text_model      (text_model),
-        batch_max_tokens(ctx_params.batch_max_tokens)
+        batch_max_tokens(ctx_params.batch_max_tokens),
+        visionzip_ratio (mtmd_visionzip_ratio_from_env())
     {
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
@@ -2652,7 +2659,50 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
-static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
+// Shared post-encode VisionZip gate used by both mtmd_encode_impl and mtmd_test_visionzip_e2e
+// so production and E2E bounds tests execute the exact same logic.
+static bool mtmd_apply_visionzip_post_encode(
+    std::vector<float> & out_embd,
+    size_t               n_tokens_in,
+    size_t               n_embd,
+    float                ratio,
+    bool                 use_mrope,
+    mtmd_pos_type        pos_type,
+    size_t             & last_encoded_n_tokens,
+    mtmd_visionzip_result & last_result,
+    bool               & has_last_result) {
+    last_encoded_n_tokens = n_tokens_in;
+    has_last_result = false;
+    if (!(ratio > 0.0f && ratio < 1.0f)) {
+        return true;
+    }
+    if (use_mrope || pos_type != MTMD_POS_TYPE_NORMAL) {
+        LOG_DBG("%s: skipping VisionZip because model uses M-RoPE or non-normal 2D positions\n", __func__);
+        return true;
+    }
+    if (n_tokens_in <= 2) {
+        return true;
+    }
+    mtmd_visionzip_params vz = mtmd_visionzip_params_default();
+    vz.ratio = ratio;
+    const size_t target_tok = mtmd_visionzip_output_tokens(n_tokens_in, vz.ratio);
+    if (target_tok >= n_tokens_in) {
+        return true;
+    }
+    std::vector<float> compressed(target_tok * n_embd);
+    mtmd_visionzip_result info = {};
+    if (mtmd_visionzip_compress(out_embd.data(), n_tokens_in, n_embd,
+                                nullptr, vz, compressed.data(), nullptr, &info) != 0) {
+        return false;
+    }
+    out_embd = std::move(compressed);
+    last_encoded_n_tokens = info.n_tokens_out;
+    last_result = info;
+    has_last_result = true;
+    return true;
+}
+
+static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd, bool allow_visionzip = true) {
     mtmd_subcontext * sctx = ctx->ctx_v.get();
     if (!sctx) {
         LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
@@ -2662,6 +2712,8 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
     int n_embd_out = ctx->n_embd_out();
     auto n_tokens_out = image_tokens->n_tokens();
     out_embd.resize((size_t)n_embd_out * n_tokens_out);
+    ctx->last_encoded_n_tokens = 0;
+    ctx->has_last_visionzip_result = false;
 
     if (image_tokens->is_placeholder()) {
         LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
@@ -2683,12 +2735,27 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
             offset += embd.size();
         }
         GGML_ASSERT(offset == out_embd.size());
+        ctx->last_encoded_n_tokens = n_tokens_out;
         return 0;
     }
 
     bool ok = sctx->encode_batch(ctx->n_threads,
         &image_tokens->batch_f32,
         out_embd);
+
+    if (ok) {
+        ctx->last_encoded_n_tokens = n_tokens_out;
+    }
+
+    // Apply training-free VisionZip compression before visual embeddings enter LLM prefill.
+    // Skip cleanly for M-RoPE or non-normal 2D/canvas positional grids so nx*ny positions stay valid,
+    // and only run when the caller supports dynamic output token counts (`allow_visionzip`).
+    if (ok && allow_visionzip) {
+        mtmd_apply_visionzip_post_encode(
+            out_embd, n_tokens_out, (size_t) n_embd_out,
+            ctx->visionzip_ratio, mtmd_decode_use_mrope(ctx), image_tokens->pos,
+            ctx->last_encoded_n_tokens, ctx->last_visionzip_result, ctx->has_last_visionzip_result);
+    }
 
     return ok ? 0 : 1;
 }
@@ -2826,8 +2893,9 @@ static int32_t mtmd_qwen3tts_ref_encode(mtmd_context * ctx, const mtmd_audio_tok
     return 0;
 }
 
-static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk * chunk, std::vector<float> & out_embd) {
+static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk * chunk, std::vector<float> & out_embd, bool allow_visionzip = true) {
     ctx->gen_ref = {}; // see mtmd_gen_state_set_ref()
+    ctx->last_encoded_n_tokens = 0;
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         LOG_WRN("mtmd_encode_chunk has no effect for text chunks\n");
         return 0;
@@ -2844,7 +2912,7 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
             LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
             return 1;
         }
-        return mtmd_encode_impl(ctx, chunk->tokens_image.get(), out_embd);
+        return mtmd_encode_impl(ctx, chunk->tokens_image.get(), out_embd, allow_visionzip);
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
         if (chunk->tokens_audio == nullptr) {
             LOG_ERR("%s: audio tokens are null\n", __func__);
@@ -2903,7 +2971,11 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         if (ok && n_embd_out != n_embd_a) {
             mtmd_audio_embd_pad_rows(out_embd, n_tokens, n_embd_a, n_embd_out);
         }
-        return ok ? 0 : 1;
+        const int32_t rc = ok ? 0 : 1;
+        if (rc == 0) {
+            ctx->last_encoded_n_tokens = n_tokens;
+        }
+        return rc;
     }
 
     LOG_ERR("%s: unknown chunk type %d\n", __func__, (int)chunk->type);
@@ -2933,6 +3005,20 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
 
 float * mtmd_get_output_embd(mtmd_context * ctx) {
     return ctx->out_embd.data();
+}
+
+size_t mtmd_get_output_n_tokens(const mtmd_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    if (ctx->last_encoded_n_tokens > 0) {
+        return ctx->last_encoded_n_tokens;
+    }
+    const int n_embd = ctx->n_embd_out();
+    if (n_embd > 0 && !ctx->out_embd.empty()) {
+        return ctx->out_embd.size() / (size_t) n_embd;
+    }
+    return 0;
 }
 
 //
@@ -4926,10 +5012,14 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 
     LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
             __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
+    // Batch consumers (including server-context.cpp) index output_embd by
+    // mtmd_input_chunk_get_n_tokens(chunk); disable VisionZip shrinking on the
+    // batched path so offsets remain strictly in-bounds.
     int32_t res = mtmd_encode_chunk_impl(
         batch->ctx,
         batch_chunk.get(),
-        batch->output_embd);
+        batch->output_embd,
+        /*allow_visionzip=*/ false);
     return res;
 }
 
@@ -4961,6 +5051,18 @@ float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * 
         }
     }
     return nullptr; // not found
+}
+
+size_t mtmd_batch_get_output_n_tokens(const mtmd_batch * batch, const mtmd_input_chunk * chunk) {
+    if (!batch || !chunk) {
+        return 0;
+    }
+    for (const auto * c : batch->entries) {
+        if (c == chunk) {
+            return mtmd_input_chunk_get_n_tokens(c);
+        }
+    }
+    return 0;
 }
 
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
@@ -7411,4 +7513,361 @@ bool mtmd_vision_backward_full_step(
         return false;
     }
     return ctx->ctx_v->backward_full_step(n_threads, img, embd_grad, n_output_tokens, learning_rate);
+}
+
+//
+// Training-Free VisionZip (CVPR 2025) Visual Token Compression
+//
+
+struct mtmd_visionzip_params mtmd_visionzip_params_default(void) {
+    struct mtmd_visionzip_params p = {};
+    p.ratio             = 0.0f;  // disabled by default
+    p.contextual_frac   = 0.20f; // 20% of non-anchor budget -> contextual merged tokens
+    p.preserve_cls      = true;
+    p.n_spatial_anchors = 0;
+    return p;
+}
+
+float mtmd_visionzip_ratio_from_env(void) {
+    const char * env = std::getenv("LLAMA_VISIONZIP_RATIO");
+    if (!env || !env[0]) {
+        return 0.0f;
+    }
+    char * end = nullptr;
+    const float v = std::strtof(env, &end);
+    if (end == env || !std::isfinite(v) || v <= 0.0f || v >= 1.0f) {
+        return 0.0f;
+    }
+    return v;
+}
+
+size_t mtmd_visionzip_output_tokens(size_t n_tokens_in, float ratio) {
+    if (n_tokens_in == 0) {
+        return 0;
+    }
+    if (!std::isfinite(ratio) || ratio <= 0.0f || ratio >= 1.0f || n_tokens_in <= 1) {
+        return n_tokens_in;
+    }
+    const size_t k = (size_t) std::llround((double) n_tokens_in * (double) ratio);
+    return std::max<size_t>(1, std::min<size_t>(n_tokens_in, k));
+}
+
+int32_t mtmd_visionzip_compress(
+    const float * embd_in,
+    size_t        n_tokens,
+    size_t        n_embd,
+    const float * attn_scores,
+    struct mtmd_visionzip_params params,
+    float       * embd_out,
+    int32_t     * out_indices,
+    struct mtmd_visionzip_result * out_info) {
+
+    if (!embd_in || !embd_out || n_tokens == 0 || n_embd == 0) {
+        return -1;
+    }
+
+    const size_t n_out = mtmd_visionzip_output_tokens(n_tokens, params.ratio);
+
+    // Disabled or no reduction needed: verbatim copy
+    if (n_out >= n_tokens) {
+        std::memcpy(embd_out, embd_in, n_tokens * n_embd * sizeof(float));
+        if (out_indices) {
+            for (size_t i = 0; i < n_tokens; ++i) {
+                out_indices[i] = (int32_t) i;
+            }
+        }
+        if (out_info) {
+            out_info->n_tokens_in       = n_tokens;
+            out_info->n_tokens_out      = n_tokens;
+            out_info->n_anchors         = params.preserve_cls ? 1 : 0;
+            out_info->n_dominant        = n_tokens - out_info->n_anchors;
+            out_info->n_contextual      = 0;
+            out_info->compression_ratio = 1.0f;
+        }
+        return 0;
+    }
+
+    // 1. Mark anchor tokens (CLS at index 0 + optional evenly-spaced spatial anchors)
+    std::vector<uint8_t> is_anchor(n_tokens, 0u);
+    std::vector<size_t>  kept_indices;
+    kept_indices.reserve(n_out);
+
+    size_t n_anchors = 0;
+    if (params.preserve_cls && n_anchors < n_out) {
+        is_anchor[0] = 1u;
+        kept_indices.push_back(0);
+        n_anchors++;
+    }
+    if (params.n_spatial_anchors > 0 && n_anchors < n_out && n_tokens > 1) {
+        const size_t start = params.preserve_cls ? 1 : 0;
+        const size_t span  = n_tokens - start;
+        const size_t want  = std::min<size_t>((size_t) params.n_spatial_anchors, n_out - n_anchors);
+        for (size_t a = 0; a < want && span > 0; ++a) {
+            const size_t idx = (want == 1)
+                ? (start + span / 2)
+                : (start + (a * (span - 1)) / (want - 1));
+            if (idx < n_tokens && !is_anchor[idx]) {
+                is_anchor[idx] = 1u;
+                kept_indices.push_back(idx);
+                n_anchors++;
+            }
+        }
+    }
+
+    // 2. Compute attention-aligned importance scores for all tokens
+    std::vector<float> saliency(n_tokens, 0.0f);
+    if (attn_scores != nullptr) {
+        for (size_t i = 0; i < n_tokens; ++i) {
+            saliency[i] = std::isfinite(attn_scores[i]) ? attn_scores[i] : -1e30f;
+        }
+    } else {
+        // Derive attention-aligned saliency from CLS / global-mean query dot-product attention
+        std::vector<float> query(n_embd, 0.0f);
+        if (params.preserve_cls) {
+            std::memcpy(query.data(), embd_in, n_embd * sizeof(float));
+        } else {
+            const float inv_n = 1.0f / (float) n_tokens;
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const float * row = embd_in + i * n_embd;
+                for (size_t d = 0; d < n_embd; ++d) {
+                    query[d] += row[d] * inv_n;
+                }
+            }
+        }
+        const float inv_sqrt_d = 1.0f / std::sqrt((float) n_embd);
+        float max_logit = -1e30f;
+        for (size_t i = 0; i < n_tokens; ++i) {
+            const float * row = embd_in + i * n_embd;
+            double dot = 0.0;
+            for (size_t d = 0; d < n_embd; ++d) {
+                dot += (double) query[d] * (double) row[d];
+            }
+            const float logit = (float) dot * inv_sqrt_d;
+            saliency[i] = logit;
+            if (logit > max_logit) {
+                max_logit = logit;
+            }
+        }
+        double sum_exp = 0.0;
+        for (size_t i = 0; i < n_tokens; ++i) {
+            saliency[i] = std::exp(saliency[i] - max_logit);
+            sum_exp += (double) saliency[i];
+        }
+        if (sum_exp > 0.0) {
+            const float inv_s = (float) (1.0 / sum_exp);
+            for (size_t i = 0; i < n_tokens; ++i) {
+                saliency[i] *= inv_s;
+            }
+        }
+    }
+
+    // 3. Partition non-anchor budget into Dominant + Contextual Summary tokens
+    const size_t rem_budget = n_out - n_anchors;
+    const float ctx_frac = std::clamp(params.contextual_frac, 0.0f, 0.5f);
+    size_t n_contextual = 0;
+    if (rem_budget >= 2 && ctx_frac > 0.0f) {
+        n_contextual = std::max<size_t>(1, (size_t) std::llround((double) rem_budget * (double) ctx_frac));
+        if (n_contextual >= rem_budget) {
+            n_contextual = rem_budget - 1;
+        }
+    }
+    const size_t n_dominant = rem_budget - n_contextual;
+
+    // 4. Rank non-anchor tokens by descending attention saliency & pick top n_dominant
+    std::vector<size_t> candidates;
+    candidates.reserve(n_tokens - n_anchors);
+    for (size_t i = 0; i < n_tokens; ++i) {
+        if (!is_anchor[i]) {
+            candidates.push_back(i);
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
+        return saliency[a] > saliency[b];
+    });
+
+    const size_t actual_dom = std::min(n_dominant, candidates.size());
+    for (size_t i = 0; i < actual_dom; ++i) {
+        kept_indices.push_back(candidates[i]);
+    }
+    // Sort anchor + dominant tokens by original spatial index (CLS stays at slot 0)
+    std::sort(kept_indices.begin(), kept_indices.end());
+
+    // Emit preserved anchor + dominant tokens verbatim
+    for (size_t out_i = 0; out_i < kept_indices.size(); ++out_i) {
+        const size_t src_i = kept_indices[out_i];
+        std::memcpy(embd_out + out_i * n_embd, embd_in + src_i * n_embd, n_embd * sizeof(float));
+        if (out_indices) {
+            out_indices[out_i] = (int32_t) src_i;
+        }
+    }
+
+    // 5. Contextual similarity merging of pruned tokens into n_contextual summary tokens
+    std::vector<size_t> pruned;
+    pruned.assign(candidates.begin() + (ptrdiff_t) actual_dom, candidates.end());
+    std::sort(pruned.begin(), pruned.end()); // spatial order for evenly spaced target centers
+
+    const size_t actual_ctx = std::min(n_contextual, pruned.size());
+    if (actual_ctx > 0) {
+        // Select evenly-spaced target centers in the pruned set
+        std::vector<size_t> centers(actual_ctx);
+        std::vector<uint8_t> is_center(pruned.size(), 0u);
+        for (size_t c = 0; c < actual_ctx; ++c) {
+            const size_t p_idx = (actual_ctx == 1)
+                ? (pruned.size() / 2)
+                : ((c * (pruned.size() - 1)) / (actual_ctx - 1));
+            centers[c] = p_idx;
+            is_center[p_idx] = 1u;
+        }
+
+        // Precompute L2 norms for pruned tokens
+        std::vector<float> norms(pruned.size(), 0.0f);
+        for (size_t pi = 0; pi < pruned.size(); ++pi) {
+            const float * row = embd_in + pruned[pi] * n_embd;
+            double ss = 0.0;
+            for (size_t d = 0; d < n_embd; ++d) {
+                ss += (double) row[d] * (double) row[d];
+            }
+            norms[pi] = (float) std::sqrt(ss);
+        }
+
+        std::vector<std::vector<double>> accum(actual_ctx, std::vector<double>(n_embd, 0.0));
+        std::vector<double> weight_sum(actual_ctx, 0.0);
+
+        // Seed each cluster with its center token (weight 1.0)
+        for (size_t c = 0; c < actual_ctx; ++c) {
+            const float * crow = embd_in + pruned[centers[c]] * n_embd;
+            for (size_t d = 0; d < n_embd; ++d) {
+                accum[c][d] = (double) crow[d];
+            }
+            weight_sum[c] = 1.0;
+        }
+
+        // Assign each remaining pruned token to its highest cosine-similarity center
+        for (size_t pi = 0; pi < pruned.size(); ++pi) {
+            if (is_center[pi]) {
+                continue;
+            }
+            const float * urow = embd_in + pruned[pi] * n_embd;
+            const float unorm = norms[pi];
+
+            size_t best_c = 0;
+            float best_cos = -2.0f;
+            for (size_t c = 0; c < actual_ctx; ++c) {
+                const size_t cp = centers[c];
+                const float cnorm = norms[cp];
+                float cos_sim = 0.0f;
+                if (unorm > 1e-8f && cnorm > 1e-8f) {
+                    const float * crow = embd_in + pruned[cp] * n_embd;
+                    double dot = 0.0;
+                    for (size_t d = 0; d < n_embd; ++d) {
+                        dot += (double) urow[d] * (double) crow[d];
+                    }
+                    cos_sim = (float) (dot / ((double) unorm * (double) cnorm));
+                }
+                if (cos_sim > best_cos) {
+                    best_cos = cos_sim;
+                    best_c = c;
+                }
+            }
+
+            // Cosine-aligned merge weight (positive floor keeps every token represented)
+            const double w = (double) std::max(0.05f, best_cos);
+            for (size_t d = 0; d < n_embd; ++d) {
+                accum[best_c][d] += w * (double) urow[d];
+            }
+            weight_sum[best_c] += w;
+        }
+
+        const size_t base_out = kept_indices.size();
+        for (size_t c = 0; c < actual_ctx; ++c) {
+            float * dst = embd_out + (base_out + c) * n_embd;
+            const double inv_w = (weight_sum[c] > 0.0) ? (1.0 / weight_sum[c]) : 1.0;
+            for (size_t d = 0; d < n_embd; ++d) {
+                dst[d] = (float) (accum[c][d] * inv_w);
+            }
+            if (out_indices) {
+                out_indices[base_out + c] = -1; // merged contextual summary token
+            }
+        }
+    }
+
+    const size_t total_out = kept_indices.size() + actual_ctx;
+    if (out_info) {
+        out_info->n_tokens_in       = n_tokens;
+        out_info->n_tokens_out      = total_out;
+        out_info->n_anchors         = n_anchors;
+        out_info->n_dominant        = actual_dom;
+        out_info->n_contextual      = actual_ctx;
+        out_info->compression_ratio = (total_out > 0) ? ((float) n_tokens / (float) total_out) : 1.0f;
+    }
+    return 0;
+}
+
+void mtmd_context_set_visionzip_ratio(mtmd_context * ctx, float ratio) {
+    if (!ctx) {
+        return;
+    }
+    if (!std::isfinite(ratio) || ratio <= 0.0f || ratio >= 1.0f) {
+        ctx->visionzip_ratio = 0.0f;
+    } else {
+        ctx->visionzip_ratio = ratio;
+    }
+}
+
+float mtmd_context_get_visionzip_ratio(const mtmd_context * ctx) {
+    return ctx ? ctx->visionzip_ratio : 0.0f;
+}
+
+bool mtmd_context_get_last_visionzip_result(const mtmd_context * ctx,
+                                            struct mtmd_visionzip_result * out_info) {
+    if (!ctx || !ctx->has_last_visionzip_result) {
+        return false;
+    }
+    if (out_info) {
+        *out_info = ctx->last_visionzip_result;
+    }
+    return true;
+}
+
+bool mtmd_test_visionzip_e2e(
+    size_t   n_tokens_in,
+    size_t   n_embd,
+    float    ratio,
+    bool     use_mrope,
+    size_t * out_reported_tokens,
+    size_t * out_buffer_floats) {
+    if (n_tokens_in == 0 || n_embd == 0) {
+        return false;
+    }
+    // Allocate a synthetic embedding buffer matching mtmd_encode_impl's exact post-encode flow
+    std::vector<float> out_embd(n_tokens_in * n_embd);
+    for (size_t i = 0; i < out_embd.size(); ++i) {
+        out_embd[i] = std::sin((float) i * 0.031f);
+    }
+
+    size_t reported_tokens = 0;
+    mtmd_visionzip_result info = {};
+    bool has_info = false;
+    if (!mtmd_apply_visionzip_post_encode(
+            out_embd, n_tokens_in, n_embd,
+            ratio, use_mrope, MTMD_POS_TYPE_NORMAL,
+            reported_tokens, info, has_info)) {
+        return false;
+    }
+
+    // Read every float within reported_tokens * n_embd to verify zero out-of-bounds access
+    if (reported_tokens * n_embd != out_embd.size()) {
+        return false;
+    }
+    volatile float sink = 0.0f;
+    for (size_t t = 0; t < reported_tokens; ++t) {
+        for (size_t d = 0; d < n_embd; ++d) {
+            sink += out_embd[t * n_embd + d];
+        }
+    }
+    (void) sink;
+
+    if (out_reported_tokens) { *out_reported_tokens = reported_tokens; }
+    if (out_buffer_floats)   { *out_buffer_floats   = out_embd.size(); }
+    return true;
 }

@@ -1884,3 +1884,30 @@ char * ltx2_audio_to_wav_base64(const struct llama_audio * audio) {
     free(wav);
     return out;
 }
+
+// ---------------------------------------------------------------------------
+// Synchronized Audio Stream TaylorSeer Extrapolation
+// ---------------------------------------------------------------------------
+
+bool ltx2_audio_taylor_extrapolate(const float * const * history_ptrs,
+                                   const float * weights,
+                                   int n_knots,
+                                   size_t n_audio,
+                                   float * audio_out) {
+    if (!history_ptrs || !weights || !audio_out || n_knots < 1 || n_knots > 4) {
+        return false;
+    }
+    for (int k = 0; k < n_knots; ++k) {
+        if (!history_ptrs[k]) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < n_audio; ++i) {
+        double acc = 0.0;
+        for (int k = 0; k < n_knots; ++k) {
+            acc += (double) weights[k] * (double) history_ptrs[k][i];
+        }
+        audio_out[i] = (float) acc;
+    }
+    return true;
+}

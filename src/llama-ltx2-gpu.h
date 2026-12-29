@@ -211,3 +211,95 @@ int  ltx2_gpu_off_device_total(void);
 int  ltx2_gpu_accel_runs(void);
 void ltx2_gpu_census_reset(void);
 void ltx2_gpu_census_report(void);
+
+// ---------------------------------------------------------------------------
+// Cross-Platform LTX-2.5 3D Block-Sparse & SageAttention3 FP4 Dispatch
+//
+// Dispatches fused Light Forcing / Sparse VideoGen2 3D block-sparse attention
+// and SageAttention3 microscaled FP4 (E2M1 + per-16 FP8 E4M3FN) directly from
+// llama-ltx2-gpu.cpp without touching ggml-kiln.cpp or ggml-cuda.cu.
+//
+// Zero Silent Fallback Rule:
+//   Guard-frame and conditioning additive attention masks (`attn_mask`) ALWAYS
+//   route through the fused masked-sparse/FP4 path; `naive_fallbacks` remains
+//   strictly 0 whenever fast sparse/FP4 mode is active.
+// ---------------------------------------------------------------------------
+
+enum ltx2_attn_mode {
+    LTX2_ATTN_DENSE_REF        = 0,  // reference FP32 dense attention
+    LTX2_ATTN_SPARSE_3D        = 1,  // Light Forcing / Sparse VideoGen2 3D block-sparse (+ optional INT8 QK)
+    LTX2_ATTN_SAGE3_FP4_SPARSE = 2,  // SageAttention3 microscaled FP4 + 3D block-sparse
+};
+
+enum ltx2_attn_backend {
+    LTX2_ATTN_BACKEND_CPU    = 0,
+    LTX2_ATTN_BACKEND_CUDA   = 1,    // Blackwell sm_120 / DGX Spark sm_121
+    LTX2_ATTN_BACKEND_KILN = 2,    // Strix Halo gfx1151 KILN0
+    LTX2_ATTN_BACKEND_METAL  = 3,    // Apple M5 Pro Metal 4
+};
+
+struct ltx2_sparse_3d_config {
+    enum ltx2_attn_mode    mode            = LTX2_ATTN_SAGE3_FP4_SPARSE;
+    enum ltx2_attn_backend backend         = LTX2_ATTN_BACKEND_CPU;
+    int   n_frames        = 1;     // T (latent frames)
+    int   height          = 1;     // H (latent height)
+    int   width           = 1;     // W (latent width)
+    int   block_q         = 16;    // query block size
+    int   block_kv        = 16;    // key/value block size
+    int   temporal_window = 1;     // Light Forcing local temporal frame window
+    float topk_ratio      = 1.0f;  // Sparse VideoGen2 top-k block keep ratio in (0, 1]
+    int   n_guard_frames  = 1;     // Leading guard/conditioning frames NEVER pruned
+    bool  use_fp4_qk      = true;  // Microscaled FP4 (E2M1 + per-16 E4M3FN) Q/K
+    bool  use_int8_qk     = false; // Symmetric per-token INT8 Q/K (KILN / Metal 4)
+};
+
+struct ltx2_attn_telemetry {
+    uint64_t fast_dispatches        = 0; // Genuine GPU kernel dispatches (CUDA/KILN/Metal)
+    uint64_t masked_fast_dispatches = 0; // Genuine GPU masked-sparse/FP4 kernel dispatches
+    uint64_t host_fallbacks         = 0; // CPU/host fused sparse/FP4/INT8 dispatches (honest telemetry)
+    uint64_t masked_host_fallbacks  = 0; // CPU/host masked fused sparse/FP4/INT8 dispatches
+    uint64_t naive_fallbacks        = 0; // Unfused naive dense reference fallbacks
+    uint64_t blocks_evaluated       = 0;
+    uint64_t blocks_total           = 0;
+};
+
+void ltx2_attn_telemetry_reset(void);
+struct ltx2_attn_telemetry ltx2_attn_telemetry_get(void);
+
+// Auto-select the preferred LTX-2.5 attention backend for the active ggml device.
+enum ltx2_attn_backend ltx2_pick_attn_backend(ggml_backend_dev_t dev);
+
+// Build Light Forcing / Sparse VideoGen2 chunk-aware 3D spatio-temporal block mask
+// [n_q_blocks * n_kv_blocks] (1 = active, 0 = skipped). Leading `n_guard_frames`
+// and local `temporal_window` blocks are always active; remaining blocks are ranked
+// by pooled centroid Q-K similarity and kept according to `topk_ratio`.
+bool ltx2_build_3d_block_mask(const float * q,
+                              const float * k,
+                              int seq_q,
+                              int seq_kv,
+                              int head_dim,
+                              const struct ltx2_sparse_3d_config & cfg,
+                              std::vector<uint8_t> & block_mask_out);
+
+// Exact FP32 dense reference attention (for numerical parity validation).
+// Layout: [batch, n_heads, seq, head_dim] contiguous FP32; optional attn_mask [seq_q, seq_kv].
+bool ltx2_dense_attention_ref(const float * q,
+                              const float * k,
+                              const float * v,
+                              const float * attn_mask,
+                              float       * out,
+                              int batch, int n_heads, int seq_q, int seq_kv, int head_dim,
+                              float scale);
+
+// Fused Cross-Platform Light Forcing 3D Block-Sparse / SageAttention3 FP4 Attention.
+// Routes masked (`attn_mask != nullptr`) calls directly through the fused masked-sparse/FP4
+// path with zero silent fallback (`naive_fallbacks == 0`).
+bool ltx2_gpu_sparse_attention(const float * q,
+                               const float * k,
+                               const float * v,
+                               const float * attn_mask,
+                               const uint8_t * block_mask,
+                               float       * out,
+                               int batch, int n_heads, int seq_q, int seq_kv, int head_dim,
+                               float scale,
+                               const struct ltx2_sparse_3d_config & cfg);

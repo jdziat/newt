@@ -14,11 +14,15 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <string>
 #include <algorithm>
 #include <vector>
@@ -32,7 +36,92 @@ static struct ggml_tensor * ltx2_ensure_f32(struct ggml_context * ctx, struct gg
     return t;
 }
 
-// y = W x + (scale * B A x) + b, supporting dense weights, LittleBit 1-bit dual-path
+// Canonical SplitMix64 Rademacher sign + orthonormal FWHT online activation rotation
+// matching convert_ltx2_to_gguf.py --quant convrot_int8 bit-for-bit.
+static constexpr uint64_t LTX2_CONVROT_SEED = 0x4C54583243524F54ULL; // 'LTX2CROT'
+
+static inline float ltx2_convrot_sign(int i) {
+    uint64_t z = LTX2_CONVROT_SEED + (uint64_t) i;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return (z & 1ULL) ? -1.0f : 1.0f;
+}
+
+bool ltx2_apply_convrot_f32(float * x, int64_t n_rows, int64_t K, int block_size) {
+    if (!x || n_rows <= 0 || K <= 0 || (K % 32) != 0) {
+        return false;
+    }
+    int rot_blk = (block_size >= 32 && (block_size & (block_size - 1)) == 0 && (K % block_size) == 0)
+        ? block_size
+        : 32;
+    if ((K % rot_blk) != 0) {
+        return false;
+    }
+    std::vector<float> signs((size_t) rot_blk);
+    for (int i = 0; i < rot_blk; ++i) {
+        signs[(size_t) i] = ltx2_convrot_sign(i);
+    }
+    const float norm = 1.0f / std::sqrt((float) rot_blk);
+    const int64_t n_blocks = K / rot_blk;
+
+    for (int64_t r = 0; r < n_rows; ++r) {
+        float * row = x + r * K;
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            float * blk = row + b * rot_blk;
+            for (int i = 0; i < rot_blk; ++i) {
+                blk[i] *= signs[(size_t) i];
+            }
+            for (int h = 1; h < rot_blk; h <<= 1) {
+                const int step = h << 1;
+                for (int j = 0; j < rot_blk; j += step) {
+                    for (int k = 0; k < h; ++k) {
+                        const float u = blk[j + k];
+                        const float v = blk[j + k + h];
+                        blk[j + k]     = u + v;
+                        blk[j + k + h] = u - v;
+                    }
+                }
+            }
+            for (int i = 0; i < rot_blk; ++i) {
+                blk[i] *= norm;
+            }
+        }
+    }
+    return true;
+}
+
+static void ltx2_convrot_custom_op(struct ggml_tensor * dst,
+                                   const struct ggml_tensor * a,
+                                   int ith, int nth, void * userdata) {
+    const int block_size = (int) (intptr_t) userdata;
+    const int64_t K      = a->ne[0];
+    const int64_t n_rows = ggml_nelements(a) / K;
+    const int64_t r0 = (n_rows * ith) / nth;
+    const int64_t r1 = (n_rows * (ith + 1)) / nth;
+    if (r0 >= r1) { return; }
+    const float * src_f = (const float *) a->data + r0 * K;
+    float       * dst_f = (float *) dst->data + r0 * K;
+    std::memcpy(dst_f, src_f, (size_t) (r1 - r0) * (size_t) K * sizeof(float));
+    ltx2_apply_convrot_f32(dst_f, r1 - r0, K, block_size);
+}
+
+static struct ggml_tensor * ltx2_apply_convrot_tensor(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        int convrot_block) {
+    if (convrot_block <= 0 || !x || (x->ne[0] % 32) != 0) {
+        return x;
+    }
+    struct ggml_tensor * x_f32 = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x))
+        ? x
+        : ggml_cont(ctx, ltx2_ensure_f32(ctx, x));
+    return ggml_map_custom1(ctx, x_f32, ltx2_convrot_custom_op,
+                            GGML_N_TASKS_MAX, (void *) (intptr_t) convrot_block);
+}
+
+// y = W x + (scale * B A x) + b, supporting dense weights, ConvRot rotated Q8_0
+// weights (with online orthogonal activation rotation), LittleBit 1-bit dual-path
 // weights (GGML_OP_LITTLEBIT_MUL_MAT[_RES]), and runtime unmerged LoRA deltas.
 static struct ggml_tensor * ltx2_linear_ex(
     struct ggml_context * ctx,
@@ -40,7 +129,8 @@ static struct ggml_tensor * ltx2_linear_ex(
     struct ggml_tensor  * weight,
     const struct ltx2_lb_weight  * lb,
     const struct ltx2_lora_delta * lora,
-    struct ggml_tensor  * bias
+    struct ggml_tensor  * bias,
+    int convrot_block = 0
 ) {
     struct ggml_tensor * y = nullptr;
     if (lb && lb->custom_fn) {
@@ -105,7 +195,13 @@ static struct ggml_tensor * ltx2_linear_ex(
                 weight->name, (int) weight->ne[0], (int) weight->ne[1],
                 (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3]);
         }
-        y = ggml_mul_mat(ctx, weight, x);
+        struct ggml_tensor * x_mm = x;
+        if (convrot_block > 0 && weight->type == GGML_TYPE_Q8_0) {
+            // ConvRot Q8_0 weights store W' = W @ Q; rotate activations x' = Q^T @ x online
+            // so (W @ Q) @ (Q^T @ x) == W @ x with zero outlier distortion.
+            x_mm = ltx2_apply_convrot_tensor(ctx, x, convrot_block);
+        }
+        y = ggml_mul_mat(ctx, weight, x_mm);
     }
 
     if (lora && lora->a && lora->b && lora->scale != 0.0f) {
@@ -364,6 +460,51 @@ struct ggml_tensor * ltx2_build_attn_gate(
     return ggml_scale(ctx, ggml_sigmoid(ctx, logits), 2.0f);
 }
 
+// Opt-in custom3 op wiring ltx2_gpu_sparse_attention directly into the LTX-2.5
+// DiT attention graph when LLAMA_LTX2_SPARSE_ATTN=1.
+static void ltx2_sparse_attn_custom_op(struct ggml_tensor * dst,
+                                       const struct ggml_tensor * q,
+                                       const struct ggml_tensor * k,
+                                       const struct ggml_tensor * v,
+                                       int ith, int nth, void * userdata) {
+    (void) nth;
+    if (ith != 0) { return; }
+    const float scale = (float) (intptr_t) userdata / 1000000.0f;
+    const int head_dim = (int) q->ne[0];
+    const int seq_q    = (int) q->ne[1];
+    const int seq_kv   = (int) k->ne[1];
+    const int n_heads  = (int) q->ne[2];
+    const int batch    = (int) q->ne[3];
+
+    struct ltx2_sparse_3d_config cfg;
+    cfg.mode            = LTX2_ATTN_SAGE3_FP4_SPARSE;
+    cfg.backend         = ltx2_pick_attn_backend(ltx2_pick_device());
+    cfg.n_frames        = std::max(1, seq_kv / 16);
+    cfg.height          = 1;
+    cfg.width           = std::max(1, seq_kv / std::max(1, cfg.n_frames));
+    cfg.block_q         = 16;
+    cfg.block_kv        = 16;
+    cfg.temporal_window = 2;
+    cfg.topk_ratio      = 0.5f;
+    cfg.n_guard_frames  = 1;
+    cfg.use_fp4_qk      = (cfg.backend == LTX2_ATTN_BACKEND_CUDA || cfg.backend == LTX2_ATTN_BACKEND_CPU);
+    cfg.use_int8_qk     = (cfg.backend == LTX2_ATTN_BACKEND_KILN || cfg.backend == LTX2_ATTN_BACKEND_METAL);
+
+    ltx2_gpu_sparse_attention(
+        (const float *) q->data,
+        (const float *) k->data,
+        (const float *) v->data,
+        nullptr, nullptr,
+        (float *) dst->data,
+        batch, n_heads, seq_q, seq_kv, head_dim,
+        scale, cfg);
+}
+
+static bool ltx2_sparse_attn_env_enabled() {
+    const char * e = std::getenv("LLAMA_LTX2_SPARSE_ATTN");
+    return e && e[0] && e[0] != '0';
+}
+
 struct ggml_tensor * ltx2_build_gated_attention_qk(
     struct ggml_context * ctx,
     struct ggml_tensor  * x,
@@ -386,9 +527,9 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
     // Q from the query source, K/V from the key/value source. kv == x gives
     // self-attention; a different kv gives cross-attention. This is the only
     // difference between the six attention modules in an LTX-2.5 block.
-    struct ggml_tensor * q = ltx2_linear_ex(ctx, x,  w->to_q, &w->to_q_lb, &w->to_q_lora, w->to_q_bias);
-    struct ggml_tensor * k = ltx2_linear_ex(ctx, kv, w->to_k, &w->to_k_lb, &w->to_k_lora, w->to_k_bias);
-    struct ggml_tensor * v = ltx2_linear_ex(ctx, kv, w->to_v, &w->to_v_lb, &w->to_v_lora, w->to_v_bias);
+    struct ggml_tensor * q = ltx2_linear_ex(ctx, x,  w->to_q, &w->to_q_lb, &w->to_q_lora, w->to_q_bias, w->convrot_block);
+    struct ggml_tensor * k = ltx2_linear_ex(ctx, kv, w->to_k, &w->to_k_lb, &w->to_k_lora, w->to_k_bias, w->convrot_block);
+    struct ggml_tensor * v = ltx2_linear_ex(ctx, kv, w->to_v, &w->to_v_lb, &w->to_v_lora, w->to_v_bias, w->convrot_block);
 
     const int64_t inner = q->ne[0];   // n_heads * head_dim
 
@@ -425,7 +566,16 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
     v = ggml_permute(ctx, v, 0, 2, 1, 3);
 
     struct ggml_tensor * attn_out;
-    if (use_flash_attn) {
+    if (ltx2_sparse_attn_env_enabled() && seq_q == seq_kv && seq_q >= 32) {
+        q = ggml_cont(ctx, ltx2_ensure_f32(ctx, q));
+        k = ggml_cont(ctx, ltx2_ensure_f32(ctx, k));
+        v = ggml_cont(ctx, ltx2_ensure_f32(ctx, v));
+        const intptr_t scale_enc = (intptr_t) std::llround((double) scale * 1000000.0);
+        attn_out = ggml_map_custom3(ctx, q, k, v, ltx2_sparse_attn_custom_op, 1, (void *) scale_enc);
+        attn_out = ggml_permute(ctx, attn_out, 0, 2, 1, 3);
+        attn_out = ggml_cont(ctx, attn_out);
+        attn_out = ggml_reshape_3d(ctx, attn_out, inner, seq_q, batch);
+    } else if (use_flash_attn) {
         attn_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
         ggml_prec_set_acc(attn_out, GGML_PREC_F32);
         attn_out = ggml_reshape_3d(ctx, attn_out, inner, seq_q, batch);
@@ -456,7 +606,10 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
     // numerics can choose. See the task-7 report.
     struct ggml_tensor * gate = nullptr;
     if (w->gate_w) {
-        gate = ltx2_build_attn_gate(ctx, x, w->gate_w, w->gate_b);
+        struct ggml_tensor * gate_x = (w->convrot_block > 0 && w->gate_w->type == GGML_TYPE_Q8_0)
+            ? ltx2_apply_convrot_tensor(ctx, x, w->convrot_block)
+            : x;
+        gate = ltx2_build_attn_gate(ctx, gate_x, w->gate_w, w->gate_b);
     }
 
     // gate * y, broadcasting one scalar per head over that head's channels.
@@ -489,7 +642,7 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
     if (gate && w->gate_placement != LTX2_GATE_AFTER_TO_OUT) {
         attn_out = apply_gate(attn_out);
     }
-    struct ggml_tensor * out = ltx2_linear_ex(ctx, attn_out, w->to_out, &w->to_out_lb, &w->to_out_lora, w->to_out_bias);
+    struct ggml_tensor * out = ltx2_linear_ex(ctx, attn_out, w->to_out, &w->to_out_lb, &w->to_out_lora, w->to_out_bias, w->convrot_block);
     if (gate && w->gate_placement == LTX2_GATE_AFTER_TO_OUT) {
         out = apply_gate(out);
     }
@@ -847,9 +1000,9 @@ static struct ggml_tensor * ltx2_connector_ff(
     struct ggml_tensor  * x,
     const struct ltx2_connector_block_weights * b
 ) {
-    struct ggml_tensor * h = ltx2_linear_ex(ctx, x, b->ff_in, &b->ff_in_lb, &b->ff_in_lora, b->ff_in_bias);
+    struct ggml_tensor * h = ltx2_linear_ex(ctx, x, b->ff_in, &b->ff_in_lb, &b->ff_in_lora, b->ff_in_bias, b->convrot_block);
     h = ggml_gelu(ctx, h);
-    return ltx2_linear_ex(ctx, h, b->ff_out, &b->ff_out_lb, &b->ff_out_lora, b->ff_out_bias);
+    return ltx2_linear_ex(ctx, h, b->ff_out, &b->ff_out_lb, &b->ff_out_lora, b->ff_out_bias, b->convrot_block);
 }
 
 struct ggml_tensor * ltx2_build_connector(
@@ -1343,9 +1496,9 @@ static struct ggml_tensor * ltx2_block_ff(
     struct ggml_tensor  * x,
     const struct ltx2_ff_weights * f
 ) {
-    struct ggml_tensor * h = ltx2_linear_ex(ctx, x, f->in, &f->in_lb, &f->in_lora, f->in_bias);
+    struct ggml_tensor * h = ltx2_linear_ex(ctx, x, f->in, &f->in_lb, &f->in_lora, f->in_bias, f->convrot_block);
     h = ggml_gelu(ctx, h);
-    return ltx2_linear_ex(ctx, h, f->out, &f->out_lb, &f->out_lora, f->out_bias);
+    return ltx2_linear_ex(ctx, h, f->out, &f->out_lb, &f->out_lora, f->out_bias, f->convrot_block);
 }
 
 void ltx2_build_av_block_ca(
@@ -2643,6 +2796,13 @@ struct ltx2_ctx {
     // LittleBit 1-bit DiT metadata
     int lb_n_linears   = 0;
     int lb_act_bits    = 16;
+
+    // ConvRot rotated INT8 (Q8_0) DiT metadata (read from ltx2.quant.scheme / convrot_block)
+    int convrot_block  = 0;
+
+    // Context-scoped TaylorSeer profile & last-run telemetry (zero process-global state)
+    enum ltx2_taylor_profile     taylor_profile        = LTX2_TAYLOR_OFF;
+    struct ltx2_taylor_telemetry last_taylor_telemetry = { 0, 0, 0, 1.0f };
 
     // TWO OF THESE FOUR DEFAULTS CHANGED IN TASK 7F. See task-7f-report.md.
     //
@@ -4134,6 +4294,39 @@ struct ltx2_ctx * ltx2_load(const char * dit_path, const char * encoder_path) {
         return nullptr;
     }
 
+    // ---- ConvRot rotated Q8_0 metadata (ltx2.quant.scheme == "convrot_int8") ----
+    if (const int k_qs = gguf_find_key(m->gguf, "ltx2.quant.scheme");
+            k_qs >= 0 && gguf_get_kv_type(m->gguf, k_qs) == GGUF_TYPE_STRING &&
+            std::strcmp(gguf_get_val_str(m->gguf, k_qs), "convrot_int8") == 0) {
+        int cb = 64;
+        const int k_cb = gguf_find_key(m->gguf, "ltx2.quant.convrot_block");
+        if (k_cb >= 0 && gguf_get_kv_type(m->gguf, k_cb) == GGUF_TYPE_UINT32) {
+            cb = (int) gguf_get_val_u32(m->gguf, k_cb);
+        }
+        if (cb >= 32 && (cb & (cb - 1)) == 0) {
+            m->convrot_block = cb;
+            for (auto & blk : m->blocks) {
+                blk.attn1.convrot_block               = cb;
+                blk.attn2.convrot_block               = cb;
+                blk.audio_attn1.convrot_block         = cb;
+                blk.audio_attn2.convrot_block         = cb;
+                blk.audio_to_video_attn.convrot_block = cb;
+                blk.video_to_audio_attn.convrot_block = cb;
+                blk.ff.convrot_block                  = cb;
+                blk.audio_ff.convrot_block            = cb;
+            }
+            for (auto & cbk : m->conn_v_blocks) {
+                cbk.attn1.convrot_block = cb;
+                cbk.convrot_block       = cb;
+            }
+            for (auto & cbk : m->conn_a_blocks) {
+                cbk.attn1.convrot_block = cb;
+                cbk.convrot_block       = cb;
+            }
+            fprintf(stderr, "ltx2_load: ConvRot INT8 DiT enabled (convrot_block=%d)\n", cb);
+        }
+    }
+
     // ---- conformance: every tensor in the file must be claimed -------------
     m->lb_n_linears   = src.lb_n_linears;
     m->lb_act_bits    = src.lb_act_bits;
@@ -5511,4 +5704,359 @@ bool ltx2_build_dit_step_graph(
     *out_vid = ggml_reshape_4d(ctx, pv, c.out_channels, width, height, frames);
     *out_aud = ggml_reshape_2d(ctx, pa, c.audio_out_channels, seq_a);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// TaylorSeer Step Forecasting (Video + Synchronized Audio DiT Residuals)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+static constexpr int LTX2_TAYLOR_MAX_HISTORY = 4; // Order 3 uses up to 4 exact knots
+
+static bool ltx2_ieq(const char * a, const char * b) {
+    if (!a || !b) { return false; }
+    while (*a && *b) {
+        if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+} // namespace
+
+struct ltx2_taylor_state {
+    struct ltx2_taylor_config cfg = { LTX2_TAYLOR_OFF, 0, 1 };
+    int    n_steps            = 0;
+    int    last_computed_step = -1;
+    int    history_count      = 0;
+    size_t video_elems        = 0;
+    size_t audio_elems        = 0;
+
+    int   steps_computed     = 0;
+    int   steps_extrapolated = 0;
+
+    // Chronological ring buffer of the last up to 4 exact step knots (index 0 = oldest)
+    float t_knots[LTX2_TAYLOR_MAX_HISTORY] = {};
+    int   step_knots[LTX2_TAYLOR_MAX_HISTORY] = {};
+    std::vector<float> video_hist[LTX2_TAYLOR_MAX_HISTORY];
+    std::vector<float> audio_hist[LTX2_TAYLOR_MAX_HISTORY];
+};
+
+bool ltx2_taylor_profile_from_str(const char * name, enum ltx2_taylor_profile * out) {
+    if (!name || !name[0] || !out) {
+        return false;
+    }
+    if (ltx2_ieq(name, "off") || ltx2_ieq(name, "none") || ltx2_ieq(name, "0")) {
+        *out = LTX2_TAYLOR_OFF;
+        return true;
+    }
+    if (ltx2_ieq(name, "quality")) {
+        *out = LTX2_TAYLOR_QUALITY;
+        return true;
+    }
+    if (ltx2_ieq(name, "balanced")) {
+        *out = LTX2_TAYLOR_BALANCED;
+        return true;
+    }
+    if (ltx2_ieq(name, "turbo")) {
+        *out = LTX2_TAYLOR_TURBO;
+        return true;
+    }
+    return false;
+}
+
+const char * ltx2_taylor_profile_name(enum ltx2_taylor_profile profile) {
+    switch (profile) {
+        case LTX2_TAYLOR_OFF:      return "off";
+        case LTX2_TAYLOR_QUALITY:  return "quality";
+        case LTX2_TAYLOR_BALANCED: return "balanced";
+        case LTX2_TAYLOR_TURBO:    return "turbo";
+        default:                   return "off";
+    }
+}
+
+enum ltx2_taylor_profile ltx2_taylor_profile_from_env(void) {
+    const char * env = std::getenv("LLAMA_LTX2_TAYLOR_PROFILE");
+    enum ltx2_taylor_profile prof = LTX2_TAYLOR_OFF;
+    if (env && env[0] && ltx2_taylor_profile_from_str(env, &prof)) {
+        return prof;
+    }
+    return LTX2_TAYLOR_OFF;
+}
+
+struct ltx2_taylor_config ltx2_taylor_config_for_profile(enum ltx2_taylor_profile profile) {
+    switch (profile) {
+        case LTX2_TAYLOR_QUALITY:  return { LTX2_TAYLOR_QUALITY,  2, 2 };
+        case LTX2_TAYLOR_BALANCED: return { LTX2_TAYLOR_BALANCED, 2, 3 };
+        case LTX2_TAYLOR_TURBO:    return { LTX2_TAYLOR_TURBO,    3, 4 };
+        case LTX2_TAYLOR_OFF:
+        default:                   return { LTX2_TAYLOR_OFF,      0, 1 };
+    }
+}
+
+struct ltx2_taylor_config ltx2_taylor_config_make(int order, int interval) {
+    struct ltx2_taylor_config cfg = { LTX2_TAYLOR_OFF, 0, 1 };
+    if (order <= 0 || interval <= 1) {
+        return cfg;
+    }
+    if (order > 3) { order = 3; }
+    cfg.order    = order;
+    cfg.interval = interval;
+    if (order == 2 && interval == 2)      { cfg.profile = LTX2_TAYLOR_QUALITY; }
+    else if (order == 2 && interval == 3) { cfg.profile = LTX2_TAYLOR_BALANCED; }
+    else if (order == 3 && interval >= 4) { cfg.profile = LTX2_TAYLOR_TURBO; }
+    else                                  { cfg.profile = LTX2_TAYLOR_BALANCED; }
+    return cfg;
+}
+
+void ltx2_set_taylor_profile(struct ltx2_ctx * ctx, enum ltx2_taylor_profile profile) {
+    if (!ctx) { return; }
+    ctx->taylor_profile = profile;
+}
+
+enum ltx2_taylor_profile ltx2_taylor_profile_of(const struct ltx2_ctx * ctx) {
+    if (!ctx) { return ltx2_taylor_profile_from_env(); }
+    return ctx->taylor_profile;
+}
+
+struct ltx2_taylor_telemetry ltx2_taylor_telemetry_of(const struct ltx2_ctx * ctx) {
+    if (!ctx) { return { 0, 0, 0, 1.0f }; }
+    return ctx->last_taylor_telemetry;
+}
+
+void ltx2_set_taylor_telemetry(struct ltx2_ctx * ctx, struct ltx2_taylor_telemetry telemetry) {
+    if (!ctx) { return; }
+    ctx->last_taylor_telemetry = telemetry;
+}
+
+int ltx2_convrot_block_of(const struct ltx2_ctx * ctx) {
+    return ctx ? ctx->convrot_block : 0;
+}
+
+bool ltx2_taylor_step(struct ltx2_taylor_state * st,
+                      int step, float t_coord,
+                      float * vid_vel, size_t n_vid,
+                      float * aud_vel, size_t n_aud,
+                      ltx2_denoise_eval_fn eval_fn,
+                      void * user_data,
+                      bool * was_extrapolated_out) {
+    if (!eval_fn) { return false; }
+    if (st && !ltx2_taylor_state_should_compute(st, step)) {
+        if (ltx2_taylor_state_forecast(st, step, t_coord, vid_vel, n_vid, aud_vel, n_aud)) {
+            if (was_extrapolated_out) { *was_extrapolated_out = true; }
+            return true;
+        }
+    }
+    if (was_extrapolated_out) { *was_extrapolated_out = false; }
+    if (!eval_fn(step, t_coord, vid_vel, n_vid, aud_vel, n_aud, user_data)) {
+        return false;
+    }
+    if (st) {
+        return ltx2_taylor_state_record(st, step, t_coord, vid_vel, n_vid, aud_vel, n_aud);
+    }
+    return true;
+}
+
+bool ltx2_taylor_should_compute(const struct ltx2_taylor_config * cfg,
+                                int step, int n_steps, int last_computed_step) {
+    if (!cfg || cfg->order <= 0 || cfg->interval <= 1) {
+        return true;
+    }
+    if (step <= 0 || step == 1) {
+        return true; // Strict anchor invariant: step 0 and step 1
+    }
+    if (cfg->order >= 3 && step == 2) {
+        return true; // Strict anchor invariant: step 2 for order 3
+    }
+    if (n_steps > 0 && step >= n_steps - 1) {
+        return true; // Strict anchor invariant: final refinement step (n_steps - 1)
+    }
+    if (last_computed_step < 0) {
+        return true;
+    }
+    return (step - last_computed_step) >= cfg->interval;
+}
+
+bool ltx2_taylor_compute_weights(const float * t_knots, int n_knots, float t_target, float * weights_out) {
+    if (!t_knots || !weights_out || n_knots < 1 || n_knots > LTX2_TAYLOR_MAX_HISTORY) {
+        return false;
+    }
+    if (n_knots == 1) {
+        weights_out[0] = 1.0f;
+        return true;
+    }
+    // Exact Lagrange/Newton basis weights for the degree-(n_knots-1) Taylor/Newton
+    // interpolating polynomial passing through (t_knots[j], y_j).
+    // For uniform knot spacing h this is algebraically identical to the backward
+    // finite-difference Taylor expansion sum_{k=0}^{p} (f^(k) / k!) * dt^k, and
+    // for non-uniform sigma schedules it remains exact on degree <= p polynomials.
+    for (int j = 0; j < n_knots; ++j) {
+        double num = 1.0;
+        double den = 1.0;
+        for (int k = 0; k < n_knots; ++k) {
+            if (k == j) { continue; }
+            const double diff = (double) t_knots[j] - (double) t_knots[k];
+            if (std::fabs(diff) < 1e-12) {
+                return false;
+            }
+            num *= ((double) t_target - (double) t_knots[k]);
+            den *= diff;
+        }
+        weights_out[j] = (float) (num / den);
+    }
+    return true;
+}
+
+struct ltx2_taylor_state * ltx2_taylor_state_create(struct ltx2_taylor_config cfg,
+                                                    int n_steps,
+                                                    size_t video_elems,
+                                                    size_t audio_elems) {
+    if (n_steps < 1) {
+        return nullptr;
+    }
+    auto * st = new (std::nothrow) ltx2_taylor_state();
+    if (!st) {
+        return nullptr;
+    }
+    st->cfg         = cfg;
+    st->n_steps     = n_steps;
+    st->video_elems = video_elems;
+    st->audio_elems = audio_elems;
+    for (int i = 0; i < LTX2_TAYLOR_MAX_HISTORY; ++i) {
+        st->video_hist[i].resize(video_elems, 0.0f);
+        st->audio_hist[i].resize(audio_elems, 0.0f);
+    }
+    return st;
+}
+
+void ltx2_taylor_state_free(struct ltx2_taylor_state * st) {
+    delete st;
+}
+
+void ltx2_taylor_state_reset(struct ltx2_taylor_state * st, int n_steps) {
+    if (!st) { return; }
+    st->n_steps            = n_steps;
+    st->last_computed_step = -1;
+    st->history_count      = 0;
+    st->steps_computed     = 0;
+    st->steps_extrapolated = 0;
+}
+
+bool ltx2_taylor_state_should_compute(const struct ltx2_taylor_state * st, int step) {
+    if (!st) { return true; }
+    if (st->history_count < 2) {
+        return true;
+    }
+    return ltx2_taylor_should_compute(&st->cfg, step, st->n_steps, st->last_computed_step);
+}
+
+bool ltx2_taylor_state_record(struct ltx2_taylor_state * st,
+                              int step, float t_coord,
+                              const float * video_res, size_t n_video,
+                              const float * audio_res, size_t n_audio) {
+    if (!st || (n_video > 0 && !video_res) || (n_audio > 0 && !audio_res)) {
+        return false;
+    }
+    if (n_video != st->video_elems || n_audio != st->audio_elems) {
+        return false;
+    }
+
+    const int max_keep = std::min(LTX2_TAYLOR_MAX_HISTORY, std::max(1, st->cfg.order + 1));
+    int slot = st->history_count;
+    if (slot >= max_keep) {
+        // Shift ring buffer left to keep chronological order [oldest .. newest]
+        for (int i = 0; i < max_keep - 1; ++i) {
+            st->t_knots[i]    = st->t_knots[i + 1];
+            st->step_knots[i] = st->step_knots[i + 1];
+            st->video_hist[i].swap(st->video_hist[i + 1]);
+            st->audio_hist[i].swap(st->audio_hist[i + 1]);
+        }
+        slot = max_keep - 1;
+    } else {
+        st->history_count++;
+    }
+
+    st->t_knots[slot]    = t_coord;
+    st->step_knots[slot] = step;
+    if (n_video > 0) {
+        std::memcpy(st->video_hist[slot].data(), video_res, n_video * sizeof(float));
+    }
+    if (n_audio > 0) {
+        std::memcpy(st->audio_hist[slot].data(), audio_res, n_audio * sizeof(float));
+    }
+    st->last_computed_step = step;
+    st->steps_computed++;
+    return true;
+}
+
+bool ltx2_taylor_state_forecast(struct ltx2_taylor_state * st,
+                                int step, float t_coord,
+                                float * video_out, size_t n_video,
+                                float * audio_out, size_t n_audio) {
+    if (!st || (n_video > 0 && !video_out) || (n_audio > 0 && !audio_out)) {
+        return false;
+    }
+    if (n_video != st->video_elems || n_audio != st->audio_elems) {
+        return false;
+    }
+    if (ltx2_taylor_state_should_compute(st, step)) {
+        return false; // Caller must compute exact DiT step on anchor / refresh steps
+    }
+
+    const int n_knots = std::min(st->history_count, st->cfg.order + 1);
+    if (n_knots < 2) {
+        return false;
+    }
+    const int offset = st->history_count - n_knots;
+
+    float weights[LTX2_TAYLOR_MAX_HISTORY] = {};
+    if (!ltx2_taylor_compute_weights(st->t_knots + offset, n_knots, t_coord, weights)) {
+        return false;
+    }
+
+    // Extrapolate video residual stream
+    if (n_video > 0) {
+        const float * vptrs[LTX2_TAYLOR_MAX_HISTORY];
+        for (int k = 0; k < n_knots; ++k) {
+            vptrs[k] = st->video_hist[offset + k].data();
+        }
+        for (size_t i = 0; i < n_video; ++i) {
+            double acc = 0.0;
+            for (int k = 0; k < n_knots; ++k) {
+                acc += (double) weights[k] * (double) vptrs[k][i];
+            }
+            video_out[i] = (float) acc;
+        }
+    }
+
+    // Extrapolate synchronized audio residual stream using the exact same knot weights
+    if (n_audio > 0) {
+        const float * aptrs[LTX2_TAYLOR_MAX_HISTORY];
+        for (int k = 0; k < n_knots; ++k) {
+            aptrs[k] = st->audio_hist[offset + k].data();
+        }
+        if (!ltx2_audio_taylor_extrapolate(aptrs, weights, n_knots, n_audio, audio_out)) {
+            return false;
+        }
+    }
+
+    st->steps_extrapolated++;
+    return true;
+}
+
+struct ltx2_taylor_telemetry ltx2_taylor_state_telemetry(const struct ltx2_taylor_state * st) {
+    struct ltx2_taylor_telemetry t = { 0, 0, 0, 1.0f };
+    if (!st) { return t; }
+    t.n_steps            = st->n_steps;
+    t.steps_computed     = st->steps_computed;
+    t.steps_extrapolated = st->steps_extrapolated;
+    const int total      = st->steps_computed + st->steps_extrapolated;
+    t.effective_speedup_est = (st->steps_computed > 0 && total > 0)
+        ? ((float) total / (float) st->steps_computed)
+        : 1.0f;
+    return t;
 }

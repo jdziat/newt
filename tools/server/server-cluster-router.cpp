@@ -1580,6 +1580,31 @@ double server_cluster_router::score_node_for_autoload_locked(
         if (peer.is_blackwell || to_lower_str(peer.backend) == "cuda") score += 900.0;
         if (request_kind == "image" && (peer.has_image_cap || !peer.loaded_image_model.empty())) score += 500.0;
         if (request_kind == "video" && (peer.has_video_cap || !peer.loaded_video_model.empty())) score += 500.0;
+        // Hardware-matched LTX-2.5 quant variant affinity
+        if (request_kind == "video") {
+            const std::string ml = to_lower_str(model);
+            const std::string gl = to_lower_str(peer.gpu_name);
+            const std::string bl = to_lower_str(peer.backend);
+            const bool is_bw_spark = peer.is_blackwell ||
+                gl.find("blackwell") != std::string::npos ||
+                gl.find("dgx spark") != std::string::npos ||
+                gl.find("gb10") != std::string::npos ||
+                gl.find("sm_120") != std::string::npos ||
+                gl.find("sm_121") != std::string::npos;
+            const bool is_strix_m5 = peer.is_apple_silicon ||
+                bl == "kiln" || bl == "metal" ||
+                gl.find("strix") != std::string::npos ||
+                gl.find("gfx1151") != std::string::npos ||
+                gl.find("m5") != std::string::npos;
+            if (is_bw_spark && ml.find("nvfp4") != std::string::npos) {
+                score += 650.0;
+            }
+            if (is_strix_m5 && (ml.find("pq4_2") != std::string::npos ||
+                                ml.find("pq4-2") != std::string::npos ||
+                                ml.find("convrot") != std::string::npos)) {
+                score += 600.0;
+            }
+        }
     } else if (model_size_bytes > 60ULL * GIB) {
         // Large models (>60 GiB) -> TP=3 group or Blackwell / high-VRAM
         if (peer.tp_size >= 3 || !peer.tp_group_id.empty()) score += 800.0;
@@ -1939,9 +1964,119 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
         }
     }
 
-    const std::string model = body.value("model", req.get_param("model", ""));
+    std::string model = body.value("model", req.get_param("model", ""));
     const std::string context_id = extract_context_id(req, body);
     const bool is_stream = body.value("stream", false);
+
+    // /cluster/v1/videos/* hardware-capability quant variant matching & taylor_profile pass-through
+    std::string forward_body = req.body;
+    std::string video_taylor_profile;
+    std::string resolved_video_variant;
+    if (request_kind == "video") {
+        // 1. Validate and pass through taylor_profile (body -> header -> env)
+        if (body.is_object() && body.contains("taylor_profile") && !body.at("taylor_profile").is_null()) {
+            if (!body.at("taylor_profile").is_string()) {
+                return make_error_res(400, "'taylor_profile' must be a string ('off', 'quality', 'balanced', 'turbo')", "invalid_request");
+            }
+            video_taylor_profile = to_lower_str(trim_str(body.at("taylor_profile").get<std::string>()));
+        } else {
+            for (const auto & [k, v] : req.headers) {
+                if (to_lower_str(k) == "x-llama-taylor-profile" && !v.empty()) {
+                    video_taylor_profile = to_lower_str(trim_str(v));
+                    break;
+                }
+            }
+            if (video_taylor_profile.empty()) {
+                if (const char * env_tp = std::getenv("LLAMA_LTX2_TAYLOR_PROFILE")) {
+                    if (env_tp[0] != '\0') {
+                        video_taylor_profile = to_lower_str(trim_str(env_tp));
+                    }
+                }
+            }
+        }
+        if (!video_taylor_profile.empty()) {
+            if (video_taylor_profile != "off" && video_taylor_profile != "quality" &&
+                video_taylor_profile != "balanced" && video_taylor_profile != "turbo") {
+                return make_error_res(400,
+                    "invalid 'taylor_profile' '" + video_taylor_profile +
+                    "' (expected 'off', 'quality', 'balanced', or 'turbo')",
+                    "invalid_request");
+            }
+            if (method == "POST" && body.is_object()) {
+                body["taylor_profile"] = video_taylor_profile;
+            }
+        }
+
+        // 2. Automatic hardware-capability variant matching when multiple LTX-2.5/video variants
+        //    exist in the cluster (prefer nvfp4 on Blackwell/DGX Spark, convrot_int8/pq4_2 on
+        //    Strix Halo KILN / Apple M5 Pro Metal).
+        auto has_quant_suffix = [](const std::string & mid_low) -> bool {
+            return mid_low.find("nvfp4") != std::string::npos ||
+                   mid_low.find("convrot") != std::string::npos ||
+                   mid_low.find("pq4_2") != std::string::npos ||
+                   mid_low.find("pq4-2") != std::string::npos ||
+                   mid_low.find("q4_k") != std::string::npos ||
+                   mid_low.find("q8_0") != std::string::npos ||
+                   mid_low.find("bf16") != std::string::npos;
+        };
+        const std::string req_low = to_lower_str(model);
+        if (!model.empty() && !has_quant_suffix(req_low)) {
+            std::lock_guard<std::mutex> lk(mesh_mtx_);
+            bool exact_found = false;
+            std::string best_variant;
+            double best_vscore = -1e18;
+            for (const auto & [nid, p] : peers_) {
+                if (!p.online || p.participation != cluster_node_state::ACTIVE) { continue; }
+                const std::string gl = to_lower_str(p.gpu_name);
+                const std::string bl = to_lower_str(p.backend);
+                const bool is_bw_spark = p.is_blackwell ||
+                    gl.find("blackwell") != std::string::npos ||
+                    gl.find("dgx spark") != std::string::npos ||
+                    gl.find("gb10") != std::string::npos ||
+                    gl.find("sm_120") != std::string::npos ||
+                    gl.find("sm_121") != std::string::npos;
+                const bool is_strix_m5 = p.is_apple_silicon ||
+                    bl == "kiln" || bl == "metal" ||
+                    gl.find("strix") != std::string::npos ||
+                    gl.find("gfx1151") != std::string::npos ||
+                    gl.find("m5") != std::string::npos;
+
+                for (const auto & m : p.models) {
+                    if (m.id == model) {
+                        exact_found = true;
+                        break;
+                    }
+                    const std::string mid_low = to_lower_str(m.id);
+                    if (mid_low.find(req_low) == std::string::npos) { continue; }
+                    double sc = (m.status == "loaded") ? 500.0 : 100.0;
+                    if (is_bw_spark && mid_low.find("nvfp4") != std::string::npos) {
+                        sc += 800.0;
+                    } else if (is_strix_m5 && (mid_low.find("pq4_2") != std::string::npos ||
+                                               mid_low.find("pq4-2") != std::string::npos)) {
+                        sc += 750.0;
+                    } else if (is_strix_m5 && mid_low.find("convrot") != std::string::npos) {
+                        sc += 700.0;
+                    }
+                    sc -= (double) (p.inflight_requests * 50 + p.slots_busy * 30);
+                    if (sc > best_vscore) {
+                        best_vscore = sc;
+                        best_variant = m.id;
+                    }
+                }
+                if (exact_found) { break; }
+            }
+            if (!exact_found && !best_variant.empty()) {
+                model = best_variant;
+                resolved_video_variant = best_variant;
+                if (method == "POST" && body.is_object()) {
+                    body["model"] = best_variant;
+                }
+            }
+        }
+        if (method == "POST" && (!video_taylor_profile.empty() || !resolved_video_variant.empty())) {
+            forward_body = safe_json_to_str(body);
+        }
+    }
 
     const auto dec = select_route(request_kind, model, context_id);
     if (!dec.ok) {
@@ -2074,11 +2209,18 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
         });
     };
 
-    return std::make_unique<cluster_stream_proxy_res>(
-        method, target, path_with_query, req.headers, req.body,
+    auto proxy_res = std::make_unique<cluster_stream_proxy_res>(
+        method, target, path_with_query, req.headers, forward_body,
         token_to_send, req.should_stop, timeout_read_, timeout_write_,
         dec.node_id, dec.route_reason, std::move(on_done),
         /*replace_auth=*/dec.is_cloud_direct);
+    if (!resolved_video_variant.empty()) {
+        proxy_res->headers["X-Llama-Video-Quant-Variant"] = resolved_video_variant;
+    }
+    if (!video_taylor_profile.empty()) {
+        proxy_res->headers["X-Llama-Taylor-Profile"] = video_taylor_profile;
+    }
+    return proxy_res;
 }
 
 //

@@ -371,8 +371,13 @@ MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
 
 // get output embeddings from the last encode pass
 // the reading size (in bytes) is equal to:
-// llama_model_n_embd_inp(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)
+// llama_model_n_embd_inp(model) * mtmd_get_output_n_tokens(ctx) * sizeof(float)
+// (which equals mtmd_input_chunk_get_n_tokens(chunk) when VisionZip is disabled)
 MTMD_API float * mtmd_get_output_embd(mtmd_context * ctx);
+
+// exact number of output tokens stored in mtmd_get_output_embd(ctx) from the
+// last mtmd_encode_chunk() / mtmd_encode() pass (reflects VisionZip compression).
+MTMD_API size_t mtmd_get_output_n_tokens(const mtmd_context * ctx);
 
 
 // batch encoding API
@@ -393,6 +398,7 @@ MTMD_API int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk
 // returns 1 on generic error
 MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
+MTMD_API size_t  mtmd_batch_get_output_n_tokens(const mtmd_batch * batch, const mtmd_input_chunk * chunk);
 
 
 // Set callback for all future logging events.
@@ -678,6 +684,68 @@ MTMD_API bool mtmd_vision_backward_full_step(
 
 // test function, to be used in test-mtmd-c-api.c
 MTMD_API mtmd_input_chunks * mtmd_test_create_input_chunks(void);
+
+/////////////////////////////////////////
+// Training-Free VisionZip (CVPR 2025) Visual Token Compression
+//
+// Selects attention-aligned dominant visual tokens while preserving CLS and
+// optional spatial anchor tokens, then merges pruned tokens by contextual
+// cosine similarity into compact summary tokens before LLM prefill.
+// Disabled by default (visionzip_ratio == 0.0f); configurable via API or
+// LLAMA_VISIONZIP_RATIO environment variable in (0.0, 1.0).
+/////////////////////////////////////////
+
+struct mtmd_visionzip_params {
+    float   ratio;             // target retention ratio in (0.0, 1.0); 0.0 = disabled
+    float   contextual_frac;   // fraction of non-anchor budget for merged contextual tokens (default 0.2f)
+    bool    preserve_cls;      // always preserve token 0 (CLS anchor) (default true)
+    int32_t n_spatial_anchors; // additional evenly-spaced spatial anchors to preserve (default 0)
+};
+
+struct mtmd_visionzip_result {
+    size_t n_tokens_in;
+    size_t n_tokens_out;
+    size_t n_anchors;
+    size_t n_dominant;
+    size_t n_contextual;
+    float  compression_ratio; // (float)n_tokens_in / (float)n_tokens_out
+};
+
+MTMD_API struct mtmd_visionzip_params mtmd_visionzip_params_default(void);
+MTMD_API float  mtmd_visionzip_ratio_from_env(void);
+MTMD_API size_t mtmd_visionzip_output_tokens(size_t n_tokens_in, float ratio);
+
+// Compress visual token embeddings `embd_in` [n_tokens, n_embd] into `embd_out`.
+// `attn_scores` is optional [n_tokens] attention importance scores (NULL = derive
+// attention-aligned saliency from CLS/global-query dot products).
+// `embd_out` must hold at least mtmd_visionzip_output_tokens(n_tokens, params.ratio) * n_embd floats.
+// `out_indices` is optional [n_tokens_out] receiving source index for anchor/dominant tokens, -1 for merged contextual tokens.
+// Returns 0 on success, non-zero on invalid arguments.
+MTMD_API int32_t mtmd_visionzip_compress(
+    const float * embd_in,
+    size_t        n_tokens,
+    size_t        n_embd,
+    const float * attn_scores,
+    struct mtmd_visionzip_params params,
+    float       * embd_out,
+    int32_t     * out_indices,
+    struct mtmd_visionzip_result * out_info);
+
+MTMD_API void  mtmd_context_set_visionzip_ratio(mtmd_context * ctx, float ratio);
+MTMD_API float mtmd_context_get_visionzip_ratio(const mtmd_context * ctx);
+MTMD_API bool  mtmd_context_get_last_visionzip_result(const mtmd_context * ctx,
+                                                      struct mtmd_visionzip_result * out_info);
+
+// Synthetic E2E bounds-safety verification helper for test-visionzip:
+// exercises the exact post-encode VisionZip gate + M-RoPE skip + mtmd_get_output_n_tokens()
+// + mtmd_get_output_embd() bounds contract without requiring an external mmproj file.
+MTMD_API bool mtmd_test_visionzip_e2e(
+    size_t   n_tokens_in,
+    size_t   n_embd,
+    float    ratio,
+    bool     use_mrope,
+    size_t * out_reported_tokens,
+    size_t * out_buffer_floats);
 
 #ifdef __cplusplus
 } // extern "C"
