@@ -582,6 +582,9 @@ struct server_slot {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
+        if (ctx_tgt) {
+            llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), id);
+        }
 
         prompt.clear();
 
@@ -4743,7 +4746,7 @@ private:
                         for (const auto & d : task.cls_action.deleted_paths) touched.insert(d);
                         for (const auto & u : task.cls_action.files) touched.insert(u.path);
 
-                        auto restore_parent_into_slot = [&]() -> bool {
+                        auto restore_parent_into_slot = [&](bool emit_error) -> bool {
                             if (slot->cls_context_id == parent_id &&
                                 slot->prompt.tokens.size() == parent_tokens.size() &&
                                 slot->prompt.tokens.get_common_prefix(server_tokens(llama_tokens(parent_tokens.begin(), parent_tokens.end()), false)) == parent_tokens.size()) {
@@ -4752,14 +4755,18 @@ private:
                             llama_hkv_l4_hot_state hs;
                             std::string lerr;
                             if (!mgr.load_gpu_hot_state(parent_info.segment_id, hs, lerr) || hs.deltanet_ssm.empty()) {
-                                send_error(task, "failed to load parent L4 hot_state.bin: " + lerr, ERROR_TYPE_SERVER);
+                                if (emit_error) {
+                                    send_error(task, "failed to load parent L4 hot_state.bin: " + lerr, ERROR_TYPE_SERVER);
+                                }
                                 return false;
                             }
                             slot->prompt_clear();
                             const size_t n_set = llama_state_seq_set_data_ext(ctx_tgt, hs.deltanet_ssm.data(), hs.deltanet_ssm.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
                             if (n_set != hs.deltanet_ssm.size()) {
                                 slot->prompt_clear();
-                                send_error(task, "failed to restore parent GPU state into slot", ERROR_TYPE_SERVER);
+                                if (emit_error) {
+                                    send_error(task, "failed to restore parent GPU state into slot", ERROR_TYPE_SERVER);
+                                }
                                 return false;
                             }
                             slot->prompt.tokens  = server_tokens(llama_tokens(parent_tokens.begin(), parent_tokens.end()), false);
@@ -4768,7 +4775,7 @@ private:
                         };
 
                         if (native_kpool) {
-                            if (!restore_parent_into_slot()) {
+                            if (!restore_parent_into_slot(/*emit_error=*/true)) {
                                 break;
                             }
                             std::vector<llama_cls_file_span> child_spans = parent_info.files;
@@ -4892,7 +4899,7 @@ private:
                             }
 
                             bool used_prefix_rollback = false;
-                            if (prefix_token_count > 0 && restore_parent_into_slot()) {
+                            if (prefix_token_count > 0 && restore_parent_into_slot(/*emit_error=*/false)) {
                                 if (llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot->id, (llama_pos) prefix_token_count, -1)) {
                                     used_prefix_rollback = true;
                                 }
@@ -6568,7 +6575,7 @@ private:
                                                                  slot.task->params.cls_tombstoned_pools.size());
                                 }
                                 cls_mgr.trigger_lookahead_prefetch(slot.task->params.cls_segment_id);
-                            } else if (!slot.cls_context_id.empty()) {
+                            } else {
                                 llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot.id);
                                 slot.cls_context_id.clear();
                             }

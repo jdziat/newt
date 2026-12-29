@@ -132,6 +132,88 @@ std::string normalize_url(const std::string & raw) {
     return u.scheme + "://" + host_fmt + ":" + std::to_string(u.port) + u.base_path;
 }
 
+bool is_safe_path_id(const std::string & s) {
+    if (s.empty() || s.size() > 128) return false;
+    if (s.find("..") != std::string::npos) return false;
+    for (unsigned char c : s) {
+        if (!std::isalnum(c) && c != '-' && c != '_' && c != '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool parse_ipv4_literal(const std::string & host, unsigned int out[4]) {
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    char trailing = '\0';
+    if (std::sscanf(host.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &trailing) != 4) {
+        return false;
+    }
+    if (a > 255 || b > 255 || c > 255 || d > 255) {
+        return false;
+    }
+    // Reject leading/trailing whitespace or weird formatting
+    if (std::to_string(a) + "." + std::to_string(b) + "." + std::to_string(c) + "." + std::to_string(d) != host) {
+        return false;
+    }
+    out[0] = a; out[1] = b; out[2] = c; out[3] = d;
+    return true;
+}
+
+bool is_allowed_peer_url(const parsed_url & u) {
+    if (!u.valid || u.host.empty()) return false;
+    const std::string h = to_lower_str(trim_str(u.host));
+
+    // Always block cloud metadata and link-local / unspecified addresses (SSRF guard)
+    if (h == "0.0.0.0" || h == "::" || h == "metadata" || h == "metadata.google.internal") {
+        return false;
+    }
+    if (h.rfind("fe80:", 0) == 0 || h.rfind("fe80::", 0) == 0) {
+        return false;
+    }
+
+    unsigned int ip[4] = {0, 0, 0, 0};
+    if (parse_ipv4_literal(h, ip)) {
+        // Always block link-local / cloud metadata 169.254.0.0/16 and 0.0.0.0/8
+        if (ip[0] == 169 && ip[1] == 254) return false;
+        if (ip[0] == 0) return false;
+        // Loopback 127.0.0.0/8
+        if (ip[0] == 127) return true;
+        // RFC1918 private LAN ranges (class A/B/C)
+        if (ip[0] == 10) return true;
+        if (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) return true;
+        if (ip[0] == 192 && ip[1] == 168) return true;
+        return env_bool("LLAMA_CLUSTER_ALLOW_EXTERNAL_PEERS", false);
+    }
+
+    // Loopback / ULA IPv6 literals
+    if (h == "::1" || h == "localhost") return true;
+    if (h.find(':') != std::string::npos) {
+        if (h.rfind("fc", 0) == 0 || h.rfind("fd", 0) == 0) return true;
+        return env_bool("LLAMA_CLUSTER_ALLOW_EXTERNAL_PEERS", false);
+    }
+
+    auto ends_with = [&](const std::string & sfx) {
+        return h.size() >= sfx.size() && h.compare(h.size() - sfx.size(), sfx.size(), sfx) == 0;
+    };
+    if (ends_with(".local") || ends_with(".lan") || ends_with(".home") || ends_with(".internal")) {
+        return true;
+    }
+    // Single-label LAN hostnames (e.g. "worker-01") without dots; reject integer/hex IPv4 shorthands
+    if (h.find('.') == std::string::npos) {
+        const bool is_hex_num = (h.size() > 2 && h[0] == '0' && h[1] == 'x' &&
+                                 std::all_of(h.begin() + 2, h.end(), [](unsigned char c) { return std::isxdigit(c) != 0; }));
+        const bool is_dec_num = (!h.empty() &&
+                                 std::all_of(h.begin(), h.end(), [](unsigned char c) { return std::isdigit(c) != 0; }));
+        if (h.empty() || is_hex_num || is_dec_num) {
+            return false;
+        }
+        return true;
+    }
+
+    return env_bool("LLAMA_CLUSTER_ALLOW_EXTERNAL_PEERS", false);
+}
+
 bool atomic_write_file(const std::string & path, const std::string & content, bool mode_0600, std::string & err) {
     try {
         fs::path p(path);
@@ -319,7 +401,8 @@ struct cluster_stream_proxy_res : server_http_res {
         int32_t timeout_write,
         const std::string & routed_node,
         const std::string & route_reason,
-        std::function<void(int, int64_t)> on_done)
+        std::function<void(int, int64_t)> on_done,
+        bool replace_auth = false)
         : on_done_cb(std::move(on_done)), started_ms(now_epoch_ms()) {
 
         std::shared_ptr<httplib::ClientImpl> cli;
@@ -388,11 +471,14 @@ struct cluster_stream_proxy_res : server_http_res {
                 continue;
             }
             if (low == "authorization") {
+                if (replace_auth) {
+                    continue;
+                }
                 has_auth = true;
             }
             hreq.set_header(k, v);
         }
-        if (!has_auth && !bearer_token.empty()) {
+        if ((replace_auth || !has_auth) && !bearer_token.empty()) {
             hreq.set_header("Authorization", "Bearer " + bearer_token);
         }
         if (hreq.get_header_value("Content-Type").empty() && !req_body.empty()) {
@@ -837,9 +923,14 @@ server_cluster_router::secret_lookup server_cluster_router::resolve_provider_sec
 
 bool server_cluster_router::is_us_region(const std::string & region) {
     const std::string r = to_lower_str(trim_str(region));
-    if (r.empty() || r == "us" || r == "usa" || r == "united states") return true;
+    if (r.empty()) return false;
+    if (r == "us" || r == "usa" || r == "united states") return true;
     if (r.rfind("us-", 0) == 0 || r.rfind("us_", 0) == 0 || r.rfind("us ", 0) == 0) return true;
-    if (r.find(", us") != std::string::npos || r.find("united states") != std::string::npos) return true;
+    auto ends_with = [&](const std::string & suffix) {
+        return r.size() >= suffix.size() &&
+               r.compare(r.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    if (ends_with(", us") || ends_with(", usa") || ends_with(", united states")) return true;
     return false;
 }
 
@@ -1286,16 +1377,23 @@ void server_cluster_router::apply_sync_payload(const json & payload) {
     bool dirty = false;
 
     if (payload.contains("nodes") && payload.at("nodes").is_object()) {
-        for (const auto & [nid, nj] : payload.at("nodes").items()) {
+        for (const auto & [raw_nid, nj] : payload.at("nodes").items()) {
             if (!nj.is_object()) continue;
+            const std::string nid = sanitize_id(raw_nid);
+            if (nid.empty()) continue;
             auto it = peers_.find(nid);
             if (it == peers_.end()) {
+                if (nid == self_node_id_) continue;
                 const std::string purl = normalize_url(nj.value("url", std::string()));
-                if (purl.empty()) continue;
+                const auto parsed_peer = parse_http_url(purl);
+                if (!parsed_peer.valid || !is_allowed_peer_url(parsed_peer)) {
+                    SRV_WRN("cluster sync: ignoring peer '%s' with disallowed URL '%s'\n", nid.c_str(), purl.c_str());
+                    continue;
+                }
                 cluster_peer_info np;
                 np.node_id = nid;
                 np.url = purl;
-                np.is_self = (nid == self_node_id_);
+                np.is_self = false;
                 np.ephemeral = nj.value("ephemeral", true);
                 np.cloud_worker = nj.value("cloud_worker", false);
                 np.cloud_instance_id = nj.value("cloud_instance_id", std::string());
@@ -1659,7 +1757,7 @@ cluster_route_decision server_cluster_router::select_route(
     // Tier 4: Opt-In Cloud Burst (cloud_burst) - ONLY if enabled + auto_burst + within caps
     // ------------------------------------------------------------------
     {
-        std::lock_guard<std::mutex> clk(cloud_mtx_);
+        std::unique_lock<std::mutex> clk(cloud_mtx_);
         if (cloud_cfg_.enabled && cloud_cfg_.auto_burst && !model.empty()) {
             // Check if a running cloud instance already serves this model
             for (auto & [cid, inst] : cloud_instances_) {
@@ -1684,7 +1782,7 @@ cluster_route_decision server_cluster_router::select_route(
                 cluster_cloud_instance launched;
                 int status = 503;
                 std::string cerr;
-                if (launch_cloud_instance_locked(chosen_provider, model, "US", cloud_cfg_.vastai_default_gpu, 0.0, launched, status, cerr)) {
+                if (launch_cloud_instance_locked(clk, chosen_provider, model, "US", cloud_cfg_.vastai_default_gpu, 0.0, launched, status, cerr)) {
                     dec.ok = true;
                     dec.node_id = launched.node_id.empty() ? ("cloud-" + launched.id) : launched.node_id;
                     dec.target_url = launched.endpoint_url;
@@ -1949,12 +2047,16 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
         return res;
     }
 
-    // Choose token: cloud provider key for Featherless direct, else cluster Bearer token
-    std::string token_to_send = cluster_token_;
+    // Choose token: cloud provider key for Featherless direct (never leak cluster_token_ or client auth), else cluster Bearer token
+    std::string token_to_send;
     if (dec.is_cloud_direct) {
         std::lock_guard<std::mutex> clk(cloud_mtx_);
         auto sec = resolve_provider_secret_locked("featherless");
-        if (sec.configured) token_to_send = sec.value;
+        if (sec.configured) {
+            token_to_send = sec.value;
+        }
+    } else {
+        token_to_send = cluster_token_;
     }
 
     // Full streaming-capable transparent proxy!
@@ -1975,7 +2077,8 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
     return std::make_unique<cluster_stream_proxy_res>(
         method, target, path_with_query, req.headers, req.body,
         token_to_send, req.should_stop, timeout_read_, timeout_write_,
-        dec.node_id, dec.route_reason, std::move(on_done));
+        dec.node_id, dec.route_reason, std::move(on_done),
+        /*replace_auth=*/dec.is_cloud_direct);
 }
 
 //
@@ -2003,6 +2106,7 @@ int server_cluster_router::active_cloud_count_locked() const {
 }
 
 bool server_cluster_router::launch_cloud_instance_locked(
+    std::unique_lock<std::mutex> & lk,
     const std::string & provider_raw,
     const std::string & model,
     const std::string & region_raw,
@@ -2110,102 +2214,160 @@ bool server_cluster_router::launch_cloud_instance_locked(
         inst.endpoint_url = featherless_api_base_;
         inst.external_id = "fl-" + id;
         inst.status = "running";
-    } else {
-        inst.bootstrap_script = build_worker_bootstrap_script(model, id);
-        if (cloud_dry_run_) {
-            inst.external_id = "vast-dry-" + id;
-            inst.endpoint_url = "http://127.0.0.1:0";
-            inst.status = "running";
-        } else {
-            // Query Vast.ai API (real or mock local server) with strict US geolocation filter!
-            const auto u = parse_http_url(vastai_api_base_);
-            if (!u.valid) {
-                http_status = 500;
-                err = "Invalid Vast.ai API base URL";
-                return false;
-            }
-            json offer_req = {
-                {"q", {
-                    {"verified",      {{"eq", true}}},
-                    {"rentable",      {{"eq", true}}},
-                    {"geolocation",   {{"in", json::array({"US", "United States"})}}},
-                    {"dph_total",     {{"lte", cloud_cfg_.max_hourly_usd}}},
-                    {"gpu_name",      {{"eq", gpu}}},
-                }},
-                {"model", model},
-                {"region", "US"},
-                {"onstart", inst.bootstrap_script},
-            };
-            httplib::Headers hdrs;
-            if (sec.configured) hdrs.emplace("Authorization", "Bearer " + sec.value);
-
-            httplib::Result hres;
-            if (u.scheme == "https") {
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-                httplib::SSLClient cli(u.host, u.port);
-                cli.set_connection_timeout(10, 0);
-                cli.set_read_timeout(15, 0);
-                hres = cli.Post(u.base_path + "/api/v0/instances/launch", hdrs, safe_json_to_str(offer_req), "application/json");
-#endif
-            } else {
-                httplib::Client cli(u.host, u.port);
-                cli.set_connection_timeout(10, 0);
-                cli.set_read_timeout(15, 0);
-                hres = cli.Post(u.base_path + "/api/v0/instances/launch", hdrs, safe_json_to_str(offer_req), "application/json");
-            }
-            if (!hres || hres->status < 200 || hres->status >= 300) {
-                http_status = 502;
-                err = "Vast.ai launch API failed" + (hres ? (" (" + std::to_string(hres->status) + "): " + hres->body) : "");
-                return false;
-            }
-            json rj = json::parse_no_throw(hres->body);
-            if (!rj.is_discarded() && rj.is_object()) {
-                // Double-check returned offer region is strictly US!
-                const std::string ret_region = rj.value("region", std::string("US"));
-                if (!is_us_region(ret_region)) {
-                    const std::string leaked_id = rj.value("instance_id", std::string());
-                    if (!leaked_id.empty()) {
-                        // Best-effort immediate cleanup so a misbehaving remote API never leaves a billed non-US instance
-                        const std::string del_path = u.base_path + "/api/v0/instances/" + leaked_id + "/";
-                        try {
-                            if (u.scheme == "https") {
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-                                httplib::SSLClient dcli(u.host, u.port);
-                                dcli.set_connection_timeout(5, 0);
-                                dcli.set_read_timeout(10, 0);
-                                dcli.Delete(del_path, hdrs);
-#endif
-                            } else {
-                                httplib::Client dcli(u.host, u.port);
-                                dcli.set_connection_timeout(5, 0);
-                                dcli.set_read_timeout(10, 0);
-                                dcli.Delete(del_path, hdrs);
-                            }
-                        } catch (...) {}
-                    }
-                    http_status = 400;
-                    err = "Vast.ai returned non-US datacenter '" + ret_region + "'; aborted by US-only guard";
-                    return false;
-                }
-                inst.external_id = rj.value("instance_id", "vast-" + id);
-                inst.endpoint_url = rj.value("endpoint_url", std::string());
-                inst.hourly_usd = rj.value("hourly_usd", est_hourly);
-                inst.region = ret_region;
-                inst.status = rj.value("status", std::string("running"));
-            } else {
-                inst.external_id = "vast-" + id;
-                inst.status = "running";
-            }
-        }
+        cloud_instances_[id] = inst;
+        out = inst;
+        http_status = 200;
+        return true;
     }
 
+    inst.bootstrap_script = build_worker_bootstrap_script(model, id);
+    if (cloud_dry_run_) {
+        inst.external_id = "vast-dry-" + id;
+        inst.endpoint_url = "http://127.0.0.1:0";
+        inst.status = "running";
+        cloud_instances_[id] = inst;
+        out = inst;
+        http_status = 200;
+        return true;
+    }
+
+    // Query Vast.ai API (real or mock local server) with strict US geolocation filter.
+    // Reserve the slot as "provisioning" under cloud_mtx_, then release the mutex across
+    // blocking network I/O so status/config/kill-switch endpoints never stall!
+    const auto u = parse_http_url(vastai_api_base_);
+    if (!u.valid) {
+        http_status = 500;
+        err = "Invalid Vast.ai API base URL";
+        return false;
+    }
+    json offer_req = {
+        {"q", {
+            {"verified",      {{"eq", true}}},
+            {"rentable",      {{"eq", true}}},
+            {"geolocation",   {{"in", json::array({"US", "United States"})}}},
+            {"dph_total",     {{"lte", cloud_cfg_.max_hourly_usd}}},
+            {"gpu_name",      {{"eq", gpu}}},
+        }},
+        {"model", model},
+        {"region", "US"},
+        {"onstart", inst.bootstrap_script},
+    };
+    httplib::Headers hdrs;
+    if (sec.configured) hdrs.emplace("Authorization", "Bearer " + sec.value);
+
+    inst.status = "provisioning";
     cloud_instances_[id] = inst;
+
+    auto issue_vast_delete = [&](const std::string & ext_id) {
+        if (!is_safe_path_id(ext_id)) {
+            SRV_WRN("cloud burst: skipping Vast.ai DELETE for unsafe instance_id '%s'\n", ext_id.c_str());
+            return;
+        }
+        const std::string del_path = u.base_path + "/api/v0/instances/" + ext_id + "/";
+        try {
+            httplib::Result dres;
+            if (u.scheme == "https") {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+                httplib::SSLClient dcli(u.host, u.port);
+                dcli.set_connection_timeout(5, 0);
+                dcli.set_read_timeout(10, 0);
+                dres = dcli.Delete(del_path, hdrs);
+#endif
+            } else {
+                httplib::Client dcli(u.host, u.port);
+                dcli.set_connection_timeout(5, 0);
+                dcli.set_read_timeout(10, 0);
+                dres = dcli.Delete(del_path, hdrs);
+            }
+            if (!dres) {
+                SRV_ERR("cloud burst: Vast.ai cleanup DELETE %s failed (no response)\n", ext_id.c_str());
+            } else if (dres->status < 200 || dres->status >= 300) {
+                SRV_ERR("cloud burst: Vast.ai cleanup DELETE %s returned HTTP %d: %s\n",
+                        ext_id.c_str(), dres->status, dres->body.c_str());
+            }
+        } catch (const std::exception & e) {
+            SRV_ERR("cloud burst: Vast.ai cleanup DELETE %s threw exception: %s\n", ext_id.c_str(), e.what());
+        } catch (...) {
+            SRV_ERR("cloud burst: Vast.ai cleanup DELETE %s threw unknown exception\n", ext_id.c_str());
+        }
+    };
+
+    lk.unlock();
+
+    httplib::Result hres;
+    if (u.scheme == "https") {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+        httplib::SSLClient cli(u.host, u.port);
+        cli.set_connection_timeout(10, 0);
+        cli.set_read_timeout(15, 0);
+        hres = cli.Post(u.base_path + "/api/v0/instances/launch", hdrs, safe_json_to_str(offer_req), "application/json");
+#endif
+    } else {
+        httplib::Client cli(u.host, u.port);
+        cli.set_connection_timeout(10, 0);
+        cli.set_read_timeout(15, 0);
+        hres = cli.Post(u.base_path + "/api/v0/instances/launch", hdrs, safe_json_to_str(offer_req), "application/json");
+    }
+
+    if (!hres || hres->status < 200 || hres->status >= 300) {
+        lk.lock();
+        cloud_instances_.erase(id);
+        http_status = 502;
+        err = "Vast.ai launch API failed" + (hres ? (" (" + std::to_string(hres->status) + "): " + hres->body) : "");
+        return false;
+    }
+
+    json rj = json::parse_no_throw(hres->body);
+    if (!rj.is_discarded() && rj.is_object()) {
+        // Double-check returned offer region is strictly US!
+        const std::string ret_region = rj.value("region", std::string());
+        if (!is_us_region(ret_region)) {
+            const std::string leaked_id = rj.value("instance_id", std::string());
+            if (!leaked_id.empty()) {
+                issue_vast_delete(leaked_id);
+            }
+            lk.lock();
+            cloud_instances_.erase(id);
+            http_status = 400;
+            err = "Vast.ai returned non-US datacenter '" + ret_region + "'; aborted by US-only guard";
+            return false;
+        }
+        const std::string raw_ext_id = rj.value("instance_id", std::string());
+        inst.external_id  = is_safe_path_id(raw_ext_id) ? raw_ext_id : ("vast-" + id);
+        inst.endpoint_url = rj.value("endpoint_url", std::string());
+        inst.hourly_usd   = rj.value("hourly_usd", est_hourly);
+        inst.region       = ret_region;
+        inst.status       = rj.value("status", std::string("running"));
+    } else {
+        inst.external_id = "vast-" + id;
+        inst.status = "running";
+    }
+
+    lk.lock();
+    auto cur_it = cloud_instances_.find(id);
+    if (cur_it == cloud_instances_.end() || cur_it->second.status == "destroyed") {
+        // Destroyed concurrently (e.g. kill switch) while launch was in flight - clean up remote instance unlocked!
+        const std::string ext_cleanup = inst.external_id;
+        lk.unlock();
+        issue_vast_delete(ext_cleanup);
+        lk.lock();
+        http_status = 409;
+        err = "Cloud instance launch cancelled while provisioning";
+        return false;
+    }
+
+    cur_it->second = inst;
     out = inst;
     http_status = 200;
     return true;
 }
 
-bool server_cluster_router::destroy_cloud_instance_locked(const std::string & id, const std::string & reason, std::string & err) {
+bool server_cluster_router::destroy_cloud_instance_locked(
+    std::unique_lock<std::mutex> & lk,
+    const std::string & id,
+    const std::string & reason,
+    std::string & err) {
+
     auto it = cloud_instances_.find(id);
     if (it == cloud_instances_.end()) {
         err = "cloud instance not found: " + id;
@@ -2217,14 +2379,24 @@ bool server_cluster_router::destroy_cloud_instance_locked(const std::string & id
         return true;
     }
 
-    // Call provider destroy API if not dry-run and Vast.ai
-    if (inst.provider == "vastai" && !cloud_dry_run_) {
-        const auto u = parse_http_url(vastai_api_base_);
-        const auto sec = resolve_provider_secret_locked("vastai");
+    const bool        need_vast_del = (inst.provider == "vastai" && !cloud_dry_run_ && is_safe_path_id(inst.external_id));
+    const std::string vast_base     = vastai_api_base_;
+    const auto        sec           = need_vast_del ? resolve_provider_secret_locked("vastai") : secret_lookup{};
+    const std::string ext_id        = inst.external_id;
+    const std::string peer_nid      = inst.node_id;
+
+    inst.status = "destroyed";
+    inst.destroy_reason = reason;
+
+    // Release cloud_mtx_ across blocking provider HTTP DELETE and mesh_mtx_ acquisition
+    lk.unlock();
+
+    if (need_vast_del) {
+        const auto u = parse_http_url(vast_base);
         if (u.valid) {
             httplib::Headers hdrs;
             if (sec.configured) hdrs.emplace("Authorization", "Bearer " + sec.value);
-            const std::string del_path = u.base_path + "/api/v0/instances/" + inst.external_id + "/";
+            const std::string del_path = u.base_path + "/api/v0/instances/" + ext_id + "/";
             try {
                 if (u.scheme == "https") {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
@@ -2243,10 +2415,6 @@ bool server_cluster_router::destroy_cloud_instance_locked(const std::string & id
         }
     }
 
-    inst.status = "destroyed";
-    inst.destroy_reason = reason;
-    const std::string peer_nid = inst.node_id;
-
     // Remove ephemeral cloud worker from peer mesh
     if (!peer_nid.empty()) {
         std::lock_guard<std::mutex> mlk(mesh_mtx_);
@@ -2255,24 +2423,30 @@ bool server_cluster_router::destroy_cloud_instance_locked(const std::string & id
             peers_.erase(pit);
         }
     }
+
+    lk.lock();
     return true;
 }
 
 void server_cluster_router::cloud_watchdog_tick() {
-    std::lock_guard<std::mutex> lk(cloud_mtx_);
+    std::unique_lock<std::mutex> lk(cloud_mtx_);
     const int64_t now = now_epoch_ms();
     const int64_t ttl_ms = (int64_t) cloud_cfg_.idle_ttl_sec * 1000LL;
 
-    // 1. Idle TTL auto-destroy
-    for (auto & [id, inst] : cloud_instances_) {
+    // 1. Idle TTL auto-destroy (collect IDs first because destroy_cloud_instance_locked unlocks during HTTP)
+    std::vector<std::string> expired_ids;
+    for (const auto & [id, inst] : cloud_instances_) {
         if (inst.status != "running" && inst.status != "provisioning") continue;
         const int64_t idle_ms = now - inst.last_used_at_ms;
         if (idle_ms >= ttl_ms) {
             SRV_INF("cloud watchdog: auto-destroying idle instance %s (idle %lld ms >= TTL %lld ms)\n",
                     id.c_str(), (long long) idle_ms, (long long) ttl_ms);
-            std::string err;
-            destroy_cloud_instance_locked(id, "idle_ttl_expired", err);
+            expired_ids.push_back(id);
         }
+    }
+    for (const auto & id : expired_ids) {
+        std::string err;
+        destroy_cloud_instance_locked(lk, id, "idle_ttl_expired", err);
     }
 
     // 2. Enforce max_hourly_usd ceiling (if cap lowered below live burn)
@@ -2290,7 +2464,7 @@ void server_cluster_router::cloud_watchdog_tick() {
         SRV_WRN("cloud watchdog: destroying instance %s to enforce max_hourly_usd=$%.2f\n",
                 victim.c_str(), cloud_cfg_.max_hourly_usd);
         std::string err;
-        destroy_cloud_instance_locked(victim, "budget_cap_exceeded", err);
+        destroy_cloud_instance_locked(lk, victim, "budget_cap_exceeded", err);
     }
 }
 
@@ -2682,8 +2856,12 @@ server_http_res_ptr server_cluster_router::handle_post_node_register(const serve
     }
     const std::string node_id = sanitize_id(body.value("node_id", std::string()));
     const std::string url = normalize_url(body.value("url", std::string()));
-    if (node_id.empty() || !parse_http_url(url).valid) {
+    const auto parsed = parse_http_url(url);
+    if (node_id.empty() || !parsed.valid) {
         return make_error_res(400, "'node_id' and valid 'url' are required");
+    }
+    if (!is_allowed_peer_url(parsed)) {
+        return make_error_res(400, "peer URL host is blocked by SSRF guard (must be loopback or private LAN unless LLAMA_CLUSTER_ALLOW_EXTERNAL_PEERS=1)", "invalid_peer_url");
     }
     if (node_id == self_node_id_) {
         return make_error_res(400, "cannot register self node_id");
@@ -2726,7 +2904,11 @@ server_http_res_ptr server_cluster_router::handle_post_node_register(const serve
     json nj;
     {
         std::lock_guard<std::mutex> lk(mesh_mtx_);
-        nj = peer_to_json_locked(peers_.at(node_id));
+        auto it = peers_.find(node_id);
+        if (it == peers_.end()) {
+            return make_error_res(404, "cluster node was removed during registration: " + node_id, "not_found");
+        }
+        nj = peer_to_json_locked(it->second);
     }
     return make_json_res(200, {{"status", "registered"}, {"node", nj}});
 }
@@ -3093,11 +3275,11 @@ server_http_res_ptr server_cluster_router::handle_post_cloud_launch(const server
     const std::string gpu      = body.value("gpu", std::string());
     const double hourly_hint   = body.value("hourly_usd", 0.0);
 
-    std::lock_guard<std::mutex> lk(cloud_mtx_);
+    std::unique_lock<std::mutex> lk(cloud_mtx_);
     cluster_cloud_instance inst;
     int status = 500;
     std::string err;
-    if (!launch_cloud_instance_locked(provider, model, region, gpu, hourly_hint, inst, status, err)) {
+    if (!launch_cloud_instance_locked(lk, provider, model, region, gpu, hourly_hint, inst, status, err)) {
         return make_error_res(status, err, "cloud_launch_rejected");
     }
 
@@ -3112,9 +3294,9 @@ server_http_res_ptr server_cluster_router::handle_post_cloud_launch(const server
 
 server_http_res_ptr server_cluster_router::handle_post_cloud_destroy(const server_http_req & req) {
     const std::string id = req.get_param("id");
-    std::lock_guard<std::mutex> lk(cloud_mtx_);
+    std::unique_lock<std::mutex> lk(cloud_mtx_);
     std::string err;
-    if (!destroy_cloud_instance_locked(id, "manual_destroy", err)) {
+    if (!destroy_cloud_instance_locked(lk, id, "manual_destroy", err)) {
         return make_error_res(404, err, "not_found");
     }
     return make_json_res(200, {
@@ -3126,12 +3308,17 @@ server_http_res_ptr server_cluster_router::handle_post_cloud_destroy(const serve
 }
 
 server_http_res_ptr server_cluster_router::handle_post_cloud_destroy_all(const server_http_req &) {
-    std::lock_guard<std::mutex> lk(cloud_mtx_);
+    std::unique_lock<std::mutex> lk(cloud_mtx_);
+    std::vector<std::string> targets;
+    for (const auto & [id, inst] : cloud_instances_) {
+        if (inst.status != "destroyed") {
+            targets.push_back(id);
+        }
+    }
     json destroyed = json::array();
-    for (auto & [id, inst] : cloud_instances_) {
-        if (inst.status == "destroyed") continue;
+    for (const auto & id : targets) {
         std::string err;
-        if (destroy_cloud_instance_locked(id, "emergency_kill_switch", err)) {
+        if (destroy_cloud_instance_locked(lk, id, "emergency_kill_switch", err)) {
             destroyed.push_back(id);
         }
     }
@@ -3201,10 +3388,18 @@ void server_cluster_router::register_routes(
         return proxy_routed_request("POST", req, "/v1/contexts/compact", "context");
     }));
     ctx_http.get ("/cluster/v1/contexts/:id", wrap([this](const server_http_req & req) {
-        return proxy_routed_request("GET", req, "/v1/contexts/" + req.get_param("id"), "context");
+        const std::string id = req.get_param("id");
+        if (!is_safe_path_id(id)) {
+            return make_error_res(400, "invalid context id", "invalid_id");
+        }
+        return proxy_routed_request("GET", req, "/v1/contexts/" + id, "context");
     }));
     ctx_http.post("/cluster/v1/contexts/:id/evict", wrap([this](const server_http_req & req) {
-        return proxy_routed_request("POST", req, "/v1/contexts/" + req.get_param("id") + "/evict", "context");
+        const std::string id = req.get_param("id");
+        if (!is_safe_path_id(id)) {
+            return make_error_res(400, "invalid context id", "invalid_id");
+        }
+        return proxy_routed_request("POST", req, "/v1/contexts/" + id + "/evict", "context");
     }));
 
     // Routed Image & Video endpoints

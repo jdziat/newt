@@ -442,7 +442,7 @@ private:
         return sched_active ? sched_active : sched.get();
     }
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t target_sched = nullptr) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {

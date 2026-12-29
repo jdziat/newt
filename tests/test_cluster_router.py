@@ -324,6 +324,41 @@ def start_mock_vastai():
     return srv, f"http://127.0.0.1:{port}", state
 
 
+def start_mock_featherless():
+    port = free_port()
+    state = {"auth_headers": [], "paths": []}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # pylint: disable=redefined-builtin
+            pass
+
+        def handle_post(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            body = json.loads(raw) if raw else {}
+            state["auth_headers"].append(self.headers.get("Authorization", ""))
+            state["paths"].append(self.path)
+            resp = json.dumps({
+                "id": "fl-chat-1",
+                "object": "chat.completion",
+                "model": body.get("model", ""),
+                "served_by": "mock-featherless",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok from featherless"}}],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        do_POST = handle_post
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{port}", state
+
+
 def main():
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/bin/llama-server"
     assert os.path.isfile(bin_path), f"llama-server binary not found at {bin_path}"
@@ -379,6 +414,7 @@ def main():
     srv_b, url_b = start_mock_peer(peer_b_state, token)
     srv_c, url_c = start_mock_peer(peer_c_state, token)
     srv_vast, url_vast, vast_state = start_mock_vastai()
+    srv_fl, url_fl, fl_state = start_mock_featherless()
 
     cfg_dir = tempfile.mkdtemp(prefix="llama-cluster-cfg-")
     models_dir = tempfile.mkdtemp(prefix="llama-cluster-models-")
@@ -397,7 +433,7 @@ def main():
         "LLAMA_CLUSTER_WATCHDOG_MS": "300",
         "LLAMA_CLUSTER_CLOUD_ALLOW_SHORT_TTL": "1",
         "LLAMA_VASTAI_API_URL": url_vast,
-        "LLAMA_FEATHERLESS_API_URL": url_a,
+        "LLAMA_FEATHERLESS_API_URL": url_fl,
     })
 
     proc = subprocess.Popen(
@@ -781,7 +817,80 @@ def main():
             f"Leaked non-US instance was NOT auto-destroyed! destroys={vast_state['destroys']}"
         print("[PASS] 8. Bootstrap POSIX single-quoting & leaked non-US instance auto-cleanup verified")
 
-        print("\nALL 8 TRACK 4 END-TO-END INTEGRATION TESTS PASSED!")
+        # 9. Security regression suite: Featherless auth replacement, SSRF guard, strict US region, path traversal
+        http_json(
+            f"{base_url}/cluster/v1/cloud/config",
+            method="PUT",
+            body={"enabled": True, "auto_burst": True, "featherless_enabled": True, "vastai_enabled": True, "max_instances": 2, "max_hourly_usd": 3.00},
+            headers=auth_hdr,
+        )
+        c_fl, _h_fl, b_fl = http_json(
+            f"{base_url}/cluster/v1/chat/completions",
+            method="POST",
+            body={"model": "featherless-cloud-only-model", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+            headers=auth_hdr,
+        )
+        assert c_fl == 200 and b_fl.get("served_by") == "mock-featherless", f"Expected Featherless burst 200, got {c_fl}: {b_fl}"
+        assert fl_state["auth_headers"], "Mock Featherless never received request"
+        assert fl_state["auth_headers"][-1] == f"Bearer {secret_fl}", f"Featherless received wrong Authorization: {fl_state['auth_headers'][-1]!r}"
+        assert token not in fl_state["auth_headers"][-1], "CRITICAL: local cluster token leaked to Featherless!"
+        http_json(f"{base_url}/cluster/v1/cloud/destroy-all", method="POST", body={}, headers=auth_hdr)
+
+        for bad_url in (
+            "http://169.254.169.254/latest/meta-data",
+            "http://2852039166/",
+            "http://0xa9fea9fe/",
+            "http://025177524776/",
+            "http://8.8.8.8:8080",
+            "http://evil.example.com:8080",
+        ):
+            c_ssrf, _, ssrf_res = http_json(
+                f"{base_url}/cluster/v1/nodes/register",
+                method="POST",
+                body={"node_id": "ssrf-probe", "url": bad_url},
+                headers=auth_hdr,
+            )
+            assert c_ssrf == 400, f"SSRF guard failed to block {bad_url}, got {c_ssrf}: {ssrf_res}"
+
+        # /cluster/v1/sync must also enforce is_allowed_peer_url and never admit external/metadata peers
+        c_sync_ssrf, _, _ = http_json(
+            f"{base_url}/cluster/v1/sync",
+            method="POST",
+            body={
+                "from_node": "evil-sync",
+                "nodes": {
+                    "ssrf-sync-meta": {"url": "http://169.254.169.254/latest/meta-data"},
+                    "ssrf-sync-int": {"url": "http://2852039166/"},
+                    "ssrf-sync-ext": {"url": "http://evil.example.com:8080"},
+                },
+            },
+            headers=auth_hdr,
+        )
+        assert c_sync_ssrf == 200
+        _, _, nodes_after_sync = http_json(f"{base_url}/cluster/v1/nodes", headers=auth_hdr)
+        synced_ids = {n["node_id"] for n in nodes_after_sync.get("nodes", [])}
+        for blocked_id in ("ssrf-sync-meta", "ssrf-sync-int", "ssrf-sync-ext"):
+            assert blocked_id not in synced_ids, f"/cluster/v1/sync admitted disallowed peer {blocked_id}!"
+
+        for spoof_region in ("Moscow, USSR", "Brest, USR", "DE, US-proxy"):
+            c_reg, _, reg_res = http_json(
+                f"{base_url}/cluster/v1/cloud/launch",
+                method="POST",
+                body={"provider": "vastai", "model": "model-us-check", "region": spoof_region, "hourly_usd": 0.45},
+                headers=auth_hdr,
+            )
+            assert c_reg == 400, f"is_us_region failed to reject spoofed region {spoof_region!r}, got {c_reg}: {reg_res}"
+
+        for bad_ctx_url, method in (
+            (f"{base_url}/cluster/v1/contexts/bad..id", "GET"),
+            (f"{base_url}/cluster/v1/contexts/bad..id/evict", "POST"),
+        ):
+            c_pt, _, pt_res = http_json(bad_ctx_url, method=method, body={} if method == "POST" else None, headers=auth_hdr)
+            assert c_pt == 400, f"Path traversal guard failed on {bad_ctx_url}, got {c_pt}: {pt_res}"
+
+        print("[PASS] 9. Security regression suite (Featherless auth replacement, SSRF guard, strict US region, path traversal) verified")
+
+        print("\nALL 9 END-TO-END INTEGRATION TESTS PASSED!")
     finally:
         proc.terminate()
         try:
@@ -792,6 +901,7 @@ def main():
         srv_b.shutdown()
         srv_c.shutdown()
         srv_vast.shutdown()
+        srv_fl.shutdown()
         shutil.rmtree(cfg_dir, ignore_errors=True)
         shutil.rmtree(models_dir, ignore_errors=True)
 

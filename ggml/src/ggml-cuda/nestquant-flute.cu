@@ -11030,6 +11030,7 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
 #if !defined(GGML_USE_HIP)
     const bool   use_mma_flute       = turing_mma_available(dev_cc) &&
                                        (bits == 4) && (n_tok >= 8) && (n_expert <= 65535) &&
+                                       (n_pairs > 0) && (n_pairs <= 65535) &&
                                        (group_size >= 32) && ((group_size & (group_size - 1)) == 0) &&
                                        ((d_in & 127) == 0) && ((d_in % group_size) == 0) &&
                                        (se_weights_ptr == nullptr);

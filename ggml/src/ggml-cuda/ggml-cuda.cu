@@ -9200,25 +9200,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 // immediate in-place cudaGraphExecUpdate instead of resetting warmup and falling
                 // back to eager execution for 2 steps. Only genuinely thrashing graphs (>= 2
                 // consecutive changes) reset warmup.
-                static thread_local std::unordered_map<const ggml_cuda_graph *, int> s_consec_prop_changes;
                 if (properties_changed) {
-                    int & consec = s_consec_prop_changes[graph];
-                    if (!graph->instances.empty() && consec == 0) {
-                        consec = 1;
+                    if (!graph->instances.empty() && graph->consec_prop_changes == 0) {
+                        graph->consec_prop_changes = 1;
                         use_cuda_graph = true;
                         cuda_graph_update_required = true;
                         if (ggml_cuda_graph_debug_enabled()) {
                             GGML_LOG_DEBUG("%s: CUDA graph in-place exec update on property change\n", __func__);
                         }
                     } else {
-                        consec = 0;
+                        graph->consec_prop_changes = 0;
                         graph->warmup_complete = false;
                         if (ggml_cuda_graph_debug_enabled()) {
                             GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                         }
                     }
                 } else {
-                    s_consec_prop_changes[graph] = 0;
+                    graph->consec_prop_changes = 0;
                     use_cuda_graph = true;
                     cuda_graph_update_required = graph->instances.empty();
                 }

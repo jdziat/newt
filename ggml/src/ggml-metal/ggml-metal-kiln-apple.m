@@ -7,6 +7,7 @@
 #include "ggml-metal-kiln-apple.h"
 #include "ggml-metal-impl.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,6 +19,7 @@ extern const uint8_t kiln_apple_metallib_start[];
 extern const uint8_t kiln_apple_metallib_end[];
 
 struct ggml_metal_kiln_apple {
+    pthread_mutex_t     mu;
     kiln_apple_gpu    * gpu;
     kiln_apple_ops    * ops;
     kiln_apple_buffer * pq4_1_scratch;
@@ -63,6 +65,7 @@ ggml_metal_kiln_apple_t ggml_metal_kiln_apple_init(void * mtl_device, void * mtl
         return NULL;
     }
 
+    pthread_mutex_init(&ctx->mu, NULL);
     ctx->gpu            = gpu;
     ctx->ops            = ops;
     ctx->has_tensor_ops = kiln_apple_supports_tensor_ops(gpu);
@@ -74,11 +77,15 @@ void ggml_metal_kiln_apple_free(ggml_metal_kiln_apple_t ctx) {
     if (!ctx) {
         return;
     }
+    pthread_mutex_lock(&ctx->mu);
     if (ctx->pq4_1_scratch) {
         kiln_apple_buffer_free(ctx->pq4_1_scratch);
+        ctx->pq4_1_scratch = NULL;
     }
     kiln_apple_ops_destroy(ctx->ops);
     kiln_apple_close(ctx->gpu);
+    pthread_mutex_unlock(&ctx->mu);
+    pthread_mutex_destroy(&ctx->mu);
     free(ctx);
 }
 
@@ -155,6 +162,15 @@ bool ggml_metal_kiln_apple_supports_fattn(ggml_metal_device_t dev, const struct 
     if (op->src[3] != NULL || op->src[4] != NULL || op->src[5] != NULL) {
         return false;
     }
+    // Reject ALiBi (max_bias != 0) and Gemma2/3 logit softcapping (logit_softcap != 0),
+    // which the compressed-KV Metal kernels do not apply.
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const char *)op->op_params + sizeof(float) * 1, sizeof(float));
+    memcpy(&logit_softcap, (const char *)op->op_params + sizeof(float) * 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
     const int64_t d = q->ne[0];
     if (d != 64 && d != 128 && d != 256) {
         return false;
@@ -206,6 +222,7 @@ bool ggml_metal_kiln_apple_mul_mat(
     }
 
     int rc = -1;
+    pthread_mutex_lock(&kctx->mu);
     kiln_apple_gpu_set_external_encoder(kctx->gpu, raw_enc);
 
     if (w->type == GGML_TYPE_PQ4_1) {
@@ -234,6 +251,7 @@ bool ggml_metal_kiln_apple_mul_mat(
     }
 
     kiln_apple_gpu_set_external_encoder(kctx->gpu, NULL);
+    pthread_mutex_unlock(&kctx->mu);
     return rc == 0;
 }
 
@@ -292,11 +310,13 @@ bool ggml_metal_kiln_apple_flute4(
         return false;
     }
 
+    pthread_mutex_lock(&kctx->mu);
     kiln_apple_gpu_set_external_encoder(kctx->gpu, raw_enc);
     int rc = kiln_apple_ops_flute4_matmul(
         kctx->ops, bp, bs, bl, bx, (kiln_apple_buffer *)by,
         M, N, K, (uint32_t)group_size, kctx->has_tensor_ops, 1);
     kiln_apple_gpu_set_external_encoder(kctx->gpu, NULL);
+    pthread_mutex_unlock(&kctx->mu);
     return rc == 0;
 }
 
@@ -362,11 +382,13 @@ bool ggml_metal_kiln_apple_qtip(
         return false;
     }
 
+    pthread_mutex_lock(&kctx->mu);
     kiln_apple_gpu_set_external_encoder(kctx->gpu, raw_enc);
     int rc = kiln_apple_ops_qtip_matmul(
         kctx->ops, bp, bs, bst, bcb, bx, (kiln_apple_buffer *)by,
         M, N, K, (uint32_t)R, (uint32_t)L, (uint32_t)group_size, kctx->has_tensor_ops, 1);
     kiln_apple_gpu_set_external_encoder(kctx->gpu, NULL);
+    pthread_mutex_unlock(&kctx->mu);
     return rc == 0;
 }
 
@@ -403,6 +425,7 @@ bool ggml_metal_kiln_apple_fattn_decode(
     }
 
     int rc = -1;
+    pthread_mutex_lock(&kctx->mu);
     kiln_apple_gpu_set_external_encoder(kctx->gpu, raw_enc);
 
     if (k->type == GGML_TYPE_OSCAR2) {
@@ -418,6 +441,7 @@ bool ggml_metal_kiln_apple_fattn_decode(
     }
 
     kiln_apple_gpu_set_external_encoder(kctx->gpu, NULL);
+    pthread_mutex_unlock(&kctx->mu);
     return rc == 0;
 }
 
