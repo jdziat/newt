@@ -1,5 +1,6 @@
 #import "ggml-metal-device.h"
 #import "ggml-metal-fusion.h"
+#import "ggml-metal-kiln-apple.h"
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
@@ -926,6 +927,10 @@ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
     [encoder->obj endEncoding];
 }
 
+void * ggml_metal_encoder_get_mtl_encoder(ggml_metal_encoder_t encoder) {
+    return encoder ? (void *)encoder->obj : NULL;
+}
+
 struct ggml_metal_device {
     id<MTLDevice> mtl_device;
 
@@ -945,6 +950,8 @@ struct ggml_metal_device {
     int                   f16_scratch_n_retired;
     int                   f16_scratch_cap_retired;
     NSLock *              f16_scratch_lock;
+
+    ggml_metal_kiln_apple_t kiln_apple;
 
     // shared fusion debugging context
     struct ggml_metal_fusion_info * finfo;
@@ -1417,14 +1424,26 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
     }
     dev->f16_scratch_n_retired = 0;
     dev->f16_scratch_lock      = [[NSLock alloc] init];
+    dev->kiln_apple            = ggml_metal_kiln_apple_init((void *)dev->mtl_device, (void *)dev->mtl_queue);
+    if (dev->kiln_apple != NULL) {
+        GGML_LOG_INFO("%s: KILN Apple Metal 4 backend active (embedded precompiled .metallib, 100%% SIP-safe)\n", __func__);
+    }
 
     return dev;
+}
+
+void * ggml_metal_device_get_kiln_apple(ggml_metal_device_t dev) {
+    return dev ? (void *)dev->kiln_apple : NULL;
 }
 
 void ggml_metal_device_free(ggml_metal_device_t dev) {
     assert(dev != NULL);
 
     @autoreleasepool {
+        if (dev->kiln_apple != NULL) {
+            ggml_metal_kiln_apple_free(dev->kiln_apple);
+            dev->kiln_apple = NULL;
+        }
         for (int i = 0; i < 3; ++i) {
             if (dev->f16_scratch[i] != NULL) {
                 ggml_metal_buffer_free(dev->f16_scratch[i]);
@@ -1915,6 +1934,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
+            if (ggml_metal_kiln_apple_supports_fattn(dev, op)) {
+                return true;
+            }
             if (ggml_flash_attn_ext_has_bias(op)) {
                 return false;
             }
@@ -2102,11 +2124,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:
-            // Metal MUL_MAT kernels assume contiguous inner dim (nb00 == type_size)
-            if (ggml_is_transposed(op->src[0])) {
+            if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
                 return false;
             }
-            if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
+            if (ggml_metal_kiln_apple_supports_mul_mat(dev, op)) {
+                return true;
+            }
+            // Metal MUL_MAT kernels assume contiguous inner dim (nb00 == type_size)
+            if (ggml_is_transposed(op->src[0])) {
                 return false;
             }
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
