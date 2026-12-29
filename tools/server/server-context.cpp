@@ -8116,7 +8116,7 @@ private:
                             if (n_rewind > 0 && common_sampler_is_rollback_enabled(slot.smpl.get()) &&
                                 common_sampler_rollback(slot.smpl.get(), n_rewind)) {
                                 if (smpl_confirm_ckpt) {
-                                    llama_sampler_copy(common_sampler_get(smpl_confirm_ckpt.get()), common_sampler_get(slot.smpl.get()));
+                                    common_sampler_restore_non_grammar(smpl_confirm_ckpt.get(), slot.smpl.get());
                                 }
                             } else if (smpl_confirm_ckpt) {
                                 common_sampler_copy(smpl_confirm_ckpt.get(), slot.smpl.get());
@@ -8442,12 +8442,12 @@ private:
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
 
-                        // Rewind grammar/PDA state cleanly via O(1) rollback before restoring chain/rng checkpoint
+                        // Rewind grammar/PDA state cleanly via O(1) rollback before restoring chain/rbudget/rng checkpoint
                         const size_t n_rewind = accepted.size();
                         if (common_sampler_is_rollback_enabled(slot.smpl.get()) &&
                             common_sampler_rollback(slot.smpl.get(), n_rewind)) {
                             if (smpl_save) {
-                                llama_sampler_copy(common_sampler_get(smpl_save.get()), common_sampler_get(slot.smpl.get()));
+                                common_sampler_restore_non_grammar(smpl_save.get(), slot.smpl.get());
                             }
                         } else if (smpl_save) {
                             common_sampler_copy(smpl_save.get(), slot.smpl.get());

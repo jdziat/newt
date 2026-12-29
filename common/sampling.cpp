@@ -1556,6 +1556,19 @@ size_t common_sampler_rollback_history_size(const struct common_sampler * gsmpl)
     return gsmpl ? gsmpl->grmr_ring_count : 0;
 }
 
+void common_sampler_restore_non_grammar(const struct common_sampler * src, struct common_sampler * dst) {
+    if (!src || !dst) {
+        return;
+    }
+    if (src->chain && dst->chain) {
+        llama_sampler_copy(src->chain, dst->chain);
+    }
+    if (src->rbudget && dst->rbudget) {
+        llama_sampler_copy(src->rbudget, dst->rbudget);
+    }
+    dst->rng = src->rng;
+}
+
 void common_sampler_apply_grammar(struct common_sampler * gsmpl, llama_token_data_array * cur_p) {
     if (!gsmpl || !gsmpl->grmr || !cur_p) {
         return;
@@ -2075,8 +2088,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
             result.resize((size_t) last_exact);
             if (n_rewind > 0 && common_sampler_is_rollback_enabled(gsmpl) && common_sampler_rollback(gsmpl, n_rewind)) {
                 if (smpl_confirm_ckpt) {
-                    llama_sampler_copy(smpl_confirm_ckpt->chain, gsmpl->chain);
-                    gsmpl->rng = smpl_confirm_ckpt->rng;
+                    common_sampler_restore_non_grammar(smpl_confirm_ckpt.get(), gsmpl);
                 }
             } else if (smpl_confirm_ckpt) {
                 common_sampler_copy(smpl_confirm_ckpt.get(), gsmpl);
@@ -2097,10 +2109,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
             const size_t n_rewind = result.size() > (size_t) last_exact ? (result.size() - (size_t) last_exact) : 0;
             result.resize((size_t) last_exact);
             if (n_rewind > 0 && common_sampler_is_rollback_enabled(gsmpl) && common_sampler_rollback(gsmpl, n_rewind)) {
-                // O(1) grammar/PDA rollback succeeded; restore non-grammar chain/rng if checkpointed
+                // O(1) grammar/PDA rollback succeeded; restore non-grammar chain/rbudget/rng if checkpointed
                 if (smpl_confirm_ckpt) {
-                    llama_sampler_copy(smpl_confirm_ckpt->chain, gsmpl->chain);
-                    gsmpl->rng = smpl_confirm_ckpt->rng;
+                    common_sampler_restore_non_grammar(smpl_confirm_ckpt.get(), gsmpl);
                 }
             } else if (smpl_confirm_ckpt) {
                 common_sampler_copy(smpl_confirm_ckpt.get(), gsmpl);
