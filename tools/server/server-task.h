@@ -34,6 +34,9 @@ enum server_task_type {
     SERVER_TASK_TYPE_LOAD_LORA,
     SERVER_TASK_TYPE_SPEC_VERIFY_TREE,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_CLS_PREFILL,
+    SERVER_TASK_TYPE_CLS_UPDATE_DIFF,
+    SERVER_TASK_TYPE_CLS_EVICT,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -134,6 +137,12 @@ struct task_params {
 
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
+
+    // Hybrid-CLS-v2 context binding (per-request context_id -> L4 hot_state.bin restore + QSA pool tombstones)
+    std::string           cls_context_id;
+    uint64_t              cls_segment_id = 0;
+    std::vector<uint32_t> cls_tombstoned_pools;
+    std::vector<int32_t>  cls_prefix_tokens;
 
     json format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const;
     json to_json(bool only_metrics = false) const;
@@ -276,6 +285,21 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
+
+    // used by SERVER_TASK_TYPE_CLS_PREFILL / CLS_UPDATE_DIFF / CLS_EVICT
+    struct cls_file_item {
+        std::string path;
+        std::string content;
+    };
+    struct cls_action_t {
+        std::string                context_id;
+        std::string                parent_context_id;
+        std::vector<cls_file_item> files;
+        std::vector<std::string>   deleted_paths;
+        bool                       compact_noise  = false;
+        bool                       prime_deltanet = true;
+    };
+    cls_action_t cls_action;
 
     server_task() = default;
 
@@ -694,6 +718,14 @@ struct server_task_result_slot_erase : server_task_result {
     size_t n_erased;
 
     virtual json to_json() override;
+};
+
+struct server_task_result_slot_kv_op : server_task_result {
+    json payload;
+
+    virtual json to_json() override {
+        return payload;
+    }
 };
 
 struct server_task_result_control : server_task_result {

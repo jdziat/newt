@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
+#include "llama-cls-v2.h"
 #include "llama-tp-ops.h"
 
 static tp_graph_state * dsv41_tp_state(const llama_model & model) {
@@ -12,6 +13,7 @@ static tp_graph_state * dsv41_tp_state(const llama_model & model) {
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -802,7 +804,21 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     }
                 }
 
-                parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+                static const bool dsv41_adaptive_topk = []() {
+                    const char * v = std::getenv("LLAMA_QSA_ADAPTIVE_TOPK");
+                    return v != nullptr && v[0] != '\0' &&
+                           std::strcmp(v, "0") != 0 &&
+                           std::strcmp(v, "false") != 0 &&
+                           std::strcmp(v, "FALSE") != 0;
+                }();
+                int64_t eff_top_k = hparams.indexer_top_k;
+                if (dsv41_adaptive_topk) {
+                    const uint32_t base_pools = std::max<uint32_t>(1, (uint32_t) ((hparams.indexer_top_k + 63) / 64));
+                    const uint32_t active_pools = std::max<uint32_t>(1, (uint32_t) ((n_comp + 63) / 64));
+                    const uint32_t adapt_pools = llama_adaptive_qsa_top_k_pools(base_pools, active_pools);
+                    eff_top_k = std::max<int64_t>(eff_top_k, (int64_t) adapt_pools * 64);
+                }
+                parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, eff_top_k)));
             }
 
             const auto join = [&](std::vector<ggml_tensor *> v) {

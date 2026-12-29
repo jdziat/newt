@@ -669,6 +669,11 @@ struct common_params_fast_cache {
     bool        auto_set    = false;
 };
 
+struct common_params_cls {
+    std::string lookahead_file;          // optional SLKP 3-layer-ahead lookahead prefetcher sidecar (.slkp)
+    bool        compact_tool_noise = false; // auto-compact verbose role="tool" messages via AmbientNoiseCompactor
+};
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -728,6 +733,7 @@ struct common_params {
     struct common_params_spec_escalate spec_escalate;
     struct common_params_dynaexq       dynaexq;
     struct common_params_fast_cache    fast_cache;
+    struct common_params_cls           cls;
     struct common_params_diffusion     diffusion;
 
     int32_t inkling_max_passes       = 0;    // Inkling-2-Loop early-exit pass cap (0 = model default, 1..n_passes)

@@ -4408,6 +4408,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fast_cache.auto_set    = true;
         }
     ));
+    add_opt(common_arg(
+        {"--cls-lookahead-file"}, "PATH",
+        "path to a Hybrid-CLS-v2 3-layer-ahead SLKP lookahead prefetcher sidecar (.slkp) for async HKV-L4 KV prefetching (env: LLAMA_LOOKAHEAD_FILE)",
+        [](common_params & params, const std::string & value) {
+            params.cls.lookahead_file = value;
+        }
+    ).set_env("LLAMA_LOOKAHEAD_FILE"));
+    add_opt(common_arg(
+        {"--cls-compact-tool-noise"},
+        {"--no-cls-compact-tool-noise"},
+        "auto-compact verbose role=tool messages in /v1/chat/completions via AmbientNoiseCompactor (env: LLAMA_CLS_COMPACT_TOOL_NOISE, default: disabled)",
+        [](common_params & params, bool value) {
+            params.cls.compact_tool_noise = value;
+        }
+    ).set_env("LLAMA_CLS_COMPACT_TOOL_NOISE"));
 
     add_opt(common_arg(
         {"--jinja"},

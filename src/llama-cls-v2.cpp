@@ -481,6 +481,19 @@ llama_lookahead_stats llama_lookahead_prefetcher::get_stats() const {
     return st;
 }
 
+std::vector<llama_lookahead_prefetcher::layer_spec> llama_lookahead_prefetcher::get_layer_specs() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<layer_spec> out;
+    out.reserve(projs_.size());
+    for (const auto & kv : projs_) {
+        out.push_back({ kv.second.src_layer, kv.second.dst_layer, kv.second.d_in, kv.second.d_q });
+    }
+    std::sort(out.begin(), out.end(), [](const layer_spec & a, const layer_spec & b) {
+        return a.src_layer < b.src_layer;
+    });
+    return out;
+}
+
 //
 // 5. Context Manager for /v1/contexts/{prefill_files,update_diff}
 //
@@ -690,6 +703,183 @@ bool llama_cls_context_manager::update_diff(
     return true;
 }
 
+bool llama_cls_context_manager::register_gpu_context(
+        const std::vector<llama_cls_file_span> & spans,
+        const std::vector<int32_t> &                  all_tokens,
+        const std::vector<uint8_t> &                  gpu_state_bytes,
+        uint32_t                                      kpool_size,
+        bool                                          native_kpool,
+        bool                                          compact_noise,
+        bool                                          prime_deltanet,
+        double                                        gpu_prefill_ms,
+        llama_cls_context_info &                 out_info,
+        std::string &                                 err) {
+    if (all_tokens.empty()) {
+        err = "register_gpu_context requires non-empty tokens";
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    const uint64_t seg_id = store_->create_segment(0);
+    const std::string ctx_id = "ctx_" + std::to_string(next_ctx_num_++);
+    const uint32_t eff_kpool = std::max<uint32_t>(1, kpool_size);
+    const uint32_t total_pools = static_cast<uint32_t>((all_tokens.size() + eff_kpool - 1u) / eff_kpool);
+
+    ctx_record rec;
+    rec.info.context_id       = ctx_id;
+    rec.info.segment_id       = seg_id;
+    rec.info.total_pools      = total_pools;
+    rec.info.live_pools       = total_pools;
+    rec.info.tombstoned_pools = 0;
+    rec.info.total_tokens     = static_cast<uint32_t>(all_tokens.size());
+    rec.info.total_tokens_est = static_cast<uint32_t>(all_tokens.size());
+    rec.info.kpool_size       = eff_kpool;
+    rec.info.native_kpool     = native_kpool;
+    rec.info.prefilled_on_gpu = true;
+    rec.info.compacted_noise  = compact_noise;
+    rec.info.deltanet_primed  = prime_deltanet;
+    rec.info.hot_state_bytes  = gpu_state_bytes.size();
+    rec.info.gpu_prefill_ms   = gpu_prefill_ms;
+    rec.info.mode             = native_kpool ? "native_qsa_kpool" : "universal_fallback";
+    rec.info.files            = spans;
+    rec.next_pool             = total_pools;
+    rec.tokens                = all_tokens;
+
+    // Populate DC-Box index + L2/L3/L4 pages for each pool so DC-Box pruning & SLKP lookahead operate live
+    const auto slkp_specs = lookahead_.get_layer_specs();
+    const uint32_t idx_layer = slkp_specs.empty() ? 0u : slkp_specs[0].dst_layer;
+    const uint32_t idx_dim   = (slkp_specs.empty() || slkp_specs[0].d_q == 0) ? 64u : slkp_specs[0].d_q;
+    std::vector<float> sig(idx_dim, 0.0f);
+    for (uint32_t p = 0; p < total_pools; ++p) {
+        std::string tok_chunk;
+        const size_t t0 = (size_t) p * eff_kpool;
+        const size_t t1 = std::min(all_tokens.size(), t0 + eff_kpool);
+        tok_chunk.reserve((t1 - t0) * 6u);
+        for (size_t ti = t0; ti < t1; ++ti) {
+            tok_chunk += std::to_string(all_tokens[ti]);
+            tok_chunk.push_back(',');
+        }
+        compute_chunk_signature(tok_chunk, idx_dim, sig);
+        store_->update_dc_box(seg_id, idx_layer, p, sig.data(), idx_dim);
+        std::vector<uint8_t> page_bytes;
+        llama_hkv_l4_store::encode_q8_0(sig.data(), sig.size(), page_bytes);
+        store_->put_page({ seg_id, idx_layer, p }, page_bytes.data(), page_bytes.size());
+    }
+
+    // Persist real GPU KV + DeltaNet/SSM + QSA indexer snapshot to contiguous 4 KiB-aligned L4 hot_state.bin
+    llama_hkv_l4_hot_state hs;
+    hs.segment_id   = seg_id;
+    hs.n_tokens     = rec.info.total_tokens;
+    hs.n_pools      = rec.info.total_pools;
+    hs.page_dtype   = store_->get_config().page_dtype;
+    hs.deltanet_ssm = gpu_state_bytes;
+    std::string save_err;
+    if (!store_->save_hot_state(hs, save_err)) {
+        err = "failed to persist L4 hot_state.bin: " + save_err;
+        return false;
+    }
+
+    store_->set_pinned_vram_bytes(gpu_state_bytes.size());
+    rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
+    out_info = rec.info;
+    contexts_[ctx_id] = std::move(rec);
+    return true;
+}
+
+bool llama_cls_context_manager::register_gpu_diff(
+        const std::string &                           parent_context_id,
+        const std::vector<llama_cls_file_span> & child_spans,
+        const std::vector<uint32_t> &                 tombstones,
+        const std::vector<int32_t> &                  child_tokens,
+        const std::vector<uint8_t> &                  gpu_state_bytes,
+        uint32_t                                      kpool_size,
+        bool                                          native_kpool,
+        bool                                          compact_noise,
+        double                                        gpu_diff_ms,
+        llama_cls_context_info &                 out_info,
+        std::string &                                 err) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto pit = contexts_.find(parent_context_id);
+    if (pit == contexts_.end()) {
+        err = "parent context not found: " + parent_context_id;
+        return false;
+    }
+    const ctx_record & parent = pit->second;
+    const uint64_t child_seg = store_->create_segment(parent.info.segment_id);
+    const std::string child_ctx_id = "ctx_" + std::to_string(next_ctx_num_++);
+    const uint32_t eff_kpool = std::max<uint32_t>(1, kpool_size);
+    const uint32_t total_pools = static_cast<uint32_t>((child_tokens.size() + eff_kpool - 1u) / eff_kpool);
+
+    if (!tombstones.empty()) {
+        store_->tombstone_pools(child_seg, tombstones);
+    }
+
+    // Index any newly appended pools (or rebuilt suffix pools) into DC-Box + HKV-L4
+    const uint32_t p_start = native_kpool ? parent.info.total_pools : 0;
+    const auto slkp_specs = lookahead_.get_layer_specs();
+    const uint32_t idx_layer = slkp_specs.empty() ? 0u : slkp_specs[0].dst_layer;
+    const uint32_t idx_dim   = (slkp_specs.empty() || slkp_specs[0].d_q == 0) ? 64u : slkp_specs[0].d_q;
+    std::vector<float> sig(idx_dim, 0.0f);
+    for (uint32_t p = p_start; p < total_pools; ++p) {
+        std::string tok_chunk;
+        const size_t t0 = (size_t) p * eff_kpool;
+        const size_t t1 = std::min(child_tokens.size(), t0 + eff_kpool);
+        tok_chunk.reserve((t1 - t0) * 6u);
+        for (size_t ti = t0; ti < t1; ++ti) {
+            tok_chunk += std::to_string(child_tokens[ti]);
+            tok_chunk.push_back(',');
+        }
+        compute_chunk_signature(tok_chunk, idx_dim, sig);
+        store_->update_dc_box(child_seg, idx_layer, p, sig.data(), idx_dim);
+        std::vector<uint8_t> page_bytes;
+        llama_hkv_l4_store::encode_q8_0(sig.data(), sig.size(), page_bytes);
+        store_->put_page({ child_seg, idx_layer, p }, page_bytes.data(), page_bytes.size());
+    }
+
+    ctx_record child;
+    child.info.context_id        = child_ctx_id;
+    child.info.parent_context_id = parent_context_id;
+    child.info.segment_id        = child_seg;
+    child.info.parent_segment_id = parent.info.segment_id;
+    child.info.compacted_noise   = compact_noise;
+    child.info.deltanet_primed   = parent.info.deltanet_primed;
+    child.info.kpool_size        = eff_kpool;
+    child.info.native_kpool      = native_kpool;
+    child.info.prefilled_on_gpu  = true;
+    child.info.hot_state_bytes   = gpu_state_bytes.size();
+    child.info.gpu_prefill_ms    = gpu_diff_ms;
+    child.info.mode              = native_kpool ? "native_qsa_kpool" : "universal_fallback";
+    child.info.files             = child_spans;
+    child.info.tombstone_list    = store_->list_tombstones(child_seg);
+    child.info.total_pools       = total_pools;
+    child.info.tombstoned_pools  = static_cast<uint32_t>(child.info.tombstone_list.size());
+    child.info.live_pools        = total_pools > child.info.tombstoned_pools
+            ? (total_pools - child.info.tombstoned_pools) : 0;
+    child.info.total_tokens      = static_cast<uint32_t>(child_tokens.size());
+    child.info.total_tokens_est  = static_cast<uint32_t>(child_tokens.size());
+    child.next_pool              = total_pools;
+    child.tokens                 = child_tokens;
+
+    llama_hkv_l4_hot_state hs;
+    hs.segment_id        = child_seg;
+    hs.parent_segment_id = parent.info.segment_id;
+    hs.n_tokens          = child.info.total_tokens;
+    hs.n_pools           = child.info.total_pools;
+    hs.page_dtype        = store_->get_config().page_dtype;
+    hs.deltanet_ssm      = gpu_state_bytes;
+    hs.tombstoned_pools  = child.info.tombstone_list;
+    std::string save_err;
+    if (!store_->save_hot_state(hs, save_err)) {
+        err = "failed to persist child L4 hot_state.bin: " + save_err;
+        return false;
+    }
+
+    store_->set_pinned_vram_bytes(gpu_state_bytes.size());
+    child.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
+    out_info = child.info;
+    contexts_[child_ctx_id] = std::move(child);
+    return true;
+}
+
 bool llama_cls_context_manager::get_context(const std::string & context_id, llama_cls_context_info & out_info) const {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = contexts_.find(context_id);
@@ -697,8 +887,22 @@ bool llama_cls_context_manager::get_context(const std::string & context_id, llam
         return false;
     }
     out_info = it->second.info;
-    out_info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
     return true;
+}
+
+bool llama_cls_context_manager::get_context_tokens(const std::string & context_id, std::vector<int32_t> & out_tokens) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = contexts_.find(context_id);
+    if (it == contexts_.end()) {
+        return false;
+    }
+    out_tokens = it->second.tokens;
+    return true;
+}
+
+bool llama_cls_context_manager::load_gpu_hot_state(uint64_t segment_id, llama_hkv_l4_hot_state & out_state, std::string & err) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return store_->load_hot_state(segment_id, out_state, err);
 }
 
 bool llama_cls_context_manager::evict_vram(const std::string & context_id, std::string & err) {
@@ -711,6 +915,50 @@ bool llama_cls_context_manager::evict_vram(const std::string & context_id, std::
     store_->release_idle_vram();
     it->second.info.active_vram_bytes = 0;
     return true;
+}
+
+void llama_cls_context_manager::mark_vram_resident(const std::string & context_id, size_t vram_bytes) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = contexts_.find(context_id);
+    if (it != contexts_.end()) {
+        store_->set_pinned_vram_bytes(vram_bytes);
+        it->second.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
+    }
+}
+
+std::vector<std::string> llama_cls_context_manager::list_context_ids() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<std::string> ids;
+    ids.reserve(contexts_.size());
+    for (const auto & kv : contexts_) {
+        ids.push_back(kv.first);
+    }
+    return ids;
+}
+
+bool llama_cls_context_manager::load_lookahead_sidecar(const std::string & path, std::string & err) {
+    return lookahead_.load_sidecar(path, err);
+}
+
+void llama_cls_context_manager::trigger_lookahead_prefetch(uint64_t segment_id, uint32_t top_k_pools) {
+    const auto specs = lookahead_.get_layer_specs();
+    if (specs.empty()) {
+        return;
+    }
+    const auto & sp = specs[0];
+    if (sp.d_in == 0) {
+        return;
+    }
+    std::vector<float> probe(sp.d_in, 0.0f);
+    for (size_t i = 0; i < probe.size(); ++i) {
+        probe[i] = std::sin(0.017f * static_cast<float>(i + (segment_id % 97u))) * 0.05f;
+    }
+    lookahead_.predict_and_prefetch_async(store_.get(), segment_id, sp.src_layer, probe.data(), sp.d_in, top_k_pools);
+    lookahead_.flush();
+}
+
+llama_lookahead_stats llama_cls_context_manager::lookahead_stats() const {
+    return lookahead_.get_stats();
 }
 
 llama_hkv_l4_stats llama_cls_context_manager::store_stats() const {

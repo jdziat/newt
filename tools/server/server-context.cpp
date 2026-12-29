@@ -18,6 +18,8 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "llama-cls-v2.h"
+#include "fast-cache.h"
 #include "llama-judi-verify.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
@@ -584,8 +586,11 @@ struct server_slot {
         prompt.clear();
 
         shares_cells = false;
+        cls_context_id.clear();
 
     }
+
+    std::string cls_context_id;
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
@@ -2334,6 +2339,27 @@ private:
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
+        // Wire Hybrid-CLS-v2 HKV-L4 store & optional 3-layer-ahead SLKP lookahead prefetcher
+        {
+            const std::string l4_dir = llama_fast_cache::global().kv_cache_dir();
+            if (llama_memory_attach_hkv_l4(llama_get_memory(ctx_tgt), l4_dir.c_str(), 256ULL << 20)) {
+                SRV_INF("Hybrid-CLS-v2: attached HKV-L4 store to native QSA hybrid-idx memory (dir=%s, kpool=%u)\n",
+                        l4_dir.c_str(), llama_model_indexer_kpool(model_tgt));
+            }
+            auto & cls_mgr = llama_cls_context_manager::global(l4_dir);
+            if (!params_base.cls.lookahead_file.empty()) {
+                std::string slkp_err;
+                if (cls_mgr.load_lookahead_sidecar(params_base.cls.lookahead_file, slkp_err)) {
+                    const auto st = cls_mgr.lookahead_stats();
+                    SRV_INF("Hybrid-CLS-v2: loaded SLKP lookahead sidecar '%s' (n_layers=%u, lead_layers=%u)\n",
+                            params_base.cls.lookahead_file.c_str(), st.n_layers, st.lead_layers);
+                } else {
+                    SRV_WRN("Hybrid-CLS-v2: failed to load SLKP lookahead sidecar '%s': %s\n",
+                            params_base.cls.lookahead_file.c_str(), slkp_err.c_str());
+                }
+            }
+        }
+
         // propagate new defaults back to caller
         params = params_base;
 
@@ -2817,6 +2843,7 @@ private:
             && !task.is_child()
             && !task.is_stateless()
             && task.params.cache_prompt
+            && task.params.cls_context_id.empty()
             && task.n_tokens_shared == 0;
     }
 
@@ -4262,7 +4289,7 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    if (plan.update_cache && prompt_cache && task.params.cls_context_id.empty()) {
                         update_prompt_cache(*slot, task);
                     }
 
@@ -4421,6 +4448,504 @@ private:
                     res->n_idle_slots = n_idle_slots;
 
                     queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_CLS_PREFILL:
+            case SERVER_TASK_TYPE_CLS_UPDATE_DIFF:
+            case SERVER_TASK_TYPE_CLS_EVICT:
+                {
+                    auto make_cls_json = [](const llama_cls_context_info & info,
+                                            const llama_cls_context_manager & mgr) -> json {
+                        json files = json::array();
+                        for (const auto & f : info.files) {
+                            files.push_back(json {
+                                {"path",         f.path},
+                                {"content_hash", f.content_hash},
+                                {"pool_start",   f.pool_start},
+                                {"pool_count",   f.pool_count},
+                                {"token_start",  f.token_start},
+                                {"token_count",  f.token_count},
+                                {"token_est",    f.token_est},
+                                {"tombstoned",   f.tombstoned},
+                            });
+                        }
+                        const auto hst = mgr.store_stats();
+                        const auto lst = mgr.lookahead_stats();
+                        return json {
+                            {"object",            "cls_context"},
+                            {"context_id",        info.context_id},
+                            {"parent_context_id", info.parent_context_id.empty() ? json(nullptr) : json(info.parent_context_id)},
+                            {"segment_id",        info.segment_id},
+                            {"parent_segment_id", info.parent_segment_id},
+                            {"mode",              info.mode},
+                            {"kpool_size",        info.kpool_size},
+                            {"native_kpool",      info.native_kpool},
+                            {"prefilled_on_gpu",  info.prefilled_on_gpu},
+                            {"total_pools",       info.total_pools},
+                            {"live_pools",        info.live_pools},
+                            {"tombstoned_pools",  info.tombstoned_pools},
+                            {"total_tokens",      info.total_tokens},
+                            {"total_tokens_est",  info.total_tokens_est},
+                            {"compacted_noise",   info.compacted_noise},
+                            {"deltanet_primed",   info.deltanet_primed},
+                            {"active_vram_bytes", info.active_vram_bytes},
+                            {"hot_state_bytes",   info.hot_state_bytes},
+                            {"gpu_prefill_ms",    info.gpu_prefill_ms},
+                            {"tombstone_list",    info.tombstone_list},
+                            {"files",             files},
+                            {"hkv_l4", {
+                                {"l4_online",           hst.l4_online},
+                                {"o_direct_active",     hst.o_direct_active},
+                                {"l2_active_vram_bytes",hst.l2_active_vram_bytes},
+                                {"l4_disk_bytes",       hst.l4_disk_bytes},
+                                {"dc_box_count",        hst.dc_box_count},
+                                {"dc_boxes_pruned",     hst.dc_boxes_pruned},
+                                {"l4_pread_calls",      hst.l4_pread_calls},
+                            }},
+                            {"lookahead", {
+                                {"loaded",              lst.loaded},
+                                {"n_layers",            lst.n_layers},
+                                {"lead_layers",         lst.lead_layers},
+                                {"predictions",         lst.predictions},
+                                {"prefetches_enqueued", lst.prefetches_enqueued},
+                                {"pages_prefetched",    lst.pages_prefetched},
+                            }},
+                        };
+                    };
+
+                    auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+
+                    if (task.type == SERVER_TASK_TYPE_CLS_EVICT) {
+                        const std::string & cid = task.cls_action.context_id;
+                        bool any_busy = false;
+                        for (auto & s : slots) {
+                            if (s.is_processing() && s.cls_context_id == cid) {
+                                any_busy = true;
+                                break;
+                            }
+                        }
+                        if (any_busy) {
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                        for (auto & s : slots) {
+                            if (!s.is_processing() && s.cls_context_id == cid) {
+                                s.prompt_clear();
+                                llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), s.id);
+                            }
+                        }
+                        std::string err;
+                        if (!mgr.evict_vram(cid, err)) {
+                            send_error(task, err, ERROR_TYPE_NOT_FOUND);
+                            break;
+                        }
+                        llama_cls_context_info info;
+                        mgr.get_context(cid, info);
+                        auto res = std::make_unique<server_task_result_slot_kv_op>();
+                        res->id      = task.id;
+                        res->payload = make_cls_json(info, mgr);
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
+                    server_slot * slot = nullptr;
+                    for (auto & s : slots) {
+                        if (!s.is_processing()) {
+                            slot = &s;
+                            if (task.type == SERVER_TASK_TYPE_CLS_UPDATE_DIFF && s.cls_context_id == task.cls_action.parent_context_id) {
+                                break;
+                            }
+                        }
+                    }
+                    if (slot == nullptr) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    auto decode_tokens_on_slot = [&](server_slot & s, const std::vector<int32_t> & toks, int32_t pos_start, std::string & err) -> bool {
+                        if (toks.empty()) {
+                            return true;
+                        }
+                        if (pos_start + (int32_t) toks.size() >= s.n_ctx) {
+                            err = string_format("CLS context (%d tokens) exceeds slot n_ctx (%d)",
+                                                pos_start + (int32_t) toks.size(), s.n_ctx);
+                            return false;
+                        }
+                        const int32_t chunk_max = std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx_tgt));
+                        llama_batch b = llama_batch_init(chunk_max, 0, 1);
+                        size_t off = 0;
+                        bool ok = true;
+                        while (off < toks.size()) {
+                            const size_t n_cur = std::min<size_t>((size_t) chunk_max, toks.size() - off);
+                            b.n_tokens = 0;
+                            for (size_t i = 0; i < n_cur; ++i) {
+                                const int32_t bi = b.n_tokens++;
+                                b.token[bi]     = toks[off + i];
+                                b.pos[bi]       = pos_start + (llama_pos) (off + i);
+                                b.n_seq_id[bi]  = 1;
+                                b.seq_id[bi][0] = s.id;
+                                b.logits[bi]    = (off + i + 1 == toks.size()) ? 1 : 0;
+                            }
+                            if (llama_decode(ctx_tgt, b) != 0) {
+                                err = "llama_decode failed during CLS-v2 GPU prefill/diff";
+                                ok = false;
+                                break;
+                            }
+                            off += n_cur;
+                        }
+                        llama_batch_free(b);
+                        return ok;
+                    };
+
+                    llama_token pad_tok = llama_vocab_nl(vocab);
+                    {
+                        const auto sp_toks = common_tokenize(vocab, "\n", false, false);
+                        if (!sp_toks.empty()) {
+                            pad_tok = sp_toks[0];
+                        } else {
+                            const auto ws_toks = common_tokenize(vocab, " ", false, false);
+                            if (!ws_toks.empty()) {
+                                pad_tok = ws_toks[0];
+                            }
+                        }
+                    }
+
+                    auto fnv_hex = [](const std::string & s) -> std::string {
+                        uint64_t h = 14695981039346656037ULL;
+                        for (unsigned char c : s) {
+                            h ^= c;
+                            h *= 1099511628211ULL;
+                        }
+                        char buf[17];
+                        std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long) h);
+                        return std::string(buf);
+                    };
+
+                    const uint32_t model_kpool = llama_model_indexer_kpool(model_tgt);
+                    const bool     native_kpool = (model_kpool > 0);
+                    const uint32_t eff_kpool    = native_kpool ? model_kpool : 64u;
+
+                    auto make_aligned_span = [&](const std::string & path,
+                                                 const std::string & formatted_text,
+                                                 const std::string & raw_body,
+                                                 bool add_special,
+                                                 uint32_t & cur_pool,
+                                                 llama_cls_file_span & sp) {
+                        auto toks = common_tokenize(vocab, formatted_text, add_special, false);
+                        if (toks.empty()) {
+                            toks.push_back(pad_tok);
+                        }
+                        const uint32_t orig_n = (uint32_t) toks.size();
+                        const uint32_t n_pools = std::max<uint32_t>(1, (orig_n + eff_kpool - 1u) / eff_kpool);
+                        const uint32_t padded_n = n_pools * eff_kpool;
+                        toks.resize(padded_n, pad_tok);
+
+                        sp.path         = path;
+                        sp.content_hash = fnv_hex(raw_body);
+                        sp.pool_start   = cur_pool;
+                        sp.pool_count   = n_pools;
+                        sp.token_start  = cur_pool * eff_kpool;
+                        sp.token_count  = padded_n;
+                        sp.token_est    = orig_n;
+                        sp.tombstoned   = false;
+                        sp.tokens.assign(toks.begin(), toks.end());
+                        cur_pool += n_pools;
+                    };
+
+                    const int64_t t0_us = ggml_time_us();
+
+                    if (task.type == SERVER_TASK_TYPE_CLS_PREFILL) {
+                        if (task.cls_action.files.empty()) {
+                            send_error(task, "'files' array is required and must be non-empty", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        uint32_t cur_pool = 0;
+                        std::vector<llama_cls_file_span> spans;
+                        std::vector<int32_t> all_tokens;
+
+                        if (task.cls_action.prime_deltanet) {
+                            llama_cls_file_span primer_sp;
+                            const std::string ptxt = llama_deltanet_static_prefix_64();
+                            make_aligned_span("__deltanet_primer_64__", ptxt, ptxt, true, cur_pool, primer_sp);
+                            all_tokens.insert(all_tokens.end(), primer_sp.tokens.begin(), primer_sp.tokens.end());
+                            spans.push_back(std::move(primer_sp));
+                        }
+
+                        for (size_t fi = 0; fi < task.cls_action.files.size(); ++fi) {
+                            const auto & f = task.cls_action.files[fi];
+                            std::string body = f.content;
+                            if (task.cls_action.compact_noise) {
+                                body = llama_ambient_noise_compact(body).compacted;
+                            }
+                            const std::string formatted = "\n--- FILE: " + f.path + " ---\n" + body + "\n--- END FILE: " + f.path + " ---\n";
+                            llama_cls_file_span sp;
+                            const bool add_bos = (!task.cls_action.prime_deltanet && fi == 0);
+                            make_aligned_span(f.path, formatted, body, add_bos, cur_pool, sp);
+                            all_tokens.insert(all_tokens.end(), sp.tokens.begin(), sp.tokens.end());
+                            spans.push_back(std::move(sp));
+                        }
+
+                        slot->prompt_clear();
+                        llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot->id);
+
+                        std::string derr;
+                        if (!decode_tokens_on_slot(*slot, all_tokens, 0, derr)) {
+                            slot->prompt_clear();
+                            send_error(task, derr, ERROR_TYPE_SERVER);
+                            break;
+                        }
+
+                        const size_t st_sz = llama_state_seq_get_size_ext(ctx_tgt, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                        std::vector<uint8_t> gpu_state(st_sz);
+                        const size_t n_got = llama_state_seq_get_data_ext(ctx_tgt, gpu_state.data(), st_sz, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                        if (n_got != st_sz) {
+                            slot->prompt_clear();
+                            send_error(task, "failed to capture GPU sequence state after CLS prefill", ERROR_TYPE_SERVER);
+                            break;
+                        }
+
+                        const double elapsed_ms = (ggml_time_us() - t0_us) / 1000.0;
+                        llama_cls_context_info info;
+                        std::string reg_err;
+                        if (!mgr.register_gpu_context(spans, all_tokens, gpu_state, eff_kpool, native_kpool,
+                                                      task.cls_action.compact_noise, task.cls_action.prime_deltanet,
+                                                      elapsed_ms, info, reg_err)) {
+                            slot->prompt_clear();
+                            send_error(task, reg_err, ERROR_TYPE_SERVER);
+                            break;
+                        }
+
+                        slot->prompt.tokens  = server_tokens(llama_tokens(all_tokens.begin(), all_tokens.end()), false);
+                        slot->cls_context_id = info.context_id;
+                        mgr.trigger_lookahead_prefetch(info.segment_id);
+
+                        SLT_INF(*slot, "CLS-v2 GPU prefill: %s (%s, %u tokens, %u pools, %.1f ms, state=%.2f MiB)\n",
+                                info.context_id.c_str(), info.mode.c_str(), info.total_tokens, info.total_pools,
+                                info.gpu_prefill_ms, (double) info.hot_state_bytes / (1024.0 * 1024.0));
+
+                        auto res = std::make_unique<server_task_result_slot_kv_op>();
+                        res->id      = task.id;
+                        res->payload = make_cls_json(info, mgr);
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
+                    // SERVER_TASK_TYPE_CLS_UPDATE_DIFF
+                    {
+                        const std::string & parent_id = task.cls_action.parent_context_id;
+                        llama_cls_context_info parent_info;
+                        std::vector<int32_t> parent_tokens;
+                        if (!mgr.get_context(parent_id, parent_info) || !mgr.get_context_tokens(parent_id, parent_tokens)) {
+                            send_error(task, "parent context not found: " + parent_id, ERROR_TYPE_NOT_FOUND);
+                            break;
+                        }
+
+                        std::unordered_set<std::string> touched;
+                        for (const auto & d : task.cls_action.deleted_paths) touched.insert(d);
+                        for (const auto & u : task.cls_action.files) touched.insert(u.path);
+
+                        auto restore_parent_into_slot = [&]() -> bool {
+                            if (slot->cls_context_id == parent_id &&
+                                slot->prompt.tokens.size() == parent_tokens.size() &&
+                                slot->prompt.tokens.get_common_prefix(server_tokens(llama_tokens(parent_tokens.begin(), parent_tokens.end()), false)) == parent_tokens.size()) {
+                                return true;
+                            }
+                            llama_hkv_l4_hot_state hs;
+                            std::string lerr;
+                            if (!mgr.load_gpu_hot_state(parent_info.segment_id, hs, lerr) || hs.deltanet_ssm.empty()) {
+                                send_error(task, "failed to load parent L4 hot_state.bin: " + lerr, ERROR_TYPE_SERVER);
+                                return false;
+                            }
+                            slot->prompt_clear();
+                            const size_t n_set = llama_state_seq_set_data_ext(ctx_tgt, hs.deltanet_ssm.data(), hs.deltanet_ssm.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                            if (n_set != hs.deltanet_ssm.size()) {
+                                slot->prompt_clear();
+                                send_error(task, "failed to restore parent GPU state into slot", ERROR_TYPE_SERVER);
+                                return false;
+                            }
+                            slot->prompt.tokens  = server_tokens(llama_tokens(parent_tokens.begin(), parent_tokens.end()), false);
+                            slot->cls_context_id = parent_id;
+                            return true;
+                        };
+
+                        if (native_kpool) {
+                            if (!restore_parent_into_slot()) {
+                                break;
+                            }
+                            std::vector<llama_cls_file_span> child_spans = parent_info.files;
+                            std::unordered_set<uint32_t> tomb_set(parent_info.tombstone_list.begin(), parent_info.tombstone_list.end());
+                            for (auto & sp : child_spans) {
+                                if (!sp.tombstoned && touched.count(sp.path) > 0) {
+                                    sp.tombstoned = true;
+                                    for (uint32_t i = 0; i < sp.pool_count; ++i) {
+                                        tomb_set.insert(sp.pool_start + i);
+                                    }
+                                }
+                            }
+                            std::vector<uint32_t> tombs(tomb_set.begin(), tomb_set.end());
+                            std::sort(tombs.begin(), tombs.end());
+
+                            llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot->id);
+                            if (!tombs.empty()) {
+                                llama_memory_tombstone_pools(llama_get_memory(ctx_tgt), slot->id, tombs.data(), tombs.size());
+                            }
+
+                            uint32_t cur_pool = parent_info.total_pools;
+                            std::vector<int32_t> delta_tokens;
+                            for (const auto & f : task.cls_action.files) {
+                                std::string body = f.content;
+                                if (task.cls_action.compact_noise) {
+                                    body = llama_ambient_noise_compact(body).compacted;
+                                }
+                                const std::string formatted = "\n--- FILE: " + f.path + " (UPDATED) ---\n" + body + "\n--- END FILE: " + f.path + " ---\n";
+                                llama_cls_file_span sp;
+                                make_aligned_span(f.path, formatted, body, false, cur_pool, sp);
+                                delta_tokens.insert(delta_tokens.end(), sp.tokens.begin(), sp.tokens.end());
+                                child_spans.push_back(std::move(sp));
+                            }
+
+                            std::string derr;
+                            if (!decode_tokens_on_slot(*slot, delta_tokens, (int32_t) parent_tokens.size(), derr)) {
+                                slot->prompt_clear();
+                                send_error(task, derr, ERROR_TYPE_SERVER);
+                                break;
+                            }
+
+                            std::vector<int32_t> child_tokens = parent_tokens;
+                            child_tokens.insert(child_tokens.end(), delta_tokens.begin(), delta_tokens.end());
+
+                            const size_t st_sz = llama_state_seq_get_size_ext(ctx_tgt, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                            std::vector<uint8_t> gpu_state(st_sz);
+                            const size_t n_got = llama_state_seq_get_data_ext(ctx_tgt, gpu_state.data(), st_sz, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                            if (n_got != st_sz) {
+                                slot->prompt_clear();
+                                send_error(task, "failed to capture child GPU state after CLS diff", ERROR_TYPE_SERVER);
+                                break;
+                            }
+
+                            const double elapsed_ms = (ggml_time_us() - t0_us) / 1000.0;
+                            llama_cls_context_info child_info;
+                            std::string reg_err;
+                            if (!mgr.register_gpu_diff(parent_id, child_spans, tombs, child_tokens, gpu_state,
+                                                       eff_kpool, true, task.cls_action.compact_noise,
+                                                       elapsed_ms, child_info, reg_err)) {
+                                slot->prompt_clear();
+                                send_error(task, reg_err, ERROR_TYPE_SERVER);
+                                break;
+                            }
+
+                            slot->prompt.tokens  = server_tokens(llama_tokens(child_tokens.begin(), child_tokens.end()), false);
+                            slot->cls_context_id = child_info.context_id;
+                            mgr.trigger_lookahead_prefetch(child_info.segment_id);
+
+                            SLT_INF(*slot, "CLS-v2 native QSA diff: %s -> %s (delta=%zu tok, tombstones=%zu pools, %.1f ms)\n",
+                                    parent_id.c_str(), child_info.context_id.c_str(), delta_tokens.size(), tombs.size(), elapsed_ms);
+
+                            auto res = std::make_unique<server_task_result_slot_kv_op>();
+                            res->id      = task.id;
+                            res->payload = make_cls_json(child_info, mgr);
+                            queue_results.send(std::move(res));
+                        } else {
+                            size_t first_dirty_idx = parent_info.files.size();
+                            for (size_t i = 0; i < parent_info.files.size(); ++i) {
+                                const auto & sp = parent_info.files[i];
+                                if (!sp.tombstoned && touched.count(sp.path) > 0) {
+                                    first_dirty_idx = i;
+                                    break;
+                                }
+                            }
+
+                            std::vector<llama_cls_file_span> child_spans;
+                            std::vector<int32_t> child_tokens;
+                            uint32_t cur_pool = 0;
+                            for (size_t i = 0; i < first_dirty_idx; ++i) {
+                                child_spans.push_back(parent_info.files[i]);
+                                child_tokens.insert(child_tokens.end(), parent_info.files[i].tokens.begin(), parent_info.files[i].tokens.end());
+                                cur_pool += parent_info.files[i].pool_count;
+                            }
+                            const size_t prefix_token_count = child_tokens.size();
+
+                            std::vector<int32_t> suffix_tokens;
+                            for (size_t i = first_dirty_idx; i < parent_info.files.size(); ++i) {
+                                const auto & old_sp = parent_info.files[i];
+                                if (old_sp.tombstoned || touched.count(old_sp.path) > 0) {
+                                    continue;
+                                }
+                                llama_cls_file_span kept = old_sp;
+                                kept.pool_start  = cur_pool;
+                                kept.token_start = cur_pool * eff_kpool;
+                                cur_pool += kept.pool_count;
+                                suffix_tokens.insert(suffix_tokens.end(), kept.tokens.begin(), kept.tokens.end());
+                                child_tokens.insert(child_tokens.end(), kept.tokens.begin(), kept.tokens.end());
+                                child_spans.push_back(std::move(kept));
+                            }
+                            for (const auto & f : task.cls_action.files) {
+                                std::string body = f.content;
+                                if (task.cls_action.compact_noise) {
+                                    body = llama_ambient_noise_compact(body).compacted;
+                                }
+                                const std::string formatted = "\n--- FILE: " + f.path + " (UPDATED) ---\n" + body + "\n--- END FILE: " + f.path + " ---\n";
+                                llama_cls_file_span sp;
+                                make_aligned_span(f.path, formatted, body, child_tokens.empty(), cur_pool, sp);
+                                suffix_tokens.insert(suffix_tokens.end(), sp.tokens.begin(), sp.tokens.end());
+                                child_tokens.insert(child_tokens.end(), sp.tokens.begin(), sp.tokens.end());
+                                child_spans.push_back(std::move(sp));
+                            }
+
+                            bool used_prefix_rollback = false;
+                            if (prefix_token_count > 0 && restore_parent_into_slot()) {
+                                if (llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot->id, (llama_pos) prefix_token_count, -1)) {
+                                    used_prefix_rollback = true;
+                                }
+                            }
+
+                            std::string derr;
+                            bool dec_ok = false;
+                            if (used_prefix_rollback) {
+                                dec_ok = decode_tokens_on_slot(*slot, suffix_tokens, (int32_t) prefix_token_count, derr);
+                            } else {
+                                slot->prompt_clear();
+                                dec_ok = decode_tokens_on_slot(*slot, child_tokens, 0, derr);
+                            }
+                            if (!dec_ok) {
+                                slot->prompt_clear();
+                                send_error(task, derr, ERROR_TYPE_SERVER);
+                                break;
+                            }
+
+                            const size_t st_sz = llama_state_seq_get_size_ext(ctx_tgt, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                            std::vector<uint8_t> gpu_state(st_sz);
+                            const size_t n_got = llama_state_seq_get_data_ext(ctx_tgt, gpu_state.data(), st_sz, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                            if (n_got != st_sz) {
+                                slot->prompt_clear();
+                                send_error(task, "failed to capture universal child GPU state after CLS diff", ERROR_TYPE_SERVER);
+                                break;
+                            }
+
+                            const double elapsed_ms = (ggml_time_us() - t0_us) / 1000.0;
+                            llama_cls_context_info child_info;
+                            std::string reg_err;
+                            if (!mgr.register_gpu_diff(parent_id, child_spans, {}, child_tokens, gpu_state,
+                                                       eff_kpool, false, task.cls_action.compact_noise,
+                                                       elapsed_ms, child_info, reg_err)) {
+                                slot->prompt_clear();
+                                send_error(task, reg_err, ERROR_TYPE_SERVER);
+                                break;
+                            }
+
+                            slot->prompt.tokens  = server_tokens(llama_tokens(child_tokens.begin(), child_tokens.end()), false);
+                            slot->cls_context_id = child_info.context_id;
+                            mgr.trigger_lookahead_prefetch(child_info.segment_id);
+
+                            SLT_INF(*slot, "CLS-v2 universal fallback diff: %s -> %s (rollback=%s, prefix=%zu, suffix=%zu, %.1f ms)\n",
+                                    parent_id.c_str(), child_info.context_id.c_str(),
+                                    used_prefix_rollback ? "yes" : "full", prefix_token_count, suffix_tokens.size(), elapsed_ms);
+
+                            auto res = std::make_unique<server_task_result_slot_kv_op>();
+                            res->id      = task.id;
+                            res->payload = make_cls_json(child_info, mgr);
+                            queue_results.send(std::move(res));
+                        }
+                    }
                 } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
@@ -6004,6 +6529,50 @@ private:
                             }
 
                             // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
+                            if (!slot.task->params.cls_context_id.empty()) {
+                                auto & cls_mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+                                const auto & want_cid    = slot.task->params.cls_context_id;
+                                const auto & want_prefix = slot.task->params.cls_prefix_tokens;
+                                const server_tokens want_prefix_st(llama_tokens(want_prefix.begin(), want_prefix.end()), false);
+
+                                const bool warm_hit = (slot.cls_context_id == want_cid) &&
+                                                      (slot.prompt.tokens.size() >= want_prefix.size()) &&
+                                                      (slot.prompt.tokens.get_common_prefix(want_prefix_st) == want_prefix.size());
+                                if (!warm_hit && slot.task->params.cls_segment_id != 0) {
+                                    llama_hkv_l4_hot_state hs;
+                                    std::string lerr;
+                                    const int64_t t_res_us = ggml_time_us();
+                                    if (cls_mgr.load_gpu_hot_state(slot.task->params.cls_segment_id, hs, lerr) && !hs.deltanet_ssm.empty()) {
+                                        slot.prompt_clear();
+                                        const size_t n_set = llama_state_seq_set_data_ext(
+                                                ctx_tgt, hs.deltanet_ssm.data(), hs.deltanet_ssm.size(),
+                                                slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                        if (n_set == hs.deltanet_ssm.size()) {
+                                            slot.prompt.tokens  = server_tokens(llama_tokens(want_prefix.begin(), want_prefix.end()), false);
+                                            slot.cls_context_id = want_cid;
+                                            cls_mgr.mark_vram_resident(want_cid, hs.deltanet_ssm.size());
+                                            SLT_INF(slot, "CLS-v2 L4 restore: %s (%zu tokens, %.2f MiB in %.2f ms)\n",
+                                                    want_cid.c_str(), want_prefix.size(),
+                                                    (double) hs.deltanet_ssm.size() / (1024.0 * 1024.0),
+                                                    (ggml_time_us() - t_res_us) / 1000.0);
+                                        } else {
+                                            slot.prompt_clear();
+                                            SLT_WRN(slot, "CLS-v2 L4 restore failed for %s; falling back to re-prefill\n", want_cid.c_str());
+                                        }
+                                    }
+                                }
+                                llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot.id);
+                                if (!slot.task->params.cls_tombstoned_pools.empty()) {
+                                    llama_memory_tombstone_pools(llama_get_memory(ctx_tgt), slot.id,
+                                                                 slot.task->params.cls_tombstoned_pools.data(),
+                                                                 slot.task->params.cls_tombstoned_pools.size());
+                                }
+                                cls_mgr.trigger_lookahead_prefetch(slot.task->params.cls_segment_id);
+                            } else if (!slot.cls_context_id.empty()) {
+                                llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot.id);
+                                slot.cls_context_id.clear();
+                            }
+
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
@@ -8092,6 +8661,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
+        // Resolve optional Hybrid-CLS-v2 context_id before creating tasks
+        const std::string cls_ctx_id = json_value(data, "context_id", std::string());
+        llama_cls_context_info cls_info;
+        std::vector<int32_t> cls_tokens;
+        if (!cls_ctx_id.empty()) {
+            auto & cls_mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+            if (!cls_mgr.get_context(cls_ctx_id, cls_info) || !cls_mgr.get_context_tokens(cls_ctx_id, cls_tokens)) {
+                res->error(format_error_response("CLS context_id not found: " + cls_ctx_id, ERROR_TYPE_NOT_FOUND));
+                return res;
+            }
+        }
+
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
@@ -8105,12 +8686,36 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.id = rd.get_new_id();
 
-            task.tokens = std::move(inputs[i]);
+            if (!cls_ctx_id.empty() && !cls_tokens.empty()) {
+                server_tokens merged(llama_tokens(cls_tokens.begin(), cls_tokens.end()), false);
+                const llama_token bos_tok = llama_vocab_bos(ctx_server.vocab);
+                const bool skip_dup_bos = (!inputs[i].has_mtmd && inputs[i].size() > 0 &&
+                                           bos_tok != LLAMA_TOKEN_NULL &&
+                                           cls_tokens[0] == bos_tok && inputs[i][0] == bos_tok);
+                if (!inputs[i].has_mtmd) {
+                    for (size_t k = skip_dup_bos ? 1 : 0; k < inputs[i].size(); ++k) {
+                        merged.push_back(inputs[i][k]);
+                    }
+                } else {
+                    merged.push_back(inputs[i]);
+                }
+                task.tokens = std::move(merged);
+            } else {
+                task.tokens = std::move(inputs[i]);
+            }
             task.params = server_schema::eval_llama_cmpl_schema(
                     ctx_server.vocab,
                     params,
                     meta->logit_bias_eog,
                     data);
+
+            if (!cls_ctx_id.empty()) {
+                task.params.cls_context_id       = cls_ctx_id;
+                task.params.cls_segment_id       = cls_info.segment_id;
+                task.params.cls_tombstoned_pools = cls_info.tombstone_list;
+                task.params.cls_prefix_tokens    = cls_tokens;
+                task.params.cache_prompt         = true;
+            }
 
             task.apply_chat_session(chat_session);
 
@@ -8877,6 +9482,26 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        const bool compact_tools = body.value("compact_tool_noise", params.cls.compact_tool_noise);
+        if (compact_tools && body.contains("messages") && body.at("messages").is_array()) {
+            size_t total_in = 0, total_out = 0;
+            for (auto & msg : body["messages"]) {
+                if (msg.is_object() && msg.value("role", std::string()) == "tool" &&
+                    msg.contains("content") && msg.at("content").is_string()) {
+                    const std::string raw = msg.at("content").get<std::string>();
+                    if (raw.size() >= 128) {
+                        auto comp = llama_ambient_noise_compact(raw);
+                        total_in  += comp.bytes_in;
+                        total_out += comp.bytes_out;
+                        msg["content"] = std::move(comp.compacted);
+                    }
+                }
+            }
+            if (total_in > total_out) {
+                SRV_INF("CLS-v2 tool-noise compaction: %zu -> %zu bytes (%.2fx)\n",
+                        total_in, total_out, total_out > 0 ? (double) total_in / (double) total_out : 1.0);
+            }
+        }
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -8884,6 +9509,9 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        if (body.contains("context_id") && body.at("context_id").is_string()) {
+            body_parsed["context_id"] = body.at("context_id");
+        }
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -8994,7 +9622,23 @@ void server_routes::init_routes() {
     this->post_responses_oai = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+        json raw_req = json::parse(req.body);
+        json body = server_chat_convert_responses_to_chatcmpl(raw_req);
+        if (raw_req.contains("context_id") && raw_req.at("context_id").is_string()) {
+            body["context_id"] = raw_req.at("context_id");
+        }
+        const bool compact_tools = raw_req.value("compact_tool_noise", params.cls.compact_tool_noise);
+        if (compact_tools && body.contains("messages") && body.at("messages").is_array()) {
+            for (auto & msg : body["messages"]) {
+                if (msg.is_object() && msg.value("role", std::string()) == "tool" &&
+                    msg.contains("content") && msg.at("content").is_string()) {
+                    const std::string raw = msg.at("content").get<std::string>();
+                    if (raw.size() >= 128) {
+                        msg["content"] = llama_ambient_noise_compact(raw).compacted;
+                    }
+                }
+            }
+        }
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
@@ -9005,6 +9649,9 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        if (body.contains("context_id") && body.at("context_id").is_string()) {
+            body_parsed["context_id"] = body.at("context_id");
+        }
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -9665,6 +10312,216 @@ void server_routes::init_routes() {
         }
 
         res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_cls_prefill_files = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception & e) {
+            res->error(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object() || !body.contains("files") || !body.at("files").is_array()) {
+            res->error(format_error_response("'files' array is required", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_CLS_PREFILL);
+            task.id = rd.get_new_id();
+            task.cls_action.compact_noise  = body.value("compact_noise", false);
+            task.cls_action.prime_deltanet = body.value("prime_deltanet", true);
+            for (const auto & item : body.at("files")) {
+                if (!item.is_object()) continue;
+                task.cls_action.files.push_back({ item.value("path", std::string()), item.value("content", std::string()) });
+            }
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_cls_update_diff = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception & e) {
+            res->error(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string parent_id = body.value("parent_context_id", body.value("context_id", std::string()));
+        if (parent_id.empty()) {
+            res->error(format_error_response("'parent_context_id' is required", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_CLS_UPDATE_DIFF);
+            task.id = rd.get_new_id();
+            task.cls_action.parent_context_id = parent_id;
+            task.cls_action.compact_noise     = body.value("compact_noise", false);
+            if (body.contains("files") && body.at("files").is_array()) {
+                for (const auto & item : body.at("files")) {
+                    if (!item.is_object()) continue;
+                    task.cls_action.files.push_back({ item.value("path", std::string()), item.value("content", std::string()) });
+                }
+            }
+            if (body.contains("deleted_paths") && body.at("deleted_paths").is_array()) {
+                for (const auto & p : body.at("deleted_paths")) {
+                    if (p.is_string()) task.cls_action.deleted_paths.push_back(p.get<std::string>());
+                }
+            }
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_cls_evict = [this](const server_http_req & req) {
+        auto res = create_response();
+        const std::string id = req.get_param("id");
+        if (id.empty()) {
+            res->error(format_error_response("context id is required", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_CLS_EVICT);
+            task.id = rd.get_new_id();
+            task.cls_action.context_id = id;
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_cls_context = [this](const server_http_req & req) {
+        auto res = create_response();
+        const std::string id = req.get_param("id");
+        auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+        llama_cls_context_info info;
+        if (!mgr.get_context(id, info)) {
+            res->error(format_error_response("context not found: " + id, ERROR_TYPE_NOT_FOUND));
+            return res;
+        }
+        json files = json::array();
+        for (const auto & f : info.files) {
+            files.push_back(json {
+                {"path",         f.path},
+                {"content_hash", f.content_hash},
+                {"pool_start",   f.pool_start},
+                {"pool_count",   f.pool_count},
+                {"token_start",  f.token_start},
+                {"token_count",  f.token_count},
+                {"token_est",    f.token_est},
+                {"tombstoned",   f.tombstoned},
+            });
+        }
+        const auto hst = mgr.store_stats();
+        const auto lst = mgr.lookahead_stats();
+        res->ok(json {
+            {"object",            "cls_context"},
+            {"context_id",        info.context_id},
+            {"parent_context_id", info.parent_context_id.empty() ? json(nullptr) : json(info.parent_context_id)},
+            {"segment_id",        info.segment_id},
+            {"parent_segment_id", info.parent_segment_id},
+            {"mode",              info.mode},
+            {"kpool_size",        info.kpool_size},
+            {"native_kpool",      info.native_kpool},
+            {"prefilled_on_gpu",  info.prefilled_on_gpu},
+            {"total_pools",       info.total_pools},
+            {"live_pools",        info.live_pools},
+            {"tombstoned_pools",  info.tombstoned_pools},
+            {"total_tokens",      info.total_tokens},
+            {"total_tokens_est",  info.total_tokens_est},
+            {"compacted_noise",   info.compacted_noise},
+            {"deltanet_primed",   info.deltanet_primed},
+            {"active_vram_bytes", info.active_vram_bytes},
+            {"hot_state_bytes",   info.hot_state_bytes},
+            {"gpu_prefill_ms",    info.gpu_prefill_ms},
+            {"tombstone_list",    info.tombstone_list},
+            {"files",             files},
+            {"hkv_l4", {
+                {"l4_online",            hst.l4_online},
+                {"o_direct_active",      hst.o_direct_active},
+                {"l2_active_vram_bytes", hst.l2_active_vram_bytes},
+                {"l4_disk_bytes",        hst.l4_disk_bytes},
+                {"dc_box_count",         hst.dc_box_count},
+                {"dc_boxes_pruned",      hst.dc_boxes_pruned},
+                {"l4_pread_calls",       hst.l4_pread_calls},
+            }},
+            {"lookahead", {
+                {"loaded",              lst.loaded},
+                {"n_layers",            lst.n_layers},
+                {"lead_layers",         lst.lead_layers},
+                {"predictions",         lst.predictions},
+                {"prefetches_enqueued", lst.prefetches_enqueued},
+                {"pages_prefetched",    lst.pages_prefetched},
+            }},
+        });
+        return res;
+    };
+
+    this->get_cls_stats = [this](const server_http_req &) {
+        auto res = create_response();
+        auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+        const auto hst = mgr.store_stats();
+        const auto lst = mgr.lookahead_stats();
+        res->ok(json {
+            {"object",       "cls_stats"},
+            {"contexts",     mgr.list_context_ids()},
+            {"compact_tool_noise_default", params.cls.compact_tool_noise},
+            {"hkv_l4", {
+                {"l4_online",            hst.l4_online},
+                {"o_direct_active",      hst.o_direct_active},
+                {"l2_active_vram_bytes", hst.l2_active_vram_bytes},
+                {"l3_resident_bytes",    hst.l3_resident_bytes},
+                {"l4_disk_bytes",        hst.l4_disk_bytes},
+                {"dc_box_count",         hst.dc_box_count},
+                {"dc_boxes_pruned",      hst.dc_boxes_pruned},
+                {"l4_pread_calls",       hst.l4_pread_calls},
+                {"l4_pages_coalesced",   hst.l4_pages_coalesced},
+            }},
+            {"lookahead", {
+                {"loaded",              lst.loaded},
+                {"n_layers",            lst.n_layers},
+                {"lead_layers",         lst.lead_layers},
+                {"predictions",         lst.predictions},
+                {"prefetches_enqueued", lst.prefetches_enqueued},
+                {"pages_prefetched",    lst.pages_prefetched},
+            }},
+        });
         return res;
     };
 }

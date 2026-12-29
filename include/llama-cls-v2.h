@@ -115,6 +115,13 @@ public:
 
     void flush();
     llama_lookahead_stats get_stats() const;
+    struct layer_spec {
+        uint32_t src_layer = 0;
+        uint32_t dst_layer = 0;
+        uint32_t d_in      = 0;
+        uint32_t d_q       = 0;
+    };
+    std::vector<layer_spec> get_layer_specs() const;
 
 private:
     struct prefetch_job {
@@ -151,12 +158,15 @@ struct llama_cls_file_input {
 };
 
 struct llama_cls_file_span {
-    std::string path;
-    std::string content_hash;
-    uint32_t    pool_start   = 0;
-    uint32_t    pool_count   = 0;
-    uint32_t    token_est    = 0;
-    bool        tombstoned   = false;
+    std::string          path;
+    std::string          content_hash;
+    uint32_t             pool_start   = 0;
+    uint32_t             pool_count   = 0;
+    uint32_t             token_est    = 0;
+    uint32_t             token_start  = 0;
+    uint32_t             token_count  = 0;
+    bool                 tombstoned   = false;
+    std::vector<int32_t> tokens; // exact kpool-aligned tokens when GPU-prefilled
 };
 
 struct llama_cls_context_info {
@@ -168,9 +178,16 @@ struct llama_cls_context_info {
     uint32_t                             live_pools         = 0;
     uint32_t                             tombstoned_pools   = 0;
     uint32_t                             total_tokens_est   = 0;
+    uint32_t                             total_tokens       = 0;
+    uint32_t                             kpool_size         = 64;
+    bool                                 native_kpool       = false;
+    bool                                 prefilled_on_gpu   = false;
     bool                                 compacted_noise    = false;
     bool                                 deltanet_primed    = true;
     size_t                               active_vram_bytes  = 0;
+    size_t                               hot_state_bytes    = 0;
+    double                               gpu_prefill_ms     = 0.0;
+    std::string                          mode               = "metadata_only";
     std::vector<llama_cls_file_span> files;
     std::vector<uint32_t>                tombstone_list;
 };
@@ -201,8 +218,45 @@ public:
             llama_cls_context_info &                  out_info,
             std::string &                                  err);
 
+    // Register a real GPU-prefilled context with exact kpool-aligned tokens and persisted hot_state.bin.
+    bool register_gpu_context(
+            const std::vector<llama_cls_file_span> & spans,
+            const std::vector<int32_t> &                  all_tokens,
+            const std::vector<uint8_t> &                  gpu_state_bytes,
+            uint32_t                                      kpool_size,
+            bool                                          native_kpool,
+            bool                                          compact_noise,
+            bool                                          prime_deltanet,
+            double                                        gpu_prefill_ms,
+            llama_cls_context_info &                 out_info,
+            std::string &                                 err);
+
+    // Register an immutable GPU-prefilled child context after update_diff (native QSA tombstone or universal fallback).
+    bool register_gpu_diff(
+            const std::string &                           parent_context_id,
+            const std::vector<llama_cls_file_span> & child_spans,
+            const std::vector<uint32_t> &                 tombstones,
+            const std::vector<int32_t> &                  child_tokens,
+            const std::vector<uint8_t> &                  gpu_state_bytes,
+            uint32_t                                      kpool_size,
+            bool                                          native_kpool,
+            bool                                          compact_noise,
+            double                                        gpu_diff_ms,
+            llama_cls_context_info &                 out_info,
+            std::string &                                 err);
+
     bool get_context(const std::string & context_id, llama_cls_context_info & out_info) const;
+    bool get_context_tokens(const std::string & context_id, std::vector<int32_t> & out_tokens) const;
+    bool load_gpu_hot_state(uint64_t segment_id, llama_hkv_l4_hot_state & out_state, std::string & err) const;
     bool evict_vram(const std::string & context_id, std::string & err);
+    void mark_vram_resident(const std::string & context_id, size_t vram_bytes);
+    std::vector<std::string> list_context_ids() const;
+
+    // 3-layer-ahead SLKP lookahead prefetcher integration
+    bool load_lookahead_sidecar(const std::string & path, std::string & err);
+    void trigger_lookahead_prefetch(uint64_t segment_id, uint32_t top_k_pools = 64);
+    llama_lookahead_stats lookahead_stats() const;
+
     llama_hkv_l4_stats store_stats() const;
     llama_hkv_l4_store * store() { return store_.get(); }
 
@@ -210,10 +264,12 @@ private:
     struct ctx_record {
         llama_cls_context_info info;
         uint32_t                    next_pool = 0;
+        std::vector<int32_t>        tokens; // exact full prompt token prefix matching GPU state
     };
 
     mutable std::mutex mtx_;
     std::unique_ptr<llama_hkv_l4_store> store_;
+    llama_lookahead_prefetcher          lookahead_;
     uint64_t next_ctx_num_ = 1;
     std::unordered_map<std::string, ctx_record> contexts_;
 

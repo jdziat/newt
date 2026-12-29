@@ -441,6 +441,11 @@ struct server_newt_extensions {
         routes.get_slots                   = models_routes->proxy_get;
         routes.post_slots                  = models_routes->proxy_post;
         routes.post_spec_verify_tree       = models_routes->proxy_post;
+        routes.post_cls_prefill_files      = models_routes->proxy_post;
+        routes.post_cls_update_diff        = models_routes->proxy_post;
+        routes.post_cls_evict              = models_routes->proxy_post;
+        routes.get_cls_context             = models_routes->proxy_get;
+        routes.get_cls_stats               = models_routes->proxy_get;
 
         // NOTE: Diffusion and video generation handlers are NOT proxied to child instances.
         // These models are loaded directly in the main process via the webui or CLI flags.
@@ -1057,150 +1062,8 @@ struct server_newt_extensions {
         }
     ));
 
-    // CLS-v2 Context endpoints (/v1/contexts/{prefill_files,update_diff,compact,:id,:id/evict})
-    auto cls_ctx_to_json = [](const llama_cls_context_info & info) -> json {
-        json files = json::array();
-        for (const auto & f : info.files) {
-            files.push_back(json {
-                {"path",         f.path},
-                {"content_hash", f.content_hash},
-                {"pool_start",   f.pool_start},
-                {"pool_count",   f.pool_count},
-                {"token_est",    f.token_est},
-                {"tombstoned",   f.tombstoned},
-            });
-        }
-        return json {
-            {"object",            "cls_context"},
-            {"context_id",        info.context_id},
-            {"parent_context_id", info.parent_context_id.empty() ? json(nullptr) : json(info.parent_context_id)},
-            {"segment_id",        info.segment_id},
-            {"parent_segment_id", info.parent_segment_id},
-            {"total_pools",       info.total_pools},
-            {"live_pools",        info.live_pools},
-            {"tombstoned_pools",  info.tombstoned_pools},
-            {"total_tokens_est",  info.total_tokens_est},
-            {"compacted_noise",   info.compacted_noise},
-            {"deltanet_primed",   info.deltanet_primed},
-            {"active_vram_bytes", info.active_vram_bytes},
-            {"tombstone_list",    info.tombstone_list},
-            {"files",             files},
-        };
-    };
-
-    auto get_cls_mgr = []() -> llama_cls_context_manager & {
-        return llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
-    };
-
-    ctx_http.post("/v1/contexts/prefill_files", ex_wrapper(
-        [cls_ctx_to_json, get_cls_mgr](const server_http_req & req) -> server_http_res_ptr {
-            auto res = std::make_unique<server_http_res>();
-            json body;
-            try {
-                body = json::parse(req.body);
-            } catch (const std::exception & e) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            if (!body.is_object() || !body.contains("files") || !body.at("files").is_array()) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response("'files' array is required", ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            if (body.contains("compact_noise") && !body.at("compact_noise").is_boolean()) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response("'compact_noise' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            if (body.contains("prime_deltanet") && !body.at("prime_deltanet").is_boolean()) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response("'prime_deltanet' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            std::vector<llama_cls_file_input> files;
-            for (const auto & item : body.at("files")) {
-                if (!item.is_object()) continue;
-                const std::string path    = (item.contains("path") && item.at("path").is_string()) ? item.at("path").get<std::string>() : std::string();
-                const std::string content = (item.contains("content") && item.at("content").is_string()) ? item.at("content").get<std::string>() : std::string();
-                files.push_back({ path, content });
-            }
-            const bool compact_noise  = body.value("compact_noise", false);
-            const bool prime_deltanet = body.value("prime_deltanet", true);
-            llama_cls_context_info info;
-            std::string err;
-            if (!get_cls_mgr().prefill_files(files, compact_noise, prime_deltanet, info, err)) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            res->status = 200;
-            res->data = safe_json_to_str(cls_ctx_to_json(info));
-            return res;
-        }
-    ));
-
-    ctx_http.post("/v1/contexts/update_diff", ex_wrapper(
-        [cls_ctx_to_json, get_cls_mgr](const server_http_req & req) -> server_http_res_ptr {
-            auto res = std::make_unique<server_http_res>();
-            json body;
-            try {
-                body = json::parse(req.body);
-            } catch (const std::exception & e) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response(std::string("Invalid JSON: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            if (!body.is_object()) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response("request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            std::string parent_id;
-            if (body.contains("parent_context_id") && body.at("parent_context_id").is_string()) {
-                parent_id = body.at("parent_context_id").get<std::string>();
-            } else if (body.contains("context_id") && body.at("context_id").is_string()) {
-                parent_id = body.at("context_id").get<std::string>();
-            }
-            if (parent_id.empty()) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response("'parent_context_id' is required", ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            if (body.contains("compact_noise") && !body.at("compact_noise").is_boolean()) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response("'compact_noise' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            std::vector<llama_cls_file_input> updated;
-            if (body.contains("files") && body.at("files").is_array()) {
-                for (const auto & item : body.at("files")) {
-                    if (!item.is_object()) continue;
-                    const std::string path    = (item.contains("path") && item.at("path").is_string()) ? item.at("path").get<std::string>() : std::string();
-                    const std::string content = (item.contains("content") && item.at("content").is_string()) ? item.at("content").get<std::string>() : std::string();
-                    updated.push_back({ path, content });
-                }
-            }
-            std::vector<std::string> deleted;
-            if (body.contains("deleted_paths") && body.at("deleted_paths").is_array()) {
-                for (const auto & p : body.at("deleted_paths")) {
-                    if (p.is_string()) deleted.push_back(p.get<std::string>());
-                }
-            }
-            const bool compact_noise = body.value("compact_noise", false);
-            llama_cls_context_info info;
-            std::string err;
-            if (!get_cls_mgr().update_diff(parent_id, updated, deleted, compact_noise, info, err)) {
-                res->status = 404;
-                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_NOT_FOUND));
-                return res;
-            }
-            res->status = 200;
-            res->data = safe_json_to_str(cls_ctx_to_json(info));
-            return res;
-        }
-    ));
-
+    // CLS-v2 stateless text compaction endpoint (/v1/contexts/compact)
+    // Stateful GPU-backed /v1/contexts/{prefill_files,update_diff,stats,:id,:id/evict} are registered via server_routes.
     ctx_http.post("/v1/contexts/compact", ex_wrapper(
         [](const server_http_req & req) -> server_http_res_ptr {
             auto res = std::make_unique<server_http_res>();
@@ -1251,40 +1114,6 @@ struct server_newt_extensions {
                 {"compression_ratio", comp.compression_ratio},
                 {"deltanet_primed",   prime},
             });
-            return res;
-        }
-    ));
-
-    ctx_http.get("/v1/contexts/:id", ex_wrapper(
-        [cls_ctx_to_json, get_cls_mgr](const server_http_req & req) -> server_http_res_ptr {
-            auto res = std::make_unique<server_http_res>();
-            const std::string id = req.get_param("id");
-            llama_cls_context_info info;
-            if (!get_cls_mgr().get_context(id, info)) {
-                res->status = 404;
-                res->data = safe_json_to_str(format_error_response("context not found: " + id, ERROR_TYPE_NOT_FOUND));
-                return res;
-            }
-            res->status = 200;
-            res->data = safe_json_to_str(cls_ctx_to_json(info));
-            return res;
-        }
-    ));
-
-    ctx_http.post("/v1/contexts/:id/evict", ex_wrapper(
-        [cls_ctx_to_json, get_cls_mgr](const server_http_req & req) -> server_http_res_ptr {
-            auto res = std::make_unique<server_http_res>();
-            const std::string id = req.get_param("id");
-            std::string err;
-            if (!get_cls_mgr().evict_vram(id, err)) {
-                res->status = 404;
-                res->data = safe_json_to_str(format_error_response(err, ERROR_TYPE_NOT_FOUND));
-                return res;
-            }
-            llama_cls_context_info info;
-            get_cls_mgr().get_context(id, info);
-            res->status = 200;
-            res->data = safe_json_to_str(cls_ctx_to_json(info));
             return res;
         }
     ));
@@ -1750,6 +1579,11 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/api/chat",                 ex_wrapper(routes.post_chat_completions));
     ctx_http.post("/v1/ocr",                   ex_wrapper(routes.post_ocr));
     ctx_http.post("/v1/spec/verify-tree",      ex_wrapper(routes.post_spec_verify_tree));
+    ctx_http.post("/v1/contexts/prefill_files", ex_wrapper(routes.post_cls_prefill_files));
+    ctx_http.post("/v1/contexts/update_diff",   ex_wrapper(routes.post_cls_update_diff));
+    ctx_http.get ("/v1/contexts/stats",         ex_wrapper(routes.get_cls_stats));
+    ctx_http.get ("/v1/contexts/:id",           ex_wrapper(routes.get_cls_context));
+    ctx_http.post("/v1/contexts/:id/evict",     ex_wrapper(routes.post_cls_evict));
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();
