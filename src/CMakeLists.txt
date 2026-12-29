@@ -97,6 +97,7 @@ set(LLAMA_CORE_SOURCES
     llama-tp-ops.cpp
     llama-tp-train.cpp
     llama-tp-cmd.cpp
+    llama-npu-coop.cpp
 )
 
 add_library(llama
@@ -158,6 +159,29 @@ if (LLAMA_NCCL)
     target_link_libraries(llama PRIVATE ${LLAMA_NCCL_LIBS})
     target_include_directories(llama PRIVATE ${LLAMA_NCCL_INCLUDES})
     target_compile_definitions(llama PRIVATE ${LLAMA_NCCL_DEFS})
+endif()
+
+# Bare-metal kiln_npu (XDNA2) cooperative hybrid engine & ggml-npu-kiln wiring
+if (TARGET kiln::npu AND TARGET kiln::ir AND TARGET kiln::hetero)
+    target_compile_definitions(llama PRIVATE LLAMA_HAVE_KILN_NPU=1)
+    target_link_libraries(llama PRIVATE kiln::npu kiln::ir kiln::hetero kiln::gpu kiln::kfd)
+endif()
+if (NOT TARGET ggml-npu OR GGML_NPU_XRT OR GGML_BACKEND_DL)
+    target_sources(llama PRIVATE ../ggml/src/ggml-npu/ggml-npu-kiln.cpp)
+    set_source_files_properties(../ggml/src/ggml-npu/ggml-npu-kiln.cpp
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    target_include_directories(llama PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    set(_NPU_KILN_DEFS GGML_NPU_KILN=1 GGML_BACKEND_BUILD)
+    if (TARGET kiln::npu AND TARGET kiln::ir)
+        list(APPEND _NPU_KILN_DEFS GGML_NPU_KILN_HAS_KILN=1)
+    else()
+        list(APPEND _NPU_KILN_DEFS GGML_NPU_KILN_HAS_KILN=0)
+    endif()
+    if (GGML_NPU_XRT OR (TARGET ggml-npu AND GGML_BACKEND_DL))
+        list(APPEND _NPU_KILN_DEFS GGML_NPU_KILN_NO_BACKEND_ALIAS=1)
+    endif()
+    set_source_files_properties(../ggml/src/ggml-npu/ggml-npu-kiln.cpp
+        PROPERTIES COMPILE_DEFINITIONS "${_NPU_KILN_DEFS}")
 endif()
 
 # Optional libibverbs RDMA fast path for multi-node TP (USB4 thunderbolt-ibverbs / RoCE)
