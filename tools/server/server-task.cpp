@@ -18,6 +18,69 @@
 // task_params
 //
 
+bool task_params::parse_prediction_field(
+        const json  & body,
+        bool        & out_has_prediction,
+        std::string & out_content,
+        std::string & out_err) {
+    out_has_prediction = false;
+    out_content.clear();
+    out_err.clear();
+
+    if (!body.contains("prediction") || !body.at("prediction").is_object()) {
+        return true;
+    }
+
+    const auto & pred = body.at("prediction");
+    const std::string pred_type = json_value(pred, "type", std::string("content"));
+    if (pred_type != "content" || !pred.contains("content")) {
+        return true;
+    }
+
+    const auto & content_val = pred.at("content");
+    if (content_val.is_string()) {
+        std::string s = content_val.get<std::string>();
+        if (s.size() > kMaxPredictionBytes) {
+            out_err = "prediction.content exceeds 1 MiB limit";
+            return false;
+        }
+        out_content = std::move(s);
+    } else if (content_val.is_array()) {
+        for (const auto & part : content_val) {
+            std::string piece;
+            bool has_piece = false;
+            if (part.is_object() && part.contains("text") && part.at("text").is_string()) {
+                piece     = part.at("text").get<std::string>();
+                has_piece = true;
+            } else if (part.is_string()) {
+                piece     = part.get<std::string>();
+                has_piece = true;
+            }
+            if (has_piece) {
+                if (piece.size() > kMaxPredictionBytes || out_content.size() + piece.size() > kMaxPredictionBytes) {
+                    out_err = "prediction.content exceeds 1 MiB limit";
+                    return false;
+                }
+                out_content += piece;
+            }
+        }
+    }
+
+    out_has_prediction = true;
+    return true;
+}
+
+std::string task_params::cap_prediction_for_tokenize(const std::string & content) {
+    if (content.size() <= kMaxPredictionTokenBytes) {
+        return content;
+    }
+    size_t tok_len = kMaxPredictionTokenBytes;
+    while (tok_len > 0 && ((static_cast<unsigned char>(content[tok_len]) & 0xC0u) == 0x80u)) {
+        --tok_len;
+    }
+    return content.substr(0, tok_len);
+}
+
 json task_params::format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const {
     json data = json::array();
     for (const auto & lb : logit_bias) {

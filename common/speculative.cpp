@@ -8026,7 +8026,8 @@ struct common_speculative {
     std::unique_ptr<llama_ecospec_predictor, void (*)(llama_ecospec_predictor *)> spmoe_pred{
         nullptr, &llama_ecospec_predictor_destroy
     };
-    std::vector<llama_spmoe_decision> spmoe_last_dec;
+    std::vector<llama_spmoe_decision>       spmoe_last_dec;
+    std::vector<llama_spmoe_prefetch_hints> spmoe_last_hints;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -8875,6 +8876,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .spmoe_ctrl       = */ { nullptr, &llama_spmoe_controller_destroy },
         /* .spmoe_pred       = */ { nullptr, &llama_ecospec_predictor_destroy },
         /* .spmoe_last_dec   = */ std::vector<llama_spmoe_decision>(n_seq),
+        /* .spmoe_last_hints = */ std::vector<llama_spmoe_prefetch_hints>(n_seq),
     });
 
     if (const char * env_t0 = std::getenv("LLAMA_SUFFIX_TIER0")) {
@@ -9182,6 +9184,15 @@ void common_speculative_draft(common_speculative * spec) {
                         spec->tier0_last_used[(size_t) seq_id]  = true;
                         spec->tier0_last_pred[(size_t) seq_id]  = from_pred;
                         spec->last_draft_len[(size_t) seq_id]   = k_emit;
+                        if (spec->spmoe_pred && !dp.result->empty()) {
+                            llama_spmoe_compute_prefetch_hints(
+                                    spec->spmoe_ctrl.get(),
+                                    spec->spmoe_pred.get(),
+                                    /*current_layer=*/ 0,
+                                    dp.result->data(),
+                                    (int32_t) dp.result->size(),
+                                    &spec->spmoe_last_hints[(size_t) seq_id]);
+                        }
                         continue;
                     }
                 }
@@ -9246,6 +9257,15 @@ void common_speculative_draft(common_speculative * spec) {
 
                     spec->impl_last[seq_id] = impl.get();
                     spec->last_draft_len[seq_id] = (int32_t) n_tree_draft;
+                    if (spec->spmoe_pred && !dp.result_tree->tokens.empty()) {
+                        llama_spmoe_compute_prefetch_hints(
+                                spec->spmoe_ctrl.get(),
+                                spec->spmoe_pred.get(),
+                                /*current_layer=*/ 0,
+                                dp.result_tree->tokens.data(),
+                                (int32_t) dp.result_tree->tokens.size(),
+                                &spec->spmoe_last_hints[(size_t) seq_id]);
+                    }
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += n_tree_draft;
@@ -9274,6 +9294,15 @@ void common_speculative_draft(common_speculative * spec) {
                         // remember which implementation was used
                         spec->impl_last[seq_id] = impl.get();
                         spec->last_draft_len[seq_id] = (int32_t) result.size();
+                        if (spec->spmoe_pred) {
+                            llama_spmoe_compute_prefetch_hints(
+                                    spec->spmoe_ctrl.get(),
+                                    spec->spmoe_pred.get(),
+                                    /*current_layer=*/ 0,
+                                    result.data(),
+                                    (int32_t) result.size(),
+                                    &spec->spmoe_last_hints[(size_t) seq_id]);
+                        }
 
                         impl->n_gen_drafts++;
                         impl->n_gen_tokens += result.size();
@@ -9308,7 +9337,11 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
     const int32_t n_drafted = spec->last_draft_len[(size_t) seq_id];
     if (spec->spmoe_ctrl && n_drafted > 0) {
-        llama_spmoe_observe_step(spec->spmoe_ctrl.get(), n_drafted, (int32_t) n_accepted, 0.0f);
+        const float obs_u = ((size_t) seq_id < spec->spmoe_last_hints.size() &&
+                             spec->spmoe_last_hints[(size_t) seq_id].predicted_unique_experts > 0)
+                ? (float) spec->spmoe_last_hints[(size_t) seq_id].predicted_unique_experts
+                : 0.0f;
+        llama_spmoe_observe_step(spec->spmoe_ctrl.get(), n_drafted, (int32_t) n_accepted, obs_u);
     }
     spec->last_draft_len[(size_t) seq_id] = 0;
 
@@ -10112,6 +10145,16 @@ llama_spmoe_decision common_speculative_spmoe_last_decision(
         return empty;
     }
     return spec->spmoe_last_dec[(size_t) seq_id];
+}
+
+llama_spmoe_prefetch_hints common_speculative_spmoe_last_hints(
+        const common_speculative * spec,
+        llama_seq_id               seq_id) {
+    llama_spmoe_prefetch_hints empty{};
+    if (!spec || seq_id < 0 || (size_t) seq_id >= spec->spmoe_last_hints.size()) {
+        return empty;
+    }
+    return spec->spmoe_last_hints[(size_t) seq_id];
 }
 
 bool common_speculative_spmoe_prefetch_hints(
