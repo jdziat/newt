@@ -1,3 +1,4 @@
+#include "server-cluster-router.h"
 #include "server-connect.h"
 #include "server-context.h"
 #include "server-http.h"
@@ -244,6 +245,7 @@ struct server_newt_extensions {
     server_collections_routes     collections_routes;
     server_db_ptr                 db;
     server_db_ctx *               db_ptr = nullptr;
+    std::unique_ptr<server_cluster_router> cluster_router;
 
     server_newt_extensions(common_params & params, server_context & ctx_server)
         : chronos_pool(params, nullptr)
@@ -1669,10 +1671,27 @@ struct server_newt_extensions {
         }
     ));
 
+    // Symmetric peer-mesh cluster router and cloud burst control plane (/cluster/v1/*)
+    // Mounted exclusively under /cluster/v1/* so single-node /v1/* routes remain untouched.
+    if (std::getenv(SERVER_ENV_ROUTER_PORT) == nullptr) {
+        if (!cluster_router) {
+            cluster_router = std::make_unique<server_cluster_router>(params);
+        }
+        cluster_router->register_routes(ctx_http, ex_wrapper);
+    }
 
     }
 
+    void start_background() {
+        if (cluster_router) {
+            cluster_router->start();
+        }
+    }
+
     void shutdown() {
+        if (cluster_router) {
+            cluster_router->shutdown();
+        }
         server_db_shutdown(db_ptr);
     }
 };
@@ -2184,6 +2203,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         SRV_ERR("%s", "exiting due to HTTP server error\n");
         return 1;
     }
+    newt_ext.start_background();
     // the socket answers before /health does, so a client that saw the port up can use it
     if (service.has_value() && !service->start()) {
         clean_up();
@@ -2330,6 +2350,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         SRV_ERR("%s", "exiting due to HTTP server error\n");
         return 1;
     }
+    newt_ext.start_background();
 
     // -hf / docker: download if needed and resolve the local path; a router child relays the transfer to the router, a single-model server to its own SSE clients
     if (opts.resolve_model) {

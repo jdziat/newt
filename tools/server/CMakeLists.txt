@@ -50,6 +50,8 @@ set(TARGET llama-server-impl)
 
 set(SERVER_IMPL_SRCS
     server.cpp
+    server-cluster-router.cpp
+    server-cluster-router.h
     server-connect.cpp
     server-connect.h
     server-http.cpp
