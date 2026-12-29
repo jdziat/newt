@@ -836,7 +836,14 @@ def main():
         assert token not in fl_state["auth_headers"][-1], "CRITICAL: local cluster token leaked to Featherless!"
         http_json(f"{base_url}/cluster/v1/cloud/destroy-all", method="POST", body={}, headers=auth_hdr)
 
-        for bad_url in ("http://169.254.169.254/latest/meta-data", "http://8.8.8.8:8080", "http://evil.example.com:8080"):
+        for bad_url in (
+            "http://169.254.169.254/latest/meta-data",
+            "http://2852039166/",
+            "http://0xa9fea9fe/",
+            "http://025177524776/",
+            "http://8.8.8.8:8080",
+            "http://evil.example.com:8080",
+        ):
             c_ssrf, _, ssrf_res = http_json(
                 f"{base_url}/cluster/v1/nodes/register",
                 method="POST",
@@ -844,6 +851,26 @@ def main():
                 headers=auth_hdr,
             )
             assert c_ssrf == 400, f"SSRF guard failed to block {bad_url}, got {c_ssrf}: {ssrf_res}"
+
+        # /cluster/v1/sync must also enforce is_allowed_peer_url and never admit external/metadata peers
+        c_sync_ssrf, _, _ = http_json(
+            f"{base_url}/cluster/v1/sync",
+            method="POST",
+            body={
+                "from_node": "evil-sync",
+                "nodes": {
+                    "ssrf-sync-meta": {"url": "http://169.254.169.254/latest/meta-data"},
+                    "ssrf-sync-int": {"url": "http://2852039166/"},
+                    "ssrf-sync-ext": {"url": "http://evil.example.com:8080"},
+                },
+            },
+            headers=auth_hdr,
+        )
+        assert c_sync_ssrf == 200
+        _, _, nodes_after_sync = http_json(f"{base_url}/cluster/v1/nodes", headers=auth_hdr)
+        synced_ids = {n["node_id"] for n in nodes_after_sync.get("nodes", [])}
+        for blocked_id in ("ssrf-sync-meta", "ssrf-sync-int", "ssrf-sync-ext"):
+            assert blocked_id not in synced_ids, f"/cluster/v1/sync admitted disallowed peer {blocked_id}!"
 
         for spoof_region in ("Moscow, USSR", "Brest, USR", "DE, US-proxy"):
             c_reg, _, reg_res = http_json(

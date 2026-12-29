@@ -199,8 +199,15 @@ bool is_allowed_peer_url(const parsed_url & u) {
     if (ends_with(".local") || ends_with(".lan") || ends_with(".home") || ends_with(".internal")) {
         return true;
     }
-    // Single-label LAN hostnames (e.g. "worker-01") without dots
+    // Single-label LAN hostnames (e.g. "worker-01") without dots; reject integer/hex IPv4 shorthands
     if (h.find('.') == std::string::npos) {
+        const bool is_hex_num = (h.size() > 2 && h[0] == '0' && h[1] == 'x' &&
+                                 std::all_of(h.begin() + 2, h.end(), [](unsigned char c) { return std::isxdigit(c) != 0; }));
+        const bool is_dec_num = (!h.empty() &&
+                                 std::all_of(h.begin(), h.end(), [](unsigned char c) { return std::isdigit(c) != 0; }));
+        if (h.empty() || is_hex_num || is_dec_num) {
+            return false;
+        }
         return true;
     }
 
@@ -1370,16 +1377,23 @@ void server_cluster_router::apply_sync_payload(const json & payload) {
     bool dirty = false;
 
     if (payload.contains("nodes") && payload.at("nodes").is_object()) {
-        for (const auto & [nid, nj] : payload.at("nodes").items()) {
+        for (const auto & [raw_nid, nj] : payload.at("nodes").items()) {
             if (!nj.is_object()) continue;
+            const std::string nid = sanitize_id(raw_nid);
+            if (nid.empty()) continue;
             auto it = peers_.find(nid);
             if (it == peers_.end()) {
+                if (nid == self_node_id_) continue;
                 const std::string purl = normalize_url(nj.value("url", std::string()));
-                if (purl.empty()) continue;
+                const auto parsed_peer = parse_http_url(purl);
+                if (!parsed_peer.valid || !is_allowed_peer_url(parsed_peer)) {
+                    SRV_WRN("cluster sync: ignoring peer '%s' with disallowed URL '%s'\n", nid.c_str(), purl.c_str());
+                    continue;
+                }
                 cluster_peer_info np;
                 np.node_id = nid;
                 np.url = purl;
-                np.is_self = (nid == self_node_id_);
+                np.is_self = false;
                 np.ephemeral = nj.value("ephemeral", true);
                 np.cloud_worker = nj.value("cloud_worker", false);
                 np.cloud_instance_id = nj.value("cloud_instance_id", std::string());
@@ -2251,20 +2265,31 @@ bool server_cluster_router::launch_cloud_instance_locked(
         }
         const std::string del_path = u.base_path + "/api/v0/instances/" + ext_id + "/";
         try {
+            httplib::Result dres;
             if (u.scheme == "https") {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
                 httplib::SSLClient dcli(u.host, u.port);
                 dcli.set_connection_timeout(5, 0);
                 dcli.set_read_timeout(10, 0);
-                dcli.Delete(del_path, hdrs);
+                dres = dcli.Delete(del_path, hdrs);
 #endif
             } else {
                 httplib::Client dcli(u.host, u.port);
                 dcli.set_connection_timeout(5, 0);
                 dcli.set_read_timeout(10, 0);
-                dcli.Delete(del_path, hdrs);
+                dres = dcli.Delete(del_path, hdrs);
             }
-        } catch (...) {}
+            if (!dres) {
+                SRV_ERR("cloud burst: Vast.ai cleanup DELETE %s failed (no response)\n", ext_id.c_str());
+            } else if (dres->status < 200 || dres->status >= 300) {
+                SRV_ERR("cloud burst: Vast.ai cleanup DELETE %s returned HTTP %d: %s\n",
+                        ext_id.c_str(), dres->status, dres->body.c_str());
+            }
+        } catch (const std::exception & e) {
+            SRV_ERR("cloud burst: Vast.ai cleanup DELETE %s threw exception: %s\n", ext_id.c_str(), e.what());
+        } catch (...) {
+            SRV_ERR("cloud burst: Vast.ai cleanup DELETE %s threw unknown exception\n", ext_id.c_str());
+        }
     };
 
     lk.unlock();
