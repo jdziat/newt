@@ -9,6 +9,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -141,19 +142,49 @@ struct common_sampler {
     // true when chain reduces to pure argmax over raw logits (temp==0, no penalties/bias/grammar/probs)
     bool is_pure_greedy = false;
 
-    // Jump-Forward & Speculative Rollback state
-    const llama_vocab *           vocab                = nullptr;
-    struct llama_sampler *        ff_companion         = nullptr;
-    bool                          jump_forward_enabled = false;
-    std::vector<llama_sampler *>  grmr_history;
-    std::vector<bool>             accept_grmr_history;
+    // Jump-Forward & Speculative Rollback state (O(1) circular ring; GBNF snapshotting gated on enable_rollback)
+    static constexpr size_t                          kMaxRollbackHistory = 64;
+    const llama_vocab *                              vocab                = nullptr;
+    struct llama_sampler *                           ff_companion         = nullptr;
+    bool                                             jump_forward_enabled = false;
+    bool                                             enable_rollback      = false;
+    std::array<llama_sampler *, kMaxRollbackHistory> grmr_ring            = {};
+    size_t                                           grmr_ring_head       = 0;
+    size_t                                           grmr_ring_count      = 0;
+    std::array<bool, kMaxRollbackHistory>            accept_ring          = {};
+    size_t                                           accept_ring_head     = 0;
+    size_t                                           accept_ring_count    = 0;
+
+    void push_grmr_snapshot(llama_sampler * snap) {
+        if (grmr_ring[grmr_ring_head] != nullptr) {
+            llama_sampler_free(grmr_ring[grmr_ring_head]);
+        }
+        grmr_ring[grmr_ring_head] = snap;
+        grmr_ring_head = (grmr_ring_head + 1) % kMaxRollbackHistory;
+        if (grmr_ring_count < kMaxRollbackHistory) {
+            ++grmr_ring_count;
+        }
+    }
+
+    void push_accept_flag(bool accepted_grmr) {
+        accept_ring[accept_ring_head] = accepted_grmr;
+        accept_ring_head = (accept_ring_head + 1) % kMaxRollbackHistory;
+        if (accept_ring_count < kMaxRollbackHistory) {
+            ++accept_ring_count;
+        }
+    }
 
     void clear_grmr_history() {
-        for (auto * snap : grmr_history) {
-            llama_sampler_free(snap);
+        for (auto & snap : grmr_ring) {
+            if (snap != nullptr) {
+                llama_sampler_free(snap);
+                snap = nullptr;
+            }
         }
-        grmr_history.clear();
-        accept_grmr_history.clear();
+        grmr_ring_head    = 0;
+        grmr_ring_count   = 0;
+        accept_ring_head  = 0;
+        accept_ring_count = 0;
     }
 
     void reset() {
@@ -1313,8 +1344,13 @@ struct common_sampler * common_sampler_init(
         /* .vocab                = */ vocab,
         /* .ff_companion         = */ nullptr,
         /* .jump_forward_enabled = */ (grmr != nullptr && llama_sampler_is_llg(grmr) && common_llg_jump_forward_enabled()),
-        /* .grmr_history         = */ {},
-        /* .accept_grmr_history  = */ {},
+        /* .enable_rollback      = */ false,
+        /* .grmr_ring            = */ {},
+        /* .grmr_ring_head       = */ 0,
+        /* .grmr_ring_count      = */ 0,
+        /* .accept_ring          = */ {},
+        /* .accept_ring_head     = */ 0,
+        /* .accept_ring_count    = */ 0,
     };
 
     return result;
@@ -1377,21 +1413,16 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
         }
     }
 
-    constexpr size_t kMaxRollbackHistory = 64;
     if (gsmpl->grmr) {
-        if (gsmpl->accept_grmr_history.size() >= kMaxRollbackHistory) {
-            gsmpl->accept_grmr_history.erase(gsmpl->accept_grmr_history.begin());
+        if (gsmpl->enable_rollback || llama_sampler_is_llg(gsmpl->grmr)) {
+            gsmpl->push_accept_flag(accept_grammar);
         }
-        gsmpl->accept_grmr_history.push_back(accept_grammar);
 
         if (accept_grammar) {
-            // Native GBNF grammars do not have native rollback(); snapshot pre-accept state in bounded ring
-            if (!llama_sampler_is_llg(gsmpl->grmr)) {
-                if (gsmpl->grmr_history.size() >= kMaxRollbackHistory) {
-                    llama_sampler_free(gsmpl->grmr_history.front());
-                    gsmpl->grmr_history.erase(gsmpl->grmr_history.begin());
-                }
-                gsmpl->grmr_history.push_back(llama_sampler_clone(gsmpl->grmr));
+            // Only snapshot native GBNF grammar state when speculative rollback is explicitly enabled;
+            // non-speculative GBNF requests pay zero cloning overhead.
+            if (gsmpl->enable_rollback && !llama_sampler_is_llg(gsmpl->grmr)) {
+                gsmpl->push_grmr_snapshot(llama_sampler_clone(gsmpl->grmr));
             }
             llama_sampler_accept(gsmpl->grmr, token);
             if (gsmpl->ff_companion) {
@@ -1414,7 +1445,9 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    auto * res = new common_sampler {
+    // Copy only the live grammar/sampler state; start the clone with an empty rollback ring
+    // to avoid O(64) deep-cloning historical GBNF snapshots.
+    return new common_sampler {
         /* .params               = */ gsmpl->params,
         /* .grmr                 = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget              = */ llama_sampler_clone(gsmpl->rbudget),
@@ -1427,14 +1460,14 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .vocab                = */ gsmpl->vocab,
         /* .ff_companion         = */ gsmpl->ff_companion ? llama_sampler_clone(gsmpl->ff_companion) : nullptr,
         /* .jump_forward_enabled = */ gsmpl->jump_forward_enabled,
-        /* .grmr_history         = */ {},
-        /* .accept_grmr_history  = */ gsmpl->accept_grmr_history,
+        /* .enable_rollback      = */ gsmpl->enable_rollback,
+        /* .grmr_ring            = */ {},
+        /* .grmr_ring_head       = */ 0,
+        /* .grmr_ring_count      = */ 0,
+        /* .accept_ring          = */ {},
+        /* .accept_ring_head     = */ 0,
+        /* .accept_ring_count    = */ 0,
     };
-    res->grmr_history.reserve(gsmpl->grmr_history.size());
-    for (const auto * snap : gsmpl->grmr_history) {
-        res->grmr_history.push_back(snap ? llama_sampler_clone(snap) : nullptr);
-    }
-    return res;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -1449,7 +1482,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
         if (src->grmr->iface && src->grmr->iface->copy_state) {
             llama_sampler_copy(src->grmr, dst->grmr);
         } else {
-            // Native GBNF grammar sampler has no copy_state hook; clone to restore exact PDA state
+            // Native GBNF grammar sampler has no copy_state hook; clone only the live PDA state
             llama_sampler_free(dst->grmr);
             dst->grmr = llama_sampler_clone(src->grmr);
         }
@@ -1467,12 +1500,9 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     llama_sampler_free(dst->ff_companion);
     dst->ff_companion = src->ff_companion ? llama_sampler_clone(src->ff_companion) : nullptr;
 
+    // Do NOT deep-clone historical snapshots on copy; start with an empty rollback ring.
     dst->clear_grmr_history();
-    dst->grmr_history.reserve(src->grmr_history.size());
-    for (const auto * snap : src->grmr_history) {
-        dst->grmr_history.push_back(snap ? llama_sampler_clone(snap) : nullptr);
-    }
-    dst->accept_grmr_history  = src->accept_grmr_history;
+    dst->enable_rollback      = src->enable_rollback;
     dst->jump_forward_enabled = src->jump_forward_enabled;
     dst->vocab                = src->vocab;
 
@@ -1506,6 +1536,33 @@ void common_sampler_set_jump_forward(
 
 bool common_sampler_is_jump_forward_enabled(const struct common_sampler * gsmpl) {
     return gsmpl != nullptr && gsmpl->jump_forward_enabled && common_llg_jump_forward_enabled();
+}
+
+void common_sampler_set_rollback_enabled(struct common_sampler * gsmpl, bool enabled) {
+    if (!gsmpl) {
+        return;
+    }
+    gsmpl->enable_rollback = enabled;
+    if (!enabled) {
+        gsmpl->clear_grmr_history();
+    }
+}
+
+bool common_sampler_is_rollback_enabled(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr && gsmpl->enable_rollback;
+}
+
+size_t common_sampler_rollback_history_size(const struct common_sampler * gsmpl) {
+    return gsmpl ? gsmpl->grmr_ring_count : 0;
+}
+
+void common_sampler_apply_grammar(struct common_sampler * gsmpl, llama_token_data_array * cur_p) {
+    if (!gsmpl || !gsmpl->grmr || !cur_p) {
+        return;
+    }
+    if (grammar_should_apply(gsmpl)) {
+        llama_sampler_apply(gsmpl->grmr, cur_p);
+    }
 }
 
 std::vector<llama_token> common_sampler_compute_ff_tokens(
@@ -1557,13 +1614,15 @@ bool common_sampler_rollback(struct common_sampler * gsmpl, size_t n_tokens) {
         return true;
     }
 
+    constexpr size_t kCap = common_sampler::kMaxRollbackHistory;
     size_t n_grmr_rewinds = 0;
     if (gsmpl->grmr) {
-        if (n_tokens > gsmpl->accept_grmr_history.size()) {
+        if (n_tokens > gsmpl->accept_ring_count) {
             return false;
         }
         for (size_t i = 0; i < n_tokens; ++i) {
-            if (gsmpl->accept_grmr_history[gsmpl->accept_grmr_history.size() - 1 - i]) {
+            const size_t idx = (gsmpl->accept_ring_head + kCap - 1 - i) % kCap;
+            if (gsmpl->accept_ring[idx]) {
                 ++n_grmr_rewinds;
             }
         }
@@ -1574,15 +1633,24 @@ bool common_sampler_rollback(struct common_sampler * gsmpl, size_t n_tokens) {
                     return false;
                 }
             } else {
-                if (n_grmr_rewinds > gsmpl->grmr_history.size()) {
+                if (n_grmr_rewinds > gsmpl->grmr_ring_count) {
                     return false;
                 }
-                const size_t target_idx = gsmpl->grmr_history.size() - n_grmr_rewinds;
-                llama_sampler * restored = gsmpl->grmr_history[target_idx];
-                for (size_t i = target_idx + 1; i < gsmpl->grmr_history.size(); ++i) {
-                    llama_sampler_free(gsmpl->grmr_history[i]);
+                llama_sampler * restored = nullptr;
+                for (size_t i = 0; i < n_grmr_rewinds; ++i) {
+                    gsmpl->grmr_ring_head = (gsmpl->grmr_ring_head + kCap - 1) % kCap;
+                    llama_sampler * snap = gsmpl->grmr_ring[gsmpl->grmr_ring_head];
+                    gsmpl->grmr_ring[gsmpl->grmr_ring_head] = nullptr;
+                    --gsmpl->grmr_ring_count;
+                    if (i + 1 == n_grmr_rewinds) {
+                        restored = snap;
+                    } else if (snap != nullptr) {
+                        llama_sampler_free(snap);
+                    }
                 }
-                gsmpl->grmr_history.resize(target_idx);
+                if (!restored) {
+                    return false;
+                }
                 llama_sampler_free(gsmpl->grmr);
                 gsmpl->grmr = restored;
             }
@@ -1592,7 +1660,8 @@ bool common_sampler_rollback(struct common_sampler * gsmpl, size_t n_tokens) {
             }
         }
 
-        gsmpl->accept_grmr_history.resize(gsmpl->accept_grmr_history.size() - n_tokens);
+        gsmpl->accept_ring_head   = (gsmpl->accept_ring_head + kCap - (n_tokens % kCap)) % kCap;
+        gsmpl->accept_ring_count -= n_tokens;
     }
 
     for (size_t i = 0; i < n_tokens; ++i) {
@@ -2002,8 +2071,14 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
         const llama_token rollback_tok = rs.rollback_tok;
         const int32_t     last_exact   = rs.last_exact_len;
         if (fly->finalize_round(rs)) {
+            const size_t n_rewind = result.size() > (size_t) last_exact ? (result.size() - (size_t) last_exact) : 0;
             result.resize((size_t) last_exact);
-            if (smpl_confirm_ckpt) {
+            if (n_rewind > 0 && common_sampler_is_rollback_enabled(gsmpl) && common_sampler_rollback(gsmpl, n_rewind)) {
+                if (smpl_confirm_ckpt) {
+                    llama_sampler_copy(smpl_confirm_ckpt->chain, gsmpl->chain);
+                    gsmpl->rng = smpl_confirm_ckpt->rng;
+                }
+            } else if (smpl_confirm_ckpt) {
                 common_sampler_copy(smpl_confirm_ckpt.get(), gsmpl);
             }
             common_sampler_accept(gsmpl, rollback_tok, true);
@@ -2019,8 +2094,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_fly(
         const llama_token rollback_tok = rs.rollback_tok;
         const int32_t     last_exact   = rs.last_exact_len;
         if (fly->finalize_round(rs)) {
+            const size_t n_rewind = result.size() > (size_t) last_exact ? (result.size() - (size_t) last_exact) : 0;
             result.resize((size_t) last_exact);
-            if (smpl_confirm_ckpt) {
+            if (n_rewind > 0 && common_sampler_is_rollback_enabled(gsmpl) && common_sampler_rollback(gsmpl, n_rewind)) {
+                // O(1) grammar/PDA rollback succeeded; restore non-grammar chain/rng if checkpointed
+                if (smpl_confirm_ckpt) {
+                    llama_sampler_copy(smpl_confirm_ckpt->chain, gsmpl->chain);
+                    gsmpl->rng = smpl_confirm_ckpt->rng;
+                }
+            } else if (smpl_confirm_ckpt) {
                 common_sampler_copy(smpl_confirm_ckpt.get(), gsmpl);
             }
             common_sampler_accept(gsmpl, rollback_tok, true);

@@ -2654,7 +2654,15 @@ target_compile_features(test-suffix-fastapply PRIVATE cxx_std_17)
 target_include_directories(test-suffix-fastapply PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/common)
-target_link_libraries(test-suffix-fastapply PRIVATE llama-common llama ggml Threads::Threads)
+if (TARGET server-context)
+    target_include_directories(test-suffix-fastapply PRIVATE
+        ${PROJECT_SOURCE_DIR}/tools/server
+        ${PROJECT_SOURCE_DIR}/tools/mtmd)
+    target_compile_definitions(test-suffix-fastapply PRIVATE TEST_WITH_SERVER)
+    target_link_libraries(test-suffix-fastapply PRIVATE server-context llama-common llama ggml Threads::Threads)
+else()
+    target_link_libraries(test-suffix-fastapply PRIVATE llama-common llama ggml Threads::Threads)
+endif()
 add_test(NAME test-suffix-fastapply COMMAND $<TARGET_FILE:test-suffix-fastapply>)
 set_property(TEST test-suffix-fastapply PROPERTY LABELS "main")
 

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -363,10 +364,134 @@ static void test_jump_forward_env_escape_hatch() {
     unsetenv("LLAMA_LLG_JUMP_FORWARD");
 }
 
+// 4. common_sampler GBNF rollback gating (0 clones when non-speculative), O(1) circular ring wrap,
+//    rollback(n) exact GBNF mask parity, and common_sampler_copy (no historical snapshot deep-clone).
+static void test_common_sampler_gbnf_rollback_ring_and_gating() {
+    std::printf("--- [4] common_sampler GBNF rollback gating, O(1) ring wrap & copy without history clone ---\n");
+
+    const std::filesystem::path vocab_path =
+            std::filesystem::path(__FILE__).parent_path().parent_path() / "models" / "ggml-vocab-llama-bpe.gguf";
+    CHECK(std::filesystem::exists(vocab_path), "ggml-vocab-llama-bpe.gguf exists");
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(vocab_path.string().c_str(), mparams);
+    CHECK(model != nullptr, "vocab-only model loaded");
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    CHECK(vocab != nullptr, "vocab retrieved");
+
+    // GBNF grammar allowing arbitrary digit runs inside {"n": <digits>}, so we can push > 70 tokens
+    const std::string gbnf = R"(root ::= "{\"n\":" [0-9]+ ",\"ok\":" ("true" | "false") "}")";
+
+    common_params_sampling sp;
+    sp.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, gbnf);
+    sp.temp    = 0.0f;
+
+    // (A) Non-speculative default: enable_rollback == false -> ZERO GBNF history snapshots cloned!
+    common_sampler * smpl_nonspec = common_sampler_init(model, sp);
+    CHECK(smpl_nonspec != nullptr, "non-speculative GBNF common_sampler created");
+    CHECK(!common_sampler_is_rollback_enabled(smpl_nonspec), "enable_rollback defaults to false");
+
+    const auto toks_prefix = common_tokenize(vocab, "{\"n\":12345", /*add_special=*/ false, /*parse_special=*/ false);
+    CHECK(toks_prefix.size() >= 3, "prefix tokenized");
+    for (llama_token t : toks_prefix) {
+        common_sampler_accept(smpl_nonspec, t, /*is_generated=*/ true);
+    }
+    CHECK(common_sampler_rollback_history_size(smpl_nonspec) == 0,
+          "non-speculative common_sampler_accept performs 0 GBNF history clones");
+    common_sampler_free(smpl_nonspec);
+
+    // (B) Speculative mode: enable_rollback == true -> O(1) ring buffer caps cleanly at 64 + exact rollback(n)
+    common_sampler * smpl_spec = common_sampler_init(model, sp);
+    common_sampler * smpl_ref  = common_sampler_init(model, sp);
+    CHECK(smpl_spec != nullptr && smpl_ref != nullptr, "speculative & reference GBNF samplers created");
+    common_sampler_set_rollback_enabled(smpl_spec, true);
+    CHECK(common_sampler_is_rollback_enabled(smpl_spec), "enable_rollback enabled");
+
+    // Push 75 tokens (wrapping the 64-entry circular ring buffer in O(1))
+    const auto tok_open = common_tokenize(vocab, "{\"n\":", false, false);
+    const auto tok_dig  = common_tokenize(vocab, "1", false, false);
+    CHECK(tok_dig.size() == 1, "single digit token");
+    for (llama_token t : tok_open) {
+        common_sampler_accept(smpl_spec, t, true);
+        common_sampler_accept(smpl_ref,  t, true);
+    }
+    for (int i = 0; i < 72; ++i) {
+        common_sampler_accept(smpl_spec, tok_dig[0], true);
+        common_sampler_accept(smpl_ref,  tok_dig[0], true);
+    }
+    CHECK(common_sampler_rollback_history_size(smpl_spec) == 64,
+          "O(1) circular ring buffer stays strictly bounded at 64 entries after wrap-around");
+
+    // Now advance ref by 2 tokens (",\"ok\":") and spec by 5 tokens (",\"ok\":true}") then rollback(3)!
+    const auto toks_5 = common_tokenize(vocab, ",\"ok\":true}", false, false);
+    CHECK(toks_5.size() >= 5, "at least 5 tokens for rollback test");
+    const size_t n_acc_ref = 2;
+    const size_t n_draft_5 = 5;
+    for (size_t i = 0; i < n_acc_ref; ++i) {
+        common_sampler_accept(smpl_ref, toks_5[i], true);
+    }
+    for (size_t i = 0; i < n_draft_5; ++i) {
+        common_sampler_accept(smpl_spec, toks_5[i], true);
+    }
+
+    const size_t hist_before_rb = common_sampler_rollback_history_size(smpl_spec);
+    CHECK(common_sampler_rollback(smpl_spec, n_draft_5 - n_acc_ref), "GBNF common_sampler_rollback(3) succeeded");
+    CHECK(common_sampler_rollback_history_size(smpl_spec) == hist_before_rb - (n_draft_5 - n_acc_ref),
+          "GBNF rollback ring count decremented by 3");
+
+    // Compare grammar masks across a representative 512-token probe set (digits, JSON punct, letters, EOS)
+    std::vector<llama_token> probe_toks;
+    for (const char * piece : { ",", "\"", "ok", ":", "true", "false", "}", "0", "9", "x", "{" }) {
+        auto ids = common_tokenize(vocab, piece, false, false);
+        for (llama_token id : ids) {
+            probe_toks.push_back(id);
+        }
+    }
+    for (llama_token id = 0; id < 256 && id < llama_vocab_n_tokens(vocab); ++id) {
+        probe_toks.push_back(id);
+    }
+    probe_toks.push_back(llama_vocab_eos(vocab));
+
+    auto get_mask = [&](common_sampler * s) {
+        std::vector<llama_token_data> td(probe_toks.size());
+        for (size_t i = 0; i < probe_toks.size(); ++i) {
+            td[i] = { probe_toks[i], 0.0f, 0.0f };
+        }
+        llama_token_data_array arr = { td.data(), td.size(), -1, false };
+        common_sampler_apply_grammar(s, &arr);
+        std::vector<bool> m(probe_toks.size());
+        for (size_t i = 0; i < probe_toks.size(); ++i) {
+            m[i] = std::isfinite(td[i].logit) && td[i].logit > -1e20f;
+        }
+        return m;
+    };
+
+    const auto mask_ref  = get_mask(smpl_ref);
+    const auto mask_spec = get_mask(smpl_spec);
+    CHECK(mask_spec == mask_ref, "GBNF mask after common_sampler_rollback(3) matches reference bit-for-bit");
+
+    // (C) common_sampler_copy(src, dst) MUST NOT deep-clone historical snapshots (0 history in dst)
+    //     while still preserving live GBNF grammar state!
+    CHECK(common_sampler_rollback_history_size(smpl_spec) > 0, "src has populated rollback ring");
+    common_sampler * smpl_dst = common_sampler_init(model, sp);
+    common_sampler_copy(smpl_spec, smpl_dst);
+    CHECK(common_sampler_rollback_history_size(smpl_dst) == 0,
+          "common_sampler_copy does NOT deep-clone historical snapshots (history size == 0)");
+    CHECK(get_mask(smpl_dst) == mask_ref,
+          "common_sampler_copy preserves exact live GBNF grammar state");
+
+    common_sampler_free(smpl_dst);
+    common_sampler_free(smpl_spec);
+    common_sampler_free(smpl_ref);
+    llama_model_free(model);
+}
+
 int main() {
     test_jump_forward_and_batch_equivalence();
     test_speculative_rollback_exact_mask();
     test_jump_forward_env_escape_hatch();
+    test_common_sampler_gbnf_rollback_ring_and_gating();
 
     std::printf("\n=== test-llguidance-jump: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

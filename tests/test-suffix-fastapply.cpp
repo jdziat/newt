@@ -1,6 +1,10 @@
 #include "llama-suffix-tree.h"
 #include "llama-cls-v2.h"
 #include "llama-ecospec.h"
+#ifdef TEST_WITH_SERVER
+#    include "server-task.h"
+#    include "server-common.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -401,11 +405,79 @@ static void test_spmoe_cascade_controller() {
     llama_spmoe_controller_destroy(ctrl_dense);
 }
 
+#ifdef TEST_WITH_SERVER
+// 5. OpenAI `prediction.content` DoS guardrails (> 1 MiB -> HTTP 400; 512 KiB UTF-8-safe tokenize cap)
+static void test_prediction_content_dos_caps() {
+    std::printf("--- [5] OpenAI prediction.content > 1 MiB HTTP 400 rejection & 512 KiB tokenize cap ---\n");
+
+    bool        has_pred = false;
+    std::string content;
+    std::string err;
+
+    // Valid small string prediction
+    json req_ok = {
+        {"prediction", {
+            {"type", "content"},
+            {"content", "int main() { return 0; }"}
+        }}
+    };
+    CHECK(task_params::parse_prediction_field(req_ok, has_pred, content, err) &&
+          has_pred && content == "int main() { return 0; }" && err.empty(),
+          "valid prediction.content string accepted");
+
+    // Exact 1 MiB boundary accepted, capped at 512 KiB for tokenization
+    const std::string one_mib(task_params::kMaxPredictionBytes, 'a');
+    json req_1m = { {"prediction", { {"type", "content"}, {"content", one_mib} }} };
+    CHECK(task_params::parse_prediction_field(req_1m, has_pred, content, err) && has_pred &&
+          content.size() == task_params::kMaxPredictionBytes,
+          "exact 1 MiB prediction.content accepted");
+    const std::string capped = task_params::cap_prediction_for_tokenize(content);
+    CHECK(capped.size() == task_params::kMaxPredictionTokenBytes,
+          "prediction.content truncated to 512 KiB before common_tokenize()");
+
+    // Oversized string (> 1 MiB) rejected -> HTTP 400 invalid_request_error
+    const std::string over_1m(task_params::kMaxPredictionBytes + 1u, 'x');
+    json req_over_str = { {"prediction", { {"type", "content"}, {"content", over_1m} }} };
+    CHECK(!task_params::parse_prediction_field(req_over_str, has_pred, content, err),
+          "> 1 MiB string prediction.content rejected");
+    CHECK(err.find("1 MiB") != std::string::npos, "error message cites 1 MiB limit");
+    const json http_err = format_error_response(err, ERROR_TYPE_INVALID_REQUEST);
+    CHECK(http_err.value("code", 0) == 400, "oversized prediction.content maps to HTTP 400");
+
+    // Oversized array of content parts (> 1 MiB combined) rejected incrementally -> HTTP 400
+    const std::string chunk_600k(600u * 1024u, 'y');
+    json req_over_arr = {
+        {"prediction", {
+            {"type", "content"},
+            {"content", json::array({
+                json{{"type", "text"}, {"text", chunk_600k}},
+                json{{"type", "text"}, {"text", chunk_600k}},
+            })}
+        }}
+    };
+    CHECK(!task_params::parse_prediction_field(req_over_arr, has_pred, content, err),
+          "> 1 MiB content-parts array prediction.content rejected");
+    CHECK(format_error_response(err, ERROR_TYPE_INVALID_REQUEST).value("code", 0) == 400,
+          "oversized array prediction.content maps to HTTP 400");
+
+    // UTF-8 multi-byte safety at 512 KiB boundary (3-byte UTF-8 char crossing 524288)
+    std::string utf8_edge(task_params::kMaxPredictionTokenBytes - 1u, 'a');
+    utf8_edge += "\xE2\x9C\x85"; // U+2705 (3 bytes: E2 9C 85) straddles the 512 KiB boundary
+    utf8_edge += "tail";
+    const std::string capped_utf8 = task_params::cap_prediction_for_tokenize(utf8_edge);
+    CHECK(capped_utf8.size() == task_params::kMaxPredictionTokenBytes - 1u,
+          "512 KiB tokenization cap does not split a multi-byte UTF-8 codepoint");
+}
+#endif
+
 int main() {
     test_32k_lookup_latency_and_eviction();
     test_multisource_priority_and_cls_ingest();
     test_fastapply_lossless_verification();
     test_spmoe_cascade_controller();
+#ifdef TEST_WITH_SERVER
+    test_prediction_content_dos_caps();
+#endif
 
     std::printf("\n=== test-suffix-fastapply: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

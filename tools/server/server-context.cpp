@@ -938,13 +938,34 @@ struct server_slot {
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
         bool add_ok = true;
-        // Batch-inject any deterministic llguidance Jump-Forward prefix tokens in this same forward pass
+        // Batch-inject any deterministic llguidance Jump-Forward prefix tokens in this same forward pass.
+        // Check remaining batch capacity and verify batch.add() BEFORE pushing into prompt.tokens so
+        // KV positions never desync under n_parallel > 1 batch pressure.
         if (!ff_batch_tokens.empty()) {
-            for (llama_token ff_tok : ff_batch_tokens) {
-                add_ok &= batch.add(id, ff_tok, prompt.tokens.pos_next(), false, false);
+            const int32_t batch_rem = std::max<int32_t>(0, batch.n_tokens_alloc - batch.size());
+            if (batch_rem <= 0) {
+                i_batch = -1;
+                return;
+            }
+            size_t added_ff = 0;
+            for (; added_ff < ff_batch_tokens.size() && (int32_t) added_ff < batch_rem; ++added_ff) {
+                const llama_token ff_tok = ff_batch_tokens[added_ff];
+                if (!batch.add(id, ff_tok, prompt.tokens.pos_next(), false, false)) {
+                    break;
+                }
                 prompt.tokens.push_back(ff_tok);
             }
+            if (added_ff < ff_batch_tokens.size()) {
+                ff_batch_tokens.erase(ff_batch_tokens.begin(), ff_batch_tokens.begin() + (ptrdiff_t) added_ff);
+                i_batch = -1;
+                return;
+            }
             ff_batch_tokens.clear();
+            if (batch.size() >= batch.n_tokens_alloc) {
+                // Prefix FF tokens filled the batch; defer `sampled` (logits=true) to next iteration cleanly.
+                i_batch = -1;
+                return;
+            }
         }
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
@@ -3327,8 +3348,12 @@ private:
             use_backend_sampling &= !task.params.has_prediction;
             use_backend_sampling &= !task.params.llg_jump_forward;
 
-            if (slot.smpl && task.params.llg_jump_forward && common_llg_jump_forward_enabled()) {
-                common_sampler_set_jump_forward(slot.smpl.get(), true, task.params.llg_jump_forward_schema);
+            if (slot.smpl) {
+                // Gate GBNF rollback snapshotting strictly on speculative / FastApply tasks (0 clones otherwise).
+                common_sampler_set_rollback_enabled(slot.smpl.get(), slot.spec != nullptr || task.params.has_prediction);
+                if (task.params.llg_jump_forward && common_llg_jump_forward_enabled()) {
+                    common_sampler_set_jump_forward(slot.smpl.get(), true, task.params.llg_jump_forward_schema);
+                }
             }
 
             // Seed slot-local Zero-VRAM CPU SuffixTree + Tier-0 speculative suffix tree with
@@ -7724,8 +7749,10 @@ private:
             if (slot.n_remaining() >= 0) {
                 max_ff = std::min<int32_t>(max_ff, slot.n_remaining());
             }
-            const int32_t batch_cap = std::max<int32_t>(0, (int32_t) llama_n_ubatch(ctx_tgt) - 2);
-            max_ff = std::min<int32_t>(max_ff, batch_cap);
+            const int32_t per_slot_batch_cap = std::max<int32_t>(
+                    0, (int32_t) llama_n_batch(ctx_tgt) / std::max<int32_t>(1, (int32_t) slots.size()) - 2);
+            const int32_t ubatch_cap = std::max<int32_t>(0, (int32_t) llama_n_ubatch(ctx_tgt) - 2);
+            max_ff = std::min<int32_t>({ max_ff, ubatch_cap, per_slot_batch_cap });
             if (max_ff <= 0) {
                 return true;
             }
@@ -7742,6 +7769,14 @@ private:
                 common_sampler_accept(slot.smpl.get(), ftok, true);
                 slot.stats.n_gen += 1;
                 slot.ff_tokens_injected += 1;
+
+                if (slot.suffix_tree) {
+                    llama_suffix_tree_append(slot.suffix_tree.get(), LLAMA_SUFFIX_SRC_HISTORY, &ftok, 1);
+                }
+                if (spec) {
+                    const llama_tokens one_tok = { ftok };
+                    common_speculative_append_history(spec.get(), slot.id, one_tok);
+                }
 
                 completion_token_output ff_res;
                 ff_res.tok          = ftok;
@@ -8075,9 +8110,15 @@ private:
                         const llama_token rollback_tok = rs.rollback_tok;
                         const int32_t     last_exact   = rs.last_exact_len;
                         if (fly->finalize_round(rs)) {
+                            const size_t n_rewind = ids.size() > (size_t) last_exact ? (ids.size() - (size_t) last_exact) : 0;
                             ids.resize((size_t) last_exact);
                             path_nodes.resize((size_t) last_exact + 1);
-                            if (smpl_confirm_ckpt) {
+                            if (n_rewind > 0 && common_sampler_is_rollback_enabled(slot.smpl.get()) &&
+                                common_sampler_rollback(slot.smpl.get(), n_rewind)) {
+                                if (smpl_confirm_ckpt) {
+                                    llama_sampler_copy(common_sampler_get(smpl_confirm_ckpt.get()), common_sampler_get(slot.smpl.get()));
+                                }
+                            } else if (smpl_confirm_ckpt) {
                                 common_sampler_copy(smpl_confirm_ckpt.get(), slot.smpl.get());
                             }
                             common_sampler_accept(slot.smpl.get(), rollback_tok, true);
@@ -8272,7 +8313,16 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to max(n_rs_seq, spec_rollback_max) + 1 tokens, so a longer draft uses its checkpoint
+                const int32_t rb_max = std::max<int32_t>(
+                        (int32_t) llama_n_rs_seq(ctx_tgt),
+                        llama_memory_spec_rollback_max(llama_get_memory(ctx_tgt)));
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (int32_t) n_draft > rb_max);
+
+                // Only snapshot the sampler upfront when target checkpoint-restore may actually be needed
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -8385,16 +8435,22 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
-
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
                     if (use_ckpt_tgt) {
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
+                        }
+
+                        // Rewind grammar/PDA state cleanly via O(1) rollback before restoring chain/rng checkpoint
+                        const size_t n_rewind = accepted.size();
+                        if (common_sampler_is_rollback_enabled(slot.smpl.get()) &&
+                            common_sampler_rollback(slot.smpl.get(), n_rewind)) {
+                            if (smpl_save) {
+                                llama_sampler_copy(common_sampler_get(smpl_save.get()), common_sampler_get(slot.smpl.get()));
+                            }
+                        } else if (smpl_save) {
+                            common_sampler_copy(smpl_save.get(), slot.smpl.get());
                         }
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
@@ -8414,7 +8470,6 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
                         return;
                     }
@@ -8989,14 +9044,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 task.params.cache_prompt         = true;
             }
 
-            // OpenAI `prediction` (FastApply) content tokenization
+            // OpenAI `prediction` (FastApply) content tokenization with DoS/CPU-stall guardrails
             if (json_value(data, "__llama_has_prediction", false)) {
                 task.params.has_prediction     = true;
                 task.params.prediction_content = json_value(data, "__llama_prediction_content", std::string());
+                if (task.params.prediction_content.size() > task_params::kMaxPredictionBytes) {
+                    throw std::invalid_argument("prediction.content exceeds 1 MiB limit");
+                }
                 if (!task.params.prediction_content.empty()) {
+                    const std::string pred_slice = task_params::cap_prediction_for_tokenize(task.params.prediction_content);
                     task.params.prediction_tokens = common_tokenize(
                             ctx_server.vocab,
-                            task.params.prediction_content,
+                            pred_slice,
                             /*add_special=*/ false,
                             /*parse_special=*/ false);
                 }
@@ -9793,6 +9852,14 @@ void server_routes::init_routes() {
                         total_in, total_out, total_out > 0 ? (double) total_in / (double) total_out : 1.0);
             }
         }
+        // Validate OpenAI `prediction.content` <= 1 MiB before running template/tokenization work
+        bool        has_pred_req  = false;
+        std::string pred_text_req;
+        std::string pred_err_req;
+        if (!task_params::parse_prediction_field(body, has_pred_req, pred_text_req, pred_err_req)) {
+            res->error(format_error_response(pred_err_req, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -9803,27 +9870,9 @@ void server_routes::init_routes() {
         if (body.contains("context_id") && body.at("context_id").is_string()) {
             body_parsed["context_id"] = body.at("context_id");
         }
-        // Parse OpenAI `prediction: { "type": "content", "content": "..." | [{ "type": "text", "text": "..." }] }`
-        if (body.contains("prediction") && body.at("prediction").is_object()) {
-            const auto & pred = body.at("prediction");
-            const std::string pred_type = json_value(pred, "type", std::string("content"));
-            if (pred_type == "content" && pred.contains("content")) {
-                std::string pred_text;
-                const auto & content_val = pred.at("content");
-                if (content_val.is_string()) {
-                    pred_text = content_val.get<std::string>();
-                } else if (content_val.is_array()) {
-                    for (const auto & part : content_val) {
-                        if (part.is_object() && part.contains("text") && part.at("text").is_string()) {
-                            pred_text += part.at("text").get<std::string>();
-                        } else if (part.is_string()) {
-                            pred_text += part.get<std::string>();
-                        }
-                    }
-                }
-                body_parsed["__llama_has_prediction"]     = true;
-                body_parsed["__llama_prediction_content"] = std::move(pred_text);
-            }
+        if (has_pred_req) {
+            body_parsed["__llama_has_prediction"]     = true;
+            body_parsed["__llama_prediction_content"] = std::move(pred_text_req);
         }
         // Auto-enable llguidance Jump-Forward on OpenAI response_format (json_schema) and tool_choice
         if (common_llg_jump_forward_enabled()) {
@@ -9984,6 +10033,14 @@ void server_routes::init_routes() {
         }
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        // Validate OpenAI `prediction.content` <= 1 MiB before running template/tokenization work
+        bool        has_pred_req  = false;
+        std::string pred_text_req;
+        std::string pred_err_req;
+        if (!task_params::parse_prediction_field(body, has_pred_req, pred_text_req, pred_err_req)) {
+            res->error(format_error_response(pred_err_req, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
         common_chat_session session;
 
         json body_parsed = oaicompat_chat_params_parse(
@@ -9995,27 +10052,9 @@ void server_routes::init_routes() {
         if (body.contains("context_id") && body.at("context_id").is_string()) {
             body_parsed["context_id"] = body.at("context_id");
         }
-        // Parse OpenAI `prediction: { "type": "content", "content": "..." | [{ "type": "text", "text": "..." }] }`
-        if (body.contains("prediction") && body.at("prediction").is_object()) {
-            const auto & pred = body.at("prediction");
-            const std::string pred_type = json_value(pred, "type", std::string("content"));
-            if (pred_type == "content" && pred.contains("content")) {
-                std::string pred_text;
-                const auto & content_val = pred.at("content");
-                if (content_val.is_string()) {
-                    pred_text = content_val.get<std::string>();
-                } else if (content_val.is_array()) {
-                    for (const auto & part : content_val) {
-                        if (part.is_object() && part.contains("text") && part.at("text").is_string()) {
-                            pred_text += part.at("text").get<std::string>();
-                        } else if (part.is_string()) {
-                            pred_text += part.get<std::string>();
-                        }
-                    }
-                }
-                body_parsed["__llama_has_prediction"]     = true;
-                body_parsed["__llama_prediction_content"] = std::move(pred_text);
-            }
+        if (has_pred_req) {
+            body_parsed["__llama_has_prediction"]     = true;
+            body_parsed["__llama_prediction_content"] = std::move(pred_text_req);
         }
         // Auto-enable llguidance Jump-Forward on OpenAI response_format (json_schema) and tool_choice
         if (common_llg_jump_forward_enabled()) {

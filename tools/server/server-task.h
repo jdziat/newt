@@ -149,12 +149,27 @@ struct task_params {
     std::string           prediction_content;
     llama_tokens          prediction_tokens;
 
+    // Hard request cap (1 MiB -> HTTP 400) and safe tokenization cap (512 KiB) for prediction.content
+    static constexpr size_t kMaxPredictionBytes      = (1u << 20);
+    static constexpr size_t kMaxPredictionTokenBytes = 524288u;
+
     // llguidance Jump-Forward auto-enabled on OpenAI response_format (json_schema) / tool_choice
     bool                  llg_jump_forward = false;
     std::string           llg_jump_forward_schema;
 
     json format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const;
     json to_json(bool only_metrics = false) const;
+
+    // Parse OpenAI `prediction: { "type": "content", "content": "..." | [...] }` with 1 MiB DoS cap.
+    // Returns false and sets `out_err` (HTTP 400) if `prediction.content` exceeds `kMaxPredictionBytes`.
+    static bool parse_prediction_field(
+            const json  & body,
+            bool        & out_has_prediction,
+            std::string & out_content,
+            std::string & out_err);
+
+    // Truncate `content` safely at <= kMaxPredictionTokenBytes on a UTF-8 boundary for tokenization.
+    static std::string cap_prediction_for_tokenize(const std::string & content);
 };
 
 // struct for tracking the state of a task (e.g., for streaming)

@@ -371,9 +371,10 @@ bool common_speculative_last_was_prediction(const common_speculative * spec, lla
 bool common_speculative_last_was_suffix_tier0(const common_speculative * spec, llama_seq_id seq_id);
 llama_suffix_tree * common_speculative_get_suffix_tree(common_speculative * spec, llama_seq_id seq_id);
 
-llama_spmoe_config   common_speculative_spmoe_get_config(const common_speculative * spec);
-llama_spmoe_decision common_speculative_spmoe_last_decision(const common_speculative * spec, llama_seq_id seq_id);
-bool                 common_speculative_spmoe_prefetch_hints(
+llama_spmoe_config         common_speculative_spmoe_get_config(const common_speculative * spec);
+llama_spmoe_decision       common_speculative_spmoe_last_decision(const common_speculative * spec, llama_seq_id seq_id);
+llama_spmoe_prefetch_hints common_speculative_spmoe_last_hints(const common_speculative * spec, llama_seq_id seq_id);
+bool                       common_speculative_spmoe_prefetch_hints(
         const common_speculative   * spec,
         int32_t                      current_layer,
         const llama_tokens         & draft_tokens,

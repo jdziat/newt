@@ -173,6 +173,10 @@ void                     common_sampler_set_jump_forward(
                                 bool                    enabled,
                                 const std::string     & json_schema = "");
 bool                     common_sampler_is_jump_forward_enabled(const struct common_sampler * gsmpl);
+void                     common_sampler_set_rollback_enabled(struct common_sampler * gsmpl, bool enabled);
+bool                     common_sampler_is_rollback_enabled(const struct common_sampler * gsmpl);
+size_t                   common_sampler_rollback_history_size(const struct common_sampler * gsmpl);
+void                     common_sampler_apply_grammar(struct common_sampler * gsmpl, llama_token_data_array * cur_p);
 std::vector<llama_token> common_sampler_compute_ff_tokens(struct common_sampler * gsmpl, size_t max_tokens = 64);
 bool                     common_sampler_rollback(struct common_sampler * gsmpl, size_t n_tokens);
 
