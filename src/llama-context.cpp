@@ -2614,6 +2614,10 @@ bool llama_context::set_adapter_cvec(
 }
 
 void llama_context::small_batch_cache_reset(bool free_scheds) {
+    if (sched_active_dirty && sched_active != nullptr) {
+        ggml_backend_sched_synchronize(sched_active);
+        sched_active_dirty = false;
+    }
     for (auto & entry : small_batch_cache) {
         if (entry.sched) {
             ggml_backend_sched_reset(entry.sched.get());
@@ -4573,7 +4577,7 @@ llm_graph_params llama_context::graph_params(
         /*.littlebit   =*/ &model.littlebit,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(sched_override),
         /*.res         =*/ res,
         /*.zero3_opt   =*/ zero3_on ? opt_ctx : nullptr,
         /*.zero3_base_model =*/ (zero3_on && zero3_base_on) ? const_cast<llama_model *>(&model) : nullptr,
@@ -4749,8 +4753,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t target_sched) const {
+    ggml_backend_sched_t dst_sched = target_sched ? target_sched : sched.get();
+    return [this, dst_sched](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -4767,7 +4772,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(dst_sched, cur, backend.get());
                         }
                     }
                 }

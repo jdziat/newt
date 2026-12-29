@@ -941,6 +941,8 @@ bool llama_cls_context_manager::load_lookahead_sidecar(const std::string & path,
 }
 
 void llama_cls_context_manager::trigger_lookahead_prefetch(uint64_t segment_id, uint32_t top_k_pools) {
+    // Non-blocking segment warm-up prefetch into the HKV-L4 page cache using the loaded
+    // SLKP projection weights; runs asynchronously on the lookahead worker thread.
     const auto specs = lookahead_.get_layer_specs();
     if (specs.empty()) {
         return;
@@ -954,6 +956,9 @@ void llama_cls_context_manager::trigger_lookahead_prefetch(uint64_t segment_id, 
         probe[i] = std::sin(0.017f * static_cast<float>(i + (segment_id % 97u))) * 0.05f;
     }
     lookahead_.predict_and_prefetch_async(store_.get(), segment_id, sp.src_layer, probe.data(), sp.d_in, top_k_pools);
+}
+
+void llama_cls_context_manager::flush_lookahead() {
     lookahead_.flush();
 }
 

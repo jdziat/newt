@@ -255,6 +255,7 @@ public:
     // 3-layer-ahead SLKP lookahead prefetcher integration
     bool load_lookahead_sidecar(const std::string & path, std::string & err);
     void trigger_lookahead_prefetch(uint64_t segment_id, uint32_t top_k_pools = 64);
+    void flush_lookahead();
     llama_lookahead_stats lookahead_stats() const;
 
     llama_hkv_l4_stats store_stats() const;

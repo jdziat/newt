@@ -186,8 +186,9 @@ int main() {
         CLS_CHECK(gmgr.load_gpu_hot_state(g1.segment_id, restored, err));
         CLS_CHECK(restored.deltanet_ssm == child_state && restored.tombstoned_pools.size() == 1 && restored.tombstoned_pools[0] == 1u);
 
-        // Trigger SLKP lookahead prefetch against registered context segment
+        // Trigger SLKP lookahead prefetch against registered context segment (async in prod, flushed here for determinism)
         gmgr.trigger_lookahead_prefetch(g1.segment_id, 4);
+        gmgr.flush_lookahead();
         const auto mlst = gmgr.lookahead_stats();
         CLS_CHECK(mlst.loaded && mlst.predictions >= 1 && mlst.pages_prefetched >= 1);
         std::printf("[PASS] GPU ContextManager register/diff/evict/L4-restore + SLKP lookahead (%llu pages)\n",

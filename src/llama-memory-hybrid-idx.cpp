@@ -306,6 +306,10 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         return false;
     }
 
+    if (p0 <= 0 && p1 < 0) {
+        clear_pool_tombstones(seq_id);
+    }
+
     if (mem_idx) {
         const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
         mem_idx->seq_rm(seq_id, p0, p1);

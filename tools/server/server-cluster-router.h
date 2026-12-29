@@ -296,8 +296,9 @@ private:
         const std::string & downstream_path,
         const std::string & request_kind);
 
-    // Helpers - cloud launch/destroy
+    // Helpers - cloud launch/destroy (take unique_lock so blocking provider HTTP calls run unlocked)
     bool launch_cloud_instance_locked(
+        std::unique_lock<std::mutex> & lk,
         const std::string & provider,
         const std::string & model,
         const std::string & region,
@@ -306,7 +307,11 @@ private:
         cluster_cloud_instance & out,
         int & http_status,
         std::string & err);
-    bool destroy_cloud_instance_locked(const std::string & id, const std::string & reason, std::string & err);
+    bool destroy_cloud_instance_locked(
+        std::unique_lock<std::mutex> & lk,
+        const std::string & id,
+        const std::string & reason,
+        std::string & err);
     double current_cloud_burn_locked() const;
     int    active_cloud_count_locked() const;
 

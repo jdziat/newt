@@ -4444,11 +4444,27 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     if ((op->src[0]->type == GGML_TYPE_PQ4_1 || op->src[0]->type == GGML_TYPE_PQ4_2) &&
-        ggml_metal_kiln_apple_mul_mat(ctx->dev, enc, op,
-                                      ggml_metal_get_buffer_id(op->src[0]),
-                                      ggml_metal_get_buffer_id(op->src[1]),
-                                      ggml_metal_get_buffer_id(op))) {
-        return 1;
+        ggml_metal_kiln_apple_supports_mul_mat(ctx->dev, op)) {
+        if (op->src[0]->type == GGML_TYPE_PQ4_1) {
+            // PQ4_1 writes into a device-shared FWHT scratch buffer; serialize against
+            // concurrent dispatches on MTLDispatchTypeConcurrent encoders.
+            ggml_metal_op_concurrency_reset(ctx);
+            if (!ctx->mem_ranges) {
+                ggml_metal_encoder_memory_barrier(enc);
+            }
+        }
+        if (ggml_metal_kiln_apple_mul_mat(ctx->dev, enc, op,
+                                          ggml_metal_get_buffer_id(op->src[0]),
+                                          ggml_metal_get_buffer_id(op->src[1]),
+                                          ggml_metal_get_buffer_id(op))) {
+            if (op->src[0]->type == GGML_TYPE_PQ4_1) {
+                ggml_metal_op_concurrency_reset(ctx);
+                if (!ctx->mem_ranges) {
+                    ggml_metal_encoder_memory_barrier(enc);
+                }
+            }
+            return 1;
+        }
     }
 
     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
