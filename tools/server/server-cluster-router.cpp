@@ -341,8 +341,8 @@ struct cluster_stream_proxy_res : server_http_res {
 
         auto pipe = std::make_shared<server_pipe<msg_t>>();
         cli->set_connection_timeout(10, 0);
-        cli->set_write_timeout(timeout_read, 0);
-        cli->set_read_timeout(timeout_write, 0);
+        cli->set_read_timeout(timeout_read, 0);
+        cli->set_write_timeout(timeout_write, 0);
 
         this->status = 502;
         this->cleanup_pipes = [pipe, cli]() {
@@ -484,12 +484,19 @@ bool cluster_node_state_from_str(const std::string & raw, cluster_node_state & o
 //
 
 server_cluster_router::server_cluster_router(const common_params & params)
-    : listen_port_(params.port > 0 ? params.port : 8080)
+    : config_dir_(env_str("LLAMA_CLUSTER_CONFIG_DIR"))
+    , self_node_id_(env_str("LLAMA_CLUSTER_NODE_ID"))
+    , self_url_(env_str("LLAMA_CLUSTER_SELF_URL"))
+    , cluster_token_(env_str("LLAMA_CLUSTER_TOKEN"))
+    , listen_port_(params.port > 0 ? params.port : 8080)
     , timeout_read_(params.timeout_read > 0 ? params.timeout_read : 600)
-    , timeout_write_(params.timeout_write > 0 ? params.timeout_write : 600) {
+    , timeout_write_(params.timeout_write > 0 ? params.timeout_write : 600)
+    , cloud_dry_run_(env_bool("LLAMA_CLUSTER_CLOUD_DRY_RUN", false))
+    , cloud_allow_short_ttl_(env_bool("LLAMA_CLUSTER_CLOUD_ALLOW_SHORT_TTL", false))
+    , featherless_api_base_(env_str("LLAMA_FEATHERLESS_API_URL", "https://api.featherless.ai"))
+    , vastai_api_base_(env_str("LLAMA_VASTAI_API_URL", "https://console.vast.ai")) {
 
     // Config directory (defaults beside fast-cache.json, never touches shared NAS router json)
-    config_dir_ = env_str("LLAMA_CLUSTER_CONFIG_DIR");
     if (config_dir_.empty()) {
         fs::path fc_cfg(llama_fast_cache::default_node_config_path());
         config_dir_ = fc_cfg.has_parent_path() ? fc_cfg.parent_path().string() : ".";
@@ -498,7 +505,6 @@ server_cluster_router::server_cluster_router(const common_params & params)
     cloud_config_path_  = (fs::path(config_dir_) / "cloud-config.json").string();
     cloud_secrets_path_ = (fs::path(config_dir_) / "cloud-secrets.json").string();
 
-    self_node_id_ = env_str("LLAMA_CLUSTER_NODE_ID");
     if (self_node_id_.empty()) {
         self_node_id_ = server_db_machine_id();
     }
@@ -514,14 +520,12 @@ server_cluster_router::server_cluster_router(const common_params & params)
         self_node_id_ = "local-node";
     }
 
-    self_url_ = env_str("LLAMA_CLUSTER_SELF_URL");
     if (self_url_.empty()) {
         self_url_ = "http://127.0.0.1:" + std::to_string(listen_port_);
     } else {
         self_url_ = normalize_url(self_url_);
     }
 
-    cluster_token_ = env_str("LLAMA_CLUSTER_TOKEN");
     if (cluster_token_.empty() && !params.api_keys.empty()) {
         cluster_token_ = params.api_keys.front();
     }
@@ -539,11 +543,6 @@ server_cluster_router::server_cluster_router(const common_params & params)
             watchdog_interval_ms_ = std::max(200, std::stoi(wd_ms_env));
         } catch (...) {}
     }
-
-    cloud_dry_run_         = env_bool("LLAMA_CLUSTER_CLOUD_DRY_RUN", false);
-    cloud_allow_short_ttl_ = env_bool("LLAMA_CLUSTER_CLOUD_ALLOW_SHORT_TTL", false);
-    featherless_api_base_  = env_str("LLAMA_FEATHERLESS_API_URL", "https://api.featherless.ai");
-    vastai_api_base_       = env_str("LLAMA_VASTAI_API_URL", "https://console.vast.ai");
 
     // Seed self as a symmetric peer in the mesh
     {
@@ -607,11 +606,11 @@ server_cluster_router::~server_cluster_router() {
     shutdown();
 }
 
-std::string server_cluster_router::self_node_id() const {
+const std::string & server_cluster_router::self_node_id() const {
     return self_node_id_;
 }
 
-std::string server_cluster_router::self_url() const {
+const std::string & server_cluster_router::self_url() const {
     return self_url_;
 }
 
@@ -929,11 +928,12 @@ server_cluster_router::http_result server_cluster_router::peer_http_get(
     return out;
 }
 
-server_cluster_router::http_result server_cluster_router::peer_http_post(
+server_cluster_router::http_result server_cluster_router::peer_http_post_with_token(
     const std::string & base_url,
     const std::string & path,
     const std::string & body,
-    int timeout_sec) const {
+    const std::string & token,
+    int timeout_sec) {
     http_result out;
     const auto u = parse_http_url(base_url);
     if (!u.valid) {
@@ -942,8 +942,8 @@ server_cluster_router::http_result server_cluster_router::peer_http_post(
     }
 
     httplib::Headers hdrs;
-    if (!cluster_token_.empty()) {
-        hdrs.emplace("Authorization", "Bearer " + cluster_token_);
+    if (!token.empty()) {
+        hdrs.emplace("Authorization", "Bearer " + token);
     }
 
     const std::string full_path = u.base_path + path;
@@ -979,6 +979,14 @@ server_cluster_router::http_result server_cluster_router::peer_http_post(
         out.error = e.what();
     }
     return out;
+}
+
+server_cluster_router::http_result server_cluster_router::peer_http_post(
+    const std::string & base_url,
+    const std::string & path,
+    const std::string & body,
+    int timeout_sec) const {
+    return peer_http_post_with_token(base_url, path, body, cluster_token_, timeout_sec);
 }
 
 //
@@ -1350,9 +1358,10 @@ void server_cluster_router::broadcast_sync_async() {
         }
     }
     if (urls.empty()) return;
-    std::thread([this, urls = std::move(urls), payload_str = std::move(payload_str)]() {
+    std::string token = cluster_token_;
+    std::thread([urls = std::move(urls), payload_str = std::move(payload_str), token = std::move(token)]() {
         for (const auto & u : urls) {
-            peer_http_post(u, "/cluster/v1/sync", payload_str, 2);
+            peer_http_post_with_token(u, "/cluster/v1/sync", payload_str, token, 2);
         }
     }).detach();
 }
@@ -2676,13 +2685,16 @@ server_http_res_ptr server_cluster_router::handle_post_node_register(const serve
     if (node_id.empty() || !parse_http_url(url).valid) {
         return make_error_res(400, "'node_id' and valid 'url' are required");
     }
+    if (node_id == self_node_id_) {
+        return make_error_res(400, "cannot register self node_id");
+    }
 
     {
         std::lock_guard<std::mutex> lk(mesh_mtx_);
         auto & p = peers_[node_id];
         p.node_id = node_id;
         p.url = url;
-        p.is_self = (node_id == self_node_id_);
+        p.is_self = false;
         p.ephemeral = body.value("ephemeral", true);
         p.cloud_worker = body.value("cloud_worker", false);
         p.cloud_instance_id = body.value("cloud_instance_id", std::string());

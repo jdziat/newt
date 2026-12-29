@@ -103,7 +103,7 @@ def start_mock_peer(state: MockPeerState, expected_token: str = ""):
     port = free_port()
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):
+        def log_message(self, format, *args):  # pylint: disable=redefined-builtin
             pass
 
         def _send_json(self, code: int, obj):
@@ -128,7 +128,7 @@ def start_mock_peer(state: MockPeerState, expected_token: str = ""):
                 return False
             return True
 
-        def do_GET(self):
+        def handle_get(self):
             if not self._check_auth():
                 return
             if self.path == "/health":
@@ -182,7 +182,7 @@ def start_mock_peer(state: MockPeerState, expected_token: str = ""):
             else:
                 self._send_json(404, {"error": {"message": f"unknown path {self.path}"}})
 
-        def do_POST(self):
+        def handle_post(self):
             if not self._check_auth():
                 return
             length = int(self.headers.get("Content-Length", "0"))
@@ -257,6 +257,9 @@ def start_mock_peer(state: MockPeerState, expected_token: str = ""):
             else:
                 self._send_json(404, {"error": {"message": f"unknown POST {self.path}"}})
 
+        do_GET = handle_get
+        do_POST = handle_post
+
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -268,7 +271,7 @@ def start_mock_vastai():
     state = {"launches": [], "destroys": []}
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):
+        def log_message(self, format, *args):  # pylint: disable=redefined-builtin
             pass
 
         def _send_json(self, code: int, obj):
@@ -282,7 +285,7 @@ def start_mock_vastai():
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        def do_POST(self):
+        def handle_post(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             state["launches"].append(body)
@@ -308,9 +311,12 @@ def start_mock_vastai():
                 "status": "running",
             })
 
-        def do_DELETE(self):
+        def handle_delete(self):
             state["destroys"].append(self.path)
             self._send_json(200, {"destroyed": True})
+
+        do_POST = handle_post
+        do_DELETE = handle_delete
 
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -319,7 +325,7 @@ def start_mock_vastai():
 
 
 def main():
-    bin_path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/llama-cluster-cluster/build-track4/bin/llama-server"
+    bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/bin/llama-server"
     assert os.path.isfile(bin_path), f"llama-server binary not found at {bin_path}"
 
     GIB = 1024 ** 3
@@ -713,9 +719,14 @@ def main():
         )
         assert code == 429, f"Expected 429 for max_instances=1 cap, got {code}"
 
-        # Wait ~2.6s for background watchdog to enforce idle_ttl_sec=2 auto-destroy!
-        time.sleep(2.7)
-        code, _, insts = http_json(f"{base_url}/cluster/v1/cloud/instances", headers=auth_hdr)
+        # Poll until background watchdog enforces idle_ttl_sec=2 auto-destroy
+        insts = {}
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            code, _, insts = http_json(f"{base_url}/cluster/v1/cloud/instances", headers=auth_hdr)
+            if code == 200 and insts.get("active_count") == 0:
+                break
+            time.sleep(0.15)
         assert code == 200 and insts["active_count"] == 0, f"Watchdog failed to auto-destroy idle instance: {insts}"
         destroyed_rec = next(i for i in insts["instances"] if i["id"] == inst_id)
         assert destroyed_rec["status"] == "destroyed" and destroyed_rec["destroy_reason"] == "idle_ttl_expired"

@@ -191,8 +191,8 @@ public:
     void cloud_watchdog_tick();
 
     // Self identity accessors
-    std::string self_node_id() const;
-    std::string self_url() const;
+    const std::string & self_node_id() const;
+    const std::string & self_url() const;
 
     // Pure selection helper (public for unit testability)
     cluster_route_decision select_route(
@@ -277,6 +277,7 @@ private:
     };
     http_result peer_http_get(const std::string & base_url, const std::string & path, int timeout_sec = 2) const;
     http_result peer_http_post(const std::string & base_url, const std::string & path, const std::string & body, int timeout_sec = 30) const;
+    static http_result peer_http_post_with_token(const std::string & base_url, const std::string & path, const std::string & body, const std::string & token, int timeout_sec = 30);
 
     // Helpers - routing, auto-load, proxying
     bool        can_node_load_safely_locked(const cluster_peer_info & peer, const std::string & model, uint64_t model_size_bytes, std::string & reject_reason) const;
