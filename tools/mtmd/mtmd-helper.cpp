@@ -132,6 +132,16 @@ int32_t mtmd_helper_decode_image_chunk(
     int n_pos_per_embd = mtmd_decode_use_mrope(ctx) ? 4 : 1;
 
     int32_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
+    bool visionzip_applied = false;
+    if (chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE &&
+        !mtmd_decode_use_mrope(ctx) &&
+        encoded_embd == mtmd_get_output_embd(ctx)) {
+        const size_t enc_n_tokens = mtmd_get_output_n_tokens(ctx);
+        if (enc_n_tokens > 0 && enc_n_tokens < (size_t) n_tokens) {
+            n_tokens = (int32_t) enc_n_tokens;
+            visionzip_applied = true;
+        }
+    }
     int32_t i_batch = 0;
     int32_t n_img_batches = (n_tokens + n_batch - 1) / n_batch;
     decode_embd_batch batch_embd(encoded_embd, n_tokens, n_pos_per_embd, n_mmproj_embd);
@@ -201,7 +211,7 @@ int32_t mtmd_helper_decode_image_chunk(
         i_batch++;
     }
 
-    n_past += mtmd_input_chunk_get_n_pos(chunk);
+    n_past += visionzip_applied ? (llama_pos) n_tokens : mtmd_input_chunk_get_n_pos(chunk);
     *new_n_past = n_past;
 
     return 0;

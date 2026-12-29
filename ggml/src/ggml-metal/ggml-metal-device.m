@@ -156,7 +156,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(NEWT_MUL_MM_TENSOR, newt_mul_mm_tensor)\
     X(NEWT_QUANT,      newt_quant)     \
     X(NEWT_MODELS,     newt_models)    \
-    X(STATEQUANT,      statequant)
+    X(STATEQUANT,      statequant)     \
+    X(LTX2_SPARSE_ATTN, ltx2_sparse_attn)
 
 enum ggml_metal_lib_kind {
 #define X(e, s) GGML_METAL_LIB_##e,

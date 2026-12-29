@@ -1504,6 +1504,20 @@ LLAMA_API struct ggml_tensor * llama_video_diffusion_denoise_step_sliced(
     float cfg_scale,
     int num_slices);
 
+// Request-scoped LTX-2.5 TaylorSeer profile & telemetry (zero global mutable state).
+// `profile` matches enum ltx2_taylor_profile (0=off, 1=quality, 2=balanced, 3=turbo).
+LLAMA_API int llama_video_diffusion_set_taylor_profile(
+    struct llama_video_ctx * ctx,
+    int profile);
+LLAMA_API int llama_video_diffusion_get_taylor_profile(
+    const struct llama_video_ctx * ctx);
+LLAMA_API bool llama_video_diffusion_get_last_taylor_telemetry(
+    const struct llama_video_ctx * ctx,
+    int   * n_steps,
+    int   * steps_computed,
+    int   * steps_extrapolated,
+    float * effective_speedup_est);
+
 #ifdef __cplusplus
 }
 #endif

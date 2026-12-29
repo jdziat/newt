@@ -446,6 +446,9 @@ struct llama_video_ctx {
     int     carry_lw = 0, carry_lh = 0, carry_c = 0, carry_af = 0;  // geometry
     int     carry_w = 0, carry_h = 0, carry_fps = 0;
     bool    continue_staged = false;
+    // Request-scoped LTX-2.5 TaylorSeer profile & last-run telemetry (zero global mutable state).
+    int     taylor_profile = -1; // -1 => defer to LLAMA_LTX2_TAYLOR_PROFILE env var
+    struct ltx2_taylor_telemetry last_taylor_telemetry = { 0, 0, 0, 1.0f };
     // STOP MUST REACH THE RENDER. /v1/videos/cancel used to acknowledge a
     // cancellation the video loop could not observe: the route cancelled the
     // IMAGE diffusion context, and nothing here ever looked. Set by
@@ -9877,10 +9880,21 @@ static struct llama_video * ltx2_txt2vid(
             }
         };
 
+        // Request-scoped TaylorSeer state for this segment's denoising loop.
+        const enum ltx2_taylor_profile active_taylor_prof =
+            (ctx->taylor_profile >= (int) LTX2_TAYLOR_OFF && ctx->taylor_profile <= (int) LTX2_TAYLOR_TURBO)
+            ? (enum ltx2_taylor_profile) ctx->taylor_profile
+            : ltx2_taylor_profile_from_env();
+        const struct ltx2_taylor_config taylor_cfg = ltx2_taylor_config_for_profile(active_taylor_prof);
+        struct ltx2_taylor_state * taylor_st = (taylor_cfg.order > 0)
+            ? ltx2_taylor_state_create(taylor_cfg, steps, nv, na)
+            : nullptr;
+
         for (int i = 0; i < steps; i++) {
             if (ctx->cancel_requested->load(std::memory_order_relaxed)) {
                 fprintf(stderr, "%s: cancelled at segment %d/%d step %d/%d\n",
                         __func__, seg + 1, n_segments, i, steps);
+                ltx2_taylor_state_free(taylor_st);
                 ggml_free(gctx);
                 return nullptr;
             }
@@ -9897,88 +9911,93 @@ static struct llama_video * ltx2_txt2vid(
             memcpy(vel_v->data, seg_v->data, nv * sizeof(float));
             memcpy(vel_a->data, seg_a->data, na * sizeof(float));
             prof.lap("denoise: host latent math");
-            // The ranges carry EVERY latent the host holds clean this step: the
-            // in-place keyframe pins AND the conditioned head (carried latents
-            // or the img2vid frame). Passing only the pins told the model the
-            // clean head sat at the current sigma, and every reference render
-            // that continued a tail burst into saturated red at the first free
-            // latent after it (2026-09-29). The non-keyframe branch below
-            // passes the same head as n_cond_v; RePaint mode re-noises the
-            // head, so it holds nothing at timestep 0 there.
-            int64_t kf_f0[4], kf_f1[4];
-            int kf_nr = 0;
-            if (kf_active) {
-                std::vector<int64_t> pin_lf;
-                for (const auto & kp : kf_pins) { pin_lf.push_back(kp.lf); }
-                kf_nr = ltx2_segment_cond_ranges((conditioned && !cond_pin) ? n_cond_v : 0,
-                                                 pin_lf.data(), (int) pin_lf.size(), kf_f0, kf_f1, 4);
+
+            // TaylorSeer step forecasting: skip full DiT forward (both cond + CFG uncond)
+            // on non-anchor intermediate steps while preserving strict anchors (0, 1, [2], N-1).
+            bool taylor_extrapolated = false;
+            if (taylor_st && !ltx2_taylor_state_should_compute(taylor_st, i)) {
+                taylor_extrapolated = ltx2_taylor_state_forecast(
+                    taylor_st, i, sigma[(size_t) i],
+                    (float *) vel_v->data, nv,
+                    (float *) vel_a->data, na);
             }
-            // Keyframe-token tail: stage [generated head | clean keyframe
-            // latents] into the extended tensor, run the model there, and take
-            // only the head's velocity back. The tail's "velocity" is
-            // discarded -- those tokens exist to be ATTENDED, not denoised.
-            const size_t head_bytes = nv * sizeof(float);
-            auto stage_ext = [&](struct ggml_tensor * dst, const void * head) {
-                memcpy(dst->data, head, head_bytes);
-                float * tail = (float *) dst->data + nv;
-                for (size_t k = 0; k < kf_tail_data.size(); k++) {
-                    memcpy(tail + k * vf_stride, kf_tail_data[k].data(),
-                           kf_tail_data[k].size() * sizeof(float));
+
+            if (!taylor_extrapolated) {
+                int64_t kf_f0[4], kf_f1[4];
+                int kf_nr = 0;
+                if (kf_active) {
+                    std::vector<int64_t> pin_lf;
+                    for (const auto & kp : kf_pins) { pin_lf.push_back(kp.lf); }
+                    kf_nr = ltx2_segment_cond_ranges((conditioned && !cond_pin) ? n_cond_v : 0,
+                                                     pin_lf.data(), (int) pin_lf.size(), kf_f0, kf_f1, 4);
                 }
-            };
-            bool step_ok;
-            if (kf_active && KF_T > 0) {
-                stage_ext(ext_v, seg_v->data);
-                step_ok = ltx2_denoise_step_cond_ranges(m, ext_v, vel_a, cond_v, cond_a,
-                                                        sigma[(size_t) i], kf_f0, kf_f1, kf_nr,
-                                                        kf_tail_px.data(), (int) KF_T);
-                if (step_ok) { memcpy(vel_v->data, ext_v->data, head_bytes); }
-            } else if (kf_active) {
-                step_ok = ltx2_denoise_step_cond_ranges(m, vel_v, vel_a, cond_v, cond_a,
-                                                        sigma[(size_t) i], kf_f0, kf_f1, kf_nr,
-                                                        nullptr, 0);
-            } else {
-                step_ok = ltx2_denoise_step_cond(m, vel_v, vel_a, cond_v, cond_a, sigma[(size_t) i],
-                                        (conditioned && !cond_pin) ? (int) n_cond_v : 0);
-            }
-            if (!step_ok) {
-                fprintf(stderr, "%s: denoise step %d/%d of segment %d/%d failed at sigma %.5f\n",
-                        __func__, i + 1, steps, seg + 1, n_segments, (double) sigma[(size_t) i]);
-                ggml_free(gctx);
-                return nullptr;
-            }
-            if (use_cfg) {
-                // Same latent, unconditional text: v = v_u + s * (v_c - v_u),
-                // applied to BOTH streams -- the reference guides the joint
-                // video+audio prediction, not video alone.
-                memcpy(vel_v_u->data, seg_v->data, nv * sizeof(float));
-                memcpy(vel_a_u->data, seg_a->data, na * sizeof(float));
-                bool u_ok;
+                const size_t head_bytes = nv * sizeof(float);
+                auto stage_ext = [&](struct ggml_tensor * dst, const void * head) {
+                    memcpy(dst->data, head, head_bytes);
+                    float * tail = (float *) dst->data + nv;
+                    for (size_t k = 0; k < kf_tail_data.size(); k++) {
+                        memcpy(tail + k * vf_stride, kf_tail_data[k].data(),
+                               kf_tail_data[k].size() * sizeof(float));
+                    }
+                };
+                bool step_ok;
                 if (kf_active && KF_T > 0) {
-                    stage_ext(ext_vu, seg_v->data);
-                    u_ok = ltx2_denoise_step_cond_ranges(m, ext_vu, vel_a_u, uncond_v, uncond_a,
-                                                         sigma[(size_t) i], kf_f0, kf_f1, kf_nr,
-                                                         kf_tail_px.data(), (int) KF_T);
-                    if (u_ok) { memcpy(vel_v_u->data, ext_vu->data, head_bytes); }
+                    stage_ext(ext_v, seg_v->data);
+                    step_ok = ltx2_denoise_step_cond_ranges(m, ext_v, vel_a, cond_v, cond_a,
+                                                            sigma[(size_t) i], kf_f0, kf_f1, kf_nr,
+                                                            kf_tail_px.data(), (int) KF_T);
+                    if (step_ok) { memcpy(vel_v->data, ext_v->data, head_bytes); }
                 } else if (kf_active) {
-                    u_ok = ltx2_denoise_step_cond_ranges(m, vel_v_u, vel_a_u, uncond_v, uncond_a,
-                                                         sigma[(size_t) i], kf_f0, kf_f1, kf_nr,
-                                                         nullptr, 0);
+                    step_ok = ltx2_denoise_step_cond_ranges(m, vel_v, vel_a, cond_v, cond_a,
+                                                            sigma[(size_t) i], kf_f0, kf_f1, kf_nr,
+                                                            nullptr, 0);
                 } else {
-                    u_ok = ltx2_denoise_step_cond(m, vel_v_u, vel_a_u, uncond_v, uncond_a,
-                                            sigma[(size_t) i],
+                    step_ok = ltx2_denoise_step_cond(m, vel_v, vel_a, cond_v, cond_a, sigma[(size_t) i],
                                             (conditioned && !cond_pin) ? (int) n_cond_v : 0);
                 }
-                if (!u_ok) {
-                    fprintf(stderr, "%s: CFG unconditional step %d/%d failed at sigma %.5f\n",
-                            __func__, i + 1, steps, (double) sigma[(size_t) i]);
+                if (!step_ok) {
+                    fprintf(stderr, "%s: denoise step %d/%d of segment %d/%d failed at sigma %.5f\n",
+                            __func__, i + 1, steps, seg + 1, n_segments, (double) sigma[(size_t) i]);
+                    ltx2_taylor_state_free(taylor_st);
                     ggml_free(gctx);
                     return nullptr;
                 }
-                float * vc = (float *) vel_v->data; const float * vu = (const float *) vel_v_u->data;
-                for (size_t k = 0; k < nv; k++) { vc[k] = vu[k] + cfg_scale * (vc[k] - vu[k]); }
-                float * ac2 = (float *) vel_a->data; const float * au = (const float *) vel_a_u->data;
-                for (size_t k = 0; k < na; k++) { ac2[k] = au[k] + cfg_scale * (ac2[k] - au[k]); }
+                if (use_cfg) {
+                    memcpy(vel_v_u->data, seg_v->data, nv * sizeof(float));
+                    memcpy(vel_a_u->data, seg_a->data, na * sizeof(float));
+                    bool u_ok;
+                    if (kf_active && KF_T > 0) {
+                        stage_ext(ext_vu, seg_v->data);
+                        u_ok = ltx2_denoise_step_cond_ranges(m, ext_vu, vel_a_u, uncond_v, uncond_a,
+                                                             sigma[(size_t) i], kf_f0, kf_f1, kf_nr,
+                                                             kf_tail_px.data(), (int) KF_T);
+                        if (u_ok) { memcpy(vel_v_u->data, ext_vu->data, head_bytes); }
+                    } else if (kf_active) {
+                        u_ok = ltx2_denoise_step_cond_ranges(m, vel_v_u, vel_a_u, uncond_v, uncond_a,
+                                                             sigma[(size_t) i], kf_f0, kf_f1, kf_nr,
+                                                             nullptr, 0);
+                    } else {
+                        u_ok = ltx2_denoise_step_cond(m, vel_v_u, vel_a_u, uncond_v, uncond_a,
+                                                sigma[(size_t) i],
+                                                (conditioned && !cond_pin) ? (int) n_cond_v : 0);
+                    }
+                    if (!u_ok) {
+                        fprintf(stderr, "%s: CFG unconditional step %d/%d failed at sigma %.5f\n",
+                                __func__, i + 1, steps, (double) sigma[(size_t) i]);
+                        ltx2_taylor_state_free(taylor_st);
+                        ggml_free(gctx);
+                        return nullptr;
+                    }
+                    float * vc = (float *) vel_v->data; const float * vu = (const float *) vel_v_u->data;
+                    for (size_t k = 0; k < nv; k++) { vc[k] = vu[k] + cfg_scale * (vc[k] - vu[k]); }
+                    float * ac2 = (float *) vel_a->data; const float * au = (const float *) vel_a_u->data;
+                    for (size_t k = 0; k < na; k++) { ac2[k] = au[k] + cfg_scale * (ac2[k] - au[k]); }
+                }
+                if (taylor_st) {
+                    ltx2_taylor_state_record(taylor_st, i, sigma[(size_t) i],
+                                             (const float *) vel_v->data, nv,
+                                             (const float *) vel_a->data, na);
+                }
             }
             prof.lap("DiT step");
             const float dt = sigma[(size_t) i] - sigma[(size_t) i + 1];
@@ -10061,6 +10080,29 @@ static struct llama_video * ltx2_txt2vid(
                     num_frames, seg * steps + i + 1, steps * n_segments,
                     ctx->progress_callback_user_data);
             }
+        }
+        // Record request-scoped TaylorSeer telemetry for this segment and free state.
+        if (seg == 0) {
+            ctx->last_taylor_telemetry = { 0, 0, 0, 1.0f };
+        }
+        if (taylor_st) {
+            const struct ltx2_taylor_telemetry seg_tel = ltx2_taylor_state_telemetry(taylor_st);
+            ctx->last_taylor_telemetry.n_steps            += seg_tel.n_steps;
+            ctx->last_taylor_telemetry.steps_computed     += seg_tel.steps_computed;
+            ctx->last_taylor_telemetry.steps_extrapolated += seg_tel.steps_extrapolated;
+            ltx2_taylor_state_free(taylor_st);
+            taylor_st = nullptr;
+        } else {
+            ctx->last_taylor_telemetry.n_steps        += steps;
+            ctx->last_taylor_telemetry.steps_computed += steps;
+        }
+        {
+            const int tot = ctx->last_taylor_telemetry.steps_computed + ctx->last_taylor_telemetry.steps_extrapolated;
+            ctx->last_taylor_telemetry.effective_speedup_est =
+                (ctx->last_taylor_telemetry.steps_computed > 0 && tot > 0)
+                    ? ((float) tot / (float) ctx->last_taylor_telemetry.steps_computed)
+                    : 1.0f;
+            ltx2_set_taylor_telemetry(m, ctx->last_taylor_telemetry);
         }
         // HOW HARD THE CONSTRAINT HAD TO PULL, measured just before it is
         // applied exactly. `seg_v`'s head is what the model produced for the
@@ -12630,4 +12672,33 @@ struct ggml_tensor * llama_video_diffusion_denoise_step_sliced(
     }
 
     return prev_latents;
+}
+
+int llama_video_diffusion_set_taylor_profile(
+    struct llama_video_ctx * ctx,
+    int profile) {
+    if (!ctx) { return -1; }
+    if (profile < -1 || profile > (int) LTX2_TAYLOR_TURBO) { return -1; }
+    ctx->taylor_profile = profile;
+    return 0;
+}
+
+int llama_video_diffusion_get_taylor_profile(
+    const struct llama_video_ctx * ctx) {
+    if (!ctx) { return -1; }
+    return ctx->taylor_profile;
+}
+
+bool llama_video_diffusion_get_last_taylor_telemetry(
+    const struct llama_video_ctx * ctx,
+    int   * n_steps,
+    int   * steps_computed,
+    int   * steps_extrapolated,
+    float * effective_speedup_est) {
+    if (!ctx) { return false; }
+    if (n_steps)               { *n_steps               = ctx->last_taylor_telemetry.n_steps; }
+    if (steps_computed)        { *steps_computed        = ctx->last_taylor_telemetry.steps_computed; }
+    if (steps_extrapolated)    { *steps_extrapolated    = ctx->last_taylor_telemetry.steps_extrapolated; }
+    if (effective_speedup_est) { *effective_speedup_est = ctx->last_taylor_telemetry.effective_speedup_est; }
+    return true;
 }

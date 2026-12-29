@@ -5,8 +5,12 @@
 
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
+#include "kiln-kernels-ltx2-sparse.hpp"
+#include "sageattn3-fp4.cuh"
 
 #include <algorithm>
+#include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +18,7 @@
 #include <cctype>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 
@@ -1189,6 +1194,553 @@ bool ltx2_gpu_run(struct ltx2_gpu_state & g,
             t->data   = nullptr;
             t->buffer = nullptr;
         }
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Platform LTX-2.5 3D Block-Sparse & SageAttention3 FP4 Dispatch
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::mutex                 g_ltx2_attn_telem_mtx;
+struct ltx2_attn_telemetry g_ltx2_attn_telem = {};
+
+// Unsigned FP8 E4M3FN decode matching NVFP4 / SageAttention3 micro-scale layout.
+static inline float ltx2_ue4m3_to_f32(uint8_t u) {
+    if (u == 0 || u == 0x7Fu) {
+        return 0.0f;
+    }
+    const int exp = (u >> 3) & 0x0F;
+    const int man = u & 0x07;
+    if (exp == 0) {
+        return std::ldexp((float) man, -9);
+    }
+    return std::ldexp(1.0f + (float) man * 0.125f, exp - 7);
+}
+
+// Unsigned FP8 E4M3FN encode from positive FP32 scale in [0, 448].
+static inline uint8_t ltx2_f32_to_ue4m3(float x) {
+    if (!(x > 0.0f)) {
+        return 0u;
+    }
+    if (x >= 448.0f) {
+        return 0x7Eu;
+    }
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const int fp32_exp = (int) ((bits >> 23) & 0xFFu) - 127;
+    const int fp32_man = (int) ((bits >> 20) & 0x07u);
+    const int ue_exp   = fp32_exp + 7;
+    if (ue_exp <= 0) {
+        int sub = (int) (x * 512.0f + 0.5f);
+        sub = std::max(0, std::min(7, sub));
+        return (uint8_t) sub;
+    }
+    const int round_bit = (int) ((bits >> 19) & 1u);
+    int man = fp32_man + round_bit;
+    int exp = ue_exp;
+    if (man > 7) {
+        man = 0;
+        exp += 1;
+    }
+    if (exp >= 15) {
+        return 0x7Eu;
+    }
+    return (uint8_t) ((exp << 3) | man);
+}
+
+static inline uint8_t ltx2_f32_to_e2m1(float v) {
+    const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    const float a = std::fabs(v);
+    uint8_t code;
+    if      (a < 0.25f) code = 0u;
+    else if (a < 0.75f) code = 1u;
+    else if (a < 1.25f) code = 2u;
+    else if (a < 1.75f) code = 3u;
+    else if (a < 2.50f) code = 4u;
+    else if (a < 3.50f) code = 5u;
+    else if (a < 5.00f) code = 6u;
+    else                code = 7u;
+    return sign | code;
+}
+
+static inline float ltx2_e2m1_to_f32(uint8_t code) {
+    static constexpr float kLut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return kLut[code & 0x0Fu];
+}
+
+// Microscaled FP4 (E2M1 + per-16 FP8 E4M3FN scale) dot product for one 16-element chunk.
+static inline float ltx2_dot16_sage3_fp4(const float * q16, const float * k16) {
+    float qmax = 0.0f;
+    float kmax = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        qmax = std::max(qmax, std::fabs(q16[i]));
+        kmax = std::max(kmax, std::fabs(k16[i]));
+    }
+    const uint8_t qs_u8 = ltx2_f32_to_ue4m3(qmax / 6.0f);
+    const uint8_t ks_u8 = ltx2_f32_to_ue4m3(kmax / 6.0f);
+    const float qs = ltx2_ue4m3_to_f32(qs_u8);
+    const float ks = ltx2_ue4m3_to_f32(ks_u8);
+    if (qs == 0.0f || ks == 0.0f) {
+        return 0.0f;
+    }
+    const float qinv = 1.0f / qs;
+    const float kinv = 1.0f / ks;
+    float acc = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t qn = ltx2_f32_to_e2m1(q16[i] * qinv);
+        const uint8_t kn = ltx2_f32_to_e2m1(k16[i] * kinv);
+        acc += ltx2_e2m1_to_f32(qn) * ltx2_e2m1_to_f32(kn);
+    }
+    return acc * (qs * ks);
+}
+
+// Fused tiled SageAttention3 FP4 / FP32 Light Forcing 3D block-sparse online-softmax kernel
+// with native guard-frame / conditioning `attn_mask` support (zero silent fallback).
+static bool ltx2_fused_sparse_online_softmax_host(
+        const float   * q,
+        const float   * k,
+        const float   * v,
+        const float   * attn_mask,
+        const uint8_t * block_mask,
+        float         * out,
+        int             batch,
+        int             n_heads,
+        int             seq_q,
+        int             seq_kv,
+        int             head_dim,
+        int             block_q,
+        int             block_kv,
+        int             n_guard_tokens,
+        float           scale,
+        bool            use_fp4_qk,
+        uint64_t      * blocks_eval_out,
+        uint64_t      * blocks_total_out) {
+    const int bq   = block_q  > 0 ? block_q  : 16;
+    const int bk   = block_kv > 0 ? block_kv : 16;
+    const int n_qb = (seq_q  + bq - 1) / bq;
+    const int n_kb = (seq_kv + bk - 1) / bk;
+    const int n_d16 = head_dim / 16;
+
+    std::vector<float> acc((size_t) head_dim);
+    uint64_t blk_eval  = 0;
+    uint64_t blk_total = 0;
+
+    for (int b = 0; b < batch; ++b) {
+        for (int h = 0; h < n_heads; ++h) {
+            const size_t bh_q  = ((size_t) b * (size_t) n_heads + (size_t) h) * (size_t) seq_q  * (size_t) head_dim;
+            const size_t bh_kv = ((size_t) b * (size_t) n_heads + (size_t) h) * (size_t) seq_kv * (size_t) head_dim;
+
+            const float * q_bh = q + bh_q;
+            const float * k_bh = k + bh_kv;
+            const float * v_bh = v + bh_kv;
+            float       * o_bh = out + bh_q;
+
+            for (int qb = 0; qb < n_qb; ++qb) {
+                const int q_start = qb * bq;
+                const int q_end   = std::min(q_start + bq, seq_q);
+
+                for (int kb = 0; kb < n_kb; ++kb) {
+                    blk_total++;
+                    const int k_start = kb * bk;
+                    const bool guard  = (k_start < n_guard_tokens);
+                    if (!guard && block_mask && block_mask[(size_t) qb * (size_t) n_kb + (size_t) kb] == 0u) {
+                        continue;
+                    }
+                    blk_eval++;
+                }
+
+                for (int qi = q_start; qi < q_end; ++qi) {
+                    std::fill(acc.begin(), acc.end(), 0.0f);
+                    float m_i = -FLT_MAX;
+                    float l_i = 0.0f;
+                    const float * qr = q_bh + (size_t) qi * (size_t) head_dim;
+
+                    for (int kb = 0; kb < n_kb; ++kb) {
+                        const int k_start = kb * bk;
+                        const int k_end   = std::min(k_start + bk, seq_kv);
+                        const bool guard  = (k_start < n_guard_tokens);
+                        if (!guard && block_mask && block_mask[(size_t) qb * (size_t) n_kb + (size_t) kb] == 0u) {
+                            continue;
+                        }
+
+                        for (int ki = k_start; ki < k_end; ++ki) {
+                            float mv = 0.0f;
+                            if (attn_mask) {
+                                mv = attn_mask[(size_t) qi * (size_t) seq_kv + (size_t) ki];
+                                if (!std::isfinite(mv) || mv <= -1.0e8f) {
+                                    continue;
+                                }
+                            }
+                            const float * kr = k_bh + (size_t) ki * (size_t) head_dim;
+                            const float * vr = v_bh + (size_t) ki * (size_t) head_dim;
+
+                            float dot = 0.0f;
+                            if (use_fp4_qk) {
+                                for (int blk = 0; blk < n_d16; ++blk) {
+                                    dot += ltx2_dot16_sage3_fp4(qr + blk * 16, kr + blk * 16);
+                                }
+                                for (int d = n_d16 * 16; d < head_dim; ++d) {
+                                    dot += qr[d] * kr[d];
+                                }
+                            } else {
+                                for (int d = 0; d < head_dim; ++d) {
+                                    dot += qr[d] * kr[d];
+                                }
+                            }
+
+                            const float s     = dot * scale + mv;
+                            const float m_new = std::max(m_i, s);
+                            const float alpha = (l_i > 0.0f) ? std::exp(m_i - m_new) : 0.0f;
+                            const float p     = std::exp(s - m_new);
+                            for (int d = 0; d < head_dim; ++d) {
+                                acc[d] = acc[d] * alpha + p * vr[d];
+                            }
+                            l_i = l_i * alpha + p;
+                            m_i = m_new;
+                        }
+                    }
+
+                    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+                    float * orow = o_bh + (size_t) qi * (size_t) head_dim;
+                    for (int d = 0; d < head_dim; ++d) {
+                        orow[d] = acc[d] * inv_l;
+                    }
+                }
+            }
+        }
+    }
+
+    if (blocks_eval_out)  { *blocks_eval_out  = blk_eval; }
+    if (blocks_total_out) { *blocks_total_out = blk_total; }
+    return true;
+}
+
+} // namespace
+
+void ltx2_attn_telemetry_reset(void) {
+    std::lock_guard<std::mutex> lk(g_ltx2_attn_telem_mtx);
+    g_ltx2_attn_telem = {};
+}
+
+struct ltx2_attn_telemetry ltx2_attn_telemetry_get(void) {
+    std::lock_guard<std::mutex> lk(g_ltx2_attn_telem_mtx);
+    return g_ltx2_attn_telem;
+}
+
+enum ltx2_attn_backend ltx2_pick_attn_backend(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return LTX2_ATTN_BACKEND_CPU;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const char * rname = reg ? ggml_backend_reg_name(reg) : "";
+    const char * dname = ggml_backend_dev_name(dev);
+    if (rname && !std::strcmp(rname, "CUDA")) {
+        return LTX2_ATTN_BACKEND_CUDA;
+    }
+    if ((rname && !std::strcmp(rname, "KILN")) || (dname && !std::strncmp(dname, "KILN", 6))) {
+        return LTX2_ATTN_BACKEND_KILN;
+    }
+    if (rname && !std::strcmp(rname, "Metal")) {
+        return LTX2_ATTN_BACKEND_METAL;
+    }
+    return LTX2_ATTN_BACKEND_CPU;
+}
+
+bool ltx2_build_3d_block_mask(const float * q,
+                              const float * k,
+                              int seq_q,
+                              int seq_kv,
+                              int head_dim,
+                              const struct ltx2_sparse_3d_config & cfg,
+                              std::vector<uint8_t> & block_mask_out) {
+    if (seq_q <= 0 || seq_kv <= 0 || head_dim <= 0) {
+        return false;
+    }
+    const int bq   = cfg.block_q  > 0 ? cfg.block_q  : 16;
+    const int bk   = cfg.block_kv > 0 ? cfg.block_kv : 16;
+    const int n_qb = (seq_q  + bq - 1) / bq;
+    const int n_kb = (seq_kv + bk - 1) / bk;
+
+    block_mask_out.assign((size_t) n_qb * (size_t) n_kb, 0u);
+
+    const int spatial = std::max(1, cfg.height) * std::max(1, cfg.width);
+    const int guard_tokens = std::max(0, cfg.n_guard_frames) * spatial;
+
+    // Pooled block centroids for Sparse VideoGen2 top-k block ranking when q & k are supplied
+    std::vector<float> q_cent;
+    std::vector<float> k_cent;
+    const bool use_centroid = (q != nullptr && k != nullptr && cfg.topk_ratio > 0.0f && cfg.topk_ratio < 1.0f);
+    if (use_centroid) {
+        q_cent.assign((size_t) n_qb * (size_t) head_dim, 0.0f);
+        k_cent.assign((size_t) n_kb * (size_t) head_dim, 0.0f);
+        for (int qb = 0; qb < n_qb; ++qb) {
+            const int s0 = qb * bq;
+            const int s1 = std::min(s0 + bq, seq_q);
+            const float inv = 1.0f / (float) (s1 - s0);
+            float * dst = q_cent.data() + (size_t) qb * (size_t) head_dim;
+            for (int s = s0; s < s1; ++s) {
+                const float * src = q + (size_t) s * (size_t) head_dim;
+                for (int d = 0; d < head_dim; ++d) { dst[d] += src[d] * inv; }
+            }
+        }
+        for (int kb = 0; kb < n_kb; ++kb) {
+            const int s0 = kb * bk;
+            const int s1 = std::min(s0 + bk, seq_kv);
+            const float inv = 1.0f / (float) (s1 - s0);
+            float * dst = k_cent.data() + (size_t) kb * (size_t) head_dim;
+            for (int s = s0; s < s1; ++s) {
+                const float * src = k + (size_t) s * (size_t) head_dim;
+                for (int d = 0; d < head_dim; ++d) { dst[d] += src[d] * inv; }
+            }
+        }
+    }
+
+    const int topk_budget = std::max(1, (int) std::ceil((double) n_kb * (double) std::clamp(cfg.topk_ratio, 0.0f, 1.0f)));
+
+    for (int qb = 0; qb < n_qb; ++qb) {
+        const int q_tok_mid = std::min(seq_q - 1, qb * bq + bq / 2);
+        const int q_frame   = q_tok_mid / spatial;
+
+        int active_count = 0;
+        std::vector<std::pair<float, int>> candidates;
+        candidates.reserve((size_t) n_kb);
+
+        for (int kb = 0; kb < n_kb; ++kb) {
+            const int k_start   = kb * bk;
+            const int k_tok_mid = std::min(seq_kv - 1, k_start + bk / 2);
+            const int k_frame   = k_tok_mid / spatial;
+
+            // 1. Guard/conditioning frames are ALWAYS attended.
+            // 2. Local Light Forcing 3D spatio-temporal window is ALWAYS attended.
+            // 3. Full topk_ratio >= 1.0 activates all blocks.
+            const bool is_guard = (k_start < guard_tokens);
+            const bool is_local = (cfg.temporal_window < 0) || (std::abs(q_frame - k_frame) <= cfg.temporal_window);
+            if (is_guard || is_local || cfg.topk_ratio >= 1.0f) {
+                block_mask_out[(size_t) qb * (size_t) n_kb + (size_t) kb] = 1u;
+                active_count++;
+            } else if (use_centroid) {
+                const float * qc = q_cent.data() + (size_t) qb * (size_t) head_dim;
+                const float * kc = k_cent.data() + (size_t) kb * (size_t) head_dim;
+                float sim = 0.0f;
+                for (int d = 0; d < head_dim; ++d) { sim += qc[d] * kc[d]; }
+                candidates.push_back({ sim, kb });
+            }
+        }
+
+        if (use_centroid && active_count < topk_budget && !candidates.empty()) {
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const auto & a, const auto & b) { return a.first > b.first; });
+            const int need = std::min((int) candidates.size(), topk_budget - active_count);
+            for (int c = 0; c < need; ++c) {
+                block_mask_out[(size_t) qb * (size_t) n_kb + (size_t) candidates[(size_t) c].second] = 1u;
+            }
+        }
+    }
+    return true;
+}
+
+bool ltx2_dense_attention_ref(const float * q,
+                              const float * k,
+                              const float * v,
+                              const float * attn_mask,
+                              float       * out,
+                              int batch, int n_heads, int seq_q, int seq_kv, int head_dim,
+                              float scale) {
+    if (!q || !k || !v || !out || batch <= 0 || n_heads <= 0 ||
+        seq_q <= 0 || seq_kv <= 0 || head_dim <= 0) {
+        return false;
+    }
+
+    std::vector<double> scores((size_t) seq_kv);
+    std::vector<double> acc((size_t) head_dim);
+
+    for (int b = 0; b < batch; ++b) {
+        for (int h = 0; h < n_heads; ++h) {
+            const size_t bh_q  = ((size_t) b * (size_t) n_heads + (size_t) h) * (size_t) seq_q  * (size_t) head_dim;
+            const size_t bh_kv = ((size_t) b * (size_t) n_heads + (size_t) h) * (size_t) seq_kv * (size_t) head_dim;
+
+            const float * q_bh = q + bh_q;
+            const float * k_bh = k + bh_kv;
+            const float * v_bh = v + bh_kv;
+            float       * o_bh = out + bh_q;
+
+            for (int qi = 0; qi < seq_q; ++qi) {
+                const float * qr = q_bh + (size_t) qi * (size_t) head_dim;
+                double m_i = -1e300;
+                for (int ki = 0; ki < seq_kv; ++ki) {
+                    double mv = 0.0;
+                    if (attn_mask) {
+                        mv = (double) attn_mask[(size_t) qi * (size_t) seq_kv + (size_t) ki];
+                        if (!std::isfinite(mv) || mv <= -1.0e8) {
+                            scores[(size_t) ki] = -1e300;
+                            continue;
+                        }
+                    }
+                    const float * kr = k_bh + (size_t) ki * (size_t) head_dim;
+                    double dot = 0.0;
+                    for (int d = 0; d < head_dim; ++d) {
+                        dot += (double) qr[d] * (double) kr[d];
+                    }
+                    const double s = dot * (double) scale + mv;
+                    scores[(size_t) ki] = s;
+                    if (s > m_i) { m_i = s; }
+                }
+
+                std::fill(acc.begin(), acc.end(), 0.0);
+                double l_i = 0.0;
+                for (int ki = 0; ki < seq_kv; ++ki) {
+                    if (scores[(size_t) ki] <= -1e200) { continue; }
+                    const double p = std::exp(scores[(size_t) ki] - m_i);
+                    l_i += p;
+                    const float * vr = v_bh + (size_t) ki * (size_t) head_dim;
+                    for (int d = 0; d < head_dim; ++d) {
+                        acc[(size_t) d] += p * (double) vr[d];
+                    }
+                }
+                const double inv_l = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+                float * orow = o_bh + (size_t) qi * (size_t) head_dim;
+                for (int d = 0; d < head_dim; ++d) {
+                    orow[d] = (float) (acc[(size_t) d] * inv_l);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool ltx2_gpu_sparse_attention(const float * q,
+                               const float * k,
+                               const float * v,
+                               const float * attn_mask,
+                               const uint8_t * block_mask,
+                               float       * out,
+                               int batch, int n_heads, int seq_q, int seq_kv, int head_dim,
+                               float scale,
+                               const struct ltx2_sparse_3d_config & cfg) {
+    if (!q || !k || !v || !out || batch <= 0 || n_heads <= 0 ||
+        seq_q <= 0 || seq_kv <= 0 || head_dim <= 0) {
+        return false;
+    }
+
+    if (cfg.mode == LTX2_ATTN_DENSE_REF) {
+        const bool ok = ltx2_dense_attention_ref(q, k, v, attn_mask, out,
+                                                 batch, n_heads, seq_q, seq_kv, head_dim, scale);
+        if (ok) {
+            std::lock_guard<std::mutex> lk(g_ltx2_attn_telem_mtx);
+            g_ltx2_attn_telem.naive_fallbacks++;
+        }
+        return ok;
+    }
+
+    const int spatial = std::max(1, cfg.height) * std::max(1, cfg.width);
+    const int n_guard_tokens = std::max(0, cfg.n_guard_frames) * spatial;
+    const int bq = cfg.block_q  > 0 ? cfg.block_q  : 16;
+    const int bk = cfg.block_kv > 0 ? cfg.block_kv : 16;
+
+    // Auto-build 3D spatio-temporal Light Forcing block mask if caller omitted one
+    std::vector<uint8_t> auto_bmask;
+    const uint8_t * active_bmask = block_mask;
+    if (!active_bmask) {
+        if (!ltx2_build_3d_block_mask(q, k, seq_q, seq_kv, head_dim, cfg, auto_bmask)) {
+            return false;
+        }
+        active_bmask = auto_bmask.data();
+    }
+
+    uint64_t blk_eval  = 0;
+    uint64_t blk_total = 0;
+    bool ok = false;
+    bool dispatched_on_gpu = false;
+
+    const int n_qb = (seq_q  + bq - 1) / bq;
+    const int n_kb = (seq_kv + bk - 1) / bk;
+
+    // 1. Genuine CUDA GPU dispatch via ggml_backend_reg_get_proc_address (plugin/shared-lib safe,
+    //    zero CUDA SDK header or libcudart dependency in libllama-ltx2).
+    if (cfg.backend == LTX2_ATTN_BACKEND_CUDA && cfg.mode == LTX2_ATTN_SAGE3_FP4_SPARSE && head_dim <= 256) {
+        using sage3_host_fn_t = int (*)(const ggml_sageattn3_fp4_params *);
+        ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
+        sage3_host_fn_t sage3_fn = cuda_reg
+            ? reinterpret_cast<sage3_host_fn_t>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_sageattn3_fp4_sparse_host"))
+            : nullptr;
+        if (sage3_fn != nullptr) {
+            ggml_sageattn3_fp4_params sp = {};
+            sp.q              = q;
+            sp.k              = k;
+            sp.v              = v;
+            sp.attn_mask      = attn_mask;
+            sp.block_mask     = active_bmask;
+            sp.out            = out;
+            sp.batch          = batch;
+            sp.n_heads        = n_heads;
+            sp.seq_q          = seq_q;
+            sp.seq_kv         = seq_kv;
+            sp.head_dim       = head_dim;
+            sp.block_q        = bq;
+            sp.block_kv       = bk;
+            sp.n_guard_tokens = n_guard_tokens;
+            sp.scale          = scale;
+            sp.stream         = nullptr;
+            if (sage3_fn(&sp) == 0) {
+                ok = true;
+                dispatched_on_gpu = true;
+                blk_total = (uint64_t) batch * (uint64_t) n_heads * (uint64_t) n_qb * (uint64_t) n_kb;
+                uint64_t per_bh_eval = 0;
+                for (int qb = 0; qb < n_qb; ++qb) {
+                    for (int kb = 0; kb < n_kb; ++kb) {
+                        const bool guard = (kb * bk < n_guard_tokens);
+                        if (guard || !active_bmask || active_bmask[(size_t) qb * (size_t) n_kb + (size_t) kb] != 0u) {
+                            per_bh_eval++;
+                        }
+                    }
+                }
+                blk_eval = (uint64_t) batch * (uint64_t) n_heads * per_bh_eval;
+            }
+        }
+    }
+
+    // 2. Host fused masked-sparse / FP4 / INT8 execution when no live GPU kernel ran.
+    //    Honest telemetry: counts under host_fallbacks (NEVER fakes fast_dispatches!),
+    //    while keeping naive_fallbacks == 0 because the fused masked-sparse path runs directly.
+    if (!dispatched_on_gpu) {
+        if (cfg.mode == LTX2_ATTN_SPARSE_3D && (cfg.use_int8_qk ||
+            cfg.backend == LTX2_ATTN_BACKEND_KILN || cfg.backend == LTX2_ATTN_BACKEND_METAL)) {
+            ok = ggml_kiln::ltx2_kiln_int8_qk_sparse_attn(
+                q, k, v, attn_mask, active_bmask, out,
+                batch, n_heads, seq_q, seq_kv, head_dim,
+                bq, bk, n_guard_tokens, scale,
+                &blk_eval, &blk_total);
+        } else {
+            const bool use_fp4 = (cfg.mode == LTX2_ATTN_SAGE3_FP4_SPARSE) && cfg.use_fp4_qk;
+            ok = ltx2_fused_sparse_online_softmax_host(
+                q, k, v, attn_mask, active_bmask, out,
+                batch, n_heads, seq_q, seq_kv, head_dim,
+                bq, bk, n_guard_tokens, scale,
+                use_fp4, &blk_eval, &blk_total);
+        }
+    }
+
+    if (ok) {
+        std::lock_guard<std::mutex> lk(g_ltx2_attn_telem_mtx);
+        if (dispatched_on_gpu) {
+            g_ltx2_attn_telem.fast_dispatches++;
+            if (attn_mask != nullptr) {
+                g_ltx2_attn_telem.masked_fast_dispatches++;
+            }
+        } else {
+            g_ltx2_attn_telem.host_fallbacks++;
+            if (attn_mask != nullptr) {
+                g_ltx2_attn_telem.masked_host_fallbacks++;
+            }
+        }
+        g_ltx2_attn_telem.blocks_evaluated += blk_eval;
+        g_ltx2_attn_telem.blocks_total     += blk_total;
     }
     return ok;
 }

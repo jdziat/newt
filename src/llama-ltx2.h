@@ -115,6 +115,7 @@ struct ltx2_attn_weights {
     // chose on convention grounds; the field exists so a numeric check can flip
     // it without touching any call site.
     int gate_placement;   // enum ltx2_gate_placement
+    int convrot_block;    // 0 = disabled; power-of-2 (e.g. 64) for ConvRot rotated Q8_0 weights
 };
 
 enum ltx2_gate_placement {
@@ -484,6 +485,7 @@ struct ltx2_connector_block_weights {
     struct ltx2_lb_weight  ff_out_lb;
     struct ltx2_lora_delta ff_in_lora;
     struct ltx2_lora_delta ff_out_lora;
+    int                    convrot_block; // 0 = disabled; power-of-2 for ConvRot rotated Q8_0 weights
 };
 
 struct ltx2_connector_weights {
@@ -638,6 +640,7 @@ struct ltx2_ff_weights {
     struct ltx2_lb_weight  out_lb;
     struct ltx2_lora_delta in_lora;
     struct ltx2_lora_delta out_lora;
+    int                    convrot_block; // 0 = disabled; power-of-2 for ConvRot rotated Q8_0 weights
 };
 
 struct ltx2_block_weights {
@@ -2684,6 +2687,126 @@ struct ggml_tensor * ltx2_audio_build_up_kernel(
 // interleaved channels -> n*ratio frames. Unity DC gain by construction (the
 // weights of every output phase are normalised to sum to 1).
 void ltx2_audio_interpolate(const float * in, int n, int ch, int ratio, float * out);
+
+// ---------------------------------------------------------------------------
+// TaylorSeer Step Forecasting (Video + Synchronized Audio DiT Residuals)
+//
+// Finite-difference Taylor series extrapolation (Order 1 / 2 / 3) over DiT
+// velocity/residual trajectories, shared identically by the video and audio
+// streams so audio-video sync cannot drift across extrapolated steps.
+//
+// Strict Anchor Invariant:
+//   Exact full DiT evaluation is ALWAYS performed at:
+//     - step == 0
+//     - step == 1
+//     - step == 2 (when order >= 3)
+//     - step == n_steps - 1 (final refinement step)
+// ---------------------------------------------------------------------------
+
+enum ltx2_taylor_profile {
+    LTX2_TAYLOR_OFF      = 0,  // exact every step (order 0, interval 1)
+    LTX2_TAYLOR_QUALITY  = 1,  // order 2, interval 2
+    LTX2_TAYLOR_BALANCED = 2,  // order 2, interval 3
+    LTX2_TAYLOR_TURBO    = 3,  // order 3, interval 4
+};
+
+struct ltx2_taylor_config {
+    enum ltx2_taylor_profile profile;
+    int order;      // 0 (off), 1, 2, or 3
+    int interval;   // 1 (off), 2, 3, or 4
+};
+
+struct ltx2_taylor_telemetry {
+    int   n_steps;
+    int   steps_computed;
+    int   steps_extrapolated;
+    float effective_speedup_est;
+};
+
+struct ltx2_taylor_state;
+
+// Parse profile string ("off", "quality", "balanced", "turbo", case-insensitive).
+// Returns false on unknown or null strings without modifying *out.
+bool ltx2_taylor_profile_from_str(const char * name, enum ltx2_taylor_profile * out);
+const char * ltx2_taylor_profile_name(enum ltx2_taylor_profile profile);
+
+// Reads LLAMA_LTX2_TAYLOR_PROFILE env var; defaults to LTX2_TAYLOR_OFF.
+enum ltx2_taylor_profile ltx2_taylor_profile_from_env(void);
+
+struct ltx2_taylor_config ltx2_taylor_config_for_profile(enum ltx2_taylor_profile profile);
+struct ltx2_taylor_config ltx2_taylor_config_make(int order, int interval);
+
+// Context-scoped TaylorSeer profile & telemetry (zero process-global mutable state).
+void ltx2_set_taylor_profile(struct ltx2_ctx * ctx, enum ltx2_taylor_profile profile);
+enum ltx2_taylor_profile ltx2_taylor_profile_of(const struct ltx2_ctx * ctx);
+struct ltx2_taylor_telemetry ltx2_taylor_telemetry_of(const struct ltx2_ctx * ctx);
+void ltx2_set_taylor_telemetry(struct ltx2_ctx * ctx, struct ltx2_taylor_telemetry telemetry);
+
+// Online ConvRot orthogonal activation rotation (SplitMix64 Rademacher signs +
+// orthonormal FWHT) matching convert_ltx2_to_gguf.py --quant convrot_int8 bit-for-bit.
+// Transforms each row of `x` [n_rows, K] in-place so (W * Q) @ (Q^T * x) == W @ x.
+bool ltx2_apply_convrot_f32(float * x, int64_t n_rows, int64_t K, int block_size);
+int  ltx2_convrot_block_of(const struct ltx2_ctx * ctx);
+
+// Strict anchor & interval schedule predicate.
+bool ltx2_taylor_should_compute(const struct ltx2_taylor_config * cfg,
+                                int step, int n_steps, int last_computed_step);
+
+// Callback for evaluating an exact DiT denoising step (video + audio velocities).
+typedef bool (*ltx2_denoise_eval_fn)(
+    int step, float t_coord,
+    float * vid_vel, size_t n_vid,
+    float * aud_vel, size_t n_aud,
+    void * user_data);
+
+// Execute one step of a TaylorSeer-accelerated denoising loop: invokes `eval_fn`
+// and records exact residuals on anchor/refresh steps, or extrapolates both
+// video and audio velocities on skipped steps without calling `eval_fn`.
+bool ltx2_taylor_step(struct ltx2_taylor_state * st,
+                      int step, float t_coord,
+                      float * vid_vel, size_t n_vid,
+                      float * aud_vel, size_t n_aud,
+                      ltx2_denoise_eval_fn eval_fn,
+                      void * user_data,
+                      bool * was_extrapolated_out);
+
+// Compute finite-difference / Newton-Taylor interpolation weights w[0..n_knots-1]
+// for evaluating the degree-(n_knots-1) polynomial through knot coordinates
+// t_knots[0..n_knots-1] at target coordinate t_target. Returns true on success.
+bool ltx2_taylor_compute_weights(const float * t_knots, int n_knots, float t_target, float * weights_out);
+
+// Synchronized video + audio TaylorSeer state over a single denoising trajectory.
+struct ltx2_taylor_state * ltx2_taylor_state_create(struct ltx2_taylor_config cfg,
+                                                    int n_steps,
+                                                    size_t video_elems,
+                                                    size_t audio_elems);
+void ltx2_taylor_state_free(struct ltx2_taylor_state * st);
+void ltx2_taylor_state_reset(struct ltx2_taylor_state * st, int n_steps);
+
+bool ltx2_taylor_state_should_compute(const struct ltx2_taylor_state * st, int step);
+
+// Record an exact DiT step output (video + optional audio) at `step` and coordinate `t_coord`.
+bool ltx2_taylor_state_record(struct ltx2_taylor_state * st,
+                              int step, float t_coord,
+                              const float * video_res, size_t n_video,
+                              const float * audio_res, size_t n_audio);
+
+// Extrapolate the DiT residual at `step` and coordinate `t_coord` for both video and audio.
+// Returns false if `step` must be computed exactly (anchor or insufficient history).
+bool ltx2_taylor_state_forecast(struct ltx2_taylor_state * st,
+                                int step, float t_coord,
+                                float * video_out, size_t n_video,
+                                float * audio_out, size_t n_audio);
+
+struct ltx2_taylor_telemetry ltx2_taylor_state_telemetry(const struct ltx2_taylor_state * st);
+
+// Audio-stream TaylorSeer extrapolation helper (implemented in llama-ltx2-audio.cpp)
+// using the exact knot weights shared with the video stream to guarantee A/V sync.
+bool ltx2_audio_taylor_extrapolate(const float * const * history_ptrs,
+                                   const float * weights,
+                                   int n_knots,
+                                   size_t n_audio,
+                                   float * audio_out);
 
 #ifdef __cplusplus
 }

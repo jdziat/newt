@@ -11,6 +11,7 @@
 #include "llama-media.h"
 #include "llama-gpu-reset.h"
 #include "llama-dit.h"
+#include "llama-ltx2.h"
 #include <cpp-httplib/httplib.h>
 
 #include <filesystem>
@@ -3661,6 +3662,19 @@ server_video_routes::server_video_routes(const common_params & params)
         float cfg_scale = json_value(body, "cfg_scale", 0.0f);  // 0 = use model default
         int64_t seed = json_value(body, "seed", (int64_t)-1);
 
+        // TaylorSeer forecasting profile: off | quality | balanced | turbo
+        enum ltx2_taylor_profile taylor_profile = ltx2_taylor_profile_from_env();
+        if (body.contains("taylor_profile") && !body.at("taylor_profile").is_null()) {
+            if (!body.at("taylor_profile").is_string()) {
+                return make_error("'taylor_profile' must be a string ('off', 'quality', 'balanced', or 'turbo')", 400);
+            }
+            const std::string tp_str = body.at("taylor_profile").get<std::string>();
+            if (!ltx2_taylor_profile_from_str(tp_str.c_str(), &taylor_profile)) {
+                return make_error("invalid 'taylor_profile' '" + tp_str +
+                                  "'; expected one of 'off', 'quality', 'balanced', 'turbo'", 400);
+            }
+        }
+
         // P2-5. 0 still means "use the model's default" on steps and cfg_scale.
         // Checked BEFORE the capacity check below, so an absurd step count gets
         // the specific message about steps rather than a memory-budget sentence
@@ -3819,6 +3833,7 @@ server_video_routes::server_video_routes(const common_params & params)
             json gen_params = {
                 {"frames", num_frames}, {"fps", fps}, {"steps", steps},
                 {"cfg_scale", cfg_scale}, {"seed", seed},
+                {"taylor_profile", ltx2_taylor_profile_name(taylor_profile)},
                 // Recorded so a stored generation can be told apart from a t2v
                 // one after the fact. The image bytes themselves are not stored.
                 {"image_conditioned", has_image}
@@ -4069,6 +4084,14 @@ server_video_routes::server_video_routes(const common_params & params)
                 return make_error("'continue' was requested but the previous render's tail is gone "
                                   "(the model was reloaded); render a first clip again.", 409);
             }
+            const int prev_taylor_profile = llama_video_diffusion_get_taylor_profile(video_ctx.ctx);
+            llama_video_diffusion_set_taylor_profile(video_ctx.ctx, (int) taylor_profile);
+            struct taylor_profile_guard {
+                struct llama_video_ctx * ctx;
+                int prev;
+                ~taylor_profile_guard() { llama_video_diffusion_set_taylor_profile(ctx, prev); }
+            } taylor_guard{ video_ctx.ctx, prev_taylor_profile };
+
             struct llama_video * video =
                 (has_image && ltx2_loaded)
 
@@ -4330,6 +4353,19 @@ server_video_routes::server_video_routes(const common_params & params)
             // The loaded path is set by the loader and cannot disagree with
             // what generated these frames.
             video_obj["model"] = server_response_model_id(video_ctx.get_model_path(), model);
+            video_obj["taylor_profile"] = ltx2_taylor_profile_name(taylor_profile);
+            {
+                int tt_n = 0, tt_comp = 0, tt_ext = 0;
+                float tt_sp = 1.0f;
+                llama_video_diffusion_get_last_taylor_telemetry(
+                    video_ctx.ctx, &tt_n, &tt_comp, &tt_ext, &tt_sp);
+                video_obj["taylor_telemetry"] = json{
+                    {"n_steps",               tt_n},
+                    {"steps_computed",        tt_comp},
+                    {"steps_extrapolated",    tt_ext},
+                    {"effective_speedup_est", tt_sp},
+                };
+            }
             // The descriptor the gallery validates before fetching. Published
             // only when the bytes are really on disk, so a client can tell
             // "retained" from "this render happened once".
@@ -4540,11 +4576,25 @@ server_video_routes::server_video_routes(const common_params & params)
             std::chrono::system_clock::now().time_since_epoch()).count();
 
         // Persist generation to database
+        enum ltx2_taylor_profile taylor_profile = ltx2_taylor_profile_from_env();
+        if (body.contains("taylor_profile") && !body.at("taylor_profile").is_null()) {
+            if (!body.at("taylor_profile").is_string()) {
+                llama_image_free(&init_image);
+                return make_error("'taylor_profile' must be a string ('off', 'quality', 'balanced', or 'turbo')", 400);
+            }
+            const std::string tp_str = body.at("taylor_profile").get<std::string>();
+            if (!ltx2_taylor_profile_from_str(tp_str.c_str(), &taylor_profile)) {
+                llama_image_free(&init_image);
+                return make_error("invalid 'taylor_profile' '" + tp_str +
+                                  "'; expected one of 'off', 'quality', 'balanced', 'turbo'", 400);
+            }
+        }
         std::string i2v_gen_id = "vid-" + random_string();
         {
             json gen_params = {
                 {"type", "img2vid"}, {"frames", num_frames}, {"fps", fps},
                 {"steps", steps}, {"cfg_scale", cfg_scale}, {"seed", seed},
+                {"taylor_profile", ltx2_taylor_profile_name(taylor_profile)},
                 {"motion_bucket_id", motion_bucket_id}
             };
             db_generation_create(this->db, i2v_gen_id, "video", model, created,
@@ -4553,6 +4603,14 @@ server_video_routes::server_video_routes(const common_params & params)
 
         {
             std::lock_guard<std::mutex> lock(video_ctx.mtx);
+
+            const int prev_taylor_profile = llama_video_diffusion_get_taylor_profile(video_ctx.ctx);
+            llama_video_diffusion_set_taylor_profile(video_ctx.ctx, (int) taylor_profile);
+            struct taylor_profile_guard {
+                struct llama_video_ctx * ctx;
+                int prev;
+                ~taylor_profile_guard() { llama_video_diffusion_set_taylor_profile(ctx, prev); }
+            } taylor_guard{ video_ctx.ctx, prev_taylor_profile };
 
             struct llama_video * video = llama_video_diffusion_img2vid(
                 video_ctx.ctx,
@@ -4633,6 +4691,19 @@ server_video_routes::server_video_routes(const common_params & params)
             // The loaded path is set by the loader and cannot disagree with
             // what generated these frames.
             video_obj["model"] = server_response_model_id(video_ctx.get_model_path(), model);
+            video_obj["taylor_profile"] = ltx2_taylor_profile_name(taylor_profile);
+            {
+                int tt_n = 0, tt_comp = 0, tt_ext = 0;
+                float tt_sp = 1.0f;
+                llama_video_diffusion_get_last_taylor_telemetry(
+                    video_ctx.ctx, &tt_n, &tt_comp, &tt_ext, &tt_sp);
+                video_obj["taylor_telemetry"] = json{
+                    {"n_steps",               tt_n},
+                    {"steps_computed",        tt_comp},
+                    {"steps_extrapolated",    tt_ext},
+                    {"effective_speedup_est", tt_sp},
+                };
+            }
             data.push_back(video_obj);
 
             llama_video_diffusion_free_video(video);

@@ -2695,3 +2695,26 @@ endif()
 target_link_libraries(test-npu-kiln-coop PRIVATE llama ggml Threads::Threads)
 add_test(NAME test-npu-kiln-coop COMMAND $<TARGET_FILE:test-npu-kiln-coop>)
 set_property(TEST test-npu-kiln-coop PROPERTY LABELS "main;backend")
+
+# test-ltx2-taylor-sparse - LTX-2.5 TaylorSeer video+audio forecasting, Light Forcing 3D sparse & SageAttention3 FP4 parity
+if (TARGET llama-ltx2)
+    add_executable(test-ltx2-taylor-sparse test-ltx2-taylor-sparse.cpp)
+    target_compile_features(test-ltx2-taylor-sparse PRIVATE cxx_std_17)
+    target_include_directories(test-ltx2-taylor-sparse PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-kiln
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    target_link_libraries(test-ltx2-taylor-sparse PRIVATE llama-ltx2 ggml Threads::Threads)
+    add_test(NAME test-ltx2-taylor-sparse COMMAND $<TARGET_FILE:test-ltx2-taylor-sparse>)
+    set_property(TEST test-ltx2-taylor-sparse PROPERTY LABELS "main")
+endif()
+
+# test-visionzip - Training-free VisionZip (CVPR 2025) dominant token selection & contextual similarity merging
+add_executable(test-visionzip test-visionzip.cpp)
+target_compile_features(test-visionzip PRIVATE cxx_std_17)
+target_include_directories(test-visionzip PRIVATE
+    ${PROJECT_SOURCE_DIR}/tools/mtmd)
+target_link_libraries(test-visionzip PRIVATE mtmd ggml Threads::Threads)
+add_test(NAME test-visionzip COMMAND $<TARGET_FILE:test-visionzip>)
+set_property(TEST test-visionzip PROPERTY LABELS "main")

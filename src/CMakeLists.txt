@@ -462,7 +462,10 @@ set_target_properties(llama-ltx2 PROPERTIES
     MACHO_CURRENT_VERSION 0
 )
 
-target_include_directories(llama-ltx2 PRIVATE .)
+target_include_directories(llama-ltx2 PRIVATE
+    .
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-kiln
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cuda)
 target_include_directories(llama-ltx2 PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR} ../include)
 target_compile_features   (llama-ltx2 PRIVATE cxx_std_17)
 

@@ -154,6 +154,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/newt_quant.metal
     kernels/newt_models.metal
     kernels/statequant.metal
+    kernels/ltx2_sparse_attn.metal
 )
 
 if (GGML_METAL_EMBED_LIBRARY)

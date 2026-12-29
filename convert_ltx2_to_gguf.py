@@ -27,8 +27,14 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import torch
-from safetensors import safe_open
+try:
+    import torch
+except ImportError:  # pragma: no cover - optional for pure-numpy policy/quant unit tests
+    torch = None  # type: ignore[assignment]
+try:
+    from safetensors import safe_open
+except ImportError:  # pragma: no cover
+    safe_open = None  # type: ignore[assignment]
 
 if 'NO_LOCAL_GGUF' not in __import__('os').environ:
     sys.path.insert(1, str(Path(__file__).parent / 'gguf-py'))
@@ -674,8 +680,8 @@ def convert_encoder(encoder_path: Path, outdir: Path) -> None:
         if writer is not None:
             try:
                 writer.close()
-            except Exception:
-                pass
+            except OSError as close_err:
+                print(f"[dit] warning: failed to close partial writer: {close_err}", file=sys.stderr)
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -1323,8 +1329,8 @@ def convert_vae(vae_path: Path, outdir: Path, kind: str) -> None:
         if writer is not None:
             try:
                 writer.close()
-            except Exception:
-                pass
+            except OSError as close_err:
+                print(f"[dit] warning: failed to close partial writer: {close_err}", file=sys.stderr)
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -1335,13 +1341,383 @@ def convert_vae(vae_path: Path, outdir: Path, kind: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# LTX-2.5 DiT Quantization Policy & Hardware-Matched Quantizers
+#
+# CRITICAL INVARIANT:
+#   The 321+ structural/modulation tensors (adaln_single, scale_shift tables,
+#   proj_out, patchify_proj, timestep embedders, q_norm/k_norm, biases,
+#   learnable_registers, keyframes_abs_pos_embedding) MUST ALWAYS stay F32.
+#   Quantizing any of them causes NaN / black frames or trajectory drift.
+#
+#   ONLY the 1,744 block & connector attention/FFN linear weight matrices
+#   matched by _LTX2_QUANTIZE_RE may be quantized.
+# ---------------------------------------------------------------------------
+
+_LTX2_QUANTIZE_RE = re.compile(
+    r"^(?:transformer_blocks\.\d+"
+    r"|(?:video|audio)_embeddings_connector\.transformer_1d_blocks\.\d+)\."
+    r"(?:"
+    r"(?:attn1|attn2|audio_attn1|audio_attn2|audio_to_video_attn|video_to_audio_attn)\."
+    r"(?:to_q|to_k|to_v|to_out\.0|to_gate_logits)\.weight"
+    r"|(?:audio_)?ff\.net\.(?:0\.proj|2)\.weight"
+    r")$"
+)
+
+LTX2_QUANT_CHOICES = ("none", "bf16", "nvfp4", "convrot_int8", "pq4_2")
+
+# Canonical PQ4_2 constants (bit-exact match to ggml/src/ggml-common.h)
+_PQ4_2_QK = 256
+_PQ4_2_ROT = 128
+_PQ4_2_SGN_B0 = 0xD23F7632D5A3CC0C
+_PQ4_2_SGN_B1 = 0xF06A95C1AD97C152
+_PQ4_2_MAG_LUT = np.array([
+    [1,  1,  2,  3,  4,  5,  6,   8],
+    [1,  3,  6,  8, 11, 14, 18,  23],
+    [2,  5,  8, 12, 16, 21, 26,  35],
+    [2,  7, 11, 16, 21, 27, 35,  47],
+    [3,  8, 13, 19, 25, 32, 41,  54],
+    [3,  9, 15, 22, 29, 37, 47,  62],
+    [3, 10, 16, 23, 30, 39, 50,  66],
+    [3, 10, 17, 24, 32, 41, 53,  70],
+    [4, 11, 18, 26, 34, 43, 56,  74],
+    [4, 11, 19, 27, 36, 46, 59,  78],
+    [4, 12, 21, 30, 39, 50, 65,  85],
+    [5, 14, 23, 32, 43, 55, 71,  93],
+    [5, 15, 24, 35, 46, 59, 76, 101],
+    [5, 16, 26, 38, 50, 64, 82, 109],
+    [6, 17, 28, 40, 53, 68, 88, 116],
+    [6, 18, 30, 43, 57, 73, 94, 124],
+], dtype=np.float32)
+
+
+def ltx2_keep_f32(name: str) -> bool:
+    """True if this LTX-2.5 DiT tensor MUST stay F32 (never quantized)."""
+    return _LTX2_QUANTIZE_RE.match(name) is None
+
+
+def dit_output_dtype_for(name: str, shape: tuple[int, ...], quant_mode: str) -> str:
+    """Determine the GGUF storage dtype for one LTX-2.5 DiT tensor.
+
+    Strictly obeys _LTX2_QUANTIZE_RE: every structural/modulation/norm/bias
+    tensor returns 'F32' regardless of quant_mode.
+    """
+    if quant_mode not in LTX2_QUANT_CHOICES:
+        raise ValueError(f"Unsupported LTX-2.5 quant mode {quant_mode!r}; expected one of {LTX2_QUANT_CHOICES}")
+    if ltx2_keep_f32(name):
+        return "F32"
+    if quant_mode == "none":
+        return "F32"
+    if quant_mode == "bf16":
+        return "BF16"
+    last_dim = int(shape[-1]) if shape else 0
+    if quant_mode == "nvfp4":
+        return "NVFP4" if (last_dim > 0 and last_dim % 64 == 0) else "F32"
+    if quant_mode == "convrot_int8":
+        return "CONVROT_INT8" if (last_dim > 0 and last_dim % 32 == 0) else "F32"
+    if quant_mode == "pq4_2":
+        return "PQ4_2" if (last_dim > 0 and last_dim % _PQ4_2_QK == 0) else "F32"
+    return "F32"
+
+
+def _fwht_last_axis(x: np.ndarray) -> np.ndarray:
+    """Orthonormal Fast Walsh-Hadamard Transform along the last axis (power-of-2)."""
+    n = x.shape[-1]
+    assert n > 0 and (n & (n - 1)) == 0, f"FWHT requires power-of-2 size, got {n}"
+    y = x.astype(np.float32, copy=True)
+    h = 1
+    while h < n:
+        y = y.reshape(*x.shape[:-1], n // (2 * h), 2, h)
+        a = y[..., 0, :].copy()
+        b = y[..., 1, :].copy()
+        y[..., 0, :] = a + b
+        y[..., 1, :] = a - b
+        y = y.reshape(*x.shape)
+        h <<= 1
+    y *= np.float32(1.0 / np.sqrt(float(n)))
+    return y
+
+
+def _pq4_2_sign_vec() -> np.ndarray:
+    signs = np.ones(_PQ4_2_ROT, dtype=np.float32)
+    for i in range(64):
+        if (_PQ4_2_SGN_B0 >> i) & 1:
+            signs[i] = -1.0
+        if (_PQ4_2_SGN_B1 >> i) & 1:
+            signs[64 + i] = -1.0
+    return signs
+
+
+def quantize_nvfp4(data: np.ndarray) -> np.ndarray:
+    """Quantize FP32 tensor (last dim multiple of 64) to GGML_TYPE_NVFP4 (36 B / 64 elems).
+
+    Bit-compatible with gguf.quants.NVFP4.dequantize_blocks (4x unsigned E4M3FN scales
+    for 4 sub-blocks of 16 + 32 bytes packed E2M1 nibbles).
+    """
+    arr = np.ascontiguousarray(data, dtype=np.float32)
+    n_elems = arr.size
+    if n_elems % 64 != 0:
+        raise ValueError(f"NVFP4 requires element count multiple of 64, got {n_elems}")
+    n_super = n_elems // 64
+    # Reshape to (n_super, 4, 16)
+    blocks = arr.reshape(n_super, 4, 16)
+    amax = np.max(np.abs(blocks), axis=-1)  # (n_super, 4)
+    # NVFP4 kvalues are doubled {0, 1, 2, 3, 4, 6, 8, 12} with ue4m3_to_fp32 * 0.5,
+    # so max representable value is 6.0 * raw_ue4m3. Scale raw_ue4m3 = amax / 6.0.
+    d_bytes = gguf.quants.NVFP4.fp32_to_ue4m3(amax / np.float32(6.0))  # (n_super, 4) uint8
+    d_eff = gguf.quants.NVFP4.ue4m3_to_fp32(d_bytes).reshape(n_super, 4, 1)  # already includes * 0.5
+
+    inv_d = np.where(d_eff > 0.0, 1.0 / np.where(d_eff > 0.0, d_eff, 1.0), 0.0).astype(np.float32)
+    scaled = blocks * inv_d  # in [-12, 12]
+    signs = (scaled < 0.0).astype(np.uint8) << 3
+    mag = np.abs(scaled)
+    # Nearest bucket among {0, 1, 2, 3, 4, 6, 8, 12}; midpoints {0.5, 1.5, 2.5, 3.5, 5.0, 7.0, 10.0}
+    code = np.zeros_like(signs)
+    code = np.where(mag >= 0.5, 1, code)
+    code = np.where(mag >= 1.5, 2, code)
+    code = np.where(mag >= 2.5, 3, code)
+    code = np.where(mag >= 3.5, 4, code)
+    code = np.where(mag >= 5.0, 5, code)
+    code = np.where(mag >= 7.0, 6, code)
+    code = np.where(mag >= 10.0, 7, code)
+    nibbles = (signs | code.astype(np.uint8))  # (n_super, 4, 16)
+
+    # NVFP4.dequantize_blocks unpacks lo = qs & 0xF as indices 0..7 and hi = qs >> 4 as indices 8..15
+    lo = nibbles[:, :, 0:8]
+    hi = nibbles[:, :, 8:16]
+    qs = (lo | (hi << np.uint8(4))).reshape(n_super, 32)  # (n_super, 32)
+
+    out = np.concatenate([d_bytes.reshape(n_super, 4), qs], axis=1)
+    return np.ascontiguousarray(out, dtype=np.uint8).reshape(-1)
+
+
+_CONVROT_SEED = 0x4C54583243524F54  # 'LTX2CROT'
+
+
+def _convrot_signs(rot_blk: int) -> np.ndarray:
+    """Canonical deterministic SplitMix64 Rademacher sign vector matching
+    src/llama-ltx2.cpp::ltx2_apply_convrot_f32 bit-for-bit."""
+    signs = np.empty(rot_blk, dtype=np.float32)
+    mask64 = (1 << 64) - 1
+    for i in range(rot_blk):
+        z = (_CONVROT_SEED + i) & mask64
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask64
+        z = z ^ (z >> 31)
+        signs[i] = -1.0 if (z & 1) else 1.0
+    return signs
+
+
+def quantize_convrot_int8(data: np.ndarray, block_size: int = 64) -> np.ndarray:
+    """Apply blockwise ConvRot / Hadamard orthogonal rotation + symmetric Q8_0 quantization.
+
+    Uses the canonical SplitMix64 Rademacher sign mask + orthonormal FWHT so that
+    applying the identical online transform to activations in llama-ltx2.cpp
+    satisfies (W @ Q) @ (Q^T @ x) = (H D w)^T (H D x) = w^T x.
+    """
+    arr = np.ascontiguousarray(data, dtype=np.float32)
+    last_dim = arr.shape[-1]
+    if last_dim % 32 != 0:
+        raise ValueError(f"convrot_int8 requires last dim multiple of 32, got {last_dim}")
+    rot_blk = block_size if (last_dim % block_size == 0) else 32
+    signs = _convrot_signs(rot_blk)
+    reshaped = arr.reshape(*arr.shape[:-1], last_dim // rot_blk, rot_blk)
+    rotated = _fwht_last_axis(reshaped * signs).reshape(arr.shape)
+    return gguf.quants.quantize(rotated, gguf.GGMLQuantizationType.Q8_0)
+
+
+def quantize_pq4_2(data: np.ndarray) -> np.ndarray:
+    """Quantize FP32 tensor (last dim multiple of 256) to GGML_TYPE_PQ4_2 (144 B / 256 elems).
+
+    Bit-exact layout match to ggml/src/ggml-common.h `block_pq4_2` and
+    ggml/src/ggml-quants.c `dequantize_row_pq4_2`.
+    """
+    arr = np.ascontiguousarray(data, dtype=np.float32)
+    n_elems = arr.size
+    if n_elems % _PQ4_2_QK != 0:
+        raise ValueError(f"PQ4_2 requires element count multiple of {_PQ4_2_QK}, got {n_elems}")
+    n_blocks = n_elems // _PQ4_2_QK
+    signs = _pq4_2_sign_vec()  # (128,)
+
+    # Each 256-elem block is 2 halves of 128 elements; apply D then FWHT-128
+    halves = arr.reshape(n_blocks, 2, _PQ4_2_ROT) * signs[None, None, :]
+    rot = _fwht_last_axis(halves)  # (n_blocks, 2, 128)
+
+    # Split each 128-elem half into 8 micro-blocks of 16
+    subs = rot.reshape(n_blocks, 2, 8, 16)
+    sub_max = np.max(np.abs(subs), axis=-1)  # (n_blocks, 2, 8)
+    half_max = np.max(sub_max, axis=-1)      # (n_blocks, 2)
+    # Super-scale d maps max magnitude to 124 (PQ4_2_MAG_LUT[15][7])
+    d = np.where(half_max > 0.0, half_max / np.float32(124.0), np.float32(0.0)).astype(np.float32)
+    inv_d = np.where(d > 0.0, 1.0 / np.where(d > 0.0, d, 1.0), 0.0).astype(np.float32)
+
+    # Choose best micro-block scale index sc in 0..15 per 16-elem sub-block
+    lut_max = _PQ4_2_MAG_LUT[:, 7]  # (16,) -> [8, 23, ..., 124]
+    norm_sub_max = sub_max * inv_d[:, :, None]  # (n_blocks, 2, 8)
+    # Pick smallest LUT entry whose max >= norm_sub_max (clipped to 15)
+    sc_idx = np.clip(np.searchsorted(lut_max, norm_sub_max, side="left"), 0, 15).astype(np.uint8)
+
+    # Pack 8x 4-bit scale indices into uint32 per half
+    sc_u32 = np.zeros((n_blocks, 2), dtype=np.uint32)
+    for s in range(8):
+        sc_u32 |= sc_idx[:, :, s].astype(np.uint32) << np.uint32(4 * s)
+
+    # Quantize each 16-elem micro-block against PQ4_2_MAG_LUT[sc_idx]
+    scaled = subs * inv_d[:, :, None, None]  # (n_blocks, 2, 8, 16)
+    q_sign = (scaled < 0.0).astype(np.uint8) << 3
+    q_abs = np.abs(scaled)
+    # Gather LUT rows: shape (n_blocks, 2, 8, 8)
+    lut_rows = _PQ4_2_MAG_LUT[sc_idx]  # (n_blocks, 2, 8, 8)
+    # Nearest magnitude index in 0..7
+    diffs = np.abs(q_abs[:, :, :, :, None] - lut_rows[:, :, :, None, :])  # (n_blocks, 2, 8, 16, 8)
+    q_mag = np.argmin(diffs, axis=-1).astype(np.uint8)  # (n_blocks, 2, 8, 16)
+    q_nib = q_sign | q_mag
+
+    # Pack lo = j (0..7), hi = j + 8 (8..15) per 16-elem sub-block
+    lo = q_nib[:, :, :, 0:8]
+    hi = q_nib[:, :, :, 8:16]
+    qs = (lo | (hi << np.uint8(4))).reshape(n_blocks, 128)  # (n_blocks, 128)
+
+    # Assemble 144-byte block_pq4_2: d[2] (8 B) + sc[2] (8 B) + qs[128] (128 B)
+    d_bytes = np.ascontiguousarray(d, dtype="<f4").view(np.uint8).reshape(n_blocks, 8)
+    sc_bytes = np.ascontiguousarray(sc_u32, dtype="<u4").view(np.uint8).reshape(n_blocks, 8)
+    out = np.concatenate([d_bytes, sc_bytes, qs], axis=1)
+    return np.ascontiguousarray(out, dtype=np.uint8).reshape(-1)
+
+
+def _dit_ggml_qtype(out_dtype: str) -> gguf.GGMLQuantizationType | None:
+    if out_dtype == "NVFP4":
+        return gguf.GGMLQuantizationType.NVFP4
+    if out_dtype == "CONVROT_INT8":
+        return gguf.GGMLQuantizationType.Q8_0
+    if out_dtype == "PQ4_2":
+        return gguf.GGMLQuantizationType.PQ4_2
+    if out_dtype == "BF16":
+        return gguf.GGMLQuantizationType.BF16
+    return None
+
+
+def dit_tensor_out_nbytes(shape: tuple[int, ...], out_dtype: str) -> int:
+    n = int(np.prod(shape)) if shape else 1
+    if out_dtype == "F32":
+        return n * 4
+    if out_dtype == "BF16":
+        return n * 2
+    if out_dtype == "NVFP4":
+        return (n // 64) * 36
+    if out_dtype == "CONVROT_INT8":
+        return (n // 32) * 34
+    if out_dtype == "PQ4_2":
+        return (n // 256) * 144
+    raise ValueError(f"Unknown DiT output dtype: {out_dtype}")
+
+
+def pack_dit_tensor(tensor: torch.Tensor, out_dtype: str) -> np.ndarray:
+    if out_dtype == "F32":
+        return np.ascontiguousarray(tensor.to(torch.float32).numpy())
+    if out_dtype == "BF16":
+        return pack_tensor(tensor, "BF16")
+    arr = tensor.to(torch.float32).numpy()
+    if out_dtype == "NVFP4":
+        return quantize_nvfp4(arr)
+    if out_dtype == "CONVROT_INT8":
+        return quantize_convrot_int8(arr)
+    if out_dtype == "PQ4_2":
+        return quantize_pq4_2(arr)
+    raise ValueError(f"Unknown DiT output dtype: {out_dtype}")
+
+
+def add_dit_tensor_info_for(writer: gguf.GGUFWriter, name: str, shape: tuple[int, ...],
+                            out_dtype: str, nbytes: int) -> None:
+    if out_dtype == "F32":
+        writer.add_tensor_info(name, shape, np.dtype(np.float32), nbytes)
+        return
+    qtype = _dit_ggml_qtype(out_dtype)
+    assert qtype is not None
+    byte_shape = gguf.quant_shape_to_byte_shape(shape, qtype)
+    writer.add_tensor_info(name, byte_shape, np.dtype(np.uint8), nbytes, raw_dtype=qtype)
+
+
+def convert_dit(dit_path: Path, outdir: Path, quant_mode: str = "none") -> Path:
+    """Convert an LTX-2.5 DiT safetensors checkpoint to GGUF with hardware-matched quantization.
+
+    Strictly preserves F32 on all structural/modulation/norm/bias tensors via _LTX2_QUANTIZE_RE.
+    """
+    if quant_mode not in LTX2_QUANT_CHOICES:
+        raise SystemExit(f"[dit] invalid --quant {quant_mode!r}; expected one of {LTX2_QUANT_CHOICES}")
+    suffix = "f32" if quant_mode == "none" else quant_mode
+    out_path = outdir / f"ltx2-dit-{suffix}.gguf"
+    tmp_path = out_path.with_name(out_path.name + ".partial")
+    print(f"[dit] {dit_path} -> {out_path} (quant={quant_mode})")
+
+    writer = None
+    f32_count = 0
+    quant_count = 0
+    total_bytes = 0
+    try:
+        with safe_open(str(dit_path), framework="pt") as f:
+            keys = list(f.keys())
+            md = f.metadata() or {}
+            writer = gguf.GGUFWriter(str(tmp_path), "ltxv", use_temp_file=False)
+            if "config" in md:
+                writer.add_string("config", md["config"])
+            writer.add_string("ltx2.quant.scheme", quant_mode)
+            if quant_mode == "convrot_int8":
+                writer.add_uint32("ltx2.quant.convrot_block", 64)
+
+            out_dtypes: dict[str, str] = {}
+            for key in keys:
+                slice_ = f.get_slice(key)
+                shape = tuple(slice_.get_shape())
+                # Validate float source dtype
+                _ = output_dtype_for(key, slice_.get_dtype(), "dit")
+                od = dit_output_dtype_for(key, shape, quant_mode)
+                out_dtypes[key] = od
+                if od == "F32":
+                    f32_count += 1
+                else:
+                    quant_count += 1
+                nbytes = dit_tensor_out_nbytes(shape, od)
+                total_bytes += nbytes
+                add_dit_tensor_info_for(writer, key, shape, od, nbytes)
+
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_ti_data_to_file()
+
+            for key in keys:
+                tensor = f.get_tensor(key)
+                data = pack_dit_tensor(tensor, out_dtypes[key])
+                writer.write_tensor_data(data)
+                del tensor, data
+
+            writer.close()
+            writer = None
+    except BaseException:
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError as close_err:
+                print(f"[dit] warning: failed to close partial writer: {close_err}", file=sys.stderr)
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    tmp_path.replace(out_path)
+    print(f"[dit] {len(keys)} tensors ({quant_count} quantized as {quant_mode}, {f32_count} kept F32), "
+          f"{human_bytes(total_bytes)}")
+    return out_path
+
+
+# ---------------------------------------------------------------------------
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--encoder", type=Path, required=True, help="path to the Gemma-4 + aggregate-projection safetensors checkpoint")
-    ap.add_argument("--video-vae-conv", type=Path, required=True, help="path to the LTX-2.5 *conv* video VAE safetensors checkpoint (deterministic single-pass decoder; this is the only video VAE any consumer in this tree loads)")
+    ap.add_argument("--dit", type=Path, default=None, help="optional path to the LTX-2.5 DiT safetensors checkpoint")
+    ap.add_argument("--quant", type=str, default="none", choices=LTX2_QUANT_CHOICES,
+                    help="hardware-matched DiT quantization scheme (nvfp4 for Blackwell/DGX Spark, convrot_int8 for 32-48GB/Strix Halo, pq4_2 for Strix Halo KILN0 & M5 Pro Metal 4)")
+    ap.add_argument("--encoder", type=Path, default=None, help="path to the Gemma-4 + aggregate-projection safetensors checkpoint")
+    ap.add_argument("--video-vae-conv", type=Path, default=None, help="path to the LTX-2.5 *conv* video VAE safetensors checkpoint (deterministic single-pass decoder; this is the only video VAE any consumer in this tree loads)")
     ap.add_argument("--video-vae", type=Path, default=None, help=argparse.SUPPRESS)
-    ap.add_argument("--audio-vae", type=Path, required=True, help="path to the LTX-2.5 audio VAE safetensors checkpoint")
+    ap.add_argument("--audio-vae", type=Path, default=None, help="path to the LTX-2.5 audio VAE safetensors checkpoint")
     ap.add_argument("--outdir", type=Path, required=True, help="output directory for the produced GGUF files")
     args = ap.parse_args()
 
@@ -1362,11 +1738,19 @@ def main() -> None:
             "component finder must dodge. Pass --video-vae-conv <conv checkpoint> instead."
         )
 
+    if args.dit is None and args.encoder is None and args.video_vae_conv is None and args.audio_vae is None:
+        ap.error("at least one of --dit, --encoder, --video-vae-conv, or --audio-vae is required")
+
     args.outdir.mkdir(parents=True, exist_ok=True)
 
-    convert_encoder(args.encoder, args.outdir)
-    convert_vae(args.video_vae_conv, args.outdir, "video-conv")
-    convert_vae(args.audio_vae, args.outdir, "audio")
+    if args.dit is not None:
+        convert_dit(args.dit, args.outdir, args.quant)
+    if args.encoder is not None:
+        convert_encoder(args.encoder, args.outdir)
+    if args.video_vae_conv is not None:
+        convert_vae(args.video_vae_conv, args.outdir, "video-conv")
+    if args.audio_vae is not None:
+        convert_vae(args.audio_vae, args.outdir, "audio")
 
 
 if __name__ == "__main__":
