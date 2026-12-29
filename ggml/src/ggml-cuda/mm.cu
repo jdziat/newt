@@ -937,6 +937,12 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         (src1->ne[1] == 1 || src1->ne[1] == dst->src[2]->ne[0])) {
         return false;
     }
+    if (src0->type == GGML_TYPE_PQ4_1 && ggml_cuda_mul_mat_id_pq4_1_grouped_gpu_supported(dst, cc)) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_PQ4_2 && ggml_cuda_mul_mat_id_pq4_2_grouped_gpu_supported(dst, cc)) {
+        return false;
+    }
 
     const bool is_pq_no_mmvq = src0->type == GGML_TYPE_PQ3_0 || src0->type == GGML_TYPE_PQ5_0 || src0->type == GGML_TYPE_PQ4_1 || src0->type == GGML_TYPE_PQ4_2;
     if (!is_pq_no_mmvq && dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
@@ -999,6 +1005,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         } else {
             ggml_cuda_mul_mat_pq4_1(ctx, src0, src1, ids, dst);
         }
+        return false;
+    }
+    if (src0->type == GGML_TYPE_PQ4_1 && ggml_cuda_mul_mat_id_pq4_1_grouped_gpu(ctx, src0, src1, ids, dst)) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_PQ4_2 && ggml_cuda_mul_mat_id_pq4_2_grouped_gpu(ctx, src0, src1, ids, dst)) {
         return false;
     }
 

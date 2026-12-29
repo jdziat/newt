@@ -16,6 +16,14 @@ bool ggml_cuda_mul_mat_pq4_2_grouped(
     int64_t n_experts,
     int64_t ne_sorted);
 
+bool ggml_cuda_mul_mat_id_pq4_2_grouped_gpu_supported(const ggml_tensor * dst, int cc);
+bool ggml_cuda_mul_mat_id_pq4_2_grouped_gpu(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0,
+    const ggml_tensor * src1,
+    const ggml_tensor * ids,
+    ggml_tensor * dst);
+
 bool ggml_cuda_mul_mat_pq4_2_qkv(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * mm_q,

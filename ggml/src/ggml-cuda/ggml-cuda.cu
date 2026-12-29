@@ -8181,7 +8181,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 return false;
                             }
                             if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
-                                (w->ne[0] & 3) != 0 || w->ne[1] > 512 || x->ne[1] > 4096 ||
+                                (w->ne[0] & 3) != 0 || w->ne[1] > 512 || x->ne[1] > 32 ||
                                 ((((uintptr_t) w->data) & 15) != 0) || ((((uintptr_t) x->data) & 15) != 0)) {
                                 return false;
                             }
@@ -8476,7 +8476,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                      (out_w_t->src[1] == n_gr && out_w_t->src[0] == n_vf)) &&
                                     out_w_t->type == GGML_TYPE_F32 && ggml_is_contiguous(out_w_t) && ggml_is_contiguous(out_i_t) &&
                                     x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
-                                    x->ne[1] <= 4096 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                                    x->ne[1] <= 32 && x->ne[2] == 1 && x->ne[3] == 1 &&
                                     ggml_get_unary_op(n_g1) == GGML_UNARY_OP_GELU_ERF &&
                                     ggml_get_unary_op(n_g2) == GGML_UNARY_OP_GELU_ERF &&
                                     norm_w->type == GGML_TYPE_F32 && ggml_is_contiguous(norm_w) && norm_w->ne[0] == d && norm_w->ne[1] == 1 &&
@@ -9194,14 +9194,31 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 }
                 // else: properties changed or first call - execute directly (use_cuda_graph stays false)
             } else {
-                // Post-warmup: normal CUDA graph operation
+                // Post-warmup: normal CUDA graph operation.
+                // Track consecutive property changes per cached graph so a one-off pointer/KV-size
+                // shift (common during variable-length speculative decode with p_min) performs an
+                // immediate in-place cudaGraphExecUpdate instead of resetting warmup and falling
+                // back to eager execution for 2 steps. Only genuinely thrashing graphs (>= 2
+                // consecutive changes) reset warmup.
+                static thread_local std::unordered_map<const ggml_cuda_graph *, int> s_consec_prop_changes;
                 if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                    int & consec = s_consec_prop_changes[graph];
+                    if (!graph->instances.empty() && consec == 0) {
+                        consec = 1;
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = true;
+                        if (ggml_cuda_graph_debug_enabled()) {
+                            GGML_LOG_DEBUG("%s: CUDA graph in-place exec update on property change\n", __func__);
+                        }
+                    } else {
+                        consec = 0;
+                        graph->warmup_complete = false;
+                        if (ggml_cuda_graph_debug_enabled()) {
+                            GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                        }
                     }
                 } else {
+                    s_consec_prop_changes[graph] = 0;
                     use_cuda_graph = true;
                     cuda_graph_update_required = graph->instances.empty();
                 }

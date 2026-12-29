@@ -19,6 +19,17 @@ bool ggml_cuda_mul_mat_pq4_1_grouped(
     int64_t n_experts,
     int64_t ne_sorted);
 
+// Zero-sync GPU-resident grouped-MoE PQ4_1 matmul for prefill (multi-token MUL_MAT_ID).
+// Performs expert grouping, tile descriptor construction, fused gather+FWHT->FP16,
+// grouped MMA/WMMA GEMM, and scatter+invalid-zeroing entirely on GPU with zero host sync.
+bool ggml_cuda_mul_mat_id_pq4_1_grouped_gpu_supported(const ggml_tensor * dst, int cc);
+bool ggml_cuda_mul_mat_id_pq4_1_grouped_gpu(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0,
+    const ggml_tensor * src1,
+    const ggml_tensor * ids,
+    ggml_tensor * dst);
+
 // Fused triple dispatch for three PQ4_1 matmuls sharing the same src1
 // (Q/K/V projection in attention).  One activation quantize + one kernel
 // launch replaces 3 separate dispatches.  Returns false if preconditions

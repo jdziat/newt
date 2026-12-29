@@ -1,4 +1,5 @@
 #include "nestquant-flute.cuh"
+#include "mma.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "blaslt.cuh"
@@ -2889,6 +2890,396 @@ static __global__ void nqf_qtip_group_pairs_kernel(
             sorted_t[pos] = t;
         }
     }
+}
+
+// ============================================================================
+// Zero-sync GPU-grouped FLUTE-4b Tensor-Core MMA MoE prefill path (NVIDIA sm_75+):
+//   Eliminates per-MoE cudaStreamSynchronize, host active_e H2D copies, 32 MB VRAM
+//   dequant roundtrips, and up to 16 sequential cuBLASLt launches per MoE op.
+// ============================================================================
+struct nqf_flute_mma_tile_desc {
+    int32_t expert_id;
+    int32_t row_offset;
+    int32_t tok_offset;
+    int32_t tok_count;
+};
+
+static __global__ void nqf_flute_group_pairs_and_tiles_kernel(
+        const char * __restrict__ ids,
+        int64_t                   n_used,
+        int64_t                   n_tok,
+        int64_t                   n_expert,
+        size_t                    ids_nb0,
+        size_t                    ids_nb1,
+        int32_t                   d_out,
+        int32_t                   tile_m,
+        int32_t                   tile_n,
+        int32_t    * __restrict__ offsets,
+        int32_t    * __restrict__ cursor,
+        int32_t    * __restrict__ tile_offsets,
+        int32_t    * __restrict__ d_n_tiles,
+        int32_t    * __restrict__ invalid_count,
+        int32_t    * __restrict__ sorted_s,
+        int32_t    * __restrict__ sorted_t,
+        int32_t    * __restrict__ invalid_s,
+        int32_t    * __restrict__ invalid_t,
+        nqf_flute_mma_tile_desc * __restrict__ tiles) {
+    const int64_t n_pairs = n_used * n_tok;
+    for (int64_t e = (int64_t) threadIdx.x; e <= n_expert; e += blockDim.x) {
+        offsets[e] = 0;
+    }
+    if (threadIdx.x == 0) {
+        *invalid_count = 0;
+    }
+    __syncthreads();
+
+    for (int64_t p = (int64_t) threadIdx.x; p < n_pairs; p += blockDim.x) {
+        const int32_t t   = (int32_t) (p / n_used);
+        const int32_t s   = (int32_t) (p - (int64_t) t * n_used);
+        const int32_t eid = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+        if (eid >= 0 && eid < (int32_t) n_expert) {
+            atomicAdd(&offsets[eid + 1], 1);
+        } else {
+            const int32_t idx = atomicAdd(invalid_count, 1);
+            invalid_s[idx] = s;
+            invalid_t[idx] = t;
+        }
+    }
+    __syncthreads();
+
+    const int32_t n_m = (d_out + tile_m - 1) / tile_m;
+    if (threadIdx.x == 0) {
+        int32_t tok_acc  = 0;
+        int32_t tile_acc = 0;
+        offsets[0]      = 0;
+        tile_offsets[0] = 0;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            const int32_t cnt = offsets[e + 1];
+            tok_acc += cnt;
+            offsets[e + 1] = tok_acc;
+            if (cnt > 0) {
+                tile_acc += ((cnt + tile_n - 1) / tile_n) * n_m;
+            }
+            tile_offsets[e + 1] = tile_acc;
+        }
+        *d_n_tiles = tile_acc;
+    }
+    __syncthreads();
+
+    for (int64_t e = (int64_t) threadIdx.x; e < n_expert; e += blockDim.x) {
+        const int32_t p0  = offsets[e];
+        const int32_t p1  = offsets[e + 1];
+        const int32_t cnt = p1 - p0;
+        cursor[e] = p0;
+        if (cnt > 0) {
+            int32_t t_idx = tile_offsets[e];
+            for (int32_t tn = 0; tn < cnt; tn += tile_n) {
+                const int32_t tc = (cnt - tn < tile_n) ? (cnt - tn) : tile_n;
+                for (int32_t tm = 0; tm < d_out; tm += tile_m) {
+                    tiles[t_idx++] = { (int32_t) e, tm, p0 + tn, tc };
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int64_t p = (int64_t) threadIdx.x; p < n_pairs; p += blockDim.x) {
+        const int32_t t   = (int32_t) (p / n_used);
+        const int32_t s   = (int32_t) (p - (int64_t) t * n_used);
+        const int32_t eid = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+        if (eid >= 0 && eid < (int32_t) n_expert) {
+            const int32_t pos = atomicAdd(&cursor[eid], 1);
+            sorted_s[pos] = s;
+            sorted_t[pos] = t;
+        }
+    }
+}
+
+static __global__ void nqf_flute_gather_x_f16_gpu_kernel(
+        const char    * __restrict__ x,
+        half          * __restrict__ x_sorted_f16,
+        int64_t                      d_in,
+        int64_t                      n_x,
+        int64_t                      n_expert,
+        size_t                       x_nb1,
+        size_t                       x_nb2,
+        const int32_t * __restrict__ offsets,
+        const int32_t * __restrict__ sorted_s,
+        const int32_t * __restrict__ sorted_t) {
+    const int64_t p = (int64_t) blockIdx.y;
+    if (p >= (int64_t) offsets[n_expert]) {
+        return;
+    }
+    const int32_t s   = sorted_s[p];
+    const int32_t t   = sorted_t[p];
+    const int64_t ix1 = (n_x == 1) ? 0 : ((int64_t) s % n_x);
+    const float * src = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t * x_nb2);
+    half        * dst = x_sorted_f16 + p * d_in;
+    if ((d_in & 3) == 0 && ((((uintptr_t) src) & 15) == 0) && ((((uintptr_t) dst) & 7) == 0)) {
+        const float4 * s4 = (const float4 *) src;
+        uint2        * d4 = (uint2 *) dst;
+        const int64_t  n4 = d_in >> 2;
+        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+            const float4 v  = s4[i];
+            const half2  h0 = __floats2half2_rn(v.x, v.y);
+            const half2  h1 = __floats2half2_rn(v.z, v.w);
+            uint2 bits;
+            memcpy(&bits.x, &h0, sizeof(uint32_t));
+            memcpy(&bits.y, &h1, sizeof(uint32_t));
+            d4[i] = bits;
+        }
+    } else {
+        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < d_in; i += (int64_t) gridDim.x * blockDim.x) {
+            dst[i] = __float2half(src[i]);
+        }
+    }
+}
+
+static __global__ void nqf_flute_scatter_y_f32_gpu_kernel(
+        const float   * __restrict__ y_sorted,
+        const char    * __restrict__ x,
+        const char    * __restrict__ ids,
+        const float   * __restrict__ Z,
+        const char    * __restrict__ l1,
+        char          * __restrict__ dst,
+        int64_t                      d_out,
+        int64_t                      n_used,
+        int64_t                      n_x,
+        int64_t                      n_expert,
+        int32_t                      rank,
+        size_t                       x_nb1,
+        size_t                       x_nb2,
+        size_t                       ids_nb0,
+        size_t                       ids_nb1,
+        size_t                       l1_nb1,
+        size_t                       l1_nb2,
+        size_t                       dst_nb1,
+        size_t                       dst_nb2,
+        const int32_t * __restrict__ offsets,
+        const int32_t * __restrict__ sorted_s,
+        const int32_t * __restrict__ sorted_t,
+        const int32_t * __restrict__ invalid_count,
+        const int32_t * __restrict__ invalid_s,
+        const int32_t * __restrict__ invalid_t,
+        const int32_t * __restrict__ csr_row_ptr,
+        const int32_t * __restrict__ csr_col_idx,
+        const char    * __restrict__ csr_val,
+        bool                         csr_val_f16,
+        const char    * __restrict__ bias,
+        size_t                       bias_nb1,
+        const char    * __restrict__ add_ext,
+        size_t                       add_ext_nb1,
+        size_t                       add_ext_nb2) {
+    const int64_t p = (int64_t) blockIdx.y;
+    const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (p == 0 && r < d_out) {
+        const int32_t n_inv = *invalid_count;
+        for (int32_t i = 0; i < n_inv; ++i) {
+            const int32_t is_i = invalid_s[i];
+            const int32_t it_i = invalid_t[i];
+            float * dst_inv = (float *) (dst + (size_t) is_i * dst_nb1 + (size_t) it_i * dst_nb2);
+            const float ae  = add_ext ? ((const float *) (add_ext + (size_t) is_i * add_ext_nb1 + (size_t) it_i * add_ext_nb2))[r] : 0.0f;
+            dst_inv[r] = ae;
+        }
+    }
+    const int64_t n_valid_pairs = (int64_t) offsets[n_expert];
+    if (p >= n_valid_pairs || r >= d_out) {
+        return;
+    }
+    const int32_t s = sorted_s[p];
+    const int32_t t = sorted_t[p];
+    float v = y_sorted[p * d_out + r];
+    const bool has_svdq = (Z != nullptr && l1 != nullptr && rank > 0);
+    if (has_svdq || bias != nullptr || csr_row_ptr != nullptr) {
+        const int32_t e = *(const int32_t *) (ids + (size_t) s * ids_nb0 + (size_t) t * ids_nb1);
+        if (has_svdq) {
+            const int64_t orig_pair = (int64_t) t * n_used + (int64_t) s;
+            const float * z_row     = Z + orig_pair * (int64_t) rank;
+            const half  * l1_row    = (const half *) (l1 + (size_t) r * l1_nb1 + (size_t) e * l1_nb2);
+            for (int32_t j = 0; j < rank; ++j) {
+                v = fmaf(z_row[j], __half2float(l1_row[j]), v);
+            }
+        }
+        if (csr_row_ptr != nullptr) {
+            const int64_t ix1   = (n_x == 1) ? 0 : ((int64_t) s % n_x);
+            const float * x_col = (const float *) (x + (size_t) ix1 * x_nb1 + (size_t) t * x_nb2);
+            const int64_t gr    = (int64_t) e * d_out + r;
+            const int32_t p0    = csr_row_ptr[gr];
+            const int32_t p1    = csr_row_ptr[gr + 1];
+            for (int32_t q = p0; q < p1; ++q) {
+                const int32_t c  = csr_col_idx[q];
+                const float   cv = csr_val_f16
+                    ? __half2float(((const half *) csr_val)[q])
+                    : ((const float *) csr_val)[q];
+                v = fmaf(cv, x_col[c], v);
+            }
+        }
+        if (bias != nullptr) {
+            const float * bias_e = (const float *) (bias + (size_t) e * bias_nb1);
+            v += bias_e[r];
+        }
+    }
+    if (add_ext != nullptr) {
+        v += ((const float *) (add_ext + (size_t) s * add_ext_nb1 + (size_t) t * add_ext_nb2))[r];
+    }
+    float * dst_p = (float *) (dst + (size_t) s * dst_nb1 + (size_t) t * dst_nb2);
+    dst_p[r] = v;
+}
+
+// Grouped FLUTE-4b Tensor-Core MMA kernel (TILE_M=128, TILE_N=32, TILE_K=128, 16 warps).
+// Dequantizes 4-bit FLUTE weights on the fly through 2 KB SMEM float2 LUT directly into
+// 34 KB w_smem (zero VRAM roundtrip, exact bit parity with nqf_flute_dequant_f16_kernel<4>).
+// Total SMEM = 45,568 B (< 48 KB default -> 2 CTAs/SM on Blackwell).
+static __global__ __launch_bounds__(512, 1) void nqf_flute4b_mma_grouped_kernel(
+        const char    * __restrict__ packed,
+        const char    * __restrict__ scales,
+        const float   * __restrict__ vec_lut,
+        const half    * __restrict__ x_sorted_f16,
+        float         * __restrict__ y_sorted_f32,
+        const nqf_flute_mma_tile_desc * __restrict__ tiles,
+        const int32_t * __restrict__ d_n_tiles,
+        int64_t                      d_in,
+        int64_t                      d_out,
+        int32_t                      gs_shift,
+        size_t                       p_nb1,
+        size_t                       p_nb2,
+        size_t                       s_nb1,
+        size_t                       s_nb2) {
+#if !defined(TURING_MMA_AVAILABLE)
+    (void) packed; (void) scales; (void) vec_lut; (void) x_sorted_f16; (void) y_sorted_f32;
+    (void) tiles; (void) d_n_tiles; (void) d_in; (void) d_out; (void) gs_shift;
+    (void) p_nb1; (void) p_nb2; (void) s_nb1; (void) s_nb2;
+#else
+    if ((int) blockIdx.x >= *d_n_tiles) {
+        return;
+    }
+    const nqf_flute_mma_tile_desc desc = tiles[blockIdx.x];
+
+    constexpr int TILE_M   = 128;
+    constexpr int TILE_N   = 32;
+    constexpr int TILE_K   = 128;
+    constexpr int S_STRIDE = TILE_K + 8; // 136 halfs -> conflict-free ldmatrix
+
+    __shared__ __align__(16) float2 s_lut2[256];            //  2,048 B
+    __shared__ __align__(16) half   w_smem[TILE_M * S_STRIDE]; // 34,816 B
+    __shared__ __align__(16) half   a_smem[TILE_N * S_STRIDE]; //  8,704 B
+
+    const int lane    = (int) threadIdx.x;
+    const int warp_id = (int) threadIdx.y; // 0..15
+    const int tid     = warp_id * 32 + lane;
+    const int warp_m  = warp_id & 7;       // 8 M-warps x 16 rows = 128 rows
+    const int warp_n  = warp_id >> 3;      // 2 N-warps x 16 toks = 32 toks
+    const bool has_hi = desc.tok_count > 16;
+
+    // Load 256 x float2 FLUTE-4b LUT into SMEM once.
+    if ((((uintptr_t) vec_lut) & 15u) == 0u) {
+        if (tid < 128) {
+            ((float4 *) s_lut2)[tid] = ((const float4 *) vec_lut)[tid];
+        }
+    } else {
+        ((float *) s_lut2)[tid] = vec_lut[tid];
+    }
+    __syncthreads();
+
+    const int n_blocks_k = (int) (d_in >> 7); // d_in / 128
+    const char * p_exp   = packed + (size_t) desc.expert_id * p_nb2;
+    const char * s_exp   = scales + (size_t) desc.expert_id * s_nb2;
+
+    // Weight load: 512 threads = 4 threads/row x 128 rows (4 uint32 = 32 weights/thread).
+    const int  w_load_row = tid >> 2; // 0..127
+    const int  w_load_j   = tid & 3;  // 0..3
+    const int  w_abs_row  = desc.row_offset + w_load_row;
+    const bool w_valid    = w_abs_row < (int) d_out;
+    const uint32_t * p_row = w_valid ? (const uint32_t *) (p_exp + (size_t) w_abs_row * p_nb1) : nullptr;
+    const half     * s_row = w_valid ? (const half     *) (s_exp + (size_t) w_abs_row * s_nb1) : nullptr;
+    const bool p_u4_ok     = w_valid && ((((uintptr_t) p_row) & 15u) == 0u);
+
+    // Activation load: 512 threads = 16 threads/tok x 32 toks (8 halfs = 16B/thread).
+    const int  a_load_tok = tid >> 4;        // 0..31
+    const int  a_load_k   = (tid & 15) * 8;  // 0, 8, ..., 120
+    const bool a_valid    = a_load_tok < desc.tok_count;
+    const half * a_base   = a_valid
+        ? (x_sorted_f16 + (int64_t) (desc.tok_offset + a_load_tok) * d_in + a_load_k)
+        : nullptr;
+
+    const half2 h2_zero = __float2half2_rn(0.0f);
+
+    using namespace ggml_cuda_mma;
+    tile<16, 8, float> D[2];
+
+    for (int kb = 0; kb < n_blocks_k; ++kb) {
+        if (w_valid) {
+            const int   g_idx = ((kb << 7) + (w_load_j << 5)) >> gs_shift;
+            const float sc    = __half2float(s_row[g_idx]);
+            const uint32_t * pw = p_row + (kb << 4) + (w_load_j << 2);
+            uint32_t words[4];
+            if (p_u4_ok) {
+                const uint4 qv = *(const uint4 *) pw;
+                words[0] = qv.x; words[1] = qv.y; words[2] = qv.z; words[3] = qv.w;
+            } else {
+                words[0] = pw[0]; words[1] = pw[1]; words[2] = pw[2]; words[3] = pw[3];
+            }
+            half2 * dst_h2 = (half2 *) &w_smem[w_load_row * S_STRIDE + (w_load_j << 5)];
+            #pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+                const uint32_t w  = words[wi];
+                const float2   f0 = s_lut2[ w        & 0xFFu];
+                const float2   f1 = s_lut2[(w >>  8) & 0xFFu];
+                const float2   f2 = s_lut2[(w >> 16) & 0xFFu];
+                const float2   f3 = s_lut2[(w >> 24) & 0xFFu];
+                dst_h2[wi * 4 + 0] = __floats2half2_rn(sc * f0.x, sc * f0.y);
+                dst_h2[wi * 4 + 1] = __floats2half2_rn(sc * f1.x, sc * f1.y);
+                dst_h2[wi * 4 + 2] = __floats2half2_rn(sc * f2.x, sc * f2.y);
+                dst_h2[wi * 4 + 3] = __floats2half2_rn(sc * f3.x, sc * f3.y);
+            }
+        } else {
+            half2 * dst_h2 = (half2 *) &w_smem[w_load_row * S_STRIDE + (w_load_j << 5)];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                dst_h2[i] = h2_zero;
+            }
+        }
+
+        if (a_valid) {
+            *(uint4 *) &a_smem[a_load_tok * S_STRIDE + a_load_k] = *(const uint4 *) (a_base + (kb << 7));
+        } else if (a_load_tok < 16 || has_hi) {
+            half2 * dst_a = (half2 *) &a_smem[a_load_tok * S_STRIDE + a_load_k];
+            dst_a[0] = h2_zero; dst_a[1] = h2_zero; dst_a[2] = h2_zero; dst_a[3] = h2_zero;
+        }
+
+        __syncthreads();
+
+        if (warp_n == 0 || has_hi) {
+            #pragma unroll
+            for (int k_half = 0; k_half < 8; ++k_half) {
+                tile<16, 8, half2> A_tile;
+                load_ldmatrix(A_tile, (const half2 *) &w_smem[(warp_m * 16) * S_STRIDE + k_half * 16], S_STRIDE / 2);
+                #pragma unroll
+                for (int ns = 0; ns < 2; ++ns) {
+                    tile<8, 8, half2> B_tile;
+                    load_ldmatrix(B_tile, (const half2 *) &a_smem[(warp_n * 16 + ns * 8) * S_STRIDE + k_half * 16], S_STRIDE / 2);
+                    mma(D[ns], A_tile, B_tile);
+                }
+            }
+        }
+
+        __syncthreads();
+    }
+
+    if (warp_n == 0 || has_hi) {
+        #pragma unroll
+        for (int ns = 0; ns < 2; ++ns) {
+            #pragma unroll
+            for (int l = 0; l < D[ns].ne; ++l) {
+                const int out_row   = desc.row_offset + warp_m * 16 + D[ns].get_i(l);
+                const int local_tok = warp_n * 16 + ns * 8 + D[ns].get_j(l);
+                if (out_row < (int) d_out && local_tok < desc.tok_count) {
+                    y_sorted_f32[(int64_t) (desc.tok_offset + local_tok) * d_out + out_row] = D[ns].x[l];
+                }
+            }
+        }
+    }
+#endif
 }
 
 template <int SUB_WARP, int ROWS_PER_SUBWARP = 2>
@@ -10636,13 +11027,23 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
 #else
     const bool   use_wmma_flute      = false;
 #endif
+#if !defined(GGML_USE_HIP)
+    const bool   use_mma_flute       = turing_mma_available(dev_cc) &&
+                                       (bits == 4) && (n_tok >= 8) && (n_expert <= 65535) &&
+                                       (group_size >= 32) && ((group_size & (group_size - 1)) == 0) &&
+                                       ((d_in & 127) == 0) && ((d_in % group_size) == 0) &&
+                                       (se_weights_ptr == nullptr);
+#else
+    const bool   use_mma_flute       = false;
+#endif
     const int64_t flute_gemm_min_mt  = use_wmma_flute ? 32 : 2;
-    const bool    use_moe_gemm       = (n_tok >= 8) && !ctx.in_graph_capture &&
+    const bool    use_moe_gemm       = !use_mma_flute && (n_tok >= 8) && !ctx.in_graph_capture &&
                                        fast_fp16_hardware_available(dev_cc) &&
                                        (n_pairs >= n_expert * flute_gemm_min_mt) && (n_expert <= 65535) &&
                                        !(use_wmma_flute && se_weights_ptr != nullptr);
-    if (use_moe_gemm && se_weights_ptr != nullptr) {
-        // Let large-batch GEMM prefill with SE fall back to separate FLUTE GEMM + MMQ/cuBLAS SE + blend.
+    if ((use_moe_gemm || (n_tok >= 8 && turing_mma_available(dev_cc) && bits == 4 && (n_pairs >= n_expert * 2))) &&
+        se_weights_ptr != nullptr) {
+        // Let large-batch GEMM prefill with SE fall back to separate FLUTE MMA/GEMM + MMQ/cuBLAS SE + blend.
         return false;
     }
 
@@ -10655,7 +11056,7 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
         ? ((size_t) (d_in >> 2) * sizeof(int) + (size_t) (d_in / QK8_0) * sizeof(float))
         : 0;
     const size_t shmem_dec   = std::max<size_t>(lut_bytes + (use_sx ? (size_t) d_in * sizeof(float) : 0), se_q8_shmem);
-    if (!use_moe_gemm && !use_wmma_flute &&
+    if (!use_moe_gemm && !use_wmma_flute && !use_mma_flute &&
         ((!use_sx && !x_vec4_ok) || (se_weights_ptr != nullptr && !x_vec4_ok) || shmem_dec > smpb)) {
         return false;
     }
@@ -10750,6 +11151,69 @@ bool ggml_cuda_op_flute_lut_mul_mat_id_fused(
             x->nb[1], x->nb[2], l2->nb[1], l2->nb[2], ids->nb[0], ids->nb[1],
             se_ids_ptr, n_se);
     }
+
+#if !defined(GGML_USE_HIP)
+    if (use_mma_flute) {
+        constexpr int64_t tile_m = 128;
+        constexpr int64_t tile_n = 32;
+        const int64_t n_m         = (d_out + tile_m - 1) / tile_m;
+        const int64_t k_max       = std::min<int64_t>(n_expert, n_pairs);
+        const int64_t max_n_tiles = (k_max + (n_pairs - k_max) / tile_n) * n_m;
+
+        int32_t gs_shift = 0;
+        while ((1 << gs_shift) < group_size) {
+            ++gs_shift;
+        }
+
+        const size_t n_ws_ints = (size_t) (3 * n_expert + 4) + (size_t) (4 * n_pairs);
+        ggml_cuda_pool_alloc<int32_t> ws_alloc(ctx.pool(), n_ws_ints);
+        int32_t * ws              = ws_alloc.get();
+        int32_t * d_offsets       = ws;
+        int32_t * d_cursor        = d_offsets + (n_expert + 1);
+        int32_t * d_tile_offsets  = d_cursor  + n_expert;
+        int32_t * d_n_tiles       = d_tile_offsets + (n_expert + 1);
+        int32_t * d_invalid_count = d_n_tiles + 1;
+        int32_t * d_sorted_s      = d_invalid_count + 1;
+        int32_t * d_sorted_t      = d_sorted_s + n_pairs;
+        int32_t * d_invalid_s     = d_sorted_t + n_pairs;
+        int32_t * d_invalid_t     = d_invalid_s + n_pairs;
+
+        ggml_cuda_pool_alloc<nqf_flute_mma_tile_desc> tiles_dev(ctx.pool(), (size_t) std::max<int64_t>(1, max_n_tiles));
+        ggml_cuda_pool_alloc<half>  x_sorted_f16(ctx.pool(), (size_t) n_pairs * (size_t) d_in);
+        ggml_cuda_pool_alloc<float> y_sorted_f32(ctx.pool(), (size_t) n_pairs * (size_t) d_out);
+
+        nqf_flute_group_pairs_and_tiles_kernel<<<1, 256, 0, stream>>>(
+            (const char *) ids->data, n_used, n_tok, n_expert,
+            ids->nb[0], ids->nb[1], (int32_t) d_out, (int32_t) tile_m, (int32_t) tile_n,
+            d_offsets, d_cursor, d_tile_offsets, d_n_tiles, d_invalid_count,
+            d_sorted_s, d_sorted_t, d_invalid_s, d_invalid_t, tiles_dev.get());
+
+        const int64_t x_items = ((d_in & 3) == 0) ? (d_in >> 2) : d_in;
+        const dim3    grid_gx((unsigned) std::min<int64_t>((x_items + 255) / 256, 65535), (unsigned) n_pairs);
+        nqf_flute_gather_x_f16_gpu_kernel<<<grid_gx, 256u, 0, stream>>>(
+            (const char *) x->data, x_sorted_f16.get(), d_in, n_x, n_expert,
+            x->nb[1], x->nb[2], d_offsets, d_sorted_s, d_sorted_t);
+
+        nqf_flute4b_mma_grouped_kernel<<<(unsigned) max_n_tiles, dim3(32, 16), 0, stream>>>(
+            (const char *) packed->data, (const char *) scales->data, (const float *) vec_lut->data,
+            x_sorted_f16.get(), y_sorted_f32.get(), tiles_dev.get(), d_n_tiles,
+            d_in, d_out, gs_shift,
+            packed->nb[1], packed->nb[2], scales->nb[1], scales->nb[2]);
+
+        const dim3 grid_sc((unsigned) ((d_out + 255) / 256), (unsigned) n_pairs);
+        nqf_flute_scatter_y_f32_gpu_kernel<<<grid_sc, 256u, 0, stream>>>(
+            y_sorted_f32.get(), (const char *) x->data, (const char *) ids->data,
+            d_Z, l1 ? (const char *) l1->data : nullptr, (char *) dst->data,
+            d_out, n_used, n_x, n_expert, rank,
+            x->nb[1], x->nb[2], ids->nb[0], ids->nb[1],
+            l1 ? l1->nb[1] : 0, l1 ? l1->nb[2] : 0, dst->nb[1], dst->nb[2],
+            d_offsets, d_sorted_s, d_sorted_t, d_invalid_count, d_invalid_s, d_invalid_t,
+            csr_row_ptr, csr_col_idx, csr_val, csr_val_f16, bias_ptr, bias_nb1,
+            add_ext_ptr, add_ext_nb1, add_ext_nb2);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+#endif
 
     if (use_moe_gemm) {
         const size_t n_ints = (size_t) (2 * n_expert + 2) + (size_t) (4 * n_pairs);
