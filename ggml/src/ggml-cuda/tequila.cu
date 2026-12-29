@@ -1,4 +1,5 @@
 #include "tequila.cuh"
+#include "mma.cuh"
 #include "common-math.cuh"
 #include "common-reduce.cuh"
 #include "common-float.cuh"
@@ -2224,6 +2225,137 @@ static __global__ void k_zaya_cca_conv_dw_grp_f16_k2(
     dst[ts * ch + ch_idx] = acc;
 }
 
+// Tensor-Core MMA tiled kernel for ZAYA CCA depthwise (d_k=2, F16) + grouped (g_k=2, F16) conv1d.
+// Tiles T_TILE=32 tokens per CTA across HD=128 channels -> 32x reduction in w_grp global bandwidth
+// and ~20x faster prefill than per-token scalar FMA. Fits in 43.5 KB SMEM (<= 48 KB default).
+static __global__ __launch_bounds__(256, 2) void k_zaya_cca_conv_dw_grp_f16_k2_mma_128(
+        const float * __restrict__ pad_in,
+        const half2 * __restrict__ w_dw,
+        const float * __restrict__ dw_bias,
+        const half  * __restrict__ w_grp,
+        const float * __restrict__ grp_bias,
+        float       * __restrict__ dst,
+        const int64_t              n_grp,
+        const int64_t              pad_len,
+        const int64_t              slice_tok,
+        const int64_t              n_total,
+        const size_t               w_nb1,
+        const size_t               w_nb2,
+        const size_t               w_nb3) {
+#if !defined(TURING_MMA_AVAILABLE)
+    (void) pad_in; (void) w_dw; (void) dw_bias; (void) w_grp; (void) grp_bias; (void) dst;
+    (void) n_grp; (void) pad_len; (void) slice_tok; (void) n_total;
+    (void) w_nb1; (void) w_nb2; (void) w_nb3;
+#else
+    constexpr int HD       = 128;
+    constexpr int T_TILE   = 32;
+    constexpr int S_STRIDE = HD + 8; // 136 halfs -> conflict-free ldmatrix
+
+    __shared__ __align__(16) half s_w[HD * S_STRIDE];      // 34,816 B
+    __shared__ __align__(16) half s_x[T_TILE * S_STRIDE];  //  8,704 B
+
+    const int     lane    = (int) threadIdx.x;
+    const int     warp_id = (int) threadIdx.y; // 0..7
+    const int     tid     = warp_id * 32 + lane;
+    const int     warp_m  = warp_id & 3;       // 4 M-warps x 32 rows = 128 rows
+    const int     warp_n  = warp_id >> 2;      // 2 N-warps x 16 toks = 32 toks
+    const int64_t g       = (int64_t) blockIdx.x;
+    const int64_t ts0     = (int64_t) blockIdx.y * T_TILE;
+    const int64_t ch      = n_grp * HD;
+    const int64_t g_off   = g * HD;
+
+    const int     k_ch    = tid & 127;         // 0..127 (coalesced across 128 threads)
+    const int     ti_init = tid >> 7;          // 0 or 1
+    const int64_t ch_idx  = g_off + k_ch;
+    const float2  dw      = __half22float2(w_dw[ch_idx]);
+    const float   dwb     = dw_bias ? dw_bias[ch_idx] : 0.0f;
+
+    const char * w_grp_g  = (const char *) w_grp + (size_t) g * w_nb2;
+    const bool   w_u4_ok  = ((((uintptr_t) w_grp_g) & 15u) == 0u) && ((w_nb1 & 15u) == 0u) && ((w_nb3 & 15u) == 0u);
+    const int    w_row0   = tid >> 4;          // 0..15
+    const int    w_c8     = (tid & 15) * 8;    // 0, 8, ..., 120
+
+    using namespace ggml_cuda_mma;
+    tile<16, 8, float> D[2][2];
+
+    #pragma unroll
+    for (int tap = 0; tap < 2; ++tap) {
+        // 1. Load W_tap[128, 128] into s_w (16B coalesced uint4 loads when 16B-aligned).
+        const char * w_tap = w_grp_g + (size_t) tap * w_nb3;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const int    o     = w_row0 + p * 16;
+            const char * src_o = w_tap + (size_t) o * w_nb1;
+            half       * dst_o = s_w + o * S_STRIDE + w_c8;
+            if (w_u4_ok) {
+                *(uint4 *) dst_o = *(const uint4 *) (src_o + w_c8 * 2);
+            } else {
+                const half2 * sh2 = (const half2 *) (src_o + w_c8 * 2);
+                half2       * dh2 = (half2 *) dst_o;
+                dh2[0] = sh2[0]; dh2[1] = sh2[1]; dh2[2] = sh2[2]; dh2[3] = sh2[3];
+            }
+        }
+
+        // 2. Compute h_tap[32, 128] = dw.x * pad[t+tap] + dw.y * pad[t+tap+1] + dwb -> FP16 in s_x.
+        #pragma unroll
+        for (int ti = ti_init; ti < T_TILE; ti += 2) {
+            const int64_t ts = ts0 + ti;
+            if (ts < n_total) {
+                const int64_t seq    = ts / slice_tok;
+                const int64_t t      = ts - seq * slice_tok;
+                const float * p_base = pad_in + (seq * pad_len + t) * ch + ch_idx;
+                const float   pa     = p_base[(int64_t) tap * ch];
+                const float   pb     = p_base[(int64_t) (tap + 1) * ch];
+                s_x[ti * S_STRIDE + k_ch] = __float2half_rn(fmaf(dw.y, pb, fmaf(dw.x, pa, dwb)));
+            } else {
+                s_x[ti * S_STRIDE + k_ch] = __float2half(0.0f);
+            }
+        }
+
+        __syncthreads();
+
+        // 3. Tensor-Core m16n8k16 GEMM: 8 k-halves x (2 M-tiles x 2 N-tiles) per warp.
+        #pragma unroll
+        for (int k_half = 0; k_half < 8; ++k_half) {
+            tile<16, 8, half2> A0, A1;
+            load_ldmatrix(A0, (const half2 *) &s_w[(warp_m * 32 +  0) * S_STRIDE + k_half * 16], S_STRIDE / 2);
+            load_ldmatrix(A1, (const half2 *) &s_w[(warp_m * 32 + 16) * S_STRIDE + k_half * 16], S_STRIDE / 2);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                tile<8, 8, half2> B;
+                load_ldmatrix(B, (const half2 *) &s_x[(warp_n * 16 + nt * 8) * S_STRIDE + k_half * 16], S_STRIDE / 2);
+                mma(D[0][nt], A0, B);
+                mma(D[1][nt], A1, B);
+            }
+        }
+
+        if (tap == 0) {
+            __syncthreads();
+        }
+    }
+
+    // 4. Write-back with optional grp_bias in FP32.
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            #pragma unroll
+            for (int l = 0; l < D[mt][nt].ne; ++l) {
+                const int     o  = warp_m * 32 + mt * 16 + D[mt][nt].get_i(l);
+                const int64_t ts = ts0 + warp_n * 16 + nt * 8 + D[mt][nt].get_j(l);
+                if (ts < n_total) {
+                    float val = D[mt][nt].x[l];
+                    if (grp_bias != nullptr) {
+                        val += grp_bias[g_off + o];
+                    }
+                    dst[ts * ch + g_off + o] = val;
+                }
+            }
+        }
+    }
+#endif
+}
+
 void ggml_cuda_op_zaya_cca_conv_dw_grp(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor         * pad_in,
@@ -2241,8 +2373,19 @@ void ggml_cuda_op_zaya_cca_conv_dw_grp(
     if (n_grp <= 0 || n_total <= 0) {
         return;
     }
-    const dim3 grid((unsigned) n_grp, (unsigned) n_total);
-    if (head_dim == 128) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (head_dim == 128 && n_total >= 8 && turing_mma_available(cc)) {
+        const dim3 grid((unsigned) n_grp, (unsigned) ((n_total + 31) / 32));
+        const dim3 block(32, 8);
+        k_zaya_cca_conv_dw_grp_f16_k2_mma_128<<<grid, block, 0, ctx.stream()>>>(
+            (const float *) pad_in->data, (const half2 *) w_dw->data,
+            dw_bias ? (const float *) dw_bias->data : nullptr,
+            (const half *) w_grp->data,
+            grp_bias ? (const float *) grp_bias->data : nullptr,
+            (float *) dst->data, n_grp, pad_len, slice_tok, n_total,
+            w_grp->nb[1], w_grp->nb[2], w_grp->nb[3]);
+    } else if (head_dim == 128) {
+        const dim3 grid((unsigned) n_grp, (unsigned) n_total);
         k_zaya_cca_conv_dw_grp_f16_k2<128><<<grid, 128, 0, ctx.stream()>>>(
             (const float *) pad_in->data, (const half2 *) w_dw->data,
             dw_bias ? (const float *) dw_bias->data : nullptr,
@@ -2251,6 +2394,7 @@ void ggml_cuda_op_zaya_cca_conv_dw_grp(
             (float *) dst->data, n_grp, pad_len, slice_tok,
             w_grp->nb[1], w_grp->nb[2], w_grp->nb[3]);
     } else if (head_dim == 64) {
+        const dim3 grid((unsigned) n_grp, (unsigned) n_total);
         k_zaya_cca_conv_dw_grp_f16_k2<64><<<grid, 64, 0, ctx.stream()>>>(
             (const float *) pad_in->data, (const half2 *) w_dw->data,
             dw_bias ? (const float *) dw_bias->data : nullptr,

@@ -1887,11 +1887,15 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped(
         const int nrows,
         const int64_t stride_expert_bytes,
         const int64_t y_stride_halves,
-        const int64_t dst_stride) {
+        const int64_t dst_stride,
+        const int32_t * __restrict__ d_n_tiles = nullptr) {
 #if !defined(TURING_MMA_AVAILABLE)
     (void)vx; (void)vy_q8; (void)dst; (void)tiles; (void)ncols; (void)nrows;
-    (void)stride_expert_bytes; (void)y_stride_halves; (void)dst_stride;
+    (void)stride_expert_bytes; (void)y_stride_halves; (void)dst_stride; (void)d_n_tiles;
 #else
+    if (d_n_tiles != nullptr && (int)blockIdx.x >= *d_n_tiles) {
+        return;
+    }
     const pq4_2_mma_tile_desc desc = tiles[blockIdx.x];
     const int n_sb    = ncols / QK_PQ4_2;
     const int lane    = threadIdx.x;
@@ -3103,6 +3107,264 @@ bool ggml_cuda_mul_mat_pq4_2_grouped(
     mul_mat_tgemm_pq4_2_s8_mma_grouped<<<(unsigned)n_tiles, dim3(32, PQ42_MMA_G_NWARPS), smem_size, stream>>>(
         src0->data, q8_buf.get(), dst_sorted, tiles_dev.get(),
         (int)ncols, (int)nrows, (int64_t)src0->nb[2], n_halves, nrows);
+    return true;
+}
+
+static __global__ void pq4_2_moe_group_and_tiles_kernel(
+        const char * __restrict__ ids,
+        const int64_t n_used,
+        const int64_t n_tok,
+        const int64_t n_experts,
+        const size_t  ids_nb0,
+        const size_t  ids_nb1,
+        const int32_t nrows,
+        const int32_t tile_m,
+        const int32_t tile_n,
+        int32_t * __restrict__ offsets,
+        int32_t * __restrict__ cursor,
+        int32_t * __restrict__ tile_offsets,
+        int32_t * __restrict__ d_n_tiles,
+        int32_t * __restrict__ invalid_count,
+        int32_t * __restrict__ sorted_s,
+        int32_t * __restrict__ sorted_t,
+        int32_t * __restrict__ invalid_s,
+        int32_t * __restrict__ invalid_t,
+        pq4_2_mma_tile_desc * __restrict__ tiles) {
+    const int64_t n_pairs = n_used * n_tok;
+    for (int64_t e = (int64_t)threadIdx.x; e <= n_experts; e += blockDim.x) {
+        offsets[e] = 0;
+    }
+    if (threadIdx.x == 0) {
+        *invalid_count = 0;
+    }
+    __syncthreads();
+
+    for (int64_t p = (int64_t)threadIdx.x; p < n_pairs; p += blockDim.x) {
+        const int32_t t   = (int32_t)(p / n_used);
+        const int32_t s   = (int32_t)(p - (int64_t)t * n_used);
+        const int32_t eid = *(const int32_t *)(ids + (size_t)s * ids_nb0 + (size_t)t * ids_nb1);
+        if (eid >= 0 && eid < (int32_t)n_experts) {
+            atomicAdd(&offsets[eid + 1], 1);
+        } else {
+            const int32_t idx = atomicAdd(invalid_count, 1);
+            invalid_s[idx] = s;
+            invalid_t[idx] = t;
+        }
+    }
+    __syncthreads();
+
+    const int32_t n_m = (nrows + tile_m - 1) / tile_m;
+    if (threadIdx.x == 0) {
+        int32_t tok_acc  = 0;
+        int32_t tile_acc = 0;
+        offsets[0]      = 0;
+        tile_offsets[0] = 0;
+        for (int64_t e = 0; e < n_experts; ++e) {
+            const int32_t cnt = offsets[e + 1];
+            tok_acc += cnt;
+            offsets[e + 1] = tok_acc;
+            if (cnt > 0) {
+                tile_acc += ((cnt + tile_n - 1) / tile_n) * n_m;
+            }
+            tile_offsets[e + 1] = tile_acc;
+        }
+        *d_n_tiles = tile_acc;
+    }
+    __syncthreads();
+
+    for (int64_t e = (int64_t)threadIdx.x; e < n_experts; e += blockDim.x) {
+        const int32_t p0  = offsets[e];
+        const int32_t p1  = offsets[e + 1];
+        const int32_t cnt = p1 - p0;
+        cursor[e] = p0;
+        if (cnt > 0) {
+            int32_t t_idx = tile_offsets[e];
+            for (int32_t tn = 0; tn < cnt; tn += tile_n) {
+                const int32_t tc = (cnt - tn < tile_n) ? (cnt - tn) : tile_n;
+                for (int32_t tm = 0; tm < nrows; tm += tile_m) {
+                    tiles[t_idx++] = { (int32_t)e, tm, p0 + tn, tc };
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int64_t p = (int64_t)threadIdx.x; p < n_pairs; p += blockDim.x) {
+        const int32_t t   = (int32_t)(p / n_used);
+        const int32_t s   = (int32_t)(p - (int64_t)t * n_used);
+        const int32_t eid = *(const int32_t *)(ids + (size_t)s * ids_nb0 + (size_t)t * ids_nb1);
+        if (eid >= 0 && eid < (int32_t)n_experts) {
+            const int32_t pos = atomicAdd(&cursor[eid], 1);
+            sorted_s[pos] = s;
+            sorted_t[pos] = t;
+        }
+    }
+}
+
+static __global__ void pq4_2_gather_quantize_q8_r_kernel(
+        const char * __restrict__ src1,
+        block_q8_pq128_r * __restrict__ dst_q8,
+        const int n_halves,
+        const int64_t n_x,
+        const int64_t n_experts,
+        const size_t src1_nb1,
+        const size_t src1_nb2,
+        const int32_t * __restrict__ offsets,
+        const int32_t * __restrict__ sorted_s,
+        const int32_t * __restrict__ sorted_t) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int gblk    = (int)blockIdx.x * 4 + warp_id;
+    const int n_valid = offsets[n_experts];
+    const int p       = gblk / n_halves;
+    if (p >= n_valid) return;
+
+    const int ih  = gblk - p * n_halves;
+    const int32_t s   = sorted_s[p];
+    const int32_t t   = sorted_t[p];
+    const int64_t ix1 = (n_x == 1) ? 0 : ((int64_t)s % n_x);
+    const float * src_p = (const float *)(src1 + (size_t)ix1 * src1_nb1 + (size_t)t * src1_nb2)
+                        + ih * QK_PQ4_2_ROT + (lane << 2);
+    float v0, v1, v2, v3;
+    if (((uintptr_t)src_p & 15u) == 0u) {
+        const float4 xi = *(const float4 *)src_p;
+        v0 = xi.x; v1 = xi.y; v2 = xi.z; v3 = xi.w;
+    } else {
+        v0 = src_p[0]; v1 = src_p[1]; v2 = src_p[2]; v3 = src_p[3];
+    }
+    block_q8_pq128_r * dst_blk = dst_q8 + (int64_t)p * n_halves + ih;
+    pq4_2_rot_quant_warp_to_blk(v0, v1, v2, v3, dst_blk, lane);
+}
+
+static __global__ void pq4_2_moe_scatter_y_f32_kernel(
+        const float * __restrict__ y_sorted,
+        char * __restrict__ dst,
+        const int64_t nrows,
+        const int64_t n_experts,
+        const size_t dst_nb1,
+        const size_t dst_nb2,
+        const int32_t * __restrict__ offsets,
+        const int32_t * __restrict__ sorted_s,
+        const int32_t * __restrict__ sorted_t,
+        const int32_t * __restrict__ invalid_count,
+        const int32_t * __restrict__ invalid_s,
+        const int32_t * __restrict__ invalid_t) {
+    const int64_t p = (int64_t)blockIdx.y;
+    const int64_t r = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p == 0 && r < nrows) {
+        const int32_t n_inv = *invalid_count;
+        for (int32_t i = 0; i < n_inv; ++i) {
+            float * dst_inv = (float *)(dst + (size_t)invalid_s[i] * dst_nb1 + (size_t)invalid_t[i] * dst_nb2);
+            dst_inv[r] = 0.0f;
+        }
+    }
+    const int64_t n_valid = (int64_t)offsets[n_experts];
+    if (p >= n_valid || r >= nrows) {
+        return;
+    }
+    const int32_t s = sorted_s[p];
+    const int32_t t = sorted_t[p];
+    float * dst_p = (float *)(dst + (size_t)s * dst_nb1 + (size_t)t * dst_nb2);
+    dst_p[r] = y_sorted[p * nrows + r];
+}
+
+bool ggml_cuda_mul_mat_id_pq4_2_grouped_gpu_supported(const ggml_tensor * dst, const int cc) {
+    if (!dst || !dst->src[0] || !dst->src[1] || !dst->src[2]) {
+        return false;
+    }
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    if (src0->type != GGML_TYPE_PQ4_2 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int64_t ncols     = src0->ne[0];
+    const int64_t n_experts = src0->ne[2];
+    const int64_t n_used    = ids->ne[0];
+    const int64_t n_tok     = dst->ne[2];
+    const int64_t n_pairs   = n_used * n_tok;
+    if ((ncols % QK_PQ4_2) != 0 || n_experts <= 0 || n_pairs <= 0 || n_pairs > 65535) {
+        return false;
+    }
+    if (src1->ne[2] != n_tok || ids->ne[1] != n_tok || src1->ne[1] <= 0 || (n_used % src1->ne[1]) != 0) {
+        return false;
+    }
+    return turing_mma_available(cc) && getenv("GGML_PQ42_NO_MMA") == nullptr;
+}
+
+bool ggml_cuda_mul_mat_id_pq4_2_grouped_gpu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst) {
+    const int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (!ggml_cuda_mul_mat_id_pq4_2_grouped_gpu_supported(dst, cc)) {
+        return false;
+    }
+
+    const int64_t ncols     = src0->ne[0];
+    const int64_t nrows     = src0->ne[1];
+    const int64_t n_experts = src0->ne[2];
+    const int64_t n_used    = ids->ne[0];
+    const int64_t n_tok     = dst->ne[2];
+    const int64_t n_x       = src1->ne[1];
+    const int64_t n_pairs   = n_used * n_tok;
+    const int64_t n_halves  = ncols / QK_PQ4_2_ROT;
+
+    const int64_t tile_m      = PQ42_MMA_G_TILE_M;
+    const int64_t tile_n      = PQ42_MMA_G_TILE_N;
+    const int64_t n_m         = (nrows + tile_m - 1) / tile_m;
+    const int64_t k_max       = std::min<int64_t>(n_experts, n_pairs);
+    const int64_t max_n_tiles = (k_max + (n_pairs - k_max) / tile_n) * n_m;
+
+    cudaStream_t stream = ctx.stream();
+
+    const size_t n_ws_ints = (size_t)(3 * n_experts + 4) + (size_t)(4 * n_pairs);
+    ggml_cuda_pool_alloc<int32_t> ws_alloc(ctx.pool(id), n_ws_ints);
+    int32_t * ws              = ws_alloc.get();
+    int32_t * d_offsets       = ws;
+    int32_t * d_cursor        = d_offsets + (n_experts + 1);
+    int32_t * d_tile_offsets  = d_cursor + n_experts;
+    int32_t * d_n_tiles       = d_tile_offsets + (n_experts + 1);
+    int32_t * d_invalid_count = d_n_tiles + 1;
+    int32_t * d_sorted_s      = d_invalid_count + 1;
+    int32_t * d_sorted_t      = d_sorted_s + n_pairs;
+    int32_t * d_invalid_s     = d_sorted_t + n_pairs;
+    int32_t * d_invalid_t     = d_invalid_s + n_pairs;
+
+    ggml_cuda_pool_alloc<pq4_2_mma_tile_desc> tiles_dev(ctx.pool(id), (size_t)std::max<int64_t>(1, max_n_tiles));
+    ggml_cuda_pool_alloc<block_q8_pq128_r>    q8_buf(ctx.pool(id), (size_t)(n_halves * n_pairs));
+    ggml_cuda_pool_alloc<float>               y_sorted(ctx.pool(id), (size_t)(nrows * n_pairs));
+
+    pq4_2_moe_group_and_tiles_kernel<<<1, 256, 0, stream>>>(
+        (const char *)ids->data, n_used, n_tok, n_experts,
+        ids->nb[0], ids->nb[1], (int32_t)nrows, (int32_t)tile_m, (int32_t)tile_n,
+        d_offsets, d_cursor, d_tile_offsets, d_n_tiles, d_invalid_count,
+        d_sorted_s, d_sorted_t, d_invalid_s, d_invalid_t, tiles_dev.get());
+
+    const int total_halves = (int)(n_halves * n_pairs);
+    pq4_2_gather_quantize_q8_r_kernel<<<(total_halves + 3) / 4, 128, 0, stream>>>(
+        (const char *)src1->data, q8_buf.get(), (int)n_halves, n_x, n_experts,
+        src1->nb[1], src1->nb[2], d_offsets, d_sorted_s, d_sorted_t);
+
+    constexpr size_t smem_size = pq4_2_mma_grouped_smem_bytes();
+    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_tgemm_pq4_2_s8_mma_grouped, smem_size);
+    mul_mat_tgemm_pq4_2_s8_mma_grouped<<<(unsigned)max_n_tiles, dim3(32, PQ42_MMA_G_NWARPS), smem_size, stream>>>(
+        src0->data, q8_buf.get(), y_sorted.get(), tiles_dev.get(),
+        (int)ncols, (int)nrows, (int64_t)src0->nb[2], n_halves, nrows, d_n_tiles);
+
+    const dim3 grid_sc((unsigned)((nrows + 255) / 256), (unsigned)n_pairs);
+    pq4_2_moe_scatter_y_f32_kernel<<<grid_sc, 256, 0, stream>>>(
+        y_sorted.get(), (char *)dst->data, nrows, n_experts,
+        dst->nb[1], dst->nb[2],
+        d_offsets, d_sorted_s, d_sorted_t,
+        d_invalid_count, d_invalid_s, d_invalid_t);
+
     return true;
 }
 

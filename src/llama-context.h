@@ -405,7 +405,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_override = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -434,7 +434,13 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched_override = nullptr) const;
+
+    void small_batch_cache_reset(bool free_scheds = false);
+    ggml_backend_sched_t get_sched_active() const {
+        return sched_active ? sched_active : sched.get();
+    }
 
     llm_graph_cb graph_get_cb() const;
 
@@ -677,6 +683,23 @@ private:
     int32_t zaya_sf_n_verify = 0;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // Multi-batch-size decode graph cache (n_tokens in 1..SMALL_BATCH_CACHE_MAX).
+    // Each slot holds a lazily created child scheduler sharing sched's compute buffer pool
+    // (zero extra GPU VRAM), eliminating CPU graph rebuilds and CUDA graph invalidations
+    // across variable-length speculative verify batches (e.g. --spec-draft-p-min).
+    static constexpr uint32_t SMALL_BATCH_CACHE_MAX = 8;
+
+    struct small_batch_cache_entry {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        bool                   valid = false;
+    };
+
+    std::array<small_batch_cache_entry, SMALL_BATCH_CACHE_MAX> small_batch_cache;
+    ggml_backend_sched_t sched_active       = nullptr;
+    bool                 sched_active_dirty = false;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
